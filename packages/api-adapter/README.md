@@ -190,7 +190,7 @@ transformResponse(response, { from, to, streamRequested, fallbackModel }): Seria
 transformResponseWithOutcome(response, { from, to, streamRequested, fallbackModel }): ServiceApiResponseTransformResult | null
 ```
 
-`from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`. When `streamRequested` is true, a successful non-stream provider response is rendered as target-protocol SSE. A successful reply sent as a buffered SSE stream is read into one answer and translated like JSON; a failed, cancelled, unreadable or unfinished one becomes an error in the target protocol. `transformResponseWithOutcome` returns `{ response, noAnswer?, acceptedJob?, cancelled? }`. `noAnswer` is the adapter's no-answer verdict for a translated 2xx answer. `acceptedJob` marks a Responses background job with an ID that is still queued or in progress: the target protocol cannot carry it, so it becomes a 502 that a caller must not retry on another seller, which would start the work again. `cancelled` marks a Responses job that ended cancelled, so a caller neither replays it nor penalizes the seller. The translated status is for the client: a seller bills a reply under 400, so an error the adapter made of one does not show that retrying is free. `transformResponse` returns only the response.
+`from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`. When `streamRequested` is true, a successful non-stream provider response is rendered as target-protocol SSE. A successful reply sent as a buffered SSE stream is read into one answer and translated like JSON; a 2xx JSON reply carrying an `error`, `status: 'failed'`, a still-queued job, or invalid tool arguments, or a failed, cancelled, unreadable, or prematurely cut-off stream (ending before its terminal event), becomes an error in the target protocol, while an explicit `response.incomplete` preserves partial output and its stop reason. `transformResponseWithOutcome` returns `{ response, noAnswer? }`, where `noAnswer` reports the adapter's canonical no-answer verdict for any translated 2xx answer, JSON or buffered SSE. `transformResponse` returns only the response.
 
 ### Streaming
 
@@ -227,8 +227,6 @@ interface SerializedHttpResponseChunk {
 interface ServiceApiResponseTransformResult {
   response: SerializedHttpResponse;
   noAnswer?: boolean;
-  acceptedJob?: true;
-  cancelled?: true;
 }
 
 type StreamingResponseOutcome = 'completed' | 'incomplete' | 'no_answer' | 'error' | 'cut_off';

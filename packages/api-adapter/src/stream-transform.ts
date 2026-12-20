@@ -10,6 +10,7 @@ import {
   extractErrorMessage,
   extractReportedUsage,
   hasReasoningText,
+  isCutStopReason,
   isSseFailure,
   openAIResponsesReasoningItem,
   makeStreamingStartResponse,
@@ -35,6 +36,7 @@ import {
   responsesEndTurn,
   stringifyCompletedToolArguments,
   textFromResponsesContent,
+  toolArgumentsObject,
   type ReportedUsage,
 } from './utils.js';
 
@@ -460,7 +462,9 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           continue;
         }
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          if (event.event === 'response.failed') emitted.push(responseError(parsed));
+          if (event.event === 'response.failed' || event.event === 'response.cancelled') {
+            emitted.push(responseError(parsed, event.event === 'response.cancelled' ? 'The response was cancelled' : undefined));
+          }
           continue;
         }
         const data = parsed as Record<string, unknown>;
@@ -523,13 +527,20 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           continue;
         }
 
-        if (type === 'response.failed') {
-          emitted.push(responseError(objectValue(data.response)));
+        if (type === 'response.failed' || type === 'response.cancelled') {
+          const nested = objectValue(data.response);
+          const fallback = type === 'response.cancelled' ? 'The response was cancelled' : undefined;
+          emitted.push(responseError(nested.error || nested.message ? nested : data, fallback));
           continue;
         }
 
         if (type === 'response.completed' || type === 'response.incomplete') {
           const response = objectValue(data.response);
+          if (response.status === 'failed' || response.status === 'cancelled') {
+            const fallback = response.status === 'cancelled' ? 'The response was cancelled' : undefined;
+            emitted.push(responseError(response.error || response.message ? response : data, fallback));
+            continue;
+          }
           if (typeof response.id === 'string') responseId = response.id;
           if (typeof response.model === 'string') responseModel = response.model;
           usage = mergeUsage(usage, extractReportedUsage({ usage: response.usage }, 'openai-responses'));
@@ -974,7 +985,10 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   type AnswerItem =
     | { type: 'message'; id: string; role: 'assistant'; status: ItemStatus; content: Array<{ type: 'output_text'; text: string; annotations: unknown[] }>; phase?: 'commentary' }
     | { type: 'function_call'; id: string; call_id: string; name: string; arguments: string; status: ItemStatus };
-  const answerItems = (ending: ReturnType<typeof openAIResponsesEnding>): Array<{ index: number; item: AnswerItem }> => {
+  const answerItems = (
+    ending: ReturnType<typeof openAIResponsesEnding>,
+    finishReason: string | null,
+  ): Array<{ index: number; item: AnswerItem }> => {
     const phase = toolCalls.size > 0 ? { phase: 'commentary' as const } : {};
     const items: Array<{ index: number; item: AnswerItem }> = [];
     if (outputStarted) {
@@ -983,15 +997,24 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
         item: { type: 'message', id: getMessageId(), role: 'assistant', status: openAIResponsesItemStatus(ending, lastWritten === 'text'), content: [{ type: 'output_text', text: textBuffer, annotations: [] }], ...phase },
       });
     }
+    const cut = isCutStopReason(finishReason);
     for (const toolCall of sortedToolCalls(toolCalls)) {
       const closed = closedToolCalls.has(toolCall.index);
-      // Messages tool_use blocks start with an empty `{}` placeholder and signal completion via content_block_stop.
-      const unclosedEmptyMessagesTool = options.from === 'anthropic-messages'
-        && !closed
-        && toolCall.arguments.trim() === '';
-      const status = unclosedEmptyMessagesTool
-        ? 'incomplete'
-        : openAIResponsesItemStatus(ending, toolCall.index === lastWritten, toolCall.arguments, closed);
+      let status: ItemStatus;
+      if (options.from === 'anthropic-messages') {
+        if (cut) {
+          // Matches buffered Messages streams: an open tool block on a cut answer is incomplete,
+          // and a closed block completes only when its arguments are blank ("{}") or a whole JSON object.
+          status = closed && toolArgumentsObject(toolCall.arguments) !== null ? 'completed' : 'incomplete';
+        } else {
+          // Messages tool_use blocks start with an empty `{}` placeholder and signal completion via content_block_stop.
+          status = !closed && toolCall.arguments.trim() === '' ? 'incomplete' : 'completed';
+        }
+      } else {
+        // A refusal completes the answer, yet still cuts the call it was writing.
+        const itemEnding = cut ? { status: 'incomplete' as const } : ending;
+        status = openAIResponsesItemStatus(itemEnding, toolCall.index === lastWritten, toolCall.arguments, closed);
+      }
       items.push({
         index: getToolOutputIndex(toolCall.index),
         item: {
@@ -1189,7 +1212,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
             continue;
           }
           const ending = openAIResponsesEnding(event.finishReason);
-          const items = answerItems(ending);
+          const items = answerItems(ending, event.finishReason);
           const msgId = getMessageId();
           closeReasoning(emitted);
           // Each finished item, as both its `.done` event and the final response list it.
@@ -1260,14 +1283,14 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
 }
 
 /** A canonical failure from what the stream reported: the relay's plain text, or a vendor's JSON error. */
-function responseError(failure: unknown): CanonicalStreamEvent {
+function responseError(failure: unknown, fallback?: string): CanonicalStreamEvent {
   if (failure === null || typeof failure !== 'object') {
-    return { type: 'response_error', message: String(failure ?? '') || 'Upstream error', code: null };
+    return { type: 'response_error', message: String(failure ?? '').trim() || fallback || 'Upstream error', code: null };
   }
   const body = failure as Record<string, unknown>;
   const error = objectValue(body.error);
   const code = [error.code, error.type, body.code].find((value) => typeof value === 'string');
-  return { type: 'response_error', message: extractErrorMessage(body), code: typeof code === 'string' ? code : null };
+  return { type: 'response_error', message: extractErrorMessage(body, fallback), code: typeof code === 'string' ? code : null };
 }
 
 function extractCompletedResponseText(response: Record<string, unknown>): string {

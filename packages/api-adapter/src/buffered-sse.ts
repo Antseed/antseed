@@ -6,16 +6,12 @@ import {
   createChatToolSlotTracker,
   isCutStopReason,
   isNonEmptyString,
-  isPendingResponsesJob,
   isRecord,
-  isResponsesJobSnapshotEvent,
-  isResponsesTerminalEvent,
   isSseFailure,
   isUnfinishedResponsesItemStatus,
   mergeReportedUsageFields,
   objectValue,
   parseJsonObject,
-  parseSseBlock,
   parseSseBuffer,
   stringifyToolArguments,
   toolArgumentsObject,
@@ -115,13 +111,11 @@ function failureOf(responses: boolean, event: ParsedSseEvent, type: string | nul
 }
 
 /** A seller can stream even when the client requested one JSON answer. Only fully dispatched
- * events count: a pending block at EOF cannot finish an answer, unless `tryDispatchTrailingEvent`
- * reads a last event without its blank line as if it had one. Return the source protocol's
+ * events count: a pending block at EOF cannot finish an answer. Return the source protocol's
  * envelope so error handling, tool validation and rendering are identical to a JSON reply. */
 export function bufferedSseAnswer(
   from: ServiceApiProtocol,
   text: string,
-  options?: { tryDispatchTrailingEvent?: boolean },
 ): Body | null {
   const chat = from === 'openai-chat-completions';
   const responses = from === 'openai-responses';
@@ -146,8 +140,7 @@ export function bufferedSseAnswer(
     }
     const failure = failureOf(responses, event, type, frame, data);
     if (failure) return failure;
-    // A terminal event that carries neither its response nor its output cannot tell how the answer
-    // ended, whatever came before it: not even a job queued earlier stands.
+    // A terminal event that carries neither its response nor its output cannot tell how the answer ended.
     if (responses && isResponsesCompletionEvent(type) && !carriesResponse(frame)) {
       return null;
     }
@@ -155,7 +148,6 @@ export function bufferedSseAnswer(
       // A heartbeat is empty, or named as no event of these protocols; any other text is a broken stream.
       if (!data || (event.event && !/^(?:response\.|message|content_block|chat\.)/.test(event.event))) continue;
       if (!responses) return null;
-      // Nothing streamed can be trusted now, not even a job queued before it.
       read = responsesReader(true, read.conflicted?.() ?? false);
       broken = true;
       continue;
@@ -168,22 +160,7 @@ export function bufferedSseAnswer(
     if (answer && (responses || type === 'message_stop')) break;
   }
   if (responses && !answer) {
-    // A last event without its blank line finishes no answer, but it can still start or end a job.
-    const trailing = parsed.remainder ? parseSseBlock(parsed.remainder) : null;
-    if (trailing) {
-      const data = trailing.data.trim();
-      const { frame, type } = decodeEvent(trailing, data);
-      const failure = options?.tryDispatchTrailingEvent ? failureOf(responses, trailing, type, frame, data) : null;
-      if (failure) return failure;
-      if (isResponsesTerminalEvent(type) || isSseFailure(trailing, frame)) {
-        // It ends the job; read as dispatched, a whole terminal response is the answer.
-        if (!options?.tryDispatchTrailingEvent || !frame || !carriesResponse(frame)) return null;
-        return !broken || isSelfContained(isRecord(frame.response) ? frame.response : frame) ? read(type, frame) : (read.finish?.() ?? null);
-      }
-      // A snapshot cut mid-JSON says nothing, and leaves the job an earlier one queued.
-      if (!broken && frame && isResponsesJobSnapshotEvent(type)) read(type, frame);
-    }
-    // A Responses stream that ends unfinished may still have a tool-argument conflict or accepted background job.
+    // A Responses stream that ends unfinished may still have a tool-argument conflict to report.
     answer = read.finish?.() ?? null;
   }
   return answer;
@@ -430,12 +407,12 @@ function responsesReader(recovered = false, priorConflict = false): Reader {
   }
   /** A snapshot may complete streamed arguments, never change them: a change is a broken answer. */
   function addArguments(item: Body, next: unknown): void {
-    if (next === undefined || next === '') {
-      if (next === '' && item.arguments === undefined) item.arguments = '';
+    if (next === undefined || (typeof next === 'string' && next.trim() === '')) {
+      if (typeof next === 'string' && item.arguments === undefined) item.arguments = next;
       return;
     }
     const previous = item.arguments;
-    if (typeof previous !== 'string' || previous === '') {
+    if (typeof previous !== 'string' || previous.trim() === '') {
       item.arguments = next;
     } else if (typeof next === 'string' && (next.startsWith(previous) || sameJson(previous, next))) {
       item.arguments = next;
@@ -551,13 +528,10 @@ function responsesReader(recovered = false, priorConflict = false): Reader {
   const failed = (message: string): Body => ({ status: 'failed', error: { message } });
   const conflictFailure = (): Body => failed('The upstream sent tool arguments that contradict the ones it streamed');
   let head: Body = {};
-  // A background job the upstream accepted: unless a terminal event follows, retrying would start another.
-  let pending = false;
-  /** Another response's events end the job and the answer an earlier one streamed. An ID that arrives late is the same job. */
+  /** Another response's events end the answer an earlier one streamed. An ID that arrives late is the same response. */
   function startResponse(response: Body): void {
     const id = nonEmptyString(response.id);
     if (id === undefined || head.id === undefined || id === head.id) return;
-    pending = false;
     head = {};
     items.clear();
     parts.clear();
@@ -658,13 +632,10 @@ function responsesReader(recovered = false, priorConflict = false): Reader {
   const read: Reader = (type, frame) => {
     const index = typeof frame.output_index === 'number' ? frame.output_index : 0;
     const slot = typeof frame.content_index === 'number' ? frame.content_index : 0;
-    if (isResponsesJobSnapshotEvent(type)) {
+    if (type === 'response.created' || type === 'response.queued' || type === 'response.in_progress') {
       const response = objectValue(frame.response);
       startResponse(response);
       head = { ...head, ...withHead(response) };
-      // A snapshot that reports an error is no job a client could collect.
-      if (frame.error || response.error) pending = false;
-      else pending ||= nonEmptyString(head.id) !== undefined && isPendingResponsesJob(type, head);
     }
     if (type === 'response.output_item.added' || type === 'response.output_item.done') {
       const raw = objectValue(frame.item);
@@ -709,16 +680,6 @@ function responsesReader(recovered = false, priorConflict = false): Reader {
     return null;
   };
   read.conflicted = () => conflict;
-  read.finish = () => {
-    if (conflict) return conflictFailure();
-    return pending
-      ? {
-        object: 'response',
-        ...head,
-        output: Array.isArray(head.output) ? head.output : [],
-        status: head.status === 'in_progress' ? 'in_progress' : 'queued',
-      }
-      : null;
-  };
+  read.finish = () => (conflict ? conflictFailure() : null);
   return read;
 }

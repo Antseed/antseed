@@ -986,7 +986,7 @@ export function normalizeOpenAIChatResponseBody(
       type: 'function_call',
       id: typeof toolCall.id === 'string' && toolCall.id.length > 0 ? toolCall.id : `call_${index + 1}`,
       name: typeof fn.name === 'string' ? fn.name : '',
-      arguments: stringifyToolArguments(fn.arguments ?? null),
+      arguments: fn.arguments === undefined ? '' : stringifyToolArguments(fn.arguments),
     });
   }
 

@@ -34,7 +34,6 @@ describe('translated buffered replies', () => {
       expect(result.status).toBe(502);
       expect(result.response.headers['content-type']).toBe('application/json');
       expect(result.noAnswer).toBeUndefined();
-      expect(result.cancelled).toBeUndefined();
       expect(result.text).not.toContain('lookup');
       const error = result.json().error;
       expect(error.message).toBe('backend failed');
@@ -43,11 +42,9 @@ describe('translated buffered replies', () => {
     }
     const cancelled = translate(responses, to, { status: 'cancelled', error: null, output: [] });
     expect(cancelled.status).toBe(502);
-    expect(cancelled.cancelled).toBe(true);
     expect(cancelled.json().error.message).toMatch(/cancelled/);
     const cancelledSse = translate(responses, to, event('response.cancelled', { response: { id: 'resp_1', status: 'cancelled', error: null, output: [] } }));
     expect(cancelledSse.status).toBe(502);
-    expect(cancelledSse.cancelled).toBe(true);
     expect(cancelledSse.json().error.message).toMatch(/cancelled/);
   });
 
@@ -64,16 +61,10 @@ describe('translated buffered replies', () => {
   });
 
   it('rejects malformed bodies and unfinished jobs without reclassifying normal empty or incomplete replies', () => {
-    for (const body of ['<html>', '{"output":', '[]', {}, { output: true }, ...['queued', 'in_progress'].map(status => ({ status, output: [] }))]) {
+    for (const body of ['<html>', '{"output":', '[]', {}, { output: true }, ...['queued', 'in_progress'].map(status => ({ id: 'resp_1', status, output: [] }))]) {
       const result = translate(responses, chat, body);
       expect(result.status).toBe(502);
       expect(result.noAnswer).toBeUndefined();
-      // A pending status without an ID is no job a client could collect, so it is no accepted job.
-      expect(result.acceptedJob).toBeUndefined();
-    }
-    for (const status of ['queued', 'in_progress']) {
-      expect(translate(responses, chat, { id: 'resp_1', status, output: [] }).acceptedJob).toBe(true);
-      expect(translate(responses, chat, { id: ' ', status, output: [] }).acceptedJob).toBeUndefined();
     }
     expect(translate(chat, messages, { choices: [{}] }).status).toBe(502);
     expect(translate(messages, responses, {}).status).toBe(502);
@@ -90,6 +81,10 @@ describe('translated buffered replies', () => {
     }
     expect(translate(messages, chat, { content: [{ type: 'tool_use', name: 'lookup', input: [] }] }).status).toBe(502);
     expect(translate(responses, messages, { output: [call('{}')] }).json().content[0].input).toEqual({});
+    // Absent Chat JSON tool arguments mean no arguments (matching buffered SSE).
+    const chatReply = { choices: [{ message: { tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'lookup' } }] }, finish_reason: 'tool_calls' }] };
+    expect(translate(chat, messages, chatReply).json().content).toEqual([{ type: 'tool_use', id: 'call_1', name: 'lookup', input: {} }]);
+    expect(translate(chat, responses, chatReply).json().output[0]).toMatchObject({ type: 'function_call', arguments: '{}', status: 'completed' });
   });
 
   it('treats an explicitly incomplete tool as cut even under a completed response', () => {
@@ -328,12 +323,10 @@ describe('translated buffered replies', () => {
       }
     }
 
-    // Earlier queued job followed by conflict and EOF still fails with contradiction, never returning an accepted job.
+    // Earlier queued job followed by conflict and EOF still fails with contradiction.
     const queuedConflict = event('response.queued', { response: { id: 'resp_1', status: 'queued' } }) + added + delta + conflicts[0];
     expect(bufferedSseAnswer(responses, queuedConflict)).toMatchObject({ status: 'failed', error: { message: expect.stringMatching(/contradict/) } });
-    const queuedResult = translate(responses, chat, queuedConflict);
-    expect(queuedResult.status).toBe(502);
-    expect(queuedResult.acceptedJob).toBeUndefined();
+    expect(translate(responses, chat, queuedConflict).status).toBe(502);
 
     // A terminal response carrying an explicit failed/cancelled status still wins over an earlier conflict.
     const completedFailed = translate(responses, chat, added + delta + conflicts[0] + event('response.completed', {
@@ -699,7 +692,7 @@ describe('translated buffered replies', () => {
     }
   });
 
-  it('reports a buffered stream that ends with a queued job as an accepted job, and a cut answer as a failure', () => {
+  it('reports a buffered stream that ends unfinished as a 502 error, while a completed event after queued succeeds', () => {
     const created = (status: string, id?: string) => event('response.created', { response: { id, status } });
     const queued = (id?: string) => event('response.queued', { response: { id, status: 'queued' } });
     const completed = event('response.completed', {
@@ -707,27 +700,20 @@ describe('translated buffered replies', () => {
     });
     const inProgress = event('response.in_progress', { response: { id: 'resp_1', status: 'in_progress' } });
     for (const stream of [false, true]) {
+      const foreground = created('in_progress', 'resp_1') + event('response.output_text.delta', { output_index: 0, delta: 'par' });
       for (const body of [
         queued('resp_1'),
         created('queued', 'resp_1'),
-        created('queued', 'resp_1') + queued(),
         `${queued('resp_1')}data: [DONE]\n\n`,
         queued('resp_1') + inProgress,
+        queued(),
+        foreground,
       ]) {
-        const result = translate(responses, chat, body, stream);
-        expect(result.status).toBe(502);
-        expect(result.acceptedJob).toBe(true);
-      }
-      const foreground = created('in_progress', 'resp_1') + event('response.output_text.delta', { output_index: 0, delta: 'par' });
-      for (const body of [queued(), created('queued'), foreground]) {
-        const result = translate(responses, chat, body, stream);
-        expect(result.status).toBe(502);
-        expect(result.acceptedJob).toBeUndefined();
+        expect(translate(responses, chat, body, stream).status).toBe(502);
       }
       // A terminal event after the job was queued still decides the outcome.
       const answered = translate(responses, chat, queued('resp_1') + completed, stream);
       expect(answered.status).toBe(200);
-      expect(answered.acceptedJob).toBeUndefined();
       expect(answered.text).toContain('done');
     }
   });
@@ -872,44 +858,7 @@ describe('translated buffered replies', () => {
     }
   });
 
-  it('accepts a background job a stream left in progress, never a foreground one or one a later event replaced', () => {
-    const background = (type: string) => event(type, { response: { id: 'resp_1', status: 'in_progress', background: true } });
-    const queued = event('response.queued', { response: { id: 'resp_1', status: 'queued' } });
-    const sparse = event('response.in_progress', { response: { status: 'in_progress', usage: null } });
-    for (const body of [background('response.created'), background('response.in_progress'), queued + sparse]) {
-      for (const stream of [false, true]) {
-        const result = translate(responses, chat, body, stream);
-        expect(result.status).toBe(502);
-        expect(result.acceptedJob).toBe(true);
-      }
-    }
-    for (const body of [
-      event('response.in_progress', { response: { id: 'resp_1', status: 'in_progress' } }),
-      event('response.created', { response: { status: 'in_progress', background: true } }),
-      // Another response's events end the job an earlier one accepted.
-      queued + event('response.created', { response: { id: 'resp_2', status: 'in_progress' } }),
-      // A malformed terminal event decides nothing, not even that the queued job stands.
-      queued + event('response.completed', {}),
-      `${queued}event: response.completed\ndata:\n\n`,
-    ]) {
-      const result = translate(responses, chat, body);
-      expect(result.status).toBe(502);
-      expect(result.acceptedJob).toBeUndefined();
-    }
-  });
-
   it('drops what an earlier response streamed once events for another response arrive', () => {
-    const queued = event('response.queued', { response: { id: 'resp_a', status: 'queued', background: true, model: 'm-a' } });
-    for (const next of [
-      event('response.in_progress', { response: { id: 'resp_b', status: 'in_progress' } }),
-      event('response.created', { response: { id: 'resp_b' } }),
-    ]) {
-      for (const stream of [false, true]) {
-        const result = translate(responses, chat, queued + next, stream);
-        expect(result.status).toBe(502);
-        expect(result.acceptedJob).toBeUndefined();
-      }
-    }
     const body = event('response.created', { response: { id: 'resp_a' } })
       + event('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'from a' })
       + event('response.completed', { response: { id: 'resp_b', status: 'completed', output: [
@@ -921,35 +870,12 @@ describe('translated buffered replies', () => {
     expect(result.json().choices[0].message.content).toBe('from b');
   });
 
-  it('accepts no job from a JSON Response in progress that says it runs in the foreground', () => {
-    const result = translate(responses, chat, { id: 'resp_1', status: 'in_progress', background: false, output: [] });
-    expect(result.status).toBe(502);
-    expect(result.acceptedJob).toBeUndefined();
-    expect(translate(responses, chat, { id: 'resp_1', status: 'queued', background: false, output: [] }).acceptedJob).toBe(true);
-  });
-
-  it('keeps the whole pending Response a sparse later event leaves out', () => {
-    const created = event('response.created', { response: {
-      id: 'resp_1', object: 'response', model: 'gpt-x', background: true, status: 'queued', usage: { input_tokens: 3 }, metadata: { k: 'v' },
-    } });
-    expect(bufferedSseAnswer(responses, created + event('response.in_progress', { response: { status: 'in_progress', usage: null } }))).toEqual({
-      id: 'resp_1', object: 'response', model: 'gpt-x', background: true, status: 'in_progress', usage: { input_tokens: 3 }, metadata: { k: 'v' }, output: [],
-    });
-    expect(bufferedSseAnswer(responses, event('response.queued', { response: { id: 'resp_1' } }))).toEqual({
-      object: 'response', output: [], id: 'resp_1', status: 'queued',
-    });
-    expect(bufferedSseAnswer(responses, event('response.queued', { response: { id: 'resp_1', output: null } }))).toEqual({
-      object: 'response', output: [], id: 'resp_1', status: 'queued',
-    });
-  });
-
-  it('ends a job at its completed event even when that response still says it is in progress', () => {
+  it('ends a stream at its completed event even when that response still says queued or in_progress', () => {
     const message = { type: 'message', content: [{ type: 'output_text', text: 'done' }] };
     const queued = event('response.queued', { response: { id: 'resp_1', status: 'queued' } });
     for (const status of ['queued', 'in_progress']) {
       const result = translate(responses, chat, queued + event('response.completed', { response: { id: 'resp_1', status, output: [message] } }));
       expect(result.status).toBe(200);
-      expect(result.acceptedJob).toBeUndefined();
       expect(result.json().choices[0].message.content).toBe('done');
     }
   });
@@ -1359,33 +1285,14 @@ describe('translated buffered replies', () => {
     expect(bufferedSseAnswer(responses, stated)?.output).toEqual([{ type: 'function_call', name: 'lookup', call_id: 'call_1', arguments: '{"x":' }]);
   });
 
-  it('reads a job a last event without its blank line queued or ended', () => {
-    const queued = JSON.stringify({ type: 'response.queued', response: { id: 'resp_1', status: 'queued' } });
-    const dispatched = event('response.queued', { response: { id: 'resp_1', status: 'queued' } });
-    for (const stream of [false, true]) {
-      for (const ending of ['\n', '']) {
-        const result = translate(responses, chat, `event: response.queued\ndata: ${queued}${ending}`, stream);
-        expect(result.status).toBe(502);
-        expect(result.acceptedJob).toBe(true);
-      }
+  it('does not dispatch a trailing SSE event missing its blank line', () => {
+    const completed = event('response.completed', { response: { id: 'resp_1', status: 'completed', output: [
+      { type: 'message', content: [{ type: 'output_text', text: 'done' }] },
+    ] } }).slice(0, -2);
+    for (const ending of ['\n', '']) {
+      expect(bufferedSseAnswer(responses, completed + ending)).toBeNull();
+      expect(translate(responses, chat, completed + ending).status).toBe(502);
     }
-    for (const trailing of [
-      ...['response.completed', 'response.incomplete', 'response.failed', 'response.cancelled'].flatMap((type) => [
-        `event: ${type}\ndata: ${JSON.stringify({ type, response: { id: 'resp_1', status: 'completed', output: [] } })}`,
-        `event: ${type}\ndata: broken`,
-      ]),
-      'event: error\ndata: broken',
-      `data: ${JSON.stringify({ type: 'error', error: { message: 'failed' } })}`,
-      `data: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_2', status: 'in_progress' } })}`,
-      `data: ${JSON.stringify({ type: 'response.in_progress', response: { id: 'resp_1', status: 'in_progress', error: { message: 'failed' } } })}`,
-    ]) {
-      for (const ending of ['\n', '']) {
-        expect(bufferedSseAnswer(responses, dispatched + trailing + ending), trailing).toBeNull();
-        expect(translate(responses, chat, dispatched + trailing + ending).acceptedJob, trailing).toBeUndefined();
-      }
-    }
-    // A snapshot that reports an error is no job, even with its blank line.
-    expect(bufferedSseAnswer(responses, event('response.queued', { response: { id: 'resp_1', status: 'queued', error: { message: 'failed' } } }))).toBeNull();
   });
 
   it('never skips broken data of a custom-named Chat event as a keepalive', () => {
@@ -1496,7 +1403,7 @@ describe('translated buffered replies', () => {
     expect(own.json().error.message).toBe('inner');
   });
 
-  it('accepts no job once broken data stops the buffered stream, and reports a failure that follows it', () => {
+  it('reports a failure that follows broken data in a buffered Responses stream, and returns null if unfinished', () => {
     const queued = event('response.queued', { response: { id: 'resp_1', status: 'queued' } });
     const broken = 'event: response.output_text.delta\ndata: broken\n\n';
     const failed = event('response.failed', { response: { id: 'resp_1', error: { message: 'failed' } } });
@@ -1504,9 +1411,7 @@ describe('translated buffered replies', () => {
     expect(bufferedSseAnswer(responses, queued + broken)).toBeNull();
     for (const body of [queued + broken + failed, queued + broken]) {
       for (const stream of [false, true]) {
-        const result = translate(responses, chat, body, stream);
-        expect(result.status).toBe(502);
-        expect(result.acceptedJob).toBeUndefined();
+        expect(translate(responses, chat, body, stream).status).toBe(502);
       }
     }
   });
@@ -1550,30 +1455,6 @@ describe('translated buffered replies', () => {
     ] } });
     const answer = bufferedSseAnswer(responses, `${queued}data: {"type":"[EOF]"}\n\n${completed}`);
     expect(answer).toMatchObject({ status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'done' }] }] });
-  });
-
-  it('reads a last event without its blank line as dispatched only when asked, in one pass', () => {
-    const queued = event('response.queued', { response: { id: 'resp_1', status: 'queued' } });
-    const completed = event('response.completed', { response: { id: 'resp_1', status: 'completed', output: [
-      { type: 'message', content: [{ type: 'output_text', text: 'done' }] },
-    ] } }).slice(0, -2);
-    const failed = event('response.failed', { response: { id: 'resp_1', error: { message: 'failed' } } }).slice(0, -2);
-    const read = (body: string, tryDispatchTrailingEvent: boolean) => bufferedSseAnswer(responses, body, { tryDispatchTrailingEvent });
-    for (const ending of ['\n\n', '\n', '']) {
-      const dispatched = ending === '\n\n';
-      expect(read(completed + ending, true)).toMatchObject({ status: 'completed' });
-      expect(read(completed + ending, false), JSON.stringify(ending)).toEqual(dispatched ? read(completed + ending, true) : null);
-      expect(read(queued + failed + ending, true)).toMatchObject({ status: 'failed', error: { message: 'failed' } });
-      expect(read(queued + failed + ending, false)?.status ?? null).toBe(dispatched ? 'failed' : null);
-    }
-    // A later event cut mid-JSON at EOF leaves the queued job standing, either way.
-    for (const tryDispatchTrailingEvent of [true, false]) {
-      expect(read(`${queued}event: response.in_progress\ndata: {"type":`, tryDispatchTrailingEvent)).toEqual({
-        object: 'response', output: [], id: 'resp_1', status: 'queued',
-      });
-      // A terminal event with broken data ends the job, with no answer.
-      expect(read(`${queued}event: response.completed\ndata: broken`, tryDispatchTrailingEvent)).toBeNull();
-    }
   });
 });
 
@@ -1657,10 +1538,7 @@ describe('reconciling a buffered Responses stream with its terminal response', (
     } });
     for (const [item, status] of [[{}, 'incomplete'], [{ status: 'completed' }, 'completed']] as const) {
       const ending = incomplete(item);
-      // Dispatched, or a last event without its blank line read as dispatched.
-      for (const body of [opened + broken + ending, opened + broken + ending.slice(0, -2)]) {
-        expect(bufferedSseAnswer(responses, body, { tryDispatchTrailingEvent: true })?.output).toMatchObject([{ name: 'lookup', status }]);
-      }
+      expect(bufferedSseAnswer(responses, opened + broken + ending)?.output).toMatchObject([{ name: 'lookup', status }]);
       const translated = translate(responses, chat, opened + broken + ending);
       expect(translated.status).toBe(200);
       if (status === 'completed') expect(translated.json().choices[0].message.tool_calls).toHaveLength(1);
@@ -1797,5 +1675,142 @@ describe('reconciling a buffered Responses stream with its terminal response', (
       expect(unclosedDoneArgs?.arguments, stopReason).toBe('');
       expect(unclosedCompleted?.response.output[0], stopReason).toMatchObject({ type: 'function_call', status: 'incomplete', arguments: '' });
     }
+  });
+
+  it('applies the Messages tool-block closure rule to cut live Responses streams on max_tokens and refusal', () => {
+    const runLive = (frames: string[]) => {
+      const adapter = createStreamingAdapter({ from: messages, to: responses, fallbackModel: 'claude-test' });
+      if (!adapter) throw new Error('expected streaming adapter');
+      adapter.adaptStart({ requestId: 'r', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
+      const out = frames.flatMap((frame, index) =>
+        adapter.adaptChunk({ requestId: 'r', data: new TextEncoder().encode(frame), done: index === frames.length - 1 }),
+      );
+      return streamed(out.map((chunk) => new TextDecoder().decode(chunk.data)).join(''));
+    };
+    const start = event('message_start', { message: { id: 'msg_1', model: 'claude-test', usage: { input_tokens: 1, output_tokens: 1 } } });
+    const toolStart = (index: number, id: string, name: string) =>
+      event('content_block_start', { index, content_block: { type: 'tool_use', id, name, input: {} } });
+    const toolDelta = (index: number, partial_json: string) =>
+      event('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json } });
+    const toolStop = (index: number) => event('content_block_stop', { index });
+    const end = (stop_reason: string) => [
+      event('message_delta', { delta: { stop_reason }, usage: { output_tokens: 4 } }),
+      event('message_stop', {}),
+    ];
+
+    for (const [stopReason, terminalEvent] of [['max_tokens', 'response.incomplete'], ['refusal', 'response.completed']] as const) {
+      // Whole-but-open first tool stays incomplete; closed final tool (object args) and closed no-arg tool complete.
+      const events = runLive([
+        start,
+        toolStart(0, 'toolu_open', 'first'),
+        toolDelta(0, '{"a":1}'),
+        toolStart(1, 'toolu_closed_empty', 'second'),
+        toolStop(1),
+        toolStart(2, 'toolu_closed_partial', 'third'),
+        toolDelta(2, '{"c":'),
+        toolStop(2),
+        toolStart(3, 'toolu_closed_final', 'fourth'),
+        toolDelta(3, '{"d":2}'),
+        toolStop(3),
+        ...end(stopReason),
+      ]);
+      const terminal = events.find((e) => e.type === terminalEvent);
+      expect(terminal?.response.output, stopReason).toMatchObject([
+        { call_id: 'toolu_open', name: 'first', arguments: '{"a":1}', status: 'incomplete' },
+        { call_id: 'toolu_closed_empty', name: 'second', arguments: '{}', status: 'completed' },
+        { call_id: 'toolu_closed_partial', name: 'third', arguments: '{"c":', status: 'incomplete' },
+        { call_id: 'toolu_closed_final', name: 'fourth', arguments: '{"d":2}', status: 'completed' },
+      ]);
+    }
+  });
+
+  it('emits an explicit cancellation error on live Responses response.cancelled instead of cut_off', () => {
+    const runLive = (to: ServiceApiProtocol, frames: string[]) => {
+      const adapter = createStreamingAdapter({ from: responses, to, fallbackModel: 'gpt-5' });
+      if (!adapter) throw new Error('expected streaming adapter');
+      adapter.adaptStart({ requestId: 'r', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
+      const out = frames.flatMap((frame, index) =>
+        adapter.adaptChunk({ requestId: 'r', data: new TextEncoder().encode(frame), done: index === frames.length - 1 }),
+      );
+      return {
+        outcome: adapter.outcome?.(),
+        events: streamed(out.map((chunk) => new TextDecoder().decode(chunk.data)).join('')),
+      };
+    };
+    const created = event('response.created', { response: { id: 'resp_1', model: 'gpt-5', status: 'in_progress' } });
+    for (const to of [chat, messages] as const) {
+      const clean = runLive(to, [created, event('response.cancelled', { response: { id: 'resp_1', status: 'cancelled', error: null } })]);
+      expect(clean.outcome, to).toBe('error');
+      const cleanErr = clean.events.find((e) => e.error)?.error;
+      expect(cleanErr?.message, to).toBe('The response was cancelled');
+
+      const withReason = runLive(to, [created, event('response.cancelled', { response: { id: 'resp_1', status: 'cancelled', error: { message: 'stopped by user' } } })]);
+      expect(withReason.outcome, to).toBe('error');
+      expect(withReason.events.find((e) => e.error)?.error?.message, to).toBe('stopped by user');
+
+      const plainText = runLive(to, [created, 'event: response.cancelled\ndata: upstream cancelled\n\n']);
+      expect(plainText.outcome, to).toBe('error');
+      expect(plainText.events.find((e) => e.error)?.error?.message, to).toBe('upstream cancelled');
+
+      // A response.completed event whose nested status is failed or cancelled emits an error too.
+      const completedFailed = runLive(to, [created, event('response.completed', { response: { id: 'resp_1', status: 'failed', error: { message: 'nested failure' } } })]);
+      expect(completedFailed.outcome, to).toBe('error');
+      expect(completedFailed.events.find((e) => e.error)?.error?.message, to).toBe('nested failure');
+
+      const completedCancelled = runLive(to, [created, event('response.completed', { response: { id: 'resp_1', status: 'cancelled', error: null } })]);
+      expect(completedCancelled.outcome, to).toBe('error');
+      expect(completedCancelled.events.find((e) => e.error)?.error?.message, to).toBe('The response was cancelled');
+    }
+  });
+
+  it('reconciles whitespace-only streamed tool arguments with a final {} snapshot without conflict', () => {
+    const added = event('response.output_item.added', { output_index: 0, item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'ping', arguments: '', status: 'in_progress' } });
+    const wsDelta = event('response.function_call_arguments.delta', { output_index: 0, delta: '   ' });
+    const doneArgs = event('response.function_call_arguments.done', { output_index: 0, arguments: '{}' });
+    const doneItem = event('response.output_item.done', { output_index: 0, item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'ping', arguments: '{}', status: 'completed' } });
+    const body = added + wsDelta + doneArgs + doneItem + completed({ output: [] });
+    expect(bufferedSseAnswer(responses, body)?.output).toMatchObject([{ call_id: 'call_1', name: 'ping', arguments: '{}', status: 'completed' }]);
+    expect(translate(responses, messages, body).json().content).toEqual([{ type: 'tool_use', id: 'call_1', name: 'ping', input: {} }]);
+
+    // Round-trip a live Chat stream with whitespace-only arguments through live Responses SSE -> bufferedSseAnswer.
+    const live = createStreamingAdapter({ from: chat, to: responses, fallbackModel: 'gpt-5' });
+    if (!live) throw new Error('expected streaming adapter');
+    live.adaptStart({ requestId: 'r', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
+    const chatFrames = [
+      `data: ${JSON.stringify({ id: 'c1', model: 'gpt-5', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_ws', type: 'function', function: { name: 'ping', arguments: '  ' } }] }, finish_reason: null }] })}\n\n`,
+      `data: ${JSON.stringify({ id: 'c1', model: 'gpt-5', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\n`,
+      'data: [DONE]\n\n',
+    ];
+    const emittedSse = chatFrames.flatMap((frame, index) =>
+      live.adaptChunk({ requestId: 'r', data: new TextEncoder().encode(frame), done: index === chatFrames.length - 1 }),
+    ).map((chunk) => new TextDecoder().decode(chunk.data)).join('');
+    expect(bufferedSseAnswer(responses, emittedSse)?.output).toMatchObject([{ call_id: 'call_ws', name: 'ping', arguments: '{}', status: 'completed' }]);
+  });
+
+  it('strips stale Content-Length and transfer/encoding headers when synthesizing SSE from a buffered answer', () => {
+    const upstream = {
+      requestId: 'r-stream-hdr',
+      statusCode: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': '42',
+        'Content-Encoding': 'gzip',
+        'Transfer-Encoding': 'chunked',
+        'Cache-Control': 'max-age=60',
+        'x-request-id': 'upstream-1',
+      },
+      body: new TextEncoder().encode(JSON.stringify({
+        id: 'chatcmpl-1',
+        model: 'gpt-5',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+      })),
+    };
+    const result = transformResponseWithOutcome(upstream, { from: chat, to: responses, streamRequested: true });
+    expect(result?.response.statusCode).toBe(200);
+    expect(result?.response.headers).toEqual({
+      'x-request-id': 'upstream-1',
+      'content-type': 'text/event-stream',
+      'cache-control': 'no-cache',
+    });
   });
 });

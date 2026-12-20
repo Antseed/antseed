@@ -21,7 +21,6 @@ import {
   headerValue,
   isCutStopReason,
   isNonEmptyString,
-  isPendingResponsesBody,
   isRecord,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
@@ -51,10 +50,6 @@ export interface ServiceApiResponseTransformResult {
    * with no text and no tool call under a normal finish reason (`endedWithoutAnswer`).
    */
   noAnswer?: boolean;
-  /** A synchronous translation cannot deliver a pending Responses job. Retrying would start another job. */
-  acceptedJob?: true;
-  /** The upstream Responses job was cancelled: neither a seller failure nor a completed answer. */
-  cancelled?: true;
 }
 
 type ResponseNormalizer = (
@@ -147,8 +142,6 @@ interface BufferedFailure {
   message: string;
   status?: number;
   error?: Record<string, unknown>;
-  acceptedJob?: true;
-  cancelled?: true;
 }
 
 const REQUEST_ERRORS = new Set([
@@ -223,15 +216,12 @@ function bufferedFailure(body: Record<string, unknown>, from: ServiceApiProtocol
     const status = from === 'anthropic-messages' ? MESSAGES_ERROR_STATUS.get(error.type) : openAIErrorStatus(error);
     const message = cancelled && !error.message && !body.message && typeof body.error !== 'string'
       ? 'The response was cancelled' : extractErrorMessage(body);
-    return { message, status, error, ...(cancelled ? { cancelled: true } : {}) };
+    return { message, status, error };
   }
   const invalid = { message: 'The upstream returned a body that does not contain an answer' };
   if (responses) {
     if (body.status === 'queued' || body.status === 'in_progress') {
-      // Only a job with an ID is one the client can still collect; without one it is a broken answer.
-      // A response in progress that says it runs in the foreground is no job to collect.
-      const message = `The upstream response is still ${body.status}`;
-      return isPendingResponsesBody(body) ? { message, acceptedJob: true } : { message };
+      return { message: `The upstream response is still ${body.status}` };
     }
     return Array.isArray(body.output) ? null : invalid;
   }
@@ -248,12 +238,10 @@ function bufferedFailure(body: Record<string, unknown>, from: ServiceApiProtocol
 function failedAnswer(
   response: SerializedHttpResponse,
   options: ServiceApiResponseTransformOptions,
-  { status = 502, message, error, acceptedJob, cancelled }: BufferedFailure,
+  { status = 502, message, error }: BufferedFailure,
 ): ServiceApiResponseTransformResult {
   return {
     response: transformErrorResponse({ ...response, statusCode: status }, { error: { ...error, message } }, options),
-    ...(acceptedJob ? { acceptedJob } : {}),
-    ...(cancelled ? { cancelled } : {}),
   };
 }
 
@@ -670,14 +658,14 @@ function normalizeOpenAIError(parsed: Record<string, unknown>): Record<string, u
   };
 }
 
-const BODY_HEADERS = ['content-type', 'content-length'];
+const BODY_HEADERS = ['content-type', 'content-length', 'content-encoding', 'transfer-encoding'];
 const ERROR_BODY_HEADERS = [...BODY_HEADERS, 'cache-control'];
 
 function withoutHeaders(headers: Record<string, string>, names: readonly string[]): Record<string, string> {
   return Object.fromEntries(Object.entries(headers).filter(([name]) => !names.includes(name.toLowerCase())));
 }
 
-/** The headers of an answer rewritten as JSON: no other casing of its type and no stale length. Its caching policy stays. */
+/** The headers of an answer rewritten as JSON: no other casing of its type and no stale length or encoding. Its caching policy stays. */
 function jsonHeaders(headers: Record<string, string>): Record<string, string> {
   return { ...withoutHeaders(headers, BODY_HEADERS), 'content-type': 'application/json' };
 }
@@ -687,6 +675,7 @@ function errorJsonHeaders(headers: Record<string, string>): Record<string, strin
   return { ...withoutHeaders(headers, ERROR_BODY_HEADERS), 'content-type': 'application/json' };
 }
 
+/** The headers of a buffered answer synthesized as SSE: strip stale framing headers before setting the stream type. */
 function streamHeaders(headers: Record<string, string>): Record<string, string> {
-  return { ...headers, 'content-type': 'text/event-stream', 'cache-control': 'no-cache' };
+  return { ...withoutHeaders(headers, ERROR_BODY_HEADERS), 'content-type': 'text/event-stream', 'cache-control': 'no-cache' };
 }

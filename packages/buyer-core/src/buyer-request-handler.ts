@@ -1,4 +1,4 @@
-import { errorEventStreamAsJson, nativeVideoDelivered, nativeVideoRoute, parseJsonObject, requestService } from '@antseed/api-adapter';
+import { errorEventStreamAsJson, nativeVideoDelivered, nativeVideoRoute, requestService } from '@antseed/api-adapter';
 import {
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
   ANTSEED_STREAMING_RESPONSE_HEADER,
@@ -246,12 +246,9 @@ export class BuyerRequestHandler {
     // The first frame's body of an error the seller streamed: the response keeps only the chunks after
     // it (those are what receipts and metering read), so the client's copy adds it back, once.
     const streamedErrorStartBodies = new WeakMap<SerializedHttpResponse, Uint8Array>();
-    const withStreamedErrorStart = (response: SerializedHttpResponse): SerializedHttpResponse => {
-      const startBody = streamedErrorStartBodies.get(response);
-      return startBody ? { ...response, body: concatChunks([startBody, response.body]) } : response;
-    };
     const adaptPeerResponse = (response: SerializedHttpResponse): SerializedHttpResponse => {
-      const clientCopy = withStreamedErrorStart(response);
+      const startBody = streamedErrorStartBodies.get(response);
+      const clientCopy = startBody ? { ...response, body: concatChunks([startBody, response.body]) } : response;
       // An error sent as an event stream is read as the JSON error it stands for before the peer-fault
       // check reads it: its code (a context_length_exceeded, a model_not_found) then survives, and the
       // client gets JSON, as from the standard API.
@@ -764,12 +761,11 @@ export class BuyerRequestHandler {
 
     // A control-plane call is never charged, so it is not named to the payment manager.
     const paidRequestId = negotiator ? req.requestId : undefined;
-    // Provider video APIs and relayed Anthropic billing errors may use HTTP 402
-    // for their own errors; only start Antseed payment negotiation for our contract.
+    // Provider video APIs may use HTTP 402 for their own errors; only start
+    // Antseed payment negotiation when the response is our payment contract.
     const startsPaymentNegotiation = (answer: SerializedHttpResponse): boolean => answer.statusCode === 402
       && Boolean(negotiator)
       && !externalSpendingAuth
-      && !isUpstreamBillingError402(withStreamedErrorStart(answer))
       && (!videoRoute || isPaymentRequired402(answer));
     const executeCountedRequest = async (): Promise<SerializedHttpResponse> => {
       bpm?.beginPaidRequest(peer.peerId);
@@ -1277,19 +1273,6 @@ function isPaymentRequired402(response: SerializedHttpResponse): boolean {
   } catch {
     return false;
   }
-}
-
-/**
- * True when a 402 body is a relayed Anthropic `billing_error` (the seller's own upstream
- * account is out of credit) rather than an Antseed payment challenge.
- */
-function isUpstreamBillingError402(response: SerializedHttpResponse): boolean {
-  if (response.statusCode !== 402) return false;
-  const parsed = parseJsonObject(errorEventStreamAsJson(response, 'anthropic-messages').body);
-  if (!parsed || parsed.type !== 'error') return false;
-  const error = parsed.error;
-  return typeof error === 'object' && error !== null && !Array.isArray(error)
-    && (error as Record<string, unknown>).type === 'billing_error';
 }
 
 /** Retries after a seller catch-up 402 (three attempts in total). */
