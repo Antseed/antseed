@@ -24,12 +24,11 @@ function records(value: unknown): Fields[] {
  */
 
 /**
- * Anthropic: a tool result keeps only its text blocks (`toStringContent`) and loses `is_error`; server
- * and MCP tool blocks are not carried.
+ * Anthropic: a tool result keeps only its text blocks (`toStringContent`); server and MCP tool blocks
+ * are not carried.
  */
 function anthropicContentDropped(content: Fields[]): boolean {
   for (const block of content) {
-    if (block.type === 'tool_result' && block.is_error === true) return true;
     if (block.type === 'container_upload' || block.type === 'document' || block.type === 'compaction'
       || block.type === 'search_result') return true;
     // The client's own `tool_use` and `tool_result` have no prefix.
@@ -60,6 +59,7 @@ function chatMessageDropped(message: Fields): boolean {
 const DROPPED_RESPONSES_ITEMS = new Set<unknown>([
   'item_reference', 'compaction', 'tool_search_output', 'mcp_list_tools', 'mcp_approval_request', 'mcp_approval_response',
 ]);
+const ALLOWED_RESPONSES_CALL_ITEMS = new Set<unknown>(['function_call', 'custom_tool_call', 'custom_tool_call_output']);
 
 /** Responses: a function output survives only as a string; compaction and other tools' calls and outputs are not carried. */
 function responsesItemDropped(item: Fields): boolean {
@@ -68,28 +68,23 @@ function responsesItemDropped(item: Fields): boolean {
   if (item.type === 'function_call_output') return item.output != null && typeof item.output !== 'string';
   if (item.type === 'function_call' && isNonEmptyString(item.namespace)) return true;
   if (DROPPED_RESPONSES_ITEMS.has(item.type)) return true;
-  if (typeof item.type === 'string' && item.type !== 'function_call' && /_call(_output)?$/.test(item.type)) return true;
+  if (typeof item.type === 'string' && !ALLOWED_RESPONSES_CALL_ITEMS.has(item.type) && /_call(_output)?$/.test(item.type)) return true;
   return records(item.content).some(part => part.type === 'input_file' || part.type === 'refusal'
     || (part.type === 'input_image' && isNonEmptyString(part.file_id)));
 }
 
 /** Only content slots are inspected. Tool arguments, schemas, annotations and citations are client data. */
 function hasNativeOnlyContent(from: ServiceApiProtocol, conversation: unknown): boolean {
+  // Foreign reasoning items and provider-signed or redacted thinking are dropped by contract so multi-turn threads keep translating.
   const items = records(conversation);
   if (from === 'openai-responses') return items.some(responsesItemDropped);
   if (from === 'openai-chat-completions') return items.some(chatMessageDropped);
   return items.some(message => anthropicContentDropped((asAnthropicContentBlocks(message.content) ?? []).filter(record)));
 }
 
-/**
- * No renderer carries `strict: true`, so a translated seller could break the schema. Responses defaults
- * `strict` to true and tries strict mode unless the tool says `strict: false`, so an omitted or null
- * `strict` counts as strict there. Chat and Messages default to non-strict. Toward Responses every tool
- * is sent `strict: false`.
- */
+/** No renderer carries `strict: true`, so a translated seller could break an explicit strict schema. */
 function isStrictTool(from: ServiceApiProtocol, tool: Fields): boolean {
-  if (from === 'openai-chat-completions') return record(tool.function) && tool.function.strict === true;
-  return from === 'openai-responses' ? tool.strict !== false : tool.strict === true;
+  return from === 'openai-chat-completions' ? record(tool.function) && tool.function.strict === true : tool.strict === true;
 }
 
 /** Only tools the model may call are judged. */
@@ -102,8 +97,9 @@ function toolRestriction(from: ServiceApiProtocol, body: Fields): string | null 
   if (typeof choice === 'string' && choice !== 'auto' && choice !== 'required') return 'tool_choice';
   const tools = records(body.tools);
   const nameOf = (tool: Fields) => chat && record(tool.function) ? tool.function.name : tool.name;
-  // The normalizers keep only function tools: a hosted, custom or namespace tool would vanish.
-  const hosted = (tool: Fields) => messages ? !isAnthropicClientToolType(tool.type) : tool.type !== 'function';
+  // Only client function tools survive translation; hosted and OpenAI `type: 'custom'` tools are dropped,
+  // not refused, under `auto` for Codex compatibility, and refused only when `tool_choice` forces them.
+  const nonClient = (tool: Fields) => messages ? !isAnthropicClientToolType(tool.type) : tool.type !== 'function';
   const any = choice === 'required' || (messages && record(choice) && choice.type === 'any');
   let active = tools;
   if (record(choice) && !any && !(messages && choice.type === 'auto')) {
@@ -113,10 +109,10 @@ function toolRestriction(from: ServiceApiProtocol, body: Fields): string | null 
     const chosen = typeof normalized === 'object' && isNonEmptyString(normalized.name) ? normalized.name : null;
     if (chosen === null) return 'tool_choice';
     active = tools.filter(tool => nameOf(tool) === chosen);
-    if (!active.length || active.some(hosted)) return 'tool_choice';
+    if (!active.length || active.some(nonClient)) return 'tool_choice';
   }
-  if (!messages && active.some(tool => tool.type === 'custom' || tool.type === 'namespace')) return 'tools';
-  if (active.some(hosted)) return any ? 'tool_choice' : 'tools';
+  if (!messages && active.some(tool => tool.type === 'namespace')) return 'tools';
+  if (any && active.some(nonClient)) return 'tool_choice';
   for (const tool of active) {
     if (isStrictTool(from, tool) || tool.defer_loading === true
       || (Array.isArray(tool.allowed_callers) && !tool.allowed_callers.includes('direct'))) return 'tools';
@@ -139,7 +135,7 @@ function outputRestriction(from: ServiceApiProtocol, body: Fields): string | nul
   return null;
 }
 
-/** Every rule here applies to every cross-protocol target; an image's `detail`, stop sequences and small output limits depend on the target. */
+/** Every rule here applies to every cross-protocol target; an image's `detail`, verbosity, stop sequences and small output limits depend on the target. */
 function unsupportedParameter(from: ServiceApiProtocol, body: Fields): string | null {
   const messages = from === 'anthropic-messages';
   const responses = from === 'openai-responses';
@@ -156,11 +152,6 @@ function unsupportedParameter(from: ServiceApiProtocol, body: Fields): string | 
     }
     // Translated answers always report empty logprobs (response and stream transforms).
     if (Array.isArray(body.include) && body.include.includes('message.output_text.logprobs')) return 'include';
-    // Translated answers always carry an empty reasoning `summary`, with or without encrypted reasoning.
-    if (record(body.reasoning)) {
-      if (isNonEmptyString(body.reasoning.summary)) return 'reasoning.summary';
-      if (isNonEmptyString(body.reasoning.generate_summary)) return 'reasoning.generate_summary';
-    }
     // Server-side compaction: no other API runs it.
     if (Array.isArray(body.context_management) && body.context_management.length > 0) return 'context_management';
   } else if (messages) {
@@ -246,6 +237,12 @@ function responsesOnlyParameter(from: TranslatedProtocol, fields: Fields): strin
   return null;
 }
 
+function messagesOnlyParameter(from: TranslatedProtocol, fields: Fields): string | null {
+  if (from === 'openai-chat-completions' && isNonEmptyString(fields.verbosity)) return 'verbosity';
+  if (from === 'openai-responses' && record(fields.text) && isNonEmptyString(fields.text.verbosity)) return 'text.verbosity';
+  return null;
+}
+
 /** Judges the request's path, then its method, then its body fields. */
 function inspectUntranslatableSource(from: TranslatedProtocol, request: SourceRequest, body?: Fields | null): SourceVerdict {
   // Only the generation endpoint itself translates; a subresource (`/compact`, `/count_tokens`, an id) never does.
@@ -260,7 +257,7 @@ function inspectUntranslatableSource(from: TranslatedProtocol, request: SourceRe
   const detail = imageDetailScope(from, fields[conversation]);
   return {
     param: detail === 'all' ? conversation : null,
-    messagesParam: detail === 'messages' ? conversation : null,
+    messagesParam: detail === 'messages' ? conversation : messagesOnlyParameter(from, fields),
     responsesParam: responsesOnlyParameter(from, fields),
   };
 }

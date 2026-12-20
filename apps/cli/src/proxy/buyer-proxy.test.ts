@@ -5773,7 +5773,7 @@ async function bytesSentToPeer(peer: PeerInfo, rawBody: string, path = '/v1/resp
 
 /** The body a pinned peer receives for a non-streamed Responses request for `model`. */
 async function bodySentToPeer(peer: PeerInfo, model: string, input: unknown[]): Promise<Record<string, unknown>> {
-  const raw = await bytesSentToPeer(peer, JSON.stringify({ model, input, tools: [{ type: 'function', name: 'run', parameters: { type: 'object' }, strict: false }] }))
+  const raw = await bytesSentToPeer(peer, JSON.stringify({ model, input, tools: [{ type: 'function', name: 'run', parameters: { type: 'object' } }] }))
   return JSON.parse(raw) as Record<string, unknown>
 }
 

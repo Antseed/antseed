@@ -206,7 +206,7 @@ describe('chat reasoning in a translated buffered Responses answer', () => {
 });
 
 const responsesBody = (input: unknown[], extra: Record<string, unknown> = {}): Record<string, unknown> =>
-  ({ model: 'example-model', input, tools: [{ type: 'function', name: 'run', parameters: { type: 'object' }, strict: false }], ...extra });
+  ({ model: 'example-model', input, tools: [{ type: 'function', name: 'run', parameters: { type: 'object' } }], ...extra });
 
 const responsesRequest = (body: Record<string, unknown>) => ({
   requestId: 'r',
@@ -331,6 +331,18 @@ describe('Responses reasoning sent back to a chat model', () => {
     const messages = toChatMessages([opaque, user, REASONING_ITEM, user, answer]).messages as Array<Record<string, unknown>>;
 
     expect(messages.some((m) => 'reasoning_content' in m)).toBe(false);
+  });
+
+  it('translates a tool turn after foreign encrypted reasoning without sending reasoning_content', () => {
+    const opaque = { type: 'reasoning', id: 'rs_provider', summary: [], encrypted_content: 'gAAAA-opaque' };
+    const messages = toChatMessages([user, opaque, fnCall, fnOutput]).messages as Array<Record<string, unknown>>;
+
+    expect(messages[1]).toEqual({
+      role: 'assistant',
+      content: null,
+      tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'run', arguments: '{"cmd":"df"}' } }],
+    });
+    expect(messages[2]).toEqual({ role: 'tool', tool_call_id: 'call_1', content: '40%' });
   });
 
   it('sends no reasoning to an Anthropic seller', () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createRequestTranslationChecker, detectRequestServiceApiProtocol, selectTargetProtocolForRequest, transformRequest, transformRequestWithOutcome, untranslatableRequest } from '../src/index.js';
+import { createRequestTranslationChecker, detectRequestServiceApiProtocol, renderRequestBodyAsOpenAIChat, selectTargetProtocolForRequest, transformRequest, transformRequestWithOutcome, untranslatableRequest } from '../src/index.js';
 import { renderCanonicalRequestToOpenAIResponsesBody } from '../src/canonical.js';
 
 const paths = {
@@ -38,9 +38,7 @@ const inlinePdfDocument = { type: 'document', source: { type: 'base64', media_ty
 const image = { type: 'image', source: { type: 'url', url: 'https://example.com/picture.png' } };
 const searchResult = { type: 'search_result', source: 'https://example.com', title: 'Example', content: [{ type: 'text', text: 'fact' }] };
 const refusal = { type: 'refusal', refusal: 'cannot comply' };
-/** Responses defaults `strict` to true, so a tool meant to translate says `strict: false`. */
-const fn = { type: 'function', name: 'read', parameters: { type: 'object' }, strict: false };
-const defaultStrictFn = { type: 'function', name: 'read', parameters: { type: 'object' } };
+const fn = { type: 'function', name: 'read', parameters: { type: 'object' } };
 const chatFn = { type: 'function', function: { name: 'read', parameters: { type: 'object' } } };
 const schema = { type: 'json_schema', json_schema: { name: 'answer', schema: { type: 'object' } } };
 const messagesFn = { name: 'read', input_schema: { type: 'object' } };
@@ -94,9 +92,6 @@ const cases: [Protocol, string, Record<string, unknown>][] = [
   [responses, 'input', { input: [{ type: 'function_call_output', call_id: 'a', output: [remoteFile] }] }],
   [responses, 'input', { input: [{ type: 'function_call_output', call_id: 'a', output: [{ type: 'input_text', text: 'ok' }] }] }],
   [responses, 'input', { input: [{ type: 'function_call_output', call_id: 'a', output: [{ type: 'input_image', image_url: 'https://example.com/a.png' }] }] }],
-  [responses, 'input', { input: [{ type: 'custom_tool_call_output', call_id: 'a', output: [{ type: 'input_file', file_data: 'YWJj' }] }] }],
-  [responses, 'input', { input: [{ type: 'custom_tool_call_output', call_id: 'a', output: 'ok' }] }],
-  [responses, 'input', { input: [{ type: 'custom_tool_call', call_id: 'a', name: 'write', input: 'text' }] }],
   [responses, 'input', { input: [{ type: 'local_shell_call_output', call_id: 'a', output: 'ok' }] }],
   [responses, 'input', { input: [{ type: 'compaction', encrypted_content: 'opaque' }] }],
   // The hub reads no `namespace` from a call and no refusal from the history.
@@ -115,8 +110,6 @@ const cases: [Protocol, string, Record<string, unknown>][] = [
   [responses, 'text.format', { text: { format: { type: 'json_schema', name: 'answer', schema: { type: 'object' } } } }],
   [responses, 'grammar', { grammar }],
   // Tools the hub would strip.
-  [responses, 'tools', { tools: [{ type: 'custom', name: 'write', format: grammar }] }],
-  [responses, 'tools', { tools: [{ type: 'custom', name: 'write' }] }],
   [responses, 'tools', { tools: [{ type: 'namespace', name: 'files', tools: [fn] }] }],
   [responses, 'tools', { tools: [{ type: 'namespace', name: 'files', tools: [] }], tool_choice: 'required' }],
   [responses, 'tools', { tools: [{ type: 'namespace', name: 'files', defer_loading: true, tools: [fn] }] }],
@@ -143,14 +136,10 @@ const cases: [Protocol, string, Record<string, unknown>][] = [
   [responses, 'tool_choice', { tools: [fn], tool_choice: { type: 'function', name: '' } }],
   [responses, 'tool_choice', { tools: [fn], tool_choice: { type: 'function', name: '  ' } }],
   [chat, 'tool_choice', { tools: [chatFn], tool_choice: 'any' }],
-  // A hosted tool the model may call: the hub would drop it, or ask the client to run it.
-  [responses, 'tools', { tools: [{ type: 'web_search' }] }],
-  [responses, 'tools', { tools: [{ type: 'web_search' }], tool_choice: 'auto' }],
-  [responses, 'tools', { tools: [{ type: 'web_search' }, fn], tool_choice: 'auto' }],
+  // A hosted or custom tool forced by `tool_choice`: the hub would drop it and lose the demand.
   [responses, 'tool_choice', { tools: [{ type: 'web_search' }, fn], tool_choice: 'required' }],
-  [messages, 'tools', { tools: [hostedSearch] }],
-  [messages, 'tools', { tools: [hostedSearch], tool_choice: { type: 'auto' } }],
-  [messages, 'tools', { tools: [hostedSearch, messagesFn], tool_choice: { type: 'auto' } }],
+  [responses, 'tool_choice', { tools: [{ type: 'custom', name: 'apply_patch' }], tool_choice: 'required' }],
+  [chat, 'tool_choice', { tools: [{ type: 'custom', custom: { name: 'write' } }], tool_choice: 'required' }],
   [messages, 'tool_choice', { tools: [hostedSearch, messagesFn], tool_choice: { type: 'any' } }],
   [messages, 'tool_choice', { tools: [hostedSearch, messagesFn], tool_choice: { type: 'tool', name: 'web_search' } }],
   // A strict schema the model may use: no renderer carries `strict`.
@@ -180,8 +169,6 @@ const cases: [Protocol, string, Record<string, unknown>][] = [
   [chat, 'messages', { messages: [...user('read it'), { role: 'assistant', content: null, function_call: { name: 'read', arguments: '{}' } }] }],
   [chat, 'messages', { messages: [...user('read it'), { role: 'function', name: 'read', content: 'ok' }] }],
   [chat, 'n', { n: 2 }],
-  [chat, 'tools', { tools: [{ type: 'custom', custom: { name: 'write', format: grammar } }] }],
-  [chat, 'tools', { tools: [{ type: 'custom', custom: { name: 'write' } }] }],
   [chat, 'tool_choice', { tools: [chatFn], tool_choice: { type: 'custom', custom: { name: 'write' } } }],
   [chat, 'logit_bias', { logit_bias: { '42': -100 } }],
   [chat, 'logprobs', { logprobs: true }],
@@ -207,11 +194,6 @@ const cases: [Protocol, string, Record<string, unknown>][] = [
   [messages, 'messages', { messages: user([{ type: 'tool_result', tool_use_id: 'a', content: [storedDocument] }]) }],
   [messages, 'messages', { messages: user([{ type: 'tool_result', tool_use_id: 'a', content: [{ type: 'text', text: 'see' }, image] }]) }],
   [messages, 'messages', { messages: user([{ type: 'tool_result', tool_use_id: 'a', content: image }]) }],
-  // A tool failure: no translation carries `is_error`, whatever the result holds.
-  ...[{ content: 'failed' }, { content: '' }, { content: [] }, {}].map((content): [Protocol, string, Record<string, unknown>] =>
-    [messages, 'messages', { messages: user([{ type: 'tool_result', tool_use_id: 'a', is_error: true, ...content }]) }]),
-  [messages, 'messages', { messages: user({ type: 'tool_result', tool_use_id: 'a', is_error: true }) }],
-  [messages, 'messages', { messages: user({ type: 'tool_result', tool_use_id: 'a', content: 'failed', is_error: true }) }],
   [messages, 'messages', { messages: user([searchResult, { type: 'text', text: 'What does it say?' }]) }],
   [messages, 'messages', { messages: user([{ type: 'container_upload', file_id: 'file_a' }]) }],
   [messages, 'messages', { messages: [{ role: 'assistant', content: [{ type: 'compaction', content: 'summary' }] }] }],
@@ -425,47 +407,89 @@ describe('native-only requests', () => {
     }
   });
 
-  it('translates a Responses tool to Chat and Messages only when it says `strict: false`', () => {
+  it('translates Responses tools omitting `strict` or setting `strict: null` or `false`, while refusing explicit `strict: true`', () => {
     const parameters = { type: 'object', properties: { path: { type: 'string' }, limit: { type: 'integer' } }, required: ['path'] };
+    for (const tool of [{ ...fn, parameters }, { ...fn, parameters, strict: null }, { ...fn, parameters, strict: false }]) {
+      for (const to of [chat, messages] as const) {
+        expect(untranslatableRequest(responses, to, request(responses, { tools: [tool] }))).toBeNull();
+        expect(JSON.stringify(translate(responses, { tools: [tool] }, to).tools)).toContain(JSON.stringify(parameters));
+      }
+    }
     for (const to of [chat, messages] as const) {
-      expect(JSON.stringify(translate(responses, { tools: [{ ...fn, parameters }] }, to).tools)).toContain(JSON.stringify(parameters));
-      expect(untranslatableRequest(responses, to, request(responses, { tools: [{ ...defaultStrictFn, parameters }] }))).toMatchObject({ param: 'tools' });
+      expect(untranslatableRequest(responses, to, request(responses, { tools: [{ ...fn, parameters, strict: true }] })))
+        .toMatchObject({ code: 'native_protocol_required', param: 'tools' });
     }
   });
 
-  it('keeps a Responses tool with no `strict: false` on Responses, since Responses makes it strict', () => {
-    const closed = {
-      type: 'object', properties: { mode: { type: 'string', enum: ['read', 'write'] } }, required: ['mode'], additionalProperties: false,
+  it('still translates Codex Responses requests with web_search, reasoning summary, custom apply_patch and standard function tools', () => {
+    const codexFields = {
+      reasoning: { effort: 'high', summary: 'auto' },
+      tool_choice: 'auto',
+      tools: [
+        { type: 'web_search' },
+        { type: 'custom', name: 'apply_patch', format: grammar },
+        { type: 'function', name: 'shell_command', parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } },
+      ],
+      input: [
+        ...user('patch the file'),
+        { type: 'custom_tool_call', call_id: 'call_p', name: 'apply_patch', input: '*** Begin Patch\n*** End Patch' },
+        { type: 'custom_tool_call_output', call_id: 'call_p', output: 'Success' },
+        ...user('run tests'),
+      ],
     };
-    const open = { type: 'object', properties: { path: { type: 'string' }, limit: { type: 'integer' } }, required: ['path'] };
-    for (const fields of [
-      { tools: [{ ...defaultStrictFn, parameters: closed }], tool_choice: { type: 'function', name: 'read' }, parallel_tool_calls: false },
-      { tools: [{ ...defaultStrictFn, parameters: open }] },
-      { tools: [{ type: 'function', name: 'read' }] },
-      { tools: [{ ...defaultStrictFn, strict: null }] },
-    ]) {
-      const req = request(responses, fields);
-      expect(untranslatableRequest(responses, responses, req)).toBeNull();
-      expect(transformRequest(req, { from: responses, to: responses })?.request).toBe(req);
-      for (const to of [chat, messages] as const) {
-        expect(untranslatableRequest(responses, to, req), `${JSON.stringify(fields)} toward ${to}`).toMatchObject({ code: 'native_protocol_required', param: 'tools' });
-        expect(transformRequest(req, { from: responses, to })).toBeNull();
-      }
+    const req = request(responses, codexFields);
+    expect(untranslatableRequest(responses, chat, req)).toBeNull();
+    const chatBody = translate(responses, codexFields, chat);
+    expect(chatBody.reasoning_effort).toBe('high');
+    expect(chatBody.tools).toMatchObject([{ type: 'function', function: { name: 'shell_command' } }]);
+    expect(untranslatableRequest(responses, messages, req)).toBeNull();
+  });
+
+  it('still translates Claude Code Messages requests with failed tool results and hosted tools under auto', () => {
+    const claudeFields = {
+      tools: [hostedSearch, messagesFn],
+      tool_choice: { type: 'auto' },
+      messages: [
+        ...user('run tests'),
+        { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'read', input: {} }] },
+        ...user([{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'exit code 1', is_error: true }]),
+      ],
+    };
+    const req = request(messages, claudeFields);
+    for (const to of [chat, responses] as const) {
+      expect(untranslatableRequest(messages, to, req)).toBeNull();
+      expect(JSON.stringify(translate(messages, claudeFields, to))).toContain('exit code 1');
     }
   });
 
-  it('translates a default-strict Responses tool the model may not call', () => {
-    const write = { ...defaultStrictFn, name: 'write' };
-    for (const [fields, expected] of [
-      [{ tools: [defaultStrictFn], tool_choice: 'none' }, disabledChoice],
-      [{ tools: [write, fn], tool_choice: { type: 'function', name: 'read' } }, forcedReadChoice],
-    ] as const) {
-      for (const to of [chat, messages] as const) {
-        expect(untranslatableRequest(responses, to, request(responses, fields)), `${JSON.stringify(fields)} toward ${to}`).toBeNull();
-        expect(transformRequest(request(responses, fields), { from: responses, to })).not.toBeNull();
-        expect(translate(responses, fields, to).tool_choice, `${JSON.stringify(fields)} toward ${to}`).toEqual(expected[to]);
-      }
-    }
+  it('still translates foreign native reasoning and provider-signed or redacted thinking by contract', () => {
+    const foreignReasoning = request(responses, {
+      input: [
+        ...user('check status'),
+        { type: 'reasoning', id: 'rs_provider', summary: [], encrypted_content: 'gAAAA-opaque' },
+        { type: 'function_call', call_id: 'call_1', name: 'read', arguments: '{}' },
+        { type: 'function_call_output', call_id: 'call_1', output: 'ok' },
+      ],
+    });
+    expect(untranslatableRequest(responses, chat, foreignReasoning)).toBeNull();
+    expect(transformRequest(foreignReasoning, { from: responses, to: chat })).not.toBeNull();
+
+    const signedThinking = request(messages, {
+      messages: [
+        ...user('check status'),
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'earlier thoughts', signature: 'EqQBCkYIBxgCKkA2b3Vy' },
+            { type: 'redacted_thinking', data: 'opaque' },
+            { type: 'text', text: 'Done.' },
+          ],
+        },
+        ...user('next'),
+      ],
+    });
+    expect(untranslatableRequest(messages, chat, signedThinking)).toBeNull();
+    expect(transformRequest(signedThinking, { from: messages, to: chat })).not.toBeNull();
   });
 
   describe('image detail', () => {
@@ -619,28 +643,63 @@ describe('native-only requests', () => {
     });
   });
 
-  describe('reasoning summaries', () => {
-    it.each([
-      ['reasoning.summary', { reasoning: { summary: 'auto' } }],
-      ['reasoning.summary', { reasoning: { summary: 'concise' } }],
-      ['reasoning.summary', { reasoning: { effort: 'high', summary: 'detailed' } }],
-      ['reasoning.summary', { reasoning: { summary: 'auto' }, include: ['reasoning.encrypted_content'] }],
-      ['reasoning.generate_summary', { reasoning: { generate_summary: 'concise' } }],
-    ])('keeps an explicit %s on Responses (%#)', (param, fields) => {
-      const req = request(responses, fields);
-      expect(transformRequest(req, { from: responses, to: responses })?.request).toBe(req);
-      for (const to of [chat, messages] as const) {
-        expect(untranslatableRequest(responses, to, req)).toMatchObject({ code: 'native_protocol_required', param });
-        expect(transformRequest(req, { from: responses, to })).toBeNull();
+  describe('verbosity', () => {
+    it('preserves explicit verbosity between Responses and Chat, with or without plain text format', () => {
+      for (const level of ['low', 'medium', 'high']) {
+        for (const text of [{ verbosity: level }, { format: { type: 'text' }, verbosity: level }]) {
+          expect(untranslatableRequest(responses, chat, request(responses, { text }))).toBeNull();
+          expect(translate(responses, { text }, chat).verbosity).toBe(level);
+          expect(renderRequestBodyAsOpenAIChat(responses, { model: 'model-a', input: 'continue', text })?.verbosity).toBe(level);
+        }
+        for (const fields of [{ verbosity: level }, { verbosity: level, response_format: { type: 'text' } }]) {
+          expect(untranslatableRequest(chat, responses, request(chat, fields))).toBeNull();
+          expect(translate(chat, fields, responses).text).toEqual({ verbosity: level });
+        }
       }
     });
 
-    it('translates reasoning that asks for no summary and keeps its effort', () => {
-      for (const reasoning of [{ effort: 'high' }, { effort: 'high', summary: null }, { effort: 'high', summary: '' }]) {
-        expect(untranslatableRequest(responses, chat, request(responses, { reasoning }))).toBeNull();
-        expect(translate(responses, { reasoning }, chat).reasoning_effort).toBe('high');
-        expect(untranslatableRequest(responses, messages, request(responses, { reasoning }))).toBeNull();
-        expect(transformRequest(request(responses, { reasoning }), { from: responses, to: messages })).not.toBeNull();
+    it('keeps explicit verbosity off Anthropic Messages, which has no equivalent', () => {
+      for (const level of ['low', 'medium', 'high']) {
+        for (const text of [{ verbosity: level }, { format: { type: 'text' }, verbosity: level }]) {
+          const req = request(responses, { text });
+          expect(transformRequest(req, { from: responses, to: responses })?.request).toBe(req);
+          expect(untranslatableRequest(responses, messages, req)).toMatchObject({ code: 'native_protocol_required', param: 'text.verbosity' });
+          expect(transformRequest(req, { from: responses, to: messages })).toBeNull();
+        }
+        for (const fields of [{ verbosity: level }, { verbosity: level, response_format: { type: 'text' } }]) {
+          const req = request(chat, fields);
+          expect(transformRequest(req, { from: chat, to: chat })?.request).toBe(req);
+          expect(untranslatableRequest(chat, messages, req)).toMatchObject({ code: 'native_protocol_required', param: 'verbosity' });
+          expect(transformRequest(req, { from: chat, to: messages })).toBeNull();
+        }
+      }
+    });
+
+    it('ignores omitted, null, empty, whitespace and non-string verbosity values', () => {
+      for (const text of [undefined, null, 'low', {}, { format: { type: 'text' } }, { verbosity: null }, { verbosity: '' }, { verbosity: '   ' }, { verbosity: 3 }]) {
+        const fields = text === undefined ? {} : { text };
+        for (const to of [chat, messages] as const) {
+          expect(untranslatableRequest(responses, to, request(responses, fields)), JSON.stringify(fields)).toBeNull();
+          expect(translate(responses, fields, to)).not.toHaveProperty('verbosity');
+        }
+      }
+      for (const verbosity of [undefined, null, '', '   ', 3, true, {}]) {
+        const fields = verbosity === undefined ? {} : { verbosity };
+        for (const to of [responses, messages] as const) {
+          expect(untranslatableRequest(chat, to, request(chat, fields)), JSON.stringify(fields)).toBeNull();
+          expect(translate(chat, fields, to)).not.toHaveProperty('text');
+        }
+      }
+    });
+
+    it('keeps structured output-format refusals ahead of verbosity', () => {
+      const responsesReq = request(responses, { text: { format: { type: 'json_schema', name: 'answer', schema: { type: 'object' } }, verbosity: 'low' } });
+      for (const to of [chat, messages] as const) {
+        expect(untranslatableRequest(responses, to, responsesReq)).toMatchObject({ code: 'native_protocol_required', param: 'text.format' });
+      }
+      const chatReq = request(chat, { response_format: { type: 'json_object' }, verbosity: 'low' });
+      for (const to of [responses, messages] as const) {
+        expect(untranslatableRequest(chat, to, chatReq)).toMatchObject({ code: 'native_protocol_required', param: 'response_format' });
       }
     });
   });

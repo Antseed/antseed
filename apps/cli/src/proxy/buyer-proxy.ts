@@ -2235,15 +2235,15 @@ export class BuyerProxy {
     }
     // A peer's other offers are judged here too, so one the gateway's policy or the buyer's peer lists rule out
     // must not set the cached-price preference that lowers the effective trust of an offer they allow.
-    const comparable = input.diagnosticRoutes
-      ? routeCandidates.filter((candidate) => {
-        const reasons = requestPolicy && effectivePolicy ? evaluateGateway(requestPolicy, candidate).reasons : []
-        if (routingPreferences && !isModelRoutePeerAllowed(candidate.peerId, routingPreferences)) reasons.push(buyerConfigReason('outside buyer peer lists'))
-        if (reasons.length === 0) return true
-        verdicts.get(candidate.peerId)?.reasons.push(...reasons)
-        return false
-      })
-      : routeCandidates
+    const comparable = routeCandidates.flatMap((candidate) => {
+      const gateway = requestPolicy && effectivePolicy ? evaluateGateway(requestPolicy, candidate) : null
+      if (!input.diagnosticRoutes) return [{ ...candidate, gateway }]
+      const reasons = [...(gateway?.reasons ?? [])]
+      if (routingPreferences && !isModelRoutePeerAllowed(candidate.peerId, routingPreferences)) reasons.push(buyerConfigReason('outside buyer peer lists'))
+      if (reasons.length === 0) return [{ ...candidate, gateway }]
+      verdicts.get(candidate.peerId)?.reasons.push(...reasons)
+      return []
+    })
     const preferCachedPricing = comparable.some((candidate) => candidate.hasCachedInputPricing)
     const ranked = comparable.map((candidate) => {
       const health = this._peerHealth.get(candidate.peer.peerId)
@@ -2272,9 +2272,10 @@ export class BuyerProxy {
       // policy exactly when excluded by either level.
       const buyerPreferences = this._buyerPreferencePolicy()
       const allowed = ranked.filter((candidate) => {
-        const { facts, reasons } = evaluateGateway(requestPolicy, candidate)
+        if (!candidate.gateway) return false
+        const reasons = [...candidate.gateway.reasons]
         addBuyerConfigReasons(reasons, policyExclusionReasons(buyerPreferences, {
-          ...facts, trustScore: modelRouteReputationScore(candidate), trustPenalty: trustPenalty(candidate),
+          ...candidate.gateway.facts, trustScore: modelRouteReputationScore(candidate), trustPenalty: trustPenalty(candidate),
         }))
         if (reasons.length === 0) return true
         verdicts.get(candidate.peerId)?.reasons.push(...reasons)

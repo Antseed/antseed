@@ -8,7 +8,7 @@ import {
   extractReportedUsage,
   hasReasoningText,
   isAnthropicClientToolType,
-  isNonEmptyString as isMarkableText,
+  isNonEmptyString,
   mapFinishReasonToAnthropicStopReason,
   normalizeToolChoice,
   openAIChatFinishReason,
@@ -163,6 +163,7 @@ export interface CanonicalLlmRequest {
   input: CanonicalInputItem[];
   maxOutputTokens?: number;
   reasoningEffort?: string;
+  verbosity?: string;
   temperature?: number;
   topP?: number;
   stop?: string | string[];
@@ -281,7 +282,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
         if (isAssistantMessageWithToolCalls(previous)) {
           appendAssistantMessageParts(previous, item.content, markedPartIndices, markedPartTtls);
           addReasoningContent(previous, reasoningOf(item));
-          if (markedPartIndices === undefined && item.content.some((part) => part.type === 'text' && isMarkableText(part.text))) {
+          if (markedPartIndices === undefined && item.content.some((part) => part.type === 'text' && isNonEmptyString(part.text))) {
             markIfBreakpoint(previous, index);
           }
           continue;
@@ -335,6 +336,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
   };
   if (typeof request.maxOutputTokens === 'number') body.max_tokens = request.maxOutputTokens;
   if (request.reasoningEffort !== undefined) body.reasoning_effort = request.reasoningEffort;
+  if (request.verbosity !== undefined) body.verbosity = request.verbosity;
   if (typeof request.temperature === 'number') body.temperature = request.temperature;
   if (typeof request.topP === 'number') body.top_p = request.topP;
   if (request.stop !== undefined) body.stop = request.stop;
@@ -411,6 +413,7 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
   };
   if (typeof request.maxOutputTokens === 'number') body.max_output_tokens = request.maxOutputTokens;
   if (request.reasoningEffort !== undefined) body.reasoning = { effort: request.reasoningEffort };
+  if (request.verbosity !== undefined) body.text = { verbosity: request.verbosity };
   if (typeof request.temperature === 'number') body.temperature = request.temperature;
   if (typeof request.topP === 'number') body.top_p = request.topP;
   const tools = renderCanonicalToolsToOpenAIResponses(request.tools);
@@ -509,18 +512,18 @@ function renderSystemContentToOpenAIChat(
   if (!breakpoints?.instructions) return instructions;
   if (breakpoints.instructionBlocks !== undefined && breakpoints.instructionBlocks.join('\n') === instructions) {
     const marked = new Set(breakpoints.instructionBlockIndices ?? []);
-    const hasMarkable = breakpoints.instructionBlocks.some((text, index) => marked.has(index) && isMarkableText(text));
+    const hasMarkable = breakpoints.instructionBlocks.some((text, index) => marked.has(index) && isNonEmptyString(text));
     if (!hasMarkable) return instructions;
     const parts: Array<Record<string, unknown>> = [];
     for (const [index, text] of breakpoints.instructionBlocks.entries()) {
       if (text.length > 0) {
-        const isMarked = marked.has(index) && isMarkableText(text);
+        const isMarked = marked.has(index) && isNonEmptyString(text);
         parts.push(chatTextPart(text, isMarked, isMarked ? markerTtlAt(breakpoints.instructionBlockTtls, index) : undefined));
       }
     }
     return parts;
   }
-  return isMarkableText(instructions)
+  return isNonEmptyString(instructions)
     ? [chatTextPart(instructions, true, lastMarkerTtl(breakpoints.instructionBlockIndices, breakpoints.instructionBlockTtls))]
     : instructions;
 }
@@ -566,7 +569,7 @@ function markChatMessageCacheControl(
   ttl?: CanonicalCacheControlTtl,
 ): void {
   if (typeof message.content === 'string') {
-    if (isMarkableText(message.content)) {
+    if (isNonEmptyString(message.content)) {
       message.content = [chatTextPart(message.content, true, ttl)];
     }
     return;
@@ -576,7 +579,7 @@ function markChatMessageCacheControl(
     const part: unknown = message.content[index];
     if (!part || typeof part !== 'object' || Array.isArray(part)) continue;
     const record = part as Record<string, unknown>;
-    if (record.type === 'text' && isMarkableText(record.text)) {
+    if (record.type === 'text' && isNonEmptyString(record.text)) {
       if (!Object.hasOwn(record, 'cache_control')) record.cache_control = ephemeralCacheControl(ttl);
       return;
     }
@@ -849,6 +852,7 @@ export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): C
   if (typeof body.reasoning_effort === 'string' && body.reasoning_effort.length > 0) {
     request.reasoningEffort = body.reasoning_effort;
   }
+  if (isNonEmptyString(body.verbosity)) request.verbosity = body.verbosity;
   if (typeof body.temperature === 'number') request.temperature = body.temperature;
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (typeof body.stop === 'string' || Array.isArray(body.stop)) request.stop = body.stop as string | string[];
@@ -944,6 +948,10 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
     if (typeof effort === 'string' && effort.length > 0) {
       request.reasoningEffort = effort;
     }
+  }
+  if (body.text && typeof body.text === 'object' && !Array.isArray(body.text)) {
+    const verbosity = (body.text as Record<string, unknown>).verbosity;
+    if (isNonEmptyString(verbosity)) request.verbosity = verbosity;
   }
   if (typeof body.temperature === 'number') request.temperature = body.temperature;
   if (typeof body.top_p === 'number') request.topP = body.top_p;
@@ -1347,7 +1355,7 @@ function renderCanonicalContentToOpenAIChat(
   const textOnly = options.textOnly === true;
   const marked = markedPartIndices !== undefined ? new Set(markedPartIndices) : undefined;
   const hasMarkableText = marked !== undefined && content.some((part, index) => (
-    part.type === 'text' && marked.has(index) && isMarkableText(part.text)
+    part.type === 'text' && marked.has(index) && isNonEmptyString(part.text)
   ));
   if (!hasMarkableText && (textOnly || !content.some((part) => part.type === 'image'))) {
     return textFromCanonicalContent(content);
@@ -1356,7 +1364,7 @@ function renderCanonicalContentToOpenAIChat(
   for (const [index, part] of content.entries()) {
     if (part.type === 'text') {
       if (part.text.length > 0) {
-        const isMarked = hasMarkableText && marked!.has(index) && isMarkableText(part.text);
+        const isMarked = hasMarkableText && marked!.has(index) && isNonEmptyString(part.text);
         rendered.push(chatTextPart(part.text, isMarked, isMarked ? markerTtlAt(markedPartTtls, index) : undefined));
       }
       continue;
@@ -1517,7 +1525,7 @@ function normalizeAnthropicSystemBlocks(
     const text = toStringContent(entry);
     if (text.length === 0) continue;
     blocks.push(text);
-    if (!isMarkableText(text)) continue;
+    if (!isNonEmptyString(text)) continue;
     const marker = anthropicCacheControlOf(entry);
     if (!marker) continue;
     const blockIndex = blocks.length - 1;
@@ -1651,7 +1659,7 @@ function appendAnthropicContentBlocks(
     const text = toStringContent(block);
     if (text.length > 0) {
       contentParts.push({ type: 'text', text });
-      if (isMarkableText(text)) recordPartMarker(contentParts.length - 1, anthropicCacheControlOf(block));
+      if (isNonEmptyString(text)) recordPartMarker(contentParts.length - 1, anthropicCacheControlOf(block));
     }
   }
 

@@ -8,7 +8,7 @@ import { parseSseBuffer } from '../src/utils.js';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-const EXEC_TOOL = { type: 'function', name: 'run', description: 'Run a command', parameters: { type: 'object' }, strict: false };
+const EXEC_TOOL = { type: 'function', name: 'run', description: 'Run a command', parameters: { type: 'object' } };
 
 function responsesRequest(body: Record<string, unknown>): SerializedHttpRequest {
   return {
@@ -134,7 +134,7 @@ describe('Responses request sent to a chat model', () => {
   });
 
   it('passes a client tool named final_answer through', () => {
-    const finalAnswer = { type: 'function', name: 'final_answer', description: 'Report the result', parameters: { type: 'object' }, strict: false };
+    const finalAnswer = { type: 'function', name: 'final_answer', description: 'Report the result', parameters: { type: 'object' } };
     const body = toChat({ input: [user('Hi.')], tools: [EXEC_TOOL, finalAnswer] });
 
     expect(body.tools).toEqual([
