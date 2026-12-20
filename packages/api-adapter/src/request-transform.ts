@@ -104,16 +104,19 @@ export function transformRequest(
 
   const normalized = normalize(body);
   const streamRequested = options.streamRequested ?? normalized.stream;
+  const responseMetadata = {
+    streamRequested,
+    requestedModel: normalized.model,
+    includeReasoning: requestsReasoningState(options.from, body),
+    structuredOutput: normalized.responseFormat !== undefined,
+  };
   if (options.from === options.to) {
     const repairedBody = options.from === 'openai-responses'
       ? repairLegacyResponsesItemIds(body)
       : null;
     return {
       request: repairedBody ? { ...request, body: encodeJson(repairedBody) } : request,
-      streamRequested,
-      requestedModel: normalized.model,
-      includeReasoning: requestsReasoningState(options.from, body),
-      structuredOutput: normalized.responseFormat !== undefined,
+      ...responseMetadata,
     };
   }
 
@@ -136,10 +139,7 @@ export function transformRequest(
       headers: transformedHeaders,
       body: encodeJson(transformedBody),
     },
-    streamRequested,
-    requestedModel: normalized.model,
-    includeReasoning: requestsReasoningState(options.from, body),
-    structuredOutput: normalized.responseFormat !== undefined,
+    ...responseMetadata,
   };
 }
 

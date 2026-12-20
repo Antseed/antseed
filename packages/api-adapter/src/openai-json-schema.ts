@@ -1,4 +1,5 @@
 import {
+  COMMON_STRICT_STRING_FORMATS,
   declaresShape,
   isSchemaObject,
   MAX_SCHEMA_TRAVERSAL_DEPTH,
@@ -10,8 +11,6 @@ import {
 const MAX_OBJECT_DEPTH = 10;
 // OpenAI strict mode's size limits, counted across the schema and its definitions.
 const LIMITS = { enumValues: 1_000, properties: 5_000, characters: 120_000, largeEnumValues: 250, largeEnumCharacters: 15_000 };
-// The string formats OpenAI strict mode supports. Messages also takes `uri`, which is not one of them.
-const formats = new Set(['date-time', 'time', 'date', 'duration', 'email', 'hostname', 'ipv4', 'ipv6', 'uuid']);
 // JSON Schema keywords OpenAI strict mode rejects. Unfamiliar extension keywords stay allowed.
 const unsupported = new Set([
   'allOf', 'oneOf', 'not', 'if', 'then', 'else', 'default',
@@ -76,7 +75,7 @@ export function isOpenAIStrictSchema(root: Schema): boolean {
       used.characters += characters;
     }
     if (typeof node.const === 'string') used.characters += node.const.length;
-    if (node.format !== undefined && (typeof node.format !== 'string' || !formats.has(node.format))) return null;
+    if (node.format !== undefined && (typeof node.format !== 'string' || !COMMON_STRICT_STRING_FORMATS.has(node.format))) return null;
     let below = 0;
     const include = (height: number | null) => {
       if (height !== null) below = Math.max(below, height);

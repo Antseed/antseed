@@ -36,3 +36,8 @@ export function schemaDefinitions(root: Schema): Map<string, Schema> | null {
 
 /** Bounds recursion through deeply nested request bodies and chains of references. */
 export const MAX_SCHEMA_TRAVERSAL_DEPTH = 128;
+
+/** String formats accepted by both OpenAI and Anthropic strict JSON Schema subsets. */
+export const COMMON_STRICT_STRING_FORMATS: ReadonlySet<string> = new Set([
+  'date-time', 'time', 'date', 'duration', 'email', 'hostname', 'ipv4', 'ipv6', 'uuid',
+]);

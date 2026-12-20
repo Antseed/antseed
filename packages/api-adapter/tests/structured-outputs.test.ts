@@ -11,6 +11,7 @@ import {
   createSchemaCompatibilityChecker,
   createStreamingAdapter,
   renderRequestBodyAsOpenAIChat,
+  selectTargetProtocolForRequest,
   transformRequest,
   transformResponseWithOutcome,
   type SchemaProblem,
@@ -546,6 +547,16 @@ describe('parallel tool calls', () => {
   });
 });
 
+describe('selectTargetProtocolForRequest', () => {
+  it('bypasses canTranslateTo for native matches and skips rejected fallbacks', () => {
+    expect(selectTargetProtocolForRequest(CHAT, [CHAT, MESSAGES], () => false))
+      .toEqual({ targetProtocol: CHAT, requiresTransform: false });
+    expect(selectTargetProtocolForRequest(CHAT, [RESPONSES, MESSAGES], (target) => target !== RESPONSES))
+      .toEqual({ targetProtocol: MESSAGES, requiresTransform: true });
+    expect(selectTargetProtocolForRequest(CHAT, [RESPONSES, MESSAGES], () => false)).toBeNull();
+  });
+});
+
 describe('refusals', () => {
   const REFUSAL = 'I cannot help with that.';
   const encoder = new TextEncoder();
@@ -991,6 +1002,24 @@ describe('refusals', () => {
           }
         }
       }
+      // Partial JSON with leading padding different from the finished copy still replays only the missing suffix.
+      const partialCases: Array<[string[], string[], string]> = [
+        [['\n{"ok":'], ['{"ok":true}'], '\n{"ok":true}'],
+        [['  \n{"ok":'], ['{"ok":', 'true}'], '  \n{"ok":true}'],
+        [['{"ok":'], ['\n{"ok":true}'], '{"ok":true}'],
+        [['\n{"s":"aa', 'a'], ['{"s":"a', 'aa"}'], '\n{"s":"aaa"}'],
+      ];
+      for (const [sentDeltas, finishedParts, expectedClient] of partialCases) {
+        const output = [message(...finishedParts.map(text))];
+        const indexed = sentDeltas.map((value, idx) => at('output_text', value, 0, idx));
+        const plain = sentDeltas.map(unindexed);
+        for (const deltas of [indexed, plain]) {
+          const chat = replayStream(output, deltas, CHAT, true);
+          expect([chatContent(chat.events), chat.outcome]).toEqual([expectedClient, 'completed']);
+          const messages = replayStream(output, deltas, MESSAGES, true);
+          expect([messagesText(messages.events), messages.outcome]).toEqual([expectedClient, 'completed']);
+        }
+      }
     });
 
     it('ends Messages with an error when a text part boundary moved across a streamed refusal', () => {
@@ -1037,6 +1066,127 @@ describe('refusals', () => {
     expect(answer(RESPONSES, CHAT, body([], '{"a":1}')).json.choices[0].message.content).toBe('{"a":1}');
     expect(answer(RESPONSES, CHAT, body([message([{ type: 'output_text', text: 'Hi' }])], 'Hi')).json.choices[0].message.content).toBe('Hi');
     expect(answer(RESPONSES, CHAT, body(responsesBody.output, 'Other')).json.choices[0].message).toMatchObject({ content: null, refusal: REFUSAL });
+  });
+
+  it('keeps Responses commentary out of structured answer text while preserving final JSON, untagged text, refusals and tool calls', () => {
+    const json = '{"ok":true}';
+    const msg = (id: string, phase: 'commentary' | 'final_answer' | undefined, content: Json[]) => ({
+      type: 'message', id, role: 'assistant', status: 'completed', content, ...(phase ? { phase } : {}),
+    });
+    const outText = (value: string) => ({ type: 'output_text', text: value });
+    const commentary = msg('msg_1', 'commentary', [outText('Checking.')]);
+    const finalJson = msg('msg_2', 'final_answer', [outText(json)]);
+    const untaggedJson = msg('msg_2', undefined, [outText(json)]);
+    const call = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '{}', status: 'completed' };
+    const body = (output: Json[], outputText = '') => ({ ...responsesBody, output, output_text: outputText });
+    const messagesText = (chunks: Json[]) => chunks.map((event) => event.delta?.text ?? '').join('');
+    const streamChunked = (to: LlmProtocol, frames: string[], structuredOutput?: boolean) => {
+      const adapter = createStreamingAdapter({ from: RESPONSES, to, structuredOutput });
+      const perFrame = frames.map((frame, index) => events((adapter?.adaptChunk({
+        requestId: 'r', data: encoder.encode(frame), done: index === frames.length - 1,
+      }) ?? []).map((chunk) => decoder.decode(chunk.data)).join('')));
+      return { perFrame, all: perFrame.flat(), outcome: adapter?.outcome?.() };
+    };
+    const itemAdded = (outputIndex: number, id: string, phase?: 'commentary' | 'final_answer') => responsesEvent({
+      type: 'response.output_item.added', output_index: outputIndex, item: { type: 'message', id, role: 'assistant', content: [], ...(phase ? { phase } : {}) },
+    });
+    const itemDone = (outputIndex: number, item: Json) => responsesEvent({ type: 'response.output_item.done', output_index: outputIndex, item });
+    const textDelta = (outputIndex: number, itemId: string, delta: string) => responsesEvent({
+      type: 'response.output_text.delta', output_index: outputIndex, item_id: itemId, content_index: 0, delta,
+    });
+    const completed = (output: Json[], outputText = '') => responsesEvent({ type: 'response.completed', response: body(output, outputText) });
+
+    // Buffered JSON and buffered-to-SSE: commentary + final_answer (or untagged) delivers only JSON.
+    for (const second of [finalJson, untaggedJson]) {
+      const reply = body([commentary, second], `Checking.${json}`);
+      expect(answer(RESPONSES, CHAT, reply, false, true).json.choices[0].message.content).toBe(json);
+      expect(answer(RESPONSES, MESSAGES, reply, false, true).json.content).toEqual([{ type: 'text', text: json }]);
+      expect(chatContent(answer(RESPONSES, CHAT, reply, true, true).events)).toBe(json);
+      expect(messagesText(answer(RESPONSES, MESSAGES, reply, true, true).events)).toBe(json);
+    }
+
+    // Plain (unstructured) replies still keep commentary as before.
+    const plain = body([commentary, finalJson]);
+    expect(answer(RESPONSES, CHAT, plain).json.choices[0].message.content).toBe(`Checking.${json}`);
+    expect(answer(RESPONSES, MESSAGES, plain).json.content).toEqual([{ type: 'text', text: 'Checking.' }, { type: 'text', text: json }]);
+
+    // Live SSE: commentary tagged on output_item.added is dropped while final_answer (or reused-index untagged)
+    // streams live; terminal-only replay also excludes commentary.
+    const liveCases: string[][] = [
+      [itemAdded(0, 'msg_1', 'commentary'), textDelta(0, 'msg_1', 'Checking.'), itemDone(0, commentary),
+        itemAdded(1, 'msg_2', 'final_answer'), textDelta(1, 'msg_2', '{"ok":'), textDelta(1, 'msg_2', 'true}'), itemDone(1, finalJson),
+        completed([commentary, finalJson], `Checking.${json}`)],
+      [itemAdded(0, 'msg_1', 'commentary'), textDelta(0, 'msg_1', 'Checking.'), itemDone(0, commentary),
+        itemAdded(0, 'msg_2'), textDelta(0, 'msg_2', '{"ok":'), textDelta(0, 'msg_2', 'true}'), itemDone(0, untaggedJson),
+        completed([untaggedJson], json)],
+      [completed([commentary, finalJson], `Checking.${json}`)],
+    ];
+    for (const frames of liveCases) {
+      const chat = streamChunked(CHAT, frames, true);
+      expect([chatContent(chat.all), chat.outcome]).toEqual([json, 'completed']);
+      const messages = streamChunked(MESSAGES, frames, true);
+      expect([messagesText(messages.all), messages.outcome]).toEqual([json, 'completed']);
+    }
+
+    // Untagged structured Responses streams forward text deltas live rather than buffering until response.completed.
+    const untaggedLive = [
+      itemAdded(0, 'msg_2'),
+      textDelta(0, 'msg_2', '{"ok":'),
+      textDelta(0, 'msg_2', 'true}'),
+      itemDone(0, untaggedJson),
+      completed([untaggedJson], json),
+    ];
+    const chatLive = streamChunked(CHAT, untaggedLive, true);
+    expect([chatContent(chatLive.perFrame[1] ?? []), chatContent(chatLive.perFrame[2] ?? []), chatLive.outcome])
+      .toEqual(['{"ok":', 'true}', 'completed']);
+    const messagesLive = streamChunked(MESSAGES, untaggedLive, true);
+    expect([messagesText(messagesLive.perFrame[1] ?? []), messagesText(messagesLive.perFrame[2] ?? []), messagesLive.outcome])
+      .toEqual(['{"ok":', 'true}', 'completed']);
+
+    // Retroactive commentary on output_item.done or response.completed after live text fails closed with an error.
+    const retroactiveCases: string[][] = [
+      [itemAdded(0, 'msg_1'), textDelta(0, 'msg_1', 'Checking.'), itemDone(0, commentary),
+        itemAdded(1, 'msg_2', 'final_answer'), textDelta(1, 'msg_2', json), completed([commentary, finalJson], `Checking.${json}`)],
+      [itemAdded(0, 'msg_1'), textDelta(0, 'msg_1', 'Checking.'), itemDone(0, msg('msg_1', undefined, [outText('Checking.')])),
+        completed([commentary, finalJson], `Checking.${json}`)],
+      [itemAdded(0, 'msg_1'), textDelta(0, 'msg_1', 'Checking.'), completed([commentary], 'Checking.')],
+    ];
+    for (const frames of retroactiveCases) {
+      const chat = streamChunked(CHAT, frames, true);
+      expect(chat.outcome).toBe('error');
+      expect(finishReasons(chat.all)).toEqual([]);
+      expect(chat.all.some((chunk) => chunk.error !== undefined)).toBe(true);
+      const messages = streamChunked(MESSAGES, frames, true);
+      expect(messages.outcome).toBe('error');
+      expect(messages.all.some((event) => event.type === 'error')).toBe(true);
+      expect(messages.all.some((event) => event.type === 'message_stop')).toBe(false);
+    }
+
+    // Commentary-only with mirrored output_text yields no answer and never leaks commentary;
+    // an empty untagged message with aggregate output_text still falls back to it.
+    const onlyCommentary = body([commentary], 'Checking.');
+    expect(answer(RESPONSES, CHAT, onlyCommentary, false, true)).toMatchObject({ noAnswer: true, json: { choices: [{ message: { content: null } }] } });
+    expect(answer(RESPONSES, MESSAGES, onlyCommentary, false, true)).toMatchObject({ noAnswer: true, json: { content: [] } });
+    const liveOnlyCommentary = [itemAdded(0, 'msg_1', 'commentary'), textDelta(0, 'msg_1', 'Checking.'), completed([commentary], 'Checking.')];
+    expect([chatContent(streamChunked(CHAT, liveOnlyCommentary, true).all), streamChunked(CHAT, liveOnlyCommentary, true).outcome]).toEqual(['', 'no_answer']);
+    const emptyUntagged = body([msg('msg_1', undefined, [])], json);
+    expect(answer(RESPONSES, CHAT, emptyUntagged, false, true).json.choices[0].message.content).toBe(json);
+    expect(chatContent(streamChunked(CHAT, [completed([msg('msg_1', undefined, [])], json)], true).all)).toBe(json);
+
+    // Refusals inside commentary and tool calls beside commentary are preserved without the commentary text.
+    const commentaryRefusal = msg('msg_1', 'commentary', [outText('Checking.'), { type: 'refusal', refusal: REFUSAL }]);
+    expect(answer(RESPONSES, CHAT, body([commentaryRefusal]), false, true).json.choices[0].message)
+      .toMatchObject({ content: null, refusal: REFUSAL });
+    const commentaryWithTool = body([commentary, call]);
+    expect(answer(RESPONSES, CHAT, commentaryWithTool, false, true).json.choices[0].message)
+      .toMatchObject({ content: null, tool_calls: [{ function: { name: 'lookup', arguments: '{}' } }] });
+    const liveRefusal = streamChunked(CHAT, [
+      itemAdded(0, 'msg_1', 'commentary'),
+      textDelta(0, 'msg_1', 'Checking.'),
+      responsesEvent({ type: 'response.refusal.delta', output_index: 0, item_id: 'msg_1', content_index: 1, delta: REFUSAL }),
+      completed([commentaryRefusal]),
+    ], true);
+    expect([chatContent(liveRefusal.all), chatRefusal(liveRefusal.all), liveRefusal.outcome]).toEqual(['', REFUSAL, 'completed']);
   });
 
   it('keeps a refusal out of Responses output_text, buffered and streamed', () => {
@@ -1221,14 +1371,27 @@ describe('refusals', () => {
     expect([chatContent(held.all), chatRefusal(held.all), finishReasons(held.all)]).toEqual(['Checking.', '', ['tool_calls']]);
   });
 
-  it('never sends a JSON client\'s held text as an answer when the stream fails or is cut before its stop reason', () => {
+  it('never sends a JSON client\'s held text as an answer when the stream fails, is cut, or closes without a stop reason', () => {
     const failure = 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n';
-    for (const frames of [[start, ...refusalBlock, failure], [start, ...refusalBlock]]) {
+    const cases: Array<[string[], 'error' | 'cut_off']> = [
+      [[start, ...refusalBlock, failure], 'error'],
+      [[start, ...refusalBlock], 'cut_off'],
+      [[start, ...refusalBlock, messageDelta({}), messageStop], 'error'],
+      [[start, ...refusalBlock, messageDelta({ stop_reason: null }), messageStop], 'error'],
+    ];
+    for (const [frames, expectedOutcome] of cases) {
       for (const to of [CHAT, RESPONSES] as const) {
         const { all, outcome } = streamFrames(to, frames, true);
         expect(chatContent(all)).toBe('');
         expect(all.some((event) => event.type === 'response.output_text.delta' || event.type === 'response.refusal.delta')).toBe(false);
-        expect(outcome).not.toBe('completed');
+        expect(outcome).toBe(expectedOutcome);
+        if (to === CHAT) {
+          expect(finishReasons(all)).toEqual([]);
+          expect(all.some((chunk) => chunk.error !== undefined)).toBe(true);
+        } else {
+          expect(all.some((event) => event.type === 'response.completed')).toBe(false);
+          expect(all.some((event) => event.type === 'response.failed')).toBe(true);
+        }
       }
     }
   });

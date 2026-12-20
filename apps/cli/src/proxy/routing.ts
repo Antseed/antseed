@@ -1,8 +1,6 @@
 import {
   buildNetworkServiceOffers,
   isRouteFreeByPrice,
-  isServiceHealthFailing,
-  providerServiceHealthFor,
   resolveServiceProtocol,
   selectLowestPricedNetworkServiceOffer,
   serviceOfferType,
@@ -295,36 +293,6 @@ export function findMissingRouteParameters(
 }
 
 /**
- * Sellers with a route that could take the request but whose own health check
- * announces it failing. For explaining why automatic routing found no peer.
- */
-export function findFailingServicePeerIds(
-  peers: PeerInfo[],
-  requestProtocol: ServiceApiProtocol | null,
-  requestedService: string,
-  explicitProvider: string | null,
-  requiredParameters: readonly string[],
-  schemaProblemFor?: SchemaProblemLookup,
-): Set<string> {
-  const peerIds = new Set<string>()
-  for (const peer of peers) {
-    // Each provider's route is its own: a healthy one without the required
-    // parameters must not hide a capable one that is failing.
-    const providers = explicitProvider ? [explicitProvider] : [...new Set(peer.providers.map((provider) => provider.trim().toLowerCase()))]
-    for (const provider of providers) {
-      const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, provider, { serviceFilterMode: 'lenient', schemaProblemFor })
-      if (!plan?.serviceId) continue
-      const health = providerServiceHealthFor(peer.providerServiceHealth, plan.provider, plan.serviceId)
-      if (!isServiceHealthFailing(health)) continue
-      if (findMissingRouteParameters(peer, plan, requestedService, requiredParameters).length > 0) continue
-      peerIds.add(peer.peerId)
-      break
-    }
-  }
-  return peerIds
-}
-
-/**
  * Offers for the requested model that the sellers' own health checks announce
  * as failing, for explaining why automatic routing found no peer for it.
  */
@@ -341,31 +309,16 @@ export function findFailingServiceOffers(
   ))
 }
 
-/**
- * The target a request goes to among `supportedProtocols`, skipping targets a translation would refuse for the
- * request's schemas, so the next route is tried instead. A seller that speaks the request's protocol takes it
- * natively, untranslated.
- */
-export function selectSchemaCompatibleTarget(
-  requestProtocol: ServiceApiProtocol,
-  supportedProtocols: ServiceApiProtocol[],
-  schemaProblemFor: SchemaProblemLookup | undefined,
-): ReturnType<typeof selectTargetProtocolForRequest> {
-  const compatible = !schemaProblemFor || supportedProtocols.includes(requestProtocol)
-    ? supportedProtocols
-    : supportedProtocols.filter((target) => schemaProblemFor(target) === null)
-  return selectTargetProtocolForRequest(requestProtocol, compatible)
-}
-
 function selectProviderByProtocol(
   candidates: string[],
   requestProtocol: ServiceApiProtocol,
   getSupportedProtocols: (provider: string) => ServiceApiProtocol[],
   schemaProblemFor: SchemaProblemLookup | undefined,
 ): PeerProtocolRoutePlan | null {
+  const canTranslateTo = schemaProblemFor ? (target: ServiceApiProtocol) => schemaProblemFor(target) === null : undefined
   let transformedFallback: PeerProtocolRoutePlan | null = null
   for (const provider of candidates) {
-    const selection = selectSchemaCompatibleTarget(requestProtocol, getSupportedProtocols(provider), schemaProblemFor)
+    const selection = selectTargetProtocolForRequest(requestProtocol, getSupportedProtocols(provider), canTranslateTo)
     if (!selection) {
       continue
     }
@@ -477,6 +430,7 @@ function selectAdvertisedServiceByProtocol(
   schemaProblemFor: SchemaProblemLookup | undefined,
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
+  const canTranslateTo = schemaProblemFor ? (target: ServiceApiProtocol) => schemaProblemFor(target) === null : undefined
   for (const provider of candidates) {
     const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
     for (const offer of offers) {
@@ -494,7 +448,7 @@ function selectAdvertisedServiceByProtocol(
       } else if (offer.protocol) {
         supportedProtocols = [offer.protocol]
       }
-      const selection = selectSchemaCompatibleTarget(requestProtocol, supportedProtocols, schemaProblemFor)
+      const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols, canTranslateTo)
       if (!selection) continue
       compatible.push({
         offer,

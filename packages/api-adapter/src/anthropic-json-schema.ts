@@ -1,4 +1,5 @@
 import {
+  COMMON_STRICT_STRING_FORMATS,
   declaresShape,
   isSchemaObject,
   MAX_SCHEMA_TRAVERSAL_DEPTH,
@@ -14,7 +15,7 @@ export const ANTHROPIC_STRICT_LIMITS = { strictTools: 20, optionalParameters: 24
 // definitions, each referenced many times, from growing the counts exponentially.
 const COST_CAP = Math.max(ANTHROPIC_STRICT_LIMITS.optionalParameters, ANTHROPIC_STRICT_LIMITS.unionParameters) + 1;
 
-const formats = new Set(['date-time', 'time', 'date', 'duration', 'email', 'hostname', 'uri', 'ipv4', 'ipv6', 'uuid']);
+const ANTHROPIC_STRICT_STRING_FORMATS: ReadonlySet<string> = new Set([...COMMON_STRICT_STRING_FORMATS, 'uri']);
 const annotations = new Set(['title', 'description', 'default']);
 const keywords = new Set([
   ...annotations, 'type', 'properties', 'required', 'additionalProperties', 'items', 'minItems',
@@ -66,7 +67,7 @@ export function anthropicStrictSchemaCost(root: Schema): SchemaCost | null {
     const names = schemaTypeNames(node);
     if (!names) return null;
     if (Array.isArray(node.type) || node.anyOf !== undefined) add({ optionalParameters: 0, unionParameters: 1 });
-    if (node.format !== undefined && (typeof node.format !== 'string' || !formats.has(node.format))) return null;
+    if (node.format !== undefined && (typeof node.format !== 'string' || !ANTHROPIC_STRICT_STRING_FORMATS.has(node.format))) return null;
     if (node.enum !== undefined && (!Array.isArray(node.enum) || !node.enum.length || !node.enum.every(scalar))) return null;
     if (node.const !== undefined && !scalar(node.const)) return null;
     if (node.minItems !== undefined && node.minItems !== 0 && node.minItems !== 1) return null;

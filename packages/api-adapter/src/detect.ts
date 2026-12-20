@@ -75,7 +75,8 @@ export function inferProviderDefaultServiceApiProtocols(providerName: string): S
 
 export function selectTargetProtocolForRequest(
   requestProtocol: ServiceApiProtocol | null,
-  supportedProtocols: ServiceApiProtocol[],
+  supportedProtocols: readonly string[],
+  canTranslateTo?: (target: ServiceApiProtocol) => boolean,
 ): TargetProtocolSelection | null {
   if (!requestProtocol) return null;
   if (supportedProtocols.includes(requestProtocol)) {
@@ -84,7 +85,7 @@ export function selectTargetProtocolForRequest(
 
   const fallbackProtocols = STANDARD_ADAPTER_FALLBACKS[requestProtocol] ?? [];
   for (const targetProtocol of fallbackProtocols) {
-    if (supportedProtocols.includes(targetProtocol)) {
+    if (supportedProtocols.includes(targetProtocol) && (canTranslateTo?.(targetProtocol) ?? true)) {
       return { targetProtocol, requiresTransform: true };
     }
   }

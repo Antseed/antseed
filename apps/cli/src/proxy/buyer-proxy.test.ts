@@ -3700,6 +3700,74 @@ test('the self health error reports the failing route the policy allows, not ano
   assert.equal(error.service_health.reason, 'rate_limited')
 })
 
+test('a cheaper failing offer excluded by a gateway price cap does not hide an allowed failing offer on the same seller', async () => {
+  const send = async (peer: PeerInfo) => {
+    const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+    ;(proxy as any)._isGatewayAuthenticated = () => true
+    ;(proxy as any)._node.sendRequest = async () => { throw new Error('must not reach a peer') }
+    return invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/chat/completions',
+      headers: {
+        [GATEWAY_CONTROL_HEADER]: 'secret',
+        [ROUTING_POLICY_HEADER]: encodePolicyHeader({ maxOutputUsdPerMillion: 3 }),
+      },
+      body: { model: 'gpt-6-sol', messages: [{ role: 'user', content: 'hi' }] },
+    }))
+  }
+
+  // Two failing providers on one peer: cheap ($1/$4) exceeds the $3 output cap; allowed ($5/$2) passes it.
+  const twoProviders = makePeer('b', ['cheap', 'allowed'])
+  twoProviders.providerPricing = {
+    cheap: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 4 }, services: { 'gpt-6-sol': { inputUsdPerMillion: 1, outputUsdPerMillion: 4 } } },
+    allowed: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 2 }, services: { 'gpt-6-sol': { inputUsdPerMillion: 5, outputUsdPerMillion: 2 } } },
+  }
+  const chat = { services: { 'gpt-6-sol': ['openai-chat-completions' as const] } }
+  twoProviders.providerServiceApiProtocols = { cheap: chat, allowed: chat }
+  twoProviders.providerServiceHealth = {
+    cheap: { services: { 'gpt-6-sol': { status: 'failing', reason: 'timeout', checkedAt: 2 } } },
+    allowed: { services: { 'gpt-6-sol': { status: 'failing', reason: 'rate_limited', checkedAt: 1 } } },
+  }
+  const providerRes = await send(twoProviders)
+  assert.equal(providerRes.statusCode, SELF_HEALTH_ERROR_STATUS, providerRes.body)
+  assert.equal(JSON.parse(providerRes.body).error.code, SELLER_SELF_HEALTH_FAILING_CODE)
+  assert.equal(JSON.parse(providerRes.body).error.service_health.reason, 'rate_limited')
+
+  // Two failing canonical aliases under one provider: the cheaper alias exceeds the output cap; the other passes it.
+  const twoAliases = makePeer('c', ['openai'])
+  twoAliases.providerPricing = {
+    openai: {
+      defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 4 },
+      services: {
+        'gpt-6-sol': { inputUsdPerMillion: 1, outputUsdPerMillion: 4 },
+        'gpt-6.sol': { inputUsdPerMillion: 5, outputUsdPerMillion: 2 },
+      },
+    },
+  }
+  twoAliases.providerServiceApiProtocols = {
+    openai: { services: { 'gpt-6-sol': ['openai-chat-completions'], 'gpt-6.sol': ['openai-chat-completions'] } },
+  }
+  twoAliases.providerServiceHealth = {
+    openai: {
+      services: {
+        'gpt-6-sol': { status: 'failing', reason: 'timeout', checkedAt: 2 },
+        'gpt-6.sol': { status: 'failing', reason: 'rate_limited', checkedAt: 1 },
+      },
+    },
+  }
+  const aliasRes = await send(twoAliases)
+  assert.equal(aliasRes.statusCode, SELF_HEALTH_ERROR_STATUS, aliasRes.body)
+  assert.equal(JSON.parse(aliasRes.body).error.code, SELLER_SELF_HEALTH_FAILING_CODE)
+  assert.equal(JSON.parse(aliasRes.body).error.service_health.reason, 'rate_limited')
+
+  // If the cheaper blocked offer is already healthy, recovering the allowed offer still selects the cheaper one and fails policy.
+  twoProviders.providerServiceHealth = {
+    allowed: { services: { 'gpt-6-sol': { status: 'failing', reason: 'rate_limited', checkedAt: 1 } } },
+  }
+  const blockedHealthyRes = await send(twoProviders)
+  assert.equal(blockedHealthyRes.statusCode, 502, blockedHealthyRes.body)
+  assert.equal(JSON.parse(blockedHealthyRes.body).error.code, 'model_not_found')
+})
+
 test('price policy checks the provider the route sends through, not the first healthy one', async () => {
   const peer = makePeer('b', ['a', 'b', 'c'])
   const price = (usd: number) => ({ defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd }, services: { 'gpt-6-sol': { inputUsdPerMillion: usd, outputUsdPerMillion: usd } } })

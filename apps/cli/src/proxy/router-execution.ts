@@ -1,7 +1,7 @@
 import { QueryClient } from '@tanstack/query-core'
 import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type NetworkServiceOffer, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
 import { detectRequestServiceApiProtocol, selectTargetProtocolForRequest, type SchemaProblem, type ServiceApiProtocol } from './service-api-adapter.js'
-import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan, selectSchemaCompatibleTarget, type PeerProtocolRoutePlan, type SchemaProblemLookup } from './routing.js'
+import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan, type PeerProtocolRoutePlan, type SchemaProblemLookup } from './routing.js'
 import { overrideRoutedModelInBody, withProviderHeader } from './request-utils.js'
 import type { RoutingSelection, RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, InvalidRouterOptionsError, RouterCannotRankError, routerModelResolver, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
@@ -70,10 +70,10 @@ function schemasRuleOut(
   schemaProblemFor: SchemaProblemLookup | undefined,
 ): boolean {
   if (!schemaProblemFor || !protocol) return false
-  const own = (offer.protocols.length > 0 ? offer.protocols : offer.protocol ? [offer.protocol] : []) as ServiceApiProtocol[]
+  const own = offer.protocols.length > 0 ? offer.protocols : offer.protocol ? [offer.protocol] : []
   return own.length > 0
     && selectTargetProtocolForRequest(protocol, own) !== null
-    && selectSchemaCompatibleTarget(protocol, own, schemaProblemFor) === null
+    && selectTargetProtocolForRequest(protocol, own, (target) => schemaProblemFor(target) === null) === null
 }
 
 /**

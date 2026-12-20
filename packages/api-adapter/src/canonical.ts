@@ -1116,13 +1116,18 @@ export function normalizeOpenAIResponsesResponseBody(
   const model = typeof body.model === 'string' && body.model.length > 0 ? body.model : fallbacks.model;
   const output: CanonicalOutputItem[] = [];
 
+  let sawStructuredCommentary = false;
   const items = Array.isArray(body.output) ? body.output : [];
   for (const itemRaw of items) {
     if (!itemRaw || typeof itemRaw !== 'object') continue;
     const item = itemRaw as Record<string, unknown>;
     if (item.type === 'message') {
       const phase = normalizeResponseMessagePhase(item.phase);
+      // Commentary is no part of a structured JSON answer; keep refusals, final and untagged parts.
+      const skipText = fallbacks.structuredOutput === true && phase === 'commentary';
+      if (skipText) sawStructuredCommentary = true;
       for (const part of responsesContentParts(item.content, fallbacks.structuredOutput ? '' : '\n')) {
+        if (skipText && part.type === 'text') continue;
         output.push(part.type === 'text' && phase ? { ...part, phase } : part);
       }
       continue;
@@ -1140,8 +1145,9 @@ export function normalizeOpenAIResponsesResponseBody(
     }
   }
 
-  // `output_text` stands in only for a response that lists no message text or refusal, as in a stream.
-  if (!output.some((item) => item.type === 'text' || item.type === 'refusal') && typeof body.output_text === 'string' && body.output_text.length > 0) {
+  // `output_text` stands in only for a response that lists no message text or refusal, as in a stream,
+  // and never brings back commentary a structured answer excluded.
+  if (!sawStructuredCommentary && !output.some((item) => item.type === 'text' || item.type === 'refusal') && typeof body.output_text === 'string' && body.output_text.length > 0) {
     output.push({ type: 'text', text: body.output_text });
   }
 
@@ -1420,7 +1426,7 @@ function appendInstructions(request: CanonicalLlmRequest, text: string): void {
   request.instructions = request.instructions !== undefined ? `${request.instructions}\n\n${text}` : text;
 }
 
-function normalizeResponseMessagePhase(value: unknown): CanonicalResponseMessagePhase | undefined {
+export function normalizeResponseMessagePhase(value: unknown): CanonicalResponseMessagePhase | undefined {
   return value === 'commentary' || value === 'final_answer' ? value : undefined;
 }
 

@@ -48,8 +48,6 @@ import {
   sanitizePeerDisplayName,
   speechOfferUsdPerCharacter,
   speechVoiceProblem,
-  isServiceHealthFailing,
-  providerServiceHealthFor,
   type AntseedNode,
   type FaultAttribution,
   type BuyerSpendEvent,
@@ -124,7 +122,6 @@ import {
   type NetworkRouterEntry,
 } from './network-models.js'
 import {
-  findFailingServicePeerIds,
   findMissingRouteParameters,
   createSchemaProblemLookup,
   findUnannouncedRequestParameters,
@@ -923,6 +920,33 @@ function schemaProblemFailure(problem: SchemaProblem): DispatchFailure {
   return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({
     error: { type: 'invalid_request_error', param: problem.param, message: problem.message },
   }))
+}
+
+/** Shallow copy of `peers` with only the named failing `(peerId, provider, serviceId)` health entry marked healthy. */
+function withOfferRecovered(
+  peers: PeerInfo[],
+  offer: Pick<NetworkServiceOffer, 'peerId' | 'provider' | 'serviceId'>,
+): PeerInfo[] {
+  return peers.map((peer) => {
+    if (peer.peerId !== offer.peerId) return peer
+    const current = peer.providerServiceHealth
+    if (!current || !Object.prototype.hasOwnProperty.call(current, offer.provider)) return peer
+    const providerEntry = current[offer.provider]
+    if (!providerEntry) return peer
+    return {
+      ...peer,
+      providerServiceHealth: {
+        ...current,
+        [offer.provider]: {
+          ...providerEntry,
+          services: {
+            ...providerEntry.services,
+            [offer.serviceId]: { status: 'healthy' },
+          },
+        },
+      },
+    }
+  })
 }
 
 function writeDispatchFailure(res: ServerResponse, result: DispatchFailure): void {
@@ -3666,6 +3690,48 @@ export class BuyerProxy {
     }))
   }
 
+  /**
+   * Explains a no-candidate miss as a retryable seller outage when at least one
+   * failing offer for the requested model would pass routing, schema and policy
+   * checks if that single offer recovered on its own.
+   */
+  private _selfHealthRouteFailure(
+    peers: PeerInfo[],
+    requestedService: string,
+    explicitProvider: string | null,
+    planCandidates: (candidatePeers: PeerInfo[]) => ReadonlyArray<{ peerId: string; offer: NetworkServiceOffer; serviceId: string }>,
+  ): DispatchFailure | null {
+    const failingOffers = findFailingServiceOffers(peers, requestedService, explicitProvider)
+    if (failingOffers.length === 0) return null
+    const failingRoutes: Array<{ peerId: string; serviceId: string; health: ServiceHealth }> = []
+    for (const offer of failingOffers) {
+      if (!offer.health) continue
+      const taken = planCandidates(withOfferRecovered(peers, offer)).some((candidate) => (
+        candidate.peerId === offer.peerId
+        && candidate.offer.provider === offer.provider
+        && candidate.serviceId === offer.serviceId
+      ))
+      if (taken) failingRoutes.push({ peerId: offer.peerId, serviceId: offer.serviceId, health: offer.health })
+    }
+    if (failingRoutes.length === 0) return null
+    const latest = failingRoutes.reduce((a, b) => ((b.health.checkedAt ?? 0) > (a.health.checkedAt ?? 0) ? b : a))
+    const sellers = new Set(failingRoutes.map((route) => route.peerId)).size
+    log(`Request rejected: every seller serving ${requestedService} reports it failing (${sellers} seller(s))`)
+    return dispatchFailure(SELF_HEALTH_ERROR_STATUS, { 'content-type': 'application/json' }, JSON.stringify({
+      error: {
+        type: SELLER_SELF_HEALTH_FAILING_CODE,
+        code: SELLER_SELF_HEALTH_FAILING_CODE,
+        message: [
+          `${sellers === 1 ? 'The only seller' : `All ${sellers} sellers`} serving "${requestedService}" ${sellers === 1 ? 'reports' : 'report'} it failing.`,
+          describeServiceHealth(latest.serviceId, latest.health),
+          'Try again later or pick another model.',
+        ].join('\n'),
+        param: 'model',
+        service_health: latest.health,
+      },
+    }))
+  }
+
   private async _getPeers(options?: { forceRefresh?: boolean }): Promise<PeerInfo[]> {
     const forceRefresh = options?.forceRefresh === true
     const cacheAgeMs = Date.now() - this._cacheLastUpdatedAtMs
@@ -5541,38 +5607,13 @@ export class BuyerProxy {
           }))
         }
         const capabilityRequired = routeRequiredParameters.length > 0
-        // Served, but the health check of every seller that could take it announces the route failing (the model,
-        // or the protocol this request needs). Only a route the buyer's and gateway's policies would take once
-        // healthy makes it worth trying again, and the health reported is that route's own: its provider and service.
-        const failingIds = findFailingServicePeerIds(discoveredPeers, requestProtocol, requestedService, explicitProvider, routeRequiredParameters, schemaProblemFor)
-        let failingRoutes: Array<{ peerId: string; serviceId: string; health: ServiceHealth }> = []
-        if (failingIds.size > 0) {
-          const recovered = discoveredPeers.map((peer) => (failingIds.has(peer.peerId) ? { ...peer, providerServiceHealth: undefined } : peer))
-          const peerById = new Map(discoveredPeers.map((peer) => [peer.peerId, peer]))
-          failingRoutes = planRoutes(selectModelPeers(recovered), true).candidates.flatMap(({ peerId, offer, serviceId }) => {
-            if (!failingIds.has(peerId)) return []
-            const health = providerServiceHealthFor(peerById.get(peerId)?.providerServiceHealth, offer.provider, serviceId)
-            return isServiceHealthFailing(health) ? [{ peerId, serviceId, health }] : []
-          })
-        }
-        if (failingRoutes.length > 0) {
-          const latest = failingRoutes.reduce((a, b) => ((b.health.checkedAt ?? 0) > (a.health.checkedAt ?? 0) ? b : a))
-          const sellers = new Set(failingRoutes.map((route) => route.peerId)).size
-          log(`Request rejected: every seller serving ${requestedService} reports it failing (${sellers} seller(s))`)
-          return dispatchFailure(SELF_HEALTH_ERROR_STATUS, { 'content-type': 'application/json' }, JSON.stringify({
-            error: {
-              type: SELLER_SELF_HEALTH_FAILING_CODE,
-              code: SELLER_SELF_HEALTH_FAILING_CODE,
-              message: [
-                `${sellers === 1 ? 'The only seller' : `All ${sellers} sellers`} serving "${requestedService}" ${sellers === 1 ? 'reports' : 'report'} it failing.`,
-                describeServiceHealth(latest.serviceId, latest.health),
-                'Try again later or pick another model.',
-              ].join('\n'),
-              param: 'model',
-              service_health: latest.health,
-            },
-          }))
-        }
+        const healthFailure = this._selfHealthRouteFailure(
+          discoveredPeers,
+          requestedService,
+          explicitProvider,
+          (candidatePeers) => planRoutes(selectModelPeers(candidatePeers), true).candidates,
+        )
+        if (healthFailure) return healthFailure
         // Without its schemas the request would have a route the policies allow, but no such route's
         // translation can keep them: the client's request is at fault.
         if (schemaProblemFor) {
@@ -5587,7 +5628,7 @@ export class BuyerProxy {
         // request does not speak (e.g. a decision model asked via chat).
         // Say so instead of claiming nobody serves it.
         const advertisedProtocols = capabilityRequired ? [] : findAdvertisedServiceProtocols(discoveredPeers, requestedService)
-        if (advertisedProtocols.length > 0 && !selectTargetProtocolForRequest(requestProtocol, advertisedProtocols as ServiceApiProtocol[])) {
+        if (advertisedProtocols.length > 0 && !selectTargetProtocolForRequest(requestProtocol, advertisedProtocols)) {
           const hint = advertisedProtocols.includes('typesafe-systemone')
             ? ` "${requestedService}" is a decision model; call POST /v1/systemone.`
             : ''

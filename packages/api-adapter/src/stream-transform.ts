@@ -1,4 +1,5 @@
 import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
+import { normalizeResponseMessagePhase, type CanonicalResponseMessagePhase } from './canonical.js';
 import {
   adapterThinkingSignature,
   anthropicStopReason,
@@ -447,6 +448,15 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
 
         if (type === 'message_stop') {
           emitStart(emitted);
+          // Text no stop reason ever classified may be a refusal: never release it as JSON.
+          if (finishReason === null && held?.hasText) {
+            emitted.push({
+              type: 'response_error',
+              message: 'The upstream ended a structured response without a stop reason.',
+              code: null,
+            });
+            continue;
+          }
           releaseText(emitted, false);
           emitted.push(responseDone());
         }
@@ -475,11 +485,63 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
     text_delta: { sent: '' },
     refusal_delta: { sent: '' },
   };
-  // Text and refusals as they went out together, in wire order.
+  // Text and refusals as they went out together, in wire order (only Messages shares one block).
   let sentInOrder = '';
   const doneItems = new Map<number, Record<string, unknown>>();
   const toolOutputIndexes = new Map<number, number>();
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
+  // In structured-output mode, commentary messages are excluded from answer text.
+  // Untagged messages still stream live; a retroactive commentary tag fails closed.
+  const phaseByItemId = new Map<string, CanonicalResponseMessagePhase>();
+  const phaseByOutputIndex = new Map<number, { phase: CanonicalResponseMessagePhase; itemId?: string }>();
+  const emittedTextItemIds = new Set<string>();
+  const emittedTextByOutputIndex = new Map<number, Set<string | undefined>>();
+  let emittedUnpositionedText = false;
+  let sawStructuredCommentary = false;
+
+  const phaseOf = ({ itemId, outputIndex }: PartPosition): CanonicalResponseMessagePhase | undefined => {
+    if (itemId !== undefined) {
+      const byId = phaseByItemId.get(itemId);
+      if (byId !== undefined) return byId;
+    }
+    if (outputIndex !== undefined) {
+      const byIndex = phaseByOutputIndex.get(outputIndex);
+      if (byIndex && (itemId === undefined || byIndex.itemId === undefined || byIndex.itemId === itemId)) {
+        return byIndex.phase;
+      }
+    }
+    return undefined;
+  };
+
+  const recordPhase = (
+    outputIndex: number | undefined,
+    itemId: string | undefined,
+    phase: CanonicalResponseMessagePhase,
+  ): void => {
+    if (phase === 'commentary') sawStructuredCommentary = true;
+    if (itemId !== undefined) phaseByItemId.set(itemId, phase);
+    if (outputIndex !== undefined) {
+      const existing = phaseByOutputIndex.get(outputIndex);
+      const id = itemId ?? (existing?.phase === phase ? existing.itemId : undefined);
+      phaseByOutputIndex.set(outputIndex, { phase, itemId: id });
+    }
+  };
+
+  const hasEmittedTextFor = (outputIndex: number | undefined, itemId: string | undefined): boolean => {
+    if (emittedUnpositionedText) return true;
+    if (itemId !== undefined && emittedTextItemIds.has(itemId)) return true;
+    if (outputIndex !== undefined) {
+      const ids = emittedTextByOutputIndex.get(outputIndex);
+      if (ids && (itemId === undefined ? ids.size > 0 : ids.has(undefined) || ids.has(itemId))) return true;
+    }
+    return false;
+  };
+
+  const isCommentary = (outputIndex: number, itemId: string | undefined, phase: unknown): boolean => {
+    const declared = normalizeResponseMessagePhase(phase);
+    if (declared !== undefined) return declared === 'commentary';
+    return phaseOf({ outputIndex, itemId }) === 'commentary';
+  };
 
   const toolIndexForOutput = (outputIndex: number): number => {
     const existing = toolOutputIndexes.get(outputIndex);
@@ -536,6 +598,19 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           if (typeof data.delta === 'string' && data.delta.length > 0) {
             const answer: AnswerDelta = { type: type === 'response.refusal.delta' ? 'refusal_delta' : 'text_delta', delta: data.delta };
             const position = partPosition(data);
+            if (options.structuredOutput && answer.type === 'text_delta') {
+              if (phaseOf(position) === 'commentary') {
+                sawStructuredCommentary = true;
+                continue;
+              }
+              if (position.itemId !== undefined) emittedTextItemIds.add(position.itemId);
+              if (position.outputIndex !== undefined) {
+                const ids = emittedTextByOutputIndex.get(position.outputIndex);
+                if (ids) ids.add(position.itemId);
+                else emittedTextByOutputIndex.set(position.outputIndex, new Set([position.itemId]));
+              }
+              if (position.itemId === undefined && position.outputIndex === undefined) emittedUnpositionedText = true;
+            }
             const state = streamed[answer.type];
             const run = state.latestRun;
             // One position is one run, even when the item id appears, disappears or changes between its deltas.
@@ -553,7 +628,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
               state.latestRun = { ...position, startOffset: state.sent.length, itemIdConflict: false };
             }
             state.sent += answer.delta;
-            sentInOrder += answer.delta;
+            if (options.to === 'anthropic-messages') sentInOrder += answer.delta;
             emitted.push(answer);
           }
           continue;
@@ -563,7 +638,24 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           const item = objectValue(data.item);
           if (item.type === 'message') {
             emitStart(emitted);
-            emitted.push({ type: 'text_start' });
+            const outputIndex = typeof data.output_index === 'number' ? data.output_index : undefined;
+            const itemId = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined;
+            const phase = normalizeResponseMessagePhase(item.phase);
+            if (options.structuredOutput) {
+              if (phase) {
+                recordPhase(outputIndex, itemId, phase);
+                if (phase === 'commentary' && hasEmittedTextFor(outputIndex, itemId)) {
+                  emitted.push({ type: 'response_error', message: 'The upstream tagged streamed answer text as commentary.', code: null });
+                  continue;
+                }
+              } else if (outputIndex !== undefined) {
+                const existing = phaseByOutputIndex.get(outputIndex);
+                if (existing && (doneItems.has(outputIndex) || (itemId !== undefined && existing.itemId !== undefined && existing.itemId !== itemId))) {
+                  phaseByOutputIndex.delete(outputIndex);
+                }
+              }
+            }
+            if (!(options.structuredOutput && phase === 'commentary')) emitted.push({ type: 'text_start' });
           }
           if (item.type === 'function_call') {
             emitStart(emitted);
@@ -593,6 +685,18 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           if (item.type === 'message' || item.type === 'function_call') {
             const outputIndex = typeof data.output_index === 'number' ? data.output_index : doneItems.size;
             doneItems.set(outputIndex, item);
+            if (options.structuredOutput && item.type === 'message') {
+              const phase = normalizeResponseMessagePhase(item.phase);
+              if (phase) {
+                const itemId = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined;
+                recordPhase(outputIndex, itemId, phase);
+                if (phase === 'commentary' && hasEmittedTextFor(outputIndex, itemId)) {
+                  emitStart(emitted);
+                  emitted.push({ type: 'response_error', message: 'The upstream tagged streamed answer text as commentary.', code: null });
+                  continue;
+                }
+              }
+            }
           }
           continue;
         }
@@ -612,9 +716,29 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
             ? [...response.output.entries()]
             : [...doneItems.entries()].sort((a, b) => a[0] - b[0]);
           emitStart(emitted);
+          if (options.structuredOutput) {
+            let leakedCommentary = false;
+            for (const [outputIndex, rawItem] of terminalOutput) {
+              const item = objectValue(rawItem);
+              if (item.type !== 'message') continue;
+              const phase = normalizeResponseMessagePhase(item.phase);
+              if (phase) {
+                const itemId = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined;
+                recordPhase(outputIndex, itemId, phase);
+                if (phase === 'commentary' && hasEmittedTextFor(outputIndex, itemId)) leakedCommentary = true;
+              }
+            }
+            if (leakedCommentary) {
+              emitted.push({ type: 'response_error', message: 'The upstream tagged streamed answer text as commentary.', code: null });
+              continue;
+            }
+          }
           // Text and refusals the stream left out come from the terminal response, in its order.
           const replay = unstreamedAnswerParts(
-            completedAnswerParts(terminalOutput, response.output_text), streamed, sentInOrder, options,
+            completedAnswerParts(terminalOutput, response.output_text, options.structuredOutput, isCommentary, sawStructuredCommentary),
+            streamed,
+            sentInOrder,
+            options,
           );
           emitted.push(...replay.deltas);
           // Text missing before a part that already went out cannot be sent in its place: the answer is incomplete.
@@ -1365,19 +1489,31 @@ function partPosition(data: Record<string, unknown>): PartPosition {
 }
 
 /** The visible text and refusals of a finished response's messages, each content part on its own and in order. */
-function completedAnswerParts(output: Array<[number, unknown]>, outputText: unknown): AnswerPart[] {
+function completedAnswerParts(
+  output: Array<[number, unknown]>,
+  outputText: unknown,
+  structuredOutput: boolean,
+  isCommentary: (outputIndex: number, itemId: string | undefined, phase: unknown) => boolean,
+  sawStructuredCommentary: boolean,
+): AnswerPart[] {
+  let droppedCommentary = sawStructuredCommentary;
   const parts = output.flatMap(([outputIndex, rawItem]): AnswerPart[] => {
     const item = objectValue(rawItem);
     if (item.type !== 'message') return [];
     const itemId = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined;
+    const skipText = structuredOutput && isCommentary(outputIndex, itemId, item.phase);
+    if (skipText) droppedCommentary = true;
     const content: unknown[] = typeof item.content === 'string' ? [{ text: item.content }] : Array.isArray(item.content) ? item.content : [];
     return content.flatMap((entry, contentIndex): AnswerPart[] => {
       const part = readResponsesContentPart(entry);
-      return part ? [{ ...answerPart(part), itemId, outputIndex, contentIndex }] : [];
+      if (!part || (skipText && part.type === 'text')) return [];
+      return [{ ...answerPart(part), itemId, outputIndex, contentIndex }];
     });
   });
-  // `output_text` stands in only for a response that lists no message content at all.
-  return parts.length > 0 ? parts : responsesContentParts(outputText).map(answerPart);
+  // `output_text` stands in only for a response that lists no message content at all,
+  // and never brings back commentary a structured answer excluded.
+  if (parts.length > 0 || droppedCommentary) return parts;
+  return responsesContentParts(outputText).map(answerPart);
 }
 
 function answerPart(part: ResponsesContentPart): AnswerPart {
@@ -1431,7 +1567,10 @@ function unstreamedAnswerParts(
       const before = ofType.slice(0, index).map(({ part }) => part.value).join('');
       if (visibleLength(sent.slice(0, run.startOffset)) < visibleLength(before)) missingPrefix = true;
     } else {
-      let left = sent;
+      // JSON may stream with other leading whitespace than the finished answer holds.
+      let left = jsonText && sent.trimStart().length > 0
+        ? expected.slice(0, expected.length - expected.trimStart().length) + sent.trimStart()
+        : sent;
       const agrees = (streamText: string, part: AnswerPart) => streamText.startsWith(part.value) || part.value.startsWith(streamText);
       for (const { part, index: partIndex } of ofType) {
         // Plain text may stream with other whitespace before a part than the finished answer holds.
