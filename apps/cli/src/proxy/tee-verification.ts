@@ -210,7 +210,9 @@ export class TeeVerification {
       const checking = query.state.fetchStatus === 'fetching'
       const entry = checking ? { checkedAt: Number(query.meta?.checkedAt) } : query.state.data
       if (!entry) continue
+      // As in teeProvenScope, a newer failure under any buyer identity supersedes this pass.
       const includeSellerConfig = sellerConfigPeerId !== undefined && normalizedPeerId === sellerConfigPeerId
+        && this.newestSettledCheck(peer)?.outcome?.sellerNodeVerified === true
       evidence.push({
         peerId: peer.peerId, verifierId: TEE_VERIFIER_ID, verifierVersion: entry.outcome?.version,
         fingerprint, checkedAt: entry.checkedAt, expiresAt: checking ? 0 : this.cacheExpiry(entry, TEE_BADGE_MAX_AGE_MS),

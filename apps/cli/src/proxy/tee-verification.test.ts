@@ -460,6 +460,28 @@ test('snapshot omits sellerConfig on bulk reads, returns it on per-peer/checked 
   service.close();
 });
 
+test('a newer failed attestation from another identity hides the sellerConfig an older pass gave', async () => {
+  const sellerConfig: AttestedSellerConfig = {
+    platform: 'dstack',
+    configJson: JSON.stringify({ providers: [{ plugin: 'openai', baseUrl: 'https://api.example.com' }] }),
+  };
+  const fail = async (): Promise<VerifyOutcome> => ({ ok: false, verified: false, sellerNodeVerified: false, reason: 'not an approved TEE seller build' });
+  let now = 100;
+  const service = new TeeVerification(strict, () => now);
+  await service.verifyForDisplay(peer, async () => ({ ...pass, sellerConfig }));
+  assert.deepEqual(service.snapshot([peer], { peerId: peer.peerId }).evidence[0]?.sellerConfig, sellerConfig);
+
+  now += 1_000;
+  await service.verify(peer, strict, fail, false, 'team-a');
+  assert.equal('sellerConfig' in service.snapshot([peer], { peerId: peer.peerId }).evidence[0]!, false, 'per-peer read');
+  assert.equal('sellerConfig' in service.snapshot([peer], { includeSellerConfigForPeerId: peer.peerId }).evidence[0]!, false, 'checked read');
+
+  now += 1_000;
+  await service.verify(peer, strict, async () => pass, false, 'team-b');
+  assert.deepEqual(service.snapshot([peer], { peerId: peer.peerId }).evidence[0]?.sellerConfig, sellerConfig, 'a newer pass restores it');
+  service.close();
+});
+
 test('forced recheck during a pending refresh immediately invalidates old proof across routing, teeProvenScope, and snapshot', async () => {
   const sellerConfig: AttestedSellerConfig = {
     platform: 'dstack',
