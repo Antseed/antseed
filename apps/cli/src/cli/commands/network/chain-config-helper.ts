@@ -100,6 +100,7 @@ export function buildPaymentsConfig(
       channelsContractAddress: cryptoOverrides?.channelsContractAddress,
       freeUsageContractAddress: cryptoOverrides?.freeUsageContractAddress,
       usdcContractAddress: cryptoOverrides?.usdcContractAddress,
+      ...(cryptoOverrides?.pointsPolicyRegistryAddress ? { pointsPolicyRegistryAddress: cryptoOverrides.pointsPolicyRegistryAddress } : {}),
       ...verificationV2Overrides(cryptoOverrides),
     });
     const verificationV2 = usableVerificationV2(resolved, (message) => console.warn(message));
@@ -117,6 +118,7 @@ export function buildPaymentsConfig(
       ...(resolved.sellerPoolsAddress ? { sellerPoolsAddress: resolved.sellerPoolsAddress } : {}),
       ...(resolved.usageAccountingAddress ? { usageAccountingAddress: resolved.usageAccountingAddress } : {}),
       ...(resolved.washTradingRegistryAddress ? { washTradingRegistryAddress: resolved.washTradingRegistryAddress } : {}),
+      ...(resolved.pointsPolicyRegistryAddress ? { pointsPolicyRegistryAddress: resolved.pointsPolicyRegistryAddress } : {}),
       ...(verificationV2 ? { verificationV2 } : {}),
     };
     return paymentsConfig;

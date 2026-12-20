@@ -1515,8 +1515,10 @@ export class AntseedNode extends EventEmitter {
       peer.onChainSameServices = entry.same.filter((service) => services.includes(service));
       if (entry.agent && entry.agentFetchedAt !== undefined && atMs - entry.agentFetchedAt < VERIFICATION_STATUS_STALE_MAX_MS) {
         peer.onChainVerificationStatus = { ...entry.agent };
+        peer.onChainVerificationAgentFetchedAt = entry.agentFetchedAt;
       } else {
         delete peer.onChainVerificationStatus;
+        delete peer.onChainVerificationAgentFetchedAt;
       }
       peer.onChainVerificationFetchedAt = entry.fetchedAt;
       // The trust score carries the verification multiplier: recompute it from its parts.
@@ -1583,6 +1585,7 @@ export class AntseedNode extends EventEmitter {
         delete target.peer.onChainDiffServices;
         delete target.peer.onChainSameServices;
         delete target.peer.onChainVerificationStatus;
+        delete target.peer.onChainVerificationAgentFetchedAt;
         delete target.peer.onChainVerificationFetchedAt;
         applyTrust(target.peer);
         continue;

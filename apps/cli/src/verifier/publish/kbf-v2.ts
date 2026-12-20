@@ -1,6 +1,7 @@
 import { ZeroAddress, type AbstractSigner } from 'ethers'
 import { AUDITOR_ROLE, VERIFIER_VERDICT, type KbfV2ServiceResult, type VerificationV2Suite } from '@antseed/node/payments'
 import { checkLabel, type AuditCheckId } from '../audit-checks.js'
+import { failureBlame } from '../failure-blame.js'
 import { resultTimeKey, selectOneSamePerSeller, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
 import { MODEL_CHECK_BITS, projectModel, type ModelProjection } from './projection.js'
 import { revertReason } from './outcome.js'
@@ -60,6 +61,10 @@ export async function prepareKbfV2(input: {
     const readings = audit.readings?.[resultTimeKey(agentId, row.serviceHash)]
     if (!readings) { drop(row, 'no readings for this result', 'no-readings'); continue }
     const model = projectModel(readings)
+    if (model.value === VERIFIER_VERDICT.UNDETERMINED && failureBlame(row.outcomeReason) === 'auditor') {
+      drop(row, `UNDETERMINED caused by this auditor (${row.outcomeReason?.summary ?? 'audit failed'}), so it is not submitted`, 'auditor-caused-undetermined')
+      continue
+    }
     projected.push({ row, agentId, model })
   }
   // One SAME per seller by the model's verdict: `prepareModelAudits` chose it by every test's, so a service another test

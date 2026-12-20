@@ -59,4 +59,7 @@ test('a short-lived buyer node reads the configured verification contracts; a pa
     console.warn = warn;
   }
   assert.match(warnings.join('\n'), /V2 verification signals are off: .*partly configured/);
+  const customPolicyRegistry = `0x${'ab'.repeat(20)}`;
+  assert.equal(build({ ...v2Addresses, pointsPolicyRegistryAddress: customPolicyRegistry })?.pointsPolicyRegistryAddress, customPolicyRegistry);
+  assert.ok(buildPaymentsConfig({ chainId: 'base-mainnet', rpcUrl: 'http://127.0.0.1:1' })?.pointsPolicyRegistryAddress);
 });

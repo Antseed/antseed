@@ -311,6 +311,35 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
     else console.log(chalk.dim(`${audit.key}: ${kbf.reason}`))
   }
 
+  // Reconcile unfinished ledger entries that already mined on-chain even when all rows of that
+  // model were filtered out as already-on-chain (otherwise `items` is empty and recovery never runs).
+  let preRecovered = 0
+  if (!input.dryRun) {
+    const queuedKeys = new Set(items.map(({ audit }) => audit.key))
+    const unsubmitted = Object.entries(ledger.models).filter(
+      ([key, entry]) => !queuedKeys.has(key) && entry.status !== 'submitted' && Boolean(entry.evidenceHash),
+    )
+    if (unsubmitted.length > 0) {
+      const findAttempt = ownSubmissions({ source, reports, items: [], auditor: address, epoch, epochStartedAt })
+      let ledgerDirty = false
+      for (const [key, entry] of unsubmitted) {
+        const sent = await findAttempt({ modelHash: entry.modelHash, evidenceHash: entry.evidenceHash })
+        if (!sent) continue
+        ledger.models[key] = {
+          ...entry,
+          status: 'submitted',
+          error: null,
+          transactionHash: sent.transactionHash,
+          blockNumber: sent.blockNumber,
+        }
+        ledgerDirty = true
+        preRecovered += 1
+        console.log(chalk.dim(`${key}: recovered earlier on-chain submission (${sent.transactionHash})`))
+      }
+      if (ledgerDirty) await writeModelAuditLedger(ledgerPath, ledger)
+    }
+  }
+
   if (input.dryRun) {
     for (const { audit, results } of items) {
       console.log(`${audit.key}: ${results.length} result(s): ${results.map((row) => `${row.agentId}=${row.verdict}/${row.checks}`).join(' ')}`)
@@ -349,6 +378,10 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
     if (result.tally.deferred > 0 && !halted) {
       console.warn(chalk.yellow(`${result.tally.deferred} model(s) were not sent after the unmined transaction; the next submit or watch tick sends them.`))
     }
+  }
+  if (preRecovered > 0) {
+    if (result.tally) result.tally.recovered += preRecovered
+    else result.tally = { submitted: 0, recovered: preRecovered, rerun: 0, failed: 0, notMined: 0, deferred: 0, held: 0, heldForRun: 0, unsent: [] }
   }
 
   if (!input.dryRun) {

@@ -172,7 +172,7 @@ describe('AntseedNode verification signals', () => {
     await withNode({}, async (node) => { expect(node._verificationSignalsClient).toBeNull(); });
   });
 
-  it('marks a peer from a V2 read and keeps the last good read when a refresh fails', async () => {
+  it('marks a peer from a V2 read and expires stale agent multipliers independently of service verdict refreshes', async () => {
     await withNode({ verificationV2: ADDRESSES }, async (node) => {
       expect(node._verificationSignalsClient).toBeInstanceOf(VerificationV2SignalsClient);
       const { provider, chain } = fakeProvider({
@@ -181,33 +181,47 @@ describe('AntseedNode verification signals', () => {
         multipliers: { 7: [9_600, 9_600, true] },
       });
       node._verificationSignalsClient = new VerificationV2SignalsClient(provider, ADDRESSES);
-      const peer = () => ({
-        peerId: 'p', lastSeen: Date.now(), providers: ['x'], onChainAgentId: 7,
-        providerPricing: { x: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'Model-A': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } } },
-      }) as unknown as PeerInfo;
-      const status = { sameCount: 0, diffCount: 1, sellerMultiplierBps: 9_600, buyerMultiplierBps: 9_600, anyFault: true, policyActive: true };
+      const t0 = 1_700_000_000_000;
+      let now = t0;
+      const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+      try {
+        const peer = () => ({
+          peerId: 'p', lastSeen: now, providers: ['x'], onChainAgentId: 7,
+          providerPricing: { x: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'Model-A': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } } },
+        }) as unknown as PeerInfo;
+        const status = { sameCount: 0, diffCount: 1, sellerMultiplierBps: 9_600, buyerMultiplierBps: 9_600, anyFault: true, policyActive: true };
 
-      const first = peer();
-      await node._enrichPeersWithVerificationStatus([first]);
-      expect(first.onChainDiffServices).toEqual(['model-a']);
-      expect(first.onChainVerificationStatus).toEqual(status);
+        const first = peer();
+        await node._enrichPeersWithVerificationStatus([first]);
+        expect(first.onChainDiffServices).toEqual(['model-a']);
+        expect(first.onChainVerificationStatus).toEqual(status);
+        expect(first.onChainVerificationFetchedAt).toBe(t0);
+        expect(first.onChainVerificationAgentFetchedAt).toBe(t0);
 
-      node._verificationStatusCache.get(7).fetchedAt -= 3 * 60_000;
-      chain.revert.add('policyActive');
-      const second = peer();
-      await node._enrichPeersWithVerificationStatus([second]);
-      expect(second.onChainDiffServices).toEqual(['model-a']);
-      expect(second.onChainVerificationStatus).toEqual(status);
+        // At T+3m, service verdicts refresh while policyActive reverts: old multiplier stays with its T0 timestamp.
+        now = t0 + 3 * 60_000;
+        chain.revert.add('policyActive');
+        const second = peer();
+        await node._enrichPeersWithVerificationStatus([second]);
+        expect(second.onChainDiffServices).toEqual(['model-a']);
+        expect(second.onChainVerificationStatus).toEqual(status);
+        expect(second.onChainVerificationFetchedAt).toBe(t0 + 3 * 60_000);
+        expect(second.onChainVerificationAgentFetchedAt).toBe(t0);
 
-      // Even after the multiplier cache ages out, fresh KBF DIFF verdicts still apply when agentMultipliers reverts.
-      node._verificationStatusCache.get(7).fetchedAt -= 20 * 60_000;
-      node._verificationStatusCache.get(7).agentFetchedAt -= 20 * 60_000;
-      chain.revert.delete('policyActive');
-      chain.revert.add('agentMultipliers:7');
-      const third = peer();
-      await node._enrichPeersWithVerificationStatus([third]);
-      expect(third.onChainDiffServices).toEqual(['model-a']);
-      expect(third.onChainVerificationStatus).toBeUndefined();
+        // At T+16m, another partial refresh succeeds for service verdicts while agentMultipliers reverts:
+        // the T0 multiplier expires without any manual cache backdating, while fresh DIFF verdicts still apply.
+        now = t0 + 16 * 60_000;
+        chain.revert.delete('policyActive');
+        chain.revert.add('agentMultipliers:7');
+        const third = peer();
+        await node._enrichPeersWithVerificationStatus([third]);
+        expect(third.onChainDiffServices).toEqual(['model-a']);
+        expect(third.onChainVerificationFetchedAt).toBe(t0 + 16 * 60_000);
+        expect(third.onChainVerificationStatus).toBeUndefined();
+        expect(third.onChainVerificationAgentFetchedAt).toBeUndefined();
+      } finally {
+        nowSpy.mockRestore();
+      }
     });
   });
 });

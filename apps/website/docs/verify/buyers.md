@@ -21,7 +21,7 @@ Your buyer checks results at most every two minutes per seller. If it can't reac
 
 Buyers earn ANTS for paid usage. How much depends on the points each settlement earns, and those points follow the seller's results:
 
-- On a seller with SAME results, you get 2% more points for each verified service, up to 20% more.
+- On a seller with SAME results, you get 2% more points for each verified service, up to 50% more.
 - On a seller with DIFF results, you get fewer points, after any SAME bonus: 4% fewer with one DIFF service, 16% with two, 36% with three, 64% with four, and none from five on.
 
 So the same spend earns more on sellers with a clean record. These are the contracts' default rates. They apply once the points adjustment is switched on, and they can change. See [Recognized usage](/docs/recognized-usage) for how points turn into ANTS.

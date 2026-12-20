@@ -151,6 +151,8 @@ export interface PeerInfo {
   onChainSameServices?: string[];
   /** The seller agent's on-chain verification status. Absent when unread. */
   onChainVerificationStatus?: OnChainVerificationStatus;
+  /** Unix ms of the verification read behind `onChainVerificationStatus`. Absent when unread. */
+  onChainVerificationAgentFetchedAt?: number;
   /** Unix ms of the verification read behind `onChainDiffServices` and `onChainSameServices`. */
   onChainVerificationFetchedAt?: number;
   /**

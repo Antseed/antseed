@@ -60,6 +60,7 @@ describe('verification multiplier in the trust score', () => {
   it('fails open on a stale read and while the points policy is inactive', () => {
     const raw = computeTrustScore(base, now)!.score;
     expect(computeTrustScore({ ...base, onChainVerificationFetchedAt: now - 16 * 60_000, onChainVerificationStatus: status(0, 5, 0) }, now)!.score).toBe(raw);
+    expect(computeTrustScore({ ...base, onChainVerificationAgentFetchedAt: now - 16 * 60_000, onChainVerificationStatus: status(0, 5, 0) }, now)!.score).toBe(raw);
     expect(computeTrustScore({ ...base, onChainVerificationStatus: status(0, 5, 0, false) }, now)!.score).toBe(raw);
   });
 });

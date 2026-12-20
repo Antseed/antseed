@@ -630,3 +630,47 @@ test('live submit fails loudly without ROLE_KBF and never marks runs covered; dr
   assert.equal(prepared.state, 'complete')
   assert.deepEqual(prepared.rows.map((row) => [row.decision, row.reasonCode]), [['excluded', 'no-role']])
 })
+
+test('a late-mined tx whose rows are now already-on-chain still reconciles its failed ledger entry without resending', async (t) => {
+  const fixture = await prepareFixtureRun(t, '7')
+  const ledgerPath = modelAuditLedgerPath(fixture.evidenceDir, 'run-1', 8453n, '0x' + '0a'.repeat(20))
+  const lateTxHash = '0x' + 'de'.repeat(32)
+
+  // First submit times out waiting for the receipt, leaving a failed entry in the ledger.
+  const first = mockV2Suite({
+    epoch: 7n,
+    kbfSubmit: async () => { throw new ReceiptWaitTimeoutError([lateTxHash], 30_000) },
+  })
+  const failedRun = await submitFixture(fixture, first.suite, { runId: 'run-1' })
+  assert.equal(failedRun.tally?.failed, 1)
+  const failedLedger = JSON.parse(await readFile(ledgerPath, 'utf8')) as ModelAuditLedgerV1
+  const entry = failedLedger.models['model-a']!
+  assert.equal(entry.status, 'failed')
+
+  // Later the timed-out tx mines: on retry, prepareKbfV2 sees the row already on-chain (`items` is empty),
+  // yet submitV2 still reconciles the failed ledger entry against the mined ModelAudited event.
+  const retry = mockV2Suite({
+    epoch: 7n,
+    modelEvents: [{
+      epoch: 7n,
+      modelHash: entry.modelHash,
+      auditor: fixture.auditor.address,
+      evidenceHash: entry.evidenceHash,
+      evidenceUri: '',
+      resultCount: 1,
+      blockNumber: 42,
+      transactionHash: lateTxHash,
+      logIndex: 0,
+    }],
+  })
+  ;(retry.suite.kbf as unknown as { reportOf: () => Promise<number> }).reportOf = async () => VERIFIER_VERDICT.SAME
+  const recovered = await submitFixture(fixture, retry.suite, { runId: 'run-1' })
+  assert.equal(retry.calls.length, 0, 'no duplicate transaction is broadcast')
+  assert.equal(recovered.tally?.recovered, 1)
+  assert.equal(recovered.tally?.failed, 0)
+  const repaired = JSON.parse(await readFile(ledgerPath, 'utf8')) as ModelAuditLedgerV1
+  assert.equal(repaired.models['model-a']?.status, 'submitted')
+  assert.equal(repaired.models['model-a']?.transactionHash, lateTxHash)
+  assert.equal(repaired.models['model-a']?.blockNumber, 42)
+  assert.equal(repaired.models['model-a']?.error, null)
+})

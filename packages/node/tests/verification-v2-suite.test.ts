@@ -142,6 +142,24 @@ describe('VerificationV2Suite', () => {
     expect(suite.auditorRegistry.contractAddress).toBe(swapped);
   });
 
+  it('follows a swapped auditor registry in assertRewardsWiring even when KBF is detached from its slot', async () => {
+    const swapped = address('f2');
+    const answers = wired();
+    answers.verificationRegistry.moduleSlotPlusOne = [0];
+    answers.kbfAuditsV2.auditorRegistry = [swapped];
+    const { suite, call } = stubbedSuite(answers);
+    const base = call.getMockImplementation()!;
+    call.mockImplementation(async (tx) => {
+      if (String(tx.to) === swapped) {
+        const parsed = IFACES.auditorRegistry.parseTransaction({ data: tx.data! })!;
+        if (parsed.name === 'emissionsGate') return IFACES.auditorRegistry.encodeFunctionResult(parsed.fragment, [GATE]);
+      }
+      return base(tx);
+    });
+    await expect(suite.assertRewardsWiring()).resolves.toBeUndefined();
+    expect(suite.auditorRegistry.contractAddress).toBe(swapped);
+  });
+
   it('refuses a missing address', () => {
     expect(() => new VerificationV2Suite({ ...RPC, addresses: { ...ADDRESSES, kbfAuditsV2: '' } })).toThrow(/kbfAuditsV2 is missing/);
   });

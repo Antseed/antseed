@@ -1331,6 +1331,9 @@ export function parsePersistedPeers(
     }
     const status = parseVerificationStatus(entry.onChainVerificationStatus)
     if (status) peer.onChainVerificationStatus = status
+    if (typeof entry.onChainVerificationAgentFetchedAt === 'number' && Number.isFinite(entry.onChainVerificationAgentFetchedAt)) {
+      peer.onChainVerificationAgentFetchedAt = entry.onChainVerificationAgentFetchedAt
+    }
     if (typeof entry.onChainVerificationFetchedAt === 'number' && Number.isFinite(entry.onChainVerificationFetchedAt)) {
       peer.onChainVerificationFetchedAt = entry.onChainVerificationFetchedAt
     }
@@ -3210,6 +3213,10 @@ export class BuyerProxy {
       for (const field of PEER_CATALOG_FIELDS) {
         if (peer[field] === undefined) delete mergedPeer[field]
       }
+      if (peer.onChainVerificationFetchedAt !== undefined && peer.onChainVerificationStatus === undefined) {
+        delete mergedPeer.onChainVerificationStatus
+        delete mergedPeer.onChainVerificationAgentFetchedAt
+      }
       if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) {
         mergedPeer.lastReachedAt = prev.lastReachedAt
       }
@@ -3305,6 +3312,7 @@ export class BuyerProxy {
         onChainDiffServices: p.onChainDiffServices ?? null,
         onChainSameServices: p.onChainSameServices ?? null,
         onChainVerificationStatus: p.onChainVerificationStatus ?? null,
+        onChainVerificationAgentFetchedAt: p.onChainVerificationAgentFetchedAt ?? null,
         onChainVerificationFetchedAt: p.onChainVerificationFetchedAt ?? null,
         // Persisted so cold-started buyers can still resolve the facade address
         // for channelId derivation. See parsePersistedPeers for the round-trip.
@@ -3800,6 +3808,7 @@ export class BuyerProxy {
         onChainDiffServices: p.onChainDiffServices ?? null,
         onChainSameServices: p.onChainSameServices ?? null,
         onChainVerificationStatus: p.onChainVerificationStatus ?? null,
+        onChainVerificationAgentFetchedAt: p.onChainVerificationAgentFetchedAt ?? null,
         onChainVerificationFetchedAt: p.onChainVerificationFetchedAt ?? null,
         maxConcurrency: p.maxConcurrency ?? null,
         currentLoad: p.currentLoad ?? null,

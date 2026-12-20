@@ -228,3 +228,17 @@ test('a seller gets one SAME per model by the model\'s verdict, also for a servi
   // Another seller's SAME, and the same seller's DIFF on another service, are theirs.
   assert.deepEqual((await sent([same('7', { serviceHash: low }), diff('7', { serviceHash: high }), same('8', { serviceHash: high })])).sent, [[7n, low], [7n, high], [8n, high]])
 })
+
+test('a tokenizer-only DIFF whose questions failed on the auditor side is dropped rather than projected to UNDETERMINED', async () => {
+  const auditorFailure = { code: 'payment_lock_timeout', summary: 'Lock confirmation timed out', source: 'buyer', retryable: true }
+  const row: Row = {
+    agentId: '7',
+    readings: [reading('tokens', 'flag'), reading('kbf', 'inconclusive')],
+    questions: 'UNDETERMINED',
+    extra: { verdict: 'DIFF', outcomeReason: auditorFailure } as unknown as Partial<ModelAuditSellerResultV1>,
+  }
+  const prepared = await prepareKbfV2({ suite: fakeSuite().suite, self: SELF, audit: auditOf([row]) })
+  assert.equal(prepared.audit, null)
+  assert.deepEqual(prepared.results, [])
+  assert.deepEqual(prepared.dropped.map((entry) => [entry.agentId, entry.code]), [[7n, 'auditor-caused-undetermined']])
+})

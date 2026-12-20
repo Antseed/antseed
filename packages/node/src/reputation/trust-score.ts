@@ -196,7 +196,7 @@ export function computeTrustScore(peer: PeerInfo, nowMs = Date.now()): TrustBrea
 function verificationMultiplierBps(peer: PeerInfo, nowMs: number): number | null {
   const status = peer.onChainVerificationStatus;
   const multiplier = status?.policyActive ? status.sellerMultiplierBps : null;
-  const fetchedAt = peer.onChainVerificationFetchedAt;
+  const fetchedAt = peer.onChainVerificationAgentFetchedAt ?? peer.onChainVerificationFetchedAt;
   if (typeof multiplier !== 'number' || !Number.isFinite(multiplier)) return null;
   if (typeof fetchedAt !== 'number' || nowMs - fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS) return null;
   return Math.max(0, multiplier);

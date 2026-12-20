@@ -160,6 +160,20 @@ export class VerificationV2Suite {
           mismatches.push(`kbf.auditorRegistry() is ${liveAuditorRegistry}, expected ${auditorRegistry}`);
         }
       }
+    } else {
+      // Rewards-only wiring still follows a valid `kbf.setAuditorRegistry(newRegistry)` swap on the
+      // same emissions gate so default payout resolution finds credits earned after a registry swap,
+      // without requiring KBF to remain in a live slot or blocking explicit `--recipient` claims.
+      let liveAuditorRegistry: string | null = null;
+      try { liveAuditorRegistry = await this.kbf.auditorRegistry(); } catch { liveAuditorRegistry = null; }
+      if (liveAuditorRegistry && liveAuditorRegistry.toLowerCase() !== this._auditorRegistry.contractAddress.toLowerCase()) {
+        const swapped = new AuditorRegistryClient({ ...this._shared, contractAddress: getAddress(liveAuditorRegistry) }).withProvider(this.provider);
+        let swappedGate: string | null = null;
+        try { swappedGate = await swapped.emissionsGate(); } catch { swappedGate = null; }
+        if (swappedGate && swappedGate.toLowerCase() === gate.toLowerCase()) {
+          this._auditorRegistry = swapped;
+        }
+      }
     }
     if (mismatches.length > 0) throw new VerificationV2WiringError(mismatches);
   }

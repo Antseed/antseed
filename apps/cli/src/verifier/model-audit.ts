@@ -674,6 +674,21 @@ export async function prepareModelAudits(input: {
         confirming: entry.evidence.confirming ? [...entry.evidence.confirming.checks] : null,
       })] as const
     }))
+    // Re-apply the auditor-failure guard after projection: a non-model flag (such as a tokenizer DIFF)
+    // can let a failed question run past the pre-projection check and project to UNDETERMINED on KBF.
+    if (input.projectCandidate) {
+      for (let index = accepted.length - 1; index >= 0; index -= 1) {
+        const entry = accepted[index]!
+        const projected = projections.get(entry)
+        const questionsReason = 'questionsOutcomeReason' in entry.result
+          ? entry.result.questionsOutcomeReason
+          : entry.result.outcomeReason
+        if (projected?.verdict === verifierVerdict('UNDETERMINED') && failureBlame(questionsReason ?? null) === 'auditor') {
+          drop(index, `UNDETERMINED caused by this auditor (${questionsReason?.summary ?? 'audit failed'}), so it is not submitted`, 'auditor-caused-undetermined')
+        }
+      }
+      if (accepted.length === 0) continue
+    }
     // The confirmation decision of every row first: the choice of one row per seller depends on it.
     if (input.sameCheck) {
       const decisions = await input.sameCheck(modelHash(referenceModel), candidatesOf().map((candidate, index) => {
