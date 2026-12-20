@@ -63,6 +63,40 @@ export const TRUST_HISTORY_VOLUME_USDC_MICROS_TARGET = 100_000_000;
 /** Dynamic range of the share curve: a share of 1/SHARE_CURVE_RANGE maps to ~0. */
 export const SHARE_CURVE_RANGE = 1_000;
 
+/**
+ * On-chain trust snapshot fields populated by the buyer's chain reads. Preserved
+ * across partial metadata/verification updates for the same seller contract, and
+ * cleared on contract rotation or authoritative negative on-chain outcomes.
+ */
+export const ON_CHAIN_SNAPSHOT_FIELDS = [
+  'onChainStatsFetchedAt',
+  'onChainAgentId',
+  'onChainChannelCount',
+  'onChainGhostCount',
+  'onChainTotalVolumeUsdcMicros',
+  'onChainLastSettledAtSec',
+  'onChainStakedAtSec',
+  'onChainUsageEpoch',
+  'onChainUsageShareBps',
+  'onChainUsageLastEpochUsdcMicros',
+  'onChainPoolStakeAnts',
+  'onChainPoolPowerShareBps',
+  'onChainWashFlagged',
+  'onChainWashShareBps',
+  'onChainSybilRisk',
+  'onChainSybilFlags',
+  'onChainReputationScore',
+  'trust',
+] as const satisfies readonly (keyof PeerInfo)[];
+
+/** On-chain model-verification verdict fields tied to the seller's agent id. */
+export const ON_CHAIN_VERDICT_FIELDS = [
+  'onChainDiffServices',
+  'onChainSameServices',
+  'onChainVerificationStatus',
+  'onChainVerificationFetchedAt',
+] as const satisfies readonly (keyof PeerInfo)[];
+
 export interface TrustBreakdown {
   /** Final trust score, 0-100. */
   score: number;

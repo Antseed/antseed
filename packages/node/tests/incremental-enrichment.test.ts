@@ -777,5 +777,87 @@ describe('AntseedNode incremental discovery enrichment', () => {
         await node.stop();
       }
     });
+
+    it('does not gate or report settlement RPC health when a custom payments.readProvider is configured', async () => {
+      const node = new AntseedNode({
+        role: 'buyer',
+        payments: { enabled: true, readProvider: {} as any },
+      });
+      const reportFailure = vi.fn();
+      (node as any)._rpcHealth = { reachable: false, reportFailure, stop: vi.fn() };
+      const read = vi.fn(async (sellers: string[]) => new Map(sellers.map((seller) => [seller, signals()])));
+      (node as any)._trustSignalsClient = trustClient(read);
+
+      const peer = makePeer();
+      await (node as any)._enrichPeersWithOnChainStats([peer]);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(peer.onChainAgentId).toBe(123);
+      expect(peer.onChainReputationScore).toBeGreaterThan(30);
+
+      // A failure on the custom readProvider must not trip settlement RPC health.
+      (node as any)._onChainStatsCache.get(peer.peerId).fetchedAt -= ON_CHAIN_STATS_TTL_MS + 1;
+      (node as any)._trustSignalsClient = trustClient(vi.fn().mockRejectedValue(new Error('custom readProvider timeout')));
+      await (node as any)._enrichPeersWithOnChainStats([makePeer()]);
+      expect(reportFailure).not.toHaveBeenCalled();
+      await node.stop();
+    });
+
+    it('drops delayed external verification for an announcement superseded by a newer metadata timestamp', async () => {
+      const node = new AntseedNode({ role: 'buyer' });
+      const now = Date.now();
+      const contractA = '0x' + '1'.repeat(40);
+      const contractB = '0x' + '2'.repeat(40);
+      const peerA = peerWithIdentityAndFreeModel();
+      peerA.metadata = { ...peerA.metadata!, sellerContract: contractA, timestamp: now - 5_000 };
+      const peerB = makePeer(peerA.peerId);
+      peerB.metadata = {
+        peerId: peerB.peerId,
+        version: 10,
+        providers: [],
+        region: 'unknown',
+        timestamp: now,
+        signature: '00'.repeat(65),
+        sellerContract: contractB,
+      };
+
+      // Cache an earlier trust snapshot for contract A.
+      (node as any)._onChainStatsCache.set(peerA.peerId, {
+        signals: signals(),
+        fetchedAt: now - 10_000,
+        sellerContract: contractA.slice(2),
+      });
+
+      let releaseProof!: () => void;
+      const proofGate = new Promise<void>((resolve) => { releaseProof = resolve; });
+      const { proofFetch, collector } = stubGithubProof(peerA.peerId, now);
+      proofFetch.mockImplementation(vi.fn(async () => {
+        await proofGate;
+        return new Response(JSON.stringify({
+          type: GITHUB_VERIFICATION_PROOF_TYPE,
+          peerId: peerA.peerId,
+          username: 'octocat',
+        }), { status: 200 });
+      }));
+      (node as any)._identityHistoryCollector = collector;
+      (node as any)._trustSignalsClient = trustClient(vi.fn(async () => new Map()));
+      const discovered = vi.fn();
+      node.on('peers:discovered', discovered);
+
+      try {
+        (node as any)._started = true;
+        (node as any)._queueExternalVerification([peerA]);
+        // Newer announcement B arrives while A's verification is still in flight.
+        await (node as any)._enrichPeersWithOnChainStats([peerB]);
+        releaseProof();
+        await (node as any)._externalVerificationChain;
+
+        expect(peerA.onChainReputationScore).toBeUndefined();
+        expect(peerA.verificationResults).toBeUndefined();
+        expect(discovered).not.toHaveBeenCalled();
+      } finally {
+        proofFetch.mockRestore();
+        await node.stop();
+      }
+    });
   });
 });

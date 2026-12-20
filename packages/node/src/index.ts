@@ -522,6 +522,7 @@ export { ANTSEED_ATTEST_PATH, ANTSEED_CHANNEL_BINDING_HEADER, ANTSEED_PROVIDER_C
 export { UptimeTracker } from './reputation/uptime-tracker.js';
 export {
   applyTrustScore, computeTrustScore, historyCurve, trustScore, shareCurve, SHARE_CURVE_RANGE,
+  ON_CHAIN_SNAPSHOT_FIELDS, ON_CHAIN_VERDICT_FIELDS,
   TRUST_FULL_SHARE_BPS, TRUST_HISTORY_CHANNEL_TARGET, TRUST_HISTORY_VOLUME_USDC_MICROS_TARGET, TRUST_IDENTITY_BONUS, TRUST_WEIGHTS, TRUST_FREE_MODELS_BONUS,
   type TrustBreakdown,
 } from './reputation/trust-score.js';

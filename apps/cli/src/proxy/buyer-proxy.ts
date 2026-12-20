@@ -25,6 +25,8 @@ import {
   isFreeTierExhaustedResponse,
   isRequestFreeByPrice,
   applyTrustScore,
+  ON_CHAIN_SNAPSHOT_FIELDS,
+  ON_CHAIN_VERDICT_FIELDS,
   externalVerificationClaimsKey,
   decodeSweepRequest,
   faultAttributionOf,
@@ -810,37 +812,6 @@ const PEER_CATALOG_FIELDS = [
   'providerServiceHealth',
   'providerServicePerformance',
 ] as const satisfies readonly (keyof PeerInfo)[]
-/**
- * On-chain trust snapshot fields populated by the buyer's chain reads. Preserved
- * across partial metadata/verification updates for the same seller contract, and
- * cleared whenever a peer rotates to a different `sellerContract`.
- */
-const ON_CHAIN_SNAPSHOT_FIELDS = [
-  'onChainStatsFetchedAt',
-  'onChainAgentId',
-  'onChainChannelCount',
-  'onChainGhostCount',
-  'onChainTotalVolumeUsdcMicros',
-  'onChainLastSettledAtSec',
-  'onChainStakedAtSec',
-  'onChainUsageEpoch',
-  'onChainUsageShareBps',
-  'onChainUsageLastEpochUsdcMicros',
-  'onChainPoolStakeAnts',
-  'onChainPoolPowerShareBps',
-  'onChainWashFlagged',
-  'onChainWashShareBps',
-  'onChainSybilRisk',
-  'onChainSybilFlags',
-  'onChainReputationScore',
-  'trust',
-] as const satisfies readonly (keyof PeerInfo)[]
-const ON_CHAIN_VERDICT_FIELDS = [
-  'onChainDiffServices',
-  'onChainSameServices',
-  'onChainVerificationStatus',
-  'onChainVerificationFetchedAt',
-] as const satisfies readonly (keyof PeerInfo)[]
 
 function normalizeSellerContract(contract: string | undefined): string | null {
   return contract ? contract.toLowerCase().replace(/^0x/, '') : null
@@ -852,11 +823,9 @@ function peerSellerContract(peer: PeerInfo): string | null {
 
 function hasRawOnChainSignals(peer: PeerInfo): boolean {
   return (
-    peer.onChainUsageEpoch !== undefined
-    || peer.onChainPoolPowerShareBps !== undefined
-    || peer.onChainUsageShareBps !== undefined
-    || peer.onChainChannelCount !== undefined
-    || peer.onChainWashFlagged !== undefined
+    (peer.onChainChannelCount !== undefined && peer.onChainTotalVolumeUsdcMicros !== undefined)
+    || (peer.onChainUsageEpoch !== undefined && (peer.onChainUsageShareBps !== undefined || peer.onChainPoolPowerShareBps !== undefined))
+    || typeof peer.onChainWashFlagged === 'boolean'
   )
 }
 
@@ -878,18 +847,25 @@ function mergeOnChainTrust(mergedPeer: PeerInfo, peer: PeerInfo, prev: PeerInfo,
 
   delete mergedPeer.onChainStatsCleared
 
-  let shouldRescore = false
+  // Authoritative negative outcomes are terminal: clear stale on-chain state
+  // and return early so they can never fall through to snapshot restoration.
   if (peer.onChainStatsCleared === 'unauthorized') {
     clearAllOnChainFields()
-  } else if (peer.onChainStatsCleared === 'unregistered') {
+    return
+  }
+  if (peer.onChainStatsCleared === 'unregistered') {
     clearAllOnChainFields()
     if (mergedPeer.verificationResults !== undefined) {
-      shouldRescore = true
+      applyTrustScore(mergedPeer, now)
     } else if (peer.onChainReputationScore !== undefined) {
       mergedPeer.onChainReputationScore = peer.onChainReputationScore
       if (peer.trust !== undefined) mergedPeer.trust = peer.trust
     }
-  } else if (sellerContractChanged || incomingHasChainStats) {
+    return
+  }
+
+  let shouldRescore = false
+  if (sellerContractChanged || incomingHasChainStats) {
     if (sellerContractChanged) {
       for (const field of ON_CHAIN_SNAPSHOT_FIELDS) copyField(peer, field)
       for (const field of ON_CHAIN_VERDICT_FIELDS) copyField(peer, field)
@@ -899,9 +875,7 @@ function mergeOnChainTrust(mergedPeer: PeerInfo, peer: PeerInfo, prev: PeerInfo,
     }
   } else if (prevHasChainStats) {
     for (const field of ON_CHAIN_SNAPSHOT_FIELDS) copyField(prev, field)
-    if ((peer.verificationResults !== undefined || verificationResultsChanged) && hasRawOnChainSignals(mergedPeer)) {
-      shouldRescore = true
-    }
+    shouldRescore = hasRawOnChainSignals(mergedPeer)
   } else if (verificationResultsChanged && mergedPeer.verificationResults === undefined && peer.onChainReputationScore === undefined) {
     delete mergedPeer.onChainReputationScore
     delete mergedPeer.trust
@@ -3342,20 +3316,31 @@ export class BuyerProxy {
         }
         return nextPeer
       }
-      const incomingHasMetadata = peer.metadata !== undefined
-      const metadata = peer.metadata || prev.metadata
-        ? { ...(prev.metadata ?? {}), ...(peer.metadata ?? {}) } as PeerMetadata
+      const incomingMetadata = peer.metadata
+      const prevTimestamp = prev.metadata?.timestamp
+      const incomingTimestamp = incomingMetadata?.timestamp
+      if (
+        typeof prevTimestamp === 'number'
+        && Number.isFinite(prevTimestamp)
+        && typeof incomingTimestamp === 'number'
+        && Number.isFinite(incomingTimestamp)
+        && incomingTimestamp < prevTimestamp
+      ) {
+        return { ...prev }
+      }
+      const metadata = incomingMetadata || prev.metadata
+        ? { ...(prev.metadata ?? {}), ...(incomingMetadata ?? {}) } as PeerMetadata
         : undefined
-      if (metadata && incomingHasMetadata) {
-        if (!peer.metadata!.sellerContract) delete metadata.sellerContract
-        if (!peer.metadata!.verifications) delete metadata.verifications
+      if (metadata && incomingMetadata) {
+        if (!incomingMetadata.sellerContract) delete metadata.sellerContract
+        if (!incomingMetadata.verifications) delete metadata.verifications
       }
       const mergedPeer: PeerInfo = {
         ...prev,
         ...peer,
         ...(metadata ? { metadata } : {}),
       }
-      if (peer.verificationResults === undefined && incomingHasMetadata) {
+      if (peer.verificationResults === undefined && incomingMetadata) {
         const prevClaimsKey = externalVerificationClaimsKey(prev)
         const incomingClaimsKey = externalVerificationClaimsKey(peer)
         if (incomingClaimsKey === null || incomingClaimsKey !== prevClaimsKey) {

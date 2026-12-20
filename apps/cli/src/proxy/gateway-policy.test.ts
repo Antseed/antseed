@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import { computeTrustScore, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
+import { applyTrustScore, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
 import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
 import { makeVerifiedGithubPeerMetadata, makeVerifiedGithubResults } from './proxy-test-support.js'
@@ -2255,9 +2255,7 @@ test('revoked operator, confirmed unregistered, and withdrawn identity claims dr
     onChainWashFlagged: false,
     onChainStatsFetchedAt: now,
   }
-  const combinedTrust = computeTrustScore(verifiedIdPeer, now)!
-  verifiedIdPeer.trust = combinedTrust
-  verifiedIdPeer.onChainReputationScore = combinedTrust.score
+  const combinedTrust = applyTrustScore(verifiedIdPeer, now)!
   assert.ok(combinedTrust.score > 60, `expected combined score > 60, got ${combinedTrust.score}`)
 
   const h3 = await startHarness(t, [verifiedIdPeer], { routingPreferences: prefs60 })
@@ -2276,9 +2274,7 @@ test('revoked operator, confirmed unregistered, and withdrawn identity claims dr
     onChainWashFlagged: false,
     onChainStatsFetchedAt: now + 1_000,
   }
-  const chainOnlyTrust = computeTrustScore(withdrawnPeer, now + 1_000)!
-  withdrawnPeer.trust = chainOnlyTrust
-  withdrawnPeer.onChainReputationScore = chainOnlyTrust.score
+  const chainOnlyTrust = applyTrustScore(withdrawnPeer, now + 1_000)!
   assert.ok(chainOnlyTrust.score < 60, `expected chain-only score < 60, got ${chainOnlyTrust.score}`)
 
   ;(h3.proxy as any)._replacePeers([withdrawnPeer])
@@ -2330,4 +2326,65 @@ test('forced refresh during an RPC outage routes waiting requests with the merge
   assert.equal(discoverCalls, 1)
   assert.equal(res.status, 200)
   assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [hydratedPeer.peerId])
+})
+
+test('carrying verified chain inputs into a refreshed catalog without its free model drops the free-model bonus immediately', async (t) => {
+  const now = Date.now()
+  const hydratedPeer: PeerInfo = {
+    ...makePeer('f', { input: 1, output: 1, trust: 0 }),
+    providerPricing: {
+      openai: {
+        defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
+        services: {
+          'gpt-5': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
+          'free-model': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+        },
+      },
+    },
+    onChainAgentId: 12,
+    onChainChannelCount: 40,
+    onChainTotalVolumeUsdcMicros: 100_000_000,
+    onChainUsageEpoch: 22,
+    onChainUsageShareBps: 50,
+    onChainPoolPowerShareBps: 500,
+    onChainWashFlagged: false,
+    onChainStatsFetchedAt: now - 10 * 60_000,
+  }
+  const initialTrust = applyTrustScore(hydratedPeer, now)!
+  assert.ok(initialTrust.score > 60 && initialTrust.score < 65, `expected ~62 with free-model bonus, got ${initialTrust.score}`)
+
+  const h = await startHarness(t, [hydratedPeer], { routingPreferences: prefs60 })
+  delete (h.proxy as any)._getPeers
+  ;(h.proxy as any)._cacheLastUpdatedAtMs = now - 10 * 60_000
+  ;(h.proxy as any)._node.getPaymentsStatus = () => ({
+    configured: true,
+    buyerActive: true,
+    sellerActive: false,
+    chainId: 8453,
+    rpc: { state: 'unreachable', lastCheckedAt: now, lastReadyAt: null, lastError: 'timeout', attempts: 1 },
+  })
+  ;(h.proxy as any)._node.discoverPeers = async (): Promise<PeerInfo[]> => [{
+    ...makePeer('f', { input: 1, output: 1, trust: 0 }),
+    onChainReputationScore: undefined,
+    onChainStatsFetchedAt: undefined,
+    // Seller withdrew its free model while keeping the paid model.
+    providerPricing: {
+      openai: {
+        defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
+        services: { 'gpt-5': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } },
+      },
+    },
+  }]
+
+  // Forced refresh carries verified chain signals into the updated catalog, drops the +5 free-model bonus (~57 < 60),
+  // and rejects the request against minTrustScore: 60.
+  assert.notEqual((await chat(h, withPolicy({ minTrustScore: 60 }))).status, 200)
+  const preview = await (await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: withPolicy({ minTrustScore: 60 }) })).json() as {
+    candidates: Array<{ peerId: string; eligible: boolean; trustScore: number | null; reasons: string[] }>
+  }
+  const candidate = preview.candidates.find((c) => c.peerId === hydratedPeer.peerId)
+  assert.ok(candidate)
+  assert.equal(candidate.eligible, false)
+  assert.ok(candidate.trustScore !== null && candidate.trustScore < 60, `expected recomputed trust < 60, got ${candidate.trustScore}`)
+  assert.ok(candidate.reasons.some((reason) => reason.includes('below 60')), `expected below 60 reason, got ${JSON.stringify(candidate.reasons)}`)
 })

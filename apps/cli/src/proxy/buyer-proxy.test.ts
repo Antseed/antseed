@@ -5881,15 +5881,8 @@ test('BuyerProxy._replacePeers preserves verified on-chain scores for the same c
   const peerId = 'a'.repeat(40) as PeerInfo['peerId']
   const contractA = '0x' + '1'.repeat(40)
   const contractB = '0x' + '2'.repeat(40)
-  const baseMetadata = (sellerContract?: string): PeerInfo['metadata'] => ({
-    peerId,
-    version: 10,
-    providers: [],
-    region: 'unknown',
-    timestamp: recent,
-    signature: '00'.repeat(65),
-    ...(sellerContract ? { sellerContract } : {}),
-  })
+  const baseMetadata = (sellerContract?: string, timestamp = recent): PeerInfo['metadata'] =>
+    makeVerifiedGithubPeerMetadata(peerId, timestamp, { sellerContract })
   const verified: PeerInfo = {
     peerId,
     providers: ['openai'],
@@ -6000,6 +5993,30 @@ test('BuyerProxy._replacePeers preserves verified on-chain scores for the same c
   assert.equal(afterDropContract.onChainStatsFetchedAt, undefined)
   assert.equal(afterDropContract.onChainReputationScore, undefined)
   assert.equal(afterDropContract.trust, undefined)
+
+  // A delayed async update for an older announcement (smaller metadata.timestamp) must not
+  // overwrite a newer announcement's contract, catalog, or cleared trust state.
+  ;(proxy as any)._replacePeers([{
+    peerId,
+    providers: ['openai'],
+    lastSeen: recent + 4_000,
+    metadata: baseMetadata(contractB, recent + 4_000),
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } } },
+  }])
+  ;(proxy as any)._replacePeers([{
+    ...verified,
+    lastSeen: recent + 5_000,
+    metadata: baseMetadata(contractA, recent),
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+    onChainStatsFetchedAt: recent,
+    onChainReputationScore: 73.5,
+  }])
+  const afterSuperseded = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
+  assert.equal(afterSuperseded.metadata?.sellerContract, contractB)
+  assert.equal(afterSuperseded.metadata?.timestamp, recent + 4_000)
+  assert.equal(afterSuperseded.providerPricing?.openai?.defaults.inputUsdPerMillion, 2)
+  assert.equal(afterSuperseded.onChainReputationScore, undefined)
+  assert.equal(afterSuperseded.trust, undefined)
 })
 
 test('BuyerProxy._replacePeers clears cached trust on authoritative unauthorized/unregistered outcomes and withdrawn or changed identity claims', () => {
