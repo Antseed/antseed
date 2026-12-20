@@ -1,20 +1,11 @@
 import type { NodeConfig } from '@antseed/node'
 import {
-  formatPublicAddress,
   OFFICIAL_BOOTSTRAP_NODES,
   parseBootstrapList,
-  unwrapBracketedHost,
   type BootstrapNode,
 } from '@antseed/node/discovery'
-import { allowsPrivateAddresses, networkNodeOptions } from './network.js'
+import { networkNodeOptions } from './network.js'
 import type { NetworkCLIConfig } from './types.js'
-
-export const BUYER_DISCOVERY_SCOPE_HEADER = 'x-antseed-discovery-scope'
-
-export interface BuyerDiscoveryScope {
-  /** Canonical identifier for the active discovery network and private-address policy. */
-  scope: string
-}
 
 export function buildBuyerBootstrapEntries(
   configuredBootstrapNodes: string[] | undefined,
@@ -50,30 +41,6 @@ export function buildBuyerBootstrapNodes(
   return parseBootstrapList(
     buildBuyerBootstrapEntries(network?.bootstrapNodes, localSeederDhtPort, network?.noOfficialBootstrap),
   )
-}
-
-/**
- * Deterministic scope key for live running-buyer port-reuse checks, preventing
- * an isolated buyer from silently reusing a public buyer listener (or vice versa).
- */
-export function computeBuyerDiscoveryScope(network: NetworkCLIConfig | undefined): BuyerDiscoveryScope {
-  const noOfficialBootstrap = network?.noOfficialBootstrap === true
-  const allowPrivateAddresses = allowsPrivateAddresses(network)
-  const configuredNodes = buildBuyerBootstrapNodes(network)
-  const effectiveNodes = noOfficialBootstrap
-    ? configuredNodes
-    : [...OFFICIAL_BOOTSTRAP_NODES, ...configuredNodes]
-  const bootstrapNodes = [...new Set(
-    effectiveNodes.map((entry) =>
-      formatPublicAddress(unwrapBracketedHost(entry.host.trim()).toLowerCase(), entry.port),
-    ),
-  )].sort()
-  const scope = JSON.stringify({
-    noOfficialBootstrap,
-    allowPrivateAddresses,
-    bootstrapNodes,
-  }).replace(/[^\x20-\x7e]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`)
-  return { scope }
 }
 
 /**

@@ -1,5 +1,4 @@
 import { nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
-import { BUYER_DISCOVERY_SCOPE_HEADER, type BuyerDiscoveryScope } from '../config/buyer-network.js'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -288,8 +287,6 @@ export interface BuyerProxyConfig {
   buyerIdentities?: BuyerIdentityLoader
   /** `buyer.minPeerReputation`, so gateway policies narrow under it (also enforced by the router plugin). */
   minPeerReputation?: number
-  /** Active discovery network scope reported on `/v1/models` for port-reuse checks. */
-  discoveryScope?: BuyerDiscoveryScope
   /**
    * The effective `buyer.maxPricing.defaults` the router plugin enforces. Only recorded in
    * buyer.state.json (`settings`), so `verifier run` can check it audits under the same limits.
@@ -1576,7 +1573,6 @@ export class BuyerProxy {
   private readonly _depositLog: DepositLog
   private readonly _stateFile: string
   private readonly _configPath: string | null
-  private readonly _discoveryScope: BuyerDiscoveryScope | null
   private _stateFileWatching = false
   private _configFileWatching = false
   private _pinnedPeer: string | null
@@ -1750,7 +1746,6 @@ export class BuyerProxy {
       onLog: (message) => console.warn(`[proxy] ${message}`),
     })
     this._configPath = config.configPath ?? null
-    this._discoveryScope = config.discoveryScope ?? null
     this._pinnedPeer = config.pinnedPeerId?.toLowerCase() ?? null
     this._routingPreferences = config.routingPreferences
       ? {
@@ -4378,9 +4373,8 @@ export class BuyerProxy {
   /**
    * GET /v1/models[?type=text|images] and GET /v1/models/:id — answered
    * locally from the discovered-peer cache, aggregated across the network. The
-   * `x-antseed-request-id` and `x-antseed-discovery-scope` response headers let
-   * the port-reuse probe in `buyer start` recognize this as an Antseed proxy
-   * and verify it runs on the same discovery scope.
+   * `x-antseed-request-id` response header keeps the port-reuse probe in
+   * `buyer start` recognizing this as an Antseed proxy.
    */
   private async _handleNetworkModels(
     res: ServerResponse,
@@ -4389,11 +4383,7 @@ export class BuyerProxy {
     excludeVideoModels = false,
   ): Promise<void> {
     const url = new URL(rawPath, 'http://localhost')
-    const responseHeaders: Record<string, string> = {
-      'content-type': 'application/json',
-      'x-antseed-request-id': randomUUID(),
-      ...(this._discoveryScope ? { [BUYER_DISCOVERY_SCOPE_HEADER]: this._discoveryScope.scope } : {}),
-    }
+    const responseHeaders = { 'content-type': 'application/json', 'x-antseed-request-id': randomUUID() }
     const peers = await this._getPeers()
     const peerById = new Map<string, PeerInfo>(peers.map((peer) => [peer.peerId, peer]))
     // Lists what a request could be routed to. `?scope=network` is the console

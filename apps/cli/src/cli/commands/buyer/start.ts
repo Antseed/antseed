@@ -9,12 +9,7 @@ import { getGlobalOptions } from '../types.js'
 import pkg from '../../../../package.json' with { type: 'json' }
 import { watchForUpdates } from '../../../update/watch.js'
 import { loadConfig } from '../../../config/loader.js'
-import {
-  BUYER_DISCOVERY_SCOPE_HEADER,
-  buildBuyerBootstrapNodes,
-  computeBuyerDiscoveryScope,
-  type BuyerDiscoveryScope,
-} from '../../../config/buyer-network.js'
+import { buildBuyerBootstrapNodes } from '../../../config/buyer-network.js'
 import { networkNodeOptions } from '../../../config/network.js'
 import { DEFAULT_BUYER_MAX_VIDEO_DOWNLOAD_BYTES, DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS } from '../../../config/defaults.js'
 import { AntseedNode, DepositRelayClient, DepositsClient, getInstance, peerRelaysSweeps, resolveChainConfig } from '@antseed/node'
@@ -184,64 +179,15 @@ async function isPortReachable(port: number, timeoutMs = 700): Promise<boolean> 
   })
 }
 
-export type ExistingBuyerProxyProbe =
-  | { status: 'compatible' }
-  | { status: 'scope-mismatch'; reportedScope: string }
-  | { status: 'scope-unreported' }
-  | { status: 'not-buyer-proxy' }
-
-const MAX_PROXY_PROBE_BODY_BYTES = 64 * 1024
-
-async function readBoundedProbeBody(response: Response, maxBytes: number): Promise<string | null> {
-  const contentLength = Number(response.headers.get('content-length') ?? '')
-  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-    void response.body?.cancel().catch(() => {})
-    return null
-  }
-  if (!response.body) {
-    const text = await response.text()
-    return Buffer.byteLength(text, 'utf8') <= maxBytes ? text : null
-  }
-  const reader = response.body.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
-  try {
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      total += value.byteLength
-      if (total > maxBytes) {
-        void reader.cancel().catch(() => {})
-        return null
-      }
-      chunks.push(value)
-    }
-  } catch {
-    void reader.cancel().catch(() => {})
-    return null
-  }
-  const merged = new Uint8Array(total)
-  let offset = 0
-  for (const chunk of chunks) {
-    merged.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  return new TextDecoder().decode(merged)
-}
-
-export async function probeExistingBuyerProxy(
-  port: number,
-  expectedScope: BuyerDiscoveryScope,
-  timeoutMs = 1200,
-): Promise<ExistingBuyerProxyProbe> {
+export async function isCompatibleBuyerProxy(port: number, timeoutMs = 1200): Promise<boolean> {
   const overallBudgetMs = Math.max(1, timeoutMs)
   const startedAt = Date.now()
   const reachabilityTimeoutMs = Math.min(overallBudgetMs, 700)
-  if (!await isPortReachable(port, reachabilityTimeoutMs)) return { status: 'not-buyer-proxy' }
+  if (!await isPortReachable(port, reachabilityTimeoutMs)) return false
 
   const elapsedMs = Date.now() - startedAt
   const remainingBudgetMs = overallBudgetMs - elapsedMs
-  if (remainingBudgetMs <= 0) return { status: 'not-buyer-proxy' }
+  if (remainingBudgetMs <= 0) return false
 
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), remainingBudgetMs)
@@ -249,61 +195,23 @@ export async function probeExistingBuyerProxy(
     const response = await fetch(`http://127.0.0.1:${Math.floor(port)}/v1/models`, {
       method: 'GET',
       headers: { accept: 'application/json' },
-      redirect: 'error',
       signal: controller.signal,
     })
-    const reportedScope = response.headers.get(BUYER_DISCOVERY_SCOPE_HEADER)?.trim() ?? ''
     const antseedHeaderNames = ['x-antseed-request-id', 'x-antseed-peer-id', 'x-antseed-provider']
-    const hasAntseedHeader = reportedScope.length > 0
-      || antseedHeaderNames.some((header) => response.headers.has(header))
+    if (antseedHeaderNames.some((header) => response.headers.has(header))) return true
 
-    if (hasAntseedHeader) {
-      void response.body?.cancel().catch(() => {})
-    } else {
-      const rawBody = await readBoundedProbeBody(response, MAX_PROXY_PROBE_BODY_BYTES)
-      if (rawBody === null) return { status: 'not-buyer-proxy' }
-      const body = rawBody.toLowerCase()
-      const isLegacyBuyerBody = body.includes('no sellers available on the network')
-        || body.includes('no peers support')
-        || body.includes('p2p request failed')
-        || body.includes('pinned peer')
-        || body.includes('no peer pinned')
-        || body.includes('"no_peer_pinned"')
-      if (!isLegacyBuyerBody) return { status: 'not-buyer-proxy' }
-    }
-
-    if (reportedScope.length === 0) return { status: 'scope-unreported' }
-    if (reportedScope !== expectedScope.scope) {
-      return { status: 'scope-mismatch', reportedScope }
-    }
-    return { status: 'compatible' }
+    const body = (await response.text()).toLowerCase()
+    return body.includes('no sellers available on the network')
+      || body.includes('no peers support')
+      || body.includes('p2p request failed')
+      || body.includes('pinned peer')
+      || body.includes('no peer pinned')
+      || body.includes('"no_peer_pinned"')
   } catch {
-    return { status: 'not-buyer-proxy' }
+    return false
   } finally {
     clearTimeout(timeout)
   }
-}
-
-export async function isCompatibleBuyerProxy(
-  port: number,
-  expectedScope: BuyerDiscoveryScope,
-  timeoutMs = 1200,
-): Promise<boolean> {
-  return (await probeExistingBuyerProxy(port, expectedScope, timeoutMs)).status === 'compatible'
-}
-
-export function formatPortReuseRefusal(
-  port: number,
-  probe: Exclude<ExistingBuyerProxyProbe, { status: 'compatible' }>,
-  error: Error,
-): string {
-  if (probe.status === 'scope-mismatch') {
-    return `Proxy port ${port} is already in use by an Antseed buyer running with a different discovery scope; refusing to reuse it. Stop the existing buyer or choose another port with --port.`
-  }
-  if (probe.status === 'scope-unreported') {
-    return `Proxy port ${port} is already in use by an Antseed buyer that does not report its discovery scope; refusing to reuse it. Stop the existing buyer or choose another port with --port.`
-  }
-  return `Failed to start proxy: ${error.message}`
 }
 
 export function registerBuyerStartCommand(buyerCmd: Command): void {
@@ -673,7 +581,6 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
         configPath: globalOpts.config,
         getDistinctId: () => node.identity?.wallet.address ?? null,
       })
-      const discoveryScope = computeBuyerDiscoveryScope(config.network)
       const proxy = new BuyerProxy({
         telemetry: buyerTelemetry,
         buyerIdentities,
@@ -682,7 +589,6 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
         pinnedPeerId,
         dataDir: globalOpts.dataDir,
         configPath: globalOpts.config,
-        discoveryScope,
         routingPreferences: effectiveBuyerConfig.routingPreferences,
         minPeerReputation: effectiveBuyerConfig.minPeerReputation,
         maxPricing: effectiveBuyerConfig.maxPricing.defaults,
@@ -732,16 +638,9 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
           console.log(chalk.dim('  Verifier: disabled'))
         }
       } catch (err) {
-        if (isAddrInUseError(err)) {
-          const probe = await probeExistingBuyerProxy(proxyPort, discoveryScope)
-          if (probe.status === 'compatible') {
-            proxySpinner.succeed(chalk.yellow(`Proxy port ${proxyPort} already in use; reusing existing local proxy.`))
-            console.log(chalk.yellow('Proxy request logs will be emitted by the process that already owns this port.'))
-          } else {
-            proxySpinner.fail(chalk.red(formatPortReuseRefusal(proxyPort, probe, err as Error)))
-            await node.stop()
-            process.exit(1)
-          }
+        if (isAddrInUseError(err) && await isCompatibleBuyerProxy(proxyPort)) {
+          proxySpinner.succeed(chalk.yellow(`Proxy port ${proxyPort} already in use; reusing existing local proxy.`))
+          console.log(chalk.yellow('Proxy request logs will be emitted by the process that already owns this port.'))
         } else {
           proxySpinner.fail(chalk.red(`Failed to start proxy: ${(err as Error).message}`))
           await node.stop()

@@ -534,7 +534,7 @@ describe('SSRF address guard integration', () => {
   });
 
   it('blocks HttpMetadataResolver literal private/loopback hosts (including padded whitespace) without dialing', async () => {
-    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected fetch call'));
     const resolver = new HttpMetadataResolver({ timeoutMs: 100, failureCooldownMs: 0 });
     const blockedHosts = [
       '127.0.0.1',

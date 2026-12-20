@@ -54,7 +54,16 @@ export function withTimeoutSignal(signal: AbortSignal | undefined, timeoutMs: nu
 export interface CollectBoundedTextOptions {
   createLimitError?: () => Error;
   race?: <T>(promise: Promise<T>) => Promise<T>;
-  cancelBody?: (target: { cancel: () => Promise<unknown> } | null | undefined) => void | Promise<unknown>;
+  cancelBody?: (target: { cancel: () => Promise<unknown> } | null | undefined) => void;
+}
+
+function cancelBodyQuietly(target: { cancel: () => Promise<unknown> } | null | undefined): void {
+  if (!target) return;
+  try {
+    void Promise.resolve(target.cancel()).catch(() => {});
+  } catch {
+    // Best-effort stream cancellation only.
+  }
 }
 
 export async function collectBoundedText(
@@ -64,13 +73,11 @@ export async function collectBoundedText(
 ): Promise<string> {
   const createLimitError = options?.createLimitError ?? (() => new Error(`Proof body exceeds ${maxBytes} bytes`));
   const race = options?.race ?? (<T>(promise: Promise<T>) => promise);
-  const cancelBody = options?.cancelBody ?? (async (target) => {
-    await target?.cancel().catch(() => {});
-  });
+  const cancelBody = options?.cancelBody ?? cancelBodyQuietly;
 
   const contentLength = Number(response.headers.get("content-length") ?? "");
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-    await cancelBody(response.body);
+    cancelBody(response.body);
     throw createLimitError();
   }
   if (!response.body) {
@@ -94,7 +101,7 @@ export async function collectBoundedText(
       chunks.push(value);
     }
   } catch (err) {
-    await cancelBody(reader);
+    cancelBody(reader);
     throw err;
   }
   const merged = new Uint8Array(total);
