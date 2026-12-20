@@ -79,6 +79,7 @@ import { canonicalModelKey } from '@antseed/node/model-identity'
 import {
   createStreamingAdapter,
   detectRequestServiceApiProtocol,
+  errorEventStreamAsJson,
   extractRequestBodyFields,
   type ServiceApiProtocol,
   type ServiceApiResponseTransformResult,
@@ -193,7 +194,7 @@ import { isClientCredentialHeader } from './credential-headers.js'
 import { nonLocalRequestReason } from './local-request-guard.js'
 import { parseRetryAfter } from './retry-after.js'
 import { loadConfig } from '../config/loader.js'
-import { DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS } from '../config/defaults.js'
+import { DEFAULT_BUYER_MAX_VIDEO_DOWNLOAD_BYTES, DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS } from '../config/defaults.js'
 import { InvalidRouterOptionsError, ModelRoutingClient, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
 import {
   EXCLUDE_VIDEO_MODELS_HEADER,
@@ -316,6 +317,8 @@ export interface BuyerProxyConfig {
   telemetry?: BuyerTelemetry
   /** `buyer.maxVideoDownloads`: finished videos streamed to clients at once. Default 6. */
   maxVideoDownloads?: number
+  /** `buyer.maxVideoDownloadBytes`: largest finished video accepted in bytes. Default 512 MiB. */
+  maxVideoDownloadBytes?: number
 }
 
 /** The DepositsClient reads `GET /_antseed/balances` needs. */
@@ -920,11 +923,12 @@ interface PreparedClientResponse {
   /** The adapter's no-answer verdict on a translated 2xx reply; undefined when nothing was translated. */
   adaptedNoAnswer: boolean | undefined
   untranslatedClientEmpty: boolean
-  /**
-   * A Responses job the seller accepted and has not ended: no answer yet, and another seller
+  /** A Responses job the seller accepted and has not ended: no answer yet, and another seller
    * must not start the same work. A translated client gets a 502, a native one the pending job.
    */
   acceptedJob: boolean
+  /** Read before translation so a translated Messages error (which drops `code`) still reports a missing model. */
+  modelNotFound: boolean
   /** What a native 2xx Responses or SSE reply amounted to, read once for accepted jobs, cancellation, emptiness, finish reason, and stream errors. */
   nativeAnswer?: ReturnType<typeof readAnswerBody>
   /**
@@ -1643,6 +1647,7 @@ export class BuyerProxy {
   private _stateWriteChain: Promise<void> = Promise.resolve()
   private readonly _resourceRoutes = new ResourceRoutes()
   private readonly _videoDownloadSlots: VideoDownloadSlots
+  private readonly _maxVideoDownloadBytes: number
   /** Retrieves of one video job run one at a time, so a job retired as failed cannot be delivered by a retrieve already under way. */
   private readonly _videoJobQueues = new Map<string, Promise<void>>()
   /** Jobs whose retirement is being saved: left out of the saved routes, still routable in memory until the save succeeds. */
@@ -1757,6 +1762,7 @@ export class BuyerProxy {
 
   constructor(config: BuyerProxyConfig) {
     this._videoDownloadSlots = new VideoDownloadSlots(config.maxVideoDownloads ?? DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS)
+    this._maxVideoDownloadBytes = config.maxVideoDownloadBytes ?? DEFAULT_BUYER_MAX_VIDEO_DOWNLOAD_BYTES
     this._minPeerReputation = config.minPeerReputation ?? null
     this._maxPricing = config.maxPricing ? { ...config.maxPricing } : null
     this._maxReserveAmountUsdc = config.maxReserveAmountUsdc ?? null
@@ -6470,7 +6476,7 @@ export class BuyerProxy {
           // On the trace, not in the result: telemetry only. The result feeds routing, which a video does not change.
           const trace = traceFor(res)
           if (trace) trace.interrupted = by
-        })
+        }, { maxBytes: this._maxVideoDownloadBytes })
       })
       return { done: true, outcome: 'completed' }
     }
@@ -6488,7 +6494,15 @@ export class BuyerProxy {
       upstream: SerializedHttpResponse,
       allowTranslation: boolean,
     ): PreparedClientResponse => {
-      let prepared = adaptBuyerFaultErrorResponse(upstream, requestProtocol)
+      // An error the seller sent as an event stream is read as the JSON error it stands for, in the
+      // seller's protocol, before anything else reads it: the peer-fault check then sees its code
+      // (a context_length_exceeded stays the client's to act on), and the client gets JSON, as from
+      // the standard API, even for a streamed request.
+      const upstreamJson = peerResponseProtocol ? errorEventStreamAsJson(upstream, peerResponseProtocol) : upstream
+      let prepared = adaptBuyerFaultErrorResponse(upstreamJson, requestProtocol)
+      // Read before translation: a Messages error has no `code`, so a translated reply no longer says it.
+      // No later step adds that code to a 400 or 404, so this verdict is the reply's.
+      const modelNotFound = !isControlPlaneServicesPath(requestForPeer.path) && isModelNotFoundResponse(prepared)
       const freeTierRefusal = adaptFreeTierRefusal(prepared)
       prepared = freeTierRefusal ?? adaptPeerResponse(prepared)
       let adaptedNoAnswer: boolean | undefined
@@ -6531,7 +6545,7 @@ export class BuyerProxy {
         prepared = inject402PeerId(prepared, selectedPeer.peerId)
       }
       return {
-        response: prepared, wasFreeTierRefusal: freeTierRefusal !== null, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob,
+        response: prepared, wasFreeTierRefusal: freeTierRefusal !== null, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob, modelNotFound,
         ...(nativeAnswer ? { nativeAnswer } : {}),
         allowReplay: upstream.statusCode >= 400 || prepared.statusCode < 400,
       }
@@ -6643,7 +6657,7 @@ export class BuyerProxy {
         recordRouterUsage(this._modelRoutingClient, routingConversationKey, requestForPeer, response, selectedPeer, requestSignal)
 
         const prepared = prepareClientResponse(response, !streamed)
-        const { response: responseForClient, wasFreeTierRefusal, adaptedNoAnswer } = prepared
+        const { response: responseForClient, wasFreeTierRefusal, adaptedNoAnswer, modelNotFound: sellerLacksModel } = prepared
 
         const finishedAt = Date.now()
         if (!streamed) {
@@ -6690,9 +6704,7 @@ export class BuyerProxy {
           })
         }
         const responseFault = responseFaultAttribution(responseForClient)
-        const modelNotFound = !streamed
-          && !isControlPlaneServicesPath(requestForPeer.path)
-          && isModelNotFoundResponse(responseForClient)
+        const modelNotFound = !streamed && sellerLacksModel
         if (modelNotFound) {
           this._onModelNotFound(selectedPeer.peerId, requestedService)
         }
@@ -6796,7 +6808,7 @@ export class BuyerProxy {
           await this._persistResourceRoutes().catch(error => console.error('[proxy] Accepted video route was not persisted:', error))
         }
         const prepared = prepareClientResponse(upstreamResponse, true)
-        const { response, wasFreeTierRefusal, adaptedNoAnswer, acceptedJob } = prepared
+        const { response, wasFreeTierRefusal, adaptedNoAnswer, acceptedJob, modelNotFound } = prepared
         const answeredAt = Date.now()
         const latencyMs = answeredAt - startTime
         this._markModelActivity()
@@ -6821,8 +6833,6 @@ export class BuyerProxy {
           })
         }
         const responseFault = responseFaultAttribution(response)
-        const modelNotFound = !isControlPlaneServicesPath(requestForPeer.path)
-          && isModelNotFoundResponse(response)
         if (modelNotFound) {
           this._onModelNotFound(selectedPeer.peerId, requestedService)
         }

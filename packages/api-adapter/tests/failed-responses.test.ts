@@ -32,9 +32,10 @@ describe('translated buffered replies', () => {
         status: 'failed', output: [call('{}')], error: { message: 'backend failed', code: 'server_error' },
       }, stream);
       expect(result.status).toBe(502);
+      expect(result.response.headers['content-type']).toBe('application/json');
       expect(result.noAnswer).toBeUndefined();
       expect(result.text).not.toContain('lookup');
-      const error = stream ? streamed(result.text)[0].error : result.json().error;
+      const error = result.json().error;
       expect(error.message).toBe('backend failed');
       if (to === chat) expect(error.code).toBe('server_error');
       else expect(error.type).toBe('api_error');

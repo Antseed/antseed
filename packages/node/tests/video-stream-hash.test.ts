@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
 import { createStreamingResponseHash, hashResponse, createResponseAuthPayload, verifyResponseAuth } from '../src/verification/response-auth.js';
+import { VIDEO_DOWNLOAD_HARD_MAX_BYTES, VIDEO_DOWNLOAD_MAX_BYTES } from '../src/types/http.js';
 import { Wallet } from 'ethers';
 
 const request = { requestId: 'video', method: 'POST', path: '/api/v1/video/retrieve', headers: {}, body: new TextEncoder().encode('{"queue_id":"job"}') };
@@ -35,4 +36,48 @@ it('supports bounded streams without a content length and rejects invalid declar
   const excessive = createStreamingResponseHash(response);
   excessive.update(body);
   expect(() => excessive.update(new Uint8Array(1))).toThrow('exceeds');
+});
+
+it('accepts finished video streams larger than 64 MiB under the default limit', () => {
+  const seventyFiveMiB = 75 * 1024 * 1024;
+  const largeResponse = {
+    ...response,
+    headers: { 'content-type': 'video/mp4', 'content-length': String(seventyFiveMiB), 'x-antseed-streaming': '1' },
+    body: new Uint8Array(0),
+  };
+  const hash = createStreamingResponseHash(largeResponse);
+  const chunk = new Uint8Array(1024 * 1024).fill(7);
+  for (let offset = 0; offset < seventyFiveMiB; offset += chunk.length) {
+    hash.update(chunk);
+  }
+  expect(hash.finish().byteLength).toBe(seventyFiveMiB);
+});
+
+it('enforces custom maxBytes for both declared and unknown-length streams and clamps to [1, uint32]', () => {
+  const unknownLength = { ...response, headers: { 'content-type': 'video/mp4', 'x-antseed-streaming': '1' }, body: new Uint8Array(0) };
+  expect(() => createStreamingResponseHash({ ...unknownLength, headers: { ...unknownLength.headers, 'content-length': '1025' } }, 1024))
+    .toThrow('Invalid video content length');
+
+  const bounded = createStreamingResponseHash(unknownLength, 1024);
+  bounded.update(new Uint8Array(1024));
+  expect(() => bounded.update(new Uint8Array(1))).toThrow('exceeds');
+
+  // Clamping: 1 enforces 1-byte cap, fractional values >= 1 floor, > uint32 ceiling clamps to VIDEO_DOWNLOAD_HARD_MAX_BYTES,
+  // and invalid values (<= 0, < 1, NaN, Infinity) fall back to VIDEO_DOWNLOAD_MAX_BYTES.
+  expect(() => createStreamingResponseHash({ ...unknownLength, headers: { ...unknownLength.headers, 'content-length': '2' } }, 1))
+    .toThrow('Invalid video content length');
+  const minHash = createStreamingResponseHash({ ...unknownLength, headers: { ...unknownLength.headers, 'content-length': '1' } }, 1.9);
+  minHash.update(new Uint8Array(1));
+  expect(minHash.finish().byteLength).toBe(1);
+
+  expect(() => createStreamingResponseHash({ ...unknownLength, headers: { ...unknownLength.headers, 'content-length': String(VIDEO_DOWNLOAD_HARD_MAX_BYTES + 1) } }, Number.MAX_SAFE_INTEGER))
+    .toThrow('Invalid video content length');
+  const maxHeaderHash = createStreamingResponseHash({ ...unknownLength, headers: { ...unknownLength.headers, 'content-length': String(VIDEO_DOWNLOAD_HARD_MAX_BYTES) } }, Number.MAX_SAFE_INTEGER);
+  expect(maxHeaderHash).toBeDefined();
+
+  for (const invalid of [0, -5, 0.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    expect(createStreamingResponseHash({ ...unknownLength, headers: { ...unknownLength.headers, 'content-length': String(VIDEO_DOWNLOAD_MAX_BYTES) } }, invalid)).toBeDefined();
+    expect(() => createStreamingResponseHash({ ...unknownLength, headers: { ...unknownLength.headers, 'content-length': String(VIDEO_DOWNLOAD_MAX_BYTES + 1) } }, invalid))
+      .toThrow('Invalid video content length');
+  }
 });
