@@ -2388,3 +2388,50 @@ test('carrying verified chain inputs into a refreshed catalog without its free m
   assert.ok(candidate.trustScore !== null && candidate.trustScore < 60, `expected recomputed trust < 60, got ${candidate.trustScore}`)
   assert.ok(candidate.reasons.some((reason) => reason.includes('below 60')), `expected below 60 reason, got ${JSON.stringify(candidate.reasons)}`)
 })
+
+test('pinned-peer lookup during an RPC outage routes using the merged verified trust record', async (t) => {
+  const now = Date.now()
+  const pinnedPeer: PeerInfo = {
+    ...makePeer('a', { input: 1, output: 1, trust: 74 }),
+    onChainAgentId: 13,
+    onChainChannelCount: 40,
+    onChainTotalVolumeUsdcMicros: 100_000_000,
+    onChainUsageEpoch: 22,
+    onChainUsageShareBps: 500,
+    onChainPoolPowerShareBps: 1_000,
+    onChainWashFlagged: false,
+    onChainStatsFetchedAt: now - 10 * 60_000,
+  }
+  const otherPeer = makePeer('b', { input: 1, output: 1, trust: 80 })
+  const h = await startHarness(t, [pinnedPeer], { routingPreferences: prefs60 })
+  delete (h.proxy as any)._getPeers
+  ;(h.proxy as any)._cacheLastUpdatedAtMs = now - 10 * 60_000
+  ;(h.proxy as any)._node.getPaymentsStatus = () => ({
+    configured: true,
+    buyerActive: true,
+    sellerActive: false,
+    chainId: 8453,
+    rpc: { state: 'unreachable', lastCheckedAt: now, lastReadyAt: null, lastError: 'timeout', attempts: 1 },
+  })
+  // Foreground refresh returns only another peer (missing the pinned peer).
+  ;(h.proxy as any)._node.discoverPeers = async (): Promise<PeerInfo[]> => [otherPeer]
+  let findPeerCalls = 0
+  ;(h.proxy as any)._node.findPeer = async (peerId: string): Promise<PeerInfo | null> => {
+    findPeerCalls += 1
+    assert.equal(peerId, pinnedPeer.peerId)
+    // Per-peer lookup while RPC is down returns an unscored fresh record.
+    return {
+      ...makePeer('a', { input: 1, output: 1, trust: 0 }),
+      onChainReputationScore: undefined,
+      onChainStatsFetchedAt: undefined,
+    }
+  }
+
+  const res = await chat(h, {
+    ...withPolicy({ minTrustScore: 60 }),
+    'x-antseed-pin-peer': pinnedPeer.peerId,
+  })
+  assert.equal(findPeerCalls, 1)
+  assert.equal(res.status, 200)
+  assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [pinnedPeer.peerId])
+})

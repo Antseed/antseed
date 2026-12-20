@@ -97,6 +97,18 @@ export const ON_CHAIN_VERDICT_FIELDS = [
   'onChainVerificationFetchedAt',
 ] as const satisfies readonly (keyof PeerInfo)[];
 
+/** Normalized lowercase `sellerContract` (without `0x` prefix), or `null` when unset. */
+export function peerSellerContract(peer: Pick<PeerInfo, 'metadata'>): string | null {
+  const contract = peer.metadata?.sellerContract;
+  return contract ? contract.toLowerCase().replace(/^0x/, '') : null;
+}
+
+/** Clear all chain-derived stats, verdicts, and trust score fields from a peer. */
+export function clearOnChainTrustFields(peer: PeerInfo): void {
+  for (const field of ON_CHAIN_SNAPSHOT_FIELDS) delete peer[field];
+  for (const field of ON_CHAIN_VERDICT_FIELDS) delete peer[field];
+}
+
 export interface TrustBreakdown {
   /** Final trust score, 0-100. */
   score: number;

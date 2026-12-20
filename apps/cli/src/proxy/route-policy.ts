@@ -91,7 +91,7 @@ export interface PolicyPeerFacts {
   peerId: string
   /** Buyer trust score, 0–100 (null when unscored). */
   trustScore: number | null
-  /** True when the buyer could not read on-chain trust data for this seller. */
+  /** True when the buyer's chain RPC is unreachable while this seller is unscored. */
   trustUnavailable?: boolean
   /** Why `trustScore` is below the seller's own score (a ranking penalty), named in trust exclusions. */
   trustPenalty?: string | null

@@ -25,6 +25,8 @@ import {
   isFreeTierExhaustedResponse,
   isRequestFreeByPrice,
   applyTrustScore,
+  clearOnChainTrustFields,
+  peerSellerContract,
   ON_CHAIN_SNAPSHOT_FIELDS,
   ON_CHAIN_VERDICT_FIELDS,
   externalVerificationClaimsKey,
@@ -813,12 +815,10 @@ const PEER_CATALOG_FIELDS = [
   'providerServicePerformance',
 ] as const satisfies readonly (keyof PeerInfo)[]
 
-function normalizeSellerContract(contract: string | undefined): string | null {
-  return contract ? contract.toLowerCase().replace(/^0x/, '') : null
-}
-
-function peerSellerContract(peer: PeerInfo): string | null {
-  return normalizeSellerContract(peer.metadata?.sellerContract)
+type ClearedOnChainRecord = {
+  sellerContract: string | null
+  clearedAt: number
+  reason: 'unregistered' | 'unauthorized'
 }
 
 function hasRawOnChainSignals(peer: PeerInfo): boolean {
@@ -829,59 +829,127 @@ function hasRawOnChainSignals(peer: PeerInfo): boolean {
   )
 }
 
-function mergeOnChainTrust(mergedPeer: PeerInfo, peer: PeerInfo, prev: PeerInfo, now: number): void {
+function applyIncomingWashFlag(target: PeerInfo, source: PeerInfo): boolean {
+  if (source.onChainWashFlagged !== true) return false
+  target.onChainWashFlagged = true
+  if (source.onChainWashShareBps !== undefined) target.onChainWashShareBps = source.onChainWashShareBps
+  return true
+}
+
+function recordClearedOnChainOutcome(
+  target: PeerInfo,
+  peer: PeerInfo,
+  reason: 'unregistered' | 'unauthorized',
+  now: number,
+  clearedAtByPeer: Map<string, ClearedOnChainRecord>,
+): void {
+  const contract = peerSellerContract(target)
+  const existing = clearedAtByPeer.get(peer.peerId)
+  const clearedAt = Math.max(
+    existing && existing.sellerContract === contract ? existing.clearedAt : 0,
+    peer.onChainStatsClearedAt ?? now,
+  )
+  clearedAtByPeer.set(peer.peerId, { sellerContract: contract, clearedAt, reason })
+  clearOnChainTrustFields(target)
+  if (reason === 'unregistered') {
+    const washFlagged = applyIncomingWashFlag(target, peer)
+    if (washFlagged || target.verificationResults !== undefined) {
+      applyTrustScore(target, now)
+    } else if (peer.onChainReputationScore !== undefined) {
+      target.onChainReputationScore = peer.onChainReputationScore
+      if (peer.trust !== undefined) target.trust = peer.trust
+    }
+  }
+}
+
+function mergeOnChainTrust(
+  mergedPeer: PeerInfo,
+  peer: PeerInfo,
+  prev: PeerInfo,
+  now: number,
+  clearedAtByPeer: Map<string, ClearedOnChainRecord>,
+): void {
+  const currentContract = peerSellerContract(mergedPeer)
   const sellerContractChanged = peer.metadata !== undefined
     && peerSellerContract(peer) !== peerSellerContract(prev)
-  const incomingHasChainStats = typeof peer.onChainStatsFetchedAt === 'number'
-  const prevHasChainStats = typeof prev.onChainStatsFetchedAt === 'number'
-  const verificationResultsChanged = mergedPeer.verificationResults !== prev.verificationResults
+  const incomingFetchedAt = typeof peer.onChainStatsFetchedAt === 'number' ? peer.onChainStatsFetchedAt : null
+  const prevFetchedAt = typeof prev.onChainStatsFetchedAt === 'number' ? prev.onChainStatsFetchedAt : null
+  const incomingHasChainStats = incomingFetchedAt !== null
+  const prevHasChainStats = prevFetchedAt !== null
 
   const copyField = <K extends keyof PeerInfo>(source: PeerInfo, field: K): void => {
     if (source[field] !== undefined) mergedPeer[field] = source[field]
     else delete mergedPeer[field]
   }
-  const clearAllOnChainFields = (): void => {
-    for (const field of ON_CHAIN_SNAPSHOT_FIELDS) delete mergedPeer[field]
-    for (const field of ON_CHAIN_VERDICT_FIELDS) delete mergedPeer[field]
-  }
 
   delete mergedPeer.onChainStatsCleared
+  delete mergedPeer.onChainStatsClearedAt
 
-  // Authoritative negative outcomes are terminal: clear stale on-chain state
-  // and return early so they can never fall through to snapshot restoration.
-  if (peer.onChainStatsCleared === 'unauthorized') {
-    clearAllOnChainFields()
+  if (sellerContractChanged) {
+    clearedAtByPeer.delete(peer.peerId)
+  }
+
+  // Authoritative negative outcomes are terminal: record the clear timestamp,
+  // clear stale on-chain state, and return early so they can never fall through
+  // to snapshot restoration.
+  if (peer.onChainStatsCleared === 'unauthorized' || peer.onChainStatsCleared === 'unregistered') {
+    recordClearedOnChainOutcome(mergedPeer, peer, peer.onChainStatsCleared, now, clearedAtByPeer)
     return
   }
-  if (peer.onChainStatsCleared === 'unregistered') {
-    clearAllOnChainFields()
-    if (mergedPeer.verificationResults !== undefined) {
-      applyTrustScore(mergedPeer, now)
-    } else if (peer.onChainReputationScore !== undefined) {
-      mergedPeer.onChainReputationScore = peer.onChainReputationScore
-      if (peer.trust !== undefined) mergedPeer.trust = peer.trust
+
+  const incomingOlderThanPrev = !sellerContractChanged
+    && incomingFetchedAt !== null
+    && prevFetchedAt !== null
+    && incomingFetchedAt < prevFetchedAt
+
+  if (sellerContractChanged || (incomingHasChainStats && !incomingOlderThanPrev)) {
+    const priorClear = !sellerContractChanged ? clearedAtByPeer.get(peer.peerId) : undefined
+    if (
+      incomingFetchedAt !== null
+      && priorClear
+      && priorClear.sellerContract === currentContract
+      && incomingFetchedAt <= priorClear.clearedAt
+    ) {
+      // Reject a snapshot fetched at or before the latest authoritative clear.
+      clearOnChainTrustFields(mergedPeer)
+      const washFlagged = applyIncomingWashFlag(mergedPeer, peer)
+      if (washFlagged || (priorClear.reason === 'unregistered' && mergedPeer.verificationResults !== undefined)) {
+        applyTrustScore(mergedPeer, now)
+      }
+      return
     }
-    return
-  }
-
-  let shouldRescore = false
-  if (sellerContractChanged || incomingHasChainStats) {
+    if (incomingHasChainStats) {
+      clearedAtByPeer.delete(peer.peerId)
+    }
     if (sellerContractChanged) {
       for (const field of ON_CHAIN_SNAPSHOT_FIELDS) copyField(peer, field)
       for (const field of ON_CHAIN_VERDICT_FIELDS) copyField(peer, field)
     }
-    if (incomingHasChainStats && peer.verificationResults === undefined && mergedPeer.verificationResults !== undefined && hasRawOnChainSignals(mergedPeer)) {
-      shouldRescore = true
+    if (
+      incomingHasChainStats
+      && peer.verificationResults === undefined
+      && mergedPeer.verificationResults !== undefined
+      && hasRawOnChainSignals(mergedPeer)
+    ) {
+      applyTrustScore(mergedPeer, now)
     }
-  } else if (prevHasChainStats) {
-    for (const field of ON_CHAIN_SNAPSHOT_FIELDS) copyField(prev, field)
-    shouldRescore = hasRawOnChainSignals(mergedPeer)
-  } else if (verificationResultsChanged && mergedPeer.verificationResults === undefined && peer.onChainReputationScore === undefined) {
-    delete mergedPeer.onChainReputationScore
-    delete mergedPeer.trust
+    return
   }
 
-  if (shouldRescore) {
+  if (prevHasChainStats) {
+    for (const field of ON_CHAIN_SNAPSHOT_FIELDS) copyField(prev, field)
+    applyIncomingWashFlag(mergedPeer, peer)
+    if (hasRawOnChainSignals(mergedPeer)) {
+      applyTrustScore(mergedPeer, now)
+    }
+    return
+  }
+
+  // Neither incoming nor previous carries verified on-chain stats: never carry
+  // an earlier off-chain-only score into an unscored refresh.
+  copyField(peer, 'onChainReputationScore')
+  copyField(peer, 'trust')
+  if (applyIncomingWashFlag(mergedPeer, peer)) {
     applyTrustScore(mergedPeer, now)
   }
 }
@@ -1736,6 +1804,20 @@ export class BuyerProxy {
   /** Set by stop() before its final write: later changes die with the process. */
   private _peerStatePersistClosed = false
   private _stopped = false
+  /** True only after this proxy owns the listening socket in start(), cleared in stop(). */
+  private _ownsListener = false
+  /** Latest authoritative on-chain clear per peer, so older snapshots arriving late are ignored. */
+  private readonly _onChainClearedAt = new Map<string, ClearedOnChainRecord>()
+  private readonly _onRpcReady = (): void => {
+    if (!this._ownsListener || this._stopped) return
+    const now = this._now()
+    const needsTrustRefresh = this._cachedPeers.some(
+      (peer) => typeof peer.onChainStatsFetchedAt !== 'number' || now - peer.onChainStatsFetchedAt >= ON_CHAIN_STATS_TTL_MS,
+    )
+    if (!needsTrustRefresh) return
+    log('Chain RPC became reachable; refreshing peers with missing or stale on-chain stats')
+    void this._refreshPeersNow().catch(() => {})
+  }
   /** The peer cache changed since it was last written; saved with the next peer state write. */
   private _peersPersistPending = false
   private readonly _adaptiveRouting: NonNullable<BuyerProxyConfig['adaptiveRouting']>
@@ -1884,10 +1966,7 @@ export class BuyerProxy {
     }
 
     const eventNode = this._node as AntseedNode & {
-      on?: {
-        (event: 'peers:discovered', listener: (peers: PeerInfo[]) => void): unknown
-        (event: 'payments:rpc-ready', listener: () => void): unknown
-      }
+      on?: (event: 'peers:discovered', listener: (peers: PeerInfo[]) => void) => unknown
     }
     if (typeof eventNode.on === 'function') {
       eventNode.on('peers:discovered', (peers: PeerInfo[]) => {
@@ -1895,16 +1974,28 @@ export class BuyerProxy {
         log(`Background discovery found ${peers.length} peer(s)`)
         this._replacePeers(peers)
       })
-      eventNode.on('payments:rpc-ready', () => {
-        if (this._stopped) return
-        const now = this._now()
-        const needsTrustRefresh = this._cachedPeers.some(
-          (peer) => typeof peer.onChainStatsFetchedAt !== 'number' || now - peer.onChainStatsFetchedAt >= ON_CHAIN_STATS_TTL_MS,
-        )
-        if (!needsTrustRefresh) return
-        log('Chain RPC became reachable; refreshing peers with missing or stale on-chain stats')
-        void this._refreshPeersNow().catch(() => {})
-      })
+    }
+  }
+
+  private _attachRpcReadyListener(): void {
+    this._detachRpcReadyListener()
+    const rpcEventNode = this._node as AntseedNode & {
+      on?: (event: 'payments:rpc-ready', listener: () => void) => unknown
+    }
+    if (typeof rpcEventNode.on === 'function') {
+      rpcEventNode.on('payments:rpc-ready', this._onRpcReady)
+    }
+  }
+
+  private _detachRpcReadyListener(): void {
+    const rpcEventNode = this._node as AntseedNode & {
+      off?: (event: 'payments:rpc-ready', listener: () => void) => unknown
+      removeListener?: (event: 'payments:rpc-ready', listener: () => void) => unknown
+    }
+    if (typeof rpcEventNode.off === 'function') {
+      rpcEventNode.off('payments:rpc-ready', this._onRpcReady)
+    } else if (typeof rpcEventNode.removeListener === 'function') {
+      rpcEventNode.removeListener('payments:rpc-ready', this._onRpcReady)
     }
   }
 
@@ -2965,6 +3056,8 @@ export class BuyerProxy {
     // the data dir to the buyer already on it. A data dir has one buyer at a
     // time: the desktop and the gateway start a new one only after the old
     // one has exited, so no older version is left to write the file again.
+    this._ownsListener = true
+    this._attachRpcReadyListener()
     await removeLegacyConversationFiles(this._stateDir)
     this._startBackgroundRefresh()
     this._startSuspendHeartbeat()
@@ -3023,6 +3116,8 @@ export class BuyerProxy {
 
   async stop(): Promise<void> {
     this._stopped = true
+    this._ownsListener = false
+    this._detachRpcReadyListener()
     this._teeVerification.close()
     await this._teeControl.close()
     if (this._stateWatchDebounce) {
@@ -3297,6 +3392,62 @@ export class BuyerProxy {
     }, this._bgRefreshIntervalMs)
   }
 
+  private _mergeDiscoveredPeer(peer: PeerInfo, prev: PeerInfo | undefined, now: number): PeerInfo {
+    if (!prev) {
+      const nextPeer: PeerInfo = { ...peer }
+      if (peer.onChainStatsCleared === 'unauthorized' || peer.onChainStatsCleared === 'unregistered') {
+        recordClearedOnChainOutcome(nextPeer, peer, peer.onChainStatsCleared, now, this._onChainClearedAt)
+      } else if (typeof peer.onChainStatsFetchedAt === 'number') {
+        this._onChainClearedAt.delete(peer.peerId)
+      }
+      delete nextPeer.onChainStatsCleared
+      delete nextPeer.onChainStatsClearedAt
+      return nextPeer
+    }
+    const incomingMetadata = peer.metadata
+    const prevTimestamp = prev.metadata?.timestamp
+    const incomingTimestamp = incomingMetadata?.timestamp
+    if (
+      typeof prevTimestamp === 'number'
+      && Number.isFinite(prevTimestamp)
+      && typeof incomingTimestamp === 'number'
+      && Number.isFinite(incomingTimestamp)
+      && incomingTimestamp < prevTimestamp
+    ) {
+      return { ...prev }
+    }
+    const metadata = incomingMetadata || prev.metadata
+      ? { ...(prev.metadata ?? {}), ...(incomingMetadata ?? {}) } as PeerMetadata
+      : undefined
+    if (metadata && incomingMetadata) {
+      if (!incomingMetadata.sellerContract) delete metadata.sellerContract
+      if (!incomingMetadata.verifications) delete metadata.verifications
+    }
+    const mergedPeer: PeerInfo = {
+      ...prev,
+      ...peer,
+      ...(metadata ? { metadata } : {}),
+    }
+    if (peer.verificationResults === undefined && incomingMetadata) {
+      const prevClaimsKey = externalVerificationClaimsKey(prev)
+      const incomingClaimsKey = externalVerificationClaimsKey(peer)
+      if (incomingClaimsKey === null || incomingClaimsKey !== prevClaimsKey) {
+        delete mergedPeer.verificationResults
+      }
+    }
+    // The seller's announced catalog comes only from this scan: a seller
+    // that stopped advertising a service (for example after failed health
+    // checks) leaves these fields out, and the cached copy must not survive.
+    for (const field of PEER_CATALOG_FIELDS) {
+      if (peer[field] === undefined) delete mergedPeer[field]
+    }
+    if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) {
+      mergedPeer.lastReachedAt = prev.lastReachedAt
+    }
+    mergeOnChainTrust(mergedPeer, peer, prev, now, this._onChainClearedAt)
+    return mergedPeer
+  }
+
   private _replacePeers(incoming: PeerInfo[]): PeerInfo[] {
     const incomingById = new Map(incoming.map((p) => [p.peerId, p]))
     const prevById = new Map(this._cachedPeers.map((p) => [p.peerId, p]))
@@ -3305,60 +3456,9 @@ export class BuyerProxy {
     // For peers re-observed in this scan, preserve `lastReachedAt` from the
     // previous cache entry — the DHT announcement doesn't carry that field,
     // and losing it on each refresh would defeat the carry-forward tracking.
-    const merged: PeerInfo[] = incoming.map((peer) => {
-      const prev = prevById.get(peer.peerId)
-      if (!prev) {
-        const nextPeer: PeerInfo = { ...peer }
-        delete nextPeer.onChainStatsCleared
-        if (peer.onChainStatsCleared === 'unauthorized') {
-          delete nextPeer.onChainReputationScore
-          delete nextPeer.trust
-        }
-        return nextPeer
-      }
-      const incomingMetadata = peer.metadata
-      const prevTimestamp = prev.metadata?.timestamp
-      const incomingTimestamp = incomingMetadata?.timestamp
-      if (
-        typeof prevTimestamp === 'number'
-        && Number.isFinite(prevTimestamp)
-        && typeof incomingTimestamp === 'number'
-        && Number.isFinite(incomingTimestamp)
-        && incomingTimestamp < prevTimestamp
-      ) {
-        return { ...prev }
-      }
-      const metadata = incomingMetadata || prev.metadata
-        ? { ...(prev.metadata ?? {}), ...(incomingMetadata ?? {}) } as PeerMetadata
-        : undefined
-      if (metadata && incomingMetadata) {
-        if (!incomingMetadata.sellerContract) delete metadata.sellerContract
-        if (!incomingMetadata.verifications) delete metadata.verifications
-      }
-      const mergedPeer: PeerInfo = {
-        ...prev,
-        ...peer,
-        ...(metadata ? { metadata } : {}),
-      }
-      if (peer.verificationResults === undefined && incomingMetadata) {
-        const prevClaimsKey = externalVerificationClaimsKey(prev)
-        const incomingClaimsKey = externalVerificationClaimsKey(peer)
-        if (incomingClaimsKey === null || incomingClaimsKey !== prevClaimsKey) {
-          delete mergedPeer.verificationResults
-        }
-      }
-      // The seller's announced catalog comes only from this scan: a seller
-      // that stopped advertising a service (for example after failed health
-      // checks) leaves these fields out, and the cached copy must not survive.
-      for (const field of PEER_CATALOG_FIELDS) {
-        if (peer[field] === undefined) delete mergedPeer[field]
-      }
-      if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) {
-        mergedPeer.lastReachedAt = prev.lastReachedAt
-      }
-      mergeOnChainTrust(mergedPeer, peer, prev, now)
-      return mergedPeer
-    })
+    const merged: PeerInfo[] = incoming.map((peer) =>
+      this._mergeDiscoveredPeer(peer, prevById.get(peer.peerId), now),
+    )
     const observed = merged.slice()
 
     // Carry forward previously known peers that are missing from this scan.
@@ -3372,6 +3472,11 @@ export class BuyerProxy {
       if (freshnessAnchor > 0 && now - freshnessAnchor < CARRY_FORWARD_TTL_MS) {
         merged.push({ ...prev })
       }
+    }
+
+    const retainedPeerIds = new Set<string>(merged.map((peer) => peer.peerId))
+    for (const peerId of this._onChainClearedAt.keys()) {
+      if (!retainedPeerIds.has(peerId)) this._onChainClearedAt.delete(peerId)
     }
 
     this._cachedPeers = merged
@@ -5984,8 +6089,9 @@ export class BuyerProxy {
       // own topic, which also picks up a seller that moved to a new address.
       const found = await this._node.findPeer(pinnedPeerId).catch(() => null)
       if (found) {
-        this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)])
-        discoveredPeers = [found, ...discoveredPeers.filter((peer) => peer.peerId !== found.peerId)]
+        const [mergedFound] = this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)])
+        const resolvedFound = mergedFound ?? found
+        discoveredPeers = [resolvedFound, ...discoveredPeers.filter((peer) => peer.peerId !== resolvedFound.peerId)]
         ;({ candidatePeers: routingPeers, routePlanByPeerId: routingPlans } = selectPeers(discoveredPeers))
         pinnedDiscovered = true
       }

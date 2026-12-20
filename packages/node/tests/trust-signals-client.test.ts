@@ -134,5 +134,24 @@ describe('TrustSignalsClient', () => {
       expect(result.unregistered.has(SELLER_A), `${label}: omit failed seller from unregistered`).toBe(false);
       expect(result.signals.has(SELLER_B), `${label}: keep healthy seller`).toBe(true);
     }
+
+    // Confirmed wash-trading verdict in Round 1 is preserved in `washFlagged` even when
+    // currentEpoch or Round 2 fails for that seller.
+    const washedNoEpoch = await new TrustSignalsClient(
+      fakeProvider(true, (method) => method === 'currentEpoch').provider,
+      addresses,
+    ).readWithMisses([SELLER_A, SELLER_B]);
+    expect(washedNoEpoch.signals.has(SELLER_B)).toBe(false);
+    expect(washedNoEpoch.washFlagged.get(SELLER_B)).toEqual({ shareBps: 4_000 });
+    expect(washedNoEpoch.washFlagged.has(SELLER_A)).toBe(false);
+
+    const washedPartialStats = await new TrustSignalsClient(
+      fakeProvider(true, (method, _seller, agentId) => method === 'getAgentStats' && agentId === 8n).provider,
+      addresses,
+    ).readWithMisses([SELLER_A, SELLER_B]);
+    expect(washedPartialStats.signals.has(SELLER_B)).toBe(false);
+    expect(washedPartialStats.unregistered.has(SELLER_B)).toBe(false);
+    expect(washedPartialStats.washFlagged.get(SELLER_B)).toEqual({ shareBps: 4_000 });
+    expect(washedPartialStats.signals.has(SELLER_A)).toBe(true);
   });
 });

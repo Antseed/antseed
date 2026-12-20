@@ -131,11 +131,19 @@ export class TrustSignalsClient {
    * both `signals` and `unregistered` — which failed either their agent-id
    * lookup or any required configured scoring read (such as `currentEpoch`,
    * channel stats, pool power, usage points, or wash-trading status).
+   * Also returns `washFlagged` for any seller whose Round 1 wash-trading read
+   * confirmed `isProvenWashTrader === true`, even if `currentEpoch` or Round 2
+   * failed, so callers never discard a confirmed wash verdict on an incomplete read.
    */
-  async readWithMisses(sellers: readonly string[]): Promise<{ signals: Map<string, TrustSignals>; unregistered: Set<string> }> {
+  async readWithMisses(sellers: readonly string[]): Promise<{
+    signals: Map<string, TrustSignals>;
+    unregistered: Set<string>;
+    washFlagged: Map<string, { shareBps?: number }>;
+  }> {
     const out = new Map<string, TrustSignals>();
     const unregistered = new Set<string>();
-    if (sellers.length === 0) return { signals: out, unregistered };
+    const washFlagged = new Map<string, { shareBps?: number }>();
+    if (sellers.length === 0) return { signals: out, unregistered, washFlagged };
     const { sellerRegistry, channels, sellerPools, usageAccounting, washTradingRegistry } = this._addresses;
 
     // Round 1: agent ids, wash verdicts, current epoch.
@@ -152,47 +160,50 @@ export class TrustSignalsClient {
     const epoch = toSafeNumber(round1.value(epochCall));
     const pending = new Map<string, TrustSignals>();
     for (const call of round1Calls) {
+      const flagged = round1.value(call.washFlagged);
+      const share = toSafeNumber(round1.value(call.washShare));
+      if (flagged === true) {
+        washFlagged.set(call.seller, share !== undefined ? { shareBps: share } : {});
+      }
       const agentId = toSafeNumber(round1.value(call.agentId));
       if (agentId === undefined) continue;
       if (agentId <= 0) {
         unregistered.add(call.seller);
         continue;
       }
-      const flagged = round1.value(call.washFlagged);
       if (washTradingRegistry && typeof flagged !== 'boolean') {
         // Configured wash-trading verdict unread: omit from both signals and unregistered.
         continue;
       }
       const signals: TrustSignals = { agentId };
       if (typeof flagged === 'boolean') signals.washFlagged = flagged;
-      const share = toSafeNumber(round1.value(call.washShare));
       if (share !== undefined) signals.washShareBps = share;
       pending.set(call.seller, signals);
     }
-    if (pending.size === 0) return { signals: out, unregistered };
+    if (pending.size === 0) return { signals: out, unregistered, washFlagged };
 
     // When recognized-usage accounting is configured, epoch is required to read
     // both usage and pool power shares. A failed currentEpoch read cannot yield
     // complete trust signals, so omit registered sellers (leaving confirmed
-    // unregistered sellers intact) and skip round 2.
+    // unregistered sellers and confirmed wash flags intact) and skip round 2.
     if (usageAccounting && epoch === undefined) {
-      return { signals: out, unregistered };
+      return { signals: out, unregistered, washFlagged };
     }
 
     // Round 2: channel stats, pool power, last epoch's recognized usage.
-    const poolsEnabled = Boolean(sellerPools) && epoch !== undefined;
-    const usageEnabled = Boolean(usageAccounting) && epoch !== undefined;
+    const poolsAddress = epoch !== undefined ? sellerPools : undefined;
+    const usageAddress = epoch !== undefined ? usageAccounting : undefined;
     const lastEpoch = epoch === undefined ? 0 : Math.max(0, epoch - 1);
     const round2 = new Round();
-    const totalPowerCall = poolsEnabled ? round2.add(sellerPools!, POOLS_IFACE, 'totalPowerWeightAtEpoch', [epoch]) : undefined;
-    const totalPointsCall = usageEnabled ? round2.add(usageAccounting!, USAGE_IFACE, 'totalPoolPointsByEpoch', [lastEpoch]) : undefined;
+    const totalPowerCall = poolsAddress ? round2.add(poolsAddress, POOLS_IFACE, 'totalPowerWeightAtEpoch', [epoch]) : undefined;
+    const totalPointsCall = usageAddress ? round2.add(usageAddress, USAGE_IFACE, 'totalPoolPointsByEpoch', [lastEpoch]) : undefined;
     const round2Calls = [...pending].map(([seller, signals]) => ({
       seller,
       signals,
       stats: round2.add(channels, CHANNELS_IFACE, 'getAgentStats', [signals.agentId]),
-      power: poolsEnabled ? round2.add(sellerPools!, POOLS_IFACE, 'poolWeightAtEpoch', [signals.agentId, epoch]) : undefined,
-      stake: poolsEnabled ? round2.add(sellerPools!, POOLS_IFACE, 'poolActiveStakeAtEpoch', [signals.agentId, epoch]) : undefined,
-      points: usageEnabled ? round2.add(usageAccounting!, USAGE_IFACE, 'sellerPointsByEpoch', [lastEpoch, seller]) : undefined,
+      power: poolsAddress ? round2.add(poolsAddress, POOLS_IFACE, 'poolWeightAtEpoch', [signals.agentId, epoch]) : undefined,
+      stake: poolsAddress ? round2.add(poolsAddress, POOLS_IFACE, 'poolActiveStakeAtEpoch', [signals.agentId, epoch]) : undefined,
+      points: usageAddress ? round2.add(usageAddress, USAGE_IFACE, 'sellerPointsByEpoch', [lastEpoch, seller]) : undefined,
     }));
     await round2.run((requests) => this._read(requests));
 
@@ -219,12 +230,12 @@ export class TrustSignalsClient {
         signals.usageShareBps = epoch === 0 ? 0 : shareBps(points, totalPoints);
       }
       const hasStats = signals.channelCount !== undefined && signals.totalVolumeUsdcMicros !== undefined;
-      const hasPower = !poolsEnabled || signals.poolPowerShareBps !== undefined;
-      const hasUsage = !usageEnabled || (signals.usageEpoch !== undefined && signals.usageShareBps !== undefined);
+      const hasPower = !poolsAddress || signals.poolPowerShareBps !== undefined;
+      const hasUsage = !usageAddress || (signals.usageEpoch !== undefined && signals.usageShareBps !== undefined);
       if (hasStats && hasPower && hasUsage) {
         out.set(call.seller, signals);
       }
     }
-    return { signals: out, unregistered };
+    return { signals: out, unregistered, washFlagged };
   }
 }

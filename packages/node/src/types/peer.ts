@@ -154,6 +154,8 @@ export interface PeerInfo {
    * snapshots are cleared instead of restored. Not persisted.
    */
   onChainStatsCleared?: 'unregistered' | 'unauthorized';
+  /** Unix ms when `onChainStatsCleared` was confirmed; lets BuyerProxy reject older snapshots. Not persisted. */
+  onChainStatsClearedAt?: number;
   /** Full peer metadata, if available (set after metadata resolution). */
   metadata?: PeerMetadata;
   /** Buyer-computed results for external ownership claims announced in metadata. */
