@@ -821,6 +821,26 @@ test('standalone SSE data lines in one block track Responses job transitions wit
   assert.equal(cancelledReply.cancelled, true)
   assert.equal(cancelledReply.isEmpty, false)
 
+  // A failed whole JSON Response reports hasError and is never classified as an empty completion to replay.
+  for (const failedBody of [
+    { id: 'resp_job', object: 'response', status: 'failed', error: { code: 'server_error', message: 'boom' }, output: [] },
+    { id: 'resp_job', object: 'response', status: 'failed', error: null, output: [] },
+    { id: 'resp_job', object: 'response', status: 'completed', error: { message: 'boom' }, output: [] },
+  ]) {
+    const raw = JSON.stringify(failedBody)
+    const failedReply = summarizeStreamedReply('application/json', summarize('', undefined, 'application/json'), {
+      byteLength: raw.length, read: () => Buffer.from(raw),
+    })
+    assert.equal(failedReply.hasError, true, raw)
+    assert.equal(failedReply.isEmpty, false, raw)
+  }
+  const emptyCompleted = JSON.stringify({ id: 'resp_job', object: 'response', status: 'completed', error: null, output: [] })
+  const emptyCompletedReply = summarizeStreamedReply('application/json', summarize('', undefined, 'application/json'), {
+    byteLength: emptyCompleted.length, read: () => Buffer.from(emptyCompleted),
+  })
+  assert.equal(emptyCompletedReply.hasError, false)
+  assert.equal(emptyCompletedReply.isEmpty, true)
+
   // Valid multiline JSON containing a nested job-shaped object does not trigger standalone job tracking.
   const nestedJob = `data: {\ndata: "nested":\n${queued()}data: }\n\n`
   assert.equal(summarize(nestedJob).acceptedJob, undefined)

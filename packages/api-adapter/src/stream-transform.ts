@@ -80,6 +80,7 @@ type CanonicalStreamNormalizer = (options: StreamTransformInternals) => Protocol
 type CanonicalStreamRenderer = (options: StreamTransformInternals) => ProtocolStreamRenderer;
 
 interface StreamTransformInternals {
+  from: ServiceApiProtocol;
   fallbackModel: string | null;
   includeReasoning: boolean;
 }
@@ -126,6 +127,7 @@ export function createStreamingAdapter(
   if (!createNormalizer || !createRenderer) return null;
 
   const internals = {
+    from: options.from,
     fallbackModel: options.fallbackModel ?? null,
     includeReasoning: options.includeReasoning === true,
   };
@@ -982,7 +984,14 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
       });
     }
     for (const toolCall of sortedToolCalls(toolCalls)) {
-      const status = openAIResponsesItemStatus(ending, toolCall.index === lastWritten, toolCall.arguments, closedToolCalls.has(toolCall.index));
+      const closed = closedToolCalls.has(toolCall.index);
+      // Messages tool_use blocks start with an empty `{}` placeholder and signal completion via content_block_stop.
+      const unclosedEmptyMessagesTool = options.from === 'anthropic-messages'
+        && !closed
+        && toolCall.arguments.trim() === '';
+      const status = unclosedEmptyMessagesTool
+        ? 'incomplete'
+        : openAIResponsesItemStatus(ending, toolCall.index === lastWritten, toolCall.arguments, closed);
       items.push({
         index: getToolOutputIndex(toolCall.index),
         item: {

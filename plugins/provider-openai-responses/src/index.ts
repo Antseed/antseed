@@ -2,7 +2,6 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 
-import { bufferedSseAnswer, extractErrorMessage, openAIErrorStatus, parseJsonObject, parseSseBlock, replaceSseDataLines } from '@antseed/api-adapter';
 import type {
   AntseedProviderPlugin,
   Provider,
@@ -400,14 +399,27 @@ function withInstructions(body: Record<string, unknown>, instructions: string): 
 function restoreInstructionsInSseEvent(block: string, instructions: string): string {
   const eol = /\r\n|\r|\n/.exec(block)?.[0] ?? '\n';
   const lines = block.split(/\r\n|\r|\n/);
-  const parsedEvent = parseSseBlock(lines.join('\n'));
-  if (!parsedEvent) return block;
-  const parsed = parseJsonObject(parsedEvent.data);
-  const nested = parsed?.response;
-  if (!parsed || !nested || typeof nested !== 'object' || Array.isArray(nested)) return block;
-  const restored = withInstructions(nested as Record<string, unknown>, instructions);
-  if (restored === nested) return block;
-  return replaceSseDataLines(lines, JSON.stringify({ ...parsed, response: restored })).join(eol);
+  const dataIndexes = lines.flatMap((line, index) => (line.startsWith('data:') ? [index] : []));
+  if (dataIndexes.length === 0) return block;
+  const data = dataIndexes.map((index) => lines[index]!.slice('data:'.length).replace(/^ /, '')).join('\n');
+  try {
+    const parsed = JSON.parse(data) as Record<string, unknown>;
+    const nested = parsed.response;
+    if (!nested || typeof nested !== 'object' || Array.isArray(nested)) return block;
+    const restored = withInstructions(nested as Record<string, unknown>, instructions);
+    if (restored === nested) return block;
+    // The rewritten JSON goes on the first data line; the event's other fields keep their place.
+    const dataLines = new Set(dataIndexes);
+    const first = dataIndexes[0]!;
+    return lines
+      .flatMap((line, index) => {
+        if (index === first) return [`data: ${JSON.stringify({ ...parsed, response: restored })}`];
+        return dataLines.has(index) ? [] : [line];
+      })
+      .join(eol);
+  } catch {
+    return block;
+  }
 }
 
 // Restores moved `instructions` in the Response objects of an SSE stream, one
@@ -478,21 +490,17 @@ function collapseResponsesSseResponse(
   response: SerializedHttpResponse,
   movedInstructions?: string,
 ): SerializedHttpResponse {
-  // A last event the upstream left without its blank line is read as dispatched; one cut mid-data is ignored instead.
-  const answer = bufferedSseAnswer('openai-responses', new TextDecoder().decode(response.body), {
-    tryDispatchTrailingEvent: true,
-  });
-  if (!answer) return response;
-  // A job still queued or in progress is a Response too: the client reads its ID from the JSON.
-  const failed = answer.type === 'error' || answer.status === 'failed' || answer.status === 'cancelled';
-  const error = failed ? normalizeUpstreamStreamError(answer) : null;
-  const body = error ?? (movedInstructions === undefined ? answer : withInstructions(answer, movedInstructions));
+  const result = parseResponsesSse(new TextDecoder().decode(response.body));
+  if (!result) {
+    return response;
+  }
+  const body = movedInstructions !== undefined && result.statusCode === undefined
+    ? withInstructions(result.body, movedInstructions)
+    : result.body;
+
   return {
     ...response,
-    // A failure inside a 2xx stream gets the status a JSON reply would have had; an explicit HTTP error keeps its own.
-    statusCode: error && response.statusCode >= 200 && response.statusCode < 300
-      ? openAIErrorStatus(error.error)
-      : response.statusCode,
+    statusCode: result.statusCode ?? response.statusCode,
     headers: {
       ...response.headers,
       'content-type': 'application/json',
@@ -501,12 +509,87 @@ function collapseResponsesSseResponse(
   };
 }
 
-function normalizeUpstreamStreamError(payload: Record<string, unknown>): { error: Record<string, unknown> } {
+function parseResponsesSse(text: string): { body: Record<string, unknown>; statusCode?: number } | null {
+  const outputItems: Array<Record<string, unknown> | undefined> = [];
+
+  for (const block of text.replace(/\r\n/g, '\n').split('\n\n')) {
+    const lines = block.split('\n');
+    const event = lines
+      .find((line) => line.startsWith('event: '))
+      ?.slice('event: '.length)
+      .trim();
+    // `response.incomplete` ends a stream that hit `max_output_tokens`; it carries
+    // the partial answer like `response.completed`.
+    if (
+      event !== 'response.completed'
+      && event !== 'response.incomplete'
+      && event !== 'response.failed'
+      && event !== 'error'
+      && event !== 'response.output_item.done'
+    ) {
+      continue;
+    }
+
+    const data = lines
+      .filter((line) => line.startsWith('data: '))
+      .map((line) => line.slice('data: '.length))
+      .join('\n')
+      .trim();
+    if (!data || data === '[DONE]') continue;
+
+    try {
+      const parsed = JSON.parse(data) as Record<string, unknown>;
+      if (event === 'response.output_item.done') {
+        const item = parsed.item;
+        const outputIndex = parsed.output_index;
+        if (typeof outputIndex === 'number' && Number.isInteger(outputIndex) && outputIndex >= 0
+          && item && typeof item === 'object' && !Array.isArray(item)) {
+          outputItems[outputIndex] = item as Record<string, unknown>;
+        }
+        continue;
+      }
+
+      if (event === 'error') {
+        return { body: normalizeUpstreamStreamError(parsed), statusCode: 502 };
+      }
+
+      const nested = parsed.response;
+      if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+        const body = nested as Record<string, unknown>;
+        if (event === 'response.failed') {
+          return { body: normalizeUpstreamStreamError(body), statusCode: 502 };
+        }
+        const completedOutput = outputItems.filter(
+          (item): item is Record<string, unknown> => item !== undefined,
+        );
+        if (completedOutput.length > 0 && (!Array.isArray(body.output) || body.output.length === 0)) {
+          return { body: { ...body, output: completedOutput } };
+        }
+        return { body };
+      }
+
+      if (event === 'response.failed') {
+        return { body: normalizeUpstreamStreamError(parsed), statusCode: 502 };
+      }
+
+      if (Array.isArray(parsed.output) || typeof parsed.output_text === 'string') {
+        return { body: parsed };
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  return null;
+}
+
+function normalizeUpstreamStreamError(payload: Record<string, unknown>): Record<string, unknown> {
   const error = payload.error && typeof payload.error === 'object' && !Array.isArray(payload.error)
     ? payload.error as Record<string, unknown>
     : {};
-  const fallback = payload.status === 'cancelled' ? 'The response was cancelled' : 'Responses stream failed';
-  const message = extractErrorMessage(payload, fallback);
+  const message = typeof error.message === 'string'
+    ? error.message
+    : (typeof payload.message === 'string' ? payload.message : 'Responses stream failed');
   const type = typeof error.type === 'string'
     ? error.type
     : (typeof payload.type === 'string' ? payload.type : 'api_error');

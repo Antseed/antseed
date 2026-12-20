@@ -927,6 +927,8 @@ interface PreparedClientResponse {
    * must not start the same work. A translated client gets a 502, a native one the pending job.
    */
   acceptedJob: boolean
+  /** A Responses job that ended cancelled (native or translated): neither a seller failure nor an answer to replay. */
+  cancelled: boolean
   /** Read before translation so a translated Messages error (which drops `code`) still reports a missing model. */
   modelNotFound: boolean
   /** What a native 2xx Responses or SSE reply amounted to, read once for accepted jobs, cancellation, emptiness, finish reason, and stream errors. */
@@ -6307,7 +6309,7 @@ export class BuyerProxy {
     // The end of a reply that was not streamed, on either path: whether to ask
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
-      { response, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob, nativeAnswer, allowReplay }: PreparedClientResponse,
+      { response, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob, cancelled, nativeAnswer, allowReplay }: PreparedClientResponse,
       { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo }: {
         telemetry: ResponseTelemetry
         latencyMs: number
@@ -6322,11 +6324,10 @@ export class BuyerProxy {
       if (!allowReplay) res.setHeader('x-should-retry', 'false')
       const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs)
       const nativeStreamFailed = nativeAnswer?.hasError === true
-      const nativeCancelled = nativeAnswer?.cancelled === true
       // Translated 2xx replies, buffered JSON or buffered SSE, follow the adapter's canonical
       // no-answer verdict (`endedWithoutAnswer`), matching streamed translations; native and
       // untranslated replies keep the raw emptiness check.
-      const recognizedEmptyAnswer = response.statusCode < 300 && !isVideo && !nativeStreamFailed && !nativeCancelled && (
+      const recognizedEmptyAnswer = response.statusCode < 300 && !isVideo && !nativeStreamFailed && !cancelled && (
         adaptedNoAnswer !== undefined
           ? adaptedNoAnswer
           : nativeAnswer?.isEmpty ?? isEmptyAnswer(response.headers['content-type'], response.body)
@@ -6334,7 +6335,7 @@ export class BuyerProxy {
       // Only an automatically chosen seller's empty answer is retried or counted against it.
       const emptyAutoRoutedAnswer = recognizedEmptyAnswer && !pinned
       const retryEmptyAnswer = extraAttempt && emptyAutoRoutedAnswer
-      if (!acceptedJob && (retryEmptyAnswer || shouldTryNextPeer(response.statusCode, {
+      if (!acceptedJob && !cancelled && (retryEmptyAnswer || shouldTryNextPeer(response.statusCode, {
         modelNotFound,
         pinned,
         gatewayAutoRoute,
@@ -6352,7 +6353,7 @@ export class BuyerProxy {
         if (pinned && this._attribution.isBuyerHealthy(this._now())) {
           this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription('stream-error'))
         }
-      } else if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !acceptedJob && !nativeCancelled && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
+      } else if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !acceptedJob && !cancelled && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         // An accepted or cancelled job has no answer, so it gives no speed sample either.
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
       }
@@ -6362,7 +6363,7 @@ export class BuyerProxy {
       const result = completedBufferedDispatch({
         acceptedJob,
         streamError: nativeStreamFailed,
-        cancelled: nativeCancelled,
+        cancelled,
         recognizedEmptyAnswer,
         incompleteClientEmpty: bodiless || untranslatedClientEmpty,
       })
@@ -6508,6 +6509,7 @@ export class BuyerProxy {
       let adaptedNoAnswer: boolean | undefined
       let untranslatedClientEmpty = false
       let acceptedJob = false
+      let cancelled = false
       let nativeAnswer: ReturnType<typeof readAnswerBody> | undefined
       if (
         allowTranslation
@@ -6517,6 +6519,7 @@ export class BuyerProxy {
       ) {
         const adapted = adaptResponse(prepared)
         acceptedJob = adapted.acceptedJob === true
+        cancelled = !acceptedJob && adapted.cancelled === true
         // A translation can turn a 2xx failure into an error carrying the seller's own fields.
         prepared = sanitizePeerBuyerFaultMarker(adapted.response)
         // Do not blame the seller when the raw reply carried valid output the adapter cannot translate,
@@ -6534,10 +6537,11 @@ export class BuyerProxy {
         && prepared.statusCode < 300
         && (requestProtocol === 'openai-responses' || isSseContentType(prepared.headers['content-type']))
       ) {
-        // A native client gets the pending or cancelled job itself, which is still no answer; a buffered SSE
-        // reply is also read once here so an SSE error is never replayed or scored as a success.
+        // A native client gets the pending or cancelled job itself, which is still no answer; a buffered
+        // Responses or SSE reply is also read once here so an embedded failure is never replayed or scored as a success.
         nativeAnswer = readAnswerBody(prepared.headers['content-type'], prepared.body)
         acceptedJob = requestProtocol === 'openai-responses' && nativeAnswer.acceptedJob === true
+        cancelled = !acceptedJob && nativeAnswer.cancelled === true
       }
       prepared = adaptOpenAICompatibleErrorResponse(prepared, requestProtocol)
       prepared = this._withFriendlyUploadLimitError(prepared, requestForPeer.body.length, requestedService)
@@ -6545,7 +6549,7 @@ export class BuyerProxy {
         prepared = inject402PeerId(prepared, selectedPeer.peerId)
       }
       return {
-        response: prepared, wasFreeTierRefusal: freeTierRefusal !== null, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob, modelNotFound,
+        response: prepared, wasFreeTierRefusal: freeTierRefusal !== null, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob, cancelled, modelNotFound,
         ...(nativeAnswer ? { nativeAnswer } : {}),
         allowReplay: upstream.statusCode >= 400 || prepared.statusCode < 400,
       }
@@ -6580,6 +6584,48 @@ export class BuyerProxy {
       this._recordPeerResponseHealth(
         selectedPeer.peerId, healthStatusFor(response), requestForPeer.path, { streamFailed: outcome.streamFailed },
       )
+    }
+    // Shared bookkeeping for any non-streamed reply (a buffered request, or a streaming request that got a buffered reply).
+    const completeBufferedAttempt = (upstreamResponse: SerializedHttpResponse, isVideo: boolean): PeerDispatchResult => {
+      const prepared = prepareClientResponse(upstreamResponse, true)
+      const { response, wasFreeTierRefusal, adaptedNoAnswer, acceptedJob, cancelled, modelNotFound } = prepared
+      const answeredAt = Date.now()
+      const latencyMs = answeredAt - startTime
+      traceFor(res)?.noteAnswered(answeredAt, response.statusCode, wasFreeTierRefusal, {
+        body: response.body,
+        buyerFault: responseFaultAttribution(response) === 'buyer',
+      })
+      log(`Response: ${response.statusCode} (${latencyMs}ms, ${response.body.length} bytes)`)
+      if (response.statusCode >= 400) {
+        const prefix = adaptResponse ? 'Upstream adapted error detail' : 'Upstream error detail'
+        log(`${prefix}: ${summarizeErrorResponse(response)}`)
+      }
+      const telemetry = computeResponseTelemetry(requestForPeer, upstreamResponse, selectedPeer)
+      const answerTrace = response.statusCode < 400 ? traceFor(res) : undefined
+      if (answerTrace) {
+        answerTrace.noteUsage(telemetry.usage)
+        answerTrace.noteAnswerDetails({
+          finishReason: prepared.nativeAnswer?.finishReason ?? finishReasonFromBody(response.headers['content-type'], response.body),
+          estimatedCostUsd: telemetry.estimatedCostUsd,
+        })
+      }
+      const responseFault = responseFaultAttribution(response)
+      if (modelNotFound) {
+        this._onModelNotFound(selectedPeer.peerId, requestedService)
+      }
+      recordAttemptOutcome(response, {
+        responseFault,
+        modelNotFound,
+        noAnswerFailure: !pinned && adaptedNoAnswer === true,
+        streamFailed: prepared.nativeAnswer?.hasError === true,
+        latencyMs,
+        tokens: telemetry.usage.totalTokens,
+        acceptedJob,
+        cancelled,
+      })
+      return finishBufferedResponse(prepared, {
+        telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo,
+      })
     }
     const startTime = Date.now()
     const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs)
@@ -6652,38 +6698,32 @@ export class BuyerProxy {
         }, nodeRequestOptions)
 
         const started = stream.start
-        const streamed = started !== null
 
         recordRouterUsage(this._modelRoutingClient, routingConversationKey, requestForPeer, response, selectedPeer, requestSignal)
 
-        const prepared = prepareClientResponse(response, !streamed)
-        const { response: responseForClient, wasFreeTierRefusal, adaptedNoAnswer, modelNotFound: sellerLacksModel } = prepared
+        if (!started) {
+          return completeBufferedAttempt(response, false)
+        }
+
+        const { response: responseForClient } = prepareClientResponse(response, false)
 
         const finishedAt = Date.now()
-        if (!streamed) {
-          // The status the client gets: a translated 2xx failure is no answer, and a 429 is a rate limit.
-          traceFor(res)?.noteAnswered(finishedAt, responseForClient.statusCode, wasFreeTierRefusal, {
-            body: responseForClient.body,
-            buyerFault: responseFaultAttribution(responseForClient) === 'buyer',
-          })
-        }
         const latencyMs = finishedAt - startTime
         log(`Response: ${responseForClient.statusCode} (${latencyMs}ms, ${responseForClient.body.length} bytes)`)
         if (responseForClient.statusCode >= 400) {
-          const prefix = adaptResponse && !streamed ? 'Upstream adapted error detail' : 'Upstream error detail'
-          log(`${prefix}: ${summarizeErrorResponse(responseForClient)}`)
+          log(`Upstream error detail: ${summarizeErrorResponse(responseForClient)}`)
         }
 
         const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer)
         // All the seller sent: a stream's first frame comes apart from the rest.
         let wholeBody: Uint8Array | undefined
-        const fullBody = (): Uint8Array => (wholeBody ??= started && started.body.length > 0
+        const fullBody = (): Uint8Array => (wholeBody ??= started.body.length > 0
           ? Buffer.concat([started.body, response.body])
           : response.body)
         // What the seller's stream amounted to, and what the client got of it.
-        const trackedSummary = started?.tracker.finish() ?? null
-        const fullBodyByteLength = (started?.body.length ?? 0) + response.body.length
-        const sellerSummary = trackedSummary && summarizeStreamedReply(
+        const trackedSummary = started.tracker.finish()
+        const fullBodyByteLength = started.body.length + response.body.length
+        const sellerSummary = summarizeStreamedReply(
           response.headers['content-type'],
           trackedSummary,
           { byteLength: fullBodyByteLength, read: fullBody },
@@ -6693,23 +6733,18 @@ export class BuyerProxy {
         if (usageTrace) {
           // A stream's first frame (Anthropic's message_start) can carry the
           // input and cache counts, so its usage is read from the whole body.
-          const fullTelemetry = started && started.body.length > 0
+          const fullTelemetry = started.body.length > 0
             ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer)
             : telemetry
           usageTrace.noteUsage(fullTelemetry.usage)
           usageTrace.noteAnswerDetails({
-            finishReason: sellerSummary?.finishReason ?? prepared.nativeAnswer?.finishReason
-              ?? finishReasonFromBody(response.headers['content-type'], response.body),
+            finishReason: sellerSummary.finishReason,
             estimatedCostUsd: fullTelemetry.estimatedCostUsd,
           })
         }
         const responseFault = responseFaultAttribution(responseForClient)
-        const modelNotFound = !streamed && sellerLacksModel
-        if (modelNotFound) {
-          this._onModelNotFound(selectedPeer.peerId, requestedService)
-        }
         // A stream the seller started with a success status: the checks below read it.
-        const streamedOk = streamed && responseForClient.statusCode < 300
+        const streamedOk = responseForClient.statusCode < 300
         // For translated streams, score using the adapter's structured terminal outcome (which
         // keeps the first terminal event and detects cutoffs). Native streams stay on the raw
         // classifier. Client cancellation prevents counting a cut-off or empty stream against
@@ -6718,70 +6753,58 @@ export class BuyerProxy {
         // Do not penalize the seller when the raw stream positively answered with output the adapter cannot translate
         // (for example a hosted Responses tool call); clientTracker still reports incomplete-client-answer.
         const sellerStream = adapterOutcome !== null
-          ? (adapterOutcome === 'no_answer' && sellerSummary?.hasAnswer ? 'other' : classifyAdaptedStream(adapterOutcome, requestSignal.aborted))
-          : (streamedOk && sellerSummary ? classifySellerStream(sellerSummary, requestSignal.aborted) : 'other')
+          ? (adapterOutcome === 'no_answer' && sellerSummary.hasAnswer ? 'other' : classifyAdaptedStream(adapterOutcome, requestSignal.aborted))
+          : (streamedOk ? classifySellerStream(sellerSummary, requestSignal.aborted) : 'other')
         // Only a completion streamed with a success status is checked further.
-        const checked = streamedOk && isCompletionRequestPath(requestForPeer.path) && sellerSummary && clientSummary
+        const checked = streamedOk && isCompletionRequestPath(requestForPeer.path)
         const sellerState = adapterOutcome === 'completed' || adapterOutcome === 'incomplete'
           ? 'answered'
-          : sellerSummary?.streamState
+          : sellerSummary.streamState
         // A live stream that accepted a background job: a translated client's stream ends cut off,
         // since its protocol has no pending job, but the seller did what was asked.
-        const acceptedJob = prepared.acceptedJob
-          || (streamedOk && sellerSummary?.acceptedJob === true && (adapterOutcome === null || adapterOutcome === 'cut_off'))
-        const nativeStreamFailed = prepared.nativeAnswer?.hasError === true
-        const cancelledJob = !acceptedJob && (
-          prepared.nativeAnswer?.cancelled === true
-          || (streamedOk && sellerSummary?.cancelled === true && sellerSummary.streamState === 'answered' && adapterOutcome === null)
-        )
+        const acceptedJob = streamedOk && sellerSummary.acceptedJob === true && (adapterOutcome === null || adapterOutcome === 'cut_off')
+        const cancelledJob = !acceptedJob && streamedOk && sellerSummary.cancelled === true && sellerSummary.streamState === 'answered' && adapterOutcome === null
         const streamResult: CompletedPeerDispatch = acceptedJob
           ? { done: true, outcome: 'accepted-job' }
           : cancelledJob
             ? { done: true, outcome: 'cancelled' }
-            : completedStreamDispatch(sellerStream, checked && sellerState ? { seller: sellerState, client: clientSummary.streamState } : null)
+            : completedStreamDispatch(sellerStream, checked ? { seller: sellerState, client: clientSummary.streamState } : null)
         // An error event or a cut-off answer: the seller was reached, but did not answer.
         const interruptionReason = streamResult.outcome === 'seller-interrupted' ? streamResult.reason : null
-        const noAnswerFailure = !pinned && (adaptedNoAnswer === true || (adapterOutcome !== null && sellerStream === 'empty'))
+        const noAnswerFailure = !pinned && adapterOutcome !== null && sellerStream === 'empty'
         recordAttemptOutcome(responseForClient, {
-          responseFault, modelNotFound, noAnswerFailure, streamFailed: interruptionReason !== null || nativeStreamFailed, latencyMs,
+          responseFault, modelNotFound: false, noAnswerFailure, streamFailed: interruptionReason !== null, latencyMs,
           tokens: telemetry.usage.totalTokens, acceptedJob, cancelled: cancelledJob,
         })
 
-        if (started) {
-          // Already sent, so there is nothing to compare against: an empty
-          // answer counts against an automatically chosen seller by itself.
-          if (streamResult.outcome === 'empty' && !pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
-          else if (interruptionReason) {
-            // Auto-routing attributes it with the other attempts; a pinned
-            // request has no other attempts, so count it here.
-            if (pinned && this._attribution.isBuyerHealthy(this._now())) {
-              this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(interruptionReason))
-            }
-          } else if (streamedOk && !requestSignal.aborted && !acceptedJob && !cancelledJob) {
-            // An answer that could not be timed still gives its speed, from the first frame to the end.
-            this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, {
-              firstTokenMs: sellerClock.elapsedAt(started.at),
-              streamMs: finishedAt - started.at,
-              outputTokens: telemetry.usage.outputTokens,
-              streamed: true,
-            })
+        // Already sent, so there is nothing to compare against: an empty
+        // answer counts against an automatically chosen seller by itself.
+        if (streamResult.outcome === 'empty' && !pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
+        else if (interruptionReason) {
+          // Auto-routing attributes it with the other attempts; a pinned
+          // request has no other attempts, so count it here.
+          if (pinned && this._attribution.isBuyerHealthy(this._now())) {
+            this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(interruptionReason))
           }
-          noteEarlyAttemptResult(streamResult, res.statusCode)
-          // Headers already sent to client, can't retry
-          if (!res.writableEnded) {
-            res.end()
-          }
-          // Auto-routing logs it with the other attempts' failures.
-          if (pinned && interruptionReason === 'missing-end-signal') {
-            log(`Peer ${selectedPeer.peerId.slice(0, 12)}... ended its stream without finishing the answer; counted as a failed answer.`)
-          }
-          return streamResult
+        } else if (streamedOk && !requestSignal.aborted && !acceptedJob && !cancelledJob) {
+          // An answer that could not be timed still gives its speed, from the first frame to the end.
+          this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, {
+            firstTokenMs: sellerClock.elapsedAt(started.at),
+            streamMs: finishedAt - started.at,
+            outputTokens: telemetry.usage.outputTokens,
+            streamed: true,
+          })
         }
-
-        // Non-streamed response — check if retryable
-        return finishBufferedResponse(prepared, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false,
-        })
+        noteEarlyAttemptResult(streamResult, res.statusCode)
+        // Headers already sent to client, can't retry
+        if (!res.writableEnded) {
+          res.end()
+        }
+        // Auto-routing logs it with the other attempts' failures.
+        if (pinned && interruptionReason === 'missing-end-signal') {
+          log(`Peer ${selectedPeer.peerId.slice(0, 12)}... ended its stream without finishing the answer; counted as a failed answer.`)
+        }
+        return streamResult
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
         const upstreamResponse = await this._node.sendRequest(selectedPeer, requestForPeer, {
@@ -6807,49 +6830,8 @@ export class BuyerProxy {
         )) {
           await this._persistResourceRoutes().catch(error => console.error('[proxy] Accepted video route was not persisted:', error))
         }
-        const prepared = prepareClientResponse(upstreamResponse, true)
-        const { response, wasFreeTierRefusal, adaptedNoAnswer, acceptedJob, modelNotFound } = prepared
-        const answeredAt = Date.now()
-        const latencyMs = answeredAt - startTime
         this._markModelActivity()
-        traceFor(res)?.noteAnswered(Date.now(), response.statusCode, wasFreeTierRefusal, {
-          body: response.body,
-          buyerFault: responseFaultAttribution(response) === 'buyer',
-        })
-
-        log(`Response: ${response.statusCode} (${latencyMs}ms, ${response.body.length} bytes)`)
-        if (response.statusCode >= 400) {
-          const prefix = adaptResponse ? 'Upstream adapted error detail' : 'Upstream error detail'
-          log(`${prefix}: ${summarizeErrorResponse(response)}`)
-        }
-
-        const telemetry = computeResponseTelemetry(requestForPeer, upstreamResponse, selectedPeer)
-        const answerTrace = response.statusCode < 400 ? traceFor(res) : undefined
-        if (answerTrace) {
-          answerTrace.noteUsage(telemetry.usage)
-          answerTrace.noteAnswerDetails({
-            finishReason: prepared.nativeAnswer?.finishReason ?? finishReasonFromBody(response.headers['content-type'], response.body),
-            estimatedCostUsd: telemetry.estimatedCostUsd,
-          })
-        }
-        const responseFault = responseFaultAttribution(response)
-        if (modelNotFound) {
-          this._onModelNotFound(selectedPeer.peerId, requestedService)
-        }
-        recordAttemptOutcome(response, {
-          responseFault,
-          modelNotFound,
-          noAnswerFailure: !pinned && adaptedNoAnswer === true,
-          streamFailed: prepared.nativeAnswer?.hasError === true,
-          latencyMs,
-          tokens: telemetry.usage.totalTokens,
-          acceptedJob,
-          cancelled: prepared.nativeAnswer?.cancelled === true,
-        })
-
-        return finishBufferedResponse(prepared, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute),
-        })
+        return completeBufferedAttempt(upstreamResponse, Boolean(videoRoute))
       }
     } catch (err) {
       const latencyMs = Date.now() - startTime

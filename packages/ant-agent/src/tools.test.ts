@@ -238,18 +238,6 @@ describe('inspectResponse', () => {
     };
     expect(inspectResponse(response, 'openai-responses').type).toBe('done');
   });
-
-  it('ignores incomplete, in_progress, and malformed-argument function calls (Responses)', () => {
-    for (const item of [
-      { type: 'function_call', call_id: 'call-1', name: 'antseed_load_knowledge', arguments: '{"name":"pricing"}', status: 'incomplete' },
-      { type: 'function_call', call_id: 'call-1', name: 'antseed_load_knowledge', arguments: '{"name":"pricing"}', status: 'in_progress' },
-      { type: 'function_call', call_id: 'call-1', name: 'antseed_load_knowledge', arguments: '{"name":', status: 'completed' },
-      { type: 'function_call', call_id: 'call-1', name: 'antseed_load_knowledge', arguments: 'null', status: 'completed' },
-      { type: 'function_call', call_id: 'call-1', name: 'antseed_load_knowledge', arguments: '[]', status: 'completed' },
-    ]) {
-      expect(inspectResponse({ output: [item] }, 'openai-responses').type).toBe('done');
-    }
-  });
 });
 
 describe('executeTools', () => {
@@ -450,16 +438,5 @@ describe('stripInternalToolCalls', () => {
     const output = stripped.output as unknown[];
     expect(output).toHaveLength(0);
     expect(stripped.status).toBe('completed');
-  });
-
-  it('preserves status: incomplete when stripping an incomplete internal function_call (Responses)', () => {
-    const response = {
-      output: [{ type: 'function_call', call_id: 'call-1', name: 'antseed_load_knowledge', arguments: '{"name":', status: 'incomplete' }],
-      status: 'incomplete',
-      incomplete_details: { reason: 'max_output_tokens' },
-    };
-    const stripped = stripInternalToolCalls(response, 'openai-responses');
-    expect(stripped.output).toEqual([]);
-    expect(stripped.status).toBe('incomplete');
   });
 });

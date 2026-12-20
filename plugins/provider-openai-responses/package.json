@@ -15,7 +15,6 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@antseed/api-adapter": "workspace:*",
     "@antseed/provider-core": "workspace:*"
   },
   "peerDependencies": {

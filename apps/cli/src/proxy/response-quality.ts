@@ -198,7 +198,7 @@ function endsStream(event: Json): boolean {
   const type = event['type']
   if (type === 'message_stop') return true
   if (type === 'message_delta') return typeof asObject(event['delta'])?.['stop_reason'] === 'string'
-  return type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed' || type === 'response.cancelled'
+  return isResponsesTerminalEvent(type)
 }
 
 /**
@@ -902,11 +902,15 @@ type AnswerReading = Pick<SseStreamSummary, 'isEmpty' | 'hasAnswer' | 'finishRea
 function readJsonBody(body: Uint8Array): AnswerReading {
   const parsed = body.length > MAX_INSPECTED_ANSWER_BYTES ? null : parseJsonObject(body)
   if (!parsed) return { isEmpty: false, hasAnswer: false, finishReason: 'unknown' }
+  // An explicit failure in a 2xx JSON envelope is a failed reply, never an empty completion to replay.
+  if (isParsedEventError(parsed) || (parsed.object === 'response' && parsed.status === 'failed')) {
+    return { isEmpty: false, hasAnswer: false, finishReason: 'unknown', hasError: true }
+  }
   // A native background job with an ID has been accepted. Its empty output is not an empty completion.
-  if (!parsed.error && parsed.object === 'response' && isPendingResponsesBody(parsed)) {
+  if (parsed.object === 'response' && isPendingResponsesBody(parsed)) {
     return { isEmpty: false, hasAnswer: false, finishReason: 'unknown', acceptedJob: true }
   }
-  if (!parsed.error && parsed.object === 'response' && parsed.status === 'cancelled') {
+  if (parsed.object === 'response' && parsed.status === 'cancelled') {
     return { isEmpty: false, hasAnswer: false, finishReason: 'unknown', cancelled: true }
   }
   const content = new AnswerContent()
@@ -950,6 +954,7 @@ export function summarizeStreamedReply(
     isEmpty: summary.isEmpty || whole.isEmpty,
     hasAnswer: summary.hasAnswer || whole.hasAnswer,
     finishReason: summary.finishReason === 'unknown' ? whole.finishReason : summary.finishReason,
+    hasError: summary.hasError || whole.hasError === true,
     ...(whole.acceptedJob ? { acceptedJob: true } : {}),
     ...(whole.cancelled ? { cancelled: true } : {}),
   }

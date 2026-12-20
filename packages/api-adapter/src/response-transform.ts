@@ -53,6 +53,8 @@ export interface ServiceApiResponseTransformResult {
   noAnswer?: boolean;
   /** A synchronous translation cannot deliver a pending Responses job. Retrying would start another job. */
   acceptedJob?: true;
+  /** The upstream Responses job was cancelled: neither a seller failure nor a completed answer. */
+  cancelled?: true;
 }
 
 type ResponseNormalizer = (
@@ -146,6 +148,7 @@ interface BufferedFailure {
   status?: number;
   error?: Record<string, unknown>;
   acceptedJob?: true;
+  cancelled?: true;
 }
 
 const REQUEST_ERRORS = new Set([
@@ -168,7 +171,7 @@ const MESSAGES_ERROR_STATUS = new Map<unknown, number>([
 ]);
 
 /** The HTTP status of an OpenAI error object: a request error is the buyer's 400, a rate limit 429, any other 502. */
-export function openAIErrorStatus(error: Record<string, unknown>): number {
+function openAIErrorStatus(error: Record<string, unknown>): number {
   const type = typeof error.type === 'string' ? error.type : '';
   const code = typeof error.code === 'string' && error.code.trim() ? error.code : type;
   if (code === 'rate_limit_exceeded') return 429;
@@ -220,7 +223,7 @@ function bufferedFailure(body: Record<string, unknown>, from: ServiceApiProtocol
     const status = from === 'anthropic-messages' ? MESSAGES_ERROR_STATUS.get(error.type) : openAIErrorStatus(error);
     const message = cancelled && !error.message && !body.message && typeof body.error !== 'string'
       ? 'The response was cancelled' : extractErrorMessage(body);
-    return { message, status, error };
+    return { message, status, error, ...(cancelled ? { cancelled: true } : {}) };
   }
   const invalid = { message: 'The upstream returned a body that does not contain an answer' };
   if (responses) {
@@ -245,11 +248,12 @@ function bufferedFailure(body: Record<string, unknown>, from: ServiceApiProtocol
 function failedAnswer(
   response: SerializedHttpResponse,
   options: ServiceApiResponseTransformOptions,
-  { status = 502, message, error, acceptedJob }: BufferedFailure,
+  { status = 502, message, error, acceptedJob, cancelled }: BufferedFailure,
 ): ServiceApiResponseTransformResult {
   return {
     response: transformErrorResponse({ ...response, statusCode: status }, { error: { ...error, message } }, options),
     ...(acceptedJob ? { acceptedJob } : {}),
+    ...(cancelled ? { cancelled } : {}),
   };
 }
 

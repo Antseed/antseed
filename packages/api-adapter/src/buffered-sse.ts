@@ -100,10 +100,12 @@ function failureOf(responses: boolean, event: ParsedSseEvent, type: string | nul
     const nested = objectValue(frame?.response);
     // A relay may write the failure as plain text, or its details beside the event's type.
     const { code, message, param }: Body = frame ?? { message: data };
+    const error = withOuterMessage(nested.error ?? frame?.error, nested.message, message);
+    const hasOuterError = code !== undefined || message !== undefined || param !== undefined;
     return {
       ...nested,
       status: type === 'response.failed' ? 'failed' : 'cancelled',
-      error: withOuterMessage(nested.error ?? frame?.error, nested.message, message) ?? { code, message, param },
+      error: error ?? (hasOuterError || type === 'response.failed' ? { code, message, param } : null),
     };
   }
   if (isSseFailure(event, frame)) {
@@ -666,7 +668,8 @@ function responsesReader(recovered = false, priorConflict = false): Reader {
     }
     if (type === 'response.output_item.added' || type === 'response.output_item.done') {
       const raw = objectValue(frame.item);
-      addItem(index, raw, snapshotText);
+      // A finished item snapshot replaces streamed text when non-empty; an opening snapshot never truncates deltas.
+      addItem(index, raw, type === 'response.output_item.done' ? terminalText : snapshotText);
       if (type === 'response.output_item.done') {
         closeItem(index, raw);
         trimCoveredSlots(index, raw);

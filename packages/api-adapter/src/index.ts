@@ -16,12 +16,9 @@ export {
   errorEventStreamAsJson,
   transformResponse,
   transformResponseWithOutcome,
-  openAIErrorStatus,
   type ServiceApiResponseTransformOptions,
   type ServiceApiResponseTransformResult,
 } from './response-transform.js';
-
-export { bufferedSseAnswer } from './buffered-sse.js';
 
 export {
   createStreamingAdapter,
@@ -41,7 +38,6 @@ export {
 } from './detect.js';
 
 export {
-  extractErrorMessage,
   extractImageRequestFacts,
   extractProviderResponseFacts,
   extractUsage,

@@ -34,6 +34,7 @@ describe('translated buffered replies', () => {
       expect(result.status).toBe(502);
       expect(result.response.headers['content-type']).toBe('application/json');
       expect(result.noAnswer).toBeUndefined();
+      expect(result.cancelled).toBeUndefined();
       expect(result.text).not.toContain('lookup');
       const error = result.json().error;
       expect(error.message).toBe('backend failed');
@@ -42,7 +43,12 @@ describe('translated buffered replies', () => {
     }
     const cancelled = translate(responses, to, { status: 'cancelled', error: null, output: [] });
     expect(cancelled.status).toBe(502);
+    expect(cancelled.cancelled).toBe(true);
     expect(cancelled.json().error.message).toMatch(/cancelled/);
+    const cancelledSse = translate(responses, to, event('response.cancelled', { response: { id: 'resp_1', status: 'cancelled', error: null, output: [] } }));
+    expect(cancelledSse.status).toBe(502);
+    expect(cancelledSse.cancelled).toBe(true);
+    expect(cancelledSse.json().error.message).toMatch(/cancelled/);
   });
 
   it('maps explicit 2xx errors, preserving the reason and client error details', () => {
@@ -131,7 +137,8 @@ describe('translated buffered replies', () => {
       + event('response.output_item.done', { output_index: 0, item: { type: 'message', content: [
         { type: 'output_text', text: 'first line' }, { type: 'refusal', refusal: '' },
       ] } })
-      + event('response.output_item.done', { output_index: 2, item: { type: 'message', content: [{ type: 'output_text', text: 'last' }] } })
+      + event('response.output_item.added', { output_index: 2, item: { type: 'message', content: [{ type: 'output_text', text: 'last' }] } })
+      + event('response.output_item.done', { output_index: 2, item: { type: 'message', content: [{ type: 'output_text', text: '' }] } })
       + event('response.completed', { response: { output: [] } });
     expect(translate(responses, messages, stream).json().content).toEqual([
       { type: 'text', text: 'first line\nsecond' },
@@ -1173,11 +1180,15 @@ describe('translated buffered replies', () => {
           delta + ended(type, [message(text)]),
           delta + event('response.output_item.done', { output_index: 0, item: message(text) }) + ended(type, []),
         ]) {
-          // An item snapshot that repeats only the start of the text keeps the rest.
-          const expected = text === 'Meet' && body.includes('output_item.done') ? 'Meet on Monday' : text;
-          expect(translate(responses, chat, body).json().choices[0].message.content, `${type} ${text}`).toBe(expected);
-          expect(bufferedSseAnswer(responses, body)?.output).toEqual([message(expected)]);
+          expect(translate(responses, chat, body).json().choices[0].message.content, `${type} ${text}`).toBe(text);
+          expect(bufferedSseAnswer(responses, body)?.output).toEqual([message(text)]);
         }
+      }
+      // Empty-shell output_item.done keeps streamed deltas.
+      for (const shell of [{ type: 'message', content: [] }, message('')]) {
+        const body = delta + event('response.output_item.done', { output_index: 0, item: shell }) + ended(type, []);
+        expect(translate(responses, chat, body).json().choices[0].message.content).toBe('Meet on Monday');
+        expect(bufferedSseAnswer(responses, body)?.output).toEqual([message('Meet on Monday')]);
       }
     }
     const refusal = event('response.refusal.delta', { output_index: 0, delta: 'No.' })
@@ -1751,5 +1762,40 @@ describe('reconciling a buffered Responses stream with its terminal response', (
     // Stream sees B at 0 and A at 1, terminal supplies [A, B] -> output is [A, B].
     const streamedBA = streamedB + event('response.output_item.done', { output_index: 1, item: itemA });
     expect(output(streamedBA + completed({ output: [{ ...itemA, content: [] }, { ...itemB, arguments: '' }] }))).toEqual([itemA, itemB]);
+  });
+
+  it('requires content_block_stop before completing a no-argument Messages tool call as {} on live Responses streams', () => {
+    const runLive = (frames: string[]) => {
+      const adapter = createStreamingAdapter({ from: messages, to: responses, fallbackModel: 'claude-test' });
+      if (!adapter) throw new Error('expected streaming adapter');
+      adapter.adaptStart({ requestId: 'r', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
+      const out = frames.flatMap((frame, index) =>
+        adapter.adaptChunk({ requestId: 'r', data: new TextEncoder().encode(frame), done: index === frames.length - 1 }),
+      );
+      return streamed(out.map((chunk) => new TextDecoder().decode(chunk.data)).join(''));
+    };
+    const start = event('message_start', { message: { id: 'msg_1', model: 'claude-test', usage: { input_tokens: 1, output_tokens: 1 } } });
+    const openTool = event('content_block_start', { index: 0, content_block: { type: 'tool_use', id: 'toolu_1', name: 'get_time', input: {} } });
+    const stopTool = event('content_block_stop', { index: 0 });
+    const done = (stop_reason: string) => [
+      event('message_delta', { delta: { stop_reason }, usage: { output_tokens: 2 } }),
+      event('message_stop', {}),
+    ];
+
+    // Closed no-arg block completes with "{}".
+    const closedEvents = runLive([start, openTool, stopTool, ...done('tool_use')]);
+    const closedDoneArgs = closedEvents.find((e) => e.type === 'response.function_call_arguments.done');
+    const closedCompleted = closedEvents.find((e) => e.type === 'response.completed');
+    expect(closedDoneArgs?.arguments).toBe('{}');
+    expect(closedCompleted?.response.output[0]).toMatchObject({ type: 'function_call', status: 'completed', arguments: '{}' });
+
+    // Unclosed no-arg block stays incomplete with "" even under a normal stop reason.
+    for (const stopReason of ['tool_use', 'end_turn']) {
+      const unclosedEvents = runLive([start, openTool, ...done(stopReason)]);
+      const unclosedDoneArgs = unclosedEvents.find((e) => e.type === 'response.function_call_arguments.done');
+      const unclosedCompleted = unclosedEvents.find((e) => e.type === 'response.completed');
+      expect(unclosedDoneArgs?.arguments, stopReason).toBe('');
+      expect(unclosedCompleted?.response.output[0], stopReason).toMatchObject({ type: 'function_call', status: 'incomplete', arguments: '' });
+    }
   });
 });
