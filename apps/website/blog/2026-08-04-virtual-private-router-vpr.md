@@ -37,7 +37,7 @@ Two things a VPN can't touch:
 
 Antseed Desktop works on both. It's the app for one person, on Mac, Windows and Linux (earlier versions were called the AI VPN). There is no Antseed account. The app runs a local gateway on your computer, and the gateway sends each request to an independent provider on the Antseed network. Providers see a pseudonymous address, never your name or email. Traffic between nodes is encrypted.
 
-Be clear about the limit: a standard provider can read the prompts it serves. If that matters for a request, switch Desktop to **Private**. Your chat and every app connected to Desktop then go only to providers that run on secure hardware (TEE) and prove it before you pay. You can [check what that proof covers](/docs/verify-tee) yourself.
+Be clear about the limit: a standard provider can read the prompts it serves. If that matters for a request, switch Desktop to **Private**. Your chat and every app connected to Desktop then go only to providers that advertise secure hardware (TEE) and pass the seller-node attestation before you pay. That check covers the seller's node. It does not guarantee that the model behind it runs inside a TEE, and [Verify a seller's TEE](/docs/verify-tee) lays out exactly what it covers.
 
 ## VPN vs Antseed Desktop, side by side
 
@@ -47,7 +47,7 @@ Be clear about the limit: a standard provider can read the prompts it serves. If
 | Hides your prompt from your ISP | Yes | Yes |
 | Ties your prompts to an account with your name | Yes, the AI provider's account | No Antseed account; providers see a pseudonymous address |
 | Lets you choose who serves the request | No, it's whoever you subscribe to | Yes, any provider, or only providers on secure hardware |
-| Hides your prompt from the provider that serves it | No | Only with a provider on secure hardware (Private) |
+| Hides your prompt from the provider that serves it | No | Only from TEE sellers (Private); the check covers the seller's node, not the model behind it |
 | Changes your apparent region | Yes | Not its job |
 
 The table shows two different jobs. A VPN answers "who can watch my connection." Desktop answers "who gets my prompt, and what do they know about me."
@@ -60,7 +60,7 @@ The two stack. You can run a VPN underneath Antseed: the VPN hides the connectio
 
 ## Hiding who you are and hiding what you asked are different
 
-Hiding who you are and hiding what you asked are two separate properties, and a tool can deliver one without the other. We pulled the two apart in [a separate post](/blog/anonymous-vs-private-ai), worth reading before you decide which one your situation needs.
+Hiding who you are and hiding what you asked are two separate properties, and a tool can deliver one without the other. We pulled the two apart in [anonymous AI vs private AI](/blog/anonymous-vs-private-ai), worth reading before you decide which one your situation needs.
 
 ## Do you need a VPN, Antseed, or both?
 
