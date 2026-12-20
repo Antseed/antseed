@@ -106,7 +106,7 @@ export async function readSellerPromote(options: {
   env?: NodeJS.ProcessEnv
 }): Promise<SellerPromote> {
   // Read once, so the claims and whether they can be saved come from one view of the seller.
-  const tee = await isTargetTeeSeller(options.dataDir, options.env, options.configPath)
+  const tee = await isTargetTeeSeller(options.dataDir, options.env)
   const raw = await readRaw(options.configPath, options.dataDir, options.env, tee)
   const claims = verificationsOf(raw)
   const access = await sellerConfigAccess(options.configPath, options.dataDir, options.env, tee)

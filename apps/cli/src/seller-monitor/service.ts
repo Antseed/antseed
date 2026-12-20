@@ -125,7 +125,7 @@ export class SellerMonitor {
   async settings(): Promise<SellerSettingsView> {
     const { dataDir, configPath } = this.seller()
     // Read once, so settings and alerts come from one view of the seller.
-    const tee = await isTargetTeeSeller(dataDir, this._env, configPath)
+    const tee = await isTargetTeeSeller(dataDir, this._env)
     return { settings: await readSellerSettings(configPath, dataDir, this._env, tee), alerts: await readSellerAlertSettings(configPath, dataDir, this._env, tee), restart: this.restartView() }
   }
 
@@ -157,15 +157,14 @@ export class SellerMonitor {
 
   /** Returns what changed, secrets as set/cleared only. */
   async updateAlerts(patch: unknown): Promise<SellerSettingsView & { changed: Record<string, string> }> {
-    const { dataDir, configPath } = this.seller()
-    const changed = await updateSellerAlerts(dataDir, patch, this._env, configPath)
+    const changed = await updateSellerAlerts(this.seller().dataDir, patch, this._env)
     return { ...await this.settings(), changed }
   }
 
-  async testAlert(channel?: 'telegram' | 'webhook'): Promise<{ sent: string[]; errors: string[] }> {
+  async testAlert(channel?: 'telegram' | 'webhook'): Promise<{ sent: string[]; errors: string[]; note?: string }> {
     const { dataDir, configPath } = this.seller()
     // A TEE seller ignores the channels saved in its data dir, so a test never goes to them.
-    const tee = await isTargetTeeSeller(dataDir, this._env, configPath)
+    const tee = await isTargetTeeSeller(dataDir, this._env)
     const alerts = new SellerAlerts({ dataDir, configPath, env: this._env, teeSeller: tee, sellerName: await sellerName(configPath), ...(this._options.fetch ? { fetch: this._options.fetch } : {}) })
     const channels = alerts.channels()
     const telegramWanted = channel === 'telegram' || (!channel && channels.length === 0)
@@ -182,14 +181,21 @@ export class SellerMonitor {
       }
       throw new ConsoleError(409, 'channel_not_configured', channel === 'webhook' ? 'Save a webhook URL first' : channel === 'telegram' ? 'Save the bot token and chat id first' : 'No alert channel is set up yet')
     }
-    return alerts.send({ at: Date.now(), kind: 'test', severity: 'info', title: 'Test alert: seller alerts are working' }, channel)
+    // A running TEE seller pins the alert settings it loaded at start; label the test as checking the current config file.
+    const title = tee
+      ? 'Test alert: current config file alert settings are working (a running TEE seller applies config changes on restart)'
+      : 'Test alert: seller alerts are working'
+    const result = await alerts.send({ at: Date.now(), kind: 'test', severity: 'info', title }, channel)
+    return tee
+      ? { ...result, note: 'Tested the current config file. A running TEE seller keeps the alert settings it loaded at start; restart it to apply config file changes.' }
+      : result
   }
 
   /** Chats that messaged the bot; with no token given, the saved one (which never leaves this process). */
   async telegramChats(botToken?: string | null): Promise<TelegramChat[]> {
     const { dataDir, configPath } = this.seller()
     // A TEE seller ignores the token saved in its data dir.
-    const saved = readSavedAlertSettings(dataDir, this._env, await isTargetTeeSeller(dataDir, this._env, configPath))
+    const saved = readSavedAlertSettings(dataDir, await isTargetTeeSeller(dataDir, this._env))
     const tokenEnv = applyAlertOverrides(readAlertsConfig(configPath), saved.overrides).telegram?.botTokenEnv || DEFAULT_TELEGRAM_TOKEN_ENV
     const token = botToken?.trim() || this._env[tokenEnv]?.trim() || saved.secrets.telegramBotToken
     if (!token) throw new ConsoleError(400, 'invalid_request', 'Enter the bot token first')

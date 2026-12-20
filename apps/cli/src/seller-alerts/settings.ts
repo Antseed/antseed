@@ -51,18 +51,13 @@ function readAlertOverrides(dataDir: string): AlertOverrides {
 
 /**
  * Refuses a save for a TEE seller (409), which takes its alert settings from its config file and environment alone.
- * `updateSellerAlerts` passes what `isTargetTeeSeller` found (it also asks the running seller, in daemon.state.json),
- * so a save it allows is never refused here; a caller without that answer gets `isTeeSeller(env)`.
  */
 function refuseForTeeSeller(teeSeller: boolean): void {
   if (teeSeller) throw new ConsoleError(409, 'data_dir_read_only', TEE_SELLER_READ_ONLY);
 }
 
-/**
- * The alert settings saved in the data dir; none for a TEE seller. `teeSeller` says whether the seller they are for
- * is one, when the caller knows better than `env` (another process reading a running TEE seller's data dir).
- */
-export function readSavedAlertSettings(dataDir: string, env: NodeJS.ProcessEnv = process.env, teeSeller: boolean = isTeeSeller(env)): { overrides: AlertOverrides; secrets: AlertSecrets } {
+/** The alert settings saved in the data dir; none for a TEE seller. */
+export function readSavedAlertSettings(dataDir: string, teeSeller: boolean): { overrides: AlertOverrides; secrets: AlertSecrets } {
   return teeSeller ? { overrides: {}, secrets: {} } : { overrides: readAlertOverrides(dataDir), secrets: readAlertSecrets(dataDir) };
 }
 
@@ -71,7 +66,7 @@ export function readSavedAlertSettings(dataDir: string, env: NodeJS.ProcessEnv =
  * atomically with mode 0600 under the cross-process file lock, so a dashboard
  * and a CLI saving at once both keep their fields.
  */
-export async function writeAlertOverrides(dataDir: string, patch: AlertOverrides, env: NodeJS.ProcessEnv = process.env, teeSeller: boolean = isTeeSeller(env)): Promise<void> {
+export async function writeAlertOverrides(dataDir: string, patch: AlertOverrides, teeSeller: boolean = isTeeSeller()): Promise<void> {
   refuseForTeeSeller(teeSeller);
   mkdirSync(dataDir, { recursive: true });
   await withFileLock(alertOverridesPath(dataDir), async () => {
@@ -125,7 +120,7 @@ function readAlertSecrets(dataDir: string): AlertSecrets {
  * directory is 0700 and the file 0600, replaced atomically under the
  * cross-process file lock.
  */
-export async function writeAlertSecrets(dataDir: string, patch: { telegramBotToken?: string | null; webhookUrl?: string | null }, env: NodeJS.ProcessEnv = process.env, teeSeller: boolean = isTeeSeller(env)): Promise<void> {
+export async function writeAlertSecrets(dataDir: string, patch: { telegramBotToken?: string | null; webhookUrl?: string | null }, teeSeller: boolean = isTeeSeller()): Promise<void> {
   refuseForTeeSeller(teeSeller);
   const dir = join(dataDir, 'secrets');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -230,7 +225,7 @@ export class AlertSettingsSource {
     if (!this._resolved || stamp !== this._stamp) {
       this._stamp = stamp;
       try {
-        const saved = readSavedAlertSettings(dataDir, env, teeSeller);
+        const saved = readSavedAlertSettings(dataDir, teeSeller);
         const config = applyAlertOverrides(configPath ? readAlertsConfigStrict(configPath) : this._options.config, saved.overrides);
         this._resolved = resolveAlerts(config, saved.secrets, env);
       } catch (error) {

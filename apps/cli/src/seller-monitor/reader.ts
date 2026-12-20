@@ -47,11 +47,6 @@ export function isDaemonStateFresh(state: Record<string, unknown> | null | undef
   return updatedAt !== null && now - updatedAt < SELLER_STALE_MS
 }
 
-/** The field a running seller writes into daemon.state.json, which `runningSellerTeeMode` reads back. */
-export function sellerModeState(teeSeller: boolean): { teeSeller: boolean } {
-  return { teeSeller }
-}
-
 /**
  * Whether the seller running from this data dir is a TEE seller, as it recorded at start: another process (the CLI,
  * the dashboard, the gateway) may not share the environment that made it one. Null when no seller runs there, or
