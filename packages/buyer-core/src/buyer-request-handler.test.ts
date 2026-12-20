@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BuyerRequestHandler, isRequestFreeByPrice, isRouteFreeByPrice, selectBillingRoute, stripPeerControlledResponseHeaders } from './buyer-request-handler.js';
+import { BuyerRequestHandler, isRequestFreeByPrice, isRouteFreeByPrice, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
+import { VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, VIDEO_TOO_LARGE_CODE } from '@antseed/protocol/http';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
 import { hashRequest } from './response-auth.js';
@@ -798,6 +799,81 @@ describe('BuyerRequestHandler seller timing', () => {
     expect(vi.getTimerCount()).toBe(0);
     expect(removeListener).toHaveBeenCalledWith('abort', expect.any(Function));
     expect(connection.off).toHaveBeenCalledWith('stateChange', expect.any(Function));
+  });
+});
+
+describe('video download limits and permanent video_too_large retirement', () => {
+  const retrieveRequest = (): SerializedHttpRequest => ({
+    requestId: 'retrieve-1',
+    method: 'POST',
+    path: '/api/v1/video/retrieve',
+    headers: {
+      'content-type': 'application/json',
+      'x-antseed-service': 'video-model',
+      'x-antseed-provider': 'venice',
+      [VIDEO_DOWNLOAD_STREAM_HEADER]: VIDEO_DOWNLOAD_STREAM_VERSION,
+    },
+    body: Buffer.from(JSON.stringify({ model: 'video-model', queue_id: 'job-1' })),
+  });
+
+  it('calls recordVideoFailed on permanent seller-side 413 video_too_large, but not when only buyer limit was lower', async () => {
+    const permanent = response(413, {
+      error: { code: VIDEO_TOO_LARGE_CODE, message: 'exceeds seller limit', bytes: 600_000_000, max_bytes: 536_870_912, seller_max_bytes: 536_870_912 },
+      retryable: false,
+    });
+    expect(videoJobEndedWithoutVideo(permanent)).toBe(true);
+
+    const permanentRun = makeHandler([permanent]);
+    const res1 = await permanentRun.handler.sendRequest(makePeer(), retrieveRequest());
+    expect(res1.statusCode).toBe(413);
+    expect(permanentRun.negotiator.bpm.recordVideoFailed).toHaveBeenCalledWith(makePeer().peerId, 'venice-video', 'job-1');
+
+    const buyerLimited = response(413, {
+      error: { code: VIDEO_TOO_LARGE_CODE, message: 'exceeds buyer limit', bytes: 100_000_000, max_bytes: 67_108_864, seller_max_bytes: 536_870_912 },
+      retryable: false,
+    });
+    expect(videoJobEndedWithoutVideo(buyerLimited)).toBe(false);
+
+    const buyerLimitedRun = makeHandler([buyerLimited]);
+    const res2 = await buyerLimitedRun.handler.sendRequest(makePeer(), retrieveRequest());
+    expect(res2.statusCode).toBe(413);
+    expect(buyerLimitedRun.negotiator.bpm.recordVideoFailed).not.toHaveBeenCalled();
+  });
+
+  it('threads maxVideoDownloadBytes into createStreamingResponseHash on video downloads', async () => {
+    const cancelProxyRequest = vi.fn();
+    const sendProxyRequest = vi.fn((_request: SerializedHttpRequest, onResponse: ProxyAnswer) => {
+      onResponse({
+        requestId: 'retrieve-1',
+        statusCode: 200,
+        headers: {
+          'content-type': 'video/mp4',
+          'content-length': '2048',
+          'x-antseed-streaming': '1',
+          [VIDEO_DOWNLOAD_STREAM_HEADER]: VIDEO_DOWNLOAD_STREAM_VERSION,
+        },
+        body: new Uint8Array(0),
+      }, { streamingStart: true });
+    });
+    const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn(), channelBinding: null };
+    const handler = new BuyerRequestHandler({ maxVideoDownloadBytes: 1024 }, {
+      localPeerId: toPeerId('4'.repeat(40)),
+      negotiator: null,
+      verificationStorage: null,
+      verificationSampler: null,
+      getConnection: async () => connection as never,
+      getMux: () => ({ sendProxyRequest, cancelProxyRequest, activeRequestCount: () => 1 } as never),
+      getVerificationMux: () => ({ waitForResponseAuth: vi.fn(() => new Promise(() => {})) } as never),
+      registerPaymentMux: vi.fn(),
+    });
+
+    const onResponseStart = vi.fn();
+    await expect(handler.sendRequest(makePeer(), retrieveRequest(), {
+      onResponseStart,
+      onResponseChunk: () => {},
+    })).rejects.toThrow('Invalid video content length');
+    expect(onResponseStart).not.toHaveBeenCalled();
+    expect(cancelProxyRequest).toHaveBeenCalledWith('retrieve-1');
   });
 });
 
