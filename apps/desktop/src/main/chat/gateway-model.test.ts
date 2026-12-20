@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AuthStorage, createAgentSession, ModelRegistry, SessionManager, SettingsManager } from '@mariozechner/pi-coding-agent';
+import { ANTSEED_MODEL_CONTEXT_WINDOW } from '@antseed/node/types';
 
 import { chatCompaction, chatTokenLimits, GATEWAY_PROVIDER_ID, makeGatewayModel, setChatModel } from './gateway-model.js';
 import { registerGatewayProvider } from './gateway-provider.js';
@@ -117,9 +118,10 @@ test('a chat reply may be as long as the seller announces, up to 32,000 tokens a
   assert.deepEqual(chatTokenLimits(null, 'unlisted'), { maxTokens: 16_384 });
   // Auto with one seller announcing 12,000 and one announcing none: the lower of the two.
   assert.equal(maxTokens({ id: 'twelve-and-quiet', peers: [{ peerId: 'll', capabilities: { maxOutputTokens: 12_000 } }, { peerId: 'mm' }] }), 12_000);
-  assert.equal(makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'anthropic-messages', supportsImages: false }).maxTokens, 16_384);
-  // No window announced: the default window.
-  assert.equal(makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'anthropic-messages', supportsImages: false }).contextWindow, 200_000);
+  const fallbackModel = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'anthropic-messages', supportsImages: false });
+  assert.equal(fallbackModel.maxTokens, 16_384);
+  // No window announced: the shared default window.
+  assert.equal(fallbackModel.contextWindow, ANTSEED_MODEL_CONTEXT_WINDOW);
   // At most half the context window, so the prompt keeps the other half: a small model announcing its whole window.
   assert.equal(maxTokens({ id: 'small-window', context_length: 32_768, max_output_tokens: 32_000, peers: [{ peerId: 'jj', capabilities: { maxOutputTokens: 32_000 } }] }), 16_384);
   assert.equal(maxTokens({ id: 'tiny-window', context_length: 8_192, peers: [{ peerId: 'kk' }] }), 4_096);
