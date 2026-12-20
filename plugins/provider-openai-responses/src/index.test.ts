@@ -1339,6 +1339,17 @@ describe('provider-openai-responses plugin', () => {
       expect(multipart.response.headers['content-type']).toBe('application/json');
       expect(outputOf(multipart.text)).toEqual([message('First. Second.')]);
       expect(JSON.parse(chatOf(multipart.response).text).choices[0].message.content).toBe('First. Second.');
+
+      // Terminal output order is preserved when a matched item streamed earlier at index 0.
+      const itemA = { id: 'msg_a', ...message('First') };
+      const itemB = { type: 'function_call', id: 'fc_b', call_id: 'call_b', name: 'lookup', arguments: '{"x":1}', status: 'completed' };
+      const reordered = await collapse(
+        created
+        + event('response.output_item.done', { output_index: 0, item: itemB })
+        + terminal('response.completed', [itemA, { ...itemB, arguments: '' }]),
+      );
+      expect(reordered.response.statusCode).toBe(200);
+      expect(outputOf(reordered.text)).toEqual([itemA, itemB]);
     });
 
     it('giving flat output_text to empty message shells, or beside a part of another kind', async () => {

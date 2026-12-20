@@ -70,6 +70,22 @@ export function stringifyToolArguments(args: unknown): string {
   return typeof args === 'string' ? args : JSON.stringify(args);
 }
 
+/** Tool arguments for a completed call: blank string means no arguments (`{}`). */
+export function stringifyCompletedToolArguments(args: unknown): string {
+  const serialized = stringifyToolArguments(args);
+  return serialized.trim() === '' ? '{}' : serialized;
+}
+
+/**
+ * Tool arguments as the object a Messages `tool_use` input needs: empty arguments are a call with
+ * no arguments, and any JSON value other than an object is none.
+ */
+export function toolArgumentsObject(args: Record<string, unknown> | string): Record<string, unknown> | null {
+  if (typeof args !== 'string') return args;
+  if (args.trim() === '') return {};
+  return parseJsonObject(args);
+}
+
 export function encodeJson(value: unknown): Uint8Array {
   return encoder.encode(JSON.stringify(value));
 }

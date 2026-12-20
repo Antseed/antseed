@@ -33,6 +33,7 @@ import {
   NO_ANSWER_ERROR,
   reportsInput,
   responsesEndTurn,
+  stringifyCompletedToolArguments,
   textFromResponsesContent,
   type ReportedUsage,
 } from './utils.js';
@@ -981,6 +982,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
       });
     }
     for (const toolCall of sortedToolCalls(toolCalls)) {
+      const status = openAIResponsesItemStatus(ending, toolCall.index === lastWritten, toolCall.arguments, closedToolCalls.has(toolCall.index));
       items.push({
         index: getToolOutputIndex(toolCall.index),
         item: {
@@ -988,8 +990,8 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           id: openAIResponsesFunctionCallId(toolCall.id),
           call_id: toolCall.id,
           name: toolCall.name,
-          arguments: toolCall.arguments,
-          status: openAIResponsesItemStatus(ending, toolCall.index === lastWritten, toolCall.arguments, closedToolCalls.has(toolCall.index)),
+          arguments: status === 'completed' ? stringifyCompletedToolArguments(toolCall.arguments) : toolCall.arguments,
+          status,
         },
       });
     }

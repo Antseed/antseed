@@ -20,10 +20,11 @@ import {
   openAIResponsesReasoningItem,
   openAIResponsesStopReason,
   openAIResponsesUsage,
-  parseJsonObject,
   responsesEndTurn,
   responsesReasoningTextFor,
+  stringifyCompletedToolArguments,
   stringifyToolArguments,
+  toolArgumentsObject,
   textFromResponsesContent,
   toStringContent,
   type ReportedUsage,
@@ -1129,7 +1130,7 @@ export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmRe
     .map((item) => ({
       id: chatFunctionCallId(item.id),
       type: 'function',
-      function: { name: item.name, arguments: stringifyToolArguments(item.arguments) },
+      function: { name: item.name, arguments: stringifyCompletedToolArguments(item.arguments) },
     }));
 
   return {
@@ -1180,13 +1181,14 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
   const itemEnding = isCutStopReason(response.stopReason) ? { status: 'incomplete' as const } : ending;
   for (const item of response.output) {
     if (item.type !== 'function_call') continue;
+    const status = item.status ?? openAIResponsesItemStatus(itemEnding, item === last, item.arguments);
     output.push({
       type: 'function_call',
       id: openAIResponsesFunctionCallId(item.id),
       call_id: item.id,
       name: item.name,
-      arguments: stringifyToolArguments(item.arguments),
-      status: item.status ?? openAIResponsesItemStatus(itemEnding, item === last, item.arguments),
+      arguments: status === 'completed' ? stringifyCompletedToolArguments(item.arguments) : stringifyToolArguments(item.arguments),
+      status,
     });
   }
 
@@ -1230,16 +1232,6 @@ export function renderCanonicalResponseToAnthropicMessagesBody(response: Canonic
     stop_sequence: null,
     usage: anthropicUsage(response.usage),
   };
-}
-
-/**
- * Tool arguments as the object a Messages `tool_use` input needs: empty arguments are a call with
- * no arguments, and any JSON value other than an object is none.
- */
-export function toolArgumentsObject(args: Record<string, unknown> | string): Record<string, unknown> | null {
-  if (typeof args !== 'string') return args;
-  if (args.trim() === '') return {};
-  return parseJsonObject(args);
 }
 
 function parseToolArguments(args: Record<string, unknown> | string): Record<string, unknown> {

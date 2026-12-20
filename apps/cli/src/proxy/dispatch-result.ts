@@ -19,7 +19,7 @@ import type { SellerStreamVerdict, StreamAnswerState } from './response-quality.
  *   headers, or carried an error event) or `missing-end-signal` (its stream
  *   ended without its protocol's end signal).
  * - `buyer-interrupted`: the buyer's own side broke the stream.
- * - `cancelled`: the client went away.
+ * - `cancelled`: the client went away, or the upstream cancelled a Responses job.
  */
 export type CompletedPeerDispatch =
   | { done: true; outcome: 'completed' }
@@ -66,16 +66,19 @@ export function completedStreamDispatch(
 /**
  * How a buffered dispatch that is being returned to the client finished, in
  * precedence order: an accepted background job, a native SSE stream error, a
- * recognized empty answer, an incomplete client reply, or a completed reply.
+ * cancelled job, a recognized empty answer, an incomplete client reply, or a
+ * completed reply.
  */
 export function completedBufferedDispatch(outcome: {
   acceptedJob: boolean
   streamError: boolean
+  cancelled: boolean
   recognizedEmptyAnswer: boolean
   incompleteClientEmpty: boolean
 }): CompletedPeerDispatch {
   if (outcome.acceptedJob) return { done: true, outcome: 'accepted-job' }
   if (outcome.streamError) return { done: true, outcome: 'seller-interrupted', reason: 'stream-error' }
+  if (outcome.cancelled) return { done: true, outcome: 'cancelled' }
   if (outcome.recognizedEmptyAnswer) return { done: true, outcome: 'empty' }
   if (outcome.incompleteClientEmpty) return { done: true, outcome: 'incomplete-client-answer', reason: 'empty' }
   return { done: true, outcome: 'completed' }

@@ -775,21 +775,51 @@ test('standalone SSE data lines in one block track Responses job transitions wit
     }
   }
 
-  for (const [label, tailLine, expectError, expectEmpty] of [
-    ['completed', dataLine({ type: 'response.completed', response: { id: 'resp_job', status: 'completed', output: [] } }), false, true],
-    ['incomplete', dataLine({ type: 'response.incomplete', response: { id: 'resp_job', status: 'incomplete', output: [] } }), false, true],
-    ['failed', dataLine({ type: 'response.failed', response: { id: 'resp_job', status: 'failed', error: { message: 'boom' } } }), true, true],
-    ['cancelled', dataLine({ type: 'response.cancelled', response: { id: 'resp_job', status: 'cancelled' } }), false, true],
-    ['foreground replacement', dataLine({ type: 'response.created', response: { id: 'resp_other', status: 'in_progress' } }), false, true],
-    ['nested response error', dataLine({ type: 'response.in_progress', response: { id: 'resp_job', status: 'in_progress', error: { message: 'boom' } } }), true, true],
+  for (const [label, tailLine, expectError, expectEmpty, expectCancelled] of [
+    ['completed', dataLine({ type: 'response.completed', response: { id: 'resp_job', status: 'completed', output: [] } }), false, true, undefined],
+    ['incomplete', dataLine({ type: 'response.incomplete', response: { id: 'resp_job', status: 'incomplete', output: [] } }), false, true, undefined],
+    ['failed', dataLine({ type: 'response.failed', response: { id: 'resp_job', status: 'failed', error: { message: 'boom' } } }), true, true, undefined],
+    ['cancelled', dataLine({ type: 'response.cancelled', response: { id: 'resp_job', status: 'cancelled' } }), false, false, true],
+    ['foreground replacement', dataLine({ type: 'response.created', response: { id: 'resp_other', status: 'in_progress' } }), false, true, undefined],
+    ['nested response error', dataLine({ type: 'response.in_progress', response: { id: 'resp_job', status: 'in_progress', error: { message: 'boom' } } }), true, true, undefined],
   ] as const) {
     for (const tail of ['\n', '']) {
       const summary = summarize(queued({ output: [] }) + tailLine + tail)
       assert.equal(summary.acceptedJob, undefined, label)
       assert.equal(summary.hasError, expectError, label)
       assert.equal(summary.isEmpty, expectEmpty, label)
+      assert.equal(summary.cancelled, expectCancelled, label)
     }
   }
+
+  // Complete response.cancelled is terminal on the live path too, and never judged empty or unfinished.
+  const liveCancelled = summarize(
+    namedFrame({ type: 'response.queued', response: { id: 'resp_job', status: 'queued' } })
+    + namedFrame({ type: 'response.cancelled', response: { id: 'resp_job', status: 'cancelled' } }),
+  )
+  assert.equal(liveCancelled.cancelled, true)
+  assert.equal(liveCancelled.acceptedJob, undefined)
+  assert.equal(liveCancelled.isEmpty, false)
+  assert.equal(liveCancelled.hasError, false)
+  assert.equal(liveCancelled.streamState, 'answered')
+  assert.equal(classifySellerStream(liveCancelled, false), 'other')
+
+  // Sparse response.created followed by a truncated response.cancelled (no blank line) stays unfinished on the live path.
+  const truncatedCancelled = summarize(
+    namedFrame({ type: 'response.created', response: { id: 'resp_job', status: 'in_progress' } })
+    + namedFrame({ type: 'response.cancelled', response: { id: 'resp_job', status: 'cancelled' } }).slice(0, -2),
+  )
+  assert.equal(truncatedCancelled.cancelled, true)
+  assert.equal(truncatedCancelled.streamState, 'unfinished')
+  assert.equal(classifySellerStream(truncatedCancelled, false), 'unfinished')
+
+  // A cancelled whole JSON Response is not an empty completion either.
+  const cancelledJson = JSON.stringify({ id: 'resp_job', object: 'response', status: 'cancelled', output: [] })
+  const cancelledReply = summarizeStreamedReply('application/json', summarize('', undefined, 'application/json'), {
+    byteLength: cancelledJson.length, read: () => Buffer.from(cancelledJson),
+  })
+  assert.equal(cancelledReply.cancelled, true)
+  assert.equal(cancelledReply.isEmpty, false)
 
   // Valid multiline JSON containing a nested job-shaped object does not trigger standalone job tracking.
   const nestedJob = `data: {\ndata: "nested":\n${queued()}data: }\n\n`

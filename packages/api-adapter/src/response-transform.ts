@@ -7,7 +7,6 @@ import {
   renderCanonicalResponseToAnthropicMessagesBody,
   renderCanonicalResponseToOpenAIChatBody,
   renderCanonicalResponseToOpenAIResponsesBody,
-  toolArgumentsObject,
   type CanonicalLlmResponse,
 } from './canonical.js';
 import { bufferedSseAnswer } from './buffered-sse.js';
@@ -27,7 +26,8 @@ import {
   openAIChatFinishReason,
   openAIChatUsage,
   parseJsonObject,
-  stringifyToolArguments,
+  stringifyCompletedToolArguments,
+  toolArgumentsObject,
   type ReportedUsage,
 } from './utils.js';
 
@@ -423,7 +423,7 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
         type: 'function',
         function: {
           name: item.name,
-          arguments: stringifyToolArguments(item.arguments),
+          arguments: stringifyCompletedToolArguments(item.arguments),
         },
       }],
     });

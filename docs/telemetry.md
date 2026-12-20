@@ -214,7 +214,8 @@ Every event, from every product, includes this envelope:
     `custom`, and `none` when the request names no tool.
   - `outcome`: `success` (the whole answer arrived), `failed`, or
     `cancelled` (the client hung up before the answer finished, for example
-    the user pressed stop, whether or not part of it had arrived).
+    the user pressed stop, whether or not part of it had arrived, or the
+    upstream cancelled a Responses job).
     `cancelled` is not a failure: count success rate as success ÷ (success +
     failed). A cancelled request sends no token counts, output speed or cost.
   - `failure_reason`: the same fixed taxonomy as the desktop's

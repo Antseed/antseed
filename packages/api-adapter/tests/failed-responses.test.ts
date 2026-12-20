@@ -339,9 +339,33 @@ describe('translated buffered replies', () => {
     expect(bufferedSseAnswer(responses, brokenAfterConflict)).toMatchObject({ status: 'failed', error: { message: expect.stringMatching(/contradict/) } });
     expect(translate(responses, chat, brokenAfterConflict).status).toBe(502);
 
-    // Lone-CR (WHATWG) SSE streams collapse cleanly too.
+    // A lone-CR (WHATWG) SSE stream collapses cleanly too.
     const loneCr = `event: response.completed\rdata: ${JSON.stringify({ response: { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'cr ok' }] }] } })}\r\r`;
     expect(translate(responses, chat, loneCr).json().choices[0].message.content).toBe('cr ok');
+
+    // Completed no-argument Chat SSE tool calls serialize arguments as "{}" in both Responses JSON and synthesized SSE.
+    const noArgChatSse = 'data: {"id":"chatcmpl-1","model":"gpt-5","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"ping","arguments":""}}]}}]}\n\n'
+      + 'data: {"id":"chatcmpl-1","model":"gpt-5","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n'
+      + 'data: [DONE]\n\n';
+    const jsonResp = translate(chat, responses, noArgChatSse, false);
+    expect(jsonResp.status).toBe(200);
+    expect(jsonResp.json().output[0]).toMatchObject({ type: 'function_call', call_id: 'call_1', name: 'ping', status: 'completed', arguments: '{}' });
+    expect(JSON.parse(jsonResp.json().output[0].arguments)).toEqual({});
+    const sseResp = translate(chat, responses, noArgChatSse, true);
+    expect(sseResp.status).toBe(200);
+    const collapsedSse = bufferedSseAnswer(responses, sseResp.text);
+    const sseCall = (collapsedSse?.output as Array<{ type: string; arguments: string; status: string }>)[0];
+    expect(sseCall).toMatchObject({ type: 'function_call', status: 'completed', arguments: '{}' });
+    expect(JSON.parse(sseCall.arguments)).toEqual({});
+    // Live streaming Chat -> Responses also normalizes completed no-argument calls to "{}" on done and completed events.
+    const liveAdapter = createStreamingAdapter({ from: chat, to: responses, fallbackModel: 'gpt-5' });
+    const liveSse = [
+      ...(liveAdapter?.adaptChunk({ requestId: 'req-live-noarg', data: new TextEncoder().encode(noArgChatSse), done: true }) ?? []),
+    ].map((c) => new TextDecoder().decode(c.data)).join('');
+    expect(liveSse).toContain('"type":"response.function_call_arguments.done"');
+    expect(liveSse).toContain('"arguments":"{}"');
+    const collapsedLive = bufferedSseAnswer(responses, liveSse);
+    expect((collapsedLive?.output as Array<{ arguments: string; status: string }>)[0]).toMatchObject({ status: 'completed', arguments: '{}' });
 
     // A replacement response ID clears the earlier conflict; a stray failure after a completed response is ignored.
     const replaced = event('response.created', { response: { id: 'resp_1', status: 'in_progress' } })
@@ -1715,5 +1739,16 @@ describe('reconciling a buffered Responses stream with its terminal response', (
     const refusal = event('response.refusal.delta', { output_index: 0, content_index: 0, delta: 'second' })
       + completed({ output: [{ type: 'message', content: [{ type: 'refusal', refusal: '' }] }] });
     expect(output(refusal)).toEqual([{ type: 'message', content: [{ type: 'refusal', refusal: 'second' }] }]);
+  });
+
+  it('preserves the terminal output order when matched items streamed in another order', () => {
+    const itemA = { type: 'message', id: 'msg_a', content: [{ type: 'output_text', text: 'First' }] };
+    const itemB = { type: 'function_call', id: 'fc_b', call_id: 'call_b', name: 'lookup', arguments: '{"x":1}', status: 'completed' };
+    // Stream sees B at index 0, terminal supplies [A, B] -> output is [A, B], not [B, A].
+    const streamedB = event('response.output_item.done', { output_index: 0, item: itemB });
+    expect(output(streamedB + completed({ output: [itemA, { ...itemB, arguments: '' }] }))).toEqual([itemA, itemB]);
+    // Stream sees B at 0 and A at 1, terminal supplies [A, B] -> output is [A, B].
+    const streamedBA = streamedB + event('response.output_item.done', { output_index: 1, item: itemA });
+    expect(output(streamedBA + completed({ output: [{ ...itemA, content: [] }, { ...itemB, arguments: '' }] }))).toEqual([itemA, itemB]);
   });
 });

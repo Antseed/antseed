@@ -2,7 +2,7 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 
-import { bufferedSseAnswer, extractErrorMessage, openAIErrorStatus, replaceSseDataLines } from '@antseed/api-adapter';
+import { bufferedSseAnswer, extractErrorMessage, openAIErrorStatus, parseJsonObject, parseSseBlock, replaceSseDataLines } from '@antseed/api-adapter';
 import type {
   AntseedProviderPlugin,
   Provider,
@@ -400,19 +400,14 @@ function withInstructions(body: Record<string, unknown>, instructions: string): 
 function restoreInstructionsInSseEvent(block: string, instructions: string): string {
   const eol = /\r\n|\r|\n/.exec(block)?.[0] ?? '\n';
   const lines = block.split(/\r\n|\r|\n/);
-  const dataLines = lines.filter((line) => line.startsWith('data:'));
-  if (dataLines.length === 0) return block;
-  const data = dataLines.map((line) => line.slice('data:'.length).replace(/^ /, '')).join('\n');
-  try {
-    const parsed = JSON.parse(data) as Record<string, unknown>;
-    const nested = parsed.response;
-    if (!nested || typeof nested !== 'object' || Array.isArray(nested)) return block;
-    const restored = withInstructions(nested as Record<string, unknown>, instructions);
-    if (restored === nested) return block;
-    return replaceSseDataLines(lines, JSON.stringify({ ...parsed, response: restored })).join(eol);
-  } catch {
-    return block;
-  }
+  const parsedEvent = parseSseBlock(lines.join('\n'));
+  if (!parsedEvent) return block;
+  const parsed = parseJsonObject(parsedEvent.data);
+  const nested = parsed?.response;
+  if (!parsed || !nested || typeof nested !== 'object' || Array.isArray(nested)) return block;
+  const restored = withInstructions(nested as Record<string, unknown>, instructions);
+  if (restored === nested) return block;
+  return replaceSseDataLines(lines, JSON.stringify({ ...parsed, response: restored })).join(eol);
 }
 
 // Restores moved `instructions` in the Response objects of an SSE stream, one

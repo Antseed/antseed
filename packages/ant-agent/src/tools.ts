@@ -124,20 +124,17 @@ export function inspectResponse(
   responseBody: Record<string, unknown>,
   format: RequestFormat,
 ): LoopAction {
-  const allCalls = extractToolCalls(responseBody, format);
-  const internalCalls = allCalls.filter(c => c.name.startsWith(TOOL_PREFIX));
-  const hasBuyerCalls = allCalls.length > internalCalls.length;
-
-  if (internalCalls.length === 0) return { type: 'done' };
-  if (hasBuyerCalls) return { type: 'done' };
+  const { internalCalls, hasBuyerCalls } = extractToolCalls(responseBody, format);
+  if (internalCalls.length === 0 || hasBuyerCalls) return { type: 'done' };
   return { type: 'continue', internalCalls };
 }
 
 function extractToolCalls(
   body: Record<string, unknown>,
   format: RequestFormat,
-): InternalToolCall[] {
-  const calls: InternalToolCall[] = [];
+): { internalCalls: InternalToolCall[]; hasBuyerCalls: boolean } {
+  const internalCalls: InternalToolCall[] = [];
+  let hasBuyerCalls = false;
 
   if (format === 'openai') {
     const choices = body.choices as { message: { tool_calls?: unknown[] } }[] | undefined;
@@ -147,9 +144,16 @@ function extractToolCalls(
     }[] | undefined;
     if (toolCalls) {
       for (const tc of toolCalls) {
+        if (!tc.function?.name) continue;
+        if (!tc.function.name.startsWith(TOOL_PREFIX)) {
+          hasBuyerCalls = true;
+          continue;
+        }
         try {
-          const args = JSON.parse(tc.function.arguments) as Record<string, unknown>;
-          calls.push({ id: tc.id, name: tc.function.name, arguments: args });
+          const args: unknown = JSON.parse(tc.function.arguments);
+          if (args && typeof args === 'object' && !Array.isArray(args)) {
+            internalCalls.push({ id: tc.id, name: tc.function.name, arguments: args as Record<string, unknown> });
+          }
         } catch {
           // Invalid JSON — skip
         }
@@ -161,16 +165,26 @@ function extractToolCalls(
       call_id?: string;
       name?: string;
       arguments?: string;
+      status?: string;
     }[] | undefined;
     if (output) {
       for (const item of output) {
-        if (item.type === 'function_call' && item.call_id && item.name) {
-          try {
-            const args = JSON.parse(item.arguments ?? '{}') as Record<string, unknown>;
-            calls.push({ id: item.call_id, name: item.name, arguments: args });
-          } catch {
-            calls.push({ id: item.call_id, name: item.name, arguments: {} });
+        if (item.type !== 'function_call' || !item.call_id || !item.name) continue;
+        // Any buyer call — even incomplete or malformed — ends the loop so the buyer still receives it.
+        if (!item.name.startsWith(TOOL_PREFIX)) {
+          hasBuyerCalls = true;
+          continue;
+        }
+        if (item.status === 'incomplete' || item.status === 'in_progress') continue;
+        const raw = item.arguments;
+        if (typeof raw !== 'string') continue;
+        try {
+          const args: unknown = raw.trim() === '' ? {} : JSON.parse(raw);
+          if (args && typeof args === 'object' && !Array.isArray(args)) {
+            internalCalls.push({ id: item.call_id, name: item.name, arguments: args as Record<string, unknown> });
           }
+        } catch {
+          // Invalid JSON — skip instead of executing with invented `{}`
         }
       }
     }
@@ -184,13 +198,17 @@ function extractToolCalls(
     if (content) {
       for (const block of content) {
         if (block.type === 'tool_use' && block.id && block.name) {
-          calls.push({ id: block.id, name: block.name, arguments: block.input ?? {} });
+          if (!block.name.startsWith(TOOL_PREFIX)) {
+            hasBuyerCalls = true;
+          } else {
+            internalCalls.push({ id: block.id, name: block.name, arguments: block.input ?? {} });
+          }
         }
       }
     }
   }
 
-  return calls;
+  return { internalCalls, hasBuyerCalls };
 }
 
 // ─── Tool execution ─────────────────────────────────────────────
@@ -233,11 +251,14 @@ export function appendToolLoop(
 ): Record<string, unknown> {
   if (format === 'openai-responses') {
     const input = Array.isArray(body.input) ? [...(body.input as unknown[])] : [];
-    // Append the function_call items from the response output
-    const output = assistantResponse.output as { type: string }[] | undefined;
+    const executedIds = new Set(results.map(r => r.id));
+    // Append only the function_call items that actually ran so every call has a matching output.
+    const output = assistantResponse.output as { type: string; call_id?: string }[] | undefined;
     if (output) {
       for (const item of output) {
-        if (item.type === 'function_call') input.push(item);
+        if (item.type === 'function_call' && item.call_id && executedIds.has(item.call_id)) {
+          input.push(item);
+        }
       }
     }
     // Append function_call_output items for each result
@@ -317,7 +338,7 @@ export function stripInternalToolCalls(
     return {
       ...responseBody,
       output: filtered,
-      ...(wasStripped && !hasRemainingFunctionCall ? { status: 'completed' } : {}),
+      ...(wasStripped && !hasRemainingFunctionCall && responseBody.status !== 'incomplete' ? { status: 'completed' } : {}),
     };
   }
 

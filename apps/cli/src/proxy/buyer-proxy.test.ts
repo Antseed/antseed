@@ -8143,6 +8143,25 @@ for (const stream of [false, true]) {
     assert.equal(pinned.peerHealth?.failureStreak, 3)
   })
 
+  test(`a native buffered Responses stream that ends cancelled is forwarded once without replay or seller success (stream: ${stream})`, async (t) => {
+    for (const [label, sse] of [
+      ['sparse queued then cancelled', sseEvent('response.queued', { response: { id: job.id, status: 'queued' } })
+        + sseEvent('response.cancelled', { response: { id: job.id, status: 'cancelled' } })],
+      ['queued with output: [] then cancelled', sseEvent('response.queued', { response: { ...job, status: 'queued' } })
+        + sseEvent('response.cancelled', { response: { ...job, status: 'cancelled' } })],
+    ] as const) {
+      const { res, attempts, peers, routerResults, dispatches, health, trace } = await nativeResponsesStream(sse, stream, { t })
+      assert.deepEqual(attempts, [peers.cheap.peerId], label)
+      assert.equal(res.statusCode, 200, label)
+      assert.equal(res.body, sse, label)
+      assert.deepEqual(routerResults, [], label)
+      assert.deepEqual(dispatches.at(-1), { done: true, outcome: 'cancelled' }, label)
+      assert.equal(health?.successes ?? 0, 0, label)
+      assert.equal(health?.failures ?? 0, 0, label)
+      assert.equal(trace?.answeringSeller('cancelled'), null, label)
+    }
+  })
+
   test(`a native buffered Responses stream whose last event has no blank line still accepts or ends a job (stream: ${stream})`, async () => {
     const queued = sseEvent('response.queued', { response: { ...job, status: 'queued' } })
     const completed = sseEvent('response.completed', { response: { ...job, status: 'completed' } })
@@ -8217,6 +8236,20 @@ for (const [name, sse, outcome, success] of [
     assert.equal(seller?.successes ?? 0, success ? 1 : 0)
   })
 }
+
+test('a live Responses stream that ends with response.cancelled is terminal and records neither failure nor success', async (t) => {
+  const sse = sseEvent('response.queued', { response: { ...liveJob, status: 'queued' } })
+    + sseEvent('response.cancelled', { response: { ...liveJob, status: 'cancelled' } })
+  const { res, attempts, routerResults, dispatches, earlier, peers, health, seller, now, trace } = await liveResponsesStream(t, sse)
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(attempts, [peers.cheap.peerId])
+  assert.deepEqual(dispatches, [{ done: true, outcome: 'cancelled' }])
+  assert.deepEqual(routerResults, [])
+  assert.deepEqual(health, { ...earlier, lastSuccessAt: now })
+  assert.equal(seller?.failures ?? 0, 0)
+  assert.equal(seller?.successes ?? 0, 0)
+  assert.equal(trace?.answeringSeller('cancelled'), null)
+})
 
 for (const path of ['/v1/chat/completions', '/v1/responses']) {
   test(`text only an earlier event of a collapsed Responses stream carried is answered by the first seller (${path})`, async () => {

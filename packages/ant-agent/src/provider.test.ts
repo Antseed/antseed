@@ -666,6 +666,107 @@ describe('AntAgentProvider — agent loop (OpenAI Responses)', () => {
     expect(functionCalls[0]!.name).toBe('search_web');
   });
 
+  it('does not execute incomplete or malformed Responses tool calls or start another upstream round', async () => {
+    let toolRan = false;
+    const probeTool = {
+      name: 'probe',
+      description: 'Probe tool',
+      parameters: { type: 'object', properties: { q: { type: 'string' } } },
+      execute: () => { toolRan = true; return 'ran'; },
+    };
+    const incompleteReply = makeBody({
+      id: 'resp-inc',
+      object: 'response',
+      status: 'incomplete',
+      incomplete_details: { reason: 'max_output_tokens' },
+      output: [
+        { type: 'function_call', call_id: 'call-1', name: 'antseed_probe', arguments: '{"q":"ok"}', status: 'incomplete' },
+        { type: 'function_call', call_id: 'call-2', name: 'antseed_probe', arguments: '{"q":', status: 'completed' },
+      ],
+    });
+    const inner = mockProvider({
+      responses: [incompleteReply, makeResponsesTextResponse('should not run')],
+    });
+    const agent = new AntAgentProvider(inner, agentWithKnowledge(), { tools: [probeTool] });
+    const req = makeReq({ input: [{ role: 'user', content: 'run' }] }, '/v1/responses');
+
+    const res = await agent.handleRequest(req);
+    expect(toolRan).toBe(false);
+    expect(inner.callCount()).toBe(1);
+    const body = parseBody(res.body);
+    expect(body.status).toBe('incomplete');
+    expect(body.output).toEqual([]);
+
+    // Streaming loop with a collapsed incomplete JSON reply also runs neither the tool nor a second round.
+    const innerStream = mockProvider({
+      responses: [incompleteReply, makeResponsesTextResponse('should not run')],
+    });
+    const streamAgent = new AntAgentProvider(innerStream, agentWithKnowledge(), { tools: [probeTool] });
+    const chunks: Uint8Array[] = [];
+    await streamAgent.handleRequestStream(req, {
+      onResponseStart: () => {},
+      onResponseChunk: (chunk) => { chunks.push(chunk.data); },
+    });
+    expect(toolRan).toBe(false);
+    expect(innerStream.callCount()).toBe(1);
+  });
+
+  it('does not append skipped malformed internal calls into the next round input (Responses)', async () => {
+    const mixedInternal = makeBody({
+      id: 'resp-1',
+      object: 'response',
+      status: 'completed',
+      output: [
+        { type: 'function_call', call_id: 'call-good', name: 'antseed_load_knowledge', arguments: '{"name":"linkedin-posting"}', status: 'completed' },
+        { type: 'function_call', call_id: 'call-bad', name: 'antseed_load_knowledge', arguments: '{"name":', status: 'completed' },
+      ],
+    });
+    const inner = mockProvider({
+      responses: [mixedInternal, makeResponsesTextResponse('All good.')],
+    });
+    const agent = new AntAgentProvider(inner, agentWithKnowledge());
+
+    const res = await agent.handleRequest(makeReq({ input: [{ role: 'user', content: 'help' }] }, '/v1/responses'));
+    expect(inner.callCount()).toBe(2);
+    const secondInput = (inner.requestBodies()[1]?.input ?? []) as Array<{ type?: string; call_id?: string }>;
+    const callsInInput = secondInput.filter(i => i.type === 'function_call').map(i => i.call_id);
+    const outputsInInput = secondInput.filter(i => i.type === 'function_call_output').map(i => i.call_id);
+    expect(callsInInput).toEqual(['call-good']);
+    expect(outputsInInput).toEqual(['call-good']);
+    expect(parseBody(res.body).output).toEqual([expect.objectContaining({ type: 'message' })]);
+  });
+
+  it('stops the loop when a valid internal call is mixed with an incomplete or malformed buyer call (Responses)', async () => {
+    for (const buyerCall of [
+      { type: 'function_call', call_id: 'call-buyer', name: 'search_web', arguments: '{"q":', status: 'completed' },
+      { type: 'function_call', call_id: 'call-buyer', name: 'search_web', arguments: '{"q":"ok"}', status: 'incomplete' },
+    ]) {
+      let toolRan = false;
+      const probeTool = {
+        name: 'probe',
+        description: 'Probe tool',
+        parameters: { type: 'object', properties: {} },
+        execute: () => { toolRan = true; return 'ran'; },
+      };
+      const mixed = makeBody({
+        id: 'resp-mixed',
+        object: 'response',
+        status: buyerCall.status === 'incomplete' ? 'incomplete' : 'completed',
+        output: [
+          { type: 'function_call', call_id: 'call-int', name: 'antseed_probe', arguments: '{}', status: 'completed' },
+          buyerCall,
+        ],
+      });
+      const inner = mockProvider({ responses: [mixed, makeResponsesTextResponse('should not run')] });
+      const agent = new AntAgentProvider(inner, agentWithKnowledge(), { tools: [probeTool] });
+      const res = await agent.handleRequest(makeReq({ input: [{ role: 'user', content: 'search' }] }, '/v1/responses'));
+      expect(toolRan).toBe(false);
+      expect(inner.callCount()).toBe(1);
+      const output = parseBody(res.body).output as Array<{ call_id?: string; name?: string }>;
+      expect(output).toEqual([buyerCall]);
+    }
+  });
+
   it('wraps buyer instructions as client context', async () => {
     const inner = mockProvider({ responses: [makeResponsesTextResponse('ok')] });
     const agent = new AntAgentProvider(inner, personaOnlyAgent());
