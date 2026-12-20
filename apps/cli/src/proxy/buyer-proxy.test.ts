@@ -1833,6 +1833,47 @@ test('a retrieve that arrives while a retirement is being saved waits, and keeps
   assert.equal(video.calls.retrieves, 2)
 })
 
+test('buyer proxy forwards maxVideoDownloadBytes and retires a job on permanent 413 video_too_large', async () => {
+  const peer = makePeer('a', ['venice'])
+  peer.providerServiceApiProtocols = { venice: { services: { 'video-model': ['venice-video'] } } }
+  const customCap = 200 * 1024 * 1024
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter(), undefined, undefined, undefined, { maxVideoDownloadBytes: customCap })
+  ;(proxy as any)._persistResourceRoutes = async () => {}
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) =>
+    ({ requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ queue_id: 'job' })) })
+  const seenMaxBytes: Array<string | undefined> = []
+  const answers = [
+    // Buyer limit lower than seller limit: job stays routable.
+    {
+      statusCode: 413,
+      body: { error: { code: 'video_too_large', message: 'Exceeds buyer limit', bytes: 250 * 1024 * 1024, max_bytes: customCap, seller_max_bytes: 512 * 1024 * 1024 }, retryable: false },
+    },
+    // Seller limit exceeded: job is permanently retired.
+    {
+      statusCode: 413,
+      body: { error: { code: 'video_too_large', message: 'Exceeds seller limit', bytes: 600 * 1024 * 1024, max_bytes: customCap, seller_max_bytes: 512 * 1024 * 1024 }, retryable: false },
+    },
+  ]
+  ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+    seenMaxBytes.push(request.headers['x-antseed-video-max-bytes'])
+    const answer = answers.shift()!
+    return { requestId: request.requestId, statusCode: answer.statusCode, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(answer.body)) }
+  }
+  assert.equal((await invokeProxy(proxy, makeProxyRequest({ path: '/api/v1/video/queue', body: { model: 'video-model', prompt: 'cat', duration: '5s' } }))).statusCode, 200)
+  const retrieve = () => invokeProxy(proxy, makeProxyRequest({ method: 'POST', path: '/api/v1/video/retrieve', body: { model: 'video-model', queue_id: 'job' } }))
+
+  const buyerCapRes = await retrieve()
+  assert.equal(buyerCapRes.statusCode, 413)
+  assert.equal(buyerCapRes.headers['x-antseed-video-job-retired'], undefined)
+
+  const sellerCapRes = await retrieve()
+  assert.equal(sellerCapRes.statusCode, 413)
+  assert.equal(sellerCapRes.headers['x-antseed-video-job-retired'], '1')
+
+  assert.equal((await retrieve()).statusCode, 404, 'permanently oversized job is retired and never sent again')
+  assert.deepEqual(seenMaxBytes, [String(customCap), String(customCap)])
+})
+
 test('a job its seller no longer has is retired; a status still processing is not', async () => {
   const peer = makePeer('a', ['venice'])
   peer.providerServiceApiProtocols = { venice: { services: { 'video-model': ['venice-video'] } } }
@@ -1989,7 +2030,7 @@ function makeBuyerProxyWithPeers(
   now?: () => number,
   routingPreferences?: ModelRoutingPreferences,
   modelRoutingClient?: ModelRoutingClientApi,
-  options: Pick<BuyerProxyConfig, 'referencePrices'> = {},
+  options: Pick<BuyerProxyConfig, 'referencePrices' | 'maxVideoDownloadBytes'> = {},
 ): BuyerProxy {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,

@@ -192,6 +192,12 @@ sudo systemctl restart antseed-buyer antseed-gateway
 
 You can also set **Base RPC URL** under **Settings → Buyer → Payments**. A value from the environment overrides the saved one.
 
+## Branding
+
+Under **Settings → General → Branding**, organization owners and admins can set a **Company name** and upload a **Logo** (PNG, JPEG, WebP or SVG, up to 256 KiB), with an optional second logo for dark mode. They replace the Antseed name and logo in the console's top bar, on the sign-in page and in the browser tab. Without a logo, the name shows as text. Anyone who can open the sign-in page sees them.
+
+To go back to the Antseed logo, remove the logo, clear the name and save.
+
 ## Upgrade
 
 **Settings → General → Updates** in the console shows the running version and npm's latest `@antseed/cli`. The gateway checks every 30 minutes and logs the first time it sees a newer version; **Check now** asks at once. Owners and admins also see a one-line notice above every page when a newer version is out, until they dismiss that version. Nothing installs until you choose to.
