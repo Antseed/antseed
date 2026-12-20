@@ -185,3 +185,11 @@ export function selectDialLookup(allowPrivate: boolean, lookupFn?: DialAddressLo
   if (!allowPrivate) return lookupFn ? createGuardedLookup(lookupFn) : guardedLookup;
   return lookupFn ? createPermissiveLookup(lookupFn) : undefined;
 }
+
+/** True only when discovery is isolated from official bootstrap nodes and explicitly allows private IPs. */
+export function isPrivateDiscoveryNetwork(config?: {
+  noOfficialBootstrap?: boolean;
+  allowPrivateIPs?: boolean;
+}): boolean {
+  return config?.noOfficialBootstrap === true && config?.allowPrivateIPs === true;
+}

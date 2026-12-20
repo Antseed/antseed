@@ -16,9 +16,11 @@ import {
   OFFICIAL_BOOTSTRAP_NODES,
   PeerLookup,
   toBootstrapConfig,
+  unwrapBracketedHost,
 } from '@antseed/node/discovery';
 import { toPeerId } from '@antseed/node';
 import type { PeerMetadata } from '@antseed/node';
+import { isBlockedHost } from './address-guard.js';
 
 export interface SellerEndpoint {
   host: string;
@@ -29,6 +31,13 @@ export interface SellerEndpoint {
    * private-address guard before dialing them.
    */
   trusted: boolean;
+  /** Validated public DHT-observed endpoint to try if an advertised hostname fails DNS validation. */
+  fallback?: { host: string; port: number };
+}
+
+interface DiscoveredSeller {
+  metadata: PeerMetadata;
+  observedEndpoint?: { host: string; port: number };
 }
 
 export interface StaticSeller {
@@ -90,7 +99,7 @@ export function parseStaticSellers(raw: string): StaticSeller[] {
 }
 
 export class SellerCache {
-  private discovered = new Map<string, PeerMetadata>();
+  private discovered = new Map<string, DiscoveredSeller>();
   private updatedAt: string = new Date(0).toISOString();
   private warmupTimer: ReturnType<typeof setTimeout> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -120,22 +129,48 @@ export class SellerCache {
     const staticEntry = this.config.staticSellers.find((s) => s.peerId === id);
     if (staticEntry) return { host: staticEntry.host, port: staticEntry.port, trusted: true };
 
-    const meta = this.discovered.get(id);
-    if (!meta?.publicAddress) return null;
+    const entry = this.discovered.get(id);
+    if (!entry) return null;
+    const { metadata: meta, observedEndpoint } = entry;
     const ts = typeof meta.timestamp === 'number' ? meta.timestamp : 0;
     if (ts !== 0 && Date.now() - ts >= PEER_STALE_MS) return null;
 
-    const parsed = parseHostPort(meta.publicAddress);
-    if (!parsed) return null;
-    return { ...parsed, trusted: false };
+    const advertised = meta.publicAddress ? parseHostPort(meta.publicAddress) : null;
+    const observedHost = observedEndpoint ? unwrapBracketedHost(observedEndpoint.host.trim()) : '';
+    const validObserved = observedEndpoint
+      && observedHost.length > 0
+      && Number.isInteger(observedEndpoint.port)
+      && observedEndpoint.port > 0
+      && observedEndpoint.port <= 65535
+      && !isBlockedHost(observedHost)
+      ? { host: observedHost, port: observedEndpoint.port }
+      : null;
+
+    if (advertised && !isBlockedHost(advertised.host)) {
+      const sameAsAdvertised = validObserved !== null
+        && validObserved.host.toLowerCase() === advertised.host.toLowerCase()
+        && validObserved.port === advertised.port;
+      return {
+        ...advertised,
+        trusted: false,
+        ...(validObserved && !sameAsAdvertised ? { fallback: validObserved } : {}),
+      };
+    }
+    if (validObserved) {
+      return { ...validObserved, trusted: false };
+    }
+    if (!advertised) return null;
+    return { ...advertised, trusted: false };
   }
 
   snapshot(): { peers: PeerMetadata[]; static: StaticSeller[]; updatedAt: string } {
     const now = Date.now();
-    const peers = [...this.discovered.values()].filter((p) => {
-      const ts = typeof p.timestamp === 'number' ? p.timestamp : 0;
-      return ts === 0 || now - ts < PEER_STALE_MS;
-    });
+    const peers = [...this.discovered.values()]
+      .map((entry) => entry.metadata)
+      .filter((p) => {
+        const ts = typeof p.timestamp === 'number' ? p.timestamp : 0;
+        return ts === 0 || now - ts < PEER_STALE_MS;
+      });
     return { peers, static: this.config.staticSellers, updatedAt: this.updatedAt };
   }
 
@@ -167,9 +202,12 @@ export class SellerCache {
         maxResults: DEFAULT_LOOKUP_CONFIG.maxResults,
       });
       const results = await peerLookup.findAllExhaustive();
-      const next = new Map<string, PeerMetadata>();
+      const next = new Map<string, DiscoveredSeller>();
       for (const result of results) {
-        next.set(result.metadata.peerId.toLowerCase(), result.metadata);
+        next.set(result.metadata.peerId.toLowerCase(), {
+          metadata: result.metadata,
+          observedEndpoint: { host: result.host, port: result.port },
+        });
       }
       this.discovered = next;
       this.updatedAt = new Date().toISOString();

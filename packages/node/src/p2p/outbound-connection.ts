@@ -38,16 +38,20 @@ export function parsePeerAddress(address: string): PeerEndpoint {
   return { host: trimmed, port: 6882 };
 }
 
+function openFailure(conn: PeerConnection, peerId: PeerId): Error {
+  if (conn.failureReason instanceof BlockedAddressError) {
+    return conn.failureReason;
+  }
+  const reason = conn.failureReason?.message;
+  return new Error(`Connection to ${peerId} failed${reason ? `: ${reason}` : ""}`);
+}
+
 function waitForOpen(conn: PeerConnection, peerId: PeerId): Promise<void> {
   if (conn.state === ConnectionState.Open || conn.state === ConnectionState.Authenticated) {
     return Promise.resolve();
   }
   if (conn.state === ConnectionState.Failed || conn.state === ConnectionState.Closed) {
-    if (conn.failureReason instanceof BlockedAddressError) {
-      return Promise.reject(conn.failureReason);
-    }
-    const reason = conn.failureReason?.message;
-    return Promise.reject(new Error(`Connection to ${peerId} failed${reason ? `: ${reason}` : ""}`));
+    return Promise.reject(openFailure(conn, peerId));
   }
   return new Promise<void>((resolve, reject) => {
     const onState = (state: ConnectionState): void => {
@@ -57,12 +61,7 @@ function waitForOpen(conn: PeerConnection, peerId: PeerId): Promise<void> {
         resolve();
       } else if (state === ConnectionState.Failed || state === ConnectionState.Closed) {
         conn.off("stateChange", onState);
-        if (conn.failureReason instanceof BlockedAddressError) {
-          reject(conn.failureReason);
-          return;
-        }
-        const reason = conn.failureReason?.message;
-        reject(new Error(`Connection to ${peerId} failed${reason ? `: ${reason}` : ""}`));
+        reject(openFailure(conn, peerId));
       }
     };
     conn.on("stateChange", onState);
@@ -72,6 +71,8 @@ function waitForOpen(conn: PeerConnection, peerId: PeerId): Promise<void> {
 type RecordedEndpoints = {
   advertised: PeerEndpoint;
   dialed: PeerEndpoint;
+  lastSeen: number;
+  supersededFallbacks: Set<string>;
 };
 
 /**
@@ -84,11 +85,13 @@ const connectionReuseEndpoints = new WeakMap<PeerConnection, RecordedEndpoints>(
 
 type DialAttempt = {
   fallback?: PeerEndpoint;
+  fallbackLastSeen: number;
   seenFallbacks: Set<string>;
 };
 
 type InFlightDial = {
   endpointKey: string;
+  lastSeen: number;
   attempt: DialAttempt;
   promise: Promise<PeerConnection>;
 };
@@ -114,25 +117,49 @@ function recordFallback(
   attempt: DialAttempt,
   candidate: PeerEndpoint | undefined,
   advertised: PeerEndpoint | undefined,
+  lastSeen: number,
 ): void {
   if (!candidate) return;
   if (advertised && sameEndpoint(candidate, advertised)) return;
   const key = endpointKey(candidate);
-  if (attempt.seenFallbacks.has(key)) return;
+  if (attempt.fallback) {
+    // Never let an older stale observation overwrite a fresher fallback.
+    if (lastSeen < attempt.fallbackLastSeen) return;
+    if (sameEndpoint(candidate, attempt.fallback)) {
+      if (lastSeen > attempt.fallbackLastSeen) attempt.fallbackLastSeen = lastSeen;
+      return;
+    }
+    if (lastSeen === attempt.fallbackLastSeen && attempt.seenFallbacks.has(key)) return;
+  } else if (attempt.seenFallbacks.has(key)) {
+    return;
+  }
   attempt.seenFallbacks.add(key);
   attempt.fallback = candidate;
+  attempt.fallbackLastSeen = lastSeen;
 }
 
 function getEndpointChange(
   current: RecordedEndpoints,
   advertised: PeerEndpoint | undefined,
   discovery: PeerEndpoint | undefined,
+  peerLastSeen: number,
+  advertisedBlocked: boolean,
 ): [PeerEndpoint, PeerEndpoint] | null {
+  if (peerLastSeen < current.lastSeen) return null;
   const openedViaFallback = !sameEndpoint(current.dialed, current.advertised);
   if (openedViaFallback && discovery && !sameEndpoint(current.dialed, discovery)) {
+    if (peerLastSeen === current.lastSeen && current.supersededFallbacks.has(endpointKey(discovery))) {
+      return null;
+    }
     return [current.dialed, discovery];
   }
   if (advertised && !sameEndpoint(current.advertised, advertised)) {
+    if (peerLastSeen === current.lastSeen && current.supersededFallbacks.has(endpointKey(advertised))) {
+      return null;
+    }
+    if (advertisedBlocked && discovery && sameEndpoint(current.dialed, discovery)) {
+      return null;
+    }
     return [current.advertised, advertised];
   }
   return null;
@@ -152,14 +179,16 @@ export async function getOrOpenOutboundConnection(
   options?: OutboundConnectionOptions,
 ): Promise<PeerConnection> {
   const allowPrivate = options?.allowPrivateAddresses ?? false;
+  const peerLastSeen = typeof peer.lastSeen === "number" && Number.isFinite(peer.lastSeen) ? peer.lastSeen : 0;
   const advertisedEndpoint = peer.publicAddress ? parsePeerAddress(peer.publicAddress) : undefined;
-  if (advertisedEndpoint && !allowPrivate && isBlockedHost(advertisedEndpoint.host)) {
-    throw new BlockedAddressError(`Refusing to dial blocked address: ${advertisedEndpoint.host}`);
-  }
   const discoveryEndpoint = peer.discoveryAddress ? parsePeerAddress(peer.discoveryAddress) : undefined;
   const validDiscoveryEndpoint = discoveryEndpoint && (allowPrivate || !isBlockedHost(discoveryEndpoint.host))
     ? discoveryEndpoint
     : undefined;
+  const advertisedBlocked = advertisedEndpoint !== undefined && !allowPrivate && isBlockedHost(advertisedEndpoint.host);
+  if (advertisedBlocked && !validDiscoveryEndpoint) {
+    throw new BlockedAddressError(`Refusing to dial blocked address: ${advertisedEndpoint.host}`);
+  }
 
   const capabilities = new Set(peer.capabilities ?? peer.metadata?.capabilities ?? []);
   peerCapabilities.set(peer.peerId, capabilities);
@@ -171,8 +200,9 @@ export async function getOrOpenOutboundConnection(
   }
   const targetKey = `${allowPrivate ? "private:" : "public:"}${endpointKey(advertisedEndpoint)}`;
   const supersededFallbacks = new Set<string>();
+  let followedReplacement = false;
 
-  const hasReplacement = (closedConn: PeerConnection): boolean => {
+  const hasReplacement = (closedConn?: PeerConnection): boolean => {
     if (managerInFlight.has(peer.peerId)) return true;
     const currentActive = connectionManager.getConnection(peer.peerId);
     return currentActive !== undefined && currentActive !== closedConn && !isConnectionDead(currentActive);
@@ -184,16 +214,35 @@ export async function getOrOpenOutboundConnection(
       : undefined;
 
     const existingInFlight = managerInFlight.get(peer.peerId);
-    if (existingInFlight && existingInFlight.endpointKey === targetKey) {
-      recordFallback(existingInFlight.attempt, usableDiscovery, advertisedEndpoint);
-      const conn = await existingInFlight.promise;
+    if (existingInFlight && (followedReplacement || existingInFlight.endpointKey === targetKey || peerLastSeen < existingInFlight.lastSeen)) {
+      if (existingInFlight.endpointKey === targetKey) {
+        recordFallback(existingInFlight.attempt, usableDiscovery, advertisedEndpoint, peerLastSeen);
+      }
+      let conn: PeerConnection;
+      try {
+        conn = await existingInFlight.promise;
+      } catch (err) {
+        const displaced = managerInFlight.get(peer.peerId) !== existingInFlight;
+        if (!displaced) {
+          managerInFlight.delete(peer.peerId);
+        }
+        if (!(err instanceof BlockedAddressError) && hasReplacement()) {
+          if (displaced) followedReplacement = true;
+          continue;
+        }
+        throw err;
+      }
       if (isConnectionDead(conn)) {
         const current = connectionReuseEndpoints.get(conn);
         if (current) supersededFallbacks.add(endpointKey(current.dialed));
-        if (managerInFlight.get(peer.peerId) === existingInFlight) {
+        const displaced = managerInFlight.get(peer.peerId) !== existingInFlight;
+        if (!displaced) {
           managerInFlight.delete(peer.peerId);
         }
-        if (hasReplacement(conn)) continue;
+        if (hasReplacement(conn)) {
+          if (displaced) followedReplacement = true;
+          continue;
+        }
         throw new Error(`Connection to ${peer.peerId} closed before use`);
       }
       return conn;
@@ -204,12 +253,19 @@ export async function getOrOpenOutboundConnection(
 
     // Only outbound connections have a registered endpoint; inbound ones are
     // not subject to pinned-peer routing.
-    if (existing) {
+    if (existing && !followedReplacement) {
       const current = connectionReuseEndpoints.get(existing);
-      const changedPair = current ? getEndpointChange(current, advertisedEndpoint, usableDiscovery) : null;
+      const changedPair = current
+        ? getEndpointChange(current, advertisedEndpoint, usableDiscovery, peerLastSeen, advertisedBlocked)
+        : null;
       if (changedPair) {
         const [prevEndpoint, nextEndpoint] = changedPair;
         debugLog(`[Node] Peer ${peer.peerId.slice(0, 12)}... endpoint changed from ${prevEndpoint.host}:${prevEndpoint.port} to ${nextEndpoint.host}:${nextEndpoint.port}, reconnecting`);
+        if (current && peerLastSeen === current.lastSeen) {
+          for (const prevSuperseded of current.supersededFallbacks) {
+            supersededFallbacks.add(prevSuperseded);
+          }
+        }
         supersededFallbacks.add(endpointKey(prevEndpoint));
         existing.close();
         peerCapabilities.set(peer.peerId, capabilities);
@@ -225,22 +281,29 @@ export async function getOrOpenOutboundConnection(
         try {
           await waitForOpen(existing, peer.peerId);
         } catch (err) {
-          if (hasReplacement(existing)) continue;
+          if (hasReplacement(existing)) {
+            followedReplacement = true;
+            continue;
+          }
           throw err;
         }
         if (isConnectionDead(existing)) {
-          if (hasReplacement(existing)) continue;
+          if (hasReplacement(existing)) {
+            followedReplacement = true;
+            continue;
+          }
           throw new Error(`Connection to ${peer.peerId} closed before use`);
         }
       }
       return existing;
     }
 
-    const attempt: DialAttempt = { seenFallbacks: new Set(supersededFallbacks) };
-    recordFallback(attempt, usableDiscovery, advertisedEndpoint);
+    const attempt: DialAttempt = { fallbackLastSeen: -Infinity, seenFallbacks: new Set(supersededFallbacks) };
+    recordFallback(attempt, usableDiscovery, advertisedEndpoint, peerLastSeen);
 
     const entry: InFlightDial = {
       endpointKey: targetKey,
+      lastSeen: peerLastSeen,
       attempt,
       promise: undefined as unknown as Promise<PeerConnection>,
     };
@@ -248,6 +311,7 @@ export async function getOrOpenOutboundConnection(
 
     const dialEndpoint = async (
       target: PeerEndpoint | undefined,
+      recordedLastSeen: number,
       shouldAccept?: () => boolean,
     ): Promise<PeerConnection | null> => {
       if (target) {
@@ -273,9 +337,16 @@ export async function getOrOpenOutboundConnection(
       };
       const conn = connectionManager.createConnection(connConfig);
       if (target) {
+        const targetKeyStr = endpointKey(target);
+        const recordedSuperseded = new Set<string>(supersededFallbacks);
+        for (const seenKey of attempt.seenFallbacks) {
+          if (seenKey !== targetKeyStr) recordedSuperseded.add(seenKey);
+        }
         connectionReuseEndpoints.set(conn, {
           advertised: advertisedEndpoint ?? target,
           dialed: target,
+          lastSeen: recordedLastSeen,
+          supersededFallbacks: recordedSuperseded,
         });
       }
       await waitForOpen(conn, peer.peerId);
@@ -299,7 +370,7 @@ export async function getOrOpenOutboundConnection(
     const dialAndOpen = async (): Promise<PeerConnection> => {
       try {
         try {
-          const conn = await dialEndpoint(advertisedEndpoint);
+          const conn = await dialEndpoint(advertisedEndpoint, peerLastSeen);
           if (conn) return conn;
           throw new Error(`Connection to ${peer.peerId} superseded during dial`);
         } catch (err) {
@@ -320,10 +391,12 @@ export async function getOrOpenOutboundConnection(
               throw lastErr;
             }
             triedFallback = fallback;
+            const fallbackLastSeen = Number.isFinite(attempt.fallbackLastSeen) ? attempt.fallbackLastSeen : peerLastSeen;
             debugWarn(`[Node] Advertised endpoint blocked for ${peer.peerId.slice(0, 12)}..., falling back to discovery endpoint ${fallback.host}:${fallback.port}`);
             try {
               const conn = await dialEndpoint(
                 fallback,
+                fallbackLastSeen,
                 () => !attempt.fallback || sameEndpoint(attempt.fallback, fallback),
               );
               if (conn) return conn;
@@ -349,11 +422,23 @@ export async function getOrOpenOutboundConnection(
 
     managerInFlight.set(peer.peerId, entry);
     entry.promise = dialAndOpen();
-    const conn = await entry.promise;
+    let conn: PeerConnection;
+    try {
+      conn = await entry.promise;
+    } catch (err) {
+      if (!(err instanceof BlockedAddressError) && !isCurrentEntry() && hasReplacement()) {
+        followedReplacement = true;
+        continue;
+      }
+      throw err;
+    }
     if (isConnectionDead(conn)) {
       const current = connectionReuseEndpoints.get(conn);
       if (current) supersededFallbacks.add(endpointKey(current.dialed));
-      if (hasReplacement(conn)) continue;
+      if (hasReplacement(conn)) {
+        followedReplacement = true;
+        continue;
+      }
       throw new Error(`Connection to ${peer.peerId} closed before use`);
     }
     return conn;

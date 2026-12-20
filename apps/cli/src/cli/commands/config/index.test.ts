@@ -13,7 +13,7 @@ import {
 import { patchValidatedConfig } from '../../../config/patch.js';
 import { configFromObject } from '../../../config/loader.js';
 import { networkNodeOptions } from '../../../config/network.js';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -207,28 +207,33 @@ test('local network opt-in keys can be set and reset via config set', async () =
   assert.equal(isDynamicKey('network.noOfficialBootstrap'), true);
   assert.equal(isDynamicKey('network.allowPrivateIPs'), true);
 
-  const path = join(mkdtempSync(join(tmpdir(), 'config-set-local-net-')), 'config.json');
-  writeFileSync(path, JSON.stringify({ network: { bootstrapNodes: [] } }));
-  await set(path, 'network.bootstrapNodes', '["127.0.0.1:16881"]');
-  await set(path, 'network.noOfficialBootstrap', 'true');
-  await set(path, 'network.allowPrivateIPs', 'true');
+  const dir = mkdtempSync(join(tmpdir(), 'config-set-local-net-'));
+  const path = join(dir, 'config.json');
+  try {
+    writeFileSync(path, JSON.stringify({ network: { bootstrapNodes: [] } }));
+    await set(path, 'network.bootstrapNodes', '["127.0.0.1:16881"]');
+    await set(path, 'network.noOfficialBootstrap', 'true');
+    await set(path, 'network.allowPrivateIPs', 'true');
 
-  const enabled = configFromObject(JSON.parse(readFileSync(path, 'utf-8')));
-  assert.deepEqual(networkNodeOptions(enabled.network), {
-    noOfficialBootstrap: true,
-    allowPrivateIPs: true,
-    allowPrivateAddresses: true,
-  });
+    const enabled = configFromObject(JSON.parse(readFileSync(path, 'utf-8')));
+    assert.deepEqual(networkNodeOptions(enabled.network), {
+      noOfficialBootstrap: true,
+      allowPrivateIPs: true,
+      allowPrivateAddresses: true,
+    });
 
-  await set(path, 'network.bootstrapNodes', '[]');
-  await set(path, 'network.noOfficialBootstrap', 'false');
-  await set(path, 'network.allowPrivateIPs', 'false');
+    await set(path, 'network.bootstrapNodes', '[]');
+    await set(path, 'network.noOfficialBootstrap', 'false');
+    await set(path, 'network.allowPrivateIPs', 'false');
 
-  const reset = configFromObject(JSON.parse(readFileSync(path, 'utf-8')));
-  assert.deepEqual(networkNodeOptions(reset.network), {
-    noOfficialBootstrap: false,
-    allowPrivateIPs: false,
-    allowPrivateAddresses: false,
-  });
+    const reset = configFromObject(JSON.parse(readFileSync(path, 'utf-8')));
+    assert.deepEqual(networkNodeOptions(reset.network), {
+      noOfficialBootstrap: false,
+      allowPrivateIPs: false,
+      allowPrivateAddresses: false,
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 

@@ -1,4 +1,4 @@
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
@@ -268,6 +268,76 @@ describe('address-guard primitives', () => {
     expect(sanitized).toContain('198.51.100.20');
     expect(sanitized).not.toContain('169.254.169.254');
     expect(sanitized).not.toContain('rebind.attacker.example');
+
+    // Mixed-address SDP with a private default c= line and a public same-family candidate
+    // rewrites c= to the permitted public candidate instead of rejecting NATted peers wholesale.
+    const natV4Sdp = [
+      'v=0',
+      'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+      'c=IN IP4 192.168.1.50',
+      'a=candidate:1 1 UDP 2130706431 192.168.1.50 58438 typ host',
+      'a=candidate:2 1 UDP 1686052607 198.51.100.20 58438 typ srflx raddr 192.168.1.50 rport 58438',
+    ].join('\r\n');
+    const sanitizedNatV4 = sanitizeRemoteRtcSdp(natV4Sdp);
+    expect(sanitizedNatV4).toContain('c=IN IP4 198.51.100.20');
+    expect(sanitizedNatV4).not.toContain('c=IN IP4 192.168.1.50');
+    expect(sanitizedNatV4).not.toContain('192.168.1.50 58438 typ host');
+
+    // Mixed-address SDP with private IPv4 c= and only a public IPv6 candidate falls back to 0.0.0.0.
+    const crossFamilyV4Sdp = [
+      'v=0',
+      'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+      'c=IN IP4 192.168.1.50',
+      'a=candidate:1 1 UDP 1686052607 2001:4860:4860::8888 58438 typ host',
+    ].join('\r\n');
+    expect(sanitizeRemoteRtcSdp(crossFamilyV4Sdp)).toContain('c=IN IP4 0.0.0.0');
+
+    // Mixed-address SDP with private IPv6 c= rewrites to public IPv6 candidate or :: placeholder.
+    const natV6Sdp = [
+      'v=0',
+      'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+      'c=IN IP6 fd00::1',
+      'a=candidate:1 1 UDP 1686052607 2001:4860:4860::8888 58438 typ host',
+    ].join('\r\n');
+    expect(sanitizeRemoteRtcSdp(natV6Sdp)).toContain('c=IN IP6 2001:4860:4860::8888');
+
+    const crossFamilyV6Sdp = [
+      'v=0',
+      'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+      'c=IN IP6 fe80::1',
+      'a=candidate:1 1 UDP 1686052607 198.51.100.20 58438 typ srflx',
+    ].join('\r\n');
+    expect(sanitizeRemoteRtcSdp(crossFamilyV6Sdp)).toContain('c=IN IP6 ::');
+
+    // Session-level private c= with a public candidate in the media section is rewritten too.
+    const sessionLevelNatSdp = [
+      'v=0',
+      'c=IN IP4 10.0.0.5',
+      'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+      'a=candidate:1 1 UDP 1686052607 198.51.100.20 58438 typ srflx',
+    ].join('\r\n');
+    expect(sanitizeRemoteRtcSdp(sessionLevelNatSdp)).toContain('c=IN IP4 198.51.100.20');
+
+    // Private c= with ONLY private candidates (or a blocked-only second media section) stays rejected.
+    const privateOnlySdp = [
+      'v=0',
+      'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+      'c=IN IP4 192.168.1.50',
+      'a=candidate:1 1 UDP 2130706431 192.168.1.50 58438 typ host',
+      'a=candidate:2 1 UDP 2130706431 127.0.0.1 8377 typ host',
+    ].join('\r\n');
+    expect(() => sanitizeRemoteRtcSdp(privateOnlySdp)).toThrow(BlockedAddressError);
+
+    const mixedSectionsOneBlockedOnly = [
+      'v=0',
+      'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+      'c=IN IP4 192.168.1.50',
+      'a=candidate:1 1 UDP 1686052607 198.51.100.20 58438 typ srflx',
+      'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+      'c=IN IP4 169.254.169.254',
+      'a=candidate:2 1 UDP 2130706431 169.254.169.254 80 typ host',
+    ].join('\r\n');
+    expect(() => sanitizeRemoteRtcSdp(mixedSectionsOneBlockedOnly)).toThrow(BlockedAddressError);
 
     const sanitizedWithRtcp = sanitizeRemoteRtcSdp(
       'v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9\r\na=rtcp:9 IN IP4 198.51.100.20\r\n',
@@ -1044,17 +1114,33 @@ describe('SSRF address guard integration', () => {
   });
 
   it('delivers initial encrypted TCP frames coalesced with the enc-ack line to onOpened listeners', async () => {
-    const sockets = new Set<net.Socket>();
-    const server = net.createServer((socket) => {
-      sockets.add(socket);
-      socket.on('close', () => sockets.delete(socket));
-      let buf = Buffer.alloc(0);
-      const onData = (chunk: Buffer) => {
-        buf = Buffer.concat([buf, chunk]);
-        const nl = buf.indexOf(0x0a);
-        if (nl === -1) return;
-        socket.off('data', onData);
-        const intro = JSON.parse(buf.subarray(0, nl).toString('utf8')) as {
+    // Controlled socket fixture guarantees the enc-ack line and first encrypted frame
+    // arrive in a single deterministic `data` event (never split by OS TCP buffering).
+    class ControlledSocket extends EventEmitter {
+      remoteAddress = '127.0.0.1';
+      destroyed = false;
+      writable = true;
+      writableLength = 0;
+      private buf = Buffer.alloc(0);
+      private responded = false;
+
+      setKeepAlive(): this { return this; }
+      setNoDelay(): this { return this; }
+      destroy(): this {
+        if (!this.destroyed) {
+          this.destroyed = true;
+          this.writable = false;
+          this.emit('close');
+        }
+        return this;
+      }
+      write(chunk: string | Buffer): boolean {
+        const data = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+        this.buf = Buffer.concat([this.buf, data]);
+        const nl = this.buf.indexOf(0x0a);
+        if (nl === -1 || this.responded) return true;
+        this.responded = true;
+        const intro = JSON.parse(this.buf.subarray(0, nl).toString('utf8')) as {
           auth: { peerId: string; nonce: string };
           enc: { pub: string };
         };
@@ -1081,27 +1167,29 @@ describe('SSRF address guard integration', () => {
         const encryptedInitialFrame = createTransportCrypto(keys).encryptor.encrypt(
           Buffer.from('coalesced-initial-frame', 'utf8'),
         );
-        // Send the handshake ack line and first encrypted frame in one TCP write.
-        socket.write(Buffer.concat([Buffer.from(`${JSON.stringify(ack)}\n`, 'utf8'), encryptedInitialFrame]));
-      };
-      socket.on('data', onData);
-    });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const { port } = server.address() as net.AddressInfo;
-    cleanups.push(async () => {
-      for (const s of sockets) s.destroy();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    });
+        // Deliver the handshake ack line and encrypted initial frame in a single data event.
+        const coalesced = Buffer.concat([Buffer.from(`${JSON.stringify(ack)}\n`, 'utf8'), encryptedInitialFrame]);
+        queueMicrotask(() => {
+          this.emit('data', coalesced);
+        });
+        return true;
+      }
+    }
 
     const buyer = new ConnectionManager(undefined, { allowPrivateAddresses: true });
     managers.push(buyer);
     buyer.setLocalIdentity(buyerIdentity);
+    const controlledSocket = new ControlledSocket();
+    vi.spyOn(buyer as any, '_connectOutboundSocket').mockImplementation(() => {
+      queueMicrotask(() => controlledSocket.emit('connect'));
+      return controlledSocket as unknown as net.Socket;
+    });
 
     const peer: PeerInfo = {
       peerId: sellerIdentity.peerId,
       lastSeen: Date.now(),
       providers: ['openai'],
-      publicAddress: `127.0.0.1:${port}`,
+      publicAddress: '127.0.0.1:6882',
       capabilities: [CONNECTION_CAPABILITY_TCP_ENC_V1],
     };
     const received: string[] = [];
@@ -1122,87 +1210,25 @@ describe('SSRF address guard integration', () => {
     });
   });
 
-  it('returns a live rotated fallback connection to owner and waiters and binds muxes to live connection instances', async () => {
+  it('binds muxes to live connection instances and preserves superseded fallbacks across multi-hop rotations', async () => {
     const dialedEndpoints: Array<{ host: string; port: number }> = [];
     let lastRegistered: { host: string; port: number } | undefined;
     let activeConn: PeerConnection | undefined;
-    const createdConns: PeerConnection[] = [];
-    let releaseOldFallbackOpen: (() => void) | undefined;
     const onOpened = vi.fn();
     const caps = new Map<PeerId, Set<string>>();
 
-    const manager = {
-      getConnection: vi.fn(() => activeConn),
-      registerPeerEndpoint: vi.fn((_peerId: PeerId, endpoint: { host: string; port: number }) => {
-        lastRegistered = endpoint;
-        dialedEndpoints.push(endpoint);
-      }),
-      createConnection: vi.fn((config: { remotePeerId: PeerId; isInitiator: boolean }) => {
-        const conn = new PeerConnection(config);
-        conn.on('error', () => {});
-        activeConn = conn;
-        createdConns.push(conn);
-        if (lastRegistered?.host === 'split-horizon.seller.example') {
-          queueMicrotask(() => conn.fail(new BlockedAddressError('blocked advertised')));
-        } else if (lastRegistered?.host === '34.134.97.10') {
-          releaseOldFallbackOpen = () => conn.setState(ConnectionState.Open);
-        } else {
-          queueMicrotask(() => conn.setState(ConnectionState.Open));
-        }
-        return conn;
-      }),
-    } as unknown as ConnectionManager;
-
-    const basePeer: PeerInfo = {
-      peerId: sellerIdentity.peerId,
-      lastSeen: Date.now(),
-      providers: ['openai'],
-      publicAddress: 'split-horizon.seller.example:6882',
-      discoveryAddress: '34.134.97.10:6882',
-    };
-    const rotatedPeer: PeerInfo = { ...basePeer, discoveryAddress: '34.134.97.200:6882' };
-
-    const ownerPending = getOrOpenOutboundConnection(manager, basePeer, caps, onOpened);
-    await vi.waitFor(() => {
-      expect(releaseOldFallbackOpen).toBeDefined();
-    });
-    const blockedWaiterPending = getOrOpenOutboundConnection(
-      manager,
-      { ...basePeer, discoveryAddress: '127.0.0.1:6882' },
-      caps,
-      onOpened,
-    );
-    const rotatedWaiterA = getOrOpenOutboundConnection(manager, rotatedPeer, caps, onOpened);
-    const rotatedWaiterB = getOrOpenOutboundConnection(manager, rotatedPeer, caps, onOpened);
-    const staleWaiterPending = getOrOpenOutboundConnection(manager, basePeer, caps, onOpened);
-
-    releaseOldFallbackOpen!();
-
-    const [ownerConn, blockedWaiterConn, rotatedConnA, rotatedConnB, staleWaiterConn] = await Promise.all([
-      ownerPending,
-      blockedWaiterPending,
-      rotatedWaiterA,
-      rotatedWaiterB,
-      staleWaiterPending,
-    ]);
-
-    // Owner and every waiter must receive the SAME live open rotated connection — never a closed socket.
-    expect(ownerConn.state).toBe(ConnectionState.Open);
-    expect(blockedWaiterConn).toBe(ownerConn);
-    expect(rotatedConnA).toBe(ownerConn);
-    expect(rotatedConnB).toBe(ownerConn);
-    expect(staleWaiterConn).toBe(ownerConn);
-    expect(onOpened).toHaveBeenCalledTimes(1);
-    expect(onOpened).toHaveBeenCalledWith(ownerConn);
-    // The superseded old fallback connection must have been closed internally.
-    const oldFallbackConn = createdConns.find((c) => c !== ownerConn && c.state === ConnectionState.Closed);
-    expect(oldFallbackConn).toBeDefined();
+    const closedConn = new PeerConnection({ remotePeerId: sellerIdentity.peerId, isInitiator: true });
+    closedConn.on('error', () => {});
+    closedConn.close();
+    const ownerConn = new PeerConnection({ remotePeerId: sellerIdentity.peerId, isInitiator: true });
+    ownerConn.on('error', () => {});
+    ownerConn.setState(ConnectionState.Open);
 
     // Node and BuyerIdentityContext must bind cached muxes to the live connection instance
     // and refuse to install a mux on a closed connection.
     const node = new AntseedNode({ role: 'buyer' });
     (node as any)._identity = buyerIdentity;
-    expect(() => (node as any)._getOrCreateMux(sellerIdentity.peerId, oldFallbackConn)).toThrow(/not open/i);
+    expect(() => (node as any)._getOrCreateMux(sellerIdentity.peerId, closedConn)).toThrow(/not open/i);
     expect((node as any)._muxes.has(sellerIdentity.peerId)).toBe(false);
 
     const ownerSend = vi.spyOn(ownerConn, 'send').mockImplementation(() => {});
@@ -1238,7 +1264,7 @@ describe('SSRF address guard integration', () => {
       _keepalives: new Map(),
       _muxConnections: new WeakMap(),
     });
-    expect(() => (context as any)._getOrCreateMux(sellerIdentity.peerId, oldFallbackConn)).toThrow(/not open/i);
+    expect(() => (context as any)._getOrCreateMux(sellerIdentity.peerId, closedConn)).toThrow(/not open/i);
     expect((context as any)._muxes.has(sellerIdentity.peerId)).toBe(false);
     const ctxConn1 = new PeerConnection({ remotePeerId: sellerIdentity.peerId, isInitiator: true });
     ctxConn1.on('error', () => {});
@@ -1259,17 +1285,25 @@ describe('SSRF address guard integration', () => {
     expect((context as any)._muxes.get(sellerIdentity.peerId)).toBe(ctxMux2);
 
     // VerificationMux and SweepMux also refuse closed connections and replace stale bindings.
-    expect(() => (node as any)._getOrCreateVerificationMux(sellerIdentity.peerId, oldFallbackConn)).toThrow(/not open/i);
-    expect(() => (node as any)._getOrCreateSweepMux(sellerIdentity.peerId, oldFallbackConn)).toThrow(/not open/i);
-    expect(() => (context as any)._getOrCreateVerificationMux(sellerIdentity.peerId, oldFallbackConn)).toThrow(/not open/i);
+    expect(() => (node as any)._getOrCreateVerificationMux(sellerIdentity.peerId, closedConn)).toThrow(/not open/i);
+    expect(() => (node as any)._getOrCreateSweepMux(sellerIdentity.peerId, closedConn)).toThrow(/not open/i);
+    expect(() => (context as any)._getOrCreateVerificationMux(sellerIdentity.peerId, closedConn)).toThrow(/not open/i);
 
     replacementConn.close();
     ctxConn2.close();
 
-    // Multiple overlapping rotations (10 -> 200 -> 201) settle all callers onto the final live socket (201).
-    activeConn = undefined;
-    dialedEndpoints.length = 0;
-    onOpened.mockClear();
+    // Multiple overlapping rotations (10 -> 200 -> 201) settle all callers onto the final live socket (201),
+    // and sequential same-timestamp rotations inherit earlier superseded fallbacks so delayed callers cannot revert.
+    const sameTs = Date.now();
+    const basePeer: PeerInfo = {
+      peerId: sellerIdentity.peerId,
+      lastSeen: sameTs,
+      providers: ['openai'],
+      publicAddress: 'split-horizon.seller.example:6882',
+      discoveryAddress: '34.134.97.10:6882',
+    };
+    const rotatedPeer: PeerInfo = { ...basePeer, discoveryAddress: '34.134.97.200:6882' };
+    const finalPeer: PeerInfo = { ...basePeer, discoveryAddress: '34.134.97.201:6882' };
     let releaseFirstFallback: (() => void) | undefined;
     let releaseSecondFallback: (() => void) | undefined;
     const multiRotateManager = {
@@ -1304,7 +1338,6 @@ describe('SSRF address guard integration', () => {
     await vi.waitFor(() => {
       expect(releaseSecondFallback).toBeDefined();
     });
-    const finalPeer: PeerInfo = { ...basePeer, discoveryAddress: '34.134.97.201:6882' };
     const multiFinalWaiter = getOrOpenOutboundConnection(multiRotateManager, finalPeer, caps, onOpened);
     releaseSecondFallback!();
 
@@ -1320,5 +1353,440 @@ describe('SSRF address guard integration', () => {
       { host: '34.134.97.200', port: 6882 },
       { host: '34.134.97.201', port: 6882 },
     ]);
+
+    // A sequential same-timestamp rotation (201 -> 202) inherits previously superseded fallbacks (10, 200, 201).
+    const hop4Peer: PeerInfo = { ...basePeer, discoveryAddress: '34.134.97.202:6882' };
+    const hop4Conn = await getOrOpenOutboundConnection(multiRotateManager, hop4Peer, caps, onOpened);
+    expect(hop4Conn.state).toBe(ConnectionState.Open);
+    expect(hop4Conn).not.toBe(mOwnerConn);
+    const delayedStaleHop = await getOrOpenOutboundConnection(multiRotateManager, basePeer, caps, onOpened);
+    expect(delayedStaleHop).toBe(hop4Conn);
+    hop4Conn.close();
+  });
+
+  it('retries onto the live rotated socket when fallback rotation closes the connection between return and mux acquisition', async () => {
+    const setupRotationHarness = () => {
+      const dialedEndpoints: Array<{ host: string; port: number }> = [];
+      let lastRegistered: { host: string; port: number } | undefined;
+      let activeConn: PeerConnection | undefined;
+      let oldFallbackConn: PeerConnection | undefined;
+      let rotatedFallbackConn: PeerConnection | undefined;
+
+      const manager = {
+        getConnection: vi.fn(() => activeConn),
+        registerPeerEndpoint: vi.fn((_peerId: PeerId, endpoint: { host: string; port: number }) => {
+          lastRegistered = endpoint;
+          dialedEndpoints.push(endpoint);
+        }),
+        createConnection: vi.fn((config: { remotePeerId: PeerId; isInitiator: boolean }) => {
+          const conn = new PeerConnection(config);
+          conn.on('error', () => {});
+          vi.spyOn(conn, 'send').mockImplementation(() => {});
+          activeConn = conn;
+          if (lastRegistered?.host === 'split-horizon.seller.example') {
+            queueMicrotask(() => conn.fail(new BlockedAddressError('blocked advertised')));
+          } else if (lastRegistered?.host === '34.134.97.10') {
+            oldFallbackConn = conn;
+            queueMicrotask(() => conn.setState(ConnectionState.Open));
+          } else {
+            rotatedFallbackConn = conn;
+            queueMicrotask(() => conn.setState(ConnectionState.Open));
+          }
+          return conn;
+        }),
+      } as unknown as ConnectionManager;
+
+      return {
+        manager,
+        dialedEndpoints,
+        getOldFallbackConn: () => oldFallbackConn,
+        getRotatedFallbackConn: () => rotatedFallbackConn,
+      };
+    };
+
+    const basePeer: PeerInfo = {
+      peerId: sellerIdentity.peerId,
+      lastSeen: 1_000,
+      providers: ['openai'],
+      publicAddress: 'split-horizon.seller.example:6882',
+      discoveryAddress: '34.134.97.10:6882',
+    };
+    const rotatedPeer: PeerInfo = {
+      ...basePeer,
+      lastSeen: 2_000,
+      discoveryAddress: '34.134.97.200:6882',
+    };
+
+    // 1. AntseedNode.connectToPeer: close old fallback in the exact microtask window
+    //    between getOrOpenOutboundConnection returning and _getOrCreateMux running.
+    const nodeHarness = setupRotationHarness();
+    const node = new AntseedNode({ role: 'buyer' });
+    (node as any)._identity = buyerIdentity;
+    (node as any)._connectionManager = nodeHarness.manager;
+    const origNodeGetConn = (node as any)._getOrCreateConnection.bind(node);
+    let rotationPromise: Promise<void> | undefined;
+    let rotatedTriggered = false;
+    (node as any)._getOrCreateConnection = async (peer: PeerInfo) => {
+      const conn = await origNodeGetConn(peer);
+      if (!rotatedTriggered && conn === nodeHarness.getOldFallbackConn()) {
+        rotatedTriggered = true;
+        // A refreshed caller arrives right after managerInFlight was deleted and closes the old fallback.
+        rotationPromise = node.connectToPeer(rotatedPeer);
+        expect(conn.state).toBe(ConnectionState.Closed);
+      }
+      return conn;
+    };
+
+    await node.connectToPeer(basePeer);
+    expect(rotationPromise).toBeDefined();
+    await rotationPromise;
+
+    const liveNodeConn = nodeHarness.getRotatedFallbackConn()!;
+    expect(liveNodeConn).toBeDefined();
+    expect(liveNodeConn.state).toBe(ConnectionState.Open);
+    expect(nodeHarness.getOldFallbackConn()!.state).toBe(ConnectionState.Closed);
+    const installedNodeMux = (node as any)._muxes.get(sellerIdentity.peerId);
+    expect(installedNodeMux).toBeDefined();
+    expect((node as any)._muxConnections.get(installedNodeMux)).toBe(liveNodeConn);
+    liveNodeConn.close();
+
+    // 2. AntseedNode._dispatchBuyerRequest (BuyerRequestHandler.sendRequest): retry before mux binding.
+    const reqHarness = setupRotationHarness();
+    const reqNode = new AntseedNode({ role: 'buyer' });
+    (reqNode as any)._identity = buyerIdentity;
+    (reqNode as any)._connectionManager = reqHarness.manager;
+    const origReqGetConn = (reqNode as any)._getOrCreateConnection.bind(reqNode);
+    let reqRotation: Promise<void> | undefined;
+    let reqTriggered = false;
+    let sendCalls = 0;
+    (reqNode as any)._getOrCreateConnection = async (peer: PeerInfo) => {
+      const conn = await origReqGetConn(peer);
+      if (!reqTriggered && conn === reqHarness.getOldFallbackConn()) {
+        reqTriggered = true;
+        reqRotation = reqNode.connectToPeer(rotatedPeer);
+        expect(conn.state).toBe(ConnectionState.Closed);
+      }
+      return conn;
+    };
+    (reqNode as any)._buyerHandler = {
+      sendRequest: async (peer: PeerInfo) => {
+        sendCalls += 1;
+        const conn = await (reqNode as any)._getOrCreateConnection(peer);
+        const mux = (reqNode as any)._getOrCreateMux(peer.peerId, conn);
+        const verificationMux = (reqNode as any)._getOrCreateVerificationMux(peer.peerId, conn);
+        expect(mux).toBeDefined();
+        expect(verificationMux).toBeDefined();
+        return { requestId: 'req-1', statusCode: 200, headers: {}, body: new Uint8Array() };
+      },
+    };
+    const res = await reqNode.sendRequest(basePeer, {
+      requestId: 'req-1',
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: {},
+      body: new Uint8Array(),
+    });
+    await reqRotation;
+    expect(res.statusCode).toBe(200);
+    expect(sendCalls).toBe(2);
+    const liveReqConn = reqHarness.getRotatedFallbackConn()!;
+    expect(liveReqConn.state).toBe(ConnectionState.Open);
+    expect((reqNode as any)._muxConnections.get((reqNode as any)._muxes.get(sellerIdentity.peerId))).toBe(liveReqConn);
+    liveReqConn.close();
+
+    // 3. BuyerIdentityContext.connect: same retry onto the live rotated socket.
+    const ctxHarness = setupRotationHarness();
+    const context = Object.create(BuyerIdentityContext.prototype) as BuyerIdentityContext;
+    Object.assign(context as object, {
+      name: 'alt',
+      identity: buyerIdentity,
+      paymentManager: null,
+      negotiator: null,
+      freeUsageManager: null,
+      _connectionManager: ctxHarness.manager,
+      _options: {
+        maxUploadBodyBytes: undefined,
+        allowPrivateAddresses: false,
+        shared: { peerCapabilities: new Map<PeerId, Set<string>>() },
+      },
+      _muxes: new Map(),
+      _paymentMuxes: new Map(),
+      _verificationMuxes: new Map(),
+      _decoders: new Map(),
+      _keepalives: new Map(),
+      _muxConnections: new WeakMap(),
+    });
+    const origCtxMux = (context as any)._getOrCreateMux.bind(context);
+    let ctxTriggered = false;
+    let ctxRotation: Promise<PeerConnection> | undefined;
+    (context as any)._getOrCreateMux = (peerId: PeerId, conn: PeerConnection) => {
+      if (!ctxTriggered && conn === ctxHarness.getOldFallbackConn()) {
+        ctxTriggered = true;
+        ctxRotation = context.connect(rotatedPeer);
+        expect(conn.state).toBe(ConnectionState.Closed);
+      }
+      return origCtxMux(peerId, conn);
+    };
+
+    const ctxConn = await context.connect(basePeer);
+    const rotatedCtxConn = await ctxRotation!;
+    expect(ctxConn).toBe(rotatedCtxConn);
+    expect(ctxConn.state).toBe(ConnectionState.Open);
+    expect((context as any)._muxConnections.get((context as any)._muxes.get(sellerIdentity.peerId))).toBe(ctxConn);
+    ctxConn.close();
+  });
+
+  it('never lets a stale fallback observation overwrite a fresher fallback during an in-flight dial', async () => {
+    const dialedEndpoints: Array<{ host: string; port: number }> = [];
+    let lastRegistered: { host: string; port: number } | undefined;
+    let activeConn: PeerConnection | undefined;
+    let releaseAdvertisedBlock: (() => void) | undefined;
+    const caps = new Map<PeerId, Set<string>>();
+
+    const manager = {
+      getConnection: vi.fn(() => activeConn),
+      registerPeerEndpoint: vi.fn((_peerId: PeerId, endpoint: { host: string; port: number }) => {
+        lastRegistered = endpoint;
+        dialedEndpoints.push(endpoint);
+      }),
+      createConnection: vi.fn((config: { remotePeerId: PeerId; isInitiator: boolean }) => {
+        const conn = new PeerConnection(config);
+        conn.on('error', () => {});
+        activeConn = conn;
+        if (lastRegistered?.host === 'split-horizon.seller.example') {
+          releaseAdvertisedBlock = () => conn.fail(new BlockedAddressError('blocked advertised'));
+        } else {
+          queueMicrotask(() => conn.setState(ConnectionState.Open));
+        }
+        return conn;
+      }),
+    } as unknown as ConnectionManager;
+
+    const freshPeer: PeerInfo = {
+      peerId: sellerIdentity.peerId,
+      lastSeen: 2_000,
+      providers: ['openai'],
+      publicAddress: 'split-horizon.seller.example:6882',
+      discoveryAddress: '34.134.97.200:6882',
+    };
+    const stalePeer: PeerInfo = {
+      ...freshPeer,
+      lastSeen: 1_000,
+      discoveryAddress: '34.134.97.10:6882',
+    };
+
+    const freshPending = getOrOpenOutboundConnection(manager, freshPeer, caps, () => {});
+    await vi.waitFor(() => {
+      expect(releaseAdvertisedBlock).toBeDefined();
+    });
+    const stalePending = getOrOpenOutboundConnection(manager, stalePeer, caps, () => {});
+
+    releaseAdvertisedBlock!();
+    const [freshConn, staleConn] = await Promise.all([freshPending, stalePending]);
+    expect(freshConn.state).toBe(ConnectionState.Open);
+    expect(staleConn).toBe(freshConn);
+    expect(dialedEndpoints).toEqual([
+      { host: 'split-horizon.seller.example', port: 6882 },
+      { host: '34.134.97.200', port: 6882 },
+    ]);
+
+    // A later stale caller must also reuse the live fresher connection without downgrading to the stale endpoint.
+    const reusedByStale = await getOrOpenOutboundConnection(manager, stalePeer, caps, () => {});
+    expect(reusedByStale).toBe(freshConn);
+    expect(dialedEndpoints).toHaveLength(2);
+    freshConn.close();
+  });
+
+  it('routes blocked advertised IP literals through the discoveryAddress fallback without dialing the blocked literal', async () => {
+    const dialedEndpoints: Array<{ host: string; port: number }> = [];
+    let activeConn: PeerConnection | undefined;
+    const caps = new Map<PeerId, Set<string>>();
+
+    const manager = {
+      getConnection: vi.fn(() => activeConn),
+      registerPeerEndpoint: vi.fn((_peerId: PeerId, endpoint: { host: string; port: number }) => {
+        dialedEndpoints.push(endpoint);
+      }),
+      createConnection: vi.fn((config: { remotePeerId: PeerId; isInitiator: boolean }) => {
+        const conn = new PeerConnection(config);
+        conn.on('error', () => {});
+        activeConn = conn;
+        queueMicrotask(() => conn.setState(ConnectionState.Open));
+        return conn;
+      }),
+    } as unknown as ConnectionManager;
+
+    const peer: PeerInfo = {
+      peerId: sellerIdentity.peerId,
+      lastSeen: 1_000,
+      providers: ['openai'],
+      publicAddress: '127.0.0.1:6882',
+      discoveryAddress: '34.134.97.133:6882',
+    };
+
+    const conn = await getOrOpenOutboundConnection(manager, peer, caps, () => {});
+    expect(conn.state).toBe(ConnectionState.Open);
+    expect(dialedEndpoints).toEqual([{ host: '34.134.97.133', port: 6882 }]);
+
+    // Reusing the peer with the same blocked literal + fallback does not redial.
+    const reused = await getOrOpenOutboundConnection(manager, peer, caps, () => {});
+    expect(reused).toBe(conn);
+    expect(dialedEndpoints).toHaveLength(1);
+
+    // Blocked literal with no valid discovery fallback still rejects without closing an active socket.
+    await expect(
+      getOrOpenOutboundConnection(
+        manager,
+        { ...peer, discoveryAddress: '10.0.0.5:6882' },
+        caps,
+        () => {},
+      ),
+    ).rejects.toThrow(BlockedAddressError);
+    expect(conn.state).toBe(ConnectionState.Open);
+    expect(dialedEndpoints).toHaveLength(1);
+    conn.close();
+  });
+
+  it('follows mid-dial publicAddress replacements and blocks stale different-host callers from clobbering fresher dials', async () => {
+    const dialedEndpoints: Array<{ host: string; port: number }> = [];
+    let lastRegistered: { host: string; port: number } | undefined;
+    let activeConn: PeerConnection | undefined;
+    let releaseOldDial: (() => void) | undefined;
+    const caps = new Map<PeerId, Set<string>>();
+
+    const manager = {
+      getConnection: vi.fn(() => activeConn),
+      registerPeerEndpoint: vi.fn((_peerId: PeerId, endpoint: { host: string; port: number }) => {
+        lastRegistered = endpoint;
+        dialedEndpoints.push(endpoint);
+      }),
+      createConnection: vi.fn((config: { remotePeerId: PeerId; isInitiator: boolean }) => {
+        const conn = new PeerConnection(config);
+        conn.on('error', () => {});
+        activeConn = conn;
+        if (lastRegistered?.host === 'old.seller.example') {
+          releaseOldDial = () => conn.setState(ConnectionState.Open);
+        } else {
+          queueMicrotask(() => conn.setState(ConnectionState.Open));
+        }
+        return conn;
+      }),
+    } as unknown as ConnectionManager;
+
+    const oldPeer: PeerInfo = {
+      peerId: sellerIdentity.peerId,
+      lastSeen: 1_000,
+      providers: ['openai'],
+      publicAddress: 'old.seller.example:6882',
+    };
+    const newPeer: PeerInfo = {
+      ...oldPeer,
+      lastSeen: 2_000,
+      publicAddress: 'new.seller.example:6882',
+    };
+
+    // 1. Caller A + Waiter C dialing old.example follow Caller B when publicAddress rotates mid-dial.
+    const callerA = getOrOpenOutboundConnection(manager, oldPeer, caps, () => {});
+    await vi.waitFor(() => {
+      expect(releaseOldDial).toBeDefined();
+    });
+    const waiterC = getOrOpenOutboundConnection(manager, oldPeer, caps, () => {});
+    const callerB = getOrOpenOutboundConnection(manager, newPeer, caps, () => {});
+    const [connA, connB, connC] = await Promise.all([callerA, callerB, waiterC]);
+    expect(connB.state).toBe(ConnectionState.Open);
+    expect(connA).toBe(connB);
+    expect(connC).toBe(connB);
+    connB.close();
+
+    // 2. A stale caller with a different publicAddress cannot clobber a fresher in-flight lookup/dial.
+    activeConn = undefined;
+    dialedEndpoints.length = 0;
+    let releaseFreshLookup: (() => void) | undefined;
+    const lookupFn = vi.fn(async (host: string) => {
+      if (host === 'fresh.seller.example') {
+        await new Promise<void>((resolve) => { releaseFreshLookup = resolve; });
+        return [{ address: '34.134.97.200', family: 4 }];
+      }
+      return [{ address: '34.134.97.10', family: 4 }];
+    });
+    const freshPeer: PeerInfo = {
+      peerId: sellerIdentity.peerId,
+      lastSeen: 3_000,
+      providers: ['openai'],
+      publicAddress: 'fresh.seller.example:6882',
+    };
+    const stalePeer: PeerInfo = {
+      ...freshPeer,
+      lastSeen: 1_500,
+      publicAddress: 'stale.seller.example:6882',
+    };
+    const freshDial = getOrOpenOutboundConnection(manager, freshPeer, caps, () => {}, { lookupFn });
+    await vi.waitFor(() => {
+      expect(releaseFreshLookup).toBeDefined();
+    });
+    const staleDial = getOrOpenOutboundConnection(manager, stalePeer, caps, () => {}, { lookupFn });
+    releaseFreshLookup!();
+    const [freshConn, staleConn] = await Promise.all([freshDial, staleDial]);
+    expect(freshConn.state).toBe(ConnectionState.Open);
+    expect(staleConn).toBe(freshConn);
+    expect(dialedEndpoints).toEqual([{ host: 'fresh.seller.example', port: 6882 }]);
+    freshConn.close();
+
+    // 3. Equal-lastSeen concurrent different-publicAddress dials (both mid-connect and mid-lookup)
+    //    must converge onto the single winning replacement without ping-pong livelock.
+    activeConn = undefined;
+    dialedEndpoints.length = 0;
+    releaseOldDial = undefined;
+    const sameTsPeerA: PeerInfo = { ...oldPeer, lastSeen: 4_000, publicAddress: 'old.seller.example:6882' };
+    const sameTsPeerB: PeerInfo = { ...oldPeer, lastSeen: 4_000, publicAddress: 'new.seller.example:6882' };
+    const sameTsA = getOrOpenOutboundConnection(manager, sameTsPeerA, caps, () => {});
+    await vi.waitFor(() => {
+      expect(releaseOldDial).toBeDefined();
+    });
+    const sameTsWaiter = getOrOpenOutboundConnection(manager, sameTsPeerA, caps, () => {});
+    const sameTsB = getOrOpenOutboundConnection(manager, sameTsPeerB, caps, () => {});
+    const [sameConnA, sameConnB, sameConnWaiter] = await Promise.all([sameTsA, sameTsB, sameTsWaiter]);
+    expect(sameConnB.state).toBe(ConnectionState.Open);
+    expect(sameConnA).toBe(sameConnB);
+    expect(sameConnWaiter).toBe(sameConnB);
+    // A delayed equal-lastSeen caller for old.seller.example reuses sameConnB instead of oscillating back.
+    const delayedSameTsA = await getOrOpenOutboundConnection(manager, sameTsPeerA, caps, () => {});
+    expect(delayedSameTsA).toBe(sameConnB);
+    expect(dialedEndpoints).toEqual([
+      { host: 'old.seller.example', port: 6882 },
+      { host: 'new.seller.example', port: 6882 },
+    ]);
+    sameConnB.close();
+
+    // Equal-lastSeen mid-lookup displacement also converges without livelock.
+    activeConn = undefined;
+    dialedEndpoints.length = 0;
+    let releaseLookupA: (() => void) | undefined;
+    let releaseLookupB: (() => void) | undefined;
+    const asyncLookup = vi.fn(async (host: string) => {
+      if (host === 'lookup-a.seller.example') {
+        await new Promise<void>((resolve) => { releaseLookupA = resolve; });
+        return [{ address: '34.134.97.10', family: 4 }];
+      }
+      await new Promise<void>((resolve) => { releaseLookupB = resolve; });
+      return [{ address: '34.134.97.200', family: 4 }];
+    });
+    const lookupPeerA: PeerInfo = { ...oldPeer, lastSeen: 5_000, publicAddress: 'lookup-a.seller.example:6882' };
+    const lookupPeerB: PeerInfo = { ...oldPeer, lastSeen: 5_000, publicAddress: 'lookup-b.seller.example:6882' };
+    const lookupDialA = getOrOpenOutboundConnection(manager, lookupPeerA, caps, () => {}, { lookupFn: asyncLookup });
+    await vi.waitFor(() => {
+      expect(releaseLookupA).toBeDefined();
+    });
+    const lookupDialB = getOrOpenOutboundConnection(manager, lookupPeerB, caps, () => {}, { lookupFn: asyncLookup });
+    await vi.waitFor(() => {
+      expect(releaseLookupB).toBeDefined();
+    });
+    releaseLookupA!();
+    releaseLookupB!();
+    const [lookupConnA, lookupConnB] = await Promise.all([lookupDialA, lookupDialB]);
+    expect(lookupConnB.state).toBe(ConnectionState.Open);
+    expect(lookupConnA).toBe(lookupConnB);
+    expect(dialedEndpoints).toEqual([{ host: 'lookup-b.seller.example', port: 6882 }]);
+    lookupConnB.close();
   });
 });

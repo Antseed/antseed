@@ -85,6 +85,13 @@ import type { Router } from "./interfaces/buyer-router.js";
 import type { Prover } from "./interfaces/plugin.js";
 import { NatTraversal } from "./p2p/nat-traversal.js";
 import { getOrOpenOutboundConnection } from "./p2p/outbound-connection.js";
+import {
+  bindPeerMux,
+  muxMatchesConnection,
+  muxOwnedByClosingConnection,
+  paymentMuxOwnedByConnection,
+  retryOnConnectionNotOpen,
+} from "./p2p/mux-binding.js";
 import { signUtf8 } from "./p2p/identity.js";
 import {
   BalanceManager,
@@ -113,7 +120,7 @@ import { ColonyPoolClient } from "./payments/evm/colony-pool-client.js";
 import { endedColonyPool, settleEndedChannelHeld } from "./colony-pool/held-release.js";
 import { formatRpcErrorForLog } from "./payments/rpc-error-log.js";
 import { formatPublicAddress, parsePublicAddress } from "./discovery/public-address.js";
-import { isBlockedHost } from "./discovery/address-guard.js";
+import { isBlockedHost, isPrivateDiscoveryNetwork } from "./discovery/address-guard.js";
 import { MAX_PEER_CAPABILITIES } from "./discovery/metadata-validator.js";
 import { sanitizePeerDisplayName } from "./discovery/display-name.js";
 import { BuyerPaymentManager, type BuyerPaymentConfig } from "./payments/buyer-payment-manager.js";
@@ -1682,12 +1689,19 @@ export class AntseedNode extends EventEmitter {
       await context.connect(peer);
       return;
     }
-    const conn = await this._getOrCreateConnection(peer);
-    this._getOrCreateMux(peer.peerId, conn);
-    const negotiator = this._buyerNegotiator;
-    if (negotiator) {
-      this._paymentMuxes.set(peer.peerId, negotiator.getOrCreatePaymentMux(peer.peerId, conn));
-    }
+    await this._connectToPeerAndBindMuxes(peer);
+  }
+
+  private _connectToPeerAndBindMuxes(peer: PeerInfo): Promise<PeerConnection> {
+    return retryOnConnectionNotOpen(async () => {
+      const conn = await this._getOrCreateConnection(peer);
+      this._getOrCreateMux(peer.peerId, conn);
+      const negotiator = this._buyerNegotiator;
+      if (negotiator) {
+        this._paymentMuxes.set(peer.peerId, negotiator.getOrCreatePaymentMux(peer.peerId, conn));
+      }
+      return conn;
+    });
   }
 
   /**
@@ -1759,12 +1773,7 @@ export class AntseedNode extends EventEmitter {
       );
     }
     if (context) return context.connect(peer);
-    await this.connectToPeer(peer);
-    const conn = this._connectionManager!.getConnection(peer.peerId);
-    if (!conn) {
-      throw new Error(`Failed to establish a connection to seller ${peerId.slice(0, 12)}...`);
-    }
-    return conn;
+    return this._connectToPeerAndBindMuxes(peer);
   }
 
   /**
@@ -2019,9 +2028,11 @@ export class AntseedNode extends EventEmitter {
     if (!this._buyerHandler) throw buyerFault("Node not started or not in buyer mode", "node-not-started");
     const { buyerIdentity, ...executionOptions } = options ?? {};
     const context = this._buyerContext(buyerIdentity);
-    return context
-      ? context.sendRequest(peer, req, callbacks, executionOptions)
-      : this._buyerHandler.sendRequest(peer, req, callbacks, executionOptions);
+    if (context) {
+      return context.sendRequest(peer, req, callbacks, executionOptions);
+    }
+    const handler = this._buyerHandler;
+    return retryOnConnectionNotOpen(() => handler.sendRequest(peer, req, callbacks, executionOptions));
   }
 
   /** Buyer payment settings shared by every identity; null when payments are off. */
@@ -2238,18 +2249,10 @@ export class AntseedNode extends EventEmitter {
         conn.fail(err instanceof Error ? err : new Error(message));
         return;
       }
-      const matchesConn = (mux: object | undefined): boolean =>
-        mux !== undefined && (!this._muxConnections.has(mux) || this._muxConnections.get(mux) === conn);
-      const rawProxyMux = this._muxes.get(peerId);
-      const proxyMux = matchesConn(rawProxyMux) ? rawProxyMux : undefined;
-      const rawPaymentMux = this._paymentMuxes.get(peerId);
-      const paymentMux = rawPaymentMux && (typeof rawPaymentMux.sendsOver !== "function" || rawPaymentMux.sendsOver(conn))
-        ? rawPaymentMux
-        : undefined;
-      const rawVerificationMux = this._verificationMuxes.get(peerId);
-      const verificationMux = matchesConn(rawVerificationMux) ? rawVerificationMux : undefined;
-      const rawSweepMux = this._sweepMuxes.get(peerId);
-      const sweepMux = matchesConn(rawSweepMux) ? rawSweepMux : undefined;
+      const proxyMux = muxMatchesConnection(this._muxConnections, this._muxes.get(peerId), conn);
+      const paymentMux = paymentMuxOwnedByConnection(this._paymentMuxes.get(peerId), conn, true);
+      const verificationMux = muxMatchesConnection(this._muxConnections, this._verificationMuxes.get(peerId), conn);
+      const sweepMux = muxMatchesConnection(this._muxConnections, this._sweepMuxes.get(peerId), conn);
       for (const frame of frames) {
         // Keepalive: respond to Ping, dispatch Pong to manager
         if (frame.type === MessageType.Ping) {
@@ -2306,25 +2309,22 @@ export class AntseedNode extends EventEmitter {
       if (state === ConnectionState.Closed || state === ConnectionState.Failed) {
         this._inboundIdle?.untrack(peerId, conn);
         const isCurrentSession = this._decoders.get(peerId) === decoder;
-        const ownsMux = (mux: object | undefined): boolean =>
-          mux !== undefined && (this._muxConnections.get(mux) === conn || (isCurrentSession && !this._muxConnections.has(mux)));
         // Evict only muxes bound to this closing connection so a live replacement mux is never removed.
         const proxyMux = this._muxes.get(peerId);
-        if (ownsMux(proxyMux)) {
+        if (muxOwnedByClosingConnection(this._muxConnections, proxyMux, conn, isCurrentSession)) {
           proxyMux!.abortPendingUploads();
           this._muxes.delete(peerId);
         }
-        const paymentMux = this._paymentMuxes.get(peerId);
-        if (paymentMux && (typeof paymentMux.sendsOver === "function" ? paymentMux.sendsOver(conn) : isCurrentSession)) {
+        if (paymentMuxOwnedByConnection(this._paymentMuxes.get(peerId), conn, isCurrentSession)) {
           this._paymentMuxes.delete(peerId);
         }
         const verificationMux = this._verificationMuxes.get(peerId);
-        if (ownsMux(verificationMux)) {
+        if (muxOwnedByClosingConnection(this._muxConnections, verificationMux, conn, isCurrentSession)) {
           verificationMux!.close();
           this._verificationMuxes.delete(peerId);
         }
         const sweepMux = this._sweepMuxes.get(peerId);
-        if (ownsMux(sweepMux)) {
+        if (muxOwnedByClosingConnection(this._muxConnections, sweepMux, conn, isCurrentSession)) {
           this._sweepMuxes.delete(peerId);
         }
         // Guard against stale close events: if a reconnect arrived before this
@@ -3172,65 +3172,43 @@ export class AntseedNode extends EventEmitter {
     );
   }
 
-  private _assertConnectionOpenForMux(peerId: PeerId, conn: PeerConnection): void {
-    if (
-      conn.state === ConnectionState.Closing
-      || conn.state === ConnectionState.Closed
-      || conn.state === ConnectionState.Failed
-    ) {
-      throw new Error(`Connection to ${peerId} is not open (${conn.state})`);
-    }
-  }
-
   private _getOrCreateMux(peerId: PeerId, conn: PeerConnection): ProxyMux {
-    this._assertConnectionOpenForMux(peerId, conn);
-    const existing = this._muxes.get(peerId);
-    if (existing && this._muxConnections.get(existing) === conn) {
-      return existing;
-    }
-    if (existing) {
-      existing.abortPendingUploads();
-    }
-
-    const mux = new ProxyMux(conn, {
-      maxUploadBodyBytes: this._config.maxUploadBodyBytes,
-    });
-    this._muxConnections.set(mux, conn);
-    this._muxes.set(peerId, mux);
-    return mux;
+    return bindPeerMux(
+      peerId,
+      conn,
+      this._muxes,
+      this._muxConnections,
+      () => new ProxyMux(conn, { maxUploadBodyBytes: this._config.maxUploadBodyBytes }),
+      (existing) => existing.abortPendingUploads(),
+    );
   }
 
   private _getOrCreateVerificationMux(peerId: PeerId, conn: PeerConnection): VerificationMux {
-    this._assertConnectionOpenForMux(peerId, conn);
-    const existing = this._verificationMuxes.get(peerId);
-    if (existing && this._muxConnections.get(existing) === conn) {
-      return existing;
-    }
-    if (existing) {
-      existing.close();
-    }
-
-    const mux = new VerificationMux(conn);
-    this._muxConnections.set(mux, conn);
-    this._verificationMuxes.set(peerId, mux);
-    return mux;
+    return bindPeerMux(
+      peerId,
+      conn,
+      this._verificationMuxes,
+      this._muxConnections,
+      () => new VerificationMux(conn),
+      (existing) => existing.close(),
+    );
   }
 
   private _getOrCreateSweepMux(peerId: PeerId, conn: PeerConnection): SweepMux {
-    this._assertConnectionOpenForMux(peerId, conn);
-    const existing = this._sweepMuxes.get(peerId);
-    if (existing && this._muxConnections.get(existing) === conn) {
-      return existing;
-    }
-
-    const mux = new SweepMux(conn);
-    // Buyer side: surface relayer progress reports as node events.
-    mux.onSweepReceipt((payload: SweepReceiptPayload) => {
-      this.emit('sweep:receipt', { peerId, payload });
-    });
-    this._muxConnections.set(mux, conn);
-    this._sweepMuxes.set(peerId, mux);
-    return mux;
+    return bindPeerMux(
+      peerId,
+      conn,
+      this._sweepMuxes,
+      this._muxConnections,
+      () => {
+        const mux = new SweepMux(conn);
+        // Buyer side: surface relayer progress reports as node events.
+        mux.onSweepReceipt((payload: SweepReceiptPayload) => {
+          this.emit('sweep:receipt', { peerId, payload });
+        });
+        return mux;
+      },
+    );
   }
 
   /**
@@ -3393,7 +3371,7 @@ export class AntseedNode extends EventEmitter {
     if (this._config.allowPrivateAddresses !== undefined) {
       return this._config.allowPrivateAddresses;
     }
-    return this._config.allowPrivateIPs === true && this._config.noOfficialBootstrap === true;
+    return isPrivateDiscoveryNetwork(this._config);
   }
 
   private _resolvePeerAddresses(result: LookupResult): Pick<PeerInfo, 'publicAddress' | 'discoveryAddress'> {

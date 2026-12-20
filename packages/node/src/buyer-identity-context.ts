@@ -4,6 +4,13 @@ import type { SerializedHttpRequest, SerializedHttpResponse } from "./types/http
 import { ConnectionState } from "./types/connection.js";
 import { ConnectionManager, type PeerConnection } from "./p2p/connection-manager.js";
 import { getOrOpenOutboundConnection } from "./p2p/outbound-connection.js";
+import {
+  bindPeerMux,
+  muxMatchesConnection,
+  muxOwnedByClosingConnection,
+  paymentMuxOwnedByConnection,
+  retryOnConnectionNotOpen,
+} from "./p2p/mux-binding.js";
 import { FrameDecoder, encodeFrame } from "./p2p/message-protocol.js";
 import { KeepaliveManager, buildPongPayload } from "./p2p/keepalive.js";
 import { MessageType } from "./types/protocol.js";
@@ -190,22 +197,24 @@ export class BuyerIdentityContext {
     callbacks: RequestStreamCallbacks | undefined,
     options?: RequestExecutionOptions,
   ): Promise<SerializedHttpResponse> {
-    return this._handler.sendRequest(peer, req, callbacks, options);
+    return retryOnConnectionNotOpen(() => this._handler.sendRequest(peer, req, callbacks, options));
   }
 
-  async connect(peer: PeerInfo): Promise<PeerConnection> {
-    const conn = await getOrOpenOutboundConnection(
-      this._connectionManager,
-      peer,
-      this._options.shared.peerCapabilities,
-      (opened) => this._wireConnection(opened, peer.peerId),
-      { allowPrivateAddresses: this._options.allowPrivateAddresses },
-    );
-    this._getOrCreateMux(peer.peerId, conn);
-    if (this.negotiator) {
-      this._paymentMuxes.set(peer.peerId, this.negotiator.getOrCreatePaymentMux(peer.peerId, conn));
-    }
-    return conn;
+  connect(peer: PeerInfo): Promise<PeerConnection> {
+    return retryOnConnectionNotOpen(async () => {
+      const conn = await getOrOpenOutboundConnection(
+        this._connectionManager,
+        peer,
+        this._options.shared.peerCapabilities,
+        (opened) => this._wireConnection(opened, peer.peerId),
+        { allowPrivateAddresses: this._options.allowPrivateAddresses },
+      );
+      this._getOrCreateMux(peer.peerId, conn);
+      if (this.negotiator) {
+        this._paymentMuxes.set(peer.peerId, this.negotiator.getOrCreatePaymentMux(peer.peerId, conn));
+      }
+      return conn;
+    });
   }
 
   /** Session hash of this identity's encrypted TCP connection to a seller, else null. */
@@ -237,44 +246,26 @@ export class BuyerIdentityContext {
     this._connectionManager.closeAll();
   }
 
-  private _assertConnectionOpenForMux(peerId: PeerId, conn: PeerConnection): void {
-    if (
-      conn.state === ConnectionState.Closing
-      || conn.state === ConnectionState.Closed
-      || conn.state === ConnectionState.Failed
-    ) {
-      throw new Error(`Connection to ${peerId} is not open (${conn.state})`);
-    }
-  }
-
   private _getOrCreateMux(peerId: PeerId, conn: PeerConnection): ProxyMux {
-    this._assertConnectionOpenForMux(peerId, conn);
-    const existing = this._muxes.get(peerId);
-    if (existing && this._muxConnections.get(existing) === conn) {
-      return existing;
-    }
-    if (existing) {
-      existing.abortPendingUploads();
-    }
-    const mux = new ProxyMux(conn, { maxUploadBodyBytes: this._options.maxUploadBodyBytes });
-    this._muxConnections.set(mux, conn);
-    this._muxes.set(peerId, mux);
-    return mux;
+    return bindPeerMux(
+      peerId,
+      conn,
+      this._muxes,
+      this._muxConnections,
+      () => new ProxyMux(conn, { maxUploadBodyBytes: this._options.maxUploadBodyBytes }),
+      (existing) => existing.abortPendingUploads(),
+    );
   }
 
   private _getOrCreateVerificationMux(peerId: PeerId, conn: PeerConnection): VerificationMux {
-    this._assertConnectionOpenForMux(peerId, conn);
-    const existing = this._verificationMuxes.get(peerId);
-    if (existing && this._muxConnections.get(existing) === conn) {
-      return existing;
-    }
-    if (existing) {
-      existing.close();
-    }
-    const mux = new VerificationMux(conn);
-    this._muxConnections.set(mux, conn);
-    this._verificationMuxes.set(peerId, mux);
-    return mux;
+    return bindPeerMux(
+      peerId,
+      conn,
+      this._verificationMuxes,
+      this._muxConnections,
+      () => new VerificationMux(conn),
+      (existing) => existing.close(),
+    );
   }
 
   /** Frame dispatch and keepalive for an outbound connection to a seller. */
@@ -295,16 +286,9 @@ export class BuyerIdentityContext {
         conn.fail(err instanceof Error ? err : new Error(message));
         return;
       }
-      const matchesConn = (mux: object | undefined): boolean =>
-        mux !== undefined && (!this._muxConnections.has(mux) || this._muxConnections.get(mux) === conn);
-      const rawProxyMux = this._muxes.get(peerId);
-      const proxyMux = matchesConn(rawProxyMux) ? rawProxyMux : undefined;
-      const rawPaymentMux = this._paymentMuxes.get(peerId);
-      const paymentMux = rawPaymentMux && (typeof rawPaymentMux.sendsOver !== "function" || rawPaymentMux.sendsOver(conn))
-        ? rawPaymentMux
-        : undefined;
-      const rawVerificationMux = this._verificationMuxes.get(peerId);
-      const verificationMux = matchesConn(rawVerificationMux) ? rawVerificationMux : undefined;
+      const proxyMux = muxMatchesConnection(this._muxConnections, this._muxes.get(peerId), conn);
+      const paymentMux = paymentMuxOwnedByConnection(this._paymentMuxes.get(peerId), conn, true);
+      const verificationMux = muxMatchesConnection(this._muxConnections, this._verificationMuxes.get(peerId), conn);
       for (const frame of frames) {
         if (frame.type === MessageType.Ping) {
           if (isOpen()) {
@@ -329,19 +313,16 @@ export class BuyerIdentityContext {
     conn.on("stateChange", (state: ConnectionState) => {
       if (state !== ConnectionState.Closed && state !== ConnectionState.Failed) return;
       const isCurrentSession = this._decoders.get(peerId) === decoder;
-      const ownsMux = (mux: object | undefined): boolean =>
-        mux !== undefined && (this._muxConnections.get(mux) === conn || (isCurrentSession && !this._muxConnections.has(mux)));
       const proxyMux = this._muxes.get(peerId);
-      if (ownsMux(proxyMux)) {
+      if (muxOwnedByClosingConnection(this._muxConnections, proxyMux, conn, isCurrentSession)) {
         proxyMux!.abortPendingUploads();
         this._muxes.delete(peerId);
       }
-      const paymentMux = this._paymentMuxes.get(peerId);
-      if (paymentMux && (typeof paymentMux.sendsOver === "function" ? paymentMux.sendsOver(conn) : isCurrentSession)) {
+      if (paymentMuxOwnedByConnection(this._paymentMuxes.get(peerId), conn, isCurrentSession)) {
         this._paymentMuxes.delete(peerId);
       }
       const verificationMux = this._verificationMuxes.get(peerId);
-      if (ownsMux(verificationMux)) {
+      if (muxOwnedByClosingConnection(this._muxConnections, verificationMux, conn, isCurrentSession)) {
         verificationMux!.close();
         this._verificationMuxes.delete(peerId);
       }

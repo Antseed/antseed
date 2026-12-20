@@ -249,6 +249,7 @@ export {
   BlockedAddressError,
   isBlockedHost,
   isForbiddenIp,
+  isPrivateDiscoveryNetwork,
   assertPublicDialAddress,
   createGuardedLookup,
   guardedLookup,

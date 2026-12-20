@@ -5,6 +5,7 @@
  * static sellers skip the guard so local/e2e setups keep working.
  */
 export {
+  BlockedAddressError,
   createGuardedLookup,
   guardedLookup,
   isBlockedHost,

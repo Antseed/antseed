@@ -1,25 +1,19 @@
 import type { NodeConfig } from '@antseed/node'
 import {
+  formatPublicAddress,
   OFFICIAL_BOOTSTRAP_NODES,
   parseBootstrapList,
-  toBootstrapConfig,
+  unwrapBracketedHost,
   type BootstrapNode,
 } from '@antseed/node/discovery'
 import { allowsPrivateAddresses, networkNodeOptions } from './network.js'
 import type { NetworkCLIConfig } from './types.js'
 
+export const BUYER_DISCOVERY_SCOPE_HEADER = 'x-antseed-discovery-scope'
+
 export interface BuyerDiscoveryScope {
   /** Canonical identifier for the active discovery network and private-address policy. */
   scope: string
-}
-
-export const SCOPED_DISCOVERED_PEERS_VERSION = 1
-
-export interface ScopedDiscoveredPeers {
-  version: typeof SCOPED_DISCOVERED_PEERS_VERSION
-  scope: string
-  peers: unknown[]
-  updatedAt: number
 }
 
 export function buildBuyerBootstrapEntries(
@@ -53,93 +47,33 @@ export function buildBuyerBootstrapNodes(
   network: NetworkCLIConfig | undefined,
   localSeederDhtPort?: number,
 ): BootstrapNode[] {
-  return toBootstrapConfig(
-    parseBootstrapList(
-      buildBuyerBootstrapEntries(network?.bootstrapNodes, localSeederDhtPort, network?.noOfficialBootstrap),
-    ),
+  return parseBootstrapList(
+    buildBuyerBootstrapEntries(network?.bootstrapNodes, localSeederDhtPort, network?.noOfficialBootstrap),
   )
 }
 
 /**
- * Deterministic scope key for persisted buyer peer caches (`buyer.state.json`),
- * preventing public-network cached sellers from leaking into an isolated run
- * (or vice versa) when both reuse the same data directory.
+ * Deterministic scope key for live running-buyer port-reuse checks, preventing
+ * an isolated buyer from silently reusing a public buyer listener (or vice versa).
  */
 export function computeBuyerDiscoveryScope(network: NetworkCLIConfig | undefined): BuyerDiscoveryScope {
   const noOfficialBootstrap = network?.noOfficialBootstrap === true
   const allowPrivateAddresses = allowsPrivateAddresses(network)
+  const configuredNodes = buildBuyerBootstrapNodes(network)
+  const effectiveNodes = noOfficialBootstrap
+    ? configuredNodes
+    : [...OFFICIAL_BOOTSTRAP_NODES, ...configuredNodes]
   const bootstrapNodes = [...new Set(
-    buildBuyerBootstrapNodes(network).map((entry) => `${entry.host.trim().toLowerCase()}:${entry.port}`),
+    effectiveNodes.map((entry) =>
+      formatPublicAddress(unwrapBracketedHost(entry.host.trim()).toLowerCase(), entry.port),
+    ),
   )].sort()
-  return {
-    scope: JSON.stringify({
-      noOfficialBootstrap,
-      allowPrivateAddresses,
-      bootstrapNodes,
-    }),
-  }
-}
-
-function samePersistedPeerSummary(left: unknown, right: unknown): boolean {
-  if (!left || typeof left !== 'object' || !right || typeof right !== 'object') return false
-  const a = left as Record<string, unknown>
-  const b = right as Record<string, unknown>
-  return a.peerId === b.peerId
-    && a.publicAddress === b.publicAddress
-    && a.discoveryAddress === b.discoveryAddress
-    && a.lastSeen === b.lastSeen
-    && a.lastReachedAt === b.lastReachedAt
-}
-
-/**
- * Read the versioned scoped peer envelope from a parsed `buyer.state.json`.
- * Returns null if the envelope is absent/malformed or if a downgraded buyer
- * overwrote top-level `discoveredPeers` / `peersUpdatedAt` while preserving
- * unknown keys from an earlier upgraded run.
- */
-export function readScopedDiscoveredPeers(parsed: unknown): ScopedDiscoveredPeers | null {
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
-  const record = parsed as Record<string, unknown>
-  const raw = record.scopedDiscoveredPeers
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
-  const envelope = raw as Record<string, unknown>
-  if (
-    envelope.version !== SCOPED_DISCOVERED_PEERS_VERSION
-    || typeof envelope.scope !== 'string'
-    || !Array.isArray(envelope.peers)
-    || typeof envelope.updatedAt !== 'number'
-    || !Number.isFinite(envelope.updatedAt)
-  ) {
-    return null
-  }
-  if (record.peersUpdatedAt !== undefined && record.peersUpdatedAt !== envelope.updatedAt) {
-    return null
-  }
-  if (record.discoveredPeers !== undefined) {
-    if (!Array.isArray(record.discoveredPeers) || record.discoveredPeers.length !== envelope.peers.length) {
-      return null
-    }
-    for (let i = 0; i < envelope.peers.length; i += 1) {
-      if (!samePersistedPeerSummary(record.discoveredPeers[i], envelope.peers[i])) {
-        return null
-      }
-    }
-  }
-  return {
-    version: SCOPED_DISCOVERED_PEERS_VERSION,
-    scope: envelope.scope,
-    peers: envelope.peers,
-    updatedAt: envelope.updatedAt,
-  }
-}
-
-export function matchesBuyerDiscoveryScope(
-  parsed: unknown,
-  expected: BuyerDiscoveryScope | null | undefined,
-): boolean {
-  if (!expected) return true
-  const scoped = readScopedDiscoveredPeers(parsed)
-  return scoped !== null && scoped.scope === expected.scope
+  const scope = JSON.stringify({
+    noOfficialBootstrap,
+    allowPrivateAddresses,
+    bootstrapNodes,
+  }).replace(/[^\x20-\x7e]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`)
+  return { scope }
 }
 
 /**

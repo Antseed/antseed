@@ -1,10 +1,5 @@
 import { nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
-import {
-  matchesBuyerDiscoveryScope,
-  readScopedDiscoveredPeers,
-  SCOPED_DISCOVERED_PEERS_VERSION,
-  type BuyerDiscoveryScope,
-} from '../config/buyer-network.js'
+import { BUYER_DISCOVERY_SCOPE_HEADER, type BuyerDiscoveryScope } from '../config/buyer-network.js'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -293,7 +288,7 @@ export interface BuyerProxyConfig {
   buyerIdentities?: BuyerIdentityLoader
   /** `buyer.minPeerReputation`, so gateway policies narrow under it (also enforced by the router plugin). */
   minPeerReputation?: number
-  /** Active discovery network scope so cached peers never cross between public and isolated networks. */
+  /** Active discovery network scope reported on `/v1/models` for port-reuse checks. */
   discoveryScope?: BuyerDiscoveryScope
   /**
    * The effective `buyer.maxPricing.defaults` the router plugin enforces. Only recorded in
@@ -1206,17 +1201,9 @@ export function parsePersistedPeers(
   parsed: unknown,
   nowMs: number = Date.now(),
   maxAgeMs: number = CARRY_FORWARD_TTL_MS,
-  expectedScope?: BuyerDiscoveryScope | null,
 ): PeerInfo[] {
   if (!parsed || typeof parsed !== 'object') return []
-  const scoped = readScopedDiscoveredPeers(parsed)
-  let discovered: unknown
-  if (expectedScope) {
-    if (!scoped || scoped.scope !== expectedScope.scope) return []
-    discovered = scoped.peers
-  } else {
-    discovered = scoped ? scoped.peers : (parsed as { discoveredPeers?: unknown }).discoveredPeers
-  }
+  const discovered = (parsed as { discoveredPeers?: unknown }).discoveredPeers
   if (!Array.isArray(discovered)) return []
 
   const peers: PeerInfo[] = []
@@ -1672,7 +1659,6 @@ export class BuyerProxy {
   private _lastPeerStateQueuedAt: number | null = null
   /** A non-empty peer list was hydrated from buyer.state.json or written to it. */
   private _peerListSaved = false
-  private _persistedPeersMismatched = false
   /** The first non-empty peer list is being written; later lists wait for the batch. */
   private _firstPeerListQueued = false
   /** Set by stop() before its final write: later changes die with the process. */
@@ -2905,20 +2891,13 @@ export class BuyerProxy {
     try {
       const raw = await readFile(this._stateFile, 'utf-8')
       const parsed = JSON.parse(raw) as unknown
-      this._persistedPeersMismatched = false
-      if (!matchesBuyerDiscoveryScope(parsed, this._discoveryScope)) {
-        this._persistedPeersMismatched = true
-        log(`Skipping cached peers in ${this._stateFile}: discovery scope mismatch`)
-        return
-      }
-      // Cooldowns survive a restart within the same discovery scope — a peer
-      // that died ten seconds before we exited is still dead — but the parser
-      // clamps anything expired or impossibly distant, so a restart can never
-      // extend one. Nothing new can escalate until a success re-establishes
-      // that the buyer is healthy.
+      // Cooldowns survive a restart — a peer that died ten seconds before we
+      // exited is still dead — but the parser clamps anything expired or
+      // impossibly distant, so a restart can never extend one. Nothing new can
+      // escalate until a success re-establishes that the buyer is healthy.
       this._peerHealth = parsePersistedPeerHealth(parsed, this._now())
       this._sellerHealth = SellerHealthBook.parse((parsed as { sellerHealth?: unknown }).sellerHealth, this._now())
-      const peers = parsePersistedPeers(parsed, Date.now(), CARRY_FORWARD_TTL_MS, this._discoveryScope)
+      const peers = parsePersistedPeers(parsed)
       if (peers.length === 0) {
         return
       }
@@ -2927,8 +2906,7 @@ export class BuyerProxy {
       this._teeVerification.observePeers(peers)
       // Preserve the original discovery timestamp so cacheAgeMs reflects how
       // long ago the persisted data was actually written, not startup time.
-      const scoped = this._discoveryScope ? readScopedDiscoveredPeers(parsed) : null
-      const peersUpdatedAt = scoped?.updatedAt ?? (parsed as { peersUpdatedAt?: unknown }).peersUpdatedAt
+      const peersUpdatedAt = (parsed as { peersUpdatedAt?: unknown }).peersUpdatedAt
       this._cacheLastUpdatedAtMs = typeof peersUpdatedAt === 'number' && Number.isFinite(peersUpdatedAt)
         ? peersUpdatedAt
         : Date.now()
@@ -3188,15 +3166,7 @@ export class BuyerProxy {
     const sessionOverrides = state === 'connected'
       ? { pinnedPeerId: this._pinnedPeer, defaultRoutedModel: this._defaultRoutedModel, defaultRouter: this._defaultRouterJson }
       : {}
-    // While mismatched previous-scope peers may still sit on disk, include the current peer-list
-    // patch, scoped peer envelope, and reset health maps directly in the `connected` write so a
-    // failed earlier peer write can never leave old-scope peers or cooldowns paired with our live PID.
-    const rewritingMismatchedPeers = state === 'connected' && this._persistedPeersMismatched
-    const epochAtWrite = this._cacheMutationEpoch
-    const now = this._now()
-    const mismatchedPeersPatch = rewritingMismatchedPeers ? this._peerStatePatch(now, true) : {}
-    const includedPeers = rewritingMismatchedPeers && this._cachedPeers.length > 0
-    const written = await this._mergeStateFile({
+    await this._mergeStateFile({
       state,
       pid: process.pid,
       port: this._port,
@@ -3207,15 +3177,7 @@ export class BuyerProxy {
         maxReserveAmountUsdc: this._maxReserveAmountUsdc,
       },
       ...sessionOverrides,
-      ...mismatchedPeersPatch,
     })
-    if (rewritingMismatchedPeers && written) {
-      this._persistedPeersMismatched = false
-      if (includedPeers) this._peerListSaved = true
-      if (this._cacheMutationEpoch === epochAtWrite) {
-        this._peersPersistPending = false
-      }
-    }
   }
 
   private _startIncrementalDiscoverySweep(): void {
@@ -3256,6 +3218,8 @@ export class BuyerProxy {
       for (const field of PEER_CATALOG_FIELDS) {
         if (peer[field] === undefined) delete mergedPeer[field]
       }
+      // Fresh observations are authoritative for discoveryAddress so a retired fallback endpoint is cleared.
+      if (peer.discoveryAddress === undefined) delete mergedPeer.discoveryAddress
       if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) {
         mergedPeer.lastReachedAt = prev.lastReachedAt
       }
@@ -3290,7 +3254,7 @@ export class BuyerProxy {
     }
   }
 
-  private _peersStatePatch(now: number = this._now()): Record<string, unknown> {
+  private _peersStatePatch(): Record<string, unknown> {
     // Write discovered peers to buyer.state.json so the dashboard can read them
     // without running its own DHT node.
     const peers = this._cachedPeers.map((p) => {
@@ -3368,34 +3332,10 @@ export class BuyerProxy {
     const onChainRefreshedAt = this._cachedPeers
       .map((p) => p.onChainStatsFetchedAt ?? 0)
       .reduce((max, v) => (v > max ? v : max), 0)
-    const updateRefreshTime = onChainRefreshedAt > 0 || this._persistedPeersMismatched
     return {
-      // Keep top-level discoveredPeers as a compatibility mirror for legacy readers;
-      // scoped readers consume only scopedDiscoveredPeers and verify mirror alignment.
       discoveredPeers: peers,
-      peersUpdatedAt: now,
-      scopedDiscoveredPeers: this._discoveryScope
-        ? {
-          version: SCOPED_DISCOVERED_PEERS_VERSION,
-          scope: this._discoveryScope.scope,
-          peers,
-          updatedAt: now,
-        }
-        : undefined,
-      // Remove any legacy standalone discoveryScope key so downgraded writers cannot leave it stale.
-      discoveryScope: undefined,
-      // mergeJsonStateFile deletes keys whose patch value is explicitly undefined.
-      ...(updateRefreshTime ? { onChainStatsRefreshedAt: onChainRefreshedAt > 0 ? onChainRefreshedAt : undefined } : {}),
-    }
-  }
-
-  private _peerStatePatch(now: number, includePeers: boolean): Record<string, unknown> {
-    this._peerHealth = prunePeerHealth(this._peerHealth, now)
-    return {
-      ...(includePeers ? this._peersStatePatch(now) : {}),
-      peerHealth: serializePeerHealth(this._peerHealth),
-      sellerHealth: this._sellerHealth.serialize(now),
-      peerHealthUpdatedAt: now,
+      peersUpdatedAt: Date.now(),
+      ...(onChainRefreshedAt > 0 ? { onChainStatsRefreshedAt: onChainRefreshedAt } : {}),
     }
   }
 
@@ -3617,15 +3557,20 @@ export class BuyerProxy {
     }
     this._lastPeerStateQueuedAt = performance.now()
     const now = this._now()
+    this._peerHealth = prunePeerHealth(this._peerHealth, now)
     const withPeers = this._peersPersistPending
     const listsPeers = withPeers && this._cachedPeers.length > 0
     this._peersPersistPending = false
     if (listsPeers && !this._peerListSaved) this._firstPeerListQueued = true
-    void this._mergeStateFile(this._peerStatePatch(now, withPeers)).then((written) => {
+    void this._mergeStateFile({
+      ...(withPeers ? this._peersStatePatch() : {}),
+      peerHealth: serializePeerHealth(this._peerHealth),
+      sellerHealth: this._sellerHealth.serialize(now),
+      peerHealthUpdatedAt: now,
+    }).then((written) => {
       if (listsPeers) this._firstPeerListQueued = false
       if (written) {
         if (listsPeers) this._peerListSaved = true
-        if (withPeers) this._persistedPeersMismatched = false
         return
       }
       if (withPeers) this._peersPersistPending = true
@@ -4433,8 +4378,9 @@ export class BuyerProxy {
   /**
    * GET /v1/models[?type=text|images] and GET /v1/models/:id — answered
    * locally from the discovered-peer cache, aggregated across the network. The
-   * `x-antseed-request-id` response header keeps the port-reuse probe in
-   * `buyer start` recognizing this as an Antseed proxy.
+   * `x-antseed-request-id` and `x-antseed-discovery-scope` response headers let
+   * the port-reuse probe in `buyer start` recognize this as an Antseed proxy
+   * and verify it runs on the same discovery scope.
    */
   private async _handleNetworkModels(
     res: ServerResponse,
@@ -4443,7 +4389,11 @@ export class BuyerProxy {
     excludeVideoModels = false,
   ): Promise<void> {
     const url = new URL(rawPath, 'http://localhost')
-    const responseHeaders = { 'content-type': 'application/json', 'x-antseed-request-id': randomUUID() }
+    const responseHeaders: Record<string, string> = {
+      'content-type': 'application/json',
+      'x-antseed-request-id': randomUUID(),
+      ...(this._discoveryScope ? { [BUYER_DISCOVERY_SCOPE_HEADER]: this._discoveryScope.scope } : {}),
+    }
     const peers = await this._getPeers()
     const peerById = new Map<string, PeerInfo>(peers.map((peer) => [peer.peerId, peer]))
     // Lists what a request could be routed to. `?scope=network` is the console

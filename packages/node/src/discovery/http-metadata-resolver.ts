@@ -8,6 +8,7 @@ import {
   type DialAddressLookup,
 } from './address-guard.js';
 import { formatPublicAddress, unwrapBracketedHost } from './public-address.js';
+import { collectBoundedText } from './verification-utils.js';
 import { debugLog, debugWarn } from '../utils/debug.js';
 
 export const MAX_METADATA_HTTP_RESPONSE_SIZE = 256 * 1024;
@@ -245,7 +246,11 @@ export class HttpMetadataResolver implements MetadataResolver {
         return null;
       }
 
-      const body = await readResponseBodyWithLimit(response, this.maxResponseBytes, controller.signal, timeoutError);
+      const body = await collectBoundedText(response, this.maxResponseBytes, {
+        createLimitError: () => new RangeError(`metadata response exceeds ${this.maxResponseBytes} bytes`),
+        race: (promise) => raceWithAbort(promise, controller.signal, timeoutError),
+        cancelBody: cancelQuietly,
+      });
       const parsed = JSON.parse(body) as unknown;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new SyntaxError('metadata response must be a JSON object');
@@ -340,50 +345,4 @@ export class HttpMetadataResolver implements MetadataResolver {
   private getEndpointKey(host: string, port: number): string {
     return formatPublicAddress(host, port);
   }
-}
-
-async function readResponseBodyWithLimit(
-  response: Response,
-  maxBytes: number,
-  signal: AbortSignal,
-  timeoutError: Error,
-): Promise<string> {
-  const contentLength = Number(response.headers.get('content-length') ?? '');
-  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-    cancelQuietly(response.body);
-    throw new RangeError(`metadata response exceeds ${maxBytes} bytes`);
-  }
-  if (!response.body) {
-    const text = await raceWithAbort(response.text(), signal, timeoutError);
-    if (new TextEncoder().encode(text).byteLength > maxBytes) {
-      throw new RangeError(`metadata response exceeds ${maxBytes} bytes`);
-    }
-    return text;
-  }
-
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-  try {
-    for (;;) {
-      const { done, value } = await raceWithAbort(reader.read(), signal, timeoutError);
-      if (done) break;
-      totalBytes += value.byteLength;
-      if (totalBytes > maxBytes) {
-        throw new RangeError(`metadata response exceeds ${maxBytes} bytes`);
-      }
-      chunks.push(value);
-    }
-  } catch (err) {
-    cancelQuietly(reader);
-    throw err;
-  }
-
-  const body = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder().decode(body);
 }

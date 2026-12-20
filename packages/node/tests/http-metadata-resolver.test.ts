@@ -657,51 +657,75 @@ describe('HttpMetadataResolver', () => {
     const metadata = buildMetadata();
     const metadataJson = JSON.stringify(metadata);
     const maxResponseBytes = Buffer.byteLength(metadataJson, 'utf8') + 64;
-    const neverSettlingBody = (): ReadableStream<Uint8Array> => new ReadableStream<Uint8Array>({
-      pull(controller) {
-        controller.enqueue(new Uint8Array(maxResponseBytes + 64).fill(0x78));
-      },
-      cancel() {
-        return new Promise<void>(() => {});
-      },
-    });
+    const makeNeverSettlingBody = () => {
+      const cancelSpy = vi.fn(() => new Promise<void>(() => {}));
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          controller.enqueue(new Uint8Array(maxResponseBytes + 64).fill(0x78));
+        },
+        cancel: cancelSpy,
+      });
+      return { stream, cancelSpy };
+    };
     const okResponse = (): Response => new Response(metadataJson, {
       status: 200,
       headers: { 'content-type': 'application/json' },
     });
 
-    const cases: Array<{ label: string; badResponse: () => Response }> = [
+    const cases: Array<{ label: string; badResponse: () => { response: Response; cancelSpy: ReturnType<typeof vi.fn> } }> = [
       {
         label: 'redirect',
-        badResponse: () => new Response(neverSettlingBody(), {
-          status: 302,
-          headers: { location: 'http://127.0.0.1:80/secret' },
-        }),
+        badResponse: () => {
+          const { stream, cancelSpy } = makeNeverSettlingBody();
+          return {
+            response: new Response(stream, {
+              status: 302,
+              headers: { location: 'http://127.0.0.1:80/secret' },
+            }),
+            cancelSpy,
+          };
+        },
       },
       {
         label: 'non-OK',
-        badResponse: () => new Response(neverSettlingBody(), { status: 503 }),
+        badResponse: () => {
+          const { stream, cancelSpy } = makeNeverSettlingBody();
+          return { response: new Response(stream, { status: 503 }), cancelSpy };
+        },
       },
       {
         label: 'oversized content-length',
-        badResponse: () => new Response(neverSettlingBody(), {
-          status: 200,
-          headers: { 'content-length': String(maxResponseBytes + 1000) },
-        }),
+        badResponse: () => {
+          const { stream, cancelSpy } = makeNeverSettlingBody();
+          return {
+            response: new Response(stream, {
+              status: 200,
+              headers: { 'content-length': String(maxResponseBytes + 1000) },
+            }),
+            cancelSpy,
+          };
+        },
       },
       {
         label: 'oversized streamed body',
-        badResponse: () => new Response(neverSettlingBody(), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        }),
+        badResponse: () => {
+          const { stream, cancelSpy } = makeNeverSettlingBody();
+          return {
+            response: new Response(stream, {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            }),
+            cancelSpy,
+          };
+        },
       },
     ];
 
     for (let i = 0; i < cases.length; i += 1) {
       const testCase = cases[i]!;
+      const { response: badRes, cancelSpy } = testCase.badResponse();
       const fetchMock = vi.fn()
-        .mockResolvedValueOnce(testCase.badResponse())
+        .mockResolvedValueOnce(badRes)
         .mockResolvedValueOnce(okResponse());
       vi.stubGlobal('fetch', fetchMock);
 
@@ -723,9 +747,11 @@ describe('HttpMetadataResolver', () => {
         return val;
       });
 
-      await vi.advanceTimersByTimeAsync(100);
-      expect(firstSettled, `${testCase.label}: first lookup must settle within deadline`).toBe(true);
-      expect(secondResult, `${testCase.label}: queued lookup must acquire released slot and succeed`).toEqual(
+      // Advance strictly BEFORE the 50ms timeout deadline to prove slot release is immediate, not timeout-driven.
+      await vi.advanceTimersByTimeAsync(10);
+      expect(cancelSpy, `${testCase.label}: body cancel() must be invoked`).toHaveBeenCalledTimes(1);
+      expect(firstSettled, `${testCase.label}: first lookup must settle before the 50ms deadline`).toBe(true);
+      expect(secondResult, `${testCase.label}: queued lookup must acquire released slot and succeed before the 50ms deadline`).toEqual(
         expect.objectContaining({ peerId: metadata.peerId }),
       );
       await expect(firstPromise).resolves.toBeNull();

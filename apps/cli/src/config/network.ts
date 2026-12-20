@@ -1,3 +1,4 @@
+import { isPrivateDiscoveryNetwork } from '@antseed/node/discovery';
 import type { NetworkCLIConfig } from './types.js';
 
 export interface NetworkNodeOptions {
@@ -40,5 +41,5 @@ export function networkNodeOptions(
 
 /** True only when the operator explicitly isolated the network and opted into private IPs in config. */
 export function allowsPrivateAddresses(network?: NetworkCLIConfig): boolean {
-  return network?.noOfficialBootstrap === true && network?.allowPrivateIPs === true;
+  return isPrivateDiscoveryNetwork(network);
 }

@@ -51,30 +51,51 @@ export function withTimeoutSignal(signal: AbortSignal | undefined, timeoutMs: nu
   };
 }
 
-export async function readBodyWithLimit(response: Response, maxBytes: number): Promise<string> {
+export interface CollectBoundedTextOptions {
+  createLimitError?: () => Error;
+  race?: <T>(promise: Promise<T>) => Promise<T>;
+  cancelBody?: (target: { cancel: () => Promise<unknown> } | null | undefined) => void | Promise<unknown>;
+}
+
+export async function collectBoundedText(
+  response: Response,
+  maxBytes: number,
+  options?: CollectBoundedTextOptions,
+): Promise<string> {
+  const createLimitError = options?.createLimitError ?? (() => new Error(`Proof body exceeds ${maxBytes} bytes`));
+  const race = options?.race ?? (<T>(promise: Promise<T>) => promise);
+  const cancelBody = options?.cancelBody ?? (async (target) => {
+    await target?.cancel().catch(() => {});
+  });
+
   const contentLength = Number(response.headers.get("content-length") ?? "");
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-    throw new Error(`Proof body exceeds ${maxBytes} bytes`);
+    await cancelBody(response.body);
+    throw createLimitError();
   }
   if (!response.body) {
-    const text = await response.text();
+    const text = await race(response.text());
     if (new TextEncoder().encode(text).byteLength > maxBytes) {
-      throw new Error(`Proof body exceeds ${maxBytes} bytes`);
+      throw createLimitError();
     }
     return text;
   }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw new Error(`Proof body exceeds ${maxBytes} bytes`);
+  try {
+    for (;;) {
+      const { done, value } = await race(reader.read());
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        throw createLimitError();
+      }
+      chunks.push(value);
     }
-    chunks.push(value);
+  } catch (err) {
+    await cancelBody(reader);
+    throw err;
   }
   const merged = new Uint8Array(total);
   let offset = 0;
@@ -83,4 +104,8 @@ export async function readBodyWithLimit(response: Response, maxBytes: number): P
     offset += chunk.byteLength;
   }
   return new TextDecoder().decode(merged);
+}
+
+export async function readBodyWithLimit(response: Response, maxBytes: number): Promise<string> {
+  return collectBoundedText(response, maxBytes);
 }
