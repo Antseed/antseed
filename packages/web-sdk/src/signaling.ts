@@ -28,14 +28,10 @@ export type WebSocketCtor = new (url: string) => WebSocketLike;
 const MAX_LINE_BUFFER = 64 * 1024;
 const MAX_REFUSAL_REASON_LEN = 256;
 
-export class SignalingConnectError extends Error {
-  constructor(
-    message: string,
-    readonly retryable: boolean,
-  ) {
-    super(message);
-    this.name = 'SignalingConnectError';
-  }
+function socketErrorDetail(event: { message?: unknown; error?: { message?: unknown } } | undefined): string {
+  if (typeof event?.message === 'string' && event.message.length > 0) return event.message;
+  if (typeof event?.error?.message === 'string' && event.error.message.length > 0) return event.error.message;
+  return '';
 }
 
 export class SignalingSocket {
@@ -79,33 +75,18 @@ export class SignalingSocket {
     // Keep one error listener attached for the WebSocket lifetime so Node hosts
     // injecting `ws` never suffer an unhandled EventEmitter 'error' throw after open or abort.
     ws.addEventListener('error', (event: { message?: unknown; error?: { message?: unknown } }) => {
+      const detail = socketErrorDetail(event);
       if (!settled) {
         settled = true;
         cleanupConnectListeners();
-        const detail =
-          typeof event?.message === 'string' && event.message.length > 0
-            ? event.message
-            : typeof event?.error?.message === 'string' && event.error.message.length > 0
-              ? event.error.message
-              : '';
-        const statusMatch = /Unexpected server response:\s*(\d{3})/.exec(detail);
-        const statusCode = statusMatch ? Number(statusMatch[1]) : null;
-        // Retry only transient capacity statuses (429/503) or opaque browser WS upgrade errors.
-        const retryable = detail === '' || statusCode === 429 || statusCode === 503;
         const message = detail
           ? `signaling connect failed: ${url} (${detail})`
           : `signaling connect failed: ${url}`;
-        rejectConnect?.(new SignalingConnectError(message, retryable));
+        rejectConnect?.(new Error(message));
         return;
       }
       if (!opened) return;
-      const detail =
-        typeof event?.message === 'string' && event.message.length > 0
-          ? event.message
-          : typeof event?.error?.message === 'string' && event.error.message.length > 0
-            ? event.error.message
-            : 'signaling socket error';
-      socket.notifyClose(detail, true);
+      socket.notifyClose(detail || 'signaling socket error', true);
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -140,8 +121,7 @@ export class SignalingSocket {
         }
         settled = true;
         cleanupConnectListeners();
-        const retryable = event.code === 1006 || event.code === 1013;
-        reject(new SignalingConnectError(`signaling closed: ${event.code} ${event.reason ?? ''}`, retryable));
+        reject(new Error(`signaling closed: ${event.code} ${event.reason ?? ''}`));
       };
       const onAbort = (): void => {
         if (settled) return;

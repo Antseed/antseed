@@ -529,11 +529,13 @@ describe('web-sdk transport security', () => {
       env: harness.env,
     });
 
-    await client.connect(SELLER_PEER_ID);
+    const session = await client.connect(SELLER_PEER_ID);
     const legacyWiring = await client.requireSession(SELLER_PEER_ID);
     expect(legacyWiring.conn.authenticatedSdp).toBe(false);
     expect(harness.connectionCount()).toBe(1);
 
+    // Peer was not pinned (unsigned final answer cleared authenticatedSdp); natural reconnect with hint fails closed.
+    session.close();
     await expect(
       client.connect({
         peerId: SELLER_PEER_ID,
@@ -652,51 +654,21 @@ describe('web-sdk transport security', () => {
     await client.close();
   });
 
-  it('does not reuse an open unsigned legacy session when stricter policy requires signed SDP', async () => {
-    const harness = createSignalingHarness((_offer, sendFromRelay) => {
-      sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP });
-    });
-
-    const client = AntseedWebClient.ephemeral({
-      relayUrl: 'http://relay.invalid',
-      wallet: BUYER_WALLET,
-      payment: { rpcUrl: '' },
-      connection: { connectTimeoutMs: 2_000, requireSignedSdp: false },
-      env: harness.env,
-    });
-
-    await client.connect(SELLER_PEER_ID);
-    expect(harness.connectionCount()).toBe(1);
-
-    await expect(
-      client.connect({
-        peerId: SELLER_PEER_ID,
-        providers: [],
-        capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
-      }),
-    ).rejects.toThrow(/unsigned SDP/i);
-    expect(harness.connectionCount()).toBe(2);
-    await client.close();
-  });
-
-  it('supersedes an in-flight legacy handshake and lets the superseded caller follow the replacement on seller close', async () => {
-    const activeRelays: RelayResponder[] = [];
+  it('does not abort a pending legacy handshake when a discovery hint arrives and applies the hint on reconnect', async () => {
+    let answerMode: 'unsigned' | 'signed' = 'unsigned';
     const pendingOffers: Array<{ relay: RelayResponder }> = [];
-    const harness = createSignalingHarness(
-      (_offer, _send, relay) => {
+    const harness = createSignalingHarness((_offer, sendFromRelay, relay) => {
+      if (pendingOffers.length === 0) {
         pendingOffers.push({ relay });
-      },
-      {
-        onHello: (_hello, relay) => {
-          // Model real Node ConnectionManager behavior: a second connection from the same
-          // buyer immediately tears down the earlier pending signaling connection.
-          for (const older of activeRelays.splice(0)) {
-            older.close(1000, 'replaced by newer connection');
-          }
-          activeRelays.push(relay);
-        },
-      },
-    );
+        return;
+      }
+      if (answerMode === 'unsigned') {
+        sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP });
+      } else {
+        const auth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
+        sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth });
+      }
+    });
 
     const client = AntseedWebClient.ephemeral({
       relayUrl: 'http://relay.invalid',
@@ -709,99 +681,43 @@ describe('web-sdk transport security', () => {
     const legacyPromise = client.connect(SELLER_PEER_ID);
     await waitForCondition(() => pendingOffers.length === 1);
 
-    const strictPromise = client.connect({
+    // Discovery hint arrives while the legacy handshake is still pending: share it without aborting.
+    const hintedPromise = client.connect({
       peerId: SELLER_PEER_ID,
       providers: [],
       capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
     });
-    await waitForCondition(() => pendingOffers.length === 2);
+    expect(harness.connectionCount()).toBe(1);
 
-    const signedAuth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
-    pendingOffers[1]!.relay.send({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth: signedAuth });
-
-    const [legacySession, strictSession] = await Promise.all([legacyPromise, strictPromise]);
-    expect(harness.connectionCount()).toBe(2);
-    expect(strictSession.peer.peerId).toBe(SELLER_PEER_ID);
+    pendingOffers[0]!.relay.send({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP });
+    const [legacySession, hintedSession] = await Promise.all([legacyPromise, hintedPromise]);
+    expect(harness.connectionCount()).toBe(1);
     expect(legacySession.peer.peerId).toBe(SELLER_PEER_ID);
-    const liveWiring = await client.requireSession(SELLER_PEER_ID, [CONNECTION_CAPABILITY_SIGNED_SDP_V1]);
-    expect(liveWiring.conn.authenticatedSdp).toBe(true);
-    expect(harness.connectionCount()).toBe(2);
-    await client.close();
-  });
-
-  it('cancels a slow legacy handshake before starting its signed replacement so a delayed legacy hello cannot displace it', async () => {
-    const receivedHellos: Record<string, unknown>[] = [];
-    const activeRelays: RelayResponder[] = [];
-    const harness = createSignalingHarness(
-      (_offer, sendFromRelay) => {
-        const signedAuth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
-        sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth: signedAuth });
-      },
-      {
-        onHello: (hello, relay) => {
-          receivedHellos.push(hello);
-          // Model Node ConnectionManager: a later hello from the same buyer closes the existing session.
-          for (const older of activeRelays.splice(0)) {
-            older.close(1000, 'replaced by later hello');
-          }
-          activeRelays.push(relay);
-        },
-      },
-    );
-
-    // Delay ONLY the first (legacy) hello signature until after the signed replacement starts.
-    let releaseLegacySign!: () => void;
-    let legacySignStarted = false;
-    let pausedLegacyNonce = '';
-    const delayedWallet = new Proxy(BUYER_WALLET, {
-      get(target, prop, receiver) {
-        if (prop === 'signMessage') {
-          return async (message: string | Uint8Array) => {
-            if (!legacySignStarted && typeof message === 'string' && message.startsWith('antseed-msg-v1:hello|')) {
-              legacySignStarted = true;
-              pausedLegacyNonce = message.split('|')[3] ?? '';
-              await new Promise<void>((resolve) => {
-                releaseLegacySign = resolve;
-              });
-            }
-            return target.signMessage(message);
-          };
-        }
-        const value = Reflect.get(target, prop, receiver);
-        return typeof value === 'function' ? value.bind(target) : value;
-      },
-    });
-
-    const client = AntseedWebClient.ephemeral({
-      relayUrl: 'http://relay.invalid',
-      wallet: delayedWallet,
-      payment: { rpcUrl: '' },
-      connection: { connectTimeoutMs: 2_000, requireSignedSdp: false },
-      env: harness.env,
-    });
-
-    const legacyPromise = client.connect(SELLER_PEER_ID);
-    await waitForCondition(() => legacySignStarted);
-
-    // Start the strict signed replacement while legacy hello signing is still suspended.
-    const strictPromise = client.connect({
-      peerId: SELLER_PEER_ID,
-      providers: [],
-      capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
-    });
-
-    // Now unblock the delayed legacy hello signing — it must abort without sending its hello.
-    releaseLegacySign();
-
-    const [legacySession, strictSession] = await Promise.all([legacyPromise, strictPromise]);
-    expect(strictSession.peer.peerId).toBe(SELLER_PEER_ID);
-    expect(legacySession.peer.peerId).toBe(SELLER_PEER_ID);
-    // Only the strict replacement's hello ever reached the seller; the cancelled legacy hello was never sent.
-    expect(receivedHellos).toHaveLength(1);
-    expect((receivedHellos[0]!.auth as { nonce?: string }).nonce).not.toBe(pausedLegacyNonce);
-    const liveWiring = await client.requireSession(SELLER_PEER_ID, [CONNECTION_CAPABILITY_SIGNED_SDP_V1]);
-    expect(liveWiring.conn.authenticatedSdp).toBe(true);
+    expect(hintedSession.peer.peerId).toBe(SELLER_PEER_ID);
+    const liveWiring = await client.requireSession(SELLER_PEER_ID);
     expect(liveWiring.conn.isOpen).toBe(true);
+    expect(liveWiring.conn.authenticatedSdp).toBe(false);
+
+    // Next natural reconnect enforces the discovery hint.
+    legacySession.close();
+    await expect(
+      client.connect({
+        peerId: SELLER_PEER_ID,
+        providers: [],
+        capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
+      }),
+    ).rejects.toThrow(/unsigned SDP/i);
+    expect(harness.connectionCount()).toBe(2);
+
+    answerMode = 'signed';
+    await client.connect({
+      peerId: SELLER_PEER_ID,
+      providers: [],
+      capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
+    });
+    const signedWiring = await client.requireSession(SELLER_PEER_ID);
+    expect(signedWiring.conn.authenticatedSdp).toBe(true);
+    expect(harness.connectionCount()).toBe(3);
     await client.close();
   });
 
@@ -1185,7 +1101,8 @@ describe('web-sdk transport security', () => {
       payload: encodeFrame({ type: MessageType.HttpResponse, messageId: 1, payload: new Uint8Array([1, 2, 3]) }),
     });
 
-    // 3. Upgrade to a signed replacement session while the old async handler is still pending.
+    // 3. Disconnect and reconnect with a signed session while the old async handler is still pending.
+    client.disconnect(SELLER_PEER_ID);
     await client.connect({
       peerId: SELLER_PEER_ID,
       providers: [],
@@ -1221,7 +1138,7 @@ describe('web-sdk transport security', () => {
     await client.close();
   });
 
-  it('keeps request muxes bound to the acquired connection across a concurrent signed-SDP upgrade', async () => {
+  it('keeps request muxes bound to the acquired connection across a concurrent reconnect', async () => {
     let attempt = 0;
     const harness = createSignalingHarness((_offer, sendFromRelay) => {
       attempt += 1;
@@ -1245,9 +1162,8 @@ describe('web-sdk transport security', () => {
     const oldWiring = await client.requireSession(SELLER_PEER_ID);
     const oldSendSpy = vi.spyOn(oldWiring.proxyMux, 'sendProxyRequest');
 
-    // Complete a verified signed-SDP upgrade in the exact window between BuyerRequestHandler's
-    // getConnection() resolving (the 2nd requireSession call inside sendRequest) and
-    // BuyerRequestHandler calling getMux(peerId, conn) / getVerificationMux(peerId, conn).
+    // Disconnect and reconnect with a signed session in the exact window between
+    // BuyerRequestHandler's getConnection() resolving and getMux(peerId, conn).
     let legacyCalls = 0;
     const origRequireSession = client.requireSession.bind(client);
     vi.spyOn(client, 'requireSession').mockImplementation(async (peerId, caps) => {
@@ -1255,7 +1171,7 @@ describe('web-sdk transport security', () => {
       if (caps === undefined && result === oldWiring) {
         legacyCalls += 1;
         if (legacyCalls === 2) {
-          // Retire oldWiring and publish the verified signed replacement before getConnection() returns.
+          client.disconnect(SELLER_PEER_ID);
           await origRequireSession(SELLER_PEER_ID, [CONNECTION_CAPABILITY_SIGNED_SDP_V1]);
         }
       }
@@ -1706,8 +1622,8 @@ describe('web-sdk transport security', () => {
     await pinningClient.close();
   });
 
-  it('cancels pending signed-SDP replacements on SellerSession.close(), disconnect(), and closeAll()', async () => {
-    // 1. SellerSession.close() cancels a pending signed replacement so a late answer cannot publish it.
+  it('cancels pending handshakes on SellerSession.close(), disconnect(), and closeAll()', async () => {
+    // 1. SellerSession.close() cancels a pending reconnect so a late answer cannot publish it.
     let attempt1 = 0;
     let pendingRelay1: RelayResponder | null = null;
     const harness1 = createSignalingHarness((_offer, sendFromRelay, relay) => {
@@ -1729,19 +1645,20 @@ describe('web-sdk transport security', () => {
       env: harness1.env,
     });
 
-    const legacySession1 = await client1.connect(SELLER_PEER_ID);
-    const upgradePromise1 = client1.connect({
+    const session1 = await client1.connect(SELLER_PEER_ID);
+    session1.close();
+    const pendingReconnect1 = client1.connect({
       peerId: SELLER_PEER_ID,
       providers: [],
       capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
     });
     await waitForCondition(() => pendingRelay1 !== null);
 
-    legacySession1.close();
+    session1.close();
     const lateAuth1 = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
     pendingRelay1!.send({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth: lateAuth1 });
 
-    await expect(upgradePromise1).rejects.toThrow(/disconnected|aborted/i);
+    await expect(pendingReconnect1).rejects.toThrow(/disconnected|aborted/i);
     // No leaked live session was published from attempt 2; a fresh connect opens attempt 3.
     const freshAfterSessionClose = await client1.connect(SELLER_PEER_ID);
     expect(harness1.connectionCount()).toBe(3);
@@ -1786,14 +1703,12 @@ describe('web-sdk transport security', () => {
     expect(harness2.connectionCount()).toBe(2);
     await client2.close();
 
-    // 3. closeAll() cancels pending signed replacements and leaves no session that can open afterward.
+    // 3. closeAll() cancels pending handshakes and leaves no session that can open afterward.
     let attempt3 = 0;
     let pendingRelay3: RelayResponder | null = null;
     const harness3 = createSignalingHarness((_offer, sendFromRelay, relay) => {
       attempt3 += 1;
       if (attempt3 === 1) {
-        sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP });
-      } else if (attempt3 === 2) {
         pendingRelay3 = relay;
       } else {
         const auth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
@@ -1808,8 +1723,7 @@ describe('web-sdk transport security', () => {
       env: harness3.env,
     });
 
-    await client3.connect(SELLER_PEER_ID);
-    const upgradePromise3 = client3.connect({
+    const pendingConnect3 = client3.connect({
       peerId: SELLER_PEER_ID,
       providers: [],
       capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
@@ -1820,68 +1734,18 @@ describe('web-sdk transport security', () => {
     const lateAuth3 = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
     pendingRelay3!.send({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth: lateAuth3 });
 
-    await expect(upgradePromise3).rejects.toThrow(/disconnected|aborted/i);
+    await expect(pendingConnect3).rejects.toThrow(/disconnected|aborted/i);
     const freshAfterCloseAll = await client3.connect(SELLER_PEER_ID);
-    expect(harness3.connectionCount()).toBe(3);
+    expect(harness3.connectionCount()).toBe(2);
     freshAfterCloseAll.close();
     await client3.close();
   });
 
-  it('keeps an active unsigned legacy session alive when an unverified relay summary claims signed SDP, while trusted strict policy fails closed', async () => {
-    let answerMode: 'unsigned' | 'signed' = 'unsigned';
+  it('fails closed in explicit strict mode without reusing an unsigned session', async () => {
     const harness = createSignalingHarness((_offer, sendFromRelay) => {
-      if (answerMode === 'unsigned') {
-        sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP });
-      } else {
-        const auth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
-        sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth });
-      }
+      sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP });
     });
 
-    const client = AntseedWebClient.ephemeral({
-      relayUrl: 'http://relay.invalid',
-      wallet: BUYER_WALLET,
-      payment: { rpcUrl: '' },
-      connection: { connectTimeoutMs: 2_000, requireSignedSdp: false },
-      env: harness.env,
-    });
-
-    // 1. Active unsigned session to a legacy seller.
-    const legacySession = await client.connect(SELLER_PEER_ID);
-    const activeWiring = await client.requireSession(SELLER_PEER_ID);
-    expect(activeWiring.conn.isOpen).toBe(true);
-    expect(activeWiring.conn.authenticatedSdp).toBe(false);
-    expect(harness.connectionCount()).toBe(1);
-
-    // 2. Spoofed/unverified relay summary claims transport.signed-sdp.v1.
-    // The strict attempt rejects, but the active unsigned session stays open and usable.
-    await expect(
-      client.connect({
-        peerId: SELLER_PEER_ID,
-        providers: [],
-        capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
-      }),
-    ).rejects.toThrow(/unsigned SDP/i);
-    expect(harness.connectionCount()).toBe(2);
-    expect(activeWiring.conn.isOpen).toBe(true);
-    const reusedWiring = await client.requireSession(SELLER_PEER_ID);
-    expect(reusedWiring).toBe(activeWiring);
-    expect(harness.connectionCount()).toBe(2);
-
-    // 3. When the seller actually verifies a signed SDP answer, the old session IS retired and peer is pinned.
-    answerMode = 'signed';
-    await client.connect({
-      peerId: SELLER_PEER_ID,
-      providers: [],
-      capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
-    });
-    const signedWiring = await client.requireSession(SELLER_PEER_ID);
-    expect(signedWiring).not.toBe(activeWiring);
-    expect(signedWiring.conn.authenticatedSdp).toBe(true);
-    expect(activeWiring.conn.isOpen).toBe(false);
-
-    // 4. Trusted strict policy (explicit client config) fails closed and closes any open unsigned session immediately.
-    answerMode = 'unsigned';
     const strictOpts = { connectTimeoutMs: 2_000, requireSignedSdp: false };
     const strictClient = AntseedWebClient.ephemeral({
       relayUrl: 'http://relay.invalid',
@@ -1891,15 +1755,13 @@ describe('web-sdk transport security', () => {
       env: harness.env,
     });
     await strictClient.connect(SELLER_PEER_ID);
-    const strictOldWiring = await strictClient.requireSession(SELLER_PEER_ID);
-    expect(strictOldWiring.conn.isOpen).toBe(true);
+    const oldWiring = await strictClient.requireSession(SELLER_PEER_ID);
+    expect(oldWiring.conn.isOpen).toBe(true);
+
     strictOpts.requireSignedSdp = true;
     await expect(strictClient.connect(SELLER_PEER_ID)).rejects.toThrow(/unsigned SDP/i);
-    expect(strictOldWiring.conn.isOpen).toBe(false);
-
-    legacySession.close();
+    expect(oldWiring.conn.isOpen).toBe(false);
     await strictClient.close();
-    await client.close();
   });
 
   it('interoperates with a v1-hello seller that advertises transport.signed-sdp.v1 and signs its SDP answer', async () => {
@@ -2018,116 +1880,87 @@ describe('web-sdk transport security', () => {
     conn.close();
   });
 
-  it('bounds replacement bridge retries to transient capacity errors and cancels immediately on disconnect', async () => {
-    // 1. Non-retryable 403 upgrade rejection fails immediately without retrying.
-    let wsAttempts = 0;
-    const fakeRtc = createSignalingHarness(() => {}).env.RTCPeerConnection;
-    class FirstOpenThen403Ws implements WebSocketLike {
-      binaryType = 'arraybuffer';
-      readyState = 0;
-      private listeners = new Map<string, ((event: any) => void)[]>();
-      constructor() {
-        const index = ++wsAttempts;
-        queueMicrotask(() => {
-          if (index === 1) {
-            this.readyState = 1;
-            for (const l of [...(this.listeners.get('open') ?? [])]) l({});
-            return;
+  it('keeps an open legacy session alive when a discovery hint arrives and applies the hint on natural reconnect', async () => {
+    let answerMode: 'unsigned' | 'signed' = 'unsigned';
+    let incumbentConn: { close(): void } | null = null;
+    let helloCount = 0;
+    const harness = createSignalingHarness(
+      (_offer, sendFromRelay) => {
+        if (answerMode === 'unsigned') {
+          sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP });
+        } else {
+          const auth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
+          sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth });
+        }
+      },
+      {
+        onHello: () => {
+          helloCount += 1;
+          // Model a legacy seller (main's ConnectionManager): a second hello from the same buyer
+          // immediately tears down the incumbent connection.
+          if (helloCount > 1 && incumbentConn) {
+            incumbentConn.close();
+            incumbentConn = null;
           }
-          this.readyState = 3;
-          for (const l of [...(this.listeners.get('error') ?? [])]) {
-            l({ message: 'Unexpected server response: 403' });
-          }
-        });
-      }
-      addEventListener(type: string, listener: (event: any) => void): void {
-        const list = this.listeners.get(type) ?? [];
-        list.push(listener);
-        this.listeners.set(type, list);
-      }
-      removeEventListener(type: string, listener: (event: any) => void): void {
-        const list = this.listeners.get(type);
-        if (!list) return;
-        this.listeners.set(type, list.filter((l) => l !== listener));
-      }
-      send(): void {}
-      close(): void { this.readyState = 3; }
-    }
+        },
+      },
+    );
 
-    const client1 = AntseedWebClient.ephemeral({
+    const client = AntseedWebClient.ephemeral({
       relayUrl: 'http://relay.invalid',
       wallet: BUYER_WALLET,
       payment: { rpcUrl: '' },
       connection: { connectTimeoutMs: 2_000, requireSignedSdp: false },
-      env: { RTCPeerConnection: fakeRtc, WebSocket: FirstOpenThen403Ws },
+      env: harness.env,
     });
-    const pending1 = client1.connect(SELLER_PEER_ID);
-    await waitForCondition(() => wsAttempts === 1);
-    const strict1 = client1.connect({
+
+    // 1. Open unsigned legacy session.
+    const legacySession = await client.connect(SELLER_PEER_ID);
+    const activeWiring = await client.requireSession(SELLER_PEER_ID);
+    incumbentConn = activeWiring.conn;
+    expect(activeWiring.conn.isOpen).toBe(true);
+    expect(activeWiring.conn.authenticatedSdp).toBe(false);
+    expect(harness.connectionCount()).toBe(1);
+    expect(helloCount).toBe(1);
+
+    // 2. A discovery hint claiming transport.signed-sdp.v1 arrives while the legacy session is open.
+    //    No replacement connection or hello is sent, so the legacy seller never closes the incumbent.
+    const hintedSession = await client.connect({
       peerId: SELLER_PEER_ID,
       providers: [],
       capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
     });
-    await expect(strict1).rejects.toThrow(/403/);
-    await expect(pending1).rejects.toThrow(/403/);
-    expect(wsAttempts).toBe(2);
-    await client1.close();
+    expect(harness.connectionCount()).toBe(1);
+    expect(helloCount).toBe(1);
+    expect(activeWiring.conn.isOpen).toBe(true);
+    expect(await client.requireSession(SELLER_PEER_ID, [CONNECTION_CAPABILITY_SIGNED_SDP_V1])).toBe(activeWiring);
+    expect(hintedSession.peer.capabilities).toContain(CONNECTION_CAPABILITY_SIGNED_SDP_V1);
 
-    // 2. disconnect() during retry backoff cancels immediately.
-    let ws2Attempts = 0;
-    class FirstOpenThen429Ws implements WebSocketLike {
-      binaryType = 'arraybuffer';
-      readyState = 0;
-      private listeners = new Map<string, ((event: any) => void)[]>();
-      constructor() {
-        const index = ++ws2Attempts;
-        queueMicrotask(() => {
-          if (index === 1) {
-            this.readyState = 1;
-            for (const l of [...(this.listeners.get('open') ?? [])]) l({});
-            return;
-          }
-          this.readyState = 3;
-          for (const l of [...(this.listeners.get('error') ?? [])]) {
-            l({ message: 'Unexpected server response: 429' });
-          }
-        });
-      }
-      addEventListener(type: string, listener: (event: any) => void): void {
-        const list = this.listeners.get(type) ?? [];
-        list.push(listener);
-        this.listeners.set(type, list);
-      }
-      removeEventListener(type: string, listener: (event: any) => void): void {
-        const list = this.listeners.get(type);
-        if (!list) return;
-        this.listeners.set(type, list.filter((l) => l !== listener));
-      }
-      send(): void {}
-      close(): void { this.readyState = 3; }
-    }
+    // 3. After the legacy session closes naturally, the next reconnect enforces the discovery hint.
+    legacySession.close();
+    expect(activeWiring.conn.isOpen).toBe(false);
+    await expect(
+      client.connect({
+        peerId: SELLER_PEER_ID,
+        providers: [],
+        capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
+      }),
+    ).rejects.toThrow(/unsigned SDP/i);
+    expect(harness.connectionCount()).toBe(2);
 
-    const client2 = AntseedWebClient.ephemeral({
-      relayUrl: 'http://relay.invalid',
-      wallet: BUYER_WALLET,
-      payment: { rpcUrl: '' },
-      connection: { connectTimeoutMs: 10_000, requireSignedSdp: false },
-      env: { RTCPeerConnection: fakeRtc, WebSocket: FirstOpenThen429Ws },
-    });
-    const pending2 = client2.connect(SELLER_PEER_ID);
-    await waitForCondition(() => ws2Attempts === 1);
-    const strict2 = client2.connect({
+    // 4. Once the seller sends a signed answer on reconnect, the new session authenticates and pins the peer.
+    answerMode = 'signed';
+    await client.connect({
       peerId: SELLER_PEER_ID,
       providers: [],
       capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
     });
-    await waitForCondition(() => ws2Attempts === 2);
-    const startCancel = Date.now();
-    client2.disconnect(SELLER_PEER_ID);
-    await expect(strict2).rejects.toThrow(/disconnected|aborted/i);
-    await expect(pending2).rejects.toThrow(/disconnected|aborted|superseded/i);
-    expect(Date.now() - startCancel).toBeLessThan(200);
-    await client2.close();
+    const signedWiring = await client.requireSession(SELLER_PEER_ID);
+    expect(signedWiring.conn.isOpen).toBe(true);
+    expect(signedWiring.conn.authenticatedSdp).toBe(true);
+    expect(harness.connectionCount()).toBe(3);
+
+    await client.close();
   });
 });
 
