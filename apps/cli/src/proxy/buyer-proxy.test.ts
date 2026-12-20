@@ -9691,6 +9691,7 @@ test('mid-stream buyer-stream-limit aborts native HTTP streams instead of ending
     // Wait until the client actually receives the partial SSE chunk before overflowing.
     const outcome = await postStreamingChat(port, { onData: () => releaseOverflow() })
 
+    assert.equal(outcome.timedOut, false, 'streaming HTTP request must not time out before receiving the partial chunk')
     assert.equal(outcome.statusCode, 200)
     assert.match(outcome.body, /partial/)
     assert.equal(outcome.endedCleanly, false, 'HTTP client must not receive a clean chunked EOF after buyer-stream-limit')
@@ -9698,6 +9699,7 @@ test('mid-stream buyer-stream-limit aborts native HTTP streams instead of ending
     assert.equal(outcome.failed, true, 'HTTP client must observe an aborted/error transfer')
     assert.deepEqual(serverErrors, [], 'destroying the server response without an error argument must not emit server-side errors')
   } finally {
+    releaseOverflow()
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
 })

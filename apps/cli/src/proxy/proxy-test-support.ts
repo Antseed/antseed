@@ -145,6 +145,8 @@ export interface StreamingHttpOutcome {
   timedOut: boolean
 }
 
+export const DEFAULT_STREAMING_HTTP_TIMEOUT_MS = 5_000
+
 export function collectStreamingHttpOutcome(
   createRequest: (onResponse: (res: IncomingMessage) => void) => ClientRequest,
   options: {
@@ -203,12 +205,13 @@ export function collectStreamingHttpOutcome(
       failed = true
       finish()
     })
-    if (options.timeoutMs !== undefined) {
+    const timeoutMs = options.timeoutMs ?? DEFAULT_STREAMING_HTTP_TIMEOUT_MS
+    if (timeoutMs > 0) {
       timer = setTimeout(() => {
         timedOut = true
         req.destroy()
         finish()
-      }, options.timeoutMs)
+      }, timeoutMs)
     }
     if (options.body !== undefined) req.end(options.body)
     else req.end()
@@ -217,7 +220,7 @@ export function collectStreamingHttpOutcome(
 
 export function postStreamingChat(
   port: number,
-  { onData }: { onData?: (chunk: string) => void } = {},
+  { onData, timeoutMs }: { onData?: (chunk: string) => void; timeoutMs?: number } = {},
 ): Promise<StreamingHttpOutcome> {
   return collectStreamingHttpOutcome(
     (onResponse) => httpRequest(
@@ -233,6 +236,7 @@ export function postStreamingChat(
     {
       body: JSON.stringify({ model: 'example-model', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
       onData,
+      timeoutMs,
     },
   )
 }

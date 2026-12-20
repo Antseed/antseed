@@ -362,6 +362,7 @@ test('an interrupted upstream stream aborts the client transfer and is recorded 
     const port = await gateway.start()
     const outcome = await postStreamThroughGateway(port, secret, () => releaseAbort())
 
+    assert.equal(outcome.timedOut, false, 'gateway streaming request must not time out before receiving the partial chunk')
     assert.equal(outcome.statusCode, 200)
     assert.match(outcome.body, /partial/)
     assert.equal(outcome.endedCleanly, false, 'client transfer must abort instead of ending cleanly')
@@ -376,6 +377,7 @@ test('an interrupted upstream stream aborts the client transfer and is recorded 
     assert.equal(store.listRequests({ status: 'ok' }).length, 0)
     assert.equal(store.usageReport({}, null).totals.failedRequests, 1)
   } finally {
+    releaseAbort()
     await gateway.stop()
     await buyer.close()
     accounting.dispose()
@@ -411,6 +413,7 @@ test('an interrupted resumable upstream stream aborts the client transfer and is
     const port = await gateway.start()
     const outcome = await postStreamThroughGateway(port, secret, () => releaseAbort())
 
+    assert.equal(outcome.timedOut, false, 'resumable gateway streaming request must not time out before receiving the partial chunk')
     assert.equal(outcome.statusCode, 200)
     assert.match(outcome.body, /partial/)
     assert.equal(outcome.endedCleanly, false)
@@ -423,6 +426,7 @@ test('an interrupted resumable upstream stream aborts the client transfer and is
     assert.equal(store.usageReport({}, null).totals.failedRequests, 1)
     assert.equal(streamResume.size, 0)
   } finally {
+    releaseAbort()
     await gateway.stop()
     await buyer.close()
     accounting.dispose()
@@ -664,6 +668,7 @@ test('an interrupted video create transfer preserves accepted job ownership and 
       accept: 'application/json',
     })
 
+    assert.equal(outcome.timedOut, false, 'video create request must not time out before receiving the accepted payload')
     assert.equal(outcome.statusCode, 200)
     assert.match(outcome.body, /job-interrupted-1/)
     assert.equal(outcome.endedCleanly, false)
@@ -684,6 +689,7 @@ test('an interrupted video create transfer preserves accepted job ownership and 
       [{ job, keyId: key.id, amountUsdc: 250_000 }],
     )
   } finally {
+    releaseAbort()
     await gateway.stop()
     await buyer.close()
     accounting.dispose()
