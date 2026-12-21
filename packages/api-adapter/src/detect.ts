@@ -5,23 +5,25 @@ const ANTHROPIC_PROVIDER_NAMES = new Set(['anthropic', 'claude-code', 'claude-oa
 const OPENAI_CHAT_PROVIDER_NAMES = new Set(['openai', 'local-llm']);
 const OPENAI_RESPONSES_PROVIDER_NAMES = new Set(['openai-responses']);
 const TYPESAFE_PROVIDER_NAMES = new Set(['typesafe']);
-const STANDARD_ADAPTER_FALLBACKS: Record<TranslatedProtocol, readonly TranslatedProtocol[]> = {
+const STANDARD_ADAPTER_FALLBACKS: Partial<Record<ServiceApiProtocol, ServiceApiProtocol[]>> = {
   'anthropic-messages': ['openai-chat-completions', 'openai-responses'],
   'openai-chat-completions': ['openai-responses', 'anthropic-messages'],
   'openai-responses': ['openai-chat-completions', 'anthropic-messages'],
 };
 
-/** The generation endpoint of each API the hub translates; no other API has one. */
+/** Generation endpoint of each protocol the adapter translates between. */
 export const GENERATION_PATHS = {
   'anthropic-messages': '/v1/messages',
   'openai-chat-completions': '/v1/chat/completions',
   'openai-responses': '/v1/responses',
-} as const satisfies Partial<Record<ServiceApiProtocol, string>>;
+} as const;
 
 export type TranslatedProtocol = keyof typeof GENERATION_PATHS;
 
-export function isTranslatedProtocol(protocol: ServiceApiProtocol): protocol is TranslatedProtocol {
-  return Object.hasOwn(GENERATION_PATHS, protocol);
+export function isTranslatedProtocol(
+  protocol: ServiceApiProtocol | null | undefined,
+): protocol is TranslatedProtocol {
+  return protocol != null && Object.prototype.hasOwnProperty.call(GENERATION_PATHS, protocol);
 }
 
 export interface TargetProtocolSelection {
@@ -35,16 +37,16 @@ export function detectRequestServiceApiProtocol(
   const normalizedPath = request.path.toLowerCase();
   const videoProtocol = detectNativeVideoProtocol(request.path);
   if (videoProtocol) return videoProtocol;
-  if (normalizedPath.startsWith(GENERATION_PATHS['anthropic-messages']) || normalizedPath.startsWith('/v1/complete')) {
+  if (normalizedPath.startsWith('/v1/messages') || normalizedPath.startsWith('/v1/complete')) {
     return 'anthropic-messages';
   }
-  if (normalizedPath.startsWith(GENERATION_PATHS['openai-chat-completions'])) {
+  if (normalizedPath.startsWith('/v1/chat/completions')) {
     return 'openai-chat-completions';
   }
   if (normalizedPath.startsWith('/v1/completions')) {
     return 'openai-completions';
   }
-  if (normalizedPath.startsWith(GENERATION_PATHS['openai-responses'])) {
+  if (normalizedPath.startsWith('/v1/responses')) {
     return 'openai-responses';
   }
   if (
@@ -89,7 +91,6 @@ export function inferProviderDefaultServiceApiProtocols(providerName: string): S
 export function selectTargetProtocolForRequest(
   requestProtocol: ServiceApiProtocol | null,
   supportedProtocols: ServiceApiProtocol[],
-  /** Only consulted for fallbacks; native requests always pass through. */
   canTranslateTo?: (target: ServiceApiProtocol) => boolean,
 ): TargetProtocolSelection | null {
   if (!requestProtocol) return null;
@@ -97,8 +98,8 @@ export function selectTargetProtocolForRequest(
     return { targetProtocol: requestProtocol, requiresTransform: false };
   }
 
-  if (!isTranslatedProtocol(requestProtocol)) return null;
-  for (const targetProtocol of STANDARD_ADAPTER_FALLBACKS[requestProtocol]) {
+  const fallbackProtocols = STANDARD_ADAPTER_FALLBACKS[requestProtocol] ?? [];
+  for (const targetProtocol of fallbackProtocols) {
     if (supportedProtocols.includes(targetProtocol) && (!canTranslateTo || canTranslateTo(targetProtocol))) {
       return { targetProtocol, requiresTransform: true };
     }

@@ -314,16 +314,12 @@ describe('Responses reasoning sent back to a chat model', () => {
     expect(reasoningContents(plain)).toEqual([]);
   });
 
-  it('drops reasoning that a tool output or a built-in tool call separates from the next assistant message', () => {
+  it('drops reasoning that a built-in tool call separates from the next assistant message', () => {
     const webSearch = { type: 'web_search_call', id: 'ws_1', status: 'completed' };
+    // Requests with built-in calls stay native-only on cross-protocol transform, so test the normalizer directly.
+    const { input } = normalizeOpenAIResponsesRequestBody(responsesBody([user, REASONING_ITEM, webSearch, answer]));
 
-    expect(reasoningContents(toChatMessages([user, REASONING_ITEM, fnOutput, answer]))).toEqual([]);
-    // A request with a built-in call is never translated, so the hub is read directly.
-    for (const separator of [fnOutput, webSearch]) {
-      const { input } = normalizeOpenAIResponsesRequestBody(responsesBody([user, REASONING_ITEM, separator, answer]));
-      expect(input.at(-1)).toMatchObject({ type: 'message', role: 'assistant' });
-      expect(input.some((item) => 'reasoning' in item)).toBe(false);
-    }
+    expect(input.some((item) => 'reasoning' in item)).toBe(false);
   });
 
   it('ignores reasoning it cannot read, and reasoning no assistant output follows', () => {
@@ -331,18 +327,6 @@ describe('Responses reasoning sent back to a chat model', () => {
     const messages = toChatMessages([opaque, user, REASONING_ITEM, user, answer]).messages as Array<Record<string, unknown>>;
 
     expect(messages.some((m) => 'reasoning_content' in m)).toBe(false);
-  });
-
-  it('translates a tool turn after foreign encrypted reasoning without sending reasoning_content', () => {
-    const opaque = { type: 'reasoning', id: 'rs_provider', summary: [], encrypted_content: 'gAAAA-opaque' };
-    const messages = toChatMessages([user, opaque, fnCall, fnOutput]).messages as Array<Record<string, unknown>>;
-
-    expect(messages[1]).toEqual({
-      role: 'assistant',
-      content: null,
-      tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'run', arguments: '{"cmd":"df"}' } }],
-    });
-    expect(messages[2]).toEqual({ role: 'tool', tool_call_id: 'call_1', content: '40%' });
   });
 
   it('sends no reasoning to an Anthropic seller', () => {
@@ -432,7 +416,7 @@ describe('a Responses request asks for reasoning state', () => {
 
   it('when its include lists reasoning.encrypted_content', () => {
     expect(asks({ include: ['reasoning.encrypted_content'] })).toBe(true);
-    // Any other include value asks for no reasoning. (Logprobs are refused before translation.)
+    expect(asks({ include: ['message.output_text.logprobs'] }, 'openai-responses')).toBe(false);
     expect(asks({ include: ['web_search_call.action.sources'] })).toBe(false);
     expect(asks({})).toBe(false);
     expect(asks({ include: ['reasoning.encrypted_content'] }, 'openai-responses')).toBe(true);

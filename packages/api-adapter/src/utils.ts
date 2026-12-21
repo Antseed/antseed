@@ -1,6 +1,6 @@
 import { estimateTokenCount } from 'tokenx';
 import { sameCanonicalModel } from '@antseed/protocol';
-import type { SerializedHttpResponse, SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
+import type { SerializedHttpResponse, SerializedHttpResponseChunk } from './types.js';
 import { isSpeechAudio } from './speech-audio.js';
 
 const encoder = new TextEncoder();
@@ -636,44 +636,9 @@ export function isDeliveredImageOutput(value: unknown): boolean {
   return isNonEmptyString(item.b64_json) || isNonEmptyString(item.url);
 }
 
-/** Whether a value is a non-null, non-array object. */
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
 /** Whether a value is a string that holds more than whitespace. */
 export function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
-}
-
-/** OpenAI verbosity from a Chat (`verbosity`) or Responses (`text.verbosity`) body, when non-empty. */
-export function openAIVerbosity(from: ServiceApiProtocol, body: Record<string, unknown>): string | undefined {
-  const value = from === 'openai-chat-completions'
-    ? body.verbosity
-    : from === 'openai-responses' && isRecord(body.text) ? body.text.verbosity : undefined;
-  return isNonEmptyString(value) ? value : undefined;
-}
-
-/** Whether an Anthropic tool `type` names a standard schema-bearing client function tool. */
-export function isAnthropicClientToolType(type: unknown): boolean {
-  return type == null || type === 'custom';
-}
-
-/** Explicit allowlist of known Anthropic server-executed hosted tool types; unknown typed tools fail closed as native-only. */
-export function isAnthropicServerToolType(type: unknown): boolean {
-  return typeof type === 'string'
-    && (type === 'mcp_toolset' || /^(web_search|web_fetch|code_execution|tool_search_tool)_/.test(type));
-}
-
-/** Anthropic `content` as blocks: an array as is, one block object as an array holding it; null for a string or nothing. */
-export function asAnthropicContentBlocks(value: unknown): unknown[] | null {
-  if (Array.isArray(value)) return value;
-  return value !== null && typeof value === 'object' ? [value] : null;
-}
-
-/** OpenAI replaced Chat's `max_tokens` with `max_completion_tokens`; when a client sends both, the newer field wins. */
-export function chatOutputTokenField(body: Record<string, unknown>): 'max_completion_tokens' | 'max_tokens' {
-  return typeof body.max_completion_tokens === 'number' ? 'max_completion_tokens' : 'max_tokens';
 }
 
 function toStringContentBlock(block: Record<string, unknown>): string {
@@ -1222,34 +1187,4 @@ export const NO_ANSWER_ERROR = { code: 'server_error', message: 'The upstream se
 export function endedWithoutAnswer(hasText: boolean, hasToolCalls: boolean, finishReason: string | null): boolean {
   return !hasText && !hasToolCalls
     && (finishReason === null || finishReason === 'stop' || finishReason === 'tool_calls');
-}
-
-export type CanonicalToolChoice =
-  | 'auto'
-  | 'none'
-  | 'required'
-  | { type: 'function'; name: string };
-
-/** The tool choice the hub reads from a request of the given API. */
-export function normalizeToolChoice(from: ServiceApiProtocol, value: unknown): CanonicalToolChoice | undefined {
-  if (value === 'auto' || value === 'none' || value === 'required') return value;
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
-  const choice = value as Record<string, unknown>;
-  switch (from) {
-    case 'anthropic-messages':
-      if (choice.type === 'auto') return 'auto';
-      if (choice.type === 'none') return 'none';
-      if (choice.type === 'any') return 'required';
-      return choice.type === 'tool' && typeof choice.name === 'string' && choice.name.length > 0
-        ? { type: 'function', name: choice.name }
-        : undefined;
-    case 'openai-chat-completions': {
-      const fn = choice.function;
-      if (choice.type !== 'function' || !fn || typeof fn !== 'object' || Array.isArray(fn)) return undefined;
-      const name = (fn as Record<string, unknown>).name;
-      return typeof name === 'string' ? { type: 'function', name } : undefined;
-    }
-    default:
-      return choice.type === 'function' && typeof choice.name === 'string' ? { type: 'function', name: choice.name } : undefined;
-  }
 }

@@ -2,15 +2,11 @@ import {
   adapterThinkingSignature,
   adapterThinkingTextFor,
   anthropicStopReasonToCanonical,
-  asAnthropicContentBlocks,
-  chatOutputTokenField,
   chatReasoningText,
   extractReportedUsage,
   hasReasoningText,
-  isAnthropicClientToolType,
-  isNonEmptyString,
+  isNonEmptyString as isMarkableText,
   mapFinishReasonToAnthropicStopReason,
-  normalizeToolChoice,
   openAIChatFinishReason,
   openAIResponsesEnding,
   openAIResponsesItemStatus,
@@ -19,14 +15,12 @@ import {
   openAIResponsesReasoningItem,
   openAIResponsesStopReason,
   openAIResponsesUsage,
-  openAIVerbosity,
   parseJsonSafe,
   reasoningUsageFields,
   responsesEndTurn,
   responsesReasoningTextFor,
   textFromResponsesContent,
   toStringContent,
-  type CanonicalToolChoice,
   type ReportedUsage,
 } from './utils.js';
 
@@ -36,7 +30,11 @@ export interface CanonicalFunctionTool {
   parameters: Record<string, unknown>;
 }
 
-export type { CanonicalToolChoice } from './utils.js';
+export type CanonicalToolChoice =
+  | 'auto'
+  | 'none'
+  | 'required'
+  | { type: 'function'; name: string };
 
 // Anthropic requires max_tokens; the OpenAI protocols treat it as optional.
 export const DEFAULT_ANTHROPIC_MAX_TOKENS = 16_384;
@@ -91,7 +89,7 @@ export function anthropicReasoningEffortFields(effort: string): Record<string, u
 
 export type CanonicalContentPart =
   | { type: 'text'; text: string }
-  | { type: 'image'; url?: string; mediaType?: string; data?: string; detail?: string };
+  | { type: 'image'; url?: string; mediaType?: string; data?: string };
 
 export type CanonicalResponseMessagePhase = 'commentary' | 'final_answer';
 
@@ -105,7 +103,7 @@ export type CanonicalInputItem =
     reasoning?: string;
   }
   | { type: 'function_call'; id: string; name: string; arguments: Record<string, unknown> | string; reasoning?: string }
-  | { type: 'function_call_output'; callId: string; output: string; isError?: boolean };
+  | { type: 'function_call_output'; callId: string; output: string };
 
 export type CanonicalCacheControlTtl = '5m' | '1h';
 
@@ -164,14 +162,11 @@ export interface CanonicalLlmRequest {
   input: CanonicalInputItem[];
   maxOutputTokens?: number;
   reasoningEffort?: string;
-  verbosity?: string;
   temperature?: number;
   topP?: number;
   stop?: string | string[];
   tools?: CanonicalFunctionTool[];
   toolChoice?: CanonicalToolChoice;
-  /** `false` when the client allows at most one tool call per turn. */
-  parallelToolCalls?: boolean;
   metadata?: Record<string, unknown>;
   user?: string;
   promptCacheKey?: string;
@@ -182,13 +177,10 @@ function assignToolsAndToolChoice(
   body: Record<string, unknown>,
   tools: unknown[] | undefined,
   toolChoice: unknown,
-  /** For an OpenAI body: carries the one-call limit, which `none` makes moot. Anthropic puts it on the choice. */
-  openAIToolOptions?: Pick<CanonicalLlmRequest, 'toolChoice' | 'parallelToolCalls'>,
 ): void {
   if (!tools || tools.length === 0) return;
   body.tools = tools;
   if (toolChoice !== undefined) body.tool_choice = toolChoice;
-  if (openAIToolOptions?.parallelToolCalls === false && openAIToolOptions.toolChoice !== 'none') body.parallel_tool_calls = false;
 }
 
 export type CanonicalOutputItem =
@@ -283,7 +275,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
         if (isAssistantMessageWithToolCalls(previous)) {
           appendAssistantMessageParts(previous, item.content, markedPartIndices, markedPartTtls);
           addReasoningContent(previous, reasoningOf(item));
-          if (markedPartIndices === undefined && item.content.some((part) => part.type === 'text' && isNonEmptyString(part.text))) {
+          if (markedPartIndices === undefined && item.content.some((part) => part.type === 'text' && isMarkableText(part.text))) {
             markIfBreakpoint(previous, index);
           }
           continue;
@@ -324,7 +316,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
       // No marker here: this message's content is '' or null, and an empty text part is invalid.
       continue;
     }
-    const toolMessage: Record<string, unknown> = { role: 'tool', tool_call_id: item.callId, content: openAIToolOutput(item) };
+    const toolMessage: Record<string, unknown> = { role: 'tool', tool_call_id: item.callId, content: item.output };
     messages.push(toolMessage);
     markIfBreakpoint(toolMessage, index);
   }
@@ -337,7 +329,6 @@ export function renderCanonicalRequestToOpenAIChatBody(
   };
   if (typeof request.maxOutputTokens === 'number') body.max_tokens = request.maxOutputTokens;
   if (request.reasoningEffort !== undefined) body.reasoning_effort = request.reasoningEffort;
-  if (request.verbosity !== undefined) body.verbosity = request.verbosity;
   if (typeof request.temperature === 'number') body.temperature = request.temperature;
   if (typeof request.topP === 'number') body.top_p = request.topP;
   if (request.stop !== undefined) body.stop = request.stop;
@@ -346,7 +337,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
     markToolsCacheControl(tools, breakpoints.toolIndices, breakpoints.toolTtls);
   }
   const toolChoice = renderCanonicalToolChoiceToOpenAIChat(request.toolChoice);
-  assignToolsAndToolChoice(body, tools, toolChoice, request);
+  assignToolsAndToolChoice(body, tools, toolChoice);
   if (request.metadata) body.metadata = request.metadata;
   if (request.user) body.user = request.user;
   // Routes the request to the cache that holds this conversation's prefix.
@@ -355,7 +346,6 @@ export function renderCanonicalRequestToOpenAIChatBody(
   if (request.promptCacheKey) body.prompt_cache_key = request.promptCacheKey;
   const rootMarker = parseAnthropicCacheControl(breakpoints?.root);
   if (rootMarker) body.cache_control = rootMarker;
-  // No `store` here, unlike Responses: some Chat-compatible hosts reject the field.
   return body;
 }
 
@@ -401,7 +391,7 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
     input.push({
       type: 'function_call_output',
       call_id: responseFunctionCallId(item.callId),
-      output: openAIToolOutput(item),
+      output: item.output,
     });
   }
 
@@ -409,27 +399,19 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
     ...(request.model ? { model: request.model } : {}),
     input,
     stream: request.stream,
-    // Responses stores by default; a request asking for `store: true` is refused before translation.
-    store: false,
   };
   if (typeof request.maxOutputTokens === 'number') body.max_output_tokens = request.maxOutputTokens;
   if (request.reasoningEffort !== undefined) body.reasoning = { effort: request.reasoningEffort };
-  if (request.verbosity !== undefined) body.text = { verbosity: request.verbosity };
   if (typeof request.temperature === 'number') body.temperature = request.temperature;
   if (typeof request.topP === 'number') body.top_p = request.topP;
+  if (request.stop !== undefined) body.stop = request.stop;
   const tools = renderCanonicalToolsToOpenAIResponses(request.tools);
   const toolChoice = renderCanonicalToolChoiceToOpenAIResponses(request.toolChoice);
-  assignToolsAndToolChoice(body, tools, toolChoice, request);
+  assignToolsAndToolChoice(body, tools, toolChoice);
   if (options.includeMetadata !== false && request.metadata) body.metadata = request.metadata;
   if (options.includeUser !== false && request.user) body.user = request.user;
   if (request.promptCacheKey) body.prompt_cache_key = request.promptCacheKey;
   return body;
-}
-
-/** OpenAI tool outputs have no `is_error` boolean, so mark failed Messages tool results explicitly. */
-function openAIToolOutput(item: { output: string; isError?: boolean }): string {
-  if (!item.isError) return item.output;
-  return item.output.length > 0 ? `[Tool Error] ${item.output}` : '[Tool Error]';
 }
 
 /** A cache marker `ttl` Anthropic accepts (`'5m' | '1h'`), or `undefined` for any other value. */
@@ -519,18 +501,18 @@ function renderSystemContentToOpenAIChat(
   if (!breakpoints?.instructions) return instructions;
   if (breakpoints.instructionBlocks !== undefined && breakpoints.instructionBlocks.join('\n') === instructions) {
     const marked = new Set(breakpoints.instructionBlockIndices ?? []);
-    const hasMarkable = breakpoints.instructionBlocks.some((text, index) => marked.has(index) && isNonEmptyString(text));
+    const hasMarkable = breakpoints.instructionBlocks.some((text, index) => marked.has(index) && isMarkableText(text));
     if (!hasMarkable) return instructions;
     const parts: Array<Record<string, unknown>> = [];
     for (const [index, text] of breakpoints.instructionBlocks.entries()) {
       if (text.length > 0) {
-        const isMarked = marked.has(index) && isNonEmptyString(text);
+        const isMarked = marked.has(index) && isMarkableText(text);
         parts.push(chatTextPart(text, isMarked, isMarked ? markerTtlAt(breakpoints.instructionBlockTtls, index) : undefined));
       }
     }
     return parts;
   }
-  return isNonEmptyString(instructions)
+  return isMarkableText(instructions)
     ? [chatTextPart(instructions, true, lastMarkerTtl(breakpoints.instructionBlockIndices, breakpoints.instructionBlockTtls))]
     : instructions;
 }
@@ -576,7 +558,7 @@ function markChatMessageCacheControl(
   ttl?: CanonicalCacheControlTtl,
 ): void {
   if (typeof message.content === 'string') {
-    if (isNonEmptyString(message.content)) {
+    if (isMarkableText(message.content)) {
       message.content = [chatTextPart(message.content, true, ttl)];
     }
     return;
@@ -586,7 +568,7 @@ function markChatMessageCacheControl(
     const part: unknown = message.content[index];
     if (!part || typeof part !== 'object' || Array.isArray(part)) continue;
     const record = part as Record<string, unknown>;
-    if (record.type === 'text' && isNonEmptyString(record.text)) {
+    if (record.type === 'text' && isMarkableText(record.text)) {
       if (!Object.hasOwn(record, 'cache_control')) record.cache_control = ephemeralCacheControl(ttl);
       return;
     }
@@ -672,7 +654,6 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
         type: 'tool_result',
         tool_use_id: item.callId,
         content: item.output,
-        ...(item.isError ? { is_error: true } : {}),
       });
     }
     if (breakpoints.inputIndices.includes(index)) {
@@ -716,7 +697,7 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
   if (breakpoints.tools) {
     markLastToolCacheControl(tools, lastMarkerTtl(breakpoints.toolIndices, breakpoints.toolTtls));
   }
-  const toolChoice = renderCanonicalToolChoiceToAnthropic(request.toolChoice, request.parallelToolCalls);
+  const toolChoice = renderCanonicalToolChoiceToAnthropic(request.toolChoice);
   assignToolsAndToolChoice(body, tools, toolChoice);
   if (request.metadata || request.user) {
     body.metadata = {
@@ -743,9 +724,8 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
     const message = rawMessage as Record<string, unknown>;
     const role = message.role === 'assistant' ? 'assistant' : 'user';
 
-    const blocks = asAnthropicContentBlocks(message.content);
-    if (blocks) {
-      appendAnthropicContentBlocks(request.input, role, blocks, request.model, inputBreakpoints);
+    if (Array.isArray(message.content)) {
+      appendAnthropicContentBlocks(request.input, role, message.content, request.model, inputBreakpoints);
       continue;
     }
 
@@ -785,12 +765,8 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
   if (typeof body.temperature === 'number') request.temperature = body.temperature;
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (Array.isArray(body.stop_sequences)) request.stop = body.stop_sequences as string[];
-  const toolChoice = normalizeToolChoice('anthropic-messages', body.tool_choice);
+  const toolChoice = normalizeAnthropicToolChoice(body.tool_choice);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
-  if (body.tool_choice && typeof body.tool_choice === 'object' && !Array.isArray(body.tool_choice)
-    && (body.tool_choice as Record<string, unknown>).disable_parallel_tool_use === true) {
-    request.parallelToolCalls = false;
-  }
   if (body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)) {
     const metadata = body.metadata as Record<string, unknown>;
     request.metadata = metadata;
@@ -855,20 +831,18 @@ export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): C
   }
   placeInstructionMessages(request, instructionMessages);
 
-  const limit = body[chatOutputTokenField(body)];
-  if (typeof limit === 'number') request.maxOutputTokens = limit;
+  // OpenAI replaced `max_tokens` with `max_completion_tokens`; when a client sends both, the newer field wins.
+  if (typeof body.max_completion_tokens === 'number') request.maxOutputTokens = body.max_completion_tokens;
+  else if (typeof body.max_tokens === 'number') request.maxOutputTokens = body.max_tokens;
   if (typeof body.reasoning_effort === 'string' && body.reasoning_effort.length > 0) {
     request.reasoningEffort = body.reasoning_effort;
   }
-  const verbosity = openAIVerbosity('openai-chat-completions', body);
-  if (verbosity) request.verbosity = verbosity;
   if (typeof body.temperature === 'number') request.temperature = body.temperature;
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (typeof body.stop === 'string' || Array.isArray(body.stop)) request.stop = body.stop as string | string[];
   if (Array.isArray(body.tools)) request.tools = normalizeChatTools(body.tools);
-  const toolChoice = normalizeToolChoice('openai-chat-completions', body.tool_choice);
+  const toolChoice = normalizeChatToolChoice(body.tool_choice);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
-  if (body.parallel_tool_calls === false) request.parallelToolCalls = false;
   if (body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)) {
     request.metadata = body.metadata as Record<string, unknown>;
   }
@@ -895,52 +869,32 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
     // A Responses client sends a reasoning item back before the message and calls it led to. When the
     // requested model wrote it, its text rides on that assistant output; reasoning nothing follows is dropped.
     const reasoning = pendingReasoning();
-    const customToolNames = new Map<string, string>();
-    // Hold `custom_tool_call_output` text until any pending `function_call_output` items of the same turn
-    // have been emitted, so Chat `tool` messages immediately follow `assistant.tool_calls` and Messages
-    // `tool_result` blocks precede text in the user turn.
-    const pendingFunctionCalls = new Set<string>();
-    const deferredCustomOutputs: CanonicalInputItem[] = [];
-    const flushDeferredCustomOutputs = (clearPending = false): void => {
-      if (deferredCustomOutputs.length > 0) {
-        request.input.push(...deferredCustomOutputs);
-        deferredCustomOutputs.length = 0;
-      }
-      if (clearPending) pendingFunctionCalls.clear();
-    };
     for (const item of input) {
       if (!item || typeof item !== 'object') continue;
       const msg = item as Record<string, unknown>;
       const type = typeof msg.type === 'string' ? msg.type : '';
 
       if (type === 'reasoning') {
-        flushDeferredCustomOutputs(true);
         reasoning.add(responsesReasoningTextFor(msg, request.model));
         continue;
       }
       // Any other item without a role (a tool output, a built-in tool call) ends the reasoning's turn.
-      if (type !== 'function_call' && type !== 'custom_tool_call' && typeof msg.role !== 'string') reasoning.take();
+      if (type !== 'function_call' && typeof msg.role !== 'string') reasoning.take();
 
       if (type === 'function_call_output') {
-        const callId = typeof msg.call_id === 'string' ? msg.call_id : '';
         request.input.push({
           type: 'function_call_output',
-          callId,
+          callId: typeof msg.call_id === 'string' ? msg.call_id : '',
           output: typeof msg.output === 'string' ? msg.output : '',
         });
-        if (callId) pendingFunctionCalls.delete(callId);
-        if (pendingFunctionCalls.size === 0) flushDeferredCustomOutputs();
         continue;
       }
 
       if (type === 'function_call') {
-        if (deferredCustomOutputs.length > 0) flushDeferredCustomOutputs(true);
-        const id = typeof msg.call_id === 'string' && msg.call_id.length > 0
-          ? msg.call_id : (typeof msg.id === 'string' ? msg.id : '');
-        if (id) pendingFunctionCalls.add(id);
         request.input.push({
           type: 'function_call',
-          id,
+          id: typeof msg.call_id === 'string' && msg.call_id.length > 0
+            ? msg.call_id : (typeof msg.id === 'string' ? msg.id : ''),
           name: typeof msg.name === 'string' ? msg.name : '',
           arguments: typeof msg.arguments === 'string' ? msg.arguments : JSON.stringify(msg.arguments ?? {}),
           ...reasoning.take(),
@@ -948,36 +902,10 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
         continue;
       }
 
-      if (type === 'custom_tool_call') {
-        if (deferredCustomOutputs.length > 0) flushDeferredCustomOutputs(true);
-        const callId = typeof msg.call_id === 'string' && msg.call_id.length > 0
-          ? msg.call_id : (typeof msg.id === 'string' ? msg.id : '');
-        const name = typeof msg.name === 'string' && msg.name.length > 0 ? msg.name : 'custom_tool';
-        if (callId) customToolNames.set(callId, name);
-        const callInput = typeof msg.input === 'string' ? msg.input : '';
-        const text = callInput.length > 0 ? `[Tool call: ${name}]\n${callInput}` : `[Tool call: ${name}]`;
-        request.input.push({ type: 'message', role: 'assistant', content: [{ type: 'text', text }], ...reasoning.take() });
-        continue;
-      }
-
-      if (type === 'custom_tool_call_output') {
-        const callId = typeof msg.call_id === 'string' ? msg.call_id : '';
-        const name = callId ? customToolNames.get(callId) : undefined;
-        const output = typeof msg.output === 'string' ? msg.output : '';
-        const label = name ? `Tool result: ${name}` : 'Tool result';
-        const text = output.length > 0 ? `[${label}]\n${output}` : `[${label}]`;
-        const outputItem: CanonicalInputItem = { type: 'message', role: 'user', content: [{ type: 'text', text }] };
-        if (pendingFunctionCalls.size > 0) deferredCustomOutputs.push(outputItem);
-        else request.input.push(outputItem);
-        continue;
-      }
-
       // Codex interleaves reasoning/local_shell_call items with messages. They
       // have no role, and turning them into empty messages would separate a
       // function_call from its output.
       if (type !== 'message' && typeof msg.role !== 'string') continue;
-
-      flushDeferredCustomOutputs(true);
 
       if (isInstructionRole(msg.role)) {
         reasoning.take();
@@ -987,14 +915,13 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
 
       const role = msg.role === 'assistant' ? 'assistant' : 'user';
       const content = canonicalContentFromOpenAIResponses(msg.content);
-      // Non-message items (reasoning, web_search_call, ...) carry nothing to
-      // render — dropping them avoids injecting empty user messages mid-history.
-      if (type !== 'message' && !content.some(carriesContent)) continue;
+      // Non-message items (reasoning, web_search_call, ...) carry no renderable
+      // text — dropping them avoids injecting empty user messages mid-history.
+      if (type !== 'message' && textFromCanonicalContent(content).length === 0) continue;
       const phase = role === 'assistant' ? normalizeResponseMessagePhase(msg.phase) : undefined;
       const turnReasoning = reasoning.take();
       request.input.push({ type: 'message', role, content, ...(phase ? { phase } : {}), ...(role === 'assistant' ? turnReasoning : {}) });
     }
-    flushDeferredCustomOutputs(true);
   }
   placeInstructionMessages(request, instructionMessages);
 
@@ -1005,15 +932,12 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
       request.reasoningEffort = effort;
     }
   }
-  const verbosity = openAIVerbosity('openai-responses', body);
-  if (verbosity) request.verbosity = verbosity;
   if (typeof body.temperature === 'number') request.temperature = body.temperature;
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (typeof body.stop === 'string' || Array.isArray(body.stop)) request.stop = body.stop as string | string[];
   if (Array.isArray(body.tools)) request.tools = normalizeResponsesTools(body.tools);
-  const toolChoice = normalizeToolChoice('openai-responses', body.tool_choice);
+  const toolChoice = normalizeResponsesToolChoice(body.tool_choice);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
-  if (body.parallel_tool_calls === false) request.parallelToolCalls = false;
   if (body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)) {
     request.metadata = body.metadata as Record<string, unknown>;
   }
@@ -1409,7 +1333,7 @@ function renderCanonicalContentToOpenAIChat(
   const textOnly = options.textOnly === true;
   const marked = markedPartIndices !== undefined ? new Set(markedPartIndices) : undefined;
   const hasMarkableText = marked !== undefined && content.some((part, index) => (
-    part.type === 'text' && marked.has(index) && isNonEmptyString(part.text)
+    part.type === 'text' && marked.has(index) && isMarkableText(part.text)
   ));
   if (!hasMarkableText && (textOnly || !content.some((part) => part.type === 'image'))) {
     return textFromCanonicalContent(content);
@@ -1418,14 +1342,14 @@ function renderCanonicalContentToOpenAIChat(
   for (const [index, part] of content.entries()) {
     if (part.type === 'text') {
       if (part.text.length > 0) {
-        const isMarked = hasMarkableText && marked!.has(index) && isNonEmptyString(part.text);
+        const isMarked = hasMarkableText && marked!.has(index) && isMarkableText(part.text);
         rendered.push(chatTextPart(part.text, isMarked, isMarked ? markerTtlAt(markedPartTtls, index) : undefined));
       }
       continue;
     }
     if (textOnly) continue;
     const url = imageUrlFromCanonicalPart(part);
-    if (url) rendered.push({ type: 'image_url', image_url: { url, ...(part.detail !== undefined ? { detail: part.detail } : {}) } });
+    if (url) rendered.push({ type: 'image_url', image_url: { url } });
   }
   return rendered;
 }
@@ -1439,7 +1363,7 @@ function renderCanonicalContentToOpenAIResponses(content: CanonicalContentPart[]
       continue;
     }
     const url = imageUrlFromCanonicalPart(part);
-    if (url) rendered.push({ type: 'input_image', image_url: url, ...(part.detail !== undefined ? { detail: part.detail } : {}) });
+    if (url) rendered.push({ type: 'input_image', image_url: url });
   }
   return rendered;
 }
@@ -1474,10 +1398,10 @@ function canonicalContentFromOpenAIChat(value: unknown): CanonicalContentPart[] 
     const block = part as Record<string, unknown>;
     if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
     if (block.type === 'image_url' && block.image_url && typeof block.image_url === 'object') {
-      const image = block.image_url as Record<string, unknown>;
-      return typeof image.url === 'string' ? [canonicalImageFromUrl(image.url, image.detail)] : [];
+      const url = (block.image_url as Record<string, unknown>).url;
+      return typeof url === 'string' ? [canonicalImageFromUrl(url)] : [];
     }
-    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url, block.detail)];
+    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url)];
     return [];
   });
 }
@@ -1489,16 +1413,14 @@ function canonicalContentFromOpenAIResponses(value: unknown): CanonicalContentPa
     if (!part || typeof part !== 'object') return [];
     const block = part as Record<string, unknown>;
     if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
-    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url, block.detail)];
+    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url)];
     return [];
   });
 }
 
-/** An OpenAI image part; its explicit `detail` is kept for the other OpenAI API (Messages has none). */
-function canonicalImageFromUrl(url: string, detail?: unknown): CanonicalContentPart {
+function canonicalImageFromUrl(url: string): CanonicalContentPart {
   const data = url.match(/^data:([^;,]+);base64,(.*)$/);
-  const kept = typeof detail === 'string' && detail.length > 0 ? { detail } : {};
-  return data ? { type: 'image', mediaType: data[1], data: data[2], ...kept } : { type: 'image', url, ...kept };
+  return data ? { type: 'image', mediaType: data[1], data: data[2] } : { type: 'image', url };
 }
 
 function canonicalImageFromAnthropicSource(source: unknown): CanonicalContentPart | undefined {
@@ -1579,7 +1501,7 @@ function normalizeAnthropicSystemBlocks(
     const text = toStringContent(entry);
     if (text.length === 0) continue;
     blocks.push(text);
-    if (!isNonEmptyString(text)) continue;
+    if (!isMarkableText(text)) continue;
     const marker = anthropicCacheControlOf(entry);
     if (!marker) continue;
     const blockIndex = blocks.length - 1;
@@ -1694,12 +1616,7 @@ function appendAnthropicContentBlocks(
       const callId = typeof block.tool_use_id === 'string' ? block.tool_use_id : '';
       if (callId.length > 0) {
         appendItem(
-          {
-            type: 'function_call_output',
-            callId,
-            output: toStringContent(block.content),
-            ...(block.is_error === true ? { isError: true } : {}),
-          },
+          { type: 'function_call_output', callId, output: toStringContent(block.content) },
           anthropicCacheControlOf(block),
         );
       }
@@ -1718,7 +1635,7 @@ function appendAnthropicContentBlocks(
     const text = toStringContent(block);
     if (text.length > 0) {
       contentParts.push({ type: 'text', text });
-      if (isNonEmptyString(text)) recordPartMarker(contentParts.length - 1, anthropicCacheControlOf(block));
+      if (isMarkableText(text)) recordPartMarker(contentParts.length - 1, anthropicCacheControlOf(block));
     }
   }
 
@@ -1739,8 +1656,6 @@ function normalizeAnthropicTools(
   for (const toolRaw of toolsRaw) {
     if (!toolRaw || typeof toolRaw !== 'object' || Array.isArray(toolRaw)) continue;
     const tool = toolRaw as Record<string, unknown>;
-    // A server tool runs at Anthropic; as a client function it would ask the client to run it.
-    if (!isAnthropicClientToolType(tool.type)) continue;
     if (typeof tool.name !== 'string' || tool.name.length === 0) continue;
     const entry: CanonicalFunctionTool = {
       name: tool.name,
@@ -1819,21 +1734,57 @@ function renderCanonicalToolsToOpenAIResponses(tools: CanonicalFunctionTool[] | 
     name: tool.name,
     ...(tool.description ? { description: tool.description } : {}),
     parameters: tool.parameters,
-    // Responses strict-normalizes a tool that omits `strict`; a translated tool is never strict (see isStrictTool).
-    strict: false,
   }));
 }
 
-function renderCanonicalToolChoiceToAnthropic(
-  toolChoice: CanonicalToolChoice | undefined,
-  parallelToolCalls?: boolean,
-): unknown {
-  // Anthropic carries the limit on the choice itself and rejects it on `none`.
-  const limit = parallelToolCalls === false && toolChoice !== 'none' ? { disable_parallel_tool_use: true } : {};
-  if (toolChoice === 'required') return { type: 'any', ...limit };
-  if (toolChoice === 'auto' || toolChoice === 'none') return { type: toolChoice, ...limit };
-  if (toolChoice?.type === 'function') return { type: 'tool', name: toolChoice.name, ...limit };
-  return parallelToolCalls === false ? { type: 'auto', ...limit } : undefined;
+function normalizeAnthropicToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
+  if (typeof toolChoice === 'string') {
+    if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
+    return undefined;
+  }
+  if (!toolChoice || typeof toolChoice !== 'object' || Array.isArray(toolChoice)) return undefined;
+  const choice = toolChoice as Record<string, unknown>;
+  if (choice.type === 'auto') return 'auto';
+  if (choice.type === 'none') return 'none';
+  if (choice.type === 'any') return 'required';
+  if (choice.type === 'tool' && typeof choice.name === 'string' && choice.name.length > 0) {
+    return { type: 'function', name: choice.name };
+  }
+  return undefined;
+}
+
+function normalizeChatToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
+  if (typeof toolChoice === 'string') {
+    if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
+    return undefined;
+  }
+  if (!toolChoice || typeof toolChoice !== 'object' || Array.isArray(toolChoice)) return undefined;
+  const choice = toolChoice as Record<string, unknown>;
+  if (choice.type === 'function' && choice.function && typeof choice.function === 'object') {
+    const fn = choice.function as Record<string, unknown>;
+    if (typeof fn.name === 'string') return { type: 'function', name: fn.name };
+  }
+  return undefined;
+}
+
+function normalizeResponsesToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
+  if (typeof toolChoice === 'string') {
+    if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
+    return undefined;
+  }
+  if (!toolChoice || typeof toolChoice !== 'object' || Array.isArray(toolChoice)) return undefined;
+  const choice = toolChoice as Record<string, unknown>;
+  if (choice.type === 'function' && typeof choice.name === 'string') {
+    return { type: 'function', name: choice.name };
+  }
+  return undefined;
+}
+
+function renderCanonicalToolChoiceToAnthropic(toolChoice: CanonicalToolChoice | undefined): unknown {
+  if (toolChoice === 'required') return { type: 'any' };
+  if (toolChoice === 'auto' || toolChoice === 'none') return { type: toolChoice };
+  if (toolChoice?.type === 'function') return { type: 'tool', name: toolChoice.name };
+  return undefined;
 }
 
 function renderCanonicalToolChoiceToOpenAIChat(toolChoice: CanonicalToolChoice | undefined): unknown {
