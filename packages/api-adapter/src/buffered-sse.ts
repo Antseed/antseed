@@ -441,11 +441,12 @@ function responsesReader(recovered = false, priorConflict = false): Reader {
     open.delete(index);
     clearStaleProgress(index, raw);
   }
-  /** A message snapshot with text is whole: a part streamed past its end is already in it. */
-  function trimCoveredSlots(index: number, item: Body): void {
-    if (item.type !== 'message' || !itemText(item)) return;
+  /** A message snapshot with text is whole: trims any parts streamed past its end and returns true. */
+  function trimCoveredMessageSlots(index: number, item: Body): boolean {
+    if (item.type !== 'message' || !itemText(item)) return false;
     const length = Array.isArray(item.content) ? item.content.length : 1;
     for (const slot of parts.get(index)?.keys() ?? []) if (slot >= length) parts.get(index)?.delete(slot);
+    return true;
   }
   /** The text a message holds: assembled from the stream, or as a terminal item gives it. */
   function streamedText(index: number): string {
@@ -515,12 +516,19 @@ function responsesReader(recovered = false, priorConflict = false): Reader {
     let text = false;
     for (const [index, item] of matched) {
       addItem(index, item, terminalText);
-      if (item.type === 'function_call' && typeof item.arguments === 'string' && item.arguments !== '') args.add(index);
-      if (item.type === 'message' && itemText(item)) text = true;
-      trimCoveredSlots(index, item);
+      if (item.type === 'function_call' && typeof item.arguments === 'string' && item.arguments.trim() !== '') args.add(index);
+      if (trimCoveredMessageSlots(index, item)) text = true;
+      // An open function call repeated only as a blank terminal shell without a status never finished
+      // its arguments: keep it open so the open-blank-call check rejects it. An explicit terminal status
+      // (`completed`, `in_progress`, `incomplete`) still stands as stated.
+      const merged = items.get(index);
+      const unconfirmedOpenBlankCall = open.has(index)
+        && merged?.type === 'function_call'
+        && item.status === undefined
+        && (typeof merged.arguments !== 'string' || merged.arguments.trim() === '');
       // A status the terminal snapshot states stands, even `in_progress`; only a completed answer, or a
       // completed item, ends an earlier one. A cut answer's snapshot does not close an item the stream left open.
-      if (completed || item.status === 'completed') closeItem(index, item);
+      if (!unconfirmedOpenBlankCall && (completed || item.status === 'completed')) closeItem(index, item);
     }
     const order = matched.map(([index]) => index);
     return { order, taken: new Set(order), args, text };
@@ -547,6 +555,57 @@ function responsesReader(recovered = false, priorConflict = false): Reader {
       model: nonEmptyString(response.model) ?? head.model,
       ...(usage ? { usage } : {}),
     };
+  }
+  /** Writes assembled streamed message parts back into each surviving message item. */
+  function mergeMessageParts(): void {
+    for (const [outputIndex, content] of parts) {
+      const item = items.get(outputIndex);
+      if (item?.type !== 'message') continue;
+      // A part the reader does not assemble stays at its place.
+      const merged = new Map<number, unknown>(Array.isArray(item.content) ? item.content.entries() : []);
+      for (const [slot, { type, value, fields }] of content) {
+        const existing = objectValue(merged.get(slot));
+        if (existing.type && existing.type !== 'output_text' && existing.type !== 'refusal') continue;
+        // An empty terminal part of the same type still gives what describes the text, such as its annotations.
+        const base = existing.type === type ? existing : undefined;
+        merged.set(slot, { ...base, ...fields, type, [type === 'refusal' ? 'refusal' : 'text']: value });
+      }
+      item.content = ordered(merged);
+    }
+  }
+  /** Finalizes open items and validates finished function calls; returns a failure envelope on invalid state. */
+  function finalizeItems(status: unknown, terminalArgs: Set<number>): Body | null {
+    for (const [outputIndex, item] of items) {
+      // Only messages and function calls are assembled from deltas: any other item left open never arrived.
+      if (status === 'completed' && open.has(outputIndex) && item.type !== 'message' && item.type !== 'function_call') {
+        items.delete(outputIndex);
+        continue;
+      }
+      // An open call with no arguments at all never arrived: do not promote its empty start placeholder.
+      if (status === 'completed' && open.has(outputIndex) && item.type === 'function_call'
+        && (typeof item.arguments !== 'string' || item.arguments.trim() === '')) {
+        return failed('The upstream ended a tool call without finishing its arguments');
+      }
+      // A completed answer finished the items it never closed; a terminal `in_progress` still stands.
+      if (status === 'completed' && open.has(outputIndex) && item.status === 'in_progress') delete item.status;
+      if (item.type !== 'function_call') continue;
+      // A cut answer leaves unfinished every call it was still writing: one in progress, or one it never closed,
+      // whatever status it was added with.
+      // After broken data, a cut answer's call is finished only when it says so: the lost data may have left it open.
+      if (status === 'incomplete' && (item.status === 'in_progress' || open.has(outputIndex)
+        || (recovered && item.status !== 'completed'))) {
+        item.status = 'incomplete';
+      }
+      // An unfinished call is left out of the answer, so only a finished one needs its name.
+      if (isUnfinishedResponsesItemStatus(item.status)) continue;
+      if (!nonEmptyString(item.name)) return failed('The upstream sent tool arguments without declaring a tool call');
+      // Arguments a completed answer's stream pieced together, which no terminal item restated, must make a whole object.
+      if (status === 'completed' && !terminalArgs.has(outputIndex)
+        && !toolArgumentsObject(stringifyToolArguments(item.arguments ?? null))) {
+        return failed('The upstream returned invalid tool arguments');
+      }
+    }
+    return null;
   }
   /** The whole response, once its terminal event says how it ended. */
   function finishResponse(type: string, response: Body): Body {
@@ -577,52 +636,10 @@ function responsesReader(recovered = false, priorConflict = false): Reader {
       if (terminal.taken.has(index) || (item.type === 'message' && !terminal.text)) continue;
       if (stated || (flatText && open.has(index))) items.delete(index);
     }
-    for (const [outputIndex, content] of parts) {
-      const item = items.get(outputIndex);
-      if (item?.type === 'message') {
-        // A part the reader does not assemble stays at its place.
-        const merged = new Map<number, unknown>(Array.isArray(item.content) ? item.content.entries() : []);
-        for (const [slot, { type, value, fields }] of content) {
-          const existing = objectValue(merged.get(slot));
-          if (existing.type && existing.type !== 'output_text' && existing.type !== 'refusal') continue;
-          // An empty terminal part of the same type still gives what describes the text, such as its annotations.
-          const base = existing.type === type ? existing : undefined;
-          merged.set(slot, { ...base, ...fields, type, [type === 'refusal' ? 'refusal' : 'text']: value });
-        }
-        item.content = ordered(merged);
-      }
-    }
+    mergeMessageParts();
     if (flatText && !terminal.text) applyFlatOutputText(items, orderedEntries(), terminal.taken, flatText);
-    for (const [outputIndex, item] of items) {
-      // Only messages and function calls are assembled from deltas: any other item left open never arrived.
-      if (status === 'completed' && open.has(outputIndex) && item.type !== 'message' && item.type !== 'function_call') {
-        items.delete(outputIndex);
-        continue;
-      }
-      // An open call with no arguments at all never arrived: do not promote its empty start placeholder.
-      if (status === 'completed' && open.has(outputIndex) && item.type === 'function_call'
-        && (typeof item.arguments !== 'string' || item.arguments.trim() === '')) {
-        return failed('The upstream ended a tool call without finishing its arguments');
-      }
-      // A completed answer finished the items it never closed; a terminal `in_progress` still stands.
-      if (status === 'completed' && open.has(outputIndex) && item.status === 'in_progress') delete item.status;
-      if (item.type !== 'function_call') continue;
-      // A cut answer leaves unfinished every call it was still writing: one in progress, or one it never closed,
-      // whatever status it was added with.
-      // After broken data, a cut answer's call is finished only when it says so: the lost data may have left it open.
-      if (status === 'incomplete' && (item.status === 'in_progress' || open.has(outputIndex)
-        || (recovered && item.status !== 'completed'))) {
-        item.status = 'incomplete';
-      }
-      // An unfinished call is left out of the answer, so only a finished one needs its name.
-      if (isUnfinishedResponsesItemStatus(item.status)) continue;
-      if (!nonEmptyString(item.name)) return failed('The upstream sent tool arguments without declaring a tool call');
-      // Arguments a completed answer's stream pieced together, which no terminal item restated, must make a whole object.
-      if (status === 'completed' && !terminal.args.has(outputIndex)
-        && !toolArgumentsObject(stringifyToolArguments(item.arguments ?? null))) {
-        return failed('The upstream returned invalid tool arguments');
-      }
-    }
+    const error = finalizeItems(status, terminal.args);
+    if (error) return error;
     // An output of another type stays as sent, so the envelope check rejects it.
     const output = response.output == null || Array.isArray(response.output)
       ? orderedEntries().map(([, item]) => item)
@@ -643,7 +660,7 @@ function responsesReader(recovered = false, priorConflict = false): Reader {
       addItem(index, raw, type === 'response.output_item.done' ? terminalText : snapshotText);
       if (type === 'response.output_item.done') {
         closeItem(index, raw);
-        trimCoveredSlots(index, raw);
+        trimCoveredMessageSlots(index, raw);
       } else open.add(index);
     }
     if (type === 'response.output_text.delta') addText(index, slot, 'output_text', frame.delta, appendText);

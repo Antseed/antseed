@@ -22,6 +22,7 @@ import {
   isCutStopReason,
   isNonEmptyString,
   isRecord,
+  isUpstreamAccountError,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
   openAIChatUsage,
@@ -29,6 +30,7 @@ import {
   parseSseBlock,
   stringifyCompletedToolArguments,
   toolArgumentsObject,
+  UPSTREAM_UNAVAILABLE_MESSAGE,
   type ReportedUsage,
 } from './utils.js';
 
@@ -93,8 +95,12 @@ export function transformResponseWithOutcome(
   const success = source.statusCode >= 200 && source.statusCode < 300;
   const parsed = parseJsonObject(text) ?? (success ? bufferedSseAnswer(options.from, text) : null);
   if (source.statusCode >= 400) {
-    // The status rule for an overloaded upstream needs no body; the others read its error.
-    const statusCode = mapRelayedErrorStatus(source.statusCode, parsed?.error, options);
+    // Redact seller upstream-account errors (billing/auth/quota) to a generic retryable 502 with no account details.
+    if (parsed && isUpstreamAccountError(parsed.error, parsed)) {
+      return failedAnswer(source, options, UPSTREAM_UNAVAILABLE_FAILURE);
+    }
+    // Anthropic's 529 (overloaded) is no HTTP status an OpenAI client knows; 503 is the standard one (needs no body).
+    const statusCode = source.statusCode === 529 && options.to !== 'anthropic-messages' ? 503 : source.statusCode;
     const mapped = statusCode === source.statusCode ? source : { ...source, statusCode };
     return { response: parsed ? transformErrorResponse(mapped, parsed, options) : mapped };
   }
@@ -152,15 +158,16 @@ const REQUEST_ERRORS = new Set([
   'failed_to_download_image', 'image_file_not_found',
 ]);
 
-/**
- * A seller's out-of-credit upstream account is the seller's failure, so `billing_error` is a 502:
- * 402 is the buyer's own payment flow, which neither moves on to another seller nor counts against
- * this one. An overloaded upstream is the standard 503, never Anthropic's own 529.
- */
+const UPSTREAM_UNAVAILABLE_FAILURE: BufferedFailure = {
+  status: 502,
+  message: UPSTREAM_UNAVAILABLE_MESSAGE,
+  error: { type: 'api_error' },
+};
+
+/** An overloaded upstream is the standard 503, never Anthropic's own 529. Seller-account errors are redacted above. */
 const MESSAGES_ERROR_STATUS = new Map<unknown, number>([
-  ['invalid_request_error', 400], ['authentication_error', 401], ['billing_error', 502], ['permission_error', 403],
-  ['not_found_error', 404], ['request_too_large', 413], ['rate_limit_error', 429], ['api_error', 500],
-  ['timeout_error', 504], ['overloaded_error', 503],
+  ['invalid_request_error', 400], ['not_found_error', 404], ['request_too_large', 413],
+  ['rate_limit_error', 429], ['api_error', 500], ['timeout_error', 504], ['overloaded_error', 503],
 ]);
 
 /** The HTTP status of an OpenAI error object: a request error is the buyer's 400, a rate limit 429, any other 502. */
@@ -170,16 +177,6 @@ function openAIErrorStatus(error: Record<string, unknown>): number {
   if (code === 'rate_limit_exceeded') return 429;
   if (REQUEST_ERRORS.has(code) || type === 'invalid_request_error') return 400;
   return 502;
-}
-
-/** The status a relayed HTTP error keeps once translated. */
-function mapRelayedErrorStatus(statusCode: number, error: unknown, options: ServiceApiResponseTransformOptions): number {
-  // Anthropic's 529 (overloaded) is no HTTP status an OpenAI client knows; 503 is the standard one.
-  if (statusCode === 529 && options.to !== 'anthropic-messages') return 503;
-  if (!isRecord(error)) return statusCode;
-  // A relayed `billing_error` is the seller's upstream account out of credit, as on a 2xx (see MESSAGES_ERROR_STATUS).
-  if (statusCode === 402 && options.from === 'anthropic-messages' && error.type === 'billing_error') return 502;
-  return statusCode;
 }
 
 /**
@@ -213,6 +210,7 @@ function bufferedFailure(body: Record<string, unknown>, from: ServiceApiProtocol
   const cancelled = responses && body.status === 'cancelled';
   if (body.error || body.type === 'error' || cancelled || (responses && body.status === 'failed')) {
     const error = isRecord(body.error) ? body.error : {};
+    if (isUpstreamAccountError(error, body)) return UPSTREAM_UNAVAILABLE_FAILURE;
     const status = from === 'anthropic-messages' ? MESSAGES_ERROR_STATUS.get(error.type) : openAIErrorStatus(error);
     const message = cancelled && !error.message && !body.message && typeof body.error !== 'string'
       ? 'The response was cancelled' : extractErrorMessage(body);

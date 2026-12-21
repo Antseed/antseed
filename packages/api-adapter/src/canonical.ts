@@ -19,6 +19,7 @@ import {
   openAIResponsesMessageId,
   openAIResponsesReasoningItem,
   openAIResponsesStopReason,
+  openAIResponsesToolEnding,
   openAIResponsesUsage,
   responsesEndTurn,
   responsesReasoningTextFor,
@@ -1177,8 +1178,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
     });
   }
 
-  // A refusal completes the answer, yet still cuts the call it was writing.
-  const itemEnding = isCutStopReason(response.stopReason) ? { status: 'incomplete' as const } : ending;
+  const itemEnding = openAIResponsesToolEnding(ending, response.stopReason);
   for (const item of response.output) {
     if (item.type !== 'function_call') continue;
     const status = item.status ?? openAIResponsesItemStatus(itemEnding, item === last, item.arguments);

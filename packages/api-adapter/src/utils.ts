@@ -795,6 +795,14 @@ export function isCutStopReason(stopReason: string | null): boolean {
   return stopReason === 'length' || stopReason === 'content_filter' || stopReason === 'refusal';
 }
 
+/** A refusal completes the answer, yet still cuts the tool call it was writing. */
+export function openAIResponsesToolEnding(
+  ending: { status: 'completed' | 'incomplete' },
+  finishReason: string | null,
+): { status: 'completed' | 'incomplete' } {
+  return isCutStopReason(finishReason) ? { status: 'incomplete' } : ending;
+}
+
 /**
  * The status of one item of a Responses answer, streamed or not. An answer cut at a limit was cut in the item it
  * was writing (`writtenLast`), and in any tool call whose arguments stop mid-value or never arrived (`toolClosed`
@@ -883,21 +891,28 @@ export function reportsInput(usage: ReportedUsage): boolean {
   return usage.inputTokens > 0 || usage.cachedInputTokens > 0;
 }
 
-/** Extracts visible text and refusal text from a Responses message `content` array or string. */
+/**
+ * Extracts visible text and refusal text from a Responses message `content` array or string.
+ * Adjacent text parts concatenate directly (matching OpenAI's `output_text` semantics), while
+ * refusals stay separated with `\n`.
+ */
 export function textFromResponsesContent(value: unknown): string {
   if (typeof value === 'string') return value;
   if (!Array.isArray(value)) return '';
-  return value
-    .filter((part): part is Record<string, unknown> => Boolean(part) && typeof part === 'object')
-    .map((part) => (
-      typeof part.text === 'string'
-        ? part.text
-        : typeof part.refusal === 'string'
-          ? part.refusal
-          : ''
-    ))
-    .filter((text) => text.length > 0)
-    .join('\n');
+  let result = '';
+  let prevWasText = false;
+  for (const part of value) {
+    if (!part || typeof part !== 'object') continue;
+    const record = part as Record<string, unknown>;
+    if (typeof record.text === 'string' && record.text.length > 0) {
+      result += result.length > 0 && !prevWasText ? `\n${record.text}` : record.text;
+      prevWasText = true;
+    } else if (typeof record.refusal === 'string' && record.refusal.length > 0) {
+      result += result.length > 0 ? `\n${record.refusal}` : record.refusal;
+      prevWasText = false;
+    }
+  }
+  return result;
 }
 
 export function openAIChatFinishReason(
@@ -1017,6 +1032,32 @@ export function extractErrorMessage(parsed: Record<string, unknown>, fallback = 
   if (isNonEmptyString(parsed.message)) return parsed.message;
   if (isNonEmptyString(error)) return error;
   return fallback;
+}
+
+/**
+ * Upstream seller-account errors (quota, credit balance, credentials, org permissions) belong to the
+ * seller's upstream account, never the buyer. Redact them to a generic message so account details,
+ * balances, and identifiers are never forwarded and 402 never collides with the buyer payment flow.
+ */
+const UPSTREAM_ACCOUNT_ERRORS: ReadonlySet<unknown> = new Set([
+  'billing_error',
+  'authentication_error',
+  'permission_error',
+  'insufficient_quota',
+  'billing_hard_limit_reached',
+  'billing_not_active',
+  'invalid_api_key',
+  'account_deactivated',
+]);
+
+export const UPSTREAM_UNAVAILABLE_MESSAGE = 'Upstream provider unavailable';
+
+export function isUpstreamAccountError(error: unknown, envelope?: Record<string, unknown>): boolean {
+  if (isRecord(error) && (UPSTREAM_ACCOUNT_ERRORS.has(error.type) || UPSTREAM_ACCOUNT_ERRORS.has(error.code))) {
+    return true;
+  }
+  if (!envelope) return false;
+  return UPSTREAM_ACCOUNT_ERRORS.has(envelope.error) || UPSTREAM_ACCOUNT_ERRORS.has(envelope.code);
 }
 
 /**

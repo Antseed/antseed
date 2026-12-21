@@ -11,7 +11,10 @@ import {
   extractReportedUsage,
   hasReasoningText,
   isCutStopReason,
+  isNonEmptyString,
+  isRecord,
   isSseFailure,
+  isUpstreamAccountError,
   openAIResponsesReasoningItem,
   makeStreamingStartResponse,
   mapFinishReasonToAnthropicStopReason,
@@ -24,6 +27,7 @@ import {
   openAIResponsesFunctionCallId,
   openAIResponsesMessageId,
   openAIResponsesStopReason,
+  openAIResponsesToolEnding,
   openAIResponsesUsage,
   parseJsonSafe,
   parseSseBlock,
@@ -37,6 +41,7 @@ import {
   stringifyCompletedToolArguments,
   textFromResponsesContent,
   toolArgumentsObject,
+  UPSTREAM_UNAVAILABLE_MESSAGE,
   type ReportedUsage,
 } from './utils.js';
 
@@ -257,6 +262,8 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
   const toolBlockIndexes = new Map<number, number>();
   const hostedToolBlocks = new Set<number>();
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
+  const startToolInputs = new Map<number, string>();
+  const sawToolInputDelta = new Set<number>();
   // Thoughts of a later thinking block start on a new line, as a buffered answer joins them.
   let thoughtsSent = false;
   let newThinkingBlock = false;
@@ -338,6 +345,12 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
             const id = typeof block.id === 'string' ? block.id : `call_${index + 1}`;
             const name = typeof block.name === 'string' ? block.name : 'tool';
             toolCalls.set(index, { index, id, name, arguments: '' });
+            if (isRecord(block.input) && Object.keys(block.input).length > 0) {
+              startToolInputs.set(index, JSON.stringify(block.input));
+            } else {
+              startToolInputs.delete(index);
+            }
+            sawToolInputDelta.delete(index);
             emitted.push({ type: 'tool_call_start', index, id, name });
           }
           continue;
@@ -367,6 +380,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
             const index = toolBlockIndexes.get(blockIndex);
             const call = index === undefined ? undefined : toolCalls.get(index);
             if (call) {
+              if (delta.partial_json.length > 0) sawToolInputDelta.add(call.index);
               call.arguments += delta.partial_json;
               emitted.push({ type: 'tool_call_delta', index: call.index, argumentsDelta: delta.partial_json });
             } else if (!hostedToolBlocks.has(blockIndex)) {
@@ -380,7 +394,16 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           if (finishReason !== null) continue;
           const blockIndex = typeof data.index === 'number' ? data.index : 0;
           const index = toolBlockIndexes.get(blockIndex);
-          if (index !== undefined) emitted.push({ type: 'tool_call_done', index });
+          if (index !== undefined) {
+            const fallback = !sawToolInputDelta.has(index) ? startToolInputs.get(index) : undefined;
+            const call = toolCalls.get(index);
+            if (fallback !== undefined && call) {
+              startToolInputs.delete(index);
+              call.arguments = fallback;
+              emitted.push({ type: 'tool_call_delta', index, argumentsDelta: fallback });
+            }
+            emitted.push({ type: 'tool_call_done', index });
+          }
           continue;
         }
 
@@ -457,16 +480,16 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
         if (!event) continue;
         if (event.data === '[DONE]') continue;
         const parsed = parseJsonSafe(event.data);
+        const failure = responsesStreamFailure(event.event, parsed);
+        if (failure) {
+          emitted.push(failure);
+          continue;
+        }
         if (isSseFailure(event, parsed)) {
           emitted.push(responseError(parsed));
           continue;
         }
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          if (event.event === 'response.failed' || event.event === 'response.cancelled') {
-            emitted.push(responseError(parsed, event.event === 'response.cancelled' ? 'The response was cancelled' : undefined));
-          }
-          continue;
-        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
         const data = parsed as Record<string, unknown>;
         const type = typeof data.type === 'string' ? data.type : event.event;
 
@@ -527,20 +550,8 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           continue;
         }
 
-        if (type === 'response.failed' || type === 'response.cancelled') {
-          const nested = objectValue(data.response);
-          const fallback = type === 'response.cancelled' ? 'The response was cancelled' : undefined;
-          emitted.push(responseError(nested.error || nested.message ? nested : data, fallback));
-          continue;
-        }
-
         if (type === 'response.completed' || type === 'response.incomplete') {
           const response = objectValue(data.response);
-          if (response.status === 'failed' || response.status === 'cancelled') {
-            const fallback = response.status === 'cancelled' ? 'The response was cancelled' : undefined;
-            emitted.push(responseError(response.error || response.message ? response : data, fallback));
-            continue;
-          }
           if (typeof response.id === 'string') responseId = response.id;
           if (typeof response.model === 'string') responseModel = response.model;
           usage = mergeUsage(usage, extractReportedUsage({ usage: response.usage }, 'openai-responses'));
@@ -998,6 +1009,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
       });
     }
     const cut = isCutStopReason(finishReason);
+    const itemEnding = openAIResponsesToolEnding(ending, finishReason);
     for (const toolCall of sortedToolCalls(toolCalls)) {
       const closed = closedToolCalls.has(toolCall.index);
       let status: ItemStatus;
@@ -1011,8 +1023,6 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           status = !closed && toolCall.arguments.trim() === '' ? 'incomplete' : 'completed';
         }
       } else {
-        // A refusal completes the answer, yet still cuts the call it was writing.
-        const itemEnding = cut ? { status: 'incomplete' as const } : ending;
         status = openAIResponsesItemStatus(itemEnding, toolCall.index === lastWritten, toolCall.arguments, closed);
       }
       items.push({
@@ -1282,6 +1292,41 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   };
 }
 
+/**
+ * Extracts a canonical failure from an explicit Responses failure/cancellation event
+ * (`response.failed`, `response.cancelled`, or a terminal event carrying nested status
+ * `failed`/`cancelled`), giving nested `response.error` precedence over outer fields while
+ * falling back to an outer `message` when the nested error omits one.
+ */
+function responsesStreamFailure(eventName: string | null, parsed: unknown): CanonicalStreamEvent | null {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    if (eventName === 'response.failed' || eventName === 'response.cancelled') {
+      return responseError(parsed, eventName === 'response.cancelled' ? 'The response was cancelled' : undefined);
+    }
+    return null;
+  }
+  const data = parsed as Record<string, unknown>;
+  const type = typeof data.type === 'string' ? data.type : eventName;
+  const nested = objectValue(data.response);
+  const nestedFailed = (type === 'response.completed' || type === 'response.incomplete')
+    && (nested.status === 'failed' || nested.status === 'cancelled');
+  if (type !== 'response.failed' && type !== 'response.cancelled' && !nestedFailed) return null;
+  const cancelled = type === 'response.cancelled' || nested.status === 'cancelled';
+  const fallback = cancelled ? 'The response was cancelled' : undefined;
+  const rawError = nested.error ?? data.error;
+  const outerMessage = [nested.message, data.message].find(isNonEmptyString);
+  if (isRecord(rawError)) {
+    const error = isNonEmptyString(rawError.message) || outerMessage === undefined
+      ? rawError
+      : { ...rawError, message: outerMessage };
+    return responseError({ error }, fallback);
+  }
+  if (typeof rawError === 'string' && rawError.trim().length > 0) {
+    return responseError({ error: rawError }, fallback);
+  }
+  return responseError(outerMessage !== undefined ? { message: outerMessage } : data, fallback);
+}
+
 /** A canonical failure from what the stream reported: the relay's plain text, or a vendor's JSON error. */
 function responseError(failure: unknown, fallback?: string): CanonicalStreamEvent {
   if (failure === null || typeof failure !== 'object') {
@@ -1289,6 +1334,9 @@ function responseError(failure: unknown, fallback?: string): CanonicalStreamEven
   }
   const body = failure as Record<string, unknown>;
   const error = objectValue(body.error);
+  if (isUpstreamAccountError(error, body)) {
+    return { type: 'response_error', message: UPSTREAM_UNAVAILABLE_MESSAGE, code: null };
+  }
   const code = [error.code, error.type, body.code].find((value) => typeof value === 'string');
   return { type: 'response_error', message: extractErrorMessage(body, fallback), code: typeof code === 'string' ? code : null };
 }

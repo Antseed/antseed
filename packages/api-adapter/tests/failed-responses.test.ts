@@ -24,6 +24,15 @@ const streamed = (text: string) => parseSseBuffer(text).events
   .map(({ data }) => JSON.parse(data));
 const event = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
 const call = (args: unknown) => ({ type: 'function_call', name: 'lookup', call_id: 'call_1', arguments: args });
+function runLive(from: ServiceApiProtocol, to: ServiceApiProtocol, frames: string[], fallbackModel = 'gpt-5') {
+  const adapter = createStreamingAdapter({ from, to, fallbackModel });
+  if (!adapter) throw new Error(`expected streaming adapter from ${from} to ${to}`);
+  adapter.adaptStart({ requestId: 'r', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
+  const text = frames.flatMap((frame, index) =>
+    adapter.adaptChunk({ requestId: 'r', data: new TextEncoder().encode(frame), done: index === frames.length - 1 }),
+  ).map((chunk) => new TextDecoder().decode(chunk.data)).join('');
+  return { text, events: streamed(text), outcome: adapter.outcome?.() };
+}
 
 describe('translated buffered replies', () => {
   it.each([chat, messages] as const)('reports failed and cancelled Responses to %s before rendering any output', (to) => {
@@ -194,7 +203,10 @@ describe('translated buffered replies', () => {
     const tool_calls = ['a', 'b'].map(id => ({ id, index: 0, function: { name: 'lookup', arguments: JSON.stringify({ id }) } }));
     const stream = `data: ${JSON.stringify({ choices: [{ delta: { tool_calls }, finish_reason: 'tool_calls' }] })}\n\n`;
     const result = translate(chat, messages, stream).json();
-    expect(result.content.map((block: { input: unknown }) => block.input)).toEqual([{ id: 'a' }, { id: 'b' }]);
+    expect(result.content).toEqual([
+      { type: 'tool_use', id: 'a', name: 'lookup', input: { id: 'a' } },
+      { type: 'tool_use', id: 'b', name: 'lookup', input: { id: 'b' } },
+    ]);
   });
 
   it('preserves a cut Messages tool input as partial JSON, never an invented executable object', () => {
@@ -1569,11 +1581,13 @@ describe('reconciling a buffered Responses stream with its terminal response', (
       expect(output(body)).toEqual([text('First. Second.')]);
       expect(chatContent(body)).toBe('First. Second.');
     }
-    // Agreeing multi-part and multi-message streams keep their original boundaries.
+    // Agreeing multi-part and multi-message streams keep their original boundaries and render exact flatText.
     const agreeingParts = delta(0, 'First. ', { content_index: 0 }) + delta(0, 'Second.', { content_index: 1 }) + flat('First. Second.');
     expect(output(agreeingParts)).toEqual([{ type: 'message', content: [{ type: 'output_text', text: 'First. ' }, { type: 'output_text', text: 'Second.' }] }]);
+    expect(chatContent(agreeingParts)).toBe('First. Second.');
     const agreeingMessages = delta(0, 'First. ') + delta(1, 'Second.') + flat('First. Second.');
     expect(output(agreeingMessages)).toEqual([text('First. '), text('Second.')]);
+    expect(chatContent(agreeingMessages)).toBe('First. Second.');
 
     // Refusals and custom parts stay intact when flat text replaces incomplete plain text.
     const withRefusal = delta(0, 'First. ', { content_index: 0 })
@@ -1643,15 +1657,6 @@ describe('reconciling a buffered Responses stream with its terminal response', (
   });
 
   it('requires content_block_stop before completing a no-argument Messages tool call as {} on live Responses streams', () => {
-    const runLive = (frames: string[]) => {
-      const adapter = createStreamingAdapter({ from: messages, to: responses, fallbackModel: 'claude-test' });
-      if (!adapter) throw new Error('expected streaming adapter');
-      adapter.adaptStart({ requestId: 'r', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
-      const out = frames.flatMap((frame, index) =>
-        adapter.adaptChunk({ requestId: 'r', data: new TextEncoder().encode(frame), done: index === frames.length - 1 }),
-      );
-      return streamed(out.map((chunk) => new TextDecoder().decode(chunk.data)).join(''));
-    };
     const start = event('message_start', { message: { id: 'msg_1', model: 'claude-test', usage: { input_tokens: 1, output_tokens: 1 } } });
     const openTool = event('content_block_start', { index: 0, content_block: { type: 'tool_use', id: 'toolu_1', name: 'get_time', input: {} } });
     const stopTool = event('content_block_stop', { index: 0 });
@@ -1661,7 +1666,7 @@ describe('reconciling a buffered Responses stream with its terminal response', (
     ];
 
     // Closed no-arg block completes with "{}".
-    const closedEvents = runLive([start, openTool, stopTool, ...done('tool_use')]);
+    const closedEvents = runLive(messages, responses, [start, openTool, stopTool, ...done('tool_use')], 'claude-test').events;
     const closedDoneArgs = closedEvents.find((e) => e.type === 'response.function_call_arguments.done');
     const closedCompleted = closedEvents.find((e) => e.type === 'response.completed');
     expect(closedDoneArgs?.arguments).toBe('{}');
@@ -1669,7 +1674,7 @@ describe('reconciling a buffered Responses stream with its terminal response', (
 
     // Unclosed no-arg block stays incomplete with "" even under a normal stop reason.
     for (const stopReason of ['tool_use', 'end_turn']) {
-      const unclosedEvents = runLive([start, openTool, ...done(stopReason)]);
+      const unclosedEvents = runLive(messages, responses, [start, openTool, ...done(stopReason)], 'claude-test').events;
       const unclosedDoneArgs = unclosedEvents.find((e) => e.type === 'response.function_call_arguments.done');
       const unclosedCompleted = unclosedEvents.find((e) => e.type === 'response.completed');
       expect(unclosedDoneArgs?.arguments, stopReason).toBe('');
@@ -1678,15 +1683,6 @@ describe('reconciling a buffered Responses stream with its terminal response', (
   });
 
   it('applies the Messages tool-block closure rule to cut live Responses streams on max_tokens and refusal', () => {
-    const runLive = (frames: string[]) => {
-      const adapter = createStreamingAdapter({ from: messages, to: responses, fallbackModel: 'claude-test' });
-      if (!adapter) throw new Error('expected streaming adapter');
-      adapter.adaptStart({ requestId: 'r', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
-      const out = frames.flatMap((frame, index) =>
-        adapter.adaptChunk({ requestId: 'r', data: new TextEncoder().encode(frame), done: index === frames.length - 1 }),
-      );
-      return streamed(out.map((chunk) => new TextDecoder().decode(chunk.data)).join(''));
-    };
     const start = event('message_start', { message: { id: 'msg_1', model: 'claude-test', usage: { input_tokens: 1, output_tokens: 1 } } });
     const toolStart = (index: number, id: string, name: string) =>
       event('content_block_start', { index, content_block: { type: 'tool_use', id, name, input: {} } });
@@ -1700,7 +1696,7 @@ describe('reconciling a buffered Responses stream with its terminal response', (
 
     for (const [stopReason, terminalEvent] of [['max_tokens', 'response.incomplete'], ['refusal', 'response.completed']] as const) {
       // Whole-but-open first tool stays incomplete; closed final tool (object args) and closed no-arg tool complete.
-      const events = runLive([
+      const { events } = runLive(messages, responses, [
         start,
         toolStart(0, 'toolu_open', 'first'),
         toolDelta(0, '{"a":1}'),
@@ -1713,7 +1709,7 @@ describe('reconciling a buffered Responses stream with its terminal response', (
         toolDelta(3, '{"d":2}'),
         toolStop(3),
         ...end(stopReason),
-      ]);
+      ], 'claude-test');
       const terminal = events.find((e) => e.type === terminalEvent);
       expect(terminal?.response.output, stopReason).toMatchObject([
         { call_id: 'toolu_open', name: 'first', arguments: '{"a":1}', status: 'incomplete' },
@@ -1725,42 +1721,200 @@ describe('reconciling a buffered Responses stream with its terminal response', (
   });
 
   it('emits an explicit cancellation error on live Responses response.cancelled instead of cut_off', () => {
-    const runLive = (to: ServiceApiProtocol, frames: string[]) => {
-      const adapter = createStreamingAdapter({ from: responses, to, fallbackModel: 'gpt-5' });
-      if (!adapter) throw new Error('expected streaming adapter');
-      adapter.adaptStart({ requestId: 'r', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
-      const out = frames.flatMap((frame, index) =>
-        adapter.adaptChunk({ requestId: 'r', data: new TextEncoder().encode(frame), done: index === frames.length - 1 }),
-      );
-      return {
-        outcome: adapter.outcome?.(),
-        events: streamed(out.map((chunk) => new TextDecoder().decode(chunk.data)).join('')),
-      };
-    };
     const created = event('response.created', { response: { id: 'resp_1', model: 'gpt-5', status: 'in_progress' } });
     for (const to of [chat, messages] as const) {
-      const clean = runLive(to, [created, event('response.cancelled', { response: { id: 'resp_1', status: 'cancelled', error: null } })]);
+      const clean = runLive(responses, to, [created, event('response.cancelled', { response: { id: 'resp_1', status: 'cancelled', error: null } })]);
       expect(clean.outcome, to).toBe('error');
-      const cleanErr = clean.events.find((e) => e.error)?.error;
-      expect(cleanErr?.message, to).toBe('The response was cancelled');
+      expect(clean.events.find((e) => e.error)?.error?.message, to).toBe('The response was cancelled');
 
-      const withReason = runLive(to, [created, event('response.cancelled', { response: { id: 'resp_1', status: 'cancelled', error: { message: 'stopped by user' } } })]);
+      const withReason = runLive(responses, to, [created, event('response.cancelled', { response: { id: 'resp_1', status: 'cancelled', error: { message: 'stopped by user' } } })]);
       expect(withReason.outcome, to).toBe('error');
       expect(withReason.events.find((e) => e.error)?.error?.message, to).toBe('stopped by user');
 
-      const plainText = runLive(to, [created, 'event: response.cancelled\ndata: upstream cancelled\n\n']);
+      const plainText = runLive(responses, to, [created, 'event: response.cancelled\ndata: upstream cancelled\n\n']);
       expect(plainText.outcome, to).toBe('error');
       expect(plainText.events.find((e) => e.error)?.error?.message, to).toBe('upstream cancelled');
 
       // A response.completed event whose nested status is failed or cancelled emits an error too.
-      const completedFailed = runLive(to, [created, event('response.completed', { response: { id: 'resp_1', status: 'failed', error: { message: 'nested failure' } } })]);
+      const completedFailed = runLive(responses, to, [created, event('response.completed', { response: { id: 'resp_1', status: 'failed', error: { message: 'nested failure' } } })]);
       expect(completedFailed.outcome, to).toBe('error');
       expect(completedFailed.events.find((e) => e.error)?.error?.message, to).toBe('nested failure');
 
-      const completedCancelled = runLive(to, [created, event('response.completed', { response: { id: 'resp_1', status: 'cancelled', error: null } })]);
+      const completedCancelled = runLive(responses, to, [created, event('response.completed', { response: { id: 'resp_1', status: 'cancelled', error: null } })]);
       expect(completedCancelled.outcome, to).toBe('error');
       expect(completedCancelled.events.find((e) => e.error)?.error?.message, to).toBe('The response was cancelled');
     }
+  });
+
+  it('preserves nested response.error precedence and outer message fallback on live Responses failures', () => {
+    const created = event('response.created', { response: { id: 'resp_1', model: 'gpt-5', status: 'in_progress' } });
+    // Top-level error beside a more specific nested response.error: nested wins.
+    const nestedWinsFrame = event('response.failed', {
+      error: { code: 'server_error', message: 'outer generic' },
+      response: { id: 'resp_1', status: 'failed', error: { code: 'rate_limit_exceeded', message: 'nested limit' } },
+    });
+    // Nested error code without a message + outer message beside response: outer message fills it in.
+    const outerMsgFrame = event('response.failed', {
+      message: 'Input is too long',
+      response: { id: 'resp_1', status: 'failed', error: { code: 'context_length_exceeded' } },
+    });
+    for (const to of [chat, messages] as const) {
+      const nestedWins = runLive(responses, to, [created, nestedWinsFrame]);
+      expect(nestedWins.outcome, to).toBe('error');
+      const nestedErr = nestedWins.events.find((e) => e.error)?.error;
+      expect(nestedErr?.message, to).toBe('nested limit');
+      if (to === chat) expect(nestedErr?.type).toBe('rate_limit_exceeded');
+
+      const outerMsg = runLive(responses, to, [created, outerMsgFrame]);
+      expect(outerMsg.outcome, to).toBe('error');
+      const outerErr = outerMsg.events.find((e) => e.error)?.error;
+      expect(outerErr?.message, to).toBe('Input is too long');
+      if (to === chat) expect(outerErr?.type).toBe('context_length_exceeded');
+    }
+  });
+
+  it('does not complete an open blank function call when response.completed repeats it as an unconfirmed shell', () => {
+    const opened = event('response.output_item.added', {
+      output_index: 0,
+      item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '', status: 'in_progress' },
+    });
+    const unconfirmedShell = completed({
+      output: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '' }],
+    });
+    expect(bufferedSseAnswer(responses, opened + unconfirmedShell)).toMatchObject({
+      status: 'failed',
+      error: { message: 'The upstream ended a tool call without finishing its arguments' },
+    });
+    for (const to of [chat, messages] as const) {
+      const result = translate(responses, to, opened + unconfirmedShell);
+      expect(result.status, to).toBe(502);
+      expect(result.text, to).not.toContain('lookup');
+    }
+    // Explicit terminal status: 'in_progress' beside a message stays 200, keeping the message text and omitting the unfinished call.
+    const keptMessage = { type: 'message', content: [{ type: 'output_text', text: 'kept' }] };
+    const explicitInProgress = opened + completed({
+      output: [keptMessage, { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '', status: 'in_progress' }],
+    });
+    const keptChat = translate(responses, chat, explicitInProgress);
+    expect(keptChat.status).toBe(200);
+    expect(keptChat.json().choices[0].message.content).toBe('kept');
+    expect(keptChat.text).not.toContain('lookup');
+    const keptMessages = translate(responses, messages, explicitInProgress);
+    expect(keptMessages.status).toBe(200);
+    expect(keptMessages.json().content).toEqual([{ type: 'text', text: 'kept' }]);
+    // Explicit terminal status: 'completed', or prior output_item.done closure, or non-blank arguments still completes it.
+    for (const confirmed of [
+      opened + completed({ output: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '', status: 'completed' }] }),
+      opened + event('response.output_item.done', { output_index: 0, item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '' } }) + unconfirmedShell,
+      opened + event('response.function_call_arguments.delta', { output_index: 0, delta: '{"q":"ok"}' }) + unconfirmedShell,
+    ]) {
+      const result = translate(responses, messages, confirmed);
+      expect(result.status).toBe(200);
+      expect(result.json().content[0]).toMatchObject({ type: 'tool_use', id: 'call_1', name: 'lookup' });
+    }
+  });
+
+  it('preserves nonempty tool input supplied in a Messages content_block_start on buffered and live paths', () => {
+    const start = event('message_start', { message: { id: 'msg_1', model: 'claude-test', usage: { input_tokens: 1, output_tokens: 1 } } });
+    const toolWithInput = event('content_block_start', {
+      index: 0,
+      content_block: { type: 'tool_use', id: 'toolu_1', name: 'search', input: { limit: 5 } },
+    });
+    const stopTool = event('content_block_stop', { index: 0 });
+    const end = [
+      event('message_delta', { delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 3 } }),
+      event('message_stop', {}),
+    ];
+    const frames = [start, toolWithInput, stopTool, ...end];
+
+    // Buffered path -> Responses and Chat.
+    expect(translate(messages, responses, frames.join('')).json().output[0]).toMatchObject({
+      type: 'function_call', call_id: 'toolu_1', name: 'search', arguments: '{"limit":5}', status: 'completed',
+    });
+    expect(translate(messages, chat, frames.join('')).json().choices[0].message.tool_calls[0]).toMatchObject({
+      id: 'toolu_1', function: { name: 'search', arguments: '{"limit":5}' },
+    });
+
+    // Live path -> Responses.
+    const liveResponses = runLive(messages, responses, frames, 'claude-test');
+    expect(liveResponses.events.find((e) => e.type === 'response.function_call_arguments.done')?.arguments).toBe('{"limit":5}');
+    expect(liveResponses.events.find((e) => e.type === 'response.completed')?.response.output[0]).toMatchObject({
+      type: 'function_call', call_id: 'toolu_1', name: 'search', arguments: '{"limit":5}', status: 'completed',
+    });
+
+    // Live path -> Chat.
+    const liveChat = runLive(messages, chat, frames, 'claude-test');
+    const chatArgs = liveChat.events
+      .flatMap((e) => e.choices?.[0]?.delta?.tool_calls ?? [])
+      .map((tc: { function?: { arguments?: string } }) => tc.function?.arguments ?? '')
+      .join('');
+    expect(chatArgs).toBe('{"limit":5}');
+
+    // When input_json_delta arrives, deltas override the start block's input.
+    const overrideFrames = [
+      start,
+      toolWithInput,
+      event('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: '{"limit":10}' } }),
+      stopTool,
+      ...end,
+    ];
+    const overridden = runLive(messages, responses, overrideFrames, 'claude-test');
+    expect(overridden.events.find((e) => e.type === 'response.completed')?.response.output[0]).toMatchObject({
+      arguments: '{"limit":10}', status: 'completed',
+    });
+  });
+
+  it('redacts upstream seller-account errors to a generic 502 while preserving actionable request errors', () => {
+    const accountCases: Array<[ServiceApiProtocol, ServiceApiProtocol, unknown, number]> = [
+      [messages, chat, { type: 'error', error: { type: 'billing_error', message: 'Org acct_secret balance $0.00', account_id: 'acct_secret', balance: 0 } }, 200],
+      [messages, responses, { type: 'error', error: { type: 'billing_error', message: 'Org acct_secret balance $0.00', org: 'org_secret' } }, 402],
+      [messages, chat, event('error', { error: { type: 'billing_error', message: 'Credit exhausted for acct_secret', account_id: 'acct_secret' } }), 200],
+      [messages, chat, { type: 'error', error: { type: 'authentication_error', message: 'Invalid key sk-ant-secret', key_id: 'key_1' } }, 200],
+      [messages, chat, { type: 'error', error: { type: 'permission_error', message: 'Workspace ws_secret blocked', workspace_id: 'ws_secret' } }, 200],
+      [responses, messages, { status: 'failed', error: { code: 'insufficient_quota', type: 'insufficient_quota', message: 'Quota exceeded for org_secret', org: 'org_secret' } }, 200],
+      [chat, responses, { error: { code: 'invalid_api_key', type: 'invalid_request_error', message: 'Bad key sk-proj-secret', account_id: 'acct_secret' } }, 401],
+      [responses, chat, { status: 'failed', error: { code: 'billing_hard_limit_reached', message: 'Hard limit reached for org_secret' } }, 200],
+    ];
+    for (const [from, to, body, status] of accountCases) {
+      for (const stream of [false, true]) {
+        const result = translate(from, to, body, stream, status);
+        expect(result.status, `${from}->${to} ${status}`).toBe(502);
+        expect(result.text).not.toMatch(/acct_secret|org_secret|ws_secret|sk-ant|sk-proj|balance|Credit exhausted|Hard limit/);
+        const json = result.json();
+        if (to === messages) {
+          expect(json).toEqual({ type: 'error', error: { type: 'api_error', message: 'Upstream provider unavailable' } });
+        } else {
+          expect(json).toEqual({ error: { type: 'api_error', message: 'Upstream provider unavailable' } });
+        }
+      }
+    }
+    // Actionable buyer request errors keep their status and details.
+    const badReq = translate(messages, chat, {
+      type: 'error',
+      error: { type: 'invalid_request_error', message: 'messages: max_tokens must be positive' },
+    }, false, 200);
+    expect(badReq.status).toBe(400);
+    expect(badReq.json().error.message).toBe('messages: max_tokens must be positive');
+
+    // Live streams redact mid-stream seller-account errors too (zero upstream details or account error codes).
+    const msgStart = event('message_start', { message: { id: 'msg_1', model: 'claude-test', usage: { input_tokens: 1, output_tokens: 1 } } });
+    for (const errType of ['billing_error', 'authentication_error'] as const) {
+      const errFrame = event('error', { error: { type: errType, message: 'Org acct_secret balance $0.00 sk-ant-secret' } });
+      for (const to of [chat, responses] as const) {
+        const live = runLive(messages, to, [msgStart, errFrame], 'claude-test');
+        expect(live.outcome, `${errType}->${to}`).toBe('error');
+        expect(live.text, `${errType}->${to}`).not.toMatch(/acct_secret|sk-ant-secret|balance|billing_error|authentication_error/);
+        expect(live.text, `${errType}->${to}`).toContain('Upstream provider unavailable');
+      }
+    }
+    const respStart = event('response.created', { response: { id: 'resp_1', model: 'gpt-5', status: 'in_progress' } });
+    const quotaFail = event('response.failed', {
+      response: { id: 'resp_1', status: 'failed', error: { code: 'insufficient_quota', message: 'Quota exceeded for org_secret' } },
+    });
+    const liveResp = runLive(responses, messages, [respStart, quotaFail]);
+    expect(liveResp.outcome).toBe('error');
+    expect(liveResp.text).not.toMatch(/org_secret|insufficient_quota|Quota exceeded/);
+    expect(liveResp.text).toContain('Upstream provider unavailable');
   });
 
   it('reconciles whitespace-only streamed tool arguments with a final {} snapshot without conflict', () => {
@@ -1773,17 +1927,12 @@ describe('reconciling a buffered Responses stream with its terminal response', (
     expect(translate(responses, messages, body).json().content).toEqual([{ type: 'tool_use', id: 'call_1', name: 'ping', input: {} }]);
 
     // Round-trip a live Chat stream with whitespace-only arguments through live Responses SSE -> bufferedSseAnswer.
-    const live = createStreamingAdapter({ from: chat, to: responses, fallbackModel: 'gpt-5' });
-    if (!live) throw new Error('expected streaming adapter');
-    live.adaptStart({ requestId: 'r', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
     const chatFrames = [
       `data: ${JSON.stringify({ id: 'c1', model: 'gpt-5', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_ws', type: 'function', function: { name: 'ping', arguments: '  ' } }] }, finish_reason: null }] })}\n\n`,
       `data: ${JSON.stringify({ id: 'c1', model: 'gpt-5', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\n`,
       'data: [DONE]\n\n',
     ];
-    const emittedSse = chatFrames.flatMap((frame, index) =>
-      live.adaptChunk({ requestId: 'r', data: new TextEncoder().encode(frame), done: index === chatFrames.length - 1 }),
-    ).map((chunk) => new TextDecoder().decode(chunk.data)).join('');
+    const emittedSse = runLive(chat, responses, chatFrames).text;
     expect(bufferedSseAnswer(responses, emittedSse)?.output).toMatchObject([{ call_id: 'call_ws', name: 'ping', arguments: '{}', status: 'completed' }]);
   });
 
