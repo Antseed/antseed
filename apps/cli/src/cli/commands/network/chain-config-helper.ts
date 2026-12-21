@@ -89,20 +89,33 @@ export function usableVerificationV2(
  * registry addresses feed the `TrustSignalsClient` behind the buyer trust
  * score; without them the usage, stake and wash parts of `peer.trust` stay null.
  */
+/** Resolve the buyer's chain config from `payments.crypto` overrides plus an optional RPC override. */
+export function resolveBuyerChainConfig(
+  cryptoOverrides: ChainCryptoOverrides | undefined,
+  rpcUrlOverride?: string,
+) {
+  return resolveChainConfig({
+    chainId: cryptoOverrides?.chainId,
+    rpcUrl: rpcUrlOverride ?? cryptoOverrides?.rpcUrl,
+    depositsContractAddress: cryptoOverrides?.depositsContractAddress,
+    channelsContractAddress: cryptoOverrides?.channelsContractAddress,
+    freeUsageContractAddress: cryptoOverrides?.freeUsageContractAddress,
+    usdcContractAddress: cryptoOverrides?.usdcContractAddress,
+    ...(cryptoOverrides?.stakingContractAddress ? { stakingContractAddress: cryptoOverrides.stakingContractAddress } : {}),
+    ...(cryptoOverrides?.identityRegistryAddress ? { identityRegistryAddress: cryptoOverrides.identityRegistryAddress } : {}),
+    ...(cryptoOverrides?.sellerPoolsAddress ? { sellerPoolsAddress: cryptoOverrides.sellerPoolsAddress } : {}),
+    ...(cryptoOverrides?.usageAccountingAddress ? { usageAccountingAddress: cryptoOverrides.usageAccountingAddress } : {}),
+    ...(cryptoOverrides?.washTradingRegistryAddress ? { washTradingRegistryAddress: cryptoOverrides.washTradingRegistryAddress } : {}),
+    ...(cryptoOverrides?.pointsPolicyRegistryAddress ? { pointsPolicyRegistryAddress: cryptoOverrides.pointsPolicyRegistryAddress } : {}),
+    ...verificationV2Overrides(cryptoOverrides),
+  });
+}
+
 export function buildPaymentsConfig(
   cryptoOverrides: ChainCryptoOverrides | undefined,
 ): NodePaymentsConfig | undefined {
   try {
-    const resolved = resolveChainConfig({
-      chainId: cryptoOverrides?.chainId,
-      rpcUrl: cryptoOverrides?.rpcUrl,
-      depositsContractAddress: cryptoOverrides?.depositsContractAddress,
-      channelsContractAddress: cryptoOverrides?.channelsContractAddress,
-      freeUsageContractAddress: cryptoOverrides?.freeUsageContractAddress,
-      usdcContractAddress: cryptoOverrides?.usdcContractAddress,
-      ...(cryptoOverrides?.pointsPolicyRegistryAddress ? { pointsPolicyRegistryAddress: cryptoOverrides.pointsPolicyRegistryAddress } : {}),
-      ...verificationV2Overrides(cryptoOverrides),
-    });
+    const resolved = resolveBuyerChainConfig(cryptoOverrides);
     const verificationV2 = usableVerificationV2(resolved, (message) => console.warn(message));
     const paymentsConfig: NodePaymentsConfig = {
       enabled: true,

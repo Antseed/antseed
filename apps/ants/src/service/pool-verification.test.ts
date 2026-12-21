@@ -212,16 +212,21 @@ describe('verification registry multipliers', () => {
       agents: new Map([[7, 4_000]]),
     });
     expect(await multiplier(7)).toBeNull();
-    // Replacement standalone policy (not a PointsPolicyRegistry and not V2) also disables V2 multipliers.
+    // Standalone non-registry policy (or failed follow-up) stays unknown and hides V2 multipliers.
     answer(true, { 7: 4_000n }, {
       livePolicy: STANDALONE_POLICY,
       registeredByTarget: { [POLICY_REGISTRY.toLowerCase()]: true },
       nonRegistryTargets: new Set([STANDALONE_POLICY.toLowerCase()]),
     });
+    expect(await loadV2Multipliers(context(REGISTRY, POLICY_REGISTRY, USAGE_ACCOUNTING), [7])).toBeNull();
     expect(await multiplier(7)).toBeNull();
-    // Direct V2 policy (usageAccounting.pointsPolicy() === verificationRegistry) applies when policyActive is true.
+    // Direct V2 wiring (usageAccounting.pointsPolicy() === verificationRegistry) is incompatible with IAntseedPointsPolicy.
     answer(true, { 7: 4_000n }, { livePolicy: REGISTRY });
-    expect(await multiplier(7)).toBe(4_000);
+    expect(await loadV2Multipliers(context(REGISTRY, POLICY_REGISTRY, USAGE_ACCOUNTING), [7])).toEqual({
+      policyActive: false,
+      agents: new Map([[7, 4_000]]),
+    });
+    expect(await multiplier(7)).toBeNull();
     // Resolving usageAccounting from verificationRegistry when omitted in chain config still follows live settlement policy.
     answer(true, { 7: 4_000n }, {
       livePolicy: REPLACEMENT_POLICY_REGISTRY,

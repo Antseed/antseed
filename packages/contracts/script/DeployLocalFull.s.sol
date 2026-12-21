@@ -208,10 +208,11 @@ contract DeployLocalFull is Script {
      *            claimable) and the V2 rewards contract becomes minter `VERIFICATION_V2_MINTER_ID` with that
      *            share. Both changes apply from the next epoch, and are refused unless KBF is an allowed
      *            audit with a share and started rewards by then, so no epoch has a V2 budget nobody can earn;
-     *         b) the points policy cutover: every V1 verification points policy is removed (the one named, and
-     *            any other registered policy that answers `results()`, as only V1 does), the V2 verification
-     *            registry is registered as the modifier and switched on, so the two are never active
-     *            together, even when the V1 address is not given.
+     *         b) the points policy cutover: the V1 verification points policy is removed (the named `policyV1`,
+     *            or when omitted any registered policy whose `results()` matches the gate's V1 verification
+     *            controller and whose `usageAccounting()` matches the registry's usage accounting), the V2
+     *            verification registry is registered on the live points policy registry attached to usage
+     *            accounting and switched on, so the two are never active together.
      *         Idempotent and resumable: steps already in place are skipped. The KBF module is read from the
      *         verification registry's slot 0.
      *
@@ -259,6 +260,11 @@ contract DeployLocalFull is Script {
         address policyV1 = w.policyV1;
         require(address(rewards.emissionsGate()) == address(gate), "V2 rewards on another emissions gate");
         require(verificationRegistry.emissionsGate() == address(gate), "V2 registry on another emissions gate");
+        address usageAccounting = address(verificationRegistry.usageAccounting());
+        require(
+            address(verificationRegistry.usageAccounting().pointsPolicy()) == address(pointsPolicyRegistry),
+            "points policy registry not active on usage accounting"
+        );
         require(rewards.minterId() == VERIFICATION_V2_MINTER_ID, "V2 rewards deployed for another minter id");
         require(gate.owner() == deployer, "deployer must own the emissions gate");
         require(pointsPolicyRegistry.owner() == deployer, "deployer must own the points policy registry");
@@ -298,8 +304,9 @@ contract DeployLocalFull is Script {
         // The V1 share goes first: the gate's minter shares never sum above 100%.
         if (v1Share != 0) gate.removeMinter(VERIFICATION_MINTER_ID);
         if (!v2Wired) gate.setMinter(VERIFICATION_V2_MINTER_ID, address(rewards), uint32(share), true);
-        address[] memory v1Policies =
-            _v1VerificationPolicies(pointsPolicyRegistry, policyV1, address(verificationRegistry));
+        address[] memory v1Policies = _v1VerificationPolicies(
+            pointsPolicyRegistry, policyV1, v1Controller, usageAccounting, address(verificationRegistry)
+        );
         for (uint256 i; i < v1Policies.length; ++i) {
             pointsPolicyRegistry.removePolicy(v1Policies[i]);
         }
@@ -320,33 +327,55 @@ contract DeployLocalFull is Script {
         );
         require(verificationRegistry.policyActive(), "V2 points policy not active");
         require(
-            _v1VerificationPolicies(pointsPolicyRegistry, policyV1, address(verificationRegistry)).length == 0,
+            _v1VerificationPolicies(
+                pointsPolicyRegistry, policyV1, v1Controller, usageAccounting, address(verificationRegistry)
+            ).length == 0,
             "V1 verification points policy still registered"
         );
     }
 
-    /// @notice The registered V1 verification points policies: `named`, and any other policy but `v2`
-    ///         that answers `results()` (the V1 policy reads the M003 results layer; no other policy has it).
-    function _v1VerificationPolicies(AntseedPointsPolicyRegistry registry, address named, address v2)
-        private
-        view
-        returns (address[] memory found)
-    {
+    /// @notice The registered V1 verification points policies: `named` when explicitly supplied, or otherwise
+    ///         any registered policy (other than `v2`) explicitly bound to this stack's V1 verification
+    ///         results controller (`results() == v1Controller`) and `usageAccounting()`.
+    function _v1VerificationPolicies(
+        AntseedPointsPolicyRegistry registry,
+        address named,
+        address v1Controller,
+        address usageAccounting,
+        address v2
+    ) private view returns (address[] memory found) {
         uint256 count = registry.policyCount();
         found = new address[](count);
         uint256 n;
         for (uint256 i; i < count; ++i) {
             address policy = registry.policyAt(i);
             if (policy == v2) continue;
-            if (policy == named || _answersResults(policy)) found[n++] = policy;
+            if (named != address(0)) {
+                if (policy == named) found[n++] = policy;
+            } else if (_isV1VerificationPolicy(policy, v1Controller, usageAccounting)) {
+                found[n++] = policy;
+            }
         }
         assembly ("memory-safe") {
             mstore(found, n)
         }
     }
 
-    function _answersResults(address policy) private view returns (bool) {
-        (bool ok, bytes memory data) = policy.staticcall(abi.encodeWithSignature("results()"));
-        return ok && data.length == 32;
+    function _isV1VerificationPolicy(address policy, address v1Controller, address usageAccounting)
+        private
+        view
+        returns (bool)
+    {
+        if (v1Controller == address(0) || usageAccounting == address(0)) return false;
+        return _readAddress(policy, "results()") == v1Controller
+            && _readAddress(policy, "usageAccounting()") == usageAccounting;
+    }
+
+    function _readAddress(address target, string memory signature) private view returns (address) {
+        (bool ok, bytes memory data) = target.staticcall(abi.encodeWithSignature(signature));
+        if (!ok || data.length != 32) return address(0);
+        uint256 word = abi.decode(data, (uint256));
+        if ((word >> 160) != 0) return address(0);
+        return address(uint160(word));
     }
 }

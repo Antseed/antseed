@@ -73,7 +73,7 @@ interface World {
   directory: string
   rpcUrl: string
   provider: JsonRpcProvider
-  contracts: Record<'gate' | 'pools' | 'identity' | 'auditorRegistry' | 'registry' | 'rewards' | 'kbf', Contract>
+  contracts: Record<'gate' | 'pools' | 'identity' | 'pointsPolicyRegistry' | 'usageAccounting' | 'auditorRegistry' | 'registry' | 'rewards' | 'kbf', Contract>
   suite: VerificationV2Suite
   /** The emissions reserve: gets what is above an auditor's share cap. */
   reserve: string
@@ -140,28 +140,33 @@ async function setUpWorld(input: { directory: string; rpcUrl: string; provider: 
   const signer = new Wallet(DEPLOYER_KEY, provider)
   const owner = signer.address
   const deployBlock = await provider.getBlockNumber()
-  const deploy = async (name: string, ...args: unknown[]): Promise<Contract> => {
-    const { abi, bytecode } = await artifact(name)
+  const deployFrom = async (file: string, name: string, ...args: unknown[]): Promise<Contract> => {
+    const { abi, bytecode } = await artifact(name, file)
     const contract = await new ContractFactory(abi, bytecode, signer).deploy(...args)
     await contract.waitForDeployment()
     return new Contract(await contract.getAddress(), abi, signer)
   }
+  const deploy = (name: string, ...args: unknown[]): Promise<Contract> => deployFrom(name, name, ...args)
   const gate = await deploy('MockVerificationEmissionsGate')
   const pools = await deploy('MockVerificationSellerPools')
   const identity = await deploy('MockERC8004Registry')
+  const pointsPolicyRegistry = await deploy('AntseedPointsPolicyRegistry', owner)
+  const usageAccounting = await deployFrom('MockVerificationAccounting', 'VerificationPointsAccounting', pools.target)
   const call = (contract: Contract, name: string, ...args: unknown[]) => send(contract.getFunction(name)(...args), provider)
+  await call(usageAccounting, 'setPointsPolicy', pointsPolicyRegistry.target)
   await call(gate, 'setSchedule', GENESIS, EPOCH_DURATION)
   await call(gate, 'setCurrentEpoch', EPOCH - 1n)
 
   const auditorRegistry = await deploy('AntseedAuditorRegistry', gate.target, owner)
-  const registry = await deploy('AntseedVerificationRegistry', gate.target, pools.target, owner)
+  const registry = await deploy('AntseedVerificationRegistry', gate.target, usageAccounting.target, owner)
   const rewards = await deploy('AntseedVerificationRewards', gate.target, keccak256(toUtf8Bytes('antseed.emissions.verification.v2')), owner)
   const kbf = await deploy('AntseedKbfAuditsV2', auditorRegistry.target, rewards.target, pools.target, identity.target, owner)
-  const contracts = { gate, pools, identity, auditorRegistry, registry, rewards, kbf }
+  const contracts = { gate, pools, identity, pointsPolicyRegistry, usageAccounting, auditorRegistry, registry, rewards, kbf }
 
   // The migration's guardrails (up to +20% per side, no floor), but with `canRevokeBonuses` on, which the
   // migration leaves off, so a DIFF cancels every bonus and shows as a fault.
   await call(registry, 'setModule', 0, kbf.target, await guardrails())
+  await call(pointsPolicyRegistry, 'registerPolicy', registry.target)
   await call(registry, 'setPolicyActive', true)
   await call(rewards, 'setAudit', kbf.target, true)
   await call(rewards, 'setRewardsStartEpoch', EPOCH)
@@ -199,6 +204,8 @@ async function setUpWorld(input: { directory: string; rpcUrl: string; provider: 
     directory, rpcUrl, provider, contracts, suite, reserve, sellers, auditors: [], auditorWallets, cliHome, deployBlock, tag: '',
     crypto: {
       chainId: 'base-local', rpcUrl,
+      usageAccountingAddress: String(usageAccounting.target),
+      pointsPolicyRegistryAddress: String(pointsPolicyRegistry.target),
       ...Object.fromEntries(Object.entries(addresses).map(([key, address]) => [`${key}Address`, address])),
       verificationV2DeployBlock: deployBlock,
     },
@@ -209,8 +216,8 @@ async function setUpWorld(input: { directory: string; rpcUrl: string; provider: 
 }
 
 /** A contract's Foundry artifact. A contract with an unlinked library can't be deployed from one, and none here has. */
-async function artifact(name: string): Promise<{ abi: InterfaceAbi; bytecode: string }> {
-  const path = join(artifactsDirectory, `${name}.sol`, `${name}.json`)
+async function artifact(name: string, file = name): Promise<{ abi: InterfaceAbi; bytecode: string }> {
+  const path = join(artifactsDirectory, `${file}.sol`, `${name}.json`)
   const text = await readFile(path, 'utf8').catch(() => { throw new Error(`${path} is missing: run \`forge build\` in packages/contracts first`) })
   const { abi, bytecode } = JSON.parse(text) as { abi: InterfaceAbi; bytecode: { object: string; linkReferences: Record<string, unknown> } }
   assert.deepEqual(bytecode.linkReferences, {}, `${name} has unlinked libraries`)

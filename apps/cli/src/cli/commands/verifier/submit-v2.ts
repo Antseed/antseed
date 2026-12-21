@@ -1,7 +1,7 @@
 import chalk from 'chalk'
 import { getAddress, type AbstractSigner } from 'ethers'
 import { fetchIpfsText } from '@antseed/model-verifier'
-import { AUDITOR_ROLE, VERIFIER_VERDICT, type VerificationV2Suite, type VerifierVerdict } from '@antseed/node/payments'
+import { AUDITOR_ROLE, type VerificationV2Suite, type VerifierVerdict } from '@antseed/node/payments'
 import type { AntseedConfig } from '../../../config/types.js'
 import { readAuditWindow } from '../../../verifier/audit-window.js'
 import { readVerifierRunManifest, type VerifierRunManifestV1 } from '../../../verifier/audit-artifacts.js'
@@ -18,7 +18,7 @@ import { writeEpochOverview } from '../../../verifier/epoch-overview.js'
 import { dryRunPreparedPath, markDryRunPreparing, recordSubmitOutcome, writeDryRunPrepared } from '../../../verifier/epoch-submission-record.js'
 import { configuredVerifierModels } from '../../../verifier/model-config.js'
 import { readModuleReports, type ModuleReports } from '../../../verifier/module-reports.js'
-import { disputedSellers, dropSettledConfirmations, ownResultTallies } from '../../../verifier/pending-confirmations.js'
+import { VERDICT_NAMES, disputedSellers, dropSettledConfirmations, ownResultTallies } from '../../../verifier/pending-confirmations.js'
 import { createPublishedFlagReader } from '../../../verifier/same-check.js'
 import type { TestTimingConfig } from '../../../verifier/test-timing.js'
 import { prepareKbfV2, recheckKbfV2, sendKbfV2 } from '../../../verifier/publish/kbf-v2.js'
@@ -128,12 +128,6 @@ interface ModelOutcome {
   none: string | null
 }
 
-const VERDICT_LABEL: Record<number, string> = {
-  [VERIFIER_VERDICT.SAME]: 'SAME',
-  [VERIFIER_VERDICT.DIFF]: 'DIFF',
-  [VERIFIER_VERDICT.UNDETERMINED]: 'UNDETERMINED',
-}
-
 /**
  * Shared preflight for both the `verifier submit` command (which prepares before unlocking a
  * keystore) and direct `submitV2` calls: reads the current epoch, warns once about unsent runs from
@@ -189,7 +183,7 @@ export function decisionsAfterGuards(
     const key = resultTimeKey(BigInt(row.agentId), row.serviceHash)
     if (index.sent.has(key)) {
       const sentVerdict = index.sent.get(key)
-      const projected = sentVerdict !== undefined ? VERDICT_LABEL[sentVerdict] ?? null : null
+      const projected = sentVerdict !== undefined ? VERDICT_NAMES[sentVerdict] ?? null : null
       if (projected !== null && projected !== row.verdict) {
         return { ...row, verdict: projected, localVerdict: row.verdict }
       }

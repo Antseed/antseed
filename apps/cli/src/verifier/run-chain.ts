@@ -2,6 +2,7 @@ import { ZeroAddress, getAddress, type AbstractProvider } from 'ethers'
 import {
   AUDITOR_ROLE,
   VERIFIER_VERDICT,
+  type AuditorRegistrySetEvent,
   type AuditorRolesSetEvent,
   type ModelAuditedEvent,
   type VerificationV2Suite,
@@ -37,6 +38,10 @@ export interface V2ReportSource {
   queryModelAudits(filter: { model?: string | null; auditor?: string | null }, fromBlock?: number, toBlock?: number | 'latest'): Promise<ModelAuditedEvent[]>
   /** Optional `AuditorRolesSet` logs for distinguishing role revocations from verdict changes. */
   queryAuditorRolesSet?(fromBlock?: number, toBlock?: number | 'latest'): Promise<AuditorRolesSetEvent[]>
+  /** Optional `AuditorRegistrySet` logs on the module: every swap bumps `_roundOffset` and resets open rounds. */
+  queryAuditorRegistrySet?(fromBlock?: number, toBlock?: number | 'latest'): Promise<AuditorRegistrySetEvent[]>
+  /** Optional historical `revocationNonce()` at `blockNumber` to seed partial `AuditorRolesSet` scans. */
+  revocationNonceAtBlock?(blockNumber: number): Promise<bigint | null>
   reportRound(agentId: bigint, serviceHash: string): Promise<number>
   /** The stored verdict, the epoch and model it was recorded for, and the check bits recorded with a DIFF. */
   serviceStatusByHash(agentId: bigint, serviceHash: string): Promise<{
@@ -79,6 +84,8 @@ async function payoutOf(suite: Pick<VerificationV2Suite, 'auditorRegistry'>, epo
 export function v2ReportSource(suite: VerificationV2Suite, epoch: bigint, options?: { dataDir?: string | null }): V2ReportSource {
   const contractAddress = suite.addresses.kbfAuditsV2
   const hasRolesQuery = typeof suite.auditorRegistry.queryAuditorRolesSet === 'function'
+  const hasRegistrySwapsQuery = typeof suite.kbf.queryAuditorRegistrySet === 'function'
+  const hasNonceAtBlock = typeof suite.auditorRegistry.revocationNonceAtBlock === 'function'
   const cache = sharedEventCache(
     {
       contractAddress,
@@ -92,6 +99,9 @@ export function v2ReportSource(suite: VerificationV2Suite, epoch: bigint, option
       }, fromBlock, toBlock),
       ...(hasRolesQuery
         ? { queryAuditorRolesSet: (fromBlock?: number, toBlock?: number | 'latest') => suite.auditorRegistry.queryAuditorRolesSet(fromBlock, toBlock) }
+        : {}),
+      ...(hasRegistrySwapsQuery
+        ? { queryAuditorRegistrySet: (fromBlock?: number, toBlock?: number | 'latest') => suite.kbf.queryAuditorRegistrySet(fromBlock, toBlock) }
         : {}),
       firstBlockAtOrAfter: (timestamp, floor) => firstBlock(suite, timestamp, floor),
       latestBlockNumber: async () => Number(await suite.registry.latestBlockNumber()),
@@ -108,6 +118,16 @@ export function v2ReportSource(suite: VerificationV2Suite, epoch: bigint, option
     queryModelAudits: (filter, fromBlock, toBlock) => cache.modelAudits(filter, fromBlock, toBlock),
     ...(hasRolesQuery
       ? { queryAuditorRolesSet: (fromBlock?: number, toBlock?: number | 'latest') => cache.auditorRolesSet(fromBlock, toBlock) }
+      : {}),
+    ...(hasRegistrySwapsQuery
+      ? { queryAuditorRegistrySet: (fromBlock?: number, toBlock?: number | 'latest') => cache.auditorRegistrySet(fromBlock, toBlock) }
+      : {}),
+    ...(hasNonceAtBlock
+      ? {
+          revocationNonceAtBlock: async (blockNumber: number) => {
+            try { return await suite.auditorRegistry.revocationNonceAtBlock(blockNumber) } catch { return null }
+          },
+        }
       : {}),
     reportRound: async (agentId, serviceHash) => Number(await suite.kbf.reportRound(agentId, serviceHash)),
     serviceStatusByHash: async (agentId, serviceHash) => {

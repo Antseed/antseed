@@ -1,0 +1,46 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { buildPaymentsConfig, resolveBuyerChainConfig } from './chain-config-helper.js'
+
+const CUSTOM_USAGE_ACCOUNTING = '0x' + '11'.repeat(20)
+const CUSTOM_POINTS_POLICY_REGISTRY = '0x' + '22'.repeat(20)
+const CUSTOM_SELLER_POOLS = '0x' + '33'.repeat(20)
+const CUSTOM_WASH_TRADING = '0x' + '44'.repeat(20)
+const CUSTOM_AUDITOR_REGISTRY = '0x' + '55'.repeat(20)
+const CUSTOM_VERIFICATION_REGISTRY = '0x' + '66'.repeat(20)
+const CUSTOM_VERIFICATION_REWARDS = '0x' + '77'.repeat(20)
+const CUSTOM_KBF_V2 = '0x' + '88'.repeat(20)
+
+test('resolveBuyerChainConfig and buildPaymentsConfig preserve configured usageAccounting and pointsPolicyRegistry overrides', () => {
+  const overrides = {
+    chainId: 'base-local' as const,
+    rpcUrl: 'http://127.0.0.1:8545',
+    usageAccountingAddress: CUSTOM_USAGE_ACCOUNTING,
+    pointsPolicyRegistryAddress: CUSTOM_POINTS_POLICY_REGISTRY,
+    sellerPoolsAddress: CUSTOM_SELLER_POOLS,
+    washTradingRegistryAddress: CUSTOM_WASH_TRADING,
+    auditorRegistryAddress: CUSTOM_AUDITOR_REGISTRY,
+    verificationRegistryAddress: CUSTOM_VERIFICATION_REGISTRY,
+    verificationRewardsAddress: CUSTOM_VERIFICATION_REWARDS,
+    kbfAuditsV2Address: CUSTOM_KBF_V2,
+  }
+
+  const resolved = resolveBuyerChainConfig(overrides)
+  assert.equal(resolved.usageAccountingAddress, CUSTOM_USAGE_ACCOUNTING)
+  assert.equal(resolved.pointsPolicyRegistryAddress, CUSTOM_POINTS_POLICY_REGISTRY)
+  assert.equal(resolved.sellerPoolsAddress, CUSTOM_SELLER_POOLS)
+  assert.equal(resolved.washTradingRegistryAddress, CUSTOM_WASH_TRADING)
+
+  const payments = buildPaymentsConfig(overrides)
+  assert.ok(payments)
+  assert.equal(payments.usageAccountingAddress, CUSTOM_USAGE_ACCOUNTING)
+  assert.equal(payments.pointsPolicyRegistryAddress, CUSTOM_POINTS_POLICY_REGISTRY)
+  assert.equal(payments.sellerPoolsAddress, CUSTOM_SELLER_POOLS)
+  assert.equal(payments.washTradingRegistryAddress, CUSTOM_WASH_TRADING)
+  assert.deepEqual(payments.verificationV2, {
+    auditorRegistry: CUSTOM_AUDITOR_REGISTRY,
+    verificationRegistry: CUSTOM_VERIFICATION_REGISTRY,
+    verificationRewards: CUSTOM_VERIFICATION_REWARDS,
+    kbfAuditsV2: CUSTOM_KBF_V2,
+  })
+})

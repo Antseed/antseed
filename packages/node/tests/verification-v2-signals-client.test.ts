@@ -173,16 +173,19 @@ describe('VerificationV2SignalsClient', () => {
     expect(replaced.agent?.policyActive).toBe(false);
     expect(replaced.policyInactive).toBe(true);
 
-    // Replacement standalone policy (not a PointsPolicyRegistry and not V2) also reports inactive.
+    // Standalone non-registry policy (or an ambiguous follow-up RPC failure) stays unknown: omits agent
+    // multipliers without claiming confirmed deactivation, so transient RPC errors cannot clear warm caches.
     chain.livePolicy = STANDALONE_POLICY;
     const standalone = (await client.readServiceVerdicts([{ agentId: 7, services: ['m'] }])).get(7)!;
-    expect(standalone.agent?.policyActive).toBe(false);
-    expect(standalone.policyInactive).toBe(true);
+    expect(standalone.agent).toBeUndefined();
+    expect(standalone.policyInactive).toBeUndefined();
 
-    // Direct V2 policy (usageAccounting.pointsPolicy() === verificationRegistry) is active.
+    // Direct V2 policy (usageAccounting.pointsPolicy() === verificationRegistry) is incompatible with
+    // IAntseedPointsPolicy (4-arg points vs 5-arg IAntseedPointsModifier), so it records zero points and is inactive.
     chain.livePolicy = ADDRESSES.verificationRegistry;
     const direct = (await client.readServiceVerdicts([{ agentId: 7, services: ['m'] }])).get(7)!;
-    expect(direct.agent?.policyActive).toBe(true);
+    expect(direct.agent?.policyActive).toBe(false);
+    expect(direct.policyInactive).toBe(true);
   });
 
   it('leaves out an agent when liveModelVerdict fails, but keeps KBF verdicts when points reads fail', async () => {
@@ -203,6 +206,35 @@ describe('VerificationV2SignalsClient', () => {
       const result = await new VerificationV2SignalsClient(provider, ADDRESSES, LIVE_OPTS).readServiceVerdicts([{ agentId: 9, services: ['m'] }]);
       expect(result.get(9)).toEqual({ diff: ['m'], same: [] });
     }
+  });
+
+  it('treats follow-up transport failures in the individual-call fallback as unknown rather than confirmed deactivation', async () => {
+    const call = vi.fn(async (tx: { to?: string; data?: string }): Promise<string> => {
+      const targetKey = tx.to!.toLowerCase();
+      const iface = IFACES[targetKey]!;
+      const { name, fragment } = iface.parseTransaction({ data: tx.data! })!;
+      if (name === 'policyActive') return iface.encodeFunctionResult(fragment, [true]);
+      if (name === 'pointsPolicy') return iface.encodeFunctionResult(fragment, [REPLACEMENT_POLICY_REGISTRY]);
+      if (name === 'isPolicyRegistered') {
+        if (targetKey === REPLACEMENT_POLICY_REGISTRY.toLowerCase()) throw new Error('HTTP 503');
+        return iface.encodeFunctionResult(fragment, [true]);
+      }
+      if (name === 'liveModelVerdict') return iface.encodeFunctionResult(fragment, [2]);
+      if (name === 'modelStatus') return iface.encodeFunctionResult(fragment, [0, 1]);
+      if (name === 'agentMultipliers') return iface.encodeFunctionResult(fragment, [9_600, 9_600, true]);
+      throw new Error(`unexpected ${name}`);
+    });
+    // No Multicall3 deployed (`0x`): createCachedMulticallReader uses the individual-call fallback,
+    // turning the follow-up HTTP 503 into null.
+    const provider = { call, getCode: async () => '0x' } as unknown as AbstractProvider;
+    (provider as unknown as { provider: unknown }).provider = provider;
+
+    const verdicts = (await new VerificationV2SignalsClient(provider, ADDRESSES, LIVE_OPTS).readServiceVerdicts([
+      { agentId: 7, services: ['m'] },
+    ])).get(7)!;
+    expect(verdicts.diff).toEqual(['m']);
+    expect(verdicts.agent).toBeUndefined();
+    expect(verdicts.policyInactive).toBeUndefined();
   });
 });
 
@@ -350,9 +382,25 @@ describe('AntseedNode verification signals', () => {
         expect(warmPeer.onChainVerificationPolicyInactive).toBe(true);
         expect(warmPeer.onChainReputationScore!).toBeGreaterThan(warmScoreWithPenalty);
         expect(stalePeer.onChainVerificationStatus?.policyActive).toBe(false);
+        expect(stalePeer.onChainVerificationPolicyInactive).toBe(true);
+
+        // An ambiguous follow-up failure on a replacement policy does NOT claim confirmed deactivation
+        // and keeps valid cached multipliers intact until they age out.
+        now = t0 + 35 * 60_000;
+        chain.livePolicy = POINTS_POLICY_REGISTRY;
+        const freshSeed = peer(7);
+        await node._enrichPeersWithVerificationStatus([freshSeed]);
+        expect(freshSeed.onChainVerificationStatus).toEqual(status);
+        now = t0 + 38 * 60_000;
+        chain.livePolicy = STANDALONE_POLICY;
+        const followUpFailed = peer(7);
+        await node._enrichPeersWithVerificationStatus([followUpFailed]);
+        expect(followUpFailed.onChainVerificationStatus).toEqual(status);
+        expect(followUpFailed.onChainVerificationPolicyInactive).toBeUndefined();
 
         // Cold restart: no in-memory cache for agent 9, partial read fails liveModelVerdict while policy is inactive ->
         // peer carries onChainVerificationPolicyInactive=true without faking a service-verdict timestamp.
+        chain.livePolicy = REPLACEMENT_POLICY_REGISTRY;
         chain.revert.add('liveModelVerdict:9');
         const coldPeer = peer(9);
         await node._enrichPeersWithVerificationStatus([coldPeer]);

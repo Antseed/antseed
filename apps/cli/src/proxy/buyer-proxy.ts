@@ -3195,6 +3195,15 @@ export class BuyerProxy {
     const now = Date.now()
 
     const batchPolicyInactive = incoming.some((peer) => peer.onChainVerificationPolicyInactive === true)
+    const clearAgentVerification = (target: PeerInfo): void => {
+      delete target.onChainVerificationStatus
+      delete target.onChainVerificationAgentFetchedAt
+      const trust = computeTrustScore(target, now)
+      if (trust) {
+        target.trust = trust
+        target.onChainReputationScore = trust.score
+      }
+    }
     // For peers re-observed in this scan, preserve `lastReachedAt` from the
     // previous cache entry — the DHT announcement doesn't carry that field,
     // and losing it on each refresh would defeat the carry-forward tracking.
@@ -3223,14 +3232,8 @@ export class BuyerProxy {
       const clearVerificationStatus = batchPolicyInactive
         || peer.onChainVerificationPolicyInactive === true
         || (peer.onChainVerificationFetchedAt !== undefined && peer.onChainVerificationStatus === undefined)
-      if (clearVerificationStatus) {
-        delete mergedPeer.onChainVerificationStatus
-        delete mergedPeer.onChainVerificationAgentFetchedAt
-        const trust = computeTrustScore(mergedPeer, now)
-        if (trust) {
-          mergedPeer.trust = trust
-          mergedPeer.onChainReputationScore = trust.score
-        }
+      if (clearVerificationStatus && (!peer.onChainVerificationStatus || mergedPeer.onChainVerificationStatus?.policyActive)) {
+        clearAgentVerification(mergedPeer)
       }
       delete mergedPeer.onChainVerificationPolicyInactive
       if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) {
@@ -3250,13 +3253,7 @@ export class BuyerProxy {
       if (freshnessAnchor > 0 && now - freshnessAnchor < CARRY_FORWARD_TTL_MS) {
         const carried = { ...prev }
         if (batchPolicyInactive && carried.onChainVerificationStatus?.policyActive) {
-          delete carried.onChainVerificationStatus
-          delete carried.onChainVerificationAgentFetchedAt
-          const trust = computeTrustScore(carried, now)
-          if (trust) {
-            carried.trust = trust
-            carried.onChainReputationScore = trust.score
-          }
+          clearAgentVerification(carried)
         }
         delete carried.onChainVerificationPolicyInactive
         merged.push(carried)

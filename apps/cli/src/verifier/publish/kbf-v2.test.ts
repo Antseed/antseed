@@ -52,8 +52,8 @@ interface Row { agentId: string; serviceHash?: string; readings: CheckReading[];
 
 /** One model audit as `prepareModelAudits` builds it: each row on its own reference, with its own audit file. */
 function auditOf(rows: Row[]): PreparedModelAudit {
-  const results = rows.map(({ agentId, serviceHash = SERVICE_HASH, extra }) => ({
-    agentId, peerId: '0x' + '2'.repeat(40), serviceHash, service: `${MODEL}-${serviceHash.slice(2, 4)}`, auditedAt: 100, referenceId: `ref-${agentId}`,
+  const results = rows.map(({ agentId, serviceHash = SERVICE_HASH, questions, extra }) => ({
+    agentId, peerId: '0x' + '2'.repeat(40), serviceHash, service: `${MODEL}-${serviceHash.slice(2, 4)}`, verdict: questions, auditedAt: 100, referenceId: `ref-${agentId}`,
     audit: { auditId: agentId, evidencePath: `../sellers/${agentId}.json`, evidenceHash: '0x00' }, ...extra,
   })) as unknown as ModelAuditSellerResultV1[]
   const sets = results.flatMap((row) => [row, row.extension, row.extension2].filter((set) => set !== undefined))
@@ -279,4 +279,59 @@ test('a SAME confirmation that passed only randomness never clears a live questi
     audit: auditOf([kbfPass]),
   })
   assert.deepEqual(allowed.results.map((entry) => [entry.agentId, entry.verdict]), [[7n, VERIFIER_VERDICT.SAME]])
+})
+
+test('SAME winner is selected after eligibility checks so an ineligible lower-hash SAME never blocks a publishable SAME', async () => {
+  const [low, high] = ['0x' + '0a'.repeat(32), '0x' + '0b'.repeat(32)] as [string, string]
+  const original = auditOf([same('7', { serviceHash: low }), same('7', { serviceHash: high })])
+
+  // Lower-hash service blocked by diffHold -> higher-hash SAME must win and be submitted.
+  const viaDiffHold = await prepareKbfV2({
+    suite: fakeSuite().suite,
+    self: SELF,
+    audit: original,
+    diffHold: async (_model, rows) => rows.map((row) => (row.serviceHash === low ? 'recent DIFF holds' : null)),
+  })
+  assert.deepEqual(viaDiffHold.results.map((entry) => [entry.agentId, entry.serviceHash, entry.verdict]), [[7n, high, VERIFIER_VERDICT.SAME]])
+  assert.deepEqual(viaDiffHold.dropped.map((entry) => [entry.serviceHash, entry.code]), [[low, 'diff-hold']])
+
+  // Lower-hash service blocked by sameCheck hold -> higher-hash SAME must win and be submitted.
+  const viaSameCheckHold = await prepareKbfV2({
+    suite: fakeSuite().suite,
+    self: SELF,
+    audit: original,
+    sameCheck: async (_model, rows) => rows.map((row) => (row.serviceHash === low ? { kind: 'hold', reason: 'unreadable' } : null)),
+  })
+  assert.deepEqual(viaSameCheckHold.results.map((entry) => [entry.agentId, entry.serviceHash, entry.verdict]), [[7n, high, VERIFIER_VERDICT.SAME]])
+  assert.deepEqual(viaSameCheckHold.dropped.map((entry) => [entry.serviceHash, entry.code]), [[low, 'confirmation-hold']])
+
+  // Lower-hash service blocked by live-diff-check-not-cleared -> higher-hash SAME must win and be submitted.
+  const flipsOnlyLow: Row = { agentId: '7', serviceHash: low, readings: [reading('flips', 'pass'), reading('kbf', 'inconclusive')], questions: 'UNDETERMINED' }
+  const partialDiffAudit = auditOf([flipsOnlyLow, same('7', { serviceHash: high })])
+  partialDiffAudit.readings![resultTimeKey('7', low)]!.confirming = ['flips']
+  const { suite: partialSuite } = fakeSuite()
+  ;(partialSuite.kbf as unknown as { serviceStatus: (id: bigint, hash: string) => Promise<unknown> }).serviceStatus = async (_id, hash) => (
+    hash === low
+      ? { modelHash: modelHash(MODEL), verdict: VERIFIER_VERDICT.DIFF, epoch: 12n, validUntilEpoch: 14n, updatedAt: 1n, diffChecks: QUESTIONS }
+      : { modelHash: modelHash(MODEL), verdict: VERIFIER_VERDICT.NONE, epoch: 0n, validUntilEpoch: 0n, updatedAt: 0n, diffChecks: 0 }
+  )
+  const viaLiveDiff = await prepareKbfV2({ suite: partialSuite, self: SELF, audit: partialDiffAudit })
+  assert.deepEqual(viaLiveDiff.results.map((entry) => [entry.agentId, entry.serviceHash, entry.verdict]), [[7n, high, VERIFIER_VERDICT.SAME]])
+  assert.deepEqual(viaLiveDiff.dropped.map((entry) => [entry.serviceHash, entry.code]), [[low, 'live-diff-check-not-cleared']])
+})
+
+test('published evidence records the projected KBF V2 verdict rather than a stale local verdict', async () => {
+  // Local evidence says SAME (e.g. tokenizer-only confirmation) while KBF V2 projects to DIFF.
+  const staleSame = auditOf([diff('7', { extra: { verdict: 'SAME' } })])
+  const preparedDiff = await prepareKbfV2({ suite: fakeSuite().suite, self: SELF, audit: staleSame })
+  assert.equal(preparedDiff.results[0]!.verdict, VERIFIER_VERDICT.DIFF)
+  assert.equal(preparedDiff.audit!.evidence.results[0]!.verdict, 'DIFF')
+  assert.equal(preparedDiff.audit!.evidence.results[0]!.localVerdict, 'SAME')
+
+  // Local evidence says DIFF (tokenizer-only) while KBF V2 projects to SAME.
+  const tokenizerOnly = auditOf([same('8', { readings: [reading('tokens', 'flag'), reading('kbf', 'pass')], extra: { verdict: 'DIFF' } })])
+  const preparedSame = await prepareKbfV2({ suite: fakeSuite().suite, self: SELF, audit: tokenizerOnly })
+  assert.equal(preparedSame.results[0]!.verdict, VERIFIER_VERDICT.SAME)
+  assert.equal(preparedSame.audit!.evidence.results[0]!.verdict, 'SAME')
+  assert.equal(preparedSame.audit!.evidence.results[0]!.localVerdict, 'DIFF')
 })

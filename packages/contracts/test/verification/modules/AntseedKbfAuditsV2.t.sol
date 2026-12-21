@@ -299,9 +299,11 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](2);
         list[0] = _row(agentId, SERVICE_A, SAME);
         list[1] = _row(999, SERVICE_A, DIFF);
+        uint256 epoch = verificationRegistry.currentEpoch();
         vm.expectEmit(true, true, false, false, address(kbf));
         emit AntseedVerificationModuleBase.UnknownAgentSkipped(999, MODEL_A);
-        _submit(auditorA, MODEL_A, list);
+        vm.prank(auditorA);
+        kbf.submitModelAudit(epoch, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
         assertEq(uint8(_verdict()), uint8(SAME));
         assertEq(uint8(kbf.liveModelVerdict(999, SERVICE_A)), 0);
     }
@@ -1130,6 +1132,9 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         _payoutNow(auditorB, payout);
         _reportChecks(auditorA, RANDOMNESS);
         uint256 round = kbf.reportRound(agentId, SERVICE_A);
+        uint256 epoch = verificationRegistry.currentEpoch();
+        AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](1);
+        list[0] = _rowChecks(agentId, SERVICE_A, DIFF, RANDOMNESS);
         vm.expectEmit(true, true, true, true, address(kbf));
         emit AntseedKbfAuditsV2.ServiceAudited(
             agentId, SERVICE_A, auditorB, payout, MODEL_A, DIFF, RANDOMNESS, round, 2, 2
@@ -1138,7 +1143,8 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         emit AntseedKbfAuditsV2.ModelServiceStatusChanged(
             agentId, SERVICE_A, MODEL_A, NONE, DIFF, RANDOMNESS, EPOCH, uint64(EPOCH + 2)
         );
-        _reportChecks(auditorB, RANDOMNESS);
+        vm.prank(auditorB);
+        kbf.submitModelAudit(epoch, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
     }
 
     // ── rounds and allowlist ─────────────────────────────────────────

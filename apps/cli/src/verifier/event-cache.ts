@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 import { getAddress } from 'ethers'
-import type { AuditorRolesSetEvent, ModelAuditedEvent, VerifierVerdict } from '@antseed/node/payments'
+import type { AuditorRegistrySetEvent, AuditorRolesSetEvent, ModelAuditedEvent, VerifierVerdict } from '@antseed/node/payments'
 import { readJsonIfExists, writeJsonAtomic } from './atomic-files.js'
 import { SerialOperationQueue } from './audit-concurrency.js'
 import type { ReportEvent } from './pending-confirmations.js'
@@ -24,6 +24,7 @@ export interface RawV2EventSource {
   queryServiceAudits(fromBlock?: number, toBlock?: number | 'latest'): Promise<ReportEvent[]>
   queryModelAudits(filter: { model?: string | null; auditor?: string | null }, fromBlock?: number, toBlock?: number | 'latest'): Promise<ModelAuditedEvent[]>
   queryAuditorRolesSet?(fromBlock?: number, toBlock?: number | 'latest'): Promise<AuditorRolesSetEvent[]>
+  queryAuditorRegistrySet?(fromBlock?: number, toBlock?: number | 'latest'): Promise<AuditorRegistrySetEvent[]>
   firstBlockAtOrAfter(timestamp: number, floor?: number): Promise<number>
   latestBlockNumber(): Promise<number>
   readonly provider: { getBlock(block: number): Promise<{ timestamp: number; hash?: string | null } | null> }
@@ -45,6 +46,7 @@ interface EventCacheFileV2 {
   service: Range<Stored<ReportEvent>> | null
   model: Range<Stored<ModelAuditedEvent>> | null
   roles: Range<Stored<AuditorRolesSetEvent>> | null
+  registrySwaps?: Range<Stored<AuditorRegistrySetEvent>> | null
   firstBlocks: Record<string, number>
 }
 
@@ -80,11 +82,12 @@ export class VerifierEventCache {
   private service: Range<ReportEvent> | null = null
   private model: Range<ModelAuditedEvent> | null = null
   private roles: Range<AuditorRolesSetEvent> | null = null
+  private registrySwaps: Range<AuditorRegistrySetEvent> | null = null
   private firstBlocks: Record<string, number> = {}
   private loaded: Promise<void> | null = null
   private readonly queue = new SerialOperationQueue()
   /** eth_getLogs ranges read, for diagnostics and tests. */
-  readonly stats = { serviceRanges: 0, modelRanges: 0, roleRanges: 0 }
+  readonly stats = { serviceRanges: 0, modelRanges: 0, roleRanges: 0, registrySwapRanges: 0 }
 
   constructor(
     private readonly raw: RawV2EventSource,
@@ -93,17 +96,32 @@ export class VerifierEventCache {
   ) {}
 
   async serviceAudits(fromBlock?: number, toBlock: number | 'latest' = 'latest'): Promise<ReportEvent[]> {
-    const { events, from, to } = await this.queue.run(() => this.ensure('service', fromBlock, toBlock))
-    return (events as ReportEvent[]).filter((event) => event.blockNumber >= from && event.blockNumber <= to)
+    const { events, from, to } = await this.queue.run(() => this.ensure({
+      get: () => this.service,
+      set: (range) => { this.service = range },
+      read: (start, end) => {
+        this.stats.serviceRanges += 1
+        return this.raw.queryServiceAudits(start, end)
+      },
+    }, fromBlock, toBlock))
+    return events.filter((event) => event.blockNumber >= from && event.blockNumber <= to)
   }
 
   async modelAudits(
     filter: { model?: string | null; auditor?: string | null } = {}, fromBlock?: number, toBlock: number | 'latest' = 'latest',
   ): Promise<ModelAuditedEvent[]> {
-    const { events, from, to } = await this.queue.run(() => this.ensure('model', fromBlock, toBlock))
+    const { events, from, to } = await this.queue.run(() => this.ensure({
+      get: () => this.model,
+      set: (range) => { this.model = range },
+      read: async (start, end) => {
+        this.stats.modelRanges += 1
+        const readEvents = await this.raw.queryModelAudits({}, start, end)
+        return [...readEvents].sort((left, right) => left.blockNumber - right.blockNumber || left.logIndex - right.logIndex)
+      },
+    }, fromBlock, toBlock))
     const model = filter.model ? filter.model.toLowerCase() : null
     const auditor = filter.auditor ? getAddress(filter.auditor) : null
-    return (events as ModelAuditedEvent[]).filter((event) => (
+    return events.filter((event) => (
       event.blockNumber >= from && event.blockNumber <= to
       && (model === null || event.modelHash.toLowerCase() === model)
       && (auditor === null || getAddress(event.auditor) === auditor)
@@ -112,8 +130,30 @@ export class VerifierEventCache {
 
   async auditorRolesSet(fromBlock?: number, toBlock: number | 'latest' = 'latest'): Promise<AuditorRolesSetEvent[]> {
     if (!this.raw.queryAuditorRolesSet) return []
-    const { events, from, to } = await this.queue.run(() => this.ensure('roles', fromBlock, toBlock))
-    return (events as AuditorRolesSetEvent[]).filter((event) => event.blockNumber >= from && event.blockNumber <= to)
+    const { events, from, to } = await this.queue.run(() => this.ensure({
+      get: () => this.roles,
+      set: (range) => { this.roles = range },
+      read: async (start, end) => {
+        this.stats.roleRanges += 1
+        const readEvents = await this.raw.queryAuditorRolesSet!(start, end)
+        return [...readEvents].sort((left, right) => left.blockNumber - right.blockNumber || left.logIndex - right.logIndex)
+      },
+    }, fromBlock, toBlock))
+    return events.filter((event) => event.blockNumber >= from && event.blockNumber <= to)
+  }
+
+  async auditorRegistrySet(fromBlock?: number, toBlock: number | 'latest' = 'latest'): Promise<AuditorRegistrySetEvent[]> {
+    if (!this.raw.queryAuditorRegistrySet) return []
+    const { events, from, to } = await this.queue.run(() => this.ensure({
+      get: () => this.registrySwaps,
+      set: (range) => { this.registrySwaps = range },
+      read: async (start, end) => {
+        this.stats.registrySwapRanges += 1
+        const readEvents = await this.raw.queryAuditorRegistrySet!(start, end)
+        return [...readEvents].sort((left, right) => left.blockNumber - right.blockNumber || left.logIndex - right.logIndex)
+      },
+    }, fromBlock, toBlock))
+    return events.filter((event) => event.blockNumber >= from && event.blockNumber <= to)
   }
 
   async firstBlockAtOrAfter(timestamp: number, floor = 0): Promise<number> {
@@ -138,7 +178,7 @@ export class VerifierEventCache {
       const file = await readJsonIfExists<EventCacheFileV2>(this.path).catch(() => null)
       if (!file || file.version !== 2 || file.contract !== getAddress(this.raw.contractAddress)) return
       const expectedReg = this.raw.auditorRegistryAddress ? getAddress(this.raw.auditorRegistryAddress) : undefined
-      if (!await this.sameChain([file.service, file.model, file.roles])) {
+      if (!await this.sameChain([file.service, file.model, file.roles, file.registrySwaps])) {
         this.log(`The chain event cache ${this.path} was read from another chain or an older fork; reading the events again`)
         return
       }
@@ -147,6 +187,7 @@ export class VerifierEventCache {
       this.roles = file.roles && file.auditorRegistry === expectedReg
         ? { ...file.roles, events: file.roles.events.map(reviveRole) }
         : null
+      this.registrySwaps = file.registrySwaps ? { ...file.registrySwaps, events: [...file.registrySwaps.events] } : null
       this.firstBlocks = { ...file.firstBlocks }
     })()
     return this.loaded
@@ -171,28 +212,31 @@ export class VerifierEventCache {
     return (await this.raw.provider.getBlock(block).catch(() => null))?.hash ?? null
   }
 
-  private async ensure(
-    kind: 'service' | 'model' | 'roles', fromBlock: number | undefined, toBlock: number | 'latest',
-  ): Promise<{ events: Array<ReportEvent | ModelAuditedEvent | AuditorRolesSetEvent>; from: number; to: number }> {
+  private async ensure<T extends { blockNumber: number }>(
+    stream: { get: () => Range<T> | null; set: (range: Range<T>) => void; read: (from: number, to: number) => Promise<T[]> },
+    fromBlock: number | undefined,
+    toBlock: number | 'latest',
+  ): Promise<{ events: T[]; from: number; to: number }> {
     await this.load()
     const from = fromBlock ?? this.raw.deploymentBlock
     if (from === undefined) throw new Error('verification contract deployment block is unknown; pass an explicit fromBlock to query events')
     const to = toBlock === 'latest' ? await this.raw.latestBlockNumber() : toBlock
-    let range = (kind === 'service' ? this.service : kind === 'model' ? this.model : this.roles) as Range<ReportEvent | ModelAuditedEvent | AuditorRolesSetEvent> | null
+    const fetchRange = (start: number, end: number): Promise<T[]> => (start > end ? Promise.resolve([]) : stream.read(start, end))
+    let range = stream.get()
     let changed = false
     if (!range || range.through < range.from) {
-      range = { from, through: to, events: await this.read(kind, from, to) }
+      range = { from, through: to, events: await fetchRange(from, to) }
       changed = true
     } else {
       if (from < range.from) {
-        const older = await this.read(kind, from, range.from - 1)
+        const older = await fetchRange(from, range.from - 1)
         range = { from, through: range.through, events: [...older, ...range.events] }
         changed = true
       }
       const latest = toBlock === 'latest'
       if (latest || to > range.through - REORG_BLOCKS) {
         const refetchFrom = Math.max(range.from, Math.min(range.through, to) - REORG_BLOCKS + 1)
-        const newer = await this.read(kind, refetchFrom, to)
+        const newer = await fetchRange(refetchFrom, to)
         const above = latest ? [] : range.events.filter((event) => event.blockNumber > to)
         range = {
           from: range.from,
@@ -203,27 +247,9 @@ export class VerifierEventCache {
       }
     }
     if (changed) range.throughHash = await this.blockHash(range.through)
-    if (kind === 'service') this.service = range as Range<ReportEvent>
-    else if (kind === 'model') this.model = range as Range<ModelAuditedEvent>
-    else this.roles = range as Range<AuditorRolesSetEvent>
+    stream.set(range)
     if (changed) await this.persist()
     return { events: range.events, from, to }
-  }
-
-  private async read(kind: 'service' | 'model' | 'roles', from: number, to: number): Promise<Array<ReportEvent | ModelAuditedEvent | AuditorRolesSetEvent>> {
-    if (from > to) return []
-    if (kind === 'service') {
-      this.stats.serviceRanges += 1
-      return this.raw.queryServiceAudits(from, to)
-    }
-    if (kind === 'model') {
-      this.stats.modelRanges += 1
-      const events = await this.raw.queryModelAudits({}, from, to)
-      return [...events].sort((left, right) => left.blockNumber - right.blockNumber || left.logIndex - right.logIndex)
-    }
-    this.stats.roleRanges += 1
-    const events = await this.raw.queryAuditorRolesSet!(from, to)
-    return [...events].sort((left, right) => left.blockNumber - right.blockNumber || left.logIndex - right.logIndex)
   }
 
   private async persist(): Promise<void> {
@@ -236,6 +262,7 @@ export class VerifierEventCache {
         service: this.service ? { ...this.service, events: this.service.events.map(storeService) } : null,
         model: this.model ? { ...this.model, events: this.model.events.map(storeModel) } : null,
         roles: this.roles ? { ...this.roles, events: this.roles.events.map(storeRole) } : null,
+        registrySwaps: this.registrySwaps ? { ...this.registrySwaps, events: [...this.registrySwaps.events] } : null,
         firstBlocks: this.firstBlocks,
       } satisfies EventCacheFileV2)
     } catch (error) {

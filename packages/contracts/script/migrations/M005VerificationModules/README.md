@@ -154,9 +154,10 @@ change no points. Do them in this order:
 
 On a local Anvil chain, `script/DeployLocalFull.s.sol`'s `wireVerificationV2()` does steps 2 and 3 from
 `EMISSIONS_GATE`, `POINTS_POLICY_REGISTRY`, `VERIFICATION_REGISTRY` and `VERIFICATION_REWARDS`, with `VERIFICATION_POINTS_POLICY`
-(the V1 policy) and `VERIFICATION_V2_MINTER_SHARE` optional. It refuses to move the share while KBF is
-stopped or the rewards would start later than the share does. It also removes any other registered V1 verification
-points policy (one that answers `results()`), and it resumes a cutover that stopped part way.
+(the V1 policy) and `VERIFICATION_V2_MINTER_SHARE` optional. It verifies `POINTS_POLICY_REGISTRY` is the live
+policy attached to `usageAccounting`, refuses to move the share while KBF is stopped or the rewards would start
+later than the share does, removes the explicitly named V1 policy (or when omitted, a registered V1 policy bound
+to the gate's V1 verification controller and usage accounting), and resumes a cutover that stopped part way.
 
 ## Timing
 

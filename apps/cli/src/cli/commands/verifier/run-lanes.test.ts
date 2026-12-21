@@ -148,6 +148,8 @@ interface Scenario {
   /** Whether the auditor registry lets the auditor act now (`canActAt`); counted in `approvalReads`. */
   approved: () => Promise<boolean>
   approvalReads: number
+  /** Number of times `kbf.queryServiceAudits` was called (e.g. for overview disputes). */
+  serviceAuditReads: number
   run(options?: Partial<RunOptions>): Promise<VerifierRoundOutcome>
 }
 
@@ -171,6 +173,7 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
     recordedDiffs: new Map(),
     approved: async () => true,
     approvalReads: 0,
+    serviceAuditReads: 0,
     voided: [],
     reservationLog: [],
     extensionReservations: [],
@@ -218,7 +221,10 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
         requiredReports: async () => 2,
         deploymentBlock: 0,
         reportRound: async () => 0n,
-        queryServiceAudits: async () => [],
+        queryServiceAudits: async () => {
+          scenario.serviceAuditReads += 1
+          return []
+        },
         queryModelAudits: async () => [],
         // VERIFIER_VERDICT: 2 is DIFF, 0 no verdict.
         serviceStatus: async (agentId: bigint) => {
@@ -1750,6 +1756,7 @@ test('manual audits keep running on the on-chain epoch clock after KBF is detach
   scenario.audit = async (model, peerId) => { audited.push(`${model}:${peerId}`) }
   await scenario.run({ all: true })
   assert.ok(audited.length > 0, 'manual --all run audits sellers even when KBF occupies no slot')
+  assert.equal(scenario.serviceAuditReads, 0, 'detached manual overview must not query retired KBF disputes')
 
   // Assigned mode still requires a live KBF slot and rejects a detached module.
   scenario.assigned = true

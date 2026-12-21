@@ -230,6 +230,7 @@ jobs:
         run: |
           (cd packages/contracts && forge test --match-path 'test/verification/**/*.t.sol' && forge test --match-path 'test/migrations/M005VerificationModules.t.sol')
           node scripts/export-verification-abis.mjs --check
+          node --test scripts/deploy-contracts.test.mjs
 
       - name: Test the testbench
         run: pnpm test:testbench

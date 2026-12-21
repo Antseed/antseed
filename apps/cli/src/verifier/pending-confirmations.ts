@@ -74,7 +74,7 @@ export interface VerdictTally {
   required: number
 }
 
-const VERDICT_NAMES: Record<number, VerifierVerdictName> = {
+export const VERDICT_NAMES: Record<number, VerifierVerdictName> = {
   [VERIFIER_VERDICT.SAME]: 'SAME',
   [VERIFIER_VERDICT.DIFF]: 'DIFF',
   [VERIFIER_VERDICT.UNDETERMINED]: 'UNDETERMINED',

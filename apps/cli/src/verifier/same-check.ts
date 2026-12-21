@@ -177,24 +177,51 @@ export function sameCheckFilter(input: {
     }
     const reports = waiting.get(opinionKey(candidate.agentId, candidate.serviceHash, modelHash)) ?? []
     if (reports.length === 0) return null
-    let firsts: FirstFlag[]
+    let round: number
     try {
       // The contract's round now: a revocation moves it on without an event for the service.
-      const round = await input.reader.reportRound(candidate.agentId, candidate.serviceHash)
-      const live = reports.filter((report) => report.round === round)
-      if (live.length === 0) return null
-      firsts = await Promise.all(live.map((report) => readFirst(report, candidate.agentId, candidate.serviceHash)))
-      // The publication says which agent its evidence is about, and its signatures are bound to the seller address it
-      // names. Which address is the agent's is not the publication's to say: it is the one this auditor's own buyer
-      // bound to the agent on-chain and audited. Evidence about any other address is not evidence about this seller.
-      const own = candidate.peerId === undefined ? null : peerAddress(candidate.peerId)
-      if (own === null || firsts.some((first) => peerAddress(first.peerId) !== own)) {
-        throw new Error(`its evidence for agent ${candidate.agentId} is about another seller address than the one this auditor audited as that agent`)
-      }
+      round = await input.reader.reportRound(candidate.agentId, candidate.serviceHash)
     } catch (error) {
       return { kind: 'hold', reason: holdReason(error) }
     }
-    return decide(candidate, firsts, CONFIRMATION_ONLY_FINDINGS, input.timing)
+    const live = reports.filter((report) => report.round === round)
+    if (live.length === 0) return null
+    const own = candidate.peerId === undefined ? null : peerAddress(candidate.peerId)
+    const settled = await Promise.allSettled(live.map(async (report) => {
+      const first = await readFirst(report, candidate.agentId, candidate.serviceHash)
+      // The publication says which agent its evidence is about, and its signatures are bound to the seller address it
+      // names. Which address is the agent's is not the publication's to say: it is the one this auditor's own buyer
+      // bound to the agent on-chain and audited. Evidence about any other address is not evidence about this seller.
+      if (own === null || peerAddress(first.peerId) !== own) {
+        throw new Error(`its evidence for agent ${candidate.agentId} is about another seller address than the one this auditor audited as that agent`)
+      }
+      return { report, first }
+    }))
+    const readable: FirstFlag[] = []
+    const failed: Array<{ report: ReportEvent; error: unknown }> = []
+    settled.forEach((outcome, index) => {
+      if (outcome.status === 'fulfilled') readable.push(outcome.value.first)
+      else failed.push({ report: live[index]!, error: outcome.reason })
+    })
+    if (failed.length === 0) {
+      return decide(candidate, readable, CONFIRMATION_ONLY_FINDINGS, input.timing)
+    }
+    // Unreadable evidence for one pending DIFF check must not block confirming a separate check whose
+    // evidence is valid: the contract counts each check bit independently, so a DIFF naming only
+    // disjoint check bits adds no support to any unreadable report.
+    if (candidate.verdict === VERIFIER_VERDICT.DIFF && readable.length > 0) {
+      const candidateMask = candidate.flaggedBy.reduce((mask, check) => mask | modelCheckFlag(check), 0)
+      const disjointFromFailures = candidateMask !== 0
+        && failed.every(({ report }) => {
+          const flags = report.checkFlags ?? 0
+          return flags !== 0 && (flags & candidateMask) === 0
+        })
+      if (disjointFromFailures) {
+        const decision = decide(candidate, readable, CONFIRMATION_ONLY_FINDINGS, input.timing)
+        if (decision.kind === 'send') return decision
+      }
+    }
+    return { kind: 'hold', reason: holdReason(failed[0]!.error) }
   }))
 }
 
@@ -228,12 +255,16 @@ export function decide(
   const answeringBetween = answering(candidate.betweenBy ?? [])
   const clearing = [...answeringPassed, ...answeringBetween]
   // A confirmation answers the report it was made for: the tests it repeats and the report's time are the live ones,
-  // as the run read them (every first flag's tests, the latest report's time). Material made for another report is
-  // never credited to this one.
+  // as the run read them (every first flag's tests, the latest report's time). For a DIFF confirming one check, an
+  // unrelated report naming only disjoint checks (e.g. a too-recent or unreadable other check) does not invalidate it.
   if (candidate.confirming && firsts.length > 0) {
+    const overlapping = candidate.verdict === VERIFIER_VERDICT.DIFF
+      ? firsts.filter((first) => first.checks.some((check) => candidate.confirming!.checks.includes(check)))
+      : firsts
+    const livePool = overlapping.length > 0 ? overlapping : firsts
     const live = {
-      checks: AUDIT_CHECK_IDS.filter((check) => firsts.some((first) => first.checks.includes(check))),
-      reportedAt: Math.max(...firsts.map((first) => first.reportedAt)),
+      checks: AUDIT_CHECK_IDS.filter((check) => livePool.some((first) => first.checks.includes(check))),
+      reportedAt: Math.max(...livePool.map((first) => first.reportedAt)),
     }
     if (!sameConfirmation(candidate.confirming, live)) {
       return { kind: 'exclude', code: 'confirms-another-report', reason: 'this audit confirms another report than the DIFF waiting now; it is not sent, and the seller is audited again' }
@@ -322,9 +353,15 @@ export function decide(
         + 'it is not sent, and a confirmation of it answers the report',
     }
   })
-  const unrelated = (decision: SameCheckDecision) => decision.kind === 'exclude' && decision.code === 'other-test-only'
+  const unrelated = (decision: SameCheckDecision, index: number) => (
+    decision.kind === 'exclude'
+    && (
+      decision.code === 'other-test-only'
+      || (decision.code === 'confirmation-not-fresh' && !firsts[index]!.checks.some((check) => answeringOwn.includes(check)))
+    )
+  )
   const confirmed = candidate.verdict === VERIFIER_VERDICT.DIFF ? decisions.find((decision) => decision.kind === 'send') : undefined
-  const blocking = decisions.find((decision) => decision.kind !== 'send' && !(confirmed && unrelated(decision)))
+  const blocking = decisions.find((decision, index) => decision.kind !== 'send' && !(confirmed && unrelated(decision, index)))
   return blocking ?? confirmed ?? decisions[0]!
 }
 
@@ -467,18 +504,32 @@ export async function attachFirstFlags(
         const round = await input.reader.reportRound(target.agentId, service)
         const reports = (waiting.get(opinionKey(target.agentId, service, modelHash(model))) ?? []).filter((report) => report.round === round)
         if (reports.length === 0) throw new Error('no waiting DIFF was found for it')
-        const firsts = await Promise.all(reports.map((report) => readFirst(report, target.agentId, service)))
-        target.firstChecks = AUDIT_CHECK_IDS.filter((check) => firsts.some((first) => first.checks.includes(check)))
-        target.firstReportedAt = Math.max(...firsts.map((first) => first.reportedAt))
+        const settled = await Promise.allSettled(reports.map((report) => readFirst(report, target.agentId, service)))
+        const firsts: FirstFlag[] = []
+        const errors: unknown[] = []
+        for (const outcome of settled) {
+          if (outcome.status === 'fulfilled') firsts.push(outcome.value)
+          else errors.push(outcome.reason)
+        }
+        if (firsts.length === 0) throw errors[0] ?? new Error('no waiting DIFF was found for it')
+        for (const error of errors) {
+          input.log(`  ${model}: agent ${target.agentId}: skipping one unreadable waiting DIFF `
+            + `(${sanitizeOutcomeSummary(error instanceof Error ? error.message : String(error)).slice(0, 200)}); confirming readable check(s)`)
+        }
+        const delay = input.timing?.confirmationMinDelaySeconds ?? CONFIRMATION_MIN_DELAY_SECONDS
+        const freshFirsts = firsts.filter((first) => input.now >= first.reportedAt + delay)
+        if (freshFirsts.length === 0) {
+          agents.delete(key)
+          input.log(`  ${model}: agent ${target.agentId} is confirmed from an hour after the first report, on fresh material; a later run audits it`)
+          continue
+        }
+        target.firstChecks = AUDIT_CHECK_IDS.filter((check) => freshFirsts.some((first) => first.checks.includes(check)))
+        target.firstReportedAt = Math.max(...freshFirsts.map((first) => first.reportedAt))
       } catch (error) {
         agents.delete(key)
         input.log(`  ${model}: agent ${target.agentId} is not audited now: which check flagged its waiting DIFF could not be read `
           + `(${sanitizeOutcomeSummary(error instanceof Error ? error.message : String(error)).slice(0, 200)}); the next run tries again`)
         continue
-      }
-      if (input.now < target.firstReportedAt + (input.timing?.confirmationMinDelaySeconds ?? CONFIRMATION_MIN_DELAY_SECONDS)) {
-        agents.delete(key)
-        input.log(`  ${model}: agent ${target.agentId} is confirmed from an hour after the first report, on fresh material; a later run audits it`)
       }
     }
   }

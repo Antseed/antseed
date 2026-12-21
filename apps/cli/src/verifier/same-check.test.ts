@@ -853,3 +853,100 @@ test('firstFlagReader holds a multi-check DIFF when its published evidence suppo
     await rm(directory, { recursive: true, force: true })
   }
 })
+
+test('unreadable evidence for one waiting DIFF check does not block confirming a separate check with valid evidence', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-same-check-independent-'))
+  try {
+    const third = randomWallet()
+    const refA = referenceFixture(MODEL, 20)
+    // Auditor `first` published valid evidence proving `kbf` (bit 0) on agent 2.
+    const validBatch = await prepare(directory, first, 'valid-kbf', [{ ...fixture('2', 'DIFF'), reference: refA }])
+    const validAudit = validBatch.prepared.audits[0]!
+    currentModelHash = validAudit.modelHash
+    const validFiles = await publish(validBatch.evidenceDir, validAudit)
+    const validCid = 'bafyvalidkbfcheck'
+    const brokenTx = `0x${'bb'.repeat(32)}`
+
+    const mixedReader: PublishedFlagReader = {
+      modelAudits: async (filter) => {
+        if (filter.auditor.toLowerCase() === first.address.toLowerCase()) {
+          return [{
+            modelHash: currentModelHash, auditor: first.address, epoch: 7n,
+            evidenceHash: validAudit.evidenceHash, evidenceUri: `ipfs://${validCid}`,
+            resultCount: 1, blockNumber: 10, logIndex: 2, transactionHash: TX,
+          }]
+        }
+        return [{
+          modelHash: currentModelHash, auditor: second.address, epoch: 7n,
+          evidenceHash: `0x${'cc'.repeat(32)}`, evidenceUri: 'ipfs://bafymissingrandomness',
+          resultCount: 1, blockNumber: 11, logIndex: 2, transactionHash: brokenTx,
+        }]
+      },
+      fetchText: async (cidPath) => {
+        const [cid, ...rest] = cidPath.split('/')
+        const path = rest.map(decodeURIComponent).join('/')
+        if (cid !== validCid) throw new Error('IPFS gateway 504')
+        const text = validFiles.get(path)
+        if (text === undefined) throw new Error(`not found: ${cidPath}`)
+        return text
+      },
+      reportRound: async () => 0,
+      blockTimestamp: async () => REPORTED_AT,
+    }
+
+    const CHECK_QUESTIONS = 1 << 0
+    const CHECK_RANDOMNESS = 1 << 1
+    // Two independent waiting DIFFs on agent 2: `first` flagged QUESTIONS (readable), `second` flagged RANDOMNESS (unreadable).
+    const events = [
+      report(2n, VERIFIER_VERDICT.DIFF, { auditor: first.address, reporter: first.address, checkFlags: CHECK_QUESTIONS, logIndex: 1, transactionHash: TX }),
+      report(2n, VERIFIER_VERDICT.DIFF, { auditor: second.address, reporter: second.address, checkFlags: CHECK_RANDOMNESS, blockNumber: 11, logIndex: 1, transactionHash: brokenTx }),
+    ]
+
+    // 1. attachFirstFlags keeps the target for the readable QUESTIONS check while logging the unreadable RANDOMNESS report.
+    const target: { agentId: bigint; service: string; waiting: Array<{ verdict: 'DIFF'; reports: number; required: number }>; ownReportedAt: null; firstChecks?: AuditCheckId[]; firstReportedAt?: number } = {
+      agentId: 2n, service: MODEL, waiting: [{ verdict: 'DIFF' as const, reports: 1, required: 2 }], ownReportedAt: null,
+    }
+    const targets = new Map([[MODEL, new Map([['2', target]])]])
+    const logs: string[] = []
+    await attachFirstFlags(targets, { events, auditor: third.address, reader: mixedReader, now: REPORTED_AT + 2 * 3_600, log: (line) => logs.push(line) })
+    assert.deepEqual(targets.get(MODEL)!.get('2')?.firstChecks, ['kbf'])
+    assert.ok(logs.some((line) => line.includes('skipping one unreadable waiting DIFF')))
+
+    // 2. sameCheckFilter lets third's DIFF on QUESTIONS send (disjoint from the unreadable RANDOMNESS report).
+    const filter = sameCheckFilter({ events, auditor: third.address, reader: mixedReader })
+    const [kbfDiff] = await filter(currentModelHash, [candidate(2n, VERIFIER_VERDICT.DIFF, ['kbf'])])
+    assert.equal(kbfDiff?.kind, 'send')
+    assert.equal(kbfDiff?.kind === 'send' && kbfDiff.confirmation.sameCheck, 'kbf')
+
+    // 3. A DIFF overlapping the unreadable RANDOMNESS check MUST still hold.
+    const [overlapDiff] = await filter(currentModelHash, [candidate(2n, VERIFIER_VERDICT.DIFF, ['kbf', 'flips'])])
+    assert.equal(overlapDiff?.kind, 'hold')
+
+    // 4. A SAME (which would clear all checks) MUST still hold while any waiting report is unreadable.
+    const [sameDecision] = await filter(currentModelHash, [candidate(2n, VERIFIER_VERDICT.SAME, [], ['kbf'])])
+    assert.equal(sameDecision?.kind, 'hold')
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('a too-recent waiting DIFF on one check does not block confirming an already-fresh waiting DIFF on another check', () => {
+  const peer = peerIdOf(sellers[1]!)
+  const freshKbf: FirstFlag = { auditor: first.address, peerId: peer, evidenceUri: `ipfs://${CID}`, evidenceHash: '0x1', reportedAt: REPORTED_AT, checks: ['kbf'] }
+  const tooRecentFlips: FirstFlag = { auditor: second.address, peerId: peer, evidenceUri: `ipfs://${CID}`, evidenceHash: '0x2', reportedAt: REPORTED_AT + 7_000, checks: ['flips'] }
+  // Audited at REPORTED_AT + 7_200: >= 1 hour after freshKbf, but only 200s after tooRecentFlips.
+  const kbfConfirm = decide(
+    { ...candidate(2n, VERIFIER_VERDICT.DIFF, ['kbf'], [], REPORTED_AT + 7_200), confirming: { checks: ['kbf'], reportedAt: REPORTED_AT } },
+    [freshKbf, tooRecentFlips],
+  )
+  assert.equal(kbfConfirm.kind, 'send')
+  assert.equal(kbfConfirm.kind === 'send' && kbfConfirm.confirmation.sameCheck, 'kbf')
+
+  // A SAME would clear both checks, so the too-recent flips report MUST still block it.
+  const sameBlocked = decide(
+    candidate(2n, VERIFIER_VERDICT.SAME, [], ['kbf', 'flips'], REPORTED_AT + 7_200),
+    [freshKbf, tooRecentFlips],
+  )
+  assert.equal(sameBlocked.kind, 'exclude')
+  assert.equal(sameBlocked.kind === 'exclude' && sameBlocked.code, 'confirmation-not-fresh')
+})

@@ -207,6 +207,7 @@ describe('pool loading', () => {
 
 describe('pool verification', () => {
   const REGISTRY = '0x00000000000000000000000000000000000000d5';
+  const POLICY_REGISTRY = '0x00000000000000000000000000000000000000d6';
   const HASH = `0x${'ab'.repeat(32)}`;
   const verifications = {
     baseUrl: 'https://scan',
@@ -220,16 +221,17 @@ describe('pool verification', () => {
   function withRegistry(multipliers: unknown[] | null = [10_800n, 10_800n, false], active = true) {
     const setupResult = setup();
     const { ctx, indexer } = setupResult;
-    Object.assign(ctx.chain, { verificationRegistryAddress: REGISTRY });
+    Object.assign(ctx.chain, { verificationRegistryAddress: REGISTRY, pointsPolicyRegistryAddress: POLICY_REGISTRY });
     Object.assign(indexer, { verifications: vi.fn(async () => verifications) });
     const base = vi.mocked(multicallRead).getMockImplementation()!;
     vi.mocked(multicallRead).mockImplementation(async (provider, requests) => {
       const results = await base(provider, requests);
       return requests.map((r, i) => (
         r.method === 'policyActive' ? [active]
-          : r.method === 'pointsPolicy' ? [REGISTRY]
-            : r.method === 'agentMultipliers' ? multipliers
-              : results[i]!
+          : r.method === 'pointsPolicy' ? [POLICY_REGISTRY]
+            : r.method === 'isPolicyRegistered' ? [true]
+              : r.method === 'agentMultipliers' ? multipliers
+                : results[i]!
       ));
     });
     return setupResult;

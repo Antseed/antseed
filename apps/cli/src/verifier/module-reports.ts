@@ -27,17 +27,19 @@ export interface ModuleReports {
 
 /**
  * Extracts log positions where `AuditorRolesSet` increased `revocationNonce` (a role removal).
- * When `fromDeployment` is true, events begin at nonce `0n` so every bump is exact; otherwise the
- * first event of a partial window is treated as a revocation if its `roleMask === 0`, and every
- * subsequent increase `event.revocationNonce > prevNonce` is exact.
+ * When `fromDeployment` is true, events begin at nonce `0n` so every bump is exact; for a partial
+ * window, callers pass the prior block's `revocationNonce` in `initialNonce` so even a partial role
+ * removal (`roleMask !== 0`) on the first scanned log is detected. Without `initialNonce`, the first
+ * log falls back to `roleMask === 0 && revocationNonce > 0n` and every subsequent bump is exact.
  */
 export function extractRevocationPoints(
   events: readonly AuditorRolesSetEvent[],
   fromDeployment: boolean,
+  initialNonce?: bigint | null,
 ): RevocationPoint[] {
   const ordered = [...events].sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex)
   const points: RevocationPoint[] = []
-  let prevNonce: bigint | null = fromDeployment ? 0n : null
+  let prevNonce: bigint | null = fromDeployment ? 0n : (initialNonce ?? null)
   for (const event of ordered) {
     const bumped = prevNonce !== null
       ? event.revocationNonce > prevNonce
@@ -61,13 +63,25 @@ export async function readModuleReports(source: V2ReportSource, input: {
   timing?: TestTimingConfig | null
 }): Promise<ModuleReports> {
   const loadRevocations = async (): Promise<RevocationPoint[]> => {
-    if (!source.queryAuditorRolesSet) return []
+    if (!source.queryAuditorRolesSet && !source.queryAuditorRegistrySet) return []
     const fromDeployment = source.deploymentBlock !== undefined
     const fromBlock = fromDeployment
       ? source.deploymentBlock!
       : await source.firstBlockAtOrAfter(input.epochStartedAt, 0)
-    const roleEvents = await source.queryAuditorRolesSet(fromBlock, 'latest')
-    return extractRevocationPoints(roleEvents, fromDeployment)
+    const [initialNonce, roleEvents, registrySwaps] = await Promise.all([
+      !fromDeployment && source.queryAuditorRolesSet
+        ? (fromBlock <= 0
+          ? Promise.resolve(0n)
+          : source.revocationNonceAtBlock?.(fromBlock - 1).catch(() => null) ?? Promise.resolve(null))
+        : Promise.resolve(null),
+      source.queryAuditorRolesSet ? source.queryAuditorRolesSet(fromBlock, 'latest') : Promise.resolve([]),
+      source.queryAuditorRegistrySet ? source.queryAuditorRegistrySet(fromBlock, 'latest') : Promise.resolve([]),
+    ])
+    const points = [
+      ...extractRevocationPoints(roleEvents, fromDeployment, initialNonce),
+      ...registrySwaps.map((event): RevocationPoint => ({ blockNumber: event.blockNumber, logIndex: event.logIndex })),
+    ]
+    return points.sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex)
   }
   const [{ auditors, payoutByAuditor }, events, required, revocations] = await Promise.all([
     source.confirmationRoster(),

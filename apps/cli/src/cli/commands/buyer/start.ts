@@ -9,10 +9,10 @@ import { getGlobalOptions } from '../types.js'
 import pkg from '../../../../package.json' with { type: 'json' }
 import { watchForUpdates } from '../../../update/watch.js'
 import { loadConfig } from '../../../config/loader.js'
-import { usableVerificationV2, verificationV2Overrides } from '../network/chain-config-helper.js'
+import { resolveBuyerChainConfig, usableVerificationV2 } from '../network/chain-config-helper.js'
 import { networkNodeOptions } from '../../../config/network.js'
 import { DEFAULT_BUYER_MAX_VIDEO_DOWNLOAD_BYTES, DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS } from '../../../config/defaults.js'
-import { AntseedNode, DepositRelayClient, DepositsClient, getInstance, peerRelaysSweeps, resolveChainConfig } from '@antseed/node'
+import { AntseedNode, DepositRelayClient, DepositsClient, getInstance, peerRelaysSweeps } from '@antseed/node'
 import type { Identity, NodePaymentsConfig } from '@antseed/node'
 import { OFFICIAL_BOOTSTRAP_NODES, parseBootstrapList, toBootstrapConfig } from '@antseed/node/discovery'
 import { setupShutdownHandler } from '../../shutdown.js'
@@ -342,16 +342,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
       let paymentsConfig: NodePaymentsConfig | undefined
       const settlementEnv = parseOptionalBoolEnv(process.env['ANTSEED_ENABLE_SETTLEMENT'])
       const cryptoOverrides = config.payments?.crypto
-      const chainConfig = resolveChainConfig({
-        chainId: cryptoOverrides?.chainId,
-        rpcUrl: resolveBaseRpcUrlOverride() ?? cryptoOverrides?.rpcUrl,
-        depositsContractAddress: cryptoOverrides?.depositsContractAddress,
-        channelsContractAddress: cryptoOverrides?.channelsContractAddress,
-        freeUsageContractAddress: cryptoOverrides?.freeUsageContractAddress,
-        usdcContractAddress: cryptoOverrides?.usdcContractAddress,
-        ...(cryptoOverrides?.pointsPolicyRegistryAddress ? { pointsPolicyRegistryAddress: cryptoOverrides.pointsPolicyRegistryAddress } : {}),
-        ...verificationV2Overrides(cryptoOverrides),
-      })
+      const chainConfig = resolveBuyerChainConfig(cryptoOverrides, resolveBaseRpcUrlOverride())
       // Live verdicts and multipliers from the V2 verification contracts, when this chain has them.
       const verificationV2 = usableVerificationV2(chainConfig, (message) => console.warn(chalk.yellow(message)))
       const settlementEnabled = settlementEnv ?? true

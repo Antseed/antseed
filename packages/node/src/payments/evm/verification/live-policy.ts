@@ -133,10 +133,12 @@ export async function resolveLivePolicyState(
 
   let policyRegistered: boolean | null = null;
   if (livePolicy !== null) {
-    if (livePolicy === ZeroAddress) {
+    if (livePolicy === ZeroAddress || livePolicy === plan.verificationRegistry) {
+      // ZeroAddress disables points policies; pointing UsageAccounting directly at
+      // AntseedVerificationRegistry is also incompatible because the registry implements
+      // 5-arg IAntseedPointsModifier.points(...) rather than 4-arg IAntseedPointsPolicy.points(...),
+      // causing UsageAccounting to catch the revert and record zero points.
       policyRegistered = false;
-    } else if (livePolicy === plan.verificationRegistry) {
-      policyRegistered = true;
     } else if (plan.pointsPolicyRegistry && livePolicy === plan.pointsPolicyRegistry && plan.configuredRegisteredIndex !== null) {
       const rawRegistered = results[offset + plan.configuredRegisteredIndex]?.[0];
       policyRegistered = typeof rawRegistered === 'boolean' ? rawRegistered : null;
@@ -144,16 +146,14 @@ export async function resolveLivePolicyState(
       try {
         const follow = await readFollowUp([
           { target: livePolicy, iface: POINTS_POLICY_REGISTRY_IFACE, method: 'isPolicyRegistered', args: [plan.verificationRegistry] },
-          { target: livePolicy, iface: POINTS_POLICY_REGISTRY_IFACE, method: 'policyCount', args: [] },
         ]);
         const rawRegistered = follow[0]?.[0];
         if (typeof rawRegistered === 'boolean') {
           policyRegistered = rawRegistered;
-        } else if (follow[0] === null && follow[1] === null) {
-          // A successful multicall where both PointsPolicyRegistry views reverted means usageAccounting's
-          // live policy is a standalone non-registry contract other than verificationRegistry.
-          policyRegistered = false;
         }
+        // Leave policyRegistered null (`unknown`) when the follow-up returns null: callers backed
+        // by createCachedMulticallReader turn both reverts and transient RPC errors into null, so
+        // an ambiguous follow-up failure must never be treated as confirmed deactivation.
       } catch {
         policyRegistered = null;
       }

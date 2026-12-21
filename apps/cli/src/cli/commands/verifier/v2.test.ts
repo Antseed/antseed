@@ -130,10 +130,22 @@ test('verificationStatus reports active, inactive, detached, replaced, and unkno
   }), AUDITOR, opts)
   assert.ok(replaced.some((line) => line.includes('multipliers not applied (detached from settlement points policy)')))
 
-  // When policyActive is true but settlement registration cannot be read, report unknown rather than active.
+  // Direct V2 wiring on usageAccounting.pointsPolicy() is incompatible and treated as detached.
+  const direct = await verificationStatus(makeSuite({
+    policyActive: true, livePolicy: VERIFICATION_REGISTRY, registeredOn: new Set([POLICY_REGISTRY]),
+  }), AUDITOR, opts)
+  assert.ok(direct.some((line) => line.includes('multipliers not applied (detached from settlement points policy)')))
+
+  // When policyActive is true but settlement registration cannot be read (or follow-up fails), report unknown rather than active.
   const unknown = await verificationStatus(makeSuite({
     policyActive: true, failMulticall: true,
   }), AUDITOR, opts)
   assert.ok(unknown.some((line) => line.includes('multipliers registration unknown')))
   assert.ok(!unknown.some((line) => line.includes('multipliers active')))
+
+  const followUpUnknown = await verificationStatus(makeSuite({
+    policyActive: true, livePolicy: addr('99'), registeredOn: new Set([POLICY_REGISTRY]),
+  }), AUDITOR, opts)
+  assert.ok(followUpUnknown.some((line) => line.includes('multipliers registration unknown')))
+  assert.ok(!followUpUnknown.some((line) => line.includes('multipliers active')))
 })

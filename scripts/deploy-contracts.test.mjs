@@ -3209,3 +3209,56 @@ test('M005 never redoes its wiring once recorded: rewards turned off stay as the
   await writeJsonAtomic(historyPath, m005ActivationRecords(context, other).record);
   await assert.rejects(m005.observe(context), /M005 history address mismatch/);
 });
+
+test('M005 repairs missing current.json from recorded history even after ownership transfer with old receipts on disk', async (t) => {
+  const { directory, makeContext, state } = await m005ObserveFixture(t);
+  const checkpoint = m005Checkpoint({ rewardsStartEpoch: 5 });
+  const context = makeContext(8453, 'history-repair');
+  const { record } = m005ActivationRecords(context, checkpoint);
+  const historyPath = path.join(directory, 'base-mainnet', 'history', `${M005_RELEASE}.json`);
+  const currentPath = path.join(directory, 'base-mainnet', 'current.json');
+  await writeJsonAtomic(historyPath, record);
+  // Leave current.json at the pre-M005 baseline (simulating a crash right after writing history).
+  await writeJsonAtomic(currentPath, context.canonical);
+
+  // Place a stale broadcast receipt file on disk alongside a post-deployment ownership transfer.
+  const broadcastFile = path.join(context.receiptDirectory, 'broadcast', 'Deploy.s.sol', '8453', 'run-latest.json');
+  const broadcastEntries = [
+    ['AntseedAuditorRegistry', 'auditorRegistry', M005_ADDRESSES.auditorRegistryAddress],
+    ['AntseedVerificationRegistry', 'verificationRegistry', M005_ADDRESSES.verificationRegistryAddress],
+    ['AntseedVerificationRewards', 'verificationRewards', M005_ADDRESSES.verificationRewardsAddress],
+    ['AntseedKbfAuditsV2', 'kbfAuditsV2', M005_ADDRESSES.kbfAuditsV2Address],
+  ];
+  await writeJsonAtomic(broadcastFile, {
+    transactions: broadcastEntries.map(([contractName, key, contractAddress]) => ({
+      hash: checkpoint.contracts[key].transactionHash,
+      transactionType: 'CREATE',
+      contractName,
+      contractAddress,
+      arguments: checkpoint.contracts[key].constructorArguments,
+    })),
+    receipts: broadcastEntries.map(([, key, contractAddress]) => ({
+      transactionHash: checkpoint.contracts[key].transactionHash,
+      status: '0x1',
+      blockNumber: '0x1',
+      from: ADDRESS.ants,
+      to: null,
+      contractAddress,
+    })),
+  });
+
+  state.deployed = true;
+  state.kbfStart = '5';
+  // Live on-chain owners have already been transferred away from the original deployer.
+  state.replies = Object.fromEntries(
+    Object.values(M005_ADDRESSES).map((address) => [`${address} owner()(address)`, ADDRESS.registry]),
+  );
+
+  const observation = await m005.observe(context);
+  assert.equal(observation.state, 'active');
+  assert.equal(await m005.finalize(context, observation, 'broadcast'), true);
+  const repaired = JSON.parse(await readFile(currentPath, 'utf8'));
+  assert.equal(repaired.release, M005_RELEASE);
+  assert.equal(repaired.contracts.auditorRegistry.address, M005_ADDRESSES.auditorRegistryAddress);
+  assert.equal(repaired.contracts.auditorRegistry.owner, ADDRESS.ants, 'recovered owner comes from immutable history, not refreshed receipts');
+});

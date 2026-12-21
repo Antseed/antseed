@@ -369,9 +369,8 @@ test('with projectCandidate a row is judged by its projected verdict, and only c
   })
   await withRun(rows, async ({ prepared }) => {
     assert.deepEqual(seen, [[1n, VERIFIER_VERDICT.SAME, [], ['kbf']], [1n, VERIFIER_VERDICT.SAME, [], ['kbf']], [2n, VERIFIER_VERDICT.DIFF, ['kbf'], []]])
-    // One SAME per seller by the projection; seller 2 is still there for the publisher's own same-check.
-    assert.deepEqual(prepared.audits[0]!.evidence.results.map((row) => row.agentId), ['1', '2'])
-    assert.ok(prepared.excluded.some((entry) => entry.agentId === '1' && /already verified for this model/.test(entry.reason)))
+    // Projected SAME rows stay intact for the publisher to pick the single winner AFTER its eligibility guards run.
+    assert.deepEqual(prepared.audits[0]!.evidence.results.map((row) => row.agentId), ['1', '1', '2'])
   }, { sameCheck, projectCandidate })
   // Without it, every test's verdict decides, and the decisions are applied here.
   seen.length = 0
@@ -379,6 +378,14 @@ test('with projectCandidate a row is judged by its projected verdict, and only c
     assert.deepEqual(seen.map(([agentId, verdict]) => [agentId, verdict]), [[1n, VERIFIER_VERDICT.DIFF], [1n, VERIFIER_VERDICT.SAME], [2n, VERIFIER_VERDICT.DIFF]])
     assert.deepEqual(prepared.audits, [])
   }, { sameCheck })
+  // Without projectCandidate, an ineligible lower-hash SAME (blocked by diffHold) does not eliminate a publishable sibling SAME.
+  const [lowService, highService] = ['model-a', 'model-a-alias'].sort((a, b) => (serviceHash(a) < serviceHash(b) ? -1 : 1)) as [string, string]
+  await withRun([
+    { ...audit('1', sellers[0]!, 'model-a', 'SAME'), service: lowService },
+    { ...audit('1', sellers[2]!, 'model-a', 'SAME'), service: highService },
+  ], async ({ prepared }) => {
+    assert.deepEqual(prepared.audits[0]!.results.map((r) => [r.agentId, r.serviceHash]), [[1n, serviceHash(highService)]])
+  }, { diffHold: async (_model, candidates) => candidates.map((c) => (c.serviceHash === serviceHash(lowService) ? 'DIFF holds' : null)) })
 })
 
 test('submit recomputes each first look from its stored answers: a relabelled look and a DIFF with nothing scored are refused', async () => {

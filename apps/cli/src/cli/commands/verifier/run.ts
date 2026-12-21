@@ -2473,7 +2473,10 @@ export async function runVerifierRound(
 
         const { completedAt, epochSummary, epochSummaryPath, manifestPath } = await recordRun(true)
         const reportPaths = await writeModelAuditReports(evidenceDir, epoch, epochSummary)
-        const overviewPath = await writeEpochOverview(evidenceDir, epoch, undefined, await epochDisputes(config, epochWindow, globalOptions.dataDir))
+        const overviewPath = await writeEpochOverview(
+          evidenceDir, epoch, undefined,
+          kbfModuleAttached ? await epochDisputes(config, epochWindow, globalOptions.dataDir) : new Set(),
+        )
         status.state = status.failures > 0 ? 'failed' : 'completed'
         status.completedAt = completedAt
         status.currentModel = null

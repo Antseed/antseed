@@ -68,6 +68,8 @@ export interface ModelAuditSellerResultV1 {
   service: string
   serviceHash: string
   verdict: ModelAuditVerdict
+  /** Original all-tests local verdict when the on-chain V2 module projected `verdict` to another value. */
+  localVerdict?: ModelAuditVerdict
   verdictReason: string | null
   outcomeReason: VerificationOutcomeReasonV1 | null
   referenceId: string
@@ -405,8 +407,8 @@ export async function prepareModelAudits(input: {
   sameCheck?: (modelHash: string, candidates: readonly SameCheckCandidate[]) => Promise<Array<SameCheckDecision | null>>
   /**
    * The verdict the contract this is prepared for takes from a result's tests, when it takes only some of them
-   * (`projectModel`). `sameCheck` and the one SAME per seller then go by it, and the decisions only choose each seller's
-   * row: the publisher runs its guards, the same-check among them, on the rows chosen and says what it leaves out.
+   * (`projectModel`). `sameCheck` goes by it so each seller/service keeps its best row, while the publisher runs
+   * its on-chain guards and chooses the single winning SAME per seller only after eligibility is checked.
    */
   projectCandidate?: (input: ResultReadings) => { verdict: VerifierVerdict; flaggedBy: AuditCheckId[]; passedBy: AuditCheckId[] }
   /** Set when the evidence is not published: every DIFF is left out with this reason, since no confirmer could read it. */
@@ -741,24 +743,7 @@ export async function prepareModelAudits(input: {
         entry.alternate ? 'other-report-row' : winner && sends(winner) ? 'report-row-sent-instead' : 'duplicate-service')
       }
     }
-    // After the choice, so the SAME kept per seller is the same one whether or not it is already on-chain (another of
-    // its services is never sent in its place).
-    {
-      const before = accepted.length
-      const sameExcluded: typeof excluded = []
-      const keptRows = new Map(accepted.map((entry) => [entry.result.auditId, entry.result]))
-      keepOneSamePerSeller(
-        accepted,
-        sameExcluded,
-        (entry) => (projections.get(entry)?.verdict ?? verifierVerdict(entry.result.status)) === verifierVerdict('SAME'),
-        (entry) => entry.decision?.kind === 'send' && Boolean(entry.decision.confirmation),
-      )
-      for (const entry of sameExcluded) decide(model, keptRows.get(entry.auditId ?? '') ?? entry, 'excluded', 'one-same-per-seller')
-      // As before: these are listed in the published evidence too.
-      excluded.push(...sameExcluded)
-      allExcluded.push(...sameExcluded.map((entry) => ({ ...entry, model })))
-      if (accepted.length !== before && accepted.length === 0) continue
-    }
+    const onChainSameAnchors: Array<{ agentId: bigint; serviceHash: string; service: string; preferred: false }> = []
     if (accepted.length === 0) continue
     if (input.alreadyOnChain) {
       const onChain = await input.alreadyOnChain(modelHash(referenceModel), candidatesOf())
@@ -766,7 +751,16 @@ export async function prepareModelAudits(input: {
       if (count > 0) alreadyOnChain.push({ model, count })
       for (let index = accepted.length - 1; index >= 0; index -= 1) {
         if (onChain[index] === true) {
-          decide(model, accepted[index]!.result, 'already-on-chain', 'already-on-chain')
+          const entry = accepted[index]!
+          if ((projections.get(entry)?.verdict ?? verifierVerdict(entry.result.status)) === verifierVerdict('SAME')) {
+            onChainSameAnchors.push({
+              agentId: entry.agentId,
+              serviceHash: serviceHash(entry.result.service),
+              service: entry.result.service,
+              preferred: false,
+            })
+          }
+          decide(model, entry.result, 'already-on-chain', 'already-on-chain')
           accepted.splice(index, 1)
         }
         // Not on chain, and not sent: this auditor's own newer report with another verdict stands.
@@ -808,6 +802,24 @@ export async function prepareModelAudits(input: {
       if (input.projectCandidate) continue
       if (decision.kind === 'hold') heldBack.push(`${model} ${entry.result.agentId ?? entry.result.peerId}: ${decision.reason}`)
       drop(index, decision.reason, decision.kind === 'hold' ? 'confirmation-hold' : decision.code)
+    }
+    // Choose one SAME per seller only after eligibility guards have run, so an ineligible lower-hash SAME
+    // never eliminates a seller's only publishable SAME. When `projectCandidate` is supplied, the V2 publisher
+    // (`prepareKbfV2`) runs its own on-chain guards and selects the single SAME winner after them.
+    if (!input.projectCandidate && accepted.length > 0) {
+      const sameExcluded: typeof excluded = []
+      const keptRows = new Map(accepted.map((entry) => [entry.result.auditId, entry.result]))
+      keepOneSamePerSeller(
+        accepted,
+        sameExcluded,
+        (entry) => verifierVerdict(entry.result.status) === verifierVerdict('SAME'),
+        (entry) => entry.decision?.kind === 'send' && Boolean(entry.decision.confirmation),
+        onChainSameAnchors,
+      )
+      for (const entry of sameExcluded) decide(model, keptRows.get(entry.auditId ?? '') ?? entry, 'excluded', 'one-same-per-seller')
+      // As before: these are listed in the published evidence too.
+      excluded.push(...sameExcluded)
+      allExcluded.push(...sameExcluded.map((entry) => ({ ...entry, model })))
     }
     for (const entry of accepted) decide(model, entry.result, 'send', null)
     if (accepted.length === 0) continue
@@ -1137,9 +1149,11 @@ function keepOneSamePerSeller<T extends { agentId: bigint; result: ModelAuditSum
   excluded: ExcludedSellerAuditV1[],
   isSame: (entry: T) => boolean,
   isPreferred?: (entry: T) => boolean,
+  alreadyOnChainAnchors: ReadonlyArray<{ agentId: bigint; serviceHash: string; service: string; preferred?: boolean }> = [],
 ): void {
-  const kept = selectOneSamePerSeller(
-    accepted
+  const kept = selectOneSamePerSeller([
+    ...alreadyOnChainAnchors,
+    ...accepted
       .filter(isSame)
       .map((entry) => ({
         agentId: entry.agentId,
@@ -1147,7 +1161,7 @@ function keepOneSamePerSeller<T extends { agentId: bigint; result: ModelAuditSum
         serviceHash: serviceHash(entry.result.service),
         preferred: isPreferred?.(entry) === true,
       })),
-  )
+  ])
   for (let index = accepted.length - 1; index >= 0; index -= 1) {
     const { agentId, result } = accepted[index]!
     if (!isSame(accepted[index]!)) continue

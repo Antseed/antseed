@@ -275,19 +275,28 @@ export function wired(rpcUrl, checkpoint, read = call) {
 }
 
 /**
- * Whether the history already records this deployment. A record is written only once the bootstrap
- * wiring is complete, so from then on the owner may change any of it. Throws when the record is
- * invalid or names other contracts.
+ * Reads and validates the durable history record for this deployment, returning it when present, or null
+ * when not yet recorded. A record is written only once the bootstrap wiring is complete, so from then on
+ * the owner may change any of it. Throws when the record is invalid or names other contracts.
  */
-async function recordedInHistory(context, checkpoint) {
-  if (!(await historyRecordExists(context, RELEASE))) return false;
+async function readRecordedHistory(context, checkpoint) {
+  if (!(await historyRecordExists(context, RELEASE))) return null;
   const record = await readJson(historyFile(context, RELEASE));
   const errors = recordErrors(record);
   if (errors.length) throw new Error(errors.join('\n'));
   if (DEPLOYMENTS.some(([key, field]) => !sameAddress(record.contracts[key].address, checkpoint[field]))) {
     throw new Error('M005 history address mismatch');
   }
-  return true;
+  return record;
+}
+
+function checkpointFromHistory(record) {
+  return {
+    ...record.verificationConfiguration.verificationV2,
+    sourceCommit: record.sourceCommit,
+    contracts: record.contracts,
+    transactions: record.transactions,
+  };
 }
 
 async function observe(context) {
@@ -305,16 +314,19 @@ async function observe(context) {
     || !sameAddress(call(rpcUrl, expected.usageAccounting, 'emissionsGate()(address)'), expected.emissionsGate)) {
     throw new Error('M005 emissions gate mismatch');
   }
-  let checkpoint = await readCheckpoint(context, RELEASE, (record) => ({
-    ...record.verificationConfiguration.verificationV2,
-    sourceCommit: record.sourceCommit, contracts: record.contracts, transactions: record.transactions,
-  }));
+  let checkpoint = await readCheckpoint(context, RELEASE, checkpointFromHistory);
   if (checkpoint && DEPLOYMENTS.some(([, field]) => !checkpoint[field])) {
     throw new Error(`M005 checkpoint ${context.checkpointFile} is not a ${RELEASE} checkpoint; move it aside`);
   }
   // Once recorded, bootstrap is over: an audit stopped, rewards turned off, ownership handed over, a registry
   // swapped, or usage accounting moved to a replacement sellerPools / pointsPolicy is the owner's choice, not a resume.
-  const recorded = checkpoint ? await recordedInHistory(context, checkpoint) : false;
+  const historyRecord = checkpoint ? await readRecordedHistory(context, checkpoint) : null;
+  const recorded = historyRecord !== null;
+  if (historyRecord) {
+    // Recover recorded deployments from the immutable history record rather than re-reading live
+    // contract owners from old broadcast receipts (which would break after an ownership transfer).
+    checkpoint = checkpointFromHistory(historyRecord);
+  }
   if (!recorded) {
     if (!hasCode(rpcUrl, expected.sellerPools)) throw new Error('M005 registry or identity registry mismatch');
     if (!hasCode(rpcUrl, expected.pointsPolicyRegistry)
@@ -354,7 +366,7 @@ async function observe(context) {
         throw new Error('M005 optional wiring differs from the original deployment; change it on the contracts instead');
       }
     }
-    checkpoint = await collectReceipts(context, checkpoint);
+    if (!recorded) checkpoint = await collectReceipts(context, checkpoint);
   }
   if (!recorded && process.env.VERIFICATION_OWNER !== undefined && !sameAddress(verificationOwner(), checkpoint.owner)) {
     throw new Error('M005 VERIFICATION_OWNER differs from the original deployment');
@@ -397,19 +409,20 @@ export function activationRecords(context, checkpoint) {
 async function finalize(context, observation, mode) {
   if (mode !== 'broadcast' || observation.state !== 'active') return false;
   const checkpoint = observation.deployment.checkpoint;
-  if (await historyRecordExists(context, RELEASE)
+  const historyRecord = await readRecordedHistory(context, checkpoint);
+  if (historyRecord
     && sameAddress(context.canonical.contracts.auditorRegistry?.address, checkpoint.auditorRegistryAddress)) {
     await clearPlan(context, RELEASE);
     return false;
   }
-  if (DEPLOYMENTS.some(([key]) => !checkpoint.contracts[key]?.transactionHash)) {
+  const sourceCheckpoint = historyRecord ? checkpointFromHistory(historyRecord) : checkpoint;
+  if (DEPLOYMENTS.some(([key]) => !sourceCheckpoint.contracts[key]?.transactionHash)) {
     throw new Error('M005 confirmed creation receipts required');
   }
-  const { record, current } = activationRecords(context, checkpoint);
+  const { record, current } = activationRecords(context, sourceCheckpoint);
   const errors = recordErrors(record);
   if (errors.length) throw new Error(errors.join('\n'));
-  await recordedInHistory(context, checkpoint);
-  await writeActivationRecords(context, record, current);
+  await writeActivationRecords(context, historyRecord ?? record, current);
   await clearPlan(context, RELEASE);
   return true;
 }

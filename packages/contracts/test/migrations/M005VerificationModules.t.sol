@@ -30,9 +30,21 @@ contract M005UsageAccounting {
 /// @notice Stands in for a registered V1 verification points policy: the registry only needs code.
 contract M005PolicyStandIn { }
 
-/// @notice A V1 verification points policy as `wireVerificationV2` finds it unnamed: it answers `results()`.
+/// @notice A V1 verification points policy as `wireVerificationV2` identifies it when unnamed:
+///         bound to the stack's V1 verification controller (`results()`) and `usageAccounting()`.
 contract M005V1PolicyStandIn {
-    address public results = address(0x7E5);
+    address public results;
+    address public usageAccounting;
+
+    constructor(address results_, address usageAccounting_) {
+        results = results_;
+        usageAccounting = usageAccounting_;
+    }
+}
+
+/// @notice An unrelated registered modifier that also happens to expose a 32-byte `results()` view.
+contract M005UnrelatedResultsModifier {
+    address public results = address(0xDEAD);
 }
 
 contract M005VerificationModulesTest is Test {
@@ -539,10 +551,12 @@ contract M005VerificationModulesTest is Test {
         vm.stopPrank();
         vm.warp(block.timestamp + 7 days);
         _deployProtocol(address(realGate), deployer);
-        address policyV1 = address(new M005V1PolicyStandIn());
+        address policyV1 = address(new M005V1PolicyStandIn(address(0x9999), address(accounting)));
         address washTrading = address(new M005PolicyStandIn());
+        address unrelatedResults = address(new M005UnrelatedResultsModifier());
         vm.startPrank(deployer);
         pointsPolicyRegistry.registerPolicy(washTrading);
+        pointsPolicyRegistry.registerPolicy(unrelatedResults);
         pointsPolicyRegistry.registerPolicy(policyV1);
         vm.stopPrank();
 
@@ -555,6 +569,21 @@ contract M005VerificationModulesTest is Test {
         vm.stopPrank();
 
         DeployLocalFull local = new DeployLocalFull();
+        // Passing an unused points policy registry owned by the same deployer must revert rather than
+        // moving verification emissions while leaving live settlements on V1.
+        AntseedPointsPolicyRegistry unusedPolicyRegistry = new AntseedPointsPolicyRegistry(deployer);
+        DeployLocalFull.WireVerificationV2 memory wrongRegistry = DeployLocalFull.WireVerificationV2({
+            deployerKey: ANVIL_ACCOUNT_0_KEY,
+            gate: address(realGate),
+            pointsPolicyRegistry: address(unusedPolicyRegistry),
+            verificationRegistry: address(d.verificationRegistry),
+            rewards: address(d.rewards),
+            policyV1: address(0),
+            minterShare: 10_000
+        });
+        vm.expectRevert("points policy registry not active on usage accounting");
+        local.wireVerificationV2With(wrongRegistry);
+
         DeployLocalFull.WireVerificationV2 memory w = DeployLocalFull.WireVerificationV2({
             deployerKey: ANVIL_ACCOUNT_0_KEY,
             gate: address(realGate),
@@ -571,6 +600,10 @@ contract M005VerificationModulesTest is Test {
         assertEq(v2Share, 10_000);
         assertFalse(pointsPolicyRegistry.isPolicyRegistered(policyV1), "the unnamed V1 policy is removed");
         assertTrue(pointsPolicyRegistry.isPolicyRegistered(washTrading), "other policies stay");
+        assertTrue(
+            pointsPolicyRegistry.isPolicyRegistered(unrelatedResults),
+            "unrelated modifiers answering results() stay registered"
+        );
         assertTrue(pointsPolicyRegistry.isPolicyRegistered(address(d.verificationRegistry)));
         assertTrue(d.verificationRegistry.policyActive());
 
@@ -595,7 +628,7 @@ contract M005VerificationModulesTest is Test {
         vm.stopPrank();
         vm.warp(block.timestamp + 7 days);
         _deployProtocol(address(realGate), deployer);
-        address policyV1 = address(new M005V1PolicyStandIn());
+        address policyV1 = address(new M005V1PolicyStandIn(address(0x9999), address(accounting)));
         vm.prank(deployer);
         pointsPolicyRegistry.registerPolicy(policyV1);
 

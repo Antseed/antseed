@@ -4,7 +4,7 @@ import { canonicalHashBytes32, canonicalJsonStringify } from '@antseed/fingerpri
 import { VERIFIER_VERDICT, type ServiceAuditedEvent, type VerificationV2Suite, type VerifierVerdict } from '@antseed/node/payments'
 import type { SameCheckCandidate, SameCheckConfirmationV1, SameCheckDecision } from '../same-check.js'
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
-import type { ReportEvent } from '../pending-confirmations.js'
+import { VERDICT_NAMES, type ReportEvent } from '../pending-confirmations.js'
 import type { AlreadyOnChain, DeltaCandidate, SubmissionCandidate } from '../submission-delta.js'
 import { asError, normalized } from '../utils.js'
 
@@ -166,17 +166,26 @@ export function withEvidenceVariant(audit: PreparedModelAudit, evidence: Prepare
 }
 
 /**
- * The audit with only the rows that are sent (`kept`), each with the waiting DIFF it answers: a row left out keeps
- * nothing in the evidence, its references, its audit files or its audit time, so nothing of it is published, its
- * questions are not retired for it, and the evidence lists exactly the results the transaction records. The evidence is
- * hashed again: two submits that send different rows of one model are two audits.
+ * The audit with only the rows that are sent (`kept`), each with the waiting DIFF it answers and the
+ * verdict actually submitted on-chain (preserving `localVerdict` when the all-tests verdict differs):
+ * a row left out keeps nothing in the evidence, its references, its audit files or its audit time, so
+ * nothing of it is published, its questions are not retired for it, and the evidence lists exactly the
+ * results and verdicts the transaction records. The evidence is hashed again: two submits that send
+ * different rows or projected verdicts of one model are two audits.
  */
 export function pruneAuditToKept(audit: PreparedModelAudit, kept: readonly GuardedRow[]): PreparedModelAudit {
   const keptRows = new Map(kept.map((row) => [resultTimeKey(row.agentId, row.serviceHash), row]))
   const results = audit.evidence.results.flatMap(({ confirmation: _confirmation, ...row }): ModelAuditSellerResultV1[] => {
     const keptRow = keptRows.get(resultTimeKey(row.agentId, row.serviceHash))
     if (!keptRow) return []
-    return [keptRow.confirmation ? { ...row, confirmation: keptRow.confirmation } : row]
+    const verdict = VERDICT_NAMES[keptRow.verdict] ?? row.verdict
+    const localVerdict = row.verdict && verdict !== row.verdict ? row.verdict : undefined
+    return [{
+      ...row,
+      verdict,
+      ...(localVerdict ? { localVerdict } : {}),
+      ...(keptRow.confirmation ? { confirmation: keptRow.confirmation } : {}),
+    }]
   })
   const sets = results.flatMap((row) => [row.extension, row.extension2].filter((set) => set !== undefined))
   const referenceIds = new Set([...results, ...sets].map((set) => set.referenceId))
