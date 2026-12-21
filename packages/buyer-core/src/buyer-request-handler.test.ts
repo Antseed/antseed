@@ -879,6 +879,65 @@ describe('video download limits and permanent video_too_large retirement', () =>
     expect(onResponseStart).not.toHaveBeenCalled();
     expect(cancelProxyRequest).toHaveBeenCalledWith('retrieve-1');
   });
+
+  it('preserves the callbacks object as `this` for method-style video download callbacks', async () => {
+    const cancelProxyRequest = vi.fn();
+    const part1 = new Uint8Array([0x00, 0x00, 0x00, 0x18]);
+    const part2 = new Uint8Array([0x66, 0x74, 0x79, 0x70]);
+    const sendProxyRequest = vi.fn((
+      request: SerializedHttpRequest,
+      onResponse: ProxyAnswer,
+      onChunk: Parameters<ProxyMux['sendProxyRequest']>[2],
+    ) => {
+      onResponse({
+        requestId: request.requestId,
+        statusCode: 200,
+        headers: {
+          'content-type': 'video/mp4',
+          'content-length': String(part1.length + part2.length),
+          [ANTSEED_STREAMING_RESPONSE_HEADER]: '1',
+          [VIDEO_DOWNLOAD_STREAM_HEADER]: VIDEO_DOWNLOAD_STREAM_VERSION,
+        },
+        body: new Uint8Array(0),
+      }, { streamingStart: true });
+      void (async () => {
+        await onChunk({ requestId: request.requestId, data: part1, done: false });
+        await onChunk({ requestId: request.requestId, data: part2, done: true });
+      })();
+    });
+    const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn(), channelBinding: null };
+    const handler = new BuyerRequestHandler({}, {
+      localPeerId: toPeerId('4'.repeat(40)),
+      negotiator: null,
+      verificationStorage: null,
+      verificationSampler: null,
+      getConnection: async () => connection as never,
+      getMux: () => ({ sendProxyRequest, cancelProxyRequest, activeRequestCount: () => 1 } as never),
+      getVerificationMux: () => ({ waitForResponseAuth: vi.fn(() => new Promise(() => {})) } as never),
+      registerPaymentMux: vi.fn(),
+    });
+
+    const callbacks = {
+      startReceivers: [] as unknown[],
+      chunkReceivers: [] as unknown[],
+      received: [] as Uint8Array[],
+      onResponseStart() {
+        this.startReceivers.push(this);
+      },
+      async onResponseChunk(chunk: SerializedHttpResponseChunk) {
+        this.chunkReceivers.push(this);
+        this.received.push(chunk.data);
+      },
+    };
+
+    const res = await handler.sendRequest(makePeer(), retrieveRequest(), callbacks);
+    expect(res.statusCode).toBe(200);
+    expect(res.streamedBody?.byteLength).toBe(part1.length + part2.length);
+    expect(callbacks.startReceivers).toEqual([callbacks]);
+    expect(callbacks.chunkReceivers).toEqual([callbacks, callbacks]);
+    expect(callbacks.received).toEqual([part1, part2]);
+    expect(cancelProxyRequest).not.toHaveBeenCalled();
+  });
 });
 
 describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {

@@ -632,7 +632,7 @@ export class BuyerRequestHandler {
               let hash: ReturnType<typeof createStreamingResponseHash>;
               const onChunk = callbacks?.onResponseChunk;
               try {
-                if (stream !== null || !onChunk || response.statusCode !== 200 || response.body.length || response.headers[VIDEO_DOWNLOAD_STREAM_HEADER] !== VIDEO_DOWNLOAD_STREAM_VERSION || response.headers['content-type'] !== 'video/mp4') throw new Error('Invalid video stream');
+                if (stream !== null || !callbacks || !onChunk || response.statusCode !== 200 || response.body.length || response.headers[VIDEO_DOWNLOAD_STREAM_HEADER] !== VIDEO_DOWNLOAD_STREAM_VERSION || response.headers['content-type'] !== 'video/mp4') throw new Error('Invalid video stream');
                 hash = createStreamingResponseHash(stripPeerControlledResponseHeaders(response), this._config.maxVideoDownloadBytes);
               } catch (error) {
                 mux.cancelProxyRequest(req.requestId);
@@ -640,10 +640,10 @@ export class BuyerRequestHandler {
                 return;
               }
               const start = stripPeerControlledResponseHeaders(stripStreamingHeader(response));
-              stream = { kind: 'download', start, hash, onChunk };
+              stream = { kind: 'download', start, hash, onChunk: onChunk.bind(callbacks) };
               debugLog(`[BuyerRequest] Stream started for ${req.requestId.slice(0, 8)}; idle-timeout=${streamIdleTimeoutMs}ms`);
               resetTimeout(streamIdleTimeoutMs);
-              callbacks?.onResponseStart?.(start, { streaming: true });
+              callbacks.onResponseStart?.(start, { streaming: true });
               return;
             }
             if (stream !== null) {
