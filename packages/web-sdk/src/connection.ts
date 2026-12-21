@@ -391,6 +391,10 @@ export class SellerConnection {
       }
       assertAuthEnvelopeFresh(hello, 'hello');
       assertAuthEnvelopeFresh(offerAuth, 'SDP offer');
+      clearTimeout(connectTimer);
+      connectTimer = setTimeout(() => {
+        connectController.abort(new Error(`connection timeout after ${connectTimeoutMs}ms`));
+      }, connectTimeoutMs);
 
       const activeConn = new SellerConnection(activePc, activeDc, activeSignaling);
       conn = activeConn;

@@ -654,7 +654,7 @@ describe('web-sdk transport security', () => {
     await client.close();
   });
 
-  it('does not abort a pending legacy handshake when a discovery hint arrives and applies the hint on reconnect', async () => {
+  it('rejects a strict caller joining a pending unsigned handshake without aborting the legacy dial and applies the hint on reconnect', async () => {
     let answerMode: 'unsigned' | 'signed' = 'unsigned';
     const pendingOffers: Array<{ relay: RelayResponder }> = [];
     const harness = createSignalingHarness((_offer, sendFromRelay, relay) => {
@@ -681,7 +681,8 @@ describe('web-sdk transport security', () => {
     const legacyPromise = client.connect(SELLER_PEER_ID);
     await waitForCondition(() => pendingOffers.length === 1);
 
-    // Discovery hint arrives while the legacy handshake is still pending: share it without aborting.
+    // Discovery hint arrives while the legacy handshake is still pending: leave the legacy dial running,
+    // but reject the caller requiring signed SDP if the pending handshake settles unsigned.
     const hintedPromise = client.connect({
       peerId: SELLER_PEER_ID,
       providers: [],
@@ -690,10 +691,12 @@ describe('web-sdk transport security', () => {
     expect(harness.connectionCount()).toBe(1);
 
     pendingOffers[0]!.relay.send({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP });
-    const [legacySession, hintedSession] = await Promise.all([legacyPromise, hintedPromise]);
+    const [legacySession] = await Promise.all([
+      legacyPromise,
+      expect(hintedPromise).rejects.toThrow(/unsigned SDP/i),
+    ]);
     expect(harness.connectionCount()).toBe(1);
     expect(legacySession.peer.peerId).toBe(SELLER_PEER_ID);
-    expect(hintedSession.peer.peerId).toBe(SELLER_PEER_ID);
     const liveWiring = await client.requireSession(SELLER_PEER_ID);
     expect(liveWiring.conn.isOpen).toBe(true);
     expect(liveWiring.conn.authenticatedSdp).toBe(false);
@@ -708,6 +711,34 @@ describe('web-sdk transport security', () => {
       }),
     ).rejects.toThrow(/unsigned SDP/i);
     expect(harness.connectionCount()).toBe(2);
+
+    // When a pending bare-ID handshake completes with a signed answer, both callers share it.
+    const signedPendingOffers: Array<{ relay: RelayResponder }> = [];
+    const signedHarness = createSignalingHarness((_offer, _sendFromRelay, relay) => {
+      signedPendingOffers.push({ relay });
+    });
+    const sharedClient = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet: BUYER_WALLET,
+      payment: { rpcUrl: '' },
+      connection: { connectTimeoutMs: 2_000, requireSignedSdp: false },
+      env: signedHarness.env,
+    });
+    const barePending = sharedClient.connect(SELLER_PEER_ID);
+    await waitForCondition(() => signedPendingOffers.length === 1);
+    const strictJoiner = sharedClient.connect({
+      peerId: SELLER_PEER_ID,
+      providers: [],
+      capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
+    });
+    const signedAuth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
+    signedPendingOffers[0]!.relay.send({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth: signedAuth });
+    const [bareSession, strictSession] = await Promise.all([barePending, strictJoiner]);
+    expect(signedHarness.connectionCount()).toBe(1);
+    expect(bareSession.peer.peerId).toBe(SELLER_PEER_ID);
+    expect(strictSession.peer.peerId).toBe(SELLER_PEER_ID);
+    expect((await sharedClient.requireSession(SELLER_PEER_ID)).conn.authenticatedSdp).toBe(true);
+    await sharedClient.close();
 
     answerMode = 'signed';
     await client.connect({
@@ -2044,6 +2075,64 @@ describe('web-sdk transport security', () => {
       ),
     ).rejects.toThrow(/connection timeout after 180ms/i);
     expect(stalledRtcHarness.connectionCount()).toBe(1);
+  });
+
+  it('preserves full connectTimeoutMs for WebRTC negotiation after a slow relay WebSocket upgrade', async () => {
+    const baseHarness = createSignalingHarness((_offer, sendFromRelay) => {
+      setTimeout(() => {
+        const auth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
+        sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth });
+      }, 110);
+    });
+    const BaseWs = baseHarness.env.WebSocket;
+    class SlowOpenWebSocket implements WebSocketLike {
+      private inner: WebSocketLike;
+      private openListeners: ((event: any) => void)[] = [];
+      private closed = false;
+      constructor(url: string) {
+        this.inner = new BaseWs(url);
+        this.inner.addEventListener('open', (ev) => {
+          setTimeout(() => {
+            if (this.closed) return;
+            for (const listener of this.openListeners) listener(ev);
+          }, 110);
+        });
+      }
+      get binaryType(): string { return this.inner.binaryType; }
+      set binaryType(v: string) { this.inner.binaryType = v; }
+      get readyState(): number { return this.inner.readyState; }
+      send(data: string): void { this.inner.send(data); }
+      close(code?: number, reason?: string): void {
+        this.closed = true;
+        this.inner.close(code, reason);
+      }
+      addEventListener(type: string, listener: (event: any) => void): void {
+        if (type === 'open') {
+          this.openListeners.push(listener);
+          return;
+        }
+        this.inner.addEventListener(type, listener);
+      }
+      removeEventListener(type: string, listener: (event: any) => void): void {
+        if (type === 'open') {
+          this.openListeners = this.openListeners.filter((l) => l !== listener);
+          return;
+        }
+        this.inner.removeEventListener?.(type, listener);
+      }
+    }
+
+    // 110ms WS upgrade + 110ms WebRTC answer (~220ms combined) exceeds connectTimeoutMs (180ms),
+    // yet each phase fits comfortably inside its own 180ms budget -> succeeds.
+    const conn = await SellerConnection.connect(
+      `ws://relay.invalid/bridge/${SELLER_PEER_ID}`,
+      BUYER_WALLET,
+      { RTCPeerConnection: baseHarness.env.RTCPeerConnection, WebSocket: SlowOpenWebSocket },
+      { sellerPeerId: SELLER_PEER_ID, requireSignedSdp: true, connectTimeoutMs: 180, setupTimeoutMs: 2_000 },
+    );
+    expect(conn.isOpen).toBe(true);
+    expect(conn.authenticatedSdp).toBe(true);
+    conn.close();
   });
 
   it('rejects an expired signed SDP offer before sending it over the signaling bridge', async () => {

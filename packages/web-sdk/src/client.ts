@@ -450,7 +450,11 @@ export class AntseedWebClient {
 
     const pending = this.sessionPromises.get(requestedPeerId);
     if (pending) {
-      return pending.promise;
+      const shared = await pending.promise;
+      if (needSignedSdp && !shared.conn.authenticatedSdp) {
+        throw new Error(`refusing unsigned SDP session for ${requestedPeerId}: signed SDP is required`);
+      }
+      return shared;
     }
 
     const controller = new AbortController();
