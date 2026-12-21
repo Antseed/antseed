@@ -10,7 +10,7 @@ date: 2026-08-04
 
 If you want to use AI privately, your first instinct is probably a VPN. It protects the connection, and stops there.
 
-A VPN encrypts the traffic between you and the AI service. Useful, but the AI provider on the other end still receives your prompt in full, still reads it, and still knows which paying account sent it. The tunnel is private. The destination is not. What changes that is who serves the request and what they know about you, and that is a choice a VPN can't give you.
+A VPN encrypts your traffic as far as the VPN's own server. Your connection to the AI service was already encrypted by HTTPS, with or without it. Useful, but the AI provider on the other end still receives your prompt in full, still reads it, and still knows which paying account sent it. The tunnel is private. The destination is not. What changes that is who serves the request and what they know about you, and that is a choice a VPN can't give you.
 
 That distinction is the whole point of this post.
 
@@ -18,15 +18,15 @@ That distinction is the whole point of this post.
 
 ## Is a VPN enough to use AI privately?
 
-No. A VPN changes where your traffic appears to come from and encrypts it in transit. That defends you against your ISP, against someone sniffing public wifi, and against region blocks. It does nothing about the company at the end of the tunnel.
+No. A VPN changes where your traffic appears to come from and encrypts it in transit. That hides which services you connect to from your ISP and the local network, and gets you around region blocks. It does nothing about the company at the end of the tunnel.
 
-When you send a prompt to a hosted model through a VPN, the model provider still receives the plaintext prompt, because it has to in order to answer. It still sees an API key or a logged-in session, so it still knows the account. The VPN moved the problem one hop upstream and then stopped. Your ISP no longer sees the prompt. The AI company sees all of it, exactly as before.
+When you send a prompt to a hosted model through a VPN, the model provider still receives the plaintext prompt, because it has to in order to answer. It still sees an API key or a logged-in session, so it still knows the account. HTTPS already kept the prompt from your ISP, and the VPN only moved your exit point one hop. The AI company sees all of it, exactly as before.
 
 ## VPN brands went after AI, and fixed the transport
 
 In 2026 the big VPN brands noticed people wanted AI privacy and shipped products for it. ExpressVPN built [a local bridge that lets AI assistants manage VPN routing](https://www.expressvpn.com/blog/mcp-server-ai-vpn/) through the Model Context Protocol. Norton launched per-agent VPN tunnels that give each agent its own temporary identity. Both are genuinely useful engineering.
 
-Neither changes the destination. A per-agent tunnel still ends at a single AI provider that reads the prompt and knows the account behind the tunnel. Rotating the region or isolating the connection protects the transport and the network identity. It does not change who receives your input or what they know about you.
+Neither changes the destination. Behind a per-agent tunnel, the request still goes to a single AI provider that reads the prompt and knows the account behind the tunnel. Rotating the region or isolating the connection protects the transport and the network identity. It does not change who receives your input or what they know about you.
 
 ## What protects the request itself
 
@@ -37,17 +37,16 @@ Two things a VPN can't touch:
 
 Antseed Desktop works on both. It's the app for one person, on Mac, Windows and Linux (earlier versions were called the AI VPN). There is no Antseed account. The app runs a local gateway on your computer, and the gateway sends each request to an independent provider on the Antseed network. Providers see a pseudonymous address, never your name or email. Traffic between nodes is encrypted.
 
-Be clear about the limit: a standard provider can read the prompts it serves. If that matters for a request, switch Desktop to **Private**. Your chat and every app connected to Desktop then go only to providers that advertise secure hardware (TEE) and pass the seller-node attestation before you pay. That check covers the seller's node. It does not guarantee that the model behind it runs inside a TEE, and [Verify a seller's TEE](/docs/verify-tee) lays out exactly what it covers.
+Be clear about the limit: a standard provider can read the prompts it serves. If that matters for a request, switch Desktop to **Private** (with a remote gateway, set this in that gateway's console instead). Your chat and every app connected to Desktop then go only to providers that advertise secure hardware (TEE) and pass the seller-node attestation before you pay. That check covers the seller's node. It does not guarantee that the model behind it runs inside a TEE, and [Verify a seller's TEE](/docs/verify-tee/) lays out exactly what it covers.
 
 ## VPN vs Antseed Desktop, side by side
 
 | | VPN | Antseed Desktop |
 |---|---|---|
 | Encrypts your traffic in transit | Yes | Yes, between nodes |
-| Hides your prompt from your ISP | Yes | Yes |
 | Ties your prompts to an account with your name | Yes, the AI provider's account | No Antseed account; providers see a pseudonymous address |
 | Lets you choose who serves the request | No, it's whoever you subscribe to | Yes, any provider, or only providers on secure hardware |
-| Hides your prompt from the provider that serves it | No | Only from TEE sellers (Private); the check covers the seller's node, not the model behind it |
+| Lets you send requests only to providers on secure hardware | No | Yes, Private routes only to sellers that pass the TEE attestation. It checks the seller's node, not the model behind it, so it is not a promise that no one can read the prompt |
 | Changes your apparent region | Yes | Not its job |
 
 The table shows two different jobs. A VPN answers "who can watch my connection." Desktop answers "who gets my prompt, and what do they know about me."
@@ -60,8 +59,8 @@ The two stack. You can run a VPN underneath Antseed: the VPN hides the connectio
 
 ## Hiding who you are and hiding what you asked are different
 
-Hiding who you are and hiding what you asked are two separate properties, and a tool can deliver one without the other. We pulled the two apart in [anonymous AI vs private AI](/blog/anonymous-vs-private-ai), worth reading before you decide which one your situation needs.
+Hiding who you are and hiding what you asked are two separate properties, and a tool can deliver one without the other. We pulled the two apart in [anonymous AI vs private AI](/blog/anonymous-vs-private-ai/), worth reading before you decide which one your situation needs.
 
 ## Do you need a VPN, Antseed, or both?
 
-Name your risk in one sentence. If it is "the AI company should not tie my prompts to my name" or "I want to choose who serves my requests, up to providers on secure hardware," a VPN alone won't get you there. [Download Antseed Desktop](/docs/desktop) and start on a free model, or ask your coding agent: "Set up Antseed for me: https://antseed.com/skill.md". If it is "the model is blocked where I am" or "encrypt my connection on this network," reach for a VPN. If it is both, run one under the other.
+Name your risk in one sentence. If it is "the AI company should not tie my prompts to my name" or "I want to choose who serves my requests, up to providers on secure hardware," a VPN alone won't get you there. [Download Antseed Desktop](/docs/desktop/) and start on a free model, or ask your coding agent: "Set up Antseed for me: https://antseed.com/skill.md". If it is "the model is blocked where I am" or "encrypt my connection on this network," reach for a VPN. If it is both, run one under the other.
