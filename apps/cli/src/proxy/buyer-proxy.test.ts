@@ -5877,6 +5877,102 @@ test('parsePersistedPeers keeps explicitly unscored peers unscored across restar
   assert.equal(peer!.trust, undefined)
 })
 
+test('parsePersistedPeers rejects incomplete timestamped legacy rows while keeping confirmed wash flags and complete snapshots', () => {
+  const recent = Date.now()
+  // Legacy buyer.state.json row (no onChainStatsComplete) with partial signals (missing wash verdict):
+  // must stay unscored without onChainStatsFetchedAt so an RPC outage cannot treat it as verified.
+  const [incompleteLegacy] = parsePersistedPeers({
+    discoveredPeers: [{
+      peerId: validPeerId,
+      providers: ['openai'],
+      lastSeen: recent - 1_000,
+      onChainAgentId: 7,
+      onChainChannelCount: 20,
+      onChainTotalVolumeUsdcMicros: 100_000_000,
+      onChainUsageEpoch: 22,
+      onChainUsageShareBps: 1_000,
+      onChainPoolPowerShareBps: 1_000,
+      onChainWashFlagged: null,
+      onChainReputationScore: 77,
+      onChainStatsFetchedAt: recent - 5_000,
+    }],
+  }, recent)
+  assert.ok(incompleteLegacy)
+  assert.equal(incompleteLegacy!.onChainStatsFetchedAt, undefined)
+  assert.equal(incompleteLegacy!.onChainReputationScore, undefined)
+  assert.equal(incompleteLegacy!.trust, undefined)
+
+  // Unscored refresh during RPC outage must not restore or fabricate a score for the incomplete legacy row.
+  const proxy = makeBuyerProxyWithPeers([incompleteLegacy!], [incompleteLegacy!], permissiveRouter())
+  ;(proxy as any)._mergeStateFile = async () => true
+  ;(proxy as any)._replacePeers([{
+    peerId: validPeerId as PeerInfo['peerId'],
+    providers: ['openai'],
+    lastSeen: recent,
+  }])
+  const afterOutage = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
+  assert.equal(afterOutage.onChainStatsFetchedAt, undefined)
+  assert.equal(afterOutage.onChainReputationScore, undefined)
+
+  // Legacy incomplete timestamped row WITH a confirmed wash flag keeps score 0 while clearing partial stats.
+  const [washedLegacy] = parsePersistedPeers({
+    discoveredPeers: [{
+      peerId: validPeerId,
+      providers: ['openai'],
+      lastSeen: recent - 1_000,
+      onChainUsageEpoch: 22,
+      onChainUsageShareBps: 1_000,
+      onChainWashFlagged: true,
+      onChainWashShareBps: 6_000,
+      onChainStatsFetchedAt: recent - 5_000,
+    }],
+  }, recent)
+  assert.ok(washedLegacy)
+  assert.equal(washedLegacy!.onChainStatsFetchedAt, undefined)
+  assert.equal(washedLegacy!.onChainWashFlagged, true)
+  assert.equal(washedLegacy!.onChainReputationScore, 0)
+  assert.equal(washedLegacy!.trust?.washFlagged, true)
+
+  // Marked complete row (even without optional contracts) and complete legacy rows hydrate normally.
+  const [markedComplete, completeLegacy] = parsePersistedPeers({
+    discoveredPeers: [
+      {
+        peerId: validPeerId,
+        providers: ['openai'],
+        lastSeen: recent - 1_000,
+        onChainAgentId: 7,
+        onChainChannelCount: 20,
+        onChainTotalVolumeUsdcMicros: 100_000_000,
+        onChainStatsFetchedAt: recent - 5_000,
+        onChainStatsComplete: true,
+      },
+      {
+        peerId: 'b'.repeat(40),
+        providers: ['openai'],
+        lastSeen: recent - 1_000,
+        onChainAgentId: 8,
+        onChainChannelCount: 20,
+        onChainTotalVolumeUsdcMicros: 100_000_000,
+        onChainUsageEpoch: 22,
+        onChainUsageShareBps: 1_000,
+        onChainPoolPowerShareBps: 1_000,
+        onChainWashFlagged: false,
+        onChainStatsFetchedAt: recent - 5_000,
+      },
+    ],
+  }, recent)
+  assert.equal(markedComplete!.onChainStatsFetchedAt, recent - 5_000)
+  assert.equal(completeLegacy!.onChainStatsFetchedAt, recent - 5_000)
+  assert.ok((completeLegacy!.onChainReputationScore ?? 0) > 60)
+
+  // _peersStatePatch marks persisted timestamped rows with onChainStatsComplete: true.
+  const patchProxy = makeBuyerProxyWithPeers([completeLegacy!], [completeLegacy!], permissiveRouter())
+  ;(patchProxy as any)._mergeStateFile = async () => true
+  ;(patchProxy as any)._replacePeers([completeLegacy!])
+  const patch = (patchProxy as any)._peersStatePatch() as { discoveredPeers: Array<Record<string, unknown>> }
+  assert.equal(patch.discoveredPeers[0]!.onChainStatsComplete, true)
+})
+
 test('BuyerProxy._replacePeers preserves verified on-chain scores for the same contract and drops them when sellerContract changes', () => {
   const recent = Date.now()
   const peerId = 'a'.repeat(40) as PeerInfo['peerId']
@@ -6020,19 +6116,17 @@ test('BuyerProxy._replacePeers preserves verified on-chain scores for the same c
   assert.equal(afterSuperseded.trust, undefined)
 })
 
-test('BuyerProxy._replacePeers clears cached trust on authoritative unauthorized/unregistered outcomes and withdrawn or changed identity claims', () => {
-  const recent = Date.now()
+function makeSeededMergeFixture(now = Date.now()) {
   const peerId = 'd'.repeat(40) as PeerInfo['peerId']
   const contract = '0x' + '3'.repeat(40)
   const makeMetadata = (verifications?: NonNullable<PeerInfo['metadata']>['verifications']): PeerInfo['metadata'] =>
-    makeVerifiedGithubPeerMetadata(peerId, recent, { sellerContract: contract, verifications })
-  const verifiedGithub = makeVerifiedGithubResults(peerId, recent)
+    makeVerifiedGithubPeerMetadata(peerId, now, { sellerContract: contract, verifications })
   const verifiedPeer: PeerInfo = {
     peerId,
     providers: ['openai'],
-    lastSeen: recent - 5_000,
+    lastSeen: now - 5_000,
     metadata: makeMetadata({ github: [{ username: 'octocat', repository: 'proof' }] }),
-    verificationResults: verifiedGithub,
+    verificationResults: makeVerifiedGithubResults(peerId, now),
     onChainAgentId: 9,
     onChainChannelCount: 40,
     onChainTotalVolumeUsdcMicros: 100_000_000,
@@ -6041,104 +6135,155 @@ test('BuyerProxy._replacePeers clears cached trust on authoritative unauthorized
     onChainPoolPowerShareBps: 200,
     onChainWashFlagged: false,
     onChainDiffServices: ['gpt-5'],
-    onChainStatsFetchedAt: recent - 5_000,
+    onChainStatsFetchedAt: now - 5_000,
   }
-  const initialTrust = applyTrustScore(verifiedPeer, recent)!
+  const initialTrust = applyTrustScore(verifiedPeer, now)!
   assert.ok(initialTrust.score > 60, `expected chain+identity score > 60, got ${initialTrust.score}`)
 
   const proxy = makeBuyerProxyWithPeers([verifiedPeer], [verifiedPeer], permissiveRouter())
   ;(proxy as any)._mergeStateFile = async () => true
-  const resetToVerified = (): void => {
-    ;(proxy as any)._cachedPeers = []
-    ;(proxy as any)._latestOnChainState.clear()
-    ;(proxy as any)._replacePeers([verifiedPeer])
-    const seeded = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
-    assert.equal(seeded.onChainStatsFetchedAt, verifiedPeer.onChainStatsFetchedAt)
-    assert.ok((seeded.onChainReputationScore ?? 0) > 60)
+  ;(proxy as any)._replacePeers([verifiedPeer])
+  const seeded = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
+  assert.equal(seeded.onChainStatsFetchedAt, verifiedPeer.onChainStatsFetchedAt)
+  assert.ok((seeded.onChainReputationScore ?? 0) > 60)
+
+  return { now, peerId, contract, makeMetadata, verifiedPeer, proxy }
+}
+
+test('BuyerProxy._replacePeers clears cached trust on authoritative unauthorized and unregistered outcomes', () => {
+  // Authoritative unauthorized clears cached score, snapshot, and verdicts, without persisting runtime-only fields.
+  {
+    const { now, peerId, makeMetadata, proxy } = makeSeededMergeFixture()
+    ;(proxy as any)._replacePeers([{
+      peerId,
+      providers: ['openai'],
+      lastSeen: now,
+      metadata: makeMetadata({ github: [{ username: 'octocat', repository: 'proof' }] }),
+      onChainStatsCleared: 'unauthorized',
+      onChainStatsSeq: 2,
+    }])
+    const afterUnauth = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
+    assert.equal(afterUnauth.onChainStatsCleared, undefined)
+    assert.equal(afterUnauth.onChainStatsSeq, undefined)
+    assert.equal(afterUnauth.onChainStatsFetchedAt, undefined)
+    assert.equal(afterUnauth.onChainAgentId, undefined)
+    assert.equal(afterUnauth.onChainReputationScore, undefined)
+    assert.equal(afterUnauth.trust, undefined)
+    assert.equal(afterUnauth.onChainDiffServices, undefined)
+    const statePatch = (proxy as any)._peersStatePatch() as { discoveredPeers: Array<Record<string, unknown>> }
+    assert.equal('onChainStatsCleared' in statePatch.discoveredPeers[0]!, false)
+    assert.equal('onChainStatsSeq' in statePatch.discoveredPeers[0]!, false)
   }
-  resetToVerified()
 
-  // 1. Authoritative unauthorized clears cached score, snapshot, and verdicts, without persisting runtime-only fields.
-  ;(proxy as any)._replacePeers([{
-    peerId,
-    providers: ['openai'],
-    lastSeen: recent,
-    metadata: makeMetadata({ github: [{ username: 'octocat', repository: 'proof' }] }),
-    onChainStatsCleared: 'unauthorized',
-    onChainStatsSeq: 2,
-  }])
-  const afterUnauth = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
-  assert.equal(afterUnauth.onChainStatsCleared, undefined)
-  assert.equal(afterUnauth.onChainStatsSeq, undefined)
-  assert.equal(afterUnauth.onChainStatsFetchedAt, undefined)
-  assert.equal(afterUnauth.onChainAgentId, undefined)
-  assert.equal(afterUnauth.onChainReputationScore, undefined)
-  assert.equal(afterUnauth.trust, undefined)
-  assert.equal(afterUnauth.onChainDiffServices, undefined)
-  const statePatch = (proxy as any)._peersStatePatch() as { discoveredPeers: Array<Record<string, unknown>> }
-  assert.equal('onChainStatsCleared' in statePatch.discoveredPeers[0]!, false)
-  assert.equal('onChainStatsSeq' in statePatch.discoveredPeers[0]!, false)
-
-  // 2. Authoritative unregistered clears stale on-chain snapshot and verdicts, retaining only valid off-chain identity score.
-  resetToVerified()
-  ;(proxy as any)._replacePeers([{
-    peerId,
-    providers: ['openai'],
-    lastSeen: recent + 1_000,
-    metadata: makeMetadata({ github: [{ username: 'octocat', repository: 'proof' }] }),
-    onChainStatsCleared: 'unregistered',
-    onChainStatsSeq: 2,
-  }])
-  const afterUnregWithId = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
-  assert.equal(afterUnregWithId.onChainStatsCleared, undefined)
-  assert.equal(afterUnregWithId.onChainStatsFetchedAt, undefined)
-  assert.equal(afterUnregWithId.onChainAgentId, undefined)
-  assert.equal(afterUnregWithId.onChainDiffServices, undefined)
-  assert.equal(afterUnregWithId.trust?.power, null)
-  assert.equal(afterUnregWithId.trust?.usage, null)
-  assert.equal(afterUnregWithId.trust?.identity?.kind, 'github')
-  assert.ok((afterUnregWithId.onChainReputationScore ?? 0) > 0 && (afterUnregWithId.onChainReputationScore ?? 100) <= 20)
-
-  // 3. Withdrawing verifications in new metadata clears verificationResults and drops the identity bonus on fresh chain reads.
-  resetToVerified()
-  const chainOnlyPeer: PeerInfo = {
-    peerId,
-    providers: ['openai'],
-    lastSeen: recent + 2_000,
-    metadata: makeMetadata(undefined),
-    onChainAgentId: 9,
-    onChainChannelCount: 40,
-    onChainTotalVolumeUsdcMicros: 100_000_000,
-    onChainUsageEpoch: 22,
-    onChainUsageShareBps: 100,
-    onChainPoolPowerShareBps: 200,
-    onChainWashFlagged: false,
-    onChainStatsFetchedAt: recent + 2_000,
+  // Authoritative unregistered clears stale on-chain snapshot and verdicts, retaining only valid off-chain identity score.
+  {
+    const { now, peerId, makeMetadata, proxy } = makeSeededMergeFixture()
+    ;(proxy as any)._replacePeers([{
+      peerId,
+      providers: ['openai'],
+      lastSeen: now + 1_000,
+      metadata: makeMetadata({ github: [{ username: 'octocat', repository: 'proof' }] }),
+      onChainStatsCleared: 'unregistered',
+      onChainStatsSeq: 2,
+    }])
+    const afterUnregWithId = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
+    assert.equal(afterUnregWithId.onChainStatsCleared, undefined)
+    assert.equal(afterUnregWithId.onChainStatsFetchedAt, undefined)
+    assert.equal(afterUnregWithId.onChainAgentId, undefined)
+    assert.equal(afterUnregWithId.onChainDiffServices, undefined)
+    assert.equal(afterUnregWithId.trust?.power, null)
+    assert.equal(afterUnregWithId.trust?.usage, null)
+    assert.equal(afterUnregWithId.trust?.identity?.kind, 'github')
+    assert.ok((afterUnregWithId.onChainReputationScore ?? 0) > 0 && (afterUnregWithId.onChainReputationScore ?? 100) <= 20)
   }
-  const chainOnlyTrust = applyTrustScore(chainOnlyPeer, recent + 2_000)!
-  assert.ok(chainOnlyTrust.score < 60, `expected chain-only score < 60, got ${chainOnlyTrust.score}`)
+})
 
-  ;(proxy as any)._replacePeers([chainOnlyPeer])
-  const afterWithdraw = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
-  assert.equal(afterWithdraw.metadata?.verifications, undefined)
-  assert.equal(afterWithdraw.verificationResults, undefined)
-  assert.equal(afterWithdraw.trust?.identity, null)
-  assert.equal(afterWithdraw.onChainReputationScore, chainOnlyTrust.score)
+test('BuyerProxy._replacePeers drops identity bonuses when claims are withdrawn or replaced, and preserves live verification multipliers on identity updates', () => {
+  // Withdrawing verifications in new metadata clears verificationResults and drops the identity bonus on fresh chain reads.
+  {
+    const { now, peerId, makeMetadata, proxy } = makeSeededMergeFixture()
+    const chainOnlyPeer: PeerInfo = {
+      peerId,
+      providers: ['openai'],
+      lastSeen: now + 2_000,
+      metadata: makeMetadata(undefined),
+      onChainAgentId: 9,
+      onChainChannelCount: 40,
+      onChainTotalVolumeUsdcMicros: 100_000_000,
+      onChainUsageEpoch: 22,
+      onChainUsageShareBps: 100,
+      onChainPoolPowerShareBps: 200,
+      onChainWashFlagged: false,
+      onChainStatsFetchedAt: now + 2_000,
+    }
+    const chainOnlyTrust = applyTrustScore(chainOnlyPeer, now + 2_000)!
+    assert.ok(chainOnlyTrust.score < 60, `expected chain-only score < 60, got ${chainOnlyTrust.score}`)
 
-  // 4. Replacing verifications with a different claim clears stale verificationResults immediately even on a partial update.
-  resetToVerified()
-  ;(proxy as any)._replacePeers([{
-    peerId,
-    providers: ['openai'],
-    lastSeen: recent + 3_000,
-    metadata: makeMetadata({ github: [{ username: 'different-user', repository: 'proof' }] }),
-  }])
-  const afterReplaceClaim = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
-  assert.equal(afterReplaceClaim.verificationResults, undefined)
-  assert.equal(afterReplaceClaim.trust?.identity, null)
-  assert.ok((afterReplaceClaim.onChainReputationScore ?? 100) < 60, `expected score without old identity bonus, got ${afterReplaceClaim.onChainReputationScore}`)
+    ;(proxy as any)._replacePeers([chainOnlyPeer])
+    const afterWithdraw = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
+    assert.equal(afterWithdraw.metadata?.verifications, undefined)
+    assert.equal(afterWithdraw.verificationResults, undefined)
+    assert.equal(afterWithdraw.trust?.identity, null)
+    assert.equal(afterWithdraw.onChainReputationScore, chainOnlyTrust.score)
+  }
 
-  // 5. Off-chain-only score (no onChainStatsFetchedAt) must NOT carry into an unscored refresh during an RPC outage.
+  // Replacing verifications with a different claim clears stale verificationResults immediately even on a partial update.
+  {
+    const { now, peerId, makeMetadata, proxy } = makeSeededMergeFixture()
+    ;(proxy as any)._replacePeers([{
+      peerId,
+      providers: ['openai'],
+      lastSeen: now + 3_000,
+      metadata: makeMetadata({ github: [{ username: 'different-user', repository: 'proof' }] }),
+    }])
+    const afterReplaceClaim = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
+    assert.equal(afterReplaceClaim.verificationResults, undefined)
+    assert.equal(afterReplaceClaim.trust?.identity, null)
+    assert.ok((afterReplaceClaim.onChainReputationScore ?? 100) < 60, `expected score without old identity bonus, got ${afterReplaceClaim.onChainReputationScore}`)
+  }
+
+  // An identity update carrying cached chain signals without verification verdicts must keep prev's live verification multiplier.
+  {
+    const { now, peerId, makeMetadata, verifiedPeer } = makeSeededMergeFixture()
+    const penalizedPeer: PeerInfo = {
+      ...verifiedPeer,
+      verificationResults: undefined,
+      onChainVerificationStatus: { sameCount: 0, diffCount: 1, pointsMultiplierBps: 5_000 },
+      onChainVerificationFetchedAt: now - 1_000,
+    }
+    applyTrustScore(penalizedPeer, now)
+    assert.equal(penalizedPeer.trust?.verification?.multiplierBps, 5_000)
+
+    const proxy = makeBuyerProxyWithPeers([penalizedPeer], [penalizedPeer], permissiveRouter())
+    ;(proxy as any)._mergeStateFile = async () => true
+    ;(proxy as any)._replacePeers([penalizedPeer])
+
+    const identityUpdateWithoutVerdicts: PeerInfo = {
+      ...verifiedPeer,
+      lastSeen: now,
+      metadata: makeMetadata({ github: [{ username: 'octocat', repository: 'proof' }] }),
+      verificationResults: makeVerifiedGithubResults(peerId, now),
+      onChainDiffServices: undefined,
+      onChainVerificationStatus: undefined,
+      onChainVerificationFetchedAt: undefined,
+    }
+    applyTrustScore(identityUpdateWithoutVerdicts, now)
+    assert.ok((identityUpdateWithoutVerdicts.onChainReputationScore ?? 0) > 60)
+
+    ;(proxy as any)._replacePeers([identityUpdateWithoutVerdicts])
+    const merged = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
+    assert.equal(merged.onChainVerificationStatus?.pointsMultiplierBps, 5_000)
+    assert.equal(merged.trust?.verification?.multiplierBps, 5_000)
+    assert.equal(merged.trust?.identity?.kind, 'github')
+    assert.ok((merged.onChainReputationScore ?? 100) < 60, `expected halved trust < 60, got ${merged.onChainReputationScore}`)
+  }
+})
+
+test('BuyerProxy._replacePeers does not carry off-chain-only scores into unscored refreshes during an RPC outage', () => {
+  const recent = Date.now()
+  const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter())
+  ;(proxy as any)._mergeStateFile = async () => true
+
   const unregPeerId = 'e'.repeat(40) as PeerInfo['peerId']
   ;(proxy as any)._replacePeers([{
     peerId: unregPeerId,
@@ -6179,14 +6324,14 @@ test('BuyerProxy._replacePeers clears cached trust on authoritative unauthorized
   const afterUnscoredRefresh = ((proxy as any)._cachedPeers as PeerInfo[]).find((p) => p.peerId === unregPeerId)!
   assert.equal(afterUnscoredRefresh.onChainReputationScore, undefined)
   assert.equal(afterUnscoredRefresh.trust, undefined)
+})
 
-  // 6. Confirmed wash-trading flag on an incomplete update zeroes cached verified trust immediately,
-  // and a cold wash-flagged peer (no onChainStatsFetchedAt) stays at 0 across an unscored RPC-outage refresh.
-  resetToVerified()
+test('BuyerProxy._replacePeers zeroes cached verified trust on wash verdicts and keeps cold wash-flagged peers at 0 across outages', () => {
+  const { now, peerId, makeMetadata, verifiedPeer, proxy } = makeSeededMergeFixture()
   ;(proxy as any)._replacePeers([{
     peerId,
     providers: ['openai'],
-    lastSeen: recent + 6_000,
+    lastSeen: now + 6_000,
     metadata: makeMetadata({ github: [{ username: 'octocat', repository: 'proof' }] }),
     onChainWashFlagged: true,
     onChainWashShareBps: 5_000,
@@ -6203,7 +6348,7 @@ test('BuyerProxy._replacePeers clears cached trust on authoritative unauthorized
   ;(proxy as any)._replacePeers([{
     peerId: coldWashId,
     providers: ['openai'],
-    lastSeen: recent,
+    lastSeen: now,
     onChainWashFlagged: true,
     onChainWashShareBps: 4_000,
     onChainStatsSeq: 1,
@@ -6216,13 +6361,19 @@ test('BuyerProxy._replacePeers clears cached trust on authoritative unauthorized
   ;(proxy as any)._replacePeers([{
     peerId: coldWashId,
     providers: ['openai'],
-    lastSeen: recent + 1_000,
+    lastSeen: now + 1_000,
   }])
   const coldWashDuringOutage = ((proxy as any)._cachedPeers as PeerInfo[]).find((p) => p.peerId === coldWashId)!
   assert.equal(coldWashDuringOutage.onChainWashFlagged, true)
   assert.equal(coldWashDuringOutage.onChainReputationScore, 0)
+})
 
-  // 7. Monotonic onChainStatsSeq guards out-of-order snapshots, clears, and wash verdicts on the same contract.
+test('BuyerProxy._replacePeers uses onChainStatsSeq to reject out-of-order snapshots, clears, and wash verdicts', () => {
+  const recent = Date.now()
+  const contract = '0x' + '3'.repeat(40)
+  const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter())
+  ;(proxy as any)._mergeStateFile = async () => true
+
   const racePeerId = 'f'.repeat(40) as PeerInfo['peerId']
   const raceMeta = makeVerifiedGithubPeerMetadata(racePeerId, recent, { sellerContract: contract })
   ;(proxy as any)._replacePeers([{
@@ -6346,8 +6497,10 @@ test('BuyerProxy._replacePeers clears cached trust on authoritative unauthorized
   assert.equal(afterNewerWash.onChainWashFlagged, true)
   assert.equal(afterNewerWash.onChainReputationScore, 0)
   assert.equal(afterNewerWash.trust?.washFlagged, true)
+})
 
-  // 8. When settlement is disabled (configured: false), normal discovery refreshes keep verified identity trust.
+test('BuyerProxy._replacePeers keeps verified identity trust across normal refreshes when settlement is disabled', () => {
+  const recent = Date.now()
   const noSettlementPeerId = 'b'.repeat(40) as PeerInfo['peerId']
   const noSettlementMeta = makeVerifiedGithubPeerMetadata(noSettlementPeerId, recent, {
     verifications: { github: [{ username: 'octocat', repository: 'proof' }] },

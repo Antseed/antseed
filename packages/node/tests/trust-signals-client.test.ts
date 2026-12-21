@@ -135,6 +135,16 @@ describe('TrustSignalsClient', () => {
       expect(result.signals.has(SELLER_B), `${label}: keep healthy seller`).toBe(true);
     }
 
+    // Even for an unregistered seller (agentId === 0), an unread configured wash-trading
+    // verdict must omit the seller from both `signals` and `unregistered`.
+    const unregWashFailed = await new TrustSignalsClient(
+      fakeProvider(true, (method, seller) => method === 'isProvenWashTrader' && seller === SELLER_C).provider,
+      addresses,
+    ).readWithMisses([SELLER_A, SELLER_C]);
+    expect(unregWashFailed.signals.has(SELLER_C)).toBe(false);
+    expect(unregWashFailed.unregistered.has(SELLER_C)).toBe(false);
+    expect(unregWashFailed.signals.has(SELLER_A)).toBe(true);
+
     // Confirmed wash-trading verdict in Round 1 is preserved in `washFlagged` even when
     // currentEpoch or Round 2 fails for that seller.
     const washedNoEpoch = await new TrustSignalsClient(

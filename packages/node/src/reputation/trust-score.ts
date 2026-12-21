@@ -68,7 +68,7 @@ export const SHARE_CURVE_RANGE = 1_000;
  * across partial metadata/verification updates for the same seller contract, and
  * cleared on contract rotation or authoritative negative on-chain outcomes.
  */
-export const ON_CHAIN_SNAPSHOT_FIELDS = [
+const ON_CHAIN_SNAPSHOT_FIELDS = [
   'onChainStatsFetchedAt',
   'onChainAgentId',
   'onChainChannelCount',
@@ -90,17 +90,34 @@ export const ON_CHAIN_SNAPSHOT_FIELDS = [
 ] as const satisfies readonly (keyof PeerInfo)[];
 
 /** On-chain model-verification verdict fields tied to the seller's agent id. */
-export const ON_CHAIN_VERDICT_FIELDS = [
+const ON_CHAIN_VERDICT_FIELDS = [
   'onChainDiffServices',
   'onChainSameServices',
   'onChainVerificationStatus',
   'onChainVerificationFetchedAt',
 ] as const satisfies readonly (keyof PeerInfo)[];
 
+function copyPeerFields<K extends keyof PeerInfo>(target: PeerInfo, source: PeerInfo, fields: readonly K[]): void {
+  for (const field of fields) {
+    if (source[field] !== undefined) target[field] = source[field];
+    else delete target[field];
+  }
+}
+
 /** Normalized lowercase `sellerContract` (without `0x` prefix), or `null` when unset. */
 export function peerSellerContract(peer: Pick<PeerInfo, 'metadata'>): string | null {
   const contract = peer.metadata?.sellerContract;
   return contract ? contract.toLowerCase().replace(/^0x/, '') : null;
+}
+
+/** Copy all chain-derived trust snapshot fields from `source` to `target`, deleting any absent on `source`. */
+export function copyOnChainSnapshot(target: PeerInfo, source: PeerInfo): void {
+  copyPeerFields(target, source, ON_CHAIN_SNAPSHOT_FIELDS);
+}
+
+/** Copy all on-chain model-verification verdict fields from `source` to `target`, deleting any absent on `source`. */
+export function copyOnChainVerdicts(target: PeerInfo, source: PeerInfo): void {
+  copyPeerFields(target, source, ON_CHAIN_VERDICT_FIELDS);
 }
 
 /** Clear all chain-derived stats, verdicts, and trust score fields from a peer. */

@@ -26,9 +26,9 @@ import {
   isRequestFreeByPrice,
   applyTrustScore,
   clearOnChainTrustFields,
+  copyOnChainSnapshot,
+  copyOnChainVerdicts,
   peerSellerContract,
-  ON_CHAIN_SNAPSHOT_FIELDS,
-  ON_CHAIN_VERDICT_FIELDS,
   externalVerificationClaimsKey,
   decodeSweepRequest,
   faultAttributionOf,
@@ -819,7 +819,6 @@ type LatestOnChainState = {
   sellerContract: string | null
   seq?: number
   cleared?: 'unregistered' | 'unauthorized'
-  fetchedAt?: number
 }
 
 function hasRawOnChainSignals(peer: PeerInfo): boolean {
@@ -866,8 +865,8 @@ function mergeOnChainTrust(
       return
     }
     if (prevHasChainStats) {
-      for (const field of ON_CHAIN_SNAPSHOT_FIELDS) copyField(prev, field)
-      for (const field of ON_CHAIN_VERDICT_FIELDS) copyField(prev, field)
+      copyOnChainSnapshot(mergedPeer, prev)
+      copyOnChainVerdicts(mergedPeer, prev)
       if (hasRawOnChainSignals(mergedPeer)) {
         applyTrustScore(mergedPeer, now)
       }
@@ -948,20 +947,27 @@ function mergeOnChainTrust(
       latestStateByPeer.set(peer.peerId, {
         sellerContract: currentContract,
         seq: incomingSeq ?? sameContractTracked?.seq,
-        fetchedAt: incomingFetchedAt,
       })
     }
-    for (const field of ON_CHAIN_SNAPSHOT_FIELDS) copyField(peer, field)
-    if (
-      sellerContractChanged
-      || (prev?.onChainAgentId !== undefined && peer.onChainAgentId !== prev.onChainAgentId)
-    ) {
-      for (const field of ON_CHAIN_VERDICT_FIELDS) copyField(peer, field)
+    copyOnChainSnapshot(mergedPeer, peer)
+    const agentIdChanged = prev?.onChainAgentId !== undefined && peer.onChainAgentId !== prev.onChainAgentId
+    if (sellerContractChanged || agentIdChanged) {
+      copyOnChainVerdicts(mergedPeer, peer)
+    }
+    const retainedPrevVerdicts = !sellerContractChanged
+      && !agentIdChanged
+      && peer.onChainVerificationFetchedAt === undefined
+      && prev !== undefined
+      && prev.onChainVerificationFetchedAt !== undefined
+    if (retainedPrevVerdicts) {
+      copyOnChainVerdicts(mergedPeer, prev)
     }
     if (
       incomingHasChainStats
-      && peer.verificationResults === undefined
-      && mergedPeer.verificationResults !== undefined
+      && (
+        (peer.verificationResults === undefined && mergedPeer.verificationResults !== undefined)
+        || retainedPrevVerdicts
+      )
       && hasRawOnChainSignals(mergedPeer)
     ) {
       applyTrustScore(mergedPeer, now)
@@ -975,13 +981,15 @@ function mergeOnChainTrust(
   }
 
   if (prev && prevHasChainStats) {
-    for (const field of ON_CHAIN_SNAPSHOT_FIELDS) copyField(prev, field)
+    copyOnChainSnapshot(mergedPeer, prev)
+    if (peer.onChainVerificationFetchedAt === undefined && prev.onChainVerificationFetchedAt !== undefined) {
+      copyOnChainVerdicts(mergedPeer, prev)
+    }
     const incomingWash = applyIncomingWashFlag(mergedPeer, peer)
     if (incomingWash && incomingSeq !== null) {
       latestStateByPeer.set(peer.peerId, {
         sellerContract: currentContract,
         seq: incomingSeq,
-        fetchedAt: prevFetchedAt,
       })
     }
     if (hasRawOnChainSignals(mergedPeer)) {
@@ -1525,8 +1533,25 @@ export function parsePersistedPeers(
     if (typeof entry.onChainWashShareBps === 'number' && Number.isFinite(entry.onChainWashShareBps)) {
       peer.onChainWashShareBps = entry.onChainWashShareBps
     }
-    if (typeof entry.onChainStatsFetchedAt === 'number' && Number.isFinite(entry.onChainStatsFetchedAt)) {
-      peer.onChainStatsFetchedAt = entry.onChainStatsFetchedAt
+    const persistedFetchedAt = typeof entry.onChainStatsFetchedAt === 'number' && Number.isFinite(entry.onChainStatsFetchedAt)
+      ? entry.onChainStatsFetchedAt
+      : undefined
+    // Older buyer.state.json files wrote `onChainStatsFetchedAt` even on partial
+    // chain reads (for example when wash or pool subcalls failed). Only trust a
+    // persisted timestamp when the row carries `onChainStatsComplete: true` or
+    // all required on-chain inputs are present.
+    const hasPersistedCompleteChainStats = entry.onChainStatsComplete === true || (
+      peer.onChainChannelCount !== undefined
+      && peer.onChainTotalVolumeUsdcMicros !== undefined
+      && typeof peer.onChainWashFlagged === 'boolean'
+      && (
+        peer.onChainUsageEpoch === undefined
+        || (peer.onChainUsageShareBps !== undefined && peer.onChainPoolPowerShareBps !== undefined)
+      )
+    )
+    const hasIncompleteTimestampedLegacyRow = persistedFetchedAt !== undefined && !hasPersistedCompleteChainStats
+    if (persistedFetchedAt !== undefined && hasPersistedCompleteChainStats) {
+      peer.onChainStatsFetchedAt = persistedFetchedAt
     }
     for (const key of ['onChainDiffServices', 'onChainSameServices'] as const) {
       const services = entry[key]
@@ -1561,11 +1586,23 @@ export function parsePersistedPeers(
     }
     // Re-score from the persisted signals rather than trusting the stored
     // number: identity evidence expires, so a cached score can go stale. When
-    // the previous run explicitly persisted an unscored peer without on-chain
-    // stats (for example during an RPC outage), keep it unscored instead of
-    // computing an off-chain identity+free-model score. When nothing scoreable
-    // was persisted, keep whatever score the row carried.
-    if (!(entry.onChainReputationScore === null && peer.onChainStatsFetchedAt === undefined)) {
+    // an unmarked legacy row has a timestamp with incomplete chain signals,
+    // drop the partial stats (keeping any confirmed wash flag) so it cannot be
+    // treated as verified across restarts. When the previous run explicitly
+    // persisted an unscored peer without on-chain stats (for example during an
+    // RPC outage), keep it unscored instead of computing an off-chain
+    // identity+free-model score. When nothing scoreable was persisted, keep
+    // whatever score the row carried.
+    if (hasIncompleteTimestampedLegacyRow) {
+      const washFlagged = peer.onChainWashFlagged === true
+      const washShareBps = peer.onChainWashShareBps
+      clearOnChainTrustFields(peer)
+      if (washFlagged) {
+        peer.onChainWashFlagged = true
+        if (washShareBps !== undefined) peer.onChainWashShareBps = washShareBps
+        applyTrustScore(peer, nowMs)
+      }
+    } else if (!(entry.onChainReputationScore === null && peer.onChainStatsFetchedAt === undefined)) {
       applyTrustScore(peer, nowMs)
     }
     peers.push(peer)
@@ -3466,6 +3503,52 @@ export class BuyerProxy {
     }, this._bgRefreshIntervalMs)
   }
 
+  private _resolvePinnedLookupPeer(found: PeerInfo, mergedFound: PeerInfo | undefined): PeerInfo {
+    if (!mergedFound) return found
+    const foundTs = found.metadata?.timestamp
+    const mergedTs = mergedFound.metadata?.timestamp
+    const foundSuperseded = typeof foundTs === 'number'
+      && Number.isFinite(foundTs)
+      && typeof mergedTs === 'number'
+      && Number.isFinite(mergedTs)
+      && foundTs < mergedTs
+    if (!foundSuperseded) return mergedFound
+
+    // `_replacePeers` preserved the newer announcement in the shared cache,
+    // but `findPeer` reached this alternate endpoint directly: build a
+    // request-local candidate that keeps `found`'s reachable endpoint and
+    // advertised offers while borrowing verified chain trust only if it
+    // belongs to the same seller contract.
+    const candidate: PeerInfo = { ...found }
+    delete candidate.onChainStatsCleared
+    delete candidate.onChainStatsSeq
+    if (found.onChainStatsCleared === 'unauthorized') {
+      clearOnChainTrustFields(candidate)
+      return candidate
+    }
+    const sameContract = peerSellerContract(found) === peerSellerContract(mergedFound)
+    if (sameContract && typeof found.onChainStatsFetchedAt !== 'number') {
+      if (typeof mergedFound.onChainStatsFetchedAt === 'number') {
+        copyOnChainSnapshot(candidate, mergedFound)
+        copyOnChainVerdicts(candidate, mergedFound)
+        if (
+          candidate.verificationResults === undefined
+          && mergedFound.verificationResults !== undefined
+          && externalVerificationClaimsKey(found) === externalVerificationClaimsKey(mergedFound)
+        ) {
+          candidate.verificationResults = mergedFound.verificationResults
+        }
+        if (hasRawOnChainSignals(candidate)) {
+          applyTrustScore(candidate, this._now())
+        }
+      } else if (mergedFound.onChainWashFlagged === true) {
+        applyIncomingWashFlag(candidate, mergedFound)
+        applyTrustScore(candidate, this._now())
+      }
+    }
+    return candidate
+  }
+
   private _mergeDiscoveredPeer(peer: PeerInfo, prev: PeerInfo | undefined, now: number): PeerInfo {
     const settlementDisabled = this._isSettlementDisabled()
     if (!prev) {
@@ -3620,6 +3703,7 @@ export class BuyerProxy {
         onChainSybilRisk: p.onChainSybilRisk ?? null,
         onChainSybilFlags: p.onChainSybilFlags ?? null,
         onChainStatsFetchedAt: p.onChainStatsFetchedAt ?? null,
+        ...(typeof p.onChainStatsFetchedAt === 'number' ? { onChainStatsComplete: true } : {}),
         // Services with a live DIFF verdict on AntseedVerificationResults; their
         // effective reputation keeps 10%.
         onChainDiffServices: p.onChainDiffServices ?? null,
@@ -6166,7 +6250,7 @@ export class BuyerProxy {
       const found = await this._node.findPeer(pinnedPeerId).catch(() => null)
       if (found) {
         const [mergedFound] = this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)])
-        const resolvedFound = mergedFound ?? found
+        const resolvedFound = this._resolvePinnedLookupPeer(found, mergedFound)
         discoveredPeers = [resolvedFound, ...discoveredPeers.filter((peer) => peer.peerId !== resolvedFound.peerId)]
         ;({ candidatePeers: routingPeers, routePlanByPeerId: routingPlans } = selectPeers(discoveredPeers))
         pinnedDiscovered = true

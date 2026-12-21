@@ -200,19 +200,20 @@ function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): 
   delete p.onChainStatsCleared;
 }
 
+type WashVerdict = { shareBps?: number };
+
 /** Apply a confirmed wash-trading verdict onto a peer. */
-function applyConfirmedWashFlag(p: PeerInfo, wash: { shareBps?: number }): void {
+function applyConfirmedWashFlag(p: PeerInfo, wash: WashVerdict): void {
   p.onChainWashFlagged = true;
   if (wash.shareBps !== undefined) p.onChainWashShareBps = wash.shareBps;
 }
 
-type OnChainStatsCacheEntry = {
-  signals: TrustSignals | null;
-  fetchedAt: number;
-  sellerContract: string | null;
-  seq: number;
-  washFlagged?: { shareBps?: number };
-};
+type OnChainStatsCacheBase = { sellerContract: string | null; seq: number };
+type OnChainStatsCacheEntry = OnChainStatsCacheBase & (
+  | { kind: 'snapshot'; signals: TrustSignals; fetchedAt: number }
+  | { kind: 'unregistered'; fetchedAt: number; washFlagged?: WashVerdict }
+  | { kind: 'wash-only'; washFlagged: WashVerdict }
+);
 
 type ExternalVerificationInFlight = {
   target: PeerInfo;
@@ -752,8 +753,8 @@ export class AntseedNode extends EventEmitter {
   private _onChainStatsCache = new Map<PeerId, OnChainStatsCacheEntry>();
   /** Monotonic per-process sequence assigned when starting an on-chain trust read. */
   private _nextOnChainReadSeq = 0;
-  /** Latest on-chain trust read sequence started per peer, to drop stale overlapping reads. */
-  private _latestPeerReadSeq = new Map<PeerId, number>();
+  /** Latest authoritative on-chain trust read sequence committed per peer. */
+  private _latestCommittedReadSeq = new Map<PeerId, number>();
   /** Latest signed `metadata.timestamp` observed per peer, to ignore superseded async updates. */
   private _latestPeerAnnouncementTs = new Map<PeerId, number>();
   /** Serializes non-blocking external claim verification for discovered peers. */
@@ -1165,7 +1166,7 @@ export class AntseedNode extends EventEmitter {
     this._verificationSignalsClient = null;
     this._verificationStatusCache.clear();
     this._onChainStatsCache.clear();
-    this._latestPeerReadSeq.clear();
+    this._latestCommittedReadSeq.clear();
     this._latestPeerAnnouncementTs.clear();
     for (const entry of this._externalVerificationInFlight.values()) {
       entry.resolve(null);
@@ -1325,18 +1326,30 @@ export class AntseedNode extends EventEmitter {
     });
   }
 
+  private _getFreshExternalVerification(
+    peerId: PeerId,
+    claimsKey: string,
+    nowMs: number,
+  ): PeerVerificationResults | undefined {
+    const cached = this._externalVerificationCache.get(peerId);
+    if (
+      cached
+      && cached.claimsKey === claimsKey
+      && nowMs - cached.checkedAtMs < EXTERNAL_VERIFICATION_RESULT_TTL_MS
+    ) {
+      return cached.results;
+    }
+    return undefined;
+  }
+
   private _attachCachedExternalVerificationResults(peers: PeerInfo[]): void {
     const nowMs = Date.now();
     for (const peer of peers) {
       const claimsKey = externalVerificationClaimsKey(peer);
       if (!claimsKey) continue;
-      const cached = this._externalVerificationCache.get(peer.peerId);
-      if (
-        cached
-        && cached.claimsKey === claimsKey
-        && nowMs - cached.checkedAtMs < EXTERNAL_VERIFICATION_RESULT_TTL_MS
-      ) {
-        peer.verificationResults = cached.results;
+      const results = this._getFreshExternalVerification(peer.peerId, claimsKey, nowMs);
+      if (results) {
+        peer.verificationResults = results;
         if (!this._trustSignalsClient) {
           applyTrustScore(peer);
         }
@@ -1376,12 +1389,7 @@ export class AntseedNode extends EventEmitter {
         this._updateInFlightVerificationTarget(existing, peer);
         continue;
       }
-      const cached = this._externalVerificationCache.get(peer.peerId);
-      if (
-        cached
-        && cached.claimsKey === claimsKey
-        && nowMs - cached.checkedAtMs < EXTERNAL_VERIFICATION_RESULT_TTL_MS
-      ) {
+      if (this._getFreshExternalVerification(peer.peerId, claimsKey, nowMs)) {
         continue;
       }
       let resolve!: (results: PeerVerificationResults | null) => void;
@@ -1518,14 +1526,14 @@ export class AntseedNode extends EventEmitter {
     return latest !== undefined && ts < latest;
   }
 
-  private _startOnChainReadSeq(peerId: PeerId): number {
-    const seq = ++this._nextOnChainReadSeq;
-    if (!this._latestPeerReadSeq.has(peerId) && this._latestPeerReadSeq.size >= ON_CHAIN_STATS_CACHE_MAX_ENTRIES) {
-      const oldest = this._latestPeerReadSeq.keys().next().value;
-      if (oldest !== undefined) this._latestPeerReadSeq.delete(oldest);
+  private _recordCommittedReadSeq(peerId: PeerId, readSeq: number): void {
+    const prev = this._latestCommittedReadSeq.get(peerId);
+    if (prev !== undefined && readSeq <= prev) return;
+    if (prev === undefined && this._latestCommittedReadSeq.size >= ON_CHAIN_STATS_CACHE_MAX_ENTRIES) {
+      const oldest = this._latestCommittedReadSeq.keys().next().value;
+      if (oldest !== undefined) this._latestCommittedReadSeq.delete(oldest);
     }
-    this._latestPeerReadSeq.set(peerId, seq);
-    return seq;
+    this._latestCommittedReadSeq.set(peerId, readSeq);
   }
 
   /** True when trust/operator reads share the monitored settlement RPC rather than a custom readProvider. */
@@ -1538,6 +1546,26 @@ export class AntseedNode extends EventEmitter {
     return cached && cached.sellerContract === peerSellerContract(peer) ? cached : undefined;
   }
 
+  private _applyVerificationStatusFields(
+    peer: PeerInfo,
+    services: readonly string[],
+    entry: { diffServices: string[]; sameServices: string[]; agent?: ServiceVerdicts['agent']; fetchedAt: number },
+  ): void {
+    peer.onChainDiffServices = entry.diffServices.filter((service) => services.includes(service));
+    peer.onChainSameServices = entry.sameServices.filter((service) => services.includes(service));
+    if (entry.agent) peer.onChainVerificationStatus = { ...entry.agent };
+    else delete peer.onChainVerificationStatus;
+    peer.onChainVerificationFetchedAt = entry.fetchedAt;
+  }
+
+  private _applyCachedVerificationStatusForAgent(peer: PeerInfo, nowMs = Date.now()): void {
+    const agentId = peer.onChainAgentId;
+    if (typeof agentId !== 'number' || !Number.isSafeInteger(agentId) || agentId <= 0) return;
+    const entry = this._verificationStatusCache.get(agentId);
+    if (!entry || nowMs - entry.fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS) return;
+    this._applyVerificationStatusFields(peer, advertisedVerificationKeys(peer), entry);
+  }
+
   /**
    * Recompute trust after external claim verification completes. When on-chain
    * trust reads are enabled, only score once this peer has a confirmed on-chain
@@ -1547,21 +1575,26 @@ export class AntseedNode extends EventEmitter {
   private _applyTrustAfterExternalVerification(peer: PeerInfo): void {
     if (peer.onChainStatsCleared === 'unauthorized') return;
     if (!this._trustSignalsClient || typeof peer.onChainStatsFetchedAt === 'number') {
+      if (typeof peer.onChainVerificationFetchedAt !== 'number') {
+        this._applyCachedVerificationStatusForAgent(peer);
+      }
       applyTrustScore(peer);
       return;
     }
     const cached = this._cachedOnChainStatsForPeer(peer);
     if (!cached) return;
-    if (cached.signals) {
+    if (cached.kind === 'snapshot') {
       applyTrustSignals(peer, cached.signals, cached.fetchedAt);
-      if (typeof cached.seq === 'number') peer.onChainStatsSeq = cached.seq;
+      this._applyCachedVerificationStatusForAgent(peer);
+      peer.onChainStatsSeq = cached.seq;
       applyTrustScore(peer);
-    } else if (cached.washFlagged) {
+    } else if (cached.kind === 'wash-only') {
       applyConfirmedWashFlag(peer, cached.washFlagged);
-      if (typeof cached.seq === 'number') peer.onChainStatsSeq = cached.seq;
+      peer.onChainStatsSeq = cached.seq;
       applyTrustScore(peer);
-    } else if (cached.fetchedAt > 0 && Date.now() - cached.fetchedAt < ON_CHAIN_STATS_MISS_TTL_MS) {
-      if (typeof cached.seq === 'number') peer.onChainStatsSeq = cached.seq;
+    } else if (cached.washFlagged || Date.now() - cached.fetchedAt < ON_CHAIN_STATS_MISS_TTL_MS) {
+      if (cached.washFlagged) applyConfirmedWashFlag(peer, cached.washFlagged);
+      peer.onChainStatsSeq = cached.seq;
       applyTrustScore(peer);
     }
   }
@@ -1651,6 +1684,7 @@ export class AntseedNode extends EventEmitter {
     const nowMs = Date.now();
     const targets: Array<{ peer: PeerInfo; agentId: number; services: string[] }> = [];
     for (const peer of peers) {
+      if (this._isSupersededAnnouncement(peer)) continue;
       const agentId = peer.onChainAgentId;
       if (typeof agentId !== 'number' || !Number.isSafeInteger(agentId) || agentId <= 0) continue;
       const services = advertisedVerificationKeys(peer);
@@ -1659,11 +1693,7 @@ export class AntseedNode extends EventEmitter {
     }
     if (targets.length === 0) return;
     const apply = (peer: PeerInfo, services: readonly string[], entry: { diffServices: string[]; sameServices: string[]; agent?: ServiceVerdicts['agent']; fetchedAt: number }): void => {
-      peer.onChainDiffServices = entry.diffServices.filter((service) => services.includes(service));
-      peer.onChainSameServices = entry.sameServices.filter((service) => services.includes(service));
-      if (entry.agent) peer.onChainVerificationStatus = { ...entry.agent };
-      else delete peer.onChainVerificationStatus;
-      peer.onChainVerificationFetchedAt = entry.fetchedAt;
+      this._applyVerificationStatusFields(peer, services, entry);
       // The trust score carries the verification multiplier: recompute it from its parts.
       applyTrustScore(peer);
     };
@@ -1735,46 +1765,52 @@ export class AntseedNode extends EventEmitter {
     const monitoredRpc = this._trustReadsUseMonitoredRpc() ? this._rpcHealth : null;
     let hadRpcFailure = false;
 
-    const applyResolved = (p: PeerInfo, entry: OnChainStatsCacheEntry): void => {
-      if (entry.signals) {
+    const applyResolved = (
+      p: PeerInfo,
+      entry: Extract<OnChainStatsCacheEntry, { kind: 'snapshot' | 'unregistered' }>,
+    ): void => {
+      if (entry.kind === 'snapshot') {
         applyTrustSignals(p, entry.signals, entry.fetchedAt);
       } else {
         clearOnChainTrustFields(p);
         p.onChainStatsCleared = 'unregistered';
         if (entry.washFlagged) applyConfirmedWashFlag(p, entry.washFlagged);
       }
-      if (typeof entry.seq === 'number') p.onChainStatsSeq = entry.seq;
+      p.onChainStatsSeq = entry.seq;
       peersWithCompleteStats.add(p);
     };
 
     const restoreCachedSnapshot = (p: PeerInfo): void => {
       const previous = this._cachedOnChainStatsForPeer(p);
       if (!previous) return;
-      if (previous.signals) {
+      if (previous.kind === 'snapshot') {
         applyResolved(p, previous);
       } else if (previous.washFlagged) {
         applyConfirmedWashFlag(p, previous.washFlagged);
-        if (typeof previous.seq === 'number') p.onChainStatsSeq = previous.seq;
+        p.onChainStatsSeq = previous.seq;
         peersWithCompleteStats.add(p);
       }
     };
 
     const isStaleRead = (p: PeerInfo, readSeq: number): boolean =>
-      this._isSupersededAnnouncement(p) || (this._latestPeerReadSeq.get(p.peerId) ?? 0) > readSeq;
+      this._isSupersededAnnouncement(p) || (this._latestCommittedReadSeq.get(p.peerId) ?? 0) > readSeq;
 
     try {
       for (const p of peers) {
+        if (this._isSupersededAnnouncement(p)) continue;
         if (typeof p.onChainStatsFetchedAt === 'number' && nowMs - p.onChainStatsFetchedAt < ON_CHAIN_STATS_TTL_MS) {
           peersWithCompleteStats.add(p);
           continue;
         }
         const cached = this._cachedOnChainStatsForPeer(p);
         // A changed seller contract resolves to another address: read again.
-        // Wash-only cold entries have fetchedAt === 0 so they always retry.
-        const cacheTtlMs = cached?.signals ? ON_CHAIN_STATS_TTL_MS : ON_CHAIN_STATS_MISS_TTL_MS;
-        if (cached && cached.fetchedAt > 0 && nowMs - cached.fetchedAt < cacheTtlMs) {
-          applyResolved(p, cached);
-          continue;
+        // Wash-only entries carry no complete snapshot so they always retry.
+        if (cached && cached.kind !== 'wash-only') {
+          const cacheTtlMs = cached.kind === 'snapshot' ? ON_CHAIN_STATS_TTL_MS : ON_CHAIN_STATS_MISS_TTL_MS;
+          if (nowMs - cached.fetchedAt < cacheTtlMs) {
+            applyResolved(p, cached);
+            continue;
+          }
         }
         toResolve.push(p);
       }
@@ -1787,7 +1823,7 @@ export class AntseedNode extends EventEmitter {
       }
       const toRead = toResolve.map((peer) => ({
         peer,
-        readSeq: this._startOnChainReadSeq(peer.peerId),
+        readSeq: ++this._nextOnChainReadSeq,
       }));
       const stale: Array<{ peer: PeerInfo; address: string; readSeq: number }> = [];
       // Resolving a seller contract's operator is an eth_call per peer (cached
@@ -1804,6 +1840,7 @@ export class AntseedNode extends EventEmitter {
           // Permanent peer-not-authorized is not an RPC outage and must not keep
           // a cached snapshot from an earlier authorization.
           if (err instanceof SellerAuthorizationError && err.code === 'peer-not-authorized') {
+            this._recordCommittedReadSeq(p.peerId, readSeq);
             this._onChainStatsCache.delete(p.peerId);
             clearOnChainTrustFields(p);
             p.onChainStatsCleared = 'unauthorized';
@@ -1817,11 +1854,9 @@ export class AntseedNode extends EventEmitter {
       if (stale.length === 0) {
         return;
       }
-      let signals: Map<string, TrustSignals>;
-      let unregistered: Set<string>;
-      let washFlagged: Map<string, { shareBps?: number }> | undefined;
+      let batch: Awaited<ReturnType<TrustSignalsClient['readWithMisses']>>;
       try {
-        ({ signals, unregistered, washFlagged } = await client.readWithMisses([...new Set(stale.map((entry) => entry.address))]));
+        batch = await client.readWithMisses([...new Set(stale.map((entry) => entry.address))]);
       } catch (err) {
         debugWarn(`[Node] On-chain trust signal read failed: ${err instanceof Error ? err.message : err}`);
         for (const { peer: p, readSeq } of stale) {
@@ -1830,12 +1865,13 @@ export class AntseedNode extends EventEmitter {
         hadRpcFailure = true;
         return;
       }
+      const { signals, unregistered, washFlagged } = batch;
       const fetchedAt = Date.now();
       this._pruneOnChainStatsCache(fetchedAt);
       for (const { peer: p, address, readSeq } of stale) {
         if (isStaleRead(p, readSeq)) continue;
         const read = signals.get(address);
-        const flagged = washFlagged?.get(address);
+        const flagged = washFlagged.get(address);
         if (!read && !unregistered.has(address)) {
           // The read failed or returned incomplete data: nothing is cached as
           // fresh so the next pass retries it, and a previous snapshot is still shown.
@@ -1846,21 +1882,21 @@ export class AntseedNode extends EventEmitter {
             // when other scoring reads failed, without refreshing the snapshot TTL.
             applyConfirmedWashFlag(p, flagged);
             p.onChainStatsSeq = readSeq;
+            this._recordCommittedReadSeq(p.peerId, readSeq);
             const previous = this._cachedOnChainStatsForPeer(p);
-            if (previous) {
-              previous.washFlagged = flagged;
-              previous.seq = readSeq;
-              if (previous.signals) {
-                previous.signals = {
+            if (previous?.kind === 'snapshot') {
+              this._onChainStatsCache.set(p.peerId, {
+                ...previous,
+                seq: readSeq,
+                signals: {
                   ...previous.signals,
                   washFlagged: true,
                   ...(flagged.shareBps !== undefined ? { washShareBps: flagged.shareBps } : {}),
-                };
-              }
+                },
+              });
             } else {
               this._onChainStatsCache.set(p.peerId, {
-                signals: null,
-                fetchedAt: 0,
+                kind: 'wash-only',
                 sellerContract: peerSellerContract(p),
                 seq: readSeq,
                 washFlagged: flagged,
@@ -1870,14 +1906,22 @@ export class AntseedNode extends EventEmitter {
           }
           continue;
         }
-        const resolved = read ?? null;
-        const entry: OnChainStatsCacheEntry = {
-          signals: resolved,
-          fetchedAt,
-          sellerContract: peerSellerContract(p),
-          seq: readSeq,
-          ...(resolved === null && flagged ? { washFlagged: flagged } : {}),
-        };
+        const entry: Extract<OnChainStatsCacheEntry, { kind: 'snapshot' | 'unregistered' }> = read
+          ? {
+            kind: 'snapshot',
+            signals: read,
+            fetchedAt,
+            sellerContract: peerSellerContract(p),
+            seq: readSeq,
+          }
+          : {
+            kind: 'unregistered',
+            fetchedAt,
+            sellerContract: peerSellerContract(p),
+            seq: readSeq,
+            ...(flagged ? { washFlagged: flagged } : {}),
+          };
+        this._recordCommittedReadSeq(p.peerId, readSeq);
         this._onChainStatsCache.set(p.peerId, entry);
         applyResolved(p, entry);
       }
@@ -1890,7 +1934,9 @@ export class AntseedNode extends EventEmitter {
   private _pruneOnChainStatsCache(nowMs: number): void {
     if (this._onChainStatsCache.size < ON_CHAIN_STATS_CACHE_MAX_ENTRIES) return;
     for (const [peerId, entry] of this._onChainStatsCache) {
-      if (nowMs - entry.fetchedAt >= ON_CHAIN_STATS_TTL_MS) this._onChainStatsCache.delete(peerId);
+      if (entry.kind === 'wash-only' || nowMs - entry.fetchedAt >= ON_CHAIN_STATS_TTL_MS) {
+        this._onChainStatsCache.delete(peerId);
+      }
     }
     // Still full of fresh entries: drop the oldest insertions.
     for (const peerId of this._onChainStatsCache.keys()) {

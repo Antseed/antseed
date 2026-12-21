@@ -167,12 +167,13 @@ export class TrustSignalsClient {
       }
       const agentId = toSafeNumber(round1.value(call.agentId));
       if (agentId === undefined) continue;
-      if (agentId <= 0) {
-        unregistered.add(call.seller);
+      if (washTradingRegistry && typeof flagged !== 'boolean') {
+        // Configured wash-trading verdict unread: omit from both signals and
+        // unregistered (even when agentId === 0) so callers retain prior verdicts and retry.
         continue;
       }
-      if (washTradingRegistry && typeof flagged !== 'boolean') {
-        // Configured wash-trading verdict unread: omit from both signals and unregistered.
+      if (agentId <= 0) {
+        unregistered.add(call.seller);
         continue;
       }
       const signals: TrustSignals = { agentId };

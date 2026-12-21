@@ -44,7 +44,7 @@ function makePeer(seed: string, opts: { input: number; output: number; trust: nu
 interface Harness {
   proxy: BuyerProxy
   url: string
-  dispatched: Array<{ peerId: string; headers: Record<string, string>; body?: Uint8Array; buyerIdentity?: string; channelBinding?: string }>
+  dispatched: Array<{ peerId: string; publicAddress?: string; headers: Record<string, string>; body?: Uint8Array; buyerIdentity?: string; channelBinding?: string }>
   /** The session hash the buyer's node reports for its connection to any seller. */
   binding: { current: string | null }
 }
@@ -78,7 +78,7 @@ async function startHarness(
     router: { allowsPeerForPolicy: () => true, onResult: () => {} },
     buyerIdentities: () => [{ name: 'default', address: '0x' + '1'.repeat(40) }],
     sendRequest: async (peer: PeerInfo, request: SerializedHttpRequest, options?: { buyerIdentity?: string; channelBinding?: string }) => {
-      dispatched.push({ peerId: peer.peerId, headers: request.headers, body: request.body, buyerIdentity: options?.buyerIdentity, ...(options?.channelBinding ? { channelBinding: options.channelBinding } : {}) })
+      dispatched.push({ peerId: peer.peerId, publicAddress: peer.publicAddress, headers: request.headers, body: request.body, buyerIdentity: options?.buyerIdentity, ...(options?.channelBinding ? { channelBinding: options.channelBinding } : {}) })
       return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
     },
     ...options.nodeOverrides,
@@ -2451,4 +2451,59 @@ test('pinned-peer lookup during an RPC outage routes using the merged verified t
   assert.equal(findPeerCalls, 1)
   assert.equal(res.status, 200)
   assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [pinnedPeer.peerId])
+})
+
+test('pinned-peer fallback keeps the reachable findPeer endpoint when the cache holds a newer announcement timestamp', async (t) => {
+  const now = Date.now()
+  const contract = '0x' + '4'.repeat(40)
+  const pinnedPeerId = 'a'.repeat(40) as PeerInfo['peerId']
+  const cachedPeer: PeerInfo = {
+    ...makePeer('a', { input: 1, output: 1, trust: 74 }),
+    publicAddress: 'offline.example:9000',
+    metadata: makeVerifiedGithubPeerMetadata(pinnedPeerId, now, { sellerContract: contract }),
+    onChainAgentId: 14,
+    onChainChannelCount: 40,
+    onChainTotalVolumeUsdcMicros: 100_000_000,
+    onChainUsageEpoch: 22,
+    onChainUsageShareBps: 500,
+    onChainPoolPowerShareBps: 1_000,
+    onChainWashFlagged: false,
+    onChainStatsFetchedAt: now - 10 * 60_000,
+  }
+  applyTrustScore(cachedPeer, now)
+  const otherPeer = makePeer('b', { input: 1, output: 1, trust: 80 })
+  let findPeerCalls = 0
+  const h = await startHarness(t, [cachedPeer], { routingPreferences: prefs60 }, true, {
+    liveDiscovery: true,
+    cacheLastUpdatedAtMs: now - 10 * 60_000,
+    nodeOverrides: {
+      getPaymentsStatus: () => unreachablePaymentsStatus(now),
+      discoverPeers: async (): Promise<PeerInfo[]> => [otherPeer],
+      findPeer: async (peerId: string): Promise<PeerInfo | null> => {
+        findPeerCalls += 1
+        assert.equal(peerId, pinnedPeerId)
+        // Reachable alternate endpoint with an older metadata.timestamp and the same sellerContract.
+        return {
+          ...makePeer('a', { input: 1, output: 1, trust: 0 }),
+          publicAddress: 'reachable.example:9000',
+          metadata: makeVerifiedGithubPeerMetadata(pinnedPeerId, now - 5_000, { sellerContract: contract }),
+          onChainReputationScore: undefined,
+          onChainStatsFetchedAt: undefined,
+        }
+      },
+    },
+  })
+
+  const res = await chat(h, {
+    ...withPolicy({ minTrustScore: 60 }),
+    'x-antseed-pin-peer': pinnedPeerId,
+  })
+  assert.equal(findPeerCalls, 1)
+  assert.equal(res.status, 200)
+  assert.equal(h.dispatched[0]?.peerId, pinnedPeerId)
+  assert.equal(h.dispatched[0]?.publicAddress, 'reachable.example:9000')
+  // Shared cache still keeps the newer announcement timestamp and address.
+  const cachedAfter = ((h.proxy as any)._cachedPeers as PeerInfo[]).find((p) => p.peerId === pinnedPeerId)!
+  assert.equal(cachedAfter.metadata?.timestamp, now)
+  assert.equal(cachedAfter.publicAddress, 'offline.example:9000')
 })
