@@ -6,7 +6,7 @@ import {
   renderCanonicalRequestToOpenAIResponsesBody,
   type CanonicalLlmRequest,
 } from './canonical.js';
-import { assessCanonicalSchemas } from './schema-compatibility.js';
+import { assessCanonicalSchemas, type SchemaProblem } from './schema-compatibility.js';
 import {
   encodeJson,
   isAdapterReasoningItem,
@@ -96,16 +96,21 @@ const TARGET_PATHS: Partial<Record<ServiceApiProtocol, string>> = {
   'openai-responses': '/v1/responses',
 };
 
-export function transformRequest(
+export type ServiceApiRequestTransformOutcome =
+  | { kind: 'transformed'; result: ServiceApiRequestTransformResult }
+  | { kind: 'schema-incompatible'; problem: SchemaProblem }
+  | { kind: 'unsupported' };
+
+export function transformRequestWithOutcome(
   request: SerializedHttpRequest,
   options: ServiceApiRequestTransformOptions,
-): ServiceApiRequestTransformResult | null {
+): ServiceApiRequestTransformOutcome {
   const normalize = REQUEST_NORMALIZERS[options.from];
   const path = TARGET_PATHS[options.to];
-  if (!normalize || !path) return null;
+  if (!normalize || !path) return { kind: 'unsupported' };
 
   const body = parseJsonObject(request.body);
-  if (!body) return null;
+  if (!body) return { kind: 'unsupported' };
 
   const normalized = normalize(body);
   const streamRequested = options.streamRequested ?? normalized.stream;
@@ -121,13 +126,18 @@ export function transformRequest(
       ? repairLegacyResponsesItemIds(body)
       : null;
     return {
-      request: repairedBody ? { ...request, body: encodeJson(repairedBody) } : request,
-      ...responseMetadata,
+      kind: 'transformed',
+      result: {
+        request: repairedBody ? { ...request, body: encodeJson(repairedBody) } : request,
+        ...responseMetadata,
+      },
     };
   }
 
   const render = REQUEST_RENDERERS[options.to];
-  if (!render || assessCanonicalSchemas(body, normalized, options.from, options.to)) return null;
+  if (!render) return { kind: 'unsupported' };
+  const problem = assessCanonicalSchemas(body, normalized, options.from, options.to);
+  if (problem) return { kind: 'schema-incompatible', problem };
   const requestForRender = streamRequested === normalized.stream
     ? normalized
     : { ...normalized, stream: streamRequested };
@@ -139,14 +149,25 @@ export function transformRequest(
   }
 
   return {
-    request: {
-      ...request,
-      path,
-      headers: transformedHeaders,
-      body: encodeJson(transformedBody),
+    kind: 'transformed',
+    result: {
+      request: {
+        ...request,
+        path,
+        headers: transformedHeaders,
+        body: encodeJson(transformedBody),
+      },
+      ...responseMetadata,
     },
-    ...responseMetadata,
   };
+}
+
+export function transformRequest(
+  request: SerializedHttpRequest,
+  options: ServiceApiRequestTransformOptions,
+): ServiceApiRequestTransformResult | null {
+  const outcome = transformRequestWithOutcome(request, options);
+  return outcome.kind === 'transformed' ? outcome.result : null;
 }
 
 function requestsReasoningState(from: ServiceApiProtocol, body: Record<string, unknown>): boolean {

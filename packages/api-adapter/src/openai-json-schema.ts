@@ -1,13 +1,13 @@
 import {
   COMMON_STRICT_STRING_FORMATS,
   declaresShape,
-  isSchemaObject,
   MAX_SCHEMA_TRAVERSAL_DEPTH,
   normalizeLocalSchemaRef,
   schemaDefinitions,
   schemaTypeNames,
   type Schema,
 } from './json-schema.js';
+import { isRecord } from './utils.js';
 
 const MAX_OBJECT_DEPTH = 10;
 // OpenAI strict mode's size limits, counted across the schema and its definitions.
@@ -40,7 +40,7 @@ export function isOpenAIStrictSchema(root: Schema): boolean {
   const used = { enumValues: 0, properties: 0, characters: 0 };
   for (const key of ['$defs', 'definitions']) {
     const entries = root[key];
-    if (isSchemaObject(entries)) for (const name of Object.keys(entries)) used.characters += name.length;
+    if (isRecord(entries)) for (const name of Object.keys(entries)) used.characters += name.length;
   }
 
   function definition(pointer: string, frames: number): number | null {
@@ -60,7 +60,7 @@ export function isOpenAIStrictSchema(root: Schema): boolean {
 
   /** Object nesting at and below the node, or null when strict mode cannot enforce it. */
   function visit(node: unknown, frames: number): number | null {
-    if (!isSchemaObject(node) || frames > MAX_SCHEMA_TRAVERSAL_DEPTH || !declaresShape(node)) return null;
+    if (!isRecord(node) || frames > MAX_SCHEMA_TRAVERSAL_DEPTH || !declaresShape(node)) return null;
     for (const key of Object.keys(node)) {
       if (unsupported.has(key) || (node !== root && (key === '$defs' || key === 'definitions'))) return null;
     }
@@ -89,8 +89,8 @@ export function isOpenAIStrictSchema(root: Schema): boolean {
     if (object) {
       if (node.additionalProperties !== false) return null;
       const properties = node.properties === undefined ? {} : node.properties;
-      const requiredNames = isSchemaObject(properties) ? requiredPropertyNames(node.required, properties) : null;
-      if (!isSchemaObject(properties) || requiredNames === null) return null;
+      const requiredNames = isRecord(properties) ? requiredPropertyNames(node.required, properties) : null;
+      if (!isRecord(properties) || requiredNames === null) return null;
       for (const [name, property] of Object.entries(properties)) {
         if (!requiredNames.has(name) || !include(visit(property, frames + 1))) return null;
         used.properties++;
@@ -130,11 +130,11 @@ function requiredPropertyNames(required: unknown, properties: Record<string, unk
  * schema strict mode still cannot enforce gives null. The input is never mutated. */
 export function normalizeResponsesStrictSchema(root: Schema): Schema | null {
   function normalize(node: unknown, depth: number): unknown {
-    if (!isSchemaObject(node) || depth > MAX_SCHEMA_TRAVERSAL_DEPTH) return node;
+    if (!isRecord(node) || depth > MAX_SCHEMA_TRAVERSAL_DEPTH) return node;
     const out: Schema = { ...node };
     for (const key of ['$defs', 'definitions', 'properties']) {
       const entries = node[key];
-      if (!isSchemaObject(entries)) continue;
+      if (!isRecord(entries)) continue;
       out[key] = Object.fromEntries(Object.entries(entries).map(([name, entry]) => [name, normalize(entry, depth + 1)]));
     }
     if (node.items !== undefined) out.items = normalize(node.items, depth + 1);
@@ -143,9 +143,9 @@ export function normalizeResponsesStrictSchema(root: Schema): Schema | null {
     if (node.additionalProperties === undefined) out.additionalProperties = false;
     const { properties, required } = node;
     // A malformed list (an unknown or repeated name) stays as written, for the check below to refuse.
-    if (isSchemaObject(properties) && requiredPropertyNames(required, properties) !== null) out.required = Object.keys(properties);
+    if (isRecord(properties) && requiredPropertyNames(required, properties) !== null) out.required = Object.keys(properties);
     return out;
   }
   const normalized = normalize(root, 0);
-  return isSchemaObject(normalized) && isOpenAIStrictSchema(normalized) ? normalized : null;
+  return isRecord(normalized) && isOpenAIStrictSchema(normalized) ? normalized : null;
 }

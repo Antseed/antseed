@@ -1,8 +1,6 @@
-export type Schema = Record<string, unknown>;
+import { isRecord } from './utils.js';
 
-export function isSchemaObject(value: unknown): value is Schema {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
+export type Schema = Record<string, unknown>;
 
 const SCHEMA_TYPES = new Set(['object', 'array', 'string', 'number', 'integer', 'boolean', 'null']);
 
@@ -25,9 +23,9 @@ export function schemaDefinitions(root: Schema): Map<string, Schema> | null {
   for (const key of ['$defs', 'definitions']) {
     const entries = root[key];
     if (entries === undefined) continue;
-    if (!isSchemaObject(entries)) return null;
+    if (!isRecord(entries)) return null;
     for (const [name, entry] of Object.entries(entries)) {
-      if (!isSchemaObject(entry)) return null;
+      if (!isRecord(entry)) return null;
       definitions.set(`#/${key}/${name.replace(/~/g, '~0').replace(/\//g, '~1')}`, entry);
     }
   }

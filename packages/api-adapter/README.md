@@ -172,7 +172,7 @@ receive their normal closing frames).
 ```ts
 detectRequestServiceApiProtocol(request): ServiceApiProtocol | null
 inferProviderDefaultServiceApiProtocols(providerName): ServiceApiProtocol[]
-selectTargetProtocolForRequest(requestProtocol, supportedProtocols): TargetProtocolSelection | null
+selectTargetProtocolForRequest(requestProtocol, supportedProtocols, canTranslateTo?): TargetProtocolSelection | null
 ```
 
 `inferProviderDefaultServiceApiProtocols` maps well-known provider names (`'anthropic'`, `'claude-code'`, `'claude-oauth'`, `'openai'`, `'local-llm'`) to their default protocols.
@@ -181,15 +181,17 @@ selectTargetProtocolForRequest(requestProtocol, supportedProtocols): TargetProto
 
 ```ts
 transformRequest(request, { from, to, streamRequested, chatCacheControl }): ServiceApiRequestTransformResult | null
+transformRequestWithOutcome(request, { from, to, streamRequested, chatCacheControl }): ServiceApiRequestTransformOutcome
 ```
 
-`from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`, and so does a cross-protocol request whose schema constraints (an explicit JSON output format, strict tools, or Responses function tools whose omitted `strict` defaults to strict) the target protocol cannot enforce. In the buyer proxy, schema-incompatible translated candidates are skipped without penalizing the seller, and HTTP 400 is returned when no compatible route exists.
+`from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`, and so does a cross-protocol request whose schema constraints (an explicit JSON output format, strict tools, or Responses function tools whose omitted `strict` defaults to strict) the target protocol cannot enforce (`transformRequestWithOutcome` distinguishes `{ kind: 'schema-incompatible', problem }` from `{ kind: 'unsupported' }`). In the buyer proxy, schema-incompatible translated offers and candidates are filtered out before automatic, pinned, and router-backed route selection, and HTTP 400 is returned when no compatible route exists.
 
 ```ts
 assessSchemaCompatibility(body: Record<string, unknown>, from, to): SchemaProblem | null
+createSchemaCompatibilityChecker(from, request, body?): (target: ServiceApiProtocol) => SchemaProblem | null
 ```
 
-Exported (along with `SchemaProblem`) so callers can tell a schema incompatibility apart from an unsupported protocol pair. Takes a decoded JSON request body (`Record<string, unknown>`) and reports whether translating from `from` to `to` would be declined because of a schema constraint: it returns `{ param, message }` naming the request field the target cannot enforce and why, or `null` when no schema problem is reported. `null` covers both compatible schemas and pairs that are not checked here (same-protocol requests, which the upstream validates, and protocol pairs the adapter cannot translate).
+Exported (along with `SchemaProblem`) so routing callers can exclude schema-incompatible cross-protocol targets before selecting a route (`createSchemaCompatibilityChecker` lazily parses once and caches per target). `assessSchemaCompatibility` takes a decoded JSON request body (`Record<string, unknown>`) and returns `{ param, message }` naming the request field the target cannot enforce and why, or `null` when no schema problem is reported (`null` covers both compatible schemas and pairs that are not checked here: same-protocol requests, which the upstream validates, and protocol pairs the adapter cannot translate).
 
 `chatCacheControl` is off by default. When set to `true` for an `openai-chat-completions` target, it keeps the Anthropic-style `cache_control: { type: 'ephemeral' }` breakpoints the client declared (including request-level `cache_control` and validated `ttl` of `'5m'` or `'1h'`; any other `ttl` value is omitted) on the exact system blocks, message content parts, tool results, and tool definitions without synthesizing new ones. A marked tool call with no text beside it is not carried (Chat Completions has no place for it). Strict OpenAI-compatible upstreams may reject `cache_control` or content-part arrays on text-only `system`, `assistant`, or `tool` messages, and the adapter does not retry without them.
 

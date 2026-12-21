@@ -8,9 +8,12 @@ import {
 } from '../src/canonical.js';
 import {
   assessSchemaCompatibility,
+  createSchemaCompatibilityChecker,
   createStreamingAdapter,
   renderRequestBodyAsOpenAIChat,
+  selectTargetProtocolForRequest,
   transformRequest,
+  transformRequestWithOutcome,
   transformResponseWithOutcome,
   type SchemaProblem,
 } from '../src/index.js';
@@ -588,6 +591,65 @@ describe('parallel tool calls', () => {
       refused(MESSAGES, to, { tools: [strict, { ...strict, input_schema: { ...schema, required: [] } }] }, 'tools[1].input_schema');
     }
   });
+
+  it('applies the OpenAI parallel-tool guard only when a strict tool can actually be called', () => {
+    const strictLookup = { name: 'lookup', input_schema: schema, strict: true };
+    const nonStrictSearch = { name: 'search', input_schema: schema, strict: false };
+    for (const to of [CHAT, RESPONSES] as const) {
+      // Forcing the non-strict tool means the strict tool cannot be called on this turn.
+      expect(translate(MESSAGES, to, {
+        tools: [strictLookup, nonStrictSearch],
+        tool_choice: { type: 'tool', name: 'search' },
+      }).tools).toHaveLength(2);
+      // Forcing the strict tool itself still requires parallel tool calls to be disabled.
+      refused(MESSAGES, to, {
+        tools: [strictLookup, nonStrictSearch],
+        tool_choice: { type: 'tool', name: 'lookup' },
+      }, 'tool_choice');
+      // Declared strict tool schemas are still validated even when another tool is forced.
+      refused(MESSAGES, to, {
+        tools: [{ ...strictLookup, input_schema: { ...schema, required: [] } }, nonStrictSearch],
+        tool_choice: { type: 'tool', name: 'search' },
+      }, 'tools[0].input_schema');
+    }
+  });
+});
+
+describe('pre-selection compatibility helpers', () => {
+  const encoder = new TextEncoder();
+
+  it('selectTargetProtocolForRequest bypasses canTranslateTo for native matches and filters fallbacks', () => {
+    const calls: string[] = [];
+    const rejectAll = (target: string) => { calls.push(target); return false; };
+    expect(selectTargetProtocolForRequest(CHAT, [CHAT], rejectAll))
+      .toEqual({ targetProtocol: CHAT, requiresTransform: false });
+    expect(calls).toEqual([]);
+    expect(selectTargetProtocolForRequest(CHAT, [MESSAGES, RESPONSES], (target) => target === RESPONSES))
+      .toEqual({ targetProtocol: RESPONSES, requiresTransform: true });
+    expect(selectTargetProtocolForRequest(CHAT, [MESSAGES], rejectAll)).toBeNull();
+  });
+
+  it('createSchemaCompatibilityChecker caches per target and transformRequestWithOutcome distinguishes schema refusals', () => {
+    const request = {
+      requestId: 'r',
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: {},
+      body: encoder.encode(JSON.stringify({ model: 'example-model', messages: [], response_format: { type: 'json_object' } })),
+    };
+    const check = createSchemaCompatibilityChecker(CHAT, request);
+    expect(check(CHAT)).toBeNull();
+    const first = check(MESSAGES);
+    expect(first).toEqual({ param: 'response_format', message: 'Anthropic Messages requires a schema for JSON output.' });
+    expect(check(MESSAGES)).toBe(first);
+    expect(check(RESPONSES)).toBeNull();
+
+    expect(transformRequestWithOutcome(request, { from: CHAT, to: MESSAGES }))
+      .toEqual({ kind: 'schema-incompatible', problem: first });
+    expect(transformRequestWithOutcome(request, { from: CHAT, to: RESPONSES }).kind).toBe('transformed');
+    expect(transformRequestWithOutcome({ ...request, body: encoder.encode('not json') }, { from: CHAT, to: MESSAGES }))
+      .toEqual({ kind: 'unsupported' });
+  });
 });
 
 describe('refusals', () => {
@@ -907,6 +969,28 @@ describe('refusals', () => {
       expect(messages.events.some((event) => event.type === 'error')).toBe(missing);
       expect([stopReason(messages.events), messages.events.some((event) => event.type === 'message_stop')])
         .toEqual(missing ? [undefined, false] : ['end_turn', true]);
+    }
+  });
+
+  it('errors without replaying a later suffix when earlier streamed text contradicts the terminal answer', () => {
+    const at = (value: string, contentIndex: number) =>
+      responsesEvent({ type: 'response.output_text.delta', item_id: 'msg_1', output_index: 0, content_index: contentIndex, delta: value });
+    const unindexed = (value: string) =>
+      responsesEvent({ type: 'response.output_text.delta', delta: value });
+    const content = [{ type: 'output_text', text: 'AY' }, { type: 'output_text', text: 'BC' }];
+    const messagesText = (chunks: Json[]) => chunks.map((event) => event.delta?.text ?? '').join('');
+    for (const deltas of [[at('AX', 0), at('B', 1)], [unindexed('AX'), unindexed('B')]]) {
+      const chat = replayed(content, deltas);
+      expect(chatContent(chat.events)).toBe('AXB');
+      expect(chat.outcome).toBe('error');
+      expect(chat.events.some((chunk) => chunk.error !== undefined)).toBe(true);
+      expect(finishReasons(chat.events)).toEqual([]);
+      expect(chat.done).toBe(false);
+      const messages = replayed(content, deltas, 'response.completed', MESSAGES);
+      expect(messagesText(messages.events)).toBe('AXB');
+      expect(messages.outcome).toBe('error');
+      expect(messages.events.some((event) => event.type === 'error')).toBe(true);
+      expect([stopReason(messages.events), messages.events.some((event) => event.type === 'message_stop')]).toEqual([undefined, false]);
     }
   });
 

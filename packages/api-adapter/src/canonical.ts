@@ -8,6 +8,7 @@ import {
   extractReportedUsage,
   hasReasoningText,
   isNonEmptyString as isMarkableText,
+  isRecord,
   openAIChatFinishReason,
   openAIResponsesEnding,
   openAIResponsesItemStatus,
@@ -26,7 +27,7 @@ import {
   type ReportedUsage,
   type ResponsesMessagePart,
 } from './utils.js';
-import { declaresShape, isSchemaObject } from './json-schema.js';
+import { declaresShape } from './json-schema.js';
 import { normalizeResponsesStrictSchema } from './openai-json-schema.js';
 
 export interface CanonicalFunctionTool {
@@ -238,17 +239,17 @@ export function openAIResponseFormat(
 ): { type: unknown; fields?: Record<string, unknown> } | undefined {
   const chat = protocol === 'openai-chat-completions';
   const format = chat ? body.response_format
-    : protocol === 'openai-responses' && isSchemaObject(body.text) ? body.text.format : undefined;
-  if (!isSchemaObject(format)) return undefined;
+    : protocol === 'openai-responses' && isRecord(body.text) ? body.text.format : undefined;
+  if (!isRecord(format)) return undefined;
   const fields = chat ? format.json_schema : format;
-  return { type: format.type, ...(isSchemaObject(fields) ? { fields } : {}) };
+  return { type: format.type, ...(isRecord(fields) ? { fields } : {}) };
 }
 
 function canonicalResponseFormat(body: Record<string, unknown>, protocol: ServiceApiProtocol): CanonicalResponseFormat | undefined {
   const format = openAIResponseFormat(body, protocol);
   if (format?.type === 'json_object') return { type: 'json_object' };
   const fields = format?.fields;
-  if (format?.type !== 'json_schema' || !fields || !isSchemaObject(fields.schema)) return undefined;
+  if (format?.type !== 'json_schema' || !fields || !isRecord(fields.schema)) return undefined;
   return {
     type: 'json_schema', schema: fields.schema,
     ...(typeof fields.name === 'string' && fields.name ? { name: fields.name } : {}),
@@ -274,7 +275,7 @@ export function messagesToolSchema(parameters: Record<string, unknown>): Record<
 export function messagesOutputFormats(body: Record<string, unknown>): Array<{ param: string; format: unknown }> {
   const found: Array<{ param: string; format: unknown }> = [];
   const config = body.output_config;
-  if (isSchemaObject(config) && config.format !== undefined && config.format !== null) {
+  if (isRecord(config) && config.format !== undefined && config.format !== null) {
     found.push({ param: 'output_config.format', format: config.format });
   }
   if (body.output_format !== undefined && body.output_format !== null) {
@@ -286,7 +287,7 @@ export function messagesOutputFormats(body: Record<string, unknown>): Array<{ pa
 function messagesResponseFormat(body: Record<string, unknown>): CanonicalResponseFormat | undefined {
   const [field, ...others] = messagesOutputFormats(body);
   const format = field?.format;
-  if (others.length || !isSchemaObject(format) || format.type !== 'json_schema' || !isSchemaObject(format.schema)) {
+  if (others.length || !isRecord(format) || format.type !== 'json_schema' || !isRecord(format.schema)) {
     return undefined;
   }
   // Messages constrains decoding even though its format has no explicit strict flag.
@@ -782,7 +783,7 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
   if (request.stop !== undefined) body.stop_sequences = Array.isArray(request.stop) ? request.stop : [request.stop];
   if (request.responseFormat?.type === 'json_schema') {
     body.output_config = {
-      ...(isSchemaObject(body.output_config) ? body.output_config : {}),
+      ...(isRecord(body.output_config) ? body.output_config : {}),
       format: { type: 'json_schema', schema: request.responseFormat.schema },
     };
   }
@@ -863,7 +864,7 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
   const toolChoice = normalizeAnthropicToolChoice(body.tool_choice);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
   const choice = body.tool_choice;
-  if (isSchemaObject(choice) && choice.type !== 'none' && typeof choice.disable_parallel_tool_use === 'boolean') {
+  if (isRecord(choice) && choice.type !== 'none' && typeof choice.disable_parallel_tool_use === 'boolean') {
     request.parallelToolCalls = !choice.disable_parallel_tool_use;
   }
   if (body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)) {
@@ -1864,7 +1865,7 @@ function normalizeFunctionToolFields(
   sourceIndex: number,
   strictByDefault = false,
 ): CanonicalFunctionTool {
-  const schema = isSchemaObject(parameters) ? parameters : null;
+  const schema = isRecord(parameters) ? parameters : null;
   const entry: CanonicalFunctionTool = { name, parameters: schema ?? { type: 'object', properties: {} }, sourceIndex };
   if (typeof raw.description === 'string' && raw.description.length > 0) entry.description = raw.description;
   if (typeof raw.strict === 'boolean') entry.strict = raw.strict;

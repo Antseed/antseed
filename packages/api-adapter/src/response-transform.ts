@@ -20,6 +20,7 @@ import {
   extractErrorMessage,
   headerValue,
   isNonEmptyString,
+  isRecord,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
   parseJsonObject,
@@ -54,7 +55,11 @@ type ResponseNormalizer = (
   body: Record<string, unknown>,
   fallbacks: { id: string; model: string; requestedModel?: string | null; structuredOutput?: boolean },
 ) => CanonicalLlmResponse;
-type ResponseRenderer = (response: CanonicalLlmResponse) => Record<string, unknown>;
+type ResponseEncoder = (
+  canonical: CanonicalLlmResponse,
+  streamRequested: boolean,
+  noAnswer: boolean,
+) => Uint8Array;
 
 const RESPONSE_NORMALIZERS: Partial<Record<ServiceApiProtocol, ResponseNormalizer>> = {
   'anthropic-messages': normalizeAnthropicMessagesResponseBody,
@@ -62,10 +67,20 @@ const RESPONSE_NORMALIZERS: Partial<Record<ServiceApiProtocol, ResponseNormalize
   'openai-responses': normalizeOpenAIResponsesResponseBody,
 };
 
-const RESPONSE_RENDERERS: Partial<Record<ServiceApiProtocol, ResponseRenderer>> = {
-  'anthropic-messages': renderCanonicalResponseToAnthropicMessagesBody,
-  'openai-chat-completions': renderCanonicalResponseToOpenAIChatBody,
-  'openai-responses': renderCanonicalResponseToOpenAIResponsesBody,
+const RESPONSE_ENCODERS: Partial<Record<ServiceApiProtocol, ResponseEncoder>> = {
+  'anthropic-messages': (canonical, streamRequested) => {
+    const body = renderCanonicalResponseToAnthropicMessagesBody(canonical);
+    return streamRequested ? buildAnthropicMessagesStream(body, canonical.usage) : encodeJson(body);
+  },
+  'openai-chat-completions': (canonical, streamRequested) => (
+    streamRequested
+      ? buildOpenAIChatStream(canonical)
+      : encodeJson(renderCanonicalResponseToOpenAIChatBody(canonical))
+  ),
+  'openai-responses': (canonical, streamRequested, noAnswer) => {
+    const body = renderCanonicalResponseToOpenAIResponsesBody(canonical);
+    return streamRequested ? renderOpenAIResponsesStream(body, noAnswer) : encodeJson(body);
+  },
 };
 
 export function transformResponse(
@@ -82,8 +97,8 @@ export function transformResponseWithOutcome(
   if (options.from === options.to) return { response };
 
   const normalize = RESPONSE_NORMALIZERS[options.from];
-  const render = RESPONSE_RENDERERS[options.to];
-  if (!normalize || !render) return null;
+  const encode = RESPONSE_ENCODERS[options.to];
+  if (!normalize || !encode) return null;
 
   // An error sent as an event stream is read as the JSON error it stands for, in the seller's protocol.
   const source = errorEventStreamAsJson(response, options.from);
@@ -107,24 +122,14 @@ export function transformResponseWithOutcome(
   const canonical: CanonicalLlmResponse = omitToolText
     ? { ...baseCanonical, output: withoutStructuredToolText(baseCanonical.output) }
     : baseCanonical;
-  const body = options.to === 'openai-responses'
-    ? renderCanonicalResponseToOpenAIResponsesBody(canonical)
-    : render(canonical);
   const noAnswer = response.statusCode < 300
     ? canonicalEndedWithoutAnswer(canonical)
     : undefined;
 
-  const rendered = options.streamRequested
-    ? {
-        headers: streamHeaders(response.headers),
-        body: options.to === 'openai-responses'
-          ? renderOpenAIResponsesStream(body as OpenAIResponsesRenderedBody, noAnswer === true)
-          : renderCanonicalResponseStream(options.to, body, canonical),
-      }
-    : {
-        headers: jsonHeaders(response.headers),
-        body: encodeJson(body),
-      };
+  const rendered = {
+    headers: options.streamRequested ? streamHeaders(response.headers) : jsonHeaders(response.headers),
+    body: encode(canonical, options.streamRequested === true, noAnswer === true),
+  };
 
   return {
     response: { ...response, ...rendered },
@@ -302,21 +307,6 @@ function frameErrorOf(parsed: Record<string, unknown>, eventName: string | null)
     return fields;
   }
   return null;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
-function renderCanonicalResponseStream(
-  targetProtocol: ServiceApiProtocol,
-  body: Record<string, unknown>,
-  canonical: CanonicalLlmResponse,
-): Uint8Array {
-  if (targetProtocol === 'anthropic-messages') {
-    return buildAnthropicMessagesStream(body, canonical.usage);
-  }
-  return buildOpenAIChatStream(canonical);
 }
 
 function renderOpenAIResponsesStream(

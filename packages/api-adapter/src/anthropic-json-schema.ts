@@ -1,13 +1,13 @@
 import {
   COMMON_STRICT_STRING_FORMATS,
   declaresShape,
-  isSchemaObject,
   MAX_SCHEMA_TRAVERSAL_DEPTH,
   normalizeLocalSchemaRef,
   schemaDefinitions,
   schemaTypeNames,
   type Schema,
 } from './json-schema.js';
+import { isRecord } from './utils.js';
 
 type SchemaCost = { optionalParameters: number; unionParameters: number };
 
@@ -50,7 +50,7 @@ export function anthropicStrictSchemaCost(root: Schema): SchemaCost | null {
   }
 
   function visit(node: unknown, depth: number): SchemaCost | null {
-    if (!isSchemaObject(node) || depth > MAX_SCHEMA_TRAVERSAL_DEPTH || !declaresShape(node)) return null;
+    if (!isRecord(node) || depth > MAX_SCHEMA_TRAVERSAL_DEPTH || !declaresShape(node)) return null;
     for (const key of Object.keys(node)) {
       if (node === root && (key === '$defs' || key === 'definitions')) continue;
       if (!keywords.has(key)) return null;
@@ -90,7 +90,7 @@ export function anthropicStrictSchemaCost(root: Schema): SchemaCost | null {
     }
     if (node.required !== undefined && (!Array.isArray(node.required) || !node.required.every(key => typeof key === 'string'))) return null;
     if (node.properties !== undefined) {
-      if (!isSchemaObject(node.properties)) return null;
+      if (!isRecord(node.properties)) return null;
       const required = new Set(node.required);
       for (const [key, property] of Object.entries(node.properties)) {
         if (!required.has(key)) add({ optionalParameters: 1, unionParameters: 0 });

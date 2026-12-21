@@ -1,14 +1,15 @@
 export {
   assessSchemaCompatibility,
+  createSchemaCompatibilityChecker,
   createStreamingAdapter,
   detectRequestServiceApiProtocol,
   errorEventStreamAsJson,
   extractRequestBodyFields,
   inferProviderDefaultServiceApiProtocols,
   isNativeVideoProtocol,
-  parseJsonObject,
   selectTargetProtocolForRequest,
   transformRequest,
+  transformRequestWithOutcome,
   transformResponse,
   transformResponseWithOutcome,
   withoutAdapterReasoningItems,
@@ -16,7 +17,9 @@ export {
 } from '@antseed/api-adapter'
 
 export type {
+  SchemaProblem,
   ServiceApiRequestTransformOptions,
+  ServiceApiRequestTransformOutcome,
   ServiceApiRequestTransformResult,
   ServiceApiResponseTransformOptions,
   ServiceApiResponseTransformResult,
