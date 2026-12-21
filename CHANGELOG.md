@@ -8,6 +8,8 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: the blog post "LLM APIs Without an Account" now describes Antseed as it works today: free models answer with no funds, setup starts from the paste line for a coding agent or the install script, the gateway runs at `localhost:8379`, and card funding is through the Gateway Console or Antseed Desktop. Its closing link goes to the setup skill and the Quickstart instead of /get-started.
+
 - Connected-app configs that set a context window (Codex, OpenCode, Pi-format tools, Crush, Goose, Hermes and Zed) and the `antseed codex` and `antseed opencode` wrappers now use 200,000 tokens, down from 280,000. Desktop chat uses the same default when no seller announces a window.
 
 ### Fixed
