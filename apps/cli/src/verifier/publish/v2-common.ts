@@ -47,11 +47,11 @@ export function asServiceAudited(event: ServiceAuditedEvent): ReportEvent {
 }
 
 /** The same-check's candidate for one row, with the model's verdict and checks alone. */
-export function sameCheckCandidate(row: ModelAuditSellerResultV1, verdict: number, flaggedBy: SameCheckCandidate['flaggedBy'], passedBy: SameCheckCandidate['passedBy']): SameCheckCandidate {
+export function sameCheckCandidate(row: ModelAuditSellerResultV1, verdict: VerifierVerdict, flaggedBy: SameCheckCandidate['flaggedBy'], passedBy: SameCheckCandidate['passedBy']): SameCheckCandidate {
   return {
     agentId: BigInt(row.agentId),
     serviceHash: row.serviceHash,
-    verdict: verdict as VerifierVerdict,
+    verdict,
     auditedAt: row.auditedAt ?? 0,
     peerId: row.peerId,
     flaggedBy,
@@ -80,7 +80,7 @@ export interface ModuleGuards {
 export interface GuardedRow {
   agentId: bigint
   serviceHash: string
-  verdict: number
+  verdict: VerifierVerdict
   flags: number
   /** When its audit finished (`PreparedModelAudit.auditedAt`). */
   auditedAt: number
@@ -114,7 +114,7 @@ export async function guardRows<R extends GuardedRow>(
   if (guards.alreadyOnChain) {
     await runStage(async (checked, drop) => {
       const answers = await guards.alreadyOnChain!(modelHash, checked.map((row) => ({
-        agentId: row.agentId, serviceHash: row.serviceHash, verdict: row.verdict as VerifierVerdict, flags: row.flags, auditedAt: row.auditedAt,
+        agentId: row.agentId, serviceHash: row.serviceHash, verdict: row.verdict, flags: row.flags, auditedAt: row.auditedAt,
       })))
       checked.forEach((row, index) => {
         if (answers[index] === true) drop(row, 'already recorded on chain', 'already-on-chain')
@@ -127,7 +127,7 @@ export async function guardRows<R extends GuardedRow>(
   if (guards.diffHold) {
     await runStage(async (checked, drop) => {
       const reasons = await guards.diffHold!(modelHash, checked.map((row) => ({
-        agentId: row.agentId, serviceHash: row.serviceHash, verdict: row.verdict as VerifierVerdict, auditedAt: row.auditedAt,
+        agentId: row.agentId, serviceHash: row.serviceHash, verdict: row.verdict, auditedAt: row.auditedAt,
       })))
       checked.forEach((row, index) => { if (reasons[index]) drop(row, reasons[index]!, 'diff-hold') })
     })
@@ -178,12 +178,11 @@ export function pruneAuditToKept(audit: PreparedModelAudit, kept: readonly Guard
   const results = audit.evidence.results.flatMap(({ confirmation: _confirmation, ...row }): ModelAuditSellerResultV1[] => {
     const keptRow = keptRows.get(resultTimeKey(row.agentId, row.serviceHash))
     if (!keptRow) return []
-    const verdict = VERDICT_NAMES[keptRow.verdict] ?? row.verdict
-    const localVerdict = row.verdict && verdict !== row.verdict ? row.verdict : undefined
+    const submittedVerdict = VERDICT_NAMES[keptRow.verdict]
+    const rewriteVerdict = row.verdict !== undefined && submittedVerdict !== undefined && submittedVerdict !== row.verdict
     return [{
       ...row,
-      verdict,
-      ...(localVerdict ? { localVerdict } : {}),
+      ...(rewriteVerdict ? { verdict: submittedVerdict, localVerdict: row.verdict } : {}),
       ...(keptRow.confirmation ? { confirmation: keptRow.confirmation } : {}),
     }]
   })
@@ -220,7 +219,7 @@ export interface RecheckInput<Result> {
   guards: () => Promise<ModuleGuards>
 }
 
-type SentRow = { agentId: bigint; serviceHash: string; verdict: number; flags: number }
+type SentRow = { agentId: bigint; serviceHash: string; verdict: VerifierVerdict; flags: number }
 
 /**
  * Prepares the audit again on what the chain says now, and says why one of its rows may no longer go out as it was

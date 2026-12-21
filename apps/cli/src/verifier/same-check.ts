@@ -255,13 +255,17 @@ export function decide(
   const answeringBetween = answering(candidate.betweenBy ?? [])
   const clearing = [...answeringPassed, ...answeringBetween]
   // A confirmation answers the report it was made for: the tests it repeats and the report's time are the live ones,
-  // as the run read them (every first flag's tests, the latest report's time). For a DIFF confirming one check, an
-  // unrelated report naming only disjoint checks (e.g. a too-recent or unreadable other check) does not invalidate it.
+  // as the run read them (every first flag's tests, the latest report's time). For a DIFF confirming one check, a
+  // waiting report that is still too recent to confirm and names only disjoint checks could not have been included by
+  // `attachFirstFlags` and does not invalidate the confirmation of the already-fresh check.
   if (candidate.confirming && firsts.length > 0) {
-    const overlapping = candidate.verdict === VERIFIER_VERDICT.DIFF
-      ? firsts.filter((first) => first.checks.some((check) => candidate.confirming!.checks.includes(check)))
+    const relevant = candidate.verdict === VERIFIER_VERDICT.DIFF
+      ? firsts.filter((first) => (
+        isFreshConfirmation(candidate.auditedAt, first.reportedAt, timing)
+        || first.checks.some((check) => candidate.confirming!.checks.includes(check))
+      ))
       : firsts
-    const livePool = overlapping.length > 0 ? overlapping : firsts
+    const livePool = relevant.length > 0 ? relevant : firsts
     const live = {
       checks: AUDIT_CHECK_IDS.filter((check) => livePool.some((first) => first.checks.includes(check))),
       reportedAt: Math.max(...livePool.map((first) => first.reportedAt)),

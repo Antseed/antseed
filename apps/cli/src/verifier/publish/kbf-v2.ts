@@ -156,7 +156,7 @@ export async function prepareKbfV2(input: {
     return false
   })
   const results = sortRows(kept.map(({ agentId, serviceHash, verdict, flags }) => ({
-    agentId, serviceHash, verdict: verdict as KbfV2ServiceResult['verdict'], checks: flags,
+    agentId, serviceHash, verdict, checks: flags,
   })))
   if (results.length === 0) return { audit: null, results, dropped, reason: 'no model result left to send' }
   return {

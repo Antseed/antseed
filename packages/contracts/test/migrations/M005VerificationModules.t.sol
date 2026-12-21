@@ -278,7 +278,7 @@ contract M005VerificationModulesTest is Test {
         M005DeployVerificationModules.Config memory settings = config();
         vm.startPrank(owner);
         AntseedAuditorRegistry auditorRegistry = new AntseedAuditorRegistry(address(gate), owner);
-        AntseedVerificationRegistry vr = new AntseedVerificationRegistry(address(gate), address(accounting), owner);
+        new AntseedVerificationRegistry(address(gate), address(accounting), owner);
         AntseedVerificationRewards rewards =
             new AntseedVerificationRewards(address(gate), script.V2_MINTER_ID(), owner);
         new AntseedKbfAuditsV2(address(auditorRegistry), address(rewards), address(pools), address(identity), owner);

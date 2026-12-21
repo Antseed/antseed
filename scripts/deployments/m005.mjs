@@ -164,9 +164,7 @@ export function expectedConstructorArguments(config) {
 
 function constructorMatches(contract, expected) {
   const actual = contract.constructorArguments ?? [];
-  return actual.length === expected.length && expected.every((value, index) => (
-    ADDRESS.test(String(value)) ? sameAddress(actual[index], value) : String(actual[index]).toLowerCase() === String(value).toLowerCase()
-  ));
+  return actual.length === expected.length && expected.every((value, index) => sameValue(actual[index], value));
 }
 
 export function recordErrors(record) {

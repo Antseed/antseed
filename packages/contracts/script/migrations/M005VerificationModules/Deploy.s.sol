@@ -210,10 +210,9 @@ contract M005DeployVerificationModules is Script {
         _setRewardsStart(rewards, startEpoch);
     }
 
-    /// @dev Allows the audit unless an `AuditSet` was ever recorded for it: an audit the owner stopped is
-    ///      not re-allowed. The rewards contract keeps no list, so a stopped audit reads the same as a new
-    ///      one; the rewards start epoch tells them apart, since this script sets it right after the
-    ///      first approval.
+    /// @dev Uses rewardsStartEpoch as the bootstrap marker: if the audit is not allowed and rewards are still
+    ///      off, allow it. Once a start epoch is set, leave a disabled audit alone. This script sets the start
+    ///      epoch after the initial approval; it does not read event history.
     function _allowAudit(AntseedVerificationRewards rewards, address audit, string memory name) private {
         if (rewards.isAudit(audit)) {
             console2.log(string.concat("M005 rewards ", name, " audit: in place"));
