@@ -42,6 +42,7 @@ import {
   textFromResponsesContent,
   toolArgumentsObject,
   UPSTREAM_UNAVAILABLE_MESSAGE,
+  withOuterMessage,
   type ReportedUsage,
 } from './utils.js';
 
@@ -263,7 +264,6 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
   const hostedToolBlocks = new Set<number>();
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
   const startToolInputs = new Map<number, string>();
-  const sawToolInputDelta = new Set<number>();
   // Thoughts of a later thinking block start on a new line, as a buffered answer joins them.
   let thoughtsSent = false;
   let newThinkingBlock = false;
@@ -350,7 +350,6 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
             } else {
               startToolInputs.delete(index);
             }
-            sawToolInputDelta.delete(index);
             emitted.push({ type: 'tool_call_start', index, id, name });
           }
           continue;
@@ -380,7 +379,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
             const index = toolBlockIndexes.get(blockIndex);
             const call = index === undefined ? undefined : toolCalls.get(index);
             if (call) {
-              if (delta.partial_json.length > 0) sawToolInputDelta.add(call.index);
+              if (delta.partial_json.length > 0) startToolInputs.delete(call.index);
               call.arguments += delta.partial_json;
               emitted.push({ type: 'tool_call_delta', index: call.index, argumentsDelta: delta.partial_json });
             } else if (!hostedToolBlocks.has(blockIndex)) {
@@ -395,7 +394,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           const blockIndex = typeof data.index === 'number' ? data.index : 0;
           const index = toolBlockIndexes.get(blockIndex);
           if (index !== undefined) {
-            const fallback = !sawToolInputDelta.has(index) ? startToolInputs.get(index) : undefined;
+            const fallback = startToolInputs.get(index);
             const call = toolCalls.get(index);
             if (fallback !== undefined && call) {
               startToolInputs.delete(index);
@@ -1308,23 +1307,24 @@ function responsesStreamFailure(eventName: string | null, parsed: unknown): Cano
   const data = parsed as Record<string, unknown>;
   const type = typeof data.type === 'string' ? data.type : eventName;
   const nested = objectValue(data.response);
+  const terminal = isRecord(data.response) ? nested : data;
   const nestedFailed = (type === 'response.completed' || type === 'response.incomplete')
-    && (nested.status === 'failed' || nested.status === 'cancelled');
+    && (terminal.status === 'failed' || terminal.status === 'cancelled');
   if (type !== 'response.failed' && type !== 'response.cancelled' && !nestedFailed) return null;
-  const cancelled = type === 'response.cancelled' || nested.status === 'cancelled';
+  if (isUpstreamAccountError(nested.error, nested) || isUpstreamAccountError(data.error, data)) {
+    return { type: 'response_error', message: UPSTREAM_UNAVAILABLE_MESSAGE, code: null };
+  }
+  const cancelled = type === 'response.cancelled' || terminal.status === 'cancelled';
   const fallback = cancelled ? 'The response was cancelled' : undefined;
   const rawError = nested.error ?? data.error;
-  const outerMessage = [nested.message, data.message].find(isNonEmptyString);
   if (isRecord(rawError)) {
-    const error = isNonEmptyString(rawError.message) || outerMessage === undefined
-      ? rawError
-      : { ...rawError, message: outerMessage };
-    return responseError({ error }, fallback);
+    return responseError({ error: withOuterMessage(rawError, nested.message, data.message) }, fallback);
   }
   if (typeof rawError === 'string' && rawError.trim().length > 0) {
     return responseError({ error: rawError }, fallback);
   }
-  return responseError(outerMessage !== undefined ? { message: outerMessage } : data, fallback);
+  const outerMessage = [nested.message, data.message].find(isNonEmptyString);
+  return responseError(outerMessage !== undefined ? { ...data, message: outerMessage } : data, fallback);
 }
 
 /** A canonical failure from what the stream reported: the relay's plain text, or a vendor's JSON error. */

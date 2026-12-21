@@ -9,10 +9,17 @@ import { parseSseBuffer } from '../src/utils.js';
 const responses = 'openai-responses';
 const chat = 'openai-chat-completions';
 const messages = 'anthropic-messages';
-function translate(from: ServiceApiProtocol, to: ServiceApiProtocol, body: unknown, streamRequested = false, statusCode = 200) {
+function translate(
+  from: ServiceApiProtocol,
+  to: ServiceApiProtocol,
+  body: unknown,
+  streamRequested = false,
+  statusCode = 200,
+  headers: Record<string, string> = {},
+) {
   const raw = typeof body === 'string' ? body : JSON.stringify(body);
   const result = transformResponseWithOutcome({
-    requestId: 'r', statusCode, headers: {}, body: new TextEncoder().encode(raw),
+    requestId: 'r', statusCode, headers, body: new TextEncoder().encode(raw),
   }, { from, to, streamRequested });
   if (!result) throw new Error(`no translation from ${from} to ${to}`);
   const text = new TextDecoder().decode(result.response.body);
@@ -1312,7 +1319,7 @@ describe('translated buffered replies', () => {
     expect(translate(chat, messages, 'event: chat.completion.chunk\ndata: broken\n\n' + chatText).status).toBe(502);
   });
 
-  it('never offers a Messages tool block a normal stop left open with only its {} placeholder as a call', () => {
+  it('never offers a Messages tool block a normal stop left open without deltas as a call', () => {
     const start = (index: number, id: string, input: object = {}) => event('content_block_start', {
       index, content_block: { type: 'tool_use', id, name: 'lookup', input },
     });
@@ -1326,6 +1333,7 @@ describe('translated buffered replies', () => {
       for (const body of [
         start(0, 'tool_open') + ending,
         start(0, 'tool_open') + input(0, '') + ending,
+        start(0, 'tool_open', { a: 1 }) + ending,
         start(0, 'tool_done') + input(0, '{"a":1}') + stop(0) + start(1, 'tool_open') + ending,
       ]) {
         for (const to of [chat, responses] as const) {
@@ -1336,11 +1344,11 @@ describe('translated buffered replies', () => {
           }
         }
       }
-      // A closed call without arguments, an explicit `{}`, and input the block started with are whole calls.
+      // A closed call (with `{}` or initial input) and a call that received explicit JSON deltas are whole calls.
       for (const body of [
         start(0, 'tool_1') + stop(0) + ending,
         start(0, 'tool_1') + input(0, '{}') + ending,
-        start(0, 'tool_1', { a: 1 }) + ending,
+        start(0, 'tool_1', { a: 1 }) + stop(0) + ending,
       ]) {
         const result = translate(messages, chat, body);
         expect(result.status, body).toBe(200);
@@ -1452,6 +1460,15 @@ describe('translated buffered replies', () => {
       '',
     ]) {
       expect(bufferedSseAnswer(responses, before + broken + after + ending), ending).toBeNull();
+    }
+    // A terminal completion event reporting nested failure after broken data still preserves its actionable upstream error.
+    for (const terminalType of ['response.completed', 'response.incomplete'] as const) {
+      const nestedBadRequest = event(terminalType, {
+        response: { status: 'failed', output: [], error: { code: 'invalid_request_error', message: 'bad input' } },
+      });
+      const result = translate(responses, chat, before + broken + nestedBadRequest);
+      expect(result.status, terminalType).toBe(400);
+      expect(result.json().error.message).toBe('bad input');
     }
     // Chat and Messages still stop at broken data.
     const chatText = 'data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}\n\n';
@@ -1862,24 +1879,48 @@ describe('reconciling a buffered Responses stream with its terminal response', (
     expect(overridden.events.find((e) => e.type === 'response.completed')?.response.output[0]).toMatchObject({
       arguments: '{"limit":10}', status: 'completed',
     });
+
+    // Without content_block_stop and without deltas, neither buffered nor live exposes a completed call.
+    const unclosedFrames = [start, toolWithInput, ...end];
+    expect(bufferedSseAnswer(messages, unclosedFrames.join(''))).toBeNull();
+    for (const to of [responses, chat] as const) {
+      const bufferedUnclosed = translate(messages, to, unclosedFrames.join(''));
+      expect(bufferedUnclosed.status, `buffered ${to}`).toBe(502);
+      expect(bufferedUnclosed.text, `buffered ${to}`).not.toContain('search');
+    }
+    const liveUnclosedResponses = runLive(messages, responses, unclosedFrames, 'claude-test');
+    expect(liveUnclosedResponses.events.find((e) => e.type === 'response.completed')?.response.output[0]).toMatchObject({
+      type: 'function_call', call_id: 'toolu_1', name: 'search', arguments: '', status: 'incomplete',
+    });
+    expect(liveUnclosedResponses.text).not.toContain('"limit":5');
+    const liveUnclosedChat = runLive(messages, chat, unclosedFrames, 'claude-test');
+    expect(liveUnclosedChat.text).not.toContain('"limit":5');
   });
 
   it('redacts upstream seller-account errors to a generic 502 while preserving actionable request errors', () => {
-    const accountCases: Array<[ServiceApiProtocol, ServiceApiProtocol, unknown, number]> = [
+    const accountCases: Array<[ServiceApiProtocol, ServiceApiProtocol, unknown, number, Record<string, string>?]> = [
       [messages, chat, { type: 'error', error: { type: 'billing_error', message: 'Org acct_secret balance $0.00', account_id: 'acct_secret', balance: 0 } }, 200],
       [messages, responses, { type: 'error', error: { type: 'billing_error', message: 'Org acct_secret balance $0.00', org: 'org_secret' } }, 402],
+      [messages, chat, event('error', { error: { type: 'billing_error', message: 'Org acct_secret balance $0.00', account_id: 'acct_secret' } }), 402, { 'content-type': 'text/event-stream' }],
+      [messages, responses, event('error', { error: { type: 'billing_error', message: 'Org acct_secret balance $0.00', account_id: 'acct_secret' } }), 402, { 'content-type': 'text/event-stream' }],
       [messages, chat, event('error', { error: { type: 'billing_error', message: 'Credit exhausted for acct_secret', account_id: 'acct_secret' } }), 200],
       [messages, chat, { type: 'error', error: { type: 'authentication_error', message: 'Invalid key sk-ant-secret', key_id: 'key_1' } }, 200],
       [messages, chat, { type: 'error', error: { type: 'permission_error', message: 'Workspace ws_secret blocked', workspace_id: 'ws_secret' } }, 200],
       [responses, messages, { status: 'failed', error: { code: 'insufficient_quota', type: 'insufficient_quota', message: 'Quota exceeded for org_secret', org: 'org_secret' } }, 200],
       [chat, responses, { error: { code: 'invalid_api_key', type: 'invalid_request_error', message: 'Bad key sk-proj-secret', account_id: 'acct_secret' } }, 401],
       [responses, chat, { status: 'failed', error: { code: 'billing_hard_limit_reached', message: 'Hard limit reached for org_secret' } }, 200],
+      // Flat and mixed-envelope Responses SSE failures carrying frame-level account-error codes.
+      [responses, chat, event('response.failed', { code: 'insufficient_quota', message: 'Quota exceeded for org_secret' }), 200],
+      [responses, messages, event('response.failed', { code: 'insufficient_quota', message: 'Quota exceeded for org_secret' }), 200],
+      [responses, chat, event('response.failed', { code: 'insufficient_quota', response: { error: { message: 'account balance $0.00 for org_secret' } } }), 200],
+      [responses, messages, event('response.failed', { code: 'insufficient_quota', response: { error: { message: 'account balance $0.00 for org_secret' } } }), 200],
     ];
-    for (const [from, to, body, status] of accountCases) {
+    for (const [from, to, body, status, headers] of accountCases) {
       for (const stream of [false, true]) {
-        const result = translate(from, to, body, stream, status);
+        const result = translate(from, to, body, stream, status, headers);
         expect(result.status, `${from}->${to} ${status}`).toBe(502);
-        expect(result.text).not.toMatch(/acct_secret|org_secret|ws_secret|sk-ant|sk-proj|balance|Credit exhausted|Hard limit/);
+        expect(result.response.headers['content-type'], `${from}->${to} ${status}`).toBe('application/json');
+        expect(result.text).not.toMatch(/acct_secret|org_secret|ws_secret|sk-ant|sk-proj|balance|Credit exhausted|Hard limit|insufficient_quota|billing_error/);
         const json = result.json();
         if (to === messages) {
           expect(json).toEqual({ type: 'error', error: { type: 'api_error', message: 'Upstream provider unavailable' } });
@@ -1908,13 +1949,21 @@ describe('reconciling a buffered Responses stream with its terminal response', (
       }
     }
     const respStart = event('response.created', { response: { id: 'resp_1', model: 'gpt-5', status: 'in_progress' } });
-    const quotaFail = event('response.failed', {
-      response: { id: 'resp_1', status: 'failed', error: { code: 'insufficient_quota', message: 'Quota exceeded for org_secret' } },
-    });
-    const liveResp = runLive(responses, messages, [respStart, quotaFail]);
-    expect(liveResp.outcome).toBe('error');
-    expect(liveResp.text).not.toMatch(/org_secret|insufficient_quota|Quota exceeded/);
-    expect(liveResp.text).toContain('Upstream provider unavailable');
+    const respAccountFrames = [
+      event('response.failed', {
+        response: { id: 'resp_1', status: 'failed', error: { code: 'insufficient_quota', message: 'Quota exceeded for org_secret' } },
+      }),
+      event('response.failed', { code: 'insufficient_quota', message: 'Quota exceeded for org_secret' }),
+      event('response.failed', { code: 'insufficient_quota', response: { error: { message: 'account balance $0.00 for org_secret' } } }),
+    ];
+    for (const frame of respAccountFrames) {
+      for (const to of [chat, messages] as const) {
+        const liveResp = runLive(responses, to, [respStart, frame]);
+        expect(liveResp.outcome, `${to} ${frame}`).toBe('error');
+        expect(liveResp.text, `${to} ${frame}`).not.toMatch(/org_secret|insufficient_quota|Quota exceeded|balance/);
+        expect(liveResp.text, `${to} ${frame}`).toContain('Upstream provider unavailable');
+      }
+    }
   });
 
   it('reconciles whitespace-only streamed tool arguments with a final {} snapshot without conflict', () => {

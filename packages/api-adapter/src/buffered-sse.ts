@@ -9,12 +9,15 @@ import {
   isRecord,
   isSseFailure,
   isUnfinishedResponsesItemStatus,
+  isUpstreamAccountError,
   mergeReportedUsageFields,
   objectValue,
   parseJsonObject,
   parseSseBuffer,
   stringifyToolArguments,
   toolArgumentsObject,
+  UPSTREAM_UNAVAILABLE_MESSAGE,
+  withOuterMessage,
   type ParsedSseEvent,
 } from './utils.js';
 
@@ -41,14 +44,6 @@ const USAGE_BREAKDOWNS = [
 function mergeUsage(previous: unknown, value: unknown): Body | undefined {
   if (!isRecord(previous) && !isRecord(value)) return undefined;
   return mergeReportedUsageFields(previous, value, USAGE_BREAKDOWNS);
-}
-
-/** An error object, given the first usable message from around it when its own is missing or blank. */
-function withOuterMessage(error: unknown, ...outer: unknown[]): unknown {
-  if (typeof error === 'string') return error.trim() ? error : (outer.find(isNonEmptyString) ?? error);
-  if (!isRecord(error) || isNonEmptyString(error.message)) return error;
-  const message = outer.find(isNonEmptyString);
-  return message === undefined ? error : { ...error, message };
 }
 
 /** The text a message holds, as an output item gives it. */
@@ -92,20 +87,42 @@ function decodeEvent(event: ParsedSseEvent, data: string): { frame: Body | null;
 
 /** The failure an event reports, as the source protocol's envelope, or null when it reports none. */
 function failureOf(responses: boolean, event: ParsedSseEvent, type: string | null, frame: Body | null, data: string): Body | null {
-  if (responses && (type === 'response.failed' || type === 'response.cancelled')) {
+  if (responses) {
     const nested = objectValue(frame?.response);
-    // A relay may write the failure as plain text, or its details beside the event's type.
-    const { code, message, param }: Body = frame ?? { message: data };
-    const error = withOuterMessage(nested.error ?? frame?.error, nested.message, message);
-    const hasOuterError = code !== undefined || message !== undefined || param !== undefined;
-    return {
-      ...nested,
-      status: type === 'response.failed' ? 'failed' : 'cancelled',
-      error: error ?? (hasOuterError || type === 'response.failed' ? { code, message, param } : null),
-    };
+    const terminal = isRecord(frame?.response) ? nested : objectValue(frame);
+    const terminalFailed = isResponsesCompletionEvent(type)
+      && (terminal.status === 'failed' || terminal.status === 'cancelled');
+    if (type === 'response.failed' || type === 'response.cancelled' || terminalFailed) {
+      const status = terminalFailed
+        ? terminal.status
+        : (type === 'response.failed' ? 'failed' : 'cancelled');
+      if (isUpstreamAccountError(nested.error, nested) || isUpstreamAccountError(frame?.error, frame ?? undefined)) {
+        return { status, error: { type: 'api_error', message: UPSTREAM_UNAVAILABLE_MESSAGE } };
+      }
+      // A relay may write the failure as plain text, or its details beside the event's type.
+      const { code, message, param }: Body = frame ?? { message: data };
+      const error = withOuterMessage(nested.error ?? frame?.error, nested.message, message);
+      const hasOuterError = code !== undefined || message !== undefined || param !== undefined;
+      return {
+        ...nested,
+        status,
+        error: error ?? (hasOuterError || status === 'failed' ? { code, message, param } : null),
+      };
+    }
   }
   if (isSseFailure(event, frame)) {
-    return { type: 'error', error: withOuterMessage(frame?.error, frame?.message) ?? frame ?? { message: data || 'Upstream error' } };
+    const error = withOuterMessage(frame?.error, frame?.message) ?? frame ?? { message: data || 'Upstream error' };
+    if (isUpstreamAccountError(frame?.error, frame ?? undefined)) {
+      const code = [
+        frame?.code,
+        isRecord(frame?.error) ? frame.error.code : undefined,
+        isRecord(frame?.error) ? frame.error.type : undefined,
+        frame?.error,
+        frame?.type,
+      ].find((value) => isUpstreamAccountError(value));
+      return { type: 'error', error: { ...(typeof code === 'string' ? { type: code } : { type: 'api_error' }), message: UPSTREAM_UNAVAILABLE_MESSAGE } };
+    }
+    return { type: 'error', error };
   }
   return null;
 }
@@ -248,9 +265,8 @@ function messagesReader(): Reader {
     for (const [slot, block] of blocks) {
       const args = inputs.get(slot);
       const unclosed = block.type === 'tool_use' && !closed.has(slot);
-      // The `{}` a block starts with is a placeholder: unclosed and without input, the call never arrived.
-      const placeholder = !block.input || (isRecord(block.input) && Object.keys(block.input).length === 0);
-      if (unclosed && !cut && !args && placeholder) return null;
+      // An unclosed tool block with no deltas never finalized its initial input (whether `{}` or pre-populated).
+      if (unclosed && !cut && !args) return null;
       // A tool block a cut answer never closed is no finished call, whatever its input. Cut before
       // any input, it got no arguments, not the `{}` its start held.
       const open = cut && unclosed;
@@ -310,11 +326,76 @@ function sameItem(a: Body, b: Body): boolean {
   return ['id', 'call_id', 'name'].every((key) => !nonEmptyString(a[key]) || !nonEmptyString(b[key]) || a[key] === b[key]);
 }
 
-/** How a terminal event ended the response: a failure it states, then the event's own ending. A completed
- * event ends a job an earlier snapshot left queued or in progress, unless its response says it was cut. */
-function terminalStatus(type: string, response: Body): unknown {
-  if (response.status === 'failed' || response.status === 'cancelled') return response.status;
+interface ResponseHead {
+  id?: string;
+  model?: string;
+  usage?: Body;
+}
+
+/** How a terminal completion event ended the response: incomplete when the event or response says so, else completed. */
+function terminalStatus(type: string, response: Body): 'completed' | 'incomplete' {
   return type === 'response.incomplete' || response.status === 'incomplete' ? 'incomplete' : 'completed';
+}
+
+/** The streamed item each terminal one repeats. Exact matches come first, by ID and then by position, so a
+ * looser match never takes the item another terminal item names; a looser one must be unambiguous. */
+function matchStreamed(
+  terminal: Body[],
+  items: ReadonlyMap<number, Body>,
+  streamedText: (index: number) => string,
+): Array<[index: number, item: Body]> {
+  const taken = new Set<number>();
+  const matched = new Map<number, number>();
+  const assign = (position: number, index: number): void => {
+    matched.set(position, index);
+    taken.add(index);
+  };
+  terminal.forEach((item, position) => {
+    const id = nonEmptyString(item.id);
+    const callId = nonEmptyString(item.call_id);
+    if (id === undefined && callId === undefined) return;
+    for (const [index, streamed] of items) {
+      if (taken.has(index)) continue;
+      // An ID shared with an item of another kind, call ID or name names no repeat of it.
+      if (((id !== undefined && streamed.id === id) || (callId !== undefined && streamed.call_id === callId))
+        && sameItem(streamed, item)) {
+        assign(position, index);
+        return;
+      }
+    }
+  });
+  terminal.forEach((item, position) => {
+    const atPosition = items.get(position);
+    if (!matched.has(position) && atPosition && !taken.has(position) && sameItem(atPosition, item)) assign(position, position);
+  });
+  const unmatchedOfType = new Map<unknown, number>();
+  terminal.forEach((item, position) => {
+    if (!matched.has(position)) unmatchedOfType.set(item.type, (unmatchedOfType.get(item.type) ?? 0) + 1);
+  });
+  let maxIndex = items.size ? Math.max(...items.keys()) : -1;
+  return terminal.map((item, position) => {
+    const exact = matched.get(position);
+    if (exact !== undefined) return [exact, item];
+    const atPosition = items.get(position);
+    let index: number | undefined;
+    // An upstream may rename a message in its terminal output. Calls with other IDs stay apart: a
+    // partial terminal output may carry a second call, which must not contradict the first.
+    if (item.type === 'message' && atPosition?.type === 'message' && !taken.has(position)) index = position;
+    else {
+      const candidates = [...items.entries()]
+        .filter(([streamedIndex, streamed]) => !taken.has(streamedIndex) && sameItem(streamed, item))
+        .map(([streamedIndex]) => streamedIndex);
+      if (candidates.length === 1 && unmatchedOfType.get(item.type) === 1) index = candidates[0];
+      else if (item.type === 'message' && candidates.length > 1) {
+        const text = itemText(item);
+        const sameText = candidates.filter((candidate) => streamedText(candidate) === text);
+        if (sameText.length === 1) index = sameText[0];
+      }
+    }
+    if (index === undefined) index = !atPosition && !taken.has(position) ? position : ++maxIndex;
+    taken.add(index);
+    return [index, item];
+  });
 }
 
 /**
@@ -452,66 +533,10 @@ function responsesReader(recovered = false, priorConflict = false): Reader {
   function streamedText(index: number): string {
     return ordered(parts.get(index) ?? new Map<number, Part>()).map((part) => part.value).join('');
   }
-  /** The streamed item each terminal one repeats. Exact matches come first, by ID and then by position, so a
-   * looser match never takes the item another terminal item names; a looser one must be unambiguous. */
-  function matchStreamed(terminal: Body[]): Array<[index: number, item: Body]> {
-    const taken = new Set<number>();
-    const matched = new Map<number, number>();
-    const assign = (position: number, index: number): void => {
-      matched.set(position, index);
-      taken.add(index);
-    };
-    terminal.forEach((item, position) => {
-      const id = nonEmptyString(item.id);
-      const callId = nonEmptyString(item.call_id);
-      if (id === undefined && callId === undefined) return;
-      for (const [index, streamed] of items) {
-        if (taken.has(index)) continue;
-        // An ID shared with an item of another kind, call ID or name names no repeat of it.
-        if (((id !== undefined && streamed.id === id) || (callId !== undefined && streamed.call_id === callId))
-          && sameItem(streamed, item)) {
-          assign(position, index);
-          return;
-        }
-      }
-    });
-    terminal.forEach((item, position) => {
-      const atPosition = items.get(position);
-      if (!matched.has(position) && atPosition && !taken.has(position) && sameItem(atPosition, item)) assign(position, position);
-    });
-    const unmatchedOfType = new Map<unknown, number>();
-    terminal.forEach((item, position) => {
-      if (!matched.has(position)) unmatchedOfType.set(item.type, (unmatchedOfType.get(item.type) ?? 0) + 1);
-    });
-    let maxIndex = items.size ? Math.max(...items.keys()) : -1;
-    return terminal.map((item, position) => {
-      const exact = matched.get(position);
-      if (exact !== undefined) return [exact, item];
-      const atPosition = items.get(position);
-      let index: number | undefined;
-      // An upstream may rename a message in its terminal output. Calls with other IDs stay apart: a
-      // partial terminal output may carry a second call, which must not contradict the first.
-      if (item.type === 'message' && atPosition?.type === 'message' && !taken.has(position)) index = position;
-      else {
-        const candidates = [...items.entries()]
-          .filter(([streamedIndex, streamed]) => !taken.has(streamedIndex) && sameItem(streamed, item))
-          .map(([streamedIndex]) => streamedIndex);
-        if (candidates.length === 1 && unmatchedOfType.get(item.type) === 1) index = candidates[0];
-        else if (item.type === 'message' && candidates.length > 1) {
-          const text = itemText(item);
-          const sameText = candidates.filter((candidate) => streamedText(candidate) === text);
-          if (sameText.length === 1) index = sameText[0];
-        }
-      }
-      if (index === undefined) index = !atPosition && !taken.has(position) ? position : ++maxIndex;
-      taken.add(index);
-      return [index, item];
-    });
-  }
   /** A terminal output can repeat only some items, or empty shells of them: it adds to what streamed, and the text
    * it gives stands. Returns the matched indices in terminal order, the set of repeated items, the calls it gave arguments, and whether it gave text. */
   function reconcile(output: unknown[], completed: boolean): { order: number[]; taken: Set<number>; args: Set<number>; text: boolean } {
-    const matched = matchStreamed(output.map(objectValue));
+    const matched = matchStreamed(output.map(objectValue), items, streamedText);
     const args = new Set<number>();
     let text = false;
     for (const [index, item] of matched) {
@@ -535,7 +560,7 @@ function responsesReader(recovered = false, priorConflict = false): Reader {
   }
   const failed = (message: string): Body => ({ status: 'failed', error: { message } });
   const conflictFailure = (): Body => failed('The upstream sent tool arguments that contradict the ones it streamed');
-  let head: Body = {};
+  let head: ResponseHead = {};
   /** Another response's events end the answer an earlier one streamed. An ID that arrives late is the same response. */
   function startResponse(response: Body): void {
     const id = nonEmptyString(response.id);
@@ -546,15 +571,20 @@ function responsesReader(recovered = false, priorConflict = false): Reader {
     open.clear();
     conflict = false;
   }
-  /** A snapshot of the response, with the ID, model and usage an earlier one gave. */
-  function withHead(response: Body): Body {
+  /** Extracts the response ID, model, and merged usage carried forward across snapshots. */
+  function readHead(response: Body): ResponseHead {
+    const id = nonEmptyString(response.id) ?? head.id;
+    const model = nonEmptyString(response.model) ?? head.model;
     const usage = mergeUsage(head.usage, response.usage);
     return {
-      ...response,
-      id: nonEmptyString(response.id) ?? head.id,
-      model: nonEmptyString(response.model) ?? head.model,
-      ...(usage ? { usage } : {}),
+      ...(id !== undefined ? { id } : {}),
+      ...(model !== undefined ? { model } : {}),
+      ...(usage !== undefined ? { usage } : {}),
     };
+  }
+  /** A snapshot of the response, with the ID, model and usage an earlier one gave. */
+  function withHead(response: Body): Body {
+    return { ...response, ...readHead(response) };
   }
   /** Writes assembled streamed message parts back into each surviving message item. */
   function mergeMessageParts(): void {
@@ -610,9 +640,6 @@ function responsesReader(recovered = false, priorConflict = false): Reader {
   /** The whole response, once its terminal event says how it ended. */
   function finishResponse(type: string, response: Body): Body {
     const status = terminalStatus(type, response);
-    if (status === 'failed' || status === 'cancelled') {
-      return { ...withHead(response), status, output: response.output ?? [] };
-    }
     const terminal = Array.isArray(response.output)
       ? reconcile(response.output, status === 'completed')
       : { order: [] as number[], taken: new Set<number>(), args: new Set<number>(), text: false };
@@ -652,7 +679,7 @@ function responsesReader(recovered = false, priorConflict = false): Reader {
     if (type === 'response.created' || type === 'response.queued' || type === 'response.in_progress') {
       const response = objectValue(frame.response);
       startResponse(response);
-      head = { ...head, ...withHead(response) };
+      head = readHead(response);
     }
     if (type === 'response.output_item.added' || type === 'response.output_item.done') {
       const raw = objectValue(frame.item);

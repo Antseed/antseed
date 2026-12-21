@@ -1034,6 +1034,14 @@ export function extractErrorMessage(parsed: Record<string, unknown>, fallback = 
   return fallback;
 }
 
+/** An error object, given the first usable message from around it when its own is missing or blank. */
+export function withOuterMessage(error: unknown, ...outer: unknown[]): unknown {
+  if (typeof error === 'string') return error.trim() ? error : (outer.find(isNonEmptyString) ?? error);
+  if (!isRecord(error) || isNonEmptyString(error.message)) return error;
+  const message = outer.find(isNonEmptyString);
+  return message === undefined ? error : { ...error, message };
+}
+
 /**
  * Upstream seller-account errors (quota, credit balance, credentials, org permissions) belong to the
  * seller's upstream account, never the buyer. Redact them to a generic message so account details,
@@ -1053,11 +1061,14 @@ const UPSTREAM_ACCOUNT_ERRORS: ReadonlySet<unknown> = new Set([
 export const UPSTREAM_UNAVAILABLE_MESSAGE = 'Upstream provider unavailable';
 
 export function isUpstreamAccountError(error: unknown, envelope?: Record<string, unknown>): boolean {
+  if (UPSTREAM_ACCOUNT_ERRORS.has(error)) return true;
   if (isRecord(error) && (UPSTREAM_ACCOUNT_ERRORS.has(error.type) || UPSTREAM_ACCOUNT_ERRORS.has(error.code))) {
     return true;
   }
   if (!envelope) return false;
-  return UPSTREAM_ACCOUNT_ERRORS.has(envelope.error) || UPSTREAM_ACCOUNT_ERRORS.has(envelope.code);
+  return UPSTREAM_ACCOUNT_ERRORS.has(envelope.error)
+    || UPSTREAM_ACCOUNT_ERRORS.has(envelope.code)
+    || UPSTREAM_ACCOUNT_ERRORS.has(envelope.type);
 }
 
 /**
