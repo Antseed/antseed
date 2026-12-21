@@ -1296,6 +1296,7 @@ test('Proxy: aborts the intercepted client transfer when the buyer proxy destroy
       assert.equal(outcome.complete, false, 'intercepted response must be incomplete on abrupt upstream abort')
       assert.equal(outcome.failed, true, 'intercepted client must observe a failed/aborted transfer')
     } finally {
+      releaseAbort()
       await proxy.stop()
       await buyer.close()
     }
@@ -1342,6 +1343,7 @@ test('Proxy: aborts the intercepted client transfer when the buyer proxy destroy
       assert.equal(outcome.complete, false)
       assert.equal(outcome.failed, true)
     } finally {
+      releaseAbort()
       await proxy.stop()
       await buyer.close()
     }

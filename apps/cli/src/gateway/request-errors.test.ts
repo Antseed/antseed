@@ -599,14 +599,19 @@ test('a resumable stream that ends with an error trailer while waiting for retry
         },
         (res) => {
           res.once('data', () => {
+            clearTimeout(timer)
             req.destroy()
             resolve()
           })
         },
       )
+      const timer = setTimeout(() => {
+        req.destroy()
+        reject(new Error('first chunk timed out'))
+      }, 3_000)
+      timer.unref()
       req.on('error', () => {})
       req.end(payload)
-      setTimeout(() => reject(new Error('first chunk timed out')), 3_000).unref()
     })
 
     // Wait for detach to actually mark the stream waiting for retry, then finish upstream with an error trailer.
@@ -627,6 +632,7 @@ test('a resumable stream that ends with an error trailer while waiting for retry
     assert.equal(retryOutcome.statusCode, 200)
     assert.match(retryOutcome.body, /fresh-retry/)
   } finally {
+    releaseErrorTrailer()
     await gateway.stop()
     await buyer.close()
     accounting.dispose()
