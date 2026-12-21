@@ -1,7 +1,7 @@
 import { getAddress } from 'ethers'
 import { diffHolds } from '../diff-hold.js'
 import { resultTimeKey, sentAuditTimes } from '../model-audit.js'
-import type { ModuleReports } from '../module-reports.js'
+import { retirePreSwapWaitingReports, type ModuleReports } from '../module-reports.js'
 import { dropSettledConfirmations, type PendingConfirmation } from '../pending-confirmations.js'
 import type { V2ReportSource } from '../run-chain.js'
 import { sameCheckFilter, type PublishedFlagReader } from '../same-check.js'
@@ -40,8 +40,9 @@ export async function moduleGuards(input: {
   timing?: TestTimingConfig | null
 }): Promise<ModuleGuards> {
   const { source, auditor, epoch, reader } = input
-  const { revoked, revocations, pending } = input.reports
+  const { revoked, revocations, registrySwaps, pending } = input.reports
   const events = input.reports.events.filter((event) => !revoked.has(getAddress(event.auditor)))
+  const activeOpinionEvents = retirePreSwapWaitingReports(events, registrySwaps ?? [])
   const voter = await source.payoutOf(auditor)
   // The finish times of what this auditor sent to this contract from any run here, read once when a report needs them.
   let sentTimes: ReturnType<typeof sentAuditTimes> | null = null
@@ -51,7 +52,7 @@ export async function moduleGuards(input: {
   // Only DIFF confirmations with pending check bits may override third-opinion rejection (e.g., two different
   // checks flagged by two auditors); UNDETERMINED-only turns must stay behind the prior-SAME guard.
   const askedDiffChecks = pendingDiffCheckTurns(unsettled)
-  const thirdOpinion = thirdOpinionFilter({ events, auditor: voter, myConfirmations: asked })
+  const thirdOpinion = thirdOpinionFilter({ events: activeOpinionEvents, auditor: voter, myConfirmations: asked })
   return {
     alreadyOnChain: alreadyOnChainFilter({
       events, auditor: voter, epoch, revocations,
@@ -76,6 +77,6 @@ export async function moduleGuards(input: {
         reason && askedDiffChecks.has(opinionKey(candidates[index]!.agentId, candidates[index]!.serviceHash, modelHash)) ? null : reason
       ))
     },
-    sameCheck: sameCheckFilter({ events, auditor: voter, reader, timing: input.timing }),
+    sameCheck: sameCheckFilter({ events: activeOpinionEvents, auditor: voter, reader, timing: input.timing }),
   }
 }

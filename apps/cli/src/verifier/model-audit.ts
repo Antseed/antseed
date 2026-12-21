@@ -826,7 +826,10 @@ export async function prepareModelAudits(input: {
     accepted.sort((left, right) => compareResults(
       left.agentId, serviceHash(left.result.service), right.agentId, serviceHash(right.result.service),
     ))
-    const partCount = Math.ceil(accepted.length / maxResults)
+    // Keep all rows for a given seller together in one batch whenever they fit within `maxResults`,
+    // so per-seller SAME deduplication never splits a seller's aliases across batch boundaries.
+    const slices = partitionAuditResults(accepted, maxResults)
+    const partCount = slices.length
     // Read once per model, not once per part: neither depends on the part.
     const bankExchanges = await loadBankReferenceExchanges(input.banksDir, model, input.manifest.epoch)
     const questionSets = new Map<string, Promise<EpochQuestionSetV1 | null>>()
@@ -841,7 +844,7 @@ export async function prepareModelAudits(input: {
       return found
     }
     for (let part = 1; part <= partCount; part += 1) {
-      const slice = accepted.slice((part - 1) * maxResults, part * maxResults)
+      const slice = slices[part - 1]!
       const key = partCount === 1 ? model : `${model}#${part}`
       const evidencePath = modelAuditEvidencePath(input.evidenceDir, input.manifest.runId, key)
       const evidenceDirectory = dirname(evidencePath)
@@ -1663,6 +1666,44 @@ export function finalAuditVerdict(result: ModelAuditSummaryV1['results'][number]
 /** The questions' own verdict of a result, as the attribution reads it. */
 function questionsVerdictOf(result: Pick<ModelAuditSummaryV1['results'][number], 'status' | 'questionsStatus'>): ModelAuditVerdict {
   return result.questionsStatus ?? result.status
+}
+
+/**
+ * Partitions sorted audit rows into batches of at most `maxResults` while keeping all rows for the
+ * same seller (`agentId`) together in one batch whenever that seller's group fits within `maxResults`.
+ * That prevents per-seller SAME selection from splitting one seller's aliases across batch boundaries.
+ */
+export function partitionAuditResults<T extends { agentId: bigint }>(rows: readonly T[], maxResults: number): T[][] {
+  if (rows.length === 0) return []
+  const limit = Math.max(1, maxResults)
+  const slices: T[][] = []
+  let current: T[] = []
+  let index = 0
+  while (index < rows.length) {
+    const agentId = rows[index]!.agentId
+    let end = index + 1
+    while (end < rows.length && rows[end]!.agentId === agentId) end += 1
+    const groupSize = end - index
+    if (groupSize <= limit) {
+      if (current.length > 0 && current.length + groupSize > limit) {
+        slices.push(current)
+        current = []
+      }
+      for (let i = index; i < end; i += 1) current.push(rows[i]!)
+    } else {
+      // Degenerate case where one seller alone exceeds `maxResults`: spill across batches cleanly.
+      if (current.length > 0) {
+        slices.push(current)
+        current = []
+      }
+      for (let i = index; i < end; i += limit) {
+        slices.push(rows.slice(i, Math.min(i + limit, end)))
+      }
+    }
+    index = end
+  }
+  if (current.length > 0) slices.push(current)
+  return slices
 }
 
 async function readModelSummary(path: string, runId: string, model: string): Promise<ModelAuditSummaryV1> {

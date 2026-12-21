@@ -1,7 +1,7 @@
 import chalk from 'chalk'
 import { getAddress, type AbstractSigner } from 'ethers'
 import { fetchIpfsText } from '@antseed/model-verifier'
-import { AUDITOR_ROLE, type VerificationV2Suite, type VerifierVerdict } from '@antseed/node/payments'
+import { AUDITOR_ROLE, VERIFIER_VERDICT, type VerificationV2Suite, type VerifierVerdict } from '@antseed/node/payments'
 import type { AntseedConfig } from '../../../config/types.js'
 import { readAuditWindow } from '../../../verifier/audit-window.js'
 import { readVerifierRunManifest, type VerifierRunManifestV1 } from '../../../verifier/audit-artifacts.js'
@@ -222,6 +222,7 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
   if (!input.dryRun && !signer) throw new Error('a signer is required to submit')
   const result: SubmitV2Result = { tally: null, dropped: [] }
   await suite.assertWiring()
+  await suite.refreshAuditorRegistry?.()
 
   const { window, submission } = input.prefetched ?? await prepareV2Submission({
     suite, evidenceDir, testTiming: input.testTiming, ...(input.runId ? { runId: input.runId } : {}),
@@ -310,12 +311,22 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
   const contract = getAddress(suite.addresses.kbfAuditsV2)
   const ledgerPath = modelAuditLedgerPath(evidenceDir, manifest.runId, chainId, contract)
   const ledger = await readModelAuditLedger(ledgerPath, { runId: manifest.runId, epoch: manifest.epoch, auditor: address, chainId, contract })
-  const items: Array<{ audit: PreparedModelAudit; original: PreparedModelAudit; results: Awaited<ReturnType<typeof prepareKbfV2>>['results'] }> = []
+  const items: Array<{
+    audit: PreparedModelAudit
+    original: PreparedModelAudit
+    results: Awaited<ReturnType<typeof prepareKbfV2>>['results']
+    claimedSameAgents: ReadonlyMap<bigint, { serviceHash: string; service: string }>
+  }> = []
   const outcomes: ModelOutcome[] = []
   const roleLostKeys: string[] = []
   const allowDiff = input.target !== null
+  const claimedSameByModel = new Map<string, Map<bigint, { serviceHash: string; service: string }>>()
   for (const audit of prepared) {
-    const kbf = await prepareKbfV2({ suite, self: address, audit, allowDiff, ...guards })
+    const modelKey = normalized(audit.modelHash)
+    const modelClaimed = claimedSameByModel.get(modelKey) ?? new Map<bigint, { serviceHash: string; service: string }>()
+    claimedSameByModel.set(modelKey, modelClaimed)
+    const claimedBeforePart = new Map(modelClaimed)
+    const kbf = await prepareKbfV2({ suite, self: address, audit, allowDiff, claimedSameAgents: claimedBeforePart, ...guards })
     for (const drop of kbf.dropped) {
       console.log(chalk.dim(`${audit.model} agent ${drop.agentId}: left out: ${drop.reason}`))
       if (drop.held) unsent.push(`${audit.model} ${drop.agentId}: ${drop.reason}`)
@@ -330,8 +341,23 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
       model: audit.model, sent: kbf.results, dropped: kbf.dropped,
       none: kbf.audit || kbf.dropped.length > 0 ? null : kbf.closed ? 'epoch-over' : 'no-role',
     })
-    if (kbf.audit) items.push({ audit: withLedgerKey(kbf.audit, ledger, evidenceDir, manifest.runId), original: audit, results: kbf.results })
-    else console.log(chalk.dim(`${audit.key}: ${kbf.reason}`))
+    if (kbf.audit) {
+      const serviceByKey = new Map(kbf.audit.evidence.results.map((row) => [resultTimeKey(row.agentId, row.serviceHash), row.service]))
+      for (const row of kbf.results) {
+        if (row.verdict === VERIFIER_VERDICT.SAME && !modelClaimed.has(row.agentId)) {
+          modelClaimed.set(row.agentId, {
+            serviceHash: row.serviceHash,
+            service: serviceByKey.get(resultTimeKey(row.agentId, row.serviceHash)) ?? row.serviceHash,
+          })
+        }
+      }
+      items.push({
+        audit: withLedgerKey(kbf.audit, ledger, evidenceDir, manifest.runId),
+        original: audit,
+        results: kbf.results,
+        claimedSameAgents: claimedBeforePart,
+      })
+    } else console.log(chalk.dim(`${audit.key}: ${kbf.reason}`))
   }
 
   // Reconcile unfinished ledger entries that already mined on-chain even when all rows of that

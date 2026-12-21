@@ -300,18 +300,40 @@ contract DeployLocalFull is Script {
             require(rewards.rewardsStartEpoch() <= effectiveEpoch, "V2 rewards must start before the V2 minter share");
         }
 
+        // Check for live V1 verification modifiers bound to this stack independently of any explicit override,
+        // so a stale `VERIFICATION_POINTS_POLICY` can never leave the real V1 modifier active alongside V2.
+        address[] memory detectedV1 =
+            _detectedV1Policies(pointsPolicyRegistry, v1Controller, usageAccounting, address(verificationRegistry));
+        if (policyV1 != address(0)) {
+            for (uint256 i; i < detectedV1.length; ++i) {
+                require(
+                    detectedV1[i] == policyV1,
+                    "stale VERIFICATION_POINTS_POLICY: another V1 verification policy is registered"
+                );
+            }
+        }
+        address[] memory v1Policies = _v1VerificationPolicies(
+            pointsPolicyRegistry, policyV1, v1Controller, usageAccounting, address(verificationRegistry)
+        );
+        address[] memory currentPolicies = _currentPolicies(pointsPolicyRegistry);
+        address[] memory desiredPolicies = _desiredPolicyOrder(
+            currentPolicies, v1Policies, address(verificationRegistry)
+        );
+        uint256 firstDiff = _firstPolicyDiff(currentPolicies, desiredPolicies);
+
         vm.startBroadcast(key);
         // The V1 share goes first: the gate's minter shares never sum above 100%.
         if (v1Share != 0) gate.removeMinter(VERIFICATION_MINTER_ID);
         if (!v2Wired) gate.setMinter(VERIFICATION_V2_MINTER_ID, address(rewards), uint32(share), true);
-        address[] memory v1Policies = _v1VerificationPolicies(
-            pointsPolicyRegistry, policyV1, v1Controller, usageAccounting, address(verificationRegistry)
-        );
-        for (uint256 i; i < v1Policies.length; ++i) {
-            pointsPolicyRegistry.removePolicy(v1Policies[i]);
-        }
-        if (!pointsPolicyRegistry.isPolicyRegistered(address(verificationRegistry))) {
-            pointsPolicyRegistry.registerPolicy(address(verificationRegistry));
+        // Preserve modifier order: put V2 in V1's slot and keep any trailing modifiers (such as
+        // AntseedStakeBackedUsagePolicy, which enforces its cap only when last) at the end.
+        if (firstDiff < currentPolicies.length || firstDiff < desiredPolicies.length) {
+            for (uint256 i = firstDiff; i < currentPolicies.length; ++i) {
+                pointsPolicyRegistry.removePolicy(currentPolicies[i]);
+            }
+            for (uint256 i = firstDiff; i < desiredPolicies.length; ++i) {
+                pointsPolicyRegistry.registerPolicy(desiredPolicies[i]);
+            }
         }
         if (!verificationRegistry.policyActive()) verificationRegistry.setPolicyActive(true);
         vm.stopBroadcast();
@@ -329,9 +351,130 @@ contract DeployLocalFull is Script {
         require(
             _v1VerificationPolicies(
                 pointsPolicyRegistry, policyV1, v1Controller, usageAccounting, address(verificationRegistry)
-            ).length == 0,
+            ).length == 0
+                && _detectedV1Policies(
+                    pointsPolicyRegistry, v1Controller, usageAccounting, address(verificationRegistry)
+                ).length == 0,
             "V1 verification points policy still registered"
         );
+        uint256 finalCount = pointsPolicyRegistry.policyCount();
+        require(finalCount == desiredPolicies.length, "points policy order length mismatch");
+        for (uint256 i; i < finalCount; ++i) {
+            require(pointsPolicyRegistry.policyAt(i) == desiredPolicies[i], "points policy order mismatch");
+        }
+    }
+
+    function _currentPolicies(AntseedPointsPolicyRegistry registry) private view returns (address[] memory list) {
+        uint256 count = registry.policyCount();
+        list = new address[](count);
+        for (uint256 i; i < count; ++i) {
+            list[i] = registry.policyAt(i);
+        }
+    }
+
+    function _containsAddress(address[] memory list, address target) private pure returns (bool) {
+        for (uint256 i; i < list.length; ++i) {
+            if (list[i] == target) return true;
+        }
+        return false;
+    }
+
+    /// @dev Computes the target modifier order with all `v1Policies` removed, `v2` inserted in the first
+    ///      removed V1 slot (or before any trailing last-only policy such as `AntseedStakeBackedUsagePolicy`),
+    ///      and every other modifier kept in its original relative order with last-only modifiers at the end.
+    function _desiredPolicyOrder(address[] memory current, address[] memory v1Policies, address v2)
+        private
+        view
+        returns (address[] memory desired)
+    {
+        uint256 maxLen = current.length + 1;
+        address[] memory normal = new address[](maxLen);
+        address[] memory trailing = new address[](maxLen);
+        uint256 normalCount;
+        uint256 trailingCount;
+        uint256 insertAt = type(uint256).max;
+        bool v2Placed;
+
+        for (uint256 i; i < current.length; ++i) {
+            address policy = current[i];
+            if (_containsAddress(v1Policies, policy)) {
+                if (insertAt == type(uint256).max) insertAt = normalCount;
+                continue;
+            }
+            if (policy == v2) {
+                // Keep V2 in place when no V1 slot precedes it and no last-only policy was before it.
+                if (insertAt == type(uint256).max && trailingCount == 0) {
+                    normal[normalCount++] = v2;
+                    v2Placed = true;
+                }
+                continue;
+            }
+            if (_isLastOnlyPolicy(policy)) {
+                trailing[trailingCount++] = policy;
+            } else {
+                normal[normalCount++] = policy;
+            }
+        }
+
+        desired = new address[](normalCount + trailingCount + (v2Placed ? 0 : 1));
+        uint256 out;
+        if (!v2Placed) {
+            uint256 v2Pos = insertAt == type(uint256).max ? normalCount : insertAt;
+            for (uint256 i; i < v2Pos; ++i) {
+                desired[out++] = normal[i];
+            }
+            desired[out++] = v2;
+            for (uint256 i = v2Pos; i < normalCount; ++i) {
+                desired[out++] = normal[i];
+            }
+        } else {
+            for (uint256 i; i < normalCount; ++i) {
+                desired[out++] = normal[i];
+            }
+        }
+        for (uint256 i; i < trailingCount; ++i) {
+            desired[out++] = trailing[i];
+        }
+    }
+
+    function _firstPolicyDiff(address[] memory current, address[] memory desired) private pure returns (uint256) {
+        uint256 shared = current.length < desired.length ? current.length : desired.length;
+        for (uint256 i; i < shared; ++i) {
+            if (current[i] != desired[i]) return i;
+        }
+        return shared;
+    }
+
+    /// @dev `AntseedStakeBackedUsagePolicy` enforces its cap only when it is the last modifier in the
+    ///      points policy registry. Identify it via its `pointsPerAnts()` / `buyerBpsAboveCap()` interface.
+    function _isLastOnlyPolicy(address policy) private view returns (bool) {
+        return _hasUint256View(policy, "pointsPerAnts()") && _hasUint256View(policy, "buyerBpsAboveCap()");
+    }
+
+    function _hasUint256View(address target, string memory signature) private view returns (bool) {
+        (bool ok, bytes memory data) = target.staticcall(abi.encodeWithSignature(signature));
+        return ok && data.length == 32;
+    }
+
+    /// @notice Registered modifiers (other than `v2`) bound to this stack's V1 verification controller
+    ///         (`results() == v1Controller`) and `usageAccounting()`.
+    function _detectedV1Policies(
+        AntseedPointsPolicyRegistry registry,
+        address v1Controller,
+        address usageAccounting,
+        address v2
+    ) private view returns (address[] memory found) {
+        uint256 count = registry.policyCount();
+        found = new address[](count);
+        uint256 n;
+        for (uint256 i; i < count; ++i) {
+            address policy = registry.policyAt(i);
+            if (policy == v2) continue;
+            if (_isV1VerificationPolicy(policy, v1Controller, usageAccounting)) found[n++] = policy;
+        }
+        assembly ("memory-safe") {
+            mstore(found, n)
+        }
     }
 
     /// @notice The registered V1 verification points policies: `named` when explicitly supplied, or otherwise
@@ -344,17 +487,15 @@ contract DeployLocalFull is Script {
         address usageAccounting,
         address v2
     ) private view returns (address[] memory found) {
+        if (named == address(0)) {
+            return _detectedV1Policies(registry, v1Controller, usageAccounting, v2);
+        }
         uint256 count = registry.policyCount();
         found = new address[](count);
         uint256 n;
         for (uint256 i; i < count; ++i) {
             address policy = registry.policyAt(i);
-            if (policy == v2) continue;
-            if (named != address(0)) {
-                if (policy == named) found[n++] = policy;
-            } else if (_isV1VerificationPolicy(policy, v1Controller, usageAccounting)) {
-                found[n++] = policy;
-            }
+            if (policy != v2 && policy == named) found[n++] = policy;
         }
         assembly ("memory-safe") {
             mstore(found, n)

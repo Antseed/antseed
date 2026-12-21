@@ -270,4 +270,14 @@ describe('pool verification', () => {
     Object.assign(inactive.indexer, { verifications: vi.fn(async () => { throw new Error('down'); }) });
     expect((await poolsView(inactive.ctx)).pools[0]!.verification).toBeUndefined();
   });
+
+  it('keeps pool list and detail available with indexed verdicts when the verification registry address is invalid', async () => {
+    const { ctx } = withRegistry();
+    Object.assign(ctx.chain, { verificationRegistryAddress: 'not-a-valid-address' });
+    const list = await poolsView(ctx);
+    const detail = await singlePool(ctx, 1);
+    expect(list.pools[0]).toMatchObject({ agentId: 1, yield: { status: 'settled' } });
+    expect(list.pools[0]!.verification).toMatchObject({ sameCount: 6, diffCount: 1, pointsMultiplierBps: null });
+    expect(detail.verification).toEqual(list.pools[0]!.verification);
+  });
 });

@@ -105,7 +105,9 @@ contract AntseedAuditorRegistry is IAntseedAuditorRegistry, Ownable2Step {
     ///         most 64 bytes; links are empty or `https://` / `ipfs://` of at most 256 bytes.
     function setAuditorProfile(string calldata name, string calldata iconUri, string calldata url) external {
         if (roles[msg.sender] == 0) revert NotAuthorized();
-        if (bytes(name).length > MAX_PROFILE_NAME_BYTES || !_isPlainText(bytes(name))) revert InvalidProfile();
+        if (bytes(name).length > MAX_PROFILE_NAME_BYTES || !VerificationLib.isPlainText(bytes(name))) {
+            revert InvalidProfile();
+        }
         VerificationLib.validateUri(iconUri, MAX_PROFILE_URI_BYTES);
         VerificationLib.validateUri(url, MAX_PROFILE_URI_BYTES);
         _profiles[msg.sender] = AuditorProfile(name, iconUri, url);
@@ -201,14 +203,5 @@ contract AntseedAuditorRegistry is IAntseedAuditorRegistry, Ownable2Step {
         assembly ("memory-safe") {
             mstore(auditors, count)
         }
-    }
-
-    /// @dev Spaces and the characters a link may hold (`VerificationLib.isSafeChar`): printable
-    ///      ASCII only, so a name never carries markup or hidden characters.
-    function _isPlainText(bytes calldata b) private pure returns (bool) {
-        for (uint256 i; i < b.length; ++i) {
-            if (b[i] != 0x20 && !VerificationLib.isSafeChar(b[i])) return false;
-        }
-        return true;
     }
 }

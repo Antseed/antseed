@@ -4,7 +4,9 @@ pragma solidity ^0.8.24;
 import { Test } from "forge-std/Test.sol";
 import { AntseedRegistry } from "../../core/AntseedRegistry.sol";
 import { AntseedEmissionsGate } from "../../emissions/AntseedEmissionsGate.sol";
+import { AntseedUsageAccounting } from "../../emissions/AntseedUsageAccounting.sol";
 import { AntseedPointsPolicyRegistry } from "../../policies/AntseedPointsPolicyRegistry.sol";
+import { AntseedStakeBackedUsagePolicy } from "../../policies/AntseedStakeBackedUsagePolicy.sol";
 import { AntseedVerificationRegistry } from "../../verification/AntseedVerificationRegistry.sol";
 import { AntseedVerificationRewards } from "../../verification/AntseedVerificationRewards.sol";
 import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistry.sol";
@@ -27,8 +29,16 @@ contract M005UsageAccounting {
     }
 }
 
-/// @notice Stands in for a registered V1 verification points policy: the registry only needs code.
-contract M005PolicyStandIn { }
+/// @notice Stands in for a registered modifier: passes points through unchanged.
+contract M005PolicyStandIn {
+    function points(bytes32, address, address, uint256 sellerPoints, uint256 buyerPoints)
+        external
+        pure
+        returns (uint256, uint256)
+    {
+        return (sellerPoints, buyerPoints);
+    }
+}
 
 /// @notice A V1 verification points policy as `wireVerificationV2` identifies it when unnamed:
 ///         bound to the stack's V1 verification controller (`results()`) and `usageAccounting()`.
@@ -39,6 +49,36 @@ contract M005V1PolicyStandIn {
     constructor(address results_, address usageAccounting_) {
         results = results_;
         usageAccounting = usageAccounting_;
+    }
+
+    function points(bytes32, address, address, uint256 sellerPoints, uint256 buyerPoints)
+        external
+        pure
+        returns (uint256, uint256)
+    {
+        return (sellerPoints, buyerPoints);
+    }
+}
+
+/// @notice Minimal seller pools implementing the stake-backed policy's committed-stake views.
+contract M005StakeBackedPools {
+    uint256 public constant MAX_STAKE_EPOCHS = 104;
+    mapping(address seller => uint256 agentId) public agentIdForSeller;
+    mapping(uint256 agentId => uint256 weight) private _weight;
+    mapping(uint256 agentId => uint256 activeStake) private _activeStake;
+
+    function setPool(address seller, uint256 agentId, uint256 activeStake_, uint256 weight_) external {
+        agentIdForSeller[seller] = agentId;
+        _activeStake[agentId] = activeStake_;
+        _weight[agentId] = weight_;
+    }
+
+    function poolWeightAtEpoch(uint256 agentId, uint256) external view returns (uint256) {
+        return _weight[agentId];
+    }
+
+    function poolActiveStakeAtEpoch(uint256 agentId, uint256) external view returns (uint256) {
+        return _activeStake[agentId];
     }
 }
 
@@ -715,5 +755,164 @@ contract M005VerificationModulesTest is Test {
         local.wireVerificationV2With(w);
         (, uint32 share,) = realGate.minters(v2Id);
         assertEq(share, 10_000);
+    }
+
+    /// @dev `wireVerificationV2` preserves modifier order so a trailing `AntseedStakeBackedUsagePolicy`
+    ///      stays last in `AntseedPointsPolicyRegistry` and keeps enforcing its cap on settlements above
+    ///      the pool's committed stake before and after cutover.
+    function test_wireVerificationV2KeepsStakeBackedCapLast() public {
+        address deployer = vm.addr(ANVIL_ACCOUNT_0_KEY);
+        bytes32 v1Id = keccak256("antseed.emissions.verification.v1");
+        address recorder = address(0xC0DE);
+        address buyer = address(0xB0B1);
+        address seller = address(0x5E11);
+        uint256 agentId = 42;
+
+        vm.warp(1_775_728_461 + 10 * 7 days + 1);
+        vm.startPrank(deployer);
+        AntseedEmissionsGate realGate = new AntseedEmissionsGate(address(0x7EA), address(0x5E5E), 50_000, 40_000);
+        realGate.setMinter(v1Id, address(0x9999), 10_000, true);
+        vm.stopPrank();
+        vm.warp(block.timestamp + 7 days);
+
+        M005StakeBackedPools stakePools = new M005StakeBackedPools();
+        // 1 ANTS locked at max lock (104 epochs) => committedStake = (104 - 10) / (104 - 10) = 1 ANTS.
+        stakePools.setPool(seller, agentId, 1e18, 104e18);
+
+        vm.startPrank(deployer);
+        AntseedRegistry localRegistry = new AntseedRegistry();
+        MockERC8004Registry localIdentity = new MockERC8004Registry();
+        AntseedPointsPolicyRegistry localPolicyRegistry = new AntseedPointsPolicyRegistry(deployer);
+        AntseedUsageAccounting realAccounting =
+            new AntseedUsageAccounting(address(stakePools), recorder, address(realGate));
+        realAccounting.setPointsPolicy(address(localPolicyRegistry));
+        localRegistry.setIdentityRegistry(address(localIdentity));
+        localRegistry.setEmissions(address(realAccounting));
+
+        address washTrading = address(new M005PolicyStandIn());
+        address policyV1 = address(new M005V1PolicyStandIn(address(0x9999), address(realAccounting)));
+        AntseedStakeBackedUsagePolicy stakeCap = new AntseedStakeBackedUsagePolicy(address(realAccounting), deployer);
+        // Cap = 1,000 points per committed ANTS; keep 20% (2,000 bps) of buyer points above the cap.
+        stakeCap.setPointsPerAnts(1_000);
+        stakeCap.setBuyerBpsAboveCap(2_000);
+
+        localPolicyRegistry.registerPolicy(washTrading);
+        localPolicyRegistry.registerPolicy(policyV1);
+        localPolicyRegistry.registerPolicy(address(stakeCap));
+        vm.stopPrank();
+
+        uint256 epoch = realAccounting.currentEpoch();
+        // Before cutover: settling 5,000 raw usage caps seller at 1,000 and gives buyer 1,000 + 20% of 4,000 = 1,800.
+        vm.prank(recorder);
+        realAccounting.accruePoints(bytes32(uint256(1)), buyer, seller, 5_000);
+        assertEq(realAccounting.agentEpochUsage(epoch, agentId).points, 1_000, "pre-cutover seller capped");
+        assertEq(realAccounting.buyerAgentEpochUsage(epoch, buyer, agentId).points, 1_800, "pre-cutover buyer above cap");
+
+        // Deploy V2 via M005 and run the local cutover helper.
+        M005DeployVerificationModules.Config memory settings;
+        settings.chainId = block.chainid;
+        settings.registry = address(localRegistry);
+        settings.identityRegistry = address(localIdentity);
+        settings.sellerPools = address(stakePools);
+        settings.usageAccounting = address(realAccounting);
+        settings.pointsPolicyRegistry = address(localPolicyRegistry);
+        settings.owner = deployer;
+        settings.deploymentNonce = vm.getNonce(deployer);
+        settings.kbfSlot = script.defaultGuardrails();
+        settings.rewardsStartEpoch = script.UNSET();
+        settings.rewardsClaimDelayEpochs = script.UNSET();
+        settings.auditorRoleMask = 1;
+        M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
+        // Advance past rewards.firstEpoch() so cutover can move the minter share.
+        vm.warp(block.timestamp + 7 days);
+
+        DeployLocalFull local = new DeployLocalFull();
+        DeployLocalFull.WireVerificationV2 memory w = DeployLocalFull.WireVerificationV2({
+            deployerKey: ANVIL_ACCOUNT_0_KEY,
+            gate: address(realGate),
+            pointsPolicyRegistry: address(localPolicyRegistry),
+            verificationRegistry: address(d.verificationRegistry),
+            rewards: address(d.rewards),
+            policyV1: address(0),
+            minterShare: 0
+        });
+        local.wireVerificationV2With(w);
+
+        assertEq(localPolicyRegistry.policyCount(), 3, "exact modifier count preserved");
+        assertEq(localPolicyRegistry.policyAt(0), washTrading, "wash trading stays first");
+        assertEq(localPolicyRegistry.policyAt(1), address(d.verificationRegistry), "V2 takes V1 slot");
+        assertEq(localPolicyRegistry.policyAt(2), address(stakeCap), "stake-backed cap stays last");
+
+        // After cutover (in the new epoch): settling 5,000 raw usage still enforces the cap (1,000 seller / 1,800 buyer).
+        uint256 afterEpoch = realAccounting.currentEpoch();
+        vm.prank(recorder);
+        realAccounting.accruePoints(bytes32(uint256(2)), buyer, seller, 5_000);
+        assertEq(realAccounting.agentEpochUsage(afterEpoch, agentId).points, 1_000, "post-cutover seller still capped");
+        assertEq(
+            realAccounting.buyerAgentEpochUsage(afterEpoch, buyer, agentId).points,
+            1_800,
+            "post-cutover buyer still reduced above cap"
+        );
+        // A second settlement in the same epoch above the exhausted cap awards 0 seller points and 20% buyer points.
+        vm.prank(recorder);
+        realAccounting.accruePoints(bytes32(uint256(3)), buyer, seller, 5_000);
+        assertEq(realAccounting.agentEpochUsage(afterEpoch, agentId).points, 1_000, "exhausted cap awards 0 seller");
+        assertEq(
+            realAccounting.buyerAgentEpochUsage(afterEpoch, buyer, agentId).points,
+            2_800,
+            "exhausted cap keeps 20% buyer points"
+        );
+
+        // Idempotent rerun emits no logs when order is already correct.
+        vm.recordLogs();
+        local.wireVerificationV2With(w);
+        assertEq(vm.getRecordedLogs().length, 0, "rerun with stake-backed cap last is a no-op");
+    }
+
+    /// @dev Supplying a stale explicit `policyV1` address must revert before broadcasting when another
+    ///      live V1 verification policy bound to the V1 controller and usage accounting is still registered.
+    function test_wireVerificationV2RejectsStaleExplicitV1Policy() public {
+        address deployer = vm.addr(ANVIL_ACCOUNT_0_KEY);
+        bytes32 v1Id = keccak256("antseed.emissions.verification.v1");
+        vm.warp(1_775_728_461 + 10 * 7 days + 1);
+        vm.startPrank(deployer);
+        AntseedEmissionsGate realGate = new AntseedEmissionsGate(address(0x7EA), address(0x5E5E), 50_000, 40_000);
+        realGate.setMinter(v1Id, address(0x9999), 10_000, true);
+        vm.stopPrank();
+        vm.warp(block.timestamp + 7 days);
+        _deployProtocol(address(realGate), deployer);
+        address realPolicyV1 = address(new M005V1PolicyStandIn(address(0x9999), address(accounting)));
+        vm.prank(deployer);
+        pointsPolicyRegistry.registerPolicy(realPolicyV1);
+
+        owner = deployer;
+        M005DeployVerificationModules.Deployment memory d = script.runWith(config());
+
+        DeployLocalFull local = new DeployLocalFull();
+        DeployLocalFull.WireVerificationV2 memory stale = DeployLocalFull.WireVerificationV2({
+            deployerKey: ANVIL_ACCOUNT_0_KEY,
+            gate: address(realGate),
+            pointsPolicyRegistry: address(pointsPolicyRegistry),
+            verificationRegistry: address(d.verificationRegistry),
+            rewards: address(d.rewards),
+            policyV1: address(0xDEAD),
+            minterShare: 0
+        });
+        vm.expectRevert("stale VERIFICATION_POINTS_POLICY: another V1 verification policy is registered");
+        local.wireVerificationV2With(stale);
+        assertTrue(pointsPolicyRegistry.isPolicyRegistered(realPolicyV1), "state unchanged after revert");
+        assertFalse(pointsPolicyRegistry.isPolicyRegistered(address(d.verificationRegistry)));
+
+        // Providing the real V1 policy address succeeds and cuts over cleanly.
+        stale.policyV1 = realPolicyV1;
+        local.wireVerificationV2With(stale);
+        assertFalse(pointsPolicyRegistry.isPolicyRegistered(realPolicyV1));
+        assertTrue(pointsPolicyRegistry.isPolicyRegistered(address(d.verificationRegistry)));
+
+        // Once no V1 verification policy remains registered, a rerun with the stale override is a clean no-op.
+        stale.policyV1 = address(0xDEAD);
+        vm.recordLogs();
+        local.wireVerificationV2With(stale);
+        assertEq(vm.getRecordedLogs().length, 0);
     }
 }

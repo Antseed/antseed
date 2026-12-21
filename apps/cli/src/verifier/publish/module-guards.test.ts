@@ -34,6 +34,8 @@ interface Chain {
   payouts: Map<string, string>
   /** The contract's report round of every service now. */
   round: bigint
+  /** Optional `AuditorRegistrySet` swap positions emitted by KBF V2. */
+  registrySwaps?: Array<{ auditorRegistry: string; blockNumber: number; logIndex: number; transactionHash: string }>
   reads: number
   fail: boolean
 }
@@ -57,6 +59,7 @@ function chainOf(overrides: Partial<Chain> = {}): { chain: Chain; suite: Verific
       reportOf: async () => 0, reportChecksOf: async () => 0, serviceStatus: async () => ({ ...none, ...chain.status }),
       queryServiceAudits: async () => { chain.reads += 1; if (chain.fail) throw new Error('rpc down'); return chain.events },
       queryModelAudits: async () => [],
+      ...(chain.registrySwaps ? { queryAuditorRegistrySet: async () => chain.registrySwaps! } : {}),
     },
   } as unknown as VerificationV2Suite
   return { chain, suite }
@@ -89,6 +92,7 @@ function audit(input: { kbf?: Outcome } = {}): PreparedModelAudit {
   const questions = input.kbf ?? 'pass'
   const row = {
     agentId: '7', peerId: '2'.repeat(40), serviceHash: SERVICE, service: MODEL, auditedAt: NOW,
+    verdict: questions === 'flag' ? 'DIFF' : 'SAME',
     referenceId: 'ref', audit: { auditId: 'a', evidencePath: 'a.json', evidenceHash: ZeroHash },
   } as unknown as ModelAuditSellerResultV1
   const readings: CheckReading[] = [{ check: 'kbf', subject: 'model', outcome: questions }]
@@ -261,4 +265,40 @@ test('an UNDETERMINED-only waiting turn never bypasses the prior-SAME third-opin
   const guards = await guardsOf(suite, THIRD)
   const prepared = await prepareKbfV2({ suite, self: THIRD, audit: audit(), ...guards })
   assert.deepEqual([prepared.audit, prepared.dropped.map((row) => row.code)], [null, ['third-opinion']])
+})
+
+test('a lone pre-swap waiting DIFF does not block a fresh first report after an auditor-registry swap, while a settled pre-swap SAME still stands', async () => {
+  const preSwapDiff = report(FIRST, VERIFIER_VERDICT.DIFF)
+  const swapEvent = {
+    auditorRegistry: getAddress('0x' + '77'.repeat(20)),
+    blockNumber: preSwapDiff.blockNumber + 1,
+    logIndex: 0,
+    transactionHash: '0x' + 'ee'.repeat(32),
+  }
+  // FIRST remains approved on the new registry, and the contract advanced reportRound to 1 on the swap.
+  const { suite: diffSwapped } = chainOf({
+    events: [preSwapDiff],
+    round: 1n,
+    registrySwaps: [swapEvent],
+  })
+  const guardsAfterSwap = await guardsOf(diffSwapped, SECOND)
+  const freshReport = await prepareKbfV2({ suite: diffSwapped, self: SECOND, audit: audit(), ...guardsAfterSwap })
+  assert.deepEqual(freshReport.dropped, [], 'pre-swap unconfirmed DIFF is retired after registry swap')
+  assert.deepEqual(freshReport.results.map((row) => row.verdict), [VERIFIER_VERDICT.SAME])
+
+  // Contrast: a SAME recorded before the swap already reached quorum (reports: 1 >= required: 1) and still stands.
+  const preSwapSame = report(FIRST, VERIFIER_VERDICT.SAME)
+  const sameSwapEvent = {
+    auditorRegistry: getAddress('0x' + '77'.repeat(20)),
+    blockNumber: preSwapSame.blockNumber + 1,
+    logIndex: 0,
+    transactionHash: '0x' + 'ef'.repeat(32),
+  }
+  const { suite: sameSwapped } = chainOf({
+    events: [preSwapSame],
+    round: 1n,
+    registrySwaps: [sameSwapEvent],
+  })
+  const blockedSame = await prepareKbfV2({ suite: sameSwapped, self: SECOND, audit: audit(), ...await guardsOf(sameSwapped, SECOND) })
+  assert.deepEqual([blockedSame.audit, blockedSame.dropped.map((row) => row.code)], [null, ['third-opinion']])
 })

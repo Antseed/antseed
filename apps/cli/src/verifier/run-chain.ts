@@ -67,11 +67,11 @@ async function firstBlock(suite: VerificationV2Suite, timestamp: number, floor =
 
 /** Each auditor's payout address at `epoch`, by checksummed auditor address. */
 export async function v2Payouts(suite: Pick<VerificationV2Suite, 'auditorRegistry'>, epoch: bigint, auditors: readonly string[]): Promise<Map<string, string>> {
-  return new Map(await Promise.all(auditors.map(async (auditor) => [getAddress(auditor), await payoutOf(suite, epoch, auditor)] as const)))
+  return new Map(await Promise.all(auditors.map(async (auditor) => [getAddress(auditor), await v2PayoutOf(suite, epoch, auditor)] as const)))
 }
 
-/** `auditor`'s payout address at `epoch`; an auditor without one is its own. */
-async function payoutOf(suite: Pick<VerificationV2Suite, 'auditorRegistry'>, epoch: bigint, auditor: string): Promise<string> {
+/** `auditor`'s payout address at `epoch`; defaults to `auditor` when no separate payout is configured. */
+export async function v2PayoutOf(suite: Pick<VerificationV2Suite, 'auditorRegistry'>, epoch: bigint, auditor: string): Promise<string> {
   const payout = await suite.auditorRegistry.payoutOfAt(auditor, epoch)
   return getAddress(payout === ZeroAddress ? auditor : payout)
 }
@@ -108,6 +108,16 @@ export function v2ReportSource(suite: VerificationV2Suite, epoch: bigint, option
     },
     options?.dataDir ? eventCachePath(options.dataDir, contractAddress) : null,
   )
+  const statusOf = async (agentId: bigint, serviceHash: string): Promise<RecordedStatus> => {
+    const status = await suite.kbf.serviceStatus(agentId, serviceHash)
+    return {
+      modelHash: status.modelHash,
+      verdict: status.verdict,
+      epoch: status.epoch,
+      flags: status.diffChecks,
+      updatedAt: Number(status.updatedAt),
+    }
+  }
   return {
     label: 'KBF V2',
     contractAddress,
@@ -131,22 +141,16 @@ export function v2ReportSource(suite: VerificationV2Suite, epoch: bigint, option
       : {}),
     reportRound: async (agentId, serviceHash) => Number(await suite.kbf.reportRound(agentId, serviceHash)),
     serviceStatusByHash: async (agentId, serviceHash) => {
-      const status = await suite.kbf.serviceStatus(agentId, serviceHash)
-      return { verdict: status.verdict, epoch: status.epoch, flags: status.diffChecks, modelHash: status.modelHash }
+      const { verdict, epoch, flags, modelHash } = await statusOf(agentId, serviceHash)
+      return { verdict, epoch, flags, modelHash }
     },
-    recordedStatus: async (agentId, serviceHash) => {
-      const status = await suite.kbf.serviceStatus(agentId, serviceHash)
-      return {
-        modelHash: status.modelHash, verdict: status.verdict, epoch: status.epoch,
-        flags: status.diffChecks, updatedAt: Number(status.updatedAt),
-      }
-    },
+    recordedStatus: statusOf,
     requiredDiffReports: () => suite.kbf.requiredReports(VERIFIER_VERDICT.DIFF),
     confirmationRoster: async () => {
       const auditors = await v2Roster(suite, epoch)
       return { auditors, payoutByAuditor: await v2Payouts(suite, epoch, auditors) }
     },
-    payoutOf: (auditor) => payoutOf(suite, epoch, auditor),
+    payoutOf: (auditor) => v2PayoutOf(suite, epoch, auditor),
     revokedAuditors: (auditors) => v2RevokedAuditors(suite, epoch, auditors),
   }
 }
@@ -164,6 +168,11 @@ export async function v2RevokedAuditors(suite: Pick<VerificationV2Suite, 'audito
 }
 
 /** Whether `auditor` can still act this epoch: `verifier run`'s approval gate. */
-export async function v2CanAct(suite: Pick<VerificationV2Suite, 'auditorRegistry'>, auditor: string, epoch: bigint): Promise<boolean> {
+export async function v2CanAct(
+  suite: Pick<VerificationV2Suite, 'auditorRegistry'> & Partial<Pick<VerificationV2Suite, 'refreshAuditorRegistry'>>,
+  auditor: string,
+  epoch: bigint,
+): Promise<boolean> {
+  await suite.refreshAuditorRegistry?.()
   return suite.auditorRegistry.canActAt(auditor, epoch, AUDITOR_ROLE.KBF)
 }

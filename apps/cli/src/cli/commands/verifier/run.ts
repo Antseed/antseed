@@ -63,6 +63,7 @@ import { findAdvertisedService } from '../../../verifier/service-discovery.js'
 import { configuredVerifierModels, resolveVerifierCommandModels, verifierModelServices } from '../../../verifier/model-config.js'
 import { describeAuditorSource, resolveAuditorAddress } from './auditor-identity.js'
 import { alreadyJudgedByOther, otherOpinions, type OtherOpinion } from '../../../verifier/third-opinion.js'
+import { retirePreSwapWaitingReports } from '../../../verifier/module-reports.js'
 import { attachFirstFlags, createPublishedFlagReader, isFreshConfirmation } from '../../../verifier/same-check.js'
 import { fetchIpfsText } from '@antseed/model-verifier'
 import { DIFF_HOLD_EPOCHS, diffHolds, type DiffHolds } from '../../../verifier/diff-hold.js'
@@ -895,6 +896,7 @@ export async function runVerifierRound(
       if (assignedMode) {
         const suite = requiredV2Suite(config)
         await suite.assertWiring()
+        await suite.refreshAuditorRegistry?.()
         const auditor = await resolveAuditorAddress({
           config: config.verifier, dataDir: globalOptions.dataDir, flag: options.auditor,
         })
@@ -953,11 +955,19 @@ export async function runVerifierRound(
         }
         if (client) {
           try {
-            const events = await loadEpochAuditEvents({ reader: client, epochStartedAt: epochWindow.startedAt, deploymentBlock: client.deploymentBlock })
+            const swapFromBlock = client.deploymentBlock !== undefined
+              ? client.deploymentBlock
+              : await client.firstBlockAtOrAfter(epochWindow.startedAt, 0)
+            const [events, swapEvents] = await Promise.all([
+              loadEpochAuditEvents({ reader: client, epochStartedAt: epochWindow.startedAt, deploymentBlock: client.deploymentBlock }),
+              client.queryAuditorRegistrySet ? client.queryAuditorRegistrySet(swapFromBlock, 'latest') : Promise.resolve([]),
+            ])
+            const registrySwaps = swapEvents.map((event) => ({ blockNumber: event.blockNumber, logIndex: event.logIndex }))
+            const activeEvents = retirePreSwapWaitingReports(events, registrySwaps)
             // A revoked auditor's reports no longer count, so they are no opinion (see `otherOpinions`).
-            const revoked = await v2RevokedAuditors(requiredV2Suite(config), BigInt(epochWindow.epoch), events.map((event) => event.auditor))
+            const revoked = await v2RevokedAuditors(requiredV2Suite(config), BigInt(epochWindow.epoch), activeEvents.map((event) => event.auditor))
             // Counted per key here, not per payout address: a seller another key of this operator judged is not paid for twice.
-            othersOpinions = otherOpinions(events.map(({ reporter: _payout, ...event }) => event), me, revoked)
+            othersOpinions = otherOpinions(activeEvents.map(({ reporter: _payout, ...event }) => event), me, revoked)
           } catch (error) {
             // Going on without them would pay sellers another auditor already judged, whose results
             // `submit` then drops. Stop the round instead: the next tick reads them again.

@@ -50,8 +50,36 @@ export function createCheckEndpoint(protocol: string, baseUrl: string, apiKey: s
   throw new Error(`unsupported --protocol "${protocol}" (expected openai or anthropic)`)
 }
 
+/** Default block window size for backward scan when looking up the latest published audit. */
+const CHECK_SCAN_WINDOW_BLOCKS = 10_000
+
+/**
+ * Scans backward from the chain head down to `floorBlock` in bounded windows and returns the newest
+ * `ModelAudited` event with an `ipfs://` evidence URI, stopping at the first window that contains one
+ * so repeated `verifier check` calls never rescan the entire deployment history.
+ */
+export async function findLatestPublishedAudit(input: {
+  latestBlockNumber: () => Promise<bigint | number>
+  queryModelAudits: (filter: { modelHash: string }, fromBlock: number, toBlock: number) => Promise<ModelAuditedEvent[]>
+  modelHash: string
+  floorBlock: number
+  windowSize?: number
+}): Promise<ModelAuditedEvent | null> {
+  const windowSize = input.windowSize ?? CHECK_SCAN_WINDOW_BLOCKS
+  const head = Number(await input.latestBlockNumber())
+  if (head < input.floorBlock) return null
+  for (let toBlock = head; toBlock >= input.floorBlock; toBlock -= windowSize) {
+    const fromBlock = Math.max(input.floorBlock, toBlock - windowSize + 1)
+    const events = await input.queryModelAudits({ modelHash: input.modelHash }, fromBlock, toBlock)
+    const latest = latestPublishedAudit(events)
+    if (latest) return latest
+    if (fromBlock === input.floorBlock) break
+  }
+  return null
+}
+
 /** Resolves the starting block for on-chain `verifier check` lookups, requiring either `--from-block` or a configured deploy block. */
-export function resolveCheckFromBlock(flagValue: string | undefined, deploymentBlock: number | undefined): number | undefined {
+export function resolveCheckFromBlock(flagValue: string | undefined, deploymentBlock: number | undefined): number {
   if (flagValue !== undefined) {
     if (!/^\d+$/.test(flagValue.trim())) throw new Error(`invalid --from-block "${flagValue}" (expected a non-negative integer)`)
     return Number(flagValue.trim())
@@ -62,7 +90,7 @@ export function resolveCheckFromBlock(flagValue: string | undefined, deploymentB
       + 'set payments.crypto.verificationV2DeployBlock in config, pass --from-block <block>, or pass --audit <ipfs://cid>',
     )
   }
-  return undefined
+  return deploymentBlock
 }
 
 export function registerVerifierCheckCommand(verifier: Command): void {
@@ -95,8 +123,13 @@ export function registerVerifierCheckCommand(verifier: Command): void {
         const suite = requireVerificationSuite(config, options.rpcUrl ? { rpcUrl: options.rpcUrl } : {})
         // Read-only audit lookup uses the lighter wiring check so historical audits remain readable after KBF retirement.
         await suite.assertRewardsWiring()
-        const fromBlock = resolveCheckFromBlock(options.fromBlock, suite.kbf.deploymentBlock)
-        const latest = latestPublishedAudit(await suite.kbf.queryModelAudits({ modelHash: modelHash(model) }, fromBlock))
+        const floorBlock = resolveCheckFromBlock(options.fromBlock, suite.kbf.deploymentBlock)
+        const latest = await findLatestPublishedAudit({
+          latestBlockNumber: () => suite.registry.latestBlockNumber(),
+          queryModelAudits: (filter, from, to) => suite.kbf.queryModelAudits(filter, from, to),
+          modelHash: modelHash(model),
+          floorBlock,
+        })
         if (!latest) throw new Error(`no published on-chain audit found for ${model}`)
         log(`Audit      ${latest.evidenceUri} (epoch ${latest.epoch}, block ${latest.blockNumber})`)
         resolved = await resolveAuditReference(latest.evidenceUri, { ...resolveOptions, evidenceHash: latest.evidenceHash })

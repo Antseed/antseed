@@ -34,19 +34,23 @@ export interface V2Multipliers {
 export async function loadV2Multipliers(ctx: AntsContext, agentIds: readonly number[]): Promise<V2Multipliers | null> {
   const target = ctx.chain.verificationRegistryAddress;
   if (!target) return null;
-  const provider = ctx.requirePools().provider;
-  const ids = [...new Set(agentIds.filter(id => Number.isSafeInteger(id) && id > 0))];
-  const policyPlan = buildLivePolicyPlan({
-    verificationRegistry: target,
-    ...(ctx.chain.usageAccountingAddress ? { usageAccounting: ctx.chain.usageAccountingAddress } : {}),
-    ...(ctx.chain.pointsPolicyRegistryAddress ? { pointsPolicyRegistry: ctx.chain.pointsPolicyRegistryAddress } : {}),
-  });
-  const requests: MulticallRequest[] = [
-    ...policyPlan.requests,
-    ...ids.map(id => ({ target, iface: REGISTRY_IFACE, method: 'agentMultipliers', args: [id] })),
-  ];
   let results: Array<unknown[] | null>;
-  try { results = await multicallRead(provider, requests); } catch { return null; }
+  let policyPlan: ReturnType<typeof buildLivePolicyPlan>;
+  let provider: ReturnType<AntsContext['requirePools']>['provider'];
+  const ids = [...new Set(agentIds.filter(id => Number.isSafeInteger(id) && id > 0))];
+  try {
+    provider = ctx.requirePools().provider;
+    policyPlan = buildLivePolicyPlan({
+      verificationRegistry: target,
+      ...(ctx.chain.usageAccountingAddress ? { usageAccounting: ctx.chain.usageAccountingAddress } : {}),
+      ...(ctx.chain.pointsPolicyRegistryAddress ? { pointsPolicyRegistry: ctx.chain.pointsPolicyRegistryAddress } : {}),
+    });
+    const requests: MulticallRequest[] = [
+      ...policyPlan.requests,
+      ...ids.map(id => ({ target: policyPlan.verificationRegistry, iface: REGISTRY_IFACE, method: 'agentMultipliers', args: [id] })),
+    ];
+    results = await multicallRead(provider, requests);
+  } catch { return null; }
   const policy = await resolveLivePolicyState(results, policyPlan, (follow) => multicallRead(provider, follow));
   if (policy.state === 'unknown') return null;
   const agentOffset = policyPlan.requests.length;

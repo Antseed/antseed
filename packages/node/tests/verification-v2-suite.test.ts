@@ -160,6 +160,56 @@ describe('VerificationV2Suite', () => {
     expect(suite.auditorRegistry.contractAddress).toBe(swapped);
   });
 
+  it('refreshes the adopted auditor registry after a live KBF swap and after swapping back', async () => {
+    const swapped = address('f3');
+    const badGateRegistry = address('f4');
+    const auditorA = address('c1');
+    const auditorB = address('c2');
+    const answers = wired();
+    const { suite, call } = stubbedSuite(answers);
+    const base = call.getMockImplementation()!;
+    call.mockImplementation(async (tx) => {
+      const target = String(tx.to);
+      if (target === ADDRESSES.auditorRegistry || target === swapped || target === badGateRegistry) {
+        const parsed = IFACES.auditorRegistry.parseTransaction({ data: tx.data! })!;
+        if (parsed.name === 'emissionsGate') {
+          return IFACES.auditorRegistry.encodeFunctionResult(parsed.fragment, [target === badGateRegistry ? OTHER : GATE]);
+        }
+        if (parsed.name === 'canActAt') {
+          const who = getAddress(String(parsed.args[0]));
+          const allowed = target === swapped ? who === auditorB : who === auditorA;
+          return IFACES.auditorRegistry.encodeFunctionResult(parsed.fragment, [allowed]);
+        }
+      }
+      return base(tx);
+    });
+
+    // Initial wiring validates on configured registry A (auditorA allowed, auditorB not).
+    await expect(suite.assertWiring()).resolves.toBeUndefined();
+    expect(suite.auditorRegistry.contractAddress).toBe(ADDRESSES.auditorRegistry);
+    expect(await suite.auditorRegistry.canActAt(auditorA, 1n, AUDITOR_ROLE.KBF)).toBe(true);
+    expect(await suite.auditorRegistry.canActAt(auditorB, 1n, AUDITOR_ROLE.KBF)).toBe(false);
+
+    // KBF swaps live to registry B (auditorA revoked, auditorB allowed).
+    answers.kbfAuditsV2.auditorRegistry = [swapped];
+    await suite.refreshAuditorRegistry();
+    expect(suite.auditorRegistry.contractAddress).toBe(swapped);
+    expect(await suite.auditorRegistry.canActAt(auditorA, 1n, AUDITOR_ROLE.KBF)).toBe(false);
+    expect(await suite.auditorRegistry.canActAt(auditorB, 1n, AUDITOR_ROLE.KBF)).toBe(true);
+
+    // Rejects a swap to a registry bound to another emissions gate while preserving the prior client.
+    answers.kbfAuditsV2.auditorRegistry = [badGateRegistry];
+    await expect(suite.refreshAuditorRegistry()).rejects.toThrow(VerificationV2WiringError);
+    expect(suite.auditorRegistry.contractAddress).toBe(swapped);
+
+    // Swapping back to configured registry A restores A cleanly.
+    answers.kbfAuditsV2.auditorRegistry = [ADDRESSES.auditorRegistry];
+    await suite.refreshAuditorRegistry();
+    expect(suite.auditorRegistry.contractAddress).toBe(ADDRESSES.auditorRegistry);
+    expect(await suite.auditorRegistry.canActAt(auditorA, 1n, AUDITOR_ROLE.KBF)).toBe(true);
+    expect(await suite.auditorRegistry.canActAt(auditorB, 1n, AUDITOR_ROLE.KBF)).toBe(false);
+  });
+
   it('refuses a missing address', () => {
     expect(() => new VerificationV2Suite({ ...RPC, addresses: { ...ADDRESSES, kbfAuditsV2: '' } })).toThrow(/kbfAuditsV2 is missing/);
   });

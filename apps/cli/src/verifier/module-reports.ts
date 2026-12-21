@@ -16,13 +16,41 @@ export interface ModuleReports {
   payoutByAuditor: Map<string, string>
   /** Auditors that reported this epoch and can no longer act: their reports do not count. */
   revoked: Set<string>
-  /** Log positions where `revocationNonce` increased (a role removal moved every open report round). */
+  /** Log positions where `revocationNonce` increased or an auditor-registry swap bumped open report rounds. */
   revocations: RevocationPoint[]
+  /** Log positions where `AuditorRegistrySet` swapped the module's auditor registry and reset unconfirmed rounds. */
+  registrySwaps: RevocationPoint[]
   /** Reports a DIFF needs, per check. */
   required: number
   blockTimestamps: Map<number, number>
   /** Every waiting report; `dropSettledConfirmations` leaves out the settled ones. */
   pending: PendingConfirmation[]
+}
+
+/**
+ * Drops unconfirmed waiting reports (`reports < required`) emitted strictly before the latest
+ * `AuditorRegistrySet` swap. On-chain, swapping the auditor registry increments `_roundOffset` so
+ * pre-swap unconfirmed votes can never reach quorum and must not block a fresh audit by the newly
+ * assigned auditor (even when the prior reporter remains approved on the new registry). Pre-swap
+ * verdicts that already reached quorum (`reports >= required`) and all post-swap events are kept.
+ */
+export function retirePreSwapWaitingReports(
+  events: readonly ReportEvent[],
+  registrySwaps: readonly RevocationPoint[],
+): ReportEvent[] {
+  if (registrySwaps.length === 0) return [...events]
+  let latestSwap = registrySwaps[0]!
+  for (const swap of registrySwaps) {
+    if (swap.blockNumber > latestSwap.blockNumber
+      || (swap.blockNumber === latestSwap.blockNumber && swap.logIndex > latestSwap.logIndex)) {
+      latestSwap = swap
+    }
+  }
+  return events.filter((event) => {
+    const beforeSwap = event.blockNumber < latestSwap.blockNumber
+      || (event.blockNumber === latestSwap.blockNumber && event.logIndex < latestSwap.logIndex)
+    return !beforeSwap || event.reports >= event.required
+  })
 }
 
 /**
@@ -62,13 +90,15 @@ export async function readModuleReports(source: V2ReportSource, input: {
   models?: readonly string[]
   timing?: TestTimingConfig | null
 }): Promise<ModuleReports> {
-  const loadRevocations = async (): Promise<RevocationPoint[]> => {
-    if (!source.queryAuditorRolesSet && !source.queryAuditorRegistrySet) return []
+  const loadResets = async (): Promise<{ revocations: RevocationPoint[]; registrySwaps: RevocationPoint[] }> => {
+    if (!source.queryAuditorRolesSet && !source.queryAuditorRegistrySet) {
+      return { revocations: [], registrySwaps: [] }
+    }
     const fromDeployment = source.deploymentBlock !== undefined
     const fromBlock = fromDeployment
       ? source.deploymentBlock!
       : await source.firstBlockAtOrAfter(input.epochStartedAt, 0)
-    const [initialNonce, roleEvents, registrySwaps] = await Promise.all([
+    const [initialNonce, roleEvents, swapEvents] = await Promise.all([
       !fromDeployment && source.queryAuditorRolesSet
         ? (fromBlock <= 0
           ? Promise.resolve(0n)
@@ -77,20 +107,24 @@ export async function readModuleReports(source: V2ReportSource, input: {
       source.queryAuditorRolesSet ? source.queryAuditorRolesSet(fromBlock, 'latest') : Promise.resolve([]),
       source.queryAuditorRegistrySet ? source.queryAuditorRegistrySet(fromBlock, 'latest') : Promise.resolve([]),
     ])
-    const points = [
+    const registrySwaps = swapEvents
+      .map((event): RevocationPoint => ({ blockNumber: event.blockNumber, logIndex: event.logIndex }))
+      .sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex)
+    const revocations = [
       ...extractRevocationPoints(roleEvents, fromDeployment, initialNonce),
-      ...registrySwaps.map((event): RevocationPoint => ({ blockNumber: event.blockNumber, logIndex: event.logIndex })),
-    ]
-    return points.sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex)
+      ...registrySwaps,
+    ].sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex)
+    return { revocations, registrySwaps }
   }
-  const [{ auditors, payoutByAuditor }, events, required, revocations] = await Promise.all([
+  const [{ auditors, payoutByAuditor }, events, required, { revocations, registrySwaps }] = await Promise.all([
     source.confirmationRoster(),
     loadEpochAuditEvents({ reader: source, epochStartedAt: input.epochStartedAt, deploymentBlock: source.deploymentBlock }),
     source.requiredDiffReports(),
-    loadRevocations(),
+    loadResets(),
   ])
   const revoked = await source.revokedAuditors(events.map((event) => event.auditor))
-  const reports = epochReports(events, { revoked })
+  const activeEvents = retirePreSwapWaitingReports(events, registrySwaps)
+  const reports = epochReports(activeEvents, { revoked })
   const blockTimestamps = await loadBlockTimestamps(
     { getBlock: (block) => source.provider.getBlock(block) }, waitingReportBlocks(reports),
   )
@@ -98,5 +132,5 @@ export async function readModuleReports(source: V2ReportSource, input: {
     reports, epoch: input.epoch, blockTimestamps, now: input.now, auditor: input.auditor, auditors, payoutByAuditor,
     auditedModels: input.auditedModels, ...(input.models ? { models: input.models } : {}), timing: input.timing,
   })
-  return { events, reports, auditors, payoutByAuditor, revoked, revocations, required, blockTimestamps, pending }
+  return { events, reports, auditors, payoutByAuditor, revoked, revocations, registrySwaps, required, blockTimestamps, pending }
 }

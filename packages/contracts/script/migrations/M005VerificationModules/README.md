@@ -130,34 +130,48 @@ change no points. Do them in this order:
    `verificationRegistry.agentMultipliers(agentId)`. Removing V1 before V2 has replacement verdicts
    drops live V1 penalties and bonuses on new settlements until V2 audits land.
 4. **Points policy registry owner and verification owner (final cutover):** once V2 has replacement
-   verdicts for live services, switch the points policy over without a gap or overlap. Never leave the V1
-   verification points policy and the V2 registry active together, or both adjust the same settlement:
+   verdicts for live services, switch the points policy over without a gap or overlap, **and preserve
+   modifier order** so any trailing last-only modifier (such as `AntseedStakeBackedUsagePolicy`, which
+   enforces its cap only while it is the last entry in `AntseedPointsPolicyRegistry` and otherwise passes
+   points through unchanged) remains last. Never leave the V1 verification points policy and the V2
+   registry active together, or both adjust the same settlement:
 
    - **Distinct owners (recommended default):** keep `verificationRegistry` unregistered on
      `pointsPolicyRegistry` during step 3. Once V2 coverage is verified:
      1. The **verification owner** calls `verificationRegistry.setPolicyActive(true)`. Because
         `verificationRegistry` is not yet registered, settlements still apply only V1 until step 2.
-     2. The **points policy registry owner** executes an atomic batch on `pointsPolicyRegistry`:
+     2. The **points policy registry owner** executes an atomic batch on `pointsPolicyRegistry` that
+        replaces V1 in its slot and re-registers every modifier that followed V1 (in particular
+        `stakeBackedUsagePolicy`) in its original order:
 
         ```solidity
+        // Example when current order is [washTrading, verificationPointsPolicyV1, stakeBackedUsagePolicy]:
         pointsPolicyRegistry.removePolicy(verificationPointsPolicyV1);  // only if registered
-        pointsPolicyRegistry.registerPolicy(verificationRegistry);
+        pointsPolicyRegistry.removePolicy(stakeBackedUsagePolicy);      // any modifiers after V1, in order
+        pointsPolicyRegistry.registerPolicy(verificationRegistry);      // takes V1's slot
+        pointsPolicyRegistry.registerPolicy(stakeBackedUsagePolicy);    // stays last!
         ```
 
      If `verificationRegistry` was registered early in shadow mode (`policyActive == false`) and the
      two contracts have distinct owners, first unregister `verificationRegistry` from
      `pointsPolicyRegistry` before following steps 1 and 2 above so activating it never overlaps with V1.
-   - **Shared owner (or single multisig/timelock owning both contracts):** you may execute all three
-     calls in a single atomic batch (`removePolicy(v1)`, `registerPolicy(v2)`, `setPolicyActive(true)`),
-     or register `verificationRegistry` early in shadow mode and batch `removePolicy(v1)` +
-     `setPolicyActive(true)` together.
+     Whenever registering `verificationRegistry` early in shadow mode on a stack that already has
+     `stakeBackedUsagePolicy` registered, remove and re-register `stakeBackedUsagePolicy` after
+     `verificationRegistry` in the same atomic batch so the stake-backed cap never leaves the last slot.
+   - **Shared owner (or single multisig/timelock owning both contracts):** you may execute the
+     order-preserving registry swap and `verificationRegistry.setPolicyActive(true)` in a single atomic
+     batch (`removePolicy(v1)`, remove any trailing modifiers, `registerPolicy(v2)`, re-register trailing
+     modifiers in order, `setPolicyActive(true)`), or register `verificationRegistry` ahead of any
+     trailing last-only modifier in shadow mode and batch `removePolicy(v1)` + `setPolicyActive(true)`
+     together.
 
 On a local Anvil chain, `script/DeployLocalFull.s.sol`'s `wireVerificationV2()` does steps 2 and 3 from
 `EMISSIONS_GATE`, `POINTS_POLICY_REGISTRY`, `VERIFICATION_REGISTRY` and `VERIFICATION_REWARDS`, with `VERIFICATION_POINTS_POLICY`
 (the V1 policy) and `VERIFICATION_V2_MINTER_SHARE` optional. It verifies `POINTS_POLICY_REGISTRY` is the live
 policy attached to `usageAccounting`, refuses to move the share while KBF is stopped or the rewards would start
-later than the share does, removes the explicitly named V1 policy (or when omitted, a registered V1 policy bound
-to the gate's V1 verification controller and usage accounting), and resumes a cutover that stopped part way.
+later than the share does, rejects a stale `VERIFICATION_POINTS_POLICY` when another V1 policy bound to the gate's
+V1 verification controller and usage accounting is still registered, preserves modifier order (keeping trailing
+last-only policies such as `AntseedStakeBackedUsagePolicy` last), and resumes a cutover that stopped part way.
 
 ## Timing
 

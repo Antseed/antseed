@@ -1,4 +1,4 @@
-import { getAddress, type AbstractSigner } from 'ethers';
+import { ZeroAddress, getAddress, type AbstractSigner } from 'ethers';
 import { validateAuditorProfile, type AuditorProfile } from './common.js';
 import { VerificationContractClient, big, type VerificationContractClientConfig, type VerificationWriteResult } from './contract-client.js';
 
@@ -100,9 +100,10 @@ export class AuditorRegistryClient extends VerificationContractClient {
   }
   /** Where `auditor`'s credits go now. */
   async payoutOf(auditor: string): Promise<string> { return getAddress(await this.readOne<string>('payoutOf', auditor)); }
-  /** Where `auditor`'s credits for `epoch` go (a change applies from the next epoch). */
+  /** Where `auditor`'s credits for `epoch` go (a change applies from the next epoch); defaults to `auditor`. */
   async payoutOfAt(auditor: string, epoch: number | bigint): Promise<string> {
-    return getAddress(await this.readOne<string>('payoutOfAt', auditor, big(epoch)));
+    const payout = getAddress(await this.readOne<string>('payoutOfAt', auditor, big(epoch)));
+    return payout === ZeroAddress ? getAddress(auditor) : payout;
   }
   async auditorProfile(auditor: string): Promise<AuditorProfile> {
     const [profile] = await this.read('auditorProfile', auditor);

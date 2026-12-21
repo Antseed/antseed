@@ -3262,3 +3262,109 @@ test('M005 repairs missing current.json from recorded history even after ownersh
   assert.equal(repaired.contracts.auditorRegistry.address, M005_ADDRESSES.auditorRegistryAddress);
   assert.equal(repaired.contracts.auditorRegistry.owner, ADDRESS.ants, 'recovered owner comes from immutable history, not refreshed receipts');
 });
+
+test('M005 binds broadcast to the reviewed dry-run plan settings and rejects drift', async (t) => {
+  const { envKeys, makeContext } = await m005ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  process.env.KBF_SLOT_ENABLED = 'false';
+
+  const context = makeContext(8453, 'plan-binding');
+  context.forkTest = false;
+  const dryRunObservation = await m005.observe(context);
+  const deployPhase = m005.phases[0];
+
+  // Broadcast without any reviewed dry-run plan is rejected on non-fork runs.
+  await assert.rejects(
+    deployPhase.preflight(context, dryRunObservation, 'broadcast'),
+    /requires a reviewed --dry-run plan/,
+  );
+
+  // Write the reviewed dry-run plan with KBF_SLOT_ENABLED=false.
+  const planDescriptor = deployPhase.plan(context, dryRunObservation);
+  const planPath = path.join(context.outputRoot, context.network, 'pending', `${M005_RELEASE}.plan.json`);
+  await writeJsonAtomic(planPath, {
+    migration: 'M005',
+    release: M005_RELEASE,
+    phase: 'deploy',
+    sourceCommit: 'b'.repeat(40),
+    inputs: planDescriptor.inputs,
+  });
+
+  // Matching settings pass preflight cleanly.
+  await deployPhase.preflight(context, dryRunObservation, 'broadcast');
+
+  // Changing optional wiring (e.g. unsetting KBF_SLOT_ENABLED before broadcast) is rejected.
+  for (const key of envKeys) delete process.env[key];
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  const driftedWiring = await m005.observe(context);
+  await assert.rejects(
+    deployPhase.preflight(context, driftedWiring, 'broadcast'),
+    /broadcast settings differ from the reviewed dry-run plan \(optionalWiring\)/,
+  );
+
+  // Nonce drift between dry-run and broadcast is also rejected.
+  process.env.KBF_SLOT_ENABLED = 'false';
+  const driftedNonce = structuredClone(dryRunObservation);
+  driftedNonce.deployment.checkpoint.deploymentNonce = 41;
+  await assert.rejects(
+    deployPhase.preflight(context, driftedNonce, 'broadcast'),
+    /broadcast settings differ from the reviewed dry-run plan \(deploymentNonce\)/,
+  );
+});
+
+test('M005 rejects resuming an interrupted deployment when sourceCommit or an undeployed artifact changes', async (t) => {
+  const { makeContext } = await m005ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  const context = makeContext(8453, 'resume-provenance');
+  const first = await m005.observe(context);
+  assert.ok(first.deployment.checkpoint.artifactHashes?.verificationRewards, 'fresh checkpoint pins all four contract artifact hashes');
+
+  // Simulate an interrupted broadcast: first two contracts deployed, verificationRewards and kbfAuditsV2 undeployed.
+  const partialCheckpoint = {
+    ...m005Checkpoint(),
+    artifactHashes: first.deployment.checkpoint.artifactHashes,
+  };
+  delete partialCheckpoint.contracts.verificationRewards;
+  delete partialCheckpoint.contracts.kbfAuditsV2;
+  await writeJsonAtomic(context.checkpointFile, partialCheckpoint);
+
+  const addrOrder = M005_DEPLOYMENTS.map(([, field]) => M005_ADDRESSES[field]);
+  let currentCommit = 'b'.repeat(40);
+  let rewardsBytecode = '0x01';
+  const realReadFile = fsPromises.readFile;
+  t.mock.method(fsPromises, 'readFile', async (file, ...args) => {
+    if (String(file).endsWith('AntseedVerificationRewards.json')) {
+      return JSON.stringify({ deployedBytecode: { object: rewardsBytecode, immutableReferences: {} } });
+    }
+    return realReadFile(file, ...args);
+  });
+  const baseSpawn = childProcess.spawnSync;
+  t.mock.method(childProcess, 'spawnSync', (command, args, ...rest) => {
+    if (command === 'git') return { status: 0, stdout: currentCommit, stderr: '' };
+    if (command === 'cast' && args[0] === 'nonce') return { status: 0, stdout: '42', stderr: '' };
+    if (command === 'cast' && args[0] === 'code') {
+      const idx = addrOrder.indexOf(args[1]);
+      if (idx !== -1) return { status: 0, stdout: idx < 2 ? '0x01' : '0x', stderr: '' };
+    }
+    return baseSpawn(command, args, ...rest);
+  });
+  syncBuiltinESMExports();
+
+  // Same commit + same undeployed artifact -> ready to resume cleanly.
+  assert.equal((await m005.observe(context)).state, 'ready');
+
+  // Changing an undeployed contract's artifact (verificationRewards) is rejected before resuming.
+  rewardsBytecode = '0x02';
+  await assert.rejects(
+    m005.observe(context),
+    /local artifact for verificationRewards changed since checkpoint was created/,
+  );
+  rewardsBytecode = '0x01';
+
+  // Resuming from a different source commit is rejected before sending any resumed transaction.
+  currentCommit = 'c'.repeat(40);
+  await assert.rejects(
+    m005.observe(context),
+    /M005 resume sourceCommit mismatch/,
+  );
+});

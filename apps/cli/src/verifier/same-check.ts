@@ -255,13 +255,17 @@ export function decide(
   const answeringBetween = answering(candidate.betweenBy ?? [])
   const clearing = [...answeringPassed, ...answeringBetween]
   // A confirmation answers the report it was made for: the tests it repeats and the report's time are the live ones,
-  // as the run read them (every first flag's tests, the latest report's time). For a DIFF confirming one check, a
-  // waiting report that is still too recent to confirm and names only disjoint checks could not have been included by
-  // `attachFirstFlags` and does not invalidate the confirmation of the already-fresh check.
+  // as the run read them (every first flag's tests, the latest report's time). For a KBF V2 DIFF confirming
+  // check-bit reports, a waiting check-bit report that is still too recent to confirm and names only disjoint check
+  // bits could not have been included by `attachFirstFlags` and does not invalidate the confirmation of the
+  // already-fresh check bit.
+  const isCheckBitList = (checks: readonly AuditCheckId[]) => checks.length > 0 && checks.every((check) => modelCheckFlag(check) !== 0)
   if (candidate.confirming && firsts.length > 0) {
-    const relevant = candidate.verdict === VERIFIER_VERDICT.DIFF
+    const allowDisjointNotFresh = candidate.verdict === VERIFIER_VERDICT.DIFF && isCheckBitList(candidate.confirming.checks)
+    const relevant = allowDisjointNotFresh
       ? firsts.filter((first) => (
         isFreshConfirmation(candidate.auditedAt, first.reportedAt, timing)
+        || !isCheckBitList(first.checks)
         || first.checks.some((check) => candidate.confirming!.checks.includes(check))
       ))
       : firsts
@@ -361,7 +365,12 @@ export function decide(
     decision.kind === 'exclude'
     && (
       decision.code === 'other-test-only'
-      || (decision.code === 'confirmation-not-fresh' && !firsts[index]!.checks.some((check) => answeringOwn.includes(check)))
+      || (
+        decision.code === 'confirmation-not-fresh'
+        && isCheckBitList(answeringOwn)
+        && isCheckBitList(firsts[index]!.checks)
+        && !firsts[index]!.checks.some((check) => answeringOwn.includes(check))
+      )
     )
   )
   const confirmed = candidate.verdict === VERIFIER_VERDICT.DIFF ? decisions.find((decision) => decision.kind === 'send') : undefined

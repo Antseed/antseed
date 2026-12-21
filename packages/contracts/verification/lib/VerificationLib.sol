@@ -30,6 +30,15 @@ library VerificationLib {
         return c > 0x20 && c < 0x7f && c != '"' && c != "'" && c != "<" && c != ">" && c != "\\" && c != "`";
     }
 
+    /// @dev Spaces and the characters a link may hold (`isSafeChar`): printable ASCII without quotes
+    ///      or markup characters.
+    function isPlainText(bytes memory b) internal pure returns (bool) {
+        for (uint256 i; i < b.length; ++i) {
+            if (b[i] != 0x20 && !isSafeChar(b[i])) return false;
+        }
+        return true;
+    }
+
     /// @dev `known` is false for agents the identity registry cannot resolve, e.g. burned ones.
     function agentOwner(IERC8004Registry registry, uint256 agentId) internal view returns (bool known, address owner) {
         try registry.ownerOf(agentId) returns (address owner_) {

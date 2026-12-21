@@ -548,36 +548,108 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
     /// @notice Replacing `sellerPools` in usage accounting immediately routes settlement multipliers
     ///         through the new pool registry so newly registered sellers cannot bypass live penalties.
     function test_followsReplacementSellerPoolsOnSettlement() public {
-        _kbfReport(kbfAuditors[0], keccak256("s1"), DIFF);
-        _kbfReport(kbfAuditors[1], keccak256("s1"), DIFF);
+        // Wire a live AntseedUsageAccounting + AntseedChannels settlement stack to a VerificationRegistry
+        // whose usageAccounting pointer is that exact real accounting contract.
+        SettleFixture memory f = _deploySettleFixture();
+        AntseedVerificationRegistry liveRegistry =
+            new AntseedVerificationRegistry(address(gate), address(f.realAccounting), address(this));
+        AntseedVerificationRegistry.ModuleGuardrails memory g;
+        g.enabled = true;
+        g.maxSellerBonusBps = 2_000;
+        g.maxBuyerBonusBps = 2_000;
+        liveRegistry.setModule(0, address(kbf), g);
+        liveRegistry.setPolicyActive(true);
+        AntseedPointsPolicyRegistry liveChain = new AntseedPointsPolicyRegistry(address(this));
+        liveChain.registerPolicy(address(liveRegistry));
+        f.realAccounting.setPointsPolicy(address(liveChain));
 
+        // Register a replacement seller on AntseedStaking/Identity so AntseedChannels can settle for it,
+        // and map it ONLY in `replacementPools` (unknown to the original `pools`).
         address replacementSeller = address(0x5E22);
+        vm.prank(replacementSeller);
+        uint256 replacementAgent = identity.register();
+        f.usdc.mint(replacementSeller, 10_000_000);
+        vm.startPrank(replacementSeller);
+        f.usdc.approve(address(f.staking), 10_000_000);
+        f.staking.stake(replacementAgent, 10_000_000);
+        vm.stopPrank();
+
+        // Confirm a 1-DIFF (-4%) KBF verdict on `replacementAgent`.
+        AntseedKbfAuditsV2.ServiceResult[] memory diffRes = new AntseedKbfAuditsV2.ServiceResult[](1);
+        diffRes[0] = AntseedKbfAuditsV2.ServiceResult(replacementAgent, keccak256("s1"), DIFF, 1);
+        vm.prank(kbfAuditors[0]);
+        kbf.submitModelAudit(NOW_EPOCH, keccak256("example-replacement-diff"), keccak256("ev-d0"), "ipfs://bafyd0", diffRes);
+        vm.prank(kbfAuditors[1]);
+        kbf.submitModelAudit(NOW_EPOCH, keccak256("example-replacement-diff"), keccak256("ev-d1"), "ipfs://bafyd1", diffRes);
+
         MockVerificationSellerPools replacementPools = new MockVerificationSellerPools();
-        replacementPools.setSeller(replacementSeller, AGENT);
-        replacementPools.setPower(AGENT, NOW_EPOCH, 1e18);
+        replacementPools.setSeller(replacementSeller, replacementAgent);
+        replacementPools.setPower(replacementAgent, NOW_EPOCH, 1e18);
 
         // Before switching, replacementSeller is unknown to the old pools and passes through unchanged.
-        (uint256 beforeS, uint256 beforeB) = chain.points(bytes32(0), buyer, replacementSeller, RAW);
+        (uint256 beforeS, uint256 beforeB) = liveChain.points(bytes32(0), buyer, replacementSeller, RAW);
         assertEq(beforeS, RAW);
         assertEq(beforeB, RAW);
 
-        accounting.setSellerPools(address(replacementPools));
-        assertEq(address(verificationRegistry.sellerPools()), address(replacementPools));
+        // Switch sellerPools on the real AntseedUsageAccounting used by Channels.
+        f.realAccounting.setSellerPools(address(replacementPools));
+        assertEq(address(liveRegistry.sellerPools()), address(replacementPools));
 
-        // After switching, the live 1-DIFF (-4%) penalty applies to both seller and buyer points.
-        (uint256 afterS, uint256 afterB) = chain.points(bytes32(0), buyer, replacementSeller, RAW);
-        assertEq(afterS, (RAW * 9_600) / BPS);
-        assertEq(afterB, (RAW * 9_600) / BPS);
+        // Open a channel for `replacementSeller` and settle a signed spend through AntseedChannels.
+        uint256 buyerPk = 0xAA05;
+        address buyerAddr = vm.addr(buyerPk);
+        uint128 spend = 1_000_000;
+        f.deposits.setCreditLimitOverride(buyerAddr, type(uint256).max);
+        {
+            uint256 nonce = f.deposits.getOperatorNonce(buyerAddr);
+            bytes32 opStruct = keccak256(abi.encode(f.deposits.SET_OPERATOR_TYPEHASH(), f.buyerOperator, nonce));
+            bytes32 opDigest = keccak256(abi.encodePacked("\x19\x01", f.deposits.domainSeparator(), opStruct));
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(buyerPk, opDigest);
+            f.deposits.setOperator(buyerAddr, f.buyerOperator, nonce, abi.encodePacked(r, s, v));
+        }
+        f.usdc.mint(f.buyerOperator, spend);
+        vm.startPrank(f.buyerOperator);
+        f.usdc.approve(address(f.deposits), spend);
+        f.deposits.deposit(buyerAddr, spend);
+        vm.stopPrank();
+
+        bytes32 salt = bytes32(uint256(77));
+        bytes32 channelId = f.channels.computeChannelId(buyerAddr, replacementSeller, salt);
+        {
+            uint256 deadline = block.timestamp + 1 hours;
+            bytes32 resStruct = keccak256(abi.encode(RESERVE_AUTH_TYPEHASH, channelId, spend, deadline));
+            bytes32 resDigest = keccak256(abi.encodePacked("\x19\x01", f.channels.domainSeparator(), resStruct));
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(buyerPk, resDigest);
+            vm.prank(replacementSeller);
+            f.channels.reserve(buyerAddr, salt, spend, deadline, abi.encodePacked(r, s, v));
+        }
+        bytes memory meta = abi.encode(uint256(1), uint256(1_000), uint256(500), uint256(0));
+        bytes memory spendSig = _signSpend(f.channels, buyerPk, channelId, spend, meta);
+        vm.prank(replacementSeller);
+        f.channels.settle(channelId, spend, meta, spendSig);
+
+        // Both seller and buyer accrued points in live AntseedUsageAccounting reflect the -4% DIFF penalty.
+        uint256 expectedPenalized = (uint256(spend) * 9_600) / BPS;
+        assertEq(
+            f.realAccounting.agentEpochUsage(NOW_EPOCH, replacementAgent).points,
+            expectedPenalized,
+            "seller accrued penalized points through replacement pools"
+        );
+        assertEq(
+            f.realAccounting.buyerAgentEpochUsage(NOW_EPOCH, buyerAddr, replacementAgent).points,
+            expectedPenalized,
+            "buyer accrued penalized points through replacement pools"
+        );
 
         // Moving KBF to the replacement sellerPools lets an audit of an agent staked only there earn credits.
         gate.setBudget(address(rewards), NOW_EPOCH, 100e18);
         vm.prank(sellerOwner);
-        uint256 replacementAgent = identity.register();
-        replacementPools.setSeller(address(0x5E33), replacementAgent);
-        replacementPools.setPower(replacementAgent, NOW_EPOCH, 1e18);
+        uint256 creditAgent = identity.register();
+        replacementPools.setSeller(address(0x5E33), creditAgent);
+        replacementPools.setPower(creditAgent, NOW_EPOCH, 1e18);
         AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](1);
-        list[0] = AntseedKbfAuditsV2.ServiceResult(replacementAgent, keccak256("s-new"), SAME, 0);
-        // Before switching KBF's sellerPools, replacementAgent has no stake on the old pools and earns 0 credits.
+        list[0] = AntseedKbfAuditsV2.ServiceResult(creditAgent, keccak256("s-new"), SAME, 0);
+        // Before switching KBF's sellerPools, creditAgent has no stake on the old pools and earns 0 credits.
         vm.prank(kbfAuditors[0]);
         kbf.submitModelAudit(NOW_EPOCH, keccak256("example-replacement-before"), keccak256("ev0"), "ipfs://bafy0", list);
         assertEq(rewards.recipientCredits(NOW_EPOCH, kbfAuditors[0]), 0);
@@ -587,7 +659,7 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         kbf.setSellerPools(address(replacementPools));
         assertEq(address(kbf.sellerPools()), address(pools));
 
-        // After switching KBF's sellerPools, replacementAgent is recognized as staked and earns 1 credit.
+        // After switching KBF's sellerPools, creditAgent is recognized as staked and earns 1 credit.
         kbf.setSellerPools(address(replacementPools));
         assertEq(address(kbf.sellerPools()), address(replacementPools));
         vm.prank(kbfAuditors[0]);

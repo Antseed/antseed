@@ -4,7 +4,7 @@ import { ZeroAddress, getAddress } from 'ethers'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import { KBF_V2_CHECK, VERIFIER_VERDICT, kbfV2CheckFlag, modelHash, type KbfV2ServiceResult, type VerificationV2Suite } from '@antseed/node/payments'
 import type { CheckReading } from '../audit-checks.js'
-import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
+import { partitionAuditResults, resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
 import { describeModelChecks, prepareKbfV2, recheckKbfV2, sendKbfV2 } from './kbf-v2.js'
 import type { ModuleGuards } from './v2-common.js'
 
@@ -334,4 +334,45 @@ test('published evidence records the projected KBF V2 verdict rather than a stal
   assert.equal(preparedSame.results[0]!.verdict, VERIFIER_VERDICT.SAME)
   assert.equal(preparedSame.audit!.evidence.results[0]!.verdict, 'SAME')
   assert.equal(preparedSame.audit!.evidence.results[0]!.localVerdict, 'DIFF')
+})
+
+test('at most one eligible SAME per seller is submitted across batch boundaries', async () => {
+  const [low, high] = ['0x' + '0a'.repeat(32), '0x' + '0b'.repeat(32)] as [string, string]
+  // 1. partitionAuditResults keeps a seller's aliases together instead of splitting them across a maxResults boundary.
+  const rows = [
+    { agentId: 1n, serviceHash: low },
+    { agentId: 2n, serviceHash: low },
+    { agentId: 2n, serviceHash: high },
+    { agentId: 3n, serviceHash: low },
+  ]
+  const slices = partitionAuditResults(rows, 2)
+  assert.deepEqual(
+    slices.map((slice) => slice.map((entry) => [entry.agentId, entry.serviceHash])),
+    [
+      [[1n, low]],
+      [[2n, low], [2n, high]],
+      [[3n, low]],
+    ],
+    'agent 2 aliases stay in the same batch rather than straddling indices 1 and 2',
+  )
+
+  // 2. Even if a seller's SAME aliases span two separate parts, claimedSameAgents from part 1 drops part 2's SAME.
+  const part1 = auditOf([same('7', { serviceHash: low })])
+  const part2 = auditOf([same('7', { serviceHash: high }), same('8', { serviceHash: high })])
+  const first = await prepareKbfV2({ suite: fakeSuite().suite, self: SELF, audit: part1 })
+  assert.deepEqual(first.results.map((entry) => [entry.agentId, entry.serviceHash]), [[7n, low]])
+
+  const claimed = new Map<bigint, { serviceHash: string; service: string }>([[7n, { serviceHash: low, service: MODEL }]])
+  const second = await prepareKbfV2({ suite: fakeSuite().suite, self: SELF, audit: part2, claimedSameAgents: claimed })
+  assert.deepEqual(second.results.map((entry) => [entry.agentId, entry.serviceHash]), [[8n, high]])
+  assert.deepEqual(second.dropped.map((entry) => [entry.agentId, entry.serviceHash, entry.code]), [[7n, high, 'one-same-per-seller']])
+
+  // Pre-send recheck preserves the cross-batch SAME exclusion as well.
+  const recheckErr = await recheckKbfV2(fakeSuite().suite, SELF, second.audit!, {
+    original: part2,
+    results: second.results,
+    claimedSameAgents: claimed,
+    guards: async () => ({}) as ModuleGuards,
+  })
+  assert.equal(recheckErr, null)
 })

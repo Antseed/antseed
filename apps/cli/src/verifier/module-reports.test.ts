@@ -103,12 +103,15 @@ test('readModuleReports seeds partial role scans from revocationNonceAtBlock and
   assert.equal(nonceRequestedBlock, 99, 'queries revocationNonce at fromBlock - 1')
   assert.deepEqual(roleReports.revocations, [{ blockNumber: 115, logIndex: 3 }])
 
-  // Case 2: auditor-registry swap without any role revocation resets open rounds so unchanged DIFF can resubmit.
+  // Case 2: auditor-registry swap without any role revocation resets open rounds so unchanged DIFF can resubmit,
+  // and retires the pre-swap waiting DIFF from pending confirmations.
   const swapSource = makeSource({ includeRegistrySwap: true })
   const swapReports = await readModuleReports(swapSource, {
     epoch: 7n, epochStartedAt: 1_200, now: 1_500, auditor: AUDITOR_A, auditedModels: ['model-a'],
   })
   assert.deepEqual(swapReports.revocations, [{ blockNumber: 118, logIndex: 1 }])
+  assert.deepEqual(swapReports.registrySwaps, [{ blockNumber: 118, logIndex: 1 }])
+  assert.deepEqual(swapReports.pending, [], 'pre-swap waiting DIFF produces no confirmation turn after swap')
 
   const filter = alreadyOnChainFilter({
     events: swapReports.events,

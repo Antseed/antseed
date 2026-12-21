@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { call, cast, chainId, firstValue, hasCode, numberValue, sameAddress } from './runtime/chain.mjs';
 import { sourceCommit } from './runtime/exec.mjs';
@@ -10,7 +11,7 @@ import {
   writeActivationRecords, writeCheckpoint,
 } from './runtime/ledger.mjs';
 import { runMigration } from './runtime/runner.mjs';
-import { clearPlan } from './runtime/plan.mjs';
+import { clearPlan, readPlan } from './runtime/plan.mjs';
 import { CONTRACTS_ROOT } from './runtime/paths.mjs';
 import { verificationOwner } from './m003.mjs';
 
@@ -297,6 +298,59 @@ function checkpointFromHistory(record) {
   };
 }
 
+/** Normalized deployment inputs captured in the dry-run plan and verified before broadcast. */
+export function deploymentInputsOf(checkpoint) {
+  return {
+    owner: checkpoint.owner,
+    deploymentNonce: checkpoint.deploymentNonce,
+    ...Object.fromEntries(BASELINE.map((key) => [key, checkpoint[key]])),
+    ...Object.fromEntries(DEPLOYMENTS.map(([, field]) => [field, checkpoint[field]])),
+    optionalWiring: optionalWiringOf(checkpoint),
+  };
+}
+
+function sameOptionalWiring(left, right) {
+  return OPTIONAL_WIRING.every(({ field, equal }) => (
+    equal ? equal(left?.[field], right?.[field]) : (left?.[field] ?? undefined) === (right?.[field] ?? undefined)
+  ));
+}
+
+function firstInputDrift(planned, current) {
+  if (!sameAddress(planned.owner, current.owner)) return 'owner';
+  if (planned.deploymentNonce !== current.deploymentNonce) return 'deploymentNonce';
+  for (const key of [...BASELINE, ...DEPLOYMENTS.map(([, field]) => field)]) {
+    if (!sameAddress(planned[key], current[key])) return key;
+  }
+  if (!sameOptionalWiring(planned.optionalWiring, current.optionalWiring)) return 'optionalWiring';
+  return null;
+}
+
+async function computeArtifactHashes(existingIndex = null) {
+  const index = existingIndex ?? await buildArtifactIndex();
+  const hashes = {};
+  for (const [key] of DEPLOYMENTS) {
+    const found = await findArtifact(index, key);
+    if (!found) throw new Error(`M005 missing ${key} artifact; run forge build`);
+    const object = found.artifact?.deployedBytecode?.object ?? '';
+    const creation = found.artifact?.bytecode?.object ?? '';
+    hashes[key] = createHash('sha256').update(`${creation}:${object}`).digest('hex');
+  }
+  return hashes;
+}
+
+async function assertPinnedArtifacts(checkpoint, existingIndex = null) {
+  if (!checkpoint.artifactHashes) return;
+  const current = await computeArtifactHashes(existingIndex);
+  for (const [key] of DEPLOYMENTS) {
+    if (checkpoint.artifactHashes[key] && checkpoint.artifactHashes[key] !== current[key]) {
+      throw new Error(
+        `M005 local artifact for ${key} changed since checkpoint was created at ${checkpoint.sourceCommit}; `
+        + `check out ${checkpoint.sourceCommit} or rebuild`,
+      );
+    }
+  }
+}
+
 async function observe(context) {
   const { rpcUrl, expected, canonical } = context;
   if (chainId(rpcUrl) !== canonical.chainId) throw new Error('M005 wrong RPC chain');
@@ -345,10 +399,11 @@ async function observe(context) {
     const owner = verificationOwner();
     // N is fixed here, once: every later run resumes from this checkpoint with the same N.
     const deploymentNonce = numberValue(cast(rpcUrl, ['nonce', owner, '--block', 'pending']));
+    const artifactHashes = await computeArtifactHashes();
     checkpoint = {
       ...expected, owner, deploymentNonce, ...predictAddresses(rpcUrl, owner, deploymentNonce),
       ...parseOptionalWiring(),
-      sourceCommit: sourceCommit(), contracts: {}, transactions: [],
+      sourceCommit: sourceCommit(), artifactHashes, contracts: {}, transactions: [],
     };
   } else {
     const checkedBaseline = recorded ? IMMUTABLE_BASELINE : BASELINE;
@@ -379,10 +434,22 @@ async function observe(context) {
     throw new Error('M005 deployment is missing or its nonce is in use; reconcile the original broadcast');
   }
   const reads = wiringReads(checkpoint, { recorded });
-  // One artifact index per observation, built only when something is deployed.
-  const artifacts = count > 0 ? await buildArtifactIndex() : null;
+  // One artifact index per observation, built when verifying deployed contracts or pinned artifact hashes.
+  const artifacts = (count > 0 || (!recorded && checkpoint.artifactHashes)) ? await buildArtifactIndex() : null;
   for (const [key, field] of DEPLOYMENTS.slice(0, count)) {
     await checkDeployed(context, key, checkpoint[field], reads[key], artifacts);
+  }
+  if (!recorded && count > 0 && count < DEPLOYMENTS.length) {
+    const currentCommit = sourceCommit();
+    if (checkpoint.sourceCommit && currentCommit !== checkpoint.sourceCommit) {
+      throw new Error(
+        `M005 resume sourceCommit mismatch: checkpoint was created at ${checkpoint.sourceCommit}, `
+        + `current commit is ${currentCommit}; check out ${checkpoint.sourceCommit} to finish the interrupted deployment`,
+      );
+    }
+  }
+  if (!recorded && count < DEPLOYMENTS.length) {
+    await assertPinnedArtifacts(checkpoint, artifacts);
   }
   for (const [key] of DEPLOYMENTS.slice(0, count)) {
     if (!checkpoint.contracts[key]) throw new Error(`M005 restore confirmed ${key} deployment receipts before continuing`);
@@ -394,7 +461,7 @@ async function observe(context) {
 }
 
 export function activationRecords(context, checkpoint) {
-  const { sourceCommit: commit, contracts, transactions, ...configuration } = checkpoint;
+  const { sourceCommit: commit, contracts, transactions, artifactHashes: _artifactHashes, ...configuration } = checkpoint;
   const verificationConfiguration = { ...context.canonical.verificationConfiguration, verificationV2: configuration };
   const record = buildReleaseRecord(context, {
     release: RELEASE, status: 'active', sourceCommit: commit, contracts, transactions, verificationConfiguration, notes: POLICY_NOTE,
@@ -429,8 +496,41 @@ const deployPhase = {
   id: 'deploy',
   guard: (observation) => observation.state === 'ready',
   signers: () => ['verificationOwner'],
+  async preflight(context, observation, mode) {
+    if (mode !== 'broadcast' || context.forkTest) return;
+    const checkpoint = observation.deployment.checkpoint;
+    const hasCheckpoint = await fileExists(context.checkpointFile);
+    const currentCommit = sourceCommit();
+    if (hasCheckpoint && checkpoint.sourceCommit && currentCommit !== checkpoint.sourceCommit) {
+      throw new Error(
+        `M005 resume sourceCommit mismatch: checkpoint was created at ${checkpoint.sourceCommit}, `
+        + `current commit is ${currentCommit}; check out ${checkpoint.sourceCommit} to finish the interrupted deployment`,
+      );
+    }
+    await assertPinnedArtifacts(checkpoint);
+    const reviewedPlan = await readPlan(context, RELEASE);
+    if (!hasCheckpoint && !reviewedPlan?.inputs) {
+      throw new Error('M005 requires a reviewed --dry-run plan before broadcasting; run with --dry-run first');
+    }
+    if (reviewedPlan?.inputs) {
+      const drift = firstInputDrift(reviewedPlan.inputs, deploymentInputsOf(checkpoint));
+      if (drift) {
+        throw new Error(
+          `M005 broadcast settings differ from the reviewed dry-run plan (${drift}); `
+          + 're-run --dry-run and review the updated plan before broadcasting',
+        );
+      }
+      if (reviewedPlan.sourceCommit && reviewedPlan.sourceCommit !== currentCommit) {
+        throw new Error(
+          `M005 broadcast sourceCommit (${currentCommit}) differs from the reviewed dry-run plan (${reviewedPlan.sourceCommit}); `
+          + 're-run --dry-run and review before broadcasting',
+        );
+      }
+    }
+  },
   plan: (context, observation) => ({
     release: RELEASE, phaseId: 'deploy', simulationFile: receiptFile(context, true),
+    inputs: deploymentInputsOf(observation.deployment.checkpoint),
     pointerChanges: {
       ...Object.fromEntries(DEPLOYMENTS.map(([key, field]) => [`current.contracts.${key}`, {
         before: context.canonical.contracts[key]?.address ?? 'not deployed',
