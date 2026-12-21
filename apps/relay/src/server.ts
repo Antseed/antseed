@@ -15,7 +15,6 @@ import net from 'node:net';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, createWebSocketStream, type WebSocket } from 'ws';
 import {
-  BlockedAddressError,
   guardedLookup,
   isBlockedHost,
   selectDialLookup,
@@ -219,21 +218,27 @@ export class RelayServer {
   }
 
   private runBridge(ws: WebSocket, endpoint: SellerEndpoint, onDone: (failed: boolean) => void): void {
-    const wsStream = createWebSocketStream(ws);
-    let done = false;
-    let connected = false;
-    let fellBack = false;
-    let activeTcp: net.Socket | null = null;
+    const { host, port } = endpoint;
+    const tcp = net.connect({
+      host,
+      port,
+      ...(endpoint.trusted ? {} : { lookup: this.dialLookup }),
+    });
+    tcp.setNoDelay(true);
+    tcp.setTimeout(this.config.idleTimeoutMs, () => tcp.destroy(new Error('idle timeout')));
 
     const connectTimer = setTimeout(() => {
-      activeTcp?.destroy(new Error('connect timeout'));
+      tcp.destroy(new Error('connect timeout'));
     }, this.config.tcpConnectTimeoutMs);
+    tcp.once('connect', () => clearTimeout(connectTimer));
 
+    const wsStream = createWebSocketStream(ws);
+    let done = false;
     const finish = (closeCode: number, reason: string) => {
       if (done) return;
       done = true;
       clearTimeout(connectTimer);
-      activeTcp?.destroy();
+      tcp.destroy();
       if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {
         ws.close(closeCode, reason);
       } else {
@@ -242,61 +247,19 @@ export class RelayServer {
       onDone(closeCode !== 1000);
     };
 
-    const dialTarget = (target: { host: string; port: number }): void => {
-      if (done) return;
-      const tcp = net.connect({
-        host: target.host,
-        port: target.port,
-        ...(endpoint.trusted ? {} : { lookup: this.dialLookup }),
-      });
-      activeTcp = tcp;
-      tcp.setNoDelay(true);
-      tcp.setTimeout(this.config.idleTimeoutMs, () => tcp.destroy(new Error('idle timeout')));
-
-      tcp.once('connect', () => {
-        if (done || activeTcp !== tcp) {
-          tcp.destroy();
-          return;
-        }
-        connected = true;
-        clearTimeout(connectTimer);
-        wsStream.pipe(tcp);
-        // end:false — seller FIN must not end the ws stream (that closes without a
-        // status code); finish() sends a proper close frame on tcp 'close' instead.
-        tcp.pipe(wsStream, { end: false });
-      });
-
-      tcp.on('error', (err) => {
-        if (done || activeTcp !== tcp) return;
-        if (
-          !connected
-          && !fellBack
-          && !endpoint.trusted
-          && err instanceof BlockedAddressError
-          && endpoint.fallback
-          && !isBlockedHost(endpoint.fallback.host)
-        ) {
-          fellBack = true;
-          activeTcp = null;
-          tcp.destroy();
-          dialTarget(endpoint.fallback);
-          return;
-        }
-        finish(1011, `seller: ${err.message}`.slice(0, 120));
-      });
-
-      tcp.on('close', (hadError) => {
-        if (done || activeTcp !== tcp) return;
-        finish(
-          hadError ? 1011 : 1000,
-          hadError ? 'seller connection error' : 'seller closed',
-        );
-      });
-    };
-
+    tcp.on('error', (err) => finish(1011, `seller: ${err.message}`.slice(0, 120)));
+    tcp.on('close', (hadError) =>
+      finish(
+        hadError ? 1011 : 1000,
+        hadError ? 'seller connection error' : 'seller closed',
+      ));
     wsStream.on('error', () => finish(1011, 'client error'));
     ws.on('close', (code) => finish(code, code === 1000 ? 'client closed' : `client closed (${code})`));
-    dialTarget(endpoint);
+
+    wsStream.pipe(tcp);
+    // end:false — seller FIN must not end the ws stream (that closes without a
+    // status code); finish() sends a proper close frame on tcp 'close' instead.
+    tcp.pipe(wsStream, { end: false });
   }
 }
 

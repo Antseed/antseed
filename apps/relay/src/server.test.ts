@@ -1,6 +1,6 @@
 import net from 'node:net';
 import { once } from 'node:events';
-import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { WebSocket } from 'ws';
 import { isForbiddenIp } from './address-guard.js';
 import { RelayServer } from './server.js';
@@ -13,25 +13,13 @@ const DISCOVERED_SITE_LOCAL_V6_PEER = 'e1'.repeat(20);
 const DISCOVERED_NAT64_LOCAL_V6_PEER = 'e2'.repeat(20);
 const DISCOVERED_REBIND_HOST_PEER = 'e3'.repeat(20);
 const DISCOVERED_REBIND_NAT64_PEER = 'e4'.repeat(20);
-const DISCOVERED_LITERAL_FALLBACK_PEER = 'e5'.repeat(20);
-const DISCOVERED_REBIND_FALLBACK_PEER = 'e6'.repeat(20);
-const DISCOVERED_PRIVATE_OBSERVED_PEER = 'e7'.repeat(20);
 
 /** Injects a discovered (untrusted) peer as if a DHT poll had found it. */
-function injectDiscovered(
-  cache: SellerCache,
-  peerId: string,
-  publicAddress: string,
-  observedEndpoint?: { host: string; port: number },
-): void {
+function injectDiscovered(cache: SellerCache, peerId: string, publicAddress: string): void {
   (cache as unknown as { discovered: Map<string, unknown> }).discovered.set(peerId, {
-    metadata: {
-      peerId,
-      publicAddress,
-      signature: '0xdeadbeef',
-      timestamp: Date.now(),
-    },
-    ...(observedEndpoint ? { observedEndpoint } : {}),
+    peerId,
+    publicAddress,
+    timestamp: Date.now(),
   });
 }
 
@@ -61,18 +49,6 @@ describe('RelayServer bridge', () => {
     injectDiscovered(cache, DISCOVERED_NAT64_LOCAL_V6_PEER, `[64:ff9b:1::8.8.8.8]:${sellerPort}`);
     injectDiscovered(cache, DISCOVERED_REBIND_HOST_PEER, `rebind.seller.example:${sellerPort}`);
     injectDiscovered(cache, DISCOVERED_REBIND_NAT64_PEER, `nat64.seller.example:${sellerPort}`);
-    injectDiscovered(cache, DISCOVERED_LITERAL_FALLBACK_PEER, '192.168.1.50:6882', {
-      host: '203.0.113.10',
-      port: 7001,
-    });
-    injectDiscovered(cache, DISCOVERED_REBIND_FALLBACK_PEER, 'split-horizon.seller.example:6882', {
-      host: '203.0.113.11',
-      port: 7002,
-    });
-    injectDiscovered(cache, DISCOVERED_PRIVATE_OBSERVED_PEER, '192.168.1.51:6882', {
-      host: '10.0.0.9',
-      port: 7003,
-    });
     relay = new RelayServer(cache, {
       port: 0,
       maxBridgesPerIp: 2,
@@ -162,71 +138,6 @@ describe('RelayServer bridge', () => {
       await once(ws, 'open'); // literal check passes (hostname), guard fires at DNS lookup
       const [code] = await once(ws, 'close');
       expect(code, rebindPeer).toBe(1011);
-    }
-  });
-
-  it('falls back to a guarded public DHT-observed endpoint when advertised literal or DNS is blocked without altering signed metadata', async () => {
-    // Blocked advertised literal + blocked observed DHT endpoint stays rejected with 403.
-    const blockedBothWs = new WebSocket(`ws://127.0.0.1:${relayPort}/bridge/${DISCOVERED_PRIVATE_OBSERVED_PEER}`);
-    const [blockedBothErr] = await once(blockedBothWs, 'error');
-    expect((blockedBothErr as Error).message).toContain('403');
-
-    // Signed metadata in /sellers must remain completely untouched.
-    const sellersRes = await fetch(`http://127.0.0.1:${relayPort}/sellers`);
-    const snapshot = (await sellersRes.json()) as {
-      peers: Array<{ peerId: string; publicAddress?: string; signature?: string }>;
-    };
-    const literalEntry = snapshot.peers.find((p) => p.peerId === DISCOVERED_LITERAL_FALLBACK_PEER);
-    expect(literalEntry?.publicAddress).toBe('192.168.1.50:6882');
-    expect(literalEntry?.signature).toBe('0xdeadbeef');
-
-    // Intercept net.connect to record dialed targets and route the validated public observed
-    // fallback IPs to the local echo seller without opening external internet connections.
-    const realConnect = net.connect.bind(net);
-    const dialedTargets: Array<{ host: string; port: number; guarded: boolean }> = [];
-    const connectSpy = vi.spyOn(net, 'connect').mockImplementation(((options: net.NetConnectOpts) => {
-      const tcpOpts = options as net.TcpNetConnectOpts;
-      const host = String(tcpOpts.host ?? '');
-      const port = Number(tcpOpts.port ?? 0);
-      if (port !== relayPort) {
-        dialedTargets.push({ host, port, guarded: typeof tcpOpts.lookup === 'function' });
-      }
-      if (host === '203.0.113.10' || host === '203.0.113.11') {
-        return realConnect({ host: '127.0.0.1', port: sellerPort });
-      }
-      return realConnect(options as never);
-    }) as typeof net.connect);
-
-    try {
-      // 1. Blocked advertised literal falls back directly to the public observed DHT endpoint.
-      const literalWs = new WebSocket(`ws://127.0.0.1:${relayPort}/bridge/${DISCOVERED_LITERAL_FALLBACK_PEER}`);
-      await once(literalWs, 'open');
-      const literalReply = once(literalWs, 'message');
-      literalWs.send('ping-literal-fallback\n');
-      const [literalChunk] = await literalReply;
-      expect((literalChunk as Buffer).toString()).toBe('ping-literal-fallback\n');
-      literalWs.close();
-      await once(literalWs, 'close');
-      expect(dialedTargets).toEqual([
-        { host: '203.0.113.10', port: 7001, guarded: true },
-      ]);
-
-      // 2. DNS-blocked advertised hostname falls back to the public observed DHT endpoint and preserves client bytes.
-      dialedTargets.length = 0;
-      const rebindWs = new WebSocket(`ws://127.0.0.1:${relayPort}/bridge/${DISCOVERED_REBIND_FALLBACK_PEER}`);
-      await once(rebindWs, 'open');
-      const rebindReply = once(rebindWs, 'message');
-      rebindWs.send('ping-dns-fallback\n');
-      const [rebindChunk] = await rebindReply;
-      expect((rebindChunk as Buffer).toString()).toBe('ping-dns-fallback\n');
-      rebindWs.close();
-      await once(rebindWs, 'close');
-      expect(dialedTargets).toEqual([
-        { host: 'split-horizon.seller.example', port: 6882, guarded: true },
-        { host: '203.0.113.11', port: 7002, guarded: true },
-      ]);
-    } finally {
-      connectSpy.mockRestore();
     }
   });
 
