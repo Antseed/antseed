@@ -234,7 +234,7 @@ contract M005VerificationModulesTest is Test {
         M005DeployVerificationModules.Config memory settings = config();
         uint256 clean = vm.snapshotState();
         for (uint256 done; done < 4; ++done) {
-            vm.startPrank(owner);
+            vm.startBroadcast(owner);
             AntseedAuditorRegistry auditorRegistry = new AntseedAuditorRegistry(address(gate), owner);
             AntseedVerificationRegistry vr = new AntseedVerificationRegistry(address(gate), address(accounting), owner);
             AntseedVerificationRewards rewards =
@@ -245,13 +245,16 @@ contract M005VerificationModulesTest is Test {
             if (done > 0) vr.setModule(0, address(kbf), settings.kbfSlot);
             if (done > 1) rewards.setAudit(address(kbf), true);
             if (done > 2) rewards.setRewardsStartEpoch(4);
-            vm.stopPrank();
+            vm.stopBroadcast();
 
+            uint64 nonceBefore = vm.getNonce(owner);
+            assertEq(nonceBefore, settings.deploymentNonce + uint64(4 + done), "pre-applied broadcast nonces");
             M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
             assertEq(address(d.kbf), address(kbf));
             _assertKbfSlot(d, 5_000);
             assertTrue(d.rewards.isAudit(address(kbf)));
             assertEq(d.rewards.rewardsStartEpoch(), 4);
+            assertEq(vm.getNonce(owner), nonceBefore + uint64(3 - done), "only remaining wiring sent");
             assertEq(vm.getNonce(owner), settings.deploymentNonce + 7, "nothing sent twice");
             vm.revertToState(clean);
         }

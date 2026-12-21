@@ -8,59 +8,54 @@
  */
 
 import { Interface } from 'ethers';
-import { multicallRead, VERIFICATION_REGISTRY_ABI, type MulticallRequest } from '@antseed/node/payments';
+import {
+  buildLivePolicyPlan, multicallRead, resolveLivePolicyState, VERIFICATION_REGISTRY_ABI,
+  type MulticallRequest,
+} from '@antseed/node/payments';
 import type { AntsContext } from './context.js';
 import type { PoolVerification, PoolView } from '../api-types.js';
 import type { IndexedVerifications } from './indexer.js';
 
 const REGISTRY_IFACE = new Interface(VERIFICATION_REGISTRY_ABI);
-const POINTS_POLICY_REGISTRY_IFACE = new Interface([
-  'function isPolicyRegistered(address policy) external view returns (bool)',
-]);
 
 /** The verification registry's seller multipliers for one view load. */
 export interface V2Multipliers {
-  /** Whether settlements apply the multipliers now (registry active AND registered in points policy registry). */
+  /** Whether settlements apply the multipliers now (registry active AND selected by live usage accounting policy). */
   policyActive: boolean;
   /** Seller multiplier in bps by agent id; an agent whose read failed is left out. */
   agents: Map<number, number>;
 }
 
 /**
- * `policyActive()`, optional `pointsPolicyRegistry.isPolicyRegistered(registry)`, and
- * `agentMultipliers(agentId)` for every agent, in one multicall; null when the registry is not
- * configured or the read fails.
+ * `policyActive()`, live `usageAccounting.pointsPolicy()` settlement check, and
+ * `agentMultipliers(agentId)` for every agent, in one multicall on the common path;
+ * null when the registry is not configured or the live policy state cannot be read.
  */
 export async function loadV2Multipliers(ctx: AntsContext, agentIds: readonly number[]): Promise<V2Multipliers | null> {
   const target = ctx.chain.verificationRegistryAddress;
   if (!target) return null;
-  const pointsPolicyRegistry = ctx.chain.pointsPolicyRegistryAddress;
+  const provider = ctx.requirePools().provider;
   const ids = [...new Set(agentIds.filter(id => Number.isSafeInteger(id) && id > 0))];
+  const policyPlan = buildLivePolicyPlan({
+    verificationRegistry: target,
+    ...(ctx.chain.usageAccountingAddress ? { usageAccounting: ctx.chain.usageAccountingAddress } : {}),
+    ...(ctx.chain.pointsPolicyRegistryAddress ? { pointsPolicyRegistry: ctx.chain.pointsPolicyRegistryAddress } : {}),
+  });
   const requests: MulticallRequest[] = [
-    { target, iface: REGISTRY_IFACE, method: 'policyActive', args: [] },
-    ...(pointsPolicyRegistry
-      ? [{ target: pointsPolicyRegistry, iface: POINTS_POLICY_REGISTRY_IFACE, method: 'isPolicyRegistered', args: [target] }]
-      : []),
+    ...policyPlan.requests,
     ...ids.map(id => ({ target, iface: REGISTRY_IFACE, method: 'agentMultipliers', args: [id] })),
   ];
   let results: Array<unknown[] | null>;
-  try { results = await multicallRead(ctx.requirePools().provider, requests); } catch { return null; }
-  const rawPolicyActive = results[0]?.[0];
-  if (typeof rawPolicyActive !== 'boolean') return null;
-  let policyActive = rawPolicyActive;
-  let agentOffset = 1;
-  if (pointsPolicyRegistry) {
-    const isRegistered = results[1]?.[0];
-    if (typeof isRegistered !== 'boolean') return null;
-    policyActive = rawPolicyActive && isRegistered;
-    agentOffset = 2;
-  }
+  try { results = await multicallRead(provider, requests); } catch { return null; }
+  const policy = await resolveLivePolicyState(results, policyPlan, (follow) => multicallRead(provider, follow));
+  if (policy.state === 'unknown') return null;
+  const agentOffset = policyPlan.requests.length;
   const agents = new Map<number, number>();
   ids.forEach((id, index) => {
     const sellerBps = results[index + agentOffset]?.[0];
     if (sellerBps !== undefined) agents.set(id, Number(sellerBps));
   });
-  return { policyActive, agents };
+  return { policyActive: policy.state === 'active', agents };
 }
 
 /** Antscan's page for one service of one agent. */
@@ -79,8 +74,7 @@ export function poolVerification(
 ): PoolVerification | undefined {
   const provider = verifications?.providers.get(agentId);
   const pointsMultiplierBps = v2?.policyActive ? v2.agents.get(agentId) ?? null : null;
-  const hasIndexedVerdicts = Boolean(provider && (provider.sameCount > 0 || provider.diffCount > 0));
-  if (!hasIndexedVerdicts) {
+  if (!verifications || !provider || !(provider.sameCount > 0 || provider.diffCount > 0)) {
     if (pointsMultiplierBps === null || pointsMultiplierBps === 10_000) return undefined;
     return {
       sameCount: 0,
@@ -90,16 +84,17 @@ export function poolVerification(
       diffServices: [],
     };
   }
+  const { baseUrl } = verifications;
   const link = (service: { service: string; serviceHash: string }) => ({
     service: service.service,
-    url: verificationServiceUrl(verifications!.baseUrl, agentId, service.serviceHash),
+    url: verificationServiceUrl(baseUrl, agentId, service.serviceHash),
   });
   return {
-    sameCount: provider!.sameCount,
-    diffCount: provider!.diffCount,
+    sameCount: provider.sameCount,
+    diffCount: provider.diffCount,
     pointsMultiplierBps,
-    sameServices: provider!.services.filter(service => service.verdict === 'SAME').map(link),
-    diffServices: provider!.services.filter(service => service.verdict === 'DIFF').map(link),
+    sameServices: provider.services.filter(service => service.verdict === 'SAME').map(link),
+    diffServices: provider.services.filter(service => service.verdict === 'DIFF').map(link),
   };
 }
 

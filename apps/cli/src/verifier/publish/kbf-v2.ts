@@ -68,11 +68,36 @@ export async function prepareKbfV2(input: {
     projected.push({ row, agentId, model })
   }
   // One SAME per seller by the model's verdict: `prepareModelAudits` chose it by every test's, so a service another test
-  // flagged can still be a SAME here. Chosen before anything on chain is read, so it is always the same service.
+  // flagged can still be a SAME here. Prefer an eligible confirmation over ordinary SAME rows (matching `model-audit.ts`)
+  // before anything on chain is read, so the same service wins across preparation and publishing.
+  const projectedSames = projected.filter(({ model }) => model.value === VERIFIER_VERDICT.SAME)
+  const sameCountByAgent = new Map<bigint, number>()
+  for (const { agentId } of projectedSames) sameCountByAgent.set(agentId, (sameCountByAgent.get(agentId) ?? 0) + 1)
+  const preferredSameKeys = new Set<string>()
+  const multiSameEntries = projectedSames.filter(({ agentId }) => (sameCountByAgent.get(agentId) ?? 0) > 1)
+  if (multiSameEntries.length > 0 && input.sameCheck) {
+    const sameDecisions = await input.sameCheck(
+      audit.modelHash,
+      multiSameEntries.map(({ row, model }) => sameCheckCandidate(row, model.value, model.flaggedBy, model.passedBy)),
+    )
+    for (const [index, entry] of multiSameEntries.entries()) {
+      const decision = sameDecisions[index]
+      if (decision?.kind === 'send' && Boolean(decision.confirmation)) {
+        preferredSameKeys.add(resultTimeKey(entry.agentId, entry.row.serviceHash))
+      }
+    }
+  } else {
+    for (const { row, agentId } of projectedSames) {
+      if (row.confirmation) preferredSameKeys.add(resultTimeKey(agentId, row.serviceHash))
+    }
+  }
   const sameOf = selectOneSamePerSeller(
-    projected
-      .filter(({ model }) => model.value === VERIFIER_VERDICT.SAME)
-      .map(({ row, agentId }) => ({ agentId, serviceHash: row.serviceHash, service: row.service })),
+    projectedSames.map(({ row, agentId }) => ({
+      agentId,
+      serviceHash: row.serviceHash,
+      service: row.service,
+      preferred: preferredSameKeys.has(resultTimeKey(agentId, row.serviceHash)),
+    })),
   )
   const ready: GuardedRow[] = []
   for (const { row, agentId, model } of projected) {

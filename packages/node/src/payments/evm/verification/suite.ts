@@ -151,12 +151,7 @@ export class VerificationV2Suite {
       if (slotPlusOne === 0) mismatches.push('kbfAuditsV2 is in no verification registry slot');
       if (liveAuditorRegistry.toLowerCase() !== auditorRegistry.toLowerCase()) {
         // KBF supports `setAuditorRegistry(newRegistry)` on the same epoch clock; follow it if valid.
-        const swapped = new AuditorRegistryClient({ ...this._shared, contractAddress: getAddress(liveAuditorRegistry) }).withProvider(this.provider);
-        let swappedGate: string | null = null;
-        try { swappedGate = await swapped.emissionsGate(); } catch { swappedGate = null; }
-        if (swappedGate && swappedGate.toLowerCase() === gate.toLowerCase()) {
-          this._auditorRegistry = swapped;
-        } else {
+        if (!await this._tryAdoptAuditorRegistry(liveAuditorRegistry, gate)) {
           mismatches.push(`kbf.auditorRegistry() is ${liveAuditorRegistry}, expected ${auditorRegistry}`);
         }
       }
@@ -167,14 +162,20 @@ export class VerificationV2Suite {
       let liveAuditorRegistry: string | null = null;
       try { liveAuditorRegistry = await this.kbf.auditorRegistry(); } catch { liveAuditorRegistry = null; }
       if (liveAuditorRegistry && liveAuditorRegistry.toLowerCase() !== this._auditorRegistry.contractAddress.toLowerCase()) {
-        const swapped = new AuditorRegistryClient({ ...this._shared, contractAddress: getAddress(liveAuditorRegistry) }).withProvider(this.provider);
-        let swappedGate: string | null = null;
-        try { swappedGate = await swapped.emissionsGate(); } catch { swappedGate = null; }
-        if (swappedGate && swappedGate.toLowerCase() === gate.toLowerCase()) {
-          this._auditorRegistry = swapped;
-        }
+        await this._tryAdoptAuditorRegistry(liveAuditorRegistry, gate);
       }
     }
     if (mismatches.length > 0) throw new VerificationV2WiringError(mismatches);
+  }
+
+  private async _tryAdoptAuditorRegistry(address: string, gate: string): Promise<boolean> {
+    let checksummed: string;
+    try { checksummed = getAddress(address); } catch { return false; }
+    const swapped = new AuditorRegistryClient({ ...this._shared, contractAddress: checksummed }).withProvider(this.provider);
+    let swappedGate: string | null = null;
+    try { swappedGate = await swapped.emissionsGate(); } catch { swappedGate = null; }
+    if (!swappedGate || swappedGate.toLowerCase() !== gate.toLowerCase()) return false;
+    this._auditorRegistry = swapped;
+    return true;
   }
 }

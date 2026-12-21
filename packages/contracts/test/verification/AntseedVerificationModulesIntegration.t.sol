@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
+import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
+
 import { AntseedRegistry } from "../../core/AntseedRegistry.sol";
 import { AntseedUsageAccounting } from "../../emissions/AntseedUsageAccounting.sol";
 import { AntseedChannels } from "../../payments/AntseedChannels.sol";
@@ -579,6 +581,12 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         vm.prank(kbfAuditors[0]);
         kbf.submitModelAudit(NOW_EPOCH, keccak256("example-replacement-before"), keccak256("ev0"), "ipfs://bafy0", list);
         assertEq(rewards.recipientCredits(NOW_EPOCH, kbfAuditors[0]), 0);
+        // Only the owner can redirect KBF credit eligibility to a replacement sellerPools contract.
+        vm.prank(buyer);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, buyer));
+        kbf.setSellerPools(address(replacementPools));
+        assertEq(address(kbf.sellerPools()), address(pools));
+
         // After switching KBF's sellerPools, replacementAgent is recognized as staked and earns 1 credit.
         kbf.setSellerPools(address(replacementPools));
         assertEq(address(kbf.sellerPools()), address(replacementPools));

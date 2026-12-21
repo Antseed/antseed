@@ -153,6 +153,12 @@ export interface PeerInfo {
   onChainVerificationStatus?: OnChainVerificationStatus;
   /** Unix ms of the verification read behind `onChainVerificationStatus`. Absent when unread. */
   onChainVerificationAgentFetchedAt?: number;
+  /**
+   * Transient signal set on a peer when a verification refresh confirmed that the on-chain
+   * settlement policy is inactive or detached, so downstream peer-cache merges clear any persisted
+   * `onChainVerificationStatus` even when service verdicts failed to refresh.
+   */
+  onChainVerificationPolicyInactive?: boolean;
   /** Unix ms of the verification read behind `onChainDiffServices` and `onChainSameServices`. */
   onChainVerificationFetchedAt?: number;
   /**

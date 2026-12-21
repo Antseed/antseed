@@ -812,3 +812,44 @@ test('firstFlagReader distinguishes two ModelAudited events by the same auditor 
     await rm(directory, { recursive: true, force: true })
   }
 })
+
+test('firstFlagReader holds a multi-check DIFF when its published evidence supports only one of the named pending checks', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-same-check-partial-mask-'))
+  try {
+    const refA = referenceFixture(MODEL, 20)
+    // Evidence supports only questions (bit 0), NOT randomness (bit 1).
+    const firstBatch = await prepare(directory, first, 'batch-1', [{ ...fixture('2', 'DIFF'), reference: refA }])
+    const audit1 = firstBatch.prepared.audits[0]!
+    currentModelHash = audit1.modelHash
+    const files1 = await publish(firstBatch.evidenceDir, audit1)
+    const cid1 = 'bafypartialmask'
+    const partialReader: PublishedFlagReader = {
+      modelAudits: async () => [
+        { modelHash: currentModelHash, auditor: first.address, epoch: 7n, evidenceHash: audit1.evidenceHash, evidenceUri: `ipfs://${cid1}`, resultCount: 1, blockNumber: 10, logIndex: 2, transactionHash: TX },
+      ],
+      fetchText: async (cidPath) => {
+        const [, ...rest] = cidPath.split('/')
+        const path = rest.map(decodeURIComponent).join('/')
+        const text = files1.get(path)
+        if (text === undefined) throw new Error(`not found: ${cidPath}`)
+        return text
+      },
+      reportRound: async () => 0,
+      blockTimestamp: async () => REPORTED_AT,
+    }
+    const CHECK_QUESTIONS = 1 << 0
+    const CHECK_RANDOMNESS = 1 << 1
+    // First auditor's on-chain report claims BOTH questions and randomness, but evidence only proves questions.
+    const events = [
+      report(2n, VERIFIER_VERDICT.DIFF, { logIndex: 1, checkFlags: CHECK_QUESTIONS | CHECK_RANDOMNESS }),
+    ]
+    // Confirming audit independently flags both questions and randomness: must hold so the unsupported randomness vote cannot reach quorum.
+    const [decision] = await sameCheckFilter({ events, auditor: second.address, reader: partialReader })(currentModelHash, [
+      candidate(2n, VERIFIER_VERDICT.DIFF, ['kbf', 'flips']),
+    ])
+    assert.equal(decision?.kind, 'hold')
+    assert.match(decision?.kind === 'hold' ? decision.reason : '', /does not support every check its report names/)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})

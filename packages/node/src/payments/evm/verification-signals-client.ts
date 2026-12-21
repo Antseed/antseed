@@ -5,6 +5,7 @@ import type { VerificationV2Addresses } from '../chain-config.js';
 import { createCachedMulticallReader, type MulticallRequest } from './multicall.js';
 import { VERIFIER_VERDICT, serviceHash } from './verification/common.js';
 import { KBF_AUDITS_V2_ABI } from './verification/kbf-audits-v2-client.js';
+import { buildLivePolicyPlan, resolveLivePolicyState } from './verification/live-policy.js';
 import { VERIFICATION_REGISTRY_ABI } from './verification/verification-registry-client.js';
 
 export interface VerificationServiceQuery {
@@ -25,15 +26,12 @@ export interface ServiceVerdicts {
   /** False when one or more service verdict reads failed; `diff`/`same` must not overwrite cached service verdicts. */
   servicesReadable?: boolean;
   agent?: OnChainVerificationStatus;
-  /** True when `policyActive` or `isPolicyRegistered` was confirmed false on-chain. */
+  /** True when `policyActive` or live settlement registration was confirmed false on-chain. */
   policyInactive?: boolean;
 }
 
 const REGISTRY_IFACE = new Interface(VERIFICATION_REGISTRY_ABI);
 const KBF_IFACE = new Interface(KBF_AUDITS_V2_ABI);
-const POINTS_POLICY_REGISTRY_IFACE = new Interface([
-  'function isPolicyRegistered(address policy) external view returns (bool)',
-]);
 
 /** Distinct verification keys per positive agent id. */
 function groupQueries(queries: readonly VerificationServiceQuery[]): Map<number, string[]> {
@@ -52,22 +50,27 @@ function groupQueries(queries: readonly VerificationServiceQuery[]): Map<number,
 
 export interface VerificationV2SignalsOptions {
   /**
-   * `AntseedPointsPolicyRegistry` address. When set, `policyActive` is true only while the V2
-   * verification registry is both registered there (`isPolicyRegistered`) and locally active, so
-   * detaching the policy stops buyers from applying its multiplier immediately.
+   * `AntseedUsageAccounting` address whose `pointsPolicy()` selects the live settlement policy.
+   * When omitted, resolved from `verificationRegistry.usageAccounting()`.
+   */
+  usageAccounting?: string;
+  /**
+   * Configured `AntseedPointsPolicyRegistry` address, used as a fast-path hint so common reads
+   * finish in one multicall round trip while `usageAccounting.pointsPolicy()` still points there.
    */
   pointsPolicyRegistry?: string;
 }
 
 /**
- * Reads live verdicts and multipliers for a batch of sellers, in one Multicall3 round trip per read:
+ * Reads live verdicts and multipliers for a batch of sellers, in one Multicall3 round trip on the
+ * common path:
  *
  *   per service: kbfV2.liveModelVerdict (applies expiry on chain)
  *   per agent:   kbfV2.modelStatus, registry.agentMultipliers
- *   once:        registry.policyActive (+ pointsPolicyRegistry.isPolicyRegistered when configured)
+ *   once:        registry.policyActive + live `usageAccounting.pointsPolicy()` registration check
  *
  * KBF service verdicts (`diff`/`same`) are returned whenever `liveModelVerdict` succeeds for the
- * agent's services, even if `agentMultipliers` or `policyActive` fails (for instance, a revert in an
+ * agent's services, even if `agentMultipliers` or the policy read fails (for instance, a revert in an
  * unrelated verification module). In that case `agent` is omitted so buyers keep the KBF DIFF cut
  * without applying an unreadable multiplier.
  */
@@ -75,6 +78,7 @@ export class VerificationV2SignalsClient {
   private readonly _read: (requests: MulticallRequest[]) => Promise<Array<unknown[] | null>>;
   private readonly _registry: string;
   private readonly _kbf: string;
+  private readonly _usageAccounting: string | undefined;
   private readonly _pointsPolicyRegistry: string | undefined;
 
   constructor(
@@ -85,6 +89,7 @@ export class VerificationV2SignalsClient {
     this._read = createCachedMulticallReader(provider);
     this._registry = getAddress(addresses.verificationRegistry);
     this._kbf = getAddress(addresses.kbfAuditsV2);
+    if (options?.usageAccounting) this._usageAccounting = getAddress(options.usageAccounting);
     if (options?.pointsPolicyRegistry) this._pointsPolicyRegistry = getAddress(options.pointsPolicyRegistry);
   }
 
@@ -93,11 +98,13 @@ export class VerificationV2SignalsClient {
     const agents = groupQueries(queries);
     if (agents.size === 0) return out;
 
-    const requests: MulticallRequest[] = [{ target: this._registry, iface: REGISTRY_IFACE, method: 'policyActive' }];
+    const policyPlan = buildLivePolicyPlan({
+      verificationRegistry: this._registry,
+      ...(this._usageAccounting ? { usageAccounting: this._usageAccounting } : {}),
+      ...(this._pointsPolicyRegistry ? { pointsPolicyRegistry: this._pointsPolicyRegistry } : {}),
+    });
+    const requests: MulticallRequest[] = [...policyPlan.requests];
     const push = (request: MulticallRequest): number => requests.push(request) - 1;
-    const registeredIndex = this._pointsPolicyRegistry
-      ? push({ target: this._pointsPolicyRegistry, iface: POINTS_POLICY_REGISTRY_IFACE, method: 'isPolicyRegistered', args: [this._registry] })
-      : null;
     const calls = [...agents].map(([agentId, keys]) => {
       const id = BigInt(agentId);
       return {
@@ -111,12 +118,10 @@ export class VerificationV2SignalsClient {
       };
     });
     const results = await this._read(requests);
-
-    const rawPolicyActive = results[0]?.[0];
-    const rawRegistered = registeredIndex === null ? true : results[registeredIndex]?.[0];
-    const policyReadable = typeof rawPolicyActive === 'boolean' && typeof rawRegistered === 'boolean';
-    const policyConfirmedInactive = rawPolicyActive === false || rawRegistered === false;
-    const policyActive = policyReadable ? rawPolicyActive && rawRegistered : false;
+    const policy = await resolveLivePolicyState(results, policyPlan, this._read);
+    const policyReadable = policy.state !== 'unknown';
+    const policyConfirmedInactive = policy.state === 'inactive';
+    const policyActive = policy.state === 'active';
 
     for (const call of calls) {
       const servicesReadable = call.services.every((service) => Boolean(results[service.verdict]));

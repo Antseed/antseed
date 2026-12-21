@@ -65,7 +65,7 @@ function mockV2Suite(input: {
   /** Unix seconds of a block; default the chain's clock, 02:00. */
   blockTime?: (block: number | string) => number
 }) {
-  const calls: Array<{ evidenceHash: string; evidenceUri: string; results: Array<{ agentId: bigint; verdict: number; checks: number }> }> = []
+  const calls: Array<{ evidenceHash: string; evidenceUri: string; results: Array<{ agentId: bigint; serviceHash: string; verdict: number; checks: number }> }> = []
   const sellerOwner = getAddress('0x' + '9'.repeat(40))
   const suite = {
     addresses: { kbfAuditsV2: getAddress('0x' + '0a'.repeat(20)) },
@@ -469,10 +469,56 @@ test('without a publication the SAMEs of a model go out and only its DIFF is hel
   await writeSignedAuditRun({ evidenceDir, banksDir, runId: 'run-1', epoch: '7', auditor, audits: [row(1, 'SAME'), row(2, 'DIFF'), row(3, 'DIFF', { tokenizerMismatch: true })] })
   const mock = mockV2Suite({ epoch: 7n })
   const fixture = { evidenceDir, banksDir, auditor, seller: sellers[0]!, config: { verifier: FIXTURE_CONFIG } as unknown as AntseedConfig }
+  // Dry-run preview must record the projected V2 verdict (`SAME`) matching what the transaction sends.
+  await submitFixture(fixture, mock.suite, { dryRun: true })
+  const preview = JSON.parse(await readFile(dryRunPreparedPath(evidenceDir, '7'), 'utf8')) as { rows: PreparedRowDecisionV1[] }
+  const seller3Preview = preview.rows.find((entry) => entry.agentId === '3')
+  assert.equal(seller3Preview?.decision, 'send')
+  assert.equal(seller3Preview?.verdict, 'SAME')
+  assert.equal(seller3Preview?.localVerdict, 'DIFF')
   const { tally, dropped } = await submitFixture(fixture, mock.suite)
   assert.deepEqual(mock.calls.map((call) => call.results.map((entry) => [entry.agentId, entry.verdict])), [[[1n, VERIFIER_VERDICT.SAME], [3n, VERIFIER_VERDICT.SAME]]])
   assert.deepEqual([tally?.submitted, tally?.held, tally?.failed], [1, 0, 0])
   assert.deepEqual(dropped.map((entry) => [entry.agentId, entry.code]), [[2n, 'unpublished-diff']])
+})
+
+test('choosing one SAME per seller prefers an eligible DIFF confirmation over a lower-hash projected SAME', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'antseed-submit-v2-same-confirm-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const [seller, auditor] = Array.from({ length: 2 }, () => new Wallet(Wallet.createRandom().privateKey)) as [Wallet, Wallet]
+  const first = await publishedFirstDiff(t, seller)
+  // Pick a second service name whose serviceHash is strictly lower than WAITING_MODEL's.
+  const confirmService = WAITING_MODEL
+  const confirmHash = serviceHash(confirmService)
+  const lowerService = Array.from({ length: 50 }, (_, i) => `alias-${i}`).find((name) => serviceHash(name) < confirmHash)!
+  assert.ok(serviceHash(lowerService) < confirmHash, 'need a lower serviceHash to test tie-break preference')
+
+  const [evidenceDir, banksDir] = [join(root, 'evidence'), join(root, 'banks')]
+  const ref = referenceFixture(WAITING_MODEL, 20)
+  // Lower-hash service is a tokenizer-only DIFF (projects to SAME in V2, no confirmation);
+  // higher-hash service is a passing SAME confirmation of the waiting DIFF on WAITING_MODEL.
+  await writeSignedAuditRun({
+    evidenceDir, banksDir, runId: 'run-1', epoch: '7', auditor, completedAt: '2026-10-07T01:30:00.000Z',
+    audits: [
+      { agentId: '2', seller, model: WAITING_MODEL, service: lowerService, verdict: 'DIFF', tokenizerMismatch: true, reference: ref },
+      {
+        agentId: '2', seller, model: WAITING_MODEL, service: confirmService, verdict: 'SAME', reference: ref,
+        confirmsDiff: true, confirming: { checks: ['kbf'], reportedAt: atEpochTime('00:10:00') },
+      },
+    ],
+  })
+  const mock = mockV2Suite({
+    epoch: 7n, roster: [first.auditor.address, auditor.address], serviceEvents: () => [first.event],
+    modelEvents: [first.modelEvent], blockTime: first.blockTime,
+  })
+  const published = join(root, 'published')
+  const fixture = { evidenceDir, banksDir, auditor, seller, config: { verifier: FIXTURE_CONFIG } as unknown as AntseedConfig }
+  await submitFixture(fixture, mock.suite, { runId: 'run-1', testGatewayUrl: first.gatewayUrl, target: { kind: 'local-test', directory: published } })
+  assert.deepEqual(
+    mock.calls.map((call) => call.results.map((entry) => [entry.agentId, entry.serviceHash, entry.verdict])),
+    [[[2n, confirmHash, VERIFIER_VERDICT.SAME]]],
+    'the eligible confirmation must win over the lower-hash projected SAME',
+  )
 })
 
 const atEpochTime = (time: string) => Date.parse(`2026-10-07T${time}.000Z`) / 1_000

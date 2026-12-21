@@ -640,8 +640,7 @@ type CachedVerificationStatus = {
   same: string[];
   services: string[];
   fetchedAt: number;
-  agent?: OnChainVerificationStatus;
-  agentFetchedAt?: number;
+  agent?: { status: OnChainVerificationStatus; fetchedAt: number };
 };
 
 export class AntseedNode extends EventEmitter {
@@ -1510,27 +1509,38 @@ export class AntseedNode extends EventEmitter {
       targets.push({ peer, agentId, services });
     }
     if (targets.length === 0) return;
-    const apply = (peer: PeerInfo, services: readonly string[], entry: CachedVerificationStatus, atMs: number): void => {
+    const apply = (
+      peer: PeerInfo,
+      services: readonly string[],
+      entry: CachedVerificationStatus,
+      atMs: number,
+      policyInactive = false,
+    ): void => {
       peer.onChainDiffServices = entry.diff.filter((service) => services.includes(service));
       peer.onChainSameServices = entry.same.filter((service) => services.includes(service));
-      if (entry.agent && entry.agentFetchedAt !== undefined && atMs - entry.agentFetchedAt < VERIFICATION_STATUS_STALE_MAX_MS) {
-        peer.onChainVerificationStatus = { ...entry.agent };
-        peer.onChainVerificationAgentFetchedAt = entry.agentFetchedAt;
+      if (entry.agent && atMs - entry.agent.fetchedAt < VERIFICATION_STATUS_STALE_MAX_MS) {
+        peer.onChainVerificationStatus = { ...entry.agent.status };
+        peer.onChainVerificationAgentFetchedAt = entry.agent.fetchedAt;
+        delete peer.onChainVerificationPolicyInactive;
       } else {
         delete peer.onChainVerificationStatus;
         delete peer.onChainVerificationAgentFetchedAt;
+        if (policyInactive) peer.onChainVerificationPolicyInactive = true;
+        else delete peer.onChainVerificationPolicyInactive;
       }
       peer.onChainVerificationFetchedAt = entry.fetchedAt;
       // The trust score carries the verification multiplier: recompute it from its parts.
       applyTrust(peer);
     };
     const stale = new Map<number, string[]>();
+    const warmTargets: Array<{ peer: PeerInfo; agentId: number; services: string[] }> = [];
     for (const target of targets) {
       const cached = this._verificationStatusCache.get(target.agentId);
       // Peers sharing an agent id can advertise different services; a read that covered all of
       // this peer's services answers it too.
       if (cached && target.services.every((service) => cached.services.includes(service)) && nowMs - cached.fetchedAt < VERIFICATION_STATUS_TTL_MS) {
         apply(target.peer, target.services, cached, nowMs);
+        warmTargets.push(target);
         continue;
       }
       const services = stale.get(target.agentId) ?? [];
@@ -1557,37 +1567,44 @@ export class AntseedNode extends EventEmitter {
         if (fetchedAt - entry.fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS) this._verificationStatusCache.delete(agentId);
       }
     }
+    const batchPolicyInactive = [...read.values()].some((verdicts) => verdicts.policyInactive === true);
+    if (batchPolicyInactive) {
+      // Policy deactivation applies to every agent globally: clear cached active multipliers across
+      // the cache immediately without refreshing or discarding KBF service verdicts.
+      for (const entry of this._verificationStatusCache.values()) {
+        if (entry.agent?.status.policyActive) delete entry.agent;
+      }
+    }
     for (const [agentId, services] of stale) {
       const verdicts = read.get(agentId);
       if (verdicts) {
         const prev = this._verificationStatusCache.get(agentId);
         if (verdicts.servicesReadable === false) {
-          // Service verdict reads failed, but policy inactivity was confirmed: clear any cached multiplier
-          // immediately without refreshing or discarding cached service verdicts.
-          if (verdicts.policyInactive && prev) {
-            this._verificationStatusCache.set(agentId, {
-              diff: prev.diff,
-              same: prev.same,
-              services: prev.services,
-              fetchedAt: prev.fetchedAt,
-            });
-          }
+          // Service verdict reads failed, but policy inactivity was confirmed: cached active multipliers
+          // were already cleared above without touching service verdicts or their fetch timestamp.
           continue;
         }
         // Never carry forward an active cached multiplier once the chain confirms the policy is off or detached.
-        const keepPrevAgent = !verdicts.policyInactive && !verdicts.agent && prev?.agent && prev.agentFetchedAt !== undefined
-          && fetchedAt - prev.agentFetchedAt < VERIFICATION_STATUS_STALE_MAX_MS;
+        const keepPrevAgent = !verdicts.policyInactive && !verdicts.agent && prev?.agent
+          && fetchedAt - prev.agent.fetchedAt < VERIFICATION_STATUS_STALE_MAX_MS;
         this._verificationStatusCache.set(agentId, {
           diff: verdicts.diff,
           same: verdicts.same,
           services: [...services],
           fetchedAt,
           ...(verdicts.agent
-            ? { agent: verdicts.agent, agentFetchedAt: fetchedAt }
+            ? { agent: { status: verdicts.agent, fetchedAt } }
             : keepPrevAgent
-              ? { agent: prev.agent, agentFetchedAt: prev.agentFetchedAt }
+              ? { agent: prev.agent }
               : {}),
         });
+      }
+    }
+    if (batchPolicyInactive) {
+      for (const target of warmTargets) {
+        if (stale.has(target.agentId)) continue;
+        const entry = this._verificationStatusCache.get(target.agentId);
+        if (entry) apply(target.peer, target.services, entry, fetchedAt, true);
       }
     }
     // The cache now holds this read where it succeeded and the last good read
@@ -1601,10 +1618,12 @@ export class AntseedNode extends EventEmitter {
         delete target.peer.onChainVerificationStatus;
         delete target.peer.onChainVerificationAgentFetchedAt;
         delete target.peer.onChainVerificationFetchedAt;
+        if (batchPolicyInactive) target.peer.onChainVerificationPolicyInactive = true;
+        else delete target.peer.onChainVerificationPolicyInactive;
         applyTrust(target.peer);
         continue;
       }
-      apply(target.peer, target.services, entry, fetchedAt);
+      apply(target.peer, target.services, entry, fetchedAt, batchPolicyInactive);
     }
   }
 
@@ -3008,10 +3027,14 @@ export class AntseedNode extends EventEmitter {
       debugLog(`[Node] TrustSignalsClient initialized (pools=${Boolean(payments.sellerPoolsAddress)} usage=${Boolean(payments.usageAccountingAddress)} wash=${Boolean(payments.washTradingRegistryAddress)})`);
     }
     if (this._channelsClient && payments.verificationV2) {
+      const signalOptions = {
+        ...(payments.usageAccountingAddress ? { usageAccounting: payments.usageAccountingAddress } : {}),
+        ...(payments.pointsPolicyRegistryAddress ? { pointsPolicyRegistry: payments.pointsPolicyRegistryAddress } : {}),
+      };
       this._verificationSignalsClient = new VerificationV2SignalsClient(
         payments.readProvider ?? this._channelsClient.provider,
         payments.verificationV2,
-        payments.pointsPolicyRegistryAddress ? { pointsPolicyRegistry: payments.pointsPolicyRegistryAddress } : undefined,
+        Object.keys(signalOptions).length > 0 ? signalOptions : undefined,
       );
       debugLog(`[Node] VerificationV2SignalsClient initialized (registry=${payments.verificationV2.verificationRegistry.slice(0, 10)}...)`);
     }

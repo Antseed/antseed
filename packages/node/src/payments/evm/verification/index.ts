@@ -30,3 +30,5 @@ export { KbfAuditsV2Client, KBF_AUDITS_V2_ABI, KBF_V2_CHECK, KBF_V2_CHECK_COUNT,
 export type { KbfV2CheckBit, KbfV2ServiceResult, KbfV2ServiceStatus, KbfV2SubmitInput } from './kbf-audits-v2-client.js';
 export { VerificationV2Suite, VerificationV2WiringError } from './suite.js';
 export type { VerificationV2SuiteConfig } from './suite.js';
+export { buildLivePolicyPlan, resolveLivePolicyState, readLiveVerificationPolicyState } from './live-policy.js';
+export type { LivePolicyPlan, LivePolicyResolution, LivePolicyTarget, MulticallFollowUp } from './live-policy.js';

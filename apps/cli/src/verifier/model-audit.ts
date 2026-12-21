@@ -174,6 +174,8 @@ export interface PreparedRowDecisionV1 {
   reportKey: string | null
   evidenceHash: string | null
   verdict: string | null
+  /** Original local audit verdict when the on-chain V2 module projected it to a different verdict. */
+  localVerdict?: string | null
   decision: 'send' | 'held' | 'superseded' | 'excluded' | 'already-on-chain'
   /** Why it is not sent, as a fixed code; null for a send. */
   reasonCode: string | null
@@ -745,7 +747,12 @@ export async function prepareModelAudits(input: {
       const before = accepted.length
       const sameExcluded: typeof excluded = []
       const keptRows = new Map(accepted.map((entry) => [entry.result.auditId, entry.result]))
-      keepOneSamePerSeller(accepted, sameExcluded, (entry) => (projections.get(entry)?.verdict ?? verifierVerdict(entry.result.status)) === verifierVerdict('SAME'))
+      keepOneSamePerSeller(
+        accepted,
+        sameExcluded,
+        (entry) => (projections.get(entry)?.verdict ?? verifierVerdict(entry.result.status)) === verifierVerdict('SAME'),
+        (entry) => entry.decision?.kind === 'send' && Boolean(entry.decision.confirmation),
+      )
       for (const entry of sameExcluded) decide(model, keptRows.get(entry.auditId ?? '') ?? entry, 'excluded', 'one-same-per-seller')
       // As before: these are listed in the published evidence too.
       excluded.push(...sameExcluded)
@@ -1100,35 +1107,46 @@ export async function sentAuditTimes(
 }
 
 /**
- * Picks the single winning SAME service per seller (lowest `serviceHash`) so preparation and
- * publishing use the exact same deterministic tie-break.
+ * Picks the single winning SAME service per seller so preparation and publishing use the exact same
+ * deterministic rule: an eligible confirmation (`preferred: true`) ranks ahead of ordinary SAME rows,
+ * and lowest `serviceHash` breaks ties within each group.
  */
-export function selectOneSamePerSeller<T extends { agentId: bigint; serviceHash: string; service: string }>(
+export function selectOneSamePerSeller<T extends { agentId: bigint; serviceHash: string; service: string; preferred?: boolean }>(
   sameRows: readonly T[],
 ): Map<bigint, T> {
   const kept = new Map<bigint, T>()
   for (const row of sameRows) {
     const current = kept.get(row.agentId)
-    if (!current || row.serviceHash < current.serviceHash) kept.set(row.agentId, row)
+    const rowPreferred = row.preferred === true
+    const currentPreferred = current?.preferred === true
+    if (!current || (rowPreferred && !currentPreferred) || (rowPreferred === currentPreferred && row.serviceHash < current.serviceHash)) {
+      kept.set(row.agentId, row)
+    }
   }
   return kept
 }
 
 /**
  * The seller bonus is meant to count once per verified model, but the contract counts SAME services.
- * So each seller gets at most one SAME per model on-chain: the one with the lowest service hash,
- * which every auditor picks the same way. Extra SAMEs stay in the evidence as excluded; DIFF and
- * UNDETERMINED results are always submitted.
+ * So each seller gets at most one SAME per model on-chain: preferring an eligible confirmation first,
+ * then the lowest service hash so every auditor picks the same way. Extra SAMEs stay in the evidence
+ * as excluded; DIFF and UNDETERMINED results are always submitted.
  */
 function keepOneSamePerSeller<T extends { agentId: bigint; result: ModelAuditSummaryV1['results'][number] }>(
   accepted: T[],
   excluded: ExcludedSellerAuditV1[],
   isSame: (entry: T) => boolean,
+  isPreferred?: (entry: T) => boolean,
 ): void {
   const kept = selectOneSamePerSeller(
     accepted
       .filter(isSame)
-      .map(({ agentId, result }) => ({ agentId, service: result.service, serviceHash: serviceHash(result.service) })),
+      .map((entry) => ({
+        agentId: entry.agentId,
+        service: entry.result.service,
+        serviceHash: serviceHash(entry.result.service),
+        preferred: isPreferred?.(entry) === true,
+      })),
   )
   for (let index = accepted.length - 1; index >= 0; index -= 1) {
     const { agentId, result } = accepted[index]!

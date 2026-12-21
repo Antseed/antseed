@@ -3194,12 +3194,18 @@ export class BuyerProxy {
     const prevById = new Map(this._cachedPeers.map((p) => [p.peerId, p]))
     const now = Date.now()
 
+    const batchPolicyInactive = incoming.some((peer) => peer.onChainVerificationPolicyInactive === true)
     // For peers re-observed in this scan, preserve `lastReachedAt` from the
     // previous cache entry — the DHT announcement doesn't carry that field,
     // and losing it on each refresh would defeat the carry-forward tracking.
     const merged: PeerInfo[] = incoming.map((peer) => {
       const prev = prevById.get(peer.peerId)
-      if (!prev) return peer
+      if (!prev) {
+        if (!peer.onChainVerificationPolicyInactive) return peer
+        const cleaned = { ...peer }
+        delete cleaned.onChainVerificationPolicyInactive
+        return cleaned
+      }
       const metadata = peer.metadata || prev.metadata
         ? { ...(prev.metadata ?? {}), ...(peer.metadata ?? {}) } as PeerMetadata
         : undefined
@@ -3214,10 +3220,19 @@ export class BuyerProxy {
       for (const field of PEER_CATALOG_FIELDS) {
         if (peer[field] === undefined) delete mergedPeer[field]
       }
-      if (peer.onChainVerificationFetchedAt !== undefined && peer.onChainVerificationStatus === undefined) {
+      const clearVerificationStatus = batchPolicyInactive
+        || peer.onChainVerificationPolicyInactive === true
+        || (peer.onChainVerificationFetchedAt !== undefined && peer.onChainVerificationStatus === undefined)
+      if (clearVerificationStatus) {
         delete mergedPeer.onChainVerificationStatus
         delete mergedPeer.onChainVerificationAgentFetchedAt
+        const trust = computeTrustScore(mergedPeer, now)
+        if (trust) {
+          mergedPeer.trust = trust
+          mergedPeer.onChainReputationScore = trust.score
+        }
       }
+      delete mergedPeer.onChainVerificationPolicyInactive
       if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) {
         mergedPeer.lastReachedAt = prev.lastReachedAt
       }
@@ -3233,7 +3248,18 @@ export class BuyerProxy {
       if (incomingById.has(prev.peerId)) continue
       const freshnessAnchor = Math.max(prev.lastSeen, prev.lastReachedAt ?? 0)
       if (freshnessAnchor > 0 && now - freshnessAnchor < CARRY_FORWARD_TTL_MS) {
-        merged.push({ ...prev })
+        const carried = { ...prev }
+        if (batchPolicyInactive && carried.onChainVerificationStatus?.policyActive) {
+          delete carried.onChainVerificationStatus
+          delete carried.onChainVerificationAgentFetchedAt
+          const trust = computeTrustScore(carried, now)
+          if (trust) {
+            carried.trust = trust
+            carried.onChainReputationScore = trust.score
+          }
+        }
+        delete carried.onChainVerificationPolicyInactive
+        merged.push(carried)
       }
     }
 

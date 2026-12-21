@@ -1,7 +1,7 @@
 import chalk from 'chalk'
 import { getAddress, type AbstractSigner } from 'ethers'
 import { fetchIpfsText } from '@antseed/model-verifier'
-import { AUDITOR_ROLE, type VerificationV2Suite } from '@antseed/node/payments'
+import { AUDITOR_ROLE, VERIFIER_VERDICT, type VerificationV2Suite, type VerifierVerdict } from '@antseed/node/payments'
 import type { AntseedConfig } from '../../../config/types.js'
 import { readAuditWindow } from '../../../verifier/audit-window.js'
 import { readVerifierRunManifest, type VerifierRunManifestV1 } from '../../../verifier/audit-artifacts.js'
@@ -122,10 +122,41 @@ function refuseShortenedRuns(manifest: VerifierRunManifestV1, input: Pick<Submit
 /** What became of one model audit, as a dry run's record reads it. */
 interface ModelOutcome {
   model: string
-  sent: ReadonlyArray<{ agentId: bigint; serviceHash: string }>
+  sent: ReadonlyArray<{ agentId: bigint; serviceHash: string; verdict?: VerifierVerdict }>
   dropped: readonly DroppedRow[]
   /** Why the contract takes nothing at all, when no row was dropped for it. */
   none: string | null
+}
+
+const VERDICT_LABEL: Record<number, string> = {
+  [VERIFIER_VERDICT.SAME]: 'SAME',
+  [VERIFIER_VERDICT.DIFF]: 'DIFF',
+  [VERIFIER_VERDICT.UNDETERMINED]: 'UNDETERMINED',
+}
+
+/**
+ * Shared preflight for both the `verifier submit` command (which prepares before unlocking a
+ * keystore) and direct `submitV2` calls: reads the current epoch, warns once about unsent runs from
+ * the previous epoch when `runId` is omitted, reads the epoch boundaries, and loads the submission source.
+ */
+export async function prepareV2Submission(input: {
+  suite: VerificationV2Suite
+  evidenceDir: string
+  testTiming?: TestTimingConfig | null
+  runId?: string
+}): Promise<{ window: EpochWindow; submission: V2SubmissionSource | null }> {
+  const { suite, evidenceDir, testTiming, runId } = input
+  const epoch = await suite.registry.currentEpoch()
+  if (!runId) await warnUnsentPreviousEpoch(evidenceDir, epoch)
+  const [epochStartedAt, epochEndsAt] = (await Promise.all([
+    suite.registry.epochStartTime(epoch),
+    suite.registry.epochStartTime(epoch + 1n),
+  ])).map(Number) as [number, number]
+  const window: EpochWindow = { epoch, startedAt: epochStartedAt, endsAt: epochEndsAt }
+  const submission = await v2SubmissionSource({
+    evidenceDir, window, testTiming: testTiming ?? null, ...(runId ? { runId } : {}),
+  })
+  return { window, submission }
 }
 
 /** What a dry run prepared, after the guards: a row the preparation would send is sent, or has the reason it is left out. */
@@ -136,15 +167,15 @@ export function decisionsAfterGuards(
     drop.code === 'superseded' || drop.code === 'already-on-chain' ? drop.code : drop.held ? 'held' : 'excluded'
   )
   // Index outcomes once by normalized model so visiting each decision is O(1).
-  const byModel = new Map<string, { sent: Set<string>; dropped: Map<string, DroppedRow>; none: string | null }>()
+  const byModel = new Map<string, { sent: Map<string, VerifierVerdict | undefined>; dropped: Map<string, DroppedRow>; none: string | null }>()
   for (const outcome of outcomes) {
     const modelKey = normalized(outcome.model)
     let index = byModel.get(modelKey)
     if (!index) {
-      index = { sent: new Set(), dropped: new Map(), none: null }
+      index = { sent: new Map(), dropped: new Map(), none: null }
       byModel.set(modelKey, index)
     }
-    for (const entry of outcome.sent) index.sent.add(resultTimeKey(entry.agentId, entry.serviceHash))
+    for (const entry of outcome.sent) index.sent.set(resultTimeKey(entry.agentId, entry.serviceHash), entry.verdict)
     for (const drop of outcome.dropped) {
       const rowKey = resultTimeKey(drop.agentId, drop.serviceHash)
       if (!index.dropped.has(rowKey)) index.dropped.set(rowKey, drop)
@@ -156,7 +187,14 @@ export function decisionsAfterGuards(
     const index = byModel.get(normalized(row.model))
     if (!index) return row
     const key = resultTimeKey(BigInt(row.agentId), row.serviceHash)
-    if (index.sent.has(key)) return row
+    if (index.sent.has(key)) {
+      const sentVerdict = index.sent.get(key)
+      const projected = sentVerdict !== undefined ? VERDICT_LABEL[sentVerdict] ?? null : null
+      if (projected !== null && projected !== row.verdict) {
+        return { ...row, verdict: projected, localVerdict: row.verdict }
+      }
+      return row
+    }
     const drop = index.dropped.get(key)
     if (drop) return { ...row, decision: decisionOf(drop), reasonCode: drop.code }
     return index.none !== null ? { ...row, decision: 'excluded', reasonCode: index.none } : row
@@ -191,18 +229,9 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
   const result: SubmitV2Result = { tally: null, dropped: [] }
   await suite.assertWiring()
 
-  let window: EpochWindow
-  let submission: V2SubmissionSource | null
-  if (input.prefetched) {
-    window = input.prefetched.window
-    submission = input.prefetched.submission
-  } else {
-    const epoch = await suite.registry.currentEpoch()
-    if (!input.runId) await warnUnsentPreviousEpoch(evidenceDir, epoch)
-    const [epochStartedAt, epochEndsAt] = (await Promise.all([suite.registry.epochStartTime(epoch), suite.registry.epochStartTime(epoch + 1n)])).map(Number) as [number, number]
-    window = { epoch, startedAt: epochStartedAt, endsAt: epochEndsAt }
-    submission = await v2SubmissionSource({ evidenceDir, window, testTiming: input.testTiming, ...(input.runId ? { runId: input.runId } : {}) })
-  }
+  const { window, submission } = input.prefetched ?? await prepareV2Submission({
+    suite, evidenceDir, testTiming: input.testTiming, ...(input.runId ? { runId: input.runId } : {}),
+  })
   const { epoch, startedAt: epochStartedAt, endsAt: epochEndsAt } = window
   if (!submission) {
     console.log(chalk.dim('Nothing to submit: no verifier run completed this epoch yet.'))

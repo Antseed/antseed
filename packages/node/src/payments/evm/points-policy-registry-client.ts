@@ -3,7 +3,7 @@ import { BaseEvmClient } from './base-evm-client.js';
 
 export interface PointsPolicyRegistryClientConfig { rpcUrl: string; fallbackRpcUrls?: string[]; contractAddress: string; evmChainId?: number; }
 
-const ABI = [
+export const POINTS_POLICY_REGISTRY_ABI = [
   'function policyCount() external view returns (uint256)',
   'function policyAt(uint256 index) external view returns (address)',
   'function isPolicyRegistered(address policy) external view returns (bool)',
@@ -15,7 +15,7 @@ const WASH_POLICY_ABI = ['function washTradingRegistry() external view returns (
 
 export class PointsPolicyRegistryClient extends BaseEvmClient {
   constructor(config: PointsPolicyRegistryClientConfig) { super(config.rpcUrl, config.contractAddress, config.fallbackRpcUrls, config.evmChainId); }
-  private contract(): Contract { return new Contract(this._contractAddress, ABI, this._provider); }
+  private contract(): Contract { return new Contract(this._contractAddress, POINTS_POLICY_REGISTRY_ABI, this._provider); }
 
   async policyCount(): Promise<number> { return Number(await this.contract().getFunction('policyCount')()); }
   policyAt(index: number): Promise<string> { return this.contract().getFunction('policyAt')(index); }

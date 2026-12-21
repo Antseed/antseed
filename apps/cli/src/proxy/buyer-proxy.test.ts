@@ -2375,6 +2375,48 @@ test('peer refresh drops services a seller stopped advertising', () => {
   assert.equal(cached[0]!.lastReachedAt, advertised.lastReachedAt)
 })
 
+test('peer refresh clears persisted active verification status on a partial read confirming policy inactivity', () => {
+  const persisted = parsePersistedPeers({
+    discoveredPeers: [{
+      peerId: validPeerId,
+      providers: ['openai'],
+      lastSeen: Date.now(),
+      onChainUsageEpoch: 22,
+      onChainUsageShareBps: 500,
+      onChainPoolPowerShareBps: 500,
+      onChainWashFlagged: false,
+      onChainDiffServices: ['model-a'],
+      onChainVerificationStatus: { sameCount: 0, diffCount: 1, sellerMultiplierBps: 4_000, buyerMultiplierBps: 4_000, anyFault: true, policyActive: true },
+      onChainVerificationAgentFetchedAt: Date.now() - 60_000,
+      onChainVerificationFetchedAt: Date.now() - 60_000,
+    }],
+  }, Date.now())[0]!
+  const scoreWithPenalty = persisted.onChainReputationScore!
+  assert.ok(scoreWithPenalty > 0, 'persisted peer has a non-zero trust score')
+  const persistedFetchedAt = persisted.onChainVerificationFetchedAt
+  const proxy = makeBuyerProxyWithPeers([])
+  ;(proxy as any)._replacePeers([persisted])
+  // Simulate cold-restart partial refresh: policy inactivity confirmed, but service verdicts failed (no fetchedAt).
+  const partialRefresh: PeerInfo = {
+    peerId: persisted.peerId,
+    providers: ['openai'],
+    lastSeen: Date.now(),
+    onChainUsageEpoch: 22,
+    onChainUsageShareBps: 500,
+    onChainPoolPowerShareBps: 500,
+    onChainWashFlagged: false,
+    onChainVerificationPolicyInactive: true,
+  }
+  ;(proxy as any)._replacePeers([partialRefresh])
+  const cached = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
+  assert.equal(cached.onChainVerificationStatus, undefined)
+  assert.equal(cached.onChainVerificationAgentFetchedAt, undefined)
+  assert.equal(cached.onChainVerificationPolicyInactive, undefined)
+  assert.deepEqual(cached.onChainDiffServices, ['model-a'])
+  assert.equal(cached.onChainVerificationFetchedAt, persistedFetchedAt)
+  assert.ok(cached.onChainReputationScore! > scoreWithPenalty)
+})
+
 test('peer refresh control endpoint triggers immediate refresh', async () => {
   const refreshedPeer = makePeer('a', ['anthropic'])
   const proxy = makeBuyerProxyWithPeers([], [refreshedPeer])

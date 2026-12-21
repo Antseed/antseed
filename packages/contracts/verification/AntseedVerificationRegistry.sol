@@ -7,13 +7,9 @@ import { Ownable2Step } from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import { IAntseedEpochSchedule } from "../interfaces/IAntseedEpochSchedule.sol";
 import { IAntseedPointsModifier } from "../interfaces/IAntseedPointsModifier.sol";
 import { IAntseedSellerPools } from "../interfaces/IAntseedSellerPools.sol";
+import { IAntseedUsageAccounting } from "../interfaces/IAntseedUsageAccounting.sol";
 import { IAntseedVerificationRegistry } from "../interfaces/IAntseedVerificationRegistry.sol";
 import { IVerificationModule, VerificationEffects } from "../interfaces/IVerificationModule.sol";
-
-/// @notice Minimal view of `AntseedUsageAccounting` for following its active `sellerPools` contract.
-interface IAntseedSellerPoolsSource {
-    function sellerPools() external view returns (IAntseedSellerPools);
-}
 
 /// @notice The hub of every verification method. It holds no verdicts: each method is an
 ///         `IVerificationModule` in one of 16 slots and owns its verdicts. This contract combines
@@ -81,7 +77,7 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
     uint256 public immutable genesis;
     uint256 public immutable epochDuration;
     /// @notice Usage accounting contract whose active `sellerPools()` maps sellers to agent ids.
-    IAntseedSellerPoolsSource public immutable usageAccounting;
+    IAntseedUsageAccounting public immutable usageAccounting;
 
     // One storage slot: every setting the settlement path reads.
     bool public override policyActive;
@@ -104,7 +100,7 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
 
     constructor(address emissionsGate_, address usageAccounting_, address initialOwner) Ownable(initialOwner) {
         if (emissionsGate_.code.length == 0 || usageAccounting_.code.length == 0) revert InvalidAddress();
-        if (address(IAntseedSellerPoolsSource(usageAccounting_).sellerPools()).code.length == 0) {
+        if (address(IAntseedUsageAccounting(usageAccounting_).sellerPools()).code.length == 0) {
             revert InvalidAddress();
         }
         uint256 duration = IAntseedEpochSchedule(emissionsGate_).epochDuration();
@@ -112,7 +108,7 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
         _gate = IAntseedEpochSchedule(emissionsGate_);
         genesis = IAntseedEpochSchedule(emissionsGate_).genesis();
         epochDuration = duration;
-        usageAccounting = IAntseedSellerPoolsSource(usageAccounting_);
+        usageAccounting = IAntseedUsageAccounting(usageAccounting_);
     }
 
     /// @notice The active seller-pools contract from usage accounting.

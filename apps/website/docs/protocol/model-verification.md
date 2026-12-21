@@ -224,7 +224,7 @@ credits.
 - Budget of an epoch in which nobody earned credits simply stays unminted.
 - Rewards stay off until the owner sets a first epoch for them, which can't be in the past.
 
-Auditors claim with `antseed verifier rewards --claim`.
+Auditors claim with `antseed verifier rewards --epochs <list> --claim` (see the [audits guide](/docs/verify/audits) for examples).
 
 ## How buyers use results
 

@@ -1,7 +1,7 @@
 import type { Command } from 'commander'
 import { resolveChainConfig } from '@antseed/node'
 import {
-  AUDITOR_ROLE, PointsPolicyRegistryClient, VERIFICATION_REWARDS_OFF, VERIFIER_VERDICT,
+  AUDITOR_ROLE, VERIFICATION_REWARDS_OFF, VERIFIER_VERDICT, multicallRead, readLiveVerificationPolicyState,
   type VerificationV2Suite,
 } from '@antseed/node/payments'
 import { loadConfig } from '../../../config/loader.js'
@@ -18,28 +18,33 @@ const percent = (bps: number): string => `${bps / 100}%`
 export async function verificationStatus(
   suite: VerificationV2Suite,
   auditor: string,
-  options?: { pointsPolicyRegistry?: string },
+  options?: { pointsPolicyRegistry?: string; usageAccounting?: string },
 ): Promise<string[]> {
   const audit = suite.addresses.kbfAuditsV2
   const epoch = await suite.registry.currentEpoch()
-  const checkRegistered = async (): Promise<boolean | null> => {
-    if (!options?.pointsPolicyRegistry) return null
+  const readLivePolicy = async () => {
     try {
-      const registry = new PointsPolicyRegistryClient({ rpcUrl: 'http://127.0.0.1:1', contractAddress: options.pointsPolicyRegistry }).withProvider(suite.provider)
-      return await registry.isPolicyRegistered(suite.addresses.verificationRegistry)
+      return await readLiveVerificationPolicyState(
+        {
+          verificationRegistry: suite.addresses.verificationRegistry,
+          ...(options?.usageAccounting ? { usageAccounting: options.usageAccounting } : {}),
+          ...(options?.pointsPolicyRegistry ? { pointsPolicyRegistry: options.pointsPolicyRegistry } : {}),
+        },
+        (requests) => multicallRead(suite.provider, requests),
+      )
     } catch {
       return null
     }
   }
   const [
     roles, payout, listed, kbfAuditors, nonce,
-    policyActive, policyRegistered, slotPlusOne,
+    policyActive, livePolicy, slotPlusOne,
     claimDelay, firstEpoch, rewardsStart, kbfIsAudit, shareCap, maxCredits,
     same, diff, undetermined, replacement, validity,
   ] = await Promise.all([
     suite.auditorRegistry.roles(auditor), suite.auditorRegistry.payoutOfAt(auditor, epoch), suite.auditorRegistry.auditorCount(),
     suite.auditorRegistry.auditorsAt(epoch, AUDITOR_ROLE.KBF), suite.auditorRegistry.revocationNonce(),
-    suite.registry.policyActive(), checkRegistered(), suite.registry.moduleSlotPlusOne(audit),
+    suite.registry.policyActive(), readLivePolicy(), suite.registry.moduleSlotPlusOne(audit),
     suite.rewards.claimDelayEpochs(), suite.rewards.firstEpoch(), suite.rewards.rewardsStartEpoch(), suite.rewards.isAudit(audit),
     suite.rewards.maxAuditorShareBpsAt(epoch), suite.rewards.maxCreditsPerAuditorPerEpoch(),
     suite.kbf.requiredReports(VERIFIER_VERDICT.SAME), suite.kbf.requiredReports(VERIFIER_VERDICT.DIFF),
@@ -48,9 +53,11 @@ export async function verificationStatus(
   const slot = slotPlusOne === 0 ? null : await suite.registry.moduleSlot(slotPlusOne - 1)
   const multiplierState = !policyActive
     ? 'not applied (policy inactive)'
-    : policyRegistered === false
-      ? 'not applied (detached from points policy registry)'
-      : 'active'
+    : livePolicy?.policyRegistered === false
+      ? 'not applied (detached from settlement points policy)'
+      : livePolicy?.state === 'active'
+        ? 'active'
+        : 'registration unknown (policy active on registry, settlement registration could not be verified)'
   return [
     `Auditor: ${auditor} (${(roles & AUDITOR_ROLE.KBF) !== 0 ? 'holds' : 'does not hold'} the KBF role; payout ${payout})`,
     `Auditor registry ${suite.auditorRegistry.contractAddress}: ${listed} auditor(s), ${kbfAuditors.length} with the KBF role; revocation nonce ${nonce}`,
@@ -81,6 +88,7 @@ export function registerVerifierV2Commands(verifier: Command): void {
       const { address } = await resolveAuditorAddress({ config: config.verifier, dataDir: globals.dataDir, ...(options.auditor ? { flag: options.auditor } : {}) })
       const chain = config.payments?.crypto ? resolveChainConfig(config.payments.crypto) : null
       for (const line of await verificationStatus(suite, address, {
+        ...(chain?.usageAccountingAddress ? { usageAccounting: chain.usageAccountingAddress } : {}),
         ...(chain?.pointsPolicyRegistryAddress ? { pointsPolicyRegistry: chain.pointsPolicyRegistryAddress } : {}),
       })) console.log(line)
     })

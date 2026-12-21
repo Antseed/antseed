@@ -529,7 +529,7 @@
         {
           "name": "",
           "type": "address",
-          "internalType": "contract IAntseedSellerPoolsSource"
+          "internalType": "contract IAntseedUsageAccounting"
         }
       ],
       "stateMutability": "view"

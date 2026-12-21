@@ -9,13 +9,11 @@ import { loadConfig } from '../../../config/loader.js'
 import { testPublicationFor } from '../../../verifier/test-publication.js'
 import { verifierTestTiming } from './run.js'
 import { requireCryptoConfig, requireVerificationSuite } from '../../payment-utils.js'
-import { submitV2, v2SubmissionSource } from './submit-v2.js'
+import { prepareV2Submission, submitV2 } from './submit-v2.js'
 import { resolveAuditorSigner } from './auditor-identity.js'
 import { getGlobalOptions } from '../types.js'
 import {
   acquireSubmitLock,
-  warnUnsentPreviousEpoch,
-  type EpochWindow,
   type PublicationTarget,
 } from './submit-workflow.js'
 
@@ -94,16 +92,9 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       const overrides = rpcOverride ? { rpcUrl: rpcOverride } : {}
       const suite = requireVerificationSuite(config, overrides)
       await suite.assertWiring()
-      const epoch = await suite.registry.currentEpoch()
-      if (!options.runId) await warnUnsentPreviousEpoch(evidenceDir, epoch)
-      const [epochStartedAt, epochEndsAt] = (await Promise.all([
-        suite.registry.epochStartTime(epoch),
-        suite.registry.epochStartTime(epoch + 1n),
-      ])).map(Number) as [number, number]
-      const window: EpochWindow = { epoch, startedAt: epochStartedAt, endsAt: epochEndsAt }
       // Check for completed runs before unlocking a keystore or requiring PINATA_JWT so an idle submit returns cleanly.
-      const submission = await v2SubmissionSource({
-        evidenceDir, window, testTiming, ...(options.runId ? { runId: options.runId } : {}),
+      const { window, submission } = await prepareV2Submission({
+        suite, evidenceDir, testTiming, ...(options.runId ? { runId: options.runId } : {}),
       })
       if (!submission) {
         console.log(chalk.dim('Nothing to submit: no verifier run completed this epoch yet.'))

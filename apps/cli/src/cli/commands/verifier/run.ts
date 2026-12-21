@@ -871,12 +871,28 @@ export async function runVerifierRound(
       // Whether the owner has removed this auditor since the epoch started (auditor-approval.ts). Only
       // asked in assigned mode: `verifier run <model>` and `--all` are how an unapproved auditor tries an audit.
       let auditorRemoved: () => Promise<boolean> = async () => false
-      // Resolve and validate the live auditor registry on the shared V2 suite before any configured on-chain run
-      // reads roles, payouts, or confirmation targets. Manual runs that already fell back to UTC-day during an RPC
-      // outage skip the chain wiring check so offline trial runs still work.
+      // Resolve and validate the live auditor registry on the shared V2 suite before on-chain reads.
+      // Assigned runs always require live KBF wiring; manual runs (`<model>`, `--all`) that fell back to UTC-day
+      // skip chain checks, and when KBF is detached from the verification registry they keep the on-chain epoch
+      // clock while skipping KBF module reads.
       const configuredSuite = runV2Suite(config)
-      if (configuredSuite && epochWindow.source === 'onchain') await configuredSuite.assertWiring()
-      if (isAssignedMode(modelValue, options)) {
+      const assignedMode = isAssignedMode(modelValue, options)
+      let kbfModuleAttached = true
+      if (configuredSuite && epochWindow.source === 'onchain') {
+        if (assignedMode) {
+          await configuredSuite.assertWiring()
+        } else {
+          await configuredSuite.assertRewardsWiring()
+          const slotPlusOne = await configuredSuite.registry.moduleSlotPlusOne(configuredSuite.addresses.kbfAuditsV2)
+          if (slotPlusOne === 0) {
+            kbfModuleAttached = false
+            console.warn(chalk.yellow('KBF module is detached from the verification registry; running manual audit without on-chain KBF reads.'))
+          } else {
+            await configuredSuite.assertWiring()
+          }
+        }
+      }
+      if (assignedMode) {
         const suite = requiredV2Suite(config)
         await suite.assertWiring()
         const auditor = await resolveAuditorAddress({
@@ -924,7 +940,7 @@ export async function runVerifierRound(
       // Never a third opinion (third-opinion.ts): a seller another auditor has already judged this epoch
       // is not audited again, unless the planner makes it a confirmation. Read once per run.
       let othersOpinions: ReadonlyMap<string, ReadonlyMap<string, OtherOpinion>> = new Map()
-      if (epochWindow.source === 'onchain' && !requestedResumeManifest) {
+      if (epochWindow.source === 'onchain' && kbfModuleAttached && !requestedResumeManifest) {
         let client: V2ReportSource | null = null
         let me = ''
         try {
@@ -956,7 +972,7 @@ export async function runVerifierRound(
       // epochs is not audited, so nothing clears the DIFF before then. Read for the planned sellers only.
       const holdEpochs = config.verifier?.diffHoldEpochs ?? DIFF_HOLD_EPOCHS
       let holds: DiffHolds | null = null
-      if (epochWindow.source === 'onchain' && holdEpochs > 0) {
+      if (epochWindow.source === 'onchain' && kbfModuleAttached && holdEpochs > 0) {
         try {
           const holdClient = modelReportReader(config, epochWindow, globalOptions.dataDir)
           holds = diffHolds({
@@ -972,7 +988,7 @@ export async function runVerifierRound(
       const judgedByOthers = new Map<string, number>()
       // Verdicts other auditors reported this epoch that still need more auditors: their sellers
       // are audited here too, as the same model, on this auditor's own probes.
-      const confirmations = requestedResumeManifest || options.confirm === false
+      const confirmations = requestedResumeManifest || options.confirm === false || !kbfModuleAttached
         ? new Map<string, Map<string, ConfirmationTarget>>()
         : await loadRunConfirmations({
           config, dataDir: globalOptions.dataDir, auditorFlag: options.auditor, epochWindow, now: await clock(), testTiming,

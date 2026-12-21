@@ -6,7 +6,7 @@ emissions gate, the points policy registry, the M003 contracts, staking or the p
 | Nonce | Contract | Constructor |
 |---|---|---|
 | N | `AntseedAuditorRegistry` | `(emissionsGate, owner)` |
-| N+1 | `AntseedVerificationRegistry` | `(emissionsGate, sellerPools, owner)` |
+| N+1 | `AntseedVerificationRegistry` | `(emissionsGate, usageAccounting, owner)` |
 | N+2 | `AntseedVerificationRewards` | `(emissionsGate, V2_MINTER_ID, owner)` |
 | N+3 | `AntseedKbfAuditsV2` | `(auditorRegistry, rewards, sellerPools, identityRegistry, owner)` |
 
@@ -130,20 +130,27 @@ change no points. Do them in this order:
    `verificationRegistry.agentMultipliers(agentId)`. Removing V1 before V2 has replacement verdicts
    drops live V1 penalties and bonuses on new settlements until V2 audits land.
 4. **Points policy registry owner and verification owner (final cutover):** once V2 has replacement
-   verdicts for live services, switch the points policy over in one batch. Never leave the V1
+   verdicts for live services, switch the points policy over without a gap or overlap. Never leave the V1
    verification points policy and the V2 registry active together, or both adjust the same settlement:
 
-   ```solidity
-   pointsPolicyRegistry.removePolicy(verificationPointsPolicyV1);  // only if registered
-   pointsPolicyRegistry.registerPolicy(verificationRegistry);
-   verificationRegistry.setPolicyActive(true);                     // verification owner
-   ```
+   - **Distinct owners (recommended default):** keep `verificationRegistry` unregistered on
+     `pointsPolicyRegistry` during step 3. Once V2 coverage is verified:
+     1. The **verification owner** calls `verificationRegistry.setPolicyActive(true)`. Because
+        `verificationRegistry` is not yet registered, settlements still apply only V1 until step 2.
+     2. The **points policy registry owner** executes an atomic batch on `pointsPolicyRegistry`:
 
-   If you want to register `verificationRegistry` early while keeping `verificationPointsPolicyV1`
-   registered during the shadow period, leave `verificationRegistry.policyActive` set to `false` so
-   it passes points through unchanged while `agentMultipliers(agentId)` already shows what would apply,
-   then remove `verificationPointsPolicyV1` and call `setPolicyActive(true)` in the same batch once
-   V2 coverage is verified.
+        ```solidity
+        pointsPolicyRegistry.removePolicy(verificationPointsPolicyV1);  // only if registered
+        pointsPolicyRegistry.registerPolicy(verificationRegistry);
+        ```
+
+     If `verificationRegistry` was registered early in shadow mode (`policyActive == false`) and the
+     two contracts have distinct owners, first unregister `verificationRegistry` from
+     `pointsPolicyRegistry` before following steps 1 and 2 above so activating it never overlaps with V1.
+   - **Shared owner (or single multisig/timelock owning both contracts):** you may execute all three
+     calls in a single atomic batch (`removePolicy(v1)`, `registerPolicy(v2)`, `setPolicyActive(true)`),
+     or register `verificationRegistry` early in shadow mode and batch `removePolicy(v1)` +
+     `setPolicyActive(true)` together.
 
 On a local Anvil chain, `script/DeployLocalFull.s.sol`'s `wireVerificationV2()` does steps 2 and 3 from
 `EMISSIONS_GATE`, `POINTS_POLICY_REGISTRY`, `VERIFICATION_REGISTRY` and `VERIFICATION_REWARDS`, with `VERIFICATION_POINTS_POLICY`

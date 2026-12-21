@@ -7,7 +7,9 @@ import { AntseedNode } from '../src/node.js';
 import { VerificationV2SignalsClient } from '../src/payments/evm/verification-signals-client.js';
 import { MULTICALL3_ADDRESS, MULTICALL3_AGGREGATE3 } from '../src/payments/evm/multicall.js';
 import type { VerificationV2Addresses } from '../src/payments/chain-config.js';
-import { KBF_AUDITS_V2_ABI, VERIFICATION_REGISTRY_ABI, serviceHash } from '../src/payments/evm/verification/index.js';
+import {
+  KBF_AUDITS_V2_ABI, POINTS_POLICY_REGISTRY_ABI, USAGE_ACCOUNTING_ABI, VERIFICATION_REGISTRY_ABI, serviceHash,
+} from '../src/payments/index.js';
 import type { PeerInfo } from '../src/types/peer.js';
 
 const address = (byte: string) => '0x' + byte.repeat(20);
@@ -18,16 +20,27 @@ const ADDRESSES: VerificationV2Addresses = {
   kbfAuditsV2: address('a4'),
 };
 const POINTS_POLICY_REGISTRY = address('a5');
+const REPLACEMENT_POLICY_REGISTRY = address('a6');
+const STANDALONE_POLICY = address('a7');
+const USAGE_ACCOUNTING = address('a8');
 const IFACES: Record<string, Interface> = {
   [ADDRESSES.verificationRegistry]: new Interface(VERIFICATION_REGISTRY_ABI),
   [ADDRESSES.kbfAuditsV2]: new Interface(KBF_AUDITS_V2_ABI),
-  [POINTS_POLICY_REGISTRY]: new Interface(['function isPolicyRegistered(address policy) external view returns (bool)']),
+  [USAGE_ACCOUNTING]: new Interface(USAGE_ACCOUNTING_ABI),
+  [POINTS_POLICY_REGISTRY]: new Interface(POINTS_POLICY_REGISTRY_ABI),
+  [REPLACEMENT_POLICY_REGISTRY]: new Interface(POINTS_POLICY_REGISTRY_ABI),
+  [STANDALONE_POLICY]: new Interface(POINTS_POLICY_REGISTRY_ABI),
 };
 const MULTICALL_IFACE = new Interface([MULTICALL3_AGGREGATE3]);
 
 interface Chain {
   policyActive: boolean;
-  policyRegistered: boolean;
+  /** `usageAccounting.pointsPolicy()` target address. Defaults to `POINTS_POLICY_REGISTRY`. */
+  livePolicy: string;
+  /** Registered policy addresses per points-policy registry target (`target.toLowerCase()`). */
+  registeredByRegistry: Record<string, Set<string>>;
+  /** Targets that do not implement `PointsPolicyRegistry` (revert `isPolicyRegistered` & `policyCount`). */
+  nonRegistryTargets: Set<string>;
   /** `agentId:serviceHash` to its live verdict. */
   model: Record<string, number>;
   modelStatus: Record<number, [number, number]>;
@@ -37,9 +50,23 @@ interface Chain {
 }
 
 function fakeProvider(overrides: Partial<Chain> = {}) {
-  const chain: Chain = { policyActive: true, policyRegistered: true, model: {}, modelStatus: {}, multipliers: {}, revert: new Set(), ...overrides };
+  const chain: Chain = {
+    policyActive: true,
+    livePolicy: POINTS_POLICY_REGISTRY,
+    registeredByRegistry: {
+      [POINTS_POLICY_REGISTRY.toLowerCase()]: new Set([ADDRESSES.verificationRegistry.toLowerCase()]),
+      [REPLACEMENT_POLICY_REGISTRY.toLowerCase()]: new Set(),
+    },
+    nonRegistryTargets: new Set([STANDALONE_POLICY.toLowerCase()]),
+    model: {},
+    modelStatus: {},
+    multipliers: {},
+    revert: new Set(),
+    ...overrides,
+  };
   const answer = (target: string, data: string): string => {
-    const iface = IFACES[target.toLowerCase()];
+    const targetKey = target.toLowerCase();
+    const iface = IFACES[targetKey];
     if (!iface) throw new Error(`unexpected target ${target}`);
     const { name, args, fragment } = iface.parseTransaction({ data })!;
     const agent = args.length > 0 && name !== 'isPolicyRegistered' ? Number(args[0]) : 0;
@@ -47,7 +74,17 @@ function fakeProvider(overrides: Partial<Chain> = {}) {
     const result = (() => {
       switch (name) {
         case 'policyActive': return [chain.policyActive];
-        case 'isPolicyRegistered': return [chain.policyRegistered];
+        case 'usageAccounting': return [USAGE_ACCOUNTING];
+        case 'pointsPolicy': return [chain.livePolicy];
+        case 'isPolicyRegistered': {
+          if (chain.nonRegistryTargets.has(targetKey)) throw new Error('not a registry');
+          const policyArg = String(args[0]).toLowerCase();
+          return [chain.registeredByRegistry[targetKey]?.has(policyArg) ?? false];
+        }
+        case 'policyCount': {
+          if (chain.nonRegistryTargets.has(targetKey)) throw new Error('not a registry');
+          return [BigInt(chain.registeredByRegistry[targetKey]?.size ?? 0)];
+        }
         case 'liveModelVerdict': return [chain.model[`${agent}:${String(args[1])}`] ?? 0];
         case 'modelStatus': return chain.modelStatus[agent] ?? [0, 0];
         case 'agentMultipliers': return chain.multipliers[agent] ?? [10_000, 10_000, false];
@@ -70,14 +107,16 @@ function fakeProvider(overrides: Partial<Chain> = {}) {
   return { provider, call, chain };
 }
 
+const LIVE_OPTS = { usageAccounting: USAGE_ACCOUNTING, pointsPolicyRegistry: POINTS_POLICY_REGISTRY };
+
 describe('VerificationV2SignalsClient', () => {
-  it('reads verdicts, counts and registry multipliers in one round trip', async () => {
+  it('reads verdicts, counts, live settlement policy, and registry multipliers in one round trip', async () => {
     const { provider, call } = fakeProvider({
       model: { [`7:${serviceHash('model-a')}`]: 2, [`7:${serviceHash('model-b')}`]: 1, [`7:${serviceHash('model-c')}`]: 3 },
       modelStatus: { 7: [1, 1] },
       multipliers: { 7: [9_600, 9_500, true] },
     });
-    const result = await new VerificationV2SignalsClient(provider, ADDRESSES).readServiceVerdicts([
+    const result = await new VerificationV2SignalsClient(provider, ADDRESSES, LIVE_OPTS).readServiceVerdicts([
       { agentId: 7, services: ['Model-A', 'model-b '] },
       { agentId: 7, services: ['model-a', 'model-c', 'model-d'] },
       { agentId: 0, services: ['model-a'] },
@@ -92,7 +131,7 @@ describe('VerificationV2SignalsClient', () => {
 
   it('reads nothing without a valid agent', async () => {
     const { provider, call } = fakeProvider();
-    expect((await new VerificationV2SignalsClient(provider, ADDRESSES).readServiceVerdicts([{ agentId: -1, services: ['m'] }])).size).toBe(0);
+    expect((await new VerificationV2SignalsClient(provider, ADDRESSES, LIVE_OPTS).readServiceVerdicts([{ agentId: -1, services: ['m'] }])).size).toBe(0);
     expect(call).not.toHaveBeenCalled();
   });
 
@@ -103,7 +142,7 @@ describe('VerificationV2SignalsClient', () => {
       modelStatus: { 7: [0, 1] },
       multipliers: { 7: [9_600, 9_600, true] },
     });
-    const client = new VerificationV2SignalsClient(provider, ADDRESSES);
+    const client = new VerificationV2SignalsClient(provider, ADDRESSES, LIVE_OPTS);
     const read = async () => (await client.readServiceVerdicts([{ agentId: 7, services: ['m'] }])).get(7)!;
     const inactive = await read();
     expect(inactive.diff).toEqual(['m']);
@@ -112,46 +151,71 @@ describe('VerificationV2SignalsClient', () => {
     expect((await read()).agent?.policyActive).toBe(true);
   });
 
-  it('marks policyActive false when the registry is detached from pointsPolicyRegistry', async () => {
+  it('marks policyActive false when detached or when usageAccounting moves to a replacement policy without V2', async () => {
     const { provider, chain } = fakeProvider({
       policyActive: true,
-      policyRegistered: false,
       model: { [`7:${serviceHash('m')}`]: 2 },
       modelStatus: { 7: [0, 1] },
       multipliers: { 7: [9_600, 9_600, true] },
     });
-    const client = new VerificationV2SignalsClient(provider, ADDRESSES, { pointsPolicyRegistry: POINTS_POLICY_REGISTRY });
+    const client = new VerificationV2SignalsClient(provider, ADDRESSES, LIVE_OPTS);
+    // Detached from the configured pointsPolicyRegistry.
+    chain.registeredByRegistry[POINTS_POLICY_REGISTRY.toLowerCase()]!.clear();
     const detached = (await client.readServiceVerdicts([{ agentId: 7, services: ['m'] }])).get(7)!;
     expect(detached.diff).toEqual(['m']);
     expect(detached.agent?.policyActive).toBe(false);
-    chain.policyRegistered = true;
-    const registered = (await client.readServiceVerdicts([{ agentId: 7, services: ['m'] }])).get(7)!;
-    expect(registered.agent?.policyActive).toBe(true);
+    expect(detached.policyInactive).toBe(true);
+
+    // Re-registered on the old registry, but usageAccounting moved to a replacement registry that does not list V2.
+    chain.registeredByRegistry[POINTS_POLICY_REGISTRY.toLowerCase()]!.add(ADDRESSES.verificationRegistry.toLowerCase());
+    chain.livePolicy = REPLACEMENT_POLICY_REGISTRY;
+    const replaced = (await client.readServiceVerdicts([{ agentId: 7, services: ['m'] }])).get(7)!;
+    expect(replaced.agent?.policyActive).toBe(false);
+    expect(replaced.policyInactive).toBe(true);
+
+    // Replacement standalone policy (not a PointsPolicyRegistry and not V2) also reports inactive.
+    chain.livePolicy = STANDALONE_POLICY;
+    const standalone = (await client.readServiceVerdicts([{ agentId: 7, services: ['m'] }])).get(7)!;
+    expect(standalone.agent?.policyActive).toBe(false);
+    expect(standalone.policyInactive).toBe(true);
+
+    // Direct V2 policy (usageAccounting.pointsPolicy() === verificationRegistry) is active.
+    chain.livePolicy = ADDRESSES.verificationRegistry;
+    const direct = (await client.readServiceVerdicts([{ agentId: 7, services: ['m'] }])).get(7)!;
+    expect(direct.agent?.policyActive).toBe(true);
   });
 
   it('leaves out an agent when liveModelVerdict fails, but keeps KBF verdicts when points reads fail', async () => {
     const { provider: revertVerdict } = fakeProvider({ revert: new Set(['liveModelVerdict:9']) });
-    const verdictResult = await new VerificationV2SignalsClient(revertVerdict, ADDRESSES).readServiceVerdicts([
+    const verdictResult = await new VerificationV2SignalsClient(revertVerdict, ADDRESSES, LIVE_OPTS).readServiceVerdicts([
       { agentId: 9, services: ['m'] },
       { agentId: 10, services: ['m'] },
     ]);
     expect([...verdictResult.keys()]).toEqual([10]);
 
-    for (const method of ['modelStatus:9', 'agentMultipliers:9', 'policyActive']) {
+    for (const method of ['modelStatus:9', 'agentMultipliers:9', 'policyActive', 'pointsPolicy']) {
       const { provider } = fakeProvider({
         model: { [`9:${serviceHash('m')}`]: 2 },
         modelStatus: { 9: [0, 1] },
         multipliers: { 9: [9_600, 9_600, true] },
         revert: new Set([method]),
       });
-      const result = await new VerificationV2SignalsClient(provider, ADDRESSES).readServiceVerdicts([{ agentId: 9, services: ['m'] }]);
+      const result = await new VerificationV2SignalsClient(provider, ADDRESSES, LIVE_OPTS).readServiceVerdicts([{ agentId: 9, services: ['m'] }]);
       expect(result.get(9)).toEqual({ diff: ['m'], same: [] });
     }
   });
 });
 
 describe('AntseedNode verification signals', () => {
-  async function withNode(verification: { verificationV2?: VerificationV2Addresses }, run: (node: any) => Promise<void>): Promise<void> {
+  async function withNode(
+    verification: {
+      verificationV2?: VerificationV2Addresses;
+      usageAccountingAddress?: string;
+      pointsPolicyRegistryAddress?: string;
+      readProvider?: AbstractProvider;
+    },
+    run: (node: any) => Promise<void>,
+  ): Promise<void> {
     const dir = await mkdtemp(join(tmpdir(), 'antseed-v2-signals-'));
     const node = new AntseedNode({
       role: 'buyer',
@@ -172,21 +236,26 @@ describe('AntseedNode verification signals', () => {
     await withNode({}, async (node) => { expect(node._verificationSignalsClient).toBeNull(); });
   });
 
-  it('marks a peer from a V2 read and expires stale agent multipliers independently of service verdict refreshes', async () => {
-    await withNode({ verificationV2: ADDRESSES }, async (node) => {
+  it('marks a peer from a V2 read, invalidates detached/replaced/warm caches, and expires stale multipliers independently', async () => {
+    const { provider, chain } = fakeProvider({
+      model: { [`7:${serviceHash('model-a')}`]: 2, [`8:${serviceHash('model-a')}`]: 1 },
+      modelStatus: { 7: [0, 1], 8: [1, 0] },
+      multipliers: { 7: [9_600, 9_600, true], 8: [10_200, 10_200, false] },
+    });
+    await withNode({
+      verificationV2: ADDRESSES,
+      usageAccountingAddress: USAGE_ACCOUNTING,
+      pointsPolicyRegistryAddress: POINTS_POLICY_REGISTRY,
+      readProvider: provider,
+    }, async (node) => {
       expect(node._verificationSignalsClient).toBeInstanceOf(VerificationV2SignalsClient);
-      const { provider, chain } = fakeProvider({
-        model: { [`7:${serviceHash('model-a')}`]: 2 },
-        modelStatus: { 7: [0, 1] },
-        multipliers: { 7: [9_600, 9_600, true] },
-      });
-      node._verificationSignalsClient = new VerificationV2SignalsClient(provider, ADDRESSES);
       const t0 = 1_700_000_000_000;
       let now = t0;
       const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
       try {
-        const peer = () => ({
-          peerId: 'p', lastSeen: now, providers: ['x'], onChainAgentId: 7,
+        const peer = (agentId = 7, peerId = `p-${agentId}`) => ({
+          peerId, lastSeen: now, providers: ['x'], onChainAgentId: agentId,
+          onChainUsageEpoch: 22, onChainUsageShareBps: 500, onChainPoolPowerShareBps: 500, onChainWashFlagged: false,
           providerPricing: { x: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'Model-A': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } } },
         }) as unknown as PeerInfo;
         const status = { sameCount: 0, diffCount: 1, sellerMultiplierBps: 9_600, buyerMultiplierBps: 9_600, anyFault: true, policyActive: true };
@@ -236,8 +305,8 @@ describe('AntseedNode verification signals', () => {
         expect(fifth.onChainVerificationStatus).toBeUndefined();
         expect(fifth.onChainVerificationAgentFetchedAt).toBeUndefined();
 
-        // Even if a service verdict read fails in the same batch as policy deactivation, clear the cached multiplier
-        // immediately while keeping the prior service verdict timestamp intact.
+        // Detaching V2 from pointsPolicyRegistry (while policyActive stays true) clears a cached multiplier immediately
+        // even if liveModelVerdict fails in the same batch, while keeping cached service verdicts and timestamp intact.
         now = t0 + 26 * 60_000;
         chain.policyActive = true;
         chain.revert.delete('agentMultipliers:7');
@@ -247,7 +316,7 @@ describe('AntseedNode verification signals', () => {
         const sixthAt = sixth.onChainVerificationFetchedAt;
 
         now = t0 + 29 * 60_000;
-        chain.policyActive = false;
+        chain.registeredByRegistry[POINTS_POLICY_REGISTRY.toLowerCase()]!.clear();
         chain.revert.add('liveModelVerdict:7');
         const seventh = peer();
         await node._enrichPeersWithVerificationStatus([seventh]);
@@ -255,6 +324,41 @@ describe('AntseedNode verification signals', () => {
         expect(seventh.onChainVerificationFetchedAt).toBe(sixthAt);
         expect(seventh.onChainVerificationStatus).toBeUndefined();
         expect(seventh.onChainVerificationAgentFetchedAt).toBeUndefined();
+        expect(seventh.onChainVerificationPolicyInactive).toBe(true);
+
+        // Moving usageAccounting.pointsPolicy() to a replacement registry without V2 (while the old registry still
+        // lists V2) invalidates warm agents in the same batch without wiping their cached service verdicts.
+        now = t0 + 32 * 60_000;
+        chain.registeredByRegistry[POINTS_POLICY_REGISTRY.toLowerCase()]!.add(ADDRESSES.verificationRegistry.toLowerCase());
+        chain.revert.delete('liveModelVerdict:7');
+        const warmSeed = peer(7);
+        await node._enrichPeersWithVerificationStatus([warmSeed]);
+        expect(warmSeed.onChainVerificationStatus).toEqual(status);
+        const warmAt = warmSeed.onChainVerificationFetchedAt;
+        const warmScoreWithPenalty = warmSeed.onChainReputationScore!;
+
+        // 30s later: agent 7 is still warm (< TTL), agent 8 is stale -> agent 8's RPC discovers policy replacement.
+        now = t0 + 32 * 60_000 + 30_000;
+        chain.livePolicy = REPLACEMENT_POLICY_REGISTRY;
+        const warmPeer = peer(7);
+        const stalePeer = peer(8);
+        await node._enrichPeersWithVerificationStatus([warmPeer, stalePeer]);
+        expect(warmPeer.onChainDiffServices).toEqual(['model-a']);
+        expect(warmPeer.onChainVerificationFetchedAt).toBe(warmAt);
+        expect(warmPeer.onChainVerificationStatus).toBeUndefined();
+        expect(warmPeer.onChainVerificationAgentFetchedAt).toBeUndefined();
+        expect(warmPeer.onChainVerificationPolicyInactive).toBe(true);
+        expect(warmPeer.onChainReputationScore!).toBeGreaterThan(warmScoreWithPenalty);
+        expect(stalePeer.onChainVerificationStatus?.policyActive).toBe(false);
+
+        // Cold restart: no in-memory cache for agent 9, partial read fails liveModelVerdict while policy is inactive ->
+        // peer carries onChainVerificationPolicyInactive=true without faking a service-verdict timestamp.
+        chain.revert.add('liveModelVerdict:9');
+        const coldPeer = peer(9);
+        await node._enrichPeersWithVerificationStatus([coldPeer]);
+        expect(coldPeer.onChainVerificationFetchedAt).toBeUndefined();
+        expect(coldPeer.onChainVerificationStatus).toBeUndefined();
+        expect(coldPeer.onChainVerificationPolicyInactive).toBe(true);
       } finally {
         nowSpy.mockRestore();
       }

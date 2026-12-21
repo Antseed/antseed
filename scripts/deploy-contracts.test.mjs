@@ -3147,6 +3147,19 @@ test('M005 stays active once recorded, whatever its owner hands over or swaps, a
   rerun.canonical = JSON.parse(await readFile(path.join(directory, 'base-mainnet', 'current.json'), 'utf8'));
   assert.equal((await executePhases(m005, { mode: 'broadcast', signers: {} }, {}, rerun)).state, 'active');
 
+  // Recorded reruns also stay active after usageAccounting moves to a replacement sellerPools (whether or not
+  // canonical current.json has already been updated to the replacement pool).
+  const replacementPools = ADDRESS.ants;
+  state.replies = {
+    [`${ADDRESS.usageAccounting} sellerPools()(address)`]: replacementPools,
+    [`${kbf} sellerPools()(address)`]: replacementPools,
+  };
+  assert.equal((await m005.observe(context)).state, 'active', 'live sellerPools replaced while canonical still lists historical pool');
+  const poolRerun = makeContext(8453, 'pool-replaced-rerun');
+  poolRerun.canonical = JSON.parse(await readFile(path.join(directory, 'base-mainnet', 'current.json'), 'utf8'));
+  poolRerun.canonical.contracts.sellerPools.address = replacementPools;
+  assert.equal((await executePhases(m005, { mode: 'broadcast', signers: {} }, {}, poolRerun)).state, 'active', 'canonical updated to replacement sellerPools');
+
   const { auditorRegistryAddress: auditorRegistry, verificationRegistryAddress: registry, verificationRewardsAddress: rewards } = M005_ADDRESSES;
   for (const read of [
     `${auditorRegistry} emissionsGate()(address)`, `${registry} emissionsGate()(address)`, `${registry} usageAccounting()(address)`,

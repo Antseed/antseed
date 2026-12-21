@@ -415,6 +415,10 @@ export function firstFlagReader(reader: PublishedFlagReader): (report: ReportEve
         const { checks: flagged, peerId } = await published.checksOf(agentId, serviceHash)
         const checks = named === 0 ? flagged : flagged.filter((check) => (modelCheckFlag(check) & named) !== 0)
         if (checks.length === 0) throw new Error(`its evidence for agent ${agentId} shows no flag of a check its report names`)
+        const supportedMask = checks.reduce((mask, check) => mask | modelCheckFlag(check), 0)
+        if (named !== 0 && (supportedMask & named) !== named) {
+          throw new Error(`its evidence for agent ${agentId} does not support every check its report names`)
+        }
         return {
           auditor: getAddress(report.auditor),
           peerId,

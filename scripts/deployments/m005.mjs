@@ -36,17 +36,71 @@ const MAX_UINT32 = 0xffff_ffff;
 const MIN_CLAIM_DELAY_EPOCHS = 0;
 const MAX_CLAIM_DELAY_EPOCHS = 8;
 const MAX_BPS = 10_000;
-const OPTIONAL_WIRING_ENV = [
-  ['KBF_SLOT_ENABLED', 'kbfSlotEnabled'],
-  ['KBF_SLOT_MIN_SELLER_CAP_BPS', 'kbfSlotMinSellerCapBps'],
-  ['KBF_SLOT_MIN_BUYER_CAP_BPS', 'kbfSlotMinBuyerCapBps'],
-  ['KBF_SLOT_MAX_SELLER_BONUS_BPS', 'kbfSlotMaxSellerBonusBps'],
-  ['KBF_SLOT_MAX_BUYER_BONUS_BPS', 'kbfSlotMaxBuyerBonusBps'],
-  ['KBF_SLOT_CAN_REVOKE_BONUSES', 'kbfSlotCanRevokeBonuses'],
-  ['V2_REWARDS_START_EPOCH', 'rewardsStartEpoch'],
-  ['VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS', 'rewardsClaimDelayEpochs'],
-  ['V2_AUDITORS', 'auditors'],
-  ['V2_AUDITOR_ROLE_MASK', 'auditorRoleMask'],
+const parseUintEnv = (name, max) => (env) => {
+  const value = env[name]?.trim();
+  if (value === undefined || value === '') return undefined;
+  if (!/^\d+$/.test(value)) throw new Error(`${name} must be a non-negative integer`);
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed > max) {
+    throw new Error(`${name} must be an integer from 0 to ${max}`);
+  }
+  return parsed;
+};
+const parseBoolEnv = (name) => (env) => {
+  const value = env[name]?.trim();
+  if (value === undefined || value === '') return undefined;
+  if (value !== 'true' && value !== 'false') throw new Error(`${name} must be true or false`);
+  return value === 'true';
+};
+const parseStartEpochEnv = (env) => {
+  const raw = env.V2_REWARDS_START_EPOCH?.trim();
+  if (raw === undefined || raw === '') return undefined;
+  if (!/^\d+$/.test(raw) || BigInt(raw) >= REWARDS_OFF || !Number.isSafeInteger(Number(raw))) {
+    throw new Error('V2_REWARDS_START_EPOCH must be a non-negative integer below 2^64 - 1');
+  }
+  return Number(raw);
+};
+const parseClaimDelayEnv = (env) => {
+  const raw = env.VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS?.trim();
+  if (raw === undefined || raw === '') return undefined;
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS must be an integer from ${MIN_CLAIM_DELAY_EPOCHS} to ${MAX_CLAIM_DELAY_EPOCHS}`);
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < MIN_CLAIM_DELAY_EPOCHS || parsed > MAX_CLAIM_DELAY_EPOCHS) {
+    throw new Error(`VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS must be an integer from ${MIN_CLAIM_DELAY_EPOCHS} to ${MAX_CLAIM_DELAY_EPOCHS}`);
+  }
+  return parsed;
+};
+const parseAuditorsEnv = (env) => {
+  const raw = env.V2_AUDITORS?.trim();
+  if (raw === undefined || raw === '') return undefined;
+  const auditors = raw.split(',').map((entry) => entry.trim());
+  if (auditors.some((entry) => !ADDRESS.test(entry) || sameAddress(entry, ZERO))) {
+    throw new Error('V2_AUDITORS must be a comma-separated list of nonzero addresses');
+  }
+  return auditors;
+};
+
+function sameAddressList(left, right) {
+  return left.length === right.length && left.every((address, index) => sameAddress(address, right[index]));
+}
+
+/** Single descriptor table for optional M005 owner wiring: parsing, defaults, resume checks, and env binding. */
+const OPTIONAL_WIRING = [
+  { env: 'KBF_SLOT_ENABLED', field: 'kbfSlotEnabled', parse: parseBoolEnv('KBF_SLOT_ENABLED') },
+  { env: 'KBF_SLOT_MIN_SELLER_CAP_BPS', field: 'kbfSlotMinSellerCapBps', parse: parseUintEnv('KBF_SLOT_MIN_SELLER_CAP_BPS', MAX_BPS) },
+  { env: 'KBF_SLOT_MIN_BUYER_CAP_BPS', field: 'kbfSlotMinBuyerCapBps', parse: parseUintEnv('KBF_SLOT_MIN_BUYER_CAP_BPS', MAX_BPS) },
+  { env: 'KBF_SLOT_MAX_SELLER_BONUS_BPS', field: 'kbfSlotMaxSellerBonusBps', parse: parseUintEnv('KBF_SLOT_MAX_SELLER_BONUS_BPS', MAX_BPS) },
+  { env: 'KBF_SLOT_MAX_BUYER_BONUS_BPS', field: 'kbfSlotMaxBuyerBonusBps', parse: parseUintEnv('KBF_SLOT_MAX_BUYER_BONUS_BPS', MAX_BPS) },
+  { env: 'KBF_SLOT_CAN_REVOKE_BONUSES', field: 'kbfSlotCanRevokeBonuses', parse: parseBoolEnv('KBF_SLOT_CAN_REVOKE_BONUSES') },
+  { env: 'V2_REWARDS_START_EPOCH', field: 'rewardsStartEpoch', parse: parseStartEpochEnv },
+  { env: 'VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS', field: 'rewardsClaimDelayEpochs', parse: parseClaimDelayEnv },
+  {
+    env: 'V2_AUDITORS', field: 'auditors', parse: parseAuditorsEnv, fallback: () => [],
+    format: (auditors) => (auditors.length ? auditors.join(',') : null), equal: sameAddressList,
+  },
+  { env: 'V2_AUDITOR_ROLE_MASK', field: 'auditorRoleMask', parse: parseUintEnv('V2_AUDITOR_ROLE_MASK', MAX_UINT32) },
 ];
 
 /** Solidity contract name → ledger key, in deployment (nonce) order. */
@@ -60,7 +114,9 @@ const CONTRACT_NAMES = {
 export const DEPLOYMENTS = Object.values(CONTRACT_NAMES).map((key) => [key, `${key}Address`]);
 /** KBF's module slot in the verification registry. */
 const KBF_SLOT = 0;
-const BASELINE = ['registry', 'identityRegistry', 'sellerPools', 'usageAccounting', 'pointsPolicyRegistry', 'emissionsGate'];
+const IMMUTABLE_BASELINE = ['registry', 'identityRegistry', 'usageAccounting', 'emissionsGate'];
+const MUTABLE_BASELINE = ['sellerPools', 'pointsPolicyRegistry'];
+const BASELINE = [...IMMUTABLE_BASELINE, ...MUTABLE_BASELINE];
 
 function receiptFile(context, simulated = false) {
   const file = (simulated ? simulationPath : broadcastPath)('Deploy.s.sol', context.canonical.chainId);
@@ -72,76 +128,19 @@ function receiptFile(context, simulated = false) {
  * are included in the returned object so checkpoints without optional wiring stay compact.
  */
 export function parseOptionalWiring(env = process.env) {
-  const uint = (name, max) => {
-    const value = env[name]?.trim();
-    if (value === undefined || value === '') return undefined;
-    if (!/^\d+$/.test(value)) throw new Error(`${name} must be a non-negative integer`);
-    const parsed = Number(value);
-    if (!Number.isSafeInteger(parsed) || parsed > max) {
-      throw new Error(`${name} must be an integer from 0 to ${max}`);
-    }
-    return parsed;
-  };
-  const bool = (name) => {
-    const value = env[name]?.trim();
-    if (value === undefined || value === '') return undefined;
-    if (value !== 'true' && value !== 'false') throw new Error(`${name} must be true or false`);
-    return value === 'true';
-  };
   const result = {};
-  for (const [name, field] of OPTIONAL_WIRING_ENV) {
-    if (!name.startsWith('KBF_SLOT_')) continue;
-    const value = name.endsWith('_BPS') ? uint(name, MAX_BPS) : bool(name);
-    if (value !== undefined) result[field] = value;
+  for (const descriptor of OPTIONAL_WIRING) {
+    const value = descriptor.parse(env);
+    if (value !== undefined) result[descriptor.field] = value;
   }
-  const startRaw = env.V2_REWARDS_START_EPOCH?.trim();
-  if (startRaw !== undefined && startRaw !== '') {
-    if (!/^\d+$/.test(startRaw) || BigInt(startRaw) >= REWARDS_OFF || !Number.isSafeInteger(Number(startRaw))) {
-      throw new Error('V2_REWARDS_START_EPOCH must be a non-negative integer below 2^64 - 1');
-    }
-    result.rewardsStartEpoch = Number(startRaw);
-  }
-  const claimDelayRaw = env.VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS?.trim();
-  if (claimDelayRaw !== undefined && claimDelayRaw !== '') {
-    if (!/^\d+$/.test(claimDelayRaw)) {
-      throw new Error(`VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS must be an integer from ${MIN_CLAIM_DELAY_EPOCHS} to ${MAX_CLAIM_DELAY_EPOCHS}`);
-    }
-    const parsed = Number(claimDelayRaw);
-    if (!Number.isSafeInteger(parsed) || parsed < MIN_CLAIM_DELAY_EPOCHS || parsed > MAX_CLAIM_DELAY_EPOCHS) {
-      throw new Error(`VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS must be an integer from ${MIN_CLAIM_DELAY_EPOCHS} to ${MAX_CLAIM_DELAY_EPOCHS}`);
-    }
-    result.rewardsClaimDelayEpochs = parsed;
-  }
-  const auditorsRaw = env.V2_AUDITORS?.trim();
-  if (auditorsRaw !== undefined && auditorsRaw !== '') {
-    const auditors = auditorsRaw.split(',').map((entry) => entry.trim());
-    if (auditors.some((entry) => !ADDRESS.test(entry) || sameAddress(entry, ZERO))) {
-      throw new Error('V2_AUDITORS must be a comma-separated list of nonzero addresses');
-    }
-    result.auditors = auditors;
-  }
-  const roleMask = uint('V2_AUDITOR_ROLE_MASK', MAX_UINT32);
-  if (roleMask !== undefined) result.auditorRoleMask = roleMask;
   return result;
 }
 
 function optionalWiringOf(checkpoint) {
-  return {
-    kbfSlotEnabled: checkpoint.kbfSlotEnabled ?? null,
-    kbfSlotMinSellerCapBps: checkpoint.kbfSlotMinSellerCapBps ?? null,
-    kbfSlotMinBuyerCapBps: checkpoint.kbfSlotMinBuyerCapBps ?? null,
-    kbfSlotMaxSellerBonusBps: checkpoint.kbfSlotMaxSellerBonusBps ?? null,
-    kbfSlotMaxBuyerBonusBps: checkpoint.kbfSlotMaxBuyerBonusBps ?? null,
-    kbfSlotCanRevokeBonuses: checkpoint.kbfSlotCanRevokeBonuses ?? null,
-    rewardsStartEpoch: checkpoint.rewardsStartEpoch ?? null,
-    rewardsClaimDelayEpochs: checkpoint.rewardsClaimDelayEpochs ?? null,
-    auditors: checkpoint.auditors ?? [],
-    auditorRoleMask: checkpoint.auditorRoleMask ?? null,
-  };
-}
-
-function sameAddressList(left, right) {
-  return left.length === right.length && left.every((address, index) => sameAddress(address, right[index]));
+  return Object.fromEntries(OPTIONAL_WIRING.map((descriptor) => [
+    descriptor.field,
+    checkpoint[descriptor.field] ?? (descriptor.fallback ? descriptor.fallback() : null),
+  ]));
 }
 
 export function validateBaseline(canonical) {
@@ -294,14 +293,12 @@ async function recordedInHistory(context, checkpoint) {
 async function observe(context) {
   const { rpcUrl, expected, canonical } = context;
   if (chainId(rpcUrl) !== canonical.chainId) throw new Error('M005 wrong RPC chain');
-  if (!hasCode(rpcUrl, expected.registry) || !hasCode(rpcUrl, expected.identityRegistry) || !hasCode(rpcUrl, expected.sellerPools)
+  if (!hasCode(rpcUrl, expected.registry) || !hasCode(rpcUrl, expected.identityRegistry)
     || !sameAddress(call(rpcUrl, expected.registry, 'identityRegistry()(address)'), expected.identityRegistry)) {
     throw new Error('M005 registry or identity registry mismatch');
   }
-  if (!hasCode(rpcUrl, expected.usageAccounting) || !hasCode(rpcUrl, expected.pointsPolicyRegistry)
-    || !sameAddress(call(rpcUrl, expected.registry, 'emissions()(address)'), expected.usageAccounting)
-    || !sameAddress(call(rpcUrl, expected.usageAccounting, 'sellerPools()(address)'), expected.sellerPools)
-    || !sameAddress(call(rpcUrl, expected.usageAccounting, 'pointsPolicy()(address)'), expected.pointsPolicyRegistry)) {
+  if (!hasCode(rpcUrl, expected.usageAccounting)
+    || !sameAddress(call(rpcUrl, expected.registry, 'emissions()(address)'), expected.usageAccounting)) {
     throw new Error('M005 usage accounting or points policy registry mismatch');
   }
   if (!hasCode(rpcUrl, expected.emissionsGate)
@@ -314,6 +311,17 @@ async function observe(context) {
   }));
   if (checkpoint && DEPLOYMENTS.some(([, field]) => !checkpoint[field])) {
     throw new Error(`M005 checkpoint ${context.checkpointFile} is not a ${RELEASE} checkpoint; move it aside`);
+  }
+  // Once recorded, bootstrap is over: an audit stopped, rewards turned off, ownership handed over, a registry
+  // swapped, or usage accounting moved to a replacement sellerPools / pointsPolicy is the owner's choice, not a resume.
+  const recorded = checkpoint ? await recordedInHistory(context, checkpoint) : false;
+  if (!recorded) {
+    if (!hasCode(rpcUrl, expected.sellerPools)) throw new Error('M005 registry or identity registry mismatch');
+    if (!hasCode(rpcUrl, expected.pointsPolicyRegistry)
+      || !sameAddress(call(rpcUrl, expected.usageAccounting, 'sellerPools()(address)'), expected.sellerPools)
+      || !sameAddress(call(rpcUrl, expected.usageAccounting, 'pointsPolicy()(address)'), expected.pointsPolicyRegistry)) {
+      throw new Error('M005 usage accounting or points policy registry mismatch');
+    }
   }
   if (!checkpoint) {
     if (DEPLOYMENTS.some(([key]) => canonical.contracts[key])) throw new Error('M005 verification V2 exists without its history record');
@@ -333,15 +341,14 @@ async function observe(context) {
       sourceCommit: sourceCommit(), contracts: {}, transactions: [],
     };
   } else {
-    if (BASELINE.some((key) => !sameAddress(checkpoint[key], expected[key]))) throw new Error('M005 checkpoint baseline mismatch');
-    const providedOptional = OPTIONAL_WIRING_ENV.filter(([name]) => process.env[name]?.trim());
+    const checkedBaseline = recorded ? IMMUTABLE_BASELINE : BASELINE;
+    if (checkedBaseline.some((key) => !sameAddress(checkpoint[key], expected[key]))) throw new Error('M005 checkpoint baseline mismatch');
+    const providedOptional = OPTIONAL_WIRING.filter(({ env }) => process.env[env]?.trim());
     if (providedOptional.length) {
       const asked = optionalWiringOf(parseOptionalWiring());
-      const recorded = optionalWiringOf(checkpoint);
-      const differs = providedOptional.some(([, field]) => (
-        field === 'auditors'
-          ? !sameAddressList(asked.auditors, recorded.auditors)
-          : asked[field] !== recorded[field]
+      const recordedOptional = optionalWiringOf(checkpoint);
+      const differs = providedOptional.some(({ field, equal }) => (
+        equal ? !equal(asked[field], recordedOptional[field]) : asked[field] !== recordedOptional[field]
       ));
       if (differs) {
         throw new Error('M005 optional wiring differs from the original deployment; change it on the contracts instead');
@@ -349,9 +356,6 @@ async function observe(context) {
     }
     checkpoint = await collectReceipts(context, checkpoint);
   }
-  // Once recorded, bootstrap is over: an audit stopped, rewards turned off, ownership handed over or a registry
-  // swapped since is the owner's choice, not a resume.
-  const recorded = await recordedInHistory(context, checkpoint);
   if (!recorded && process.env.VERIFICATION_OWNER !== undefined && !sameAddress(verificationOwner(), checkpoint.owner)) {
     throw new Error('M005 VERIFICATION_OWNER differs from the original deployment');
   }
@@ -476,17 +480,11 @@ export const migration = {
       VERIFICATION_V2_DEPLOYMENT_NONCE: String(checkpoint.deploymentNonce),
       ...(context.forkTest ? { FOUNDRY_BROADCAST: path.join(context.receiptDirectory, 'broadcast') } : {}),
     };
-    const bindOptional = (name, value) => {
-      if (value === null || value === undefined) delete env[name];
-      else env[name] = String(value);
-    };
-    for (const [name, field] of OPTIONAL_WIRING_ENV) {
-      if (name.startsWith('KBF_SLOT_')) bindOptional(name, optional[field]);
+    for (const { env: envName, field, format } of OPTIONAL_WIRING) {
+      const formatted = format ? format(optional[field]) : optional[field];
+      if (formatted === null || formatted === undefined) delete env[envName];
+      else env[envName] = String(formatted);
     }
-    bindOptional('V2_REWARDS_START_EPOCH', optional.rewardsStartEpoch);
-    bindOptional('VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS', optional.rewardsClaimDelayEpochs);
-    bindOptional('V2_AUDITORS', optional.auditors.length ? optional.auditors.join(',') : null);
-    bindOptional('V2_AUDITOR_ROLE_MASK', optional.auditorRoleMask);
     return env;
   },
   verifyRoles(context, observation, environment) {

@@ -225,7 +225,12 @@ describe('pool verification', () => {
     const base = vi.mocked(multicallRead).getMockImplementation()!;
     vi.mocked(multicallRead).mockImplementation(async (provider, requests) => {
       const results = await base(provider, requests);
-      return requests.map((r, i) => r.method === 'policyActive' ? [active] : r.method === 'agentMultipliers' ? multipliers : results[i]!);
+      return requests.map((r, i) => (
+        r.method === 'policyActive' ? [active]
+          : r.method === 'pointsPolicy' ? [REGISTRY]
+            : r.method === 'agentMultipliers' ? multipliers
+              : results[i]!
+      ));
     });
     return setupResult;
   }
