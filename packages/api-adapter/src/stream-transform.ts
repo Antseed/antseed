@@ -46,6 +46,8 @@ export interface ServiceApiStreamTransformOptions {
   includeReasoning?: boolean;
   /** The client asked for JSON output (see `structuredOutput` on transformRequest). */
   structuredOutput?: boolean;
+  /** Whether the request allows tool calls (see `mayCallTools` on transformRequest). Defaults to `true` when omitted. */
+  mayCallTools?: boolean;
 }
 
 interface CanonicalStreamToolCall {
@@ -90,6 +92,7 @@ interface StreamTransformInternals {
   fallbackModel: string | null;
   includeReasoning: boolean;
   structuredOutput: boolean;
+  mayCallTools: boolean;
 }
 
 interface ProtocolStreamNormalizer {
@@ -138,6 +141,7 @@ export function createStreamingAdapter(
     fallbackModel: options.fallbackModel ?? null,
     includeReasoning: options.includeReasoning === true,
     structuredOutput: options.structuredOutput === true,
+    mayCallTools: options.mayCallTools !== false,
   };
   const normalizer = createNormalizer(internals);
   const renderer = createRenderer(internals);
@@ -195,9 +199,9 @@ export function createStreamingAdapter(
 function createChatStreamNormalizer(options: StreamTransformInternals): ProtocolStreamNormalizer {
   const emitted: CanonicalStreamEvent[] = [];
   let responseStarted = false;
-  // For a structured Responses client, hold Chat text and refusal deltas in wire order until we know
-  // the turn has no tool calls, so tool-turn commentary never reaches the client's JSON parser.
-  const holdToolText = options.structuredOutput && options.to === 'openai-responses';
+  // For a structured Responses client that allows tool calls, hold Chat text and refusal deltas in wire
+  // order until we know the turn has no tool calls, so tool-turn commentary never reaches its JSON parser.
+  const holdToolText = options.structuredOutput && options.to === 'openai-responses' && options.mayCallTools;
   let held: AnswerDelta[] | null = holdToolText ? [] : null;
   let hasHeldAnswer = false;
   let sawToolCall = false;
@@ -213,25 +217,23 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
     });
   };
 
+  const appendAnswer = (answer: AnswerDelta): void => {
+    emitStart(parser.getId(), parser.getModel());
+    if (held !== null) {
+      held.push(answer);
+      if (answer.delta.length > 0) hasHeldAnswer = true;
+    } else {
+      emitted.push(answer);
+    }
+  };
+
   const parser = createChatStreamParser({
     onText(delta) {
       if (holdToolText && sawToolCall) return;
-      emitStart(parser.getId(), parser.getModel());
-      if (held !== null) {
-        held.push({ type: 'text_delta', delta });
-        if (delta.length > 0) hasHeldAnswer = true;
-      } else {
-        emitted.push({ type: 'text_delta', delta });
-      }
+      appendAnswer({ type: 'text_delta', delta });
     },
     onRefusal(delta) {
-      emitStart(parser.getId(), parser.getModel());
-      if (held !== null) {
-        held.push({ type: 'refusal_delta', delta });
-        if (delta.length > 0) hasHeldAnswer = true;
-      } else {
-        emitted.push({ type: 'refusal_delta', delta });
-      }
+      appendAnswer({ type: 'refusal_delta', delta });
     },
     onReasoning(delta) {
       if (hasHeldAnswer) return;
@@ -737,7 +739,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           if (item.type === 'message') {
             emitStart(emitted);
             const outputIndex = typeof data.output_index === 'number' ? data.output_index : undefined;
-            const itemId = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined;
+            const itemId = readResponsesItemId(item.id);
             const phase = options.structuredOutput ? applyMessagePhase(outputIndex, itemId, item.phase, emitted) : undefined;
             if (phase === 'leaked') continue;
             if (phase) {
@@ -781,7 +783,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
             const outputIndex = typeof data.output_index === 'number' ? data.output_index : doneItems.size;
             doneItems.set(outputIndex, item);
             if (options.structuredOutput && item.type === 'message') {
-              const itemId = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined;
+              const itemId = readResponsesItemId(item.id);
               const phase = applyMessagePhase(outputIndex, itemId, item.phase, emitted);
               if (phase === 'leaked') continue;
               if (phase) flushPendingStructured(emitted, 'resolved');
@@ -811,7 +813,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
             for (const [outputIndex, rawItem] of terminalOutput) {
               const item = objectValue(rawItem);
               if (item.type !== 'message') continue;
-              const itemId = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined;
+              const itemId = readResponsesItemId(item.id);
               if (applyMessagePhase(outputIndex, itemId, item.phase, emitted) === 'leaked') {
                 leakedCommentary = true;
                 break;
@@ -1578,9 +1580,13 @@ type StreamedRun = PartPosition & { startOffset: number; itemIdConflict: boolean
 type StreamedAnswer = { sent: string; latestRun?: StreamedRun };
 type AnswerPart = PartPosition & { type: AnswerDelta['type']; value: string };
 
+function readResponsesItemId(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
 function partPosition(data: Record<string, unknown>): PartPosition {
   return {
-    itemId: typeof data.item_id === 'string' && data.item_id.length > 0 ? data.item_id : undefined,
+    itemId: readResponsesItemId(data.item_id),
     outputIndex: typeof data.output_index === 'number' ? data.output_index : undefined,
     contentIndex: typeof data.content_index === 'number' ? data.content_index : undefined,
   };
@@ -1598,7 +1604,7 @@ function completedAnswerParts(
   const parts = output.flatMap(([outputIndex, rawItem]): AnswerPart[] => {
     const item = objectValue(rawItem);
     if (item.type !== 'message') return [];
-    const itemId = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined;
+    const itemId = readResponsesItemId(item.id);
     const skipText = structuredOutput && isCommentary(outputIndex, itemId, item.phase);
     if (skipText) droppedCommentary = true;
     const content: unknown[] = typeof item.content === 'string' ? [{ text: item.content }] : Array.isArray(item.content) ? item.content : [];
@@ -1665,24 +1671,7 @@ function unstreamedAnswerParts(
       const before = ofType.slice(0, index).map(({ part }) => part.value).join('');
       if (visibleLength(sent.slice(0, run.startOffset)) < visibleLength(before)) missingPrefix = true;
     } else {
-      // JSON may stream with other leading whitespace than the finished answer holds.
-      let left = jsonText && sent.trimStart().length > 0
-        ? expected.slice(0, expected.length - expected.trimStart().length) + sent.trimStart()
-        : sent;
-      const agrees = (streamText: string, part: AnswerPart) => streamText.startsWith(part.value) || part.value.startsWith(streamText);
-      for (const { part, index: partIndex } of ofType) {
-        // Plain text may stream with other whitespace before a part than the finished answer holds.
-        const streamLeft = !agrees(left, part) && !structuredOutput && visibleLength(left) > 0 ? left.trimStart() : left;
-        const matches = agrees(streamLeft, part);
-        // Streamed text that differs from this part, in more than whitespace, may belong to a later part.
-        if (!matches && left.trim().length > 0) continue;
-        if (matches && streamLeft.length > 0) lastMatched = Math.max(lastMatched, partIndex);
-        replayed.set(part, matches ? part.value.slice(streamLeft.length) : part.value);
-        left = matches ? streamLeft.slice(part.value.length) : '';
-      }
-      // Visible text streamed that no part took went out after every part of its kind that streamed before it.
-      const lastOfType = ofType[ofType.length - 1];
-      if (visibleLength(left) > 0 && lastOfType) lastMatched = Math.max(lastMatched, lastOfType.index);
+      lastMatched = Math.max(lastMatched, matchPartsInOrder(ofType, sent, expected, structuredOutput, jsonText, replayed));
     }
     const delivered = sent + ofType.map(({ part }) => replayed.get(part) ?? '').join('');
     if (index < 0 && visibleLength(delivered) < visibleLength(expected)) missingPrefix = true;
@@ -1721,6 +1710,37 @@ function unstreamedAnswerParts(
     if (!wireMatches) missingPrefix = true;
   }
   return { deltas, missingPrefix };
+}
+
+/** Matches finished parts of one kind in order against streamed text, recording unstreamed suffixes in `replayed`. */
+function matchPartsInOrder(
+  ofType: ReadonlyArray<{ part: AnswerPart; index: number }>,
+  sent: string,
+  expected: string,
+  structuredOutput: boolean,
+  jsonText: boolean,
+  replayed: Map<AnswerPart, string>,
+): number {
+  // JSON may stream with other leading whitespace than the finished answer holds.
+  let left = jsonText && sent.trimStart().length > 0
+    ? expected.slice(0, expected.length - expected.trimStart().length) + sent.trimStart()
+    : sent;
+  let lastMatched = -1;
+  const agrees = (streamText: string, part: AnswerPart) => streamText.startsWith(part.value) || part.value.startsWith(streamText);
+  for (const { part, index: partIndex } of ofType) {
+    // Plain text may stream with other whitespace before a part than the finished answer holds.
+    const streamLeft = !agrees(left, part) && !structuredOutput && visibleLength(left) > 0 ? left.trimStart() : left;
+    const matches = agrees(streamLeft, part);
+    // Streamed text that differs from this part, in more than whitespace, may belong to a later part.
+    if (!matches && left.trim().length > 0) continue;
+    if (matches && streamLeft.length > 0) lastMatched = Math.max(lastMatched, partIndex);
+    replayed.set(part, matches ? part.value.slice(streamLeft.length) : part.value);
+    left = matches ? streamLeft.slice(part.value.length) : '';
+  }
+  // Visible text streamed that no part took went out after every part of its kind that streamed before it.
+  const lastOfType = ofType[ofType.length - 1];
+  if (visibleLength(left) > 0 && lastOfType) lastMatched = Math.max(lastMatched, lastOfType.index);
+  return lastMatched;
 }
 
 /**

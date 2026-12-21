@@ -77,10 +77,12 @@ import {
 import { encodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection, type ServedSelection } from './route-selection.js'
 import { canonicalModelKey } from '@antseed/node/model-identity'
 import {
+  assessSchemaCompatibility,
   createStreamingAdapter,
   detectRequestServiceApiProtocol,
   errorEventStreamAsJson,
   extractRequestBodyFields,
+  parseJsonObject,
   type ServiceApiProtocol,
   type ServiceApiResponseTransformResult,
   type StreamingResponseAdapter,
@@ -907,6 +909,8 @@ type PeerDispatchResult =
     emptyAnswer?: boolean
     /** Given up on after the per-attempt timeout: slow, not necessarily broken. */
     timedOut?: boolean
+    /** Skipped before contacting the seller because the translated target cannot enforce the request's schema. */
+    schemaIncompatible?: boolean
   }
 
 export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
@@ -5074,25 +5078,33 @@ export class BuyerProxy {
       return
     }
 
-    let lastFailure: DispatchFailure | null = null
+    let lastFailure: { failure: DispatchFailure; rank: number } | null = null
+    let schemaFailure: { failure: DispatchFailure; rank: number } | null = null
     for (const [index, recommendation] of recommendations.entries()) {
       // Never switch sellers once the user has disconnected or a response has started.
       if (signal.aborted || res.headersSent || res.writableEnded) return
-      res.setHeader(ROUTER_RANK_HEADER, String(index + 1))
+      const rank = index + 1
+      res.setHeader(ROUTER_RANK_HEADER, String(rank))
       // Each attempt has its own billing ID, but all attempts count as one chat turn.
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, context.trackedRequestIds, { parentRequestId: request.requestId })
       const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation')
       if (result.done) return
-      lastFailure = result
-      // Only try the next recommendation after a clear seller refusal, never after an ambiguous
-      // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
-      if (result.errorMessage !== null || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
+      if (result.schemaIncompatible) {
+        schemaFailure ??= { failure: result, rank }
+      } else {
+        lastFailure = { failure: result, rank }
+        // Only try the next recommendation after a clear seller refusal, never after an ambiguous
+        // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
+        if (result.errorMessage !== null || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
+      }
       log(`Recommendation ${recommendation.peerId ? `${recommendation.peerId.slice(0, 12)}...@` : ''}${recommendation.serviceId} failed (${result.statusCode}); trying the next recommendation.`)
     }
     if (signal.aborted) return
-    writeDispatchFailure(res, lastFailure ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
+    const chosen = lastFailure ?? schemaFailure
+    if (chosen) res.setHeader(ROUTER_RANK_HEADER, String(chosen.rank))
+    writeDispatchFailure(res, chosen?.failure ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
       error: { type: 'routing_error', message: 'No recommended destination could serve this request' },
     })))
   }
@@ -5583,6 +5595,7 @@ export class BuyerProxy {
       }
 
       let lastRetry: PeerDispatchResult | null = null
+      let schemaFailure: DispatchFailure | null = null
       let lastVerificationError: string | null = null
       // Set once a seller refused for lack of deposits: every other paid
       // seller would too, so only free ones are still worth trying.
@@ -5725,6 +5738,10 @@ export class BuyerProxy {
           // Never retry a video on another seller: a create may already have
           // started (and been charged), and follow-ups only exist on one seller.
           if (nativeVideo) return result
+          if (result.schemaIncompatible) {
+            schemaFailure ??= result
+            break
+          }
           lastRetry = result
           if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
             const failure = classifyFailedAttempt(result)
@@ -5771,7 +5788,7 @@ export class BuyerProxy {
       }
 
       countFailures(null)
-      return lastRetry ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
+      return lastRetry ?? schemaFailure ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
         error: {
           type: 'peer_verification_failed',
           code: 'peer_verification_failed',
@@ -6016,7 +6033,7 @@ export class BuyerProxy {
     }
     // A pinned peer is never retried against another peer; the caller reports
     // any failure. Failures only the seller can cause still count against it.
-    if (!result.done && !isBuyerFault(result) && this._attribution.isBuyerHealthy(this._now())) {
+    if (!result.done && !result.schemaIncompatible && !isBuyerFault(result) && this._attribution.isBuyerHealthy(this._now())) {
       const failure = classifyFailedAttempt(result)
       if (failure.sellerOnly) this._recordSellerFailure(selectedPeer.peerId, pinnedServiceId ?? requestedService, failure.description, failure.weight)
     }
@@ -6301,6 +6318,18 @@ export class BuyerProxy {
         chatCacheControl: strategy.chatCacheControl,
       })
       if (!transformed) {
+        const parsed = parseJsonObject(requestForPeer.body)
+        const problem = parsed ? assessSchemaCompatibility(parsed, strategy.from, strategy.to) : null
+        if (problem) {
+          log(`Skipping ${transformKey} via provider "${selectedRoutePlan.provider}": ${problem.param}: ${problem.message}`)
+          const body = strategy.from === 'anthropic-messages'
+            ? { type: 'error', error: { type: 'invalid_request_error', message: problem.message }, request_id: null }
+            : { error: { type: 'invalid_request_error', message: problem.message, code: 'incompatible_schema', param: problem.param } }
+          return {
+            ...dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify(body)),
+            schemaIncompatible: true,
+          }
+        }
         res.writeHead(502, { 'content-type': 'text/plain' })
         res.end(`Failed to transform request for ${transformKey}`)
         return { done: true, outcome: 'completed' }
@@ -6312,23 +6341,21 @@ export class BuyerProxy {
           'x-antseed-provider': selectedRoutePlan.provider,
         },
       }
+      const replyOptions = {
+        from: strategy.to,
+        to: strategy.from,
+        fallbackModel: transformed.requestedModel,
+        includeReasoning: transformed.includeReasoning,
+        structuredOutput: transformed.structuredOutput,
+        mayCallTools: transformed.mayCallTools,
+      }
       adaptResponse = (response: SerializedHttpResponse) =>
         transformResponseWithOutcome(response, {
-          from: strategy.to,
-          to: strategy.from,
+          ...replyOptions,
           streamRequested: transformed.streamRequested,
-          fallbackModel: transformed.requestedModel,
-          includeReasoning: transformed.includeReasoning,
-          structuredOutput: transformed.structuredOutput,
         }) ?? { response }
       if (transformed.streamRequested) {
-        streamResponseAdapter = createStreamingAdapter({
-          from: strategy.to,
-          to: strategy.from,
-          fallbackModel: transformed.requestedModel,
-          includeReasoning: transformed.includeReasoning,
-          structuredOutput: transformed.structuredOutput,
-        })
+        streamResponseAdapter = createStreamingAdapter(replyOptions)
         if (!streamResponseAdapter) {
           res.writeHead(502, { 'content-type': 'text/plain' })
           res.end(`Failed to create stream adapter for ${transformKey}`)

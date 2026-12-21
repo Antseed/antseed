@@ -8,6 +8,7 @@ import {
   renderCanonicalResponseToOpenAIResponsesBody,
   withoutStructuredToolText,
   type CanonicalLlmResponse,
+  type OpenAIResponsesRenderedBody,
 } from './canonical.js';
 import {
   emitResponsesContentDelta,
@@ -106,7 +107,9 @@ export function transformResponseWithOutcome(
   const canonical: CanonicalLlmResponse = omitToolText
     ? { ...baseCanonical, output: withoutStructuredToolText(baseCanonical.output) }
     : baseCanonical;
-  const body = render(canonical);
+  const body = options.to === 'openai-responses'
+    ? renderCanonicalResponseToOpenAIResponsesBody(canonical)
+    : render(canonical);
   const noAnswer = response.statusCode < 300
     ? canonicalEndedWithoutAnswer(canonical)
     : undefined;
@@ -114,7 +117,9 @@ export function transformResponseWithOutcome(
   const rendered = options.streamRequested
     ? {
         headers: streamHeaders(response.headers),
-        body: renderCanonicalResponseStream(options.to, body, canonical, options.to === 'openai-responses' && noAnswer === true),
+        body: options.to === 'openai-responses'
+          ? renderOpenAIResponsesStream(body as OpenAIResponsesRenderedBody, noAnswer === true)
+          : renderCanonicalResponseStream(options.to, body, canonical),
       }
     : {
         headers: jsonHeaders(response.headers),
@@ -307,16 +312,19 @@ function renderCanonicalResponseStream(
   targetProtocol: ServiceApiProtocol,
   body: Record<string, unknown>,
   canonical: CanonicalLlmResponse,
-  responsesNoAnswer: boolean,
 ): Uint8Array {
   if (targetProtocol === 'anthropic-messages') {
     return buildAnthropicMessagesStream(body, canonical.usage);
   }
-  if (targetProtocol === 'openai-chat-completions') {
-    return buildOpenAIChatStream(canonical);
-  }
+  return buildOpenAIChatStream(canonical);
+}
+
+function renderOpenAIResponsesStream(
+  body: OpenAIResponsesRenderedBody,
+  noAnswer: boolean,
+): Uint8Array {
   // The same rule as a streamed answer: no answer ends a Responses stream as failed, so an agent retries.
-  if (responsesNoAnswer) {
+  if (noAnswer) {
     return buildOpenAIResponsesStream({ ...body, status: 'failed', error: NO_ANSWER_ERROR, output: [], output_text: '' });
   }
   return buildOpenAIResponsesStream(body);
@@ -428,7 +436,7 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
   return encodeText(chunks.join(''));
 }
 
-function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
+function buildOpenAIResponsesStream(body: OpenAIResponsesRenderedBody): Uint8Array {
   const sseEvents: string[] = [];
   let sequenceNumber = 0;
   const pushEvent = (event: string, data: Record<string, unknown>): void => {
@@ -443,22 +451,16 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
     response: { ...started, status: 'in_progress', output: [], output_text: '' },
   });
 
-  const output = Array.isArray(body.output) ? body.output as Record<string, unknown>[] : [];
-  for (const [outputIndex, outputItem] of output.entries()) {
+  for (const [outputIndex, outputItem] of body.output.entries()) {
     if (outputItem.type === 'message') {
-      const content = Array.isArray(outputItem.content)
-        ? outputItem.content as Record<string, unknown>[]
-        : [];
       pushEvent('response.output_item.added', {
         output_index: outputIndex,
         item: { ...outputItem, status: 'in_progress', content: [] },
       });
-      for (const [contentIndex, part] of content.entries()) {
+      for (const [contentIndex, part] of outputItem.content.entries()) {
         const location = { output_index: outputIndex, item_id: outputItem.id, content_index: contentIndex };
-        const [kind, field] = part.type === 'refusal' ? ['refusal', 'refusal'] as const : ['output_text', 'text'] as const;
-        const value = part[field];
-        pushEvent('response.content_part.added', { ...location, part: responsesMessagePart(kind, '') });
-        emitResponsesContentDelta(pushEvent, location, kind, typeof value === 'string' ? value : '');
+        pushEvent('response.content_part.added', { ...location, part: responsesMessagePart(part.type, '') });
+        emitResponsesContentDelta(pushEvent, location, part.type, part.type === 'refusal' ? part.refusal : part.text);
         emitResponsesContentDone(pushEvent, location, part);
       }
       pushEvent('response.output_item.done', { output_index: outputIndex, item: outputItem });
@@ -466,7 +468,7 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
     }
 
     if (outputItem.type === 'function_call') {
-      const argumentsText = typeof outputItem.arguments === 'string' ? outputItem.arguments : '';
+      const argumentsText = outputItem.arguments;
       pushEvent('response.output_item.added', {
         output_index: outputIndex,
         item: { ...outputItem, status: 'in_progress', arguments: '' },

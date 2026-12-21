@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { invokeProxy, makeProxyRequest, makeProxyResponse, repeatSseFrameBeyondInspectionLimit, streamingSellerStub } from './proxy-test-support.js'
 import test, { type TestContext } from 'node:test'
+import { parseSseBlock } from '@antseed/api-adapter'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { ResourceRoutes } from './resource-routes.js'
@@ -9892,8 +9893,136 @@ test('buyer proxy forwards structuredOutput when adapting translated buffered an
   assert.equal(streamed.statusCode, 200, streamed.body)
   const deltas = streamed.body
     .split('\n\n')
-    .filter((block) => block.startsWith('data: ') && block !== 'data: [DONE]')
-    .map((block) => JSON.parse(block.slice(6)).choices?.[0]?.delta ?? {})
+    .map((block) => parseSseBlock(block))
+    .filter((event): event is NonNullable<typeof event> => event !== null && event.data !== '[DONE]')
+    .map((event) => JSON.parse(event.data).choices?.[0]?.delta ?? {})
   assert.equal(deltas.map((delta) => delta.content ?? '').join(''), '')
   assert.equal(deltas.map((delta) => delta.refusal ?? '').join(''), 'I cannot help.')
+})
+
+test('buyer proxy skips schema-incompatible translated sellers without penalty, returns 400 when none can serve, and preserves explicit pins', async () => {
+  const clock = makeTestClock()
+  const messagesOnly = makePeer('a', ['anthropic'])
+  messagesOnly.reputationScore = 90
+  messagesOnly.providerPricing = { anthropic: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'example-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } }
+  messagesOnly.providerServiceApiProtocols = { anthropic: { services: { 'example-model': ['anthropic-messages'] } } }
+
+  const nativeChat = makePeer('b', ['openai'])
+  nativeChat.reputationScore = 90
+  nativeChat.providerPricing = { openai: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 10 }, services: { 'example-model': { inputUsdPerMillion: 5, outputUsdPerMillion: 10 } } } }
+  nativeChat.providerServiceApiProtocols = { openai: { services: { 'example-model': ['openai-chat-completions'] } } }
+
+  const jsonModeBody = {
+    model: 'example-model',
+    messages: [{ role: 'user', content: 'hi' }],
+    response_format: { type: 'json_object' },
+  }
+
+  // 1) Cheaper Messages-only seller #1 is skipped (0 requests, no health penalty) and native Chat seller #2 serves it.
+  {
+    const proxy = makeBuyerProxyWithPeers([messagesOnly, nativeChat], [messagesOnly, nativeChat], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempted: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      attempted.push(peer.peerId)
+      return chatAnswer(request.requestId)
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/chat/completions', body: jsonModeBody }))
+    assert.equal(res.statusCode, 200, res.body)
+    assert.deepEqual(attempted, [nativeChat.peerId])
+    assert.equal(sellerHealthOf(proxy, messagesOnly, clock.now())?.failures ?? 0, 0)
+  }
+
+  // 2) If compatible native seller #2 fails with 503 after seller #1 is skipped, preserve the 503 rather than the 400 schema error.
+  {
+    const proxy = makeBuyerProxyWithPeers([messagesOnly, nativeChat], [messagesOnly, nativeChat], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempted: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      attempted.push(peer.peerId)
+      return jsonResponse(request.requestId, 503, { error: { message: 'overloaded' } })
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/chat/completions', body: jsonModeBody }))
+    assert.equal(res.statusCode, 503, res.body)
+    assert.deepEqual(attempted, [nativeChat.peerId])
+    assert.equal(sellerHealthOf(proxy, messagesOnly, clock.now())?.failures ?? 0, 0)
+  }
+
+  // 3) Messages-only seller alone -> HTTP 400 with OpenAI incompatible_schema envelope (not 502) and zero requests/penalty.
+  {
+    const proxy = makeBuyerProxyWithPeers([messagesOnly], [messagesOnly], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempted: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo) => { attempted.push(peer.peerId); throw new Error('must not contact seller') }
+    const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/chat/completions', body: jsonModeBody }))
+    assert.equal(res.statusCode, 400, res.body)
+    assert.deepEqual(JSON.parse(res.body), {
+      error: {
+        type: 'invalid_request_error',
+        code: 'incompatible_schema',
+        param: 'response_format',
+        message: 'Anthropic Messages requires a schema for JSON output.',
+      },
+    })
+    assert.deepEqual(attempted, [])
+    assert.equal(sellerHealthOf(proxy, messagesOnly, clock.now())?.failures ?? 0, 0)
+  }
+
+  // 4) Explicitly pinned Messages-only seller (even when native Chat seller exists) -> HTTP 400 without failing over.
+  {
+    const proxy = makeBuyerProxyWithPeers([messagesOnly, nativeChat], [messagesOnly, nativeChat], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempted: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo) => { attempted.push(peer.peerId); throw new Error('must not fail over from pinned seller') }
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/chat/completions',
+      body: { ...jsonModeBody, model: `${messagesOnly.peerId}@example-model` },
+    }))
+    assert.equal(res.statusCode, 400, res.body)
+    assert.equal(JSON.parse(res.body).error.code, 'incompatible_schema')
+    assert.deepEqual(attempted, [])
+    assert.equal(sellerHealthOf(proxy, messagesOnly, clock.now())?.failures ?? 0, 0)
+  }
+
+  // 5) Anthropic Messages client with incompatible OpenAI-only seller -> HTTP 400 in Anthropic error envelope.
+  {
+    const proxy = makeBuyerProxyWithPeers([nativeChat], [nativeChat], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempted: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo) => { attempted.push(peer.peerId); throw new Error('must not contact seller') }
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/messages',
+      headers: { 'anthropic-version': '2023-06-01' },
+      body: {
+        model: 'example-model',
+        max_tokens: 100,
+        messages: [{ role: 'user', content: 'hi' }],
+        output_config: { format: { type: 'json_schema', schema: { type: 'object', additionalProperties: false, required: ['link'], properties: { link: { type: 'string', format: 'uri' } } } } },
+      },
+    }))
+    assert.equal(res.statusCode, 400, res.body)
+    assert.deepEqual(JSON.parse(res.body), {
+      type: 'error',
+      error: { type: 'invalid_request_error', message: 'OpenAI strict mode cannot enforce this schema.' },
+      request_id: null,
+    })
+    assert.deepEqual(attempted, [])
+  }
+
+  // 6) Router recommendation loop skips schema-incompatible recommendation #1 and succeeds on #2 (and preserves real seller errors over schema skips).
+  {
+    const fixture = makeRankedRoutingFixture([200])
+    fixture.peers[0]!.providerServiceApiProtocols = { openai: { services: { 'model-a': ['anthropic-messages'], 'model-b': ['openai-chat-completions'] } } }
+    const served = await invokeProxy(fixture.proxy, makeProxyRequest({
+      path: '/v1/chat/completions',
+      body: { ...jsonModeBody, model: 'antseed' },
+    }))
+    assert.equal(served.statusCode, 200, served.body)
+    assert.deepEqual(fixture.calls.requests.map(({ peer }) => peer.peerId), [fixture.peers[1]!.peerId])
+
+    const failThenSkip = makeRankedRoutingFixture([503])
+    failThenSkip.peers[1]!.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'], 'model-b': ['anthropic-messages'] } } }
+    const preserved = await invokeProxy(failThenSkip.proxy, makeProxyRequest({
+      path: '/v1/chat/completions',
+      body: { ...jsonModeBody, model: 'antseed' },
+    }))
+    assert.equal(preserved.statusCode, 503, preserved.body)
+    assert.equal(preserved.headers['x-antseed-router-rank'], '1')
+    assert.deepEqual(failThenSkip.calls.requests.map(({ peer }) => peer.peerId), [failThenSkip.peers[0]!.peerId])
+  }
 })

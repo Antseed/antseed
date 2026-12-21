@@ -35,6 +35,11 @@ export interface ServiceApiRequestTransformResult {
    * keeps a streamed Messages refusal out of the answer text.
    */
   structuredOutput: boolean;
+  /**
+   * Whether the request allows tool calls (has function tools and `toolChoice !== 'none'`). Pass it to
+   * `createStreamingAdapter` so structured Chat-to-Responses streams without tools stream text live.
+   */
+  mayCallTools: boolean;
 }
 
 export interface ServiceApiRequestTransformOptions {
@@ -109,6 +114,7 @@ export function transformRequest(
     requestedModel: normalized.model,
     includeReasoning: requestsReasoningState(options.from, body),
     structuredOutput: normalized.responseFormat !== undefined,
+    mayCallTools: Boolean(normalized.tools?.length) && normalized.toolChoice !== 'none',
   };
   if (options.from === options.to) {
     const repairedBody = options.from === 'openai-responses'

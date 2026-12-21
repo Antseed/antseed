@@ -27,7 +27,8 @@ function isOpenAIObjectNode(node: Schema, names: readonly string[]): boolean {
   return names.includes('object') || node.properties !== undefined || node.required !== undefined;
 }
 
-/** What OpenAI strict mode can enforce when carrying a Messages strict guarantee to Chat or Responses. */
+/** What OpenAI strict mode can enforce. Responses makes a function strict unless it sets `strict: false`
+ * and never falls back to best effort; carrying a Messages guarantee to either OpenAI endpoint needs the same. */
 export function isOpenAIStrictSchema(root: Schema): boolean {
   if (root.type !== 'object' || root.anyOf !== undefined) return false;
   const definitions = schemaDefinitions(root);
@@ -122,4 +123,29 @@ function requiredPropertyNames(required: unknown, properties: Record<string, unk
   if (!Array.isArray(list) || !list.every((name): name is string => typeof name === 'string' && Object.hasOwn(properties, name))) return null;
   const names = new Set(list);
   return names.size === list.length ? names : null;
+}
+
+/** Responses defaults an omitted function `strict` to true and fills in what strict mode needs:
+ * `additionalProperties: false` and every property required. Anything else stays as written, so a
+ * schema strict mode still cannot enforce gives null. The input is never mutated. */
+export function normalizeResponsesStrictSchema(root: Schema): Schema | null {
+  function normalize(node: unknown, depth: number): unknown {
+    if (!isSchemaObject(node) || depth > MAX_SCHEMA_TRAVERSAL_DEPTH) return node;
+    const out: Schema = { ...node };
+    for (const key of ['$defs', 'definitions', 'properties']) {
+      const entries = node[key];
+      if (!isSchemaObject(entries)) continue;
+      out[key] = Object.fromEntries(Object.entries(entries).map(([name, entry]) => [name, normalize(entry, depth + 1)]));
+    }
+    if (node.items !== undefined) out.items = normalize(node.items, depth + 1);
+    if (Array.isArray(node.anyOf)) out.anyOf = node.anyOf.map(part => normalize(part, depth + 1));
+    if (!isOpenAIObjectNode(node, schemaTypeNames(node) ?? [])) return out;
+    if (node.additionalProperties === undefined) out.additionalProperties = false;
+    const { properties, required } = node;
+    // A malformed list (an unknown or repeated name) stays as written, for the check below to refuse.
+    if (isSchemaObject(properties) && requiredPropertyNames(required, properties) !== null) out.required = Object.keys(properties);
+    return out;
+  }
+  const normalized = normalize(root, 0);
+  return isSchemaObject(normalized) && isOpenAIStrictSchema(normalized) ? normalized : null;
 }

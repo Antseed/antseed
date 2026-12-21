@@ -528,9 +528,10 @@ describe('transformRequest responses to chat', () => {
     });
     const result = transformRequest(request, { from: 'openai-responses', to: 'openai-chat-completions' });
     const body = JSON.parse(new TextDecoder().decode(result!.request.body)) as Record<string, unknown>;
+    // Responses makes a tool without `strict` strict, so the Chat tool says so.
     expect(body.tools).toEqual([{
       type: 'function',
-      function: { name: 'search', description: 'Search the web', parameters: { type: 'object' } },
+      function: { name: 'search', description: 'Search the web', parameters: { type: 'object', additionalProperties: false }, strict: true },
     }]);
     expect(body.tool_choice).toBe('auto');
   });

@@ -54,12 +54,14 @@ export function assessCanonicalSchemas(
     }
   }
   const toolField = from === CHAT ? 'function.parameters' : from === RESPONSES ? 'parameters' : 'input_schema';
-  // A strict tool is never sent with an empty schema in place of one strict mode cannot read.
+  // A strict tool is never sent with an empty schema in place of one strict mode cannot read or enforce.
   for (const tool of request.tools ?? []) {
     if (tool.strictIncompatible) {
       return {
         param: `tools[${tool.sourceIndex}].${toolField}`,
-        message: 'A strict tool requires a schema object.',
+        message: tool.strictIncompatible === 'default'
+          ? 'Responses makes this tool strict by default, and strict mode cannot enforce its schema.'
+          : 'A strict tool requires a schema object.',
       };
     }
   }

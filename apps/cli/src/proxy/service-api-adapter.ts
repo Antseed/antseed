@@ -1,10 +1,12 @@
 export {
+  assessSchemaCompatibility,
   createStreamingAdapter,
   detectRequestServiceApiProtocol,
   errorEventStreamAsJson,
   extractRequestBodyFields,
   inferProviderDefaultServiceApiProtocols,
   isNativeVideoProtocol,
+  parseJsonObject,
   selectTargetProtocolForRequest,
   transformRequest,
   transformResponse,

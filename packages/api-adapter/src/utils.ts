@@ -91,7 +91,11 @@ export function adapterThinkingTextFor(block: Record<string, unknown>, model: st
  * A chat model's reasoning as a Responses `reasoning` item: the text as `reasoning_text` content,
  * which a Responses client keeps in its history and sends back, tagged with `model` (see the tag).
  */
-export function openAIResponsesReasoningItem(responseId: string, text: string, model: string): Record<string, unknown> {
+export function openAIResponsesReasoningItem(
+  responseId: string,
+  text: string,
+  model: string,
+): { type: 'reasoning'; id: string; summary: unknown[]; content: Array<{ type: 'reasoning_text'; text: string }>; encrypted_content: string } {
   return {
     type: 'reasoning',
     id: `rs_${responseId}_0`,
@@ -841,12 +845,12 @@ export function emitResponsesContentDelta(
 export function emitResponsesContentDone(
   emit: (event: string, data: Record<string, unknown>) => void,
   location: Record<string, unknown>,
-  part: Record<string, unknown>,
+  part: ResponsesMessagePart,
 ): void {
   if (part.type === 'refusal') {
-    emit('response.refusal.done', { ...location, refusal: typeof part.refusal === 'string' ? part.refusal : '' });
+    emit('response.refusal.done', { ...location, refusal: part.refusal });
   } else {
-    emit('response.output_text.done', { ...location, text: typeof part.text === 'string' ? part.text : '', logprobs: [] });
+    emit('response.output_text.done', { ...location, text: part.text, logprobs: [] });
   }
   emit('response.content_part.done', { ...location, part });
 }
