@@ -1,4 +1,4 @@
-import { nativeVideoDelivered, nativeVideoRoute, requestService } from '@antseed/api-adapter';
+import { errorEventStreamAsJson, nativeVideoDelivered, nativeVideoRoute, requestService } from '@antseed/api-adapter';
 import {
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
   ANTSEED_STREAMING_RESPONSE_HEADER,
@@ -160,6 +160,7 @@ type ActiveStream =
       startedAtMs: number;
       buffer: BoundedChunkBuffer;
       forward: boolean;
+      errorStartBody: Uint8Array | undefined;
       sealed: {
         session: SealedWorkerRequest;
         wire: BoundedChunkBuffer;
@@ -274,8 +275,17 @@ export class BuyerRequestHandler {
     const { requestedService, routedService, billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(peer, req, options?.controlPlane === true);
     // Set when a video create is priced; reported on its accepted response so the caller can reserve it until delivery.
     let videoPriceUsdc: bigint | undefined;
+    // The first frame's body of an error the seller streamed: the response keeps only the chunks after
+    // it (those are what receipts and metering read), so the client's copy adds it back, once.
+    const streamedErrorStartBodies = new WeakMap<SerializedHttpResponse, Uint8Array>();
     const adaptPeerResponse = (response: SerializedHttpResponse): SerializedHttpResponse => {
-      const adapted = adaptPeerFaultErrorResponse(response, requestProtocol, { pinned: options?.pinned, peerId: peer.peerId });
+      const startBody = streamedErrorStartBodies.get(response);
+      const clientCopy = startBody ? { ...response, body: concatChunks([startBody, response.body]) } : response;
+      // An error sent as an event stream is read as the JSON error it stands for before the peer-fault
+      // check reads it: its code (a context_length_exceeded, a model_not_found) then survives, and the
+      // client gets JSON, as from the standard API.
+      const peerError = requestProtocol ? errorEventStreamAsJson(clientCopy, requestProtocol) : clientCopy;
+      const adapted = adaptPeerFaultErrorResponse(peerError, requestProtocol, { pinned: options?.pinned, peerId: peer.peerId });
       if (videoPriceUsdc === undefined || adapted.statusCode < 200 || adapted.statusCode >= 300) return adapted;
       const headers = Object.fromEntries(Object.entries(adapted.headers).filter(([name]) => name.toLowerCase() !== VIDEO_PRICE_HEADER));
       return { ...adapted, headers: { ...headers, [VIDEO_PRICE_HEADER]: videoPriceUsdc.toString() } };
@@ -510,7 +520,7 @@ export class BuyerRequestHandler {
           const partial = {
             ...(stream?.start ?? { requestId: req.requestId, statusCode: 200, headers: {} }),
             body: stream?.kind === 'buffered'
-              ? stream.buffer.takeUint8Array(stream.start.body)
+              ? stream.buffer.takeUint8Array(stream.start.statusCode < 400 && !stream.sealed ? stream.start.body : undefined)
               : new Uint8Array(0),
           };
           if (!isCoveredByFreeAllowance(partial)) negotiator.estimateCostFromPartialResponse(peer, req, partial, requestedService);
@@ -539,7 +549,7 @@ export class BuyerRequestHandler {
           if (!beginSettlement()) return;
           debugWarn(
             `[BuyerRequest] Request ${req.requestId.slice(0, 8)} timed out after ${Date.now() - startTime}ms `
-            + `(timeout=${activeTimeoutMs}ms, stream=${callbacks ? "true" : "false"}, streamStarted=${stream !== null ? "true" : "false"}, buffered=${stream?.kind === 'buffered' ? stream.start.body.length + stream.buffer.byteLength : 0}b)`,
+            + `(timeout=${activeTimeoutMs}ms, stream=${callbacks ? "true" : "false"}, streamStarted=${stream !== null ? "true" : "false"}, buffered=${stream?.kind === 'buffered' ? (stream.sealed ? 0 : stream.start.body.length) + stream.buffer.byteLength : 0}b)`,
           );
           releaseBuffers();
           mux.cancelProxyRequest(req.requestId);
@@ -549,10 +559,14 @@ export class BuyerRequestHandler {
 
       resetTimeout(streamInitialResponseTimeoutMs);
 
-      const finish = (response: SerializedHttpResponse, raw: SerializedHttpResponse = response): void => {
+      // `clientStartBody`: the start-frame body of an error stream, for the client's copy only. Passed by
+      // the stream's end alone, never read from `errorStartBody`: an answer can still end in a whole
+      // response after a stream started, and that one has no start frame.
+      const finish = (response: SerializedHttpResponse, raw: SerializedHttpResponse = response, clientStartBody?: Uint8Array): void => {
         if (!beginSettlement()) return;
         releaseBuffers();
         const cleaned = stripPeerControlledResponseHeaders(stripStreamingHeader(response));
+        if (clientStartBody && clientStartBody.length > 0) streamedErrorStartBodies.set(cleaned, clientStartBody);
         // Receipts verify against the full wire response (sealed bytes, or opening frame + chunks for live streams).
         wireResponse = raw === response ? null : stripPeerControlledResponseHeaders(stripStreamingHeader(raw));
         debugLog(`[BuyerRequest] Response for ${req.requestId.slice(0, 8)}: status=${cleaned.statusCode} (${Date.now() - startTime}ms, ${cleaned.body.length}b)`);
@@ -657,17 +671,22 @@ export class BuyerRequestHandler {
             const acceptedStream = response.statusCode < 400;
             const forward = acceptedStream && Boolean(callbacks?.onResponseChunk);
             const enforceBufferLimit = !forward || nextStreamSession !== null;
-            if (enforceBufferLimit && response.body.length > maxStreamBufferBytes) {
+            // An error stream never reaches the client, its first frame included. Not a worker's: a sealed
+            // stream's start-frame body is not authenticated.
+            const errorStartBody = !acceptedStream && !nextStreamSession && response.body.length > 0 ? response.body : undefined;
+            const retainedStartBytes = nextStreamSession ? 0 : response.body.length;
+            if (enforceBufferLimit && retainedStartBytes > maxStreamBufferBytes) {
               failStreamBufferLimit();
               return;
             }
-            const remainingBudget = Math.max(0, maxStreamBufferBytes - response.body.length);
+            const remainingBudget = Math.max(0, maxStreamBufferBytes - retainedStartBytes);
             const start = stripPeerControlledResponseHeaders(stripStreamingHeader(response));
             stream = {
               kind: 'buffered',
               start,
               startedAtMs: Date.now(),
               forward,
+              errorStartBody,
               buffer: new BoundedChunkBuffer(enforceBufferLimit ? remainingBudget : undefined),
               sealed: nextStreamSession
                 ? {
@@ -776,18 +795,21 @@ export class BuyerRequestHandler {
           if (!chunk.done) return;
 
           // Live callers receive opening bytes in onResponseStart and only chunks in the resolved body;
-          // buffered callers and ResponseAuth verification need opening bytes + chunks together.
-          const body = active.forward
-            ? active.buffer.takeUint8Array()
-            : active.buffer.takeUint8Array(active.start.body);
+          // unsealed error streams keep chunks only on the response (for receipts/metering) and pass
+          // opening bytes separately for the client's copy; accepted buffered streams keep start + chunks.
+          const includeStartInBody = !active.forward && !active.sealed && active.start.statusCode < 400;
+          const body = includeStartInBody
+            ? active.buffer.takeUint8Array(active.start.body)
+            : active.buffer.takeUint8Array();
           const verificationBody = active.sealed
-            ? active.sealed.wire.takeUint8Array(active.start.body)
+            ? active.sealed.wire.takeUint8Array()
             : (active.forward && active.start.body.length > 0
               ? (body.length === 0 ? active.start.body : concatChunks([active.start.body, body]))
               : undefined);
           finish(
             { ...active.start, body },
             verificationBody !== undefined ? { ...active.start, body: verificationBody } : undefined,
+            active.errorStartBody,
           );
         },
         // A colony pool is told when its request is cancelled, so its worker stops and frees the slot.
