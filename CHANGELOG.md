@@ -6,11 +6,35 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Connected-app configs that set a context window (Codex, OpenCode, Pi-format tools, Crush, Goose, Hermes and Zed) and the `antseed codex` and `antseed opencode` wrappers now use 200,000 tokens, down from 280,000. Desktop chat uses the same default when no seller announces a window.
+
 ### Fixed
 
+- Desktop: preserve saved buyer `maxPricing` defaults above the initial `$5` input / `$30` output per 1M tokens across app restarts instead of resetting them on startup.
+- Buyer proxy, API adapter and buyer core (so browser buyers on the web SDK too): a seller's error before any answer (such as a 400 `context_length_exceeded` or a 404 `model_not_found`) now reaches a streaming client as a JSON error, as the OpenAI and Anthropic APIs send it (a translated Anthropic error takes the error type the Messages API gives its status), instead of as SSE frames that coding agents and the official SDKs could not parse. A seller error sent as an event stream is read the same way, so a request that is too long stays the client's to fix, a missing model still moves to the next seller (also when the client speaks Anthropic Messages) and a free-tier refusal keeps its limit.
 - Web SDK (`@antseed/web-sdk`, `@antseed/protocol`, `@antseed/node`): sign browser WebRTC SDP offers, verify seller-signed SDP answers with verify-first `NonceReplayGuard` replay protection, apply signed-SDP discovery hints to new connections without interrupting open or pending legacy sessions, pin signed-SDP enforcement only after buyer-side verification, cancel pending handshakes on close/disconnect, and harden signaling abort/error lifecycles.
 
-## 2026-12-19 — CLI 0.1.284, Node 0.2.207
+## 2026-12-19 — CLI 0.1.285, Desktop 0.2.116
+
+### Packages
+
+- `@antseed/cli@0.1.285`
+
+### Desktop
+
+- `@antseed/desktop@0.2.116`
+
+### Added
+
+- Stake-backed usage policy (contracts): `AntseedStakeBackedUsagePolicy` is an opt-in points modifier that caps the seller points each pool earns per epoch at `pointsPerAnts x` the pool's committed stake, scaled by what the modifiers before it do to the seller's points, so a verification bonus raises the cap and a penalty lowers it. Committed stake is a lower bound, from the pool's power and active stake this epoch, on the stake active now with more than 10 epochs of lock left: max lock counts in full, shorter locks count less, and stake that has not activated, a position moving in, or stake with 10 epochs or fewer left counts nothing. Usage above the cap still settles in USDC and earns no seller or staker points; buyers keep `buyerBpsAboveCap` of their points above it (0 by default). The owner sets both (`pointsPerAnts` 0 turns the policy off), and a change applies to the next settlement. It applies only while it is the last points modifier; anywhere else it passes points through unchanged until it is moved back to the end. A settlement costs about 20,000 more gas with it enabled, plus the earlier modifiers' cost. This change does not deploy or enable the policy.
+
+### Fixed
+
+- Desktop and CLI: private (TEE) inference works again. The desktop bundled `@antseed/antseed-verifier@0.1.14` while its CLI accepted only 0.1.13, so every request that required verification failed with "verifier not prepared", whichever seller was picked. The CLI now uses 0.1.14.
+
+## 2026-12-19 — CLI 0.1.284, Node 0.2.207, Desktop 0.2.115
 
 ### Packages
 
@@ -31,6 +55,10 @@ This project uses selective package publishing. Each release entry lists the pub
 - `@antseed/cli@0.1.284`
 - `@antseed/gateway-console@0.1.44`
 - `@antseed/payments@0.1.134`
+
+### Desktop
+
+- `@antseed/desktop@0.2.115`
 
 ### Added
 
