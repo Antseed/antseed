@@ -178,6 +178,16 @@ export function requestForRecommendation(request: SerializedHttpRequest, route: 
   return { ...request, requestId, body: rewritten.body, headers }
 }
 
+/** Keep only candidates permitted by the router's `allowedModels` (`undefined` allows all, `[]` allows none). */
+export function filterAllowedRouterModels<T extends { provider: string; serviceId: string }>(
+  candidates: readonly T[],
+  allowedModels: Extract<RoutingSelection, { kind: 'router' }>['allowedModels'],
+): T[] {
+  if (allowedModels === undefined) return [...candidates]
+  return candidates.filter((candidate) => allowedModels.some((model) =>
+    model.provider === candidate.provider && model.serviceId === candidate.serviceId))
+}
+
 /**
  * Buy recommendations from the selected routing service and keep only allowed ones.
  * This does not send inference; BuyerProxy dispatches each recommendation normally.
@@ -210,9 +220,7 @@ export async function executeRouterSelection(args: {
   const options = protocol ? validateRouterOptions(routingClientAdapter(protocol).options, args.selection.options) : args.selection.options
   const attempt = async (): Promise<RouteRecommendation[]> => {
     const routerModel = routerModelResolver(await untilAborted(signal, modelsCache.get(client, routingService, peers, node)))
-    const allowed = args.candidates
-      .filter(candidate => allowedModels === undefined || allowedModels.some(model =>
-        model.provider === candidate.provider && model.serviceId === candidate.serviceId))
+    const allowed = filterAllowedRouterModels(args.candidates, allowedModels)
     if (!allowed.length && allowedModels !== undefined) throw new NoEligibleCandidatesError('None of the allowed models is in this router’s model allow list.')
     // Send only models the router lists, within its price limits, named the way the router names them.
     const candidates: RouteCandidate[] = allowed.flatMap(({ peer: _peer, ...candidate }) => {

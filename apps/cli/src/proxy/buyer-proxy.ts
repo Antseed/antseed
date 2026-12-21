@@ -165,7 +165,7 @@ import {
   type ConversationIdentity,
 } from './conversation-identity.js'
 import { ConversationStore, conversationId, removeLegacyConversationFiles, type ConversationRouterSelection, type StoredConversation } from './conversation-store.js'
-import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
+import { eligibleRouterCandidates, executeRouterSelection, filterAllowedRouterModels, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
 import { recordRouterUsage } from './routing-usage.js'
 import { ATTRIBUTED_SPEND_PATH, CAPABILITIES_ONLY_PARAM, SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag, type SpendPurpose } from './spend-attribution.js'
 import { DEPOSIT_WATCH_ACTIVE_TTL_MS, supersedesSweepReceipt, type AttributedSweepReceipt, type DepositWatcher } from './deposit-watcher.js'
@@ -5059,14 +5059,9 @@ export class BuyerProxy {
             && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
           { preferFreeRoutes: freeOnly, ...(check ? { translationCheck: check } : {}) },
         ))
-      const inAllowedModels = <T extends { provider: string; serviceId: string }>(list: T[]): T[] =>
-        allowedModels === undefined
-          ? list
-          : list.filter((candidate) => allowedModels.some((model) =>
-            model.provider === candidate.provider && model.serviceId === candidate.serviceId))
       const translatedRefusalFor = (sourcePeers: PeerInfo[]): UntranslatableRequest | null => {
         if (!requestProtocol) return null
-        for (const candidate of inAllowedModels(findCandidates(sourcePeers))) {
+        for (const candidate of filterAllowedRouterModels(findCandidates(sourcePeers), allowedModels)) {
           const plan = resolvePeerRoutePlan(candidate.peer, requestProtocol, candidate.serviceId, candidate.provider, {
             preferFreeRoutes: freeOnly,
             requiredParameters,
@@ -5078,17 +5073,19 @@ export class BuyerProxy {
         }
         return null
       }
+      let waitedForDiscovery = false
       let currentPeers = peers
       let candidates = findCandidates(currentPeers, translationCheck)
-      if (inAllowedModels(candidates).length === 0) {
+      if (filterAllowedRouterModels(candidates, allowedModels).length === 0) {
         let nativeOnly = translatedRefusalFor(currentPeers)
         if (nativeOnly && this._initialDiscoveryRunning()) {
+          waitedForDiscovery = true
           currentPeers = await this._waitForInitialDiscovery(
-            (found) => inAllowedModels(findCandidates(found, translationCheck)).length > 0,
+            (found) => filterAllowedRouterModels(findCandidates(found, translationCheck), allowedModels).length > 0,
             signal,
           )
           candidates = findCandidates(currentPeers, translationCheck)
-          if (inAllowedModels(candidates).length === 0) {
+          if (filterAllowedRouterModels(candidates, allowedModels).length === 0) {
             if (this._initialDiscoveryRunning()) {
               writeDispatchFailure(res, this._discoveryInProgressFailure(null))
               return
@@ -5101,6 +5098,14 @@ export class BuyerProxy {
         if (nativeOnly) {
           log(`Router request refused locally: ${nativeOnly.message}`)
           writeDispatchFailure(res, nativeOnlyFailure(requestProtocol, nativeOnly))
+          return
+        }
+      }
+      if (waitedForDiscovery) {
+        const refusal = this._routerRefusal(selection, requestPolicy, currentPeers)
+        if (refusal) {
+          log(`Routing service refused after discovery: ${refusal.error.message}`)
+          writeDispatchFailure(res, dispatchFailure(403, { 'content-type': 'application/json' }, JSON.stringify(refusal)))
           return
         }
       }
@@ -5881,12 +5886,19 @@ export class BuyerProxy {
     }
 
     const pinnedFreeOnly = isFreeOnlyPolicy(requestPolicy)
+    const pinnedRouteOptions: RoutePlanOptions = {
+      serviceFilterMode: 'lenient',
+      voice: requestedVoice,
+      preferFreeRoutes: pinnedFreeOnly,
+      requiredParameters,
+      translationCheck,
+    }
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
       narrowToPinned(candidateSources),
       requestProtocol,
       requestedService,
       explicitProvider,
-      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters, translationCheck },
+      pinnedRouteOptions,
     )
 
     let hasForcedRefresh = false
@@ -5990,13 +6002,7 @@ export class BuyerProxy {
     }
     const policyRouter = router as BuyerPolicyRouter | null | undefined
     const selectedPlan = routingPlans.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, {
-        serviceFilterMode: 'lenient',
-        voice: requestedVoice,
-        preferFreeRoutes: pinnedFreeOnly,
-        requiredParameters,
-        translationCheck,
-      })
+      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, pinnedRouteOptions)
     const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
     const missingRequired = selectedPlan
       ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)

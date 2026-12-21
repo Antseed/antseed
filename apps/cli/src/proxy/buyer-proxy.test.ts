@@ -9852,14 +9852,14 @@ function makeProtocolPeer(seed: string, model: string, protocol: ServiceApiProto
   return peer
 }
 
-const nativeResponsesAnswer = JSON.stringify({
+const nativeResponsesAnswer = {
   id: 'resp_ok',
   object: 'response',
   status: 'completed',
   model: 'model-a',
   output: [{ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'ok', annotations: [] }] }],
   usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
-})
+}
 
 test('native-only routing: prefers a native seller over a cheaper translated seller, and on one seller prefers its native provider', async () => {
   const cheapChat = makeProtocolPeer('a', 'model-a', 'openai-chat-completions', 0.5)
@@ -9869,7 +9869,7 @@ test('native-only routing: prefers a native seller over a cheaper translated sel
     const sent: Array<{ peerId: string; path: string }> = []
     ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
       sent.push({ peerId: peer.peerId, path: request.path })
-      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(nativeResponsesAnswer) }
+      return jsonResponse(request.requestId, 200, nativeResponsesAnswer)
     }
     const res = await invokeProxy(proxy, makeProxyRequest({
       path: '/v1/responses',
@@ -9893,7 +9893,7 @@ test('native-only routing: prefers a native seller over a cheaper translated sel
   const providers: string[] = []
   ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
     providers.push(request.headers['x-antseed-provider'] ?? '')
-    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(nativeResponsesAnswer) }
+    return jsonResponse(request.requestId, 200, nativeResponsesAnswer)
   }
   const res = await invokeProxy(proxy, makeProxyRequest({
     path: '/v1/responses',
@@ -9989,7 +9989,7 @@ test('native-only routing: waits during initial discovery for a native seller or
   const sent: string[] = []
   ;(joining as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
     sent.push(peer.peerId)
-    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(nativeResponsesAnswer) }
+    return jsonResponse(request.requestId, 200, nativeResponsesAnswer)
   }
   setTimeout(() => (joining as any)._replacePeers([chatOnly, nativeResp]), 15)
   const okRes = await invokeProxy(joining, makeProxyRequest({
@@ -10094,6 +10094,31 @@ test('native-only routing: router refuses locally before TEE verification or ran
   assert.equal(discoveryRes.statusCode, 503, discoveryRes.body)
   assert.equal(JSON.parse(discoveryRes.body).error.code, 'discovery_in_progress')
   assert.equal(calls.routing, 0)
+
+  // If a native seller joins during discovery while the router drops below buyer trust minimum, refuse with 403 before ranking.
+  const recheckFixture = makeRankedRoutingFixture([200])
+  const routerPeerId = chatRouterSelection('a', 5).service.peerId
+  const lowTrustRouter = makePeer('a', ['alpha'])
+  lowTrustRouter.reputationScore = 10
+  lowTrustRouter.onChainReputationScore = 10
+  const initialChat = makeProtocolPeer('b', 'model-a', 'openai-chat-completions', 1)
+  const joinedNative = makeProtocolPeer('d', 'model-a', 'openai-responses', 2)
+  recheckFixture.peers.splice(0, recheckFixture.peers.length, initialChat)
+  ;(recheckFixture.proxy as any)._cachedPeers = [initialChat]
+  ;(recheckFixture.proxy as any)._minPeerReputation = 50
+  ;(recheckFixture.proxy as any)._startedAtMs = Date.now()
+  ;(recheckFixture.proxy as any)._initialDiscoveryPending = true
+  ;(recheckFixture.proxy as any)._initialDiscoveryWaitMs = 300
+  setRouter(recheckFixture.proxy, { kind: 'router', service: { peerId: routerPeerId, provider: 'alpha', serviceId: 'alpha-route' } })
+  setTimeout(() => (recheckFixture.proxy as any)._replacePeers([initialChat, lowTrustRouter, joinedNative]), 15)
+  const recheckRes = await invokeProxy(recheckFixture.proxy, makeProxyRequest({
+    path: '/v1/responses',
+    body: { model: 'antseed', input: 'hi', previous_response_id: 'resp_0' },
+  }))
+  assert.equal(recheckRes.statusCode, 403, recheckRes.body)
+  assert.equal(JSON.parse(recheckRes.body).error.code, 'peer_not_allowed')
+  assert.equal(recheckFixture.calls.routing, 0)
+  assert.equal(recheckFixture.calls.requests.length, 0)
 })
 
 test('native-only routing: _dispatchToPeer refuses a stale translated route plan with 400 instead of 502', async () => {

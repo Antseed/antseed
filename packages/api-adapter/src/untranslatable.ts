@@ -1,6 +1,6 @@
 import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
 import { GENERATION_PATHS, isTranslatedProtocol, type TranslatedProtocol } from './detect.js';
-import { isNonEmptyString, parseJsonObject } from './utils.js';
+import { isNonEmptyString, isRecord, parseJsonObject } from './utils.js';
 
 export interface UntranslatableRequest {
   from: ServiceApiProtocol;
@@ -34,10 +34,6 @@ const RESPONSES_AUTO_DROPPABLE_TOOLS = new Set([
   'web_search_preview_2025_03_11',
   'web_fetch',
 ]);
-
-function isRecord(value: unknown): value is Fields {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
 
 function records(value: unknown): Fields[] {
   if (Array.isArray(value)) return value.filter(isRecord);
@@ -133,12 +129,13 @@ function unsupportedContent(from: TranslatedProtocol, fields: Fields): string | 
           return 'input';
         }
         if (item.type === 'function_call' && isNonEmptyString(item.namespace)) return 'input';
-      }
-      for (const part of [...records(item.content), ...records(item.output)]) {
-        if (part.type === 'refusal') return 'input';
-        if ((part.type === 'input_image' || part.type === 'input_file') && isNonEmptyString(part.file_id)) {
+        if (item.type === 'function_call_output' && item.output != null && typeof item.output !== 'string') {
           return 'input';
         }
+      }
+      for (const part of records(item.content)) {
+        if (part.type === 'refusal' || part.type === 'input_file') return 'input';
+        if (part.type === 'input_image' && isNonEmptyString(part.file_id)) return 'input';
       }
     }
     return null;
@@ -147,22 +144,29 @@ function unsupportedContent(from: TranslatedProtocol, fields: Fields): string | 
   if (from === 'anthropic-messages') {
     for (const message of records(fields.messages)) {
       for (const block of records(message.content)) {
-        if (block.type === 'container_upload' || block.type === 'compaction' || block.type === 'search_result') {
+        if (
+          block.type === 'container_upload'
+          || block.type === 'compaction'
+          || block.type === 'search_result'
+          || block.type === 'document'
+        ) {
           return 'messages';
         }
         if (typeof block.type === 'string' && (block.type.endsWith('_tool_use') || block.type.endsWith('_tool_result'))) {
           return 'messages';
         }
-        if ((block.type === 'image' || block.type === 'document') && isRecord(block.source) && block.source.type === 'file') {
+        if (block.type === 'image' && isRecord(block.source) && block.source.type === 'file') {
           return 'messages';
         }
-        if (block.type === 'tool_result') {
-          for (const part of records(block.content)) {
-            if (part.type === 'search_result') return 'messages';
-            if ((part.type === 'image' || part.type === 'document') && isRecord(part.source) && part.source.type === 'file') {
-              return 'messages';
-            }
-          }
+        if (
+          block.type === 'tool_result'
+          && block.content != null
+          && typeof block.content !== 'string'
+          && (Array.isArray(block.content) ? block.content : [block.content]).some(
+            (part) => !isRecord(part) || part.type !== 'text',
+          )
+        ) {
+          return 'messages';
         }
       }
     }
@@ -171,6 +175,13 @@ function unsupportedContent(from: TranslatedProtocol, fields: Fields): string | 
 
   for (const message of records(fields.messages)) {
     if (message.role === 'function') return 'messages';
+    if (
+      message.role === 'tool'
+      && Array.isArray(message.content)
+      && message.content.some((part) => !isRecord(part) || typeof part.text !== 'string')
+    ) {
+      return 'messages';
+    }
     if (message.role === 'assistant') {
       if (message.function_call != null) return 'messages';
       if (isRecord(message.audio) && isNonEmptyString(message.audio.id)) return 'messages';
@@ -183,9 +194,8 @@ function unsupportedContent(from: TranslatedProtocol, fields: Fields): string | 
       }
     }
     for (const part of records(message.content)) {
-      if (part.type === 'input_audio') return 'messages';
+      if (part.type === 'input_audio' || part.type === 'file') return 'messages';
       if (message.role === 'assistant' && part.type === 'refusal') return 'messages';
-      if (part.type === 'file' && isRecord(part.file) && isNonEmptyString(part.file.file_id)) return 'messages';
     }
   }
   return null;

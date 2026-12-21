@@ -37,16 +37,16 @@ export function detectRequestServiceApiProtocol(
   const normalizedPath = request.path.toLowerCase();
   const videoProtocol = detectNativeVideoProtocol(request.path);
   if (videoProtocol) return videoProtocol;
-  if (normalizedPath.startsWith('/v1/messages') || normalizedPath.startsWith('/v1/complete')) {
+  if (normalizedPath.startsWith(GENERATION_PATHS['anthropic-messages']) || normalizedPath.startsWith('/v1/complete')) {
     return 'anthropic-messages';
   }
-  if (normalizedPath.startsWith('/v1/chat/completions')) {
+  if (normalizedPath.startsWith(GENERATION_PATHS['openai-chat-completions'])) {
     return 'openai-chat-completions';
   }
   if (normalizedPath.startsWith('/v1/completions')) {
     return 'openai-completions';
   }
-  if (normalizedPath.startsWith('/v1/responses')) {
+  if (normalizedPath.startsWith(GENERATION_PATHS['openai-responses'])) {
     return 'openai-responses';
   }
   if (

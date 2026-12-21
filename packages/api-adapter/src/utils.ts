@@ -29,13 +29,14 @@ export interface ParsedSseEvent {
   data: string;
 }
 
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 export function parseJsonObject(body: Uint8Array | string): Record<string, unknown> | null {
   try {
     const parsed = JSON.parse(typeof body === 'string' ? body : decoder.decode(body)) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return null;
-    }
-    return parsed as Record<string, unknown>;
+    return isRecord(parsed) ? parsed : null;
   } catch {
     return null;
   }

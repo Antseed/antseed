@@ -144,6 +144,9 @@ describe('untranslatableRequest — native-only conversation content', () => {
     ['openai-responses', { input: [{ type: 'function_call', call_id: 'c1', name: 'read', namespace: 'fs', arguments: '{}' }] }, 'input'],
     ['openai-responses', { input: [{ role: 'user', content: [{ type: 'input_image', file_id: 'file_1' }] }] }, 'input'],
     ['openai-responses', { input: [{ role: 'user', content: [{ type: 'input_file', file_id: 'file_1' }] }] }, 'input'],
+    ['openai-responses', { input: [{ role: 'user', content: [{ type: 'input_file', file_data: 'data:application/pdf;base64,JVBERi0=' }] }] }, 'input'],
+    ['openai-responses', { input: [{ type: 'function_call_output', call_id: 'c1', output: [{ type: 'input_text', text: 'ok' }] }] }, 'input'],
+    ['openai-responses', { input: [{ type: 'function_call_output', call_id: 'c1', output: [{ type: 'input_image', image_url: 'https://example.com/a.png' }] }] }, 'input'],
     ['openai-responses', { input: [{ role: 'assistant', content: [{ type: 'refusal', refusal: 'no' }] }] }, 'input'],
     ['anthropic-messages', { messages: [{ role: 'user', content: [{ type: 'container_upload', file_id: 'f1' }] }] }, 'messages'],
     ['anthropic-messages', { messages: [{ role: 'assistant', content: [{ type: 'compaction', content: 'summary' }] }] }, 'messages'],
@@ -152,8 +155,11 @@ describe('untranslatableRequest — native-only conversation content', () => {
     ['anthropic-messages', { messages: [{ role: 'assistant', content: [{ type: 'web_search_tool_result', tool_use_id: 'st1', content: [] }] }] }, 'messages'],
     ['anthropic-messages', { messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'file', file_id: 'file_1' } }] }] }, 'messages'],
     ['anthropic-messages', { messages: [{ role: 'user', content: [{ type: 'document', source: { type: 'file', file_id: 'file_1' } }] }] }, 'messages'],
+    ['anthropic-messages', { messages: [{ role: 'user', content: [{ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0=' } }] }] }, 'messages'],
     ['anthropic-messages', { messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: [{ type: 'document', source: { type: 'file', file_id: 'file_1' } }] }] }] }, 'messages'],
+    ['anthropic-messages', { messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } }] }] }] }, 'messages'],
     ['openai-chat-completions', { messages: [{ role: 'function', name: 'f', content: 'ok' }] }, 'messages'],
+    ['openai-chat-completions', { messages: [{ role: 'tool', tool_call_id: 'c1', content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png' } }] }] }, 'messages'],
     ['openai-chat-completions', { messages: [{ role: 'assistant', content: null, function_call: { name: 'f', arguments: '{}' } }] }, 'messages'],
     ['openai-chat-completions', { messages: [{ role: 'assistant', audio: { id: 'audio_1' } }] }, 'messages'],
     ['openai-chat-completions', { messages: [{ role: 'assistant', content: null, refusal: 'cannot comply' }] }, 'messages'],
@@ -161,6 +167,7 @@ describe('untranslatableRequest — native-only conversation content', () => {
     ['openai-chat-completions', { messages: [{ role: 'assistant', tool_calls: [{ id: 'c1', type: 'custom', custom: { name: 'patch', input: 'x' } }] }] }, 'messages'],
     ['openai-chat-completions', { messages: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data: 'AA==', format: 'wav' } }] }] }, 'messages'],
     ['openai-chat-completions', { messages: [{ role: 'user', content: [{ type: 'file', file: { file_id: 'file_1' } }] }] }, 'messages'],
+    ['openai-chat-completions', { messages: [{ role: 'user', content: [{ type: 'file', file: { file_data: 'data:application/pdf;base64,JVBERi0=' } }] }] }, 'messages'],
   ])('refuses %s %j as %s', (from, extra, expectedParam) => {
     const req = makeRequest(from, baseBody(from, extra));
     for (const to of OTHER_TARGETS[from]) {
@@ -228,14 +235,11 @@ describe('untranslatableRequest — tools, tool_choice, and real-world compatibi
       ],
       tool_choice: { type: 'auto' },
     }));
-    const inlineDocsAndStrict = makeRequest('openai-chat-completions', baseBody('openai-chat-completions', {
-      messages: [{
-        role: 'user',
-        content: [
-          { type: 'image_url', image_url: { url: 'https://example.com/a.png', detail: 'high' } },
-          { type: 'file', file: { file_data: 'data:application/pdf;base64,JVBERi0=' } },
-        ],
-      }],
+    const imageDetailAndStrict = makeRequest('openai-chat-completions', baseBody('openai-chat-completions', {
+      messages: [
+        { role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png', detail: 'high' } }] },
+        { role: 'tool', tool_call_id: 'c1', content: [{ type: 'text', text: 'tool text result' }] },
+      ],
       tools: [{ type: 'function', function: { name: 'search', strict: true, parameters: { type: 'object' } } }],
       response_format: { type: 'json_object' },
       max_completion_tokens: 128,
@@ -249,12 +253,46 @@ describe('untranslatableRequest — tools, tool_choice, and real-world compatibi
     for (const [from, req] of [
       ['openai-responses', codex],
       ['anthropic-messages', claudeCode],
-      ['openai-chat-completions', inlineDocsAndStrict],
+      ['openai-chat-completions', imageDetailAndStrict],
       ['openai-responses', toolsDisabled],
     ] as const) {
       for (const to of OTHER_TARGETS[from]) {
         expect(untranslatableRequest(from, to, req)).toBeNull();
       }
+    }
+  });
+
+  it('refuses inline file attachments and structured tool outputs on cross-protocol transform while keeping native passthrough intact', () => {
+    const inlineFileChat = makeRequest('openai-chat-completions', baseBody('openai-chat-completions', {
+      messages: [{
+        role: 'user',
+        content: [{ type: 'file', file: { file_data: 'data:application/pdf;base64,JVBERi0=' } }],
+      }],
+    }));
+    const textArrayToolOut = makeRequest('openai-responses', baseBody('openai-responses', {
+      input: [
+        { type: 'function_call', call_id: 'c1', name: 'read', arguments: '{}' },
+        { type: 'function_call_output', call_id: 'c1', output: [{ type: 'input_text', text: 'hello' }] },
+      ],
+    }));
+    const imageToolOut = makeRequest('openai-responses', baseBody('openai-responses', {
+      input: [
+        { type: 'function_call', call_id: 'c1', name: 'snap', arguments: '{}' },
+        { type: 'function_call_output', call_id: 'c1', output: [{ type: 'input_image', image_url: 'https://example.com/a.png' }] },
+      ],
+    }));
+
+    for (const [from, req] of [
+      ['openai-chat-completions', inlineFileChat],
+      ['openai-responses', textArrayToolOut],
+      ['openai-responses', imageToolOut],
+    ] as const) {
+      for (const to of OTHER_TARGETS[from]) {
+        expect(transformRequestWithOutcome(req, { from, to }).kind).toBe('native-only');
+        expect(transformRequest(req, { from, to })).toBeNull();
+      }
+      const native = transformRequest(req, { from, to: from });
+      expect(native?.request.body).toEqual(req.body);
     }
   });
 

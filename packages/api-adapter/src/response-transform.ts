@@ -14,6 +14,7 @@ import {
   endedWithoutAnswer,
   extractErrorMessage,
   headerValue,
+  isRecord,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
   parseJsonObject,
@@ -282,10 +283,6 @@ function frameErrorOf(parsed: Record<string, unknown>, eventName: string | null)
     return fields;
   }
   return null;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
 function renderCanonicalResponseStream(
