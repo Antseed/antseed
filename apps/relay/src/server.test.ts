@@ -133,11 +133,29 @@ describe('RelayServer bridge', () => {
   });
 
   it('refuses to dial discovered hostnames that resolve to private or RFC 8215 NAT64 ranges', async () => {
-    for (const rebindPeer of [DISCOVERED_REBIND_HOST_PEER, DISCOVERED_REBIND_NAT64_PEER]) {
-      const ws = new WebSocket(`ws://127.0.0.1:${relayPort}/bridge/${rebindPeer}`);
-      await once(ws, 'open'); // literal check passes (hostname), guard fires at DNS lookup
-      const [code] = await once(ws, 'close');
-      expect(code, rebindPeer).toBe(1011);
+    const cases = [
+      { peer: DISCOVERED_REBIND_HOST_PEER, expectedReason: 'resolved to blocked address 127.0.0.1' },
+      { peer: DISCOVERED_REBIND_NAT64_PEER, expectedReason: 'resolved to blocked address 64:ff9b:1::1' },
+    ];
+    for (const { peer, expectedReason } of cases) {
+      const closed = await new Promise<{ code: number; reason: string }>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${relayPort}/bridge/${peer}`);
+        const timer = setTimeout(() => {
+          ws.terminate();
+          reject(new Error(`timed out waiting for bridge close (${peer})`));
+        }, 2_000);
+        ws.once('close', (code, reason) => {
+          clearTimeout(timer);
+          resolve({ code, reason: reason.toString() });
+        });
+        ws.once('error', (err) => {
+          clearTimeout(timer);
+          ws.terminate();
+          reject(err);
+        });
+      });
+      expect(closed.code, peer).toBe(1011);
+      expect(closed.reason, peer).toContain(expectedReason);
     }
   });
 

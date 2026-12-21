@@ -128,12 +128,13 @@ describe('SellerCache DHT signaling isolation', () => {
     });
     await cache.poll();
 
+    const lookupSpy = vi.fn(async () => [{ address: '127.0.0.1', family: 4 as const }]);
     const relay = new RelayServer(cache, {
       port: 0,
       maxBridgesPerIp: 4,
       tcpConnectTimeoutMs: 2_000,
       idleTimeoutMs: 60_000,
-      lookupFn: async () => [{ address: '127.0.0.1', family: 4 }],
+      lookupFn: lookupSpy,
     });
     await relay.start();
     const relayPort = relay.address().port;
@@ -167,11 +168,25 @@ describe('SellerCache DHT signaling isolation', () => {
       );
       expect(dialedTargets).toEqual([]);
 
-      const rebindWs = new WebSocket(`ws://127.0.0.1:${relayPort}/bridge/${REBIND_ADVERTISED_PEER}`);
-      const rebindClosed = once(rebindWs, 'close');
-      await once(rebindWs, 'open');
-      const [code] = await rebindClosed;
-      expect(code).toBe(1011);
+      const rebindClose = await new Promise<{ code: number; reason: string }>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${relayPort}/bridge/${REBIND_ADVERTISED_PEER}`);
+        const timer = setTimeout(() => {
+          ws.terminate();
+          reject(new Error('timed out waiting for DNS-rebind bridge close'));
+        }, 2_000);
+        ws.once('close', (code, reason) => {
+          clearTimeout(timer);
+          resolve({ code, reason: reason.toString() });
+        });
+        ws.once('error', (err) => {
+          clearTimeout(timer);
+          ws.terminate();
+          reject(err);
+        });
+      });
+      expect(rebindClose.code).toBe(1011);
+      expect(rebindClose.reason).toContain('resolved to blocked address 127.0.0.1');
+      expect(lookupSpy).toHaveBeenCalledWith('split-horizon.seller.example', { all: true });
       expect(dialedTargets).toEqual([
         { host: 'split-horizon.seller.example', port: 6882 },
       ]);
