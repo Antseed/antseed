@@ -642,6 +642,11 @@ export function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+/** Whether an Anthropic tool `type` names a standard client-executed function tool. */
+export function isAnthropicClientToolType(type: unknown): boolean {
+  return type == null || type === 'custom';
+}
+
 function toStringContentBlock(block: Record<string, unknown>): string {
   if ((block.type === 'text' || block.type === 'input_text') && typeof block.text === 'string') {
     return block.text;

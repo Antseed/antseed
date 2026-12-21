@@ -96,6 +96,7 @@ describe('untranslatableRequest — native-only parameters', () => {
     ['openai-responses', { top_logprobs: 3 }, 'top_logprobs'],
     ['openai-responses', { moderation: 'strict' }, 'moderation'],
     ['openai-responses', { grammar: 'root ::= "ok"' }, 'grammar'],
+    ['openai-responses', { text: { format: { type: 'json_schema', name: 'out', schema: { type: 'object' } } } }, 'text.format'],
     ['openai-responses', { max_output_tokens: 0 }, 'max_output_tokens'],
     ['anthropic-messages', { thread: { type: 'continue' } }, 'thread'],
     ['anthropic-messages', { thread: { previous_message_id: 'msg_1' } }, 'thread'],
@@ -104,6 +105,8 @@ describe('untranslatableRequest — native-only parameters', () => {
     ['anthropic-messages', { inference_geo: 'us' }, 'inference_geo'],
     ['anthropic-messages', { mcp_servers: [{ name: 'docs', url: 'https://example.com' }] }, 'mcp_servers'],
     ['anthropic-messages', { context_management: { edits: [{ type: 'clear_tool_uses_20250919' }] } }, 'context_management.edits'],
+    ['anthropic-messages', { output_config: { format: { type: 'json_schema', schema: { type: 'object' } } } }, 'output_config.format'],
+    ['anthropic-messages', { output_format: { type: 'json_schema', schema: { type: 'object' } } }, 'output_format'],
     ['anthropic-messages', { top_k: 40 }, 'top_k'],
     ['anthropic-messages', { grammar: 'root ::= "ok"' }, 'grammar'],
     ['anthropic-messages', { max_tokens: 0 }, 'max_tokens'],
@@ -121,6 +124,7 @@ describe('untranslatableRequest — native-only parameters', () => {
     ['openai-chat-completions', { frequency_penalty: -0.2 }, 'frequency_penalty'],
     ['openai-chat-completions', { moderation: true }, 'moderation'],
     ['openai-chat-completions', { grammar: 'root ::= "ok"' }, 'grammar'],
+    ['openai-chat-completions', { response_format: { type: 'json_object' } }, 'response_format'],
     ['openai-chat-completions', { max_completion_tokens: 0 }, 'max_completion_tokens'],
     ['openai-chat-completions', { max_tokens: 0 }, 'max_tokens'],
   ])('refuses %s %j as %s', (from, extra, expectedParam) => {
@@ -216,7 +220,7 @@ describe('untranslatableRequest — tools, tool_choice, and real-world compatibi
         { type: 'web_search' },
       ],
       tool_choice: 'auto',
-      text: { format: { type: 'json_schema', name: 'out', schema: { type: 'object' } } },
+      text: { format: { type: 'text' } },
     }));
     const claudeCode = makeRequest('anthropic-messages', baseBody('anthropic-messages', {
       context_management: {
@@ -241,7 +245,7 @@ describe('untranslatableRequest — tools, tool_choice, and real-world compatibi
         { role: 'tool', tool_call_id: 'c1', content: [{ type: 'text', text: 'tool text result' }] },
       ],
       tools: [{ type: 'function', function: { name: 'search', strict: true, parameters: { type: 'object' } } }],
-      response_format: { type: 'json_object' },
+      response_format: { type: 'text' },
       max_completion_tokens: 128,
       max_tokens: 0,
     }));
@@ -262,7 +266,42 @@ describe('untranslatableRequest — tools, tool_choice, and real-world compatibi
     }
   });
 
-  it('refuses inline file attachments and structured tool outputs on cross-protocol transform while keeping native passthrough intact', () => {
+  it('drops optional Anthropic server-hosted tools during translation instead of emitting client functions', () => {
+    const req = makeRequest('anthropic-messages', baseBody('anthropic-messages', {
+      tools: [
+        { type: 'web_search_20250305', name: 'web_search', max_uses: 3 },
+        { name: 'get_weather', description: 'Weather lookup', input_schema: { type: 'object' } },
+      ],
+      tool_choice: { type: 'auto' },
+    }));
+
+    const chat = transformRequest(req, { from: 'anthropic-messages', to: 'openai-chat-completions' });
+    expect(chat).not.toBeNull();
+    const chatBody = JSON.parse(new TextDecoder().decode(chat?.request.body)) as {
+      tools?: Array<{ type: string; function?: { name?: string } }>;
+    };
+    expect(chatBody.tools?.map((tool) => tool.function?.name)).toEqual(['get_weather']);
+
+    const responses = transformRequest(req, { from: 'anthropic-messages', to: 'openai-responses' });
+    expect(responses).not.toBeNull();
+    const responsesBody = JSON.parse(new TextDecoder().decode(responses?.request.body)) as {
+      tools?: Array<{ type: string; name?: string }>;
+    };
+    expect(responsesBody.tools?.map((tool) => tool.name)).toEqual(['get_weather']);
+
+    const forced = makeRequest('anthropic-messages', baseBody('anthropic-messages', {
+      tools: [
+        { type: 'web_search_20250305', name: 'web_search' },
+        { name: 'get_weather', input_schema: { type: 'object' } },
+      ],
+      tool_choice: { type: 'tool', name: 'web_search' },
+    }));
+    for (const to of OTHER_TARGETS['anthropic-messages']) {
+      expect(transformRequestWithOutcome(forced, { from: 'anthropic-messages', to }).kind).toBe('native-only');
+    }
+  });
+
+  it('refuses inline files, structured tool outputs, and structured-output constraints cross-protocol while keeping native passthrough intact', () => {
     const inlineFileChat = makeRequest('openai-chat-completions', baseBody('openai-chat-completions', {
       messages: [{
         role: 'user',
@@ -281,11 +320,23 @@ describe('untranslatableRequest — tools, tool_choice, and real-world compatibi
         { type: 'function_call_output', call_id: 'c1', output: [{ type: 'input_image', image_url: 'https://example.com/a.png' }] },
       ],
     }));
+    const chatResponseFormat = makeRequest('openai-chat-completions', baseBody('openai-chat-completions', {
+      response_format: { type: 'json_object' },
+    }));
+    const responsesTextFormat = makeRequest('openai-responses', baseBody('openai-responses', {
+      text: { format: { type: 'json_schema', name: 'out', schema: { type: 'object' } } },
+    }));
+    const messagesOutputFormat = makeRequest('anthropic-messages', baseBody('anthropic-messages', {
+      output_config: { format: { type: 'json_schema', schema: { type: 'object' } } },
+    }));
 
     for (const [from, req] of [
       ['openai-chat-completions', inlineFileChat],
       ['openai-responses', textArrayToolOut],
       ['openai-responses', imageToolOut],
+      ['openai-chat-completions', chatResponseFormat],
+      ['openai-responses', responsesTextFormat],
+      ['anthropic-messages', messagesOutputFormat],
     ] as const) {
       for (const to of OTHER_TARGETS[from]) {
         expect(transformRequestWithOutcome(req, { from, to }).kind).toBe('native-only');

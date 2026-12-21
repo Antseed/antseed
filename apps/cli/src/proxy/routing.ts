@@ -607,16 +607,17 @@ export function nativeOnlyRouteRefusal(
   explicitProvider: string | null,
   translationCheck: NonNullable<RoutePlanOptions['translationCheck']>,
   serviceFilterMode: ServiceFilterMode = 'strict',
+  requiredParameters: readonly string[] = [],
 ): UntranslatableRequest | null {
   if (!requestProtocol) return null
   let refusal: UntranslatableRequest | null = null
   for (const peer of peers) {
-    if (resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode, translationCheck })) {
+    if (resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode, requiredParameters, translationCheck })) {
       return null
     }
     if (!refusal) {
-      const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode })
-      if (plan?.selection?.requiresTransform) {
+      const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode, requiredParameters })
+      if (plan?.selection?.requiresTransform && findMissingRouteParameters(peer, plan, plan.serviceId ?? requestedService, requiredParameters).length === 0) {
         refusal = translationCheck(plan.selection.targetProtocol)
       }
     }

@@ -10031,6 +10031,28 @@ test('native-only routing: pinned seller refuses translated-only routes with 400
   }))
   assert.equal(pinnedPolicyBlocked.statusCode, 403, pinnedPolicyBlocked.body)
   assert.equal(JSON.parse(pinnedPolicyBlocked.body).error.code, 'peer_not_allowed')
+
+  // When requiredParameters would already disqualify a translated route, keep 422 required_capability_unavailable on both automatic and pinned paths.
+  const chatOnlyProxy = makeBuyerProxyWithPeers([chatOnly], [chatOnly], permissiveRouter())
+  ;(chatOnlyProxy as any)._node.sendRequest = async () => {
+    sent += 1
+    throw new Error('must not dispatch')
+  }
+  const autoCapability = await invokeProxy(chatOnlyProxy, makeProxyRequest({
+    path: '/v1/responses',
+    body: { model: 'model-a', input: 'hi', previous_response_id: 'resp_0' },
+    headers: { 'x-antseed-required-parameters': 'image' },
+  }))
+  assert.equal(autoCapability.statusCode, 422, autoCapability.body)
+  assert.equal(JSON.parse(autoCapability.body).error.code, 'required_capability_unavailable')
+
+  const pinnedCapability = await invokeProxy(chatOnlyProxy, makeProxyRequest({
+    path: '/v1/responses',
+    body: { model: 'model-a', input: 'hi', previous_response_id: 'resp_0' },
+    headers: { 'x-antseed-pin-peer': chatOnly.peerId, 'x-antseed-required-parameters': 'image' },
+  }))
+  assert.equal(pinnedCapability.statusCode, 422, pinnedCapability.body)
+  assert.equal(JSON.parse(pinnedCapability.body).error.code, 'required_capability_unavailable')
   assert.equal(sent, 0)
 })
 

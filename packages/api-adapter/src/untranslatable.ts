@@ -1,6 +1,6 @@
 import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
 import { GENERATION_PATHS, isTranslatedProtocol, type TranslatedProtocol } from './detect.js';
-import { isNonEmptyString, isRecord, parseJsonObject } from './utils.js';
+import { isAnthropicClientToolType, isNonEmptyString, isRecord, parseJsonObject } from './utils.js';
 
 export interface UntranslatableRequest {
   from: ServiceApiProtocol;
@@ -22,11 +22,12 @@ const RESPONSES_NATIVE_ITEMS = new Set([
   'mcp_approval_response',
 ]);
 
-// Explicit allowlist of Responses non-client tool types allowed through under `tool_choice: 'auto'`
-// (matching existing `main` behavior; Anthropic server-hosted tools are allowlisted in
-// `isAnthropicAutoDroppableTool` below). Every other non-client tool type (e.g. `image_generation`,
-// `namespace`, `mcp`, `code_interpreter`, `file_search`, `computer_use_preview`, Anthropic
-// `bash_*`/`text_editor_*`/`computer_*`/`memory_*`) fails closed as native-only.
+// Explicit allowlist of non-client tool types dropped under `tool_choice: 'auto'`
+// (Anthropic server-hosted tools are allowlisted in `isAnthropicAutoDroppableTool` below and
+// skipped by `normalizeAnthropicTools`). Every other non-client tool type (e.g.
+// `image_generation`, `namespace`, `mcp`, `code_interpreter`, `file_search`,
+// `computer_use_preview`, Anthropic `bash_*`/`text_editor_*`/`computer_*`/`memory_*`) fails
+// closed as native-only.
 const RESPONSES_AUTO_DROPPABLE_TOOLS = new Set([
   'custom',
   'web_search',
@@ -69,6 +70,9 @@ function unsupportedParameter(from: TranslatedProtocol, fields: Fields): string 
     if (typeof fields.top_logprobs === 'number' && fields.top_logprobs > 0) return 'top_logprobs';
     if (fields.moderation != null) return 'moderation';
     if (fields.grammar != null) return 'grammar';
+    if (isRecord(fields.text) && isRecord(fields.text.format) && fields.text.format.type !== 'text') {
+      return 'text.format';
+    }
     if (fields.max_output_tokens === 0) return 'max_output_tokens';
     return null;
   }
@@ -90,6 +94,10 @@ function unsupportedParameter(from: TranslatedProtocol, fields: Fields): string 
     ) {
       return 'context_management.edits';
     }
+    if (isRecord(fields.output_config) && isRecord(fields.output_config.format) && fields.output_config.format.schema != null) {
+      return 'output_config.format';
+    }
+    if (fields.output_format != null) return 'output_format';
     if (fields.top_k != null) return 'top_k';
     if (fields.grammar != null) return 'grammar';
     if (fields.max_tokens === 0) return 'max_tokens';
@@ -110,6 +118,7 @@ function unsupportedParameter(from: TranslatedProtocol, fields: Fields): string 
   if (typeof fields.frequency_penalty === 'number' && fields.frequency_penalty !== 0) return 'frequency_penalty';
   if (fields.moderation != null) return 'moderation';
   if (fields.grammar != null) return 'grammar';
+  if (isRecord(fields.response_format) && fields.response_format.type !== 'text') return 'response_format';
   if (fields.max_completion_tokens === 0) return 'max_completion_tokens';
   if (typeof fields.max_completion_tokens !== 'number' && fields.max_tokens === 0) return 'max_tokens';
   return null;
@@ -214,7 +223,7 @@ function unsupportedTools(from: TranslatedProtocol, fields: Fields): string | nu
 
   const active = records(fields.tools);
   const isClientTool = (tool: Fields): boolean =>
-    messages ? (tool.type == null || tool.type === 'custom') : tool.type === 'function';
+    messages ? isAnthropicClientToolType(tool.type) : tool.type === 'function';
   const clientToolName = (tool: Fields): string | null => {
     if (!isClientTool(tool)) return null;
     const name = !messages && !responses && isRecord(tool.function) ? tool.function.name : tool.name;

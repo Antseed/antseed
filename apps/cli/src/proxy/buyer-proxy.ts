@@ -5049,19 +5049,22 @@ export class BuyerProxy {
       const allowedModels = selection.allowedModels
       // The router may only recommend destinations the buyer's own policies allow.
       const findCandidates = (sourcePeers: PeerInfo[], check?: RoutePlanOptions['translationCheck']) =>
-        withServiceCatalogMemo(() => eligibleRouterCandidates(
-          request,
-          sourcePeers,
-          requiredParameters,
-          this._routingPreferences,
-          (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
-            && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer, check)
-            && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
-          { preferFreeRoutes: freeOnly, ...(check ? { translationCheck: check } : {}) },
-        ))
+        filterAllowedRouterModels(
+          withServiceCatalogMemo(() => eligibleRouterCandidates(
+            request,
+            sourcePeers,
+            requiredParameters,
+            this._routingPreferences,
+            (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
+              && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer, check)
+              && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
+            { preferFreeRoutes: freeOnly, ...(check ? { translationCheck: check } : {}) },
+          )),
+          allowedModels,
+        )
       const translatedRefusalFor = (sourcePeers: PeerInfo[]): UntranslatableRequest | null => {
         if (!requestProtocol) return null
-        for (const candidate of filterAllowedRouterModels(findCandidates(sourcePeers), allowedModels)) {
+        for (const candidate of findCandidates(sourcePeers)) {
           const plan = resolvePeerRoutePlan(candidate.peer, requestProtocol, candidate.serviceId, candidate.provider, {
             preferFreeRoutes: freeOnly,
             requiredParameters,
@@ -5076,16 +5079,16 @@ export class BuyerProxy {
       let waitedForDiscovery = false
       let currentPeers = peers
       let candidates = findCandidates(currentPeers, translationCheck)
-      if (filterAllowedRouterModels(candidates, allowedModels).length === 0) {
+      if (candidates.length === 0) {
         let nativeOnly = translatedRefusalFor(currentPeers)
         if (nativeOnly && this._initialDiscoveryRunning()) {
           waitedForDiscovery = true
           currentPeers = await this._waitForInitialDiscovery(
-            (found) => filterAllowedRouterModels(findCandidates(found, translationCheck), allowedModels).length > 0,
+            (found) => findCandidates(found, translationCheck).length > 0,
             signal,
           )
           candidates = findCandidates(currentPeers, translationCheck)
-          if (filterAllowedRouterModels(candidates, allowedModels).length === 0) {
+          if (candidates.length === 0) {
             if (this._initialDiscoveryRunning()) {
               writeDispatchFailure(res, this._discoveryInProgressFailure(null))
               return
@@ -5624,7 +5627,7 @@ export class BuyerProxy {
           }))
         }
         const nativeOnly = modelPeers.length === 0
-          ? nativeOnlyRouteRefusal(discoveredPeers, requestProtocol, requestedService, explicitProvider, translationCheck)
+          ? nativeOnlyRouteRefusal(discoveredPeers, requestProtocol, requestedService, explicitProvider, translationCheck, 'strict', routeRequiredParameters)
           : null
         if (nativeOnly) {
           if (this._initialDiscoveryRunning()) {
@@ -5968,11 +5971,31 @@ export class BuyerProxy {
     if (routingPeers.length === 0) {
       const pinnedPeer = discoveredPeers.find((peer) => peer.peerId.toLowerCase() === pinnedPeerId)
       const nativeOnly = pinnedPeer
-        ? nativeOnlyRouteRefusal([pinnedPeer], requestProtocol, requestedService, explicitProvider, translationCheck, 'lenient')
+        ? nativeOnlyRouteRefusal([pinnedPeer], requestProtocol, requestedService, explicitProvider, translationCheck, 'lenient', requiredParameters)
         : null
       if (nativeOnly) {
         log(`Pinned peer ${pinnedPeerId.slice(0, 12)}... refused: ${nativeOnly.message}`)
         return nativeOnlyFailure(requestProtocol, nativeOnly)
+      }
+      if (pinnedPeer && requiredParameters.length > 0) {
+        const translatedPlan = resolvePeerRoutePlan(pinnedPeer, requestProtocol, requestedService, explicitProvider, {
+          ...pinnedRouteOptions,
+          translationCheck: undefined,
+        })
+        if (translatedPlan) {
+          const serviceId = translatedPlan.serviceId ?? requestedService
+          const missing = findMissingRouteParameters(pinnedPeer, translatedPlan, serviceId, requiredParameters)
+          if (missing.length > 0) {
+            return dispatchFailure(422, { 'content-type': 'application/json' }, JSON.stringify({
+              error: {
+                type: 'required_capability_unavailable',
+                code: 'required_capability_unavailable',
+                message: `Pinned seller does not advertise required parameter(s) for model "${serviceId ?? 'unknown'}": ${missing.join(', ')}.`,
+                param: REQUIRED_PARAMETERS_HEADER,
+              },
+            }))
+          }
+        }
       }
       const protocolLabel = requestProtocol ? `protocol=${requestProtocol}` : 'protocol=unknown'
       const providerLabel = explicitProvider ? `provider=${explicitProvider}` : 'provider=auto'
