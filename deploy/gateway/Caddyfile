@@ -1,0 +1,16 @@
+# Antseed gateway over HTTPS (compose.yaml). Every path is proxied, including the
+# console at /console, which sets its own CSP and frame headers.
+{$ANTSEED_GATEWAY_DOMAIN} {
+	header Strict-Transport-Security "max-age=31536000"
+	# The gateway logs, rate-limits and audits by client address: drop a
+	# client-sent Cf-Connecting-Ip and X-Forwarded-For so only the address
+	# Caddy saw reaches it (reverse_proxy then sets X-Forwarded-For itself).
+	request_header -Cf-Connecting-Ip
+	request_header -X-Forwarded-For
+	reverse_proxy 127.0.0.1:8379 {
+		flush_interval -1
+		# While the gateway restarts, new requests wait for it instead of failing.
+		lb_try_duration 75s
+		lb_try_interval 250ms
+	}
+}

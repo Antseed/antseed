@@ -1,0 +1,43 @@
+# Antseed gateway behind Caddy, which gets and renews its HTTPS certificate.
+#
+#   ANTSEED_GATEWAY_DOMAIN=gateway.example.com docker compose up -d
+#
+# The domain's DNS record must point at this machine, with ports 80 and 443 open.
+# Caddy shares the gateway's network, so the gateway listens on 127.0.0.1 only and
+# trusts the client address and https that Caddy forwards, as on the server installer.
+# See https://antseed.com/docs/gateway/docker.
+
+services:
+  gateway:
+    image: ghcr.io/antseed/gateway:${ANTSEED_VERSION:-latest}
+    command: ["gateway", "start", "--host", "127.0.0.1"]
+    environment:
+      ANTSEED_GATEWAY_PUBLIC_URL: https://${ANTSEED_GATEWAY_DOMAIN:?set ANTSEED_GATEWAY_DOMAIN}
+    volumes:
+      - antseed:/var/lib/antseed
+    # Caddy's ports: it runs in this service's network.
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    restart: unless-stopped
+    # Stopping lets requests in flight finish (up to a minute) before exiting.
+    stop_grace_period: 90s
+
+  caddy:
+    image: caddy:2
+    network_mode: service:gateway
+    depends_on:
+      - gateway
+    environment:
+      ANTSEED_GATEWAY_DOMAIN: ${ANTSEED_GATEWAY_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+
+volumes:
+  antseed:
+  caddy_data:
+  caddy_config:
