@@ -37,8 +37,8 @@ import { debugLog, debugWarn } from './debug.js';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
 import { parseResponseUsage } from './response-usage.js';
-import { usageForBilling } from './estimated-usage.js';
-import { computeCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
+import { boundCutOffUsage, clampBilledUsage, usageForBilling } from './estimated-usage.js';
+import { computeCostUsdc, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
 import { nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
@@ -133,16 +133,6 @@ export interface SelectedBillingRoute {
   tokenPricing?: ServicePricing;
   /** The service's announced video options, for pricing an omitted aspect ratio or audio setting. */
   videoOptions?: VideoOptions;
-}
-
-/** The output limit a chat, messages or responses request sets for itself, or 0. */
-function requestedMaxOutputTokens(body: Uint8Array): number {
-  const parsed = tryParseJsonObject(body);
-  for (const field of ['max_completion_tokens', 'max_tokens', 'max_output_tokens']) {
-    const value = parsed?.[field];
-    if (typeof value === 'number' && Number.isFinite(value) && value > 0) return Math.floor(value);
-  }
-  return 0;
 }
 
 function parsePaymentRequiredBody(body: Uint8Array): Record<string, unknown> | null {
@@ -1154,7 +1144,7 @@ export class BuyerPaymentNegotiator {
    */
   estimateCostFromPartialResponse(
     peer: BuyerPeerView,
-    request: { requestId: string; body: Uint8Array },
+    request: { requestId: string; body: Uint8Array; path?: string },
     partial: SerializedHttpResponse,
     service?: string,
   ): void {
@@ -1162,14 +1152,32 @@ export class BuyerPaymentNegotiator {
     const pricing = billingEntry?.tokenPricing
       ?? this._bpm.getSessionPricing(peer.peerId, service)
         ?? this._peerDefaultPricing(peer);
-    if (partial.statusCode >= 400 || !pricing || billingEntry?.unitModel || billingEntry?.requestFacts?.kind === 'video') return;
-    const outputTokens = Math.max(estimateTokensFromBytesSampled(partial.body), requestedMaxOutputTokens(request.body));
-    const costUsdc = computeCostUsdc(estimateTokensFromBytesSampled(request.body), outputTokens, pricing);
+    const serviceApiProtocol = billingEntry?.context.serviceApiProtocol;
+    if (
+      partial.statusCode >= 400
+      || !pricing
+      || billingEntry?.unitModel
+      || billingEntry?.requestFacts?.kind === 'video'
+      || serviceApiProtocol === 'openai-images'
+    ) {
+      return;
+    }
+    const { inputTokens, outputTokens } = boundCutOffUsage(request.body, partial.body, serviceApiProtocol, request.path);
+    const costUsdc = computeCostUsdc(inputTokens, outputTokens, pricing);
     debugLog(
       `[BuyerNegotiator] ${peer.peerId.slice(0, 12)}... may bill up to ${costUsdc} for ${request.requestId.slice(0, 8)}, ` +
       `cut off after ${partial.body.length}b`,
     );
-    this._bpm.recordDeliveredResponse(peer.peerId, request.requestId, { costUsdc, cutOff: true });
+    this._bpm.recordDeliveredResponse(peer.peerId, request.requestId, {
+      costUsdc,
+      cutOff: true,
+      service,
+      usage: {
+        inputTokens: BigInt(inputTokens),
+        cachedInputTokens: 0n,
+        outputTokens: BigInt(outputTokens),
+      },
+    });
   }
 
   estimateCostFromResponse(
@@ -1179,6 +1187,8 @@ export class BuyerPaymentNegotiator {
     requestId?: string,
     /** The body the request was sent with: a chat answer with no usage figure is priced by the same estimate the seller bills. */
     requestBody?: Uint8Array,
+    /** Request HTTP path used as a buyer-side fallback protocol lock if billing context was absent or already cleared. */
+    requestPath?: string,
   ): void {
     // Post-response cost estimation feeds the next SpendingAuth. Token pricing
     // stays on computeCostUsdc; image unit billing is an optional surcharge.
@@ -1212,6 +1222,19 @@ export class BuyerPaymentNegotiator {
       }
       return;
     }
+    if (response.statusCode >= 400) {
+      this._bpm.recordAndPersistTokens(peer.peerId, 0, 0);
+      return;
+    }
+    const serviceApiProtocol = billingEntry?.context.serviceApiProtocol;
+    const isImageProtocol = serviceApiProtocol === 'openai-images';
+    const imageFacts = isImageProtocol && requestFacts?.kind === 'image'
+      ? {
+        promptTokens: requestFacts.image.promptTokens ?? 0,
+        inputImages: requestFacts.image.inputImages ?? 0,
+        outputImages: requestFacts.image.requestedImages ?? 1,
+      }
+      : undefined;
     let unitBilling: FinalUnitBillingResult | null = null;
     if (unitModel && billingEntry && requestFacts) {
       try {
@@ -1221,10 +1244,20 @@ export class BuyerPaymentNegotiator {
         if (requestId) {
           this._bpm.recordObservedUnitUsage(requestId, observed.usage);
         }
+        const boundedObserved = clampBilledUsage(
+          observed.tokenUsage,
+          requestBody,
+          response.body,
+          {
+            ...(imageFacts ? { imageFacts } : {}),
+            ...(serviceApiProtocol ? { protocol: serviceApiProtocol } : {}),
+            ...(requestPath ? { requestPath } : {}),
+          },
+        ).usage;
         this._bpm.recordAndPersistTokens(
           peer.peerId,
-          observed.tokenUsage.inputTokens,
-          observed.tokenUsage.outputTokens,
+          boundedObserved.inputTokens,
+          boundedObserved.outputTokens,
         );
         debugWarn(
           `[BuyerNegotiator] Refusing payment authorization for unpriceable response from ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`,
@@ -1235,8 +1268,31 @@ export class BuyerPaymentNegotiator {
     if (unitBilling && requestId) {
       this._bpm.recordObservedUnitUsage(requestId, unitBilling.usage);
     }
-    const usage = unitBilling?.tokenUsage
+    const resolvedImageFacts = imageFacts
+      ? {
+        ...imageFacts,
+        outputImages: unitBilling?.usage.units.output_images ?? imageFacts.outputImages,
+      }
+      : undefined;
+    const rawUsage = unitBilling?.tokenUsage
       ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
+    const { usage, clamped } = clampBilledUsage(
+      rawUsage,
+      requestBody,
+      response.body,
+      {
+        ...(resolvedImageFacts ? { imageFacts: resolvedImageFacts } : {}),
+        ...(serviceApiProtocol ? { protocol: serviceApiProtocol } : {}),
+        ...(requestPath ? { requestPath } : {}),
+      },
+    );
+    if (clamped) {
+      const rawIn = Math.max(rawUsage.inputTokens, rawUsage.freshInputTokens + rawUsage.cachedInputTokens);
+      debugWarn(
+        `[BuyerNegotiator] Clamped reported usage for ${peer.peerId.slice(0, 12)}...: ` +
+        `in=${rawIn}->${usage.inputTokens} cached=${rawUsage.cachedInputTokens}->${usage.cachedInputTokens} out=${rawUsage.outputTokens}->${usage.outputTokens}`,
+      );
+    }
     const pricing = billingEntry?.tokenPricing
       ?? this._bpm.getSessionPricing(peer.peerId, service)
         ?? this._peerDefaultPricing(peer);
@@ -1250,7 +1306,7 @@ export class BuyerPaymentNegotiator {
     // What the seller may charge for this response, with its NeedAuth or
     // through the buyer's own signing before a close. An error answer is not a
     // delivered response: nothing is owed for it, either way.
-    if (requestId && response.statusCode < 400) this._bpm.recordDeliveredResponse(peer.peerId, requestId, {
+    if (requestId) this._bpm.recordDeliveredResponse(peer.peerId, requestId, {
       costUsdc,
       service,
       usage: {
@@ -1260,7 +1316,7 @@ export class BuyerPaymentNegotiator {
         ...(unitBilling ? { unitUsage: unitBilling.usage } : {}),
       },
     });
-    if (response.statusCode < 400) this._lastResponseCost.set(peer.peerId, {
+    this._lastResponseCost.set(peer.peerId, {
       costUsdc,
       inputTokens: BigInt(usage.inputTokens),
       outputTokens: BigInt(usage.outputTokens),

@@ -38,7 +38,6 @@ import {
 import {
   estimateCostFromBytes,
   computeCostUsdc,
-  computeUsageCostUsdc,
   type ServicePricing,
 } from './pricing.js';
 import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUnitV1, UnitBillingUsage } from '@antseed/protocol/billing';
@@ -127,6 +126,43 @@ export interface BuyerPaymentConfig {
 
 /** A wire cost that is a positive integer; malformed values are judged later, where they are caught. */
 /** Why a NeedAuth for a colony-pool request must not be signed, or null when it may be judged as usual. */
+const MAX_SAFE_TOKEN_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const MAX_UNRECORDED_ZERO_COST_INPUT_TOKENS = 32_768n;
+const MAX_UNRECORDED_ZERO_COST_OUTPUT_TOKENS = 8_192n;
+
+function parseStrictNonNegativeBigInt(value: string | undefined): bigint | null {
+  if (value === undefined) return 0n;
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  return BigInt(trimmed);
+}
+
+function safeTokenCostUsdc(
+  freshInputTokens: bigint,
+  outputTokens: bigint,
+  pricing: ServicePricing,
+  cachedInputTokens = 0n,
+): bigint | null {
+  if (
+    freshInputTokens < 0n || outputTokens < 0n || cachedInputTokens < 0n
+    || freshInputTokens > MAX_SAFE_TOKEN_BIGINT
+    || outputTokens > MAX_SAFE_TOKEN_BIGINT
+    || cachedInputTokens > MAX_SAFE_TOKEN_BIGINT
+  ) {
+    return null;
+  }
+  const cachedPrice = pricing.cachedInputUsdPerMillion ?? pricing.inputUsdPerMillion;
+  const costUsd = (
+    Number(freshInputTokens) * pricing.inputUsdPerMillion
+    + Number(cachedInputTokens) * cachedPrice
+    + Number(outputTokens) * pricing.outputUsdPerMillion
+  ) / 1_000_000;
+  if (!Number.isFinite(costUsd) || costUsd * 1_000_000 > Number.MAX_SAFE_INTEGER) return null;
+  return computeCostUsdc(Number(freshInputTokens), Number(outputTokens), pricing, Number(cachedInputTokens));
+}
+
+const minBigInt = (a: bigint, b: bigint): bigint => (a < b ? a : b);
+
 function workerDeliveryProblem(
   delivery: WorkerDelivery,
   payload: NeedAuthPayload,
@@ -140,12 +176,17 @@ function workerDeliveryProblem(
   if (delivery.state === 'pending') return 'the worker\'s answer was not verified in time';
   if (delivery.state === 'failed' || !delivery.usage) return 'the worker\'s answer did not verify';
   const usage = delivery.usage;
-  const input = BigInt(payload.inputTokens ?? '0');
-  const cached = BigInt(payload.cachedInputTokens ?? '0');
-  const output = BigInt(payload.outputTokens ?? '0');
+  const input = parseStrictNonNegativeBigInt(payload.inputTokens);
+  const cached = parseStrictNonNegativeBigInt(payload.cachedInputTokens);
+  const output = parseStrictNonNegativeBigInt(payload.outputTokens);
+  const explicitFresh = payload.freshInputTokens != null ? parseStrictNonNegativeBigInt(payload.freshInputTokens) : undefined;
+  const claimedCost = payload.lastRequestCost != null ? parseStrictNonNegativeBigInt(payload.lastRequestCost) : undefined;
+  if (input === null || cached === null || output === null || explicitFresh === null || claimedCost === null) {
+    return 'malformed numeric field in NeedAuth';
+  }
   // The fresh count the cost checks below price, derived the same way they derive it.
-  const fresh = payload.freshInputTokens != null
-    ? BigInt(payload.freshInputTokens)
+  const fresh = explicitFresh !== undefined
+    ? explicitFresh
     : cached > 0n ? (input > cached ? input - cached : 0n) : input;
   // The worker's counts are read as the seller bills them, where fresh is the input less its cache hits.
   const authenticatedFresh = usage.inputTokens > usage.cachedInputTokens ? usage.inputTokens - usage.cachedInputTokens : 0n;
@@ -160,9 +201,12 @@ function workerDeliveryProblem(
   }
   // A token-billed request's cost is capped by the authenticated usage itself, priced as the
   // seller bills it, without the tolerance an estimate gets. Unit-billed costs are judged as usual.
-  if (pricing && !unitBilled && payload.lastRequestCost != null) {
-    const allowed = computeUsageCostUsdc(usage, pricing);
-    if (BigInt(payload.lastRequestCost) > allowed) {
+  if (pricing && !unitBilled && claimedCost !== undefined) {
+    const allowed = safeTokenCostUsdc(authenticatedFresh, usage.outputTokens, pricing, usage.cachedInputTokens);
+    if (allowed === null) {
+      return 'worker authenticated usage exceeds priceable range';
+    }
+    if (claimedCost > allowed) {
       return `billed cost ${payload.lastRequestCost} exceeds ${allowed} for the worker's authenticated usage`;
     }
   }
@@ -927,11 +971,25 @@ export class BuyerPaymentManager {
       || delivery.state !== 'verified') return;
     const usage = delivery.usage;
     const pricing = this.getRequestBilling(requestId)?.tokenPricing ?? this.getSessionPricing(sellerPeerId, record.service);
+    const authenticatedFresh = usage.inputTokens > usage.cachedInputTokens
+      ? usage.inputTokens - usage.cachedInputTokens
+      : 0n;
     const authenticated = pricing
-      ? computeUsageCostUsdc(usage, pricing)
+      ? safeTokenCostUsdc(authenticatedFresh, usage.outputTokens, pricing, usage.cachedInputTokens)
       : usage.inputTokens + usage.outputTokens + usage.cachedInputTokens > 0n ? record.costUsdc : 0n;
-    record.costUsdc = authenticated < record.costUsdc ? authenticated : record.costUsdc;
-    record.usage = { inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens, outputTokens: usage.outputTokens };
+    const withinUsageBounds = !record.usage || (
+      usage.inputTokens <= record.usage.inputTokens
+      && usage.cachedInputTokens <= usage.inputTokens
+      && usage.outputTokens <= record.usage.outputTokens
+    );
+    if (authenticated !== null && authenticated <= record.costUsdc) {
+      record.costUsdc = authenticated;
+      if (withinUsageBounds) {
+        record.usage = { inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens, outputTokens: usage.outputTokens };
+      }
+    } else if (!record.usage && authenticated !== null) {
+      record.usage = { inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens, outputTokens: usage.outputTokens };
+    }
   }
 
   private _getCeiling(sellerPeerId: string): bigint {
@@ -2119,14 +2177,26 @@ export class BuyerPaymentManager {
       );
     }
     // A colony-pool request is priced from the usage the worker authenticated, not reported counts.
-    const responseStats: PerRequestResponseStats = workerDelivery?.usage
+    // When the buyer's ledger already recorded bounded usage for this requestId, keep those bounds.
+    const ledgerRecordForStats = stats.requestId != null
+      ? this._requestLedgers.get(sellerPeerId)?.get(stats.requestId)
+      : undefined;
+    const boundedRecordUsage = ledgerRecordForStats?.usage;
+    const responseStats: PerRequestResponseStats = boundedRecordUsage
       ? {
         ...stats,
-        reportedInputTokens: workerDelivery.usage.inputTokens,
-        reportedCachedInputTokens: workerDelivery.usage.cachedInputTokens,
-        reportedOutputTokens: workerDelivery.usage.outputTokens,
+        reportedInputTokens: boundedRecordUsage.inputTokens,
+        reportedCachedInputTokens: boundedRecordUsage.cachedInputTokens,
+        reportedOutputTokens: boundedRecordUsage.outputTokens,
       }
-      : stats;
+      : workerDelivery?.usage
+        ? {
+          ...stats,
+          reportedInputTokens: workerDelivery.usage.inputTokens,
+          reportedCachedInputTokens: workerDelivery.usage.cachedInputTokens,
+          reportedOutputTokens: workerDelivery.usage.outputTokens,
+        }
+        : stats;
     const session = this.getActiveSession(sellerPeerId);
     if (!session) {
       throw buyerFault(
@@ -2162,11 +2232,11 @@ export class BuyerPaymentManager {
       estimatedCachedInputTokens = responseStats.reportedCachedInputTokens ?? 0n;
       estimatedOutputTokens = responseStats.reportedOutputTokens ?? 0n;
       const freshInputTokens = estimatedCachedInputTokens > 0n
-        ? BigInt(Math.max(0, Number(estimatedInputTokens) - Number(estimatedCachedInputTokens)))
+        ? (estimatedInputTokens > estimatedCachedInputTokens ? estimatedInputTokens - estimatedCachedInputTokens : 0n)
         : estimatedInputTokens;
       const pricing = requestBilling.tokenPricing ?? this.getSessionPricing(sellerPeerId, responseStats.service);
       const tokenCost = pricing
-        ? computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(estimatedCachedInputTokens))
+        ? (safeTokenCostUsdc(freshInputTokens, estimatedOutputTokens, pricing, estimatedCachedInputTokens) ?? 0n)
         : 0n;
       const unitCost = validateUnitNormalizedCost(unitBillingModel, requestBilling.context, responseStats.unitUsage);
       buyerEstimatedRequestCost = tokenCost + unitCost;
@@ -2181,15 +2251,14 @@ export class BuyerPaymentManager {
       // For cost estimation, reportedInputTokens is normalized to total logical
       // input tokens (fresh + cached), so split fresh by subtracting cached.
       const freshInputTokens = cachedInputTokens > 0n
-        ? BigInt(Math.max(0, Number(estimatedInputTokens) - Number(cachedInputTokens)))
+        ? (estimatedInputTokens > cachedInputTokens ? estimatedInputTokens - cachedInputTokens : 0n)
         : estimatedInputTokens;
       // Compute cost from reported tokens using service-specific pricing
       // (a worker's at the request's own pricing, as NeedAuth checks it).
       const pricing = (workerUsage ? requestBilling?.tokenPricing : undefined)
         ?? this.getSessionPricing(sellerPeerId, responseStats.service);
       if (pricing) {
-        const cost = computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(cachedInputTokens));
-        buyerEstimatedRequestCost = cost;
+        buyerEstimatedRequestCost = safeTokenCostUsdc(freshInputTokens, estimatedOutputTokens, pricing, cachedInputTokens) ?? 0n;
       } else if (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost > 0n) {
         // No local pricing available (e.g. after buyer restart before session pricing is restored).
         // Use seller's claimed cost for verifiedCost accumulation so _maxSignable can grow.
@@ -2454,7 +2523,16 @@ export class BuyerPaymentManager {
       debugWarn(`[BuyerPayment] NeedAuth for unknown channel ${payload.channelId.slice(0, 18)}... — ignoring`);
       return false;
     }
-    if (payload.currentAcceptedCumulative != null) this._recordSellerAccepted(sellerPeerId, session.sessionId, BigInt(payload.currentAcceptedCumulative));
+    const currentAcceptedCumulative = payload.currentAcceptedCumulative != null
+      ? parseStrictNonNegativeBigInt(payload.currentAcceptedCumulative)
+      : undefined;
+    if (currentAcceptedCumulative === null) {
+      debugWarn(`[BuyerPayment] NeedAuth rejected: invalid currentAcceptedCumulative "${payload.currentAcceptedCumulative}"`);
+      return false;
+    }
+    if (currentAcceptedCumulative !== undefined) {
+      this._recordSellerAccepted(sellerPeerId, session.sessionId, currentAcceptedCumulative);
+    }
 
     if (this.isRequestCovered(sellerPeerId, payload.requestId)) {
       debugWarn(
@@ -2488,7 +2566,11 @@ export class BuyerPaymentManager {
       }
     }
 
-    const requiredCumulativeAmount = BigInt(payload.requiredCumulativeAmount);
+    const requiredCumulativeAmount = parseStrictNonNegativeBigInt(payload.requiredCumulativeAmount);
+    if (requiredCumulativeAmount === null) {
+      debugWarn(`[BuyerPayment] NeedAuth rejected: invalid requiredCumulativeAmount "${payload.requiredCumulativeAmount}"`);
+      return false;
+    }
     const currentCumulative = this._cumulativeAmount.get(sellerPeerId) ?? 0n;
 
     // A cost counts toward verified cost only for a request the buyer holds an
@@ -2499,6 +2581,9 @@ export class BuyerPaymentManager {
     const ledger = this._requestLedgers.get(sellerPeerId);
     let record = payload.lastRequestCost != null && payload.requestId ? ledger?.get(payload.requestId) : undefined;
     if (record?.costCounted) record = undefined;
+    let zeroCostRecordUsage: DeliveredResponse['usage'] | undefined;
+    let zeroCostRecordCutOff = false;
+    let hadZeroCostRecord = false;
     if (hasPositiveCost(payload.lastRequestCost) && !record) {
       debugWarn(
         `[BuyerPayment] Refusing NeedAuth from ${sellerPeerId.slice(0, 12)}... claiming a cost for request ` +
@@ -2516,7 +2601,11 @@ export class BuyerPaymentManager {
       record = undefined;
     } else if (record?.costUsdc === 0n) {
       // Both sides put no cost on it: nothing is owed for it, and a worker
-      // answer priced at zero is done (it holds no worker slot).
+      // answer priced at zero is done (it holds no worker slot). Preserve its
+      // buyer-verified usage and cutOff flag so honest zero-cost attribution keeps accurate counts.
+      zeroCostRecordUsage = record.usage;
+      zeroCostRecordCutOff = Boolean(record.cutOff);
+      hadZeroCostRecord = true;
       ledger!.delete(payload.requestId!);
       this._retireWorkerDeliveryIfPaid(sellerPeerId, payload.requestId);
       record = undefined;
@@ -2533,7 +2622,7 @@ export class BuyerPaymentManager {
       // same authorization, no higher. A post-response NeedAuth is not
       // answered this way: its authorization is usually still in flight.
       const catchUpPrompt = payload.lastRequestCost == null && payload.billingUsage == null;
-      if (catchUpPrompt && payload.currentAcceptedCumulative != null && BigInt(payload.currentAcceptedCumulative) < currentCumulative) {
+      if (catchUpPrompt && currentAcceptedCumulative !== undefined && currentAcceptedCumulative < currentCumulative) {
         debugLog(
           `[BuyerPayment] NeedAuth stale but seller accepted ${payload.currentAcceptedCumulative} < signed ${currentCumulative} — resending`,
         );
@@ -2551,9 +2640,9 @@ export class BuyerPaymentManager {
     let acceptedVideoSeconds = 0n;
     let acceptedInputCharacters = 0n;
     let verifiedCostDelta = 0n;
-    const reportedInputTokens = BigInt(payload.inputTokens ?? '0');
-    const reportedCachedInputTokens = BigInt(payload.cachedInputTokens ?? '0');
-    const reportedOutputTokens = BigInt(payload.outputTokens ?? '0');
+    const reportedInputTokens = parseStrictNonNegativeBigInt(payload.inputTokens) ?? 0n;
+    const reportedCachedInputTokens = parseStrictNonNegativeBigInt(payload.cachedInputTokens) ?? 0n;
+    const reportedOutputTokens = parseStrictNonNegativeBigInt(payload.outputTokens) ?? 0n;
 
     const unitBillingModel = requestBilling?.unitModel;
 
@@ -2562,17 +2651,28 @@ export class BuyerPaymentManager {
       // Image billingUsage is surcharge evidence only. Token cost is still
       // recomputed from the token fields and service pricing below.
       try {
-        const sellerTotalCost = BigInt(payload.lastRequestCost ?? '0');
+        const sellerTotalCost = parseStrictNonNegativeBigInt(payload.lastRequestCost);
+        if (sellerTotalCost === null) {
+          throw new Error(`Invalid lastRequestCost "${payload.lastRequestCost}"`);
+        }
         const sellerFreshExplicit = payload.freshInputTokens != null
-          ? BigInt(payload.freshInputTokens)
-          : null;
-        const freshIn = sellerFreshExplicit ?? (reportedCachedInputTokens > 0n
-          ? BigInt(Math.max(0, Number(reportedInputTokens) - Number(reportedCachedInputTokens)))
-          : reportedInputTokens);
+          ? parseStrictNonNegativeBigInt(payload.freshInputTokens)
+          : undefined;
+        if (sellerFreshExplicit === null) {
+          throw new Error(`Invalid freshInputTokens "${payload.freshInputTokens}"`);
+        }
+        const freshIn = sellerFreshExplicit !== undefined
+          ? sellerFreshExplicit
+          : (reportedCachedInputTokens > 0n
+            ? (reportedInputTokens > reportedCachedInputTokens ? reportedInputTokens - reportedCachedInputTokens : 0n)
+            : reportedInputTokens);
         const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
-        const tokenEstimate = pricing
-          ? computeCostUsdc(Number(freshIn), Number(reportedOutputTokens), pricing, Number(reportedCachedInputTokens))
-          : 0n;
+        let tokenEstimate = 0n;
+        if (pricing) {
+          const computed = safeTokenCostUsdc(freshIn, reportedOutputTokens, pricing, reportedCachedInputTokens);
+          if (computed === null) throw new Error('Token counts exceed priceable range');
+          tokenEstimate = computed;
+        }
         let acceptedUnitCost = 0n;
         if (!requestBilling || !unitBillingModel) {
           if (sellerTotalCost > 0n) {
@@ -2624,8 +2724,12 @@ export class BuyerPaymentManager {
         debugWarn(`[BuyerPayment] NeedAuth billingUsage rejected: ${err instanceof Error ? err.message : err}`);
         return false;
       }
-    } else if (payload.lastRequestCost) {
-      const sellerCost = BigInt(payload.lastRequestCost);
+    } else if (payload.lastRequestCost != null) {
+      const sellerCost = parseStrictNonNegativeBigInt(payload.lastRequestCost);
+      if (sellerCost === null) {
+        debugWarn(`[BuyerPayment] NeedAuth rejected: invalid lastRequestCost "${payload.lastRequestCost}"`);
+        return false;
+      }
       if (sellerCost > 0n && unitBillingModel && isUnitBilledProtocol(buyerBillingContext?.serviceApiProtocol)) {
         debugWarn(
           `[BuyerPayment] NeedAuth rejected: positive unit cost omitted verifiable billingUsage`,
@@ -2641,17 +2745,27 @@ export class BuyerPaymentManager {
       // Anthropic: input_tokens excludes cached). Fall back to OpenAI-style
       // subtraction for older sellers that don't emit the field.
       const sellerFreshExplicit = payload.freshInputTokens != null
-        ? BigInt(payload.freshInputTokens)
-        : null;
+        ? parseStrictNonNegativeBigInt(payload.freshInputTokens)
+        : undefined;
+      if (sellerFreshExplicit === null) {
+        debugWarn(`[BuyerPayment] NeedAuth rejected: invalid freshInputTokens "${payload.freshInputTokens}"`);
+        return false;
+      }
 
       // Use the buyer's own knowledge of which service it requested, not the seller's claim.
       // A malicious seller could set service to a more expensive model to inflate the ceiling.
       const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
       if (pricing && sellerCost > 0n) {
-        const freshIn = sellerFreshExplicit ?? (sellerCached > 0n
-          ? BigInt(Math.max(0, Number(sellerIn) - Number(sellerCached)))
-          : sellerIn);
-        const buyerEstimate = computeCostUsdc(Number(freshIn), Number(sellerOut), pricing, Number(sellerCached));
+        const freshIn = sellerFreshExplicit !== undefined
+          ? sellerFreshExplicit
+          : (sellerCached > 0n
+            ? (sellerIn > sellerCached ? sellerIn - sellerCached : 0n)
+            : sellerIn);
+        const buyerEstimate = safeTokenCostUsdc(freshIn, sellerOut, pricing, sellerCached);
+        if (buyerEstimate === null) {
+          debugWarn(`[BuyerPayment] NeedAuth rejected: token counts exceed priceable range`);
+          return false;
+        }
         const maxAcceptable = BigInt(Math.ceil(Number(buyerEstimate) * this._costTolerance));
         if (buyerEstimate <= 0n && sellerCost > 0n && isUnitBilledProtocol(buyerBillingContext?.serviceApiProtocol)) {
           debugWarn(
@@ -2685,7 +2799,8 @@ export class BuyerPaymentManager {
     const verifiableCost = record
       ? BigInt(Math.ceil(Number(record.costUsdc) * this._costToleranceFor(requestBilling)))
       : 0n;
-    if (verifiedCostDelta > verifiableCost) {
+    const claimCappedByRecord = verifiedCostDelta > verifiableCost;
+    if (claimCappedByRecord) {
       debugWarn(
         `[BuyerPayment] NeedAuth from ${sellerPeerId.slice(0, 12)}... claims ${verifiedCostDelta} for request ${payload.requestId}; ` +
         `the buyer's own cost for it is ${record?.costUsdc ?? 0n}: counting ${verifiableCost}`,
@@ -2693,6 +2808,34 @@ export class BuyerPaymentManager {
       verifiedCostDelta = verifiableCost;
       if (acceptedServiceCost > verifiableCost) acceptedServiceCost = verifiableCost;
     }
+    const resolveAttributedTokens = (): { inputTokens: bigint; cachedInputTokens: bigint; outputTokens: bigint } => {
+      const verifiedUsage = record?.usage ?? zeroCostRecordUsage;
+      if (verifiedUsage) {
+        if (record?.cutOff || zeroCostRecordCutOff) {
+          const inputTokens = minBigInt(reportedInputTokens, verifiedUsage.inputTokens);
+          const cachedInputTokens = minBigInt(reportedCachedInputTokens, inputTokens);
+          const outputTokens = minBigInt(reportedOutputTokens, verifiedUsage.outputTokens);
+          return { inputTokens, cachedInputTokens, outputTokens };
+        }
+        return {
+          inputTokens: verifiedUsage.inputTokens,
+          cachedInputTokens: verifiedUsage.cachedInputTokens,
+          outputTokens: verifiedUsage.outputTokens,
+        };
+      }
+      if (claimCappedByRecord) return { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 0n };
+      if (!record) {
+        const inputTokens = minBigInt(reportedInputTokens, MAX_UNRECORDED_ZERO_COST_INPUT_TOKENS);
+        const cachedInputTokens = minBigInt(reportedCachedInputTokens, inputTokens);
+        const outputTokens = minBigInt(reportedOutputTokens, MAX_UNRECORDED_ZERO_COST_OUTPUT_TOKENS);
+        return { inputTokens, cachedInputTokens, outputTokens };
+      }
+      return {
+        inputTokens: reportedInputTokens,
+        cachedInputTokens: minBigInt(reportedCachedInputTokens, reportedInputTokens),
+        outputTokens: reportedOutputTokens,
+      };
+    };
     // Cap at overdraft limit: verifiedCost + maxPerRequestUsdc, then at reserve ceiling.
     // This prevents a malicious seller from claiming a small cost but requesting the full reserve.
     const previousVerifiedCost = this._verifiedCost.get(sellerPeerId) ?? 0n;
@@ -2727,11 +2870,12 @@ export class BuyerPaymentManager {
     const accountForResponseWithoutFullAdvance = async (): Promise<void> => {
       if (!record) return;
       const counted = [[payload.requestId!, verifiedCostDelta] as const];
-      const usage = record.usage ?? {
-        inputTokens: reportedInputTokens,
-        cachedInputTokens: reportedCachedInputTokens,
-        outputTokens: reportedOutputTokens,
-        ...(payload.billingUsage ? { unitUsage: unitUsageFromReport(payload.billingUsage) } : {}),
+      const tokens = resolveAttributedTokens();
+      const usage = {
+        ...tokens,
+        ...(record.usage?.unitUsage
+          ? { unitUsage: record.usage.unitUsage }
+          : payload.billingUsage ? { unitUsage: unitUsageFromReport(payload.billingUsage) } : {}),
       };
       const usageMeta = this._advanceByResponse(this._metadata.get(sellerPeerId), record.service ?? buyerService, usage, verifiedCostDelta);
       const credit = this._creditWorkers(sellerPeerId, usageMeta, 0n, counted, currentCumulative);
@@ -2834,9 +2978,13 @@ export class BuyerPaymentManager {
     const serviceAmountDelta = acceptedServiceCost > 0n
       ? (acceptedServiceCost < signedDelta ? acceptedServiceCost : signedDelta)
       : 0n;
-    // Attribution only — never cost; mirrors signPerRequestAuth.
-    let attributedInputTokens = reportedInputTokens;
-    let attributedOutputTokens = reportedOutputTokens;
+    // Attribution only — never cost; mirrors signPerRequestAuth. Prefer the
+    // buyer's recorded bounded usage whenever present (taking min(reported, bound)
+    // on cut-off records so honest lower counts are kept), and bound unrecorded frames.
+    const attributed = resolveAttributedTokens();
+    let attributedInputTokens = attributed.inputTokens;
+    const attributedCachedInputTokens = attributed.cachedInputTokens;
+    let attributedOutputTokens = attributed.outputTokens;
     if (acceptedOutputImages > 0n) {
       attributedOutputTokens += acceptedOutputImages * OUTPUT_IMAGE_TOKEN_EQUIVALENT;
       if (attributedInputTokens <= 0n) {
@@ -2849,7 +2997,7 @@ export class BuyerPaymentManager {
       normalizeRequestUsageDelta({
         amount: serviceAmountDelta,
         inputTokens: attributedInputTokens,
-        cachedInputTokens: reportedCachedInputTokens,
+        cachedInputTokens: attributedCachedInputTokens,
         outputTokens: attributedOutputTokens,
         requests: 1n,
         outputImages: acceptedOutputImages,
@@ -2879,7 +3027,7 @@ export class BuyerPaymentManager {
       requestId: payload.requestId ?? null,
       amountUsdc: signedDelta.toString(),
       inputTokens: (deliveredResponse ? attributedInputTokens : 0n).toString(),
-      cachedInputTokens: (deliveredResponse ? reportedCachedInputTokens : 0n).toString(),
+      cachedInputTokens: (deliveredResponse ? attributedCachedInputTokens : 0n).toString(),
       outputTokens: (deliveredResponse ? attributedOutputTokens : 0n).toString(),
       outputImages: (deliveredResponse ? acceptedOutputImages : 0n).toString(),
     });
@@ -2892,10 +3040,12 @@ export class BuyerPaymentManager {
     // settleable before topUp is allowed). Also proactively send the top-up
     // once the signed cumulative reaches the buyer's remaining-headroom
     // threshold; the seller may defer it until the contract gate is satisfied.
-    // Only a NeedAuth that reports a request's delivered cost is done with its
-    // billing context; a catch-up or headroom prompt may name a request that is
-    // still being served.
-    if (payload.requestId && deliveredResponse) this.clearRequestBilling(payload.requestId);
+    // Only a NeedAuth that matched an actually recorded response is done with
+    // its billing context; a premature zero-cost NeedAuth (in-flight or during
+    // a 402 retry window) must not clear request billing before delivery.
+    if (payload.requestId && deliveredResponse && (record != null || hadZeroCostRecord)) {
+      this.clearRequestBilling(payload.requestId);
+    }
     return needsTopUp || this._needsTopUp(sellerPeerId);
   }
 
@@ -3405,18 +3555,23 @@ export class BuyerPaymentManager {
     const session = this.getActiveSession(sellerPeerId);
     if (!session) return;
 
+    const safeNonNegative = (value: number): number => (
+      Number.isFinite(value) && value > 0 ? Math.min(Math.floor(value), Number.MAX_SAFE_INTEGER) : 0
+    );
+    const safeInput = safeNonNegative(inputTokens);
+    const safeOutput = safeNonNegative(outputTokens);
     const prev = this._responseTokenTotals.get(sellerPeerId) ?? {
-      input: Number(session.tokensDelivered),
-      output: Number(session.previousConsumption),
+      input: safeNonNegative(Number(session.tokensDelivered)),
+      output: safeNonNegative(Number(session.previousConsumption)),
       requests: session.requestCount,
     };
     debugLog(
-      `[BuyerPayment] recordTokens: thisReq in=${inputTokens} out=${outputTokens} | ` +
+      `[BuyerPayment] recordTokens: thisReq in=${safeInput} out=${safeOutput} | ` +
       `prevTotal in=${prev.input} out=${prev.output} reqs=${prev.requests}`,
     );
     const totals = {
-      input: prev.input + inputTokens,
-      output: prev.output + outputTokens,
+      input: safeNonNegative(prev.input + safeInput),
+      output: safeNonNegative(prev.output + safeOutput),
       requests: prev.requests + 1,
     };
     this._responseTokenTotals.set(sellerPeerId, totals);

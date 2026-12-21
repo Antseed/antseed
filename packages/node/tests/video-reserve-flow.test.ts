@@ -85,7 +85,7 @@ interface Harness {
   send(request: SerializedHttpRequest, stream?: { onResponseStart(): void; onResponseChunk(chunk: SerializedHttpResponseChunk): void | Promise<void> }): ReturnType<BuyerRequestHandler['sendRequest']>;
   videoRequest(requestId: string, duration?: string): SerializedHttpRequest;
   retrieveRequest(requestId: string, queueId: string): SerializedHttpRequest;
-  chatRequest(requestId: string): SerializedHttpRequest;
+  chatRequest(requestId: string, maxTokens?: number): SerializedHttpRequest;
   settle(): Promise<void>;
   /** A fresh buyer payment manager on the same identity and channel store, as after a restart. */
   restartBuyer(): BuyerPaymentManager;
@@ -369,12 +369,12 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
       headers: { 'content-type': 'application/json', 'x-antseed-service': 'video-model', 'x-antseed-provider': 'venice', 'x-antseed-video-download': 'video-stream-v1' },
       body: Buffer.from(JSON.stringify({ model: 'video-model', queue_id: queueId })),
     });
-    const chatRequest = (requestId: string): SerializedHttpRequest => ({
+    const chatRequest = (requestId: string, maxTokens = 1000): SerializedHttpRequest => ({
       requestId,
       method: 'POST',
       path: '/v1/chat/completions',
       headers: { 'content-type': 'application/json', 'x-antseed-service': 'chat-model', 'x-antseed-provider': 'venice' },
-      body: Buffer.from(JSON.stringify({ model: 'chat-model', messages: [{ role: 'user', content: 'hi' }], max_tokens: 1000 })),
+      body: Buffer.from(JSON.stringify({ model: 'chat-model', messages: [{ role: 'user', content: 'hi' }], max_tokens: maxTokens })),
     });
 
     const sessionChannelId = () => {
@@ -2046,7 +2046,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
   it('a streamed chat the buyer receives in full is charged exactly once, at the cost both sides parse from the stream', async () => {
     const h = setup({ streamChat: streamedChat(2_000, undefined, ['chat-2']) });
     await openChannelWithChat(h);
-    const response = await h.buyerHandler.sendRequest(h.peer, h.chatRequest('chat-2'), { onResponseStart() {}, onResponseChunk() {} });
+    const response = await h.buyerHandler.sendRequest(h.peer, h.chatRequest('chat-2', 2_000), { onResponseStart() {}, onResponseChunk() {} });
     expect(response.statusCode).toBe(200);
     await h.settle();
     expect(spentOnSession(h)).toBe(CHAT_DELIVERED + 200_000n);
@@ -2059,7 +2059,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     // it must have recorded the response by the time the frame is judged, or every such claim would be refused.
     const h = setup({ coalesceFrames: true, streamChat: streamedChat(2_000, undefined, ['chat-2']) });
     await openChannelWithChat(h);
-    expect((await h.buyerHandler.sendRequest(h.peer, h.chatRequest('chat-2'), { onResponseStart() {}, onResponseChunk() {} })).statusCode).toBe(200);
+    expect((await h.buyerHandler.sendRequest(h.peer, h.chatRequest('chat-2', 2_000), { onResponseStart() {}, onResponseChunk() {} })).statusCode).toBe(200);
     const startedAt = Date.now();
     expect((await h.send(h.chatRequest('chat-3'))).statusCode).toBe(200);
     expect(Date.now() - startedAt, 'parked for the seller catch-up wait').toBeLessThan(4_500);
