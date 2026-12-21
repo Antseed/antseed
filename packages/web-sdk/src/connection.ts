@@ -11,10 +11,12 @@ import {
   CONNECTION_CAPABILITY_SIGNED_SDP_V1,
   ConnectionState,
   FrameDecoder,
+  INTRO_AUTH_MAX_SKEW_MS,
   MessageType,
   NonceReplayGuard,
   encodeFrame,
   toPeerId,
+  type ConnectionAuthEnvelope,
   type FramedMessage,
   type PeerId,
 } from '@antseed/protocol';
@@ -43,7 +45,10 @@ export interface ConnectionPathInfo {
 }
 
 export interface ConnectionOptions {
+  /** Timeout for the WebRTC signaling and DataChannel open phase (ms). Defaults to 30_000. */
   connectTimeoutMs?: number;
+  /** Timeout for local SDP offer creation and async offer/hello signing (ms). Defaults to 30_000. */
+  setupTimeoutMs?: number;
   /**
    * STUN/TURN servers: bare `stun:`/`turn:` URL strings, or full
    * RTCIceServer entries when TURN credentials are needed.
@@ -52,9 +57,12 @@ export interface ConnectionOptions {
   /** Pass 'relay' to force TURN-only paths (privacy: hides the client IP from the seller). */
   iceTransportPolicy?: RTCIceTransportPolicy;
   capabilities?: string[];
-  /** Expected seller peerId (40 hex chars) used to authenticate incoming SDP answers. */
+  /**
+   * Expected seller peerId (40 hex chars) used to authenticate incoming SDP answers.
+   * When set on `ClientOptions.connection`, also pins the client to this single seller.
+   */
   sellerPeerId?: PeerId | string;
-  /** Verified capabilities advertised by the seller, used to enforce signed SDP. */
+  /** Seller capability hints for this handshake. The signed-SDP flag requires a signed answer; the hint itself is not proof of seller support. */
   sellerCapabilities?: string[];
   /**
    * Require signed SDP answers (fail closed on unsigned or invalid signatures).
@@ -87,6 +95,10 @@ export type ConnectionInfo = ConnectionPathInfo;
 const DATA_CHANNEL_LABEL = 'antseed-data';
 const PING_INTERVAL_MS = 15_000;
 const MAX_MISSED_PONGS = 3;
+const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
+const DEFAULT_SETUP_TIMEOUT_MS = 30_000;
+const AUTH_DELIVERY_MARGIN_MS = 5_000;
+const MAX_OUTGOING_AUTH_AGE_MS = INTRO_AUTH_MAX_SKEW_MS - AUTH_DELIVERY_MARGIN_MS;
 const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
@@ -131,6 +143,15 @@ export function requiresSignedSdp(
     || sellerCapabilities?.includes(CONNECTION_CAPABILITY_SIGNED_SDP_V1) === true
     || options?.requireSignedSdp === true
   );
+}
+
+function assertAuthEnvelopeFresh(auth: ConnectionAuthEnvelope, label: string): void {
+  const skewMs = Math.abs(Date.now() - auth.ts);
+  if (skewMs > MAX_OUTGOING_AUTH_AGE_MS) {
+    throw new Error(
+      `signed ${label} expired before send (${skewMs}ms skew exceeds ${MAX_OUTGOING_AUTH_AGE_MS}ms budget)`,
+    );
+  }
 }
 
 function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -223,7 +244,8 @@ export class SellerConnection {
     env: RtcEnvironment,
     options: ConnectionOptions = {},
   ): Promise<SellerConnection> {
-    const connectTimeoutMs = options.connectTimeoutMs ?? 30_000;
+    const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    const setupTimeoutMs = options.setupTimeoutMs ?? DEFAULT_SETUP_TIMEOUT_MS;
     const requireSignedSdp = requiresSignedSdp(options);
     const explicitSellerPeerId = options.sellerPeerId !== undefined
       ? toPeerId(options.sellerPeerId.toLowerCase())
@@ -241,23 +263,22 @@ export class SellerConnection {
     if (callerSignal?.aborted) {
       throw abortSignalError(callerSignal);
     }
-    if (connectTimeoutMs <= 0) {
+    if (!Number.isFinite(setupTimeoutMs) || setupTimeoutMs <= 0) {
+      throw new Error(`connection setup timeout after ${setupTimeoutMs}ms`);
+    }
+    if (!Number.isFinite(connectTimeoutMs) || connectTimeoutMs <= 0) {
       throw new Error(`connection timeout after ${connectTimeoutMs}ms`);
     }
+
+    const replayGuard = options.replayGuard ?? new SdpNonceReplayGuard();
+    const capabilities = options.capabilities ? [...options.capabilities] : [...DEFAULT_CAPABILITIES];
+    const useV2Hello = options.helloAuthVersion === 2;
 
     const connectController = new AbortController();
     const signal = connectController.signal;
     const forwardCallerAbort = (): void => {
       connectController.abort(abortSignalError(callerSignal!));
     };
-    callerSignal?.addEventListener('abort', forwardCallerAbort, { once: true });
-    const deadlineTimer = setTimeout(() => {
-      connectController.abort(new Error(`connection timeout after ${connectTimeoutMs}ms`));
-    }, connectTimeoutMs);
-
-    const replayGuard = options.replayGuard ?? new SdpNonceReplayGuard();
-    const capabilities = options.capabilities ? [...options.capabilities] : [...DEFAULT_CAPABILITIES];
-    const useV2Hello = options.helloAuthVersion === 2;
 
     let pc: RTCPeerConnection | null = null;
     let dc: RTCDataChannel | null = null;
@@ -265,7 +286,6 @@ export class SellerConnection {
     let conn: SellerConnection | null = null;
     let failActiveConnect: ((err: Error) => void) | null = null;
     const onAbort = (): void => {
-      signaling?.close();
       if (failActiveConnect) {
         failActiveConnect(abortSignalError(signal));
       } else {
@@ -275,13 +295,20 @@ export class SellerConnection {
         try {
           pc?.close();
         } catch { /* already closed */ }
+        signaling?.close();
       }
     };
-    signal.addEventListener('abort', onAbort, { once: true });
+    let setupTimer: ReturnType<typeof setTimeout> | null = null;
+    let connectTimer: ReturnType<typeof setTimeout> | null = null;
 
     try {
-      // Prepare and sign the local SDP offer before opening the signaling bridge so a slow
-      // signer never burns the seller's initial-line or inbound WebRTC handshake timers.
+      callerSignal?.addEventListener('abort', forwardCallerAbort, { once: true });
+      signal.addEventListener('abort', onAbort, { once: true });
+      setupTimer = setTimeout(() => {
+        connectController.abort(new Error(`connection setup timeout after ${setupTimeoutMs}ms`));
+      }, setupTimeoutMs);
+      // Prepare and sign both the local SDP offer and hello before opening the signaling
+      // bridge so slow async signers never burn the seller's initial-line timer or WebRTC budget.
       const activePc = new env.RTCPeerConnection({
         iceServers: (options.iceServers ?? DEFAULT_ICE_SERVERS).map((server) =>
           typeof server === 'string' ? { urls: server } : server,
@@ -330,24 +357,7 @@ export class SellerConnection {
       const offerSdp = offer.sdp ?? '';
       const offerAuth = await raceWithAbort(buildSdpAuthEnvelope(signer, 'offer', offerSdp), signal);
       if (signal.aborted) throw abortSignalError(signal);
-      await raceWithAbort(activePc.setLocalDescription(offer), signal);
-      if (signal.aborted) throw abortSignalError(signal);
-
-      const activeSignaling = await SignalingSocket.connect(relayBridgeUrl, env.WebSocket, signal);
-      signaling = activeSignaling;
-      if (signal.aborted) {
-        activeSignaling.close();
-        throw abortSignalError(signal);
-      }
-      // Fail immediately if the relay/seller closes the signaling socket while signing `hello`.
-      activeSignaling.onClose = (reason) => {
-        if (!signal.aborted) {
-          connectController.abort(new Error(`signaling closed: ${reason}`));
-        }
-      };
-      if (activeSignaling.isClosed) {
-        throw new Error(`signaling closed: ${activeSignaling.closeReason ?? ''}`.trim());
-      }
+      assertAuthEnvelopeFresh(offerAuth, 'SDP offer');
       // Hello version is negotiated independently from signed-SDP enforcement so v1-hello
       // sellers that already advertise `transport.signed-sdp.v1` and sign answers interoperate.
       const hello = await raceWithAbort(
@@ -357,9 +367,30 @@ export class SellerConnection {
         signal,
       );
       if (signal.aborted) throw abortSignalError(signal);
+      assertAuthEnvelopeFresh(hello, 'hello');
+      assertAuthEnvelopeFresh(offerAuth, 'SDP offer');
+      await raceWithAbort(activePc.setLocalDescription(offer), signal);
+      if (signal.aborted) throw abortSignalError(signal);
+      assertAuthEnvelopeFresh(hello, 'hello');
+      assertAuthEnvelopeFresh(offerAuth, 'SDP offer');
+
+      clearTimeout(setupTimer);
+      setupTimer = null;
+      connectTimer = setTimeout(() => {
+        connectController.abort(new Error(`connection timeout after ${connectTimeoutMs}ms`));
+      }, connectTimeoutMs);
+
+      const activeSignaling = await SignalingSocket.connect(relayBridgeUrl, env.WebSocket, signal);
+      signaling = activeSignaling;
+      if (signal.aborted) {
+        activeSignaling.close();
+        throw abortSignalError(signal);
+      }
       if (activeSignaling.isClosed) {
         throw new Error(`signaling closed: ${activeSignaling.closeReason ?? ''}`.trim());
       }
+      assertAuthEnvelopeFresh(hello, 'hello');
+      assertAuthEnvelopeFresh(offerAuth, 'SDP offer');
 
       const activeConn = new SellerConnection(activePc, activeDc, activeSignaling);
       conn = activeConn;
@@ -418,6 +449,10 @@ export class SellerConnection {
       };
 
       const applyRemoteSdp = async (msg: Extract<SignalingMessage, { type: 'sdp' }>): Promise<void> => {
+        if (finalAnswerApplied) {
+          failConnect(new Error('unexpected sdp after final answer'));
+          return;
+        }
         if (typeof msg.sdp !== 'string' || typeof msg.descriptionType !== 'string') {
           failConnect(new Error('malformed sdp signaling message'));
           return;
@@ -451,6 +486,7 @@ export class SellerConnection {
         if (signal.aborted || isSignalingDone()) return;
         if (!verifiedForThisSdp) {
           hadUnauthenticatedSdp = true;
+          activeConn._authenticatedSdp = false;
         }
         await activePc.setRemoteDescription({
           type: msg.descriptionType,
@@ -546,7 +582,8 @@ export class SellerConnection {
       }
       throw error;
     } finally {
-      clearTimeout(deadlineTimer);
+      if (setupTimer !== null) clearTimeout(setupTimer);
+      if (connectTimer !== null) clearTimeout(connectTimer);
       callerSignal?.removeEventListener('abort', forwardCallerAbort);
       signal.removeEventListener('abort', onAbort);
     }

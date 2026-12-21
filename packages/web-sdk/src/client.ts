@@ -153,7 +153,6 @@ interface SessionWiring {
 interface PendingSession {
   promise: Promise<SessionWiring>;
   controller: AbortController;
-  cancelled: boolean;
 }
 
 export class AntseedWebClient {
@@ -393,11 +392,28 @@ export class AntseedWebClient {
     return new SellerSession(this, peerView);
   }
 
+  private configuredSellerPeerId(): PeerId | null {
+    return this.options.connection?.sellerPeerId !== undefined
+      ? toPeerId(this.options.connection.sellerPeerId.toLowerCase())
+      : null;
+  }
+
+  private assertAllowedSellerPeerId(peerId: PeerId): void {
+    const pinned = this.configuredSellerPeerId();
+    if (pinned !== null && pinned !== peerId) {
+      throw new Error(`Configured sellerPeerId ${pinned} does not match requested peer ${peerId}`);
+    }
+  }
+
+  private hasTrustedSignedSdpRequirement(peerId: PeerId): boolean {
+    return this.signedSdpPeers.has(peerId) || requiresSignedSdp(this.options.connection);
+  }
+
   private effectivePolicyForPeer(
     peerId: PeerId,
     sellerCapabilities?: string[],
   ): { effectiveCapabilities: string[] | undefined; needSignedSdp: boolean; trustedStrict: boolean } {
-    const trustedStrict = this.signedSdpPeers.has(peerId) || requiresSignedSdp(this.options.connection);
+    const trustedStrict = this.hasTrustedSignedSdpRequirement(peerId);
     const peerCapabilities = this.signedSdpPeers.has(peerId)
       ? mergeSellerCapabilities(sellerCapabilities, [CONNECTION_CAPABILITY_SIGNED_SDP_V1])
       : sellerCapabilities;
@@ -415,40 +431,37 @@ export class AntseedWebClient {
   /** @internal */
   async requireSession(peerId: PeerId, sellerCapabilities?: string[]): Promise<SessionWiring> {
     this.assertOpen();
+    const requestedPeerId = toPeerId(peerId.toLowerCase());
+    this.assertAllowedSellerPeerId(requestedPeerId);
     const { effectiveCapabilities, needSignedSdp, trustedStrict } = this.effectivePolicyForPeer(
-      peerId,
+      requestedPeerId,
       sellerCapabilities,
     );
 
-    const existing = this.sessions.get(peerId);
+    const existing = this.sessions.get(requestedPeerId);
     if (existing) {
       // Discovery hints apply to new connections only; never replace an open legacy session.
       if (existing.conn.isOpen && (!trustedStrict || existing.conn.authenticatedSdp)) {
         return existing;
       }
       existing.conn.close();
-      this.dropSession(peerId);
+      this.dropSession(requestedPeerId);
     }
 
-    const pending = this.sessionPromises.get(peerId);
+    const pending = this.sessionPromises.get(requestedPeerId);
     if (pending) {
       return pending.promise;
     }
 
     const controller = new AbortController();
-    const pendingEntry: PendingSession = {
-      promise: null as unknown as Promise<SessionWiring>,
-      controller,
-      cancelled: false,
-    };
-    const opening = this.openSession(peerId, effectiveCapabilities, needSignedSdp, pendingEntry);
-    pendingEntry.promise = opening;
-    this.sessionPromises.set(peerId, pendingEntry);
+    const opening = this.openSession(requestedPeerId, effectiveCapabilities, needSignedSdp, controller);
+    const pendingEntry: PendingSession = { promise: opening, controller };
+    this.sessionPromises.set(requestedPeerId, pendingEntry);
     try {
       return await opening;
     } finally {
-      if (this.sessionPromises.get(peerId) === pendingEntry) {
-        this.sessionPromises.delete(peerId);
+      if (this.sessionPromises.get(requestedPeerId)?.controller === controller) {
+        this.sessionPromises.delete(requestedPeerId);
       }
     }
   }
@@ -457,27 +470,25 @@ export class AntseedWebClient {
     peerId: PeerId,
     sellerCapabilities: string[] | undefined,
     enforcedSignedSdp: boolean,
-    pendingEntry: PendingSession,
+    controller: AbortController,
   ): Promise<SessionWiring> {
-    const { controller } = pendingEntry;
     const configuredSignal = this.options.connection?.signal;
     const forwardAbort = (): void => {
       controller.abort(configuredSignal?.reason);
     };
-    if (configuredSignal) {
-      if (configuredSignal.aborted) {
-        controller.abort(configuredSignal.reason);
-      } else {
-        configuredSignal.addEventListener('abort', forwardAbort, { once: true });
-      }
-    }
-
     const bridgeUrl = `${this.options.relayUrl.replace(/\/$/, '').replace(/^http/, 'ws')}/bridge/${peerId}`;
     let conn: SellerConnection;
     try {
+      if (configuredSignal) {
+        if (configuredSignal.aborted) {
+          controller.abort(configuredSignal.reason);
+        } else {
+          configuredSignal.addEventListener('abort', forwardAbort, { once: true });
+        }
+      }
       conn = await SellerConnection.connect(bridgeUrl, this.identity.wallet, this.env, {
         ...this.options.connection,
-        sellerPeerId: peerId,
+        ...(this.options.connection?.sellerPeerId === undefined ? { sellerPeerId: peerId } : {}),
         replayGuard: this.options.connection?.replayGuard ?? this.sdpReplayGuard,
         signal: controller.signal,
         ...(sellerCapabilities ? { sellerCapabilities } : {}),
@@ -489,12 +500,21 @@ export class AntseedWebClient {
       conn.close();
       throw new Error('AntseedWebClient is closed');
     }
-    if (pendingEntry.cancelled || controller.signal.aborted || this.sessionPromises.get(peerId) !== pendingEntry) {
+    if (controller.signal.aborted || this.sessionPromises.get(peerId)?.controller !== controller) {
       conn.close();
       throw abortSignalError(controller.signal);
     }
-    const { trustedStrict } = this.effectivePolicyForPeer(peerId, sellerCapabilities);
-    if ((enforcedSignedSdp || trustedStrict) && !conn.authenticatedSdp) {
+    if (!conn.isOpen) {
+      conn.close();
+      throw new Error(`Connection closed before session activation for peer ${peerId}`);
+    }
+    try {
+      this.assertAllowedSellerPeerId(peerId);
+    } catch (error) {
+      conn.close();
+      throw error;
+    }
+    if ((enforcedSignedSdp || this.hasTrustedSignedSdpRequirement(peerId)) && !conn.authenticatedSdp) {
       conn.close();
       throw new Error(`Seller ${peerId} requires signed SDP`);
     }
@@ -522,6 +542,9 @@ export class AntseedWebClient {
       if (this.sessions.get(peerId) === wiring) this.dropSession(peerId);
     };
     this.sessions.set(peerId, wiring);
+    if (this.sessionPromises.get(peerId)?.controller === controller) {
+      this.sessionPromises.delete(peerId);
+    }
     return wiring;
   }
 
@@ -612,7 +635,6 @@ export class AntseedWebClient {
     const pending = this.sessionPromises.get(peerId);
     if (!pending) return;
     this.sessionPromises.delete(peerId);
-    pending.cancelled = true;
     pending.controller.abort(error);
   }
 

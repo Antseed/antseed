@@ -45,6 +45,15 @@ export type RtcSignal<DescriptionType extends string = string> =
 export const MSG_SIGNING_DOMAIN = 'antseed-msg-v1:';
 
 export const INTRO_AUTH_MAX_SKEW_MS = 30_000;
+const MAX_REFUSAL_REASON_LEN = 256;
+
+/** Parse a `{ type: 'refused', reason? }` signaling message, truncating long reasons. */
+export function parseSignalingRefusal(message: unknown): { reason: string | undefined } | null {
+  if (!message || typeof message !== 'object' || Array.isArray(message)) return null;
+  const { type, reason } = message as { type?: unknown; reason?: unknown };
+  if (type !== 'refused') return null;
+  return { reason: typeof reason === 'string' ? reason.slice(0, MAX_REFUSAL_REASON_LEN) : undefined };
+}
 
 /** Bounded TTL cache tracking recently seen auth nonces per peer. */
 export class NonceReplayGuard {

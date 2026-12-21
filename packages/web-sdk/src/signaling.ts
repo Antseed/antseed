@@ -8,7 +8,7 @@
  * never coalesce with the hello.
  */
 
-import type { HelloMessage, RtcSignal } from '@antseed/protocol/connection-auth';
+import { parseSignalingRefusal, type HelloMessage, type RtcSignal } from '@antseed/protocol/connection-auth';
 
 export type { HelloMessage };
 
@@ -26,7 +26,6 @@ export type WebSocketLike = {
 export type WebSocketCtor = new (url: string) => WebSocketLike;
 
 const MAX_LINE_BUFFER = 64 * 1024;
-const MAX_REFUSAL_REASON_LEN = 256;
 
 function socketErrorDetail(event: { message?: unknown; error?: { message?: unknown } } | undefined): string {
   if (typeof event?.message === 'string' && event.message.length > 0) return event.message;
@@ -69,40 +68,40 @@ export class SignalingSocket {
     const socket = new SignalingSocket(ws);
     let opened = false;
     let settled = false;
-    let rejectConnect: ((err: Error) => void) | null = null;
-    let cleanupConnectListeners = (): void => {};
-
-    // Keep one error listener attached for the WebSocket lifetime so Node hosts
-    // injecting `ws` never suffer an unhandled EventEmitter 'error' throw after open or abort.
-    ws.addEventListener('error', (event: { message?: unknown; error?: { message?: unknown } }) => {
-      const detail = socketErrorDetail(event);
-      if (!settled) {
-        settled = true;
-        cleanupConnectListeners();
-        const message = detail
-          ? `signaling connect failed: ${url} (${detail})`
-          : `signaling connect failed: ${url}`;
-        rejectConnect?.(new Error(message));
-        return;
-      }
-      if (!opened) return;
-      socket.notifyClose(detail || 'signaling socket error', true);
-    });
 
     await new Promise<void>((resolve, reject) => {
-      rejectConnect = reject;
-      cleanupConnectListeners = (): void => {
+      const cleanupConnectListeners = (): void => {
         signal?.removeEventListener('abort', onAbort);
         ws.removeEventListener?.('open', onOpen);
         ws.removeEventListener?.('close', onConnectClose);
       };
+      // Keep one error listener attached for the WebSocket lifetime so Node hosts
+      // injecting `ws` never suffer an unhandled EventEmitter 'error' throw after open or abort.
+      ws.addEventListener('error', (event: { message?: unknown; error?: { message?: unknown } }) => {
+        const detail = socketErrorDetail(event);
+        if (!settled) {
+          settled = true;
+          cleanupConnectListeners();
+          socket.close();
+          const message = detail
+            ? `signaling connect failed: ${url} (${detail})`
+            : `signaling connect failed: ${url}`;
+          reject(new Error(message));
+          return;
+        }
+        if (!opened) return;
+        socket.notifyClose(detail || 'signaling socket error', true);
+      });
       const onOpen = (): void => {
         if (signal?.aborted) {
           cleanupConnectListeners();
           socket.close();
           return;
         }
-        if (settled) return;
+        if (settled) {
+          if (!opened) socket.close();
+          return;
+        }
         settled = true;
         opened = true;
         cleanupConnectListeners();
@@ -214,11 +213,9 @@ export class SignalingSocket {
         this.notifyClose('malformed signaling line', true);
         return;
       }
-      if ((parsed as { type?: unknown }).type === 'refused') {
-        const rawReason = (parsed as { reason?: unknown }).reason;
-        const reason = typeof rawReason === 'string' && rawReason.length > 0
-          ? rawReason.slice(0, MAX_REFUSAL_REASON_LEN)
-          : 'seller refused connection';
+      const refusal = parseSignalingRefusal(parsed);
+      if (refusal) {
+        const reason = refusal.reason || 'seller refused connection';
         this.onRefused(reason);
         this.notifyClose(reason, true);
         return;

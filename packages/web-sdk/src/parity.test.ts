@@ -36,6 +36,7 @@ import {
   FrameDecoder,
   NonceReplayGuard,
   encodeFrame,
+  parseSignalingRefusal,
   decodeSpendingAuth,
   computeChannelId,
   computeMetadataHash,
@@ -62,6 +63,13 @@ describe('shared protocol wiring', () => {
     expect(nodeHeaderValue).toBe(headerValue);
     expect(nodeClampVideoDownloadMaxBytes).toBe(clampVideoDownloadMaxBytes);
     expect(NodeNonceReplayGuard).toBe(NonceReplayGuard);
+    expect(parseSignalingRefusal({ type: 'refused', reason: 'x'.repeat(300) })).toEqual({
+      reason: 'x'.repeat(256),
+    });
+    expect(parseSignalingRefusal({ type: 'refused', reason: '' })).toEqual({ reason: '' });
+    expect(parseSignalingRefusal({ type: 'refused', reason: 42 })).toEqual({ reason: undefined });
+    expect(parseSignalingRefusal({ type: 'sdp', sdp: 'v=0' })).toBeNull();
+    expect(parseSignalingRefusal(null)).toBeNull();
   });
 });
 

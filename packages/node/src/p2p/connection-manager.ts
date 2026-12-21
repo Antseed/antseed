@@ -19,7 +19,7 @@ import {
 } from "../types/protocol.js";
 import { type IceConfig, getDefaultIceConfig } from "./ice-config.js";
 import type { Wallet } from "ethers";
-import type { HelloMessage, RtcSignal } from "@antseed/protocol/connection-auth";
+import { parseSignalingRefusal, type HelloMessage, type RtcSignal } from "@antseed/protocol/connection-auth";
 import {
   type ConnectionAuthEnvelope,
   type TcpEncAckMessage,
@@ -585,9 +585,9 @@ export class PeerConnection extends EventEmitter {
 
 /** A `{ type: "refused", reason }` line from a seller, as an Error carrying its reason. */
 function refusalOf(message: unknown): Error | null {
-  const { type, reason } = (message ?? {}) as { type?: unknown; reason?: unknown };
-  if (type !== "refused") return null;
-  return new Error(typeof reason === "string" ? reason.slice(0, 256) : "Connection refused by peer");
+  const refusal = parseSignalingRefusal(message);
+  if (!refusal) return null;
+  return new Error(refusal.reason ?? "Connection refused by peer");
 }
 
 function normalizeCapabilities(value: unknown): string[] {

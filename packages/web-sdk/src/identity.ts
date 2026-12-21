@@ -70,12 +70,14 @@ export async function buildSdpAuthEnvelope(
   signer: Signer,
   descriptionType: string,
   sdp: string,
-  nowMs = Date.now(),
+  nowMs?: number,
 ): Promise<ConnectionAuthEnvelope> {
   const peerId = await peerIdOf(signer);
+  const sdpHash = await sha256Hex(sdp);
+  const ts = nowMs ?? Date.now();
   const nonce = randomNonceHex();
-  const payload = buildSdpAuthPayload(peerId, nowMs, nonce, descriptionType, await sha256Hex(sdp));
-  return { peerId, ts: nowMs, nonce, sig: await signAuthPayload(signer, payload) };
+  const payload = buildSdpAuthPayload(peerId, ts, nonce, descriptionType, sdpHash);
+  return { peerId, ts, nonce, sig: await signAuthPayload(signer, payload) };
 }
 
 export class SdpNonceReplayGuard extends NonceReplayGuard {
