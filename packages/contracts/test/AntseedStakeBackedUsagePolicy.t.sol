@@ -9,8 +9,12 @@ import { MockPointsModifier } from "./mocks/MockPointsModifier.sol";
 
 /// Stand-in for AntseedSellerPools: stake and power (stake x epochs left) per pool per epoch.
 contract StakeBackedPoolsMock {
-    uint256 public constant MAX_STAKE_EPOCHS = 104;
+    uint256 public MAX_STAKE_EPOCHS = 104;
     mapping(address => uint256) public agentIdForSeller;
+
+    function setMaxStakeEpochs(uint256 maxStakeEpochs) external {
+        MAX_STAKE_EPOCHS = maxStakeEpochs;
+    }
     mapping(uint256 => mapping(uint256 => uint256)) public poolActiveStakeAtEpoch;
     mapping(uint256 => mapping(uint256 => uint256)) public poolWeightAtEpoch;
 
@@ -333,6 +337,75 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
     function test_onlyOwnerCanSetBuyerBpsAboveCap() public {
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, address(this)));
         policy.setBuyerBpsAboveCap(1);
+    }
+
+    // ─── Commitment window ──────────────────────────────────────────
+
+    function _setWindow(uint256 epochs) internal {
+        vm.prank(owner);
+        policy.setCommitmentEpochs(epochs);
+    }
+
+    function test_commitmentWindowStartsAtTen() public view {
+        assertEq(policy.commitmentEpochs(), 10);
+        assertEq(policy.DEFAULT_COMMITMENT_EPOCHS(), 10);
+    }
+
+    function test_setCommitmentEpochsStoresAndEmits() public {
+        vm.expectEmit(address(policy));
+        emit AntseedStakeBackedUsagePolicy.CommitmentEpochsSet(30);
+        _setWindow(30);
+        assertEq(policy.commitmentEpochs(), 30);
+    }
+
+    function test_commitmentWindowStaysBelowTheMaxLock() public {
+        vm.prank(owner);
+        vm.expectRevert(AntseedStakeBackedUsagePolicy.InvalidCommitmentEpochs.selector);
+        policy.setCommitmentEpochs(104);
+        _setWindow(103);
+        assertEq(policy.commitmentEpochs(), 103);
+    }
+
+    function test_onlyOwnerCanSetCommitmentEpochs() public {
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, address(this)));
+        policy.setCommitmentEpochs(20);
+    }
+
+    function test_aWiderWindowCountsLess() public {
+        _setPool(EPOCH, 1_000_000 * ANTS, 57);
+        _setWindow(30); // 27 of the 74 epochs above the window
+        assertEq(policy.committedStake(AGENT, EPOCH), 27 * 1_000_000 * ANTS / 74);
+    }
+
+    function test_stakeInsideANewWindowStopsCounting() public {
+        _setPool(EPOCH, 1_000_000 * ANTS, 20); // 20 epochs left
+        assertEq(policy.committedStake(AGENT, EPOCH), 10 * 1_000_000 * ANTS / 94);
+        _setWindow(20);
+        assertEq(policy.committedStake(AGENT, EPOCH), 0);
+    }
+
+    function test_aZeroWindowCountsEveryLockByItsLength() public {
+        _setPool(EPOCH, 1_000_000 * ANTS, 52);
+        _setWindow(0);
+        assertEq(policy.committedStake(AGENT, EPOCH), 500_000 * ANTS);
+    }
+
+    function test_aNewWindowMovesTheCapAtTheNextSettlement() public {
+        _enable();
+        _setPool(EPOCH, 1_000_000 * ANTS, 57);
+        uint256 before = _cap();
+        _setWindow(30);
+        assertLt(_cap(), before);
+        assertEq(_cap(), (27 * 1_000_000 * ANTS / 74) * POINTS_PER_ANTS / ANTS);
+    }
+
+    function test_sellerPoolsWithAShorterMaxLockCountNothing() public {
+        _setWindow(50);
+        pools.setMaxStakeEpochs(50);
+        assertEq(policy.committedStake(AGENT, EPOCH), 0);
+        vm.prank(owner);
+        vm.expectRevert(AntseedStakeBackedUsagePolicy.InvalidCommitmentEpochs.selector);
+        policy.setCommitmentEpochs(50);
     }
 
     // ─── Earlier modifiers ──────────────────────────────────────────

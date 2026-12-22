@@ -1,6 +1,6 @@
 ---
 name: publish
-description: Release Antseed — decide which @antseed/* packages need version bumps, apply them, validate the set, cut the CHANGELOG release section, and open the bump PR (publishing happens in CI); after a CLI release, pin and publish the TEE seller image, and release the desktop app when the release changes what the desktop runs.
+description: Release Antseed — decide which @antseed/* packages need version bumps, apply them, validate the set, cut the CHANGELOG release section, and open the bump PR (publishing happens in CI); after a CLI release, pin and publish the TEE seller image and publish the gateway image, and release the desktop app when the release changes what the desktop runs.
 disable-model-invocation: true
 ---
 
@@ -159,6 +159,10 @@ The TEE seller image (`deploy/tee-seller`) installs an exact CLI from a committe
    - it pulls without logging in (GHCR answers the manifest anonymously);
    - its config still exposes `6882/tcp` and `6881/udp` (Google Confidential Space opens only exposed ports).
 6. Report the digest so TEE sellers can move to it (docs: "Upgrade to a new image"). No approval PR is needed: buyers accept images the workflow builds from main by their build record.
+
+### 9b. Publish the gateway image (when `@antseed/cli` was released)
+
+The gateway image (`deploy/gateway`) installs an exact CLI and never updates itself. Once the new CLI installs from the registry (step 9.1), run the **Publish gateway image** workflow on main: `gh workflow run gateway-image.yml --ref main -f version=<version>`. It builds linux/amd64 and linux/arm64, pushes `ghcr.io/antseed/gateway:<version>` and `:latest`, and attests the build. Check that the image pulls without logging in and that `docker run --rm ghcr.io/antseed/gateway:<version> --version` prints the version.
 
 ### 10. Release the desktop app (when the release changes what the desktop runs)
 
