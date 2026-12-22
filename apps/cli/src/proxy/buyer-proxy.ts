@@ -6324,7 +6324,12 @@ export class BuyerProxy {
       // A reply with no body is no answer for the client either; it is
       // neither retried nor counted against the seller, as before.
       const bodiless = !isVideo && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path)
-      if (failedReply && response.statusCode < 300 && (emptyAutoRoutedAnswer || bodiless || untranslatedClientEmpty)) return failedReply
+      if (failedReply && response.statusCode < 300 && (emptyAutoRoutedAnswer || bodiless || untranslatedClientEmpty)) {
+        // The client gets nothing of this seller's: telemetry has no first token, and counts the attempt as empty.
+        const trace = traceFor(res)
+        if (trace) trace.firstByteAtMs = null
+        return failedReply
+      }
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
       if (recognizedEmptyAnswer) return { done: true, outcome: 'empty' }

@@ -232,15 +232,26 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
     { message: 'Incorrect API key provided: example-key.' },
     { message: 'invalid x-api-key example-key' },
     { type: 'invalid_request_error', message: 'Invalid Authentication for example-key' },
+    { type: 'invalid_request_error', message: 'The API key example-key was rejected.' },
     { message: 'Unauthorized: example-key was refused' },
     { message: 'The API key example-key was rejected for account example-org' },
     { code: 'some_new_code', type: 'some_new_type', message: 'OPENAI_API_KEY example-key has expired' },
+    { code: 'Invalid API key example-key', message: 'Request failed.' },
   ])('hides an error about the seller\'s own account: %j', (error) => {
     const message = 'The service is unavailable on this seller right now';
     const chat = translate('openai-responses', 'openai-chat-completions', { status: 'failed', error: { ...error, param: 'example-param' }, output: [] }).response;
     expect([chat.statusCode, jsonOf(chat)]).toEqual([502, { error: { type: 'upstream_unavailable', code: 'upstream_unavailable', message } }]);
     const messages = translate('openai-chat-completions', 'anthropic-messages', { error }).response;
     expect([messages.statusCode, jsonOf(messages)]).toEqual([502, { type: 'error', error: { type: 'api_error', message } }]);
+  });
+
+  it('keeps an error with a request code a 400, without its message, when that has the words of an account error', () => {
+    const error = { code: 'invalid_prompt', message: 'The prompt quotes "extra usage" of example-org.' };
+    const message = 'The request was not accepted';
+    const chat = translate('openai-responses', 'openai-chat-completions', { status: 'failed', error, output: [] });
+    expect([chat.response.statusCode, jsonOf(chat.response), chat.errorCode]).toEqual([400, { error: { type: 'api_error', ...error, message } }, error.code]);
+    const messages = translate('openai-chat-completions', 'anthropic-messages', { error }).response;
+    expect([messages.statusCode, jsonOf(messages)]).toEqual([400, { type: 'error', error: { type: 'invalid_request_error', message } }]);
   });
 
   it('leaves incomplete, empty and complete answers as they were, also with an error that says nothing', () => {

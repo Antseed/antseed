@@ -152,7 +152,11 @@ function failedAnswerStatus({ code, type }: Record<string, unknown>): number {
  * An error about the seller's own account, beside the words for its credit: its code or type, or what
  * upstreams say of a rejected key. "Unauthorized" counts only as a code, a type or a message's first word.
  */
-const SELLER_ACCOUNT_ERROR = /\b(?:invalid_api_key|authentication_error|permission_error|billing_error|credit_balance_exhausted|\w+_(?:spend|usage)_limit_exceeded|(?:incorrect|invalid) (?:x-)?api[- ]key|invalid authentication)\b|^unauthorized\b/im;
+const SELLER_ACCOUNT_ERROR = /\b(?:invalid_api_key|authentication_error|permission_error|billing_error|credit_balance_exhausted|\w+_(?:spend|usage)_limit_exceeded|(?:incorrect|invalid) (?:x-)?api[- ]key|invalid authentication)\b|^unauthorized\b/i;
+
+function isAboutSellerAccount(text: unknown): boolean {
+  return isNonEmptyString(text) && (SELLER_ACCOUNT_ERROR.test(text) || mentionsUpstreamCreditExhaustion(text));
+}
 
 /**
  * The error of a body that says it failed, or null. Only the standard fields of an error: never the
@@ -166,13 +170,17 @@ function failedAnswerError(parsed: Record<string, unknown>, from: ServiceApiProt
   const { code, type, param, message: rawMessage } = frameErrorOf(parsed, null) ?? (failed || flat ? parsed : {});
   if (!failed && ![code, type, rawMessage].some(isNonEmptyString)) return null;
   const message = isNonEmptyString(rawMessage) ? rawMessage : extractErrorMessage(parsed);
-  const text = [code, type, message].filter(isNonEmptyString).join('\n');
-  // An error that mentions an API key is taken to be about the seller's, unless it is known to be the request's.
-  const aboutKey = /api[-_ ]key/i.test(message) && !REQUEST_ERRORS.has(code) && !REQUEST_ERRORS.has(type);
-  if (aboutKey || SELLER_ACCOUNT_ERROR.test(text) || mentionsUpstreamCreditExhaustion(text)) {
+  const accountError = isAboutSellerAccount(code) || isAboutSellerAccount(type);
+  const accountWords = isAboutSellerAccount(message);
+  // Any mention of an API key is taken to be of the seller's, but `api_key` in an `invalid_request_error` is an argument.
+  const aboutKey = (type === 'invalid_request_error' ? /api[- ]key/i : /api[-_ ]key/i).test(message);
+  // Upstreams also give `invalid_request_error` for the seller's own credit or key: only a specific code or type
+  // keeps such an error the request's. Its message may still name the account, so it is replaced.
+  const requestCode = [code, type].some((value) => value !== 'invalid_request_error' && REQUEST_ERRORS.has(value));
+  if (accountError || (accountWords || aboutKey) && !requestCode) {
     return { type: 'upstream_unavailable', code: 'upstream_unavailable', message: 'The service is unavailable on this seller right now' };
   }
-  return { message, type, param, code: typeof code === 'object' ? null : code };
+  return { message: accountWords ? 'The request was not accepted' : message, type, param, code: typeof code === 'object' ? null : code };
 }
 
 function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {

@@ -8352,18 +8352,10 @@ test('an extra seller\'s stream after a failed 200 reaches the client live', { t
   const server = createServer((req, res) => { void (proxy as any)._handleRequest(req, res) })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   try {
-    const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hello' }] }),
-    })
-    assert.equal(res.status, 200)
-    let body = ''
-    for await (const chunk of res.body!) {
-      body += Buffer.from(chunk).toString()
-      if (body.includes('thinking')) clientRead()
-    }
-    assert.match(body, /thinking[^]*from the extra seller[^]*\[DONE\]/)
+    // The first data is the reasoning.
+    const res = await postStreamingChat((server.address() as AddressInfo).port, { model: 'gpt-5', onData: () => clientRead() })
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /thinking[^]*from the extra seller[^]*\[DONE\]/)
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
@@ -8393,33 +8385,41 @@ function makeTelemetry() {
   return { events, telemetry }
 }
 
-test('a 200 that became an error for a streaming client gives telemetry no first token', async () => {
-  const { events, telemetry } = makeTelemetry()
-  const peer = chatOnlySeller('9')
-  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter(), undefined, undefined, undefined, { telemetry })
-  ;(proxy as any)._node.sendRequestStream = wholeResponseSellers([], (_peer, requestId) =>
-    jsonResponse(requestId, 200, { error: { code: 'server_error', message: 'backend failed' } }))
-  const server = createServer((req, res) => { void (proxy as any)._handleRequest(req, res) })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-  try {
-    const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/responses`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model: 'example-model', stream: true, input: 'hello' }),
-    })
-    assert.equal(res.status, 502)
-    assert.match(await res.text(), /backend failed/)
-  } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()))
-    await telemetry.close()
-  }
+for (const extraSeller of [false, true]) {
+  test(`a 200 that became an error for a streaming client gives telemetry no first token${extraSeller ? ', nor does the extra seller\'s empty 200' : ''}`, async () => {
+    const { events, telemetry } = makeTelemetry()
+    const { cheap, pricier } = makeModelSellers('openai-responses')
+    const sellers = extraSeller ? [cheap, pricier] : [cheap]
+    const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter(), undefined, priceAndTrustPreferences, undefined, { telemetry })
+    const asked: string[] = []
+    ;(proxy as any)._node.sendRequestStream = wholeResponseSellers(asked, (_peer, requestId) => jsonResponse(requestId, 200, asked.length === 1
+      ? { status: 'failed', error: { code: 'server_error', message: 'backend failed' }, output: [] }
+      : { status: 'completed', error: null, output: [] }))
+    const server = createServer((req, res) => { void (proxy as any)._handleRequest(req, res) })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const res = await postStreamingChat((server.address() as AddressInfo).port, { model: 'gpt-5' })
+      assert.equal(res.statusCode, 502)
+      assert.match(res.body, /backend failed/)
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+      await telemetry.close()
+    }
 
-  const attempt = events.find((event) => event.event === 'buyer_seller_attempt')?.properties
-  assert.ok(attempt, 'Expected a buyer_seller_attempt telemetry event')
-  assert.equal(attempt['outcome'], 'failed')
-  assert.equal('seller_ttft_ms' in attempt, false)
-  assert.notEqual(healthOf(proxy, peer).lastReason, 'seller-5xx')
-})
+    const sent = (name: string) => events.filter((event) => event.event === name).map((event) => event.properties)
+    const attempts = sent('buyer_seller_attempt')
+    assert.deepEqual(attempts.map((attempt) => attempt['seller_id']), sellers.map((seller) => seller.peerId))
+    for (const attempt of attempts) assert.equal(attempt['empty_answer'], true)
+    if (extraSeller) assert.equal(attempts[1]!['failure_reason'], 'empty_answer')
+    const [request] = sent('buyer_request_finished')
+    assert.equal(request!['http_status'], 502)
+    for (const event of [...attempts, request!]) {
+      assert.equal(event['outcome'], 'failed')
+      assert.deepEqual(Object.keys(event).filter((key) => key.includes('ttft')), [])
+    }
+    assert.notEqual(healthOf(proxy, cheap).lastReason, 'seller-5xx')
+  })
+}
 
 test('a keepalive-only Chat stream translated to Messages is scored as an unfinished seller failure, not a success', async () => {
   const clock = makeTestClock()
