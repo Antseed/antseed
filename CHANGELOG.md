@@ -10,7 +10,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Fail points for testing (`@antseed/buyer-core`, `@antseed/node`): the payment path names the places between two steps that must both happen (around a channel store write, a reserve, top-up, settle or close transaction, a NeedAuth, a SpendingAuth) and exports them as `@antseed/buyer-core/failpoints`. Nothing Antseed ships installs a handler for them, and without one a point does nothing and adds no wait: no setting or environment variable turns one on. The worktree testbench installs a handler from outside to crash a node at a chosen point (`e2e/testbench/README.md`, Fail points).
 
-## 2026-12-23 — CLI 0.1.287, Node 0.2.209
+## 2026-12-23 — CLI 0.1.287, Node 0.2.209, Desktop 0.2.118
 
 ### Packages
 
@@ -21,6 +21,10 @@ This project uses selective package publishing. Each release entry lists the pub
 - `@antseed/web-sdk@0.1.64`
 - `@antseed/payments@0.1.136`
 - `@antseed/ants@0.1.95`
+
+### Desktop
+
+- `@antseed/desktop@0.2.118`
 
 ### Changed
 
