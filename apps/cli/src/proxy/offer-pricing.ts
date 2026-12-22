@@ -1,23 +1,11 @@
 import {
   CACHE_WRITE_CAP_INPUT_MULTIPLE,
   estimateRequestPromptTokens,
-  findPeerServicePricing,
   pricingLevels,
-  selectBillingRoute,
   selectPricingLevel,
-  type PeerInfo,
-  type SerializedHttpRequest,
   type ServiceTokenPricing,
   type TokenPricingUsdPerMillion,
 } from '@antseed/node'
-import { extractRequestedService } from './request-utils.js'
-
-/** The prices this buyer would be billed at for a request to `peer`, by the buyer's own choice of provider and service. */
-export function billedTokenPricing(peer: PeerInfo, request: SerializedHttpRequest): ServiceTokenPricing | undefined {
-  const service = extractRequestedService(request) ?? ''
-  const route = selectBillingRoute(peer, request, service)
-  return route ? route.tokenPricing : findPeerServicePricing(peer, service)
-}
 
 type HighestPrices = TokenPricingUsdPerMillion & { cacheWriteUsdPerMillion?: number }
 

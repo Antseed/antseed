@@ -2,8 +2,8 @@
  * Relay HTTP/WebSocket server.
  *
  * HTTP:  GET /healthz          liveness probe
- *        GET /sellers          seller cache snapshot (CORS: *); ?tokenPricingExt=1 includes
- *                              services with cache-write or long-context prices
+ *        GET /sellers          seller cache snapshot (CORS: *), without services that have
+ *                              cache-write or long-context prices: browser buyers can't price them
  * WS:    /bridge/<peerId>      byte pipe to the seller's TCP signaling port
  *
  * The bridge is deliberately dumb: it never parses signaling traffic. Auth is
@@ -133,8 +133,7 @@ export class RelayServer {
     if (url.pathname === '/sellers') {
       res.writeHead(200, { 'content-type': 'application/json', ...corsHeaders() });
       const snapshot = this.cache.snapshot();
-      if (url.searchParams.get('tokenPricingExt') !== '1') snapshot.peers = snapshot.peers.flatMap(withoutExtendedPricedServices);
-      res.end(JSON.stringify(snapshot));
+      res.end(JSON.stringify({ ...snapshot, peers: snapshot.peers.flatMap(withoutExtendedPricedServices) }));
       return;
     }
     res.writeHead(404, corsHeaders()).end();
@@ -284,7 +283,7 @@ function rejectUpgrade(socket: Duplex, status: number, reason: string): void {
 const FLAT_PRICED_METADATA_VERSION = 20;
 
 /**
- * The peer as a browser buyer without extended token pricing may see it: its
+ * The peer as a browser buyer, which can't price them, may see it: its
  * older document, which leaves such services out, or nothing when none is
  * left. That document is not the one the seller signed, so it has no signature.
  */

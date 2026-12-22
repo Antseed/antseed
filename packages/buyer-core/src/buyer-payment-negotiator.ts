@@ -136,6 +136,11 @@ export interface SelectedBillingRoute {
   videoOptions?: VideoOptions;
 }
 
+/** Every service price a peer announces: what a request without its own billing route is priced by. */
+export function mergedServicePricing(peer: BuyerPeerView): Record<string, ServicePricing> {
+  return Object.assign({}, ...Object.values(peer.providerPricing ?? {}).map((entry) => entry.services));
+}
+
 /** The output limit a chat, messages or responses request sets for itself, or 0. */
 function requestedMaxOutputTokens(parsed: Record<string, unknown> | null): number {
   for (const field of ['max_completion_tokens', 'max_tokens', 'max_output_tokens']) {
@@ -1579,12 +1584,7 @@ export class BuyerPaymentNegotiator {
       return undefined;
     }
 
-    const services: Record<string, ServicePricing> = {};
-    for (const entry of Object.values(peer.providerPricing ?? {})) {
-      Object.assign(services, entry.services);
-    }
-
-    return { defaults, services };
+    return { defaults, services: mergedServicePricing(peer) };
   }
 
   private async _negotiatePayment(peer: BuyerPeerView, conn: BuyerConnection): Promise<void> {

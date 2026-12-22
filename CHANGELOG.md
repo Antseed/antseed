@@ -9,12 +9,12 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Added
 
 - Sellers can price cache writes and long requests. A service's own `pricing` takes `cacheWriteUsdPerMillion`, the price of input written to the upstream's prompt cache, and up to 4 `contextTiers`, whose prices apply to every token of a request with more input than `aboveInputTokens`. Provider defaults and colony pools can't have them. See [Cache-write and long-context prices](https://antseed.com/docs/provide/config/#cache-write-and-long-context-prices).
-- Discovery metadata version 21 carries these prices. Buyers on older releases don't see such a service, and a seller answers one that asks for it by name with `pricing_upgrade_required`. The relay lists it only for `GET /sellers?tokenPricingExt=1`, which the web SDK sends.
+- Discovery metadata version 21 carries these prices. Buyers on older releases and browser buyers (the web SDK, which can't price them yet) don't see such a service, and a seller answers one that asks for it by name with `pricing_upgrade_required`, before any work or payment.
 
 ### Changed
 
 - Stake-backed usage policy (contracts): the commitment window is now an owner setting, `commitmentEpochs` (`setCommitmentEpochs`), instead of a fixed 10 epochs. It starts at 10, must stay below the seller pools' max lock, and a change applies to the next settlement. Migration M005 now also requires `STAKE_BACKED_COMMITMENT_EPOCHS` and sets it when it differs from 10. The policy is not deployed yet, so nothing on chain changes.
-- Sellers announce and bill prices at the precision their signed metadata carries (float32). A price with up to 6 significant digits stays as configured; a longer one can change by less than 1 part in 8 million.
+- Sellers announce and bill prices at the precision their signed metadata carries (float32). A price with up to 6 significant digits stays as configured, and a longer one can change by less than 1 part in 8 million. Only a price below about 1e-37 can change by more, or become 0.
 - Buyer proxy: `buyer.maxPricing` is also enforced by the proxy itself, for every price a service can charge: its long-context tiers count, and its cache-write price may be up to twice the input cap. An installed router plugin that knows only the base prices can't let a dearer seller through.
 
 ### Fixed

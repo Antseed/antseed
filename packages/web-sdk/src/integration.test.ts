@@ -14,6 +14,8 @@ import {
   encodeFrame as nodeEncodeFrame,
 } from '@antseed/node/p2p';
 import { ProxyMux, toPeerId } from '@antseed/node';
+import { SellerRequestHandler } from '../../node/dist/seller-request-handler.js';
+import { encodeHttpRequest } from '../../node/dist/proxy/request-codec.js';
 import { RelayServer } from '../../../apps/relay/src/server.js';
 import { SellerCache } from '../../../apps/relay/src/seller-cache.js';
 import { AntseedWebClient, type SellerSession } from './client.js';
@@ -65,6 +67,20 @@ let manager: ConnectionManager;
 let relay: RelayServer;
 let session: SellerSession;
 
+/** A real seller of one service with a cache-write price, which counts every payment step it takes. */
+const tieredSeller = { paymentSteps: 0, served: 0 };
+const countPayment = () => { tieredSeller.paymentSteps += 1; };
+const tieredHandler = new SellerRequestHandler({
+  identity: { peerId: toPeerId(sellerPeerId), wallet: sellerWallet },
+  providers: [{
+    name: 'test', services: ['tiered'], maxConcurrency: 1, getCapacity: () => ({ current: 0, max: 1 }),
+    pricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { tiered: { inputUsdPerMillion: 1, outputUsdPerMillion: 1, cacheWriteUsdPerMillion: 2 } } },
+    handleRequest: async () => { tieredSeller.served += 1; throw new Error('must not be served'); },
+  }],
+  sellerPaymentManager: { hasSession: () => { countPayment(); return false; } },
+  sessionTracker: null, channelsClient: null, announcer: null, emit: () => false,
+} as any);
+
 function wireSellerConnection(conn: InstanceType<typeof ConnectionManager>['prototype'] | any): void {
   const decoder = new NodeFrameDecoder();
   const mux = new ProxyMux(conn);
@@ -77,6 +93,11 @@ function wireSellerConnection(conn: InstanceType<typeof ConnectionManager>['prot
 
   mux.onProxyRequest((request: any) => {
     const body = request.body as Uint8Array;
+    if (new TextDecoder().decode(body).includes('"model":"tiered"')) {
+      const { mux: tieredMux } = tieredHandler.handleConnection(conn, buyerWallet.address.slice(2).toLowerCase(), { sendPaymentRequired: countPayment, sendNeedAuth: countPayment } as any, {} as any);
+      void tieredMux.handleFrame({ type: MessageType.HttpRequest, messageId: nextId(), payload: encodeHttpRequest(request) });
+      return;
+    }
     if (request.headers['x-upload-echo'] === '1') {
       sellerState.uploadedBodies.push(body.length);
       mux.sendProxyResponse({
@@ -277,6 +298,15 @@ describe('web-sdk ↔ unmodified seller stack', () => {
     expect(chunks.join('')).toContain('[DONE]');
     await waitFor(() => sellerState.spendingAuths.length >= 2);
     expect(sellerState.spendingAuths[1]!.cumulativeAmount).toBe('2400');
+  }, 30_000);
+
+  it('is refused a service with cache-write or long-context prices, before any work or payment', async () => {
+    const signed = sellerState.reserveAuths.length + sellerState.spendingAuths.length;
+    const response = await session.request({ path: '/v1/messages', body: JSON.stringify({ model: 'tiered', messages: [] }) });
+    expect(response.statusCode).toBe(400);
+    expect(JSON.parse(new TextDecoder().decode(response.body)).error.code).toBe('pricing_upgrade_required');
+    expect(tieredSeller).toEqual({ paymentSteps: 0, served: 0 });
+    expect(sellerState.reserveAuths.length + sellerState.spendingAuths.length).toBe(signed);
   }, 30_000);
 
   it('delivers large bodies via chunked upload', async () => {

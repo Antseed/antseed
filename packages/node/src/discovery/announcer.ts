@@ -416,7 +416,7 @@ export class PeerAnnouncer {
       }
     }
     if (signed.size === 0) throw new Error(`Invalid metadata snapshot: ${failures.join("; ")}`);
-    if (failures.length > 0) debugWarn(`[Announcer] Metadata version not served: ${failures.join("; ")}`);
+    if (failures.length > 0) console.warn(`[Announcer] Metadata version not served, so buyers miss the services and prices only it can carry: ${failures.join("; ")}`);
     return { seq, signed };
   }
 

@@ -10364,7 +10364,10 @@ test('the proxy enforces buyer.maxPricing on context tiers and cache writes itse
   for (let i = 0; i < 4; i += 1) assert.equal((await send()).statusCode, 200)
   assert.deepEqual([...new Set(reached)], [within.peerId])
   reached.length = 0
-  for (const peer of [tier, write, mixedCase, twoCases]) assert.equal((await send({ 'x-antseed-pin-peer': peer.peerId })).statusCode, 502)
+  // Billing reads the model from the JSON whether or not the request names its content type.
+  for (const peer of [tier, write, mixedCase, twoCases]) {
+    for (const contentType of ['application/json', '']) assert.equal((await send({ 'x-antseed-pin-peer': peer.peerId, 'content-type': contentType })).statusCode, 502)
+  }
   assert.deepEqual(reached, [])
   assert.equal((await send({ 'x-antseed-pin-peer': within.peerId })).statusCode, 200)
 })

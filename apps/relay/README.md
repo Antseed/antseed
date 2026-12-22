@@ -4,7 +4,7 @@ Web relay for browser buyers. Two jobs:
 
 1. **Seller cache** — periodically discovers sellers over the DHT and serves
    the snapshot at `GET /sellers` (CORS `*`). Services with cache-write or
-   long-context prices are left out unless the request has `?tokenPricingExt=1`.
+   long-context prices are left out: browser buyers can't price them yet.
 2. **Signaling bridge** — `WS /bridge/<peerId>` pipes bytes verbatim to that
    seller's TCP signaling port. The bridge never parses traffic; connection
    auth is end-to-end (the buyer signs its own hello envelope). It only dials

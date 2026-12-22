@@ -16,7 +16,7 @@ import type { BuyerConnection } from './interfaces.js';
 import type { ProxyMux } from './proxy-mux.js';
 import { PaymentMux } from './payment-mux.js';
 import { ConnectionState } from '@antseed/protocol/connection-state';
-import type { BuyerPaymentNegotiator, SelectedBillingRoute } from './buyer-payment-negotiator.js';
+import { mergedServicePricing, type BuyerPaymentNegotiator, type SelectedBillingRoute } from './buyer-payment-negotiator.js';
 import { debugLog, debugWarn } from './debug.js';
 import type { VerificationMux } from './verification-mux.js';
 import type { ResponseAuthSink } from './interfaces.js';
@@ -1156,7 +1156,7 @@ function extractRequestedService(peer: BuyerPeerView, request: SerializedHttpReq
   return undefined;
 }
 
-/** The provider, protocol and pricing a request to `peer` is billed under. */
+/** The provider, protocol and pricing a request to `peer` is billed under. Exported for tests. */
 export function selectBillingRoute(
   peer: BuyerPeerView,
   request: SerializedHttpRequest,
@@ -1502,6 +1502,12 @@ function resolveRequestBilling(
   return { requestedService, routedService, billingRoute, videoRoute, freeByPrice };
 }
 
+/** The token prices `request` is billed at when it is sent to `peer`. */
+export function billedTokenPricing(peer: BuyerPeerView, request: SerializedHttpRequest): SelectedBillingRoute["tokenPricing"] {
+  const { requestedService = '', billingRoute } = resolveRequestBilling(peer, request);
+  return billingRoute?.tokenPricing ?? mergedServicePricing(peer)[requestedService] ?? peerDefaultPricing(peer);
+}
+
 /**
  * Free/paid gate for a final serialized request to `peer`, mirroring the exact
  * service extraction, billing-route resolution, and free predicate used in
@@ -1537,13 +1543,23 @@ function isPeerServiceFree(peer: BuyerPeerView, service: string): boolean {
     && (servicePricing.cachedInputUsdPerMillion ?? 0) === 0;
 }
 
-/** What `peer` asks for `service` when no provider can be chosen for it. */
-export function findPeerServicePricing(peer: BuyerPeerView, service: string): SelectedBillingRoute["tokenPricing"] {
+function findPeerServicePricing(peer: BuyerPeerView, service: string): {
+  inputUsdPerMillion?: number;
+  outputUsdPerMillion?: number;
+  cachedInputUsdPerMillion?: number;
+} | null {
   for (const providerPricing of Object.values(peer.providerPricing ?? {})) {
     const servicePricing = providerPricing.services?.[service];
     if (servicePricing) return servicePricing;
   }
-  return peerDefaultPricing(peer);
+  if (peer.defaultInputUsdPerMillion != null || peer.defaultOutputUsdPerMillion != null) {
+    return {
+      inputUsdPerMillion: peer.defaultInputUsdPerMillion ?? 0,
+      outputUsdPerMillion: peer.defaultOutputUsdPerMillion ?? 0,
+      cachedInputUsdPerMillion: peer.defaultCachedInputUsdPerMillion,
+    };
+  }
+  return null;
 }
 
 function concatChunks(chunks: Uint8Array[]): Uint8Array {

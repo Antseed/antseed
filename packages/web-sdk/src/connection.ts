@@ -9,7 +9,6 @@ import {
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
   CONNECTION_CAPABILITY_SIGNED_SDP_V1,
-  CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1,
   ConnectionState,
   FrameDecoder,
   INTRO_AUTH_MAX_SKEW_MS,
@@ -60,12 +59,6 @@ export interface ConnectionOptions {
   iceServers?: (string | RTCIceServer)[];
   /** Pass 'relay' to force TURN-only paths (privacy: hides the client IP from the seller). */
   iceTransportPolicy?: RTCIceTransportPolicy;
-  /**
-   * Capabilities announced to sellers, in place of the defaults. Without
-   * `payments.token-pricing-ext.v1` sellers refuse this client the services
-   * with cache-write or long-context prices. `AntseedWebClient` announces it
-   * only to a seller whose such prices it has discovered.
-   */
   capabilities?: string[];
   /**
    * Expected seller peerId (40 hex chars) used to authenticate incoming SDP answers.
@@ -114,11 +107,10 @@ const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun2.l.google.com:19302' },
 ];
-export const DEFAULT_CAPABILITIES: readonly string[] = [
+const DEFAULT_CAPABILITIES = [
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
   CONNECTION_CAPABILITY_SIGNED_SDP_V1,
-  CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1,
 ];
 const BRIDGE_URL_PEER_ID_REGEX = /(?:^|\/)bridge\/([0-9a-fA-F]{40})\/?$/;
 

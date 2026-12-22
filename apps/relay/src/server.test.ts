@@ -427,17 +427,10 @@ describe('RelayServer /sellers and extended token prices', () => {
     await relay.stop();
   });
 
-  const sellers = async (query: string) => {
-    const response = await fetch(`http://127.0.0.1:${relay.address().port}/sellers${query}`);
+  it('leaves such services out, without the signature that covered them', async () => {
+    const response = await fetch(`http://127.0.0.1:${relay.address().port}/sellers`);
     const { peers } = await response.json() as { peers: Array<{ peerId: string; signature: string; providers: Array<{ services: string[]; servicePricing: Record<string, unknown> }> }> };
-    return peers.map((peer) => [peer.peerId, peer.providers[0]!.servicePricing, peer.signature]);
-  };
-
-  it('leaves such services out for a browser buyer that does not ask for them, without the signature that covered them', async () => {
-    expect(await sellers('')).toEqual([[MIXED, { flat }, ''], [FLAT_ONLY, { flat }, signature]]);
-  });
-
-  it('lists them for one that does', async () => {
-    expect(await sellers('?tokenPricingExt=1')).toEqual([[MIXED, { flat, long: extended }, signature], [EXTENDED_ONLY, { long: extended }, signature], [FLAT_ONLY, { flat }, signature]]);
+    expect(peers.map((peer) => [peer.peerId, peer.providers[0]!.servicePricing, peer.signature]))
+      .toEqual([[MIXED, { flat }, ''], [FLAT_ONLY, { flat }, signature]]);
   });
 });

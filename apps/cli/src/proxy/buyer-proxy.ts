@@ -63,6 +63,7 @@ import {
   type SellerSuccessSample,
   type RouteRequestShape,
   type PeerInfo,
+  billedTokenPricing,
   buildNetworkServiceOffers,
   withServiceCatalogMemo,
   type NetworkServiceOffer,
@@ -230,7 +231,7 @@ import {
   routingServicePolicy,
   type PolicyPeerFacts,
 } from './route-policy.js'
-import { billedTokenPricing, hasTokenPrices, highestTokenPrices, maxPricingRejection, requestPricer } from './offer-pricing.js'
+import { hasTokenPrices, highestTokenPrices, maxPricingRejection, requestPricer } from './offer-pricing.js'
 
 // Re-export for backward compatibility (used by tests and other consumers)
 export { selectCandidatePeersForRouting, type CandidatePeerRouteSelection } from './routing.js'

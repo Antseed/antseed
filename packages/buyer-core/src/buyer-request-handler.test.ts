@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BuyerRequestHandler, isRequestFreeByPrice, isRouteFreeByPrice, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
+import { BuyerRequestHandler, billedTokenPricing, isRequestFreeByPrice, isRouteFreeByPrice, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
 import { ANTSEED_STREAMING_RESPONSE_HEADER, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, VIDEO_TOO_LARGE_CODE } from '@antseed/protocol/http';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
@@ -476,6 +476,32 @@ describe('stripPeerControlledResponseHeaders', () => {
       body: new Uint8Array(),
     };
     expect(stripPeerControlledResponseHeaders(response).headers).toEqual({ 'content-type': 'application/json' });
+  });
+});
+
+describe('billedTokenPricing', () => {
+  const flat = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd });
+  const peer = {
+    ...makePeer(), providers: ['OpenAI', 'openai', 'b'], defaultInputUsdPerMillion: 7, defaultOutputUsdPerMillion: 7,
+    providerPricing: {
+      OpenAI: { defaults: flat(1), services: { m: flat(90), 'm-1': flat(2) } },
+      openai: { defaults: flat(1), services: { m: flat(3) } },
+      b: { defaults: flat(1) },
+    },
+  } as BuyerPeerView;
+  const price = (model: string, headers: Record<string, string> = {}) => billedTokenPricing(peer, {
+    requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers, body: new TextEncoder().encode(JSON.stringify({ model })),
+  })?.inputUsdPerMillion;
+
+  it('is that of the provider and exact service the buyer is billed under, with or without a content type', () => {
+    expect(price('m')).toBe(90);
+    expect(price('m', { 'content-type': 'application/json', 'x-antseed-provider': 'openai' })).toBe(90);
+    expect(price('m-1')).toBe(2);
+  });
+
+  it('is what the session is priced by when no provider can be billed for the service', () => {
+    expect(price('m', { 'x-antseed-provider': 'b' })).toBe(3);
+    expect(price('unknown', { 'x-antseed-provider': 'b' })).toBe(7);
   });
 });
 

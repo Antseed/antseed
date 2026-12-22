@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { computeCostUsdc } from './pricing.js';
+import { computeCostUsdc, computeUsageCostUsdc } from './pricing.js';
 import { parseResponseUsage } from './response-usage.js';
 
 const encoder = new TextEncoder();
@@ -65,6 +65,15 @@ describe('parseResponseUsage and cache writes', () => {
   it('reads a streamed cache write as part of the fresh input', () => {
     expect(parseResponseUsage(encode([start, { type: 'message_delta', usage: { output_tokens: 10 } }])))
       .toEqual({ inputTokens: 180, freshInputTokens: 130, cachedInputTokens: 50, cacheWriteInputTokens: 30, outputTokens: 10 });
+  });
+
+  it('bills a flat price the same whether or not a write count comes along, buffered and streamed', () => {
+    const usage = { input_tokens: 100, cache_read_input_tokens: 50, output_tokens: 0, input_tokens_details: { cache_write_tokens: 30 } };
+    for (const body of [new TextEncoder().encode(JSON.stringify({ usage })), encode([{ type: 'response.completed', response: { usage } }])]) {
+      const read = parseResponseUsage(body);
+      expect(read).toEqual({ inputTokens: 150, freshInputTokens: 100, cachedInputTokens: 50, cacheWriteInputTokens: 30, outputTokens: 0 });
+      expect(computeUsageCostUsdc(read, { inputUsdPerMillion: 1, outputUsdPerMillion: 0 })).toBe(150n);
+    }
   });
 
   it('takes it from the report the input comes from', () => {

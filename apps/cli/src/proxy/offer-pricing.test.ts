@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import type { PeerInfo, SerializedHttpRequest } from '@antseed/node'
-import { billedTokenPricing, highestTokenPrices, maxPricingRejection, requestPricer } from './offer-pricing.js'
+import { highestTokenPrices, maxPricingRejection, requestPricer } from './offer-pricing.js'
 
 const CAP = { inputUsdPerMillion: 5, outputUsdPerMillion: 20, cachedInputUsdPerMillion: 1 }
 const BASE = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 }
@@ -19,25 +18,6 @@ test('a tier that names no cached price is judged by its input price, once the o
   assert.equal(maxPricingRejection({ ...BASE, cachedInputUsdPerMillion: 0.3, contextTiers: [tier({})] }, CAP), 'cached input price $4 over buyer cap $1')
   // As for flat prices: an offer without any cached price has none to judge.
   assert.equal(highestTokenPrices({ ...BASE, contextTiers: [tier({})] }).cachedInputUsdPerMillion, undefined)
-})
-
-test('the price is the one the buyer would be billed at: of its own choice of provider and exact service', () => {
-  const dear = { inputUsdPerMillion: 900, outputUsdPerMillion: 900 }
-  const defaults = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
-  const peer = {
-    peerId: 'a'.repeat(40), lastSeen: 0, providers: ['OpenAI', 'openai'],
-    providerPricing: { OpenAI: { defaults, services: { 'glm-5.3': dear, 'glm-5-3': BASE } }, openai: { defaults, services: { 'glm-5.3': BASE } } },
-  } as unknown as PeerInfo
-  const price = (model: string, provider?: string, from = peer) => billedTokenPricing(from, {
-    requestId: 'r', method: 'POST', path: '/v1/chat/completions', body: new TextEncoder().encode(JSON.stringify({ model })),
-    headers: { 'content-type': 'application/json', ...(provider ? { 'x-antseed-provider': provider } : {}) },
-  } as SerializedHttpRequest)
-  assert.deepEqual(price('glm-5.3', 'openai'), dear)
-  assert.deepEqual(price('glm-5.3'), dear)
-  assert.deepEqual(price('other'), defaults)
-  // A provider named for a service it doesn't offer hides nothing.
-  assert.deepEqual(price('glm-5.3', 'b', { ...peer, providers: ['OpenAI', 'b'] }), dear)
-  assert.equal(price('glm-5.3', undefined, { peerId: peer.peerId, lastSeen: 0, providers: [] } as unknown as PeerInfo), undefined)
 })
 
 test('an image counts as an image when a request\'s tier is picked, and each routed body is estimated once', () => {

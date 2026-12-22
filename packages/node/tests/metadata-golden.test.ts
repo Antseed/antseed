@@ -75,6 +75,11 @@ const fixture = (version: number): PeerMetadata => {
         { aboveInputTokens: 1_000_000, inputUsdPerMillion: 12, outputUsdPerMillion: 16, cacheWriteUsdPerMillion: 15 },
       ],
     };
+    // Signed in code-unit order ("Z" before "a"), where a locale order would swap them.
+    for (const service of ["a", "Z"]) {
+      metadata.providers[0].services = [...metadata.providers[0].services, service];
+      metadata.providers[0].servicePricing[service] = { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cacheWriteUsdPerMillion: 1.25 };
+    }
   }
   if (version < 12) {
     metadata.providers = metadata.providers.map((provider: any) => {
@@ -98,7 +103,7 @@ const GOLDEN_SHA256: Record<number, string> = {
   18: 'c1d6da3bd6d583d2c1e5546faad13af66e91ef8380df9d1291c2066199fd18a6',
   19: '6f878eb25c152a3a8cf16e618334f8e250310caf01c3c5f7114ce932fc47916b',
   20: '29c315a9f3f2e6dacd245c0b33a6f07effb6a9bd9defcbf054e74b1a1a39e980',
-  21: 'b8b6f1a84c4d0ab8e6562ee1f2a0afebc9cb2cb230d2a5aaaf2a6acc70acd8fd',
+  21: 'beb06cb5e90f7174fab1673ca5f0ec8cf0ac2cd368d231193a9bd6422f543d7f',
 };
 
 describe('metadata signing bytes', () => {
