@@ -9,6 +9,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Added
 
 - Gateway Docker image: `ghcr.io/antseed/gateway` runs the gateway and its buyer in one container, for linux/amd64 and linux/arm64, tagged with the CLI version inside. `deploy/gateway` adds a Docker Compose file that serves it over HTTPS through Caddy. See [Run a gateway with Docker](https://antseed.com/docs/gateway/docker/).
+- Buyer proxy: a translated stream that fails midway ends with `x-antseed-stream-error` and `x-antseed-stream-error-message` HTTP trailers, announced in a `Trailer` header, so the gateway and other HTTP clients can tell it from a complete answer.
 - Web SDK (`@antseed/web-sdk`): browser buyers sign their WebRTC SDP offers, verify seller-signed SDP answers, and advertise `transport.signed-sdp.v1` by default.
   - A seller whose answer was verified once must sign every later answer for the life of the client. Sellers that don't sign yet still connect, unless signed SDP is required.
   - A seller's `transport.signed-sdp.v1` capability from discovery applies to new connections. An open or pending unsigned session is not interrupted, but a caller that requires signed SDP gets an error from it, not the unsigned session.
@@ -27,6 +28,10 @@ This project uses selective package publishing. Each release entry lists the pub
 - Node, CLI and relay: buyers and the relay no longer connect to private, loopback or other internal addresses that a seller advertises or that its hostname resolves to. This covers peer connections, metadata fetches and relay bridges, including IPv4 addresses hidden in IPv6 forms. `@antseed/relay` now needs `@antseed/node` 0.2.208 or later.
 - Node and CLI: when a seller's advertised address is blocked, the buyer connects to the address the DHT saw the seller at instead. The relay does not, and refuses the bridge.
 - Node and CLI: concurrent requests to the same seller share one connection attempt, and request and payment messages stay on the connection they started on, so a reconnect no longer mixes them up.
+- Buyer core and buyer proxy: each streamed response is held within `maxStreamBufferBytes`, with separate limits for a sealed stream's encrypted and decrypted bytes. A translated stream that hits the limit ends with an error in the client's own protocol.
+- Buyer proxy: a native stream that fails before its first byte now returns an HTTP error instead of an empty 200.
+- Gateway: a stream that breaks off midway is recorded as a failed request and is no longer kept for resume. Accepted video jobs are kept.
+- System proxy: a stream that breaks off midway now aborts the client's transfer, and a seller's error reaches conversation clients as an error instead of a successful end.
 
 ## 2026-12-19 — CLI 0.1.285, Desktop 0.2.116
 
