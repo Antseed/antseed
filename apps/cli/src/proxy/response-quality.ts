@@ -9,7 +9,7 @@
  * A stream is read once, as it arrives, by `SseStreamTracker`, in memory that
  * does not grow with the stream: every check of a stream reads its summary.
  */
-import { isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter'
+import { extractUsage, isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter'
 import type { FinishReason } from '../telemetry/buyer.js'
 
 type Json = Record<string, unknown>
@@ -75,8 +75,20 @@ const SELLER_ERROR_IDS = new Set<unknown>([
 
 const isBlank = (value: unknown): boolean => value === undefined || value === null || value === ''
 
+/** An Anthropic `message_start` that only names the message: no content, no stop reason, and no usage as billing reads it. */
+function isBareMessageStart(event: Json): boolean {
+  const message = asObject(event['message'])
+  const content = message?.['content']
+  return event['type'] === 'message_start' && message !== null && Array.isArray(content) && content.length === 0
+    && Object.entries(event).every(([key, value]) => key === 'type' || key === 'message' || isBlank(value))
+    && Object.entries(message).every(([key, value]) => isBlank(value) || key === 'content'
+      || (key === 'usage' ? asObject(value) !== null : ['id', 'type', 'role', 'model'].includes(key) && typeof value === 'string'))
+    && Object.values(extractUsage(event)).every((tokens) => tokens === 0)
+}
+
 /** Reads one frame of a stream that has had no content: anything not known to carry none counts as content. */
 function preContentFrame(event: Json, name: string): 'opening' | 'failed' | 'content' {
+  if (isBareMessageStart(event)) return name === 'error' ? 'content' : 'opening'
   const response = asObject(event['response'])
   if (!isBlank(event['usage']) || !isBlank(response?.['usage']) || asObject(event['message']) || hasItems(response?.['output'])) return 'content'
   const choices = event['choices']

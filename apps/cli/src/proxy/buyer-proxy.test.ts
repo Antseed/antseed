@@ -10309,10 +10309,13 @@ test('disconnect after an empty native stream start frame does not retry another
 const OPENING_FRAME = 'data: {"id":"first","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}\n\n'
 const EMPTY_ANSWER = { choices: [{ index: 0, message: { role: 'assistant', content: '' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1000, completion_tokens: 0 } }
 const RELAY_ERROR = 'event: error\ndata: upstream failed\n\n'
+/** An Anthropic stream's first frame. */
+const messageStart = (message: object): string => `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'first', type: 'message', role: 'assistant', model: 'gpt-5', content: [], stop_reason: null, stop_sequence: null, ...message } })}\n\n`
+const OVERLOADED = 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n'
 const streamReset = (): never => { throw new Error('connection reset by peer') }
 
 /** Two sellers of one model: the first streams `chunks`, the second answers. */
-async function askTwoSellers(chunks: string[], options: { drop?: boolean; startBody?: string; path?: string; headers?: Record<string, string>; protocol?: 'openai-responses' } = {}) {
+async function askTwoSellers(chunks: string[], options: { drop?: boolean; startBody?: string; path?: string; headers?: Record<string, string>; protocol?: 'openai-responses' | 'anthropic-messages' } = {}) {
   const { cheap, pricier } = makeModelSellers()
   if (options.protocol) for (const peer of [cheap, pricier]) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': [options.protocol] } } }
   const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
@@ -10322,7 +10325,9 @@ async function askTwoSellers(chunks: string[], options: { drop?: boolean; startB
     sent.push({ peerId: peer.peerId, requestId: request.requestId })
     const seller = peer.peerId === cheap.peerId
       ? streamingSellerStub(chunks, undefined, { startBody: options.startBody, ...(options.drop ? { failAfterChunks: streamReset } : {}) })
-      : streamingSellerStub([options.protocol === 'openai-responses'
+      : streamingSellerStub([options.protocol === 'anthropic-messages'
+        ? `${messageStart({ id: 'answer' })}data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"second"}}\n\ndata: {"type":"content_block_stop","index":0}\n\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\ndata: {"type":"message_stop"}\n\n`
+        : options.protocol === 'openai-responses'
         ? 'data: {"type":"response.output_text.delta","delta":"second"}\n\ndata: {"type":"response.completed","response":{"id":"second","status":"completed","output":[]}}\n\n'
         : textChatStream('second')])
     return seller(peer, request, callbacks)
@@ -10333,6 +10338,7 @@ async function askTwoSellers(chunks: string[], options: { drop?: boolean; startB
 
 test('a stream that fails before any content goes to the next seller, under its own request ID', async (t) => {
   const responses = { path: '/v1/responses', protocol: 'openai-responses' } as const
+  const anthropic = { path: '/v1/messages', protocol: 'anthropic-messages' } as const
   const created = 'data: {"type":"response.created","response":{"id":"first","status":"in_progress","output":[],"usage":null}}\n\n'
   const cases: Array<[string, string[], Parameters<typeof askTwoSellers>[1]?]> = [
     ['an error frame from the seller', [OPENING_FRAME, RELAY_ERROR]],
@@ -10341,6 +10347,9 @@ test('a stream that fails before any content goes to the next seller, under its 
     ['an opening frame that came with the head', [RELAY_ERROR], { startBody: OPENING_FRAME }],
     ['a failed Responses stream', [created, 'data: {"type":"response.failed","response":{"id":"first","error":{"code":"server_error"},"output":[]}}\n\n'], responses],
     ['a translated stream', [OPENING_FRAME, RELAY_ERROR], { path: '/v1/responses' }],
+    ['an Anthropic opening with zero usage', [messageStart({ usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0 } }), OVERLOADED], anthropic],
+    ['an Anthropic opening without usage', [messageStart({}), OVERLOADED], anthropic],
+    ['an Anthropic opening, translated', [messageStart({ usage: { input_tokens: 0, output_tokens: 0 } }), OVERLOADED], { protocol: 'anthropic-messages' }],
   ]
   for (const [name, chunks, options] of cases) await t.test(name, async () => {
     const { res, sent, proxy, cheap, pricier } = await askTwoSellers(chunks, options)
@@ -10478,6 +10487,19 @@ test('a stream stays with its seller once anything but a known opening frame cam
     ['an error with an unknown nested code', [OPENING_FRAME, 'event: error\ndata: {"type":"error","error":{"type":"server_error","code":"error"}}\n\n']],
     ['a chunk that names no role', ['data: {"choices":[{"index":0,"delta":{}}]}\n\n', RELAY_ERROR]],
     ['usage only billing reads', [OPENING_FRAME, ' data: {"usage":{"prompt_tokens":1000}}\n\n', RELAY_ERROR]],
+    ...([
+      ['input tokens', { usage: { input_tokens: 5, output_tokens: 0 } }],
+      ['output tokens', { usage: { input_tokens: 0, output_tokens: 1 } }],
+      ['cache reads', { usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 9 } }],
+      ['cache writes', { usage: { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 9 } }],
+      ['cached tokens only', { usage: { input_tokens_details: { cached_tokens: 9 } } }],
+      ['usage in an unknown shape', { usage: [9] }],
+      ['a content block', { content: [{ type: 'text', text: '' }] }],
+      ['content in an unknown shape', { content: null }],
+      ['a stop reason', { stop_reason: 'refusal' }],
+      ['an unknown field', { vendor: 1 }],
+    ] as const).map(([name, message]): [string, string[], Parameters<typeof askTwoSellers>[1]] =>
+      [`an Anthropic opening with ${name}`, [messageStart(message), OVERLOADED], { path: '/v1/messages', protocol: 'anthropic-messages' }]),
     ['a clean end', [OPENING_FRAME]],
     ['a pinned seller', [OPENING_FRAME, RELAY_ERROR], { headers: { 'x-antseed-pin-peer': 'a'.repeat(40) } }],
   ]

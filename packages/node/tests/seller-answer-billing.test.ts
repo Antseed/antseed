@@ -287,9 +287,9 @@ describe('seller billing of an answer without a usage report', () => {
 
   it('charges nothing for every stream the buyer refuses to be charged for', async () => {
     const usage = chunk({ choices: [], usage: { prompt_tokens: 3, completion_tokens: 2 } });
-    const errors = ['event: error\ndata: upstream dropped\n\n', 'data: {"error":{"message":"busy"}}\n\n', 'data: {"type":"response.failed","response":{"error":{"code":"server_error"}}}\n\n', 'event: error\rdata: upstream dropped\r\r'];
+    const errors = ['event: error\ndata: upstream dropped\n\n', 'data: {"error":{"message":"busy"}}\n\n', 'data: {"type":"error","error":{"type":"overloaded_error"}}\n\n', 'data: {"type":"response.failed","response":{"error":{"code":"server_error"}}}\n\n', 'event: error\rdata: upstream dropped\r\r'];
     const refused: string[] = [];
-    for (const before of [[], [chunk({ choices: [{ index: 0, delta: { role: 'assistant' } }] })], [textDelta('Seeds')], [usage], [textDelta('Seeds'), usage]]) {
+    for (const before of [[], [chunk({ choices: [{ index: 0, delta: { role: 'assistant' } }] })], [chunk({ type: 'message_start', message: { type: 'message', content: [], usage: { input_tokens: 0, output_tokens: 0 } } })], [textDelta('Seeds')], [usage], [textDelta('Seeds'), usage]]) {
       for (const ending of [[], ...errors.map((error) => [error]), ...errors.map((error) => [error, usage]), [DONE]]) {
         const events = [...before, ...ending];
         if (!failedStreamOwesNothing(encoder.encode(events.join('')))) continue;
@@ -297,8 +297,8 @@ describe('seller billing of an answer without a usage report', () => {
         expect((await serve(streamingProvider(events))).spent, events.join('')).toBe(0n);
       }
     }
-    // Three readable errors, after nothing, an opening frame or text; never with a usage report.
-    expect(refused).toHaveLength(9);
+    // Four readable errors, after nothing, an opening frame of either API or text; never with a usage report.
+    expect(refused).toHaveLength(16);
   });
 
   it('ends a stream the provider fails mid-line or mid-event with an error event of its own, and charges nothing by estimate', async () => {
