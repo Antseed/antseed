@@ -6227,8 +6227,6 @@ export class BuyerProxy {
     } = {},
   ): Promise<PeerDispatchResult> {
     traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
-    // Only the attempt that adds an effort names it; an earlier seller's must not linger.
-    if (!res.headersSent) res.removeHeader(DEFAULT_REASONING_EFFORT_HEADER)
     const gatewayAutoRoute = gatewayRouted && !pinned
     const selectedRoutePlan = routePlanByPeerId.get(selectedPeer.peerId)
       ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode: 'lenient' })
@@ -6292,7 +6290,6 @@ export class BuyerProxy {
     })
     requestForPeer = defaultEffort.request
     if (defaultEffort.added) {
-      if (!res.headersSent) res.setHeader(DEFAULT_REASONING_EFFORT_HEADER, defaultEffort.added)
       log(`Default reasoning effort "${defaultEffort.added}" added for peer ${selectedPeer.peerId.slice(0, 12)}...`)
     }
     const clientWantsStreaming = requestWantsStreaming(serializedReq.headers, serializedReq.body)
@@ -6338,6 +6335,8 @@ export class BuyerProxy {
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
       }
+      // Only a seller's answer names the added effort, not the buyer's own refusal.
+      if (defaultEffort.added && responseFault !== 'buyer') responseHeaders[DEFAULT_REASONING_EFFORT_HEADER] = defaultEffort.added
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
       // A reply with no body is no answer for the client either; it is
@@ -6568,6 +6567,7 @@ export class BuyerProxy {
               requestForPeer,
               at - startTime,
             )
+            if (defaultEffort.added) streamingHeaders[DEFAULT_REASONING_EFFORT_HEADER] = defaultEffort.added
             // Ensure content-type is set for SSE — some upstream APIs (e.g. Codex)
             // omit it, which can cause the client's fetch body reader to not
             // detect end-of-stream properly.

@@ -10442,13 +10442,85 @@ test("a streamed answer names the added effort and drops the seller's own header
   assert.equal(response.headers['x-antseed-default-reasoning-effort'], 'medium')
 })
 
-test('a seller cannot set the default effort header', async () => {
-  const peer = makeEffortPeer('a', LISTS_EFFORTS)
-  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
-  setReasoningEffort(proxy, 'off')
-  answerProxyRequests(proxy, () => 200, [], { 'x-antseed-default-reasoning-effort': 'max' })
-  const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'model-a', messages: [] } }))
-  assert.equal(response.statusCode, 200, response.body)
+/** A streaming seller: an empty head with `headers`, then each chunk; an Error in `chunks` breaks it there. */
+function streamFromSeller(proxy: BuyerProxy, headers: Record<string, string>, chunks: Array<string | Error>): void {
+  ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks: {
+    onResponseStart: (response: SerializedHttpResponse, metadata: { streaming: boolean }) => void;
+    onResponseChunk: (chunk: { requestId: string; data: Uint8Array; done: boolean }) => void;
+  }) => {
+    const start = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', ...headers }, body: new Uint8Array() }
+    callbacks.onResponseStart(start, { streaming: true })
+    for (const chunk of chunks) {
+      if (chunk instanceof Error) throw chunk
+      callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.from(chunk), done: false })
+    }
+    return { ...start, body: Buffer.from(chunks.join('')) }
+  }
+}
+
+test('a seller cannot set the default effort header, buffered or streamed', async () => {
+  for (const level of ['off', 'medium']) {
+    for (const stream of [false, true]) {
+      const peer = makeEffortPeer('a', LISTS_EFFORTS)
+      const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+      setReasoningEffort(proxy, level)
+      const forged = { 'x-antseed-default-reasoning-effort': 'max' }
+      if (stream) streamFromSeller(proxy, forged, ['data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n', 'data: [DONE]\n\n'])
+      else answerProxyRequests(proxy, () => 200, [], forged)
+      const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'model-a', messages: [], stream } }))
+      assert.equal(response.statusCode, 200, response.body)
+      // The streamed head is staged until the first bytes; the buyer's own level is on it.
+      assert.equal(response.headers['x-antseed-default-reasoning-effort'], level === 'off' ? undefined : level, `${level} stream=${stream}`)
+    }
+  }
+})
+
+test('a request no seller answered names no default effort', async () => {
+  const added = () => {
+    const peer = makeEffortPeer('a', LISTS_EFFORTS)
+    const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+    setReasoningEffort(proxy, 'medium')
+    return { peer, proxy }
+  }
+  const ask = async (proxy: BuyerProxy, peer: PeerInfo, stream = false) => invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-antseed-pin-peer': peer.peerId }, body: { model: 'model-a', messages: [], stream },
+  }))
+
+  // The connection fails after the level was added.
+  const connect = added()
+  let asked: SerializedHttpRequest | undefined
+  ;(connect.proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => { asked = request; throw new Error('connect failed') }
+  const failed = await ask(connect.proxy, connect.peer)
+  assert.equal(sentJson(asked!)['reasoning_effort'], 'medium')
+  assert.equal(failed.statusCode, 502, failed.body)
+  assert.equal(failed.headers['x-antseed-default-reasoning-effort'], undefined)
+
+  // The buyer's own refusal, returned as a response (no credits).
+  const refused = added()
+  answerProxyRequests(refused.proxy, () => 402, [], { 'x-antseed-fault-attribution': 'buyer' })
+  const refusal = await ask(refused.proxy, refused.peer)
+  assert.equal(refusal.statusCode, 402, refusal.body)
+  assert.equal(refusal.headers['x-antseed-default-reasoning-effort'], undefined)
+
+  // A stream that breaks while its head is still staged.
+  const broken = added()
+  streamFromSeller(broken.proxy, {}, [new Error('stream broke')])
+  const interrupted = await ask(broken.proxy, broken.peer, true)
+  assert.equal(interrupted.statusCode, 502, interrupted.body)
+  assert.equal(interrupted.headers['x-antseed-default-reasoning-effort'], undefined)
+})
+
+test("a later recommendation's local failure does not carry an earlier one's default effort", async () => {
+  const { proxy, peers, calls } = makeRankedRoutingFixture([503])
+  for (const peer of peers) peer.providerServiceCapabilities = { openai: { services: { 'model-a': LISTS_EFFORTS, 'model-b': LISTS_EFFORTS } } }
+  setReasoningEffort(proxy, 'medium')
+  ;(proxy as any)._verifier = { require: true, prefer: ['antseed-verifier'] }
+  ;(proxy as any)._verifyPeer = async (peer: PeerInfo) => ({ ok: peer.peerId === peers[0]!.peerId, verified: peer.peerId === peers[0]!.peerId })
+  const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [] } }))
+  assert.equal(sentJson(calls.requests[0]!.request)['reasoning_effort'], 'medium')
+  assert.equal(calls.requests.length, 1)
+  assert.equal(response.statusCode, 502, response.body)
+  assert.equal(response.headers['x-antseed-router-rank'], '2')
   assert.equal(response.headers['x-antseed-default-reasoning-effort'], undefined)
 })
 
