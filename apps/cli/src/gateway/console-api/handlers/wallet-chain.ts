@@ -90,7 +90,7 @@ async function readChannelsAt(provider: AbstractProvider, address: string, chann
  * cannot be checked, the id is left out rather than reported as missing.
  */
 export async function readChannelStates(
-  chain: AntsChainConfig,
+  chain: Pick<AntsChainConfig, 'evmChainId' | 'rpcUrl' | 'fallbackRpcUrls' | 'channelsContractAddress'>,
   channelIds: string[],
   sellers: ReadonlyMap<string, string> = new Map(),
   provider: AbstractProvider = gatewayChainProvider(chain),

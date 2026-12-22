@@ -167,7 +167,8 @@ export function useWallet(workspaceId: string, enabled = true) {
     queryFn: () => api.wallet.get(workspaceId),
     enabled,
     // While a payment is moving into the credits, check again until it lands, so nobody has to reload.
-    refetchInterval: (query) => (query.state.data && isDepositPending(query.state.data) ? 5_000 : false),
+    // Channels not confirmed on the chain are asked for again too.
+    refetchInterval: (query) => (query.state.data && (isDepositPending(query.state.data) || query.state.data.channelsUnconfirmed) ? 5_000 : false),
   })
 }
 

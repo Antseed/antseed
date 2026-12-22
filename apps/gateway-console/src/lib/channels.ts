@@ -8,7 +8,7 @@
  * Both transactions must come from the workspace's authorized wallet.
  */
 import type { Channel, Usdc } from '../api/types'
-import { usdcToNumber } from './format'
+import { formatUsd, usdcToNumber } from './format'
 
 /** AntseedChannels' grace period between a close request and the withdrawal (mirrors the gateway's CHANNEL_CLOSE_GRACE_MS). */
 export const CHANNEL_CLOSE_GRACE_MS = 15 * 60_000
@@ -69,10 +69,23 @@ export function unspent(channel: Pick<Channel, 'reserved' | 'spent'>): number {
   return Math.max(0, usdcToNumber(channel.reserved) - usdcToNumber(channel.spent))
 }
 
-/** Channels whose grace period ended, and what withdrawing them returns. */
+/** The most a close returns: what the chain still holds, if the seller settles nothing more. */
+export function heldOnChain(channel: Pick<Channel, 'reserved' | 'spent' | 'settled'>): number {
+  return channel.settled === null ? unspent(channel) : Math.max(0, usdcToNumber(channel.reserved) - usdcToNumber(channel.settled))
+}
+
+/** What a close returns: "$0.70", "$0.70–$1.00", or "up to $1.00" when all of it is signed but not settled. */
+export function formatReturns(channel: Pick<Channel, 'reserved' | 'spent' | 'settled'>): string {
+  const least = unspent(channel)
+  const most = heldOnChain(channel)
+  if (most - least < 0.005) return formatUsd(most)
+  return least < 0.005 ? `up to ${formatUsd(most)}` : `${formatUsd(least)}–${formatUsd(most)}`
+}
+
+/** Channels whose grace period ended, and the most withdrawing them returns. */
 export function withdrawableSummary(channels: Channel[]): { count: number; amount: number } {
   const ready = channels.filter((channel) => channel.status === 'withdrawable')
-  return { count: ready.length, amount: ready.reduce((sum, channel) => sum + unspent(channel), 0) }
+  return { count: ready.length, amount: ready.reduce((sum, channel) => sum + heldOnChain(channel), 0) }
 }
 
 /**

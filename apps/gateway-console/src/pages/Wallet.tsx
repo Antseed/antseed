@@ -19,7 +19,7 @@ import { qk, useChain, useWallet } from '../lib/queries'
 import { useOperator } from '../lib/operator'
 import { useNow } from '../lib/use-now'
 import {
-  channelAction, channelStatusLabel, channelStatusTone, cooperativeCloseError, isDepositPending, isEntireBalanceLocked, isOpenChannel, pendingSpend, unspent, walletUsdcMessage, withdrawableAt, withdrawableSummary,
+  channelAction, channelStatusLabel, channelStatusTone, cooperativeCloseError, formatReturns, isDepositPending, isEntireBalanceLocked, isOpenChannel, pendingSpend, unspent, walletUsdcMessage, withdrawableAt, withdrawableSummary,
 } from '../lib/channels'
 import { AddFunds } from '../wallet/AddFunds'
 import { DepositConfirmationPage, DepositsPanel } from '../wallet/Deposits'
@@ -46,6 +46,9 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
   const toast = useToast()
   const chain = useChain()
   const channels = useQuery({ queryKey: qk.channels(workspaceId, all), queryFn: () => api.wallet.channels(workspaceId, all) })
+  // Some channels are not confirmed on the chain: once they are, list them again.
+  const unconfirmed = useWallet(workspaceId).data?.channelsUnconfirmed === true
+  useEffect(() => (unconfirmed ? () => void queryClient.invalidateQueries({ queryKey: ['channels', workspaceId] }) : undefined), [unconfirmed, queryClient, workspaceId])
   const rows = channels.data ?? []
   const closing = rows.some((channel) => channel.status === 'closing')
   const now = useNow(closing)
@@ -94,7 +97,7 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
       {ready.count > 0 && (
         <Alert tone="warning" title={`${ready.count} channel${ready.count === 1 ? '' : 's'} ready to withdraw`}
           action={<Button size="sm" onClick={() => open(rows.find((channel) => channel.status === 'withdrawable')!)}>Withdraw</Button>}>
-          About {formatUsd(ready.amount)} of unused reserve can return to the balance. The authorized wallet signs the withdrawal.
+          Up to {formatUsd(ready.amount)} of unused reserve can return to the balance. The authorized wallet signs the withdrawal.
         </Alert>
       )}
       <QueryView query={channels}>
@@ -115,11 +118,12 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
               { key: 'status', header: 'Status', render: (channel) => <Badge tone={channelStatusTone(channel)}>{channelStatusLabel(channel, now)}</Badge> },
               { key: 'reserved', header: 'Reserved', align: 'right', render: (channel) => formatUsd(channel.reserved) },
               { key: 'spent', header: 'Spent', align: 'right', render: (channel) => formatUsd(channel.spent) },
-              { key: 'returns', header: 'Returns on close', align: 'right', secondary: true, optional: true, render: (channel) => (isOpenChannel(channel) ? formatUsd(unspent(channel)) : '—') },
+              { key: 'returns', header: 'Returns on close', align: 'right', secondary: true, optional: true, render: (channel) => (isOpenChannel(channel) ? formatReturns(channel) : '—') },
               { key: 'opened', header: 'Opened', secondary: true, render: (channel) => formatDateTime(channel.openedAt) },
             ]} />
         )}
       </QueryView>
+      {unconfirmed && <p className="gc-fineprint gc-panel-note" role="status">Some channels could not be checked on the chain yet. These are the last known figures.</p>}
       {!canCooperate && rows.some((channel) => channel.canCooperativeClose) && (
         <p className="gc-fineprint gc-panel-note">Asking a seller to close needs an organization admin; you can still close on chain with the authorized wallet.</p>
       )}

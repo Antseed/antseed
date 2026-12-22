@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- **Money held by channels the buyer gave up on is shown and can be taken back.** A payment channel whose session ended early can stay open on-chain with its reserve locked. The Gateway Console and `antseed buyer activity` now list it, and you can close it and withdraw. `antseed buyer channels request-close` and `withdraw` follow the chain, not the buyer's own record, and take any full channel id. The balance also counts what such a channel has signed but not settled, so it can drop until the channel closes.
+
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 
 ### Packages

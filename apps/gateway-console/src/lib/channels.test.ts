@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Channel } from '../api/types'
 import {
-  CHANNEL_CLOSE_GRACE_MS, channelAction, channelStatusLabel, cooperativeCloseError, formatCountdown, isEntireBalanceLocked, pendingSpend,
+  CHANNEL_CLOSE_GRACE_MS, channelAction, channelStatusLabel, cooperativeCloseError, formatCountdown, formatReturns, isEntireBalanceLocked, pendingSpend,
   walletUsdcMessage, withdrawableSummary,
 } from './channels'
 
@@ -42,7 +42,14 @@ describe('balances', () => {
     expect(pendingSpend([channel({}), channel({ status: 'settled', spent: '9.000000', settled: '0.000000' }), channel({ settled: null, spent: '0.100000' })])).toBeCloseTo(0.4)
   })
   it('sums what withdrawable channels return', () => {
-    expect(withdrawableSummary([channel({ status: 'withdrawable' }), channel({})])).toEqual({ count: 1, amount: 1.5 })
+    expect(withdrawableSummary([channel({ status: 'withdrawable' }), channel({})])).toEqual({ count: 1, amount: 1.8 })
+  })
+  it('says what a close returns, and that signed spend may still be settled', () => {
+    expect(formatReturns(channel({ settled: '0.500000' }))).toBe('$1.50')
+    expect(formatReturns(channel({}))).toBe('$1.50–$1.80')
+    expect(formatReturns(channel({ spent: '2.000000', settled: '0.250000' }))).toBe('up to $1.75')
+    // Not read from the chain: what the buyer knows.
+    expect(formatReturns(channel({ settled: null }))).toBe('$1.50')
   })
   it('flags a balance that sits entirely in channels', () => {
     expect(isEntireBalanceLocked({ available: '0.000000', reserved: '3.000000', walletUsdc: '0.000000' })).toBe(true)
