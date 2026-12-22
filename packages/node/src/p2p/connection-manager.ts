@@ -41,6 +41,14 @@ import {
   generateEphemeralKeyPair,
 } from "./secure-channel.js";
 import { RequestRateLimiter } from "./request-rate-limiter.js";
+import {
+  BlockedAddressError,
+  isBlockedHost,
+  selectDialLookup,
+  type DialAddressLookup,
+} from "../discovery/address-guard.js";
+import { unwrapBracketedHost } from "../discovery/public-address.js";
+import { isAllowedRemoteIceCandidate, sanitizeRemoteRtcSdp } from "./webrtc-address-guard.js";
 
 let _nodeDatachannel: typeof import("node-datachannel") | null = null;
 
@@ -135,6 +143,10 @@ export interface ConnectionManagerOptions {
    * Default DEFAULT_METADATA_REQUESTS_PER_IP_PER_MINUTE.
    */
   metadataRequestsPerIpPerMinute?: number;
+  /** Allow private/loopback/link-local addresses for outbound dialing and remote WebRTC ICE destinations. Default: false. */
+  allowPrivateAddresses?: boolean;
+  /** Injectable DNS lookup for outbound socket connect-time address validation. */
+  lookupFn?: DialAddressLookup;
 }
 type InitialWireMessage =
   | {
@@ -637,6 +649,8 @@ export class ConnectionManager extends EventEmitter {
   private _metadataBodies = new WeakMap<object, { signature: string; body: string; byteLength: number }>();
   private _metadataRateLimiter: RequestRateLimiter;
   private _requireSecureTransport: boolean;
+  private _allowPrivateAddresses: boolean;
+  private _dialLookup: net.LookupFunction | undefined;
   private _acceptInboundAddress: ((remoteAddress: string) => boolean) | null;
   private _ipConnectionCounts = new Map<string, number>();
   private readonly _maxInboundConnections: number;
@@ -652,6 +666,8 @@ export class ConnectionManager extends EventEmitter {
     this._iceConfig = iceConfig ?? getDefaultIceConfig();
     this._transportMode = ConnectionManager._detectTransportMode();
     this._requireSecureTransport = options?.requireSecureTransport ?? false;
+    this._allowPrivateAddresses = options?.allowPrivateAddresses ?? false;
+    this._dialLookup = selectDialLookup(this._allowPrivateAddresses, options?.lookupFn);
     this._acceptInboundAddress = options?.acceptInboundAddress ?? null;
     this._maxInboundConnections = options?.maxInboundConnections ?? DEFAULT_MAX_INBOUND_CONNECTIONS;
     this._maxInboundConnectionsPerIp = options?.maxInboundConnectionsPerIp ?? DEFAULT_MAX_INBOUND_CONNECTIONS_PER_IP;
@@ -834,6 +850,14 @@ export class ConnectionManager extends EventEmitter {
       return conn;
     }
 
+    const trimmedHost = endpoint.host.trim();
+    if (!this._allowPrivateAddresses && isBlockedHost(trimmedHost)) {
+      queueMicrotask(() => {
+        conn.fail(new BlockedAddressError(`Refusing to dial blocked address: ${endpoint.host}`));
+      });
+      return conn;
+    }
+
     ConnectionManager.registerPeerEndpoint(config.remotePeerId, endpoint);
 
     // Encrypted TCP is preferred: data channels cap messages at ~256 KiB
@@ -876,12 +900,21 @@ export class ConnectionManager extends EventEmitter {
     }
   }
 
+  private _connectOutboundSocket(endpoint: PeerEndpoint): Socket {
+    const host = unwrapBracketedHost(endpoint.host);
+    return net.connect({
+      host,
+      port: endpoint.port,
+      ...(this._dialLookup ? { lookup: this._dialLookup } : {}),
+    });
+  }
+
   private _createWebRtcConnection(
     config: ConnectionConfig,
     conn: PeerConnection,
     endpoint: PeerEndpoint,
   ): void {
-    const signalingSocket = net.connect({ host: endpoint.host, port: endpoint.port });
+    const signalingSocket = this._connectOutboundSocket(endpoint);
     signalingSocket.setKeepAlive(true, TCP_KEEPALIVE_INITIAL_DELAY_MS);
     conn.attachSignalingSocket(signalingSocket);
 
@@ -943,7 +976,7 @@ export class ConnectionManager extends EventEmitter {
     conn: PeerConnection,
     endpoint: PeerEndpoint,
   ): void {
-    const socket = net.connect({ host: endpoint.host, port: endpoint.port });
+    const socket = this._connectOutboundSocket(endpoint);
 
     // Once offered, the handshake fails closed on timeout — never a plaintext downgrade.
     const useEncryption =
@@ -1508,8 +1541,14 @@ export class ConnectionManager extends EventEmitter {
           conn.fail(new Error(`Peer ${conn.remotePeerId} sent unsigned SDP`));
           return;
         }
-        rtc.setRemoteDescription(signal.sdp, signal.descriptionType);
+        const remoteSdp = !this._allowPrivateAddresses
+          ? sanitizeRemoteRtcSdp(signal.sdp)
+          : signal.sdp;
+        rtc.setRemoteDescription(remoteSdp, signal.descriptionType);
       } else {
+        if (!this._allowPrivateAddresses && !isAllowedRemoteIceCandidate(signal.candidate)) {
+          return;
+        }
         // Candidates stay unsigned: DTLS still verifies the cert against the
         // signed SDP fingerprint, so tampering can only break connectivity.
         rtc.addRemoteCandidate(signal.candidate, signal.mid);
