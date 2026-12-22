@@ -750,22 +750,19 @@ export function registerVerifierRunCommand(verifier: Command): void {
       const evidenceDir = verifierEvidenceDir((await loadConfig(globals.config).catch(() => null))?.verifier, globals.dataDir)
       const recordHealth = shouldRecordRunHealth({ ...options, modelValue, fromWatch: isVerifierWatchChild() })
       let last: VerifierRoundOutcome | null
+      const outcomes: VerifierRoundOutcome[] = []
       try {
-        last = await runVerifierRounds(
-          rounds,
-          (round) => runVerifierRound(modelValue, round === 1 ? options : { ...options, fresh: false }, command),
-        )
+        last = await runVerifierRounds(rounds, async (round) => {
+          const outcome = await runVerifierRound(modelValue, round === 1 ? options : { ...options, fresh: false }, command)
+          if (!outcome.epochChanged) outcomes.push(outcome)
+          return outcome
+        })
       } catch (error) {
         await recordFailedRunStatus(evidenceDir, startedAt, error)
         if (recordHealth) await recordRunHealth(evidenceDir, { failedModels: new Map(), depositShortfall: null, error })
         throw error
       }
-      if (recordHealth) {
-        await recordRunHealth(evidenceDir, {
-          failedModels: new Map([...(last?.healthEnrollmentFailures ?? last?.enrollmentFailures ?? []), ...last?.problems?.failedModels ?? []]),
-          depositShortfall: last?.problems?.depositShortfall ?? null,
-        })
-      }
+      if (recordHealth) await recordRunHealth(evidenceDir, runHealthProblems(outcomes))
       const exitCode = runCommandExitCode(last)
       if (exitCode !== 0) process.exitCode = exitCode
       console.log(`Next: antseed verifier submit`)
@@ -868,6 +865,17 @@ export function maxRunRounds(options: RunOptions): number {
   return rounds
 }
 
+/** What a command's rounds say about the verifier: the last one that had a problem or left no failed audit waiting. */
+function runHealthProblems(outcomes: readonly VerifierRoundOutcome[]): RunAuditProblems & { failureWaits?: boolean } {
+  const rounds = outcomes.map(({ healthEnrollmentFailures, enrollmentFailures, problems, failureWaits }) => ({
+    failedModels: new Map([...(healthEnrollmentFailures ?? enrollmentFailures ?? []), ...problems?.failedModels ?? []]),
+    depositShortfall: problems?.depositShortfall ?? null,
+    failureWaits,
+  }))
+  return rounds.reverse().find((round) => !round.failureWaits || round.failedModels.size > 0 || round.depositShortfall !== null)
+    ?? { failedModels: new Map(), depositShortfall: null, failureWaits: true }
+}
+
 export interface VerifierRoundOutcome {
   /** Audits, close calls and question builds a later round can retry. */
   left: number
@@ -882,6 +890,8 @@ export interface VerifierRoundOutcome {
   failed?: boolean
   /** What of it the operator has to fix, for the health snapshot. */
   problems?: RunAuditProblems
+  /** Nothing was audited, or a failed audit still waits for its retry, so the round ends no earlier failure. */
+  failureWaits?: boolean
 }
 
 /** A seller the DIFF hold (`diff-hold.ts`) keeps out of this run's plan. */
@@ -1087,7 +1097,7 @@ export async function runVerifierRound(
       const models = [...requestedModels, ...confirmationOnly.keys()]
       if (models.length === 0) {
         console.log('No model is assigned to this auditor this epoch (more approved auditors than models) and no report waits for a confirmation; nothing to audit.')
-        return { left: 0, secondsLeftInEpoch: Infinity }
+        return { left: 0, secondsLeftInEpoch: Infinity, failureWaits: true }
       }
       const confirmationFor = (model: string, peer: { onChainAgentId?: number | bigint | string | null }) => (
         peer.onChainAgentId != null ? confirmations.get(model)?.get(String(peer.onChainAgentId)) : undefined
@@ -1689,7 +1699,7 @@ export async function runVerifierRound(
             printEpochTable(epoch, await loadEpochState(evidenceDir, epoch, testTiming), runModels.length > 0 ? runModels : models)
             console.log(chalk.green(`Epoch ${epoch}: nothing left to audit (sellers still skipped are listed above).`))
             console.log(`Next: antseed verifier submit`)
-            return { left: 0, secondsLeftInEpoch: epochWindow.endsAt - await clock(), ...unpricedOutcome }
+            return { left: 0, secondsLeftInEpoch: epochWindow.endsAt - await clock(), failureWaits: true, ...unpricedOutcome }
           }
         }
         const heldCount = plannedModels.reduce((total, entry) => total + entry.held.length, 0)
@@ -2583,6 +2593,7 @@ export async function runVerifierRound(
             secondsLeftInEpoch: epochWindow.endsAt - await clock(),
             enrollmentFailures,
             healthEnrollmentFailures,
+            failureWaits: true,
             ...unpricedOutcome,
             ...(epochChangedTo === undefined ? {} : { epochChanged: epochChangedTo }),
           }
@@ -2649,6 +2660,7 @@ export async function runVerifierRound(
           enrollmentFailures,
           healthEnrollmentFailures,
           failed: status.failures > 0 || skippedUnpriced,
+          failureWaits: left.retryAuditor + left.retrySeller > 0,
           problems: {
             ...auditProblems,
             failedModels: new Map([...unpriced, ...auditProblems.failedModels]),

@@ -708,6 +708,42 @@ test('verifier: a deposit shortfall ends only once a run found the deposit suffi
   assert.deepEqual(await tick(), ['verifier.deposit_ok'])
 })
 
+test('verifier: a failed run is over only with a real run, not while its audit waits for the retry', async () => {
+  const none = () => ({ failedModels: new Map<string, string>(), depositShortfall: null })
+  alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
+  destination(['verifier'])
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return types() }
+  await recordRunHealth(dir, { ...none(), failedModels: new Map([['model-a', 'out of credit']]) }, now)
+  assert.deepEqual(await tick(), ['verifier.run_failed'])
+  await recordRunHealth(dir, { ...none(), failureWaits: true }, now)
+  assert.deepEqual(await tick(), [])
+  await recordRunHealth(dir, { ...none(), error: new ChainUnreadableError('no chain') }, now)
+  await recordRunHealth(dir, { ...none(), failureWaits: true }, now)
+  assert.deepEqual(await tick(), [], 'nor after an RPC error in between')
+  assert.match((await alerts.verifierSummary())!.issues[0]!.message, /model-a: out of credit/)
+  await recordRunHealth(dir, none(), now)
+  assert.deepEqual(await tick(), ['verifier.run_ok'])
+})
+
+test('verifier: an incident that ends while no destination takes verifier alerts is closed without a word', async () => {
+  const none = { failedModels: new Map<string, string>(), depositShortfall: null }
+  alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
+  const only = destination(['verifier'])
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return types() }
+  const open = () => store.getAlertIncident(workspaceId(), 'verifier.run_failed') !== null
+  const fail = () => recordRunHealth(dir, { ...none, error: new Error('buyer proxy is not connected') }, now)
+  await fail()
+  assert.deepEqual(await tick(), ['verifier.run_failed'])
+  store.updateAlertDestination(only.id, { enabled: false })
+  assert.deepEqual([await tick(), open()], [[], true], 'still failing')
+  await recordRunHealth(dir, none, now)
+  assert.deepEqual([await tick(), open()], [[], false])
+  store.updateAlertDestination(only.id, { enabled: true })
+  assert.deepEqual(await tick(), [])
+  await fail()
+  assert.deepEqual(await tick(), ['verifier.run_failed'], 'a new failure alerts again')
+})
+
 test('verifier: a gateway that starts during the scan that finds a turn passed sends no recovery', async () => {
   const chainNow = Math.floor(now / 1_000)
   const window = { epoch: '7', endsAt: chainNow + 100 * 3_600 }

@@ -1748,6 +1748,36 @@ test('verifier run records its outcome and the epoch in the health snapshot, als
   assert.equal((await status(scenario)).state, 'failed')
 }))
 
+test('a failed audit that waits for its retry stays the run\'s outcome until the retry succeeds', async () => withScenario(async (scenario) => {
+  scenario.assigned = true
+  const { loadConfig } = fakeHolder.laneFakes
+  fakeHolder.laneFakes['loadConfig'] = async () => loadConfig!()
+  const sells = (models: string[]) => { scenario.snapshots = [snapshot([{ ...seller('aa'.repeat(20), models), onChainAgentId: 5 } as PeerInfo])] }
+  sells(['model-a'])
+  scenario.questionSets = new Set(['model-a', 'model-b'])
+  const verdict = computeKbfVerdict({ selfHamming: 30, selfTotal: 300, minCoverage: 0.5, minDiffCoverage: 0.8, targetMatchVector: Array.from({ length: 100 }, () => 1) })
+  scenario.firstResult = (model, peerId) => ({
+    ...closeCallResult(model, peerId), status: verdict.verdict, stats: { ...verdict.stats, selfCoverage: 1 }, correctProbeCount: 100, incorrectProbeCount: 0, correctRate: 1,
+  })
+  const runCommand = async () => {
+    const program = new Command().exitOverride().option('--data-dir <path>').option('--config <path>')
+    registerVerifierRunCommand(program.command('verifier'))
+    scenario.log.length = 0
+    await program.parseAsync(['--data-dir', scenario.dir, '--config', join(scenario.dir, 'config.json'), 'verifier', 'run', '--skip-version-check'], { from: 'user' })
+    const { kind, failedModels } = (await readVerifierHealth(scenario.evidenceDir))!.run!
+    return [kind, failedModels, [...new Set(scenario.log.filter((line) => line.startsWith('audit')).map((line) => line.match(/model-\w/)![0]))]]
+  }
+  scenario.audit = async () => { throw new Error('something broke') }
+  assert.deepEqual(await runCommand(), ['failed', ['model-a'], ['model-a']], 'its second round finds nothing due')
+  scenario.audit = async () => undefined
+  assert.deepEqual(await runCommand(), ['failed', ['model-a'], []], 'nothing due')
+  sells(['model-a', 'model-b'])
+  assert.deepEqual(await runCommand(), ['failed', ['model-a'], ['model-b']], 'only the other model was audited')
+  await afterRetrySpacing(async () => {
+    assert.deepEqual(await runCommand(), ['ok', [], ['model-a']])
+  })
+}))
+
 test('an RPC error while reading the DIFF hold is still one for the health snapshot', async () => withScenario(async (scenario) => {
   scenario.clientAvailable = true
   scenario.snapshots = [snapshot([{ ...seller('aa'.repeat(20), ['model-a']), onChainAgentId: 5 } as PeerInfo])]

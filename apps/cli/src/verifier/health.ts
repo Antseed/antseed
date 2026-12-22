@@ -351,7 +351,7 @@ export async function recordDepositSufficient(evidenceDir: string): Promise<void
 }
 
 export async function recordRunHealth(
-  evidenceDir: string, problems: RunAuditProblems & { error?: unknown }, now = Date.now(),
+  evidenceDir: string, problems: RunAuditProblems & { error?: unknown; failureWaits?: boolean }, now = Date.now(),
 ): Promise<void> {
   const { error, failedModels } = problems
   // Nothing is wrong with the verifier, and the run that has the data dir records its own outcome.
@@ -367,8 +367,11 @@ export async function recordRunHealth(
     const shortfall = depositShortfall ?? run?.depositShortfall ?? null
     const recorded = kind === 'ok' && shortfall ? 'deposit_shortfall' : kind
     const message = problem ?? shortfall
+    // Neither an RPC error nor a run that left the failed audit waiting ends an earlier failure.
+    const stands = (kind === 'rpc_error' && run?.kind === 'failed')
+      || (kind === 'ok' && problems.failureWaits === true && run?.ok === false && run.kind !== 'rpc_error')
     return {
-      run: busy && run ? { ...run, at: now } : {
+      run: (busy || stands) && run ? { ...run, at: now } : {
         at: now,
         ok: busy || recorded === 'ok',
         kind: busy ? 'ok' : recorded,

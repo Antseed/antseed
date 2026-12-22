@@ -99,6 +99,8 @@ When a verifier is configured on the gateway's host (through `verifier` settings
 
 To tell whether `watch` is still running, the gateway checks the verifier's process ID, so it must be able to see that process. In Docker, a shared data folder alone is not enough: run both in the same container, or let their containers share a PID namespace (`--pid`); otherwise the gateway can report the wrong status.
 
+Run the verifier with the same CLI version as the gateway, or a newer one. A `watch` from before verifier alerts writes no status file, so the page can show it as running, but the gateway can't alert when it stops.
+
 | Alert | When | Resolves with |
 | --- | --- | --- |
 | Verifier stopped (`verifier.stopped`) | Continuous `antseed verifier watch` is gone, or it has made no progress for a long time. One-shot `watch --once` runs are not monitored for missed or stalled ticks; monitor those through your cron or systemd timer. | `verifier.running` |
@@ -112,7 +114,7 @@ The gateway looks in its own data directory (`verifier/evidence/health.json`), o
 
 Enable **Credits** (with a **Low credits below** threshold) alongside **Verifier** to get warned before buyer USDC runs too low for new payment channels. **Credits** watches the selected workspace's buyer wallet, so it gives advance warnings for the verifier's buyer only when the gateway workspace monitors the same wallet the verifier uses. If the verifier uses a different buyer wallet, `ANTSEED_VERIFIER_DATA_DIR` only reads verifier status; **Verifier** still sends `verifier.deposit_shortfall` when an audit stops or the buyer refuses a request, rather than warning on a low balance in advance.
 
-Stopping `verifier watch` on purpose also raises `verifier.stopped`. When you stop running a verifier on this host for good, delete its `health.json` and remove `ANTSEED_VERIFIER_DATA_DIR` or the `verifier` settings from the gateway's config, and the gateway no longer shows it.
+Stopping `verifier watch` on purpose also raises `verifier.stopped`. When you stop running a verifier on this host for good, delete its `health.json` and remove `ANTSEED_VERIFIER_DATA_DIR` or the `verifier` settings from the gateway's config. Then restart the gateway, and it no longer shows the verifier.
 
 ## Who can see and change alerts
 
