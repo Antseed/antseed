@@ -1,5 +1,6 @@
-import { Contract } from 'ethers';
+import { Contract, Interface, getAddress } from 'ethers';
 import { BaseEvmClient } from './base-evm-client.js';
+import type { MulticallRequest } from './multicall.js';
 
 export interface PointsPolicyRegistryClientConfig { rpcUrl: string; fallbackRpcUrls?: string[]; contractAddress: string; evmChainId?: number; }
 
@@ -10,6 +11,13 @@ export const POINTS_POLICY_REGISTRY_ABI = [
   'function MAX_POLICIES() external view returns (uint256)',
   'function owner() external view returns (address)',
 ] as const;
+
+const POINTS_POLICY_REGISTRY_IFACE = new Interface(POINTS_POLICY_REGISTRY_ABI);
+
+/** The multicall request for `isPolicyRegistered(policy)`. */
+export function isPolicyRegisteredRequest(registry: string, policy: string): MulticallRequest {
+  return { target: getAddress(registry), iface: POINTS_POLICY_REGISTRY_IFACE, method: 'isPolicyRegistered', args: [getAddress(policy)] };
+}
 
 const WASH_POLICY_ABI = ['function washTradingRegistry() external view returns (address)'] as const;
 

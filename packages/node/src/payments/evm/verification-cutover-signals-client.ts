@@ -1,16 +1,14 @@
-import { Interface, getAddress, type AbstractProvider } from 'ethers';
+import type { AbstractProvider } from 'ethers';
 import { createCachedMulticallReader, type MulticallRequest } from './multicall.js';
-import { POINTS_POLICY_REGISTRY_ABI } from './points-policy-registry-client.js';
+import { isPolicyRegisteredRequest } from './points-policy-registry-client.js';
 import type { VerificationSignalsClient } from './verification-signals-client.js';
 import type { ServiceVerdicts, VerificationServiceQuery, VerificationV2SignalsClient } from './verification-v2-signals-client.js';
-
-const POINTS_POLICY_REGISTRY_IFACE = new Interface(POINTS_POLICY_REGISTRY_ABI);
 
 /**
  * For a chain that has both the V1 and the V2 verification contracts: reads V1 while its points policy
  * is registered in the points policy registry, and V2 once the owner has swapped it out. The swap is the
  * cutover (M006 README), so buyers keep live V1 DIFFs through V2's shadow period and follow the switch
- * without an update.
+ * without an update. The V2 client checks the registration again in its own multicall (`replacedPolicy`).
  */
 export class VerificationCutoverSignalsClient {
   private readonly _read: (requests: MulticallRequest[]) => Promise<Array<unknown[] | null>>;
@@ -23,10 +21,7 @@ export class VerificationCutoverSignalsClient {
     addresses: { pointsPolicyRegistry: string; v1PointsPolicy: string },
   ) {
     this._read = createCachedMulticallReader(provider);
-    this._registration = {
-      target: getAddress(addresses.pointsPolicyRegistry), iface: POINTS_POLICY_REGISTRY_IFACE,
-      method: 'isPolicyRegistered', args: [getAddress(addresses.v1PointsPolicy)],
-    };
+    this._registration = isPolicyRegisteredRequest(addresses.pointsPolicyRegistry, addresses.v1PointsPolicy);
   }
 
   /** Throws when the registration cannot be read, so the caller keeps its last good answer. */

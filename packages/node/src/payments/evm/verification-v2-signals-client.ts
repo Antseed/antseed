@@ -3,6 +3,7 @@ import { verificationServiceKey } from '../../reputation/model-reputation.js';
 import type { OnChainVerificationStatus } from '../../types/peer.js';
 import type { VerificationV2Addresses } from '../chain-config.js';
 import { createCachedMulticallReader, type MulticallRequest } from './multicall.js';
+import { isPolicyRegisteredRequest } from './points-policy-registry-client.js';
 import { VERIFIER_VERDICT, serviceHash } from './verification/common.js';
 import { KBF_AUDITS_V2_ABI } from './verification/kbf-audits-v2-client.js';
 import { buildLivePolicyPlan, resolveLivePolicyState } from './verification/live-policy.js';
@@ -58,6 +59,11 @@ export interface VerificationV2SignalsOptions {
    * finish in one multicall round trip while `usageAccounting.pointsPolicy()` still points there.
    */
   pointsPolicyRegistry?: string;
+  /**
+   * The V1 points policy V2 replaces. A read whose own block still has it registered throws, so an RPC
+   * node behind the cutover cannot show V2 before the switch.
+   */
+  replacedPolicy?: string;
 }
 
 /**
@@ -79,6 +85,7 @@ export class VerificationV2SignalsClient {
   private readonly _kbf: string;
   private readonly _usageAccounting: string | undefined;
   private readonly _pointsPolicyRegistry: string | undefined;
+  private readonly _replacedPolicy: string | undefined;
 
   constructor(
     provider: AbstractProvider,
@@ -90,6 +97,7 @@ export class VerificationV2SignalsClient {
     this._kbf = getAddress(addresses.kbfAuditsV2);
     if (options?.usageAccounting) this._usageAccounting = getAddress(options.usageAccounting);
     if (options?.pointsPolicyRegistry) this._pointsPolicyRegistry = getAddress(options.pointsPolicyRegistry);
+    if (options?.replacedPolicy) this._replacedPolicy = getAddress(options.replacedPolicy);
   }
 
   async readServiceVerdicts(queries: readonly VerificationServiceQuery[]): Promise<Map<number, ServiceVerdicts>> {
@@ -104,6 +112,9 @@ export class VerificationV2SignalsClient {
     });
     const requests: MulticallRequest[] = [...policyPlan.requests];
     const push = (request: MulticallRequest): number => requests.push(request) - 1;
+    const replaced = this._pointsPolicyRegistry && this._replacedPolicy
+      ? push(isPolicyRegisteredRequest(this._pointsPolicyRegistry, this._replacedPolicy))
+      : null;
     const calls = [...agents].map(([agentId, keys]) => {
       const id = BigInt(agentId);
       return {
@@ -117,6 +128,7 @@ export class VerificationV2SignalsClient {
       };
     });
     const results = await this._read(requests);
+    if (replaced !== null && results[replaced]?.[0] !== false) throw new Error('the V1 points policy is still registered in this V2 read');
     const policy = await resolveLivePolicyState(results, policyPlan, this._read);
     const policyReadable = policy.state !== 'unknown';
     const policyConfirmedInactive = policy.state === 'inactive';

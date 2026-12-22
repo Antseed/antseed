@@ -667,6 +667,7 @@ function createVerificationSignalsClient(
     ? new VerificationV2SignalsClient(provider, payments.verificationV2, {
         ...(payments.usageAccountingAddress ? { usageAccounting: payments.usageAccountingAddress } : {}),
         ...(pointsPolicyRegistryAddress ? { pointsPolicyRegistry: pointsPolicyRegistryAddress } : {}),
+        ...(v1 && verificationPointsPolicyAddress ? { replacedPolicy: verificationPointsPolicyAddress } : {}),
       })
     : null;
   if (v1 && v2 && pointsPolicyRegistryAddress && verificationPointsPolicyAddress) {

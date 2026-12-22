@@ -188,6 +188,21 @@ describe('VerificationV2SignalsClient', () => {
     expect(direct.policyInactive).toBe(true);
   });
 
+  it('refuses a read whose own block still has the V1 points policy registered, so a lagging RPC keeps the last good answer', async () => {
+    const { provider, chain } = fakeProvider({
+      model: { [`7:${serviceHash('model-a')}`]: 2 }, modelStatus: { 7: [0, 1] }, multipliers: { 7: [9_600, 9_600, true] },
+    });
+    const client = new VerificationV2SignalsClient(provider, ADDRESSES, {
+      usageAccounting: USAGE_ACCOUNTING, pointsPolicyRegistry: POINTS_POLICY_REGISTRY, replacedPolicy: STANDALONE_POLICY,
+    });
+    const queries = [{ agentId: 7, services: ['model-a'] }];
+    const registered = chain.registeredByRegistry[POINTS_POLICY_REGISTRY.toLowerCase()]!;
+    registered.add(STANDALONE_POLICY.toLowerCase());
+    await expect(client.readServiceVerdicts(queries)).rejects.toThrow(/V1 points policy is still registered/);
+    registered.delete(STANDALONE_POLICY.toLowerCase());
+    expect((await client.readServiceVerdicts(queries)).get(7)?.diff).toEqual(['model-a']);
+  });
+
   it('leaves out an agent when liveModelVerdict fails, but keeps KBF verdicts when points reads fail', async () => {
     const { provider: revertVerdict } = fakeProvider({ revert: new Set(['liveModelVerdict:9']) });
     const verdictResult = await new VerificationV2SignalsClient(revertVerdict, ADDRESSES, LIVE_OPTS).readServiceVerdicts([

@@ -132,7 +132,7 @@ export type {
   WashTradingRegistryClientConfig, WashTradingSellerStatus, WashTradingProofStatus, WashTradingRegistryConfig,
   BlockReference, BlockAuthenticationChunk, SellerProofArtifact, SellerProofSubmissionStep,
 } from './evm/wash-trading-registry-client.js';
-export { PointsPolicyRegistryClient, POINTS_POLICY_REGISTRY_ABI } from './evm/points-policy-registry-client.js';
+export { PointsPolicyRegistryClient, POINTS_POLICY_REGISTRY_ABI, isPolicyRegisteredRequest } from './evm/points-policy-registry-client.js';
 export type { PointsPolicyRegistryClientConfig } from './evm/points-policy-registry-client.js';
 export { SellerRewardsPoolClient } from './evm/seller-rewards-pool-client.js';
 export type { SellerRewardsPoolClientConfig } from './evm/seller-rewards-pool-client.js';
