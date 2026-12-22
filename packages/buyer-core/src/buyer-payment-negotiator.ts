@@ -751,29 +751,29 @@ export class BuyerPaymentNegotiator {
       );
     }
 
-    // A replacement connection may be wired after any wait below: what was
-    // decided on this connection says nothing about the channel on that one.
-    const assertConnected = () => {
+    // The connection or the channel may be replaced during any wait below: what
+    // was decided on this one says nothing about its replacement.
+    const assertCurrent = () => {
       if (isConnectionDown(conn)) throw new Error(`Connection to ${peerId} ${conn.state.toLowerCase()} before the channel close request was sent`);
+      if (!this._isLiveChannel(peerId, session.sessionId)) {
+        throw buyerFault(
+          `Payment channel ${session.sessionId.slice(0, 18)}... with seller ${peerId.slice(0, 12)}... was retired before it could be closed`,
+          'buyer-session-state',
+        );
+      }
     };
     // Flush any SpendingAuth the buyer still owes for the last response first —
     // otherwise the seller rejects with 'pending_auth' on the very first try.
     await this.drainPendingNeedAuth(peerId);
-    assertConnected();
+    assertCurrent();
     // A close request can carry a claimable SpendingAuth. If persisting the
     // outstanding response authorization fails, abort rather than signing and
     // transmitting another authorization from non-durable in-memory state.
     await this.sendPostResponseAuthTo(peerId, conn);
-    if (!this._isLiveChannel(peerId, session.sessionId)) {
-      throw buyerFault(
-        `Payment channel ${session.sessionId.slice(0, 18)}... with seller ${peerId.slice(0, 12)}... was retired before it could be closed`,
-        'buyer-session-state',
-      );
-    }
 
     const pmux = this.getOrCreatePaymentMux(peerId, conn);
-    const payload = await this._bpm.buildCloseChannelRequest(peerId, { includeAuth, maxCumulative, channelId: session.sessionId });
-    assertConnected();
+    const payload = await this._bpm.buildCloseChannelRequest(peerId, { includeAuth, maxCumulative, beforeSigning: assertCurrent });
+    assertCurrent();
 
     const result = await new Promise<CloseChannelResultPayload>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -1042,6 +1042,13 @@ export class BuyerPaymentNegotiator {
     const paymentChannelId = buffered?.channelId
       ?? (responseAlreadyHasRequirements && typeof directPaymentBody?.channelId === 'string' ? directPaymentBody.channelId : null);
     const session = this._bpm.getActiveSession(peer.peerId);
+    const opening = this._negotiationLocks.get(peer.peerId);
+    if (session && opening && !paymentChannelId) {
+      // The seller had no channel yet when it sent this: a parallel request is
+      // opening one. A chain read can miss its reserve, so never recover it here.
+      await opening.catch(() => undefined);
+      return { action: 'retry' };
+    }
     const aboutOtherChannel = session != null && paymentChannelId != null
       && paymentChannelId.toLowerCase() !== session.sessionId.toLowerCase();
     if (aboutOtherChannel) {
@@ -2059,6 +2066,8 @@ export class BuyerPaymentNegotiator {
         cumulativeAfter = await signedAfterExtend();
       }
       if (cumulativeAfter <= cumulativeBefore) {
+        // Only on a live connection: one that dropped meanwhile says nothing about the channel.
+        this._ownPaymentMux(peer.peerId, conn, requestId);
         // extendCurrentSpendingAuth was a no-op — the overdraft window and reserve ceiling
         // are both wedged. Retire the session so the caller negotiates a fresh channel
         // instead of spinning in an infinite 402 retry loop.
@@ -2080,11 +2089,10 @@ export class BuyerPaymentNegotiator {
     return true;
   }
 
-  /** The payment mux of `conn`. Fails once `conn` dropped and another connection took over: its 402 says nothing about that one. */
+  /** The payment mux of `conn`. Fails once `conn` dropped: what it can't send says nothing about the channel, nor about a connection that took over. */
   private _ownPaymentMux(peerId: PeerId, conn: BuyerConnection, requestId = 'recovery'): PaymentMux {
-    const pmux = this.getOrCreatePaymentMux(peerId, conn);
-    if (!pmux.sendsOver(conn)) throw new Error(`Connection to ${peerId} ${conn.state.toLowerCase()} during request ${requestId}`);
-    return pmux;
+    if (isConnectionDown(conn)) throw new Error(`Connection to ${peerId} ${conn.state.toLowerCase()} during request ${requestId}`);
+    return this.getOrCreatePaymentMux(peerId, conn);
   }
 
   /**

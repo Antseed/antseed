@@ -1601,7 +1601,7 @@ describe('BuyerPaymentNegotiator', () => {
       const promise = negotiator.requestChannelClose(SELLER_PEER_ID, conn, { includeAuth: false });
       await vi.waitFor(() => expect(conn.send).toHaveBeenCalled());
       expect((bpm as Record<string, unknown>).buildCloseChannelRequest)
-        .toHaveBeenCalledWith(SELLER_PEER_ID, { includeAuth: false, channelId: CHANNEL_ID });
+        .toHaveBeenCalledWith(SELLER_PEER_ID, expect.objectContaining({ includeAuth: false }));
 
       replyWithResult({ version: 1, channelId: CHANNEL_ID, status: 'closed', finalAmount: '0' });
       await promise;
