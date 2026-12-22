@@ -14,6 +14,7 @@ import {
   endedWithoutAnswer,
   extractErrorMessage,
   headerValue,
+  isNonEmptyString,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
   parseJsonObject,
@@ -36,7 +37,7 @@ export interface ServiceApiResponseTransformOptions {
 export interface ServiceApiResponseTransformResult {
   response: SerializedHttpResponse;
   /**
-   * Present for any translated 2xx JSON answer: true when the model stopped with no text
+   * Present for any translated 2xx JSON answer that did not fail: true when the model stopped with no text
    * and no tool call under a normal finish reason (`endedWithoutAnswer`).
    */
   noAnswer?: boolean;
@@ -85,6 +86,10 @@ export function transformResponseWithOutcome(
   if (source.statusCode >= 400) {
     return { response: transformErrorResponse(source, parsed, options) };
   }
+  const failure = source.statusCode < 300 ? failedAnswerError(parsed, options.from) : null;
+  if (failure) {
+    return { response: transformErrorResponse({ ...response, statusCode: failedAnswerStatus(failure) }, { error: failure }, options) };
+  }
 
   const normalized = normalize(parsed, {
     id: fallbackResponseId(response.requestId, options.to),
@@ -112,6 +117,35 @@ export function transformResponseWithOutcome(
     response: { ...response, ...rendered },
     ...(noAnswer !== undefined ? { noAnswer } : {}),
   };
+}
+
+/** Error codes and types that say the request itself is at fault. */
+const REQUEST_ERRORS = new Set<unknown>([
+  'invalid_request_error', 'request_too_large', 'context_length_exceeded',
+  // The codes of a failed Responses answer that are about its prompt or images.
+  'invalid_prompt', 'bio_policy', 'misalignment_policy_violation', 'invalid_image', 'invalid_image_format',
+  'invalid_base64_image', 'invalid_image_url', 'image_too_large', 'image_too_small', 'image_parse_error',
+  'image_content_policy_violation', 'invalid_image_mode', 'image_file_too_large', 'unsupported_image_media_type',
+  'empty_image_file', 'failed_to_download_image', 'image_file_not_found',
+]);
+
+/**
+ * The HTTP status of a failure sent with a 2xx: 400 when the request is at fault, so that the buyer
+ * does not ask every seller, else 502. A rate limit is a 502 too: the buyer asks a 429's seller again
+ * up to twice, and a seller charges for each 2xx it sends.
+ */
+function failedAnswerStatus({ code, type }: Record<string, unknown>): number {
+  // OpenAI types these two as request errors, but they are the seller's.
+  if (code === 'model_not_found' || code === 'invalid_api_key') return 502;
+  return REQUEST_ERRORS.has(code) || REQUEST_ERRORS.has(type) ? 400 : 502;
+}
+
+/** The error of a body that says it failed, or null. Never the body's output. */
+function failedAnswerError(parsed: Record<string, unknown>, from: ServiceApiProtocol): Record<string, unknown> | null {
+  const { error, status } = parsed;
+  if (isRecord(error) && [error.message, error.code, error.type].some(isNonEmptyString)) return error;
+  const failed = from === 'openai-responses' && (status === 'failed' || status === 'cancelled');
+  return failed ? { message: extractErrorMessage(parsed) } : null;
 }
 
 function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {

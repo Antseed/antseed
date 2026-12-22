@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   errorEventStreamAsJson,
   transformResponse,
+  transformResponseWithOutcome,
   type SerializedHttpResponse,
   type ServiceApiProtocol,
 } from '../src/index.js';
@@ -131,6 +132,78 @@ describe('transformResponse with an HTTP error sent as an event stream', () => {
       expect(transformResponse(native, { from, to: from, streamRequested: true })).toBe(native);
     });
   }
+});
+
+describe('transformResponse with a 2xx answer that says it failed', () => {
+  const OUTPUT = [
+    { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'half an answer' }] },
+    { type: 'function_call', call_id: 'call_1', name: 'lookup', arguments: '{}' },
+  ];
+  const translate = (from: ServiceApiProtocol, to: ServiceApiProtocol, body: unknown, streamRequested = false) =>
+    transformResponseWithOutcome(response(200, STALE_HEADERS, JSON.stringify(body)), { from, to, streamRequested })!;
+
+  for (const to of ['openai-chat-completions', 'anthropic-messages'] as const) {
+    for (const streamRequested of [false, true]) {
+      it(`answers a failed Responses body as a ${to} error without its output (stream: ${streamRequested})`, () => {
+        for (const output of [[], OUTPUT]) {
+          const error = { code: 'server_error', message: 'backend failed' };
+          const result = translate('openai-responses', to, { id: 'resp_1', status: 'failed', error, output }, streamRequested);
+          expect(result.noAnswer).toBeUndefined();
+          expect(result.response.statusCode).toBe(502);
+          expect(result.response.headers).toEqual({ 'x-request-id': 'upstream-1', 'content-type': 'application/json' });
+          expect(jsonOf(result.response)).toEqual(to === 'anthropic-messages'
+            ? { type: 'error', error: { type: 'api_error', message: 'backend failed' } }
+            : { error: { ...error, type: 'api_error' } });
+        }
+      });
+    }
+  }
+
+  it.each(['failed', 'cancelled'])('answers a %s Responses body that names no error as an error', (status) => {
+    const { response: result } = translate('openai-responses', 'openai-chat-completions', { id: 'resp_1', status, error: null, output: OUTPUT });
+    expect(result.statusCode).toBe(502);
+    expect(jsonOf(result)).toEqual({ error: { type: 'api_error', message: 'Upstream error' } });
+  });
+
+  for (const { from, to } of TRANSLATED_PAIRS) {
+    it(`answers a 200 error body from ${from} as a ${to} error`, () => {
+      const { response: result, noAnswer } = translate(from, to, { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } });
+      expect(noAnswer).toBeUndefined();
+      expect(result.statusCode).toBe(502);
+      expect(jsonOf(result)).toEqual(to === 'anthropic-messages'
+        ? { type: 'error', error: { type: 'api_error', message: 'Overloaded' } }
+        : { error: { type: 'overloaded_error', message: 'Overloaded' } });
+    });
+  }
+
+  it.each([
+    // Not a 429, which the buyer sends to the same seller again: a seller charges for each 200.
+    [{ code: 'rate_limit_exceeded' }, 502],
+    [{ type: 'request_too_large' }, 400],
+    [{ code: 'invalid_prompt' }, 400],
+    [{ code: 'image_too_large' }, 400],
+    [{ code: 'unsupported_parameter', type: 'invalid_request_error' }, 400],
+    // The seller's own fault, though OpenAI types them as request errors: another seller can answer.
+    [{ code: 'model_not_found', type: 'invalid_request_error' }, 502],
+    [{ code: 'invalid_api_key', type: 'invalid_request_error' }, 502],
+    [{ code: 'some_new_code' }, 502],
+  ])('gives the error %j the status %i', (error, status) => {
+    const { response: result } = translate('openai-responses', 'openai-chat-completions', { status: 'failed', error: { ...error, message: 'No.' }, output: [] });
+    expect(result.statusCode).toBe(status);
+    expect(jsonOf(result).error).toMatchObject({ ...error, message: 'No.' });
+  });
+
+  it('leaves incomplete, empty and complete answers as they were, also with an error that says nothing', () => {
+    const read = (body: Record<string, unknown>) => {
+      const { response: result, noAnswer } = translate('openai-responses', 'anthropic-messages', body);
+      return [result.statusCode, jsonOf(result).stop_reason, noAnswer];
+    };
+    expect(read({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, error: null, output: [] })).toEqual([200, 'max_tokens', false]);
+    expect(read({ status: 'completed', error: null, output: [] })).toEqual([200, 'end_turn', true]);
+    for (const error of [null, {}, { code: null, message: '' }]) {
+      expect(read({ status: 'completed', error, output: OUTPUT })).toEqual([200, 'tool_use', false]);
+    }
+  });
 });
 
 describe('transformResponse with a translated success', () => {

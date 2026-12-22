@@ -8210,6 +8210,39 @@ test('a buffered Chat reply with empty choices translated to Messages fails over
   assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, 0)
 })
 
+test('a buffered Responses reply that failed goes to the next seller, and a failure of the request asks only one more', async () => {
+  const ask = async (code: string, failing: number) => {
+    const clock = makeTestClock()
+    const { cheap, pricier, extra } = makeModelSellers()
+    const sellers = [cheap, pricier, extra]
+    for (const seller of sellers) seller.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+    const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter(), clock.now, priceAndTrustPreferences)
+    let attempts = 0
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+      attempts += 1
+      const output = [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Hello.' }] }]
+      return jsonResponse(request.requestId, 200, attempts <= failing
+        ? { id: 'resp_1', status: 'failed', error: { code, message: 'No.' }, output: code === 'server_error' ? output : [] }
+        : { id: 'resp_2', status: 'completed', error: null, output })
+    }
+    const res = await invokeProxy(proxy, modelRequest())
+    const failures = sellers.map((seller) => sellerHealthOf(proxy, seller, clock.now())?.failures ?? 0)
+    return { status: res.statusCode, body: JSON.parse(res.body), attempts, failures }
+  }
+
+  const served = await ask('server_error', 1)
+  assert.equal(served.status, 200)
+  assert.equal(served.body.choices[0].message.content, 'Hello.')
+  assert.equal(served.attempts, 2)
+  assert.deepEqual(served.failures, [1, 0, 0])
+
+  const refused = await ask('invalid_prompt', 3)
+  assert.equal(refused.status, 400)
+  assert.equal(refused.body.error.code, 'invalid_prompt')
+  assert.equal(refused.attempts, 2)
+  assert.deepEqual(refused.failures, [0, 0, 0])
+})
+
 test('a keepalive-only Chat stream translated to Messages is scored as an unfinished seller failure, not a success', async () => {
   const clock = makeTestClock()
   const { cheap, extra } = makeModelSellers()
