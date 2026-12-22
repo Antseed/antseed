@@ -137,13 +137,16 @@ export interface PublishedFlagReader {
   raisedFlags?(check: AuditCheckId, billingFindings: readonly string[]): number
 }
 
-/** What `createPublishedFlagReader` reads of the chain: the verifier client gives it. */
+/**
+ * What `createPublishedFlagReader` reads of the chain: pass the whole report source (`V2ReportSource`). Its check bits are
+ * required, so `verifier run` and `verifier submit` can't read one report by different rules.
+ */
 export interface PublishedFlagChain {
   queryModelAudits(filter: { model: string; auditor: string }, fromBlock: number): Promise<ModelAuditedEvent[]>
   reportRound(agentId: bigint, serviceHash: string): Promise<number>
   provider: { getBlock(blockNumber: number): Promise<{ timestamp: number } | null> }
-  checkFlags?(check: AuditCheckId): number
-  raisedFlags?(check: AuditCheckId, billingFindings: readonly string[]): number
+  checkFlags(check: AuditCheckId): number
+  raisedFlags(check: AuditCheckId, billingFindings: readonly string[]): number
 }
 
 /**
@@ -160,8 +163,8 @@ export function createPublishedFlagReader(chain: PublishedFlagChain, fetchText: 
       if (!block) throw new Error(`block ${blockNumber} is unavailable`)
       return block.timestamp
     },
-    ...(chain.checkFlags ? { checkFlags: chain.checkFlags } : {}),
-    ...(chain.raisedFlags ? { raisedFlags: chain.raisedFlags } : {}),
+    checkFlags: chain.checkFlags,
+    raisedFlags: chain.raisedFlags,
   }
 }
 

@@ -10,7 +10,7 @@ import {
   type BillingSubmitInput, type KbfV2ServiceStatus, type ModelAuditedEvent, type ServiceAuditedEvent, type ServiceBillingAuditedEvent, type VerificationV2Suite,
 } from '@antseed/node/payments'
 import { writeVerifierRunManifest, type VerifierRunManifestV1 } from '../../../verifier/audit-artifacts.js'
-import { FIXTURE_CONFIG, freshReferenceFixture, peerIdOf, referenceFixture, signedBilling, writeSignedAuditRun, type FixtureAudit } from '../../../verifier/model-audit-fixtures.test-support.js'
+import { FIXTURE_CONFIG, freshReferenceFixture, peerIdOf, referenceFixture, signedBilling, signedInputOverhead, writeSignedAuditRun, type FixtureAudit } from '../../../verifier/model-audit-fixtures.test-support.js'
 import type { AntseedConfig } from '../../../config/types.js'
 import { auditedModels } from '../../../verifier/audited-models.js'
 import { closeFinishedAuditWindows, openAuditWindow } from '../../../verifier/audit-window.js'
@@ -56,6 +56,8 @@ interface MockBilling {
   /** Read on every call, so a test can change the chain between the preparation and a send. */
   serviceEvents?: () => ServiceBillingAuditedEvent[]
   modelEvents?: ModelAuditedEvent[]
+  /** The penalty of each check bit in basis points, 0 for observe-only. */
+  penalties?: number[]
 }
 
 function mockV2Suite(input: {
@@ -87,6 +89,7 @@ function mockV2Suite(input: {
   const billingCalls: BillingSubmitInput[] = []
   const sellerOwner = getAddress('0x' + '9'.repeat(40))
   const billing = input.billing
+  const penalties = billing?.penalties ?? [1_000, 5_000, 5_000, 0, 5_000]
   const suite = {
     addresses: { kbfAuditsV2: KBF_AUDITS, ...(billing ? { billingAudits: BILLING_AUDITS } : {}) },
     provider: {
@@ -136,8 +139,8 @@ function mockV2Suite(input: {
     billing: !billing ? null : {
       deploymentBlock: 1,
       latestBlockNumber: async () => 100,
-      observeChecks: async () => billingFlag(BILLING_CHECK.CLAIM_OVERCHARGE),
-      checkConfigs: async () => [1_000, 5_000, 5_000, 0, 5_000].map((penaltyBps) => ({ enabled: true, penaltyBps })),
+      observeChecks: async () => penalties.reduce((mask, penalty, bit) => (penalty === 0 ? mask | (1 << bit) : mask), 0),
+      checkConfigs: async () => penalties.map((penaltyBps) => ({ enabled: true, penaltyBps })),
       requiredFaultReports: async () => 2,
       reportRound: async () => 0n,
       serviceStatus: async () => ({
@@ -898,9 +901,10 @@ test('another auditor\'s reports count on their own contract and for their own e
 
 /**
  * A first auditor's billing FAULT for overbilled input, published and reported at 00:10. `submit` sends a second auditor's
- * run of `audits` to both contracts while the FAULT waits.
+ * run of `audits` to both contracts while the FAULT waits. With `outputObserved` output overbilling has no penalty, and
+ * `overbilled` audits flag the input by the input overhead check and only the output by the billing check.
  */
-async function waitingBillingFault(t: test.TestContext, options: { kbfToo?: boolean } = {}) {
+async function waitingBillingFault(t: test.TestContext, options: { kbfToo?: boolean; outputObserved?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'antseed-submit-v2-billing-alternate-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const [seller, first, auditor] = Array.from({ length: 3 }, () => new Wallet(Wallet.createRandom().privateKey)) as [Wallet, Wallet, Wallet]
@@ -910,13 +914,24 @@ async function waitingBillingFault(t: test.TestContext, options: { kbfToo?: bool
   const base: FixtureAudit = { agentId: '2', seller, model: WAITING_MODEL, service: WAITING_MODEL, verdict: 'SAME', reference: referenceFixture(WAITING_MODEL, 20) }
   const overbilled = async (extra: Partial<FixtureAudit> = {}): Promise<FixtureAudit> => {
     const audit: FixtureAudit = { ...base, verdict: 'DIFF', questionsVerdict: 'SAME', ...extra }
+    if (options.outputObserved) {
+      return {
+        ...audit,
+        inputOverhead: await signedInputOverhead({ audit, auditor: extra.confirming ? auditor : first, overhead: 6_501 }),
+        billing: await signedBilling({
+          audit, behaviour: { protocols: ['openai-chat-completions'], cache: 'exact', inflateOutputTo: 30 },
+          thinking: { suppression: { overrides: { reasoning_effort: 'none' } }, unsuppressed: false },
+        }),
+      }
+    }
     return { ...audit, billing: await signedBilling({ audit, behaviour: { protocols: ['anthropic-messages'], cache: 'exact', inflateInput: 1_500, inflateFrom: 2 } }) }
   }
   const dirs = (name: string) => ({ evidenceDir: join(root, name, 'evidence'), banksDir: join(root, name, 'banks') })
 
   // The first auditor's FAULT, sent at 00:10.
   await writeSignedAuditRun({ ...dirs('first'), runId: 'first', epoch: '7', auditor: first, audits: [await overbilled(options.kbfToo ? { questionsVerdict: 'DIFF' } : {})] })
-  const reported = mockV2Suite({ epoch: 7n, billing: {} })
+  const penalties = options.outputObserved ? { penalties: [1_000, 0, 5_000, 0, 5_000] } : {}
+  const reported = mockV2Suite({ epoch: 7n, billing: penalties })
   await submitFixture({ ...dirs('first'), auditor: first, seller, config }, reported.suite, { target })
   const sent = reported.billingCalls[0]!
   const server = createServer(async (request, response) => {
@@ -939,24 +954,34 @@ async function waitingBillingFault(t: test.TestContext, options: { kbfToo?: bool
       blockNumber: 15, logIndex: 2, transactionHash: KBF_TX,
     } as ModelAuditedEvent],
   }
-  const submit = async (audits: FixtureAudit[], now = '02:00:00', run: { runId: string; completedAt: string; merged?: true } = { runId: 'run-1', completedAt: '01:30:00' }) => {
+  const submit = async (audits: FixtureAudit[], now = '02:00:00', run: {
+    runId: string; completedAt: string; merged?: true
+    /** The bits the waiting FAULT names, when not those its evidence was sent with; `sending` once the preparation is over. */
+    names?: (sending: boolean) => number
+  } = { runId: 'run-1', completedAt: '01:30:00' }) => {
     await writeSignedAuditRun({ ...dirs('second'), runId: run.runId, epoch: '7', auditor, completedAt: `2026-10-07T${run.completedAt}.000Z`, audits })
+    let sending = false
     const mock = mockV2Suite({
       ...chain,
+      onNonceRead: () => { sending = true },
       epoch: 7n, roster: [first.address, auditor.address], blockTime: (block) => atEpochTime(block === 15 ? '00:10:00' : now),
       billing: {
-        serviceEvents: () => [billingEvent(first.address, { agentId: 2n, modelHash: modelHash(WAITING_MODEL), serviceHash: serviceHash(WAITING_MODEL), transactionHash: FIRST_TX })],
+        ...penalties,
+        serviceEvents: () => [billingEvent(first.address, {
+          agentId: 2n, modelHash: modelHash(WAITING_MODEL), serviceHash: serviceHash(WAITING_MODEL), transactionHash: FIRST_TX,
+          faultFlags: run.names?.(sending) ?? sent.results[0]!.faultFlags,
+        })],
         modelEvents: [{
           modelHash: modelHash(WAITING_MODEL), auditor: first.address, epoch: 7n, evidenceHash: sent.evidenceHash, evidenceUri: sent.evidenceUri, resultCount: 1,
           blockNumber: 15, logIndex: 2, transactionHash: FIRST_TX,
         } as ModelAuditedEvent],
       },
     })
-    const { dropped } = await submitFixture({ ...dirs('second'), auditor, seller, config }, mock.suite, { ...(run.merged ? {} : { runId: run.runId }), target, testGatewayUrl })
-    return { mock, dropped }
+    const { dropped, billing } = await submitFixture({ ...dirs('second'), auditor, seller, config }, mock.suite, { ...(run.merged ? {} : { runId: run.runId }), target, testGatewayUrl })
+    return { mock, dropped, unsent: billing.flatMap((tally) => tally.unsent) }
   }
   const confirming = { confirmsDiff: true as const, confirming: { checks: ['billing' as const], reportedAt: atEpochTime('00:10:00') } }
-  return { base, overbilled, confirming, submit, first, evidenceDir: dirs('second').evidenceDir }
+  return { base, overbilled, confirming, submit, first, firstFlags: sent.results[0]!.faultFlags, evidenceDir: dirs('second').evidenceDir }
 }
 
 test('a billing confirmation offered beside the seller\'s latest result answers the FAULT waiting on the billing audits', async (t) => {
@@ -982,6 +1007,28 @@ test('a billing confirmation that raised another bit than the waiting FAULT neve
   const { mock, dropped } = await submit([await overbilled(), otherBit])
   assert.deepEqual(billingRows(mock.billingCalls), [[7n, [[2n, BILLING_VERDICT.FAULT, INPUT_OVERBILL]]]])
   assert.deepEqual(dropped.filter((row) => row.audit === 'billing'), [])
+})
+
+test('a confirmation repeats the test that proved the bit waiting, also when the billing test flagged only an observed bit', async (t) => {
+  const { overbilled, submit, firstFlags } = await waitingBillingFault(t, { outputObserved: true })
+  assert.equal(firstFlags, INPUT_OVERBILL | billingFlag(BILLING_CHECK.OUTPUT_OVERBILL))
+  // The first evidence has both tests flagged, but the FAULT waits for the input alone: `verifier run` asks for that test only.
+  const confirming = { confirmsDiff: true as const, confirming: { checks: ['input-overhead' as const], reportedAt: atEpochTime('00:10:00') } }
+  const { mock, dropped, unsent } = await submit([await overbilled(confirming)])
+  assert.deepEqual([dropped.filter((row) => row.audit === 'billing'), unsent], [[], []])
+  assert.deepEqual(billingRows(mock.billingCalls), [[7n, [[2n, BILLING_VERDICT.FAULT, INPUT_OVERBILL]]]])
+})
+
+test('a billing FAULT that names a bit its evidence does not prove is not confirmed, read before the preparation or right before the send', async (t) => {
+  const { overbilled, confirming, submit } = await waitingBillingFault(t)
+  const unproven = INPUT_OVERBILL | billingFlag(BILLING_CHECK.IMPOSSIBLE_CACHE)
+  const early = await submit([await overbilled(confirming)], undefined, { runId: 'run-1', completedAt: '01:30:00', names: () => unproven })
+  assert.deepEqual([early.mock.billingCalls, early.dropped.filter((row) => row.audit === 'billing').map((row) => [row.code, row.held])], [[], [['confirmation-hold', true]]])
+  assert.match(early.dropped.find((row) => row.audit === 'billing')!.reason, /does not support every check its report names/)
+  // Proven when the submit prepares, then replaced on the chain: the last read before the send decides again.
+  const late = await submit([await overbilled(confirming)], undefined, { runId: 'run-2', completedAt: '01:30:00', names: (sending) => (sending ? unproven : INPUT_OVERBILL) })
+  assert.deepEqual([late.mock.billingCalls, late.dropped.filter((row) => row.audit === 'billing')], [[], []])
+  assert.match(late.unsent.join('\n'), /does not support every check its report names/)
 })
 
 test('an offered result no billing test ran for never takes the place of the seller\'s latest billing result', async (t) => {

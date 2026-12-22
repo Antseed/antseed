@@ -91,6 +91,7 @@ test('readModuleReports seeds partial role scans from revocationNonceAtBlock and
     recordedStatus: async () => ({ modelHash: MODEL, verdict: VERIFIER_VERDICT.UNDETERMINED, epoch: 7n, flags: 0, updatedAt: 1_100 }),
     requiredDiffReports: async () => 2,
     checkFlags: () => 0,
+    raisedFlags: () => 0,
     confirmationRoster: async () => ({ auditors: [AUDITOR_A, AUDITOR_B], payoutByAuditor: new Map([[AUDITOR_A, AUDITOR_A], [AUDITOR_B, AUDITOR_B]]) }),
     payoutOf: async (a) => getAddress(a),
     revokedAuditors: async () => new Set(),

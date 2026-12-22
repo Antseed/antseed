@@ -56,8 +56,8 @@ export interface V2ReportSource {
   requiredDiffReports(): Promise<number>
   /** The contract's check bits a test's flag can stand for, 0 for a test it has none for (`PublishedFlagReader`). */
   checkFlags(check: AuditCheckId): number
-  /** The bits a flagged test of published evidence really raised, where its tests can stand for several (`PublishedFlagReader`). */
-  raisedFlags?(check: AuditCheckId, billingFindings: readonly string[]): number
+  /** The bits a flagged test of published evidence really raised: `checkFlags` where a test stands for one bit (`PublishedFlagReader`). */
+  raisedFlags(check: AuditCheckId, billingFindings: readonly string[]): number
   /** Auditors that can confirm this contract's reports now, and each one's payout address at the epoch. */
   confirmationRoster(): Promise<{ auditors: string[]; payoutByAuditor: Map<string, string> }>
   /** Who `auditor`'s reports of the epoch count for. */
@@ -179,6 +179,7 @@ export function v2ReportSource(suite: VerificationV2Suite, epoch: bigint, option
     recordedStatus: statusOf,
     requiredDiffReports: () => suite.kbf.requiredReports(VERIFIER_VERDICT.DIFF),
     checkFlags: modelCheckFlag,
+    raisedFlags: modelCheckFlag,
     confirmationRoster: async () => {
       const auditors = await v2Roster(suite, epoch)
       return { auditors, payoutByAuditor: await v2Payouts(suite, epoch, auditors) }

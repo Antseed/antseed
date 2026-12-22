@@ -440,9 +440,7 @@ async function prepareEpoch(input: SubmitV2Input, of: {
     const reports = await reportsOnce(source)
     const guardsOver = (over: ModuleReports, queryModelAudits = source.queryModelAudits): Promise<ModuleGuards> => moduleGuards({
       source, reports: over, auditor: address, epoch, evidenceDir,
-      reader: createPublishedFlagReader({
-        provider: source.provider, reportRound: source.reportRound, queryModelAudits, checkFlags: source.checkFlags,
-      }, (cidPath) => fetchIpfsText(cidPath, input.testGatewayUrl ? { ipfsGateway: input.testGatewayUrl } : {})),
+      reader: createPublishedFlagReader({ ...source, queryModelAudits }, (cidPath) => fetchIpfsText(cidPath, input.testGatewayUrl ? { ipfsGateway: input.testGatewayUrl } : {})),
       diffHoldEpochs: input.config.verifier?.diffHoldEpochs ?? DIFF_HOLD_EPOCHS,
       timing: input.testTiming,
     })
