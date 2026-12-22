@@ -66,7 +66,7 @@ test('eighteen processes opening a v2 database at once migrate it exactly once',
     const store = new GatewayStore(dir)
     try {
       assert.equal(store.database.pragma('user_version', { simple: true }), MIGRATIONS.length)
-      assert.equal(MIGRATIONS.length, 21, 'the console schema, chat history, free-seller requests, deposits, pinned-model splitting, response speed, video jobs, video commitments, routed requests, favorite models, route selections, transfer deposits, purchase statements, billing notes, video prices, the hourly usage rollup, alerts, the monthly statement rollup and non-verifier destination status are nineteen migrations on top of the two that shipped')
+      assert.equal(MIGRATIONS.length, 22, 'the console schema, chat history, free-seller requests, deposits, pinned-model splitting, response speed, video jobs, video commitments, routed requests, favorite models, route selections, transfer deposits, purchase statements, billing notes, video prices, the hourly usage rollup, alerts, the monthly statement rollup, member join times and non-verifier destination status are twenty migrations on top of the two that shipped')
       assert.equal(store.spendByPeriod({ keyId: 'key_team' }).total, 250_000, 'rollups were backfilled once')
       assert.deepEqual(store.listWorkspaces().map((ws) => ws.buyerIdentity), ['default', 'team-a'])
       assert.equal((store.database.prepare('SELECT COUNT(*) AS n FROM auth_schema_version').get() as { n: number }).n, 1)
@@ -285,6 +285,49 @@ test('a report by end user keeps the largest users and folds the rest into one r
   }
 })
 
+test('upgrading records when existing members joined: used invites, audited sign-ins and the first owner did, invitees did not', () => {
+  const { dir, cleanup } = tempDir()
+  try {
+    mkdirSync(join(dir, 'gateway'), { recursive: true })
+    const db = new Database(join(dir, 'gateway', 'gateway.db'))
+    for (const sql of MIGRATIONS.slice(0, 20)) db.exec(sql)
+    db.pragma('user_version = 20')
+    const member = db.prepare("INSERT INTO members (id, label, email, org_role, status, created_at) VALUES (?, ?, NULL, ?, ?, ?)")
+    const invite = db.prepare("INSERT INTO invites (id, token_hash, member_id, label, org_role, expires_at, used_at, created_at) VALUES (?, ?, ?, 'x', 'member', 50, ?, 5)")
+    member.run('mem_owner', 'Owner', 'owner', 'disabled', 1)
+    member.run('mem_joined', 'Joined', 'member', 'disabled', 2)
+    invite.run('inv_used', 'h1', 'mem_joined', 40)
+    member.run('mem_pending', 'Pending', 'member', 'invited', 3)
+    invite.run('inv_open', 'h2', 'mem_pending', null)
+    // Disabled before joining, its invite since revoked: only the audit log says an invite made it.
+    member.run('mem_revoked', 'Revoked', 'member', 'disabled', 4)
+    db.prepare("INSERT INTO audit_log (id, at, actor_kind, action, target_kind, target_id) VALUES ('aud_1', 4, 'cli', 'invite.create', 'member', 'mem_revoked')").run()
+    // Enabled before joining, signed in with a recovery link, then lost every sign-in method and was disabled:
+    // the invite is still unused, but the audit log shows they signed in.
+    member.run('mem_recovered', 'Recovered', 'member', 'disabled', 5)
+    invite.run('inv_unused', 'h3', 'mem_recovered', null)
+    db.prepare("INSERT INTO audit_log (id, at, actor_kind, action, target_kind, target_id) VALUES ('aud_2', 5, 'cli', 'invite.create', 'member', 'mem_recovered')").run()
+    db.prepare("INSERT INTO audit_log (id, at, actor_kind, actor_id, action, target_kind, target_id) VALUES ('aud_3', 30, 'member', 'mem_recovered', 'auth.credential_add', 'member', 'mem_recovered')").run()
+    db.prepare("INSERT INTO audit_log (id, at, actor_kind, actor_id, action, target_kind, target_id) VALUES ('aud_4', 31, 'member', 'mem_recovered', 'auth.sign_in', NULL, NULL)").run()
+    db.close()
+    const store = new GatewayStore(dir)
+    try {
+      assert.equal(store.getMember('mem_owner')!.joinedAt, 1)
+      assert.equal(store.getMember('mem_joined')!.joinedAt, 40)
+      assert.equal(store.getMember('mem_pending')!.joinedAt, null)
+      assert.equal(store.getMember('mem_revoked')!.joinedAt, null)
+      assert.equal(store.getMember('mem_recovered')!.joinedAt, 30, 'their first sign-in method, from the audit log')
+      assert.equal(store.memberNeverJoined('mem_owner'), false)
+      assert.equal(store.memberNeverJoined('mem_revoked'), true)
+      assert.equal(store.memberNeverJoined('mem_recovered'), false)
+    } finally {
+      store.close()
+    }
+  } finally {
+    cleanup()
+  }
+})
+
 test('a v1 database (before top-ups) upgrades straight to the current schema', () => {
   const { dir, cleanup } = tempDir()
   try {
@@ -446,13 +489,15 @@ test('reading one request never scans the whole ledger, with or without statisti
   }
 })
 
-test('migration v21 copies each destination\'s last delivery, and a verifier delivery after it stays separate', () => {
+for (const from of [20, 21]) test(`migration v22 from v${from} copies each destination's last delivery, and a verifier delivery after it stays separate`, () => {
   const { dir, cleanup } = tempDir()
   try {
     mkdirSync(join(dir, 'gateway'), { recursive: true })
     const db = new Database(join(dir, 'gateway', 'gateway.db'))
-    for (let i = 0; i < 20; i += 1) db.exec(MIGRATIONS[i]!)
-    db.pragma('user_version = 20')
+    for (const sql of MIGRATIONS.slice(0, from)) db.exec(sql)
+    db.pragma(`user_version = ${from}`)
+    db.prepare("INSERT INTO members (id, label, email, org_role, status, created_at) VALUES ('mem_owner', 'Owner', NULL, 'owner', 'active', 1)").run()
+    if (from === 21) db.prepare('UPDATE members SET joined_at = 7').run()
     db.prepare(`INSERT OR IGNORE INTO workspaces (id, name, buyer_identity, is_default, created_at)
       VALUES ('ws_default', 'Default', 'default', 1, 1)`).run()
     db.prepare(`INSERT INTO alert_destinations
@@ -462,6 +507,8 @@ test('migration v21 copies each destination\'s last delivery, and a verifier del
 
     const store = new GatewayStore(dir)
     try {
+      assert.equal(store.database.pragma('user_version', { simple: true }), 22)
+      assert.equal(store.getMember('mem_owner')!.joinedAt, from === 21 ? 7 : 1, 'the join times of v21 are filled in once')
       store.markAlertDestination('dest_plain', { ok: false, error: 'HTTP 502 verifier', verifier: true })
       const plain = store.getAlertDestination('dest_plain')!
       assert.deepEqual([plain.lastSentAt, plain.lastError], [100, 'HTTP 502 verifier'])

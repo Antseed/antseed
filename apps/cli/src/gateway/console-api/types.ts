@@ -111,6 +111,12 @@ export interface Member {
   /** How many keys this member may create on their own; null means no limit. */
   maxKeys: number | null
   createdAt: number
+  /**
+   * True for someone invited who never joined (invited, or disabled before joining): they can get a new
+   * invite, and can be removed unless a key, request or ledger entry names them (409 member_has_history).
+   * Older gateways omit it.
+   */
+  neverJoined?: boolean
 }
 
 /** What a plain workspace member sees of the others in their workspace. */
@@ -123,6 +129,8 @@ export type MemberSummary = Pick<Member, 'id' | 'label' | 'orgRole' | 'status'>
 // PATCH  /members/:id                   Partial<MemberInput>      → Member
 // POST   /members/:id/disable           → Member  (revokes their keys and sessions)
 // POST   /members/:id/enable            → Member
+// POST   /members/:id/invite            { expiresInHours? }        → Invite (with url; only for members who never joined)
+// DELETE /members/:id                   → 204     (only for members who never joined and own no keys or requests)
 // DELETE /members/:id/credentials/:credentialId → 204
 export interface MemberInput {
   label: string

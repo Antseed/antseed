@@ -321,6 +321,11 @@ export class AuthDb {
     }
   }
 
+  /** Members that have at least one sign-in method. */
+  memberIdsWithCredentials(): string[] {
+    return (this._db.prepare('SELECT DISTINCT member_id FROM auth_credentials').all() as Array<{ member_id: string }>).map((row) => row.member_id)
+  }
+
   // ── Enrollments ─────────────────────────────────────────────────────────
 
   createEnrollment(memberId: string): string {
