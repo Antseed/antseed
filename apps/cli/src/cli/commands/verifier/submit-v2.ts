@@ -103,13 +103,8 @@ export interface SubmitV2Result {
   dropped: Array<DroppedRow & { model: string }>
 }
 
-function deferredTally(keys: readonly string[], reason: string): SendLoopTally {
-  return {
-    ...emptySendLoopTally(),
-    failed: keys.length,
-    deferred: keys.length,
-    unsent: keys.map((key) => `${key}: ${reason}`),
-  }
+function deferredTally(unsent: readonly string[]): SendLoopTally {
+  return { ...emptySendLoopTally(), failed: unsent.length, deferred: unsent.length, unsent: [...unsent] }
 }
 
 /** A run that waited less than the rules is never submitted off a local fork, whatever the config says now. */
@@ -319,7 +314,8 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
     results: Awaited<ReturnType<typeof prepareKbfV2>>['results']
   }> = []
   const outcomes: ModelOutcome[] = []
-  const roleLostKeys: string[] = []
+  /** Models refused as a whole (the epoch moved on, or the KBF role is gone): each one fails the submit. */
+  const refused: string[] = []
   const allowDiff = input.target !== null
   for (const audit of prepared) {
     const kbf = await prepareKbfV2({ suite, self: address, audit, allowDiff, ...guards })
@@ -328,11 +324,7 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
       if (drop.held) unsent.push(`${audit.model} ${drop.agentId}: ${drop.reason}`)
       result.dropped.push({ ...drop, model: audit.model })
     }
-    if (kbf.closed) unsent.push(`${audit.key}: ${kbf.reason}`)
-    if (kbf.noRole) {
-      unsent.push(`${audit.key}: ${kbf.reason}`)
-      roleLostKeys.push(audit.key)
-    }
+    if (kbf.closed || kbf.noRole) refused.push(`${audit.key}: ${kbf.reason}`)
     outcomes.push({
       model: audit.model, sent: kbf.results, dropped: kbf.dropped,
       none: kbf.audit || kbf.dropped.length > 0 ? null : kbf.closed ? 'epoch-over' : 'no-role',
@@ -345,6 +337,8 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
       })
     } else console.log(chalk.dim(`${audit.key}: ${kbf.reason}`))
   }
+
+  unsent.push(...refused)
 
   // Reconcile unfinished ledger entries that already mined on-chain even when all rows of that
   // model were filtered out as already-on-chain (otherwise `items` is empty and recovery never runs).
@@ -384,13 +378,13 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
     } catch (error) {
       console.warn(chalk.yellow(`Could not write what this dry run prepared: ${asError(error).message}`))
     }
-  } else if (roleLostKeys.length > 0 && items.length === 0) {
-    result.tally = deferredTally(roleLostKeys, `${address} does not hold the KBF auditor role in epoch ${epoch}`)
+  } else if (refused.length > 0 && items.length === 0) {
+    result.tally = deferredTally(refused)
   } else if (items.length > 0) {
     await input.confirm?.(items.length)
     const halted = await pendingTransactionReason(suite, await signer!.getAddress(), input.pendingTxSettleMs)
     const itemOf = new Map(items.map((item) => [item.audit.key, item]))
-    result.tally = halted ? deferredTally([...itemOf.keys()], halted) : await sendModelAudits(
+    result.tally = halted ? deferredTally([...itemOf.keys()].map((key) => `${key}: ${halted}`)) : await sendModelAudits(
       items.map(({ audit }) => ({ audit, previous: ledger.models[audit.key] ?? null })), ledger, {
         findSubmission: ownSubmissions({ source, reports, items, auditor: address, epoch, epochStartedAt }),
         writeEvidence: (audit) => writeModelAuditEvidence(audit),
@@ -405,10 +399,7 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
         submit: (audit, evidenceUri) => sendKbfV2({ suite, signer: signer!, audit, results: itemOf.get(audit.key)!.results, evidenceUri }),
       },
     )
-    if (roleLostKeys.length > 0) {
-      result.tally.failed += roleLostKeys.length
-      result.tally.unsent.push(...roleLostKeys.map((key) => `${key}: ${address} does not hold the KBF auditor role in epoch ${epoch}`))
-    }
+    result.tally.failed += refused.length
     unsent.push(...result.tally.unsent)
     if (result.tally.deferred > 0 && !halted) {
       console.warn(chalk.yellow(`${result.tally.deferred} model(s) were not sent after the unmined transaction; the next submit or watch tick sends them.`))

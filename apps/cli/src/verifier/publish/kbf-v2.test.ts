@@ -20,12 +20,15 @@ const PAYOUT = getAddress('0x' + '5'.repeat(40))
 function fakeSuite(input: {
   reported?: { verdict: number; checks: number }; payout?: string; reportedBy?: string; owner?: string; canAct?: boolean; epoch?: bigint
   serviceStatus?: { verdict: number; diffChecks: number; validUntilEpoch: bigint }
+  /** KBF's slot on the verification registry plus one; 0 is detached. */
+  slotPlusOne?: number
 } = {}) {
   const submitted: unknown[] = []
   const payout = input.payout ?? SELF
   const reportFor = (reporter: string) => (reporter === (input.reportedBy ?? payout) ? input.reported : undefined)
   const suite = {
-    registry: { currentEpoch: async () => input.epoch ?? 12n },
+    addresses: { kbfAuditsV2: '0x' + '0a'.repeat(20) },
+    registry: { currentEpoch: async () => input.epoch ?? 12n, moduleSlotPlusOne: async () => input.slotPlusOne ?? 1 },
     auditorRegistry: { canActAt: async () => input.canAct ?? true, payoutOfAt: async () => payout },
     agentOwners: async (ids: readonly bigint[]) => ids.map(() => input.owner ?? SELLER_OWNER),
     kbf: {
@@ -213,6 +216,14 @@ test('without a publication only the DIFFs are held: the SAMEs of the model go o
     self: SELF, audit: auditOf([diff('8')]), allowDiff: false,
   })
   assert.deepEqual(alreadyDiff.dropped.map((row) => [row.agentId, row.code, row.held]), [[8n, 'already-on-chain', undefined]])
+})
+
+test('nothing is sent once KBF is detached from the verification registry', async () => {
+  const original = auditOf([same('7')])
+  const prepared = await prepareKbfV2({ suite: fakeSuite().suite, self: SELF, audit: original })
+  const again = { original, results: prepared.results, guards: async () => ({}) as ModuleGuards }
+  assert.equal(await recheckKbfV2(fakeSuite().suite, SELF, prepared.audit!, again), null)
+  assert.match((await recheckKbfV2(fakeSuite({ slotPlusOne: 0 }).suite, SELF, prepared.audit!, again))!, /KBF is in no verification registry slot/)
 })
 
 test('every SAME of a seller goes out: the contract counts one bonus per model across aliases', async () => {

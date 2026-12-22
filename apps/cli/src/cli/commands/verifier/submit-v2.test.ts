@@ -86,6 +86,7 @@ function mockV2Suite(input: {
       currentEpoch: async () => input.epochNow?.() ?? input.epoch,
       epochStartTime: async (e: bigint) => BigInt(Math.floor(Date.parse('2026-10-07T00:00:00.000Z') / 1_000)) + (e - input.epoch) * 86_400n,
       latestBlockNumber: async () => 100n,
+      moduleSlotPlusOne: async () => 1,
     },
     auditorRegistry: {
       canActAt: async () => input.canAct ?? true,
@@ -265,6 +266,16 @@ test('once the chain is in the next epoch, or its epoch is unreadable, nothing i
     assert.match(tally!.unsent[0]!, reason)
     assert.deepEqual(await readdir(directory).catch(() => []), [])
   }
+})
+
+test('a submit that loses every model to the next epoch during its preparation counts them as failed', async (t) => {
+  const fixture = await prepareFixtureRun(t, '7', { models: ['model-a', 'model-b'] })
+  const mock = mockV2Suite({ epoch: 7n, epochNow: () => 8n })
+  const window = { epoch: 7n, startedAt: Date.parse('2026-10-07T00:00:00.000Z') / 1_000, endsAt: Date.parse('2026-10-08T00:00:00.000Z') / 1_000 }
+  const submission = await v2SubmissionSource({ evidenceDir: fixture.evidenceDir, window, testTiming: null })
+  const { tally } = await submitFixture(fixture, mock.suite, { prefetched: { window, submission: submission! } })
+  assert.deepEqual([mock.calls.length, tally?.failed], [0, 2])
+  assert.match(tally!.unsent[0]!, /KBF V2 takes only the current epoch \(8\); this audit is of epoch 7/)
 })
 
 test('a DIFF names its check and goes out with its evidence published; without a publication it is not sent', async (t) => {

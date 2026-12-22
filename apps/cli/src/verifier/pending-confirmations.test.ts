@@ -614,6 +614,18 @@ test('an auditor that changes the checks of its DIFF moves their support, and a 
   assert.equal(pendingFor(C, withdrawn, { auditors })[0]!.waitingChecks, KBF_QUESTIONS)
 })
 
+test('a check nobody names any more starts its wait again when it is next reported', () => {
+  const events = [
+    audited({ auditor: A, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS, block: 1 }),
+    audited({ auditor: A, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_RANDOMNESS, block: 2 }),
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_RANDOMNESS, block: 3 }),
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS, block: 4 }),
+  ]
+  const [report] = epochReports(events).values()
+  // By check bit: randomness (1) since A's change, the questions (0) only since B named them again.
+  assert.deepEqual([...report!.firstCheckBlock!], [[1, 2], [0, 4]])
+})
+
 test('a waiting check the recorded DIFF does not have is still confirmed, and is settled once it does', async () => {
   // Round 0 recorded the questions from two auditors and moved the round; in round 1 C flags randomness.
   const events = [

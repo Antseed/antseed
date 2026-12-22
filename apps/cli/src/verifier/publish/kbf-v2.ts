@@ -158,8 +158,8 @@ export async function sendKbfV2(input: {
 }
 
 /**
- * Checks right before a send: the epoch has not moved, the role still holds, and every row still goes out as it was
- * prepared on the reports read now (`recheckRows`).
+ * Checks right before a send: the epoch has not moved, the role still holds, KBF still has its registry slot, and every
+ * row still goes out as it was prepared on the reports read now (`recheckRows`).
  */
 export async function recheckKbfV2(
   suite: VerificationV2Suite,
@@ -171,6 +171,7 @@ export async function recheckKbfV2(
   if (epoch !== audit.expectedEpoch) return `the epoch moved on to ${epoch}`
   await suite.refreshAuditorRegistry?.()
   if (!await suite.auditorRegistry.canActAt(self, epoch, AUDITOR_ROLE.KBF)) return 'this auditor lost its KBF role'
+  if (await suite.registry.moduleSlotPlusOne(suite.addresses.kbfAuditsV2) === 0) return 'KBF is in no verification registry slot'
   const rowsOf = (results: readonly KbfV2ServiceResult[]) => results.map((result) => ({ ...result, flags: result.checks }))
   return recheckRows(audit, rowsOf(again.results), async () => {
     const now = await prepareKbfV2({

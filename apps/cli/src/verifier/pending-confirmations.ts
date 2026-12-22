@@ -205,6 +205,8 @@ export function epochReports(
       } else {
         report.checkFlags.delete(voter)
       }
+      // A check whose last support was withdrawn waits anew once it is reported again.
+      for (const bit of report.firstCheckBlock.keys()) if (!checkCounts(report).has(bit)) report.firstCheckBlock.delete(bit)
     }
     report.required.set(event.verdict, event.required)
     if (!report.firstReportBlock.has(event.verdict)) report.firstReportBlock.set(event.verdict, event.blockNumber)
