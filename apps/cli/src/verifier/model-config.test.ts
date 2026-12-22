@@ -122,13 +122,13 @@ test('the audited model list is built in; config only adds settings', () => {
     // Other spellings of a built-in model resolve to it, matched the way buyers route.
     assert.equal(findVerifierModel(undefined, 'anthropic/claude-opus-5-5-latest')?.[0], 'claude-opus-5.5')
     assert.equal(findVerifierModel(undefined, 'openai/GPT-6.2-Sol')?.[0], 'gpt-6.2-sol')
-    // GPT-6.2 Sol, GPT-6.3 Astra and Gemini 4 Neon under the spellings sellers advertise; neither -pro variant matches.
+    // GPT-6.2 Sol and Astra and Gemini 4 Neon under the spellings sellers advertise; neither -pro variant matches.
     for (const [spelling, key] of [
       ['gpt-6.2-sol', 'gpt-6.2-sol'], ['openai/gpt-6.2-sol', 'gpt-6.2-sol'], ['openai-gpt-62-sol', 'gpt-6.2-sol'],
-      ['gpt-6.3-astra', 'gpt-6.3-astra'], ['openai/gpt-6.3-astra', 'gpt-6.3-astra'], ['openai-gpt-63-astra', 'gpt-6.3-astra'], ['gpt-6-3-astra', 'gpt-6.3-astra'],
+      ['gpt-6.2-astra', 'gpt-6.2-astra'], ['openai/gpt-6.2-astra', 'gpt-6.2-astra'], ['openai-gpt-62-astra', 'gpt-6.2-astra'],
       ['gemini-4-neon', 'gemini-4-neon'], ['google/gemini-4-neon', 'gemini-4-neon'], ['google/gemini-4-argon', 'gemini-4-argon'],
     ] as const) assert.equal(findVerifierModel(undefined, spelling)?.[0], key, spelling)
-    for (const pro of ['openai/gpt-6.2-sol-pro', 'openai/gpt-6.3-astra-pro']) assert.equal(findVerifierModel(undefined, pro), undefined, pro)
+    for (const pro of ['openai/gpt-6.2-sol-pro', 'openai/gpt-6.2-astra-pro']) assert.equal(findVerifierModel(undefined, pro), undefined, pro)
     // Removed from the audits: neither is audited, nor matched to a model that is.
     for (const removed of [
       'deepseek-v4-pro-0813', 'deepseek/deepseek-v4-pro-0813', 'gemini-3-flash-preview', 'google/gemini-3-flash-preview',

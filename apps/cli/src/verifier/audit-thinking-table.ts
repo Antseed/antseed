@@ -27,7 +27,7 @@ export const AUDIT_THINKING: Readonly<Record<string, Readonly<AuditThinkingEntry
   'gemini-4-argon': Object.freeze({ level: 'low', fallback: 'minimal' }),
   'gemini-4-neon': Object.freeze({ level: 'low', fallback: 'minimal' }),
   'glm-5.3': Object.freeze({ level: 'low', fallback: 'minimal' }),
-  'gpt-6.3-astra': Object.freeze({ level: 'low', fallback: 'minimal' }),
+  'gpt-6.2-astra': Object.freeze({ level: 'low', fallback: 'minimal' }),
   'gpt-6.2-sol': Object.freeze({ level: 'low', fallback: 'minimal' }),
   'grok-4.7': Object.freeze({ level: 'low', fallback: 'minimal' }),
   // Thinking can be turned off: the genuine route and most sellers answer `none` with no reasoning. The fallback is the
