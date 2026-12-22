@@ -12,7 +12,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Telemetry: requests made through Antseed Desktop are counted as `buyer_host: desktop`, not `gateway`. The gateway that the desktop starts overwrote the host for its buyer.
+- Telemetry: buyers started by Antseed Desktop's local gateway now report `buyer_host: desktop`, not `gateway`.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 

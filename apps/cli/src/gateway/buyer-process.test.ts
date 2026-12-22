@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
+import { text } from 'node:stream/consumers'
 import { test } from 'node:test'
 import type { ChildProcess } from 'node:child_process'
 import { FileIdentityStore } from '@antseed/node'
@@ -146,23 +147,16 @@ test('hands the wallet passphrase to the buyer on stdin, not in its environment'
 })
 
 test('the buyer keeps the desktop as its telemetry host, and is hosted by the gateway otherwise', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'antseed-buyer-process-'))
   const before = process.env[TELEMETRY_HOST_ENV]
   t.after(() => {
     if (before === undefined) delete process.env[TELEMETRY_HOST_ENV]
     else process.env[TELEMETRY_HOST_ENV] = before
-    rmSync(dir, { recursive: true, force: true })
   })
-  const script = join(dir, 'buyer.mjs')
-  writeFileSync(script, `process.stdout.write(process.env.${TELEMETRY_HOST_ENV})`)
   for (const [inherited, expected] of [['desktop', 'desktop'], ['nope', 'gateway'], [undefined, 'gateway']] as const) {
     if (inherited === undefined) delete process.env[TELEMETRY_HOST_ENV]
     else process.env[TELEMETRY_HOST_ENV] = inherited
-    const child = spawnCliBuyer([], [script])
-    let output = ''
-    child.stdout!.on('data', (chunk) => { output += chunk })
-    await new Promise((resolve) => child.once('close', resolve))
-    assert.equal(output, expected)
+    const child = spawnCliBuyer([], ['-p', `process.env.${TELEMETRY_HOST_ENV}`])
+    assert.equal((await text(child.stdout!)).trimEnd(), expected)
   }
 })
 

@@ -28,7 +28,7 @@ export function spawnCliBuyer(args: string[], cli: string[] = [...process.execAr
   // buyer over its stdin, not in its environment, where the OS keeps it readable for as
   // long as the process runs. ANTSEED_PASSPHRASE_FILE is inherited and read by the buyer itself.
   const passphrase = identityPassphraseEnv()[PASSPHRASE_ENV]
-  // ANTSEED_TELEMETRY_HOST: the buyer tags its telemetry as run by the gateway, or by the desktop when that started the gateway.
+  // ANTSEED_TELEMETRY_HOST: the buyer tags its telemetry as run by the gateway, or by the desktop that started it.
   const env: NodeJS.ProcessEnv = { ...process.env, ANTSEED_SUPERVISED: '1', [TELEMETRY_HOST_ENV]: process.env[TELEMETRY_HOST_ENV] === 'desktop' ? 'desktop' : 'gateway' }
   delete env[PASSPHRASE_ENV]
   if (passphrase) env[PASSPHRASE_STDIN_ENV] = '1'
