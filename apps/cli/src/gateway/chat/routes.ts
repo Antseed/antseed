@@ -395,9 +395,9 @@ function stepTokens(usage: { inputTokens?: number; outputTokens?: number; inputT
  * tokens; cached input at the input price when none is advertised). Null when
  * the peer or its prices are unknown.
  */
-export function estimateCost(tokens: StepTokens, peer: Pick<ChatModelPeer, 'inputUsdPerMillion' | 'outputUsdPerMillion' | 'cachedInputUsdPerMillion'> | undefined): number | null {
+export function estimateCost(tokens: StepTokens, peer: Pick<ChatModelPeer, 'inputUsdPerMillion' | 'outputUsdPerMillion' | 'cachedInputUsdPerMillion' | 'extendedPricing'> | undefined): number | null {
   if (tokens.inputTokens === 0 && tokens.outputTokens === 0) return 0
-  if (!peer || peer.inputUsdPerMillion === null || peer.outputUsdPerMillion === null) return null
+  if (!peer || peer.extendedPricing || peer.inputUsdPerMillion === null || peer.outputUsdPerMillion === null) return null
   const cached = Math.min(tokens.cachedInputTokens, tokens.inputTokens)
   const cachedPrice = peer.cachedInputUsdPerMillion ?? peer.inputUsdPerMillion
   return ((tokens.inputTokens - cached) * peer.inputUsdPerMillion + cached * cachedPrice + tokens.outputTokens * peer.outputUsdPerMillion) / 1_000_000
@@ -443,6 +443,7 @@ export function mapChatModels(body: unknown): ChatModel[] {
           inputUsdPerMillion: number(peer['inputUsdPerMillion']),
           outputUsdPerMillion: number(peer['outputUsdPerMillion']),
           cachedInputUsdPerMillion: number(peer['cachedInputUsdPerMillion']),
+          ...(peer['contextTiers'] !== undefined || peer['cacheWriteUsdPerMillion'] !== undefined ? { extendedPricing: true as const } : {}),
           reputation: number(peer['effectiveReputationScore'] ?? peer['reputationScore']),
           freeTier: normalizeFreeTierProgram(peer['freeTier']),
         }

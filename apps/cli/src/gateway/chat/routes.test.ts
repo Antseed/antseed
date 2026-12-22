@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
 import { addActiveMember, call, FakeConsoleAuth, memberPrincipal, startConsole, tempDataDir, testDeps } from '../console-api/test-support.js'
-import { CHAT_KEY_LABEL, chatRouteRegistrar, estimateCost } from './routes.js'
+import { CHAT_KEY_LABEL, chatRouteRegistrar, estimateCost, mapChatModels } from './routes.js'
 
 const PEER = 'ab'.repeat(20)
 
@@ -315,5 +315,11 @@ test('estimateCost prices each token kind at the serving peer\'s advertised rate
   assert.equal(estimateCost({ inputTokens: 1000, cachedInputTokens: 400, outputTokens: 100 }, peer), (600 * 2 + 400 * 0.5 + 100 * 10) / 1_000_000)
   assert.equal(estimateCost({ inputTokens: 1000, cachedInputTokens: 400, outputTokens: 0 }, { ...peer, cachedInputUsdPerMillion: null }), 1000 * 2 / 1_000_000)
   assert.equal(estimateCost({ inputTokens: 10, cachedInputTokens: 0, outputTokens: 1 }, undefined), null)
+  // Cache-write prices and context tiers are not estimated: unknown rather than too low.
+  const row = (prices: object) => ({ data: [{ id: 'm', peers: [{ peerId: 'a'.repeat(40), inputUsdPerMillion: 1, outputUsdPerMillion: 1, ...prices }] }] })
+  const step = (prices: object) => estimateCost({ inputTokens: 2000, cachedInputTokens: 0, outputTokens: 100 }, mapChatModels(row(prices))[0]!.peers[0])
+  assert.equal(step({}), 2100 / 1_000_000)
+  assert.equal(step({ contextTiers: [{ aboveInputTokens: 1000, inputUsdPerMillion: 2, outputUsdPerMillion: 4 }] }), null)
+  assert.equal(step({ cacheWriteUsdPerMillion: 2 }), null)
   assert.equal(estimateCost({ inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 }, undefined), 0)
 })

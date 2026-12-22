@@ -752,6 +752,8 @@ export interface ChatModelPeer {
   outputUsdPerMillion: number | null
   /** Null when the peer advertises no cached-input price (cached tokens then cost the input price). */
   cachedInputUsdPerMillion: number | null
+  /** Set when it also has cache-write or long-context prices, which a cost estimate can't use yet. */
+  extendedPricing?: true
   reputation: number | null
   /** The free-tier program this offer is served under; on a priced offer, its free allowance. */
   freeTier: FreeTierProgramView | null
