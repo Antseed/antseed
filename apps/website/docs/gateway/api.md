@@ -6,7 +6,7 @@ description: Create gateway API keys and call Antseed models from curl, the Open
 
 # Calling the API
 
-Your gateway serves an OpenAI- and Anthropic-compatible API at `/v1`. Every request carries an API key, which decides who pays, which budgets and routing policies apply, and where the request is logged.
+Your gateway serves an OpenAI- and Anthropic-compatible API at `/v1`. Every request carries an API key, which decides who pays, which budgets and routing policies apply, and where the request is logged. [Requests you sell without a key](#x402-requests) run under one that you choose.
 
 ## Create an API key
 
@@ -310,14 +310,14 @@ The flow is standard x402 v2, so x402 client libraries handle it:
 
 A client without an API key, such as an AI agent, can buy a single chat request with an [x402](https://github.com/x402-foundation/x402) payment on the Canton Network. You set the price, and the payment goes straight to your Canton party. This is off by default.
 
-Create the key these requests run under. Its limits and price caps bound what they can cost you:
+Create the key these requests run under. Its limits and price caps bound what they can cost you. Clients pay before a seller gets their request, so keep the wallet funded and the caps above what sellers ask. Allow only sellers you trust: a seller reports the tokens it bills, so one could buy your requests itself and bill more than their price:
 
 ```bash
 antseed gateway key create --label "Paid requests" --daily-limit 5
-antseed gateway key policy set <keyId> --max-input-price 0.3 --max-output-price 1.2
+antseed gateway key policy set <keyId> --max-input-price 0.3 --max-output-price 1.2 --allow-peer <peerId>
 ```
 
-Describe the sale in a file, and start the gateway with `--x402-requests <file>`:
+Describe the sale in a file, and start the gateway with `--x402-requests <file>`. On an installed server, put the file in `/etc/antseed`, readable by the `antseed` user, and add `ANTSEED_X402_REQUESTS=<file>` to `/etc/antseed/gateway.env`:
 
 ```json
 {
@@ -326,15 +326,17 @@ Describe the sale in a file, and start the gateway with `--x402-requests <file>`
   "network": "canton:mainnet",
   "payTo": "<your Canton party ID>",
   "token": { "id": "USDCx", "admin": "<the token's admin party ID>" },
-  "prices": { "deepseek-v4-flash": "0.01" },
+  "prices": { "deepseek-v4-flash": "0.02" },
   "maxInputBytes": 24000,
   "maxOutputTokens": 2000
 }
 ```
 
-- **Payment:** `token` is taken at one US dollar, and `payTo` needs a transfer preapproval for it.
-- **Price:** the same for every request, so set it above the most one can cost. Here that is $0.0096: at most 24,000 input tokens (one per byte) at $0.30 per million, and 2,000 output tokens at $1.20.
-- **Requests:** text only, on `/v1/chat/completions`, with `max_tokens` set. Others get `400 request_not_sold` before any payment.
+- **Payment:** `token` is taken at one US dollar. `payTo` needs a transfer preapproval for it, and should not be used by another x402 service: a payment doesn't say which service it is for.
+- **Price:** the same for every request, so set it above the most one can cost. Here that is $0.0192: a request that gets an empty answer goes to a second seller, and both are paid. Each costs at most $0.0096: 24,000 input tokens (one per byte) at $0.30 per million, and 2,000 output tokens at $1.20.
+- **Limits:** a request holds the buyer's `payments.maxPerRequestUsdc` ($0.30 by default) until a minute after its answer, so a daily limit of $5 allows 17 requests a minute. One payer can have four payments settling at a time.
+- **Facilitator:** it has to settle `exact` payments on this network, and to answer a payment that it settled before with `invalid_exact_canton_payment_already_settled` and the `transaction`. The gateway asks again when an answer got lost.
+- **Requests:** text only, on `/v1/chat/completions`, with `model`, `messages` and `max_tokens`, and optionally `temperature`, `top_p` and `stream`. Others are refused before any payment.
 - **Your own nginx:** set `large_client_header_buffers 4 32k`. A payment is a header of about 10 KB.
 
 The flow is standard x402 v2:
@@ -343,7 +345,9 @@ The flow is standard x402 v2:
 2. It sends the request again with a signed `PAYMENT-SIGNATURE` header.
 3. Once the payment settles on Canton, the request goes to a seller. The answer has a `PAYMENT-RESPONSE` header.
 
-If a paid request fails, the client sends it again with the same `PAYMENT-SIGNATURE`, also after a restart of the gateway. A payment is used once an answer starts or the client disconnects.
+If a paid request fails or its answer breaks off, the client sends it again with the same `PAYMENT-SIGNATURE`. This works until the price changes, also after a restart of the gateway. x402 client libraries sign a new payment for every call, so the client has to keep the header itself. A failed try may be charged to the key too, within its limits.
+
+A complete answer uses the payment, even an empty one. So does a client that disconnects while its request is being answered, because a seller may have been paid.
 
 ## Advanced: buyer identities {#buyer-identities}
 
