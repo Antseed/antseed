@@ -679,6 +679,7 @@ describe('a payment write that awaited while the seller channel moved on', () =>
       held.release();
       await write;
 
+      store.close();
       setup();
       await manager.resendPendingReserveAuth(SELLER, mux);
 

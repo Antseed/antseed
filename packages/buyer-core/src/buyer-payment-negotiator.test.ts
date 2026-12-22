@@ -11,7 +11,7 @@ describe('BuyerPaymentNegotiator', () => {
   describe('payment mux per peer', () => {
     function negotiatorWithMuxes(): BuyerPaymentNegotiator {
       const negotiator = Object.create(BuyerPaymentNegotiator.prototype) as BuyerPaymentNegotiator;
-      Object.assign(negotiator as object, { _muxes: new Map() });
+      Object.assign(negotiator as object, { _muxes: new Map(), _closesInFlight: new Map() });
       return negotiator;
     }
     const connection = (state: ConnectionState) => {
