@@ -49,11 +49,13 @@ describe('images in translated requests', () => {
     expect(translate(RESPONSES, MESSAGES, body)).toEqual([user([urlImage])]);
   });
 
-  it('preserves image detail between the OpenAI protocols', () => {
-    expect(translate(CHAT, RESPONSES, { messages: [user([chatImage(png, 'low')])] }))
-      .toEqual([{ type: 'message', ...user([inputImage(png, 'low')]) }]);
-    expect(translate(RESPONSES, CHAT, { input: [{ type: 'message', ...user([inputImage(url, 'original')]) }] }))
-      .toEqual([user([chatImage(url, 'original')])]);
+  it('preserves image detail between the OpenAI protocols, but sends Chat only auto, low and high', () => {
+    for (const detail of ['auto', 'low', 'high', 'original']) {
+      expect(translate(CHAT, RESPONSES, { messages: [user([chatImage(png, detail)])] }))
+        .toEqual([{ type: 'message', ...user([inputImage(png, detail)]) }]);
+      expect(translate(RESPONSES, CHAT, { input: [{ type: 'message', ...user([inputImage(url, detail)]) }] }))
+        .toEqual([user([chatImage(url, detail === 'original' ? undefined : detail)])]);
+    }
   });
 
   it('preserves text and images inside Responses tool results sent to Messages', () => {
