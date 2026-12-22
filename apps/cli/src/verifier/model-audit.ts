@@ -16,7 +16,6 @@ import {
   type KbfReferenceV1,
 } from '@antseed/fingerprints'
 import {
-  MAX_RESULTS_PER_MODEL_AUDIT,
   modelHash,
   serviceHash,
   sortServiceResults,
@@ -358,6 +357,13 @@ async function questionSetRetired(
 }
 
 /**
+ * Results per transaction, far below the contract's 256: Base rejects a transaction with a gas limit above 16,777,216.
+ * Measured on an Anvil fork of Base, the costliest first-time row (a DIFF that confirms another, on a staked seller)
+ * takes 231k gas, so 54 of them fit with the 30% gas buffer.
+ */
+const RESULTS_PER_MODEL_AUDIT = 48
+
+/**
  * Builds one submission per audited model from a completed run. Every seller result counts,
  * including UNDETERMINED. Results the contract would reject (unknown agent, the auditor's own
  * agent, duplicate services, evidence that no longer matches its hash) are listed as excluded so
@@ -431,7 +437,7 @@ export async function prepareModelAudits(input: {
   heldBack: string[]
 }> {
   const auditor = getAddress(input.auditor)
-  const maxResults = input.maxResultsPerSubmission ?? MAX_RESULTS_PER_MODEL_AUDIT
+  const maxResults = input.maxResultsPerSubmission ?? RESULTS_PER_MODEL_AUDIT
   if (!/^\d+$/.test(input.manifest.epoch)) {
     throw new Error(`run ${input.manifest.runId} has non-numeric epoch ${input.manifest.epoch}; only on-chain epochs can be submitted`)
   }
