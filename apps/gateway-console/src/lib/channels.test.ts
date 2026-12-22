@@ -48,6 +48,8 @@ describe('balances', () => {
     expect(formatReturns(channel({ settled: '0.500000' }))).toBe('$1.50')
     expect(formatReturns(channel({}))).toBe('$1.50–$1.80')
     expect(formatReturns(channel({ spent: '2.000000', settled: '0.250000' }))).toBe('up to $1.75')
+    // Under a cent: still not certain to come back.
+    expect(formatReturns(channel({ reserved: '1.000000', spent: '1.000000', settled: '0.996000' }))).toBe('up to $0.004')
     // Not read from the chain: what the buyer knows.
     expect(formatReturns(channel({ settled: null }))).toBe('$1.50')
   })

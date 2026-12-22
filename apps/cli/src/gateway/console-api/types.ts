@@ -428,8 +428,6 @@ export interface Wallet {
   deposit: DepositWatch
   /** Last known values: the chain RPC is unreachable or rate limiting right now. */
   stale?: boolean
-  /** Some of its payment channels are not read from the chain yet, or their last read failed. */
-  channelsUnconfirmed?: boolean
 }
 
 /**

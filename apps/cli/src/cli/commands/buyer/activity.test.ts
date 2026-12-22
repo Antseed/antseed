@@ -10,6 +10,7 @@ import { Interface } from 'ethers'
 import { registerBuyerActivityCommand } from './activity.js'
 
 const CHANNELS = new Interface(['function channels(bytes32) view returns (address buyer, address seller, uint128 deposit, uint128 settled, bytes32 metadataHash, uint256 deadline, uint256 settledAt, uint256 closeRequestedAt, uint8 status)'])
+const MULTICALL = new Interface(['function aggregate3(tuple(address target, bool allowFailure, bytes callData)[] calls) payable returns (tuple(bool success, bytes returnData)[])'])
 const BUYER = `0x${'b1'.repeat(20)}`
 const SELLER = `0x${'51'.repeat(20)}`
 const id = (n: number): string => `0x${n.toString(16).padStart(64, '0')}`
@@ -29,8 +30,12 @@ async function activity(context: TestContext, rows: Array<Record<string, unknown
   }))
   const answer = (method: string, params: Array<{ data?: string }>): string | null => {
     if (method === 'eth_chainId' || method === 'net_version') return '0x7a69'
-    if (method === 'eth_getCode') return '0x'
+    if (method === 'eth_getCode') return '0x01'
     const data = params[0]?.data
+    if (data?.startsWith(MULTICALL.getFunction('aggregate3')!.selector)) {
+      const results = [...MULTICALL.decodeFunctionData('aggregate3', data)[0]].map((call) => answer('eth_call', [{ data: call.callData as string }]))
+      return MULTICALL.encodeFunctionResult('aggregate3', [results.map((result) => [result !== null, result ?? '0x'])])
+    }
     if (method !== 'eth_call' || !data?.startsWith(CHANNELS.getFunction('channels')!.selector)) return null
     const state = chain![CHANNELS.decodeFunctionData('channels', data)[0] as string] ?? { status: 0 }
     return CHANNELS.encodeFunctionResult('channels', [BUYER, SELLER, state.deposit ?? 1_000_000n, state.settled ?? 0n, id(0), 0n, 0n, state.closeRequestedAt ?? 0n, state.status])
@@ -63,7 +68,7 @@ async function activity(context: TestContext, rows: Array<Record<string, unknown
   return log.mock.calls.map((call) => call.arguments.join(' ')).join('\n').replace(/\u001b\[\d+m/g, '')
 }
 
-const row = (n: number, status: string, cumulativeSigned = '0') => ({ channelId: id(n), peerId: `${n}`.repeat(40), seller: SELLER, buyer: BUYER, status, cumulativeSigned, reservedAt: n })
+const row = (n: number, status: string, cumulativeSigned = '0') => ({ channelId: id(n), peerId: `${n % 10}`.repeat(40), seller: SELLER, buyer: BUYER, status, cumulativeSigned, reservedAt: n })
 
 test('buyer activity lists a channel the buyer retired while the chain holds it open (#1463)', async (context) => {
   const output = await activity(context, [row(1, 'active', '10000'), row(2, 'ghost', '1000000'), row(3, 'settled'), row(4, 'ghost'), row(5, 'ghost')], {
@@ -73,6 +78,7 @@ test('buyer activity lists a channel the buyer retired while the chain holds it 
     [id(4)]: { status: 2 },
     // 5: the seller never opened it.
   })
+  assert.match(output, /Active channels +\$2\.75 locked/)
   assert.match(output, /\$0\.99 locked/)
   assert.match(output, /closing +\$1\.00 locked/)
   // Signed away in full, not settled: the seller may still claim it.
@@ -86,4 +92,12 @@ test('buyer activity says when channels could not be checked, and keeps the buye
   const output = await activity(context, [row(1, 'active', '10000'), row(2, 'ghost', '1000000')], null)
   assert.match(output, /2 channels could not be checked on-chain/)
   assert.match(output, /locked amount unavailable/)
+})
+
+test('buyer activity finds a held reserve behind a long history', async (context) => {
+  const history = Array.from({ length: 2_000 }, (_, index) => row(index + 10, 'settled'))
+  const chain = Object.fromEntries(history.map((entry) => [entry.channelId, { status: 2 }]))
+  const output = await activity(context, [...history, row(1, 'ghost')], { ...chain, [id(1)]: { status: 1 } }, ['--json'])
+  const report = JSON.parse(output) as { channels: Array<{ channelId: string; status: string }>; uncheckedChannels: number }
+  assert.deepEqual([report.channels.map((channel) => [channel.channelId, channel.status]), report.uncheckedChannels], [[[id(1), 'active']], 0])
 })

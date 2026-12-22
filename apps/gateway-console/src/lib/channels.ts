@@ -76,10 +76,10 @@ export function heldOnChain(channel: Pick<Channel, 'reserved' | 'spent' | 'settl
 
 /** What a close returns: "$0.70", "$0.70–$1.00", or "up to $1.00" when all of it is signed but not settled. */
 export function formatReturns(channel: Pick<Channel, 'reserved' | 'spent' | 'settled'>): string {
-  const least = unspent(channel)
-  const most = heldOnChain(channel)
-  if (most - least < 0.005) return formatUsd(most)
-  return least < 0.005 ? `up to ${formatUsd(most)}` : `${formatUsd(least)}–${formatUsd(most)}`
+  const least = formatUsd(unspent(channel))
+  const most = formatUsd(heldOnChain(channel))
+  if (least === most) return most
+  return unspent(channel) === 0 ? `up to ${most}` : `${least}–${most}`
 }
 
 /** Channels whose grace period ended, and the most withdrawing them returns. */

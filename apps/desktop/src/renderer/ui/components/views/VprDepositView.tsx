@@ -656,10 +656,6 @@ function LocalDepositView({ onSelectView }: Props) {
     </VprCard>
   );
 
-  function manageSessions(): void {
-    void window.antseedDesktop?.gatewayOpenConsole?.('/wallet');
-  }
-
   function renderStage(current: Stage): JSX.Element {
     if (current === 'choose') {
       return (
@@ -667,8 +663,7 @@ function LocalDepositView({ onSelectView }: Props) {
         <div className={`${styles.stack} ${styles.chooseStack}`}>
           <BalanceSummaryCard
             values={balanceValues}
-            onManageSessions={manageSessions}
-            notice={<FundingStatusNotice status={funding} onManageSessions={manageSessions} />}
+            notice={<FundingStatusNotice status={funding} onManageSessions={() => { void window.antseedDesktop?.gatewayOpenConsole?.('/wallet'); }} />}
           />
 
           <div className={styles.primaryMethods}>

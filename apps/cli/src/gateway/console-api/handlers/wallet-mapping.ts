@@ -172,23 +172,13 @@ export function applyChannelChainState(channel: Channel, state: ChannelChainStat
   }
 }
 
-/** Each buyer channel row's reserve `deadline` (unix seconds), by channel id. */
-export function channelDeadlines(body: unknown): Map<string, number> {
+/** The rows of a `GET /_antseed/channels` body, as the chain has them where `states` says. */
+export function mapChannels(body: unknown, states: ReadonlyMap<string, ChannelChainState> = new Map(), nowSeconds = 0): Channel[] {
   const rows = record(body)['channels']
-  const deadlines = new Map<string, number>()
-  for (const row of Array.isArray(rows) ? rows : []) {
-    const raw = record(row)
-    const id = text(raw['channelId']) ?? text(raw['sessionId'])
-    if (!id) continue
-    const deadline = count(raw['deadline'])
-    if (deadline !== null) deadlines.set(id, deadline)
-  }
-  return deadlines
-}
-
-export function mapChannels(body: unknown): Channel[] {
-  const rows = record(body)['channels']
-  return Array.isArray(rows) ? rows.map(mapChannel).filter((row): row is Channel => row !== null) : []
+  return (Array.isArray(rows) ? rows : []).flatMap((row) => {
+    const channel = mapChannel(row)
+    return channel ? [applyChannelChainState(channel, states.get(channel.channelId), nowSeconds, count(record(row)['deadline']))] : []
+  })
 }
 
 /** Buyer-side rewards only, like the desktop's VPR summary: usage rewards plus legacy buyer emissions, each claimable on its own. */

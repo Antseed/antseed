@@ -6,76 +6,81 @@
  */
 import type { AntsChainConfig } from '@antseed/ants'
 import { readChannelStates } from './console-api/handlers/wallet-chain.js'
-import { OPEN_STATUSES, record, type ChannelChainState } from './console-api/handlers/wallet-mapping.js'
+import { record, type ChannelChainState } from './console-api/handlers/wallet-mapping.js'
 
 const READ_TTL_MS = 30_000
-/** A retired row the chain has no record of is read again this often: that answer may have been wrong. */
-const MISSING_TTL_MS = 10 * 60_000
-/** Channels per read (ten Multicall3 calls). The next requests read the rest of a longer history. */
-export const MAX_CHANNELS_PER_READ = 800
+/** For a channel the chain had no record of after its reserve deadline: it can no longer open. */
+const NEVER_OPENED_TTL_MS = 10 * 60_000
 /** A request waits this long for the chain, then gets the last known states. */
 const MAX_WAIT_MS = 3_000
 
 type ReadStates = (chain: AntsChainConfig, ids: string[], sellers: ReadonlyMap<string, string>) => Promise<Map<string, ChannelChainState>>
-interface Row { id: string; seller: string; inUse: boolean }
 
 export class ChannelStateReader {
-  /** By channel id. `state` is the last one read, `failed` that the latest read of it did not answer. */
+  /** By channel id: the last state read, and when the latest read of it began and whether that one answered. */
   private readonly known = new Map<string, { state?: ChannelChainState; readAt: number; failed: boolean }>()
-  /** Reads run one at a time, so requests asking together share them. */
-  private queue: Promise<void> = Promise.resolve()
+  private readonly inFlight = new Map<string, { startedAt: number; done: Promise<void> }>()
+  private expiredAt = 0
 
   constructor(private readonly readStates: ReadStates, private readonly now: () => number = Date.now) {}
 
-  /**
-   * The states of the channels in a `GET /_antseed/channels` body.
-   * `confirmed` is false while any of them is unread or its latest read
-   * failed; the last known states are returned then. `fresh` re-reads the
-   * open ones now, after a transaction.
-   */
-  async read(channelsBody: unknown, resolveChain: () => Promise<AntsChainConfig>, fresh = false): Promise<{ states: Map<string, ChannelChainState>; confirmed: boolean }> {
-    const list = record(channelsBody)['channels']
-    const rows = (Array.isArray(list) ? list : []).map(record).map((row): Row => ({
-      id: String(row['channelId'] ?? row['sessionId'] ?? ''), seller: String(row['seller'] ?? ''), inUse: OPEN_STATUSES.has(String(row['status'])),
-    })).filter((row) => row.id)
-    const pass = this.queue.then(() => this.pass(rows, resolveChain, fresh))
-    this.queue = pass
-    let confirmed = await Promise.race([pass.then(() => true), new Promise<boolean>((resolve) => { setTimeout(resolve, MAX_WAIT_MS, false).unref() })])
-    const states = new Map<string, ChannelChainState>()
-    for (const { id } of rows) {
-      const known = this.known.get(id)
-      if (known?.state) states.set(id, known.state)
-      if (!known?.state || known.failed) confirmed = false
-    }
-    return { states, confirmed }
+  /** After a transaction: only a read that begins from now on counts. */
+  expire(): void {
+    this.expiredAt = this.now()
   }
 
-  private async pass(rows: Row[], resolveChain: () => Promise<AntsChainConfig>, fresh: boolean): Promise<void> {
+  /**
+   * The states of the channels in a `GET /_antseed/channels` body, reading
+   * those with no current answer. `confirmed` is false while any of them has
+   * none; its last known state, if any, is returned then.
+   */
+  async read(channelsBody: unknown, resolveChain: () => Promise<AntsChainConfig>): Promise<{ states: Map<string, ChannelChainState>; confirmed: boolean }> {
     const at = this.now()
-    const due = rows.filter(({ id, inUse }) => {
+    const list = record(channelsBody)['channels']
+    const rows = (Array.isArray(list) ? list : []).map(record).map((row) => {
+      const id = String(row['channelId'] ?? row['sessionId'] ?? '')
       const known = this.known.get(id)
-      const status = known?.state?.status
-      if (!known) return true
-      if (status === 2 || status === 3) return false // settled or timed out: final
-      return at - known.readAt >= (status === 0 && !inUse && !known.failed ? MISSING_TTL_MS : fresh ? 0 : READ_TTL_MS)
-    })
-    // Channels that can hold funds first, then those not asked for the longest.
-    const later = (row: Row): number => (row.inUse || this.known.get(row.id)?.state?.status === 1 ? 0 : 1)
-    const batch = due.sort((a, b) => later(a) - later(b) || (this.known.get(a.id)?.readAt ?? 0) - (this.known.get(b.id)?.readAt ?? 0)).slice(0, MAX_CHANNELS_PER_READ)
-    if (batch.length === 0) return
+      const neverOpened = known?.state?.status === 0 && known.readAt > Number(row['deadline'] || Infinity) * 1000 + READ_TTL_MS
+      return { id, seller: String(row['seller'] ?? ''), since: Math.max(this.expiredAt, at - (neverOpened ? NEVER_OPENED_TTL_MS : READ_TTL_MS)) }
+    }).filter((row) => row.id)
+    // Settled (2) and timed out (3) are final: never read again.
+    const isRead = ({ id, since }: { id: string; since: number }): boolean => {
+      const known = this.known.get(id)
+      return known !== undefined && ((known.state?.status ?? 0) > 1 || known.readAt >= since)
+    }
+    const due = rows.filter((row) => !isRead(row))
+    const unasked = due.filter(({ id, since }) => (this.inFlight.get(id)?.startedAt ?? -1) < since)
+    if (unasked.length > 0) {
+      const flight = { startedAt: at, done: this.load(unasked, resolveChain, at) }
+      for (const { id } of unasked) this.inFlight.set(id, flight)
+      void flight.done.then(() => { for (const { id } of unasked) if (this.inFlight.get(id) === flight) this.inFlight.delete(id) })
+    }
+    if (due.length > 0) {
+      const done = new Set(due.map(({ id }) => this.inFlight.get(id)?.done))
+      await Promise.race([Promise.all(done), new Promise((resolve) => { setTimeout(resolve, MAX_WAIT_MS).unref() })])
+    }
+    const states = new Map<string, ChannelChainState>()
+    for (const { id } of rows) {
+      const state = this.known.get(id)?.state
+      if (state) states.set(id, state)
+    }
+    return { states, confirmed: rows.every((row) => isRead(row) && !this.known.get(row.id)?.failed) }
+  }
+
+  private async load(rows: Array<{ id: string; seller: string }>, resolveChain: () => Promise<AntsChainConfig>, readAt: number): Promise<void> {
     let read = new Map<string, ChannelChainState>()
     try {
-      read = await this.readStates(await resolveChain(), batch.map((row) => row.id), new Map(batch.filter((row) => row.seller).map((row) => [row.id, row.seller])))
+      read = await this.readStates(await resolveChain(), rows.map((row) => row.id), new Map(rows.map((row) => [row.id, row.seller])))
     } catch {
       // Unreadable chain: each channel keeps its last state, unconfirmed.
     }
-    const readAt = this.now()
-    for (const { id } of batch) {
-      const last = this.known.get(id)?.state
+    for (const { id } of rows) {
+      const last = this.known.get(id)
+      if (last && last.readAt > readAt) continue // a later read already answered
       const state = read.get(id)
       // The chain never deletes a channel: "no record" of one seen open is a wrong read.
-      const failed = !state || (state.status === 0 && last?.status === 1)
-      this.known.set(id, { ...(failed ? (last ? { state: last } : {}) : { state }), readAt, failed })
+      const failed = !state || (state.status === 0 && last?.state?.status === 1)
+      this.known.set(id, { state: failed ? last?.state : state, readAt, failed })
     }
   }
 }

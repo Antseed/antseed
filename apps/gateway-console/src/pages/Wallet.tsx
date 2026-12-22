@@ -15,7 +15,7 @@ import { useOpenChannels } from '../lib/attention'
 import { useConsoleMutation } from '../lib/mutations'
 import { isOrgAdmin, isWorkspaceAdmin } from '../lib/nav'
 import { useLocation } from '../lib/router'
-import { qk, useChain, useWallet } from '../lib/queries'
+import { channelsQuery, qk, useChain, useWallet } from '../lib/queries'
 import { useOperator } from '../lib/operator'
 import { useNow } from '../lib/use-now'
 import {
@@ -45,11 +45,8 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
   const queryClient = useQueryClient()
   const toast = useToast()
   const chain = useChain()
-  const channels = useQuery({ queryKey: qk.channels(workspaceId, all), queryFn: () => api.wallet.channels(workspaceId, all) })
-  // Some channels are not confirmed on the chain: once they are, list them again.
-  const unconfirmed = useWallet(workspaceId).data?.channelsUnconfirmed === true
-  useEffect(() => (unconfirmed ? () => void queryClient.invalidateQueries({ queryKey: ['channels', workspaceId] }) : undefined), [unconfirmed, queryClient, workspaceId])
-  const rows = channels.data ?? []
+  const channels = useQuery(channelsQuery(workspaceId, all))
+  const rows = channels.data?.channels ?? []
   const closing = rows.some((channel) => channel.status === 'closing')
   const now = useNow(closing)
 
@@ -101,7 +98,7 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
         </Alert>
       )}
       <QueryView query={channels}>
-        {(list) => (
+        {({ channels: list }) => (
           <DataTable<Channel> label="Payment channels" rows={list} rowKey={(channel) => channel.channelId}
             rowLabel={(channel) => `channel with ${seller(channel)}`}
             actions={(channel) => {
@@ -123,7 +120,7 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
             ]} />
         )}
       </QueryView>
-      {unconfirmed && <p className="gc-fineprint gc-panel-note" role="status">Some channels could not be checked on the chain yet. These are the last known figures.</p>}
+      {channels.data?.unconfirmed && <p className="gc-fineprint gc-panel-note" role="status">Some channels could not be checked on the chain yet. These are the last known figures.</p>}
       {!canCooperate && rows.some((channel) => channel.canCooperativeClose) && (
         <p className="gc-fineprint gc-panel-note">Asking a seller to close needs an organization admin; you can still close on chain with the authorized wallet.</p>
       )}

@@ -310,7 +310,7 @@ test('GET /v1/key reports the balance of the wallet that pays for the key', asyn
   const gateway = await startGateway(store, buyer.port, 300_000, null, 50, TEST_IDENTITY_ADDRESS, {
     identityBalance: async (name) => {
       asked.push(name)
-      return { available: '12.500000', reserved: '0.250000', pending: '0.100000', wallet: '2.000000', creditLimit: '100.000000', operator: null, stale: false, pendingStale: false }
+      return { available: '12.500000', reserved: '0.250000', pending: '0.100000', wallet: '2.000000', creditLimit: '100.000000', operator: null, stale: false }
     },
   })
   try {

@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { queryOptions, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, type ApiClient, type UsageFilter } from '../api'
 import type { Workspace } from '../api/types'
 import { isDepositPending } from './channels'
@@ -167,8 +167,16 @@ export function useWallet(workspaceId: string, enabled = true) {
     queryFn: () => api.wallet.get(workspaceId),
     enabled,
     // While a payment is moving into the credits, check again until it lands, so nobody has to reload.
-    // Channels not confirmed on the chain are asked for again too.
-    refetchInterval: (query) => (query.state.data && (isDepositPending(query.state.data) || query.state.data.channelsUnconfirmed) ? 5_000 : false),
+    refetchInterval: (query) => (query.state.data && isDepositPending(query.state.data) ? 5_000 : false),
+  })
+}
+
+/** A workspace's channels, asked for again while the chain has not confirmed all of them. */
+export function channelsQuery(workspaceId: string, all: boolean) {
+  return queryOptions({
+    queryKey: qk.channels(workspaceId, all),
+    queryFn: () => api.wallet.channels(workspaceId, all),
+    refetchInterval: (query) => (query.state.data?.unconfirmed ? 5_000 : false),
   })
 }
 

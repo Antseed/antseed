@@ -13,17 +13,17 @@ import { ChannelStateReader, sharedChannelStates } from '../../channel-states.js
 import { errorMessage } from '../../errors.js'
 import { audit, auditActor, requireOrgAdmin, requireWorkspaceAccess } from '../access.js'
 import type { ConsoleDeps } from '../deps.js'
-import { ConsoleError, type ConsoleRequest, type ConsoleRouter } from '../router.js'
+import { ConsoleError, respond, type ConsoleRequest, type ConsoleRouter } from '../router.js'
 import type { WalletOwner } from '../../services/operator.js'
 import { assertSignerMatchesBuyer, resolveIdentityAddress, syncWalletCache, type BuyerAddressBook } from '../../services/wallet-address.js'
 import type { WorkspaceRecord } from '../../store.js'
-import type { Channel, ChainInfo, DepositConfirmation, DepositWatch, Rewards, Wallet } from '../types.js'
+import type { ChainInfo, DepositConfirmation, DepositWatch, Rewards, Wallet } from '../types.js'
 import type { DepositRecord } from '../../store.js'
 import { usdcToDecimalString } from '../../money.js'
 import { ReceiptUnavailableError, verifyDeposit, type DepositChain, type VerifiedDeposit } from '../../services/deposits.js'
 import { buyerJson, defaultBuyerClient, optionalBuyerJson, withIdentity, type BuyerClient } from './network-buyer.js'
 import { antseedPayBaseUrl, buildCardLink, CARD_PROVIDERS, type CardProvider } from './wallet-card-link.js'
-import { applyChannelChainState, chainInfo, channelDeadlines, mapBalances, mapChannels, mapDepositWatch, mapRewards, OPEN_STATUSES, record, type ChannelChainState } from './wallet-mapping.js'
+import { chainInfo, mapBalances, mapChannels, mapDepositWatch, mapRewards, OPEN_STATUSES, record, type ChannelChainState } from './wallet-mapping.js'
 import { createRewardsReader, gatewayChainProvider, REWARDS_TTL_MS } from './wallet-chain.js'
 import { registerFreeTierRoutes } from './free-tier.js'
 import { registerOperatorRoutes } from './wallet-operator.js'
@@ -156,19 +156,6 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
     return body ? mapDepositWatch(body, address) : { mode: 'off', status: 'buyer-unreachable', lastTxHash: null, event: null }
   }
 
-  /**
-   * Every channel the buyer has a row for, retired ones included, as the chain
-   * has it: the store can call a channel active long after a seller settled
-   * it, or retired while its reserve is still locked.
-   */
-  const channelsOf = async (ws: WorkspaceWallet, fresh = false): Promise<{ channels: Channel[]; confirmed: boolean }> => {
-    const body = await buyerJson(buyer, withIdentity('/_antseed/channels?all=1', ws.buyerIdentity))
-    const { states, confirmed } = await channelStates.read(body, resolveChain, fresh)
-    const deadlines = channelDeadlines(body)
-    const nowSeconds = Math.floor(deps.now() / 1000)
-    return { channels: mapChannels(body).map((channel) => applyChannelChainState(channel, states.get(channel.channelId), nowSeconds, deadlines.get(channel.channelId) ?? null)), confirmed }
-  }
-
   router.add('GET', '/workspaces/:id/wallet', async (request): Promise<Wallet> => {
     const ws = workspace(request)
     // `fresh=1` (after a transaction) asks the buyer to re-read the chain; it rate-limits that per wallet.
@@ -177,10 +164,8 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
     const balances = mapBalances(raw)
     if (balances.address) noteLiveAddress(ws, balances.address)
     const address = balances.address || await addressOf(ws) || ''
-    const [deposit, confirmed] = await Promise.all([depositStatus(ws, address || null), channelsOf(ws).then((read) => read.confirmed, () => false)])
     return {
-      buyerIdentity: ws.buyerIdentity, ...balances, address, deposit,
-      ...(confirmed ? {} : { channelsUnconfirmed: true }),
+      buyerIdentity: ws.buyerIdentity, ...balances, address, deposit: await depositStatus(ws, address || null),
       // Last known values: the chain is unreachable or rate limiting right now.
       ...(raw['stale'] === true ? { stale: true } : {}),
     }
@@ -417,12 +402,18 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
     ...overrides.statements,
   })
 
-  router.add('GET', '/workspaces/:id/channels', async (request): Promise<Channel[]> => {
+  router.add('GET', '/workspaces/:id/channels', async (request) => {
     const ws = workspace(request)
-    const all = request.query.get('all') === '1'
+    // Retired rows too: the store can call a channel ended while the chain
+    // still holds its reserve, or active long after a seller settled it.
+    const body = await buyerJson(buyer, withIdentity('/_antseed/channels?all=1', ws.buyerIdentity))
     // After a close request or withdrawal the browser asks for a re-read rather than wait out the cache.
-    const { channels } = await channelsOf(ws, request.query.get('fresh') === '1')
-    return all ? channels : channels.filter((channel) => OPEN_STATUSES.has(channel.status))
+    if (request.query.get('fresh') === '1') channelStates.expire()
+    const { states, confirmed } = await channelStates.read(body, resolveChain)
+    const channels = mapChannels(body, states, Math.floor(deps.now() / 1000))
+    return respond(200, request.query.get('all') === '1' ? channels : channels.filter((channel) => OPEN_STATUSES.has(channel.status)),
+      // Said in a header, so the body stays the list: a channel may be missing or out of date.
+      confirmed ? {} : { headers: { 'x-antseed-channels-unconfirmed': '1' } })
   })
 
   router.add('POST', '/workspaces/:id/channels/close', async (request): Promise<{ ok: true }> => {
@@ -446,9 +437,8 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
     if (result['status'] === 'rejected') {
       throw new ConsoleError(409, 'close_rejected', `The seller declined to close the channel (${rejectionReason(result)}).`)
     }
+    channelStates.expire()
     audit(deps, request, 'channel.close', { kind: 'workspace', id: request.params['id'] ?? null, label: null }, { buyerIdentity: ws.buyerIdentity, peerId: peerId.trim() })
-    // The next channel list shows the close, not the state cached before it.
-    await channelsOf(ws, true).catch(() => undefined)
     return { ok: true }
   })
 
