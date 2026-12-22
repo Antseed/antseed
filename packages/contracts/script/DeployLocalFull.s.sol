@@ -33,33 +33,6 @@ interface ILocalLegacyEmissionsAdmin {
     function setRegistry(address registry) external;
 }
 
-/// @notice Local-Anvil checkpoint persisted via CREATE2 before `wireVerificationV2With` removes any
-///         non-V1 trailing modifier (such as `AntseedStakeBackedUsagePolicy`), so an interrupted
-///         cutover restores the exact complete policy order on retry and clears the checkpoint once done.
-contract LocalCutoverPolicyPlan {
-    address public immutable owner;
-    address[] private _policies;
-
-    constructor(address owner_) {
-        owner = owner_;
-    }
-
-    function setPolicies(address[] calldata policies_) external {
-        require(msg.sender == owner, "not owner");
-        require(_policies.length == 0, "plan already set");
-        _policies = policies_;
-    }
-
-    function clear() external {
-        require(msg.sender == owner, "not owner");
-        delete _policies;
-    }
-
-    function policies() external view returns (address[] memory) {
-        return _policies;
-    }
-}
-
 /**
  * @title DeployLocalFull
  * @notice Local Anvil (chain 31337) only. Lays the rest of the production contract stack on top of
@@ -240,8 +213,8 @@ contract DeployLocalFull is Script {
      *            controller and whose `usageAccounting()` matches the registry's usage accounting), the V2
      *            verification registry is registered on the live points policy registry attached to usage
      *            accounting and switched on, so the two are never active together.
-     *         Idempotent and resumable: steps already in place are skipped. The KBF module is read from the
-     *         verification registry's slot 0.
+     *         Idempotent: steps already in place are skipped. A local chain whose policy swap stopped part way is
+     *         started again. The KBF module is read from the verification registry's slot 0.
      *
      * Env: DEPLOYER_PRIVATE_KEY (optional), EMISSIONS_GATE, POINTS_POLICY_REGISTRY, VERIFICATION_REGISTRY (V2),
      *      VERIFICATION_REWARDS (V2),
@@ -345,35 +318,15 @@ contract DeployLocalFull is Script {
             ? detectedV1
             : _selectNamedPolicy(currentPolicies, policyV1, address(verificationRegistry));
 
-        bytes32 planSalt = keccak256(
-            abi.encode("antseed.local.v2.policy-plan", address(pointsPolicyRegistry), address(verificationRegistry))
-        );
-        address planAddr = vm.computeCreate2Address(
-            planSalt, keccak256(abi.encodePacked(type(LocalCutoverPolicyPlan).creationCode, abi.encode(deployer)))
-        );
-        address[] memory persistedPlan = planAddr.code.length > 0
-            ? LocalCutoverPolicyPlan(planAddr).policies()
-            : new address[](0);
-        address[] memory desiredPolicies = persistedPlan.length > 0
-            ? persistedPlan
-            : _desiredPolicyOrder(currentPolicies, v1Policies, address(verificationRegistry));
+        address[] memory desiredPolicies =
+            _desiredPolicyOrder(currentPolicies, v1Policies, address(verificationRegistry));
         uint256 firstDiff = _firstPolicyDiff(currentPolicies, desiredPolicies);
-        bool persistPlan = persistedPlan.length == 0
-            && _hasRemovedNonV1Policy(currentPolicies, firstDiff, v1Policies, address(verificationRegistry));
 
         vm.startBroadcast(key);
         // The V1 share goes first: the gate's minter shares never sum above 100%.
         if (v1Share != 0) gate.removeMinter(VERIFICATION_MINTER_ID);
         if (!v2Wired) gate.setMinter(VERIFICATION_V2_MINTER_ID, address(rewards), uint32(share), true);
-        // Preserve modifier order: persist the complete target order before removing any non-V1 modifier
-        // (such as AntseedStakeBackedUsagePolicy) so an interrupted broadcast restores it last on retry.
-        if (persistPlan) {
-            LocalCutoverPolicyPlan plan = planAddr.code.length > 0
-                ? LocalCutoverPolicyPlan(planAddr)
-                : new LocalCutoverPolicyPlan{ salt: planSalt }(deployer);
-            require(address(plan) == planAddr, "unexpected local cutover plan address");
-            plan.setPolicies(desiredPolicies);
-        }
+        // Preserve modifier order: everything from the first difference on is removed, then registered again.
         if (firstDiff < currentPolicies.length || firstDiff < desiredPolicies.length) {
             for (uint256 i = firstDiff; i < currentPolicies.length; ++i) {
                 pointsPolicyRegistry.removePolicy(currentPolicies[i]);
@@ -381,9 +334,6 @@ contract DeployLocalFull is Script {
             for (uint256 i = firstDiff; i < desiredPolicies.length; ++i) {
                 pointsPolicyRegistry.registerPolicy(desiredPolicies[i]);
             }
-        }
-        if (persistPlan || persistedPlan.length > 0) {
-            LocalCutoverPolicyPlan(planAddr).clear();
         }
         if (!verificationRegistry.policyActive()) verificationRegistry.setPolicyActive(true);
         vm.stopBroadcast();
@@ -501,19 +451,6 @@ contract DeployLocalFull is Script {
     function _hasUint256View(address target, string memory signature) private view returns (bool) {
         (bool ok, bytes memory data) = target.staticcall(abi.encodeWithSignature(signature));
         return ok && data.length == 32;
-    }
-
-    function _hasRemovedNonV1Policy(
-        address[] memory current,
-        uint256 firstDiff,
-        address[] memory v1Policies,
-        address v2
-    ) private pure returns (bool) {
-        for (uint256 i = firstDiff; i < current.length; ++i) {
-            address policy = current[i];
-            if (policy != v2 && !_containsAddress(v1Policies, policy)) return true;
-        }
-        return false;
     }
 
     function _selectNamedPolicy(address[] memory current, address named, address v2)
