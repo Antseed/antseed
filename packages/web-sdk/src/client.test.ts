@@ -49,6 +49,7 @@ describe('AntseedWebClient.create', () => {
   it('single-flights concurrent connection attempts to one seller', async () => {
     const connection = {
       isOpen: true,
+      authenticatedSdp: false,
       state: ConnectionState.Open,
       send: vi.fn(),
       close: vi.fn(),
@@ -144,6 +145,7 @@ describe('AntseedWebClient.create', () => {
   it('recovers a pending reserve before the first browser request is sent', async () => {
     const connection = {
       isOpen: true,
+      authenticatedSdp: false,
       state: ConnectionState.Open,
       send: vi.fn(),
       close: vi.fn(),
@@ -186,6 +188,7 @@ describe('AntseedWebClient.create', () => {
   it('closes a transport that finishes opening after the client closes', async () => {
     const connection = {
       isOpen: true,
+      authenticatedSdp: false,
       state: ConnectionState.Open,
       send: vi.fn(),
       close: vi.fn(),
@@ -461,6 +464,7 @@ function mockConnection(initiallyOpen: boolean): {
   };
   const connection = {
     get isOpen() { return state.isOpen; },
+    authenticatedSdp: false,
     state: ConnectionState.Open,
     send: vi.fn(),
     close: state.close,

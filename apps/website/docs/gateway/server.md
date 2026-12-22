@@ -9,7 +9,7 @@ sidebar_label: Run on a server
 
 A [gateway](/docs/gateway) is most useful when it is always on. The gateway installer sets one up on a Linux server with a single command.
 
-**Prerequisites:** a Linux server with systemd (Ubuntu, Debian, Fedora, RHEL and similar) on x64 or arm64, root access, and, for HTTPS on your own domain, a DNS record pointing at the server with ports 80 and 443 open.
+**Prerequisites:** a Linux server with systemd (Ubuntu, Debian, Fedora, RHEL and similar) on x64 or arm64, root access, and, for HTTPS on your own domain, a DNS record pointing at the server with ports 80 and 443 open. To run it in a container instead, see [Run with Docker](/docs/gateway/docker).
 
 ## Install
 
@@ -191,6 +191,12 @@ sudo systemctl restart antseed-buyer antseed-gateway
 ```
 
 You can also set **Base RPC URL** under **Settings → Buyer → Payments**. A value from the environment overrides the saved one.
+
+## Branding
+
+Under **Settings → General → Branding**, organization owners and admins can set a **Company name** and upload a **Logo** (PNG, JPEG, WebP or SVG, up to 256 KiB), with an optional second logo for dark mode. They replace the Antseed name and logo in the console's top bar, on the sign-in page and in the browser tab. Without a logo, the name shows as text. Anyone who can open the sign-in page sees them.
+
+To go back to the Antseed logo, remove the logo, clear the name and save.
 
 ## Upgrade
 

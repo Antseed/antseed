@@ -482,7 +482,8 @@ The `PeerLookup` class orchestrates the full discovery flow:
 3. For each peer (up to `maxResults`):
    a. Fetch metadata via the configured `MetadataResolver`.
    b. If `requireValidSignature` is `true`, verify the secp256k1 signature over the encoded body using ecrecover and compare the recovered address to the peer's `peerId`. Discard peers with invalid signatures.
-   c. If `allowStaleMetadata` is `false`, discard metadata where `Date.now() - timestamp > maxAnnouncementAgeMs`.
+   c. If `allowStaleMetadata` is `false`, check the signed `timestamp` against the buyer's local clock at the moment the metadata was received (`now`). Discard metadata where `now - timestamp > maxAnnouncementAgeMs` (too old) or `timestamp - now > maxClientServerClockSkewMs` (too far in the future), and discard metadata whose `timestamp` is not a finite number.
+      The seller's HTTP `Date` response header is unauthenticated: it is used only to log suspected clock skew, never to decide freshness. A buyer whose clock is wrong by more than these bounds will reject fresh sellers, so operators should keep the local clock synchronized.
 4. Return the list of `{metadata, host, port}` results.
 
 ### Default Lookup Configuration
@@ -492,6 +493,7 @@ The `PeerLookup` class orchestrates the full discovery flow:
 | requireValidSignature    | true             | Reject metadata with invalid signatures  |
 | allowStaleMetadata       | false            | Reject stale metadata                    |
 | maxAnnouncementAgeMs     | 30 minutes       | 30 * 60 * 1000 = 1 800 000 ms           |
+| maxClientServerClockSkewMs | 5 minutes      | Largest tolerated future `timestamp`; also the threshold for logging HTTP `Date` skew |
 | maxResults               | 200              | Maximum peers returned per lookup        |
 
 ---
