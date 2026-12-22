@@ -1,5 +1,7 @@
 # Antseed gateway over HTTPS (compose.yaml). Every path is proxied, including the
 # console at /console, which sets its own CSP and frame headers.
+# The server installer writes the same block (install_caddy in
+# apps/website/static/install-gateway.sh): change both together.
 {$ANTSEED_GATEWAY_DOMAIN} {
 	header Strict-Transport-Security "max-age=31536000"
 	# The gateway logs, rate-limits and audits by client address: drop a

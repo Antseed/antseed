@@ -30,7 +30,8 @@ LABEL org.opencontainers.image.title="antseed-gateway" \
 # tini reaps the buyer the gateway runs as a child and forwards stop signals to the gateway.
 RUN apt-get update && apt-get install -y --no-install-recommends tini ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 --user-group --home-dir /var/lib/antseed --shell /usr/sbin/nologin antseed \
+    && groupadd --system --gid 10001 antseed \
+    && useradd --system --uid 10001 --gid 10001 --home-dir /var/lib/antseed --shell /usr/sbin/nologin antseed \
     && install -d -o antseed -g antseed -m 0700 /var/lib/antseed
 COPY --from=build /opt/antseed /opt/antseed
 # Everything the CLI keeps (wallets, gateway database, config, plugins) is under
@@ -48,10 +49,13 @@ USER antseed
 WORKDIR /var/lib/antseed
 VOLUME ["/var/lib/antseed"]
 # The gateway (API and console). The buyer's port, 8377, stays inside the container.
+# The UID and GID 10001 own the volume: a file mounted for the gateway to read (a
+# passphrase file, a migration bundle) must be readable by them.
 EXPOSE 8379
-# The gateway answers 401 to a request without a key once it is serving.
-HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:8379/v1/models').then((r)=>process.exit(r.status===401?0:1),()=>process.exit(1))"
+# Healthy while the gateway serves and its buyer answers. The buyer is checked too: the
+# gateway keeps serving after it gives up restarting a buyer that keeps failing to start.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
+  CMD node -e "Promise.all(['http://127.0.0.1:8379/healthz','http://127.0.0.1:8377/_antseed/buyer-identities'].map((u)=>fetch(u,{signal:AbortSignal.timeout(4000)}).then((r)=>{if(!r.ok)throw new Error(u)}))).then(()=>process.exit(0),()=>process.exit(1))"
 ENTRYPOINT ["/usr/bin/tini", "--", "antseed"]
 # Listens on every address of the container, so a published port reaches it. Behind a
 # reverse proxy that shares the container's network (compose.yaml), pass --host 127.0.0.1.

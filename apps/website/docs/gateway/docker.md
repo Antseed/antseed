@@ -13,15 +13,21 @@ Prefer the [server installer](/docs/gateway/server) on a plain Linux server: it 
 
 ## With HTTPS (Docker Compose)
 
-You need a machine with Docker Compose, a DNS record for your domain pointing at it, and ports 80 and 443 open. Get [`compose.yaml`](https://github.com/Antseed/antseed/blob/main/deploy/gateway/compose.yaml) and its [`Caddyfile`](https://github.com/Antseed/antseed/blob/main/deploy/gateway/Caddyfile) into one directory, then start it:
+You need a machine with Docker Compose, a DNS record for your domain pointing at it, and ports 80 and 443 open. Get [`compose.yaml`](https://github.com/Antseed/antseed/blob/main/deploy/gateway/compose.yaml) and its [`Caddyfile`](https://github.com/Antseed/antseed/blob/main/deploy/gateway/Caddyfile) into one directory, and put your domain in an `.env` file beside them. Every `docker compose` command in that directory reads it:
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/Antseed/antseed/main/deploy/gateway/compose.yaml
 curl -fsSLO https://raw.githubusercontent.com/Antseed/antseed/main/deploy/gateway/Caddyfile
-ANTSEED_GATEWAY_DOMAIN=gateway.example.com docker compose up -d
+echo 'ANTSEED_GATEWAY_DOMAIN=gateway.example.com' > .env
 ```
 
-[Caddy](https://caddyserver.com) gets and renews the certificate. It shares the gateway container's network, so the gateway listens only inside the container, and the client addresses Caddy forwards are trusted, as with the server installer. Put the variables in an `.env` file beside `compose.yaml` to keep them across restarts.
+Moving an existing gateway? [Import it](#import-an-existing-gateway) now, before the first start. Then start it:
+
+```bash
+docker compose up -d
+```
+
+[Caddy](https://caddyserver.com) gets and renews the certificate. It shares the gateway container's network, so the gateway listens only inside the container, and the client addresses Caddy forwards are trusted, as with the server installer.
 
 Then claim the console. Print the one-time setup link and open it:
 
@@ -54,16 +60,44 @@ docker exec antseed-gateway antseed gateway console-link
 
 ## Data
 
-Everything the gateway keeps (wallet keys, API keys, members, usage and the buyer's state) is in the volume at `/var/lib/antseed`. Back it up, and never run two containers on the same volume. To move an existing gateway into a container, [export it](/docs/gateway/migrate) and import the bundle into the volume before the first start:
+Everything the gateway keeps (wallet keys, API keys, members, usage and the buyer's state) is in the volume at `/var/lib/antseed`. Back it up, and never run two containers on the same volume. Compose names the volume after its project (`<directory>_antseed`); the `docker run` example above uses one called `antseed`.
+
+The gateway runs as UID and GID `10001`. A file you mount for it to read, such as a migration bundle or a passphrase file, must be readable by that user. Give it a private copy owned by `10001`, never a world-readable one. With rootless Docker or user namespace remapping, use the host UID that `10001` maps to instead.
+
+### Import an existing gateway
+
+[Export the gateway](/docs/gateway/migrate) on the old machine, copy the bundle over, and import it into the volume before the gateway's first start. First give the gateway's user a private copy of the bundle:
 
 ```bash
-docker run --rm -it -v antseed:/var/lib/antseed -v "$PWD/antseed-gateway.bundle:/tmp/gateway.bundle:ro" \
-  ghcr.io/antseed/gateway:latest gateway import /tmp/gateway.bundle --public-url https://gateway.example.com
+sudo install -o 10001 -g 10001 -m 0400 antseed-gateway.bundle import.bundle
 ```
+
+With Compose, import with `docker compose run`, which uses the same volume as `docker compose up`:
+
+```bash
+docker compose run --rm -v "$PWD/import.bundle:/run/import.bundle:ro" gateway \
+  gateway import /run/import.bundle --public-url https://gateway.example.com
+```
+
+Without Compose, mount the volume the container will run with:
+
+```bash
+docker run --rm -it -v antseed:/var/lib/antseed -v "$PWD/import.bundle:/run/import.bundle:ro" \
+  ghcr.io/antseed/gateway:latest gateway import /run/import.bundle --public-url http://localhost:8379
+```
+
+The import asks for the bundle password. Afterwards, delete the copy (`sudo rm import.bundle`) and the bundle on both machines.
 
 ### Encrypt wallet keys at rest
 
-Pass a passphrase of at least 12 characters in a file, and the buyer encrypts the wallet keys it creates. With Compose, add to the `gateway` service:
+Pass a passphrase of at least 12 characters in a file, and the buyer encrypts the wallet keys it creates. Write it on the first line of a file only the gateway's user can read:
+
+```bash
+sudo install -o 10001 -g 10001 -m 0400 /dev/null antseed-passphrase.txt
+sudo tee antseed-passphrase.txt >/dev/null   # type the passphrase, Enter, then Ctrl-D
+```
+
+With Compose, add to the `gateway` service:
 
 ```yaml
     environment:
@@ -90,11 +124,11 @@ The image doesn't update itself, and the console's update button is not availabl
 docker compose pull && docker compose up -d
 ```
 
-Pin a version with `ANTSEED_VERSION=<version>` (Compose) or the image tag instead of `latest` to upgrade only when you choose.
+To upgrade only when you choose, pin a version: `ANTSEED_VERSION=<version>` in `.env` (Compose), or the image tag instead of `latest`. The Compose file pins its Caddy image, so `docker compose pull` changes Caddy only after you download a newer `compose.yaml`.
 
 ## Options
 
-The container runs `antseed gateway start --host 0.0.0.0`. Arguments after the image name replace that command, so every [`gateway start` flag](/docs/commands) works, for example x402 top-ups with `gateway start --host 0.0.0.0 --x402-facilitator cdp`. Console sign-in through single sign-on uses the same environment variables as the [server installer](/docs/gateway/server#console-sign-in-options).
+The container runs `antseed gateway start --host 0.0.0.0`. Arguments after the image name replace that command, so every [`gateway start` flag](/docs/commands) works, for example x402 top-ups with `gateway start --host 0.0.0.0 --x402-facilitator cdp`. Console sign-in through single sign-on uses the same environment variables as the [server installer](/docs/gateway/server#console-sign-in-options); add them to the `gateway` service's `environment`.
 
 Logs go to the container's output: `docker compose logs -f gateway`. Lines from the buyer start with `[buyer]`.
 
