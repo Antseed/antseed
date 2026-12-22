@@ -92,6 +92,8 @@ export function createConsoleAuth(deps: AuthDeps, options: ConsoleAuthOptions = 
   const { store } = deps
   const env = options.env ?? process.env
   const db = new AuthDb(store.database, deps.now)
+  // Anyone with a sign-in method has joined, also members from before joins were recorded.
+  if (store.markMemberJoined) for (const memberId of db.memberIdsWithCredentials()) store.markMemberJoined(memberId)
   const publicUrl = deps.publicUrl ? deps.publicUrl.replace(/\/+$/, '') : null
   let gatewayPort = options.gatewayPort ?? deps.gatewayPort ?? DEFAULT_GATEWAY_PORT
 
@@ -467,6 +469,7 @@ export function createConsoleAuth(deps: AuthDeps, options: ConsoleAuthOptions = 
   /** Every new sign-in method goes through here: it is audited, and the setup owner's first one closes setup for good. */
   function addCredential(req: http.IncomingMessage | null, member: AuthMember, credential: NewCredential, via: 'enrollment' | 'session' | 'sign-in'): CredentialRow {
     const row = db.addCredential(member.id, credential)
+    store.markMemberJoined?.(member.id)
     if (db.getMeta(SETUP_OWNER_META) === member.id) db.setMeta(SETUP_OWNER_META, '')
     const details = { credentialId: row.id, kind: row.kind, label: row.label, via, ...(row.wallet_address ? { address: row.wallet_address } : {}) }
     if (req) recordAudit(req, { kind: 'member', id: member.id, label: member.label }, 'auth.credential_add', details)
