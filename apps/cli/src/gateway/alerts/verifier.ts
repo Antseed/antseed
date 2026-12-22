@@ -148,12 +148,15 @@ function checkRun(run: NonNullable<VerifierHealthV1['run']>, { add, over }: Veri
 function checkGas(submit: NonNullable<VerifierHealthV1['submit']>, { add, over, supersede }: VerifierCheckHelpers): void {
   const balance = /^\d+$/.test(submit.ethBalanceWei ?? '') ? BigInt(submit.ethBalanceWei!) : null
   const usesBuyerIdentity = submit.usesBuyerIdentity === true
-  const auditorAddress = usesBuyerIdentity ? null : submit.auditorAddress
+  const auditorAddress = usesBuyerIdentity || submit.buyerAddressUnknown ? null : submit.auditorAddress
   const gasData = { auditor_address: auditorAddress, eth_balance: balance === null ? null : formatEther(balance) }
   const wallet = auditorAddress ? `the auditor wallet ${auditorAddress}` : 'the auditor wallet'
   const separateSignerAdvice = usesBuyerIdentity
     ? 'Configure a separate approved auditor keystore (verifier.keystore) and fund that wallet with ETH on Base instead of sending funds to the buyer signing wallet.'
-    : null
+    : submit.buyerAddressUnknown
+      ? 'The buyer’s wallet address could not be checked, so the auditor wallet may be the buyer’s, which should not hold ETH. '
+        + 'Check that verifier.keystore is a separate approved auditor keystore, or set one up, before you fund it.'
+      : null
   const gasOutActive = submit.kind === 'gas_out' || (submit.gasOut !== undefined && submit.gasOut !== null)
   const freshBalance = submit.ethBalanceAt === undefined || submit.ethBalanceAt === submit.at
   if (gasOutActive) {

@@ -97,6 +97,8 @@ Any SMTP provider works. Until both variables are set, the console cannot add em
 
 When a verifier is configured on the gateway's host (through `verifier` settings in `config.json` or `ANTSEED_VERIFIER_DATA_DIR`), or `antseed verifier watch` runs or ran there, organization admins in the Default workspace see how the verifier is doing on **Alerts** and can subscribe destinations there to **Verifier**. Before `watch` starts for the first time, the page shows that the verifier is not started yet without firing a stopped alert, so you can configure destinations ahead of time. The gateway reads verifier status from a small file the verifier writes (`verifier/evidence/health.json` in its data directory). It makes no chain requests for it.
 
+To tell whether `watch` is still running, the gateway checks the verifier's process ID, so it must be able to see that process. In Docker, a shared data folder alone is not enough: run both in the same container, or let their containers share a PID namespace (`--pid`), or the gateway reports the verifier as stopped.
+
 | Alert | When | Resolves with |
 | --- | --- | --- |
 | Verifier stopped (`verifier.stopped`) | Continuous `antseed verifier watch` is gone, or it has made no progress for a long time. One-shot `watch --once` runs are not monitored for missed or stalled ticks; monitor those through your cron or systemd timer. | `verifier.running` |

@@ -46,7 +46,7 @@ import { retireEpochQuestionSet } from '../../../verifier/probe-bank.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { DIFF_HOLD_EPOCHS, diffHolds } from '../../../verifier/diff-hold.js'
 import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
-import { buyerIdentityAddress } from '../../../buyer-identities/store.js'
+import { buyerIdentityAddress, knownDefaultBuyerAddress } from '../../../buyer-identities/store.js'
 import { createVerifierClient, requireCryptoConfig, useVerifierEventCache } from '../../payment-utils.js'
 import { keystoreAddress, resolveAuditorAddress, resolveAuditorSigner, type AuditorSigner, type AuditorSource } from './auditor-identity.js'
 import { writeEpochOverview } from '../../../verifier/epoch-overview.js'
@@ -625,7 +625,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       })
       const { submitted, recovered, rerun, failed, deferred, held, unsent } = tally
       heldForRun += tally.heldForRun
-      applySendTallyToReport(report, tally, toSubmit, ledger, heldModels, submitAgain)
+      applySendTallyToReport(report, tally, toSubmit, ledger, heldModels)
       if (report.idle) await recheckStuckSubmit()
       if (deferred > 0) {
         console.warn(chalk.yellow(`${deferred} model(s) were not sent after the unmined transaction; the next submit or watch tick sends them.`))
@@ -693,24 +693,15 @@ export function applyNothingToSend(report: SubmitReport, { minedNow, onChain }: 
   report.epochOnChain = onChain
 }
 
-/** Copies a send loop's outcome into the health report, keeping older-tx recovery reruns as pending failures. */
+/** Copies a send loop's outcome into the health report. */
 export function applySendTallyToReport(
   report: SubmitReport,
   tally: Pick<SendLoopTally, 'submitted' | 'recovered' | 'rerun' | 'failures'>,
   toSubmit: ReadonlyArray<{ audit: Pick<PreparedModelAudit, 'key' | 'model' | 'evidenceHash'> }>,
   ledger: Pick<ModelAuditLedgerV1, 'models'>,
   heldModels: readonly string[],
-  submitAgain: string,
 ): void {
   report.errors.push(...tally.failures)
-  if (tally.rerun > 0) {
-    report.errors.push({
-      stage: 'other',
-      error: new Error(
-        `${tally.rerun} model(s) have results left to send after recovering an earlier submission; run ${submitAgain} again`,
-      ),
-    })
-  }
   report.sent = tally.submitted + Math.max(0, tally.recovered - tally.rerun) > 0
   // Every audit was held, so nothing was tried.
   report.idle = !report.sent && report.errors.length === 0
@@ -861,8 +852,8 @@ async function epochSubmissionManifest(
  * Why `audit` must not be sent now, or null: the third-opinion check of `prepareModelAudits` again, on
  * this epoch's reports read right before the send. Between the first read and the send come the
  * evidence, IPFS and the duplicate checks, minutes on a slow RPC, and meanwhile another auditor can
- * report on the same seller, or this auditor's confirmation turn can end. A read that fails is a reason
- * too, so the check never fails open.
+ * report on the same seller, or this auditor's confirmation turn can end. A read that fails throws, and
+ * the send loop holds the audit then too, so the check never fails open.
  */
 export async function recheckAuditBeforeSend(input: {
   audit: Pick<PreparedModelAudit, 'modelHash' | 'results'> & Partial<Pick<PreparedModelAudit, 'auditedAt'>> & { evidence: Pick<PreparedModelAudit['evidence'], 'results'> }
@@ -907,7 +898,7 @@ export async function recheckAuditBeforeSend(input: {
     if (blocked.length === 0) return null
     return `${blocked.length} of its ${input.audit.results.length} result(s) changed since it was prepared (${blocked[0]}${blocked.length > 1 ? ', …' : ''})`
   } catch (error) {
-    return `could not re-read this epoch's reports right before sending (${asError(error).message})`
+    throw new Error(`could not re-read this epoch's reports right before sending (${asError(error).message})`, { cause: error })
   }
 }
 
@@ -966,18 +957,19 @@ export async function readSubmitGasTelemetry(input: {
   source: AuditorSource | AuditorSigner['source']
   dataDir: string
   getBalance: (address: string) => Promise<bigint>
-  readBuyerAddress?: (dataDir: string, name: string) => Promise<string | null>
-}): Promise<Pick<SubmitReport, 'auditorAddress' | 'auditorUsesBuyerIdentity' | 'ethBalanceWei'>> {
+  readBuyerAddress?: (dataDir: string) => Promise<string | null>
+}): Promise<Pick<SubmitReport, 'auditorAddress' | 'auditorUsesBuyerIdentity' | 'buyerAddressUnknown' | 'ethBalanceWei'>> {
   if (input.skipped) return {}
-  const readBuyer = input.readBuyerAddress ?? buyerIdentityAddress
+  const readBuyer = input.readBuyerAddress ?? knownDefaultBuyerAddress
   const buyerAddress = input.source === 'data-dir'
     ? input.address
-    : await readBuyer(input.dataDir, DEFAULT_BUYER_IDENTITY)
+    : await readBuyer(input.dataDir)
   const usesBuyerIdentity = input.source === 'data-dir'
     || (buyerAddress !== null && input.address.toLowerCase() === buyerAddress.toLowerCase())
   return {
     auditorAddress: usesBuyerIdentity ? null : input.address,
     auditorUsesBuyerIdentity: usesBuyerIdentity,
+    ...(buyerAddress === null ? { buyerAddressUnknown: true as const } : {}),
     ethBalanceWei: await input.getBalance(input.address).catch(() => null),
   }
 }
@@ -1376,7 +1368,7 @@ export interface SendLoopDeps {
   /** Publishes the evidence (IPFS); null when publication is off. */
   publish: ((audit: PreparedModelAudit) => Promise<AuditPublicationV1>) | null
   writeLedger: (ledger: ModelAuditLedgerV1) => Promise<void>
-  /** The last read before a send (`recheckAuditBeforeSend`): a reason not to send now, or null. */
+  /** The last read before a send (`recheckAuditBeforeSend`): a reason not to send now, or null. Throws when it cannot read. */
   recheckBeforeSend: (audit: PreparedModelAudit) => Promise<string | null>
   /** Sends the audit and reads its receipt. */
   submit: (audit: PreparedModelAudit, evidenceUri: string) => Promise<{ transactionHash: string; blockNumber: number | null }>
@@ -1400,7 +1392,7 @@ export interface SendLoopTally {
   heldForRun: number
   /** What this submit did not send (`recordSubmitOutcome`). */
   unsent: string[]
-  /** Why each failed model failed, tagged with the stage (`publish`, `transaction`, `other`). */
+  /** Why each model that failed or needs another submit did, tagged with the stage (`publish`, `transaction`, `other`). */
   failures: SubmitStageError[]
 }
 
@@ -1443,6 +1435,7 @@ export async function sendModelAudits(
           tally.recovered += 1
           tally.rerun += 1
           tally.unsent.push(`${audit.key}: not sent: an earlier attempt's evidence is on-chain; the next submit prepares it again`)
+          tally.failures.push({ stage: 'other', error: new Error(`${audit.model}: an earlier submission is on-chain, and it has results left to send; run ${deps.submitAgain} again`) })
           // Its other results are not lost, but they go out only with the next submit: say so, and exit 1, so a
           // submit run by hand is run again (on the last submit of an epoch they are otherwise lost).
           deps.warn((`${audit.key}: an earlier attempt's evidence is on-chain and the ledger is updated; `
@@ -1490,7 +1483,11 @@ export async function sendModelAudits(
         continue
       }
 
-      const changed = await deps.recheckBeforeSend(audit)
+      let unread: unknown
+      const changed = await deps.recheckBeforeSend(audit).catch((error: unknown) => {
+        unread = error
+        return asError(error).message
+      })
       if (changed) {
         // Its ledger entry goes, so the next submit builds the audit again from the results that may
         // still be sent.
@@ -1500,6 +1497,8 @@ export async function sendModelAudits(
         // Its other rows are still unsent: say what to run, and exit non-zero so a submit run by hand is run again.
         tally.rerun += 1
         tally.unsent.push(`${audit.key}: held for a new check (${changed})`)
+        // The read's own error as cause, so an RPC error is alerted as one.
+        tally.failures.push({ stage: 'other', error: new Error(`${audit.model}: not sent: ${changed}`, { cause: unread }) })
         deps.warn((`${audit.key}: not sent: ${changed}. Its other results are prepared again by \`${deps.submitAgain}\` `
           + '(or the next watch tick).'))
         continue

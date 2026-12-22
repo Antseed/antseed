@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
+import { encryptIdentityKey, identityFromPrivateKeyHex } from '@antseed/node'
 import { modelHash, serviceHash, verifierVerdict } from '@antseed/node/payments'
 import type { AuditPublicationV1, ModelAuditLedgerEntryV1, ModelAuditLedgerV1, PreparedModelAudit } from '../../../verifier/model-audit.js'
 import { modelAuditEvidencePath } from '../../../verifier/model-audit.js'
@@ -12,7 +15,7 @@ import { epochHealth, readVerifierHealth, recordSubmitHealth, updateVerifierHeal
 import { checkVerifier } from '../../../gateway/alerts/verifier.js'
 import {
   applyNothingToSend, applySendTallyToReport, earlierAttemptToCheck, everythingOnChain, ownEpochSubmissions,
-  readLiveConfirmationDeadline, readSubmitGasTelemetry, RunInProgressError, recheckStuckSubmitOnIdle, recordSubmitCatch,
+  readLiveConfirmationDeadline, readSubmitGasTelemetry, recheckAuditBeforeSend, RunInProgressError, recheckStuckSubmitOnIdle, recordSubmitCatch,
   sameSellerResults, sendModelAudits, shouldRecordSubmitHealth, standingSubmissions, SubmissionCancelledError, unsubmittedModelsFor, withLedgerKey,
   type SendLoopDeps,
 } from './submit.js'
@@ -189,8 +192,8 @@ test('right before a send, a result another auditor judged meanwhile, or whose c
   const mine = async () => new Set([opinionKey(7n, service, model)])
   assert.equal(await recheckAuditBeforeSend({ audit, auditor: ME, readEvents: waiting, readMyConfirmations: mine }), null, 'still this auditor\'s turn')
   assert.match(await recheckAuditBeforeSend({ audit, auditor: ME, readEvents: waiting, readMyConfirmations: none }) ?? '', /waits for its confirmer/)
-  assert.match(
-    await recheckAuditBeforeSend({ audit, auditor: ME, readEvents: async () => { throw new Error('rpc down') }, readMyConfirmations: none }) ?? '',
+  await assert.rejects(
+    recheckAuditBeforeSend({ audit, auditor: ME, readEvents: async () => { throw new Error('rpc down') }, readMyConfirmations: none }),
     /could not re-read this epoch's reports right before sending \(rpc down\)/,
     'a failed read holds the send back',
   )  // A result this auditor has reported since the preparation (an earlier attempt under another key, mined meanwhile)
@@ -371,7 +374,7 @@ test('send loop: an earlier attempt whose evidence is on chain is recorded, noth
   try {
     await recordSubmitHealth(dir, { errors: [], unsentPreviousEpoch: { epoch: '2', summary: 'old' } }, 10)
     const report: SubmitReport = { errors: [], epoch: { epoch: '3', endsAt: 10_000 } }
-    applySendTallyToReport(report, tally, items, ledger, [], deps.submitAgain)
+    applySendTallyToReport(report, tally, items, ledger, [])
     assert.equal(report.sent, false, 'recovering an older tx does not count as sending the newer evidence')
     assert.deepEqual(report.unsubmittedModels, ['model-a'])
     await recordSubmitHealth(dir, report, 20)
@@ -407,7 +410,7 @@ test('watch tick starting with an imminent confirmation clears its deadline aler
     const items = [{ audit: sendable('0x02'), previous: null }]
     const tally = await sendModelAudits(items, ledger, deps)
     const report: SubmitReport = { errors: [], epoch: { epoch: '3', endsAt: ENDS_AT } }
-    applySendTallyToReport(report, tally, items, ledger, [], deps.submitAgain)
+    applySendTallyToReport(report, tally, items, ledger, [])
     const refreshed = await readLiveConfirmationDeadline({
       events: [],
       endsAt: ENDS_AT,
@@ -598,10 +601,11 @@ test('readSubmitGasTelemetry never creates a buyer identity key and skips --dry-
     assert.equal(balanceCalls, 0)
     assert.deepEqual(await readdir(dataDir), [])
 
-    // Keystore-backed real submit in a fresh dataDir reads buyer identity without creating identity.key.
+    // Keystore-backed real submit in a fresh dataDir reads buyer identity without creating identity.key. The buyer may
+    // run elsewhere or on a key from its environment, so its address is unknown.
     assert.deepEqual(
       await readSubmitGasTelemetry({ skipped: false, address: auditor, source: 'keystore', dataDir, getBalance }),
-      { auditorAddress: auditor, auditorUsesBuyerIdentity: false, ethBalanceWei: 5_000_000_000_000_000n },
+      { auditorAddress: auditor, auditorUsesBuyerIdentity: false, buyerAddressUnknown: true, ethBalanceWei: 5_000_000_000_000_000n },
     )
     assert.equal(balanceCalls, 1)
     assert.deepEqual(await readdir(dataDir), [], 'no identity.key created in an empty dataDir')
@@ -622,6 +626,88 @@ test('readSubmitGasTelemetry never creates a buyer identity key and skips --dry-
     )
   } finally {
     await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('a gas alert never names the buyer wallet, also when its key is locked or unknown', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'antseed-submit-buyer-'))
+  const key = '11'.repeat(32)
+  const buyer = identityFromPrivateKeyHex(key).wallet.address
+  const other = '0x00000000000000000000000000000000000000Aa'
+  const gasLow = async (address: string) => {
+    const report = await readSubmitGasTelemetry({ skipped: false, address, source: 'keystore', dataDir, getBalance: async () => 1n })
+    await recordSubmitHealth(dataDir, { errors: [], ...report })
+    // A submit that stops before it reads the signer keeps what the last one knew.
+    await recordSubmitHealth(dataDir, { errors: [new Error('x')] })
+    const issue = checkVerifier({ health: (await readVerifierHealth(dataDir))!, watchAlive: true }, Date.now())
+      .issues.find(({ type }) => type === 'verifier.gas_low')!
+    return { message: issue.message, address: issue.data['auditor_address'] }
+  }
+  const withheld = async (address: string, advice: RegExp) => {
+    const issue = await gasLow(address)
+    assert.equal(issue.address, null)
+    assert.doesNotMatch(issue.message, /0x|Send ETH on Base to/)
+    assert.match(issue.message, advice)
+  }
+  try {
+    // Encrypted, and no passphrase here: the file still names its address.
+    await writeFile(join(dataDir, 'identity.key'), await encryptIdentityKey(key, 'a long test passphrase', { N: 2 ** 14, r: 8, p: 1 }))
+    await withheld(buyer, /instead of sending funds to the buyer signing wallet/)
+    assert.equal((await gasLow(other)).address, other, 'known to be a separate wallet')
+
+    // The desktop's buyer runs on identity.enc, so identity.key may be another wallet.
+    await writeFile(join(dataDir, 'identity.enc'), 'encrypted by the desktop')
+    await withheld(other, /could not be checked.*separate approved auditor keystore/)
+    await rm(join(dataDir, 'identity.enc'))
+    await writeFile(join(dataDir, 'identity.key'), '{damaged')
+    await withheld(buyer, /could not be checked.*separate approved auditor keystore/)
+
+    // In a process of its own: the key in ANTSEED_IDENTITY_HEX is the buyer's for the whole process, whatever the files say.
+    await writeFile(join(dataDir, 'identity.enc'), 'encrypted by the desktop')
+    const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', `
+      const { readSubmitGasTelemetry } = await import(${JSON.stringify(new URL('./submit.js', import.meta.url).href)})
+      const read = (address) => readSubmitGasTelemetry({ skipped: false, address, source: 'keystore', dataDir: ${JSON.stringify(dataDir)}, getBalance: async () => { throw new Error('x') } })
+      console.log(JSON.stringify([await read('${buyer}'), await read('${other}')]))
+    `], { env: { ...process.env, HOME: dataDir, ANTSEED_IDENTITY_HEX: key } })
+    assert.deepEqual(JSON.parse(stdout.trim().split('\n').at(-1)!), [
+      { auditorAddress: null, auditorUsesBuyerIdentity: true, ethBalanceWei: null },
+      { auditorAddress: other, auditorUsesBuyerIdentity: false, ethBalanceWei: null },
+    ])
+  } finally {
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('an audit held right before its send is reported as what happened, and an RPC error only from the second in a row', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-recheck-'))
+  try {
+    const submitWith = async (recheck: SendLoopDeps['recheckBeforeSend']) => {
+      const { ledger, calls, deps } = sendLoop()
+      deps.recheckBeforeSend = recheck
+      const items = [{ audit: sendable('0x02'), previous: null }]
+      const report: SubmitReport = { errors: [] }
+      const tally = await sendModelAudits(items, ledger, deps)
+      applySendTallyToReport(report, tally, items, ledger, [])
+      await recordSubmitHealth(dir, report)
+      assert.deepEqual([calls.sent.length, tally.rerun, ledger.models['model-a']], [0, 1, undefined], 'prepared again by the next submit')
+      const health = (await readVerifierHealth(dir))!
+      return [health.submit!, checkVerifier({ health, watchAlive: true }, Date.now()).issues.map(({ type }) => type)] as const
+    }
+    const unreadable: SendLoopDeps['recheckBeforeSend'] = (value) => recheckAuditBeforeSend({
+      audit: value, auditor: '0x00000000000000000000000000000000000000Aa', readMyConfirmations: async () => new Set(),
+      readEvents: async () => { throw Object.assign(new Error('request timeout'), { code: 'TIMEOUT' }) },
+    })
+    const [first, quiet] = await submitWith(unreadable)
+    assert.deepEqual([first.kind, quiet], ['rpc_error', []])
+    assert.match(first.message!, /could not re-read this epoch's reports/)
+    assert.deepEqual((await submitWith(unreadable))[1], ['verifier.submit_failed'])
+
+    const [held] = await submitWith(async () => '1 of its 1 result(s) changed since it was prepared (x)')
+    assert.equal(held.kind, 'failed')
+    assert.match(held.message!, /model-a: not sent: 1 of its 1 result\(s\) changed since it was prepared/)
+    assert.doesNotMatch(held.message!, /earlier submission/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
   }
 })
 
@@ -660,7 +746,7 @@ test('gas_out classification applies only to transaction errors, never to public
     const pubTally = await sendModelAudits(pubItems, pubLoop.ledger, pubLoop.deps)
     assert.equal(pubTally.failures[0]!.stage, 'publish')
     const pubReport: SubmitReport = { errors: [] }
-    applySendTallyToReport(pubReport, pubTally, pubItems, pubLoop.ledger, [], 'antseed verifier submit')
+    applySendTallyToReport(pubReport, pubTally, pubItems, pubLoop.ledger, [])
     await recordSubmitHealth(dir, pubReport, 100)
     const pubHealth = (await readVerifierHealth(dir))!
     assert.equal(pubHealth.submit!.kind, 'failed')
@@ -676,7 +762,7 @@ test('gas_out classification applies only to transaction errors, never to public
     const txTally = await sendModelAudits(txItems, txLoop.ledger, txLoop.deps)
     assert.equal(txTally.failures[0]!.stage, 'transaction')
     const txReport: SubmitReport = { errors: [] }
-    applySendTallyToReport(txReport, txTally, txItems, txLoop.ledger, [], 'antseed verifier submit')
+    applySendTallyToReport(txReport, txTally, txItems, txLoop.ledger, [])
     await recordSubmitHealth(dir, txReport, 200)
     const txHealth = (await readVerifierHealth(dir))!
     assert.equal(txHealth.submit!.kind, 'gas_out')
@@ -745,7 +831,7 @@ test('a submit that held every audit for a run ends no earlier failure, and a st
     const items = [{ audit: sendable('0x02'), previous: null }]
     const held = async (pending: number) => {
       const report: SubmitReport = { errors: [], auditorAddress: '0x00000000000000000000000000000000000000Aa' }
-      applySendTallyToReport(report, await sendModelAudits(items, ledger, deps), items, ledger, [], deps.submitAgain)
+      applySendTallyToReport(report, await sendModelAudits(items, ledger, deps), items, ledger, [])
       assert.equal(report.idle, true)
       await recheckStuckSubmitOnIdle({ health: await readVerifierHealth(dir), report, config: undefined, dataDir: dir, checkPending: async () => pending })
       await recordSubmitHealth(dir, report)

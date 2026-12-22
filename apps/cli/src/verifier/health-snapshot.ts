@@ -67,6 +67,8 @@ export interface SubmitHealth {
   auditorAddress: string | null
   /** True when `submit` fell back to the buyer signing identity instead of a separate auditor keystore. */
   usesBuyerIdentity?: boolean
+  /** The buyer's address could not be read, so `auditorAddress` may be the buyer's hot wallet: no alert names it to be funded. */
+  buyerAddressUnknown?: true
   /** Active gas-out failure; stays set across unrelated errors until a send succeeds or a fresh balance exceeds it. */
   gasOut?: { at: number; balanceWei: string | null } | null
   /**
