@@ -360,9 +360,10 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
 
     /** An image answer the buyer prices at `buyer` prices, and the seller's NeedAuth for `claim`. */
     const claimImage = async (requestId: string, answer: {
-      claim: bigint; own: bigint; reportedTokens: number; images: number; imagePrice: number; tokenPricing: typeof PRICING;
+      claim: bigint; own: bigint; reportedTokens: number; images: number; imagePrice: number; tokenPricing: typeof PRICING; allCached?: boolean;
     }): Promise<void> => {
       const units = { output_images: answer.images };
+      const cachedTokens = answer.allCached ? answer.reportedTokens : 0;
       manager.trackRequestBilling(requestId, {
         context: { sellerPeerId, provider: 'openai', service: 'example-image', serviceApiProtocol: 'openai-images' },
         requestFacts: { kind: 'image', image: {} },
@@ -372,7 +373,7 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       manager.recordObservedUnitUsage(requestId, { units });
       manager.recordDeliveredResponse(sellerPeerId, requestId, {
         costUsdc: answer.own,
-        usage: { inputTokens: BigInt(answer.reportedTokens), cachedInputTokens: 0n, outputTokens: 0n, unitUsage: { units } },
+        usage: { inputTokens: BigInt(answer.reportedTokens), cachedInputTokens: BigInt(cachedTokens), outputTokens: 0n, unitUsage: { units } },
       });
       await manager.handleNeedAuth(sellerPeerId, {
         channelId,
@@ -382,8 +383,8 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
         deposit: RESERVE.toString(),
         lastRequestCost: answer.claim.toString(),
         inputTokens: String(answer.reportedTokens),
-        freshInputTokens: String(answer.reportedTokens),
-        cachedInputTokens: '0',
+        freshInputTokens: String(answer.reportedTokens - cachedTokens),
+        cachedInputTokens: String(cachedTokens),
         outputTokens: '0',
         billingUsage: { version: 1, units: { output_images: String(answer.images) } },
       }, mux);
@@ -416,8 +417,9 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       { name: 'tokens but no image', images: 0, imagePrice: 0.04, tokenPricing: PRICING },
       { name: 'an image and free tokens', images: 1, imagePrice: 0.000001, tokenPricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
       { name: 'tokens and a free image', images: 1, imagePrice: 0, tokenPricing: PRICING },
-    ])('an image answer billed for one part has one rounded part: $name', async ({ images, imagePrice, tokenPricing }) => {
-      await claimImage('one-part', { claim: 3n, own: 1n, reportedTokens: 1, images, imagePrice, tokenPricing });
+      { name: 'an image and free cache hits', images: 1, imagePrice: 0.000001, tokenPricing: { ...PRICING, cachedInputUsdPerMillion: 0 }, allCached: true },
+    ])('an image answer billed for one part has one rounded part: $name', async ({ images, imagePrice, tokenPricing, allCached }) => {
+      await claimImage('one-part', { claim: 3n, own: 1n, reportedTokens: 1, images, imagePrice, tokenPricing, allCached });
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
       expect(sent).toHaveLength(0);
     });

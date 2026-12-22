@@ -2562,10 +2562,11 @@ export class BuyerPaymentManager {
 
     const unitBillingModel = requestBilling?.unitModel;
     // Tokens and units are rounded apart: two parts when the buyer's own record of the answer has a cost for both.
+    // The token counts are doubled to include a cost of half a base unit, which can round to 0 here and to 1 at the seller.
     const own = record?.usage;
     const ownPricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
     const roundedParts = requestBilling?.unitModel && own?.unitUsage && ownPricing
-      && Number(own.inputTokens) * ownPricing.inputUsdPerMillion + Number(own.outputTokens) * ownPricing.outputUsdPerMillion > 0
+      && computeUsageCostUsdc({ inputTokens: 2n * own.inputTokens, cachedInputTokens: 2n * own.cachedInputTokens, outputTokens: 2n * own.outputTokens }, ownPricing) > 0n
       && evaluateUnitBilling(requestBilling.unitModel, requestBilling.context, own.unitUsage) > 0n ? 2n : 1n;
 
     // Validate the seller's claimed cost if reported
