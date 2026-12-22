@@ -247,12 +247,16 @@ export function findExactAdvertisedServiceOffer(
  * whether it fits the current request. Lets the proxy tell "nobody serves
  * this model" apart from "it is served, but not on this API".
  */
-export function findAdvertisedServiceProtocols(peers: PeerInfo[], requestedService: string, includeFailing = false, provider: string | null = null): string[] {
+export function findAdvertisedServiceProtocols(peers: PeerInfo[], requestedService: string, includeFailing = false): string[] {
   const requestedKey = canonicalModelKey(requestedService)
   if (!requestedKey) return []
   const protocols = new Set<string>()
-  for (const offer of buildNetworkServiceOffers(peers, { includeFailing })) {
-    if ((provider && offer.provider !== provider) || !isRequestedServiceMatch(offer.serviceId, requestedService)) continue
+  const offers = buildNetworkServiceOffers(peers, {
+    includeFailing,
+    modelKey: requestedKey,
+    only: (_provider, serviceId) => isRequestedServiceMatch(serviceId, requestedService),
+  })
+  for (const offer of offers) {
     for (const protocol of offer.protocols) protocols.add(protocol)
     if (offer.protocol) protocols.add(offer.protocol)
   }
@@ -284,7 +288,6 @@ export function findFailingServiceRoutes(
   requestedService: string,
   explicitProvider: string | null,
   requiredParameters: readonly string[],
-  nativeOnly = false,
 ): Array<{ peerId: string; serviceId: string; health: ServiceHealth }> {
   const routes: Array<{ peerId: string; serviceId: string; health: ServiceHealth }> = []
   for (const peer of peers) {
@@ -292,7 +295,7 @@ export function findFailingServiceRoutes(
     // parameters must not hide a capable one that is failing.
     const providers = explicitProvider ? [explicitProvider] : [...new Set(peer.providers.map((provider) => provider.trim().toLowerCase()))]
     for (const provider of providers) {
-      const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, provider, { serviceFilterMode: 'lenient', nativeOnly })
+      const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, provider, { serviceFilterMode: 'lenient' })
       if (!plan?.serviceId) continue
       const health = providerServiceHealthFor(peer.providerServiceHealth, plan.provider, plan.serviceId)
       if (!isServiceHealthFailing(health)) continue

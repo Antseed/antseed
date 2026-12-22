@@ -3804,26 +3804,38 @@ test('native-only request: a 400 names the field when only translation is left, 
     'openai-chat-completions': { services: { 'gpt-5': { status: 'failing', checkedAt: Date.now(), reason: 'upstream_error' } } },
   }
   const unlisted = makePeer('a', ['openai'])
+  const allowedChat = makeProtocolSeller('b', 'openai-chat-completions')
+  const blockedNative = makeProtocolSeller('a', 'openai-responses')
+  const failingNative = makeProtocolSeller('a', 'openai-responses')
+  failingNative.providerServiceHealth = {
+    'openai-responses': { services: { 'gpt-5': { status: 'failing', checkedAt: Date.now(), reason: 'upstream_error' } } },
+  }
   const pin = { 'x-antseed-pin-peer': chat.peerId }
   const required = { 'x-antseed-required-parameters': 'seed' }
   const blocked = { [GATEWAY_CONTROL_HEADER]: 'secret', [ROUTING_POLICY_HEADER]: encodePolicyHeader({ blockedPeerIds: [chat.peerId] }) }
-  const cases: Array<{ name: string; seller?: PeerInfo; headers?: Record<string, string>; model?: string; status: number; code: string }> = [
+  const cases: Array<{ name: string; sellers?: PeerInfo[]; headers?: Record<string, string>; model?: string; status: number; code: string }> = [
     { name: 'automatic', status: 400, code: 'native_protocol_required' },
     { name: 'pinned', headers: pin, status: 400, code: 'native_protocol_required' },
-    { name: 'translated seller failing', seller: failingChat, status: 400, code: 'native_protocol_required' },
+    { name: 'native seller blocked, translated one allowed', sellers: [blockedNative, allowedChat], headers: blocked, status: 400, code: 'native_protocol_required' },
+    // A retry can succeed once the native seller recovers, unless policy blocks it.
+    { name: 'native seller failing, translated one allowed', sellers: [failingNative, allowedChat], status: 503, code: 'seller_self_health_failing' },
+    { name: 'native seller failing and blocked, translated one allowed', sellers: [failingNative, allowedChat], headers: blocked, status: 400, code: 'native_protocol_required' },
+    // No seller would be left without the field either, so these are answered like any other request.
+    { name: 'translated seller blocked', headers: blocked, status: 400, code: 'unsupported_protocol' },
+    { name: 'translated seller failing', sellers: [failingChat], status: 503, code: 'seller_self_health_failing' },
     { name: 'unknown model', model: 'model-z', status: 502, code: 'model_not_found' },
-    { name: 'unknown model, seller without metadata', seller: unlisted, model: 'model-z', status: 502, code: 'model_not_found' },
+    { name: 'unknown model, seller without metadata', sellers: [unlisted], model: 'model-z', status: 502, code: 'model_not_found' },
     { name: 'automatic, required capability', headers: required, status: 422, code: 'required_capability_unavailable' },
     { name: 'pinned, required capability', headers: { ...pin, ...required }, status: 422, code: 'required_capability_unavailable' },
     { name: 'pinned, blocked by policy', headers: { ...pin, ...blocked }, status: 403, code: 'peer_not_allowed' },
   ]
-  for (const { name, seller = chat, headers, model, status, code } of cases) {
-    const { proxy, sent } = makeProtocolProxy([seller])
+  for (const { name, sellers = [chat], headers, model, status, code } of cases) {
+    const { proxy, sent } = makeProtocolProxy(sellers)
     const res = await invokeProxy(proxy, continuedRequest(headers, model))
     assert.equal(res.statusCode, status, `${name}: ${res.body}`)
     const { error } = JSON.parse(res.body)
     assert.equal(error.code, code, name)
-    if (status === 400) assert.equal(error.param, 'previous_response_id', name)
+    if (code === 'native_protocol_required') assert.equal(error.param, 'previous_response_id', name)
     assert.deepEqual(sent, [], name)
   }
 
@@ -3883,6 +3895,16 @@ test('native-only request: a router ranks only native sellers, and no ranking is
   await send()
   assert.equal(calls.routing, 1)
   assert.deepEqual(calls.requests.map(({ peer, request }) => [peer.peerId, request.path]), [[peers[0]!.peerId, '/v1/responses']])
+})
+
+test('native-only request: an invalid router option is reported before the missing native seller', async () => {
+  const { proxy, calls, model } = makePinnedRouterFixture()
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses', body: { model, input: 'go on', previous_response_id: 'resp_1', routing: { cost_quality_tradeoff: 11 } },
+  }))
+  assert.equal(res.statusCode, 400, res.body)
+  assert.equal(JSON.parse(res.body).error.code, 'invalid_routing')
+  assert.deepEqual([calls.routing, calls.requests.length], [0, 0])
 })
 
 test('native-only request: a router whose allow list matches no model keeps its own 422', async () => {
