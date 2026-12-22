@@ -17,7 +17,7 @@ The friendly half lives in the ant, the motion and the paintings, so the words s
 - **H1:** on the homepage, a name, not a sentence, two tones, no full stop: "The open / intelligence network". On every other page the H1 is a title sentence like a section title, with a full stop: "Join the first / Mac Colony." · "Explore the / Antseed ecosystem."
 - **Section title:** a statement, then its completion in gray, with a full stop. Sentence case. "Run your own / AI router." · "Ask anything, / on any model." · "ANTS is / liquid intelligence."
 - **Eyebrow:** the product or the topic, then " ›", linking to its docs page. "Antseed Gateway ›" · "How the network works ›".
-- **Feature line:** one idea, starting with the verb or the benefit, no full stop. "Access to 700+ models at lower prices".
+- **Feature line:** one idea, starting with the verb or the benefit, no full stop. "Access to 1,000+ models at lower prices".
 - **Caption:** a name, then one sentence with a full stop. "**Pay per request** Every payment settles in USDC on Base."
 - **Buttons:** a verb and two or three words. One filled, then ghosts; the second is "Learn more" or a docs name. "Get Antseed Desktop" · "Become a provider" · "Join Colony" · "Read the lightpaper".
 - **Arrows:** → to the docs or a dialog in running text, ↗ to another site, › after an eyebrow.
@@ -46,7 +46,7 @@ The friendly half lives in the ant, the motion and the paintings, so the words s
 ## Numbers
 
 - Thousands with commas: 19,252. Large counts with one decimal and a letter: 742.8B, 10.5M. In a sentence, spelled out: "a hard cap of 1.04 billion".
-- A round number and a plus in a title: 700+.
+- A round number and a plus in a title or a sentence: 1,000+. On the site the model count is read live (`useModelCount`, `formatRounded`), never typed.
 - Money: $2.4M, $20. Prices: two decimals from $0.10 up, two significant digits below, then the unit: $0.0031 /M, /image, /s.
 - Savings with a true minus: −98%. Token amounts: 0.0021 USDC. Epochs: Epoch 30. Hashes and addresses: 0x7a…3f.
 - On screen: "Geist Pixel Var" (the kit's font file), counting up once when seen.
