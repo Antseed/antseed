@@ -13,7 +13,7 @@ Alerts tell you about a problem before your requests start failing: a workspace 
 
 | Alert | When | Resolves with |
 | --- | --- | --- |
-| Credits low (`balance.low`) | The credits the workspace wallet can spend drop below your threshold. The gateway checks every few minutes. | Credits topped up (`balance.ok`) once they are back above it. |
+| Credits low (`balance.low`) | The workspace's funds drop below your threshold: its credits plus the USDC still in its wallet, which becomes credits as they free up. The gateway checks every few minutes. | Credits topped up (`balance.ok`) once they are back above it. |
 | Out of credits (`balance.empty`) | The buyer refused a request because the wallet has too few credits. This alert works without a threshold. | Credits topped up (`balance.ok`). |
 | Spend limit near (`limit.near`) | A key, member or workspace spend limit reaches your warning percent for its period. | The next period, a raised limit or a removed key. No recovery alert is sent. |
 | Spend limit reached (`limit.reached`) | A spend limit is used up, so its requests are refused. | The next period, a raised limit or a removed key. No recovery alert is sent. |
@@ -23,8 +23,8 @@ Each alert goes out once when its condition starts. Credits and spend tracking a
 
 ## Thresholds
 
-- **Low credits below (USD)**: the credits balance that triggers a low-credits alert. Leave it empty to turn the alert off.
-- **Top up to (USD)**: the balance you want after a top-up. Alerts include the difference as `suggested_topup_usd`, so a webhook knows how much to send.
+- **Low credits below (USD)**: the funds that trigger a low-credits alert, counting the credits and the USDC still in the workspace wallet. Credits are capped at the wallet's credit limit, so a larger top-up waits in the wallet and is swept in as credits are spent; the alert counts it. Leave it empty to turn the alert off.
+- **Top up to (USD)**: the funds (credits plus wallet) you want after a top-up. Alerts include the difference as `suggested_topup_usd`, so a webhook knows how much to send.
 - **Warn at % of a spend limit**: for example `80`. Leave it empty to get alerts only when a limit is reached.
 
 ## Destinations
@@ -43,9 +43,10 @@ The gateway sends each alert as a JSON `POST`:
   "created_at": "2026-11-26T09:00:00.000Z",
   "workspace": { "id": "ws_default", "name": "Default" },
   "title": "Default: credits are low",
-  "message": "$3.20 of credits left, below the alert threshold of $10.00. …",
+  "message": "$3.20 left, below the alert threshold of $10.00. …",
   "data": {
     "wallet_address": "0x…",
+    "funds_usd": "3.200000",
     "available_usd": "3.200000",
     "wallet_usd": "0.000000",
     "threshold_usd": "10.000000",

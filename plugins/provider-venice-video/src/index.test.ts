@@ -350,6 +350,89 @@ it('opens no private-model file while every download slot is taken', async () =>
   await first;
 });
 
+it('claims a download slot before calling Venice with delete_media_on_completion=true, while still allowing non-deleting status polls', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const held = new ReadableStream<Uint8Array>({ async pull(controller) { await gate; controller.enqueue(new Uint8Array(10)); controller.close(); } });
+  const veniceCalls: Array<{ queue_id?: string; delete_media_on_completion?: boolean }> = [];
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+    const body = JSON.parse(Buffer.from(init?.body as Uint8Array).toString()) as { queue_id?: string; delete_media_on_completion?: boolean };
+    veniceCalls.push(body);
+    if (body.queue_id === 'queue-0') return new Response(held, { headers: { 'content-type': 'video/mp4' } });
+    if (body.queue_id === 'queue-done') return new Response(new Uint8Array(12).fill(9), { headers: { 'content-type': 'video/mp4', 'content-length': '12' } });
+    return Response.json({ status: 'PROCESSING' });
+  }));
+  const provider = plugin.createProvider({ ...config, ANTSEED_MAX_VIDEO_DOWNLOADS: '1' }) as Provider;
+  let started = false;
+  const first = stream(provider, retrieve({ model: 'wan-2.5', queue_id: 'queue-0' }), { onResponseStart() { started = true; } });
+  await vi.waitFor(() => expect(started).toBe(true));
+
+  // A retrieve with delete_media_on_completion=true must not call Venice while all slots are busy.
+  const busyDelete = await stream(provider, retrieve({ model: 'wan-2.5', queue_id: 'queue-delete', delete_media_on_completion: true }));
+  expect(busyDelete.statusCode).toBe(429);
+  expect(JSON.parse(Buffer.from(busyDelete.body).toString()).error.code).toBe('video_download_busy');
+  expect(veniceCalls).toHaveLength(1);
+
+  // A status poll without delete_media_on_completion=true can still check status while slots are busy.
+  const status = await stream(provider, retrieve({ model: 'wan-2.5', queue_id: 'queue-poll' }));
+  expect(status.statusCode).toBe(200);
+  expect(JSON.parse(Buffer.from(status.body).toString())).toEqual({ status: 'PROCESSING' });
+  expect(veniceCalls).toHaveLength(2);
+
+  release();
+  await first;
+
+  // Once a slot is free, delete_media_on_completion=true returns JSON status (and releases its slot)
+  // and streams binary video/mp4 cleanly.
+  const freeStatus = await stream(provider, retrieve({ model: 'wan-2.5', queue_id: 'queue-delete', delete_media_on_completion: true }));
+  expect(freeStatus.statusCode).toBe(200);
+  expect(JSON.parse(Buffer.from(freeStatus.body).toString())).toEqual({ status: 'PROCESSING' });
+  expect(veniceCalls.at(-1)).toEqual({ model: 'wan-2.5', queue_id: 'queue-delete', delete_media_on_completion: true });
+
+  let received = 0;
+  const freeVideo = await stream(provider, retrieve({ model: 'wan-2.5', queue_id: 'queue-done', delete_media_on_completion: true }), {
+    onResponseChunk(chunk) { received += chunk.data.length; },
+  });
+  expect(freeVideo.statusCode).toBe(200);
+  expect(freeVideo.headers['content-type']).toBe('video/mp4');
+  expect(received).toBe(12);
+  expect(veniceCalls.at(-1)).toEqual({ model: 'wan-2.5', queue_id: 'queue-done', delete_media_on_completion: true });
+});
+
+it('enforces ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES and negotiates buyer x-antseed-video-max-bytes', async () => {
+  expect(plugin.configSchema?.some(field => field.key === 'ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES')).toBe(true);
+  expect(() => plugin.createProvider({ ...config, ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES: '0' })).toThrow('ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES');
+
+  const bytes = 70 * 1024 * 1024;
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(new ReadableStream<Uint8Array>({}), {
+    status: 200,
+    headers: { 'content-type': 'video/mp4', 'content-length': String(bytes) },
+  })));
+  const provider = plugin.createProvider({ ...config, ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES: String(100 * 1024 * 1024) }) as Provider;
+
+  // Legacy buyer (no header) is capped at 64 MiB.
+  const legacy = await stream(provider, retrieve({ model: 'wan-2.5', queue_id: 'q1' }));
+  expect(legacy.statusCode).toBe(413);
+  expect(JSON.parse(Buffer.from(legacy.body).toString())).toMatchObject({
+    error: { code: 'video_too_large', bytes, max_bytes: 64 * 1024 * 1024, seller_max_bytes: 100 * 1024 * 1024 },
+    retryable: false,
+  });
+
+  // File larger than seller cap reports seller_max_bytes < bytes.
+  const sellerTooSmall = plugin.createProvider({ ...config, ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES: '100' }) as Provider;
+  const reqWithHeader = request('/api/v1/video/retrieve', { model: 'wan-2.5', queue_id: 'q2' }, {
+    'x-antseed-service': 'wan-2.5',
+    'x-antseed-video-download': 'video-stream-v1',
+    'x-antseed-video-max-bytes': String(200 * 1024 * 1024),
+  });
+  const tooLarge = await stream(sellerTooSmall, reqWithHeader);
+  expect(tooLarge.statusCode).toBe(413);
+  expect(JSON.parse(Buffer.from(tooLarge.body).toString())).toMatchObject({
+    error: { code: 'video_too_large', bytes, max_bytes: 100, seller_max_bytes: 100 },
+    retryable: false,
+  });
+});
+
 it('keeps private-model download URLs across a seller restart', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'venice-video-'));
   try {

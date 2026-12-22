@@ -168,10 +168,12 @@ selectTargetProtocolForRequest(requestProtocol, supportedProtocols): TargetProto
 ### Requests
 
 ```ts
-transformRequest(request, { from, to, streamRequested }): ServiceApiRequestTransformResult | null
+transformRequest(request, { from, to, streamRequested, chatCacheControl }): ServiceApiRequestTransformResult | null
 ```
 
 `from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`.
+
+`chatCacheControl` is off by default. When set to `true` for an `openai-chat-completions` target, it keeps the Anthropic-style `cache_control: { type: 'ephemeral' }` breakpoints the client declared (including request-level `cache_control` and validated `ttl` of `'5m'` or `'1h'`; any other `ttl` value is omitted) on the exact system blocks, message content parts, tool results, and tool definitions without synthesizing new ones. A marked tool call with no text beside it is not carried (Chat Completions has no place for it). Strict OpenAI-compatible upstreams may reject `cache_control` or content-part arrays on text-only `system`, `assistant`, or `tool` messages, and the adapter does not retry without them.
 
 `transformRequest`'s result carries `includeReasoning`: the client asked for the model's reasoning. That is a Responses request whose `include` lists `reasoning.encrypted_content`, a Chat Completions request that names a `reasoning_effort` other than `none`, or a Messages request with `thinking` `enabled` or `adaptive`. Pass it to `transformResponse` and `createStreamingAdapter`; without it, reasoning a seller wrote on its own is left out. With it:
 

@@ -91,6 +91,8 @@ describe('HttpRelay with seller lanes', () => {
       const src = readFileSync(fileURLToPath(new URL(`./${file}`, import.meta.url)), 'utf8');
       const runtimeStatements = [...src.matchAll(/^(?:import|export)\s+(?!type\b)[^;]*?from\s+['"]@antseed\/node['"]/gm)];
       for (const match of runtimeStatements) {
+        // A namespace import loads on any node version: a missing export is only undefined.
+        if (/^import\s+\*\s+as\s/.test(match[0]) && !laneTouchedFiles.has(file)) continue;
         const named = match[0].match(/\{([^}]+)\}/);
         expect(named, `${file} has non-named runtime import from @antseed/node: ${match[0]}`).not.toBeNull();
         for (const sym of named![1]!.split(',').map((s) => s.trim()).filter(Boolean)) {

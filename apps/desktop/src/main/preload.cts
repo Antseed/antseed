@@ -3,7 +3,7 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type { RuntimeMode, RuntimeProcessState } from './runtime/process-manager.js';
 import type { ConnectedAppsState } from './connected-apps/patching/connection.js';
 import type { TelegramBridgeStatus } from './telegram/bridge.js';
-import type { ChatModel, ChatRoutePreview, ConversationFlags, OutgoingPrivacy } from '../shared/chat-gateway-types.js';
+import type { ChatAiStreamDonePayload, ChatModel, ChatRoutePreview, ConversationFlags, OutgoingPrivacy } from '../shared/chat-gateway-types.js';
 import type { StudioProjectDetail, StudioProjectSummary } from '../shared/studio.js';
 import type { StudioEditResult, TrackEdit } from '../shared/studio-track.js';
 import type {
@@ -327,8 +327,8 @@ const api = {
     ipcRenderer.on('chat:ai-stream-block-stop', listener);
     return () => ipcRenderer.off('chat:ai-stream-block-stop', listener);
   },
-  onChatAiStreamDone(handler: (data: { conversationId: string; sendId?: number }) => void): () => void {
-    const listener = (_: unknown, data: { conversationId: string; sendId?: number }) => handler(data);
+  onChatAiStreamDone(handler: (data: ChatAiStreamDonePayload) => void): () => void {
+    const listener = (_: unknown, data: ChatAiStreamDonePayload) => handler(data);
     ipcRenderer.on('chat:ai-stream-done', listener);
     return () => ipcRenderer.off('chat:ai-stream-done', listener);
   },

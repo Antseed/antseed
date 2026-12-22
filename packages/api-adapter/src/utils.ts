@@ -17,6 +17,11 @@ export interface StreamingResponseAdapter {
   adaptStart(response: SerializedHttpResponse): SerializedHttpResponse;
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
   /**
+   * Ends an unfinished translated stream with an explicit protocol-native error event carrying
+   * `message` (and optional `code`). Returns `[]` if the stream already reached a terminal state.
+   */
+  failStream?(requestId: string, message: string, code?: string | null): SerializedHttpResponseChunk[];
+  /**
    * Canonical terminal verdict of the translated stream, or `null` until the stream has ended.
    * For a Responses client `'no_answer'` ends the stream as `response.failed`; Messages and
    * Chat Completions clients still receive their normal closing frames.
@@ -636,7 +641,8 @@ export function isDeliveredImageOutput(value: unknown): boolean {
   return isNonEmptyString(item.b64_json) || isNonEmptyString(item.url);
 }
 
-function isNonEmptyString(value: unknown): boolean {
+/** Whether a value is a string that holds more than whitespace. */
+export function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
