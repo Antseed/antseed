@@ -11,6 +11,7 @@
  * Records only move forward by block, so a lagging read cannot undo a newer
  * one, and settled or timed-out channels are never read again.
  */
+import { RESERVE_LANDING_GRACE_SECS } from '@antseed/buyer-core';
 import { Interface, ZeroAddress, type AbstractProvider } from 'ethers';
 import { MULTICALL3_ADDRESS, multicallRead } from './evm/multicall.js';
 
@@ -68,9 +69,6 @@ export interface ChannelChainRecordStore {
   /** Whether the buyer has any paid or one-off channel row, final ones included. */
   hasBuyerChannels(buyerEvmAddr: string): boolean;
 }
-
-/** Same margin as the buyer's reconcile: a clock running ahead must not rule out a ReserveAuth that can still land. */
-export const RESERVE_LANDING_GRACE_SECS = 60 * 60;
 
 /**
  * A row the chain says never opened, though the buyer signed spend on it or
@@ -332,7 +330,7 @@ export interface BuyerChannelTotals {
   /** Block and start time (ms) of the latest read; null before the first. */
   block: number | null;
   readAt: number | null;
-  /** Not confirmed by a current read: rows unread, no read since the buyer started, or the last read failed. */
+  /** Not confirmed by a current read: rows unread, no read since the buyer started, or the last read failed or left out a channel. */
   stale: boolean;
 }
 
@@ -345,7 +343,8 @@ export interface ChannelChainPass {
 
 /**
  * A buyer's totals. `pass` is the latest read that succeeded; `failed` says
- * a read after it failed, so what the records show may be out of date.
+ * a read after it failed, or that it left out a channel it was asked for, so
+ * what the records show may be out of date.
  */
 export function buyerChannelTotals(rows: readonly BuyerChannelChainRow[], nowSeconds: number, pass: ChannelChainPass | null, failed = false): BuyerChannelTotals {
   let pending = 0n;
@@ -391,7 +390,7 @@ export class BuyerChannelChainRecorder {
   private readonly now: () => number;
   private readonly batchSize: number;
   private readonly passes = new Map<string, ChannelChainPass>();
-  /** Buyers whose latest read failed. */
+  /** Buyers whose latest read failed, or left out a channel it was asked for. */
   private readonly failed = new Set<string>();
   private readonly running = new Map<string, Promise<void>>();
   /** The read that starts when the running one ends, for `fresh` callers. */
@@ -547,7 +546,9 @@ export class BuyerChannelChainRecorder {
     // A read at a later block (a close the buyer just read) keeps its reserve.
     const previous = this.passes.get(key);
     if (!previous || previous.block <= result.block) this.passes.set(key, { block: result.block, readAt: result.readAt, reserved: result.reserved });
-    this.failed.delete(key);
+    // A channel the read left out keeps its old record, which nothing confirms now.
+    if (batch.every(({ channelId }) => result.channels.has(channelId))) this.failed.delete(key);
+    else this.failed.add(key);
   }
 
   /** Stores what a read returned and marks the rows it made final. */

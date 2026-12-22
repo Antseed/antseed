@@ -17,7 +17,7 @@ import { debugWarn } from './debug.js';
  * machine's clock: a clock running ahead must not ghost a reserve that can
  * still land.
  */
-const RESERVE_LANDING_GRACE_SECS = 60 * 60;
+export const RESERVE_LANDING_GRACE_SECS = 60 * 60;
 
 /** How the chain says a stored channel ended. A closed or withdrawn channel carries what the seller was paid; a never-opened one has nothing. */
 export type ChannelClosure =

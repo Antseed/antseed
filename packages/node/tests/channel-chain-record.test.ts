@@ -92,6 +92,20 @@ describe('chain records in the channel store', () => {
     expect(store.getBuyerChannelChainRows(BUYER).find((row) => row.sessionId === id(3))?.backfill).toBe(false);
   });
 
+  it('upgrades a database written by the last release: its 12 migrations stay applied and the chain record is added', () => {
+    const db = new Database(join(dir, 'sessions.db'));
+    runMigrations(db, channelMigrations.filter((migration) => migration.version <= 12));
+    db.prepare(`INSERT INTO payment_channels (session_id, peer_id, role, channel_kind, seller_evm_addr, buyer_evm_addr, nonce, auth_max, deadline,
+      previous_session_id, previous_consumption, reserved_at, status, created_at, updated_at) VALUES (?, 'p1', 'buyer', 'paid', ?, ?, 1, '500000', 0, ?, '0', ?, 'ghost', ?, ?)`)
+      .run(id(1), SELLER, BUYER, '0x' + '00'.repeat(32), NOW, NOW, NOW);
+    db.close();
+
+    store = new ChannelStore(dir);
+    expect(store.getBuyerChannelChainRows(BUYER)).toMatchObject([{ sessionId: id(1), record: null, backfill: true }]);
+    expect(store.recordChainState(id(1), { ...open(1_000_000n), block: 5, readAt: NOW })).toBe(true);
+    expect(channelMigrations.map((migration) => migration.version)).toEqual(channelMigrations.map((_, index) => index + 1));
+  });
+
   it('backfills unread rows in bounded batches until every row has a record, and never reads an ended channel again', async () => {
     store = new ChannelStore(dir);
     for (let n = 1; n <= 5; n += 1) store.upsertChannel(channel(n, { status: CHANNEL_STATUS.GHOST, authMax: '1000000' }));
@@ -104,6 +118,29 @@ describe('chain records in the channel store', () => {
     expect(recorder.totals(BUYER)).toMatchObject({ unread: 0, stale: false, pending: 0n });
     await recorder.refresh(BUYER);
     expect(fake.reads.map((ids) => ids.length)).toEqual([2, 2, 1, 0]);
+  });
+
+  it('figures stay unconfirmed while a read leaves out a channel it was asked for, until a read covers it again', async () => {
+    store = new ChannelStore(dir);
+    store.upsertChannel(channel(1, { authMax: '400000' }));
+    store.upsertChannel(channel(2, { authMax: '100000' }));
+    const fake = fakeChain({ block: 100, reserved: 2_000_000n, channels: { [id(1)]: open(1_000_000n), [id(2)]: open(1_000_000n) } });
+    const recorder = new BuyerChannelChainRecorder({ store, read: fake.read, now: () => NOW });
+    await recorder.refresh(BUYER);
+    expect(recorder.totals(BUYER)).toMatchObject({ held: 2_000_000n, stale: false });
+
+    // The next read answers for one channel only: what it read is kept, and the other's old record is not confirmed.
+    const first = fake.chain.channels[id(1)]!;
+    delete fake.chain.channels[id(1)];
+    fake.chain.channels[id(2)] = open(1_000_000n, 100_000n);
+    fake.chain.block = 101;
+    await recorder.refresh(BUYER);
+    expect(recorder.totals(BUYER)).toMatchObject({ held: 1_900_000n, pending: 400_000n, unaccountedReserved: null, stale: true });
+
+    fake.chain.channels[id(1)] = first;
+    fake.chain.block = 102;
+    await recorder.refresh(BUYER);
+    expect(recorder.totals(BUYER)).toMatchObject({ held: 1_900_000n, stale: false });
   });
 
   it('a read from an older block cannot revive a channel a newer read showed settled or timed out', () => {

@@ -902,7 +902,7 @@ export class ChannelStore implements ChannelChainRecordStore {
   /** A buyer's paid and one-off channel rows that are not final yet, with their chain record (null: never read). */
   getBuyerChannelChainRows(buyerEvmAddr: string): BuyerChannelChainRow[] {
     const rows = this._stmts.getBuyerChainRows.all(CHANNEL_ROLE.BUYER, buyerEvmAddr, CHANNEL_KIND.PAID, CHANNEL_KIND.ONE_OFF) as ChainRow[];
-    return rows.map(rowToChainRow);
+    return rows.map((row) => rowToChainRow(row, paymentRecovery(row)));
   }
 
   /**
@@ -916,7 +916,10 @@ export class ChannelStore implements ChannelChainRecordStore {
         'SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? AND channel_kind IN (?, ?) ORDER BY created_at DESC',
       ).all(CHANNEL_ROLE.BUYER, buyerEvmAddr, CHANNEL_KIND.PAID, CHANNEL_KIND.ONE_OFF)
       : this._stmts.getBuyerPaymentChannelsByStatus.all(CHANNEL_ROLE.BUYER, buyerEvmAddr, status, CHANNEL_KIND.PAID, CHANNEL_KIND.ONE_OFF)) as Array<ChannelRow & ChainRow>;
-    return rows.map((row) => ({ channel: rowToChannel(row), chain: rowToChainRow(row) }));
+    return rows.map((row) => {
+      const channel = rowToChannel(row);
+      return { channel, chain: rowToChainRow(row, channel) };
+    });
   }
 
   /** Whether the buyer has any paid or one-off channel row, final ones included (through the buyer/status index). */
@@ -1027,8 +1030,12 @@ interface ServiceTotalRow {
   updated_at: number;
 }
 
-function rowToChainRow(row: ChainRow): BuyerChannelChainRow {
-  const recovery = row.payment_recovery ? JSON.parse(row.payment_recovery) as Partial<StoredChannel> : {};
+function paymentRecovery(row: Pick<ChainRow, 'payment_recovery'>): Partial<StoredChannel> {
+  return row.payment_recovery ? JSON.parse(row.payment_recovery) as Partial<StoredChannel> : {};
+}
+
+/** `recovery`: the row's `payment_recovery` fields, decoded (`rowToChannel` returns them too). */
+function rowToChainRow(row: ChainRow, recovery: Partial<StoredChannel>): BuyerChannelChainRow {
   return {
     sessionId: row.session_id,
     sellerEvmAddr: row.seller_evm_addr,
@@ -1053,7 +1060,7 @@ function rowToChainRow(row: ChainRow): BuyerChannelChainRow {
 
 function rowToChannel(row: ChannelRow): StoredChannel {
   return {
-    ...(row.payment_recovery ? JSON.parse(row.payment_recovery) : {}),
+    ...paymentRecovery(row),
     sessionId: row.session_id,
     peerId: row.peer_id,
     role: row.role as ChannelRole,
