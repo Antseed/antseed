@@ -23,7 +23,7 @@ A service is not audited when it costs more than the model does upstream, meanin
 
 ## What a result does to you
 
-**SAME** raises your ANTS points by 2% for each verified service, up to +50%.
+**SAME** raises your ANTS points by 2% for each verified model, up to +50%. Several services that sell the same model count once.
 
 **DIFF** does two things:
 

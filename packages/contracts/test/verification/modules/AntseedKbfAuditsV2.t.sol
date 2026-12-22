@@ -305,6 +305,18 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(uint8(kbf.reportOf(_key(), auditorA)), uint8(DIFF));
     }
 
+    /// @dev The IPFS rule applies to a DIFF anywhere in the batch, and the revert drops the rows before it.
+    function test_diffAfterASameStillRequiresIpfsEvidence() public {
+        AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](2);
+        list[0] = _row(agentId, SERVICE_A, SAME);
+        list[1] = _row(agentId, SERVICE_B, DIFF);
+        vm.prank(auditorA);
+        vm.expectRevert(VerificationLib.InvalidUri.selector);
+        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, "https://example.com/evidence.json", list);
+        assertEq(uint8(_verdict()), uint8(NONE), "the SAME before it is not recorded");
+        assertEq(_credits(auditorA), 0);
+    }
+
     function test_evidenceUriRejectsUnsafeCharacters() public {
         string[5] memory rejected = ["ipfs://a b", "ipfs://a\"b", "ipfs://<x>", "ipfs://a\\b", "ipfs://a`b"];
         vm.startPrank(auditorA);
@@ -952,11 +964,87 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
     function test_effect_sameBonusScalesAndCaps() public {
         _report(auditorA, SAME);
         assertEq(_effect().sellerBonusBps, 200);
-        _submit(auditorA, MODEL_A, _one(agentId, SERVICE_B, SAME));
+        _submit(auditorA, MODEL_B, _one(agentId, SERVICE_B, SAME));
         assertEq(_effect().sellerBonusBps, 400);
         kbf.setEffectParams(1_000, 1_500, 400);
         assertEq(_effect().sellerBonusBps, 1_500, "capped at maxBonusBps");
         assertEq(_effect().flags, 0);
+    }
+
+    /// @dev Two services selling the same model earn one bonus, also when different epochs verified them.
+    function test_effect_oneSameBonusPerModelAcrossAliases() public {
+        _report(auditorA, SAME);
+        _enterEpoch(EPOCH + 1, 1_000);
+        _submit(auditorA, MODEL_A, _one(agentId, SERVICE_B, SAME));
+        assertEq(uint8(_verdict()), uint8(SAME), "each alias keeps its own verdict");
+        assertEq(uint8(kbf.liveModelVerdict(agentId, SERVICE_B)), uint8(SAME));
+        (uint32 same,) = kbf.modelStatus(agentId);
+        assertEq(same, 1, "one model");
+        assertEq(_effect().sellerBonusBps, 200, "one bonus");
+
+        _enterEpoch(EPOCH + 2, 1_000);
+        assertEq(uint8(_verdict()), uint8(NONE), "the first alias expired");
+        assertEq(_effect().sellerBonusBps, 200, "the later alias carries the bonus");
+        _enterEpoch(EPOCH + 3, 1_000);
+        _assertNeutral();
+    }
+
+    /// @dev Losing the alias the bonus is counted under falls back to the other alias, until that one expires.
+    function test_effect_modelBonusFallsBackToTheOtherAlias() public {
+        _report(auditorA, SAME);
+        _enterEpoch(EPOCH + 1, 1_000);
+        _submit(auditorA, MODEL_A, _one(agentId, SERVICE_B, SAME));
+        bytes32[] memory services = new bytes32[](1);
+        services[0] = SERVICE_B;
+        kbf.clearModelServiceStatuses(agentId, services);
+        assertEq(_effect().sellerBonusBps, 200, "SERVICE_A still holds a SAME");
+        services[0] = SERVICE_A;
+        kbf.clearModelServiceStatuses(agentId, services);
+        _assertNeutral();
+
+        _submit(auditorB, MODEL_A, _one(agentId, SERVICE_A, SAME));
+        assertEq(_effect().sellerBonusBps, 200, "counted again after both were cleared");
+        _submit(auditorB, MODEL_B, _one(agentId, SERVICE_A, SAME));
+        (uint32 same,) = kbf.modelStatus(agentId);
+        assertEq(same, 1, "a service that moves to another model leaves its first one");
+    }
+
+    /// @dev The contract's SAME count equals a recount of the live verdicts after any sequence of writes.
+    function testFuzz_sameCountMatchesDistinctLiveModels(uint256 seed) public {
+        kbf.setRequiredReports(DIFF, 1);
+        bytes32[4] memory services = [SERVICE_A, SERVICE_B, bytes32(uint256(3)), bytes32(uint256(4))];
+        bytes32[] memory cleared = new bytes32[](1);
+        uint256 epoch = EPOCH;
+        for (uint256 i; i < 24; ++i) {
+            seed = uint256(keccak256(abi.encode(seed)));
+            bytes32 service = services[seed % 4];
+            uint256 action = (seed >> 8) % 10;
+            if (action == 0) {
+                cleared[0] = service;
+                kbf.clearModelServiceStatuses(agentId, cleared);
+            } else if (action == 1) {
+                kbf.setValidityEpochs(uint8(1 + (seed >> 16) % 4));
+            } else if (action == 2) {
+                _enterEpoch(++epoch, 1_000);
+            } else {
+                AntseedKbfAuditsV2.ModelVerdict verdict = action < 8 ? SAME : action == 8 ? DIFF : UNDETERMINED;
+                _submit(auditorA, (seed >> 16) % 2 == 0 ? MODEL_A : MODEL_B, _one(agentId, service, verdict));
+            }
+
+            bool liveA;
+            bool liveB;
+            uint32 diffs;
+            for (uint256 j; j < 4; ++j) {
+                AntseedKbfAuditsV2.ModelVerdict live = kbf.liveModelVerdict(agentId, services[j]);
+                if (live == DIFF) ++diffs;
+                if (live != SAME) continue;
+                if (kbf.serviceStatus(agentId, services[j]).modelHash == MODEL_A) liveA = true;
+                else liveB = true;
+            }
+            (uint32 same, uint32 diff) = kbf.modelStatus(agentId);
+            assertEq(same, (liveA ? 1 : 0) + (liveB ? 1 : 0), "distinct live models");
+            assertEq(diff, diffs, "live DIFF services");
+        }
     }
 
     function test_effect_diffPenaltyIsQuadraticAndFaults() public {

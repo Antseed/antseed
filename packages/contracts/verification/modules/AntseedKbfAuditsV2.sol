@@ -45,7 +45,8 @@ library ModelCheckCodes {
 ///         again only when one report is enough. A round moves whenever the service's DIFF or
 ///         UNDETERMINED state moves, the owner clears the service, any auditor loses a role
 ///         (`revocationNonce`) or the owner swaps the auditor registry. SAME and DIFF are counted per
-///         expiry epoch, so an agent's status sums only live verdicts.
+///         expiry epoch, so an agent's status sums only live verdicts. A DIFF counts per service. A SAME
+///         counts once per model, however many of the agent's services (aliases) hold one.
 ///
 ///         Credits: a submission covering at least one staked agent (`poolWeightAtEpoch != 0`) earns
 ///         `creditsFor(modelHash)` credits (`creditsPerAudit`, default 1, or a per-model override in
@@ -96,9 +97,17 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         uint16 checks;
     }
 
+    /// @param same Models whose latest live SAME stops counting in this epoch. @param diff Services with such a DIFF.
     struct ExpiryCounts {
         uint32 same;
         uint32 diff;
+    }
+
+    /// @dev One model's SAMEs of an agent: how many services hold one until each epoch, and the epoch the
+    ///      model is counted under in `_expiryCounts` (its latest; 0 while it is not counted).
+    struct ModelSames {
+        uint64 countedUntil;
+        mapping(uint256 validUntilEpoch => uint256 services) services;
     }
 
     /// @dev Distinct reporters behind each check of a report key.
@@ -130,6 +139,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     // ── verdicts ──
     mapping(uint256 agentId => mapping(bytes32 serviceHash => ModelServiceStatus status)) private _services;
     mapping(uint256 agentId => mapping(uint256 validUntilEpoch => ExpiryCounts counts)) private _expiryCounts;
+    mapping(uint256 agentId => mapping(bytes32 modelHash => ModelSames sames)) private _sames;
     /// @dev The latest expiry any of the agent's SAME or DIFF verdicts ever had; 0 while it has none.
     mapping(uint256 agentId => uint64 expiry) private _lastModelExpiry;
     /// @dev Incremented whenever the service's DIFF or UNDETERMINED state moves or the owner clears
@@ -373,6 +383,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         return _liveModel(_services[agentId][serviceHash], currentEpoch());
     }
 
+    /// @notice The agent's distinct models with a live SAME, and its services with a live DIFF.
     function modelStatus(uint256 agentId) public view returns (uint32 sameCount, uint32 diffCount) {
         if (_lastModelExpiry[agentId] == 0) return (0, 0);
         (sameCount, diffCount) = _modelCountsAt(agentId, currentEpoch());
@@ -526,7 +537,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
             service.verdict == verdict && service.epoch == epoch && service.validUntilEpoch == validUntilEpoch
                 && service.diffChecks == diffChecks
         ) return;
-        _recount(agentId, service, verdict, validUntilEpoch);
+        _recount(agentId, service, verdict, validUntilEpoch, epoch);
         service.verdict = verdict;
         service.epoch = uint64(epoch);
         service.validUntilEpoch = validUntilEpoch;
@@ -536,22 +547,30 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     }
 
     /// @dev Moves the service's count to its new verdict and expiry; UNDETERMINED is not counted.
-    function _recount(uint256 agentId, ModelServiceStatus storage service, ModelVerdict verdict, uint64 validUntilEpoch)
-        private
-    {
-        _uncount(agentId, service);
+    function _recount(
+        uint256 agentId,
+        ModelServiceStatus storage service,
+        ModelVerdict verdict,
+        uint64 validUntilEpoch,
+        uint256 epoch
+    ) private {
+        _uncount(agentId, service, epoch);
         if (verdict == ModelVerdict.UNDETERMINED) return;
         if (validUntilEpoch > _lastModelExpiry[agentId]) _lastModelExpiry[agentId] = validUntilEpoch;
-        ExpiryCounts storage counts = _expiryCounts[agentId][validUntilEpoch];
-        if (verdict == ModelVerdict.SAME) counts.same += 1;
-        else counts.diff += 1;
+        if (verdict == ModelVerdict.DIFF) {
+            _expiryCounts[agentId][validUntilEpoch].diff += 1;
+            return;
+        }
+        ModelSames storage sames = _sames[agentId][service.modelHash];
+        sames.services[validUntilEpoch] += 1;
+        if (validUntilEpoch > sames.countedUntil) _countModel(agentId, sames, validUntilEpoch);
     }
 
     function _resetService(uint256 agentId, bytes32 serviceHash, ModelServiceStatus storage service, uint256 epoch)
         private
     {
         ModelVerdict previous = _liveModel(service, epoch);
-        _uncount(agentId, service);
+        _uncount(agentId, service, epoch);
         service.verdict = ModelVerdict.NONE;
         service.epoch = 0;
         service.validUntilEpoch = 0;
@@ -560,13 +579,30 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         if (previous != ModelVerdict.NONE) _emitModelChange(agentId, serviceHash, service, previous, epoch);
     }
 
-    /// @dev Removes the service's stored verdict from the counter of the epoch it stops counting in.
-    function _uncount(uint256 agentId, ModelServiceStatus storage service) private {
+    /// @dev Removes the service's stored verdict from the counter of the epoch it stops counting in. A model
+    ///      whose latest SAME goes away stays counted under the latest live SAME of its other services.
+    function _uncount(uint256 agentId, ModelServiceStatus storage service, uint256 epoch) private {
         ModelVerdict stored = service.verdict;
         if (stored == ModelVerdict.NONE || stored == ModelVerdict.UNDETERMINED) return;
-        ExpiryCounts storage counts = _expiryCounts[agentId][service.validUntilEpoch];
-        if (stored == ModelVerdict.SAME) counts.same -= 1;
-        else counts.diff -= 1;
+        uint64 until = service.validUntilEpoch;
+        if (stored == ModelVerdict.DIFF) {
+            _expiryCounts[agentId][until].diff -= 1;
+            return;
+        }
+        ModelSames storage sames = _sames[agentId][service.modelHash];
+        sames.services[until] -= 1;
+        if (until != sames.countedUntil || sames.services[until] != 0) return;
+        // At most MAX_VALIDITY_EPOCHS steps: no verdict counts longer than that after `epoch`.
+        while (until > epoch && sames.services[until] == 0) --until;
+        _countModel(agentId, sames, until > epoch ? until : 0);
+    }
+
+    /// @dev Moves the model's one SAME count to the epoch `until`; 0 stops counting it.
+    function _countModel(uint256 agentId, ModelSames storage sames, uint64 until) private {
+        uint64 previous = sames.countedUntil;
+        if (previous != 0) _expiryCounts[agentId][previous].same -= 1;
+        if (until != 0) _expiryCounts[agentId][until].same += 1;
+        sames.countedUntil = until;
     }
 
     function _liveModel(ModelServiceStatus storage service, uint256 epoch) private view returns (ModelVerdict) {

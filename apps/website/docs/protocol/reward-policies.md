@@ -150,7 +150,8 @@ fault it reports turns off the bonuses of every module.
 
 With KBF as the only module, the result depends on the seller's live SAME and DIFF services:
 
-- **SAME:** +2% per SAME service, at most +50% in total.
+- **SAME:** +2% per model with a SAME service, at most +50% in total. Several services of one seller that
+  sell the same model count once.
 - **DIFF:** a 4% penalty that grows with the square of the DIFF count, applied on top of any SAME
   bonus:
 
