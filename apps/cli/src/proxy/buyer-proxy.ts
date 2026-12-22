@@ -30,6 +30,7 @@ import {
   SELLER_SELF_HEALTH_FAILING_CODE,
   isFreeTierExhaustedResponse,
   isRequestFreeByPrice,
+  VERIFICATION_POINTS_BPS,
   computeTrustScore,
   decodeSweepRequest,
   faultAttributionOf,
@@ -3240,6 +3241,13 @@ export class BuyerProxy {
       if (peer.discoveryAddress === undefined) delete mergedPeer.discoveryAddress
       if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) {
         mergedPeer.lastReachedAt = prev.lastReachedAt
+      }
+      // Giving up its agent id does not lift a seller's DIFF penalty: it runs until its read expires.
+      const status = peer.onChainAgentId === undefined && !peer.onChainVerificationStatus ? prev.onChainVerificationStatus : undefined
+      if (status && (status.pointsMultiplierBps ?? VERIFICATION_POINTS_BPS) < VERIFICATION_POINTS_BPS) {
+        mergedPeer.onChainVerificationStatus = status
+        const trust = peer.trust ? computeTrustScore(mergedPeer, now) : null
+        if (trust) Object.assign(mergedPeer, { trust, onChainReputationScore: trust.score })
       }
       return mergedPeer
     })

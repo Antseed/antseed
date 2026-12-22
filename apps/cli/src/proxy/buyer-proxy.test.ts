@@ -5970,49 +5970,71 @@ test('parsePersistedPeers restores GitHub identity history but never trusts pers
   assert.equal(unscored?.trust, undefined)
 })
 
-for (const { seller, verified } of [{ seller: 'with a verified identity', verified: true }, { seller: 'without one', verified: false }]) {
-  test(`a seller ${seller} that gave up its agent id has the same score live and after a restart`, async () => {
-    const now = Date.now()
-    const year = 365.25 * 86_400_000
-    const found = (): PeerInfo => ({
-      ...makePeer('a', ['openai']),
-      lastSeen: now,
+/** A buyer proxy that knows a well-scored seller, and `refresh`, a node read of that seller merged into the proxy. */
+async function proxyWithScoredSeller(verified: boolean, verification: Partial<PeerInfo>) {
+  const now = Date.now()
+  const year = 365.25 * 86_400_000
+  const node = new AntseedNode({ role: 'buyer' }) as any
+  node._sellerAddressResolver = { resolveSellerAddress: async () => 'seller' }
+  const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter()) as any
+  proxy._mergeStateFile = async () => true
+  const refresh = async (signals: Record<string, unknown> | null): Promise<PeerInfo> => {
+    node._onChainStatsCache.clear()
+    node._trustSignalsClient = { readWithMisses: async () => ({ signals: new Map(signals ? [['seller', signals]] : []), unregistered: new Set(signals ? [] : ['seller']) }) }
+    const peer = { ...makePeer('a', ['openai']), lastSeen: Date.now(),
       ...(verified ? { verificationResults: { verified: true, checkedAtMs: now, domains: [],
         github: [{ username: 'portfolio', repository: 'proof', peerId: 'a'.repeat(40), verified: true, checkedAtMs: now }],
         identityHistory: { version: 1, identities: [{ kind: 'github', claim: 'portfolio', identityId: 'github:42', status: 'available',
           fetchedAtMs: now, createdAtMs: now - 5 * year, projects: [{ id: 1, name: 'alpha', createdAtMs: now - 4 * year, stars: 100, archived: false }] }] } } } : {}),
-    } as unknown as PeerInfo)
-    const node = new AntseedNode({ role: 'buyer' }) as any
-    const read = async (signals: Map<string, unknown>, unregistered: string[]): Promise<PeerInfo> => {
-      node._trustSignalsClient = { readWithMisses: async () => ({ signals, unregistered: new Set(unregistered) }) }
-      node._sellerAddressResolver = { resolveSellerAddress: async () => 'seller' }
-      const peer = found()
-      await node._enrichPeersWithOnChainStats([peer])
-      return peer
-    }
-    const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter()) as any
-    proxy._mergeStateFile = async () => true
-    proxy._replacePeers([await read(new Map([['seller', { agentId: 7, channelCount: 20, totalVolumeUsdcMicros: 100_000_000, usageEpoch: 22, usageShareBps: 1_500, poolStakeAnts: 10, poolPowerShareBps: 1_500, washFlagged: false }]]), [])])
-    assert.ok(proxy._cachedPeers[0].onChainReputationScore > 60)
-    // A live DIFF verdict from before: giving up the agent id must not lift its penalty.
-    Object.assign(proxy._cachedPeers[0], { onChainDiffServices: ['gpt-4o'], onChainVerificationFetchedAt: now,
-      onChainVerificationStatus: { sameCount: 0, diffCount: 1, pointsMultiplierBps: 9_600 } })
-
-    node._onChainStatsCache.clear()
-    proxy._replacePeers([await read(new Map(), ['seller'])])
-    const live = proxy._cachedPeers[0] as PeerInfo
-    if (verified) assert.ok(live.onChainReputationScore! > 0 && live.onChainReputationScore! <= 20)
-    else assert.equal(live.onChainReputationScore, undefined)
-    assert.equal(live.onChainAgentId, undefined)
-    const [restored] = parsePersistedPeers(JSON.parse(JSON.stringify(proxy._peersStatePatch())))
-    assert.equal(restored?.onChainReputationScore, live.onChainReputationScore)
-    for (const peer of [live, restored]) {
-      assert.equal(hasLiveDiffVerdict(peer, 'gpt-4o', now), true)
-      assert.equal(hasLiveDiffVerdict(peer, 'gpt-4o', now + VERIFICATION_STATUS_STALE_MAX_MS), false)
-    }
-    if (verified) assert.equal(proxy._modelTrust(live, 'gpt-4o').trust, live.onChainReputationScore! * 0.1)
-  })
+    } as unknown as PeerInfo
+    await node._enrichPeersWithOnChainStats([peer])
+    proxy._replacePeers([peer])
+    return proxy._cachedPeers[0]
+  }
+  const restart = (): PeerInfo => parsePersistedPeers(JSON.parse(JSON.stringify(proxy._peersStatePatch())))[0]!
+  await refresh({ agentId: 7, channelCount: 20, totalVolumeUsdcMicros: 100_000_000, usageEpoch: 22, usageShareBps: 1_500, poolStakeAnts: 10, poolPowerShareBps: 1_500, washFlagged: false })
+  assert.ok(proxy._cachedPeers[0].onChainReputationScore > 60)
+  Object.assign(proxy._cachedPeers[0], { onChainVerificationFetchedAt: now, ...verification })
+  return { proxy, refresh, restart, trust: (peer: PeerInfo, service: string) => proxy._modelTrust(peer, service).trust as number | null }
 }
+
+test('a seller that gives up its agent id keeps only its identity score, and no verification bonus, live and after a restart', async () => {
+  for (const pointsMultiplierBps of [null, 10_200]) {
+    const { refresh, restart } = await proxyWithScoredSeller(true, { onChainVerificationStatus: { sameCount: 1, diffCount: 0, pointsMultiplierBps } })
+    const live = await refresh(null)
+    assert.equal(live.onChainAgentId, undefined)
+    assert.equal(live.onChainVerificationStatus, undefined)
+    assert.ok(live.trust!.identity!.score > 0)
+    assert.equal(live.onChainReputationScore, live.trust!.identity!.score)
+    assert.equal(restart().onChainReputationScore, live.onChainReputationScore)
+  }
+  const { refresh, restart } = await proxyWithScoredSeller(false, {})
+  assert.equal((await refresh(null)).onChainReputationScore, undefined)
+  assert.equal(restart().onChainReputationScore, undefined)
+})
+
+test('giving up the agent id does not lift a live DIFF penalty before it expires, live or after a restart', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const penalty = { onChainDiffServices: ['gpt-4o'], onChainVerificationStatus: { sameCount: 0, diffCount: 5, pointsMultiplierBps: 0 } }
+  const { proxy, refresh, restart, trust } = await proxyWithScoredSeller(true, penalty)
+  await refresh(null)
+  // An identity check that ends later brings a score without chain fields.
+  proxy._replacePeers([{ ...makePeer('a', ['openai']), lastSeen: NOW, trust: { score: 20 }, onChainReputationScore: 20 }])
+  t.mock.timers.setTime(NOW + VERIFICATION_STATUS_STALE_MAX_MS - 1)
+  for (const peer of [await refresh(null), restart()]) {
+    assert.equal(peer.onChainReputationScore, 0)
+    assert.equal(trust(peer, 'other-model'), 0)
+    assert.equal(hasLiveDiffVerdict(peer, 'gpt-4o'), true)
+    assert.equal(peer.onChainVerificationFetchedAt, NOW)
+  }
+  t.mock.timers.setTime(NOW + VERIFICATION_STATUS_STALE_MAX_MS)
+  for (const peer of [restart(), await refresh(null)]) {
+    assert.ok(peer.onChainReputationScore! > 0)
+    assert.equal(peer.onChainReputationScore, peer.trust!.identity!.score)
+    assert.equal(trust(peer, 'other-model'), peer.onChainReputationScore)
+    assert.equal(trust(peer, 'gpt-4o'), peer.onChainReputationScore)
+  }
+})
 
 test('parsePersistedPeers leaves metadata undefined when sellerContract is absent', () => {
   const [peer] = parsePersistedPeers(

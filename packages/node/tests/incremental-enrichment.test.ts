@@ -441,6 +441,25 @@ describe('AntseedNode incremental discovery enrichment', () => {
       expect(discovered.mock.calls[0]?.[0]?.[0]?.trust?.identity?.score).toBeGreaterThan(0);
     });
 
+    it('emits a seller whose score was cleared, but not one whose chain read failed', async () => {
+      const { node, chain } = setup();
+      node._started = true;
+      const discovered = vi.fn();
+      node.on('peers:discovered', discovered);
+      const enrich = async () => {
+        node._queuePartialPeerEnrichment([makePeer()]);
+        await node._partialPeerEnrichmentChain;
+      };
+      chain(down);
+      await enrich();
+      expect(discovered).not.toHaveBeenCalled();
+      chain(noAgentId);
+      await enrich();
+      expect(discovered).toHaveBeenCalledTimes(1);
+      const [[[peer]]] = discovered.mock.calls;
+      expect({ ...makePeer(), onChainReputationScore: 80, ...peer }.onChainReputationScore).toBeUndefined();
+    });
+
     it.each([
       { miss: 'for another seller contract', sellerContract: '0x' + '1'.repeat(40), ageMs: 0 },
       { miss: 'that has expired', sellerContract: undefined, ageMs: ON_CHAIN_STATS_MISS_TTL_MS },

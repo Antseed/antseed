@@ -221,7 +221,8 @@ function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): 
 /**
  * The chain confirmed the peer has no agent id: score it without chain signals. The fields are
  * set to `undefined`, not deleted, so a caller that merges this peer over an older copy drops them.
- * The service verdicts and their read time stay: a live DIFF penalty runs until it expires.
+ * The service verdicts and their read time stay: a live DIFF penalty runs until it expires. The buyer
+ * proxy keeps a live seller-wide penalty the same way, since only it may still know the old status.
  */
 function applyNoAgentId(p: PeerInfo): void {
   Object.assign(p, {
@@ -1305,7 +1306,7 @@ export class AntseedNode extends EventEmitter {
       if (!this._started) {
         return;
       }
-      const enriched = peersToEnrich.filter((peer) => typeof peer.onChainStatsFetchedAt === "number" || peer.trust);
+      const enriched = peersToEnrich.filter((peer) => typeof peer.onChainStatsFetchedAt === "number" || "onChainReputationScore" in peer);
       if (enriched.length === 0) {
         return;
       }
