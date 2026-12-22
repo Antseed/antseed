@@ -70,16 +70,21 @@ function provider(pricing: ServiceTokenPricing, events: string[]): Provider {
   };
 }
 
-/** The price a buyer reads for the service: from the signed JSON the seller serves, as it goes over the wire. */
-async function priceBuyersRead(p: Provider, version = 21): Promise<ServiceTokenPricing> {
+/** What a buyer reads of these providers: from the signed JSON the seller serves, as it goes over the wire. */
+async function readByBuyers(providers: Provider[], version: number): Promise<PeerInfo> {
   const announcer = new PeerAnnouncer({
     identity: SELLER, dht: { announce: async () => undefined } as never, region: 'us', reannounceIntervalMs: 60_000, signalingPort: 0,
-    providers: [{ provider: p.name, services: p.services, maxConcurrency: 1 }], pricing: new Map([[p.name, p.pricing]]),
+    providers: providers.map((p) => ({ provider: p.name, services: p.services, maxConcurrency: 1 })), pricing: new Map(providers.map((p) => [p.name, p.pricing])),
   });
   await announcer.refreshMetadata();
   const metadata = JSON.parse(JSON.stringify(announcer.getMetadataForVersion(version))) as PeerMetadata;
   expect(verifySignature(metadata.peerId, hexToBytes(metadata.signature), encodeMetadataForSigning(metadata))).toBe(true);
-  return mergeProviderAnnouncements(metadata.providers).providerPricing[p.name]!.services![SERVICE]!;
+  return { peerId: metadata.peerId, providers: metadata.providers.map((p) => p.provider), ...mergeProviderAnnouncements(metadata.providers) } as unknown as PeerInfo;
+}
+
+/** The price a buyer reads for the service. */
+async function priceBuyersRead(p: Provider, version = 21): Promise<ServiceTokenPricing> {
+  return (await readByBuyers([p], version)).providerPricing![p.name]!.services![SERVICE]!;
 }
 
 /** Serves one streamed request through the real seller handler to a buyer with these capabilities. */
@@ -322,19 +327,32 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     });
   }
 
-  it('serves an older buyer from the flat-priced provider of a service that another provider prices by its context', async () => {
-    const events = anthropicStream({ input_tokens: 100 }, 10);
-    const [tiered, flat] = [{ ...provider(TIERED, events), name: 'a' }, { ...provider(FLAT, events), name: 'b' }];
-    // Asked for by the model alone, or by the provider this buyer can't use.
-    for (const headers of [{}, { 'x-antseed-provider': 'a' }]) {
-      const { response, spent } = await serve([tiered, flat], [], undefined, headers);
-      expect(response.statusCode).toBe(200);
-      expect(spent).toBe(110n);
+  it('serves an older buyer only at a price it reads: not when it names the provider whose prices it can\'t use', async () => {
+    const events = anthropicStream({ input_tokens: 2_000 }, 100);
+    const flatAt = (price: number): ServiceTokenPricing => ({ inputUsdPerMillion: price, outputUsdPerMillion: price });
+    // To an older buyer, "a" has only its other model, and "b" and "c" have this one.
+    const a: Provider = { ...provider(TIERED, events), name: 'a', services: [SERVICE, 'other-model'], pricing: { defaults: FLAT, services: { [SERVICE]: TIERED, 'other-model': FLAT } } };
+    const providers = [a, { ...provider(flatAt(9), events), name: 'b' }, { ...provider(flatAt(1), events), name: 'c' }];
+    const peer = await readByBuyers(providers, 20);
+    expect(peer.providers).toEqual(['a', 'b', 'c']);
+
+    const named = await serve(providers, [], undefined, { 'x-antseed-provider': 'a' });
+    expect(named.response.statusCode).toBe(400);
+    expect(JSON.parse(named.response.body.toString()).error.code).toBe('pricing_upgrade_required');
+    expect(named.paymentSteps).toBe(0);
+    for (const { handleRequestStream } of providers) expect(handleRequestStream).not.toHaveBeenCalled();
+
+    // Naming none, it gets the first it can use.
+    for (const [header, cost] of [[{}, 18_900n], [{ 'x-antseed-provider': 'b' }, 18_900n], [{ 'x-antseed-provider': 'c' }, 2_100n]] as const) {
+      const headers = { 'content-type': 'application/json', ...header };
+      const checked = billedTokenPricing(peer, { requestId: 'req-1', method: 'POST', path: '/v1/messages', headers, body: REQUEST_BODY })!;
+      expect(computeUsageCostUsdc({ inputTokens: 2_000, cachedInputTokens: 0, outputTokens: 100 }, checked)).toBe(cost);
+      expect((await serve(providers, [], undefined, header)).spent).toBe(cost);
     }
-    expect(tiered.handleRequestStream).not.toHaveBeenCalled();
-    // A buyer that can price both gets the first, as before.
-    await serve([tiered, flat], [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1]);
-    expect(tiered.handleRequestStream).toHaveBeenCalledOnce();
+    expect(a.handleRequestStream).not.toHaveBeenCalled();
+    // A buyer that can price them all gets the first, as before.
+    await serve(providers, [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1]);
+    expect(a.handleRequestStream).toHaveBeenCalledOnce();
   });
 
   it('lists a service with such prices only to a buyer that can use it', async () => {

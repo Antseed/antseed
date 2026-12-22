@@ -1936,7 +1936,10 @@ export class SellerRequestHandler {
     const serving = usable.length > 0 ? usable : offering;
     let provider: Provider | undefined;
     if (requestedProvider) {
-      provider = pick(serving.filter((candidate) => this._matchesRequestedProvider(candidate, requestedProvider)));
+      // A named provider whose prices the buyer can't use is still the one it gets, to be refused:
+      // served by another, it could be billed at a price it didn't check.
+      const named = (candidate: Provider): boolean => this._matchesRequestedProvider(candidate, requestedProvider);
+      provider = pick(serving.filter(named)) ?? pick(offering.filter(named));
     }
     if (!provider && !(videoRoute && requestedProvider)) {
       provider = pick(serving);
