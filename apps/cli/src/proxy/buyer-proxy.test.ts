@@ -8875,32 +8875,15 @@ test('two buyers never derive the same session_id for one conversation', async (
 })
 
 test('requests of one conversation with no session id stay on one seller; other conversations spread', async () => {
-  const clock = makeTestClock()
-  const { cheap, pricier } = makeModelSellers()
   let draw = 0
-  const proxy = new BuyerProxy({
-    adaptiveRouting: { random: () => { draw = (draw + 0.37) % 1; return draw }, explorationRate: 0 },
-    port: 0, dataDir: '/tmp/antseed-test', node: { router: permissiveRouter() } as any, now: clock.now, routingPreferences: priceAndTrustPreferences,
-  })
-  ;(proxy as any)._getPeers = async () => [cheap, pricier]
-  ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
-  const served: string[] = []
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
-    served.push(peer.peerId)
-    return jsonResponse(request.requestId, 200, answer())
-  }
-  const send = (messages: unknown[]) => invokeProxy(proxy, makeProxyRequest({ headers: SDK_HEADERS, body: { model: 'gpt-5', messages } }))
+  const { proxy, forwarded, send } = makeSpreadingProxy({ random: () => { draw = (draw + 0.37) % 1; return draw }, explorationRate: 0 })
+  const sellers = () => new Set(forwarded.map(entry => entry.peerId)).size
+  for (let turns = 0; turns < 8; turns += 1) await send({ messages: laterTurn(OPENING, turns) })
+  assert.equal(sellers(), 1, 'every turn on the seller holding the cache')
 
-  const conversation: unknown[] = [{ role: 'user', content: 'Refactor the payment service.' }]
-  for (let n = 0; n < 8; n += 1) {
-    await send(conversation)
-    conversation.push({ role: 'assistant', content: `answer ${n}` }, { role: 'user', content: `turn ${n + 1}` })
-  }
-  assert.equal(new Set(served).size, 1, 'every turn on the seller holding the cache')
-
-  served.length = 0
-  for (let n = 0; n < 30; n += 1) await send([{ role: 'user', content: `conversation ${n}` }])
-  assert.equal(new Set(served).size, 2, 'different conversations still spread')
+  forwarded.length = 0
+  for (let n = 0; n < 30; n += 1) await send({ messages: [{ role: 'user', content: `conversation ${n}` }] })
+  assert.equal(sellers(), 2, 'different conversations still spread')
   assert.deepEqual((proxy as any)._conversations.list(), [])
 })
 
@@ -8979,6 +8962,32 @@ test('a conversation with no session id stays on the seller that answered its fi
   assert.deepEqual(forwarded.map(entry => entry.peerId), [extra.peerId, extra.peerId, extra.peerId], 'the probed seller holds the cache')
   await send({ messages: laterTurn(OPENING, 3) }, { ...SDK_HEADERS, 'x-antseed-prefer-peer': cheap.peerId })
   assert.equal(forwarded.at(-1)?.peerId, cheap.peerId, 'the client\'s own preference wins')
+})
+
+test('a conversation with no session id stays on its seller through a loop of tool calls alone', async () => {
+  const input = 'Fix the failing test.'
+  const calls = {
+    function_call: [{ type: 'function_call', call_id: 'call_1', name: 'run', arguments: '{}' }, { type: 'function_call_output', call_id: 'call_1', output: 'ok' }],
+    custom_tool_call: [{ type: 'custom_tool_call', call_id: 'call_1', name: 'patch', input: 'x' }, { type: 'custom_tool_call_output', call_id: 'call_1', output: 'ok' }],
+    local_shell_call: [{ type: 'local_shell_call', call_id: 'call_1', status: 'completed', action: { type: 'exec', command: ['ls'], env: {} } }, { type: 'local_shell_call_output', id: 'call_1', output: 'ok' }],
+    computer_call: [{ type: 'computer_call', call_id: 'call_1', action: { type: 'screenshot' } }, { type: 'computer_call_output', call_id: 'call_1', output: { type: 'computer_screenshot', image_url: 'data:image/png;base64,AAAA' } }],
+  }
+  for (const [name, [call, output]] of Object.entries(calls)) {
+    const { cheap, pricier } = makeModelSellers()
+    for (const peer of [cheap, pricier]) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+    // The second draw would pick the other seller.
+    const draws = [0, 0.99]
+    const { proxy } = makeSpreadingProxy({ random: () => draws.shift() ?? 0.99, explorationRate: 0 }, [cheap, pricier])
+    const served: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+      served.push(peer.peerId)
+      return jsonResponse(request.requestId, 200, { id: 'resp_1', object: 'response', status: 'completed', output: [call], usage: { input_tokens: 5, output_tokens: 1, total_tokens: 6 } })
+    }
+    const send = (body: Record<string, unknown>) => invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', headers: SDK_HEADERS, body: { model: 'gpt-5', store: false, ...body } }))
+    await send({ input })
+    await send({ input: [{ role: 'user', content: input }, call, output] })
+    assert.deepEqual(served, [cheap.peerId, cheap.peerId], name)
+  }
 })
 
 test('separate calls that share an opening keep spreading over sellers', async () => {

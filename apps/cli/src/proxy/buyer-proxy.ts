@@ -2156,7 +2156,7 @@ export class BuyerProxy {
     requiredParameters: readonly string[]
     requestPolicy: RoutingPolicy | null
     preferredPeerId: string | null
-    /** The seller that answered the turn this request continues, for a client that named no session. Unlike `preferredPeerId`, it yields while at its concurrency limit. */
+    /** The seller that answered the turn this request continues, for a client that named no session. Unlike `preferredPeerId`, it yields to an explicit order and at its concurrency limit. */
     derivedPeerId?: string | null
     /** Route preview: no random spreading or probing, so it shows the expected order. */
     deterministic?: boolean
@@ -2373,8 +2373,18 @@ export class BuyerProxy {
     if (rateLimited.length > 0) {
       candidates = [...candidates.filter((candidate) => !isRateLimited(candidate)), ...rateLimited]
     }
+    // How the eligible sellers were put in order. Only the buyer's adaptive
+    // order, unsorted by the policy and with no route chain, spreads traffic.
+    const policySort = effectivePolicy?.sort && effectivePolicy.sort !== 'balanced' ? effectivePolicy.sort : null
+    const selectionOrdering: RouteSelection['ordering'] = policySort ?? (routingPreferences ? 'expected-cost' : 'trust')
+    const spreads = selectionOrdering === 'expected-cost' && !chainPosition?.size
     // Conversation affinity is a soft preference: it only reorders sellers the
     // policy already allows, and yields to an explicit per-model route.
+    // A derived seller also yields to any order the buyer asked for: it leads
+    // only where the buyer would spread, below its concurrency limit, and never
+    // past a free seller when free ones go first.
+    const derivedMayLead = (candidate: (typeof ranked)[number]): boolean => spreads && !isSaturated(candidate)
+      && !(orderingPolicy?.preferFreePeers && modelRouteTotalPrice(candidates[0]!) === 0 && modelRouteTotalPrice(candidate) !== 0)
     const preferredPeerId = input.preferredPeerId ?? input.derivedPeerId
     let conversationFirst = false
     if (preferredPeerId && !findModelRoute(effectivePolicy, requestedService)) {
@@ -2383,7 +2393,7 @@ export class BuyerProxy {
         && !isCoolingDown(this._peerHealth.get(candidate.peer.peerId), now)
         && !healthOf(candidate).unhealthy
         && !isRateLimited(candidate)
-        && (input.preferredPeerId !== null || !isSaturated(candidate))
+        && (input.preferredPeerId !== null || derivedMayLead(candidate))
       ))
       if (preferredIndex > 0) {
         const [preferred] = candidates.splice(preferredIndex, 1)
@@ -2391,11 +2401,6 @@ export class BuyerProxy {
       }
       conversationFirst = preferredIndex >= 0
     }
-    // How the eligible sellers were put in order. Only the buyer's adaptive
-    // order, unsorted by the policy and with no route chain, spreads traffic.
-    const policySort = effectivePolicy?.sort && effectivePolicy.sort !== 'balanced' ? effectivePolicy.sort : null
-    const selectionOrdering: RouteSelection['ordering'] = policySort ?? (routingPreferences ? 'expected-cost' : 'trust')
-    const spreads = selectionOrdering === 'expected-cost' && !chainPosition?.size
     // A seller tried last shares no traffic: the planner left it out of the pool.
     const pool = spreads ? adaptive.pool : []
     const poolWeight = (candidate: (typeof ranked)[number]): number => 1 / Math.max(healthOf(candidate).score, 1e-9) ** 2
@@ -5392,7 +5397,7 @@ export class BuyerProxy {
     const nativeVideo = nativeVideoRoute(request)
     let serializedReq = request
     const { requiredParameters, requestPolicy, signal, effectivePinnedPeer,
-      preferredConversationPeerId, routingConversationKey, derivedSession, conversationBody } = context
+      preferredConversationPeerId, routingConversationKey, derivedSession } = context
     const {
       body: servicePinBody,
       headers: servicePinHeaders,
@@ -5523,9 +5528,10 @@ export class BuyerProxy {
       // stay on one seller so its prompt cache keeps paying off.
       const affinityKey = routingConversationKey ?? promptCacheKey(serializedReq)
       // One the buyer derived a session for goes back to the seller that answered
-      // it last, but only when this request continues that turn. Sharing an opening
-      // is no proof: a batch over one prompt or the same examples keeps spreading.
-      const derivedAnswer = derivedSession && hasEarlierTurns(conversationBody) ? this._derivedSessionAnswers.get(derivedSession.id) : undefined
+      // it last, but only when this request starts with exactly the messages that
+      // seller answered. Sharing an opening is no proof: a batch over one prompt
+      // or the same examples keeps spreading.
+      const derivedAnswer = derivedSession ? this._derivedSessionAnswers.get(derivedSession.id) : undefined
       const derivedPeerId = derivedAnswer && derivedSession?.history.slice(0, -1).includes(derivedAnswer.answered) ? derivedAnswer.peerId : null
       const shape = requestShape(serializedReq)
       const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({

@@ -279,15 +279,15 @@ export type SessionHashScope = {
 
 const TEXT_PART_TYPES = new Set(['text', 'input_text', 'output_text'])
 
-/** Content as tagged parts: a string and a text part hash the same, any other part by its JSON, a cache marker not at all. */
-function messageContent(content: unknown): Array<[string, string]> {
+/** Content as tagged parts: a string and a text part hash the same, any other part as it is, a cache marker not at all. */
+function messageContent(content: unknown): Array<[string, unknown]> {
   if (content === undefined || content === null) return []
-  return (Array.isArray(content) ? content : [content]).map((part): [string, string] => {
+  return (Array.isArray(content) ? content : [content]).map((part): [string, unknown] => {
     if (typeof part === 'string') return ['text', part]
-    if (!part || typeof part !== 'object') return ['part', JSON.stringify(part)]
+    if (!part || typeof part !== 'object') return ['part', part]
     const { cache_control: _, ...rest } = part as Record<string, unknown>
     const { text, type } = rest
-    return typeof text === 'string' && (type === undefined || TEXT_PART_TYPES.has(type as string)) ? ['text', text] : ['part', JSON.stringify(rest)]
+    return typeof text === 'string' && (type === undefined || TEXT_PART_TYPES.has(type as string)) ? ['text', text] : ['part', rest]
   })
 }
 
@@ -340,13 +340,10 @@ export function deriveSession(
     .find((list): list is unknown[] => Array.isArray(list) && list.some(isUserMessage))
   if (!messages) return null
   try {
-    const items = messages.map((item) => JSON.stringify(messageItem(item)))
-    const opening = JSON.stringify([scope.buyerIdentity ?? '', body['instructions'] ?? null, messageContent(body['system']), items.slice(0, messages.findIndex(isUserMessage) + 1)])
     let digest = ''
-    return {
-      id: `synthetic-${createHmac('sha256', scope.secret).update(opening).digest('hex').slice(0, 32)}`,
-      history: items.map((item) => (digest = createHash('sha256').update(digest).update(item).digest('base64'))),
-    }
+    const history = messages.map((item) => (digest = createHash('sha256').update(digest).update(JSON.stringify(messageItem(item))).digest('base64')))
+    const opening = JSON.stringify([scope.buyerIdentity ?? '', body['instructions'] ?? null, messageContent(body['system']), history[messages.findIndex(isUserMessage)]])
+    return { id: `synthetic-${createHmac('sha256', scope.secret).update(opening).digest('hex').slice(0, 32)}`, history }
   } catch {
     return null
   }

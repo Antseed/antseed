@@ -435,6 +435,10 @@ test('a derived session\'s history tells a request that continues an earlier one
     { messages: [{ role: 'user', content: [{ type: 'text', text: 'Hi', ...marker }] }] },
   ), true)
 
+  const toolTurn = (mark: object) => [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'ls', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'a.txt', ...mark }] }]
+  assert.equal(continues({ messages: [...toolTurn({}), { role: 'assistant', content: 'One file.' }, { role: 'user', content: 'Open it' }] }, { messages: toolTurn(marker) }), true)
+
   // The same request again, a changed message, a dropped message.
   assert.equal(continues({ input: second }, { input: second }), false)
   assert.equal(continues({ input: [second[0], { ...second[1], name: 'wave' }, second[2], { role: 'user', content: 'Again' }] }, { input: second }), false)
