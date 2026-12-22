@@ -1623,23 +1623,25 @@ export class AntseedNode extends EventEmitter {
     let unregistered = new Set<string>();
     try {
       ({ signals, unregistered } = await client.readWithMisses([...new Set(stale.map((entry) => entry.address))]));
+      this._pruneOnChainStatsCache(Date.now());
     } catch (err) {
       debugWarn(`[Node] On-chain trust signal read failed: ${err instanceof Error ? err.message : err}`);
     }
     const fetchedAt = Date.now();
-    this._pruneOnChainStatsCache(fetchedAt);
     for (const { peer: p, address } of stale) {
       const read = signals.get(address);
+      const previous = this._onChainStatsCache.get(p.peerId);
       if (read) {
         this._onChainStatsCache.set(p.peerId, { signals: read, fetchedAt, sellerContract: sellerContractOf(p) });
         applyTrustSignals(p, read, fetchedAt);
         peersWithCompleteStats.add(p);
       } else if (unregistered.has(address)) {
         this._onChainStatsCache.set(p.peerId, { signals: null, fetchedAt, sellerContract: sellerContractOf(p) });
+        // It lost its agent id: score it anew, or its old chain score stays.
+        if (previous?.signals && !previous.signals.washFlagged) peersWithCompleteStats.add(p);
       } else {
         // The read failed (e.g. a throttled call): nothing is cached, so the
         // next pass retries it, and a previous snapshot is still shown.
-        const previous = this._onChainStatsCache.get(p.peerId);
         if (previous?.signals && previous.sellerContract === sellerContractOf(p)) {
           applyTrustSignals(p, previous.signals, previous.fetchedAt);
           peersWithCompleteStats.add(p);
