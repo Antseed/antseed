@@ -149,8 +149,8 @@ describe('paid ant-agent answers over the real buyer and seller stacks', () => {
     const ANSWERS = 10;
     const upstream = streamingUpstream(Array.from({ length: ANSWERS }, () => [
       anthropicTurn({ inputTokens: 2_000, outputTokens: 40, toolUse: { id: 'tool_1', name: 'antseed_load_knowledge', input: { name: 'playbook' } } }),
-      // Billed by itself this turn costs 14,400, inside 1.4x of the 10,500 the buyer saw in the
-      // stream before agents reported every call: 3,900 more each time, a window in six answers.
+      // A seller billing this turn's own usage would charge 14,400 for a stream that shows 10,500:
+      // inside 1.4x, but 3,900 over on every answer, which uses up the window in six.
       anthropicTurn({ inputTokens: 3_300, outputTokens: 300, text: 'The answer.' }),
     ]).flat());
     upstream.services = ['chat-model'];
