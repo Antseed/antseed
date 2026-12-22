@@ -226,8 +226,23 @@ test("the level is inserted into the client's own bytes, which stay as sent", ()
   }
 })
 
-test('a responses reasoning object that cannot be written again is left as is', () => {
-  const depth = 20_000
-  const raw = `{"model":"model-a","input":"hi","reasoning":{"summary":"auto"},"metadata":${'{"a":'.repeat(depth)}1${'}'.repeat(depth)}}`
-  assertUntouched(input({ requestProtocol: 'openai-responses', request: request(null, raw, '/v1/responses') }))
+test("the level goes into the client's own responses reasoning object, whatever else looks like it", () => {
+  const responses = (raw: string) => input({ requestProtocol: 'openai-responses', request: request(null, raw, '/v1/responses') })
+  const nested = '"tools":[{"parameters":{"reasoning":{"type":"object"},"max":9223372036854775807}}]'
+  const text = '"input":"say \\"reasoning\\": { \u00e9 }"'
+  // Each `^` is where the level goes.
+  for (const marked of [
+    `{${nested},${text}, "reasoning" : {^ "summary":"auto" }}`,
+    `{"reasoning":{^"summary":"auto","x":{"reasoning":{"a":1}}},${text},${nested}}`,
+    `{"a\\"reasoning":{"b":1},"model":"reasoning","reasoning":{"summary":"auto"},"reasoning":{^"summary":null}}`,
+    `{"reasoning":{^},${nested}}`,
+  ]) {
+    const raw = marked.replace('^', '')
+    const result = applyDefaultReasoningEffort(responses(raw))
+    assert.equal(Buffer.from(result.request.body).toString('utf8'), marked.replace('^', raw.includes('"reasoning":{}') ? '"effort":"medium"' : '"effort":"medium",'))
+    assert.equal(result.added, 'medium')
+    assert.equal(result.request.headers['content-length'], String(result.request.body.length))
+  }
+  // A key spelled with escapes is not found, so nothing is added.
+  assertUntouched(responses('{"re\\u0061soning":{"summary":"auto"}}'))
 })

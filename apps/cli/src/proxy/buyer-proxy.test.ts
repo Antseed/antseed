@@ -10387,6 +10387,21 @@ test('a 64-bit seed reaches a native seller unchanged beside an added effort', a
   assert.equal(Buffer.from(sent!.body).toString('utf8'), '{"reasoning_effort":"medium","model":"model-a","messages":[],"seed":9223372036854775807}')
 })
 
+test('a large integer in a tool schema reaches a native responses seller unchanged beside an added effort', async () => {
+  const peer = makeEffortPeer('a', LISTS_EFFORTS)
+  peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-responses'] } } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  setReasoningEffort(proxy, 'medium')
+  let sent: SerializedHttpRequest | undefined
+  captureProxyRequests(proxy, (request) => { sent = request })
+  const body = (reasoning: string) => '{"model":"model-a","input":"hi","tools":[{"type":"function","name":"f","parameters":{"type":"object","properties":'
+    + `{"reasoning":{"type":"integer","maximum":9223372036854775807}}}}],"reasoning":${reasoning}}`
+  const response = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', rawBody: body('{"summary":"auto"}') }))
+  assert.equal(response.statusCode, 200, response.body)
+  assert.equal(sent!.path, '/v1/responses')
+  assert.equal(Buffer.from(sent!.body).toString('utf8'), body('{"effort":"medium","summary":"auto"}'))
+})
+
 test('the default effort survives translation from responses to chat', async () => {
   const peer = makeEffortPeer('a', LISTS_EFFORTS)
   const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())

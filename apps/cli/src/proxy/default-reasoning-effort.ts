@@ -72,11 +72,20 @@ function clientChoseReasoning(body: Record<string, unknown>): boolean {
   })
 }
 
+/** `request` with `member` inserted at byte `at`, right after an object's `{`; the client's other bytes stay as sent. */
+function withMember(request: SerializedHttpRequest, at: number, member: string, objectIsEmpty: boolean): SerializedHttpRequest {
+  const body = Buffer.concat([
+    request.body.subarray(0, at),
+    Buffer.from(objectIsEmpty ? member : `${member},`),
+    request.body.subarray(at),
+  ])
+  return { ...request, body, headers: withContentLength(request.headers, body.length) }
+}
+
 /**
  * `request` with `effort` added in `protocol`'s own field, or the same object when the client
- * already made a reasoning choice, the body is not a JSON object, or it cannot be written again.
- * The level goes in front of the client's own bytes, which stay as sent (a 64-bit `seed` would not
- * survive a rewrite). Only a Responses body with a `reasoning` object is written again.
+ * already made a reasoning choice or the body is not a JSON object. The body is never written
+ * again: that would round a number such as a 64-bit `seed`.
  */
 function addReasoningEffort(
   request: SerializedHttpRequest,
@@ -85,26 +94,21 @@ function addReasoningEffort(
 ): SerializedHttpRequest {
   const body = parseJsonObject(request.body)
   if (!body || clientChoseReasoning(body)) return request
-  let bytes: Uint8Array
+  const level = JSON.stringify(effort)
   if (!hasOwn(body, 'reasoning')) {
-    const member = JSON.stringify(protocol === 'openai-responses' ? { reasoning: { effort } } : { reasoning_effort: effort }).slice(1, -1)
-    const start = request.body.indexOf(0x7b) + 1 // after the body's opening brace
-    bytes = Buffer.concat([
-      request.body.subarray(0, start),
-      Buffer.from(Object.keys(body).length > 0 ? `${member},` : member),
-      request.body.subarray(start),
-    ])
-  } else {
-    const reasoning = body['reasoning']
-    if (protocol !== 'openai-responses' || !isPlainObject(reasoning) || hasOwn(reasoning, 'effort')) return request
-    try {
-      bytes = Buffer.from(JSON.stringify({ ...body, reasoning: { ...reasoning, effort } }))
-    } catch {
-      // Nested too deeply to serialise: the default is not worth failing the request for.
-      return request
-    }
+    return withMember(request, request.body.indexOf(0x7b) + 1, // after the body's `{`
+      protocol === 'openai-responses' ? `"reasoning":{"effort":${level}}` : `"reasoning_effort":${level}`, Object.keys(body).length === 0)
   }
-  return { ...request, body: bytes, headers: withContentLength(request.headers, bytes.length) }
+  const reasoning = body['reasoning']
+  if (protocol !== 'openai-responses' || !isPlainObject(reasoning) || hasOwn(reasoning, 'effort')) return request
+  // A nested object can have the same key, so each place is tried and the parser says which one is the
+  // request's own `reasoning`. Read as latin1, a character's index is its byte's.
+  for (const found of Buffer.from(request.body).toString('latin1').matchAll(/"reasoning"\s*:\s*\{/g)) {
+    const next = withMember(request, found.index + found[0].length, `"effort":${level}`, Object.keys(reasoning).length === 0)
+    const added = parseJsonObject(next.body)?.['reasoning']
+    if (isPlainObject(added) && added['effort'] === effort) return next
+  }
+  return request
 }
 
 /** The client format of a create request (`POST`, query and one trailing slash ignored), or null. */
