@@ -8,6 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
+- Gateway Docker image: `ghcr.io/antseed/gateway` runs the gateway and its buyer in one container, for linux/amd64 and linux/arm64, tagged with the CLI version inside. `deploy/gateway` adds a Docker Compose file that serves it over HTTPS through Caddy. See [Run a gateway with Docker](https://antseed.com/docs/gateway/docker/).
 - Buyer proxy: a translated stream that fails midway ends with `x-antseed-stream-error` and `x-antseed-stream-error-message` HTTP trailers, announced in a `Trailer` header, so the gateway and other HTTP clients can tell it from a complete answer.
 
 ### Changed
