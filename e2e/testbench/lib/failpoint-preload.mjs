@@ -1,6 +1,6 @@
 // Preloaded (NODE_OPTIONS=--import) into a cli-mode node only when the supervisor hands it a fail point file
 // (ANTSEED_TESTBENCH_FAILPOINTS_FILE). Installs the handler the payment code's fail points call
-// (packages/buyer-core/src/failpoints.ts); nothing in packages/ or apps/ can install one. The spec file is re-read
+// (packages/buyer-core/src/failpoints.ts); nothing in packages/, apps/ or plugins/ installs one. The spec file is re-read
 // when it changes, so a scenario arms a running node; a node from an older tree simply never calls the handler.
 import { appendFileSync, readFileSync, statSync, writeSync } from 'node:fs';
 import { crashBlocked, createFailpointRegistry, FAILPOINT_HANDLER_KEY, FailpointError, FAILPOINTS_FILE_ENV, failpointJournalPath, failpointSharedStatePath, normalizeFailpointSpec, parseJournal } from './failpoints.mjs';
@@ -20,12 +20,12 @@ if (specPath) {
   let checkedAt = -Infinity;
   let shared = null;
   let sharedReadAt = -Infinity;
-  /** The kill a crash rule put off (killAfterMs, killWhenDown): the process fires nothing else until it comes. */
+  /** The timer of a kill a crash rule put off (killWhenDown): the process fires nothing else until it comes. */
   let pendingKill = null;
 
   /**
    * The supervisor's shared crash state, asked only when a crash rule would trigger: is another node down, or a grace
-   * window running. Re-read at most every 50 ms, so a rule that asks on every hit (whenDown) costs one small read.
+   * window running. Re-read at most every 50 ms.
    */
   const others = () => {
     const now = Date.now();
@@ -53,11 +53,11 @@ if (specPath) {
     const delays = registry.delays();
     return Object.keys(delays).length ? { delays, ...(registry.spec()?.id !== undefined ? { spec: registry.spec().id } : {}) } : {};
   };
-  const ruleLabel = (rule) => `${rule.action}${rule.nth ? `@${rule.nth}` : ''}${rule.p !== undefined ? `~${Number(rule.p.toPrecision(3))}` : ''}${rule.keyed ? '(keyed)' : ''}${rule.killWhenDown ? `(kill once ${rule.killWhenDown} is down)` : ''}${rule.whenDown ? `(when ${rule.whenDown} is down)` : ''}`;
+  const ruleLabel = (rule) => `${rule.action}${rule.nth ? `@${rule.nth}` : ''}${rule.p !== undefined ? `~${Number(rule.p.toPrecision(3))}` : ''}${rule.keyed ? '(keyed)' : ''}${rule.killWhenDown ? `(kill once ${rule.killWhenDown} is down)` : ''}`;
 
-  const reload = () => {
+  const reload = (force = false) => {
     const now = Date.now();
-    if (now - checkedAt < RELOAD_EVERY_MS) return;
+    if (!force && now - checkedAt < RELOAD_EVERY_MS) return;
     checkedAt = now;
     const stat = statSync(specPath, { throwIfNoEntry: false });
     const next = stat ? `${stat.mtimeMs}:${stat.size}:${stat.ino}` : 'none';
@@ -95,9 +95,9 @@ if (specPath) {
       ...(trigger.skipped ? { skipped: trigger.skipped } : {}),
     };
     // A crash that comes after its point is journaled when it kills, so the line's time is the time of death.
-    const later = trigger.action === 'crash' && !trigger.skipped && (trigger.killAfterMs || trigger.killWhenDown);
+    const later = trigger.action === 'crash' && !trigger.skipped && trigger.killWhenDown;
     if (!trigger.quiet && !later) journal(entry);
-    say(`[Failpoint] ${name} hit=${hit} action=${trigger.action}${trigger.key !== undefined ? ` key=${trigger.key}` : ''}${trigger.skipped ? ` (skipped: ${trigger.skipped})` : ''}${trigger.killAfterMs ? ` (kill in ${trigger.killAfterMs} ms)` : ''}${trigger.killWhenDown ? ` (kill once ${trigger.killWhenDown} is down)` : ''}`);
+    say(`[Failpoint] ${name} hit=${hit} action=${trigger.action}${trigger.key !== undefined ? ` key=${trigger.key}` : ''}${trigger.skipped ? ` (skipped: ${trigger.skipped})` : ''}${trigger.killWhenDown ? ` (kill once ${trigger.killWhenDown} is down)` : ''}`);
     if (trigger.skipped) return null;
     if (trigger.action === 'crash') {
       const die = () => {
@@ -110,12 +110,15 @@ if (specPath) {
       };
       const triggeredAt = new Date().toISOString();
       // A crash that comes after its point: the node runs on, and nothing else fires in a process that is about to
-      // die. Either after a set time (a frame it just handed to its connection leaves), or once the shared state
-      // says another node is down (that node dies at the same payment step, when it gets there).
+      // die, until the shared state says another node is down (that node dies at the same payment step, when it gets there).
       if (later) {
-        pendingKill = trigger.killWhenDown
-          ? setInterval(() => { sharedReadAt = -Infinity; if (others().down.includes(trigger.killWhenDown)) die(); }, KILL_POLL_MS)
-          : setTimeout(die, trigger.killAfterMs);
+        pendingKill = setInterval(() => {
+          sharedReadAt = -Infinity;
+          if (!others().down.includes(trigger.killWhenDown)) return;
+          // An idle node may not have seen yet that its spec was cleared or replaced: that cancels the kill.
+          reload(true);
+          if (pendingKill) die();
+        }, KILL_POLL_MS);
         return null;
       }
       die();
@@ -138,6 +141,6 @@ if (specPath) {
   // How often each point was reached, for a node that stops gracefully: what the catalog's hit counts come from.
   process.on('exit', () => journal({ counts: registry.totals(), ...delayTotals() }));
   // An idle node reaches no point, so it would never notice a new spec: look for one on a timer too.
-  setInterval(reload, 1000).unref();
+  setInterval(() => reload(true), 1000).unref();
   reload();
 }

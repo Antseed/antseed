@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -210,5 +212,94 @@ describe('verdict', () => {
     assert.equal(applyCheckVerdict({ result: 'passed', checks: [{ name: 'a', ok: true }], knownIssues: [] }).result, 'passed');
     const errored = { result: 'error', error: 'boom', checks: [{ name: 'x', ok: false }] };
     assert.equal(applyCheckVerdict(errored).error, 'boom', 'an earlier verdict is kept');
+  });
+});
+
+describe('a slot another session takes', () => {
+  /** Runs a testbench script without blocking this process: it plays the other session's supervisor. */
+  function runAsync(script, home, ...args) {
+    return new Promise((resolveRun) => {
+      const child = spawn(process.execPath, [join(dirname(cli), script), ...args], { env: { ...process.env, ANTSEED_TESTBENCH_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let output = '';
+      for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => { output += chunk; });
+      child.on('close', (code) => resolveRun({ code, output }));
+    });
+  }
+
+  /** Another session's testbench, held by this process, with a control API that notes every request. */
+  async function otherSession(t, manifest = {}) {
+    const requests = [];
+    const server = createServer((request, response) => { requests.push(request.url); response.end('{"ok":true}'); }).listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    const bench = await fakeTestbench({ supervisor: ownProcessEntry(), ...manifest });
+    await writeFile(bench.paths.control, JSON.stringify({ url: `http://127.0.0.1:${server.address().port}`, token: 't' }));
+    return { ...bench, requests, lock: await readFile(bench.paths.lock, 'utf8') };
+  }
+
+  /**
+   * The same, but the slot looks free at first: it holds what a dead testbench left, a process that hands the slot to
+   * the other session when `up` cleans it up. So a run finds the slot free at its first look and taken at its second.
+   */
+  async function takenBetweenLooks(t) {
+    const other = await otherSession(t);
+    const { paths } = other;
+    const winner = { lock: other.lock, manifest: await readFile(paths.manifest, 'utf8') };
+    const leftover = spawn(process.execPath, ['-e', `
+      const { writeFileSync } = require('node:fs');
+      process.on('SIGTERM', () => { writeFileSync(process.env.LOCK, process.env.WINNER_LOCK); writeFileSync(process.env.MANIFEST, process.env.WINNER_MANIFEST); process.exit(0); });
+      setInterval(() => {}, 1000);
+      console.log('ready');`], { env: { ...process.env, LOCK: paths.lock, MANIFEST: paths.manifest, WINNER_LOCK: winner.lock, WINNER_MANIFEST: winner.manifest }, stdio: ['ignore', 'pipe', 'inherit'] });
+    t.after(() => leftover.kill('SIGKILL'));
+    await once(leftover.stdout, 'data');
+    const gone = { pid: 2 ** 22 + 1, startedAt: 'gone' };
+    await writeFile(paths.lock, JSON.stringify(gone));
+    await writeFile(paths.manifest, JSON.stringify({ ...JSON.parse(winner.manifest), supervisor: gone, anvil: ownProcessEntry(leftover.pid) }));
+    return other;
+  }
+
+  const untouched = async ({ requests, paths, lock }) => {
+    assert.deepEqual(requests, []);
+    assert.equal(await readFile(paths.lock, 'utf8'), lock);
+    assert.equal(JSON.parse(await readFile(paths.manifest, 'utf8')).running, true);
+  };
+
+  it('run --no-reuse is blocked by a running and by a starting testbench, and sends it nothing', async (t) => {
+    for (const manifest of [{}, { running: false, starting: true, starter: ownProcessEntry() }]) {
+      const other = await otherSession(t, manifest);
+      const run = await runAsync('cli.mjs', other.home, 'run', 'chat-basic', '--chain', 'local', '--no-reuse');
+      assert.equal(run.code, 2, run.output);
+      const report = await lastReport(other.paths);
+      assert.deepEqual([report.result, report.slotTaken], ['blocked', true]);
+      assert.match(report.error, /--no-reuse only runs on a testbench this run starts; left it alone/);
+      assert.deepEqual(other.requests, []);
+      assert.equal(await readFile(other.paths.lock, 'utf8'), other.lock);
+    }
+  });
+
+  it('run --no-reuse is blocked when the slot is taken between its two looks', async (t) => {
+    const other = await takenBetweenLooks(t);
+    const run = await runAsync('cli.mjs', other.home, 'run', 'chat-basic', '--chain', 'local', '--no-reuse');
+    assert.equal(run.code, 2, run.output);
+    const report = await lastReport(other.paths);
+    assert.deepEqual([report.result, report.slotTaken], ['blocked', true]);
+    await untouched(other);
+  });
+
+  it('a plain run reuses a testbench that took the slot between its two looks, and does not stop it', async (t) => {
+    const other = await takenBetweenLooks(t);
+    const run = await runAsync('cli.mjs', other.home, 'run', 'chat-basic', '--chain', 'local');
+    const report = await lastReport(other.paths);
+    assert.equal(report.reusedTestbench, true, run.output);
+    assert.ok(!other.requests.includes('/shutdown'), other.requests.join(' '));
+  });
+
+  it('a sweep ends without a scenario or a stop when its run finds the slot taken', async (t) => {
+    const other = await takenBetweenLooks(t);
+    const sweep = await runAsync('sweep.mjs', other.home, 'chat-basic', '--seeds', '1-3', '--chain', 'local');
+    assert.equal(sweep.code, 2, sweep.output);
+    assert.match(sweep.output, /Stopped after 0 of 3 seeds: the run for seed 1 found the slot taken by another session/);
+    assert.doesNotMatch(sweep.output, /Running scenario|seed 2/);
+    await untouched(other);
   });
 });

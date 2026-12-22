@@ -28,11 +28,11 @@ export async function run(tb) {
   console.log(`[failpoint] plan: correlated crash of ${line}`);
   const who = [CRASH_NODES.seller, CRASH_NODES.buyer];
   const armed = {};
-  for (const node of who) armed[node] = await tb.faults.failpoints(node, specs[node]);
-  const specIds = who.map((node) => armed[node].id);
   const gateFor = (crashes) => crashesGate({ crashes, ...LOAD });
   let crashes = [];
   try {
+    for (const node of who) armed[node] = await tb.faults.failpoints(node, specs[node]);
+    const specIds = who.map((node) => armed[node].id);
     await stressRun(tb, {
       load: { ...LOAD, failpointCrash: { who, specIds } },
       gate: gateFor(0),
@@ -40,7 +40,7 @@ export async function run(tb) {
         crashes = await tb.faults.waitForFailpointRestarts({ specIds, timeoutMs: RESTART_TIMEOUT_MS }).catch(() => tb.faults.failpointCrashes({ specIds }));
         // One more paid request once both are back: they must be able to go on with each other, not only to close.
         if (crashes.length && crashes.every((crash) => crash.restartedAt)) await warmUp(tb, undefined, 'after-restart');
-        for (const node of who) await tb.faults.clearFailpoints(node);
+        await tb.faults.clearFailpoints(who);
         return tb.withFailpointRestart({ ...run, gate: gateFor(crashesDuringLoad(crashes, run).length) }, crashes.filter((crash) => crash.restartedAt));
       },
       evidence: async () => {
@@ -64,6 +64,6 @@ export async function run(tb) {
       },
     });
   } finally {
-    for (const node of who) await tb.faults.clearFailpoints(node).catch(() => {});
+    await tb.faults.clearFailpoints(who).catch(() => {});
   }
 }

@@ -42,14 +42,13 @@ export function closePhaseSpec(closePlan, sellerPlan, { catalog = POINT_CATALOG 
 /**
  * Everything a crashes-and-delays run arms, from the run seed alone: `{ plan, specs: { '<who>': spec }, closeSpec }`
  * (`plan.close` is the close phase's). The same seed gives the same plan and specs in every run; `pnpm testbench plan`
- * prints it. `keyed: true` makes the crash rules of the points that carry a payment step's key decide by that step
- * instead of by the hit (allPointsSpec); the shipped scenarios decide by the hit.
+ * prints it.
  */
-export function crashesAndDelaysPlan(seed, { nodes, requests = CRASHES_AND_DELAYS_LOAD.requests, keyed = false }) {
+export function crashesAndDelaysPlan(seed, { nodes, requests = CRASHES_AND_DELAYS_LOAD.requests }) {
   const prng = (label) => createPrng(derive(seed, label));
   const drawn = drawCrashesAndDelaysPlan(prng('crashes-and-delays'), { nodes });
   const close = drawClosePhasePlan(prng('crashes-and-delays-close'));
-  const specs = Object.fromEntries(nodes.map((node) => [CRASH_NODES[node], armedSpec(seed, CRASH_NODES[node], crashesAndDelaysSpec(node, drawn[node], { requests, keyed }))]));
+  const specs = Object.fromEntries(nodes.map((node) => [CRASH_NODES[node], armedSpec(seed, CRASH_NODES[node], crashesAndDelaysSpec(node, drawn[node], { requests }))]));
   // Its own seed: the close phase's draws do not repeat the load phase's at the store points.
   const closeSpec = { ...closePhaseSpec(close, drawn.seller), seed: derive(seed, `failpoints:${CRASH_NODES.seller}:close`) };
   return { plan: { ...drawn, close }, specs, closeSpec };
@@ -73,8 +72,9 @@ export function crashesFiredLine(crashes, delays, closeCrashes = []) {
 
 /**
  * The run's evidence checks, from what the supervisor recorded (`crashes`, of this run's armings only, close phase
- * included) and what the nodes' journals hold for those armings (`journalCrashes`): at least one crash fired, and
- * every crash the journals hold was recorded by the supervisor and followed by a restart.
+ * included) and what the nodes' journals hold for those armings (`journalCrashes`): at least one crash fired, in the
+ * load or in the close phase, and every crash the journals hold was recorded by the supervisor and followed by a
+ * restart. Delays are counted in the metrics and never required.
  */
 export function crashesEvidence({ crashes, journalCrashes }) {
   const summary = crashes.map(({ who, point, hit, at, restartDelayMs, graceMs, restartedAt, restartError, overlapped }) => ({ who, point, hit, at, restartDelayMs, graceMs, restartedAt, ...(overlapped ? { overlapped } : {}), ...(restartError ? { restartError } : {}) }));
@@ -103,11 +103,10 @@ export async function crashesAndDelays(tb, { nodes }) {
   console.log(`[failpoint] plan: crashes and delays on ${line} ${JSON.stringify(plan)}`);
   await tb.event('crashes-and-delays-plan', { plan });
   const armed = {};
-  for (const node of nodes) armed[node] = await tb.faults.failpoints(CRASH_NODES[node], specs[CRASH_NODES[node]]);
   const who = nodes.map((node) => CRASH_NODES[node]);
-  const specIds = Object.values(armed).map((spec) => spec.id);
+  let specIds = [];
   let closeId = null;
-  const clear = async () => { for (const node of who) await tb.faults.clearFailpoints(node); };
+  const clear = () => tb.faults.clearFailpoints(who);
   const settled = (ids = specIds) => tb.faults.waitForFailpointRestarts({ specIds: ids, timeoutMs: RESTART_TIMEOUT_MS });
   const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
   const gateFor = (crashes) => crashesGate({ crashes, concurrency: CRASHES_AND_DELAYS_LOAD.concurrency, requests: CRASHES_AND_DELAYS_LOAD.requests });
@@ -119,6 +118,8 @@ export async function crashesAndDelays(tb, { nodes }) {
   // after a restart): kept so the oracle still runs, and failed as a check of its own in the evidence.
   let phaseError = null;
   try {
+    for (const node of nodes) armed[node] = await tb.faults.failpoints(CRASH_NODES[node], specs[CRASH_NODES[node]]);
+    specIds = Object.values(armed).map((spec) => spec.id);
     await stressRun(tb, {
       load: { ...CRASHES_AND_DELAYS_LOAD, failpointCrash: { who, specIds } },
       gate: gateFor(0),
@@ -197,7 +198,7 @@ export async function crashesAndDelays(tb, { nodes }) {
         console.log(`[failpoint] plan: crashes and delays on ${line} -> ${crashesFiredLine(crashes, delays, closeCrashes)} ${JSON.stringify({ plan, crashes, closeCrashes })}`);
         return [
           ...crashesEvidence({ crashes: recorded, journalCrashes }),
-          { name: 'after every restart a paid request went through, and the settle and close phase ran to its end', ok: phaseError === null, detail: { error: phaseError?.message ?? null } },
+          { name: 'after the load\'s crashes a paid request went through, and the settle and close phase ran without an error', ok: phaseError === null, detail: { error: phaseError?.message ?? null } },
         ];
       },
     });

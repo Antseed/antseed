@@ -22,8 +22,8 @@ function testbench(args, { quiet = false } = {}) {
 async function main() {
   const { scenario, seeds, runArgs } = parseSweepArgs(process.argv.slice(2));
   const slot = sweepSlotArgs(runArgs);
-  // Every seed needs a fresh testbench of its own. The sweep itself never stops one: a run stops what it started, and
-  // one whose run died first is stopped by the next run, or by its watchdog.
+  // Every seed needs a fresh testbench of its own: with --no-reuse a run only uses, and only stops, one it started. One
+  // whose run died is stopped by its watchdog; the sweep ends on finding it.
   const occupied = sweepSlotProblem((await testbench(['status', '--json', ...slot], { quiet: true })).output);
   if (occupied) throw new Error(`Not starting: ${occupied}`);
   const runs = [];
@@ -32,7 +32,7 @@ async function main() {
   let taken = null;
   for (const seed of seeds) {
     console.log(`[sweep] ${scenario} seed ${seed} (${runs.length + 1}/${seeds.length})`);
-    const { code, output } = await testbench(['run', scenario, '--seed', String(seed), ...runArgs]);
+    const { code, output } = await testbench(['run', scenario, '--seed', String(seed), '--no-reuse', ...runArgs]);
     const run = readRunOutput(seed, code, output);
     const report = run.report ? await readFile(run.report, 'utf8').then(JSON.parse).catch(() => null) : null;
     taken = sweepRunProblem(report, seed);

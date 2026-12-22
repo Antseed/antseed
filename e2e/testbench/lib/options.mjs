@@ -7,7 +7,7 @@ export const CHAIN_TARGETS = new Set(['fork', 'local', 'mainnet']);
 export const DEFAULT_RUN_TIMEOUT_SECONDS = 1800;
 export const COMMANDS = new Set(['up', 'down', 'status', 'desktop', 'run', 'logs', 'list', 'scenarios', 'plan', 'report', 'share', 'mainnet', 'help']);
 const VALUE_FLAGS = { '--seller-tree': 'sellerTree', '--buyer-tree': 'buyerTree', '--config': 'config', '--deposit-usdc': 'depositUsdc', '--block': 'block', '--slot': 'slot', '--scenario': 'scenario', '--timeout': 'timeout', '--env-file': 'envFile', '--port': 'port', '--host': 'host', '--chain': 'chain', '--mode': 'mode', '--idle': 'idle', '--seed': 'seed', '--run-timeout': 'runTimeout', '--contracts': 'contracts' };
-const BOOL_FLAGS = { '--live': 'live', '--verbose': 'verbose', '--json': 'json', '--env': 'env', '--follow': 'follow', '--keep': 'keep', '--force': 'force', '--strict': 'strict', '--serve': 'serve', '--trace': 'trace', '--open': 'open', '--stop': 'stop', '--fresh': 'fresh', '--no-tailscale': 'noTailscale', '--real-funds': 'realFunds', '--dev': 'dev', '--budgets': 'budgets', '--help': 'help', '-h': 'help' };
+const BOOL_FLAGS = { '--live': 'live', '--verbose': 'verbose', '--json': 'json', '--env': 'env', '--follow': 'follow', '--keep': 'keep', '--force': 'force', '--strict': 'strict', '--serve': 'serve', '--trace': 'trace', '--open': 'open', '--stop': 'stop', '--fresh': 'fresh', '--no-tailscale': 'noTailscale', '--real-funds': 'realFunds', '--dev': 'dev', '--budgets': 'budgets', '--no-reuse': 'noReuse', '--help': 'help', '-h': 'help' };
 
 export function parseArgs(argv, env = process.env) {
   const args = argv.filter((arg) => arg !== '--');
@@ -62,6 +62,7 @@ export function parseArgs(argv, env = process.env) {
     if (!(/^\d+$/.test(options.runTimeout) && Number(options.runTimeout) > 0)) throw new Error('--run-timeout must be a positive number of seconds');
   }
   if (command === 'run') options.runTimeout = Number(options.runTimeout ?? DEFAULT_RUN_TIMEOUT_SECONDS);
+  if (options.noReuse && command !== 'run') throw new Error('--no-reuse is only for pnpm testbench run');
   if (options.budgets && command !== 'run') throw new Error('--budgets is only for pnpm testbench run');
   if (command === 'run' && env.ANTSEED_TESTBENCH_BUDGETS === '1') options.budgets = true;
   if (command === 'plan') {
@@ -118,6 +119,7 @@ export const HELP = `pnpm testbench <command> [options]
             --budgets also fail on topology.budgets (recorded either way; ANTSEED_TESTBENCH_BUDGETS=1 sets it)
             --trace   also record a Playwright trace of desktop scenarios (large; npx playwright show-trace)
             --seed N  the run seed (0-4294967295, default random); a running testbench keeps the seed it started with
+            --no-reuse  run only on a testbench this run starts: blocked when the slot is held (what a sweep uses)
             --run-timeout SECONDS  fail the run as a timeout after this long (default 1800)
   desktop   Attach-only Electron desktop to this testbench's buyer
   mainnet   Full desktop with its own buyer from this worktree on the REAL network, paying from the test

@@ -27,6 +27,7 @@ import { cliFailpointOutcome, createCliRunner } from '../lib/cli-run.mjs';
 import { parseArgs } from '../lib/options.mjs';
 import { createTestbenchApi } from '../lib/tb.mjs';
 import { assertScenarioSupported, normalizeTopology, topologyFingerprint, validateScenarioModule } from '../lib/topology.mjs';
+import { run as runCorrelated } from '../scenarios/stress/stress-crashes-correlated.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '../../..');
@@ -49,7 +50,7 @@ function codeFiles(dir, out = []) {
 }
 
 describe('fail points are inert in production', () => {
-  it('only failpoints.ts names the handler key, so nothing in packages/, apps/ or plugins/ can install a handler', () => {
+  it('only failpoints.ts names the handler key: nothing in packages/, apps/ or plugins/ installs a handler', () => {
     const mentions = [];
     for (const root of ['packages', 'apps', 'plugins']) {
       for (const file of codeFiles(join(repo, root))) {
@@ -65,7 +66,7 @@ describe('fail points are inert in production', () => {
 
   it('failpoints.ts exports no way to install a handler and reads no environment', () => {
     const exported = [...failpointsSource.matchAll(/^export (?:const|function|type|class|async function) (\w+)/gm)].map((match) => match[1]);
-    assert.deepEqual(exported.sort(), ['FAILPOINTS', 'FailpointName', 'hitFailpoint', 'hitFailpointSync']);
+    assert.deepEqual(exported.sort(), ['FAILPOINTS', 'FailpointName', 'failpointsArmed', 'hitFailpoint', 'hitFailpointSync']);
     assert.doesNotMatch(failpointsSource, /process\.|import\.meta|require\(|from 'node:/);
     // The key is only ever read.
     assert.doesNotMatch(failpointsSource, /\[HANDLER_KEY\]\s*=[^=]/);
@@ -83,7 +84,7 @@ describe('fail points are inert in production', () => {
       const [area, ...rest] = name.split('.');
       // Chain and buyer send points are spelled with a template (`chain.${op}.before-send`); the rest literally.
       const literal = text.includes(`'${name}'`);
-      const templated = (area === 'chain' && text.includes(`\`chain.\${failpointOp}.${rest.at(-1)}\``)) || (area === 'buyer' && text.includes(`\`buyer.\${kind}.${rest.at(-1)}\``));
+      const templated = (area === 'chain' && text.includes(`\`chain.\${op}.${rest.at(-1)}\``)) || (area === 'buyer' && text.includes(`\`buyer.\${kind}.${rest.at(-1)}\``));
       assert.ok(literal || templated, `${name} is declared but never reached`);
     }
   });
@@ -145,15 +146,6 @@ describe('fail point spec', () => {
     assert.throws(withSetting({ restartDelayMs: [0, 120_001] }), /restartDelayMs/);
     assert.throws(withSetting({ maxCrashs: 2 }), /unknown settings: maxCrashs/);
     assert.throws(withSetting({ graceMs: -1 }), (error) => error.statusCode === 400);
-  });
-
-  it('a crash rule may wait for another node to be down; nothing else takes whenDown', () => {
-    const points = { 'store.before-write': { action: 'crash', whenDown: 'buyer', count: 1 }, 'store.after-write': { action: 'crash', whenDown: 'seller:fast-1' } };
-    assert.deepEqual(normalizeFailpointSpec({ points }).points, points);
-    const point = (rule) => () => normalizeFailpointSpec({ points: { 'store.before-write': rule } });
-    assert.throws(point({ action: 'error', whenDown: 'buyer' }), /whenDown names the node/);
-    assert.throws(point({ action: 'crash', whenDown: 'anvil' }), /whenDown names the node/);
-    assert.throws(point({ action: 'crash', whenDown: true }), /whenDown/);
   });
 });
 
@@ -314,25 +306,10 @@ describe('fail point registry', () => {
     assert.deepEqual([later.hit('store.before-write', { others: blocked }).trigger, later.hit('store.before-write', { others: free }).trigger?.action], [null, 'crash']);
   });
 
-  it('ignoreOthers and whenDown take a crash out of the one-node-down rule', () => {
-    const blocked = () => ({ blocked: true, down: ['buyer'] });
-    const graceOnly = () => ({ blocked: true, down: [] });
-    const free = () => ({ blocked: false, down: [] });
+  it('ignoreOthers takes a crash out of the one-node-down rule', () => {
     const ignoring = createFailpointRegistry();
     ignoring.arm(normalizeFailpointSpec({ id: 'a', ignoreOthers: true, points: { 'store.before-write': { action: 'crash' } } }));
-    assert.equal(ignoring.hit('store.before-write', { others: blocked }).trigger.action, 'crash');
-    // whenDown: only while that very node is down, whatever else the state says.
-    const follower = () => { const registry = createFailpointRegistry(); registry.arm(normalizeFailpointSpec({ id: 'a', maxCrashes: 1, points: { 'store.before-write': { action: 'crash', whenDown: 'buyer', count: 1 }, 'store.after-write': { action: 'crash', whenDown: 'buyer', count: 1 } } })); return registry; };
-    assert.equal(follower().hit('store.before-write', { others: free }).trigger, null);
-    assert.equal(follower().hit('store.before-write', { others: graceOnly }).trigger, null);
-    assert.equal(follower().hit('store.before-write', { others: () => ({ blocked: true, down: ['seller:other'] }) }).trigger, null);
-    const both = follower();
-    assert.equal(both.hit('store.after-write', { others: free }).trigger, null);
-    assert.equal(both.hit('store.after-write', { others: blocked }).trigger.action, 'crash');
-    // Once per arming: the restarted follower (its crash is in the journal) does not die again while the other is still down.
-    const again = createFailpointRegistry();
-    again.arm(normalizeFailpointSpec({ id: 'a', maxCrashes: 1, points: { 'store.before-write': { action: 'crash', whenDown: 'buyer', count: 1 } } }), [{ pid: 1, point: 'store.after-write', hit: 2, action: 'crash', spec: 'a' }]);
-    assert.equal(again.hit('store.before-write', { others: blocked }).trigger, null);
+    assert.equal(ignoring.hit('store.before-write', { others: () => ({ blocked: true, down: ['buyer'] }) }).trigger.action, 'crash');
   });
 
   it('a p crash rule has no cap of its own: it can kill every life of the node, another draw each', () => {
@@ -397,20 +374,18 @@ describe('fail point registry', () => {
     assert.deepEqual([plain.hit('store.before-write', { key: 'a' }).trigger, plain.hit('store.before-write', { key: 'a' }).trigger], [null, { action: 'error' }]);
   });
 
-  it('a keyed crash carries its key and its delay to the kill, is held back by the shared state, and can then fire on another key', () => {
+  it('a keyed crash carries its key to the kill, is held back by the shared state, and can then fire on another key', () => {
     const registry = createFailpointRegistry();
-    registry.arm(normalizeFailpointSpec({ seed: 1, id: 'k', maxCrashes: 2, points: { 'buyer.spending-auth.after-send': { action: 'crash', p: 1, keyed: true, group: 'spending-auth', killAfterMs: 100 } } }));
+    registry.arm(normalizeFailpointSpec({ seed: 1, id: 'k', maxCrashes: 2, points: { 'buyer.spending-auth.after-send': { action: 'crash', p: 1, keyed: true, group: 'spending-auth' } } }));
     assert.equal(registry.hit('buyer.spending-auth.after-send', { key: 'a', others: () => ({ blocked: true, down: ['seller:seller'] }) }).trigger, null);
-    assert.deepEqual(registry.hit('buyer.spending-auth.after-send', { key: 'b' }).trigger, { action: 'crash', key: 'b', killAfterMs: 100 });
+    assert.deepEqual(registry.hit('buyer.spending-auth.after-send', { key: 'b' }).trigger, { action: 'crash', key: 'b' });
     const rule = (extra) => () => normalizeFailpointSpec({ points: { 'buyer.spending-auth.after-send': { action: 'crash', ...extra } } });
     assert.throws(rule({ keyed: true }), /a keyed rule decides per key with p/);
     assert.throws(rule({ keyed: true, p: 0.1, nth: 3 }), /takes no nth/);
     assert.throws(rule({ keyed: 'yes', p: 0.1 }), /keyed must be true or false/);
     assert.throws(rule({ p: 0.1, group: 'spending-auth' }), /group names what a keyed rule hashes/);
     assert.throws(rule({ p: 0.1, keyed: true, group: 'Not A Group' }), /group/);
-    assert.throws(rule({ killAfterMs: 1001 }), /killAfterMs is for a crash: 0\.\.1000/);
-    assert.throws(() => normalizeFailpointSpec({ points: { 'store.before-write': { action: 'error', killAfterMs: 5 } } }), /killAfterMs is for a crash/);
-    assert.deepEqual(normalizeFailpointSpec({ points: { 'store.before-write': { action: 'crash', p: 0.5, keyed: true, group: 'g', killAfterMs: 50 } } }).points['store.before-write'], { action: 'crash', p: 0.5, keyed: true, group: 'g', killAfterMs: 50 });
+    assert.deepEqual(normalizeFailpointSpec({ points: { 'store.before-write': { action: 'crash', p: 0.5, keyed: true, group: 'g' } } }).points['store.before-write'], { action: 'crash', p: 0.5, keyed: true, group: 'g' });
   });
 
   it('a delay on a sync point is reported as skipped', () => {
@@ -747,8 +722,6 @@ describe('fail point plans', () => {
     assert.deepEqual(plan, { seed: derive(5, 'crashes-correlated'), group: 'spending-auth', p: 0.06, buyerPoint: 'buyer.spending-auth.after-send', sellerPoint: 'seller.spending-auth.after-verify' });
     assert.deepEqual(drawCorrelatedCrash(5), plan);
     assert.notEqual(drawCorrelatedCrash(6).seed, plan.seed);
-    // Both points carry the SpendingAuth's key in the payment code.
-    assert.ok(POINT_CATALOG[plan.buyerPoint].keyed && POINT_CATALOG[plan.sellerPoint].keyed);
     const specs = correlatedCrashSpecs(plan, { seller: 'seller:seller', buyer: 'buyer' });
     const buyer = normalizeFailpointSpec(specs.buyer);
     const seller = normalizeFailpointSpec(specs.seller);
@@ -780,32 +753,25 @@ describe('fail point plans', () => {
     assert.equal(keys.every((key) => restarted.hit(plan.sellerPoint, { sync: true, key }).trigger === null), true);
     const rule = (extra) => () => normalizeFailpointSpec({ points: { 'store.before-write': { action: 'crash', ...extra } } });
     assert.throws(rule({ killWhenDown: 'anvil' }), /killWhenDown names the node/);
-    assert.throws(rule({ killWhenDown: 'buyer', killAfterMs: 5 }), /goes with neither killAfterMs nor whenDown/);
     assert.throws(() => normalizeFailpointSpec({ points: { 'store.before-write': { action: 'error', killWhenDown: 'buyer' } } }), /killWhenDown/);
   });
 
-  it('the catalog marks as keyed exactly the points whose call site passes a key, and the plan can decide by it', () => {
+  it('the payment steps, and no chain or store point, pass a key, built from two values the call site already holds', () => {
     const text = ['packages/buyer-core/src', 'packages/node/src'].flatMap((dir) => codeFiles(join(repo, dir))).filter((file) => !/\.test\.ts$/.test(file) && !/failpoints\.ts$/.test(file)).map((file) => readFileSync(file, 'utf8')).join('\n');
     const calls = [...text.matchAll(/hitFailpoint(?:Sync)?\((['`])([^'`]+)\1(,\s*`[^`]+`)?\)/g)].map((match) => ({ name: match[2], keyed: Boolean(match[3]), key: match[3] ?? '' }));
     assert.ok(calls.length >= 14, `found ${calls.length} call sites`);
+    const keyed = new Set();
     for (const call of calls) {
       const points = call.name.includes('${') ? Object.keys(POINT_CATALOG).filter((point) => new RegExp(`^${call.name.replace(/[.]/g, '\\.').replace(/\$\{[^}]+\}/g, '[a-z-]+')}$`).test(point)) : [call.name];
       assert.ok(points.length >= 1, call.name);
-      for (const point of points) assert.equal(Boolean(POINT_CATALOG[point].keyed), call.keyed, `${point} keyed`);
+      for (const point of points) assert.equal(/^(chain|store)\./.test(point), !call.keyed, `${point} key`);
+      if (call.keyed) points.forEach((point) => keyed.add(point));
       // A key is a template of two values the call site already holds: no call, no await, nothing else built.
       if (call.keyed) assert.match(call.key, /^,\s*`\$\{[\w.]+\}:\$\{[\w.]+\}`$/, call.name);
     }
-    assert.equal(Object.entries(POINT_CATALOG).filter(([, entry]) => entry.keyed).every(([point]) => !/^(chain|store)\./.test(point)), true);
-    // Offered in the crashes-and-delays plan: with `keyed`, the keyed points decide per payment step, the others per hit.
-    const sellerPlan = drawCrashesAndDelaysPlan(createPrng(3)).seller;
-    const byHit = crashesAndDelaysSpec('seller', sellerPlan, { requests: 480 }).points;
-    const byStep = normalizeFailpointSpec(crashesAndDelaysSpec('seller', sellerPlan, { requests: 480, keyed: true })).points;
-    for (const { point, keyed } of pointsOfNode('seller')) {
-      const [hitRule, stepRule] = [[byHit[point]].flat().at(-1), [byStep[point]].flat().at(-1)];
-      assert.deepEqual(stepRule, keyed ? { ...hitRule, keyed: true } : hitRule, point);
-    }
-    assert.equal(Object.values(byHit).flat().some((rule) => rule.keyed), false);
-    assert.deepEqual(crashesAndDelaysPlan(4, { nodes: ['seller'], keyed: true }).specs['seller:seller'].points['seller.spending-auth.after-verify'].keyed, true);
+    // The correlated crash decides by the key at both of its points.
+    const { buyerPoint, sellerPoint } = drawCorrelatedCrash(1);
+    assert.ok(keyed.has(buyerPoint) && keyed.has(sellerPoint), [...keyed].join(' '));
   });
 
   it('the run\'s lines and evidence say what was armed and what fired', () => {
@@ -1216,63 +1182,36 @@ describe('fail point preload', () => {
     });
   });
 
-  it('a whenDown crash fires only once the shared state names that node down', async () => {
-    await withDir(async (specPath, journalPath) => {
-      await writeFile(specPath, JSON.stringify({ id: 'w', seed: 1, maxCrashes: 1, points: { 'store.before-write': { action: 'crash', whenDown: 'buyer', count: 1 } } }));
-      const script = `
-        import { writeFileSync } from 'node:fs';
-        const h = ${HANDLER};
-        const started = Date.now();
-        setTimeout(() => writeFileSync(process.env.STATE, JSON.stringify({ down: { buyer: new Date().toISOString() }, graceUntil: null })), 400);
-        for (;;) { h.hitSync('store.before-write'); console.log(Date.now() - started); await new Promise((resolve) => setTimeout(resolve, 20)); }`;
-      const result = await runWithPreload(script, { [FAILPOINTS_FILE_ENV]: specPath, STATE: failpointSharedStatePath(specPath) });
-      assert.equal(result.signal, 'SIGKILL', result.stderr);
-      const survivedUntil = Number(result.stdout.trim().split('\n').at(-1));
-      // Alive while the buyer was up; dead within a few hits of the state change (it is re-read every 50 ms).
-      assert.ok(survivedUntil >= 350 && survivedUntil <= 700, `last store write survived at ${survivedUntil} ms`);
-      assert.match(result.stderr, /armed store\.before-write=crash\(when buyer is down\)/);
-      assert.equal(crashesInJournal(await journalOf(journalPath), 'w').length, 1);
-    });
-  });
-
   it('the handler passes the key of a hit on: a keyed crash is journaled with its key, and an unkeyed hit never fires it', async () => {
     await withDir(async (specPath, journalPath) => {
-      await writeFile(specPath, JSON.stringify({ id: 'k', seed: 4, points: { 'seller.spending-auth.after-verify': { action: 'crash', p: 1, keyed: true, killAfterMs: 150 }, 'buyer.spending-auth.after-sign': { action: 'error', p: 1, keyed: true } } }));
+      await writeFile(specPath, JSON.stringify({ id: 'k', seed: 4, points: { 'seller.spending-auth.after-verify': { action: 'crash', p: 1, keyed: true }, 'buyer.spending-auth.after-sign': { action: 'error', p: 1, keyed: true } } }));
       const script = `
         const h = ${HANDLER};
         h.hitSync('seller.spending-auth.after-verify');
         console.log('unkeyed survived');
         console.log(await Promise.resolve().then(() => h.hit('buyer.spending-auth.after-sign', '0xc:5')).then(() => 'resolved', (error) => error.name));
-        process.stdout.write('before ' + Date.now() + '\\n');
         h.hitSync('seller.spending-auth.after-verify', '0xc:7');
-        console.log('ran on');
-        // A process that is about to die fires nothing more: this keyed error rule would throw.
-        console.log(await Promise.resolve().then(() => h.hit('buyer.spending-auth.after-sign', '0xc:9')).then(() => 'resolved', (error) => error.name));
-        await new Promise((resolve) => setTimeout(resolve, 5000));
         console.log('outlived the kill');`;
-      const started = Date.now();
       const result = await runWithPreload(script, { [FAILPOINTS_FILE_ENV]: specPath });
-      const lines = result.stdout.trim().split('\n');
-      assert.deepEqual([result.signal, lines.slice(0, 2), lines.slice(3)], ['SIGKILL', ['unkeyed survived', 'FailpointError'], ['ran on', 'resolved']], result.stderr);
+      assert.deepEqual([result.signal, result.stdout], ['SIGKILL', 'unkeyed survived\nFailpointError\n'], result.stderr);
       assert.match(result.stderr, /armed seller\.spending-auth\.after-verify=crash~1\(keyed\)/);
       assert.match(result.stderr, /seller\.spending-auth\.after-verify hit=2 action=crash key=0xc:7/);
       const crash = crashesInJournal(await journalOf(journalPath), 'k')[0];
       assert.deepEqual([crash.point, crash.key, crash.hit], ['seller.spending-auth.after-verify', '0xc:7', 2]);
-      // The kill came 150 ms after the point, not at it and not much later.
-      const outlived = Date.now() - Number(lines[2].split(' ')[1]);
-      assert.ok(Date.now() - started >= 150 && outlived >= 140 && outlived < 3000, `${outlived} ms`);
       assert.equal((await journalOf(journalPath)).filter((entry) => entry.action).length, 2);
     });
   });
 
   it('a killWhenDown crash marks the step at its point and kills once the shared state names the other node down', async () => {
     await withDir(async (specPath, journalPath) => {
-      await writeFile(specPath, JSON.stringify({ id: 'w', seed: 4, maxCrashes: 1, ignoreOthers: true, points: { 'buyer.spending-auth.after-send': { action: 'crash', p: 1, keyed: true, killWhenDown: 'seller:seller' } } }));
+      await writeFile(specPath, JSON.stringify({ id: 'w', seed: 4, maxCrashes: 1, ignoreOthers: true, points: { 'buyer.spending-auth.after-send': { action: 'crash', p: 1, keyed: true, killWhenDown: 'seller:seller' }, 'store.before-write': { action: 'error' } } }));
       const script = `
         import { writeFileSync } from 'node:fs';
         const h = ${HANDLER};
         const started = Date.now();
         h.hitSync('buyer.spending-auth.after-send', '0xc:7');
+        // A process that is about to die fires nothing more: this error rule would throw.
+        h.hitSync('store.before-write');
         console.log('marked');
         setTimeout(() => writeFileSync(process.env.STATE, JSON.stringify({ down: { 'seller:seller': new Date().toISOString() }, graceUntil: null })), 400);
         setInterval(() => console.log(Date.now() - started), 20);`;
@@ -1291,23 +1230,24 @@ describe('fail point preload', () => {
     });
   });
 
-  it('a put-off kill goes with its spec: after a clear the process survives the other node\'s death, and the next spec fires', async () => {
-    for (const later of [{ killWhenDown: 'seller:seller' }, { killAfterMs: 900 }]) {
+  it('a put-off kill goes with its spec: an idle node whose spec was cleared or replaced survives the other node\'s death, and the next spec fires', async () => {
+    for (const next of [{ points: {} }, { id: 'other', points: { 'store.after-write': { action: 'error' } } }]) {
       await withDir(async (specPath) => {
-        await writeFile(specPath, JSON.stringify({ id: 'old', seed: 4, ignoreOthers: true, points: { 'buyer.spending-auth.after-send': { action: 'crash', ...later } } }));
+        await writeFile(specPath, JSON.stringify({ id: 'old', seed: 4, ignoreOthers: true, points: { 'buyer.spending-auth.after-send': { action: 'crash', killWhenDown: 'seller:seller' } } }));
+        // No hit after the kill was put off: nothing but the kill itself makes the node look at its spec again.
         const script = `
           import { renameSync, writeFileSync } from 'node:fs';
           const h = ${HANDLER};
           const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-          const arm = async (spec) => { writeFileSync(process.env.SPEC + '.tmp', JSON.stringify(spec)); renameSync(process.env.SPEC + '.tmp', process.env.SPEC); await wait(300); h.hitSync('store.after-write'); };
+          const arm = async (spec) => { writeFileSync(process.env.SPEC + '.tmp', JSON.stringify(spec)); renameSync(process.env.SPEC + '.tmp', process.env.SPEC); await wait(300); };
           h.hitSync('buyer.spending-auth.after-send', '0xc:7');
-          await arm({ points: {} });
+          await arm(JSON.parse(process.env.NEXT));
           writeFileSync(process.env.STATE, JSON.stringify({ down: { 'seller:seller': new Date().toISOString() }, graceUntil: null }));
-          await wait(800);
+          await wait(400);
           console.log('survived');
           await arm({ id: 'new', points: { 'store.before-write': { action: 'error' } } });
           try { h.hitSync('store.before-write'); console.log('nothing fired'); } catch (error) { console.log(error.name); }`;
-        const result = await runWithPreload(script, { [FAILPOINTS_FILE_ENV]: specPath, SPEC: specPath, STATE: failpointSharedStatePath(specPath) });
+        const result = await runWithPreload(script, { [FAILPOINTS_FILE_ENV]: specPath, SPEC: specPath, STATE: failpointSharedStatePath(specPath), NEXT: JSON.stringify(next) });
         assert.deepEqual([result.signal, result.stdout], [null, 'survived\nFailpointError\n'], result.stderr);
       });
     }
@@ -1450,6 +1390,19 @@ async function withTb({ proxyUrl = 'http://127.0.0.1:1', control, seed = 0 }, te
 const CLEAN_HEALTH = { unexpectedExits: [], forcedStops: [], unhandledRejections: [], failpointCrashes: [] };
 
 describe('fail points in the scenario API', () => {
+  it('a scenario whose second arming fails disarms both nodes, also when the first clear fails', async () => {
+    const calls = [];
+    const control = {
+      setFailpoints: async (who, spec) => { calls.push(`arm ${who}`); if (who === 'buyer') throw new Error('arming failed'); return { spec: { ...spec, id: '1' } }; },
+      clearFailpoints: async (who) => { calls.push(`clear ${who}`); if (who === 'seller:seller') throw new Error('clearing failed'); },
+    };
+    await withTb({ control, seed: 1 }, async (tb) => {
+      await assert.rejects(runCorrelated(tb), /arming failed/);
+      assert.deepEqual(calls, ['arm seller:seller', 'arm buyer', 'clear seller:seller', 'clear buyer']);
+      await assert.rejects(tb.faults.clearFailpoints(['seller:seller', 'buyer']), /clearing failed/);
+    });
+  });
+
   it('runLoad asks `hold` before every request and waits for what it returns', async () => {
     let down = false;
     const server = await flakyServer(() => down);
@@ -1753,19 +1706,17 @@ describe('a sweep and a testbench that is already running', () => {
     // A compatible testbench that is up would be reused with its own seed.
     assert.match(sweepSlotProblem(JSON.stringify({ running: true, manifest: { name: 'wt-example', seed: 7 } })), /wt-example is already running/);
     assert.equal(sweepSlotProblem(`[testbench] Note: something\n${JSON.stringify({ name: 'wt-example', running: false }, null, 2)}\n`), null);
+    // One that is still starting, or stopping, is not running yet but holds the slot.
+    assert.match(sweepSlotProblem(JSON.stringify({ name: 'wt-example', running: false, lock: 'held' })), /wt-example is already running, starting or stopping/);
     assert.match(sweepSlotProblem('not json'), /could not read/);
     assert.match(sweepSlotProblem('{}'), /already running/);
   });
-  it('does not take the word of a run that landed on another session\'s testbench', () => {
-    assert.equal(sweepRunProblem({ seed: 3, reusedTestbench: false }, 3), null);
-    // No report: the run ended before it had a testbench, which its own result says.
+  it('ends when a run found the slot taken; a run blocked for another reason is a failed seed', () => {
+    assert.match(sweepRunProblem({ seed: 3, result: 'blocked', slotTaken: true }, 3), /seed 3 found the slot taken by another session/);
+    assert.equal(sweepRunProblem({ seed: 3, result: 'blocked', error: 'not built' }, 3), null);
+    assert.equal(sweepRunProblem({ seed: 3, result: 'failed' }, 3), null);
+    // No report: the run ended before it had one, which its own result says.
     assert.equal(sweepRunProblem(null, 3), null);
-    assert.match(sweepRunProblem({ seed: 3, reusedTestbench: true }, 3), /did not start itself/);
-    assert.match(sweepRunProblem({ seed: 9, reusedTestbench: false }, 3), /did not start itself/);
-  });
-
-  it('never stops a testbench: only the run that started one does', () => {
-    assert.doesNotMatch(readFileSync(join(here, '../sweep.mjs'), 'utf8'), /'down'/);
   });
 
   it('asks about the slot its runs use', () => {

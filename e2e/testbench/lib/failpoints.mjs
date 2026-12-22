@@ -23,9 +23,7 @@ const buyer = { nodes: ['buyer'] };
  * the local chain: the warm-up request and 160 requests 16-way on a 0.25 USDC reserve, counted 5 s after the load);
  * a drawn `nth` stays well inside it. The settle and close points were each reached once by the seller when the
  * channel then settled and closed, with one more store write on the seller and three on the buyer. Names must match
- * FAILPOINTS in buyer-core (test/failpoints.test.mjs). `keyed` marks the points whose call site passes the payment
- * step as a key, `<channel id>:<cumulative amount>` (the SpendingAuth's amount, the NeedAuth's required amount, the
- * seller's spend after a response, a top-up's new ceiling): a `keyed` rule can decide by it.
+ * FAILPOINTS in buyer-core (test/failpoints.test.mjs).
  */
 export const POINT_CATALOG = {
   'store.before-write': { nodes: ['seller', 'buyer'], sync: true, phase: 'load', hits: { seller: 275, buyer: 388 } },
@@ -48,17 +46,17 @@ export const POINT_CATALOG = {
   'chain.withdraw.before-send': { ...buyer, phase: 'exit' },
   'chain.withdraw.after-send': { ...buyer, phase: 'exit' },
   'chain.withdraw.after-receipt': { ...buyer, phase: 'exit' },
-  'seller.response.after-cost-recorded': { ...seller, sync: true, keyed: true, phase: 'load', hits: { seller: 161 } },
-  'seller.need-auth.before-send': { ...seller, sync: true, keyed: true, phase: 'load', hits: { seller: 210 } },
-  'seller.need-auth.after-send': { ...seller, sync: true, keyed: true, phase: 'load', hits: { seller: 210 } },
-  'seller.spending-auth.after-verify': { ...seller, sync: true, keyed: true, phase: 'load', hits: { seller: 105 } },
-  'seller.spending-auth.after-store': { ...seller, sync: true, keyed: true, phase: 'load', hits: { seller: 105 } },
-  'seller.top-up.after-verify': { ...seller, sync: true, keyed: true, phase: 'load', hits: { seller: 10 } },
-  'buyer.spending-auth.after-sign': { ...buyer, keyed: true, phase: 'load', hits: { buyer: 212 } },
-  'buyer.spending-auth.before-send': { ...buyer, sync: true, keyed: true, phase: 'load', hits: { buyer: 212 } },
-  'buyer.spending-auth.after-send': { ...buyer, sync: true, keyed: true, phase: 'load', hits: { buyer: 212 } },
-  'buyer.reserve-auth.before-send': { ...buyer, sync: true, keyed: true, phase: 'load', hits: { buyer: 11 } },
-  'buyer.reserve-auth.after-send': { ...buyer, sync: true, keyed: true, phase: 'load', hits: { buyer: 11 } },
+  'seller.response.after-cost-recorded': { ...seller, sync: true, phase: 'load', hits: { seller: 161 } },
+  'seller.need-auth.before-send': { ...seller, sync: true, phase: 'load', hits: { seller: 210 } },
+  'seller.need-auth.after-send': { ...seller, sync: true, phase: 'load', hits: { seller: 210 } },
+  'seller.spending-auth.after-verify': { ...seller, sync: true, phase: 'load', hits: { seller: 105 } },
+  'seller.spending-auth.after-store': { ...seller, sync: true, phase: 'load', hits: { seller: 105 } },
+  'seller.top-up.after-verify': { ...seller, sync: true, phase: 'load', hits: { seller: 10 } },
+  'buyer.spending-auth.after-sign': { ...buyer, phase: 'load', hits: { buyer: 212 } },
+  'buyer.spending-auth.before-send': { ...buyer, sync: true, phase: 'load', hits: { buyer: 212 } },
+  'buyer.spending-auth.after-send': { ...buyer, sync: true, phase: 'load', hits: { buyer: 212 } },
+  'buyer.reserve-auth.before-send': { ...buyer, sync: true, phase: 'load', hits: { buyer: 11 } },
+  'buyer.reserve-auth.after-send': { ...buyer, sync: true, phase: 'load', hits: { buyer: 11 } },
 };
 
 /** What an `error` action throws from the point. */
@@ -76,13 +74,10 @@ const NODE_NAME = /^(buyer|seller:[a-z0-9][a-z0-9-]{0,23})$/;
 /** The longest a spec may keep a killed node down before the supervisor starts it again. */
 export const MAX_FAILPOINT_RESTART_DELAY_MS = 120_000;
 
-/** The longest a crash may come after its point (killAfterMs). */
-export const MAX_KILL_AFTER_MS = 1000;
-
 /** A checked copy of one rule of a point; a delay's `ms` is a number or a `[min, max]` range a trigger draws from. */
 function normalizeRule(name, rule) {
   if (!rule || typeof rule !== 'object' || Array.isArray(rule)) throw bad(`Fail point ${name} needs { action }`);
-  const { action, ms, nth, p, count, whenDown, keyed, group, killAfterMs, killWhenDown, ...rest } = rule;
+  const { action, ms, nth, p, count, keyed, group, killWhenDown, ...rest } = rule;
   if (Object.keys(rest).length) throw bad(`Fail point ${name} has unknown settings: ${Object.keys(rest).join(', ')}`);
   if (!FAILPOINT_ACTIONS.includes(action)) throw bad(`Fail point ${name} action must be one of ${FAILPOINT_ACTIONS.join(', ')}`);
   const msOk = (value) => Number.isInteger(value) && value >= 0 && value <= MAX_FAILPOINT_DELAY_MS;
@@ -93,30 +88,26 @@ function normalizeRule(name, rule) {
   if (nth !== undefined && !(Number.isInteger(nth) && nth >= 1)) throw bad(`Fail point ${name} nth must be a positive integer`);
   if (p !== undefined && !(typeof p === 'number' && p >= 0 && p <= 1)) throw bad(`Fail point ${name} p must be 0..1`);
   if (count !== undefined && !(Number.isInteger(count) && count >= 1)) throw bad(`Fail point ${name} count must be a positive integer`);
-  if (whenDown !== undefined && !(action === 'crash' && typeof whenDown === 'string' && NODE_NAME.test(whenDown))) throw bad(`Fail point ${name} whenDown names the node (buyer or seller:<id>) a crash rule waits to see down`);
   if (keyed !== undefined && typeof keyed !== 'boolean') throw bad(`Fail point ${name} keyed must be true or false`);
   if (keyed && (p === undefined || nth !== undefined)) throw bad(`Fail point ${name}: a keyed rule decides per key with p, and takes no nth`);
   if (group !== undefined && !(keyed && typeof group === 'string' && /^[a-z0-9][a-z0-9.-]{0,63}$/.test(group))) throw bad(`Fail point ${name} group names what a keyed rule hashes its key with instead of the point`);
-  if (killAfterMs !== undefined && !(action === 'crash' && Number.isInteger(killAfterMs) && killAfterMs >= 0 && killAfterMs <= MAX_KILL_AFTER_MS)) throw bad(`Fail point ${name} killAfterMs is for a crash: 0..${MAX_KILL_AFTER_MS}`);
-  if (killWhenDown !== undefined && !(action === 'crash' && killAfterMs === undefined && whenDown === undefined && typeof killWhenDown === 'string' && NODE_NAME.test(killWhenDown))) throw bad(`Fail point ${name} killWhenDown names the node (buyer or seller:<id>) whose death a crash waits for, and goes with neither killAfterMs nor whenDown`);
+  if (killWhenDown !== undefined && !(action === 'crash' && typeof killWhenDown === 'string' && NODE_NAME.test(killWhenDown))) throw bad(`Fail point ${name} killWhenDown names the node (buyer or seller:<id>) whose death a crash waits for`);
   return {
     action,
     ...(ms !== undefined ? { ms: Array.isArray(ms) ? [...ms] : ms } : {}),
     ...(nth !== undefined ? { nth } : {}),
     ...(p !== undefined ? { p } : {}),
     ...(count !== undefined ? { count } : {}),
-    ...(whenDown !== undefined ? { whenDown } : {}),
     ...(keyed ? { keyed: true } : {}),
     ...(group !== undefined ? { group } : {}),
-    ...(killAfterMs !== undefined ? { killAfterMs } : {}),
     ...(killWhenDown !== undefined ? { killWhenDown } : {}),
   };
 }
 
 /**
  * A checked copy of a spec: `{ seed, points: { '<name>': rule | [rule, ...] }, maxCrashes?, graceMs?, restartDelayMs?,
- * ignoreOthers? }` with a rule `{ action: 'crash' | 'error' | 'delay', ms?, nth?, p?, count?, whenDown?, keyed?, group?,
- * killAfterMs? }`. A point
+ * ignoreOthers? }` with a rule `{ action: 'crash' | 'error' | 'delay', ms?, nth?, p?, count?, keyed?, group?,
+ * killWhenDown? }`. A point
  * with several rules (at most one of them a delay) tries them in order on every hit and the first that triggers wins, so one point can carry a delay
  * and a crash. `nth` triggers on exactly that hit of the point, `p` on a seeded share of hits (both: on the nth hit,
  * with that chance; neither: on every hit), `count` caps the triggers of that rule (no cap, except 1 for a crash rule
@@ -124,23 +115,20 @@ function normalizeRule(name, rule) {
  * arming, so triggers of an earlier spec in the journal do not count against this one.
  *
  * A rule with `keyed: true` decides by the payment step instead of the hit: the payment code passes a key at some
- * points (a channel id and a cumulative amount, see `keyed` in POINT_CATALOG), and the rule triggers when a hash of
+ * points (a channel id and a cumulative amount, see the README), and the rule triggers when a hash of
  * the spec's seed, the point (or the rule's `group`) and that key falls below `p` (keyedDecision), at most once per
  * key over all lives of the node. The order the hits arrive in does not change which keys are picked, and two nodes
  * armed with one seed and one `group` pick the same keys. A hit without a key never triggers a keyed rule.
- * `killAfterMs` makes a crash come that long after its point instead of at it: the trigger is journaled at the point,
- * the node runs on (no further fail point acts in it) and is killed when the time is up. That is for a point right
- * after a send: a frame the code just handed to the transport is still in the socket's queue, and a kill at the point
- * itself would take it along. `killWhenDown: '<node>'` makes a crash wait the same way until the shared crash state
- * says that node is down (looked at every 25 ms): the rule marks the step at its point, and the node dies when the
- * other one has died. Either way the journal line is written at the kill, with `triggeredAt` for the point's time.
+ * `killWhenDown: '<node>'` makes a crash wait until the shared crash state says that node is down (looked at every
+ * 25 ms): the rule marks the step at its point, the node runs on (no further fail point acts in it) and dies when the
+ * other one has died, unless its spec was cleared or replaced by then. The journal line is written at the kill, with
+ * `triggeredAt` for the point's time.
  *
  * Crashes are coordinated across the armed nodes of a testbench through the supervisor's shared crash state
  * (crashBlocked): no crash rule triggers while any node a fail point killed is still down, or while the grace window
  * after its restart runs. `graceMs` (a number, or a `[min, max]` range drawn per crash) is that window for a crash
  * of this spec; a node that was never killed has none. `ignoreOthers: true` takes this spec's crashes out of that
- * rule, and a crash rule with `whenDown: '<node>'` triggers only while the shared state says that node is down (and
- * for that reason is not held back by it): both are for a scenario that wants two nodes down together.
+ * rule, for a scenario that wants two nodes down together.
  * `maxCrashes` caps the crash triggers of this arming over all points and all lives of the node, and
  * `restartDelayMs: [min, max]` is how long the supervisor keeps a node this spec killed down (a seeded draw).
  */
@@ -250,7 +238,7 @@ export function graceFor(spec, { who, crashNumber, specId }) {
  * restarts the hit counts; triggers the journal already records for that spec count against `count` and `maxCrashes`,
  * so a crash with `count: 1` does not fire again in the process that replaces the killed one. `hit(name, { sync,
  * others })` returns `{ point, hit, first, trigger }`: `first` on the first hit of a point in this process, `trigger`
- * null or `{ action, ms?, rule?, skipped?, quiet?, key?, killAfterMs?, killWhenDown? }` (`rule`: the index in a point's rule list;
+ * null or `{ action, ms?, rule?, skipped?, quiet?, key?, killWhenDown? }` (`rule`: the index in a point's rule list;
  * `quiet`: an unkeyed delay that is not the first of its point in this arming, which the journal counts instead of listing;
  * `key`: the key a keyed rule fired on, from the hit's `key`). A delay on a sync point
  * cannot wait: it is returned as `skipped`, and still counts. `others()` returns the shared crash state as
@@ -330,9 +318,8 @@ export function createFailpointRegistry() {
         if (fired >= limit || !chance || (rule.nth !== undefined && hit !== rule.nth)) continue;
         if (isCrash) {
           if (spec.maxCrashes !== undefined && crashes >= spec.maxCrashes) continue;
-          // One node down at a time, and nothing killed in the grace window after a restart: unless this rule waits
-          // for exactly that (whenDown) or the spec opts out.
-          if (rule.whenDown !== undefined ? !others().down.includes(rule.whenDown) : !spec.ignoreOthers && others().blocked) continue;
+          // One node down at a time, and nothing killed in the grace window after a restart, unless the spec opts out.
+          if (!spec.ignoreOthers && others().blocked) continue;
         }
         triggers[key] = fired + 1;
         if (rule.keyed) (keysFired[key] ??= new Set()).add(hitKey);
@@ -351,7 +338,6 @@ export function createFailpointRegistry() {
             // A keyed delay always gets its line: the next life of the node reads there which keys have fired.
             ...(waits && delays[name] > 1 && !rule.keyed ? { quiet: true } : {}),
             ...(rule.keyed ? { key: hitKey } : {}),
-            ...(rule.killAfterMs ? { killAfterMs: rule.killAfterMs } : {}),
             ...(rule.killWhenDown ? { killWhenDown: rule.killWhenDown } : {}),
           },
         };
@@ -492,7 +478,7 @@ export function crashesOfArming(records, { specIds, who } = {}) {
 export function pointsOfNode(node, { catalog = POINT_CATALOG, phase = 'load' } = {}) {
   return Object.entries(catalog)
     .filter(([, entry]) => entry.phase === phase && entry.nodes.includes(node))
-    .map(([point, entry]) => ({ point, sync: Boolean(entry.sync), keyed: Boolean(entry.keyed), hits: entry.hits?.[node] ?? 1 }));
+    .map(([point, entry]) => ({ point, sync: Boolean(entry.sync), hits: entry.hits?.[node] ?? 1 }));
 }
 
 /** The requests of the load the catalog's `hits` were measured on. */
@@ -506,15 +492,13 @@ export const MAX_RARE_POINT_P = 0.25;
  * the one they were measured on; at most `maxP`), so a point reached once and a point reached 300 times are each
  * expected to kill the node about equally often. With `delay: { p, ms }` every point that can wait (not a sync point)
  * also gets a delay rule in front of the crash rule, with that `p` per hit and `ms` (a number or a `[min, max]` range).
- * With `keyed: true` the crash rule of every point that carries a key decides per payment step instead of per hit
- * (the same `p`: a point is reached about once per step), so one seed kills at the same steps in every run.
  */
-export function allPointsSpec({ node, catalog = POINT_CATALOG, crashesPerPoint, delay, hitsScale = 1, maxP = 1, keyed = false }) {
+export function allPointsSpec({ node, catalog = POINT_CATALOG, crashesPerPoint, delay, hitsScale = 1, maxP = 1 }) {
   if (!(typeof crashesPerPoint === 'number' && crashesPerPoint > 0)) throw new Error('allPointsSpec needs crashesPerPoint > 0');
   if (!(hitsScale > 0) || !(maxP > 0 && maxP <= 1)) throw new Error('allPointsSpec needs hitsScale > 0 and 0 < maxP <= 1');
   const points = {};
-  for (const { point, sync, hits, keyed: carriesKey } of pointsOfNode(node, { catalog })) {
-    const crash = { action: 'crash', p: Math.min(maxP, crashesPerPoint / (hits * hitsScale)), ...(keyed && carriesKey ? { keyed: true } : {}) };
+  for (const { point, sync, hits } of pointsOfNode(node, { catalog })) {
+    const crash = { action: 'crash', p: Math.min(maxP, crashesPerPoint / (hits * hitsScale)) };
     points[point] = delay && !sync ? [{ action: 'delay', ms: delay.ms, p: delay.p }, crash] : crash;
   }
   if (Object.keys(points).length === 0) throw new Error(`No load-phase fail point is reached by ${node}`);
@@ -556,11 +540,11 @@ export function drawCrashesAndDelaysPlan(random, { nodes = ['seller'], catalog =
 
 /**
  * The spec that arms one node's part of a crashes-and-delays plan on every load-phase point it reaches, for a load of
- * `requests` requests; `keyed` as in allPointsSpec.
+ * `requests` requests.
  */
-export function crashesAndDelaysSpec(node, nodePlan, { catalog = POINT_CATALOG, requests = CATALOG_LOAD_REQUESTS, keyed = false } = {}) {
+export function crashesAndDelaysSpec(node, nodePlan, { catalog = POINT_CATALOG, requests = CATALOG_LOAD_REQUESTS } = {}) {
   return {
-    ...allPointsSpec({ node, catalog, crashesPerPoint: nodePlan.crashesPerPoint, delay: { p: nodePlan.delay.p, ms: nodePlan.delay.msRange }, hitsScale: requests / CATALOG_LOAD_REQUESTS, maxP: MAX_RARE_POINT_P, keyed }),
+    ...allPointsSpec({ node, catalog, crashesPerPoint: nodePlan.crashesPerPoint, delay: { p: nodePlan.delay.p, ms: nodePlan.delay.msRange }, hitsScale: requests / CATALOG_LOAD_REQUESTS, maxP: MAX_RARE_POINT_P }),
     graceMs: nodePlan.graceMs, restartDelayMs: nodePlan.restartDelayMs,
   };
 }

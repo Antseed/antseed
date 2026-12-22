@@ -510,10 +510,14 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
         await sleep(FAILPOINT_ARM_MS);
         return armed;
       },
-      /** Disarms a node's fail points; its journal keeps what already happened. */
+      /** Disarms a node's fail points, or those of a list of nodes (each is tried, then the first failure is thrown); the journals keep what already happened. */
       async clearFailpoints(who) {
-        await event('fault-failpoints-clear', { who });
-        await control.clearFailpoints(who);
+        const failures = [];
+        for (const node of [who].flat()) {
+          await control.clearFailpoints(node).catch((error) => failures.push(error));
+          await event('fault-failpoints-clear', { who: node }).catch((error) => failures.push(error));
+        }
+        if (failures.length) throw failures[0];
         await sleep(FAILPOINT_ARM_MS);
       },
       /**
