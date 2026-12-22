@@ -231,7 +231,7 @@ export function sameCheckFilter(input: {
  */
 function notWaiting(candidate: SameCheckCandidate): SameCheckDecision | null {
   if (!candidate.confirming) return null
-  return { kind: 'exclude', code: 'confirms-another-report', reason: 'the DIFF this audit was made to confirm no longer waits; it is not sent as a first look, and the seller is audited again' }
+  return { kind: 'exclude', code: 'confirms-another-report', reason: 'the DIFF this audit was made to confirm no longer waits; it is not sent as a first look, and the seller may be audited again' }
 }
 
 /** A seller address as hex without a prefix, in lower case; null when it is not one. */
