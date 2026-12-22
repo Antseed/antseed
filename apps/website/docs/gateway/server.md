@@ -9,7 +9,7 @@ sidebar_label: Run on a server
 
 A [gateway](/docs/gateway) is most useful when it is always on. The gateway installer sets one up on a Linux server with a single command.
 
-**Prerequisites:** a Linux server with systemd (Ubuntu, Debian, Fedora, RHEL and similar) on x64 or arm64, root access, and, for HTTPS on your own domain, a DNS record pointing at the server with ports 80 and 443 open.
+**Prerequisites:** a Linux server with systemd (Ubuntu, Debian, Fedora, RHEL and similar) on x64 or arm64, root access, and, for HTTPS on your own domain, a DNS record pointing at the server with ports 80 and 443 open. To run it in a container instead, see [Run with Docker](/docs/gateway/docker).
 
 ## Install
 

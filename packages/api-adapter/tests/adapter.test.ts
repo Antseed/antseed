@@ -553,12 +553,12 @@ describe('prompt cache breakpoints', () => {
       const options = { groupAssistantToolCallsWithPreviousMessage: true, reasoningContent: true };
       const rendered = renderCanonicalRequestToOpenAIChatBody(request, { ...options, cacheControl: true });
       expect(rendered).toEqual(renderCanonicalRequestToOpenAIChatBody(request, options));
-      // An assistant turn is text only, so its image is dropped and the later text joins its own.
+      // The output from before the option existed: the later assistant text replaces the parts.
       expect(rendered.messages).toEqual([
         { role: 'user', content: 'look' },
         {
           role: 'assistant',
-          content: 'Seen.\nReading it.',
+          content: 'Reading it.',
           tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read', arguments: '{}' } }],
         },
       ]);
@@ -734,7 +734,7 @@ describe('prompt cache breakpoints', () => {
       const messages = marked.messages as Array<Record<string, unknown>>;
       expect(messages[0]).toEqual({ role: 'user', content: [{ type: 'text', text: 'look', cache_control: ephemeral }] });
       expect(messages.slice(1)).toEqual((unmarked.messages as unknown[]).slice(1));
-      expect(messages[1]).toMatchObject({ role: 'assistant', content: 'Seen.\nReading it.' });
+      expect(messages[1]).toMatchObject({ role: 'assistant', content: 'Reading it.' });
     });
 
     it('preserves validated cache_control.ttl (5m and 1h) on every breakpoint and drops invalid ttl or unknown keys', () => {

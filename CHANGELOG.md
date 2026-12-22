@@ -6,11 +6,60 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
+
+### Packages
+
+- `@antseed/antseed-verifier@0.1.15`
+- `@antseed/api-adapter@0.1.79`
+- `@antseed/buyer-core@0.1.69`
+- `@antseed/connected-apps@0.1.21`
+- `@antseed/node@0.2.208`
+- `@antseed/protocol@0.1.27`
+- `@antseed/web-sdk@0.1.63`
+- `@antseed/provider-alibaba-video@0.1.28`
+- `@antseed/provider-colony-pool@0.1.6`
+- `@antseed/provider-fal-image@0.1.24`
+- `@antseed/provider-fal-video@0.1.40`
+- `@antseed/provider-runware-image@0.1.10`
+- `@antseed/provider-runware-video@0.1.9`
+- `@antseed/provider-venice-video@0.1.41`
+- `@antseed/ants@0.1.94`
+- `@antseed/cli@0.1.286`
+- `@antseed/payments@0.1.135`
+- `@antseed/relay@0.1.3`
+
+### Desktop
+
+- `@antseed/desktop@0.2.117`
+
+### Added
+
+- Contracts deployment: migration M005 (`pnpm contracts:deploy -- M005 --network <network> --dry-run`, then `--broadcast`) deploys the AIP-7 `AntseedStakeBackedUsagePolicy` and sets `pointsPerAnts` and `buyerBpsAboveCap` (both required). It does not register the policy: the points policy registry owner appends it as the last modifier, a manual step, and it must stay last when other modifiers are added or replaced. The M005 README gives the Safe batches.
+- Gateway Docker image: `ghcr.io/antseed/gateway` runs the gateway and its buyer in one container, for linux/amd64 and linux/arm64, tagged with the CLI version inside. `deploy/gateway` adds a Docker Compose file that serves it over HTTPS through Caddy. See [Run a gateway with Docker](https://antseed.com/docs/gateway/docker/).
+- Buyer proxy: a translated stream that fails midway ends with `x-antseed-stream-error` and `x-antseed-stream-error-message` HTTP trailers, announced in a `Trailer` header, so the gateway and other HTTP clients can tell it from a complete answer.
+- Web SDK (`@antseed/web-sdk`): browser buyers sign their WebRTC SDP offers, verify seller-signed SDP answers, and advertise `transport.signed-sdp.v1` by default.
+  - A seller whose answer was verified once must sign every later answer for the life of the client. Sellers that don't sign yet still connect, unless signed SDP is required.
+  - A seller's `transport.signed-sdp.v1` capability from discovery applies to new connections. An open or pending unsigned session is not interrupted, but a caller that requires signed SDP gets an error from it, not the unsigned session.
+  - New connection options: `requireSignedSdp`, `requireSecureTransport`, `sellerPeerId` (rejects connecting to any other seller), `sellerCapabilities`, `helloAuthVersion`, `replayGuard`, `signal`, and `setupTimeoutMs` (local offer and hello signing). `connectTimeoutMs` now applies separately to the relay WebSocket upgrade and to the WebRTC negotiation.
+
+### Changed
+
+- Connected-app configs that set a context window (Codex, OpenCode, Pi-format tools, Crush, Goose, Hermes and Zed) and the `antseed codex` and `antseed opencode` wrappers now use 200,000 tokens, down from 280,000. Desktop chat uses the same default when no seller announces a window.
+- CLI: `network.noOfficialBootstrap` and `network.allowPrivateIPs` can be set with `antseed config set`. Setting both lets buyers and sellers connect over private addresses on an isolated local network, as the local seller testing guide (`/docs/provide/test-locally`) now shows. With `network.noOfficialBootstrap`, a buyer no longer adds the local seller's DHT port as a bootstrap node.
+
 ### Fixed
 
-- API adapter (`@antseed/api-adapter`): translated requests now keep image-only turns, image detail, inline PDFs and tool results holding text, images or PDFs; Chat Completions gets a tool result's media in a user message after the tool replies, labelled by the result's position, never by its call ID or tool name. Content sent between a tool call and its result now follows the results in Chat Completions and Messages, except assistant text sent before the first result, which stays with its call; Chat Completions leaves out assistant media. The buyer proxy (`@antseed/cli`) passes the selected service's announced input modalities, so a translated request drops the tool-result attachments, and the PDFs in user turns that hold other content, that the service does not accept. Ranking requests converted from Messages or Responses leave out tool-result attachments, inline PDFs, and Messages documents of any kind; a Chat Completions request keeps its attachments for ranking.
+- `@antseed/antseed-verifier`: a TEE seller config may set `seller.metadataRequestsPerIpPerMinute`, as `deploy/tee-seller/README.md` tells a forwarded seller to, instead of failing attestation with `seller.metadataRequestsPerIpPerMinute is not allowed in a TEE seller config`.
 - Desktop: preserve saved buyer `maxPricing` defaults above the initial `$5` input / `$30` output per 1M tokens across app restarts instead of resetting them on startup.
 - Buyer proxy, API adapter and buyer core (so browser buyers on the web SDK too): a seller's error before any answer (such as a 400 `context_length_exceeded` or a 404 `model_not_found`) now reaches a streaming client as a JSON error, as the OpenAI and Anthropic APIs send it (a translated Anthropic error takes the error type the Messages API gives its status), instead of as SSE frames that coding agents and the official SDKs could not parse. A seller error sent as an event stream is read the same way, so a request that is too long stays the client's to fix, a missing model still moves to the next seller (also when the client speaks Anthropic Messages) and a free-tier refusal keeps its limit.
+- Node, CLI and relay: buyers and the relay no longer connect to private, loopback or other internal addresses that a seller advertises or that its hostname resolves to. This covers peer connections, metadata fetches and relay bridges, including IPv4 addresses hidden in IPv6 forms. `@antseed/relay` now needs `@antseed/node` 0.2.208 or later.
+- Node and CLI: when a seller's advertised address is blocked, the buyer connects to the address the DHT saw the seller at instead. The relay does not, and refuses the bridge.
+- Node and CLI: concurrent requests to the same seller share one connection attempt, and request and payment messages stay on the connection they started on, so a reconnect no longer mixes them up.
+- Buyer core and buyer proxy: each streamed response is held within `maxStreamBufferBytes`, with separate limits for a sealed stream's encrypted and decrypted bytes. A translated stream that hits the limit ends with an error in the client's own protocol.
+- Buyer proxy: a native stream that fails before its first byte now returns an HTTP error instead of an empty 200.
+- Gateway: a stream that breaks off midway is recorded as a failed request and is no longer kept for resume. Accepted video jobs are kept.
+- System proxy: a stream that breaks off midway now aborts the client's transfer, and a seller's error reaches conversation clients as an error instead of a successful end.
 
 ## 2026-12-19 — CLI 0.1.285, Desktop 0.2.116
 

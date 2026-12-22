@@ -1,6 +1,5 @@
 import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
 import {
-  keepAcceptedTargetMedia,
   normalizeAnthropicMessagesRequestBody,
   normalizeOpenAIChatRequestBody,
   normalizeOpenAIResponsesRequestBody,
@@ -44,17 +43,11 @@ export interface ServiceApiRequestTransformOptions {
    * stays on the exact system block, tool definition, tool result, or content part the client marked
    * (splitting multi-block text around breakpoints); a marked tool call closes the prefix on preceding
    * assistant text when present and is omitted when no text precedes it, while images, blank text, and
-   * discarded blocks or tools are never marked, nor are a tool result with media or a message moved after
-   * tool replies. Strict upstreams may reject `cache_control` or content-part arrays on text-only `system`,
-   * `assistant`, or `tool` messages; the adapter does not retry without them.
+   * discarded blocks or tools are never marked. Strict upstreams may reject `cache_control` or
+   * content-part arrays on text-only `system`, `assistant`, or `tool` messages; the adapter does not
+   * retry without them.
    */
   chatCacheControl?: boolean;
-  /**
-   * Input modalities the selected target service announces (`'text'`, `'image'`, `'pdf'`). Absent means
-   * unknown and forwards all media; given, a translated request keeps only the tool-result attachments listed
-   * and, without `'pdf'`, drops the PDF of a user turn that holds other content. See the README.
-   */
-  targetInputModalities?: readonly string[];
 }
 
 const CLIENT_STREAM_REQUESTED_HEADER = 'x-antseed-client-stream-requested';
@@ -127,10 +120,9 @@ export function transformRequest(
 
   const render = REQUEST_RENDERERS[options.to];
   if (!render) return null;
-  const accepted = keepAcceptedTargetMedia(normalized, options.targetInputModalities);
-  const requestForRender = streamRequested === accepted.stream
-    ? accepted
-    : { ...accepted, stream: streamRequested };
+  const requestForRender = streamRequested === normalized.stream
+    ? normalized
+    : { ...normalized, stream: streamRequested };
   const transformedBody = render(requestForRender, options);
   const transformedHeaders = headersForTargetProtocol(request.headers, options.to);
   if (options.to === 'openai-responses') {
@@ -168,10 +160,7 @@ function requestsThinking(body: Record<string, unknown>): boolean {
 /**
  * Render a Chat Completions, Anthropic Messages or Responses request body as a plain
  * OpenAI Chat Completions body, using the same normalizers and message grouping as
- * `transformRequest`. A Messages or Responses body leaves out tool-result attachments and
- * inline PDFs, and a Messages body also leaves out every `document` block (including text and
- * structured documents); ordinary user images stay, and a Chat Completions body is copied as it is.
- * Returns null for unsupported protocols.
+ * `transformRequest`. Returns null for unsupported protocols.
  */
 export function renderRequestBodyAsOpenAIChat(
   from: ServiceApiProtocol,
@@ -180,37 +169,9 @@ export function renderRequestBodyAsOpenAIChat(
   if (from === 'openai-chat-completions') return structuredClone(body);
   const normalize = REQUEST_NORMALIZERS[from];
   if (!normalize) return null;
-  const source = from === 'anthropic-messages' && Array.isArray(body.messages)
-    ? { ...body, messages: body.messages.map(withoutMessageDocuments) }
-    : body;
-  const plain = keepAcceptedTargetMedia(normalize(source), ['text']);
-  // Plain rendering (used by IRP ranking) omits standalone PDFs too, matching pre-PDF ranking payloads.
-  const input = plain.input.filter((item) => item.type !== 'message' || !item.content.some((part) => part.type === 'pdf'));
-  return renderCanonicalRequestToOpenAIChatBody({ ...plain, input }, {
+  return renderCanonicalRequestToOpenAIChatBody(normalize(body), {
     groupAssistantToolCallsWithPreviousMessage: groupsAssistantToolCalls(from),
   });
-}
-
-/** A Messages message without its `document` blocks, leaving the input untouched. */
-function withoutMessageDocuments(message: unknown): unknown {
-  if (!message || typeof message !== 'object' || Array.isArray(message)) return message;
-  const record = message as Record<string, unknown>;
-  return record.content === undefined ? message : { ...record, content: withoutDocumentBlocks(record.content) };
-}
-
-/** Messages content without `document` blocks (including inside `tool_result`), leaving the input untouched. */
-function withoutDocumentBlocks(content: unknown): unknown {
-  if (!content || typeof content !== 'object') return content;
-  const items = Array.isArray(content) ? content : [content];
-  const kept = items.flatMap((raw) => {
-    const block = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
-    if (block?.type === 'document') return [];
-    if (block?.type === 'tool_result' && block.content !== undefined) {
-      return [{ ...block, content: withoutDocumentBlocks(block.content) }];
-    }
-    return [raw];
-  });
-  return Array.isArray(content) ? kept : kept[0] ?? [];
 }
 
 /**
