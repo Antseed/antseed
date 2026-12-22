@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import { call, cast, chainId, firstValue, hasCode, numberValue, sameAddress } from './runtime/chain.mjs';
 import { sourceCommit } from './runtime/exec.mjs';
@@ -593,6 +594,9 @@ const deployPhase = {
         await writeCheckpoint(context, observation.deployment.checkpoint);
       }
     }
+    const simulation = receiptFile(context, true);
+    // Forge reuses the name, so an earlier dry run's file would otherwise pass for this one's.
+    if (mode === 'dry-run') await rm(simulation, { force: true });
     try {
       runForgeScript({
         target: TARGET, rpcUrl: context.rpcUrl, broadcast: mode === 'broadcast', verify: !context.forkTest,
@@ -602,7 +606,6 @@ const deployPhase = {
       if (mode === 'broadcast') await collectReceipts(context, observation.deployment.checkpoint);
     }
     if (mode === 'dry-run') {
-      const simulation = receiptFile(context, true);
       if (!(await fileExists(simulation))) throw new Error(`M006 dry run wrote no simulation at ${simulation}; there is no plan to review`);
       // The plan names the build this simulation just compiled, for the broadcast to compare with its own.
       observation.deployment.checkpoint.artifactHashes = await computeArtifactHashes();

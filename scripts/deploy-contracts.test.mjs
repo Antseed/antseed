@@ -3460,6 +3460,8 @@ test('M006 sends nothing and saves nothing when the broadcast build differs from
   const simulation = receiptPath(context, 'DeployVerificationModules.s.sol', true);
   const realStat = fsPromises.stat;
   t.mock.method(fsPromises, 'stat', async (file, ...args) => (file === simulation ? {} : realStat(file, ...args)));
+  const realRm = fsPromises.rm;
+  t.mock.method(fsPromises, 'rm', async (file, ...args) => (file === simulation ? undefined : realRm(file, ...args)));
   const forgeCalls = [];
   const baseSpawn = childProcess.spawnSync;
   t.mock.method(childProcess, 'spawnSync', (command, args, ...rest) => {
@@ -3563,9 +3565,10 @@ test('M006 runs its first dry run and rehearsal on a checkout without an artifac
   assert.deepEqual(forgeCalls, ['build', 'broadcast']);
   assert.ok(JSON.parse(await readFile(context.checkpointFile, 'utf8')).artifactHashes.verificationRewards, 'the saved checkpoint pins the build');
 
-  // Without a simulation file there is nothing to review, so the reviewed plan stays as it was.
+  // A dry run in the same directory that writes no simulation never shows the earlier one's transactions, and the
+  // reviewed plan stays as it was.
   simulates = false;
-  context = makeContext(8453, 'no-simulation');
+  context = makeContext(8453, 'fresh-dry-run');
   await assert.rejects(executePhases(m006, { mode: 'dry-run', signers: {} }, {}, context), /wrote no simulation/);
   assert.deepEqual(await planOf(), plan);
 });
