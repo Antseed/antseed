@@ -232,7 +232,10 @@ export function appendToolLoop(
   format: RequestFormat,
 ): Record<string, unknown> {
   if (format === 'openai-responses') {
-    const input = Array.isArray(body.input) ? [...(body.input as unknown[])] : [];
+    // A string input stands for one user message.
+    const input: unknown[] = typeof body.input === 'string'
+      ? [{ role: 'user', content: body.input }]
+      : Array.isArray(body.input) ? [...body.input] : [];
     // Append the function_call items from the response output
     const output = assistantResponse.output as { type: string }[] | undefined;
     if (output) {

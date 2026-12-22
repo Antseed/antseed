@@ -26,7 +26,9 @@ function makeReq(path = '/v1/messages'): SerializedHttpRequest {
     method: 'POST',
     path,
     headers: {},
-    body: encoder.encode(JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] })),
+    body: encoder.encode(JSON.stringify(
+      path.includes('/responses') ? { input: 'hi' } : { messages: [{ role: 'user', content: 'hi' }] },
+    )),
   };
 }
 
@@ -104,7 +106,7 @@ function streamFake(
 
 /** Collect the decoded body of every request a fake provider receives. */
 function captureRequests() {
-  const requests: Array<{ messages: Array<{ content: unknown[] }> }> = [];
+  const requests: Array<{ messages: Array<{ content: unknown[] }>; input?: unknown[] }> = [];
   const onRequest = (req: SerializedHttpRequest): void => {
     requests.push(JSON.parse(decoder.decode(req.body)));
   };
@@ -472,11 +474,55 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
       );
 
       expect(requests).toHaveLength(2);
-      expect(JSON.stringify(requests[1])).toContain('function_call_output');
+      expect(requests[1].input).toEqual([
+        { role: 'user', content: 'hi' },
+        call,
+        expect.objectContaining({ type: 'function_call_output', call_id: call.call_id }),
+      ]);
       expect(text).not.toContain('call_1');
       expect(text).toContain('Final answer');
       expect(payloads.filter(p => p.startsWith('event: response.created'))).toHaveLength(1);
       expect(doneCount).toBe(1);
+    });
+
+    describe('with visible items in two rounds', () => {
+      const message = (id: string, text: string) => ({ id, type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
+      const first = message('msg_1', 'Let me check.');
+      const second = message('msg_2', 'Final answer');
+
+      /** One upstream response. Like the API, it numbers its events and items from zero. */
+      const round = (id: string, items: Array<Record<string, unknown>>, finalOutput = items): string => [
+        { type: 'response.created', response: { id, output: [] } },
+        { type: 'response.in_progress', response: { id, output: [] } },
+        ...items.flatMap((item, output_index) => [
+          { type: 'response.output_item.added', output_index, item },
+          { type: 'response.output_item.done', output_index, item },
+        ]),
+        { type: 'response.completed', response: { id, output: finalOutput } },
+      ].map((event, sequence_number) => sse({ ...event, sequence_number })).join('');
+
+      const joined = [
+        { type: 'response.created', response: { id: 'resp_1', output: [] } },
+        { type: 'response.in_progress', response: { id: 'resp_1', output: [] } },
+        { type: 'response.output_item.added', output_index: 0, item: first },
+        { type: 'response.output_item.done', output_index: 0, item: first },
+        { type: 'response.output_item.added', output_index: 1, item: second },
+        { type: 'response.output_item.done', output_index: 1, item: second },
+        { type: 'response.completed', response: { id: 'resp_1', output: [first, second] } },
+      ].map((event, sequence_number) => ({ ...event, sequence_number }));
+
+      it.each([
+        { name: 'joins them into one response', maxIterations: 2, finalOutput: [second] },
+        { name: 'joins them when the round limit is reached', maxIterations: 1, finalOutput: [second] },
+        { name: 'lists them all when the final output is empty', maxIterations: 2, finalOutput: [] },
+      ])('$name', async ({ maxIterations, finalOutput }) => {
+        const provider = streamFake([round('resp_1', [first, call]), round('resp_2', [second], finalOutput)], [[], []]);
+
+        const { text, doneCount } = await runLoop(provider, maxIterations, '/v1/responses');
+
+        expect(expectWellFormedSse(text).payloads).toEqual(joined);
+        expect(doneCount).toBe(1);
+      });
     });
   });
 

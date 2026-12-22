@@ -65,6 +65,11 @@ export function rewriteSseData({ raw, otherLines }: DecodedSseEvent, payload: Re
   return [...otherLines, `data: ${JSON.stringify(payload)}`, '', ''].join(ending);
 }
 
+/** The response a Responses API event carries. The API nests it; some providers send it flat. */
+export function unwrapResponsesEnvelope(payload: Record<string, unknown>): Record<string, unknown> {
+  return (payload.response ?? payload) as Record<string, unknown>;
+}
+
 /** Decode the events of an LF-normalized SSE stream one at a time, as they are read. */
 function* decodeSseEvents(text: string): IterableIterator<DecodedSseEvent> {
   for (const event of text.split(/\n{2,}/)) {
@@ -257,8 +262,7 @@ function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>): Record<stri
     if (!data) continue;
 
     if (event === 'response.created' || event === 'response.completed') {
-      // The API nests the response in the event; some providers send it flat.
-      const response = (data.response ?? data) as Record<string, unknown>;
+      const response = unwrapResponsesEnvelope(data);
       if (response.id) id = response.id as string;
       if (response.model) model = response.model as string;
       if (response.status) status = response.status as string;
