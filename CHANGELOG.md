@@ -13,6 +13,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - CLI buyer and gateway: ordinary requests for an unknown model can now return `404 model_not_found` immediately when the seller list is fresh, instead of `502` after a network lookup. The buyer refreshes the list in the background.
+- Sellers and buyers (`@antseed/buyer-core`, through `@antseed/node`, the CLI and the web SDK): one stale receipt check no longer makes a mined transaction count as dropped or replaced, which could fail a seller's channel reserve or close that had landed on chain. It now takes two such checks in a row, about 4 seconds apart, so a real drop is reported about 12 seconds after sending instead of 8.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 
