@@ -111,7 +111,7 @@ When `antseed seller start` starts the provider, it reads the upstream's model l
 
 ### Quantization
 
-In the same single startup read of `/v1/models` (for generic OpenAI-compatible upstreams and Venice; OpenRouter's catalogue is not read), the provider fills `capabilities.quantization` for any primary-only text service that does not configure `quantization` itself (including text services that also expose `anthropic-messages`, and even when body injection disables thinking). It reads top-level `quantization` or Venice's `model_spec.capabilities.quantization`, lowercases the label, and ignores placeholders such as `unknown` and `not-available`. The startup read runs whenever any eligible service leaves `quantization` unset; set `capabilities.quantization` in the service config to override it.
+In the same single startup read of `/v1/models` (for generic OpenAI-compatible upstreams and Venice; OpenRouter's catalogue is not read), the provider fills `capabilities.quantization` for any primary-only text service that does not configure `quantization` itself (including text services that also expose `anthropic-messages`, and even when body injection disables thinking), as long as the relay sends every text format the service offers to the path next to the listing (`/v3/models` with `/v3/chat/completions` and `/v3/messages`). With a rewrite to another prefix, another deployment may answer, so nothing is filled. It reads top-level `quantization` or Venice's `model_spec.capabilities.quantization`, lowercases the label, and ignores placeholders such as `unknown` and `not-available`. The startup read runs whenever any eligible service leaves `quantization` unset; set `capabilities.quantization` in the service config to override it.
 
 ## How It Works
 

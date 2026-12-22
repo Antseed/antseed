@@ -522,6 +522,30 @@ describe('quantization from the upstream model listing', () => {
     expect(provider.serviceCapabilities?.['split-override']).toEqual({ quantization: 'bf16' });
   });
 
+  it('leaves quantization unset when a text endpoint is not next to the listing', async () => {
+    mockFetch(() => json({ object: 'list', data: [{ id: 'model-fp8', quantization: 'fp8' }] }));
+    const start = (rewrite: Record<string, string>) => startedProvider({
+      OPENAI_BASE_URL: 'https://upstream.example',
+      OPENAI_PATH_REWRITE_JSON: JSON.stringify(rewrite),
+      ANTSEED_ALLOWED_SERVICES: 'chat,messages,configured',
+      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"chat":"model-fp8","messages":"model-fp8","configured":"model-fp8"}',
+      ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"messages":["anthropic-messages"]}',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"configured":{"quantization":"bf16"}}',
+    });
+    const quantization = async (rewrite: Record<string, string>) => {
+      const { serviceCapabilities } = await start(rewrite);
+      return ['chat', 'messages', 'configured'].map((service) => serviceCapabilities?.[service]?.quantization);
+    };
+    // The listing is read from /a, and every chat request goes to /b.
+    expect(await quantization({ '/v1/models': '/a/models', '/v1/chat/completions': '/b/chat/completions' }))
+      .toEqual([undefined, undefined, 'bf16']);
+    // Only Messages goes elsewhere.
+    expect(await quantization({ '/v1/messages': '/b/messages' })).toEqual(['fp8', undefined, 'bf16']);
+    // Same prefix for all of them.
+    expect(await quantization({ '/v1/models': '/a/models', '/v1/chat/completions': '/a/chat/completions', '/v1/messages': '/a/messages' }))
+      .toEqual(['fp8', 'fp8', 'bf16']);
+  });
+
   it('logs a quantization warning (not reasoning efforts) when only quantization was pending and the listing fails', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {

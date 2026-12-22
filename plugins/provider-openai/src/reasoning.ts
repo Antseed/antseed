@@ -97,12 +97,20 @@ function injectsThinkingOff(bodyInject: Record<string, unknown>): boolean {
     || kwargs?.thinking === false;
 }
 
-/** Whether the relay sends Responses to the path next to the listing (`/v3/models` with `/v3/responses`), so the same deployment answers both. */
-export function responsesNextToListing(listing: string, pathRewrite: Record<string, string> | undefined): boolean {
-  const rewrittenResponses: unknown = pathRewrite?.['/v1/responses'];
-  const responses = typeof rewrittenResponses === 'string' ? rewrittenResponses : '/v1/responses';
-  return listing.endsWith('/models')
-    && responses === `${listing.slice(0, -'/models'.length)}/responses`;
+/** Where the relay sends each text format, under its version prefix. */
+const TEXT_ENDPOINTS: Partial<Record<ServiceApiProtocol, string>> = {
+  'openai-chat-completions': '/chat/completions',
+  'openai-responses': '/responses',
+  'anthropic-messages': '/messages',
+};
+
+/** Whether the relay sends `protocol` to the path next to the listing (`/v3/models` with `/v3/responses`), so the same deployment answers both. */
+export function nextToListing(protocol: ServiceApiProtocol, listing: string, pathRewrite: Record<string, string> | undefined): boolean {
+  const endpoint = TEXT_ENDPOINTS[protocol];
+  if (!endpoint || !listing.endsWith('/models')) return false;
+  const rewritten: unknown = pathRewrite?.[`/v1${endpoint}`];
+  const path = typeof rewritten === 'string' ? rewritten : `/v1${endpoint}`;
+  return path === `${listing.slice(0, -'/models'.length)}${endpoint}`;
 }
 
 /**
@@ -122,9 +130,8 @@ export function describedProtocols(pathRewrite: Record<string, string> | undefin
   const reasoning = asJsonObject(bodyInject.reasoning);
   const injectsResponsesEffort = Object.hasOwn(bodyInject, 'reasoning') && (!reasoning || Object.hasOwn(reasoning, 'effort'));
   const disablesVeniceThinking = asJsonObject(bodyInject.venice_parameters)?.disable_thinking === true;
-  const responsesSameDeployment = responsesNextToListing(listing, pathRewrite);
   return OPENAI_LISTING_PROTOCOLS.filter((protocol) => (protocol === 'openai-responses'
-    ? responsesSameDeployment && !injectsResponsesEffort
+    ? nextToListing(protocol, listing, pathRewrite) && !injectsResponsesEffort
     : !Object.hasOwn(bodyInject, 'reasoning_effort') && !disablesVeniceThinking));
 }
 
