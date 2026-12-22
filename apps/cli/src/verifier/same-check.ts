@@ -284,7 +284,7 @@ export function decide(
       reportedAt: Math.max(...livePool.map((first) => first.reportedAt)),
     }
     if (!sameConfirmation(candidate.confirming, live)) {
-      return { kind: 'exclude', code: 'confirms-another-report', reason: 'this audit confirms another report than the DIFF waiting now; it is not sent, and the seller is audited again' }
+      return { kind: 'exclude', code: 'confirms-another-report', reason: 'this audit confirms another report than the DIFF waiting now; it is not sent, and the seller may be audited again' }
     }
   }
   const decisions = firsts.map((first): SameCheckDecision => {
