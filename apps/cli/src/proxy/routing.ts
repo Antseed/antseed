@@ -177,7 +177,7 @@ export function isRequestedServiceMatch(advertisedService: string, requestedServ
   return !CODING_ONLY_SERVICE_ID.test(advertisedService)
 }
 
-function findAdvertisedServiceOffers(
+export function findAdvertisedServiceOffers(
   peers: PeerInfo[],
   requestedService: string,
   { provider, includeFailing = false }: { provider?: string; includeFailing?: boolean } = {},
@@ -245,8 +245,13 @@ export function findExactAdvertisedServiceOffer(
  * this model" apart from "it is served, but not on this API".
  */
 export function findAdvertisedServiceProtocols(peers: PeerInfo[], requestedService: string, includeFailing = false): string[] {
+  return protocolsFromOffers(findAdvertisedServiceOffers(peers, requestedService, { includeFailing }))
+}
+
+/** Every protocol these offers are advertised under, sorted. */
+export function protocolsFromOffers(offers: NetworkServiceOffer[]): string[] {
   const protocols = new Set<string>()
-  for (const offer of findAdvertisedServiceOffers(peers, requestedService, { includeFailing })) {
+  for (const offer of offers) {
     for (const protocol of offer.protocols) protocols.add(protocol)
     if (offer.protocol) protocols.add(offer.protocol)
   }
@@ -295,23 +300,6 @@ export function findFailingServiceRoutes(
     }
   }
   return routes
-}
-
-/**
- * Offers for the requested model that the sellers' own health checks announce
- * as failing, for explaining why automatic routing found no peer for it.
- */
-export function findFailingServiceOffers(
-  peers: PeerInfo[],
-  requestedService: string,
-  explicitProvider: string | null = null,
-): NetworkServiceOffer[] {
-  if (!canonicalModelKey(requestedService)) return []
-  return buildNetworkServiceOffers(peers, { includeFailing: true }).filter((offer) => (
-    offer.health?.status === 'failing'
-    && isRequestedServiceMatch(offer.serviceId, requestedService)
-    && (!explicitProvider || offer.provider.toLowerCase() === explicitProvider)
-  ))
 }
 
 function selectProviderByProtocol(

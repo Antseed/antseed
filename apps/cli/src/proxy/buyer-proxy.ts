@@ -41,6 +41,7 @@ import {
   normalizedModelReputationScore,
   hasLiveDiffVerdict,
   isAudioSpeechProtocol,
+  isServiceHealthFailing,
   verificationServiceKey,
   DIFF_VERIFICATION_REPUTATION_MULTIPLIER,
   peerSupportsCooperativeClose,
@@ -131,8 +132,9 @@ import {
   findMissingRouteParameters,
   findUnannouncedRequestParameters,
   findExactAdvertisedServiceOffer,
+  findAdvertisedServiceOffers,
   findAdvertisedServiceProtocols,
-  findFailingServiceOffers,
+  protocolsFromOffers,
   getExplicitProviderOverride,
   getExplicitPeerIdOverride,
   isOfferFreeByPrice,
@@ -569,7 +571,7 @@ function conversationKeySource(
  * Image and speech answers: seller health times them apart from text, and the output tokens they bill
  * say nothing about their speed.
  */
-const isMediaProtocol = (protocol: string | null): boolean => protocol === 'openai-images' || isAudioSpeechProtocol(protocol)
+const usesMediaTiming = (protocol: string | null): boolean => protocol === 'openai-images' || isAudioSpeechProtocol(protocol)
 
 /** Output tokens a request without a cap is expected to produce, for weighing its sellers. */
 const DEFAULT_ROUTE_OUTPUT_TOKENS = 400
@@ -592,7 +594,7 @@ function requestShape(request: SerializedHttpRequest, protocol: ServiceApiProtoc
     inputTokens: estimateRouteInputTokens(request.body),
     outputTokens: Math.min(cap ?? DEFAULT_ROUTE_OUTPUT_TOKENS, 2_000),
     streamed: requestWantsStreaming(request.headers, request.body, fields),
-    media: isMediaProtocol(protocol),
+    media: usesMediaTiming(protocol),
   }
 }
 /**
@@ -2571,8 +2573,11 @@ export class BuyerProxy {
   private async _routePreview(model: string, requestPolicy: RoutingPolicy | null): Promise<RoutePreviewCandidate[]> {
     const peers = await this._getPeers()
     // A model sold only for images or speech is previewed as such a request is routed: on its sellers' media timings.
-    const advertised = findAdvertisedServiceProtocols(peers, model)
-    const media = advertised.length > 0 && advertised.every(isMediaProtocol)
+    // One lookup of the model's offers, failing ones too: the working ones set the kind of preview, and the failing
+    // ones are listed with the reason.
+    const offers = findAdvertisedServiceOffers(peers, model, { includeFailing: true })
+    const advertised = protocolsFromOffers(offers.filter((offer) => !isServiceHealthFailing(offer.health)))
+    const media = advertised.length > 0 && advertised.every(usesMediaTiming)
     const plan = this._planSyntheticModelRoutes(peers, model, requestPolicy, { media })
     const effective = plan.effectivePolicy
     const modelAllowed = policyAllowsModel(effective, model)
@@ -2580,7 +2585,7 @@ export class BuyerProxy {
     // those sellers are listed here with the reason.
     const planned = new Set<string>(plan.verdicts.map((verdict) => verdict.peer.peerId))
     const failing: RoutePreviewCandidate[] = []
-    for (const offer of findFailingServiceOffers(peers, model)) {
+    for (const offer of offers.filter((offer) => isServiceHealthFailing(offer.health))) {
       if (planned.has(offer.peerId)) continue
       planned.add(offer.peerId)
       const peer = peers.find((candidate) => candidate.peerId === offer.peerId)
@@ -6300,7 +6305,7 @@ export class BuyerProxy {
     const clientWantsStreaming = requestWantsStreaming(serializedReq.headers, serializedReq.body)
     let adaptResponse: ((response: SerializedHttpResponse) => ServiceApiResponseTransformResult) | null = null
     let streamResponseAdapter: ReturnType<typeof createStreamingAdapter> = null
-    const media = isMediaProtocol(requestProtocol)
+    const media = usesMediaTiming(requestProtocol)
     // The end of a reply that was not streamed, on either path: whether to ask
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (

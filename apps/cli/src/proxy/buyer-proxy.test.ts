@@ -47,7 +47,7 @@ import { TeeVerification } from './tee-verification.js'
 import { ConversationStore, conversationId } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
 import { SseStreamTracker, type SseStreamSummary } from './response-quality.js'
-import { findFailingServiceOffers, resolvePeerRoutePlan } from './routing.js'
+import { findAdvertisedServiceOffers, resolvePeerRoutePlan } from './routing.js'
 import {
   BuyerProxy,
   classifyFailedAttempt,
@@ -2528,8 +2528,10 @@ test('a pinned request prefers the provider whose health check passes, even when
   // With only failing providers left, the pin still reaches the seller.
   peer.providerServiceHealth.openrouter = { services: { 'gpt-6-sol': { status: 'failing' } } }
   assert.equal(resolvePeerRoutePlan(peer, 'openai-chat-completions', 'gpt-6-sol', null, { serviceFilterMode: 'lenient' })?.provider, 'openai')
-  assert.deepEqual(findFailingServiceOffers([peer], 'gpt-6-sol').map((offer) => offer.provider).sort(), ['openai', 'openrouter'])
-  assert.deepEqual(findFailingServiceOffers([peer], 'other-model'), [])
+  const failingOffers = (model: string) => findAdvertisedServiceOffers([peer], model, { includeFailing: true })
+    .filter((offer) => offer.health?.status === 'failing')
+  assert.deepEqual(failingOffers('gpt-6-sol').map((offer) => offer.provider).sort(), ['openai', 'openrouter'])
+  assert.deepEqual(failingOffers('other-model'), [])
 })
 
 test('selectCandidatePeersForRouting in lenient mode keeps a peer whose advertised services miss the requested model, as long as the provider protocol set matches', () => {

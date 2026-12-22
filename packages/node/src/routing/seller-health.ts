@@ -151,6 +151,18 @@ function ema(previous: number | null, sample: number): number {
   return previous === null ? sample : previous * (1 - LATENCY_EMA_ALPHA) + sample * LATENCY_EMA_ALPHA
 }
 
+/**
+ * The media timings of a saved record. None for a record saved before media was timed apart (its text figures may
+ * hold media), or one with no valid figure.
+ */
+function parseMediaTiming(raw: unknown): SellerMediaTiming | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const saved = raw as Record<string, unknown>
+  const firstTokenMs = finiteNonNegative(saved.firstTokenMs) ? saved.firstTokenMs : null
+  const streamFirstTokenMs = finiteNonNegative(saved.streamFirstTokenMs) ? saved.streamFirstTokenMs : null
+  return firstTokenMs === null && streamFirstTokenMs === null ? null : { firstTokenMs, streamFirstTokenMs }
+}
+
 function finiteNonNegative(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
 }
@@ -328,19 +340,13 @@ export class SellerHealthBook {
       const streamFirstTokenMs = value.streamFirstTokenMs === undefined && tokensPerSecond !== null
         ? firstTokenMs
         : finiteNonNegative(value.streamFirstTokenMs) ? value.streamFirstTokenMs : null
-      // Absent from a record saved before media was timed apart: its text figures may hold media, so none.
-      const savedMedia: Partial<SellerMediaTiming> = value.media && typeof value.media === 'object' && !Array.isArray(value.media) ? value.media : {}
-      const media: SellerMediaTiming = {
-        firstTokenMs: finiteNonNegative(savedMedia.firstTokenMs) ? savedMedia.firstTokenMs : null,
-        streamFirstTokenMs: finiteNonNegative(savedMedia.streamFirstTokenMs) ? savedMedia.streamFirstTokenMs : null,
-      }
       book._entries.set(item[0], {
         successes: finiteNonNegative(value.successes) ? Math.min(value.successes, 1e6) : 0,
         failures: finiteNonNegative(value.failures) ? Math.min(value.failures, 1e6) : 0,
         decayedAt,
         firstTokenMs,
         streamFirstTokenMs,
-        media: media.firstTokenMs === null && media.streamFirstTokenMs === null ? null : media,
+        media: parseMediaTiming(value.media),
         tokensPerSecond,
         provenTokensPerSecond: positiveThroughputOrNull(value.provenTokensPerSecond),
         lastSuccessAt,
