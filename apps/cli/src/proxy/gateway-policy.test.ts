@@ -712,21 +712,17 @@ test('once the first discovery ends, or after two minutes, unknown models get mo
   assert.equal(((await res.json()) as any).error.code, 'model_not_found')
 })
 
-test('a model no known seller lists gets 404 at once, with one background refresh', async (t) => {
+test('a model no known seller lists gets 404 at once; a refresh already running is waited for', async (t) => {
   const h = await startHarness(t, [cheap])
   delete (h.proxy as any)._getPeers
-  let started = 0
-  let finished = 0
-  ;(h.proxy as any)._refreshPeersNow = async () => {
-    started += 1
-    await new Promise((resolve) => setTimeout(resolve, 1_000).unref())
-    finished += 1
-    return [cheap]
-  }
-  for (let i = 0; i < 2; i += 1) {
-    assert.equal((await chat(h, {}, 'qwen3-coder')).status, 404)
-  }
-  assert.deepEqual([started, finished], [1, 0])
+  let finishRefresh = (_peers: PeerInfo[]) => {}
+  ;(h.proxy as any)._refreshPeersNow = () =>
+    (h.proxy as any)._peerRefreshPromise ??= new Promise<PeerInfo[]>((resolve) => { finishRefresh = resolve })
+  assert.equal((await chat(h, {}, 'qwen3-coder')).status, 404)
+  assert.ok((h.proxy as any)._peerRefreshPromise)
+  const joined = chat(h, {}, 'qwen3-coder')
+  setTimeout(() => finishRefresh([{ ...cheap, providerServiceApiProtocols: { openai: { services: { 'qwen3-coder': ['openai-chat-completions'] } } } }]), 50)
+  assert.equal((await joined).status, 200)
 })
 
 test('a stale peer cache, a listed model no route fits, or required parameters still wait for a refresh', async (t) => {

@@ -5478,8 +5478,8 @@ export class BuyerProxy {
       const cacheAgeMs = Date.now() - this._cacheLastUpdatedAtMs
       // A router's recommendation keeps the 502 that moves on to its next one.
       const fastMiss = source === 'direct' && selection.candidatePeers.length === 0 && routeRequiredParameters.length === 0
-        && cacheAgeMs <= this._peerCacheTtlMs && !this._initialDiscoveryRunning()
-        && !buildNetworkServiceOffers(peers, { includeFailing: true }).some((offer) => isRequestedServiceMatch(offer.serviceId, requestedService))
+        && cacheAgeMs <= this._peerCacheTtlMs && !this._initialDiscoveryRunning() && !this._peerRefreshPromise
+        && buildNetworkServiceOffers(peers, { includeFailing: true, only: (_provider, serviceId) => isRequestedServiceMatch(serviceId, requestedService) }).length === 0
       if (fastMiss) {
         this._onModelNotFound(null, requestedService)
       } else if ((selection.candidatePeers.length === 0 || cacheAgeMs > this._peerCacheTtlMs) && !this._initialDiscoveryRunning()) {
