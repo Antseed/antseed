@@ -96,8 +96,6 @@ export interface RoutePlanOptions {
   preferFreeRoutes?: boolean
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
-  /** Protocols the request cannot be translated to (`untranslatableFormat`). */
-  skipTargets?: readonly ServiceApiProtocol[]
 }
 
 export function getExplicitProviderOverride(request: SerializedHttpRequest): string | null {
@@ -284,7 +282,6 @@ export function findFailingServiceRoutes(
   requestedService: string,
   explicitProvider: string | null,
   requiredParameters: readonly string[],
-  skipTargets: readonly ServiceApiProtocol[] = [],
 ): Array<{ peerId: string; serviceId: string; health: ServiceHealth }> {
   const routes: Array<{ peerId: string; serviceId: string; health: ServiceHealth }> = []
   for (const peer of peers) {
@@ -292,7 +289,7 @@ export function findFailingServiceRoutes(
     // parameters must not hide a capable one that is failing.
     const providers = explicitProvider ? [explicitProvider] : [...new Set(peer.providers.map((provider) => provider.trim().toLowerCase()))]
     for (const provider of providers) {
-      const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, provider, { serviceFilterMode: 'lenient', skipTargets })
+      const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, provider, { serviceFilterMode: 'lenient' })
       if (!plan?.serviceId) continue
       const health = providerServiceHealthFor(peer.providerServiceHealth, plan.provider, plan.serviceId)
       if (!isServiceHealthFailing(health)) continue
@@ -321,25 +318,15 @@ export function findFailingServiceOffers(
   ))
 }
 
-/** Peers as if none of their own health checks failed, to tell a seller that is only failing for now from none at all. */
-export function withoutReportedHealth(peers: PeerInfo[]): PeerInfo[] {
-  return peers.map((peer) => ({ ...peer, providerServiceHealth: undefined }))
-}
-
-function selectRouteTarget(requestProtocol: ServiceApiProtocol, supportedProtocols: ServiceApiProtocol[], skipTargets: readonly ServiceApiProtocol[]) {
-  return selectTargetProtocolForRequest(requestProtocol, supportedProtocols.filter((protocol) => !skipTargets.includes(protocol)))
-}
-
 function selectProviderByProtocol(
   candidates: string[],
   requestProtocol: ServiceApiProtocol,
   getSupportedProtocols: (provider: string) => ServiceApiProtocol[],
-  skipTargets: readonly ServiceApiProtocol[],
 ): PeerProtocolRoutePlan | null {
   let transformedFallback: PeerProtocolRoutePlan | null = null
   for (const provider of candidates) {
     const supportedProtocols = getSupportedProtocols(provider)
-    const selection = selectRouteTarget(requestProtocol, supportedProtocols, skipTargets)
+    const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols)
     if (!selection) {
       continue
     }
@@ -448,7 +435,6 @@ function selectAdvertisedServiceByProtocol(
   voice: unknown,
   preferFreeRoutes: boolean,
   requiredParameters: readonly string[],
-  skipTargets: readonly ServiceApiProtocol[],
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
@@ -468,7 +454,7 @@ function selectAdvertisedServiceByProtocol(
       } else if (offer.protocol) {
         supportedProtocols = [offer.protocol]
       }
-      const selection = selectRouteTarget(requestProtocol, supportedProtocols, skipTargets)
+      const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols)
       if (!selection) continue
       compatible.push({
         offer,
@@ -513,7 +499,7 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [], skipTargets = [] } = options
+  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [] } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -579,7 +565,6 @@ export function resolvePeerRoutePlan(
         voice,
         preferFreeRoutes,
         requiredParameters,
-        skipTargets,
       )
       if (exactPlan) return exactPlan
     }
@@ -596,7 +581,6 @@ export function resolvePeerRoutePlan(
     candidates,
     requestProtocol,
     (provider) => getPeerProviderProtocols(peer, provider, requestedService, serviceFilterMode),
-    skipTargets,
   )
 }
 

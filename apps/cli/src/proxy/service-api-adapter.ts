@@ -9,7 +9,6 @@ export {
   transformRequest,
   transformResponse,
   transformResponseWithOutcome,
-  untranslatableFormat,
   withoutAdapterReasoningItems,
   withoutAdapterThinkingBlocks,
 } from '@antseed/api-adapter'
