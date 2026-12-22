@@ -6068,30 +6068,35 @@ test('giving up the agent id does not lift a live DIFF penalty before it expires
   }
 })
 
-/** Sends the first request after a restart: the saved seller list is stale, so it runs a real discovery first. */
-async function firstRequestAfterRestart(saved: Record<string, unknown>, scanned: Partial<PeerInfo>, minTrustScore: number) {
+/**
+ * Sends the first request after a restart: the saved seller list is stale, so it runs a real discovery first.
+ * With `pinned`, the request pins the seller and only the lookup on the seller's own DHT topic finds it.
+ */
+async function firstRequestAfterRestart(saved: Record<string, unknown>, scanned: Partial<PeerInfo>, minTrustScore: number, pinned = false) {
   const seller: PeerInfo = { ...makePeer('a', ['openai']), providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } },
     providerServiceApiProtocols: { openai: { services: { 'gpt-4o': ['openai-chat-completions'] } } } }
-  const sent: string[] = []
+  const sent: PeerInfo[] = []
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: '/tmp/antseed-test',
     routingPreferences: { ...priceAndTrustPreferences, minTrustScore },
     node: {
       router: permissiveRouter(),
-      discoverPeers: async () => [{ ...seller, ...scanned }],
+      discoverPeers: async () => [pinned ? makePeer('b', ['openai']) : { ...seller, ...scanned }],
+      findPeer: async () => ({ ...seller, ...scanned }),
       sendRequest: async (peer: PeerInfo, request: { requestId: string }) => {
-        sent.push(peer.peerId)
+        sent.push(peer)
         return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
       },
     } as any }) as any
   proxy._mergeStateFile = async () => true
   proxy._cachedPeers = parsePersistedPeers(JSON.parse(JSON.stringify({ discoveredPeers: [{ ...seller, ...saved }] })))
   assert.equal(proxy._cachedPeers.length, 1)
-  await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-4o', messages: [] } }))
-  return sent
+  await invokeProxy(proxy, makeProxyRequest({ headers: pinned ? { 'x-antseed-pin-peer': seller.peerId } : {}, body: { model: 'gpt-4o', messages: [] } }))
+  const state = proxy._peersStatePatch().discoveredPeers.find((peer: { peerId: string }) => peer.peerId === seller.peerId)
+  return { sentTo: sent.map((peer) => peer.peerId), sent, state }
 }
 
 test('the first request after a restart ranks a seller by its saved score when the chain does not answer', async () => {
-  assert.deepEqual(await firstRequestAfterRestart({ onChainReputationScore: 72 }, {}, 60), ['a'.repeat(40)])
+  assert.deepEqual((await firstRequestAfterRestart({ onChainReputationScore: 72 }, {}, 60)).sentTo, ['a'.repeat(40)])
 })
 
 test('the first request after a restart applies a live DIFF penalty to a seller that gave up its agent id', async () => {
@@ -6099,9 +6104,31 @@ test('the first request after a restart applies a live DIFF penalty to a seller 
   const identity = verifiedIdentity(now)
   const noAgentId = { ...identity, onChainAgentId: undefined, onChainVerificationStatus: undefined, onChainReputationScore: 5, trust: { score: 5 } } as unknown as Partial<PeerInfo>
   const penalized = { ...identity, onChainAgentId: 7, onChainVerificationFetchedAt: now, onChainVerificationStatus: { sameCount: 0, diffCount: 5, pointsMultiplierBps: 0 } }
-  assert.deepEqual(await firstRequestAfterRestart({ ...identity, onChainAgentId: 7 }, noAgentId, 1), ['a'.repeat(40)])
-  assert.deepEqual(await firstRequestAfterRestart(penalized, noAgentId, 1), [])
+  assert.deepEqual((await firstRequestAfterRestart({ ...identity, onChainAgentId: 7 }, noAgentId, 1)).sentTo, ['a'.repeat(40)])
+  assert.deepEqual((await firstRequestAfterRestart(penalized, noAgentId, 1)).sentTo, [])
 })
+
+for (const pinned of [false, true]) {
+  const path = pinned ? 'a pinned lookup' : 'a forced refresh'
+  const saved = { sellerContract: 'c'.repeat(40), onChainReputationScore: 72 }
+
+  test(`a seller that stopped using a seller contract is not paid through it after ${path}`, async () => {
+    // The new announcement names no contract, and the trust read failed, so there is no new score.
+    const metadata: PeerInfo['metadata'] = { peerId: 'a'.repeat(40) as PeerInfo['peerId'], version: 19, providers: [], region: 'unknown', timestamp: Date.now(), signature: '' }
+    const { sent, state } = await firstRequestAfterRestart(saved, { metadata }, 60, pinned)
+    assert.equal(sent.length, 1)
+    assert.equal(sent[0]!.metadata?.sellerContract, undefined)
+    assert.equal(state.sellerContract, null)
+    assert.equal(sent[0]!.onChainReputationScore, 72)
+    assert.equal(state.onChainReputationScore, 72)
+  })
+
+  test(`an update without metadata keeps the seller contract after ${path}`, async () => {
+    const { sent, state } = await firstRequestAfterRestart(saved, {}, 60, pinned)
+    assert.equal(sent[0]!.metadata?.sellerContract, saved.sellerContract)
+    assert.equal(state.sellerContract, saved.sellerContract)
+  })
+}
 
 test('parsePersistedPeers leaves metadata undefined when sellerContract is absent', () => {
   const [peer] = parsePersistedPeers(

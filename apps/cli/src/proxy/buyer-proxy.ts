@@ -3239,6 +3239,8 @@ export class BuyerProxy {
       }
       // Fresh observations are authoritative for discoveryAddress so a retired fallback endpoint is cleared.
       if (peer.discoveryAddress === undefined) delete mergedPeer.discoveryAddress
+      // A new announcement without a seller contract retires the old one: payments must not go through it.
+      if (peer.metadata && !peer.metadata.sellerContract) delete mergedPeer.metadata?.sellerContract
       if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) {
         mergedPeer.lastReachedAt = prev.lastReachedAt
       }
