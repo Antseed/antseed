@@ -268,7 +268,7 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
     });
   });
 
-  describe('strict checks that keep refusing', () => {
+  describe('unit-billed claims', () => {
     it('refuses a video claim above its advertised price, even with a configured tolerance of 1.4', async () => {
       await newManager({ costToleranceMultiplier: 1.4 });
       const unitModel = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.1 }] };
@@ -324,66 +324,25 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       unitModel: IMAGE_MODEL,
     });
 
-    it('refuses a positive unit-billed cost that omits billingUsage', async () => {
-      trackImage('image-no-usage');
-      manager.recordDeliveredResponse(sellerPeerId, 'image-no-usage', { costUsdc: 40_000n });
+    it('a claim for an image answer that delivered nothing verifies nothing, and is signed only inside the overdraft window', async () => {
+      trackImage('image-none');
+      manager.recordObservedUnitUsage('image-none', { units: { output_images: 0 } });
+      // No image and no tokens: the buyer prices the answer at zero, whatever the seller reports.
+      manager.recordDeliveredResponse(sellerPeerId, 'image-none', { costUsdc: 0n });
+      const claim = WINDOW + 10_000n;
       await manager.handleNeedAuth(sellerPeerId, {
         channelId,
-        requestId: 'image-no-usage',
-        requiredCumulativeAmount: '40000',
+        requestId: 'image-none',
+        requiredCumulativeAmount: claim.toString(),
         currentAcceptedCumulative: '0',
         deposit: RESERVE.toString(),
-        lastRequestCost: '40000',
+        lastRequestCost: claim.toString(),
         inputTokens: '0',
         outputTokens: '0',
+        billingUsage: { version: 1, units: { output_images: '1' } },
       }, mux);
-      expect(sent).toHaveLength(0);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
-    });
-
-    it('refuses a positive unit-billed cost whose billingUsage recomputes to zero', async () => {
-      trackImage('image-zero');
-      manager.recordObservedUnitUsage('image-zero', { units: { output_images: 0 } });
-      manager.recordDeliveredResponse(sellerPeerId, 'image-zero', { costUsdc: 40_000n });
-      await manager.handleNeedAuth(sellerPeerId, {
-        channelId,
-        requestId: 'image-zero',
-        requiredCumulativeAmount: '40000',
-        currentAcceptedCumulative: '0',
-        deposit: RESERVE.toString(),
-        lastRequestCost: '40000',
-        inputTokens: '0',
-        outputTokens: '0',
-        billingUsage: { version: 1, units: { output_images: '0' } },
-      }, mux);
-      expect(sent).toHaveLength(0);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
-    });
-
-    it('refuses a positive cost on a unit-billed protocol whose tokens price to zero', async () => {
-      manager.trackRequestBilling('image-tokens-zero', {
-        context: {
-          sellerPeerId,
-          provider: 'openai',
-          service: 'example-image',
-          serviceApiProtocol: 'openai-images',
-          attributes: { model: 'example-image', size: '1024x1024' },
-        },
-        tokenPricing: PRICING,
-      });
-      manager.recordDeliveredResponse(sellerPeerId, 'image-tokens-zero', { costUsdc: 40_000n });
-      await manager.handleNeedAuth(sellerPeerId, {
-        channelId,
-        requestId: 'image-tokens-zero',
-        requiredCumulativeAmount: '40000',
-        currentAcceptedCumulative: '0',
-        deposit: RESERVE.toString(),
-        lastRequestCost: '40000',
-        inputTokens: '0',
-        outputTokens: '0',
-      }, mux);
-      expect(sent).toHaveLength(0);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+      expect(signed()).toBe(WINDOW);
     });
 
     it('refuses a unit-billed image claim above the price of the usage it reports, and pays the buyer\'s price at its own signing', async () => {

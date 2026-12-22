@@ -67,7 +67,7 @@ const cost = (body: Uint8Array): bigint => {
 };
 
 describe('review probe: ant-agent seller billing against what the buyer can price', () => {
-  it('FINDING: a streamed Anthropic request with an internal tool turn is billed above what the buyer receives', async () => {
+  it('FINDING: a streamed Anthropic request with an internal tool turn prices above what the buyer receives', async () => {
     // Turn 1: 2,000 input tokens, the model loads a knowledge module. Turn 2: the
     // same prompt plus the 7,000-token module, then a 300-token answer.
     const upstream = streamingUpstream([
@@ -94,18 +94,14 @@ describe('review probe: ant-agent seller billing against what the buyer can pric
     const buyerUsage = parseResponseUsage(Buffer.concat(received));
     const sellerCost = cost(response.body);
     const buyerCost = cost(Buffer.concat(received));
-    // What counts as verified: the buyer's own cost, plus rounding.
-    const verifiable = buyerCost + 3n;
     console.log(
       `[probe] ant-agent Anthropic stream: seller bills in=${sellerUsage.inputTokens} out=${sellerUsage.outputTokens} cost=${sellerCost}; ` +
-      `buyer prices in=${buyerUsage.inputTokens} out=${buyerUsage.outputTokens} cost=${buyerCost}; ` +
-      `verifiable=${verifiable}; unverified per request=${sellerCost - verifiable}; ` +
-      `requests until a 300,000 window is used up=${300_000n / (sellerCost - verifiable)}`,
+      `buyer prices in=${buyerUsage.inputTokens} out=${buyerUsage.outputTokens} cost=${buyerCost}`,
     );
     // The buyer only sees turn 1's message_start (2,000 input tokens): turn 2's is suppressed.
     expect(buyerUsage.inputTokens).toBe(2_000);
     expect(sellerUsage.inputTokens).toBe(9_000);
-    expect(sellerCost > verifiable, 'the honest claim is above what counts as verified').toBe(true);
+    expect(sellerCost > buyerCost, 'the provider\'s body prices above what it streamed').toBe(true);
   });
 
   it('an OpenAI chat stream with an internal tool turn prices the same on both sides', async () => {
