@@ -242,8 +242,7 @@ export async function runAgentLoop(
 
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
-      const cleaned = stripInternalToolCalls(responseBody, format);
-      return usage.finish(augReq.body, response, undefined, encoder.encode(JSON.stringify(cleaned)));
+      return usage.finish(augReq.body, response, undefined, stripInternalToolCalls(responseBody, format));
     }
     usage.add(augReq.body, response);
 
@@ -262,8 +261,7 @@ export async function runAgentLoop(
   const response = await inner.handleRequest(finalReq);
   try {
     const responseBody = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
-    const cleaned = stripInternalToolCalls(responseBody, format);
-    return usage.finish(finalReq.body, response, undefined, encoder.encode(JSON.stringify(cleaned)));
+    return usage.finish(finalReq.body, response, undefined, stripInternalToolCalls(responseBody, format));
   } catch {
     return response;
   }

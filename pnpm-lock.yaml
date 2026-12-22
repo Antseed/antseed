@@ -859,6 +859,10 @@ importers:
         version: 1.6.1(@types/node@20.19.33)(lightningcss@1.32.0)(sass@1.97.3)(terser@5.46.0)
 
   packages/ant-agent:
+    dependencies:
+      '@antseed/api-adapter':
+        specifier: workspace:*
+        version: link:../api-adapter
     devDependencies:
       '@antseed/node':
         specifier: workspace:*

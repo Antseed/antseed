@@ -147,6 +147,11 @@ describe('readStreamEvents', () => {
     expect(read('data: {"a":\ndata: 1}\n\n')).toEqual([{ names: [], values: [{ a: 1 }], data: '{"a":\n1}', closed: true }]);
   });
 
+  it.each([['CRLF', '\r\n'], ['CR', '\r']])('reads %s line endings as it reads LF', (_name, eol) => {
+    const text = 'event: delta\ndata: {"a":\ndata: 1}\n\ndata: {"b":2}\n\ndata: {"c":3}\n';
+    expect(read(text.replaceAll('\n', eol))).toEqual(read(text));
+  });
+
   it('reads the lines of a stream with no blank lines one by one', () => {
     expect(read('data: {"a":1}\ndata: {"b":2}\n')).toEqual([{ names: [], values: [{ a: 1 }, { b: 2 }], data: '{"a":1}\n{"b":2}', closed: false }]);
   });

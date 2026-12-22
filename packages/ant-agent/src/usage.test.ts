@@ -305,16 +305,25 @@ describe('agent loop usage of a complete answer', () => {
     expect(cost(received, 'chat')).toBe(CHAT_COST);
   });
 
-  it('keeps what else the upstream reports, but no breakdown that the sum makes wrong', async () => {
+  it('keeps what else the upstream reports, but no token count that covers the last call only', async () => {
     const answer = chatSse(true, {
-      ...CHAT, input_tokens: 1000, service_tier: 'default', completion_tokens_details: { reasoning_tokens: 5 },
-      prompt_tokens_details: { audio_tokens: 7, text_tokens: 993, cached_tokens: 600, cache_write_tokens: 300 }, prompt_cache_hit_tokens: 600,
+      ...CHAT, input_tokens: 1000, citation_tokens: 3, service_tier: 'default', completion_tokens_details: { reasoning_tokens: 5, tier: 'high' },
+      prompt_tokens_details: { audio_tokens: 7, cached_tokens: 600, cache_write_tokens: 300, tier: 'low' }, prompt_cache_hit_tokens: 600,
     });
     const { text } = await stream(scriptedProvider([chatSse(false, CHAT), answer]), 'chat');
     expect(JSON.parse(text.split('\n\n').at(-3)!.slice(6)).usage).toEqual({
-      service_tier: 'default', completion_tokens_details: { reasoning_tokens: 5 },
-      prompt_tokens: 2000, completion_tokens: 40, total_tokens: 2040, prompt_tokens_details: { audio_tokens: 7, cached_tokens: 600 },
+      service_tier: 'default', completion_tokens_details: { tier: 'high' },
+      prompt_tokens: 2000, completion_tokens: 40, total_tokens: 2040, prompt_tokens_details: { cached_tokens: 600, tier: 'low' },
     });
+  });
+
+  it.each(['anthropic', 'chat', 'responses'] as const)('a tool round with CR line endings is counted, and no byte of it changes (%s)', async (format) => {
+    const [first, ...rest] = STREAMS[format];
+    const { received, text } = await stream(scriptedProvider([first!.replaceAll('\n', '\r'), ...rest], { chunkBytes: 37 }), format);
+    expect(cost(received, format)).toBe(TOTAL_COST);
+    const { text: sameInLf } = await stream(scriptedProvider(STREAMS[format]), format);
+    expect(text.replaceAll('\r', '\n')).toBe(sameInLf);
+    expect(text.includes('\r')).toBe(true);
   });
 
   it.each([['with', 5], ['without', 4]])('chat usage that comes before the finish chunk is totalled (%s [DONE])', async (_name, count) => {
@@ -475,6 +484,14 @@ describe('agent loop usage of an irregular loop', () => {
   ] as const)('a stream (%s) cut before the blank line of %s keeps its price', async (format, _event, cut, expected) => {
     const { received } = await lastCall(format, (body) => body.replace(cut, ''));
     expect(cost(received, format)).toBe(expected);
+  });
+
+  it.each([['a tool round', 1], ['the answer', 2]])('a Messages loop in which %s ends before message_stop keeps its price', async (_name, cut) => {
+    const bodies = STREAMS.anthropic.map((body, call) => (call === cut ? body.slice(0, body.indexOf('event: message_stop')) : body));
+    const { received, text } = await stream(scriptedProvider(bodies), 'anthropic');
+    // As before: the first call's input and the last call's output.
+    expect(cost(received, 'anthropic')).toBe(2100 * 3 + 500 * 15);
+    expect(text).toContain('"usage":{"output_tokens":500}');
   });
 
   it('a Messages stream that ends without a stop reason keeps its price', async () => {
