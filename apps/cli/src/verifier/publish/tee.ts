@@ -42,7 +42,8 @@ const BYTES32 = /^0x[0-9a-f]{64}$/
  * compare-and-set guards on chain, read right before sending. Skipped when: the module is not configured; this auditor
  * lacks the TEE role; the agent is owned by the auditor or its payout; this payout already reported the same kind
  * (attest or revoke) in the round; or the verdict is NONE for an agent with no unexpired attestation (a seller that
- * never claimed a TEE is not audited: a NONE only revokes). A level above NONE needs an image digest. An inconclusive
+ * never claimed a TEE is not audited: a NONE only revokes). An invalid result is refused, such as a level above NONE
+ * without an image digest. An inconclusive
  * verdict is never sent, and a NONE only when the result says it judged a quote (`inconclusive: false`). A result that
  * leaves out its agent, owner, epoch or round, or names others than the target's, is refused. A NODE only because the seller sent no upstream
  * evidence waits while the owner's FULL_STACK is unexpired: each payout has one vote per round, and the seller may have
@@ -66,7 +67,7 @@ export async function submitTeeAttestation(input: {
   const { tee } = suite
   const level = input.verdict.level as TeeLevelValue
   if (level !== TEE_LEVEL.NONE && level !== TEE_LEVEL.NODE && level !== TEE_LEVEL.FULL_STACK) {
-    return { level, ...outcome('skipped', `unknown TEE level ${input.verdict.level}`) }
+    return { level, ...outcome('refused', `unknown TEE level ${input.verdict.level}`) }
   }
   if (!tee) return { level, ...outcome('skipped', 'no TEE attestation audits contract is configured') }
   if (input.verdict.inconclusive !== undefined && typeof input.verdict.inconclusive !== 'boolean') {
@@ -84,10 +85,10 @@ export async function submitTeeAttestation(input: {
     return { level, ...outcome('refused', `the result is for agent ${observed.agentId}, not agent ${agentId}`) }
   }
   if (!BYTES32.test(input.evidenceHash.toLowerCase()) || input.evidenceHash === ZeroHash) {
-    return { level, ...outcome('skipped', 'the evidence hash must be a non-zero bytes32') }
+    return { level, ...outcome('refused', 'the evidence hash must be a non-zero bytes32') }
   }
   const imageDigest = level === TEE_LEVEL.NONE ? ZeroHash : input.verdict.imageDigest?.toLowerCase() ?? null
-  if (!imageDigest || !BYTES32.test(imageDigest)) return { level, ...outcome('skipped', 'a level above NONE needs the approved image digest') }
+  if (!imageDigest || !BYTES32.test(imageDigest)) return { level, ...outcome('refused', 'a level above NONE needs the approved image digest, as 0x and 64 hex digits') }
   if (level !== TEE_LEVEL.NONE && imageDigest === ZeroHash) {
     return { level, ...outcome('refused', 'the result names the zero image digest; a level above NONE needs the approved one') }
   }

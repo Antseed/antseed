@@ -78,6 +78,23 @@ test('a result whose inconclusive is not a boolean is refused, at any level', as
   assert.deepEqual(calls, { simulated: 0, sent: 0 })
 })
 
+test('a result with an invalid level, image digest or evidence hash is refused, not skipped', async () => {
+  const { suite, calls } = fakeSuite()
+  const node = { ...OBSERVED, level: TEE_LEVEL.NODE, imageDigest: DIGEST, reason: 'node attested', inconclusive: false }
+  for (const [verdict, evidenceHash, why] of [
+    [{ ...node, level: 3 }, EVIDENCE, /unknown TEE level 3/],
+    [{ ...node, imageDigest: null }, EVIDENCE, /needs the approved image digest/],
+    [{ ...node, imageDigest: `sha256:${'ab'.repeat(32)}` }, EVIDENCE, /needs the approved image digest/],
+    [node, ZeroHash, /evidence hash must be/],
+    [node, '0x12', /evidence hash must be/],
+  ] as const) {
+    const result = await submitTeeAttestation({ suite, signer, agentId: 7n, verdict, evidenceHash })
+    assert.equal(result.status, 'refused', result.reason)
+    assert.match(result.reason, why)
+  }
+  assert.deepEqual(calls, { simulated: 0, sent: 0 })
+})
+
 const revocation: Result = { level: TEE_LEVEL.NONE, imageDigest: null, reason: 'TCB status not acceptable', inconclusive: false }
 
 test('a level is never reported for an agent a contract owns, but its attestation can still be revoked', async () => {
