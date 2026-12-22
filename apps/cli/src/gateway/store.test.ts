@@ -120,6 +120,45 @@ test('setup, invites and members', () => {
     const second = store.createInvite({ label: 'Gone', email: null, orgRole: 'member', workspaces: [], expiresAt: 9_000, createdBy: null })
     assert.equal(store.deleteInvite(second.invite.id), true)
     assert.equal(store.getMember(second.invite.memberId), null)
+
+    // Who never joined: the first owner and a joined member did, also once disabled; a disabled invitee did not.
+    assert.equal(owner.joinedAt, 1_000)
+    assert.equal(joined.joinedAt, 2_000)
+    store.setMemberStatus(owner.id, 'disabled')
+    store.setMemberStatus(joined.id, 'disabled')
+    assert.equal(store.memberNeverJoined(owner.id), false, 'a disabled first owner joined, with or without sign-in methods')
+    assert.equal(store.memberNeverJoined(joined.id), false)
+    assert.equal(store.deleteUnjoinedMember(owner.id), false)
+    assert.equal(store.reissueInvite(owner.id, { expiresAt: 9_000, createdBy: null }), null)
+    store.setMemberStatus(owner.id, 'active')
+    const third = store.createInvite({ label: 'Lee', email: 'lee@example.test', orgRole: 'member', workspaces: [{ workspaceId: DEFAULT_WORKSPACE_ID, role: 'admin' }], expiresAt: 9_000, createdBy: null })
+    store.setMemberStatus(third.invite.memberId, 'disabled')
+    assert.equal(store.memberNeverJoined(third.invite.memberId), true)
+    assert.equal(store.deleteInvite(third.invite.id), true)
+    assert.ok(store.getMember(third.invite.memberId), 'revoking the invite of a disabled invitee keeps them')
+
+    // A new invite for them: back to invited, same workspaces, a usable link.
+    assert.equal(store.reissueInvite(joined.id, { expiresAt: 9_000, createdBy: null }), null)
+    const again = store.reissueInvite(third.invite.memberId, { expiresAt: 9_000, createdBy: owner.id })!
+    assert.equal(again.invite.email, 'lee@example.test')
+    assert.deepEqual(again.invite.workspaces, [{ workspaceId: DEFAULT_WORKSPACE_ID, role: 'admin' }])
+    assert.equal(store.getMember(third.invite.memberId)!.status, 'invited')
+    assert.equal(store.peekInvite(hashApiKey(again.token), now)?.member.id, third.invite.memberId)
+
+    // Deleting frees the email; a joined member is never deleted.
+    assert.equal(store.memberHasHistory(third.invite.memberId), false)
+    assert.equal(store.deleteUnjoinedMember(joined.id), false)
+    assert.equal(store.deleteUnjoinedMember(third.invite.memberId), true)
+    assert.equal(store.findMemberByEmail('lee@example.test'), null)
+    assert.equal(store.peekInvite(hashApiKey(again.token), now), null)
+
+    // A member history names stays when their invite is cancelled or they are removed.
+    const kept = store.createInvite({ label: 'Kai', email: null, orgRole: 'member', workspaces: [], expiresAt: 9_000, createdBy: null })
+    store.createKey({ label: 'Kai key', workspaceId: DEFAULT_WORKSPACE_ID, ownerMemberId: kept.invite.memberId, limits: { daily: null, weekly: null, monthly: null, total: null }, expiresAt: null })
+    assert.equal(store.memberHasHistory(kept.invite.memberId), true)
+    assert.equal(store.deleteUnjoinedMember(kept.invite.memberId), false)
+    assert.equal(store.deleteInvite(kept.invite.id), true)
+    assert.ok(store.getMember(kept.invite.memberId), 'cancelling the invite keeps a member history names')
   } finally {
     store.close()
     cleanup()
