@@ -8,6 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
+- Contracts deployment: migration M005 (`pnpm contracts:deploy -- M005 --network <network> --dry-run`, then `--broadcast`) deploys the AIP-7 `AntseedStakeBackedUsagePolicy` and sets `pointsPerAnts` and `buyerBpsAboveCap` (both required). It does not register the policy: the points policy registry owner appends it as the last modifier, a manual step, and it must stay last when other modifiers are added or replaced. The M005 README gives the Safe batches.
 - Gateway Docker image: `ghcr.io/antseed/gateway` runs the gateway and its buyer in one container, for linux/amd64 and linux/arm64, tagged with the CLI version inside. `deploy/gateway` adds a Docker Compose file that serves it over HTTPS through Caddy. See [Run a gateway with Docker](https://antseed.com/docs/gateway/docker/).
 - Buyer proxy: a translated stream that fails midway ends with `x-antseed-stream-error` and `x-antseed-stream-error-message` HTTP trailers, announced in a `Trailer` header, so the gateway and other HTTP clients can tell it from a complete answer.
 

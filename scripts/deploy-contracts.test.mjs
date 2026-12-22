@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { broadcastPath, mergeBroadcast, parseBroadcast, runForgeScript } from './deployments/runtime/foundry.mjs';
+import { broadcastPath, mergeBroadcast, parseBroadcast, receiptPath, runForgeScript } from './deployments/runtime/foundry.mjs';
 
 import {
   buildMigrationRegistry,
@@ -53,6 +53,10 @@ import { recordErrors } from './validate-contract-deployments.mjs';
 import { assertSignerOwners, parseSignerSpecs, resolveSigners, signerEnvironment } from './deployments/runtime/signers.mjs';
 import { parseSandboxArgs } from './m001-sandbox.mjs';
 import { renderNetwork } from './generate-contract-chain-config.mjs';
+import {
+  activationRecords as m005ActivationRecords, classifyM005, migration as m005, parseBuyerBpsAboveCap, parsePointsPerAnts,
+  RELEASE as M005_RELEASE, stakeBackedOwner,
+} from './deployments/m005.mjs';
 import { activationRecords, DEPLOYMENTS, migration as m003, parseBonusBps, rejectAuditorList, RELEASE as M003_RELEASE, verificationOwner } from './deployments/m003.mjs';
 
 const ADDRESS = {
@@ -490,7 +494,7 @@ test('reports incomplete network baselines before deployment', () => {
 
 test('registers migrations explicitly', () => {
   assert.equal(getDeploymentMigration('M001').id, 'M001');
-  assert.deepEqual([...deploymentMigrations.keys()], ['M001', 'M002', 'M003', 'M004']);
+  assert.deepEqual([...deploymentMigrations.keys()], ['M001', 'M002', 'M003', 'M004', 'M005']);
   assert.equal(getDeploymentMigration('M002').id, 'M002');
 });
 
@@ -2651,4 +2655,99 @@ test('M004 records keep the registry CREATE receipt from an interrupted earlier 
 test('forge verification passes --etherscan-api-version only to Foundry versions that have it', () => {
   assert.equal(forgeSupportsEtherscanApiVersion('      --etherscan-api-key <KEY>\n      --etherscan-api-version <VERSION>'), true);
   assert.equal(forgeSupportsEtherscanApiVersion('      --etherscan-api-key <KEY>\n'), false);
+});
+
+test('M005 registers one deploy phase and validates its settings', () => {
+  assert.equal(getDeploymentMigration('M005'), m005);
+  assert.deepEqual(m005.phases.map((phase) => phase.id), ['deploy']);
+  assert.deepEqual(m005.phases[0].signers(), ['stakeBackedOwner']);
+  assert.equal(buildReleaseOwners().get(M005_RELEASE), m005);
+  for (const network of ['base-mainnet', 'base-sepolia']) {
+    assert.equal(parseDeployArgs(['M005', '--network', network, '--dry-run']).migration, 'M005');
+  }
+  assert.throws(() => parseDeployArgs(['M005', '--network', 'base-sepolia', '--fork-test']), /M005 supports/);
+  const rehearsal = resolveRehearsal(m005, { ...REHEARSAL_OPTIONS, migration: 'M005' }, deploymentMigrations);
+  assert.deepEqual(rehearsal.migrations.map((entry) => entry.id), ['M001', 'M005']);
+  assert.doesNotThrow(() => m005.validateBaseline({ contracts: {
+    usageAccounting: { address: ADDRESS.usageAccounting }, pointsPolicyRegistry: { address: ADDRESS.pointsPolicyRegistry },
+  } }));
+  assert.throws(() => m005.validateBaseline({ contracts: {} }), /missing usageAccounting/);
+
+  assert.equal(parsePointsPerAnts('45000'), 45_000);
+  for (const value of [undefined, '', '0', '-1', '1.5', 'abc']) {
+    assert.throws(() => parsePointsPerAnts(value), /positive integer/, 'the rate has no default and is never 0');
+  }
+  assert.equal(parseBuyerBpsAboveCap('1000'), 1_000);
+  assert.equal(parseBuyerBpsAboveCap('0'), 0);
+  assert.equal(parseBuyerBpsAboveCap('10000'), 10_000);
+  for (const value of [undefined, '', '10001', '-1', '1.5']) {
+    assert.throws(() => parseBuyerBpsAboveCap(value), /from 0 to 10000/);
+  }
+  assert.equal(stakeBackedOwner(ADDRESS.ants), ADDRESS.ants);
+  assert.throws(() => stakeBackedOwner('0x0000000000000000000000000000000000000000'), /nonzero address/);
+  assert.throws(() => stakeBackedOwner(undefined), /nonzero address/);
+});
+
+test('M005 activation adds the policy and keeps every earlier contract and setting', async () => {
+  const baseline = JSON.parse(await readFile('packages/contracts/deployments/base-mainnet/current.json', 'utf8'));
+  const original = structuredClone(baseline);
+  const policy = '0x00000000000000000000000000000000000000f6';
+  const checkpoint = {
+    usageAccounting: ADDRESS.usageAccounting, pointsPolicyRegistry: ADDRESS.pointsPolicyRegistry, owner: ADDRESS.ants,
+    deploymentNonce: 9, policyAddress: policy, pointsPerAnts: 45_000, buyerBpsAboveCap: 1_000,
+    sourceCommit: 'a'.repeat(40),
+    contracts: {
+      stakeBackedUsagePolicy: {
+        address: policy, owner: ADDRESS.ants, constructorArguments: [ADDRESS.usageAccounting, ADDRESS.ants],
+        deployedInRelease: true, transactionHash: `0x${'5'.repeat(64)}`,
+      },
+    },
+    transactions: [],
+  };
+  const { record, current } = m005ActivationRecords({ network: 'base-mainnet', canonical: baseline }, checkpoint);
+  assert.deepEqual(m005.recordErrors(record), []);
+  assert.deepEqual(baseline, original);
+  for (const [key, contract] of Object.entries(original.contracts)) {
+    assert.deepEqual(current.contracts[key], { ...contract, deployedInRelease: false });
+  }
+  for (const [key, value] of Object.entries(original.verificationConfiguration)) {
+    assert.deepEqual(current.verificationConfiguration[key], value);
+  }
+  assert.equal(current.verificationConfiguration.stakeBackedUsage.pointsPerAnts, 45_000);
+  assert.equal(current.contracts.stakeBackedUsagePolicy.address, policy);
+  assert.equal(current.release, M005_RELEASE);
+
+  const wrongConstructor = structuredClone(record);
+  wrongConstructor.contracts.stakeBackedUsagePolicy.constructorArguments = [ADDRESS.usageAccounting, ADDRESS.registry];
+  assert.ok(m005.recordErrors(wrongConstructor).includes('M005 stakeBackedUsagePolicy constructor mismatch'));
+  const wrongAddress = structuredClone(record);
+  wrongAddress.contracts.stakeBackedUsagePolicy.address = ADDRESS.registry;
+  assert.ok(m005.recordErrors(wrongAddress).includes('M005 stakeBackedUsagePolicy address mismatch'));
+  const zeroRate = structuredClone(record);
+  zeroRate.verificationConfiguration.stakeBackedUsage.pointsPerAnts = 0;
+  assert.ok(m005.recordErrors(zeroRate).length);
+  assert.ok(m005.recordErrors({ ...record, contracts: {} }).length);
+});
+
+test('M005 never replays its settings once the release is recorded', () => {
+  const deploy = m005.phases[0];
+  assert.equal(classifyM005({ deployed: false }), 'ready');
+  assert.equal(classifyM005({ deployed: true, recorded: false, settingsApplied: false }), 'ready', 'a deploy-only run finishes its settings');
+  assert.equal(classifyM005({ deployed: true, recorded: false, settingsApplied: true }), 'active');
+  // The owner later set pointsPerAnts to 0 to turn the cap off: a rerun must leave it.
+  const state = classifyM005({ deployed: true, recorded: true, settingsApplied: false });
+  assert.equal(state, 'active');
+  assert.equal(deploy.guard({ state }), false, 'no phase runs, so no transaction is sent');
+  assert.equal(deploy.guard({ state: 'ready' }), true);
+});
+
+test('M005 keeps its Foundry receipts apart from the Deploy.s.sol migrations', () => {
+  const context = { canonical: { chainId: 8453, contracts: {} }, forkTest: false };
+  const ownFile = m005.phases[0].plan(context, { deployment: { checkpoint: { policyAddress: ADDRESS.ants, pointsPerAnts: 1, buyerBpsAboveCap: 0 } } }).simulationFile;
+  assert.match(ownFile, /broadcast\/DeployStakeBackedUsage\.s\.sol\/8453\/dry-run\/run-latest\.json$/);
+  assert.equal(receiptPath(context, 'Deploy.s.sol'), broadcastPath('Deploy.s.sol', 8453));
+  assert.notEqual(receiptPath(context, 'DeployStakeBackedUsage.s.sol'), broadcastPath('Deploy.s.sol', 8453));
+  const fork = { canonical: { chainId: 8453 }, forkTest: true, receiptDirectory: '/tmp/rehearsal' };
+  assert.match(receiptPath(fork, 'DeployStakeBackedUsage.s.sol', true),
+    /^\/tmp\/rehearsal\/broadcast\/DeployStakeBackedUsage\.s\.sol\/8453\/dry-run\/run-latest\.json$/);
 });
