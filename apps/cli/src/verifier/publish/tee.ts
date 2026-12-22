@@ -16,7 +16,10 @@ export interface TeeLevelVerdictLike {
    * sent only when this is `false`, so a result without it never becomes a revocation vote.
    */
   inconclusive?: boolean
-  /** A NODE whose seller sent no provider or GPU evidence: it has none, or could not fetch it for this check. */
+  /**
+   * A NODE whose seller sent no provider or GPU evidence, or no provider quote to check its GPU evidence with: it has
+   * none, or could not fetch it for this check.
+   */
   upstreamAbsent?: boolean
   /**
    * What the result was observed for: the agent, its owner (for a NONE, the owner its attestation was confirmed for),

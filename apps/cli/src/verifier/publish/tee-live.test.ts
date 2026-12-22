@@ -47,6 +47,8 @@ function fakeSuite(options: {
   payout?: string
   /** The payout address each `hasReported` asked about. */
   askedPayouts?: string[]
+  /** The level of agent 7's attestation; NONE for no attestation yet. */
+  attestedLevel?: number
   /** The agent's current round; a clear moves it on. */
   round?: () => bigint
 } = {}) {
@@ -78,7 +80,7 @@ function fakeSuite(options: {
       currentEpoch: async () => 9n,
       currentRound: async () => options.round?.() ?? 2n,
       latestAttestation: async (agentId: bigint) => (ownerByAgent.has(agentId.toString())
-        ? { owner: options.attested ?? ownerByAgent.get(agentId.toString()), level: TEE_LEVEL.NODE, auditedEpoch: 8n, validUntilEpoch: options.validUntilEpoch ?? 10n }
+        ? { owner: options.attested ?? ownerByAgent.get(agentId.toString()), level: options.attestedLevel ?? TEE_LEVEL.NODE, auditedEpoch: 8n, validUntilEpoch: options.validUntilEpoch ?? 10n }
         : { owner: ZeroAddress, level: TEE_LEVEL.NONE, auditedEpoch: 0n, validUntilEpoch: 0n }),
       hasReported: async (agentId: bigint, revoke: boolean, reporter: string) => {
         options.askedPayouts?.push(reporter)
@@ -193,6 +195,24 @@ test('a live proxy check that could not reach the seller is inconclusive and sen
     assert.equal(calls.simulated, 0)
     assert.equal(calls.sent.length, 0)
   }
+})
+
+test('a renewal waits when the provider quote is missing and the GPU check fails for want of its nonce; a first attestation does not', async (t) => {
+  const attest = async (attestedLevel: number, detail: string) => {
+    const claims = [...passing().claims!, { claim: 'antseed-verifier:seller-provider-gpu-cc', ok: false, detail }]
+    const proxy = await fakeProxy(t, () => snapshotOf({ sellerNodeVerified: true, claims }))
+    const { suite, calls } = fakeSuite({ attestedLevel })
+    const result = await attestTeeFromProxy({ suite, signer, dataDir: proxy.dataDir, evidenceDir: join(proxy.dataDir, 'evidence'), peerId: PEER, loadSnapshot: proxy.loadSnapshot })
+    return { result, sent: calls.sent.map((sent) => sent.level) }
+  }
+  const mismatch = 'NRAS EAR nonce does not match this attestation round'
+  const renewal = await attest(TEE_LEVEL.FULL_STACK, mismatch)
+  assert.equal(renewal.result.status, 'skipped')
+  assert.match(renewal.result.reason, /nothing is reported yet/)
+  assert.deepEqual(renewal.sent, [])
+  assert.deepEqual((await attest(TEE_LEVEL.NONE, mismatch)).sent, [TEE_LEVEL.NODE])
+  // A GPU without confidential computing is a real verdict, so the renewal is a NODE at once.
+  assert.deepEqual((await attest(TEE_LEVEL.FULL_STACK, 'a GPU reported confidential-compute mode disabled')).sent, [TEE_LEVEL.NODE])
 })
 
 test('evidence from before a clear never counts after it: neither a check in flight nor its saved record sends anything', async (t) => {

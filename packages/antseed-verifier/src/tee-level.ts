@@ -35,7 +35,10 @@ export interface TeeLevelVerdict {
   reason: string
   /** The round could not judge the seller's TEE: report nothing (only ever true with level NONE). */
   inconclusive: boolean
-  /** A NODE whose seller sent no provider or no GPU evidence, and none that was judged and failed. */
+  /**
+   * A NODE whose seller sent no provider or no GPU evidence, and none that was judged and failed. Without a provider
+   * quote, a GPU failure that can come from checking it against the wrong nonce is not a judgement.
+   */
   upstreamAbsent?: boolean
 }
 
@@ -89,6 +92,16 @@ const INCONCLUSIVE_GPU_DETAILS: readonly RegExp[] = [
 const BOUND_PROVIDER = /; bound to this round \([\w-]+\)$/
 /** The caps' details for evidence the seller did not send. */
 const NO_EVIDENCE = /^seller returned no (?:TDX quote|GPU CC evidence)$/
+
+/**
+ * GPU failures that a wrong nonce gives valid evidence too. A provider's quote can name what its GPU nonce derives from
+ * (`gpuNonce` in report-data.ts); without the quote, the cap checks the GPUs against the round's own nonce.
+ */
+const NONCE_DEPENDENT_GPU_DETAILS: readonly RegExp[] = [
+  /^NRAS EAR nonce does not match this attestation round$/,
+  /^NRAS overall attestation result was not success$/,
+  /^NRAS request failed: NRAS returned HTTP (?:400|422)$/,
+]
 
 const matchesAny = (patterns: readonly RegExp[], detail: string | undefined): boolean =>
   detail !== undefined && patterns.some((pattern) => pattern.test(detail))
@@ -166,6 +179,7 @@ export function teeLevelFromVerify(result: VerifyResult): TeeLevelVerdict {
   const missing = [providerBound ? null : provider?.ok ? 'provider TDX (its quote is not bound to this round)' : 'provider TDX', gpu?.ok ? null : 'GPU confidential computing']
     .filter(Boolean).join(' and ')
   const absent = (claim: ClaimResult | undefined) => !claim || (!claim.ok && NO_EVIDENCE.test(claim.detail ?? ''))
-  const upstreamAbsent = (absent(provider) || providerBound) && (absent(gpu) || gpu?.ok === true)
+  const gpuUnjudged = absent(gpu) || (absent(provider) && matchesAny(NONCE_DEPENDENT_GPU_DETAILS, gpu?.detail))
+  const upstreamAbsent = (absent(provider) || providerBound) && (gpuUnjudged || gpu?.ok === true)
   return { level: TEE_LEVEL.NODE, imageDigest, claims: [node, bound], reason: `node attested; ${missing} not attested`, inconclusive: false, upstreamAbsent }
 }

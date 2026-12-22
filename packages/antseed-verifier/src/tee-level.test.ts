@@ -45,6 +45,30 @@ describe('teeLevelFromVerify', () => {
     expect(absent([provider(false, 'TCB status not acceptable: OutOfDate')])).toBe(false)
   })
 
+  it('without a provider quote, a GPU failure that can come from the nonce the quote would have named is no judgement', () => {
+    const verdictOf = (claims: Array<ReturnType<typeof node>>) => teeLevelFromVerify({ ok: true, claims: [node(true), bound(true), ...claims] })
+    const nonceDependent = [
+      'NRAS EAR nonce does not match this attestation round',
+      'NRAS overall attestation result was not success',
+      'NRAS request failed: NRAS returned HTTP 400',
+      'NRAS request failed: NRAS returned HTTP 422',
+    ]
+    for (const detail of nonceDependent) {
+      for (const missing of [[], [provider(false, 'seller returned no TDX quote')]]) {
+        expect(verdictOf([...missing, gpu(false, detail)]), detail).toMatchObject({ level: TEE_LEVEL.NODE, inconclusive: false, upstreamAbsent: true })
+      }
+      // With the quote, the GPU evidence was checked against the right nonce.
+      expect(verdictOf([provider(true), gpu(false, detail)]).upstreamAbsent, detail).toBe(false)
+      expect(verdictOf([provider(false, 'TCB status not acceptable: OutOfDate'), gpu(false, detail)]).upstreamAbsent, detail).toBe(false)
+    }
+    // These failures are the same whatever the nonce.
+    for (const detail of [
+      'a GPU reported confidential-compute mode disabled',
+      'EAR signature verification failed: signature verification failed',
+      'invalid GPU evidence: "NRAS overall attestation result was not success" is not valid JSON',
+    ]) expect(verdictOf([gpu(false, detail)]).upstreamAbsent, detail).toBe(false)
+  })
+
   it('inconclusive NONE when the node quote passes but seller-bound is missing or failed', () => {
     expect(teeLevelFromVerify({ ok: true, claims: [node(true), provider(true), gpu(true)] }))
       .toMatchObject({ level: TEE_LEVEL.NONE, imageDigest: null, inconclusive: true })
