@@ -1,6 +1,6 @@
 import { isEncryptedReasoning, isStreamError, parseJsonObject } from '@antseed/api-adapter';
 import { estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
-import { parseResponseUsage, readStreamEvents, type ResponseUsage } from './response-usage.js';
+import { parseResponseUsage, readStreamEvents, type ResponseUsage, type StreamEvent } from './response-usage.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -42,16 +42,18 @@ function choicesText(event: Record<string, unknown>): string | null {
   return event.choices.map((choice: Record<string, unknown> | null) => generatedText(choice?.delta ?? choice?.message ?? choice?.text)).join('');
 }
 
+const reportsFailure = (event: StreamEvent): boolean =>
+  event.names.includes('error') || event.values.some((value) => isRecord(value) && isStreamError(value));
+
 /** The text of a chat answer, sent whole or as an event stream; null for any other body or a stream that failed. */
 function chatAnswerText(body: Uint8Array): string | null {
   const whole = parseJsonObject(body);
   if (whole) return choicesText(whole);
   let answer: string | null = null;
   for (const event of readStreamEvents(decoder.decode(body))) {
-    if (event.names.includes('error')) return null;
+    if (reportsFailure(event)) return null;
     for (const value of event.values) {
       if (!isRecord(value)) continue;
-      if (isStreamError(value)) return null;
       const text = choicesText(value);
       if (text !== null) answer = (answer ?? '') + text;
     }
@@ -167,6 +169,13 @@ export function estimateChatAnswerUsage(requestBody: Uint8Array, responseBody: U
     cachedInputTokens: 0,
     outputTokens: maxOutputTokens > 0 ? Math.min(outputTokens, maxOutputTokens) : outputTokens,
   };
+}
+
+/** Whether `body`, all the seller sent, is a stream that reported it failed and no usage: `usageForBilling` bills nothing for it. */
+export function failedStreamOwesNothing(body: Uint8Array): boolean {
+  if (parseJsonObject(body)) return false;
+  const usage = parseResponseUsage(body);
+  return usage.inputTokens + usage.outputTokens === 0 && [...readStreamEvents(decoder.decode(body))].some(reportsFailure);
 }
 
 /**

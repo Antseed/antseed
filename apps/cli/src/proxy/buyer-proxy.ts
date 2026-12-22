@@ -28,6 +28,7 @@ import {
   parseProviderServicePerformanceMatrix,
   SELF_HEALTH_ERROR_STATUS,
   SELLER_SELF_HEALTH_FAILING_CODE,
+  failedStreamOwesNothing,
   isFreeTierExhaustedResponse,
   isRequestFreeByPrice,
   computeTrustScore,
@@ -6659,18 +6660,17 @@ export class BuyerProxy {
           trackedSummary,
           { byteLength: fullBodyByteLength, read: fullBody },
         )
-        // A stream's first frame (Anthropic's message_start) can carry the
-        // input and cache counts, so its usage is read from the whole body.
-        const fullTelemetry = started && started.body.length > 0
-          ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer)
-          : telemetry
-        // The buyer prices the resolved body, the seller the whole stream: with usage in either, a retry could pay twice.
-        const streamFailed = held !== null && started?.tracker.preContent === 'failed' && !requestSignal.aborted
-          && [telemetry, fullTelemetry].every(({ usage }) => usage.totalTokens + usage.cachedInputTokens === 0)
+        // A seller bills the usage it reported, failed or not, so a retry could then pay twice.
+        const streamFailed = held !== null && started?.tracker.preContent === 'failed' && !requestSignal.aborted && failedStreamOwesNothing(fullBody())
         if (!streamFailed) releaseHeld()
         const clientSummary = clientTracker?.finish() ?? sellerSummary
         const usageTrace = responseForClient.statusCode < 400 ? traceFor(res) : undefined
         if (usageTrace) {
+          // A stream's first frame (Anthropic's message_start) can carry the
+          // input and cache counts, so its usage is read from the whole body.
+          const fullTelemetry = started && started.body.length > 0
+            ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer)
+            : telemetry
           usageTrace.noteUsage(fullTelemetry.usage)
           usageTrace.noteAnswerDetails({
             finishReason: sellerSummary?.finishReason ?? finishReasonFromBody(response.headers['content-type'], response.body),
@@ -6724,7 +6724,7 @@ export class BuyerProxy {
         }
 
         if (streamFailed) {
-          const failure = adaptPeerResponse({ ...response, statusCode: 502, headers: { 'content-type': 'text/plain' }, body: Buffer.from('Seller stream failed before any content') })
+          const failure = adaptPeerFaultErrorResponse({ ...response, statusCode: 502, headers: { 'content-type': 'text/plain' }, body: Buffer.from('Seller stream failed before any content') }, requestProtocol, { pinned, peerId: selectedPeer.peerId })
           return { ...dispatchFailure(failure.statusCode, failure.headers, failure.body), streamFailed }
         }
         if (started) {

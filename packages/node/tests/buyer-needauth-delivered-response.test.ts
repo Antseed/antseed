@@ -339,16 +339,16 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     expect(signed()).toBe(0n);
   });
 
-  it('a late report on a stream priced at nothing clears the next seller\'s billing only if the retry reused its request ID', async () => {
+  it('a late report on a failed stream clears the next seller\'s billing only if the retry reused its request ID', async () => {
     const negotiator = new BuyerPaymentNegotiator({} as Identity, manager, null, null, store, {}, { emit: vi.fn() });
     const recorded = vi.spyOn(manager, 'recordDeliveredResponse');
     const next = peerId('next-seller');
     const body = Buffer.from('data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\nevent: error\ndata: upstream failed\n\n');
     for (const [failed, retry, kept] of [['own-1', 'own-2', true], ['shared', 'shared', false]] as const) {
       send(failed);
-      negotiator.estimateCostFromResponse({ peerId: toPeerId(sellerPeerId), providers: [] }, { requestId: failed, statusCode: 200, headers: {}, body }, 'm', failed, Buffer.from('{"messages":[{"role":"user","content":"hi"}]}'));
+      negotiator.estimateCostFromResponse({ peerId: toPeerId(sellerPeerId), providers: [] }, { requestId: failed, statusCode: 200, headers: {}, body }, 'm', failed, Buffer.from('{"messages":[{"role":"user","content":"hi"}]}'), body);
       manager.endPaidRequest(sellerPeerId, failed, true);
-      expect(recorded).toHaveBeenLastCalledWith(sellerPeerId, failed, expect.objectContaining({ costUsdc: 0n }));
+      expect(recorded).not.toHaveBeenCalled();
       manager.trackRequestBilling(retry, { context: { sellerPeerId: next, provider: 'p', service: 'm', serviceApiProtocol: 'openai-chat-completions' } });
       // The seller reports no cost for the failed stream, and asks for 10 more it is owed for other work.
       await sellerSends(claim(failed, 0n, signed() + 10n));
@@ -357,25 +357,38 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     }
   });
 
-  it('a failed stream lets its seller collect no more than an error status or a timeout does, only a claim that names it is not refused', async () => {
+  it('refuses a claim that names a stream that failed with no usage, as one that names an error status', async () => {
     const negotiator = new BuyerPaymentNegotiator({} as Identity, manager, null, null, store, {}, { emit: vi.fn() });
-    const stream = 'data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\nevent: error\ndata: upstream failed\n\n';
-    for (const [name, statusCode, body, claimed] of [
-      ['error status', 500, 'upstream failed', 0n],
-      ['timeout', null, '', 100_000n],
-      ['failed stream', 200, stream, 100_000n],
-    ] as const) {
+    const opening = 'data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n';
+    const text = 'data: {"choices":[{"index":0,"delta":{"content":"Seeds"}}]}\n\n';
+    const failed = 'event: error\ndata: upstream failed\n\n';
+    const usage = 'data: {"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":0}}\n\n';
+    // The body the buyer resolves (a live stream's first frame comes apart), and all the seller sent; null when sealed to a worker.
+    const cases: Array<[string, number, string, string | null, boolean]> = [
+      ['an error status', 500, 'upstream failed', 'upstream failed', false],
+      ['a stream that failed before any content', 200, opening + failed, opening + failed, false],
+      ['a stream that failed after content', 200, text + failed, text + failed, false],
+      ['an error in the first frame', 200, opening, failed + opening, false],
+      ['a stream that failed after it reported usage', 200, opening + usage + failed, opening + usage + failed, true],
+      ['usage in the first frame', 200, failed, usage + failed, true],
+      ['a stream that ended without an answer', 200, opening, opening, true],
+      ['an error in a body that is no stream', 200, '{"error":{"message":"x"}}', '{"error":{"message":"x"}}', true],
+      ['a worker\'s sealed stream, judged by its own usage', 200, opening + failed, null, true],
+    ];
+    for (const [name, statusCode, body, sent, signs] of cases) {
       send(name);
-      if (statusCode !== null) negotiator.estimateCostFromResponse({ peerId: toPeerId(sellerPeerId), providers: [] }, { requestId: name, statusCode, headers: {}, body: Buffer.from(body) }, 'm', name, Buffer.from('{"messages":[{"role":"user","content":"hi"}]}'));
-      manager.endPaidRequest(sellerPeerId, name, statusCode !== null, true);
+      negotiator.estimateCostFromResponse(
+        { peerId: toPeerId(sellerPeerId), providers: [] }, { requestId: name, statusCode, headers: {}, body: Buffer.from(body) }, 'm', name,
+        Buffer.from('{"messages":[{"role":"user","content":"hi"}]}'), sent === null ? undefined : Buffer.from(sent),
+      );
+      manager.endPaidRequest(sellerPeerId, name, true, true);
       await sellerSends(claim(name, 100_000n, 100_000n));
-      expect(signed(), `${name}: a claim that names the request`).toBe(claimed);
-      // The same money without naming a request, then all it can get: one overdraft window, nothing verified.
-      await sellerSends(prompt(100_000n));
-      expect(signed(), `${name}: a prompt`).toBe(100_000n);
-      await sellerSends(prompt(900_000n));
-      expect(signed(), `${name}: the most it can collect`).toBe(WINDOW);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+      expect(signed() > 0n, name).toBe(signs);
+      if (!signs) {
+        // An honest seller's report of no cost still gets its other work paid.
+        await sellerSends(claim(name, 0n, 50_000n));
+        expect(signed(), name).toBe(50_000n);
+      }
       manager.retireSession(sellerPeerId, CHANNEL_STATUS.SETTLED);
       channelId = await openChannel();
     }

@@ -452,8 +452,8 @@ export class SseStreamTracker {
   /** What arrived outside a complete event: in lines read on their own, and in a last event with no blank line after it. */
   private readonly loose = new AnswerContent()
   private summary: SseStreamSummary | null = null
-  /** Whether content came yet, and if not, what did: nothing, opening frames, or a seller's error event. */
-  preContent: 'none' | 'opening' | 'failed' | 'content' = 'none'
+  /** Whether content came yet, and if not, whether a seller's error event did. */
+  preContent: 'opening' | 'failed' | 'content' = 'opening'
   private sawEvent = false
   private anthropicStream = false
   private ended = false

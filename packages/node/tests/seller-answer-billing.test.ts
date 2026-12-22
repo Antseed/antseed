@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { failedStreamOwesNothing } from '@antseed/buyer-core';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { estimateTokensFromBytes, estimateTokensFromBytesSampled, estimateTokensFromText } from '../src/payments/pricing.js';
@@ -282,6 +283,22 @@ describe('seller billing of an answer without a usage report', () => {
     const { spent, needAuth } = await serve(streamingProvider([textDelta('Seeds store'), 'event: error\ndata: upstream dropped\n\n']));
     expect(needAuth?.lastRequestCost).toBe('0');
     expect(spent).toBe(0n);
+  });
+
+  it('charges nothing for every stream the buyer refuses to be charged for', async () => {
+    const usage = chunk({ choices: [], usage: { prompt_tokens: 3, completion_tokens: 2 } });
+    const errors = ['event: error\ndata: upstream dropped\n\n', 'data: {"error":{"message":"busy"}}\n\n', 'data: {"type":"response.failed","response":{"error":{"code":"server_error"}}}\n\n', 'event: error\rdata: upstream dropped\r\r'];
+    const refused: string[] = [];
+    for (const before of [[], [chunk({ choices: [{ index: 0, delta: { role: 'assistant' } }] })], [textDelta('Seeds')], [usage], [textDelta('Seeds'), usage]]) {
+      for (const ending of [[], ...errors.map((error) => [error]), ...errors.map((error) => [error, usage]), [DONE]]) {
+        const events = [...before, ...ending];
+        if (!failedStreamOwesNothing(encoder.encode(events.join('')))) continue;
+        refused.push(events.join(''));
+        expect((await serve(streamingProvider(events))).spent, events.join('')).toBe(0n);
+      }
+    }
+    // Three readable errors, after nothing, an opening frame or text; never with a usage report.
+    expect(refused).toHaveLength(9);
   });
 
   it('ends a stream the provider fails mid-line or mid-event with an error event of its own, and charges nothing by estimate', async () => {
