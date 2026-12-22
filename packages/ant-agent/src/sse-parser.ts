@@ -315,7 +315,7 @@ export function parseSSEResponse(
   // If the body looks like plain JSON (no SSE markers), parse it directly.
   // This handles cases where the provider returns a non-streaming response
   // from a streaming endpoint (e.g. error responses, or testing mocks).
-  if (!text.split('\n').some(l => l.startsWith('data:') || l.startsWith('event:'))) {
+  if (!/(?:^|\n)(?:data|event):/.test(text)) {
     try {
       return JSON.parse(text) as Record<string, unknown>;
     } catch {

@@ -15,9 +15,9 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 /** Format one SSE event. With an indent, its JSON payload spans several `data` lines. */
-function sse(event: string, data: Record<string, unknown>, indent = 0): string {
+function sse(data: { type: string } & Record<string, unknown>, indent = 0): string {
   const json = JSON.stringify(data, null, indent).replaceAll('\n', '\ndata: ');
-  return `event: ${event}\ndata: ${json}\n\n`;
+  return `event: ${data.type}\ndata: ${json}\n\n`;
 }
 
 function makeReq(path = '/v1/messages'): SerializedHttpRequest {
@@ -107,34 +107,34 @@ const KNOWLEDGE_INPUT = { name: 'linkedin-posting' };
 
 function knowledgeCallSse(index: number): string[] {
   return [
-    sse('content_block_start', { type: 'content_block_start', index, content_block: KNOWLEDGE_CALL }),
-    sse('content_block_delta', {
+    sse({ type: 'content_block_start', index, content_block: KNOWLEDGE_CALL }),
+    sse({
       type: 'content_block_delta', index,
       delta: { type: 'input_json_delta', partial_json: JSON.stringify(KNOWLEDGE_INPUT) },
     }),
-    sse('content_block_stop', { type: 'content_block_stop', index }),
+    sse({ type: 'content_block_stop', index }),
   ];
 }
 
 // Iteration 1: buyer text block, then an internal antseed_* tool call block.
 const ITER1_SSE = [
-  sse('message_start', { type: 'message_start', message: { id: 'msg_1', model: 'claude' } }),
-  sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
-  sse('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Hello buyer' } }),
-  sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
+  sse({ type: 'message_start', message: { id: 'msg_1', model: 'claude' } }),
+  sse({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+  sse({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Hello buyer' } }),
+  sse({ type: 'content_block_stop', index: 0 }),
   ...knowledgeCallSse(1),
-  sse('message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use' } }),
-  sse('message_stop', { type: 'message_stop' }),
+  sse({ type: 'message_delta', delta: { stop_reason: 'tool_use' } }),
+  sse({ type: 'message_stop' }),
 ].join('');
 
 // Iteration 2 (final): plain text answer.
 const ITER2_SSE = [
-  sse('message_start', { type: 'message_start', message: { id: 'msg_2', model: 'claude' } }),
-  sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
-  sse('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Final answer' } }),
-  sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
-  sse('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' } }),
-  sse('message_stop', { type: 'message_stop' }),
+  sse({ type: 'message_start', message: { id: 'msg_2', model: 'claude' } }),
+  sse({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+  sse({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Final answer' } }),
+  sse({ type: 'content_block_stop', index: 0 }),
+  sse({ type: 'message_delta', delta: { stop_reason: 'end_turn' } }),
+  sse({ type: 'message_stop' }),
 ].join('');
 
 function collectBuyerStream() {
@@ -228,20 +228,20 @@ describe('runAgentLoopStream — Anthropic thinking', () => {
   ])('replays $display thinking and assembles the answer with a $maxIterations-round limit', async ({ parts, maxIterations }) => {
     const redacted = { type: 'redacted_thinking', data: 'opaque-redacted-block' };
     const first = [
-      sse('message_start', { type: 'message_start', message: { id: 'msg_1', model: 'claude' } }),
-      sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }),
-      ...parts.map(thinking => sse('content_block_delta', {
+      sse({ type: 'message_start', message: { id: 'msg_1', model: 'claude' } }),
+      sse({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }),
+      ...parts.map(thinking => sse({
         type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking },
       })),
-      sse('content_block_delta', {
+      sse({
         type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'upstream-signature' },
       }),
-      sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
-      sse('content_block_start', { type: 'content_block_start', index: 1, content_block: redacted }),
-      sse('content_block_stop', { type: 'content_block_stop', index: 1 }),
+      sse({ type: 'content_block_stop', index: 0 }),
+      sse({ type: 'content_block_start', index: 1, content_block: redacted }),
+      sse({ type: 'content_block_stop', index: 1 }),
       ...knowledgeCallSse(2),
-      sse('message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use' } }),
-      sse('message_stop', { type: 'message_stop' }),
+      sse({ type: 'message_delta', delta: { stop_reason: 'tool_use' } }),
+      sse({ type: 'message_stop' }),
     ].join('');
     const requests: Array<{ messages: unknown[] }> = [];
     const provider = streamFake([first, ITER2_SSE], [[first.indexOf('upstream-signature') + 4], []], req => {
@@ -279,18 +279,18 @@ describe('runAgentLoopStream — multiline SSE payloads', () => {
   const start = (index: number) => ({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } });
   const delta = (index: number, text: string) => ({ type: 'content_block_delta', index, delta: { type: 'text_delta', text } });
   const stop = (index: number) => ({ type: 'content_block_stop', index });
-  const messageStart = sse('message_start', { type: 'message_start', message: { id: 'msg_1', model: 'claude' } });
-  const messageStop = sse('message_stop', { type: 'message_stop' });
+  const messageStart = sse({ type: 'message_start', message: { id: 'msg_1', model: 'claude' } });
+  const messageStop = sse({ type: 'message_stop' });
 
   it('keeps indexes unique when a multiline block start precedes a single-line one', async () => {
     const stream = [
       messageStart,
-      sse('content_block_start', start(0), 2),
-      sse('content_block_delta', delta(0, 'First')),
-      sse('content_block_stop', stop(0)),
-      sse('content_block_start', start(1)),
-      sse('content_block_delta', delta(1, 'Second')),
-      sse('content_block_stop', stop(1)),
+      sse(start(0), 2),
+      sse(delta(0, 'First')),
+      sse(stop(0)),
+      sse(start(1)),
+      sse(delta(1, 'Second')),
+      sse(stop(1)),
       messageStop,
     ].join('');
 
@@ -308,9 +308,9 @@ describe('runAgentLoopStream — multiline SSE payloads', () => {
   ])('remaps a multiline delta after a tool round with $name line endings', async ({ ending }) => {
     const second = [
       messageStart,
-      sse('content_block_start', start(0)),
-      `id: 7\n${sse('content_block_delta', delta(0, 'Final answer'), 2)}`,
-      sse('content_block_stop', stop(0)),
+      sse(start(0)),
+      `id: 7\n${sse(delta(0, 'Final answer'), 2)}`,
+      sse(stop(0)),
       messageStop,
     ].join('').replaceAll('\n', ending);
 
@@ -328,10 +328,10 @@ describe('runAgentLoopStream — multiline SSE payloads', () => {
     const thinking = { type: 'thinking', thinking: 'Plan', signature: 'upstream-signature' };
     const first = [
       messageStart,
-      sse('content_block_start', { type: 'content_block_start', index: 0, content_block: thinking }, 2),
-      sse('content_block_stop', stop(0), 2),
-      sse('content_block_start', { type: 'content_block_start', index: 1, content_block: { ...KNOWLEDGE_CALL, input: KNOWLEDGE_INPUT } }, 2),
-      sse('content_block_stop', stop(1), 2),
+      sse({ type: 'content_block_start', index: 0, content_block: thinking }, 2),
+      sse(stop(0), 2),
+      sse({ type: 'content_block_start', index: 1, content_block: { ...KNOWLEDGE_CALL, input: KNOWLEDGE_INPUT } }, 2),
+      sse(stop(1), 2),
       messageStop,
     ].join('');
     const requests: Array<{ messages: unknown[] }> = [];
@@ -349,7 +349,7 @@ describe('runAgentLoopStream — multiline SSE payloads', () => {
   });
 
   it('hides an internal tool call whose name key and value are on separate data lines', async () => {
-    const splitName = sse('content_block_start', { type: 'content_block_start', index: 1, content_block: KNOWLEDGE_CALL })
+    const splitName = sse({ type: 'content_block_start', index: 1, content_block: KNOWLEDGE_CALL })
       .replace('"name":', '"name":\ndata: ');
     const first = ITER1_SSE.replace(knowledgeCallSse(1)[0], splitName);
     expect(first).toContain('"name":\ndata: "antseed_load_knowledge"');
@@ -367,17 +367,17 @@ describe('runAgentLoopStream — multiline SSE payloads', () => {
   });
 
   it('replays a signature whose data lines come with and without a space after the colon', async () => {
-    const signature = sse('content_block_delta', {
+    const signature = sse({
       type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'upstream signature' },
     });
     const spaced = signature.replace('"delta":', '\ndata:"delta":');
     const unspaced = signature.replace('data: ', 'data:').replace('"delta":', '\ndata: "delta":');
     const first = [
       messageStart,
-      sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: 'Plan', signature: '' } }),
+      sse({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: 'Plan', signature: '' } }),
       spaced,
       unspaced,
-      sse('content_block_stop', stop(0)),
+      sse(stop(0)),
       ...knowledgeCallSse(1),
       messageStop,
     ].join('');
@@ -397,9 +397,9 @@ describe('runAgentLoopStream — multiline SSE payloads', () => {
     const [head, tail] = JSON.stringify(delta(0, 'Final answer')).split('"delta":');
     const second = [
       messageStart,
-      sse('content_block_start', start(0)),
+      sse(start(0)),
       `event: content_block_delta\ndata: ${head}\rdata: "delta":${tail}\n\n`,
-      sse('content_block_stop', stop(0)),
+      sse(stop(0)),
       messageStop,
     ].join('');
 
@@ -424,6 +424,13 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
 
     expect(text).toBe(stream);
     expect(doneCount).toBe(1);
+  });
+
+  it('forwards the real message_start after one that carries no data', async () => {
+    const { text } = await runLoop(streamFake([`event:message_start\n\n${ITER1_SSE}`, ITER2_SSE], [[], []]));
+
+    const starts = expectWellFormedSse(text.replace('event:message_start\n\n', '')).payloads.filter(p => p.type === 'message_start');
+    expect(starts).toHaveLength(1);
   });
 
   it('forwards well-formed events when chunks align with events (no splits)', async () => {

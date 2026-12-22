@@ -323,15 +323,21 @@ export async function runAgentLoopStream(
   const envelopeStartType = ENVELOPE_START_TYPE[format];
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
   let headersSent = false;
-  let messageStartSent = false;
+  let envelopeStartSent = false;
 
   // Upstream starts each round at zero. The buyer sees one message, so
   // reserve indexes only for blocks we actually forward.
   let nextBuyerBlockIndex = 0;
   const allocateIndex = () => nextBuyerBlockIndex++;
-  const createBuyerEventForwarder = () => {
+  const createBuyerEventForwarder = (mode: 'tool-round' | 'final') => {
     const indexes = format === 'anthropic' ? new Map<number, number>() : undefined;
     return (event: string, decoded: DecodedSseEvent) => {
+      // Send one envelope start however many rounds run. Clients ignore an event
+      // without data, so only one with a payload counts.
+      if (decoded.payload && decoded.type === envelopeStartType) {
+        if (envelopeStartSent) return;
+        if (mode === 'tool-round') envelopeStartSent = true;
+      }
       const buyerEvent = indexes ? remapAnthropicBlockIndex(event, decoded, indexes, allocateIndex) : event;
       callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(buyerEvent), done: false });
     };
@@ -353,18 +359,13 @@ export async function runAgentLoopStream(
     let streamResponse: SerializedHttpResponse;
     let suppressingChunks = false;
     const eventBuffer = createSseEventBuffer();
-    const forwardBuyerEvent = createBuyerEventForwarder();
+    const forwardBuyerEvent = createBuyerEventForwarder('tool-round');
     const forwardEvent = (event: string): void => {
       if (suppressingChunks) return;
       const decoded = decodeSseEvent(event);
       if (eventHasInternalToolCall(decoded, format)) {
         suppressingChunks = true;
         return;
-      }
-      if (decoded.type === envelopeStartType) {
-        // Suppress the event if we already sent one (one continuous envelope)
-        if (messageStartSent) return;
-        messageStartSent = true;
       }
       forwardBuyerEvent(event, decoded);
     };
@@ -446,10 +447,9 @@ export async function runAgentLoopStream(
     body: encoder.encode(JSON.stringify({ ...body, stream: true })),
   };
   const finalEventBuffer = createSseEventBuffer();
-  const forwardFinalBuyerEvent = createBuyerEventForwarder();
+  const forwardFinalBuyerEvent = createBuyerEventForwarder('final');
   const forwardFinalEvent = (event: string): void => {
     const decoded = decodeSseEvent(event);
-    if (messageStartSent && decoded.type === envelopeStartType) return;
     forwardFinalBuyerEvent(event, decoded);
   };
   return inner.handleRequestStream!(finalReq, {
