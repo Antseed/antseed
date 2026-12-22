@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -71,6 +71,19 @@ describe('ChannelStore', () => {
     expect(loaded!.settledAmount).toBeNull();
   });
 
+  it('finds a channel by its id in any hex case, and by its exact spelling when both are stored', () => {
+    const lower = '0x' + 'ab'.repeat(32);
+    const upper = '0x' + 'AB'.repeat(32);
+    store.upsertChannel(makeChannel({ sessionId: upper, peerId: 'peer-upper' }));
+
+    expect(store.getChannelIgnoringCase(lower)?.sessionId).toBe(upper);
+    expect(store.getChannelIgnoringCase('0x' + 'cd'.repeat(32))).toBeNull();
+
+    store.upsertChannel(makeChannel({ sessionId: lower, peerId: 'peer-lower', nonce: 2 }));
+    expect(store.getChannelIgnoringCase(lower)?.sessionId).toBe(lower);
+    expect(store.getChannelIgnoringCase(upper)?.sessionId).toBe(upper);
+  });
+
   it('test_updateStatus: update to settled, verify', () => {
     const channel = makeChannel();
     store.upsertChannel(channel);
@@ -98,6 +111,36 @@ describe('ChannelStore', () => {
     store.close();
     store = new ChannelStore(tempDir);
     expect(store.getChannel(channel.sessionId)).toMatchObject({ confirmedReserveAmount: '5000000', reserveAuthPending: false });
+  });
+
+  it('stores a seller top-up\'s new deadline with its new ceiling', () => {
+    const opened = makeChannel({ role: CHANNEL_ROLE.SELLER, previousConsumption: '1000000' });
+    store.upsertChannel(opened);
+
+    // As the seller records a top-up that landed: a write of the same row with its new ceiling and deadline.
+    const newDeadline = opened.deadline + 3600;
+    store.upsertChannel({ ...opened, previousConsumption: '2000000', deadline: newDeadline, updatedAt: Date.now() });
+
+    expect(store.getChannel(opened.sessionId)).toMatchObject({ previousConsumption: '2000000', deadline: newDeadline });
+  });
+
+  it('stores a buyer top-up\'s deadline, matching the latest reserve deadline', () => {
+    const opened = makeChannel({ latestReserveDeadline: null });
+    store.upsertChannel(opened);
+
+    // As the buyer commits a top-up ReserveAuth: deadline and latestReserveDeadline both take its deadline.
+    const newDeadline = opened.deadline + 3600;
+    store.commitAuthorization({
+      ...opened,
+      deadline: newDeadline,
+      reserveMaxAmount: '2000000',
+      latestReserveAuthSig: '0x' + '11'.repeat(65),
+      latestReserveDeadline: newDeadline,
+      reserveAuthPending: true,
+      updatedAt: Date.now(),
+    });
+
+    expect(store.getChannel(opened.sessionId)).toMatchObject({ deadline: newDeadline, latestReserveDeadline: newDeadline });
   });
 
   it('upgrades a version-five database without changing existing channels', () => {
@@ -238,6 +281,53 @@ describe('ChannelStore', () => {
     ]);
   });
 
+  it('counts a peer\'s one-off channels that ended unpaid after its last fully paid video', () => {
+    const FLOOR = 10_000;
+    const id = (n: number) => '0x' + n.toString(16).padStart(64, '0');
+    const video = (n: number, endedAt: number, settledAmount: string | null, extra: Partial<StoredChannel> = {}) => makeChannel({
+      sessionId: id(n), role: CHANNEL_ROLE.SELLER, channelKind: CHANNEL_KIND.ONE_OFF, oneOffRequestId: `video-${n}`,
+      status: CHANNEL_STATUS.SETTLED, reservedAt: endedAt, settledAt: endedAt, settledAmount, ...extra,
+    });
+    const unpaid = (since = 0) => store.getUnpaidOneOffChannels('peer-abc123', CHANNEL_ROLE.SELLER, since, FLOOR);
+
+    store.upsertChannel(video(1, 100, '0'));
+    store.upsertChannel(video(2, 200, '800000', { tokensDelivered: '800000' }));
+    expect(unpaid()).toEqual({ count: 0, lastEndedAt: 0 });
+
+    store.upsertChannel(video(3, 300, '0'));
+    store.upsertChannel(video(4, 400, '9999'));
+    store.upsertChannel(video(5, 500, null, { status: CHANNEL_STATUS.TIMEOUT, settledAt: null }));
+    // Delivered but not paid for: it counts, and proves nothing about the buyer.
+    store.upsertChannel(video(6, 600, '0', { tokensDelivered: '800000' }));
+    // None of these counts: a channel that paid for itself, one still open, and other parties' or kinds'.
+    store.upsertChannel(video(7, 700, '650000'));
+    store.upsertChannel(video(8, 700, null, { status: CHANNEL_STATUS.ACTIVE, settledAt: null }));
+    store.upsertChannel(video(9, 700, '0', { peerId: 'other-peer' }));
+    store.upsertChannel(video(10, 700, '0', { role: CHANNEL_ROLE.BUYER }));
+    store.upsertChannel(video(11, 700, '0', { channelKind: CHANNEL_KIND.PAID }));
+    // Paid videos of other parties or kinds start nothing again for this peer.
+    store.upsertChannel(video(12, 750, '800000', { tokensDelivered: '800000', peerId: 'other-peer' }));
+    store.upsertChannel(video(13, 750, '800000', { tokensDelivered: '800000', role: CHANNEL_ROLE.BUYER }));
+    store.upsertChannel(video(14, 750, '800000', { tokensDelivered: '800000', channelKind: CHANNEL_KIND.PAID }));
+    // A delivered video only partly paid earned enough not to count, but starts nothing again.
+    store.upsertChannel(video(16, 760, '650000', { tokensDelivered: '800000' }));
+
+    expect(unpaid()).toEqual({ count: 4, lastEndedAt: 600 });
+    expect(unpaid(400)).toEqual({ count: 2, lastEndedAt: 600 });
+    expect(unpaid(600)).toEqual({ count: 0, lastEndedAt: 0 });
+    expect(store.getUnpaidOneOffChannels('no-such-peer', CHANNEL_ROLE.SELLER, 0, FLOOR)).toEqual({ count: 0, lastEndedAt: 0 });
+
+    // A later retry of a timed-out close touches the row but does not move when the channel ended.
+    store.updateChannelStatus(id(5), CHANNEL_STATUS.TIMEOUT);
+    expect(unpaid(500)).toEqual({ count: 1, lastEndedAt: 600 });
+
+    // A later delivered video paid in full starts the count again, and retries do not bring old channels back.
+    store.upsertChannel(video(15, 800, '800000', { tokensDelivered: '800000' }));
+    expect(unpaid()).toEqual({ count: 0, lastEndedAt: 0 });
+    store.updateChannelStatus(id(5), CHANNEL_STATUS.TIMEOUT);
+    expect(unpaid()).toEqual({ count: 0, lastEndedAt: 0 });
+  });
+
   it('keeps one-off channels out of the session lookup and finds them by request', () => {
     const paid = makeChannel({ sessionId: '0x' + '30'.repeat(32), channelKind: CHANNEL_KIND.PAID, createdAt: Date.now() - 1000 });
     const videoA = makeChannel({ sessionId: '0x' + '40'.repeat(32), channelKind: CHANNEL_KIND.ONE_OFF, oneOffRequestId: 'video-a', createdAt: Date.now() });
@@ -265,6 +355,28 @@ describe('ChannelStore', () => {
 
     const active = store.getActiveChannelByPeer('peer-abc123', CHANNEL_ROLE.BUYER);
     expect(active).toBeNull();
+  });
+
+  it('reads one buyer\'s channels in a status through an index instead of scanning every channel', () => {
+    const buyer = makeChannel({ sessionId: 'paid', createdAt: 1 });
+    for (const channel of [
+      buyer,
+      makeChannel({ sessionId: 'video', channelKind: CHANNEL_KIND.ONE_OFF, createdAt: 2 }),
+      makeChannel({ sessionId: 'settled', status: CHANNEL_STATUS.SETTLED, createdAt: 3 }),
+      makeChannel({ sessionId: 'free', channelKind: CHANNEL_KIND.FREE }),
+      makeChannel({ sessionId: 'seller', role: CHANNEL_ROLE.SELLER }),
+      makeChannel({ sessionId: 'other-buyer', buyerEvmAddr: '0x' + 'dd'.repeat(20) }),
+    ]) store.upsertChannel(channel);
+
+    expect(store.getBuyerPaymentChannelsByStatus(buyer.buyerEvmAddr, CHANNEL_STATUS.ACTIVE).map((channel) => channel.sessionId))
+      .toEqual(['video', 'paid']);
+    expect(store.getBuyerPaymentChannelsByStatus(buyer.buyerEvmAddr, CHANNEL_STATUS.SETTLED).map((channel) => channel.sessionId))
+      .toEqual(['settled']);
+
+    const plan = ((store as any)._db.prepare(
+      'EXPLAIN QUERY PLAN SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? AND status = ? AND channel_kind IN (?, ?) ORDER BY created_at DESC',
+    ).all('buyer', buyer.buyerEvmAddr, 'active', 'paid', 'one_off') as Array<{ detail: string }>).map((row) => row.detail).join('; ');
+    expect(plan).toContain('idx_channels_role_buyer_status');
   });
 
   it('lists funded buyer channels across kinds and statuses without changing session lookups', () => {
@@ -385,6 +497,53 @@ describe('ChannelStore', () => {
     store2.close();
     // Prevent double-close in afterEach
     store = new ChannelStore(tempDir);
+  });
+
+  it('keeps an ended-channel notice, its Channels contract, its pool and its wait until it is removed', () => {
+    const first = '0x' + '01'.repeat(32);
+    const second = '0x' + '02'.repeat(32);
+    const channels = '0x' + 'dd'.repeat(20);
+    const pool = '0x' + 'ee'.repeat(20);
+    expect(store.addEndedChannelNotice(first, channels, pool)).toEqual({ sessionId: first, channelsAddress: channels, poolAddress: pool, failures: 0 });
+    expect(store.addEndedChannelNotice(second, null)).toEqual({ sessionId: second, channelsAddress: null, poolAddress: null, failures: 0 });
+
+    const now = Date.now();
+    store.deferEndedChannelNotice(first, 2, now + 60_000);
+    // Adding it again keeps what is stored.
+    expect(store.addEndedChannelNotice(first, null)).toEqual({ sessionId: first, channelsAddress: channels, poolAddress: pool, failures: 2 });
+    expect(store.getDueEndedChannelNotices(now, 10).map((notice) => notice.sessionId)).toEqual([second]);
+    // Once both are due, the one that never waited comes first.
+    expect(store.getDueEndedChannelNotices(now + 60_000, 10).map((notice) => notice.sessionId)).toEqual([second, first]);
+    expect(store.getDueEndedChannelNotices(now + 60_000, 1)).toHaveLength(1);
+
+    store.removeEndedChannelNotice(second);
+    expect(store.countEndedChannelNotices()).toBe(1);
+    store.close();
+    store = new ChannelStore(tempDir);
+    expect(store.getDueEndedChannelNotices(now + 60_000, 10)).toEqual([{ sessionId: first, channelsAddress: channels, poolAddress: pool, failures: 2 }]);
+  });
+
+  it('gives a channel its final status and its ended notice in one write, or neither', () => {
+    const channelsAddress = '0x' + 'dd'.repeat(20);
+    const sessionId = '0x' + 'aa'.repeat(32);
+    store.upsertChannel(makeChannel({ role: CHANNEL_ROLE.SELLER, channelsAddress }));
+
+    vi.spyOn(store, 'addEndedChannelNotice').mockImplementationOnce(() => { throw new Error('disk full'); });
+    expect(() => store.endChannelWithNotice(sessionId, CHANNEL_STATUS.SETTLED, '5')).toThrow('disk full');
+    expect(store.getChannel(sessionId)!.status).toBe(CHANNEL_STATUS.ACTIVE);
+    expect(store.countEndedChannelNotices()).toBe(0);
+
+    const pool = '0x' + 'ee'.repeat(20);
+    expect(store.endChannelWithNotice(sessionId, CHANNEL_STATUS.SETTLED, '5', pool)).toEqual({ sessionId, channelsAddress, poolAddress: pool, failures: 0 });
+    expect(store.getChannel(sessionId)!.status).toBe(CHANNEL_STATUS.SETTLED);
+    expect(store.getChannel(sessionId)!.settledAmount).toBe('5');
+    expect(store.countEndedChannelNotices()).toBe(1);
+  });
+
+  it('keeps the Channels contract a seller channel was reserved on', () => {
+    const channelsAddress = '0x' + 'dd'.repeat(20);
+    store.upsertChannel(makeChannel({ role: CHANNEL_ROLE.SELLER, channelsAddress }));
+    expect(store.getChannel('0x' + 'aa'.repeat(32))!.channelsAddress).toBe(channelsAddress);
   });
 
   describe('getBuyerServiceUsageTotals', () => {

@@ -1,6 +1,6 @@
 {
   "name": "@antseed/payments",
-  "version": "0.1.104",
+  "version": "0.1.135",
   "description": "Buyer payments portal for Antseed",
   "files": [
     "dist"
@@ -15,12 +15,13 @@
     "build": "npm run build:server && npm run build:web",
     "build:server": "tsc -p tsconfig.json",
     "build:web": "vite build",
+    "build:web:standalone": "pnpm --filter \"@antseed/wallet-config...\" --filter \"@antseed/ui...\" run build && vite build",
     "dev": "concurrently -k \"npm:dev:web\" \"npm:dev:server\"",
     "dev:web": "vite",
     "dev:server": "tsc -p tsconfig.json --watch --preserveWatchOutput",
     "start": "node dist/index.js",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p web/tsconfig.json"
   },
   "dependencies": {
     "@antseed/node": "workspace:*",
@@ -43,7 +44,7 @@
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "sass": "^1.97.3",
-    "typescript": "^5.6.0",
+    "typescript": "catalog:",
     "viem": "^2.47.6",
     "vite": "^6.0.0",
     "vitest": "^2.1.9",

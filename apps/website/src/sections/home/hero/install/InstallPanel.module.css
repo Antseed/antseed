@@ -1,0 +1,94 @@
+/* The install block: 600px wide on a 4px rhythm: 12 inside, the label (36), 12, the row (48), 12, the line under it (20). A warm glass
+   over the meadow by day, the gateway terminal's smoked green at night. */
+.install { --cmd: #0a1a12; --foot: rgba(10, 26, 18, .62); --tab: #f7f8f5; --tab-off: #6b7068; --focus: #789f00;
+  position: relative; isolation: isolate; margin-top: 16px; width: 600px; max-width: 100%; padding: 12px; border-radius: 12px;
+  box-shadow: inset 0 0 0 .5px #c3c3c3, inset 0 0 0 1px rgba(255, 255, 255, .75);
+  background: rgba(255, 253, 219, .33); backdrop-filter: blur(7px); -webkit-backdrop-filter: blur(7px); }
+/* a second stroke, added over the first, lighter toward the left edge */
+.install::before { content: ''; position: absolute; inset: 0; padding: .5px; border-radius: inherit; pointer-events: none; mix-blend-mode: plus-lighter;
+  background: radial-gradient(100% 100% at 0% 50%, #171e02, rgba(130, 146, 81, 0));
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude; }
+:global(:root[data-theme='dark']) .install { --cmd: #eceee9; --foot: rgba(236, 238, 233, .62); --tab-off: #b3bdb6; --focus: #98c463;
+  background: rgba(14, 33, 23, .64);
+  box-shadow: inset 0 0 0 .5px rgba(150, 200, 145, .42), inset 0 .5px 0 0 rgba(190, 228, 170, .16), 0 12px 32px 0 rgba(8, 26, 14, .26);
+  backdrop-filter: blur(10px) saturate(1.3); -webkit-backdrop-filter: blur(10px) saturate(1.3); }
+.install :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+/* the line over the prompt, where the tab bar was: 36px, on the same rhythm */
+.label { display: flex; align-items: center; height: 36px; margin: 0; padding: 0 4px; font: 500 13px/1 var(--site-font-ui); color: var(--cmd); }
+
+.row { display: flex; align-items: center; gap: 12px; height: 48px; margin-top: 12px; padding: 0 6px 0 16px; border-radius: 8px;
+  background: rgba(10, 26, 18, .1); font: 400 13px/13px var(--site-font-mono); }
+:global(:root[data-theme='dark']) .row { background: rgba(190, 228, 170, .1); }
+/* narrower than the prompt, it is cut with an ellipsis; the copy button copies it whole */
+.command { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: #000; font: inherit;
+  padding: 0; border: 0; border-radius: 0; background: none; }
+:global(:root[data-theme='dark']) .command { color: var(--cmd); }
+/* the copy button with its word, for a prompt (not a shell command) the visitor may not know to copy */
+:where(.copyLabel) { all: unset; }
+.copyLabel { display: flex; align-items: center; gap: 6px; height: 36px; padding: 0 12px; border-radius: 6px; background: rgba(255, 255, 255, .55);
+  color: var(--cmd); font: 500 13px/1 var(--site-font-ui); white-space: nowrap; cursor: pointer; }
+.copyLabel:hover { background: rgba(255, 255, 255, .8); }
+:global(:root[data-theme='dark']) .copyLabel { background: rgba(190, 228, 170, .14); }
+:global(:root[data-theme='dark']) .copyLabel:hover { background: rgba(190, 228, 170, .22); }
+.copyLabel img { display: block; filter: brightness(0) opacity(.62); }
+:global(:root[data-theme='dark']) .copyLabel img { filter: none; }
+
+.foot { margin: 0; padding: 12px 4px 0; font: 400 12.5px/20px var(--site-font-ui); color: var(--foot); }
+:where(.foot a, .foot button) { all: unset; }
+.foot a, .foot button { font-weight: 500; color: var(--cmd); white-space: nowrap; cursor: pointer; }
+.foot a:hover { color: var(--cmd); text-decoration: none; }
+
+.row.appRow { font: 500 14px/1 var(--site-font-ui); color: var(--cmd); }
+.appName { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.get { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 14px 0 12px; border-radius: 6px; background: var(--site-fill); color: #fafafa;
+  box-shadow: 0 3.5px .5px 0 rgba(46, 74, 14, .1), inset 0 -.5px 0 0 rgba(200, 230, 170, .63), inset 0 -2px 1px 0 #3b5e17;
+  font: 500 13px/1 var(--site-font-ui); text-decoration: none; white-space: nowrap; transition: background .15s; }
+.get:hover { background: #456b1f; color: #fafafa; text-decoration: none; }
+:global(:root[data-theme='dark']) .get:hover { background: var(--site-fill-hover); }
+.get svg { width: 14px; height: 14px; fill: currentColor; }
+.short { display: none; }
+@media (max-width: 640px) { .long { display: none; } .short { display: inline; } }
+
+/* a touch screen, a narrow one or a phone or tablet at any width (html[data-mobile-device], set by Root.tsx), turns the touch areas
+   on for the whole block; the versions dialog inherits them from it */
+@media (max-width: 1079px) {
+  .install { --hit-content: ''; --hit-position: relative; }
+}
+@media not all and (max-width: 1079px) {
+  :global(html[data-mobile-device]) .install { --hit-content: ''; --hit-position: relative; }
+}
+/* there the copy button, the phone's button and the line's buttons keep their look, each in a 44px touch area */
+.get, .foot button, .copyLabel { position: var(--hit-position, static); }
+.copyLabel::after, .get::after, .foot button::after { content: var(--hit-content, none); position: absolute; }
+.get::after, .copyLabel::after { inset: -4px 0; }
+.foot button::after { inset: -10px 0; }
+/* a phone can't run a coding agent: the block shows its phone face (PhoneFace), one full-width button into the way
+   to start there and the line under it. A narrow screen gets it, and a phone or tablet at any width (html[data-mobile-device], set by
+   Root.tsx: a phone in "Desktop site" mode can lay out wider than 760px) */
+.phone { display: block; margin-top: 12px; }
+.wide { display: none; }
+/* the complement of max-width: 760px, fractional widths included: a computer's wide screen */
+@media not all and (max-width: 760px) {
+  :global(html:not([data-mobile-device])) .phone { display: none; }
+  :global(html:not([data-mobile-device])) .wide { display: block; }
+}
+/* the label over the panel says what each face offers: the prompt on a computer, the phone's way in on a phone */
+.onWide { display: none; }
+@media not all and (max-width: 760px) {
+  :global(html:not([data-mobile-device])) .onWide { display: inline; }
+  :global(html:not([data-mobile-device])) .onPhone { display: none; }
+}
+.phone .get { justify-content: center; height: 44px; padding: 0 14px; font-size: 15px; }
+.phone .foot { text-align: center; }
+/* the line's button in a 44px tall touch area, up to the touch area of the button above it */
+.phone .foot button::after { inset: -8px -8px -16px; }
+/* the computer's line under it reaches up only a little, so the two touch areas barely meet across the 12px between the lines */
+.phone .computer .foot button::after { inset: -2px -8px -10px; }
+/* the computer's own setup under it, wherever the device may be a computer: a computer's narrow window (once the device check has
+   run, so a phone's first paint doesn't show it), or touch-only hardware as the only sign of a phone (a touch-only Linux computer too) */
+.computer { display: none; }
+:global(html[data-device-checked]:not([data-mobile-device])) .computer, :global(html[data-touch-only]) .computer { display: block; }
+@media (max-width: 760px) {
+  .install { width: 420px; }
+}

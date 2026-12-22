@@ -131,6 +131,15 @@ describe('GasAutoRefueler', () => {
     expect(events).toHaveLength(3);
   });
 
+  it('keeps an RPC URL in a JSON-RPC error out of the failure event and the snapshot', async () => {
+    const endpoint = 'https://private-fallback.example.test/v2/example-key';
+    const { refueler, events } = setup({ swapError: new Error(`upstream error from ${endpoint} (code=SERVER_ERROR)`) });
+    await refueler.onBalance(LOW);
+    const error = 'upstream error from [redacted RPC URL] (code=SERVER_ERROR)';
+    expect(events).toEqual([expect.objectContaining({ status: 'failed', error })]);
+    expect(refueler.getSnapshot().lastError).toBe(error);
+  });
+
   it('saves a refuel that completes after stop(), and stop() waits for it', async () => {
     let finishSwap!: (hash: string) => void;
     const saved: GasRefuelRecord[][] = [];
@@ -222,7 +231,8 @@ describe('GasAutoRefueler', () => {
   it('tells a certain non-spend from an uncertain one', () => {
     expect(swapCertainlyNotSpent(Object.assign(new Error('x'), { code: 'CALL_EXCEPTION' }))).toBe(true);
     expect(swapCertainlyNotSpent(Object.assign(new Error('x'), { code: 'INSUFFICIENT_FUNDS' }))).toBe(true);
-    expect(swapCertainlyNotSpent(new Error('Transaction was dropped or replaced'))).toBe(true);
+    expect(swapCertainlyNotSpent(new Error('Transaction was dropped or replaced'))).toBe(false);
+    expect(swapCertainlyNotSpent(Object.assign(new Error('x'), { code: 'NONCE_EXPIRED' }))).toBe(false);
     expect(swapCertainlyNotSpent(Object.assign(new Error('x'), { code: 'TIMEOUT' }))).toBe(false);
     expect(swapCertainlyNotSpent(new Error('fetch failed'))).toBe(false);
   });

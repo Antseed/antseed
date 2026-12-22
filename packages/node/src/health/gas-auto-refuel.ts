@@ -1,5 +1,6 @@
 import { formatEther, formatUnits } from 'ethers';
 import { debugLog, debugWarn } from '../utils/debug.js';
+import { formatRpcErrorForLog } from '../payments/rpc-error-log.js';
 
 /** Refuel once the wallet holds less than this (10× the default pause minimum). */
 export const DEFAULT_REFUEL_TRIGGER_WEI = 500_000_000_000_000n;
@@ -225,7 +226,8 @@ export class GasAutoRefueler {
         this._history = this._history.filter((entry) => entry !== dropped);
         await this._persist();
       }
-      const error = err instanceof Error ? err.message : String(err);
+      // Stored in the snapshot (daemon state, `seller status`), logged and sent to alerts: no RPC URL, which can hold a key.
+      const error = formatRpcErrorForLog(err);
       this._failures += 1;
       const backoff = Math.min(REFUEL_MAX_BACKOFF_MS, REFUEL_FAILURE_BACKOFF_MS * 2 ** (this._failures - 1));
       this._nextAttemptAt = this._now() + backoff;
@@ -265,16 +267,16 @@ export class GasAutoRefueler {
 }
 
 /** ethers codes for a transaction the node refused before broadcasting it. */
-const NOT_BROADCAST_CODES = new Set(['INSUFFICIENT_FUNDS', 'NONCE_EXPIRED', 'REPLACEMENT_UNDERPRICED']);
+const NOT_BROADCAST_CODES = new Set(['INSUFFICIENT_FUNDS', 'REPLACEMENT_UNDERPRICED']);
 
 /**
  * Whether a swap error proves no USDC left the wallet: it reverted (in gas
- * estimation or on-chain), the node refused to broadcast it, or another tx took
- * its nonce. A timeout or lost RPC response proves nothing.
+ * estimation or on-chain) or the node refused to broadcast it. A timeout, a lost
+ * RPC response, "nonce too low" or a nonce used with no receipt proves nothing:
+ * the swap may have mined.
  */
 export function swapCertainlyNotSpent(err: unknown): boolean {
-  const { code, message } = (err ?? {}) as { code?: unknown; message?: unknown };
+  const { code } = (err ?? {}) as { code?: unknown };
   return code === 'CALL_EXCEPTION'
-    || (typeof code === 'string' && NOT_BROADCAST_CODES.has(code))
-    || message === 'Transaction was dropped or replaced';
+    || (typeof code === 'string' && NOT_BROADCAST_CODES.has(code));
 }

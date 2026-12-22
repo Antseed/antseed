@@ -9,10 +9,10 @@ import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveInstancePorts } from '../../apps/desktop/scripts/dev-instance-config.mjs';
 import { legacyCacheHome, sharedCacheHome } from './lib/cache.mjs';
-import { loadSourceConfig, resolveConfigSource } from './lib/config.mjs';
+import { loadSourceConfig, resolveConfigSource, workspacePluginDirs } from './lib/config.mjs';
 import { loadControlClient } from './lib/control.mjs';
 import { BUYER_KEY_ENV, isolatedEnv, parseEnvFile, resolveBuyerKey, resolveForkUrl, resolveLiveKeys, writeBuyerKey } from './lib/env.mjs';
-import { assertAttachOnlyPlatform, attachOnlyEnv, electronRootArgs, FFMPEG_INSTALL, playwrightFfmpeg } from './lib/desktop.mjs';
+import { assertAttachOnlyPlatform, attachOnlyEnv, electronRootArgs, FFMPEG_INSTALL, playwrightFfmpeg, startTestbenchGateway } from './lib/desktop.mjs';
 import { inspectLock, isOwnedProcessAlive, killOwned, ownProcessEntry } from './lib/lock.mjs';
 import { scenarioFile, scenarioFiles, SCENARIOS_DIR } from './lib/scenarios.mjs';
 import { cleanupStale, settleSlot } from './lib/stale.mjs';
@@ -31,7 +31,7 @@ import { assertProfilePlatform, MAINNET_PROFILE, prepareMainnetProfile, profileD
 import { cleanupShare, findNoVncDir, funnelEnabled, parseTailscaleStatus } from './lib/share.mjs';
 import { cliEntry } from './lib/cli-node.mjs';
 import { DEFAULT_START_TIMEOUT_SECONDS, reattachDecision, resolveIdleMinutes, startHeartbeat, startingDecision } from './lib/watchdog.mjs';
-import { assertScenarioSupported, assertUpstreamReusable, chooseMode, chooseTarget, normalizeTopology, requestedMode, requestedUpstream, topologyDifferences, topologyFingerprint, topologySummary, validateScenarioModule } from './lib/topology.mjs';
+import { assertScenarioSupported, assertUpstreamReusable, chooseMode, chooseTarget, effectiveManifestTopology, normalizeTopology, requestedMode, requestedUpstream, topologyDifferences, topologyFingerprint, topologySummary, validateScenarioModule } from './lib/topology.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '../..');
@@ -112,6 +112,20 @@ function checkBuilt(target = 'fork', mode = 'sdk') {
   }
 }
 
+function checkTopologyPluginsBuilt(topology, sellerTree = repo) {
+  const pluginDirs = [...new Set(workspacePluginDirs(topology).filter(Boolean))];
+  const missing = pluginDirs
+    .map((dir) => `plugins/${dir}/dist/index.js`)
+    .filter((file) => !existsSync(join(sellerTree, file)));
+  if (missing.length) {
+    throw new Error(
+      sellerTree === repo
+        ? `Build first (pnpm run build). Missing: ${missing.join(', ')}`
+        : `--seller-tree: ${sellerTree} is not built (missing ${missing.join(', ')}); run pnpm run build there`,
+    );
+  }
+}
+
 /** A running testbench keeps the seed it started with; say so when the command line asked for another. */
 function warnSeedIgnored(options, manifest) {
   if (options.seedGiven && manifest.seed !== options.seed) say(`Ignoring --seed ${options.seed}: this testbench started with seed ${manifest.seed ?? 'unknown'}; run pnpm testbench down first to use another`);
@@ -161,6 +175,7 @@ async function up(options, ctx, topologyOverride) {
   const source = resolveConfigSource({ explicit: options.config, worktree: ctx.worktree });
   const config = await loadSourceConfig(source);
   const topology = normalizeTopology(topologyOverride ?? scenario?.topology ?? {}, config.cleaned, { depositUsdc: options.depositUsdc, block: options.block, mode: options.mode, contracts: options.contracts, trees: otherTrees(trees, ctx.worktree) });
+  checkTopologyPluginsBuilt(topology, trees.seller.path);
   const upstream = requestedUpstream(options.live);
   const liveKeys = [];
   let liveEnv = {};
@@ -380,8 +395,9 @@ async function prepareRun(options, ctx, report) {
   // Same overrides as `up`; a fork block the run does not pin is whatever the running testbench forked at.
   const block = options.block ?? scenario.topology?.chain?.block ?? before.manifest.topology.chain?.block;
   const wanted = normalizeTopology(scenario.topology ?? {}, source.cleaned, { mode, contracts: options.contracts, depositUsdc: options.depositUsdc, block, trees: otherTrees(trees, ctx.worktree) });
-  if (topologyFingerprint(wanted) !== topologyFingerprint(before.manifest.topology)) {
-    throw new Error(`Running testbench topology (${topologySummary(before.manifest.topology)}) does not match scenario ${scenario.name} (${topologySummary(wanted)}); differs in ${topologyDifferences(wanted, before.manifest.topology).join(', ')}; run pnpm testbench down first or use --slot`);
+  const runningTopology = effectiveManifestTopology(before.manifest);
+  if (topologyFingerprint(wanted) !== topologyFingerprint(runningTopology)) {
+    throw new Error(`Running testbench topology (${topologySummary(runningTopology)}) does not match scenario ${scenario.name} (${topologySummary(wanted)}); differs in ${topologyDifferences(wanted, runningTopology).join(', ')}; run pnpm testbench down first or use --slot`);
   }
   warnSeedIgnored(options, before.manifest);
   return { scenario, target, mode, manifest: before.manifest, startedHere: false };
@@ -611,8 +627,11 @@ async function desktop(options, ctx) {
   const response = await fetch(`${manifest.proxyUrl}/_antseed/status`, { signal: AbortSignal.timeout(5000) }).then((r) => r.json()).catch(() => null);
   if (!response?.ok || response.startedAt !== manifest.buyerStartedAt) throw new Error('Testbench buyer is not healthy; refusing to start a desktop (it would start its own buyer)');
   const instance = await chooseDesktopInstance(manifest.desktopInstance ?? manifest.name);
-  const env = attachOnlyEnv({ manifest });
-  say(`Attaching desktop instance ${instance} to ${manifest.proxyUrl} (attach-only, testbench wallet)`);
+  // The desktop chats through a gateway, and an attach-only one may not start
+  // its own: run one on the testbench buyer and hand the desktop its URL and a key.
+  const gateway = await startTestbenchGateway({ repo, manifest, reportDir: ctx.paths.logs });
+  const env = attachOnlyEnv({ manifest, extra: { ANTSEED_DESKTOP_GATEWAY_URL: gateway.url, ANTSEED_DESKTOP_GATEWAY_KEY: gateway.key } });
+  say(`Attaching desktop instance ${instance} to ${manifest.proxyUrl} through gateway ${gateway.url} (attach-only, testbench wallet)`);
   // Its own process group, recorded, so `down` can stop the whole tree even if this launcher dies first.
   const child = spawn('pnpm', ['dev:desktop:instance', instance], { cwd: repo, env, stdio: 'inherit', detached: true });
   const record = await recordAttachedDesktop(ctx.paths.dir, { pid: child.pid, home: manifest.home, instance });
@@ -625,6 +644,7 @@ async function desktop(options, ctx) {
   stopHeartbeat();
   // The launcher can exit before the rest of its tree does.
   const { problems } = await stopAttachedDesktop(record);
+  await gateway.stop();
   for (const problem of problems) say(`Warning: ${problem}`);
   if (!problems.length) await forgetAttachedDesktop(ctx.paths.dir, record);
   process.exitCode = code;

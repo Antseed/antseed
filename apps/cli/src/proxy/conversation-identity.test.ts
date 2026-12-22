@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  hasEarlierTurns,
   extractConversationIdentity,
-  extractFirstUserSnippet,
   isCompletionRequestPath,
   isTitleGenerationRequest,
   withUpstreamSessionHeader,
@@ -216,107 +216,7 @@ test('synthetic conversation keys ignore title-only housekeeping requests', () =
   }), null)
 })
 
-test('snippet: anthropic messages with string content', () => {
-  const snippet = extractFirstUserSnippet({
-    messages: [{ role: 'user', content: 'fix the login bug in auth.ts' }],
-  })
-  assert.equal(snippet, 'fix the login bug in auth.ts')
-})
-
-test('snippet: anthropic messages skip system-reminder blocks', () => {
-  const snippet = extractFirstUserSnippet({
-    messages: [{
-      role: 'user',
-      content: [
-        { type: 'text', text: '<system-reminder>context stuff</system-reminder>' },
-        { type: 'text', text: 'actual user question here' },
-      ],
-    }],
-  })
-  assert.equal(snippet, 'actual user question here')
-})
-
-test('snippet: responses input items skip environment context', () => {
-  const snippet = extractFirstUserSnippet({
-    input: [
-      { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context>cwd=/tmp</environment_context>' }] },
-      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'say hi' }] },
-    ],
-  })
-  assert.equal(snippet, 'say hi')
-})
-
-test('snippet: cursor environment preamble never becomes the title', () => {
-  assert.equal(extractFirstUserSnippet({
-    messages: [
-      { role: 'user', content: CURSOR_ENVIRONMENT },
-      { role: 'user', content: cursorQuery('Fix the login bug.') },
-    ],
-  }), 'Fix the login bug.')
-  assert.equal(extractFirstUserSnippet({
-    messages: [{ role: 'user', content: CURSOR_ENVIRONMENT }],
-  }), null)
-  assert.equal(extractFirstUserSnippet({
-    messages: [
-      { role: 'user', content: '<user_info>OS Version: darwin 25.2.0\nShell: zsh</user_info>' },
-      { role: 'user', content: cursorQuery('Fix the login bug.') },
-    ],
-  }), 'Fix the login bug.')
-})
-
-test('snippet: responses string input, whitespace collapsed and truncated', () => {
-  assert.equal(extractFirstUserSnippet({ input: 'hello\n\n  world' }), 'hello world')
-  const long = 'a'.repeat(500)
-  const snippet = extractFirstUserSnippet({ input: long })
-  assert.ok(snippet !== null && snippet.length <= 80)
-  assert.ok(snippet.endsWith('…'))
-})
-
-test('snippet: xml-ish tags are stripped from labels', () => {
-  assert.equal(
-    extractFirstUserSnippet({ messages: [{ role: 'user', content: '<session> try to understand who reviews are from </session>' }] }),
-    'try to understand who reviews are from',
-  )
-  // Pure-markup candidates are passed over in favor of real text.
-  assert.equal(
-    extractFirstUserSnippet({
-      messages: [
-        { role: 'user', content: '<context></context>' },
-        { role: 'user', content: 'real question' },
-      ],
-    }),
-    'real question',
-  )
-})
-
-test('snippet: falls back to machine context when nothing else exists', () => {
-  const snippet = extractFirstUserSnippet({
-    messages: [{ role: 'user', content: '<system-reminder>only this</system-reminder>' }],
-  })
-  assert.equal(snippet, 'only this')
-})
-
-test('snippet: opencode title request surfaces the embedded real prompt', () => {
-  // ensureTitle sends [instruction, ...real conversation] on the SAME session.
-  const snippet = extractFirstUserSnippet({
-    messages: [
-      { role: 'user', content: 'Generate a title for this conversation:\n' },
-      { role: 'user', content: 'hi' },
-    ],
-  })
-  assert.equal(snippet, 'hi')
-})
-
-test('snippet: pure title request yields null, never a label', () => {
-  assert.equal(extractFirstUserSnippet({
-    messages: [{ role: 'user', content: 'Please write a 5-10 word title for the following conversation:\n\nuser: hello' }],
-  }), null)
-  assert.equal(extractFirstUserSnippet({
-    messages: [{ role: 'user', content: 'Generate a brief title that would help the user find this conversation later.' }],
-  }), null)
-})
-
-test('claude desktop title housekeeping is recognized and never labels a chat', () => {
+test('claude desktop title housekeeping is recognized', () => {
   // Claude Desktop fires this from a session id of its own; without the
   // prefix it becomes a phantom chat row per new Claude conversation.
   const body = {
@@ -326,60 +226,6 @@ test('claude desktop title housekeeping is recognized and never labels a chat', 
     }],
   }
   assert.equal(isTitleGenerationRequest(body), true)
-  assert.equal(extractFirstUserSnippet(body), null)
-})
-
-test('snippet: injected project-doc blobs never label a chat', () => {
-  // Codex sends AGENTS.md/CLAUDE.md contents as a user message ahead of the
-  // real prompt; the doc must be skipped in favor of the genuine turn.
-  assert.equal(extractFirstUserSnippet({
-    input: [
-      { type: 'message', role: 'user', content: [{ type: 'input_text', text: '# AGENTS.md instructions for /Users/shahafan/Development/antseed\n\n# CLAUDE.md --...' }] },
-      { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context>cwd=/tmp</environment_context>' }] },
-      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'fix the failing tests' }] },
-    ],
-  }), 'fix the failing tests')
-  // A doc-only request yields null instead of falling back to the blob —
-  // even when wrapped in a machine-context tag.
-  assert.equal(extractFirstUserSnippet({
-    input: [
-      { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<user_instructions># AGENTS.md instructions for /repo ...</user_instructions>' }] },
-    ],
-  }), null)
-})
-
-test('snippet: Codex recommended plugins never label a chat', () => {
-  const pluginContext = `<recommended_plugins>
-Here is a list of plugins that are available but not installed.
-
-- Airtable
-- GitHub
-</recommended_plugins>`
-  assert.equal(extractFirstUserSnippet({
-    input: [
-      { type: 'message', role: 'user', content: [{ type: 'input_text', text: pluginContext }] },
-      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'fix the Cursor icon' }] },
-    ],
-  }), 'fix the Cursor icon')
-  assert.equal(extractFirstUserSnippet({
-    input: [
-      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Here is a list of plugins that are available but not installed. - Airtable' }] },
-    ],
-  }), null)
-})
-
-test('sanitizeStoredSnippet heals stored project-doc labels to empty', async () => {
-  const { sanitizeStoredSnippet } = await import('./conversation-identity.js')
-  assert.equal(sanitizeStoredSnippet('# AGENTS.md instructions for /Users/shahafan/Development/antseed # CLAUDE.md --…'), '')
-  assert.equal(sanitizeStoredSnippet('OS Version: darwin 25.2.0 Shell: zsh Workspace Path: unknown Is directory a git…'), '')
-  assert.equal(sanitizeStoredSnippet('Here is a list of plugins that are available but not installed. - Airtable…'), '')
-  assert.equal(sanitizeStoredSnippet('fix the login bug'), 'fix the login bug')
-})
-
-test('snippet: null for empty or non-conversation bodies', () => {
-  assert.equal(extractFirstUserSnippet(null), null)
-  assert.equal(extractFirstUserSnippet({ model: 'x' }), null)
-  assert.equal(extractFirstUserSnippet({ messages: [{ role: 'assistant', content: 'hi' }] }), null)
 })
 
 test('title turns are recognised so they cannot define a chat model', () => {
@@ -479,4 +325,17 @@ test('upstream session header: a client session_id is kept as sent', () => {
   const identity = extractConversationIdentity(headers, null)
   assert.ok(identity)
   assert.equal(withUpstreamSessionHeader(headers, identity), headers)
+})
+
+test('a request carries earlier turns when it has an answered assistant message, a tool call or a previous response', () => {
+  assert.equal(hasEarlierTurns(null), false)
+  assert.equal(hasEarlierTurns({ messages: [{ role: 'system', content: 'be brief' }, { role: 'user', content: 'hi' }] }), false)
+  assert.equal(hasEarlierTurns({ input: 'hi' }), false)
+  assert.equal(hasEarlierTurns({ messages: [{ role: 'user', content: 'hi' }, { role: 'assistant', content: 'hello' }, { role: 'user', content: 'and?' }] }), true)
+  assert.equal(hasEarlierTurns({ input: [{ role: 'user', content: 'hi' }, { role: 'assistant', content: 'hello' }, { role: 'user', content: 'and?' }] }), true)
+  assert.equal(hasEarlierTurns({ input: [{ type: 'function_call', name: 'read', arguments: '{}' }, { type: 'function_call_output', output: 'ok' }] }), true)
+  // A trailing assistant message prefills this turn's answer.
+  assert.equal(hasEarlierTurns({ messages: [{ role: 'user', content: 'list three colors' }, { role: 'assistant', content: '1.' }] }), false)
+  assert.equal(hasEarlierTurns({ input: [{ role: 'user', content: 'list three colors' }, { role: 'assistant', content: '1.' }] }), false)
+  assert.equal(hasEarlierTurns({ input: [{ role: 'user', content: 'and?' }], previous_response_id: 'resp_1' }), true)
 })

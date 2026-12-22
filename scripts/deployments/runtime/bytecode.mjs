@@ -1,7 +1,7 @@
 import { readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { CONTRACTS_ROOT } from './paths.mjs';
-import { cast } from './chain.mjs';
+import { call, cast, sameAddress } from './chain.mjs';
 import { readJson } from './fsx.mjs';
 
 /**
@@ -66,4 +66,36 @@ export function compareRuntimeCode(rpcUrl, address, artifact) {
   if (local.length !== deployed.length) return `runtime code length ${deployed.length} != local ${local.length}`;
   if (!local.equals(deployed)) return 'runtime code differs from the local build (immutables masked)';
   return null;
+}
+
+/**
+ * Returns null when the on-chain code hash equals the one recorded at deployment, otherwise a
+ * human-readable reason. For contracts the local build no longer describes.
+ */
+export function compareRecordedCodeHash(rpcUrl, address, runtimeCodeHash) {
+  if (!runtimeCodeHash) return 'no recorded runtime code hash';
+  const onChain = cast(rpcUrl, ['codehash', address]);
+  if (onChain.toLowerCase() !== runtimeCodeHash.toLowerCase()) {
+    return `on-chain code hash ${onChain} != recorded ${runtimeCodeHash}`;
+  }
+  return null;
+}
+
+const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
+
+/**
+ * Checks a deployed contract against its local artifact, its owner with no pending transfer (skipped
+ * when `owner` is null, for a contract whose ownership may have moved on), and the `wiring` reads
+ * (`signature` -> expected address). Errors start with the migration `id`.
+ */
+export async function checkDeployed({ id, rpcUrl, artifacts, key, address, owner, wiring = {} }) {
+  const found = await findArtifact(artifacts, key);
+  if (!found) throw new Error(`${id} missing ${key} artifact; run forge build`);
+  const mismatch = compareRuntimeCode(rpcUrl, address, found.artifact);
+  if (mismatch) throw new Error(`${id} ${key} ${mismatch}`);
+  const ownership = owner === null ? {} : { 'owner()(address)': owner, 'pendingOwner()(address)': ZERO_ADDRESS };
+  const reads = { ...ownership, ...wiring };
+  for (const [signature, expected] of Object.entries(reads)) {
+    if (!sameAddress(call(rpcUrl, address, signature), expected)) throw new Error(`${id} ${key} wiring or ownership mismatch`);
+  }
 }

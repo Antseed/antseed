@@ -1,5 +1,10 @@
+import { VIDEO_DOWNLOAD_HARD_MAX_BYTES } from '@antseed/node';
 import type { BuyerCLIConfig, AntseedConfig, SellerCLIConfig, SellerFreeTierCLIConfig } from './types.js';
-import { MIN_BUYER_MAX_STREAM_DURATION_MS, MIN_BUYER_METADATA_FETCH_TIMEOUT_MS } from './validation.js';
+import {
+  isValidMaxVideoDownloadBytes,
+  MIN_BUYER_MAX_STREAM_DURATION_MS,
+  MIN_BUYER_METADATA_FETCH_TIMEOUT_MS,
+} from './validation.js';
 
 export interface SellerRuntimeOverrides {
   reserveFloor?: number;
@@ -30,6 +35,8 @@ const BUYER_ENV = {
   maxOutputUsdPerMillion: 'ANTSEED_BUYER_MAX_OUTPUT_USD_PER_MILLION',
   metadataFetchTimeoutMs: 'ANTSEED_BUYER_METADATA_FETCH_TIMEOUT_MS',
   maxStreamDurationMs: 'ANTSEED_BUYER_MAX_STREAM_DURATION_MS',
+  maxVideoDownloads: 'ANTSEED_BUYER_MAX_VIDEO_DOWNLOADS',
+  maxVideoDownloadBytes: 'ANTSEED_BUYER_MAX_VIDEO_DOWNLOAD_BYTES',
   disableMetadataV2Services: 'ANTSEED_BUYER_DISABLE_METADATA_V2_SERVICES',
 } as const;
 
@@ -57,6 +64,16 @@ function assertValidMetadataFetchTimeoutMs(value: number, sourceLabel: string): 
 function assertValidMaxStreamDurationMs(value: number, sourceLabel: string): void {
   if (Number.isInteger(value) && value >= MIN_BUYER_MAX_STREAM_DURATION_MS) return;
   throw new Error(`${sourceLabel} must be an integer >= ${MIN_BUYER_MAX_STREAM_DURATION_MS}`);
+}
+
+function assertValidMaxVideoDownloads(value: number, sourceLabel: string): void {
+  if (Number.isSafeInteger(value) && value >= 1) return;
+  throw new Error(`${sourceLabel} must be an integer >= 1`);
+}
+
+function assertValidMaxVideoDownloadBytes(value: number, sourceLabel: string): void {
+  if (isValidMaxVideoDownloadBytes(value)) return;
+  throw new Error(`${sourceLabel} must be an integer in range 1-${VIDEO_DOWNLOAD_HARD_MAX_BYTES}`);
 }
 
 /**
@@ -174,6 +191,18 @@ export function resolveEffectiveBuyerConfig(input: ResolveEffectiveConfigInput):
   if (env[envMaxStreamDurationKey] !== undefined && envMaxStreamDurationMs === undefined) {
     throw new Error(`${envMaxStreamDurationKey} must be a finite number`);
   }
+  const envMaxVideoDownloadsKey = BUYER_ENV.maxVideoDownloads;
+  if (env[envMaxVideoDownloadsKey] !== undefined) {
+    const envMaxVideoDownloads = parseEnvNumber(env, envMaxVideoDownloadsKey);
+    assertValidMaxVideoDownloads(envMaxVideoDownloads ?? Number.NaN, envMaxVideoDownloadsKey);
+    buyer.maxVideoDownloads = envMaxVideoDownloads;
+  }
+  const envMaxVideoDownloadBytesKey = BUYER_ENV.maxVideoDownloadBytes;
+  if (env[envMaxVideoDownloadBytesKey] !== undefined) {
+    const envMaxVideoDownloadBytes = parseEnvNumber(env, envMaxVideoDownloadBytesKey);
+    assertValidMaxVideoDownloadBytes(envMaxVideoDownloadBytes ?? Number.NaN, envMaxVideoDownloadBytesKey);
+    buyer.maxVideoDownloadBytes = envMaxVideoDownloadBytes;
+  }
   const envDisableMetadataV2Services = parseEnvBoolean(env, BUYER_ENV.disableMetadataV2Services);
 
   if (envMinReputation !== undefined) {
@@ -217,6 +246,8 @@ export function resolveEffectiveBuyerConfig(input: ResolveEffectiveConfigInput):
 
   assertValidMetadataFetchTimeoutMs(buyer.metadataFetchTimeoutMs, 'buyer.metadataFetchTimeoutMs');
   assertValidMaxStreamDurationMs(buyer.maxStreamDurationMs, 'buyer.maxStreamDurationMs');
+  if (buyer.maxVideoDownloads !== undefined) assertValidMaxVideoDownloads(buyer.maxVideoDownloads, 'buyer.maxVideoDownloads');
+  if (buyer.maxVideoDownloadBytes !== undefined) assertValidMaxVideoDownloadBytes(buyer.maxVideoDownloadBytes, 'buyer.maxVideoDownloadBytes');
 
   return buyer;
 }

@@ -5,9 +5,11 @@ Relays video generation requests to Alibaba Cloud Model Studio models such as Wa
 ## Configuration
 
 ```bash
-antseed plugin add @antseed/provider-alibaba-video
 export ALIBABA_VIDEO_API_KEY=<seller-model-studio-key>
+antseed config seller add-provider video --plugin alibaba-video
 ```
+
+`add-provider` installs the plugin.
 
 - `ALIBABA_VIDEO_API_KEY`: Model Studio API key, sent as `Authorization: Bearer <key>`. Keys belong to one region
 - `ALIBABA_VIDEO_BASE_URL`: optional, defaults to the Singapore endpoint `https://dashscope-intl.aliyuncs.com`
@@ -15,6 +17,8 @@ export ALIBABA_VIDEO_API_KEY=<seller-model-studio-key>
 - `ANTSEED_SERVICE_ALIAS_MAP_JSON`: optional, service ID to Model Studio model when they differ (`upstreamModel` in the seller config)
 - `ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON`: `fal-video` pricing using `video_seconds`
 - `ANTSEED_SERVICE_CAPABILITIES_JSON`: optional video options to advertise
+- `ANTSEED_MAX_VIDEO_DOWNLOADS`: optional, default `6`. Finished videos streamed to buyers at the same time; a download past the limit gets HTTP 429 `video_download_busy` with `Retry-After`, and the buyer tries again
+- `ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES`: optional, default `536870912` (512 MiB; allowed range `1` to `4294967295`). Maximum finished video file size in bytes streamed to a buyer; larger files answer HTTP 413 `video_too_large`
 
 Each seller health sweep checks that Model Studio accepts the key. Model Studio has no free per-model check for video or a balance API, so an account out of credit or a retired model shows up as a rejected create rather than a stopped service.
 

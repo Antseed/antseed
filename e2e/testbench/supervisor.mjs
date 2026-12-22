@@ -9,11 +9,11 @@ import { chmod, copyFile, mkdir, readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createBuyerRouter } from './lib/buyer-router.mjs';
-import { bindUpstream, listModels, WORKSPACE_PLUGINS } from './lib/config.mjs';
+import { bindUpstream, listModels, repriceProviders, workspacePluginDirs } from './lib/config.mjs';
 import { blocksInUse, copyIn, pruneCache, resolveForkBlock, seedFromLegacy, writeBack } from './lib/cache.mjs';
-import { ANVIL_FEE_ARGS, chainReader, prepareChain, prepareLocalChain, selectedReservesReleased } from './lib/chain.mjs';
+import { ANVIL_FEE_ARGS, chainReader, closeBuyerChannels, prepareChain, prepareLocalChain } from './lib/chain.mjs';
 import { chainContracts, deployLocalStack, killForge, localGenesisTimestamp } from './lib/local-deploy.mjs';
-import { newToken, startControlServer } from './lib/control.mjs';
+import { createBuyerControl, newToken, startControlServer } from './lib/control.mjs';
 import { startRpcRelay } from './lib/rpc-relay.mjs';
 import { DEFAULT_IDLE_MINUTES, DEFAULT_START_TIMEOUT_SECONDS, startupDecision, STARTUP_WATCH_INTERVAL_MS, watchdogDecision, WATCHDOG_INTERVAL_MS } from './lib/watchdog.mjs';
 import { assertSellerPaymentsOn, assertSingleBootstrap, buyerProxyListening, cliArgs, cliBuyerClient, cliNodeEnv, CLI_STOP_GRACE_MS, crashChild, linkPlugins, sellerReady, spawnCliNode, stopWithGrace, waitForCliReady } from './lib/cli-node.mjs';
@@ -21,11 +21,11 @@ import { anvilExitMessage, assertLocalUrl, freePort, isAddressInUse, isolatedEnv
 import { acquireLock, isOwnedProcessAlive, ownProcessEntry, processStartTime, releaseLock } from './lib/lock.mjs';
 import { readJson, saveJson, validateManifest, MANIFEST_VERSION, TESTBENCH_CHAIN_IDS } from './lib/manifest.mjs';
 import { startMock } from './lib/mock.mjs';
-import { assertCliConfig, cliBuyerConfig, cliSellerConfig, paymentsConfig, testbenchNodeOptions } from './lib/node-options.mjs';
+import { assertCliConfig, cliBuyerConfig, cliSellerConfig, paymentsConfig, TESTBENCH_PEER_REFRESH_INTERVAL_MS, testbenchNodeOptions } from './lib/node-options.mjs';
 import { resetRunState, testbenchPaths } from './lib/paths.mjs';
 import { logOffsets, peerLogs } from './lib/stress.mjs';
 import { createPrng, derive } from './lib/prng.mjs';
-import { buyerRoutingPreferences } from './lib/topology.mjs';
+import { buyerRoutingPreferences, normalizeMockVideo } from './lib/topology.mjs';
 import { startRpcProxy } from '../stress/rpc-proxy.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -63,7 +63,7 @@ const untilAborted = (signal) => new Promise((_, reject) => {
 });
 
 const state = {
-  anvil: null, rpcRelay: null, bootstrap: null, mocks: new Map(), workers: new Map(), buyer: null, proxy: null, control: null, reader: null,
+  anvil: null, rpcRelay: null, bootstrap: null, mocks: new Map(), workers: new Map(), buyer: null, buyerStarting: false, proxy: null, control: null, reader: null,
   // forge processes of the local deploy that are still running.
   tools: new Set(),
   needAuthLoss: { remaining: 0, lost: [] },
@@ -239,10 +239,12 @@ async function startSellerWorker(seller) {
     child.on('message', onMessage);
     child.once('exit', (code) => rejectReady(new Error(`seller ${seller.id} exited with ${code} (see logs/seller-${seller.id}.log)`)));
   });
-  child.send({ type: 'start', id: seller.id, dataDir: seller.dataDir, configPath: seller.configPath, bootstrapNodes: seller.bootstrapNodes, payments: seller.payments });
+  // A restarted seller keeps its ports, like a real one (and like cli mode): a buyer still reaches it at the address it has.
+  child.send({ type: 'start', id: seller.id, dataDir: seller.dataDir, configPath: seller.configPath, bootstrapNodes: seller.bootstrapNodes, payments: seller.payments, ports: seller.ports });
   let timer;
   try {
     const info = await Promise.race([ready, untilAborted(startup.abort.signal), new Promise((_, rejectTimeout) => { timer = setTimeout(() => rejectTimeout(new Error(`seller ${seller.id} start timeout`)), 120_000); })]);
+    seller.ports = { dhtPort: info.dhtPort, signalingPort: info.signalingPort };
     return trackSeller(seller.id, child, info);
   } catch (error) {
     // Not in state.workers yet, so the shutdown would not see it: stop it here, before the start's failure is handled.
@@ -367,9 +369,9 @@ function injectNeedAuthLoss(bpm) {
 
 /** cli mode: `antseed buyer start` (on `port`, or a free one the first time). state.buyer gets the node's API over the proxy. */
 async function startBuyerProcess(port) {
-  const { peerId, bootstrapNodes, payments, chain, routingPreferences } = buyerRuntime;
+  const { peerId, bootstrapNodes, payments, chain, routingPreferences, maxVideoDownloadBytes, maxVideoDownloads } = buyerRuntime;
   const launch = async (candidatePort) => {
-    await saveJson(manifest.buyerConfig, assertCliConfig(cliBuyerConfig({ proxyPort: candidatePort, routingPreferences, maxPricing: plan.topology.buyer.maxPricing, chain, bootstrapNodes, payments }), 'buyer'));
+    await saveJson(manifest.buyerConfig, assertCliConfig(cliBuyerConfig({ proxyPort: candidatePort, routingPreferences, maxPricing: plan.topology.buyer.maxPricing, chain, bootstrapNodes, payments, peerRefreshIntervalMs: plan.topology.buyer.peerRefreshIntervalMs, maxVideoDownloadBytes, maxVideoDownloads }), 'buyer'));
     const url = `http://127.0.0.1:${candidatePort}`;
     const { node } = await launchCliNode({
       who: 'buyer',
@@ -408,15 +410,26 @@ async function startBuyerProcess(port) {
 
 /** Starts the buyer node and its BuyerProxy (on `port`, or a free one the first time). */
 async function startBuyerInProcess(port) {
-  const { sdk, BuyerProxy, bootstrapNodes, payments, chain, routingPreferences } = buyerRuntime;
+  const { sdk, BuyerProxy, bootstrapNodes, payments, chain, routingPreferences, maxVideoDownloadBytes, maxVideoDownloads } = buyerRuntime;
+  const videoLimits = {
+    ...(maxVideoDownloadBytes !== undefined ? { maxVideoDownloadBytes } : {}),
+    ...(maxVideoDownloads !== undefined ? { maxVideoDownloads } : {}),
+  };
   const buyerChain = { ...chain, rpcUrl: payments.rpcUrl };
-  state.buyer = new sdk.AntseedNode(testbenchNodeOptions({ role: 'buyer', dataDir: paths.buyer, bootstrapNodes, payments }));
+  state.buyer = new sdk.AntseedNode({
+    ...testbenchNodeOptions({ role: 'buyer', dataDir: paths.buyer, bootstrapNodes, payments }),
+    ...(maxVideoDownloadBytes !== undefined ? { maxVideoDownloadBytes } : {}),
+  });
   await state.buyer.start();
   injectNeedAuthLoss(state.buyer.buyerPaymentManager);
   const launch = async (candidatePort) => {
     await saveJson(manifest.buyerConfig, {
-      buyer: { proxyPort: candidatePort, minPeerReputation: 0, routingPreferences, ...(plan.topology.buyer.maxPricing ? { maxPricing: plan.topology.buyer.maxPricing } : {}) },
-      payments: { crypto: { ...buyerChain, networkStatsUrl: '', explorerApiUrl: '' } },
+      buyer: {
+        proxyPort: candidatePort, minPeerReputation: 0, routingPreferences,
+        ...(plan.topology.buyer.maxPricing ? { maxPricing: plan.topology.buyer.maxPricing } : {}),
+        ...videoLimits,
+      },
+      payments: { crypto: { ...buyerChain, explorerApiUrl: '' } },
       network: { bootstrapNodes: bootstrapNodes.map((n) => `${n.host}:${n.port}`) },
       relayer: { enabled: false },
     });
@@ -424,7 +437,12 @@ async function startBuyerInProcess(port) {
     const loaded = await loadConfig(manifest.buyerConfig);
     // As `antseed buyer start` does, so maxPricing and the reputation floor apply here too; set before the proxy serves.
     state.buyer.setRouter(await createBuyerRouter(repo, loaded));
-    const candidate = new BuyerProxy({ node: state.buyer, port: candidatePort, dataDir: paths.buyer, configPath: manifest.buyerConfig, routingPreferences: loaded.buyer.routingPreferences, backgroundRefreshIntervalMs: 60_000 });
+    const candidate = new BuyerProxy({
+      node: state.buyer, port: candidatePort, dataDir: paths.buyer, configPath: manifest.buyerConfig,
+      routingPreferences: loaded.buyer.routingPreferences,
+      backgroundRefreshIntervalMs: plan.topology.buyer.peerRefreshIntervalMs ?? TESTBENCH_PEER_REFRESH_INTERVAL_MS,
+      ...videoLimits,
+    });
     await candidate.start();
     return candidate;
   };
@@ -437,10 +455,10 @@ async function startBuyerInProcess(port) {
   return started.port;
 }
 
-const startBuyer = (port) => (cliMode ? startBuyerProcess(port) : startBuyerInProcess(port));
+const launchBuyer = (port) => (cliMode ? startBuyerProcess(port) : startBuyerInProcess(port));
 
 /** Stops the buyer proxy and node; sellers see the peer disconnect (settle-on-disconnect). */
-async function stopBuyer() {
+async function stopBuyerProcess() {
   if (!state.buyer) return false;
   await state.proxy?.stop();
   await state.buyer.stop();
@@ -448,6 +466,13 @@ async function stopBuyer() {
   state.buyer = null;
   return true;
 }
+
+const buyerControl = createBuyerControl({
+  state,
+  getRuntime: () => buyerRuntime,
+  launchBuyer,
+  stopBuyerProcess,
+});
 
 async function discover(sellerIds) {
   if (!state.buyer) return;
@@ -463,34 +488,16 @@ async function discover(sellerIds) {
 
 /** Closes the sellers' channels. `scoped`: only those are waited for; otherwise (close-all, shutdown) the whole reserve must reach zero. */
 async function closeChannels(sellerIds, { scoped = false } = {}) {
-  const results = {};
-  const selected = [];
-  for (const id of sellerIds) {
-    const seller = manifest.sellers.find((entry) => entry.id === id);
-    if (!seller) throw Object.assign(new Error(`Unknown seller ${id}`), { statusCode: 404 });
-    if (!state.buyer) { results[id] = 'buyer-offline'; continue; }
-    const active = (await state.buyer.getActiveBuyerChannels()).filter((channel) => channel.peerId === seller.peerId);
-    if (active.length === 0) { results[id] = 'no-channel'; continue; }
-    if (!state.workers.has(id)) { results[id] = 'seller-offline'; continue; }
-    await waitFor(async () => {
-      const closed = await state.buyer.requestChannelClose(seller.peerId, { timeoutMs: 60_000 });
-      if (closed.status === 'closed') return true;
-      if (!['busy', 'no_channel'].includes(closed.code)) throw new Error(`close ${id}: ${JSON.stringify(closed)}`);
-      return closed.code === 'no_channel';
-    }, `channel close for ${id}`, 180_000, 2000);
-    results[id] = 'closed';
-    selected.push(...active.map((channel) => channel.channelId));
-  }
-  if (!scoped) {
-    await waitFor(async () => (await state.reader.buyerBalance(manifest.buyer.address)).reserved === 0n || Object.values(results).some((result) => result.endsWith('-offline')), 'reserves released', 120_000, 500);
-  } else if (selected.length) {
-    await waitFor(async () => {
-      const others = (await state.buyer.getActiveBuyerChannels()).map((channel) => channel.channelId).filter((id) => !selected.includes(id));
-      return selectedReservesReleased({ reader: state.reader, buyer: manifest.buyer.address, selected, others });
-    }, 'the selected channels to close and release their reserves', 120_000, 500);
-  }
-  const balance = await state.reader.buyerBalance(manifest.buyer.address);
-  return { results, buyer: { availableMicroUsdc: String(balance.available), reservedMicroUsdc: String(balance.reserved) } };
+  return closeBuyerChannels({
+    sellerIds,
+    sellers: manifest.sellers,
+    buyer: state.buyer,
+    isSellerOnline: (id) => state.workers.has(id),
+    reader: state.reader,
+    buyerAddress: manifest.buyer.address,
+    scoped,
+    waitFor,
+  });
 }
 
 async function liveStatus() {
@@ -724,7 +731,7 @@ async function main() {
   log(`Private bootstrap DHT on 127.0.0.1:${state.bootstrap.getPort()}`);
 
   if (cliMode) {
-    const providerPlugins = plan.topology.sellers.flatMap((seller) => Object.values(seller.providers).map((provider) => WORKSPACE_PLUGINS[provider.plugin]));
+    const providerPlugins = workspacePluginDirs(plan.topology);
     await linkPlugins(paths.home, plan.trees.buyer.path, ['router-local', ...providerPlugins]);
     if (sellerHome !== paths.home) await linkPlugins(sellerHome, plan.trees.seller.path, ['router-local', ...providerPlugins]);
   }
@@ -746,7 +753,7 @@ async function main() {
       // The CLI reads the idle-settle timer from this variable only.
       if (paymentOptions.settlementIdleMs) spec.env = { ...spec.env, ANTSEED_SETTLEMENT_IDLE_MS: String(paymentOptions.settlementIdleMs) };
     } else {
-      await saveJson(configPath, { seller: { providers }, payments: { crypto: { ...chainState.chain, rpcUrl: sellerRpc, networkStatsUrl: '', explorerApiUrl: '' } }, network: { bootstrapNodes: bootstrapNodes.map((n) => `${n.host}:${n.port}`) }, relayer: { enabled: false } });
+      await saveJson(configPath, { seller: { providers }, payments: { crypto: { ...chainState.chain, rpcUrl: sellerRpc, explorerApiUrl: '' } }, network: { bootstrapNodes: bootstrapNodes.map((n) => `${n.host}:${n.port}`) }, relayer: { enabled: false } });
     }
     const worker = await startSeller(spec);
     assert.equal(worker.info.peerId, sellerIdentities.find((entry) => entry.id === seller.id).identity.peerId, `seller ${seller.id} started with another identity`);
@@ -759,8 +766,12 @@ async function main() {
   const routingPreferences = buyerRoutingPreferences(plan.topology, sellers.map((seller) => seller.peerId));
   const buyerCaps = { ...(plan.topology.buyer.maxReserveMicros ? { maxReserveAmountUsdc: plan.topology.buyer.maxReserveMicros } : {}), ...(plan.topology.buyer.maxPerRequestMicros ? { maxPerRequestUsdc: plan.topology.buyer.maxPerRequestMicros } : {}) };
   const buyerPayments = { ...paymentsConfig(chainState.chain, await chainLink('buyer'), paymentOptions), ...buyerCaps };
-  buyerRuntime = { sdk, BuyerProxy, peerId: buyerIdentity.peerId, bootstrapNodes, payments: buyerPayments, chain: chainState.chain, routingPreferences };
-  const proxyPort = await startBuyer();
+  buyerRuntime = {
+    sdk, BuyerProxy, peerId: buyerIdentity.peerId, bootstrapNodes, payments: buyerPayments, chain: chainState.chain, routingPreferences,
+    maxVideoDownloadBytes: plan.topology.buyer.maxVideoDownloadBytes,
+    maxVideoDownloads: plan.topology.buyer.maxVideoDownloads,
+  };
+  const { port: proxyPort, limits: effectiveBuyerLimits } = await buyerControl.start();
   const proxyUrl = `http://127.0.0.1:${proxyPort}`;
   assertLocalUrl(proxyUrl, 'proxyUrl');
   const buyerStatus = await (await fetch(`${proxyUrl}/_antseed/status`, { signal: AbortSignal.timeout(30_000) })).json();
@@ -768,7 +779,7 @@ async function main() {
   await chmod(join(paths.home, '.antseed', 'identity.key'), 0o600);
 
   await writeManifest({
-    proxyUrl, proxyPort, buyerStartedAt: buyerStatus.startedAt,
+    proxyUrl, proxyPort, buyerStartedAt: buyerStatus.startedAt, effectiveBuyerLimits,
     buyer: { peerId: state.buyer.peerId, address: chainState.buyer, dhtPort: state.buyer.dhtPort },
     sellers: sellers.map(({ spec, ...rest }) => rest),
     bootstrap: { host: '127.0.0.1', port: state.bootstrap.getPort() },
@@ -780,6 +791,13 @@ async function main() {
     desktopInstance: name.slice(0, 40),
   });
   const specs = new Map(sellers.map((seller) => [seller.id, seller.spec]));
+  /** A seller's Base-like RPC link; only `chain.rpc: 'base'` has one. */
+  const sellerRpcLink = (id) => {
+    if (!specs.has(id)) throw Object.assign(new Error(`Unknown seller ${id}`), { statusCode: 404 });
+    const link = state.rpcLinks.get(`seller:${id}`);
+    if (!link) throw Object.assign(new Error(`Seller ${id} has no RPC link to hold a topUp() on; it needs chain.rpc: 'base'`), { statusCode: 409 });
+    return link;
+  };
   step('waiting for the buyer to discover the sellers');
   await discover(sellers.map((seller) => seller.id));
   log('Buyer discovered all testbench sellers');
@@ -823,29 +841,55 @@ async function main() {
         await writeManifest({ sellers: manifest.sellers.map((seller) => (seller.id === params.id ? { ...seller, process: undefined, online: false } : seller)) });
         return { crashed };
       },
-      'POST /sellers/:id/start': async ({ params }) => {
+      // `refreshBuyer: false` leaves the buyer's peer cache alone: it keeps the announcement it had until its own refresh.
+      'POST /sellers/:id/start': async ({ params, body }) => {
         const spec = specs.get(params.id);
         if (!spec) throw Object.assign(new Error(`Unknown seller ${params.id}`), { statusCode: 404 });
         if (state.workers.has(params.id)) return { started: false };
         const worker = await startSeller(spec);
         await writeManifest({ sellers: manifest.sellers.map((seller) => (seller.id === params.id ? { ...seller, process: worker.process, online: true, dhtPort: worker.info.dhtPort, signalingPort: worker.info.signalingPort } : seller)) });
-        await discover([params.id]);
+        if (body.refreshBuyer !== false) await discover([params.id]);
         return { started: true };
       },
+      // A seller reads its pricing when it starts, so a new price is set while it is stopped and applies from its next start.
+      'POST /sellers/:id/pricing': async ({ params, body }) => {
+        const spec = specs.get(params.id);
+        if (!spec) throw Object.assign(new Error(`Unknown seller ${params.id}`), { statusCode: 404 });
+        if (state.workers.has(params.id)) throw Object.assign(new Error(`Seller ${params.id} is running; stop it before changing its pricing`), { statusCode: 409 });
+        const config = await readJson(spec.configPath);
+        let providers;
+        try {
+          providers = repriceProviders(config.seller.providers, body);
+        } catch (error) {
+          throw Object.assign(error, { statusCode: 400 });
+        }
+        config.seller.providers = providers;
+        await saveJson(spec.configPath, cliMode ? assertCliConfig(config, 'seller') : config);
+        state.mocks.get(params.id)?.setPricing(mockPricing(providers));
+        const pricing = Object.fromEntries(Object.entries(providers).map(([name, provider]) => [name, { defaults: provider.defaults ?? null, services: Object.fromEntries(Object.entries(provider.services).map(([id, service]) => [id, service.pricing ?? null])) }]));
+        log(`Seller ${params.id} pricing ${JSON.stringify(pricing)} from its next start (control request)`);
+        return { pricing };
+      },
       'POST /buyer/stop': async () => {
-        const stopped = await stopBuyer();
+        const stopped = await buyerControl.stop();
         await writeManifest({ buyerOnline: false });
         log('Buyer node and proxy stopped (control request)');
         return { stopped };
       },
       'POST /buyer/start': async () => {
-        if (state.buyer) return { started: false };
-        await startBuyer(manifest.proxyPort);
+        const { started, limits: effectiveBuyerLimits } = await buyerControl.start(manifest.proxyPort);
+        if (!started) return { started: false };
         const status = await (await fetch(`${manifest.proxyUrl}/_antseed/status`)).json();
-        await writeManifest({ buyerOnline: true, buyerStartedAt: status.startedAt });
+        await writeManifest({ buyerOnline: true, buyerStartedAt: status.startedAt, effectiveBuyerLimits });
         await discover(manifest.sellers.filter((seller) => state.workers.has(seller.id)).map((seller) => seller.id));
         log('Buyer node and proxy restarted on the same port');
         return { started: true };
+      },
+      // Buyer download limits are read once at startup, so changes apply while stopped for the next start.
+      'POST /buyer/config': ({ body }) => {
+        const updated = buyerControl.updateConfig(body);
+        log(`Buyer config updated: maxVideoDownloadBytes=${updated.maxVideoDownloadBytes ?? 'default'} maxVideoDownloads=${updated.maxVideoDownloads ?? 'default'} (control request)`);
+        return updated;
       },
       'GET /faults/buyer/need-auth-loss': () => state.needAuthLoss,
       'POST /faults/buyer/need-auth-loss': ({ body }) => {
@@ -861,10 +905,11 @@ async function main() {
         const mock = state.mocks.get(params.id);
         if (!mock) throw Object.assign(new Error(`No mock for seller ${params.id}`), { statusCode: 404 });
         const bad = (message) => Object.assign(new Error(message), { statusCode: 400 });
+        let nextLatencyMs;
         if (body.latencyMs !== undefined) {
           const latencyMs = Number(body.latencyMs);
           if (!Number.isInteger(latencyMs) || latencyMs < 0 || latencyMs > 60_000) throw bad('latencyMs must be 0..60000');
-          mock.setLatency(latencyMs);
+          nextLatencyMs = latencyMs;
         }
         const faults = {};
         for (const key of ['fault500Rate', 'disconnectRate']) {
@@ -872,8 +917,31 @@ async function main() {
           if (typeof body[key] !== 'number' || !(body[key] >= 0 && body[key] <= 1)) throw bad(`${key} must be 0..1`);
           faults[key] = body[key];
         }
+        let videoPatch;
+        if (body.video !== undefined) {
+          try {
+            videoPatch = normalizeMockVideo(body.video, `mock ${params.id} video`);
+          } catch (error) {
+            throw bad(error.message);
+          }
+        }
+        if (nextLatencyMs !== undefined) mock.setLatency(nextLatencyMs);
         if (Object.keys(faults).length) log(`Mock ${params.id} faults ${JSON.stringify(mock.setFaults(faults))} (control request)`);
-        return { latencyMs: mock.state.latencyMs, faults: mock.state.faults };
+        if (videoPatch !== undefined) log(`Mock ${params.id} video ${JSON.stringify(mock.setVideo(videoPatch))} (control request)`);
+        return { latencyMs: mock.state.latencyMs, faults: mock.state.faults, video: mock.state.video };
+      },
+      // The seller's Base-like RPC link keeps its next topUp() transaction back (`arm`) until `drop` answers it with an
+      // error, unsent: a restart in between is a seller that stopped with a verified top-up not yet on-chain.
+      'GET /sellers/:id/top-up-hold': ({ params }) => sellerRpcLink(params.id).topUpHoldState(),
+      'POST /sellers/:id/top-up-hold': ({ params, body }) => {
+        const link = sellerRpcLink(params.id);
+        if (body.action === 'arm') {
+          void link.holdTopUp().then(() => log(`Seller ${params.id}: topUp() transaction held at the RPC link`));
+          log(`Seller ${params.id}: holding the next topUp() transaction (control request)`);
+          return link.topUpHoldState();
+        }
+        if (body.action === 'drop') return { dropped: link.dropHeldTopUp() };
+        throw Object.assign(new Error('action must be arm or drop'), { statusCode: 400 });
       },
       'GET /sellers/:id/deliveries': ({ params }) => {
         const mock = state.mocks.get(params.id);

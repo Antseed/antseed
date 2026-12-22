@@ -207,7 +207,7 @@ describe('review probes: the buyer\'s record of what it has paid', () => {
     expect(signed(), 'paid on a channel that was not live when the response arrived').toBe(0n);
   });
 
-  it('adversarial seller, every kind of attempt and frame: never signed past 1.4x what the buyer recorded plus one window per (1 + buyer 402 retries) (300 random sessions)', async () => {
+  it('adversarial seller, every kind of attempt and frame: never verified past 1.4x what the buyer recorded, nor signed past one window above that, however many buyer 402 retries (300 random sessions)', async () => {
     /** mulberry32, so a failing sequence can be replayed by its seed. */
     const prng = (seed: number): (() => number) => {
       let state = seed >>> 0;
@@ -231,7 +231,6 @@ describe('review probes: the buyer\'s record of what it has paid', () => {
       /** Everything the buyer recorded on this channel: prices of responses it received and caps of attempts it cut off. */
       let recorded = 0n;
       let records = 0;
-      let windows = 1n;
       let counter = 0;
       let madeUp = 0;
       const amount = (): bigint => BigInt(Math.floor(random() * 2_000_000));
@@ -312,7 +311,6 @@ describe('review probes: the buyer\'s record of what it has paid', () => {
           log.push(`close-sign ${named}`);
           await signAtClose(named, ended.get(named)!);
         } else if (action === 'extend') {
-          windows += 1n;
           const target = signed() + amount();
           log.push(`402 extend target=${target}`);
           await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, target);
@@ -322,8 +320,8 @@ describe('review probes: the buyer\'s record of what it has paid', () => {
           log.push(`covered ${named}`);
         }
         const verifiable = (recorded * 14n + 9n) / 10n + BigInt(records);
-        expect(verified(), `seed ${seed}: verified ${verified()} past what the buyer recorded (${recorded}) and ${windows - 1n} reopened windows\n${log.join('\n')}`)
-          .toBeLessThanOrEqual(verifiable + (windows - 1n) * WINDOW);
+        expect(verified(), `seed ${seed}: verified ${verified()} past what the buyer recorded (${recorded})\n${log.join('\n')}`)
+          .toBeLessThanOrEqual(verifiable);
         expect(signed(), `seed ${seed}: signed past verified + window\n${log.join('\n')}`).toBeLessThanOrEqual(verified() + WINDOW);
       }
     }
@@ -451,40 +449,43 @@ describe('review probes: the buyer\'s record of what it has paid', () => {
     deliver('a', 100_000n);
     await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 550_000n);
     expect(signed()).toBe(550_000n);
+    // The retry reopened the window for A alone, at the buyer's own price for it.
+    expect(verified()).toBe(100_000n);
     await sellerSends(claim('a', 100_000n, 650_000n));
     console.log(`[probe] response delivered during a reopening 402 retry: after its cost frame signed=${signed()} of 650000, verified=${verified()}`);
-    // The seller's catch-up prompt for the next request gets it paid, inside the window.
+    // The seller's catch-up prompt for the next request is signed up to the window above A.
     await sellerSends({ requiredCumulativeAmount: '650000' });
-    expect(signed()).toBe(650_000n);
+    expect(signed()).toBe(100_000n + WINDOW);
   });
 
-  it('the buyer\'s signing before a close does not sign a 402 retry\'s minimum advance on top of what the seller served', async () => {
+  it('the buyer\'s signing before a close does not sign what a 402 retry already signed on top of what the seller served', async () => {
     send('r1');
     deliver('r1', 100_000n);
     await sellerSends(claim('r1', 100_000n, 100_000n));
-    // The seller answers 402 asking for what it served (100,000). The retry signs its minimum advance, 10,000 past that.
-    await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 100_000n, 'r2', 1);
-    expect(signed()).toBe(110_000n);
-
-    // Two responses the advance already covers, so their cost frames ask for nothing new. A close the seller
-    // refuses follows each: the buyer's own signing counts the response against the advance, not on top of it.
+    // Two more responses arrive, their cost frames do not (yet). The seller answers the next request 402 asking
+    // for all it served (108,000), and the retry signs exactly that: no minimum advance on top.
     send('r2');
     deliver('r2', 3_000n);
-    await sellerSends(claim('r2', 3_000n, 103_000n));
-    await signAtClose('r2', 3_000n);
     send('r3');
     deliver('r3', 5_000n);
+    await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 108_000n, 'r4', 1);
+    expect(signed()).toBe(108_000n);
+
+    // The late cost frames ask for nothing new. A close the seller refuses follows each: the buyer's own signing
+    // counts the response against what the retry signed, not on top of it.
+    await sellerSends(claim('r2', 3_000n, 103_000n));
+    await signAtClose('r2', 3_000n);
     await sellerSends(claim('r3', 5_000n, 108_000n));
     await signAtClose('r3', 5_000n);
-    expect(signed(), 'signed the advance and the responses it covered').toBe(110_000n);
+    expect(signed(), 'signed the responses the retry already paid a second time').toBe(108_000n);
 
-    // A response past the advance: its cost frame signs up to what the seller served, and the close adds nothing.
+    // The next response: its cost frame signs up to what the seller served, and the close adds nothing.
     send('r4');
     deliver('r4', 50_000n);
     await sellerSends(claim('r4', 50_000n, 158_000n));
     expect(signed()).toBe(158_000n);
     await signAtClose('r4', 50_000n);
-    expect(signed(), 'signed the advance on top of what the seller served').toBe(158_000n);
+    expect(signed(), 'signed more than the seller served').toBe(158_000n);
     expect(verified()).toBe(158_000n);
   });
 });

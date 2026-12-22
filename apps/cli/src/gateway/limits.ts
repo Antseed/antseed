@@ -30,6 +30,13 @@ export interface LimitBreach {
   limitUsdc: number
   spentUsdc: number
   heldUsdc: number
+  /**
+   * What `heldUsdc` is made of, when the caller knows: requests in flight
+   * (each up to the per-request maximum until its spend is signed), and
+   * video jobs (creates being priced and accepted jobs not yet charged).
+   */
+  heldRequestsUsdc?: number
+  heldVideoUsdc?: number
   /** Epoch ms when the period rolls over; null for the lifetime cap. */
   resetsAt: number | null
   /** Set by multi-level admission; absent means the key's own cap. */
@@ -49,6 +56,11 @@ export function cappedPeriods(limits: SpendLimits | BudgetLimits): BudgetPeriod[
 
 export function hasSpendLimits(limits: SpendLimits | BudgetLimits): boolean {
   return cappedPeriods(limits).length > 0
+}
+
+/** Whether some period is capped at exactly $0 (set that way, not a cap that is used up). */
+export function hasZeroLimit(limits: SpendLimits | BudgetLimits): boolean {
+  return BUDGET_PERIODS.some((period) => limits[period] === 0)
 }
 
 /** Periods are calendar-aligned in UTC so every operator and key holder sees the same boundary. */

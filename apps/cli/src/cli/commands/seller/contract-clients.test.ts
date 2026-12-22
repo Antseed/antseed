@@ -2,8 +2,20 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createLegacyEmissionsClient, createLegacyStakingClient, requireCryptoConfig } from '../../payment-utils.js';
 import type { AntseedConfig } from '../../../config/types.js';
+import { createDefaultConfig } from '../../../config/defaults.js';
 
 const address = '0x0000000000000000000000000000000000000011';
+
+test('CLI payment config preserves an explicit empty RPC fallback override', () => {
+  const config = createDefaultConfig();
+  const configured = ['https://configured.example'];
+  const runtime = ['https://runtime.example'];
+  config.payments.crypto = { chainId: 'base-mainnet', fallbackRpcUrls: configured };
+
+  assert.deepEqual(requireCryptoConfig(config, { env: {} }).fallbackRpcUrls, configured);
+  assert.deepEqual(requireCryptoConfig(config, { env: {}, fallbackRpcUrls: runtime }).fallbackRpcUrls, runtime);
+  assert.deepEqual(requireCryptoConfig(config, { env: {}, fallbackRpcUrls: [] }).fallbackRpcUrls, []);
+});
 
 test('CLI local defaults use the registry nonce rather than the token nonce and preserve overrides', () => {
   const base = { payments: { crypto: { chainId: 'base-local' } } } as AntseedConfig;

@@ -3,6 +3,7 @@ import * as https from 'node:https'
 import * as net from 'node:net'
 import * as tls from 'node:tls'
 import { randomUUID } from 'node:crypto'
+import { parseSseBlock, SseBlockScanner } from '@antseed/api-adapter'
 import { SYSTEM_PROXY_SOURCE_HEADER, SYSTEM_ROUTED_MODEL_HEADER } from '../proxy/request-utils.js'
 import type { CertCache } from './cert-cache.js'
 import type {
@@ -14,10 +15,11 @@ import type {
 } from './types.js'
 import { CLIENT_CREDENTIAL_HEADERS } from '../proxy/credential-headers.js'
 import { isBrowserContextHeader } from '../proxy/local-request-guard.js'
+import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
 
 const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
-  'te', 'trailers', 'transfer-encoding', 'upgrade', 'proxy-connection',
+  'te', 'trailer', 'trailers', 'transfer-encoding', 'upgrade', 'proxy-connection',
 ])
 
 const ROUTED_SENSITIVE_HEADERS = new Set([
@@ -32,7 +34,7 @@ const ROUTED_SENSITIVE_HEADERS = new Set([
     in front of the app, not as a machine payload. */
 const OUT_OF_CREDITS_MESSAGE =
   'Antseed is out of credits, so this request was not sent to a provider. '
-  + 'Open the Antseed app and add funds to your balance, then send your message again.'
+  + 'Open Antseed Desktop and add funds to your balance, then send your message again.'
 
 export interface BuyerForwardRequest {
   path: string
@@ -312,6 +314,7 @@ export class SystemProxyServer {
         forwardHeaders['content-length'] = String(body.length)
       }
 
+      let onProxyResError: ((message: string) => void) | null = null
       const proxyReq = http.request(
         {
           hostname: '127.0.0.1',
@@ -323,11 +326,11 @@ export class SystemProxyServer {
         (proxyRes) => {
           log(`← ${proxyRes.statusCode ?? '?'} ${host} | source:${buyerRequest.source} | from buyer proxy`)
           if (buyerRequest.response?.kind === 'conversation-sse' && buyerRequest.conversation) {
-            this.forwardConversationResponse(proxyRes, res, buyerRequest.conversation)
+            onProxyResError = this.forwardConversationResponse(proxyRes, res, buyerRequest.conversation)
             return
           }
           if (buyerRequest.response?.kind === 'responses-sse') {
-            this.forwardResponsesSse(proxyRes, res, req, buyerRequest.response, forwardRule)
+            onProxyResError = this.forwardResponsesSse(proxyRes, res, req, buyerRequest.response, forwardRule)
             return
           }
           if (proxyRes.statusCode === 402) {
@@ -336,14 +339,27 @@ export class SystemProxyServer {
           }
           const resHeaders = buildResponseHeaders(proxyRes, req, forwardRule)
           res.writeHead(proxyRes.statusCode ?? 200, resHeaders)
-          proxyRes.pipe(res)
+          onProxyResError = pipeUpstreamResponse(proxyRes, res, `buyer proxy response error (${host})`)
         },
       )
 
       proxyReq.on('error', (err) => {
+        if (onProxyResError) {
+          onProxyResError(err.message)
+          return
+        }
         log(`← 502 ${host} | source:${buyerRequest.source} | forward error: ${err.message}`)
         if (!res.headersSent) {
-          res.writeHead(502).end(`SystemProxy forward error: ${err.message}`)
+          if (!res.destroyed && !res.writableEnded) {
+            res.writeHead(502).end(`SystemProxy forward error: ${err.message}`)
+          }
+        } else if (!res.destroyed && !res.writableEnded) {
+          res.destroy()
+        }
+      })
+      res.once('close', () => {
+        if (!res.writableFinished && !proxyReq.destroyed) {
+          proxyReq.destroy()
         }
       })
 
@@ -360,7 +376,7 @@ export class SystemProxyServer {
    * Connected apps surface that JSON error blob raw ("API Error: 402
    * {\"type\":\"api_error\",...}"), which gives the user no idea what
    * happened or what to do — so keep the 402 status but replace the body
-   * with a plain-text sentence telling them to top up in the Antseed app.
+   * with a plain-text sentence telling them to top up in Antseed Desktop.
    */
   private respondOutOfCredits(
     proxyRes: http.IncomingMessage,
@@ -370,6 +386,7 @@ export class SystemProxyServer {
     forwardRule: SystemProxyForwardRule | undefined,
   ): void {
     // The buyer's error body is replaced, not forwarded — drain it.
+    proxyRes.on('error', () => {})
     proxyRes.resume()
     log(`← 402 body rewritten as plain-text out-of-credits notice | source:${buyerRequest.source}`)
     const body = Buffer.from(OUT_OF_CREDITS_MESSAGE, 'utf8')
@@ -389,7 +406,7 @@ export class SystemProxyServer {
     proxyRes: http.IncomingMessage,
     res: http.ServerResponse,
     context: ConversationForwardContext,
-  ): void {
+  ): (message: string) => void {
     res.writeHead(proxyRes.statusCode && proxyRes.statusCode >= 400 ? proxyRes.statusCode : 200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache',
@@ -399,8 +416,26 @@ export class SystemProxyServer {
     const adapter = new ConversationSseAdapter(context)
     const contentType = String(proxyRes.headers['content-type'] ?? '').toLowerCase()
     const chunks: Buffer[] = []
+    let settled = false
+
+    const abortStream = (message: string): void => {
+      if (settled || proxyRes.complete) return
+      settled = true
+      log(`conversation response error: ${message}`)
+      if (res.destroyed || res.writableEnded) return
+      const errChunks = adapter.error(message)
+      if (errChunks.length > 0) {
+        for (const out of errChunks) {
+          res.write(out)
+        }
+        res.end()
+      } else {
+        res.destroy()
+      }
+    }
 
     proxyRes.on('data', (chunk: Buffer) => {
+      if (settled) return
       if (contentType.includes('text/event-stream')) {
         for (const out of adapter.feed(chunk, false)) {
           res.write(out)
@@ -411,22 +446,27 @@ export class SystemProxyServer {
     })
 
     proxyRes.on('end', () => {
-      const out = contentType.includes('text/event-stream')
-        ? adapter.feed(Buffer.alloc(0), true)
-        : adapter.fromJsonResponse(Buffer.concat(chunks))
+      if (settled) return
+      settled = true
+      if (res.destroyed || res.writableEnded) return
+      const streamError = readStreamErrorTrailer(proxyRes)
+      const out = streamError
+        ? adapter.error(streamError.message)
+        : (contentType.includes('text/event-stream')
+          ? adapter.feed(Buffer.alloc(0), true)
+          : adapter.fromJsonResponse(Buffer.concat(chunks)))
       for (const chunk of out) {
         res.write(chunk)
       }
       res.end()
     })
 
-    proxyRes.on('error', (err) => {
-      log(`conversation response error: ${err.message}`)
-      for (const out of adapter.error(err.message)) {
-        res.write(out)
-      }
-      res.end()
-    })
+    observeResponseInterruption(
+      proxyRes,
+      (reason) => abortStream(reason || 'Upstream response error'),
+      { aborted: 'Upstream response aborted', prematureClose: 'Upstream response closed prematurely' },
+    )
+    return abortStream
   }
 
   private forwardResponsesSse(
@@ -435,13 +475,12 @@ export class SystemProxyServer {
     originalReq: http.IncomingMessage,
     transform: Extract<SystemProxyResponseTransform, { kind: 'responses-sse' }>,
     forwardRule?: SystemProxyForwardRule,
-  ): void {
+  ): (message: string) => void {
     const resHeaders = buildResponseHeaders(proxyRes, originalReq, forwardRule)
     const contentType = String(proxyRes.headers['content-type'] ?? '').toLowerCase()
     if (!contentType.includes('text/event-stream')) {
       res.writeHead(proxyRes.statusCode ?? 200, resHeaders)
-      proxyRes.pipe(res)
-      return
+      return pipeUpstreamResponse(proxyRes, res, 'responses non-sse error')
     }
 
     resHeaders['content-type'] = 'text/event-stream; charset=utf-8'
@@ -449,21 +488,36 @@ export class SystemProxyServer {
     res.writeHead(proxyRes.statusCode ?? 200, resHeaders)
 
     const adapter = new ResponsesSseNormalizer(transform)
+    let settled = false
+    const abortStream = (message: string): void => {
+      if (settled || proxyRes.complete) return
+      settled = true
+      log(`responses sse error: ${message}`)
+      if (!res.destroyed && !res.writableEnded) {
+        res.destroy()
+      }
+    }
     proxyRes.on('data', (chunk: Buffer) => {
+      if (settled) return
       for (const out of adapter.feed(chunk, false)) {
         res.write(out)
       }
     })
     proxyRes.on('end', () => {
+      if (settled) return
+      settled = true
+      if (res.destroyed || res.writableEnded) return
       for (const out of adapter.feed(Buffer.alloc(0), true)) {
         res.write(out)
       }
       res.end()
     })
-    proxyRes.on('error', (err) => {
-      log(`responses sse error: ${err.message}`)
-      res.end()
-    })
+    observeResponseInterruption(
+      proxyRes,
+      (reason) => abortStream(reason || 'Upstream response error'),
+      { aborted: 'Upstream response aborted', prematureClose: 'Upstream response closed prematurely' },
+    )
+    return abortStream
   }
 
   private forwardToUpstream(host: string, req: http.IncomingMessage, res: http.ServerResponse, body: Buffer): void {
@@ -479,6 +533,7 @@ export class SystemProxyServer {
     }
 
     const upstream = this.config.upstreamOverrides?.get(host)
+    let onUpstreamResError: ((reason?: string) => void) | null = null
     const upstreamReq = https.request(
       {
         hostname: upstream?.host ?? host,
@@ -498,14 +553,27 @@ export class SystemProxyServer {
         }
         resHeaders['connection'] = 'close'
         res.writeHead(upstreamRes.statusCode ?? 200, resHeaders)
-        upstreamRes.pipe(res)
+        onUpstreamResError = pipeUpstreamResponse(upstreamRes, res, `upstream response error (${host})`)
       },
     )
 
     upstreamReq.on('error', (err) => {
+      if (onUpstreamResError) {
+        onUpstreamResError(err.message)
+        return
+      }
       log(`upstream error → ${host}: ${err.message}`)
       if (!res.headersSent) {
-        res.writeHead(502).end(`SystemProxy upstream error: ${err.message}`)
+        if (!res.destroyed && !res.writableEnded) {
+          res.writeHead(502).end(`SystemProxy upstream error: ${err.message}`)
+        }
+      } else if (!res.destroyed && !res.writableEnded) {
+        res.destroy()
+      }
+    })
+    res.once('close', () => {
+      if (!res.writableFinished && !upstreamReq.destroyed) {
+        upstreamReq.destroy()
       }
     })
 
@@ -513,6 +581,29 @@ export class SystemProxyServer {
     else upstreamReq.end()
   }
 
+}
+
+function pipeUpstreamResponse(
+  upstreamRes: http.IncomingMessage,
+  res: http.ServerResponse,
+  label: string,
+): (reason?: string) => void {
+  let aborted = false
+  const abortDownstream = (reason?: string): void => {
+    if (aborted || upstreamRes.complete) return
+    aborted = true
+    upstreamRes.unpipe(res)
+    if (reason) log(`${label}: ${reason}`)
+    if (!res.destroyed && !res.writableEnded) {
+      res.destroy()
+    }
+  }
+  observeResponseInterruption(upstreamRes, abortDownstream, {
+    aborted: 'upstream response aborted',
+    prematureClose: 'upstream response closed prematurely',
+  })
+  upstreamRes.pipe(res)
+  return abortDownstream
 }
 
 function buildResponseHeaders(
@@ -738,7 +829,8 @@ export function transformRequestBody(
 }
 
 export class ConversationSseAdapter {
-  private buffer = ''
+  private readonly scanner = new SseBlockScanner()
+  private readonly decoder = new TextDecoder()
   private text = ''
   private done = false
   private readonly createdAt: number
@@ -749,40 +841,54 @@ export class ConversationSseAdapter {
 
   feed(chunk: Buffer, done: boolean): Buffer[] {
     const out: Buffer[] = []
-    if (chunk.length > 0) {
-      this.buffer += chunk.toString('utf8')
-    }
-    const normalized = this.buffer.replace(/\r\n/g, '\n')
-    const blocks = normalized.split('\n\n')
-    this.buffer = blocks.pop() ?? ''
+    const text = this.decoder.decode(chunk, { stream: !done })
 
-    for (const block of blocks) {
-      const data = block
-        .split('\n')
-        .filter((line) => line.startsWith('data: '))
-        .map((line) => line.slice('data: '.length))
-        .join('\n')
-      if (!data) continue
-      if (data === '[DONE]') {
-        out.push(this.finish())
-        continue
-      }
-      const parsed = parseJsonObject(data)
-      if (!parsed) continue
-      const delta = extractChatTextDelta(parsed)
-      if (delta.length > 0) {
-        this.text += delta
-        out.push(this.event('in_progress', false))
-      }
-      if (chatFinished(parsed)) {
-        out.push(this.finish())
-      }
+    for (const block of this.scanner.push(text)) {
+      out.push(...this.processBlock(block))
     }
 
     if (done) {
+      const trailing = this.scanner.flush()
+      if (trailing) {
+        out.push(...this.processBlock(trailing))
+      }
       out.push(this.finish())
     }
     return out.filter((item) => item.length > 0)
+  }
+
+  private processBlock(block: string): Buffer[] {
+    if (this.done) return []
+    const frame = parseSseBlock(block)
+    if (!frame) return []
+    const { data } = frame
+    if (frame.event?.trim().toLowerCase() === 'error') {
+      const parsed = data ? parseJsonObject(data) : null
+      const errorMessage = (parsed ? extractChatErrorMessage(parsed) : null)
+        ?? (typeof parsed?.['message'] === 'string' && parsed['message'].trim().length > 0 ? parsed['message'].trim() : null)
+        ?? (data.trim() || 'Buyer proxy returned an error.')
+      return this.error(errorMessage)
+    }
+    if (!data) return []
+    if (data.trim() === '[DONE]') {
+      return [this.finish()]
+    }
+    const parsed = parseJsonObject(data)
+    if (!parsed) return []
+    const errorMessage = extractChatErrorMessage(parsed)
+    if (errorMessage !== null) {
+      return this.error(errorMessage)
+    }
+    const out: Buffer[] = []
+    const delta = extractChatTextDelta(parsed)
+    if (delta.length > 0) {
+      this.text += delta
+      out.push(this.event('in_progress', false))
+    }
+    if (chatFinished(parsed)) {
+      out.push(this.finish())
+    }
+    return out
   }
 
   fromJsonResponse(body: Buffer): Buffer[] {
@@ -790,12 +896,9 @@ export class ConversationSseAdapter {
     if (!parsed) {
       return this.error('Invalid response from buyer proxy.')
     }
-    const error = parsed['error']
-    if (error && typeof error === 'object' && !Array.isArray(error)) {
-      const message = typeof (error as Record<string, unknown>)['message'] === 'string'
-        ? String((error as Record<string, unknown>)['message'])
-        : 'Buyer proxy returned an error.'
-      return this.error(message)
+    const errorMessage = extractChatErrorMessage(parsed)
+    if (errorMessage !== null) {
+      return this.error(errorMessage)
     }
     const text = extractChatMessageText(parsed)
     if (text.length === 0) {
@@ -862,7 +965,8 @@ export class ConversationSseAdapter {
 }
 
 export class ResponsesSseNormalizer {
-  private buffer = ''
+  private readonly scanner = new SseBlockScanner()
+  private readonly decoder = new TextDecoder()
   private responseId: string | null = null
   private messageItemId: string | null = null
 
@@ -872,41 +976,30 @@ export class ResponsesSseNormalizer {
 
   feed(chunk: Buffer, done: boolean): Buffer[] {
     const out: Buffer[] = []
-    if (chunk.length > 0) {
-      this.buffer += chunk.toString('utf8')
-    }
+    const text = this.decoder.decode(chunk, { stream: !done })
 
-    const normalized = this.buffer.replace(/\r\n/g, '\n')
-    const blocks = normalized.split('\n\n')
-    this.buffer = blocks.pop() ?? ''
-
-    for (const block of blocks) {
+    for (const block of this.scanner.push(text)) {
       out.push(Buffer.from(this.normalizeBlock(block), 'utf8'))
     }
 
-    if (done && this.buffer.trim().length > 0) {
-      out.push(Buffer.from(this.normalizeBlock(this.buffer), 'utf8'))
-      this.buffer = ''
+    if (done) {
+      const trailing = this.scanner.flush()
+      if (trailing && trailing.trim().length > 0) {
+        out.push(Buffer.from(this.normalizeBlock(trailing), 'utf8'))
+      }
     }
 
     return out
   }
 
   private normalizeBlock(block: string): string {
-    const lines = block.split('\n')
-    const event = lines
-      .find((line) => line.startsWith('event: '))
-      ?.slice('event: '.length)
-      .trim()
-    const dataLines = lines
-      .filter((line) => line.startsWith('data: '))
-      .map((line) => line.slice('data: '.length))
-
-    if (!event || dataLines.length === 0) {
+    const frame = parseSseBlock(block)
+    const event = frame?.event?.trim()
+    if (!frame || !event) {
       return `${block}\n\n`
     }
 
-    const data = dataLines.join('\n')
+    const { data } = frame
     if (data === '[DONE]') {
       return `data: [DONE]\n\n`
     }
@@ -1055,6 +1148,28 @@ function parseJsonObject(value: string | Buffer): Record<string, unknown> | null
   } catch {
     return null
   }
+}
+
+function extractChatErrorMessage(parsed: Record<string, unknown>): string | null {
+  const error = parsed['error']
+  if (error !== undefined && error !== null && error !== false) {
+    if (typeof error === 'string') {
+      const message = error.trim()
+      return message.length > 0 ? message : 'Buyer proxy returned an error.'
+    }
+    if (typeof error === 'object' && !Array.isArray(error)) {
+      const raw = (error as Record<string, unknown>)['message']
+      const message = typeof raw === 'string' ? raw.trim() : ''
+      return message.length > 0 ? message : 'Buyer proxy returned an error.'
+    }
+    return 'Buyer proxy returned an error.'
+  }
+  if (parsed['type'] === 'error') {
+    const raw = parsed['message']
+    const message = typeof raw === 'string' ? raw.trim() : ''
+    return message.length > 0 ? message : 'Buyer proxy returned an error.'
+  }
+  return null
 }
 
 function extractChatTextDelta(parsed: Record<string, unknown>): string {

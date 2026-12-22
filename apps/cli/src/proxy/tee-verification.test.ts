@@ -8,6 +8,7 @@ import { TeeVerification } from './tee-verification.js';
 const peer = { peerId: 'a'.repeat(40), capabilities: ['verifier.antseed-verifier'] };
 const strict = { require: true, prefer: ['antseed-verifier'] };
 const pass: VerifyOutcome = { ok: true, verified: true, sellerNodeVerified: true, sdk: 'antseed-verifier' };
+const failAttestation = async () => ({ ok: false, verified: false, reason: 'Display failure' });
 
 test('display checks reuse successful evidence for 24 hours without extending it on reads', async () => {
   let now = 100;
@@ -80,6 +81,51 @@ test('display failures keep the short TTL and capability changes discard day-lon
   service.close();
   assert.deepEqual(service.snapshot([changed]).evidence, []);
   assert.equal((await service.verifyForDisplay(changed, run)).ok, false);
+});
+
+test('routing and display share failure backoff up to one hour', async () => {
+  const schedules = [[0.5, [5, 10, 20, 40, 60]], [0, [5, 8]], [1, [5, 12]]] as const;
+  for (const [random, delays] of schedules) {
+    let now = 100;
+    const service = new TeeVerification(strict, () => now, () => random);
+    for (const minutes of delays) {
+      await service.verifyForDisplay(peer, failAttestation);
+      now += minutes * 60_000 - 1;
+      assert.equal(service.snapshot([peer]).evidence[0]?.expiresAt, now + 1);
+      assert.equal((await service.verify(peer, strict, async () => pass)).ok, false);
+      now += 1;
+    }
+  }
+});
+
+test('a display failure stays in date after a newer identity failure expires', async () => {
+  let now = 100;
+  const service = new TeeVerification(strict, () => now, () => 0.5);
+  await service.verifyForDisplay(peer, failAttestation);
+  now += TEE_MAX_AGE_MS;
+  await service.verifyForDisplay(peer, async () => ({ ok: false, verified: false, transient: true }));
+  await service.verifyForDisplay(peer, failAttestation);
+  assert.equal(service.snapshot([peer]).evidence[0]?.expiresAt, now + 2 * TEE_MAX_AGE_MS);
+  now += 1;
+  await service.verify(peer, strict, async () => ({ ok: false, verified: false, reason: 'Identity failure' }), false, 'identity-1');
+  assert.equal(service.teeFailure(peer), 'Identity failure');
+  now += TEE_MAX_AGE_MS;
+  assert.equal(service.teeFailure(peer), 'Display failure');
+});
+
+test('a seller-node pass resets backoff and a generic pass expires in five minutes', async () => {
+  let now = 100;
+  const service = new TeeVerification(strict, () => now);
+  await service.verify(peer, strict, failAttestation);
+  now += TEE_MAX_AGE_MS;
+  await service.verify(peer, strict, async () => pass);
+  now += TEE_MAX_AGE_MS;
+  await service.verify(peer, strict, failAttestation);
+  assert.equal(service.snapshot([peer]).evidence[0]?.expiresAt, now + TEE_MAX_AGE_MS);
+  now += TEE_MAX_AGE_MS;
+  await service.verify(peer, strict, async () => ({ ...pass, sellerNodeVerified: false }));
+  now += TEE_MAX_AGE_MS;
+  assert.equal((await service.verify(peer, strict, failAttestation)).ok, false);
 });
 
 test('evidence cache never reuses an optional routing allowance as required verification', async () => {
@@ -255,4 +301,103 @@ test('headless buyer checks do not pause for browser connectivity state', async 
     service.close();
     onlineManager.setOnline(wasOnline);
   }
+});
+
+test('a failed TEE attestation is reported until it is due again; a pass or an unrun check is not', async () => {
+  let now = 100;
+  const service = new TeeVerification(strict, () => now);
+  assert.equal(service.teeFailure(peer), null, 'never checked');
+  const unapproved = 'not an approved TEE seller build';
+  await service.verify(peer, strict, async () => ({ ok: false, verified: false, sellerNodeVerified: false, reason: unapproved }));
+  assert.equal(service.teeFailure(peer), unapproved);
+  now += TEE_MAX_AGE_MS;
+  assert.equal(service.teeFailure(peer), null, 'due for another check');
+
+  const transient = new TeeVerification(strict, () => now);
+  await transient.verify(peer, strict, async () => ({ ok: false, verified: false, transient: true, reason: 'timed out' }));
+  assert.equal(transient.teeFailure(peer), null, 'could not be run');
+
+  const passed = new TeeVerification(strict, () => now);
+  await passed.verify(peer, strict, async () => pass);
+  assert.equal(passed.teeFailure(peer), null);
+});
+
+test('an older or expired TEE pass never hides a newer failure from another identity\'s check', async () => {
+  let now = 100;
+  const unapproved = 'not an approved TEE seller build';
+  const fail = async (): Promise<VerifyOutcome> => ({ ok: false, verified: false, sellerNodeVerified: false, reason: unapproved });
+
+  const expired = new TeeVerification(strict, () => now);
+  await expired.verifyForDisplay(peer, async () => pass);
+  now += TEE_MAX_AGE_MS + 1;
+  await expired.verify(peer, strict, fail, false, 'team-a');
+  assert.equal(expired.teeFailure(peer), unapproved, 'the pass is past its date');
+
+  now = 100;
+  const newer = new TeeVerification(strict, () => now);
+  await newer.verifyForDisplay(peer, async () => pass);
+  now += 1_000;
+  await newer.verify(peer, strict, fail, false, 'team-a');
+  assert.equal(newer.teeFailure(peer), unapproved, 'the newest check wins');
+
+  now += 1_000;
+  await newer.verify(peer, strict, async () => pass, false, 'team-b');
+  assert.equal(newer.teeFailure(peer), null, 'a newer pass wins in turn');
+  expired.close();
+  newer.close();
+});
+
+test('a newer failed attestation ends the TEE scope an older, still-dated pass gave', async () => {
+  let now = 100;
+  const fail = async (): Promise<VerifyOutcome> => ({ ok: false, verified: false, sellerNodeVerified: false, reason: 'not an approved TEE seller build' });
+  const service = new TeeVerification(strict, () => now);
+  await service.verifyForDisplay(peer, async () => pass);
+  assert.equal(service.teeProvenScope(peer), 'seller-node');
+  now += 1_000;
+  await service.verify(peer, strict, fail, false, 'team-a');
+  assert.equal(service.teeProvenScope(peer), null, 'the newest check failed');
+  now += 1_000;
+  await service.verify(peer, strict, async () => pass, false, 'team-b');
+  assert.equal(service.teeProvenScope(peer), 'seller-node', 'a newer pass restores it');
+  service.close();
+});
+
+test('an expired newer failure never brings back an older pass; only a fresh check does', async () => {
+  let now = 100;
+  const fail = async (): Promise<VerifyOutcome> => ({ ok: false, verified: false, sellerNodeVerified: false, reason: 'not an approved TEE seller build' });
+  const service = new TeeVerification(strict, () => now);
+  await service.verifyForDisplay(peer, async () => pass);
+  now += 1_000;
+  await service.verify(peer, strict, fail, false, 'team-a');
+  now += TEE_MAX_AGE_MS + 1;
+  assert.ok(TEE_MAX_AGE_MS + 1_001 < TEE_BADGE_MAX_AGE_MS, 'the old pass is still in its display date');
+  assert.equal(service.teeProvenScope(peer), null, 'the failure expired, but it was the newest verdict');
+  assert.equal(service.teeFailure(peer), null, 'an expired failure no longer blocks a request on its own');
+
+  // The display check doesn't reuse the overtaken pass: it runs again.
+  let runs = 0;
+  await service.verifyForDisplay(peer, async () => { runs += 1; return pass; });
+  assert.equal(runs, 1);
+  assert.equal(service.teeProvenScope(peer), 'seller-node', 'a fresh pass brings it back');
+  service.close();
+});
+
+test('a seller counts as proven TEE only once its own attestation passed, while it is in date, with how far it reaches', async () => {
+  let now = 100;
+  const service = new TeeVerification(strict, () => now);
+  assert.equal(service.teeProvenScope(peer), null, 'only advertised');
+  await service.verifyForDisplay(peer, async () => ({ ok: false, verified: false, transient: true, reason: 'verifier not prepared' }));
+  assert.equal(service.teeProvenScope(peer), null, 'the check could not run');
+  await service.verifyForDisplay(peer, async () => pass);
+  assert.equal(service.teeProvenScope(peer), 'seller-node');
+  now += TEE_BADGE_MAX_AGE_MS + 1;
+  assert.equal(service.teeProvenScope(peer), null, 'due for another check');
+
+  const failed = new TeeVerification(strict, () => now);
+  await failed.verifyForDisplay(peer, async () => ({ ok: false, verified: false, sellerNodeVerified: false, reason: 'not an approved TEE seller build' }));
+  assert.equal(failed.teeProvenScope(peer), null);
+
+  const sealed = new TeeVerification(strict, () => now);
+  await sealed.verifyForDisplay(peer, async () => ({ ...pass, claims: [{ claim: 'antseed-verifier:seller-provider-tee-genuine', ok: true }] }));
+  assert.equal(sealed.teeProvenScope(peer), 'end-to-end');
 });

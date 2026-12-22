@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { Interface } from 'ethers';
+import { MULTICALL3_ADDRESS, MULTICALL3_AGGREGATE3 } from '@antseed/node/payments';
 import { RotatingJsonRpcProvider, type RpcTransportResponse } from './rpc-provider.js';
 
 const ok = (id: unknown, result: string): RpcTransportResponse => ({ status: 200, body: { jsonrpc: '2.0', id, result } });
@@ -171,5 +173,62 @@ describe('RotatingJsonRpcProvider', () => {
     const { provider, sent } = build({ 'https://a': [{ status: 500, body: null }], 'https://b': [ok(1, '0x1')] }, clock);
     expect(await provider.send('eth_blockNumber', [])).toBe('0x1');
     expect(sent).toEqual(['https://a', 'https://b']);
+  });
+});
+
+describe('RotatingJsonRpcProvider Multicall3 batching', () => {
+  const MULTICALL = MULTICALL3_ADDRESS;
+  const iface = new Interface([MULTICALL3_AGGREGATE3]);
+  const call = (id: number, to: string, data: string, blockTag: unknown = 'latest') => ({ jsonrpc: '2.0', id, method: 'eth_call', params: [{ to, data }, blockTag] });
+
+  /** A transport that executes aggregates by answering each inner call from `answer`. */
+  function aggregating(answer: (to: string, data: string) => { success: boolean; returnData: string }, fail = false) {
+    const bodies: Array<{ method: string; params: Array<{ to: string; data: string }> }> = [];
+    const transport = vi.fn(async (_url: string, body: string): Promise<RpcTransportResponse> => {
+      const payload = JSON.parse(body);
+      bodies.push(payload);
+      const { to, data } = payload.params[0];
+      if (to.toLowerCase() !== MULTICALL.toLowerCase()) return ok(payload.id, answer(to, data).returnData);
+      if (fail) return { status: 200, body: { jsonrpc: '2.0', id: payload.id, error: { code: -32000, message: 'out of gas' } } };
+      const [calls] = iface.decodeFunctionData('aggregate3', data);
+      return ok(payload.id, iface.encodeFunctionResult('aggregate3', [calls.map((inner: { target: string; callData: string }) => answer(inner.target, inner.callData))]));
+    });
+    return { transport, bodies };
+  }
+
+  it('sends concurrent plain reads as one aggregate and answers each with its own id', async () => {
+    const { transport, bodies } = aggregating((to, data) => ({ success: true, returnData: `0x${to.slice(-2).toLowerCase()}${data.slice(2)}` }));
+    const provider = new RotatingJsonRpcProvider(['https://a'], 8453, { transport, multicall: MULTICALL });
+    const responses = await Promise.all([provider._send(call(1, '0x00000000000000000000000000000000000000a1', '0x11')), provider._send(call(2, '0x00000000000000000000000000000000000000b2', '0x22'))]);
+    expect(responses).toEqual([[{ id: 1, result: '0xa111' }], [{ id: 2, result: '0xb222' }]]);
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(bodies[0]!.params[0]!.to).toBe(MULTICALL.toLowerCase());
+    provider.destroy();
+  });
+
+  it('answers a reverted read with the revert data, as a node does', async () => {
+    const { transport } = aggregating((to) => to.toLowerCase().endsWith('a1') ? { success: false, returnData: '0x08c379a0' } : { success: true, returnData: '0x01' });
+    const provider = new RotatingJsonRpcProvider(['https://a'], 8453, { transport, multicall: MULTICALL });
+    const [reverted, fine] = await Promise.all([provider._send(call(1, '0x00000000000000000000000000000000000000a1', '0x11')), provider._send(call(2, '0x00000000000000000000000000000000000000b2', '0x22'))]);
+    expect(reverted).toEqual([{ id: 1, error: { code: 3, message: 'execution reverted', data: '0x08c379a0' } }]);
+    expect(fine).toEqual([{ id: 2, result: '0x01' }]);
+    provider.destroy();
+  });
+
+  it('falls back to single reads when the aggregate fails, and never batches across blocks or senders', async () => {
+    const { transport, bodies } = aggregating(() => ({ success: true, returnData: '0x01' }), true);
+    const provider = new RotatingJsonRpcProvider(['https://a'], 8453, { transport, multicall: MULTICALL });
+    await Promise.all([provider._send(call(1, '0x00000000000000000000000000000000000000a1', '0x11')), provider._send(call(2, '0x00000000000000000000000000000000000000b2', '0x22'))]);
+    expect(bodies.map(body => body.params[0]!.to.toLowerCase())).toEqual([MULTICALL.toLowerCase(), '0x00000000000000000000000000000000000000a1', '0x00000000000000000000000000000000000000b2']);
+
+    bodies.length = 0;
+    await Promise.all([
+      provider._send(call(3, '0x00000000000000000000000000000000000000a1', '0x11', '0x10')),
+      provider._send(call(4, '0x00000000000000000000000000000000000000a1', '0x11', '0x11')),
+      provider._send({ ...call(5, '0x00000000000000000000000000000000000000a1', '0x33'), params: [{ to: '0x00000000000000000000000000000000000000a1', data: '0x33', from: '0x00000000000000000000000000000000000000ff' }, 'latest'] }),
+    ]);
+    expect(bodies).toHaveLength(3);
+    expect(bodies.every(body => body.params[0]!.to.toLowerCase() !== MULTICALL.toLowerCase())).toBe(true);
+    provider.destroy();
   });
 });
