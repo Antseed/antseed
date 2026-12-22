@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setFlagsFromString } from 'node:v8'
 import { runInNewContext } from 'node:vm'
-import { DEFAULT_MODEL_ROUTING_PREFERENCES, type PeerInfo, type SerializedHttpRequest } from '@antseed/node'
+import { DEFAULT_MODEL_ROUTING_PREFERENCES, type PeerInfo, type RouteCandidate, type SerializedHttpRequest } from '@antseed/node'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { candidatePricing, RouterCannotRankError } from '@antseed/router-core'
 import { eligibleRouterCandidates, executeRouterSelection, requestForRecommendation, resolveRouterRecommendations, RoutingModelsCache } from './router-execution.js'
@@ -446,4 +446,41 @@ test('a router ranks a seller whose cache writes cost more than input by the cac
     { inputUsdPerMillion: 2, cachedInputUsdPerMillion: 1, outputUsdPerMillion: 2 },
     { inputUsdPerMillion: 1.5, cachedInputUsdPerMillion: 1.5, outputUsdPerMillion: 2 },
   ])
+})
+
+test('a router\'s price limit judges the input price it is sent, on every level', async () => {
+  const peers = (prices: object) => [{ ...peer, providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 2, ...prices } } } } }] as unknown as PeerInfo[]
+  const ranked = async (prices: object, input: number) => {
+    const sent: RouteCandidate[] = []
+    const client = {
+      listModels: async () => [{ id: 'model-a', maxPricing: { inputUsdPerMillion: input, cachedInputUsdPerMillion: 1 } }],
+      selectRoute: async (_request: unknown, _peers: unknown, context: { candidates: RouteCandidate[] }) => { sent.push(...context.candidates); return [{ serviceId: 'model-a' }] },
+    } as unknown as ModelRoutingClientApi
+    const candidates = eligibleRouterCandidates(request, peers(prices), [], null, () => true)
+    await executeRouterSelection({ node: { sendRequest: async () => { throw new Error('unused') } }, client, request, peers: peers(prices), candidates, conversationKey: null, selection: routerSelection, signal: AbortSignal.timeout(1_000) })
+      .catch((error: Error) => { assert.match(error.message, /can be ranked/) })
+    return sent.map(candidatePricing)
+  }
+  const writes = { cacheWriteUsdPerMillion: 2 }
+  assert.deepEqual(await ranked(writes, 1.5), [])
+  // The cached price it falls back to is the input price, not the cache-write price.
+  assert.deepEqual(await ranked(writes, 2), [{ inputUsdPerMillion: 2, cachedInputUsdPerMillion: 1, outputUsdPerMillion: 2 }])
+  assert.deepEqual(await ranked({ contextTiers: [{ aboveInputTokens: 900_000, inputUsdPerMillion: 1, outputUsdPerMillion: 2, cacheWriteUsdPerMillion: 2 }] }, 1.5), [])
+})
+
+test('a cached price of another model, or of one the router may not pick, does not mark down a seller', () => {
+  const seller = (id: string, services: Record<string, object>) => ({
+    ...peer, peerId: id.repeat(40),
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: Object.fromEntries(Object.entries(services).map(([name, prices]) => [name, { inputUsdPerMillion: 1, outputUsdPerMillion: 2, ...prices }])) } },
+    providerServiceApiProtocols: { openai: { services: Object.fromEntries(Object.keys(services).map((name) => [name, ['openai-chat-completions']])) } },
+  }) as unknown as PeerInfo
+  const cached = { cachedInputUsdPerMillion: 0.1 }
+  const found = (peers: PeerInfo[], allowedModels?: Array<{ provider: string; serviceId: string }>) =>
+    eligibleRouterCandidates(request, peers, [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, minTrustScore: 60 }, () => true, { ...(allowedModels ? { allowedModels } : {}) })
+      .map((candidate) => `${candidate.peerId[0]}/${candidate.serviceId}`)
+  assert.deepEqual(found([seller('b', { 'model-a': {} }), seller('c', { 'model-b': cached })]), ['b/model-a', 'c/model-b'])
+  // One model under two names: only the first is allowed.
+  const names = [seller('b', { 'model-a': {} }), seller('c', { 'Model-A': cached })]
+  assert.deepEqual(found(names), ['c/Model-A'])
+  assert.deepEqual(found(names, [{ provider: 'openai', serviceId: 'model-a' }]), ['b/model-a'])
 })

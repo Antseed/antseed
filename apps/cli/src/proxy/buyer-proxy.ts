@@ -140,6 +140,7 @@ import {
   parseRequiredParametersHeader,
   REQUIRED_PARAMETERS_HEADER,
   resolvePeerRoutePlan,
+  type RoutePlanOptions,
   selectCandidatePeersForRouting,
   type CandidatePeerRouteSelection,
   type PeerProtocolRoutePlan,
@@ -2011,6 +2012,14 @@ export class BuyerProxy {
     if (!this._maxPricing) return null
     const pricing = billedTokenPricing(peer, request)
     return pricing ? maxPricingRejection(pricing, this._maxPricing) : null
+  }
+
+  /** Judges one offer by `buyer.maxPricing` and the gateway's policy, for route planning. */
+  private _withinCaps(requestPolicy: RoutingPolicy | null): RoutePlanOptions['withinCaps'] {
+    return (peer, offer, targetProtocol) =>
+      !(this._maxPricing && hasTokenPrices(offer) && maxPricingRejection(offer, this._maxPricing))
+      && (!requestPolicy || policyExclusionReasons(requestPolicy,
+        this._policyFacts(peer, offer, { includeFreeOnlyPricing: isFreeOnlyPolicy(requestPolicy), targetProtocol })).length === 0)
   }
 
   private _policyFacts(
@@ -4636,7 +4645,7 @@ export class BuyerProxy {
       body: new TextEncoder().encode(JSON.stringify({ model, stream: true })),
     }
     const freeOnly = isFreeOnlyPolicy(requestPolicy)
-    const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, { preferFreeRoutes: freeOnly })
+    const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, { preferFreeRoutes: freeOnly, withinCaps: this._withinCaps(requestPolicy) })
     return this._planModelRoutes({
       modelPeers: candidatePeers,
       modelPlans: routePlanByPeerId,
@@ -5087,7 +5096,7 @@ export class BuyerProxy {
           && peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
-        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy) }))
+        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), withinCaps: this._withinCaps(requestPolicy), allowedModels: selection.allowedModels }))
       recommendations = await executeRouterSelection({
         node: this._node, client, request, peers, candidates,
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
@@ -5491,6 +5500,7 @@ export class BuyerProxy {
           voice: requestedVoice,
           preferFreeRoutes: freeOnly,
           requiredParameters: routeRequiredParameters,
+          withinCaps: this._withinCaps(requestPolicy),
         })
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
@@ -5842,7 +5852,7 @@ export class BuyerProxy {
       requestProtocol,
       requestedService,
       explicitProvider,
-      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters },
+      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters, withinCaps: this._withinCaps(requestPolicy) },
     )
 
     let hasForcedRefresh = false

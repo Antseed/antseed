@@ -148,16 +148,4 @@ describe('network service catalog', () => {
     expect(selected).toHaveLength(1);
     expect(selected[0]?.serviceId).toBe('claude-opus-5');
   });
-
-  it('ranks an offer by the most it can charge, so a low base price does not hide a cheaper flat offer', () => {
-    const flat = { inputUsdPerMillion: 2, outputUsdPerMillion: 1 };
-    const base = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
-    for (const dearer of [{ ...base, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 10, outputUsdPerMillion: 1 }] }, { ...base, cacheWriteUsdPerMillion: 10 }]) {
-      const offers = buildNetworkServiceOffers([peer({ providerPricing: {
-        first: { defaults: base, services: { 'model-a': dearer } },
-        second: { defaults: base, services: { 'model-a': flat } },
-      } })]);
-      expect(selectLowestPricedCanonicalOffers(offers).map((offer) => offer.provider)).toEqual(['second']);
-    }
-  });
 });

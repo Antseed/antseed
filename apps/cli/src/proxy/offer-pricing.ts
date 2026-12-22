@@ -27,6 +27,15 @@ export function highestTokenPrices(pricing: ServiceTokenPricing): HighestPrices 
   }
 }
 
+/**
+ * Prices as a routing service gets them. Its protocol has no cache-write price, so a seller that charges
+ * more for writes is sent with that as its input price. Cache hits without a price keep the input price.
+ */
+export function routerPricing({ cacheWriteUsdPerMillion = 0, ...prices }: HighestPrices): TokenPricingUsdPerMillion {
+  if (cacheWriteUsdPerMillion <= prices.inputUsdPerMillion) return prices
+  return { ...prices, inputUsdPerMillion: cacheWriteUsdPerMillion, cachedInputUsdPerMillion: prices.cachedInputUsdPerMillion ?? prices.inputUsdPerMillion }
+}
+
 /** Whether an offer is priced by tokens. */
 export function hasTokenPrices<T extends Partial<ServiceTokenPricing>>(offer: T): offer is T & ServiceTokenPricing {
   return offer.inputUsdPerMillion !== undefined && offer.outputUsdPerMillion !== undefined

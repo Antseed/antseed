@@ -1,8 +1,8 @@
 import { QueryClient } from '@tanstack/query-core'
-import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest, type TokenPricingUsdPerMillion } from '@antseed/node'
-import { hasTokenPrices, highestTokenPrices, requestPricer } from './offer-pricing.js'
+import { buildNetworkServiceOffers, canonicalModelKey, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest, type TokenPricingUsdPerMillion } from '@antseed/node'
+import { hasTokenPrices, highestTokenPrices, requestPricer, routerPricing } from './offer-pricing.js'
 import { detectRequestServiceApiProtocol } from './service-api-adapter.js'
-import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan } from './routing.js'
+import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan, type RoutePlanOptions } from './routing.js'
 import { overrideRoutedModelInBody, withProviderHeader } from './request-utils.js'
 import type { RoutingSelection, RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, InvalidRouterOptionsError, RouterCannotRankError, routerModelResolver, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
@@ -52,6 +52,11 @@ function modelsKey(target: RoutingServiceTarget): readonly [string, string, stri
   return [target.peerId, target.provider, target.serviceId]
 }
 
+type AllowedModels = Extract<RoutingSelection, { kind: 'router' }>['allowedModels']
+
+const isAllowedModel = (allowed: AllowedModels, { provider, serviceId }: Pick<RouteCandidate, 'provider' | 'serviceId'>): boolean =>
+  allowed === undefined || allowed.some((model) => model.provider === provider && model.serviceId === serviceId)
+
 /** `highestPrices` is what the router's price limits judge; the candidate's own prices are those of this request. */
 type ExecutionCandidate = RouteCandidate & { peer: PeerInfo; highestPrices: TokenPricingUsdPerMillion }
 
@@ -67,7 +72,7 @@ export function eligibleRouterCandidates(
   requiredParameters: readonly string[],
   preferences: ModelRoutingPreferences | null,
   allowsPeer: (request: SerializedHttpRequest, peer: PeerInfo) => boolean,
-  options: { preferFreeRoutes?: boolean } = {},
+  options: Pick<RoutePlanOptions, 'preferFreeRoutes' | 'withinCaps'> & { allowedModels?: AllowedModels } = {},
 ): ExecutionCandidate[] {
   const protocol = detectRequestServiceApiProtocol(request)
   const explicitProvider = getExplicitProviderOverride(request)
@@ -92,8 +97,8 @@ export function eligibleRouterCandidates(
     const peer = peerById.get(offer.peerId)
     if (!peer || offer.type !== 'text' || (explicitProvider && offer.provider !== explicitProvider)) continue
     if (offer.inputUsdPerMillion === undefined || offer.outputUsdPerMillion === undefined) continue
-    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters })
-    if (!plan?.serviceId || findMissingRouteParameters(peer, plan, plan.serviceId, requiredParameters).length) continue
+    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters, withinCaps: options.withinCaps })
+    if (!plan?.serviceId || !isAllowedModel(options.allowedModels, { provider: offer.provider, serviceId: plan.serviceId }) || findMissingRouteParameters(peer, plan, plan.serviceId, requiredParameters).length) continue
     const selectedRaw = plan.serviceId === offer.serviceId
       ? offer
       : findExactAdvertisedServiceOffer(peer, offer.provider, plan.serviceId)
@@ -106,24 +111,23 @@ export function eligibleRouterCandidates(
     const policyRequest = withProviderHeader({ ...request, body: rewritten.body, headers: rewritten.headers }, offer.provider)
     if (!allowsPeer(policyRequest, peer)) continue
     const prices = pricesOf(selectedOffer, rewritten.body)
-    // Routing protocols have no cache-write price: rank a seller that charges more for writes by that price.
-    const inputUsdPerMillion = Math.max(prices.inputUsdPerMillion, prices.cacheWriteUsdPerMillion ?? 0)
-    const cachedInputUsdPerMillion = prices.cachedInputUsdPerMillion ?? (inputUsdPerMillion > prices.inputUsdPerMillion ? prices.inputUsdPerMillion : undefined)
+    const { inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion } = routerPricing(prices)
     allowed.push({ peer, prices, candidate: {
       peer, peerId: peer.peerId, provider: offer.provider, serviceId: plan.serviceId,
-      inputUsdPerMillion, outputUsdPerMillion: prices.outputUsdPerMillion,
+      inputUsdPerMillion, outputUsdPerMillion,
       ...(cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion } : {}),
-      highestPrices: highestTokenPrices(selectedOffer),
+      highestPrices: routerPricing(highestTokenPrices(selectedOffer)),
     } })
   }
   // As in automatic routing, a missing cached-input price lowers a seller's effective reputation
-  // only when some seller this request may go to does advertise one.
-  const preferCachedPricing = allowed.some(({ prices }) => prices.cachedInputUsdPerMillion !== undefined)
+  // only when some seller this request may go to does advertise one for the same model.
+  const modelsWithCachedPrice = new Set(allowed.flatMap(({ prices, candidate }) =>
+    prices.cachedInputUsdPerMillion !== undefined ? canonicalModelKey(candidate.serviceId) : []))
   for (const { peer, prices, candidate } of allowed) {
     const effectiveReputationScore = effectiveModelReputationScore(
       normalizedModelReputationScore(peer),
       prices.cachedInputUsdPerMillion !== undefined,
-      preferCachedPricing,
+      modelsWithCachedPrice.has(canonicalModelKey(candidate.serviceId)),
       prices.inputUsdPerMillion === 0 && prices.outputUsdPerMillion === 0,
       // The verdict of the service the request is sent to, not of the alias that resolved to it.
       hasLiveDiffVerdict(peer, candidate.serviceId),
@@ -217,8 +221,7 @@ export async function executeRouterSelection(args: {
   const attempt = async (): Promise<RouteRecommendation[]> => {
     const routerModel = routerModelResolver(await untilAborted(signal, modelsCache.get(client, routingService, peers, node)))
     const allowed = args.candidates
-      .filter(candidate => allowedModels === undefined || allowedModels.some(model =>
-        model.provider === candidate.provider && model.serviceId === candidate.serviceId))
+      .filter(candidate => isAllowedModel(allowedModels, candidate))
     if (!allowed.length && allowedModels !== undefined) throw new NoEligibleCandidatesError('None of the allowed models is in this router’s model allow list.')
     // Send only models the router lists, within its price limits, named the way the router names them.
     const candidates: RouteCandidate[] = allowed.flatMap(({ peer: _peer, highestPrices, ...candidate }) => {

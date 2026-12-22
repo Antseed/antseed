@@ -2127,16 +2127,18 @@ test('a speech request the buyer cannot fund falls back to a free speech seller'
 test('a gateway price cap judges the service that is sent and billed, not another whose id differs only in case', async (t) => {
   const base = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
   const seller = makePeer('a', { input: 1, output: 1, trust: 90 })
-  seller.providerPricing = { openai: { defaults: base, services: {
-    'Model-X': { inputUsdPerMillion: 2, outputUsdPerMillion: 20 },
-    'model-x': { ...base, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] },
-  } } }
   seller.providerServiceApiProtocols = { openai: { services: { 'Model-X': ['openai-chat-completions'], 'model-x': ['openai-chat-completions'] } } }
   const h = await startHarness(t, [seller], { maxPricing: { inputUsdPerMillion: 100, outputUsdPerMillion: 100 } })
-  const automatic = await chat(h, withPolicy({ maxInputUsdPerMillion: 3 }), 'model-x')
-  const pinned = await chat(h, { ...withPolicy({ maxInputUsdPerMillion: 3 }), 'x-antseed-pin-peer': seller.peerId }, 'model-x')
-  assert.deepEqual([automatic.status, pinned.status], [502, 403])
-  assert.match(await pinned.text(), /\$9/)
-  assert.equal(h.dispatched.length, 0)
-  assert.equal((await chat(h, { ...withPolicy({ maxInputUsdPerMillion: 9 }), 'x-antseed-pin-peer': seller.peerId }, 'model-x')).status, 200)
+  const send = async (services: Record<string, object>) => {
+    seller.providerPricing = { openai: { defaults: base, services } } as unknown as PeerInfo['providerPricing']
+    h.dispatched.length = 0
+    const pinned = await chat(h, { ...withPolicy({ maxInputUsdPerMillion: 3 }), 'x-antseed-pin-peer': seller.peerId }, 'model-x')
+    const automatic = await chat(h, withPolicy({ maxInputUsdPerMillion: 3 }), 'model-x')
+    return { statuses: [automatic.status, pinned.status], sent: h.dispatched.map(({ body }) => JSON.parse(Buffer.from(body!).toString()).model) }
+  }
+  const tiered = { ...base, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] }
+  // Two ids of one model: the one within the cap is sent, whichever is cheaper to start with.
+  assert.deepEqual(await send({ 'Model-X': { inputUsdPerMillion: 2, outputUsdPerMillion: 2 }, 'model-x': tiered }), { statuses: [200, 200], sent: ['Model-X', 'Model-X'] })
+  assert.deepEqual(await send({ 'Model-X': { inputUsdPerMillion: 20, outputUsdPerMillion: 2 }, 'model-x': base }), { statuses: [200, 200], sent: ['model-x', 'model-x'] })
+  assert.deepEqual(await send({ 'Model-X': { inputUsdPerMillion: 20, outputUsdPerMillion: 2 }, 'model-x': tiered }), { statuses: [502, 403], sent: [] })
 })
