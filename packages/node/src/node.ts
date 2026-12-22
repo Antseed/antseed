@@ -993,10 +993,6 @@ export class AntseedNode extends EventEmitter {
   }
 
   private async _stop(): Promise<void> {
-    if (!this._started) {
-      return;
-    }
-
     // Before the drain below: an RPC probe still in flight can report ready
     // after it and would otherwise start a pass against the closing store.
     this._stopping = true;
@@ -1011,6 +1007,7 @@ export class AntseedNode extends EventEmitter {
       debugWarn(`[Node] Failed to stop buyer identity "${context.name}": ${err instanceof Error ? err.message : err}`);
     })));
 
+    let topUpWaitMs = SELLER_STOP_TOP_UP_WAIT_MS;
     if (this._sellerHandler) {
       const timeoutMs = this._config.shutdownDrainTimeoutMs ?? 60_000;
       const deadline = Date.now() + timeoutMs;
@@ -1023,20 +1020,24 @@ export class AntseedNode extends EventEmitter {
       if (!completed) {
         debugWarn(`[Node] Seller drain timed out after ${timeoutMs}ms; closing remaining requests`);
       } else {
+        const drainedAt = Date.now();
         await this._sellerPaymentManager?.drainPendingPayments(Math.max(0, deadline - Date.now()), (peerId) => {
           const state = this._connectionManager?.getConnection(peerId as PeerId)?.state;
           return state === ConnectionState.Open || state === ConnectionState.Authenticated;
         });
-      }
-      await Promise.all([...this._connectionManager?.connections.values() ?? []].map(async (connection) => {
-        try {
-          if (!await connection.drainOutgoing(Math.max(0, deadline - Date.now()))) {
-            debugWarn('[Node] Shutdown deadline reached before outgoing transport buffers drained');
+        // The payments behind a running top-up were waited for just now: not the same time again below.
+        topUpWaitMs = Math.max(0, topUpWaitMs - (Date.now() - drainedAt));
+        const outgoing = deadline > Date.now() ? [...this._connectionManager?.connections.values() ?? []] : [];
+        await Promise.all(outgoing.map(async (connection) => {
+          try {
+            if (!await connection.drainOutgoing(Math.max(0, deadline - Date.now()))) {
+              debugWarn('[Node] Shutdown deadline reached before outgoing transport buffers drained');
+            }
+          } catch (err) {
+            debugWarn(`[Node] Could not drain outgoing transport: ${String(err)}`);
           }
-        } catch (err) {
-          debugWarn(`[Node] Could not drain outgoing transport: ${String(err)}`);
-        }
-      }));
+        }));
+      }
     }
 
     // Give in-transit NeedAuth messages time to arrive on the DataChannel,
@@ -1110,7 +1111,7 @@ export class AntseedNode extends EventEmitter {
     // A top-up being mined lifts the ceiling over work already served: give
     // it a moment to land now that no new work can arrive.
     if (this._sellerPaymentManager) {
-      await this._sellerPaymentManager.waitForRunningTopUps(SELLER_STOP_TOP_UP_WAIT_MS);
+      await this._sellerPaymentManager.waitForRunningTopUps(topUpWaitMs);
       // A channel-ended call still running would write to the channel store closed below.
       await this._sellerPaymentManager.stopChannelEndedCalls(SELLER_STOP_CHANNEL_ENDED_WAIT_MS);
     }

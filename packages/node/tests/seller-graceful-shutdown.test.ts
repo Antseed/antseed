@@ -7,7 +7,7 @@ import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { MessageType } from '../src/types/protocol.js';
 import { PeerConnection } from '../src/p2p/connection-manager.js';
 
-function harness(paymentOverrides: Record<string, unknown> = {}) {
+function harness(paymentOverrides: Record<string, unknown> = {}, sessionTracker: unknown = null) {
   let finish!: () => void;
   let callbacks!: ProviderStreamCallbacks;
   const body = new TextEncoder().encode(JSON.stringify({ usage: { prompt_tokens: 2, completion_tokens: 3 } }));
@@ -37,7 +37,7 @@ function harness(paymentOverrides: Record<string, unknown> = {}) {
   };
   const handler = new SellerRequestHandler({
     identity: { peerId: 'a'.repeat(40) } as any, providers: [provider],
-    sellerPaymentManager: payments as any, channelsClient: {} as any, sessionTracker: null, announcer: null, emit: () => false,
+    sellerPaymentManager: payments as any, channelsClient: {} as any, sessionTracker: sessionTracker as any, announcer: null, emit: () => false,
   });
   const { mux } = handler.handleConnection({ send: (frame: Uint8Array) => frames.push(frame), hasRemoteCapability: () => false } as any,
     'b'.repeat(40), { sendNeedAuth } as any, {} as any);
@@ -101,6 +101,21 @@ describe('seller graceful shutdown', () => {
     expect(state.provider.onResponseDelivered).toHaveBeenCalledWith(expect.anything(), false);
   });
 
+  it('bills an answer the buyer received in full, also when the deadline passes while it is metered', async () => {
+    let metered!: () => void;
+    const recordMetering = vi.fn(() => new Promise<void>((resolve) => { metered = resolve; }));
+    const state = harness({}, { getOrCreateSession: () => {}, recordMetering });
+    state.send('delivered');
+    await vi.waitFor(() => expect(state.started()).toBe(true));
+    state.finish();
+    await vi.waitFor(() => expect(recordMetering).toHaveBeenCalledOnce());
+    expect(state.provider.onResponseDelivered).toHaveBeenCalledWith(expect.anything(), true);
+
+    expect(await state.handler.drain(5)).toBe(false);
+    metered();
+    await vi.waitFor(() => expect(state.recordSpend).toHaveBeenCalledWith('channel', 8n));
+  });
+
   it('rejects invalid shutdown deadlines', () => {
     for (const timeout of [-1, NaN, Infinity, 1.5]) {
       expect(() => new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: timeout })).toThrow();
@@ -149,6 +164,43 @@ describe('seller graceful shutdown', () => {
     // A top-up being mined still gets its wait once connections are closed.
     expect(events.indexOf('close')).toBeLessThan(events.indexOf('connections-closed'));
     expect(events.indexOf('connections-closed')).toBeLessThan(events.indexOf('top-ups'));
+  });
+
+  it('waits for a running top-up only as long as the payment drain has not already', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      for (const [drainMs, waitMs] of [[0, 5_000], [2_000, 3_000], [5_000, 0]]) {
+        const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 60_000 });
+        const waitForRunningTopUps = vi.fn(async () => true);
+        Object.assign(node, {
+          _started: true,
+          _sellerHandler: { drain: async () => true, clearMetadataRefreshTimer: () => {} },
+          _sellerPaymentManager: {
+            beginDrain: () => {}, markConnectionsClosed: () => {}, waitForRunningTopUps, stopChannelEndedCalls: async () => {},
+            drainPendingPayments: async () => { vi.setSystemTime(Date.now() + drainMs!); },
+          },
+        });
+        await node.stop();
+        expect(waitForRunningTopUps).toHaveBeenCalledWith(waitMs);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ['timed out', 1_000, false],
+    ['is turned off', 0, true],
+  ])('leaves the transport alone when the request drain %s', async (_why, shutdownDrainTimeoutMs, completed) => {
+    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs });
+    const drainOutgoing = vi.fn(async () => true);
+    Object.assign(node, {
+      _started: true,
+      _sellerHandler: { drain: async () => completed, clearMetadataRefreshTimer: () => {} },
+      _connectionManager: { connections: new Map([['buyer', { drainOutgoing }]]), closeAll: () => {} },
+    });
+    await node.stop();
+    expect(drainOutgoing).not.toHaveBeenCalled();
   });
 
   it('waits for outgoing bytes rather than just provider completion', async () => {

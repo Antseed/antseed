@@ -63,6 +63,7 @@ interface Harness {
   peer: PeerInfo;
   buyer: BuyerPaymentManager;
   seller: SellerPaymentManager;
+  sellerHandler: SellerRequestHandler;
   buyerHandler: BuyerRequestHandler;
   negotiator: BuyerPaymentNegotiator;
   buyerConn: PeerConnection;
@@ -385,7 +386,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     const oneOffChannelIds = () => [...chain.keys()].filter((channelId) => sellerStore.getChannel(channelId)?.channelKind === 'one_off');
 
     return {
-      buyerIdentity, sellerIdentity, peer, buyer, seller, buyerHandler, negotiator, buyerConn: buyerSide, chain, sessionChannelId, oneOffChannelIds,
+      buyerIdentity, sellerIdentity, peer, buyer, seller, sellerHandler, buyerHandler, negotiator, buyerConn: buyerSide, chain, sessionChannelId, oneOffChannelIds,
       reserve, topUp, close, providerCreates, sentAuths,
       setSellerAvailable: (amount) => { sellerAvailable = amount; },
       releaseCreate: () => { const release = heldCreates.shift(); expect(release).toBeDefined(); release!(); },
@@ -657,6 +658,38 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect([started, completed]).toEqual([3, 3]);
     await h.settle();
     expect(h.close.mock.calls.find((call) => call[1] === channelId)).toBeUndefined();
+  });
+
+  it.each([
+    ['the end of the video', undefined],
+    ['a failure', 1],
+  ])('sends nothing and charges nothing when the shutdown deadline passes before %s goes out', async (_what, failVideoAfterChunks) => {
+    const h = setup({ failVideoAfterChunks, videoFile: mp4Video(5_000, 150_000) });
+    await openChannelWithChat(h);
+    await h.send(h.videoRequest('video-1'));
+    await h.settle();
+    const { channelId } = onlyOneOff(h);
+
+    // The handler's own wait for the buyer's last acknowledgements, after the provider is done.
+    let acknowledge!: () => void;
+    const drainDownload = ProxyMux.prototype.drainDownload;
+    let calls = 0;
+    const held = vi.spyOn(ProxyMux.prototype, 'drainDownload').mockImplementation(async function (this: ProxyMux, requestId) {
+      calls += 1;
+      if (failVideoAfterChunks === undefined && calls === 1) return drainDownload.call(this, requestId);
+      await new Promise<void>((resolve) => { acknowledge = resolve; });
+    });
+    const sendChunk = vi.spyOn(ProxyMux.prototype, 'sendProxyChunk');
+    const sendError = vi.spyOn(ProxyMux.prototype, 'sendProxyError');
+    void h.send(h.retrieveRequest('retrieve-1', 'job-1')).catch(() => {});
+    await vi.waitFor(() => expect(held).toHaveBeenCalledTimes(failVideoAfterChunks === undefined ? 2 : 1));
+
+    expect(await h.sellerHandler.drain(5)).toBe(false);
+    acknowledge();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(sendChunk).not.toHaveBeenCalled();
+    expect(sendError).not.toHaveBeenCalled();
+    expect(h.seller.getCumulativeSpend(channelId)).toBeLessThan(VIDEO_PRICE);
   });
 
   it('records a delivery whose request billing other requests evicted while it streamed', async () => {

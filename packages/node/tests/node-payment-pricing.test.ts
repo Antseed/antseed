@@ -507,6 +507,46 @@ it('does not charge a native video on acceptance or JSON status, preserves buyer
   expect(provider.handleRequest).toHaveBeenCalledTimes(3);
 });
 
+it.each([
+  ['the deposit read'],
+  ['the channel plan'],
+])('starts no video job when shutdown begins during %s', async (wait) => {
+  const provider = makeProvider(0, 0, {
+    name: 'venice', services: ['video'], serviceApiProtocols: { video: ['venice-video'] },
+    serviceUnitBillingModels: { video: { 'venice-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.1 }] } } },
+  });
+  provider.handleRequest = vi.fn();
+  let release!: (value: unknown) => void;
+  const held = vi.fn(() => new Promise<any>((resolve) => { release = resolve; }));
+  const readsPlan = wait === 'the channel plan';
+  const spm = makeSpmMock({ ...oneOffSpmMock({ opened: !readsPlan }), ...(readsPlan ? {} : { fundOneOffCreate: held }) });
+  const handler = makeSellerRequestHandler({
+    providers: [provider], sellerPaymentManager: spm,
+    channelsClient: { getFirstSignCap: held, getTopUpSettledThresholdBps: async () => 8_500n } as any,
+    sessionTracker: null, announcer: null, emit: () => false,
+    resourceOwnershipStore: new ResourceOwnershipStore(join(mkdtempSync(join(tmpdir(), 'antseed-resources-')), 'metering.db')),
+  });
+  const frames: Uint8Array[] = [];
+  const { mux } = handler.handleConnection(makeConn(frames), 'b'.repeat(40), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any);
+  const served = mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({
+    requestId: 'video-1', method: 'POST', path: '/api/v1/video/queue',
+    headers: { 'content-type': 'application/json', 'x-antseed-service': 'video' }, body: Buffer.from(JSON.stringify({ model: 'video', duration: '8s' })),
+  }) });
+  await vi.waitFor(() => expect(held).toHaveBeenCalled());
+
+  expect(await handler.drain(1_000)).toBe(true);
+  release(readsPlan ? 1_000_000n : true);
+  await served;
+  const response = decodeHttpResponse(decodeFrame(frames.at(-1)!)!.message.payload);
+  expect(response.statusCode).toBe(503);
+  expect(JSON.parse(new TextDecoder().decode(response.body)).error.code).toBe('seller_shutting_down');
+  expect(frames).toHaveLength(1);
+  expect(provider.handleRequest).not.toHaveBeenCalled();
+  expect(spm.markOneOffCreateAccepted).not.toHaveBeenCalled();
+  if (readsPlan) expect(spm.registerOneOffPlan).not.toHaveBeenCalled();
+  else expect(spm.closeOneOffChannel).toHaveBeenCalledWith('one-off-video-1', expect.any(String));
+});
+
 it('charges a multipart request the price of its own service, and nothing for a free one on a paid provider', async () => {
   const boundary = 'form-boundary';
   const provider = makeProvider(10, 20, {
@@ -2095,7 +2135,7 @@ describe('SellerRequestHandler payment pricing selection', () => {
   describe('colony pool payments', () => {
     const channel = '0x' + 'ab'.repeat(32);
     const pay = { cumulativeAmount: '5000', metadata: '0x', signature: '0x' + '11'.repeat(65) };
-    const send = async (spmOverrides: Record<string, unknown>, envelopeChannel = channel) => {
+    const send = async (spmOverrides: Record<string, unknown>, envelopeChannel = channel, whileSending?: (handler: SellerRequestHandler) => Promise<void>) => {
       const provider = makeProvider(1, 1, { name: 'colony', services: ['k3'] });
       provider.peerCapabilities = [WORKER_E2E_CAPABILITY];
       const worker = '0x' + '77'.repeat(20);
@@ -2111,7 +2151,7 @@ describe('SellerRequestHandler payment pricing selection', () => {
       });
       const sentFrames: Uint8Array[] = [];
       const { mux } = handler.handleConnection(makeConn(sentFrames), 'b'.repeat(40), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any);
-      await mux.handleFrame({
+      const served = mux.handleFrame({
         type: MessageType.HttpRequest,
         messageId: 1,
         payload: encodeHttpRequest({
@@ -2122,6 +2162,8 @@ describe('SellerRequestHandler payment pricing selection', () => {
           body: new TextEncoder().encode(JSON.stringify({ model: 'k3', antseed_e2e: { v: 3, recipients: [], ct: '', channel: envelopeChannel, pay } })),
         }),
       });
+      await whileSending?.(handler);
+      await served;
       const frame = sentFrames.map((f) => decodeFrame(f)).find((d) => d?.message.type === MessageType.HttpResponse);
       return { provider, recordWorkerAnswer, worker, response: decodeHttpResponse(frame!.message.payload) };
     };
@@ -2140,6 +2182,19 @@ describe('SellerRequestHandler payment pricing selection', () => {
       expect(provider.handleRequest).not.toHaveBeenCalled();
       expect(response.statusCode).toBe(409);
       expect(JSON.parse(new TextDecoder().decode(response.body)).error.code).toBe('worker_payment_refused');
+    });
+
+    it('never sends a worker a request once shutdown began while its payment was judged', async () => {
+      let release!: (problem: null) => void;
+      const admitWorkerPayment = vi.fn(() => new Promise<null>((resolve) => { release = resolve; }));
+      const { provider, response } = await send({ admitWorkerPayment }, channel, async (handler) => {
+        await vi.waitFor(() => expect(admitWorkerPayment).toHaveBeenCalled());
+        expect(await handler.drain(1_000)).toBe(true);
+        release(null);
+      });
+      expect(provider.handleRequest).not.toHaveBeenCalled();
+      expect(response.statusCode).toBe(503);
+      expect(JSON.parse(new TextDecoder().decode(response.body)).error.code).toBe('seller_shutting_down');
     });
 
     it('never sends a worker a request whose payment is for another channel', async () => {

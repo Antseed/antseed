@@ -10,6 +10,7 @@ import type {
   CloseChannelRejectCode,
 } from '../types/protocol.js';
 import { DEFAULT_TOP_UP_SETTLED_THRESHOLD_BPS, VIDEO_JOB_HOLD_CODES } from '../types/protocol.js';
+import { withTimeout } from '../discovery/verification-utils.js';
 import { ChannelsClient, type ChannelInfo } from './evm/channels-client.js';
 import {
   SPENDING_AUTH_TYPES,
@@ -866,6 +867,10 @@ export class SellerPaymentManager {
 
   // ── SpendingAuth handler ─────────────────────────────────────
 
+  private _buyerLockKey(buyerPeerId: string, channelId: string, isOneOff: boolean): string {
+    return isOneOff ? `${buyerPeerId}\n${channelId.toLowerCase()}` : buyerPeerId;
+  }
+
   /**
    * Handle incoming SpendingAuth from a buyer.
    * First auth: verify SpendingAuth, reserve on-chain, send AuthAck.
@@ -881,7 +886,7 @@ export class SellerPaymentManager {
     // channel gets its own lock so opening it (reserve + topUp on-chain) never
     // delays the buyer's session-channel auths.
     const isOneOff = payload.oneOffRequestId != null || this._oneOffChannelIds.has(payload.channelId);
-    const lockKey = isOneOff ? `${buyerPeerId}\n${payload.channelId.toLowerCase()}` : buyerPeerId;
+    const lockKey = this._buyerLockKey(buyerPeerId, payload.channelId, isOneOff);
     const runLocked = async (allowTopUpWait: boolean): Promise<SpendingAuthOutcome> => {
       const existing = this._buyerLocks.get(lockKey);
       let outcome: SpendingAuthOutcome = 'rejected';
@@ -2160,6 +2165,8 @@ export class SellerPaymentManager {
     submit: () => Promise<string>,
   ): Promise<string> {
     for (let attempt = 0; ; attempt += 1) {
+      // The guards at the top of the auth handlers can be long past by now: a close or a retry delay came between.
+      if (this._draining) throw new Error('the seller is shutting down');
       try {
         debugLog(
           `[SellerPayment] Reserving channel ${channelId.slice(0, 18)}... on-chain` +
@@ -3674,36 +3681,29 @@ export class SellerPaymentManager {
   }
 
   /**
-   * Shutdown drain, within `timeoutMs`: give each connected buyer the usual
-   * catch-up time to sign for the work already served, then give the
-   * SpendingAuths parked behind a mining top-up as long again, even when their
-   * buyer has left: they are signed payments held only in memory. A top-up that
-   * takes longer is resubmitted on the next start, and the buyer is asked again.
+   * Shutdown drain: every open channel, one-off ones too, has the usual
+   * catch-up time (at most `timeoutMs`) for its buyer to sign for the work
+   * already served and for SpendingAuths parked behind a mining top-up to be
+   * judged. A buyer that has left signs nothing more: only what it already sent
+   * is waited for. A parked auth is held only in memory, so one whose top-up
+   * takes longer is lost, unless its buyer comes back and signs again.
    */
   async drainPendingPayments(timeoutMs: number, isBuyerConnected: (peerId: string) => boolean = () => true): Promise<void> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = Date.now() + timeoutMs;
-    const remaining = () => Math.max(0, deadline - Date.now());
-    const drained = async (): Promise<true> => {
-      await Promise.all([...this._buyerLocks.values()]);
-      await Promise.all(this._channelStore.getActiveChannels(CHANNEL_ROLE.SELLER).map(async ({ sessionId, peerId }) => {
-        if (isBuyerConnected(peerId)) {
-          await this.awaitAcceptedAtLeast(sessionId, this.getCumulativeSpend(sessionId), Math.min(CLOSE_CATCH_UP_WAIT_MS, remaining()));
-          await this.waitForPendingAuths(peerId);
+    const windowMs = Math.min(CLOSE_CATCH_UP_WAIT_MS, timeoutMs);
+    const deadline = Date.now() + windowMs;
+    const channels = [CHANNEL_KIND.PAID, CHANNEL_KIND.ONE_OFF].flatMap((kind) => this._channelStore.getActiveChannels(CHANNEL_ROLE.SELLER, kind));
+    await Promise.all(channels.map(async ({ sessionId, peerId }) => {
+      const spent = this.getCumulativeSpend(sessionId);
+      if (isBuyerConnected(peerId)) {
+        if (!await this.awaitAcceptedAtLeast(sessionId, spent, windowMs)) {
+          debugWarn(`[SellerPayment] Stopping without the final SpendingAuth for ${sessionId.slice(0, 18)}...`);
         }
-        await this._waitForOverCeilingAuths(sessionId, Math.min(CLOSE_CATCH_UP_WAIT_MS, remaining()));
-      }));
-      return true;
-    };
-    try {
-      const inTime = await Promise.race([
-        drained(),
-        new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
-      ]);
-      if (!inTime) debugWarn('[SellerPayment] Shutdown deadline reached before all final spending authorizations arrived');
-    } finally {
-      clearTimeout(timer);
-    }
+      } else if (this.getAcceptedCumulative(sessionId) < spent) {
+        const handling = this._buyerLocks.get(this._buyerLockKey(peerId, sessionId, this.isOneOffChannel(sessionId)));
+        if (handling) await withTimeout(handling, windowMs, 'not in time').catch(() => {});
+      }
+      await this._waitForOverCeilingAuths(sessionId, deadline - Date.now());
+    }));
   }
 
   /** Shutdown has begun: no new channel is reserved or recovered from here on. */

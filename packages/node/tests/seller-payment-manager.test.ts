@@ -279,6 +279,44 @@ describe('SellerPaymentManager', () => {
     expect(manager.getAcceptedCumulative(openChannel)).toBe(50n);
   });
 
+  it('sends no reserve again once draining, when the first try was not taken', async () => {
+    vi.mocked(manager.channelsClient.reserve).mockRejectedValue(makeInFlightTxLimitError());
+    const payload = await buildSpendingAuth(buyerIdentity, sellerIdentity, makeChannelId(77), { isReserve: true });
+    vi.useFakeTimers();
+    try {
+      const outcome = manager.handleSpendingAuth(buyerIdentity.peerId, payload, mux);
+      await vi.waitFor(() => expect(manager.channelsClient.reserve).toHaveBeenCalledOnce());
+      manager.beginDrain();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await outcome).toBe('rejected');
+      expect(manager.channelsClient.reserve).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the channel of a reserve already sent when draining began', async () => {
+    let land!: (hash: string) => void;
+    vi.mocked(manager.channelsClient.reserve).mockImplementation(() => new Promise((resolve) => { land = resolve; }));
+    const channelId = makeChannelId(78);
+    const outcome = manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);
+    await vi.waitFor(() => expect(manager.channelsClient.reserve).toHaveBeenCalledOnce());
+    manager.beginDrain();
+    land('0xreserve-hash');
+    expect(await outcome).toBe('reserved');
+    expect(store.getChannel(channelId)?.status).toBe(CHANNEL_STATUS.ACTIVE);
+  });
+
+  it('does not wait during drain for the receipt of a reserve that earned nothing', async () => {
+    vi.mocked(manager.channelsClient.reserve).mockImplementation(() => new Promise(() => {}));
+    void manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, makeChannelId(79), { isReserve: true }), mux);
+    await vi.waitFor(() => expect(manager.channelsClient.reserve).toHaveBeenCalledOnce());
+    let drained = false;
+    void manager.drainPendingPayments(60_000).then(() => { drained = true; });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(drained).toBe(true);
+  });
+
   it('reports a reserve that fails on-chain through onReserveFailed', async () => {
     const failures: ReserveFailure[] = [];
     const reporting = new SellerPaymentManager(sellerIdentity, {
@@ -820,6 +858,23 @@ describe('SellerPaymentManager', () => {
       };
       return { landTopUp };
     }
+
+    it('is still judged during drain when the auth arrived just before its buyer left', async () => {
+      const channelId = makeChannelId(95);
+      const { landTopUp } = await parkAuthThenDisconnect(channelId);
+      manager.recordSpend(channelId, 1_600_000n);
+      const late = manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+        cumulativeAmount: 1_600_000n, reserveMaxAmount: '1000000',
+      }), mux);
+      let drained = false;
+      const draining = manager.drainPendingPayments(60_000, () => false).then(() => { drained = true; });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(drained).toBe(false);
+      await landTopUp();
+      await draining;
+      expect(await late).toBe('accepted');
+      await vi.waitFor(() => expect(vi.mocked(manager.channelsClient.close).mock.calls[0]?.[2]).toBe(1_600_000n));
+    });
 
     it('closes at the parked auth, not at the old ceiling', async () => {
       const channelId = makeChannelId(96);
@@ -3183,6 +3238,26 @@ describe('SellerPaymentManager', () => {
       expect(manager.channelsClient.reserve).toHaveBeenCalledOnce();
       const auth = await buildSpendingAuth(buyerIdentity, sellerIdentity, makeChannelId(1), { cumulativeAmount: 800_000n });
       expect(await manager.handleSpendingAuth(buyerIdentity.peerId, auth, mux)).toBe('accepted');
+    });
+
+    it('waits during drain for the signature of a video just delivered, not for the close it pays for', async () => {
+      const channelId = makeChannelId(1);
+      await openUnusedChannel(buyerIdentity, 1);
+      manager.claimOneOffChannel(channelId);
+      manager.markOneOffCreateAccepted(channelId);
+      manager.recordSpend(channelId, 800_000n);
+      vi.mocked(manager.channelsClient.close).mockImplementation(() => new Promise(() => {}));
+      manager.beginDrain();
+      let drained = false;
+      void manager.drainPendingPayments(60_000).then(() => { drained = true; });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(drained).toBe(false);
+
+      void manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { cumulativeAmount: 800_000n }), mux);
+      await vi.waitFor(() => expect(manager.channelsClient.close).toHaveBeenCalledOnce());
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(drained).toBe(true);
+      expect(store.getChannel(channelId)?.authMax).toBe('800000');
     });
 
     it('does not count a reserve that fails: nothing was opened or paid for', async () => {

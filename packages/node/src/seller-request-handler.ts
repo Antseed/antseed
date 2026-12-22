@@ -787,7 +787,11 @@ export class SellerRequestHandler {
           // Before the chain reads, and again with the plan: parallel creates can all pass the first check.
           if (this._sendVideoJobHold(mux, request.requestId, buyerPeerId, spm.videoJobHold(buyerPeerId, request.requestId))) return;
           if (this._sendOneOffBackoff(mux, request.requestId, buyerPeerId, spm.oneOffRetryAfterSeconds(buyerPeerId, request.requestId))) return;
-          const plan = await this._buildOneOffPlan(estimatedRequestCost);
+          const plan = await this._unlessDraining(this._buildOneOffPlan(estimatedRequestCost));
+          if (!plan) {
+            this._refuseForShutdown(mux, request.requestId);
+            return;
+          }
           if (this._sendVideoJobHold(mux, request.requestId, buyerPeerId, spm.videoJobHold(buyerPeerId, request.requestId))) return;
           if (this._sendOneOffBackoff(mux, request.requestId, buyerPeerId, spm.registerOneOffPlan(buyerPeerId, request.requestId, plan))) return;
           debugLog(`[SellerHandler] Video create ${request.requestId} needs a one-off channel (price=${estimatedRequestCost})`);
@@ -816,7 +820,8 @@ export class SellerRequestHandler {
           return;
         }
         // The rest of the price is locked only once the create is accepted: the buyer's deposits must still cover it.
-        if (!(await spm.fundOneOffCreate(oneOff.sessionId))) {
+        // Undefined once shutdown begins: refused right before the provider call.
+        if (await this._unlessDraining(spm.fundOneOffCreate(oneOff.sessionId)) === false) {
           this._closeOneOffBestEffort(oneOff.sessionId, 'deposits do not cover the price');
           this._sendJsonError(mux, request.requestId, 409, 'one_off_channel_unfunded', 'Your deposits no longer cover the price of this video');
           return;
@@ -1250,11 +1255,17 @@ export class SellerRequestHandler {
         // A colony pool's worker serves on the payment the request carries: the
         // auth this seller settles must pay that worker at least as much.
         if (colonyPoolRoute && billedChannelId) {
-          const refused = await this._admitWorkerPayment(request, billedChannelId, buyerPeerId, paymentMux);
+          const refused = await this._unlessDraining(this._admitWorkerPayment(request, billedChannelId, buyerPeerId, paymentMux));
           if (refused) {
             this._sendJsonError(mux, request.requestId, 409, 'worker_payment_refused', refused);
             return;
           }
+        }
+        // The last moment to refuse: the provider has seen nothing yet.
+        if (this._draining) {
+          this._closeOneOffBestEffort(oneOffChannelId, 'seller shutting down');
+          this._refuseForShutdown(mux, request.requestId);
+          return;
         }
         try {
           // Token-priced services show the buyer the seller's own price in the body; a per-unit
@@ -1374,6 +1385,8 @@ export class SellerRequestHandler {
           } else if (heldDoneChunkData !== null) {
             // A download's end never overtakes chunks the buyer has not acknowledged yet.
             if (isDownload) await mux.drainDownload(request.requestId);
+            // Cut off by the shutdown deadline. Once the end is sent, the answer is billed, however late.
+            if (this._aborted) return;
             // Streaming: send the held done chunk as-is (no trailer).
             // Cost data is sent via NeedAuth on the PaymentMux.
             reportDelivery(mux.sendProxyChunk({
@@ -1399,6 +1412,7 @@ export class SellerRequestHandler {
             // buyer consumes them first. A cancelled, failed or timed-out download does not wait (it rejects at once),
             // and a buyer that stops acknowledging fails it within the acknowledgement timeout.
             await mux.drainDownload(request.requestId).catch(() => {});
+            if (this._aborted) return;
             mux.sendProxyError(request.requestId);
           } else if (streamedResponseStarted) {
             // A stream cut mid-line or mid-event is closed first, so the error frame reads as an event of its own.
@@ -1488,7 +1502,6 @@ export class SellerRequestHandler {
             ...(failureMessage ? { error: failureMessage } : {}),
           });
         }
-        if (this._aborted) return;
 
         // Record spend and send NeedAuth with cost data after every request.
         // The buyer validates the cost independently and responds with SpendingAuth.
