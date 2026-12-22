@@ -53,17 +53,30 @@ describe('a closing think tag a chat seller leaks at the start of its answer', (
   const itemTypes = (response: Json): string[] => response.output.map((item: Json) => item.type);
 
   for (const tag of ['</mm:think>', '</think>']) {
-    it(`is removed when the seller sent the reasoning apart, however the deltas cut it: ${tag}`, () => {
-      const text = `${tag}Now let me rerun the tests.`;
-      for (const to of [RESPONSES, MESSAGES]) {
-        for (let cut = 0; cut <= text.length; cut++) {
-          const frames = [text.slice(0, cut), text.slice(cut)].map((content) => chunk({ content }));
-          expect(streamedText(stream(to, [thoughts, ...frames, chunk({}, 'stop')]))).toBe('Now let me rerun the tests.');
+    it(`is removed when text follows it, the same buffered and streamed, however the deltas cut it: ${tag}`, () => {
+      const said = 'Now let me rerun the tests.';
+      const text = tag + said;
+      const call = { tool_calls: [{ index: 0, ...run }] };
+      for (const reasoned of [true, false]) {
+        for (const called of [true, false]) {
+          const types = called ? ['message', 'function_call'] : ['message'];
+          const message = { role: 'assistant', content: text, ...(reasoned ? { reasoning_content: 'Hm.' } : {}), ...(called ? { tool_calls: [run] } : {}) };
+          const whole = JSON.parse(buffered(RESPONSES, message));
+          expect([whole.output_text, itemTypes(whole)]).toEqual([said, types]);
+          expect(JSON.parse(buffered(MESSAGES, message)).content[0]).toEqual({ type: 'text', text: said });
+
+          for (let cut = 0; cut <= text.length; cut++) {
+            const [first, last] = [{ content: text.slice(0, cut) }, { content: text.slice(cut) }];
+            // The call comes in a delta of its own, or in the one with the last of the text.
+            for (const deltas of called ? [[first, last, call], [first, { ...last, ...call }]] : [[first, last]]) {
+              const frames = [...(reasoned ? [thoughts] : []), ...deltas.map((delta) => chunk(delta)), chunk({}, called ? 'tool_calls' : 'stop')];
+              const out = stream(RESPONSES, frames);
+              expect([streamedText(out), itemTypes(out.at(-1)!.response)]).toEqual([said, types]);
+              expect(streamedText(stream(MESSAGES, frames))).toBe(said);
+            }
+          }
         }
       }
-      const message = { role: 'assistant', reasoning_content: 'Hm.', content: `${tag}Done.` };
-      expect(JSON.parse(buffered(RESPONSES, message)).output_text).toBe('Done.');
-      expect(JSON.parse(buffered(MESSAGES, message)).content).toEqual([{ type: 'text', text: 'Done.' }]);
     });
 
     it(`leaves no message beside a tool call, before or after it: ${tag}`, () => {
@@ -75,32 +88,17 @@ describe('a closing think tag a chat seller leaks at the start of its answer', (
     });
   }
 
-  it('is removed from text that comes in one delta with a tool call, and the text stays before the call', () => {
-    const text = '</think>Checking now.';
-    const out = stream(RESPONSES, [chunk({ content: text, tool_calls: [{ index: 0, ...run }] }), chunk({}, 'tool_calls')]);
-    expect(streamedText(out)).toBe('Checking now.');
-    expect(itemTypes(out.at(-1)!.response)).toEqual(['message', 'function_call']);
-    expect(JSON.parse(buffered(RESPONSES, { role: 'assistant', content: text, tool_calls: [run] })).output_text).toBe('Checking now.');
-  });
-
-  it.each(['</think>', '</mm:think>', '</think> closes a block.'])('is the answer when the seller sent no reasoning and no tool call: %j', (text) => {
-    for (const deltas of [[text], [...text]]) {
-      const out = stream(RESPONSES, [...deltas.map((content) => chunk({ content })), chunk({}, 'stop')]);
-      expect(out.at(-1)).toMatchObject({ type: 'response.completed', response: { output_text: text } });
-      expect(streamedText(stream(MESSAGES, [...deltas.map((content) => chunk({ content })), chunk({}, 'stop')]))).toBe(text);
-    }
-    expect(JSON.parse(buffered(RESPONSES, { role: 'assistant', content: text })).output_text).toBe(text);
-  });
-
   it.each(['</think>', '</mm:think>', '</think>\n', '</think> \n\n'])('is the answer when nothing follows it, whatever the seller reasoned: %j', (text) => {
-    for (const deltas of [[text], [...text]]) {
-      const frames = [thoughts, ...deltas.map((content) => chunk({ content })), chunk({}, 'stop')];
-      expect(stream(RESPONSES, frames).at(-1)).toMatchObject({ type: 'response.completed', response: { output_text: text } });
-      expect(streamedText(stream(MESSAGES, frames))).toBe(text);
+    for (const reasoned of [true, false]) {
+      for (const deltas of [[text], [...text]]) {
+        const frames = [...(reasoned ? [thoughts] : []), ...deltas.map((content) => chunk({ content })), chunk({}, 'stop')];
+        expect(stream(RESPONSES, frames).at(-1)).toMatchObject({ type: 'response.completed', response: { output_text: text } });
+        expect(streamedText(stream(MESSAGES, frames))).toBe(text);
+      }
+      const message = { role: 'assistant', content: text, ...(reasoned ? { reasoning_content: 'Hm.' } : {}) };
+      expect(JSON.parse(buffered(RESPONSES, message)).output_text).toBe(text);
+      expect(JSON.parse(buffered(MESSAGES, message)).content).toEqual([{ type: 'text', text }]);
     }
-    const message = { role: 'assistant', reasoning_content: 'Hm.', content: text };
-    expect(JSON.parse(buffered(RESPONSES, message)).output_text).toBe(text);
-    expect(JSON.parse(buffered(MESSAGES, message)).content).toEqual([{ type: 'text', text }]);
   });
 
   it.each(['<', '</thi', '</thinking>Hi', 'Use </think> to close.', '<think>a</think>b', '```\n</think>\n```'])(

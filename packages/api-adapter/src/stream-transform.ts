@@ -212,7 +212,6 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
   };
 
   const thinkCloser = createLeakedThinkCloserFilter();
-  let sawReasoningOrTool = false;
   const emitText = (delta: string): void => {
     if (delta.length === 0) return;
     emitStart(parser.getId(), parser.getModel());
@@ -220,16 +219,14 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
   };
 
   const parser = createChatStreamParser({
-    onText(delta, withToolCall) {
-      emitText(thinkCloser.push(delta, sawReasoningOrTool || withToolCall));
+    onText(delta) {
+      emitText(thinkCloser.push(delta));
     },
     onReasoning(delta) {
-      if (hasReasoningText(delta)) sawReasoningOrTool = true;
       emitStart(parser.getId(), parser.getModel());
       emitted.push({ type: 'reasoning_delta', delta });
     },
     onToolCallStart(index, id, name) {
-      sawReasoningOrTool = true;
       emitText(thinkCloser.flush(true));
       emitStart(parser.getId(), parser.getModel());
       emitted.push({ type: 'tool_call_start', index, id, name });

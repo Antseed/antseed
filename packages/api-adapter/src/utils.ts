@@ -1012,8 +1012,7 @@ export interface ChatStreamFinishInfo {
 }
 
 export interface ChatStreamCallbacks {
-  /** `withToolCall`: the same delta carries a tool call, reported after its text. */
-  onText(delta: string, withToolCall: boolean): void;
+  onText(delta: string): void;
   onReasoning?(delta: string): void;
   onToolCallStart(index: number, id: string, name: string): void;
   onToolCallDelta(index: number, id: string, argumentsDelta: string): void;
@@ -1026,27 +1025,27 @@ export interface ChatStreamCallbacks {
 const LEAKED_THINK_CLOSERS = ['</mm:think>', '</think>'];
 
 /**
- * Removes a closing think tag that opens a Chat Completions answer: some sellers send the model's reasoning
- * apart but leave the tag that ended it in `content`. A tag nothing follows is the answer itself, so `push`
- * holds it back until more text comes, and removes it only from an answer that had reasoning or a tool call
- * before (`leaked`). `flush` gives up what is held: without the tag beside a tool call, else as it came.
+ * Removes a closing think tag that opens a Chat Completions answer: some sellers cut the model's reasoning
+ * off but leave the tag that ended it in `content`. A tag nothing follows is the answer itself, so `push`
+ * holds it back until more text comes. `flush` gives up what is held: without the tag beside a tool call,
+ * else as it came.
  */
 export function createLeakedThinkCloserFilter(): {
-  push(delta: string, leaked: boolean): string;
+  push(delta: string): string;
   flush(toolCalled: boolean): string;
 } {
   let held = '';
   let settled = false;
   const closerOf = (text: string): string | undefined => LEAKED_THINK_CLOSERS.find((tag) => text.startsWith(tag));
   return {
-    push(delta, leaked) {
+    push(delta) {
       if (settled) return delta;
       const text = held + delta;
       const closer = closerOf(text);
       settled = closer ? text.trimEnd() !== closer : !LEAKED_THINK_CLOSERS.some((tag) => tag.startsWith(text));
       held = settled ? '' : text;
       if (!settled) return '';
-      return closer && leaked ? text.slice(closer.length) : text;
+      return closer ? text.slice(closer.length) : text;
     },
     flush(toolCalled) {
       const text = held;
@@ -1164,7 +1163,7 @@ export function createChatStreamParser(
         const deltaToolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
         if (textDelta.length > 0 || deltaToolCalls.length > 0) flushHeldReasoning();
         if (textDelta.length > 0) {
-          callbacks.onText(textDelta, deltaToolCalls.length > 0);
+          callbacks.onText(textDelta);
         }
 
         for (const tcRaw of deltaToolCalls) {

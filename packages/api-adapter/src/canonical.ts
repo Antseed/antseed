@@ -977,8 +977,7 @@ export function normalizeOpenAIChatResponseBody(
   const thinkCloser = createLeakedThinkCloserFilter();
   // A refusal is the model's answer: it is carried as text, as a streamed one is.
   const content = toStringContent(message.content) + (typeof message.refusal === 'string' ? message.refusal : '');
-  const text = thinkCloser.push(content, hasReasoningText(reasoning) || toolCalls.length > 0)
-    + thinkCloser.flush(toolCalls.length > 0);
+  const text = thinkCloser.push(content) + thinkCloser.flush(toolCalls.length > 0);
   const output: CanonicalOutputItem[] = [];
   if (text.length > 0) {
     output.push({ type: 'text', text, phase: toolCalls.length > 0 ? 'commentary' : undefined });
