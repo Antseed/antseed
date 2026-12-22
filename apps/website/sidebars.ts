@@ -23,12 +23,14 @@ const sidebars: SidebarsConfig = {
       items: [
         'gateway/overview',
         'gateway/server',
+        'gateway/docker',
         'gateway/migrate',
         'gateway/sign-in',
         'gateway/models',
         'gateway/chat',
         'gateway/funding',
         'gateway/budgets',
+        'gateway/alerts',
         'gateway/routing',
         'gateway/api',
         'gateway/activity',
@@ -94,6 +96,20 @@ const sidebars: SidebarsConfig = {
     },
     {
       type: 'category',
+      label: 'Local AI',
+      className: 'sidebar-icon sidebar-icon--local-ai',
+      collapsible: true,
+      collapsed: true,
+      items: [
+        'local-ai/overview',
+        'local-ai/mac-app',
+        'local-ai/worker',
+        'local-ai/run-a-pool',
+        'local-ai/privacy',
+      ],
+    },
+    {
+      type: 'category',
       label: 'Model Verification',
       className: 'sidebar-icon sidebar-icon--verify',
       collapsible: true,
@@ -147,16 +163,6 @@ const sidebars: SidebarsConfig = {
         'reference/flags',
         'reference/contracts',
         'reference/faq',
-      ],
-    },
-    {
-      type: 'category',
-      label: 'Papers',
-      className: 'sidebar-icon sidebar-icon--papers',
-      collapsible: true,
-      collapsed: true,
-      items: [
-        'lightpaper',
       ],
     },
     {

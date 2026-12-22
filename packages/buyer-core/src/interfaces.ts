@@ -25,6 +25,17 @@ import type {
 /** Minimum transport surface the muxes need: raw frame bytes out. */
 export interface FrameSender {
   send(data: Uint8Array): void;
+  /**
+   * For a sender that produces data in a loop: undefined when it may send more,
+   * else a promise that resolves once the peer has read enough of what it was
+   * sent. Never rejects. A transport without it never asks a sender to wait.
+   */
+  whenWritable?(): Promise<void> | undefined;
+  /**
+   * Resolves true once everything sent so far has left this machine, false when
+   * the connection ends first. Never rejects.
+   */
+  whenFlushed?(): Promise<boolean>;
 }
 
 /** Connection surface used by the buyer request/payment machinery. */

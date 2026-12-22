@@ -1,0 +1,8 @@
+{
+  "name": "pr-guard-deps",
+  "private": true,
+  "description": "The YAML parser scripts/pr-guard.mjs reads pnpm files with, pinned with its integrity in package-lock.json. Install with: npm ci --prefix scripts/pr-guard --ignore-scripts",
+  "dependencies": {
+    "yaml": "2.9.1"
+  }
+}

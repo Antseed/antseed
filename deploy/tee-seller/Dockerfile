@@ -37,15 +37,21 @@ LABEL org.opencontainers.image.title="antseed-tee-seller" \
 # token shows them to buyers, who check them against the same rules) and can't replace the
 # command. The operator may send the container's output to Cloud Logging: the seller runs in
 # content-free mode (launch.mjs), so its logs hold no prompts or answers, nor upstream error text about a request.
-LABEL "tee.launch_policy.allow_env_override"="ANTSEED_TEE_PEER_ID,ANTSEED_BASE_RPC_URL,ANTSEED_SELLER_CONFIG_JSON,ANTSEED_GCP_SECRETS,ANTSEED_GCP_STATE,OPENAI_BODY_INJECT_JSON,ANTSEED_VERIFIER_PROVIDER_ADAPTER,ANTSEED_VERIFIER_PROVIDER_EVIDENCE_URL,ANTSEED_VERIFIER_PROVIDER_TEE_FIELD,ANTSEED_VERIFIER_PROVIDER_GPU_FIELD,ANTSEED_VERIFIER_PROVIDER_CLAIMS_FIELD,ANTSEED_VERIFIER_PROVIDER_BINDING_SCHEME,ANTSEED_VERIFIER_PROVIDER_BINDING_PUBKEY_FIELD" \
+LABEL "tee.launch_policy.allow_env_override"="ANTSEED_TEE_PEER_ID,ANTSEED_BASE_RPC_URL,ANTSEED_BASE_FALLBACK_RPC_URLS,ANTSEED_SELLER_CONFIG_JSON,ANTSEED_GCP_SECRETS,ANTSEED_GCP_STATE,OPENAI_BODY_INJECT_JSON,ANTSEED_VERIFIER_PROVIDER_ADAPTER,ANTSEED_VERIFIER_PROVIDER_EVIDENCE_URL,ANTSEED_VERIFIER_PROVIDER_TEE_FIELD,ANTSEED_VERIFIER_PROVIDER_GPU_FIELD,ANTSEED_VERIFIER_PROVIDER_CLAIMS_FIELD,ANTSEED_VERIFIER_PROVIDER_BINDING_SCHEME,ANTSEED_VERIFIER_PROVIDER_BINDING_PUBKEY_FIELD" \
       "tee.launch_policy.allow_cmd_override"="false" \
       "tee.launch_policy.log_redirect"="always"
 COPY --from=build /out/ /
 COPY launch.mjs state.mjs /home/nonroot/
+# The MALLOC_ settings make glibc give freed request buffers back to the OS. Without them a busy
+# seller's memory stays at the highest point traffic ever pushed it to. They are set here because
+# the operator can't: buyers reject any other variable in the app compose or launch policy.
 ENV HOME=/home/nonroot \
     NODE_ENV=production \
     ANTSEED_NO_UPDATE_CHECK=1 \
-    ANTSEED_VERIFIER_SDKS=antseed-verifier
+    ANTSEED_VERIFIER_SDKS=antseed-verifier \
+    MALLOC_ARENA_MAX=2 \
+    MALLOC_MMAP_THRESHOLD_=131072 \
+    MALLOC_TRIM_THRESHOLD_=131072
 USER 65532:65532
 VOLUME ["/var/lib/antseed"]
 # Signaling (TCP) and DHT (UDP). Google Confidential Space blocks every inbound port the image

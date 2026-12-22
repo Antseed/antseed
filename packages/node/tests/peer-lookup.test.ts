@@ -1,5 +1,9 @@
-import { describe, it, expect, vi } from 'vitest';
-import { PeerLookup, type LookupConfig } from '../src/discovery/peer-lookup.js';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { Wallet } from 'ethers';
+import { DEFAULT_LOOKUP_CONFIG, PeerLookup, type LookupConfig } from '../src/discovery/peer-lookup.js';
+import { HttpMetadataResolver } from '../src/discovery/http-metadata-resolver.js';
+import { encodeMetadataForSigning } from '../src/discovery/metadata-codec.js';
+import { signData } from '../src/p2p/identity.js';
 import {
   ANTSEED_WILDCARD_TOPIC,
   SUBNET_COUNT,
@@ -181,6 +185,61 @@ describe('PeerLookup', () => {
       { count: 1, phase: 'subnet', subnet: 7 },
     ]);
     expect(results).toHaveLength(2);
+  });
+
+  it('findAllExhaustive fetches an endpoint once when the wildcard and its subnet both return it', async () => {
+    const peer: PeerEndpoint = { host: '10.0.3.1', port: 6882 };
+    const wildcardHashHex = topicToInfoHash(ANTSEED_WILDCARD_TOPIC).toString('hex');
+    const subnet3HashHex = topicToInfoHash(subnetTopic(3)).toString('hex');
+    const lookup = vi.fn(async (hash: Buffer) => {
+      const hex = hash.toString('hex');
+      return hex === wildcardHashHex || hex === subnet3HashHex ? [peer] : [] as PeerEndpoint[];
+    });
+    const resolve = vi.fn(async () => buildMetadata());
+    const peerLookup = new PeerLookup({
+      dht: { lookup } as unknown as DHTNode,
+      metadataResolver: { resolve },
+      requireValidSignature: false,
+      allowStaleMetadata: true,
+      maxAnnouncementAgeMs: 60_000,
+      maxResults: 1000,
+    });
+
+    const results = await peerLookup.findAllExhaustive(() => undefined);
+
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(results).toHaveLength(1);
+  });
+
+  it('findAllExhaustive looks up every subnet without waiting for slow metadata fetches', async () => {
+    const peer: PeerEndpoint = { host: '10.99.99.1', port: 6882 };
+    const wildcardHashHex = topicToInfoHash(ANTSEED_WILDCARD_TOPIC).toString('hex');
+    const lookup = vi.fn(async (hash: Buffer) => (hash.toString('hex') === wildcardHashHex ? [peer] : [] as PeerEndpoint[]));
+    let releaseMetadata!: () => void;
+    const metadataGate = new Promise<void>((resolveGate) => { releaseMetadata = resolveGate; });
+    const resolve = vi.fn(async () => {
+      await metadataGate;
+      return buildMetadata();
+    });
+    const peerLookup = new PeerLookup({
+      dht: { lookup } as unknown as DHTNode,
+      metadataResolver: { resolve },
+      requireValidSignature: false,
+      allowStaleMetadata: true,
+      maxAnnouncementAgeMs: 60_000,
+      maxResults: 1000,
+    });
+    const partials: string[] = [];
+
+    const sweep = peerLookup.findAllExhaustive((batch, context) => {
+      partials.push(`${context.phase}:${batch.length}`);
+    });
+    await vi.waitFor(() => expect(lookup).toHaveBeenCalledTimes(SUBNET_COUNT + 1));
+    expect(partials).toEqual([]);
+    releaseMetadata();
+
+    expect(await sweep).toHaveLength(1);
+    expect(partials).toEqual(['wildcard:1']);
   });
 
   it('findAllExhaustive queries the exact set of subnet + wildcard topics announcer-side advertises', async () => {
@@ -429,5 +488,186 @@ describe('PeerLookup', () => {
     expect(results[0]?.host).toBe('34.134.97.133');
     expect(results[0]?.port).toBe(6882);
     expect(results[0]?.metadata.publicAddress).toBe('34.27.100.162:6882');
+  });
+});
+
+function buildSignedMetadata(
+  wallet: Wallet,
+  overrides?: Partial<PeerMetadata>,
+): PeerMetadata {
+  const peerId = wallet.address.slice(2).toLowerCase() as PeerMetadata['peerId'];
+  const metadata = buildMetadata({
+    peerId,
+    signature: '',
+    ...overrides,
+  });
+  const sig = signData(wallet, encodeMetadataForSigning(metadata));
+  metadata.signature = Buffer.from(sig).toString('hex');
+  return metadata;
+}
+
+describe('PeerLookup metadata freshness', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('rejects stale signed metadata replayed with a forged matching HTTP Date header', async () => {
+    vi.useFakeTimers();
+    const nowMs = new Date('2026-06-01T12:00:00.000Z').getTime();
+    vi.setSystemTime(nowMs);
+
+    const wallet = Wallet.createRandom();
+    const staleTimestamp = nowMs - 24 * 60 * 60 * 1000;
+    const staleSigned = buildSignedMetadata(wallet, { timestamp: staleTimestamp });
+    const forgedDateHeader = new Date(staleTimestamp + 1_000).toUTCString();
+
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(staleSigned), {
+      status: 200,
+      headers: {
+        'content-type': 'application/json',
+        date: forgedDateHeader,
+      },
+    })));
+
+    const endpoint: PeerEndpoint = { host: '203.0.113.10', port: 6882 };
+    const metadataResolver = new HttpMetadataResolver({ timeoutMs: 1_000, failureCooldownMs: 0 });
+    const peerLookup = new PeerLookup({
+      ...DEFAULT_LOOKUP_CONFIG,
+      dht: { lookup: vi.fn(async () => [endpoint]) } as unknown as DHTNode,
+      metadataResolver,
+      requireValidSignature: true,
+      allowStaleMetadata: false,
+    });
+
+    const resolved = await metadataResolver.resolve(endpoint);
+    expect(resolved).not.toBeNull();
+    const freshness = peerLookup.getMetadataFreshness(resolved!);
+    expect(freshness.stale).toBe(true);
+    expect(freshness.reference).toBe('client');
+    expect(freshness.ageMs).toBe(24 * 60 * 60 * 1000);
+    expect(freshness.clockSkewSuspected).toBe(true);
+    expect(peerLookup.isStale(resolved!)).toBe(true);
+
+    const results = await peerLookup.findByPeerId(staleSigned.peerId);
+    expect(results).toEqual([]);
+  });
+
+  it('rejects future-dated signed metadata beyond the clock-skew tolerance', async () => {
+    vi.useFakeTimers();
+    const nowMs = new Date('2026-06-01T12:00:00.000Z').getTime();
+    vi.setSystemTime(nowMs);
+
+    const wallet = Wallet.createRandom();
+    const futureTimestamp = nowMs + 60 * 60 * 1000;
+    const futureSigned = buildSignedMetadata(wallet, { timestamp: futureTimestamp });
+    const forgedDateHeader = new Date(futureTimestamp + 1_000).toUTCString();
+
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(futureSigned), {
+      status: 200,
+      headers: {
+        'content-type': 'application/json',
+        date: forgedDateHeader,
+      },
+    })));
+
+    const endpoint: PeerEndpoint = { host: '203.0.113.11', port: 6882 };
+    const metadataResolver = new HttpMetadataResolver({ timeoutMs: 1_000, failureCooldownMs: 0 });
+    const peerLookup = new PeerLookup({
+      ...DEFAULT_LOOKUP_CONFIG,
+      dht: { lookup: vi.fn(async () => [endpoint]) } as unknown as DHTNode,
+      metadataResolver,
+      requireValidSignature: true,
+      allowStaleMetadata: false,
+    });
+
+    const withoutDate = { ...futureSigned, resolvedAtMs: nowMs };
+    expect(peerLookup.getMetadataFreshness(withoutDate)).toMatchObject({
+      stale: true,
+      reference: 'client',
+      ageMs: -60 * 60 * 1000,
+      clockSkewSuspected: false,
+    });
+    expect(peerLookup.isStale(withoutDate)).toBe(true);
+
+    const resolved = await metadataResolver.resolve(endpoint);
+    expect(resolved).not.toBeNull();
+    expect(peerLookup.getMetadataFreshness(resolved!)).toMatchObject({
+      stale: true,
+      reference: 'client',
+      ageMs: -60 * 60 * 1000,
+      clockSkewSuspected: true,
+    });
+
+    const results = await peerLookup.findByPeerId(futureSigned.peerId);
+    expect(results).toEqual([]);
+  });
+
+  it('accepts fresh metadata within bounds and enforces exact age and future-skew boundaries', async () => {
+    vi.useFakeTimers();
+    const nowMs = new Date('2026-06-01T12:00:00.000Z').getTime();
+    vi.setSystemTime(nowMs);
+
+    const maxAgeMs = 30 * 60 * 1000;
+    const maxSkewMs = 5 * 60 * 1000;
+    const wallet = Wallet.createRandom();
+    const endpoint: PeerEndpoint = { host: '203.0.113.12', port: 6882 };
+
+    const freshWithSkewedDate = buildSignedMetadata(wallet, {
+      timestamp: nowMs - 10_000,
+      resolvedAtMs: nowMs,
+      serverDateMs: nowMs - 2 * 60 * 60 * 1000,
+    });
+    const peerLookup = new PeerLookup({
+      ...DEFAULT_LOOKUP_CONFIG,
+      dht: { lookup: vi.fn(async () => [endpoint]) } as unknown as DHTNode,
+      metadataResolver: { resolve: vi.fn(async () => freshWithSkewedDate) },
+      requireValidSignature: true,
+      allowStaleMetadata: false,
+      maxAnnouncementAgeMs: maxAgeMs,
+      maxClientServerClockSkewMs: maxSkewMs,
+    });
+
+    expect(peerLookup.getMetadataFreshness(freshWithSkewedDate)).toMatchObject({
+      stale: false,
+      reference: 'client',
+      ageMs: 10_000,
+      clockSkewSuspected: true,
+    });
+    expect(await peerLookup.findByPeerId(freshWithSkewedDate.peerId)).toHaveLength(1);
+
+    expect(peerLookup.isStale(buildMetadata({ timestamp: nowMs - maxAgeMs, resolvedAtMs: nowMs }))).toBe(false);
+    expect(peerLookup.isStale(buildMetadata({ timestamp: nowMs - maxAgeMs - 1, resolvedAtMs: nowMs }))).toBe(true);
+    expect(peerLookup.isStale(buildMetadata({ timestamp: nowMs + maxSkewMs, resolvedAtMs: nowMs }))).toBe(false);
+    expect(peerLookup.isStale(buildMetadata({ timestamp: nowMs + maxSkewMs + 1, resolvedAtMs: nowMs }))).toBe(true);
+    expect(peerLookup.isStale(buildMetadata({ timestamp: Number.NaN, resolvedAtMs: nowMs }))).toBe(true);
+  });
+
+  it('treats non-finite and non-number metadata timestamps as stale', () => {
+    const nowMs = new Date('2026-06-01T12:00:00.000Z').getTime();
+    const peerLookup = new PeerLookup({
+      ...DEFAULT_LOOKUP_CONFIG,
+      dht: { lookup: vi.fn(async () => []) } as unknown as DHTNode,
+      metadataResolver: { resolve: vi.fn(async () => null) },
+      requireValidSignature: false,
+      allowStaleMetadata: false,
+    });
+
+    for (const badTimestamp of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      String(nowMs),
+      null,
+      undefined,
+    ]) {
+      const freshness = peerLookup.getMetadataFreshness(
+        buildMetadata({ timestamp: badTimestamp as unknown as number, resolvedAtMs: nowMs }),
+      );
+      expect(freshness.stale).toBe(true);
+      expect(freshness.reference).toBe('client');
+      expect(Number.isNaN(freshness.ageMs)).toBe(true);
+    }
   });
 });

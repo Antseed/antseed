@@ -4,6 +4,7 @@ import type { DHTNode } from "./dht-node.js";
 import { capabilityTopic, sellerTopics, topicToInfoHash } from "./dht-node.js";
 import type { PeerOffering } from "../types/capability.js";
 import type { DomainVerificationClaim, DomainVerificationMethod, GithubVerificationClaim, PeerMetadata, PeerVerifications, ProviderAnnouncement, ServiceCapabilities, ServiceHealth, ServicePerformance } from "./peer-metadata.js";
+import type { ProviderPricingMatrixEntry } from "@antseed/protocol/peer-pricing";
 import { METADATA_VERSION } from "./peer-metadata.js";
 import {
   MAX_DOMAIN_LENGTH,
@@ -61,23 +62,14 @@ export interface AnnouncerConfig {
     /** Runtime availability predicate. Unavailable providers are omitted. */
     isAvailable?: () => boolean;
     /** Per-instance pricing. Takes precedence over the shared pricing Map. */
-    pricing?: {
-      defaults: { inputUsdPerMillion: number; outputUsdPerMillion: number; cachedInputUsdPerMillion?: number };
-      services?: Record<string, { inputUsdPerMillion: number; outputUsdPerMillion: number; cachedInputUsdPerMillion?: number }>;
-    };
+    pricing?: ProviderPricingMatrixEntry;
   }>;
   displayName?: string;
   publicAddress?: string;
   /** External ownership claims to include in signed metadata for client verification. */
   verifications?: PeerVerifications;
   region: string;
-  pricing: Map<
-    string,
-    {
-      defaults: { inputUsdPerMillion: number; outputUsdPerMillion: number };
-      services?: Record<string, { inputUsdPerMillion: number; outputUsdPerMillion: number }>;
-    }
-  >;
+  pricing: Map<string, ProviderPricingMatrixEntry>;
   offerings?: PeerOffering[];
   stakeAmountUSDC?: number;
   paymentsEnabled?: boolean;
@@ -127,18 +119,18 @@ export class PeerAnnouncer {
   private stopped = false;
   private readonly loadMap: Map<string, number> = new Map();
   private _latestMetadata: PeerMetadata | null = null;
-  /** Monotonic build ids so a slow, older build never overwrites newer metadata. */
-  private _buildSeq = 0;
-  private _appliedBuildSeq = 0;
   /** One signed document per served metadata version. */
   private _signedByVersion = new Map<number, PeerMetadata>();
+  /** Order in which snapshots were taken, and the one served. */
+  private _snapshotSeq = 0;
+  private _storedSeq = 0;
 
   constructor(config: AnnouncerConfig) {
     this.config = config;
   }
 
   async announce(): Promise<void> {
-    await this._buildAndStore(true);
+    this._storeSigned(await this._buildSignedMetadata(true));
 
     const failures = await this._announceTopics();
     if (failures > 0) {
@@ -154,18 +146,13 @@ export class PeerAnnouncer {
    * Useful for high-frequency fields like current provider load.
    */
   async refreshMetadata(): Promise<void> {
-    await this._buildAndStore(false);
+    this._storeSigned(await this._buildSignedMetadata(false));
   }
 
-  private async _buildAndStore(includeOnChainReputation: boolean): Promise<void> {
-    const seq = ++this._buildSeq;
-    const signed = await this._buildSignedMetadata(includeOnChainReputation);
-    if (seq < this._appliedBuildSeq) return;
-    this._appliedBuildSeq = seq;
-    this._storeSigned(signed);
-  }
-
-  private _storeSigned(signed: Map<number, PeerMetadata>): void {
+  /** Serve `signed` unless a newer snapshot is already served: an older build never replaces it. */
+  private _storeSigned({ seq, signed }: { seq: number; signed: Map<number, PeerMetadata> }): void {
+    if (seq < this._storedSeq) return;
+    this._storedSeq = seq;
     this._signedByVersion = signed;
     this._latestMetadata = signed.get(Math.max(...signed.keys())) ?? null;
   }
@@ -300,7 +287,38 @@ export class PeerAnnouncer {
     };
   }
 
-  private async _buildSignedMetadata(includeOnChainReputation = true): Promise<Map<number, PeerMetadata>> {
+  /**
+   * The seller's on-chain channel stats, or null when they are not read this
+   * cycle (a refresh reuses the last ones). Empty when the lookup fails.
+   */
+  private async _onChainReputation(): Promise<{ channelCount?: number; ghostCount?: number } | null> {
+    if (!this.config.paymentsEnabled || !this.config.channelsClient || !this.config.stakingClient) return null;
+    try {
+      // When the peer is fronted by a seller contract (e.g. DiemStakingProxy),
+      // the on-chain seller is the proxy — stake and channel stats live under
+      // that address, not the peer's wallet.
+      const rawSellerAddress = this.config.sellerContract?.sellerContract
+        ?? this.config.identity.wallet.address;
+      const sellerAddress = getAddress(
+        rawSellerAddress.startsWith("0x") ? rawSellerAddress : "0x" + rawSellerAddress,
+      );
+      const agentId = await this.config.stakingClient.getAgentId(sellerAddress);
+      const stats = await this.config.channelsClient.getAgentStats(agentId);
+      return { channelCount: stats.channelCount, ghostCount: stats.ghostCount };
+    } catch {
+      // Channels/staking contract lookup failed — skip on-chain stats for this cycle
+      return {};
+    }
+  }
+
+  /**
+   * Sign a snapshot of the current metadata. The on-chain reads come first and
+   * the snapshot after them, with nothing awaited in between: providers that
+   * change while the reads are pending (a pool's first worker joins) are in it.
+   */
+  private async _buildSignedMetadata(includeOnChainReputation = true): Promise<{ seq: number; signed: Map<number, PeerMetadata> }> {
+    const reputation = includeOnChainReputation ? await this._onChainReputation() : null;
+    const seq = ++this._snapshotSeq;
     const providers: ProviderAnnouncement[] = this.config.providers
       .filter((provider) => provider.isAvailable?.() !== false)
       .map((p) => {
@@ -349,36 +367,18 @@ export class PeerAnnouncer {
 
     const capabilities = builtinPeerCapabilities(this.config.relaysSweeps === true);
     if (this.config.capabilities && this.config.capabilities.length > 0) {
-      capabilities.push(...this.config.capabilities);
+      // Duplicates fail metadata validation.
+      for (const capability of this.config.capabilities) {
+        if (!capabilities.includes(capability)) capabilities.push(capability);
+      }
     }
 
     const timestamp = Date.now();
-    let onChainChannelCount: number | undefined;
-    let onChainGhostCount: number | undefined;
     const verifications = this._normalizedVerifications();
-
-    if (this.config.paymentsEnabled) {
-      if (includeOnChainReputation && this.config.channelsClient && this.config.stakingClient) {
-        try {
-          // When the peer is fronted by a seller contract (e.g. DiemStakingProxy),
-          // the on-chain seller is the proxy — stake and channel stats live under
-          // that address, not the peer's wallet.
-          const rawSellerAddress = this.config.sellerContract?.sellerContract
-            ?? this.config.identity.wallet.address;
-          const sellerAddress = getAddress(
-            rawSellerAddress.startsWith("0x") ? rawSellerAddress : "0x" + rawSellerAddress,
-          );
-          const agentId = await this.config.stakingClient.getAgentId(sellerAddress);
-          const stats = await this.config.channelsClient.getAgentStats(agentId);
-          onChainChannelCount = stats.channelCount;
-          onChainGhostCount = stats.ghostCount;
-        } catch {
-          // Channels/staking contract lookup failed — skip on-chain stats for this cycle
-        }
-      } else {
-        onChainChannelCount = this._latestMetadata?.onChainChannelCount;
-        onChainGhostCount = this._latestMetadata?.onChainGhostCount;
-      }
+    let { channelCount: onChainChannelCount, ghostCount: onChainGhostCount } = reputation ?? {};
+    if (this.config.paymentsEnabled && !reputation) {
+      onChainChannelCount = this._latestMetadata?.onChainChannelCount;
+      onChainGhostCount = this._latestMetadata?.onChainGhostCount;
     }
 
     const sellerContract = this._normalizedSellerContract();
@@ -413,7 +413,7 @@ export class PeerAnnouncer {
     }
     if (signed.size === 0) throw new Error(`Invalid metadata snapshot: ${failures.join("; ")}`);
     if (failures.length > 0) debugWarn(`[Announcer] Metadata version not served: ${failures.join("; ")}`);
-    return signed;
+    return { seq, signed };
   }
 
   private _signAndValidateMetadata(metadata: PeerMetadata): PeerMetadata {
