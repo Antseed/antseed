@@ -1400,7 +1400,10 @@ export class AntseedNode extends EventEmitter {
         results,
       });
       peer.verificationResults = results;
-      applyTrust(peer);
+      // Until the chain read answers, identity points alone would score the seller too low.
+      if (!this._trustSignalsClient || peer.onChainStatsFetchedAt !== undefined || this._onChainStatsCache.get(peer.peerId)?.signals === null) {
+        applyTrust(peer);
+      }
       return peer;
     } catch (err) {
       debugWarn(`[Node] External verification failed for ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
@@ -1593,10 +1596,8 @@ export class AntseedNode extends EventEmitter {
       // A changed seller contract resolves to another address: read again.
       const cacheTtlMs = cached?.signals ? ON_CHAIN_STATS_TTL_MS : ON_CHAIN_STATS_MISS_TTL_MS;
       if (cached && cached.sellerContract === sellerContractOf(p) && nowMs - cached.fetchedAt < cacheTtlMs) {
-        if (cached.signals) {
-          applyTrustSignals(p, cached.signals, cached.fetchedAt);
-          peersWithCompleteStats.add(p);
-        }
+        if (cached.signals) applyTrustSignals(p, cached.signals, cached.fetchedAt);
+        peersWithCompleteStats.add(p);
         continue;
       }
       toResolve.push(p);
@@ -1637,6 +1638,7 @@ export class AntseedNode extends EventEmitter {
         peersWithCompleteStats.add(p);
       } else if (unregistered.has(address)) {
         this._onChainStatsCache.set(p.peerId, { signals: null, fetchedAt, sellerContract: sellerContractOf(p) });
+        peersWithCompleteStats.add(p);
       } else {
         // The read failed (e.g. a throttled call): nothing is cached, so the
         // next pass retries it, and a previous snapshot is still shown.

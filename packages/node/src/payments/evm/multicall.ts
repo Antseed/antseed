@@ -31,7 +31,7 @@ function contractRevert(error: unknown): boolean {
 export async function multicallRead(
   provider: AbstractProvider,
   requests: MulticallRequest[],
-  options: { chunkSize?: number; concurrency?: number; address?: string; blockTag?: number | string; /** Skip the `eth_getCode` probe; the caller knows Multicall3 is deployed. */ assumeDeployed?: boolean } = {},
+  options: { chunkSize?: number; concurrency?: number; address?: string; blockTag?: number | string; /** Skip the `eth_getCode` probe; the caller knows whether Multicall3 is deployed. */ assumeDeployed?: boolean } = {},
 ): Promise<Array<unknown[] | null>> {
   if (requests.length === 0) return [];
   const chunkSize = options.chunkSize ?? 80;
@@ -41,7 +41,9 @@ export async function multicallRead(
   }
   const multicall = new Contract(options.address ?? MULTICALL3_ADDRESS, MULTICALL3_ABI, provider);
   const results: Array<unknown[] | null> = new Array(requests.length).fill(null);
-  const code = options.assumeDeployed ? '0x1' : await provider.getCode(options.address ?? MULTICALL3_ADDRESS, options.blockTag);
+  const code = options.assumeDeployed === undefined
+    ? await provider.getCode(options.address ?? MULTICALL3_ADDRESS, options.blockTag)
+    : options.assumeDeployed ? '0x1' : '0x';
   let stopped = false;
   const parallel = async (offsets: number[], read: (offset: number) => Promise<void>): Promise<void> => {
     await Promise.all(Array.from({ length: Math.min(concurrency, offsets.length) }, async () => {
@@ -107,8 +109,8 @@ export async function multicallRead(
 /**
  * A `multicallRead` bound to `provider` that probes for Multicall3 once
  * instead of on every call (a failed probe is retried on the next read).
- * Without Multicall3 it reads each call on its own, and any failure, revert
- * or RPC error, yields `null` for that call.
+ * A reverting call yields `null`; an RPC error, also in the probe, rejects the
+ * whole read, so callers never mistake a partial read for a complete one.
  */
 export function createCachedMulticallReader(
   provider: AbstractProvider,
@@ -118,19 +120,11 @@ export function createCachedMulticallReader(
     if (requests.length === 0) return [];
     deployed ??= provider.getCode(MULTICALL3_ADDRESS).then(
       (code) => code !== '0x',
-      () => {
+      (error) => {
         deployed = undefined;
-        return false;
+        throw error;
       },
     );
-    if (await deployed) return multicallRead(provider, requests, { assumeDeployed: true });
-    return Promise.all(requests.map(async (request) => {
-      try {
-        const data = await provider.call({ to: request.target, data: request.iface.encodeFunctionData(request.method, request.args ?? []) });
-        return [...request.iface.decodeFunctionResult(request.method, data)];
-      } catch {
-        return null;
-      }
-    }));
+    return multicallRead(provider, requests, { assumeDeployed: await deployed });
   };
 }
