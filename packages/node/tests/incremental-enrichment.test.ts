@@ -357,42 +357,37 @@ describe('AntseedNode incremental discovery enrichment', () => {
   });
 
   it.each([
-    { chain: 'failing', identityFirst: false, chainFirst: false },
-    { chain: 'failing, unregistered under another seller contract', identityFirst: false, chainFirst: false },
-    { chain: 'failing, unregistered too long ago', identityFirst: false, chainFirst: false },
-    { chain: 'unregistered', identityFirst: false, chainFirst: true },
-    { chain: 'not configured', identityFirst: true, chainFirst: true },
-  ])('scores a verified identity alone only once no chain read is missing (chain reads: $chain)', async ({ chain, ...scored }) => {
+    { chain: 'failing, never answered', scoredFrom: undefined },
+    { chain: 'failing, answered before', scoredFrom: 'chain and identity' },
+    { chain: 'unregistered', scoredFrom: 'identity' },
+    { chain: 'not configured', scoredFrom: 'identity' },
+  ])('scores a new peer object after an identity check (chain reads: $chain)', async ({ chain, scoredFrom }) => {
+    const node = new AntseedNode({ role: 'buyer' });
     const now = Date.now();
-    const proofFetch = vi.spyOn(publicJson, 'fetchPublicProof').mockImplementation(async () => new Response(JSON.stringify({
-      type: GITHUB_VERIFICATION_PROOF_TYPE, peerId: makePeer().peerId, username: 'octocat',
+    const peer = makePeer();
+    peer.metadata = {
+      peerId: peer.peerId, version: 10, providers: [], region: 'unknown', timestamp: now, signature: '00'.repeat(65),
+      verifications: { github: [{ username: 'octocat', repository: 'proof' }] },
+    };
+    (node as any)._identityHistoryCollector = { collect: async () => ({
+      version: 1,
+      identities: [{
+        kind: 'github', claim: 'octocat', identityId: 'github:42', status: 'available', fetchedAtMs: now,
+        createdAtMs: now - 10 * 365.25 * 86_400_000,
+        projects: [{ id: 1, name: 'project', createdAtMs: now - 4 * 365.25 * 86_400_000, stars: 100, archived: false }],
+      }],
+    }) };
+    if (chain.startsWith('failing')) (node as any)._trustSignalsClient = trustClient(async () => { throw new Error('HTTP 429'); });
+    if (chain.endsWith('before')) (node as any)._onChainStatsCache.set(peer.peerId, { signals: signals(), fetchedAt: now - ON_CHAIN_STATS_TTL_MS, sellerContract: null });
+    if (chain === 'unregistered') (node as any)._trustSignalsClient = trustClient(async () => new Map());
+    const proofFetch = vi.spyOn(publicJson, 'fetchPublicProof').mockResolvedValue(new Response(JSON.stringify({
+      type: GITHUB_VERIFICATION_PROOF_TYPE, peerId: peer.peerId, username: 'octocat',
     }), { status: 200 }));
     try {
-      for (const order of ['identityFirst', 'chainFirst'] as const) {
-        const node = new AntseedNode({ role: 'buyer' });
-        const peer = makePeer();
-        peer.metadata = {
-          peerId: peer.peerId, version: 10, providers: [], region: 'unknown', timestamp: now, signature: '00'.repeat(65),
-          verifications: { github: [{ username: 'octocat', repository: 'proof' }] },
-        };
-        (node as any)._identityHistoryCollector = { collect: vi.fn().mockResolvedValue({
-          version: 1,
-          identities: [{
-            kind: 'github', claim: 'octocat', identityId: 'github:42', status: 'available', fetchedAtMs: now,
-            createdAtMs: now - 10 * 365.25 * 86_400_000,
-            projects: [{ id: 1, name: 'project', createdAtMs: now - 4 * 365.25 * 86_400_000, stars: 100, archived: false }],
-          }],
-        }) };
-        if (chain.startsWith('failing')) (node as any)._trustSignalsClient = trustClient(vi.fn().mockRejectedValue(new Error('HTTP 429')));
-        if (chain === 'unregistered') (node as any)._trustSignalsClient = trustClient(async () => new Map());
-        if (chain.includes('another')) (node as any)._onChainStatsCache.set(peer.peerId, { signals: null, fetchedAt: now, sellerContract: 'b'.repeat(40) });
-        if (chain.includes('too long')) (node as any)._onChainStatsCache.set(peer.peerId, { signals: null, fetchedAt: now - ON_CHAIN_STATS_MISS_TTL_MS, sellerContract: null });
-        if (order === 'chainFirst') await (node as any)._enrichPeersWithOnChainStats([peer]);
-        await (node as any)._verifyExternalClaimsForPeer(peer);
-        if (order === 'identityFirst') await (node as any)._enrichPeersWithOnChainStats([peer]);
-        expect(peer.verificationResults?.verified).toBe(true);
-        expect(typeof peer.onChainReputationScore).toBe(scored[order] ? 'number' : 'undefined');
-      }
+      await (node as any)._enrichPeersWithOnChainStats([peer]);
+      await (node as any)._verifyExternalClaimsForPeer(peer);
+      expect(peer.verificationResults?.verified).toBe(true);
+      expect(peer.trust && (peer.trust.power ? 'chain and identity' : 'identity')).toBe(scoredFrom);
     } finally {
       proofFetch.mockRestore();
     }

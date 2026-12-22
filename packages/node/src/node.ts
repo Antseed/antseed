@@ -1400,11 +1400,8 @@ export class AntseedNode extends EventEmitter {
         results,
       });
       peer.verificationResults = results;
-      // Until the chain read answers, identity points alone would score the seller too low.
-      const cached = this._onChainStatsCache.get(peer.peerId);
-      const unregistered = cached?.signals === null && cached.sellerContract === sellerContractOf(peer)
-        && Date.now() - cached.fetchedAt < ON_CHAIN_STATS_MISS_TTL_MS;
-      if (!this._trustSignalsClient || peer.onChainStatsFetchedAt !== undefined || unregistered) applyTrust(peer);
+      // Until the chain has answered for this peer, identity points alone would score it too low.
+      if (!this._trustSignalsClient || peer.onChainStatsFetchedAt !== undefined || this._onChainStatsCache.has(peer.peerId)) applyTrust(peer);
       return peer;
     } catch (err) {
       debugWarn(`[Node] External verification failed for ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
@@ -1622,14 +1619,12 @@ export class AntseedNode extends EventEmitter {
       this._applyTrust(peers, peersWithCompleteStats);
       return;
     }
-    let signals: Map<string, TrustSignals>;
-    let unregistered: Set<string>;
+    let signals = new Map<string, TrustSignals>();
+    let unregistered = new Set<string>();
     try {
       ({ signals, unregistered } = await client.readWithMisses([...new Set(stale.map((entry) => entry.address))]));
     } catch (err) {
       debugWarn(`[Node] On-chain trust signal read failed: ${err instanceof Error ? err.message : err}`);
-      this._applyTrust(peers, peersWithCompleteStats);
-      return;
     }
     const fetchedAt = Date.now();
     this._pruneOnChainStatsCache(fetchedAt);
