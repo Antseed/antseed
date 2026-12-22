@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { writeSellerFixture } from './fixture.js'
-import { readSellerEventViews, readSellerStatus, resolveSellerDataDir, SellerUsageReader } from './reader.js'
+import { readSellerEventViews, readSellerStatus, resolveSellerDataDir, runningSellerTeeMode, SELLER_STALE_MS, SellerUsageReader } from './reader.js'
 
 const DAY = 86_400_000
 const tempDir = () => mkdtempSync(join(tmpdir(), 'seller-monitor-'))
@@ -118,4 +118,19 @@ test('revenue is the receipts\' unrounded value, not their one-cent floors, and 
   const [day] = (await new SellerUsageReader(60_000).usage(dir, 1, today + 5_000)).days
   assert.equal(day!.requests, 15)
   assert.ok(Math.abs(day!.revenueUsd - 0.004) < 1e-12, `revenue ${day!.revenueUsd}: expected $0.004, not the $0.15 the floored receipts add up to`)
+})
+
+test('the TEE mode a seller records in daemon.state.json is what other processes read back while it runs', async () => {
+  const dir = tempDir()
+  assert.equal(await runningSellerTeeMode(dir), null)
+  for (const teeSeller of [true, false]) {
+    const now = Date.now()
+    writeSellerFixture(dir, { state: { updatedAt: now, teeSeller } })
+    assert.equal(await runningSellerTeeMode(dir, now), teeSeller)
+    // Once the seller has stopped writing it, its recorded mode no longer counts.
+    assert.equal(await runningSellerTeeMode(dir, now + SELLER_STALE_MS), null)
+  }
+  // A seller from before the field records none.
+  writeSellerFixture(dir, { state: { updatedAt: Date.now() } })
+  assert.equal(await runningSellerTeeMode(dir), null)
 })
