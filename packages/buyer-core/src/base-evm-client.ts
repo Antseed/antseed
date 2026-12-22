@@ -450,12 +450,15 @@ export abstract class BaseEvmClient {
           ? poll % NONCE_CHECK_EVERY_POLLS === 0
           : poll >= nonceUsedAtPoll + DROP_CONFIRM_AFTER_POLLS;
         if (nonceCheckDue) {
-          const nonceUsed = await this._nonceUsed(tx);
-          // Read again after the nonce, to not race the tx's mining.
-          const minedMeanwhile = nonceUsed ? await this._minedReceipt(hashes) : null;
-          if (minedMeanwhile) return minedMeanwhile;
-          if (nonceUsed && nonceUsedAtPoll !== null) throw new Error('Transaction was dropped or replaced');
-          nonceUsedAtPoll = nonceUsed ? poll : null;
+          if (await this._nonceUsed(tx)) {
+            // Recheck the receipt after observing that the nonce was used.
+            const minedMeanwhile = await this._minedReceipt(hashes);
+            if (minedMeanwhile) return minedMeanwhile;
+            if (nonceUsedAtPoll !== null) throw new Error('Transaction was dropped or replaced');
+            nonceUsedAtPoll = poll;
+          } else {
+            nonceUsedAtPoll = null;
+          }
         }
         // A replacement can't mine on a used nonce, and sending one would hold up the next receipt read.
         if (speedUp && nonceUsedAtPoll === null && speedUps < MAX_SPEED_UPS && Date.now() - lastSentAt >= SPEED_UP_AFTER_MS) {
