@@ -3,7 +3,7 @@ import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import { call, cast, chainId, firstValue, hasCode, numberValue, sameAddress } from './runtime/chain.mjs';
 import { sourceCommit } from './runtime/exec.mjs';
-import { requireEnvironment } from './runtime/env.mjs';
+import { assertDotEnvMatches, requireEnvironment } from './runtime/env.mjs';
 import { fileExists, readJson } from './runtime/fsx.mjs';
 import { CONTRACTS_ROOT } from './runtime/paths.mjs';
 import { buildForgeContracts, collectDeploymentReceipts, receiptPath, runForgeScript } from './runtime/foundry.mjs';
@@ -104,6 +104,9 @@ const OPTIONAL_WIRING = [
   },
   { env: 'V2_AUDITOR_ROLE_MASK', field: 'auditorRoleMask', parse: parseUintEnv('V2_AUDITOR_ROLE_MASK', MAX_UINT32) },
 ];
+
+/** Every setting the deploy script reads with a default (`vm.envOr`). */
+export const OPTIONAL_ENV = [...OPTIONAL_WIRING.map(({ env }) => env), 'V2_EXPECTED_REWARDS_START_EPOCH'];
 
 /** Solidity contract name → ledger key, in deployment (nonce) order. */
 const CONTRACT_NAMES = {
@@ -575,6 +578,7 @@ const deployPhase = {
   async run(context, mode, environment, observation, wallet) {
     // `out` is the directory the hashes are read from, whatever FOUNDRY_OUT says.
     const env = { ...environment, FOUNDRY_OUT: 'out' };
+    await assertDotEnvMatches(OPTIONAL_ENV, env);
     if (mode === 'broadcast') {
       const hasCheckpoint = await fileExists(context.checkpointFile);
       // Every broadcast, a resume too, builds with its own compiler settings and compares that build before it saves or

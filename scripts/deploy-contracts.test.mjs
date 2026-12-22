@@ -64,13 +64,14 @@ import { keccak256, toUtf8Bytes } from 'ethers';
 import {
   activationRecords as m006ActivationRecords, DEPLOYMENTS as M006_DEPLOYMENTS, expectedConstructorArguments as m006ConstructorArguments,
   migration as m006, parseOptionalWiring as parseM006OptionalWiring,
-  RELEASE as M006_RELEASE, V2_MINTER_ID, wired as m006Wired,
+  OPTIONAL_ENV as M006_OPTIONAL_ENV, RELEASE as M006_RELEASE, V2_MINTER_ID, wired as m006Wired,
 } from './deployments/m006.mjs';
 import {
   activationRecords as m008ActivationRecords, collectReceipts as m008CollectReceipts, DEPLOYMENTS as M008_DEPLOYMENTS, expectedConstructorArguments as m008ConstructorArguments,
   migration as m008, parseWiring as parseM008Wiring, RELEASE as M008_RELEASE, resolveBlockhashStore,
   wired as m008Wired,
 } from './deployments/m008.mjs';
+import { assertDotEnvMatches } from './deployments/runtime/env.mjs';
 import { activationRecords, DEPLOYMENTS, migration as m003, parseBonusBps, rejectAuditorList, RELEASE as M003_RELEASE, verificationOwner } from './deployments/m003.mjs';
 
 const ADDRESS = {
@@ -3025,6 +3026,8 @@ async function m006ObserveFixture(t) {
     if ([...artifactFiles.values()].includes(file)) {
       return JSON.stringify({ deployedBytecode: { object: '0x01', immutableReferences: {} } });
     }
+    // packages/contracts/.env is this folder's, so a developer's own file never reaches these tests.
+    if (file === path.join(CONTRACTS_ROOT, '.env')) return realReadFile(path.join(directory, '.env'), ...args);
     return realReadFile(file, ...args);
   });
   t.mock.method(fsPromises, 'readdir', async (dir, ...args) => {
@@ -3576,6 +3579,91 @@ test('M006 runs its first dry run and rehearsal on a checkout without an artifac
   context = makeContext(8453, 'fresh-dry-run');
   await assert.rejects(executePhases(m006, { mode: 'dry-run', signers: {} }, {}, context), /wrote no simulation/);
   assert.deepEqual(await planOf(), plan);
+});
+
+test('a .env value Forge would use instead of the prepared one is refused by name', async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'antseed-dotenv-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const names = ['CAP', 'LIST', 'FLAG'];
+  const check = (text, env) => {
+    writeFileSync(path.join(directory, '.env'), text);
+    return assertDotEnvMatches(names, env, directory);
+  };
+  await assertDotEnvMatches(names, {}, directory); // No file.
+  await check('CAP=5\nLIST="0xAB, 0xcd"\r\nFLAG=\nOTHER=1\n', { CAP: '5', LIST: '0xab,0xCD' });
+  await assert.rejects(check('CAP=5\n', { CAP: '6' }), /for CAP,/);
+  await assert.rejects(check('export CAP=5\nFLAG=true # on\n', {}), /for CAP, FLAG,/);
+  // Forge takes the first of two lines, Node the last.
+  await assert.rejects(check('CAP=5\nCAP=6\n', { CAP: '6' }), /for CAP,/);
+  // Forge reads a name after a byte order mark and after `export` with a tab; Node misses both.
+  await assert.rejects(check('\uFEFFCAP=5\n', {}), /for CAP,/);
+  await assert.rejects(check('OTHER=1\nexport\tCAP=5\nexport \t FLAG=true\n', {}), /for CAP, FLAG,/);
+  await check('\uFEFFexport\tCAP=5\n', { CAP: '5' });
+});
+
+test('M006 checks every setting its deploy script reads with a default', async () => {
+  const script = await readFile(path.join(CONTRACTS_ROOT, 'script/migrations/M006VerificationModules/DeployVerificationModules.s.sol'), 'utf8');
+  const read = [...script.matchAll(/(?:envOr|_envBps)\(\s*(?:string\.concat\(p, )?"([A-Z0-9_]+)"/g)]
+    .map(([call, name]) => (call.includes('concat') ? `KBF_SLOT_${name}` : name));
+  assert.deepEqual(read.sort(), [...M006_OPTIONAL_ENV].sort());
+});
+
+test('M006 starts no Forge while packages/contracts/.env gives an optional setting another value than the plan', async (t) => {
+  const { makeContext } = await m006ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  // Exported empty: the plan takes the default, and Forge would fill the setting from the file.
+  process.env.KBF_SLOT_MAX_SELLER_BONUS_BPS = '';
+  const context = makeContext(8453, 'dotenv');
+  const dotEnv = path.join(context.outputRoot, '.env');
+  const forgeCalls = [];
+  const baseSpawn = childProcess.spawnSync;
+  t.mock.method(childProcess, 'spawnSync', (command, args, options) => {
+    if (command !== 'forge') return baseSpawn(command, args, options);
+    const broadcasting = args.includes('--broadcast');
+    forgeCalls.push(broadcasting ? 'broadcast' : args[0]);
+    if (args[0] === 'script' && !broadcasting) {
+      const file = path.join(options.env.FOUNDRY_BROADCAST, 'DeployVerificationModules.s.sol', '8453', 'dry-run', 'run-latest.json');
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ transactions: [] }));
+    }
+    return { status: broadcasting ? 1 : 0, stdout: '', stderr: '' };
+  });
+  syncBuiltinESMExports();
+  const run = async (mode) => {
+    forgeCalls.length = 0;
+    const observation = await m006.observe(context);
+    const environment = m006.environment(context, observation, { verificationOwner: ADDRESS.ants });
+    await m006.phases[0].run(context, mode, environment, observation, { forgeArgs: [] });
+  };
+  const refusal = (name) => new RegExp(`packages/contracts/\\.env .*${name}`);
+
+  // Forge also reads the name after a byte order mark, and after `export` with a tab.
+  const files = ['', '\uFEFF', 'export\t'].map((prefix) => `${prefix}KBF_SLOT_MAX_SELLER_BONUS_BPS=9000\n`);
+  const refusedInEveryFile = async (mode, message) => {
+    for (const file of files) {
+      writeFileSync(dotEnv, file);
+      await assert.rejects(run(mode), refusal('KBF_SLOT_MAX_SELLER_BONUS_BPS'), JSON.stringify(file));
+      assert.deepEqual(forgeCalls, [], message);
+    }
+  };
+  await refusedInEveryFile('dry-run', 'the dry run simulated nothing');
+  await refusedInEveryFile('broadcast', 'the first broadcast sent nothing');
+  await assert.rejects(readFile(context.checkpointFile, 'utf8'), { code: 'ENOENT' }, 'no checkpoint was saved');
+
+  // Without the conflict both go on to Forge (which this test stops at the broadcast).
+  writeFileSync(dotEnv, '');
+  await run('dry-run');
+  assert.deepEqual(forgeCalls, ['script']);
+  await assert.rejects(run('broadcast'), /forge exited with status 1/);
+  assert.deepEqual(forgeCalls, ['build', 'broadcast']);
+
+  // The resume keeps the first run's settings, whatever the file says since.
+  const saved = await readFile(context.checkpointFile, 'utf8');
+  await refusedInEveryFile('broadcast', 'the resume sent nothing');
+  writeFileSync(dotEnv, 'V2_EXPECTED_REWARDS_START_EPOCH=99\n');
+  await assert.rejects(run('broadcast'), refusal('V2_EXPECTED_REWARDS_START_EPOCH'));
+  assert.deepEqual(forgeCalls, [], 'the resume sent nothing');
+  assert.equal(await readFile(context.checkpointFile, 'utf8'), saved);
 });
 
 test('M006 sends Foundry\'s receipts where it reads them, whatever FOUNDRY_BROADCAST says', async (t) => {
