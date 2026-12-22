@@ -743,7 +743,6 @@ export async function prepareModelAudits(input: {
         entry.alternate ? 'other-report-row' : winner && sends(winner) ? 'report-row-sent-instead' : 'duplicate-service')
       }
     }
-    const onChainSameAnchors: Array<{ agentId: bigint; serviceHash: string; service: string; preferred: false }> = []
     if (accepted.length === 0) continue
     if (input.alreadyOnChain) {
       const onChain = await input.alreadyOnChain(modelHash(referenceModel), candidatesOf())
@@ -751,16 +750,7 @@ export async function prepareModelAudits(input: {
       if (count > 0) alreadyOnChain.push({ model, count })
       for (let index = accepted.length - 1; index >= 0; index -= 1) {
         if (onChain[index] === true) {
-          const entry = accepted[index]!
-          if ((projections.get(entry)?.verdict ?? verifierVerdict(entry.result.status)) === verifierVerdict('SAME')) {
-            onChainSameAnchors.push({
-              agentId: entry.agentId,
-              serviceHash: serviceHash(entry.result.service),
-              service: entry.result.service,
-              preferred: false,
-            })
-          }
-          decide(model, entry.result, 'already-on-chain', 'already-on-chain')
+          decide(model, accepted[index]!.result, 'already-on-chain', 'already-on-chain')
           accepted.splice(index, 1)
         }
         // Not on chain, and not sent: this auditor's own newer report with another verdict stands.
@@ -803,33 +793,12 @@ export async function prepareModelAudits(input: {
       if (decision.kind === 'hold') heldBack.push(`${model} ${entry.result.agentId ?? entry.result.peerId}: ${decision.reason}`)
       drop(index, decision.reason, decision.kind === 'hold' ? 'confirmation-hold' : decision.code)
     }
-    // Choose one SAME per seller only after eligibility guards have run, so an ineligible lower-hash SAME
-    // never eliminates a seller's only publishable SAME. When `projectCandidate` is supplied, the V2 publisher
-    // (`prepareKbfV2`) runs its own on-chain guards and selects the single SAME winner after them.
-    if (!input.projectCandidate && accepted.length > 0) {
-      const sameExcluded: typeof excluded = []
-      const keptRows = new Map(accepted.map((entry) => [entry.result.auditId, entry.result]))
-      keepOneSamePerSeller(
-        accepted,
-        sameExcluded,
-        (entry) => verifierVerdict(entry.result.status) === verifierVerdict('SAME'),
-        (entry) => entry.decision?.kind === 'send' && Boolean(entry.decision.confirmation),
-        onChainSameAnchors,
-      )
-      for (const entry of sameExcluded) decide(model, keptRows.get(entry.auditId ?? '') ?? entry, 'excluded', 'one-same-per-seller')
-      // As before: these are listed in the published evidence too.
-      excluded.push(...sameExcluded)
-      allExcluded.push(...sameExcluded.map((entry) => ({ ...entry, model })))
-    }
     for (const entry of accepted) decide(model, entry.result, 'send', null)
     if (accepted.length === 0) continue
     accepted.sort((left, right) => compareResults(
       left.agentId, serviceHash(left.result.service), right.agentId, serviceHash(right.result.service),
     ))
-    // Keep all rows for a given seller together in one batch whenever they fit within `maxResults`,
-    // so per-seller SAME deduplication never splits a seller's aliases across batch boundaries.
-    const slices = partitionAuditResults(accepted, maxResults)
-    const partCount = slices.length
+    const partCount = Math.ceil(accepted.length / maxResults)
     // Read once per model, not once per part: neither depends on the part.
     const bankExchanges = await loadBankReferenceExchanges(input.banksDir, model, input.manifest.epoch)
     const questionSets = new Map<string, Promise<EpochQuestionSetV1 | null>>()
@@ -844,7 +813,7 @@ export async function prepareModelAudits(input: {
       return found
     }
     for (let part = 1; part <= partCount; part += 1) {
-      const slice = slices[part - 1]!
+      const slice = accepted.slice((part - 1) * maxResults, part * maxResults)
       const key = partCount === 1 ? model : `${model}#${part}`
       const evidencePath = modelAuditEvidencePath(input.evidenceDir, input.manifest.runId, key)
       const evidenceDirectory = dirname(evidencePath)
@@ -1119,66 +1088,6 @@ export async function sentAuditTimes(
     }
   }
   return byTransaction
-}
-
-/**
- * Picks the single winning SAME service per seller so preparation and publishing use the exact same
- * deterministic rule: an eligible confirmation (`preferred: true`) ranks ahead of ordinary SAME rows,
- * and lowest `serviceHash` breaks ties within each group.
- */
-export function selectOneSamePerSeller<T extends { agentId: bigint; serviceHash: string; service: string; preferred?: boolean }>(
-  sameRows: readonly T[],
-): Map<bigint, T> {
-  const kept = new Map<bigint, T>()
-  for (const row of sameRows) {
-    const current = kept.get(row.agentId)
-    const rowPreferred = row.preferred === true
-    const currentPreferred = current?.preferred === true
-    if (!current || (rowPreferred && !currentPreferred) || (rowPreferred === currentPreferred && row.serviceHash < current.serviceHash)) {
-      kept.set(row.agentId, row)
-    }
-  }
-  return kept
-}
-
-/**
- * The seller bonus is meant to count once per verified model, but the contract counts SAME services.
- * So each seller gets at most one SAME per model on-chain: preferring an eligible confirmation first,
- * then the lowest service hash so every auditor picks the same way. Extra SAMEs stay in the evidence
- * as excluded; DIFF and UNDETERMINED results are always submitted.
- */
-function keepOneSamePerSeller<T extends { agentId: bigint; result: ModelAuditSummaryV1['results'][number] }>(
-  accepted: T[],
-  excluded: ExcludedSellerAuditV1[],
-  isSame: (entry: T) => boolean,
-  isPreferred?: (entry: T) => boolean,
-  alreadyOnChainAnchors: ReadonlyArray<{ agentId: bigint; serviceHash: string; service: string; preferred?: boolean }> = [],
-): void {
-  const kept = selectOneSamePerSeller([
-    ...alreadyOnChainAnchors,
-    ...accepted
-      .filter(isSame)
-      .map((entry) => ({
-        agentId: entry.agentId,
-        service: entry.result.service,
-        serviceHash: serviceHash(entry.result.service),
-        preferred: isPreferred?.(entry) === true,
-      })),
-  ])
-  for (let index = accepted.length - 1; index >= 0; index -= 1) {
-    const { agentId, result } = accepted[index]!
-    if (!isSame(accepted[index]!)) continue
-    const keep = kept.get(agentId)!
-    if (serviceHash(result.service) === keep.serviceHash) continue
-    accepted.splice(index, 1)
-    excluded.push({
-      peerId: result.peerId,
-      agentId: result.agentId,
-      service: result.service,
-      auditId: result.auditId,
-      reason: `seller already verified for this model via ${keep.service}; the bonus counts once per model`,
-    })
-  }
 }
 
 export async function writeModelAuditEvidence(prepared: PreparedModelAudit): Promise<void> {
@@ -1666,44 +1575,6 @@ export function finalAuditVerdict(result: ModelAuditSummaryV1['results'][number]
 /** The questions' own verdict of a result, as the attribution reads it. */
 function questionsVerdictOf(result: Pick<ModelAuditSummaryV1['results'][number], 'status' | 'questionsStatus'>): ModelAuditVerdict {
   return result.questionsStatus ?? result.status
-}
-
-/**
- * Partitions sorted audit rows into batches of at most `maxResults` while keeping all rows for the
- * same seller (`agentId`) together in one batch whenever that seller's group fits within `maxResults`.
- * That prevents per-seller SAME selection from splitting one seller's aliases across batch boundaries.
- */
-export function partitionAuditResults<T extends { agentId: bigint }>(rows: readonly T[], maxResults: number): T[][] {
-  if (rows.length === 0) return []
-  const limit = Math.max(1, maxResults)
-  const slices: T[][] = []
-  let current: T[] = []
-  let index = 0
-  while (index < rows.length) {
-    const agentId = rows[index]!.agentId
-    let end = index + 1
-    while (end < rows.length && rows[end]!.agentId === agentId) end += 1
-    const groupSize = end - index
-    if (groupSize <= limit) {
-      if (current.length > 0 && current.length + groupSize > limit) {
-        slices.push(current)
-        current = []
-      }
-      for (let i = index; i < end; i += 1) current.push(rows[i]!)
-    } else {
-      // Degenerate case where one seller alone exceeds `maxResults`: spill across batches cleanly.
-      if (current.length > 0) {
-        slices.push(current)
-        current = []
-      }
-      for (let i = index; i < end; i += limit) {
-        slices.push(rows.slice(i, Math.min(i + limit, end)))
-      }
-    }
-    index = end
-  }
-  if (current.length > 0) slices.push(current)
-  return slices
 }
 
 async function readModelSummary(path: string, runId: string, model: string): Promise<ModelAuditSummaryV1> {

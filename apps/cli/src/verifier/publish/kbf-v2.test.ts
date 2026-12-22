@@ -4,7 +4,7 @@ import { getAddress } from 'ethers'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import { KBF_V2_CHECK, VERIFIER_VERDICT, kbfV2CheckFlag, modelHash, type KbfV2ServiceResult, type VerificationV2Suite } from '@antseed/node/payments'
 import type { CheckReading } from '../audit-checks.js'
-import { partitionAuditResults, resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
+import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
 import { describeModelChecks, prepareKbfV2, recheckKbfV2, sendKbfV2 } from './kbf-v2.js'
 import type { ModuleGuards } from './v2-common.js'
 
@@ -215,23 +215,21 @@ test('without a publication only the DIFFs are held: the SAMEs of the model go o
   assert.deepEqual(alreadyDiff.dropped.map((row) => [row.agentId, row.code, row.held]), [[8n, 'already-on-chain', undefined]])
 })
 
-test('a seller gets one SAME per model by the model\'s verdict, also for a service another test flagged', async () => {
+test('every SAME of a seller goes out: the contract counts one bonus per model across aliases', async () => {
   const [low, high] = ['0x' + '0a'.repeat(32), '0x' + '0b'.repeat(32)] as [string, string]
-  const flagged = (serviceHash: string, check: 'tokens' | 'output-echo') => same('7', {
-    serviceHash, readings: [reading(check, 'flag'), reading('kbf', 'pass')], extra: { verdict: 'DIFF' },
+  const bothAliases = auditOf([same('7', { serviceHash: low }), same('7', { serviceHash: high })])
+  const first = await prepareKbfV2({ suite: fakeSuite().suite, self: SELF, audit: bothAliases })
+  assert.deepEqual(first.results.map((row) => row.serviceHash), [low, high])
+
+  // One alias holds a live SAME, the other a live DIFF: the fresh SAME has to reach the DIFF to clear it.
+  const { suite } = fakeSuite()
+  ;(suite.kbf as unknown as { serviceStatus: (_id: bigint, hash: string) => Promise<unknown> }).serviceStatus = async (_id, hash) => ({
+    modelHash: modelHash(MODEL), verdict: hash === low ? VERIFIER_VERDICT.SAME : VERIFIER_VERDICT.DIFF,
+    epoch: 11n, validUntilEpoch: 13n, updatedAt: 1n, diffChecks: hash === low ? 0 : 1,
   })
-  const sent = async (rows: Row[], reported?: { verdict: number; checks: number }) => {
-    const prepared = await prepareKbfV2({ suite: fakeSuite(reported ? { reported } : {}).suite, self: SELF, audit: auditOf(rows) })
-    return { sent: prepared.results.map((row) => [row.agentId, row.serviceHash]), dropped: prepared.dropped.map((row) => [row.serviceHash, row.code]) }
-  }
-  // Whichever of them another test flagged, the lowest service hash is the one, as in `prepareModelAudits`.
-  for (const rows of [[same('7', { serviceHash: low }), flagged(high, 'tokens')], [flagged(low, 'output-echo'), same('7', { serviceHash: high })]]) {
-    assert.deepEqual(await sent(rows), { sent: [[7n, low]], dropped: [[high, 'one-same-per-seller']] })
-  }
-  // Once it is on chain, its sibling is never sent in its place.
-  assert.deepEqual((await sent([same('7', { serviceHash: low }), flagged(high, 'tokens')], { verdict: VERIFIER_VERDICT.SAME, checks: 0 })).sent, [])
-  // Another seller's SAME, and the same seller's DIFF on another service, are theirs.
-  assert.deepEqual((await sent([same('7', { serviceHash: low }), diff('7', { serviceHash: high }), same('8', { serviceHash: high })])).sent, [[7n, low], [7n, high], [8n, high]])
+  const clears = await prepareKbfV2({ suite, self: SELF, audit: bothAliases })
+  assert.deepEqual(clears.results.map((row) => [row.serviceHash, row.verdict]), [[low, VERIFIER_VERDICT.SAME], [high, VERIFIER_VERDICT.SAME]])
+  assert.deepEqual(clears.dropped, [])
 })
 
 test('a tokenizer-only DIFF whose questions failed on the auditor side is dropped rather than projected to UNDETERMINED', async () => {
@@ -334,93 +332,4 @@ test('published evidence records the projected KBF V2 verdict rather than a stal
   assert.equal(preparedSame.results[0]!.verdict, VERIFIER_VERDICT.SAME)
   assert.equal(preparedSame.audit!.evidence.results[0]!.verdict, 'SAME')
   assert.equal(preparedSame.audit!.evidence.results[0]!.localVerdict, 'DIFF')
-})
-
-test('at most one eligible SAME per seller is submitted across batch boundaries', async () => {
-  const [low, high] = ['0x' + '0a'.repeat(32), '0x' + '0b'.repeat(32)] as [string, string]
-  // 1. partitionAuditResults keeps a seller's aliases together instead of splitting them across a maxResults boundary.
-  const rows = [
-    { agentId: 1n, serviceHash: low },
-    { agentId: 2n, serviceHash: low },
-    { agentId: 2n, serviceHash: high },
-    { agentId: 3n, serviceHash: low },
-  ]
-  const slices = partitionAuditResults(rows, 2)
-  assert.deepEqual(
-    slices.map((slice) => slice.map((entry) => [entry.agentId, entry.serviceHash])),
-    [
-      [[1n, low]],
-      [[2n, low], [2n, high]],
-      [[3n, low]],
-    ],
-    'agent 2 aliases stay in the same batch rather than straddling indices 1 and 2',
-  )
-
-  // 2. Even if a seller's SAME aliases span two separate parts, claimedSameAgents from part 1 drops part 2's SAME.
-  const part1 = auditOf([same('7', { serviceHash: low })])
-  const part2 = auditOf([same('7', { serviceHash: high }), same('8', { serviceHash: high })])
-  const first = await prepareKbfV2({ suite: fakeSuite().suite, self: SELF, audit: part1 })
-  assert.deepEqual(first.results.map((entry) => [entry.agentId, entry.serviceHash]), [[7n, low]])
-
-  const claimed = new Map<bigint, { serviceHash: string; service: string }>([[7n, { serviceHash: low, service: MODEL }]])
-  const second = await prepareKbfV2({ suite: fakeSuite().suite, self: SELF, audit: part2, claimedSameAgents: claimed })
-  assert.deepEqual(second.results.map((entry) => [entry.agentId, entry.serviceHash]), [[8n, high]])
-  assert.deepEqual(second.dropped.map((entry) => [entry.agentId, entry.serviceHash, entry.code]), [[7n, high, 'one-same-per-seller']])
-
-  // Pre-send recheck preserves the cross-batch SAME exclusion as well.
-  const recheckErr = await recheckKbfV2(fakeSuite().suite, SELF, second.audit!, {
-    original: part2,
-    results: second.results,
-    claimedSameAgents: claimed,
-    guards: async () => ({}) as ModuleGuards,
-  })
-  assert.equal(recheckErr, null)
-})
-
-test('an already-recorded higher-hash SAME blocks a newly eligible lower-hash alias and carries across split-batch retries', async () => {
-  const [low, high] = ['0x' + '0a'.repeat(32), '0x' + '0b'.repeat(32)] as [string, string]
-  const bothAliases = auditOf([same('7', { serviceHash: low }), same('7', { serviceHash: high })])
-
-  // 1. Only the higher-hash alias is already reported on-chain this round; the lower-hash alias became eligible later.
-  const { suite: reportedHighSuite } = fakeSuite()
-  ;(reportedHighSuite.kbf as unknown as { reportKey: (_e: bigint, _a: bigint, svc: string) => Promise<string> }).reportKey = async (_e, _a, svc) => svc
-  ;(reportedHighSuite.kbf as unknown as { reportOf: (key: string) => Promise<number> }).reportOf = async (key) => (
-    key === high ? VERIFIER_VERDICT.SAME : VERIFIER_VERDICT.NONE
-  )
-  const blockedLow = await prepareKbfV2({ suite: reportedHighSuite, self: SELF, audit: bothAliases })
-  assert.equal(blockedLow.audit, null)
-  assert.deepEqual(blockedLow.results, [])
-  assert.deepEqual(
-    blockedLow.dropped.map((entry) => [entry.serviceHash, entry.code]),
-    [[high, 'already-on-chain'], [low, 'one-same-per-seller']],
-  )
-  assert.equal(blockedLow.sameClaims.get(7n)?.serviceHash, high)
-
-  // 2. Only the higher-hash alias has a live SAME from an earlier epoch; re-auditing renews `high` and drops `low`.
-  const { suite: liveHighSuite } = fakeSuite()
-  ;(liveHighSuite.kbf as unknown as { serviceStatus: (_id: bigint, hash: string) => Promise<unknown> }).serviceStatus = async (_id, hash) => (
-    hash === high
-      ? { modelHash: modelHash(MODEL), verdict: VERIFIER_VERDICT.SAME, epoch: 11n, validUntilEpoch: 13n, updatedAt: 1n, diffChecks: 0 }
-      : { modelHash: modelHash(MODEL), verdict: VERIFIER_VERDICT.NONE, epoch: 0n, validUntilEpoch: 0n, updatedAt: 0n, diffChecks: 0 }
-  )
-  const renewHighOnly = await prepareKbfV2({ suite: liveHighSuite, self: SELF, audit: bothAliases })
-  assert.deepEqual(renewHighOnly.results.map((entry) => [entry.agentId, entry.serviceHash, entry.verdict]), [[7n, high, VERIFIER_VERDICT.SAME]])
-  assert.deepEqual(renewHighOnly.dropped.map((entry) => [entry.serviceHash, entry.code]), [[low, 'one-same-per-seller']])
-
-  // 3. Split-batch retry: part 1 mined on-chain (`audit === null`), yet `sameClaims` still reserves agent 7 for part 2.
-  const part1Mined = await prepareKbfV2({
-    suite: fakeSuite({ reported: { verdict: VERIFIER_VERDICT.SAME, checks: 0 } }).suite,
-    self: SELF,
-    audit: auditOf([same('7', { serviceHash: high })]),
-  })
-  assert.equal(part1Mined.audit, null)
-  assert.equal(part1Mined.sameClaims.get(7n)?.serviceHash, high)
-  const part2Retry = await prepareKbfV2({
-    suite: fakeSuite().suite,
-    self: SELF,
-    audit: auditOf([same('7', { serviceHash: low }), same('8', { serviceHash: low })]),
-    claimedSameAgents: part1Mined.sameClaims,
-  })
-  assert.deepEqual(part2Retry.results.map((entry) => [entry.agentId, entry.serviceHash]), [[8n, low]])
-  assert.deepEqual(part2Retry.dropped.map((entry) => [entry.agentId, entry.serviceHash, entry.code]), [[7n, low, 'one-same-per-seller']])
 })

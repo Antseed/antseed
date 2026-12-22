@@ -58,8 +58,6 @@ export interface SubmitV2Input {
   testGatewayUrl?: string
   dryRun: boolean
   runId?: string
-  /** Optional cap on results per submitted model batch (defaults to `MAX_RESULTS_PER_MODEL_AUDIT`). */
-  maxResultsPerSubmission?: number
   /** Pre-resolved epoch window and submission source (when `submit.ts` checked for completed runs before unlocking credentials). */
   prefetched?: { window: EpochWindow; submission: V2SubmissionSource }
   /** Asked once with the number of transactions before any is sent; it throws to cancel. */
@@ -295,7 +293,6 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
     evidenceDir, banksDir, manifest, auditor: address,
     resolveAgentOwner: (agentId) => suite.agentOwner(agentId),
     config: input.config.verifier,
-    ...(input.maxResultsPerSubmission !== undefined ? { maxResultsPerSubmission: input.maxResultsPerSubmission } : {}),
     auditWindow: (model) => readAuditWindow(evidenceDir, manifest.epoch, model),
     confirmationHold: (model) => confirmationHoldReason(confirmationHolds.get(model.trim().toLowerCase())),
     sameCheck: guards.sameCheck,
@@ -320,18 +317,12 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
     audit: PreparedModelAudit
     original: PreparedModelAudit
     results: Awaited<ReturnType<typeof prepareKbfV2>>['results']
-    claimedSameAgents: ReadonlyMap<bigint, { serviceHash: string; service: string }>
   }> = []
   const outcomes: ModelOutcome[] = []
   const roleLostKeys: string[] = []
   const allowDiff = input.target !== null
-  const claimedSameByModel = new Map<string, Map<bigint, { serviceHash: string; service: string }>>()
   for (const audit of prepared) {
-    const modelKey = normalized(audit.modelHash)
-    const modelClaimed = claimedSameByModel.get(modelKey) ?? new Map<bigint, { serviceHash: string; service: string }>()
-    claimedSameByModel.set(modelKey, modelClaimed)
-    const claimedBeforePart = new Map(modelClaimed)
-    const kbf = await prepareKbfV2({ suite, self: address, audit, allowDiff, claimedSameAgents: claimedBeforePart, ...guards })
+    const kbf = await prepareKbfV2({ suite, self: address, audit, allowDiff, ...guards })
     for (const drop of kbf.dropped) {
       console.log(chalk.dim(`${audit.model} agent ${drop.agentId}: left out: ${drop.reason}`))
       if (drop.held) unsent.push(`${audit.model} ${drop.agentId}: ${drop.reason}`)
@@ -346,15 +337,11 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
       model: audit.model, sent: kbf.results, dropped: kbf.dropped,
       none: kbf.audit || kbf.dropped.length > 0 ? null : kbf.closed ? 'epoch-over' : 'no-role',
     })
-    for (const [agentId, claimed] of kbf.sameClaims) {
-      if (!modelClaimed.has(agentId)) modelClaimed.set(agentId, claimed)
-    }
     if (kbf.audit) {
       items.push({
         audit: withLedgerKey(kbf.audit, ledger, evidenceDir, manifest.runId),
         original: audit,
         results: kbf.results,
-        claimedSameAgents: claimedBeforePart,
       })
     } else console.log(chalk.dim(`${audit.key}: ${kbf.reason}`))
   }

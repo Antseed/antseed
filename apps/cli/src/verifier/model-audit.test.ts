@@ -378,14 +378,6 @@ test('with projectCandidate a row is judged by its projected verdict, and only c
     assert.deepEqual(seen.map(([agentId, verdict]) => [agentId, verdict]), [[1n, VERIFIER_VERDICT.DIFF], [1n, VERIFIER_VERDICT.SAME], [2n, VERIFIER_VERDICT.DIFF]])
     assert.deepEqual(prepared.audits, [])
   }, { sameCheck })
-  // Without projectCandidate, an ineligible lower-hash SAME (blocked by diffHold) does not eliminate a publishable sibling SAME.
-  const [lowService, highService] = ['model-a', 'model-a-alias'].sort((a, b) => (serviceHash(a) < serviceHash(b) ? -1 : 1)) as [string, string]
-  await withRun([
-    { ...audit('1', sellers[0]!, 'model-a', 'SAME'), service: lowService },
-    { ...audit('1', sellers[2]!, 'model-a', 'SAME'), service: highService },
-  ], async ({ prepared }) => {
-    assert.deepEqual(prepared.audits[0]!.results.map((r) => [r.agentId, r.serviceHash]), [[1n, serviceHash(highService)]])
-  }, { diffHold: async (_model, candidates) => candidates.map((c) => (c.serviceHash === serviceHash(lowService) ? 'DIFF holds' : null)) })
 })
 
 test('submit recomputes each first look from its stored answers: a relabelled look and a DIFF with nothing scored are refused', async () => {
@@ -630,7 +622,7 @@ test('a pre-check DIFF that no other seller of the model backs, or whose summary
   }, { tamper: rewritten((_evidence, result) => { result.tokenizerPrecheck.sellerTokens[0]! += 40 }) })
 })
 
-test('submits one SAME per seller and model, but every DIFF', async () => {
+test('submits every result of a seller\'s services: the contract counts one SAME bonus per model', async () => {
   const names = ['model-a', 'model-a-fast', 'model-a-alias']
   const sameHashes = names.map((name) => serviceHash(name)).sort()
   await withRun([
@@ -640,12 +632,10 @@ test('submits one SAME per seller and model, but every DIFF', async () => {
   ], async ({ prepared }) => {
     const [entry] = prepared.audits as [PreparedModelAudit]
     const seller1 = entry.results.filter((result) => result.agentId === 1n)
-    assert.deepEqual(seller1.filter((result) => result.verdict === VERIFIER_VERDICT.SAME).map((result) => result.serviceHash), [sameHashes[0]])
+    assert.deepEqual(seller1.filter((result) => result.verdict === VERIFIER_VERDICT.SAME).map((result) => result.serviceHash), sameHashes)
     assert.deepEqual(seller1.filter((result) => result.verdict === VERIFIER_VERDICT.DIFF).map((result) => result.serviceHash), [serviceHash('model-a-fake')])
     assert.equal(entry.results.filter((result) => result.agentId === 2n).length, 1)
-    assert.equal(prepared.excluded.length, 2)
-    for (const exclusion of prepared.excluded) assert.match(exclusion.reason, /bonus counts once per model/)
-    assert.equal(entry.evidence.excluded.length, 2)
+    assert.deepEqual(prepared.excluded, [])
   })
 })
 

@@ -482,16 +482,15 @@ test('without a publication the SAMEs of a model go out and only its DIFF is hel
   assert.deepEqual(dropped.map((entry) => [entry.agentId, entry.code]), [[2n, 'unpublished-diff']])
 })
 
-test('choosing one SAME per seller prefers an eligible DIFF confirmation over a lower-hash projected SAME', async (t) => {
+test('a confirmation of a waiting DIFF goes out while another alias of the seller holds a live SAME', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'antseed-submit-v2-same-confirm-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const [seller, auditor] = Array.from({ length: 2 }, () => new Wallet(Wallet.createRandom().privateKey)) as [Wallet, Wallet]
   const first = await publishedFirstDiff(t, seller)
-  // Pick a second service name whose serviceHash is strictly lower than WAITING_MODEL's.
   const confirmService = WAITING_MODEL
   const confirmHash = serviceHash(confirmService)
   const lowerService = Array.from({ length: 50 }, (_, i) => `alias-${i}`).find((name) => serviceHash(name) < confirmHash)!
-  assert.ok(serviceHash(lowerService) < confirmHash, 'need a lower serviceHash to test tie-break preference')
+  const lowerHash = serviceHash(lowerService)
 
   const [evidenceDir, banksDir] = [join(root, 'evidence'), join(root, 'banks')]
   const ref = referenceFixture(WAITING_MODEL, 20)
@@ -500,7 +499,7 @@ test('choosing one SAME per seller prefers an eligible DIFF confirmation over a 
   await writeSignedAuditRun({
     evidenceDir, banksDir, runId: 'run-1', epoch: '7', auditor, completedAt: '2026-10-07T01:30:00.000Z',
     audits: [
-      { agentId: '2', seller, model: WAITING_MODEL, service: lowerService, verdict: 'DIFF', tokenizerMismatch: true, reference: ref },
+      { agentId: '2', seller, model: WAITING_MODEL, service: lowerService, verdict: 'DIFF', tokenizerMismatch: true, reference: ref, auditSalt: 'alias' },
       {
         agentId: '2', seller, model: WAITING_MODEL, service: confirmService, verdict: 'SAME', reference: ref,
         confirmsDiff: true, confirming: { checks: ['kbf'], reportedAt: atEpochTime('00:10:00') },
@@ -511,13 +510,16 @@ test('choosing one SAME per seller prefers an eligible DIFF confirmation over a 
     epoch: 7n, roster: [first.auditor.address, auditor.address], serviceEvents: () => [first.event],
     modelEvents: [first.modelEvent], blockTime: first.blockTime,
   })
+  ;(mock.suite.kbf as unknown as { serviceStatus: (_id: bigint, hash: string) => Promise<unknown> }).serviceStatus = async (_id, hash) => ({
+    modelHash: modelHash(WAITING_MODEL), verdict: hash === lowerHash ? VERIFIER_VERDICT.SAME : VERIFIER_VERDICT.NONE,
+    epoch: 6n, validUntilEpoch: 8n, updatedAt: 1n, diffChecks: 0,
+  })
   const published = join(root, 'published')
   const fixture = { evidenceDir, banksDir, auditor, seller, config: { verifier: FIXTURE_CONFIG } as unknown as AntseedConfig }
   await submitFixture(fixture, mock.suite, { runId: 'run-1', testGatewayUrl: first.gatewayUrl, target: { kind: 'local-test', directory: published } })
   assert.deepEqual(
     mock.calls.map((call) => call.results.map((entry) => [entry.agentId, entry.serviceHash, entry.verdict])),
-    [[[2n, confirmHash, VERIFIER_VERDICT.SAME]]],
-    'the eligible confirmation must win over the lower-hash projected SAME',
+    [[[2n, lowerHash, VERIFIER_VERDICT.SAME], [2n, confirmHash, VERIFIER_VERDICT.SAME]]],
   )
 })
 
@@ -719,45 +721,4 @@ test('a late-mined tx whose rows are now already-on-chain still reconciles its f
   assert.equal(repaired.models['model-a']?.transactionHash, lateTxHash)
   assert.equal(repaired.models['model-a']?.blockNumber, 42)
   assert.equal(repaired.models['model-a']?.error, null)
-})
-
-test('retrying a split model submission carries an already-mined part-1 SAME reservation into part 2', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'antseed-submit-v2-split-'))
-  t.after(() => rm(root, { recursive: true, force: true }))
-  const evidenceDir = join(root, 'evidence')
-  const banksDir = join(root, 'banks')
-  const auditor = new Wallet(Wallet.createRandom().privateKey)
-  const seller = new Wallet(Wallet.createRandom().privateKey)
-  const [aliasA, aliasB] = ['model-a', 'model-a-alias']
-  const [hashA, hashB] = [serviceHash(aliasA), serviceHash(aliasB)]
-  // Order so the lower-hash service sits in part 1 (already mined) and the higher-hash service sits in part 2.
-  const firstAlias = hashA < hashB ? aliasA : aliasB
-  const secondAlias = hashA < hashB ? aliasB : aliasA
-  const minedHash = serviceHash(firstAlias)
-  const secondHash = serviceHash(secondAlias)
-  const ref = referenceFixture('model-a', 20)
-  await writeSignedAuditRun({
-    evidenceDir, banksDir, runId: 'run-split', epoch: '7', auditor,
-    audits: [
-      { agentId: '1', seller, model: 'model-a', service: firstAlias, verdict: 'SAME', reference: ref, auditSalt: 'part-1' },
-      { agentId: '1', seller, model: 'model-a', service: secondAlias, verdict: 'SAME', reference: ref, auditSalt: 'part-2' },
-    ],
-  })
-  const config = { verifier: FIXTURE_CONFIG } as unknown as AntseedConfig
-  const { suite, calls } = mockV2Suite({ epoch: 7n })
-  ;(suite.kbf as unknown as { reportKey: (_e: bigint, _a: bigint, svc: string) => Promise<string> }).reportKey = async (_e, _a, svc) => svc
-  ;(suite.kbf as unknown as { reportOf: (key: string) => Promise<number> }).reportOf = async (key) => (
-    key === minedHash ? VERIFIER_VERDICT.SAME : VERIFIER_VERDICT.NONE
-  )
-
-  // maxResultsPerSubmission: 1 forces agent 1's two aliases into part 1 (mined) and part 2 (retry).
-  const res = await submitV2({
-    config, suite, evidenceDir, banksDir, address: auditor.address, signer: auditor,
-    testTiming: null, target: null, dryRun: false, runId: 'run-split', maxResultsPerSubmission: 1,
-  })
-  assert.equal(calls.length, 0, 'part 2 must not submit a second SAME for the already-mined seller')
-  assert.deepEqual(
-    res.dropped.map((row) => [row.serviceHash, row.code]),
-    [[minedHash, 'already-on-chain'], [secondHash, 'one-same-per-seller']],
-  )
 })
