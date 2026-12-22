@@ -470,6 +470,8 @@ describe('the price a stream shows after an early estimate', () => {
     ]);
   };
   const chatAnswer = chat({ content: 'ok' }, 'stop');
+  // The upstream's own price for its call must not stay on the total.
+  const doneFirst = chatAnswer.replace(/(data: [^\n]*)\n\ndata: \[DONE\]/, 'data: [DONE]\n$1').replace('"completion_tokens":20', '"completion_tokens":20,"estimated_cost":0.0033');
   const toolRound = chat({ tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] }, 'tool_calls');
   const messages = sse([
     { type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [], usage: ESTIMATE } },
@@ -485,6 +487,7 @@ describe('the price a stream shows after an early estimate', () => {
     ['a Messages answer', '/v1/messages', [messages], 3300],
     ['a Responses answer', '/v1/responses', [responses], 3300],
     ['an agent answer of two calls', '/v1/chat/completions', [toolRound, chatAnswer], 6600],
+    ['an agent answer whose last usage follows [DONE] in one event', '/v1/chat/completions', [toolRound, doneFirst], 6600],
   ] as const)('is what the seller bills: %s', async (_name, path, bodies, billed) => {
     let call = 0;
     const upstream = makeProvider(3, 15, { name: 'upstream', services: ['m'] });

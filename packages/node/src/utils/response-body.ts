@@ -149,7 +149,8 @@ export class ExposedSseStream {
       this._held = [];
       return [...event, line];
     }
-    if (!line.text.startsWith('data:')) return [line];
+    // A `[DONE]` is no part of the JSON that may follow it in its event.
+    if (!line.text.startsWith('data:') || dataValue(line.text).trim() === '[DONE]') return [line];
     const parsed = parseJson(dataValue(line.text));
     if (parsed === undefined) {
       this._held.push(line);
