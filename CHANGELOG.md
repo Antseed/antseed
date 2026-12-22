@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Buyer proxy: a plain SDK call that names no session (no session header, `prompt_cache_key` or `metadata.user_id`) now gets an upstream `session_id`, derived from its conversation's opening with a secret the buyer makes at start, and a turn that continues an answered request (its messages, then the model's answer or tool call) goes back to the seller that answered it while the model stays the same, so it can use its prompt cache. An order the buyer asked for still wins (free sellers first, a policy's sort or route), and so does a seller with room when that one is at its concurrency limit. First turns, and separate calls that share an opening or only add user messages to it, spread over sellers as before. A client's own `session_id` header is sent as is, and a chained Responses request (`previous_response_id` or `conversation`) gets no derived session. These requests are still not listed as chats. SDK calls through a gateway's API keys keep the session id they already got.
+
 ## 2026-12-23 — CLI 0.1.287, Node 0.2.209
 
 ### Packages

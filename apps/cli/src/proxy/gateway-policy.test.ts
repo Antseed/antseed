@@ -1187,6 +1187,35 @@ test('without a gateway policy the buyer\'s preferFreePeers puts free sellers fi
   assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [free.peerId])
 })
 
+test('a conversation with no session id returns to its seller only where the buyer spreads: not past a free seller under free-first, or an explicit sort', async (t) => {
+  const first = makePeer('a', { input: 5, output: 5, trust: 90 })
+  const cheaper = makePeer('b', { input: 1, output: 1, trust: 95 })
+  const free = makePeer('e', { input: 0, output: 0, trust: 95 })
+  const freeFirst = { routingPreferences: { ...prefs60, preferFreePeers: true } }
+  const cases: Array<{ name: string; newcomer: PeerInfo; next: PeerInfo; extra?: Partial<BuyerProxyConfig>; headers?: Record<string, string> }> = [
+    { name: 'the buyer\'s own order', newcomer: cheaper, next: first },
+    { name: 'a balanced policy', newcomer: cheaper, next: first, headers: withPolicy({ sort: 'balanced' }) },
+    { name: 'the buyer\'s free-first, a free newcomer', newcomer: free, next: free, extra: freeFirst },
+    { name: 'the buyer\'s free-first, a paid newcomer', newcomer: cheaper, next: first, extra: freeFirst },
+    { name: 'a free-first policy', newcomer: free, next: free, headers: withPolicy({ preferFreePeers: true }) },
+    { name: 'sort by price', newcomer: cheaper, next: cheaper, headers: withPolicy({ sort: 'price' }) },
+    { name: 'sort by trust', newcomer: cheaper, next: cheaper, headers: withPolicy({ sort: 'trust' }) },
+    { name: 'a named chat under free-first, as before', newcomer: free, next: first, extra: freeFirst, headers: { 'x-session-id': 'chat-1' } },
+  ]
+  for (const { name, newcomer, next, extra, headers } of cases) {
+    const peers = [first]
+    const h = await startHarness(t, peers, { routingPreferences: prefs60, ...extra })
+    const send = (messages: unknown[]) => fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ model: 'gpt-5', messages }),
+    })
+    const opening = { role: 'user', content: 'Refactor the payment service.' }
+    await send([opening])
+    peers.push(newcomer)
+    await send([opening, { role: 'assistant', content: 'Done.' }, { role: 'user', content: 'Now the tests.' }])
+    assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [first.peerId, next.peerId], name)
+  }
+})
+
 test('model_not_found moves to the next seller with or without a gateway policy', async (t) => {
   const stale = makePeer('a', { input: 1, output: 1, trust: 95 })
   const serving = makePeer('b', { input: 2, output: 2, trust: 90 })

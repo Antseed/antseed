@@ -1,5 +1,5 @@
 import { parseJsonObject } from '@antseed/api-adapter'
-import { createHash } from 'node:crypto'
+import { createHash, createHmac } from 'node:crypto'
 import { SYSTEM_PROXY_SOURCE_HEADER } from './request-utils.js'
 
 /**
@@ -268,6 +268,108 @@ export function extractConversationIdentity(
 
 /** Header some upstreams route a conversation to its prompt cache by (the Codex backend among them). */
 export const UPSTREAM_SESSION_HEADER = 'session_id'
+
+/** What a derived session id is bound to, so no two buyers derive the same one. */
+export type SessionHashScope = {
+  /** Random bytes the buyer makes at start. In memory only: never stored, logged or sent. */
+  secret: Uint8Array
+  /** The buyer identity (wallet) the request pays from; null for the default one. */
+  buyerIdentity: string | null
+}
+
+const TEXT_PART_TYPES = new Set(['text', 'input_text', 'output_text'])
+
+/** Content as tagged parts: a string and a text part hash the same, any other part as it is, a cache marker not at all. */
+function messageContent(content: unknown): Array<[string, unknown]> {
+  if (content === undefined || content === null) return []
+  return (Array.isArray(content) ? content : [content]).map((part): [string, unknown] => {
+    if (typeof part === 'string') return ['text', part]
+    if (!part || typeof part !== 'object') return ['part', part]
+    const { cache_control: _, ...rest } = part as Record<string, unknown>
+    const { text, type } = rest
+    return typeof text === 'string' && (type === undefined || TEXT_PART_TYPES.has(type as string)) ? ['text', text] : ['part', rest]
+  })
+}
+
+/** A message as its role, content, participant name and tool calls; any other item as it is. */
+function messageItem(item: unknown): unknown {
+  const message = item && typeof item === 'object' ? item as Record<string, unknown> : null
+  return typeof message?.['role'] === 'string'
+    ? [message['role'], messageContent(message['content']), message['name'] ?? null, message['tool_calls'] ?? null]
+    : { item }
+}
+
+/** The session the buyer derives for a request that names none. */
+export type DerivedSession = {
+  /** The upstream `session_id`. */
+  id: string
+  /** A running digest of the request's messages, one entry after each from the opening (the first user message) on. */
+  history: string[]
+  /** Index in `history` of the last item the model produced, or -1. */
+  lastAnswer: number
+}
+
+const isUserMessage = (item: unknown): boolean => (item as Record<string, unknown> | null)?.['role'] === 'user'
+
+/** Whether the model produced an item. A Responses item with no role did, unless it is an input: that way a new kind of tool call counts too. */
+function isModelItem(item: unknown): boolean {
+  const { role, type } = (item ?? {}) as Record<string, unknown>
+  if (typeof role === 'string') return role === 'assistant'
+  return typeof type === 'string' && type !== 'message' && type !== 'mcp_approval_response' && !type.endsWith('_output')
+}
+
+/**
+ * The answered request (by its last `history` entry) that this one continues:
+ * the longest one it starts with, if something the model produced follows it.
+ * Without that this is the same question again, or a new one as in a batch over
+ * one prompt. A shorter request doesn't count then: it may be another conversation's.
+ */
+export function continuedRequest(session: DerivedSession, answered: ReadonlyMap<string, unknown>): string | undefined {
+  let index = session.history.length - 1
+  while (index >= 0 && !answered.has(session.history[index]!)) index -= 1
+  return index < session.lastAnswer ? session.history[index] : undefined
+}
+
+/**
+ * The upstream session of a request that has no conversation identity (a plain
+ * SDK call), or null. Such a request is never a tracked chat, and separate
+ * calls can share one opening, so the id says nothing about who continues whom.
+ *
+ * The id is an HMAC, under the buyer's secret, of the conversation's opening:
+ * `instructions`, `system`, and the messages through the first user message
+ * (a string `input` is one user message). The opening stays the same as the
+ * conversation grows, and a message is read by content, not by shape: a client
+ * may send its first turn back as a text part or without the cache marker it
+ * had. The model and the tools are left out, so a conversation keeps its
+ * session when they change. None when the client sent `session_id` itself, none
+ * for a stored Responses conversation (`previous_response_id`,
+ * `conversation`), whose body holds only the new turn, and none when a message
+ * can't be serialized (nested too deep): the request goes out without one.
+ */
+export function deriveSession(
+  headers: Record<string, string>,
+  body: Record<string, unknown> | null,
+  scope: SessionHashScope,
+): DerivedSession | null {
+  if (!body || body['previous_response_id'] || body['conversation'] || getHeader(headers, UPSTREAM_SESSION_HEADER).trim()) return null
+  const input = body['input']
+  const messages = [body['messages'], typeof input === 'string' ? [{ role: 'user', content: input }] : input]
+    .find((list): list is unknown[] => Array.isArray(list) && list.some(isUserMessage))
+  if (!messages) return null
+  try {
+    let digest = ''
+    const start = messages.findIndex(isUserMessage)
+    const history = messages.map((item) => (digest = createHash('sha256').update(digest).update(JSON.stringify(messageItem(item))).digest('base64'))).slice(start)
+    const opening = JSON.stringify([scope.buyerIdentity ?? '', body['instructions'] ?? null, messageContent(body['system']), history[0]])
+    return {
+      id: `synthetic-${createHmac('sha256', scope.secret).update(opening).digest('hex').slice(0, 32)}`,
+      history,
+      lastAnswer: messages.slice(start).map(isModelItem).lastIndexOf(true),
+    }
+  } catch {
+    return null
+  }
+}
 
 /**
  * The request's headers with the conversation's key as `session_id`, unless

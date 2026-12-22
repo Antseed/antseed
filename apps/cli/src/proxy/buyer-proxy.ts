@@ -10,7 +10,7 @@ import {
   sanitizeStreamErrorTrailerValue,
 } from '../http/stream-interruption.js'
 import { BUYER_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { buildRoutingServices, findPinnedRoutingService, routingServiceFreeStatus } from './routing-services.js'
 import { readFileSync, watchFile, unwatchFile } from 'node:fs'
 import { telemetryClientTool, telemetryProtocol, traceFor, type BuyerTelemetry, type ConversationKeySource, type SwitchReason } from '../telemetry/buyer.js'
@@ -157,6 +157,9 @@ import {
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import {
   extractConversationIdentity,
+  continuedRequest,
+  deriveSession,
+  UPSTREAM_SESSION_HEADER,
   requestClientTool,
   hasEarlierTurns,
   trackedSessionKey,
@@ -165,6 +168,7 @@ import {
   parseRequestBodyObject,
   withUpstreamSessionHeader,
   type ConversationIdentity,
+  type DerivedSession,
 } from './conversation-identity.js'
 import { ConversationStore, conversationId, removeLegacyConversationFiles, type ConversationRouterSelection, type StoredConversation } from './conversation-store.js'
 import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
@@ -356,6 +360,10 @@ export const BUYER_RESTART_EXIT_CODE = 75
 const CHAT_REQUEST_PROTOCOLS: readonly ServiceApiProtocol[] = ['openai-chat-completions', 'openai-responses', 'anthropic-messages']
 
 const MIN_RESTART_INTERVAL_MS = 30_000
+/** Derived sessions whose last seller the buyer remembers, as many as the chats it keeps. */
+const MAX_DERIVED_SESSIONS = 10_000
+/** Answered requests remembered per derived session: conversations can share one opening. */
+const MAX_ANSWERS_PER_DERIVED_SESSION = 8
 const BALANCE_CACHE_TTL_MS = 15_000
 /** A balance up to this much past its TTL is answered at once while it refreshes. */
 const BALANCE_REVALIDATE_MS = 45_000
@@ -659,7 +667,19 @@ function rateLimitRetryDelayMs(askedMs: number | null, retryIndex: number): numb
 }
 
 function rateLimitedSellerKey(buyerIdentity: string | undefined, peerId: string, provider: string, serviceId: string | null): string {
-  return `${buyerIdentity ?? ''}\u0000${peerId.toLowerCase()}\u0000${provider.toLowerCase()}\u0000${serviceId ?? ''}`
+  return `${buyerIdentity ?? ''}\u0000${sellerRouteKey(peerId, provider, serviceId)}`
+}
+
+/** One seller's service through one of its providers: where a prompt cache is. */
+function sellerRouteKey(peerId: string, provider: string, serviceId: string | null): string {
+  return `${peerId.toLowerCase()}\u0000${provider.toLowerCase()}\u0000${serviceId ?? ''}`
+}
+
+/** Makes `key` the newest entry of `map`, and drops the oldest one past `max`. */
+function setNewest<V>(map: Map<string, V>, key: string, value: V, max: number): void {
+  map.delete(key)
+  map.set(key, value)
+  if (map.size > max) map.delete(map.keys().next().value!)
 }
 
 async function waitForRetry(delayMs: number, signal: AbortSignal): Promise<boolean> {
@@ -897,6 +917,8 @@ type BuyerDispatchContext = {
   chatPinnedModel: string | null
   preferredConversationPeerId: string | null
   routingConversationKey: string | null
+  /** The session the buyer derived for a client that named none. */
+  derivedSession: DerivedSession | null
   /** Gateway spend tag of the client request; router purchases and attempts get new IDs and inherit it. */
   spendAttributionTag: string | null
   /** Request IDs tracked for chat spend while this client request runs; ended when it is done. */
@@ -1608,6 +1630,10 @@ export class BuyerProxy {
   private readonly _routingModels = new RoutingModelsCache()
   private readonly _modelRoutingClient: ModelRoutingClientApi
   private readonly _conversations = new ConversationStore()
+  /** Keys every session id this buyer derives, so no other buyer derives the same one. Never stored. */
+  private readonly _sessionHashSecret = randomBytes(32)
+  /** By derived session id: the route (`sellerRouteKey`) that answered each request, by the request's last `history` entry. Oldest answer first. */
+  private readonly _derivedSessionAnswers = new Map<string, Map<string, string>>()
   /**
    * Wall-clock of the last model-request activity (dispatch or streamed
    * frame). Exposed on /_antseed/buyer-usage so the desktop pill can show a
@@ -2145,6 +2171,8 @@ export class BuyerProxy {
     requiredParameters: readonly string[]
     requestPolicy: RoutingPolicy | null
     preferredPeerId: string | null
+    /** The route (`sellerRouteKey`) that answered the turn this request continues, for a client that named no session. Unlike `preferredPeerId`, it yields to an explicit order and at the seller's concurrency limit. */
+    derivedRoute?: string | null
     /** Route preview: no random spreading or probing, so it shows the expected order. */
     deterministic?: boolean
     /** Stable key of the conversation, so all its turns go to the seller holding its prompt cache. */
@@ -2300,6 +2328,8 @@ export class BuyerProxy {
     const isRateLimited = (candidate: (typeof ranked)[number]): boolean =>
       !input.deterministic
       && this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now)
+    const isSaturated = (candidate: (typeof ranked)[number]): boolean => typeof candidate.peer.maxConcurrency === 'number' && candidate.peer.maxConcurrency > 0
+      && (this._inFlightBySeller.get(candidate.peerId.toLowerCase()) ?? 0) >= candidate.peer.maxConcurrency
     const openChannels = input.openChannels ? input.openChannels() : this._openChannelPeers(request.headers[BUYER_IDENTITY_HEADER])
     // Among the sellers the buyer's limits allow, rank by what this buyer has
     // seen them do: expected cost of a successful answer, spread across the
@@ -2315,8 +2345,7 @@ export class BuyerProxy {
         : candidate.minImageUsdPerImage,
       coolingDown: isCooling(candidate) || isRateLimited(candidate),
       ...(openChannels ? { channelOpen: modelRouteTotalPrice(candidate) === 0 || openChannels.has(candidate.peerId.toLowerCase()) } : {}),
-      saturated: typeof candidate.peer.maxConcurrency === 'number' && candidate.peer.maxConcurrency > 0
-        && (this._inFlightBySeller.get(candidate.peerId.toLowerCase()) ?? 0) >= candidate.peer.maxConcurrency,
+      saturated: isSaturated(candidate),
       reported: candidate.offer.performance ?? null,
     }), this._sellerHealth, shape, {
       now,
@@ -2359,13 +2388,24 @@ export class BuyerProxy {
     if (rateLimited.length > 0) {
       candidates = [...candidates.filter((candidate) => !isRateLimited(candidate)), ...rateLimited]
     }
+    // How the eligible sellers were put in order. Only the buyer's adaptive
+    // order, unsorted by the policy and with no route chain, spreads traffic.
+    const policySort = effectivePolicy?.sort && effectivePolicy.sort !== 'balanced' ? effectivePolicy.sort : null
+    const selectionOrdering: RouteSelection['ordering'] = policySort ?? (routingPreferences ? 'expected-cost' : 'trust')
+    const spreads = selectionOrdering === 'expected-cost' && !chainPosition?.size
     // Conversation affinity is a soft preference: it only reorders sellers the
     // policy already allows, and yields to an explicit per-model route.
+    // A derived seller also yields to any order the buyer asked for: it leads
+    // only where the buyer would spread, below its concurrency limit, and never
+    // past a free seller when free ones go first.
+    const derivedMayLead = (candidate: (typeof ranked)[number]): boolean => spreads && !isSaturated(candidate)
+      && sellerRouteKey(candidate.peerId, candidate.offer.provider, candidate.serviceId) === input.derivedRoute
+      && !(orderingPolicy?.preferFreePeers && modelRouteTotalPrice(candidates[0]!) === 0 && modelRouteTotalPrice(candidate) !== 0)
     const preferredPeerId = input.preferredPeerId
     let conversationFirst = false
-    if (preferredPeerId && !findModelRoute(effectivePolicy, requestedService)) {
+    if ((preferredPeerId ?? input.derivedRoute) && !findModelRoute(effectivePolicy, requestedService)) {
       const preferredIndex = candidates.findIndex((candidate) => (
-        candidate.peer.peerId.toLowerCase() === preferredPeerId
+        (preferredPeerId ? candidate.peer.peerId.toLowerCase() === preferredPeerId : derivedMayLead(candidate))
         && !isCoolingDown(this._peerHealth.get(candidate.peer.peerId), now)
         && !healthOf(candidate).unhealthy
         && !isRateLimited(candidate)
@@ -2376,11 +2416,6 @@ export class BuyerProxy {
       }
       conversationFirst = preferredIndex >= 0
     }
-    // How the eligible sellers were put in order. Only the buyer's adaptive
-    // order, unsorted by the policy and with no route chain, spreads traffic.
-    const policySort = effectivePolicy?.sort && effectivePolicy.sort !== 'balanced' ? effectivePolicy.sort : null
-    const selectionOrdering: RouteSelection['ordering'] = policySort ?? (routingPreferences ? 'expected-cost' : 'trust')
-    const spreads = selectionOrdering === 'expected-cost' && !chainPosition?.size
     // A seller tried last shares no traffic: the planner left it out of the pool.
     const pool = spreads ? adaptive.pool : []
     const poolWeight = (candidate: (typeof ranked)[number]): number => 1 / Math.max(healthOf(candidate).score, 1e-9) ** 2
@@ -4898,6 +4933,12 @@ export class BuyerProxy {
     if (conversationIdentity) {
       Object.assign(serializedReq.headers, withUpstreamSessionHeader(serializedReq.headers, conversationIdentity))
     }
+    // A client that names no session (a plain SDK call) is not a chat, but its
+    // conversation still needs one upstream session for its prompt cache.
+    const derivedSession = isConversationRequest && !conversationIdentity
+      ? deriveSession(serializedReq.headers, conversationBody, { secret: this._sessionHashSecret, buyerIdentity: buyerIdentity ?? null })
+      : null
+    if (derivedSession) serializedReq.headers[UPSTREAM_SESSION_HEADER] = derivedSession.id
     // Internal marker from the system proxy: source profile used only for
     // local conversation attribution. Stripped here so it never reaches a seller.
     delete serializedReq.headers[SYSTEM_PROXY_SOURCE_HEADER]
@@ -5001,6 +5042,7 @@ export class BuyerProxy {
       preferredConversationPeerId,
       // Cache-reuse observations only feed a router, so skip them when none is configured.
       routingConversationKey: activeSelection ? routingConversationKey : null,
+      derivedSession,
       spendAttributionTag,
       trackedRequestIds: [],
     }
@@ -5330,6 +5372,18 @@ export class BuyerProxy {
     else res.once('finish', () => this._conversations.recordAnswer(conversationId, route))
   }
 
+  /** Remembers the route that answered a derived session, so the next turn goes back to it. An error is no answer. */
+  private _recordDerivedSessionAnswer(session: DerivedSession | null, route: string, result: CompletedPeerDispatch, statusCode: number): void {
+    if (!session || !isDispatchAnswer(result, statusCode)) return
+    const answers = this._derivedSessionAnswers.get(session.id) ?? new Map<string, string>()
+    // A turn takes the place of the one it continues, so a long conversation
+    // doesn't push out others. The opening stays: they may continue it too.
+    const continued = continuedRequest(session, answers)
+    if (continued && continued !== session.history[0]) answers.delete(continued)
+    setNewest(answers, session.history.at(-1)!, route, MAX_ANSWERS_PER_DERIVED_SESSION)
+    setNewest(this._derivedSessionAnswers, session.id, answers, MAX_DERIVED_SESSIONS)
+  }
+
   /** Send a fixed-model or pinned-seller request without buying a model recommendation. */
   private async _dispatchDirectModelRequest(res: ServerResponse, context: BuyerDispatchContext): Promise<void> {
     const prepared = this._prepareInferenceRequest(res, context)
@@ -5360,7 +5414,7 @@ export class BuyerProxy {
     const nativeVideo = nativeVideoRoute(request)
     let serializedReq = request
     const { requiredParameters, requestPolicy, signal, effectivePinnedPeer,
-      preferredConversationPeerId, routingConversationKey } = context
+      preferredConversationPeerId, routingConversationKey, derivedSession } = context
     const {
       body: servicePinBody,
       headers: servicePinHeaders,
@@ -5490,6 +5544,11 @@ export class BuyerProxy {
       // Conversations the client identifies (session id, prompt-cache key)
       // stay on one seller so its prompt cache keeps paying off.
       const affinityKey = routingConversationKey ?? promptCacheKey(serializedReq)
+      // One the buyer derived a session for goes back to the seller that answered
+      // the request it continues, for the same service only. Sharing an opening is
+      // no proof: a batch over one prompt keeps spreading.
+      const derivedAnswers = derivedSession && this._derivedSessionAnswers.get(derivedSession.id)
+      const derivedRoute = derivedAnswers?.get(continuedRequest(derivedSession!, derivedAnswers) ?? '') ?? null
       const shape = requestShape(serializedReq)
       const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({
         modelPeers: selection.candidatePeers,
@@ -5502,6 +5561,7 @@ export class BuyerProxy {
         requiredParameters: routeRequiredParameters,
         requestPolicy,
         preferredPeerId: preferredConversationPeerId,
+        derivedRoute,
         affinityKey,
         ...(deterministic ? { deterministic } : {}),
       })
@@ -5750,6 +5810,7 @@ export class BuyerProxy {
             if (trackedConversationId && answered) {
               this._recordConversationRoute(res, trackedConversationId, `${selected.peer.peerId}@${selected.serviceId}`, conversationPinAtRouting, result)
             }
+            this._recordDerivedSessionAnswer(derivedSession, sellerRouteKey(selected.peer.peerId, selected.offer.provider, selected.serviceId), result, res.statusCode)
             return result
           }
           // Never retry a video on another seller: a create may already have
@@ -6044,6 +6105,7 @@ export class BuyerProxy {
     if (result.done && trackedConversationId && pinnedServiceId && (source === 'direct' || isDispatchAnswer(result, res.statusCode))) {
       this._recordConversationRoute(res, trackedConversationId, `${selectedPeer.peerId}@${pinnedServiceId}`, conversationPinAtRouting, result)
     }
+    if (result.done && selectedPlan) this._recordDerivedSessionAnswer(derivedSession, sellerRouteKey(selectedPeer.peerId, selectedPlan.provider, pinnedServiceId), result, res.statusCode)
     // A pinned peer is never retried against another peer; the caller reports
     // any failure. Failures only the seller can cause still count against it.
     if (!result.done && !isBuyerFault(result) && this._attribution.isBuyerHealthy(this._now())) {
