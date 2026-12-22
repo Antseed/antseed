@@ -4,6 +4,7 @@ import {Actions, Button, Heading, Section, ThemedImg, Wash} from '../../componen
 import {useInView} from '../../lib/useInView';
 import {useStill} from '../../lib/useStill';
 import {FeatureList} from '../../parts/FeatureList';
+import {DownloadButton} from '../../parts/DownloadButton/DownloadButton';
 import {PAINTING, PAY_PATHS, type Coin, type PayPath} from './payPaths';
 import styles from './Pay.module.css';
 
@@ -31,7 +32,9 @@ function Path({path, index}: {path: PayPath; index: number}): JSX.Element {
       <h3 className={styles.title} data-rv="">{path.title}</h3>
       <FeatureList className={styles.features} itemClassName={styles.feature} items={path.features} />
       <Actions fill className={styles.actions}>
-        {path.actions.map((a) => <Button key={a.label} href={a.href} variant={a.variant} size="page">{a.label}</Button>)}
+        {path.actions.map((a) => 'desktopDownload' in a
+          ? <DownloadButton key={a.label} text={a.label} variant={a.variant} size="page" />
+          : <Button key={a.label} href={a.href} variant={a.variant} size="page">{a.label}</Button>)}
       </Actions>
     </article>
   );

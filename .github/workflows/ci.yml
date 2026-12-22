@@ -9,6 +9,9 @@ on:
   # runs are narrowed to what the diff can reach.
   merge_group:
 
+env:
+  pnpm_config_pm_on_fail: error
+
 # A newer push to a pull request replaces the run for the older push. Runs on main are never
 # cancelled: each has its own group.
 concurrency:
@@ -28,9 +31,9 @@ jobs:
         uses: actions/checkout@v4
 
       - &setup-pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          version: 9.15.4
+          version: 12.26.0
 
       # The Node version .nvmrc pins, for the cache below (setup-node reads the same file).
       - &node-version

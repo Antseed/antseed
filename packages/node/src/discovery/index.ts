@@ -15,7 +15,7 @@ export {
 export { PeerAnnouncer, type AnnouncerConfig } from './announcer.js';
 export { PeerLookup, DEFAULT_LOOKUP_CONFIG, type LookupConfig, type LookupResult } from './peer-lookup.js';
 
-export { OFFICIAL_BOOTSTRAP_NODES, parseBootstrapList, mergeBootstrapNodes, toBootstrapConfig, type BootstrapNode } from './bootstrap.js';
+export { OFFICIAL_BOOTSTRAP_NODES, PUBLIC_FALLBACK_BOOTSTRAP_NODES, parseBootstrapList, mergeBootstrapNodes, toBootstrapConfig, type BootstrapNode } from './bootstrap.js';
 export { encodeMetadata, encodeMetadataForSigning, decodeMetadata } from './metadata-codec.js';
 export { validateMetadata, MAX_METADATA_SIZE, MAX_PROVIDERS, type ValidationError } from './metadata-validator.js';
 export {
@@ -59,10 +59,25 @@ export {
   isGithubRepository,
   type PeerVerificationLink,
 } from './verification-links.js';
-export { parsePublicAddress, MAX_PUBLIC_ADDRESS_LENGTH, type ParsedPublicAddress } from './public-address.js';
+export { parsePublicAddress, formatPublicAddress, unwrapBracketedHost, MAX_PUBLIC_ADDRESS_LENGTH, type ParsedPublicAddress } from './public-address.js';
+export {
+  BlockedAddressError,
+  isBlockedHost,
+  isForbiddenIp,
+  isPrivateDiscoveryNetwork,
+  assertPublicDialAddress,
+  createGuardedLookup,
+  guardedLookup,
+  selectDialLookup,
+  type DialAddressLookup,
+} from './address-guard.js';
 export { sanitizePeerDisplayName } from './display-name.js';
 export { type MetadataResolver, type PeerEndpoint } from './metadata-resolver.js';
-export { HttpMetadataResolver, MAX_METADATA_HTTP_RESPONSE_SIZE, type HttpMetadataResolverConfig } from './http-metadata-resolver.js';
+export {
+  HttpMetadataResolver,
+  MAX_METADATA_HTTP_RESPONSE_SIZE,
+  type HttpMetadataResolverConfig,
+} from './http-metadata-resolver.js';
 export { DHTHealthMonitor, DEFAULT_HEALTH_THRESHOLDS, type DHTHealthSnapshot, type HealthThresholds } from './dht-health.js';
 export {
   buildNetworkServiceOffers,

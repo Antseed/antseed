@@ -1,13 +1,15 @@
 /** The site nav's links: one list for the bar, the phone menu and the docs' mobile sidebar. Internal links end in a slash. */
 
-export type NavItem = {label: string; href: string};
+import {STATS_LINKS} from '@site/src/lib/statsFallback';
+
+/** `fallback`: where the item goes, and what it says, while AntSeedStats is down (src/lib/statsFallback.ts). */
+export type NavItem = {label: string; href: string; fallback?: {href: string; label?: string}};
 export type ProviderItem = NavItem & {description: string; shortDescription: string};
 
 export const NETWORK: NavItem = {label: 'Network', href: '/network/'};
 export const ECOSYSTEM: NavItem = {label: 'Ecosystem', href: '/ecosystem/'};
-export const LIVE_PRICES: NavItem = {label: 'Live prices', href: 'https://antseedstats.com/network'};
+export const LIVE_PRICES: NavItem = {label: 'Live prices', ...STATS_LINKS.livePrices};
 export const DOCS: NavItem = {label: 'Docs', href: '/docs/'};
-export const GATEWAY: NavItem = {label: 'Set Up Gateway', href: '/docs/quickstart/'};
 
 /** The Providers menu: `description` in the bar's dropdown, `shortDescription` where the phone menu has less room. */
 export const PROVIDERS: readonly ProviderItem[] = [

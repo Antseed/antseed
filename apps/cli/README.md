@@ -1,6 +1,6 @@
 # Antseed CLI + Dashboard
 
-Command-line interface and web dashboard for the Antseed Network — a P2P network for AI services.
+Command-line interface and web dashboard for Antseed, the open intelligence network.
 
 > **Important:** Antseed is designed for providers who build differentiated services on top of AI APIs — such as TEE-secured inference, domain-specific skills and agents, fine-tuned models, or managed product experiences. Simply reselling raw API access or subscription credentials is not the intended use and may violate your upstream provider's terms of service. Subscription-based plugins (`provider-claude-code`, `provider-claude-oauth`) are for testing and development only.
 
@@ -619,6 +619,7 @@ Use `base-sepolia` for testing with MockUSDC.
 ### Runtime Controls
 
 - `ANTSEED_BASE_RPC_URL=<url>` — custom Base JSON-RPC endpoint for seller on-chain operations (recommended for production)
+- `ANTSEED_BASE_FALLBACK_RPC_URLS=<url>,<url>` — HTTPS RPC fallbacks for seller on-chain operations, ahead of fallbacks in the config file. HTTP is allowed only on loopback
 - `ANTSEED_COMPARABLE_PRICES_URL=<url>` — retail-prices models API for the `antseed buyer activity` Saved tile (OpenRouter-compatible schema, e.g. `https://openrouter.ai/api/v1/models`). Release builds ship with a baked-in default; set the variable to override it, or set it to an empty string to disable the savings baseline. Builds from source have no default
 - `ANTSEED_BUYER_METADATA_FETCH_TIMEOUT_MS=<ms>` — runtime override for buyer peer-discovery metadata fetch timeout
 - `ANTSEED_BUYER_DISABLE_METADATA_V2_SERVICES=true` — suppress buyer per-service metadata v2 attribution while keeping aggregate usage totals
@@ -844,7 +845,7 @@ This is on by default; `--no-enroll` turns it off. A model whose bank isn't read
 is then not audited, and the run audits the others and exits with an error:
 
 ```bash
-antseed --config ./audit-config.json verifier run gpt-6.1-sol --max-enrollment-requests 1000
+antseed --config ./audit-config.json verifier run gpt-6.2-sol --max-enrollment-requests 1000
 ```
 
 The request budget is **per build and round** (2000 unless `--max-enrollment-requests`

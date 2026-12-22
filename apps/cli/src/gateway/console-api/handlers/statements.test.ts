@@ -36,10 +36,19 @@ let alsoIndexed = false
 /** Deposits the buyer recorded for the wallet. */
 let history: string[] = []
 const LATE_DEPOSIT = `0x${'e4'.repeat(32)}`
+/** A deposit of March 2026 whose check waits for `depositGate`. */
+const SLOW_DEPOSIT = `0x${'e5'.repeat(32)}`
 let ledgerSeq = 0
 /** The buyer's payment channels (`GET /_antseed/channels`), and whether reading them fails. */
 let channels: Array<Record<string, unknown>> = []
 let channelsDown = false
+/** The month the explorer is asked for; it answers once `explorerGate` resolves, when set. */
+let explorerMonth = [OCT, NOV]
+let explorerGate: Promise<void> | null = null
+/** Deposit checks wait for this, when set. */
+let depositGate: Promise<void> | null = null
+/** Runs while the route resolves the workspace wallet (to move the clock meanwhile). */
+let resolvingWallet: (() => void) | null = null
 
 before(async () => {
   dir = mkdtempSync(join(tmpdir(), 'antseed-statements-'))
@@ -80,17 +89,20 @@ function setup(): ConsoleRouter {
   registerWalletRoutes(router, fakeDeps(store, () => now), {
     buyer: buyer.client,
     requireWorkspaceAccess: fakeRequireWorkspaceAccess,
-    walletAddress: async () => WALLET,
+    walletAddress: async () => { resolvingWallet?.(); return WALLET },
     resolveChain: async () => CHAIN,
     verifyDeposit: async (_chain, txHash, wallet) => {
+      await depositGate
+      if (txHash === SLOW_DEPOSIT) return { txHash, wallet, kind: 'transfer', creditedUsdc: 30_000_000, feeUsdc: 0, blockNumber: 5, blockTime: Date.UTC(2026, 2, 9), sources: [] }
       return txHash === LATE_DEPOSIT ? { txHash, wallet, kind: 'transfer', creditedUsdc: 20_000_000, feeUsdc: 0, blockNumber: 4, blockTime: OCT + 50_000, sources: [] } : null
     },
     statements: {
       fetchSettlements: async (url, buyerAddress, from, to): Promise<SettlementRead> => {
+        await explorerGate
         if (explorerDown) throw new Error('explorer unreachable')
         assert.equal(url, 'https://explorer.test')
         assert.equal(buyerAddress, WALLET)
-        assert.deepEqual([from, to], [OCT, NOV])
+        assert.deepEqual([from, to], explorerMonth)
         return {
           settlements: [
             { seller: `0x${SELLER_A}`, channelId: null, txHash: `0x${'f1'.repeat(32)}`, time: OCT + 10_000, amountUsdc: 4_000_000 },
@@ -99,6 +111,7 @@ function setup(): ConsoleRouter {
           indexed: [{ chainId: CHAIN.evmChainId, at: indexedAt }, ...(alsoIndexed ? [{ chainId: 1, at: Date.UTC(2030, 0, 1) }] : [])],
         }
       },
+      responseDeadlineMs: 50,
       peers: async () => new Map([[SELLER_A, { name: 'Northwind', verificationLinks: [{ kind: 'domain' as const, label: 'northwind.example', href: 'https://northwind.example' }] }]]),
     },
   })
@@ -207,6 +220,13 @@ test('a month is not final on a settlement list cached before the explorer went 
   explorerDown = true
   const stale = await call(router, 'GET', path, admin()) as PurchaseStatement
   assert.equal(stale.status, 'open')
+  assert.equal(stale.settlementsPending, true, 'the earlier list is shown while a new read runs, and never issued')
+  assert.equal(store.getStatement(workspaceId, '2026-10'), null)
+  await new Promise((resolve) => setImmediate(resolve))
+  const failed = await call(router, 'GET', path, admin()) as PurchaseStatement
+  assert.equal(failed.status, 'open')
+  assert.equal(failed.settlementsPending, undefined)
+  assert.equal(failed.settlementsSource, null, 'once the new read failed, the earlier list is not shown as the payments')
   assert.equal(store.getStatement(workspaceId, '2026-10'), null)
   explorerDown = false
 })
@@ -332,6 +352,138 @@ test('a week after the month, a statement the explorer still cannot list settlem
   assert.ok(issued.suppliers.every((supplier) => supplier.settlements === null))
   const later = await call(setup(), 'GET', path, admin()) as PurchaseStatement
   assert.equal(later.settlementsSource, null, 'kept as issued once the explorer answers again')
+})
+
+/** An explorer that answers when the returned function is called. */
+function holdExplorer(): () => Promise<void> {
+  let open!: () => void
+  explorerGate = new Promise((resolve) => { open = resolve })
+  return async () => {
+    open()
+    explorerGate = null
+    // The cache records the answer once the read's continuations have run.
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+}
+
+test('a statement does not wait for a slow explorer: a draft without settlements at once, never issued, then the settlements once read', async () => {
+  const router = setup()
+  const path = `/workspaces/${workspaceId}/statements/2026-05`
+  store.setBillingProfile(workspaceId, PROFILE)
+  now = Date.UTC(2026, 5, 3)
+  explorerMonth = [Date.UTC(2026, 4, 1), Date.UTC(2026, 5, 1)]
+  const answer = holdExplorer()
+  try {
+    const waiting = await call(router, 'GET', path, admin()) as PurchaseStatement
+    assert.equal(waiting.status, 'open', 'not issued while its settlements are loading, though the month is over')
+    assert.equal(waiting.settlementsPending, true)
+    assert.equal(waiting.settlementsSource, null)
+    assert.ok(waiting.suppliers.every((supplier) => supplier.settlements === null))
+    assert.equal(store.getStatement(workspaceId, '2026-05'), null)
+    // The read went on; the next view finds it.
+    await answer()
+    const read = await call(router, 'GET', path, admin()) as PurchaseStatement
+    assert.equal(read.status, 'final')
+    assert.equal(read.settlementsPending, undefined)
+    assert.equal(read.settlementsSource, 'https://explorer.test')
+    assert.ok(read.suppliers.some((supplier) => supplier.settlements?.length))
+  } finally {
+    explorerMonth = [OCT, NOV]
+    explorerGate = null
+  }
+})
+
+test('a settlement list that expires while the statement is built is shown as loading, never issued', async () => {
+  const router = setup()
+  const path = `/workspaces/${workspaceId}/statements/2026-04`
+  const readAt = Date.UTC(2026, 4, 3)
+  explorerMonth = [Date.UTC(2026, 3, 1), Date.UTC(2026, 4, 1)]
+  store.deleteBillingProfile(workspaceId)
+  try {
+    now = readAt
+    assert.equal((await call(router, 'GET', path, admin()) as PurchaseStatement).status, 'open', 'a draft without billing details; its list is cached')
+    store.setBillingProfile(workspaceId, PROFILE)
+    // The route starts a moment before the list's TTL ends and reads it a moment after.
+    now = readAt + 5 * 60 * 1000 - 1
+    resolvingWallet = () => { now += 2 }
+    const answer = holdExplorer()
+    const expiring = await call(router, 'GET', path, admin()) as PurchaseStatement
+    resolvingWallet = null
+    assert.equal(expiring.status, 'open')
+    assert.equal(expiring.settlementsPending, true)
+    assert.equal(store.getStatement(workspaceId, '2026-04'), null)
+    await answer()
+    assert.equal((await call(router, 'GET', path, admin()) as PurchaseStatement).status, 'final', 'issued from the refreshed list')
+  } finally {
+    explorerMonth = [OCT, NOV]
+    explorerGate = null
+    resolvingWallet = null
+  }
+})
+
+test('a deposit check that takes long holds neither the statement nor its settlements, and its deposit appears once checked', async () => {
+  const router = setup()
+  const path = `/workspaces/${workspaceId}/statements/2026-03`
+  store.setBillingProfile(workspaceId, PROFILE)
+  now = Date.UTC(2026, 3, 3)
+  explorerMonth = [Date.UTC(2026, 2, 1), Date.UTC(2026, 3, 1)]
+  const recorded = history
+  history = [SLOW_DEPOSIT]
+  const historyReads = () => buyer.requests.filter((req) => req.url.startsWith('/_antseed/deposits/history')).length
+  const readsBefore = historyReads()
+  let releaseDeposits!: () => void
+  depositGate = new Promise((resolve) => { releaseDeposits = resolve })
+  const answer = holdExplorer()
+  try {
+    const waiting = await call(router, 'GET', path, admin()) as PurchaseStatement
+    assert.equal(waiting.settlementsPending, true)
+    assert.equal(waiting.fundingPending, true)
+    await answer()
+    // The console's next poll: the settlements are read, the deposit check still runs (joined, not started again).
+    const read = await call(router, 'GET', path, admin()) as PurchaseStatement
+    assert.equal(read.settlementsPending, undefined)
+    assert.equal(read.status, 'final', 'funding is read again on every view: it does not hold the statement back')
+    assert.equal(read.fundingPending, true)
+    assert.deepEqual(read.funding.deposits, [])
+    // The check finishes; the next poll shows its deposit, from the store, without another check.
+    releaseDeposits()
+    let checked = read
+    for (let poll = 0; poll < 50 && checked.fundingPending; poll += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      checked = await call(router, 'GET', path, admin()) as PurchaseStatement
+    }
+    assert.equal(checked.fundingPending, undefined)
+    assert.deepEqual(checked.funding.deposits.map((deposit) => deposit.txHash), [SLOW_DEPOSIT])
+    assert.equal(historyReads() - readsBefore, 1, 'one deposit check for all three views')
+  } finally {
+    releaseDeposits()
+    depositGate = null
+    history = recorded
+    explorerMonth = [OCT, NOV]
+    explorerGate = null
+  }
+})
+
+test('a deposit backlog larger than one check goes on with the next view, without waiting out the rest between checks', async () => {
+  const router = setup()
+  const path = `/workspaces/${workspaceId}/statements/2026-02`
+  now = Date.UTC(2026, 1, 10)
+  explorerMonth = [Date.UTC(2026, 1, 1), Date.UTC(2026, 2, 1)]
+  const recorded = history
+  // One more than a check takes (none of them a deposit of this workspace).
+  history = Array.from({ length: 51 }, (_, index) => `0x${index.toString(16).padStart(64, 'd')}`)
+  const historyReads = () => buyer.requests.filter((req) => req.url.startsWith('/_antseed/deposits/history')).length
+  try {
+    const before = historyReads()
+    await call(router, 'GET', path, admin())
+    await call(router, 'GET', path, admin())
+    assert.equal(historyReads() - before, 2, 'the second view checks the rest')
+    await call(router, 'GET', path, admin())
+    assert.equal(historyReads() - before, 2, 'nothing left: the third view rests')
+  } finally {
+    history = recorded
+    explorerMonth = [OCT, NOV]
+  }
 })
 
 test('periods: malformed is a 400, a month not started yet a 404', async () => {

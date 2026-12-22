@@ -38,3 +38,7 @@ The provider reads Codex credentials from the auth file, derives `chatgpt-accoun
 If the access token is expired or close to expiry, the provider refreshes it automatically against `https://auth.openai.com/oauth/token` using the stored refresh token, then writes the updated credentials back to the auth file. It also forces a refresh and retries once if the upstream returns `401`.
 
 Transient upstream failures (`429`, `500`, `502`, `503`, `504`) are retried with exponential backoff.
+
+### Reasoning efforts (testing only)
+
+When `antseed seller start` starts the provider, it reads the Codex backend's model list (`GET https://chatgpt.com/backend-api/codex/models?client_version=<version>`) with the same token and `chatgpt-account-id` the relay sends, and announces the `effort` of each model's `supported_reasoning_levels` as `capabilities.reasoningEfforts` for the services whose config sets no list. The backend lists the models that Codex version supports (the plugin sends a fixed one, `CODEX_CLIENT_VERSION` in `src/reasoning.ts`), so a model newer than that version is not listed and keeps its configured capabilities. If the list can't be read within 10 seconds or has another shape, the provider logs one line and announces the configured capabilities.

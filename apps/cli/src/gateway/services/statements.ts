@@ -22,7 +22,7 @@ export const STATEMENT_GRACE_MS = DAY_MS
  * When the chain explorer still cannot list a month's settlements this long after it ends, the statement is
  * issued without them (marked as not read) rather than staying a draft: the purchases are the gateway's own record.
  */
-export const SETTLEMENTS_WAIT_MS = 7 * DAY_MS
+export const ISSUE_WITHOUT_SETTLEMENTS_AFTER_MS = 7 * DAY_MS
 const OUTSIDE_TIMEOUT_MS = 10_000
 /** Settlements read per explorer page, and at most this many pages (50,000 settlements) per statement. */
 const SETTLEMENT_PAGE = 1000
@@ -82,36 +82,69 @@ export interface SettlementRead {
   indexed: Array<{ chainId: number; at: number }>
 }
 
+interface SettlementSource { collection: string; amount: string }
+/** The explorer's settlement volumes: one row per settled channel and transaction. */
+const VOLUME_SOURCE: SettlementSource = { collection: 'settlementVolumes', amount: 'deltaUsdc' }
+/**
+ * Per-service settlement rows, on an explorer from before settlement volumes: three times as many, and missing a
+ * settlement that carried no service usage, whose amount they add to the channel's next one.
+ */
+const LEGACY_SERVICE_SOURCE: SettlementSource = { collection: 'settlementServices', amount: 'deltaAmountUsdc' }
+
+/** The explorer's schema has no such source (GraphQL validation names the field it could not query). */
+class UnknownSource extends Error {}
+
 /**
  * Settlements that paid sellers from `buyer`'s credits in [from, to), from
  * the explorer's GraphQL index (Antscan), one row per seller and transaction,
  * with how far the explorer had indexed when it answered.
  */
 export async function fetchSettlements(explorerUrl: string, buyer: string, from: number, to: number, fetchImpl: Fetch = fetch): Promise<SettlementRead> {
+  try {
+    return await fetchSettlementsFrom(VOLUME_SOURCE, explorerUrl, buyer, from, to, fetchImpl)
+  } catch (error) {
+    if (!(error instanceof UnknownSource)) throw error
+  }
+  return fetchSettlementsFrom(LEGACY_SERVICE_SOURCE, explorerUrl, buyer, from, to, fetchImpl)
+}
+
+async function fetchSettlementsFrom(source: SettlementSource, explorerUrl: string, buyer: string, from: number, to: number,
+  fetchImpl: Fetch): Promise<SettlementRead> {
   const merged = new Map<string, Settlement>()
   let indexed: SettlementRead['indexed'] = []
   let after: string | null = null
+  const url = `${explorerUrl.replace(/\/$/, '')}/graphql`
+  const range = { buyer: buyer.toLowerCase(), from: Math.floor(from / 1000), to: Math.ceil(to / 1000) }
   for (let page = 0; page < SETTLEMENT_PAGES; page += 1) {
     // The checkpoint is read with the first page, so nothing indexed after it is taken for complete.
     const query = `query ($buyer: String!, $from: Int!, $to: Int!, $after: String) {
       ${after === null ? '_meta { status }' : ''}
-      settlementServices(where: { buyer: $buyer, timestamp_gte: $from, timestamp_lt: $to, deltaAmountUsdc_gt: "0" },
+      settlements: ${source.collection}(where: { buyer: $buyer, timestamp_gte: $from, timestamp_lt: $to, ${source.amount}_gt: "0" },
         orderBy: "timestamp", orderDirection: "asc", limit: ${SETTLEMENT_PAGE}, after: $after) {
-        items { txHash seller channelId deltaAmountUsdc timestamp }
+        items { txHash seller channelId amountUsdc: ${source.amount} timestamp }
         pageInfo { hasNextPage endCursor }
       }
     }`
-    const variables = { buyer: buyer.toLowerCase(), from: Math.floor(from / 1000), to: Math.ceil(to / 1000), after }
-    const response = await fetchWithTimeout(fetchImpl, `${explorerUrl.replace(/\/$/, '')}/graphql`, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query, variables }),
+    const response = await fetchWithTimeout(fetchImpl, url, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query, variables: { ...range, after } }),
     })
-    if (!response.ok) throw new Error(`explorer: HTTP ${response.status}`)
-    const body = await response.json() as {
-      data?: { _meta?: { status?: Record<string, { id?: unknown; block?: { timestamp?: unknown } }> }; settlementServices?: { items?: Array<Record<string, unknown>>; pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } } }
+    if (!response.ok && response.status !== 400) throw new Error(`explorer: HTTP ${response.status}`)
+    const body = await response.json().catch(() => ({})) as {
+      data?: {
+        _meta?: { status?: Record<string, { id?: unknown; block?: { timestamp?: unknown } }> }
+        settlements?: { items?: Array<Record<string, unknown>>; pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } }
+      }
       errors?: Array<{ message?: string }>
     }
-    const result = body.data?.settlementServices
-    if (!result) throw new Error(`explorer: ${body.errors?.[0]?.message ?? 'no settlements in the answer'}`)
+    const firstMessage = body.errors?.[0]?.message
+    // A schema without this source: GraphQL validation names the field, with a 200 or a 400.
+    const unknownSource = after === null && body.errors?.some(({ message = '' }) => /Cannot query field|is not defined by type/.test(message)
+      && (message.includes(`"${source.collection}"`) || message.includes(`"${source.amount}`)))
+    if (unknownSource) throw new UnknownSource(`explorer: ${firstMessage}`)
+    // Any other 400 is a failed read, whatever its body holds.
+    if (!response.ok) throw new Error(`explorer: HTTP ${response.status}`)
+    const result = body.data?.settlements
+    if (!result) throw new Error(`explorer: ${firstMessage ?? 'no settlements in the answer'}`)
     if (after === null) {
       indexed = Object.values(body.data?._meta?.status ?? {})
         .map((chain) => ({ chainId: Number(chain?.id), at: Number(chain?.block?.timestamp) * 1000 }))
@@ -120,9 +153,9 @@ export async function fetchSettlements(explorerUrl: string, buyer: string, from:
     for (const item of result.items ?? []) {
       const seller = String(item['seller'] ?? '').toLowerCase()
       const txHash = String(item['txHash'] ?? '').toLowerCase()
-      const amount = Number(item['deltaAmountUsdc'] ?? 0)
+      const amount = Number(item['amountUsdc'] ?? 0)
       if (!seller || !txHash || !Number.isSafeInteger(amount)) continue
-      // A settlement is split per service; one row per seller and transaction.
+      // One transaction can settle several channels (or services) of a seller; one row per seller and transaction.
       const key = `${seller}:${txHash}`
       const known = merged.get(key)
       if (known) known.amountUsdc += amount

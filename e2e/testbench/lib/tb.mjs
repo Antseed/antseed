@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { appendFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { chainReader, verifySettlement } from './chain.mjs';
@@ -13,9 +14,11 @@ import { analyzePayments, analyzeRecordedCosts, bootstrapCounts, BUYER_PATTERNS,
 
 const { keccak256, toUtf8Bytes, Wallet } = createRequire(import.meta.url)('ethers');
 
-/** Parses an OpenAI SSE stream into its text and the final usage chunk. */
+/** Parses an OpenAI SSE stream into its text, its tool calls' arguments, its finish reason and the final usage chunk. */
 export function parseSse(text) {
   let content = '';
+  let toolArguments = '';
+  let finishReason = null;
   let usage = null;
   let done = false;
   for (const line of text.split('\n')) {
@@ -23,10 +26,14 @@ export function parseSse(text) {
     const data = line.slice(6).trim();
     if (data === '[DONE]') { done = true; continue; }
     const chunk = JSON.parse(data);
-    for (const choice of chunk.choices ?? []) content += choice.delta?.content ?? '';
+    for (const choice of chunk.choices ?? []) {
+      content += choice.delta?.content ?? '';
+      for (const call of choice.delta?.tool_calls ?? []) toolArguments += call.function?.arguments ?? '';
+      if (choice.finish_reason) finishReason = choice.finish_reason;
+    }
     if (chunk.usage) usage = chunk.usage;
   }
-  return { content, usage, done };
+  return { content, toolArguments, finishReason, usage, done };
 }
 
 function percentile(values, p) {
@@ -36,6 +43,71 @@ function percentile(values, p) {
 }
 
 const SETTLE_WATCH_MS = 90_000;
+/** Max textual bytes buffered in memory by `requestRaw` (for bounded diagnostic preview & JSON parsing). */
+export const RAW_TEXT_CAPTURE_LIMIT = 256 * 1024;
+
+/**
+ * Streams a raw HTTP response in O(1) memory: keeps the first 64 raw bytes (`head`), exact raw
+ * `bytes` count, and streaming `sha256` hex digest; for textual responses captures at most
+ * `RAW_TEXT_CAPTURE_LIMIT` bytes for `text` and parses `json` only when the full body fits.
+ */
+async function captureRawResponse(response, verb) {
+  const headers = Object.fromEntries(response.headers);
+  const contentType = (headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+  const isTextual = contentType === 'application/json' || contentType.endsWith('+json') || contentType.startsWith('text/');
+  let bytes = 0;
+  const prefix = Buffer.alloc(64);
+  let headLen = 0;
+  const hash = createHash('sha256');
+  const textChunks = isTextual ? [] : null;
+  let textLen = 0;
+  let interrupted = false;
+  let error = null;
+  const reader = response.body?.getReader();
+  if (reader) {
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value || value.length === 0) continue;
+        bytes += value.length;
+        hash.update(value);
+        if (headLen < prefix.length) {
+          const take = Math.min(prefix.length - headLen, value.length);
+          prefix.set(value.subarray(0, take), headLen);
+          headLen += take;
+        }
+        if (textChunks && textLen < RAW_TEXT_CAPTURE_LIMIT) {
+          const take = Math.min(RAW_TEXT_CAPTURE_LIMIT - textLen, value.length);
+          textChunks.push(Buffer.from(value.subarray(0, take)));
+          textLen += take;
+        }
+      }
+    } catch (err) {
+      interrupted = true;
+      error = err?.message ?? String(err);
+    } finally {
+      try { reader.releaseLock(); } catch { /* already released */ }
+    }
+  }
+  const head = prefix.subarray(0, headLen);
+  const sha256 = hash.digest('hex');
+  const declared = headers['content-length'] !== undefined ? Number(headers['content-length']) : null;
+  const noBodyExpected = verb.toUpperCase() === 'HEAD' || response.status === 204 || response.status === 304;
+  if (!interrupted && !noBodyExpected && !headers['content-encoding'] && declared !== null && Number.isFinite(declared) && bytes < declared) {
+    interrupted = true;
+    error = `Truncated response: received ${bytes} of ${declared} bytes`;
+  }
+  let text = null;
+  let json = null;
+  if (textChunks && (textLen > 0 || !interrupted)) {
+    text = new TextDecoder('utf-8').decode(Buffer.concat(textChunks, textLen));
+    if (!interrupted && bytes <= RAW_TEXT_CAPTURE_LIMIT) {
+      try { json = JSON.parse(text); } catch { /* not JSON */ }
+    }
+  }
+  return { headers, bytes, head, sha256, json, text, interrupted, error };
+}
 
 /**
  * The object every scenario receives. Talks to the buyer proxy like a real client and to the
@@ -201,6 +273,41 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
       await event('request', { path, method: verb, stream, status: response.status, latencyMs });
       return { status: response.status, headers: Object.fromEntries(response.headers), json, text, latencyMs };
     },
+    /**
+     * Raw proxy request for binary downloads (such as streamed MP4s) and mid-stream disconnects.
+     * Streams every response in O(1) memory, keeping only the first 64 raw bytes (`head`), exact raw
+     * `bytes` count, and streaming `sha256` hex digest; for JSON/text responses keeps a bounded
+     * diagnostic preview in `text` (up to `RAW_TEXT_CAPTURE_LIMIT`) and parses `json` only when the
+     * complete body fits within that bound; returns `{ interrupted: true, error }` cleanly on mid-stream cut.
+     */
+    async requestRaw(path, { method, body, headers = {}, timeoutMs = 120_000 } = {}) {
+      const hasBody = body !== undefined;
+      const verb = method ?? (hasBody ? 'POST' : 'GET');
+      const started = Date.now();
+      let response;
+      const hasContentType = Object.keys(headers).some((key) => key.toLowerCase() === 'content-type');
+      const requestHeaders = {
+        ...(hasBody && !(body instanceof Uint8Array) && !hasContentType ? { 'content-type': 'application/json' } : {}),
+        ...headers,
+      };
+      try {
+        response = await proxy(path, {
+          method: verb,
+          headers: requestHeaders,
+          ...(hasBody ? { body: typeof body === 'string' || body instanceof Uint8Array ? body : JSON.stringify(body) } : {}),
+          timeoutMs,
+        });
+      } catch (err) {
+        const latencyMs = Date.now() - started;
+        const message = err?.message ?? String(err);
+        await event('request-raw', { path, method: verb, status: 0, bytes: 0, interrupted: true, error: message, latencyMs });
+        return { status: 0, headers: {}, bytes: 0, head: Buffer.alloc(0), sha256: null, json: null, text: null, interrupted: true, error: message, latencyMs };
+      }
+      const captured = await captureRawResponse(response, verb);
+      const latencyMs = Date.now() - started;
+      await event('request-raw', { path, method: verb, status: response.status, bytes: captured.bytes, interrupted: captured.interrupted, ...(captured.error ? { error: captured.error } : {}), latencyMs });
+      return { status: response.status, ...captured, latencyMs };
+    },
     /** Chat through the proxy; pins to a seller with <peerId>@<model> when sellerId is given. */
     async chat({ model, prompt = 'Say hello.', stream = false, sellerId } = {}) {
       assert(model, 'chat needs a model');
@@ -238,6 +345,11 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
         (bySeller[key] ??= []).push(channel);
       }
       return bySeller;
+    },
+    /** One-off channels (e.g. native video jobs) for a seller, across all stored statuses. */
+    async oneOffChannels(sellerId) {
+      const all = await tb.channels({ all: true });
+      return (all[sellerId] ?? []).filter((channel) => channel.channelKind === 'one_off');
     },
     /**
      * The seller's open channels once the buyer has stored the payment for the answered requests: the proxy answers
@@ -310,6 +422,8 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
     stopBuyer: async () => { await event('buyer-stop'); return control.stopBuyer(); },
     /** Restarts the buyer node and proxy on the same proxy URL and rediscovers online sellers. */
     startBuyer: async () => { await event('buyer-start'); return control.startBuyer(); },
+    /** Updates buyer runtime config while the buyer is stopped (`{ maxVideoDownloadBytes, maxVideoDownloads }`; `null` resets to default). */
+    setBuyerConfig: async (patch) => { await event('buyer-config', patch); return control.setBuyerConfig(patch); },
     /** Polls until the predicate returns a truthy value (default 60s); returns it. */
     async waitFor(predicate, label, { timeoutMs = 60_000, intervalMs = 500 } = {}) {
       const deadline = Date.now() + timeoutMs;
@@ -330,6 +444,8 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
     setMockLatency: async (id, latencyMs) => { await event('mock-latency', { id, latencyMs }); return control.setMockLatency(id, latencyMs); },
     /** Upstream faults on a seller's mock from now on: { fault500Rate, disconnectRate } (0..1 each; 0 turns one off). */
     setMockFaults: async (id, faults) => { await event('mock-faults', { id, ...faults }); return control.setMockFaults(id, faults); },
+    /** Venice video mock settings on a seller's mock from now on (`bytes`, `durationMs`, `pollsBeforeComplete`, `status`, `deliveryMode`, `omitContentLength`, `cutAfterBytes`). */
+    setMockVideo: async (id, video) => { await event('mock-video', { id, ...video }); return control.setMockVideo(id, video); },
     /** A seller mock's delivery ledger: per `[req:TAG]` what reached the wire and its cost, plus totals. */
     deliveries: (id) => control.deliveries(id),
     /** Crashes, unexpected peer exits, stops that needed SIGKILL, and Base-like RPC counters, since `up`. */
@@ -648,6 +764,8 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
     usdcBalance: (address) => reader.usdcBalance(address),
     /** On-chain ChannelSettled events between the buyer and a seller since the testbench started. */
     settledEvents: (sellerId) => reader.settledEvents(manifest.buyer.address, tb.seller(sellerId).address, manifest.chainStartBlock),
+    /** On-chain ChannelSettled, ChannelTopUp, and ChannelClosed events for one channel since the testbench started. */
+    channelEvents: (channelId) => reader.channelEvents(channelId, manifest.chainStartBlock),
     /** Exact on-chain settlement against what the buyer signed; call after closeAll(). */
     async assertSettlementMatchesSigned(expectedBySeller) {
       const expected = expectedBySeller ?? await tb.signedBySeller();

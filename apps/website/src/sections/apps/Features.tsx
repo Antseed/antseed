@@ -3,15 +3,16 @@ import Link from '@docusaurus/Link';
 import {Section, SectionHead, Wash} from '../../components';
 import {KeysScene, ModelsScene, PrivacyScene, RoutingScene} from './Scenes';
 import styles from './Features.module.css';
+import {formatRounded, useModelCount} from '../../lib/antscan';
 import {PAINTINGS, type PaintingName} from '../../lib/paintings';
 
 type Feature = {tag: string; title: string; text: string; cta: string; href: string; painting: PaintingName; scene: ReactNode};
 
-const FEATURES: readonly Feature[] = [
+const features = (models: string): readonly Feature[] => [
   {
     tag: 'Models & providers',
     title: 'Choose what runs your app',
-    text: 'Access 700+ models. Compare providers by price, speed, and trust, then choose who serves your requests.',
+    text: `Access ${models} models. Compare providers by price, speed, and trust, then choose who serves your requests.`,
     cta: 'Explore models and providers',
     href: '/docs/gateway/models/',
     painting: 'poppies',
@@ -48,11 +49,12 @@ const FEATURES: readonly Feature[] = [
 
 /** What you get: four things the gateway lets you decide, each a painting with its scene and the line under it. */
 export default function Features(): JSX.Element {
+  const models = formatRounded(useModelCount());
   return (
     <Section cmp="apps/features" id="routing" labelledBy="features-title" pad="all" railClassName={styles.rail}>
-      <SectionHead eyebrow="What you get" id="features-title" title="One gateway. Full control." />
+      <SectionHead eyebrow="What you get" id="features-title" title="One gateway. Full control." titleClassName={styles.head} />
       <div className={styles.cards}>
-        {FEATURES.map((f) => (
+        {features(models).map((f) => (
           <article key={f.tag} className={styles.card}>
             <Wash unveil className={styles.painting} {...PAINTINGS[f.painting]}>{f.scene}</Wash>
             <div className={styles.copy} data-rv="">

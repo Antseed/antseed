@@ -1,9 +1,12 @@
 import type {JSX} from 'react';
 import Link from '@docusaurus/Link';
+import {useStatsDown} from '@site/src/lib/statsFallback';
 import {FOOTER_COLUMNS, type FooterLink} from './links';
 import styles from './Footer.module.css';
 
-function ColumnLink({link}: {link: FooterLink}): JSX.Element {
+function ColumnLink({link: own}: {link: FooterLink}): JSX.Element {
+  const statsDown = useStatsDown();
+  const link = statsDown && own.fallback ? {...own, ...own.fallback} : own;
   return link.external
     ? <a className={styles.link} href={link.to} target="_blank" rel="noopener noreferrer">{link.label}</a>
     : <Link className={styles.link} to={link.to}>{link.label}</Link>;

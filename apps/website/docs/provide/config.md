@@ -52,7 +52,7 @@ Everything a seller announces lives under `seller.providers`. Each key is a labe
 | Field | Description |
 |---|---|
 | `plugin` | Plugin name (`openai`, `anthropic`, `local-llm`, …) or an npm package name. Required. |
-| `baseUrl` | Upstream API base URL, without the `/v1` suffix. Passed to the `openai`, `openai-responses`, `local-llm`, `typesafe`, `venice-video`, `fal-video`, `fal-image`, `alibaba-video` and `irp-router` plugins as their `*_BASE_URL` setting, so you don't need to export it separately. |
+| `baseUrl` | Upstream API base URL, without the `/v1` suffix. Passed to the `openai`, `openai-responses`, `local-llm`, `typesafe`, `venice-video`, `fal-video`, `fal-image`, `alibaba-video`, `runware-video`, `runware-image` and `irp-router` plugins as their `*_BASE_URL` setting, so you don't need to export it separately. |
 | `apiKeyEnv` | Name of the environment variable that holds this provider's API key, so two providers on one seller can use different keys. Applies to the `anthropic` plugin and to the same plugins as `baseUrl`, except `openai-responses`, which signs in with the Codex auth file. |
 | `pathRewrite` | Exact request paths to rewrite before forwarding upstream, for example `{ "/v1/chat/completions": "/v4/chat/completions" }`. `openai` plugin only. |
 | `fallbackUpstreams` | Backup upstreams for the same models, tried in order when the main upstream fails. `openai` plugin only. See [Backup upstreams](#backup-upstreams). |
@@ -135,6 +135,7 @@ Capabilities tell buyers what a service can do. They are hints, not enforced lim
 | `inputs` | string[] | Accepted input modalities: `text`, `image`, `audio`, `video`, `pdf` |
 | `outputs` | string[] | Produced output modalities, same values |
 | `reasoning` | boolean | Supports reasoning effort or extended thinking |
+| `reasoningEfforts` | string[] | Values the service accepts as a request's reasoning effort (`reasoning_effort` on Chat Completions, `reasoning.effort` on Responses, `output_config.effort` on Anthropic Messages), as your upstream's own labels (for example `low`, `medium`, `high`, `max`); at most 32, each 1 to 64 visible ASCII characters with no spaces. List only the levels your upstream documents as its own distinct levels and that you pass on unchanged in its documented reasoning-effort field; do not list words the upstream maps to another level. On Chat Completions and Responses, list `none` if your upstream turns reasoning off with it; on Messages, thinking is turned off with `thinking.type`, so `none` is not a label there. A service that offers more than one format natively lists only the labels that work in each. An empty list means none, and it must be empty when `reasoning` is `false`. Buyers on metadata before v19 see the service without it. The `openai`, `local-llm` and `anthropic` plugins (and the testing-only `claude-code`, `claude-oauth` and `openai-responses`) fill it at seller start from the upstream model listings they read, unless you set it |
 | `toolUse` | boolean | Supports tool calls |
 | `structuredOutput` | boolean | Supports JSON schema responses |
 | `supportedParameters` | string[] | Extra request-body parameters the service accepts, in lowercase snake_case (for example `seed`, `output_format`); at most 32 |
@@ -200,6 +201,8 @@ Credentials always come from environment variables, never from `config.json`.
 | `fal-video` | fal.ai video models | `FAL_VIDEO_API_KEY` |
 | `fal-image` | fal.ai image models through the OpenAI Images API | `FAL_IMAGE_API_KEY` |
 | `alibaba-video` | Alibaba Cloud Model Studio video models (Wan, HappyHorse) | `ALIBABA_VIDEO_API_KEY` |
+| `runware-video` | Runware video models (Seedance 2.0 and 2.5, Kling 3.0) | `RUNWARE_VIDEO_API_KEY` |
+| `runware-image` | Runware image models through the OpenAI Images API | `RUNWARE_IMAGE_API_KEY` |
 | `irp-router` | Any Inference Routing Protocol router, as an `irp-suggest` routing service (`--base-url`) | `IRP_ROUTER_API_KEY`, optional |
 | `free-model-router` | An `irp-suggest` routing service that ranks free models among a buyer's candidates | None |
 | `claude-code`, `claude-oauth`, `openai-responses` | Subscription credentials, for testing only | Local keychain, OAuth token or Codex auth file |
@@ -486,4 +489,4 @@ How earnings reach you is covered in [Seller payments](/docs/provide/payments).
 
 ## Environment variables
 
-Environment variables hold secrets and per-run overrides. The seller-relevant ones are `ANTSEED_IDENTITY_HEX`, `ANTSEED_PASSPHRASE`, the plugin credentials above, `ANTSEED_BASE_RPC_URL`, `ANTSEED_SETTLEMENT_IDLE_MS` (idle time before settling, default 10 minutes), `ANTSEED_MAX_UPLOAD_BODY_BYTES` and `ANTSEED_VERIFIER_SDKS`. See [Flags and environment variables](/docs/flags) for the full list.
+Environment variables hold secrets and per-run overrides. The seller-relevant ones are `ANTSEED_IDENTITY_HEX`, `ANTSEED_PASSPHRASE`, the plugin credentials above, `ANTSEED_BASE_RPC_URL`, `ANTSEED_BASE_FALLBACK_RPC_URLS` (comma-separated HTTPS endpoints tried before the config's fallbacks, with HTTP allowed only on loopback), `ANTSEED_SETTLEMENT_IDLE_MS` (idle time before settling, default 10 minutes), `ANTSEED_MAX_UPLOAD_BODY_BYTES` and `ANTSEED_VERIFIER_SDKS`. See [Flags and environment variables](/docs/flags) for the full list.

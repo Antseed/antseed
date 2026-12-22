@@ -71,6 +71,11 @@ on:
 permissions:
   contents: write  # needed for electron-builder to publish to Releases
 
+# Run the pnpm that pnpm/action-setup installs. If package.json pins another version, fail instead
+# of downloading that version in a job that holds release secrets.
+env:
+  pnpm_config_pm_on_fail: error
+
 jobs:
   # electron-builder creates the draft release when it doesn't exist yet.
   # With several platform jobs publishing in parallel, two can pass that
@@ -120,9 +125,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: pnpm/action-setup@v4
+      - &setup-pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          version: 9.15.4
+          version: 12.26.0
 
       - uses: actions/setup-node@v4
         with:
@@ -220,9 +226,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 9.15.4
+      - *setup-pnpm
 
       - uses: actions/setup-node@v4
         with:
@@ -348,9 +352,7 @@ jobs:
         if: matrix.arch == 'arm64'
         run: sudo gem install fpm --no-document
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 9.15.4
+      - *setup-pnpm
 
       - uses: actions/setup-node@v4
         with:

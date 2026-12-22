@@ -5,7 +5,6 @@ authors: [antseed]
 tags: [privacy, decentralized-ai, P2P AI, anonymous AI, AI infrastructure]
 description: Venice AI showed the world that people want private, uncensored AI. Antseed is building the open network they and every other AI provider could run on.
 keywords: [private AI network, decentralized AI infrastructure, P2P AI inference, anonymous AI, Venice AI, Antseed]
-image: /og-image.jpg
 date: 2026-03-02
 ---
 
@@ -75,7 +74,7 @@ Beyond established players like Venice, the protocol enables provider types that
 
 Venice proved that people want AI that respects them. Antseed is building the network where that's not a product promise, it's structural.
 
-The same infrastructure that makes AI private also makes it censorship-resistant, price-competitive through open markets, resilient through automatic failover, and composable enough for agents to hire other agents autonomously.
+The same infrastructure that makes AI private also makes it price-competitive through open markets, resilient through automatic failover, and composable enough for agents to hire other agents autonomously.
 
 That's not a niche. That's the next layer of the internet.
 

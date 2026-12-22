@@ -5,12 +5,15 @@ import { resolvePluginPackage } from '../../../plugins/registry.js';
 import {
   isDynamicKey,
   redactConfig,
+  removeSellerService,
   resolveConfigKeyPath,
   setConfigValue,
   setValidatedConfigValue,
 } from './index.js';
 import { patchValidatedConfig } from '../../../config/patch.js';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { configFromObject } from '../../../config/loader.js';
+import { networkNodeOptions } from '../../../config/network.js';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -182,3 +185,55 @@ test('config seller set refuses a cached-input price above the input price, but 
   const services = JSON.parse(readFileSync(path, 'utf-8')).seller.providers.inference.services;
   assert.equal(services['kimi-k2'].pricing.cachedInputUsdPerMillion, 0.01);
 });
+
+test('remove-service refuses the last service of any provider, whatever its plugin', () => {
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  const providers = () => ({
+    runware: { plugin: 'runware-video', services: { seedance: { upstreamModel: 'bytedance:seedance@2.5', unitBillingModels: { 'fal-video': perSecond } } } },
+    router: { plugin: 'free-model-router', services: { 'free-router': {} } },
+    openai: { plugin: 'openai', services: { chat: {}, embed: {} } },
+  });
+  const edited = providers();
+  // `seller start` stops on a provider with no services, so the edit is refused and nothing changes.
+  assert.throws(() => removeSellerService(edited, 'runware', 'seedance'), /seedance is the last service of runware[^]*remove-provider runware[^]*providers\.runware\.services\.seedance\.enabled false/);
+  assert.throws(() => removeSellerService(edited, 'router', 'free-router'), /free-router is the last service of router[^]*remove-provider router/);
+  assert.deepEqual(Object.keys(edited.runware.services), ['seedance']);
+  assert.deepEqual(Object.keys(edited.router.services), ['free-router']);
+  removeSellerService(edited, 'openai', 'embed');
+  assert.deepEqual(Object.keys(edited.openai.services), ['chat']);
+});
+
+test('local network opt-in keys can be set and reset via config set', async () => {
+  assert.equal(isDynamicKey('network.noOfficialBootstrap'), true);
+  assert.equal(isDynamicKey('network.allowPrivateIPs'), true);
+
+  const dir = mkdtempSync(join(tmpdir(), 'config-set-local-net-'));
+  const path = join(dir, 'config.json');
+  try {
+    writeFileSync(path, JSON.stringify({ network: { bootstrapNodes: [] } }));
+    await set(path, 'network.bootstrapNodes', '["127.0.0.1:16881"]');
+    await set(path, 'network.noOfficialBootstrap', 'true');
+    await set(path, 'network.allowPrivateIPs', 'true');
+
+    const enabled = configFromObject(JSON.parse(readFileSync(path, 'utf-8')));
+    assert.deepEqual(networkNodeOptions(enabled.network), {
+      noOfficialBootstrap: true,
+      allowPrivateIPs: true,
+      allowPrivateAddresses: true,
+    });
+
+    await set(path, 'network.bootstrapNodes', '[]');
+    await set(path, 'network.noOfficialBootstrap', 'false');
+    await set(path, 'network.allowPrivateIPs', 'false');
+
+    const reset = configFromObject(JSON.parse(readFileSync(path, 'utf-8')));
+    assert.deepEqual(networkNodeOptions(reset.network), {
+      noOfficialBootstrap: false,
+      allowPrivateIPs: false,
+      allowPrivateAddresses: false,
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

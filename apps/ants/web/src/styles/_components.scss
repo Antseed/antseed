@@ -526,6 +526,9 @@ select.field__input { cursor: pointer; -webkit-appearance: none; appearance: non
 .field-w-lg { width: 360px; max-width: 100%; }
 .hint { color: var(--pc-faint); font-size: 12px; line-height: 17px; }
 .hint a, .hint code { color: var(--pc-sub); }
+/* A calm warning: an amber dot before one line of text (and text links), no tinted box. */
+.notice-line { display: flex; align-items: baseline; gap: 8px; color: var(--pc-sub); font-size: 12px; line-height: 17px; }
+.notice-line::before { content: ''; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--pc-amber); transform: translateY(-1px); }
 .error-text { color: var(--pc-danger); font-size: 12px; line-height: 17px; margin-top: 6px; white-space: pre-wrap; word-break: break-word; }
 .check { display: inline-flex; gap: 8px; align-items: center; cursor: pointer; font-size: 13px; }
 
@@ -753,6 +756,7 @@ table.table { border-collapse: collapse; width: 100%; font-size: 13px; line-heig
 .toast-text { font-size: 12px; color: var(--pc-sub); line-height: 17px; white-space: pre-wrap; word-break: break-word; }
 .toast--danger .toast-text { color: var(--pc-danger); }
 .toast-link { font-size: 12px; font-weight: 600; color: var(--pc-accent); text-decoration: none; &:hover { text-decoration: underline; } }
+.toast-action { align-self: flex-start; margin-top: 4px; }
 .toast-close { flex: 0 0 auto; width: 24px; height: 24px; margin: -3px -2px -3px 0; border-color: transparent; background: transparent; &:hover:not(:disabled) { border-color: transparent; } }
 @keyframes toast-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
 @media (prefers-reduced-motion: reduce) { .toast { animation: none; } }

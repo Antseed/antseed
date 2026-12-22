@@ -9,11 +9,12 @@
 import type { AntsChainConfig } from '@antseed/ants'
 import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
 import { ChainReadCache } from '../../../proxy/chain-read-cache.js'
+import { withDeadlineFallback } from '../../deadline.js'
 import { errorMessage } from '../../errors.js'
 import { listNetworkPeers } from '../../services/network.js'
 import {
   buildStatement, fetchSettlements, periodBounds, periodsSince,
-  SETTLEMENTS_WAIT_MS, statementFunding, statementReference, STATEMENT_GRACE_MS, type SettlementRead,
+  ISSUE_WITHOUT_SETTLEMENTS_AFTER_MS, statementFunding, statementReference, STATEMENT_GRACE_MS, type SettlementRead,
 } from '../../services/statements.js'
 import type { BillingProfileRecord, WorkspaceRecord } from '../../store.js'
 import { usdcToDecimalString } from '../../money.js'
@@ -36,10 +37,27 @@ export interface StatementRouteSeams {
   peers?: () => Promise<Map<string, { name: string | null; verificationLinks: StatementSupplier['verificationLinks'] }>>
   /** The peer each of the buyer identity's payment channels paid, by channel id. */
   channelPeers?: (identity: string) => Promise<Map<string, string>>
+  /** How long a statement waits for the explorer's settlements and the deposit check before it answers without them. */
+  responseDeadlineMs?: number
 }
 
 const SETTLEMENTS_TTL_MS = 5 * 60 * 1000
+/** A read older than its TTL is shown in a draft while a new one loads (never issued): it may be this old. */
+const SETTLEMENTS_STALE_MS = 60 * 60 * 1000
+/**
+ * A wallet with many settlements takes the explorer a page a second to list, and a deposit backlog takes a receipt
+ * check each: the statement answers without them after this long (settlements marked pending, funding as stored),
+ * and the reads go on, so a later view finds them.
+ */
+const RESPONSE_DEADLINE_MS = 2_000
+/** A workspace's deposits are checked again on a statement view at most this often (the console polls a loading one). */
+const DEPOSITS_RECHECK_MS = 30_000
 const PEERS_TTL_MS = 5 * 60 * 1000
+
+/** `statement` as a view shows it: with this view's funding, marked as loading while the deposit check goes on. */
+function withLiveFunding(statement: PurchaseStatement, funding: PurchaseStatement['funding'], checkFinished: boolean): PurchaseStatement {
+  return { ...statement, funding, ...(checkFinished ? {} : { fundingPending: true }) }
+}
 
 function profileView(profile: BillingProfileRecord): BillingProfile {
   return {
@@ -75,6 +93,37 @@ export function registerStatementRoutes(router: ConsoleRouter, deps: ConsoleDeps
       .map((channel) => [channel.channelId.toLowerCase(), channel.peerId.toLowerCase().replace(/^0x/, '')]),
   ))
   const cache = new ChainReadCache({ now: deps.now, errorRetryMs: 30_000 })
+  const responseDeadline = seams.responseDeadlineMs ?? RESPONSE_DEADLINE_MS
+
+  // One deposit check per workspace at a time, and none again soon after: a console polling a statement joins the
+  // running one, or reads the deposits it stored.
+  const syncing = new Map<string, Promise<void>>()
+  const depositsCheckedAt = new Map<string, number>()
+  /** True once the workspace's deposits are checked; false while a check runs past the deadline (it goes on). */
+  const depositsChecked = (ws: WorkspaceRecord): Promise<boolean> => {
+    let running = syncing.get(ws.id)
+    if (!running) {
+      const checkedAt = depositsCheckedAt.get(ws.id)
+      if (checkedAt !== undefined && deps.now() - checkedAt < DEPOSITS_RECHECK_MS) return Promise.resolve(true)
+      running = seams.syncDeposits(ws)
+        // Rest only once nothing was left to check: a backlog goes on with the next view's batch.
+        .then((done) => { if (done) depositsCheckedAt.set(ws.id, deps.now()) },
+          (err: unknown) => { deps.log(`console: deposits not synced: ${errorMessage(err)}`); depositsCheckedAt.set(ws.id, deps.now()) })
+        .finally(() => syncing.delete(ws.id))
+      syncing.set(ws.id, running)
+    }
+    const joined = running
+    return withDeadlineFallback(() => joined.then(() => true), responseDeadline, false)
+  }
+
+  /** The explorer's settlements of `wallet` in the month, or 'pending' while they take longer than the deadline. */
+  const readSettlements = (explorerUrl: string | null, wallet: string | null, period: string, bounds: { from: number; to: number }) => {
+    if (!explorerUrl || !wallet) return Promise.resolve(null)
+    return withDeadlineFallback(() => cache.read(`settlements:${wallet.toLowerCase()}:${period}`, { ttlMs: SETTLEMENTS_TTL_MS, staleWhileRevalidateMs: SETTLEMENTS_STALE_MS },
+      () => settlementsOf(explorerUrl, wallet, bounds.from, bounds.to))
+      .catch((err: unknown) => { deps.log(`console: settlements not read from ${explorerUrl}: ${errorMessage(err)}`); return null }),
+    responseDeadline, 'pending' as const)
+  }
 
   const workspace = (request: ConsoleRequest) => {
     const id = request.params['id'] ?? ''
@@ -135,30 +184,30 @@ export function registerStatementRoutes(router: ConsoleRouter, deps: ConsoleDeps
     if (!bounds) throw new ConsoleError(400, 'invalid_period', 'period must be a month, e.g. 2026-10.')
     const now = deps.now()
     if (bounds.from > now) throw new ConsoleError(404, 'not_found', 'That month has not started yet.')
-    const synced = seams.syncDeposits(ws).catch((err: unknown) => { deps.log(`console: deposits not synced: ${errorMessage(err)}`); return false })
+    const checking = depositsChecked(ws)
     const kept = deps.store.getStatement(ws.id, period)
     if (kept) {
-      await synced
-      return { ...JSON.parse(kept.content) as PurchaseStatement, funding: statementFunding(period, deps.store.listDeposits(ws.id), now) }
+      const checked = await checking
+      return withLiveFunding(JSON.parse(kept.content) as PurchaseStatement, statementFunding(period, deps.store.listDeposits(ws.id), now), checked)
     }
 
     const chain = await seams.resolveChain()
     const explorerUrl = chain.explorerApiUrl?.trim() || null
     const identity = ws.buyerIdentity || DEFAULT_BUYER_IDENTITY
     const wallet = await seams.walletAddress(identity).catch(() => null)
-    const [settlementsRead, channelsRead, peerMap] = await Promise.all([
-      explorerUrl && wallet
-        ? cache.read(`settlements:${wallet.toLowerCase()}:${period}`, { ttlMs: SETTLEMENTS_TTL_MS }, () => settlementsOf(explorerUrl, wallet, bounds.from, bounds.to))
-          .catch((err: unknown) => { deps.log(`console: settlements not read from ${explorerUrl}: ${errorMessage(err)}`); return null })
-        : Promise.resolve(null),
+    const [settlementsAnswer, channelsRead, peerMap, checked] = await Promise.all([
+      readSettlements(explorerUrl, wallet, period, bounds),
       // Settlements name the address paid; the buyer's channels name the peer, which differs for a delegated seller.
       explorerUrl && wallet
         ? cache.read(`channel-peers:${identity}`, { ttlMs: SETTLEMENTS_TTL_MS }, () => channelPeers(identity))
           .catch((err: unknown) => { deps.log(`console: payment channels not read: ${errorMessage(err)}`); return null })
         : Promise.resolve(null),
       cache.read('peers', { ttlMs: PEERS_TTL_MS }, peers).then((read) => read.value).catch(() => new Map()),
-      synced,
+      checking,
     ])
+    const settlementsRead = settlementsAnswer === 'pending' ? null : settlementsAnswer
+    // Still loading: no answer yet, or an older list shown while a new one loads (a failed load is `stale` instead).
+    const settlementsPending = settlementsAnswer === 'pending' || settlementsRead?.revalidating === true
     // The explorer answers from its index: its rows are this chain's only when it indexes this chain alone (the
     // settlements carry no chain), and settlements after its checkpoint are not listed yet.
     const indexed = settlementsRead?.value.indexed ?? []
@@ -172,9 +221,9 @@ export function registerStatementRoutes(router: ConsoleRouter, deps: ConsoleDeps
     const buyer = deps.store.getBillingProfile(ws.id)
     // Final once the month is over (plus a day for late spend reports and settlements), the buyer is named, and
     // every outside read answered now (a value cached before a failed refresh is not enough) and covers the month,
-    // except the explorer's after a week: then it is issued without settlements.
-    const final = now >= bounds.to + STATEMENT_GRACE_MS && buyer !== null && channelsKnown
-      && (explorerComplete || now >= bounds.to + SETTLEMENTS_WAIT_MS)
+    // except the explorer's after a week: then it is issued without settlements, unless they are still loading.
+    const final = now >= bounds.to + STATEMENT_GRACE_MS && buyer !== null && channelsKnown && !settlementsPending
+      && (explorerComplete || now >= bounds.to + ISSUE_WITHOUT_SETTLEMENTS_AFTER_MS)
     // A list that may be incomplete or another chain's is never shown as the payments, in a draft or a final statement.
     const settlements = settlementsComplete ? settlementsRead?.value.settlements ?? null : null
     const statement = buildStatement({
@@ -188,15 +237,16 @@ export function registerStatementRoutes(router: ConsoleRouter, deps: ConsoleDeps
       channelPeers: channelsRead?.value ?? new Map(),
       settlementsSource: settlements ? explorerUrl : null,
       // Any spend by another workspace up to the month's end: a settlement can pay for purchases of earlier months.
-      sharedWallet: deps.store.workspacesSpendingFrom(ws.buyerIdentity || DEFAULT_BUYER_IDENTITY, 0, bounds.to)
+      sharedWallet: deps.store.workspacesSpendingFrom(ws.buyerIdentity || DEFAULT_BUYER_IDENTITY, bounds.to)
         .filter((id) => id !== ws.id).length,
       status: final ? 'final' : 'open',
       now,
     })
-    if (!final) return statement
+    // Funding is read again on every view, so a deposit still being checked never holds the statement back.
+    if (!final) return withLiveFunding(settlementsPending ? { ...statement, settlementsPending } : statement, statement.funding, checked)
     // Another request may have issued it meanwhile; the one kept first wins.
     const saved = deps.store.saveStatement(ws.id, period, now, JSON.stringify(statement))
     if (saved.issuedAt === now) audit(deps, request, 'statement.issue', { kind: 'workspace', id: ws.id, label: ws.name }, { period, reference: statement.reference })
-    return { ...JSON.parse(saved.content) as PurchaseStatement, funding: statement.funding }
+    return withLiveFunding(JSON.parse(saved.content) as PurchaseStatement, statement.funding, checked)
   })
 }
