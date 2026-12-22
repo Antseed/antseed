@@ -22,6 +22,7 @@ This project uses selective package publishing. Each release entry lists the pub
 - Sellers and buyers (`@antseed/buyer-core`, through `@antseed/node`, the CLI and the web SDK): one stale receipt check no longer makes a mined transaction count as dropped or replaced, which could fail a seller's channel reserve or close that had landed on chain. It now takes two such checks in a row, about 4 seconds apart, so a real drop is reported about 12 seconds after sending instead of 8.
 - Buyer proxy (CLI, desktop, gateway): remembers the seller, pin and router choice of up to 10,000 chats, up from 50, so a busy buyer is less likely to move a chat to another seller between turns and miss its prompt cache. The 7-day idle limit is unchanged, and `/_antseed/conversations` still lists the 50 most recent chats.
 - CLI buyer and gateway: ordinary requests for an unknown model can now return `404 model_not_found` immediately when the seller list is fresh, instead of `502` after a network lookup. The buyer refreshes the list in the background.
+- Buyer proxy (CLI, desktop, gateway): three sellers answering with a server error within a minute are no longer read as the buyer being offline, which cleared their cooldowns and stopped counting seller failures for a minute.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 

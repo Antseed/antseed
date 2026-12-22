@@ -55,7 +55,12 @@ export type AttributionInput = {
   now: number
 }
 
-type FailureMark = { peerId: string; at: number }
+/**
+ * `buyerOnline`: the failure is known to be the seller's (`fault: 'peer'`: a 5xx
+ * or 408, a broken protocol or payment message, an operator the chain does not
+ * authorize), so the buyer's own connection worked.
+ */
+type FailureMark = { peerId: string; at: number; buyerOnline: boolean }
 
 export type AttributionSnapshot = {
   lastAnySuccessAt: number
@@ -113,7 +118,7 @@ export class PeerAttributionTracker {
     }
 
     this._pruneFailures(now)
-    this._recentFailures.push({ peerId, at: now })
+    this._recentFailures.push({ peerId, at: now, buyerOnline: fault === 'peer' })
 
     // Gate 1c: the machine slept. Nothing recorded around the wake-up is
     // trustworthy, including failures that landed just before we noticed.
@@ -125,8 +130,9 @@ export class PeerAttributionTracker {
     }
 
     // Gate 1b: several distinct peers failing at once means the common factor
-    // is us. Trip suppression and undo what this outage already recorded.
-    const distinctPeers = new Set(this._recentFailures.map((f) => f.peerId))
+    // is us. Trip suppression and undo what this outage already recorded. A
+    // failure known to be the seller's is no sign of an outage on our side.
+    const distinctPeers = new Set(this._recentFailures.filter((f) => !f.buyerOnline).map((f) => f.peerId))
     if (distinctPeers.size >= CORRELATED_DISTINCT_PEERS) {
       this._suppressedUntil = now + CORRELATION_SUPPRESSION_MS
       this._lastSuppressedBy = 'correlated-failure'

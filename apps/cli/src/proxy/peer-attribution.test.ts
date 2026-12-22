@@ -56,6 +56,18 @@ test('three distinct peers failing together blames the buyer and rolls them back
   assert.deepEqual([...third.rollbackPeerIds].sort(), [A, B, C].sort())
 })
 
+test('sellers that answer with an error are not read as a buyer-side outage', () => {
+  const tracker = new PeerAttributionTracker()
+  tracker.recordSuccess('peer-z', 1_000)
+  for (const [index, peerId] of ['peer-a', 'peer-b', 'peer-c'].entries()) {
+    assert.deepEqual(
+      tracker.classify({ peerId, reasonEscalates: true, fault: 'peer', now: 2_000 + index }),
+      { verdict: { escalate: true }, rollbackPeerIds: [] },
+    )
+  }
+  assert.equal(tracker.isBuyerHealthy(3_000), true)
+})
+
 test('repeated failures on a single peer do not trip correlation suppression', () => {
   const tracker = new PeerAttributionTracker()
   tracker.recordSuccess(D, 1_000_000)
