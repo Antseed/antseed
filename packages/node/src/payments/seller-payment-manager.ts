@@ -55,6 +55,10 @@ export interface SellerPaymentConfig {
   minSettleDelta?: string;
   /** Serve channels whose buyer already requested close on-chain, risking uncollectible work. Default: false. */
   serveWhileClosePending?: boolean;
+  /** Idle time before a channel's latest signed amount is settled (channel stays open). Default: 10 min. */
+  settlementIdleMs?: number;
+  /** Idle time before a channel is closed. Default: 12 hours. */
+  closeIdleMs?: number;
   /**
    * Called when this seller stops tracking a channel: it closed it, the buyer
    * withdrew it, or it was found ended or gone on-chain. `channelsAddress` is
@@ -129,6 +133,10 @@ export interface ReserveFailure {
   channelId: string;
   error: string;
 }
+
+/** Default idle timeouts, shared by the stored-channel check here and the session tracker's timers. */
+export const DEFAULT_SETTLEMENT_IDLE_MS = 600_000;
+export const DEFAULT_CLOSE_IDLE_MS = 43_200_000;
 
 /** Default minimum budget per request: $0.50 USDC (base units). */
 const DEFAULT_MIN_BUDGET_PER_REQUEST = '500000';
@@ -401,6 +409,10 @@ export class SellerPaymentManager {
   private readonly _blockedChannels = new Set<string>();
   /** channelId -> close waiting for in-flight requests (closeSessionWhenIdle). */
   private readonly _idleCloses = new Map<string, Promise<void>>();
+  /** Channels with an idle settle() in flight. */
+  private readonly _idleSettles = new Set<string>();
+  /** channelId -> last idle settle attempt: a failing one is retried once per settle timeout. */
+  private readonly _idleSettleAttemptAt = new Map<string, number>();
 
   /**
    * channelId -> in-flight close() result. Every close path shares this map so
@@ -448,6 +460,7 @@ export class SellerPaymentManager {
   private readonly _fundingChecks = new Map<string, Promise<unknown>>();
 
   private readonly _minSettleDelta: bigint;
+  private readonly _settlementIdleMs: number;
 
   private readonly _serveWhileClosePending: boolean;
 
@@ -495,6 +508,7 @@ export class SellerPaymentManager {
     this._channelEnded = onChannelEnded
       ? new EndedChannelDispatcher(channelStore, (notice) => this._callChannelEnded(notice, onChannelEnded))
       : null;
+    this._settlementIdleMs = config.settlementIdleMs ?? DEFAULT_SETTLEMENT_IDLE_MS;
     this._minSettleDelta = config.minSettleDelta !== undefined
       ? BigInt(config.minSettleDelta)
       : DEFAULT_MIN_SETTLE_DELTA;
@@ -646,6 +660,7 @@ export class SellerPaymentManager {
     this._pendingTopUp.delete(channelId);
     this._blockedChannels.delete(channelId);
     this._lastSettledCumulative.delete(channelId);
+    this._idleSettleAttemptAt.delete(channelId);
     this._unacceptedOneOffs.delete(channelId);
     this._heldOneOffTopUps.delete(channelId);
     this._releaseAcceptedWaiters(channelId);
@@ -2240,7 +2255,7 @@ export class SellerPaymentManager {
     session.reserveMaxAmount = null;
     session.latestReserveAuthSig = null;
     session.latestReserveDeadline = null;
-    session.updatedAt = Date.now();
+    // Not buyer activity: `updatedAt` stays, so the channel's idle time is unchanged.
     this._channelStore.upsertChannel(session);
   }
 
@@ -2346,7 +2361,7 @@ export class SellerPaymentManager {
   private async _settleLatestAuth(
     channelId: string,
     reason: string,
-    { respectMinSettleDelta = true }: { respectMinSettleDelta?: boolean } = {},
+    { respectMinSettleDelta = true, onChainSettled }: { respectMinSettleDelta?: boolean; onChainSettled?: bigint } = {},
   ): Promise<void> {
     const { amount, metadata, sig } = this._getSettleParams(channelId);
     if (amount <= 0n || sig === '0x') {
@@ -2367,13 +2382,13 @@ export class SellerPaymentManager {
 
       // Cache miss (e.g. after restart) or local cumulative has advanced —
       // confirm against on-chain state in case another process settled.
-      let onChainSettled: bigint;
-      try {
-        const onChain = await this._channelsClient.getSession(channelId);
-        onChainSettled = onChain.settled;
-      } catch (err) {
-        debugWarn(`[SellerPayment] getSession failed for ${channelId.slice(0, 18)}...: ${this._formatError(err)} — attempting settle anyway`);
-        onChainSettled = 0n;
+      if (onChainSettled === undefined) {
+        try {
+          onChainSettled = (await this._channelsClient.getSession(channelId)).settled;
+        } catch (err) {
+          debugWarn(`[SellerPayment] getSession failed for ${channelId.slice(0, 18)}...: ${this._formatError(err)} — attempting settle anyway`);
+          onChainSettled = 0n;
+        }
       }
       delta = amount - onChainSettled;
       if (delta <= 0n) {
@@ -2399,6 +2414,19 @@ export class SellerPaymentManager {
       debugLog(`[SellerPayment] Settled channel ${channelId.slice(0, 18)}... — channel remains open`);
     } catch (err) {
       debugWarn(`[SellerPayment] Failed to settle channel after ${reason}: ${this._formatError(err)}`);
+    }
+  }
+
+  /** Idle settle, asked for by the session tracker's timer and by the stored-channel check, which passes the settled amount it just read. */
+  private async _settleIdleChannel(channelId: string, onChainSettled?: bigint): Promise<void> {
+    if (this._idleSettles.has(channelId)) return;
+    if (Date.now() - (this._idleSettleAttemptAt.get(channelId) ?? 0) < this._settlementIdleMs) return;
+    this._idleSettles.add(channelId);
+    this._idleSettleAttemptAt.set(channelId, Date.now());
+    try {
+      await this._settleLatestAuth(channelId, 'idle settle', { respectMinSettleDelta: true, onChainSettled });
+    } finally {
+      this._idleSettles.delete(channelId);
     }
   }
 
@@ -2570,7 +2598,7 @@ export class SellerPaymentManager {
         BigInt(pendingTopUp.deadline),
         pendingTopUp.reserveAuthSig,
       );
-      this._finishLandedTopUp(channelId, pendingTopUp.newMaxAmount, pendingTopUp.newMaxAmount, pendingTopUp.deadline);
+      this._finishLandedTopUp(channelId, pendingTopUp.newMaxAmount, pendingTopUp.newMaxAmount, pendingTopUp.deadline, settleAmount);
       debugLog(`[SellerPayment] Deferred topUp succeeded: channel=${channelId.slice(0, 18)}... new ceiling=${pendingTopUp.newMaxAmount}`);
       return 'succeeded';
     } catch (retryErr) {
@@ -2602,7 +2630,7 @@ export class SellerPaymentManager {
         if (landed) {
           const current = this.getReserveMax(channelId);
           const ceiling = landed.deposit > current ? landed.deposit : current;
-          this._finishLandedTopUp(channelId, pendingTopUp.newMaxAmount, ceiling, Number(landed.deadline));
+          this._finishLandedTopUp(channelId, pendingTopUp.newMaxAmount, ceiling, Number(landed.deadline), landed.settled);
           debugWarn(
             `[SellerPayment] Deferred topUp reported failed but landed on chain: channel=${channelId.slice(0, 18)}... ` +
             `new ceiling=${ceiling} error=${this._formatError(retryErr)}`,
@@ -2818,7 +2846,8 @@ export class SellerPaymentManager {
       if (!auth || auth.metadata || !channel.latestSpendingAuthSig) continue;
       const metadata = await this._storedAuthMetadata(channel);
       auth.metadata = metadata;
-      this._channelStore.upsertChannel({ ...channel, latestMetadata: metadata, updatedAt: Date.now() });
+      // Not buyer activity: `updatedAt` stays, so the channel's idle time is unchanged.
+      this._channelStore.upsertChannel({ ...channel, latestMetadata: metadata });
     }
   }
 
@@ -2866,7 +2895,7 @@ export class SellerPaymentManager {
     }
 
     if (settleOnly) {
-      await this._settleLatestAuth(channelId, 'idle settle', { respectMinSettleDelta: true });
+      await this._settleIdleChannel(channelId);
       return;
     }
 
@@ -2947,6 +2976,7 @@ export class SellerPaymentManager {
     this._pendingTopUp.delete(channelId);
     this._blockedChannels.delete(channelId);
     this._lastSettledCumulative.delete(channelId);
+    this._idleSettleAttemptAt.delete(channelId);
     this._hydratedChannelIds.delete(channelId);
     this._unacceptedOneOffs.delete(channelId);
     this._heldOneOffTopUps.delete(channelId);
@@ -3033,7 +3063,9 @@ export class SellerPaymentManager {
 
   /**
    * Check for stale sessions and attempt to close them.
-   * - Channels with a buyer SpendingAuth go through `settleSession()`.
+   * - Channels with a buyer SpendingAuth go through `settleSession()`: at once
+   *   when the buyer disconnected, otherwise after the idle settle and idle
+   *   close timeouts.
    * - Zombie channels (buyer gone, no auth, deadline elapsed) can be closed
    *   on-chain with `finalAmount == channel.settled`, which intentionally
    *   skips SpendingAuth verification and lets the seller release the lock,
@@ -3047,22 +3079,24 @@ export class SellerPaymentManager {
     const nowSecs = Math.floor(Date.now() / 1000);
     const activeChannels = this._channelStore.getActiveChannels(CHANNEL_ROLE.SELLER);
 
-    for (const channel of activeChannels) {
-      let accepted = this._acceptedCumulative.get(channel.sessionId) ?? 0n;
-      if (accepted === 0n) {
-        accepted = this._restorePersistedSpendingAuth(channel) ?? accepted;
-      }
-
+    for (const listed of activeChannels) {
       try {
         // Validate on-chain state — evict if channel no longer exists
         const onChainState = classifyOnChainChannel(
-          await this._channelsClient.getSession(channel.sessionId),
+          await this._channelsClient.getSession(listed.sessionId),
         );
-        if (!onChainState.exists && this._mayNotBeVisibleYet(channel)) continue;
+        if (!onChainState.exists && this._mayNotBeVisibleYet(listed)) continue;
         if (!onChainState.exists || (onChainState.status !== 'active' && onChainState.status !== 'unknown')) {
-          this._evictStaleChannel(channel.sessionId, channel.peerId, `periodic check: on-chain status=${onChainState.exists ? onChainState.status : 'missing'}`);
+          this._evictStaleChannel(listed.sessionId, listed.peerId, `periodic check: on-chain status=${onChainState.exists ? onChainState.status : 'missing'}`);
           continue;
         }
+
+        // Decide from the channel as it is now: during the reads and transactions awaited since it was
+        // listed, its buyer may have signed or spent more, or the channel was closed or replaced.
+        const channel = this._channelStore.getActiveChannelByPeer(listed.peerId, CHANNEL_ROLE.SELLER);
+        if (channel?.sessionId !== listed.sessionId) continue;
+        const accepted = this._acceptedCumulative.get(channel.sessionId)
+          || (this._restorePersistedSpendingAuth(channel) ?? 0n);
         if (this._topUpRestoreDeferred.delete(channel.sessionId)) {
           this._restorePendingTopUp(channel, onChainState.channel.deposit, Number(onChainState.channel.deadline));
         }
@@ -3079,6 +3113,13 @@ export class SellerPaymentManager {
         if (accepted > 0n && buyerDisconnected) {
           debugLog(`[SellerPayment] Channel ${channel.sessionId.slice(0, 18)}... buyer disconnected — attempting close`);
           await this.settleSession(channel.peerId);
+          continue;
+        }
+        if (accepted > 0n) {
+          // 'unknown' means the RPC returned partial data: a later pass reads it again.
+          if (onChainState.status === 'active') {
+            await this._settleOrCloseIdleChannel(channel, onChainState.channel.settled);
+          }
           continue;
         }
         // No auths, buyer gone, deadline elapsed: close with the current
@@ -3100,11 +3141,39 @@ export class SellerPaymentManager {
           await this._closeWithoutAuth(channel.sessionId, channel.peerId, onChainState.channel.settled);
         }
       } catch (err) {
-        debugWarn(`[SellerPayment] Failed to process channel ${channel.sessionId.slice(0, 18)}...: ${this._formatError(err)}`);
+        debugWarn(`[SellerPayment] Failed to process channel ${listed.sessionId.slice(0, 18)}...: ${this._formatError(err)}`);
       }
     }
 
     await this._retryTimedOutCloses();
+  }
+
+  /**
+   * Idle settle and idle close for a paid channel, judged from the stored
+   * channel: `updatedAt` moves only with buyer auths and recorded spend, and
+   * survives restarts. The session tracker's timers cover only buyers that
+   * sent a request to this process, so a channel reloaded after a restart
+   * whose buyer never returns would otherwise stay open, and unsettled, for
+   * good.
+   */
+  private async _settleOrCloseIdleChannel(channel: StoredChannel, onChainSettled: bigint): Promise<void> {
+    const { sessionId: channelId, peerId } = channel;
+    // Payment work running on the channel can settle or raise the signed amount (a buyer's higher auth waits for
+    // the reserve refresh): a later pass uses its outcome.
+    if (this._idleCloses.has(channelId) || this._closingChannels.has(channelId)
+      || this._topUpsRunning.has(channelId) || this._reserveRefreshes.has(channelId)) return;
+    const idleMs = Date.now() - channel.updatedAt;
+    if (idleMs >= (this._config.closeIdleMs ?? DEFAULT_CLOSE_IDLE_MS)) {
+      if (this._getSettleParams(channelId).amount < onChainSettled) {
+        // The stored auth can't be submitted below the settled amount. One at that amount still goes along
+        // (settleSession): a colony pool pays its workers from it.
+        await this._closeWithoutAuth(channelId, peerId, onChainSettled);
+      } else {
+        await this.settleSession(peerId, { cleanupOnFailure: true });
+      }
+    } else if (idleMs >= this._settlementIdleMs) {
+      await this._settleIdleChannel(channelId, onChainSettled);
+    }
   }
 
   /**
@@ -3274,10 +3343,11 @@ export class SellerPaymentManager {
   }
 
   /**
-   * Close a zombie channel (buyer gone, no signed auth) using the current
-   * on-chain settled cumulative as finalAmount. This intentionally settles no
-   * additional spend, but still marks the channel closed and releases the
-   * remaining reserved deposit back to the buyer.
+   * Close a zombie channel (buyer gone, no signed auth or only one below the
+   * settled amount) using the current on-chain settled cumulative as
+   * finalAmount. This intentionally settles no additional spend, but still
+   * marks the channel closed and releases the remaining reserved deposit back
+   * to the buyer.
    */
   private async _closeWithoutAuth(channelId: string, peerId: string, onChainSettled: bigint): Promise<void> {
     const retries = this._closeRetryCount.get(channelId) ?? 0;
@@ -3295,7 +3365,7 @@ export class SellerPaymentManager {
     );
     if (closeResult.closed) {
       this._closeRetryCount.delete(channelId);
-      this._evictStaleChannel(channelId, peerId, 'zombie closed on-chain', CHANNEL_STATUS.SETTLED);
+      this._evictStaleChannel(channelId, peerId, 'zombie closed on-chain', CHANNEL_STATUS.SETTLED, closeResult.amount.toString());
     } else if (this._isRetryableTxSubmissionFailure(closeResult.error)) {
       debugWarn(
         `[SellerPayment] Zombie close hit transaction backpressure for ${channelId.slice(0, 18)}... ` +
@@ -3440,9 +3510,10 @@ export class SellerPaymentManager {
     return refresh;
   }
 
-  /** A top-up to `submitted` is on chain: raise the ceiling, and forget the stored top-up up to that amount. */
-  private _finishLandedTopUp(channelId: string, submitted: bigint, ceiling: bigint, deadline: number): void {
+  /** A top-up to `submitted` is on chain with `settled`: raise the ceiling, and forget the stored top-up up to that amount. */
+  private _finishLandedTopUp(channelId: string, submitted: bigint, ceiling: bigint, deadline: number, settled: bigint): void {
     this._updateReserveCeiling(channelId, ceiling, deadline);
+    this._lastSettledCumulative.set(channelId, settled);
     this._clearPersistedTopUp(channelId, submitted);
   }
 
@@ -3530,7 +3601,7 @@ export class SellerPaymentManager {
     if (!session) return;
     session.previousConsumption = reserveMax.toString(); // repurposed: stores reserveMax
     session.deadline = deadline;
-    session.updatedAt = Date.now();
+    // Not buyer activity: `updatedAt` stays, so the channel's idle time is unchanged.
     this._channelStore.upsertChannel(session);
   }
 
@@ -3652,6 +3723,15 @@ export class SellerPaymentManager {
     session = this._channelStore.getActiveChannelByPeer(buyerPeerId, CHANNEL_ROLE.SELLER);
     if (!session || session.sessionId !== channelId) {
       return reject('no_channel', 'channel was retired while the close request was being processed');
+    }
+
+    // Our own auth is what the buyer's is compared with: if memory dropped the
+    // channel while the store kept its signed auth, bring it back first, or a
+    // lower buyer auth would replace it in the store and the close would lose
+    // the difference. An auth cleared for being below the on-chain settled
+    // amount leaves the accepted cumulative in place and stays cleared.
+    if ((this._acceptedCumulative.get(channelId) ?? 0n) === 0n) {
+      this._restorePersistedSpendingAuth(session);
     }
 
     // Verify the buyer's optional auth before comparing it with our own.

@@ -202,6 +202,23 @@ describe('SellerPaymentManager.handleCloseChannelRequest', () => {
     );
   });
 
+  it('closes at the stored signed auth when memory has dropped it and the buyer offers a lower one', async () => {
+    await manager.handleSpendingAuth(buyer.peerId, await buildSpendingAuth(buyer, 900_000n), mux);
+    manager.recordSpend(CHANNEL_ID, 900_000n);
+    expect(store.getChannel(CHANNEL_ID)).toMatchObject({ authMax: '900000' });
+    // Memory loses the channel's auth while the store keeps the channel active with it.
+    (manager as unknown as { _forgetChannelState: (id: string) => void })._forgetChannelState(CHANNEL_ID);
+
+    const result = await manager.handleCloseChannelRequest(buyer.peerId, await buildCloseRequest(buyer, 400_000n), mux);
+
+    expect(result.status).toBe('closed');
+    expect(result.finalAmount).toBe('900000');
+    expect(manager.channelsClient.close).toHaveBeenCalledWith(
+      expect.anything(), CHANNEL_ID, 900_000n, expect.any(String), expect.any(String),
+    );
+    expect(store.getChannel(CHANNEL_ID)).toMatchObject({ authMax: '900000' });
+  });
+
   it('keeps the settleable auth when the buyer offers one above the deposit, and adopts it once the chain shows a larger deposit', async () => {
     await manager.handleSpendingAuth(buyer.peerId, await buildSpendingAuth(buyer, 400_000n), mux);
     manager.recordSpend(CHANNEL_ID, 400_000n);

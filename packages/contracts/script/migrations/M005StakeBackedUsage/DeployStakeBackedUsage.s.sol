@@ -7,7 +7,7 @@ import { AntseedStakeBackedUsagePolicy } from "../../../policies/AntseedStakeBac
 
 /// @notice M005: deploys the AIP-7 stake-backed usage policy. From `STAKE_BACKED_OWNER` at
 ///         `STAKE_BACKED_DEPLOYMENT_NONCE`: `AntseedStakeBackedUsagePolicy(usageAccounting, owner)`,
-///         then sets `pointsPerAnts` and `buyerBpsAboveCap`. Re-runnable: a deploy whose predicted
+///         then sets `pointsPerAnts`, `buyerBpsAboveCap` and `commitmentEpochs`. Re-runnable: a deploy whose predicted
 ///         address has code is skipped and only settings that differ are sent. It does not register
 ///         the policy in the points policy registry, so no points change until the registry owner
 ///         registers it, as the last modifier; see README. The runner never runs it again once the
@@ -23,6 +23,7 @@ contract M005DeployStakeBackedUsage is Script {
         uint256 deploymentNonce;
         uint256 pointsPerAnts;
         uint256 buyerBpsAboveCap;
+        uint256 commitmentEpochs;
     }
 
     function run() external returns (AntseedStakeBackedUsagePolicy) {
@@ -34,7 +35,8 @@ contract M005DeployStakeBackedUsage is Script {
                 owner: vm.envAddress("STAKE_BACKED_OWNER"),
                 deploymentNonce: vm.envUint("STAKE_BACKED_DEPLOYMENT_NONCE"),
                 pointsPerAnts: vm.envUint("STAKE_BACKED_POINTS_PER_ANTS"),
-                buyerBpsAboveCap: vm.envUint("STAKE_BACKED_BUYER_BPS_ABOVE_CAP")
+                buyerBpsAboveCap: vm.envUint("STAKE_BACKED_BUYER_BPS_ABOVE_CAP"),
+                commitmentEpochs: vm.envUint("STAKE_BACKED_COMMITMENT_EPOCHS")
             })
         );
     }
@@ -60,6 +62,9 @@ contract M005DeployStakeBackedUsage is Script {
         if (policy.buyerBpsAboveCap() != config.buyerBpsAboveCap) {
             policy.setBuyerBpsAboveCap(config.buyerBpsAboveCap);
         }
+        if (policy.commitmentEpochs() != config.commitmentEpochs) {
+            policy.setCommitmentEpochs(config.commitmentEpochs);
+        }
         vm.stopBroadcast();
 
         _check(config, policy);
@@ -75,6 +80,7 @@ contract M005DeployStakeBackedUsage is Script {
         require(policy.pendingOwner() == address(0), "M005: pending ownership transfer");
         require(policy.pointsPerAnts() == config.pointsPerAnts, "M005: wrong points per ANTS");
         require(policy.buyerBpsAboveCap() == config.buyerBpsAboveCap, "M005: wrong buyer share above cap");
+        require(policy.commitmentEpochs() == config.commitmentEpochs, "M005: wrong commitment epochs");
     }
 
     function _validate(Config memory config) private view {
@@ -88,5 +94,9 @@ contract M005DeployStakeBackedUsage is Script {
         // 0 would deploy the policy switched off; turning it off later is the owner's call.
         require(config.pointsPerAnts > 0, "M005: points per ANTS must be set");
         require(config.buyerBpsAboveCap <= BPS, "M005: buyer share above 100%");
+        require(
+            config.commitmentEpochs < accounting.sellerPools().MAX_STAKE_EPOCHS(),
+            "M005: commitment epochs not below the max lock"
+        );
     }
 }
