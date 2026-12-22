@@ -126,14 +126,16 @@ The cached-input price must be at most the input price. Buyers skip an offer who
 
 ### Changing token prices
 
-A running seller applies edits to `defaults` and `pricing` without a restart, wherever you make them: in `config.json`, with `antseed seller settings set` or in the dashboard. If an edit can't be applied, the seller keeps its current prices and logs why.
+A running seller applies edits to `defaults` and `pricing` without a restart, wherever you make them: in `config.json`, with `antseed seller settings set` or in the dashboard. If an edit can't be applied, or the new listing can't be signed, the seller keeps its current prices and logs why. A model you remove or turn off keeps its price until the restart.
 
 New prices are announced within seconds. For 10 minutes a request costs the cheaper of the old and the new price, on open and new payment channels alike: a cut applies at once, a raise 10 minutes later. A restart applies both at once.
 
 Buyers refresh prices every 5 minutes, so buyers that refresh normally see a raise before they pay it. What a buyer pays can still differ from what you expect in two cases:
 
-- **A raise the buyer has not read.** Once you bill it, the buyer can pay up to its per-request limit above the price it expects, for each request. This affects the web SDK, which does not refresh prices by itself, and a buyer proxy that can't reach your listing, which keeps the last prices for up to 2 hours.
+- **A raise the buyer has not read.** Once you bill it, the buyer can pay about one per-request limit more than it expects on each payment channel, not on each request; more if requests run at the same time. When that is used up it opens a new channel, where the limit starts again. This affects the web SDK, which does not refresh prices by itself, and a buyer proxy that can't reach your listing, which keeps the last prices for up to 2 hours.
 - **A channel closed right after an answer.** The buyer can pay by the price it last read instead of the cheaper one you billed: the old price if it has not read a cut yet, the new price in the 10 minutes after a raise. The same goes for answers the cheaper price rounds to zero.
+
+During those 10 minutes the cost a buyer's proxy estimates can be higher than your bill, because it uses the listed price.
 
 A restart is still needed to make a paid model free or a free one paid, to change the prices of a Colony pool, and to change `unitBillingModels`. A TEE seller never applies edits while it runs.
 

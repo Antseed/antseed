@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
-import { mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { ConfigField, Provider } from '@antseed/node'
-import { resolveEffectiveSellerConfig } from '../../../config/effective.js'
+import { WORKER_E2E_CAPABILITY } from '@antseed/node/worker-e2e'
+import { dropDisabledServices, resolveEffectiveSellerConfig } from '../../../config/effective.js'
 import { configOverridesPath, loadSellerConfig } from '../../../config/overrides.js'
 import { SellerPriceReload, type PriceReloadProvider } from './price-reload.js'
 import { buildSellerPluginRuntimeEnv, mergeSellerRuntimeEnv } from './start.js'
@@ -15,6 +16,8 @@ type Services = Record<string, { pricing?: Pricing['defaults']; enabled?: boolea
 const FIELDS: ConfigField[] = [
   { key: 'ANTSEED_INPUT_USD_PER_MILLION', label: 'in', type: 'number', default: 10 },
   { key: 'ANTSEED_OUTPUT_USD_PER_MILLION', label: 'out', type: 'number', default: 10 },
+  { key: 'ANTSEED_CACHED_INPUT_USD_PER_MILLION', label: 'cached', type: 'number' },
+  { key: 'ANTSEED_SERVICE_PRICING_JSON', label: 'services', type: 'string' },
 ]
 const rates = (input: number, output = input) => ({ inputUsdPerMillion: input, outputUsdPerMillion: output })
 const openai = (defaults: Pricing['defaults'] | undefined, services: Services = { m: {} }) => ({ plugin: 'openai', ...(defaults ? { defaults } : {}), services })
@@ -32,6 +35,8 @@ interface SetupOptions {
   overrides?: unknown
   flags?: { inputUsdPerMillion?: number }
   env?: Record<string, string>
+  /** The price fields a provider's plugin declares, where not all. */
+  fields?: Record<string, ConfigField[]>
   /** What the node refuses. */
   refuse?: string
 }
@@ -50,12 +55,14 @@ async function setup(t: TestContext, config: Record<string, ReturnType<typeof op
   const flags = options.flags ?? {}
   const applied: Pricing[][] = []
   const warnings: string[] = []
+  const started = resolveEffectiveSellerConfig({ config: (await loadSellerConfig(configPath, dir)).config, sellerOverrides: flags })
+  dropDisabledServices(started, Object.keys(providers))
   const reload = new SellerPriceReload({
     configPath, dataDir: dir,
-    started: resolveEffectiveSellerConfig({ config: (await loadSellerConfig(configPath, dir)).config, sellerOverrides: flags }),
+    started,
     runtimeOverrides: flags,
     pluginConfig: (seller, { name, basePluginConfig }) => mergeSellerRuntimeEnv(basePluginConfig, buildSellerPluginRuntimeEnv(seller, name), { forcePricingOverride: flags.inputUsdPerMillion !== undefined }),
-    providers: Object.entries(providers).map(([name, provider]): PriceReloadProvider => ({ name, provider, configFields: FIELDS, basePluginConfig: options.env ?? {} })),
+    providers: Object.entries(providers).map(([name, provider]): PriceReloadProvider => ({ name, provider, configFields: options.fields?.[name] ?? FIELDS, basePluginConfig: options.env ?? {} })),
     apply: (updates) => {
       if (options.refuse) throw new Error(options.refuse)
       for (const [provider, pricing] of updates) provider.pricing = pricing
@@ -102,6 +109,7 @@ test('an edit that cannot be applied keeps every current price and says so once'
   assert.equal(h.warnings.length, 1)
   h.write(h.configPath, '{ not json')
   await h.reload.check()
+  await h.reload.check()
   assert.equal(h.warnings.length, 2)
   assert.equal(h.applied.length, 0)
   assert.deepEqual(a.pricing.defaults, rates(1))
@@ -135,6 +143,34 @@ test('an edit the node refuses is reported once, and the next edit is still read
   assert.deepEqual(provider.pricing.defaults, rates(20))
 })
 
+test('a file that changes while it is read is not applied, and is read again', async (t) => {
+  const provider = makeProvider({ defaults: rates(9) })
+  const h = await setup(t, { a: openai(rates(1)) }, { a: provider }, { overrides: { seller: { providers: { a: { defaults: rates(9) } } } } })
+  const running = h.reload.check()
+  h.save({ a: openai(rates(9)) })
+  h.write(h.overridesPath, {})
+  await running
+  await h.reload.check()
+  assert.equal(h.applied.length, 0, 'the price was 9 all along')
+  h.save({ a: openai(rates(8)) })
+  await h.reload.check()
+  assert.deepEqual(provider.pricing.defaults, rates(8))
+})
+
+test('a config that could not be read is read again without another edit', async (t) => {
+  const provider = makeProvider({ defaults: rates(1) })
+  const h = await setup(t, { a: openai(rates(1)) }, { a: provider })
+  h.save({ a: openai(rates(2)) })
+  chmodSync(h.configPath, 0o000)
+  await h.reload.check()
+  await h.reload.check()
+  assert.equal(h.warnings.length, 1)
+  assert.equal(h.applied.length, 0)
+  chmodSync(h.configPath, 0o600)
+  await h.reload.check()
+  assert.deepEqual(provider.pricing.defaults, rates(2))
+})
+
 test('a check running when the seller stops applies nothing', async (t) => {
   const provider = makeProvider({ defaults: rates(1) })
   const h = await setup(t, { a: openai(rates(1)) }, { a: provider })
@@ -157,13 +193,44 @@ test('a service taken out of the config, still served until the restart, keeps i
   assert.deepEqual(provider.pricing, { defaults: rates(2), services: { gone: rates(50), plain: rates(1) } })
 })
 
-test('a plugin with prices of its own keeps the prices it started with', async (t) => {
-  const own = makeProvider({ defaults: rates(77) })
-  const h = await setup(t, { own: openai(rates(1)) }, { own })
-  await h.reload.check()
-  assert.deepEqual(h.warnings, [])
-  h.save({ own: openai(rates(2)) })
+test('a service turned off changes no price, at the first check or later', async (t) => {
+  const env = { ANTSEED_SERVICE_PRICING_JSON: JSON.stringify({ m: rates(9) }) }
+  const provider = makeProvider({ defaults: rates(1), services: { m: rates(9) } })
+  const off = { pricing: rates(5), enabled: false }
+  const h = await setup(t, { a: openai(rates(1), { m: {}, off }) }, { a: provider }, { env })
   await h.reload.check()
   assert.equal(h.applied.length, 0)
-  assert.match(h.warnings[0]!, /"own" takes new prices only when the seller restarts/)
+
+  const later = makeProvider({ defaults: rates(1) }, { services: ['m', 'drop'] })
+  const running = await setup(t, { a: openai(rates(1), { m: {}, drop: {} }) }, { a: later })
+  running.save({ a: openai(rates(2), { m: {}, drop: { pricing: rates(0), enabled: false } }) })
+  await running.reload.check()
+  assert.deepEqual(later.pricing, { defaults: rates(2), services: { drop: rates(1) } })
+})
+
+test('only the prices a plugin declares are read', async (t) => {
+  const typesafe = makeProvider({ defaults: rates(1) })
+  const media = makeProvider({ defaults: rates(0) })
+  const h = await setup(t, { typesafe: openai(rates(1)), media: openai(undefined) }, { typesafe, media }, { fields: { typesafe: FIELDS.slice(0, 2), media: [] } })
+  h.save({ typesafe: openai({ ...rates(1), cachedInputUsdPerMillion: 0 }), media: openai(rates(5)) })
+  await h.reload.check()
+  assert.equal(h.applied.length, 0)
+  assert.deepEqual(h.warnings, [])
+})
+
+test('a provider that takes prices only at start keeps them, and another one still takes its edit', async (t) => {
+  const own = makeProvider({ defaults: rates(77) }, { services: ['m', 'gone'] })
+  const pool = makeProvider({ defaults: rates(1) }, { peerCapabilities: [WORKER_E2E_CAPABILITY] })
+  const other = makeProvider({ defaults: rates(1) })
+  const h = await setup(t, { own: openai(rates(1), { m: {}, gone: {} }), pool: openai(rates(1)), other: openai(rates(1)) }, { own, pool, other })
+  h.save({ own: openai(rates(1)), pool: openai(rates(1)), other: openai(rates(2)) })
+  await h.reload.check()
+  assert.deepEqual(h.warnings, [], 'a service taken out is no price edit')
+  for (const price of [3, 4]) {
+    h.save({ own: openai(rates(2)), pool: openai(rates(2)), other: openai(rates(price)) })
+    await h.reload.check()
+    assert.deepEqual(other.pricing.defaults, rates(price))
+  }
+  assert.deepEqual([own.pricing.defaults, pool.pricing.defaults], [rates(77), rates(1)])
+  assert.deepEqual(h.warnings, ['New prices for "own", "pool" apply only when the seller restarts.'])
 })

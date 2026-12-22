@@ -1,4 +1,4 @@
-import type { Provider, ProviderPricing, ProviderTokenPricingUsdPerMillion } from '../interfaces/seller-provider.js';
+import type { ProviderPricing, ProviderTokenPricingUsdPerMillion } from '../interfaces/seller-provider.js';
 
 /** Buyers refresh seller prices every 5 minutes: within this time after a change they can still act on the old one. */
 const REPLACED_PRICE_VALID_MS = 10 * 60_000;
@@ -6,6 +6,12 @@ const REPLACED_PRICE_VALID_MS = 10 * 60_000;
 /** A provider's price for a service: its own, else the provider's default. */
 function servicePriceOf(pricing: ProviderPricing, service: string | null): ProviderTokenPricingUsdPerMillion {
   return (service ? pricing.services?.[service] : undefined) ?? pricing.defaults;
+}
+
+function setPricing(target: ProviderPricing, { defaults, services }: ProviderPricing): void {
+  target.defaults = defaults;
+  if (services) target.services = services;
+  else delete target.services;
 }
 
 /**
@@ -16,21 +22,24 @@ function servicePriceOf(pricing: ProviderPricing, service: string | null): Provi
  * prices at once.
  */
 export class ReplacedPrices {
-  private _entries: { validUntil: number; provider: Provider; pricing: ProviderPricing }[] = [];
+  private _entries: { validUntil: number; target: ProviderPricing; pricing: ProviderPricing }[] = [];
 
-  /** Replaces a provider's prices in place (agent wrappers share the object). */
-  replace(provider: Provider, next: ProviderPricing, now = Date.now()): void {
-    this._entries = this._entries.filter((entry) => now < entry.validUntil);
-    this._entries.push({ validUntil: now + REPLACED_PRICE_VALID_MS, provider, pricing: { ...provider.pricing } });
-    provider.pricing.defaults = next.defaults;
-    if (next.services) provider.pricing.services = next.services;
-    else delete provider.pricing.services;
+  /** Replaces the contents of each provider's pricing object (wrappers share it). Returns how to undo that. */
+  replace(updates: ReadonlyMap<ProviderPricing, ProviderPricing>, now = Date.now()): () => void {
+    const before = this._entries;
+    const replaced = [...updates.keys()].map((target) => ({ validUntil: now + REPLACED_PRICE_VALID_MS, target, pricing: { ...target } }));
+    this._entries = [...before.filter((entry) => now < entry.validUntil), ...replaced];
+    for (const [target, next] of updates) setPricing(target, next);
+    return () => {
+      this._entries = before;
+      for (const { target, pricing } of replaced) setPricing(target, pricing);
+    };
   }
 
   /** The replaced prices of `service` that are still valid. */
-  validFor(provider: Provider, service: string | null, now = Date.now()): ProviderTokenPricingUsdPerMillion[] {
+  validFor(pricing: ProviderPricing, service: string | null, now = Date.now()): ProviderTokenPricingUsdPerMillion[] {
     return this._entries
-      .filter((entry) => entry.provider === provider && now < entry.validUntil)
+      .filter((entry) => entry.target === pricing && now < entry.validUntil)
       .map((entry) => servicePriceOf(entry.pricing, service));
   }
 }

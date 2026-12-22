@@ -8,8 +8,9 @@ import { AntseedNode } from '../src/node.js';
 import { ReplacedPrices } from '../src/billing/replaced-prices.js';
 import { BuyerRequestHandler } from '../src/buyer-request-handler.js';
 import { WORKER_E2E_CAPABILITY } from '../src/colony-pool/worker-crypto.js';
-import { PeerAnnouncer } from '../src/discovery/announcer.js';
+import type { PeerAnnouncer } from '../src/discovery/announcer.js';
 import type { Provider, ProviderPricing } from '../src/interfaces/seller-provider.js';
+import { ConnectionManager } from '../src/p2p/connection-manager.js';
 import { bytesToHex } from '../src/p2p/identity.js';
 import { PaymentMux } from '../src/p2p/payment-mux.js';
 import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
@@ -24,6 +25,14 @@ import { toPeerId } from '../src/types/peer.js';
 import { MessageType } from '../src/types/protocol.js';
 import { VerificationMux } from '../src/verification/verification-mux.js';
 import { decodeFrame } from '@antseed/protocol/framing';
+
+// No UPnP on the test machine's router.
+vi.mock('../src/p2p/nat-traversal.js', () => ({
+  NatTraversal: class {
+    async mapPorts() { return { success: false, mappings: [] }; }
+    async cleanup() {}
+  },
+}));
 
 const MINUTE = 60_000;
 const rates = (input: number, output = input, cached?: number) => ({
@@ -50,13 +59,16 @@ describe('ReplacedPrices', () => {
   it('keeps each replaced price valid for 10 minutes, whole', () => {
     const provider = makeProvider({ defaults: rates(1), services: { svc: rates(10, 2) } });
     const prices = new ReplacedPrices();
-    prices.replace(provider, { defaults: rates(1), services: { svc: rates(4, 8) } }, 0);
-    prices.replace(provider, { defaults: rates(7) }, 5 * MINUTE);
+    prices.replace(new Map([[provider.pricing, { defaults: rates(1), services: { svc: rates(4, 8) } }]]), 0);
+    const undo = prices.replace(new Map([[provider.pricing, { defaults: rates(7) }]]), 5 * MINUTE);
     expect(provider.pricing).toEqual({ defaults: rates(7) });
-    expect(prices.validFor(provider, 'svc', 10 * MINUTE - 1)).toEqual([rates(10, 2), rates(4, 8)]);
-    expect(prices.validFor(provider, 'svc', 10 * MINUTE)).toEqual([rates(4, 8)]);
-    expect(prices.validFor(provider, 'svc', 15 * MINUTE)).toEqual([]);
-    expect(prices.validFor(makeProvider({ defaults: rates(1) }), 'svc', 0)).toEqual([]);
+    expect(prices.validFor(provider.pricing, 'svc', 10 * MINUTE - 1)).toEqual([rates(10, 2), rates(4, 8)]);
+    expect(prices.validFor(provider.pricing, 'svc', 10 * MINUTE)).toEqual([rates(4, 8)]);
+    expect(prices.validFor(provider.pricing, 'svc', 15 * MINUTE)).toEqual([]);
+    expect(prices.validFor({ defaults: rates(1) }, 'svc', 0)).toEqual([]);
+    undo();
+    expect(provider.pricing).toEqual({ defaults: rates(1), services: { svc: rates(4, 8) } });
+    expect(prices.validFor(provider.pricing, 'svc', 5 * MINUTE)).toEqual([rates(10, 2)]);
   });
 });
 
@@ -94,7 +106,7 @@ describe('billing after a price change', () => {
 
   it('bills a raise 10 minutes after the change', async () => {
     const h = harness();
-    h.replacedPrices.replace(h.provider, { defaults: rates(9) });
+    h.replacedPrices.replace(new Map([[h.provider.pricing, { defaults: rates(9) }]]));
     await h.send();
     expect(h.recordSpend).toHaveBeenLastCalledWith('ch', 2_000_000n);
     expect(h.sendNeedAuth).toHaveBeenLastCalledWith(expect.objectContaining({ lastRequestCost: '2000000' }));
@@ -105,14 +117,14 @@ describe('billing after a price change', () => {
 
   it('bills a cut at once', async () => {
     const h = harness();
-    h.replacedPrices.replace(h.provider, { defaults: rates(1) });
+    h.replacedPrices.replace(new Map([[h.provider.pricing, { defaults: rates(1) }]]));
     await h.send();
     expect(h.recordSpend).toHaveBeenCalledWith('ch', 1_000_000n);
   });
 
   it('checks the reserve against the cost it will bill', async () => {
     const h = harness({ reserveMax: 300_000n });
-    h.replacedPrices.replace(h.provider, { defaults: rates(9) });
+    h.replacedPrices.replace(new Map([[h.provider.pricing, { defaults: rates(9) }]]));
     await h.send();
     expect(h.provider.handleRequest).toHaveBeenCalled();
   });
@@ -121,7 +133,7 @@ describe('billing after a price change', () => {
     const h = harness();
     const answer = h.provider.handleRequest;
     h.provider.handleRequest = async (request) => {
-      h.replacedPrices.replace(h.provider, { defaults: rates(1) });
+      h.replacedPrices.replace(new Map([[h.provider.pricing, { defaults: rates(1) }]]));
       return answer(request);
     };
     await h.send();
@@ -130,7 +142,7 @@ describe('billing after a price change', () => {
 
   it.each([['has no channel', { session: false }], ['has an exhausted one', { blocked: true }]])('quotes the new price to a buyer that %s', async (_case, options) => {
     const h = harness(options);
-    h.replacedPrices.replace(h.provider, { defaults: rates(9) });
+    h.replacedPrices.replace(new Map([[h.provider.pricing, { defaults: rates(9) }]]));
     await h.send();
     expect(h.quoted).toEqual([9]);
     expect(h.provider.handleRequest).not.toHaveBeenCalled();
@@ -242,40 +254,108 @@ describe('a real buyer and seller across a price change', () => {
   ] as const)('signs what the seller bills after %s', async (_case, opened, edits, announced, expected) => {
     const h = connect(opened, tokens);
     await h.pays(opened);
-    for (const [next, minutesAgo] of edits) h.replacedPrices.replace(h.provider, { defaults: next }, Date.now() - minutesAgo * MINUTE);
+    for (const [next, minutesAgo] of edits) h.replacedPrices.replace(new Map([[h.provider.pricing, { defaults: next }]]), Date.now() - minutesAgo * MINUTE);
     expect(await h.pays(announced)).toBe(expected);
     expect(h.refused).not.toHaveBeenCalled();
   });
 
   it('bills a new channel like an open one', async () => {
     const h = connect(rates(2, 0), tokens);
-    h.replacedPrices.replace(h.provider, { defaults: rates(10, 0) });
+    h.replacedPrices.replace(new Map([[h.provider.pricing, { defaults: rates(10, 0) }]]));
     expect(await h.pays(rates(10, 0))).toBe(20_000);
   });
 });
 
 describe('AntseedNode.updateProviderPricing', () => {
-  function announced(providers: Provider[]) {
-    const wallet = new Wallet('0x' + bytesToHex(randomBytes(32)));
+  const started: { node: AntseedNode; dir: string }[] = [];
+  afterEach(async () => {
+    vi.useRealTimers();
+    for (const { node, dir } of started.splice(0)) {
+      await node.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function sellerOf(providers: Provider[]) {
     const node = new AntseedNode({ role: 'seller' } as any);
     for (const provider of providers) node.registerProvider(provider);
-    const announcer = new PeerAnnouncer({
-      identity: { peerId: toPeerId(wallet.address.slice(2).toLowerCase()), privateKey: randomBytes(32), wallet } as any,
-      dht: { announce: vi.fn() } as any, region: 'us', pricing: new Map(), reannounceIntervalMs: MINUTE, signalingPort: 0,
-      providers: providers.map((p) => ({ provider: p.name, services: p.services, maxConcurrency: 1, pricing: p.pricing })),
-    });
-    (node as any)._announcer = announcer;
-    return { node, announcer };
+    return node;
   }
 
-  it('updates the shared pricing object and re-signs the metadata buyers fetch', async () => {
+  async function startSeller(providers: Provider[]) {
+    // A real TCP listener, without the native WebRTC module.
+    const manager = new ConnectionManager();
+    vi.spyOn(ConnectionManager, 'init').mockResolvedValueOnce(manager);
+    const dir = mkdtempSync(join(tmpdir(), 'price-reload-'));
+    const node = new AntseedNode({ role: 'seller', dataDir: dir, bootstrapNodes: [], noOfficialBootstrap: true, dhtPort: 0, signalingPort: 0 });
+    started.push({ node, dir });
+    for (const provider of providers) node.registerProvider(provider);
+    await node.start();
+    const { _announcer: announcer, _replacedPrices: replacedPrices } = node as unknown as { _announcer: PeerAnnouncer; _replacedPrices: ReplacedPrices };
+    await announcer.refreshMetadata();
+    return { node, announcer, replacedPrices };
+  }
+
+  it('updates the shared pricing object and the listing a started seller serves', async () => {
     const provider = makeProvider({ defaults: rates(1), services: { svc: rates(2) } });
     const shared = provider.pricing;
-    const { node, announcer } = announced([provider]);
+    const { node, announcer } = await startSeller([provider]);
     node.updateProviderPricing(new Map([[provider, { defaults: rates(3, 4, 0.5) }]]));
     expect(provider.pricing).toBe(shared);
     expect(shared).toEqual({ defaults: rates(3, 4, 0.5) });
-    await vi.waitFor(() => expect(announcer.getLatestMetadata()?.providers[0]?.defaultPricing).toEqual(rates(3, 4, 0.5)));
+    const listed = announcer.getLatestMetadata()!.providers[0]!;
+    expect(listed.defaultPricing).toEqual(rates(3, 4, 0.5));
+    expect(listed.servicePricing).toBeUndefined();
+  });
+
+  it('keeps billing and listing the old prices when the new listing is too large to sign', async () => {
+    const names = Array.from({ length: 512 }, (_, i) => `${i}-`.padEnd(64, 'x'));
+    const providers = ['a', 'b'].map((name) => ({ ...makeProvider({ defaults: rates(1) }, name), services: names }));
+    const { node, announcer, replacedPrices } = await startSeller(providers);
+    const listing = announcer.getLatestMetadata();
+    expect(listing?.providers).toHaveLength(2);
+    const raised = { defaults: rates(1), services: Object.fromEntries(names.map((name) => [name, rates(9)])) };
+    expect(() => node.updateProviderPricing(new Map(providers.map((provider) => [provider, raised])))).toThrow(/Invalid metadata snapshot/);
+    expect(announcer.getLatestMetadata()).toBe(listing);
+    vi.useFakeTimers({ now: Date.now() + 11 * MINUTE, toFake: ['Date'] });
+    announcer.refreshMetadataNow();
+    for (const [index, provider] of providers.entries()) {
+      expect(provider.pricing).toEqual({ defaults: rates(1) });
+      expect(replacedPrices.validFor(provider.pricing, names[0]!, listing!.timestamp)).toEqual([]);
+      expect(announcer.getLatestMetadata()!.providers[index]!.defaultPricing).toEqual(rates(1));
+    }
+  });
+
+  it('keeps the old price valid for every provider that shares a pricing object', () => {
+    const pricing = { defaults: rates(2) };
+    const [a, b] = [makeProvider(pricing, 'a'), makeProvider(pricing, 'b')];
+    const node = sellerOf([a, b]);
+    const { validFor } = (node as any)._replacedPrices as ReplacedPrices;
+    node.updateProviderPricing(new Map([[a, { defaults: rates(9) }], [b, { defaults: rates(9) }]]));
+    for (const provider of [a, b]) expect(validFor.call((node as any)._replacedPrices, provider.pricing, 'svc')).toEqual([rates(2)]);
+  });
+
+  it('checks every provider that shares a pricing object', () => {
+    const pricing = { defaults: rates(2), services: { svc: rates(2) } };
+    const [a, b] = [makeProvider(pricing, 'a'), { ...makeProvider(pricing, 'b'), services: ['other'] }];
+    expect(() => sellerOf([a, b]).updateProviderPricing(new Map([[a, { defaults: rates(0), services: { svc: rates(3) } }]]))).toThrow(/"other" changes between free and paid/);
+    expect(pricing).toEqual({ defaults: rates(2), services: { svc: rates(2) } });
+  });
+
+  it('keeps its own copy of the prices it is given', () => {
+    const provider = makeProvider({ defaults: rates(10) });
+    const next = { defaults: rates(2) };
+    sellerOf([provider]).updateProviderPricing(new Map([[provider, next]]));
+    next.defaults.inputUsdPerMillion = 9;
+    expect(provider.pricing.defaults).toEqual(rates(2));
+  });
+
+  it('refuses a token price that changes between free and paid on a service also billed by other units', () => {
+    const imageModel = { version: 1, components: [{ unit: 'output_images', priceUsd: 0.01 }] };
+    for (const [from, to] of [[0, 2], [2, 0]] as const) {
+      const provider = { ...makeProvider({ defaults: rates(from) }), serviceUnitBillingModels: { svc: { 'openai-images': imageModel } } } as unknown as Provider;
+      expect(() => sellerOf([provider]).updateProviderPricing(new Map([[provider, { defaults: rates(to) }]]))).toThrow(/changes between free and paid/);
+    }
   });
 
   it.each([
@@ -287,7 +367,7 @@ describe('AntseedNode.updateProviderPricing', () => {
   ])('refuses %s, changing no provider', (_case, next, message) => {
     const good = makeProvider({ defaults: rates(1) }, 'good');
     const bad = makeProvider({ defaults: rates(1) }, 'bad');
-    const { node } = announced([good, bad]);
+    const node = sellerOf([good, bad]);
     expect(() => node.updateProviderPricing(new Map([[good, { defaults: rates(2) }], [bad, { defaults: next }]]))).toThrow(message);
     expect(() => node.updateProviderPricing(new Map([[good, { defaults: rates(2) }], [bad, { defaults: rates(1), services: { svc: next } }]]))).toThrow(message);
     expect(good.pricing).toEqual({ defaults: rates(1) });
@@ -297,7 +377,7 @@ describe('AntseedNode.updateProviderPricing', () => {
   it('refuses a free service made paid, a Colony pool and an unknown provider', () => {
     const free = makeProvider({ defaults: rates(0) });
     const pool = { ...makeProvider({ defaults: rates(1) }, 'pool'), peerCapabilities: [WORKER_E2E_CAPABILITY] };
-    const { node } = announced([free, pool]);
+    const node = sellerOf([free, pool]);
     expect(() => node.updateProviderPricing(new Map([[free, { defaults: rates(1) }]]))).toThrow(/changes between free and paid/);
     expect(() => node.updateProviderPricing(new Map([[pool, { defaults: rates(2) }]]))).toThrow(/Colony pool/);
     expect(() => node.updateProviderPricing(new Map([[makeProvider({ defaults: rates(1) }), { defaults: rates(2) }]]))).toThrow(/not registered/);
@@ -306,7 +386,7 @@ describe('AntseedNode.updateProviderPricing', () => {
   it('refuses prices that make upstreams sharing a name disagree, changing nothing', () => {
     const a = makeProvider({ defaults: rates(1) });
     const b = makeProvider({ defaults: rates(1) });
-    const { node } = announced([a, b]);
+    const node = sellerOf([a, b]);
     expect(() => node.updateProviderPricing(new Map([[a, { defaults: rates(2) }]]))).toThrow(/different pricing/);
     expect(a.pricing.defaults).toEqual(rates(1));
     node.updateProviderPricing(new Map([[a, { defaults: rates(2) }], [b, { defaults: rates(2) }]]));

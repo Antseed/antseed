@@ -558,7 +558,7 @@ export class SellerRequestHandler {
 
       const livePricing = this.resolveProviderPricing(provider, request);
       // Read once, so a running request keeps the prices it started with.
-      const validPrices = [livePricing, ...(this._deps.replacedPrices?.validFor(provider, this._extractRequestedService(request)) ?? [])];
+      const validPrices = [livePricing, ...(this._deps.replacedPrices?.validFor(provider.pricing, this._extractRequestedService(request)) ?? [])];
       const cheapestFor = (usage: ResponseUsage): ProviderTokenPricing => validPrices.reduce((cheapest, price) =>
         computeUsageCostUsdc(usage, price) < computeUsageCostUsdc(usage, cheapest) ? price : cheapest);
       let requestBilling: SellerBillingContext | null;

@@ -12,7 +12,7 @@ import { loadOrCreateIdentity } from "./p2p/identity.js";
 import type { PeerId } from "./types/peer.js";
 import type { PeerInfo, PeerVerificationResults } from "./types/peer.js";
 import { peerIdToAddress } from "./types/peer.js";
-import { isPricedProviderService } from "./billing/priced-service.js";
+import { isChargeablePrice, isPricedProviderService } from "./billing/priced-service.js";
 import type {
   SerializedHttpRequest,
   SerializedHttpResponse,
@@ -804,25 +804,37 @@ export class AntseedNode extends EventEmitter {
    * Replace the token prices of registered providers while the seller runs, and
    * re-sign the metadata buyers read them from. For 10 minutes a request costs
    * the cheaper of the old and the new price: a cut applies at once, a raise
-   * 10 minutes later. Throws, changing nothing, for prices that
-   * need a restart or can't be announced.
+   * 10 minutes later. Providers that share a pricing object change together.
+   * Throws, changing nothing, for prices that need a restart or can't be announced.
    */
   updateProviderPricing(updates: ReadonlyMap<Provider, ProviderPricing>): void {
-    for (const [provider, pricing] of updates) this._assertPricingCanChange(provider, pricing);
+    const next = new Map<ProviderPricing, ProviderPricing>();
+    for (const [provider, pricing] of updates) {
+      if (!this._providers.includes(provider)) throw new Error(`Provider "${provider.name}" is not registered`);
+      next.set(provider.pricing, structuredClone(pricing));
+    }
+    for (const provider of this._providers) {
+      const pricing = next.get(provider.pricing);
+      if (pricing) this._assertPricingCanChange(provider, pricing);
+    }
     assertSameNameUpstreamsAgree(this._providers.map((provider) => ({
       name: provider.name,
       services: provider.services,
-      pricing: updates.get(provider) ?? provider.pricing,
+      pricing: next.get(provider.pricing) ?? provider.pricing,
       serviceApiProtocols: provider.serviceApiProtocols,
       serviceUnitBillingModels: provider.serviceUnitBillingModels,
       serviceCapabilities: provider.serviceCapabilities,
     })));
-    for (const [provider, pricing] of updates) this._replacedPrices.replace(provider, pricing);
-    void this.refreshSellerMetadata().catch((err) => debugWarn(`[Node] Metadata refresh after a price change failed: ${err instanceof Error ? err.message : err}`));
+    const undo = this._replacedPrices.replace(next);
+    try {
+      this._announcer?.refreshMetadataNow();
+    } catch (err) {
+      undo();
+      throw err;
+    }
   }
 
   private _assertPricingCanChange(provider: Provider, pricing: ProviderPricing): void {
-    if (!this._providers.includes(provider)) throw new Error(`Provider "${provider.name}" is not registered`);
     // Its workers were told the prices at start.
     if (provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY)) throw new Error(`"${provider.name}" is a Colony pool, which takes new prices only when the seller restarts`);
     for (const { inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion = 0 } of [pricing.defaults, ...Object.values(pricing.services ?? {})]) {
@@ -832,8 +844,9 @@ export class AntseedNode extends EventEmitter {
       }
     }
     // Decided at start: whether the seller needs payments, and which services its free tier covers.
+    const charges = ({ defaults, services }: ProviderPricing, service: string) => isChargeablePrice(services?.[service] ?? defaults);
     for (const service of provider.services) {
-      if (isPricedProviderService({ pricing, serviceUnitBillingModels: provider.serviceUnitBillingModels }, service) !== isPricedProviderService(provider, service)) {
+      if (charges(pricing, service) !== charges(provider.pricing, service)) {
         throw new Error(`"${service}" changes between free and paid, which needs a seller restart`);
       }
     }
