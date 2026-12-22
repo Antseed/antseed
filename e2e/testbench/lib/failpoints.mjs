@@ -19,9 +19,9 @@ const buyer = { nodes: ['buyer'] };
  * `exit` only on the buyer's unilateral exit (requestClose, withdraw). The buyer node never takes that path: the
  * one-shot commands `antseed buyer channels request-close` and `withdraw` do, each reaching its three points once,
  * and stress-failpoint-exit kills them there (tb.cli({ failpoints })).
- * `hits` is how often each node reached the point in one stress-failpoint-crash run with nothing armed (seed 1 on
- * the local chain: the warm-up request and 160 requests 16-way on a 0.25 USDC reserve, counted 5 s after the load);
- * a drawn `nth` stays well inside it. The settle and close points were each reached once by the seller when the
+ * `hits` is how often each node reached the point in one stress run with nothing armed (seed 1 on
+ * the local chain: the warm-up request and 160 requests 16-way on a 0.25 USDC reserve, counted 5 s after the load).
+ * The settle and close points were each reached once by the seller when the
  * channel then settled and closed, with one more store write on the seller and three on the buyer. Names must match
  * FAILPOINTS in buyer-core (test/failpoints.test.mjs).
  */
@@ -348,14 +348,6 @@ export function createFailpointRegistry() {
 }
 
 /**
- * The latest hit counts a journal holds (`{ point: hits }` of one process since it started), or null. A helper process
- * a node starts inherits the handler and leaves empty counts when it exits; those are skipped.
- */
-export function countsInJournal(entries) {
-  return entries.findLast((entry) => entry.counts && Object.keys(entry.counts).length > 0)?.counts ?? null;
-}
-
-/**
  * Whether a journal records that `point` triggered `action` (and, for a crash, killed the process) under the arming
  * `specId`. The journal outlives a run on a reused testbench, so without the id an earlier arming's trigger would
  * count; leave it out only to ask about any arming.
@@ -409,32 +401,10 @@ export function crashStateAfterRestart(state, who, now, graceMs = 0) {
 
 // ── Seeded plans for the fail point scenarios ───────────────────────────────
 
-/** Points a stress load on a small reserve reaches, as `{ who, point, max }` (the most hits a drawn `nth` may ask for). */
-export function loadCrashCandidates(catalog = POINT_CATALOG) {
-  const out = [];
-  for (const [point, entry] of Object.entries(catalog)) {
-    if (entry.phase !== 'load') continue;
-    for (const who of entry.nodes) out.push({ who, point, max: entry.hits?.[who] ?? 1 });
-  }
-  return out;
-}
-
 /** Points reached only when a channel settles or closes; `store.*` writes happen then too. All on the seller. */
 export function closeCrashCandidates(catalog = POINT_CATALOG) {
   const chain = Object.entries(catalog).filter(([, entry]) => entry.phase === 'close').map(([point]) => point);
   return [...chain, 'store.before-write', 'store.after-write'].map((point) => ({ who: 'seller', point }));
-}
-
-/**
- * One crash for a stress load, drawn from `random` (tb.prng('failpoint')): `{ who, point, nth }`. `nth` lies in the
- * first 60% of the hits the catalog measured, so a slower or shorter run still reaches it, and past the first hit of
- * a busy point, so the crash lands in running traffic rather than in the warm-up request.
- */
-export function drawLoadCrash(random, candidates = loadCrashCandidates()) {
-  const { who, point, max } = candidates[Math.floor(random() * candidates.length)];
-  const top = Math.max(1, Math.floor(max * 0.6));
-  const floor = top >= 10 ? 4 : 1;
-  return { who, point, nth: floor + Math.floor(random() * (top - floor + 1)) };
 }
 
 /** One crash for the close phase: `{ who: 'seller', point, nth: 1 }`, armed once traffic has stopped. */
@@ -487,65 +457,57 @@ export const CATALOG_LOAD_REQUESTS = 160;
 export const MAX_RARE_POINT_P = 0.25;
 
 /**
- * A spec's `points` that arm every load-phase point `node` reaches at once. Each gets a crash rule with
+ * A spec's `points` that arm every load-phase point the seller reaches at once. Each gets a crash rule with
  * `p = crashesPerPoint / (hits x hitsScale)` (`hits` from the catalog, `hitsScale` how much longer the load is than
  * the one they were measured on; at most `maxP`), so a point reached once and a point reached 300 times are each
  * expected to kill the node about equally often. With `delay: { p, ms }` every point that can wait (not a sync point)
  * also gets a delay rule in front of the crash rule, with that `p` per hit and `ms` (a number or a `[min, max]` range).
  */
-export function allPointsSpec({ node, catalog = POINT_CATALOG, crashesPerPoint, delay, hitsScale = 1, maxP = 1 }) {
+export function allPointsSpec({ catalog = POINT_CATALOG, crashesPerPoint, delay, hitsScale = 1, maxP = 1 }) {
   if (!(typeof crashesPerPoint === 'number' && crashesPerPoint > 0)) throw new Error('allPointsSpec needs crashesPerPoint > 0');
   if (!(hitsScale > 0) || !(maxP > 0 && maxP <= 1)) throw new Error('allPointsSpec needs hitsScale > 0 and 0 < maxP <= 1');
   const points = {};
-  for (const { point, sync, hits } of pointsOfNode(node, { catalog })) {
+  for (const { point, sync, hits } of pointsOfNode('seller', { catalog })) {
     const crash = { action: 'crash', p: Math.min(maxP, crashesPerPoint / (hits * hitsScale)) };
     points[point] = delay && !sync ? [{ action: 'delay', ms: delay.ms, p: delay.p }, crash] : crash;
   }
-  if (Object.keys(points).length === 0) throw new Error(`No load-phase fail point is reached by ${node}`);
   return { points };
 }
 
 const between = (random, min, max) => min + Math.floor(random() * (max - min + 1));
 
 /**
- * The seeded plan of a crashes-and-delays run, per node: `{ expectedCrashes, crashesPerPoint, graceMs: [min, max],
+ * The seeded plan of a crashes-and-delays run on the seller: `{ expectedCrashes, crashesPerPoint, graceMs: [min, max],
  * restartDelayMs: [min, max], delay: { p, msRange } }`. There is no cap on the crashes: `expectedCrashes` (6 to 9)
- * crash triggers would fire over the node's points in the run's load if nothing held them back, and the shared rule
- * (one node down at a time, a grace window after each restart) sets how many do. A killed node stays down for a time
- * drawn per crash from `restartDelayMs` (from 2 to 4 s up to 6 to 10 s) and the grace after its restart is drawn per
- * crash from `graceMs` (from 5 to 8 s up to 10 to 20 s). Points that can wait delay a `p` (0.05 to 0.3) share of their
- * hits by 200 to 3000 ms. The nodes are drawn in the order given, so the first node's plan does not depend on which
- * others follow.
+ * crash triggers would fire over the seller's points in the run's load if nothing held them back, and the shared rule
+ * (nothing killed while a node is down, a grace window after each restart) sets how many do. A killed seller stays
+ * down for a time drawn per crash from `restartDelayMs` (from 2 to 4 s up to 6 to 10 s) and the grace after its restart
+ * is drawn per crash from `graceMs` (from 5 to 8 s up to 10 to 20 s). Points that can wait delay a `p` (0.05 to 0.3)
+ * share of their hits by 200 to 3000 ms.
  */
-export function drawCrashesAndDelaysPlan(random, { nodes = ['seller'], catalog = POINT_CATALOG } = {}) {
-  const plan = {};
-  for (const node of nodes) {
-    const points = pointsOfNode(node, { catalog }).length;
-    if (points === 0) throw new Error(`No load-phase fail point is reached by ${node}`);
-    const expectedCrashes = 6 + Math.floor(random() * 301) / 100;
-    const graceMin = between(random, 5000, 8000);
-    const graceMax = between(random, 10_000, 20_000);
-    const restartMin = between(random, 2000, 4000);
-    const restartMax = between(random, 6000, 10_000);
-    const delayP = 0.05 + Math.floor(random() * 26) / 100;
-    const delayMin = between(random, 200, 1000);
-    const delayMax = between(random, delayMin, 3000);
-    plan[node] = {
-      expectedCrashes, crashesPerPoint: expectedCrashes / points, graceMs: [graceMin, graceMax],
-      restartDelayMs: [restartMin, restartMax], delay: { p: delayP, msRange: [delayMin, delayMax] },
-    };
-  }
-  return plan;
+export function drawCrashesAndDelaysPlan(random, { catalog = POINT_CATALOG } = {}) {
+  const expectedCrashes = 6 + Math.floor(random() * 301) / 100;
+  const graceMin = between(random, 5000, 8000);
+  const graceMax = between(random, 10_000, 20_000);
+  const restartMin = between(random, 2000, 4000);
+  const restartMax = between(random, 6000, 10_000);
+  const delayP = 0.05 + Math.floor(random() * 26) / 100;
+  const delayMin = between(random, 200, 1000);
+  const delayMax = between(random, delayMin, 3000);
+  return {
+    expectedCrashes, crashesPerPoint: expectedCrashes / pointsOfNode('seller', { catalog }).length, graceMs: [graceMin, graceMax],
+    restartDelayMs: [restartMin, restartMax], delay: { p: delayP, msRange: [delayMin, delayMax] },
+  };
 }
 
 /**
- * The spec that arms one node's part of a crashes-and-delays plan on every load-phase point it reaches, for a load of
+ * The spec that arms a crashes-and-delays plan on every load-phase point the seller reaches, for a load of
  * `requests` requests.
  */
-export function crashesAndDelaysSpec(node, nodePlan, { catalog = POINT_CATALOG, requests = CATALOG_LOAD_REQUESTS } = {}) {
+export function crashesAndDelaysSpec(plan, { catalog = POINT_CATALOG, requests = CATALOG_LOAD_REQUESTS } = {}) {
   return {
-    ...allPointsSpec({ node, catalog, crashesPerPoint: nodePlan.crashesPerPoint, delay: { p: nodePlan.delay.p, ms: nodePlan.delay.msRange }, hitsScale: requests / CATALOG_LOAD_REQUESTS, maxP: MAX_RARE_POINT_P }),
-    graceMs: nodePlan.graceMs, restartDelayMs: nodePlan.restartDelayMs,
+    ...allPointsSpec({ catalog, crashesPerPoint: plan.crashesPerPoint, delay: { p: plan.delay.p, ms: plan.delay.msRange }, hitsScale: requests / CATALOG_LOAD_REQUESTS, maxP: MAX_RARE_POINT_P }),
+    graceMs: plan.graceMs, restartDelayMs: plan.restartDelayMs,
   };
 }
 

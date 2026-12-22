@@ -33,8 +33,6 @@ export const GATES = {
   'restart-seller': { minOk: 0.75, restart: true },
   // A killed seller is a restart the seller had no say in: the same floor and window as a graceful one.
   'crash-seller': { minOk: 0.75, restart: true },
-  // A node killed at a fail point is a crash at the worst moment: the same floor and window, whichever node it is.
-  'failpoint-crash': { minOk: 0.75, restart: true },
   // At the ceiling with a top-up still mining the seller answers a retryable 503 by design; nothing else may fail.
   'slow-topups': { minOk: 0.85, allowedFailures: /^503:top_up_pending$/ },
   // A request the buyer gave up on reaches the client as a 502; nothing else may fail.

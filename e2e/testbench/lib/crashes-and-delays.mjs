@@ -1,7 +1,6 @@
-// Crashes and delays: every load-phase fail point of a node armed at once with a seeded chance to kill it, no cap on
-// the crashes (one node down at a time and a grace window after each restart set the rate), a drawn time down, delays
-// at the points that can wait, and the seller's settle and close points armed through the close. Shared by
-// stress-crashes-and-delays (seller) and stress-crashes-and-delays-both (seller and buyer).
+// Crashes and delays: every load-phase fail point of the seller armed at once with a seeded chance to kill it, no cap
+// on the crashes (a grace window after each restart sets the rate), a drawn time down, delays at the points that can
+// wait, and the seller's settle and close points armed through the close (stress-crashes-and-delays).
 import { armedSpec, closeCrashCandidates, crashesAndDelaysSpec, crashesInJournal, delaysInJournal, drawCrashesAndDelaysPlan, POINT_CATALOG, pointsOfNode } from './failpoints.mjs';
 import { createPrng, derive } from './prng.mjs';
 import { closeWhenReachable, crashesDuringLoad, crashesGate, stressRun, stressTopology, warmUp } from './stress.mjs';
@@ -44,21 +43,19 @@ export function closePhaseSpec(closePlan, sellerPlan, { catalog = POINT_CATALOG 
  * (`plan.close` is the close phase's). The same seed gives the same plan and specs in every run; `pnpm testbench plan`
  * prints it.
  */
-export function crashesAndDelaysPlan(seed, { nodes, requests = CRASHES_AND_DELAYS_LOAD.requests }) {
+export function crashesAndDelaysPlan(seed) {
   const prng = (label) => createPrng(derive(seed, label));
-  const drawn = drawCrashesAndDelaysPlan(prng('crashes-and-delays'), { nodes });
+  const seller = drawCrashesAndDelaysPlan(prng('crashes-and-delays'));
   const close = drawClosePhasePlan(prng('crashes-and-delays-close'));
-  const specs = Object.fromEntries(nodes.map((node) => [CRASH_NODES[node], armedSpec(seed, CRASH_NODES[node], crashesAndDelaysSpec(node, drawn[node], { requests }))]));
+  const specs = { [CRASH_NODES.seller]: armedSpec(seed, CRASH_NODES.seller, crashesAndDelaysSpec(seller, { requests: CRASHES_AND_DELAYS_LOAD.requests })) };
   // Its own seed: the close phase's draws do not repeat the load phase's at the store points.
-  const closeSpec = { ...closePhaseSpec(close, drawn.seller), seed: derive(seed, `failpoints:${CRASH_NODES.seller}:close`) };
-  return { plan: { ...drawn, close }, specs, closeSpec };
+  const closeSpec = { ...closePhaseSpec(close, seller), seed: derive(seed, `failpoints:${CRASH_NODES.seller}:close`) };
+  return { plan: { seller, close }, specs, closeSpec };
 }
 
-/** One line for the console and the sweep: what is armed on each node, without the per-point numbers. */
-export function crashesPlanLine(plan) {
-  const { close, ...nodes } = plan;
-  const perNode = Object.entries(nodes).map(([node, entry]) => `${node}: ${pointsOfNode(node).length} points, about ${entry.expectedCrashes} crashes drawn, no cap, grace ${entry.graceMs.join('-')} ms, down ${entry.restartDelayMs.join('-')} ms, delays p=${entry.delay.p} ${entry.delay.msRange.join('-')} ms`);
-  return [...perNode, ...(close ? [`close: p=${close.p}`] : [])].join('; ');
+/** One line for the console and the sweep: what is armed, without the per-point numbers. */
+export function crashesPlanLine({ seller, close }) {
+  return `seller: ${pointsOfNode('seller').length} points, about ${seller.expectedCrashes} crashes drawn, no cap, grace ${seller.graceMs.join('-')} ms, down ${seller.restartDelayMs.join('-')} ms, delays p=${seller.delay.p} ${seller.delay.msRange.join('-')} ms; close: p=${close.p}`;
 }
 
 /** What fired, for the same line: `seller store.after-write@31 (down 4200 ms), ...; 1 in the close; 0 overlapped; 5 delays`. */
@@ -90,20 +87,19 @@ export function failpointCoverage(armed, crashes) {
 }
 
 /**
- * Runs crashes and delays on `nodes` (['seller'] or ['seller', 'buyer']): arms each node's part of the seeded plan
+ * Runs crashes and delays on the seller: arms the seeded plan
  * before the warm-up request, runs the load around the crashes, sends one more paid request after the last restart,
  * then keeps the seller's settle and close points armed through its idle settle and the close (repeated after a crash,
  * like stress-failpoint-close), disarms, and lets stressRun judge: the oracle with its restart bounds, the crash and
  * isolation checks, the evidence above and a gate sized by the crashes that fired during the load. All evidence is
  * scoped to the specs armed here, by id.
  */
-export async function crashesAndDelays(tb, { nodes }) {
-  const { plan, specs, closeSpec } = crashesAndDelaysPlan(tb.seed, { nodes });
+export async function crashesAndDelays(tb) {
+  const { plan, specs, closeSpec } = crashesAndDelaysPlan(tb.seed);
   const line = crashesPlanLine(plan);
   console.log(`[failpoint] plan: crashes and delays on ${line} ${JSON.stringify(plan)}`);
   await tb.event('crashes-and-delays-plan', { plan });
-  const armed = {};
-  const who = nodes.map((node) => CRASH_NODES[node]);
+  const who = CRASH_NODES.seller;
   let specIds = [];
   let closeId = null;
   const clear = () => tb.faults.clearFailpoints(who);
@@ -118,8 +114,7 @@ export async function crashesAndDelays(tb, { nodes }) {
   // after a restart): kept so the oracle still runs, and failed as a check of its own in the evidence.
   let phaseError = null;
   try {
-    for (const node of nodes) armed[node] = await tb.faults.failpoints(CRASH_NODES[node], specs[CRASH_NODES[node]]);
-    specIds = Object.values(armed).map((spec) => spec.id);
+    specIds = [(await tb.faults.failpoints(who, specs[who])).id];
     await stressRun(tb, {
       load: { ...CRASHES_AND_DELAYS_LOAD, failpointCrash: { who, specIds } },
       gate: gateFor(0),
@@ -138,11 +133,10 @@ export async function crashesAndDelays(tb, { nodes }) {
             // would reconnect the two, and they must be able to go on with each other, not only to close.
             await warmUp(tb, undefined, `after-restart-${round}`);
           }
-          // The close phase: the buyer is disarmed, the seller trades its load points for the settle, close and store
-          // points, and stays armed through its idle settle and every close attempt.
-          if (armed.buyer) await tb.faults.clearFailpoints(CRASH_NODES.buyer);
+          // The close phase: the seller trades its load points for the settle, close and store points, and stays armed
+          // through its idle settle and every close attempt.
           crashes = await settled();
-          closeId = (await tb.faults.failpoints(CRASH_NODES.seller, closeSpec)).id;
+          closeId = (await tb.faults.failpoints(who, closeSpec)).id;
           await sleep(IDLE_SETTLE_MS);
           for (let round = 0, seen = -1; round < MAX_CLOSE_ROUNDS; round += 1) {
             closeCrashes = await settled([closeId]);
@@ -174,24 +168,19 @@ export async function crashesAndDelays(tb, { nodes }) {
       evidence: async () => {
         // The nodes write their delay totals when the spec is cleared (they look at the file once a second when idle).
         await sleep(1500);
-        const journals = Object.fromEntries(await Promise.all(nodes.map(async (node) => [node, await tb.faults.failpointJournal(CRASH_NODES[node])])));
-        const ids = (node) => [armed[node].id, ...(node === 'seller' && closeId ? [closeId] : [])];
+        const journal = await tb.faults.failpointJournal(who);
         const all = [...specIds, ...(closeId ? [closeId] : [])];
         const recorded = await tb.faults.failpointCrashes({ specIds: all });
         crashes = recorded.filter((crash) => specIds.includes(crash.spec));
         closeCrashes = recorded.filter((crash) => crash.spec === closeId);
-        const journalCrashes = nodes.reduce((sum, node) => sum + ids(node).reduce((count, id) => count + crashesInJournal(journals[node], id).length, 0), 0);
-        const delays = {};
-        for (const node of nodes) {
-          const totals = {};
-          for (const id of ids(node)) {
-            for (const [point, count] of Object.entries(delaysInJournal(journals[node], id))) totals[point] = (totals[point] ?? 0) + count;
-          }
-          delays[node] = totals;
+        const journalCrashes = all.reduce((count, id) => count + crashesInJournal(journal, id).length, 0);
+        const delays = { seller: {} };
+        for (const id of all) {
+          for (const [point, count] of Object.entries(delaysInJournal(journal, id))) delays.seller[point] = (delays.seller[point] ?? 0) + count;
         }
         const overlapped = recorded.filter((crash) => crash.overlapped).length;
         tb.metric('crashesAndDelays', { plan, specIds, closeSpecId: closeId, crashes, closeCrashes, closeAttempts, overlapped, delays });
-        const armedPoints = Object.fromEntries(nodes.map((node) => [node, [...new Set([...Object.keys(specs[CRASH_NODES[node]].points), ...(node === 'seller' && closeId ? Object.keys(closeSpec.points) : [])])]]));
+        const armedPoints = { seller: [...new Set([...Object.keys(specs[who].points), ...(closeId ? Object.keys(closeSpec.points) : [])])] };
         tb.metric('failpointCoverage', failpointCoverage(armedPoints, recorded));
         await tb.event('crashes-and-delays', { crashes, closeCrashes, overlapped, delays });
         // The sweep shows a run's last plan line: this one adds what fired.

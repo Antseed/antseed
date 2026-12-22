@@ -8,11 +8,9 @@ export const meta = {
 
 export const topology = crashesAndDelaysTopology();
 
-const NODES = ['seller'];
-
 /** What this scenario arms for a run seed, without a testbench (`pnpm testbench plan`). */
-export const failpointPlan = (seed) => crashesAndDelaysPlan(seed, { nodes: NODES });
+export const failpointPlan = (seed) => crashesAndDelaysPlan(seed);
 
 export async function run(tb) {
-  await crashesAndDelays(tb, { nodes: NODES });
+  await crashesAndDelays(tb);
 }

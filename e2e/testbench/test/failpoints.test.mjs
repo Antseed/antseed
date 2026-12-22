@@ -13,9 +13,9 @@ import { cliNodeEnv } from '../lib/cli-node.mjs';
 import { controlClient, newToken, startControlServer } from '../lib/control.mjs';
 import { sanitizeConfig, DEFAULT_SOURCE_CONFIG } from '../lib/config.mjs';
 import {
-  allPointsSpec, armedSpec, drawExitCrashes, keyedDecision, CATALOG_LOAD_REQUESTS, closeCrashCandidates, correlatedCrashSpecs, countsInJournal, crashBlocked, crashesAndDelaysSpec, crashesInJournal, crashesOfArming, crashSpec,
-  crashStateAfterKill, crashStateAfterRestart, createFailpointRegistry, delaysInJournal, downWindowsOverlap, drawCloseCrash, drawCorrelatedCrash, drawCrashesAndDelaysPlan, drawLoadCrash, emptyCrashState,
-  FAILPOINT_HANDLER_KEY, failpointCrashOfExit, FailpointError, failpointFileName, failpointJournalPath, FAILPOINTS_FILE_ENV, failpointSharedStatePath, graceFor, loadCrashCandidates, MAX_RARE_POINT_P,
+  allPointsSpec, armedSpec, drawExitCrashes, keyedDecision, CATALOG_LOAD_REQUESTS, closeCrashCandidates, correlatedCrashSpecs, crashBlocked, crashesAndDelaysSpec, crashesInJournal, crashesOfArming, crashSpec,
+  crashStateAfterKill, crashStateAfterRestart, createFailpointRegistry, delaysInJournal, downWindowsOverlap, drawCloseCrash, drawCorrelatedCrash, drawCrashesAndDelaysPlan, emptyCrashState,
+  FAILPOINT_HANDLER_KEY, failpointCrashOfExit, FailpointError, failpointFileName, failpointJournalPath, FAILPOINTS_FILE_ENV, failpointSharedStatePath, graceFor, MAX_RARE_POINT_P,
   normalizeFailpointSpec, parseJournal, POINT_CATALOG, pointsOfNode, restartDelayFor, restartFromCrash, triggeredInJournal,
 } from '../lib/failpoints.mjs';
 import { closePhaseSpec, CRASHES_AND_DELAYS_LOAD, crashesAndDelaysPlan, crashesEvidence, crashesFiredLine, crashesPlanLine, drawClosePhasePlan, failpointCoverage } from '../lib/crashes-and-delays.mjs';
@@ -411,10 +411,6 @@ describe('fail point journal', () => {
     ];
     assert.equal(failpointCrashOfExit(entries, { pid: 1, signal: 'SIGKILL' }).hit, 4);
     assert.equal(failpointCrashOfExit(entries, { pid: 2, signal: 'SIGKILL' }), null);
-    assert.deepEqual(countsInJournal(entries), { 'x.y': 9 });
-    // A helper process that reached nothing leaves empty counts: not the node's.
-    assert.deepEqual(countsInJournal([...entries, { pid: 3, counts: {} }]), { 'x.y': 9 });
-    assert.equal(countsInJournal([]), null);
     assert.equal(triggeredInJournal(entries, 'x.y', 'crash'), true);
     assert.equal(triggeredInJournal(entries, 'x.z', 'crash'), false);
   });
@@ -541,24 +537,6 @@ describe('fail point journal', () => {
 });
 
 describe('fail point plans', () => {
-  it('a load crash is drawn from the points a load reaches, on the node that reaches them, within the measured hits', () => {
-    const candidates = loadCrashCandidates();
-    assert.ok(candidates.some((entry) => entry.who === 'buyer') && candidates.some((entry) => entry.who === 'seller'));
-    assert.equal(candidates.some((entry) => /settle|close|withdraw/.test(entry.point)), false);
-    const seen = new Set();
-    for (let seed = 0; seed < 400; seed += 1) {
-      const plan = drawLoadCrash(createPrng(seed));
-      const entry = POINT_CATALOG[plan.point];
-      assert.equal(entry.phase, 'load');
-      assert.ok(entry.nodes.includes(plan.who), `${plan.point} is not reached by the ${plan.who}`);
-      assert.ok(plan.nth >= 1 && plan.nth <= Math.max(1, entry.hits[plan.who] * 0.6), `${plan.point} nth ${plan.nth} of ${entry.hits[plan.who]}`);
-      seen.add(`${plan.who} ${plan.point}`);
-      assert.deepEqual(drawLoadCrash(createPrng(seed)), plan);
-    }
-    assert.equal(seen.size, candidates.length, 'every candidate is drawn by some seed');
-    assert.deepEqual(crashSpec({ point: 'store.before-write', nth: 4 }), { points: { 'store.before-write': { action: 'crash', nth: 4 } } });
-  });
-
   it('every point a load reaches has a measured hit count for each node that reaches it', () => {
     for (const [point, entry] of Object.entries(POINT_CATALOG)) {
       if (entry.phase !== 'load') { assert.equal(entry.hits, undefined, `${point} is not reached under load`); continue; }
@@ -578,84 +556,78 @@ describe('fail point plans', () => {
     assert.equal(seen.size, points.length);
   });
 
-  it('the all-points spec arms every load-phase point of the node, each expected to crash equally often', () => {
-    for (const node of ['seller', 'buyer']) {
-      const { points } = allPointsSpec({ node, crashesPerPoint: 0.25, delay: { p: 0.1, ms: [200, 900] } });
-      const expected = Object.entries(POINT_CATALOG).filter(([, entry]) => entry.phase === 'load' && entry.nodes.includes(node));
-      assert.deepEqual(Object.keys(points), expected.map(([point]) => point));
-      assert.ok(expected.length >= 7, `${node} reaches ${expected.length} load-phase points`);
-      for (const [point, entry] of expected) {
-        const rules = [points[point]].flat();
-        const crash = rules.at(-1);
-        assert.deepEqual(Object.keys(crash), ['action', 'p']);
-        assert.equal(crash.action, 'crash');
-        assert.equal(crash.p, Math.min(1, 0.25 / entry.hits[node]), point);
-        // Expected crashes at this point over the measured hits: the same everywhere.
-        assert.ok(Math.abs(crash.p * entry.hits[node] - 0.25) < 1e-9, point);
-        // A sync point cannot wait: no delay rule there. Every other point delays first.
-        assert.deepEqual(rules.slice(0, -1), entry.sync ? [] : [{ action: 'delay', ms: [200, 900], p: 0.1 }], point);
-      }
-      // The spec is one the registry accepts.
-      assert.doesNotThrow(() => normalizeFailpointSpec({ points }));
+  it('the all-points spec arms every load-phase point of the seller, each expected to crash equally often', () => {
+    const { points } = allPointsSpec({ crashesPerPoint: 0.25, delay: { p: 0.1, ms: [200, 900] } });
+    const expected = Object.entries(POINT_CATALOG).filter(([, entry]) => entry.phase === 'load' && entry.nodes.includes('seller'));
+    assert.deepEqual(Object.keys(points), expected.map(([point]) => point));
+    assert.ok(expected.length >= 7, `the seller reaches ${expected.length} load-phase points`);
+    for (const [point, entry] of expected) {
+      const rules = [points[point]].flat();
+      const crash = rules.at(-1);
+      assert.deepEqual(Object.keys(crash), ['action', 'p']);
+      assert.equal(crash.action, 'crash');
+      assert.equal(crash.p, Math.min(1, 0.25 / entry.hits.seller), point);
+      // Expected crashes at this point over the measured hits: the same everywhere.
+      assert.ok(Math.abs(crash.p * entry.hits.seller - 0.25) < 1e-9, point);
+      // A sync point cannot wait: no delay rule there. Every other point delays first.
+      assert.deepEqual(rules.slice(0, -1), entry.sync ? [] : [{ action: 'delay', ms: [200, 900], p: 0.1 }], point);
     }
+    // The spec is one the registry accepts.
+    assert.doesNotThrow(() => normalizeFailpointSpec({ points }));
     // No close or exit point is among them.
-    assert.equal(Object.keys(allPointsSpec({ node: 'seller', crashesPerPoint: 1 }).points).some((point) => /settle|close|withdraw/.test(point)), false);
+    assert.equal(Object.keys(allPointsSpec({ crashesPerPoint: 1 }).points).some((point) => /settle|close|withdraw/.test(point)), false);
     // The probability is capped at 1, and without `delay` there are only crash rules.
-    const plain = allPointsSpec({ node: 'seller', crashesPerPoint: 5 }).points;
+    const plain = allPointsSpec({ crashesPerPoint: 5 }).points;
     assert.deepEqual(plain['chain.reserve.before-send'], { action: 'crash', p: 1 });
     assert.deepEqual(plain['chain.top-up.before-send'], { action: 'crash', p: 5 / 8 });
     // A longer load reaches every point more often: the chance per hit shrinks with it, and a rare point's is capped.
-    const long = allPointsSpec({ node: 'seller', crashesPerPoint: 1.5, hitsScale: 3, maxP: 0.25 }).points;
+    const long = allPointsSpec({ crashesPerPoint: 1.5, hitsScale: 3, maxP: 0.25 }).points;
     assert.deepEqual(long['chain.reserve.before-send'], { action: 'crash', p: 0.25 });
     assert.deepEqual(long['chain.top-up.before-send'], { action: 'crash', p: 1.5 / 24 });
     assert.deepEqual(long['store.before-write'], { action: 'crash', p: 1.5 / 825 });
-    assert.throws(() => allPointsSpec({ node: 'seller', crashesPerPoint: 1, hitsScale: 0 }), /hitsScale > 0/);
-    assert.throws(() => allPointsSpec({ node: 'seller', crashesPerPoint: 1, maxP: 2 }), /maxP/);
-    assert.throws(() => allPointsSpec({ node: 'seller', crashesPerPoint: 0 }), /crashesPerPoint > 0/);
-    assert.throws(() => allPointsSpec({ node: 'anvil', crashesPerPoint: 1 }), /No load-phase fail point is reached by anvil/);
+    assert.throws(() => allPointsSpec({ crashesPerPoint: 1, hitsScale: 0 }), /hitsScale > 0/);
+    assert.throws(() => allPointsSpec({ crashesPerPoint: 1, maxP: 2 }), /maxP/);
+    assert.throws(() => allPointsSpec({ crashesPerPoint: 0 }), /crashesPerPoint > 0/);
     assert.deepEqual(pointsOfNode('buyer', { phase: 'exit' }).map((entry) => entry.point).slice(0, 2), ['chain.request-close.before-send', 'chain.request-close.after-send']);
   });
 
-  it('a crashes-and-delays plan is drawn within its ranges, per node, without a crash cap, and replays for a seed', () => {
-    const seen = { seller: new Set() };
+  it('a crashes-and-delays plan is drawn within its ranges, without a crash cap, and replays for a seed', () => {
+    const seen = new Set();
     for (let seed = 0; seed < 300; seed += 1) {
-      const plan = drawCrashesAndDelaysPlan(createPrng(seed), { nodes: ['seller', 'buyer'] });
-      assert.deepEqual(Object.keys(plan), ['seller', 'buyer']);
-      for (const [node, entry] of Object.entries(plan)) {
-        assert.deepEqual(Object.keys(entry), ['expectedCrashes', 'crashesPerPoint', 'graceMs', 'restartDelayMs', 'delay']);
-        assert.ok(entry.expectedCrashes >= 6 && entry.expectedCrashes <= 9, `expectedCrashes ${entry.expectedCrashes}`);
-        assert.ok(Math.abs(entry.crashesPerPoint * pointsOfNode(node).length - entry.expectedCrashes) < 1e-9);
-        const [graceMin, graceMax] = entry.graceMs;
-        assert.ok(Number.isInteger(graceMin) && graceMin >= 5000 && graceMin <= 8000 && graceMax >= 10_000 && graceMax <= 20_000, `graceMs ${entry.graceMs}`);
-        const [min, max] = entry.restartDelayMs;
-        assert.ok(min >= 2000 && min <= 4000 && max >= 6000 && max <= 10_000, `restartDelayMs ${entry.restartDelayMs}`);
-        assert.ok(entry.delay.p >= 0.05 && entry.delay.p <= 0.3, `delay p ${entry.delay.p}`);
-        const [low, high] = entry.delay.msRange;
-        assert.ok(low >= 200 && low <= high && high <= 3000, `delay ms ${entry.delay.msRange}`);
-        // The plan's spec passes the registry's checks, carries the shared settings and no cap.
-        const spec = normalizeFailpointSpec(crashesAndDelaysSpec(node, entry, { requests: 480 }));
-        assert.deepEqual([spec.maxCrashes, spec.graceMs, spec.restartDelayMs, spec.ignoreOthers], [undefined, entry.graceMs, entry.restartDelayMs, undefined]);
-        assert.deepEqual(Object.keys(spec.points), pointsOfNode(node).map((point) => point.point));
-        for (const { point, hits } of pointsOfNode(node)) {
-          const crash = [spec.points[point]].flat().at(-1);
-          assert.deepEqual(Object.keys(crash), ['action', 'p'], `${point}: no count, no nth`);
-          assert.equal(crash.p, Math.min(MAX_RARE_POINT_P, entry.crashesPerPoint / (hits * (480 / CATALOG_LOAD_REQUESTS))), point);
-        }
+      const entry = drawCrashesAndDelaysPlan(createPrng(seed));
+      assert.deepEqual(Object.keys(entry), ['expectedCrashes', 'crashesPerPoint', 'graceMs', 'restartDelayMs', 'delay']);
+      assert.ok(entry.expectedCrashes >= 6 && entry.expectedCrashes <= 9, `expectedCrashes ${entry.expectedCrashes}`);
+      assert.ok(Math.abs(entry.crashesPerPoint * pointsOfNode('seller').length - entry.expectedCrashes) < 1e-9);
+      const [graceMin, graceMax] = entry.graceMs;
+      assert.ok(Number.isInteger(graceMin) && graceMin >= 5000 && graceMin <= 8000 && graceMax >= 10_000 && graceMax <= 20_000, `graceMs ${entry.graceMs}`);
+      const [min, max] = entry.restartDelayMs;
+      assert.ok(min >= 2000 && min <= 4000 && max >= 6000 && max <= 10_000, `restartDelayMs ${entry.restartDelayMs}`);
+      assert.ok(entry.delay.p >= 0.05 && entry.delay.p <= 0.3, `delay p ${entry.delay.p}`);
+      const [low, high] = entry.delay.msRange;
+      assert.ok(low >= 200 && low <= high && high <= 3000, `delay ms ${entry.delay.msRange}`);
+      // The plan's spec passes the registry's checks, carries the shared settings and no cap.
+      const spec = normalizeFailpointSpec(crashesAndDelaysSpec(entry, { requests: 480 }));
+      assert.deepEqual([spec.maxCrashes, spec.graceMs, spec.restartDelayMs, spec.ignoreOthers], [undefined, entry.graceMs, entry.restartDelayMs, undefined]);
+      assert.deepEqual(Object.keys(spec.points), pointsOfNode('seller').map((point) => point.point));
+      for (const { point, hits } of pointsOfNode('seller')) {
+        const crash = [spec.points[point]].flat().at(-1);
+        assert.deepEqual(Object.keys(crash), ['action', 'p'], `${point}: no count, no nth`);
+        assert.equal(crash.p, Math.min(MAX_RARE_POINT_P, entry.crashesPerPoint / (hits * (480 / CATALOG_LOAD_REQUESTS))), point);
       }
-      seen.seller.add(JSON.stringify(plan.seller));
-      assert.deepEqual(drawCrashesAndDelaysPlan(createPrng(seed), { nodes: ['seller', 'buyer'] }), plan);
-      // The seller's plan is the same whether or not the buyer is armed too.
-      assert.deepEqual(drawCrashesAndDelaysPlan(createPrng(seed), { nodes: ['seller'] }), { seller: plan.seller });
+      seen.add(JSON.stringify(entry));
+      assert.deepEqual(drawCrashesAndDelaysPlan(createPrng(seed)), entry);
     }
-    assert.ok(seen.seller.size > 290);
-    assert.throws(() => drawCrashesAndDelaysPlan(createPrng(1), { nodes: ['anvil'] }), /No load-phase fail point/);
+    assert.ok(seen.size > 290);
   });
 
-  it('crashes and delays in the registry: no cap, never while a node is down or in the grace window, one node at a time', () => {
+  it('crashes in the registry: no cap, and one node down at a time with a grace window after each restart, over two armed nodes', () => {
     // Seller and buyer under one shared state, on a clock: each life replays the catalog's hits of a 480-request load
     // spread over 120 s of traffic; a killed node is down for its drawn time, then the drawn grace runs for both.
-    const plan = drawCrashesAndDelaysPlan(createPrng(11), { nodes: ['seller', 'buyer'] });
-    const specs = Object.fromEntries(['seller', 'buyer'].map((node) => [node, normalizeFailpointSpec({ seed: 11, id: node, ...crashesAndDelaysSpec(node, { ...plan[node], crashesPerPoint: 2 }, { requests: 480 }) })]));
+    const spec = (node) => normalizeFailpointSpec({
+      seed: 11, id: node, graceMs: [6000, 12_000], restartDelayMs: [3000, 8000],
+      points: Object.fromEntries(pointsOfNode(node).map(({ point, hits }) => [point, { action: 'crash', p: Math.min(MAX_RARE_POINT_P, 2 / (hits * 3)) }])),
+    });
+    const specs = { seller: spec('seller'), buyer: spec('buyer') };
     const schedule = ['seller', 'buyer'].flatMap((node) => pointsOfNode(node).flatMap(({ point, sync, hits }) => Array.from({ length: hits * 3 }, (_, index) => ({ node, point, sync, at: ((index + 0.5) / (hits * 3)) * 120_000 })))).sort((a, b) => a.at - b.at);
     const journals = { seller: [], buyer: [] };
     const registries = {};
@@ -706,7 +678,7 @@ describe('fail point plans', () => {
       assert.deepEqual(drawClosePhasePlan(createPrng(seed)), close);
     }
     assert.equal(seen.size, 7);
-    const sellerPlan = drawCrashesAndDelaysPlan(createPrng(3)).seller;
+    const sellerPlan = drawCrashesAndDelaysPlan(createPrng(3));
     const spec = normalizeFailpointSpec(closePhaseSpec({ p: 0.06 }, sellerPlan));
     assert.deepEqual(Object.keys(spec.points), closeCrashCandidates().map((entry) => entry.point));
     assert.deepEqual([spec.graceMs, spec.restartDelayMs, spec.maxCrashes], [sellerPlan.graceMs, sellerPlan.restartDelayMs, undefined]);
@@ -775,9 +747,9 @@ describe('fail point plans', () => {
   });
 
   it('the run\'s lines and evidence say what was armed and what fired', () => {
-    const { plan } = crashesAndDelaysPlan(2, { nodes: ['seller', 'buyer'] });
+    const { plan } = crashesAndDelaysPlan(2);
     const line = crashesPlanLine(plan);
-    assert.match(line, /^seller: 14 points, about [\d.]+ crashes drawn, no cap, grace \d+-\d+ ms, down \d+-\d+ ms, delays p=[\d.]+ \d+-\d+ ms; buyer: 7 points, .*; close: p=0\.\d+$/);
+    assert.match(line, /^seller: 14 points, about [\d.]+ crashes drawn, no cap, grace \d+-\d+ ms, down \d+-\d+ ms, delays p=[\d.]+ \d+-\d+ ms; close: p=0\.\d+$/);
     const crashes = [
       { who: 'seller:seller', point: 'store.after-write', hit: 31, at: '2026-01-01T00:00:10.000Z', restartDelayMs: 2000, restartedAt: '2026-01-01T00:00:14.200Z', spec: 'a' },
       { who: 'buyer', point: 'buyer.spending-auth.after-sign', hit: 7, at: '2026-01-01T00:00:30.000Z', restartDelayMs: 1000, spec: 'b' },
@@ -856,7 +828,7 @@ describe('fail point plans are fixed by the seed', () => {
       const scenario = validateScenarioModule(await import(pathToFileURL(file).href), name);
       if (scenario.failpointPlan) planned.push(scenario);
     }
-    assert.deepEqual(planned.map((scenario) => scenario.name), ['stress-crashes-and-delays', 'stress-crashes-and-delays-both', 'stress-crashes-correlated', 'stress-failpoint-close', 'stress-failpoint-crash', 'stress-failpoint-exit']);
+    assert.deepEqual(planned.map((scenario) => scenario.name), ['stress-crashes-and-delays', 'stress-crashes-correlated', 'stress-failpoint-close', 'stress-failpoint-exit']);
   });
 
   it('the plan and every armed spec of a scenario are identical for one seed, print after print, and differ between seeds', () => {
@@ -885,7 +857,7 @@ describe('fail point plans are fixed by the seed', () => {
     const control = { setFailpoints: async (who, spec) => { seen.push([who, spec]); return { spec: { ...spec, id: '1' } }; } };
     await withTb({ control, seed: 7 }, async (tb) => {
       assert.equal(tb.seed, 7);
-      const { specs, closeSpec } = crashesAndDelaysPlan(tb.seed, { nodes: ['seller', 'buyer'] });
+      const { specs, closeSpec } = crashesAndDelaysPlan(tb.seed);
       for (const [who, spec] of Object.entries(specs)) {
         const { seed, ...unseeded } = spec;
         await tb.faults.failpoints(who, unseeded);
@@ -897,7 +869,7 @@ describe('fail point plans are fixed by the seed', () => {
       assert.notEqual(closeSpec.seed, specs['seller:seller'].seed);
     });
     // Two registries armed with one printed spec decide the same on the same hits, and the supervisor draws the same times.
-    const { specs } = crashesAndDelaysPlan(7, { nodes: ['seller'] });
+    const { specs } = crashesAndDelaysPlan(7);
     const spec = { ...specs['seller:seller'], id: 'x' };
     const decisions = () => {
       const registry = createFailpointRegistry();
@@ -1080,7 +1052,7 @@ describe('fail point preload', () => {
       assert.match(second.stdout, /survived 4\nexit handler ran/);
       assert.equal(crashesInJournal(await journalOf(journalPath), 'a').some((entry) => entry.pid === second.pid), false);
       // A graceful exit leaves the hit counts.
-      assert.deepEqual(countsInJournal(await journalOf(journalPath)), { 'store.before-write': 4 });
+      assert.deepEqual((await journalOf(journalPath)).at(-1).counts, { 'store.before-write': 4 });
     });
   });
 
@@ -1298,9 +1270,9 @@ describe('fail point preload', () => {
 
 describe('fail point plumbing', () => {
   it('a sweep shows the plan a fail point run printed', () => {
-    const run = readRunOutput(4, 1, '[failpoint] plan: crash the seller at seller.top-up.after-verify hit 4\n[testbench] FAIL load gate\n[testbench] rerun: pnpm testbench run stress-failpoint-crash --seed 4\n');
+    const run = readRunOutput(4, 1, '[failpoint] plan: crash the seller at seller.top-up.after-verify hit 4\n[testbench] FAIL load gate\n[testbench] rerun: pnpm testbench run stress-failpoint-close --seed 4\n');
     assert.equal(run.plan, 'crash the seller at seller.top-up.after-verify hit 4');
-    assert.ok(sweepSummary('stress-failpoint-crash', [run]).some((line) => line.includes('seed 4: failed  [crash the seller at seller.top-up.after-verify hit 4]')));
+    assert.ok(sweepSummary('stress-failpoint-close', [run]).some((line) => line.includes('seed 4: failed  [crash the seller at seller.top-up.after-verify hit 4]')));
   });
 
   it('a cli node gets the preload and its spec file only when it is handed one', async () => {
@@ -1603,7 +1575,7 @@ describe('fail points in the scenario API', () => {
     const control = { health: async () => health };
     try {
       await withTb({ proxyUrl: server.url, control }, async (tb) => {
-        const run = await tb.load({ concurrency: 4, requests: 40, streamRatio: 0, minInTokens: 1, maxInTokens: 2, gate: GATES['failpoint-crash'], failpointCrash: { who: 'buyer' } });
+        const run = await tb.load({ concurrency: 4, requests: 40, streamRatio: 0, minInTokens: 1, maxInTokens: 2, gate: GATES['crash-seller'], failpointCrash: { who: 'buyer' } });
         assert.deepEqual([run.restart.who, run.restart.failpoint, run.restart.hit, run.restart.crashed], ['buyer', 'buyer.spending-auth.after-sign', 3, true]);
         assert.ok(run.restart.downMs >= 350 && run.restart.stoppedAt >= 0, JSON.stringify(run.restart));
         // Held workers did not burn the load on the dead node, and what failed is inside the restart window.
@@ -1625,7 +1597,7 @@ describe('fail points in the scenario API', () => {
     const server = await flakyServer(() => false);
     try {
       await withTb({ proxyUrl: server.url, control: { health: async () => CLEAN_HEALTH } }, async (tb) => {
-        const run = await tb.load({ concurrency: 2, requests: 4, streamRatio: 0, minInTokens: 1, maxInTokens: 2, gate: GATES['failpoint-crash'] });
+        const run = await tb.load({ concurrency: 2, requests: 4, streamRatio: 0, minInTokens: 1, maxInTokens: 2, gate: GATES['crash-seller'] });
         const at = new Date(run.startedAt + run.loadMs + 2000).toISOString();
         const judged = tb.withFailpointRestart(run, { who: 'seller:seller', point: 'seller.need-auth.after-send', hit: 4, at, restartedAt: new Date(Date.parse(at) + 6000).toISOString() });
         assert.deepEqual([judged.restart.who, judged.restart.failpoint, judged.restart.downMs], ['seller', 'seller.need-auth.after-send', 6000]);
@@ -1687,7 +1659,7 @@ describe('fail points in the scenario API', () => {
     };
     const run = await stressRun(tb, {
       load: { concurrency: 1, requests: 1, failpointCrash: { who: 'seller:seller' } },
-      gate: GATES['failpoint-crash'],
+      gate: GATES['crash-seller'],
       afterLoad: async (loaded) => ({ ...loaded, restart }),
       evidence: ({ run: judged }) => [{ name: 'fault path ran: x', ok: judged.restart === restart }],
     });
@@ -1696,7 +1668,7 @@ describe('fail points in the scenario API', () => {
     assert.equal(seen.gated, restart);
     assert.deepEqual(seen.checks, [['fault path ran: x', true]]);
     assert.equal(run.restart, restart);
-    assert.deepEqual(gateProblems({ ...client, failedOutsideRestartWindow: 1 }, GATES['failpoint-crash']), ['1 failures outside the restart window']);
+    assert.deepEqual(gateProblems({ ...client, failedOutsideRestartWindow: 1 }, GATES['crash-seller']), ['1 failures outside the restart window']);
   });
 });
 
