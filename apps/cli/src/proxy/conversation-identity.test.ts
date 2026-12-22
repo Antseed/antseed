@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import test from 'node:test'
 import {
+  continuedRequest,
   deriveSession,
   hasEarlierTurns,
   extractConversationIdentity,
@@ -417,8 +418,9 @@ test('a derived session id reads the input when the messages list holds no user 
 
 test('a derived session\'s history tells a request that continues an earlier one from one that only opens alike', () => {
   const scope: SessionHashScope = { secret: randomBytes(32), buyerIdentity: null }
-  const history = (body: Record<string, unknown>) => deriveSession({}, body, scope)!.history
-  const continues = (later: Record<string, unknown>, earlier: Record<string, unknown>) => history(later).slice(0, -1).includes(history(earlier).at(-1)!)
+  const session = (body: Record<string, unknown>) => deriveSession({}, body, scope)!
+  const answered = (...bodies: Record<string, unknown>[]) => new Map(bodies.map(body => [session(body).history.at(-1)!, true]))
+  const continues = (later: Record<string, unknown>, earlier: Record<string, unknown>) => continuedRequest(session(later), answered(earlier)) !== undefined
 
   // The first turn comes back in the shapes an SDK sends, then the answer and the next message.
   const marker = { cache_control: { type: 'ephemeral' } }
@@ -438,6 +440,24 @@ test('a derived session\'s history tells a request that continues an earlier one
   const toolTurn = (mark: object) => [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'ls', input: {} }] },
     { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'a.txt', ...mark }] }]
   assert.equal(continues({ messages: [...toolTurn({}), { role: 'assistant', content: 'One file.' }, { role: 'user', content: 'Open it' }] }, { messages: toolTurn(marker) }), true)
+
+  // An answer counts as the last message too, and so does any item of the model's; the longest request wins.
+  const user = (content: string) => ({ role: 'user', content })
+  const hi = { messages: [user('Hi')] }
+  const paused = { messages: [user('Hi'), { role: 'assistant', content: 'One moment' }] }
+  assert.equal(continues(paused, hi), true)
+  const resumed = session({ messages: [...paused.messages, { role: 'assistant', content: 'Done' }, user('Thanks')] })
+  assert.equal(continuedRequest(resumed, answered(paused, hi)), session(paused).history.at(-1))
+  assert.equal(continues({ messages: [{ role: 'system', content: 'Be brief' }, ...paused.messages] }, { messages: [{ role: 'system', content: 'Be brief' }, user('Hi')] }), true)
+  for (const type of ['reasoning', 'local_shell_call', 'mcp_approval_request', 'some_future_call']) {
+    assert.equal(continues({ input: [user('Hi'), { type }] }, { input: 'Hi' }), true, type)
+  }
+
+  // Only what the client adds: more messages, tool outputs, an approval.
+  for (const added of [user('And this'), { role: 'system', content: 'Be brief' }, { role: 'tool', content: 'ok' }, { type: 'message', content: 'x' },
+    { type: 'function_call_output', output: 'ok' }, { type: 'mcp_approval_response', approve: true }]) {
+    assert.equal(continues({ input: [user('Hi'), added, user('Go')] }, { input: 'Hi' }), false, JSON.stringify(added))
+  }
 
   // The same request again, a changed message, a dropped message.
   assert.equal(continues({ input: second }, { input: second }), false)

@@ -303,15 +303,30 @@ function messageItem(item: unknown): unknown {
 export type DerivedSession = {
   /** The upstream `session_id`. */
   id: string
-  /**
-   * A running digest of the request's messages, one entry after each. A request
-   * continues an earlier one when it starts with exactly its messages: when the
-   * earlier one's last entry is among its own, before the last.
-   */
+  /** A running digest of the request's messages, one entry after each from the opening (the first user message) on. */
   history: string[]
+  /** Index in `history` of the last item the model produced, or -1. */
+  lastAnswer: number
 }
 
 const isUserMessage = (item: unknown): boolean => (item as Record<string, unknown> | null)?.['role'] === 'user'
+
+/** Whether the model produced an item. A Responses item with no role did, unless it is an input: that way a new kind of tool call counts too. */
+function isModelItem(item: unknown): boolean {
+  const { role, type } = (item ?? {}) as Record<string, unknown>
+  if (typeof role === 'string') return role === 'assistant'
+  return typeof type === 'string' && type !== 'message' && type !== 'mcp_approval_response' && !type.endsWith('_output')
+}
+
+/**
+ * The longest answered request (by its last `history` entry) that this one
+ * continues: it starts with exactly those messages, and something the model
+ * produced follows them. More user messages alone are a new question, as in a
+ * batch over one prompt.
+ */
+export function continuedRequest(session: DerivedSession, answered: ReadonlyMap<string, unknown>): string | undefined {
+  return session.history.slice(0, Math.max(session.lastAnswer, 0)).reverse().find((digest) => answered.has(digest))
+}
 
 /**
  * The upstream session of a request that has no conversation identity (a plain
@@ -341,9 +356,14 @@ export function deriveSession(
   if (!messages) return null
   try {
     let digest = ''
-    const history = messages.map((item) => (digest = createHash('sha256').update(digest).update(JSON.stringify(messageItem(item))).digest('base64')))
-    const opening = JSON.stringify([scope.buyerIdentity ?? '', body['instructions'] ?? null, messageContent(body['system']), history[messages.findIndex(isUserMessage)]])
-    return { id: `synthetic-${createHmac('sha256', scope.secret).update(opening).digest('hex').slice(0, 32)}`, history }
+    const start = messages.findIndex(isUserMessage)
+    const history = messages.map((item) => (digest = createHash('sha256').update(digest).update(JSON.stringify(messageItem(item))).digest('base64'))).slice(start)
+    const opening = JSON.stringify([scope.buyerIdentity ?? '', body['instructions'] ?? null, messageContent(body['system']), history[0]])
+    return {
+      id: `synthetic-${createHmac('sha256', scope.secret).update(opening).digest('hex').slice(0, 32)}`,
+      history,
+      lastAnswer: messages.slice(start).map(isModelItem).lastIndexOf(true),
+    }
   } catch {
     return null
   }

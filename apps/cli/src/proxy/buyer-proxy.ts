@@ -157,6 +157,7 @@ import {
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import {
   extractConversationIdentity,
+  continuedRequest,
   deriveSession,
   UPSTREAM_SESSION_HEADER,
   requestClientTool,
@@ -361,6 +362,8 @@ const CHAT_REQUEST_PROTOCOLS: readonly ServiceApiProtocol[] = ['openai-chat-comp
 const MIN_RESTART_INTERVAL_MS = 30_000
 /** Derived sessions whose last seller the buyer remembers, as many as the chats it keeps. */
 const MAX_DERIVED_SESSIONS = 10_000
+/** Answered requests remembered per derived session: conversations can share one opening. */
+const MAX_ANSWERS_PER_DERIVED_SESSION = 8
 const BALANCE_CACHE_TTL_MS = 15_000
 /** A balance up to this much past its TTL is answered at once while it refreshes. */
 const BALANCE_REVALIDATE_MS = 45_000
@@ -670,6 +673,13 @@ function rateLimitedSellerKey(buyerIdentity: string | undefined, peerId: string,
 /** One seller's service through one of its providers: where a prompt cache is. */
 function sellerRouteKey(peerId: string, provider: string, serviceId: string | null): string {
   return `${peerId.toLowerCase()}\u0000${provider.toLowerCase()}\u0000${serviceId ?? ''}`
+}
+
+/** Makes `key` the newest entry of `map`, and drops the oldest one past `max`. */
+function setNewest<V>(map: Map<string, V>, key: string, value: V, max: number): void {
+  map.delete(key)
+  map.set(key, value)
+  if (map.size > max) map.delete(map.keys().next().value!)
 }
 
 async function waitForRetry(delayMs: number, signal: AbortSignal): Promise<boolean> {
@@ -1622,8 +1632,8 @@ export class BuyerProxy {
   private readonly _conversations = new ConversationStore()
   /** Keys every session id this buyer derives, so no other buyer derives the same one. Never stored. */
   private readonly _sessionHashSecret = randomBytes(32)
-  /** By derived session id: the route (`sellerRouteKey`) that last answered it, and the last `history` entry of the request it answered. Oldest answer first. */
-  private readonly _derivedSessionAnswers = new Map<string, { route: string; answered: string }>()
+  /** By derived session id: the route (`sellerRouteKey`) that answered each request, by the request's last `history` entry. Oldest answer first. */
+  private readonly _derivedSessionAnswers = new Map<string, Map<string, string>>()
   /**
    * Wall-clock of the last model-request activity (dispatch or streamed
    * frame). Exposed on /_antseed/buyer-usage so the desktop pill can show a
@@ -5365,11 +5375,13 @@ export class BuyerProxy {
   /** Remembers the route that answered a derived session, so the next turn goes back to it. An error is no answer. */
   private _recordDerivedSessionAnswer(session: DerivedSession | null, route: string, result: CompletedPeerDispatch, statusCode: number): void {
     if (!session || !isDispatchAnswer(result, statusCode)) return
-    this._derivedSessionAnswers.delete(session.id)
-    this._derivedSessionAnswers.set(session.id, { route, answered: session.history.at(-1)! })
-    if (this._derivedSessionAnswers.size > MAX_DERIVED_SESSIONS) {
-      this._derivedSessionAnswers.delete(this._derivedSessionAnswers.keys().next().value!)
-    }
+    const answers = this._derivedSessionAnswers.get(session.id) ?? new Map<string, string>()
+    // A turn takes the place of the one it continues, so a long conversation
+    // doesn't push out others. The opening stays: they may continue it too.
+    const continued = continuedRequest(session, answers)
+    if (continued && continued !== session.history[0]) answers.delete(continued)
+    setNewest(answers, session.history.at(-1)!, route, MAX_ANSWERS_PER_DERIVED_SESSION)
+    setNewest(this._derivedSessionAnswers, session.id, answers, MAX_DERIVED_SESSIONS)
   }
 
   /** Send a fixed-model or pinned-seller request without buying a model recommendation. */
@@ -5533,11 +5545,10 @@ export class BuyerProxy {
       // stay on one seller so its prompt cache keeps paying off.
       const affinityKey = routingConversationKey ?? promptCacheKey(serializedReq)
       // One the buyer derived a session for goes back to the seller that answered
-      // it last, but only for the same service, and when this request starts with
-      // exactly the messages that seller answered. Sharing an opening is no proof:
-      // a batch over one prompt or the same examples keeps spreading.
-      const derivedAnswer = derivedSession ? this._derivedSessionAnswers.get(derivedSession.id) : undefined
-      const derivedRoute = derivedAnswer && derivedSession?.history.slice(0, -1).includes(derivedAnswer.answered) ? derivedAnswer.route : null
+      // the request it continues, for the same service only. Sharing an opening is
+      // no proof: a batch over one prompt keeps spreading.
+      const derivedAnswers = derivedSession && this._derivedSessionAnswers.get(derivedSession.id)
+      const derivedRoute = derivedAnswers?.get(continuedRequest(derivedSession!, derivedAnswers) ?? '') ?? null
       const shape = requestShape(serializedReq)
       const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({
         modelPeers: selection.candidatePeers,
