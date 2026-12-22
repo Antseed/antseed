@@ -221,6 +221,7 @@ function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): 
 /**
  * The chain confirmed the peer has no agent id: score it without chain signals. The fields are
  * set to `undefined`, not deleted, so a caller that merges this peer over an older copy drops them.
+ * The service verdicts and their read time stay: a live DIFF penalty runs until it expires.
  */
 function applyNoAgentId(p: PeerInfo): void {
   Object.assign(p, {
@@ -229,7 +230,7 @@ function applyNoAgentId(p: PeerInfo): void {
     onChainUsageEpoch: undefined, onChainUsageShareBps: undefined, onChainUsageLastEpochUsdcMicros: undefined,
     onChainPoolStakeAnts: undefined, onChainPoolPowerShareBps: undefined,
     onChainWashFlagged: undefined, onChainWashShareBps: undefined, onChainStatsFetchedAt: undefined,
-    onChainVerificationStatus: undefined, onChainVerificationFetchedAt: undefined,
+    onChainVerificationStatus: undefined,
     onChainSybilRisk: undefined, onChainSybilFlags: undefined,
     onChainReputationScore: undefined, trust: undefined,
   } satisfies Partial<Record<keyof PeerInfo, undefined>>);

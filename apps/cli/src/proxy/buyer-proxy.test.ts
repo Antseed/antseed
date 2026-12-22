@@ -24,6 +24,8 @@ import {
   CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1,
   adaptPeerFaultErrorResponse,
   buyerFault,
+  VERIFICATION_STATUS_STALE_MAX_MS,
+  hasLiveDiffVerdict,
   computeTrustScore,
   requestBodyService,
   type ModelRoutingPreferences,
@@ -5992,6 +5994,9 @@ for (const { seller, verified } of [{ seller: 'with a verified identity', verifi
     proxy._mergeStateFile = async () => true
     proxy._replacePeers([await read(new Map([['seller', { agentId: 7, channelCount: 20, totalVolumeUsdcMicros: 100_000_000, usageEpoch: 22, usageShareBps: 1_500, poolStakeAnts: 10, poolPowerShareBps: 1_500, washFlagged: false }]]), [])])
     assert.ok(proxy._cachedPeers[0].onChainReputationScore > 60)
+    // A live DIFF verdict from before: giving up the agent id must not lift its penalty.
+    Object.assign(proxy._cachedPeers[0], { onChainDiffServices: ['gpt-4o'], onChainVerificationFetchedAt: now,
+      onChainVerificationStatus: { sameCount: 0, diffCount: 1, pointsMultiplierBps: 9_600 } })
 
     node._onChainStatsCache.clear()
     proxy._replacePeers([await read(new Map(), ['seller'])])
@@ -6001,6 +6006,11 @@ for (const { seller, verified } of [{ seller: 'with a verified identity', verifi
     assert.equal(live.onChainAgentId, undefined)
     const [restored] = parsePersistedPeers(JSON.parse(JSON.stringify(proxy._peersStatePatch())))
     assert.equal(restored?.onChainReputationScore, live.onChainReputationScore)
+    for (const peer of [live, restored]) {
+      assert.equal(hasLiveDiffVerdict(peer, 'gpt-4o', now), true)
+      assert.equal(hasLiveDiffVerdict(peer, 'gpt-4o', now + VERIFICATION_STATUS_STALE_MAX_MS), false)
+    }
+    if (verified) assert.equal(proxy._modelTrust(live, 'gpt-4o').trust, live.onChainReputationScore! * 0.1)
   })
 }
 
