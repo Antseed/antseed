@@ -129,7 +129,7 @@ export class TrustSignalsClient {
   /**
    * Like `read`, and also reports which sellers the registry confirmed have
    * no agent id, so a caller can tell them apart from sellers whose agent-id
-   * read failed (e.g. a throttled call), which are in neither. A proven wash
+   * or wash read failed (e.g. a throttled call), which are in neither. A proven wash
    * trader without an agent id is in `signals`, so giving up the id does not
    * clear its verdict.
    */
@@ -157,7 +157,8 @@ export class TrustSignalsClient {
       if (agentId === undefined) continue;
       const flagged = round1.value(call.washFlagged);
       if (agentId <= 0 && flagged !== true) {
-        unregistered.add(call.seller);
+        // Without its wash verdict the answer is incomplete: leave the seller in neither.
+        if (flagged === false || !washTradingRegistry) unregistered.add(call.seller);
         continue;
       }
       if (agentId > 0) agentIds.set(call.seller, agentId);

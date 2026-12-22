@@ -235,7 +235,7 @@ describe('AntseedNode incremental discovery enrichment', () => {
     expect(peer.onChainReputationScore).toBe(80);
     expect(peer.onChainStatsFetchedAt).toBe(previousFetchedAt);
 
-    (node as any)._trustSignalsClient = trustClient(vi.fn().mockResolvedValue(new Map()));
+    (node as any)._trustSignalsClient = trustClient(vi.fn().mockResolvedValue(new Map()), [peer.peerId, `0x${peer.peerId}`]);
     await (node as any)._enrichPeersWithOnChainStats([peer]);
     expect(peer.onChainReputationScore).toBe(80);
     expect(peer.onChainStatsFetchedAt).toBe(previousFetchedAt);
@@ -426,6 +426,19 @@ describe('AntseedNode incremental discovery enrichment', () => {
       await readChain(chainFirst);
       await verifyIdentity(chainFirst);
       expect(chainFirst.trust?.identity?.score).toBeGreaterThan(0);
+    });
+
+    it('emits the score when "no agent id" is read after the identity check', async () => {
+      const { node, chain, verifyIdentity } = setup();
+      chain(noAgentId);
+      node._started = true;
+      const discovered = vi.fn();
+      node.on('peers:discovered', discovered);
+      const peer = claimingPeer();
+      await verifyIdentity(peer);
+      node._queuePartialPeerEnrichment([peer]);
+      await node._partialPeerEnrichmentChain;
+      expect(discovered.mock.calls[0]?.[0]?.[0]?.trust?.identity?.score).toBeGreaterThan(0);
     });
 
     it.each([

@@ -218,6 +218,24 @@ function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): 
   p.onChainStatsFetchedAt = fetchedAt;
 }
 
+/**
+ * The chain confirmed the peer has no agent id: score it without chain signals. The fields are
+ * set to `undefined`, not deleted, so a caller that merges this peer over an older copy drops them.
+ */
+function applyNoAgentId(p: PeerInfo): void {
+  Object.assign(p, {
+    onChainAgentId: undefined, onChainChannelCount: undefined, onChainGhostCount: undefined,
+    onChainTotalVolumeUsdcMicros: undefined, onChainLastSettledAtSec: undefined,
+    onChainUsageEpoch: undefined, onChainUsageShareBps: undefined, onChainUsageLastEpochUsdcMicros: undefined,
+    onChainPoolStakeAnts: undefined, onChainPoolPowerShareBps: undefined,
+    onChainWashFlagged: undefined, onChainWashShareBps: undefined, onChainStatsFetchedAt: undefined,
+    onChainVerificationStatus: undefined, onChainVerificationFetchedAt: undefined,
+    onChainSybilRisk: undefined, onChainSybilFlags: undefined,
+    onChainReputationScore: undefined, trust: undefined,
+  } satisfies Partial<Record<keyof PeerInfo, undefined>>);
+  applyTrust(p);
+}
+
 export type { Provider, ProviderStreamCallbacks };
 export type { Router };
 export type { BuyerPaymentConfig };
@@ -1286,7 +1304,7 @@ export class AntseedNode extends EventEmitter {
       if (!this._started) {
         return;
       }
-      const enriched = peersToEnrich.filter((peer) => typeof peer.onChainStatsFetchedAt === "number");
+      const enriched = peersToEnrich.filter((peer) => typeof peer.onChainStatsFetchedAt === "number" || peer.trust);
       if (enriched.length === 0) {
         return;
       }
@@ -1596,7 +1614,7 @@ export class AntseedNode extends EventEmitter {
           applyTrustSignals(p, cached.signals, cached.fetchedAt);
           peersWithCompleteStats.add(p);
         } else {
-          applyTrust(p);
+          applyNoAgentId(p);
         }
         continue;
       }
@@ -1636,7 +1654,7 @@ export class AntseedNode extends EventEmitter {
         peersWithCompleteStats.add(p);
       } else if (unregistered.has(address)) {
         this._onChainStatsCache.set(p.peerId, { signals: null, fetchedAt, sellerContract: sellerContractOf(p) });
-        applyTrust(p);
+        applyNoAgentId(p);
       } else {
         // The read failed (e.g. a throttled call): nothing is cached, so the
         // next pass retries it, and a previous snapshot is still shown.

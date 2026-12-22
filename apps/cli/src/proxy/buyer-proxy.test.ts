@@ -19,6 +19,7 @@ import { ResourceRoutes } from './resource-routes.js'
 import {
   ANTSEED_BUYER_FAULT_ERROR_CODE,
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
+  AntseedNode,
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
   CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1,
   adaptPeerFaultErrorResponse,
@@ -5966,6 +5967,42 @@ test('parsePersistedPeers restores GitHub identity history but never trusts pers
   assert.equal(unscored?.onChainReputationScore, undefined)
   assert.equal(unscored?.trust, undefined)
 })
+
+for (const { seller, verified } of [{ seller: 'with a verified identity', verified: true }, { seller: 'without one', verified: false }]) {
+  test(`a seller ${seller} that gave up its agent id has the same score live and after a restart`, async () => {
+    const now = Date.now()
+    const year = 365.25 * 86_400_000
+    const found = (): PeerInfo => ({
+      ...makePeer('a', ['openai']),
+      lastSeen: now,
+      ...(verified ? { verificationResults: { verified: true, checkedAtMs: now, domains: [],
+        github: [{ username: 'portfolio', repository: 'proof', peerId: 'a'.repeat(40), verified: true, checkedAtMs: now }],
+        identityHistory: { version: 1, identities: [{ kind: 'github', claim: 'portfolio', identityId: 'github:42', status: 'available',
+          fetchedAtMs: now, createdAtMs: now - 5 * year, projects: [{ id: 1, name: 'alpha', createdAtMs: now - 4 * year, stars: 100, archived: false }] }] } } } : {}),
+    } as unknown as PeerInfo)
+    const node = new AntseedNode({ role: 'buyer' }) as any
+    const read = async (signals: Map<string, unknown>, unregistered: string[]): Promise<PeerInfo> => {
+      node._trustSignalsClient = { readWithMisses: async () => ({ signals, unregistered: new Set(unregistered) }) }
+      node._sellerAddressResolver = { resolveSellerAddress: async () => 'seller' }
+      const peer = found()
+      await node._enrichPeersWithOnChainStats([peer])
+      return peer
+    }
+    const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter()) as any
+    proxy._mergeStateFile = async () => true
+    proxy._replacePeers([await read(new Map([['seller', { agentId: 7, channelCount: 20, totalVolumeUsdcMicros: 100_000_000, usageEpoch: 22, usageShareBps: 1_500, poolStakeAnts: 10, poolPowerShareBps: 1_500, washFlagged: false }]]), [])])
+    assert.ok(proxy._cachedPeers[0].onChainReputationScore > 60)
+
+    node._onChainStatsCache.clear()
+    proxy._replacePeers([await read(new Map(), ['seller'])])
+    const live = proxy._cachedPeers[0] as PeerInfo
+    if (verified) assert.ok(live.onChainReputationScore! > 0 && live.onChainReputationScore! <= 20)
+    else assert.equal(live.onChainReputationScore, undefined)
+    assert.equal(live.onChainAgentId, undefined)
+    const [restored] = parsePersistedPeers(JSON.parse(JSON.stringify(proxy._peersStatePatch())))
+    assert.equal(restored?.onChainReputationScore, live.onChainReputationScore)
+  })
+}
 
 test('parsePersistedPeers leaves metadata undefined when sellerContract is absent', () => {
   const [peer] = parsePersistedPeers(
