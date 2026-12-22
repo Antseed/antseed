@@ -614,6 +614,14 @@ describe('seller health', () => {
     expect(scoreAdaptiveRoute(reporting, null, { ...shape, media: true }, network, NOW).expectedSeconds).toBe(4);
   });
 
+  it('exactOnly gives no stats for a model the buyer has not used with the seller, instead of borrowing', () => {
+    const book = new SellerHealthBook();
+    for (let i = 0; i < 6; i += 1) book.recordSuccess(id('a'), 'chat-model', NOW, { firstTokenMs: 500, outputTokens: 100, streamed: true });
+    expect(book.stats(id('a'), 'image-model', NOW)?.successes).toBe(3);
+    expect(book.stats(id('a'), 'image-model', NOW, { exactOnly: true })).toBeNull();
+    expect(book.stats(id('a'), 'chat-model', NOW, { exactOnly: true })?.successes).toBe(6);
+  });
+
   it('a record saved before media was timed apart gives image and speech requests no timing, only the longest wait, and media timings persist', () => {
     // What earlier versions saved for a seller whose 40 s images billed 4,160 output tokens: a start of about 1 s.
     const legacy = {

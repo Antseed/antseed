@@ -260,11 +260,13 @@ export class SellerHealthBook {
    * Decayed view of one seller's model. For a model the buyer has not used
    * with this seller yet, what it saw on the seller's other models counts at
    * half weight: a seller rejecting every request on one model usually does
-   * on the next. Speed is per model and is not carried over.
+   * on the next. Speed is per model and is not carried over. `exactOnly`
+   * gives null instead, for a model the buyer has no record of its own on.
    */
-  stats(peerId: string, serviceId: string | null, now: number): SellerHealthStats | null {
+  stats(peerId: string, serviceId: string | null, now: number, { exactOnly = false }: { exactOnly?: boolean } = {}): SellerHealthStats | null {
     const exact = this._entries.get(sellerHealthKey(peerId, serviceId))
     if (exact) return this._decayed(exact, now)
+    if (exactOnly) return null
     const prefix = sellerHealthKey(peerId, null)
     let sellerWide: SellerHealthStats | null = null
     for (const [key, entry] of this._entries) {
@@ -674,8 +676,8 @@ function rendezvousPick<T>(pool: T[], weights: number[], peerId: (candidate: T) 
  * one: four times what it usually takes, never under 30 s or over 2 min.
  * Null when the buyer has too little data on the seller to judge. An image or
  * speech request (`media`) is timed on the seller's media answers alone.
- * Pass the buyer's own record of the seller on this model (`SellerHealthBook.hasRecord`): counts `stats()` borrows
- * from its other models carry no timings, and would give a media request the 2 min a known seller gets.
+ * Pass the buyer's own record of the seller on this model (`stats()` with `exactOnly`): counts borrowed from its
+ * other models carry no timings, and would give a media request the 2 min a known seller gets.
  */
 export function adaptiveFirstTokenTimeoutMs(
   stats: SellerHealthStats | null,
@@ -692,12 +694,12 @@ export function adaptiveFirstTokenTimeoutMs(
   if (firstTokenMs === null) return media ? MAX_ADAPTIVE_TIMEOUT_MS : null
   // A timeout that is too short fails an answer that would have come, and the
   // expected tokens are a guess: count only a speed measured on streams, not
-  // the higher one the seller's answers may prove. A media request counts the
-  // default speed, never the seller's text speed.
-  const tokensPerSecond = media ? DEFAULT_TOKENS_PER_SECOND : stats.tokensPerSecond ?? DEFAULT_TOKENS_PER_SECOND
-  // For media this is no measured time, only the allowance the buffered deadline has always had.
-  const generationMs = streamed ? 0 : estimateGenerationMs(expectedOutputTokens, tokensPerSecond)
-  return Math.round(Math.min(MAX_ADAPTIVE_TIMEOUT_MS, Math.max(30_000, 4 * (firstTokenMs + generationMs))))
+  // the higher one the seller's answers may prove. A buffered media request keeps
+  // the allowance at the default speed, never the seller's text speed: it is no
+  // measured generation time.
+  const tokensPerSecond = (media ? null : stats.tokensPerSecond) ?? DEFAULT_TOKENS_PER_SECOND
+  const bufferedAllowanceMs = streamed ? 0 : estimateGenerationMs(expectedOutputTokens, tokensPerSecond)
+  return Math.round(Math.min(MAX_ADAPTIVE_TIMEOUT_MS, Math.max(30_000, 4 * (firstTokenMs + bufferedAllowanceMs))))
 }
 
 /** How long an answer's tokens take to generate at a speed. */

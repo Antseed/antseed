@@ -571,11 +571,6 @@ function conversationKeySource(
  */
 const isMediaProtocol = (protocol: string | null): boolean => protocol === 'openai-images' || isAudioSpeechProtocol(protocol)
 
-/**
- * Size of a request, for weighing a seller's price against its speed: input
- * from the body size (~4 bytes a token), output from the requested cap.
- * `protocol` is the API the request came in on.
- */
 /** Output tokens a request without a cap is expected to produce, for weighing its sellers. */
 const DEFAULT_ROUTE_OUTPUT_TOKENS = 400
 
@@ -584,6 +579,11 @@ function estimateRouteInputTokens(body: Uint8Array): number {
   return Math.round(body.length / 4)
 }
 
+/**
+ * Size of a request, for weighing a seller's price against its speed: input
+ * from the body size (~4 bytes a token), output from the requested cap.
+ * `protocol`, the API the request came in on, says whether it is timed on media answers.
+ */
 function requestShape(request: SerializedHttpRequest, protocol: ServiceApiProtocol | null): RouteRequestShape {
   const fields = extractRequestBodyFields(request.headers, request.body)
   const cap = [fields?.['max_tokens'], fields?.['max_completion_tokens'], fields?.['max_output_tokens']]
@@ -2121,8 +2121,7 @@ export class BuyerProxy {
     const serviceKey = this._healthServiceKey(timedLike.serviceId)
     // What the buyer saw on the seller's other models is borrowed without timings, and sets no deadline: a model it
     // has not used with this seller gets the whole request timeout, whatever kind of answer it gives.
-    if (!this._sellerHealth.hasRecord(timedLike.peerId, serviceKey)) return null
-    const stats = this._sellerHealth.stats(timedLike.peerId, serviceKey, this._now())
+    const stats = this._sellerHealth.stats(timedLike.peerId, serviceKey, this._now(), { exactOnly: true })
     return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, shape.streamed === true, { media: shape.media === true })
   }
 
