@@ -34,16 +34,16 @@ export function opinionKey(agentId: bigint | number | string, service: string, m
 
 /**
  * Each other voter's latest report per (agent, service, model) this epoch, keyed by `opinionKey` with service and
- * model hashes, then by voter (`voterOf`). Reports that count for `auditor` (its payout address) and reports sent by a key
- * in `revoked` are left out. Of two reports at one position the later in `events` is kept.
+ * model hashes, then by voter (`voterOf`). Reports that count for `auditor` (its payout address; null: nobody's) and
+ * reports sent by a key in `revoked` are left out. Of two reports at one position the later in `events` is kept.
  */
 export function latestOtherReports(
   events: readonly ReportEvent[],
-  auditor: string,
+  auditor: string | null,
   /** Auditors revoked this epoch (`revokedSinceEpochStart`): their reports no longer count. */
   revoked?: ReadonlySet<string>,
 ): Map<string, Map<string, ReportEvent>> {
-  const me = getAddress(auditor)
+  const me = auditor === null ? null : getAddress(auditor)
   const latest = new Map<string, Map<string, ReportEvent>>()
   for (const event of events) {
     const who = voterOf(event)

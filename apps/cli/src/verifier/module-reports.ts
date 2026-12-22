@@ -7,7 +7,7 @@ import {
 } from './pending-confirmations.js'
 import type { RevocationPoint } from './submission-delta.js'
 import type { TestTimingConfig } from './test-timing.js'
-import { otherOpinions, type OtherOpinion } from './third-opinion.js'
+import { latestOtherReports, otherOpinions, type OtherOpinion } from './third-opinion.js'
 import { normalized } from './utils.js'
 
 /** One audit contract's reports of an epoch, and which of them wait for a confirmation and from whom. */
@@ -168,7 +168,8 @@ export async function loadRoundResets(
 /**
  * Loads other auditors' active opinions for `verifier run`'s planner: retires waiting votes reset by
  * role revocations or registry swaps, preserves still-recorded same-epoch verdicts across swaps, and
- * counts opinions per key so a seller judged by another key of this operator is not paid for twice.
+ * counts each payout's latest report, as submit and the contract do. Of those, only `me`'s own key is left out, so a
+ * seller judged by another key of this operator is not paid for twice.
  */
 export async function loadPlannerOtherOpinions(input: {
   reader: V2ReportSource
@@ -189,7 +190,8 @@ export async function loadPlannerOtherOpinions(input: {
     epoch,
     serviceStatusByHash: (agentId, serviceHash) => reader.serviceStatusByHash(agentId, serviceHash),
   })
-  return otherOpinions(activeEvents.map(({ reporter: _payout, ...event }) => event), me)
+  const latest = [...latestOtherReports(activeEvents, null).values()].flatMap((byVoter) => [...byVoter.values()])
+  return otherOpinions(latest.map(({ reporter: _payout, ...event }) => event), me)
 }
 
 /** Reads one audit contract's reports of `epoch`, as `verifier run` plans its confirmations and `verifier submit` sends them. */

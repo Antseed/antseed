@@ -993,21 +993,22 @@ export async function runVerifierRound(
       // is not audited again, unless the planner makes it a confirmation. Read once per run.
       let othersOpinions: ReadonlyArray<ReadonlyMap<string, ReadonlyMap<string, OtherOpinion>>> = []
       if (epochWindow.source === 'onchain' && kbfModuleAttached && !requestedResumeManifest) {
-        let client: V2ReportSource | null = null
+        let suite: VerificationV2Suite | null = null
         let me = ''
         try {
-          await requiredV2Suite(config).refreshAuditorRegistry?.()
-          client = modelReportReader(config, epochWindow, globalOptions.dataDir)
+          suite = requiredV2Suite(config)
           me = (await resolveAuditorAddress({ config: config.verifier, dataDir: globalOptions.dataDir, flag: options.auditor })).address
         } catch (error) {
           // No verification contracts or auditor identity configured: nothing this run audits can be submitted.
-          client = null
+          suite = null
           console.warn(chalk.yellow(`Could not read other auditors' reports this epoch: ${asError(error).message}`))
         }
-        if (client) {
+        if (suite) {
           try {
+            // The sources keep the auditor registry they are made with, so the live one is read first.
+            await suite.refreshAuditorRegistry?.()
             const epochNumber = BigInt(epochWindow.epoch)
-            const sources = v2ReportSources(requiredV2Suite(config), epochNumber, { dataDir: globalOptions.dataDir })
+            const sources = v2ReportSources(suite, epochNumber, { dataDir: globalOptions.dataDir })
             othersOpinions = await loadOthersOpinions(sources, me, epochNumber, epochWindow.startedAt)
           } catch (error) {
             // Going on without them would pay sellers another auditor already judged, whose results

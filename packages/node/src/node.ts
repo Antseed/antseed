@@ -312,7 +312,8 @@ export interface NodePaymentsConfig {
   /**
    * The V2 verification contracts (`verificationV2Addresses`): a service with a live DIFF keeps 10% of its
    * reputation, and the registry's active multiplier scales the seller's trust. With V1 set too, V1 is read until its
-   * points policy is unregistered (`VerificationCutoverSignalsClient`).
+   * points policy is unregistered (`VerificationCutoverSignalsClient`). That check needs `verificationPointsPolicyAddress`
+   * and one of `pointsPolicyRegistryAddress` and `usageAccountingAddress`; without them V1 is kept, with a warning.
    */
   verificationV2?: VerificationV2Addresses;
   /** Chain ID for EIP-712 domain. Default: 8453 (Base) */
@@ -659,23 +660,26 @@ function createVerificationSignalsClient(
   provider: AbstractProvider,
   payments: NodePaymentsConfig,
 ): Pick<VerificationV2SignalsClient, 'readServiceVerdicts'> {
-  const { verificationContractAddress, verificationPointsPolicyAddress, pointsPolicyRegistryAddress } = payments;
+  const { verificationContractAddress, verificationPointsPolicyAddress, pointsPolicyRegistryAddress, usageAccountingAddress } = payments;
   const v1 = verificationContractAddress
     ? new VerificationSignalsClient(provider, verificationContractAddress, payments.verificationResultsAddress, verificationPointsPolicyAddress)
     : null;
   const v2 = payments.verificationV2
     ? new VerificationV2SignalsClient(provider, payments.verificationV2, {
-        ...(payments.usageAccountingAddress ? { usageAccounting: payments.usageAccountingAddress } : {}),
+        ...(usageAccountingAddress ? { usageAccounting: usageAccountingAddress } : {}),
         ...(pointsPolicyRegistryAddress ? { pointsPolicyRegistry: pointsPolicyRegistryAddress } : {}),
         ...(v1 && verificationPointsPolicyAddress ? { replacedPolicy: verificationPointsPolicyAddress } : {}),
       })
     : null;
-  if (v1 && v2 && pointsPolicyRegistryAddress && verificationPointsPolicyAddress) {
-    return new VerificationCutoverSignalsClient(provider, v1, v2, {
-      pointsPolicyRegistry: pointsPolicyRegistryAddress, v1PointsPolicy: verificationPointsPolicyAddress,
-    });
+  if (!v1 || !v2) return (v2 ?? v1)!;
+  const registry = pointsPolicyRegistryAddress ? { pointsPolicyRegistry: pointsPolicyRegistryAddress }
+    : usageAccountingAddress ? { usageAccounting: usageAccountingAddress } : null;
+  if (registry && verificationPointsPolicyAddress) {
+    return new VerificationCutoverSignalsClient(provider, v1, v2, { ...registry, v1PointsPolicy: verificationPointsPolicyAddress });
   }
-  return (v2 ?? v1)!;
+  console.warn('[Node] Both verification versions are configured, but the switch from V1 to V2 cannot be checked, so buyers keep reading V1. '
+    + `Set ${registry ? 'verificationPointsPolicyAddress' : 'pointsPolicyRegistryAddress or usageAccountingAddress'}, or leave out the V1 addresses.`);
+  return v1;
 }
 
 type CachedVerificationStatus = {
