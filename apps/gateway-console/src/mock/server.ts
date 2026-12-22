@@ -16,6 +16,7 @@ import type {
   RouteSelection,
 } from '../api/types'
 import { LIMIT_PERIODS } from '../lib/format'
+import { isNeverJoined } from '../lib/members'
 import { MASKED_VALUE } from '../lib/headers'
 import { tighterLimits } from '../lib/key-layers'
 import { samePeerId } from '../lib/peer-id'
@@ -568,11 +569,52 @@ function setMemberStatus(id: string, status: 'active' | 'disabled'): Member {
   const target = findMember(id)
   if (target.orgRole === 'owner' && caller.orgRole !== 'owner') throw forbidden('Only an owner can change an owner')
   if (status === 'disabled' && target.id === caller.id) throw new MockError(409, 'cannot_disable_self', 'You cannot disable yourself')
-  if (status === 'active' && target.status === 'invited') throw new MockError(409, 'invite_pending', 'This member has not accepted their invite yet')
+  if (status === 'active' && isNeverJoined(target)) throw new MockError(409, 'invite_pending', 'This member has not accepted their invite yet')
   target.status = status
   if (status === 'disabled') db.keys.filter((k) => k.ownerMemberId === target.id).forEach((k) => { k.status = 'revoked' })
   audit(status === 'disabled' ? 'member.disable' : 'member.enable', { kind: 'member', id: target.id, label: target.label })
   return target
+}
+
+function requireNeverJoined(id: string): Member {
+  const caller = requireOrgAdmin()
+  const target = findMember(id)
+  if (target.orgRole === 'owner' && caller.orgRole !== 'owner') throw forbidden('Only an owner can change an owner')
+  if (!isNeverJoined(target)) throw new MockError(409, 'member_joined', `${target.label} has joined the console; disable them instead`)
+  return target
+}
+
+/**
+ * Stores an invite for `member`, replacing their open ones like the gateway, and
+ * returns it as the API does: with a link, without the mock-only memberId and createdBy.
+ */
+function issueInvite(member: Member, createdBy: string, hours: number = 72) {
+  const invite = { id: newId('inv'), label: member.label, email: member.email, orgRole: member.orgRole, expiresAt: Date.now() + hours * 3600_000, createdAt: Date.now() }
+  db.invites = [...db.invites.filter((entry) => entry.memberId !== member.id), { ...invite, memberId: member.id, createdBy }]
+  return { ...invite, url: `${window.location.origin}/console/invite#${secret('inv_')}` }
+}
+
+function resendInvite(id: string) {
+  const target = requireNeverJoined(id)
+  target.status = 'invited'
+  const invite = issueInvite(target, currentMember().id)
+  audit('invite.resend', { kind: 'member', id: target.id, label: target.label })
+  return invite
+}
+
+/** Deletes a member with their invites and workspace places. */
+function dropMember(id: string): void {
+  db.members = db.members.filter((m) => m.id !== id)
+  db.invites = db.invites.filter((entry) => entry.memberId !== id)
+  for (const roles of Object.values(db.workspaceMembers)) delete roles[id]
+}
+
+function removeMember(id: string): null {
+  const target = requireNeverJoined(id)
+  if (db.keys.some((k) => k.ownerMemberId === target.id)) throw new MockError(409, 'member_has_history', `Keys or requests belong to ${target.label}; disable them instead`)
+  dropMember(target.id)
+  audit('member.delete', { kind: 'member', id: target.id, label: target.label })
+  return null
 }
 
 function createInvite(body: any) {
@@ -588,11 +630,16 @@ function createInvite(body: any) {
   if (body.email && db.members.some((member) => member.email?.toLowerCase() === String(body.email).toLowerCase())) {
     throw new MockError(409, 'member_exists', 'A member with this email already exists')
   }
-  const invite = { id: newId('inv'), label: body.label, email: body.email ?? null, orgRole: body.orgRole, expiresAt: Date.now() + (body.expiresInHours ?? 72) * 3600_000, createdAt: Date.now(), createdBy: caller.id }
-  db.invites.push(invite)
-  audit('invite.create', { kind: 'invite', id: invite.id, label: invite.label })
-  const { createdBy: _createdBy, ...dto } = invite
-  return { ...dto, url: `${window.location.origin}/console/invite#${secret('inv_')}` }
+  // Like the gateway: the invite creates a pending member, already in their workspaces.
+  const member: Member = {
+    id: newId('mem'), label: body.label, email: body.email ?? null, orgRole: body.orgRole, status: 'invited', credentials: [],
+    limits: { daily: null, weekly: null, monthly: null, total: null }, routingPolicy: null, maxKeys: null, createdAt: Date.now(), neverJoined: true,
+  }
+  db.members.push(member)
+  for (const entry of workspaces) (db.workspaceMembers[entry.workspaceId] ??= {})[member.id] = entry.role
+  const invite = issueInvite(member, caller.id, body.expiresInHours)
+  audit('invite.create', { kind: 'member', id: member.id, label: member.label })
+  return invite
 }
 
 function createKey(body: any) {
@@ -797,6 +844,8 @@ const routes: Array<[string, string, Handler]> = [
   ['PATCH', '/members/:id', ({ params, body }) => patchMember(params['id']!, body)],
   ['POST', '/members/:id/disable', ({ params }) => setMemberStatus(params['id']!, 'disabled')],
   ['POST', '/members/:id/enable', ({ params }) => setMemberStatus(params['id']!, 'active')],
+  ['POST', '/members/:id/invite', ({ params }) => resendInvite(params['id']!)],
+  ['DELETE', '/members/:id', ({ params }) => removeMember(params['id']!)],
   ['DELETE', '/members/:id/credentials/:cred', ({ params }) => {
     const caller = currentMember()
     const m = findMember(params['id'])
@@ -812,7 +861,7 @@ const routes: Array<[string, string, Handler]> = [
   ['GET', '/invites', () => {
     const caller = currentMember()
     return db.invites.filter((invite) => isOrgAdmin(caller) || (invite as { createdBy?: string }).createdBy === caller.id)
-      .map(({ createdBy: _createdBy, ...invite }: typeof db.invites[number] & { createdBy?: string }) => invite)
+      .map(({ createdBy: _createdBy, memberId: _memberId, ...invite }) => invite)
   }],
   ['POST', '/invites', ({ body }) => createInvite(body)],
   ['DELETE', '/invites/:id', ({ params }) => {
@@ -821,6 +870,9 @@ const routes: Array<[string, string, Handler]> = [
     if (!invite) throw notFound('Invite')
     if (!isOrgAdmin(caller) && invite.createdBy !== caller.id) throw forbidden()
     db.invites = db.invites.filter((x) => x.id !== params['id'])
+    // Like the gateway: the pending member the invite created goes too, unless keys name them.
+    const member = db.members.find((m) => m.id === invite.memberId)
+    if (member?.status === 'invited' && isNeverJoined(member) && !db.keys.some((k) => k.ownerMemberId === member.id)) dropMember(member.id)
   }],
 
   ['GET', '/workspaces', () => { const member = currentMember(); return db.workspaces.filter((ws) => workspaceRole(member, ws.id)).map(withCounts) }],
