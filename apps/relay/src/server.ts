@@ -2,8 +2,7 @@
  * Relay HTTP/WebSocket server.
  *
  * HTTP:  GET /healthz          liveness probe
- *        GET /sellers          seller cache snapshot (CORS: *), without services that have
- *                              cache-write or long-context prices: browser buyers can't price them
+ *        GET /sellers          seller cache snapshot (CORS: *)
  * WS:    /bridge/<peerId>      byte pipe to the seller's TCP signaling port
  *
  * The bridge is deliberately dumb: it never parses signaling traffic. Auth is
@@ -15,8 +14,6 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import net from 'node:net';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, createWebSocketStream, type WebSocket } from 'ws';
-import { hasExtendedTokenPricing, type PeerMetadata } from '@antseed/node';
-import { getMetadataCodec } from '@antseed/node/discovery';
 import {
   createGuardedLookup,
   isBlockedHost,
@@ -132,8 +129,7 @@ export class RelayServer {
     }
     if (url.pathname === '/sellers') {
       res.writeHead(200, { 'content-type': 'application/json', ...corsHeaders() });
-      const snapshot = this.cache.snapshot();
-      res.end(JSON.stringify({ ...snapshot, peers: snapshot.peers.flatMap(withoutExtendedPricedServices) }));
+      res.end(JSON.stringify(this.cache.snapshot()));
       return;
     }
     res.writeHead(404, corsHeaders()).end();
@@ -277,18 +273,4 @@ function corsHeaders(): Record<string, string> {
 function rejectUpgrade(socket: Duplex, status: number, reason: string): void {
   socket.write(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\n\r\n`);
   socket.destroy();
-}
-
-/** The newest metadata version that can't price cache writes or context tiers. */
-const FLAT_PRICED_METADATA_VERSION = 20;
-
-/**
- * The peer as a browser buyer, which can't price them, may see it: its
- * older document, which leaves such services out, or nothing when none is
- * left. That document is not the one the seller signed, so it has no signature.
- */
-function withoutExtendedPricedServices(peer: PeerMetadata): PeerMetadata[] {
-  if (!peer.providers?.some((provider) => Object.values(provider.servicePricing ?? {}).some(hasExtendedTokenPricing))) return [peer];
-  const older = getMetadataCodec(FLAT_PRICED_METADATA_VERSION).fromLatest(peer);
-  return older.providers.length > 0 ? [{ ...older, signature: '' }] : [];
 }

@@ -1,7 +1,8 @@
 import net from 'node:net';
 import { once } from 'node:events';
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { WebSocket } from 'ws';
+import { DHTNode, HttpMetadataResolver, METADATA_VERSION_HEADER, PeerLookup } from '@antseed/node/discovery';
 import { isForbiddenIp } from './address-guard.js';
 import { RelayServer } from './server.js';
 import { SellerCache, parseHostPort, parseStaticSellers } from './seller-cache.js';
@@ -402,35 +403,22 @@ describe('parseStaticSellers', () => {
 
 const sellerSockets: net.Socket[] = [];
 
-describe('RelayServer /sellers and extended token prices', () => {
-  const MIXED = '11'.repeat(20);
-  const EXTENDED_ONLY = '12'.repeat(20);
-  const FLAT_ONLY = '13'.repeat(20);
-  const flat = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
-  const extended = { inputUsdPerMillion: 3, outputUsdPerMillion: 15, cacheWriteUsdPerMillion: 3.75, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 22.5 }] };
-  const signature = 'ab'.repeat(65);
-  let relay: RelayServer;
-
-  beforeAll(async () => {
-    const cache = new SellerCache({ dht: false, pollIntervalMs: 60_000, staticSellers: [] });
-    for (const [peerId, servicePricing] of [[MIXED, { flat, long: extended }], [EXTENDED_ONLY, { long: extended }], [FLAT_ONLY, { flat }]] as const) {
-      (cache as unknown as { discovered: Map<string, unknown> }).discovered.set(peerId, {
-        peerId, version: 21, region: 'us', timestamp: Date.now(), signature,
-        providers: [{ provider: 'openai', services: Object.keys(servicePricing), defaultPricing: flat, servicePricing, maxConcurrency: 1, currentLoad: 0 }],
-      });
+describe('SellerCache discovery', () => {
+  it('asks sellers for the document they sign without prices a browser buyer can\'t pay', async () => {
+    vi.spyOn(DHTNode.prototype, 'start').mockResolvedValue();
+    vi.spyOn(DHTNode.prototype, 'stop').mockResolvedValue();
+    vi.spyOn(PeerLookup.prototype, 'findAllExhaustive').mockImplementation(async function (this: unknown) {
+      await (this as { config: { metadataResolver: HttpMetadataResolver } }).config.metadataResolver.resolve({ host: '1.1.1.1', port: 6882 });
+      return [];
+    });
+    const fetchMock = vi.fn().mockRejectedValue(new Error('offline'));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      await new SellerCache({ dht: true, pollIntervalMs: 60_000, staticSellers: [] }).poll();
+      expect(fetchMock.mock.calls[0]![1].headers).toEqual({ [METADATA_VERSION_HEADER]: '20' });
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
     }
-    relay = new RelayServer(cache, { port: 0 });
-    await relay.start();
-  });
-
-  afterAll(async () => {
-    await relay.stop();
-  });
-
-  it('leaves such services out, without the signature that covered them', async () => {
-    const response = await fetch(`http://127.0.0.1:${relay.address().port}/sellers`);
-    const { peers } = await response.json() as { peers: Array<{ peerId: string; signature: string; providers: Array<{ services: string[]; servicePricing: Record<string, unknown> }> }> };
-    expect(peers.map((peer) => [peer.peerId, peer.providers[0]!.servicePricing, peer.signature]))
-      .toEqual([[MIXED, { flat }, ''], [FLAT_ONLY, { flat }, signature]]);
   });
 });
