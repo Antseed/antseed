@@ -562,6 +562,31 @@ describe('ModelHealthChecker free media health checks', () => {
     expect(failingServices(provider)).toEqual(['wan-2.5', 'kling-2']);
   });
 
+  it('forgets a model failure a buyer success outweighed, so a later account outage still clears with the account', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    const gone = both({ status: 'unavailable', reason: 'Venice no longer offers this model' });
+    const unsure = both({ status: 'unknown', reason: 'Venice model list timed out' });
+    const { provider } = makeCheckedProvider([gone, unsure], [funded(20), noCredits, funded(20)]);
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1 });
+    const checkModels = provider.checkServiceHealth!.bind(provider);
+    vi.spyOn(provider, 'checkServiceHealth').mockImplementationOnce(async (services) => {
+      // Buyers are served while the first model check is on its way.
+      for (const service of provider.services) checker.reportUpstreamResponse(provider, 200, '', true, service);
+      return checkModels(services);
+    });
+    await checker.runSweep();
+    expect(failingServices(provider)).toEqual([]);
+
+    // The next checks start after those buyer requests.
+    clock.mockReturnValue(1_060_000);
+    await checker.runSweep();
+    expect(failingServices(provider)).toEqual(['wan-2.5', 'kling-2']);
+
+    await checker.runSweep();
+    expect(failingServices(provider)).toEqual([]);
+    clock.mockRestore();
+  });
+
   it('forgives a short account outage below the threshold once the account is funded, so outages do not add up', async () => {
     const unconfirmed = both({ status: 'unknown', reason: 'model not in the public list' });
     const { provider } = makeCheckedProvider([unconfirmed], [noCredits, noCredits, funded(20), noCredits]);
