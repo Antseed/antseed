@@ -10,6 +10,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Stake-backed usage policy (contracts): the commitment window is now an owner setting, `commitmentEpochs` (`setCommitmentEpochs`), instead of a fixed 10 epochs. It starts at 10, must stay below the seller pools' max lock, and a change applies to the next settlement. Migration M005 now also requires `STAKE_BACKED_COMMITMENT_EPOCHS` and sets it when it differs from 10. The policy is not deployed yet, so nothing on chain changes.
 
+### Fixed
+
+- CLI: the buyer proxy no longer gives up early on a seller whose image or speech answers report output tokens. It took those billed tokens for text-generation time, so a seller that usually needs 40 seconds for an image looked almost instant, and a later image was abandoned after about 36 seconds and counted against the seller.
+
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 
 ### Packages

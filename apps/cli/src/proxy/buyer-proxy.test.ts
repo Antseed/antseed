@@ -8665,9 +8665,9 @@ function proxyWithSeller(t: TestContext, usualMs = 1_000) {
  * Sends a model request, moving the mocked clock a second at a time until it is answered. Fails
  * after a minute of that clock: nothing moves the clock after that, so it would never be answered.
  */
-async function invokeOnSellerDeadlineClock(t: TestContext, proxy: BuyerProxy) {
+async function invokeOnSellerDeadlineClock(t: TestContext, proxy: BuyerProxy, request = modelRequest()) {
   let done = false
-  const pending = invokeProxy(proxy, modelRequest()).finally(() => { done = true })
+  const pending = invokeProxy(proxy, request).finally(() => { done = true })
   for (let tick = 0; tick < 60 && !done; tick += 1) {
     for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve))
     t.mock.timers.tick(1_000)
@@ -8676,6 +8676,49 @@ async function invokeOnSellerDeadlineClock(t: TestContext, proxy: BuyerProxy) {
   assert.ok(done, 'the request was not answered within a minute of the test clock')
   return pending
 }
+
+/** Two image sellers on a mocked clock; `slow` is so much cheaper that it stays first while it is healthy. */
+function proxyWithImageSellers(t: TestContext) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  const clock = makeTestClock()
+  const { cheap: slow, pricier: other } = makeModelSellers()
+  for (const peer of [slow, other]) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-images'] } } }
+  other.providerPricing!.openai!.services!['gpt-5'] = { inputUsdPerMillion: 1, outputUsdPerMillion: 1_000 }
+  return { clock, slow, other, proxy: makeBuyerProxyWithPeers([slow, other], [slow, other], permissiveRouter(), clock.now, priceAndTrustPreferences) }
+}
+const imageRequest = (stream = false) => makeProxyRequest({
+  path: '/v1/images/generations',
+  ...(stream ? { headers: { accept: 'text/event-stream' } } : {}),
+  body: { model: 'gpt-5', prompt: 'a cat', ...(stream ? { stream } : {}) },
+})
+const IMAGE_USAGE = { total_tokens: 4_190, input_tokens: 30, output_tokens: 4_160 }
+
+test('a seller that usually takes 40 s for an image is not given up on, whatever output tokens it bills', async (t) => {
+  const { clock, slow, proxy } = proxyWithImageSellers(t)
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
+    attempts.push(peer.peerId)
+    if (peer.peerId === slow.peerId) await abortableSleep(40_000, options.signal)
+    return jsonResponse(request.requestId, 200, { created: 1, data: [{ b64_json: 'aW1hZ2U=' }], usage: IMAGE_USAGE })
+  }
+
+  for (let i = 0; i < 3; i += 1) assert.equal((await invokeOnSellerDeadlineClock(t, proxy, imageRequest())).statusCode, 200)
+
+  assert.deepEqual(attempts, [slow.peerId, slow.peerId, slow.peerId])
+  assert.equal(sellerHealthOf(proxy, slow, clock.now()).failures, 0)
+})
+
+test('a streamed image is timed by its first frame, and its billed tokens give the seller no speed', async (t) => {
+  const { clock, slow, proxy } = proxyWithImageSellers(t)
+  const text = Buffer.from(`event: image_generation.completed\ndata: ${JSON.stringify({ type: 'image_generation.completed', b64_json: 'aW1hZ2U=', usage: IMAGE_USAGE })}\n\n`)
+  ;(proxy as any)._node.sendRequestStream = streamAfterPaymentWait(t, () => Date.now(), text, 39_000)
+
+  await invokeProxy(proxy, imageRequest(true))
+
+  const health = sellerHealthOf(proxy, slow, clock.now())
+  assert.equal(health.streamFirstTokenMs, SELLER_MS)
+  assert.equal(health.tokensPerSecond, null)
+})
 
 for (const [name, sellerStartAfterPayment] of [
   ['the node times the attempt the seller answers', () => Date.now()],
