@@ -48,6 +48,8 @@ function createMockBpm(): BuyerPaymentManager & Record<string, unknown> {
     hasPendingReserveAuth: vi.fn().mockReturnValue(false),
     isOpeningReservePending: vi.fn().mockReturnValue(false),
     hasPaymentInFlight: vi.fn().mockReturnValue(false),
+    reconcileReserveAmount: vi.fn().mockResolvedValue(undefined),
+    getReserveCeiling: vi.fn().mockReturnValue(10_000_000n),
     setChannelDepositReader: vi.fn(),
     extendCurrentSpendingAuth: vi.fn().mockResolvedValue(undefined),
     getCumulativeAmount: vi.fn().mockReturnValue(0n),
@@ -67,12 +69,6 @@ function createMockBpm(): BuyerPaymentManager & Record<string, unknown> {
     maxVideoRequestUsdc: 5_000_000n,
     maxReserveAmountUsdc: 10_000_000n,
   } as unknown as BuyerPaymentManager & Record<string, unknown>;
-  // Like the manager: the reserve ceiling is the highest deposit a reconciled read has shown.
-  let reserveCeiling: bigint | undefined;
-  bpm.reconcileReserveAmount = vi.fn(async (_peerId: string, onChainAmount: bigint) => {
-    if (reserveCeiling === undefined || onChainAmount > reserveCeiling) reserveCeiling = onChainAmount;
-  });
-  bpm.getReserveCeiling = vi.fn(() => reserveCeiling ?? bpm.maxReserveAmountUsdc);
   // Like the manager: the higher of the in-memory and the stored cumulative.
   bpm.getHighestSignedAmount = vi.fn((channel: StoredChannel) => {
     const inMemory = bpm.getCumulativeAmount(channel.peerId);
@@ -437,6 +433,7 @@ describe('BuyerPaymentNegotiator', () => {
 
       function setSigned(amount: bigint, deposit = 6_000_000n) {
         (bpm.getCumulativeAmount as ReturnType<typeof vi.fn>).mockReturnValue(amount);
+        (bpm.getReserveCeiling as ReturnType<typeof vi.fn>).mockReturnValue(deposit);
         (channelsClient.getSession as ReturnType<typeof vi.fn>).mockResolvedValue({
           buyer: identity.wallet.address,
           seller: '0x' + '22'.repeat(20),

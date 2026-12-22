@@ -55,11 +55,14 @@ interface SellerConnection {
   /** Answer close requests (default) or leave them waiting, as a seller that went down would. */
   answerCloses: boolean;
   /**
-   * A seller with nothing in flight: it closes the channel at the amount a
-   * close request asks for when the chain's deposit covers it (the contract
-   * refuses a close above the deposit), and acknowledges a new channel's reserve.
+   * A seller with nothing in flight: like the real one, it closes at the amount
+   * of a close request that the deposit covers and that pays for all it
+   * `served`, declines it as pending_auth otherwise, and acknowledges a new
+   * channel's reserve.
    */
   idle: boolean;
+  /** What the seller served on the channel, for a close request it gets while `idle`. */
+  served: bigint;
   /**
    * The connection drops, and the node tells the negotiator, as it does on a
    * failed connection. With `teardown` false it does not: the node skips the
@@ -83,8 +86,12 @@ function chainInfo(deposit: bigint): ChannelInfo {
   };
 }
 
-/** The seller's budget-exhausted 402: it served `spent` on the channel and holds an authorization for less. */
-function catchUp402(channelId: string, spent: bigint, accepted: bigint): SerializedHttpResponse {
+/**
+ * The seller's budget-exhausted 402: it served `spent` on the channel and holds
+ * an authorization for less. With the reserve it knows, it calls the channel
+ * exhausted once that cannot cover the spend, as the real seller does.
+ */
+function catchUp402(channelId: string, spent: bigint, accepted: bigint, reserveMax?: bigint): SerializedHttpResponse {
   return {
     requestId: REQUEST.requestId,
     statusCode: 402,
@@ -97,6 +104,8 @@ function catchUp402(channelId: string, spent: bigint, accepted: bigint): Seriali
       currentSpent: spent.toString(),
       currentAcceptedCumulative: accepted.toString(),
       channelId,
+      ...(reserveMax != null ? { reserveMaxAmount: reserveMax.toString() } : {}),
+      ...(reserveMax != null && (spent > reserveMax || accepted >= reserveMax) ? { code: 'channel_exhausted' } : {}),
     })),
   };
 }
@@ -194,7 +203,8 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
           frames.push(frame);
           if (frame.type === MessageType.CloseChannelRequest && seller.answerCloses) {
             const { channelId, cumulativeAmount } = codec.decodeCloseChannelRequest(frame.payload);
-            const closes = seller.idle && BigInt(cumulativeAmount ?? '0') <= deposit;
+            const amount = BigInt(cumulativeAmount ?? '0');
+            const closes = seller.idle && amount <= deposit && amount >= seller.served;
             queueMicrotask(() => void negotiator.getPaymentMux(SELLER)?.handleFrame({
               type: MessageType.CloseChannelResult,
               messageId: 0,
@@ -204,8 +214,9 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
                   version: 1,
                   channelId,
                   status: 'rejected',
-                  code: 'busy',
-                  reason: 'a request is still being served on this channel',
+                  ...(seller.idle
+                    ? { code: 'pending_auth', reason: 'unsigned spend outstanding' }
+                    : { code: 'busy', reason: 'a request is still being served on this channel' }),
                 }),
             }));
           }
@@ -227,6 +238,7 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
       closeRequests: () => ofType(MessageType.CloseChannelRequest).map((frame) => codec.decodeCloseChannelRequest(frame.payload).cumulativeAmount ?? '0'),
       answerCloses: true,
       idle: false,
+      served: 0n,
       drop(teardown = true): void {
         conn.state = ConnectionState.Failed;
         if (teardown) negotiator.onPeerDisconnect(SELLER);
@@ -337,22 +349,29 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
       });
     });
 
-    it('closes at the deposit the chain has when a top-up a read showed is rolled back', async () => {
-      const seller = sellerConnection();
+    /** A channel signed up to 1.5 USDC on a top-up that a read showed and the chain then dropped. */
+    async function rolledBackChannel(seller: SellerConnection): Promise<string> {
       const channelId = await openChannel(seller, 0n);
       await topUp(seller, true);
       await sign(1_500_000n, seller);
-      const sentBefore = seller.spendingAuths().length;
-      // The block with the top-up is dropped: from now on every read shows the opening reserve.
       deposit = RESERVE;
-
-      const first = await outcomeOf(negotiator.handle402(catchUp402(channelId, 1_500_000n, 900_000n), PEER, seller.conn, REQUEST));
-      const resent = seller.spendingAuths().slice(sentBefore);
-      // The seller cannot accept the resend, and asks again once it had time to
-      // land. By then it has nothing else in flight on the channel.
       seller.idle = true;
+      return channelId;
+    }
+
+    it('closes at the deposit the chain has when a top-up a read showed is rolled back', async () => {
+      const seller = sellerConnection();
+      const channelId = await rolledBackChannel(seller);
+      const sentBefore = seller.spendingAuths().length;
+      // The deposit still covers what the seller served, but not what the buyer
+      // signed: the seller cannot accept the resend, and asks again.
+      seller.served = 950_000n;
+      const ask = () => outcomeOf(negotiator.handle402(catchUp402(channelId, seller.served, 900_000n, RESERVE), PEER, seller.conn, REQUEST));
+
+      const first = await ask();
+      const resent = seller.spendingAuths().slice(sentBefore);
       vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10_000);
-      const second = await outcomeOf(negotiator.handle402(catchUp402(channelId, 1_500_000n, 900_000n), PEER, seller.conn, REQUEST));
+      const second = await ask();
 
       const closed = store.getChannel(channelId);
       expect({
@@ -361,15 +380,64 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
         second,
         closeRequests: seller.closeRequests(),
         closed: { status: closed?.status, settledAmount: closed?.settledAmount },
-        replacedBy: manager.getActiveSession(SELLER)?.sessionId !== channelId,
+        replaced: manager.getActiveSession(SELLER)?.sessionId !== channelId,
       }).toEqual({
         first: 'retry',
         resent: ['1500000'],
-        // A close the contract accepts, and a new channel for the request.
+        // A close the seller and the contract accept, and a new channel for the request.
         second: 'retry',
         closeRequests: [RESERVE.toString()],
         closed: { status: CHANNEL_STATUS.SETTLED, settledAmount: RESERVE.toString() },
-        replacedBy: true,
+        replaced: true,
+      });
+    });
+
+    it('replaces the channel when the seller served more than a rolled-back top-up leaves', async () => {
+      const seller = sellerConnection();
+      const channelId = await rolledBackChannel(seller);
+      const sentBefore = seller.spendingAuths().length;
+      seller.served = 1_500_000n;
+
+      const outcome = await outcomeOf(negotiator.handle402(catchUp402(channelId, seller.served, 900_000n, RESERVE), PEER, seller.conn, REQUEST));
+
+      expect({
+        outcome,
+        resent: seller.spendingAuths().slice(sentBefore),
+        closeRequests: seller.closeRequests(),
+        status: store.getChannel(channelId)?.status,
+        replaced: manager.getActiveSession(SELLER)?.sessionId !== channelId,
+      }).toEqual({ outcome: 'retry', resent: [], closeRequests: [], status: CHANNEL_STATUS.GHOST, replaced: true });
+    });
+
+    it('keeps the deposit a read confirmed while a second top-up was being prepared', async () => {
+      const seller = sellerConnection();
+      const channelId = await openChannel(seller, 0n);
+      await topUp(seller, false);
+      const pmux = negotiator.getOrCreatePaymentMux(SELLER, seller.conn);
+      const stored = () => store.getChannel(channelId)?.confirmedReserveAmount;
+      // The second top-up has counted the first as outstanding, and waits on the balance.
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      const balance = vi.spyOn(manager, 'getBalance').mockImplementationOnce(async () => {
+        await held;
+        return { available: 10n ** 12n, reserved: 0n };
+      });
+      const calls = balance.mock.calls.length;
+      const second = manager.topUpReserve(SELLER, pmux);
+      await vi.waitFor(() => expect(balance.mock.calls.length).toBe(calls + 1));
+      // Meanwhile a parallel 402's read shows the first one landed.
+      deposit = 2n * RESERVE;
+      await manager.reconcileReserveAmount(SELLER, deposit);
+      release();
+      await second;
+      const afterTopUp = stored();
+      await manager.reconcileReserveAmount(SELLER, RESERVE);
+      await manager.resendPendingReserveAuth(SELLER, pmux);
+
+      expect({ afterTopUp, afterReplay: stored(), ceiling: manager.getReserveCeiling(SELLER) }).toEqual({
+        afterTopUp: '2000000',
+        afterReplay: '2000000',
+        ceiling: 3n * RESERVE,
       });
     });
 
@@ -546,6 +614,63 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
       closeRequests: [],
       resent: ['500000'],
     });
+  });
+
+  it.each([
+    { sent: true, first: 'retry', sibling: 'retry', resent: ['500000'] },
+    { sent: false, first: 'error could not store the authorization', sibling: 'error could not store the authorization', resent: [] },
+  ])('waits for a resend still queued behind other signing, and closes nothing (sent: $sent)', async ({ sent, first, sibling, resent }) => {
+    const seller = sellerConnection();
+    const channelId = await openChannel(seller, 500_000n);
+    const sentBefore = seller.spendingAuths().length;
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    const resend = manager.resendCurrentSpendingAuth.bind(manager);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const queued = vi.spyOn(manager, 'resendCurrentSpendingAuth').mockImplementationOnce(async (peerId, pmux) => {
+      await held;
+      if (!sent) throw new Error('could not store the authorization');
+      return resend(peerId, pmux);
+    });
+    const answered: string[] = [];
+    const ask = () => {
+      const outcome = outcomeOf(negotiator.handle402(catchUp402(channelId, 500_000n, 400_000n), PEER, seller.conn, REQUEST));
+      void outcome.then((value) => answered.push(value));
+      return outcome;
+    };
+
+    const outcomes = [ask()];
+    await vi.waitFor(() => expect(queued).toHaveBeenCalledTimes(1));
+    // One 402 inside the settle window, one past it, with nothing sent yet.
+    clock.mockReturnValue(start + 2_000);
+    outcomes.push(ask());
+    clock.mockReturnValue(start + 8_000);
+    outcomes.push(ask());
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const beforeSend = { answered: [...answered], closeRequests: seller.closeRequests() };
+    release();
+
+    expect({
+      beforeSend,
+      outcomes: await Promise.all(outcomes),
+      resent: seller.spendingAuths().slice(sentBefore),
+      closeRequests: seller.closeRequests(),
+    }).toEqual({
+      beforeSend: { answered: [], closeRequests: [] },
+      outcomes: [first, sibling, sibling],
+      resent,
+      closeRequests: [],
+    });
+
+    if (!sent) return;
+    // The settle window runs from the send, at 8 s, not from when it was queued.
+    clock.mockReturnValue(start + 14_999);
+    expect(await ask()).toBe('retry');
+    expect(seller.closeRequests()).toEqual([]);
+    clock.mockReturnValue(start + 15_000);
+    await ask();
+    expect(seller.closeRequests()).toEqual(['500000']);
   });
 
   describe('after the connection to the seller drops', () => {

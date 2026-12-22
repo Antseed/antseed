@@ -201,8 +201,8 @@ export class BuyerPaymentNegotiator {
 
   /** Tracks which seller peers the buyer has already negotiated payment for. */
   private readonly _lockedPeers = new Set<string>();
-  /** Per seller: the cumulative target the buyer last resent its authorization for, when, and over which mux. */
-  private readonly _resentForTarget = new Map<string, { target: bigint; at: number; pmux: PaymentMux }>();
+  /** Per seller: the cumulative target the buyer last resent its authorization for, over which mux, and when it was sent. */
+  private readonly _resentForTarget = new Map<string, { target: bigint; pmux: PaymentMux; sentAt: Promise<number> }>();
   /** Pending PaymentRequired payloads from sellers, keyed by peerId. */
   private readonly _pendingPaymentRequired = new Map<string, {
     resolve: (payload: PaymentRequiredPayload) => void;
@@ -1919,11 +1919,14 @@ export class BuyerPaymentNegotiator {
       // nothing about this one.
       const lastResend = this._resentForTarget.get(peer.peerId);
       const resent = lastResend?.target === targetCumulative && lastResend.pmux === pmux ? lastResend : null;
-      if (resendable && resent && receivedAt - resent.at < RESEND_SETTLE_MS) {
+      if (resendable && resent) {
         // Parallel requests parked on the same spend get the same target at
-        // once: the resend for it is already on its way, so retry instead of
-        // reading their 402s as the seller refusing it.
-        return true;
+        // once and share one resend. It may still be queued behind other
+        // signing: wait for it, then retry instead of reading their 402s as
+        // the seller refusing it. If it fails, so do they.
+        const sentAt = await resent.sentAt;
+        this._assertLiveChannel(peer.peerId, session.sessionId);
+        if (receivedAt - sentAt < RESEND_SETTLE_MS) return true;
       }
       if (!resendable || resent) {
         // The resend did not reach the seller either (or could not be
@@ -1951,12 +1954,14 @@ export class BuyerPaymentNegotiator {
         }
         return false;
       }
-      // Recorded before the resend so that parallel 402s for this target wait
-      // for it instead of each resending.
-      const resend = { target: targetCumulative, at: Date.now(), pmux };
+      const resend = {
+        target: targetCumulative,
+        pmux,
+        sentAt: this._bpm.resendCurrentSpendingAuth(peer.peerId, pmux).then(() => Date.now()),
+      };
       this._resentForTarget.set(peer.peerId, resend);
       try {
-        await this._bpm.resendCurrentSpendingAuth(peer.peerId, pmux);
+        await resend.sentAt;
       } catch (err) {
         // Nothing was resent: the seller asking again is not a refusal.
         if (this._resentForTarget.get(peer.peerId) === resend) this._resentForTarget.delete(peer.peerId);

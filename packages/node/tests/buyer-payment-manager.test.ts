@@ -814,6 +814,7 @@ describe('BuyerPaymentManager', () => {
     // A reserve of 10000, and a seller prompt that signs all of it before any answer (its top-up
     // is still pending, so 10000 is all the pool can settle).
     (manager as unknown as { _currentReserveCeiling: Map<string, bigint> })._currentReserveCeiling.set(sellerPeerId, 10_000n);
+    store.upsertChannel({ ...store.getChannel(channelId)!, confirmedReserveAmount: '10000' });
     await manager.handleNeedAuth(sellerPeerId, { channelId, requiredCumulativeAmount: '10000', currentAcceptedCumulative: '0', deposit: '10000' }, mux);
     const ceilingAuth = manager.latestSpendingAuth(sellerPeerId)!;
     expect(ceilingAuth.cumulativeAmount).toBe('10000');
@@ -860,6 +861,7 @@ describe('BuyerPaymentManager', () => {
     const worker = '0x1000000000000000000000000000000000000001';
     // At the reserve ceiling: a worker's credit is signed at the same amount as the close.
     (manager as unknown as { _currentReserveCeiling: Map<string, bigint> })._currentReserveCeiling.set(sellerPeerId, 10_000n);
+    store.upsertChannel({ ...store.getChannel(channelId)!, confirmedReserveAmount: '10000' });
     await manager.handleNeedAuth(sellerPeerId, { channelId, requiredCumulativeAmount: '10000', currentAcceptedCumulative: '0', deposit: '10000' }, mux);
     manager.recordWorkerAttribution(sellerPeerId, 'req-c', worker);
     manager.recordDeliveredResponse(sellerPeerId, 'req-c', { costUsdc: 100n });

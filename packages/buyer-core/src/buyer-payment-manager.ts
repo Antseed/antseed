@@ -1376,11 +1376,6 @@ export class BuyerPaymentManager {
       // equivalent confirmation and must reopen signing before the first
       // post-reload request is allowed through.
       if (pending.confirmedAmount === 0n) this._confirmedPeers.add(sellerPeerId);
-    } else if (pending && pending.confirmedAmount > 0n && deposit > pending.confirmedAmount) {
-      // A top-up stacked on one that has since landed: replaying it must not
-      // store the deposit from before. (0 marks an opening reserve the seller
-      // has not acknowledged, and stays.)
-      this._pendingReserveAuth.set(sellerPeerId, { ...pending, confirmedAmount: deposit });
     }
 
     const metadata = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
@@ -1535,6 +1530,10 @@ export class BuyerPaymentManager {
   ): Promise<boolean> {
     const current = this._isLive(session) ? this._channelStore.getChannel(session.sessionId) : null;
     if (!current) return false;
+    // A read may have confirmed more since this top-up was prepared or first
+    // sent. 0 marks an unacknowledged opening reserve, and stays.
+    const confirmed = BigInt(current.confirmedReserveAmount ?? '0');
+    if (pending.confirmedAmount > 0n && confirmed > pending.confirmedAmount) pending = { ...pending, confirmedAmount: confirmed };
     const metadata = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
     const encodedMetadata = encodeMetadata(metadata);
     await this._commitAuthorization({
