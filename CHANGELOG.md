@@ -13,7 +13,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - Sellers and buyers (`@antseed/buyer-core`, through `@antseed/node`, the CLI and the web SDK): one stale receipt check no longer makes a mined transaction count as dropped or replaced, which could fail a seller's channel reserve or close that had landed on chain. It now takes two such checks in a row, about 4 seconds apart, so a real drop is reported about 12 seconds after sending instead of 8.
-- Node and CLI seller health: a service marked failing because its upstream account ran out of credit recovers once the account check shows credit again, even when the model check can only say `unknown` for it (for example a private Runware model missing from the public model list). A model failure the checks confirmed, or one a buyer request caused, still needs its own success to clear.
+- Node and CLI seller health: a service marked failing because its upstream account ran out of credit recovers once the account check shows credit again, even when the model check can only say `unknown` for it (for example a private Runware model missing from the public model list). A model failure the checks confirmed (also when the account ran out of credit afterwards), or one a buyer request caused, still needs its own success to clear. A short account outage below the failure threshold is forgiven the same way, so separate outages no longer add up to a failing status.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 

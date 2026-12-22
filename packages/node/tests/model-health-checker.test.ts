@@ -549,6 +549,29 @@ describe('ModelHealthChecker free media health checks', () => {
     expect(failingServices(provider)).toEqual(['wan-2.5', 'kling-2']);
   });
 
+  it('keeps a confirmed model failure through an account outage once the account is funded again', async () => {
+    const gone = both({ status: 'unavailable', reason: 'Venice no longer offers this model' });
+    const unsure = both({ status: 'unknown', reason: 'Venice model list timed out' });
+    const { provider } = makeCheckedProvider([gone, unsure], [funded(20), noCredits, funded(20)]);
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1 });
+    await checker.runSweep();
+    await checker.runSweep();
+    expect(failingServices(provider)).toEqual(['wan-2.5', 'kling-2']);
+
+    await checker.runSweep();
+    expect(failingServices(provider)).toEqual(['wan-2.5', 'kling-2']);
+  });
+
+  it('forgives a short account outage below the threshold once the account is funded, so outages do not add up', async () => {
+    const unconfirmed = both({ status: 'unknown', reason: 'model not in the public list' });
+    const { provider } = makeCheckedProvider([unconfirmed], [noCredits, noCredits, funded(20), noCredits]);
+    const onChange = vi.fn();
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 3, onChange });
+    for (let i = 0; i < 4; i++) await checker.runSweep();
+    expect(failingServices(provider)).toEqual([]);
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it('marks failing only the model the provider no longer offers', async () => {
     const { provider } = makeCheckedProvider([both({ status: 'unavailable', reason: 'Venice no longer offers this model' }, { status: 'available' })], [funded(5)]);
     const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1 });

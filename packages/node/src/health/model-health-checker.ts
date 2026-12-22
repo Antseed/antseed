@@ -146,8 +146,10 @@ interface TrackedService {
   accountFollowed: number | null;
   /** Its failed checks since the last success include the upstream being out of credit, which credit again forgives. */
   accountFailed: boolean;
-  /** Its last failure came from the free account check (not the model check), so the account recovering clears it. */
+  /** Its failed free checks since the last success include the account check failing it. */
   accountCheckFailed: boolean;
+  /** Its failed free checks since the last success include the model check confirming the model unavailable. */
+  modelCheckFailed: boolean;
 }
 
 class ProbeTimeoutError extends Error {}
@@ -414,10 +416,20 @@ export class ModelHealthChecker {
         // A model check that can never confirm the model (a private model missing from a public list)
         // must not keep a service failing after the account that failed it has credit again. A model
         // failure the checks confirmed, or a buyer request that failed it, is not the account's to clear.
-        if (accountRecovered && state.accountCheckFailed && !state.liveFailed && (state.status === 'failing' || state.retrying)) {
-          state.lastProbeAt = Date.now();
-          state.lastStatusCode = null;
-          this._recordSuccess(state, 'probe', 'The upstream account has credit again');
+        // Only when the account was its sole blocker: below the failure threshold the account-caused
+        // streak is forgiven without announcing anything, as _followAccount does.
+        if (accountRecovered && state.accountCheckFailed && !state.modelCheckFailed && !state.liveFailed) {
+          if (state.status === 'failing' || state.retrying) {
+            state.lastProbeAt = Date.now();
+            state.lastStatusCode = null;
+            this._recordSuccess(state, 'probe', 'The upstream account has credit again');
+          } else {
+            state.consecutiveFailures = 0;
+            state.failingSince = null;
+            state.reason = null;
+            state.accountFailed = false;
+            state.accountCheckFailed = false;
+          }
           continue;
         }
         debugLog(`[ModelHealth] ${provider.name}/${service}: inconclusive (${result.reason ?? 'no result'})`);
@@ -427,8 +439,10 @@ export class ModelHealthChecker {
       state.lastStatusCode = null;
       if (result.status === 'unavailable') {
         state.lastDetail = result.reason;
-        // Remember who failed it: only a failure the account caused is cleared by the account alone.
-        state.accountCheckFailed = account?.status === 'unavailable';
+        // Remember who failed it, both when they fail it in the same sweep: only a failure the account
+        // alone caused is cleared by the account alone.
+        if (account?.status === 'unavailable') state.accountCheckFailed = true;
+        if (models?.[service]?.status === 'unavailable') state.modelCheckFailed = true;
         this._recordFailure(state, reason, null, checkStartedAt);
         continue;
       }
@@ -469,6 +483,7 @@ export class ModelHealthChecker {
         accountFollowed: null,
         accountFailed: false,
         accountCheckFailed: false,
+        modelCheckFailed: false,
       };
       this._states.set(key, state);
     }
@@ -732,6 +747,7 @@ export class ModelHealthChecker {
     state.liveFailed = false;
     state.accountFailed = false;
     state.accountCheckFailed = false;
+    state.modelCheckFailed = false;
     state.consecutiveFailures = 0;
     state.failingSince = null;
     state.reason = null;
