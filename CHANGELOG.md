@@ -8,19 +8,34 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Node: a seller asked to close a channel cooperatively after its in-memory state for that channel was dropped now restores its stored signed SpendingAuth before comparing it with the buyer's, so a lower auth from the buyer can no longer replace the higher signed one in the store and close the channel below what the buyer signed.
-- CLI: a TEE seller (`ANTSEED_VERIFIER_NODE_TEE` set) now runs from its config file and environment alone. Settings saved in its data directory (`config.overrides.json`, `seller-alerts.json`, `secrets/seller-alerts.json`) are neither applied nor written, its dashboard stays off, its startup alert settings are kept without hot-reloading, and a derived display name is kept in memory instead of saved. A running TEE seller records `teeSeller: true` in `daemon.state.json`, so `antseed seller settings`, `antseed seller alerts`, and the gateway console from another process show its settings as read-only, refuse saves, ignore saved alert channels, and note that alert views and test alerts reflect the current config file (applied on restart). Deleting leftover overrides (`antseed seller settings reset`) stays allowed; ignored data-dir files are named at start.
+- CLI buyer: when discovery finds no sellers but rejected validly signed seller announcements only for their timestamps, the `No sellers available` error adds a hint that a clock that is off, on this machine or on the sellers', can cause this, and `/_antseed/status` reports `clockSkewSuspected: true` so the desktop and gateway can show it. Acceptance is unchanged: freshness is still judged against the local clock only.
+
+## 2026-12-23 — CLI 0.1.287, Node 0.2.209
+
+### Packages
+
+- `@antseed/cli@0.1.287`
+- `@antseed/node@0.2.209`
+- `@antseed/buyer-core@0.1.70`
+- `@antseed/gateway-console@0.1.45`
+- `@antseed/web-sdk@0.1.64`
+- `@antseed/payments@0.1.136`
+- `@antseed/ants@0.1.95`
+
 ### Changed
 
+- Website: the number of models on the homepage and the Antseed Gateway page is read live from AntSeedStats' total of models on sale, instead of a fixed figure. The hero band shows the exact count, and titles and sentences round it down to the hundred.
 - Stake-backed usage policy (contracts): the commitment window is now an owner setting, `commitmentEpochs` (`setCommitmentEpochs`), instead of a fixed 10 epochs. It starts at 10, must stay below the seller pools' max lock, and a change applies to the next settlement. Migration M005 now also requires `STAKE_BACKED_COMMITMENT_EPOCHS` and sets it when it differs from 10. The policy is not deployed yet, so nothing on chain changes.
 
 ### Fixed
 
+- Gateway console and CLI: someone invited who never joined can now be removed or sent a new invite link. Before, they could only be disabled, which kept their email taken, so a new invite to the same address failed with "A member with this email already exists". The member panel shows **Resend invite** and **Remove** for them, next to **Disable member** while their invite is open and instead of Enable once they were disabled (`POST /members/:id/invite`, `DELETE /members/:id`, `antseed gateway member reinvite` and `member remove`). Enabling a disabled member who never joined is refused, since it would mark them active with no way to sign in. Anyone who joined, or whom a key or request names, can still only be disabled. The gateway database now records when each member joined (a new migration fills it in from used invites and the member's own sign-ins in the audit log), so a member who joined and later lost every sign-in method is never treated as an invitee.
+- Node: a seller asked to close a channel cooperatively after its in-memory state for that channel was dropped now restores its stored signed SpendingAuth before comparing it with the buyer's, so a lower auth from the buyer can no longer replace the higher signed one in the store and close the channel below what the buyer signed.
+- CLI: a TEE seller (`ANTSEED_VERIFIER_NODE_TEE` set) now runs from its config file and environment alone. Settings saved in its data directory (`config.overrides.json`, `seller-alerts.json`, `secrets/seller-alerts.json`) are neither applied nor written, its dashboard stays off, its startup alert settings are kept without hot-reloading, and a derived display name is kept in memory instead of saved. A running TEE seller records `teeSeller: true` in `daemon.state.json`, so `antseed seller settings`, `antseed seller alerts`, and the gateway console from another process show its settings as read-only, refuse saves, ignore saved alert channels, and note that alert views and test alerts reflect the current config file (applied on restart). Deleting leftover overrides (`antseed seller settings reset`) stays allowed; ignored data-dir files are named at start.
 - Telemetry: buyers started by Antseed Desktop's local gateway now report `buyer_host: desktop`, not `gateway`.
 - Sellers (`@antseed/node`, CLI): a seller settles and closes idle channels it reloaded after a restart. The idle settle (10 minutes) and idle close (12 hours) timers were kept only for buyers that had sent a request since the seller started, so a channel whose buyer never came back after a restart stayed open on-chain with the buyer's reservation locked, and work delivered shortly before the restart was never settled. The seller now also judges idleness from each stored channel's last payment activity, at startup and every minute, so the timeouts hold across restarts; a channel with nothing left to collect is closed at the amount already settled. On its first start with this version, a seller settles and closes its whole backlog of old idle channels, one transaction per channel, and pays the gas; startup doesn't wait for it. Fixes #1509.
 - Sellers and buyers (`@antseed/buyer-core`, through `@antseed/node`, the CLI and the web SDK): one stale receipt check no longer makes a mined transaction count as dropped or replaced, which could fail a seller's channel reserve or close that had landed on chain. It now takes two such checks in a row, about 4 seconds apart, so a real drop is reported about 12 seconds after sending instead of 8.
 - Buyer proxy (CLI, desktop, gateway): remembers the seller, pin and router choice of up to 10,000 chats, up from 50, so a busy buyer is less likely to move a chat to another seller between turns and miss its prompt cache. The 7-day idle limit is unchanged, and `/_antseed/conversations` still lists the 50 most recent chats.
-- CLI buyer: when discovery finds no sellers but rejected validly signed seller announcements only for their timestamps, the `No sellers available` error adds a hint that a clock that is off, on this machine or on the sellers', can cause this, and `/_antseed/status` reports `clockSkewSuspected: true` so the desktop and gateway can show it. Acceptance is unchanged: freshness is still judged against the local clock only.
 - CLI buyer and gateway: ordinary requests for an unknown model can now return `404 model_not_found` immediately when the seller list is fresh, instead of `502` after a network lookup. The buyer refreshes the list in the background.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
