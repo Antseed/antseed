@@ -743,7 +743,7 @@ describe('BuyerPaymentNegotiator', () => {
 
       it('waits for a negotiation already running instead of recovering', async () => {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (negotiator as any)._negotiationLocks.set(peer.peerId, Promise.resolve());
+        (negotiator as any)._negotiationLocks.set(peer.peerId, { conn, result: Promise.resolve(true) });
 
         const result = await negotiator.handle402(make402Response(oldChannelCatchUp), peer, conn, makeRequest());
 
