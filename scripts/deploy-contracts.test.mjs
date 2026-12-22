@@ -4053,6 +4053,36 @@ async function m008ObserveFixture(t) {
   return { directory, makeContext, state };
 }
 
+test('M008 never shows an earlier simulation in a dry run', async (t) => {
+  const { directory, makeContext } = await m008ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  process.env.EPOCH_BOUNDARIES_BLOCKHASH_STORE = M008_STORE;
+  let simulates = true;
+  const baseSpawn = childProcess.spawnSync;
+  t.mock.method(childProcess, 'spawnSync', (command, args, options) => {
+    if (command === 'cast' && args[0] === 'to-check-sum-address') return { status: 0, stdout: args[1], stderr: '' };
+    if (command !== 'forge') return baseSpawn(command, args, options);
+    assert.equal(args.includes('--broadcast'), false);
+    if (simulates) {
+      const file = path.join(options.env.FOUNDRY_BROADCAST, 'DeployBillingAudits.s.sol', '8453', 'dry-run', 'run-latest.json');
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ transactions: [{ transactionType: 'CREATE', contractName: 'AntseedEpochBoundaries' }] }));
+    }
+    return { status: 0, stdout: '', stderr: '' };
+  });
+  syncBuiltinESMExports();
+  const planOf = async () => JSON.parse(await readFile(path.join(directory, 'base-mainnet', 'pending', `${M008_RELEASE}.plan.json`), 'utf8'));
+
+  await executePhases(m008, { mode: 'dry-run', signers: {} }, {}, makeContext('dry-run'));
+  const plan = await planOf();
+  assert.equal(plan.transactions.length, 1);
+
+  // Without a simulation of its own there is nothing to review, so the reviewed plan stays as it was.
+  simulates = false;
+  await assert.rejects(executePhases(m008, { mode: 'dry-run', signers: {} }, {}, makeContext('dry-run')), /wrote no simulation/);
+  assert.deepEqual(await planOf(), plan);
+});
+
 test('M008 pins its settings at the first run, resumes from them and refuses others', async (t) => {
   const { makeContext, state } = await m008ObserveFixture(t);
   process.env.VERIFICATION_OWNER = ADDRESS.ants;

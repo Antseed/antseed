@@ -1,3 +1,4 @@
+import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import { call, cast, chainId, hasCode, numberValue, sameAddress } from './runtime/chain.mjs';
 import { sourceCommit } from './runtime/exec.mjs';
@@ -390,6 +391,9 @@ const deployPhase = {
   },
   async run(context, mode, environment, observation, wallet) {
     if (mode === 'broadcast') await writeCheckpoint(context, observation.deployment.checkpoint);
+    const simulation = receiptFile(context, true);
+    // Forge reuses the name, so an earlier dry run's file would otherwise pass for this one's.
+    if (mode === 'dry-run') await rm(simulation, { force: true });
     try {
       runForgeScript({
         target: TARGET, rpcUrl: context.rpcUrl, broadcast: mode === 'broadcast', verify: !context.forkTest,
@@ -397,6 +401,9 @@ const deployPhase = {
       });
     } finally {
       if (mode === 'broadcast') await collectReceipts(context, observation.deployment.checkpoint);
+    }
+    if (mode === 'dry-run' && !(await fileExists(simulation))) {
+      throw new Error(`M008 dry run wrote no simulation at ${simulation}; there is no plan to review`);
     }
     if (mode === 'broadcast') {
       const after = await observe(context);
