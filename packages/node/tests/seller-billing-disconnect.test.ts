@@ -524,37 +524,6 @@ describe.each<AnswerKind>(['buffered', 'streamed'])('seller billing across a dis
     expect(h.close().mock.calls[0]![2]).toBe(COST);
   });
 
-  it.each([
-    ['the signed amount', COST],
-    ['zero when nothing was signed', 0n],
-  ])('does not let the idle timer close while a closing buyer is asked for its signature, and closes at a later check at %s', async (_, signed) => {
-    const h = await setup(kind);
-    await h.openChannel(CHANNEL_A);
-    if (signed > 0n) {
-      await h.serve('paid');
-      await h.sign(CHANNEL_A, signed);
-    }
-    await h.serve('unsigned');
-    h.needAuths.mockClear();
-
-    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-    try {
-      const closing = h.manager.handleCloseChannelRequest(h.buyerPeerId, { version: 1, channelId: CHANNEL_A }, h.paymentMux);
-      await vi.waitFor(() => expect(h.needAuths).toHaveBeenCalledOnce());
-      await h.tracker.finalizeSession(h.buyerPeerId, 'idle-timeout');
-      expect(h.close(), 'no close at the old amount').not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(5_000);
-      expect(await closing).toMatchObject({ code: 'pending_auth' });
-
-      // The timer is spent: the periodic check closes the channel.
-      vi.setSystemTime(Date.now() + 12 * 3_600_000);
-      await h.manager.checkTimeouts();
-      expect(h.close().mock.calls.map((call) => call[2])).toEqual([signed]);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
   it('closes at the latest signed amount only once the running answer is recorded', async () => {
     const h = await setup(kind);
     await h.openChannel(CHANNEL_A);

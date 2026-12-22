@@ -4274,24 +4274,6 @@ describe('SellerPaymentManager', () => {
         expect(close.mock.calls.map((call) => call.slice(1))).toEqual([[channelId, 600_000n, auth.metadata, auth.spendingAuthSig]]);
       });
 
-      it('closes at the higher close auth of a buyer that disconnects while the deposit is read for it', async () => {
-        const channelId = makeChannelId(69);
-        const { mgr, onChain, getSession, close } = await restartWithIdleChannel(channelId, 0, {
-          seed: { authMax: '500000', tokensDelivered: '600000' },
-        });
-        let answer!: () => void;
-        getSession.mockImplementationOnce(() => new Promise((resolve) => { answer = () => resolve(onChain()); }));
-        const auth = await signAuth(channelId, 600_000n);
-        const closing = mgr.handleCloseChannelRequest(buyerIdentity.peerId, { version: 1, ...auth }, mux);
-        await vi.waitFor(() => expect(answer).toBeDefined());
-
-        mgr.onBuyerDisconnect(buyerIdentity.peerId);
-        answer();
-
-        expect(await closing).toMatchObject({ status: 'closed', finalAmount: '600000' });
-        expect(close.mock.calls.map((call) => call.slice(1))).toEqual([[channelId, 600_000n, auth.metadata, auth.spendingAuthSig]]);
-      });
-
       it('leaves the close to a returning buyer that is asked for its latest signature', async () => {
         const channelId = makeChannelId(63);
         const { mgr, settle, close } = await restartWithIdleChannel(channelId, 13 * HOUR, {
@@ -4302,7 +4284,7 @@ describe('SellerPaymentManager', () => {
         await vi.waitFor(() => expect(needAuth).toHaveBeenCalledOnce());
 
         await mgr.checkTimeouts();
-        expect(settle.mock.calls.map((call) => call[2])).toEqual([500_000n]);
+        expect(settle).not.toHaveBeenCalled();
         const auth = await signAuth(channelId, 600_000n);
         await mgr.handleSpendingAuth(buyerIdentity.peerId, auth, mux);
 
@@ -4325,83 +4307,6 @@ describe('SellerPaymentManager', () => {
         advance(13 * HOUR);
         await mgr.checkTimeouts();
         expect(close.mock.calls.map((call) => call.slice(1))).toEqual([[channelId, 600_000n, auth.metadata, auth.spendingAuthSig]]);
-      });
-
-      it.each([['before', SIGNED], ['after', 0n]])('leaves the close to a returning buyer whose close request waits for its last chain read, a settle landing %s that read', async (_, settled) => {
-        const channelId = makeChannelId(65);
-        const { mgr, onChain, getSession, settle, close } = await restartWithIdleChannel(channelId, 13 * HOUR);
-        let answer!: () => void;
-        getSession.mockImplementationOnce(() => new Promise((resolve) => { answer = () => resolve(onChain({ settled })); }));
-        close.mockResolvedValueOnce('0xclose-hash').mockRejectedValue(new Error('ChannelNotActive'));
-        const closing = mgr.handleCloseChannelRequest(buyerIdentity.peerId, { version: 1, channelId }, mux);
-        await vi.waitFor(() => expect(answer).toBeDefined());
-        // A second request that is turned down must not end the first one's protection.
-        mgr.beginBillableRequest(buyerIdentity.peerId);
-        expect(await mgr.handleCloseChannelRequest(buyerIdentity.peerId, { version: 1, channelId }, mux)).toMatchObject({ code: 'busy' });
-        mgr.endBillableRequest(buyerIdentity.peerId);
-
-        await mgr.checkTimeouts();
-        expect(settle).toHaveBeenCalledOnce();
-        answer();
-
-        expect(await closing).toMatchObject({ status: 'closed', finalAmount: SIGNED.toString() });
-        expect(close.mock.calls.map((call) => call.slice(1))).toEqual([[channelId, SIGNED, metadata, '0xdead']]);
-      });
-
-      it.each([
-        ['signed less than it was served', { authMax: '500000' }],
-        ['signed nothing, on a channel past its deadline', { authMax: '0', latestSpendingAuthSig: null, deadline: Math.floor(Date.now() / 1000) - 60 }],
-      ])('does not close under a buyer that disconnected, %s, and is back to close the channel', async (_, seed) => {
-        const channelId = makeChannelId(68);
-        const { mgr, close } = await restartWithIdleChannel(channelId, 0, {
-          seed: { tokensDelivered: '600000', ...seed }, config: { settleOnDisconnect: false },
-        });
-        mgr.onBuyerDisconnect(buyerIdentity.peerId);
-        const needAuth = vi.spyOn(mux, 'sendNeedAuth');
-        const closing = mgr.handleCloseChannelRequest(buyerIdentity.peerId, { version: 1, channelId }, mux);
-        await vi.waitFor(() => expect(needAuth).toHaveBeenCalledOnce());
-
-        await mgr.checkTimeouts();
-        const auth = await signAuth(channelId, 600_000n);
-        await mgr.handleSpendingAuth(buyerIdentity.peerId, auth, mux);
-
-        expect(await closing).toMatchObject({ status: 'closed', finalAmount: '600000' });
-        expect(close.mock.calls.map((call) => call.slice(1))).toEqual([[channelId, 600_000n, auth.metadata, auth.spendingAuthSig]]);
-      });
-
-      it('settles the signed amount once when no signature comes, and closes at a later check', async () => {
-        const channelId = makeChannelId(67);
-        const { mgr, onChain, getSession, settle, close } = await restartWithIdleChannel(channelId, 13 * HOUR, {
-          seed: { authMax: '500000', tokensDelivered: '600000' },
-        });
-        vi.useRealTimers();
-        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-        const needAuth = vi.spyOn(mux, 'sendNeedAuth');
-        const closing = mgr.handleCloseChannelRequest(buyerIdentity.peerId, { version: 1, channelId }, mux);
-        await vi.waitFor(() => expect(needAuth).toHaveBeenCalledOnce());
-
-        await mgr.checkTimeouts();
-        expect(settle.mock.calls.map((call) => call.slice(1))).toEqual([[channelId, 500_000n, metadata, '0xdead']]);
-        getSession.mockImplementation(async () => onChain({ settled: 500_000n }));
-        await mgr.checkTimeouts();
-        expect(settle).toHaveBeenCalledOnce();
-        expect(close).not.toHaveBeenCalled();
-        await vi.advanceTimersByTimeAsync(5_000);
-        expect(await closing).toMatchObject({ code: 'pending_auth' });
-
-        await mgr.checkTimeouts();
-        expect(settle).toHaveBeenCalledOnce();
-        expect(close.mock.calls.map((call) => call.slice(1))).toEqual([[channelId, 500_000n, metadata, '0xdead']]);
-      });
-
-      it('closes an idle channel after a close request on it failed', async () => {
-        const channelId = makeChannelId(66);
-        const { mgr, getSession, close } = await restartWithIdleChannel(channelId, 13 * HOUR);
-        getSession.mockRejectedValueOnce(new Error('rpc down'));
-        expect(await mgr.handleCloseChannelRequest(buyerIdentity.peerId, { version: 1, channelId }, mux)).toMatchObject({ code: 'close_failed' });
-
-        await mgr.checkTimeouts();
-        expect(close).toHaveBeenCalledOnce();
       });
 
       it('does not repeat a failed settle of the session tracker\'s timer, but settles a higher amount after its own idle time', async () => {

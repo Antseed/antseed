@@ -409,8 +409,6 @@ export class SellerPaymentManager {
   private readonly _blockedChannels = new Set<string>();
   /** channelId -> close waiting for in-flight requests (closeSessionWhenIdle). */
   private readonly _idleCloses = new Map<string, Promise<void>>();
-  /** buyerPeerId -> its close requests being handled (handleCloseChannelRequest). */
-  private readonly _closeRequests = new Map<string, number>();
   /** Channels with an idle settle() in flight. */
   private readonly _idleSettles = new Set<string>();
   /** channelId -> last idle settle attempt: a failing one is retried once per settle timeout. */
@@ -2872,10 +2870,8 @@ export class SellerPaymentManager {
    * - settleOnly=false (default): calls close() — charges buyer, credits seller, ends channel.
    * - settleOnly=true: calls settle() — charges buyer, credits seller, keeps channel open
    *   for future requests. No cleanup is performed so the session can resume.
-   * - onlyIfIdle: does not close while a request is being served or the buyer is
-   *   settling up (_closeMustWait), which means the channel is not idle.
-   *   Finishing that request re-arms the idle timers, and the periodic check
-   *   closes a channel its buyer left after all.
+   * - onlyIfIdle: does nothing while a request is being served, which means the
+   *   channel is not idle. Finishing that request re-arms the idle timers.
    */
   async settleSession(buyerPeerId: string, { cleanupOnFailure = false, settleOnly = false, onlyIfIdle = false } = {}): Promise<void> {
     if (onlyIfIdle && this.hasInFlightRequests(buyerPeerId)) return;
@@ -2902,7 +2898,6 @@ export class SellerPaymentManager {
       await this._settleIdleChannel(channelId);
       return;
     }
-    if (onlyIfIdle && this._closeMustWait(buyerPeerId, channelId)) return;
 
     const retries = this._closeRetryCount.get(channelId) ?? 0;
     if (retries >= SellerPaymentManager.MAX_CLOSE_RETRIES) {
@@ -3044,10 +3039,9 @@ export class SellerPaymentManager {
 
     const settleOnDisconnect = this._config.settleOnDisconnect ?? true;
 
-    // A request still being served has yet to record its spend on this channel,
-    // and a higher signature may still be on its way into it (_closeMustWait):
+    // A request still being served has yet to record its spend on this channel:
     // keep it, and let the timeout checker close it once that is done.
-    if (settleOnDisconnect && !this.hasInFlightRequests(buyerPeerId) && !this._closeMustWait(buyerPeerId, session.sessionId)) {
+    if (settleOnDisconnect && !this.hasInFlightRequests(buyerPeerId)) {
       const accepted = this._acceptedCumulative.get(session.sessionId) ?? 0n;
       if (accepted > 0n) {
         debugLog(`[SellerPayment] Buyer ${buyerPeerId.slice(0, 12)}... disconnected — closing channel immediately`);
@@ -3114,10 +3108,9 @@ export class SellerPaymentManager {
 
         // Requests still being served bill this channel: a later pass closes it.
         if (this.hasInFlightRequests(channel.peerId)) continue;
-        const closeMustWait = this._closeMustWait(channel.peerId, channel.sessionId);
 
         // If we have auths and the buyer is disconnected, try to close
-        if (accepted > 0n && buyerDisconnected && !closeMustWait) {
+        if (accepted > 0n && buyerDisconnected) {
           debugLog(`[SellerPayment] Channel ${channel.sessionId.slice(0, 18)}... buyer disconnected — attempting close`);
           await this.settleSession(channel.peerId);
           continue;
@@ -3133,7 +3126,7 @@ export class SellerPaymentManager {
         // on-chain settled amount. The contract skips signature verification
         // when finalAmount == settled, so this safely cleans up zombie
         // channels without claiming any unproven spend.
-        if (accepted === 0n && (buyerDisconnected || hydratedZeroAuthExpired) && nowSecs > channel.deadline && !closeMustWait) {
+        if (accepted === 0n && (buyerDisconnected || hydratedZeroAuthExpired) && nowSecs > channel.deadline) {
           if (onChainState.status !== 'active') {
             // 'unknown' means the RPC returned partial data. Evict locally
             // rather than risking a close() against an ambiguous channel.
@@ -3155,11 +3148,6 @@ export class SellerPaymentManager {
     await this._retryTimedOutCloses();
   }
 
-  /** The buyer is settling up: it was asked for a higher signature, or is closing the channel itself. A background close would cut that short. */
-  private _closeMustWait(buyerPeerId: string, channelId: string): boolean {
-    return this._acceptedWaiters.has(channelId) || this._closeRequests.has(buyerPeerId);
-  }
-
   /**
    * Idle settle and idle close for a paid channel, judged from the stored
    * channel: `updatedAt` moves only with buyer auths and recorded spend, and
@@ -3171,12 +3159,12 @@ export class SellerPaymentManager {
   private async _settleOrCloseIdleChannel(channel: StoredChannel, onChainSettled: bigint): Promise<void> {
     const { sessionId: channelId, peerId } = channel;
     // Payment work running on the channel can settle or raise the signed amount (a buyer's higher auth waits for
-    // the reserve refresh): a later pass uses its outcome.
+    // the reserve refresh, or a returning buyer was just asked for one): a later pass uses its outcome.
     if (this._idleCloses.has(channelId) || this._closingChannels.has(channelId)
-      || this._topUpsRunning.has(channelId) || this._reserveRefreshes.has(channelId)) return;
+      || this._topUpsRunning.has(channelId) || this._reserveRefreshes.has(channelId)
+      || this._acceptedWaiters.has(channelId)) return;
     const idleMs = Date.now() - channel.updatedAt;
-    // Only the close waits: a settle leaves the channel open, and a buyer that keeps retrying can't hold back what it signed.
-    if (!this._closeMustWait(peerId, channelId) && idleMs >= (this._config.closeIdleMs ?? DEFAULT_CLOSE_IDLE_MS)) {
+    if (idleMs >= (this._config.closeIdleMs ?? DEFAULT_CLOSE_IDLE_MS)) {
       if (this._getSettleParams(channelId).amount < onChainSettled) {
         // The stored auth can't be submitted below the settled amount. One at that amount still goes along
         // (settleSession): a colony pool pays its workers from it.
@@ -3696,21 +3684,6 @@ export class SellerPaymentManager {
    * copy the buyer attaches.
    */
   async handleCloseChannelRequest(
-    buyerPeerId: string,
-    payload: CloseChannelRequestPayload,
-    paymentMux: PaymentMux,
-  ): Promise<CloseChannelResultPayload> {
-    this._closeRequests.set(buyerPeerId, (this._closeRequests.get(buyerPeerId) ?? 0) + 1);
-    try {
-      return await this._handleCloseChannelRequestInner(buyerPeerId, payload, paymentMux);
-    } finally {
-      const others = this._closeRequests.get(buyerPeerId)! - 1;
-      if (others > 0) this._closeRequests.set(buyerPeerId, others);
-      else this._closeRequests.delete(buyerPeerId);
-    }
-  }
-
-  private async _handleCloseChannelRequestInner(
     buyerPeerId: string,
     payload: CloseChannelRequestPayload,
     paymentMux: PaymentMux,
