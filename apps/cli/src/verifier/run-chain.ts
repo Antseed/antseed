@@ -11,7 +11,7 @@ import {
 import { eventCachePath, sharedEventCache, type RawV2EventSource } from './event-cache.js'
 import type { AuditCheckId } from './audit-checks.js'
 import type { ReportEvent } from './pending-confirmations.js'
-import { billingCheckFlags, modelCheckFlag } from './publish/projection.js'
+import { billingCheckFlags, modelCheckFlag, raisedBillingFlags } from './publish/projection.js'
 import { asServiceAudited, asServiceBillingAudited, billingReportEvent } from './publish/v2-common.js'
 import type { RecordedStatus } from './submission-delta.js'
 import { normalized } from './utils.js'
@@ -56,6 +56,8 @@ export interface V2ReportSource {
   requiredDiffReports(): Promise<number>
   /** The contract's check bits a test's flag can stand for, 0 for a test it has none for (`PublishedFlagReader`). */
   checkFlags(check: AuditCheckId): number
+  /** The bits a flagged test of published evidence really raised, where its tests can stand for several (`PublishedFlagReader`). */
+  raisedFlags?(check: AuditCheckId, billingFindings: readonly string[]): number
   /** Auditors that can confirm this contract's reports now, and each one's payout address at the epoch. */
   confirmationRoster(): Promise<{ auditors: string[]; payoutByAuditor: Map<string, string> }>
   /** Who `auditor`'s reports of the epoch count for. */
@@ -243,6 +245,7 @@ export function v2BillingSource(suite: VerificationV2Suite, epoch: bigint, optio
     },
     requiredDiffReports: () => billing.requiredFaultReports(),
     checkFlags: billingCheckFlags,
+    raisedFlags: raisedBillingFlags,
     confirmationRoster: async () => {
       const auditors = await v2Roster(suite, epoch, AUDITOR_ROLE.BILLING)
       return { auditors, payoutByAuditor: await v2Payouts(suite, epoch, auditors) }

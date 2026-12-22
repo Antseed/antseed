@@ -441,7 +441,8 @@ export async function prepareModelAudits(input: {
    * on-chain guards on the rows chosen. Null when none of the contract's tests ran for the result: it stands for
    * nothing there and never takes a seller's row.
    */
-  projectCandidate?: (input: ResultReadings) => { verdict: VerifierVerdict; flaggedBy: AuditCheckId[]; passedBy: AuditCheckId[] } | null
+  projectCandidate?: (input: ResultReadings) => 
+    Pick<SameCheckCandidate, 'faultFlags' | 'unjudgedFlags'> & { verdict: VerifierVerdict; flaggedBy: AuditCheckId[]; passedBy: AuditCheckId[] } | null
   /** With `projectCandidate`, the tests that contract has a check bit for: a result confirms its reports by those alone. */
   checkFlags?: (check: AuditCheckId) => number
   /** Added to each evidence file's name, so two contracts' audits of one run never share a file. */

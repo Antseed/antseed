@@ -454,7 +454,10 @@ async function prepareEpoch(input: SubmitV2Input, of: {
         }
         const projection = projectBilling({ readings: readings.readings, billing: readings.billing, confirming: readings.confirming, checks })
         // No billing test ran for the result: there is nothing to judge it by, and it never takes a seller's row.
-        return projection.verdict === null ? null : { verdict: projection.verdict, flaggedBy: projection.flaggedBy, passedBy: projection.passedBy }
+        return projection.verdict === null ? null : {
+          verdict: projection.verdict, flaggedBy: projection.flaggedBy, passedBy: projection.passedBy,
+          faultFlags: projection.fault, unjudgedFlags: projection.unjudged,
+        }
       },
       checkFlags: source.checkFlags,
       ...(billing ? { evidenceSuffix: BILLING_EVIDENCE_SUFFIX } : {}),

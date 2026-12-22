@@ -79,6 +79,14 @@ export function billingCheckFlags(check: AuditCheckId): number {
   }
 }
 
+/**
+ * The bits one flagged test really raised, given the billing test's accusations (`diffFindings`): what a published report's
+ * evidence proves, where `billingCheckFlags` says only what it could stand for.
+ */
+export function raisedBillingFlags(check: AuditCheckId, diffFindings: readonly string[]): number {
+  return raisedBillingBits({ readings: [{ check, subject: 'billing', outcome: 'flag' }], billing: { diffFindings: [...diffFindings], findings: [] } })
+}
+
 export interface BillingProjection {
   /** The billing audits' verdict value (`BILLING_VERDICT`), or null when nothing about the seller's billing was judged. */
   verdict: VerifierVerdict | null

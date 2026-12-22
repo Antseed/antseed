@@ -935,6 +935,16 @@ test('a billing confirmation offered beside the seller\'s latest result answers 
   assert.deepEqual(results.map((row) => [row.agentId, row.confirmation?.auditor, row.confirmation?.sameCheck]), [['2', first.address, 'billing']])
 })
 
+test('a billing confirmation that raised another bit than the waiting FAULT never takes the place of a result that confirms it', async (t) => {
+  const { base, overbilled, confirming, submit } = await waitingBillingFault(t)
+  // The confirmation found impossible cache use, which is not what the FAULT names; the latest result found the input overbilled too.
+  const otherBit: FixtureAudit = { ...base, verdict: 'DIFF', questionsVerdict: 'SAME', auditSalt: 'report', offeredAsAlternate: true, ...confirming }
+  otherBit.billing = await signedBilling({ audit: otherBit, behaviour: { protocols: ['anthropic-messages'], cache: 'blind' } })
+  const { mock, dropped } = await submit([await overbilled(), otherBit])
+  assert.deepEqual(billingRows(mock.billingCalls), [[7n, [[2n, BILLING_VERDICT.FAULT, INPUT_OVERBILL]]]])
+  assert.deepEqual(dropped.filter((row) => row.audit === 'billing'), [])
+})
+
 test('an offered result no billing test ran for never takes the place of the seller\'s latest billing result', async (t) => {
   const { base, overbilled, confirming, submit } = await waitingBillingFault(t)
   // The latest result is a first look that flags the same check; an older attempt at the report never reached the billing test.
