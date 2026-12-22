@@ -3165,9 +3165,10 @@ export class SellerPaymentManager {
     if (this._idleCloses.has(channelId) || this._closingChannels.has(channelId)
       || this._topUpsRunning.has(channelId) || this._reserveRefreshes.has(channelId)) return;
     const idleMs = Date.now() - channel.updatedAt;
-    if (idleMs >= (this._config.closeIdleMs ?? DEFAULT_CLOSE_IDLE_MS)) {
-      // The buyer is back: it was asked for a higher signature, or is closing the channel itself.
-      if (this._acceptedWaiters.has(channelId) || this._closeRequests.has(peerId)) return;
+    // The buyer is back: it was asked for a higher signature, or is closing the channel itself. Only the close waits
+    // for that: a settle leaves the channel open, and a buyer that keeps retrying can't hold back what it signed.
+    const buyerIsBack = this._acceptedWaiters.has(channelId) || this._closeRequests.has(peerId);
+    if (!buyerIsBack && idleMs >= (this._config.closeIdleMs ?? DEFAULT_CLOSE_IDLE_MS)) {
       if (this._getSettleParams(channelId).amount < onChainSettled) {
         // The stored auth can't be submitted below the settled amount. One at that amount still goes along
         // (settleSession): a colony pool pays its workers from it.

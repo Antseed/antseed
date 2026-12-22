@@ -4276,7 +4276,7 @@ describe('SellerPaymentManager', () => {
 
       it('leaves the close to a returning buyer that is asked for its latest signature', async () => {
         const channelId = makeChannelId(63);
-        const { mgr, close } = await restartWithIdleChannel(channelId, 13 * HOUR, {
+        const { mgr, settle, close } = await restartWithIdleChannel(channelId, 13 * HOUR, {
           seed: { authMax: '500000', tokensDelivered: '600000' },
         });
         const needAuth = vi.spyOn(mux, 'sendNeedAuth');
@@ -4284,6 +4284,7 @@ describe('SellerPaymentManager', () => {
         await vi.waitFor(() => expect(needAuth).toHaveBeenCalledOnce());
 
         await mgr.checkTimeouts();
+        expect(settle.mock.calls.map((call) => call[2])).toEqual([500_000n]);
         const auth = await signAuth(channelId, 600_000n);
         await mgr.handleSpendingAuth(buyerIdentity.peerId, auth, mux);
 
@@ -4308,11 +4309,11 @@ describe('SellerPaymentManager', () => {
         expect(close.mock.calls.map((call) => call.slice(1))).toEqual([[channelId, 600_000n, auth.metadata, auth.spendingAuthSig]]);
       });
 
-      it('leaves the close to a returning buyer whose close request waits for its last chain read', async () => {
+      it.each([['before', SIGNED], ['after', 0n]])('leaves the close to a returning buyer whose close request waits for its last chain read, a settle landing %s that read', async (_, settled) => {
         const channelId = makeChannelId(65);
-        const { mgr, onChain, getSession, close } = await restartWithIdleChannel(channelId, 13 * HOUR);
+        const { mgr, onChain, getSession, settle, close } = await restartWithIdleChannel(channelId, 13 * HOUR);
         let answer!: () => void;
-        getSession.mockImplementationOnce(() => new Promise((resolve) => { answer = () => resolve(onChain()); }));
+        getSession.mockImplementationOnce(() => new Promise((resolve) => { answer = () => resolve(onChain({ settled })); }));
         close.mockResolvedValueOnce('0xclose-hash').mockRejectedValue(new Error('ChannelNotActive'));
         const closing = mgr.handleCloseChannelRequest(buyerIdentity.peerId, { version: 1, channelId }, mux);
         await vi.waitFor(() => expect(answer).toBeDefined());
@@ -4322,11 +4323,34 @@ describe('SellerPaymentManager', () => {
         mgr.endBillableRequest(buyerIdentity.peerId);
 
         await mgr.checkTimeouts();
+        expect(settle).toHaveBeenCalledOnce();
         answer();
 
         expect(await closing).toMatchObject({ status: 'closed', finalAmount: SIGNED.toString() });
-        expect(close).toHaveBeenCalledOnce();
+        expect(close.mock.calls.map((call) => call.slice(1))).toEqual([[channelId, SIGNED, metadata, '0xdead']]);
       });
+
+      it('settles the signed amount once when no signature comes, and closes at a later check', async () => {
+        const channelId = makeChannelId(67);
+        const { mgr, onChain, getSession, settle, close } = await restartWithIdleChannel(channelId, 13 * HOUR, {
+          seed: { authMax: '500000', tokensDelivered: '600000' },
+        });
+        const needAuth = vi.spyOn(mux, 'sendNeedAuth');
+        const closing = mgr.handleCloseChannelRequest(buyerIdentity.peerId, { version: 1, channelId }, mux);
+        await vi.waitFor(() => expect(needAuth).toHaveBeenCalledOnce());
+
+        await mgr.checkTimeouts();
+        expect(settle.mock.calls.map((call) => call.slice(1))).toEqual([[channelId, 500_000n, metadata, '0xdead']]);
+        getSession.mockImplementation(async () => onChain({ settled: 500_000n }));
+        await mgr.checkTimeouts();
+        expect(settle).toHaveBeenCalledOnce();
+        expect(close).not.toHaveBeenCalled();
+        expect(await closing).toMatchObject({ code: 'pending_auth' });
+
+        await mgr.checkTimeouts();
+        expect(settle).toHaveBeenCalledOnce();
+        expect(close.mock.calls.map((call) => call.slice(1))).toEqual([[channelId, 500_000n, metadata, '0xdead']]);
+      }, 10_000);
 
       it('closes an idle channel after a close request on it failed', async () => {
         const channelId = makeChannelId(66);
