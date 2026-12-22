@@ -356,20 +356,45 @@ describe('agent loop usage of a complete answer', () => {
   ]);
   const flatResponses = sse([['response.completed', { type: 'response.completed', id: 'resp_1', status: 'completed', output: mixedItems, usage: USAGE }]]);
 
+  // An upstream can repeat the request in its events, and with it the agent's own prompt and tools.
+  const ECHO = '"instructions":"SECRET persona","tools":[{"type":"function","name":"antseed_load_knowledge","description":"SECRET catalog"}],';
+  const echoing = (body: string) => body.replace(/"usage":\{(?!.*"usage":\{)/s, `${ECHO}$&`);
+
   it.each<[name: string, format: Format, first: string, mixed: string]>([
     ['chat, usage before the tools', 'chat', chatSse(false, CHAT), mixedChat(true, 'before')],
-    ['chat, usage in the finish chunk', 'chat', chatSse(false, CHAT), mixedChat(false, 'finish')],
-    ['chat, usage at the end', 'chat', chatSse(false, CHAT), mixedChat(false, 'end')],
-    ['messages', 'anthropic', anthropicSse(false, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 }), mixedMessages],
-    ['responses', 'responses', responsesSse(false, USAGE), mixedResponses],
-    ['responses, output at the top level', 'responses', responsesSse(false, USAGE), flatResponses],
+    ['chat, usage in the finish chunk', 'chat', chatSse(false, CHAT), echoing(mixedChat(false, 'finish'))],
+    ['chat, usage at the end', 'chat', chatSse(false, CHAT), echoing(mixedChat(false, 'end'))],
+    ['messages', 'anthropic', anthropicSse(false, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 }), echoing(mixedMessages)],
+    ['responses', 'responses', responsesSse(false, USAGE), echoing(mixedResponses)],
+    ['responses, output at the top level', 'responses', responsesSse(false, USAGE), echoing(flatResponses)],
   ])('an answer that mixes a buyer tool with an agent tool costs every call and ends once (%s)', async (_name, format, first, mixed) => {
     const { received, text, ends, returned } = await stream(scriptedProvider([first, mixed], { chunkBytes: 37 }), format);
     expect(cost(received, format)).toBe(CHAT_COST);
     expect(ends).toBe(1);
-    expect(text).not.toContain('antseed_');
+    expect(text).not.toMatch(/antseed_|SECRET/);
     expect(decoder.decode(returned)).toBe(text);
     if (format !== 'chat') expect(text).toContain('buyer_tool');
+  });
+
+  it.each(['nested', 'flat'])('Responses events that repeat the agent\'s prompt and tools show the buyer neither (%s)', async (shape) => {
+    const echoed = (last: boolean) => {
+      const body = responsesSse(last, USAGE).replaceAll('"object":"response",', `"object":"response",${ECHO}`);
+      return shape === 'nested' ? body : body.replace(/"response":\{(.*)\}\}/g, '$1}');
+    };
+    const { received, text, returned } = await stream(scriptedProvider([echoed(false), echoed(true)]), 'responses');
+    expect(text).not.toMatch(/antseed_|SECRET/);
+    expect(decoder.decode(returned)).toBe(text);
+    expect(text).toContain(ANSWER);
+    expect(cost(received, 'responses')).toBe(CHAT_COST);
+    // A single call is hidden as before, and so is its returned body.
+    expect(decoder.decode((await stream(scriptedProvider([echoed(true)]), 'responses')).returned)).toBe('');
+  });
+
+  it('a Responses completion typed by its event name alone is totalled', async () => {
+    const answer = responsesSse(true, USAGE).replace('"type":"response.completed",', '');
+    const { received, text } = await stream(scriptedProvider([responsesSse(false, USAGE), answer]), 'responses');
+    expect(cost(received, 'responses')).toBe(CHAT_COST);
+    expect(text.match(/event: response\.completed/g)).toHaveLength(1);
   });
 });
 
@@ -495,7 +520,8 @@ describe('agent loop usage of an irregular loop', () => {
   const messagesAnswer = anthropicSse(true, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 });
 
   it.each<[name: string, format: Format, bodies: string[], price: number | null]>([
-['an event after the last readable usage report is not valid JSON', 'chat', [chatCall, chatAnswer.replace('"finish_reason":"stop"}],"usage":null', `"finish_reason":"stop"}],${oneUsage}`).replace('"choices":[],"usage":{', '"choices":[],"usage":\ndata: garbage{')], 3300],
+['one of two chat choices is cut off', 'chat', [chatCall, sse([[null, { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: chatUsage }], [null, { choices: [{ index: 1, delta: { content: 'cut' }, finish_reason: null }], usage: null }]])], 3300],
+    ['an event after the last readable usage report is not valid JSON', 'chat', [chatCall, chatAnswer.replace('"finish_reason":"stop"}],"usage":null', `"finish_reason":"stop"}],${oneUsage}`).replace('"choices":[],"usage":{', '"choices":[],"usage":\ndata: garbage{')], 3300],
     ['the answer reports no usage (chat)', 'chat', [chatCall, chatSse(true, null)], null],
     ['the answer reports empty usage (responses)', 'responses', [responsesCall, responsesSse(true, {})], 0],
     ['a tool round reports no usage (responses)', 'responses', [responsesCall, responsesSse(false, {}), responsesSse(true, usage)], 3300],
@@ -551,6 +577,20 @@ describe('agent loop usage of an irregular loop', () => {
 });
 
 describe('agent loop pass-through', () => {
+  it.each([['the loop', undefined], ['the call after the last allowed round', 0]])('events in the start callback are part of the returned stream (%s)', async (_name, maxIterations) => {
+    const [first, ...rest] = STREAMS.chat[2]!.split(/(?<=\n\n)/);
+    const inner = scriptedProvider([]);
+    inner.handleRequestStream = async (req, callbacks) => {
+      const start = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: encoder.encode(first) };
+      callbacks.onResponseStart(start);
+      callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(rest.join('')), done: true });
+      return { ...start, body: encoder.encode(STREAMS.chat[2]) };
+    };
+    const { text, returned } = await stream(inner, 'chat', maxIterations);
+    expect(text).toBe(rest.join(''));
+    expect(decoder.decode(returned)).toBe(STREAMS.chat[2]);
+  });
+
   it('a request answered in one call is passed through byte for byte', async () => {
     const { received, returned } = await stream(scriptedProvider([STREAMS.anthropic[2]!], { chunkBytes: 37 }), 'anthropic');
     expect(decoder.decode(received)).toBe(STREAMS.anthropic[2]);

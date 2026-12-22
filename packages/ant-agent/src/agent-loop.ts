@@ -293,6 +293,12 @@ export async function runAgentLoopStream(
   const sent: Uint8Array[] = [];
   let headersSent = false;
   let messageStartSent = false;
+  const onResponseStart = (res: SerializedHttpResponse): void => {
+    if (headersSent) return;
+    headersSent = true;
+    sent.push(res.body);
+    callbacks.onResponseStart(res);
+  };
 
   for (let i = 0; i < maxIterations; i++) {
     debugLog(`${reqTag}: stream iteration ${i + 1}/${maxIterations}`);
@@ -330,12 +336,7 @@ export async function runAgentLoopStream(
     };
     try {
       streamResponse = await inner.handleRequestStream!(augReq, {
-        onResponseStart: (res) => {
-          if (!headersSent) {
-            callbacks.onResponseStart(res);
-            headersSent = true;
-          }
-        },
+        onResponseStart,
         onResponseChunk: (chunk) => {
           // Once suppression starts, drop everything of this iteration, including the provider's done chunk.
           if (suppressingChunks) return;
@@ -418,11 +419,7 @@ export async function runAgentLoopStream(
     end.event(event);
   };
   const response = await inner.handleRequestStream!(finalReq, {
-    onResponseStart: (res) => {
-      if (!headersSent) {
-        callbacks.onResponseStart(res);
-      }
-    },
+    onResponseStart,
     onResponseChunk: (chunk) => {
       forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { end.marker(c); });
     },
