@@ -959,11 +959,10 @@ function signedRetry(
 /** Whether a judgement rests on a reference only the crowd can back: the check then asks the model's other sellers. */
 export function billingNeedsCrowd(judgement: Pick<BillingJudgement, 'findings' | 'fixedPrefix'>): boolean {
   const prefix = judgement.fixedPrefix
-  // A prefix within the full-edit read whose first-call reads are either stable or partial hits on a shared host
-  // prefix stays allowed whatever the crowd says, and so does a stable prefix whose only full-edit observation a
-  // retry took away.
-  const settled = (prefix.boundedByFullEdit === true && prefix.stableAcrossSessions !== null)
-    || (prefix.fullEditRetried === true && prefix.stableAcrossSessions === true)
+  // A prefix that fits every prompt stays allowed whatever the crowd says; so do reads
+  // the same in every session within the full-edit read, or whose only full-edit observation a retry took away.
+  const settled = prefix.fitsEveryPrompt === true
+    || (prefix.stableAcrossSessions === true && (prefix.boundedByFullEdit === true || prefix.fullEditRetried === true))
   return judgement.findings.some((finding) => finding.code === 'REFERENCE_NOT_BACKED')
     || (prefix.status === 'unverified' && prefix.coveredByExtraInput === false && !settled)
 }
@@ -2168,7 +2167,7 @@ export function isBillingRecord(value: unknown): value is BillingV1 {
 
 /** An unverified prefix billed as no extra input, with the given conditions, for `needsCrowd`. */
 function sampleCrowdNeed(
-  conditions: Pick<FixedPrefixExoneration, 'boundedByFullEdit' | 'stableAcrossSessions' | 'fullEditRetried'>,
+  conditions: Pick<FixedPrefixExoneration, 'boundedByFullEdit' | 'stableAcrossSessions' | 'fullEditRetried' | 'fitsEveryPrompt'>,
   findings: BillingFindingCode[] = [],
 ): Pick<BillingJudgement, 'findings' | 'fixedPrefix'> {
   return {
@@ -2182,7 +2181,7 @@ function sampleCrowdNeed(
 
 const SAMPLE_CROWD_NEEDS: ReadonlyArray<Pick<BillingJudgement, 'findings' | 'fixedPrefix'>> = [
   sampleCrowdNeed({ boundedByFullEdit: true, stableAcrossSessions: true }),
-  sampleCrowdNeed({ boundedByFullEdit: true, stableAcrossSessions: false }),
+  sampleCrowdNeed({ boundedByFullEdit: false, stableAcrossSessions: false, fitsEveryPrompt: true }),
   sampleCrowdNeed({ boundedByFullEdit: null, stableAcrossSessions: true, fullEditRetried: true }),
   sampleCrowdNeed({ boundedByFullEdit: true, stableAcrossSessions: null }),
   sampleCrowdNeed({ boundedByFullEdit: null, stableAcrossSessions: true }),

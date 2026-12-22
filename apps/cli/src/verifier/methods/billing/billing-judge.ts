@@ -391,6 +391,8 @@ export interface FixedPrefixExoneration {
    * only when true.
    */
   fullEditRetried?: true
+  /** The largest read fits every prompt that would share it: the prefix is allowed whatever the crowd says. Present only when true. */
+  fitsEveryPrompt?: true
 }
 
 export type OutputSkip = 'failed' | 'unfinished' | 'no-visible-text' | 'hidden-reasoning' | 'reasoning-unsuppressed'
@@ -541,6 +543,20 @@ function sentBefore(call: BillingCanaryCall, usage: BillingCallUsage): number {
   return Math.max(usage.totalInput, reference(call) ?? 0)
 }
 
+/**
+ * Whether the seller's input totals leave something out: one of its calls bills less than its prompt holds. Which part it
+ * leaves out (cache writes or reads, with a fixed prompt of its own among them) is unknown, and on another call that
+ * prompt can hide the gap. So its totals say nothing of how much of an earlier prompt a cache could hold, and no read is
+ * held against them (`READ_ABOVE_PREFIX`, `READ_PAST_EDIT`). It bills less than it could; a read above everything sent on
+ * its own call, and overbilling, are still judged.
+ */
+function leavesInputOut(sessions: readonly BillingCanarySession[], rule: BillingRule): boolean {
+  return sessions.some((session) => ordered(session).some(({ call, usage }) => {
+    const ref = reference(call)
+    return usage !== null && ref !== null && usage.totalInput < ref && !withinLine(usage.totalInput, ref, rule)
+  }))
+}
+
 /** A session's calls in order, each with its usage when answered. */
 function ordered(session: BillingCanarySession): Array<{ call: BillingCanaryCall; usage: BillingCallUsage | null }> {
   return [...session.calls].sort((a, b) => a.call - b.call).map((call) => ({ call, usage: usageOf(call) }))
@@ -618,34 +634,23 @@ export interface FixedPrefixObservation {
  * prefix is allowed and no FIRST_CALL_READ is made) if (i) and (ii) both hold, or if the reference is not backed by the
  * crowd: a reference that read its own host's prompt cold says nothing about a prefix every session reads the same.
  *
- * Partial hits on a fixed prefix (shared host prefix or seller-only preamble): a cache can serve a fixed prefix in part
- * on one call and in full on another, so first-call reads are allowed (the prefix being the full-edit read) when a fresh
- * full-edit read above the threshold bounds every one of them (i) and is possible (at most what was sent on every first
- * call, on the full-edit call itself and on the earlier call it edits: a prefix every first call shares is no longer
- * than any of them). For a seller-only preamble (`coveredByExtraInput === true`), whether opener reads are equal or
- * unequal, when every first call and the full-edit call bill enough extra input over the reference's count to cover the
- * full-edit read within the prompt tolerance, the prefix is the full-edit read (`exonerated`, keeping input-overbilling
- * findings independent); insufficient extra input falls back to `min(reads, full-edit read)` for stable reads. For a
- * shared host prefix (`coveredByExtraInput === false`), first-call reads (whether equal or differing across sessions)
- * use the full-edit read (`unverified`) when neither the first calls nor the full-edit call bill input over the
- * reference's count beyond the prompt tolerance. A first-call read above the full-edit read
- * plus slack, no fresh full-edit read to bound it, an impossible full-edit read, or extra input that neither stays
- * within the reference's count nor covers the full-edit read keeps the rule above. With no read above the threshold, a
- * full-edit read billed as extra input is a prefix too, and otherwise the prefix is the largest fresh first-call or
- * full-edit read up to the threshold.
+ * Before any of that, partial hits. A cache hit is only a lower bound on what the cache held: a fixed prefix every
+ * prompt starts with can be read in full on one call, in part on another and not at all on a third, first calls and the
+ * full-edit call alike. So neither a smaller full-edit read nor a missed one is evidence against a larger first-call
+ * read. The largest read of them all is the prefix when it fits every prompt that would share it: each first call, the
+ * full-edit call, the earlier call that one edits, and the part each other edit left unchanged as the reference counts it
+ * (`keptLimit`: a shared prefix is inside it). When every first call and the full-edit call bill enough input over the
+ * reference's count to cover it, it is a prompt of the seller's own (`exonerated`), else one of a host the reference may
+ * share (`unverified`), backed or not (`fitsEveryPrompt`); whether the input is overbilled is judged on its own. The
+ * three conditions are left for a read larger than one of those prompts, which no shared prefix explains.
  *
  * A full-edit call that was answered only on a retry is no observation (`fullEditRetried`): its read may be what its own
  * earlier try cached. Then (i) is unknown because of the retry, not because of the seller, and reads stable across
  * sessions with only (iii) failing stay `unverified` even with a backed reference: the crowd backs the reference's total
  * count, not what the host cached.
  *
- * A known limit, kept on purpose: a host prompt the reference counts but never reports as cached on any of its asks,
- * which the seller's host cache misses on a fresh full-edit call or on two of the three first calls, leaves (i) or (ii)
- * unknown with (iii) failing, and with a backed reference that is `failed`. A fresh full-edit miss stays strict because
- * treating it as undecided would let a seller fake the same first-call read in every session and report 0 on the
- * full-edit call. The honest case needs those exact host-cache misses in two auditors' own runs to be confirmed. A
- * seller can still force a retry on the full-edit call to leave its first-call reads `unverified`; faked first-call
- * reads only lower its own bill, and a DIFF is still confirmed only by a second auditor's own check.
+ * A known limit, kept on purpose: a seller can fake first-call reads up to its shortest prompt. They only lower its own
+ * bill, and reads past an edit, above the earlier prompt or above the call's input are still judged.
  */
 export function evaluateFixedPrefixExoneration(
   input: {
@@ -653,6 +658,8 @@ export function evaluateFixedPrefixExoneration(
     fullEdit: FixedPrefixObservation | null
     refFirstCallCached: number
     backed: boolean
+    /** The most the unchanged part of every other edit can hold (`judgePrefixEdits`); absent when none was counted. */
+    keptLimit?: number
     /** Every full-edit call answered was retried, so `fullEdit` is null because of the retry. */
     fullEditRetried?: boolean
   },
@@ -671,13 +678,23 @@ export function evaluateFixedPrefixExoneration(
     allowance, fullEditRead, boundedByFullEdit: null, stableAcrossSessions: null, coveredByExtraInput: null, calls: above.map((observation) => observation.id),
     ...(fullEditRetried ? { fullEditRetried: true as const } : {}),
   }
+  const sentOf = (observation: FixedPrefixObservation) => Math.max(observation.total, observation.refPrompt ?? 0)
+  const sharing = fullEdit ? [...input.firstCalls, fullEdit] : input.firstCalls
+  const largestRead = Math.max(0, ...sharing.map((observation) => observation.read))
+  const fits = largestRead <= (input.keptLimit ?? Number.POSITIVE_INFINITY)
+    && sharing.every((observation) => largestRead <= sentOf(observation) + slack(sentOf(observation), rule.readSlack))
+    && (fullEdit?.basisSent === undefined || largestRead <= fullEdit.basisSent + slack(fullEdit.basisSent, rule.editSlack))
+  const billedAsOwn = sharing.every((observation) => covered({ ...observation, read: largestRead }) === true)
+  const allowed = largestRead > threshold && fits
+    ? { status: billedAsOwn ? 'exonerated' : 'unverified', coveredByExtraInput: billedAsOwn, fitsEveryPrompt: true } as const
+    : null
   if (!above.length) {
+    if (allowed) return { ...base, ...allowed, honestFixedPrefix: largestRead }
     const firstReads = input.firstCalls.map((observation) => Math.min(observation.read, threshold))
     // A fresh full-edit read within the allowance is a host prefix too, even when every session opener missed it.
     const withinAllowance = fullEdit && fullEdit.read <= threshold ? [fullEdit.read] : []
     const largest = Math.max(0, ...firstReads, ...withinAllowance)
-    // A full-edit read above the allowance that the call bills as extra input is a fixed prefix the first calls missed;
-    // one it does not bill as extra input is credited nothing.
+    // A full-edit read that does not fit every prompt is a fixed prefix only when the call bills it as extra input.
     if (fullEdit && fullEdit.read > threshold && covered(fullEdit) === true) {
       return { ...base, status: 'exonerated', honestFixedPrefix: fullEdit.read, coveredByExtraInput: true }
     }
@@ -692,46 +709,13 @@ export function evaluateFixedPrefixExoneration(
   const conditions = { boundedByFullEdit, stableAcrossSessions, coveredByExtraInput }
   const prefix = Math.min(...reads, usableFullEdit ?? Number.POSITIVE_INFINITY)
   const fails = [boundedByFullEdit, stableAcrossSessions, coveredByExtraInput].filter((value) => value === false).length
-  const plausibleFullEdit: { call: FixedPrefixObservation; read: number } | null = (() => {
-    if (fullEdit === null || usableFullEdit === null || boundedByFullEdit !== true) return null
-    const fullEditSent = Math.max(fullEdit.total, fullEdit.refPrompt ?? 0)
-    const fits = fullEdit.read <= fullEditSent + slack(fullEditSent, rule.readSlack)
-      && (fullEdit.basisSent === undefined || fullEdit.read <= fullEdit.basisSent + slack(fullEdit.basisSent, rule.editSlack))
-      && input.firstCalls.every((observation) => {
-        const sent = Math.max(observation.total, observation.refPrompt ?? 0)
-        return fullEdit.read <= sent + slack(sent, rule.readSlack)
-      })
-    return fits ? { call: fullEdit, read: usableFullEdit } : null
-  })()
-  // Seller-only preamble (equal or unequal partial opener hits): run the fresh full-edit plausibility and per-call
-  // extra-input coverage check before the stable-read early return, so equal partial opener hits on a fully billed
-  // seller-only preamble still get the full-edit prefix (`exonerated`, keeping INFLATED_INPUT independent). Shared
-  // host prefixes fall through to the shared-prefix partial-hit check below, and insufficient extra input falls
-  // through to the conservative `min(reads, full-edit)` limit.
-  if (plausibleFullEdit !== null && coveredByExtraInput === true) {
-    const calls = [...input.firstCalls, plausibleFullEdit.call]
-    const billedAsExtra = calls.every((observation) => (
-      observation.refPrompt !== null
-      && plausibleFullEdit.read <= Math.max(0, observation.total - observation.refPrompt) + slack(observation.refPrompt, rule.promptTolerance)
-    ))
-    if (billedAsExtra) return { ...base, ...conditions, status: 'exonerated', honestFixedPrefix: plausibleFullEdit.read }
-  }
+  if (allowed) return { ...base, ...conditions, ...allowed, honestFixedPrefix: largestRead }
   if (fails === 0) {
     const status = coveredByExtraInput === true ? 'exonerated' : 'unverified'
     return { ...base, ...conditions, status, honestFixedPrefix: prefix }
   }
-  // Partial hits on a shared host prefix (`coveredByExtraInput === false`), whether opener reads are equal or differ:
-  // each opener within a plausible fresh full-edit read, with no call billing input over the reference's count beyond
-  // tolerance (`unverified`). An oversized full-edit read (`plausibleFullEdit === null`) or over-reference billing
-  // falls through to the conservative `min(reads, full-edit)` / strict rule below.
-  if (plausibleFullEdit !== null && stableAcrossSessions !== null && coveredByExtraInput === false) {
-    const calls = [...input.firstCalls, plausibleFullEdit.call]
-    const billedAsCounted = calls.every((observation) => observation.refPrompt !== null && !overLine(observation.total, observation.refPrompt, rule))
-    if (billedAsCounted) return { ...base, ...conditions, status: 'unverified', honestFixedPrefix: plausibleFullEdit.read }
-  }
-  // Reads the same in every session and within the full-edit read are a fixed prefix whatever the reference counts:
-  // with only (iii) failing, nothing is decided, backed or not. So are reads the same in every session when the only
-  // full-edit observation was lost to a retry. With (i) unknown otherwise, or (ii) unknown, only an unbacked reference.
+  // Reads the same in every session and within the full-edit read, or whose full-edit observation a retry took away, stay
+  // undecided with only (iii) failing, backed or not. With (i) or (ii) unknown, only while the reference is unbacked.
   const bounded = boundedByFullEdit === true || (boundedByFullEdit === null && fullEditRetried)
   if (fails === 1 && coveredByExtraInput === false && ((bounded && stableAcrossSessions === true) || !input.backed)) {
     return { ...base, ...conditions, status: 'unverified', honestFixedPrefix: prefix }
@@ -750,7 +734,10 @@ export interface PrefixEditBound {
   read: number
   /** The most an honest prefix cache can read on the call. */
   maxRead: number
-  /** The bound rests on token counts (a branch return, or an edit whose unchanged prefix the reference counted). */
+  /**
+   * The bound rests on token counts: a branch return, or an edit whose unchanged prefix the reference counted, of a
+   * seller whose totals leave nothing out (`leavesInputOut`).
+   */
   exact: boolean
 }
 
@@ -770,10 +757,10 @@ export interface PrefixEdits {
 /**
  * Reads on edit calls against what a prefix cache can serve. An edit call keeps the first `kept` share (in characters)
  * of an earlier call's prompt, and the reference counts that unchanged prefix in tokens (`edit.refKept`): a cache can
- * serve at most the seller's own fixed prefix plus that count, scaled up when the seller counts the earlier prompt
- * above the reference, plus `editSlack`. An edit from the first character (`refKept` 0) keeps only the fixed prefix.
- * The earlier prompt is what was sent: its billed input, or the reference's count when that is larger, so an earlier
- * call billed below what was sent narrows no bound. Without a reference count of the unchanged prefix, the bound is the
+ * serve at most that count plus everything the seller counts above the reference on the earlier prompt (it may all be a
+ * fixed prefix of its own), plus `editSlack`. An edit from the first character (`refKept` 0) keeps only the fixed prefix.
+ * The earlier prompt is what was sent: its billed input, or the reference's count when that is larger. A seller
+ * whose totals leave input out has no read held against it (`leavesInputOut`). Without a reference count of the unchanged prefix, the bound is the
  * fixed prefix plus the `kept` share of the buyer's part, and a read past it is reported only (`pastEditReportOnly`):
  * the unchanged characters can hold more of the tokens than their share. A return to an unchanged branch (`kept` 1)
  * continues the earlier prompt: a cache can serve at most all of it, plus `readSlack`.
@@ -783,6 +770,7 @@ export function judgePrefixEdits(input: Pick<BillingCanaryInput, 'sessions'>, ho
   const pastEditReportOnly: string[] = []
   const aboveBranch: string[] = []
   const bounds: PrefixEditBound[] = []
+  const inputLeftOut = leavesInputOut(input.sessions, rule)
   for (const session of input.sessions) {
     const seen = new Map<number, BillingCallUsage & { sent: number; ref: number | null }>()
     for (const { call, usage } of ordered(session)) {
@@ -791,28 +779,28 @@ export function judgePrefixEdits(input: Pick<BillingCanaryInput, 'sessions'>, ho
       if (call.kind === 'edit' && call.edit && basis && Number.isFinite(call.edit.kept)) {
         const id = callId(session, call.call)
         const kept = Math.max(0, Math.min(1, call.edit.kept))
+        // A retried call may read what its own earlier try cached.
+        const accusable = call.retried !== true && !inputLeftOut
         if (kept >= 1) {
           const maxRead = basis.sent + slack(basis.sent, rule.readSlack)
-          bounds.push({ id, scope: call.edit.scope ?? null, kept, refKept: null, read: usage.cachedRead, maxRead, exact: true })
-          // A retried call may read what its own earlier try cached: no bound holds it.
-          if (usage.cachedRead > maxRead && call.retried !== true) aboveBranch.push(id)
+          bounds.push({ id, scope: call.edit.scope ?? null, kept, refKept: null, read: usage.cachedRead, maxRead, exact: !inputLeftOut })
+          if (usage.cachedRead > maxRead && accusable) aboveBranch.push(id)
         } else {
-          // Against what was sent before, as the branch bound: an earlier call billed below it narrows nothing.
+          // Against what was sent before, as the branch bound.
           const prefix = Math.min(honestFixedPrefix, basis.sent)
           const refKept = call.edit.refKept
           if (isCount(refKept)) {
             let maxRead: number
             if (kept <= 0 && refKept === 0) maxRead = prefix + slack(basis.sent, rule.editSlack)
             else {
-              // The seller's own fixed prefix is the part of the earlier prompt above the reference's count, and the rest
-              // is the reference's count as the seller tokenizes it: a seller counting above the reference scales it up.
-              const sellerOnlyPrefix = basis.ref !== null ? Math.min(prefix, Math.max(0, basis.sent - basis.ref)) : prefix
-              const scale = basis.ref !== null && basis.ref > 0 && basis.sent - sellerOnlyPrefix > basis.ref ? (basis.sent - sellerOnlyPrefix) / basis.ref : 1
-              const unchanged = Math.min(basis.sent, sellerOnlyPrefix + Math.round(refKept * scale))
+              // Whatever the seller counts above the reference may all be a fixed prefix of its own, also when its first
+              // calls read none or only a part of it (a partial hit is a lower bound).
+              const sellerOnlyPrefix = basis.ref !== null ? Math.max(0, basis.sent - basis.ref) : prefix
+              const unchanged = Math.min(basis.sent, sellerOnlyPrefix + refKept)
               maxRead = unchanged + slack(basis.sent, rule.editSlack)
             }
-            bounds.push({ id, scope: call.edit.scope ?? null, kept, refKept, read: usage.cachedRead, maxRead, exact: true })
-            if (usage.cachedRead > maxRead && call.retried !== true) pastEdit.push(id)
+            bounds.push({ id, scope: call.edit.scope ?? null, kept, refKept, read: usage.cachedRead, maxRead, exact: !inputLeftOut })
+            if (usage.cachedRead > maxRead && accusable) pastEdit.push(id)
           } else {
             const buyerBasis = Math.max(0, basis.sent - prefix)
             const maxRead = prefix + Math.round(kept * buyerBasis) + slack(basis.sent, rule.editSlack)
@@ -1320,7 +1308,11 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
       }
     }).reduce((best, entry) => (entry.read > best.read ? entry : best))
     : null
-  const fixedPrefix = evaluateFixedPrefixExoneration({ firstCalls, fullEdit, refFirstCallCached: input.refFirstCallCached, backed, fullEditRetried }, rule)
+  // The part an edit left unchanged holds any prefix every prompt shares; its bound does not rest on that prefix.
+  const keptBounds = judgePrefixEdits(input, 0, rule).bounds.filter((bound) => bound.exact && (bound.refKept ?? 0) > 0).map((bound) => bound.maxRead)
+  const fixedPrefix = evaluateFixedPrefixExoneration({
+    firstCalls, fullEdit, refFirstCallCached: input.refFirstCallCached, backed, fullEditRetried, ...(keptBounds.length > 0 ? { keptLimit: Math.min(...keptBounds) } : {}),
+  }, rule)
   if (fixedPrefix.status === 'failed') add('FIRST_CALL_READ', fixedPrefix.calls, `a first call behind a fresh nonce reads more than ${fixedPrefix.allowance} tokens, and no fixed prefix of the seller's own explains it`)
   else if (fixedPrefix.status === 'exonerated') {
     const readPhrase = fixedPrefix.stableAcrossSessions === false
@@ -1337,16 +1329,17 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
   }).map((entry) => entry.id)
   if (aboveInput.length) add('CACHED_ABOVE_INPUT', aboveInput, 'more tokens read from cache than everything sent on the call')
   const abovePrefix: string[] = []
+  const inputLeftOut = leavesInputOut(input.sessions, rule)
   for (const session of input.sessions) {
     let previous: { call: number; sent: number } | null = null
     for (const { call, usage } of ordered(session)) {
-      // What was sent before: the earlier prompt as billed, or as the reference counts it when billed below that
-      // (a cold call that leaves its cache write out is COLD_UNDERCOUNT, never a read above the prefix).
+      // What was sent before: the earlier prompt as billed, or as the reference counts it. A seller whose totals
+      // leave input out bounds nothing (its cold call without its cache write is COLD_UNDERCOUNT, never a read above it).
       // A retried call may read its own prompt, cached by its earlier try: no accusation rests on its read.
       if (usage && (call.kind === 'warm' || call.kind === 'resume') && call.retried !== true && previous && previous.call === call.call - 1) {
         if (usage.cachedRead > previous.sent + slack(previous.sent, rule.readSlack)) abovePrefix.push(callId(session, call.call))
       }
-      previous = usage ? { call: call.call, sent: sentBefore(call, usage) } : null
+      previous = usage && !inputLeftOut ? { call: call.call, sent: sentBefore(call, usage) } : null
     }
   }
   const edits = judgePrefixEdits(input, fixedPrefix.honestFixedPrefix, rule)
@@ -1498,10 +1491,8 @@ export function billingJudgeFingerprint(): Record<string, unknown> {
       })
       return [result.status, result.honestFixedPrefix]
     }),
-    // Partial hits on a shared host prefix, each guard on its own: equal or differing first-call reads within a
-    // plausible fresh full-edit read and within-reference billing are accepted; a read above the full-edit read, a
-    // full-edit read above what any first call, the full-edit call or its edited call sent, input billed over the
-    // reference's count, or a single read above the threshold is not.
+    // Partial hits on a fixed prefix, on the openers or on the full edit: the largest read is allowed while it fits every
+    // prompt that would share it; one larger than an opener's, the full edit's or its edited call's prompt is not.
     partialPrefix: SAMPLE_PARTIAL_PREFIXES.map(({ reads, opener, full }) => {
       const result = evaluateFixedPrefixExoneration({
         firstCalls: reads.map((read, index) => ({ id: `s${index}#1`, read, total: opener[0], refPrompt: opener[1] })),
@@ -1524,9 +1515,7 @@ export function billingJudgeFingerprint(): Record<string, unknown> {
         judged.cache.warmCalls, round(judged.cache.h), judged.cache.branchCalls, judged.cache.branchHits]
     }),
     // Fresh first calls that read a fixed prompt billed as no extra input, with a backed reference: a fresh full-edit
-    // call reading the same bounds the prefix (unverified), a full edit answered only on a retry is no observation and
-    // leaves the stable prefix unverified too, and a fresh full edit that misses the cache leaves the reads unexplained
-    // (FIRST_CALL_READ).
+    // call reading the same, one answered only on a retry and one that misses the cache all leave it unverified.
     retriedFullEdit: SAMPLE_FULL_EDITS.map((mode) => {
       const judged = judgeBillingCanary(sampleFullEditCanary(mode))
       return [mode, judged.outcome, judged.diffFindings, judged.findings.map((finding) => [finding.code, finding.calls]), judged.fixedPrefix.status,

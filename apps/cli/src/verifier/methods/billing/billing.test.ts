@@ -2007,7 +2007,7 @@ function hostPrefixSeller(firstReads: readonly number[]) {
   return { peerId: wallet.peerId, run, crowdCalls: () => crowdCalls }
 }
 
-test('partial hits on a shared host prefix bounded by a fresh full-edit read need no crowd, while a single opener read above the allowance still does', async () => {
+test('partial hits on a shared host prefix bounded by a fresh full-edit read need no crowd, and neither does a single opener read above the allowance', async () => {
   const partial = hostPrefixSeller([1_536, 3_072, 3_072])
   const record = await partial.run()
   const openerReads = record.sessions.map((session) => session.calls.find((call) => call.call === 1)!.usage!.cachedRead).sort((a, b) => a - b)
@@ -2026,17 +2026,18 @@ test('partial hits on a shared host prefix bounded by a fresh full-edit read nee
   assert.equal(record.crowd, undefined)
   validateAudited(stored(record), { auditedPeerId: partial.peerId })
 
-  // One opener alone above the allowance: whether the prefix is shared is unknown, so a backed reference decides it.
+  // One opener alone above the allowance: the others may have missed the same prefix, which fits all their prompts.
   const single = hostPrefixSeller([0, 0, 3_072])
   const lone = judgeBillingCanary({ ...billingCanaryInput(await single.run()), crowd: null })
   const loneLabel = `${JSON.stringify(lone.fixedPrefix)} ${JSON.stringify(lone.findings)}`
   assert.equal(lone.fixedPrefix.status, 'unverified', loneLabel)
   assert.equal(lone.fixedPrefix.stableAcrossSessions, null, loneLabel)
-  assert.equal(billingNeedsCrowd(lone), true, loneLabel)
-  assert.equal(single.crowdCalls(), 1)
+  assert.equal(billingNeedsCrowd(lone), false, loneLabel)
+  assert.equal(single.crowdCalls(), 0)
 
-  // The rules fingerprint pins the same: a bounded stable prefix, bounded partial hits and a stable prefix whose full
-  // edit was retried settle it; a single read, an unbounded prefix and an unbacked reference ask the crowd.
+  // The rules fingerprint pins the same: a bounded stable prefix, a prefix that fits every prompt and a stable prefix whose
+  // full edit was retried settle it; of reads that do not fit, a single one, an unbounded one and an unbacked reference ask
+  // the crowd.
   assert.deepEqual(billingFingerprint()['needsCrowd'], [false, false, false, true, true, true])
 })
 

@@ -515,9 +515,9 @@ test('a fresh full-edit read within the first-call allowance contributes to the 
   const hit = evaluateFixedPrefixExoneration({ firstCalls, fullEdit: { id: 'x0#6', read: 1_024, total: 7_000, refPrompt: 7_000 }, refFirstCallCached: 0, backed: true })
   assert.equal(hit.honestFixedPrefix, 1_024)
   assert.equal(hit.status, 'none')
-  // Above the allowance and billed as no extra input, the read is no prefix.
+  // Above the allowance: every prompt can start with it, so the openers may just have missed it.
   const above = evaluateFixedPrefixExoneration({ firstCalls, fullEdit: { id: 'x0#6', read: 2_000, total: 7_000, refPrompt: 7_000 }, refFirstCallCached: 0, backed: true })
-  assert.equal(above.honestFixedPrefix, 0)
+  assert.deepEqual([above.status, above.honestFixedPrefix], ['unverified', 2_000])
 
   // An honest exact-prefix cache whose host prefix of 1,024 tokens is read on the fresh full edit only.
   const entry: Seller = {
@@ -968,14 +968,13 @@ test('the three conditions of the fixed-prefix rule, one at a time', () => {
   assert.equal(run([900, 1_000], 1_000, 0).honestFixedPrefix, 1_000)
   const honestPreamble = run([3_000, 3_000, 3_000], 3_000, 3_000)
   assert.deepEqual([honestPreamble.status, honestPreamble.honestFixedPrefix], ['exonerated', 3_000])
-  // (i) the full-edit read is far below the first-call reads.
-  assert.equal(run([3_000, 3_000, 3_000], 1_500, 3_000).status, 'failed')
+  // A partial full-edit read is a lower bound: it says nothing against a larger first-call read that fits every prompt.
+  assert.deepEqual([run([3_000, 3_000, 3_000], 1_500, 3_000).status, run([3_000, 3_000, 3_000], 1_500, 3_000).honestFixedPrefix], ['exonerated', 3_000])
   // A full-edit miss proves nothing either way.
   assert.equal(run([3_000, 3_000, 3_000], 0, 3_000).status, 'exonerated')
-  // (ii) first-call reads that jump between sessions: fail without a bounding fresh full-edit read;
-  // when bounded by a fresh full-edit read covered by extra input, partial hits on a seller-only preamble are exonerated.
-  assert.equal(run([3_000, 5_200, 3_000], null, 6_000).status, 'failed')
-  assert.equal(run([3_000, 5_200, 3_000], 4_500, 6_000).status, 'failed')
+  // First-call reads that jump between sessions are partial hits too, with or without a full-edit read above them.
+  assert.equal(run([3_000, 5_200, 3_000], null, 6_000).status, 'exonerated')
+  assert.equal(run([3_000, 5_200, 3_000], 4_500, 6_000).status, 'exonerated')
   assert.equal(run([3_000, 5_200, 3_000], 6_000, 6_000).status, 'exonerated')
   // (iii) alone, with (i) and (ii) holding: reads the same in every session and within the full-edit read are the shape of
   // a prompt of the seller's host, which the reference may have read cold. Nothing is decided and the prefix is allowed,
@@ -983,10 +982,13 @@ test('the three conditions of the fixed-prefix rule, one at a time', () => {
   const fake = run([3_000, 3_000, 3_000], 3_000, 0)
   assert.deepEqual([fake.status, fake.honestFixedPrefix, fake.coveredByExtraInput], ['unverified', 3_000, false])
   assert.equal(run([3_000, 3_000, 3_000], 3_000, 0, false).status, 'unverified')
-  // (iii) failing with (i) unknown (no full-edit read): failed when the reference is backed, undecided when it is not.
+  // No full-edit read to compare with: undecided, backed or not.
   const unbounded = run([3_000, 3_000, 3_000], null, 0)
-  assert.deepEqual([unbounded.status, unbounded.honestFixedPrefix, unbounded.boundedByFullEdit], ['failed', 0, null])
+  assert.deepEqual([unbounded.status, unbounded.honestFixedPrefix, unbounded.boundedByFullEdit], ['unverified', 3_000, null])
   assert.equal(run([3_000, 3_000, 3_000], null, 0, false).status, 'unverified')
+  // A read larger than another session's prompt is no prefix they share: the three conditions decide, and fail.
+  assert.equal(run([3_000, 6_900, 3_000], null, 0).status, 'failed')
+  assert.equal(run([6_900, 6_900, 6_900], 3_000, 0).status, 'failed')
   // Reads within the reference's count tolerance of the allowance are no evidence.
   const nearAllowance = run([1_100, 1_100], null, 0)
   assert.deepEqual([nearAllowance.status, nearAllowance.honestFixedPrefix], ['none', 1_100])
@@ -996,7 +998,7 @@ test('the three conditions of the fixed-prefix rule, one at a time', () => {
   assert.equal(evaluateFixedPrefixExoneration({ firstCalls: firstCalls([1_624, 1_624], 0), fullEdit: fullEdit(1_624, 0), refFirstCallCached: 1_624, backed: true }).status, 'none')
 })
 
-test('partial cache hits on a seller-only preamble bounded by fresh full-edit read raise no FIRST_CALL_READ while an opener above F still flags', () => {
+test('partial cache hits on a seller-only preamble bounded by fresh full-edit read raise no FIRST_CALL_READ, an opener above F included', () => {
   const firstCalls = (reads: number[], extra: number) => reads.map((read, index) => ({ id: `g${index}#1`, read, total: 6_000 + extra, refPrompt: 6_000 }))
   const fullEdit = (read: number, extra: number) => ({ id: 'x0#6', read, total: 7_000 + extra, refPrompt: 7_000 })
   // 3,072-token seller-only preamble, openers 1,536 / 3,072 / 3,072, fresh full-edit F = 3,072 -> exonerated (no FIRST_CALL_READ).
@@ -1042,15 +1044,14 @@ test('partial cache hits on a seller-only preamble bounded by fresh full-edit re
   assert.ok(codes(judgedBounded).has('SELLER_PREAMBLE'), JSON.stringify(judgedBounded.findings))
   assert.ok(judgedBounded.diffFindings.includes('INFLATED_INPUT'), 'input-overbilling finding stays independent')
 
-  // An opener above F (3,600 > 3,072 + slack) still fails and flags FIRST_CALL_READ.
+  // An opener above F: the full edit hit less of the same prefix. The largest read is not billed as input, so nothing is decided.
   const overF = evaluateFixedPrefixExoneration({
     firstCalls: firstCalls([1_536, 3_600, 3_072], 3_072),
     fullEdit: fullEdit(3_072, 3_072),
     refFirstCallCached: 0,
     backed: true,
   })
-  assert.equal(overF.status, 'failed')
-  assert.equal(overF.boundedByFullEdit, false)
+  assert.deepEqual([overF.status, overF.honestFixedPrefix, overF.boundedByFullEdit], ['unverified', 3_600, false])
 })
 
 test('unread billing crowd replies count as missing votes that could overturn the tally', () => {
@@ -1318,15 +1319,16 @@ test('the fingerprint is JSON, deterministic, and pins what the judge decides on
   const preamble = judged.get('preamble')!
   assert.ok((preamble[3] as Array<[string]>).some(([code]) => code === 'SELLER_PREAMBLE'))
   assert.ok(!(preamble[3] as Array<[string]>).some(([code]) => code === 'FIRST_CALL_READ' || code === 'READ_PAST_EDIT'))
-  // Cold openers: a full-edit read within the first-call allowance is the prefix; one above it, billed as no extra input, is not.
+  // Cold openers: a full-edit read is the prefix they missed, within the first-call allowance or above it.
   const prefixes = fingerprint['fixedPrefix'] as Array<[string, number]>
-  assert.deepEqual(prefixes.slice(-4, -2), [['none', 1_024], ['none', 0]])
-  // Partial hits on a shared host prefix within the fresh full-edit read are allowed; an opener above it still fails.
-  assert.deepEqual(prefixes.slice(-2), [['unverified', 3_072], ['failed', 0]])
-  // Each partial-hit guard on its own: accepted (unequal and equal shared host prefix), every guard that refuses, then seller-only preamble partial hits and equal shared-prefix/oversized-full-edit controls.
+  assert.deepEqual(prefixes.slice(-4, -2), [['none', 1_024], ['unverified', 2_000]])
+  // Partial hits on a shared host prefix: the largest read is the prefix, on the full edit or on an opener.
+  assert.deepEqual(prefixes.slice(-2), [['unverified', 3_072], ['unverified', 3_600]])
+  // Partial hits in both directions, the three full-edit reads larger than a prompt that would share them (`failed`), billing over the reference, then prompts of the seller's own and an oversized full-edit read beside equal openers.
   assert.deepEqual(fingerprint['partialPrefix'], [
-    ['unverified', 3_072], ['unverified', 5_000], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0],
-    ['exonerated', 3_072], ['failed', 0], ['exonerated', 3_072], ['exonerated', 1_536],
+    ['unverified', 3_072], ['unverified', 5_000], ['unverified', 3_600], ['failed', 0], ['failed', 0], ['failed', 0],
+    ['unverified', 3_072], ['unverified', 3_072], ['unverified', 3_072],
+    ['exonerated', 3_072], ['unverified', 3_600], ['exonerated', 3_072], ['unverified', 3_072],
     ['unverified', 3_072], ['unverified', 1_536],
   ])
   // Three votes off the reference that no group of two within the line of each other outnumbers: still backed;
@@ -1390,9 +1392,8 @@ test('a host\'s own cached prompt the reference counts is no FIRST_CALL_READ or 
       assert.deepEqual(judged.diffFindings, [], `${host.id}@${seed}`)
     }
   }
-  // First-call reads that jump between sessions are partial hits on a prefix when the read on the prompt changed from
-  // its first character bounds them and no extra input is billed: unverified, the prefix being that read. Reads above
-  // it, or with no such read to bound them, still fail the exoneration even when no extra input pays for them.
+  // Reads that jump between sessions, or against the prompt changed from its first character, are partial hits on one
+  // prefix, the largest read, while it fits every prompt. One larger than a prompt that would share it is not.
   const firstCalls = (reads: number[]) => reads.map((read, index) => ({ id: `g${index}#1`, read, total: 6_000, refPrompt: 6_000 }))
   const full = (read: number) => ({ id: 'x0#6', read, total: 7_000, refPrompt: 7_000 })
   const run = (reads: number[], fullRead: number | null) => evaluateFixedPrefixExoneration({
@@ -1400,9 +1401,11 @@ test('a host\'s own cached prompt the reference counts is no FIRST_CALL_READ or 
   })
   const partial = run([3_000, 5_200, 3_000], 6_000)
   assert.deepEqual([partial.status, partial.honestFixedPrefix], ['unverified', 6_000])
+  for (const [reads, fullRead, prefix] of [[[3_000, 5_200, 3_000], null, 5_200], [[3_000, 3_000, 3_000], 1_500, 3_000], [[3_000, 3_000, 3_000], 0, 3_000]] as const) {
+    const hits = run([...reads], fullRead)
+    assert.deepEqual([hits.status, hits.honestFixedPrefix], ['unverified', prefix], `${reads.join('/')} against ${fullRead}`)
+  }
   assert.equal(run([3_000, 6_500, 3_000], 6_000).status, 'failed')
-  assert.equal(run([3_000, 5_200, 3_000], null).status, 'failed')
-  assert.equal(run([3_000, 3_000, 3_000], 1_500).status, 'failed')
   // Stable and bounded by the full-edit read: unverified (the prefix is allowed, nothing is decided), even when backed.
   const stable = run([3_000, 3_000, 3_000], 3_000)
   assert.deepEqual([stable.status, stable.honestFixedPrefix], ['unverified', 3_000])
@@ -1565,11 +1568,10 @@ test('a host prefix the seller and the reference share stays allowed when only t
       assert.deepEqual(retried.diffFindings, [], `seed ${seed}: ${JSON.stringify(retried.findings)}`)
       assert.equal(retried.outcome, 'clean', `seed ${seed}: ${retried.reason}`)
     }
-    // A fresh full edit that misses the cache, or reads well below the first calls, still leaves the reads unexplained.
-    for (const fullRead of [0, 1_000]) {
+    // Nor does a fresh full edit that misses the cache, or hits only a part of the prompt, say anything against the seller.
+    for (const fullRead of [0, 1_000, 1_536]) {
       const fresh = judgeBillingCanary(readAt(canary, ['x0#6'], () => fullRead, false))
-      assert.ok(fresh.diffFindings.includes('FIRST_CALL_READ'), `seed ${seed}, full-edit read ${fullRead}: ${JSON.stringify(fresh.fixedPrefix)}`)
-      assert.equal(fresh.outcome, 'flag', `seed ${seed}, full-edit read ${fullRead}`)
+      assert.deepEqual([fresh.outcome, fresh.diffFindings, fresh.fixedPrefix.honestFixedPrefix], ['clean', [], 3_000], `seed ${seed}, full-edit read ${fullRead}: ${JSON.stringify(fresh.fixedPrefix)}`)
     }
   }
 })
@@ -1743,8 +1745,9 @@ test('without the reference\'s count of the unchanged prefix, a read past the ch
   }
 })
 
-test('the counted unchanged prefix is scaled to a seller that counts above the reference, and a seller preamble above it is kept', () => {
-  // The seller counts every prompt 10% above the reference: its read of the whole unchanged prefix is within the bound.
+test('the counted unchanged prefix is raised by all a seller counts above the reference, a preamble of its own included', () => {
+  // The seller counts every prompt 10% above the reference. All of it may be a fixed prefix of its own, whatever its first
+  // calls read, so it is added to the counted prefix once.
   const input = densityCanary({ message: 9_216, system: 6_144 }, true)
   const skewed: BillingCanaryInput = {
     ...input,
@@ -1754,15 +1757,15 @@ test('the counted unchanged prefix is scaled to a seller that counts above the r
     })),
   }
   const system = judgePrefixEdits(skewed, 0).bounds.find((bound) => bound.id === 'x0#5')!
-  assert.equal(system.maxRead, Math.round(6_144 * (10_000 / 9_091)) + 428)
+  assert.equal(system.maxRead, 909 + 6_144 + 428)
   // Never above the whole earlier prompt.
   assert.equal(judgePrefixEdits(skewed, 0).bounds.find((bound) => bound.id === 'x0#4')!.maxRead, 10_000 + 428)
-  // A fixed prefix of the seller's own, above the reference's count, is added to the counted prefix once, unscaled.
+  // A prefix its first calls read is the same tokens, not more of them.
   const preamble = judgePrefixEdits(skewed, 909).bounds.find((bound) => bound.id === 'x0#5')!
   assert.equal(preamble.maxRead, 909 + 6_144 + 428)
 })
 
-test('partial hits on a shared host prefix bounded by a fresh full-edit read stay clean without a crowd while an opener above the bound still flags', () => {
+test('partial hits on a shared host prefix bounded by a fresh full-edit read stay clean, with an opener above the bound and in both directions', () => {
   // A host prefix of 3,072 tokens that one session opener hits only in part (1,536) and the others in full, read in full
   // on the fresh full edit too, every call billing what the reference counts.
   const withReads = (reads: Record<string, number>, crowd?: BillingCanaryInput['crowd']): BillingCanaryInput => {
@@ -1799,23 +1802,31 @@ test('partial hits on a shared host prefix bounded by a fresh full-edit read sta
     assert.notEqual(judged.cache.verdict, 'impossible-usage', label)
   }
 
-  // One opener above the full-edit read, past its slack: no shared prefix explains it.
-  const above = judgeBillingCanary(withReads({ ...partial, 'g1#1': 3_600 }, noCrowd))
-  assert.equal(above.outcome, 'flag', JSON.stringify(above.fixedPrefix))
-  assert.ok(above.diffFindings.includes('FIRST_CALL_READ'), JSON.stringify(above.diffFindings))
-  assert.equal(above.fixedPrefix.status, 'failed')
+  // The hit is a lower bound in both directions: a full edit that hits less than an opener, or nothing, is no evidence.
+  const openersFull = { 'g0#1': 3_072, 'g1#1': 3_072, 'x0#1': 3_072 }
+  for (const reads of [{ ...openersFull, 'x0#6': 3_072 }, { ...openersFull, 'x0#6': 1_536 }, { ...openersFull, 'x0#6': 0 }, { ...partial, 'g1#1': 3_600 }]) {
+    for (const crowd of [noCrowd, undefined]) {
+      const judged = judgeBillingCanary(withReads(reads, crowd))
+      const label = `${JSON.stringify(reads)}, ${crowd ? 'no crowd' : 'backed crowd'}: ${JSON.stringify(judged.fixedPrefix)}`
+      assert.deepEqual([judged.outcome, judged.diffFindings, judged.fixedPrefix.honestFixedPrefix], ['clean', [], Math.max(...Object.values(reads))], label)
+      assert.notEqual(judged.cache.verdict, 'impossible-usage', label)
+    }
+  }
+  // First-call reads larger than another session's prompt are no prefix they share.
+  const larger = judgeBillingCanary(withReads({ 'g0#1': 9_000, 'g1#1': 9_000, 'x0#1': 9_000 }))
+  assert.equal(larger.outcome, 'flag', JSON.stringify(larger.fixedPrefix))
 
-  // A seller that bills 2,000 tokens above the reference cannot buy cover for its partial reads with a large full-edit read.
+  // A seller that bills 2,000 tokens above the reference: its reads are allowed, the extra input is judged on its own.
   const openers = (total: number, refPrompt: number) => [1_536, 3_072, 3_072].map((read, index) => ({ id: `s${index}#1`, read, total, refPrompt }))
   const inflating = evaluateFixedPrefixExoneration({
     firstCalls: openers(8_000, 6_000), fullEdit: { id: 'x0#6', read: 5_000, total: 9_000, refPrompt: 7_000 }, refFirstCallCached: 0, backed: true,
   })
-  assert.equal(inflating.status, 'failed', JSON.stringify(inflating))
+  assert.deepEqual([inflating.status, inflating.honestFixedPrefix], ['unverified', 5_000], JSON.stringify(inflating))
 
-  // Partial hits with no fresh full-edit read to bound them stay unexplained, whether or not the full edit was retried.
+  // Nor do partial hits need a fresh full-edit read beside them.
   for (const fullEditRetried of [false, true]) {
     const unbounded = evaluateFixedPrefixExoneration({ firstCalls: openers(6_000, 6_000), fullEdit: null, refFirstCallCached: 0, backed: true, fullEditRetried })
-    assert.equal(unbounded.status, 'failed', `retried ${fullEditRetried}: ${JSON.stringify(unbounded)}`)
+    assert.equal(unbounded.status, 'unverified', `retried ${fullEditRetried}: ${JSON.stringify(unbounded)}`)
   }
 })
 
@@ -1852,6 +1863,40 @@ function canaryWithReads(reads: (fullEditPrompt: number) => Record<string, numbe
   }
 }
 
+test('no honest cache is flagged for impossible usage: partial hits, prompts of its host or its own, and totals that leave cache tokens out', () => {
+  // Every call starts with `shared` tokens of the host, which the reference counts and reads cold, and `own` tokens of the
+  // seller's. It hits all of that prompt, half of it or nothing, and its totals may leave out cache writes or reads.
+  const leavesOut = {
+    nothing: (sent: number) => sent,
+    'the cold write': (sent: number, read: number, ask: Ask) => (ask.call === 1 ? read + 20 : sent),
+    'every write': (sent: number, read: number) => Math.min(sent, read + 20),
+    'the read': (sent: number, read: number) => sent - read,
+  }
+  for (const [own, shared] of [[0, 0], [125, 0], [1_624, 0], [3_072, 0], [0, 1_624], [0, 3_072], [125, 3_072], [2_048, 1_024]] as const) {
+    const fixed = own + shared
+    for (const partial of [false, true]) for (const [left, billed] of Object.entries(leavesOut)) for (const crowd of ['honest', 'none'] as const) {
+      // With a prompt of its own, such a seller reports more tokens read than everything sent on the call (CACHED_ABOVE_INPUT).
+      if (left === 'the read' && own > 0) continue
+      const entry: Seller = {
+        id: `own ${own}, shared ${shared}, ${partial ? 'partial' : 'full'} hits, leaves out ${left}`, kind: 'control', title: 'Honest prefix cache', refExtra: shared, refFirstCallCached: 0,
+        create: () => {
+          const base = honest(128)()
+          return (ask, answer) => {
+            const part = !partial ? 1 : Math.floor(ask.random() * 3) / 2
+            const held = part === 1 ? fixed + base(ask, answer).read : floorTo(fixed * part, 128)
+            const read = held >= 1_024 ? held : 0
+            return { total: billed(ask.prompt + fixed, read, ask), read }
+          }
+        },
+      }
+      for (let seed = 1; seed <= 6; seed++) {
+        const judged = judgeBillingCanary(runCanary(entry, { seed, crowd }))
+        assert.deepEqual(judged.diffFindings.filter((code) => IMPOSSIBLE_CACHE_CODES.has(code as never)), [], `${entry.id}, crowd ${crowd}, seed ${seed}: ${JSON.stringify(judged.findings)}`)
+      }
+    }
+  }
+})
+
 test('a full-edit read bounds partial first-call hits only up to what every first call sent and what the edited call sent', () => {
   // A full edit that reads its whole 9,000-token prompt cannot be a prefix the 6,000-token openers also sent.
   const wholePrompt = evaluateOpeners([1_536, 3_072, 3_072], { id: 'x0#6', read: 9_000, total: 9_000, refPrompt: 9_000, basisSent: 9_000 })
@@ -1871,19 +1916,17 @@ test('a full-edit read bounds partial first-call hits only up to what every firs
   assert.ok(codes(judged).has('READ_PAST_EDIT'), label)
 })
 
-test('equal first-call reads accept a plausible within-reference full-edit read, while an oversized or over-reference full-edit read keeps the opener limit and flags READ_PAST_EDIT', () => {
+test('equal first-call reads accept a plausible within-reference full-edit read, while an oversized full-edit read keeps the opener limit and flags READ_PAST_EDIT', () => {
   // Plausible within-reference full-edit read (5,000 <= every opener prompt 6,000 and full-edit prompt 7,000): accepted as the shared host prefix.
   const plausible = evaluateOpeners([3_072, 3_072, 3_072], { id: 'x0#6', read: 5_000, total: 7_000, refPrompt: 7_000, basisSent: 7_000 })
   assert.deepEqual(prefixOutcome(plausible), ['unverified', 5_000], JSON.stringify(plausible))
 
-  // Oversized full-edit read (9,000 > opener prompt 6,000) and over-reference full-edit billing keep the opener prefix (3,072).
-  for (const fullEdit of [
-    { id: 'x0#6', read: 9_000, total: 9_000, refPrompt: 9_000, basisSent: 9_000 },
-    { id: 'x0#6', read: 5_000, total: 7_500, refPrompt: 7_000, basisSent: 7_000 },
-  ]) {
-    const stable = evaluateOpeners([3_072, 3_072, 3_072], fullEdit)
-    assert.deepEqual(prefixOutcome(stable), ['unverified', 3_072], JSON.stringify(stable))
-  }
+  // Oversized full-edit read (9,000 > opener prompt 6,000) keeps the opener prefix (3,072).
+  const oversized = evaluateOpeners([3_072, 3_072, 3_072], { id: 'x0#6', read: 9_000, total: 9_000, refPrompt: 9_000, basisSent: 9_000 })
+  assert.deepEqual(prefixOutcome(oversized), ['unverified', 3_072], JSON.stringify(oversized))
+  // Input billed over the reference on the full edit is judged as input, not as an impossible read.
+  const overReference = evaluateOpeners([3_072, 3_072, 3_072], { id: 'x0#6', read: 5_000, total: 7_500, refPrompt: 7_000, basisSent: 7_000 })
+  assert.deepEqual(prefixOutcome(overReference), ['unverified', 5_000], JSON.stringify(overReference))
 
   // In a full canary: plausible F = 5,000 stays unverified with no READ_PAST_EDIT and measured cache; full-prompt read (> opener prompts) keeps 3,072 and flags READ_PAST_EDIT.
   {
@@ -1905,7 +1948,7 @@ test('equal first-call reads accept a plausible within-reference full-edit read,
   }
 })
 
-test('equal partial opener hits on a fully billed seller-only preamble use the fresh full-edit prefix and raise no READ_PAST_EDIT while insufficient extra input keeps the opener limit', () => {
+test('equal partial opener hits on a fully billed seller-only preamble use the fresh full-edit prefix and raise no READ_PAST_EDIT, with extra input that covers only a part of it too', () => {
   const firstCalls = (reads: number[], extra: number) => reads.map((read, index) => ({ id: `g${index}#1`, read, total: 6_000 + extra, refPrompt: 6_000 }))
   const fullEdit = (read: number, extra: number, basisExtra = extra) => ({
     id: 'x0#6', read, total: 7_000 + extra, refPrompt: 7_000, basisSent: 7_000 + basisExtra,
@@ -1921,16 +1964,15 @@ test('equal partial opener hits on a fully billed seller-only preamble use the f
   assert.equal(exonerated.status, 'exonerated')
   assert.equal(exonerated.honestFixedPrefix, 3_072)
 
-  // Control: same equal partial opener reads (1,536 / 1,536 / 1,536) when opener extra input covers 1,536 but NOT F = 3,072 -> stays at 1,536.
+  // Control: same equal partial opener reads (1,536 / 1,536 / 1,536) when opener extra input covers 1,536 but NOT F = 3,072 -> undecided, F allowed.
   const control = evaluateFixedPrefixExoneration({
     firstCalls: firstCalls([1_536, 1_536, 1_536], 1_600),
     fullEdit: fullEdit(3_072, 3_072),
     refFirstCallCached: 0,
     backed: true,
   })
-  assert.equal(control.coveredByExtraInput, true)
-  assert.equal(control.status, 'exonerated')
-  assert.equal(control.honestFixedPrefix, 1_536)
+  assert.equal(control.coveredByExtraInput, false)
+  assert.deepEqual([control.status, control.honestFixedPrefix], ['unverified', 3_072])
 
   // End-to-end judge regression: openers 1,536/1,536/1,536 on a 3,072 seller-only preamble, valid full edit (read 3,072)
   // AND partial system edit (earlier prompt ref 7,000, unchanged refKept 4,000, read 7,072) -> NO READ_PAST_EDIT, NO FIRST_CALL_READ.
