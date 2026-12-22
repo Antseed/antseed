@@ -17,6 +17,15 @@ export function simulationPath(scriptName, chainId) {
   return path.join(CONTRACTS_ROOT, 'broadcast', scriptName, String(chainId), 'dry-run', 'run-latest.json');
 }
 
+/**
+ * Where a migration's Foundry receipt for `scriptName` lands: the broadcast (or, with `simulated`,
+ * the dry-run) `run-latest.json`, moved under the rehearsal's own directory on a fork test.
+ */
+export function receiptPath(context, scriptName, simulated = false) {
+  const file = (simulated ? simulationPath : broadcastPath)(scriptName, context.canonical.chainId);
+  return context.forkTest ? path.join(context.receiptDirectory, path.relative(CONTRACTS_ROOT, file)) : file;
+}
+
 export function parseHexNumber(value) {
   if (typeof value === 'number') return value;
   return Number(BigInt(value));

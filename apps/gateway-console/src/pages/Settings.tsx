@@ -14,6 +14,7 @@ import { clearMaskedValues, endpointOriginChanged, headersToText, maskedHeaderNa
 import { useConsoleMutation } from '../lib/mutations'
 import { isOverridden } from '../lib/settings'
 import { BuyerSettingsEditor } from '../components/BuyerSettingsEditor'
+import { BrandingPanel } from '../components/BrandingPanel'
 import { UpdatePanel } from '../components/UpdatePanel'
 import { qk, useAdminTokens, useStatus } from '../lib/queries'
 
@@ -243,7 +244,7 @@ export default function Settings() {
         { id: 'privacy', label: 'Privacy' }, { id: 'tokens', label: 'Management tokens' }, { id: 'auth', label: 'Sign-in' },
       ]} />
       <TabPanel tabsId="gc-settings" tab={tab} className="gc-stack">
-        {tab === 'general' && <><General /><UpdatePanel /></>}
+        {tab === 'general' && <><General /><BrandingPanel /><UpdatePanel /></>}
         {tab === 'tokens' && <Tokens />}
         {(tab === 'buyer' || tab === 'observability' || tab === 'privacy' || tab === 'auth') && (
           <QueryView query={settings}>
