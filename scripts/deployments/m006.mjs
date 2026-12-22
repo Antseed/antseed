@@ -345,6 +345,10 @@ async function computeArtifactHashes(existingIndex = null) {
   return hashes;
 }
 
+/** A refused resume leaves its own build in `out`, and every later run stops on that until `out` is rebuilt. */
+const REBUILD_HINT = 'restore the Foundry version and settings of the first broadcast, then rebuild out/ from the repo root before you retry: '
+  + '(cd packages/contracts && FOUNDRY_OUT=out forge build --via-ir)';
+
 async function assertPinnedArtifacts(checkpoint, existingIndex = null) {
   if (!checkpoint.artifactHashes) return;
   const current = await computeArtifactHashes(existingIndex);
@@ -352,7 +356,7 @@ async function assertPinnedArtifacts(checkpoint, existingIndex = null) {
     if (checkpoint.artifactHashes[key] && checkpoint.artifactHashes[key] !== current[key]) {
       throw new Error(
         `M006 local artifact for ${key} changed since checkpoint was created at ${checkpoint.sourceCommit}; `
-        + `check out ${checkpoint.sourceCommit} or rebuild`,
+        + `check out ${checkpoint.sourceCommit}, ${REBUILD_HINT}`,
       );
     }
   }
@@ -580,7 +584,7 @@ const deployPhase = {
       const changed = DEPLOYMENTS.find(([key]) => expected?.[key] !== artifactHashes[key])?.[0];
       if (changed) {
         throw new Error(`M006 ${changed} bytecode differs from ${hasCheckpoint
-          ? 'the build this deployment started with; use the same Foundry version and settings to finish it'
+          ? `the build this deployment started with, and out/ now holds the wrong build; ${REBUILD_HINT}`
           : 'the reviewed dry-run build; re-run --dry-run and review before broadcasting'}`);
       }
       if (!hasCheckpoint) {

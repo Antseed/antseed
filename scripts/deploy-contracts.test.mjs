@@ -3495,11 +3495,19 @@ test('M006 sends nothing and saves nothing when the broadcast build differs from
   // A resume builds again too: the matching files still in out/ say nothing about what this broadcast would compile.
   const saved = await readFile(context.checkpointFile, 'utf8');
   builtBytecode = '0x02';
-  await assert.rejects(broadcast(), /verificationRewards bytecode differs from the build this deployment started with/);
+  const rebuild = /\(cd packages\/contracts && FOUNDRY_OUT=out forge build --via-ir\)/;
+  await assert.rejects(broadcast(), (error) => (
+    /verificationRewards bytecode differs from the build this deployment started with/.test(error.message) && rebuild.test(error.message)
+  ));
   assert.equal(forgeCalls.includes('broadcast'), false, 'the resume sent nothing');
   assert.equal(await readFile(context.checkpointFile, 'utf8'), saved);
-  rewardsBytecode = '0x01';
+  // The refused build is still in out/, so the original settings alone don't resume: the error names the rebuild.
   builtBytecode = '0x01';
+  await assert.rejects(broadcast(), (error) => (
+    /local artifact for verificationRewards changed since checkpoint was created/.test(error.message) && rebuild.test(error.message)
+  ));
+  assert.deepEqual(forgeCalls, []);
+  rewardsBytecode = builtBytecode; // What that rebuild leaves in out/.
   await assert.rejects(broadcast(), /forge exited with status 1/);
   assert.equal(forgeCalls.includes('broadcast'), true, 'the original build resumes');
 });

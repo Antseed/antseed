@@ -40,8 +40,10 @@ pnpm contracts:deploy -- M006 --network base-mainnet --broadcast --signer verifi
 The runner (`scripts/deployments/m006.mjs`) broadcasts only from a clean tree and after a typed
 confirmation. A first broadcast needs the reviewed dry-run plan, and its own build must give the same bytecode
 for all four contracts as the dry run's; otherwise it stops before it saves or sends anything. A resumed broadcast
-builds again too, and must match the build the deployment started with. At its first run it pins N (the owner's pending nonce), the owner, the baseline
-addresses and any optional setting, KBF's slot guardrails included, in a
+builds again too, and must match the build the deployment started with. A refused resume leaves the wrong build in
+`out/`, so restore the original Foundry version and settings and run
+`(cd packages/contracts && FOUNDRY_OUT=out forge build --via-ir)` from the repo root before you retry.
+At its first run it pins N (the owner's pending nonce), the owner, the baseline addresses and any optional setting, KBF's slot guardrails included, in a
 checkpoint, and every later run passes those to the script. A later run that asks for other values is
 refused. Broadcast well before an epoch ends: if the epoch turns between the simulation and the last
 transaction, setting the rewards start epoch reverts, and a new `--dry-run` and `--broadcast` resume from
