@@ -1286,7 +1286,7 @@ export class AntseedNode extends EventEmitter {
       if (!this._started) {
         return;
       }
-      const enriched = peersToEnrich.filter((peer) => typeof peer.onChainStatsFetchedAt === "number" || peer.trust);
+      const enriched = peersToEnrich.filter((peer) => typeof peer.onChainStatsFetchedAt === "number");
       if (enriched.length === 0) {
         return;
       }
@@ -1400,8 +1400,7 @@ export class AntseedNode extends EventEmitter {
         results,
       });
       peer.verificationResults = results;
-      // Until the chain has answered for this peer, identity points alone would score it too low.
-      if (!this._trustSignalsClient || peer.onChainStatsFetchedAt !== undefined || this._onChainStatsCache.has(peer.peerId)) applyTrust(peer);
+      applyTrust(peer);
       return peer;
     } catch (err) {
       debugWarn(`[Node] External verification failed for ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
@@ -1619,26 +1618,28 @@ export class AntseedNode extends EventEmitter {
       this._applyTrust(peers, peersWithCompleteStats);
       return;
     }
-    let signals = new Map<string, TrustSignals>();
-    let unregistered = new Set<string>();
+    let signals: Map<string, TrustSignals>;
+    let unregistered: Set<string>;
     try {
       ({ signals, unregistered } = await client.readWithMisses([...new Set(stale.map((entry) => entry.address))]));
-      this._pruneOnChainStatsCache(Date.now());
     } catch (err) {
       debugWarn(`[Node] On-chain trust signal read failed: ${err instanceof Error ? err.message : err}`);
+      this._applyTrust(peers, peersWithCompleteStats);
+      return;
     }
     const fetchedAt = Date.now();
+    this._pruneOnChainStatsCache(fetchedAt);
     for (const { peer: p, address } of stale) {
-      const read = signals.get(address);
+      let read = signals.get(address);
       const previous = this._onChainStatsCache.get(p.peerId);
       if (read) {
+        // A signal whose own call failed is missing from `read`: keep its last known value.
+        if (previous?.signals?.agentId === read.agentId && previous.sellerContract === sellerContractOf(p)) read = { ...previous.signals, ...read };
         this._onChainStatsCache.set(p.peerId, { signals: read, fetchedAt, sellerContract: sellerContractOf(p) });
         applyTrustSignals(p, read, fetchedAt);
         peersWithCompleteStats.add(p);
       } else if (unregistered.has(address)) {
         this._onChainStatsCache.set(p.peerId, { signals: null, fetchedAt, sellerContract: sellerContractOf(p) });
-        // It lost its agent id: score it anew, or its old chain score stays.
-        if (previous?.signals && !previous.signals.washFlagged) peersWithCompleteStats.add(p);
       } else {
         // The read failed (e.g. a throttled call): nothing is cached, so the
         // next pass retries it, and a previous snapshot is still shown.
@@ -3035,6 +3036,8 @@ export class AntseedNode extends EventEmitter {
         ...(payments.serveWhileClosePending !== undefined
           ? { serveWhileClosePending: payments.serveWhileClosePending }
           : {}),
+        ...(payments.settlementIdleMs !== undefined ? { settlementIdleMs: payments.settlementIdleMs } : {}),
+        ...(payments.closeIdleMs !== undefined ? { closeIdleMs: payments.closeIdleMs } : {}),
         onChannelEnded: (channelId, channelsAddress, latestAuth, pool) => this._releaseColonyPoolHeld(channelId, channelsAddress, latestAuth, pool),
         endedChannelPool: (channel) => this._endedColonyPool(channel),
         onReserveFailed: (failure) => this.emit('payment:reserve-failed', failure),
@@ -3072,9 +3075,13 @@ export class AntseedNode extends EventEmitter {
         debugLog(`[Node] DepositRelayer initialized (relay=${payments.depositRelayAddress.slice(0, 10)}...)`);
       }
 
-      // Startup recovery: validate hydrated channels against on-chain state, then check timeouts
+      // Startup recovery: validate hydrated channels against on-chain state, then check timeouts.
+      // The timeout check is not awaited: it settles or closes each stale channel with its own
+      // transaction, and startup must not wait for a backlog of them.
       await this._sellerPaymentManager.validateHydratedChannels();
-      await this._sellerPaymentManager.checkTimeouts();
+      void this._sellerPaymentManager.checkTimeouts().catch((err: unknown) => {
+        debugWarn(`[Node] Startup channel timeout check failed: ${err instanceof Error ? err.message : err}`);
+      });
 
       // Initialize CloseRequested polling cursor to current block
       try {
