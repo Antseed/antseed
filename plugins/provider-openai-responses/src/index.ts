@@ -490,8 +490,6 @@ function collapseResponsesSseResponse(
   response: SerializedHttpResponse,
   movedInstructions?: string,
 ): SerializedHttpResponse {
-  // The buyer reads an HTTP error sent as SSE itself, with its status and code.
-  if (response.statusCode >= 400) return response;
   const result = parseResponsesSse(new TextDecoder().decode(response.body));
   if (!result) {
     return response;
@@ -502,7 +500,8 @@ function collapseResponsesSseResponse(
 
   return {
     ...response,
-    statusCode: result.statusCode ?? response.statusCode,
+    // An HTTP error keeps the upstream's status.
+    statusCode: response.statusCode >= 400 ? response.statusCode : result.statusCode ?? response.statusCode,
     headers: {
       ...response.headers,
       'content-type': 'application/json',
@@ -518,7 +517,7 @@ function parseResponsesSse(text: string): { body: Record<string, unknown>; statu
   for (const block of text.replace(/\r\n?/g, '\n').split('\n\n')) {
     const lines = block.split('\n');
     const event = lines
-      .find((line) => line.startsWith('event:'))
+      .filter((line) => line.startsWith('event:')).at(-1)
       ?.slice('event:'.length)
       .trim();
     // `response.incomplete` ends a stream that hit `max_output_tokens`; it carries
@@ -598,6 +597,9 @@ function normalizeUpstreamStreamError(payload: Record<string, unknown>): Record<
     : (typeof payload.type === 'string' ? payload.type : 'api_error');
   return {
     error: {
+      // The standard `error` event is flat; JSON drops these when undefined.
+      code: payload.code,
+      param: payload.param,
       ...error,
       type,
       message,

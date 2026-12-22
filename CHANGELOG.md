@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- `@antseed/provider-openai-responses` (testing only): a non-streaming request now gets JSON instead of raw SSE when the upstream's stream has no space after `event:` or `data:`, or ends lines with a lone CR. An HTTP error sent as SSE keeps its status and code instead of becoming a 502.
+- `@antseed/provider-openai-responses` (testing only): a non-streaming request now gets JSON instead of raw SSE when the upstream's stream has no space after `event:` or `data:`, or ends lines with a lone CR. An error sent as SSE keeps its code, and an HTTP error its status, in the JSON answer.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 

@@ -548,19 +548,12 @@ describe('provider-openai-responses plugin', () => {
       body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', instructions: 'Be brief.', input: 'hi', stream, ...extra })),
     });
 
-    it('in a buffered answer', async () => {
-      const { provider, cleanup } = setup(new TextEncoder().encode(sse));
-      const response = await provider.handleRequest(request(false));
-      const body = JSON.parse(new TextDecoder().decode(response.body)) as Record<string, unknown>;
-      expect(body.instructions).toBe('Be brief.');
-      expect(body.usage).toEqual({ input_tokens: 3, output_tokens: 1, total_tokens: 4 });
-      cleanup();
-    });
-
     it.each([
+      ['standard framing', sse],
       ['no space after the colon', sse.replace(/^(event|data): /gm, '$1:')],
       ['data split over lines with no space', sse.replace(/^data: \{/gm, 'data:{\ndata:')],
       ['lone CR line ends', sse.replaceAll('\n', '\r')],
+      ['repeated event lines, where the last one counts', sse.replace(/^event: /gm, 'event: ping\nevent: ')],
     ])('in a buffered answer whose SSE has %s', async (_name, stream) => {
       const { provider, cleanup } = setup(new TextEncoder().encode(stream));
       const response = await provider.handleRequest(request(false));
@@ -572,15 +565,20 @@ describe('provider-openai-responses plugin', () => {
       cleanup();
     });
 
-    it('but leaves an HTTP error sent as SSE to the buyer, with its status and code', async () => {
-      const error = '{"type":"error","code":"context_length_exceeded","message":"too long","param":null}';
-      for (const stream of [`event: error\ndata: ${error}\n\n`, `event:error\ndata:${error}\n\n`]) {
-        const { provider, cleanup } = setup(new TextEncoder().encode(stream), 400);
-        const response = await provider.handleRequest(request(false));
-        expect(response.statusCode).toBe(400);
-        expect(new TextDecoder().decode(response.body)).toBe(stream);
-        cleanup();
-      }
+    const errorData = '{"type":"error","code":"context_length_exceeded","message":"too long","param":"input"}';
+    it.each([
+      ['an HTTP 400 with standard framing', 400, `event: error\ndata: ${errorData}\n\n`, 400],
+      ['an HTTP 400 with no space after the colon', 400, `event:error\ndata:${errorData}\n\n`, 400],
+      ['a 200 stream', 200, `event: error\ndata: ${errorData}\n\n`, 502],
+    ])('but not in an error event, which becomes JSON with its code, from %s', async (_name, upstreamStatus, stream, status) => {
+      const { provider, cleanup } = setup(new TextEncoder().encode(stream), upstreamStatus);
+      const response = await provider.handleRequest(request(false));
+      expect(response.statusCode).toBe(status);
+      expect(response.headers['content-type']).toBe('application/json');
+      expect(JSON.parse(new TextDecoder().decode(response.body))).toEqual({
+        error: { type: 'error', code: 'context_length_exceeded', message: 'too long', param: 'input' },
+      });
+      cleanup();
     });
 
     it('in every streamed response event, however the stream is cut', async () => {
