@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- API adapter (`@antseed/api-adapter`) and buyer proxy (`@antseed/cli`): a translated request keeps image-only Responses turns, the image `detail` setting, and the text and images inside tool results. A seller that announces its inputs without `image` still gets only the text of tool results.
+
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 
 ### Packages

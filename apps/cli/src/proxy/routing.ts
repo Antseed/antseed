@@ -83,6 +83,15 @@ export function findMissingRequiredParameters(
   return requiredParameters.filter((parameter) => !supported.has(parameter.toLowerCase()))
 }
 
+/** Whether the peer lists the service's input modalities and `image` is not one. No list means unknown. */
+export function announcesNoImageInput(peer: PeerInfo, provider: string, service: string | null): boolean {
+  const named = <T>(entries: Record<string, T> | undefined, name: string): T | undefined => (
+    Object.entries(entries ?? {}).find(([key]) => key.trim().toLowerCase() === name.trim().toLowerCase())?.[1]
+  )
+  const inputs = named(named(peer.providerServiceCapabilities, provider)?.services, service ?? '')?.inputs
+  return inputs !== undefined && !inputs.includes('image')
+}
+
 // `strict` drops peers that don't advertise the requested service; `lenient`
 // falls back to the provider's protocol set so a pinned peer still dispatches
 // and surfaces the seller's real upstream error.

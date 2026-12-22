@@ -126,6 +126,7 @@ import {
   type NetworkRouterEntry,
 } from './network-models.js'
 import {
+  announcesNoImageInput,
   findFailingServiceRoutes,
   findMissingRouteParameters,
   findUnannouncedRequestParameters,
@@ -6325,6 +6326,7 @@ export class BuyerProxy {
         to: strategy.to,
         streamRequested: clientWantsStreaming,
         chatCacheControl: strategy.chatCacheControl,
+        toolResultImages: !announcesNoImageInput(selectedPeer, selectedRoutePlan.provider, latencyServiceId),
       })
       if (!transformed) {
         res.writeHead(502, { 'content-type': 'text/plain' })

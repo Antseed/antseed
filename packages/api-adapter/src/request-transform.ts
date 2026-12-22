@@ -6,6 +6,7 @@ import {
   renderCanonicalRequestToAnthropicMessagesBody,
   renderCanonicalRequestToOpenAIChatBody,
   renderCanonicalRequestToOpenAIResponsesBody,
+  withoutToolResultImages,
   type CanonicalLlmRequest,
 } from './canonical.js';
 import {
@@ -48,6 +49,11 @@ export interface ServiceApiRequestTransformOptions {
    * retry without them.
    */
   chatCacheControl?: boolean;
+  /**
+   * On by default. `false` keeps only the text of tool results, for a target known to take no images: one
+   * image a tool returned would otherwise fail this request and every later one that repeats the history.
+   */
+  toolResultImages?: boolean;
 }
 
 const CLIENT_STREAM_REQUESTED_HEADER = 'x-antseed-client-stream-requested';
@@ -123,7 +129,10 @@ export function transformRequest(
   const requestForRender = streamRequested === normalized.stream
     ? normalized
     : { ...normalized, stream: streamRequested };
-  const transformedBody = render(requestForRender, options);
+  const transformedBody = render(
+    options.toolResultImages === false ? withoutToolResultImages(requestForRender) : requestForRender,
+    options,
+  );
   const transformedHeaders = headersForTargetProtocol(request.headers, options.to);
   if (options.to === 'openai-responses') {
     transformedBody.stream = true;
@@ -160,7 +169,8 @@ function requestsThinking(body: Record<string, unknown>): boolean {
 /**
  * Render a Chat Completions, Anthropic Messages or Responses request body as a plain
  * OpenAI Chat Completions body, using the same normalizers and message grouping as
- * `transformRequest`. Returns null for unsupported protocols.
+ * `transformRequest`, without the images of tool results (a router ranks on it and never
+ * answers it). Returns null for unsupported protocols.
  */
 export function renderRequestBodyAsOpenAIChat(
   from: ServiceApiProtocol,
@@ -169,7 +179,7 @@ export function renderRequestBodyAsOpenAIChat(
   if (from === 'openai-chat-completions') return structuredClone(body);
   const normalize = REQUEST_NORMALIZERS[from];
   if (!normalize) return null;
-  return renderCanonicalRequestToOpenAIChatBody(normalize(body), {
+  return renderCanonicalRequestToOpenAIChatBody(withoutToolResultImages(normalize(body)), {
     groupAssistantToolCallsWithPreviousMessage: groupsAssistantToolCalls(from),
   });
 }

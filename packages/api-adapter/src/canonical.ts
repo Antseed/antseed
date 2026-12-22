@@ -89,7 +89,7 @@ export function anthropicReasoningEffortFields(effort: string): Record<string, u
 
 export type CanonicalContentPart =
   | { type: 'text'; text: string }
-  | { type: 'image'; url?: string; mediaType?: string; data?: string };
+  | { type: 'image'; url?: string; mediaType?: string; data?: string; detail?: string };
 
 export type CanonicalResponseMessagePhase = 'commentary' | 'final_answer';
 
@@ -103,7 +103,8 @@ export type CanonicalInputItem =
     reasoning?: string;
   }
   | { type: 'function_call'; id: string; name: string; arguments: Record<string, unknown> | string; reasoning?: string }
-  | { type: 'function_call_output'; callId: string; output: string };
+  /** `output` is the result's text; `parts` is its whole content in order, set only when it holds an image. */
+  | { type: 'function_call_output'; callId: string; output: string; parts?: CanonicalContentPart[] };
 
 export type CanonicalCacheControlTtl = '5m' | '1h';
 
@@ -215,6 +216,14 @@ function toolParameters(parameters: unknown): Record<string, unknown> {
     : { type: 'object', properties: {} };
 }
 
+/** The request with only the text of its tool results. */
+export function withoutToolResultImages(request: CanonicalLlmRequest): CanonicalLlmRequest {
+  return {
+    ...request,
+    input: request.input.map((item) => (item.type === 'function_call_output' ? { ...item, parts: undefined } : item)),
+  };
+}
+
 export function renderCanonicalRequestToOpenAIChatBody(
   request: CanonicalLlmRequest,
   options: {
@@ -261,6 +270,10 @@ export function renderCanonicalRequestToOpenAIChatBody(
     });
   }
 
+  // A Chat Completions tool message takes text only, so the images of a run of tool results follow the
+  // whole run in one user message, each named by its result's position in the run.
+  let toolResultImages: CanonicalContentPart[] = [];
+  let toolResultNumber = 0;
   for (const [index, item] of request.input.entries()) {
     if (item.type === 'message') {
       const isBreakpoint = breakpointInputIndices?.has(index) ?? false;
@@ -319,6 +332,17 @@ export function renderCanonicalRequestToOpenAIChatBody(
     const toolMessage: Record<string, unknown> = { role: 'tool', tool_call_id: item.callId, content: item.output };
     messages.push(toolMessage);
     markIfBreakpoint(toolMessage, index);
+    toolResultNumber += 1;
+    if (item.parts) {
+      toolResultImages.push(
+        { type: 'text', text: `Images from tool result ${toolResultNumber}:` },
+        ...item.parts.filter((part) => part.type === 'image'),
+      );
+    }
+    if (request.input[index + 1]?.type === 'function_call_output') continue;
+    if (toolResultImages.length > 0) messages.push({ role: 'user', content: renderCanonicalContentToOpenAIChat(toolResultImages) });
+    toolResultImages = [];
+    toolResultNumber = 0;
   }
 
   const body: Record<string, unknown> = {
@@ -391,7 +415,7 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
     input.push({
       type: 'function_call_output',
       call_id: responseFunctionCallId(item.callId),
-      output: item.output,
+      output: item.parts ? renderCanonicalContentToOpenAIResponses(item.parts, 'user') : item.output,
     });
   }
 
@@ -653,7 +677,7 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
       appendBlock('user', {
         type: 'tool_result',
         tool_use_id: item.callId,
-        content: item.output,
+        content: item.parts ? renderCanonicalContentToAnthropic(item.parts) : item.output,
       });
     }
     if (breakpoints.inputIndices.includes(index)) {
@@ -885,7 +909,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
         request.input.push({
           type: 'function_call_output',
           callId: typeof msg.call_id === 'string' ? msg.call_id : '',
-          output: typeof msg.output === 'string' ? msg.output : '',
+          ...toolResultContent(canonicalContentFromOpenAIResponses(msg.output)),
         });
         continue;
       }
@@ -917,7 +941,9 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
       const content = canonicalContentFromOpenAIResponses(msg.content);
       // Non-message items (reasoning, web_search_call, ...) carry no renderable
       // text — dropping them avoids injecting empty user messages mid-history.
-      if (type !== 'message' && textFromCanonicalContent(content).length === 0) continue;
+      // A user turn holding only an image is a message too.
+      const userImage = role === 'user' && content.some(carriesContent);
+      if (type !== 'message' && !userImage && textFromCanonicalContent(content).length === 0) continue;
       const phase = role === 'assistant' ? normalizeResponseMessagePhase(msg.phase) : undefined;
       const turnReasoning = reasoning.take();
       request.input.push({ type: 'message', role, content, ...(phase ? { phase } : {}), ...(role === 'assistant' ? turnReasoning : {}) });
@@ -1349,7 +1375,7 @@ function renderCanonicalContentToOpenAIChat(
     }
     if (textOnly) continue;
     const url = imageUrlFromCanonicalPart(part);
-    if (url) rendered.push({ type: 'image_url', image_url: { url } });
+    if (url) rendered.push({ type: 'image_url', image_url: { url, ...(part.detail ? { detail: part.detail } : {}) } });
   }
   return rendered;
 }
@@ -1363,7 +1389,7 @@ function renderCanonicalContentToOpenAIResponses(content: CanonicalContentPart[]
       continue;
     }
     const url = imageUrlFromCanonicalPart(part);
-    if (url) rendered.push({ type: 'input_image', image_url: url });
+    if (url) rendered.push({ type: 'input_image', image_url: url, ...(part.detail ? { detail: part.detail } : {}) });
   }
   return rendered;
 }
@@ -1398,10 +1424,10 @@ function canonicalContentFromOpenAIChat(value: unknown): CanonicalContentPart[] 
     const block = part as Record<string, unknown>;
     if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
     if (block.type === 'image_url' && block.image_url && typeof block.image_url === 'object') {
-      const url = (block.image_url as Record<string, unknown>).url;
-      return typeof url === 'string' ? [canonicalImageFromUrl(url)] : [];
+      const { url, detail } = block.image_url as Record<string, unknown>;
+      return typeof url === 'string' ? [canonicalImageFromUrl(url, detail)] : [];
     }
-    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url)];
+    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url, block.detail)];
     return [];
   });
 }
@@ -1413,14 +1439,32 @@ function canonicalContentFromOpenAIResponses(value: unknown): CanonicalContentPa
     if (!part || typeof part !== 'object') return [];
     const block = part as Record<string, unknown>;
     if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
-    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url)];
+    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url, block.detail)];
     return [];
   });
 }
 
-function canonicalImageFromUrl(url: string): CanonicalContentPart {
+/** `detail` is copied as the client wrote it: both OpenAI protocols use the same words. */
+function canonicalImageFromUrl(url: string, detail: unknown): CanonicalContentPart {
   const data = url.match(/^data:([^;,]+);base64,(.*)$/);
-  return data ? { type: 'image', mediaType: data[1], data: data[2] } : { type: 'image', url };
+  return {
+    type: 'image',
+    ...(data ? { mediaType: data[1], data: data[2] } : { url }),
+    ...(typeof detail === 'string' ? { detail } : {}),
+  };
+}
+
+/** The ordered parts of an Anthropic `tool_result`: its text and images. */
+function canonicalContentFromAnthropicToolResult(content: unknown): CanonicalContentPart[] {
+  return (Array.isArray(content) ? content : [content]).flatMap((part): CanonicalContentPart[] => {
+    const image = part?.type === 'image' ? canonicalImageFromAnthropicSource(part.source) : undefined;
+    return image ? [image] : [{ type: 'text', text: toStringContent(part) }];
+  });
+}
+
+function toolResultContent(content: CanonicalContentPart[]): { output: string; parts?: CanonicalContentPart[] } {
+  const hasImage = content.some((part) => part.type === 'image' && carriesContent(part));
+  return { output: textFromCanonicalContent(content), ...(hasImage ? { parts: content } : {}) };
 }
 
 function canonicalImageFromAnthropicSource(source: unknown): CanonicalContentPart | undefined {
@@ -1616,7 +1660,7 @@ function appendAnthropicContentBlocks(
       const callId = typeof block.tool_use_id === 'string' ? block.tool_use_id : '';
       if (callId.length > 0) {
         appendItem(
-          { type: 'function_call_output', callId, output: toStringContent(block.content) },
+          { type: 'function_call_output', callId, ...toolResultContent(canonicalContentFromAnthropicToolResult(block.content)) },
           anthropicCacheControlOf(block),
         );
       }

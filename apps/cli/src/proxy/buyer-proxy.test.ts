@@ -9896,6 +9896,27 @@ function chatAnswer(requestId: string) {
   })
 }
 
+test('a translated tool-result image reaches a seller unless it announces inputs without images', async () => {
+  const raw = JSON.stringify({
+    model: 'example-model',
+    max_tokens: 256,
+    messages: [
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'c1', name: 'snap', input: {} }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: [
+        { type: 'text', text: 'Captured.' },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } },
+      ] }] },
+    ],
+  })
+  for (const [inputs, imageSent] of [[undefined, true], [['text', 'image'], true], [['text'], false]] as const) {
+    const peer = chatOnlySeller('c')
+    if (inputs) peer.providerServiceCapabilities = { openai: { services: { 'example-model': { inputs: [...inputs] } } } }
+    const sent = await bytesSentToPeer(peer, raw, '/v1/messages')
+    assert.ok(sent.includes('Captured.'), sent)
+    assert.equal(sent.includes('aW1hZ2U='), imageSent, `inputs ${JSON.stringify(inputs)}: ${sent}`)
+  }
+})
+
 test('chat cache_control: an Anthropic request keeps its breakpoints toward a Chat Completions seller with no metadata or config for them', async () => {
   const peer = chatOnlySeller('c')
   const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
