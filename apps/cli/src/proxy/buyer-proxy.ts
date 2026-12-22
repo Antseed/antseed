@@ -6545,7 +6545,10 @@ export class BuyerProxy {
       if (wantsStreaming) {
         const response = await this._node.sendRequestStream(selectedPeer, requestForPeer, {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
-            if (!metadata.streaming) return
+            if (!metadata.streaming) {
+              streamEnded = true // A whole response ends a stream too.
+              return
+            }
             // The seller is answering: from here a slow answer is still an answer.
             sellerClock.stopDeadline()
             const at = Date.now()

@@ -81,8 +81,9 @@ function preContentFrame(event: Json, name: string): 'opening' | 'failed' | 'con
   if (!isBlank(event['usage']) || !isBlank(response?.['usage']) || asObject(event['message']) || hasItems(response?.['output'])) return 'content'
   const choices = event['choices']
   if (isStreamError(event) || name === 'error') {
-    const ids = [event, event['error'], response?.['error']].map(asObject).flatMap((error) => [error?.['code'], error?.['type']])
-      .filter((id) => !isBlank(id) && !isStreamErrorType(id))
+    const errors = [event['error'], response?.['error']].map(asObject)
+    const ids = [event['code'], isStreamErrorType(event['type']) ? null : event['type'], ...errors.flatMap((error) => [error?.['code'], error?.['type']])]
+      .filter((id) => !isBlank(id))
     return choices === undefined && ids.length > 0 && ids.every((id) => SELLER_ERROR_IDS.has(id)) ? 'failed' : 'content'
   }
   if (event['type'] === 'response.created' || event['type'] === 'response.in_progress') return 'opening'
