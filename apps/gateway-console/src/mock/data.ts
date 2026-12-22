@@ -196,8 +196,9 @@ export function seed() {
   const presets: Preset[] = [
     { id: 'pre_1', slug: 'code-review', name: 'Code review', workspaceId: 'ws_default', model: 'qwen3-coder-480b', routingPolicy: { requireVerified: true }, systemPrompt: 'You are a careful code reviewer.', params: { temperature: 0.2 }, createdAt: now - 3 * DAY },
   ]
-  const invites: Invite[] = [
-    { id: 'inv_1', label: 'Robin Contractor', email: null, orgRole: 'member', expiresAt: now + 2 * DAY, createdAt: now - DAY },
+  // memberId and createdBy are mock-only, like the gateway's own columns: list responses leave them out.
+  const invites: Array<Invite & { memberId?: string; createdBy?: string }> = [
+    { id: 'inv_1', label: 'Robin Contractor', email: null, orgRole: 'member', expiresAt: now + 2 * DAY, createdAt: now - DAY, memberId: 'mem_robin' },
   ]
   const adminTokens: AdminToken[] = [
     { id: 'tok_1', label: 'Terraform', hint: 'antseed_admin_…9f2c', scope: 'admin', createdByMemberId: 'mem_owner', expiresAt: now + 75 * DAY, createdAt: now - 15 * DAY, lastUsedAt: now - 2 * DAY },

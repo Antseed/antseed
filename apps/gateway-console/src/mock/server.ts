@@ -16,6 +16,7 @@ import type {
   RouteSelection,
 } from '../api/types'
 import { LIMIT_PERIODS } from '../lib/format'
+import { isNeverJoined } from '../lib/members'
 import { MASKED_VALUE } from '../lib/headers'
 import { tighterLimits } from '../lib/key-layers'
 import { samePeerId } from '../lib/peer-id'
@@ -568,7 +569,7 @@ function setMemberStatus(id: string, status: 'active' | 'disabled'): Member {
   const target = findMember(id)
   if (target.orgRole === 'owner' && caller.orgRole !== 'owner') throw forbidden('Only an owner can change an owner')
   if (status === 'disabled' && target.id === caller.id) throw new MockError(409, 'cannot_disable_self', 'You cannot disable yourself')
-  if (status === 'active' && (target.status === 'invited' || target.neverJoined)) throw new MockError(409, 'invite_pending', 'This member has not accepted their invite yet')
+  if (status === 'active' && isNeverJoined(target)) throw new MockError(409, 'invite_pending', 'This member has not accepted their invite yet')
   target.status = status
   if (status === 'disabled') db.keys.filter((k) => k.ownerMemberId === target.id).forEach((k) => { k.status = 'revoked' })
   audit(status === 'disabled' ? 'member.disable' : 'member.enable', { kind: 'member', id: target.id, label: target.label })
@@ -579,7 +580,7 @@ function requireNeverJoined(id: string): Member {
   const caller = requireOrgAdmin()
   const target = findMember(id)
   if (target.orgRole === 'owner' && caller.orgRole !== 'owner') throw forbidden('Only an owner can change an owner')
-  if (!(target.neverJoined ?? target.status === 'invited')) throw new MockError(409, 'member_joined', `${target.label} has joined the console; disable them instead`)
+  if (!isNeverJoined(target)) throw new MockError(409, 'member_joined', `${target.label} has joined the console; disable them instead`)
   return target
 }
 
@@ -587,6 +588,8 @@ function resendInvite(id: string) {
   const target = requireNeverJoined(id)
   target.status = 'invited'
   const invite = { id: newId('inv'), label: target.label, email: target.email, orgRole: target.orgRole, expiresAt: Date.now() + 72 * 3600_000, createdAt: Date.now() }
+  // Like the gateway: the new invite replaces the member's open ones.
+  db.invites = [...db.invites.filter((entry) => entry.memberId !== target.id), { ...invite, memberId: target.id, createdBy: currentMember().id }]
   audit('invite.resend', { kind: 'member', id: target.id, label: target.label })
   return { ...invite, url: `${window.location.origin}/console/invite#${secret('inv_')}` }
 }
@@ -595,6 +598,7 @@ function removeMember(id: string): null {
   const target = requireNeverJoined(id)
   if (db.keys.some((k) => k.ownerMemberId === target.id)) throw new MockError(409, 'member_has_history', `Keys or requests belong to ${target.label}; disable them instead`)
   db.members = db.members.filter((m) => m.id !== target.id)
+  db.invites = db.invites.filter((entry) => entry.memberId !== target.id)
   for (const roles of Object.values(db.workspaceMembers)) delete roles[target.id]
   audit('member.delete', { kind: 'member', id: target.id, label: target.label })
   return null
@@ -839,7 +843,7 @@ const routes: Array<[string, string, Handler]> = [
   ['GET', '/invites', () => {
     const caller = currentMember()
     return db.invites.filter((invite) => isOrgAdmin(caller) || (invite as { createdBy?: string }).createdBy === caller.id)
-      .map(({ createdBy: _createdBy, ...invite }: typeof db.invites[number] & { createdBy?: string }) => invite)
+      .map(({ createdBy: _createdBy, memberId: _memberId, ...invite }) => invite)
   }],
   ['POST', '/invites', ({ body }) => createInvite(body)],
   ['DELETE', '/invites/:id', ({ params }) => {

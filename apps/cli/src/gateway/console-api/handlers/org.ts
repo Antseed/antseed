@@ -179,10 +179,8 @@ export function registerOrgRoutes(router: ConsoleRouter, deps: ConsoleDeps): voi
     const target = requireMemberRecord(deps, params['id']!)
     assertMayManage(deps, principal, target)
     const input = asObject(body)
-    const hours = input['expiresInHours'] ?? DEFAULT_INVITE_HOURS
-    if (typeof hours !== 'number') throw badRequest(`expiresInHours must be between 1 and ${MAX_INVITE_HOURS}`)
     const { invite, token } = resendInvite(deps, requestActor(deps, request), target.id, {
-      expiresInHours: hours,
+      expiresInHours: input['expiresInHours'] as number | undefined,
       createdBy: principal?.kind === 'member' ? principal.memberId : null,
     }, memberCredentials(deps))
     return respond(201, inviteDto(invite, consoleUrl(deps, headers.host, `/invite#${token}`)))

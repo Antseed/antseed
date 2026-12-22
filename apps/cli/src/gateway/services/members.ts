@@ -33,6 +33,12 @@ export interface InviteInput {
   createdBy: string | null
 }
 
+/** When an invite made now expires: `hours` (default DEFAULT_INVITE_HOURS) from now, at most MAX_INVITE_HOURS. */
+function inviteExpiresAt(ctx: Pick<ServiceContext, 'now'>, hours: unknown = DEFAULT_INVITE_HOURS): number {
+  if (typeof hours !== 'number' || !(hours > 0) || hours > MAX_INVITE_HOURS) throw badRequest(`expiresInHours must be between 1 and ${MAX_INVITE_HOURS}`)
+  return ctx.now() + hours * HOUR_MS
+}
+
 /** Creates an invited member (already in their workspaces) and a single-use link token. */
 export function inviteMember(ctx: ServiceContext, actor: Actor, input: InviteInput): { invite: InviteRecord; token: string } {
   const { store } = ctx
@@ -42,8 +48,7 @@ export function inviteMember(ctx: ServiceContext, actor: Actor, input: InviteInp
     if (!WORKSPACE_ROLES.includes(entry.role)) throw badRequest('workspace role must be admin or member')
     if (!store.getWorkspace(entry.workspaceId)) throw notFound(`Workspace ${entry.workspaceId}`)
   }
-  const hours = input.expiresInHours ?? DEFAULT_INVITE_HOURS
-  if (typeof hours !== 'number' || !(hours > 0) || hours > MAX_INVITE_HOURS) throw badRequest(`expiresInHours must be between 1 and ${MAX_INVITE_HOURS}`)
+  const expiresAt = inviteExpiresAt(ctx, input.expiresInHours)
   const email = input.email
   if (email && store.findMemberByEmail(email)) throw new ConsoleError(409, 'member_exists', 'A member with this email already exists')
   const { invite, token } = store.createInvite({
@@ -51,7 +56,7 @@ export function inviteMember(ctx: ServiceContext, actor: Actor, input: InviteInp
     email,
     orgRole: input.orgRole,
     workspaces: input.workspaces,
-    expiresAt: ctx.now() + hours * HOUR_MS,
+    expiresAt,
     createdBy: input.createdBy,
   })
   ctx.log(`console: invite ${invite.id} created for member ${invite.memberId}`)
@@ -76,8 +81,10 @@ export function cancelInvite(ctx: ServiceContext, actor: Actor, id: string): Inv
 }
 
 /**
- * Invited and never joined: not active, no used invite and no sign-in
- * method. A disabled member whose invite was revoked or expired counts too.
+ * Invited and never joined: not active, never joined by the store's record
+ * and no sign-in method. A disabled member whose invite was revoked or
+ * expired counts too; a member who joined and later lost every sign-in
+ * method does not. The console's `neverJoined` flag comes from here.
  */
 export function memberNeverJoined(ctx: Pick<ServiceContext, 'store'>, memberId: string, credentials?: MemberCredentials): boolean {
   return ctx.store.memberNeverJoined(memberId) && (credentials?.credentialsFor(memberId).length ?? 0) === 0
@@ -94,7 +101,8 @@ function requireNeverJoined(ctx: Pick<ServiceContext, 'store'>, member: MemberRe
 
 /**
  * A new invite link for a member who never joined (invited or disabled),
- * replacing their open invites. Their workspaces and role carry over.
+ * replacing their open invites and any sign-up started from them. Their
+ * workspaces and role carry over.
  */
 export function resendInvite(
   ctx: ServiceContext,
@@ -105,9 +113,7 @@ export function resendInvite(
 ): { invite: InviteRecord; token: string } {
   const target = requireMemberRecord(ctx, memberId)
   requireNeverJoined(ctx, target, credentials)
-  const hours = input.expiresInHours ?? DEFAULT_INVITE_HOURS
-  if (typeof hours !== 'number' || !(hours > 0) || hours > MAX_INVITE_HOURS) throw badRequest(`expiresInHours must be between 1 and ${MAX_INVITE_HOURS}`)
-  const result = ctx.store.reissueInvite(target.id, { expiresAt: ctx.now() + hours * HOUR_MS, createdBy: input.createdBy })
+  const result = ctx.store.reissueInvite(target.id, { expiresAt: inviteExpiresAt(ctx, input.expiresInHours), createdBy: input.createdBy })
   if (!result) throw new ConsoleError(409, 'member_joined', `${target.label} has joined the console; disable them instead`)
   ctx.log(`console: invite ${result.invite.id} re-sent to member ${target.id}`)
   recordAudit(ctx, actor, 'invite.resend', { kind: 'member', id: target.id, label: target.label }, {

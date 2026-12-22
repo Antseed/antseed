@@ -13,7 +13,6 @@ import {
   disableMember,
   enableMember,
   inviteMember,
-  memberNeverJoined,
   removeCredential,
   removeUnjoinedMember,
   requireOpenInvite,
@@ -159,7 +158,7 @@ export function registerGatewayMemberCommands(gateway: Command): void {
     .action((idOrEmail: string, options: ConsoleLocationOptions & { expiresInHours?: number; json: boolean }, cmd: Command) => withGateway(cmd, ({ store, ctx, actor }) => {
       const target = requireMember(store, idOrEmail)
       const location = resolveConsoleLocation(store, options)
-      const { invite, token } = resendInvite(ctx, actor, target.id, { expiresInHours: options.expiresInHours ?? DEFAULT_INVITE_HOURS, createdBy: null }, credentialStore(store))
+      const { invite, token } = resendInvite(ctx, actor, target.id, { expiresInHours: options.expiresInHours, createdBy: null }, credentialStore(store))
       const url = `${consoleBaseUrl(location)}/console/invite#${token}`
       if (options.json) {
         printJson({ id: invite.id, memberId: invite.memberId, label: invite.label, email: invite.email, orgRole: invite.orgRole, url, expiresAt: isoOrNull(invite.expiresAt) })
@@ -325,9 +324,6 @@ export function registerGatewayMemberCommands(gateway: Command): void {
     .argument('<member>', 'member id or email')
     .action((idOrEmail: string, _options: unknown, cmd: Command) => withGateway(cmd, ({ store, ctx, actor }) => {
       const target = requireMember(store, idOrEmail)
-      if (target.status === 'invited' || memberNeverJoined(ctx, target.id, credentialStore(store))) {
-        throw new Error('This member has not accepted their invite yet; send a new one with `antseed gateway member reinvite`.')
-      }
       enableMember(ctx, actor, target.id, credentialStore(store))
       console.log(`Enabled ${target.label} (${target.id}).`)
     }))
