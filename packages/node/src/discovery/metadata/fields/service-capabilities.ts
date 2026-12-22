@@ -31,11 +31,11 @@ const CAP_VAL_VIDEO_OPTIONS = 1 << 3;
 const CAP_VAL_SPEECH_OPTIONS = 1 << 4;
 /** v19+: a reasoning effort list follows the speech options. */
 const CAP_VAL_REASONING_EFFORTS = 1 << 5;
-/** v20+: a uint32 maxPromptTokens follows the reasoning efforts. */
+/** v22+: a uint32 maxPromptTokens follows the reasoning efforts. */
 const CAP_VAL_MAX_PROMPT_TOKENS = 1 << 6;
-/** v20+: an extension flags byte follows maxPromptTokens for further capability fields. */
+/** v22+: an extension flags byte follows maxPromptTokens for further capability fields. */
 const CAP_VAL_EXT_FLAGS = 1 << 7;
-/** Extension flag bits (v20+): bit 7 is reserved for chaining a further flags byte. */
+/** Extension flag bits (v22+): bit 7 is reserved for chaining a further flags byte. */
 const CAP_EXT_QUANTIZATION = 1 << 0;
 const CAP_VALUE_MASK = CAP_VAL_REASONING | CAP_VAL_TOOL_USE | CAP_VAL_STRUCTURED_OUTPUT
   | CAP_VAL_VIDEO_OPTIONS;
@@ -183,8 +183,8 @@ function decodeStrings(reader: MetadataReader): string[] {
 /**
  * [count:1|2] then [serviceLen:1][service:N][presence:1][contextWindow:4?][maxOutputTokens:4?]
  * [inputs:1?][outputs:1?][valueBits:1][parameterCount:1 + params?][videoOptions?][speechOptions? (v15+)]
- * [reasoningEffortCount:1 + efforts? (v19+)][maxPromptTokens:4? (v20+)][extBits:1? (v20+)]
- * [quantization? (v20+, len:1 + utf8)]. An empty effort list sets its value bit with a zero
+ * [reasoningEffortCount:1 + efforts? (v19+)][maxPromptTokens:4? (v22+)][extBits:1? (v22+)]
+ * [quantization? (v22+, len:1 + utf8)]. An empty effort list sets its value bit with a zero
  * count, so "none" stays distinct from "unknown".
  */
 export const serviceCapabilitiesField: ProviderField = {

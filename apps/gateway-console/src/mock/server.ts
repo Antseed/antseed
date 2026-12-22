@@ -11,7 +11,7 @@
  * member of Default and an admin of Research.
  */
 import type {
-  AdminToken, ApiKey, AuditEntry, BillingProfile, BuyerLimits, DepositConfirmation, PurchaseStatement, StatementSummary, FreeTierStake, GatewayExposure, GatewayExposureMode, GatewayUpdate, Me, MeResponse, Member, RequestDetail, RequestLogEntry, RoutePreview, RoutingPolicy,
+  AdminToken, ApiKey, AuditEntry, BillingProfile, Branding, BuyerLimits, DepositConfirmation, PurchaseStatement, StatementSummary, FreeTierStake, GatewayExposure, GatewayExposureMode, GatewayUpdate, Me, MeResponse, Member, RequestDetail, RequestLogEntry, RoutePreview, RoutingPolicy,
   UsageGroupBy, Workspace, WorkspaceRole,
   RouteSelection,
 } from '../api/types'
@@ -23,7 +23,7 @@ import { combinePolicies, expandLists } from '../lib/policy-match'
 import { fakeAddress, mockNetworkModels, mockNetworkRouters, mockRouteSelection, seed } from './data'
 // The card renderer is the seller service's own (no copy in the console).
 import { sellerCardSvg } from '../../../cli/src/seller-monitor/card'
-import { mockCheckVerifications, mockResetSellerOverrides, mockRestartSeller, mockSaveVerifications, mockSellerEvents, mockSellerLogDetail, mockSellerLogs, mockSellerMarket, mockSellerPromote, mockSellerReputation, mockSellerSettingsState, mockSellerStatus, mockSellerUsage, mockTelegramChats, mockTestAlert, mockUpdateSellerAlerts, mockUpdateSellerSettings } from './seller'
+import { mockCheckVerifications, mockResetSellerOverrides, mockRestartSeller, mockSaveVerifications, mockSellerEvents, mockSellerLogDetail, mockSellerLogs, mockSellerMarket, mockSellerPromote, mockSellerReputation, mockSellerSettingsState, mockSellerStatus, mockSellerUsage, mockSellerWorkers, mockTelegramChats, mockTestAlert, mockUpdateSellerAlerts, mockUpdateSellerSettings } from './seller'
 import { mockAlertDeliveries, mockAlerts, mockCreateAlertDestination, mockDeleteAlertDestination, mockRotateAlertSecret, mockSaveAlertSettings, mockTestAlertDestination, mockUpdateAlertDestination } from './alerts'
 import { mockChatModels, mockChatStream, mockChatThread, mockChatThreads, mockDeleteChatThread } from './chat'
 import { mockOperatorState, OPERATOR_SCENARIOS, scenarioOperator, type OperatorScenario } from './operator'
@@ -705,6 +705,8 @@ function withoutSaveFlags(body: any) {
   return input
 }
 
+let mockBranding: Branding = { name: null, logo: null, logoDark: null }
+
 function maskedSettings() {
   const headers = Object.fromEntries(Object.keys(db.settings.observability.otlpHeaders).map((name) => [name, MASKED_VALUE]))
   return { ...db.settings, observability: { ...db.settings.observability, otlpHeaders: headers } }
@@ -732,6 +734,7 @@ const routes: Array<[string, string, Handler]> = [
   ['GET', '/seller/status', () => { requireOrgAdmin(); return mockSellerStatus() }],
   ['GET', '/seller/events', () => { requireOrgAdmin(); return mockSellerEvents() }],
   ['GET', '/seller/usage', ({ query }) => { requireOrgAdmin(); return mockSellerUsage(Number(query.get('days') ?? 14)) }],
+  ['GET', '/seller/workers', () => { requireOrgAdmin(); return mockSellerWorkers() }],
   ['GET', '/seller/settings', () => { requireOrgAdmin(); return mockSellerSettingsState() }],
   ['PATCH', '/seller/settings', ({ body }) => {
     requireOrgAdmin()
@@ -1118,6 +1121,13 @@ const routes: Array<[string, string, Handler]> = [
     return { ...db.settings, restartRequired: true }
   }],
   ['PUT', '/settings/observability', ({ body }) => { requireOrgAdmin(); db.settings.observability = observability(body); return maskedSettings() }],
+  ['GET', '/branding', () => mockBranding],
+  ['PUT', '/settings/branding', ({ body }) => {
+    requireOrgAdmin()
+    mockBranding = { name: body?.name ?? null, logo: body?.logo ?? null, logoDark: body?.logoDark ?? null }
+    audit('settings.branding.update')
+    return mockBranding
+  }],
   ['PUT', '/settings/telemetry', ({ body }) => {
     requireOrgAdmin()
     if (typeof body?.enabled !== 'boolean') throw new MockError(400, 'invalid_request', 'enabled must be true or false')

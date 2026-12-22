@@ -15,8 +15,29 @@ export {
   type ResponseAuthEvent,
 } from './node.js';
 export { DEFAULT_BUYER_IDENTITY, isValidBuyerIdentityName } from './buyer-identity-context.js';
-export type { Provider, ProviderRequestRefusal, ProviderStreamCallbacks, ServiceHealthStatus, UpstreamAccountStatus } from './interfaces/seller-provider.js';
-export { VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, VIDEO_DOWNLOAD_MAX_BYTES, VIDEO_DOWNLOAD_CHUNK_BYTES, ANTSEED_STREAMING_RESPONSE_HEADER, ANTSEED_REQUIRE_TEE_HEADER } from './types/http.js';
+export type { Provider, ProviderRequestCharge, ProviderRequestRefusal, ProviderStreamCallbacks, ServiceHealthStatus, UpstreamAccountStatus } from './interfaces/seller-provider.js';
+export { PROVIDER_BUSY_HEADER } from './interfaces/seller-provider.js';
+export {
+  VIDEO_DOWNLOAD_STREAM_HEADER,
+  VIDEO_DOWNLOAD_STREAM_VERSION,
+  VIDEO_DOWNLOAD_MAX_BYTES,
+  VIDEO_DOWNLOAD_LEGACY_MAX_BYTES,
+  VIDEO_DOWNLOAD_HARD_MAX_BYTES,
+  VIDEO_DOWNLOAD_MAX_BYTES_HEADER,
+  VIDEO_TOO_LARGE_CODE,
+  VIDEO_DOWNLOAD_CHUNK_BYTES,
+  VIDEO_DOWNLOAD_WINDOW_HEADER,
+  VIDEO_DOWNLOAD_DEFAULT_WINDOW,
+  MAX_VIDEO_DOWNLOAD_WINDOW,
+  parseVideoDownloadWindow,
+  parseVideoDownloadMaxBytes,
+  resolveBuyerVideoDownloadMaxBytes,
+  clampVideoDownloadMaxBytes,
+  headerValue,
+  isPermanentVideoTooLargeResponse,
+  ANTSEED_STREAMING_RESPONSE_HEADER,
+  ANTSEED_REQUIRE_TEE_HEADER,
+} from './types/http.js';
 export {
   ModelHealthChecker,
   DEFAULT_HEALTH_CHECK_INTERVAL_MS,
@@ -107,11 +128,12 @@ export {
   type AntseedErrorCode,
 } from './errors.js';
 export { VIDEO_JOB_HOLD_CODES, type VideoJobHoldCode } from '@antseed/protocol/messages';
+export type { UnitBillingComponentV1 } from '@antseed/protocol';
 export { adaptPeerFaultErrorResponse, describeFreeTierLimit, FREE_TIER_EXHAUSTED_ERROR_ID, isFreeTierExhaustedResponse, nextFreeTierStakeTier, readFreeTierLimit, VIDEO_PRICE_HEADER, VIDEO_JOB_RETIRED_HEADER, VIDEO_DELIVERED_HEADER, VIDEO_DELIVERY_UNRECORDED } from '@antseed/buyer-core';
 export type { FreeTierLimit, FreeTierLimitStakeTier } from '@antseed/buyer-core';
 export { reconcileStoredChannels, type ChannelReconcileResult, type LivePaymentSessions } from '@antseed/buyer-core';
 // The verifier's output-token checks read a seller's signed answer exactly as the buyer bills it.
-export { usageForBilling } from '@antseed/buyer-core';
+export { isRequestFreeByPrice, isRouteFreeByPrice, usageForBilling } from '@antseed/buyer-core';
 
 // Submodule re-exports (commonly used)
 export {
@@ -227,7 +249,18 @@ export {
 } from './discovery/verification-links.js';
 export { MetadataServer, type MetadataServerConfig } from './discovery/metadata-server.js';
 export { parseVerifierCapabilities, normalizeAdvertisedVerifierIds, advertisesTeeSupport } from './discovery/verifier-capabilities.js';
-export { parsePublicAddress, MAX_PUBLIC_ADDRESS_LENGTH, type ParsedPublicAddress } from './discovery/public-address.js';
+export { parsePublicAddress, formatPublicAddress, unwrapBracketedHost, MAX_PUBLIC_ADDRESS_LENGTH, type ParsedPublicAddress } from './discovery/public-address.js';
+export {
+  BlockedAddressError,
+  isBlockedHost,
+  isForbiddenIp,
+  isPrivateDiscoveryNetwork,
+  assertPublicDialAddress,
+  createGuardedLookup,
+  guardedLookup,
+  selectDialLookup,
+  type DialAddressLookup,
+} from './discovery/address-guard.js';
 export { sanitizePeerDisplayName } from './discovery/display-name.js';
 export {
   SELLER_SELF_HEALTH_FAILING_CODE,
@@ -241,17 +274,21 @@ export {
   withServiceCatalogMemo,
   inferServiceProtocol,
   resolveServiceProtocol,
+  serviceOfferType,
   type BuildNetworkServiceOffersOptions,
   type CatalogServiceCapabilities,
   type CatalogServiceProtocol,
   type NetworkServiceCatalogPeer,
   type NetworkServiceOffer,
 } from './discovery/service-catalog.js';
+export { runMigrations, type Migration } from './storage/migrate.js';
 export { MeteringStorage } from './metering/storage.js';
 export { ResourceOwnershipStore } from './resources/resource-ownership-store.js';
 export type { FreeTierConsumption } from './metering/storage.js';
 export { BalanceManager } from './payments/balance-manager.js';
 export {
+  announcedPrice,
+  announcedServicePricing,
   computeCostUsdc,
   estimateTokensFromBytes,
   estimateTokensFromBytesSampled,
@@ -417,6 +454,7 @@ export type { SellerPaymentConfig, ReserveFailure } from './payments/seller-paym
 export { ChannelStore } from './payments/channel-store.js';
 export type { StoredChannel, StoredReceipt } from './payments/channel-store.js';
 export { getChainConfig, resolveChainConfig, DEFAULT_CHAIN_ID, CHAIN_CONFIGS } from './payments/chain-config.js';
+export { COLONY_POOL_RUNTIME_CODE_HASHES } from './payments/generated-contract-addresses.js';
 export type { ChainConfig, RecognizedUsageDeployment, UsdcEthSwapDeployment } from './payments/chain-config.js';
 export { formatUsdc, parseUsdc } from './payments/usdc-utils.js';
 export { ProxyMux } from './proxy/proxy-mux.js';
@@ -441,6 +479,7 @@ export { resolveProvider } from './proxy/provider-detection.js';
 export {
   detectRequestServiceApiProtocol,
   createStreamingAdapter,
+  errorEventStreamAsJson,
   inferProviderDefaultServiceApiProtocols,
   renderRequestBodyAsOpenAIChat,
   selectTargetProtocolForRequest,
@@ -491,7 +530,7 @@ export {
 } from './routing/seller-health.js';
 
 export type { AntseedPlugin, AntseedProviderPlugin, AntseedRouterPlugin, AntseedVerifierPlugin, Prover, VerifyContext, VerifyResult, ClaimResult, SellerRequest, SellerResponse, PluginConfigKey, ConfigField } from './interfaces/plugin.js'
-export { ANTSEED_ATTEST_PATH, ANTSEED_CHANNEL_BINDING_HEADER } from './interfaces/plugin.js'
+export { ANTSEED_ATTEST_PATH, ANTSEED_CHANNEL_BINDING_HEADER, ANTSEED_PROVIDER_CONTROL_PATH } from './interfaces/plugin.js'
 
 // Reputation
 export { UptimeTracker } from './reputation/uptime-tracker.js';

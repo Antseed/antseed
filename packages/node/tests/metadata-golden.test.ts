@@ -7,10 +7,11 @@ import type { PeerMetadata } from '../src/discovery/peer-metadata.js';
 // Every field each version knows. The v10-v12 hashes are of the bytes the
 // codec signed before it was split into per-version files, v13's of the bytes
 // it signed when v14 was added, v14's of the bytes it signed before v15 (speech)
-// was added, v15's of the bytes it signed when v15 was added, v16-v19's of
-// the bytes they signed when v19 (reasoning efforts) was added, and v20's of
-// the bytes it signed when v20 (maxPromptTokens + quantization) was added:
-// buyers verify those exact bytes, so they must never change.
+// was added, v15's of the bytes it signed when v15 was added, and v16-v18's of
+// the bytes they signed when v19 (reasoning efforts) was added, and v19's of the
+// bytes it signed when v20 (free cached input) was added: buyers verify those
+// exact bytes, so they must never change. v22 is pinned as it was added; its bytes
+// may still move until it is released.
 const fixture = (version: number): PeerMetadata => {
   const metadata = {
     peerId: "ab".repeat(20), version: 12, region: "eu-west-1", timestamp: 1_700_000_000_000,
@@ -62,6 +63,10 @@ const fixture = (version: number): PeerMetadata => {
     metadata.providers[0].serviceCapabilities.m2 = { reasoning: true, reasoningEfforts: [] };
   }
   if (version >= 20) {
+    metadata.providers[0].servicePricing.m1 = { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0 };
+    metadata.providers[1].defaultPricing.cachedInputUsdPerMillion = 0;
+  }
+  if (version >= 22) {
     metadata.providers[0].serviceCapabilities.m1.maxPromptTokens = 4000;
     metadata.providers[0].serviceCapabilities.m1.quantization = "fp8";
   }
@@ -86,7 +91,8 @@ const GOLDEN_SHA256: Record<number, string> = {
   17: '625ea49bf482f02259ec87e5a9fc5d9201dc8161f402465f81216baa3f7f6efe',
   18: 'c1d6da3bd6d583d2c1e5546faad13af66e91ef8380df9d1291c2066199fd18a6',
   19: '6f878eb25c152a3a8cf16e618334f8e250310caf01c3c5f7114ce932fc47916b',
-  20: 'b5f1147bfd3931bbd43a70c1f043e95c2d8dfd9d113a7e2e3ebfa8187e192767',
+  20: '29c315a9f3f2e6dacd245c0b33a6f07effb6a9bd9defcbf054e74b1a1a39e980',
+  22: 'baf52ca034c54bdda9e7bbda1ac462f05df83881d2f192cf97caf01c1a660bae',
 };
 
 describe('metadata signing bytes', () => {
@@ -113,7 +119,7 @@ describe('metadata signing bytes', () => {
   // and survive its own codec unchanged.
   for (const version of SERVED_METADATA_VERSIONS) {
     it(`builds a valid v${version} document from the newest metadata`, () => {
-      const latest = { ...fixture(20), signature: 'ab'.repeat(65) };
+      const latest = { ...fixture(22), signature: 'ab'.repeat(65) };
       latest.providers = [...latest.providers, {
         // A wildcard provider that describes a speech service and a chat one.
         provider: 'wild', services: [], defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
@@ -137,10 +143,10 @@ describe('metadata signing bytes', () => {
       expect(reasoningEfforts).toBe(version >= 19);
       const promptLimit = document.providers.some((provider) =>
         Object.values(provider.serviceCapabilities ?? {}).some((caps) => caps.maxPromptTokens !== undefined));
-      expect(promptLimit).toBe(version >= 20);
+      expect(promptLimit).toBe(version >= 22);
       const quantization = document.providers.some((provider) =>
         Object.values(provider.serviceCapabilities ?? {}).some((caps) => caps.quantization !== undefined));
-      expect(quantization).toBe(version >= 20);
+      expect(quantization).toBe(version >= 22);
       expect(document.providers.find((provider) => provider.provider === 'wild')?.services).toEqual([]);
     });
   }

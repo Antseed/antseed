@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { AttributedSpendEvent } from '../proxy/spend-attribution.js'
-import { BUDGET_PERIODS, cappedPeriods, findLimitBreach, hasSpendLimits, type BudgetLevel, type BudgetLimits, type LimitBreach, type SpendLimits } from './limits.js'
+import { BUDGET_PERIODS, cappedPeriods, findLimitBreach, hasSpendLimits, hasZeroLimit, type BudgetLevel, type BudgetLimits, type LimitBreach, type SpendLimits } from './limits.js'
 import { parseBaseUnits } from './money.js'
 import { isVideoReservationKey, videoReservationKey } from './video-jobs.js'
 export { videoJobKey } from './video-jobs.js'
@@ -310,10 +310,21 @@ export class GatewayAccounting {
     this._storeVideo(videoReservationKey(tag), null)
   }
 
+  /** Abandon an admission before forwarding: clears any video reservation before releasing the hold. */
+  cancelAdmission(tag: string): void {
+    this.videoNotAccepted(tag)
+    this.release(tag)
+  }
+
   /** The key that created a video job through this gateway, if it is still remembered. */
   videoJobOwner(job: string): string | null {
     const commitment = this._videoCommitments.get(job)
     return commitment && commitment.expiresAt > this._now() ? commitment.keyId : null
+  }
+
+  /** Whether `job` is an active commitment owned by `keyId` (already covered, so polls/retrieves bypass current caps). */
+  hasCommittedVideo(keyId: string, job: string): boolean {
+    return this.videoJobOwner(job) === keyId
   }
 
   /** What a video job still holds against the caps (0 once charged, or for an uncapped key). */
@@ -442,6 +453,11 @@ export class GatewayAccounting {
   /** Whether any level above or at the key caps spend (so admission depends on the spend feed). */
   hasBudgets(key: ApiKeyRecord, context: KeyContext = this._context(key)): boolean {
     return this._budgetChecks(key, context).some(({ limits }) => hasSpendLimits(limits))
+  }
+
+  /** Whether the key (either of its layers), its member or its workspace has a cap of $0: it can never pay a seller. */
+  hasZeroBudget(key: ApiKeyRecord, context: KeyContext = this._context(key)): boolean {
+    return this._budgetChecks(key, context).some(({ limits }) => hasZeroLimit(limits))
   }
 
   /** The key (the lower of its admin and owner caps), the member who owns it and its workspace. */

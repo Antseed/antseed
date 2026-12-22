@@ -12,7 +12,7 @@ import {QUESTIONS} from './questions';
 
 const TITLE = 'Run AI agents for a fraction of the price';
 const DESCRIPTION =
-  'Hermes, OpenClaw, Codex, OpenCode, your own. Your agent installs Antseed from one skill and every request goes to the cheapest verified provider. No usage caps, no sign-up.';
+  'Hermes, OpenClaw, Codex, OpenCode, your own. Your agent installs Antseed from one skill and every request goes to a verified provider at the best available price. No usage caps, no sign-up.';
 
 /** /agents/: run your agents on the open market. */
 export default function Page(): JSX.Element {
@@ -29,7 +29,7 @@ export default function Page(): JSX.Element {
         cmp="agents/pricing"
         title="Run your agents all day,"
         accent="for a fraction of the cost."
-        lead="Agents make hundreds of context-heavy calls. Antseed routes each one to the cheapest verified provider in real time."
+        lead="Agents make hundreds of context-heavy calls. Antseed routes each one to a verified provider at the best available price, in real time."
       />
       <Connect />
       <EndpointDuo

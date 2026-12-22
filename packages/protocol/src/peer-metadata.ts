@@ -17,7 +17,7 @@ import {
 } from './service-api.js';
 
 /** Newest metadata version this build signs and understands. */
-export const METADATA_VERSION = 20;
+export const METADATA_VERSION = 22;
 /** Oldest announced metadata version buyers still accept from sellers. */
 export const MIN_SUPPORTED_METADATA_VERSION = 10;
 /**
@@ -63,17 +63,22 @@ export const INPUT_IMAGE_PRICING_METADATA_VERSION = 18;
 /** v19: services may announce the reasoning efforts they support. */
 export const REASONING_EFFORTS_METADATA_VERSION = 19;
 /**
+ * First version that tells a cached-input price of exactly 0 apart from none
+ * announced. Older documents sign both as 0, which buyers read as the input price.
+ */
+export const FREE_CACHED_INPUT_METADATA_VERSION = 20;
+/**
  * First version that may carry `capabilities.maxPromptTokens`: the largest prompt
  * a seller accepts for a service, a policy limit distinct from `contextWindow`.
  * Older documents leave it out (see each version's vocabulary).
  */
-export const PROMPT_LIMIT_METADATA_VERSION = 20;
+export const PROMPT_LIMIT_METADATA_VERSION = 22;
 /**
  * First version that may carry `capabilities.quantization`: the weight precision
  * or quantization format of the model being served (e.g. `"bf16"`, `"fp8"`,
  * `"int4"`, `"q4_k_m"`). Older documents leave it out.
  */
-export const QUANTIZATION_METADATA_VERSION = 20;
+export const QUANTIZATION_METADATA_VERSION = 22;
 export const WELL_KNOWN_SERVICE_CATEGORIES = [
   "privacy",
   "legal",
@@ -139,7 +144,7 @@ export interface ServiceCapabilities {
    * Largest prompt (input tokens) the seller will accept for this service, a seller
    * policy independent of and usually smaller than `contextWindow` (e.g. a free or
    * size-limited tier). A hint buyers may pre-validate against; the seller or
-   * upstream remains the authority. Absent means unknown (metadata v20+).
+   * upstream remains the authority. Absent means unknown (metadata v22+).
    */
   maxPromptTokens?: number;
   /** Maximum output tokens per response. */
@@ -147,7 +152,7 @@ export interface ServiceCapabilities {
   /**
    * Opaque lowercase weight precision or quantization label announced by the
    * seller (e.g. `"bf16"`, `"fp8"`, `"int4"`, `"q4_k_m"`, `"f16"`), 1–32 chars.
-   * Absent means unknown (metadata v20+).
+   * Absent means unknown (metadata v22+).
    */
   quantization?: string;
   /** Supported input modalities. */
@@ -784,9 +789,8 @@ export interface PeerMetadata {
   resolvedAtMs?: number;
   /**
    * Seller HTTP Date header observed during metadata fetch, in Unix ms. Not
-   * signed and not encoded in metadata. When present, buyers can judge the
-   * signed timestamp using the seller's wall clock instead of their own, which
-   * keeps discovery working for users whose local desktop clock is wrong.
+   * signed and not encoded in metadata; used only for diagnostic clock-skew
+   * telemetry and never overrides local staleness checks.
    */
   serverDateMs?: number;
   signature: string;

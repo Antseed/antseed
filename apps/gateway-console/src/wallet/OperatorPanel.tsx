@@ -109,7 +109,6 @@ function OperatorSummary({ state, explorerUrl, refreshing, onReload, onAction, o
   const view = operatorView(state, null)
   const set = isSetAddress(state.operator)
   const explorer = explorerUrl && set ? `${explorerUrl.replace(/\/+$/, '')}/address/${state.operator}` : null
-  const manageable = set && state.relation !== 'self'
   return (
     <div className="gc-operator">
       <div className="gc-operator__main">
@@ -128,7 +127,7 @@ function OperatorSummary({ state, explorerUrl, refreshing, onReload, onAction, o
       <div className="gc-operator__actions">
         {view.canAuthorize && <Button size="sm" onClick={() => onAction('authorize')}>Authorize a wallet</Button>}
         {view.canLink && <Button size="sm" onClick={onLink}>Link to my account</Button>}
-        {manageable && <Button size="sm" variant="outline" onClick={() => onAction('manage')}>Transfer or remove</Button>}
+        {set && <Button size="sm" variant="outline" onClick={() => onAction('manage')}>Transfer or remove</Button>}
       </div>
       {(view.body !== view.summary || (state.relation === 'none' && !state.canAuthorize)) && (
         <Disclosure className="gc-operator__details" title="What does this mean?">

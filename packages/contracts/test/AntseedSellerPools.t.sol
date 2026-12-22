@@ -11,32 +11,12 @@ import { AntseedRegistry } from "../core/AntseedRegistry.sol";
 import { IAntseedSellerPools } from "../interfaces/IAntseedSellerPools.sol";
 import { AntseedSellerRegistry } from "../sellers/AntseedSellerRegistry.sol";
 import { AntseedSellerPools } from "../sellers/AntseedSellerPools.sol";
+import { MockLegacySellerStaking } from "./mocks/MockLegacySellerStaking.sol";
 import { MockERC8004Registry } from "./mocks/MockERC8004Registry.sol";
 
 contract PositionReceiver is IERC721Receiver {
     function onERC721Received(address, address, uint256, bytes calldata) external pure returns (bytes4) {
         return IERC721Receiver.onERC721Received.selector;
-    }
-}
-
-contract MockLegacyStaking {
-    mapping(address => uint256) public agentIds;
-    mapping(address => bool) public staked;
-
-    function setAgent(address seller, uint256 agentId) external {
-        agentIds[seller] = agentId;
-    }
-
-    function setStaked(address seller, bool value) external {
-        staked[seller] = value;
-    }
-
-    function getAgentId(address seller) external view returns (uint256) {
-        return agentIds[seller];
-    }
-
-    function isStakedAboveMin(address seller) external view returns (bool) {
-        return staked[seller];
     }
 }
 
@@ -770,12 +750,12 @@ contract AntseedSellerPoolsTest is Test {
     }
 
     function test_sellerRegistryLegacyStakeFallbackKeepsSellersEligible() public {
-        MockLegacyStaking legacy = new MockLegacyStaking();
+        MockLegacySellerStaking legacy = new MockLegacySellerStaking();
         AntseedSellerRegistry adapter =
             new AntseedSellerRegistry(address(identityRegistry), address(pools), address(legacy));
 
         legacy.setAgent(seller, agentId);
-        legacy.setStaked(seller, true);
+        legacy.setStakedAboveMin(seller, true);
 
         // No seller pool exists, but the legacy USDC stake keeps the seller
         // channel-eligible during the migration window.
@@ -793,7 +773,7 @@ contract AntseedSellerPoolsTest is Test {
     }
 
     function test_sellerRegistryAgentHandoverSupersedesLegacyBinding() public {
-        MockLegacyStaking legacy = new MockLegacyStaking();
+        MockLegacySellerStaking legacy = new MockLegacySellerStaking();
         AntseedSellerRegistry adapter =
             new AntseedSellerRegistry(address(identityRegistry), address(pools), address(legacy));
 
@@ -1203,7 +1183,7 @@ contract AntseedSellerPoolsTest is Test {
     }
 
     function test_agentTransferEndsLegacyBindingWithoutNewOwnerRegistering() public {
-        MockLegacyStaking legacy = new MockLegacyStaking();
+        MockLegacySellerStaking legacy = new MockLegacySellerStaking();
         AntseedSellerRegistry adapter =
             new AntseedSellerRegistry(address(identityRegistry), address(pools), address(legacy));
 
@@ -1211,7 +1191,7 @@ contract AntseedSellerPoolsTest is Test {
         vm.prank(oldSeller);
         uint256 soldAgentId = identityRegistry.register();
         legacy.setAgent(oldSeller, soldAgentId);
-        legacy.setStaked(oldSeller, true);
+        legacy.setStakedAboveMin(oldSeller, true);
         assertEq(adapter.getAgentId(oldSeller), soldAgentId);
         assertTrue(adapter.isStakedAboveMin(oldSeller));
 

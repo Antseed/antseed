@@ -15,7 +15,7 @@ import {
 } from '../src/discovery/peer-metadata.js';
 
 /** A seller advertising prompt-size caps and model quantization alongside standard capabilities. */
-function v20CapabilitiesMetadata(overrides?: Record<string, ServiceCapabilities>): PeerMetadata {
+function v22CapabilitiesMetadata(overrides?: Record<string, ServiceCapabilities>): PeerMetadata {
   return {
     peerId: 'a'.repeat(40) as PeerMetadata['peerId'],
     version: METADATA_VERSION,
@@ -37,14 +37,14 @@ function v20CapabilitiesMetadata(overrides?: Record<string, ServiceCapabilities>
   };
 }
 
-describe('per-service prompt limit and quantization in peer metadata (v20)', () => {
-  it('is v20, served to buyers that ask for it', () => {
-    expect(PROMPT_LIMIT_METADATA_VERSION).toBe(20);
-    expect(QUANTIZATION_METADATA_VERSION).toBe(20);
-    expect(METADATA_VERSION).toBeGreaterThanOrEqual(20);
-    expect(SERVED_METADATA_VERSIONS).toContain(20);
+describe('per-service prompt limit and quantization in peer metadata (v22)', () => {
+  it('is v22, served to buyers that ask for it', () => {
+    expect(PROMPT_LIMIT_METADATA_VERSION).toBe(22);
+    expect(QUANTIZATION_METADATA_VERSION).toBe(22);
+    expect(METADATA_VERSION).toBeGreaterThanOrEqual(22);
+    expect(SERVED_METADATA_VERSIONS).toContain(22);
+    expect(negotiateMetadataVersion(22)).toBe(22);
     expect(negotiateMetadataVersion(20)).toBe(20);
-    expect(negotiateMetadataVersion(19)).toBe(19);
   });
 
   it('exports the version constants and quantization validator from the package root', () => {
@@ -61,7 +61,7 @@ describe('per-service prompt limit and quantization in peer metadata (v20)', () 
       { 'free-chat': { quantization: 'q4_k_m' } },
       { 'free-chat': { contextWindow: 131_072, maxPromptTokens: 4_000, maxOutputTokens: 1_024, quantization: 'fp8', reasoning: true, reasoningEfforts: ['high', 'low'] } },
     ]) {
-      const original = v20CapabilitiesMetadata(caps);
+      const original = v22CapabilitiesMetadata(caps);
       expect(validateMetadata(original)).toEqual([]);
       const decoded = decodeMetadata(encodeMetadata(original));
       expect(decoded.version).toBe(METADATA_VERSION);
@@ -76,7 +76,7 @@ describe('per-service prompt limit and quantization in peer metadata (v20)', () 
   });
 
   it('signs both maxPromptTokens and quantization', () => {
-    const original = v20CapabilitiesMetadata();
+    const original = v22CapabilitiesMetadata();
     const wallet = new Wallet(Wallet.createRandom().privateKey);
     const signature = signData(wallet, encodeMetadataForSigning(original));
     const decoded = decodeMetadata(encodeMetadata(original));
@@ -91,9 +91,9 @@ describe('per-service prompt limit and quantization in peer metadata (v20)', () 
     expect(verifySignature(wallet.address.slice(2), signature, encodeMetadataForSigning(tamperedQuant))).toBe(false);
   });
 
-  for (const version of [12, 15, 19]) {
+  for (const version of [12, 15, 19, 20]) {
     it(`drops maxPromptTokens and quantization from the v${version} document and keeps the service`, () => {
-      const older = getMetadataCodec(version).fromLatest(v20CapabilitiesMetadata());
+      const older = getMetadataCodec(version).fromLatest(v22CapabilitiesMetadata());
       expect(older.providers[0]!.services).toEqual(['free-chat', 'paid-chat']);
       expect(older.providers[0]!.serviceCapabilities!['free-chat']).toEqual({ contextWindow: 131_072, maxOutputTokens: 1_024 });
       expect(older.providers[0]!.serviceCapabilities!['paid-chat']).toEqual(
@@ -106,41 +106,41 @@ describe('per-service prompt limit and quantization in peer metadata (v20)', () 
     });
   }
 
-  it('keeps a service whose only capabilities are v20 fields in older documents', () => {
-    const latest = v20CapabilitiesMetadata({
+  it('keeps a service whose only capabilities are v22 fields in older documents', () => {
+    const latest = v22CapabilitiesMetadata({
       'free-chat': { maxPromptTokens: 4_000 },
       'paid-chat': { quantization: 'fp8' },
     });
-    const older = getMetadataCodec(19).fromLatest(latest);
+    const older = getMetadataCodec(20).fromLatest(latest);
     expect(older.providers[0]!.services).toEqual(['free-chat', 'paid-chat']);
     expect(older.providers[0]!.serviceCapabilities).toBeUndefined();
     expect(() => encodeMetadataForSigning(older)).not.toThrow();
   });
 
-  it('refuses maxPromptTokens and quantization in a v19 document', () => {
-    const promptOnly = { ...v20CapabilitiesMetadata({ 'free-chat': { maxPromptTokens: 4_000 } }), version: 19 };
+  it('refuses maxPromptTokens and quantization in a v20 document', () => {
+    const promptOnly = { ...v22CapabilitiesMetadata({ 'free-chat': { maxPromptTokens: 4_000 } }), version: 20 };
     expect(validateMetadata(promptOnly).map((e) => e.message))
-      .toContain('Service capability "maxPromptTokens" requires metadata version 20');
-    expect(() => encodeMetadata(promptOnly)).toThrow('maxPromptTokens requires metadata version 20');
+      .toContain('Service capability "maxPromptTokens" requires metadata version 22');
+    expect(() => encodeMetadata(promptOnly)).toThrow('maxPromptTokens requires metadata version 22');
 
-    const quantOnly = { ...v20CapabilitiesMetadata({ 'free-chat': { quantization: 'fp8' } }), version: 19 };
+    const quantOnly = { ...v22CapabilitiesMetadata({ 'free-chat': { quantization: 'fp8' } }), version: 20 };
     expect(validateMetadata(quantOnly).map((e) => e.message))
-      .toContain('Service capability "quantization" requires metadata version 20');
-    expect(() => encodeMetadata(quantOnly)).toThrow('quantization requires metadata version 20');
+      .toContain('Service capability "quantization" requires metadata version 22');
+    expect(() => encodeMetadata(quantOnly)).toThrow('quantization requires metadata version 22');
   });
 
-  it('rejects v20 capability value bits (6 and 7) when decoding a v19 document', () => {
-    const promptBytes = encodeMetadata(v20CapabilitiesMetadata({ 'free-chat': { maxPromptTokens: 4_000 } }));
-    promptBytes[0] = 19;
+  it('rejects v22 capability value bits (6 and 7) when decoding a v20 document', () => {
+    const promptBytes = encodeMetadata(v22CapabilitiesMetadata({ 'free-chat': { maxPromptTokens: 4_000 } }));
+    promptBytes[0] = 20;
     expect(() => decodeMetadata(promptBytes)).toThrow('Unknown service capability value bits 0x40');
 
-    const quantBytes = encodeMetadata(v20CapabilitiesMetadata({ 'free-chat': { quantization: 'fp8' } }));
-    quantBytes[0] = 19;
+    const quantBytes = encodeMetadata(v22CapabilitiesMetadata({ 'free-chat': { quantization: 'fp8' } }));
+    quantBytes[0] = 20;
     expect(() => decodeMetadata(quantBytes)).toThrow('Unknown service capability value bits 0x80');
   });
 
   it('rejects empty or unknown capability extension flag bits on decode', () => {
-    const encoded = encodeMetadata(v20CapabilitiesMetadata({ 'free-chat': { quantization: 'fp8' } }));
+    const encoded = encodeMetadata(v22CapabilitiesMetadata({ 'free-chat': { quantization: 'fp8' } }));
     // Locate the `extBits` byte immediately before `[len=3]["fp8"]`: 0x01, 0x03, 'f', 'p', '8'.
     const marker = [0x01, 0x03, 0x66, 0x70, 0x38];
     const extOffset = encoded.findIndex((_, i) => marker.every((byte, j) => encoded[i + j] === byte));
@@ -159,19 +159,19 @@ describe('per-service prompt limit and quantization in peer metadata (v20)', () 
 
   it('accepts only positive integers up to the token-count ceiling for maxPromptTokens', () => {
     for (const bad of [0, -1, 1.5, MAX_CAPABILITY_TOKEN_COUNT + 1]) {
-      const metadata = v20CapabilitiesMetadata({ 'free-chat': { maxPromptTokens: bad } });
+      const metadata = v22CapabilitiesMetadata({ 'free-chat': { maxPromptTokens: bad } });
       expect(validateMetadata(metadata).length).toBeGreaterThan(0);
     }
-    const max = v20CapabilitiesMetadata({ 'free-chat': { maxPromptTokens: MAX_CAPABILITY_TOKEN_COUNT } });
+    const max = v22CapabilitiesMetadata({ 'free-chat': { maxPromptTokens: MAX_CAPABILITY_TOKEN_COUNT } });
     expect(validateMetadata(max)).toEqual([]);
   });
 
   it('validates quantization labels', () => {
     for (const good of ['bf16', 'fp16', 'fp8', 'fp4', 'int8', 'int4', 'mxfp4', 'nvfp4', 'q4_k_m', 'q8_0', 'iq4_xs', 'a'.repeat(MAX_CAPABILITY_QUANTIZATION_LENGTH)]) {
-      expect(validateMetadata(v20CapabilitiesMetadata({ 'free-chat': { quantization: good } }))).toEqual([]);
+      expect(validateMetadata(v22CapabilitiesMetadata({ 'free-chat': { quantization: good } }))).toEqual([]);
     }
     for (const bad of ['', 'FP8', 'fp 8', '-fp8', '_q4', 'fp8/int4', 'a'.repeat(MAX_CAPABILITY_QUANTIZATION_LENGTH + 1)]) {
-      expect(validateMetadata(v20CapabilitiesMetadata({ 'free-chat': { quantization: bad } })).length).toBeGreaterThan(0);
+      expect(validateMetadata(v22CapabilitiesMetadata({ 'free-chat': { quantization: bad } })).length).toBeGreaterThan(0);
     }
   });
 });

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { AntseedNode } from '@antseed/node';
 import type { PeerInfo } from '@antseed/node';
 import { createLocalBootstrap } from './helpers/local-bootstrap.js';
-import { MockOpenAIChatProvider } from './helpers/mock-openai-provider.js';
+import { MockOpenAIChatProvider, MockOpenAIChatStreamProvider } from './helpers/mock-openai-provider.js';
 
 async function waitForPeers(
   node: AntseedNode,
@@ -64,7 +64,7 @@ describe('OpenAI SDK integration: Responses API over buyer proxy', () => {
     try { if (buyerDataDir) { await rm(buyerDataDir, { recursive: true, force: true }); buyerDataDir = null; } } catch {}
   });
 
-  async function setupProxyNetwork(): Promise<{
+  async function setupProxyNetwork(provider = new MockOpenAIChatProvider()): Promise<{
     provider: MockOpenAIChatProvider;
     port: number;
     discoveredSeller: PeerInfo;
@@ -72,7 +72,6 @@ describe('OpenAI SDK integration: Responses API over buyer proxy', () => {
     bootstrap = await createLocalBootstrap();
 
     sellerDataDir = await mkdtemp(join(tmpdir(), 'antseed-seller-'));
-    const provider = new MockOpenAIChatProvider();
     sellerNode = new AntseedNode({
       role: 'seller',
       dataDir: sellerDataDir,
@@ -160,6 +159,12 @@ describe('OpenAI SDK integration: Responses API over buyer proxy', () => {
       input: 'Say hello',
     });
 
+    // Copy synchronously before the SDK mutates item.content on content_part.added.
+    const openedMessages: unknown[] = [];
+    stream.on('response.output_item.added', (event) => {
+      if (event.item.type === 'message') openedMessages.push(structuredClone(event.item.content));
+    });
+
     const eventTypes: string[] = [];
     for await (const event of stream) {
       eventTypes.push(event.type);
@@ -167,8 +172,10 @@ describe('OpenAI SDK integration: Responses API over buyer proxy', () => {
     const finalResponse = await stream.finalResponse();
 
     expect(finalResponse.output_text).toBe('Hello from OpenAI stream mock!');
+    expect(openedMessages).toEqual([[]]);
     expect(eventTypes).toContain('response.created');
     expect(eventTypes).toContain('response.output_item.added');
+    expect(eventTypes).toContain('response.content_part.added');
     expect(eventTypes).toContain('response.output_text.done');
     expect(eventTypes).toContain('response.completed');
     expect(provider.requestCount).toBe(1);
@@ -176,5 +183,36 @@ describe('OpenAI SDK integration: Responses API over buyer proxy', () => {
     const upstreamBody = JSON.parse(new TextDecoder().decode(provider.lastRequest!.body)) as Record<string, unknown>;
     expect(upstreamBody.stream).toBe(true);
     expect(upstreamBody.stream_options).toEqual({ include_usage: true });
+  });
+
+  it('rebuilds text and a tool call from a seller that streams chat completions', async () => {
+    const { provider, port, discoveredSeller } = await setupProxyNetwork(new MockOpenAIChatStreamProvider());
+    const client = new OpenAI({
+      apiKey: 'sk-test',
+      baseURL: `http://127.0.0.1:${port}/v1`,
+      defaultHeaders: { 'x-antseed-pin-peer': discoveredSeller.peerId },
+    });
+
+    const stream = client.responses.stream({ model: 'gpt-4.1', input: 'Say hello' });
+    const openedMessages: unknown[] = [];
+    const addedParts: Array<{ outputIndex: number; contentIndex: number }> = [];
+    // Copy synchronously before the SDK mutates item.content on content_part.added.
+    stream.on('response.output_item.added', (event) => {
+      if (event.item.type === 'message') openedMessages.push(structuredClone(event.item.content));
+    });
+    stream.on('response.content_part.added', (event) => {
+      addedParts.push({ outputIndex: event.output_index, contentIndex: event.content_index });
+    });
+    const finalResponse = await stream.finalResponse();
+
+    expect(openedMessages).toEqual([[]]);
+    expect(addedParts).toEqual([{ outputIndex: 0, contentIndex: 0 }]);
+    expect(finalResponse.output_text).toBe('Hello world');
+    expect(finalResponse.output).toMatchObject([
+      { type: 'message', content: [{ type: 'output_text', text: 'Hello world' }] },
+      { type: 'function_call', call_id: 'call_1', name: 'write', arguments: '{"path":"a.txt"}' },
+    ]);
+    expect(provider.requestCount).toBe(1);
+    expect(provider.lastRequest?.path).toBe('/v1/chat/completions');
   });
 });

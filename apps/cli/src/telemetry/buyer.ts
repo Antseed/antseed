@@ -35,7 +35,7 @@ import {
 import { CLI_EVENT_CATALOG, CLIENT_TOOLS, CONNECTED_APP_TOOLS, REQUEST_PROTOCOLS, ROUTING_VERSION, SELLER_ID_PATTERN, type SellerChoice } from './catalog.js'
 import { posthogConfig, resolveCliConsent } from './settings.js'
 import { detectInstallMethod } from '../update/install-method.js'
-import type { CompletedPeerDispatch } from '../proxy/dispatch-result.js'
+import { dispatchInterruption, type CompletedPeerDispatch } from '../proxy/dispatch-result.js'
 import pkg from '../../package.json' with { type: 'json' }
 
 export type RouteMode = 'auto' | 'pinned' | 'router'
@@ -77,10 +77,29 @@ const MAX_ATTEMPT_NUMBER = 1_000
 /** Why one seller attempt did not answer: the request taxonomy, plus an answer with no text or tool call. */
 export type AttemptFailureReason = FailureReason | 'empty_answer'
 
+export type DispatchFailureInput = {
+  statusCode: number
+  responseBody: Buffer
+  errorMessage: string | null
+  timedOut?: boolean
+  buyerFault?: boolean
+}
+
 /** What `_dispatchToPeer` returned for one attempt (the proxy's own result type, structurally). */
 export type AttemptResultInput =
   | CompletedPeerDispatch
-  | { done: false; statusCode: number; responseBody: Buffer; errorMessage: string | null; emptyAnswer?: boolean; timedOut?: boolean }
+  | (DispatchFailureInput & { done: false; emptyAnswer?: boolean })
+
+function describeDispatchFailure(input: DispatchFailureInput): {
+  text: string
+  kind: 'http_error' | 'network_error' | 'timeout'
+} {
+  const detail = input.errorMessage ?? input.responseBody.subarray(0, MAX_FAILURE_TEXT).toString('utf8')
+  return {
+    text: `${input.statusCode} ${detail}`.slice(0, MAX_FAILURE_TEXT),
+    kind: input.timedOut ? 'timeout' : input.errorMessage !== null ? 'network_error' : 'http_error',
+  }
+}
 
 type AttemptRecord = {
   seller: string
@@ -233,11 +252,15 @@ export class RequestTrace {
     let failureReason: AttemptFailureReason = 'none'
     let httpStatus: number | undefined
     // An answer the client got empty is empty, whatever made it so.
-    const emptyAnswer = result.emptyAnswer === true || (result.done && result.clientAnswer === 'empty')
-    const unfinished = result.done && (result.clientAnswer === 'unfinished' || result.sellerInterruption === 'missing-end-signal')
+    const emptyAnswer = result.done
+      ? result.outcome === 'empty' || (result.outcome === 'incomplete-client-answer' && result.reason === 'empty')
+      : result.emptyAnswer === true
+    const unfinished = result.done
+      && ((result.outcome === 'incomplete-client-answer' && result.reason === 'unfinished')
+        || (result.outcome === 'seller-interrupted' && result.reason === 'missing-end-signal'))
     if (result.done) {
       // A video download marks the trace itself instead of returning this.
-      const interrupted = result.interrupted ?? this.interrupted
+      const interrupted = dispatchInterruption(result) ?? this.interrupted
       if (interrupted === 'cancelled') {
         outcome = 'cancelled'
       } else if (interrupted === 'seller') {
@@ -255,11 +278,10 @@ export class RequestTrace {
     } else if (emptyAnswer) {
       failureReason = 'empty_answer'
     } else {
-      const text = (result.errorMessage ?? result.responseBody.subarray(0, MAX_FAILURE_TEXT).toString('utf8'))
-      const signal = { kind: result.timedOut ? 'timeout' : result.errorMessage !== null ? 'network_error' : 'http_error', statusCode: result.statusCode }
-      const failureText = `${result.statusCode} ${text}`.slice(0, MAX_FAILURE_TEXT)
-      failureReason = classifyFailureReason(signal, failureText, context)
-      httpStatus = failureHttpStatus(signal, failureText)
+      const described = describeDispatchFailure(result)
+      const signal = { kind: described.kind, statusCode: result.statusCode }
+      failureReason = result.buyerFault ? 'local_error' : classifyFailureReason(signal, described.text, context)
+      httpStatus = failureHttpStatus(signal, described.text)
     }
     this._closeOpenAttempt(atMs, { outcome, failureReason, ...(httpStatus !== undefined ? { httpStatus } : {}), emptyAnswer, ...(unfinished ? { unfinished } : {}) })
   }
@@ -331,15 +353,20 @@ export class RequestTrace {
     // An error may go straight to the client, with nothing else reporting why.
     // Its text is only classified here; it never leaves the process.
     if (statusCode >= 400 && answer) {
-      this.noteFailure({ statusCode, responseBody: Buffer.from(answer.body.subarray(0, MAX_FAILURE_TEXT)), errorMessage: null })
-      this.buyerFaultAnswer = answer.buyerFault
+      this.noteFailure({
+        statusCode,
+        responseBody: Buffer.from(answer.body.subarray(0, MAX_FAILURE_TEXT)),
+        errorMessage: null,
+        buyerFault: answer.buyerFault,
+      })
     }
   }
 
-  noteFailure(failure: { statusCode: number; responseBody: Buffer; errorMessage: string | null; timedOut?: boolean }): void {
-    const text = failure.errorMessage ?? failure.responseBody.subarray(0, MAX_FAILURE_TEXT).toString('utf8')
-    this.failureText = `${failure.statusCode} ${text}`.slice(0, MAX_FAILURE_TEXT)
-    this.failureKind = failure.timedOut ? 'timeout' : failure.errorMessage !== null ? 'network_error' : 'http_error'
+  noteFailure(failure: DispatchFailureInput): void {
+    const described = describeDispatchFailure(failure)
+    this.failureText = described.text
+    this.failureKind = described.kind
+    this.buyerFaultAnswer = failure.buyerFault === true
   }
 
   /** Once per request; later calls return null. */
@@ -356,8 +383,10 @@ export class RequestTrace {
     let failureReason: FailureReason = 'none'
     let httpStatus: number | undefined
     if (outcome === 'failed') {
-      if (this.interrupted !== null && statusCode < 400) {
-        failureReason = this.interrupted === 'buyer' ? 'local_error' : 'seller_dropped_mid_answer'
+      if (this.interrupted !== null) {
+        failureReason = this.interrupted === 'buyer'
+          ? 'local_error'
+          : (this.firstByteAtMs !== null ? 'seller_dropped_mid_answer' : 'seller_dropped_before_output')
       } else {
         const signal = { kind: this.failureKind, statusCode }
         failureReason = this.buyerFaultAnswer ? 'local_error' : classifyFailureReason(signal, this.failureText, {

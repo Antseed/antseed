@@ -13,8 +13,11 @@ export {
 } from './request-transform.js';
 
 export {
+  errorEventStreamAsJson,
   transformResponse,
+  transformResponseWithOutcome,
   type ServiceApiResponseTransformOptions,
+  type ServiceApiResponseTransformResult,
 } from './response-transform.js';
 
 export {
@@ -43,12 +46,20 @@ export {
   type TokenUsage,
   extractRequestBodyFields,
   parseJsonObject,
+  isStreamError,
+  isStreamErrorType,
+  SseLineScanner,
   parseMultipartFormFields,
+  parseSseBlock,
+  SseBlockScanner,
+  type ParsedSseEvent,
   isDeliveredImageOutput,
   isImageEditPath,
   isMultipartFormData,
   parseMultipartForm,
   parseFormDataDisposition,
+  forEachMultipartPart,
+  type MultipartPart,
   IMAGE_EDIT_FILE_FIELDS,
   headerValue,
   IMAGE_PRICE_ATTRIBUTES,
@@ -61,6 +72,7 @@ export {
   toNonNegativeInt,
   isEncryptedReasoning,
   type StreamingResponseAdapter,
+  type StreamingResponseOutcome,
 } from './utils.js';
 
 export {
