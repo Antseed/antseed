@@ -5372,6 +5372,10 @@ export class BuyerProxy {
     let serializedReq = request
     const { requiredParameters, requestPolicy, signal, effectivePinnedPeer,
       preferredConversationPeerId, routingConversationKey } = context
+    // Whether a stream that fails before any content may move on. A seller the user pinned keeps it; that is
+    // read from the client's own request, since a recommendation replaces its pin header.
+    const mayLeaveSeller = (): boolean => !context.mayBeCharged
+      && getExplicitPeerIdOverride(context.request, effectivePinnedPeer ?? undefined) === null
     const {
       body: servicePinBody,
       headers: servicePinHeaders,
@@ -5727,7 +5731,7 @@ export class BuyerProxy {
               freeOnly,
               routingConversationKey,
               extraAttempt: !comparisonUsed && remaining.length > 0,
-              hasFallback: !context.mayBeCharged && (unfunded ? remaining.some(servesUnfunded) : remaining.length > 0 || laterRecommendation),
+              hasFallback: mayLeaveSeller() && (unfunded ? remaining.some(servesUnfunded) : remaining.length > 0 || laterRecommendation),
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
@@ -6054,8 +6058,7 @@ export class BuyerProxy {
       signal,
       {
         routingConversationKey, teeBinding, freeOnly: isFreeOnlyPolicy(pinnedPolicy),
-        // Only a recommendation that names its seller carries this header here: a user's session pin stays hard.
-        hasFallback: laterRecommendation && !context.mayBeCharged && request.headers['x-antseed-pin-peer'] !== undefined,
+        hasFallback: laterRecommendation && mayLeaveSeller(),
       },
     )
     trace?.noteAttemptResult(result, res.statusCode, Date.now())

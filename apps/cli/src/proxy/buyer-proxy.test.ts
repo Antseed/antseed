@@ -10412,7 +10412,7 @@ test('a stream that fails before any content goes to the router\'s next recommen
   const second = [textChatStream('second')]
   const unavailable = jsonResponse('r', 503, { error: { message: 'upstream unavailable' } })
   // The sellers' answers in order, how many are asked, and the stream the client gets.
-  const cases: Array<[string, RouteRecommendation[], Answer[], number, string, { userPin?: boolean }?]> = [
+  const cases: Array<[string, RouteRecommendation[], Answer[], number, string, ('session' | 'header')?]> = [
     ['an exact recommendation', exact, [broken, second], 2, second.join('')],
     ['the last seller of a model-only recommendation', [{ serviceId: 'model-a' }, exact[1]!], [unavailable, unavailable, broken, second], 4, second.join('')],
     ['the last recommendation keeps its stream', exact, [broken, broken], 2, broken.join('')],
@@ -10420,12 +10420,18 @@ test('a stream that fails before any content goes to the router\'s next recommen
     ['usage only billing reads', exact, [[OPENING_FRAME, ` ${usage}`, RELAY_ERROR], second], 1, `${OPENING_FRAME} ${usage}${RELAY_ERROR}`],
     ['a dropped connection', exact, ['drop', second], 1, OPENING_FRAME],
     ['an earlier recommendation answered empty', [{ serviceId: 'model-a' }, ...exact], [jsonResponse('r', 200, EMPTY_ANSWER), unavailable, unavailable, broken, second], 4, broken.join('')],
-    ['a seller the user pinned', [{ serviceId: 'model-a' }, exact[1]!], [broken, second], 1, broken.join(''), { userPin: true }],
+    ['a session pin, exact recommendations', exact, [broken, second], 1, broken.join(''), 'session'],
+    ['a session pin, a model-only recommendation', [{ serviceId: 'model-a' }, exact[1]!], [broken, second], 1, broken.join(''), 'session'],
+    ['a header pin, exact recommendations', exact, [broken, second], 1, broken.join(''), 'header'],
+    ['a header pin, a model-only recommendation', [{ serviceId: 'model-a' }, exact[1]!], [broken, second], 1, broken.join(''), 'header'],
+    ['a header pin, after a clear refusal', exact, [unavailable, second], 2, second.join(''), 'header'],
   ]
-  for (const [name, recommendations, answers, asked, body, options] of cases) await t.test(name, async () => {
-    // With a user pin the request names the router itself, so the router is asked although the session pins a seller.
-    const { proxy, calls, model } = options?.userPin ? makePinnedRouterFixture(recommendations) : { ...makeRankedRoutingFixture([], recommendations), model: 'antseed' }
-    if (options?.userPin) (proxy as any)._pinnedPeer = a
+  for (const [name, recommendations, answers, asked, body, pin] of cases) await t.test(name, async () => {
+    // With a user pin the default route is the router itself, so the router is asked although the user pins a seller.
+    const pinned = pin ? makePinnedRouterFixture(recommendations) : null
+    const { proxy, calls } = pinned ?? makeRankedRoutingFixture([], recommendations)
+    if (pinned) setDefaultModel(proxy, pinned.model)
+    if (pin === 'session') (proxy as any)._pinnedPeer = a
     // Health fades with time.
     const { now } = makeTestClock()
     ;(proxy as any)._now = now
@@ -10435,7 +10441,10 @@ test('a stream that fails before any content goes to the router\'s next recommen
       if (answer === 'drop') return streamingSellerStub([OPENING_FRAME], undefined, { failAfterChunks: streamReset })(peer, request, callbacks)
       return Array.isArray(answer) ? streamingSellerStub(answer)(peer, request, callbacks) : { ...answer, requestId: request.requestId }
     }
-    const res = await invokeProxy(proxy, makeProxyRequest({ body: { model, messages: [{ role: 'user', content: 'Hello' }], stream: true } }))
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      headers: pin === 'header' ? { 'x-antseed-pin-peer': a } : {},
+      body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }], stream: true },
+    }))
     assert.equal(calls.requests.length, asked)
     assert.equal(calls.routing, 1)
     assert.equal(res.statusCode, 200)
