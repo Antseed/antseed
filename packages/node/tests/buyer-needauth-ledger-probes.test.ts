@@ -319,7 +319,7 @@ describe('review probes: the buyer\'s record of what it has paid', () => {
           manager.markRequestCovered(sellerPeerId, named);
           log.push(`covered ${named}`);
         }
-        const verifiable = recorded + 3n * BigInt(records) + recorded / (1n << 23n);
+        const verifiable = recorded + BigInt(records) + recorded / (1n << 23n);
         expect(verified(), `seed ${seed}: verified ${verified()} past what the buyer recorded (${recorded})\n${log.join('\n')}`)
           .toBeLessThanOrEqual(verifiable);
         expect(signed(), `seed ${seed}: signed past verified + window\n${log.join('\n')}`).toBeLessThanOrEqual(verified() + WINDOW);
@@ -350,7 +350,7 @@ describe('review probes: the buyer\'s record of what it has paid', () => {
       await sellerSends(claim(`timed-out-${i}`, cap * 2n, signed() + cap * 2n));
     }
     console.log(`[probe] 20 requests that timed out with nothing received, limit ${cap} each: signed=${signed()} verified=${verified()}`);
-    expect(verified()).toBe(20n * (cap + 3n));
+    expect(verified()).toBe(20n * (cap + 1n));
     expect(signed()).toBeLessThanOrEqual(verified() + WINDOW);
   });
 

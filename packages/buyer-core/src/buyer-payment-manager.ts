@@ -2105,8 +2105,9 @@ export class BuyerPaymentManager {
    * but validates it against the buyer's own cost of the response: priced from
    * the token counts passed in, or from a raw byte count when none are. A claim
    * above that cost times the tolerance (1 for token counts, 1.4 for the raw
-   * byte count), plus rounding, is capped there. With a request ID the claim is
-   * not used: the response counts at the cost the buyer recorded for it.
+   * byte count), plus rounding, is capped there, at nothing for a cost of zero;
+   * only without a price for the service is it not capped. With a request ID the
+   * claim is not used: the response counts at the cost the buyer recorded for it.
    * The cumulative is also capped at the overdraft limit
    * (verifiedCost + maxPerRequestUsdc) and the reserve ceiling.
    *
@@ -2172,7 +2173,8 @@ export class BuyerPaymentManager {
     let estimatedOutputTokens: bigint;
     let estimatedCachedInputTokens = 0n;
     let byteEstimatedTokens = false;
-    let buyerEstimatedRequestCost: bigint;
+    // Null when the buyer has no price for the response; 0n is a price.
+    let buyerEstimatedRequestCost: bigint | null;
 
     const requestBilling = responseStats.requestId != null
       ? this.getRequestBilling(responseStats.requestId)
@@ -2211,17 +2213,9 @@ export class BuyerPaymentManager {
       // (a worker's at the request's own pricing, as NeedAuth checks it).
       const pricing = (workerUsage ? requestBilling?.tokenPricing : undefined)
         ?? this.getSessionPricing(sellerPeerId, responseStats.service);
-      if (pricing) {
-        const cost = computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(cachedInputTokens));
-        buyerEstimatedRequestCost = cost;
-      } else if (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost > 0n) {
-        // No local pricing available (e.g. after buyer restart before session pricing is restored).
-        // Use seller's claimed cost for verifiedCost accumulation so _maxSignable can grow.
-        // The seller's claim is still validated against tolerance below.
-        buyerEstimatedRequestCost = responseStats.sellerClaimedCost;
-      } else {
-        buyerEstimatedRequestCost = 0n;
-      }
+      buyerEstimatedRequestCost = pricing
+        ? computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(cachedInputTokens))
+        : null;
       debugLog(
         `[BuyerPayment] Using reported tokens: in=${estimatedInputTokens} cached=${cachedInputTokens} out=${estimatedOutputTokens} cost=${buyerEstimatedRequestCost}`,
       );
@@ -2231,7 +2225,7 @@ export class BuyerPaymentManager {
       const estimate = this._estimateResponseCost(sellerPeerId, responseStats.inputBytes, responseStats.outputBytes, responseStats.service);
       estimatedInputTokens = estimate ? BigInt(estimate.inputTokens) : 0n;
       estimatedOutputTokens = estimate ? BigInt(estimate.outputTokens) : 0n;
-      buyerEstimatedRequestCost = estimate ? estimate.cost : 0n;
+      buyerEstimatedRequestCost = estimate ? estimate.cost : null;
       debugLog(
         `[BuyerPayment] Byte-estimated tokens (no reported): in=${estimatedInputTokens} out=${estimatedOutputTokens} cost=${buyerEstimatedRequestCost}`,
       );
@@ -2260,12 +2254,14 @@ export class BuyerPaymentManager {
     // The cost of this response: the seller's claim, or the buyer's estimate
     // when there is no claim. A claim within rounding (and the tolerance) of the
     // estimate is taken as it is, so the buyer never underpays by a rounding
-    // difference; one above that is capped. Without an estimate it is not capped.
+    // difference; one above that is capped, at nothing for a response priced at
+    // zero. With no price (e.g. after a restart, before session pricing is
+    // restored) it is not capped, so that _maxSignable can grow.
     const claim = responseStats.sellerClaimedCost ?? 0n;
-    let responseCost = claim > 0n ? claim : buyerEstimatedRequestCost;
-    if (claim > 0n && buyerEstimatedRequestCost > 0n) {
+    let responseCost = claim > 0n ? claim : buyerEstimatedRequestCost ?? 0n;
+    if (claim > 0n && buyerEstimatedRequestCost !== null) {
       const tolerance = this._costToleranceFor(requestBilling, byteEstimatedTokens);
-      const maxAcceptable = maxAcceptableClaim(buyerEstimatedRequestCost, tolerance);
+      const maxAcceptable = maxAcceptableClaim(buyerEstimatedRequestCost, tolerance, unitBillingModel ? 2n : 1n);
       if (claim > maxAcceptable) {
         debugWarn(
           `[BuyerPayment] Seller claimed ${claim} exceeds ${tolerance}x buyer estimate ${buyerEstimatedRequestCost} (max ${maxAcceptable}) — capping at ${maxAcceptable}`,
@@ -2673,7 +2669,7 @@ export class BuyerPaymentManager {
           ? BigInt(Math.max(0, Number(sellerIn) - Number(sellerCached)))
           : sellerIn);
         const buyerEstimate = computeCostUsdc(Number(freshIn), Number(sellerOut), pricing, Number(sellerCached));
-        const maxAcceptable = maxAcceptableClaim(buyerEstimate, costTolerance);
+        const maxAcceptable = maxAcceptableClaim(buyerEstimate, costTolerance, 1n);
         if (buyerEstimate <= 0n && sellerCost > 0n && isUnitBilledProtocol(buyerBillingContext?.serviceApiProtocol)) {
           debugWarn(
             `[BuyerPayment] NeedAuth rejected: positive unit cost recomputed to zero`,
@@ -2709,7 +2705,7 @@ export class BuyerPaymentManager {
     // the response shows: the rest is signed only while it fits the overdraft
     // window, like any prompt.
     const verifiableCost = record
-      ? maxAcceptableClaim(record.costUsdc, costTolerance)
+      ? maxAcceptableClaim(record.costUsdc, costTolerance, unitBillingModel ? 2n : 1n)
       : 0n;
     const recordCapped = verifiedCostDelta > verifiableCost;
     if (recordCapped) verifiedCostDelta = verifiableCost;

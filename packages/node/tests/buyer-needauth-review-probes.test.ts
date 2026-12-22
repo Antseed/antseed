@@ -411,7 +411,7 @@ describe('review probes: buyer NeedAuth accounting', () => {
           windows += 1n;
           log.push('restart');
         }
-        const bound = deliveredTotal + 3n * deliveries + deliveredTotal / (1n << 23n) + windows * WINDOW;
+        const bound = deliveredTotal + deliveries + deliveredTotal / (1n << 23n) + windows * WINDOW;
         expect(signed(), `seed ${seed}: signed ${signed()} > bound ${bound} (delivered ${deliveredTotal}, windows ${windows})\n${log.join('\n')}`)
           .toBeLessThanOrEqual(bound);
         expect(signed(), `seed ${seed}: signed past verified + window\n${log.join('\n')}`).toBeLessThanOrEqual(verified() + WINDOW);

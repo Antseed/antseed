@@ -25,8 +25,8 @@ const PRICING = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
 const OWN_COST = 100_000n;
 /** What a cheating seller claims for it: just under 1.4x the buyer's own cost. */
 const INFLATED = 139_000n;
-/** What a claim may be above the buyer's cost: both parts rounding up, and a float32 price (costs below $8.39). */
-const ROUNDING = 3n;
+/** What a token claim may be above the buyer's cost, for rounding (costs below $8.39). */
+const ROUNDING = 1n;
 
 const peerId = (name: string): string => Buffer.from(name).toString('hex').padEnd(40, '0').slice(0, 40);
 
@@ -420,7 +420,7 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
     it('an image claim with more tokens than the response shows is verified up to the buyer\'s cost, and the rest signed inside the overdraft window', async () => {
       // One $0.04 image and 1,000 tokens cost 41,000; the seller reports 16,000 tokens and claims 56,000.
       await claimImage('image-tokens-inflated', { claim: 56_000n, own: 41_000n, reportedTokens: 16_000, images: 1, imagePrice: 0.04, tokenPricing: PRICING });
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(41_000n + ROUNDING);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(41_002n);
       expect(signed()).toBe(56_000n);
     });
 
