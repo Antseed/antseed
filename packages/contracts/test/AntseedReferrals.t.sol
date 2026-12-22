@@ -94,10 +94,9 @@ abstract contract ReferralsFixture is TypedDataSigner {
         return address(uint160(uint256(keccak256(abi.encode("operator", buyer)))));
     }
 
-    /// @dev Bound, two sellers, an operator that is not the referrer.
+    /// @dev Bound, with an operator that is not the referrer.
     function _activeBuyer(uint256 buyerPk, address referrer_) internal returns (address buyer) {
         buyer = _bind(buyerPk, referrer_);
-        deposits.setUniqueSellersCharged(buyer, 2);
         deposits.setOperator(buyer, _operatorFor(buyer));
     }
 
@@ -110,7 +109,6 @@ abstract contract ReferralsFixture is TypedDataSigner {
         return IAntseedReferrals.ReferralConfig({
             windowEpochs: 12,
             activationMinWeeks: 2,
-            activationMinSellers: 2,
             maxReferrerShareBps: 500,
             claimDelayEpochs: 1,
             lifetimeSpendCap: 500e6,
@@ -124,7 +122,6 @@ abstract contract ReferralsFixture is TypedDataSigner {
     function _openConfig() internal pure returns (IAntseedReferrals.ReferralConfig memory cfg) {
         cfg = _defaultConfig();
         cfg.activationMinWeeks = 0;
-        cfg.activationMinSellers = 0;
         cfg.activationMinSpend = 0;
         cfg.lifetimeSpendCap = type(uint128).max;
     }
@@ -151,8 +148,8 @@ contract AntseedReferralsTest is ReferralsFixture {
     function _payableBuyer() internal {
         buyer = _activeBuyer(0xB1, referrer);
         op = _operatorFor(buyer);
-        accounting.addUsage(5, buyer, 9, 6e6);
-        accounting.addUsage(6, buyer, 9, 6e6);
+        accounting.addUsage(5, buyer, 6e6);
+        accounting.addUsage(6, buyer, 6e6);
         _warpEpoch(8);
     }
 
@@ -164,7 +161,6 @@ contract AntseedReferralsTest is ReferralsFixture {
         IAntseedReferrals.ReferralConfig memory cfg = referrals.configAt(5);
         assertEq(cfg.windowEpochs, 12);
         assertEq(cfg.activationMinWeeks, 2);
-        assertEq(cfg.activationMinSellers, 2);
         assertEq(cfg.maxReferrerShareBps, 500);
         assertEq(cfg.claimDelayEpochs, 1);
         assertEq(cfg.lifetimeSpendCap, 500e6);
@@ -228,7 +224,7 @@ contract AntseedReferralsTest is ReferralsFixture {
         _warpEpoch(6);
         buyer = _activeBuyer(0xB1, referrer);
         op = _operatorFor(buyer);
-        accounting.addUsage(6, buyer, 9, 1);
+        accounting.addUsage(6, buyer, 1);
         _warpEpoch(8);
 
         (uint256 maxBudget, uint256 effective, uint256 allocatedMax, uint256 cap) = referrals.epochBudgets(6);
@@ -256,8 +252,8 @@ contract AntseedReferralsTest is ReferralsFixture {
 
     function test_curveBindsUnderDefaultRate() public {
         buyer = _activeBuyer(0xB1, referrer);
-        accounting.addUsage(5, buyer, 9, 600e6);
-        accounting.addUsage(6, buyer, 9, 100e6);
+        accounting.addUsage(5, buyer, 600e6);
+        accounting.addUsage(6, buyer, 100e6);
         accounting.addOtherUsage(5, 400e6);
         _warpEpoch(7);
 
@@ -278,7 +274,7 @@ contract AntseedReferralsTest is ReferralsFixture {
         referrals.setConfig(cfg);
         _warpEpoch(6);
         buyer = _activeBuyer(0xB1, referrer);
-        accounting.addUsage(6, buyer, 9, 1_000e6);
+        accounting.addUsage(6, buyer, 1_000e6);
         _warpEpoch(8);
 
         (, uint256 effective, uint256 allocatedMax,) = referrals.epochBudgets(6);
@@ -310,7 +306,7 @@ contract AntseedReferralsTest is ReferralsFixture {
         for (uint256 i; i < 5; ++i) {
             buyers[i] = _activeBuyer(0xB1 + i, refs[i % 2]);
             uint256 points = bound(buyerPoints[i], 0, 1e15);
-            if (points != 0) accounting.addUsage(6, buyers[i], 9, points);
+            if (points != 0) accounting.addUsage(6, buyers[i], points);
         }
         accounting.addOtherUsage(6, bound(otherPoints, 0, 1e15));
         _warpEpoch(8);
@@ -347,8 +343,8 @@ contract AntseedReferralsTest is ReferralsFixture {
 
     function test_activation_belowMinSpendPaysNothing() public {
         buyer = _activeBuyer(0xB1, referrer);
-        accounting.addUsage(5, buyer, 9, 4e6);
-        accounting.addUsage(6, buyer, 9, 5e6);
+        accounting.addUsage(5, buyer, 4e6);
+        accounting.addUsage(6, buyer, 5e6);
         _warpEpoch(10);
         assertEq(referrals.qualifyingPoints(buyer, 5), 0);
         assertEq(referrals.qualifyingPoints(buyer, 6), 0);
@@ -356,46 +352,29 @@ contract AntseedReferralsTest is ReferralsFixture {
 
     function test_activation_oneActiveWeekPaysNothing() public {
         buyer = _activeBuyer(0xB1, referrer);
-        accounting.addUsage(5, buyer, 9, 50e6);
+        accounting.addUsage(5, buyer, 50e6);
         _warpEpoch(12);
         assertEq(referrals.qualifyingPoints(buyer, 5), 0);
     }
 
-    function test_activation_oneSellerPaysNothing() public {
-        buyer = _activeBuyer(0xB1, referrer);
-        deposits.setUniqueSellersCharged(buyer, 1);
-        accounting.addUsage(5, buyer, 9, 20e6);
-        accounting.addUsage(6, buyer, 9, 20e6);
-        _warpEpoch(8);
-        assertEq(referrals.qualifyingPoints(buyer, 5), 0);
-        op = _operatorFor(buyer);
-        vm.prank(op);
-        vm.expectRevert(IAntseedReferrals.NothingToClaim.selector);
-        referrals.claimRefereeRewards(buyer, 5);
-    }
-
     function test_activation_secondWeekUnlocksBothWeeks() public {
         buyer = _activeBuyer(0xB1, referrer);
-        deposits.setUniqueSellersCharged(buyer, 1);
-        accounting.addUsage(5, buyer, 9, 5e6);
+        accounting.addUsage(5, buyer, 5e6);
         _warpEpoch(6);
-        accounting.addUsage(6, buyer, 10, 6e6);
+        accounting.addUsage(6, buyer, 6e6);
         // Week 1 alone: under $10 and one active week.
         assertEq(referrals.qualifyingPoints(buyer, 5), 0);
 
         _warpEpoch(7);
-        // Two weeks and $11, but still one seller.
-        assertEq(referrals.qualifyingPoints(buyer, 5), 0);
-        deposits.setUniqueSellersCharged(buyer, 2);
         assertEq(referrals.qualifyingPoints(buyer, 5), 5e6);
         assertEq(referrals.qualifyingPoints(buyer, 6), 6e6);
     }
 
     function test_window_endsAfterWindowEpochs() public {
         buyer = _activeBuyer(0xB1, referrer);
-        accounting.addUsage(5, buyer, 9, 20e6);
-        accounting.addUsage(16, buyer, 9, 20e6); // last window epoch (5 + 12 - 1)
-        accounting.addUsage(17, buyer, 9, 20e6); // outside
+        accounting.addUsage(5, buyer, 20e6);
+        accounting.addUsage(16, buyer, 20e6); // last window epoch (5 + 12 - 1)
+        accounting.addUsage(17, buyer, 20e6); // outside
         _warpEpoch(19);
         assertEq(referrals.qualifyingPoints(buyer, 4), 0);
         assertEq(referrals.qualifyingPoints(buyer, 16), 20e6);
@@ -404,8 +383,8 @@ contract AntseedReferralsTest is ReferralsFixture {
 
     function test_unfinalizedEpochHasNoPoints() public {
         buyer = _activeBuyer(0xB1, referrer);
-        accounting.addUsage(5, buyer, 9, 20e6);
-        accounting.addUsage(6, buyer, 9, 20e6);
+        accounting.addUsage(5, buyer, 20e6);
+        accounting.addUsage(6, buyer, 20e6);
         _warpEpoch(6);
         assertEq(referrals.qualifyingPoints(buyer, 6), 0);
     }
@@ -418,9 +397,9 @@ contract AntseedReferralsTest is ReferralsFixture {
         referrals.setConfig(cfg);
         _warpEpoch(6);
         buyer = _activeBuyer(0xB1, referrer);
-        accounting.addUsage(6, buyer, 9, 20e6);
-        accounting.addUsage(7, buyer, 9, 20e6);
-        accounting.addUsage(8, buyer, 9, 20e6);
+        accounting.addUsage(6, buyer, 20e6);
+        accounting.addUsage(7, buyer, 20e6);
+        accounting.addUsage(8, buyer, 20e6);
         _warpEpoch(11);
         assertEq(referrals.qualifyingPoints(buyer, 6), 20e6);
         assertEq(referrals.qualifyingPoints(buyer, 7), 10e6);
@@ -434,7 +413,7 @@ contract AntseedReferralsTest is ReferralsFixture {
         op = _operatorFor(buyer);
         for (uint256 i; i < 6; ++i) {
             uint256 points = bound(rawPoints[i], 0, 300e6);
-            if (points != 0) accounting.addUsage(5 + i, buyer, 9, points);
+            if (points != 0) accounting.addUsage(5 + i, buyer, points);
         }
         _warpEpoch(12);
 
@@ -485,51 +464,26 @@ contract AntseedReferralsTest is ReferralsFixture {
 
     // ─── Referrer self-seller exclusion ──────────────────────────────
 
-    function test_selfSellerSpendIsExcludedPerEpochAgent() public {
-        // The referrer sold under agent 7 in epoch 5 and agent 8 in epoch 6.
-        accounting.setSellerAgent(5, referrer, 7);
-        accounting.setSellerAgent(6, referrer, 8);
-
+    /// @notice Any sale by the referrer drops that epoch for both sides, whatever its agent.
+    function test_epochInWhichTheReferrerSoldCountsForNothing() public {
         buyer = _activeBuyer(0xB1, referrer);
-        accounting.addUsage(5, buyer, 7, 10e6);
-        accounting.addUsage(5, buyer, 9, 6e6);
-        accounting.addUsage(6, buyer, 8, 5e6);
-        accounting.addUsage(6, buyer, 7, 2e6); // agent 7 was not the referrer's in epoch 6
-        accounting.addUsage(6, buyer, 9, 5e6);
-        _warpEpoch(8);
-
-        assertEq(referrals.qualifyingPoints(buyer, 5), 6e6);
-        assertEq(referrals.qualifyingPoints(buyer, 6), 7e6);
-    }
-
-    function test_allSelfSellerSpendNeverActivates() public {
-        accounting.setSellerAgent(5, referrer, 7);
+        op = _operatorFor(buyer);
+        for (uint256 e = 5; e <= 7; ++e) {
+            accounting.addUsage(e, buyer, 6e6);
+        }
         accounting.setSellerAgent(6, referrer, 7);
-        buyer = _activeBuyer(0xB1, referrer);
-        accounting.addUsage(5, buyer, 7, 20e6);
-        accounting.addUsage(6, buyer, 7, 20e6);
-        accounting.addUsage(7, buyer, 9, 5e6); // only $5 outside the referrer's agent
-        _warpEpoch(10);
-        assertEq(referrals.qualifyingPoints(buyer, 5), 0);
+        _warpEpoch(9);
+        assertEq(referrals.qualifyingPoints(buyer, 5), 6e6);
         assertEq(referrals.qualifyingPoints(buyer, 6), 0);
-        assertEq(referrals.qualifyingPoints(buyer, 7), 0);
-    }
+        assertEq(referrals.qualifyingPoints(buyer, 7), 6e6);
+        assertEq(referrals.pendingRefereeReward(buyer, 6), 0);
+        vm.prank(referrer);
+        vm.expectRevert(IAntseedReferrals.NothingToClaim.selector);
+        referrals.claimReferrerRewards(6, _one(buyer));
 
-    function test_selfSellerExclusionIgnoresTheLiveAgentAndPools() public {
-        AntseedReferrals noPools = new AntseedReferrals(address(accounting), address(registry), address(0));
-        // The referrer's agent today is 7, but it sold under 8 in epoch 5.
-        lookup.setAgent(referrer, 7);
-        assertEq(pools.agentIdForSeller(referrer), 7);
-        buyer = _activeBuyer(0xB1, referrer);
-        accounting.setSellerAgent(5, referrer, 8);
-        accounting.addUsage(5, buyer, 8, 4e6);
-        accounting.addUsage(5, buyer, 7, 4e6);
-        accounting.addUsage(5, buyer, 9, 10e6);
-        accounting.addUsage(6, buyer, 9, 10e6);
-        _warpEpoch(8);
-        // Only the agent frozen for the epoch counts, with or without pools.
-        assertEq(noPools.qualifyingPoints(buyer, 5), 14e6);
-        assertEq(referrals.qualifyingPoints(buyer, 5), 14e6);
+        // Nor does it count towards activation.
+        accounting.setSellerAgent(7, referrer, 7);
+        assertEq(referrals.qualifyingPoints(buyer, 5), 0);
     }
 
     // ─── Self-referral at claim time ─────────────────────────────────
@@ -570,8 +524,8 @@ contract AntseedReferralsTest is ReferralsFixture {
         batch[1] = self;
         batch[2] = good2;
         for (uint256 i; i < 3; ++i) {
-            accounting.addUsage(5, batch[i], 9, 6e6);
-            accounting.addUsage(6, batch[i], 9, 6e6);
+            accounting.addUsage(5, batch[i], 6e6);
+            accounting.addUsage(6, batch[i], 6e6);
         }
         // One buyer names the referrer as its operator.
         deposits.setOperator(self, referrer);
@@ -698,8 +652,8 @@ contract AntseedReferralsTest is ReferralsFixture {
 
     function test_referrerBatch_duplicatesPayOnce() public {
         buyer = _activeBuyer(0xB1, referrer);
-        accounting.addUsage(5, buyer, 9, 6e6);
-        accounting.addUsage(6, buyer, 9, 6e6);
+        accounting.addUsage(5, buyer, 6e6);
+        accounting.addUsage(6, buyer, 6e6);
         _warpEpoch(8);
         address[] memory batch = new address[](2);
         batch[0] = buyer;
@@ -741,9 +695,8 @@ contract AntseedReferralsTest is ReferralsFixture {
 
     function test_referee_onlyOperatorIsPaid() public {
         buyer = _bind(0xB1, referrer);
-        deposits.setUniqueSellersCharged(buyer, 2);
-        accounting.addUsage(5, buyer, 9, 6e6);
-        accounting.addUsage(6, buyer, 9, 6e6);
+        accounting.addUsage(5, buyer, 6e6);
+        accounting.addUsage(6, buyer, 6e6);
         _warpEpoch(8);
 
         // No operator yet: nobody can claim, the buyer hot wallet included.
@@ -790,10 +743,10 @@ contract AntseedReferralsTest is ReferralsFixture {
         _warpEpoch(6);
         address b1 = _activeBuyer(0xB1, referrer);
         address b2 = _activeBuyer(0xB2, referrer);
-        accounting.addUsage(6, b1, 9, 600_000e6);
-        accounting.addUsage(6, b2, 9, 600_000e6);
-        accounting.addUsage(7, b1, 9, 1e6);
-        accounting.addUsage(7, b2, 9, 1e6);
+        accounting.addUsage(6, b1, 600_000e6);
+        accounting.addUsage(6, b2, 600_000e6);
+        accounting.addUsage(7, b1, 1e6);
+        accounting.addUsage(7, b2, 1e6);
         _warpEpoch(8);
 
         uint256 half = _expectedHalf(6, 600_000e6);
@@ -849,8 +802,8 @@ contract AntseedReferralsTest is ReferralsFixture {
         address b3 = _activeBuyer(0xB3, referrer);
         address[3] memory all = [b1, b2, b3];
         for (uint256 i; i < 3; ++i) {
-            accounting.addUsage(6, all[i], 9, 600_000e6);
-            accounting.addUsage(7, all[i], 9, 1e6);
+            accounting.addUsage(6, all[i], 600_000e6);
+            accounting.addUsage(7, all[i], 1e6);
         }
         _warpEpoch(8);
 
@@ -896,8 +849,8 @@ contract AntseedReferralsTest is ReferralsFixture {
     function test_stakeRefereeRewards_stakesForTheOperator() public {
         buyer = _activeBuyer(0xB1, referrer);
         op = _operatorFor(buyer);
-        accounting.addUsage(5, buyer, 9, 6e6);
-        accounting.addUsage(6, buyer, 9, 6e6);
+        accounting.addUsage(5, buyer, 6e6);
+        accounting.addUsage(6, buyer, 6e6);
         _warpEpoch(8);
 
         uint256 half = _expectedHalf(5, 6e6);
@@ -915,8 +868,8 @@ contract AntseedReferralsTest is ReferralsFixture {
     function test_claimDelay_isEnforcedPerEpochConfig() public {
         buyer = _activeBuyer(0xB1, referrer);
         op = _operatorFor(buyer);
-        accounting.addUsage(5, buyer, 9, 6e6);
-        accounting.addUsage(6, buyer, 9, 6e6);
+        accounting.addUsage(5, buyer, 6e6);
+        accounting.addUsage(6, buyer, 6e6);
 
         IAntseedReferrals.ReferralConfig memory cfg = _defaultConfig();
         cfg.claimDelayEpochs = 3;
@@ -971,10 +924,10 @@ contract AntseedReferralsTest is ReferralsFixture {
     function test_settleEpochRemainder_atEpochPlusOneNeverBreaksLateClaims() public {
         buyer = _activeBuyer(0xB1, referrer);
         op = _operatorFor(buyer);
-        accounting.addUsage(5, buyer, 9, 6e6);
+        accounting.addUsage(5, buyer, 6e6);
         accounting.addOtherUsage(5, 94e6);
         _warpEpoch(6);
-        accounting.addUsage(6, buyer, 9, 6e6);
+        accounting.addUsage(6, buyer, 6e6);
 
         vm.expectRevert(IAntseedReferrals.EpochNotFinalized.selector);
         referrals.settleEpochRemainder(6);
@@ -1013,8 +966,8 @@ contract AntseedReferralsTest is ReferralsFixture {
     function test_pauseNeverForfeitsRewards() public {
         buyer = _activeBuyer(0xB1, referrer);
         op = _operatorFor(buyer);
-        accounting.addUsage(5, buyer, 9, 6e6);
-        accounting.addUsage(6, buyer, 9, 6e6);
+        accounting.addUsage(5, buyer, 6e6);
+        accounting.addUsage(6, buyer, 6e6);
         _warpEpoch(8);
         uint256 half = referrals.pendingRefereeReward(buyer, 5);
 
@@ -1075,8 +1028,8 @@ contract AntseedReferralsTest is ReferralsFixture {
         _warpEpoch(6);
         referrals.setConfig(cfg);
 
-        accounting.addUsage(5, buyer, 9, 6e6);
-        accounting.addUsage(9, buyer, 9, 6e6);
+        accounting.addUsage(5, buyer, 6e6);
+        accounting.addUsage(9, buyer, 6e6);
         _warpEpoch(11);
         assertEq(referrals.qualifyingPoints(buyer, 5), 6e6);
         assertEq(referrals.qualifyingPoints(buyer, 9), 6e6);
@@ -1149,6 +1102,50 @@ contract AntseedReferralsTest is ReferralsFixture {
 
     // ─── Controller replacement ──────────────────────────────────────
 
+    /// @notice A successor under the same id has no claim records of the old controller. It can
+    ///         pay an epoch nobody paid from, but nothing from one the old controller did.
+    function test_replacementUnderTheSameIdCannotPayAPaidEpochAgain() public {
+        _payableBuyer();
+        uint256 half = _expectedHalf(5, 6e6);
+        vm.prank(referrer);
+        referrals.claimReferrerRewards(5, _one(buyer));
+        AntseedReferrals successor = new AntseedReferrals(address(accounting), address(registry), address(pools));
+        gate.setMinterController(REFERRALS_ID, address(successor));
+
+        _assertPaysNothingFrom(successor, 5);
+        vm.prank(op);
+        assertEq(successor.claimRefereeRewards(buyer, 6), half); // as much usage as epoch 5
+
+        // With the id back, the old controller finishes its epoch and only that one.
+        gate.setMinterController(REFERRALS_ID, address(referrals));
+        _assertPaysNothingFrom(referrals, 6);
+        vm.prank(op);
+        assertEq(referrals.claimRefereeRewards(buyer, 5), half);
+        referrals.settleEpochRemainder(5);
+        assertLe(gate.minterEpochMinted(REFERRALS_ID, 5), MAX_BUDGET);
+    }
+
+    /// @dev Every entrypoint refuses `epoch`, the quotes say so, and no claim is used up.
+    function _assertPaysNothingFrom(AntseedReferrals controller, uint256 epoch) internal {
+        (uint256 claimable, uint256 toReserve) = controller.pendingReferrerReward(referrer, buyer, epoch);
+        assertEq(claimable + toReserve + controller.pendingRefereeReward(buyer, epoch), 0);
+        vm.startPrank(referrer);
+        vm.expectRevert(IAntseedReferrals.NothingToClaim.selector);
+        controller.claimReferrerRewards(epoch, _one(buyer));
+        vm.expectRevert(IAntseedReferrals.NothingToClaim.selector);
+        controller.stakeReferrerRewards(epoch, _one(buyer), stakeAgentId, 4);
+        vm.stopPrank();
+        vm.startPrank(op);
+        vm.expectRevert(IAntseedReferrals.NothingToClaim.selector);
+        controller.claimRefereeRewards(buyer, epoch);
+        vm.expectRevert(IAntseedReferrals.NothingToClaim.selector);
+        controller.stakeRefereeRewards(buyer, epoch, stakeAgentId, 4);
+        vm.stopPrank();
+        vm.expectRevert(IAntseedReferrals.NothingToClaim.selector);
+        controller.settleEpochRemainder(epoch);
+        assertFalse(controller.refereeClaimed(buyer, epoch));
+    }
+
     /// @notice The documented cutover: a new id for the successor, the old one removed.
     ///         The old controller still pays its past epochs, and the successor none of them.
     function test_replacementUnderANewIdKeepsPastEpochsWithTheOldController() public {
@@ -1173,7 +1170,7 @@ contract AntseedReferralsTest is ReferralsFixture {
 }
 
 /// @dev Drives random binds, usage, operator changes, config changes, drift
-///      of the live inputs (seller agents, unique sellers), claims, stakes,
+///      of the live inputs (operators, sales by referrers), claims, stakes,
 ///      disqualifications and remainder settlements across epochs. Ghost
 ///      state records what was paid, so the invariants can check it, and
 ///      coverage counters show which mechanisms a run reached.
@@ -1192,13 +1189,11 @@ contract ReferralsHandler is TypedDataSigner {
     AntseedReferrals referrals;
     MockReferralDeposits deposits;
     MockReferralAccounting accounting;
-    MockLegacySellerStaking lookup;
     address owner;
     uint256 stakeAgentId;
 
     address[3] public referrers = [address(0xAEF1), address(0xAEF2), address(0xAEF3)];
     uint256[] buyerPks;
-    mapping(address buyer => mapping(uint256 agentId => bool)) charged;
     /// @dev Bound buyers, and the epochs each one (and any bound buyer) used,
     ///      so random calls land on states that can pay.
     address[] boundBuyers;
@@ -1235,7 +1230,6 @@ contract ReferralsHandler is TypedDataSigner {
         AntseedReferrals referrals_,
         MockReferralDeposits deposits_,
         MockReferralAccounting accounting_,
-        MockLegacySellerStaking lookup_,
         address owner_,
         uint256 stakeAgentId_
     ) {
@@ -1244,7 +1238,6 @@ contract ReferralsHandler is TypedDataSigner {
         referrals = referrals_;
         deposits = deposits_;
         accounting = accounting_;
-        lookup = lookup_;
         owner = owner_;
         stakeAgentId = stakeAgentId_;
         for (uint256 i; i < BUYER_COUNT; ++i) {
@@ -1334,14 +1327,11 @@ contract ReferralsHandler is TypedDataSigner {
         deposits.setOperator(buyer, operator);
     }
 
-    /// @dev Usage at one of three agents; the first charge at an agent counts
-    ///      a new seller, as Deposits does.
-    function usage(uint256 buyerSeed, uint256 agentSeed, uint256 points) external {
+    function usage(uint256 buyerSeed, uint256 points) external {
         points = bound(points, 1, 2_000_000e6);
         address buyer = _boundBuyer(buyerSeed);
-        uint256 agentId = 1 + agentSeed % 3;
         uint256 epoch = _epoch();
-        accounting.addUsage(epoch, buyer, agentId, points);
+        accounting.addUsage(epoch, buyer, points);
         deposits.setFirstChannelAt(buyer, block.timestamp);
         if (registry.referrerOf(buyer) != address(0) && !usedIn[buyer][epoch]) {
             usedIn[buyer][epoch] = true;
@@ -1350,10 +1340,6 @@ contract ReferralsHandler is TypedDataSigner {
                 epochActive[epoch] = true;
                 activeEpochs.push(epoch);
             }
-        }
-        if (!charged[buyer][agentId]) {
-            charged[buyer][agentId] = true;
-            deposits.setUniqueSellersCharged(buyer, deposits.uniqueSellersCharged(buyer) + 1);
         }
     }
 
@@ -1377,7 +1363,6 @@ contract ReferralsHandler is TypedDataSigner {
         uint256 kind = preset % 3;
         if (kind == 1) {
             cfg.activationMinWeeks = uint16(seed % 2);
-            cfg.activationMinSellers = uint16(seed % 3);
             cfg.activationMinSpend = 0;
             cfg.lifetimeSpendCap = type(uint128).max;
             cfg.volumeTarget = 1e6 + seed % 1e12;
@@ -1398,26 +1383,12 @@ contract ReferralsHandler is TypedDataSigner {
         referrals.setConfig(cfg);
     }
 
-    /// @dev The ledger freezes a seller's first agent of the epoch; past
-    ///      epochs never change.
+    /// @dev The referrer sold this epoch. Past epochs never change.
     function setSellerAgent(uint256 referrerSeed, uint256 agentSeed) external {
         address referrer = referrers[referrerSeed % 3];
         uint256 epoch = _epoch();
         if (accounting.sellerAgentIdByEpoch(epoch, referrer) != 0) return;
         accounting.setSellerAgent(epoch, referrer, 1 + agentSeed % 3);
-    }
-
-    /// @dev The referrer's current agent moves (an ERC-8004 transfer and
-    ///      re-registration). Reward math must ignore it.
-    function setLiveAgent(uint256 referrerSeed, uint256 agentSeed) external {
-        lookup.setAgent(referrers[referrerSeed % 3], agentSeed % 4);
-    }
-
-    /// @dev A charge at a seller that earns no points (unstaked, or a dust
-    ///      settlement): one more unique seller, no usage.
-    function bumpUniqueSellers(uint256 buyerSeed) external {
-        address buyer = _boundBuyer(buyerSeed);
-        deposits.setUniqueSellersCharged(buyer, deposits.uniqueSellersCharged(buyer) + 1);
     }
 
     // ─── Claims ──────────────────────────────────────────────────────
@@ -1582,8 +1553,7 @@ abstract contract ReferralsHandlerFixture is ReferralsFixture {
 
     function _deployHandler() internal {
         _deployStack();
-        handler =
-            new ReferralsHandler(gate, registry, referrals, deposits, accounting, lookup, address(this), stakeAgentId);
+        handler = new ReferralsHandler(gate, registry, referrals, deposits, accounting, address(this), stakeAgentId);
     }
 
     function _assertAll() internal view {
@@ -1672,13 +1642,12 @@ contract AntseedReferralsHandlerTest is ReferralsHandlerFixture {
         for (uint256 i; i < 10; ++i) {
             handler.bind(i, i);
             handler.setOperator(i, 1);
-            handler.usage(i, i, 50e6);
-            handler.usage(i, i + 1, 1e6); // a second seller
+            handler.usage(i, 50e6);
         }
         handler.otherUsage(1_000e6);
         handler.advance(0);
         for (uint256 i; i < 10; ++i) {
-            handler.usage(i, i, 20e6);
+            handler.usage(i, 20e6);
         }
         handler.advance(1); // epoch 5 -> 7
         for (uint256 i; i < 10; ++i) {
@@ -1707,15 +1676,13 @@ contract AntseedReferralsHandlerTest is ReferralsHandlerFixture {
         for (uint256 i; i < 4; ++i) {
             handler.bind(i, 0);
             handler.setOperator(i, 1);
-            handler.usage(i, 0, 2_000_000e6);
+            handler.usage(i, 2_000_000e6);
         }
-        handler.setSellerAgent(0, 1); // referrer 0 sold under agent 2 this epoch
-        handler.setLiveAgent(0, 1); // and now owns agent 1, where the buyers spent: ignored
-        handler.bumpUniqueSellers(5);
+        handler.setSellerAgent(1, 1); // another referrer sold this epoch
         handler.setConfig(2, 7); // maxAntsPerPoint = 8
         handler.advance(0); // epoch 7
         for (uint256 i; i < 4; ++i) {
-            handler.usage(i, 1, 1_000e6);
+            handler.usage(i, 1_000e6);
         }
         handler.advance(1); // epoch 9
 
@@ -1734,7 +1701,7 @@ contract AntseedReferralsHandlerTest is ReferralsHandlerFixture {
 
 /// @notice Random handler runs from a seeded stack: buyers bound under the
 ///         default rules at epoch 5 and under a whale config at epoch 6,
-///         with operators, usage at two sellers and a referrer seller agent,
+///         with operators, usage and a referrer that sold,
 ///         so random runs reach paying claims, the referrer cap and its
 ///         reserve routing, the rate cap, config changes and input drift.
 ///         After every run a buyer the handler never touches collects both halves of
@@ -1747,19 +1714,18 @@ contract AntseedReferralsInvariantTest is ReferralsHandlerFixture {
         _deployHandler();
         for (uint256 i; i < 3; ++i) {
             handler.bind(i, i); // default rules, operator set
-            handler.usage(i, i, 30e6);
-            handler.usage(i, i + 1, 5e6);
+            handler.usage(i, 30e6);
         }
         handler.otherUsage(200e6);
         handler.setConfig(1, 99); // whale rules from epoch 6: 100 bps share, no lifetime cap
         handler.advance(0); // epoch 6
         for (uint256 i = 3; i < 6; ++i) {
             handler.bind(i, i); // whale rules, operator set
-            handler.usage(i, i, 1_500_000e6);
+            handler.usage(i, 1_500_000e6);
         }
         handler.setSellerAgent(1, 1);
         lateBuyer = _activeBuyer(0x1A7E, lateReferrer); // whale rules
-        accounting.addUsage(6, lateBuyer, 1, 1_000e6);
+        accounting.addUsage(6, lateBuyer, 1_000e6);
         targetContract(address(handler));
     }
 

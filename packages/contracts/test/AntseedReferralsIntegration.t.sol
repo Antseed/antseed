@@ -251,7 +251,6 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
         _warpEpoch(6);
         _spend(BUYER_PK, SELLER2_PK, keccak256("s2"), 7e6);
         assertEq(accounting.buyerPointsByEpoch(6, buyer), 7e6);
-        assertEq(deposits.uniqueSellersCharged(buyer), 2);
 
         // The buyer sets its operator after spending.
         _setOperator(BUYER_PK, operator);
@@ -451,6 +450,61 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
         referrals.claimRefereeRewards(buyer, 6);
         assertEq(token.balanceOf(referrer), half5);
         assertEq(token.balanceOf(operator), half5);
+    }
+
+    /// @notice A buyer loyal to one seller earns the reward like any other.
+    function test_oneSellerIsEnough() public {
+        _warpEpoch(5);
+        _fund(buyer, 40e6);
+        _bindPre(BUYER_PK);
+        _setOperator(BUYER_PK, operator);
+        _spend(BUYER_PK, SELLER2_PK, keccak256("o1"), 6e6);
+        _warpEpoch(6);
+        _spend(BUYER_PK, SELLER2_PK, keccak256("o2"), 7e6);
+        _warpEpoch(8);
+        assertEq(deposits.uniqueSellersCharged(buyer), 1);
+        assertEq(referrals.qualifyingPoints(buyer, 5), 6e6);
+        uint256 half = referrals.pendingRefereeReward(buyer, 5);
+        assertGt(half, 0);
+        vm.prank(operator);
+        assertEq(referrals.claimRefereeRewards(buyer, 5), half);
+    }
+
+    /// @notice The referrer sells to its buyer under one agent, hands that agent over and
+    ///         sells on under a second one in the same epoch. The epoch pays neither side,
+    ///         other epochs pay in full.
+    function test_referrerThatSoldUnderTwoAgentsLosesTheEpoch() public {
+        _warpEpoch(5);
+        uint256 referrerAgent = _createSeller(REFERRER_PK);
+        _fund(buyer, 60e6);
+        _bindPre(BUYER_PK);
+        _setOperator(BUYER_PK, operator);
+        _spend(BUYER_PK, SELLER1_PK, keccak256("t1"), 6e6);
+
+        _warpEpoch(6);
+        _spend(BUYER_PK, REFERRER_PK, keccak256("t2"), 1e6);
+        vm.prank(referrer);
+        identity.transferAgent(referrerAgent, relayer);
+        vm.prank(seller2);
+        identity.transferAgent(agent2, referrer);
+        vm.prank(referrer);
+        sellerRegistry.registerSeller(agent2);
+        _spend(BUYER_PK, REFERRER_PK, keccak256("t3"), 6e6);
+        assertEq(accounting.sellerAgentIdByEpoch(6, referrer), referrerAgent);
+        assertEq(accounting.buyerAgentEpochUsage(6, buyer, agent2).points, 6e6);
+
+        _warpEpoch(7);
+        _spend(BUYER_PK, SELLER1_PK, keccak256("t4"), 6e6);
+        _warpEpoch(9);
+        assertEq(referrals.qualifyingPoints(buyer, 5), 9e6);
+        assertEq(referrals.qualifyingPoints(buyer, 6), 0);
+        assertEq(referrals.qualifyingPoints(buyer, 7), 9e6);
+        vm.prank(referrer);
+        vm.expectRevert(IAntseedReferrals.NothingToClaim.selector);
+        referrals.claimReferrerRewards(6, _one(buyer));
+        vm.prank(operator);
+        vm.expectRevert(IAntseedReferrals.NothingToClaim.selector);
+        referrals.claimRefereeRewards(buyer, 6);
     }
 
     /// @notice A Safe or Coinbase Smart Wallet operator signs BindOperator

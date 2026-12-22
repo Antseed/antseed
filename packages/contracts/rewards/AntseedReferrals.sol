@@ -39,17 +39,15 @@ import { AntseedRewardPayout } from "./AntseedRewardPayout.sol";
  *         starving a later claim.
  *
  *         Qualifying points. Usage counts only inside the window that starts
- *         at the bind epoch, net of spend at the referrer's own seller agent
- *         as usage accounting froze it for that epoch
- *         (`sellerAgentIdByEpoch`). A finalized epoch's points never change:
- *         an agent the referrer acquires later cannot rewrite earlier epochs,
- *         reopen the lifetime cap or shrink a side that has not claimed yet.
+ *         at the bind epoch. An epoch in which the referrer itself sold, under
+ *         any agent and to anyone, counts for nothing: neither side is paid, so
+ *         a referrer cannot fund its own sales through the buyer's half either.
+ *         A finalized epoch never changes: selling later takes nothing back.
  *         Nothing pays until the buyer has earned `activationMinSpend` points
- *         over at least `activationMinWeeks` active epochs of the window, and
- *         `activationMinSellers` distinct sellers have charged it; then every
- *         window epoch pays, earlier ones included. The lifetime cap counts
- *         only earlier window epochs, so the result does not depend on claim
- *         order. The bind epoch's config sets the window, the activation
+ *         over at least `activationMinWeeks` counted epochs of the window; then
+ *         every counted epoch pays, earlier ones included. The lifetime cap
+ *         counts only earlier counted epochs, so the result does not depend on
+ *         claim order. The bind epoch's config sets the window, the activation
  *         thresholds and the lifetime cap; the reward epoch's config sets the
  *         claim delay, the budget curve, the rate and the referrer cap.
  *
@@ -90,26 +88,21 @@ import { AntseedRewardPayout } from "./AntseedRewardPayout.sol";
  *           - allocatedMax is sized over every buyer's points in the epoch,
  *             bound or not, while only bound, qualifying buyers can claim. The
  *             part of allocatedMax no qualifying claim reaches (unbound
- *             buyers, spend past the cap or window, self-seller spend,
+ *             buyers, spend past the cap or window, epochs the referrer sold in,
  *             disqualified or never-activated bindings) and referrer halves
  *             past the cap that nobody submits are never minted: they stay
  *             unminted in AntseedEmissionsGate, outside settleEpochRemainder,
  *             which releases only maxBudget - allocatedMax.
  *
  *         Known limits.
- *           - Self-seller spend is netted by agent, and accounting keeps only
- *             the first agent each seller sold under in an epoch. The referrer's
- *             sales under a second agent in that epoch still count, and another
- *             seller's sales under the referrer's first agent are netted too.
- *           - The seller count is Deposits' lifetime count of sellers that ever
- *             charged the buyer, read live: any amount, any epoch, any seller,
- *             the referrer included. One tiny payment meets it, even after the
- *             window closed. It only grows, so it can unlock a reward but never
- *             take one back, and it does not affect the budget.
- *           - Claim records live here, while the gate only tracks what the
- *             minter id minted. A replacement controller under the same id could
- *             pay a claim twice, so it needs a new id. Removing the old id from
- *             the gate leaves this contract able to pay its past epochs.
+ *           - The seller rule and the referrer cap are per address: a referrer
+ *             that sells or refers from another address is not recognized.
+ *           - Claim records live here, while the gate only tracks what a minter
+ *             id minted. So only the first controller of an id that pays from an
+ *             epoch can pay from it, and a replacement should get a new id:
+ *             removing the old id from the gate leaves this contract able to pay
+ *             its past epochs, while a replacement under the same id strands
+ *             what is still unclaimed in them.
  */
 contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, ReentrancyGuard {
     // ─── Constants ───────────────────────────────────────────────────
@@ -155,6 +148,8 @@ contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, Reentran
     mapping(address buyer => mapping(uint256 epoch => bool)) public refereeClaimed;
     mapping(uint256 epoch => mapping(address referrer => uint256 amount)) public referrerEpochClaimed;
     mapping(uint256 epoch => bool) public epochRemainderSettled;
+    /// @dev Everything this contract minted per epoch: claims, stakes, reserve and remainder.
+    mapping(uint256 epoch => uint256 amount) private _epochMinted;
 
     /// @dev Deposits and the gate are the registry's, so self-referral checks, epochs and
     ///      budgets read the same contracts. Accounting must share that gate's epochs.
@@ -174,7 +169,6 @@ contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, Reentran
         ReferralConfig memory initial = ReferralConfig({
             windowEpochs: 12,
             activationMinWeeks: 2,
-            activationMinSellers: 2,
             maxReferrerShareBps: 500,
             claimDelayEpochs: 1,
             lifetimeSpendCap: 500e6,
@@ -284,6 +278,7 @@ contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, Reentran
         if (unallocated == 0) revert NothingToClaim();
 
         epochRemainderSettled[epoch] = true;
+        _epochMinted[epoch] += unallocated;
         (burnedAmount, reserveAmount) =
             emissionsGate.claimRemainder(epoch, emissionsGate.emissionsReserve(), unallocated);
     }
@@ -380,6 +375,8 @@ contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, Reentran
         return _grossAmount(_epochBudget(epoch), _qualifyingPoints(buyer, epoch, binding)) / 2;
     }
 
+    /// @notice All zero, so nothing can be claimed or settled, when another controller of
+    ///         the same minter id already paid from `epoch`.
     function epochBudgets(uint256 epoch)
         external
         view
@@ -428,6 +425,7 @@ contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, Reentran
         }
 
         referrerEpochClaimed[epoch][msg.sender] = alreadyClaimed;
+        _epochMinted[epoch] += totalClaimable + totalReserve;
     }
 
     function _prepareRefereeReward(address buyer, uint256 epoch)
@@ -450,6 +448,7 @@ contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, Reentran
         half = _grossAmount(eb, points) / 2;
         if (half == 0) revert NothingToClaim();
         refereeClaimed[buyer][epoch] = true;
+        _epochMinted[epoch] += half;
     }
 
     /// @dev Never adds to `epoch`, so a huge epoch reverts EpochNotClaimable, not Panic.
@@ -477,7 +476,6 @@ contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, Reentran
         if (epoch < boundAt || epoch > lastWindowEpoch) return 0;
         uint256 current = emissionsGate.currentEpoch();
         if (epoch >= current) return 0;
-        if (deposits.uniqueSellersCharged(buyer) < cfg.activationMinSellers) return 0;
 
         uint256 scanEnd = current - 1 < lastWindowEpoch ? current - 1 : lastWindowEpoch;
         uint256 windowTotal;
@@ -485,33 +483,20 @@ contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, Reentran
         uint256 prior;
         uint256 atEpoch;
         for (uint256 e = boundAt; e <= scanEnd; ++e) {
-            uint256 net = _netBuyerEpochPoints(e, buyer, binding.referrer);
-            if (net == 0) continue;
-            windowTotal += net;
+            // Accounting records a seller in the call that books its sale's points.
+            if (usageAccounting.sellerAgentIdByEpoch(e, binding.referrer) != 0) continue;
+            uint256 points = usageAccounting.buyerPointsByEpoch(e, buyer);
+            if (points == 0) continue;
+            windowTotal += points;
             ++activeEpochs;
-            if (e < epoch) prior += net;
-            else if (e == epoch) atEpoch = net;
+            if (e < epoch) prior += points;
+            else if (e == epoch) atEpoch = points;
         }
 
         if (windowTotal < cfg.activationMinSpend || activeEpochs < cfg.activationMinWeeks) return 0;
         if (atEpoch == 0 || prior >= cfg.lifetimeSpendCap) return 0;
         uint256 remaining = uint256(cfg.lifetimeSpendCap) - prior;
         return atEpoch < remaining ? atEpoch : remaining;
-    }
-
-    /// @dev The buyer's epoch points minus those spent at the agent the
-    ///      referrer sold under in that epoch, as usage accounting froze it.
-    ///      Reads only finalized, immutable ledger values: never the referrer's
-    ///      current agent, which an ERC-8004 transfer can change after the fact.
-    function _netBuyerEpochPoints(uint256 epoch, address buyer, address referrer) internal view returns (uint256) {
-        IAntseedUsageAccounting accounting = usageAccounting;
-        uint256 points = accounting.buyerPointsByEpoch(epoch, buyer);
-        if (points == 0) return 0;
-
-        uint256 epochAgentId = accounting.sellerAgentIdByEpoch(epoch, referrer);
-        if (epochAgentId == 0) return points;
-        uint256 selfPoints = accounting.buyerAgentEpochUsage(epoch, buyer, epochAgentId).points;
-        return points > selfPoints ? points - selfPoints : 0;
     }
 
     /// @dev The part of a referrer's half still under its epoch cap, and the excess for the reserve.
@@ -531,9 +516,13 @@ contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, Reentran
         return shareGross < rateGross ? shareGross : rateGross;
     }
 
+    /// @dev Empty when the gate minted more for this minter id than this contract did: another
+    ///      controller paid from the epoch, and its claim records are not here.
     function _epochBudget(uint256 epoch) internal view returns (EpochBudget memory eb) {
+        bytes32 id = emissionsGate.controllerMinterIds(address(this));
+        if (emissionsGate.minterEpochMinted(id, epoch) != _epochMinted[epoch]) return eb;
         ReferralConfig memory cfg = configAt(epoch);
-        eb.maxBudget = emissionsGate.controllerEpochBudget(address(this), epoch);
+        eb.maxBudget = emissionsGate.minterEpochBudget(id, epoch);
         eb.totalBuyerPoints = usageAccounting.totalBuyerPointsByEpoch(epoch);
         eb.maxAntsPerPoint = cfg.maxAntsPerPoint;
         eb.maxReferrerCap = Math.mulDiv(eb.maxBudget, cfg.maxReferrerShareBps, BPS_DENOMINATOR);

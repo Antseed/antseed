@@ -4,14 +4,11 @@ pragma solidity ^0.8.24;
 import { IERC1271 } from "@openzeppelin/contracts/interfaces/IERC1271.sol";
 import { ECDSA } from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 
-import { IAntseedUsageAccounting } from "../../interfaces/IAntseedUsageAccounting.sol";
-
 /// @notice The slice of AntseedDeposits the referral contracts read, with setters.
 contract MockReferralDeposits {
     mapping(address => address) private _operators;
     mapping(address => uint256) private _operatorNonces;
     mapping(address => uint256) private _firstChannelAt;
-    mapping(address => uint256) public uniqueSellersCharged;
 
     function setOperator(address buyer, address operator) external {
         _operators[buyer] = operator;
@@ -20,10 +17,6 @@ contract MockReferralDeposits {
 
     function setFirstChannelAt(address buyer, uint256 timestamp) external {
         _firstChannelAt[buyer] = timestamp;
-    }
-
-    function setUniqueSellersCharged(address buyer, uint256 count) external {
-        uniqueSellersCharged[buyer] = count;
     }
 
     function getOperator(address buyer) external view returns (address) {
@@ -47,16 +40,14 @@ contract MockReferralAccounting {
     mapping(uint256 => uint256) public totalBuyerPointsByEpoch;
     mapping(uint256 => mapping(address => uint256)) public buyerPointsByEpoch;
     mapping(uint256 => mapping(address => uint256)) public sellerAgentIdByEpoch;
-    mapping(uint256 => mapping(address => mapping(uint256 => uint256))) private _buyerAgentPoints;
 
     constructor(address emissionsGate_) {
         emissionsGate = emissionsGate_;
     }
 
-    function addUsage(uint256 epoch, address buyer, uint256 agentId, uint256 points) external {
+    function addUsage(uint256 epoch, address buyer, uint256 points) external {
         totalBuyerPointsByEpoch[epoch] += points;
         buyerPointsByEpoch[epoch][buyer] += points;
-        _buyerAgentPoints[epoch][buyer][agentId] += points;
     }
 
     /// @dev Usage by buyers that are not bound to anyone: only the total moves.
@@ -66,15 +57,6 @@ contract MockReferralAccounting {
 
     function setSellerAgent(uint256 epoch, address seller, uint256 agentId) external {
         sellerAgentIdByEpoch[epoch][seller] = agentId;
-    }
-
-    function buyerAgentEpochUsage(uint256 epoch, address buyer, uint256 agentId)
-        external
-        view
-        returns (IAntseedUsageAccounting.BuyerUsage memory usage)
-    {
-        usage.points = _buyerAgentPoints[epoch][buyer][agentId];
-        usage.weightedPoints = usage.points;
     }
 }
 

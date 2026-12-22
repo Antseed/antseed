@@ -7,7 +7,6 @@ interface IAntseedReferrals {
     struct ReferralConfig {
         uint16 windowEpochs;
         uint16 activationMinWeeks;
-        uint16 activationMinSellers;
         uint16 maxReferrerShareBps;
         uint8 claimDelayEpochs;
         uint128 lifetimeSpendCap;
