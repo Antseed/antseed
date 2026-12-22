@@ -440,14 +440,13 @@ export abstract class BaseEvmClient {
         throw new ReceiptWaitTimeoutError(hashes, Date.now() - startedAt);
       }
       try {
-        for (const hash of hashes) {
-          const receipt = await this._provider.getTransactionReceipt(hash);
-          if (!receipt) continue;
-          if (receipt.status === 0) throw revertError(receipt);
-          return receipt;
-        }
+        const receipt = await this._minedReceipt(hashes);
+        if (receipt) return receipt;
         if (poll % NONCE_CHECK_EVERY_POLLS === 0) {
-          const nonceUsed = await this._nonceUsedElsewhere(tx, hashes);
+          const nonceUsed = await this._nonceUsed(tx);
+          // Read again after the nonce, to not race the tx's mining.
+          const minedMeanwhile = nonceUsed ? await this._minedReceipt(hashes) : null;
+          if (minedMeanwhile) return minedMeanwhile;
           if (nonceUsed && nonceSeenUsed) throw new Error('Transaction was dropped or replaced');
           nonceSeenUsed = nonceUsed;
         }
@@ -469,15 +468,21 @@ export abstract class BaseEvmClient {
     }
   }
 
-  /** The tx's nonce is mined but none of its versions has a receipt (checked after the nonce read, to not race its mining). */
-  private async _nonceUsedElsewhere(tx: Pick<TransactionResponse, 'hash' | 'from' | 'nonce'>, hashes: string[]): Promise<boolean> {
-    if (!tx.from || typeof tx.nonce !== 'number') return false;
-    const mined = await this._provider.getTransactionCount(tx.from, 'latest');
-    if (mined <= tx.nonce) return false;
+  /** The receipt of whichever version of the tx mined, or null; a revert throws CALL_EXCEPTION. */
+  private async _minedReceipt(hashes: string[]): Promise<TransactionReceipt | null> {
     for (const hash of hashes) {
-      if (await this._provider.getTransactionReceipt(hash)) return false;
+      const receipt = await this._provider.getTransactionReceipt(hash);
+      if (!receipt) continue;
+      if (receipt.status === 0) throw revertError(receipt);
+      return receipt;
     }
-    return true;
+    return null;
+  }
+
+  /** The tx's nonce is mined, by one of its versions or by another tx. */
+  private async _nonceUsed(tx: Pick<TransactionResponse, 'from' | 'nonce'>): Promise<boolean> {
+    if (!tx.from || typeof tx.nonce !== 'number') return false;
+    return await this._provider.getTransactionCount(tx.from, 'latest') > tx.nonce;
   }
 
   /**

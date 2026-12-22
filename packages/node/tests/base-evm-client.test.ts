@@ -422,6 +422,35 @@ describe('BaseEvmClient._waitForReceipt', () => {
     }
   });
 
+  it.each([
+    ['returns it', 1, { hash: tx.hash, status: 1 }],
+    ['throws CALL_EXCEPTION when it reverted', 0, { code: 'CALL_EXCEPTION' }],
+  ])('settles on a receipt only the nonce check finds, with no fee bump or timeout: %s', async (_name, status, expected) => {
+    vi.useFakeTimers();
+    try {
+      const client = new TestEvmClient({ receiptWaitLimitMs: 40_000 });
+      const startedAt = Date.now();
+      let mined = false;
+      vi.mocked(client.provider.getTransactionReceipt).mockImplementation(async () => mined ? receipt(status) : null);
+      // Used from the check on poll 15 (28 s), which holds the speed-up due at 30 s. The receipt
+      // shows only after the nonce read on poll 20 (38 s), the last poll before the limit.
+      vi.spyOn(client.provider, 'getTransactionCount').mockImplementation(async () => {
+        const at = Date.now() - startedAt;
+        mined = at >= 38_000;
+        return at >= 28_000 ? tx.nonce + 1 : tx.nonce;
+      });
+      const speedUp = vi.fn(async () => null);
+
+      const settled = client.waitFor(tx, speedUp).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(42_000);
+
+      expect(await settled).toMatchObject(expected);
+      expect(speedUp).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('with a receipt wait limit, gives up on a tx still pending and names every version sent', async () => {
     vi.useFakeTimers();
     try {
