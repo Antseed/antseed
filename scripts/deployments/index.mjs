@@ -3,11 +3,12 @@ import { migration as m002 } from './m002.mjs';
 import { migration as m003 } from './m003.mjs';
 import { migration as m004 } from './m004.mjs';
 import { migration as m005 } from './m005.mjs';
-import { migration as m007 } from './m007.mjs';
+import { migration as m006 } from './m006.mjs';
+import { migration as m008 } from './m008.mjs';
 import { parseSignerSpecs } from './runtime/signers.mjs';
 
 /** Every deployment migration, in order. Add new migrations here explicitly. */
-const MIGRATIONS = [m001, m002, m003, m004, m005, m007];
+const MIGRATIONS = [m001, m002, m003, m004, m005, m006, m008];
 
 export function buildMigrationRegistry(migrations) {
   const registry = new Map();

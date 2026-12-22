@@ -169,7 +169,7 @@ function getPeerProviderProtocols(
 // substitute them for an unrestricted request unless they were asked for by name.
 const CODING_ONLY_SERVICE_ID = /(?:[-:._\s]+coding[-:._\s]+only|codingonly)$/i
 
-function isRequestedServiceMatch(advertisedService: string, requestedService: string): boolean {
+export function isRequestedServiceMatch(advertisedService: string, requestedService: string): boolean {
   if (canonicalModelKey(advertisedService) !== canonicalModelKey(requestedService)) return false
   if (CODING_ONLY_SERVICE_ID.test(requestedService)) {
     return advertisedService.trim().toLowerCase() === requestedService.trim().toLowerCase()

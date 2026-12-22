@@ -55,7 +55,6 @@ let keySeed = 0
 const testWallet = (): Wallet => new Wallet(keccak256(toUtf8Bytes(`antseed-verifier-v2-e2e:key:${++keySeed}`)))
 
 const MODEL_AUDITED = 'event ModelAudited(bytes32 indexed modelHash, address indexed auditor, uint256 indexed epoch, bytes32 evidenceHash, string evidenceUri, uint256 resultCount)'
-const REMAINDER_SETTLED = 'event VerificationRemainderSettled(uint256 indexed epoch, uint256 unallocatedAmount, uint256 burnedAmount, uint256 reserveAmount)'
 
 const BILLING_MODEL_AUDITED = 'event BillingModelAudited(bytes32 indexed modelHash, address indexed auditor, uint256 indexed epoch, bytes32 evidenceHash, string evidenceUri, uint256 resultCount)'
 const CREDITS_RECORDED = 'event CreditsRecorded(address indexed audit, uint256 indexed auditedEpoch, address indexed recipient, uint256 requested, uint256 credited)'
@@ -82,9 +81,9 @@ interface World {
   directory: string
   rpcUrl: string
   provider: JsonRpcProvider
-  contracts: Record<'gate' | 'pools' | 'identity' | 'auditorRegistry' | 'registry' | 'rewards' | 'kbf', Contract>
+  contracts: Record<'gate' | 'pools' | 'identity' | 'pointsPolicyRegistry' | 'usageAccounting' | 'auditorRegistry' | 'registry' | 'rewards' | 'kbf', Contract>
   suite: VerificationV2Suite
-  /** The emissions reserve: gets the remainders and what is above an auditor's share cap. */
+  /** The emissions reserve: gets what is above an auditor's share cap. */
   reserve: string
   sellers: Array<{ wallet: Wallet; agentId: bigint }>
   /** This scenario's three auditors, each its own payout address. */
@@ -102,7 +101,7 @@ interface ModulesWorld extends World {
   contracts: World['contracts'] & Record<'boundaries' | 'billing', Contract>
 }
 
-test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per payout address, rewards and remainders, epoch boundaries and billing audits', {
+test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per payout address, rewards, epoch boundaries and billing audits', {
   skip: !RUN_ANVIL_E2E,
   timeout: 1_800_000,
 }, async (t) => {
@@ -138,7 +137,6 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await scenario('v2-status shows the settings and a dry run sends nothing', readOnlyScenario)
     await scenario('two keys with one payout address are one vote, and their credits go to that address', sharedPayoutScenario)
     await scenario('rewards are claimed to the payout address once the claim delay is over', rewardsScenario)
-    await scenario('duties settle an epoch\'s unallocated budget once, by the auditor whose turn it is', dutiesScenario)
     const modules = (body: (world: ModulesWorld) => Promise<void>) => async (core: World) => body(await withModules(core))
     await scenario('verifier epoch record proves and stores the epoch\'s first block from its real headers', modules(boundaryScenario))
     await scenario('a billing FAULT from two auditors cuts seller and buyer and cancels the KBF bonus', modules(billingFaultScenario))
@@ -159,23 +157,28 @@ async function setUpWorld(input: { directory: string; rpcUrl: string; provider: 
   const { directory, rpcUrl, provider } = input
   const owner = new Wallet(DEPLOYER_KEY).address
   const deployBlock = await provider.getBlockNumber()
-  const deploy = (name: string, ...args: unknown[]) => deployContract(provider, name, ...args)
+  const deployFrom = (file: string, name: string, ...args: unknown[]) => deployContract(provider, name, args, file)
+  const deploy = (name: string, ...args: unknown[]) => deployFrom(name, name, ...args)
   const gate = await deploy('MockVerificationEmissionsGate')
   const pools = await deploy('MockVerificationSellerPools')
   const identity = await deploy('MockERC8004Registry')
+  const pointsPolicyRegistry = await deploy('AntseedPointsPolicyRegistry', owner)
+  const usageAccounting = await deployFrom('MockVerificationAccounting', 'VerificationPointsAccounting', pools.target)
   const call = (contract: Contract, name: string, ...args: unknown[]) => send(contract.getFunction(name)(...args), provider)
+  await call(usageAccounting, 'setPointsPolicy', pointsPolicyRegistry.target)
   await call(gate, 'setSchedule', GENESIS, EPOCH_DURATION)
   await call(gate, 'setCurrentEpoch', EPOCH - 1n)
 
   const auditorRegistry = await deploy('AntseedAuditorRegistry', gate.target, owner)
-  const registry = await deploy('AntseedVerificationRegistry', gate.target, pools.target, owner)
+  const registry = await deploy('AntseedVerificationRegistry', gate.target, usageAccounting.target, owner)
   const rewards = await deploy('AntseedVerificationRewards', gate.target, keccak256(toUtf8Bytes('antseed.emissions.verification.v2')), owner)
   const kbf = await deploy('AntseedKbfAuditsV2', auditorRegistry.target, rewards.target, pools.target, identity.target, owner)
-  const contracts = { gate, pools, identity, auditorRegistry, registry, rewards, kbf }
+  const contracts = { gate, pools, identity, pointsPolicyRegistry, usageAccounting, auditorRegistry, registry, rewards, kbf }
 
   // The migration's guardrails (up to +20% per side, no floor), but with `canRevokeBonuses` on, which the
   // migration leaves off, so a DIFF cancels every bonus and shows as a fault.
   await call(registry, 'setModule', 0, kbf.target, await guardrails())
+  await call(pointsPolicyRegistry, 'registerPolicy', registry.target)
   await call(registry, 'setPolicyActive', true)
   await call(rewards, 'setAudit', kbf.target, true)
   await call(rewards, 'setRewardsStartEpoch', EPOCH)
@@ -213,6 +216,8 @@ async function setUpWorld(input: { directory: string; rpcUrl: string; provider: 
     directory, rpcUrl, provider, contracts, suite, reserve, sellers, auditors: [], auditorWallets, cliHome, deployBlock, tag: '',
     crypto: {
       chainId: 'base-local', rpcUrl,
+      usageAccountingAddress: String(usageAccounting.target),
+      pointsPolicyRegistryAddress: String(pointsPolicyRegistry.target),
       ...Object.fromEntries(Object.entries(addresses).map(([key, address]) => [`${key}Address`, address])),
       verificationV2DeployBlock: deployBlock,
     },
@@ -223,9 +228,9 @@ async function setUpWorld(input: { directory: string; rpcUrl: string; provider: 
 }
 
 /** Deploys a contract from its Foundry artifact, connected to its owner. */
-async function deployContract(provider: JsonRpcProvider, name: string, ...args: unknown[]): Promise<Contract> {
+async function deployContract(provider: JsonRpcProvider, name: string, args: unknown[], file = name): Promise<Contract> {
   const signer = new Wallet(DEPLOYER_KEY, provider)
-  const { abi, bytecode } = await artifact(name)
+  const { abi, bytecode } = await artifact(name, file)
   const contract = await new ContractFactory(abi, bytecode, signer).deploy(...args)
   await contract.waitForDeployment()
   return new Contract(await contract.getAddress(), abi, signer)
@@ -239,8 +244,8 @@ async function deployContract(provider: JsonRpcProvider, name: string, ...args: 
 async function withModules(core: World): Promise<ModulesWorld> {
   const { provider, contracts: { gate, pools, identity, auditorRegistry, rewards } } = core
   const owner = new Wallet(DEPLOYER_KEY).address
-  const boundaries = await deployContract(provider, 'AntseedEpochBoundaries', gate.target, ZeroAddress)
-  const billing = await deployContract(provider, 'AntseedBillingAudits', auditorRegistry.target, rewards.target, pools.target, identity.target, owner)
+  const boundaries = await deployContract(provider, 'AntseedEpochBoundaries', [gate.target, ZeroAddress])
+  const billing = await deployContract(provider, 'AntseedBillingAudits', [auditorRegistry.target, rewards.target, pools.target, identity.target, owner])
   await owned(core, 'rewards', 'setAudit', billing.target, true)
   await owned(core, 'registry', 'setModule', BILLING_SLOT, billing.target, await guardrails({ enabled: true, canRevokeBonuses: true }))
   for (const wallet of core.auditorWallets) await owned(core, 'auditorRegistry', 'setAuditorRoles', wallet.address, AUDITOR_ROLE.KBF | AUDITOR_ROLE.BILLING)
@@ -258,8 +263,8 @@ async function withModules(core: World): Promise<ModulesWorld> {
 }
 
 /** A contract's Foundry artifact. A contract with an unlinked library can't be deployed from one, and none here has. */
-async function artifact(name: string): Promise<{ abi: InterfaceAbi; bytecode: string }> {
-  const path = join(artifactsDirectory, `${name}.sol`, `${name}.json`)
+async function artifact(name: string, file = name): Promise<{ abi: InterfaceAbi; bytecode: string }> {
+  const path = join(artifactsDirectory, `${file}.sol`, `${name}.json`)
   const text = await readFile(path, 'utf8').catch(() => { throw new Error(`${path} is missing: run \`forge build\` in packages/contracts first`) })
   const { abi, bytecode } = JSON.parse(text) as { abi: InterfaceAbi; bytecode: { object: string; linkReferences: Record<string, unknown> } }
   assert.deepEqual(bytecode.linkReferences, {}, `${name} has unlinked libraries`)
@@ -418,7 +423,7 @@ async function sharedPayoutScenario(world: World): Promise<void> {
   // Sent past the CLI, the contract counts the sibling's report as the same voter.
   const branch = await snapshot(provider)
   await send((contracts.kbf.connect(siblingWallet) as Contract).getFunction('submitModelAudit')(
-    epoch, modelHash(MODEL), keccak256(toUtf8Bytes('sibling evidence')), 'ipfs://sibling-evidence',
+    epoch, modelHash(MODEL), keccak256(toUtf8Bytes('sibling evidence')), 'ipfs://bafysiblingevidence',
     [[swapped.agentId, serviceHash(MODEL), VERIFIER_VERDICT.DIFF, 1 << KBF_V2_CHECK.QUESTIONS]]), provider)
   assert.ok((await waitingReports(world, swapped)).every(([, reports]) => reports === 1), 'still one vote')
   assert.notEqual(await verdictOf(world, swapped), VERIFIER_VERDICT.DIFF)
@@ -472,31 +477,6 @@ async function rewardsScenario(world: World): Promise<void> {
   // Without a payout address the auditor is paid itself, through `claimAuditorReward`.
   assert.match(claim(second), new RegExp(`claimed epoch ${epoch} for ${second.wallet.address}`))
   assert.equal(await minted(second.wallet.address), reward)
-}
-
-async function dutiesScenario(world: World): Promise<void> {
-  const { suite, auditors, contracts } = world
-  // Nobody audited in this epoch, so its whole budget is unallocated; with the default delay of 0 it is claimable in
-  // the next one, while that one is not yet.
-  const now = EPOCH + 1n
-  await enterEpoch(world, now, 60)
-  assert.equal(await suite.rewards.pendingEpochRemainder(EPOCH), BUDGET)
-  const duties = (auditor: Auditor) => {
-    const result = runCli(world, auditor, ['duties'])
-    assert.equal(result.status, 0, result.output)
-    return result.output
-  }
-  const [primary, next] = dutyOrder(now, auditors.map((auditor) => auditor.wallet.address))
-    .map((address) => auditors.find((auditor) => auditor.wallet.address === address)!) as [Auditor, Auditor]
-  assert.match(duties(next), new RegExp(`rewards epoch ${EPOCH}: ${primary.wallet.address} is primary`))
-  assert.equal(await suite.rewards.epochRemainderSettled(EPOCH), false, 'not its turn')
-  assert.match(duties(primary), new RegExp(`rewards epoch ${EPOCH}: settled epoch ${EPOCH}'s remainder \\(${BUDGET}\\)`))
-  assert.equal(await suite.rewards.epochRemainderSettled(EPOCH), true)
-  assert.equal(await suite.rewards.epochRemainderSettled(EPOCH + 1n), false, 'not claimable yet')
-  assert.equal(await contracts.gate.getFunction('minted')(world.reserve), BUDGET)
-  assert.match(duties(primary), /already settled|No duty to do now/)
-  const settled = await eventsOf(world, REMAINDER_SETTLED, suite.addresses.verificationRewards)
-  assert.deepEqual(settled.map((event) => [event.args['epoch'], event.args['unallocatedAmount']]), [[EPOCH, BUDGET]], 'settled once')
 }
 
 /**

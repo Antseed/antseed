@@ -26,6 +26,11 @@ test('only a higher verifier compat makes a CLI outdated; a newer release with t
   assert.equal((await check('0.1.217', latest('0.1.216', 2))).status, 'current')
   // A release from before verifier compat (compat 0) never blocks a CLI that has one.
   assert.equal((await check('0.1.231', latest('0.1.230'))).status, 'current')
+  // A V1 CLI (compat 5) is marked outdated once V2 (compat 6) is published so unattended V1 auditors upgrade.
+  assert.deepEqual(
+    await checkVerifierRelease({ localVersion: '0.1.285', localCompat: 5, fetch: fakeNpm(latest('0.1.286', 6)) }),
+    { status: 'outdated', latestVersion: '0.1.286', latestCompat: 6 },
+  )
 })
 
 test('an unreachable registry or an odd answer makes the check unavailable', async () => {

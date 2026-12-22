@@ -21,12 +21,13 @@ export type {
   VerifierVerdictName,
 } from './common.js';
 export { AuditorRegistryClient, AUDITOR_REGISTRY_ABI, AUDITOR_ROLE } from './auditor-registry-client.js';
-export { VerificationRegistryClient, VERIFICATION_REGISTRY_ABI } from './verification-registry-client.js';
+export type { AuditorRolesSetEvent } from './auditor-registry-client.js';
+export { VerificationRegistryClient, VERIFICATION_REGISTRY_ABI, agentMultipliersRequest } from './verification-registry-client.js';
 export type { AgentMultipliers, ModuleSlot, SettlementMultipliers } from './verification-registry-client.js';
 export { VerificationRewardsClient, VERIFICATION_REWARDS_ABI } from './verification-rewards-client.js';
 export type { PendingAuditorReward } from './verification-rewards-client.js';
 export { KbfAuditsV2Client, KBF_AUDITS_V2_ABI, KBF_V2_CHECK, KBF_V2_CHECK_COUNT, kbfV2CheckFlag } from './kbf-audits-v2-client.js';
-export type { KbfV2CheckBit, KbfV2ServiceResult, KbfV2ServiceStatus, KbfV2SubmitInput } from './kbf-audits-v2-client.js';
+export type { AuditorRegistrySetEvent, KbfV2CheckBit, KbfV2ServiceResult, KbfV2ServiceStatus, KbfV2SubmitInput } from './kbf-audits-v2-client.js';
 export { EpochBoundariesClient, EPOCH_BOUNDARIES_ABI, encodeBlockHeader, fetchBlockHeader, sendRawRpc } from './epoch-boundaries-client.js';
 export type { EpochBoundaryProof, RpcBlockHeader } from './epoch-boundaries-client.js';
 export {
@@ -52,3 +53,5 @@ export type {
 } from './billing-audits-client.js';
 export { VerificationV2Suite, VerificationV2WiringError } from './suite.js';
 export type { VerificationV2SuiteConfig } from './suite.js';
+export { buildLivePolicyPlan, resolveLivePolicyState, readLiveVerificationPolicyState } from './live-policy.js';
+export type { LivePolicyPlan, LivePolicyResolution, LivePolicyTarget, MulticallFollowUp } from './live-policy.js';

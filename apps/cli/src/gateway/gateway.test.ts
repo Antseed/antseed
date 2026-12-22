@@ -836,6 +836,21 @@ async function pricedVideoBuyer(priceUsdc: number, createDelayMs = 0, priceHeade
         res.end(JSON.stringify({ error: gone ? { code: 'video_route_not_found', message: 'Unknown video job' } : { code: 'invalid_required_parameters', message: 'Malformed' } }))
         return
       }
+      if (body.queue_id?.endsWith('-too-large-seller') || body.queue_id?.endsWith('-too-large-buyer')) {
+        const sellerExceeded = body.queue_id.endsWith('-too-large-seller')
+        res.writeHead(413, { ...headers, 'content-type': 'application/json', ...(sellerExceeded ? retired : {}) })
+        res.end(JSON.stringify({
+          error: {
+            code: 'video_too_large',
+            message: sellerExceeded ? 'Exceeds seller limit' : 'Exceeds buyer limit',
+            bytes: sellerExceeded ? 700_000_000 : 100_000_000,
+            max_bytes: sellerExceeded ? 536_870_912 : 67_108_864,
+            seller_max_bytes: 536_870_912,
+          },
+          retryable: false,
+        }))
+        return
+      }
       if (body.queue_id?.endsWith('-cut')) {
         res.writeHead(200, { ...headers, 'content-type': 'video/mp4' })
         res.write(Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from('ftypisom')]))
@@ -971,6 +986,32 @@ test('a job the buyer retires stops counting, and a delivered one counts until i
     assert.equal(video.store.periodSpend(video.key.id).total, 400_000, 'counted once, as spend')
     // Its owner may download it again (the buyer does not charge twice).
     assert.equal((await video.poll('job-done')).status, 200)
+  } finally {
+    await video.close()
+  }
+})
+
+test('413 video_too_large releases the budget hold when retired by the buyer, and keeps it when only the buyer limit was lower', async () => {
+  const video = await videoGateway(400_000, 1_000_000)
+  const held = () => video.gateway.accounting.heldUsdc(video.key.id)
+  try {
+    assert.equal((await video.create('job-too-large-seller')).status, 200)
+    assert.equal((await video.create('job-too-large-buyer')).status, 200)
+    await waitFor(() => held() === 800_000)
+
+    // Buyer-cap-only 413 has no retirement header: hold stays so the buyer can raise its limit and retry.
+    const buyerLimited = await video.poll('job-too-large-buyer')
+    assert.equal(buyerLimited.status, 413)
+    assert.equal(buyerLimited.headers['x-antseed-video-job-retired'], undefined)
+    assert.equal(JSON.parse(buyerLimited.body).error.code, 'video_too_large')
+    await waitFor(() => held() === 800_000)
+
+    // Permanent seller-cap 413 carries x-antseed-video-job-retired: 1: hold is released immediately.
+    const sellerLimited = await video.poll('job-too-large-seller')
+    assert.equal(sellerLimited.status, 413)
+    assert.equal(sellerLimited.headers['x-antseed-video-job-retired'], '1')
+    assert.equal(JSON.parse(sellerLimited.body).error.code, 'video_too_large')
+    await waitFor(() => held() === 400_000)
   } finally {
     await video.close()
   }

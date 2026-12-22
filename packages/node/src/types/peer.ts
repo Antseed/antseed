@@ -65,6 +65,8 @@ export interface PeerInfo {
   displayName?: string;
   /** Last known STUN-resolved public address. */
   publicAddress?: string;
+  /** Validated DHT discovery endpoint kept as a guarded fallback when `publicAddress` is a different override. */
+  discoveryAddress?: string;
   /** Last seen timestamp (Unix ms). */
   lastSeen: number;
   /**
@@ -151,6 +153,14 @@ export interface PeerInfo {
   onChainSameServices?: string[];
   /** The seller agent's on-chain verification status. Absent when unread. */
   onChainVerificationStatus?: OnChainVerificationStatus;
+  /** Unix ms of the verification read behind `onChainVerificationStatus`. Absent when unread. */
+  onChainVerificationAgentFetchedAt?: number;
+  /**
+   * Transient signal set on a peer when a verification refresh confirmed that the on-chain
+   * settlement policy is inactive or detached, so downstream peer-cache merges clear any persisted
+   * `onChainVerificationStatus` even when service verdicts failed to refresh.
+   */
+  onChainVerificationPolicyInactive?: boolean;
   /** Unix ms of the verification read behind `onChainDiffServices` and `onChainSameServices`. */
   onChainVerificationFetchedAt?: number;
   /**

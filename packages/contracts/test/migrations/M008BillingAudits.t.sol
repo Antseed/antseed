@@ -12,16 +12,17 @@ import { MockBlockhashStore } from "../mocks/MockBlockHeaders.sol";
 import { MockERC8004Registry } from "../mocks/MockERC8004Registry.sol";
 import { MockVerificationEmissionsGate } from "../mocks/MockVerificationEmissionsGate.sol";
 import { MockVerificationModule } from "../mocks/MockVerificationModule.sol";
+import { VerificationPointsAccounting } from "../mocks/MockVerificationAccounting.sol";
 import { MockVerificationSellerPools } from "../mocks/MockVerificationSellerPools.sol";
 import { DeployLocalFull } from "../../script/DeployLocalFull.s.sol";
-import { M007DeployBillingAudits } from "../../script/migrations/M007BillingAudits/Deploy.s.sol";
+import { M008DeployBillingAudits } from "../../script/migrations/M008BillingAudits/DeployBillingAudits.s.sol";
 
-contract M007BillingAuditsTest is Test {
+contract M008BillingAuditsTest is Test {
     uint256 private constant ANVIL_ACCOUNT_0_KEY = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
     uint256 private constant BASE_MAINNET = 8453;
     uint256 private constant EPOCH = 3;
 
-    M007DeployBillingAudits private script;
+    M008DeployBillingAudits private script;
     MockERC8004Registry private identity;
     MockVerificationSellerPools private pools;
     MockVerificationEmissionsGate private gate;
@@ -41,16 +42,18 @@ contract M007BillingAuditsTest is Test {
         identity = new MockERC8004Registry();
         pools = new MockVerificationSellerPools();
         store = new MockBlockhashStore();
-        script = new M007DeployBillingAudits();
+        script = new M008DeployBillingAudits();
         _deployCore();
         gate.setCurrentEpoch(EPOCH);
     }
 
-    /// @dev The V2 core as M005 leaves it: KBF in slot 0, crediting the one shared pool, whose rewards started.
+    /// @dev The V2 core as M006 leaves it: KBF in slot 0, crediting the one shared pool, whose rewards started.
     function _deployCore() private {
         vm.startPrank(owner);
         auditorRegistry = new AntseedAuditorRegistry(address(gate), owner);
-        verificationRegistry = new AntseedVerificationRegistry(address(gate), address(pools), owner);
+        verificationRegistry = new AntseedVerificationRegistry(
+            address(gate), address(new VerificationPointsAccounting(address(pools))), owner
+        );
         rewards = new AntseedVerificationRewards(address(gate), keccak256("antseed.emissions.verification.v2"), owner);
         kbf = new AntseedKbfAuditsV2(
             address(auditorRegistry), address(rewards), address(pools), address(identity), owner
@@ -65,7 +68,7 @@ contract M007BillingAuditsTest is Test {
         vm.stopPrank();
     }
 
-    function config() private view returns (M007DeployBillingAudits.Config memory c) {
+    function config() private view returns (M008DeployBillingAudits.Config memory c) {
         c.chainId = block.chainid;
         c.auditorRegistry = address(auditorRegistry);
         c.verificationRegistry = address(verificationRegistry);
@@ -95,7 +98,7 @@ contract M007BillingAuditsTest is Test {
         assertEq(s.maxBuyerBonusBps, 0);
     }
 
-    /// @dev Nothing M005 left behind moves.
+    /// @dev Nothing M006 left behind moves.
     function _assertKbfUntouched() private view {
         AntseedVerificationRegistry.ModuleSlot memory s = verificationRegistry.moduleSlot(0);
         assertEq(s.module, address(kbf));
@@ -103,12 +106,12 @@ contract M007BillingAuditsTest is Test {
         assertFalse(s.canRevokeBonuses);
         assertEq(s.maxSellerBonusBps, 2_000);
         assertTrue(rewards.isAudit(address(kbf)));
-        assertEq(rewards.rewardsStartEpoch(), EPOCH, "the shared pool M005 started");
+        assertEq(rewards.rewardsStartEpoch(), EPOCH, "the shared pool M006 started");
     }
 
     function test_deploysWiresAndRepeatsAsANoOp() public {
-        M007DeployBillingAudits.Config memory settings = config();
-        M007DeployBillingAudits.Deployment memory d = script.runWith(settings);
+        M008DeployBillingAudits.Config memory settings = config();
+        M008DeployBillingAudits.Deployment memory d = script.runWith(settings);
         uint256 n = settings.deploymentNonce;
         assertEq(address(d.boundaries), vm.computeCreateAddress(owner, n));
         assertEq(address(d.billing), vm.computeCreateAddress(owner, n + 1));
@@ -132,7 +135,7 @@ contract M007BillingAuditsTest is Test {
 
         uint64 nonce = vm.getNonce(owner);
         vm.recordLogs();
-        M007DeployBillingAudits.Deployment memory again = script.runWith(settings);
+        M008DeployBillingAudits.Deployment memory again = script.runWith(settings);
         assertEq(vm.getRecordedLogs().length, 0, "nothing is sent again");
         assertEq(vm.getNonce(owner), nonce);
         assertEq(address(again.boundaries), address(d.boundaries));
@@ -142,7 +145,7 @@ contract M007BillingAuditsTest is Test {
     /// @dev The optional variables and their defaults. One test, because the environment is shared by every
     ///      test that runs at the same time; no other suite reads these names.
     function test_optionalSettingsComeFromTheEnvironment() public {
-        M007DeployBillingAudits.Config memory c = script.withEnvOptions(config());
+        M008DeployBillingAudits.Config memory c = script.withEnvOptions(config());
         assertEq(c.blockhashStore, address(0));
         assertFalse(c.allowNoBlockhashStore);
         assertEq(c.auditors.length, 0);
@@ -165,12 +168,13 @@ contract M007BillingAuditsTest is Test {
     /// @dev Billing credits land in the one pool KBF credits: an audit of a staked agent earns a credit for
     ///      the auditor in the epoch it is made in.
     function test_billingCreditsTheSharedPool() public {
-        M007DeployBillingAudits.Config memory settings = config();
+        M008DeployBillingAudits.Config memory settings = config();
         settings.auditors = _auditors(auditor, otherAuditor);
         AntseedBillingAudits billing = script.runWith(settings).billing;
         vm.prank(address(0x5E11));
         uint256 agentId = identity.register();
         pools.setPower(agentId, EPOCH, 1e18);
+        gate.setBudget(address(rewards), EPOCH, 10_000e18);
         AntseedBillingAudits.ServiceBillingResult[] memory results = new AntseedBillingAudits.ServiceBillingResult[](1);
         results[0] = AntseedBillingAudits.ServiceBillingResult(
             agentId, bytes32(uint256(1)), AntseedBillingAudits.BillingVerdict.CLEAN, 0
@@ -183,7 +187,7 @@ contract M007BillingAuditsTest is Test {
 
     /// @dev Once slot 2 holds billing, a re-run never allows again an audit the owner stopped.
     function test_rerunNeverReallowsAStoppedAudit() public {
-        M007DeployBillingAudits.Config memory settings = config();
+        M008DeployBillingAudits.Config memory settings = config();
         address billing = address(script.runWith(settings).billing);
         vm.prank(owner);
         rewards.setAudit(billing, false);
@@ -202,7 +206,7 @@ contract M007BillingAuditsTest is Test {
         uint32 billingRole = auditorRegistry.ROLE_BILLING();
         vm.prank(owner);
         auditorRegistry.setAuditorRoles(auditor, kbfRole);
-        M007DeployBillingAudits.Config memory settings = config();
+        M008DeployBillingAudits.Config memory settings = config();
         settings.auditors = _auditors(auditor, otherAuditor);
         script.runWith(settings);
         assertEq(auditorRegistry.roles(auditor), kbfRole | billingRole, "KBF kept");
@@ -217,7 +221,7 @@ contract M007BillingAuditsTest is Test {
     /// @dev After any revocation no role is granted, so a re-run never re-approves a revoked auditor.
     function test_rerunNeverReapprovesARevokedAuditor() public {
         uint32 kbfRole = auditorRegistry.ROLE_KBF();
-        M007DeployBillingAudits.Config memory settings = config();
+        M008DeployBillingAudits.Config memory settings = config();
         settings.auditors = _auditors(auditor, otherAuditor);
         script.runWith(settings);
         vm.prank(owner);
@@ -230,7 +234,7 @@ contract M007BillingAuditsTest is Test {
         assertEq(auditorRegistry.roles(otherAuditor), auditorRegistry.ROLE_BILLING());
     }
 
-    /// @dev An auditor registry that revoked a role before M007's first run still gets its billing auditors, and a
+    /// @dev An auditor registry that revoked a role before M008's first run still gets its billing auditors, and a
     ///      revocation after that run still ends the grants.
     function test_grantsOnAnAuditorRegistryWithEarlierRevocations() public {
         uint32 kbfRole = auditorRegistry.ROLE_KBF();
@@ -240,7 +244,7 @@ contract M007BillingAuditsTest is Test {
         auditorRegistry.setAuditorRoles(auditor, 0);
         vm.stopPrank();
         assertEq(auditorRegistry.revocationNonce(), 1);
-        M007DeployBillingAudits.Config memory settings = config();
+        M008DeployBillingAudits.Config memory settings = config();
         settings.auditors = _auditors(auditor, otherAuditor);
         uint256 clean = vm.snapshotState();
 
@@ -267,7 +271,7 @@ contract M007BillingAuditsTest is Test {
     ///      allowed on the rewards contract right before the slot is set, so a stop between the two leaves
     ///      the slot empty and the resume finishes both.
     function test_resumesBetweenSteps() public {
-        M007DeployBillingAudits.Config memory settings = config();
+        M008DeployBillingAudits.Config memory settings = config();
         settings.auditors = _auditors(auditor, otherAuditor);
         uint32 billingRole = auditorRegistry.ROLE_BILLING();
         uint256 clean = vm.snapshotState();
@@ -289,7 +293,7 @@ contract M007BillingAuditsTest is Test {
             if (done > 4) auditorRegistry.setAuditorRoles(auditor, billingRole);
             vm.stopPrank();
 
-            M007DeployBillingAudits.Deployment memory d = script.runWith(settings);
+            M008DeployBillingAudits.Deployment memory d = script.runWith(settings);
             assertEq(address(d.boundaries), address(boundaries));
             if (done > 1) assertEq(address(d.billing), address(billing));
             _assertSlot(address(d.billing));
@@ -304,7 +308,7 @@ contract M007BillingAuditsTest is Test {
     /// @dev What the owner changes after the deployment survives a re-run, which sends nothing; a slot the
     ///      owner gave another module is never replaced, and the run says billing is not in it.
     function test_rerunKeepsWhatTheOwnerChanged() public {
-        M007DeployBillingAudits.Config memory settings = config();
+        M008DeployBillingAudits.Config memory settings = config();
         address billing = address(script.runWith(settings).billing);
         AntseedVerificationRegistry.ModuleGuardrails memory g = script.guardrails();
         g.canRevokeBonuses = false;
@@ -324,20 +328,20 @@ contract M007BillingAuditsTest is Test {
         verificationRegistry.setModule(2, other, g);
         vm.stopPrank();
         nonce = vm.getNonce(owner);
-        vm.expectRevert("M007: slot 2 holds another module");
+        vm.expectRevert("M008: slot 2 holds another module");
         script.runWith(settings);
         assertEq(verificationRegistry.moduleSlot(2).module, other, "another module is never replaced");
         assertEq(vm.getNonce(owner), nonce, "and nothing is sent");
     }
 
     /// @dev Re-run with the nonce the owner has by then instead of the original N, after a broadcast that
-    ///      stopped half way and after a finished one, M007 refuses rather than deploying a second set.
+    ///      stopped half way and after a finished one, M008 refuses rather than deploying a second set.
     function test_refusesTheNonceAfterAnEarlierDeployment() public {
-        M007DeployBillingAudits.Config memory settings = config();
+        M008DeployBillingAudits.Config memory settings = config();
         uint256 n = settings.deploymentNonce;
         bytes memory refusal = bytes(
             string.concat(
-                "M007: an M007 deployment already starts at nonce ",
+                "M008: an M008 deployment already starts at nonce ",
                 vm.toString(n),
                 "; resume it with BILLING_DEPLOYMENT_NONCE=",
                 vm.toString(n)
@@ -357,9 +361,9 @@ contract M007BillingAuditsTest is Test {
     }
 
     function test_rejectsChangedNonceRatherThanDeployingElsewhere() public {
-        M007DeployBillingAudits.Config memory settings = config();
+        M008DeployBillingAudits.Config memory settings = config();
         vm.setNonce(owner, uint64(settings.deploymentNonce + 1));
-        vm.expectRevert("M007: deployment nonce changed");
+        vm.expectRevert("M008: deployment nonce changed");
         script.runWith(settings);
     }
 
@@ -368,7 +372,7 @@ contract M007BillingAuditsTest is Test {
     /// @dev The boundaries are immutable and ownerless, so Base mainnet never gets them without a block
     ///      hash store by accident.
     function test_baseMainnetNeedsABlockhashStore() public {
-        M007DeployBillingAudits.Config memory settings = config();
+        M008DeployBillingAudits.Config memory settings = config();
         settings.blockhashStore = address(0);
         uint256 clean = vm.snapshotState();
         assertEq(script.runWith(settings).boundaries.blockhashStore(), address(0), "fine on other chains");
@@ -377,7 +381,7 @@ contract M007BillingAuditsTest is Test {
         vm.chainId(BASE_MAINNET);
         settings.chainId = BASE_MAINNET;
         vm.expectRevert(
-            "M007: Base mainnet needs EPOCH_BOUNDARIES_BLOCKHASH_STORE (or EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE=true)"
+            "M008: Base mainnet needs EPOCH_BOUNDARIES_BLOCKHASH_STORE (or EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE=true)"
         );
         script.runWith(settings);
         settings.allowNoBlockhashStore = true;
@@ -391,41 +395,41 @@ contract M007BillingAuditsTest is Test {
     }
 
     function test_rejectsBadConfig() public {
-        M007DeployBillingAudits.Config memory settings = config();
+        M008DeployBillingAudits.Config memory settings = config();
         settings.chainId++;
-        vm.expectRevert("M007: wrong chain");
+        vm.expectRevert("M008: wrong chain");
         script.runWith(settings);
 
         settings = config();
         settings.blockhashStore = address(0xDEAD);
-        vm.expectRevert("M007: missing blockhash store");
+        vm.expectRevert("M008: missing blockhash store");
         script.runWith(settings);
 
         settings = config();
         settings.sellerPools = address(new MockVerificationSellerPools());
-        vm.expectRevert("M007: wrong seller pools");
+        vm.expectRevert("M008: wrong seller pools");
         script.runWith(settings);
 
         settings = config();
         MockVerificationEmissionsGate otherGate = new MockVerificationEmissionsGate();
         otherGate.setSchedule(1_000_000, 7 days);
         settings.auditorRegistry = address(new AntseedAuditorRegistry(address(otherGate), owner));
-        vm.expectRevert("M007: wrong auditor registry gate");
+        vm.expectRevert("M008: wrong auditor registry gate");
         script.runWith(settings);
 
         settings = config();
         settings.rewards = address(new AntseedVerificationRewards(address(otherGate), keccak256("other"), owner));
-        vm.expectRevert("M007: wrong rewards gate");
+        vm.expectRevert("M008: wrong rewards gate");
         script.runWith(settings);
 
         settings = config();
         settings.owner = address(0xBAD);
-        vm.expectRevert("M007: wrong owner");
+        vm.expectRevert("M008: wrong owner");
         script.runWith(settings);
 
         settings = config();
         settings.auditors = _auditors(auditor, address(0));
-        vm.expectRevert("M007: zero auditor");
+        vm.expectRevert("M008: zero auditor");
         script.runWith(settings);
     }
 
@@ -434,18 +438,18 @@ contract M007BillingAuditsTest is Test {
         AntseedVerificationRegistry.ModuleGuardrails memory g = script.guardrails();
         vm.prank(owner);
         verificationRegistry.setModule(2, other, g);
-        M007DeployBillingAudits.Config memory settings = config();
-        vm.expectRevert("M007: slot 2 already holds a module");
+        M008DeployBillingAudits.Config memory settings = config();
+        vm.expectRevert("M008: slot 2 already holds a module");
         script.runWith(settings);
         assertEq(vm.getNonce(owner), settings.deploymentNonce);
     }
 
     function test_rejectsPendingOwnershipTransfer() public {
-        M007DeployBillingAudits.Config memory settings = config();
-        M007DeployBillingAudits.Deployment memory d = script.runWith(settings);
+        M008DeployBillingAudits.Config memory settings = config();
+        M008DeployBillingAudits.Deployment memory d = script.runWith(settings);
         vm.prank(owner);
         d.billing.transferOwnership(address(0xCAFE));
-        vm.expectRevert("M007: pending ownership transfer");
+        vm.expectRevert("M008: pending ownership transfer");
         script.runWith(settings);
     }
 
@@ -457,10 +461,10 @@ contract M007BillingAuditsTest is Test {
         gate.setCurrentEpoch(EPOCH - 1);
         _deployCore();
         gate.setCurrentEpoch(EPOCH);
-        M007DeployBillingAudits.Config memory settings;
+        M008DeployBillingAudits.Config memory settings;
         settings.verificationRegistry = address(verificationRegistry);
         settings.deploymentNonce = vm.getNonce(owner);
-        M007DeployBillingAudits.Deployment memory d =
+        M008DeployBillingAudits.Deployment memory d =
             new DeployLocalFull().deployBillingAuditsWith(ANVIL_ACCOUNT_0_KEY, settings);
         _assertSlot(address(d.billing));
         _assertKbfUntouched();

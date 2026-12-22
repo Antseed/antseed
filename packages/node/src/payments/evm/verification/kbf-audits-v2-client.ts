@@ -2,6 +2,7 @@ import { getAddress, type AbstractSigner } from 'ethers';
 import {
   positionOf,
   sortServiceResults,
+  type EventPosition,
   type ModelAuditedEvent,
   type ServiceAuditedEvent,
   type ServiceResultInput,
@@ -102,6 +103,10 @@ export interface KbfV2SubmitInput {
   evidenceHash: string;
   evidenceUri: string;
   results: readonly KbfV2ServiceResult[];
+}
+
+export interface AuditorRegistrySetEvent extends EventPosition {
+  auditorRegistry: string;
 }
 
 /** `serviceStatus` of one seller service. */
@@ -231,6 +236,18 @@ export class KbfAuditsV2Client extends VerificationContractClient {
       evidenceHash: String(log.args[3]),
       evidenceUri: String(log.args[4]),
       resultCount: Number(log.args[5]),
+      ...positionOf(log),
+    }));
+  }
+
+  /** `AuditorRegistrySet` logs in block/log order; each swap bumps `_roundOffset` and resets open rounds. */
+  async queryAuditorRegistrySet(
+    fromBlock?: number,
+    toBlock: number | 'latest' = 'latest',
+  ): Promise<AuditorRegistrySetEvent[]> {
+    const logs = await this.queryEvents('AuditorRegistrySet', [], fromBlock, toBlock);
+    return logs.map((log) => ({
+      auditorRegistry: getAddress(String(log.args[0])),
       ...positionOf(log),
     }));
   }

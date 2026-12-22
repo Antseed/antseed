@@ -1,5 +1,6 @@
 import { getAddress, type AbstractSigner } from 'ethers';
 import { positionOf, sortServiceResults, type EventPosition, type ModelAuditedEvent } from './common.js';
+import type { AuditorRegistrySetEvent } from './kbf-audits-v2-client.js';
 import { VerificationContractClient, big, type VerificationContractClientConfig, type VerificationWriteResult } from './contract-client.js';
 
 /**
@@ -282,6 +283,12 @@ export class BillingAuditsClient extends VerificationContractClient {
       required: Number(log.args[9]),
       ...positionOf(log),
     }));
+  }
+
+  /** `AuditorRegistrySet` logs in block/log order; each swap resets open rounds, as on KBF V2. */
+  async queryAuditorRegistrySet(fromBlock?: number, toBlock: number | 'latest' = 'latest'): Promise<AuditorRegistrySetEvent[]> {
+    const logs = await this.queryEvents('AuditorRegistrySet', [], fromBlock, toBlock);
+    return logs.map((log) => ({ auditorRegistry: getAddress(String(log.args[0])), ...positionOf(log) }));
   }
 
   async queryBillingModelAudits(filter: { modelHash?: string; auditor?: string; epoch?: bigint } = {}, fromBlock?: number, toBlock: number | 'latest' = 'latest'): Promise<ModelAuditedEvent[]> {

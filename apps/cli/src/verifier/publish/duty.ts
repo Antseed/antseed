@@ -1,18 +1,17 @@
 import { getAddress } from 'ethers'
 import { AUDITOR_ROLE, type VerificationV2Suite } from '@antseed/node/payments'
+import { sortRoster } from '../run-chain.js'
 
 /**
- * Who sends the permissionless V2 transactions: the epoch boundaries and the rewards remainders. Anyone may, so without a
- * rule every auditor pays for the same transaction. The rule is deterministic from public inputs, so every auditor
- * computes the same order without talking:
+ * Who records an epoch's boundary. Anyone may, so without a rule every auditor pays for the same transaction. The rule
+ * is deterministic from public inputs, so every auditor computes the same order without talking:
  *
  * - The roster is every auditor holding ROLE_KBF, sorted by address, whichever contracts an auditor's own CLI has
  *   configured: a roster that depended on them would give two auditors the same turn. The primary for epoch `e` is
  *   `roster[e mod A]`; the others follow in rotation order.
- * - A duty has a window, split into turns, and each turn belongs to exactly one auditor: by default the primary's is the
- *   first half of the window, the next auditor's the third quarter, the third's the last. The epoch boundary uses minutes
- *   instead (0-13, 13-20, 20-27), since its block hash is provable for free for only 27 minutes. One holder at a time
- *   means two watchers never race at a handover. An auditor that can no longer act is out of the order at once.
+ * - The duty has a window, split into turns (0-13, 13-20 and 20-27 minutes, since the block hash is provable for free for
+ *   only 27), and each turn belongs to exactly one auditor. One holder at a time means two watchers never race at a
+ *   handover. An auditor that can no longer act is out of the order at once.
  * - Before building anything, and again right before sending, the caller reads whether the work is already on chain.
  *
  * Not on duty means no transaction, a printed line saying who is, and success. `force` overrides.
@@ -28,8 +27,8 @@ export interface DutyWindow {
   start: number
   /** Unix seconds it closes. */
   end: number
-  /** When each turn starts, in seconds from `start`. Default: 0, half of the window, three quarters of it. */
-  turns?: readonly number[]
+  /** When each turn starts, in seconds from `start`. */
+  turns: readonly number[]
 }
 
 export interface DutyTurn {
@@ -43,12 +42,6 @@ export interface DutyTurn {
   reason: string
 }
 
-/** The roster as the round robin sorts it: distinct checksummed addresses, ascending. */
-export function sortRoster(roster: readonly string[]): string[] {
-  const unique = [...new Set(roster.map((address) => getAddress(address)))]
-  return unique.sort((a, b) => (a.toLowerCase() < b.toLowerCase() ? -1 : a.toLowerCase() > b.toLowerCase() ? 1 : 0))
-}
-
 /** The rotation for `epoch`, primary first: the sorted roster started at `epoch mod A`. */
 export function dutyOrder(epoch: bigint, roster: readonly string[]): string[] {
   const sorted = sortRoster(roster)
@@ -57,16 +50,9 @@ export function dutyOrder(epoch: bigint, roster: readonly string[]): string[] {
   return [...sorted.slice(first), ...sorted.slice(0, first)]
 }
 
-/** When each turn of the window starts, in seconds from its start. */
-function turnsOf(window: DutyWindow): readonly number[] {
-  const length = Math.max(0, window.end - window.start)
-  return window.turns ?? [0, Math.floor(length / 2), Math.floor((length * 3) / 4)]
-}
-
 /** The seconds from the window's start at which `position` may act; a position past the last turn has the last one's. */
 export function turnOffset(window: DutyWindow, position: number): number {
-  const turns = turnsOf(window)
-  return turns[Math.min(position, turns.length - 1)]!
+  return window.turns[Math.min(position, window.turns.length - 1)]!
 }
 
 /**
@@ -88,7 +74,7 @@ export function dutyTurn(input: {
   const index = order.indexOf(self)
   const position = index < 0 ? null : index
   const elapsed = input.now - input.window.start
-  const turnCount = turnsOf(input.window).length
+  const turnCount = input.window.turns.length
   const started = (i: number) => elapsed >= turnOffset(input.window, i)
   const inWindow = input.now >= input.window.start && input.now < input.window.end
   // The holder is the newest turn that has started. Positions past the last turn never hold one: the last turn stays
@@ -111,19 +97,6 @@ export function dutyTurn(input: {
   return { onDuty: true, position, order, holder, reason: position === 0 ? 'primary' : `stand-in #${position + 1} (the earlier turns have passed)` }
 }
 
-/** What the auditor registry readers need of the suite: without `billing`, only the KBF role is paid. */
-export type AuditorRegistrySuite = Pick<VerificationV2Suite, 'auditorRegistry'> & { billing?: unknown }
-
-/** The roles the configured audit contracts pay. */
-export function paidRoles(suite: AuditorRegistrySuite): number[] {
-  return suite.billing ? [AUDITOR_ROLE.KBF, AUDITOR_ROLE.BILLING] : [AUDITOR_ROLE.KBF]
-}
-
-/** Whether `auditor` can act at `epoch` in any paid role. */
-export async function canActInPaidRole(suite: AuditorRegistrySuite, auditor: string, epoch: bigint): Promise<boolean> {
-  return (await Promise.all(paidRoles(suite).map((role) => suite.auditorRegistry.canActAt(auditor, epoch, role)))).includes(true)
-}
-
 /** The duty roster and who can act now, read from the auditor registry. */
 export async function readDutyRoster(suite: Pick<VerificationV2Suite, 'auditorRegistry'>, epoch: bigint): Promise<{ roster: string[]; active: (auditor: string) => boolean }> {
   const roster = sortRoster(await suite.auditorRegistry.auditorsAt(epoch, AUDITOR_ROLE.KBF))
@@ -136,10 +109,4 @@ export async function readDutyRoster(suite: Pick<VerificationV2Suite, 'auditorRe
 export async function boundaryWindow(suite: Pick<VerificationV2Suite, 'registry'>, epoch: bigint): Promise<DutyWindow> {
   const start = Number(await suite.registry.epochStartTime(epoch))
   return { start, end: start + BOUNDARY_WINDOW_SECONDS, turns: BOUNDARY_TURNS_SECONDS }
-}
-
-/** The remainder duty's window: the whole current epoch. */
-export async function remainderWindow(suite: Pick<VerificationV2Suite, 'registry'>, nowEpoch: bigint): Promise<DutyWindow> {
-  const [start, end] = await Promise.all([suite.registry.epochStartTime(nowEpoch), suite.registry.epochStartTime(nowEpoch + 1n)])
-  return { start: Number(start), end: Number(end) }
 }

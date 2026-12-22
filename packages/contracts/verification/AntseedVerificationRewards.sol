@@ -11,8 +11,7 @@ import { IAntseedEmissionsGate } from "../interfaces/IAntseedEmissionsGate.sol";
 import { IAntseedVerificationRewards } from "../interfaces/IAntseedVerificationRewards.sol";
 
 /// @notice The verification emission controller: one shared credit pool per epoch that every approved
-///         audit feeds, the claims that pay it and the settlement of what nobody earned. See
-///         `IAntseedVerificationRewards`.
+///         audit feeds, and the claims that pay it. See `IAntseedVerificationRewards`.
 ///
 ///         Settings: a rewards start epoch (default off); a per-recipient credit cap per epoch across
 ///         all audits (default 100); and a per-recipient share cap (default 20%), checkpointed from the
@@ -20,7 +19,7 @@ import { IAntseedVerificationRewards } from "../interfaces/IAntseedVerificationR
 ///
 ///         Claims follow `AntseedVerificationResults`: `gross = epochBudget * credits / totalCredits`,
 ///         the recipient receives up to the share cap and the rest is minted to the emissions reserve
-///         in the same claim.
+///         in the same claim. Budget of an epoch nobody earned credits in simply stays unminted.
 ///
 ///         Timing: credits for epoch `e` arrive only while `e` is the gate's current epoch. `e` closes
 ///         the second `e + 1` starts and turns claimable `claimDelayEpochs` (0 to 8) whole epochs
@@ -29,11 +28,9 @@ import { IAntseedVerificationRewards } from "../interfaces/IAntseedVerificationR
 ///         Raising the delay never locks an epoch that was claimable.
 ///
 ///         Nothing before `firstEpoch` (the epoch after the one it was deployed in) is ever credited
-///         or settled here, so a gate minter id that paid another controller before never lets anyone
-///         sweep that controller's unpaid epochs. Nor is the budget of an epoch before the rewards
-///         start: a minter share that arrives before rewards do is kept, not burned.
+///         here, so a gate minter id that paid another controller before never credits overlap epochs.
 ///
-/// @dev The gate identifies the controller by `msg.sender` (`claim`, `claimRemainder` and
+/// @dev The gate identifies the controller by `msg.sender` (`claim` and
 ///      `controllerEpochBudget(address(this), epoch)`); `minterId` records the gate minter this
 ///      contract was deployed for, for indexers and deployment checks.
 contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step, Pausable, ReentrancyGuard {
@@ -48,7 +45,7 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
 
     IAntseedEmissionsGate public immutable emissionsGate;
     bytes32 public immutable minterId;
-    /// @notice The first epoch this contract credits or settles: the one after its deployment.
+    /// @notice The first epoch this contract credits: the one after its deployment.
     uint256 public immutable firstEpoch;
 
     uint8 public override claimDelayEpochs = 0;
@@ -64,7 +61,6 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     mapping(uint256 epoch => mapping(address recipient => uint256 credits)) public override recipientCredits;
     mapping(uint256 epoch => uint256 credits) public override epochTotalCredits;
     mapping(uint256 epoch => mapping(address recipient => bool done)) public override claimed;
-    mapping(uint256 epoch => bool settled) public epochRemainderSettled;
 
     error InvalidAddress();
     error InvalidValue();
@@ -96,12 +92,11 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     }
 
     /// @notice Credits for audited epochs before this one are not granted; `REWARDS_OFF` stops new
-    ///         ones. Never an epoch before `firstEpoch` or the current one, so the kept budget of an
-    ///         epoch before the start cannot be released later.
+    ///         ones. Never an epoch before `firstEpoch` or the current one.
     function setRewardsStartEpoch(uint64 epoch) external onlyOwner {
         if (epoch != REWARDS_OFF) {
-            uint256 minStart = emissionsGate.currentEpoch();
-            if (minStart < firstEpoch) minStart = firstEpoch;
+            uint256 nowEpoch = emissionsGate.currentEpoch();
+            uint256 minStart = nowEpoch < firstEpoch ? firstEpoch : nowEpoch;
             if (epoch < minStart) revert InvalidValue();
         }
         rewardsStartEpoch = epoch;
@@ -168,7 +163,7 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
         if (auditedEpoch != emissionsGate.currentEpoch() || auditedEpoch < firstEpoch || isClaimable(auditedEpoch)) {
             revert EpochClosed();
         }
-        if (auditedEpoch < rewardsStartEpoch) return 0;
+        if (auditedEpoch < rewardsStartEpoch || epochBudget(auditedEpoch) == 0) return 0;
 
         uint256 have = recipientCredits[auditedEpoch][recipient];
         uint256 cap = maxCreditsPerAuditorPerEpoch;
@@ -205,25 +200,6 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
         return _claim(epoch, recipient);
     }
 
-    /// @notice Settles `epoch`'s budget through the emissions gate, once, when nobody earned credits in
-    ///         it; nothing before `firstEpoch` or the rewards start.
-    function settleEpochRemainder(uint256 epoch)
-        external
-        override
-        nonReentrant
-        whenNotPaused
-        returns (uint256 burnedAmount, uint256 reserveAmount)
-    {
-        if (!isClaimable(epoch)) revert EpochNotClaimable();
-        if (epochRemainderSettled[epoch]) revert AlreadyClaimed();
-        uint256 unallocated = pendingEpochRemainder(epoch);
-        if (unallocated == 0) revert NothingToClaim();
-        epochRemainderSettled[epoch] = true;
-        (burnedAmount, reserveAmount) =
-            emissionsGate.claimRemainder(epoch, emissionsGate.emissionsReserve(), unallocated);
-        emit VerificationRemainderSettled(epoch, unallocated, burnedAmount, reserveAmount);
-    }
-
     // ═══════════════════════════════════════════════════════════════════
     //                        VIEWS
     // ═══════════════════════════════════════════════════════════════════
@@ -258,16 +234,6 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     {
         if (!isClaimable(epoch) || claimed[epoch][recipient]) return (0, 0);
         (, reward, overflowToReserve) = _amounts(epoch, recipient);
-    }
-
-    /// @notice `epoch`'s budget when nobody earned credits in it; 0 once settled, before `firstEpoch`
-    ///         and before the rewards start.
-    function pendingEpochRemainder(uint256 epoch) public view returns (uint256) {
-        if (
-            epochRemainderSettled[epoch] || epoch < firstEpoch || epoch < rewardsStartEpoch
-                || epochTotalCredits[epoch] != 0
-        ) return 0;
-        return epochBudget(epoch);
     }
 
     // ═══════════════════════════════════════════════════════════════════

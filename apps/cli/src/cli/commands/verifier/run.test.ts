@@ -46,12 +46,12 @@ function command(): Command {
   return program
 }
 
-test('verifier exposes run, assignment, logs, models, overview, status, submit, watch, rewards, duties, epoch, v2-status, and check workflows', () => {
+test('verifier exposes run, assignment, logs, models, overview, status, submit, watch, rewards, epoch, v2-status, and check workflows', () => {
   const verifier = command().commands.find((entry) => entry.name() === 'verifier')
   assert.ok(verifier)
   assert.deepEqual(
     verifier.commands.map((entry) => entry.name()).sort(),
-    ['assignment', 'check', 'duties', 'epoch', 'logs', 'models', 'overview', 'profile', 'rewards', 'run', 'status', 'submit', 'v2-status', 'watch'],
+    ['assignment', 'check', 'epoch', 'logs', 'models', 'overview', 'profile', 'rewards', 'run', 'status', 'submit', 'v2-status', 'watch'],
   )
 })
 
@@ -60,7 +60,7 @@ test('verifier submit and rewards expose the auditor controls', () => {
   const options = (name: string) => verifier.commands.find((entry) => entry.name() === name)!
     .options.map((option) => option.long)
   assert.deepEqual(options('submit'), ['--run-id', '--no-publish-ipfs', '--dry-run', '--auditor', '--yes', '--rpc-url', '--keystore', '--skip-version-check'])
-  assert.deepEqual(options('rewards'), ['--epochs', '--claim', '--yes', '--auditor', '--rpc-url', '--settle', '--force', '--keystore'])
+  assert.deepEqual(options('rewards'), ['--epochs', '--claim', '--yes', '--auditor', '--recipient', '--rpc-url', '--keystore'])
 })
 
 test('verifier run accepts one model, all configured models, or an auditor assignment', () => {
@@ -336,7 +336,7 @@ test('other auditors\' opinions are read on the contracts this auditor can repor
     queryServiceAudits: async () => { if (broken) throw new Error(`${label} rpc down`); return [] },
     revokedAuditors: async (auditors: readonly string[]) => new Set(auditors.filter((auditor) => !holders.includes(auditor))),
   }) as unknown as Parameters<typeof loadOthersOpinions>[0][number]
-  const count = async (auditor: string, ...sources: Array<ReturnType<typeof source>>) => (await loadOthersOpinions(sources, auditor, 0)).length
+  const count = async (auditor: string, ...sources: Array<ReturnType<typeof source>>) => (await loadOthersOpinions(sources, auditor, 9n, 0)).length
   const [a, b, c, d] = ['1', '2', '3', '4'].map((digit) => '0x' + digit.repeat(40)) as [string, string, string, string]
   const [kbf, billing] = [source('KBF V2', [a, b]), source('billing', [a, c])]
   assert.deepEqual([await count(a, kbf, billing), await count(b, kbf, billing), await count(c, kbf, billing), await count(d, kbf, billing)], [2, 1, 1, 1])

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { keccak256, toUtf8Bytes } from 'ethers';
-import { computeTrustScore, hasLiveSameVerdict, liveVerificationVerdict, verificationServiceUrl } from '../src/index.js';
+import { computeTrustScore, hasLiveSameVerdict, liveVerificationVerdict, verificationPointsMultiplierBps, verificationServiceUrl } from '../src/index.js';
 
 describe('verificationServiceUrl', () => {
   it('builds the explorer page of one service from its agent id and name', () => {
@@ -37,8 +37,16 @@ describe('verification multiplier in the trust score', () => {
     onChainWashFlagged: false, onChainVerificationFetchedAt: now - 60_000,
   } as any;
 
+  it('matches the V1 policy multiplier', () => {
+    const rates = { bonusBps: 200n, penaltyBps: 400n };
+    expect(verificationPointsMultiplierBps(6, 1, rates)).toBe(10_800);
+    expect(verificationPointsMultiplierBps(2, 4, rates)).toBe(4_000);
+    expect(verificationPointsMultiplierBps(0, 5, rates)).toBe(0);
+    expect(verificationPointsMultiplierBps(30, 0, rates)).toBe(15_000);
+  });
+
   const status = (sameCount: number, diffCount: number, sellerMultiplierBps: number, policyActive = true) => ({
-    sameCount, diffCount, sellerMultiplierBps, buyerMultiplierBps: sellerMultiplierBps, anyFault: diffCount > 0, policyActive,
+    sameCount, diffCount, sellerMultiplierBps, buyerMultiplierBps: sellerMultiplierBps === 10_000 ? 10_000 : Math.max(0, sellerMultiplierBps - 500), anyFault: diffCount > 0, policyActive,
   });
 
   it('scales trust by the seller multiplier, up as well as down, capped at 100', () => {
@@ -60,6 +68,7 @@ describe('verification multiplier in the trust score', () => {
   it('fails open on a stale read and while the points policy is inactive', () => {
     const raw = computeTrustScore(base, now)!.score;
     expect(computeTrustScore({ ...base, onChainVerificationFetchedAt: now - 16 * 60_000, onChainVerificationStatus: status(0, 5, 0) }, now)!.score).toBe(raw);
+    expect(computeTrustScore({ ...base, onChainVerificationAgentFetchedAt: now - 16 * 60_000, onChainVerificationStatus: status(0, 5, 0) }, now)!.score).toBe(raw);
     expect(computeTrustScore({ ...base, onChainVerificationStatus: status(0, 5, 0, false) }, now)!.score).toBe(raw);
   });
 });

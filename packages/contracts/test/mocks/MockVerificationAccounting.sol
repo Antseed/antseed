@@ -16,11 +16,17 @@ contract UsageAccountingFront {
     }
 }
 
-/// @notice The usage-accounting surface the verification points policy reads: its seller pools.
+/// @notice The usage-accounting surface the verification points policy and V2 registry read:
+///         its seller pools and active points policy.
 contract VerificationPointsAccounting {
     address public immutable sellerPools;
+    address public pointsPolicy;
 
     constructor(address pools) {
         sellerPools = pools;
+    }
+
+    function setPointsPolicy(address policy) external {
+        pointsPolicy = policy;
     }
 }

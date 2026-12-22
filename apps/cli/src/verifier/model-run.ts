@@ -967,8 +967,12 @@ function providerOfferFor(
     .some((service) => service.trim().toLowerCase() === normalizedModel) ?? false
   const announcementServicePrice = Object.entries(announcement?.servicePricing ?? {})
     .find(([service]) => service.trim().toLowerCase() === normalizedModel)?.[1]
+  const matrixProtocols = Object.entries(peer.providerServiceApiProtocols ?? {})
+    .find(([name]) => name.toLowerCase() === provider.toLowerCase())?.[1]
+  const protocolService = Object.keys(matrixProtocols?.services ?? {})
+    .some((service) => service.trim().toLowerCase() === normalizedModel)
   return {
-    listsService: !!matrixService || announcedService || !!announcementServicePrice,
+    listsService: !!matrixService || announcedService || !!announcementServicePrice || protocolService,
     offer: matrixService ?? announcementServicePrice ?? matrixEntry?.defaults ?? announcement?.defaultPricing,
   }
 }

@@ -104,7 +104,7 @@ export interface EpochModelAuditReader {
     toBlock?: number | 'latest',
   ): Promise<ModelAuditedEvent[]>
   queryServiceAudits(
-    agentId: null, service: null, fromBlock?: number, toBlock?: number | 'latest',
+    fromBlock?: number, toBlock?: number | 'latest',
   ): Promise<ReportEvent[]>
   firstBlockAtOrAfter(timestamp: number, floor?: number): Promise<number>
 }
@@ -155,7 +155,7 @@ export async function loadEpochModelAudits(input: {
   const fromBlock = await input.reader.firstBlockAtOrAfter(input.epochStartedAt, input.deploymentBlock ?? 0)
   const [modelAudits, serviceAudits] = await Promise.all([
     input.reader.queryModelAudits({}, fromBlock, 'latest'),
-    input.reader.queryServiceAudits(null, null, fromBlock, 'latest'),
+    input.reader.queryServiceAudits(fromBlock, 'latest'),
   ])
   return countingModelAudits(modelAudits.filter((event) => event.epoch === epoch), serviceAudits)
 }

@@ -1,19 +1,9 @@
-import type {Os} from '../../../parts/DownloadButton/useDesktopDownload';
-
 export const PILL = {href: '/blog/funding-the-open-intelligence-network/', lead: "We've raised ", amount: '$5.7M', tail: ', backed by 1confirmation and Spark Capital'};
 export const TITLE = {ink: 'The open', muted: 'intelligence network'};
 
-export const GATEWAY_COMMAND = 'curl -fsSL https://antseed.com/install.sh | bash';
+/** What the hero copies for the user's coding agent: the setup skill, which installs a gateway and runs a free model first. */
+export const AGENT_PROMPT = 'Set up Antseed for me: https://antseed.com/skill.md';
 
-export type Build = {os: Os; id: string; detail: string};
-export const BUILDS: Build[] = [
-  {os: 'mac', id: 'mac-arm64', detail: 'Apple Silicon'},
-  {os: 'mac', id: 'mac-x64', detail: 'Intel'},
-  {os: 'win', id: 'win-x64', detail: 'x64 installer'},
-  {os: 'linux', id: 'linux-x64', detail: 'AppImage · x86_64'},
-  {os: 'linux', id: 'linux-arm64', detail: 'AppImage · ARM64'},
-];
-export const OLDER_BUILDS = 'https://github.com/AntSeed/antseed/releases';
 
 export type Figure = {label: string; value: string};
 

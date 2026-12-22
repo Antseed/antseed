@@ -25,18 +25,18 @@ A service is not audited when it costs more than the model does upstream, meanin
 
 ## What a result does to you
 
-**SAME** raises your ANTS points by 2% for each verified service, up to +20%, as long as no service of yours has a live billing FAULT.
+**SAME** raises your ANTS points by 2% for each verified model, up to +50%, as long as no service of yours has a live billing FAULT. Several services that sell the same model count once.
 
 **DIFF** does two things:
 
 - That service keeps only 10% of its reputation, so buyers' automatic routing stops sending requests to it. Your overall trust score is scaled like your points (below), so you rank a little lower for your other models too.
 - Your ANTS points go down on every settlement, whatever model it was for, because rewards count all your services together. One DIFF service costs 4%, two cost 16%, three 36%, four 64%. From five on you earn no points at all.
 
-The DIFF cut applies to your points after the SAME bonus, so 6 SAME services and 1 DIFF give you 96% of 112%, about 107.5% of your usual points. Your buyers' points and your pool's staker rewards move by the same amount, so a DIFF also costs the buyers and stakers who chose you.
+The DIFF cut applies to your points after the SAME bonus, so a live SAME on 6 distinct models and 1 DIFF service give you 96% of 112%, about 107.5% of your usual points. Your buyers' points and your pool's staker rewards move by the same amount, so a DIFF also costs the buyers and stakers who chose you.
 
 **A billing FAULT** cuts your points by 10% for billing too much input, and by 50% for billing too much output, impossible cache use or counting input with another tokenizer. A service with several faults counts the highest, and the cuts of your services add up. While a FAULT is live you get no bonus at all. It never counts as a DIFF, so the service keeps its own reputation, but your overall trust score drops with your points.
 
-**UNDETERMINED** costs no points. From one auditor it changes nothing. Once two auditors report it for a service, it replaces that service's SAME, so you lose the 2% for it, and it never lifts a DIFF. It usually means your service returned errors, timed out or sent empty answers during the audit. If your answers to the questions match, the model result is SAME, whatever the billing checks found ([how a verdict is formed](/docs/verify/audits#one-audit)).
+**UNDETERMINED** costs no points. It replaces that service's SAME, so you lose the 2% for it, and it never lifts a DIFF. It usually means your service returned errors, timed out or sent empty answers during the audit. If your answers to the questions match, the model result is SAME, whatever the billing checks found ([how a verdict is formed](/docs/verify/audits#one-audit)).
 
 Neither a DIFF nor a billing FAULT affects your USDC: you are still paid for what you served. These are the contracts' default settings, and the contract owner can change them. The effects on points and the overall trust score apply once the points adjustment is switched on. The contracts are [not on Base mainnet yet](/docs/contracts#verification-contracts).
 
@@ -64,7 +64,7 @@ A DIFF means two auditors, each with its own audit, found that your service answ
 - Does your model ID map to the right upstream model?
 - Does the upstream or an aggregator fall back to another model under load or on errors?
 
-Once it's fixed, run `antseed verifier check` against your endpoint to confirm. A DIFF counts for the epoch it was given in and the next one. Auditors hold off on that service through the next epoch so the DIFF stands, and after it expires the next SAME clears it. If you can't fix it, stop offering the model under that name.
+Once it's fixed, run `antseed verifier check` against your endpoint to confirm. A DIFF counts for the epoch it was given in and the next one. By default, a single `SAME` replaces a live DIFF on-chain (the contract owner can raise that quorum), while the verifier CLI holds off re-auditing a DIFF service for one epoch (`diffHoldEpochs`) so you aren't re-audited in the next epoch; once the hold passes or the DIFF expires, the next `SAME` restores your standing. See [Protocol: Model verification](/docs/model-verification) for the exact contract rules. If you can't fix it, stop offering the model under that name.
 
 ## If you get a billing FAULT
 

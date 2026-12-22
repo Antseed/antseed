@@ -1,6 +1,6 @@
-# M007 — Billing audits
+# M008 — Billing audits
 
-Adds billing audits to the V2 verification core M005 deployed. It needs an active M005 and changes none
+Adds billing audits to the V2 verification core M006 deployed. It needs an active M006 and changes none
 of its contracts or settings: it lists one more audit on the shared rewards pool and fills the empty module slot 2.
 
 | Nonce | Contract | Constructor |
@@ -26,7 +26,7 @@ of its contracts or settings: it lists one more audit on the shared rewards pool
 
 Bits 5 to 15 are free: the owner configures one with `setCheck`, without a new contract.
 
-N is `BILLING_DEPLOYMENT_NONCE`: the deployer's next nonce when M007 first runs, and the same N on every
+N is `BILLING_DEPLOYMENT_NONCE`: the deployer's next nonce when M008 first runs, and the same N on every
 later run, never the nonce the deployer has by then. Both are deployed from `VERIFICATION_OWNER`, which
 must own the auditor registry, the verification registry and the rewards.
 
@@ -35,17 +35,17 @@ must own the auditor registry, the verification registry and the rewards.
 Use the deployment runner, not a bare `forge script`:
 
 ```bash
-pnpm contracts:deploy -- M007 --network base-mainnet --fork-test   # rehearsal on a Base fork after M001 and M005
-pnpm contracts:deploy -- M007 --network base-mainnet --dry-run     # writes the plan to review
-pnpm contracts:deploy -- M007 --network base-mainnet --broadcast --signer verificationOwner=<spec>
+pnpm contracts:deploy -- M008 --network base-mainnet --fork-test   # rehearsal on a Base fork, after M006's
+pnpm contracts:deploy -- M008 --network base-mainnet --dry-run     # writes the plan to review
+pnpm contracts:deploy -- M008 --network base-mainnet --broadcast --signer verificationOwner=<spec>
 ```
 
-The runner (`scripts/deployments/m007.mjs`) broadcasts only from a clean tree and after a typed
-confirmation. At its first run it pins N, the owner, the M005 addresses, the block hash store, the
+The runner (`scripts/deployments/m008.mjs`) broadcasts only from a clean tree and after a typed
+confirmation. At its first run it pins N, the owner, the M006 addresses, the block hash store, the
 auditors below and the auditor registry's `revocationNonce` in a checkpoint, and every later run passes those to the script. A later run that asks for
 other values is refused. It compares each deployed contract's code with the local build and checks its
 constructor wiring and owner. The deployment counts as active only once billing holds slot 2 and every auditor asked for holds the billing role.
-The runner then writes the history record `007-billing-audits`, adds the two contracts to `current.json`
+The runner then writes the history record `008-billing-audits`, adds the two contracts to `current.json`
 and regenerates the node's contract addresses. Once the record exists it checks only what can never
 change, and never wires again.
 
@@ -54,7 +54,7 @@ change, and never wires again.
 In the same broadcast, from `VERIFICATION_OWNER`:
 
 1. **Billing as a rewards audit**, `setAudit(billing, true)`: its credits go to the same pool as KBF's, by the
-   same rules, from the epoch the rewards contract pays (`rewardsStartEpoch`, M005's setting). There is no
+   same rules, from the epoch the rewards contract pays (`rewardsStartEpoch`, M006's setting). There is no
    share to split and no start epoch of its own.
 2. **Billing in slot 2**, `setModule(2, billing, guardrails)`: enabled, both cap floors 0, no bonus on
    either side, and `canRevokeBonuses` true. It takes effect at once where the registry's `policyActive`
@@ -81,7 +81,7 @@ After the run, slot 2 must hold the billing module; any other module there fails
 ## Re-runs
 
 A re-run resumes: a contract whose predicted address already has code is not deployed again. Re-run with
-the original N. A nonce that lands within 64 nonces after an earlier M007 deployment from the same owner is
+the original N. A nonce that lands within 64 nonces after an earlier M008 deployment from the same owner is
 refused, so a re-run with the then-current nonce never deploys a second set.
 
 The wiring only fills what is still unset:
@@ -101,5 +101,5 @@ Every setting is logged as `set`, `in place`, `kept` or `NOT set`, with the valu
 
 ## Local chain
 
-`script/DeployLocalFull.s.sol`'s `deployBillingAudits()` runs M007 on top of a local M005. It needs only
+`script/DeployLocalFull.s.sol`'s `deployBillingAudits()` runs M008 on top of a local M006. It needs only
 `VERIFICATION_REGISTRY` and reads the rest of the core from the KBF module in its slot 0.

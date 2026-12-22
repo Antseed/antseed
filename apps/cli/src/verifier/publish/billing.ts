@@ -1,14 +1,13 @@
-import { dirname, resolve } from 'node:path'
-import { ZeroAddress, type AbstractSigner } from 'ethers'
+import type { AbstractSigner } from 'ethers'
 import {
-  AUDITOR_ROLE, BILLING_CHECK_BITS, BILLING_MAX_RESULTS, BILLING_VERDICT, billingCheckLabel,
+  AUDITOR_ROLE, BILLING_CHECK_BITS, BILLING_VERDICT, billingCheckLabel,
   type BillingAuditsClient, type BillingServiceResult, type VerificationV2Suite,
 } from '@antseed/node/payments'
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
 import { revertReason } from './outcome.js'
 import { BILLING_BIT_SOURCES, billingCheckFlags, describeBits, projectBilling } from './projection.js'
 import {
-  guardRows, pruneAuditToKept, recheckRows, rowAuditedAt, sameCheckCandidate, selfOwnedAgents, sortRows, withEvidenceVariant,
+  guardRows, pruneAuditToKept, recheckRows, rowAuditedAt, sameCheckCandidate, selfOwnedAgents, sortRows,
   type DroppedRow, type GuardedRow, type ModuleGuards, type RecheckInput,
 } from './v2-common.js'
 
@@ -53,8 +52,7 @@ export async function prepareBilling(input: {
     return { ...none(`the billing audits take only the current epoch (${epoch}); this audit is of epoch ${audit.expectedEpoch}`), closed: true }
   }
   if (!await auditorRegistry.canActAt(self, epoch, AUDITOR_ROLE.BILLING)) return none(`${self} has no billing role in epoch ${epoch}`)
-  const [payoutAt, checks] = await Promise.all([auditorRegistry.payoutOfAt(self, epoch), billing.checkConfigs()])
-  const payout = payoutAt === ZeroAddress ? self : payoutAt
+  const [payout, checks] = await Promise.all([auditorRegistry.payoutOfAt(self, epoch), billing.checkConfigs()])
   const rows = audit.evidence.results
   const own = await selfOwnedAgents(suite, rows.map((row) => BigInt(row.agentId)), self, payout)
 
@@ -114,74 +112,6 @@ export async function prepareBilling(input: {
 
 function verdictsOf(results: readonly BillingServiceResult[]): PreparedModelAudit['results'] {
   return results.map(({ agentId, serviceHash, verdict }) => ({ agentId, serviceHash, verdict }))
-}
-
-/** The files every publication of an audit has besides its rows': the audit's evidence document and `publication.json`. */
-const PUBLICATION_OWN_FILES = 2
-
-/**
- * `sorted` in runs of at most `max` rows whose publication has at most `maxFiles` files, as `prepareAuditPublication`
- * counts them: the audit's own two, the raw reference exchanges (in every chunk's), and each row's seller evidence (its
- * extra sets' too) and references, each file once. A row that does not fit by itself is a run of its own.
- */
-function billingChunks(
-  audit: PreparedModelAudit, sorted: readonly BillingServiceResult[], max: number, maxFiles: number,
-): BillingServiceResult[][] {
-  const directory = dirname(audit.evidencePath)
-  const referencePaths = new Map(audit.references.map((entry) => [entry.reference.referenceId, resolve(entry.path)]))
-  const filesOf = new Map(audit.evidence.results.map((row) => [
-    resultTimeKey(BigInt(row.agentId), row.serviceHash),
-    [row, row.extension, row.extension2].flatMap((set) => (set === undefined ? [] : [
-      resolve(directory, set.audit.evidencePath), referencePaths.get(set.referenceId) ?? `reference ${set.referenceId}`,
-    ])),
-  ]))
-  const shared = PUBLICATION_OWN_FILES + new Set(audit.referenceEvidence.map((entry) => resolve(entry.path))).size
-  const chunks: BillingServiceResult[][] = []
-  let chunk: BillingServiceResult[] = []
-  let files = new Set<string>()
-  for (const result of sorted) {
-    const own = filesOf.get(resultTimeKey(result.agentId, result.serviceHash)) ?? []
-    const grown = new Set([...files, ...own])
-    if (chunk.length > 0 && (chunk.length >= max || shared + grown.size > maxFiles)) {
-      chunks.push(chunk)
-      chunk = []
-      files = new Set(own)
-    } else files = grown
-    chunk.push(result)
-  }
-  return [...chunks, chunk]
-}
-
-/**
- * A billing audit cut to what one transaction and one publication take: at most `max` rows (`TooManyResults` above), and
- * at most `maxFiles` files when its evidence is published (`PINATA_MAX_MULTIPART_FILES`). Each chunk is an audit of its
- * own, with its own ledger key and evidence that names the chunk and lists exactly its rows, so a sent chunk never stands
- * for another. An audit that fits is returned as it is.
- */
-export function splitBillingAudit(
-  audit: PreparedModelAudit, results: readonly BillingServiceResult[],
-  { max = BILLING_MAX_RESULTS, maxFiles = Infinity }: { max?: number; maxFiles?: number } = {},
-): Array<{ audit: PreparedModelAudit; results: BillingServiceResult[] }> {
-  const chunks = billingChunks(audit, sortRows(results), max, maxFiles)
-  if (chunks.length <= 1) return [{ audit, results: [...results] }]
-  const chunkCount = chunks.length
-  const confirmations = new Map(audit.evidence.results.map((row) => [resultTimeKey(BigInt(row.agentId), row.serviceHash), row.confirmation]))
-  return chunks.map((chunk, index) => {
-    const tag = `billing-${index + 1}-of-${chunkCount}`
-    const rows = pruneAuditToKept(audit, chunk.map(({ agentId, serviceHash }) => {
-      const confirmation = confirmations.get(resultTimeKey(agentId, serviceHash))
-      return { agentId, serviceHash, ...(confirmation ? { confirmation } : {}) }
-    }), tag)
-    const evidence = { ...rows.evidence, billingChunk: { chunk: index + 1, chunkCount } }
-    return {
-      audit: {
-        ...withEvidenceVariant({ ...rows, evidencePath: audit.evidencePath }, evidence, tag),
-        key: `${audit.key} ${tag}`,
-        results: verdictsOf(chunk),
-      },
-      results: chunk,
-    }
-  })
 }
 
 /** Simulates, then sends, one billing audit with the flags `prepareBilling` decided. */

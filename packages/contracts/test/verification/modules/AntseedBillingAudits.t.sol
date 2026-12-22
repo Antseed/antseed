@@ -73,6 +73,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         for (uint256 e = EPOCH - 1; e <= EPOCH + 8; ++e) {
             pools.setPower(agentId, e, 1e18);
             pools.setPower(agentId2, e, 1e18);
+            gate.setBudget(address(rewards), e, 10_000e18);
         }
     }
 
@@ -1091,6 +1092,28 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
     }
 
     /// @dev Billing credits land in the one shared pool and are claimable as soon as the epoch ends.
+    /// @dev The verifier sends at most 40 results per transaction, and Base takes no gas limit above 16,777,216. The
+    ///      costliest rows are first FAULTs on staked sellers that one report records. Run with `--isolate` for the cost of
+    ///      a transaction of its own; without it the storage is warm and the measure is lower.
+    function test_gas_fortyFirstFaultsFitOneBaseTransaction() public {
+        billing.setReportParams(1, 1, 1, 1, 2);
+        uint256 rows = 40;
+        AntseedBillingAudits.ServiceBillingResult[] memory list = new AntseedBillingAudits.ServiceBillingResult[](rows);
+        for (uint256 i; i < rows; ++i) {
+            vm.prank(sellerOwner);
+            uint256 agent = identity.register();
+            pools.setPower(agent, EPOCH, 1e18);
+            list[i] = _res(agent, SERVICE_A, FAULT, INPUT | OUTPUT | IMPOSSIBLE | CLAIM_OVERCHARGE | TOKENIZER);
+        }
+        vm.prank(auditorA);
+        uint256 before = gasleft();
+        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        uint256 used = before - gasleft();
+        assertEq(uint8(billing.liveBillingVerdict(list[rows - 1].agentId, SERVICE_A)), uint8(FAULT));
+        // The verifier adds a 30% buffer to its estimate.
+        assertLt((used * 13) / 10, 16_777_216);
+    }
+
     function test_endToEnd_claim() public {
         _enterEpoch(EPOCH - 1, 0);
         rewards.setMaxAuditorShareBps(10_000);

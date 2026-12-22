@@ -194,6 +194,7 @@ export function verifierRulesFingerprint(input: {
     }
   }))
   return {
+    verificationProtocol: { version: 'v2', roster: 'kbf-role', reports: 'kbf-v2' },
     models,
     reference: {
       builderVersion: REFERENCE_BUILDER_VERSION,

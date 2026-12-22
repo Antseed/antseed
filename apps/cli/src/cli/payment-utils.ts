@@ -189,13 +189,7 @@ type ResolvedCryptoConfig = NonNullable<AntseedConfig['payments']['crypto']> & {
   legacyEmissionsEscrowAddress?: string;
   washTradingRegistryAddress?: string;
   pointsPolicyRegistryAddress?: string;
-  auditorRegistryAddress?: string;
-  verificationRegistryAddress?: string;
-  verificationRewardsAddress?: string;
-  kbfAuditsV2Address?: string;
-  epochBoundariesAddress?: string;
-  billingAuditsAddress?: string;
-  verificationV2DeployBlock?: number;
+  verificationPointsPolicyAddress?: string;
   depositRelayAddress?: string;
   explorerApiUrl?: string;
   evmChainId: number;
@@ -235,10 +229,6 @@ export function requireCryptoConfig(
   });
   const fallbackRpcUrls = overrides.fallbackRpcUrls
     ?? (resolved.fallbackRpcUrls?.length ? resolved.fallbackRpcUrls : undefined);
-  const hasCustomVerificationV2Address = Boolean(
-    crypto.auditorRegistryAddress || crypto.verificationRegistryAddress
-    || crypto.verificationRewardsAddress || crypto.kbfAuditsV2Address,
-  );
   return {
     ...crypto,
     rpcUrl: rpcUrlOverride || crypto.rpcUrl || resolved.rpcUrl,
@@ -263,14 +253,14 @@ export function requireCryptoConfig(
     legacyEmissionsEscrowAddress: crypto.legacyEmissionsEscrowAddress || resolved.legacyEmissionsEscrowAddress,
     washTradingRegistryAddress: crypto.washTradingRegistryAddress || resolved.washTradingRegistryAddress,
     pointsPolicyRegistryAddress: crypto.pointsPolicyRegistryAddress || resolved.pointsPolicyRegistryAddress,
-    auditorRegistryAddress: crypto.auditorRegistryAddress || resolved.auditorRegistryAddress,
-    verificationRegistryAddress: crypto.verificationRegistryAddress || resolved.verificationRegistryAddress,
-    verificationRewardsAddress: crypto.verificationRewardsAddress || resolved.verificationRewardsAddress,
-    kbfAuditsV2Address: crypto.kbfAuditsV2Address || resolved.kbfAuditsV2Address,
-    // A custom core deployment has no built-in modules; `resolveChainConfig` already drops them.
-    epochBoundariesAddress: crypto.epochBoundariesAddress || resolved.epochBoundariesAddress,
-    billingAuditsAddress: crypto.billingAuditsAddress || resolved.billingAuditsAddress,
-    verificationV2DeployBlock: crypto.verificationV2DeployBlock ?? (hasCustomVerificationV2Address ? undefined : resolved.verificationV2DeployBlock),
+    verificationPointsPolicyAddress: crypto.verificationPointsPolicyAddress || resolved.verificationPointsPolicyAddress,
+    auditorRegistryAddress: resolved.auditorRegistryAddress,
+    verificationRegistryAddress: resolved.verificationRegistryAddress,
+    verificationRewardsAddress: resolved.verificationRewardsAddress,
+    kbfAuditsV2Address: resolved.kbfAuditsV2Address,
+    epochBoundariesAddress: resolved.epochBoundariesAddress,
+    billingAuditsAddress: resolved.billingAuditsAddress,
+    verificationV2DeployBlock: resolved.verificationV2DeployBlock,
     identityRegistryAddress: crypto.identityRegistryAddress || resolved.identityRegistryAddress,
     depositRelayAddress: crypto.depositRelayAddress || resolved.depositRelayAddress,
     evmChainId: resolved.evmChainId,
@@ -456,8 +446,7 @@ export const VERIFIER_LOG_QUERY_CHUNK_BLOCKS = 1_000
  */
 export function createVerificationSuite(config: AntseedConfig, overrides?: CryptoConfigOverrides): VerificationV2Suite | null {
   const crypto = requireCryptoConfig(config, overrides);
-  const chain = resolveChainConfig({ ...config.payments!.crypto!, rpcUrl: crypto.rpcUrl });
-  const addresses = verificationV2Addresses(chain);
+  const addresses = verificationV2Addresses(crypto);
   if (!addresses) return null;
   return new VerificationV2Suite({
     addresses,
@@ -466,7 +455,7 @@ export function createVerificationSuite(config: AntseedConfig, overrides?: Crypt
     evmChainId: crypto.evmChainId,
     logQueryChunkBlocks: config.verifier?.logQueryChunkBlocks ?? VERIFIER_LOG_QUERY_CHUNK_BLOCKS,
     receiptWaitLimitMs: VERIFIER_RECEIPT_WAIT_LIMIT_MS,
-    ...(chain.verificationV2DeployBlock !== undefined ? { deploymentBlock: chain.verificationV2DeployBlock } : {}),
+    ...(crypto.verificationV2DeployBlock !== undefined ? { deploymentBlock: crypto.verificationV2DeployBlock } : {}),
   });
 }
 

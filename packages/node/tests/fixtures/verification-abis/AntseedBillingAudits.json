@@ -961,6 +961,19 @@
     },
     {
       "type": "function",
+      "name": "setSellerPools",
+      "inputs": [
+        {
+          "name": "newSellerPools",
+          "type": "address",
+          "internalType": "address"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
       "name": "submitBillingAudit",
       "inputs": [
         {
@@ -1428,6 +1441,19 @@
           "type": "bytes32",
           "indexed": true,
           "internalType": "bytes32"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "SellerPoolsSet",
+      "inputs": [
+        {
+          "name": "sellerPools",
+          "type": "address",
+          "indexed": true,
+          "internalType": "address"
         }
       ],
       "anonymous": false

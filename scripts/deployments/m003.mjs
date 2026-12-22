@@ -1,10 +1,10 @@
 import path from 'node:path';
-import { call, cast, chainId, hasCode, numberValue, sameAddress, transactionSucceeded } from './runtime/chain.mjs';
+import { call, cast, chainId, hasCode, numberValue, sameAddress } from './runtime/chain.mjs';
 import { sourceCommit } from './runtime/exec.mjs';
 import { requireEnvironment } from './runtime/env.mjs';
 import { fileExists, readJson } from './runtime/fsx.mjs';
-import { broadcastPath, mergeBroadcast, parseBroadcast, runForgeScript, simulationPath } from './runtime/foundry.mjs';
-import { buildArtifactIndex, compareRuntimeCode, findArtifact } from './runtime/bytecode.mjs';
+import { collectDeploymentReceipts, receiptPath, runForgeScript } from './runtime/foundry.mjs';
+import { buildArtifactIndex, checkDeployed } from './runtime/bytecode.mjs';
 import {
   applyContractAliases, buildReleaseRecord, historyFile, historyRecordExists, readCheckpoint,
   writeActivationRecords, writeCheckpoint,
@@ -43,8 +43,7 @@ const MAX_BONUS_BPS = 5_000;
 const TARGET = 'script/migrations/M003VerificationRegistry/Deploy.s.sol:M003DeployVerificationRegistry';
 
 function receiptFile(context, simulated = false) {
-  const file = (simulated ? simulationPath : broadcastPath)('Deploy.s.sol', context.canonical.chainId);
-  return context.forkTest ? path.join(context.receiptDirectory, path.relative(CONTRACTS_ROOT, file)) : file;
+  return receiptPath(context, 'Deploy.s.sol', simulated);
 }
 
 /** M003 never approves auditors; the owner does that separately with setAuditor after the deploy. */
@@ -115,24 +114,10 @@ export function recordErrors(record) {
   return errors;
 }
 
-async function collectReceipts(context, checkpoint) {
-  const file = receiptFile(context);
-  if (!(await fileExists(file))) return checkpoint;
-  const parsed = await parseBroadcast(file, context.rpcUrl, CONTRACT_NAMES);
-  for (const [key, field] of DEPLOYMENTS) {
-    if (parsed.contracts[key] && !sameAddress(parsed.contracts[key].address, checkpoint[field])) return checkpoint;
-  }
-  const creations = DEPLOYMENTS.map(([key]) => parsed.contracts[key]?.transactionHash).filter(Boolean);
-  const transactions = parsed.transactions.filter((transaction) =>
-    DEPLOYMENTS.some(([, field]) => sameAddress(transaction.to, checkpoint[field])) || creations.includes(transaction.hash));
-  if (!transactions.length) return checkpoint;
-  if (transactions.some((transaction) => !transactionSucceeded(context.rpcUrl, transaction.hash))) {
-    throw new Error('M003 receipts are not confirmed on this chain');
-  }
-  const contracts = Object.fromEntries(DEPLOYMENTS.flatMap(([key]) => (parsed.contracts[key] ? [[key, parsed.contracts[key]]] : [])));
-  const combined = { ...checkpoint, ...mergeBroadcast(checkpoint, { transactions, contracts }) };
-  await writeCheckpoint(context, combined);
-  return combined;
+function collectReceipts(context, checkpoint) {
+  return collectDeploymentReceipts({
+    context, checkpoint, receiptFile: receiptFile(context), contractNames: CONTRACT_NAMES, deployments: DEPLOYMENTS, label: 'M003',
+  });
 }
 
 /** The three CREATE addresses from `owner` at nonces N..N+2. */
@@ -142,19 +127,6 @@ function predictAddresses(rpcUrl, owner, deploymentNonce) {
     if (!address) throw new Error('M003 could not compute deployment address');
     return [field, address];
   }));
-}
-
-async function checkDeployed(context, checkpoint, key, field, wiring, artifacts) {
-  const { rpcUrl } = context;
-  const address = checkpoint[field];
-  const found = await findArtifact(artifacts, key);
-  if (!found) throw new Error(`M003 missing ${key} artifact; run forge build`);
-  const mismatch = compareRuntimeCode(rpcUrl, address, found.artifact);
-  if (mismatch) throw new Error(`M003 ${key} ${mismatch}`);
-  const reads = { 'owner()(address)': checkpoint.owner, 'pendingOwner()(address)': ZERO, ...wiring };
-  for (const [signature, expected] of Object.entries(reads)) {
-    if (!sameAddress(call(rpcUrl, address, signature), expected)) throw new Error(`M003 ${key} wiring or ownership mismatch`);
-  }
 }
 
 async function observe(context) {
@@ -237,7 +209,9 @@ async function observe(context) {
   // One artifact index per observation, built only when something is deployed.
   const artifacts = count > 0 ? await buildArtifactIndex() : null;
   for (const [key, field] of DEPLOYMENTS.slice(0, count)) {
-    await checkDeployed(context, checkpoint, key, field, wiring[key], artifacts);
+    await checkDeployed({
+      id: 'M003', rpcUrl, artifacts, key, address: checkpoint[field], owner: checkpoint.owner, wiring: wiring[key],
+    });
   }
   for (const [key] of DEPLOYMENTS.slice(0, count)) {
     if (!checkpoint.contracts[key]) throw new Error(`M003 restore confirmed ${key} deployment receipts before continuing`);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { ZeroAddress, getAddress } from 'ethers'
+import { getAddress } from 'ethers'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import { KBF_V2_CHECK, VERIFIER_VERDICT, kbfV2CheckFlag, modelHash, type KbfV2ServiceResult, type VerificationV2Suite } from '@antseed/node/payments'
 import type { CheckReading } from '../audit-checks.js'
@@ -19,17 +19,25 @@ const PAYOUT = getAddress('0x' + '5'.repeat(40))
 /** `reported`: the report of `reportedBy` (the payout address) this round. `owner`: the seller's agent owner. */
 function fakeSuite(input: {
   reported?: { verdict: number; checks: number }; payout?: string; reportedBy?: string; owner?: string; canAct?: boolean; epoch?: bigint
+  serviceStatus?: { verdict: number; diffChecks: number; validUntilEpoch: bigint }
+  /** KBF's slot on the verification registry plus one; 0 is detached. */
+  slotPlusOne?: number
 } = {}) {
   const submitted: unknown[] = []
   const payout = input.payout ?? SELF
   const reportFor = (reporter: string) => (reporter === (input.reportedBy ?? payout) ? input.reported : undefined)
   const suite = {
-    registry: { currentEpoch: async () => input.epoch ?? 12n },
+    addresses: { kbfAuditsV2: '0x' + '0a'.repeat(20) },
+    registry: { currentEpoch: async () => input.epoch ?? 12n, moduleSlotPlusOne: async () => input.slotPlusOne ?? 1 },
     auditorRegistry: { canActAt: async () => input.canAct ?? true, payoutOfAt: async () => payout },
     agentOwners: async (ids: readonly bigint[]) => ids.map(() => input.owner ?? SELLER_OWNER),
     kbf: {
       reportRound: async () => 0n,
       reportKey: async () => '0x' + '00'.repeat(32),
+      serviceStatus: async () => ({
+        modelHash: modelHash(MODEL), verdict: VERIFIER_VERDICT.NONE, epoch: 0n, validUntilEpoch: 0n, updatedAt: 0n, diffChecks: 0,
+        ...input.serviceStatus,
+      }),
       reportOf: async (_key: string, reporter: string) => reportFor(reporter)?.verdict ?? VERIFIER_VERDICT.NONE,
       reportChecksOf: async (_key: string, reporter: string) => reportFor(reporter)?.checks ?? 0,
       simulateSubmit: async (_from: string, submit: unknown) => { submitted.push(submit) },
@@ -47,8 +55,8 @@ interface Row { agentId: string; serviceHash?: string; readings: CheckReading[];
 
 /** One model audit as `prepareModelAudits` builds it: each row on its own reference, with its own audit file. */
 function auditOf(rows: Row[]): PreparedModelAudit {
-  const results = rows.map(({ agentId, serviceHash = SERVICE_HASH, extra }) => ({
-    agentId, peerId: '0x' + '2'.repeat(40), serviceHash, service: `${MODEL}-${serviceHash.slice(2, 4)}`, auditedAt: 100, referenceId: `ref-${agentId}`,
+  const results = rows.map(({ agentId, serviceHash = SERVICE_HASH, questions, extra }) => ({
+    agentId, peerId: '0x' + '2'.repeat(40), serviceHash, service: `${MODEL}-${serviceHash.slice(2, 4)}`, verdict: questions, auditedAt: 100, referenceId: `ref-${agentId}`,
     audit: { auditId: agentId, evidencePath: `../sellers/${agentId}.json`, evidenceHash: '0x00' }, ...extra,
   })) as unknown as ModelAuditSellerResultV1[]
   const sets = results.flatMap((row) => [row, row.extension, row.extension2].filter((set) => set !== undefined))
@@ -134,9 +142,9 @@ test('v2-status names the test behind each check bit', () => {
   assert.deepEqual(describeModelChecks(), ['bit 0: the questions (kbf)', 'bit 1: the randomness check (flips)'])
 })
 
-test('an auditor the auditor registry gives no payout address reports as itself', async () => {
+test('an auditor without a separate payout address reports as itself', async () => {
   const reported = { verdict: VERIFIER_VERDICT.SAME, checks: 0 }
-  const prepared = await prepareKbfV2({ suite: fakeSuite({ payout: ZeroAddress, reportedBy: SELF, reported }).suite, self: SELF, audit: auditOf([same('7')]) })
+  const prepared = await prepareKbfV2({ suite: fakeSuite({ reportedBy: SELF, reported }).suite, self: SELF, audit: auditOf([same('7')]) })
   assert.deepEqual(prepared.dropped.map((row) => row.code), ['already-on-chain'])
 })
 
@@ -210,43 +218,130 @@ test('without a publication only the DIFFs are held: the SAMEs of the model go o
   assert.deepEqual(alreadyDiff.dropped.map((row) => [row.agentId, row.code, row.held]), [[8n, 'already-on-chain', undefined]])
 })
 
-test('a seller gets one SAME per model by the model\'s verdict, also for a service another test flagged', async () => {
-  const [low, high] = ['0x' + '0a'.repeat(32), '0x' + '0b'.repeat(32)] as [string, string]
-  const flagged = (serviceHash: string, check: 'tokens' | 'output-echo') => same('7', {
-    serviceHash, readings: [reading(check, 'flag'), reading('kbf', 'pass')], extra: { verdict: 'DIFF' },
-  })
-  const sent = async (rows: Row[], reported?: { verdict: number; checks: number }) => {
-    const prepared = await prepareKbfV2({ suite: fakeSuite(reported ? { reported } : {}).suite, self: SELF, audit: auditOf(rows) })
-    return { sent: prepared.results.map((row) => [row.agentId, row.serviceHash]), dropped: prepared.dropped.map((row) => [row.serviceHash, row.code]) }
-  }
-  // Whichever of them another test flagged, the lowest service hash is the one, as in `prepareModelAudits`.
-  for (const rows of [[same('7', { serviceHash: low }), flagged(high, 'tokens')], [flagged(low, 'output-echo'), same('7', { serviceHash: high })]]) {
-    assert.deepEqual(await sent(rows), { sent: [[7n, low]], dropped: [[high, 'one-same-per-seller']] })
-  }
-  // Once it is on chain, its sibling is never sent in its place.
-  assert.deepEqual((await sent([same('7', { serviceHash: low }), flagged(high, 'tokens')], { verdict: VERIFIER_VERDICT.SAME, checks: 0 })).sent, [])
-  // Another seller's SAME, and the same seller's DIFF on another service, are theirs.
-  assert.deepEqual((await sent([same('7', { serviceHash: low }), diff('7', { serviceHash: high }), same('8', { serviceHash: high })])).sent, [[7n, low], [7n, high], [8n, high]])
+test('nothing is sent once KBF is detached from the verification registry', async () => {
+  const original = auditOf([same('7')])
+  const prepared = await prepareKbfV2({ suite: fakeSuite().suite, self: SELF, audit: original })
+  const again = { original, results: prepared.results, guards: async () => ({}) as ModuleGuards }
+  assert.equal(await recheckKbfV2(fakeSuite().suite, SELF, prepared.audit!, again), null)
+  assert.match((await recheckKbfV2(fakeSuite({ slotPlusOne: 0 }).suite, SELF, prepared.audit!, again))!, /KBF is in no verification registry slot/)
 })
 
-test('a SAME that confirms a KBF report is the seller\'s SAME, and every confirming SAME is kept', async () => {
-  const [low, mid, high] = ['0x' + '0a'.repeat(32), '0x' + '0b'.repeat(32), '0x' + '0c'.repeat(32)] as [string, string, string]
-  const confirmingOf = (checks: CheckReading['check'][]) => ({ extra: { confirming: { checks, reportedAt: 1 } } as Partial<ModelAuditSellerResultV1> })
-  const kbfConfirming = confirmingOf(['kbf'])
-  const sent = async (rows: Row[]) => {
-    const prepared = await prepareKbfV2({ suite: fakeSuite().suite, self: SELF, audit: auditOf(rows) })
-    return { sent: prepared.results.map((row) => [row.agentId, row.serviceHash]), dropped: prepared.dropped.map((row) => [row.serviceHash, row.code]) }
-  }
-  // A KBF-confirming SAME on the higher service hash wins over a plain one, or one confirming a billing report.
-  for (const other of [same('7', { serviceHash: low }), same('7', { serviceHash: low, ...confirmingOf(['billing']) })]) {
-    assert.deepEqual(await sent([other, same('7', { serviceHash: high, ...kbfConfirming })]), { sent: [[7n, high]], dropped: [[low, 'one-same-per-seller']] })
-  }
-  // Two KBF-confirming SAMEs both go out; a lower, non-confirming third is the one dropped.
-  assert.deepEqual(await sent([same('7', { serviceHash: low }), same('7', { serviceHash: mid, ...kbfConfirming }), same('7', { serviceHash: high, ...kbfConfirming })]), {
-    sent: [[7n, mid], [7n, high]], dropped: [[low, 'one-same-per-seller']],
+test('every SAME of a seller goes out: the contract counts one bonus per model across aliases', async () => {
+  const [low, high] = ['0x' + '0a'.repeat(32), '0x' + '0b'.repeat(32)] as [string, string]
+  const bothAliases = auditOf([same('7', { serviceHash: low }), same('7', { serviceHash: high })])
+  const first = await prepareKbfV2({ suite: fakeSuite().suite, self: SELF, audit: bothAliases })
+  assert.deepEqual(first.results.map((row) => row.serviceHash), [low, high])
+
+  // One alias holds a live SAME, the other a live DIFF: the fresh SAME has to reach the DIFF to clear it.
+  const { suite } = fakeSuite()
+  ;(suite.kbf as unknown as { serviceStatus: (_id: bigint, hash: string) => Promise<unknown> }).serviceStatus = async (_id, hash) => ({
+    modelHash: modelHash(MODEL), verdict: hash === low ? VERIFIER_VERDICT.SAME : VERIFIER_VERDICT.DIFF,
+    epoch: 11n, validUntilEpoch: 13n, updatedAt: 1n, diffChecks: hash === low ? 0 : 1,
   })
-  // Without a confirming SAME, the lowest service hash as before.
-  assert.deepEqual(await sent([same('7', { serviceHash: high }), same('7', { serviceHash: low }), same('7', { serviceHash: mid })]), {
-    sent: [[7n, low]], dropped: [[high, 'one-same-per-seller'], [mid, 'one-same-per-seller']],
-  })
+  const clears = await prepareKbfV2({ suite, self: SELF, audit: bothAliases })
+  assert.deepEqual(clears.results.map((row) => [row.serviceHash, row.verdict]), [[low, VERIFIER_VERDICT.SAME], [high, VERIFIER_VERDICT.SAME]])
+  assert.deepEqual(clears.dropped, [])
 })
+
+test('a tokenizer-only DIFF whose questions failed on the auditor side is dropped rather than projected to UNDETERMINED', async () => {
+  const auditorFailure = { code: 'payment_lock_timeout', summary: 'Lock confirmation timed out', source: 'buyer', retryable: true }
+  const row: Row = {
+    agentId: '7',
+    readings: [reading('tokens', 'flag'), reading('kbf', 'inconclusive')],
+    questions: 'UNDETERMINED',
+    extra: { verdict: 'DIFF', outcomeReason: auditorFailure } as unknown as Partial<ModelAuditSellerResultV1>,
+  }
+  const prepared = await prepareKbfV2({ suite: fakeSuite().suite, self: SELF, audit: auditOf([row]) })
+  assert.equal(prepared.audit, null)
+  assert.deepEqual(prepared.results, [])
+  assert.deepEqual(prepared.dropped.map((entry) => [entry.agentId, entry.code]), [[7n, 'auditor-caused-undetermined']])
+})
+
+test('a SAME confirmation that passed only randomness never clears a live questions DIFF on-chain', async () => {
+  const liveQuestionsDiff = { verdict: VERIFIER_VERDICT.DIFF, diffChecks: QUESTIONS, validUntilEpoch: 14n }
+  // Confirmation repeated only `flips` and passed it (`verdictOf` yields SAME), without passing `kbf`.
+  const flipsOnlyPass: Row = {
+    agentId: '7',
+    readings: [reading('flips', 'pass'), reading('kbf', 'inconclusive')],
+    questions: 'UNDETERMINED',
+  }
+  const audit = auditOf([flipsOnlyPass])
+  audit.readings![resultTimeKey('7', SERVICE_HASH)]!.confirming = ['flips']
+  const blocked = await prepareKbfV2({
+    suite: fakeSuite({ serviceStatus: liveQuestionsDiff }).suite,
+    self: SELF,
+    audit,
+  })
+  assert.equal(blocked.audit, null)
+  assert.deepEqual(blocked.results, [])
+  assert.deepEqual(blocked.dropped.map((entry) => [entry.agentId, entry.code]), [[7n, 'live-diff-check-not-cleared']])
+
+  // Once `kbf` itself passes, SAME is allowed to replace the live questions DIFF.
+  const kbfPass: Row = {
+    agentId: '7',
+    readings: [reading('flips', 'pass'), reading('kbf', 'pass')],
+    questions: 'SAME',
+  }
+  const allowed = await prepareKbfV2({
+    suite: fakeSuite({ serviceStatus: liveQuestionsDiff }).suite,
+    self: SELF,
+    audit: auditOf([kbfPass]),
+  })
+  assert.deepEqual(allowed.results.map((entry) => [entry.agentId, entry.verdict]), [[7n, VERIFIER_VERDICT.SAME]])
+})
+
+test('SAME winner is selected after eligibility checks so an ineligible lower-hash SAME never blocks a publishable SAME', async () => {
+  const [low, high] = ['0x' + '0a'.repeat(32), '0x' + '0b'.repeat(32)] as [string, string]
+  const original = auditOf([same('7', { serviceHash: low }), same('7', { serviceHash: high })])
+
+  // Lower-hash service blocked by diffHold -> higher-hash SAME must win and be submitted.
+  const viaDiffHold = await prepareKbfV2({
+    suite: fakeSuite().suite,
+    self: SELF,
+    audit: original,
+    diffHold: async (_model, rows) => rows.map((row) => (row.serviceHash === low ? 'recent DIFF holds' : null)),
+  })
+  assert.deepEqual(viaDiffHold.results.map((entry) => [entry.agentId, entry.serviceHash, entry.verdict]), [[7n, high, VERIFIER_VERDICT.SAME]])
+  assert.deepEqual(viaDiffHold.dropped.map((entry) => [entry.serviceHash, entry.code]), [[low, 'diff-hold']])
+
+  // Lower-hash service blocked by sameCheck hold -> higher-hash SAME must win and be submitted.
+  const viaSameCheckHold = await prepareKbfV2({
+    suite: fakeSuite().suite,
+    self: SELF,
+    audit: original,
+    sameCheck: async (_model, rows) => rows.map((row) => (row.serviceHash === low ? { kind: 'hold', reason: 'unreadable' } : null)),
+  })
+  assert.deepEqual(viaSameCheckHold.results.map((entry) => [entry.agentId, entry.serviceHash, entry.verdict]), [[7n, high, VERIFIER_VERDICT.SAME]])
+  assert.deepEqual(viaSameCheckHold.dropped.map((entry) => [entry.serviceHash, entry.code]), [[low, 'confirmation-hold']])
+
+  // Lower-hash service blocked by live-diff-check-not-cleared -> higher-hash SAME must win and be submitted.
+  const flipsOnlyLow: Row = { agentId: '7', serviceHash: low, readings: [reading('flips', 'pass'), reading('kbf', 'inconclusive')], questions: 'UNDETERMINED' }
+  const partialDiffAudit = auditOf([flipsOnlyLow, same('7', { serviceHash: high })])
+  partialDiffAudit.readings![resultTimeKey('7', low)]!.confirming = ['flips']
+  const { suite: partialSuite } = fakeSuite()
+  ;(partialSuite.kbf as unknown as { serviceStatus: (id: bigint, hash: string) => Promise<unknown> }).serviceStatus = async (_id, hash) => (
+    hash === low
+      ? { modelHash: modelHash(MODEL), verdict: VERIFIER_VERDICT.DIFF, epoch: 12n, validUntilEpoch: 14n, updatedAt: 1n, diffChecks: QUESTIONS }
+      : { modelHash: modelHash(MODEL), verdict: VERIFIER_VERDICT.NONE, epoch: 0n, validUntilEpoch: 0n, updatedAt: 0n, diffChecks: 0 }
+  )
+  const viaLiveDiff = await prepareKbfV2({ suite: partialSuite, self: SELF, audit: partialDiffAudit })
+  assert.deepEqual(viaLiveDiff.results.map((entry) => [entry.agentId, entry.serviceHash, entry.verdict]), [[7n, high, VERIFIER_VERDICT.SAME]])
+  assert.deepEqual(viaLiveDiff.dropped.map((entry) => [entry.serviceHash, entry.code]), [[low, 'live-diff-check-not-cleared']])
+})
+
+test('published evidence records the projected KBF V2 verdict rather than a stale local verdict', async () => {
+  // Local evidence says SAME (e.g. tokenizer-only confirmation) while KBF V2 projects to DIFF.
+  const staleSame = auditOf([diff('7', { extra: { verdict: 'SAME' } })])
+  const preparedDiff = await prepareKbfV2({ suite: fakeSuite().suite, self: SELF, audit: staleSame })
+  assert.equal(preparedDiff.results[0]!.verdict, VERIFIER_VERDICT.DIFF)
+  assert.equal(preparedDiff.audit!.evidence.results[0]!.verdict, 'DIFF')
+  assert.equal(preparedDiff.audit!.evidence.results[0]!.localVerdict, 'SAME')
+
+  // Local evidence says DIFF (tokenizer-only) while KBF V2 projects to SAME.
+  const tokenizerOnly = auditOf([same('8', { readings: [reading('tokens', 'flag'), reading('kbf', 'pass')], extra: { verdict: 'DIFF' } })])
+  const preparedSame = await prepareKbfV2({ suite: fakeSuite().suite, self: SELF, audit: tokenizerOnly })
+  assert.equal(preparedSame.results[0]!.verdict, VERIFIER_VERDICT.SAME)
+  assert.equal(preparedSame.audit!.evidence.results[0]!.verdict, 'SAME')
+  assert.equal(preparedSame.audit!.evidence.results[0]!.localVerdict, 'DIFF')
+})
+

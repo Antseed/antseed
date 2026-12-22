@@ -8,10 +8,11 @@ import {
 import { auditorRotationForModel } from '../audit-assignment.js'
 import type { CheckReading } from '../audit-checks.js'
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
-import { readModuleReports } from '../module-reports.js'
+import { loadPlannerOtherOpinions, readModuleReports } from '../module-reports.js'
 import { v2BillingSource, v2ReportSource } from '../run-chain.js'
 import type { SameCheckConfirmationV1 } from '../same-check.js'
 import { prepareBilling, recheckBilling } from './billing.js'
+import { alreadyJudgedByOther } from '../third-opinion.js'
 import { prepareKbfV2, recheckKbfV2 } from './kbf-v2.js'
 import { moduleGuards } from './module-guards.js'
 import type { ModuleGuards } from './v2-common.js'
@@ -35,6 +36,10 @@ interface Chain {
   payouts: Map<string, string>
   /** The contract's report round of every service now. */
   round: bigint
+  /** Optional `AuditorRegistrySet` swap positions emitted by KBF V2. */
+  registrySwaps?: Array<{ auditorRegistry: string; blockNumber: number; logIndex: number; transactionHash: string }>
+  /** Optional `AuditorRolesSet` logs emitted by the auditor registry. */
+  roleEvents?: Array<{ auditor: string; roleMask: number; revocationNonce: bigint; blockNumber: number; logIndex: number; transactionHash: string }>
   reads: number
   fail: boolean
 }
@@ -45,12 +50,13 @@ function chainOf(overrides: Partial<Chain> = {}): { chain: Chain; suite: Verific
   const suite = {
     provider: { getBlock: async () => ({ timestamp: NOW }), getNetwork: async () => ({ chainId: 8453n }) },
     addresses: { kbfAuditsV2: '0x' + '0a'.repeat(20) },
-    registry: { currentEpoch: async () => EPOCH, latestBlockNumber: async () => 100n },
+    registry: { currentEpoch: async () => EPOCH, latestBlockNumber: async () => 100n, moduleSlotPlusOne: async () => 1 },
     firstBlockAtOrAfter: async () => 5n,
     auditorRegistry: {
       auditorsAt: async () => AUDITORS.filter((auditor) => !chain.removed.has(auditor)),
       canActAt: async (auditor: string) => !chain.removed.has(getAddress(auditor)),
       payoutOfAt: async (auditor: string) => chain.payouts.get(getAddress(auditor)) ?? auditor,
+      ...(chain.roleEvents ? { queryAuditorRolesSet: async () => chain.roleEvents! } : {}),
     },
     agentOwners: async (ids: readonly bigint[]) => ids.map(() => SELLER_OWNER),
     kbf: {
@@ -58,6 +64,7 @@ function chainOf(overrides: Partial<Chain> = {}): { chain: Chain; suite: Verific
       reportOf: async () => 0, reportChecksOf: async () => 0, serviceStatus: async () => ({ ...none, ...chain.status }),
       queryServiceAudits: async () => { chain.reads += 1; if (chain.fail) throw new Error('rpc down'); return chain.events },
       queryModelAudits: async () => [],
+      ...(chain.registrySwaps ? { queryAuditorRegistrySet: async () => chain.registrySwaps! } : {}),
     },
   } as unknown as VerificationV2Suite
   return { chain, suite }
@@ -89,6 +96,7 @@ function audit(input: { kbf?: Outcome; overhead?: Outcome } = {}): PreparedModel
   const questions = input.kbf ?? 'pass'
   const row = {
     agentId: '7', peerId: '2'.repeat(40), serviceHash: SERVICE, service: MODEL, auditedAt: NOW,
+    verdict: questions === 'flag' ? 'DIFF' : 'SAME',
     referenceId: 'ref', audit: { auditId: 'a', evidencePath: 'a.json', evidenceHash: ZeroHash },
   } as unknown as ModelAuditSellerResultV1
   const readings: CheckReading[] = [
@@ -294,4 +302,184 @@ test('billing: the last read before a send holds a row another auditor answered 
   assert.equal(await recheck(), null)
   chain.events = [report(FIRST, BILLING_VERDICT.CLEAN)]
   assert.match((await recheck())!, /already judged this epoch/)
+})
+
+test('an UNDETERMINED-only waiting turn never bypasses the prior-SAME third-opinion guard', async () => {
+  // FIRST reported UNDETERMINED (needs 2, waitingChecks = 0) and SECOND recorded SAME in the same round.
+  // THIRD is assigned to confirm the UNDETERMINED entry, but must still be blocked by third-opinion because
+  // another auditor already recorded a SAME this epoch and no DIFF check bits are pending.
+  const { suite } = chainOf({
+    events: [
+      { ...report(FIRST, VERIFIER_VERDICT.UNDETERMINED, 0), required: 2 },
+      report(SECOND, VERIFIER_VERDICT.SAME, 0),
+    ],
+  })
+  const reports = await readModuleReports(v2ReportSource(suite, EPOCH), { epoch: EPOCH, epochStartedAt: 0, now: NOW, auditor: THIRD, auditedModels: [MODEL] })
+  assert.equal(reports.pending.length, 1)
+  assert.equal(reports.pending[0]!.mine, true)
+  assert.equal(reports.pending[0]!.waitingChecks, 0)
+  const guards = await guardsOf(suite, THIRD)
+  const prepared = await prepareKbfV2({ suite, self: THIRD, audit: audit(), ...guards })
+  assert.deepEqual([prepared.audit, prepared.dropped.map((row) => row.code)], [null, ['third-opinion']])
+})
+
+test('a lone pre-swap waiting DIFF does not block a fresh first report after an auditor-registry swap, while a settled pre-swap SAME still stands', async () => {
+  const preSwapDiff = report(FIRST, VERIFIER_VERDICT.DIFF)
+  const swapEvent = {
+    auditorRegistry: getAddress('0x' + '77'.repeat(20)),
+    blockNumber: preSwapDiff.blockNumber + 1,
+    logIndex: 0,
+    transactionHash: '0x' + 'ee'.repeat(32),
+  }
+  // FIRST remains approved on the new registry, and the contract advanced reportRound to 1 on the swap.
+  const { suite: diffSwapped } = chainOf({
+    events: [preSwapDiff],
+    round: 1n,
+    registrySwaps: [swapEvent],
+  })
+  const guardsAfterSwap = await guardsOf(diffSwapped, SECOND)
+  const freshReport = await prepareKbfV2({ suite: diffSwapped, self: SECOND, audit: audit(), ...guardsAfterSwap })
+  assert.deepEqual(freshReport.dropped, [], 'pre-swap unconfirmed DIFF is retired after registry swap')
+  assert.deepEqual(freshReport.results.map((row) => row.verdict), [VERIFIER_VERDICT.SAME])
+
+  // Contrast: a SAME recorded before the swap already reached quorum (reports: 1 >= required: 1) and still stands.
+  const preSwapSame = report(FIRST, VERIFIER_VERDICT.SAME)
+  const sameSwapEvent = {
+    auditorRegistry: getAddress('0x' + '77'.repeat(20)),
+    blockNumber: preSwapSame.blockNumber + 1,
+    logIndex: 0,
+    transactionHash: '0x' + 'ef'.repeat(32),
+  }
+  const { suite: sameSwapped } = chainOf({
+    events: [preSwapSame],
+    round: 1n,
+    registrySwaps: [sameSwapEvent],
+  })
+  const blockedSame = await prepareKbfV2({ suite: sameSwapped, self: SECOND, audit: audit(), ...await guardsOf(sameSwapped, SECOND) })
+  assert.deepEqual([blockedSame.audit, blockedSame.dropped.map((row) => row.code)], [null, ['third-opinion']])
+})
+
+test('after an auditor-registry swap where the old signer is absent from the new registry, a settled recorded SAME still blocks re-audits in both planner and submit while a pre-swap waiting DIFF is retired', async () => {
+  const preSwapSame = report(FIRST, VERIFIER_VERDICT.SAME)
+  const swapEvent = {
+    auditorRegistry: getAddress('0x' + '77'.repeat(20)),
+    blockNumber: preSwapSame.blockNumber + 1,
+    logIndex: 0,
+    transactionHash: '0x' + 'fa'.repeat(32),
+  }
+  // FIRST is absent on the replacement registry (`removed: new Set([FIRST])`), but its SAME is still recorded on-chain for EPOCH.
+  const { suite: settledSuite } = chainOf({
+    events: [preSwapSame],
+    removed: new Set([FIRST]),
+    status: { modelHash: modelHash(MODEL), verdict: VERIFIER_VERDICT.SAME, epoch: EPOCH, validUntilEpoch: EPOCH + 2n, updatedAt: 100n, diffChecks: 0 },
+    round: 1n,
+    registrySwaps: [swapEvent],
+  })
+  const plannerOpinions = await loadPlannerOtherOpinions({
+    reader: v2ReportSource(settledSuite, EPOCH),
+    epoch: EPOCH,
+    epochStartedAt: 0,
+    me: SECOND,
+  })
+  assert.match(alreadyJudgedByOther(plannerOpinions, 7n, [MODEL], MODEL) ?? '', /already judged this epoch/)
+
+  const blockedSubmit = await prepareKbfV2({ suite: settledSuite, self: SECOND, audit: audit(), ...await guardsOf(settledSuite, SECOND) })
+  assert.deepEqual([blockedSubmit.audit, blockedSubmit.dropped.map((row) => row.code)], [null, ['third-opinion']])
+
+  // Contrast: a waiting DIFF (1/2) reported by FIRST before the swap (not recorded on-chain) is retired in both planner and submit.
+  const preSwapDiff = report(FIRST, VERIFIER_VERDICT.DIFF)
+  const diffSwapEvent = {
+    auditorRegistry: getAddress('0x' + '77'.repeat(20)),
+    blockNumber: preSwapDiff.blockNumber + 1,
+    logIndex: 0,
+    transactionHash: '0x' + 'fb'.repeat(32),
+  }
+  const { suite: waitingSuite } = chainOf({
+    events: [preSwapDiff],
+    removed: new Set([FIRST]),
+    round: 1n,
+    registrySwaps: [diffSwapEvent],
+  })
+  const waitingOpinions = await loadPlannerOtherOpinions({
+    reader: v2ReportSource(waitingSuite, EPOCH),
+    epoch: EPOCH,
+    epochStartedAt: 0,
+    me: SECOND,
+  })
+  assert.equal(alreadyJudgedByOther(waitingOpinions, 7n, [MODEL], MODEL), null)
+  const freshSubmit = await prepareKbfV2({ suite: waitingSuite, self: SECOND, audit: audit(), ...await guardsOf(waitingSuite, SECOND) })
+  assert.deepEqual(freshSubmit.dropped, [])
+  assert.deepEqual(freshSubmit.results.map((row) => row.verdict), [VERIFIER_VERDICT.SAME])
+})
+
+test('a role revocation of an unrelated auditor retires an approved auditor\'s waiting DIFF in planner, pending confirmations, and submit', async () => {
+  const waitingDiff = report(FIRST, VERIFIER_VERDICT.DIFF)
+  const unrelatedRevocation = {
+    auditor: THIRD,
+    roleMask: 0,
+    revocationNonce: 1n,
+    blockNumber: waitingDiff.blockNumber + 1,
+    logIndex: 0,
+    transactionHash: '0x' + 'fc'.repeat(32),
+  }
+  // FIRST still holds ROLE_KBF; THIRD lost its role, bumping revocationNonce and invalidating open rounds.
+  const { suite } = chainOf({
+    events: [waitingDiff],
+    removed: new Set([THIRD]),
+    round: 1n,
+    roleEvents: [unrelatedRevocation],
+  })
+  const source = v2ReportSource(suite, EPOCH)
+  const reports = await readModuleReports(source, { epoch: EPOCH, epochStartedAt: 0, now: NOW, auditor: SECOND, auditedModels: [MODEL] })
+  assert.deepEqual(reports.pending, [], 'pre-revocation waiting DIFF has no confirmation turn in the new round')
+
+  const plannerOpinions = await loadPlannerOtherOpinions({
+    reader: source,
+    epoch: EPOCH,
+    epochStartedAt: 0,
+    me: SECOND,
+  })
+  assert.equal(alreadyJudgedByOther(plannerOpinions, 7n, [MODEL], MODEL), null, 'planner treats the seller as unjudged in the new round')
+
+  const freshSubmit = await prepareKbfV2({ suite, self: SECOND, audit: audit(), ...await guardsOf(suite, SECOND) })
+  assert.deepEqual(freshSubmit.dropped, [], 'submit accepts a fresh audit in the new round')
+  assert.deepEqual(freshSubmit.results.map((row) => row.verdict), [VERIFIER_VERDICT.SAME])
+})
+
+test('a confirmation whose waiting DIFF was retired never goes out as a first look', async () => {
+  const waiting = report(FIRST, VERIFIER_VERDICT.DIFF)
+  // Made to repeat FIRST's questions, which passed here; the randomness check flagged by itself. A confirmation keeps only
+  // the checks it repeats, so this projects to SAME, which as a first look it would not be.
+  const confirmation = audit()
+  const [row] = confirmation.evidence.results
+  row!.confirming = { checks: ['kbf'], reportedAt: 1 }
+  const read = confirmation.readings![resultTimeKey(7n, SERVICE)]!
+  read.confirming = ['kbf']
+  read.readings.push({ check: 'flips', subject: 'model', outcome: 'flag' })
+  const at = { blockNumber: waiting.blockNumber + 1, logIndex: 0, transactionHash: '0x' + 'ab'.repeat(32) }
+  const retired = {
+    'the registry was swapped': { events: [waiting], round: 1n, registrySwaps: [{ auditorRegistry: getAddress('0x' + '77'.repeat(20)), ...at }] },
+    'its auditor was revoked': { events: [waiting], round: 1n, removed: new Set([FIRST]), roleEvents: [{ auditor: FIRST, roleMask: 0, revocationNonce: 1n, ...at }] },
+    'only the round moved on': { events: [waiting], round: 1n },
+  }
+  for (const [name, chain] of Object.entries(retired)) {
+    const { suite } = chainOf(chain)
+    const { sameCheck } = await guardsOf(suite, SECOND)
+    const prepared = await prepareKbfV2({ suite, self: SECOND, audit: confirmation, sameCheck })
+    assert.deepEqual([prepared.audit, prepared.dropped.map((entry) => entry.code)], [null, ['confirms-another-report']], name)
+    // A real first look of the same seller still goes out.
+    const first = await prepareKbfV2({ suite, self: SECOND, audit: audit(), sameCheck })
+    assert.deepEqual(first.results.map((result) => result.verdict), [VERIFIER_VERDICT.SAME], name)
+  }
+})
+
+test('a revoked auditor\'s SAME that a DIFF replaced on chain is no opinion any more, so the other check gets its confirmer', async () => {
+  const { suite } = chainOf({
+    events: [report(FIRST, VERIFIER_VERDICT.SAME), report(SECOND, VERIFIER_VERDICT.DIFF, 2)],
+    removed: new Set([FIRST]),
+    status: { modelHash: modelHash(MODEL), verdict: VERIFIER_VERDICT.DIFF, epoch: EPOCH, validUntilEpoch: EPOCH + 2n, updatedAt: 100n, diffChecks: 1 },
+  })
+  const reports = await readModuleReports(v2ReportSource(suite, EPOCH), { epoch: EPOCH, epochStartedAt: 0, now: NOW, auditor: THIRD, auditedModels: [MODEL] })
+  assert.deepEqual(reports.opinionEvents!.map((event) => event.auditor), [SECOND])
+  assert.deepEqual(reports.pending.map((entry) => entry.mine), [true])
 })

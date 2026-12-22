@@ -819,8 +819,8 @@ than a DIFF change that started a new report round. Re-running is safe: a ledger
 transaction re-sends the same evidence, and models already recorded on-chain are
 skipped. A seller service's SAME or DIFF verdict counts
 through the next epoch and then drops out on its own. One report records a SAME;
-a DIFF needs two auditors that flag the same check. An UNDETERMINED needs two
-reports: it clears a SAME and its bonus, but never a DIFF that still counts.
+a DIFF needs two auditors that flag the same check. An UNDETERMINED needs one
+report: it clears a SAME and its bonus, but never a DIFF that still counts.
 One SAME report replaces a DIFF that still counts, so the CLI holds a recorded
 DIFF: it sends no SAME or UNDETERMINED for that service in the next epoch.
 Billing works much the same way: a FAULT needs two auditors that flag the same
@@ -867,16 +867,12 @@ so the auditor key can claim for a separate wallet (`claimAuditorRewardFor`). On
 per-auditor cap (20% by default); the rest of a capped reward goes to the emissions
 reserve in the same claim.
 
-`verifier duties` records the current epoch's first block on `AntseedEpochBoundaries`,
-where it is configured, and settles the budget of an epoch in which no audit earned credits.
-Anyone may do both, so the auditors take turns: the CLI sends the transaction only when it is this
-auditor's turn, and `--force` sends it anyway. `verifier watch` runs it at every tick
-that submits. `verifier rewards --epochs <list> --settle` settles the listed epochs.
-
-`verifier epoch record [--epoch <n>] [--force]` records only the first block. It can be
-proven for about 27 minutes after the epoch starts, so the turns change at 13 and 20
-minutes. `verifier epoch show [--epoch <n>]` prints an epoch's start time and recorded
-first block.
+`verifier epoch record [--epoch <n>] [--force]` records the current epoch's first block on
+`AntseedEpochBoundaries`, where it is configured. Anyone may do it, so the auditors take
+turns: the CLI sends the transaction only when it is this auditor's turn, and `--force`
+sends it anyway. A first block can be proven for about 27 minutes after the epoch starts, so
+the turns change at 13 and 20 minutes. `verifier watch` does it at every tick that submits.
+`verifier epoch show [--epoch <n>]` prints an epoch's start time and recorded first block.
 
 `verifier profile` shows your public auditor profile on the auditor registry;
 `--name`, `--icon` and `--url` set it (each flag replaces its field, `""` clears

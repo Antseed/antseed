@@ -9,26 +9,26 @@ import { AntseedVerificationRegistry } from "../../../verification/AntseedVerifi
 import { AntseedVerificationRewards } from "../../../verification/AntseedVerificationRewards.sol";
 import { AntseedBillingAudits } from "../../../verification/modules/AntseedBillingAudits.sol";
 
-/// @notice M007: adds billing audits to the V2 verification core M005 deployed. From `VERIFICATION_OWNER`
+/// @notice M008: adds billing audits to the V2 verification core M006 deployed. From `VERIFICATION_OWNER`
 ///         at `BILLING_DEPLOYMENT_NONCE`, in order:
 ///         N   `AntseedEpochBoundaries(emissionsGate, blockhashStore)`
 ///         N+1 `AntseedBillingAudits(auditorRegistry, rewards, sellerPools, identityRegistry, owner)`
-///         then, in the same broadcast, the wiring: billing allowed to credit the one shared rewards pool M005
+///         then, in the same broadcast, the wiring: billing allowed to credit the one shared rewards pool M006
 ///         started, then billing in slot 2 of the verification registry, and the optional auditor roles.
-///         Every setting is logged as set, in place or kept. Nothing M005 deployed or wired is changed.
+///         Every setting is logged as set, in place or kept. Nothing M006 deployed or wired is changed.
 ///         Resumable with the ORIGINAL N: deploys whose predicted address has code are skipped, and a
-///         nonce just past an earlier M007 deployment is refused. Filling slot 2 is the commit point: billing
+///         nonce just past an earlier M008 deployment is refused. Filling slot 2 is the commit point: billing
 ///         is allowed on the rewards contract only while the slot is still empty, right before it is set, so
 ///         an interrupted broadcast finishes both on resume, and a re-run after the slot is set never allows
 ///         again an audit the owner stopped. Roles are only added while the auditor registry's
 ///         `revocationNonce` is still `BILLING_BOOTSTRAP_REVOCATION_NONCE`, so a re-run keeps every value the
 ///         owner set after the deployment. That nonce is 0 by default; the runner pins the value it found at the
 ///         first run.
-contract M007DeployBillingAudits is Script {
+contract M008DeployBillingAudits is Script {
     uint256 public constant BASE_MAINNET_CHAIN_ID = 8453;
-    /// @notice How many contracts M007 deploys, from nonce N.
+    /// @notice How many contracts M008 deploys, from nonce N.
     uint256 public constant CONTRACT_COUNT = 2;
-    /// @notice How many nonces before N are searched for an earlier M007 deployment: its two creates and
+    /// @notice How many nonces before N are searched for an earlier M008 deployment: its two creates and
     ///         the wiring a broadcast sends after them.
     uint256 public constant EARLIER_DEPLOYMENT_LOOKBACK = 64;
 
@@ -86,7 +86,7 @@ contract M007DeployBillingAudits is Script {
         g.canRevokeBonuses = true;
     }
 
-    /// @notice The two CREATE addresses M007 deploys to, in deployment order.
+    /// @notice The two CREATE addresses M008 deploys to, in deployment order.
     function predict(Config memory config) public pure returns (address[2] memory addresses) {
         for (uint256 i; i < CONTRACT_COUNT; ++i) {
             addresses[i] = vm.computeCreateAddress(config.owner, config.deploymentNonce + i);
@@ -106,7 +106,7 @@ contract M007DeployBillingAudits is Script {
         if (p[0].code.length == 0) {
             _expectNonce(config, 0);
             require(
-                address(new AntseedEpochBoundaries(gate, config.blockhashStore)) == p[0], "M007: unexpected address"
+                address(new AntseedEpochBoundaries(gate, config.blockhashStore)) == p[0], "M008: unexpected address"
             );
         }
         if (p[1].code.length == 0) {
@@ -121,7 +121,7 @@ contract M007DeployBillingAudits is Script {
                         config.owner
                     )
                 ) == p[1],
-                "M007: unexpected address"
+                "M008: unexpected address"
             );
         }
 
@@ -150,15 +150,15 @@ contract M007DeployBillingAudits is Script {
         if (current == address(0)) {
             if (!rewards.isAudit(module)) {
                 rewards.setAudit(module, true);
-                console2.log("M007 rewards billing audit: allowed");
+                console2.log("M008 rewards billing audit: allowed");
             } else {
-                console2.log("M007 rewards billing audit: in place");
+                console2.log("M008 rewards billing audit: in place");
             }
             registry.setModule(BILLING_SLOT, module, g);
-            require(_slotMatches(registry, module, g), "M007: slot not set");
+            require(_slotMatches(registry, module, g), "M008: slot not set");
             action = "set";
         } else {
-            console2.log("M007 rewards billing audit: kept, allowed:", rewards.isAudit(module));
+            console2.log("M008 rewards billing audit: kept, allowed:", rewards.isAudit(module));
             if (_slotMatches(registry, module, g)) action = "in place";
             else if (current == module) action = "kept (changed after the deployment)";
             else action = "kept (holds another module)";
@@ -175,7 +175,7 @@ contract M007DeployBillingAudits is Script {
         uint256 revocationNonce = auditorRegistry.revocationNonce();
         if (revocationNonce != config.bootstrapRevocationNonce) {
             console2.log(
-                "M007 auditors: grants skipped, the auditor registry's revocation nonce is not the bootstrap one:",
+                "M008 auditors: grants skipped, the auditor registry's revocation nonce is not the bootstrap one:",
                 revocationNonce,
                 config.bootstrapRevocationNonce
             );
@@ -187,9 +187,9 @@ contract M007DeployBillingAudits is Script {
             uint32 roles = auditorRegistry.roles(auditor);
             if (roles & role == 0) {
                 auditorRegistry.setAuditorRoles(auditor, roles | role);
-                console2.log("M007 auditor approved for billing, roles:", auditor, uint256(roles | role));
+                console2.log("M008 auditor approved for billing, roles:", auditor, uint256(roles | role));
             } else {
-                console2.log("M007 auditor kept, roles:", auditor, uint256(roles));
+                console2.log("M008 auditor kept, roles:", auditor, uint256(roles));
             }
         }
     }
@@ -199,27 +199,27 @@ contract M007DeployBillingAudits is Script {
     // ═══════════════════════════════════════════════════════════════════
 
     function _check(Config memory config, Deployment memory d, address gate) private view {
-        require(address(d.boundaries.emissionsGate()) == gate, "M007: wrong boundaries gate");
-        require(d.boundaries.blockhashStore() == config.blockhashStore, "M007: wrong boundaries blockhash store");
+        require(address(d.boundaries.emissionsGate()) == gate, "M008: wrong boundaries gate");
+        require(d.boundaries.blockhashStore() == config.blockhashStore, "M008: wrong boundaries blockhash store");
 
-        require(address(d.billing.auditorRegistry()) == config.auditorRegistry, "M007: wrong billing auditor registry");
-        require(d.billing.emissionsGate() == gate, "M007: wrong billing gate");
-        require(address(d.billing.rewards()) == config.rewards, "M007: wrong billing rewards");
-        require(address(d.billing.sellerPools()) == config.sellerPools, "M007: wrong billing seller pools");
+        require(address(d.billing.auditorRegistry()) == config.auditorRegistry, "M008: wrong billing auditor registry");
+        require(d.billing.emissionsGate() == gate, "M008: wrong billing gate");
+        require(address(d.billing.rewards()) == config.rewards, "M008: wrong billing rewards");
+        require(address(d.billing.sellerPools()) == config.sellerPools, "M008: wrong billing seller pools");
         require(
-            address(d.billing.identityRegistry()) == config.identityRegistry, "M007: wrong billing identity registry"
+            address(d.billing.identityRegistry()) == config.identityRegistry, "M008: wrong billing identity registry"
         );
         _checkOwner(address(d.billing), config.owner);
         require(
             AntseedVerificationRegistry(config.verificationRegistry).moduleSlot(BILLING_SLOT).module
                 == address(d.billing),
-            "M007: slot 2 holds another module"
+            "M008: slot 2 holds another module"
         );
     }
 
     function _checkOwner(address target, address owner) private view {
-        require(AntseedVerificationRegistry(target).owner() == owner, "M007: wrong owner");
-        require(AntseedVerificationRegistry(target).pendingOwner() == address(0), "M007: pending ownership transfer");
+        require(AntseedVerificationRegistry(target).owner() == owner, "M008: wrong owner");
+        require(AntseedVerificationRegistry(target).pendingOwner() == address(0), "M008: pending ownership transfer");
     }
 
     function _slotMatches(
@@ -233,7 +233,7 @@ contract M007DeployBillingAudits is Script {
             && s.maxBuyerBonusBps == g.maxBuyerBonusBps && s.canRevokeBonuses == g.canRevokeBonuses;
     }
 
-    /// @dev A nonce that lands just after an earlier M007 deployment from the same owner (the operator
+    /// @dev A nonce that lands just after an earlier M008 deployment from the same owner (the operator
     ///      re-ran with the then-current nonce instead of the original N) would deploy a second set. Epoch
     ///      boundaries of this gate in the `EARLIER_DEPLOYMENT_LOOKBACK` nonces before N mark that set; they
     ///      are the first contract of a set, so their nonce is where the set starts.
@@ -243,7 +243,7 @@ contract M007DeployBillingAudits is Script {
             if (_isEpochBoundaries(vm.computeCreateAddress(config.owner, nonce), gate)) {
                 revert(
                     string.concat(
-                        "M007: an M007 deployment already starts at nonce ",
+                        "M008: an M008 deployment already starts at nonce ",
                         vm.toString(nonce),
                         "; resume it with BILLING_DEPLOYMENT_NONCE=",
                         vm.toString(nonce)
@@ -268,48 +268,48 @@ contract M007DeployBillingAudits is Script {
     function _validateFirstWiring(Config memory config) private view {
         require(
             AntseedVerificationRegistry(config.verificationRegistry).moduleSlot(BILLING_SLOT).module == address(0),
-            "M007: slot 2 already holds a module"
+            "M008: slot 2 already holds a module"
         );
     }
 
     function _expectNonce(Config memory config, uint256 offset) private view {
-        require(vm.getNonce(config.owner) == config.deploymentNonce + offset, "M007: deployment nonce changed");
+        require(vm.getNonce(config.owner) == config.deploymentNonce + offset, "M008: deployment nonce changed");
     }
 
     function _validate(Config memory config) private view {
-        require(block.chainid == config.chainId, "M007: wrong chain");
-        require(config.owner != address(0), "M007: missing owner");
-        require(config.auditorRegistry.code.length > 0, "M007: missing auditor registry");
-        require(config.verificationRegistry.code.length > 0, "M007: missing verification registry");
-        require(config.rewards.code.length > 0, "M007: missing verification rewards");
-        require(config.sellerPools.code.length > 0, "M007: missing seller pools");
-        require(config.identityRegistry.code.length > 0, "M007: missing identity registry");
+        require(block.chainid == config.chainId, "M008: wrong chain");
+        require(config.owner != address(0), "M008: missing owner");
+        require(config.auditorRegistry.code.length > 0, "M008: missing auditor registry");
+        require(config.verificationRegistry.code.length > 0, "M008: missing verification registry");
+        require(config.rewards.code.length > 0, "M008: missing verification rewards");
+        require(config.sellerPools.code.length > 0, "M008: missing seller pools");
+        require(config.identityRegistry.code.length > 0, "M008: missing identity registry");
 
         AntseedVerificationRegistry registry = AntseedVerificationRegistry(config.verificationRegistry);
         AntseedVerificationRewards rewards = AntseedVerificationRewards(config.rewards);
         address gate = registry.emissionsGate();
-        require(address(registry.sellerPools()) == config.sellerPools, "M007: wrong seller pools");
+        require(address(registry.sellerPools()) == config.sellerPools, "M008: wrong seller pools");
         require(
             address(AntseedAuditorRegistry(config.auditorRegistry).emissionsGate()) == gate,
-            "M007: wrong auditor registry gate"
+            "M008: wrong auditor registry gate"
         );
-        require(address(rewards.emissionsGate()) == gate, "M007: wrong rewards gate");
+        require(address(rewards.emissionsGate()) == gate, "M008: wrong rewards gate");
         _checkOwner(config.auditorRegistry, config.owner);
         _checkOwner(config.verificationRegistry, config.owner);
         _checkOwner(config.rewards, config.owner);
 
         require(
             config.blockhashStore == address(0) || config.blockhashStore.code.length > 0,
-            "M007: missing blockhash store"
+            "M008: missing blockhash store"
         );
         require(
             config.chainId != BASE_MAINNET_CHAIN_ID || config.blockhashStore != address(0)
                 || config.allowNoBlockhashStore,
-            "M007: Base mainnet needs EPOCH_BOUNDARIES_BLOCKHASH_STORE (or EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE=true)"
+            "M008: Base mainnet needs EPOCH_BOUNDARIES_BLOCKHASH_STORE (or EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE=true)"
         );
 
         for (uint256 i; i < config.auditors.length; ++i) {
-            require(config.auditors[i] != address(0), "M007: zero auditor");
+            require(config.auditors[i] != address(0), "M008: zero auditor");
         }
     }
 
@@ -318,14 +318,14 @@ contract M007DeployBillingAudits is Script {
     // ═══════════════════════════════════════════════════════════════════
 
     function _logPlan(Config memory config, address[2] memory p) private view {
-        console2.log("M007 owner:", config.owner);
-        console2.log("M007 deployment nonce N:", config.deploymentNonce);
-        console2.log("M007 epoch boundaries block hash store:", config.blockhashStore);
+        console2.log("M008 owner:", config.owner);
+        console2.log("M008 deployment nonce N:", config.deploymentNonce);
+        console2.log("M008 epoch boundaries block hash store:", config.blockhashStore);
         string[2] memory names = [string("AntseedEpochBoundaries"), "AntseedBillingAudits"];
         for (uint256 i; i < CONTRACT_COUNT; ++i) {
             console2.log(
                 string.concat(
-                    "M007 N+",
+                    "M008 N+",
                     vm.toString(i),
                     " ",
                     names[i],
@@ -341,7 +341,7 @@ contract M007DeployBillingAudits is Script {
         AntseedVerificationRegistry.ModuleSlot memory s = registry.moduleSlot(BILLING_SLOT);
         console2.log(
             string.concat(
-                "M007 slot 2 billing: ",
+                "M008 slot 2 billing: ",
                 action,
                 "; enabled=",
                 vm.toString(s.enabled),

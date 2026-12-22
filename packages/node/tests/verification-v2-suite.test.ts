@@ -57,7 +57,7 @@ const IFACES = {
 };
 type Answers = { [K in keyof typeof IFACES]: Record<string, unknown[]> };
 
-/** One deployment, wired as M005 leaves it. */
+/** One deployment, wired as M006 leaves it. */
 const wired = (): Answers => ({
   auditorRegistry: { emissionsGate: [GATE] },
   verificationRegistry: { emissionsGate: [GATE], moduleSlotPlusOne: [1] },
@@ -143,23 +143,121 @@ describe('VerificationV2Suite', () => {
     await expect(suite.assertWiring()).resolves.toBeUndefined();
   });
 
+  it('allows reward wiring checks even after KBF is detached from the registry', async () => {
+    const answers = wired();
+    answers.verificationRegistry.moduleSlotPlusOne = [0];
+    const { suite } = stubbedSuite(answers);
+    await expect(suite.assertWiring()).rejects.toThrow(VerificationV2WiringError);
+    await expect(suite.assertRewardsWiring()).resolves.toBeUndefined();
+  });
+
+  it('follows KBF onto a swapped auditor registry that shares the same emissions gate', async () => {
+    const swapped = address('f1');
+    const answers = wired();
+    answers.kbfAuditsV2.auditorRegistry = [swapped];
+    const { suite, call } = stubbedSuite(answers);
+    const base = call.getMockImplementation()!;
+    call.mockImplementation(async (tx) => {
+      if (String(tx.to) === swapped) {
+        const parsed = IFACES.auditorRegistry.parseTransaction({ data: tx.data! })!;
+        if (parsed.name === 'emissionsGate') return IFACES.auditorRegistry.encodeFunctionResult(parsed.fragment, [GATE]);
+      }
+      return base(tx);
+    });
+    await expect(suite.assertWiring()).resolves.toBeUndefined();
+    expect(suite.auditorRegistry.contractAddress).toBe(swapped);
+  });
+
+  it('follows a swapped auditor registry in assertRewardsWiring even when KBF is detached from its slot', async () => {
+    const swapped = address('f2');
+    const answers = wired();
+    answers.verificationRegistry.moduleSlotPlusOne = [0];
+    answers.kbfAuditsV2.auditorRegistry = [swapped];
+    const { suite, call } = stubbedSuite(answers);
+    const base = call.getMockImplementation()!;
+    call.mockImplementation(async (tx) => {
+      if (String(tx.to) === swapped) {
+        const parsed = IFACES.auditorRegistry.parseTransaction({ data: tx.data! })!;
+        if (parsed.name === 'emissionsGate') return IFACES.auditorRegistry.encodeFunctionResult(parsed.fragment, [GATE]);
+      }
+      return base(tx);
+    });
+    await expect(suite.assertRewardsWiring()).resolves.toBeUndefined();
+    expect(suite.auditorRegistry.contractAddress).toBe(swapped);
+  });
+
+  it('refreshes the adopted auditor registry after a live KBF swap and after swapping back', async () => {
+    const swapped = address('f3');
+    const badGateRegistry = address('f4');
+    const auditorA = address('c1');
+    const auditorB = address('c2');
+    const answers = wired();
+    const { suite, call } = stubbedSuite(answers);
+    const base = call.getMockImplementation()!;
+    call.mockImplementation(async (tx) => {
+      const target = String(tx.to);
+      if (target === ADDRESSES.auditorRegistry || target === swapped || target === badGateRegistry) {
+        const parsed = IFACES.auditorRegistry.parseTransaction({ data: tx.data! })!;
+        if (parsed.name === 'emissionsGate') {
+          return IFACES.auditorRegistry.encodeFunctionResult(parsed.fragment, [target === badGateRegistry ? OTHER : GATE]);
+        }
+        if (parsed.name === 'canActAt') {
+          const who = getAddress(String(parsed.args[0]));
+          const allowed = target === swapped ? who === auditorB : who === auditorA;
+          return IFACES.auditorRegistry.encodeFunctionResult(parsed.fragment, [allowed]);
+        }
+      }
+      return base(tx);
+    });
+
+    // Initial wiring validates on configured registry A (auditorA allowed, auditorB not).
+    await expect(suite.assertWiring()).resolves.toBeUndefined();
+    expect(suite.auditorRegistry.contractAddress).toBe(ADDRESSES.auditorRegistry);
+    expect(await suite.auditorRegistry.canActAt(auditorA, 1n, AUDITOR_ROLE.KBF)).toBe(true);
+    expect(await suite.auditorRegistry.canActAt(auditorB, 1n, AUDITOR_ROLE.KBF)).toBe(false);
+
+    // KBF swaps live to registry B (auditorA revoked, auditorB allowed).
+    answers.kbfAuditsV2.auditorRegistry = [swapped];
+    await suite.refreshAuditorRegistry();
+    expect(suite.auditorRegistry.contractAddress).toBe(swapped);
+    expect(await suite.auditorRegistry.canActAt(auditorA, 1n, AUDITOR_ROLE.KBF)).toBe(false);
+    expect(await suite.auditorRegistry.canActAt(auditorB, 1n, AUDITOR_ROLE.KBF)).toBe(true);
+
+    // Rejects a swap to a registry bound to another emissions gate while preserving the prior client.
+    answers.kbfAuditsV2.auditorRegistry = [badGateRegistry];
+    await expect(suite.refreshAuditorRegistry()).rejects.toThrow(VerificationV2WiringError);
+    expect(suite.auditorRegistry.contractAddress).toBe(swapped);
+
+    // Swapping back to configured registry A restores A cleanly.
+    answers.kbfAuditsV2.auditorRegistry = [ADDRESSES.auditorRegistry];
+    await suite.refreshAuditorRegistry();
+    expect(suite.auditorRegistry.contractAddress).toBe(ADDRESSES.auditorRegistry);
+    expect(await suite.auditorRegistry.canActAt(auditorA, 1n, AUDITOR_ROLE.KBF)).toBe(true);
+    expect(await suite.auditorRegistry.canActAt(auditorB, 1n, AUDITOR_ROLE.KBF)).toBe(false);
+  });
+
   it('refuses a missing address', () => {
     expect(() => new VerificationV2Suite({ ...RPC, addresses: { ...ADDRESSES, kbfAuditsV2: '' } })).toThrow(/kbfAuditsV2 is missing/);
   });
 
-  it('resolves agent owners in the identity registry KBF names, keeping a failed read in its place', async () => {
+  it('resolves agent owners in the identity registry KBF names, preserving large bigint IDs', async () => {
     const { suite, call } = stubbedSuite(wired());
     const answerKbf = call.getMockImplementation()!;
     const identity = new Interface(['function ownerOf(uint256 agentId) view returns (address)']);
+    const hugeId = (1n << 80n) + 7n;
+    const seen: bigint[] = [];
     call.mockImplementation(async (tx) => {
       if (String(tx.to) !== IDENTITY) return answerKbf(tx);
       const [agentId] = identity.decodeFunctionData('ownerOf', tx.data!);
+      seen.push(agentId);
       if (agentId === 2n) throw new Error('unknown agent');
       return identity.encodeFunctionResult('ownerOf', [OTHER]);
     });
-    const owners = await suite.agentOwners([1, 2n]);
+    const owners = await suite.agentOwners([1, 2n, hugeId]);
     expect(owners[0]).toBe(OTHER);
     expect(owners[1]).toBeInstanceOf(Error);
+    expect(owners[2]).toBe(OTHER);
+    expect(seen).toContain(hugeId);
     await expect(suite.agentOwner(2)).rejects.toThrow();
   });
 });
@@ -415,12 +513,10 @@ describe('V2 client writes', () => {
     await rewards.setAudit(signer, OTHER, false);
     await rewards.claimAuditorReward(signer, 3);
     await rewards.claimAuditorRewardFor(signer, 4n, GATE);
-    await rewards.settleEpochRemainder(signer, 3);
     expect(rewardsWrites).toEqual([
       { name: 'setAudit', args: [OTHER, false] },
       { name: 'claimAuditorReward', args: [3n] },
       { name: 'claimAuditorRewardFor', args: [4n, GATE] },
-      { name: 'settleEpochRemainder', args: [3n] },
     ]);
     const kbfWrites = recordWrites(kbf);
     await kbf.setAuditorRegistry(signer, OTHER);
@@ -628,5 +724,12 @@ describe('VerificationV2Suite.firstBlockAtOrAfter', () => {
     expect(await suite.firstBlockAtOrAfter(1200n)).toBe(20n);
     expect(await suite.firstBlockAtOrAfter(1201n)).toBeNull();
     expect(await suite.firstBlockAtOrAfter(1055n, 21)).toBeNull();
+  });
+
+  it('throws when the chain head block is unavailable instead of returning null', async () => {
+    const suite = new VerificationV2Suite({ ...RPC, addresses: ADDRESSES });
+    vi.spyOn(suite.provider, 'getBlockNumber').mockResolvedValue(20);
+    vi.spyOn(suite.provider, 'getBlock').mockResolvedValue(null);
+    await expect(suite.firstBlockAtOrAfter(1000n)).rejects.toThrow(/block 20 .* unavailable/);
   });
 });

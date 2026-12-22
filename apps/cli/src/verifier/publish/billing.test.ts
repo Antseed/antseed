@@ -1,15 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { ZeroAddress, getAddress } from 'ethers'
+import { getAddress } from 'ethers'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import {
-  AUDITOR_ROLE, BILLING_CHECK, BILLING_MAX_RESULTS, BILLING_VERDICT, billingFlag, modelHash,
+  AUDITOR_ROLE, BILLING_CHECK, BILLING_VERDICT, billingFlag, modelHash,
   type BillingCheckConfig, type BillingServiceResult, type VerificationV2Suite,
 } from '@antseed/node/payments'
 import type { AuditCheckId, CheckReading } from '../audit-checks.js'
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit, type ResultReadings } from '../model-audit.js'
-import { describeChecks, prepareBilling, recheckBilling, sendBilling, splitBillingAudit } from './billing.js'
-import { PINATA_MAX_MULTIPART_FILES } from '../ipfs-publication.js'
+import { describeChecks, prepareBilling, recheckBilling, sendBilling } from './billing.js'
 import { decide, type FirstFlag } from '../same-check.js'
 import type { ModuleGuards } from './v2-common.js'
 
@@ -132,8 +131,8 @@ test('the payout address is the voter: a sibling key\'s report is already on cha
   const sibling = await prepare([fault('7')], { payout: PAYOUT, reported })
   assert.deepEqual([sibling.audit, codes(sibling)], [null, [[7n, 'already-on-chain']]])
   assert.equal((await prepare([fault('7')], { payout: PAYOUT, reportedBy: SELF, reported })).results.length, 1)
-  // Without a payout address the key reports as itself.
-  assert.deepEqual(codes(await prepare([fault('7')], { payout: ZeroAddress, reportedBy: SELF, reported })), [[7n, 'already-on-chain']])
+  // Without a payout address the registry answers with the key itself.
+  assert.deepEqual(codes(await prepare([fault('7')], { payout: SELF, reportedBy: SELF, reported })), [[7n, 'already-on-chain']])
 })
 
 test('the same verdict with other check bits goes out again', async () => {
@@ -183,49 +182,6 @@ test('without a publication only the FAULTs are held, after the guards have judg
   assert.deepEqual(reported.dropped.map((row) => [row.code, row.held]), [['already-on-chain', undefined]])
   const third = await prepare([fault('8')], {}, { allowFault: false, thirdOpinion: async () => ['judged by two others'] })
   assert.deepEqual(codes(third), [[8n, 'third-opinion']])
-})
-
-test('rows past the contract\'s limit go out in chunks, each an audit of its own with exactly its rows', async () => {
-  const total = BILLING_MAX_RESULTS + 1
-  const prepared = await prepare(Array.from({ length: total }, (_, index) => clean(String(1_000 + index))))
-  assert.equal(prepared.results.length, total)
-  const chunks = splitBillingAudit(prepared.audit!, prepared.results)
-  assert.deepEqual(chunks.map((chunk) => chunk.results.length), [BILLING_MAX_RESULTS, 1])
-  for (const { audit, results } of chunks) {
-    const ids = results.map((row) => row.agentId.toString())
-    assert.deepEqual(audit.evidence.results.map((row) => row.agentId), ids)
-    assert.deepEqual(audit.results.map((row) => row.agentId.toString()), ids)
-    assert.equal(audit.auditEvidencePaths.length, ids.length)
-    assert.equal(audit.evidenceHash, canonicalHashBytes32(audit.evidence))
-  }
-  assert.deepEqual(chunks.map((chunk) => chunk.audit.evidence.billingChunk), [{ chunk: 1, chunkCount: 2 }, { chunk: 2, chunkCount: 2 }])
-  for (const field of ['key', 'evidencePath', 'evidenceHash'] as const) assert.equal(new Set(chunks.map((chunk) => chunk.audit[field])).size, 2, field)
-  assert.equal(new Set(chunks.flatMap((chunk) => chunk.results.map((row) => row.agentId))).size, total)
-  // An audit that fits is left as it is.
-  const one = await prepare([clean('7')])
-  assert.equal(splitBillingAudit(one.audit!, one.results)[0]!.audit, one.audit)
-})
-
-test('chunks also keep to the files one upload takes: each row\'s evidence files and references, the reference exchanges and the audit\'s own two', async () => {
-  const files = (audit: PreparedModelAudit) => 2 + new Set([
-    ...audit.auditEvidencePaths, ...audit.references.map((entry) => entry.path), ...audit.referenceEvidence.map((entry) => entry.path),
-  ]).size
-  const prepared = await prepare(Array.from({ length: 100 }, (_, index) => clean(String(1_000 + index))))
-  const audit = { ...prepared.audit!, referenceEvidence: ['a', 'b', 'c'].map((name) => ({ sourcePath: name, path: `/evidence/run/reference-evidence/${name}.json` })) }
-  // Every row has an audit file and a reference of its own: 100 rows are 205 files, over the 150 of one upload.
-  assert.equal(files(audit), 205)
-  const chunks = splitBillingAudit(audit, prepared.results, { maxFiles: PINATA_MAX_MULTIPART_FILES })
-  assert.deepEqual(chunks.map((chunk) => chunk.results.length), [72, 28])
-  for (const chunk of chunks) assert.ok(files(chunk.audit) <= PINATA_MAX_MULTIPART_FILES, String(files(chunk.audit)))
-  assert.deepEqual(chunks.flatMap((chunk) => chunk.results.map((row) => row.agentId)), prepared.results.map((row) => row.agentId))
-  // Without a publication only the contract's limit counts, and an extra set's files count with their row.
-  assert.equal(splitBillingAudit(audit, prepared.results).length, 1)
-  const extension = { referenceId: 'ref-set-2', audit: { auditId: 'set-2', evidencePath: '../sellers/set-2.json', evidenceHash: '0x00' } }
-  const extended = await prepare([clean('7', { extra: { extension } as unknown as Partial<ModelAuditSellerResultV1> }), clean('8')])
-  assert.deepEqual(splitBillingAudit(extended.audit!, extended.results, { maxFiles: 7 }).map((chunk) => chunk.results.length), [1, 1])
-  assert.equal(splitBillingAudit(extended.audit!, extended.results, { maxFiles: 8 }).length, 1)
-  // A row that does not fit alone is still offered, by itself.
-  assert.deepEqual(splitBillingAudit(extended.audit!, extended.results, { maxFiles: 1 }).map((chunk) => chunk.results.length), [1, 1])
 })
 
 test('confirming a tokenizer FAULT, another billing flag neither stands for it nor replaces it', async () => {

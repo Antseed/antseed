@@ -9,12 +9,12 @@ import { getGlobalOptions } from '../types.js'
 import pkg from '../../../../package.json' with { type: 'json' }
 import { watchForUpdates } from '../../../update/watch.js'
 import { loadConfig } from '../../../config/loader.js'
-import { usableVerificationV2, verificationV2Overrides } from '../network/chain-config-helper.js'
+import { resolveBuyerChainConfig, verificationAddresses } from '../network/chain-config-helper.js'
+import { buildBuyerBootstrapNodes } from '../../../config/buyer-network.js'
 import { networkNodeOptions } from '../../../config/network.js'
-import { DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS } from '../../../config/defaults.js'
-import { AntseedNode, DepositRelayClient, DepositsClient, getInstance, peerRelaysSweeps, resolveChainConfig } from '@antseed/node'
+import { DEFAULT_BUYER_MAX_VIDEO_DOWNLOAD_BYTES, DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS } from '../../../config/defaults.js'
+import { AntseedNode, DepositRelayClient, DepositsClient, getInstance, peerRelaysSweeps } from '@antseed/node'
 import type { Identity, NodePaymentsConfig } from '@antseed/node'
-import { OFFICIAL_BOOTSTRAP_NODES, parseBootstrapList, toBootstrapConfig } from '@antseed/node/discovery'
 import { setupShutdownHandler } from '../../shutdown.js'
 import { walletPassphraseForStart } from '../../wallet-passphrase.js'
 import { loadRouterPlugin, loadVerifierPlugin, buildPluginConfig, getPackageVersions } from '../../../plugins/loader.js'
@@ -107,29 +107,6 @@ export function buyerToolHintLines(proxyUrl: string, toolHints: ToolHint[]): str
 
 export function resolveBuyerRouterName(options: { router?: string }): string {
   return (options.router as string | undefined) ?? 'local'
-}
-
-export function buildBuyerBootstrapEntries(
-  configuredBootstrapNodes: string[] | undefined,
-  localSeederDhtPort?: number,
-  noOfficialBootstrap = false,
-): string[] {
-  const configured = Array.isArray(configuredBootstrapNodes)
-    ? configuredBootstrapNodes.filter((entry) => typeof entry === 'string' && entry.trim().length > 0)
-    : []
-  const baseEntries = configured.length > 0 || noOfficialBootstrap
-    ? configured
-    : OFFICIAL_BOOTSTRAP_NODES.map((node) => `${node.host}:${node.port}`)
-  const entries = [...baseEntries]
-
-  if (Number.isFinite(localSeederDhtPort) && (localSeederDhtPort ?? 0) > 0) {
-    const localBootstrap = `127.0.0.1:${Math.floor(localSeederDhtPort as number)}`
-    if (!entries.includes(localBootstrap)) {
-      entries.unshift(localBootstrap)
-    }
-  }
-
-  return entries
 }
 
 function parseOptionalBoolEnv(value: string | undefined): boolean | null {
@@ -334,25 +311,14 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
       }
 
       const seederInfo = await getLocalSeederInfo(globalOpts.dataDir)
-      const allBootstrapEntries = buildBuyerBootstrapEntries(config.network?.bootstrapNodes, seederInfo?.dhtPort, config.network?.noOfficialBootstrap)
-      const bootstrapNodes = toBootstrapConfig(parseBootstrapList(allBootstrapEntries))
+      const bootstrapNodes = buildBuyerBootstrapNodes(config.network, seederInfo?.dhtPort)
 
       const nodeSpinner = ora('Connecting to P2P network...').start()
 
       let paymentsConfig: NodePaymentsConfig | undefined
       const settlementEnv = parseOptionalBoolEnv(process.env['ANTSEED_ENABLE_SETTLEMENT'])
       const cryptoOverrides = config.payments?.crypto
-      const chainConfig = resolveChainConfig({
-        chainId: cryptoOverrides?.chainId,
-        rpcUrl: resolveBaseRpcUrlOverride() ?? cryptoOverrides?.rpcUrl,
-        depositsContractAddress: cryptoOverrides?.depositsContractAddress,
-        channelsContractAddress: cryptoOverrides?.channelsContractAddress,
-        freeUsageContractAddress: cryptoOverrides?.freeUsageContractAddress,
-        usdcContractAddress: cryptoOverrides?.usdcContractAddress,
-        ...verificationV2Overrides(cryptoOverrides),
-      })
-      // Live verdicts and multipliers from the V2 verification contracts, when this chain has them.
-      const verificationV2 = usableVerificationV2(chainConfig, (message) => console.warn(chalk.yellow(message)))
+      const chainConfig = resolveBuyerChainConfig(cryptoOverrides, resolveBaseRpcUrlOverride())
       const settlementEnabled = settlementEnv ?? true
 
       // Advisory only: a transient RPC failure at launch must not disable
@@ -390,8 +356,9 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
           ...(chainConfig.sellerPoolsAddress ? { sellerPoolsAddress: chainConfig.sellerPoolsAddress } : {}),
           ...(chainConfig.usageAccountingAddress ? { usageAccountingAddress: chainConfig.usageAccountingAddress } : {}),
           ...(chainConfig.washTradingRegistryAddress ? { washTradingRegistryAddress: chainConfig.washTradingRegistryAddress } : {}),
+          ...(chainConfig.pointsPolicyRegistryAddress ? { pointsPolicyRegistryAddress: chainConfig.pointsPolicyRegistryAddress } : {}),
           // Live model DIFFs cut a service's reputation, and the registry's multiplier the seller's trust score.
-          ...(verificationV2 ? { verificationV2 } : {}),
+          ...verificationAddresses(chainConfig, (message) => console.warn(chalk.yellow(message))),
           chainId: chainConfig.evmChainId,
           defaultDepositAmountUSDC: cryptoOverrides?.defaultLockAmountUSDC
             ? String(Math.round(parseFloat(cryptoOverrides.defaultLockAmountUSDC) * 1_000_000))
@@ -434,6 +401,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
       console.log(chalk.dim(`  request timeout: ${effectiveBuyerConfig.requestTimeoutMs}ms`))
       console.log(chalk.dim(`  max stream duration: ${effectiveBuyerConfig.maxStreamDurationMs}ms`))
       console.log(chalk.dim(`  max video downloads at once: ${effectiveBuyerConfig.maxVideoDownloads ?? DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS}`))
+      console.log(chalk.dim(`  max video download size: ${effectiveBuyerConfig.maxVideoDownloadBytes ?? DEFAULT_BUYER_MAX_VIDEO_DOWNLOAD_BYTES} bytes`))
       console.log(chalk.dim(`  metadata v2 service opt-out: ${effectiveBuyerConfig.disableMetadataV2Services ? 'enabled' : 'disabled'}`))
       if (logFilter.length > 0) {
         console.log(chalk.dim(`  debug log filter: ${logFilter}`))
@@ -459,6 +427,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
         metadataFetchTimeoutMs: effectiveBuyerConfig.metadataFetchTimeoutMs,
         requestTimeoutMs: effectiveBuyerConfig.requestTimeoutMs,
         maxStreamDurationMs: effectiveBuyerConfig.maxStreamDurationMs,
+        ...(effectiveBuyerConfig.maxVideoDownloadBytes !== undefined ? { maxVideoDownloadBytes: effectiveBuyerConfig.maxVideoDownloadBytes } : {}),
         payments: paymentsConfig,
         verification: effectiveBuyerConfig.verification,
         ...(config.buyer.freeTierDelegations ? { freeTierDelegations: config.buyer.freeTierDelegations } : {}),
@@ -615,6 +584,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
         settingOverrides: buyerSettingOverrides({ buyerOverrides: runtimeOverrides, verifierFlags }),
         backgroundRefreshIntervalMs: effectiveBuyerConfig.peerRefreshIntervalMs,
         ...(effectiveBuyerConfig.maxVideoDownloads !== undefined ? { maxVideoDownloads: effectiveBuyerConfig.maxVideoDownloads } : {}),
+        ...(effectiveBuyerConfig.maxVideoDownloadBytes !== undefined ? { maxVideoDownloadBytes: effectiveBuyerConfig.maxVideoDownloadBytes } : {}),
         ...(verifierPolicy ? { verifier: verifierPolicy } : {}),
         ...(chainReader ? { balanceReader: chainReader } : {}),
         ...(isSupervisedProcess()

@@ -21,21 +21,28 @@ function kbfEvent(auditor: string, verdict: VerifierVerdict, checks = 0, reporte
 
 function fakeSuite(input: {
   events?: ReturnType<typeof kbfEvent>[]; roster?: string[]; payouts?: Map<string, string>; firstBlock?: bigint | null
+  head?: bigint; serviceRanges?: Array<[number | undefined, number | 'latest' | undefined]>
+  rolesEvents?: Array<{ auditor: string; roleMask: number; revocationNonce: bigint; blockNumber: number; logIndex: number; transactionHash: string }>
 } = {}) {
   const roster = input.roster ?? [A, B, C]
   return {
-    provider: { getBlock: async () => ({ timestamp: REPORTED_AT }) },
+    provider: { getBlock: async () => ({ timestamp: REPORTED_AT, hash: '0x' + '55'.repeat(32) }) },
     addresses: { kbfAuditsV2: '0x' + '0a'.repeat(20) },
     firstBlockAtOrAfter: async () => (input.firstBlock === undefined ? 5n : input.firstBlock),
-    registry: { latestBlockNumber: async () => 20n },
+    registry: { latestBlockNumber: async () => input.head ?? 20n },
     auditorRegistry: {
+      contractAddress: '0x' + '0b'.repeat(20),
       auditorsAt: async (_epoch: bigint, role: number) => { assert.equal(role, AUDITOR_ROLE.KBF); return roster },
       canActAt: async (auditor: string) => roster.includes(getAddress(auditor)),
       payoutOfAt: async (auditor: string) => input.payouts?.get(getAddress(auditor)) ?? auditor,
+      queryAuditorRolesSet: async () => input.rolesEvents ?? [],
     },
     kbf: {
       deploymentBlock: 1,
-      queryServiceAudits: async () => input.events ?? [],
+      queryServiceAudits: async (_filter: unknown, from?: number, to?: number | 'latest') => {
+        input.serviceRanges?.push([from, to])
+        return input.events ?? []
+      },
       reportRound: async () => 2n,
       serviceStatus: async () => ({ verdict: VERIFIER_VERDICT.DIFF, epoch: 9n, modelHash: modelHash(MODEL), diffChecks: 1 << 1, updatedAt: 77n }),
       requiredReports: async () => 2,
@@ -55,7 +62,8 @@ test('KBF V2\'s is the one report source without the billing audits, and its eve
   const suite = fakeSuite({ events: [kbfEvent(A, VERIFIER_VERDICT.DIFF, 1 << 1, PAYOUT), kbfEvent(B, VERIFIER_VERDICT.SAME)] })
   assert.deepEqual(v2ReportSources(suite, 9n).map((entry) => entry.label), ['KBF V2'])
   const source = v2ReportSource(suite, 9n)
-  const events = await source.queryServiceAudits(null, null, 0, 'latest')
+  assert.equal(source.label, 'KBF V2')
+  const events = await source.queryServiceAudits(0, 'latest')
   assert.deepEqual(events.map((event) => [event.auditor, event.reporter, event.round, event.checkFlags]), [[A, PAYOUT, 2, 1 << 1], [B, B, 2, 0]])
   assert.deepEqual(await source.serviceStatusByHash(7n, serviceHash(MODEL)), { verdict: VERIFIER_VERDICT.DIFF, epoch: 9n, flags: 1 << 1, modelHash: modelHash(MODEL) })
   assert.equal((await source.recordedStatus(7n, serviceHash(MODEL))).updatedAt, 77)
@@ -125,10 +133,10 @@ test('the billing source reads the audited epoch\'s reports alone', async () => 
   const suite = billingSuite([billingSubmission(A, 9n, 1, INPUT | CLAIM, PAYOUT), billingSubmission(C, 8n, 2)])
   assert.deepEqual(v2ReportSources(suite, 9n).map((source) => source.label), ['KBF V2', 'billing'])
   const billing = v2BillingSource(suite, 9n)!
-  const events = await billing.queryServiceAudits(null, null, 0, 'latest')
+  const events = await billing.queryServiceAudits(0, 'latest')
   // Only epoch 9's, with its payout address, as a DIFF on the checks that have a penalty: an observe-only bit asks nobody.
   assert.deepEqual(events.map((event) => [event.auditor, event.reporter, event.verdict, event.checkFlags]), [[A, PAYOUT, VERIFIER_VERDICT.DIFF, INPUT]])
-  assert.deepEqual((await v2BillingSource(suite, 8n)!.queryServiceAudits(null, null, 0, 'latest')).map((event) => event.auditor), [C])
+  assert.deepEqual((await v2BillingSource(suite, 8n)!.queryServiceAudits(0, 'latest')).map((event) => event.auditor), [C])
   assert.deepEqual([await billing.reportRound(7n, serviceHash(MODEL)), await billing.requiredDiffReports()], [2, 2])
   assert.equal((await billing.recordedStatus(7n, serviceHash(MODEL))).flags, INPUT | CLAIM, 'an observe-only bit counts as recorded')
 })
@@ -157,4 +165,23 @@ test('each contract\'s roster holds its own role, and the run\'s gate takes eith
   assert.deepEqual([await v2CanAct(suite, B, 9n), await v2CanAct(suite, C, 9n), await v2CanAct(suite, PAYOUT, 9n)], [true, true, false])
   assert.deepEqual([...await v2ReportSource(suite, 9n).revokedAuditors([A, B, C])], [C])
   assert.deepEqual([...await v2BillingSource(suite, 9n)!.revokedAuditors([A, B, C])], [B])
+})
+
+test('v2ReportSource caches scanned ranges and only rescans the reorg tail on subsequent reads', async () => {
+  const serviceRanges: Array<[number | undefined, number | 'latest' | undefined]> = []
+  let head = 2_000n
+  const suite = fakeSuite({
+    events: [kbfEvent(A, VERIFIER_VERDICT.DIFF, 1, A)],
+    head,
+    serviceRanges,
+    rolesEvents: [{ auditor: C, roleMask: 0, revocationNonce: 1n, blockNumber: 50, logIndex: 0, transactionHash: '0x' + 'cc'.repeat(32) }],
+  })
+  ;(suite.registry as unknown as { latestBlockNumber: () => Promise<bigint> }).latestBlockNumber = async () => head
+  const source = v2ReportSource(suite, 9n)
+  const first = await readModuleReports(source, { epoch: 9n, epochStartedAt: 0, now: REPORTED_AT + 60, auditor: B, auditedModels: [MODEL] })
+  assert.deepEqual(first.revocations, [{ blockNumber: 50, logIndex: 0 }])
+  assert.deepEqual(serviceRanges, [[5, 2_000]])
+  head = 2_050n
+  await readModuleReports(source, { epoch: 9n, epochStartedAt: 0, now: REPORTED_AT + 60, auditor: B, auditedModels: [MODEL] })
+  assert.deepEqual(serviceRanges, [[5, 2_000], [1_401, 2_050]])
 })

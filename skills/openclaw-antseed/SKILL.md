@@ -115,7 +115,7 @@ antseed_curl "$ANTSEED_BASE_URL/models/<model-id>"
 
 `antseed network browse` remains useful for a peer-oriented table of services and pricing.
 
-A request that names only a model selects the highest-ranked eligible offer under the shared Price + Trust preferences and can fail over on retryable peer failures. OpenClaw cuts model ids at `@`, so `<peerId>@<service-id>` reaches the gateway as a bare peer id and fails with `502 model_not_found`. To force a specific seller, create a gateway preset and use `@preset/<slug>` as the model id (presets pass through unchanged):
+A request that names only a model selects the highest-ranked eligible offer under the shared Price + Trust preferences and can fail over on retryable peer failures. OpenClaw cuts model ids at `@`, so `<peerId>@<service-id>` reaches the gateway as a bare peer id and fails with `model_not_found`. To force a specific seller, create a gateway preset and use `@preset/<slug>` as the model id (presets pass through unchanged):
 
 ```bash
 antseed gateway preset create --slug openclaw-pinned --name "OpenClaw pinned" \

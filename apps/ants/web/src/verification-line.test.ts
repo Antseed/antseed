@@ -29,11 +29,25 @@ describe('verification line', () => {
     expect(html).toContain('View audit');
   });
 
-  it('is green without a DIFF and renders nothing without verdicts', () => {
+  it('is green without a DIFF and renders nothing without verdicts or a non-neutral multiplier', () => {
     const neutral = renderToStaticMarkup(createElement(VerificationLine, { verification: verification({ diffCount: 0, diffServices: [] }), compact: true }));
     expect(neutral).toContain('verification-line--green');
     expect(neutral).not.toContain('<a ');
-    expect(renderToStaticMarkup(createElement(VerificationLine, { verification: verification({ sameCount: 0, diffCount: 0 }) }))).toBe('');
+    expect(renderToStaticMarkup(createElement(VerificationLine, { verification: verification({ sameCount: 0, diffCount: 0, pointsMultiplierBps: null }) }))).toBe('');
+    expect(renderToStaticMarkup(createElement(VerificationLine, { verification: verification({ sameCount: 0, diffCount: 0, pointsMultiplierBps: 10_000 }) }))).toBe('');
     expect(renderToStaticMarkup(createElement(VerificationLine, { verification: undefined }))).toBe('');
+  });
+
+  it('renders a multiplier-only state when indexed verdicts are unavailable', () => {
+    const penalty = verification({ sameCount: 0, diffCount: 0, pointsMultiplierBps: 6_400, sameServices: [], diffServices: [] });
+    expect(verificationSummary(penalty)).toBe('points 64%');
+    const penaltyHtml = renderToStaticMarkup(createElement(VerificationLine, { verification: penalty }));
+    expect(penaltyHtml).toContain('verification-line--amber');
+    expect(penaltyHtml).toContain('Verification: points 64%');
+
+    const bonus = verification({ sameCount: 0, diffCount: 0, pointsMultiplierBps: 10_800, sameServices: [], diffServices: [] });
+    const bonusHtml = renderToStaticMarkup(createElement(VerificationLine, { verification: bonus, compact: true }));
+    expect(bonusHtml).toContain('verification-line--green');
+    expect(bonusHtml).toContain('points 108%');
   });
 });

@@ -185,6 +185,8 @@ describe('checkAppCompose', () => {
     expect(withConfig((c) => { c['buyer'] = {} })).toMatchObject({ error: 'buyer is not allowed in a TEE seller config' })
     expect(withConfig((c) => { c['seller']['providers']['inference']['injectJson'] = {} })).toMatchObject({ error: 'provider inference injectJson is not allowed in a TEE seller config' })
     expect(withConfig((c) => { c['seller']['maxConcurrentBuyers'] = 50; c['seller']['buyerLimits'] = {}; c['network'] = { bootstrapNodes: [] } })).not.toHaveProperty('error')
+    // A seller behind `antseed seller forward` sees every buyer from one address and raises both per-IP limits.
+    expect(withConfig((c) => { c['seller']['maxInboundConnectionsPerIp'] = 512; c['seller']['metadataRequestsPerIpPerMinute'] = 0 })).not.toHaveProperty('error')
   })
 
   it('accepts path rewrites only when they stay on the reported upstream', () => {
