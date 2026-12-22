@@ -361,7 +361,8 @@ describe('routing with seller-reported performance', () => {
   it('adds no text-generation time to an image or speech request, and prices it the same', () => {
     const score = scoreAdaptiveRoute(base, null, { ...shape, media: true }, network, NOW);
     expect(score.expectedSeconds).toBeCloseTo(4);
-    expect(score.expectedPriceUsd).toBeCloseTo(0.002);
+    expect(score.expectedPriceUsd).toBeCloseTo(scoreAdaptiveRoute(base, null, shape, network, NOW).expectedPriceUsd!, 12);
+    expect(score.expectedPriceUsd).toBeCloseTo(0.002, 12);
   });
 
   it('caps a reported rate (sellers grade themselves) and ignores one from too few requests', () => {

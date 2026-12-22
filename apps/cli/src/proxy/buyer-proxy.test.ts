@@ -8845,8 +8845,9 @@ test('an image seller that freezes after answers the buyer timed is still given 
 
 test('the route preview of an image-only model ranks its sellers on their image timings, as image requests are routed', async (t) => {
   const { slow, other, proxy } = proxyWithImageSellers(t)
-  // What the seller reports is timed on its text, and is not shown as a reason for an image pick.
-  other.providerServicePerformance = { openai: { services: { 'gpt-5': { requests: 300, successRate: 1, firstTokenMsP50: 300, tokensPerSecondP50: 90 } } } }
+  // What a seller reports is timed on its text, and is not shown as a reason for an image pick. The slower image
+  // seller reports the faster text, so only image timings can put the other first.
+  slow.providerServicePerformance = { openai: { services: { 'gpt-5': { requests: 300, successRate: 1, firstTokenMsP50: 300, tokensPerSecondP50: 90 } } } }
   for (let i = 0; i < 3; i += 1) {
     (proxy as any)._recordSellerSuccess(slow.peerId, 'gpt-5', { firstTokenMs: 50_000, outputTokens: 4_160, streamed: false, media: true })
     ;(proxy as any)._recordSellerSuccess(other.peerId, 'gpt-5', { firstTokenMs: 5_000, outputTokens: 4_160, streamed: false, media: true })
@@ -8857,7 +8858,7 @@ test('the route preview of an image-only model ranks its sellers on their image 
   assert.deepEqual(preview.filter((c: any) => c.eligible).map((c: any) => c.peerId), [other.peerId, slow.peerId])
   assert.equal(preview[0].selection.firstTokenMs, 5_000)
   assert.equal(preview[0].selection.tokensPerSecond, null)
-  assert.deepEqual(preview[0].selection.reported, { requests: 300, successRate: 1, firstTokenMsP50: null, tokensPerSecondP50: null })
+  assert.deepEqual(preview[1].selection.reported, { requests: 300, successRate: 1, firstTokenMsP50: null, tokensPerSecondP50: null })
 })
 
 for (const [name, sellerStartAfterPayment] of [
