@@ -149,30 +149,36 @@ function forwardChunkAsEvents(
 
 /** Rewrite a content block event's upstream index to its buyer-facing index. */
 function remapAnthropicBlockIndex(
-  event: string,
-  { type, payload, otherLines }: DecodedSseEvent,
+  event: DecodedSseEvent,
   indexes: Map<number, number>,
   allocateIndex: () => number,
 ): string {
+  const { raw, type, payload } = event;
   if (type !== 'content_block_start' && type !== 'content_block_delta' && type !== 'content_block_stop') {
-    return event;
+    return raw;
   }
   const index = payload?.index;
-  if (typeof index !== 'number') return event;
+  if (typeof index !== 'number') return raw;
 
   let mapped = indexes.get(index);
   if (mapped === undefined && type === 'content_block_start') {
     mapped = allocateIndex();
     indexes.set(index, mapped);
   }
-  if (mapped === undefined || mapped === index) return event;
+  if (mapped === undefined || mapped === index) return raw;
 
-  return rewriteSseData(event, otherLines, { ...payload, index: mapped });
+  return rewriteSseData(event, { ...payload, index: mapped });
 }
 
 /** Upstream sends the name, so it may be missing or not a string. */
 function isInternalToolName(name: unknown): boolean {
   return typeof name === 'string' && name.startsWith(TOOL_PREFIX);
+}
+
+/** Whether a Responses output item calls an internal tool. */
+function isInternalFunctionCall(value: unknown): boolean {
+  const item = value as { type?: string; name?: unknown } | null | undefined;
+  return item?.type === 'function_call' && isInternalToolName(item.name);
 }
 
 /** The event that opens a response, sent to the buyer once however many rounds run. */
@@ -200,9 +206,7 @@ function eventHasInternalToolCall({ type, payload }: DecodedSseEvent, format: Re
   // Responses API: a call is an output item, sent alone or in a whole response.
   // Tool definitions carry the same names, and a response may echo those too.
   const { output } = (payload.response ?? payload) as { output?: unknown };
-  const items = [payload.item, ...(Array.isArray(output) ? output : [])] as
-    ({ type?: string; name?: unknown } | null | undefined)[];
-  return items.some(item => item?.type === 'function_call' && isInternalToolName(item.name));
+  return isInternalFunctionCall(payload.item) || (Array.isArray(output) && output.some(isInternalFunctionCall));
 }
 
 /** Prepare the request body: parse, resolve agent, inject system prompt + tools. */
@@ -325,17 +329,31 @@ export async function runAgentLoopStream(
   // reserve indexes only for blocks we actually forward.
   let nextBuyerBlockIndex = 0;
   const allocateIndex = () => nextBuyerBlockIndex++;
+  /**
+   * Forward one round's events to the buyer. A tool round stops at its first internal
+   * tool call and drops everything after it.
+   */
   const createBuyerEventForwarder = (mode: 'tool-round' | 'final') => {
     const indexes = format === 'anthropic' ? new Map<number, number>() : undefined;
-    return (event: string, decoded: DecodedSseEvent) => {
-      // Send one envelope start however many rounds run. Clients ignore an event
-      // without data, so only one with a payload counts.
-      if (decoded.payload && decoded.type === envelopeStartType) {
-        if (envelopeStartSent) return;
-        if (mode === 'tool-round') envelopeStartSent = true;
-      }
-      const buyerEvent = indexes ? remapAnthropicBlockIndex(event, decoded, indexes, allocateIndex) : event;
-      callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(buyerEvent), done: false });
+    let suppressing = false;
+    return {
+      isSuppressing: () => suppressing,
+      forwardEvent: (event: string): void => {
+        if (suppressing) return;
+        const decoded = decodeSseEvent(event);
+        if (mode === 'tool-round' && eventHasInternalToolCall(decoded, format)) {
+          suppressing = true;
+          return;
+        }
+        // Send one envelope start however many rounds run. Clients ignore an event
+        // without data, so only one with a payload counts.
+        if (decoded.payload && decoded.type === envelopeStartType) {
+          if (envelopeStartSent) return;
+          if (mode === 'tool-round') envelopeStartSent = true;
+        }
+        const buyerEvent = indexes ? remapAnthropicBlockIndex(decoded, indexes, allocateIndex) : event;
+        callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(buyerEvent), done: false });
+      },
     };
   };
 
@@ -353,18 +371,8 @@ export async function runAgentLoopStream(
     // message_stop on non-final iterations to maintain one continuous SSE envelope.
     // For all formats: suppress antseed_* tool call events.
     let streamResponse: SerializedHttpResponse;
-    let suppressingChunks = false;
     const eventBuffer = createSseEventBuffer();
-    const forwardBuyerEvent = createBuyerEventForwarder('tool-round');
-    const forwardEvent = (event: string): void => {
-      if (suppressingChunks) return;
-      const decoded = decodeSseEvent(event);
-      if (eventHasInternalToolCall(decoded, format)) {
-        suppressingChunks = true;
-        return;
-      }
-      forwardBuyerEvent(event, decoded);
-    };
+    const { forwardEvent, isSuppressing } = createBuyerEventForwarder('tool-round');
     try {
       streamResponse = await inner.handleRequestStream!(augReq, {
         onResponseStart: (res) => {
@@ -375,9 +383,9 @@ export async function runAgentLoopStream(
         },
         onResponseChunk: (chunk) => {
           // Once suppression starts, drop everything of this iteration, including the provider's done chunk.
-          if (suppressingChunks) return;
+          if (isSuppressing()) return;
           forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (c) => {
-            if (!suppressingChunks) callbacks.onResponseChunk(c);
+            if (!isSuppressing()) callbacks.onResponseChunk(c);
           });
         },
       });
@@ -415,7 +423,7 @@ export async function runAgentLoopStream(
 
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
-      if (suppressingChunks) {
+      if (isSuppressing()) {
         // We suppressed chunks (detected internal tool call) but inspectResponse
         // resolved as done (e.g. mixed buyer+internal calls). Close the buyer's stream.
         callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
@@ -443,11 +451,7 @@ export async function runAgentLoopStream(
     body: encoder.encode(JSON.stringify({ ...body, stream: true })),
   };
   const finalEventBuffer = createSseEventBuffer();
-  const forwardFinalBuyerEvent = createBuyerEventForwarder('final');
-  const forwardFinalEvent = (event: string): void => {
-    const decoded = decodeSseEvent(event);
-    forwardFinalBuyerEvent(event, decoded);
-  };
+  const { forwardEvent } = createBuyerEventForwarder('final');
   return inner.handleRequestStream!(finalReq, {
     onResponseStart: (res) => {
       if (!headersSent) {
@@ -455,7 +459,7 @@ export async function runAgentLoopStream(
       }
     },
     onResponseChunk: (chunk) => {
-      forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { callbacks.onResponseChunk(c); });
+      forwardChunkAsEvents(chunk, finalEventBuffer, forwardEvent, (c) => { callbacks.onResponseChunk(c); });
     },
   });
 }

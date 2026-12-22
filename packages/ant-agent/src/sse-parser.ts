@@ -11,6 +11,8 @@ const decoder = new TextDecoder();
 const SSE_LINE_ENDING = /\r\n|\n|\r/;
 
 export interface DecodedSseEvent {
+  /** The whole event, as received. */
+  raw: string;
   /** The `event` field, or the payload's own `type` when the event has none. */
   type: string;
   /** The JSON object in the event's data, if it holds one. */
@@ -26,11 +28,11 @@ export interface DecodedSseEvent {
  * As the SSE spec says, one space after a field's colon is optional, and the
  * payload is all of the event's `data` lines joined with newlines.
  */
-export function decodeSseEvent(event: string): DecodedSseEvent {
+export function decodeSseEvent(raw: string): DecodedSseEvent {
   let type = '';
   const dataLines: string[] = [];
   const otherLines: string[] = [];
-  for (const line of event.split(SSE_LINE_ENDING)) {
+  for (const line of raw.split(SSE_LINE_ENDING)) {
     if (line === '') continue;
     if (line.startsWith('data:')) {
       dataLines.push(line.slice('data:'.length).replace(/^ /, ''));
@@ -41,7 +43,7 @@ export function decodeSseEvent(event: string): DecodedSseEvent {
   }
 
   const data = dataLines.join('\n');
-  if (data === '' || data === '[DONE]') return { type, payload: undefined, otherLines };
+  if (data === '' || data === '[DONE]') return { raw, type, payload: undefined, otherLines };
 
   let payload: DecodedSseEvent['payload'];
   try {
@@ -50,7 +52,7 @@ export function decodeSseEvent(event: string): DecodedSseEvent {
   } catch { /* not JSON */ }
 
   if (!type && typeof payload?.type === 'string') type = payload.type;
-  return { type, payload, otherLines };
+  return { raw, type, payload, otherLines };
 }
 
 /**
@@ -58,8 +60,8 @@ export function decodeSseEvent(event: string): DecodedSseEvent {
  * a blank line, all with the same line ending. Reusing the received endings could join
  * a CR and an LF from different lines into one CRLF and lose the blank line.
  */
-export function rewriteSseData(event: string, otherLines: string[], payload: Record<string, unknown>): string {
-  const ending = SSE_LINE_ENDING.exec(event)?.[0] ?? '\n';
+export function rewriteSseData({ raw, otherLines }: DecodedSseEvent, payload: Record<string, unknown>): string {
+  const ending = SSE_LINE_ENDING.exec(raw)?.[0] ?? '\n';
   return [...otherLines, `data: ${JSON.stringify(payload)}`, '', ''].join(ending);
 }
 
@@ -255,12 +257,15 @@ function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>): Record<stri
     if (!data) continue;
 
     if (event === 'response.created' || event === 'response.completed') {
-      if (data.id) id = data.id as string;
-      if (data.model) model = data.model as string;
-      if (data.status) status = data.status as string;
-      // If response.completed has output, use it directly
-      if (event === 'response.completed' && Array.isArray(data.output)) {
-        return data;
+      // The API nests the response in the event; some providers send it flat.
+      const response = (data.response ?? data) as Record<string, unknown>;
+      if (response.id) id = response.id as string;
+      if (response.model) model = response.model as string;
+      if (response.status) status = response.status as string;
+      // If response.completed has output, use it directly. Some providers leave
+      // it empty after sending the items one by one.
+      if (event === 'response.completed' && Array.isArray(response.output) && response.output.length > 0) {
+        return response;
       }
     } else if (event === 'response.output_item.added') {
       const idx = data.output_index as number;

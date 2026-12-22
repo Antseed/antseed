@@ -177,7 +177,7 @@ interface BlockEvent {
 function expectWellFormedSse(text: string): { events: string[]; payloads: BlockEvent[] } {
   const lines = text.split('\n').filter(l => l.length > 0);
   for (const line of lines) {
-    expect(line.startsWith('event: ') || line.startsWith('data: ') || line.startsWith(':'),
+    expect(line.startsWith('event: ') || line.startsWith('data: ') || line.startsWith('id:') || line.startsWith(':'),
       `malformed SSE line: ${JSON.stringify(line)}`).toBe(true);
   }
   const events = text.split('\n\n').filter(e => e.length > 0);
@@ -327,7 +327,7 @@ describe('runAgentLoopStream — multiline SSE payloads', () => {
     expect(remapped).toBe(
       ['id: 7', 'event: content_block_delta', `data: ${JSON.stringify(delta(1, 'Final answer'))}`, '', ''].join(ending),
     );
-    const forwarded = payloads.join('').replace(/\r\n|\r/g, '\n').replace('id: 7\n', '');
+    const forwarded = payloads.join('').replace(/\r\n|\r/g, '\n');
     expect(assembleBlocks(expectWellFormedSse(forwarded).payloads).map(block => block.text)).toEqual(['Hello buyer', 'Final answer']);
   });
 
@@ -451,7 +451,15 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
 
     it.each([
       { name: 'an output item', event: sse({ type: 'response.output_item.added', output_index: 0, item: call }) },
-      { name: 'a whole response', event: sse({ type: 'response.completed', id: 'resp_1', output: [call], tools }) },
+      { name: 'a whole response', event: sse({ type: 'response.completed', response: { id: 'resp_1', output: [call], tools } }) },
+      { name: 'a whole response sent flat', event: sse({ type: 'response.completed', id: 'resp_1', output: [call], tools }) },
+      {
+        name: 'an output item before a whole response with an empty output',
+        event: [
+          sse({ type: 'response.output_item.done', output_index: 0, item: call }),
+          sse({ type: 'response.completed', response: { id: 'resp_1', output: [], tools } }),
+        ].join(''),
+      },
     ])('hides an internal tool call that arrives in $name', async ({ event }) => {
       const callStream = [
         sse({ type: 'response.created', response: { id: 'resp_1', output: [], tools } }),
@@ -464,6 +472,7 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
       );
 
       expect(requests).toHaveLength(2);
+      expect(JSON.stringify(requests[1])).toContain('function_call_output');
       expect(text).not.toContain('call_1');
       expect(text).toContain('Final answer');
       expect(payloads.filter(p => p.startsWith('event: response.created'))).toHaveLength(1);
