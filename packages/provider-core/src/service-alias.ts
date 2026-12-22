@@ -47,6 +47,19 @@ export function serviceAliasKey(service: string): string {
 }
 
 /**
+ * The upstream model of each service under an alias map: the map's own string
+ * entry for the service's key, else the service id. An inherited property (a
+ * service named `constructor`) is not an alias.
+ */
+export function upstreamModelOf(serviceRewriteMap: Record<string, string> | undefined): (service: string) => string {
+  return (service) => {
+    const key = serviceAliasKey(service);
+    const alias: unknown = serviceRewriteMap && Object.hasOwn(serviceRewriteMap, key) ? serviceRewriteMap[key] : undefined;
+    return typeof alias === 'string' ? alias : service;
+  };
+}
+
+/**
  * The groups of services that share one alias map key, in order: they differ only by case or surrounding spaces, so an
  * alias map gives each group one model.
  */

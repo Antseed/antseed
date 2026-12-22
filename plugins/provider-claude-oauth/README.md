@@ -119,6 +119,10 @@ antseed config seller add-provider my-provider --plugin @your-scope/your-provide
 | `ANTSEED_SERVICE_CAPABILITIES_JSON` | string | No   | --      | Per-service model capability JSON    |
 | `ANTSEED_THROTTLE_MIN_TIME_MS` | number   | No       | --      | Minimum ms between upstream requests |
 
+## Reasoning efforts (testing only)
+
+When `antseed seller start` starts the provider, it reads Anthropic's Models API (`GET https://api.anthropic.com/v1/models`) with the same OAuth token and headers the relay sends (the Claude Code `anthropic-beta`, `user-agent` and `x-app` headers), as the `anthropic` plugin does with an API key, and announces each model's supported `capabilities.effort` levels as `capabilities.reasoningEfforts` for the services whose config sets no list. If the API can't be read, the provider logs one line and announces the configured capabilities. The whole read ends after 30 seconds.
+
 ## Persistent authentication for development/testing
 
 Set `CLAUDE_AUTH_FILE` to a file in a private, writable directory that survives

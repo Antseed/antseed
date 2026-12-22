@@ -16,6 +16,8 @@
 import { canonicalModelKey } from '@antseed/node/model-identity'
 
 export const ROUTING_POLICY_HEADER = 'x-antseed-routing-policy'
+/** Set by the gateway on `/v1/models` requests whose key has a $0 spend limit so video protocols/offers are excluded before grouping. */
+export const EXCLUDE_VIDEO_MODELS_HEADER = 'x-antseed-exclude-video-models'
 /** Shared secret proving the routing policy came from the local gateway. */
 export const GATEWAY_CONTROL_HEADER = 'x-antseed-gateway-auth'
 /** File, relative to the data dir, holding the gateway↔buyer control secret. */
@@ -82,6 +84,42 @@ export interface RoutingPolicy {
    * with `sameRoutingModel`.
    */
   modelRoutes?: Record<string, ModelRoute>
+}
+
+/**
+ * Every price cap at $0: only free sellers may serve. The gateway narrows a
+ * key with a $0 spend limit to it, since such a key can never pay a seller.
+ */
+export const FREE_ONLY_PRICE_CAPS: Readonly<Pick<RoutingPolicy, 'maxInputUsdPerMillion' | 'maxOutputUsdPerMillion' | 'maxCachedInputUsdPerMillion' | 'maxImageUsdPerImage'>> = Object.freeze({
+  maxInputUsdPerMillion: 0,
+  maxOutputUsdPerMillion: 0,
+  maxCachedInputUsdPerMillion: 0,
+  maxImageUsdPerImage: 0,
+})
+
+/**
+ * Whether the policy lets only free sellers serve: every price cap is $0 (an
+ * unset cached-input cap is bounded by the input cap). This checks policy caps
+ * only. Budget admission depends on the request type and whether the buyer has
+ * been verified to enforce the policy.
+ */
+export function isFreeOnlyPolicy(policy: RoutingPolicy | null | undefined): boolean {
+  return policy?.maxInputUsdPerMillion === 0
+    && policy.maxOutputUsdPerMillion === 0
+    && policy.maxImageUsdPerImage === 0
+    && (policy.maxCachedInputUsdPerMillion === undefined || policy.maxCachedInputUsdPerMillion === 0)
+}
+
+/** Return `policy` without its token or image price caps, keeping seller and access restrictions intact. */
+export function withoutPriceCaps(policy: RoutingPolicy): RoutingPolicy {
+  const {
+    maxInputUsdPerMillion: _input,
+    maxOutputUsdPerMillion: _output,
+    maxCachedInputUsdPerMillion: _cached,
+    maxImageUsdPerImage: _image,
+    ...rest
+  } = policy
+  return rest
 }
 
 /** One allow spec: a seller matches when it is in `peerIds` or in any of `peerLists`. */

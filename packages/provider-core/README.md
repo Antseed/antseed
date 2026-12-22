@@ -38,7 +38,7 @@ const provider = new BaseProvider({
 });
 ```
 
-`BaseProvider` also takes optional `serviceUnitBillingModels` and `serviceCapabilities`. Service categories are not part of its config: the CLI sets them from the seller's `config.json`.
+`BaseProvider` also takes optional `serviceUnitBillingModels`, `serviceCapabilities` and `fillCapabilities` (the provider's `Provider.fillCapabilities`, which fills `serviceCapabilities` in place). Service categories are not part of its config: the CLI sets them from the seller's `config.json`.
 
 ### Token Providers
 

@@ -7,7 +7,7 @@ import { Shell } from '../components/Shell'
 import { SellerShell } from '../components/SellerShell'
 import { ErrorAlert, LoadingRows } from '../components/ui'
 import { canOpen, isSellerPage, movedPagePath, viewerFor, type PageId, NAV_ITEMS } from '../lib/nav'
-import { useMe } from '../lib/queries'
+import { useBranding, useMe } from '../lib/queries'
 import { navigate, parseLocation, useLocation } from '../lib/router'
 import { EnrollPage, LoginPage } from '../pages/Auth'
 import { ConsoleContext, pickWorkspace, rememberedWorkspace, rememberWorkspace, type ConsoleContextValue } from './context'
@@ -184,7 +184,30 @@ function SessionGate({ page }: { page: string }) {
   return <MemberConsole me={me.data.me} page={page} />
 }
 
+/** The browser tab's title and icon follow the operator's branding. */
+function useBrandedTab() {
+  const { data } = useBranding()
+  const name = data?.name
+  const logo = data?.logo
+  useEffect(() => {
+    const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
+    if (!name || !icon) return undefined
+    const previous = { title: document.title, href: icon.href, type: icon.type }
+    document.title = `${name} Console`
+    if (logo) {
+      icon.type = logo.slice('data:'.length, logo.indexOf(';'))
+      icon.href = logo
+    }
+    return () => {
+      document.title = previous.title
+      icon.type = previous.type
+      icon.href = previous.href
+    }
+  }, [name, logo])
+}
+
 function Routes() {
+  useBrandedTab()
   const location = useLocation()
   if (location.page === 'login') return <LoginPage />
   if (location.page === 'setup' || location.page === 'invite' || location.page === 'recover') return <EnrollPage kind={location.page} />

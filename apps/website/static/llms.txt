@@ -127,13 +127,18 @@ Anyone can provide. A provider sets its own services and prices. Examples of who
 - Capacity you hold with an upstream API, offered as a value-added service: TEE-secured inference, an agent, a fine-tuned model or a managed product.
 - A router you built, a specialized service or an agent.
 - A pool that many people supply and that serves as one provider:
-  - [Colony](https://antseed.com/colony/): Joins Apple silicon Macs into one AI provider. An operator coordinates the Colony, and each Mac is paid for the answers it gives. The first Mac Colony is in early access: [join the waitlist](https://antseed.com/colony/join/). Building a Colony of your own is coming soon.
+  - [Colony](https://antseed.com/colony/): Joins Apple silicon Macs into one AI provider. An operator coordinates the Colony, and each Mac is paid for the answers it gives. The first Mac Colony is in early access: [join the waitlist](https://antseed.com/colony/join/). [Phase 1](https://antseed.com/blog/antseed-colony-phase-1/) (12 Dec 2026) is a testing round with an early group of Mac owners. It runs a free colony pool on the public network with every model priced at $0, and an earning colony on a private test chain where Macs earn test USDC and ANTS. Next comes a signed Antseed Colony release and colony pools that pay workers in USDC on Base. Building a Colony of your own is coming soon.
   - [Diem Antseed](https://diemantseed.com): A DIEM provider capacity program built around Antseed.
 
 Antseed is for value-added services (TEEs, agents, fine-tunes, managed products), not resale of API keys or subscription access.
 
 - [Providers](https://antseed.com/providers/): Offer open models on your GPUs, capacity you hold, a router you built, a specialized service or an agent.
 - [Become a provider](https://antseed.com/docs/provide/): Install the CLI, create a seller identity, register on Base, add services and start serving.
+- [Local AI on Antseed](https://antseed.com/docs/local-ai/): Earn from models running on your own hardware, either as your own seller or as a worker in a colony pool that serves buyers from many Macs.
+- [Earn with your Mac](https://antseed.com/docs/local-ai/mac/): Run Antseed Colony to serve a colony pool's encrypted requests on a local model, link your wallet and claim your USDC and ANTS.
+- [Serve a pool from other machines](https://antseed.com/docs/local-ai/worker/): Join a colony pool from any machine with antseed-pool-worker, in front of Ollama, llama.cpp, mlx_lm.server or another OpenAI-compatible local server.
+- [Run a colony pool](https://antseed.com/docs/local-ai/run-a-pool/): Deploy the AntseedColonyPool contract and run the seller that Macs and other workers connect to, with pricing, model pins, worker ranking and optional Apple-verified Macs.
+- [Colony privacy and verification](https://antseed.com/docs/local-ai/privacy/): How colony pools keep prompts away from the pool seller that relays them, what the Mac app's hardening and Apple's device attestation prove, and where the limits are.
 - [Test your seller before going live](https://antseed.com/docs/provide/test-locally/): Run your seller and a buyer on one machine, with no funds, no registration and nothing announced to the public network.
 - [Seller configuration](https://antseed.com/docs/provide/config/): Every seller setting in `config.json`: providers, services, pricing, free tier, health checks and payments.
 - [Image, video and speech services](https://antseed.com/docs/provide/media/): Per-image, per-video, per-second and per-character pricing.

@@ -64,7 +64,7 @@ describe('ConnectionManager acceptInboundAddress', () => {
 
   it('fails a refused buyer connection with the refusal message', async () => {
     const port = await listen(() => false);
-    const buyer = new ConnectionManager();
+    const buyer = new ConnectionManager(undefined, { allowPrivateAddresses: true });
     managers.push(buyer);
     buyer.setLocalIdentity(buyerIdentity);
 

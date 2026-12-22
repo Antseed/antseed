@@ -21,7 +21,10 @@ import {
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
   parseServicePricingJson,
+  servicesAwaitingReasoning,
+  upstreamModelOf,
 } from '@antseed/provider-core';
+import { announceCodexReasoning, CODEX_LISTING_PROTOCOLS } from './reasoning.js';
 
 const DEFAULT_AUTH_FILE = '~/.codex/auth.json';
 const DEFAULT_BASE_URL = 'https://chatgpt.com/backend-api';
@@ -664,6 +667,9 @@ class OpenAIResponsesProvider implements Provider {
   readonly serviceCapabilities?: Provider['serviceCapabilities'];
   readonly maxConcurrency: number;
 
+  /** Present when a service waits for its effort list; the host calls it after `init()` (`Provider.fillCapabilities`). */
+  readonly fillCapabilities?: () => Promise<void>;
+
   private readonly inner: BaseProvider;
   private readonly serviceRewriteMap?: Record<string, string>;
 
@@ -723,8 +729,27 @@ class OpenAIResponsesProvider implements Provider {
         retryOn5xx: 3,
         retryBaseDelayMs: 1000,
         retryStatusCodes: [429],
+        // The login is the Codex CLI's: a Codex buyer's own agent (`codex_cli_rs/...`) goes on as before.
+        forwardClientUserAgent: /^codex/i,
       },
     });
+
+    const capabilities = config.serviceCapabilities;
+    if (capabilities && servicesAwaitingReasoning(config.services, config.serviceApiProtocols, capabilities, CODEX_LISTING_PROTOCOLS).length > 0) {
+      // The Codex model list names each model's effort levels; fill the lists the seller left unset, with the relay's token and account.
+      this.fillCapabilities = async () => {
+        const token = await tokenProvider.getToken();
+        const accountId = (tokenProvider.getState() as CodexTokenProviderState | null)?.accountId;
+        await announceCodexReasoning(
+          relayBaseUrl,
+          { authorization: `Bearer ${token}`, ...(accountId ? { 'chatgpt-account-id': accountId } : {}) },
+          config.services,
+          config.serviceApiProtocols,
+          capabilities,
+          upstreamModelOf(config.serviceRewriteMap),
+        );
+      };
+    }
   }
 
   async init(): Promise<void> {
@@ -828,8 +853,11 @@ const plugin: AntseedProviderPlugin = {
     const authFilePath = expandHome(config['OPENAI_RESPONSES_AUTH_FILE']?.trim() || DEFAULT_AUTH_FILE);
     const baseUrl = config['OPENAI_RESPONSES_BASE_URL']?.trim() || DEFAULT_BASE_URL;
     const serviceRewriteMap = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
-    const serviceCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
+    const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const serviceApiProtocols = buildServiceApiProtocols(allowedServices, 'openai-responses');
+    const fillsReasoning = servicesAwaitingReasoning(allowedServices, serviceApiProtocols, configuredCapabilities, CODEX_LISTING_PROTOCOLS).length > 0;
+    // Filled in place by `fillCapabilities`, so the provider holds the object even when the seller configured none.
+    const serviceCapabilities = configuredCapabilities ?? (fillsReasoning ? {} : undefined);
 
     return new OpenAIResponsesProvider({
       name: 'openai-responses',

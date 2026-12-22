@@ -560,7 +560,6 @@ describe('a payment write that awaited while the seller channel moved on', () =>
     it.each([
       // Waits behind the commit (same seller lock), then resends that higher authorization.
       { write: 'resent SpendingAuth (resendCurrentSpendingAuth)', start: () => manager.resendCurrentSpendingAuth(SELLER, mux), outcome: 'completed', sent: ['38000', '38000'] },
-      { write: 'close authorization (buildCloseChannelRequest)', start: () => manager.buildCloseChannelRequest(SELLER), outcome: 'buyer-session-state', sent: ['38000'] },
     ])('$write keeps the higher authorization stored and sends nothing lower', async ({ start, outcome: expected, sent: expectedSent }) => {
       const channelId = await openChannel();
       await spend(channelId, 10_000n);
@@ -583,6 +582,26 @@ describe('a payment write that awaited while the seller channel moved on', () =>
         sent: mux.sent.slice(sentBefore).map((payload) => payload.cumulativeAmount),
         outcome,
       }).toEqual({ authMax: '38000', latestSpendingAuthSig: higher?.spendingAuthSig, sent: expectedSent, outcome: expected });
+    });
+    it('close authorization (buildCloseChannelRequest) waits behind the commit and closes at the higher amount', async () => {
+      const channelId = await openChannel();
+      await spend(channelId, 10_000n);
+      const sentBefore = mux.sent.length;
+      const commit = store.commitAuthorization.bind(store);
+      let close: ReturnType<typeof manager.buildCloseChannelRequest> | null = null;
+      vi.spyOn(store, 'commitAuthorization').mockImplementation((channel, totals) => {
+        commit(channel, totals);
+        if (!close && channel.authMax === '38000') close = manager.buildCloseChannelRequest(SELLER);
+      });
+
+      await spend(channelId, 28_000n);
+      const payload = await close!;
+
+      // Same seller lock: it reads the higher amount once that is committed, never the lower one.
+      expect(payload.cumulativeAmount).toBe('38000');
+      expect(store.getChannel(channelId)?.authMax).toBe('38000');
+      expect(store.getChannel(channelId)?.latestSpendingAuthSig).toBe(payload.spendingAuthSig);
+      expect(mux.sent.slice(sentBefore).map((sent) => sent.cumulativeAmount)).toEqual(['38000']);
     });
   });
 

@@ -1,4 +1,4 @@
-import { buildNetworkServiceOffers, evaluateUnitBilling, routingProtocolOf, routingWireProtocol, validateUnitBillingModelForProtocolV1, type AntseedNode, type PeerInfo, type RoutingProtocol, type RoutingServiceTarget } from '@antseed/node'
+import { buildNetworkServiceOffers, evaluateUnitBilling, isRouteFreeByPrice, routingProtocolOf, routingWireProtocol, validateUnitBillingModelForProtocolV1, type AntseedNode, type PeerInfo, type RoutingProtocol, type RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, routerModelResolver, routingClientAdapter, type ModelRoutingClientApi } from '@antseed/router-core'
 import { RoutingModelsCache } from './router-execution.js'
 
@@ -18,27 +18,61 @@ export function routingServicesOf(peer: PeerInfo): Array<{ provider: PeerProvide
     || all.filter(other => other.protocol === entry.protocol).length === 1)
 }
 
+/** Canonical comparison key for a routing service id (exact, case-insensitive, without collapsing model aliases). */
+function routingServiceIdKey(id: string): string {
+  return id.trim().toLowerCase()
+}
+
 /** The routing service a `<peerId>@<serviceId>` pin names, when that peer advertises it as a routing service. */
 export function findPinnedRoutingService(peers: PeerInfo[], peerId: string, serviceId: string): RoutingServiceTarget | null {
   const peer = peers.find(candidate => candidate.peerId.toLowerCase() === peerId.toLowerCase())
-  const wanted = serviceId.trim().toLowerCase()
-  const routing = peer ? routingServicesOf(peer).find(entry => entry.serviceId.trim().toLowerCase() === wanted) : undefined
+  const wanted = routingServiceIdKey(serviceId)
+  const routing = peer ? routingServicesOf(peer).find(entry => routingServiceIdKey(entry.serviceId) === wanted) : undefined
   if (!peer || !routing) return null
   return { peerId: peer.peerId, provider: routing.provider.provider, serviceId: routing.serviceId }
 }
 
-export async function buildRoutingServices(peers: PeerInfo[], client: ModelRoutingClientApi, node: Pick<AntseedNode, 'sendRequest'>, modelsCache = new RoutingModelsCache()) {
-  const offers = buildNetworkServiceOffers(peers)
-  const services = peers.flatMap(peer => routingServicesOf(peer).flatMap(({ provider, serviceId, protocol }) => {
-    try {
-      const target = { peerId: peer.peerId, provider: provider.provider, serviceId }
-      const model = provider.serviceUnitBillingModels?.[serviceId]?.[protocol]
-      if (!model || validateUnitBillingModelForProtocolV1(protocol, model).length) return []
-      const price = evaluateUnitBilling(model, { sellerPeerId: peer.peerId, provider: provider.provider, service: serviceId, serviceApiProtocol: protocol }, { units: { completed_requests: 1 } })
-      return [{ peer, target, protocol, priceMicroUsdc: price.toString() }]
-    } catch {
-      return []
-    }
+/** What one ranking costs, in USDC base units, by the service's announced billing; null when it cannot be read. */
+function rankingPriceUsdc(peer: PeerInfo, { provider, serviceId, protocol }: ReturnType<typeof routingServicesOf>[number]): bigint | null {
+  const model = provider.serviceUnitBillingModels?.[serviceId]?.[protocol]
+  if (!model || validateUnitBillingModelForProtocolV1(protocol, model).length) return null
+  try {
+    return evaluateUnitBilling(model, { sellerPeerId: peer.peerId, provider: provider.provider, service: serviceId, serviceApiProtocol: protocol }, { units: { completed_requests: 1 } })
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Whether one ranking from `(provider, serviceId)` on `peer` is free under both
+ * the routing service's unit-billing evaluation and `buyer-core`'s billing free
+ * predicate (`isRouteFreeByPrice`, which also verifies zero token pricing so a
+ * $0 ranking quote with paid or unknown token pricing cannot enter reserve negotiation).
+ */
+export function routingServiceFreeStatus(peer: PeerInfo, provider: string, serviceId: string): 'free' | 'paid' | 'unknown' {
+  const wantedService = routingServiceIdKey(serviceId)
+  const entry = routingServicesOf(peer).find(
+    (candidate) => candidate.provider.provider === provider && routingServiceIdKey(candidate.serviceId) === wantedService,
+  )
+  if (!entry) return 'unknown'
+  const price = rankingPriceUsdc(peer, entry)
+  if (price === null) return 'unknown'
+  if (price > 0n) return 'paid'
+  return isRouteFreeByPrice(peer, entry.provider.provider, entry.serviceId, entry.protocol) ? 'free' : 'paid'
+}
+
+export async function buildRoutingServices(
+  peers: PeerInfo[],
+  client: ModelRoutingClientApi,
+  node: Pick<AntseedNode, 'sendRequest'>,
+  modelsCache = new RoutingModelsCache(),
+  offers = buildNetworkServiceOffers(peers),
+) {
+  const services = peers.flatMap(peer => routingServicesOf(peer).flatMap((entry) => {
+    const price = rankingPriceUsdc(peer, entry)
+    if (price === null) return []
+    const target = { peerId: peer.peerId, provider: entry.provider.provider, serviceId: entry.serviceId }
+    return [{ peer, target, protocol: entry.protocol, priceMicroUsdc: price.toString() }]
   }))
   return Promise.all(services.map(async ({ peer, target, protocol, priceMicroUsdc }) => {
     const service = {

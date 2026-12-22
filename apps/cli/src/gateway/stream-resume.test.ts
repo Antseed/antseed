@@ -6,6 +6,8 @@ import * as http from 'node:http'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
+import { FREE_ONLY_ROUTING_CAPABILITY } from '../proxy/spend-attribution.js'
+import { FREE_ONLY_PRICE_CAPS } from '../routing-policy/policy.js'
 import { GatewayAccounting } from './accounting.js'
 import { tempDataDir } from './console-api/test-support.js'
 import { GatewayServer } from './server.js'
@@ -43,6 +45,17 @@ async function streamingBuyer(intervalMs = 10) {
   let cancelled = 0
   let completed = 0
   const server = http.createServer((req, res) => {
+    if (req.url?.startsWith('/_antseed/attributed-spend')) {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        ok: true,
+        bootId: 'stream-buyer',
+        oldestSeq: 1,
+        cursor: 0,
+        events: [],
+        capabilities: [FREE_ONLY_ROUTING_CAPABILITY],
+      }))
+      return
+    }
     req.resume()
     req.on('end', () => {
       requests++
@@ -87,6 +100,7 @@ async function startGateway(store: GatewayStore, buyerPort: number, streamResume
     identityAddress: async () => null,
     spendFeedState: () => feed.state,
     refreshSpendFeed: () => feed.pollOnce(),
+    buyerHasCapability: (name) => feed.hasCapability(name),
     onLog: (message) => logs.push(message),
     // Lets a request carry a routing requirement (a TEE seller) to the buyer.
     controlSecret: 'test-secret',
@@ -392,4 +406,26 @@ test('a second gateway on the same data dir keeps the first one\'s stored stream
     second.disposeAll()
     cleanup()
   }
+})
+
+test('a retained free-only stream replays even after the buyer goes offline', async () => {
+  await withGateway({}, async ({ port, buyer, store, logs }) => {
+    const freeKey = store.createKey({
+      label: 'FreeOnly',
+      buyerIdentity: DEFAULT_BUYER_IDENTITY,
+      limits: NO_LIMITS,
+      expiresAt: null,
+      routingPolicy: FREE_ONLY_PRICE_CAPS,
+    })
+    const first = await chat(port, freeKey.secret, { dropAfterBytes: 2_000 })
+    assert.equal(first.dropped, true)
+    await waitFor(() => logs.some((line) => line.includes('kept for its retry')))
+    await waitFor(() => buyer.completed === 1)
+    await buyer.close()
+
+    const retry = await chat(port, freeKey.secret)
+    assert.equal(retry.status, 200)
+    assert.equal(retry.body, FULL_ANSWER)
+    assert.equal(buyer.requests, 1)
+  })
 })
