@@ -3156,8 +3156,9 @@ export class SellerPaymentManager {
     const { amount } = this._getSettleParams(channelId);
     if (idleMs >= (this._config.closeIdleMs ?? DEFAULT_CLOSE_IDLE_MS)) {
       debugLog(`[SellerPayment] Channel ${idleText}, past the close timeout — closing`);
-      if (amount <= onChainSettled && activeOnChain) {
-        // Nothing left to collect: closing at the settled amount needs no signature and releases the reserve.
+      if (amount < onChainSettled && activeOnChain) {
+        // The stored auth can't be submitted below the settled amount. One at that amount still goes along
+        // (settleSession): a colony pool pays its workers from it.
         await this._closeWithoutAuth(channelId, channel.peerId, onChainSettled);
       } else {
         await this.settleSession(channel.peerId, { cleanupOnFailure: true });
@@ -3341,21 +3342,21 @@ export class SellerPaymentManager {
   }
 
   /**
-   * Close a channel with nothing left to collect (no signed auth, or the
-   * signed amount is already settled) using the current on-chain settled
-   * cumulative as finalAmount. This intentionally settles no additional
-   * spend, but still marks the channel closed and releases the remaining
-   * reserved deposit back to the buyer.
+   * Close a zombie channel (buyer gone, no signed auth or only one below the
+   * settled amount) using the current on-chain settled cumulative as
+   * finalAmount. This intentionally settles no additional spend, but still
+   * marks the channel closed and releases the remaining reserved deposit back
+   * to the buyer.
    */
   private async _closeWithoutAuth(channelId: string, peerId: string, onChainSettled: bigint): Promise<void> {
     const retries = this._closeRetryCount.get(channelId) ?? 0;
     if (retries >= SellerPaymentManager.MAX_CLOSE_RETRIES) {
-      debugWarn(`[SellerPayment] Close at the settled amount failed ${retries} times for ${channelId.slice(0, 18)}... — falling back to local eviction`);
-      this._evictStaleChannel(channelId, peerId, 'nothing to collect, close retries exhausted', CHANNEL_STATUS.TIMEOUT);
+      debugWarn(`[SellerPayment] Zombie close failed ${retries} times for ${channelId.slice(0, 18)}... — falling back to local eviction`);
+      this._evictStaleChannel(channelId, peerId, 'no auths, past deadline, close retries exhausted', CHANNEL_STATUS.TIMEOUT);
       return;
     }
 
-    debugLog(`[SellerPayment] Closing channel ${channelId.slice(0, 18)}... at the settled amount, finalAmount=${onChainSettled} (attempt ${retries + 1}/${SellerPaymentManager.MAX_CLOSE_RETRIES})`);
+    debugLog(`[SellerPayment] Closing zombie channel ${channelId.slice(0, 18)}... finalAmount=${onChainSettled} (attempt ${retries + 1}/${SellerPaymentManager.MAX_CLOSE_RETRIES})`);
     const closeResult = await this._submitClose(
       channelId,
       onChainSettled,
@@ -3363,15 +3364,15 @@ export class SellerPaymentManager {
     );
     if (closeResult.closed) {
       this._closeRetryCount.delete(channelId);
-      this._evictStaleChannel(channelId, peerId, 'closed on-chain at the settled amount', CHANNEL_STATUS.SETTLED, onChainSettled.toString());
+      this._evictStaleChannel(channelId, peerId, 'zombie closed on-chain', CHANNEL_STATUS.SETTLED, closeResult.amount.toString());
     } else if (this._isRetryableTxSubmissionFailure(closeResult.error)) {
       debugWarn(
-        `[SellerPayment] Close at the settled amount hit transaction backpressure for ${channelId.slice(0, 18)}... ` +
+        `[SellerPayment] Zombie close hit transaction backpressure for ${channelId.slice(0, 18)}... ` +
         `— keeping channel for retry: ${this._formatError(closeResult.error)}`,
       );
     } else {
       this._closeRetryCount.set(channelId, retries + 1);
-      debugWarn(`[SellerPayment] Close at the settled amount failed (attempt ${retries + 1}): ${this._formatError(closeResult.error)}`);
+      debugWarn(`[SellerPayment] Zombie close failed (attempt ${retries + 1}): ${this._formatError(closeResult.error)}`);
     }
   }
 

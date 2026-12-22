@@ -49,6 +49,7 @@ import {
   getUnsupportedUnitBillingWarning,
   isPublicRpcUrl,
   mergeSellerRuntimeEnv,
+  parseCloseIdleMsEnv,
   parseOptionalNonNegativeIntegerEnv,
   parseOptionalPositiveIntegerEnv,
   resolveMinSettleDelta,
@@ -496,6 +497,18 @@ test('parseOptionalNonNegativeIntegerEnv accepts 0 and positive integer env valu
   assert.equal(parseOptionalNonNegativeIntegerEnv(undefined), undefined);
   assert.equal(parseOptionalNonNegativeIntegerEnv('-1'), undefined);
   assert.equal(parseOptionalNonNegativeIntegerEnv('30m'), undefined);
+});
+
+test('parseCloseIdleMsEnv accepts only a delay setTimeout can hold', () => {
+  assert.equal(parseCloseIdleMsEnv('1'), 1);
+  assert.equal(parseCloseIdleMsEnv(' 43200000 '), 43_200_000);
+  assert.equal(parseCloseIdleMsEnv('2147483647'), 2_147_483_647);
+  // One more and Node fires the timer after 1 ms, closing channels right after each request.
+  assert.equal(parseCloseIdleMsEnv('2147483648'), undefined);
+  assert.equal(parseCloseIdleMsEnv('9'.repeat(400)), undefined);
+  assert.equal(parseCloseIdleMsEnv('0'), undefined);
+  assert.equal(parseCloseIdleMsEnv('12h'), undefined);
+  assert.equal(parseCloseIdleMsEnv(undefined), undefined);
 });
 
 test('resolveMinSettleDelta parses --min-settle-delta exactly and rejects amounts it cannot represent', () => {

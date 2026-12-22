@@ -4085,7 +4085,7 @@ describe('SellerPaymentManager', () => {
         expect(settle).toHaveBeenCalledOnce();
       });
 
-      it('closes a reloaded channel that is already settled on-chain, releasing the reserve', async () => {
+      it('closes a reloaded channel already settled on-chain with its stored auth, releasing the reserve', async () => {
         const channelId = makeChannelId(52);
         const { mgr, settle, close } = await restartWithIdleChannel(channelId, 13 * HOUR, SIGNED);
 
@@ -4093,10 +4093,27 @@ describe('SellerPaymentManager', () => {
 
         expect(settle).not.toHaveBeenCalled();
         expect(close).toHaveBeenCalledOnce();
-        expect(close.mock.calls[0]![2]).toBe(SIGNED);
+        // Channels needs no signature at the settled amount, but a colony pool pays its workers from this auth.
+        const [, closedChannel, amount, closeMetadata, sig] = close.mock.calls[0]!;
+        expect([closedChannel, amount, closeMetadata, sig]).toEqual([channelId, SIGNED, metadata, '0xdead']);
         const stored = store.getChannel(channelId)!;
         expect(stored.status).toBe(CHANNEL_STATUS.SETTLED);
         expect(stored.settledAmount).toBe(SIGNED.toString());
+      });
+
+      it('closes a reloaded channel settled above its stored auth at the settled amount, without that auth', async () => {
+        const channelId = makeChannelId(59);
+        const onChainSettled = SIGNED + 1n;
+        const { mgr, close } = await restartWithIdleChannel(channelId, 13 * HOUR, onChainSettled);
+
+        await mgr.checkTimeouts();
+
+        expect(close).toHaveBeenCalledOnce();
+        const [, closedChannel, amount, closeMetadata, sig] = close.mock.calls[0]!;
+        expect([closedChannel, amount, closeMetadata, sig]).toEqual([channelId, onChainSettled, '0x', '0x']);
+        const stored = store.getChannel(channelId)!;
+        expect(stored.status).toBe(CHANNEL_STATUS.SETTLED);
+        expect(stored.settledAmount).toBe(onChainSettled.toString());
       });
 
       it('leaves a reloaded channel alone while it is within the settle timeout', async () => {

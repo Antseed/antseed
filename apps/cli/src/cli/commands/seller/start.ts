@@ -384,6 +384,12 @@ export function parseOptionalPositiveIntegerEnv(value: string | undefined): numb
   return parsed !== undefined && parsed > 0 ? parsed : undefined
 }
 
+/** Idle close timeout in ms; undefined when unset, malformed or above 2^31-1, where Node's setTimeout fires after 1 ms. */
+export function parseCloseIdleMsEnv(value: string | undefined): number | undefined {
+  const parsed = parseOptionalPositiveIntegerEnv(value)
+  return parsed !== undefined && parsed <= 2_147_483_647 ? parsed : undefined
+}
+
 export function buildSellerRuntimeOverridesFromFlags(options: {
   reserve?: number
   inputUsdPerMillion?: number
@@ -775,9 +781,9 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       const settlementIdleMsRaw = process.env['ANTSEED_SETTLEMENT_IDLE_MS']
       const settlementIdleMs = settlementIdleMsRaw ? parseInt(settlementIdleMsRaw, 10) : 600_000
       const closeIdleMsRaw = process.env['ANTSEED_CLOSE_IDLE_MS']
-      const closeIdleMs = closeIdleMsRaw !== undefined && /^[1-9]\d*$/.test(closeIdleMsRaw.trim()) ? Number(closeIdleMsRaw.trim()) : undefined
+      const closeIdleMs = parseCloseIdleMsEnv(closeIdleMsRaw)
       if (closeIdleMsRaw !== undefined && closeIdleMs === undefined) {
-        console.warn(chalk.yellow(`Ignoring ANTSEED_CLOSE_IDLE_MS="${closeIdleMsRaw}": it must be a whole number of milliseconds above zero. Using the default (12 hours).`))
+        console.warn(chalk.yellow(`Ignoring ANTSEED_CLOSE_IDLE_MS="${closeIdleMsRaw}": it must be a whole number of milliseconds from 1 to 2147483647. Using the default (12 hours).`))
       }
       const sellerWalletAddress = process.env['ANTSEED_SELLER_WALLET_ADDRESS']
 
