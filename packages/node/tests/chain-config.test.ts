@@ -92,7 +92,7 @@ describe('recognized-usage deployment configuration', () => {
     }
   });
 
-  it('keeps the live V1 contracts on Base, and drops the built-in ones for a caller\'s own V2 deployment', () => {
+  it('keeps the live V1 contracts beside V2 addresses set for the same stack, and drops them for a separate deployment', () => {
     const v1 = {
       verificationContractAddress: DEPLOYED_CONTRACT_ADDRESSES['base-mainnet'].verificationContractAddress,
       verificationResultsAddress: DEPLOYED_CONTRACT_ADDRESSES['base-mainnet'].verificationResultsAddress,
@@ -100,8 +100,16 @@ describe('recognized-usage deployment configuration', () => {
     };
     expect(v1.verificationContractAddress).toBeDefined();
     expect(resolveChainConfig({ chainId: 'base-mainnet' })).toMatchObject(v1);
-    const own = resolveChainConfig({ chainId: 'base-mainnet', ...V2_FIELDS });
-    for (const key of Object.keys(v1) as Array<keyof typeof v1>) expect(own[key], key).toBeUndefined();
+    // V2 beside V1 on Base: the buyer reads V1 until the points policy registry swaps it out.
+    expect(resolveChainConfig({ chainId: 'base-mainnet', ...V2_FIELDS })).toMatchObject({ ...v1, ...V2_FIELDS });
+    const base = getChainConfig('base-mainnet');
+    expect(resolveChainConfig({
+      chainId: 'base-mainnet', ...V2_FIELDS, channelsContractAddress: base.channelsContractAddress.toLowerCase(),
+    })).toMatchObject(v1);
+    for (const field of ['channelsContractAddress', 'usageAccountingAddress', 'pointsPolicyRegistryAddress'] as const) {
+      const own = resolveChainConfig({ chainId: 'base-mainnet', ...V2_FIELDS, [field]: '0x0000000000000000000000000000000000000b01' });
+      for (const key of Object.keys(v1) as Array<keyof typeof v1>) expect(own[key], `${field}: ${key}`).toBeUndefined();
+    }
   });
 
   it('does not expose mainnet deployment metadata for local chains', () => {

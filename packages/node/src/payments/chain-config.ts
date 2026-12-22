@@ -227,6 +227,12 @@ export function withRecognizedUsageDefaults(config: ChainConfig): ChainConfig {
   };
 }
 
+/** The contracts that tell one deployment from another: a caller that replaces one runs a stack of its own. */
+const STACK_ADDRESS_FIELDS = [
+  'depositsContractAddress', 'channelsContractAddress', 'registryContractAddress', 'identityRegistryAddress',
+  'sellerPoolsAddress', 'usageAccountingAddress', 'pointsPolicyRegistryAddress',
+] as const;
+
 /**
  * Resolve a full chain config from user overrides.
  * User config values take precedence over protocol defaults.
@@ -288,8 +294,10 @@ export function resolveChainConfig(overrides?: {
     && overrides.verificationContractAddress.toLowerCase() !== base.verificationContractAddress?.toLowerCase();
   const { verificationResultsAddress: defaultResultsAddress, ...baseWithoutResults } = base;
   const inheritedResults = kbfOverridden || !defaultResultsAddress ? {} : { verificationResultsAddress: defaultResultsAddress };
-  // The built-in V1 contracts are not the predecessor of a caller's own V2 deployment.
-  const withoutV1 = v2Overridden
+  // The built-in V1 contracts stay beside V2 addresses set for the same stack: buyers read V1 until the points policy
+  // registry swaps it out. They are not the predecessor of a V2 deployment on contracts of the caller's own.
+  const ownStack = STACK_ADDRESS_FIELDS.some((field) => overrides?.[field] && overrides[field].toLowerCase() !== base[field]?.toLowerCase());
+  const withoutV1 = v2Overridden && ownStack
     ? { verificationContractAddress: undefined, verificationResultsAddress: undefined, verificationPointsPolicyAddress: undefined }
     : {};
   return {
