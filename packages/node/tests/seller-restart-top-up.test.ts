@@ -250,7 +250,7 @@ describe('a seller restarted around a top-up', () => {
       sessionTracker: null,
       announcer: null,
       emit: () => false,
-    } as never);
+    });
     const process = {
       dataDir, store, payments, alive: true,
       paymentMux: undefined as unknown as PaymentMux,
@@ -415,7 +415,7 @@ describe('a seller restarted around a top-up', () => {
     const balance = async () => ({ available: chain.available(), reserved: chain.reserved(), lastActivityAt: 0n });
     vi.spyOn(buyer.depositsClient, 'getBuyerBalance').mockImplementation(balance);
     buyerChannels = new ChannelsClient({ rpcUrl: 'http://127.0.0.1:1', contractAddress: CHANNELS_ADDRESS, evmChainId: CHAIN_ID });
-    const emitter: NegotiationEmitter = { emit: () => false } as never;
+    const emitter: NegotiationEmitter = { emit: () => false };
     negotiator = new BuyerPaymentNegotiator(buyerIdentity, buyer, buyer.depositsClient, buyerChannels, buyerStore, {}, emitter);
     requestHandler = new BuyerRequestHandler({}, {
       localPeerId: buyerPeer,
