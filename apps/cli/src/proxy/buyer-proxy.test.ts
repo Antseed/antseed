@@ -8765,37 +8765,58 @@ test('a seller serving one model as slow images and fast chat: neither changes t
   assert.equal(deadline(true), 120_000)
 })
 
-test('a buyer restoring timings saved before this fix does not give up on a healthy 40 s image seller', async (t) => {
-  const { clock, slow, proxy } = proxyWithImageSellers(t)
+/**
+ * Starts the proxy from a state file of a version before this fix, holding what it saved for `peer` after 40 s
+ * images that billed 4,160 output tokens each: a start of about 1 s.
+ */
+async function restorePreFixTimings(proxy: BuyerProxy, peer: PeerInfo, now: number) {
   const dataDir = await mkdtemp(join(tmpdir(), 'antseed-media-timing-'))
+  const legacy = {
+    successes: 3, failures: 0, decayedAt: now, firstTokenMs: 1_000, streamFirstTokenMs: null, tokensPerSecond: null,
+    provenTokensPerSecond: 100, lastSuccessAt: now, lastFailureAt: 0, lastFailureReason: null,
+  }
+  // Later saves go where the other tests' do, so none writes into the folder being removed.
+  const stateFile = (proxy as any)._stateFile
   try {
-    // What earlier versions saved for a seller whose 40 s images bill 4,160 output tokens: a start of about 1 s.
-    const key = sellerHealthKey(slow.peerId, policyModelKey('gpt-5'))
-    const legacy = {
-      successes: 3, failures: 0, decayedAt: clock.now(), firstTokenMs: 1_000, streamFirstTokenMs: null, tokensPerSecond: null,
-      provenTokensPerSecond: 100, lastSuccessAt: clock.now(), lastFailureAt: 0, lastFailureReason: null,
-    }
-    // Restore from a state file of that version, then save where the other tests do, so no later save writes into
-    // the folder being removed.
-    const stateFile = (proxy as any)._stateFile
     ;(proxy as any)._stateFile = join(dataDir, 'buyer.state.json')
-    await writeFile((proxy as any)._stateFile, JSON.stringify({ sellerHealth: [[key, legacy]] }))
+    await writeFile((proxy as any)._stateFile, JSON.stringify({ sellerHealth: [[sellerHealthKey(peer.peerId, policyModelKey('gpt-5')), legacy]] }))
     await (proxy as any)._hydratePeersFromStateFile()
-    ;(proxy as any)._stateFile = stateFile
-    assert.equal(sellerHealthOf(proxy, slow, clock.now()).firstTokenMs, 1_000)
-    const attempts: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
-      attempts.push(peer.peerId)
-      return imageAfter(peer.peerId === slow.peerId ? 40_000 : 0, options.signal, request.requestId)
-    }
-
-    for (let i = 0; i < 3; i += 1) assert.equal((await invokeOnSellerDeadlineClock(t, proxy, imageRequest())).statusCode, 200)
-
-    assert.deepEqual(attempts, [slow.peerId, slow.peerId, slow.peerId])
-    assert.equal(sellerHealthOf(proxy, slow, clock.now()).failures, 0)
   } finally {
+    ;(proxy as any)._stateFile = stateFile
     await rm(dataDir, { recursive: true, force: true })
   }
+  assert.equal(sellerHealthOf(proxy, peer, now).firstTokenMs, 1_000)
+}
+
+test('a buyer restoring timings saved before this fix does not give up on a healthy 40 s image seller', async (t) => {
+  const { clock, slow, proxy } = proxyWithImageSellers(t)
+  await restorePreFixTimings(proxy, slow, clock.now())
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
+    attempts.push(peer.peerId)
+    return imageAfter(peer.peerId === slow.peerId ? 40_000 : 0, options.signal, request.requestId)
+  }
+
+  for (let i = 0; i < 3; i += 1) assert.equal((await invokeOnSellerDeadlineClock(t, proxy, imageRequest())).statusCode, 200)
+
+  assert.deepEqual(attempts, [slow.peerId, slow.peerId, slow.peerId])
+  assert.equal(sellerHealthOf(proxy, slow, clock.now()).failures, 0)
+})
+
+test('a seller with timings saved before this fix that stalls on its next image is given up on within 2 min', async (t) => {
+  const { clock, slow, other, proxy } = proxyWithImageSellers(t)
+  await restorePreFixTimings(proxy, slow, clock.now())
+  const attempts: Array<{ peerId: string; at: number }> = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
+    attempts.push({ peerId: peer.peerId, at: Date.now() })
+    return imageAfter(peer.peerId === slow.peerId ? 3_600_000 : 0, options.signal, request.requestId)
+  }
+
+  const res = await invokeOnSellerDeadlineClock(t, proxy, imageRequest(), 180)
+
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(attempts.map((attempt) => attempt.peerId), [slow.peerId, other.peerId])
+  assert.equal(attempts[1]!.at - attempts[0]!.at, 120_000)
 })
 
 test('an image seller that freezes after answers the buyer timed is still given up on within 2 min', async (t) => {
@@ -8824,6 +8845,8 @@ test('an image seller that freezes after answers the buyer timed is still given 
 
 test('the route preview of an image-only model ranks its sellers on their image timings, as image requests are routed', async (t) => {
   const { slow, other, proxy } = proxyWithImageSellers(t)
+  // What the seller reports is timed on its text, and is not shown as a reason for an image pick.
+  other.providerServicePerformance = { openai: { services: { 'gpt-5': { requests: 300, successRate: 1, firstTokenMsP50: 300, tokensPerSecondP50: 90 } } } }
   for (let i = 0; i < 3; i += 1) {
     (proxy as any)._recordSellerSuccess(slow.peerId, 'gpt-5', { firstTokenMs: 50_000, outputTokens: 4_160, streamed: false, media: true })
     ;(proxy as any)._recordSellerSuccess(other.peerId, 'gpt-5', { firstTokenMs: 5_000, outputTokens: 4_160, streamed: false, media: true })
@@ -8834,6 +8857,7 @@ test('the route preview of an image-only model ranks its sellers on their image 
   assert.deepEqual(preview.filter((c: any) => c.eligible).map((c: any) => c.peerId), [other.peerId, slow.peerId])
   assert.equal(preview[0].selection.firstTokenMs, 5_000)
   assert.equal(preview[0].selection.tokensPerSecond, null)
+  assert.deepEqual(preview[0].selection.reported, { requests: 300, successRate: 1, firstTokenMsP50: null, tokensPerSecondP50: null })
 })
 
 for (const [name, sellerStartAfterPayment] of [

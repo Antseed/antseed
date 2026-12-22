@@ -587,22 +587,22 @@ describe('seller health', () => {
     expect(stats).toMatchObject({ successes: 6, firstTokenMs: 1_000, streamFirstTokenMs: null, tokensPerSecond: null, provenTokensPerSecond: null });
     expect(stats.media).toEqual({ firstTokenMs: 40_000, streamFirstTokenMs: null });
     expect(adaptiveFirstTokenTimeoutMs(stats, 400, false)).toBe(36_000);
-    expect(adaptiveFirstTokenTimeoutMs(stats, 400, false, true)).toBe(120_000);
+    expect(adaptiveFirstTokenTimeoutMs(stats, 400, false, { media: true })).toBe(120_000);
     const network = { firstTokenMs: 4_000, tokensPerSecond: 50 };
     const shape = { inputTokens: 1_000, outputTokens: 400 };
     expect(scoreAdaptiveRoute(a, stats, shape, network, NOW).expectedSeconds).toBeCloseTo(1 + 400 / 50);
     expect(scoreAdaptiveRoute(a, stats, { ...shape, media: true }, network, NOW)).toMatchObject({ expectedSeconds: 40, observedFirstTokenMs: 40_000 });
 
     // Until it has streamed, a streamed image waits as long as a whole one takes.
-    expect(adaptiveFirstTokenTimeoutMs(stats, 400, true, true)).toBe(120_000);
+    expect(adaptiveFirstTokenTimeoutMs(stats, 400, true, { media: true })).toBe(120_000);
     // A streamed image is timed by its first frame, apart from the text streams and from whole images: streams
     // whose first frame comes at once do not shorten the wait for an image without a stream.
     for (let i = 0; i < 10; i += 1) media(120, true);
     const streamed = book.stats(a.peerId, a.serviceId, NOW)!;
     expect(streamed.media).toEqual({ firstTokenMs: 40_000, streamFirstTokenMs: 120 });
     expect(streamed.streamFirstTokenMs).toBeNull();
-    expect(adaptiveFirstTokenTimeoutMs(streamed, 400, true, true)).toBe(30_000);
-    expect(adaptiveFirstTokenTimeoutMs(streamed, 400, false, true)).toBe(120_000);
+    expect(adaptiveFirstTokenTimeoutMs(streamed, 400, true, { media: true })).toBe(30_000);
+    expect(adaptiveFirstTokenTimeoutMs(streamed, 400, false, { media: true })).toBe(120_000);
     expect(scoreAdaptiveRoute(a, streamed, { ...shape, media: true }, network, NOW).expectedSeconds).toBe(40);
   });
 
@@ -614,7 +614,7 @@ describe('seller health', () => {
     expect(scoreAdaptiveRoute(reporting, null, { ...shape, media: true }, network, NOW).expectedSeconds).toBe(4);
   });
 
-  it('a record saved before media was timed apart gives image and speech requests no timing, and media timings persist', () => {
+  it('a record saved before media was timed apart gives image and speech requests no timing, only the longest wait, and media timings persist', () => {
     // What earlier versions saved for a seller whose 40 s images billed 4,160 output tokens: a start of about 1 s.
     const legacy = {
       successes: 3, failures: 0, decayedAt: NOW, firstTokenMs: 1_000, streamFirstTokenMs: null, tokensPerSecond: null,
@@ -624,14 +624,17 @@ describe('seller health', () => {
       SellerHealthBook.parse(JSON.parse(JSON.stringify([[`${id('a')}|model-x`, record]])), NOW).stats(id('a'), 'model-x', NOW);
     const legacyStats = restored(legacy);
     expect(legacyStats?.media).toBeNull();
-    expect(adaptiveFirstTokenTimeoutMs(legacyStats, 400, false, true)).toBeNull();
+    // Not the 36 s its old start time gives, nor no limit at all: the 2 min a seller the buyer knows gets.
+    expect(adaptiveFirstTokenTimeoutMs(legacyStats, 400, false)).toBe(36_000);
+    expect(adaptiveFirstTokenTimeoutMs(legacyStats, 400, false, { media: true })).toBe(120_000);
+    expect(adaptiveFirstTokenTimeoutMs(restored({ ...legacy, successes: 1 }), 400, false, { media: true })).toBeNull();
     const imageShape = { inputTokens: 1_000, outputTokens: 400, media: true };
     expect(scoreAdaptiveRoute(seller('a', 0, 0), legacyStats, imageShape, { firstTokenMs: 4_000, tokensPerSecond: 50 }, NOW))
       .toMatchObject({ observedFirstTokenMs: null, expectedSeconds: 4 });
 
-    const mediaStats = restored({ ...legacy, media: { firstTokenMs: 40_000, streamFirstTokenMs: 'soon' } });
-    expect(mediaStats?.media).toEqual({ firstTokenMs: 40_000, streamFirstTokenMs: null });
-    expect(adaptiveFirstTokenTimeoutMs(mediaStats, 400, false, true)).toBe(120_000);
+    const mediaStats = restored({ ...legacy, media: { firstTokenMs: 10_000, streamFirstTokenMs: 'soon' } });
+    expect(mediaStats?.media).toEqual({ firstTokenMs: 10_000, streamFirstTokenMs: null });
+    expect(adaptiveFirstTokenTimeoutMs(mediaStats, 400, false, { media: true })).toBe(4 * (10_000 + 8_000));
     for (const malformed of ['fast', [], { firstTokenMs: -5, streamFirstTokenMs: 'soon' }]) {
       expect(restored({ ...legacy, media: malformed })?.media).toBeNull();
     }

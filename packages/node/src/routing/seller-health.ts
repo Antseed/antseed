@@ -53,6 +53,8 @@ export const MAX_REPORTED_SUCCESS_PRIOR = 0.95
 /** Weight of a seller's record on its other models, for a model with no data of its own. */
 const SELLER_WIDE_WEIGHT = 0.5
 const DEFAULT_FIRST_TOKEN_MS = 4_000
+/** The longest an adaptive timeout waits for a seller to start answering. */
+const MAX_ADAPTIVE_TIMEOUT_MS = 120_000
 const DEFAULT_TOKENS_PER_SECOND = 50
 /** At least this share of an answer without a stream counts as the wait for its start... */
 const NON_STREAMED_MIN_START_SHARE = 0.1
@@ -189,19 +191,19 @@ export class SellerHealthBook {
     this._update(peerId, serviceId, now, (stats) => {
       const next = { ...stats, successes: stats.successes + 1, lastSuccessAt: now }
       if (!timing) return next
+      // Time to the first frame for a stream, or time to the full reply otherwise.
+      const initialResponseMs = finiteNonNegative(timing.firstTokenMs) ? timing.firstTokenMs : null
       if (timing.media) {
         // A stream's first frame can come long before the media is done, so it never stands for the whole time
         // of an answer without a stream: each kind of answer keeps its own figure.
-        if (!finiteNonNegative(timing.firstTokenMs)) return next
+        if (initialResponseMs === null) return next
         const media = stats.media ?? { firstTokenMs: null, streamFirstTokenMs: null }
         next.media = timing.streamed
-          ? { ...media, streamFirstTokenMs: ema(media.streamFirstTokenMs, timing.firstTokenMs) }
-          : { ...media, firstTokenMs: ema(media.firstTokenMs, timing.firstTokenMs) }
+          ? { ...media, streamFirstTokenMs: ema(media.streamFirstTokenMs, initialResponseMs) }
+          : { ...media, firstTokenMs: ema(media.firstTokenMs, initialResponseMs) }
         return next
       }
       const outputTokens = finiteNonNegative(timing.outputTokens) ? timing.outputTokens : 0
-      // Time to the first frame for a stream, or time to the full reply otherwise.
-      const initialResponseMs = finiteNonNegative(timing.firstTokenMs) ? timing.firstTokenMs : null
       const streamMs = finiteNonNegative(timing.streamMs) ? timing.streamMs : null
       // The answer's tokens over its whole time are a speed the seller at
       // least reached, since part of that time was the wait for the start.
@@ -667,19 +669,26 @@ function rendezvousPick<T>(pool: T[], weights: number[], peerId: (candidate: T) 
  * Null when the buyer has too little data on the seller to judge. An image or
  * speech request (`media`) is timed on the seller's media answers alone.
  */
-export function adaptiveFirstTokenTimeoutMs(stats: SellerHealthStats | null, expectedOutputTokens: number, streamed: boolean, media = false): number | null {
+export function adaptiveFirstTokenTimeoutMs(
+  stats: SellerHealthStats | null,
+  expectedOutputTokens: number,
+  streamed: boolean,
+  { media = false }: { media?: boolean } = {},
+): number | null {
   if (!stats || stats.successes < 2) return null
   // A streamed answer is timed on the seller's stream starts alone, once it has any: its answers without a
   // stream, fast or slow, say nothing about when a stream starts.
   const firstTokenMs = observedFirstTokenMs(stats, streamed, media)
-  if (firstTokenMs === null) return null
+  // A seller the buyer knows but has not timed this kind of media from (its record may predate media timings)
+  // still gets the longest wait, so one that stalls does not hold the request until the transport gives up.
+  if (firstTokenMs === null) return media ? MAX_ADAPTIVE_TIMEOUT_MS : null
   // A timeout that is too short fails an answer that would have come, and the
   // expected tokens are a guess: count only a speed measured on streams, not
   // the higher one the seller's answers may prove. A media request counts the
   // default speed, never the seller's text speed.
   const tokensPerSecond = media ? DEFAULT_TOKENS_PER_SECOND : stats.tokensPerSecond ?? DEFAULT_TOKENS_PER_SECOND
   const generationMs = streamed ? 0 : estimateGenerationMs(expectedOutputTokens, tokensPerSecond)
-  return Math.round(Math.min(120_000, Math.max(30_000, 4 * (firstTokenMs + generationMs))))
+  return Math.round(Math.min(MAX_ADAPTIVE_TIMEOUT_MS, Math.max(30_000, 4 * (firstTokenMs + generationMs))))
 }
 
 /** How long an answer's tokens take to generate at a speed. */

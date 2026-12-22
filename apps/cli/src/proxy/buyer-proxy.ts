@@ -40,6 +40,7 @@ import {
   modelRouteTotalPrice,
   normalizedModelReputationScore,
   hasLiveDiffVerdict,
+  isAudioSpeechProtocol,
   verificationServiceKey,
   DIFF_VERIFICATION_REPUTATION_MULTIPLIER,
   peerSupportsCooperativeClose,
@@ -568,7 +569,7 @@ function conversationKeySource(
  * Image and speech answers: seller health times them apart from text, and the output tokens they bill
  * say nothing about their speed.
  */
-const isMediaProtocol = (protocol: ServiceApiProtocol | null): boolean => protocol === 'openai-images' || protocol === 'openai-audio-speech'
+const isMediaProtocol = (protocol: string | null): boolean => protocol === 'openai-images' || isAudioSpeechProtocol(protocol)
 
 /**
  * Size of a request, for weighing a seller's price against its speed: input
@@ -2110,7 +2111,7 @@ export class BuyerProxy {
     shape: Pick<RouteRequestShape, 'outputTokens' | 'streamed' | 'media'>,
   ): number | null {
     const stats = this._sellerHealth.stats(timedLike.peerId, this._healthServiceKey(timedLike.serviceId), this._now())
-    return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, shape.streamed === true, shape.media === true)
+    return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, shape.streamed === true, { media: shape.media === true })
   }
 
   /** A seller answered: count the success and how fast the answer came. */
@@ -2448,8 +2449,9 @@ export class BuyerProxy {
           reported: {
             requests: reported.requests,
             successRate: reported.successRate,
-            firstTokenMsP50: reported.firstTokenMsP50 ?? null,
-            tokensPerSecondP50: reported.tokensPerSecondP50 ?? null,
+            // Timed on the seller's text, these figures play no part in ranking an image or speech request.
+            firstTokenMsP50: shape.media ? null : reported.firstTokenMsP50 ?? null,
+            tokensPerSecondP50: shape.media ? null : reported.tokensPerSecondP50 ?? null,
           },
         } : {}),
       }
@@ -2559,8 +2561,8 @@ export class BuyerProxy {
     const peers = await this._getPeers()
     // A model sold only for images or speech is previewed as such a request is routed: on its sellers' media timings.
     const advertised = findAdvertisedServiceProtocols(peers, model)
-    const media = advertised.length > 0 && advertised.every((protocol) => isMediaProtocol(protocol as ServiceApiProtocol))
-    const plan = this._planChatModelRoutes(peers, model, requestPolicy, null, undefined, media)
+    const media = advertised.length > 0 && advertised.every(isMediaProtocol)
+    const plan = this._planChatModelRoutes(peers, model, requestPolicy, { media })
     const effective = plan.effectivePolicy
     const modelAllowed = policyAllowsModel(effective, model)
     // Routing never considers a service its seller announces as failing, so
@@ -4605,7 +4607,7 @@ export class BuyerProxy {
     // kind would use: the cheapest compatible one, not the first one advertised.
     const routable = new Set<string>()
     for (const protocol of CHAT_REQUEST_PROTOCOLS) {
-      for (const verdict of this._planChatModelRoutes(peers, serviceId, requestPolicy, protocol, openChannels).verdicts) {
+      for (const verdict of this._planChatModelRoutes(peers, serviceId, requestPolicy, { requestProtocol: protocol, openChannels }).verdicts) {
         if (verdict.eligible) routable.add(verdict.peer.peerId)
       }
       if (routable.size === peers.length) break
@@ -4619,7 +4621,16 @@ export class BuyerProxy {
    * video, speech); with one it resolves the provider a request of that kind uses.
    * `media` ranks it as an image or speech request without a stream instead of a streamed chat one.
    */
-  private _planChatModelRoutes(peers: PeerInfo[], model: string, requestPolicy: RoutingPolicy | null, requestProtocol: ServiceApiProtocol | null = null, openChannels?: () => Set<string> | null, media = false) {
+  private _planChatModelRoutes(
+    peers: PeerInfo[],
+    model: string,
+    requestPolicy: RoutingPolicy | null,
+    { requestProtocol = null, openChannels, media = false }: {
+      requestProtocol?: ServiceApiProtocol | null
+      openChannels?: (() => Set<string> | null) | undefined
+      media?: boolean
+    } = {},
+  ) {
     const request: SerializedHttpRequest = {
       requestId: randomUUID(),
       method: 'POST',
@@ -4631,12 +4642,13 @@ export class BuyerProxy {
     }
     const freeOnly = isFreeOnlyPolicy(requestPolicy)
     const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, { preferFreeRoutes: freeOnly })
+    // The size comes from the made-up body either way; `requestProtocol` only filters the sellers.
+    const shape = requestShape(request, null)
     return this._planModelRoutes({
       modelPeers: candidatePeers,
       modelPlans: routePlanByPeerId,
       request,
-      // The request planned is a streamed chat one, whatever `requestProtocol` filters sellers by.
-      shape: media ? { ...requestShape(request, 'openai-images'), streamed: false } : requestShape(request, 'openai-chat-completions'),
+      shape: { ...shape, media, streamed: !media && shape.streamed },
       requestProtocol,
       requestedService: model,
       explicitProvider: null,
