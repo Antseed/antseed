@@ -23,7 +23,7 @@ The policy editor groups its settings under **Sellers**, **Quality** (the minimu
 | **Sort by** | **Balanced**, **Lowest price**, **Lowest latency** or **Highest trust**. **Balanced** keeps the buyer's automatic order: the cheapest provider that passes the trust minimum, with trust only breaking ties (see [Router plugin API](/docs/router-api)). **Lowest latency** ranks by time to first token, which the buyer measures per provider and model on streamed answers; providers it hasn't measured yet come after the measured ones. |
 | **Free sellers first** | Rank free providers ahead of paid ones |
 | **Which models may be used** | **Any model**, or **Only these models**. Requests for other models get `403 model_not_allowed`. |
-| **Price limits** | Maximum input, output and cached-input price per million tokens, and price per image |
+| **Price limits** | Maximum input, output and cached-input price per million tokens, and price per image. Without a cached-input limit, the input limit also caps a seller's cached-input price. |
 | **Fallback chains** | For a model, an ordered list of providers to try first. **Strict** allows only those providers. |
 
 **Start from…** in the editor offers starting points: **Cheapest**, **Most trusted** (trust 70+, ranked by trust), **TEE only**, or only the providers of one seller list.
@@ -73,7 +73,7 @@ When a save would leave no provider able to serve, or asks for more than the lev
 
 The result appears at once:
 
-- the providers that would serve the request, in the order they are tried, with the numbers routing ranks them by;
+- the providers that would serve the request, in the order they are tried, with the numbers routing ranks them by. This is the ranking before any seller's remembered 429 `Retry-After`: a request moves a seller that asked to retry later after the others until then;
 - with **All**, each filtered-out provider with its reason, and the level whose rule keeps it out, for example **Gateway default** blocks it, or **Buyer config** requires trust 60+ (it has 55).
 
 After you try a model, each level in **Rules that apply** says how many of its providers that level keeps out.

@@ -2,6 +2,11 @@ import { createHash } from 'node:crypto';
 import { sanitizeConfig, stableStringify } from './config.mjs';
 
 export const MAX_SELLERS = 8;
+export const VIDEO_DOWNLOAD_HARD_MAX_BYTES = 0xFFFF_FFFF;
+export const VIDEO_MOCK_MAX_DURATION_MS = 0xFFFF_FFFF;
+
+export const isValidVideoDownloadBytes = (value) => Number.isInteger(value) && value >= 1 && value <= VIDEO_DOWNLOAD_HARD_MAX_BYTES;
+export const isValidVideoDownloadCount = (value) => Number.isInteger(value) && value >= 1;
 const SELLER_ID = /^[a-z0-9][a-z0-9-]{0,23}$/;
 export const TARGET_CAPABILITIES = {
   fork: new Set(['warpTime', 'sellerControl', 'mockControl', 'liveUpstream', 'desktop', 'buyerControl', 'buyerFaults', 'failpoints']),
@@ -87,6 +92,17 @@ export function normalizeTopology(topology = {}, source, overrides = {}) {
   if (!CONTRACT_LAYOUTS.includes(contracts)) throw new Error(`chain.contracts must be one of ${CONTRACT_LAYOUTS.join(', ')}`);
   const topUpThresholdBps = chainIn.topUpThresholdBps;
   if (topUpThresholdBps !== undefined && !(Number.isInteger(topUpThresholdBps) && topUpThresholdBps >= 1 && topUpThresholdBps <= 10_000)) throw new Error('chain.topUpThresholdBps must be 1-10000');
+  // How often the buyer rediscovers sellers (the CLI default is 5 minutes; the testbench uses 1 minute unless set).
+  const peerRefreshIntervalMs = buyerIn.peerRefreshIntervalMs;
+  if (peerRefreshIntervalMs !== undefined && !(Number.isInteger(peerRefreshIntervalMs) && peerRefreshIntervalMs >= 1000 && peerRefreshIntervalMs <= 3_600_000)) throw new Error('buyer.peerRefreshIntervalMs must be 1000-3600000');
+  const maxVideoDownloadBytes = buyerIn.maxVideoDownloadBytes;
+  if (maxVideoDownloadBytes !== undefined && !isValidVideoDownloadBytes(maxVideoDownloadBytes)) {
+    throw new Error(`buyer.maxVideoDownloadBytes must be an integer in range 1-${VIDEO_DOWNLOAD_HARD_MAX_BYTES}`);
+  }
+  const maxVideoDownloads = buyerIn.maxVideoDownloads;
+  if (maxVideoDownloads !== undefined && !isValidVideoDownloadCount(maxVideoDownloads)) {
+    throw new Error('buyer.maxVideoDownloads must be a positive integer');
+  }
   const caps = {};
   for (const key of ['maxReserveUsdc', 'maxPerRequestUsdc']) {
     if (buyerIn[key] !== undefined) caps[key.replace('Usdc', 'Micros')] = String(microsFromUsdc(buyerIn[key], `buyer.${key}`));
@@ -111,6 +127,9 @@ export function normalizeTopology(topology = {}, source, overrides = {}) {
       ...(buyerIn.maxPricing ?? source.buyer.maxPricing ? { maxPricing: structuredClone(buyerIn.maxPricing ?? source.buyer.maxPricing) } : {}),
       ...caps,
       ...(requestTimeoutMs !== undefined ? { requestTimeoutMs } : {}),
+      ...(peerRefreshIntervalMs !== undefined ? { peerRefreshIntervalMs } : {}),
+      ...(maxVideoDownloadBytes !== undefined ? { maxVideoDownloadBytes } : {}),
+      ...(maxVideoDownloads !== undefined ? { maxVideoDownloads } : {}),
       ...(buyerIn.env ? { env: normalizeEnv(buyerIn.env, 'buyer') } : {}),
     },
     chain: {
@@ -188,13 +207,76 @@ function range(value, label, max) {
   return [value[0], value[1]];
 }
 
+function reasoningEfforts(value, label) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${label} must map model ids to lists of levels`);
+  const out = {};
+  for (const [model, levels] of Object.entries(value)) {
+    if (!Array.isArray(levels) || levels.length === 0 || !levels.every((level) => typeof level === 'string' && level.length > 0)) {
+      throw new Error(`${label}.${model} must be a non-empty list of level names`);
+    }
+    out[model] = [...levels];
+  }
+  return out;
+}
+
 function rate(value, label) {
   if (value === undefined) return 0;
   if (typeof value !== 'number' || !(value >= 0 && value <= 1)) throw new Error(`${label} must be a rate between 0 and 1`);
   return value;
 }
 
-/** A seller's mock upstream: latency, usage mode and the fault rates it starts with (all but usage can change at run time). */
+const VIDEO_MOCK_STATUSES = new Set(['COMPLETED', 'FAILED']);
+const VIDEO_MOCK_DELIVERY_MODES = new Set(['direct', 'download_url']);
+const VIDEO_MOCK_RULES = new Map([
+  ['bytes', {
+    accepts: (value) => Number.isInteger(value) && value >= 64 && value <= VIDEO_DOWNLOAD_HARD_MAX_BYTES,
+    expected: `an integer in range 64-${VIDEO_DOWNLOAD_HARD_MAX_BYTES}`,
+  }],
+  ['durationMs', {
+    accepts: (value) => value === null || (Number.isInteger(value) && value >= 1 && value <= VIDEO_MOCK_MAX_DURATION_MS),
+    expected: `null or an integer in range 1-${VIDEO_MOCK_MAX_DURATION_MS}`,
+  }],
+  ['pollsBeforeComplete', {
+    accepts: (value) => Number.isInteger(value) && value >= 0 && value <= 20,
+    expected: 'an integer in range 0-20',
+  }],
+  ['status', {
+    accepts: (value) => VIDEO_MOCK_STATUSES.has(value),
+    expected: `one of ${[...VIDEO_MOCK_STATUSES].join(', ')}`,
+  }],
+  ['deliveryMode', {
+    accepts: (value) => VIDEO_MOCK_DELIVERY_MODES.has(value),
+    expected: `one of ${[...VIDEO_MOCK_DELIVERY_MODES].join(', ')}`,
+  }],
+  ['omitContentLength', {
+    accepts: (value) => typeof value === 'boolean',
+    expected: 'a boolean',
+  }],
+  ['cutAfterBytes', {
+    accepts: (value) => value === null || (Number.isInteger(value) && value >= 1),
+    expected: 'null or a positive integer',
+  }],
+]);
+
+/** Validates a mock video configuration or live patch, returning only the keys present. */
+export function normalizeMockVideo(video, label = 'mock.video') {
+  if (!video || typeof video !== 'object' || Array.isArray(video)) throw new Error(`${label} must be an object`);
+  const out = {};
+  for (const [key, value] of Object.entries(video)) {
+    const rule = VIDEO_MOCK_RULES.get(key);
+    if (!rule) throw new Error(`${label}.${key} is not a mock video setting (${[...VIDEO_MOCK_RULES.keys()].join(', ')})`);
+    if (value === undefined) continue;
+    if (!rule.accepts(value)) throw new Error(`${label}.${key} must be ${rule.expected}`);
+    out[key] = value;
+  }
+  return out;
+}
+
+/**
+ * A seller's mock upstream: latency, usage mode and the fault rates it starts with (all but usage can change at run
+ * time), and optionally `reasoningEfforts` (`{ model: ['low', ...] }`), the levels its `/v1/models` lists per model,
+ * or `video` for Venice video mock behaviour.
+ */
 export function normalizeMock(mock, id) {
   const latencyMs = mock.latencyMs ?? 0;
   if (!Number.isInteger(latencyMs) || latencyMs < 0 || latencyMs > 60_000) throw new Error(`seller ${id} mock.latencyMs must be 0-60000`);
@@ -213,6 +295,9 @@ export function normalizeMock(mock, id) {
   } else if (mock.latencyRangeMs !== undefined || mock.outTokens !== undefined) {
     throw new Error(`seller ${id} mock.latencyRangeMs and mock.outTokens need mock.usage 'load'`);
   }
+  // Left out when unset, so topologies (and their fingerprints) from before the option read the same.
+  if (mock.reasoningEfforts !== undefined) normalized.reasoningEfforts = reasoningEfforts(mock.reasoningEfforts, `seller ${id} mock.reasoningEfforts`);
+  if (mock.video !== undefined) normalized.video = normalizeMockVideo(mock.video, `seller ${id} mock.video`);
   return normalized;
 }
 
@@ -299,6 +384,24 @@ function reuseKey(normalized) {
  */
 export function topologyFingerprint(normalized) {
   return `${topologySummary(normalized)}@${createHash('sha256').update(stableStringify(reuseKey(normalized))).digest('hex').slice(0, 16)}`;
+}
+
+/**
+ * Effective topology of a running testbench for reuse checks: overlays the buyer video limits
+ * applied at the buyer's most recent successful startup (`manifest.effectiveBuyerLimits`) onto
+ * `manifest.topology` without mutating the recorded startup topology.
+ */
+export function effectiveManifestTopology(manifest) {
+  const topology = manifest?.topology;
+  const limits = manifest?.effectiveBuyerLimits;
+  if (!topology || !limits || typeof limits !== 'object') return topology;
+  const buyer = { ...topology.buyer };
+  for (const key of ['maxVideoDownloadBytes', 'maxVideoDownloads']) {
+    if (!Object.hasOwn(limits, key)) continue;
+    if (limits[key] === null || limits[key] === undefined) delete buyer[key];
+    else buyer[key] = limits[key];
+  }
+  return { ...topology, buyer };
 }
 
 /** Dotted paths of the settings that differ between two normalized topologies, for the reuse refusal (at most `limit`). */

@@ -87,3 +87,7 @@ it('renders Home and the main entries as standard nav items, keeping the Apps do
   expect(apps).toBeDefined();
   expect(apps).not.toContain('aria-current');
 });
+
+it('always lists Studio', () => {
+  expect(shell('home')).toContain('>Studio</span>');
+});

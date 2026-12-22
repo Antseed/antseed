@@ -1,12 +1,12 @@
 ---
 slug: /api/routing
 title: Routing and catalog
-description: How automatic routing picks a seller, and how to read the model catalog and prices from /v1/models, network browse and the cached /stats endpoint.
+description: How automatic routing picks a seller, and how to read the model catalog and prices from /v1/models, network browse and Antscan's cached marketplace endpoint.
 ---
 
 # Routing and catalog
 
-When a request names only a model, your buyer chooses the seller. This page explains that choice and the three ways to read what the network offers: the `/v1/models` catalog on your buyer, `antseed network browse`, and the cached `/stats` endpoint.
+When a request names only a model, your buyer chooses the seller. This page explains that choice and the three ways to read what the network offers: the `/v1/models` catalog on your buyer, `antseed network browse`, and Antscan's cached marketplace endpoint.
 
 ## How automatic routing chooses
 
@@ -28,7 +28,7 @@ Some details that affect the result:
 - **One offer per seller.** If a seller advertises several names for the same model, only its cheapest offer is kept.
 - **Seller-reported performance.** Each seller announces, per model, how its last hour of buyer traffic went: requests, success rate, time to first token and output speed. Until your buyer has its own record of a seller on a model, it starts from these figures instead of fixed defaults, so a seller that reports failures is tried after healthier ones from the first request. A reported success rate counts once it covers at least 10 requests and never above 95%; your buyer's own requests outweigh it quickly. See [discovery](/docs/discovery).
 - **Conversation affinity.** For a recognized conversation, later turns prefer the seller that served the earlier ones, while it stays healthy and eligible. This is a preference, not a pin.
-- **Failover.** After a retryable failure blamed on the seller, the buyer moves to the next ranked offer. HTTP `429` is retried on the same seller first. Requests are not failed over after streaming has started, after a client cancel, or on non-retryable errors. A buyer without deposits that a paid seller asks to pay (`402`) moves on to the model's free sellers and free allowances; the `402` comes back only when none is left.
+- **Failover.** After a retryable failure blamed on the seller, the buyer moves to the next ranked offer. HTTP `429` is retried on the same seller first, waiting its `Retry-After` up to 2 seconds, unless it asks for more than 10 seconds: then the buyer moves to the next seller at once, or returns the `429` when none is left. A seller that asks for more than 2 seconds is also tried after the others, for that buyer identity and the same advertised service through that provider, until the time has passed, at most an hour. `Retry-After` may be given in seconds or as an HTTP date. The buyer never waits it out. Requests are not failed over after streaming has started, after a client cancel, or on non-retryable errors. A buyer without deposits that a paid seller asks to pay (`402`) moves on to the model's free sellers and free allowances; the `402` comes back only when none is left.
 - **Pins are hard.** `<peerId>@<model>`, the `x-antseed-pin-peer` header and a session pin never fail over. See [Choose the model and seller](/docs/api#choose-the-model-and-seller).
 
 To see why a request went where it did, read the `x-antseed-route-selection` response header (see [Which seller served a request](#which-seller-served-a-request)).
@@ -194,56 +194,47 @@ antseed network browse --json
 }
 ```
 
-## Cached prices: the `/stats` endpoint
+## Cached prices: Antscan's marketplace endpoint
 
 ```text
-GET https://network.antseed.com/stats
+GET https://antscan.co/api/marketplace?limit=5000
 ```
 
-A public, unauthenticated snapshot from the Antseed indexer, a few minutes old. It is the data behind [antseed.com/network](https://antseed.com/network). Use it for browsing and estimates, and your buyer's `/v1/models` or `network browse` when price matters at the moment of purchase.
+A public, unauthenticated snapshot from [Antscan](https://antscan.co), the Antseed explorer, which walks the DHT on a schedule. It is the data behind [antseed.com/network](https://antseed.com/network). Use it for browsing and estimates, and your buyer's `/v1/models` or `network browse` when price matters at the moment of purchase. `limit` caps the list (250 by default, 5000 at most); there is no paging.
 
 ```bash
-curl -s https://network.antseed.com/stats | jq '{updatedAt, peers: (.peers | length)}'
+curl -s 'https://antscan.co/api/marketplace?limit=5000' | jq '{updated: .collector.lastPollCompletedAt, offerings: (.offerings | length)}'
 ```
 
-The response has `peers`, `updatedAt`, `totals` and `indexer`. Each peer record carries its signed metadata: `peerId`, `version` (metadata schema version), `displayName`, `providers`, `capabilities`, `region`, `timestamp`, `verifications` and `signature`, plus indexer fields such as `onChainChannelCount` and `onChainStats`.
-
-Each entry in `providers` announces:
+The response has `offerings`, `sellers`, `providers`, `popularServices`, `totals` and `collector`. Each entry in `offerings` is one service from one seller:
 
 ```ts
-interface ProviderAnnouncement {
-  provider: string;                                    // plugin name, e.g. "openai"
-  services: string[];                                  // service ids
-  defaultPricing: TokenPricing;                        // used when a service has no own price
-  servicePricing?: Record<string, TokenPricing>;
-  serviceCategories?: Record<string, string[]>;
-  serviceApiProtocols?: Record<string, string[]>;
-  serviceUnitBillingModels?: Record<string, Record<string, unknown>>; // image and video prices
-  serviceCapabilities?: Record<string, unknown>;
-  maxConcurrency: number;
-  currentLoad: number;
-}
-
-interface TokenPricing {
+interface Offering {
+  peerId: string;
+  sellerName: string | null;
+  provider: string;                    // plugin name, e.g. "openai"
+  service: string;                     // service id
+  categories: string[];
+  protocols: string[];                 // e.g. ["openai-chat-completions"]
   inputUsdPerMillion: number;
   outputUsdPerMillion: number;
-  cachedInputUsdPerMillion?: number;
+  cachedInputUsdPerMillion: number | null;
+  unitPrices: Record<string, { minUsd: number; maxUsd: number }>; // image and video prices
+  maxConcurrency: number;
+  currentLoad: number;
+  lastSeenAtMs: number;
 }
 ```
 
-A service's token price is `servicePricing[serviceId] ?? defaultPricing`, in USD per million tokens. Image and video billing models are described in [Media billing](/docs/provide/media).
+Token prices are in USD per million tokens, already resolved per service. Image and video billing models are described in [Media billing](/docs/provide/media).
 
 ```js
-const { peers } = await (await fetch('https://network.antseed.com/stats')).json();
+const { offerings } = await (await fetch('https://antscan.co/api/marketplace?limit=5000')).json();
 const model = 'deepseek-v4-flash';
 
-const offers = peers.flatMap((peer) =>
-  peer.providers.flatMap((p) => {
-    if (!p.services.includes(model)) return [];
-    const price = p.servicePricing?.[model] ?? p.defaultPricing;
-    return [{ peerId: peer.peerId, input: price.inputUsdPerMillion, output: price.outputUsdPerMillion }];
-  }),
-);
+const offers = offerings
+  .filter((o) => o.service === model)
+  .map((o) => ({ peerId: o.peerId, input: o.inputUsdPerMillion, output: o.outputUsdPerMillion }));
 offers.sort((a, b) => a.input - b.input);
 ```
 

@@ -6,8 +6,9 @@ import { Ownable2Step } from "@openzeppelin/contracts/access/Ownable2Step.sol";
 
 import { IAntseedPointsModifier } from "../interfaces/IAntseedPointsModifier.sol";
 import { IAntseedPointsPolicy } from "../interfaces/IAntseedPointsPolicy.sol";
+import { IAntseedPointsPolicyRegistry } from "../interfaces/IAntseedPointsPolicyRegistry.sol";
 
-contract AntseedPointsPolicyRegistry is IAntseedPointsPolicy, Ownable2Step {
+contract AntseedPointsPolicyRegistry is IAntseedPointsPolicy, IAntseedPointsPolicyRegistry, Ownable2Step {
     uint256 public constant MAX_POLICIES = 8;
     address[] private _policies;
     mapping(address policy => uint256 indexPlusOne) private _policyIndexPlusOne;

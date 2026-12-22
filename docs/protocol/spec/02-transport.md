@@ -232,7 +232,7 @@ The Pong payload is an exact echo of the Ping payload (8 bytes).
 1. After authentication, the keepalive manager starts sending `Ping` frames every 15 seconds.
 2. For each `Ping`, a pong timeout of 5 seconds is started.
 3. If a `Pong` is received before the timeout, the missed counter resets to 0 and latency is computed as `Date.now() - pingTimestamp`.
-4. If the pong timeout fires without a `Pong`, the missed counter increments by 1.
+4. If the pong timeout fires without a `Pong`, the missed counter increments by 1, unless bytes arrived from the peer since the last `Pong` or pong timeout, whichever was later. A `Pong` arrives only after everything the peer sent before it, so a peer still sending a large response is busy, not dead, and the counter is left as it is.
 5. When the missed counter reaches 3, the connection is declared dead and the `onDead` callback fires.
 
 ## Reconnection

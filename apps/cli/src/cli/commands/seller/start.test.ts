@@ -1,33 +1,47 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { stripVTControlCharacters } from 'node:util';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-test('native video runtime configuration maps each video seller endpoint to its credentials', () => {
-  for (const [plugin, prefix, protocol] of [['venice-video', 'VENICE_VIDEO', 'venice-video'], ['fal-video', 'FAL_VIDEO', 'fal-video'], ['alibaba-video', 'ALIBABA_VIDEO', 'fal-video']] as const) {
+test('media runtime configuration maps each seller endpoint to its credentials and unit pricing, under the plugin\'s prefix', () => {
+  for (const [plugin, prefix, protocol, unit] of [
+    ['venice-video', 'VENICE_VIDEO', 'venice-video', 'video_seconds'],
+    ['fal-video', 'FAL_VIDEO', 'fal-video', 'video_seconds'],
+    ['alibaba-video', 'ALIBABA_VIDEO', 'fal-video', 'video_seconds'],
+    ['runware-video', 'RUNWARE_VIDEO', 'fal-video', 'video_seconds'],
+    ['runware-image', 'RUNWARE_IMAGE', 'openai-images', 'output_images'],
+  ] as const) {
     const config = createDefaultConfig();
-    config.seller.providers = { video: { plugin, baseUrl: 'https://seller.example.test', apiKeyEnv: 'TEST_VIDEO_KEY', services: { model: { unitBillingModels: { [protocol]: { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.1 }] } } } } } };
-    const previous = process.env['TEST_VIDEO_KEY'];
-    process.env['TEST_VIDEO_KEY'] = 'seller-key';
+    config.seller.providers = { media: { plugin, baseUrl: 'https://seller.example.test', apiKeyEnv: 'TEST_MEDIA_KEY', services: { model: { unitBillingModels: { [protocol]: { version: 1, components: [{ unit, priceUsd: 0.1 }] } } } } } };
+    const previous = process.env['TEST_MEDIA_KEY'];
+    process.env['TEST_MEDIA_KEY'] = 'seller-key';
     try {
-      const env = buildSellerPluginRuntimeEnv(config.seller, 'video');
-      assert.equal(env[`${prefix}_BASE_URL`], 'https://seller.example.test');
-      assert.equal(env[`${prefix}_API_KEY`], 'seller-key');
-      assert.equal(JSON.parse(env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON']!).model[protocol].components[0].unit, 'video_seconds');
+      const env = buildSellerPluginRuntimeEnv(config.seller, 'media');
+      assert.equal(env[`${prefix}_BASE_URL`], 'https://seller.example.test', plugin);
+      assert.equal(env[`${prefix}_API_KEY`], 'seller-key', plugin);
+      assert.equal(JSON.parse(env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON']!).model[protocol].components[0].unit, unit, plugin);
     } finally {
-      if (previous === undefined) delete process.env['TEST_VIDEO_KEY'];
-      else process.env['TEST_VIDEO_KEY'] = previous;
+      if (previous === undefined) delete process.env['TEST_MEDIA_KEY'];
+      else process.env['TEST_MEDIA_KEY'] = previous;
     }
   }
 });
+import { DEFAULT_MIN_SETTLE_DELTA_STR } from '@antseed/node/payments';
+import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from '@antseed/node/worker-e2e';
 import { createDefaultConfig } from '../../../config/defaults.js';
+import { configOverridesPath, loadSellerConfig } from '../../../config/overrides.js';
+import { SellerAlerts } from '../../../seller-alerts/alerts.js';
+import { alertOverridesPath, alertSecretsPath, writeAlertOverrides, writeAlertSecrets } from '../../../seller-alerts/settings.js';
+import { Command } from 'commander';
 import { resolveEffectiveSellerConfig } from '../../../config/effective.js';
-import { requireCryptoConfig, resolveBaseRpcUrlOverride } from '../../payment-utils.js';
+import { requireCryptoConfig, resolveBaseFallbackRpcUrls, resolveBaseRpcUrlOverride } from '../../payment-utils.js';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
+  agentWrapProblem,
   announcedPricedServices,
   assertSellerPrerequisites,
   probeRpcUrls,
@@ -35,6 +49,13 @@ import {
   buildSellerRuntimeOverridesFromFlags,
   buildSellerPluginRuntimeEnv,
   describeBaseRpc,
+  alertsOffLine,
+  ensureSellerDisplayName,
+  registerSellerStartCommand,
+  sellerAlertsSource,
+  sellerDashboardEnabled,
+  ignoredTeeFilesNotice,
+  ignoredTeeSavedFiles,
   getUnsupportedFallbackUpstreamsWarning,
   getImageEditUnitBillingWarning,
   getUnsupportedUnitBillingWarning,
@@ -42,9 +63,20 @@ import {
   mergeSellerRuntimeEnv,
   parseOptionalNonNegativeIntegerEnv,
   parseOptionalPositiveIntegerEnv,
+  resolveMinSettleDelta,
   restartSupervisor,
   selectSellerProviderNames,
+  summarizeUnreachableRpc,
 } from './start.js';
+
+test('seller.agentDir refuses to wrap a provider whose requests buyers encrypt to its workers', () => {
+  const colony = { name: 'colony-pool', peerCapabilities: [WORKER_E2E_CAPABILITY, workerE2EProviderCapability('colony-pool')] };
+  const plain = { name: 'openai' };
+  assert.equal(agentWrapProblem([plain, { name: 'other', peerCapabilities: ['something-else'] }]), null);
+  const problem = agentWrapProblem([plain, colony]);
+  assert.match(problem ?? '', /seller\.agentDir can't be used with colony-pool/);
+  assert.doesNotMatch(problem ?? '', /openai/);
+});
 
 test('seller runtime passes extraProtocols per service without changing the default', () => {
   const config = createDefaultConfig();
@@ -322,6 +354,38 @@ test('buildSellerPluginRuntimeEnv maps base URL and API key to TYPESAFE_* for th
   }
 });
 
+test('buildSellerPluginRuntimeEnv maps apiKeyEnv to ANTHROPIC_API_KEY and baseUrl to OPENAI_RESPONSES_BASE_URL', () => {
+  const config = createDefaultConfig();
+  config.seller.providers = {
+    claude: {
+      plugin: 'anthropic',
+      apiKeyEnv: 'TEST_CLAUDE_KEY',
+      services: {
+        'claude-sonnet-4-5': {},
+      },
+    },
+    codex: {
+      plugin: 'openai-responses',
+      baseUrl: 'https://codex.example.test',
+      services: {
+        'gpt-5.4': {},
+      },
+    },
+  };
+  process.env['TEST_CLAUDE_KEY'] = 'sk-ant-test';
+  try {
+    const anthropicEnv = buildSellerPluginRuntimeEnv(config.seller, 'claude');
+    assert.equal(anthropicEnv['ANTHROPIC_API_KEY'], 'sk-ant-test');
+    assert.equal(anthropicEnv['OPENAI_API_KEY'], undefined);
+
+    const responsesEnv = buildSellerPluginRuntimeEnv(config.seller, 'codex');
+    assert.equal(responsesEnv['OPENAI_RESPONSES_BASE_URL'], 'https://codex.example.test');
+    assert.equal(responsesEnv['OPENAI_BASE_URL'], undefined);
+  } finally {
+    delete process.env['TEST_CLAUDE_KEY'];
+  }
+});
+
 test('assertSellerPrerequisites fails when no services are configured', async () => {
   const config = createDefaultConfig();
   const seller = config.seller;
@@ -446,6 +510,26 @@ test('parseOptionalNonNegativeIntegerEnv accepts 0 and positive integer env valu
   assert.equal(parseOptionalNonNegativeIntegerEnv('30m'), undefined);
 });
 
+test('resolveMinSettleDelta parses --min-settle-delta exactly and rejects amounts it cannot represent', () => {
+  assert.equal(resolveMinSettleDelta('0.002', undefined), '2000');
+  assert.equal(resolveMinSettleDelta(' 1.5 ', '9'), '1500000');
+  assert.equal(resolveMinSettleDelta('.5', undefined), '500000');
+  // Without the flag the config's base-unit string applies, then the node default.
+  assert.equal(resolveMinSettleDelta(undefined, '7000'), '7000');
+  assert.equal(resolveMinSettleDelta(undefined, undefined), DEFAULT_MIN_SETTLE_DELTA_STR);
+  // Excess precision is rejected rather than rounded, even below one base unit (rounded to 0, it
+  // would settle every delta); trailing text, a decimal comma and exponent notation were read as
+  // the number before them; a value that is not an amount fell back to the default without a word.
+  for (const amount of ['0.0000004', '0.0025005', '5abc', '0,5', '1e3', 'abc']) {
+    assert.throws(
+      () => resolveMinSettleDelta(amount, undefined),
+      /at most 6 decimals/,
+      `should reject ${JSON.stringify(amount)}`,
+    );
+  }
+  assert.throws(() => resolveMinSettleDelta('0', undefined), /^Error: Amount must be a positive number\.$/);
+});
+
 test('isPublicRpcUrl detects built-in public Base RPC endpoints', () => {
   assert.equal(isPublicRpcUrl('https://base.publicnode.com'), true);
   assert.equal(isPublicRpcUrl('https://base.drpc.org'), true);
@@ -523,6 +607,40 @@ test('requireCryptoConfig applies ANTSEED_BASE_RPC_URL over config rpcUrl', () =
   assert.equal(crypto.rpcUrl, 'https://env-rpc.example');
 });
 
+test('seller start prepends unique runtime RPC fallbacks', () => {
+  const primary = 'https://primary.example';
+  const shared = 'https://shared.example';
+  const configured = 'https://configured.example';
+  const secret = 'https://fallback.example/v2/example-key';
+  const chain = { rpcUrl: primary, fallbackRpcUrls: [shared, configured] };
+
+  const fallbacks = resolveBaseFallbackRpcUrls(chain, {
+    ANTSEED_BASE_FALLBACK_RPC_URLS: ` ${secret}, ${shared}, ${secret}, , ${primary} `,
+  });
+
+  assert.deepEqual(fallbacks, [secret, shared, configured]);
+  assert.deepEqual(chain.fallbackRpcUrls, [shared, configured]);
+});
+
+test('seller start rejects invalid runtime RPC fallbacks without echoing them', () => {
+  const chain = { rpcUrl: 'https://primary.example' };
+  assert.throws(() => resolveBaseFallbackRpcUrls(chain, {
+    ANTSEED_BASE_FALLBACK_RPC_URLS: 'invalid-example-key',
+  }), { message: 'ANTSEED_BASE_FALLBACK_RPC_URLS must be a valid http(s) URL' });
+});
+
+test('seller start allows HTTP runtime RPC fallbacks only on loopback', () => {
+  const chain = { rpcUrl: 'https://primary.example' };
+  assert.throws(() => resolveBaseFallbackRpcUrls(chain, {
+    ANTSEED_BASE_FALLBACK_RPC_URLS: 'http://fallback.example/v2/example-key',
+  }), { message: 'ANTSEED_BASE_FALLBACK_RPC_URLS must use HTTPS except on loopback' });
+
+  const loopback = ['http://localhost:8545', 'http://127.0.0.2:8545', 'http://[::1]:8545'];
+  assert.deepEqual(resolveBaseFallbackRpcUrls(chain, {
+    ANTSEED_BASE_FALLBACK_RPC_URLS: loopback.join(','),
+  }), loopback);
+});
+
 test('selectSellerProviderNames defaults to all configured providers', () => {
   const config = createDefaultConfig();
   config.seller.providers = {
@@ -534,6 +652,8 @@ test('selectSellerProviderNames defaults to all configured providers', () => {
 
   assert.deepEqual(selection.selected, ['anthropic', 'together']);
   assert.deepEqual(selection.unknown, []);
+  assert.equal(selection.chosen, false);
+  assert.equal(selectSellerProviderNames(config.seller, '  ').chosen, false);
 });
 
 test('selectSellerProviderNames parses comma-separated provider filters and reports unknown names', () => {
@@ -547,6 +667,7 @@ test('selectSellerProviderNames parses comma-separated provider filters and repo
 
   assert.deepEqual(selection.selected, ['together', 'missing']);
   assert.deepEqual(selection.unknown, ['missing']);
+  assert.equal(selection.chosen, true);
 });
 
 test('buildSellerPluginRuntimeEnv resolves fallback upstream keys and model names', () => {
@@ -755,7 +876,7 @@ test('assertSellerPrerequisites refuses a priced seller whose RPC did not answer
     paymentsEnabled: true,
     runtimePricingOverride: false,
     skipChainChecks: false,
-    unreachableRpc: { urls: ['http://10.255.255.1:8545'], pricedServiceIds: ['kimi-k2.6'] },
+    unreachableRpc: { ...summarizeUnreachableRpc(['http://10.255.255.1:8545']), pricedServiceIds: ['kimi-k2.6'] },
   };
   const errors: string[] = [];
   const originalError = console.error;
@@ -799,14 +920,39 @@ test('the unreachable-RPC prerequisite failure never prints the secret parts of 
     runtimePricingOverride: false,
     skipChainChecks: false,
     unreachableRpc: {
-      urls: ['https://lb.drpc.live/primary-secret-key', 'https://rpc-user-secret:rpc-pass-secret@fallback.example.test/?apikey=fallback-secret-key'],
+      ...summarizeUnreachableRpc(['https://lb.drpc.live/primary-secret-key', 'https://rpc-user-secret:rpc-pass-secret@fallback.example.test/?apikey=fallback-secret-key']),
       pricedServiceIds: ['kimi-k2.6'],
     },
   });
-  assert.match(output, /No answer from https:\/\/lb\.drpc\.live\/…, https:\/\/fallback\.example\.test\/… after/);
+  assert.match(output, /No answer from https:\/\/lb\.drpc\.live\/… and 1 fallback after/);
   for (const secret of ['primary-secret-key', 'rpc-user-secret', 'rpc-pass-secret', 'apikey', 'fallback-secret-key']) {
     assert.ok(!output.includes(secret), `${JSON.stringify(secret)} leaked in: ${output}`);
   }
+});
+
+test('seller startup omits fallback origins when all RPC probes fail', async (t) => {
+  const config = createDefaultConfig();
+  const pricedServiceIds = ['priced-model'];
+  const rpcUrls = [
+    'https://primary.example.test/v2/primary-key',
+    'https://private-fallback-a.example.test/v2/example-key',
+    'https://private-fallback-b.example.test/v2/example-key',
+  ];
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 503 }));
+  const decision = await resolveSellerPaymentsAfterRpcProbe({
+    paymentsEnabled: true, settlementEnv: null, rpcUrls, pricedServiceIds,
+    probe: (urls) => probeRpcUrls(urls, { attempts: 1 }),
+  });
+  assert.deepEqual(decision, { paymentsEnabled: true, rpcReachable: false });
+  assert.equal(fetch.mock.callCount(), rpcUrls.length);
+
+  const output = await capturePrerequisiteErrors({
+    dataDir: '/tmp/no-identity-here', config, effectiveSeller: config.seller, providerNames: [],
+    paymentsEnabled: decision.paymentsEnabled, runtimePricingOverride: false, skipChainChecks: false,
+    unreachableRpc: { ...summarizeUnreachableRpc(rpcUrls), pricedServiceIds },
+  });
+  assert.equal(output.includes('private-fallback-'), false);
+  assert.match(output, /No answer from https:\/\/primary\.example\.test\/… and 2 fallbacks after/);
 });
 
 test('the on-chain readiness failure never prints the secret parts of the RPC URLs in the chain error', async (t) => {
@@ -833,7 +979,7 @@ test('the on-chain readiness failure never prints the secret parts of the RPC UR
     paymentsEnabled: true,
     runtimePricingOverride: false,
     skipChainChecks: false,
-    baseRpcUrlOverride: `${origin}/v2/primary-secret-key?apikey=query-secret-key`,
+    rpcOverrides: { rpcUrl: `${origin}/v2/primary-secret-key?apikey=query-secret-key` },
   });
   assert.match(output, /On-chain readiness check failed[\s\S]*401 Unauthorized/);
   for (const secret of ['primary-secret-key', 'apikey', 'query-secret-key']) {
@@ -876,7 +1022,7 @@ test('a plugin unit price with zero token defaults and no config pricing keeps p
       paymentsEnabled: decision.paymentsEnabled,
       runtimePricingOverride: false,
       skipChainChecks: false,
-      unreachableRpc: { urls: rpcUrls, pricedServiceIds },
+      unreachableRpc: { ...summarizeUnreachableRpc(rpcUrls), pricedServiceIds },
     }), /seller prerequisites not met/);
   } finally {
     console.error = originalError;
@@ -900,4 +1046,148 @@ test('announcedPricedServices counts unit prices set in the seller config (image
     announcedPricedServices(config.seller, ['media'], [{ services: ['qwen-image', 'free-image'], pricing: { defaults: zero } }]),
     ['qwen-image'],
   );
+});
+
+/** A seller whose config file names no display name; `readOnly` makes it unwritable, as when it is mounted read-only. */
+async function sellerWithoutDisplayName(readOnly: boolean) {
+  const dir = await mkdtemp(join(tmpdir(), 'seller-display-name-'));
+  const configDir = join(dir, 'config');
+  const configPath = join(configDir, 'config.json');
+  const dataDir = join(dir, 'data');
+  const configText = JSON.stringify({ seller: { providers: { inference: { plugin: 'openai', services: { 'model-a': {} } } } } });
+  await mkdir(configDir);
+  await mkdir(dataDir);
+  await writeFile(configPath, configText);
+  if (readOnly) {
+    await chmod(configPath, 0o444);
+    await chmod(configDir, 0o555);
+  }
+  const cleanup = async () => {
+    await chmod(configDir, 0o755);
+    await rm(dir, { recursive: true, force: true });
+  };
+  return { configPath, dataDir, configText, cleanup };
+}
+
+test('a TEE seller keeps a derived display name in memory: it saves no settings', async () => {
+  for (const readOnly of [true, false]) {
+    const { configPath, dataDir, configText, cleanup } = await sellerWithoutDisplayName(readOnly);
+    try {
+      const { config } = await loadSellerConfig(configPath, dataDir, { ANTSEED_VERIFIER_NODE_TEE: 'dstack' });
+      await ensureSellerDisplayName(config, configPath, dataDir, true);
+      assert.match(config.identity.displayName, /^antseed-[a-z]+-[a-z]+-[0-9a-f]{4}$/);
+      assert.equal(existsSync(configOverridesPath(dataDir)), false, `read-only config: ${readOnly}`);
+      assert.equal(await readFile(configPath, 'utf-8'), configText, `read-only config: ${readOnly}`);
+    } finally {
+      await cleanup();
+    }
+  }
+});
+
+test('outside a TEE, a derived display name is saved and loaded at the next start', async () => {
+  for (const readOnly of [true, false]) {
+    const { configPath, dataDir, cleanup } = await sellerWithoutDisplayName(readOnly);
+    try {
+      const { config } = await loadSellerConfig(configPath, dataDir, {});
+      await ensureSellerDisplayName(config, configPath, dataDir, false);
+      assert.match(config.identity.displayName, /^antseed-[a-z]+-[a-z]+-[0-9a-f]{4}$/);
+      assert.equal((await loadSellerConfig(configPath, dataDir, {})).config.identity.displayName, config.identity.displayName);
+    } finally {
+      await cleanup();
+    }
+  }
+});
+
+test('a non-TEE start saves its derived display name even if a crashed TEE seller left a fresh daemon.state.json', async () => {
+  const { configPath, dataDir, cleanup } = await sellerWithoutDisplayName(false);
+  try {
+    await writeFile(join(dataDir, 'daemon.state.json'), JSON.stringify({ updatedAt: Date.now(), teeSeller: true }));
+    const { config } = await loadSellerConfig(configPath, dataDir, {});
+    await ensureSellerDisplayName(config, configPath, dataDir, false);
+    assert.match(config.identity.displayName, /^antseed-[a-z]+-[a-z]+-[0-9a-f]{4}$/);
+    const saved = JSON.parse(await readFile(configPath, 'utf-8')) as { identity?: { displayName?: string } };
+    assert.equal(saved.identity?.displayName, config.identity.displayName);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('a TEE seller names every saved settings file in its data dir that it does not apply', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'seller-ignored-files-'));
+  const configPath = join(dir, 'config.json');
+  const dataDir = join(dir, 'data');
+  await mkdir(dataDir);
+  await writeFile(configPath, '{}');
+  await writeFile(configOverridesPath(dataDir), JSON.stringify({ seller: { maxConcurrentBuyers: 5 } }));
+  await writeAlertOverrides(dataDir, { telegramChatId: '2' }, false);
+  await writeAlertSecrets(dataDir, { webhookUrl: 'https://hooks.example/saved' }, false);
+  try {
+    const [overrides, alertSettings, alertSecrets] = [configOverridesPath(dataDir), alertOverridesPath(dataDir), alertSecretsPath(dataDir)];
+    assert.deepEqual(ignoredTeeSavedFiles(dataDir), [overrides, alertSettings, alertSecrets]);
+    assert.equal(
+      ignoredTeeFilesNotice(configPath, [overrides, alertSettings, alertSecrets]),
+      `TEE seller: running from ${configPath} alone; ${overrides}, ${alertSettings} and ${alertSecrets} are not applied.`,
+    );
+    assert.equal(
+      ignoredTeeFilesNotice(configPath, [overrides, alertSecrets]),
+      `TEE seller: running from ${configPath} alone; ${overrides} and ${alertSecrets} are not applied.`,
+    );
+    await rm(overrides);
+    await rm(alertSecrets);
+    assert.deepEqual(ignoredTeeSavedFiles(dataDir), [alertSettings]);
+    assert.equal(ignoredTeeFilesNotice(configPath, [alertSettings]), `TEE seller: running from ${configPath} alone; ${alertSettings} is not applied.`);
+    await rm(alertSettings);
+    assert.deepEqual(ignoredTeeSavedFiles(dataDir), []);
+    assert.equal(ignoredTeeFilesNotice(configPath, []), null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('seller start keeps the dashboard off for a TEE seller, whatever the flag', () => {
+  const sellerCmd = new Command('seller');
+  registerSellerStartCommand(sellerCmd);
+  const start = sellerCmd.commands.find((command) => command.name() === 'start')!;
+  const byDefault = start.opts()['dashboard'];
+  assert.equal(byDefault, true, 'the dashboard is on by default');
+  assert.equal(sellerDashboardEnabled(byDefault, true), false);
+  assert.equal(sellerDashboardEnabled(false, true), false);
+  assert.equal(sellerDashboardEnabled(byDefault, false), true);
+  assert.equal(sellerDashboardEnabled(false, false), false);
+});
+
+test('a TEE seller keeps the alert settings it loaded at start: a later change to the config file is not picked up', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'seller-alerts-source-'));
+  try {
+    const configPath = join(dir, 'config.json');
+    const withChat = (chatId: string) => JSON.stringify({ seller: { alerts: { telegram: { chatId }, webhook: { url: `https://hooks.example/${chatId}` }, idleMinutes: 30 } } });
+    await writeFile(configPath, withChat('1'));
+    let now = 0;
+    const alertsFor = async (teeSeller: boolean) => {
+      const env = teeSeller ? { ANTSEED_VERIFIER_NODE_TEE: 'confidential-space' } : {};
+      const { config } = await loadSellerConfig(configPath, dir, env);
+      return new SellerAlerts({ dataDir: dir, ...sellerAlertsSource(config, configPath, teeSeller), teeSeller, sellerName: 'S', env: { ...env, ANTSEED_ALERTS_TELEGRAM_TOKEN: 't' }, now: () => now });
+    };
+    const tee = await alertsFor(true);
+    const plain = await alertsFor(false);
+    assert.deepEqual([tee.settings.telegram?.chatId, tee.settings.webhookUrl, tee.idleMinutes()], ['1', 'https://hooks.example/1', 30]);
+    assert.equal(plain.settings.telegram?.chatId, '1');
+    await writeFile(configPath, withChat('2'));
+    now += 3_000;
+    assert.deepEqual([tee.settings.telegram?.chatId, tee.settings.webhookUrl], ['1', 'https://hooks.example/1']);
+    assert.deepEqual([plain.settings.telegram?.chatId, plain.settings.webhookUrl], ['2', 'https://hooks.example/2']);
+    // A TEE seller whose config sets up no alerts has none.
+    await writeFile(configPath, '{}');
+    assert.deepEqual((await alertsFor(true)).channels(), []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('with alerts off, a TEE seller is pointed to its config file and environment, not to saved settings', () => {
+  const tee = alertsOffLine(true);
+  assert.match(tee, /seller\.alerts/);
+  assert.match(tee, /ANTSEED_ALERTS_TELEGRAM_TOKEN/);
+  assert.doesNotMatch(tee, /alerts set|dashboard/);
+  assert.match(alertsOffLine(false), /antseed seller alerts set/);
 });

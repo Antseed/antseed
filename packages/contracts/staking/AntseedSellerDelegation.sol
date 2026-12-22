@@ -185,10 +185,16 @@ abstract contract AntseedSellerDelegation is Ownable, ReentrancyGuard {
     }
 
     function _claimSellerEmissions(uint256[] memory epochs) internal returns (uint256 netPayout) {
+        netPayout = _takeOperatorFee(IERC20(registry.antsToken()), _pullSellerEmissions(registry.emissions(), epochs));
+    }
+
+    /// @dev Claim this seller's emissions for `epochs` from `emissions` and
+    ///      return the gross ANTS that arrived (before any operator fee).
+    function _pullSellerEmissions(address emissions, uint256[] memory epochs) internal returns (uint256 gross) {
         IERC20 antsToken = IERC20(registry.antsToken());
         uint256 beforeBal = antsToken.balanceOf(address(this));
-        IAntseedEmissions(registry.emissions()).claimSellerEmissions(epochs);
-        netPayout = _takeOperatorFee(antsToken, antsToken.balanceOf(address(this)) - beforeBal);
+        IAntseedEmissions(emissions).claimSellerEmissions(epochs);
+        gross = antsToken.balanceOf(address(this)) - beforeBal;
     }
 
     function _pendingSellerEmissions(address account, uint256[] memory epochs)

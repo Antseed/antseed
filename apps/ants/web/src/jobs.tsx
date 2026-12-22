@@ -6,6 +6,7 @@ import { href } from './router';
 import { describeError } from './format';
 import { readStartedJobs, rememberStartedJob } from './job-session';
 import { useWalletReadiness } from './wallet-readiness';
+import { CONFIRMATION_WINDOW_MS } from '../../src/confirmation-window';
 
 /*
  * Session transaction state, modelled on Uniswap's transaction UX: a pending
@@ -16,6 +17,8 @@ import { useWalletReadiness } from './wallet-readiness';
  */
 
 const POLL_MS = 2000;
+
+const hashedSteps = (job: JobView | undefined) => job?.steps.filter(step => !!step.hash).length ?? 0;
 const TOAST_MS = 8000;
 
 export type ToastTone = 'success' | 'danger' | 'info';
@@ -33,6 +36,8 @@ export interface Toast {
   sticky: boolean;
   /** Optional follow-up link ("View my positions" after a stake). */
   link?: { href: string; label: string };
+  /** Optional inline action ("Cancel request" on a wallet approval that can no longer finish). */
+  action?: { label: string; onClick: () => void };
 }
 
 /** Jobs that create or grow a position; their completion toast links to the positions page. */
@@ -52,6 +57,8 @@ export interface JobsValue {
   dismissToast: (id: number) => void;
   pushToast: (toast: Omit<Toast, 'id'>) => void;
   titleForJob: (id: string) => string;
+  /** Keep polling a job whose wallet request was cancelled until it records another transaction, for a bounded time. */
+  followJob: (id: string) => void;
   /** POST an action; resolves with the running job (throws on 403/409/other errors). */
   start: (path: string, body: unknown) => Promise<JobView>;
 }
@@ -173,6 +180,8 @@ export function JobsProvider({ children }: { children: ReactNode }) {
         for (const step of job.steps) {
           if (!step.hash || seen.hashes.has(step.hash)) continue;
           seen.hashes.add(step.hash);
+          // A transaction recorded after its job ended (sent after a cancel) changes balances too.
+          if (seen.terminal) { finished = true; confirmed = true; }
           if (!silent) pushToast({ tone: 'success', jobId: job.id, title: `${titleForJob(job.id)} · Confirmed`, body: step.label, hash: step.hash, sticky: false });
         }
         if (job.status !== 'running' && !seen.terminal) {
@@ -193,6 +202,16 @@ export function JobsProvider({ children }: { children: ReactNode }) {
     [pushToast, titleForJob],
   );
 
+  const jobsRef = useRef<JobView[]>([]);
+  jobsRef.current = jobs;
+  const [following, setFollowing] = useState<{ id: string; after: number; until: number }[]>([]);
+  const followingRef = useRef(following);
+  followingRef.current = following;
+  const followJob = useCallback((id: string) => {
+    const after = hashedSteps(jobsRef.current.find(job => job.id === id));
+    setFollowing(list => list.some(item => item.id === id) ? list : [...list, { id, after, until: Date.now() + CONFIRMATION_WINDOW_MS }]);
+  }, []);
+
   const silentRef = useRef(true);
   const refresh = useCallback(async () => {
     // Decide silence up front so an action started while this request is in flight cannot retroactively un-silence it.
@@ -200,6 +219,13 @@ export function JobsProvider({ children }: { children: ReactNode }) {
     try {
       const list = await api.jobs();
       ingest(list, silent);
+      if (followingRef.current.length) {
+        const now = Date.now();
+        setFollowing(items => {
+          const next = items.filter(item => item.until > now && hashedSteps(list.find(job => job.id === item.id)) <= item.after);
+          return next.length === items.length ? items : next;
+        });
+      }
       silentRef.current = false;
       setPollError(null);
     } catch (error) {
@@ -215,9 +241,10 @@ export function JobsProvider({ children }: { children: ReactNode }) {
   const pending = useMemo(() => jobs.filter((job) => job.status === 'running').length, [jobs]);
   const running = pending > 0;
 
+  const watching = following.length > 0;
   // Poll while the drawer is open or anything is in flight; the first fetch is immediate so opening the drawer never shows stale rows.
   useEffect(() => {
-    if (!drawerOpen && !running) return;
+    if (!drawerOpen && !running && !watching) return;
     let cancelled = false;
     let timer = 0;
     const tick = async () => {
@@ -231,7 +258,7 @@ export function JobsProvider({ children }: { children: ReactNode }) {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [drawerOpen, running, refresh]);
+  }, [drawerOpen, running, watching, refresh]);
 
   const start = useCallback(async (path: string, body: unknown) => {
     walletRef.current?.assertReady();
@@ -248,8 +275,8 @@ export function JobsProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo<JobsValue>(
-    () => ({ jobs, locallyStartedJobIds, pending, running, drawerOpen, pollError, toasts, setDrawerOpen, dismissToast, pushToast, titleForJob, start }),
-    [jobs, locallyStartedJobIds, pending, running, drawerOpen, pollError, toasts, dismissToast, pushToast, titleForJob, start],
+    () => ({ jobs, locallyStartedJobIds, pending, running, drawerOpen, pollError, toasts, setDrawerOpen, dismissToast, pushToast, titleForJob, followJob, start }),
+    [jobs, locallyStartedJobIds, pending, running, drawerOpen, pollError, toasts, dismissToast, pushToast, titleForJob, followJob, start],
   );
 
   return <JobsContext.Provider value={value}>{children}</JobsContext.Provider>;

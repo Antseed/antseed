@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { writeSellerFixture } from './fixture.js'
-import { readSellerEventViews, readSellerStatus, resolveSellerDataDir, SellerUsageReader } from './reader.js'
+import { readSellerEventViews, readSellerStatus, resolveSellerDataDir, runningSellerTeeMode, SELLER_STALE_MS, SellerUsageReader } from './reader.js'
 
 const DAY = 86_400_000
 const tempDir = () => mkdtempSync(join(tmpdir(), 'seller-monitor-'))
@@ -100,4 +100,37 @@ test('cached days older than the longest series are dropped', async () => {
   const cached = (reader as unknown as { _days: Map<string, { entry: { day: number } }> })._days
   assert.equal(cached.size, 30)
   assert.ok([...cached.values()].every(({ entry }) => entry.day > today), 'only days still inside a 30-day series stay')
+})
+
+test('revenue is the receipts\' unrounded value, not their one-cent floors, and failed requests earn nothing', async () => {
+  const dir = tempDir()
+  const today = 20_000 * DAY
+  // Each request is worth $0.0004 (2,500 tokens at 0.016 cents per 1K), yet each receipt is floored at 1 cent.
+  const cheap = { sessionId: 's1', tokens: 2_500, costCents: 1, unitPriceCentsPerThousandTokens: 0.016 }
+  writeSellerFixture(dir, {
+    state: { updatedAt: today },
+    requests: [
+      ...Array.from({ length: 10 }, (_, index) => ({ ...cheap, at: today + 1_000 + index })),
+      // A request that failed before reaching the model still gets a receipt; no buyer paid for it.
+      ...Array.from({ length: 5 }, (_, index) => ({ ...cheap, at: today + 2_000 + index, statusCode: 400 })),
+    ],
+  })
+  const [day] = (await new SellerUsageReader(60_000).usage(dir, 1, today + 5_000)).days
+  assert.equal(day!.requests, 15)
+  assert.ok(Math.abs(day!.revenueUsd - 0.004) < 1e-12, `revenue ${day!.revenueUsd}: expected $0.004, not the $0.15 the floored receipts add up to`)
+})
+
+test('the TEE mode a seller records in daemon.state.json is what other processes read back while it runs', async () => {
+  const dir = tempDir()
+  assert.equal(await runningSellerTeeMode(dir), null)
+  for (const teeSeller of [true, false]) {
+    const now = Date.now()
+    writeSellerFixture(dir, { state: { updatedAt: now, teeSeller } })
+    assert.equal(await runningSellerTeeMode(dir, now), teeSeller)
+    // Once the seller has stopped writing it, its recorded mode no longer counts.
+    assert.equal(await runningSellerTeeMode(dir, now + SELLER_STALE_MS), null)
+  }
+  // A seller from before the field records none.
+  writeSellerFixture(dir, { state: { updatedAt: Date.now() } })
+  assert.equal(await runningSellerTeeMode(dir), null)
 })
