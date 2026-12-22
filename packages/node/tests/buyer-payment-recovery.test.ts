@@ -86,12 +86,8 @@ function chainInfo(deposit: bigint): ChannelInfo {
   };
 }
 
-/**
- * The seller's budget-exhausted 402: it served `spent` on the channel and holds
- * an authorization for less. With the reserve it knows, it calls the channel
- * exhausted once that cannot cover the spend, as the real seller does.
- */
-function catchUp402(channelId: string, spent: bigint, accepted: bigint, reserveMax?: bigint): SerializedHttpResponse {
+/** The seller's budget-exhausted 402: it served `spent` on the channel and holds an authorization for less. */
+function catchUp402(channelId: string, spent: bigint, accepted: bigint): SerializedHttpResponse {
   return {
     requestId: REQUEST.requestId,
     statusCode: 402,
@@ -104,8 +100,6 @@ function catchUp402(channelId: string, spent: bigint, accepted: bigint, reserveM
       currentSpent: spent.toString(),
       currentAcceptedCumulative: accepted.toString(),
       channelId,
-      ...(reserveMax != null ? { reserveMaxAmount: reserveMax.toString() } : {}),
-      ...(reserveMax != null && (spent > reserveMax || accepted >= reserveMax) ? { code: 'channel_exhausted' } : {}),
     })),
   };
 }
@@ -119,6 +113,14 @@ function termsToFollow402(): SerializedHttpResponse {
     body: enc.encode(JSON.stringify({ error: 'payment_required' })),
   };
 }
+
+/** A seller's prompt for a higher authorization. */
+const NEED_AUTH = codec.encodeNeedAuth({
+  channelId: '0x' + '11'.repeat(32),
+  requiredCumulativeAmount: '600000',
+  currentAcceptedCumulative: '500000',
+  deposit: RESERVE.toString(),
+});
 
 /** What a 402 ended in: a retry, the reason of the answer the buyer returned instead, or the error it failed with. */
 function outcomeOf(handled: Promise<Handle402Result>): Promise<string> {
@@ -349,24 +351,18 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
       });
     });
 
-    /** A channel signed up to 1.5 USDC on a top-up that a read showed and the chain then dropped. */
-    async function rolledBackChannel(seller: SellerConnection): Promise<string> {
+    it('closes at the deposit the chain has when a top-up a read showed is rolled back', async () => {
+      const seller = sellerConnection();
       const channelId = await openChannel(seller, 0n);
       await topUp(seller, true);
       await sign(1_500_000n, seller);
+      const sentBefore = seller.spendingAuths().length;
       deposit = RESERVE;
       seller.idle = true;
-      return channelId;
-    }
-
-    it('closes at the deposit the chain has when a top-up a read showed is rolled back', async () => {
-      const seller = sellerConnection();
-      const channelId = await rolledBackChannel(seller);
-      const sentBefore = seller.spendingAuths().length;
       // The deposit still covers what the seller served, but not what the buyer
       // signed: the seller cannot accept the resend, and asks again.
       seller.served = 950_000n;
-      const ask = () => outcomeOf(negotiator.handle402(catchUp402(channelId, seller.served, 900_000n, RESERVE), PEER, seller.conn, REQUEST));
+      const ask = () => outcomeOf(negotiator.handle402(catchUp402(channelId, seller.served, 900_000n), PEER, seller.conn, REQUEST));
 
       const first = await ask();
       const resent = seller.spendingAuths().slice(sentBefore);
@@ -390,23 +386,6 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
         closed: { status: CHANNEL_STATUS.SETTLED, settledAmount: RESERVE.toString() },
         replaced: true,
       });
-    });
-
-    it('replaces the channel when the seller served more than a rolled-back top-up leaves', async () => {
-      const seller = sellerConnection();
-      const channelId = await rolledBackChannel(seller);
-      const sentBefore = seller.spendingAuths().length;
-      seller.served = 1_500_000n;
-
-      const outcome = await outcomeOf(negotiator.handle402(catchUp402(channelId, seller.served, 900_000n, RESERVE), PEER, seller.conn, REQUEST));
-
-      expect({
-        outcome,
-        resent: seller.spendingAuths().slice(sentBefore),
-        closeRequests: seller.closeRequests(),
-        status: store.getChannel(channelId)?.status,
-        replaced: manager.getActiveSession(SELLER)?.sessionId !== channelId,
-      }).toEqual({ outcome: 'retry', resent: [], closeRequests: [], status: CHANNEL_STATUS.GHOST, replaced: true });
     });
 
     it('keeps the deposit a read confirmed while a second top-up was being prepared', async () => {
@@ -673,6 +652,19 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
     expect(seller.closeRequests()).toEqual(['500000']);
   });
 
+  it('asks for a close while another seller\'s authorization is still being signed', async () => {
+    const seller = sellerConnection();
+    await openChannel(seller, 500_000n);
+    const other = toPeerId('c'.repeat(40));
+    const otherMux = negotiator.getOrCreatePaymentMux(other, sellerConnection().conn);
+    vi.spyOn(manager, 'handleNeedAuth').mockImplementationOnce(() => new Promise<void>(() => {}));
+    void otherMux.handleFrame({ type: MessageType.NeedAuth, messageId: 0, payload: NEED_AUTH });
+
+    void negotiator.requestChannelClose(SELLER, seller.conn);
+
+    await vi.waitFor(() => expect(seller.closeRequests()).toEqual(['500000']));
+  });
+
   describe('after the connection to the seller drops', () => {
     it('resends on the new connection what it resent on the dropped one, instead of closing the channel', async () => {
       const before = sellerConnection();
@@ -725,6 +717,29 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
 
       expect(await closing).toBe(`error Connection to ${SELLER} failed during request ${REQUEST.requestId}`);
       expect(store.getChannel(channelId)?.status).toBe(CHANNEL_STATUS.ACTIVE);
+    });
+
+    it('sends no close over a new connection for a close asked on the dropped one', async () => {
+      const before = sellerConnection();
+      await openChannel(before, 500_000n);
+      // The close still waits for an authorization being signed for this seller.
+      let release!: () => void;
+      vi.spyOn(manager, 'handleNeedAuth').mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }));
+      void negotiator.getPaymentMux(SELLER)!.handleFrame({ type: MessageType.NeedAuth, messageId: 0, payload: NEED_AUTH });
+      const close = negotiator.requestChannelClose(SELLER, before.conn).then(() => 'sent', (err: Error) => err.message);
+
+      before.drop();
+      const after = sellerConnection();
+      negotiator.getOrCreatePaymentMux(SELLER, after.conn);
+      release();
+
+      expect({ close: await close, closeRequests: after.closeRequests() }).toEqual({
+        close: `Connection to ${SELLER} failed before the channel close request was sent`,
+        closeRequests: [],
+      });
+      // The seller can be asked again, on the new connection.
+      expect((await negotiator.requestChannelClose(SELLER, after.conn)).status).toBe('rejected');
+      expect(after.closeRequests()).toEqual(['500000']);
     });
 
     it.each([

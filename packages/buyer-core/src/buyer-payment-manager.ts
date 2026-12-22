@@ -1497,8 +1497,13 @@ export class BuyerPaymentManager {
   ): Promise<void> {
     const sanitized = this._sanitizeMetadata(metadata);
     const services = sanitized.services;
+    // A read may have confirmed a higher deposit since the writer read `channel`.
+    // 0 marks an unacknowledged opening reserve, and stays.
+    const confirmed = BigInt(channel.confirmedReserveAmount ?? '0');
+    const stored = BigInt(this._channelStore.getChannel(channel.sessionId)?.confirmedReserveAmount ?? '0');
     const snapshot: StoredChannel = {
       ...channel,
+      ...(confirmed > 0n && stored > confirmed ? { confirmedReserveAmount: stored.toString() } : {}),
       tokensDelivered: sanitized.cumulativeInputTokens.toString(),
       previousConsumption: sanitized.cumulativeOutputTokens.toString(),
       requestCount: Number(sanitized.cumulativeRequestCount),
@@ -1530,10 +1535,6 @@ export class BuyerPaymentManager {
   ): Promise<boolean> {
     const current = this._isLive(session) ? this._channelStore.getChannel(session.sessionId) : null;
     if (!current) return false;
-    // A read may have confirmed more since this top-up was prepared or first
-    // sent. 0 marks an unacknowledged opening reserve, and stays.
-    const confirmed = BigInt(current.confirmedReserveAmount ?? '0');
-    if (pending.confirmedAmount > 0n && confirmed > pending.confirmedAmount) pending = { ...pending, confirmedAmount: confirmed };
     const metadata = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
     const encodedMetadata = encodeMetadata(metadata);
     await this._commitAuthorization({

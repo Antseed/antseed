@@ -225,8 +225,8 @@ export class BuyerPaymentNegotiator {
   private readonly _lastResponseCost = new Map<string, LastResponseCost>();
   /** Buyer-side payment muxes keyed by seller peerId. */
   private readonly _muxes = new Map<PeerId, PaymentMux>();
-  /** Every in-flight NeedAuth handler, retained until its work settles. */
-  private readonly _pendingNeedAuth = new Set<Promise<void>>();
+  /** Every in-flight NeedAuth handler and its seller, retained until its work settles. */
+  private readonly _pendingNeedAuth = new Map<Promise<void>, string>();
   /** In-flight cooperative-close requests keyed by seller peerId. */
   private readonly _pendingCloseRequests = new Map<string, {
     channelId: string;
@@ -307,7 +307,7 @@ export class BuyerPaymentNegotiator {
     pmux.onNeedFreeUsageAuth((payload) => {
       const p = this._freeUsageManager?.handleNeedAuth(peerId, payload, pmux);
       if (p) {
-        this._pendingNeedAuth.add(p);
+        this._pendingNeedAuth.set(p, peerId);
         return p.finally(() => {
           this._pendingNeedAuth.delete(p);
         });
@@ -317,7 +317,7 @@ export class BuyerPaymentNegotiator {
 
     pmux.onNeedAuth((payload) => {
       const p = this._withPaymentWork(peerId, () => this._bpm.handleNeedAuth(peerId, payload, pmux));
-      this._pendingNeedAuth.add(p);
+      this._pendingNeedAuth.set(p, peerId);
       return p.finally(() => {
         this._pendingNeedAuth.delete(p);
       });
@@ -735,7 +735,7 @@ export class BuyerPaymentNegotiator {
 
     // Flush any SpendingAuth the buyer still owes for the last response first —
     // otherwise the seller rejects with 'pending_auth' on the very first try.
-    await this.drainPendingNeedAuth();
+    await this.drainPendingNeedAuth(peerId);
     // A close request can carry a claimable SpendingAuth. If persisting the
     // outstanding response authorization fails, abort rather than signing and
     // transmitting another authorization from non-durable in-memory state.
@@ -749,6 +749,11 @@ export class BuyerPaymentNegotiator {
 
     const pmux = this.getOrCreatePaymentMux(peerId, conn);
     const payload = await this._bpm.buildCloseChannelRequest(peerId, { includeAuth, maxCumulative });
+    // A replacement connection may be wired by now, and `pmux` its mux: what
+    // was decided on this connection says nothing about the channel on that one.
+    if (isConnectionDown(conn)) {
+      throw new Error(`Connection to ${peerId} ${conn.state.toLowerCase()} before the channel close request was sent`);
+    }
 
     const result = await new Promise<CloseChannelResultPayload>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -1537,13 +1542,14 @@ export class BuyerPaymentNegotiator {
     this._resentForTarget.delete(peerId);
   }
 
-  /** Wait for in-flight NeedAuth handlers to complete (settlement safety). */
-  async drainPendingNeedAuth(): Promise<void> {
+  /** Wait for in-flight NeedAuth handlers to complete (settlement safety): one seller's, or all. */
+  async drainPendingNeedAuth(sellerPeerId?: string): Promise<void> {
     // Handlers can enqueue more work while an earlier snapshot is settling.
     // Keep draining until the tracker is empty; the caller can then synchronously
     // close transports before another WebRTC message task is dispatched.
-    while (this._pendingNeedAuth.size > 0) {
-      const pending = [...this._pendingNeedAuth.values()];
+    while (true) {
+      const pending = [...this._pendingNeedAuth].flatMap(([p, peerId]) => sellerPeerId == null || peerId === sellerPeerId ? [p] : []);
+      if (pending.length === 0) return;
       await Promise.allSettled(pending);
     }
   }

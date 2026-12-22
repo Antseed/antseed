@@ -667,6 +667,26 @@ describe('a payment write that awaited while the seller channel moved on', () =>
         },
       });
     });
+
+    it('a SpendingAuth held at the signer keeps the deposit a read confirmed meanwhile', async () => {
+      const channelId = await openChannel();
+      await spend(channelId, 10_000n);
+      await manager.topUpReserve(SELLER, mux);
+      const held = heldSignature();
+      const write = manager.resendCurrentSpendingAuth(SELLER, mux);
+      await held.arrived;
+      await manager.reconcileReserveAmount(SELLER, 2n * RESERVE);
+      held.release();
+      await write;
+      const stored = store.getChannel(channelId)?.confirmedReserveAmount;
+      // A read from a node a block behind.
+      await manager.reconcileReserveAmount(SELLER, RESERVE);
+
+      expect({ stored, ceiling: manager.getReserveCeiling(SELLER) }).toEqual({
+        stored: (2n * RESERVE).toString(),
+        ceiling: 2n * RESERVE,
+      });
+    });
   });
 
   describe('in BuyerPaymentNegotiator', () => {
