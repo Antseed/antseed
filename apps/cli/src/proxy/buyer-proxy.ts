@@ -741,7 +741,11 @@ function previewTrust(modelTrust: { trust: number | null; raw: number | null; cu
 /** A persisted `onChainVerificationStatus`, validated; null when absent or malformed. */
 function parseVerificationStatus(value: unknown): PeerInfo['onChainVerificationStatus'] | null {
   if (!value || typeof value !== 'object') return null
-  const { sameCount, diffCount, sellerMultiplierBps, buyerMultiplierBps, anyFault, policyActive } = value as Record<string, unknown>
+  // Releases before V2 stored the V1 policy's one multiplier, for the seller and its buyers alike.
+  const { pointsMultiplierBps: v1Bps } = value as Record<string, unknown>
+  const { sameCount, diffCount, sellerMultiplierBps, buyerMultiplierBps, anyFault, policyActive } = (typeof v1Bps === 'number'
+    ? { ...value, sellerMultiplierBps: v1Bps, buyerMultiplierBps: v1Bps, anyFault: false, policyActive: true }
+    : value) as Record<string, unknown>
   const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
   if (!count(sameCount) || !count(diffCount) || !count(sellerMultiplierBps) || !count(buyerMultiplierBps)) return null
   if (typeof anyFault !== 'boolean' || typeof policyActive !== 'boolean') return null

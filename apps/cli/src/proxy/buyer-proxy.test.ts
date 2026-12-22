@@ -5547,6 +5547,11 @@ test('parsePersistedPeers keeps a fresh verification penalty on the restored tru
   const [staleAgent] = parsePersistedPeers({ discoveredPeers: [{ ...entry, onChainVerificationAgentFetchedAt: NOW - 16 * 60_000 }] }, NOW)
   assert.equal(staleAgent?.onChainReputationScore, raw?.onChainReputationScore)
   assert.equal(staleAgent?.onChainVerificationAgentFetchedAt, NOW - 16 * 60_000)
+  // A buyer upgraded from a release that knew only V1: its state holds one multiplier for the seller and its buyers.
+  const v1 = (pointsMultiplierBps: unknown) => parsePersistedPeers({ discoveredPeers: [{ ...entry, onChainVerificationStatus: { sameCount: 2, diffCount: 4, pointsMultiplierBps } }] }, NOW)[0]
+  assert.deepEqual(v1(4_000)?.onChainVerificationStatus, { sameCount: 2, diffCount: 4, sellerMultiplierBps: 4_000, buyerMultiplierBps: 4_000, anyFault: false, policyActive: true })
+  assert.equal(v1(4_000)?.onChainReputationScore, fresh?.onChainReputationScore)
+  for (const unusable of [null, -1, '4000']) assert.equal(v1(unusable)?.onChainVerificationStatus, undefined)
   const [junk] = parsePersistedPeers({ discoveredPeers: [{ ...entry, onChainVerificationStatus: { sameCount: -1, diffCount: 'x' } }] }, NOW)
   assert.equal(junk?.onChainVerificationStatus, undefined)
 })
