@@ -3441,6 +3441,101 @@ test('M006 binds broadcast to the reviewed dry-run plan settings and rejects dri
   );
 });
 
+test('M006 sends nothing and saves nothing when the broadcast build differs from the reviewed dry-run build', async (t) => {
+  const { makeContext } = await m006ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  const context = makeContext(8453, 'reviewed-build');
+  context.forkTest = false;
+  let rewardsBytecode = '0xdead';
+  const realReadFile = fsPromises.readFile;
+  t.mock.method(fsPromises, 'readFile', async (file, ...args) => (
+    String(file).endsWith('AntseedVerificationRewards.json')
+      ? JSON.stringify({ deployedBytecode: { object: rewardsBytecode, immutableReferences: {} } })
+      : realReadFile(file, ...args)
+  ));
+  const forgeCalls = [];
+  const baseSpawn = childProcess.spawnSync;
+  t.mock.method(childProcess, 'spawnSync', (command, args, ...rest) => {
+    if (command !== 'forge') return baseSpawn(command, args, ...rest);
+    const broadcasting = args.includes('--broadcast');
+    forgeCalls.push(broadcasting ? 'broadcast' : args[0]);
+    // The dry run's simulation replaces the stale build that was on disk.
+    if (args[0] === 'script' && !broadcasting) rewardsBytecode = '0x01';
+    return { status: broadcasting ? 1 : 0, stdout: '', stderr: '' };
+  });
+  syncBuiltinESMExports();
+
+  const deployPhase = m006.phases[0];
+  let observation = await m006.observe(context);
+  const environment = { ...m006.environment(context, observation, { verificationOwner: ADDRESS.ants }), BASESCAN_API_KEY: 'key' };
+  await deployPhase.run(context, 'dry-run', environment, observation, { forgeArgs: [] });
+  const { inputs } = deployPhase.plan(context, observation);
+  await writeJsonAtomic(path.join(context.outputRoot, context.network, 'pending', `${M006_RELEASE}.plan.json`), {
+    migration: 'M006', release: M006_RELEASE, phase: 'deploy', sourceCommit: 'b'.repeat(40), inputs,
+  });
+  const broadcast = async () => {
+    forgeCalls.length = 0;
+    observation = await m006.observe(context);
+    await deployPhase.preflight(context, observation, 'broadcast');
+    await deployPhase.run(context, 'broadcast', environment, observation, { forgeArgs: [] });
+  };
+
+  // Another compiler or dependency on the broadcasting machine: same commit, other bytecode.
+  rewardsBytecode = '0x02';
+  await assert.rejects(broadcast(), /verificationRewards bytecode differs from the reviewed dry-run build/);
+  assert.equal(forgeCalls.includes('broadcast'), false, 'no transaction was sent');
+  await assert.rejects(readFile(context.checkpointFile, 'utf8'), { code: 'ENOENT' }, 'no checkpoint was saved');
+
+  // The reviewed build goes on to the broadcast (which this test stops there).
+  rewardsBytecode = '0x01';
+  await assert.rejects(broadcast(), /forge exited with status 1/);
+  assert.equal(forgeCalls.includes('broadcast'), true);
+});
+
+test('M006 never saves an owner it could not read, so an interrupted broadcast stays resumable', async (t) => {
+  const { makeContext } = await m006ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  const context = makeContext(8453, 'unread-owner');
+  const checkpoint = m006Checkpoint();
+  const deployed = [
+    ['AntseedAuditorRegistry', 'auditorRegistry', M006_ADDRESSES.auditorRegistryAddress],
+    ['AntseedVerificationRegistry', 'verificationRegistry', M006_ADDRESSES.verificationRegistryAddress],
+  ];
+  // Two of the four contracts were mined; the first run stopped before their receipts were collected.
+  await writeJsonAtomic(context.checkpointFile, { ...checkpoint, contracts: {}, transactions: [] });
+  await writeJsonAtomic(path.join(context.receiptDirectory, 'broadcast', 'DeployVerificationModules.s.sol', '8453', 'run-latest.json'), {
+    transactions: deployed.map(([contractName, key, contractAddress]) => ({
+      hash: checkpoint.contracts[key].transactionHash, transactionType: 'CREATE', contractName, contractAddress,
+      arguments: checkpoint.contracts[key].constructorArguments,
+    })),
+    receipts: deployed.map(([, key]) => ({
+      transactionHash: checkpoint.contracts[key].transactionHash, status: '0x1', blockNumber: '0x1', from: ADDRESS.ants, to: null,
+    })),
+  });
+  let failedReads = 0;
+  const baseSpawn = childProcess.spawnSync;
+  t.mock.method(childProcess, 'spawnSync', (command, args, ...rest) => {
+    if (command === 'cast' && args[0] === 'nonce') return { status: 0, stdout: '42', stderr: '' };
+    if (command === 'cast' && args[0] === 'codehash') return { status: 0, stdout: `0x${'a'.repeat(64)}`, stderr: '' };
+    if (command === 'cast' && args[0] === 'receipt') return { status: 0, stdout: JSON.stringify({ status: '0x1' }), stderr: '' };
+    if (command === 'cast' && args[0] === 'code' && M006_DEPLOYMENTS.some(([, field]) => M006_ADDRESSES[field] === args[1])) {
+      return { status: 0, stdout: deployed.some(([, , address]) => address === args[1]) ? '0x01' : '0x', stderr: '' };
+    }
+    if (failedReads === 0 && args[1] === M006_ADDRESSES.verificationRegistryAddress && args[2] === 'owner()(address)') {
+      failedReads += 1;
+      return { status: 1, stdout: '', stderr: 'rate limited' };
+    }
+    return baseSpawn(command, args, ...rest);
+  });
+  syncBuiltinESMExports();
+
+  await assert.rejects(m006.observe(context), /could not read the owner of verificationRegistry .* run the same command again/);
+  assert.deepEqual(JSON.parse(await readFile(context.checkpointFile, 'utf8')).contracts, {}, 'nothing was saved');
+  assert.equal((await m006.observe(context)).state, 'ready');
+  const saved = JSON.parse(await readFile(context.checkpointFile, 'utf8')).contracts;
+  assert.deepEqual(deployed.map(([, key]) => saved[key].owner), [ADDRESS.ants, ADDRESS.ants]);
+});
+
 test('M006 keeps blank optional env vars out of the Forge child process and pins artifacts from the broadcast build', async (t) => {
   const { makeContext } = await m006ObserveFixture(t);
   process.env.VERIFICATION_OWNER = ADDRESS.ants;

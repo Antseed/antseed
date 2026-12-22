@@ -128,6 +128,11 @@ export async function collectDeploymentReceipts({ context, checkpoint, receiptFi
   if (transactions.some((transaction) => !transactionSucceeded(context.rpcUrl, transaction.hash))) {
     throw new Error(`${label} receipts are not confirmed on this chain`);
   }
+  // A resumed run may replace this receipt file, so an owner missing from the checkpoint would stay missing.
+  const unread = deployments.find(([key]) => parsed.contracts[key] && !parsed.contracts[key].owner)?.[0];
+  if (unread) {
+    throw new Error(`${label} could not read the owner of ${unread} at ${parsed.contracts[unread].address}; nothing was saved, run the same command again`);
+  }
   const contracts = Object.fromEntries(deployments.flatMap(([key]) => (parsed.contracts[key] ? [[key, parsed.contracts[key]]] : [])));
   const combined = { ...checkpoint, ...mergeBroadcast(checkpoint, { transactions, contracts }) };
   await writeCheckpoint(context, combined);

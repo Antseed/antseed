@@ -551,7 +551,10 @@ const deployPhase = {
   },
   plan: (context, observation) => ({
     release: RELEASE, phaseId: 'deploy', simulationFile: receiptFile(context, true),
-    inputs: deploymentInputsOf(observation.deployment.checkpoint, observation.deployment.effectiveRewardsStartEpoch),
+    inputs: {
+      ...deploymentInputsOf(observation.deployment.checkpoint, observation.deployment.effectiveRewardsStartEpoch),
+      artifactHashes: observation.deployment.checkpoint.artifactHashes,
+    },
     pointerChanges: {
       ...Object.fromEntries(DEPLOYMENTS.map(([key, field]) => [`current.contracts.${key}`, {
         before: context.canonical.contracts[key]?.address ?? 'not deployed',
@@ -570,7 +573,13 @@ const deployPhase = {
         // Build with the exact broadcast compiler flags and environment BEFORE pinning artifact hashes
         // into the checkpoint, so the pinned hashes always come from the build that supplies the broadcast.
         buildForgeContracts({ env: environment, replaceEnv: true });
-        observation.deployment.checkpoint.artifactHashes = await computeArtifactHashes();
+        const artifactHashes = await computeArtifactHashes();
+        const reviewed = context.forkTest ? artifactHashes : (await readPlan(context, RELEASE))?.inputs?.artifactHashes;
+        const changed = DEPLOYMENTS.find(([key]) => reviewed?.[key] !== artifactHashes[key])?.[0];
+        if (changed) {
+          throw new Error(`M006 ${changed} bytecode differs from the reviewed dry-run build; re-run --dry-run and review before broadcasting`);
+        }
+        observation.deployment.checkpoint.artifactHashes = artifactHashes;
         await writeCheckpoint(context, observation.deployment.checkpoint);
       }
     }
@@ -582,6 +591,8 @@ const deployPhase = {
     } finally {
       if (mode === 'broadcast') await collectReceipts(context, observation.deployment.checkpoint);
     }
+    // The plan names the build this simulation just compiled, for the broadcast to compare with its own.
+    if (mode === 'dry-run') observation.deployment.checkpoint.artifactHashes = await computeArtifactHashes();
     if (mode === 'broadcast') {
       const after = await observe(context);
       if (after.state !== 'active') throw new Error('M006 deployment did not complete');

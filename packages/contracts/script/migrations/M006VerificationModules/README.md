@@ -38,7 +38,8 @@ pnpm contracts:deploy -- M006 --network base-mainnet --broadcast --signer verifi
 ```
 
 The runner (`scripts/deployments/m006.mjs`) broadcasts only from a clean tree and after a typed
-confirmation. At its first run it pins N (the owner's pending nonce), the owner, the baseline
+confirmation. A first broadcast needs the reviewed dry-run plan, and its own build must give the same bytecode
+for all four contracts as the dry run's; otherwise it stops before it saves or sends anything. At its first run it pins N (the owner's pending nonce), the owner, the baseline
 addresses and any optional setting, KBF's slot guardrails included, in a
 checkpoint, and every later run passes those to the script. A later run that asks for other values is
 refused. Broadcast well before an epoch ends: if the epoch turns between the simulation and the last
@@ -53,7 +54,8 @@ the four contracts to `current.json` and regenerates the node's contract address
 ## Re-runs
 
 A re-run resumes: a contract whose predicted address already has code is not deployed again. Re-run
-with the original N. A nonce that lands just after an earlier M006 deployment from the same owner
+with the original N. If the RPC cannot read a new contract's owner, the runner saves nothing and stops; run the
+same command again. A nonce that lands just after an earlier M006 deployment from the same owner
 (an auditor registry of the same gate and owner within the 64 nonces before it) is refused, so a re-run with the
 then-current nonce never deploys a second set. If a contract is missing but its nonce has been used,
 the script stops instead of deploying at another address.
@@ -172,8 +174,9 @@ On a local Anvil chain, `script/DeployLocalFull.s.sol`'s `wireVerificationV2()` 
 (the V1 policy) and `VERIFICATION_V2_MINTER_SHARE` optional. It verifies `POINTS_POLICY_REGISTRY` is the live
 policy attached to `usageAccounting`, refuses to move the share while KBF is stopped or the rewards would start
 later than the share does, rejects a stale `VERIFICATION_POINTS_POLICY` when another V1 policy bound to the gate's
-V1 verification controller and usage accounting is still registered, preserves modifier order (keeping trailing
-last-only policies such as `AntseedStakeBackedUsagePolicy` last), and resumes a cutover that stopped part way.
+V1 verification controller and usage accounting is still registered, and preserves modifier order (keeping trailing
+last-only policies such as `AntseedStakeBackedUsagePolicy` last). Start a local chain again if its policy swap
+stopped part way.
 
 ## Timing
 
