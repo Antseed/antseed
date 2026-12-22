@@ -30,6 +30,7 @@ export interface TrustSignalsAddresses {
 }
 
 export interface TrustSignals {
+  /** 0 for a proven wash trader without an agent id; only its wash verdict is set. */
   agentId: number;
   channelCount?: number;
   ghostCount?: number;
@@ -114,12 +115,12 @@ export class TrustSignalsClient {
     provider: AbstractProvider,
     private readonly _addresses: TrustSignalsAddresses,
   ) {
-    this._read = createCachedMulticallReader(provider);
+    this._read = createCachedMulticallReader(provider, { rejectFailedProbe: true });
   }
 
   /**
    * Read trust signals for `sellers` (EVM addresses). Sellers without an agent
-   * id are omitted from the result.
+   * id are omitted from the result, except proven wash traders.
    */
   async read(sellers: readonly string[]): Promise<Map<string, TrustSignals>> {
     return (await this.readWithMisses(sellers)).signals;
@@ -128,7 +129,9 @@ export class TrustSignalsClient {
   /**
    * Like `read`, and also reports which sellers the registry confirmed have
    * no agent id, so a caller can tell them apart from sellers whose agent-id
-   * read failed (e.g. a throttled call), which are in neither.
+   * read failed (e.g. a throttled call), which are in neither. A proven wash
+   * trader without an agent id is in `signals`, so giving up the id does not
+   * clear its verdict.
    */
   async readWithMisses(sellers: readonly string[]): Promise<{ signals: Map<string, TrustSignals>; unregistered: Set<string> }> {
     const out = new Map<string, TrustSignals>();
@@ -152,13 +155,13 @@ export class TrustSignalsClient {
     for (const call of round1Calls) {
       const agentId = toSafeNumber(round1.value(call.agentId));
       if (agentId === undefined) continue;
-      if (agentId <= 0) {
+      const flagged = round1.value(call.washFlagged);
+      if (agentId <= 0 && flagged !== true) {
         unregistered.add(call.seller);
         continue;
       }
-      agentIds.set(call.seller, agentId);
+      if (agentId > 0) agentIds.set(call.seller, agentId);
       const signals: TrustSignals = { agentId };
-      const flagged = round1.value(call.washFlagged);
       if (typeof flagged === 'boolean') signals.washFlagged = flagged;
       const share = toSafeNumber(round1.value(call.washShare));
       if (share !== undefined) signals.washShareBps = share;

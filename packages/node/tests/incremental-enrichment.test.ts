@@ -364,50 +364,99 @@ describe('AntseedNode incremental discovery enrichment', () => {
     }
   });
 
-  it('does not score a verified identity alone until the chain has answered', async () => {
-    const node = new AntseedNode({ role: 'buyer' });
-    (node as any)._identityHistoryCollector = githubHistoryCollector();
-    const claimingPeer = (id: string): PeerInfo => ({
-      ...makePeer(id.repeat(40)),
-      metadata: { peerId: id.repeat(40), verifications: { github: [{ username: 'octocat', repository: 'proof' }] } } as unknown as PeerInfo['metadata'],
+  describe('verified identity and the chain read', () => {
+    const claimingPeer = (metadata: Record<string, unknown> = {}): PeerInfo => ({
+      ...makePeer(),
+      metadata: { peerId: 'a'.repeat(40), verifications: { github: [{ username: 'octocat', repository: 'proof' }] }, ...metadata } as unknown as PeerInfo['metadata'],
     });
-    const proofFetch = vi.spyOn(publicJson, 'fetchPublicProof');
-    const verifyIdentity = async (peer: PeerInfo): Promise<void> => {
-      proofFetch.mockResolvedValueOnce(new Response(JSON.stringify({
-        type: GITHUB_VERIFICATION_PROOF_TYPE, peerId: peer.peerId, username: 'octocat',
-      }), { status: 200 }));
-      await (node as any)._verifyExternalClaimsForPeer(peer);
-      expect(peer.verificationResults?.verified).toBe(true);
+    const setup = () => {
+      const node = new AntseedNode({ role: 'buyer' }) as any;
+      node._identityHistoryCollector = githubHistoryCollector();
+      node._sellerAddressResolver = { resolveSellerAddress: async () => 'seller' };
+      return {
+        node,
+        chain: (read: () => Promise<Map<string, unknown>>) => { node._trustSignalsClient = trustClient(read); },
+        readChain: (peer: PeerInfo): Promise<void> => node._enrichPeersWithOnChainStats([peer]),
+        verifyIdentity: async (peer: PeerInfo): Promise<void> => {
+          const proofFetch = vi.spyOn(publicJson, 'fetchPublicProof').mockResolvedValueOnce(new Response(JSON.stringify({
+            type: GITHUB_VERIFICATION_PROOF_TYPE, peerId: peer.peerId, username: 'octocat',
+          }), { status: 200 }));
+          try {
+            await node._verifyExternalClaimsForPeer(peer);
+          } finally {
+            proofFetch.mockRestore();
+          }
+          expect(peer.verificationResults?.verified).toBe(true);
+        },
+      };
     };
-    const readChain = (peer: PeerInfo): Promise<void> => (node as any)._enrichPeersWithOnChainStats([peer]);
-    try {
-      // The chain read fails: the score stays unknown instead of a low identity-only one.
-      (node as any)._trustSignalsClient = trustClient(async () => { throw new Error('RPC down'); });
-      const peer = claimingPeer('a');
+    const down = async () => { throw new Error('RPC down'); };
+    const noAgentId = async () => new Map();
+
+    it('does not score the identity alone while the chain read fails', async () => {
+      const { chain, readChain, verifyIdentity } = setup();
+      chain(down);
+      const peer = claimingPeer();
       await readChain(peer);
       await verifyIdentity(peer);
       expect(peer.onChainReputationScore).toBeUndefined();
 
-      // The chain answers again: identity and chain signals are scored together.
-      (node as any)._trustSignalsClient = trustClient(async ([seller]) => new Map([[seller!, signals()]]));
+      chain(async () => new Map([['seller', signals()]]));
       await readChain(peer);
       expect(peer.trust?.identity?.score).toBeGreaterThan(0);
       expect(peer.trust?.power?.score).toBeGreaterThan(0);
+    });
 
-      // "No agent id" is an answer too, whichever finishes first.
-      (node as any)._trustSignalsClient = trustClient(async () => new Map());
-      const identityFirst = claimingPeer('b');
-      await verifyIdentity(identityFirst);
-      expect(identityFirst.trust).toBeUndefined();
-      await readChain(identityFirst);
-      expect(identityFirst.trust?.identity?.score).toBeGreaterThan(0);
-      const chainFirst = claimingPeer('c');
+    it('scores the identity of a seller without an agent id, whichever check finishes first', async () => {
+      const { node, chain, readChain, verifyIdentity } = setup();
+      chain(noAgentId);
+      const peer = claimingPeer();
+      await verifyIdentity(peer);
+      expect(peer.trust).toBeUndefined();
+      await readChain(peer);
+      expect(peer.trust?.identity?.score).toBeGreaterThan(0);
+
+      // Found again: both answers come from the caches.
+      const rediscovered = claimingPeer();
+      node._attachCachedExternalVerificationResults([rediscovered]);
+      await readChain(rediscovered);
+      expect(rediscovered.trust?.identity?.score).toBeGreaterThan(0);
+
+      const chainFirst = claimingPeer();
       await readChain(chainFirst);
       await verifyIdentity(chainFirst);
       expect(chainFirst.trust?.identity?.score).toBeGreaterThan(0);
-    } finally {
-      proofFetch.mockRestore();
-    }
+    });
+
+    it.each([
+      { miss: 'for another seller contract', sellerContract: '0x' + '1'.repeat(40), ageMs: 0 },
+      { miss: 'that has expired', sellerContract: undefined, ageMs: ON_CHAIN_STATS_MISS_TTL_MS },
+    ])('does not take a "no agent id" $miss as the answer', async ({ sellerContract, ageMs }) => {
+      const { node, chain, readChain, verifyIdentity } = setup();
+      chain(noAgentId);
+      await readChain(claimingPeer());
+      node._onChainStatsCache.get('a'.repeat(40)).fetchedAt -= ageMs;
+      chain(down);
+      const peer = claimingPeer({ sellerContract });
+      await readChain(peer);
+      await verifyIdentity(peer);
+      expect(peer.trust).toBeUndefined();
+    });
+
+    it('keeps a proven wash trader at zero when it gives up its agent id', async () => {
+      const { node, chain, readChain, verifyIdentity } = setup();
+      chain(async () => new Map([['seller', { agentId: 0, washFlagged: true }]]));
+      const peer = claimingPeer();
+      await readChain(peer);
+      await verifyIdentity(peer);
+      expect(peer.onChainReputationScore).toBe(0);
+      expect(peer.onChainAgentId).toBeUndefined();
+
+      const rediscovered = claimingPeer();
+      node._attachCachedExternalVerificationResults([rediscovered]);
+      await readChain(rediscovered);
+      expect(rediscovered.onChainReputationScore).toBe(0);
+    });
   });
 
   it('reuses verified identity results for the full identity-history TTL', () => {

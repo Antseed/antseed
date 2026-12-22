@@ -118,15 +118,16 @@ describe('createCachedMulticallReader', () => {
     expect(call).toHaveBeenCalledTimes(2);
   });
 
-  it('rejects when the probe fails, without reading one by one, and probes again next time', async () => {
+  it('reads calls one by one, failures as null, after a failed probe and probes again next time', async () => {
     const { provider, call, getCode } = fixture();
     getCode.mockRejectedValueOnce(new Error('HTTP 503'));
+    call.mockImplementationOnce(async () => { throw new Error('HTTP 429'); });
     const read = createCachedMulticallReader(provider);
-    await expect(read(requests.slice(0, 2))).rejects.toThrow('HTTP 503');
-    expect(call).not.toHaveBeenCalled();
+    expect(await read(requests.slice(0, 2))).toEqual([null, [1n]]);
+    expect(call).toHaveBeenCalledTimes(2);
     expect(await read(requests.slice(0, 2))).toEqual([[0n], [1n]]);
     expect(getCode).toHaveBeenCalledTimes(2);
-    expect(call).toHaveBeenCalledTimes(1);
+    expect(call).toHaveBeenCalledTimes(3);
   });
 
   it('keeps reading calls one by one on a chain without Multicall3', async () => {

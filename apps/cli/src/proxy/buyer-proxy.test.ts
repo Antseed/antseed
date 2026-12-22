@@ -5960,6 +5960,11 @@ test('parsePersistedPeers restores GitHub identity history but never trusts pers
   assert.ok(trust.score > 0 && trust.score < 20, `expected a modest identity-only score, got ${trust.score}`)
   const [stale] = parsePersistedPeers(JSON.parse(JSON.stringify(stored)), NOW + 8 * 86_400_000)
   assert.equal(stale, undefined)
+  // Saved as unscored (the chain had not answered): a restart does not score it on identity alone.
+  const [unscored] = parsePersistedPeers({ discoveredPeers: [{ ...stored.discoveredPeers[0], onChainReputationScore: null, trust: null }] }, NOW)
+  assert.equal(unscored?.verificationResults?.verified, true)
+  assert.equal(unscored?.onChainReputationScore, undefined)
+  assert.equal(unscored?.trust, undefined)
 })
 
 test('parsePersistedPeers leaves metadata undefined when sellerContract is absent', () => {

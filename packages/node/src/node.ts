@@ -201,7 +201,7 @@ function sellerContractOf(p: PeerInfo): string | null {
 
 /** Copy one batched trust read onto a peer. */
 function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): void {
-  p.onChainAgentId = read.agentId;
+  p.onChainAgentId = read.agentId || undefined;
   if (read.channelCount !== undefined) p.onChainChannelCount = read.channelCount;
   if (read.ghostCount !== undefined) p.onChainGhostCount = read.ghostCount;
   if (read.totalVolumeUsdcMicros !== undefined) p.onChainTotalVolumeUsdcMicros = read.totalVolumeUsdcMicros;
@@ -1401,7 +1401,7 @@ export class AntseedNode extends EventEmitter {
       });
       peer.verificationResults = results;
       // Until the chain has answered for this peer, identity points alone would score it too low.
-      if (!this._trustSignalsClient || peer.onChainStatsFetchedAt !== undefined || this._onChainStatsCache.get(peer.peerId)?.signals === null) applyTrust(peer);
+      if (!this._trustSignalsClient || peer.onChainStatsFetchedAt !== undefined || this._freshOnChainStats(peer)?.signals === null) applyTrust(peer);
       return peer;
     } catch (err) {
       debugWarn(`[Node] External verification failed for ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
@@ -1590,13 +1590,13 @@ export class AntseedNode extends EventEmitter {
         peersWithCompleteStats.add(p);
         continue;
       }
-      const cached = this._onChainStatsCache.get(p.peerId);
-      // A changed seller contract resolves to another address: read again.
-      const cacheTtlMs = cached?.signals ? ON_CHAIN_STATS_TTL_MS : ON_CHAIN_STATS_MISS_TTL_MS;
-      if (cached && cached.sellerContract === sellerContractOf(p) && nowMs - cached.fetchedAt < cacheTtlMs) {
+      const cached = this._freshOnChainStats(p);
+      if (cached) {
         if (cached.signals) {
           applyTrustSignals(p, cached.signals, cached.fetchedAt);
           peersWithCompleteStats.add(p);
+        } else {
+          applyTrust(p);
         }
         continue;
       }
@@ -1636,7 +1636,6 @@ export class AntseedNode extends EventEmitter {
         peersWithCompleteStats.add(p);
       } else if (unregistered.has(address)) {
         this._onChainStatsCache.set(p.peerId, { signals: null, fetchedAt, sellerContract: sellerContractOf(p) });
-        // The chain has answered: score an identity that was verified before it did.
         applyTrust(p);
       } else {
         // The read failed (e.g. a throttled call): nothing is cached, so the
@@ -1649,6 +1648,15 @@ export class AntseedNode extends EventEmitter {
       }
     }
     this._applyTrust(peers, peersWithCompleteStats);
+  }
+
+  /** The peer's cached chain read (`signals: null` = no agent id) while it is still valid. */
+  private _freshOnChainStats(p: PeerInfo): { signals: TrustSignals | null; fetchedAt: number } | undefined {
+    const cached = this._onChainStatsCache.get(p.peerId);
+    // A changed seller contract resolves to another address: read again.
+    if (!cached || cached.sellerContract !== sellerContractOf(p)) return undefined;
+    const ttlMs = cached.signals ? ON_CHAIN_STATS_TTL_MS : ON_CHAIN_STATS_MISS_TTL_MS;
+    return Date.now() - cached.fetchedAt < ttlMs ? cached : undefined;
   }
 
   private _pruneOnChainStatsCache(nowMs: number): void {

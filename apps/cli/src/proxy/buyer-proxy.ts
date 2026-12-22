@@ -1380,7 +1380,8 @@ export function parsePersistedPeers(
     // Re-score from the persisted signals rather than trusting the stored
     // number: identity evidence expires, so a cached score can go stale. When
     // nothing scoreable was persisted, keep whatever score the row carried.
-    const trust = computeTrustScore(peer, nowMs)
+    // An explicit null was saved before the chain had answered: still unknown.
+    const trust = entry.onChainReputationScore === null ? null : computeTrustScore(peer, nowMs)
     if (trust) {
       peer.trust = trust
       peer.onChainReputationScore = trust.score

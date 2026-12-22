@@ -200,6 +200,13 @@ describe('VerificationSignalsClient', () => {
       .readDiffServices([{ agentId: 7, services: ['a'] }])).rejects.toThrow(/currentEpoch/);
   });
 
+  it('still reads a live DIFF verdict when the Multicall3 check fails', async () => {
+    const { provider } = fakeProvider({ [`7:${hash('gpt-5')}`]: { verdict: 2, epoch: 27 } });
+    vi.mocked(provider.getCode).mockRejectedValue(new Error('HTTP 503'));
+    const out = await new VerificationSignalsClient(provider, VERIFICATION).readDiffServices([{ agentId: 7, services: ['gpt-5'] }]);
+    expect(out.get(7)).toEqual(['gpt-5']);
+  });
+
   it('works without Multicall3', async () => {
     const { provider } = fakeProvider({ [`7:${hash('a')}`]: { verdict: 2, epoch: 28 } }, { multicall: false });
     const result = await new VerificationSignalsClient(provider, VERIFICATION)
