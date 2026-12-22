@@ -644,7 +644,7 @@ describe('seller health', () => {
     const mediaStats = restored({ ...legacy, media: { firstTokenMs: 10_000, streamFirstTokenMs: 'soon' } });
     expect(mediaStats?.media).toEqual({ firstTokenMs: 10_000, streamFirstTokenMs: null, streamCompleteMs: null });
     expect(adaptiveFirstTokenTimeoutMs(mediaStats, 400, false, { media: true })).toBe(4 * (10_000 + 8_000));
-    for (const malformed of ['fast', [], { firstTokenMs: -5, streamFirstTokenMs: 'soon', streamCompleteMs: Infinity }]) {
+    for (const malformed of ['fast', [], { firstTokenMs: -5, streamFirstTokenMs: 'soon', streamCompleteMs: -1 }]) {
       expect(restored({ ...legacy, media: malformed })?.media).toBeNull();
     }
 
