@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Buyer proxy: a translated stream that fails midway ends with `x-antseed-stream-error` and `x-antseed-stream-error-message` HTTP trailers, announced in a `Trailer` header, so the gateway and other HTTP clients can tell it from a complete answer.
+
 ### Changed
 
 - Connected-app configs that set a context window (Codex, OpenCode, Pi-format tools, Crush, Goose, Hermes and Zed) and the `antseed codex` and `antseed opencode` wrappers now use 200,000 tokens, down from 280,000. Desktop chat uses the same default when no seller announces a window.
@@ -14,7 +18,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Desktop: preserve saved buyer `maxPricing` defaults above the initial `$5` input / `$30` output per 1M tokens across app restarts instead of resetting them on startup.
 - Buyer proxy, API adapter and buyer core (so browser buyers on the web SDK too): a seller's error before any answer (such as a 400 `context_length_exceeded` or a 404 `model_not_found`) now reaches a streaming client as a JSON error, as the OpenAI and Anthropic APIs send it (a translated Anthropic error takes the error type the Messages API gives its status), instead of as SSE frames that coding agents and the official SDKs could not parse. A seller error sent as an event stream is read the same way, so a request that is too long stays the client's to fix, a missing model still moves to the next seller (also when the client speaks Anthropic Messages) and a free-tier refusal keeps its limit.
-- Buyer, system proxy, and gateway (`@antseed/buyer-core`, `@antseed/api-adapter`, `@antseed/node`, `@antseed/cli`): coalesce streamed response chunks into growing slabs with immediate slab release on finalization, enforce `maxStreamBufferBytes` (including start-frame bodies, duplicate-start rejection, and separate sealed wire/plaintext budgets) on buffered, error, and sealed streams while preserving start-only callbacks, opening-frame bytes, full-body callback streaming, and full-body `ResponseAuth` verification, report or abort `buyer-stream-limit` failures accurately to HTTP, conversation, and gateway clients without retrying another seller once a stream starts, relay mid-stream aborts cleanly through the system proxy, and record interrupted or error-trailed gateway streams as failed requests while preserving accepted video jobs.
+- Buyer core and buyer proxy: each streamed response is held within `maxStreamBufferBytes`, with separate limits for a sealed stream's encrypted and decrypted bytes. A translated stream that hits the limit ends with an error in the client's own protocol.
+- Buyer proxy: a native stream that fails before its first byte now returns an HTTP error instead of an empty 200.
+- Gateway: a stream that breaks off midway is recorded as a failed request and is no longer kept for resume. Accepted video jobs are kept.
+- System proxy: a stream that breaks off midway now aborts the client's transfer, and a seller's error reaches conversation clients as an error instead of a successful end.
 
 ## 2026-12-19 — CLI 0.1.285, Desktop 0.2.116
 
