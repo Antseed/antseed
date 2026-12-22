@@ -819,6 +819,14 @@ test('KBF V2 audits that cannot be prepared never stop the billing audits, and t
   await assert.rejects(submitFixture(alone, mockV2Suite({ epoch: 7n, kbfReadFails: () => true }).suite), /kbf rpc down/)
 })
 
+test('an auditor with the billing role alone sends its billing audits while the KBF V2 reports cannot be read', async (t) => {
+  const fixture = await billingRuns(t, [{ epoch: '7' }])
+  const mock = mockV2Suite({ epoch: 7n, canAct: false, billing: {}, kbfReadFails: () => true })
+  const sent = await submitFixture(fixture, mock.suite)
+  assert.deepEqual([mock.calls.length, mock.billingCalls.length, sent.billing.map((tally) => tally.submitted)], [0, 1, [1]])
+  assert.equal(await unsentEpochRuns(fixture.evidenceDir, '7'), null)
+})
+
 test('billing audits the owner took out of the registry are not sent, and KBF V2 is', async (t) => {
   const fixture = await billingRuns(t, [{ epoch: '7' }])
   const detached = mockV2Suite({ epoch: 7n, billing: { attached: () => false } })

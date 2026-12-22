@@ -545,7 +545,8 @@ async function prepareEpoch(input: SubmitV2Input, of: {
     }
   }
   if (kbfError !== undefined) return { batches, kbfReports: await reportsOnce(kbfSource).catch(() => null), kbfError }
-  return { batches, kbfReports: await reportsOnce(kbfSource) }
+  // Without the KBF role nothing here rests on KBF V2's reports, so a failed read of them never costs the billing audits.
+  return { batches, kbfReports: billingOnly ? null : await reportsOnce(kbfSource) }
 }
 
 /** What one contract sends of one prepared audit. */
