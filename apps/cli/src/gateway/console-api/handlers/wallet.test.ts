@@ -198,7 +198,7 @@ test('POST card-link validates input and access', async () => {
   await rejectsWith(call(router, 'POST', '/workspaces/ws_team/wallet/card-link', outsider, { amountUsd: 10, provider: 'crossmint' }), 403)
   const noKey = setup({ loadWallet: async () => null })
   await rejectsWith(call(noKey, 'POST', '/workspaces/ws_team/wallet/card-link', member, { amountUsd: 10, provider: 'crossmint' }), 409, 'wallet_unavailable')
-  const locked = setup({ loadWallet: async () => { throw new Error('encrypted by the AI VPN') } })
+  const locked = setup({ loadWallet: async () => { throw new Error('encrypted by Antseed Desktop') } })
   await rejectsWith(call(locked, 'POST', '/workspaces/ws_default/wallet/card-link', member, { amountUsd: 10, provider: 'crossmint' }), 409, 'wallet_unavailable')
 })
 
@@ -453,6 +453,69 @@ test('GET rewards maps buyer rewards and caches them for 5 min, then refreshes i
   await call(router, 'GET', '/workspaces/ws_default/rewards', member)
   assert.deepEqual(reads, [TEAM_WALLET.address, TEAM_WALLET.address, DEFAULT_WALLET.address])
   await rejectsWith(call(router, 'GET', '/workspaces/ws_team/rewards', outsider), 403)
+})
+
+test('GET rewards with fresh=1 re-reads the chain instead of serving the cache', async () => {
+  let pending = '2000000000000000000'
+  const router = setup({ readRewards: async () => rewardsView(pending) })
+  const first = await call(router, 'GET', '/workspaces/ws_team/rewards', member) as Rewards
+  assert.equal(first.pendingAnts, '2.5')
+  pending = '0'
+  assert.equal((await call(router, 'GET', '/workspaces/ws_team/rewards', member) as Rewards).pendingAnts, '2.5')
+  const fresh = await call(router, 'GET', '/workspaces/ws_team/rewards?fresh=1', member) as Rewards
+  assert.equal(fresh.pendingAnts, '0.5')
+  assert.equal(fresh.stale, undefined)
+})
+
+test('GET rewards with fresh=1 keeps the last value when the chain cannot be read, and backs off', async () => {
+  let calls = 0
+  let fail = false
+  const router = setup({ readRewards: async () => { calls += 1; if (fail) throw new Error('rpc down'); return rewardsView('2000000000000000000') } })
+  assert.equal((await call(router, 'GET', '/workspaces/ws_team/rewards', member) as Rewards).pendingAnts, '2.5')
+  fail = true
+  const forced = await call(router, 'GET', '/workspaces/ws_team/rewards?fresh=1', member) as Rewards
+  assert.equal(forced.pendingAnts, '2.5')
+  assert.equal(forced.stale, true)
+  // Plain reads keep the cached value, and neither they nor another fresh read retry the chain during the backoff.
+  assert.equal((await call(router, 'GET', '/workspaces/ws_team/rewards', member) as Rewards).pendingAnts, '2.5')
+  assert.equal((await call(router, 'GET', '/workspaces/ws_team/rewards?fresh=1', member) as Rewards).pendingAnts, '2.5')
+  assert.equal(calls, 2)
+})
+
+test('GET rewards lets one fresh=1 read per wallet through every 5 s', async () => {
+  let now = 1_700_000_000_000
+  let calls = 0
+  const router = setup({ readRewards: async () => { calls += 1; return rewardsView('0') } }, () => now)
+  await call(router, 'GET', '/workspaces/ws_team/rewards', member)
+  await call(router, 'GET', '/workspaces/ws_team/rewards?fresh=1', member)
+  await call(router, 'GET', '/workspaces/ws_team/rewards?fresh=1', member)
+  assert.equal(calls, 2)
+  now += 5_000
+  await call(router, 'GET', '/workspaces/ws_team/rewards?fresh=1', member)
+  assert.equal(calls, 3)
+})
+
+test('GET rewards with fresh=1 reads the chain again after a read already in flight', async () => {
+  let pending = '2000000000000000000'
+  let calls = 0
+  let release: () => void = () => {}
+  const held = new Promise<void>((resolve) => { release = resolve })
+  const router = setup({
+    readRewards: async () => {
+      calls += 1
+      const value = rewardsView(pending)
+      if (calls === 1) await held
+      return value
+    },
+  })
+  const before = call(router, 'GET', '/workspaces/ws_team/rewards', member) as Promise<Rewards>
+  await new Promise((resolve) => setImmediate(resolve))
+  pending = '0'
+  const fresh = call(router, 'GET', '/workspaces/ws_team/rewards?fresh=1', member) as Promise<Rewards>
+  release()
+  assert.equal((await before).pendingAnts, '2.5')
+  assert.equal((await fresh).pendingAnts, '0.5')
+  assert.equal(calls, 2)
 })
 
 test('GET rewards backs off after a failed read instead of retrying the chain on every request', async () => {

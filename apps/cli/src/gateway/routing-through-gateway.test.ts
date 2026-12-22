@@ -126,7 +126,6 @@ async function setup(t: TestContext) {
   t.after(async () => {
     await gateway.stop()
     accounting.dispose()
-    await (proxy as any)._conversations.flush()
     await new Promise<void>((resolve) => buyerServer.close(() => resolve()))
     store.close()
     rmSync(dir, { recursive: true, force: true })

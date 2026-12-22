@@ -4,7 +4,7 @@ Every command uses `curl` and `jq` against the local buyer proxy. Build JSON wit
 
 ```bash
 proxy_url="${proxy_url:-${ANTSEED_PROXY_URL:-http://127.0.0.1:8377}}"
-auth='authorization: Bearer antseed-desktop'
+auth="authorization: Bearer ${ANTSEED_API_KEY:-antseed-desktop}"
 ```
 
 ## Catalog
@@ -35,10 +35,12 @@ curl -sS --fail-with-body -H "$auth" "$proxy_url/v1/models?type=videos" | jq -r 
      ([.peers[] | "\(.displayName // .peerId[0:8])(\(.reputationScore // 0 | floor))"] | join(" "))]
   | map(tostring) | @tsv'
 
-# One model's offers: protocol, options, pricing.
+# One model's offers: protocol, options, pricing. The catalog entry carries them
+# (the gateway serves only the list, not /v1/models/<id>).
 model_file="$(mktemp)"
-curl -sS --fail-with-body -H "$auth" \
-  "$proxy_url/v1/models/$(jq -rn --arg id "$model" '$id|@uri')" > "$model_file"
+curl -sS --fail-with-body -H "$auth" "$proxy_url/v1/models?type=videos" \
+  | jq -e --arg id "$model" '.data[] | select(.id == $id)' > "$model_file" \
+  || { echo "No video model with id $model" >&2; exit 1; }
 jq '.peers[] | {peerId, protocol, video: .capabilities.video, fields: .capabilities.supportedParameters, price: .unitBillingModels[.protocol].components}' "$model_file"
 
 # Image models for frames: id, inputs, $ per image (low-high), seller count, sellers that take output_format.
@@ -317,8 +319,8 @@ else
       429) st="download slot busy" ;;
       000|502|503|504) fails=$((fails + 1)); st="$(jq -r '.status // empty' "$part" 2>/dev/null)"
            [ "$fails" -ge 5 ] && { echo "${st:-proxy or seller} unavailable (HTTP $code); job $job_id kept" >&2; break; } ;;
-      *) echo "job $job_id stopped: HTTP $code; the video is not charged" >&2
-         jq -c '.error | if type == "object" then {code, message, type, peer_message, peer_status} else . end' "$part" >&2 2>/dev/null \
+      *) echo "job $job_id stopped: HTTP $code; the video is not charged (a price above \$1.00 keeps the opening fee)" >&2
+         jq -c '.error | if type == "object" then {code, message, type, peer_message, peer_status, bytes, max_bytes, seller_max_bytes} | with_entries(select(.value != null)) else . end' "$part" >&2 2>/dev/null \
            || { head -c 300 "$part"; echo; } >&2
          break ;;
     esac
@@ -610,7 +612,7 @@ On a failed create or wait, `error.peer_message` carries the seller's reason, in
 - `model_not_found`: fetch the catalog again and retry once after a few seconds; routing can briefly exclude a seller after a failed request.
 - `video_not_delivered` on wait: the seller says the job finished but sends no video. Nothing is charged. Waiting longer or trying the same seller again will most likely fail the same way, so rename the job file to `<name>.failed.job.json` and offer the next seller from the price list; create with it once the user agrees.
 - `404 video_route_not_found` on wait: the buyer has no record of this job (wrong id, or the buyer's record expired). Delete the job file; nothing is charged.
-- `429 video_download_busy`: the buyer runs at most two status checks or downloads at once; the loop keeps waiting.
+- `429 video_download_busy`: the buyer (six by default, `buyer.maxVideoDownloads`) or the seller is already running as many status checks or downloads at once as it allows; the job is kept, and the loop keeps waiting (`Retry-After` says how long).
 - `429 one_off_channel_backoff` on create: too many of this buyer's recent videos on this seller ended unpaid, or too many are starting at once, so it won't open another payment channel yet. Nothing started and nothing is charged. Do not retry in a loop: tell the user the wait the message names and ask before trying again, or offer the next seller.
 - `status: unknown`: the seller is up but could not read the job's state from its video service; the loop keeps polling and stops after 5 minutes of it, keeping the job.
 - `502 status: seller_unreachable`: the seller holding the job could not be reached; the loop retries it, then keeps the job so it can resume later.
@@ -618,6 +620,7 @@ On a failed create or wait, `error.peer_message` carries the seller's reason, in
 - `504 upstream_upload_timeout`: the seller could not hand the request to fal in time. The video is not charged (a price above $1.00 keeps the opening fee); send a smaller file or a URL.
 - Job `FAILED` after it started (for example Venice "No person detected" from motion control or Recast, or fal's message that the source is too short or too small): the source has no real person, is outside the model's limits ([Source limits](#source-limits)), or the upstream rejected it. The job's payment channel is closed at once; a video priced above $1.00 costs the opening fee ($0.65 on Base), a cheaper one nothing.
 - `413 request_too_large`: the request body is larger than the seller's upstream accepts (Venice: 32.5 MB). Re-encode a smaller copy, or send a public `https` URL (not for a video edit's source, see [Inline or URL](#inline-or-url)).
+- `413 video_too_large` on wait: the finished MP4 is larger than the download limit (512 MiB by default; `error.bytes`, `error.max_bytes`, and `error.seller_max_bytes` give the sizes). Not retryable as-is. If `error.bytes <= error.seller_max_bytes`, only the buyer's limit was lower and the job is kept: tell the user to raise `buyer.maxVideoDownloadBytes` (or `ANTSEED_BUYER_MAX_VIDEO_DOWNLOAD_BYTES`), restart the buyer, and resume the job file. If `error.bytes > error.seller_max_bytes`, the seller cannot deliver it: the job is retired and its payment channel is closed at once (the video is not charged; a video priced above $1.00 keeps the opening fee). Rename the job file to `<name>.failed.job.json` and offer a shorter clip, a lower resolution, or another seller; create only after the user agrees.
 - `422 invalid_video_duration` on create: an edit is paid by its source length, and a talking avatar by its audio's length, so the seller measured it. Send the source video (or the audio, as MP3 or WAV) inline, with `duration` its length in whole seconds, rounded down (the number in the message). No job started. Current sellers refuse before the payment channel opens, so nothing is charged; an older seller refuses after it and keeps the opening fee on a video above $1.00, so measure first as in [Source](#source) or [Lip-sync audio](#lip-sync-audio).
 - `422 required_capability_unavailable` naming `video_url`: no seller of that model takes a source video. Pick a model from the `frames=edit` catalog.
 - Connection refused: start Antseed Desktop or `antseed buyer start`.

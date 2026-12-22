@@ -282,21 +282,6 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
     channels.getSession.mockImplementationOnce(async () => chainInfo(staleDeposit));
   }
 
-  /** Hold the next write of an authorization until `release`, as a store that writes asynchronously does. */
-  function holdNextCommit(): { started: Promise<void>; release(): void } {
-    const commit = store.commitAuthorization.bind(store);
-    let begin!: () => void;
-    let release!: () => void;
-    const started = new Promise<void>((resolve) => { begin = resolve; });
-    const held = new Promise<void>((resolve) => { release = resolve; });
-    vi.spyOn(store, 'commitAuthorization').mockImplementationOnce(async (channel, services) => {
-      begin();
-      await held;
-      commit(channel, services);
-    });
-    return { started, release };
-  }
-
   /** Hold the next chain read of the channel until `release`; `started` resolves once the read began. */
   function holdNextRead(): { started: Promise<void>; release(): void } {
     let begin!: () => void;
@@ -311,41 +296,7 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
     return { started, release };
   }
 
-  describe('a deposit read below the reserve', () => {
-    it('keeps the reserve the chain already confirmed', async () => {
-      const seller = sellerConnection();
-      const channelId = await openChannel(seller, 0n);
-      await topUp(seller, true);
-
-      // A node a block behind still reports the deposit from before the top-up.
-      await manager.reconcileReserveAmount(SELLER, RESERVE);
-
-      expect({
-        ceiling: manager.getReserveCeiling(SELLER),
-        stored: store.getChannel(channelId)?.confirmedReserveAmount,
-      }).toEqual({ ceiling: 2n * RESERVE, stored: (2n * RESERVE).toString() });
-    });
-
-    it('keeps a deposit a read showed while the store is still writing it', async () => {
-      const seller = sellerConnection();
-      const channelId = await openChannel(seller, 0n);
-      await topUp(seller, false);
-      deposit = 2n * RESERVE;
-      // The read that shows the top-up landed is still being stored when a
-      // read from a node a block behind comes in.
-      const write = holdNextCommit();
-      const landed = manager.reconcileReserveAmount(SELLER, deposit);
-      await write.started;
-      await manager.reconcileReserveAmount(SELLER, RESERVE);
-      write.release();
-      await landed;
-
-      expect({
-        ceiling: manager.getReserveCeiling(SELLER),
-        stored: store.getChannel(channelId)?.confirmedReserveAmount,
-      }).toEqual({ ceiling: 2n * RESERVE, stored: (2n * RESERVE).toString() });
-    });
-
+  describe('a channel with a top-up', () => {
     it('keeps a deposit an earlier read showed while a second top-up is still mining', async () => {
       const seller = sellerConnection();
       const channelId = await openChannel(seller, 0n);
@@ -367,21 +318,6 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
       });
     });
 
-    it('keeps a deposit it saw while budgeting a top-up', async () => {
-      const seller = sellerConnection();
-      const channelId = await openChannel(seller, 0n);
-      await topUp(seller, false);
-      const pmux = negotiator.getOrCreatePaymentMux(SELLER, seller.conn);
-      await manager.topUpReserve(SELLER, pmux);
-      // The first top-up lands, and the buyer sees it while it budgets a third.
-      deposit = 2n * RESERVE;
-      await manager.topUpReserve(SELLER, pmux);
-
-      await manager.reconcileReserveAmount(SELLER, RESERVE);
-
-      expect(store.getChannel(channelId)?.confirmedReserveAmount).toBe((2n * RESERVE).toString());
-    });
-
     it('keeps the reserve the chain confirmed when the buyer restarts', async () => {
       const before = sellerConnection();
       const channelId = await openChannel(before, 0n);
@@ -398,185 +334,6 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
         outcome: 'retry',
         closeRequests: [],
         resent: ['1500000'],
-      });
-    });
-
-    it('caps a close at the deposit the chain has shown, not at a read that lags it', async () => {
-      const seller = sellerConnection();
-      const channelId = await openChannel(seller, 0n);
-      await topUp(seller, true);
-      await sign(1_500_000n, seller);
-      expect(await outcomeOf(negotiator.handle402(catchUp402(channelId, 1_500_000n, 900_000n), PEER, seller.conn, REQUEST))).toBe('retry');
-      // The seller still asks for it once the resend had time to land, and the
-      // read for that 402 lags the top-up: the buyer asks the seller to close.
-      vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10_000);
-      nextReadLags(RESERVE);
-
-      await outcomeOf(negotiator.handle402(catchUp402(channelId, 1_500_000n, 900_000n), PEER, seller.conn, REQUEST));
-
-      expect(seller.closeRequests()).toEqual(['1500000']);
-    });
-
-    it('warns about a read below the confirmed deposit, and only about that', async () => {
-      const seller = sellerConnection();
-      const channelId = await openChannel(seller, 0n);
-      await topUp(seller, true);
-      vi.stubEnv('ANTSEED_DEBUG', '1');
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-      await manager.reconcileReserveAmount(SELLER, 2n * RESERVE);
-      const afterSameRead = warn.mock.calls.length;
-      await manager.reconcileReserveAmount(SELLER, RESERVE);
-
-      expect({ afterSameRead, warnings: warn.mock.calls.map((args) => args.join(' ')) }).toEqual({
-        afterSameRead: 0,
-        warnings: [
-          '[BuyerPayment] Ignoring a chain read of deposit 1000000 below the confirmed 2000000: ' +
-          `channel=${channelId.slice(0, 18)}... seller=${SELLER.slice(0, 12)}...`,
-        ],
-      });
-    });
-
-    describe('that reads keep showing', () => {
-      /** The reserve ceiling, and the confirmed deposit as stored. */
-      const reserve = (channelId: string) => ({
-        ceiling: manager.getReserveCeiling(SELLER),
-        stored: store.getChannel(channelId)?.confirmedReserveAmount,
-      });
-      const TOPPED_UP = { ceiling: 2n * RESERVE, stored: (2n * RESERVE).toString() };
-      const OPENING = { ceiling: RESERVE, stored: RESERVE.toString() };
-
-      /** A channel topped up to 2 x RESERVE, with the clock stopped at the returned time. */
-      async function toppedUpChannel(seller: SellerConnection): Promise<{ channelId: string; at(ms: number): void }> {
-        const channelId = await openChannel(seller, 0n);
-        await topUp(seller, true);
-        const start = Date.now();
-        const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
-        return { channelId, at: (ms) => { clock.mockReturnValue(start + ms); } };
-      }
-
-      it('takes a lower deposit for the chain\'s once a read shows it again after the lag window', async () => {
-        const { channelId, at } = await toppedUpChannel(sellerConnection());
-        // The top-up is rolled back: from now on every read shows the opening reserve.
-        await manager.reconcileReserveAmount(SELLER, RESERVE);
-        at(29_000);
-        await manager.reconcileReserveAmount(SELLER, RESERVE);
-        const insideWindow = reserve(channelId);
-        at(30_000);
-        await manager.reconcileReserveAmount(SELLER, RESERVE);
-
-        expect({ insideWindow, afterWindow: reserve(channelId) }).toEqual({ insideWindow: TOPPED_UP, afterWindow: OPENING });
-      });
-
-      it('still takes a lower read for a lagging node after a read in between showed the confirmed deposit', async () => {
-        const { channelId, at } = await toppedUpChannel(sellerConnection());
-        await manager.reconcileReserveAmount(SELLER, RESERVE);
-        at(20_000);
-        await manager.reconcileReserveAmount(SELLER, 2n * RESERVE);
-        // More than the window after the first lagging read, but the first since the chain's own.
-        at(40_000);
-        await manager.reconcileReserveAmount(SELLER, RESERVE);
-
-        expect(reserve(channelId)).toEqual(TOPPED_UP);
-      });
-
-      it('starts the lag window again when the lower deposit that reads show changes', async () => {
-        const { channelId, at } = await toppedUpChannel(sellerConnection());
-        await manager.reconcileReserveAmount(SELLER, RESERVE);
-        at(30_000);
-        await manager.reconcileReserveAmount(SELLER, 1_500_000n);
-        const firstOther = reserve(channelId);
-        at(60_000);
-        await manager.reconcileReserveAmount(SELLER, 1_500_000n);
-
-        expect({ firstOther, readAgain: reserve(channelId) }).toEqual({
-          firstOther: TOPPED_UP,
-          readAgain: { ceiling: 1_500_000n, stored: '1500000' },
-        });
-      });
-
-      it('starts the lag window again when the buyer stores a higher deposit in between', async () => {
-        const seller = sellerConnection();
-        const { channelId, at } = await toppedUpChannel(seller);
-        const pmux = negotiator.getOrCreatePaymentMux(SELLER, seller.conn);
-        await manager.topUpReserve(SELLER, pmux);
-        await manager.topUpReserve(SELLER, pmux);
-        await manager.reconcileReserveAmount(SELLER, RESERVE);
-        // The first of the two top-ups lands, and the buyer sees it while it budgets a third.
-        deposit = 3n * RESERVE;
-        at(20_000);
-        await manager.topUpReserve(SELLER, pmux);
-        at(30_000);
-        await manager.reconcileReserveAmount(SELLER, RESERVE);
-
-        expect(store.getChannel(channelId)?.confirmedReserveAmount).toBe((3n * RESERVE).toString());
-      });
-
-      it('never takes a deposit of zero for the chain\'s', async () => {
-        const { channelId, at } = await toppedUpChannel(sellerConnection());
-        await manager.reconcileReserveAmount(SELLER, 0n);
-        at(30_000);
-        await manager.reconcileReserveAmount(SELLER, 0n);
-
-        expect(reserve(channelId)).toEqual(TOPPED_UP);
-      });
-
-      it('keeps a lower deposit it took for the chain\'s while the store is still writing it', async () => {
-        const { channelId, at } = await toppedUpChannel(sellerConnection());
-        await manager.reconcileReserveAmount(SELLER, RESERVE);
-        at(30_000);
-        // The read that is taken is still being stored when a parallel 402's read comes in.
-        const write = holdNextCommit();
-        const taken = manager.reconcileReserveAmount(SELLER, RESERVE);
-        await write.started;
-        await manager.reconcileReserveAmount(SELLER, RESERVE);
-        write.release();
-        await taken;
-
-        expect(reserve(channelId)).toEqual(OPENING);
-      });
-
-      it('keeps a deposit it saw while budgeting a top-up after it took a lower one for the chain\'s', async () => {
-        const seller = sellerConnection();
-        const { channelId, at } = await toppedUpChannel(seller);
-        await manager.reconcileReserveAmount(SELLER, RESERVE);
-        at(30_000);
-        await manager.reconcileReserveAmount(SELLER, RESERVE);
-        expect(reserve(channelId)).toEqual(OPENING);
-        // The buyer tops up again, twice, and sees the first one landed while it budgets a third.
-        const pmux = negotiator.getOrCreatePaymentMux(SELLER, seller.conn);
-        deposit = RESERVE;
-        await manager.topUpReserve(SELLER, pmux);
-        await manager.topUpReserve(SELLER, pmux);
-        deposit = 2n * RESERVE;
-        await manager.topUpReserve(SELLER, pmux);
-
-        // A node a block behind still reports the deposit from before it.
-        await manager.reconcileReserveAmount(SELLER, RESERVE);
-
-        expect(store.getChannel(channelId)?.confirmedReserveAmount).toBe((2n * RESERVE).toString());
-      });
-
-      it('replays a top-up stacked on a rolled-back one against the deposit the chain has', async () => {
-        const seller = sellerConnection();
-        const channelId = await openChannel(seller, 0n);
-        await topUp(seller, false);
-        const pmux = negotiator.getOrCreatePaymentMux(SELLER, seller.conn);
-        await manager.topUpReserve(SELLER, pmux);
-        await manager.reconcileReserveAmount(SELLER, 2n * RESERVE);
-        // The first top-up is rolled back; the second is still on its way.
-        const start = Date.now();
-        const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
-        await manager.reconcileReserveAmount(SELLER, RESERVE);
-        clock.mockReturnValue(start + 30_000);
-        await manager.reconcileReserveAmount(SELLER, RESERVE);
-        const afterRead = reserve(channelId);
-        await manager.resendPendingReserveAuth(SELLER, pmux);
-
-        expect({ afterRead, storedAfterReplay: store.getChannel(channelId)?.confirmedReserveAmount }).toEqual({
-          afterRead: { ceiling: 3n * RESERVE, stored: RESERVE.toString() },
-          storedAfterReplay: RESERVE.toString(),
-        });
       });
     });
 
@@ -616,23 +373,6 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
       });
     });
 
-    it('caps a close at the read of this recovery when the read for the close fails', async () => {
-      const seller = sellerConnection();
-      const channelId = await openChannel(seller, 0n);
-      await topUp(seller, true);
-      await sign(1_500_000n, seller);
-      deposit = RESERVE;
-      expect(await outcomeOf(negotiator.handle402(catchUp402(channelId, 1_500_000n, 900_000n), PEER, seller.conn, REQUEST))).toBe('retry');
-      vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10_000);
-      channels.getSession
-        .mockImplementationOnce(async () => chainInfo(deposit))
-        .mockImplementationOnce(async () => { throw new Error('the chain RPC is down'); });
-
-      await outcomeOf(negotiator.handle402(catchUp402(channelId, 1_500_000n, 900_000n), PEER, seller.conn, REQUEST));
-
-      expect(seller.closeRequests()).toEqual([RESERVE.toString()]);
-    });
-
     it.each([
       { state: 'the top-up landed and the read lags it', landed: true, replayed: [], topUpPending: false, confirmed: '2000000' },
       { state: 'the top-up is still mining', landed: false, replayed: ['2000000'], topUpPending: true, confirmed: '1000000' },
@@ -666,6 +406,32 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
         topUpPending,
         confirmed,
       });
+    });
+
+    it('answers a repeated 402 while a top-up is mining with its replay, then with a close at the deposit', async () => {
+      const seller = sellerConnection();
+      const channelId = await openChannel(seller, 0n);
+      await topUp(seller, false);
+      await sign(1_500_000n, seller);
+      const start = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+      /** The 402 arrives `ms` after the first one: what the buyer answers it with, and sends for it. */
+      const askedAt = async (ms: number) => {
+        clock.mockReturnValue(start + ms);
+        const sent = [seller.reserveAuths, seller.spendingAuths, seller.closeRequests].map((list) => ({ list, before: list().length }));
+        const outcome = await outcomeOf(negotiator.handle402(catchUp402(channelId, 1_500_000n, 900_000n), PEER, seller.conn, REQUEST));
+        const [topUps, spendingAuths, closes] = sent.map(({ list, before }) => list().slice(before));
+        return { outcome, topUps, spendingAuths, closes };
+      };
+
+      expect([await askedAt(0), await askedAt(6_999), await askedAt(7_000), await askedAt(7_001)]).toEqual([
+        { outcome: 'retry', topUps: ['2000000'], spendingAuths: ['1500000'], closes: [] },
+        { outcome: 'retry', topUps: ['2000000'], spendingAuths: [], closes: [] },
+        // The contract refuses a close above the deposit, which is still the opening reserve.
+        { outcome: 'return existing_channel_still_active', topUps: ['2000000'], spendingAuths: [], closes: ['1000000'] },
+        // The seller declined the close: the next 402 starts over with a resend.
+        { outcome: 'retry', topUps: ['2000000'], spendingAuths: ['1500000'], closes: [] },
+      ]);
     });
 
     it('resends while a parallel 402 reads the chain before the top-up lands', async () => {

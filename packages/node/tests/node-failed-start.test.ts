@@ -28,6 +28,22 @@ describe('a start that fails partway', () => {
     expect(closeStore).toHaveBeenCalledTimes(2);
   });
 
+  it('refuses a retry once it stopped its providers, instead of serving from what they closed', async () => {
+    const node = new AntseedNode({ role: 'seller', dataDir: mkdtempSync(join(tmpdir(), 'node-failed-start-')), noOfficialBootstrap: true });
+    const internals = node as unknown as Record<string, unknown>;
+    const stop = vi.fn(async () => {});
+    node.registerProvider({
+      name: 'pool', services: ['m'], pricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } }, maxConcurrency: 1,
+      handleRequest: async () => { throw new Error('unused'); }, getCapacity: () => ({ current: 0, max: 1 }), init: async () => {}, stop,
+    });
+    let attempts = 0;
+    internals._startSeller = async () => { attempts += 1; throw new Error('DHT bind failed'); };
+    await expect(node.start()).rejects.toThrow('DHT bind failed');
+    expect(stop).toHaveBeenCalledOnce();
+    await expect(node.start()).rejects.toThrow(/stopped its providers; start a new node with freshly initialized providers/);
+    expect(attempts).toBe(1);
+  });
+
   it('drops its idle-settlement listener on stop, so a restarted seller settles each idle session once', async () => {
     const node = new AntseedNode({ role: 'seller', dataDir: mkdtempSync(join(tmpdir(), 'node-failed-start-')), noOfficialBootstrap: true });
     const internals = node as unknown as Record<string, unknown>;

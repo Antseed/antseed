@@ -9,6 +9,7 @@ import { CHANNEL_ROLE, CHANNEL_STATUS, type ChannelStore, type StoredChannel } f
 import type { Identity } from '../src/p2p/identity.js';
 import type { PeerConnection } from '../src/p2p/connection-manager.js';
 import type { PaymentRequiredPayload } from '../src/types/protocol.js';
+import { estimateTokensFromBytesSampled, estimateTokensFromText } from '../src/payments/pricing.js';
 
 const enc = new TextEncoder();
 
@@ -45,6 +46,7 @@ function createMockBpm(): BuyerPaymentManager & Record<string, unknown> {
     retireSession: vi.fn(),
     canReplayReserveAuth: vi.fn().mockReturnValue(false),
     hasPendingReserveAuth: vi.fn().mockReturnValue(false),
+    isOpeningReservePending: vi.fn().mockReturnValue(false),
     hasPaymentInFlight: vi.fn().mockReturnValue(false),
     setChannelDepositReader: vi.fn(),
     extendCurrentSpendingAuth: vi.fn().mockResolvedValue(undefined),
@@ -57,6 +59,7 @@ function createMockBpm(): BuyerPaymentManager & Record<string, unknown> {
     isLockConfirmed: vi.fn().mockReturnValue(false),
     isLockRejected: vi.fn().mockReturnValue(false),
     recordAndPersistTokens: vi.fn(),
+    recordDeliveredResponse: vi.fn(),
     recordObservedUnitUsage: vi.fn(),
     getRequestBilling: vi.fn().mockReturnValue(undefined),
     getSessionPricing: vi.fn().mockReturnValue(null),
@@ -660,6 +663,86 @@ describe('BuyerPaymentNegotiator', () => {
       expect(bpm.extendCurrentSpendingAuth).not.toHaveBeenCalled();
     });
 
+    describe('a 402 naming an old channel the seller still serves', () => {
+      const oldChannelCatchUp = {
+        error: 'payment_required',
+        minBudgetPerRequest: '10000',
+        suggestedAmount: '1000000',
+        requiredCumulativeAmount: '4000000',
+        currentSpent: '4000000',
+        currentAcceptedCumulative: '3500000',
+        reserveMaxAmount: '4000000',
+        channelId: '0x' + 'cd'.repeat(32),
+      };
+      const missingOnChain: ChannelInfo = {
+        buyer: '0x' + '00'.repeat(20),
+        seller: '0x' + '00'.repeat(20),
+        deposit: 0n,
+        settled: 0n,
+        metadataHash: '0x' + '00'.repeat(32),
+        deadline: 0n,
+        settledAt: 0n,
+        closeRequestedAt: 0n,
+        status: 0,
+      };
+
+      beforeEach(() => {
+        // The replacement 0xab… was signed but its reserve never locked: no
+        // AuthAck, nothing on-chain, and the seller still serves 0xcd….
+        (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockReturnValue(makeActiveSession(peer.peerId));
+        (bpm.isOpeningReservePending as ReturnType<typeof vi.fn>).mockReturnValue(true);
+        (channelsClient.getSession as ReturnType<typeof vi.fn>).mockResolvedValue(missingOnChain);
+      });
+
+      it('replays the live channel\'s reserve instead of retrying the old channel forever', async () => {
+        (bpm.canReplayReserveAuth as ReturnType<typeof vi.fn>).mockReturnValue(true);
+        (bpm.resendReserveAuth as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+          (bpm.isLockConfirmed as ReturnType<typeof vi.fn>).mockReturnValue(true);
+        });
+
+        const result = await negotiator.handle402(make402Response(oldChannelCatchUp), peer, conn, makeRequest());
+
+        expect(bpm.resendReserveAuth).toHaveBeenCalledWith(peer.peerId, expect.anything());
+        // The old channel's target is never signed on the live one.
+        expect(bpm.extendCurrentSpendingAuth).not.toHaveBeenCalled();
+        expect(bpm.retireSession).not.toHaveBeenCalled();
+        expect(result.action).toBe('retry');
+      });
+
+      it('replaces a live channel that cannot be replayed with a fresh reserve', async () => {
+        (bpm.retireSession as ReturnType<typeof vi.fn>).mockImplementation(() => {
+          (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockReturnValue(null);
+        });
+        bufferPaymentRequired(negotiator, peer.peerId, conn);
+        (bpm.authorizeSpending as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+          (bpm.isLockConfirmed as ReturnType<typeof vi.fn>).mockReturnValue(true);
+        });
+
+        const result = await negotiator.handle402(
+          make402Response({ ...oldChannelCatchUp, code: 'channel_exhausted' }),
+          peer,
+          conn,
+          makeRequest(),
+        );
+
+        expect(bpm.retireSession).toHaveBeenCalledWith(peer.peerId, CHANNEL_STATUS.GHOST);
+        expect(bpm.authorizeSpending).toHaveBeenCalled();
+        expect(result.action).toBe('retry');
+      });
+
+      it('waits for a negotiation already running instead of recovering', async () => {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (negotiator as any)._negotiationLocks.set(peer.peerId, Promise.resolve());
+
+        const result = await negotiator.handle402(make402Response(oldChannelCatchUp), peer, conn, makeRequest());
+
+        expect(result.action).toBe('retry');
+        expect(channelsClient.getSession).not.toHaveBeenCalled();
+        expect(bpm.resendReserveAuth).not.toHaveBeenCalled();
+        expect(bpm.retireSession).not.toHaveBeenCalled();
+      });
+    });
+
     it('detects exhaustion via reserveMaxAmount even when seller omits the explicit code', async () => {
       await simulateSuccessfulNegotiation(negotiator, bpm, peer, conn);
       (bpm.authorizeSpending as ReturnType<typeof vi.fn>).mockClear();
@@ -1145,6 +1228,45 @@ describe('BuyerPaymentNegotiator', () => {
       expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(
         peer.peerId, 100, 50,
       );
+    });
+
+    it('prices a chat answer with no usage figure by the estimate the seller bills, from the same bytes', () => {
+      (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
+      const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Tell me about seeds.' }], stream: true }));
+      const response: SerializedHttpResponse = {
+        requestId: 'req-no-usage',
+        statusCode: 200,
+        headers: { 'content-type': 'text/event-stream' },
+        body: enc.encode('data: {"choices":[{"index":0,"delta":{"content":"Seeds grow."}}]}\n\ndata: [DONE]\n\n'),
+      };
+
+      negotiator.estimateCostFromResponse(peer, response, 'm', 'req-no-usage', requestBody);
+
+      const inputTokens = estimateTokensFromBytesSampled(requestBody);
+      const outputTokens = estimateTokensFromText('Seeds grow.');
+      expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, inputTokens, outputTokens);
+      expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, 'req-no-usage', expect.objectContaining({ costUsdc: BigInt(inputTokens + outputTokens) }));
+    });
+
+    it('prices nothing by estimate for an error answer, a failed stream or a body that is not a chat answer', () => {
+      (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
+      const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Tell me about seeds.' }], stream: true }));
+      const answers: Array<[number, string]> = [
+        [500, JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: 'never delivered' } }] })],
+        [200, 'data: {"choices":[{"index":0,"delta":{"content":"Seeds"}}]}\n\nevent: error\ndata: upstream dropped\n\n'],
+        [200, JSON.stringify({ ok: true })],
+      ];
+      for (const [statusCode, body] of answers) {
+        negotiator.estimateCostFromResponse(peer, { requestId: 'r', statusCode, headers: {}, body: enc.encode(body) }, 'm', 'r', requestBody);
+      }
+      expect(vi.mocked(bpm.recordAndPersistTokens).mock.calls).toEqual(answers.map(() => [peer.peerId, 0, 0]));
+    });
+
+    it('prices a stream written with no blank lines between its events by the same estimate', () => {
+      const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Tell me about seeds.' }], stream: true }));
+      const body = 'data: {"choices":[{"index":0,"delta":{"content":"Seeds "}}]}\ndata: {"choices":[{"index":0,"delta":{"content":"grow."}}]}\ndata: [DONE]\n';
+      negotiator.estimateCostFromResponse(peer, { requestId: 'r', statusCode: 200, headers: {}, body: enc.encode(body) }, 'm', 'r', requestBody);
+      expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, estimateTokensFromBytesSampled(requestBody), estimateTokensFromText('Seeds grow.'));
     });
 
     it('estimateCostFromResponse records zero tokens when no usage field (no body.length/4 fallback)', () => {

@@ -17,6 +17,9 @@ export const qk = {
   status: ['status'] as const,
   update: ['update'] as const,
   settings: ['settings'] as const,
+  branding: ['branding'] as const,
+  /** Client-only: a buyer restart pending after the Withdraw form turned auto-sweep off. */
+  sweepRestart: ['settings', 'sweep-restart'] as const,
   workspaces: ['workspaces', 'list'] as const,
   workspace: (workspaceId: string) => ['workspaces', 'detail', workspaceId] as const,
   workspaceMembers: (workspaceId: string) => ['workspaces', 'members', workspaceId] as const,
@@ -31,6 +34,8 @@ export const qk = {
   deposits: (workspaceId: string) => ['deposits', workspaceId] as const,
   billingProfile: (workspaceId: string) => ['billing-profile', workspaceId] as const,
   statements: (workspaceId: string) => ['statements', workspaceId] as const,
+  alerts: (workspaceId: string) => ['alerts', workspaceId] as const,
+  alertDeliveries: (workspaceId: string) => ['alerts', workspaceId, 'deliveries'] as const,
   statement: (workspaceId: string, period: string) => ['statements', workspaceId, period] as const,
   channels: (workspaceId: string, all: boolean) => ['channels', workspaceId, all] as const,
   /** Authorized-wallet status of every workspace the viewer can open (markers). */
@@ -57,6 +62,7 @@ export const qk = {
   sellerStatus: ['seller', 'status'] as const,
   sellerEvents: ['seller', 'events'] as const,
   sellerUsage: (days: number) => ['seller', 'usage', days] as const,
+  sellerWorkers: ['seller', 'workers'] as const,
   sellerSettings: ['seller', 'settings'] as const,
   sellerMarket: ['seller', 'market'] as const,
   sellerReputation: ['seller', 'reputation'] as const,
@@ -185,6 +191,11 @@ export function useAuthConfig(enabled = true) {
   return useQuery({ queryKey: qk.authConfig, queryFn: api.auth.config, enabled })
 }
 
+/** The operator's name and logo, refreshed on focus and every 5 minutes since another admin can change them. Older gateways and the seller dashboard answer 404: Antseed's own then. */
+export function useBranding() {
+  return useQuery({ queryKey: qk.branding, queryFn: api.settings.branding, staleTime: 60_000, refetchOnWindowFocus: true, refetchInterval: 5 * 60_000 })
+}
+
 export function useStatus() {
   return useQuery({ queryKey: qk.status, queryFn: api.settings.status, refetchInterval: 30_000 })
 }
@@ -225,6 +236,10 @@ export function useSellerEvents(enabled = true) {
 
 export function useSellerUsage(days: number, enabled = true) {
   return useQuery({ queryKey: qk.sellerUsage(days), queryFn: () => api.seller.usage(days), enabled, refetchInterval: 60_000 })
+}
+
+export function useSellerWorkers(enabled = true) {
+  return useQuery({ queryKey: qk.sellerWorkers, queryFn: api.seller.workers, enabled, refetchInterval: 15_000 })
 }
 
 export function useSellerSettings(enabled = true) {

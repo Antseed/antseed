@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { QueryClient } from '@tanstack/query-core'
-import { TEE_BADGE_MAX_AGE_MS, TEE_MAX_AGE_MS, TEE_VERIFIER_ID, type TeeEvidence, type TeeSnapshot } from '@antseed/node/tee-status'
+import { TEE_BADGE_MAX_AGE_MS, TEE_MAX_AGE_MS, TEE_VERIFIER_ID, teeScope, type TeeEvidence, type TeeScope, type TeeSnapshot } from '@antseed/node/tee-status'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type VerifyOutcome } from '../plugins/verifier.js'
 
 type Peer = { peerId: string; capabilities?: string[] }
-type Entry = { outcome?: Omit<VerifyOutcome, 'ok'>; checkedAt: number }
+type Entry = { outcome?: Omit<VerifyOutcome, 'ok'>; checkedAt: number; failures?: number; expiresAt?: number }
+
+const TEE_FAILURE_MAX_RETRY_DELAY_MS = 60 * 60 * 1_000
 
 export class TeeVerification {
   readonly sessionId = randomUUID()
@@ -15,7 +17,7 @@ export class TeeVerification {
   private closed = false
   private activeChecks = 0
 
-  constructor(readonly policy: VerifierPolicy | undefined, private readonly now = Date.now) {}
+  constructor(readonly policy: VerifierPolicy | undefined, private readonly now = Date.now, private readonly random = Math.random) {}
 
   /** `buyerIdentity` keeps a verdict to the connection of the identity that checked it. */
   async verify(peer: Peer, policy: VerifierPolicy, run: () => Promise<VerifyOutcome>, force = false, buyerIdentity?: string): Promise<VerifyOutcome> {
@@ -28,8 +30,8 @@ export class TeeVerification {
   }
 
   private cacheExpiry(entry: Entry, maxAgeMs: number): number {
-    return entry.outcome?.sellerNodeVerified && !entry.outcome.transient
-      ? entry.checkedAt + maxAgeMs : entry.checkedAt + TEE_MAX_AGE_MS
+    const age = entry.outcome?.sellerNodeVerified && !entry.outcome.transient ? maxAgeMs : TEE_MAX_AGE_MS
+    return entry.expiresAt ?? entry.checkedAt + age
   }
 
   private async verifyCached(
@@ -58,7 +60,14 @@ export class TeeVerification {
       ...outcome, ok: !policy.require || (requireSellerNode ? outcome.sellerNodeVerified === true : outcome.verified),
     })
     const entry = previous?.state.data
-    if (!pending && !force && entry?.outcome && !entry.outcome.transient && this.cacheExpiry(entry, maxAgeMs) > this.now()) return allow(entry.outcome)
+    // A pass that a newer failure (another identity's check) has overtaken is
+    // not reused: the seller is checked again before it counts.
+    const overtaken = entry?.outcome?.verified === true
+      && cache.findAll({ queryKey: [peer.peerId, chosen ?? '', fingerprint] }).some((other) => {
+        const verdict = other.state.data as Entry | undefined
+        return Boolean(verdict?.outcome && !verdict.outcome.transient && !verdict.outcome.verified && verdict.checkedAt > entry.checkedAt)
+      })
+    if (!pending && !force && !overtaken && entry?.outcome && !entry.outcome.transient && this.cacheExpiry(entry, maxAgeMs) > this.now()) return allow(entry.outcome)
     if (!pending && this.activeChecks >= 8) {
       return { ok: !policy.require, verified: false, transient: true, code: 'busy', reason: 'Verification busy; retry shortly' }
     }
@@ -73,9 +82,14 @@ export class TeeVerification {
         this.activeChecks += 1
         try {
           const { ok: _allowed, ...outcome } = await Promise.resolve().then(run)
-          return { checkedAt, outcome }
+          if (outcome.transient) return { checkedAt, outcome, failures: entry?.failures }
+          if (chosen !== TEE_VERIFIER_ID || outcome.verified === true) return { checkedAt, outcome }
+          const failures = (entry?.failures ?? 0) + 1
+          const jitter = failures === 1 ? 1 : 1 + (this.random() - 0.5) * 0.4
+          const delay = Math.round(Math.min(TEE_MAX_AGE_MS * 2 ** (failures - 1) * jitter, TEE_FAILURE_MAX_RETRY_DELAY_MS))
+          return { checkedAt, outcome, failures, expiresAt: checkedAt + delay }
         } catch (error: unknown) {
-          return { checkedAt, outcome: {
+          return { checkedAt, failures: entry?.failures, outcome: {
             verified: false, transient: true, reason: error instanceof Error ? error.message : 'Verification unavailable',
           } }
         } finally {
@@ -92,6 +106,64 @@ export class TeeVerification {
       return { ok: !policy.require && !this.closed, verified: false, transient: true, reason: 'Verification session or seller capabilities changed' }
     }
     return { ok: !policy.require && !this.closed, verified: false, transient: true, reason: 'Verification session or seller capabilities changed' }
+  }
+
+  /**
+   * The reason from the newest in-date failure after the latest seller-node pass.
+   * A seller that advertises the TEE verifier but fails it (an unapproved
+   * build) is not one Private can send to.
+   */
+  teeFailure(peer: Peer): string | null {
+    const now = this.now()
+    let latestPassAt = -Infinity
+    let newestFailure: Entry | undefined
+    for (const query of this.teeQueries(peer)) {
+      if (query.state.fetchStatus === 'fetching') continue
+      const entry = query.state.data as Entry | undefined
+      if (!entry?.outcome || entry.outcome.transient) continue
+      if (entry.outcome.sellerNodeVerified) {
+        latestPassAt = Math.max(latestPassAt, entry.checkedAt)
+      } else if ((!newestFailure || entry.checkedAt > newestFailure.checkedAt) && this.cacheExpiry(entry, TEE_MAX_AGE_MS) > now) {
+        newestFailure = entry
+      }
+    }
+    if (!newestFailure || newestFailure.checkedAt <= latestPassAt) return null
+    return newestFailure.outcome?.reason ?? 'TEE attestation did not pass'
+  }
+
+  /**
+   * How far the seller's TEE reaches, from its newest settled attestation
+   * still in date, when that one passed: `end-to-end` when its model provider
+   * is attested too, `seller-node` when only the seller is. Null until a
+   * check passes (or when none can run): advertising the TEE verifier is only
+   * a claim. A newer failure ends it, even once that failure is past its
+   * date: only a pass checked after it brings the scope back.
+   */
+  teeProvenScope(peer: Peer): TeeScope | null {
+    // A check being re-run keeps its last verdict, so the badge doesn't flicker.
+    const newest = this.newestSettledCheck(peer)
+    if (newest?.outcome?.sellerNodeVerified !== true || this.cacheExpiry(newest, TEE_BADGE_MAX_AGE_MS) <= this.now()) return null
+    return teeScope({ claims: newest.outcome.claims ?? [] }) === 'end-to-end' ? 'end-to-end' : 'seller-node'
+  }
+
+  /**
+   * The newest settled verdict across buyer identities for the seller's current
+   * capabilities. A newer failure supersedes an earlier pass even after expiry.
+   */
+  private newestSettledCheck(peer: Peer): Entry | null {
+    let newest: Entry | null = null
+    for (const query of this.teeQueries(peer)) {
+      const entry = query.state.data as Entry | undefined
+      if (!entry?.outcome || entry.outcome.transient) continue
+      if (!newest || entry.checkedAt > newest.checkedAt) newest = entry
+    }
+    return newest
+  }
+
+  /** The cached TEE checks for the seller's current capabilities. */
+  private teeQueries(peer: Peer) {
+    const fingerprint = verifierSupportFingerprint(peer.capabilities)
+    return this.queries.getQueryCache().findAll({ queryKey: [peer.peerId, TEE_VERIFIER_ID, fingerprint] })
   }
 
   observePeers(peers: readonly Peer[]): void {
