@@ -178,7 +178,8 @@ async function resolveSellerAgent(
   peer: Pick<PeerInfo, 'peerId'>,
   sellerAddress: string,
 ): Promise<{ agentId: bigint; owner: string } | { refused: string }> {
-  const poolsAddress = await suite.kbf.sellerPools()
+  // The registry follows the pools settlements use; KBF V2 has a setting of its own.
+  const poolsAddress = await suite.registry.sellerPools()
   const resolved = BigInt(await new Contract(poolsAddress, SELLER_POOLS_ABI, suite.provider).getFunction('agentIdForSeller')(sellerAddress))
   if (resolved <= 0n) {
     return { refused: `${peer.peerId} (${sellerAddress}) has no registered on-chain agent` }

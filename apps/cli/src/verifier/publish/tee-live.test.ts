@@ -47,6 +47,7 @@ function fakeSuite(options: {
   payout?: string
   /** The payout address each `hasReported` asked about. */
   askedPayouts?: string[]
+  kbfPools?: string
   /** The level of agent 7's attestation; NONE for no attestation yet. */
   attestedLevel?: number
   /** The agent's current round; a clear moves it on. */
@@ -75,7 +76,9 @@ function fakeSuite(options: {
       return owner
     },
     auditorRegistry: { payoutOfAt: async () => options.payout ?? SELF, canActAt: async () => options.canAct ?? true },
-    kbf: { sellerPools: async () => POOLS },
+    registry: { sellerPools: async () => POOLS },
+    // KBF V2's own setting, which can name other pools than the ones settlements use.
+    kbf: { sellerPools: async () => options.kbfPools ?? POOLS },
     tee: {
       currentEpoch: async () => 9n,
       currentRound: async () => options.round?.() ?? 2n,
@@ -380,6 +383,14 @@ test('on-chain agent verification refuses unregistered or mismatched --agent whe
   assert.equal(staleProxy.requests.length, 0)
 })
 
+test("the seller's agent is read from the pools settlements use, whatever pools KBF V2 is set to", async (t) => {
+  const proxy = await fakeProxy(t, () => snapshotOf(passing()))
+  const { suite, calls } = fakeSuite({ kbfPools: getAddress('0x' + '5'.repeat(40)) })
+  const result = await attestTeeFromProxy({ suite, signer, dataDir: proxy.dataDir, evidenceDir: join(proxy.dataDir, 'evidence'), peerId: PEER, loadSnapshot: proxy.loadSnapshot })
+  assert.equal(result.status, 'sent', result.reason)
+  assert.equal(calls.sent.length, 1)
+})
+
 test('a seller behind a seller contract is refused by --peer and skipped by --all, unchecked', async (t) => {
   // The agent is the peer's own, so nothing but the seller contract it names stands in the way.
   for (const sellerContract of [SELLER_CONTRACT.slice(2).toLowerCase(), 'not-an-address']) {
@@ -497,7 +508,7 @@ test('a sweep finds the agent on chain when the buyer does not know it, and a fa
   })
   assert.deepEqual((await sweep(fakeSuite().suite)).sellers.map((seller) => seller.status), ['sent'])
   const { suite } = fakeSuite()
-  const throttled = { ...suite, kbf: { sellerPools: async () => { throw new Error('429 Too Many Requests') } } } as unknown as VerificationV2Suite
+  const throttled = { ...suite, registry: { sellerPools: async () => { throw new Error('429 Too Many Requests') } } } as unknown as VerificationV2Suite
   const { sellers } = await sweep(throttled)
   assert.deepEqual(sellers.map((seller) => [seller.status, seller.reason]), [['refused', 'failed: 429 Too Many Requests']])
 })
