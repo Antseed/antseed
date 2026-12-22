@@ -481,10 +481,14 @@ export function heldForConfirmationRecheck(cell: Pick<EpochCell, 'state' | 'acti
  * when the epoch ends or the auditor's own failures stop the attempts. While the confirmation is still to be asked
  * again, the whole model waits (`confirmationsHoldingSubmit`).
  */
-export function partlyDecidedConfirmation(result: ModelVerificationTargetResult): boolean {
+export function partlyDecidedConfirmation(
+  result: ModelVerificationTargetResult,
+  /** The contracts asked about, by their check bits: whether one of them is decided. */
+  contracts: ReadonlyArray<(check: AuditCheckId) => number> = [modelCheckFlag, billingCheckFlags],
+): boolean {
   const open = auditDecision(result).audit.undecidedConfirmation
   if (!open) return false
-  return [modelCheckFlag, billingCheckFlags].some((checkFlags) => {
+  return contracts.some((checkFlags) => {
     const part = scopeConfirmation(summaryConfirming(result), checkFlags)
     return part !== undefined && !part.checks.some((check) => open.includes(check))
   })
@@ -516,7 +520,9 @@ export function epochCellAction(cell: Omit<EpochCell, 'action'>): EpochCellActio
       if (!cell.result || !failedUndetermined(cell.result)) return 'done'
       // A close call whose extra questions failed is final too, unless a waiting DIFF depends on it:
       // a confirmation's failure is retried like one in its first set.
-      if (cell.result.extension && !cell.result.confirmsDiff) return 'done'
+      // So is a confirmation for both contracts whose KBF V2 part decided after an extra set: a retry asks other questions
+      // again (such an audit is not resumed), so it would pay twice and could replace the decided part.
+      if (cell.result.extension && (!cell.result.confirmsDiff || partlyDecidedConfirmation(cell.result, [modelCheckFlag]))) return 'done'
       // A confirmation that a retry cannot decide (its open tests are carried as they are) is finished now.
       if ((cell.result.confirmsDiff || cell.confirmationReport !== undefined) && cell.result.outcomeReason?.code === 'confirmation_undecided'
         && confirmationCannotDecideOnRetry(cell.result)) return 'done'

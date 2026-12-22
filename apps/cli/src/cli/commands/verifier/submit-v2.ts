@@ -381,7 +381,8 @@ async function prepareEpoch(input: SubmitV2Input, of: {
   const { manifest, runIds } = submission
   const { epoch } = window
   const secondsLeftInEpoch = window.endsAt - await chainNow(suite.provider)
-  // Read once: a billing contract the owner took out neither holds nor sends anything, and a failed read stops billing alone.
+  // Read once: a billing contract the owner took out neither holds nor sends anything, and a failed read here stops billing
+  // alone. The wiring check before it reads the same slot, and a failure there stops the whole submit until the next one.
   const billingAttached = suite.billing === null ? false : await suite.billingAttached().catch((error: unknown) => asError(error))
   const sources = v2ConfiguredSources(suite, epoch, { dataDir: input.dataDir ?? null })
   const kbfSource = sources[0]!
@@ -402,8 +403,8 @@ async function prepareEpoch(input: SubmitV2Input, of: {
   }
   // A model whose started confirmations wait to be audited again is held for them, on every contract: its evidence would
   // publish the questions they are asked again. Only for a report whose confirmer this auditor still is and that is not
-  // settled. Unreadable, every waiting confirmation holds, but billing reports hold nothing then: KBF V2 never waits for a
-  // failing billing read. A contract that takes nothing from this auditor is not asked. Nothing is read while none waits.
+  // settled. Unreadable, every waiting confirmation holds, but unreadable billing reports hold nothing: KBF V2 does not wait
+  // for them. A contract that takes nothing from this auditor is not asked. Nothing is read while none waits.
   const holdsFor = (stillMine: Parameters<typeof confirmationsHoldingSubmit>[0]['stillMine']) => confirmationsHoldingSubmit({
     state: epochState, secondsLeftInEpoch, stillMine, timing: input.testTiming,
   })

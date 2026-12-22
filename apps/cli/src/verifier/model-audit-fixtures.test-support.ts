@@ -591,9 +591,15 @@ async function closeCallResult(input: {
       evidenceHash: written.written.evidenceHash,
       stats: written.evidence.result.stats,
       responseAuthVerified: true,
+      ...(written.evidence.confirming
+        ? { confirming: [...written.evidence.confirming.checks], confirmingReportedAt: written.evidence.confirming.reportedAt } : {}),
+      ...(audit.confirming ? { firstRequestAt: earliestAuditorTime([written.evidence]) } : {}),
+      ...(written.evidence.billing ? { billing: summarizeBilling(written.evidence.billing) } : {}),
       inactive: inactiveChecks(written.evidence),
     }
   }
+  // An extra set asks the questions only: the first set holds the tests and the report the audit answers.
+  const { billing: _billing, confirming: _confirming, ...questionsOnly } = audit
   const common = {
     audit, auditor: input.auditor, completedAt: input.completedAt, displayName: input.displayName, peerId,
     verdictWanted: 'SAME' as const,
@@ -612,7 +618,7 @@ async function closeCallResult(input: {
   const extensionReference = freshReference(reference, 'extension')
   const extensionAuditId = canonicalHashBytes32({ fixture: input.runId, model: audit.model, peerId, extension: true })
   const extension = await writeFixtureEvidence({
-    ...common, reference: extensionReference, runId: `${input.runId}-extension`, auditId: extensionAuditId,
+    ...common, audit: questionsOnly, reference: extensionReference, runId: `${input.runId}-extension`, auditId: extensionAuditId,
     wrongCount: closeCall.extensionWrong,
     directory: modelAuditExtensionsDirectory(input.evidenceDir, input.epoch, audit.model, input.runId),
   })
@@ -626,7 +632,7 @@ async function closeCallResult(input: {
     const extension2Reference = freshReference(reference, 'extension2')
     const extension2AuditId = canonicalHashBytes32({ fixture: input.runId, model: audit.model, peerId, extension: 2 })
     const extension2 = await writeFixtureEvidence({
-      ...common, reference: extension2Reference, runId: `${input.runId}-extension2`, auditId: extension2AuditId,
+      ...common, audit: questionsOnly, reference: extension2Reference, runId: `${input.runId}-extension2`, auditId: extension2AuditId,
       wrongCount: closeCall.extension2Wrong,
       directory: modelAuditExtensionsDirectory(input.evidenceDir, input.epoch, audit.model, input.runId, 2),
     })

@@ -829,7 +829,8 @@ export interface AuditVerdict {
  *
  * One that answers a KBF V2 and a billing report at once is judged for each contract by itself, by its own repeated tests:
  * while one part is undecided the whole audit is, so it is asked again (what decided is carried, `decidedRecords`) and
- * held until both parts decided or its attempts are used up. Each contract is then sent its own part (`projectModel`,
+ * held until both parts decided or its attempts are used up. One whose KBF V2 part decided after an extra set is final at
+ * once (`epochCellAction`): its questions could not be carried. Each contract is then sent its own part (`projectModel`,
  * `projectBilling`).
  *
  * `readings` hold the questions' own finding (`readingsOfEvidence`, `readingsOfSummary`), so `kbf` flags only on the

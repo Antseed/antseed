@@ -21,7 +21,7 @@ import {
   modelAuditLedgerPath, resultTimeKey, type ModelAuditLedgerEntryV1, type ModelAuditLedgerV1, type PreparedModelAudit, type PreparedRowDecisionV1,
 } from '../../../verifier/model-audit.js'
 import { epochQuestionSetPath } from '../../../verifier/probe-bank.js'
-import { loadEpochRetryCandidates } from './run.js'
+import { loadEpochCarriedTests, loadEpochRetryCandidates } from './run.js'
 import { decisionsAfterGuards, mergeDecisions, submitV2, v2SubmissionSource, withLedgerKey, type SubmitV2Input } from './submit-v2.js'
 
 function manifest(runId: string, epoch: string, overrides: Partial<VerifierRunManifestV1> = {}): VerifierRunManifestV1 {
@@ -1078,6 +1078,23 @@ for (const [name, decided, open, sent] of [
     assert.deepEqual(rows(mock), { kbf: [sent.kbf], billing: [sent.billing] })
   })
 }
+
+test('a confirmation for both contracts whose questions an extra set decided is final when only the billing test failed: no second audit, and its DIFF is sent', async (t) => {
+  const { base, submit, evidenceDir } = await waitingBillingFault(t, { kbfToo: true })
+  const audit: FixtureAudit = {
+    ...base, verdict: 'DIFF', closeCall: { rule: 'kbf-extension-v2', firstWrong: 7, extensionWrong: 4 },
+    confirmsDiff: true, confirming: { checks: ['kbf', 'billing'], reportedAt: atEpochTime('00:10:00') },
+  }
+  audit.billing = await signedBilling({ audit, behaviour: { protocols: ['anthropic-messages'], cache: 'exact', unavailable: true } })
+  const { mock } = await submit([audit], '01:35:00', { runId: 'run-1', completedAt: '01:30:00', merged: true })
+  const state = await loadEpochState(evidenceDir, '7')
+  const [cell] = [...state.reportCells!.values()]
+  assert.deepEqual([cell!.state, cell!.action, cell!.attempts, cell!.result!.extension?.pooled.verdict, cell!.result!.outcomeReason?.code], ['undetermined', 'done', 1, 'DIFF', 'confirmation_undecided'])
+  assert.deepEqual([...(await loadEpochCarriedTests(state, [WAITING_MODEL])).values()], [])
+  // Sent on the first attempt: nothing holds the model for another one.
+  assert.deepEqual(mock.calls.flatMap((call) => call.results.map((row) => row.verdict)), [VERIFIER_VERDICT.DIFF])
+  assert.deepEqual(mock.billingCalls.flatMap((call) => call.results.map((row) => row.verdict)), [BILLING_VERDICT.UNDETERMINED])
+})
 
 test('a confirmation for both contracts whose questions the auditor itself could not ask still sends its billing part', async (t) => {
   const { overbilled, submit, evidenceDir } = await waitingBillingFault(t, { kbfToo: true })

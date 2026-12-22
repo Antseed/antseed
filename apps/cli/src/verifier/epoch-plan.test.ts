@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import type { AuditCheckId } from './audit-checks.js'
 import type { ModelAuditSummaryV1, VerifierRunManifestV1 } from './audit-artifacts.js'
+import { settleAuditVerdict } from './close-call.js'
 import {
   AUDITOR_FAILURE_ATTEMPTS,
   CONFIRMATION_ATTEMPTS,
@@ -466,6 +467,14 @@ test('a confirmation whose close-call extension failed is retried; a decided or 
   const tie = cell(result('a', 'UNDETERMINED', { confirmsDiff: true, extension: extension() }))
   assert.equal(tie.action, 'done')
   assert.equal(heldForConfirmationRecheck(tie), false)
+  // One for both contracts: only the billing test open is final, the questions open are asked again.
+  const both = { confirmsDiff: true, confirming: ['kbf', 'billing'] as AuditCheckId[], confirmingReportedAt: 1 }
+  const pooledDiff = extension({ pooled: { ...extension().pooled, verdict: 'DIFF' } })
+  const billing = (outcome: 'flag' | 'no-result') => ({ billing: { outcome } }) as unknown as Partial<ModelVerificationTargetResult>
+  const billingOpen = cell(settleAuditVerdict(result('a', 'UNDETERMINED', { ...both, ...billing('no-result'), extension: pooledDiff })))
+  assert.deepEqual([billingOpen.state, billingOpen.action, heldForConfirmationRecheck(billingOpen)], ['undetermined', 'done', false])
+  const questionsOpen = cell(settleAuditVerdict(result('a', 'UNDETERMINED', { ...both, ...billing('flag'), questionsOutcomeReason: sellerDown, extension: extension() })))
+  assert.deepEqual([questionsOpen.state, questionsOpen.action, heldForConfirmationRecheck(questionsOpen)], ['undetermined', 'retry', true])
   // Not a confirmation: no waiting DIFF depends on it, so a failed extension is not audited again.
   assert.equal(cell(result('a', 'UNDETERMINED', { outcomeReason: sellerDown, extension: extension() })).action, 'done')
 })
