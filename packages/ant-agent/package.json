@@ -15,7 +15,7 @@
     "typecheck": "tsc --noEmit"
   },
   "peerDependencies": {
-    "@antseed/node": ">=0.2.208"
+    "@antseed/node": ">=0.2.192"
   },
   "devDependencies": {
     "typescript": "catalog:",

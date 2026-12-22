@@ -200,9 +200,10 @@ describe('agent loop usage of a complete answer', () => {
   // Two chat calls of 1,000 input and 20 output tokens each.
   const CHAT = { prompt_tokens: 1000, completion_tokens: 20 };
   const CHAT_COST = 2 * (1000 * 3 + 20 * 15);
+  const EARLY = { prompt_tokens: 50_000, completion_tokens: 1, estimated: true };
 
   it.each([
-    ['estimate the tool call replaced', { prompt_tokens: 50_000, completion_tokens: 1, estimated: true }],
+    ['estimate the tool call replaced', EARLY],
     ['final report of the first call', CHAT],
   ])('an early %s does not set the price when the last call only estimates', async (_name, early) => {
     const { received } = await stream(scriptedProvider([chatSse(false, CHAT, early), chatSse(true, { ...CHAT, estimated: true })]), 'chat');
@@ -210,9 +211,48 @@ describe('agent loop usage of a complete answer', () => {
   });
 
   it('a final report replaces the early estimate of its call', async () => {
-    const early = { prompt_tokens: 50_000, completion_tokens: 1, estimated: true };
-    const { received } = await stream(scriptedProvider([chatSse(false, CHAT, early), chatSse(true, CHAT, early)]), 'chat');
+    const { received } = await stream(scriptedProvider([chatSse(false, CHAT, EARLY), chatSse(true, CHAT, EARLY)]), 'chat');
     expect(cost(received, 'chat')).toBe(CHAT_COST);
+  });
+
+  const withoutFinish = (body: string) => body.replace(/data: [^\n]*"finish_reason":"stop"[^\n]*\n\n/, '');
+
+  it.each([
+    ['an early estimate and a last call that only estimates', EARLY, { ...CHAT, estimated: true }],
+    ['real reports', null, CHAT],
+  ])('a chat answer that ends with [DONE] alone costs every call: %s', async (_name, early, last) => {
+    const calls = [chatSse(false, CHAT, early), withoutFinish(chatSse(true, last))];
+    for (const maxIterations of [5, 1]) {
+      const { received, text, ends } = await stream(scriptedProvider(calls), 'chat', maxIterations);
+      expect(cost(received, 'chat')).toBe(CHAT_COST);
+      expect(text.match(/"usage":\{"prompt_tokens":2000/g)).toHaveLength(1);
+      expect(text.endsWith('data: [DONE]\n\n')).toBe(true);
+      expect(ends).toBe(1);
+    }
+  });
+
+  it('a chat answer with neither a finish reason nor a usage chunk gets one before [DONE]', async () => {
+    const last = withoutFinish(chatSse(true, null)).replace(/data: [^\n]*"choices":\[\][^\n]*\n\n/, '').replace('"finish_reason":null}],"usage":null', `"finish_reason":null}],"usage":${JSON.stringify(CHAT)}`);
+    const { received, text } = await stream(scriptedProvider([chatSse(false, CHAT, EARLY), last]), 'chat');
+    expect(cost(received, 'chat')).toBe(CHAT_COST);
+    expect(text).toContain('data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"test-model","choices":[],"usage":{"prompt_tokens":2000,"completion_tokens":40,"total_tokens":2040,"prompt_tokens_details":{"cached_tokens":0}}}\n\ndata: [DONE]');
+  });
+
+  it('a usage chunk before the text does not hold the text back', async () => {
+    const answer = chatSse(true, CHAT);
+    const usageFirst = `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 1000, completion_tokens: 0 } })}\n\n`;
+    let textBeforeEnd = false;
+    const inner = scriptedProvider([chatSse(false, CHAT), usageFirst + answer]);
+    const streamed = inner.handleRequestStream!;
+    const received: Uint8Array[] = [];
+    inner.handleRequestStream = async (req, callbacks) => {
+      const response = await streamed(req, callbacks);
+      textBeforeEnd = decoder.decode(Buffer.concat(received)).includes(ANSWER);
+      return response;
+    };
+    await new AntAgentProvider(inner, agent).handleRequestStream!(makeReq('chat'), { onResponseStart: () => {}, onResponseChunk: (chunk) => { received.push(chunk.data); } });
+    expect(textBeforeEnd).toBe(true);
+    expect(cost(new Uint8Array(Buffer.concat(received)), 'chat')).toBe(CHAT_COST);
   });
 
   it('cache hits reported under different names per call keep the cached price', async () => {
@@ -295,6 +335,35 @@ describe('agent loop usage of a failed answer', () => {
     const bodies = [STREAMS.anthropic[0]!, STREAMS.anthropic[1]!, STREAMS.anthropic[2]!.replace(cut, ''), JSON_ANSWERS[2]!];
     const { received } = await stream(scriptedProvider(bodies, { failAfterStream: 2 }), 'anthropic');
     expect(cost(received, 'anthropic')).toBe(expected);
+  });
+
+  // A Responses tool call whose response then fails: the parsed call still runs, the failed round costs nothing.
+  const toolItem = { type: 'function_call', call_id: 'call_1', name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' };
+  const failedResponse = { id: 'resp_1', object: 'response', status: 'failed', error: { message: 'overloaded' }, output: [toolItem], usage: { input_tokens: 8000, output_tokens: 0 } };
+  const failedRound = responsesSse(false, usage).replace(/event: response\.completed[^]*/, sse([['response.failed', { type: 'response.failed', response: failedResponse }]]));
+  const relayError = responsesSse(false, { input_tokens: 8000, output_tokens: 0 }) + ERROR;
+
+  it.each([['response.failed', failedRound], ['an error event', relayError]])('a tool round that ends in %s is not added to the answer after it', async (_name, round) => {
+    for (const maxIterations of [5, 1]) {
+      const { received } = await stream(scriptedProvider([round, responsesSse(true, usage)]), 'responses', maxIterations);
+      expect(cost(received, 'responses')).toBe(1000 * 3 + 20 * 15);
+    }
+  });
+
+  const responsesJson = (status: string | undefined, output: unknown[], reported: Usage | null) => JSON.stringify({ object: 'response', status, output, usage: reported, error: null });
+
+  it.each(['cancelled', 'queued', 'in_progress', 'failed'])('a Responses JSON answer that is %s is returned as it came', async (status) => {
+    const bodies = [responsesJson('completed', [toolItem], usage), responsesJson(status, [], null)];
+    const buffered = await new AntAgentProvider(scriptedProvider(bodies), agent).handleRequest(makeReq('responses'));
+    const { returned } = await stream(scriptedProvider(bodies), 'responses');
+    for (const body of [buffered.body, returned]) expect(cost(body, 'responses')).toBe(0);
+  });
+
+  it('a Responses JSON tool round that failed is not added to the answer after it', async () => {
+    const bodies = [JSON.stringify(failedResponse), responsesJson(undefined, [], usage)];
+    const buffered = await new AntAgentProvider(scriptedProvider(bodies), agent).handleRequest(makeReq('responses'));
+    const { returned } = await stream(scriptedProvider(bodies), 'responses');
+    for (const body of [buffered.body, returned]) expect(cost(body, 'responses')).toBe(1000 * 3 + 20 * 15);
   });
 
   it('a JSON error in place of the answer carries no usage', async () => {
