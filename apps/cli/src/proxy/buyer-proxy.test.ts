@@ -8677,21 +8677,19 @@ async function invokeOnSellerDeadlineClock(t: TestContext, proxy: BuyerProxy, re
   return pending
 }
 
-/** Two image sellers on a mocked clock; `slow` is so much cheaper that it stays first while it is healthy. */
+/** Two image sellers on a mocked clock; the cheaper `slow` stays first while it is healthy. */
 function proxyWithImageSellers(t: TestContext) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
   const clock = makeTestClock()
   const { cheap: slow, pricier: other } = makeModelSellers()
   for (const peer of [slow, other]) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-images'] } } }
-  other.providerPricing!.openai!.services!['gpt-5'] = { inputUsdPerMillion: 1, outputUsdPerMillion: 1_000 }
-  return { clock, slow, other, proxy: makeBuyerProxyWithPeers([slow, other], [slow, other], permissiveRouter(), clock.now, priceAndTrustPreferences) }
+  return { clock, slow, proxy: makeBuyerProxyWithPeers([slow, other], [slow, other], permissiveRouter(), clock.now, priceAndTrustPreferences) }
 }
 const imageRequest = (stream = false) => makeProxyRequest({
   path: '/v1/images/generations',
-  ...(stream ? { headers: { accept: 'text/event-stream' } } : {}),
-  body: { model: 'gpt-5', prompt: 'a cat', ...(stream ? { stream } : {}) },
+  body: { model: 'gpt-5', prompt: 'a cat', stream },
 })
-const IMAGE_USAGE = { total_tokens: 4_190, input_tokens: 30, output_tokens: 4_160 }
+const IMAGE_USAGE = { output_tokens: 4_160 }
 
 test('a seller that usually takes 40 s for an image is not given up on, whatever output tokens it bills', async (t) => {
   const { clock, slow, proxy } = proxyWithImageSellers(t)
