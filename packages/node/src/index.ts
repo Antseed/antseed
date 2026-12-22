@@ -446,7 +446,7 @@ export { FreeTierStakeResolver, MAX_FREE_TIER_COUNTED_POSITIONS } from './paymen
 export type { FreeTierStakePosition, FreeTierStakeReader, FreeTierStakeResolverOptions, FreeTierStakeStanding } from './payments/free-tier-stake-resolver.js';
 export { SellerPaymentManager } from './payments/seller-payment-manager.js';
 export type { SellerPaymentConfig, ReserveFailure } from './payments/seller-payment-manager.js';
-export type { MeteringRetentionFailure } from './metering/retention.js';
+export type { MeteringRetentionFailure, MeteringRetentionStatus } from './metering/retention.js';
 export { ChannelStore } from './payments/channel-store.js';
 export type { StoredChannel, StoredReceipt } from './payments/channel-store.js';
 export { getChainConfig, resolveChainConfig, DEFAULT_CHAIN_ID, CHAIN_CONFIGS } from './payments/chain-config.js';

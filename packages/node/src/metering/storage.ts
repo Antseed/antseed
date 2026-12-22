@@ -128,10 +128,12 @@ export interface RowidChunkSummary<T> {
   days: T[];
 }
 
-/** What `pruneFinishedOlderThan` has deleted from this ledger so far. */
+/** What `pruneFinishedSessions` has deleted from this ledger so far. */
 export interface PrunedTotals {
-  /** Counts the passes that deleted something: unchanged means nothing was pruned since. */
+  /** Counts the batches deleted: unchanged means nothing was pruned since. */
   revision: number;
+  /** Counts the times the newest rows went, after which SQLite gives their rowids to new ones: a rowid cursor from before is void. */
+  generation: number;
   requests: number;
   totalTokens: number;
   inputTokens: number;
@@ -139,10 +141,35 @@ export interface PrunedTotals {
   /** In fractional cents, as `MeteringStorage.getRevenueCents` counts it. */
   receiptRevenueCents: number;
   sessions: number;
-  /** Highest rowids ever pruned: a reader whose cursors are at or past them had read every pruned row. */
+  /** Highest rowids pruned in this generation: a reader whose cursors are at or past them had read every pruned row. */
   maxEventRowid: number;
   maxReceiptRowid: number;
 }
+
+export interface PruneFinishedSessionsOptions {
+  /** Sessions whose end and records are all older than this are deleted. */
+  olderThanMs: number;
+  /** Buyers with a payment channel not known to have ended. Read again for every batch, like `liveSessionIds`. */
+  keepBuyerPeerIds: () => Iterable<string>;
+  liveSessionIds: () => Iterable<string>;
+  /** Paid sessions that started before this are kept: nothing tells whether their channels ended. */
+  channelHistoryStartMs: number;
+  /** Stops between batches. */
+  signal?: AbortSignal;
+  /** Sessions per transaction. */
+  batchSize?: number;
+}
+
+export interface PruneFinishedSessionsResult {
+  eventsDeleted: number;
+  receiptsDeleted: number;
+  verificationsDeleted: number;
+  sessionsDeleted: number;
+  /** Paid sessions old enough to delete were kept for `channelHistoryStartMs`. */
+  unknownChannelSessions: boolean;
+}
+
+const PRUNE_SESSIONS_PER_BATCH = 100;
 
 /** Rows a filtered request-log page walks before handing back a continuation. */
 const DEFAULT_EVENT_SCAN_LIMIT = 5_000;
@@ -644,13 +671,13 @@ export class MeteringStorage {
   getPrunedTotals(): PrunedTotals {
     const exists = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pruned_totals'").get();
     const row = exists ? this.db.prepare(`
-      SELECT revision, requests, total_tokens AS totalTokens, input_tokens AS inputTokens, output_tokens AS outputTokens,
+      SELECT revision, generation, requests, total_tokens AS totalTokens, input_tokens AS inputTokens, output_tokens AS outputTokens,
         receipt_revenue_cents AS receiptRevenueCents, sessions,
         max_event_rowid AS maxEventRowid, max_receipt_rowid AS maxReceiptRowid
       FROM pruned_totals
     `).get() as PrunedTotals | undefined : undefined;
     return row ?? {
-      revision: 0, requests: 0, totalTokens: 0, inputTokens: 0, outputTokens: 0,
+      revision: 0, generation: 0, requests: 0, totalTokens: 0, inputTokens: 0, outputTokens: 0,
       receiptRevenueCents: 0, sessions: 0, maxEventRowid: 0, maxReceiptRowid: 0,
     };
   }
@@ -840,86 +867,119 @@ export class MeteringStorage {
   }
 
   /**
-   * Retention pruning for a seller: delete metering events, receipts and
-   * sessions older than `timestampMs`, but never those of a live session (one
-   * in `liveSessionIds`), or of a buyer in `keepBuyerPeerIds` (buyers with a
-   * payment channel not known to have ended). A session left unfinished by an
-   * earlier process (no end time, not live) is pruned like an ended one once
-   * it started before the cutoff and none of its events or receipts are left.
-   * An event stays as long as its receipt, whose revenue depends on it. A
-   * receipt verification is deleted only if its `verified_at` is older than
-   * the cutoff and its receipt no longer exists. Free-tier usage is left
-   * alone: the free-tier limiter keeps it to its own windows. What is deleted
-   * is added to `getPrunedTotals` in the same transaction.
+   * Retention pruning for a seller: delete finished sessions whose records are
+   * all older than `olderThanMs`, each whole, with its events, receipts and
+   * their verifications. A session left unfinished by an earlier process (no
+   * end time, not live) counts as finished, and so do records whose session
+   * was never saved. Kept whatever their age: live sessions, those of a buyer
+   * in `keepBuyerPeerIds`, and paid ones from before `channelHistoryStartMs`.
+   * Free-tier usage is left alone: the free-tier limiter keeps it to its own
+   * windows. Runs in batches, each one transaction that also adds what it
+   * deletes to `getPrunedTotals`, and lets other work run in between.
    */
-  pruneFinishedOlderThan(timestampMs: number, keepBuyerPeerIds: Iterable<string> = [], liveSessionIds: Iterable<string> = []): {
-    eventsDeleted: number;
-    receiptsDeleted: number;
-    verificationsDeleted: number;
-    sessionsDeleted: number;
-  } {
-    const params = {
-      cutoff: timestampMs,
-      keep: JSON.stringify([...new Set([...keepBuyerPeerIds].map((id) => id.toLowerCase()))]),
-      live: JSON.stringify([...new Set(liveSessionIds)]),
-    };
-    const kept = (row: string) => `lower(${row}.buyer_peer_id) IN (SELECT value FROM json_each(@keep))`;
-    const isLive = (row: string) => `${row}.session_id IN (SELECT value FROM json_each(@live))`;
-    const expired = (row: string) => `${row}.timestamp < @cutoff AND NOT ${kept(row)} AND NOT ${isLive(row)}`;
-    // Evaluated once the expired receipts are gone.
-    const expiredEvent = `${expired('e')} AND NOT EXISTS (SELECT 1 FROM usage_receipts r WHERE r.event_id = e.event_id)`;
-    const abandoned = `s.ended_at IS NULL AND s.started_at < @cutoff AND NOT ${isLive('s')}`
-      + ' AND s.session_id NOT IN (SELECT session_id FROM metering_events)'
-      + ' AND s.session_id NOT IN (SELECT session_id FROM usage_receipts)';
-    const prune = this.db.transaction(() => {
-      const receiptTotals = this.db.prepare(`
-        SELECT COALESCE(SUM(${RECEIPT_REVENUE_CENTS}), 0) AS receiptRevenueCents, COALESCE(MAX(r.rowid), 0) AS maxReceiptRowid
-        FROM usage_receipts r LEFT JOIN metering_events e ON e.event_id = r.event_id
-        WHERE ${expired('r')}
-      `).get(params) as Pick<PrunedTotals, 'receiptRevenueCents' | 'maxReceiptRowid'>;
-      const receipts = this.db.prepare(`DELETE FROM usage_receipts AS r WHERE ${expired('r')}`).run(params);
-      const eventTotals = this.db.prepare(`
-        SELECT COUNT(*) AS requests, COALESCE(SUM(total_tokens), 0) AS totalTokens,
-          COALESCE(SUM(input_tokens), 0) AS inputTokens, COALESCE(SUM(output_tokens), 0) AS outputTokens,
-          COALESCE(MAX(e.rowid), 0) AS maxEventRowid
-        FROM metering_events e WHERE ${expiredEvent}
-      `).get(params) as Pick<PrunedTotals, 'requests' | 'totalTokens' | 'inputTokens' | 'outputTokens' | 'maxEventRowid'>;
-      const events = this.db.prepare(`DELETE FROM metering_events AS e WHERE ${expiredEvent}`).run(params);
-      const verifications = this.db.prepare(
-        'DELETE FROM receipt_verifications WHERE verified_at < @cutoff AND receipt_id NOT IN (SELECT receipt_id FROM usage_receipts)',
-      ).run({ cutoff: timestampMs });
-      const sessions = this.db.prepare(
-        `DELETE FROM sessions AS s WHERE NOT ${kept('s')} AND ((s.ended_at IS NOT NULL AND s.ended_at < @cutoff) OR (${abandoned}))`,
-      ).run(params);
-      if (receipts.changes + events.changes + sessions.changes > 0) {
-        this.db.prepare(`
-          INSERT INTO pruned_totals (
-            id, revision, requests, total_tokens, input_tokens, output_tokens,
-            receipt_revenue_cents, sessions, max_event_rowid, max_receipt_rowid
-          ) VALUES (
-            1, 1, @requests, @totalTokens, @inputTokens, @outputTokens,
-            @receiptRevenueCents, @sessions, @maxEventRowid, @maxReceiptRowid
-          )
-          ON CONFLICT(id) DO UPDATE SET
-            revision = revision + 1,
-            requests = requests + excluded.requests,
-            total_tokens = total_tokens + excluded.total_tokens,
-            input_tokens = input_tokens + excluded.input_tokens,
-            output_tokens = output_tokens + excluded.output_tokens,
-            receipt_revenue_cents = receipt_revenue_cents + excluded.receipt_revenue_cents,
-            sessions = sessions + excluded.sessions,
-            max_event_rowid = MAX(max_event_rowid, excluded.max_event_rowid),
-            max_receipt_rowid = MAX(max_receipt_rowid, excluded.max_receipt_rowid)
-        `).run({ ...receiptTotals, ...eventTotals, sessions: sessions.changes });
-      }
-      return {
-        eventsDeleted: events.changes,
-        receiptsDeleted: receipts.changes,
-        verificationsDeleted: verifications.changes,
-        sessionsDeleted: sessions.changes,
-      };
+  async pruneFinishedSessions(options: PruneFinishedSessionsOptions): Promise<PruneFinishedSessionsResult> {
+    const limit = options.batchSize ?? PRUNE_SESSIONS_PER_BATCH;
+    const params = () => ({
+      cutoff: options.olderThanMs,
+      historyStart: options.channelHistoryStartMs,
+      keep: JSON.stringify([...options.keepBuyerPeerIds()].map((id) => id.toLowerCase())),
+      live: JSON.stringify([...options.liveSessionIds()]),
     });
-    return prune();
+    const unknownChannel = `(s.started_at < @historyStart AND EXISTS (
+      SELECT 1 FROM usage_receipts r WHERE r.session_id = s.session_id AND r.unit_price_cents_per_thousand_tokens > 0))`;
+    const expired = `s.started_at < @cutoff AND COALESCE(s.ended_at, s.started_at) < @cutoff
+      AND lower(s.buyer_peer_id) NOT IN (SELECT value FROM json_each(@keep))
+      AND s.session_id NOT IN (SELECT value FROM json_each(@live))
+      AND NOT EXISTS (SELECT 1 FROM metering_events e WHERE e.session_id = s.session_id AND e.timestamp >= @cutoff)
+      AND NOT EXISTS (SELECT 1 FROM usage_receipts r WHERE r.session_id = s.session_id AND r.timestamp >= @cutoff)`;
+    const unsaved = `(
+      SELECT session_id, buyer_peer_id, MIN(timestamp) AS started_at, NULL AS ended_at FROM (
+        SELECT session_id, buyer_peer_id, timestamp FROM metering_events WHERE timestamp < @cutoff
+        UNION ALL SELECT session_id, buyer_peer_id, timestamp FROM usage_receipts WHERE timestamp < @cutoff
+      ) old WHERE NOT EXISTS (SELECT 1 FROM sessions saved WHERE saved.session_id = old.session_id)
+      GROUP BY session_id
+    )`;
+    const nextSaved = this.db.prepare(`
+      SELECT s.rowid AS rowid, s.session_id AS id FROM sessions s
+      WHERE s.rowid > @after AND ${expired} AND NOT ${unknownChannel} ORDER BY s.rowid LIMIT @limit
+    `);
+    const nextUnsaved = this.db.prepare(`SELECT s.session_id AS id FROM ${unsaved} s WHERE ${expired} AND NOT ${unknownChannel} LIMIT @limit`);
+
+    const result: PruneFinishedSessionsResult = {
+      eventsDeleted: 0, receiptsDeleted: 0, verificationsDeleted: 0, sessionsDeleted: 0, unknownChannelSessions: false,
+    };
+    let after = 0;
+    let savedLeft = true;
+    for (;;) {
+      const batch = this.db.transaction(() => {
+        const rows = savedLeft
+          ? nextSaved.all({ ...params(), after, limit }) as Array<{ rowid: number; id: string }>
+          : nextUnsaved.all({ ...params(), limit }) as Array<{ rowid?: number; id: string }>;
+        if (rows.length > 0) this._deleteSessions(rows.map((row) => row.id), result);
+        return rows;
+      })();
+      if (savedLeft) {
+        after = batch.at(-1)?.rowid ?? after;
+        savedLeft = batch.length === limit;
+      } else if (batch.length < limit) {
+        break;
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+      // The store may be closed from here on.
+      if (options.signal?.aborted) return result;
+    }
+    const held = (sessions: string) => this.db.prepare(`SELECT 1 FROM ${sessions} s WHERE ${expired} AND ${unknownChannel} LIMIT 1`).get(params());
+    result.unknownChannelSessions = Boolean(held('sessions') ?? held(unsaved));
+    return result;
+  }
+
+  /** Delete sessions with everything recorded of them, and count it in `pruned_totals` and `result`. Call in a transaction. */
+  private _deleteSessions(sessionIds: string[], result: PruneFinishedSessionsResult): void {
+    const ids = JSON.stringify(sessionIds);
+    const inSession = 'session_id IN (SELECT value FROM json_each(?))';
+    const newest = this.getMaxRowids();
+    const receiptTotals = this.db.prepare(`
+      SELECT COALESCE(SUM(${RECEIPT_REVENUE_CENTS}), 0) AS receiptRevenueCents, COALESCE(MAX(r.rowid), 0) AS maxReceiptRowid
+      FROM usage_receipts r LEFT JOIN metering_events e ON e.event_id = r.event_id
+      WHERE r.${inSession}
+    `).get(ids) as Pick<PrunedTotals, 'receiptRevenueCents' | 'maxReceiptRowid'>;
+    const eventTotals = this.db.prepare(`
+      SELECT COUNT(*) AS requests, COALESCE(SUM(total_tokens), 0) AS totalTokens,
+        COALESCE(SUM(input_tokens), 0) AS inputTokens, COALESCE(SUM(output_tokens), 0) AS outputTokens,
+        COALESCE(MAX(rowid), 0) AS maxEventRowid
+      FROM metering_events WHERE ${inSession}
+    `).get(ids) as Pick<PrunedTotals, 'requests' | 'totalTokens' | 'inputTokens' | 'outputTokens' | 'maxEventRowid'>;
+    result.verificationsDeleted += this.db.prepare(
+      `DELETE FROM receipt_verifications WHERE receipt_id IN (SELECT receipt_id FROM usage_receipts WHERE ${inSession})`,
+    ).run(ids).changes;
+    result.receiptsDeleted += this.db.prepare(`DELETE FROM usage_receipts WHERE ${inSession}`).run(ids).changes;
+    result.eventsDeleted += this.db.prepare(`DELETE FROM metering_events WHERE ${inSession}`).run(ids).changes;
+    const sessions = this.db.prepare(`DELETE FROM sessions WHERE ${inSession}`).run(ids).changes;
+    result.sessionsDeleted += sessions;
+    const left = this.getMaxRowids();
+    this.db.prepare(`
+      INSERT INTO pruned_totals (
+        id, revision, generation, requests, total_tokens, input_tokens, output_tokens,
+        receipt_revenue_cents, sessions, max_event_rowid, max_receipt_rowid
+      ) VALUES (
+        1, 1, @reused, @requests, @totalTokens, @inputTokens, @outputTokens,
+        @receiptRevenueCents, @sessions, @maxEventRowid, @maxReceiptRowid
+      )
+      ON CONFLICT(id) DO UPDATE SET
+        revision = revision + 1,
+        generation = generation + @reused,
+        requests = requests + excluded.requests,
+        total_tokens = total_tokens + excluded.total_tokens,
+        input_tokens = input_tokens + excluded.input_tokens,
+        output_tokens = output_tokens + excluded.output_tokens,
+        receipt_revenue_cents = receipt_revenue_cents + excluded.receipt_revenue_cents,
+        sessions = sessions + excluded.sessions,
+        max_event_rowid = CASE WHEN @reused THEN 0 ELSE MAX(max_event_rowid, excluded.max_event_rowid) END,
+        max_receipt_rowid = CASE WHEN @reused THEN 0 ELSE MAX(max_receipt_rowid, excluded.max_receipt_rowid) END
+    `).run({
+      ...receiptTotals, ...eventTotals, sessions,
+      reused: left.events < newest.events || left.receipts < newest.receipts ? 1 : 0,
+    });
   }
 
   /**

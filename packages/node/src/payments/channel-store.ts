@@ -496,6 +496,21 @@ export class ChannelStore {
     return rows.map((row) => row.peer_id);
   }
 
+  /**
+   * Since when this store knows of channels: when it was created, or its oldest
+   * channel if that is older (a store from before migrations were tracked).
+   * Channels from before, if any, are unknown to it, as after a restore without it.
+   */
+  getHistoryStart(): number {
+    const row = this._db.prepare(`
+      SELECT MIN(at) AS at FROM (
+        SELECT MIN(applied_at) AS at FROM schema_version
+        UNION ALL SELECT MIN(created_at) FROM payment_channels
+      )
+    `).get() as { at: number };
+    return row.at;
+  }
+
   getActiveChannelsByBuyer(role: ChannelRole, buyerEvmAddr: string, channelKind: ChannelKind = CHANNEL_KIND.PAID): StoredChannel[] {
     const rows = this._stmts.getActiveChannelsByBuyer.all(role, buyerEvmAddr, channelKind, CHANNEL_STATUS.ACTIVE) as ChannelRow[];
     return rows.map(rowToChannel);

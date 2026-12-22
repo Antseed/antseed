@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { MeteringStorage } from '../src/metering/storage.js';
-import { startMeteringRetention, type MeteringRetentionFailure } from '../src/metering/retention.js';
+import { startMeteringRetention, type MeteringRetentionStatus } from '../src/metering/retention.js';
 import { AntseedNode } from '../src/node.js';
 import { ChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from '../src/payments/index.js';
 import type { MeteringEvent, SessionMetrics, TokenCount, UsageReceipt } from '../src/types/metering.js';
@@ -55,20 +55,30 @@ function left(storage: MeteringStorage, name: string): { session: boolean; event
   };
 }
 
-describe('MeteringStorage.pruneFinishedOlderThan', () => {
+describe('MeteringStorage.pruneFinishedSessions', () => {
   let storage: MeteringStorage;
   beforeEach(() => { storage = new MeteringStorage(':memory:'); });
   afterEach(() => { storage.close(); });
 
-  it('deletes old records of ended sessions, and keeps live sessions, open-channel buyers and recent records', () => {
+  const prune = (options: { olderThanMs?: number; keep?: string[]; live?: string[]; channelHistoryStartMs?: number; batchSize?: number; signal?: AbortSignal } = {}) =>
+    storage.pruneFinishedSessions({
+      olderThanMs: options.olderThanMs ?? NOW - 30 * DAY_MS,
+      keepBuyerPeerIds: () => options.keep ?? [],
+      liveSessionIds: () => options.live ?? [],
+      channelHistoryStartMs: options.channelHistoryStartMs ?? 0,
+      ...(options.batchSize ? { batchSize: options.batchSize } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+
+  it('deletes old finished sessions, and keeps live sessions, open-channel buyers and recent records', async () => {
     seed(storage, 'done', 'buyer-done', OLD + 1_000);
     seed(storage, 'open', 'buyer-open-session', null);
     seed(storage, 'channel', 'BUYER-Open-Channel', OLD + 1_000);
     seed(storage, 'recent', 'buyer-recent', RECENT + 1_000, RECENT);
 
-    const result = storage.pruneFinishedOlderThan(NOW - 30 * DAY_MS, ['buyer-open-channel'], ['open-session']);
-
-    expect(result).toEqual({ eventsDeleted: 1, receiptsDeleted: 1, verificationsDeleted: 1, sessionsDeleted: 1 });
+    expect(await prune({ keep: ['buyer-open-channel'], live: ['open-session'] })).toEqual({
+      eventsDeleted: 1, receiptsDeleted: 1, verificationsDeleted: 1, sessionsDeleted: 1, unknownChannelSessions: false,
+    });
     expect(left(storage, 'done')).toEqual({ session: false, events: 0, receipts: 0 });
     // A session the seller is serving keeps its records, however old.
     expect(left(storage, 'open')).toEqual({ session: true, events: 1, receipts: 1 });
@@ -77,69 +87,107 @@ describe('MeteringStorage.pruneFinishedOlderThan', () => {
     expect(left(storage, 'recent')).toEqual({ session: true, events: 1, receipts: 1 });
   });
 
-  it('prunes a session an earlier process left unfinished once its records are old', () => {
+  it('deletes a session whole or not at all, so request details never show part of one as all of it', async () => {
+    storage.upsertSession({ ...session('long', 'buyer-long', OLD, RECENT), totalRequests: 2 });
+    for (const [name, at] of [['first', OLD], ['second', RECENT]] as const) {
+      storage.insertEvent(event(name, 'long', 'buyer-long', at));
+      storage.insertReceipt({ ...receipt(`${name}-receipt`, 'long', 'buyer-long', at), eventId: name });
+    }
+    await prune();
+    expect(storage.getEventDetail('second')).toMatchObject({ session_position: 2, session: { total_requests: 2, revenue_cents: 0.2 } });
+
+    await prune({ olderThanMs: NOW });
+    expect(storage.getSession('long')).toBeNull();
+    expect(storage.getEventsBySession('long')).toHaveLength(0);
+    expect(storage.getReceiptsBySession('long')).toHaveLength(0);
+  });
+
+  it('deletes what an earlier process left unfinished or never saved a session for, once all of it is old', async () => {
     // A seller killed before finalizing: the row has no end time and no live session has its ID.
     seed(storage, 'abandoned', 'buyer-abandoned', null);
-    seed(storage, 'abandoned-recent', 'buyer-abandoned-recent', null, RECENT);
-    storage.upsertSession(session('abandoned-late-session', 'buyer-late', OLD, null));
-    storage.insertEvent(event('abandoned-late-event', 'abandoned-late-session', 'buyer-late', RECENT));
+    storage.upsertSession(session('late-session', 'buyer-late', OLD, null));
+    storage.insertEvent(event('late-event', 'late-session', 'buyer-late', RECENT));
+    // Killed before the session was first saved.
+    storage.insertEvent(event('unsaved-event', 'unsaved-session', 'buyer-unsaved', OLD));
+    storage.insertEvent(event('unsaved-live-event', 'unsaved-live-session', 'buyer-live', OLD));
+    storage.insertEvent(event('unsaved-kept-event', 'unsaved-kept-session', 'buyer-kept', OLD));
 
-    storage.pruneFinishedOlderThan(NOW - 30 * DAY_MS, [], []);
+    await prune({ keep: ['buyer-kept'], live: ['unsaved-live-session'] });
 
     expect(left(storage, 'abandoned')).toEqual({ session: false, events: 0, receipts: 0 });
-    expect(left(storage, 'abandoned-recent')).toEqual({ session: true, events: 1, receipts: 1 });
-    // Started before the cutoff but still has a recent event: kept until that event ages out too.
-    expect(left(storage, 'abandoned-late')).toEqual({ session: true, events: 1, receipts: 0 });
+    expect(left(storage, 'late')).toEqual({ session: true, events: 1, receipts: 0 });
+    expect(left(storage, 'unsaved').events).toBe(0);
+    expect(left(storage, 'unsaved-live').events).toBe(1);
+    expect(left(storage, 'unsaved-kept').events).toBe(1);
   });
 
-  it('keeps an unfinished session of a buyer whose channel has not ended', () => {
-    seed(storage, 'abandoned', 'buyer-channel', null);
-    storage.pruneFinishedOlderThan(NOW - 30 * DAY_MS, ['buyer-channel'], []);
-    expect(left(storage, 'abandoned')).toEqual({ session: true, events: 1, receipts: 1 });
+  it('keeps a paid session from before the known channel history, and says so', async () => {
+    seed(storage, 'paid', 'buyer-paid', OLD + 1_000);
+    seed(storage, 'free', 'buyer-free', OLD + 1_000);
+    storage.insertEvent(event('gift-event', 'gift-session', 'buyer-gift', OLD));
+    storage.upsertSession(session('gift-session', 'buyer-gift', OLD, OLD + 1_000));
+    storage.insertReceipt({ ...receipt('gift-receipt', 'gift-session', 'buyer-gift', OLD), unitPriceCentsPerThousandTokens: 0 });
+
+    const result = await prune({ channelHistoryStartMs: OLD + DAY_MS });
+    expect(result).toMatchObject({ sessionsDeleted: 1, unknownChannelSessions: true });
+    expect(left(storage, 'paid')).toEqual({ session: true, events: 1, receipts: 1 });
+    expect(left(storage, 'gift').session).toBe(false);
+
+    expect(await prune({ channelHistoryStartMs: OLD })).toMatchObject({ sessionsDeleted: 2, unknownChannelSessions: false });
   });
 
-  it('keeps a session that ended after the cutoff even when it started before it', () => {
-    seed(storage, 'long', 'buyer-long', RECENT);
-    storage.pruneFinishedOlderThan(NOW - 30 * DAY_MS);
-    expect(left(storage, 'long').session).toBe(true);
+  it('works in batches, lets other work run between them, and stops when asked', async () => {
+    for (let i = 0; i < 5; i += 1) seed(storage, `s${i}`, 'buyer', OLD + 1_000);
+    const abort = new AbortController();
+    const running = prune({ batchSize: 2, signal: abort.signal });
+    abort.abort();
+    expect(await running).toMatchObject({ sessionsDeleted: 2 });
+    expect(await prune({ batchSize: 2 })).toMatchObject({ sessionsDeleted: 3 });
+    expect(storage.getPrunedTotals()).toMatchObject({ requests: 5, sessions: 5 });
   });
 
-  it('adds what it deletes to the pruned totals, pass after pass', () => {
+  it('reads the kept buyers and live sessions again for every batch', async () => {
+    for (const name of ['a', 'b', 'c']) seed(storage, name, `buyer-${name}`, OLD + 1_000);
+    let batches = 0;
+    await storage.pruneFinishedSessions({
+      olderThanMs: NOW - 30 * DAY_MS, channelHistoryStartMs: 0, batchSize: 1, liveSessionIds: () => [],
+      // Buyer b opens a channel after the first batch.
+      keepBuyerPeerIds: () => (++batches > 1 ? ['buyer-b'] : []),
+    });
+    expect(['a', 'b', 'c'].map((name) => left(storage, name).session)).toEqual([false, true, false]);
+  });
+
+  it('adds what it deletes to the pruned totals, and counts a generation when the newest rows go', async () => {
     expect(storage.getPrunedTotals()).toMatchObject({ revision: 0, requests: 0, sessions: 0 });
     seed(storage, 'first', 'buyer-a', OLD + 1_000);
     seed(storage, 'recent', 'buyer-b', RECENT + 1_000, RECENT);
-    storage.pruneFinishedOlderThan(NOW - 30 * DAY_MS);
-    const once = { requests: 1, totalTokens: 10, inputTokens: 6, outputTokens: 4, receiptRevenueCents: 0.1, sessions: 1 };
-    expect(storage.getPrunedTotals()).toMatchObject({ revision: 1, ...once });
+    await prune();
+    const once = { requests: 1, totalTokens: 10, inputTokens: 6, outputTokens: 4, sessions: 1 };
+    expect(storage.getPrunedTotals()).toMatchObject({ revision: 1, generation: 0, maxEventRowid: 1, ...once });
 
     // A pass with nothing to delete changes nothing.
-    storage.pruneFinishedOlderThan(NOW - 30 * DAY_MS);
+    await prune();
     expect(storage.getPrunedTotals()).toMatchObject({ revision: 1, ...once });
 
-    storage.pruneFinishedOlderThan(NOW);
-    expect(storage.getPrunedTotals()).toMatchObject({ revision: 2, requests: 2, totalTokens: 20, receiptRevenueCents: 0.2, sessions: 2 });
+    await prune({ olderThanMs: NOW });
+    expect(storage.getPrunedTotals()).toMatchObject({ revision: 2, generation: 1, maxEventRowid: 0, requests: 2, totalTokens: 20, sessions: 2 });
+    expect(storage.getPrunedTotals().receiptRevenueCents).toBeCloseTo(0.2);
   });
 
-  it('keeps an event as long as its receipt, so a failed request never turns into revenue', () => {
-    const cutoff = NOW - 30 * DAY_MS;
-    storage.insertEvent({ ...event('failed', 's', 'buyer', cutoff - 1), statusCode: 500 });
-    storage.insertReceipt({ ...receipt('failed-receipt', 's', 'buyer', cutoff + 1), eventId: 'failed' });
-
-    storage.pruneFinishedOlderThan(cutoff);
-    expect(storage.getEventsBySession('s')).toHaveLength(1);
-    expect(storage.getRevenueCents(0, NOW)).toBe(0);
-
-    storage.pruneFinishedOlderThan(cutoff + DAY_MS);
-    expect(storage.getEventsBySession('s')).toHaveLength(0);
+  it('counts no revenue for a failed request', async () => {
+    storage.upsertSession(session('failed-session', 'buyer', OLD, OLD + 1_000));
+    storage.insertEvent({ ...event('failed', 'failed-session', 'buyer', OLD), statusCode: 500 });
+    storage.insertReceipt({ ...receipt('failed-receipt', 'failed-session', 'buyer', OLD), eventId: 'failed' });
+    await prune();
     expect(storage.getPrunedTotals()).toMatchObject({ requests: 1, receiptRevenueCents: 0 });
   });
 
-  it('leaves free-tier usage alone', () => {
+  it('leaves free-tier usage alone', async () => {
     storage.consumeFreeTierRequest({
       buyerAddress: '0x1', remoteIp: null, service: 'free', maxRequestsPerAddress: 10, maxRequestsPerIp: null,
       windowMs: 60 * DAY_MS, nowMs: OLD,
     });
-    storage.pruneFinishedOlderThan(NOW - 30 * DAY_MS);
+    await prune();
     const second = storage.consumeFreeTierRequest({
       buyerAddress: '0x1', remoteIp: null, service: 'free', maxRequestsPerAddress: 1, maxRequestsPerIp: null,
       windowMs: 60 * DAY_MS, nowMs: NOW,
@@ -149,62 +197,37 @@ describe('MeteringStorage.pruneFinishedOlderThan', () => {
   });
 });
 
+const nothing = { eventsDeleted: 0, receiptsDeleted: 0, verificationsDeleted: 0, sessionsDeleted: 0, unknownChannelSessions: false };
+
 describe('metering retention schedule', () => {
   afterEach(() => { vi.useRealTimers(); });
 
-  it('prunes on start and once a day, reading the open-channel buyers and live sessions each time', () => {
+  it('prunes on start and once a day until stopped, and reports how each pass went', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
-    const storage = new MeteringStorage(':memory:');
-    try {
-      seed(storage, 'done', 'buyer-done', OLD + 1_000);
-      seed(storage, 'channel', 'buyer-channel', OLD + 1_000);
-      seed(storage, 'live', 'buyer-live', null);
-      let openChannelBuyers = ['buyer-channel'];
-      let liveSessionIds = ['live-session'];
-      const stop = startMeteringRetention({
-        metering: storage, retentionDays: 30, openChannelBuyers: () => openChannelBuyers, liveSessionIds: () => liveSessionIds,
-        onPass: () => {},
-      });
-
-      expect(left(storage, 'done').session).toBe(false);
-      expect(left(storage, 'channel').session).toBe(true);
-      expect(left(storage, 'live').session).toBe(true);
-
-      // The channel settles and the session is gone: the next daily run prunes their old records too.
-      openChannelBuyers = [];
-      liveSessionIds = [];
-      vi.advanceTimersByTime(DAY_MS);
-      expect(left(storage, 'channel').session).toBe(false);
-      expect(left(storage, 'live').session).toBe(false);
-
-      stop();
-      seed(storage, 'later', 'buyer-later', OLD + 1_000);
-      vi.advanceTimersByTime(DAY_MS);
-      expect(left(storage, 'later').session).toBe(true);
-    } finally {
-      storage.close();
-    }
-  });
-
-  it('keeps going when a run fails', () => {
-    vi.useFakeTimers();
-    const zero = { eventsDeleted: 0, receiptsDeleted: 0, verificationsDeleted: 0, sessionsDeleted: 0 };
-    const pruneFinishedOlderThan = vi.fn()
-      .mockImplementationOnce(() => { throw new Error('database is locked'); })
-      .mockReturnValue(zero);
+    const pruneFinishedSessions = vi.fn()
+      .mockRejectedValueOnce(new Error('database is locked'))
+      .mockResolvedValueOnce({ ...nothing, unknownChannelSessions: true })
+      .mockResolvedValue(nothing);
     const onPass = vi.fn();
-    let stop: (() => void) | undefined;
-    try {
-      expect(() => {
-        stop = startMeteringRetention({ metering: { pruneFinishedOlderThan }, retentionDays: 30, openChannelBuyers: () => [], liveSessionIds: () => [], onPass });
-      }).not.toThrow();
-      vi.advanceTimersByTime(DAY_MS);
-      expect(pruneFinishedOlderThan).toHaveBeenCalledTimes(2);
-      expect(onPass.mock.calls).toEqual([['database is locked'], [null]]);
-    } finally {
-      stop?.();
-    }
+    const stop = startMeteringRetention({
+      metering: { pruneFinishedSessions }, retentionDays: 30, openChannelBuyers: () => [], liveSessionIds: () => [],
+      channelHistoryStart: () => 5, onPass,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pruneFinishedSessions).toHaveBeenLastCalledWith(expect.objectContaining({ olderThanMs: NOW - 30 * DAY_MS, channelHistoryStartMs: 5 }));
+    expect(onPass).toHaveBeenLastCalledWith({ reason: 'prune', error: 'database is locked' });
+
+    await vi.advanceTimersByTimeAsync(DAY_MS);
+    expect(pruneFinishedSessions).toHaveBeenLastCalledWith(expect.objectContaining({ olderThanMs: NOW - 29 * DAY_MS }));
+    expect(onPass).toHaveBeenLastCalledWith(expect.objectContaining({ reason: 'channel-history' }));
+
+    await vi.advanceTimersByTimeAsync(DAY_MS);
+    expect(onPass).toHaveBeenLastCalledWith(null);
+
+    stop();
+    await vi.advanceTimersByTimeAsync(DAY_MS);
+    expect(pruneFinishedSessions).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -214,12 +237,34 @@ describe('AntseedNode metering retention', () => {
     _channelStore: ChannelStore | null;
     _startMeteringRetention(dataDir: string): void;
     _stopMeteringRetention: (() => void) | null;
-    meteringRetentionFailure: MeteringRetentionFailure | null;
   };
 
   let dataDir: string;
-  beforeEach(() => { dataDir = mkdtempSync(join(tmpdir(), 'metering-retention-')); });
-  afterEach(() => { rmSync(dataDir, { recursive: true, force: true }); });
+  let storage: MeteringStorage;
+  let stop: (() => void) | null;
+  beforeEach(() => {
+    dataDir = mkdtempSync(join(tmpdir(), 'metering-retention-'));
+    storage = new MeteringStorage(':memory:');
+    stop = null;
+  });
+  afterEach(() => {
+    stop?.();
+    storage.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  /** Start retention on a node with `storage`, and wait for its first pass. */
+  async function firstPass(channels: ChannelStore | null = null, dir = dataDir, metering: MeteringStorage | null = storage): Promise<MeteringRetentionStatus | null> {
+    const node = new AntseedNode({ role: 'seller', meteringRetentionDays: 30 });
+    const internals = node as unknown as RetentionInternals;
+    internals._metering = metering;
+    internals._channelStore = channels;
+    const reported = new Promise<MeteringRetentionStatus>((resolve) => { node.on('metering:retention', resolve); });
+    internals._startMeteringRetention(dir);
+    stop = internals._stopMeteringRetention;
+    expect(await reported).toEqual(node.meteringRetention);
+    return node.meteringRetention;
+  }
 
   function sellerChannel(sessionByte: string, peerId: string, overrides: Partial<StoredChannel> = {}): StoredChannel {
     const now = Date.now();
@@ -233,21 +278,21 @@ describe('AntseedNode metering retention', () => {
     };
   }
 
-  function seedOld(storage: MeteringStorage, name: string, buyer: string): void {
+  function seedOld(name: string, buyer: string): void {
     const now = Date.now();
     seed(storage, name, buyer, now - 40 * DAY_MS, now - 41 * DAY_MS);
   }
 
-  it('keeps the records of buyers whose seller channel has not ended, a timed-out one still awaiting its close included', () => {
-    const storage = new MeteringStorage(':memory:');
+  /** A channel that ended long ago: the store knows of channels since then. */
+  const settledLongAgo = () => sellerChannel('a0', 'buyer-long-ago', {
+    status: CHANNEL_STATUS.SETTLED, settledAt: Date.now() - 90 * DAY_MS, settledAmount: '0', createdAt: Date.now() - 100 * DAY_MS,
+  });
+
+  it('keeps the records of buyers whose seller channel has not ended, a timed-out one still awaiting its close included', async () => {
     const channels = new ChannelStore(join(dataDir, 'payments'));
-    const node = new AntseedNode({ role: 'seller', meteringRetentionDays: 30 }) as unknown as RetentionInternals;
     try {
-      seedOld(storage, 'done', 'buyer-done');
-      seedOld(storage, 'paid', 'buyer-paid');
-      seedOld(storage, 'video', 'buyer-video');
-      seedOld(storage, 'timeout', 'buyer-timeout');
-      seedOld(storage, 'ended', 'buyer-ended');
+      for (const name of ['done', 'paid', 'video', 'timeout', 'ended']) seedOld(name, `buyer-${name}`);
+      channels.upsertChannel(settledLongAgo());
       channels.upsertChannel(sellerChannel('a1', 'buyer-paid'));
       channels.upsertChannel(sellerChannel('a2', 'buyer-video', { channelKind: CHANNEL_KIND.ONE_OFF }));
       channels.upsertChannel(sellerChannel('a3', 'buyer-timeout'));
@@ -258,93 +303,48 @@ describe('AntseedNode metering retention', () => {
       channels.updateChannelStatus('0x' + 'a4'.repeat(32), CHANNEL_STATUS.TIMEOUT, '0');
       channels.upsertChannel(sellerChannel('a5', 'buyer-done', { status: CHANNEL_STATUS.SETTLED, settledAt: Date.now(), settledAmount: '0' }));
 
-      node._metering = storage;
-      node._channelStore = channels;
-      node._startMeteringRetention(dataDir);
-
-      expect(node.meteringRetentionFailure).toBeNull();
-      expect(left(storage, 'done').session).toBe(false);
-      expect(left(storage, 'ended').session).toBe(false);
-      expect(left(storage, 'paid').session).toBe(true);
-      expect(left(storage, 'video').session).toBe(true);
-      expect(left(storage, 'timeout').session).toBe(true);
+      expect(await firstPass(channels)).toEqual({ state: 'ok', failure: null });
+      const kept = ['done', 'paid', 'video', 'timeout', 'ended'].filter((name) => left(storage, name).session);
+      expect(kept).toEqual(['paid', 'video', 'timeout']);
     } finally {
-      node._stopMeteringRetention?.();
+      stop?.();
       channels.close();
-      storage.close();
     }
   });
 
-  it('runs with payments off, reading the channels of an earlier paid run from the local store', () => {
-    const storage = new MeteringStorage(':memory:');
+  it('runs with payments off, reading the channels of an earlier paid run from the local store', async () => {
     const earlier = new ChannelStore(join(dataDir, 'payments'));
+    earlier.upsertChannel(settledLongAgo());
     earlier.upsertChannel(sellerChannel('b1', 'buyer-paid'));
     earlier.close();
-    const node = new AntseedNode({ role: 'seller', meteringRetentionDays: 30 }) as unknown as RetentionInternals;
-    try {
-      seedOld(storage, 'done', 'buyer-done');
-      seedOld(storage, 'paid', 'buyer-paid');
-      node._metering = storage;
-      node._startMeteringRetention(dataDir);
+    seedOld('done', 'buyer-done');
+    seedOld('paid', 'buyer-paid');
 
-      expect(node.meteringRetentionFailure).toBeNull();
-      expect(left(storage, 'done').session).toBe(false);
+    expect(await firstPass()).toEqual({ state: 'ok', failure: null });
+    expect(left(storage, 'done').session).toBe(false);
+    expect(left(storage, 'paid').session).toBe(true);
+  });
+
+  it('keeps paid sessions when the channel store is missing, also once a new one took its place', async () => {
+    seedOld('paid', 'buyer-paid');
+    for (const run of ['the store is created', 'the store from the last run is there']) {
+      expect(await firstPass(), run).toMatchObject({ state: 'failed', failure: { reason: 'channel-history' } });
       expect(left(storage, 'paid').session).toBe(true);
-    } finally {
-      node._stopMeteringRetention?.();
-      storage.close();
+      stop?.();
     }
   });
 
-  it('keeps everything without a retention setting, or when the channel store cannot be opened', () => {
-    const storage = new MeteringStorage(':memory:');
-    try {
-      seedOld(storage, 'done', 'buyer-done');
-      const unset = new AntseedNode({ role: 'seller' }) as unknown as RetentionInternals;
-      unset._metering = storage;
-      unset._startMeteringRetention(dataDir);
-      // A file where the data directory should be: the payments store cannot be created under it.
-      const blocked = join(dataDir, 'blocked');
-      writeFileSync(blocked, '');
-      const noStore = new AntseedNode({ role: 'seller', meteringRetentionDays: 30 }) as unknown as RetentionInternals;
-      noStore._metering = storage;
-      noStore._startMeteringRetention(blocked);
-      expect(left(storage, 'done').session).toBe(true);
-      expect(unset.meteringRetentionFailure).toBeNull();
-      expect(noStore.meteringRetentionFailure).toMatchObject({ reason: 'channel-store' });
-
-      const noMetering = new AntseedNode({ role: 'seller', meteringRetentionDays: 30 }) as unknown as RetentionInternals;
-      noMetering._startMeteringRetention(dataDir);
-      expect(noMetering.meteringRetentionFailure).toMatchObject({ reason: 'metering-store' });
-    } finally {
-      storage.close();
-    }
-  });
-
-  it('reports a pass that fails, on start and later, until one succeeds', () => {
-    vi.useFakeTimers();
-    const node = new AntseedNode({ role: 'seller', meteringRetentionDays: 30 });
-    const internals = node as unknown as RetentionInternals;
-    const zero = { eventsDeleted: 0, receiptsDeleted: 0, verificationsDeleted: 0, sessionsDeleted: 0 };
-    const pruneFinishedOlderThan = vi.fn().mockImplementation(() => { throw new Error('database or disk is full'); });
-    const reported: MeteringRetentionFailure[] = [];
-    node.on('metering:retention-failed', (failure: MeteringRetentionFailure) => reported.push(failure));
-    const full = { reason: 'prune', error: 'database or disk is full' };
-    try {
-      internals._metering = { pruneFinishedOlderThan } as unknown as MeteringStorage;
-      internals._startMeteringRetention(dataDir);
-      expect(node.meteringRetentionFailure).toEqual(full);
-
-      vi.advanceTimersByTime(DAY_MS);
-      expect(reported).toEqual([full, full]);
-
-      pruneFinishedOlderThan.mockReturnValue(zero);
-      vi.advanceTimersByTime(DAY_MS);
-      expect(node.meteringRetentionFailure).toBeNull();
-      expect(reported).toHaveLength(2);
-    } finally {
-      internals._stopMeteringRetention?.();
-      vi.useRealTimers();
-    }
+  it('keeps everything without a retention setting, or when a store cannot be opened', async () => {
+    seedOld('done', 'buyer-done');
+    const unset = new AntseedNode({ role: 'seller' });
+    (unset as unknown as RetentionInternals)._metering = storage;
+    (unset as unknown as RetentionInternals)._startMeteringRetention(dataDir);
+    expect(unset.meteringRetention).toBeNull();
+    // A file where the data directory should be: the payments store cannot be created under it.
+    const blocked = join(dataDir, 'blocked');
+    writeFileSync(blocked, '');
+    expect(await firstPass(null, blocked)).toMatchObject({ state: 'failed', failure: { reason: 'channel-store' } });
+    expect(await firstPass(null, dataDir, null)).toMatchObject({ state: 'failed', failure: { reason: 'metering-store' } });
+    expect(left(storage, 'done').session).toBe(true);
   });
 });

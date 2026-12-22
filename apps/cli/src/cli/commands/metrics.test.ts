@@ -131,6 +131,10 @@ function insertRequest(storage: MeteringStorage, id: string, timestamp: number):
   });
 }
 
+function pruneOlderThan(storage: MeteringStorage, olderThanMs: number) {
+  return storage.pruneFinishedSessions({ olderThanMs, keepBuyerPeerIds: () => [], liveSessionIds: () => [], channelHistoryStartMs: 0 });
+}
+
 /** The seller's cumulative metering metrics, scraped as Prometheus would. */
 async function scrapeTotals(dataDir: string): Promise<Record<string, number>> {
   const body = await collectMetrics({ role: 'seller' }, dataDir, join(dataDir, 'config.json'));
@@ -164,11 +168,11 @@ test('seller totals do not change when retention prunes the ledger, for a runnin
     assert.deepEqual(await scrapeTotals(dataDir), totalsOf(4));
 
     // No new request between the scrapes, only pruning.
-    assert.equal(writer.pruneFinishedOlderThan(now - 30 * DAY).sessionsDeleted, 3);
+    assert.equal((await pruneOlderThan(writer, now - 30 * DAY)).sessionsDeleted, 3);
     assert.deepEqual(await scrapeTotals(dataDir), totalsOf(4));
 
     // The newest record goes too, below the exporter's cursor.
-    writer.pruneFinishedOlderThan(now - DAY);
+    await pruneOlderThan(writer, now - DAY);
     assert.deepEqual(await scrapeTotals(dataDir), totalsOf(4));
 
     // New rows reuse the rowids of the pruned ones.
@@ -177,29 +181,38 @@ test('seller totals do not change when retention prunes the ledger, for a runnin
 
     // Records inserted and pruned between two scrapes still count.
     insertRequest(writer, 'unseen', now - 40 * DAY);
-    writer.pruneFinishedOlderThan(now - 30 * DAY);
+    await pruneOlderThan(writer, now - 30 * DAY);
     assert.deepEqual(await scrapeTotals(dataDir), totalsOf(11));
+
+    // The row at the exporter's cursor goes, its rowid is given out again and pruned again, and a higher one stays.
+    insertRequest(writer, 'cursor', now - 40 * DAY);
+    assert.deepEqual(await scrapeTotals(dataDir), totalsOf(12));
+    await pruneOlderThan(writer, now - 30 * DAY);
+    insertRequest(writer, 'reused', now - 40 * DAY);
+    insertRequest(writer, 'higher', now - 2 * DAY);
+    await pruneOlderThan(writer, now - 30 * DAY);
+    assert.deepEqual(await scrapeTotals(dataDir), totalsOf(14));
 
     // An exporter that starts now has seen none of the pruned records (the path is what it remembers).
     writer.close();
     const moved = join(dir, 'moved');
     renameSync(dataDir, moved);
     writer = new MeteringStorage(join(moved, 'metering.db'));
-    assert.deepEqual(await scrapeTotals(moved), totalsOf(11));
+    assert.deepEqual(await scrapeTotals(moved), totalsOf(14));
   } finally {
     writer.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('advanceMeteringTotals counts records pruned while it is still reading the ledger', () => {
+test('advanceMeteringTotals counts records pruned while it is still reading the ledger', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'antseed-metrics-'));
   const path = join(dir, 'metering.db');
   const writer = new MeteringStorage(path);
   try {
     const now = Date.now();
-    for (let i = 0; i < 4; i += 1) insertEvent(writer, `old${i}`, now - 40 * DAY, 10);
-    for (let i = 0; i < 2; i += 1) insertEvent(writer, `new${i}`, now, 10);
+    for (let i = 0; i < 4; i += 1) insertRequest(writer, `old${i}`, now - 40 * DAY);
+    for (let i = 0; i < 2; i += 1) insertRequest(writer, `new${i}`, now);
     const reader = new MeteringStorage(path, { readonly: true });
     try {
       assert.equal(advanceMeteringTotals(path, reader, 2).caughtUp, false);
@@ -207,10 +220,10 @@ test('advanceMeteringTotals counts records pruned while it is still reading the 
       reader.close();
     }
     // Two of the four were read, two were not.
-    writer.pruneFinishedOlderThan(now - 30 * DAY);
+    await pruneOlderThan(writer, now - 30 * DAY);
     const totals = caughtUpTotals(path);
     assert.equal(totals.events.requests, 6);
-    assert.equal(totals.events.totalTokens, 60);
+    assert.equal(totals.events.totalTokens, 600);
   } finally {
     writer.close();
     rmSync(dir, { recursive: true, force: true });

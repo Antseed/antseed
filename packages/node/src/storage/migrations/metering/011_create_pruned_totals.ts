@@ -12,6 +12,7 @@ export const migration: Migration = {
       CREATE TABLE IF NOT EXISTS pruned_totals (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         revision INTEGER NOT NULL,
+        generation INTEGER NOT NULL,
         requests INTEGER NOT NULL,
         total_tokens INTEGER NOT NULL,
         input_tokens INTEGER NOT NULL,

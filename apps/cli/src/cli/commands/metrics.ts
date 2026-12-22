@@ -352,16 +352,16 @@ async function addSellerMetrics(samples: MetricSample[], baseLabels: Record<stri
     const metering = new MeteringStorage(meteringPath, { readonly: true });
     try {
       // One snapshot, so records pruned meanwhile are counted once: as records or as pruned totals.
-      const { totals, sessionsTotal } = metering.readSnapshot(() => ({
+      const { totals, sessionsLeft } = metering.readSnapshot(() => ({
         totals: advanceMeteringTotals(meteringPath, metering),
-        sessionsTotal: metering.getPrunedTotals().sessions + metering.getSessionSummary(0, Date.now() + DAY_MS).channelCount,
+        sessionsLeft: metering.getSessionSummary(0, Date.now() + DAY_MS).channelCount,
       }));
       const today = Math.floor(Date.now() / DAY_MS);
       const todayEvents = totals.eventDays.get(today);
       const todaySessions = metering.getSessionSummary(dayStart, Date.now() + DAY_MS);
 
       addSample(samples, sellerLabels, { name: 'antseed_seller_metering_backfill_complete', help: 'Whether the exporter has read the whole metering ledger; metering totals are only reported once it has.', type: 'gauge', value: totals.caughtUp ? 1 : 0 });
-      addSample(samples, sellerLabels, { name: 'antseed_seller_sessions_total', help: 'Seller metering session count.', type: 'counter', value: sessionsTotal });
+      addSample(samples, sellerLabels, { name: 'antseed_seller_sessions_total', help: 'Seller metering session count.', type: 'counter', value: totals.pruned.sessions + sessionsLeft });
       addSample(samples, sellerLabels, { name: 'antseed_seller_sessions_today', help: 'Seller metering session count since UTC day start.', type: 'gauge', value: todaySessions.channelCount });
       if (totals.caughtUp) {
         addSample(samples, sellerLabels, { name: 'antseed_seller_metering_requests_total', help: 'Seller metering event request count.', type: 'counter', value: totals.events.requests });
@@ -402,8 +402,8 @@ interface MeteringTotals {
   eventsCheckpoint: string | null;
   receiptsCheckpoint: string | null;
   receiptsCursor: number;
-  /** `PrunedTotals.revision` these totals account for. */
-  prunedRevision: number;
+  /** The pruned totals these totals account for. */
+  pruned: PrunedTotals;
   events: EventTotals;
   receiptCents: number;
   eventDays: Map<number, EventTotals>;
@@ -421,7 +421,7 @@ function initialMeteringTotals(fileIdentity: string, pruned: PrunedTotals): Mete
     eventsCheckpoint: null,
     receiptsCheckpoint: null,
     receiptsCursor: 0,
-    prunedRevision: pruned.revision,
+    pruned,
     events: {
       requests: pruned.requests,
       totalTokens: pruned.totalTokens,
@@ -451,7 +451,7 @@ export function advanceMeteringTotals(path: string, metering: MeteringStorage, r
     totals = initialMeteringTotals(fileIdentity, pruned);
     meteringTotalsByPath.set(path, totals);
   }
-  totals.prunedRevision = pruned.revision;
+  totals.pruned = pruned;
   const max = metering.getMaxRowids();
 
   const events = metering.summarizeEventsAfter(totals.eventsCursor, rowsPerScrape);
@@ -503,10 +503,14 @@ function ledgerChanged(totals: MeteringTotals, fileIdentity: string, metering: M
     || (current.receiptId !== null && current.receiptId !== totals.receiptsCheckpoint);
 }
 
-/** Records were pruned since the last read that these totals may not have counted, being past a cursor. */
+/**
+ * Records were pruned since the last read that these totals may not have
+ * counted: past a cursor, or under rowids given out again since.
+ */
 function prunedUnread(totals: MeteringTotals, pruned: PrunedTotals): boolean {
-  return pruned.revision !== totals.prunedRevision
-    && (pruned.maxEventRowid > totals.eventsCursor || pruned.maxReceiptRowid > totals.receiptsCursor);
+  return pruned.generation !== totals.pruned.generation
+    || (pruned.revision !== totals.pruned.revision
+      && (pruned.maxEventRowid > totals.eventsCursor || pruned.maxReceiptRowid > totals.receiptsCursor));
 }
 
 export async function collectMetrics(options: MetricsOptions, dataDir: string, configPath: string): Promise<string> {

@@ -31,7 +31,7 @@ import {
   type Provider,
   type Prover,
   type ConfigField,
-  type MeteringRetentionFailure,
+  type MeteringRetentionStatus,
   type ReserveFailure,
   type SweepRelayFailure,
   resolveChainConfig,
@@ -1238,14 +1238,17 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           console.log(chalk.dim(`  Verifiers advertised: ${requestedVerifierIds.join(', ')}`))
         }
         if (meteringRetentionDays !== undefined) {
-          const failure = node.meteringRetentionFailure
-          const line = `  ${meteringRetentionLine(meteringRetentionDays, failure)}`
-          if (failure) console.warn(chalk.yellow(line))
-          else console.log(chalk.dim(line))
-          // A pass runs once a day, so this repeats at most daily.
-          node.on('metering:retention-failed', (later: MeteringRetentionFailure) => {
-            console.warn(chalk.yellow(meteringRetentionLine(meteringRetentionDays, later)))
-          })
+          let working = false
+          // A pass ends once a day, so a warning repeats at most daily; success is said once.
+          const report = (status: MeteringRetentionStatus | null) => {
+            if (!status || status.state === 'pending' || (status.state === 'ok' && working)) return
+            working = status.state === 'ok'
+            const line = `  ${meteringRetentionLine(meteringRetentionDays, status.failure)}`
+            if (status.failure) console.warn(chalk.yellow(line))
+            else console.log(chalk.dim(line))
+          }
+          report(node.meteringRetention)
+          node.on('metering:retention', report)
         }
       } catch (err) {
         nodeSpinner.fail(chalk.red(`Failed to start seeding: ${(err as Error).message}`))

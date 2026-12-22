@@ -4,7 +4,7 @@ import { meteringRetentionLine } from './metering-retention.js'
 
 test('meteringRetentionLine claims the retention period only when nothing failed', () => {
   assert.match(meteringRetentionLine(30, null), /kept 30 day\(s\)/)
-  for (const reason of ['metering-store', 'channel-store', 'prune'] as const) {
+  for (const reason of ['metering-store', 'channel-store', 'channel-history', 'prune'] as const) {
     assert.doesNotMatch(meteringRetentionLine(30, { reason, error: 'x' }), /kept 30 day/)
   }
 })

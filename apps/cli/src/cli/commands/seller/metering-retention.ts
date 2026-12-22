@@ -9,6 +9,8 @@ export function meteringRetentionLine(retentionDays: number, failure: MeteringRe
       return `metering retention is set but not running: the metering store could not be opened (${detail})`
     case 'channel-store':
       return `metering retention is set but not running: the local payment channel store could not be opened, so all metering records are kept (${detail})`
+    case 'channel-history':
+      return `metering retention kept paid records older than ${retentionDays} day(s): the local payment channel store does not go back that far (${detail})`
     case 'prune':
       return `metering retention could not delete records older than ${retentionDays} day(s), so they are kept; it tries again in a day (${detail})`
   }
