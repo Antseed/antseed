@@ -103,6 +103,22 @@ function createJsonRpcProvider(url: string, network?: Network, opts?: object): J
   return new JsonRpcProvider(request, network, opts);
 }
 
+export interface BaseEvmClientOptions {
+  /**
+   * How long ethers shares identical reads (`eth_blockNumber`, `eth_getLogs`, `eth_call`, ...), in
+   * milliseconds; ethers' default is 250. `-1` turns the cache off, for a client that reads the chain
+   * before and right after its own transaction: the second read, if identical and within 250 ms of the
+   * first, is otherwise answered from the first one and misses the transaction's events.
+   */
+  cacheTimeout?: number;
+  /**
+   * Longest a write waits for its transaction to mine, in milliseconds, before it throws
+   * `ReceiptWaitTimeoutError`. Unset (the default) waits until it mines, is dropped or reverts, as
+   * a buyer or seller payment must; a periodic job sets it so one stuck transaction cannot hang it.
+   */
+  receiptWaitLimitMs?: number;
+}
+
 /** An answer from the chain itself, which another backend would give too, rather than a failed request. */
 function isChainAnswer(err: unknown): boolean {
   return isError(err, 'CALL_EXCEPTION')
@@ -195,11 +211,17 @@ export class StaggeredFallbackProvider extends FallbackProvider {
     return this._chainId;
   }
 
+  /**
+   * The chain the backend's endpoint answers for. A backend built with a static network answers
+   * `getNetwork()` from its configuration without asking, so a JSON-RPC backend is asked directly.
+   */
   private _backendChainId(provider: AbstractProvider): Promise<bigint> {
     this._backendChainIds ??= new Map();
     let chainId = this._backendChainIds.get(provider);
     if (!chainId) {
-      const read = provider.getNetwork().then((network) => network.chainId);
+      const read = provider instanceof JsonRpcProvider
+        ? provider.send('eth_chainId', []).then((id: string) => getBigInt(id))
+        : provider.getNetwork().then((network) => network.chainId);
       read.catch(() => { if (this._backendChainIds?.get(provider) === read) this._backendChainIds.delete(provider); });
       this._backendChainIds.set(provider, read);
       chainId = read;
@@ -208,9 +230,15 @@ export class StaggeredFallbackProvider extends FallbackProvider {
   }
 }
 
-function buildProvider(rpcUrl: string, fallbackRpcUrls?: string[], evmChainId?: number): AbstractProvider {
+function buildProvider(
+  rpcUrl: string, fallbackRpcUrls?: string[], evmChainId?: number, options: BaseEvmClientOptions = {},
+): AbstractProvider {
   const network = evmChainId ? Network.from(evmChainId) : undefined;
-  const opts = { batchMaxCount: 1, staticNetwork: network ? true : undefined };
+  const opts = {
+    batchMaxCount: 1,
+    staticNetwork: network ? true : undefined,
+    ...(options.cacheTimeout === undefined ? {} : { cacheTimeout: options.cacheTimeout }),
+  };
   if (!fallbackRpcUrls || fallbackRpcUrls.length === 0) {
     return createJsonRpcProvider(rpcUrl, network, opts);
   }
@@ -221,7 +249,11 @@ function buildProvider(rpcUrl: string, fallbackRpcUrls?: string[], evmChainId?: 
     stallTimeout: FALLBACK_STALL_TIMEOUT_MS,
     weight: 1,
   }));
-  return new StaggeredFallbackProvider(configs, network, { quorum: 1 });
+  // The fallback provider has a read cache of its own, in front of its backends': disable both.
+  return new StaggeredFallbackProvider(configs, network, {
+    quorum: 1,
+    ...(options.cacheTimeout === undefined ? {} : { cacheTimeout: options.cacheTimeout }),
+  });
 }
 
 function revertError(receipt: TransactionReceipt): CallExceptionError {
@@ -231,6 +263,19 @@ function revertError(receipt: TransactionReceipt): CallExceptionError {
     transaction: { to: receipt.to, from: receipt.from, data: '' },
     receipt,
   });
+}
+
+/**
+ * A sent transaction that was not mined within the client's receipt wait limit
+ * (`receiptWaitLimitMs`). It may still mine: callers must not send the same
+ * operation again while the wallet has a pending transaction.
+ */
+export class ReceiptWaitTimeoutError extends Error {
+  readonly code = 'TIMEOUT';
+  constructor(readonly hashes: readonly string[], readonly waitedMs: number) {
+    super(`transaction ${hashes.at(-1)} was sent but not mined within ${Math.round(waitedMs / 1_000)} s`);
+    this.name = 'ReceiptWaitTimeoutError';
+  }
 }
 
 export const ERC20_ABI = [
@@ -245,6 +290,11 @@ export const ERC20_ABI = [
  *  whose actual gas is even a hair above the estimate reverts with OOG. */
 const GAS_BUFFER_NUMERATOR = 130n;
 const GAS_BUFFER_DENOMINATOR = 100n;
+
+/** The gas limit a write is sent with: `eth_estimateGas` plus the 30% buffer. */
+export function bufferedGasLimit(estimated: bigint): bigint {
+  return (estimated * GAS_BUFFER_NUMERATOR) / GAS_BUFFER_DENOMINATOR;
+}
 
 /** Tip used when no RPC reports one: about a normal Base tip (0.001 gwei), not ethers' 1 gwei fallback. */
 export const DEFAULT_PRIORITY_FEE_WEI = 1_000_000n;
@@ -268,11 +318,15 @@ export abstract class BaseEvmClient {
   protected _provider: AbstractProvider;
   protected readonly _contractAddress: string;
   private readonly _nonceScope: string;
+  private readonly _receiptWaitLimitMs: number | null;
 
-  constructor(rpcUrl: string, contractAddress: string, fallbackRpcUrls?: string[], evmChainId?: number) {
-    this._provider = buildProvider(rpcUrl, fallbackRpcUrls, evmChainId);
+  constructor(
+    rpcUrl: string, contractAddress: string, fallbackRpcUrls?: string[], evmChainId?: number, options?: BaseEvmClientOptions,
+  ) {
+    this._provider = buildProvider(rpcUrl, fallbackRpcUrls, evmChainId, options);
     this._contractAddress = contractAddress;
     this._nonceScope = evmChainId ? `chain:${evmChainId}` : `rpc:${rpcUrl}`;
+    this._receiptWaitLimitMs = options?.receiptWaitLimitMs ?? null;
   }
 
   get provider(): AbstractProvider { return this._provider; }
@@ -373,9 +427,13 @@ export abstract class BaseEvmClient {
     speedUp?: () => Promise<Pick<TransactionResponse, 'hash'> | null>,
   ): Promise<TransactionReceipt> {
     const hashes = [tx.hash];
-    let lastSentAt = Date.now();
+    const startedAt = Date.now();
+    let lastSentAt = startedAt;
     let speedUps = 0;
     for (let poll = 1; ; poll += 1) {
+      if (this._receiptWaitLimitMs !== null && poll > 1 && Date.now() - startedAt >= this._receiptWaitLimitMs) {
+        throw new ReceiptWaitTimeoutError(hashes, Date.now() - startedAt);
+      }
       try {
         for (const hash of hashes) {
           const receipt = await this._provider.getTransactionReceipt(hash);
@@ -514,7 +572,7 @@ export abstract class BaseEvmClient {
     return this._sendWithNonce(signerAddress, async (nonce) => {
       populated.nonce = nonce;
       const estimated = await connected.estimateGas(populated);
-      populated.gasLimit = (estimated * GAS_BUFFER_NUMERATOR) / GAS_BUFFER_DENOMINATOR;
+      populated.gasLimit = bufferedGasLimit(estimated);
       if (populated.maxFeePerGas == null && populated.gasPrice == null) Object.assign(populated, await this._feeFields());
       return connected.sendTransaction(populated);
     }, owner);

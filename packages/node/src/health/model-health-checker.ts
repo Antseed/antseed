@@ -1,7 +1,7 @@
 import type { ServiceHealth, ServiceHealthReason, ServiceHealthSource, ServiceHealthState } from '../discovery/peer-metadata.js';
 import { serviceHealthOf } from '../discovery/peer-metadata.js';
-import type { Provider, ServiceHealthStatus, UpstreamAccountStatus } from '../interfaces/seller-provider.js';
-import type { SerializedHttpRequest } from '../types/http.js';
+import { PROVIDER_BUSY_HEADER, type Provider, type ServiceHealthStatus, type UpstreamAccountStatus } from '../interfaces/seller-provider.js';
+import type { SerializedHttpRequest, SerializedHttpResponse } from '../types/http.js';
 import { isAudioSpeechProtocol, isNativeVideoProtocol, isRoutingProtocol, type ServiceApiProtocol } from '../types/service-api.js';
 import { debugLog, debugWarn, isContentFreeLogging, upstreamErrorCode } from '../utils/debug.js';
 import { isLiveResponseOutOfCredit, isUpstreamOutOfCredit } from './upstream-credit.js';
@@ -481,12 +481,13 @@ export class ModelHealthChecker {
       }
       const request = buildHealthProbeRequest(service, protocol);
       const response = await withTimeout(
-        probeProvider.handleRequest(request),
+        probeProvider.handleHealthProbe ? probeProvider.handleHealthProbe(request) : probeProvider.handleRequest(request),
         this._probeTimeoutMs,
         `health probe for ${service} timed out after ${this._probeTimeoutMs}ms`,
       );
       state.lastStatusCode = response.statusCode;
-      outcome = classifyProbeStatus(response.statusCode);
+      // Too busy to run it (every slot for the service taken): says nothing about the model.
+      outcome = isBusyAnswer(response) ? 'inconclusive' : classifyProbeStatus(response.statusCode);
       reason = reasonForStatus(response.statusCode);
       // Classified on the body itself, not the 200-byte summary: a billing code can follow a long message.
       if (outcome !== 'healthy') errorText = decodeBody(response.body, 16_384);
@@ -561,7 +562,10 @@ export class ModelHealthChecker {
       }
       const outOfCredit = isLiveResponseOutOfCredit(statusCode, body);
       // A 429 says the provider (often the seller's own concurrency limit) is busy, not broken.
-      if (billable && (statusCode !== 429 || outOfCredit)) {
+      // A 401 or 403 can be the buyer's request (an input the upstream refuses to fetch or allow);
+      // when the provider checks its own key and models, that check tells a broken key instead.
+      const refusedRequest = (statusCode === 401 || statusCode === 403) && hasFreeCheck(target.provider, target.probeProvider);
+      if (billable && (outOfCredit || (statusCode !== 429 && !refusedRequest))) {
         this._recordLiveFailure(target.provider, service, outOfCredit ? 'out_of_credit' : reasonForStatus(statusCode), statusCode, `HTTP ${statusCode} on a buyer request`);
       }
     }
@@ -823,9 +827,9 @@ function resolveProbeProtocol(provider: Provider, service: string): ServiceApiPr
   return provider.serviceApiProtocols?.[service]?.[0] ?? 'openai-chat-completions';
 }
 
-/** Whether the provider has checks that cost nothing (its account, its model list). */
-function hasFreeCheck(provider?: Provider): boolean {
-  return Boolean(provider?.checkServiceHealth || provider?.checkUpstreamAccount);
+/** Whether any of the providers has checks that cost nothing (its account, its model list). */
+function hasFreeCheck(...providers: Array<Provider | undefined>): boolean {
+  return providers.some((provider) => Boolean(provider?.checkServiceHealth || provider?.checkUpstreamAccount));
 }
 
 export function supportsHealthProbe(protocol: ServiceApiProtocol): boolean {
@@ -909,6 +913,11 @@ export function classifyProbeStatus(statusCode: number): ProbeOutcome {
   }
   if (statusCode >= 500) return 'unhealthy';
   return 'inconclusive';
+}
+
+/** A probe answer the provider marked as busy (PROVIDER_BUSY_HEADER), not failing. */
+function isBusyAnswer(response: SerializedHttpResponse): boolean {
+  return Object.entries(response.headers).some(([name, value]) => name.toLowerCase() === PROVIDER_BUSY_HEADER && value === '1');
 }
 
 function decodeBody(body: Uint8Array, maxBytes: number): string {

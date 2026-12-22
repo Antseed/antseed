@@ -1,5 +1,7 @@
 /* ChatView.module.scss — module-scoped styles for ChatView */
 
+@use '../chat/box-ant';
+
 /* ===================================================================
    Page header
    =================================================================== */
@@ -190,6 +192,14 @@
    Chat layout
    =================================================================== */
 
+.chat-embedded {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
 .chat-container {
   display: flex;
   flex-direction: row;
@@ -232,6 +242,42 @@
     width: 100%;
     margin-left: auto;
     margin-right: auto;
+  }
+}
+
+/* Studio's request status (a real step, the slow-provider note, or "Thinking..."
+   while something covers the ant): one muted line just above the chat box, to
+   the ant's left. In the flow, so it never draws over the messages, and never
+   more than one line, so it never takes their room in a narrow pane. */
+.chat-status-line {
+  container-type: inline-size;
+  margin: 0;
+  padding: 0 box-ant.$ant-status-right 8px 0;
+  overflow: hidden;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-muted);
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The whole slow-provider note where it fits on the line, else its first
+   sentence. The width is the whole note's at the line's size (about 30em in
+   Geist), with room for a wider fallback font. */
+$slow-note-width: 33em;
+
+.chat-status-full {
+  display: none;
+}
+
+@container (min-width: #{$slow-note-width}) {
+  .chat-status-full {
+    display: inline;
+  }
+
+  .chat-status-short {
+    display: none;
   }
 }
 
@@ -842,3 +888,52 @@
 
 /* Calm notice for a request the gateway could not pay for: amber dot, one
    line, text links — no alert box. */
+
+/* The selection a Studio message is about. */
+.chat-context-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 3px 4px 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.chat-context-thumb {
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  object-fit: cover;
+  flex: none;
+}
+
+.chat-context-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-context-remove {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+
+  &:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+}

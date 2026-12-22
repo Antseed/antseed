@@ -1,0 +1,11 @@
+.face { display: flex; flex-direction: column; }
+.letters { display: grid; place-items: center; height: 440px; font-size: 220px; line-height: 1; color: var(--site-text); }
+.pixel { font-family: var(--site-font-pixel); font-variation-settings: 'ELSH' 40; letter-spacing: -9px; }
+.sans { font-family: var(--site-font); font-weight: 500; letter-spacing: -6px; }
+.external { font: 500 14px/20px var(--site-font); }
+.external a { color: var(--site-accent); }
+.external a:hover { color: var(--site-accent); text-decoration: underline; text-underline-offset: 3px; }
+
+@media (max-width: 899px) {
+  .letters { height: 280px; font-size: 140px; }
+}

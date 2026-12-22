@@ -50,6 +50,21 @@ describe('CLI config writer', () => {
     assert.equal(buyerConfig().buyer.maxPricing, undefined);
   });
 
+  it('refreshes buyer peers every minute unless the topology sets the interval', () => {
+    assert.equal(assertCliConfig(buyerConfig(), 'buyer').buyer.peerRefreshIntervalMs, 60_000);
+    assert.equal(assertCliConfig(buyerConfig({ peerRefreshIntervalMs: undefined }), 'buyer').buyer.peerRefreshIntervalMs, 60_000);
+    assert.equal(assertCliConfig(buyerConfig({ peerRefreshIntervalMs: 1_800_000 }), 'buyer').buyer.peerRefreshIntervalMs, 1_800_000);
+  });
+
+  it('writes buyer video download limits only when set', () => {
+    const plain = assertCliConfig(buyerConfig(), 'buyer');
+    assert.equal(Object.hasOwn(plain.buyer, 'maxVideoDownloadBytes'), false);
+    assert.equal(Object.hasOwn(plain.buyer, 'maxVideoDownloads'), false);
+    const custom = assertCliConfig(buyerConfig({ maxVideoDownloadBytes: 8 * 1024 * 1024, maxVideoDownloads: 2 }), 'buyer');
+    assert.equal(custom.buyer.maxVideoDownloadBytes, 8 * 1024 * 1024);
+    assert.equal(custom.buyer.maxVideoDownloads, 2);
+  });
+
   it('refuses default ports and anything that leaves the private network', () => {
     const change = (config, section, patch) => ({ ...config, [section]: { ...config[section], ...patch } });
     const seller = sellerConfig();

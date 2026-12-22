@@ -1,0 +1,6 @@
+// Where the ant peeks over the chat box, shared by the ant and by anything
+// that sits beside it.
+$ant-right: 30px;
+$ant-width: 91px;
+// The right edge of a status to the ant's left, from the chat box's right edge.
+$ant-status-right: $ant-right + $ant-width + 8px;

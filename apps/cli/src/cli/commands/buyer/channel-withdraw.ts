@@ -6,8 +6,10 @@ import { CHANNEL_KIND, CHANNEL_STATUS, readChannelStatesAt, type ChannelChainRec
 import type { AbstractProvider } from 'ethers';
 import { getGlobalOptions } from '../types.js';
 import { loadConfig } from '../../../config/loader.js';
+import { assertBuyerIsAuthorizedWallet } from './authorized-wallet-check.js';
 import {
   createChannelsClient,
+  createDepositsClient,
   formatUsdc,
   loadCryptoContext,
   openChannelStore,
@@ -320,6 +322,7 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
           return;
         }
 
+        await assertBuyerIsAuthorizedWallet(createDepositsClient(config), address, 'request a channel close');
         const txHash = await channelsClient.requestClose(wallet, id);
         await recordOwnTransaction(globalOpts.dataDir, config, channelsClient, address, id, onChain.seller);
         spinner.succeed(chalk.green(`Requested timeout close for ${shortId(id, 18)}`));
@@ -384,6 +387,7 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
         }
 
         const refund = onChain.deposit > onChain.settled ? onChain.deposit - onChain.settled : 0n;
+        await assertBuyerIsAuthorizedWallet(createDepositsClient(config), address, 'withdraw a channel reserve');
         const txHash = await channelsClient.withdraw(wallet, id);
         await recordOwnTransaction(globalOpts.dataDir, config, channelsClient, address, id, onChain.seller);
         spinner.succeed(chalk.green(`Withdrew reserved funds for ${shortId(id, 18)}`));

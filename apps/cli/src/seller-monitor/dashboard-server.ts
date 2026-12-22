@@ -40,6 +40,8 @@ export interface SellerDashboardOptions {
   token?: string
   /** Restart from the dashboard (the one `seller start` serves). */
   restart?: SellerRestartOption
+  /** The seller's own environment: set by `seller start`, which serves this dashboard in its own process. */
+  sellerEnv?: NodeJS.ProcessEnv
   version: string
   host?: string
   port?: number
@@ -150,6 +152,7 @@ export async function startSellerDashboard(options: SellerDashboardOptions): Pro
     ...(options.explorerUrl ? { explorerUrl: options.explorerUrl } : {}),
     ...(options.verificationChecks ? { verificationChecks: options.verificationChecks } : {}),
     ...(options.restart ? { restart: options.restart } : {}),
+    ...(options.sellerEnv ? { sellerEnv: options.sellerEnv } : {}),
     dataDir: () => options.dataDir,
     configPath: () => options.configPath,
     ...(options.env ? { env: options.env } : {}),

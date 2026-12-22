@@ -10,16 +10,23 @@
  *   Multicall3 `aggregate3` call, for an allow-list of caller-independent
  *   views (`BATCHABLE_SELECTORS`).
  * - Chain constants (`eth_chainId`, deployed contract code) are remembered.
- * - An endpoint that answers 429 / JSON-RPC -32005 / 5xx / a network error
- *   is skipped for an exponentially growing, jittered period and the call
- *   moves to the next endpoint. When every endpoint is backing off the call
- *   fails at once with `RpcUnavailableError` without touching the network,
- *   so callers serve cached data instead of hammering.
+ * - An endpoint that answers 429 / JSON-RPC -32005 / 5xx / 401 / 403 / 404 /
+ *   a network error is skipped for an exponentially growing, jittered period
+ *   and the call moves to the next endpoint. Any other HTTP error moves the
+ *   call on without the back-off. When every endpoint is backing off the
+ *   call fails at once with `RpcUnavailableError` without touching the
+ *   network, so callers serve cached data instead of hammering.
  * - Requests are paced per endpoint so a burst never exceeds a few per second.
+ * - Errors name the primary by its redacted origin and a fallback by its
+ *   position: a fallback can be a secret, and its origin alone gives it away.
+ * - With a chain id given, a fallback answers only after its `eth_chainId`
+ *   matches; one on another chain backs off for the longest delay. A wrong
+ *   chain's zero balance would otherwise read as the real one.
  */
 import { Interface, JsonRpcProvider, Network, type JsonRpcPayload, type JsonRpcResult } from 'ethers'
-import { withUrlCredentials } from '@antseed/node/payments'
+import { replaceHttpUrls, withUrlCredentials } from '@antseed/node/payments'
 import { recordRpcCall } from './rpc-sources.js'
+import { parseRetryAfter } from './retry-after.js'
 
 export interface RpcTransportResponse {
   status: number
@@ -137,11 +144,19 @@ const BATCHABLE_SELECTORS = (() => {
 
 interface Endpoint {
   url: string
+  /** How errors name the endpoint (see the header). */
+  label: string
+  /** Set once the endpoint's `eth_chainId` matched; the primary needs no check. */
+  chainVerified: boolean
+  chainCheck: Promise<ChainCheck> | null
   failures: number
   openUntil: number
   tokens: number
   refilledAt: number
 }
+
+/** What an endpoint's `eth_chainId` answer says about it. */
+type ChainCheck = 'matched' | 'wrong-chain' | 'probe-failed'
 
 interface QueuedCall {
   payload: JsonRpcPayload
@@ -163,6 +178,7 @@ export class ChainRpcProvider extends JsonRpcProvider {
   private readonly backoffMaxMs: number
   private readonly rps: number
   private readonly multicallAddress: string
+  private readonly expectedChainId: bigint | null
   private readonly inflight = new Map<string, Promise<JsonRpcResult>>()
   private readonly constants = new Map<string, { result: unknown; until: number }>()
   private queue: QueuedCall[] = []
@@ -176,7 +192,7 @@ export class ChainRpcProvider extends JsonRpcProvider {
     super(unique[0], evmChainId ? Network.from(evmChainId) : undefined, { staticNetwork: !!evmChainId, batchMaxCount: 1 })
     this.now = options.now ?? Date.now
     this.rps = options.requestsPerSecond ?? 8
-    this.endpoints = unique.map((url) => ({ url, failures: 0, openUntil: 0, tokens: this.rps, refilledAt: this.now() }))
+    this.endpoints = unique.map((url, index) => ({ url, label: index === 0 ? redact(url) : `RPC fallback ${index}`, chainVerified: index === 0, chainCheck: null, failures: 0, openUntil: 0, tokens: this.rps, refilledAt: this.now() }))
     this.transport = options.transport ?? fetchTransport
     this.random = options.random ?? Math.random
     this.batchWindowMs = options.batchWindowMs === undefined ? 5 : options.batchWindowMs
@@ -186,6 +202,7 @@ export class ChainRpcProvider extends JsonRpcProvider {
     // and a sweep confirmation (two minutes) must outlive it.
     this.backoffMaxMs = options.backoffMaxMs ?? 60_000
     this.multicallAddress = options.multicallAddress ?? MULTICALL3_ADDRESS
+    this.expectedChainId = evmChainId ? BigInt(evmChainId) : null
   }
 
   get urls(): string[] {
@@ -361,45 +378,89 @@ export class ChainRpcProvider extends JsonRpcProvider {
   /** Sends one payload to the first endpoint not backing off, moving on when one throttles or fails. */
   private async transmit(payload: object): Promise<unknown> {
     const body = JSON.stringify(payload)
-    let lastError: Error | null = null
+    /** Why the last endpoint was unusable, and until when it backs off (null: until the provider's own retry time). */
+    let unavailable: { message: string; retryAt: number | null } | null = null
+    /** An endpoint answered but refused this request (e.g. 413 on a large aggregate). */
+    let refusal: string | null = null
     let attempted = false
     for (const endpoint of this.endpoints) {
       if (endpoint.openUntil > this.now()) continue
       attempted = true
       await this.pace(endpoint)
+      // A failed check has already backed the endpoint off, once for all the calls that shared it.
+      const chain = await this.onExpectedChain(endpoint)
+      if (chain !== 'matched') {
+        const detail = chain === 'wrong-chain' ? 'is on another chain' : 'did not answer eth_chainId'
+        unavailable = { message: `${endpoint.label} ${detail}`, retryAt: endpoint.openUntil }
+        continue
+      }
       this.counters.requests++
       let response: RpcTransportResponse
       try {
         response = await this.transport(endpoint.url, body)
       } catch (error) {
-        lastError = error instanceof Error ? error : new Error(String(error))
+        const message = error instanceof Error ? error.message : String(error)
+        unavailable = { message: `${endpoint.label} did not answer: ${replaceHttpUrls(message, () => endpoint.label)}`, retryAt: null }
         this.trip(endpoint, null)
         continue
       }
-      if (response.status === 429 || isRateLimited(response.body)) {
-        this.counters.rateLimited++
-        this.trip(endpoint, response.retryAfterMs ?? null)
-        lastError = new RpcUnavailableError(`${redact(endpoint.url)} is rate limiting requests`, endpoint.openUntil)
+      const { status, body: responseBody, retryAfterMs } = response
+      const rateLimited = status === 429 || isRateLimited(responseBody)
+      if (rateLimited || status >= 500 || status === 401 || status === 403 || status === 404) {
+        if (rateLimited) this.counters.rateLimited++
+        this.trip(endpoint, retryAfterMs ?? null)
+        const detail = rateLimited ? 'is rate limiting requests' : `responded with HTTP ${status}`
+        unavailable = { message: `${endpoint.label} ${detail}`, retryAt: endpoint.openUntil }
         continue
       }
-      if (response.status >= 500 || response.status === 401 || response.status === 403) {
-        this.trip(endpoint, response.retryAfterMs ?? null)
-        lastError = new RpcUnavailableError(`${redact(endpoint.url)} responded with HTTP ${response.status}`, endpoint.openUntil)
+      if (status < 200 || status >= 300) {
+        refusal = `${endpoint.label} responded with HTTP ${status}`
         continue
-      }
-      if (response.status < 200 || response.status >= 300) {
-        throw new Error(`${redact(endpoint.url)} responded with HTTP ${response.status}`)
       }
       endpoint.failures = 0
-      return response.body
+      return responseBody
     }
     if (!attempted) {
       this.counters.shortCircuited++
       const retryAt = this.unavailableUntil
       throw new RpcUnavailableError(`Every RPC endpoint is backing off after errors or rate limits; retrying in ${Math.max(1, Math.ceil((retryAt - this.now()) / 1000))} s.`, retryAt)
     }
-    if (lastError instanceof RpcUnavailableError) throw lastError
-    throw new RpcUnavailableError(lastError?.message ?? 'The RPC endpoints did not answer.', this.unavailableUntil || this.now())
+    // Not RpcUnavailableError: a refused Multicall3 aggregate is then sent as one call each.
+    if (refusal) throw new Error(refusal)
+    throw new RpcUnavailableError(unavailable?.message ?? 'The RPC endpoints did not answer.', unavailable?.retryAt ?? (this.unavailableUntil || this.now()))
+  }
+
+  /**
+   * Whether the endpoint is on the configured chain. Concurrent calls share one check, which backs
+   * the endpoint off once when it fails (the longest delay for another chain); a match is remembered.
+   */
+  private async onExpectedChain(endpoint: Endpoint): Promise<ChainCheck> {
+    if (endpoint.chainVerified || this.expectedChainId === null) return 'matched'
+    const check = endpoint.chainCheck ??= this.probeEndpointChain(endpoint)
+    const chain = await check
+    if (endpoint.chainCheck === check) endpoint.chainCheck = null
+    return chain
+  }
+
+  /** One `eth_chainId` request: remembers a match, backs the endpoint off otherwise. */
+  private async probeEndpointChain(endpoint: Endpoint): Promise<ChainCheck> {
+    this.counters.requests++
+    let retryAfterMs: number | null = null
+    let chain: ChainCheck = 'probe-failed'
+    try {
+      const response = await this.transport(endpoint.url, JSON.stringify({ jsonrpc: '2.0', id: nextInternalId++, method: 'eth_chainId', params: [] }))
+      const result = (response.body as { result?: unknown } | null)?.result
+      if (response.status === 429 || isRateLimited(response.body)) this.counters.rateLimited++
+      retryAfterMs = response.retryAfterMs ?? null
+      if (response.status >= 200 && response.status < 300 && typeof result === 'string') {
+        chain = BigInt(result) === this.expectedChainId ? 'matched' : 'wrong-chain'
+      }
+    } catch {
+      chain = 'probe-failed'
+    }
+    if (chain === 'matched') endpoint.chainVerified = true
+    else this.trip(endpoint, chain === 'wrong-chain' ? this.backoffMaxMs : retryAfterMs)
+    return chain
   }
 
   /** Exponential back-off with "equal jitter": half the delay fixed, half random. */
@@ -458,18 +519,17 @@ export function redact(url: string): string {
 
 /**
  * `text` with every http(s) URL in it passed through `redact`. For error messages that can quote
- * an RPC URL, such as ethers' `info.requestUrl`. A URL runs to the next space, quote or angle bracket.
+ * an RPC URL, such as ethers' `info.requestUrl`. A URL runs to the next space, double quote or angle bracket.
  */
 export function redactUrlsIn(text: string): string {
-  return text.replace(/\bhttps?:\/\/[^\s"'<>`]+/gi, (url) => redact(url))
+  return replaceHttpUrls(text, redact)
 }
 
 function retryAfter(value: string | null | undefined): number | null {
   if (!value) return null
-  const seconds = Number(value)
-  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000)
-  const at = Date.parse(value)
-  return Number.isFinite(at) ? Math.max(0, at - Date.now()) : null
+  const parsed = parseRetryAfter(value)
+  if (!parsed) return null
+  return Math.max(0, parsed.kind === 'seconds' ? parsed.seconds * 1000 : parsed.at - Date.now())
 }
 
 /**

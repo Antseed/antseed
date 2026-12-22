@@ -52,7 +52,7 @@ Everything a seller announces lives under `seller.providers`. Each key is a labe
 | Field | Description |
 |---|---|
 | `plugin` | Plugin name (`openai`, `anthropic`, `local-llm`, …) or an npm package name. Required. |
-| `baseUrl` | Upstream API base URL, without the `/v1` suffix. Passed to the `openai`, `openai-responses`, `local-llm`, `typesafe`, `venice-video`, `fal-video`, `fal-image`, `alibaba-video` and `irp-router` plugins as their `*_BASE_URL` setting, so you don't need to export it separately. |
+| `baseUrl` | Upstream API base URL, without the `/v1` suffix. Passed to the `openai`, `openai-responses`, `local-llm`, `typesafe`, `venice-video`, `fal-video`, `fal-image`, `alibaba-video`, `runware-video`, `runware-image` and `irp-router` plugins as their `*_BASE_URL` setting, so you don't need to export it separately. |
 | `apiKeyEnv` | Name of the environment variable that holds this provider's API key, so two providers on one seller can use different keys. Applies to the `anthropic` plugin and to the same plugins as `baseUrl`, except `openai-responses`, which signs in with the Codex auth file. |
 | `pathRewrite` | Exact request paths to rewrite before forwarding upstream, for example `{ "/v1/chat/completions": "/v4/chat/completions" }`. `openai` plugin only. |
 | `fallbackUpstreams` | Backup upstreams for the same models, tried in order when the main upstream fails. `openai` plugin only. See [Backup upstreams](#backup-upstreams). |
@@ -122,6 +122,8 @@ After an upstream fails for a service, the seller tries it last for that service
 
 Set `cachedInputUsdPerMillion` when your upstream charges less for cache hits. When any seller of a model advertises a cached-input price, buyers count offers of that model that omit it at half their trust score, which can drop them below the buyer's minimum. Free offers are exempt.
 
+The cached-input price must be at most the input price. Buyers skip an offer whose cached input costs more than its input, so the model would get no requests. `antseed seller setup`, the `antseed config seller` commands, `antseed seller settings` and the Gateway Console refuse such a price, and `antseed seller start` warns about one already in the config. Leave `cachedInputUsdPerMillion` out to bill cached input at the input price. A service with its own `pricing` doesn't take the provider's default cached-input price: set it on the service too.
+
 ### Capabilities
 
 Capabilities tell buyers what a service can do. They are hints, not enforced limits, and an omitted field means "unknown".
@@ -133,6 +135,7 @@ Capabilities tell buyers what a service can do. They are hints, not enforced lim
 | `inputs` | string[] | Accepted input modalities: `text`, `image`, `audio`, `video`, `pdf` |
 | `outputs` | string[] | Produced output modalities, same values |
 | `reasoning` | boolean | Supports reasoning effort or extended thinking |
+| `reasoningEfforts` | string[] | Values the service accepts as a request's reasoning effort (`reasoning_effort` on Chat Completions, `reasoning.effort` on Responses, `output_config.effort` on Anthropic Messages), as your upstream's own labels (for example `low`, `medium`, `high`, `max`); at most 32, each 1 to 64 visible ASCII characters with no spaces. List only the levels your upstream documents as its own distinct levels and that you pass on unchanged in its documented reasoning-effort field; do not list words the upstream maps to another level. On Chat Completions and Responses, list `none` if your upstream turns reasoning off with it; on Messages, thinking is turned off with `thinking.type`, so `none` is not a label there. A service that offers more than one format natively lists only the labels that work in each. An empty list means none, and it must be empty when `reasoning` is `false`. Buyers on metadata before v19 see the service without it. The `openai`, `local-llm` and `anthropic` plugins (and the testing-only `claude-code`, `claude-oauth` and `openai-responses`) fill it at seller start from the upstream model listings they read, unless you set it |
 | `toolUse` | boolean | Supports tool calls |
 | `structuredOutput` | boolean | Supports JSON schema responses |
 | `supportedParameters` | string[] | Extra request-body parameters the service accepts, in lowercase snake_case (for example `seed`, `output_format`); at most 32 |
@@ -165,7 +168,7 @@ antseed config seller add-service inference kimi-k2.6 \
 | Option | Description |
 |---|---|
 | `--upstream <model>` | Upstream model ID (defaults to the service ID) |
-| `--input`, `--output`, `--cached <usd>` | Token prices in USD per million tokens |
+| `--input`, `--output`, `--cached <usd>` | Token prices in USD per million tokens. `--cached` is at most `--input`; leave it out to bill cached input at the input price |
 | `--categories <list>` | Comma-separated tags |
 | `--capabilities <json>` | Capabilities object |
 | `--unit-billing-models <json>` | Unit pricing, see [Unit-billed services](/docs/provide/media) |
@@ -198,6 +201,8 @@ Credentials always come from environment variables, never from `config.json`.
 | `fal-video` | fal.ai video models | `FAL_VIDEO_API_KEY` |
 | `fal-image` | fal.ai image models through the OpenAI Images API | `FAL_IMAGE_API_KEY` |
 | `alibaba-video` | Alibaba Cloud Model Studio video models (Wan, HappyHorse) | `ALIBABA_VIDEO_API_KEY` |
+| `runware-video` | Runware video models (Seedance 2.0 and 2.5, Kling 3.0) | `RUNWARE_VIDEO_API_KEY` |
+| `runware-image` | Runware image models through the OpenAI Images API | `RUNWARE_IMAGE_API_KEY` |
 | `irp-router` | Any Inference Routing Protocol router, as an `irp-suggest` routing service (`--base-url`) | `IRP_ROUTER_API_KEY`, optional |
 | `free-model-router` | An `irp-suggest` routing service that ranks free models among a buyer's candidates | None |
 | `claude-code`, `claude-oauth`, `openai-responses` | Subscription credentials, for testing only | Local keychain, OAuth token or Codex auth file |
@@ -462,6 +467,7 @@ Relative paths resolve from the config file's directory. See [Provider plugin AP
 | `payments.crypto.chainId` | `base-mainnet` | `base-mainnet`, `base-sepolia` or `base-local` |
 | `payments.crypto.rpcUrl` | public Base RPC | Your Base JSON-RPC endpoint. See [Base RPC](/docs/buyer-config#base-rpc-url). |
 | `payments.minBudgetPerRequest` | `"10000"` ($0.01) | Minimum USDC per request, in base units |
+| `payments.suggestedReserveAmount` | `"1000000"` ($1.00) | First reserve suggested to a buyer with no channel, in base units. Kept between `payments.minBudgetPerRequest` and $1.00, the contract's default first-sign cap. A seller of small per-request services can suggest less, so a buyer's deposit reaches more sellers; each new channel still costs the seller gas to open and close. |
 | `payments.minSettleDelta` | `"2000"` ($0.002) | Smallest unsettled amount, in base units, for which the idle settle loop sends a transaction. Closing a channel always settles the full amount. `seller start --min-settle-delta 0.002` overrides it in USDC. |
 | `payments.serveWhileClosePending` | `false` | Keep serving channels whose buyer already requested a close on-chain. Work served this way can become uncollectible. |
 | `payments.sellerContract.address` | none | An on-chain seller contract that fronts this peer. Buyers check that your peer address is an operator of the contract. |
@@ -483,4 +489,4 @@ How earnings reach you is covered in [Seller payments](/docs/provide/payments).
 
 ## Environment variables
 
-Environment variables hold secrets and per-run overrides. The seller-relevant ones are `ANTSEED_IDENTITY_HEX`, `ANTSEED_PASSPHRASE`, the plugin credentials above, `ANTSEED_BASE_RPC_URL`, `ANTSEED_SETTLEMENT_IDLE_MS` (idle time before settling, default 10 minutes), `ANTSEED_MAX_UPLOAD_BODY_BYTES` and `ANTSEED_VERIFIER_SDKS`. See [Flags and environment variables](/docs/flags) for the full list.
+Environment variables hold secrets and per-run overrides. The seller-relevant ones are `ANTSEED_IDENTITY_HEX`, `ANTSEED_PASSPHRASE`, the plugin credentials above, `ANTSEED_BASE_RPC_URL`, `ANTSEED_BASE_FALLBACK_RPC_URLS` (comma-separated HTTPS endpoints tried before the config's fallbacks, with HTTP allowed only on loopback), `ANTSEED_SETTLEMENT_IDLE_MS` (idle time before settling, default 10 minutes), `ANTSEED_MAX_UPLOAD_BODY_BYTES` and `ANTSEED_VERIFIER_SDKS`. See [Flags and environment variables](/docs/flags) for the full list.

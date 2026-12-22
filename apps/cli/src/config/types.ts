@@ -306,6 +306,11 @@ export interface SellerCLIConfig {
    */
   maxInboundConnectionsPerIp?: number;
   /**
+   * Metadata (discovery) requests answered per IP per minute. Raise it, or set 0 for no limit, when
+   * every buyer reaches this seller through one address. Default: 60.
+   */
+  metadataRequestsPerIpPerMinute?: number;
+  /**
    * Announce each provider by an ID instead of its plugin name, so buyers don't see which
    * plugin (and upstream) serves a model. Default: false while older buyers, which refuse a
    * pinned request naming a provider the peer doesn't announce, are still in use.
@@ -382,6 +387,18 @@ export interface BuyerCLIConfig {
   requestTimeoutMs: number;
   /** Maximum total duration in ms for a streaming response. Default: 30 minutes. */
   maxStreamDurationMs: number;
+  /**
+   * Finished videos streamed to clients at once, across every client of this
+   * buyer (all of a gateway's keys). A retrieve past it gets 429
+   * `video_download_busy` with Retry-After. Default: 6.
+   */
+  maxVideoDownloads?: number;
+  /**
+   * Largest finished video the buyer accepts and streams to clients, in bytes.
+   * Sent to sellers in `x-antseed-video-max-bytes` on retrieve; a finished video
+   * above either peer's limit returns 413 `video_too_large`. Default: 512 MiB.
+   */
+  maxVideoDownloadBytes?: number;
   /** Disable per-service attribution in buyer-signed metadata v2. */
   disableMetadataV2Services: boolean;
   /**
@@ -424,6 +441,12 @@ export interface PaymentsCLIConfig {
   preferredMethod: 'crypto';
   /** Minimum USDC per request in base units (seller). Default: "10000" ($0.01). */
   minBudgetPerRequest?: string;
+  /**
+   * First reserve the seller suggests to a buyer with no channel, in base
+   * units. Default: "1000000" ($1.00), the contract's default first-sign cap. A seller
+   * of small per-request services may suggest less.
+   */
+  suggestedReserveAmount?: string;
   /**
    * Minimum unsettled delta (base units) required before the seller's idle
    * settle loop submits a tx. Skips dust settles whose gas cost exceeds the
