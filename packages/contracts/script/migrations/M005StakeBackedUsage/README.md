@@ -16,6 +16,9 @@ N is `STAKE_BACKED_DEPLOYMENT_NONCE`, the deployer's next nonce. The contract is
   above 0: a policy deployed at 0 would pass every point through.
 - `setBuyerBpsAboveCap(STAKE_BACKED_BUYER_BPS_ABOVE_CAP)`: the share of buyer points kept on usage
   above the cap, 0 to 10,000.
+- `setCommitmentEpochs(STAKE_BACKED_COMMITMENT_EPOCHS)`: stake counts only with more than this many
+  epochs of lock left. Below the seller pools' `MAX_STAKE_EPOCHS`; the policy deploys with 10, and no
+  call is sent when the value is 10.
 
 It does **not** register the policy in the `AntseedPointsPolicyRegistry` and transfers no
 ownership. Until the policy is registered, no points change.
@@ -87,8 +90,9 @@ verification policy, as in M003's *Replacing only the points policy*) must use t
   accounting's `pointsPolicy()` must be the registry.
 - Set `STAKE_BACKED_OWNER` to the deploying wallet and supply it with
   `--signer stakeBackedOwner=<spec>`. It need not own the registry.
-- Set `STAKE_BACKED_POINTS_PER_ANTS` and `STAKE_BACKED_BUYER_BPS_ABOVE_CAP`. Both are fixed in the
-  checkpoint; change them later on the policy (`setPointsPerAnts`, `setBuyerBpsAboveCap`).
+- Set `STAKE_BACKED_POINTS_PER_ANTS`, `STAKE_BACKED_BUYER_BPS_ABOVE_CAP` and
+  `STAKE_BACKED_COMMITMENT_EPOCHS`. All are fixed in the checkpoint; change them later on the policy
+  (`setPointsPerAnts`, `setBuyerBpsAboveCap`, `setCommitmentEpochs`).
 - Set the network RPC environment variable and `BASESCAN_API_KEY` as for the other migrations.
 
 ## Rollout
