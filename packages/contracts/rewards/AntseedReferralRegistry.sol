@@ -33,6 +33,9 @@ import { IReferrerGate } from "../interfaces/IReferrerGate.sol";
  *         `firstChannelAt` on the first lock and never clears it), so a bound
  *         buyer has no spend before its bind epoch.
  *
+ *         The referrer is a payout address, never a buyer hot wallet: an address
+ *         with a Deposits operator or a first channel is refused.
+ *
  *         Disqualification is sticky and keeps the referrer, so a disqualified
  *         buyer can never be bound again. It works while paused.
  */
@@ -240,9 +243,10 @@ contract AntseedReferralRegistry is IAntseedReferralRegistry, EIP712, Ownable2St
     function _bind(address buyer, address op, address referrer, bytes32 termsHash) internal {
         if (buyer == address(0) || referrer == address(0)) revert InvalidAddress();
         if (referrer == buyer || referrer == op) revert SelfReferral();
-        // The referrer's own operator must be neither the buyer nor the buyer's operator.
-        address referrerOp = deposits.getOperator(referrer);
-        if (referrerOp == buyer || (op != address(0) && referrerOp == op)) revert SelfReferral();
+        // A referrer with an operator or a channel is a buyer hot wallet, which never
+        // receives rewards. A balance alone proves nothing: anyone can deposit for it.
+        (,,, uint256 referrerFirstChannelAt, address referrerOp,) = deposits.buyers(referrer);
+        if (referrerOp != address(0) || referrerFirstChannelAt != 0) revert ReferrerNotEligible();
         if (_bindings[buyer].referrer != address(0)) revert AlreadyBound();
 
         // Only a buyer that never opened a channel can bind, so it has no spend

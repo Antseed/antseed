@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import "forge-std/Test.sol";
-
 import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
 import { Pausable } from "@openzeppelin/contracts/utils/Pausable.sol";
 import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
@@ -19,6 +17,7 @@ import { IAntseedReferrals } from "../interfaces/IAntseedReferrals.sol";
 import { IAntseedSellerPools } from "../interfaces/IAntseedSellerPools.sol";
 import { MockERC8004Registry } from "./mocks/MockERC8004Registry.sol";
 import { MockReferralAccounting, MockReferralAgentLookup, MockReferralDeposits } from "./mocks/MockReferralDeps.sol";
+import { TypedDataSigner } from "./mocks/TypedDataSigner.sol";
 
 /// @dev Calls the payout library directly to check its own guards.
 contract RewardPayoutHarness {
@@ -45,7 +44,7 @@ contract RewardPayoutHarness {
 
 /// @dev Real gate, ANTS token, seller pools and referral registry; mock Deposits
 ///      and usage accounting so each test sets exact points and operators.
-abstract contract ReferralsFixture is Test {
+abstract contract ReferralsFixture is TypedDataSigner {
     address constant KNOWN_ANTS_TOKEN = 0xa87EE81b2C0Bc659307ca2D9ffdC38514DD85263;
     uint256 constant GATE_GENESIS = 1_775_728_461;
     uint256 constant EPOCH = 7 days;
@@ -113,9 +112,8 @@ abstract contract ReferralsFixture is Test {
         buyer = vm.addr(buyerPk);
         uint256 deadline = block.timestamp + 1 hours;
         bytes32 structHash = keccak256(abi.encode(BIND_BUYER_TYPEHASH, buyer, referrer_, 0, deadline, TERMS));
-        (uint8 v, bytes32 r, bytes32 s) =
-            vm.sign(buyerPk, keccak256(abi.encodePacked("\x19\x01", registry.domainSeparator(), structHash)));
-        registry.bindPreOperator(buyer, referrer_, deadline, TERMS, abi.encodePacked(r, s, v));
+        bytes memory sig = _sign(buyerPk, registry.domainSeparator(), structHash);
+        registry.bindPreOperator(buyer, referrer_, deadline, TERMS, sig);
     }
 
     function _operatorFor(address buyer) internal pure returns (address) {
@@ -343,14 +341,20 @@ contract AntseedReferralsTest is ReferralsFixture {
 
         uint256 paid;
         for (uint256 i; i < 5; ++i) {
+            uint256 points = accounting.buyerPointsByEpoch(6, buyers[i]);
+            uint256 half = points == 0 ? 0 : _expectedHalf(6, points);
+            // Only a half that rounds to zero may revert. A revert in the gate means
+            // the claims did not fit the budget, and fails the test.
+            if (half == 0) vm.expectRevert(IAntseedReferrals.NothingToClaim.selector);
             vm.prank(_operatorFor(buyers[i]));
-            try referrals.claimRefereeRewards(buyers[i], 6) returns (uint256 claimed) {
-                paid += claimed;
-            } catch { }
+            uint256 refereeClaimed = referrals.claimRefereeRewards(buyers[i], 6);
+            if (half == 0) vm.expectRevert(IAntseedReferrals.NothingToClaim.selector);
             vm.prank(refs[i % 2]);
-            try referrals.claimReferrerRewards(6, _one(buyers[i])) returns (uint256 claimed, uint256 reserveAmount) {
-                paid += claimed + reserveAmount;
-            } catch { }
+            (uint256 claimed, uint256 reserveAmount) = referrals.claimReferrerRewards(6, _one(buyers[i]));
+            if (half == 0) continue;
+            assertEq(refereeClaimed, half);
+            assertEq(claimed + reserveAmount, half);
+            paid += 2 * half;
         }
         assertLe(paid, allocatedMax);
         assertEq(gate.minterEpochMinted(REFERRALS_ID, 6), paid);
@@ -642,20 +646,20 @@ contract AntseedReferralsTest is ReferralsFixture {
         assertEq(referrals.qualifyingPoints(buyer, 6), 0);
     }
 
-    function test_selfReferral_sharedOperatorDisqualifiesOnlyThatBuyerInBatch() public {
+    function test_selfReferral_disqualifiesOnlyThatBuyerInBatch() public {
         address good1 = _activeBuyer(0xB1, referrer);
-        address shared = _activeBuyer(0xB2, referrer);
+        address self = _activeBuyer(0xB2, referrer);
         address good2 = _activeBuyer(0xB3, referrer);
         address[] memory batch = new address[](3);
         batch[0] = good1;
-        batch[1] = shared;
+        batch[1] = self;
         batch[2] = good2;
         for (uint256 i; i < 3; ++i) {
             accounting.addUsage(5, batch[i], 9, 6e6);
             accounting.addUsage(6, batch[i], 9, 6e6);
         }
-        // The referrer's own Deposits account uses the shared buyer's operator.
-        deposits.setOperator(referrer, _operatorFor(shared));
+        // One buyer names the referrer as its operator.
+        deposits.setOperator(self, referrer);
         _warpEpoch(8);
 
         uint256 half = _expectedHalf(5, 6e6);
@@ -663,14 +667,14 @@ contract AntseedReferralsTest is ReferralsFixture {
         (uint256 claimed, uint256 reserveAmount) = referrals.claimReferrerRewards(5, batch);
         assertEq(claimed, 2 * half);
         assertEq(reserveAmount, 0);
-        assertTrue(registry.isDisqualified(shared));
+        assertTrue(registry.isDisqualified(self));
         assertFalse(registry.isDisqualified(good1));
         assertFalse(registry.isDisqualified(good2));
-        assertFalse(referrals.referrerClaimed(shared, 5));
+        assertFalse(referrals.referrerClaimed(self, 5));
 
-        vm.prank(_operatorFor(shared));
+        vm.prank(referrer);
         vm.expectRevert(IAntseedReferrals.NothingToClaim.selector);
-        referrals.claimRefereeRewards(shared, 5);
+        referrals.claimRefereeRewards(self, 5);
     }
 
     function test_selfReferral_stakeBatchKeepsDisqualificationWithoutStaking() public {
@@ -687,68 +691,51 @@ contract AntseedReferralsTest is ReferralsFixture {
         assertEq(gate.minterEpochMinted(REFERRALS_ID, 5), 0);
     }
 
-    function test_selfReferral_boundOperatorIsTheReferrer() public {
-        // Bound while the referrer was already the operator? The registry refuses
-        // that, so check the operator-snapshot path through a shared operator:
-        // the buyer bound under operator X, and the referrer later sets X too.
-        uint256 pk = 0xB1;
-        buyer = vm.addr(pk);
-        address x = address(0x0A0A);
-        deposits.setOperator(buyer, x);
+    /// @notice A referrer that takes an operator becomes a buyer hot wallet. It
+    ///         needs nobody else's consent for that, so it stops only its own
+    ///         payouts: whoever it names, the buyer keeps its half and the binding.
+    function test_referrerWithAnOperatorLosesOnlyItsOwnPayout() public {
+        address oldOp = address(0x0A0A);
+        buyer = vm.addr(0xB1);
+        deposits.setOperator(buyer, oldOp);
         uint256 deadline = block.timestamp + 1 hours;
         bytes32 structHash = keccak256(abi.encode(BIND_BUYER_TYPEHASH, buyer, referrer, 0, deadline, TERMS));
-        (uint8 v, bytes32 r, bytes32 s) =
-            vm.sign(pk, keccak256(abi.encodePacked("\x19\x01", registry.domainSeparator(), structHash)));
-        vm.prank(x);
-        registry.bindByOperator(buyer, referrer, deadline, TERMS, abi.encodePacked(r, s, v));
-        assertEq(registry.boundOperator(buyer), x);
-
+        bytes memory sig = _sign(0xB1, registry.domainSeparator(), structHash);
+        vm.prank(oldOp);
+        registry.bindByOperator(buyer, referrer, deadline, TERMS, sig);
+        op = _operatorFor(buyer);
+        deposits.setOperator(buyer, op);
         deposits.setUniqueSellersCharged(buyer, 2);
         accounting.addUsage(5, buyer, 9, 6e6);
         accounting.addUsage(6, buyer, 9, 6e6);
-        // The buyer moves to a new operator, but the referrer adopts the old one.
-        deposits.setOperator(buyer, address(0x0B0B));
-        deposits.setOperator(referrer, x);
         _warpEpoch(8);
+        uint256 half = _expectedHalf(5, 6e6);
 
+        // The buyer's current operator, its operator at bind, the buyer, a stranger.
+        address[4] memory named = [op, oldOp, buyer, address(0x57A)];
+        for (uint256 i; i < named.length; ++i) {
+            deposits.setOperator(referrer, named[i]);
+            (uint256 claimable, uint256 toReserve) = referrals.pendingReferrerReward(referrer, buyer, 5);
+            assertEq(claimable + toReserve, 0);
+            vm.prank(referrer);
+            vm.expectRevert(IAntseedReferrals.NotRewardRecipient.selector);
+            referrals.claimReferrerRewards(5, _one(buyer));
+            vm.prank(referrer);
+            vm.expectRevert(IAntseedReferrals.NotRewardRecipient.selector);
+            referrals.stakeReferrerRewards(5, _one(buyer), stakeAgentId, 4);
+
+            assertFalse(referrals.enforceSelfReferral(buyer));
+            assertEq(referrals.pendingRefereeReward(buyer, 5), half);
+        }
+        vm.prank(op);
+        assertEq(referrals.claimRefereeRewards(buyer, 5), half);
+        assertFalse(registry.isDisqualified(buyer));
+
+        // Nothing was used up: without an operator the referrer can claim again.
+        deposits.setOperator(referrer, address(0));
         vm.prank(referrer);
         (uint256 claimed,) = referrals.claimReferrerRewards(5, _one(buyer));
-        assertEq(claimed, 0);
-        assertTrue(registry.isDisqualified(buyer));
-    }
-
-    /// @notice P2-2: the buyer wallet operates the referrer's own Deposits
-    ///         account. Both halves are refused and the binding is disqualified.
-    function test_selfReferral_buyerIsTheReferrersOperator() public {
-        _selfReferralSetup();
-        op = _operatorFor(buyer);
-        uint256 half = referrals.pendingRefereeReward(buyer, 5);
-        assertGt(half, 0);
-
-        deposits.setOperator(referrer, buyer);
-        assertEq(referrals.pendingRefereeReward(buyer, 5), 0);
-        (uint256 c, uint256 r) = referrals.pendingReferrerReward(referrer, buyer, 5);
-        assertEq(c + r, 0);
-
-        vm.expectEmit(true, true, false, true, address(referrals));
-        emit IAntseedReferrals.SelfReferralEnforced(buyer, referrer, true);
-        vm.prank(op);
-        assertEq(referrals.claimRefereeRewards(buyer, 5), 0);
-        assertTrue(registry.isDisqualified(buyer));
-
-        vm.prank(referrer);
-        vm.expectRevert(IAntseedReferrals.NothingToClaim.selector);
-        referrals.claimReferrerRewards(5, _one(buyer));
-        assertEq(token.balanceOf(op), 0);
-        assertEq(token.balanceOf(referrer), 0);
-    }
-
-    function test_enforceSelfReferral_catchesReverseOperator() public {
-        _selfReferralSetup();
-        assertFalse(referrals.enforceSelfReferral(buyer));
-        deposits.setOperator(referrer, buyer);
-        assertTrue(referrals.enforceSelfReferral(buyer));
-        assertTrue(registry.isDisqualified(buyer));
+        assertEq(claimed, half);
     }
 
     function test_selfReferral_unwiredControllerStillPaysNothing() public {
@@ -860,6 +847,30 @@ contract AntseedReferralsTest is ReferralsFixture {
         vm.prank(op);
         vm.expectRevert(IAntseedReferrals.InvalidAddress.selector);
         referrals.stakeRefereeRewards(buyer, 6, 0, 4);
+    }
+
+    /// @notice A buyer that is its own operator is still a hot wallet: neither
+    ///         payout path pays it, and the reward waits for a real operator.
+    function test_referee_buyerAsItsOwnOperatorIsNeverPaid() public {
+        buyer = _activeBuyer(0xB1, referrer);
+        deposits.setOperator(buyer, buyer);
+        accounting.addUsage(5, buyer, 9, 6e6);
+        accounting.addUsage(6, buyer, 9, 6e6);
+        _warpEpoch(8);
+
+        vm.startPrank(buyer);
+        vm.expectRevert(IAntseedReferrals.NotRewardRecipient.selector);
+        referrals.claimRefereeRewards(buyer, 5);
+        vm.expectRevert(IAntseedReferrals.NotRewardRecipient.selector);
+        referrals.stakeRefereeRewards(buyer, 5, stakeAgentId, 4);
+        vm.stopPrank();
+        assertFalse(referrals.refereeClaimed(buyer, 5));
+
+        op = _operatorFor(buyer);
+        deposits.setOperator(buyer, op);
+        vm.prank(op);
+        assertEq(referrals.claimRefereeRewards(buyer, 5), _expectedHalf(5, 6e6));
+        assertEq(token.balanceOf(buyer), 0);
     }
 
     function test_referee_unboundBuyerHasNothing() public {
@@ -1277,7 +1288,7 @@ contract AntseedReferralsTest is ReferralsFixture {
 ///      disqualifications and remainder settlements across epochs. Ghost
 ///      state records what was paid, so the invariants can check it, and
 ///      coverage counters show which mechanisms a run reached.
-contract ReferralsHandler is Test {
+contract ReferralsHandler is TypedDataSigner {
     bytes32 constant TERMS = keccak256("referral-terms-v1");
     bytes32 constant BIND_BUYER_TYPEHASH =
         keccak256("BindBuyer(address buyer,address referrer,uint256 nonce,uint256 deadline,bytes32 termsHash)");
@@ -1426,9 +1437,8 @@ contract ReferralsHandler is Test {
         uint256 deadline = block.timestamp + 1 hours;
         bytes32 structHash =
             keccak256(abi.encode(BIND_BUYER_TYPEHASH, buyer, referrer, registry.buyerNonces(buyer), deadline, TERMS));
-        (uint8 v, bytes32 r, bytes32 s) =
-            vm.sign(pk, keccak256(abi.encodePacked("\x19\x01", registry.domainSeparator(), structHash)));
-        try registry.bindPreOperator(buyer, referrer, deadline, TERMS, abi.encodePacked(r, s, v)) {
+        bytes memory sig = _sign(pk, registry.domainSeparator(), structHash);
+        try registry.bindPreOperator(buyer, referrer, deadline, TERMS, sig) {
             boundBuyers.push(buyer);
             // Half the buyers name an operator right away.
             if ((referrerSeed >> 8) & 1 == 0) {
@@ -1442,9 +1452,10 @@ contract ReferralsHandler is Test {
         address buyer = _boundBuyer(buyerSeed);
         // Operators arrive after the bind, as for card and exchange buyers.
         if (registry.referrerOf(buyer) == address(0)) return;
-        // Mostly a fresh operator, sometimes a referrer (self-referral).
-        address operator =
-            choice % 5 == 0 ? referrers[choice % 3] : address(uint160(uint256(keccak256(abi.encode("op", buyer)))));
+        // Mostly a fresh operator, sometimes a referrer (self-referral) or the buyer itself.
+        address operator = address(uint160(uint256(keccak256(abi.encode("op", buyer)))));
+        if (choice % 5 == 0) operator = referrers[choice % 3];
+        else if (choice % 5 == 2) operator = buyer;
         deposits.setOperator(buyer, operator);
     }
 

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import "forge-std/Test.sol";
-
 import { IERC721Errors } from "@openzeppelin/contracts/interfaces/draft-IERC6093.sol";
 
 import { ANTSToken } from "../core/ANTSToken.sol";
@@ -12,6 +10,7 @@ import { AntseedUsageAccounting } from "../emissions/AntseedUsageAccounting.sol"
 import { AntseedChannels } from "../payments/AntseedChannels.sol";
 import { AntseedDeposits } from "../payments/AntseedDeposits.sol";
 import { AntseedPointsPolicyRegistry } from "../policies/AntseedPointsPolicyRegistry.sol";
+import { AntseedStakeBackedUsagePolicy } from "../policies/AntseedStakeBackedUsagePolicy.sol";
 import { AntseedVerificationPointsPolicy } from "../policies/AntseedVerificationPointsPolicy.sol";
 import { AntseedSellerPools } from "../sellers/AntseedSellerPools.sol";
 import { AntseedSellerRegistry } from "../sellers/AntseedSellerRegistry.sol";
@@ -19,23 +18,11 @@ import { AntseedReferralRegistry } from "../rewards/AntseedReferralRegistry.sol"
 import { AntseedReferrals } from "../rewards/AntseedReferrals.sol";
 import { IAntseedReferralRegistry } from "../interfaces/IAntseedReferralRegistry.sol";
 import { IAntseedReferrals } from "../interfaces/IAntseedReferrals.sol";
-import { IAntseedVerificationResults } from "../interfaces/IAntseedVerificationResults.sol";
 import { MockERC8004Registry } from "./mocks/MockERC8004Registry.sol";
 import { MockERC1271Wallet } from "./mocks/MockReferralDeps.sol";
 import { MockUSDC } from "./mocks/MockUSDC.sol";
-
-/// @dev The one read the verification points policy makes of the results ledger.
-contract ReferralVerificationResultsStub {
-    mapping(uint256 => IAntseedVerificationResults.AgentStatus) private _status;
-
-    function set(uint256 agentId, uint16 verifiedCount, uint16 diffCount) external {
-        _status[agentId] = IAntseedVerificationResults.AgentStatus(verifiedCount, diffCount);
-    }
-
-    function agentStatus(uint256 agentId) external view returns (IAntseedVerificationResults.AgentStatus memory) {
-        return _status[agentId];
-    }
-}
+import { MockVerificationResults } from "./mocks/MockVerificationResults.sol";
+import { TypedDataSigner } from "./mocks/TypedDataSigner.sol";
 
 /// @notice The whole referral path on the contracts Base runs today: Deposits,
 ///         Channels, AntseedSellerRegistry as `registry.staking()` (agent
@@ -45,7 +32,7 @@ contract ReferralVerificationResultsStub {
 ///         bind path (pre-operator, by operator, by signatures with an EOA or
 ///         an ERC-1271 operator), real settlements at two sellers, every claim
 ///         and stake entrypoint and the remainder settlement.
-contract AntseedReferralsIntegrationTest is Test {
+contract AntseedReferralsIntegrationTest is TypedDataSigner {
     address constant KNOWN_ANTS_TOKEN = 0xa87EE81b2C0Bc659307ca2D9ffdC38514DD85263;
     uint256 constant GATE_GENESIS = 1_775_728_461;
     uint256 constant EPOCH = 7 days;
@@ -74,7 +61,7 @@ contract AntseedReferralsIntegrationTest is Test {
     AntseedUsageAccounting accounting;
     AntseedPointsPolicyRegistry pointsPolicies;
     AntseedVerificationPointsPolicy verificationPolicy;
-    ReferralVerificationResultsStub verificationResults;
+    MockVerificationResults verificationResults;
     AntseedReferralRegistry referralRegistry;
     AntseedReferrals referrals;
 
@@ -137,7 +124,7 @@ contract AntseedReferralsIntegrationTest is Test {
         // Usage accounting with the points policy chain and the verification policy.
         accounting = new AntseedUsageAccounting(address(pools), address(channels), address(gate));
         antseedRegistry.setEmissions(address(accounting));
-        verificationResults = new ReferralVerificationResultsStub();
+        verificationResults = new MockVerificationResults();
         verificationPolicy = new AntseedVerificationPointsPolicy(
             address(verificationResults), address(accounting), VERIFIED_BONUS_BPS, address(this)
         );
@@ -162,12 +149,6 @@ contract AntseedReferralsIntegrationTest is Test {
 
     function _warpEpoch(uint256 epoch) internal {
         vm.warp(GATE_GENESIS + EPOCH * epoch + 1);
-    }
-
-    function _sign(uint256 pk, bytes32 domainSeparator, bytes32 structHash) internal pure returns (bytes memory) {
-        (uint8 v, bytes32 r, bytes32 s) =
-            vm.sign(pk, keccak256(abi.encodePacked("\x19\x01", domainSeparator, structHash)));
-        return abi.encodePacked(r, s, v);
     }
 
     /// @dev An ERC-8004 agent registered in the seller registry, plus ANTS
@@ -369,6 +350,53 @@ contract AntseedReferralsIntegrationTest is Test {
         assertEq(referrals.qualifyingPoints(buyer, 6), 0);
         assertEq(referrals.qualifyingPoints(small, 5), 6e6);
         assertEq(referrals.qualifyingPoints(small, 6), 4e6);
+    }
+
+    /// @notice With the stake-backed usage policy (AIP-7) registered last, spend
+    ///         above a pool's cap earns no buyer points, so it counts neither for
+    ///         activation nor for the reward: a buyer needs points, not dollars.
+    function test_stakeBackedCap_countsPointsNotDollars() public {
+        AntseedStakeBackedUsagePolicy capPolicy = new AntseedStakeBackedUsagePolicy(address(accounting), address(this));
+        capPolicy.setPointsPerAnts(60_000);
+        pointsPolicies.registerPolicy(address(capPolicy));
+
+        _warpEpoch(5);
+        _fund(buyer, 60e6);
+        _bindPre(BUYER_PK);
+        _setOperator(BUYER_PK, operator);
+
+        // Epoch 5: $20 at seller 2, above its cap.
+        (uint256 cap5,) = capPolicy.pointsCap(seller2);
+        assertGt(cap5, 0);
+        assertLt(cap5, 10e6);
+        _spend(BUYER_PK, SELLER2_PK, keccak256("c1"), 20e6);
+        assertEq(accounting.buyerPointsByEpoch(5, buyer), cap5);
+
+        // Epoch 6: $1 more at seller 1. $21 over two weeks at two sellers is past
+        // the $10 activation in dollars, but not in points.
+        _warpEpoch(6);
+        _spend(BUYER_PK, SELLER1_PK, keccak256("c2"), 1e6);
+        uint256 points6 = accounting.buyerPointsByEpoch(6, buyer);
+        assertEq(points6, 1.5e6);
+        _warpEpoch(7);
+        assertLt(cap5 + points6, 10e6);
+        assertEq(referrals.qualifyingPoints(buyer, 5), 0);
+
+        // Epoch 7: $20 at seller 2, again above the cap, activates the binding.
+        (uint256 cap7,) = capPolicy.pointsCap(seller2);
+        _spend(BUYER_PK, SELLER2_PK, keccak256("c3"), 20e6);
+        _warpEpoch(9);
+        assertGe(cap5 + points6 + cap7, 10e6);
+        assertEq(referrals.qualifyingPoints(buyer, 5), cap5);
+        assertEq(referrals.qualifyingPoints(buyer, 7), cap7);
+
+        // The buyer is the epoch's only usage, so the two halves are the whole allocation.
+        (,, uint256 allocated5,) = referrals.epochBudgets(5);
+        vm.prank(operator);
+        assertEq(referrals.claimRefereeRewards(buyer, 5), allocated5 / 2);
+        vm.prank(referrer);
+        (uint256 claimed,) = referrals.claimReferrerRewards(5, _one(buyer));
+        assertEq(claimed, allocated5 / 2);
     }
 
     /// @notice P1-2 regression on the real seller registry. After epoch 5 is

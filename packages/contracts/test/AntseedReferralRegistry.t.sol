@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import "forge-std/Test.sol";
-
 import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
 import { Pausable } from "@openzeppelin/contracts/utils/Pausable.sol";
 
@@ -13,8 +11,9 @@ import { AntseedReferralRegistry } from "../rewards/AntseedReferralRegistry.sol"
 import { IAntseedReferralRegistry } from "../interfaces/IAntseedReferralRegistry.sol";
 import { MockUSDC } from "./mocks/MockUSDC.sol";
 import { AllowlistReferrerGate, MockERC1271Wallet } from "./mocks/MockReferralDeps.sol";
+import { TypedDataSigner } from "./mocks/TypedDataSigner.sol";
 
-contract AntseedReferralRegistryTest is Test {
+contract AntseedReferralRegistryTest is TypedDataSigner {
     uint256 constant GATE_GENESIS = 1_775_728_461;
     uint256 constant EPOCH = 7 days;
     bytes32 constant TERMS = keccak256("referral-terms-v1");
@@ -57,12 +56,6 @@ contract AntseedReferralRegistryTest is Test {
     }
 
     // ─── Helpers ─────────────────────────────────────────────────────
-
-    function _sign(uint256 pk, bytes32 domainSeparator, bytes32 structHash) internal pure returns (bytes memory) {
-        (uint8 v, bytes32 r, bytes32 s) =
-            vm.sign(pk, keccak256(abi.encodePacked("\x19\x01", domainSeparator, structHash)));
-        return abi.encodePacked(r, s, v);
-    }
 
     function _buyerSig(uint256 pk, address referrer_, uint256 nonce, uint256 deadline)
         internal
@@ -247,11 +240,15 @@ contract AntseedReferralRegistryTest is Test {
         _setOperator(otherPk, operator);
         uint256 deadline = _deadline();
         bytes memory opSig = _operatorSig(OPERATOR_PK, buyer, referrer, 0, deadline);
-        registry.bindWithSignatures(buyer, referrer, deadline, TERMS, _buyerSig(BUYER_PK, referrer, 0, deadline), opSig);
-
         bytes memory otherSig = _buyerSig(otherPk, referrer, 0, deadline);
+
+        // The operator nonce is still current, so only the buyer field can reject it.
         vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
         registry.bindWithSignatures(other, referrer, deadline, TERMS, otherSig, opSig);
+
+        // The same signature binds the buyer it names.
+        registry.bindWithSignatures(buyer, referrer, deadline, TERMS, _buyerSig(BUYER_PK, referrer, 0, deadline), opSig);
+        assertEq(registry.referrerOf(buyer), referrer);
     }
 
     // ─── bindWithSignatures: ERC-1271 smart-wallet operators ─────────
@@ -491,7 +488,7 @@ contract AntseedReferralRegistryTest is Test {
         _setOperator(REFERRER_PK, operator);
         bytes memory sig = _buyerSig(BUYER_PK, referrer, 0, _deadline());
         vm.prank(operator);
-        vm.expectRevert(IAntseedReferralRegistry.SelfReferral.selector);
+        vm.expectRevert(IAntseedReferralRegistry.ReferrerNotEligible.selector);
         registry.bindByOperator(buyer, referrer, _deadline(), TERMS, sig);
     }
 
@@ -499,17 +496,38 @@ contract AntseedReferralRegistryTest is Test {
         // The referrer's own Deposits account is operated by the buyer wallet.
         _setOperator(REFERRER_PK, buyer);
         bytes memory sig = _buyerSig(BUYER_PK, referrer, 0, _deadline());
-        vm.expectRevert(IAntseedReferralRegistry.SelfReferral.selector);
+        vm.expectRevert(IAntseedReferralRegistry.ReferrerNotEligible.selector);
         registry.bindPreOperator(buyer, referrer, _deadline(), TERMS, sig);
 
         _setOperator(BUYER_PK, operator);
         vm.prank(operator);
-        vm.expectRevert(IAntseedReferralRegistry.SelfReferral.selector);
+        vm.expectRevert(IAntseedReferralRegistry.ReferrerNotEligible.selector);
         registry.bindByOperator(buyer, referrer, _deadline(), TERMS, sig);
 
         bytes memory opSig = _operatorSig(OPERATOR_PK, buyer, referrer, 0, _deadline());
-        vm.expectRevert(IAntseedReferralRegistry.SelfReferral.selector);
+        vm.expectRevert(IAntseedReferralRegistry.ReferrerNotEligible.selector);
         registry.bindWithSignatures(buyer, referrer, _deadline(), TERMS, sig, opSig);
+    }
+
+    /// @notice A referrer that is itself a buyer hot wallet (it has an operator
+    ///         or opened a channel) is refused: rewards never go to a hot wallet.
+    function test_rejectsReferrerThatIsABuyerHotWallet() public {
+        // Anyone can deposit to an address, so a balance alone proves nothing.
+        _deposit(referrer, 10e6);
+        _bindPre(0xB0B3, referrer);
+
+        uint256 snapshot = vm.snapshotState();
+        _setOperator(REFERRER_PK, address(0x0A0A)); // unrelated to the buyer
+        bytes memory sig = _buyerSig(BUYER_PK, referrer, 0, _deadline());
+        vm.expectRevert(IAntseedReferralRegistry.ReferrerNotEligible.selector);
+        registry.bindPreOperator(buyer, referrer, _deadline(), TERMS, sig);
+
+        // A first channel without any operator counts too.
+        vm.revertToState(snapshot);
+        deposits.lockForChannel(referrer, 1e6);
+        assertEq(deposits.getOperator(referrer), address(0));
+        vm.expectRevert(IAntseedReferralRegistry.ReferrerNotEligible.selector);
+        registry.bindPreOperator(buyer, referrer, _deadline(), TERMS, sig);
     }
 
     function test_rejectsZeroReferrer() public {

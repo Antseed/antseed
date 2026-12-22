@@ -28,11 +28,12 @@ library AntseedRewardPayout {
         uint256 reserveAmount
     ) internal {
         if (claimableAmount != 0) gate.claim(epoch, recipient, claimableAmount);
-        if (reserveAmount != 0) {
-            address reserve = gate.emissionsReserve();
-            if (reserve == address(0)) revert InvalidAddress();
-            gate.claim(epoch, reserve, reserveAmount);
-        }
+        if (reserveAmount != 0) gate.claim(epoch, emissionsReserve(gate), reserveAmount);
+    }
+
+    function emissionsReserve(IAntseedEmissionsGate gate) internal view returns (address reserve) {
+        reserve = gate.emissionsReserve();
+        if (reserve == address(0)) revert InvalidAddress();
     }
 
     /// @notice Mint to the calling controller, then stake the claimable part for `staker`.
