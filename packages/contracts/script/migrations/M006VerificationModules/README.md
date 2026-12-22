@@ -187,4 +187,13 @@ stopped part way.
 - The gate's minter shares are checkpointed from the next epoch: the V2 minter has no budget in the
   epoch it is added, and the V1 minter keeps its share for that epoch.
 
+Limits around the points policy swap:
+
+- Do not replace or detach `usageAccounting.pointsPolicy()` during the swap: buyers and the staking dashboard
+  choose V1 or V2 by whether the V1 policy is registered.
+- A V1 bonus can stay in a buyer's trust score for up to 15 minutes after the swap, and an RPC node that lags
+  behind can show the old multiplier for a moment.
+- Keep `kbf.requiredReports(SAME)` at 1: the CLI does not send a second `SAME`.
+- After an owner clears a verdict, auditors audit that service again from the next epoch.
+
 So a local run must advance one epoch after the bootstrap before it can expect credits or a V2 budget.
