@@ -10,7 +10,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - CLI: fixed the buyer proxy giving up too early on an image or speech seller. It read the output tokens such an answer bills as text-generation time, so a 40 s image could be recorded as starting after about 1 s and the next one abandoned after 36 s. The buyer now times image and speech answers apart from the text answers of the same seller and model, and streamed ones apart from whole ones, for the wait before trying another seller, the choice of seller and the route preview of an image or speech model. Choosing a seller for them counts no text-generation time and no first-token time a seller reports, which is timed on its text; a streamed one counts until its end, not its first frame. Slow images no longer slow the start counted for chat, nor fast chat shorten the wait for an image. Timings saved by earlier versions are not used for image and speech requests: until a seller's first such answer with this version, the buyer waits up to the 2-minute limit before trying another seller it could use instead, as long as it has recent answers from that seller on that model; with none, it waits as for a seller it has no timings for. The 2-minute limit is unchanged.
 
-## 2026-12-23 — CLI 0.1.287, Node 0.2.209
+## 2026-12-23 — CLI 0.1.287, Node 0.2.209, Desktop 0.2.118
 
 ### Packages
 
@@ -21,6 +21,10 @@ This project uses selective package publishing. Each release entry lists the pub
 - `@antseed/web-sdk@0.1.64`
 - `@antseed/payments@0.1.136`
 - `@antseed/ants@0.1.95`
+
+### Desktop
+
+- `@antseed/desktop@0.2.118`
 
 ### Changed
 
