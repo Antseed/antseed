@@ -672,7 +672,7 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
 
 function createAnthropicStreamRenderer(options: StreamTransformInternals): ProtocolStreamRenderer {
   let messageStarted = false;
-  let startedWithCacheWrites = false;
+  let startUsage: ReportedUsage = ZERO_USAGE;
   // Each block takes the next index when it first appears, whatever the order: thinking, text, each
   // tool call, and text again after a call.
   let nextBlockIndex = 0;
@@ -722,7 +722,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
     }
     if (messageStarted) return;
     messageStarted = true;
-    startedWithCacheWrites = Boolean(event?.usage.cacheWriteInputTokens);
+    startUsage = event?.usage ?? ZERO_USAGE;
     emitted.push({
       event: 'message_start',
       data: {
@@ -735,7 +735,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
           content: [],
           stop_reason: null,
           stop_sequence: null,
-          usage: anthropicUsage(event?.usage ?? ZERO_USAGE),
+          usage: anthropicUsage(startUsage),
         },
       },
     });
@@ -900,11 +900,11 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
               // client keeps the message_start value instead of a made-up zero.
               // When they are reported, cache counts are written even at 0, so
               // one message_start showed can't outlive the final split.
-              usage: reportsInput(event.usage)
+              usage: reportsInput(event.usage) || reportsInput(startUsage)
                 ? {
                     ...anthropicUsage(event.usage),
                     cache_read_input_tokens: event.usage.cachedInputTokens,
-                    ...(startedWithCacheWrites ? { cache_creation_input_tokens: event.usage.cacheWriteInputTokens ?? 0 } : {}),
+                    ...(startUsage.cacheWriteInputTokens ? { cache_creation_input_tokens: event.usage.cacheWriteInputTokens ?? 0 } : {}),
                   }
                 : { output_tokens: event.usage.outputTokens, ...reasoningUsageFields(event.usage, 'anthropic-messages') },
             },

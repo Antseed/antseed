@@ -569,14 +569,14 @@ export function classifyVerificationTarget(
   }
   const offer = advertised.offer
 
-  // Audit requests pin the seller, not this offer, and the proxy may send a long one to another offer of the
-  // model: one with cache-write prices or context tiers must fit the cap at its highest prices too.
-  const extended = buildNetworkServiceOffers([peer], {
+  // Audit requests pin the seller, not this offer. With cache-write prices or context tiers, the proxy may send a
+  // long one to any offer of the model, so each must fit the cap at its highest prices.
+  const offers = buildNetworkServiceOffers([peer], {
     includeFailing: true,
     modelKey: canonicalModelKey(service),
     only: (_provider, serviceId) => isRequestedServiceMatch(serviceId, service),
-  }).filter(hasTokenPrices).filter(hasExtendedTokenPricing)
-  const priceRejection = [offer, ...extended].map((price) => auditPriceRejection(price, policy.priceCap)).find((reason) => reason !== null)
+  }).filter(hasTokenPrices)
+  const priceRejection = [offer, ...(offers.some(hasExtendedTokenPricing) ? offers : [])].map((price) => auditPriceRejection(price, policy.priceCap)).find((reason) => reason !== null)
   if (priceRejection) {
     return { eligible: false, code: 'price_above_reference', service, reason: priceRejection }
   }

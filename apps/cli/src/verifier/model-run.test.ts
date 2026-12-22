@@ -679,7 +679,7 @@ test('target eligibility skips sellers priced above the model reference price', 
   assert.equal(classifyVerificationTarget(pricedAt(16.99, 84.99), 'gpt-5.6-sol', targetPolicy).eligible, false)
 })
 
-test('a seller is audited only if every long-context or cache-write offer an audit request can reach fits the cap', () => {
+test('a seller with a long-context or cache-write offer is audited only if every offer an audit request can reach fits the cap', () => {
   const service = 'gpt-5.6-sol'
   const flat = { inputUsdPerMillion: 3, outputUsdPerMillion: 20 }
   const tiered = (input: number) => ({ inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: input, outputUsdPerMillion: 1 }] })
@@ -705,9 +705,15 @@ test('a seller is audited only if every long-context or cache-write offer an aud
   assert.equal(judged([service, flat], ['GPT-5-6-SOL', tiered(9)]), 'price_above_reference')
   assert.equal(judged([service, flat], [service, { ...flat, cacheWriteUsdPerMillion: 11 }]), 'price_above_reference')
   assert.equal(judged([service, flat], [service, tiered(5)]), true)
-  // Another model's price does not count, and a flat second offer is judged as before.
+  // A tier within the cap can still send a long request to a flat offer over it: $9 + $1 is less than $3 + $20.
+  const within: [string, object] = [service, { inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 1_000, ...flat }] }]
+  const dearFlat: [string, object] = [service, { inputUsdPerMillion: 9, outputUsdPerMillion: 1 }]
+  assert.equal(resolvePeerRoutePlan(seller(within, dearFlat), 'openai-chat-completions', service, null, { serviceFilterMode: 'lenient', pricesOf })?.provider, 'provider-1')
+  assert.equal(judged(within, dearFlat), 'price_above_reference')
+  assert.equal(judged(dearFlat, within), 'price_above_reference')
+  // Another model's price does not count, and a seller with only flat offers is judged by the first, as before.
   assert.equal(judged([service, flat], ['other-model', tiered(9)]), true)
-  assert.equal(judged([service, flat], [service, { inputUsdPerMillion: 9, outputUsdPerMillion: 1 }]), true)
+  assert.equal(judged([service, flat], dearFlat), true)
 })
 
 test('target eligibility refuses cached input priced above input, as the buyer router does', () => {

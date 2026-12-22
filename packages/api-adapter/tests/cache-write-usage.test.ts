@@ -73,13 +73,13 @@ function translateStream(from: ServiceApiProtocol, to: ServiceApiProtocol, strea
     .map((chunk) => decoder.decode(chunk.data)).join('');
 }
 
-/** The usage a client ends up with: every reported field, a later event's value replacing an earlier one. */
+/** The usage a client ends up with: every reported field, a later event's value replacing an earlier one. A Responses event carries the whole usage. */
 function clientUsage(stream: string): Record<string, unknown> {
-  const merged: Record<string, unknown> = {};
+  let merged: Record<string, unknown> = {};
   for (const line of stream.split('\n')) {
     if (!line.startsWith('data: {')) continue;
     const data = JSON.parse(line.slice(6)) as Record<string, any>;
-    Object.assign(merged, data.usage ?? data.response?.usage ?? data.message?.usage ?? {});
+    merged = data.response?.usage ?? { ...merged, ...(data.usage ?? data.message?.usage) };
   }
   return merged;
 }
@@ -131,6 +131,8 @@ describe('cache counts of a translated answer', () => {
     ['Chat whose first report is an estimate', CHAT, chatStream({ prompt_tokens: 2_000, completion_tokens: 1, estimated: true }, plain), [100, 10, 0]],
     ['Messages whose last report has more input and no writes', MESSAGES, messagesStream(start, { input_tokens: 10, cache_read_input_tokens: 200, output_tokens: 7 }), [210, 200, 0]],
     ['Messages whose last report has less input', MESSAGES, messagesStream(start, { input_tokens: 10, output_tokens: 7 }), [180, 50, 30]],
+    ['Messages whose estimated start is followed by an output count only', MESSAGES, messagesStream({ ...start, estimated: true }, { output_tokens: 7 }), [0, 0, 0]],
+    ['Responses whose estimated start is followed by an output count only', RESPONSES, responsesStream({ ...USAGE[RESPONSES], estimated: true }, { output_tokens: 7 }), [0, 0, 0]],
     ['Responses whose last report has more input and no writes', RESPONSES, responsesStream(USAGE[RESPONSES]!, { input_tokens: 210, output_tokens: 7, input_tokens_details: { cached_tokens: 200 } }), [210, 200, 0]],
   ];
   it.each(reports.flatMap(([name, from, stream, counts]) => PROTOCOLS.filter((to) => to !== from).map((to) => ({ name, from, to, stream, counts }))))(

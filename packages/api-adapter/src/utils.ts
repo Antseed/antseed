@@ -428,7 +428,8 @@ export class UsageTally {
  */
 export function withBilledInput(usage: ReportedUsage, tally: UsageTally): ReportedUsage {
   const { outputTokens: _last, ...input } = tally.usage;
-  if (input.inputTokens === 0) return usage;
+  // No input either way, though a cache hit can come with a zero prompt count.
+  if (input.inputTokens === 0 && usage.inputTokens === 0) return usage;
   const { cacheWriteInputTokens: _replaced, ...reported } = usage;
   return { ...reported, ...input };
 }
