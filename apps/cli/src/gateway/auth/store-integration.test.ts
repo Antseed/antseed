@@ -58,6 +58,35 @@ describe('console auth against the real GatewayStore', () => {
     assert.equal(keyLogin.body.me.key.limits.monthly, '2.000000')
   })
 
+  it('a new invite link cancels sign-ups started from the old one; a sign-in method marks the member joined', async () => {
+    harness = await startHarness({ makeStore: realStore() })
+    const store = harness.store as unknown as GatewayStore
+    const browser = harness.browser()
+
+    const first = store.createInvite({ label: 'Noor', email: null, orgRole: 'member', workspaces: [], expiresAt: harness.clock.now + 3_600_000, createdBy: null })
+    const stale = await browser.request('POST', '/auth/invite', { token: first.token })
+    assert.equal(stale.status, 200)
+    const resent = store.reissueInvite(first.invite.memberId, { expiresAt: harness.clock.now + 3_600_000, createdBy: null })!
+
+    const wallet = Wallet.createRandom()
+    const signUp = async (enrollment: string) => {
+      const message = (await browser.request('POST', '/auth/wallet/nonce', { address: wallet.address })).body.message
+      return browser.request('POST', '/auth/wallet/verify', { message, signature: await wallet.signMessage(message), enrollment })
+    }
+    const refused = await signUp(stale.body.enrollment)
+    assert.equal(refused.status, 400, JSON.stringify(refused.body))
+    assert.equal(store.getMember(first.invite.memberId)!.status, 'invited')
+    assert.equal(store.getMember(first.invite.memberId)!.joinedAt, null)
+
+    const fresh = await browser.request('POST', '/auth/invite', { token: resent.token })
+    assert.equal(fresh.status, 200)
+    const accepted = await signUp(fresh.body.enrollment)
+    assert.equal(accepted.status, 200, JSON.stringify(accepted.body))
+    const joined = store.getMember(first.invite.memberId)!
+    assert.equal(joined.status, 'active')
+    assert.notEqual(joined.joinedAt, null)
+  })
+
   it('says why an invite or API key did not work', async () => {
     harness = await startHarness({ makeStore: realStore() })
     const store = harness.store as unknown as GatewayStore
