@@ -5,6 +5,7 @@ import type { ApiKeyRecord, GatewayStore, KeyUsageSummary, MemberRecord, Workspa
 import type { ConsoleDeps } from './deps.js'
 import { ConsoleError } from './router.js'
 import type { ApiKey, Member, MemberSummary, SpendLimits, Workspace, WorkspaceSummary } from './types.js'
+import { memberNeverJoined } from '../services/members.js'
 
 export function badRequest(message: string, code = 'invalid_request'): ConsoleError {
   return new ConsoleError(400, code, message)
@@ -126,17 +127,19 @@ export function workspaceDto(store: GatewayStore, workspace: WorkspaceRecord): W
 }
 
 export function memberDto(deps: ConsoleDeps, member: MemberRecord): Member {
+  const credentials = deps.memberCredentials?.(member.id) ?? []
   return {
     id: member.id,
     label: member.label,
     email: member.email,
     orgRole: member.orgRole,
     status: member.status,
-    credentials: deps.memberCredentials?.(member.id) ?? [],
+    credentials,
     limits: limitsToWire(member.limits),
     routingPolicy: member.routingPolicy,
     maxKeys: member.maxKeys,
     createdAt: member.createdAt,
+    neverJoined: memberNeverJoined(member, credentials),
   }
 }
 
