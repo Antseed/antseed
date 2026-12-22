@@ -153,8 +153,7 @@ export class TrustSignalsClient {
       const agentId = toSafeNumber(round1.value(call.agentId));
       if (agentId === undefined) continue;
       if (agentId <= 0) {
-        // A proven wash trader counts as a failed read instead, so its identity alone never scores it.
-        if (round1.value(call.washFlagged) !== true) unregistered.add(call.seller);
+        unregistered.add(call.seller);
         continue;
       }
       agentIds.set(call.seller, agentId);

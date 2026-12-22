@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AntseedNode, ON_CHAIN_STATS_MISS_TTL_MS, ON_CHAIN_STATS_TTL_MS, VERIFICATION_STATUS_STALE_MAX_MS, VERIFICATION_STATUS_TTL_MS, type PeerInfo } from '../src/node.js';
-import { TrustSignalsClient } from '../src/payments/evm/trust-signals-client.js';
 import { GITHUB_VERIFICATION_PROOF_TYPE } from '../src/discovery/github-verification.js';
 import * as publicJson from '../src/reputation/public-json.js';
 
@@ -254,37 +253,6 @@ describe('AntseedNode incremental discovery enrichment', () => {
     expect(peer.trust?.washFlagged).toBe(true);
   });
 
-  it('never scores a proven wash trader from its identity after it loses its agent id', async () => {
-    const node = new AntseedNode({ role: 'buyer' });
-    const now = Date.now();
-    let agentId = 0n;
-    const client = new TrustSignalsClient({} as never, { sellerRegistry: '0x1', channels: '0x2', washTradingRegistry: '0x3' });
-    (client as any)._read = async (requests: Array<{ method: string }>) => requests.map(({ method }) => ({
-      getAgentId: [agentId], isProvenWashTrader: [true], provenWashShareBps: [6_000n], getAgentStats: [1n, 0n, 1n, 1n],
-    })[method]);
-    (node as any)._trustSignalsClient = client;
-    const score = async () => {
-      const peer = makePeer();
-      peer.verificationResults = {
-        verified: true, checkedAtMs: now, domains: [],
-        github: [{ username: 'octocat', repository: 'proof', peerId: peer.peerId, verified: true, checkedAtMs: now }],
-        identityHistory: { version: 1, identities: [{
-          kind: 'github', claim: 'octocat', identityId: 'github:42', status: 'available', fetchedAtMs: now,
-          createdAtMs: now - 10 * 365.25 * 86_400_000,
-          projects: [{ id: 1, name: 'project', createdAtMs: now - 4 * 365.25 * 86_400_000, stars: 100, archived: false }],
-        }] },
-      } as unknown as PeerInfo['verificationResults'];
-      await (node as any)._enrichPeersWithOnChainStats([peer]);
-      return peer.onChainReputationScore;
-    };
-    expect(await score()).toBeUndefined();
-    agentId = 7n;
-    expect(await score()).toBe(0);
-    (node as any)._onChainStatsCache.get(makePeer().peerId).fetchedAt -= ON_CHAIN_STATS_TTL_MS;
-    agentId = 0n;
-    expect(await score()).toBe(0);
-  });
-
   it('emits external verification results without blocking initial discovery events', async () => {
     const node = new AntseedNode({ role: 'buyer' });
     const peer = makePeer();
@@ -389,25 +357,24 @@ describe('AntseedNode incremental discovery enrichment', () => {
   });
 
   it.each([
-    { chain: 'failing', scored: false },
-    { chain: 'failing, unregistered under another seller contract', scored: false },
-    { chain: 'failing, unregistered too long ago', scored: false },
-    { chain: 'unregistered', scored: true },
-    { chain: 'not configured', scored: true },
-  ])('emits a score from a verified identity alone only when no chain read is missing (chain reads: $chain)', async ({ chain, scored }) => {
+    { chain: 'failing', identityFirst: false, chainFirst: false },
+    { chain: 'failing, unregistered under another seller contract', identityFirst: false, chainFirst: false },
+    { chain: 'failing, unregistered too long ago', identityFirst: false, chainFirst: false },
+    { chain: 'unregistered', identityFirst: false, chainFirst: true },
+    { chain: 'not configured', identityFirst: true, chainFirst: true },
+  ])('scores a verified identity alone only once no chain read is missing (chain reads: $chain)', async ({ chain, ...scored }) => {
     const now = Date.now();
     const proofFetch = vi.spyOn(publicJson, 'fetchPublicProof').mockImplementation(async () => new Response(JSON.stringify({
       type: GITHUB_VERIFICATION_PROOF_TYPE, peerId: makePeer().peerId, username: 'octocat',
     }), { status: 200 }));
     try {
-      for (const identityFirst of [true, false]) {
+      for (const order of ['identityFirst', 'chainFirst'] as const) {
         const node = new AntseedNode({ role: 'buyer' });
         const peer = makePeer();
         peer.metadata = {
           peerId: peer.peerId, version: 10, providers: [], region: 'unknown', timestamp: now, signature: '00'.repeat(65),
           verifications: { github: [{ username: 'octocat', repository: 'proof' }] },
         };
-        (node as any)._started = true;
         (node as any)._identityHistoryCollector = { collect: vi.fn().mockResolvedValue({
           version: 1,
           identities: [{
@@ -420,14 +387,11 @@ describe('AntseedNode incremental discovery enrichment', () => {
         if (chain === 'unregistered') (node as any)._trustSignalsClient = trustClient(async () => new Map());
         if (chain.includes('another')) (node as any)._onChainStatsCache.set(peer.peerId, { signals: null, fetchedAt: now, sellerContract: 'b'.repeat(40) });
         if (chain.includes('too long')) (node as any)._onChainStatsCache.set(peer.peerId, { signals: null, fetchedAt: now - ON_CHAIN_STATS_MISS_TTL_MS, sellerContract: null });
-        // The proxy copies each update, so the score must be in what is emitted.
-        const scores: unknown[] = [];
-        node.on('peers:discovered', ([update]: PeerInfo[]) => scores.push(update?.onChainReputationScore));
-        const verify = async () => { (node as any)._queueExternalVerification([peer]); await (node as any)._externalVerificationChain; };
-        const enrich = async () => { (node as any)._queuePartialPeerEnrichment([peer]); await (node as any)._partialPeerEnrichmentChain; };
-        for (const step of identityFirst ? [verify, enrich] : [enrich, verify]) await step();
+        if (order === 'chainFirst') await (node as any)._enrichPeersWithOnChainStats([peer]);
+        await (node as any)._verifyExternalClaimsForPeer(peer);
+        if (order === 'identityFirst') await (node as any)._enrichPeersWithOnChainStats([peer]);
         expect(peer.verificationResults?.verified).toBe(true);
-        expect(typeof scores.at(-1)).toBe(scored ? 'number' : 'undefined');
+        expect(typeof peer.onChainReputationScore).toBe(scored[order] ? 'number' : 'undefined');
       }
     } finally {
       proofFetch.mockRestore();

@@ -1286,7 +1286,7 @@ export class AntseedNode extends EventEmitter {
       if (!this._started) {
         return;
       }
-      const enriched = peersToEnrich.filter((peer) => typeof peer.onChainStatsFetchedAt === "number" || peer.trust);
+      const enriched = peersToEnrich.filter((peer) => typeof peer.onChainStatsFetchedAt === "number");
       if (enriched.length === 0) {
         return;
       }
@@ -1597,8 +1597,10 @@ export class AntseedNode extends EventEmitter {
       // A changed seller contract resolves to another address: read again.
       const cacheTtlMs = cached?.signals ? ON_CHAIN_STATS_TTL_MS : ON_CHAIN_STATS_MISS_TTL_MS;
       if (cached && cached.sellerContract === sellerContractOf(p) && nowMs - cached.fetchedAt < cacheTtlMs) {
-        if (cached.signals) applyTrustSignals(p, cached.signals, cached.fetchedAt);
-        peersWithCompleteStats.add(p);
+        if (cached.signals) {
+          applyTrustSignals(p, cached.signals, cached.fetchedAt);
+          peersWithCompleteStats.add(p);
+        }
         continue;
       }
       toResolve.push(p);
@@ -1639,7 +1641,6 @@ export class AntseedNode extends EventEmitter {
         peersWithCompleteStats.add(p);
       } else if (unregistered.has(address)) {
         this._onChainStatsCache.set(p.peerId, { signals: null, fetchedAt, sellerContract: sellerContractOf(p) });
-        peersWithCompleteStats.add(p);
       } else {
         // The read failed (e.g. a throttled call): nothing is cached, so the
         // next pass retries it, and a previous snapshot is still shown.
