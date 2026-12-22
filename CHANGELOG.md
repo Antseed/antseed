@@ -61,6 +61,10 @@ This project uses selective package publishing. Each release entry lists the pub
 - Gateway: a stream that breaks off midway is recorded as a failed request and is no longer kept for resume. Accepted video jobs are kept.
 - System proxy: a stream that breaks off midway now aborts the client's transfer, and a seller's error reaches conversation clients as an error instead of a successful end.
 
+### Changed
+
+- Website: the October funding post opens with a dated update line that gives the $5.7M total from the December announcement and links to it, so readers and search answers quoting the older post see the current total.
+
 ## 2026-12-19 — CLI 0.1.285, Desktop 0.2.116
 
 ### Packages
