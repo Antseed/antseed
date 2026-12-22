@@ -21,7 +21,6 @@ import { computeUsageCostUsdc } from '../src/payments/pricing.js';
 import { answerCostUsdc, generateWorkerEncryptionKey, openRequest, sealRequest, usageCounts } from '../src/colony-pool/e2e.js';
 import { decodeMetadata, encodeMetadata, getMetadataCodec } from '../src/discovery/metadata-codec.js';
 import { mergeProviderAnnouncements, METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metadata.js';
-import { maxAcceptableClaim } from '@antseed/protocol/billing';
 
 const enc = new TextEncoder();
 
@@ -325,9 +324,9 @@ describe('BuyerPaymentManager', () => {
     await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
 
     // Seller claims way more than buyer estimate * 1.4. With no token counts passed,
-    // the buyer counts raw bytes: the 1.4x fallback tolerance, plus rounding.
+    // the buyer counts raw bytes: the 1.4x fallback tolerance.
     const outrageousClaim = SAMPLE_ESTIMATE.cost * 10n;
-    const maxAcceptable = maxAcceptableClaim(SAMPLE_ESTIMATE.cost, 1.4, 1n);
+    const maxAcceptable = BigInt(Math.ceil(Number(SAMPLE_ESTIMATE.cost) * 1.4));
 
     const { payload } = await manager.signPerRequestAuth(
       sellerPeerId,

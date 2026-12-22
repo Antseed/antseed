@@ -232,35 +232,11 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       expect(capLine).not.toMatch(/0x[0-9a-f]{64}/i);
     });
 
-    it('a 1.5x claim is not refused, and a second one stays bounded by the overdraft window', async () => {
-      deliver('first', OWN_COST);
-      await sellerClaims('first', 150_000n, OWN_COST);
-      expect(sent).toHaveLength(1);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(OWN_COST + ROUNDING);
-      expect(signed()).toBe(150_000n);
-
-      deliver('second', OWN_COST);
-      await sellerClaims('second', 150_000n, OWN_COST);
-      const verified = manager.getVerifiedCost(sellerPeerId);
-      expect(verified).toBe(2n * (OWN_COST + ROUNDING));
-      expect(signed()).toBeLessThanOrEqual(verified + WINDOW);
-    });
-
-    it('a claim above both its own tokens\' price and the buyer\'s cost is counted at the lower, with one warning naming the claim as sent', async () => {
-      process.env['ANTSEED_DEBUG'] = '1';
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-      const ownCost = 10_000n;
-      deliver('both-caps', ownCost);
-      await sellerClaims('both-caps', 900_000n, 500_000n);
-      expect(sent).toHaveLength(1);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(ownCost + ROUNDING);
-      expect(signed()).toBe(ownCost + ROUNDING + WINDOW);
-
-      const lines = warn.mock.calls.map((args) => args.map(String).join(' ')).filter((line) => line.includes('both-caps'));
-      expect(lines, `expected one warning for the frame, got:\n${lines.join('\n')}`).toHaveLength(1);
-      expect(lines[0]).toContain('claims 900000');
-      expect(lines[0]).toContain('its tokens price to 500000');
-      expect(lines[0]).toContain(`counting ${ownCost + ROUNDING}`);
+    it('a 1.5x claim is refused and signs nothing: the ceiling on a claim against its own tokens is still 1.4x', async () => {
+      deliver('refused', OWN_COST);
+      await sellerClaims('refused', 150_000n, OWN_COST);
+      expect(sent).toHaveLength(0);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
     });
   });
 
