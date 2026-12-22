@@ -183,14 +183,29 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
     [{ code: 'invalid_prompt' }, 400],
     [{ code: 'image_too_large' }, 400],
     [{ code: 'unsupported_parameter', type: 'invalid_request_error' }, 400],
-    // The seller's own fault, though OpenAI types them as request errors: another seller can answer.
+    // The seller's own fault, though OpenAI types it as a request error: another seller can answer.
     [{ code: 'model_not_found', type: 'invalid_request_error' }, 502],
-    [{ code: 'invalid_api_key', type: 'invalid_request_error' }, 502],
     [{ code: 'some_new_code' }, 502],
   ])('gives the error %j the status %i', (error, status) => {
     const { response: result } = translate('openai-responses', 'openai-chat-completions', { status: 'failed', error: { ...error, message: 'No.' }, output: [] });
     expect(result.statusCode).toBe(status);
     expect(jsonOf(result).error).toMatchObject({ ...error, message: 'No.' });
+  });
+
+  it.each([
+    { code: 'invalid_api_key', type: 'invalid_request_error', message: 'Incorrect API key provided: example-key' },
+    { code: 'credit_balance_exhausted', type: 'insufficient_quota', message: 'Organization example-org is out of funds.' },
+    { code: 'project_spend_limit_exceeded', message: 'Project example-project reached its limit.' },
+    { type: 'authentication_error', message: 'Bad key example-key' },
+    { type: 'permission_error', message: 'example-org may not use this model.' },
+    { type: 'billing_error', message: 'example-org has not paid.' },
+    { type: 'invalid_request_error', message: 'Your credit balance is too low to access the API.' },
+  ])('hides an error about the seller\'s own account: %j', (error) => {
+    const message = 'The service is unavailable on this seller right now';
+    const chat = translate('openai-responses', 'openai-chat-completions', { status: 'failed', error: { ...error, param: 'example-param' }, output: [] }).response;
+    expect([chat.statusCode, jsonOf(chat)]).toEqual([502, { error: { type: 'upstream_unavailable', code: 'upstream_unavailable', message } }]);
+    const messages = translate('openai-chat-completions', 'anthropic-messages', { error }).response;
+    expect([messages.statusCode, jsonOf(messages)]).toEqual([502, { type: 'error', error: { type: 'api_error', message } }]);
   });
 
   it('leaves incomplete, empty and complete answers as they were, also with an error that says nothing', () => {

@@ -6452,7 +6452,8 @@ export class BuyerProxy {
         && prepared.headers[ANTSEED_FAULT_ATTRIBUTION_HEADER]?.toLowerCase() !== 'buyer'
       ) {
         const adapted = adaptResponse(prepared)
-        prepared = adapted.response
+        // A seller's 200 can become an error only here, after the marker check above.
+        prepared = sanitizePeerBuyerFaultMarker(adapted.response)
         // Do not blame the seller when the raw reply carried valid output the adapter cannot translate,
         // while keeping incomplete-client attribution for the empty reply the client received.
         if (adapted.noAnswer === true && readAnswerBody(upstream.headers['content-type'], upstream.body).hasAnswer) {
@@ -6584,7 +6585,9 @@ export class BuyerProxy {
 
         const finishedAt = Date.now()
         if (!streamed) {
-          traceFor(res)?.noteAnswered(finishedAt, response.statusCode, freeTierRefusal !== null, {
+          // A 200 that said it failed is the error the client got, not an answer.
+          const answeredStatus = response.statusCode < 400 ? responseForClient.statusCode : response.statusCode
+          traceFor(res)?.noteAnswered(finishedAt, answeredStatus, freeTierRefusal !== null, {
             body: responseForClient.body,
             buyerFault: responseFaultAttribution(responseForClient) === 'buyer',
           })

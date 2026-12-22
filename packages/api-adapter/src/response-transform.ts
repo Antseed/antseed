@@ -135,17 +135,25 @@ const REQUEST_ERRORS = new Set<unknown>([
  * up to twice, and a seller charges for each 2xx it sends.
  */
 function failedAnswerStatus({ code, type }: Record<string, unknown>): number {
-  // OpenAI types these two as request errors, but they are the seller's.
-  if (code === 'model_not_found' || code === 'invalid_api_key') return 502;
+  // OpenAI types this one as a request error, but it is the seller's.
+  if (code === 'model_not_found') return 502;
   return REQUEST_ERRORS.has(code) || REQUEST_ERRORS.has(type) ? 400 : 502;
 }
 
-/** The error of a body that says it failed, or null. Never the body's output. */
+/** An error about the seller's own account: its key, or its credit in the words node's `isUpstreamOutOfCredit` reads. */
+const SELLER_ACCOUNT_ERROR = /\b(?:invalid_api_key|authentication_error|permission_error|billing_error|credit_balance_exhausted|\w+_(?:spend|usage)_limit_exceeded|positive balance|insufficient[_ ](?:balance|credits?|funds)|insufficient_quota|billing_hard_limit_reached|credit balance is too low|out of credits?|extra usage)\b/i;
+
+/** The error of a body that says it failed, or null. Never the body's output, nor anything of the seller's account. */
 function failedAnswerError(parsed: Record<string, unknown>, from: ServiceApiProtocol): Record<string, unknown> | null {
-  const { error, status } = parsed;
-  if (isRecord(error) && [error.message, error.code, error.type].some(isNonEmptyString)) return error;
-  const failed = from === 'openai-responses' && (status === 'failed' || status === 'cancelled');
-  return failed ? { message: extractErrorMessage(parsed) } : null;
+  const { status } = parsed;
+  const error = isRecord(parsed.error) ? parsed.error : {};
+  const named = [error.code, error.type, error.message].some(isNonEmptyString);
+  if (!named && !(from === 'openai-responses' && (status === 'failed' || status === 'cancelled'))) return null;
+  const message = extractErrorMessage(parsed);
+  if (SELLER_ACCOUNT_ERROR.test(`${error.code} ${error.type} ${message}`)) {
+    return { type: 'upstream_unavailable', code: 'upstream_unavailable', message: 'The service is unavailable on this seller right now' };
+  }
+  return named ? error : { message };
 }
 
 function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {

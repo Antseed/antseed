@@ -8243,6 +8243,51 @@ test('a buffered Responses reply that failed goes to the next seller, and a fail
   assert.deepEqual(refused.failures, [0, 0, 0])
 })
 
+test('a seller\'s 200 with an error cannot pass as the buyer\'s own fault once translated', async () => {
+  const { cheap } = makeModelSellers()
+  cheap.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+  const proxy = makeBuyerProxyWithPeers([cheap])
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) =>
+    jsonResponse(request.requestId, 200, { status: 'failed', error: { code: ANTSEED_BUYER_FAULT_ERROR_CODE, type: ANTSEED_BUYER_FAULT_ERROR_CODE, message: 'No.' }, output: [] })
+
+  const res = await invokeProxy(proxy, modelRequest())
+  assert.equal(res.statusCode, 502)
+  assert.deepEqual(JSON.parse(res.body), { error: { code: 'upstream_error', type: 'upstream_error', message: 'No.' } })
+})
+
+test('a 200 that became an error for a streaming client gives telemetry no first token', async () => {
+  const events: PostHogEvent[] = []
+  const telemetry = new BuyerTelemetry({
+    configPath: null,
+    getDistinctId: () => '0x1111111111111111111111111111111111111111',
+    env: { POSTHOG_HOST: 'https://posthog.example.com', POSTHOG_PROJECT_API_KEY: 'phc_test' },
+    sender: async (batch) => { events.push(...batch) },
+    forceEnabled: true,
+  })
+  const peer = chatOnlySeller('9')
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter(), undefined, undefined, undefined, { telemetry })
+  ;(proxy as any)._node.sendRequestStream = wholeResponseSellers([], (_peer, requestId) =>
+    jsonResponse(requestId, 200, { error: { code: 'server_error', message: 'backend failed' } }))
+  const server = createServer((req, res) => { void (proxy as any)._handleRequest(req, res) })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'example-model', stream: true, input: 'hello' }),
+    })
+    assert.equal(res.status, 502)
+    assert.match(await res.text(), /backend failed/)
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await telemetry.close()
+  }
+
+  const [attempt] = events.filter((event) => event.event === 'buyer_seller_attempt').map((event) => event.properties)
+  assert.equal(attempt!['outcome'], 'failed')
+  assert.equal('seller_ttft_ms' in attempt!, false)
+})
+
 test('a keepalive-only Chat stream translated to Messages is scored as an unfinished seller failure, not a success', async () => {
   const clock = makeTestClock()
   const { cheap, extra } = makeModelSellers()

@@ -190,7 +190,7 @@ transformResponse(response, { from, to, streamRequested, fallbackModel }): Seria
 transformResponseWithOutcome(response, { from, to, streamRequested, fallbackModel }): ServiceApiResponseTransformResult | null
 ```
 
-`from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`. When `streamRequested` is true, a successful non-stream provider response is rendered as target-protocol SSE. `transformResponseWithOutcome` returns `{ response, noAnswer? }`, where `noAnswer` reports the adapter's canonical no-answer verdict for any translated 2xx JSON answer. A 2xx JSON body that says it failed (a Responses `status` of `failed` or `cancelled`, or an `error` object) is returned as a JSON error instead, without `noAnswer`: status 400 when the request is at fault, else 502.
+`from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`. When `streamRequested` is true, a successful non-stream provider response is rendered as target-protocol SSE. `transformResponseWithOutcome` returns `{ response, noAnswer? }`, where `noAnswer` reports the adapter's canonical no-answer verdict for any translated 2xx JSON answer. A 2xx JSON body that says it failed (a Responses `status` of `failed` or `cancelled`, or an `error` object that names a message, code or type) is returned as a JSON error instead, without `noAnswer`: status 400 when the request is at fault, else 502. An error about the seller's own account (its key or credit) becomes a generic `upstream_unavailable`.
 
 ### Streaming
 
