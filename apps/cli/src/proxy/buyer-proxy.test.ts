@@ -3839,6 +3839,35 @@ for (const hasOtherSeller of [true, false]) {
   })
 }
 
+for (const found of [true, false]) {
+  test(`a pinned seller the refresh misses is looked up on its own DHT topic before its last known address is used (${found ? 'found' : 'not found'})`, async () => {
+    const services = { openai: { services: { 'gpt-5': ['openai-chat-completions' as const] } } }
+    const pinnedPeer: PeerInfo = { ...makePeer('a', ['openai']), publicAddress: '198.51.100.10:14532', providerServiceApiProtocols: services }
+    const attempts: string[] = []
+    let lookups = 0
+    const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: '/tmp/antseed-test', node: {
+      router: permissiveRouter(),
+      discoverPeers: async () => [makePeer('b', ['openai'])],
+      findPeer: async () => {
+        lookups += 1
+        return found ? { ...pinnedPeer, publicAddress: '198.51.100.20:14532' } : null
+      },
+      sendRequest: async (peer: PeerInfo, request: { requestId: string }) => {
+        attempts.push(peer.publicAddress ?? '')
+        return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
+      },
+    } as any }) as any
+    proxy._mergeStateFile = async () => true
+    // Known, but the cache is stale, so the request refreshes first.
+    proxy._cachedPeers = [pinnedPeer]
+
+    await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': pinnedPeer.peerId }, body: { model: 'gpt-5', messages: [] } }))
+
+    assert.equal(lookups, 1)
+    assert.deepEqual(attempts, [found ? '198.51.100.20:14532' : '198.51.100.10:14532'])
+  })
+}
+
 test('verifier preimage capture header stays local and enables exact capture', async () => {
   const peer = makePeer('a', ['openai'])
   const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
@@ -5970,10 +5999,18 @@ test('parsePersistedPeers restores GitHub identity history but never trusts pers
   assert.equal(unscored?.trust, undefined)
 })
 
+/** Check results of a seller whose GitHub identity was verified at `now`, worth identity points. */
+function verifiedIdentity(now: number): Pick<PeerInfo, 'verificationResults'> {
+  const year = 365.25 * 86_400_000
+  return { verificationResults: { verified: true, checkedAtMs: now, domains: [],
+    github: [{ username: 'portfolio', repository: 'proof', peerId: 'a'.repeat(40), verified: true, checkedAtMs: now }],
+    identityHistory: { version: 1, identities: [{ kind: 'github', claim: 'portfolio', identityId: 'github:42', status: 'available',
+      fetchedAtMs: now, createdAtMs: now - 5 * year, projects: [{ id: 1, name: 'alpha', createdAtMs: now - 4 * year, stars: 100, archived: false }] }] } } } as unknown as Pick<PeerInfo, 'verificationResults'>
+}
+
 /** A buyer proxy that knows a well-scored seller, and `refresh`, a node read of that seller merged into the proxy. */
 async function proxyWithScoredSeller(verified: boolean, verification: Partial<PeerInfo>) {
   const now = Date.now()
-  const year = 365.25 * 86_400_000
   const node = new AntseedNode({ role: 'buyer' }) as any
   node._sellerAddressResolver = { resolveSellerAddress: async () => 'seller' }
   const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter()) as any
@@ -5981,12 +6018,7 @@ async function proxyWithScoredSeller(verified: boolean, verification: Partial<Pe
   const refresh = async (signals: Record<string, unknown> | null): Promise<PeerInfo> => {
     node._onChainStatsCache.clear()
     node._trustSignalsClient = { readWithMisses: async () => ({ signals: new Map(signals ? [['seller', signals]] : []), unregistered: new Set(signals ? [] : ['seller']) }) }
-    const peer = { ...makePeer('a', ['openai']), lastSeen: Date.now(),
-      ...(verified ? { verificationResults: { verified: true, checkedAtMs: now, domains: [],
-        github: [{ username: 'portfolio', repository: 'proof', peerId: 'a'.repeat(40), verified: true, checkedAtMs: now }],
-        identityHistory: { version: 1, identities: [{ kind: 'github', claim: 'portfolio', identityId: 'github:42', status: 'available',
-          fetchedAtMs: now, createdAtMs: now - 5 * year, projects: [{ id: 1, name: 'alpha', createdAtMs: now - 4 * year, stars: 100, archived: false }] }] } } } : {}),
-    } as unknown as PeerInfo
+    const peer: PeerInfo = { ...makePeer('a', ['openai']), lastSeen: Date.now(), ...(verified ? verifiedIdentity(now) : {}) }
     await node._enrichPeersWithOnChainStats([peer])
     proxy._replacePeers([peer])
     return proxy._cachedPeers[0]
@@ -6034,6 +6066,41 @@ test('giving up the agent id does not lift a live DIFF penalty before it expires
     assert.equal(trust(peer, 'other-model'), peer.onChainReputationScore)
     assert.equal(trust(peer, 'gpt-4o'), peer.onChainReputationScore)
   }
+})
+
+/** Sends the first request after a restart: the saved seller list is stale, so it runs a real discovery first. */
+async function firstRequestAfterRestart(saved: Record<string, unknown>, scanned: Partial<PeerInfo>, minTrustScore: number) {
+  const seller: PeerInfo = { ...makePeer('a', ['openai']), providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } },
+    providerServiceApiProtocols: { openai: { services: { 'gpt-4o': ['openai-chat-completions'] } } } }
+  const sent: string[] = []
+  const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: '/tmp/antseed-test',
+    routingPreferences: { ...priceAndTrustPreferences, minTrustScore },
+    node: {
+      router: permissiveRouter(),
+      discoverPeers: async () => [{ ...seller, ...scanned }],
+      sendRequest: async (peer: PeerInfo, request: { requestId: string }) => {
+        sent.push(peer.peerId)
+        return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
+      },
+    } as any }) as any
+  proxy._mergeStateFile = async () => true
+  proxy._cachedPeers = parsePersistedPeers(JSON.parse(JSON.stringify({ discoveredPeers: [{ ...seller, ...saved }] })))
+  assert.equal(proxy._cachedPeers.length, 1)
+  await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-4o', messages: [] } }))
+  return sent
+}
+
+test('the first request after a restart ranks a seller by its saved score when the chain does not answer', async () => {
+  assert.deepEqual(await firstRequestAfterRestart({ onChainReputationScore: 72 }, {}, 60), ['a'.repeat(40)])
+})
+
+test('the first request after a restart applies a live DIFF penalty to a seller that gave up its agent id', async () => {
+  const now = Date.now()
+  const identity = verifiedIdentity(now)
+  const noAgentId = { ...identity, onChainAgentId: undefined, onChainVerificationStatus: undefined, onChainReputationScore: 5, trust: { score: 5 } } as unknown as Partial<PeerInfo>
+  const penalized = { ...identity, onChainAgentId: 7, onChainVerificationFetchedAt: now, onChainVerificationStatus: { sameCount: 0, diffCount: 5, pointsMultiplierBps: 0 } }
+  assert.deepEqual(await firstRequestAfterRestart({ ...identity, onChainAgentId: 7 }, noAgentId, 1), ['a'.repeat(40)])
+  assert.deepEqual(await firstRequestAfterRestart(penalized, noAgentId, 1), [])
 })
 
 test('parsePersistedPeers leaves metadata undefined when sellerContract is absent', () => {
