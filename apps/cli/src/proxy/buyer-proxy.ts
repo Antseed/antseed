@@ -2118,7 +2118,11 @@ export class BuyerProxy {
     timedLike: { peerId: string; serviceId: string },
     shape: Pick<RouteRequestShape, 'outputTokens' | 'streamed' | 'media'>,
   ): number | null {
-    const stats = this._sellerHealth.stats(timedLike.peerId, this._healthServiceKey(timedLike.serviceId), this._now())
+    const serviceKey = this._healthServiceKey(timedLike.serviceId)
+    // What the buyer saw on the seller's other models is borrowed without timings, and sets no deadline: a model it
+    // has not used with this seller gets the whole request timeout, whatever kind of answer it gives.
+    if (!this._sellerHealth.hasRecord(timedLike.peerId, serviceKey)) return null
+    const stats = this._sellerHealth.stats(timedLike.peerId, serviceKey, this._now())
     return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, shape.streamed === true, { media: shape.media === true })
   }
 
@@ -2146,7 +2150,7 @@ export class BuyerProxy {
   /**
    * Candidate selection and ranking for a model-only request. The real
    * routing path and `GET /_antseed/route-preview` both call this; the preview
-   * plans a made-up streamed request. `verdicts` lists every
+   * passes a made-up request and the shape to score it as. `verdicts` lists every
    * seller advertising the model with why it is (in)eligible; `candidates`
    * are the eligible ones in dispatch order.
    */
@@ -2570,7 +2574,7 @@ export class BuyerProxy {
     // A model sold only for images or speech is previewed as such a request is routed: on its sellers' media timings.
     const advertised = findAdvertisedServiceProtocols(peers, model)
     const media = advertised.length > 0 && advertised.every(isMediaProtocol)
-    const plan = this._planChatModelRoutes(peers, model, requestPolicy, { media })
+    const plan = this._planSyntheticModelRoutes(peers, model, requestPolicy, { media })
     const effective = plan.effectivePolicy
     const modelAllowed = policyAllowsModel(effective, model)
     // Routing never considers a service its seller announces as failing, so
@@ -4615,7 +4619,7 @@ export class BuyerProxy {
     // kind would use: the cheapest compatible one, not the first one advertised.
     const routable = new Set<string>()
     for (const protocol of CHAT_REQUEST_PROTOCOLS) {
-      for (const verdict of this._planChatModelRoutes(peers, serviceId, requestPolicy, { requestProtocol: protocol, openChannels }).verdicts) {
+      for (const verdict of this._planSyntheticModelRoutes(peers, serviceId, requestPolicy, { requestProtocol: protocol, openChannels }).verdicts) {
         if (verdict.eligible) routable.add(verdict.peer.peerId)
       }
       if (routable.size === peers.length) break
@@ -4629,7 +4633,7 @@ export class BuyerProxy {
    * video, speech); with one it resolves the provider a request of that kind uses.
    * `media` ranks it as an image or speech request without a stream instead of a streamed chat one.
    */
-  private _planChatModelRoutes(
+  private _planSyntheticModelRoutes(
     peers: PeerInfo[],
     model: string,
     requestPolicy: RoutingPolicy | null,
@@ -4644,8 +4648,8 @@ export class BuyerProxy {
       method: 'POST',
       path: '/v1/chat/completions',
       headers: { 'content-type': 'application/json' },
-      // There is no client request to read the delivery mode from: plan for a streamed one, as chat clients
-      // send. A request without a stream can rank the same sellers differently.
+      // Kept for the policy checks and the input-size estimate; the shape below sets the delivery mode used for
+      // scoring. There is no client request to read it from: chat is ranked as streamed, as chat clients send.
       body: new TextEncoder().encode(JSON.stringify({ model, stream: true })),
     }
     const freeOnly = isFreeOnlyPolicy(requestPolicy)

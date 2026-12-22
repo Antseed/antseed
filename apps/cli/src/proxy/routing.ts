@@ -249,8 +249,12 @@ export function findAdvertisedServiceProtocols(peers: PeerInfo[], requestedServi
   const requestedKey = canonicalModelKey(requestedService)
   if (!requestedKey) return []
   const protocols = new Set<string>()
-  for (const offer of buildNetworkServiceOffers(peers, { includeFailing })) {
-    if (!isRequestedServiceMatch(offer.serviceId, requestedService)) continue
+  // Only the matching services are built, as in `findAdvertisedServiceOffers`.
+  for (const offer of buildNetworkServiceOffers(peers, {
+    includeFailing,
+    modelKey: requestedKey,
+    only: (_provider, serviceId) => isRequestedServiceMatch(serviceId, requestedService),
+  })) {
     for (const protocol of offer.protocols) protocols.add(protocol)
     if (offer.protocol) protocols.add(offer.protocol)
   }

@@ -437,10 +437,13 @@ function median(values: number[]): number | null {
  * When the buyer saw the seller's answers start: for a streamed request, on its streams when it has any; for an
  * image or speech request, on its media answers only.
  */
-function observedFirstTokenMs(stats: SellerHealthStats | null, streamed = false, media = false): number | null {
+function observedFirstTokenMs(stats: SellerHealthStats | null, { streamed = false, media = false }: TimingMode = {}): number | null {
   const timing = media ? stats?.media : stats
   return (streamed ? timing?.streamFirstTokenMs : null) ?? timing?.firstTokenMs ?? null
 }
+
+/** Which of a seller's timings a request reads: of streamed or whole answers, of text or of media. */
+type TimingMode = Pick<RouteRequestShape, 'streamed' | 'media'>
 
 /**
  * The buyer's own speed for a seller, or null where `fallback` (the speed it reports, or the network's typical
@@ -468,14 +471,14 @@ function throughputSample(outputTokens: number, durationMs: number | null): numb
 }
 
 /** Typical speed among sellers the buyer has measured, used for sellers it has not. */
-export function networkSpeed(stats: Array<SellerHealthStats | null>, streamed = false, media = false): NetworkSpeed {
+export function networkSpeed(stats: Array<SellerHealthStats | null>, mode: TimingMode = {}): NetworkSpeed {
   return {
     firstTokenMs: median(stats.flatMap((entry) => {
-      const ms = observedFirstTokenMs(entry, streamed, media)
+      const ms = observedFirstTokenMs(entry, mode)
       return ms != null ? [ms] : []
     })) ?? DEFAULT_FIRST_TOKEN_MS,
     // Image and speech requests count no generation time, so they read no text speed.
-    tokensPerSecond: media
+    tokensPerSecond: mode.media
       ? DEFAULT_TOKENS_PER_SECOND
       : median(stats.flatMap((entry) => entry?.tokensPerSecond != null ? [entry.tokensPerSecond] : [])) ?? DEFAULT_TOKENS_PER_SECOND,
   }
@@ -490,7 +493,7 @@ export function scoreAdaptiveRoute(
   timeValueUsdPerSecond = DEFAULT_TIME_VALUE_USD_PER_SECOND,
 ): AdaptiveRouteScore {
   const probability = successProbability(stats, reportedSuccessPrior(input.reported) ?? SELLER_SUCCESS_PRIOR)
-  const ownFirstTokenMs = observedFirstTokenMs(stats, shape.streamed, shape.media)
+  const ownFirstTokenMs = observedFirstTokenMs(stats, shape)
   // The first-token time a seller reports is timed on generated text, so it says nothing of when media comes.
   const reportedFirstTokenMs = shape.media ? undefined : input.reported?.firstTokenMsP50
   const firstTokenMs = ownFirstTokenMs ?? reportedFirstTokenMs ?? network.firstTokenMs
@@ -573,7 +576,7 @@ export function orderAdaptiveRoutes<T>(
     const { peerId, serviceId } = inputs.get(candidate)!
     return [candidate, book.stats(peerId, serviceId, now)]
   }))
-  const network = networkSpeed([...stats.values()], shape.streamed, shape.media)
+  const network = networkSpeed([...stats.values()], shape)
   const scores = new Map(candidates.map((candidate) => [
     candidate,
     scoreAdaptiveRoute(inputs.get(candidate)!, stats.get(candidate)!, shape, network, now, options.timeValueUsdPerSecond),
@@ -681,7 +684,7 @@ export function adaptiveFirstTokenTimeoutMs(
   if (!stats || stats.successes < 2) return null
   // A streamed answer is timed on the seller's stream starts alone, once it has any: its answers without a
   // stream, fast or slow, say nothing about when a stream starts.
-  const firstTokenMs = observedFirstTokenMs(stats, streamed, media)
+  const firstTokenMs = observedFirstTokenMs(stats, { streamed, media })
   // A seller the buyer knows but has not timed this kind of media from (its record may predate media timings)
   // still gets the longest wait, so one that stalls does not hold the request until the transport gives up.
   if (firstTokenMs === null) return media ? MAX_ADAPTIVE_TIMEOUT_MS : null
@@ -690,6 +693,7 @@ export function adaptiveFirstTokenTimeoutMs(
   // the higher one the seller's answers may prove. A media request counts the
   // default speed, never the seller's text speed.
   const tokensPerSecond = media ? DEFAULT_TOKENS_PER_SECOND : stats.tokensPerSecond ?? DEFAULT_TOKENS_PER_SECOND
+  // For media this is no measured time, only the allowance the buffered deadline has always had.
   const generationMs = streamed ? 0 : estimateGenerationMs(expectedOutputTokens, tokensPerSecond)
   return Math.round(Math.min(MAX_ADAPTIVE_TIMEOUT_MS, Math.max(30_000, 4 * (firstTokenMs + generationMs))))
 }

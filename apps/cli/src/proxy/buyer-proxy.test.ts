@@ -8819,6 +8819,24 @@ test('a seller with timings saved before this fix that stalls on its next image 
   assert.equal(attempts[1]!.at - attempts[0]!.at, 120_000)
 })
 
+test('a first image from a seller the buyer only chatted with is not given up on at 2 min', async (t) => {
+  const { clock, slow, proxy } = proxyWithImageSellers(t)
+  // Enough recent chat answers on another model that their half-weight counts reach the two a deadline needs.
+  for (let i = 0; i < 6; i += 1) {
+    proxy['_recordSellerSuccess'](slow.peerId, 'other-chat-model', { firstTokenMs: 500, outputTokens: 100, streamed: true })
+  }
+  assert.ok(proxy['_sellerHealth'].stats(slow.peerId, policyModelKey('gpt-5'), clock.now())!.successes >= 2)
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
+    attempts.push(peer.peerId)
+    return imageAfter(peer.peerId === slow.peerId ? 130_000 : 0, options.signal, request.requestId)
+  }
+
+  assert.equal((await invokeOnSellerDeadlineClock(t, proxy, imageRequest(), 180)).statusCode, 200)
+
+  assert.deepEqual(attempts, [slow.peerId])
+})
+
 test('an image seller that freezes after answers the buyer timed is still given up on within 2 min', async (t) => {
   // Seller health runs on the same clock as the answers, so its counts fade while the images are drawn, as they do
   // for a real buyer: two answers 40 s apart count for just under the two it needs, three for more.
@@ -8848,11 +8866,13 @@ test('the route preview of an image-only model ranks its sellers on their image 
   // What a seller reports is timed on its text, and is not shown as a reason for an image pick. The slower image
   // seller reports the faster text, so only image timings can put the other first.
   slow.providerServicePerformance = { openai: { services: { 'gpt-5': { requests: 300, successRate: 1, firstTokenMsP50: 300, tokensPerSecondP50: 90 } } } }
+  const recordImageTiming = (peer: PeerInfo, firstTokenMs: number, streamed = false) =>
+    proxy['_recordSellerSuccess'](peer.peerId, 'gpt-5', { firstTokenMs, streamed, media: true, outputTokens: IMAGE_USAGE.output_tokens })
   for (let i = 0; i < 3; i += 1) {
-    (proxy as any)._recordSellerSuccess(slow.peerId, 'gpt-5', { firstTokenMs: 50_000, outputTokens: 4_160, streamed: false, media: true })
-    ;(proxy as any)._recordSellerSuccess(other.peerId, 'gpt-5', { firstTokenMs: 5_000, outputTokens: 4_160, streamed: false, media: true })
+    recordImageTiming(slow, 50_000)
+    recordImageTiming(other, 5_000)
     // Its streams start at once, which says nothing of how long a whole image takes: the preview ranks whole ones.
-    ;(proxy as any)._recordSellerSuccess(slow.peerId, 'gpt-5', { firstTokenMs: 100, outputTokens: 4_160, streamed: true, media: true })
+    recordImageTiming(slow, 100, true)
   }
 
   const preview = await proxy['_routePreview']('gpt-5', null)
