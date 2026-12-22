@@ -144,8 +144,16 @@ describe('fetchWithDeadline redirects', () => {
 
 describe('StaggeredFallbackProvider', () => {
   const network = Network.from(CHAIN_ID);
-  const backend = (blockNumber: () => Promise<number>) => {
+  /** The endpoint's own `eth_chainId` answer, which the fallback provider asks for before a read. */
+  const answersChain = (provider: JsonRpcProvider, chainId: number) => {
+    vi.spyOn(provider, 'send').mockImplementation(async (method: string) => {
+      if (method === 'eth_chainId') return `0x${chainId.toString(16)}`;
+      throw new Error(`unexpected ${method}`);
+    });
+  };
+  const backend = (blockNumber: () => Promise<number>, chainId = CHAIN_ID) => {
     const provider = new JsonRpcProvider('http://127.0.0.1:1', network, { staticNetwork: network });
+    answersChain(provider, chainId);
     vi.spyOn(provider, 'getBlockNumber').mockImplementation(blockNumber);
     return provider;
   };
@@ -165,6 +173,17 @@ describe('StaggeredFallbackProvider', () => {
     await expect(provider.getBlockNumber()).resolves.toBe(7);
   });
 
+  it('skips a fallback whose endpoint is on another chain, though its configured network says Base', async () => {
+    const wrongChain = vi.fn(async () => 0);
+    const provider = staggered(
+      backend(async () => { throw new Error('rate limited'); }),
+      backend(wrongChain, 1),
+      backend(async () => 7),
+    );
+    await expect(provider.getBlockNumber()).resolves.toBe(7);
+    expect(wrongChain).not.toHaveBeenCalled();
+  });
+
   it('takes a revert from the first backend as the answer', async () => {
     const reverted = makeError('execution reverted', 'CALL_EXCEPTION');
     const second = vi.fn(async () => 7);
@@ -177,6 +196,7 @@ describe('StaggeredFallbackProvider', () => {
     const onChain = (chainId: number, balance: () => Promise<bigint>) => {
       const chain = Network.from(chainId);
       const provider = new JsonRpcProvider('http://127.0.0.1:1', chain, { staticNetwork: chain });
+      answersChain(provider, chainId);
       vi.spyOn(provider, 'getBalance').mockImplementation(balance);
       return provider;
     };

@@ -1,0 +1,46 @@
+.head .sub { max-width: 440px; text-wrap: balance; }
+.offer { display: grid; gap: 12px; justify-items: start; max-width: 480px; }
+.offer h3 { margin: 0; }
+
+@media (max-width: 899px) {
+  .section .panel { height: 480px; }
+}
+/* side by side under 1200 the text runs tall: the painting stays whole and square beside it instead of a cropped portrait */
+@media (min-width: 900px) and (max-width: 1199px) {
+  .section .panel { align-self: center; height: auto; aspect-ratio: 1; }
+}
+/* a painting that runs to its sides fades out at its four edges by day, as the others do (at night all the paintings read as framed) */
+@media (min-width: 900px) {
+  :global(:root:not([data-theme='dark'])) .section .soft {
+    mask-image: linear-gradient(90deg, transparent, #000 6%, #000 94%, transparent), linear-gradient(transparent, #000 6%, #000 94%, transparent);
+    mask-composite: intersect;
+  }
+}
+/* a phone: the text 20 inside the rail, on the first screen's line; eyebrow 16 over the title, 24 between the blocks, 32 over the
+   buttons; the painting whole and square, 24 over the next section */
+@media (max-width: 760px) {
+  .section .rail { padding-bottom: 24px; }
+  .section .text { gap: 24px; padding: 64px 20px 40px; }
+  .eyebrow { margin-bottom: -8px; }
+  .actions { margin-top: 8px; }
+  .section .panel { height: auto; aspect-ratio: 1; }
+  .section .head { max-width: 480px; }
+  .head .sub { max-width: none; }
+  /* its one button spans the column, as the other phone CTAs do */
+  .section .offer { justify-items: stretch; }
+  /* both point sections lay their pair out alike: two equal halves, or stacked where '$ANTS on Basescan ↗' can't fit a half
+     (the two never overlap: the minifier may reorder them) */
+  .section .actions { display: grid; }
+}
+@media (min-width: 480px) and (max-width: 760px) {
+  .section .actions { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+}
+@media (max-width: 479px) {
+  .section .actions { grid-template-columns: minmax(0, 1fr); }
+}
+@media (min-width: 1200px) {
+  .section .rail { box-sizing: border-box; min-height: 0; padding-block: 124px; }
+  .section .text { gap: 24px; padding-block: 0; }
+  .section .head { gap: 16px; }
+  .section .head .sub { max-width: none; margin-top: 0; line-height: 28px; text-wrap: pretty; }
+}

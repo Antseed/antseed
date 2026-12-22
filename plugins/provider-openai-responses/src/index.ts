@@ -15,12 +15,16 @@ import {
   BaseProvider,
   DEFAULT_HTTP_TIMEOUT_MS,
   buildServiceApiProtocols,
+  getHeader,
   parseCsv,
   parseNonNegativeNumber,
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
   parseServicePricingJson,
+  servicesAwaitingReasoning,
+  upstreamModelOf,
 } from '@antseed/provider-core';
+import { announceCodexReasoning, CODEX_LISTING_PROTOCOLS } from './reasoning.js';
 
 const DEFAULT_AUTH_FILE = '~/.codex/auth.json';
 const DEFAULT_BASE_URL = 'https://chatgpt.com/backend-api';
@@ -36,6 +40,8 @@ const RELAY_PATH = '/responses';
 const AUTH_CLAIM_PATH = 'https://api.openai.com/auth';
 const CLIENT_STREAM_REQUESTED_HEADER = 'x-antseed-client-stream-requested';
 const SESSION_ID_HEADER = 'session_id';
+// Codex itself now sends the hyphenated form.
+const CLIENT_SESSION_ID_HEADER = 'session-id';
 
 function expandHome(path: string): string {
   if (path === '~') return homedir();
@@ -271,10 +277,22 @@ function extractAccountIdFromTokens(accessToken: string, idToken: string | undef
   return fallbackAccountId;
 }
 
+// The request to relay, and what the answer needs to look like the one the
+// client asked for: one JSON body if it did not stream, and the `instructions`
+// moved into `input` given back.
+type PreparedRequest = { request: SerializedHttpRequest; forcedStream: boolean; movedInstructions?: string };
+
+// A complete upstream answer, shaped for the client.
+function finishResponse(response: SerializedHttpResponse, prepared: PreparedRequest): SerializedHttpResponse {
+  if (prepared.forcedStream) return collapseResponsesSseResponse(response, prepared.movedInstructions);
+  if (prepared.movedInstructions === undefined) return response;
+  return { ...response, body: sseInstructionsRestorer(prepared.movedInstructions)(response.body, true) };
+}
+
 function prepareRequestBody(
   request: SerializedHttpRequest,
   serviceRewriteMap: Record<string, string> | undefined,
-): { request: SerializedHttpRequest; forcedStream: boolean } {
+): PreparedRequest {
   if (request.method === 'GET' || request.method === 'HEAD') {
     return { request, forcedStream: false };
   }
@@ -312,39 +330,22 @@ function prepareRequestBody(
     delete parsed.temperature;
     delete parsed.top_p;
 
-    // The upstream backend requires `instructions` as a top-level field.
-    // Some clients (e.g. pi's openai-responses provider) send the system
-    // prompt as a developer/system message in `input` instead. Extract it
-    // and move to `instructions` so the request is accepted.
-    if (!parsed.instructions && Array.isArray(parsed.input)) {
-      const input = parsed.input as Array<Record<string, unknown>>;
-      const sysIdx = input.findIndex((m) => m.role === 'system' || m.role === 'developer');
-      if (sysIdx >= 0) {
-        const sysMsg = input[sysIdx]!;
-        let instructionText: string;
-        if (typeof sysMsg.content === 'string') {
-          instructionText = sysMsg.content;
-        } else if (Array.isArray(sysMsg.content)) {
-          instructionText = (sysMsg.content as Array<{ type?: string; text?: string }>)
-            .filter((c) => c.type === 'text' && typeof c.text === 'string')
-            .map((c) => c.text as string)
-            .join('');
-        } else {
-          instructionText = '';
-        }
-        parsed.instructions = instructionText;
-        input.splice(sysIdx, 1);
-      }
-    }
-
     // The backend routes a conversation to its prompt cache by the `session_id`
-    // header; `prompt_cache_key` in the body alone gets no cache hits. Codex
-    // sends both with the same id, so derive the header from the body key.
-    let headers = withoutHeader(request.headers, CLIENT_STREAM_REQUESTED_HEADER);
+    // header; `prompt_cache_key` in the body alone gets no cache hits. Codex sends
+    // both with the same id, so a body key becomes the header when the client sent
+    // no session header of its own. The session is the client's to name: without a
+    // key or a header the request goes out with none, as it would to the backend
+    // directly.
     const promptCacheKey = typeof parsed.prompt_cache_key === 'string' ? parsed.prompt_cache_key.trim() : '';
-    if (promptCacheKey && !getHeader(headers, SESSION_ID_HEADER)) {
-      headers = { ...headers, [SESSION_ID_HEADER]: promptCacheKey };
-    }
+    const clientSessionId = getHeader(request.headers, SESSION_ID_HEADER).trim()
+      || getHeader(request.headers, CLIENT_SESSION_ID_HEADER).trim();
+    const sessionFromCacheKey = promptCacheKey.length > 0 && clientSessionId.length === 0;
+    const movedInstructions = normalizeInput(parsed, clientSessionId.length > 0 || promptCacheKey.length > 0);
+    // A blank session header the key replaces goes too.
+    const headers = sessionFromCacheKey
+      ? withoutHeaders(request.headers, CLIENT_STREAM_REQUESTED_HEADER, SESSION_ID_HEADER, CLIENT_SESSION_ID_HEADER)
+      : withoutHeaders(request.headers, CLIENT_STREAM_REQUESTED_HEADER);
+    if (sessionFromCacheKey) headers[SESSION_ID_HEADER] = promptCacheKey;
 
     return {
       request: {
@@ -353,10 +354,121 @@ function prepareRequestBody(
         body: new TextEncoder().encode(JSON.stringify(parsed)),
       },
       forcedStream,
+      ...(movedInstructions !== undefined ? { movedInstructions } : {}),
     };
   } catch {
     return { request, forcedStream: false };
   }
+}
+
+// Shapes `input` the way this backend takes it, and returns the `instructions`
+// it moved into `input`, so the response can echo them as the client sent them.
+function normalizeInput(body: Record<string, unknown>, hasSession: boolean): string | undefined {
+  // The backend refuses a string `input` ("Input must be a list").
+  if (typeof body.input === 'string') {
+    body.input = [{ role: 'user', content: body.input }];
+  }
+  const instructions = body.instructions;
+  if (typeof instructions !== 'string' || instructions.length === 0) return undefined;
+  // Without a session the backend caches nothing, so there is nothing to gain.
+  if (!hasSession) return undefined;
+  // A stored or chained response keeps its `instructions` to its own turn; as an
+  // input message they would carry into every response that continues from it.
+  // A null id chains nothing.
+  if (body.store === true || body.previous_response_id != null || body.conversation != null) return undefined;
+  // An `input` that is neither a string nor a list goes to the backend to refuse,
+  // with its `instructions`, so nothing the client sent is lost.
+  const input = body.input;
+  if (input !== undefined && !Array.isArray(input)) return undefined;
+  // On gpt-6.2 the backend leaves `instructions` out of the prompt it caches, so
+  // no turn after the first reads them from the cache. A leading developer
+  // message means the same, is cached, and is how Codex sends its system prompt.
+  delete body.instructions;
+  body.input = [{ role: 'developer', content: [{ type: 'input_text', text: instructions }] }, ...(input ?? [])];
+  return instructions;
+}
+
+// A Response object echoes the request's `instructions`; give back the ones the
+// request sent before they were moved into `input`.
+function withInstructions(body: Record<string, unknown>, instructions: string): Record<string, unknown> {
+  return body.object === 'response' || 'instructions' in body ? { ...body, instructions } : body;
+}
+
+// One SSE event (its lines without the blank line that ends it). A Response
+// object's JSON may span several `data:` lines; they join with newlines.
+function restoreInstructionsInSseEvent(block: string, instructions: string): string {
+  const eol = /\r\n|\r|\n/.exec(block)?.[0] ?? '\n';
+  const lines = block.split(/\r\n|\r|\n/);
+  const dataIndexes = lines.flatMap((line, index) => (line.startsWith('data:') ? [index] : []));
+  if (dataIndexes.length === 0) return block;
+  const data = dataIndexes.map((index) => lines[index]!.slice('data:'.length).replace(/^ /, '')).join('\n');
+  try {
+    const parsed = JSON.parse(data) as Record<string, unknown>;
+    const nested = parsed.response;
+    if (!nested || typeof nested !== 'object' || Array.isArray(nested)) return block;
+    const restored = withInstructions(nested as Record<string, unknown>, instructions);
+    if (restored === nested) return block;
+    // The rewritten JSON goes on the first data line; the event's other fields keep their place.
+    const dataLines = new Set(dataIndexes);
+    const first = dataIndexes[0]!;
+    return lines
+      .flatMap((line, index) => {
+        if (index === first) return [`data: ${JSON.stringify({ ...parsed, response: restored })}`];
+        return dataLines.has(index) ? [] : [line];
+      })
+      .join(eol);
+  } catch {
+    return block;
+  }
+}
+
+// Restores moved `instructions` in the Response objects of an SSE stream, one
+// whole event at a time, however the stream is cut into chunks. Lines end in
+// LF, CRLF or CR, and a blank line ends an event. Scanning resumes where the
+// previous chunk stopped.
+function sseInstructionsRestorer(instructions: string): (data: Uint8Array, done: boolean) => Uint8Array {
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  const lineEnd = /\r\n|\r|\n/g;
+  let pending = '';
+  let cursor = 0; // where the next scan starts
+  let lineStart = 0; // start of the current line
+  let lastLineEnd = -1; // start of the line ending that closed the previous line, -1 at an event's start
+  return (data, done) => {
+    pending += decoder.decode(data, { stream: !done });
+    let out = '';
+    lineEnd.lastIndex = cursor;
+    cursor = pending.length;
+    for (let match = lineEnd.exec(pending); match; match = lineEnd.exec(pending)) {
+      const end = match.index + match[0].length;
+      // A CR at the end of what has arrived may be the first half of a CRLF.
+      if (match[0] === '\r' && end === pending.length && !done) {
+        cursor = match.index;
+        break;
+      }
+      if (match.index !== lineStart) {
+        lastLineEnd = match.index;
+        lineStart = end;
+        continue;
+      }
+      // A blank line ends the event: its lines run up to the previous line ending.
+      const eventEnd = lastLineEnd === -1 ? 0 : lastLineEnd;
+      out += restoreInstructionsInSseEvent(pending.slice(0, eventEnd), instructions) + pending.slice(eventEnd, end);
+      pending = pending.slice(end);
+      lineEnd.lastIndex = 0;
+      cursor = pending.length;
+      lineStart = 0;
+      lastLineEnd = -1;
+    }
+    if (done && pending.length > 0) {
+      out += restoreInstructionsInSseEvent(pending, instructions);
+      pending = '';
+      cursor = 0;
+      lineStart = 0;
+      lastLineEnd = -1;
+    }
+    return encoder.encode(out);
+  };
 }
 
 function parseClientStreamRequestedHeader(headers: Record<string, string>): boolean | undefined {
@@ -365,28 +477,26 @@ function parseClientStreamRequestedHeader(headers: Record<string, string>): bool
   return value.toLowerCase() === 'true';
 }
 
-function getHeader(headers: Record<string, string>, name: string): string {
-  const normalizedName = name.toLowerCase();
-  for (const [headerName, value] of Object.entries(headers)) {
-    if (headerName.toLowerCase() === normalizedName) return value;
-  }
-  return '';
-}
-
-function withoutHeader(headers: Record<string, string>, name: string): Record<string, string> {
-  const normalizedName = name.toLowerCase();
+function withoutHeaders(headers: Record<string, string>, ...names: string[]): Record<string, string> {
+  const dropped = new Set(names.map((name) => name.toLowerCase()));
   const next: Record<string, string> = {};
   for (const [headerName, value] of Object.entries(headers)) {
-    if (headerName.toLowerCase() !== normalizedName) next[headerName] = value;
+    if (!dropped.has(headerName.toLowerCase())) next[headerName] = value;
   }
   return next;
 }
 
-function collapseResponsesSseResponse(response: SerializedHttpResponse): SerializedHttpResponse {
+function collapseResponsesSseResponse(
+  response: SerializedHttpResponse,
+  movedInstructions?: string,
+): SerializedHttpResponse {
   const result = parseResponsesSse(new TextDecoder().decode(response.body));
   if (!result) {
     return response;
   }
+  const body = movedInstructions !== undefined && result.statusCode === undefined
+    ? withInstructions(result.body, movedInstructions)
+    : result.body;
 
   return {
     ...response,
@@ -395,7 +505,7 @@ function collapseResponsesSseResponse(response: SerializedHttpResponse): Seriali
       ...response.headers,
       'content-type': 'application/json',
     },
-    body: new TextEncoder().encode(JSON.stringify(result.body)),
+    body: new TextEncoder().encode(JSON.stringify(body)),
   };
 }
 
@@ -557,6 +667,9 @@ class OpenAIResponsesProvider implements Provider {
   readonly serviceCapabilities?: Provider['serviceCapabilities'];
   readonly maxConcurrency: number;
 
+  /** Present when a service waits for its effort list; the host calls it after `init()` (`Provider.fillCapabilities`). */
+  readonly fillCapabilities?: () => Promise<void>;
+
   private readonly inner: BaseProvider;
   private readonly serviceRewriteMap?: Record<string, string>;
 
@@ -616,8 +729,27 @@ class OpenAIResponsesProvider implements Provider {
         retryOn5xx: 3,
         retryBaseDelayMs: 1000,
         retryStatusCodes: [429],
+        // The login is the Codex CLI's: a Codex buyer's own agent (`codex_cli_rs/...`) goes on as before.
+        forwardClientUserAgent: /^codex/i,
       },
     });
+
+    const capabilities = config.serviceCapabilities;
+    if (capabilities && servicesAwaitingReasoning(config.services, config.serviceApiProtocols, capabilities, CODEX_LISTING_PROTOCOLS).length > 0) {
+      // The Codex model list names each model's effort levels; fill the lists the seller left unset, with the relay's token and account.
+      this.fillCapabilities = async () => {
+        const token = await tokenProvider.getToken();
+        const accountId = (tokenProvider.getState() as CodexTokenProviderState | null)?.accountId;
+        await announceCodexReasoning(
+          relayBaseUrl,
+          { authorization: `Bearer ${token}`, ...(accountId ? { 'chatgpt-account-id': accountId } : {}) },
+          config.services,
+          config.serviceApiProtocols,
+          capabilities,
+          upstreamModelOf(config.serviceRewriteMap),
+        );
+      };
+    }
   }
 
   async init(): Promise<void> {
@@ -633,8 +765,7 @@ class OpenAIResponsesProvider implements Provider {
     if ('response' in prepared) {
       return prepared.response;
     }
-    const response = await this.inner.handleRequest(prepared.request);
-    return prepared.forcedStream ? collapseResponsesSseResponse(response) : response;
+    return finishResponse(await this.inner.handleRequest(prepared.request), prepared);
   }
 
   async handleRequestStream(
@@ -652,28 +783,34 @@ class OpenAIResponsesProvider implements Provider {
       return prepared.response;
     }
     if (prepared.forcedStream) {
-      return collapseResponsesSseResponse(await this.inner.handleRequest(prepared.request));
+      return finishResponse(await this.inner.handleRequest(prepared.request), prepared);
     }
-    return this.inner.handleRequestStream!(prepared.request, callbacks);
+    const { movedInstructions } = prepared;
+    if (movedInstructions === undefined) {
+      return this.inner.handleRequestStream!(prepared.request, callbacks);
+    }
+    const restore = sseInstructionsRestorer(movedInstructions);
+    const response = await this.inner.handleRequestStream!(prepared.request, {
+      ...callbacks,
+      // The returned promise tells the relay to wait while the buyer's connection drains.
+      onResponseChunk: (chunk) => {
+        const data = restore(chunk.data, chunk.done);
+        if (data.length === 0 && !chunk.done) return undefined;
+        return callbacks.onResponseChunk({ ...chunk, data });
+      },
+    });
+    return finishResponse(response, prepared);
   }
 
-  private prepareRequest(
-    req: SerializedHttpRequest,
-  ): { request: SerializedHttpRequest; forcedStream: boolean } | { response: SerializedHttpResponse } {
+  private prepareRequest(req: SerializedHttpRequest): PreparedRequest | { response: SerializedHttpResponse } {
     const normalizedPath = req.path.split('?')[0] ?? req.path;
     const relayPath = toRelayPath(req.path);
     if (!relayPath) {
       return { response: buildError(req.requestId, 404, `Unsupported path: ${normalizedPath}`) };
     }
 
-    const preparedBody = prepareRequestBody(req, this.serviceRewriteMap);
-    return {
-      request: {
-        ...preparedBody.request,
-        path: relayPath,
-      },
-      forcedStream: preparedBody.forcedStream,
-    };
+    const prepared = prepareRequestBody(req, this.serviceRewriteMap);
+    return { ...prepared, request: { ...prepared.request, path: relayPath } };
   }
 }
 
@@ -716,8 +853,11 @@ const plugin: AntseedProviderPlugin = {
     const authFilePath = expandHome(config['OPENAI_RESPONSES_AUTH_FILE']?.trim() || DEFAULT_AUTH_FILE);
     const baseUrl = config['OPENAI_RESPONSES_BASE_URL']?.trim() || DEFAULT_BASE_URL;
     const serviceRewriteMap = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
-    const serviceCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
+    const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const serviceApiProtocols = buildServiceApiProtocols(allowedServices, 'openai-responses');
+    const fillsReasoning = servicesAwaitingReasoning(allowedServices, serviceApiProtocols, configuredCapabilities, CODEX_LISTING_PROTOCOLS).length > 0;
+    // Filled in place by `fillCapabilities`, so the provider holds the object even when the seller configured none.
+    const serviceCapabilities = configuredCapabilities ?? (fillsReasoning ? {} : undefined);
 
     return new OpenAIResponsesProvider({
       name: 'openai-responses',

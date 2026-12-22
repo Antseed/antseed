@@ -30,10 +30,9 @@ export interface LookupConfig {
   allowStaleMetadata: boolean;
   maxAnnouncementAgeMs: number;
   /**
-   * Maximum tolerated difference between the buyer's wall clock and the HTTP
-   * Date header returned by the seller metadata endpoint. When the skew exceeds
-   * this value, freshness checks use the seller's HTTP Date header instead of
-   * the buyer's local clock so misconfigured desktops can still discover peers.
+   * Maximum tolerated future-timestamp skew on signed metadata (and diagnostic
+   * threshold for flagging skew against the seller's HTTP Date header).
+   * Unauthenticated HTTP Date headers never override local freshness checks.
    */
   maxClientServerClockSkewMs: number;
   maxResults: number;
@@ -49,9 +48,8 @@ export const DEFAULT_LOOKUP_CONFIG: Omit<LookupConfig, "dht" | "metadataResolver
   requireValidSignature: true,
   allowStaleMetadata: false,
   maxAnnouncementAgeMs: 30 * 60 * 1000,
-  // Some desktops have wall clocks hours ahead/behind real UTC. Metadata HTTP
-  // responses include a seller-side Date header; if buyer-vs-seller clock skew
-  // is larger than this, trust the seller Date for freshness instead.
+  // Maximum future timestamp skew tolerated on signed metadata, and diagnostic
+  // threshold for flagging skew against a seller's HTTP Date header.
   maxClientServerClockSkewMs: 5 * 60 * 1000,
   // Old cap was 50, then 200; with subnet fan-out and larger live networks,
   // keep browse/discovery truncation comfortably above current scale while
@@ -85,6 +83,11 @@ type ResolveLookupResultsOptions = {
   metadataPeerId?: string;
   maxResults?: number;
   onResult?: (result: LookupResult) => void | Promise<void>;
+  /**
+   * Endpoints (`host:port`) already fetched earlier in the same sweep. They
+   * are skipped, and the endpoints fetched now are added to the set.
+   */
+  attemptedEndpoints?: Set<string>;
 };
 
 /**
@@ -164,6 +167,13 @@ export class PeerLookup {
     const merged: PeerEndpoint[] = [];
     const partialResults: LookupResult[] = [];
     const sweepStartedAt = Date.now();
+    // Incremental sweeps fetch each endpoint's metadata once, even when the
+    // wildcard and its subnet both return it, and fetch it while the next
+    // topic is looked up: the HTTP fetches don't share the DHT's UDP socket,
+    // so waiting on them only stretched the sweep by every phase's slowest
+    // endpoint.
+    const attemptedEndpoints = new Set<string>();
+    const pendingPartials: Promise<unknown>[] = [];
 
     // Stage 1: wildcard, on its own. Warm the routing table.
     const wildcardStartedAt = Date.now();
@@ -182,12 +192,13 @@ export class PeerLookup {
         phase: "wildcard",
         endpointCount: wildcardEndpoints.length,
       };
-      await this.resolveLookupResults(shuffle(wildcardEndpoints), {
+      pendingPartials.push(this.resolveLookupResults(shuffle(wildcardEndpoints), {
+        attemptedEndpoints,
         onResult: async (result) => {
           partialResults.push(result);
           await onPartial([result], context);
         },
-      });
+      }));
     }
 
     // Stage 2: per-subnet, sequential. Each lookup gets the full operation
@@ -225,23 +236,26 @@ export class PeerLookup {
           subnet,
           endpointCount: subnetEndpoints.length,
         };
-        await this.resolveLookupResults(shuffle(subnetEndpoints), {
+        pendingPartials.push(this.resolveLookupResults(shuffle(subnetEndpoints), {
+          attemptedEndpoints,
           onResult: async (result) => {
             resolvedCount += 1;
             partialResults.push(result);
             await onPartial([result], context);
           },
-        });
-        debugLog(
-          `[PeerLookup] ${mode}: subnet ${subnet}/${SUBNET_COUNT - 1} partial metadata resolved `
-          + `${resolvedCount}/${subnetEndpoints.length} in ${Date.now() - partialStartedAt}ms`,
-        );
+        }).then(() => {
+          debugLog(
+            `[PeerLookup] ${mode}: subnet ${subnet}/${SUBNET_COUNT - 1} partial metadata resolved `
+            + `${resolvedCount}/${subnetEndpoints.length} in ${Date.now() - partialStartedAt}ms`,
+          );
+        }));
       }
       nextStart = (subnet + 1) % SUBNET_COUNT;
     }
     this.nextSubnetStart = nextStart;
 
     if (onPartial) {
+      await Promise.all(pendingPartials);
       const deduped = this.deduplicateResultsByPeerId(partialResults);
       debugLog(
         `[PeerLookup] ${mode}: emitted ${deduped.length} incremental metadata result(s) from `
@@ -297,7 +311,7 @@ export class PeerLookup {
     const metadataPeerId = options?.metadataPeerId;
 
     // Deduplicate endpoints before firing parallel requests
-    const seenEndpoints = new Set<string>();
+    const seenEndpoints = options?.attemptedEndpoints ?? new Set<string>();
     const uniquePeers: PeerEndpoint[] = [];
     for (const peer of peers) {
       const key = `${peer.host.toLowerCase()}:${peer.port}`;
@@ -401,9 +415,9 @@ export class PeerLookup {
       }
       if (freshness.clockSkewSuspected) {
         debugWarn(
-          `[PeerLookup] Accepting ${version} metadata from ${endpoint} using seller HTTP Date; `
-          + `client clock skew suspected clientAgeMs=${freshness.clientAgeMs} `
-          + `serverAgeMs=${freshness.ageMs} `
+          `[PeerLookup] Clock skew suspected against ${endpoint} HTTP Date `
+          + `(ignoring unauthenticated header for freshness) `
+          + `clientAgeMs=${freshness.clientAgeMs} `
           + `clientServerSkewMs=${freshness.clientServerSkewMs ?? 'unknown'} `
           + `maxAgeMs=${this.config.maxAnnouncementAgeMs} `
           + `peerId=${metadata.peerId?.slice(0, 12) ?? 'unknown'}...`,
@@ -439,23 +453,45 @@ export class PeerLookup {
     stale: boolean;
     clockSkewSuspected: boolean;
   } {
-    const clientNowMs = metadata.resolvedAtMs ?? Date.now();
-    const clientAgeMs = clientNowMs - metadata.timestamp;
-    const serverDateMs = metadata.serverDateMs;
-    const clientServerSkewMs = serverDateMs !== undefined ? clientNowMs - serverDateMs : undefined;
-    const useServerDate = (
-      serverDateMs !== undefined
-      && clientServerSkewMs !== undefined
-      && Math.abs(clientServerSkewMs) > this.config.maxClientServerClockSkewMs
+    const clientNowMs = (
+      typeof metadata.resolvedAtMs === "number" && Number.isFinite(metadata.resolvedAtMs)
+        ? metadata.resolvedAtMs
+        : Date.now()
     );
-    const ageMs = useServerDate ? serverDateMs - metadata.timestamp : clientAgeMs;
+    const clientAgeMs = (
+      typeof metadata.timestamp === "number" && Number.isFinite(metadata.timestamp)
+        ? clientNowMs - metadata.timestamp
+        : Number.NaN
+    );
+    const maxAgeMs = Number.isFinite(this.config.maxAnnouncementAgeMs)
+      ? Math.max(0, this.config.maxAnnouncementAgeMs)
+      : DEFAULT_LOOKUP_CONFIG.maxAnnouncementAgeMs;
+    const maxClockSkewMs = Number.isFinite(this.config.maxClientServerClockSkewMs)
+      ? Math.max(0, this.config.maxClientServerClockSkewMs)
+      : DEFAULT_LOOKUP_CONFIG.maxClientServerClockSkewMs;
+    const serverDateMs = (
+      typeof metadata.serverDateMs === "number" && Number.isFinite(metadata.serverDateMs)
+        ? metadata.serverDateMs
+        : undefined
+    );
+    const clientServerSkewMs = serverDateMs !== undefined ? clientNowMs - serverDateMs : undefined;
+    const clockSkewSuspected = (
+      clientServerSkewMs !== undefined
+      && Math.abs(clientServerSkewMs) > maxClockSkewMs
+    );
+    // HTTP Date is unauthenticated: judge freshness strictly against clientNowMs and bound future skew.
+    const stale = (
+      !Number.isFinite(clientAgeMs)
+      || clientAgeMs > maxAgeMs
+      || clientAgeMs < -maxClockSkewMs
+    );
     return {
-      ageMs,
+      ageMs: clientAgeMs,
       clientAgeMs,
       ...(clientServerSkewMs !== undefined ? { clientServerSkewMs } : {}),
-      reference: useServerDate ? "server" : "client",
-      stale: ageMs > this.config.maxAnnouncementAgeMs,
-      clockSkewSuspected: useServerDate,
+      reference: "client",
+      stale,
+      clockSkewSuspected,
     };
   }
 

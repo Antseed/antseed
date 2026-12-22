@@ -9,7 +9,7 @@ sidebar_label: Run on a server
 
 A [gateway](/docs/gateway) is most useful when it is always on. The gateway installer sets one up on a Linux server with a single command.
 
-**Prerequisites:** a Linux server with systemd (Ubuntu, Debian, Fedora, RHEL and similar) on x64 or arm64, root access, and, for HTTPS on your own domain, a DNS record pointing at the server with ports 80 and 443 open.
+**Prerequisites:** a Linux server with systemd (Ubuntu, Debian, Fedora, RHEL and similar) on x64 or arm64, root access, and, for HTTPS on your own domain, a DNS record pointing at the server with ports 80 and 443 open. To run it in a container instead, see [Run with Docker](/docs/gateway/docker).
 
 ## Install
 
@@ -51,6 +51,37 @@ Flag values are visible in `ps` and shell history, so pass secrets in the enviro
 curl -fsSL --proto '=https' --tlsv1.2 https://antseed.com/install-gateway.sh \
   | sudo CLOUDFLARED_TUNNEL_TOKEN="…" bash -s -- --public-url https://gateway.example.com
 ```
+
+### Keep long-running requests alive through a proxy
+
+The gateway answers chat completions as streamed responses that can stay open for minutes (long generations, reasoning models). Any proxy in front of it must pass streams through without buffering or short idle timeouts, or the connection is cut mid-answer and clients retry — which looks like the gateway flapping while it is perfectly healthy.
+
+- **Your own reverse proxy** (`--public-url` mode): disable response buffering and raise the read timeout. A minimal nginx site that fronts the gateway:
+
+  ```nginx
+  server {
+      listen 443 ssl;
+      server_name gateway.example.com;
+      # ... your TLS certificate ...
+
+      location / {
+          proxy_pass http://127.0.0.1:8379;
+          proxy_http_version 1.1;
+          proxy_set_header Host $host;
+          proxy_set_header X-Real-IP $remote_addr;
+          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+          proxy_set_header X-Forwarded-Proto $scheme;
+          proxy_set_header Upgrade $http_upgrade;
+          proxy_set_header Connection "upgrade";
+          proxy_buffering off;                 # stream as it comes
+          proxy_read_timeout 300s;             # long generations
+          proxy_send_timeout 300s;
+      }
+  }
+  ```
+
+- **Cloudflare**: proxied (orange-cloud) records and named tunnels both route traffic through the Cloudflare edge, which applies a read/idle timeout of about 100 seconds: a stream is cut once no bytes have flowed for that long. A continuously flowing stream is fine; the risk is the quiet phase of long generations (reasoning models can emit nothing for a minute or more) — the edge then closes the connection even though the origin is healthy. For dependable long streams, point the DNS record at the server **DNS-only** (grey cloud) so requests reach your own proxy (and TLS) directly and no edge timeout applies; if you keep Cloudflare in front, make sure the gateway streams continuously (a heartbeat or flush while thinking) rather than staying silent.
+- **Health checks**: the gateway serves `/healthz` on its port; point uptime monitors and load-balancer probes at `https://gateway.example.com/healthz`.
 
 ### Console sign-in options
 
@@ -160,6 +191,12 @@ sudo systemctl restart antseed-buyer antseed-gateway
 ```
 
 You can also set **Base RPC URL** under **Settings → Buyer → Payments**. A value from the environment overrides the saved one.
+
+## Branding
+
+Under **Settings → General → Branding**, organization owners and admins can set a **Company name** and upload a **Logo** (PNG, JPEG, WebP or SVG, up to 256 KiB), with an optional second logo for dark mode. They replace the Antseed name and logo in the console's top bar, on the sign-in page and in the browser tab. Without a logo, the name shows as text. Anyone who can open the sign-in page sees them.
+
+To go back to the Antseed logo, remove the logo, clear the name and save.
 
 ## Upgrade
 

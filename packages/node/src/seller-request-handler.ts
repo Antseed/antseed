@@ -1,20 +1,33 @@
 import type { PeerAnnouncer } from './discovery/announcer.js';
+import { WORKER_E2E_CAPABILITY } from './colony-pool/worker-crypto.js';
+import { envelopePayment, sealedResponseWorker } from './colony-pool/worker-payment.js';
 import type {
   Provider,
   ProviderRequestRefusal,
   ProviderStreamCallbacks,
 } from './interfaces/seller-provider.js';
-import { ANTSEED_ATTEST_PATH, ANTSEED_CHANNEL_BINDING_HEADER, type Prover } from './interfaces/plugin.js';
+import { ANTSEED_ATTEST_PATH, ANTSEED_CHANNEL_BINDING_HEADER, ANTSEED_PROVIDER_CONTROL_PATH, type Prover } from './interfaces/plugin.js';
 import type { SellerSessionTracker } from './metering/seller-session-tracker.js';
 import type { PaymentMux } from './p2p/payment-mux.js';
 import type { Identity } from './p2p/identity.js';
 import type { ChannelsClient } from './payments/evm/channels-client.js';
-import type { SellerPaymentManager } from './payments/seller-payment-manager.js';
+import type { SellerPaymentManager, VideoJobHold } from './payments/seller-payment-manager.js';
 import type { SellerFreeUsageManager } from './payments/seller-free-usage-manager.js';
-import type { FreeTierDecision, SellerFreeTierLimiter } from './payments/seller-free-tier-limiter.js';
+import type { FreeTierDecision, FreeTierScreenRefusal, SellerFreeTierLimiter } from './payments/seller-free-tier-limiter.js';
 import type { BuyerUsageReservation, SellerBuyerLimiter } from './payments/seller-buyer-limiter.js';
 import { FREE_TIER_SERVED_COVERED, FREE_TIER_SERVED_HEADER, powerToAntsEpochs } from './payments/free-tier-program.js';
 import { FREE_TIER_DELEGATIONS_HEADER } from './payments/free-tier-delegation.js';
+
+/** A free request screening refused, or one the free tier counted. */
+type FreeTierOutcome =
+  | { kind: 'refused'; refusal: FreeTierScreenRefusal }
+  | { kind: 'counted'; decision: FreeTierDecision };
+
+function describeFreeTierScreenRefusal(refusal: FreeTierScreenRefusal): string {
+  return refusal.reason === 'new_buyer_context'
+    ? `new buyer context inputTokens~${refusal.inputTokens} > ${refusal.maxInputTokens}`
+    : `moved conversation from ${refusal.owner} (${refusal.messages} messages, ~${refusal.tokens} tokens)`;
+}
 
 const FREE_TIER_EXHAUSTED_MESSAGES = {
   address: 'This seller free tier has been exhausted for your buyer address.',
@@ -31,9 +44,11 @@ import type {
 } from './types/http.js';
 import {
   computeCostUsdc,
+  computeUsageCostUsdc,
   estimateTokensFromBytesSampled,
 } from './payments/pricing.js';
 import { debugLog, debugWarn, isContentFreeLogging } from './utils/debug.js';
+import { formatRpcErrorForLog } from './payments/rpc-error-log.js';
 import {
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
   DEFAULT_FIRST_SIGN_CAP,
@@ -41,12 +56,19 @@ import {
   computeOneOffChannelPlan,
   PAYMENT_CODE_CHANNEL_EXHAUSTED,
   PAYMENT_CODE_ONE_OFF_CHANNEL_REQUIRED,
+  VIDEO_JOB_HOLD_CODES,
   type OneOffChannelPlan,
   type PaymentRequiredPayload,
 } from './types/protocol.js';
 import { VerificationMux } from './verification/verification-mux.js';
 import { createResponseAuthPayload, createStreamingResponseHash, hashRequest } from './verification/response-auth.js';
-import { ANTSEED_STREAMING_RESPONSE_HEADER, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION } from '@antseed/protocol/http';
+import {
+  ANTSEED_STREAMING_RESPONSE_HEADER,
+  VIDEO_DOWNLOAD_HARD_MAX_BYTES,
+  VIDEO_DOWNLOAD_STREAM_HEADER,
+  VIDEO_DOWNLOAD_STREAM_VERSION,
+  isPermanentVideoTooLargeResponse,
+} from '@antseed/protocol/http';
 import { isServiceHealthFailing, preferHealthyUpstream, serviceHealthOf } from '@antseed/protocol/peer-metadata';
 import { hasJsonContentType, tryParseJsonObject } from './utils/json-codec.js';
 import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUsage, UnitBillingUsageReportV1 } from './types/billing.js';
@@ -54,6 +76,7 @@ import { captureUnitBillingContext, computeFinalUnitBilling, estimateUnitRequest
 import { nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestService, type NativeVideoRoute } from '@antseed/api-adapter';
 import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/resource-ownership-store.js';
 import type { ServiceApiProtocol } from './types/service-api.js';
+import type { ServiceCapabilities } from './discovery/peer-metadata.js';
 import { announcedProviderId } from './discovery/provider-id.js';
 import { isNativeVideoProtocol } from '@antseed/protocol/service-api';
 import { speechVoiceProblem } from '@antseed/protocol/peer-metadata';
@@ -67,7 +90,8 @@ import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/resp
 import { usageForBilling } from '@antseed/buyer-core';
 import { isCanonicalRequestPath } from './proxy/request-path.js';
 import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type BilledRequestBody } from './requested-service.js';
-import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, isUpstreamAccountError, isUpstreamFailureStatus } from './health/self-health-error.js';
+import { FreeRouteLimiter } from './free-route-limiter.js';
+import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, upstreamBotBlock } from './health/self-health-error.js';
 import type { ServicePerformanceTracker } from './health/service-performance.js';
 import { StreamOutcome } from './health/stream-outcome.js';
 import { routingProtocolForPath, routingProtocolOf, routingRequestOf, routingWireProtocol, ROUTING_PROTOCOLS, type RoutingProtocol } from '@antseed/protocol/routing';
@@ -95,6 +119,11 @@ export function assertSingleRoutingService(providers: readonly Provider[]): void
   }
 }
 
+/** The key under which the same-name check groups one provider's service: the name, case-insensitive, and the service. */
+export function sameNameServiceKey(providerName: string, service: string): string {
+  return `${providerName.toLowerCase()}\u0000${service}`;
+}
+
 /**
  * Upstreams sharing a provider name must announce a service they both list
  * with the same terms: price, API protocols, unit billing models and
@@ -112,9 +141,9 @@ export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): vo
         pricing: provider.pricing.services?.[service] ?? provider.pricing.defaults,
         protocols: [...(provider.serviceApiProtocols?.[service] ?? [])].sort(),
         unitBilling: provider.serviceUnitBillingModels?.[service] ?? null,
-        capabilities: provider.serviceCapabilities?.[service] ?? null,
+        capabilities: comparableCapabilities(provider.serviceCapabilities?.[service]),
       });
-      const key = `${provider.name.toLowerCase()}\u0000${service}`;
+      const key = sameNameServiceKey(provider.name, service);
       const first = terms.get(key);
       if (!first) {
         terms.set(key, { provider, terms: announced });
@@ -131,6 +160,20 @@ export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): vo
       }
     }
   }
+}
+
+/**
+ * How the same-name check compares one service's capabilities: JSON with object
+ * keys sorted, and `reasoningEfforts` as a set (signed metadata sorts it too).
+ * Absent and empty lists stay different, and every other array keeps its order.
+ */
+export function sameNameCapabilitiesKey(capabilities: ServiceCapabilities | undefined): string {
+  return canonicalJson(comparableCapabilities(capabilities));
+}
+
+function comparableCapabilities(capabilities: ServiceCapabilities | undefined): ServiceCapabilities | null {
+  const efforts = capabilities?.reasoningEfforts;
+  return efforts ? { ...capabilities, reasoningEfforts: [...efforts].sort() } : capabilities ?? null;
 }
 
 /** JSON with object keys sorted, so equal values compare equal. */
@@ -212,6 +255,8 @@ export interface SellerRequestHandlerDeps {
   reserveEstimateOverdraftUsdc?: bigint;
   /** Persistent buyer ownership and pending charges for stateful video jobs. Video follow-ups fail closed without it. */
   resourceOwnershipStore?: ResourceOwnershipStore | null;
+  /** Buyers the seller refuses to serve (403 `buyer_blocked`); the free `/v1/models` listing stays open. */
+  isBuyerBlocked?: (buyerPeerId: string) => boolean;
   /** Records how each service served buyers, for the seller to announce. */
   servicePerformance?: ServicePerformanceTracker | null;
   emit: (event: string, ...args: unknown[]) => boolean;
@@ -248,10 +293,10 @@ interface BuyerUsageHold {
 
 /** Output reserved against buyer limits for a running request that sets no output maximum. */
 const DEFAULT_OUTPUT_RESERVATION_TOKENS = 8_192;
-/** Per-buyer rate limit for the free attestation route. */
-const ATTEST_RATE_WINDOW_MS = 60_000;
+/** Per-buyer limit a minute for the free attestation route (its remote address gets ten buyers' worth). */
 const ATTEST_RATE_MAX_PER_WINDOW = 10;
-const ATTEST_RATE_MAX_TRACKED_PEERS = 1024;
+/** Per-buyer limit a minute for free provider control routes (its remote address gets ten buyers' worth). */
+const CONTROL_RATE_MAX_PER_WINDOW = 30;
 /**
  * Handles all seller-side request processing: provider matching, execution,
  * cost tracking, payment auth checks, and load management.
@@ -268,7 +313,8 @@ export class SellerRequestHandler {
   private readonly _requestedServices = new WeakMap<SerializedHttpRequest, RequestedService>();
   /** Per channel: the highest spend a catch-up NeedAuth was already sent for, so parked requests ask once. */
   private readonly _catchUpPrompted = new Map<string, bigint>();
-  private readonly _attestRateWindows = new Map<string, { start: number; count: number }>();
+  private readonly _attestLimiter = new FreeRouteLimiter({ maxPerPeer: ATTEST_RATE_MAX_PER_WINDOW });
+  private readonly _controlLimiter = new FreeRouteLimiter({ maxPerPeer: CONTROL_RATE_MAX_PER_WINDOW });
   /** The provider and service pairs already reported as sending no usage figure; each is reported once. */
   private readonly _usageMissingReported = new Set<string>();
   private _metadataRefreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -304,24 +350,31 @@ export class SellerRequestHandler {
     }
   }
 
-  private _allowAttest(buyerPeerId: string): boolean {
-    const now = Date.now();
-    const win = this._attestRateWindows.get(buyerPeerId);
-    if (!win || now - win.start >= ATTEST_RATE_WINDOW_MS) {
-      if (this._attestRateWindows.size >= ATTEST_RATE_MAX_TRACKED_PEERS) {
-        for (const [peer, w] of this._attestRateWindows) {
-          if (now - w.start >= ATTEST_RATE_WINDOW_MS) this._attestRateWindows.delete(peer);
-        }
-        if (!this._attestRateWindows.has(buyerPeerId) && this._attestRateWindows.size >= ATTEST_RATE_MAX_TRACKED_PEERS) {
-          return false;
-        }
-      }
-      this._attestRateWindows.set(buyerPeerId, { start: now, count: 1 });
-      return true;
+  /** Free provider control routes: no payment or metering, rate limited per buyer and remote address. */
+  private async _handleProviderControl(request: SerializedHttpRequest, buyerPeerId: string, remoteAddress: string | null): Promise<SerializedHttpResponse> {
+    const problem = (statusCode: number, message: string, code: string): SerializedHttpResponse => ({
+      requestId: request.requestId,
+      statusCode,
+      headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({ error: { message, type: 'invalid_request_error', code } })),
+    });
+    const service = this._extractRequestedService(request);
+    // The provider the buyer routes the service to, when it names one (as for any request).
+    const requestedProvider = this._extractRequestedProvider(request);
+    const provider = service
+      ? this._deps.providers.find((p) => p.handleControlRequest && p.services.includes(service)
+        && (!requestedProvider || this._matchesRequestedProvider(p, requestedProvider)))
+      : undefined;
+    if (!provider?.handleControlRequest) return problem(404, `No provider offers control routes for ${service ?? 'this request'}.`, 'control_route_not_found');
+    if (!this._controlLimiter.allow(buyerPeerId, remoteAddress)) {
+      return problem(429, 'Control route rate limit exceeded.', 'rate_limited');
     }
-    if (win.count >= ATTEST_RATE_MAX_PER_WINDOW) return false;
-    win.count += 1;
-    return true;
+    try {
+      return { ...(await provider.handleControlRequest(request)), requestId: request.requestId };
+    } catch (err) {
+      debugWarn(`[SellerHandler] ${provider.name} control route failed: ${err instanceof Error ? err.message : err}`);
+      return problem(500, 'Control route failed.', 'control_route_failed');
+    }
   }
 
   /**
@@ -338,6 +391,17 @@ export class SellerRequestHandler {
       maxUploadBodyBytes: this._deps.maxUploadBodyBytes,
       sharedUploadBudget: this._inFlightRequestBytes,
     });
+    // Aborts when the buyer cancels the request or its connection ends: a colony pool then drops it, waiting or running.
+    let watchingConnection = false;
+    const isEnded = (state: ConnectionState): boolean => state === ConnectionState.Closed || state === ConnectionState.Failed;
+    const requestSignal = (requestId: string): AbortSignal | undefined => {
+      if (!watchingConnection) {
+        watchingConnection = true;
+        conn.on('stateChange', (state: ConnectionState) => { if (isEnded(state)) mux.abortRequests(); });
+      }
+      if (isEnded(conn.state)) mux.abortRequests();
+      return mux.requestSignal(requestId);
+    };
 
     /** A request's buyer-limit reservation, finished with the tokens it used however the request ends. */
     const handleProxyRequest = async (request: SerializedHttpRequest, usageHold: BuyerUsageHold): Promise<void> => {
@@ -358,9 +422,21 @@ export class SellerRequestHandler {
         return;
       }
 
+      if (this._deps.isBuyerBlocked?.(buyerPeerId)) {
+        debugLog(`[SellerHandler] Refusing blocked buyer ${buyerPeerId.slice(0, 12)}... (reqId=${request.requestId.slice(0, 8)})`);
+        this._deps.emit('request:blocked', { buyerPeerId, requestId: request.requestId, path: pathOnly });
+        this._sendJsonError(mux, request.requestId, 403, 'buyer_blocked', 'This seller does not serve your requests.');
+        return;
+      }
+
       const routingRequest = routingRequestOf(request.method, request.path);
       if (routingRequest?.action === 'catalog') {
         mux.sendProxyResponse(await this._handleRoutingCatalog(request, buyerPeerId, routingRequest.protocol));
+        return;
+      }
+
+      if (pathOnly.startsWith(ANTSEED_PROVIDER_CONTROL_PATH + '/')) {
+        mux.sendProxyResponse(await this._handleProviderControl(request, buyerPeerId, conn.remoteAddress));
         return;
       }
 
@@ -393,7 +469,7 @@ export class SellerRequestHandler {
         }
         // Rate-limit only the expensive path (quote generation); cheap 400/404
         // rejections above don't consume a buyer's attestation quota.
-        if (!this._allowAttest(buyerPeerId)) {
+        if (!this._attestLimiter.allow(buyerPeerId, conn.remoteAddress)) {
           mux.sendProxyResponse({
             requestId: request.requestId,
             statusCode: 429,
@@ -505,7 +581,10 @@ export class SellerRequestHandler {
         requestBilling = this._captureSellerBillingContext(provider, request);
         unitBillingModel = requestBilling ? this.resolveProviderUnitBillingModel(provider, requestBilling.context) : undefined;
         const facts = requestBilling?.requestFacts;
-        if (requestBilling && facts?.kind === 'video' && facts.video.action === 'create' && unitBillingModel) this._estimateUnitRequestCostUsdc(requestBilling, unitBillingModel);
+        // Refused before payment when the request names options the model can't price (a video's
+        // duration, an edit's number of input images).
+        const priceUpFront = facts?.kind === 'video' ? facts.video.action === 'create' : facts?.kind === 'image' && facts.image.inputImages !== undefined;
+        if (requestBilling && priceUpFront && unitBillingModel) this._estimateUnitRequestCostUsdc(requestBilling, unitBillingModel);
       } catch (error) {
         this._sendJsonError(mux, request.requestId, 400, 'invalid_billing_request', error instanceof Error ? error.message : String(error));
         return;
@@ -559,21 +638,26 @@ export class SellerRequestHandler {
       // covers for free; the rest are paid as usual, never refused. Videos are
       // paid through one-off channels and are not covered.
       let coveredByAllowance = false;
-      if (!isFreeService && !videoRoute && freeTierLimiter?.appliesTo(freeTierService, { paid: true })) {
+      // A colony pool's workers are paid only by the buyer's signed payments,
+      // which never pay for an answer an allowance covered: their answers are
+      // never covered, so each is paid as usual.
+      const colonyPoolRoute = provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY) === true;
+      if (!isFreeService && !videoRoute && !colonyPoolRoute && freeTierLimiter?.appliesTo(freeTierService, { paid: true })) {
         try {
-          const standing = await freeTierLimiter.resolveStanding(buyerPeerId, delegationsHeader ?? '');
-          const decision = freeTierLimiter.consume({
-            buyerPeerId,
-            service: freeTierService,
-            remoteIp: conn.remoteAddress ?? null,
-            standing,
-            paid: true,
+          const outcome = await this._screenAndConsumeFreeTier(freeTierLimiter, {
+            buyerPeerId, service: freeTierService, delegationsHeader, body: request.body, remoteAddress: conn.remoteAddress, paid: true,
           });
-          coveredByAllowance = decision.allowed;
-          debugLog(
-            `[SellerHandler] Free allowance ${coveredByAllowance ? 'covers' : `does not cover (limitedBy=${decision.limitedBy})`} ` +
-            `${freeTierService} for ${decision.buyerAddress}`,
-          );
+          if (outcome.kind === 'refused') {
+            // A request screening refuses is paid as usual and leaves the allowance untouched.
+            debugLog(`[SellerHandler] Free allowance does not cover ${freeTierService} for ${buyerPeerId.slice(0, 12)}...: screened out`);
+          } else {
+            const { decision } = outcome;
+            coveredByAllowance = decision.allowed;
+            debugLog(
+              `[SellerHandler] Free allowance ${coveredByAllowance ? 'covers' : `does not cover (limitedBy=${decision.limitedBy})`} ` +
+              `${freeTierService} for ${decision.buyerAddress}`,
+            );
+          }
         } catch (err) {
           // Failing to account leaves the request paid: it can only cost the buyer the listed price.
           debugWarn(`[SellerHandler] Free-allowance accounting failed for ${buyerPeerId.slice(0, 12)}..., charging as usual: ${err instanceof Error ? err.message : err}`);
@@ -581,15 +665,10 @@ export class SellerRequestHandler {
       }
       const isServedFree = isFreeService || coveredByAllowance;
       if (isFreeTierRequest && freeTierLimiter?.appliesTo(freeTierService)) {
-        let decision: FreeTierDecision;
+        let outcome: FreeTierOutcome;
         try {
-          // No header means the buyer has no codes any more: '' forgets the remembered ones.
-          const standing = await freeTierLimiter.resolveStanding(buyerPeerId, delegationsHeader ?? '');
-          decision = freeTierLimiter.consume({
-            buyerPeerId,
-            service: freeTierService,
-            remoteIp: conn.remoteAddress ?? null,
-            standing,
+          outcome = await this._screenAndConsumeFreeTier(freeTierLimiter, {
+            buyerPeerId, service: freeTierService, delegationsHeader, body: request.body, remoteAddress: conn.remoteAddress, paid: false,
           });
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
@@ -608,6 +687,23 @@ export class SellerRequestHandler {
           });
           return;
         }
+        if (outcome.kind === 'refused') {
+          const { refusal } = outcome;
+          const message = refusal.reason === 'new_buyer_context'
+            ? `This seller serves a new buyer's first ${refusal.requests} free requests up to ${refusal.maxInputTokens} input tokens; `
+              + `this one has about ${refusal.inputTokens}. Start with a shorter conversation, or use a paid model.`
+            : 'This conversation was started from another buyer identity, so this seller does not serve it free here. '
+              + 'Continue it from that identity, or use a paid model.';
+          this._sendJsonError(
+            mux,
+            request.requestId,
+            403,
+            refusal.reason === 'new_buyer_context' ? 'free_tier_new_buyer_context' : 'free_tier_moved_conversation',
+            message,
+          );
+          return;
+        }
+        const { decision } = outcome;
         if (!decision.allowed) {
           const limitedBy = decision.limitedBy ?? 'address';
           const program = decision.program;
@@ -665,8 +761,10 @@ export class SellerRequestHandler {
         const oneOff = spm.getOneOffChannelForRequest(buyerPeerId, request.requestId);
         if (!oneOff) {
           // Before the chain reads, and again with the plan: parallel creates can all pass the first check.
+          if (this._sendVideoJobHold(mux, request.requestId, buyerPeerId, spm.videoJobHold(buyerPeerId, request.requestId))) return;
           if (this._sendOneOffBackoff(mux, request.requestId, buyerPeerId, spm.oneOffRetryAfterSeconds(buyerPeerId, request.requestId))) return;
           const plan = await this._buildOneOffPlan(estimatedRequestCost);
+          if (this._sendVideoJobHold(mux, request.requestId, buyerPeerId, spm.videoJobHold(buyerPeerId, request.requestId))) return;
           if (this._sendOneOffBackoff(mux, request.requestId, buyerPeerId, spm.registerOneOffPlan(buyerPeerId, request.requestId, plan))) return;
           debugLog(`[SellerHandler] Video create ${request.requestId} needs a one-off channel (price=${estimatedRequestCost})`);
           const requirements = spm.getPaymentRequirements(request.requestId, buyerPeerId, requestPricing);
@@ -684,12 +782,19 @@ export class SellerRequestHandler {
           });
           return;
         }
-        if (spm.getReserveMax(oneOff.sessionId) < estimatedRequestCost) {
+        // The opening reserve plus the top-up held for this channel, which is sent once the create is accepted.
+        if (!spm.oneOffChannelCovers(oneOff.sessionId, estimatedRequestCost)) {
           this._sendJsonError(mux, request.requestId, 409, 'one_off_channel_mismatch', 'The payment channel opened for this video does not cover its price');
           return;
         }
         if (!spm.claimOneOffChannel(oneOff.sessionId)) {
           this._sendJsonError(mux, request.requestId, 409, 'one_off_channel_used', 'The payment channel opened for this video was already used');
+          return;
+        }
+        // The rest of the price is locked only once the create is accepted: the buyer's deposits must still cover it.
+        if (!(await spm.fundOneOffCreate(oneOff.sessionId))) {
+          this._closeOneOffBestEffort(oneOff.sessionId, 'deposits do not cover the price');
+          this._sendJsonError(mux, request.requestId, 409, 'one_off_channel_unfunded', 'Your deposits no longer cover the price of this video');
           return;
         }
         oneOffChannelId = oneOff.sessionId;
@@ -1052,6 +1157,14 @@ export class SellerRequestHandler {
       let responseUsage: import('./utils/response-usage.js').ResponseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
       let billingUsageReport: UnitBillingUsageReportV1 | null = null;
       let unitCostUsdc = 0n;
+      // The provider returned an answer: it is told once whether the answer's end reached the buyer's connection.
+      let providerAnswered = false;
+      let deliveryReported = false;
+      const reportDelivery = (endSent: boolean): void => {
+        if (!providerAnswered || deliveryReported) return;
+        deliveryReported = true;
+        this._reportDelivery(provider, request, mux, endSent);
+      };
       // Hold the channel open for the whole billable span — provider call,
       // spend recording, and NeedAuth — so a buyer-requested close can't land
       // between serving the request and claiming its cost. The channel is fixed
@@ -1090,6 +1203,15 @@ export class SellerRequestHandler {
       if (isBillable) spm!.beginBillableRequest(buyerPeerId);
       this.adjustProviderLoad(provider.name, 1);
       try {
+        // A colony pool's worker serves on the payment the request carries: the
+        // auth this seller settles must pay that worker at least as much.
+        if (colonyPoolRoute && billedChannelId) {
+          const refused = await this._admitWorkerPayment(request, billedChannelId, buyerPeerId, paymentMux);
+          if (refused) {
+            this._sendJsonError(mux, request.requestId, 409, 'worker_payment_refused', refused);
+            return;
+          }
+        }
         try {
           // Token-priced services show the buyer the seller's own price in the body; a per-unit
           // charge (images, video) is settled on delivery, so no estimate is shown for those. A request
@@ -1097,11 +1219,12 @@ export class SellerRequestHandler {
           const sellerCost: SellerCost | undefined = unitBillingModel ? undefined
             : isServedFree ? () => 0 : (usage) => tokenCostUsd(usage, requestPricing);
           let response = await this._executeRequest(provider, request, sellerCost, {
-            signal: isDownload ? mux.downloadSignal(request.requestId) : undefined,
+            // A worker's slot is held only while its buyer can still take the answer.
+            signal: isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? requestSignal(request.requestId) : undefined,
             onResponseStart: (streamResponseStart) => {
               if (this._aborted) return;
               markFreeAllowance(streamResponseStart.headers, coveredByAllowance);
-              if (isDownload) downloadHash = createStreamingResponseHash(streamResponseStart);
+              if (isDownload) downloadHash = createStreamingResponseHash(streamResponseStart, VIDEO_DOWNLOAD_HARD_MAX_BYTES);
               streamedResponseStarted = true;
               responseStartedAt = Date.now();
               statusCode = streamResponseStart.statusCode;
@@ -1120,7 +1243,8 @@ export class SellerRequestHandler {
               // Hold the done chunk — send it after usage is parsed so we can append cost trailer
               if (chunk.done) {
                 heldDoneChunkData = chunk.data;
-                return;
+                // A download's end waits until the buyer acknowledged every chunk it was sent.
+                return isDownload ? mux.drainDownload(request.requestId) : undefined;
               }
               if (chunk.data.byteLength > 0) streamTail = [...streamTail, ...chunk.data.subarray(-2)].slice(-2);
               mux.sendProxyChunk(chunk);
@@ -1129,6 +1253,12 @@ export class SellerRequestHandler {
             },
           }, isDownload);
           if (this._aborted) return;
+          providerAnswered = true;
+          // Before the answer's end reaches the buyer, which may then credit its worker.
+          if (colonyPoolRoute && billedChannelId && response.statusCode < 400) {
+            const worker = sealedResponseWorker(response.body);
+            if (worker) spm!.recordWorkerAnswer(billedChannelId, worker);
+          }
           if (!streamedResponseStarted) {
             response = { ...response, headers: { ...response.headers } };
             markFreeAllowance(response.headers, coveredByAllowance);
@@ -1143,17 +1273,28 @@ export class SellerRequestHandler {
           const upstreamBody = response.body ?? new Uint8Array(0);
           const upstreamError = statusCode >= 400 ? new TextDecoder().decode(upstreamBody.slice(0, 2_000)) : '';
           this._deps.emit('provider:response', { provider, service: requestedModel, statusCode, body: upstreamError, billable: videoRoute?.action !== 'retrieve' });
+          const upstreamStatusCode = statusCode;
+          let maskedAs: 'account' | 'blocked' | 'self-health' | null = null;
           if (!streamedResponseStarted && isUpstreamAccountError(statusCode, upstreamError)) {
-            debugWarn(`[SellerHandler] Upstream account error: status=${statusCode} provider="${provider.name}" model="${requestedModel}" body=${upstreamError.slice(0, 200)}`);
+            // A Cloudflare block is masked too: it refused the seller's request, and its page names the upstream.
+            maskedAs = upstreamBotBlock(statusCode, upstreamError) ? 'blocked' : 'account';
             response = buildUpstreamUnavailableResponse(request.requestId, requestedModel);
             statusCode = response.statusCode;
-          } else if (!streamedResponseStarted && statusCode === 429) {
+          } else if (!streamedResponseStarted && statusCode === 429 && !isVideoDownloadBusy(statusCode, upstreamError)) {
             response = buildUpstreamRateLimitedResponse(request.requestId, requestedModel, takeHeader({ ...response.headers }, 'retry-after'));
           }
           const health = serviceHealthOf(provider.serviceHealth, requestedModel);
           if (!streamedResponseStarted && isServiceHealthFailing(health) && isUpstreamFailureStatus(statusCode)) {
             response = buildSelfHealthErrorResponse(request.requestId, requestedModel, health, response);
             statusCode = response.statusCode;
+            maskedAs ??= 'self-health';
+          }
+          if (maskedAs) {
+            // The buyer gets a generic 503; the seller's log keeps what the upstream said.
+            this._deps.emit('provider:error-masked', {
+              provider: provider.name, service: requestedModel, reason: maskedAs, statusCode,
+              upstreamStatusCode, detail: describeUpstreamError(upstreamStatusCode, upstreamError),
+            });
           }
           responseBody = response.body ?? new Uint8Array(0);
           responseForAuth = response;
@@ -1185,15 +1326,17 @@ export class SellerRequestHandler {
           }
           debugLog(`[SellerHandler] Raw provider usage: in=${responseUsage.inputTokens} fresh=${responseUsage.freshInputTokens} cached=${responseUsage.cachedInputTokens} out=${responseUsage.outputTokens}`);
           if (!streamedResponseStarted) {
-            mux.sendProxyResponse(response);
+            reportDelivery(mux.sendProxyResponse(response));
           } else if (heldDoneChunkData !== null) {
+            // A download's end never overtakes chunks the buyer has not acknowledged yet.
+            if (isDownload) await mux.drainDownload(request.requestId);
             // Streaming: send the held done chunk as-is (no trailer).
             // Cost data is sent via NeedAuth on the PaymentMux.
-            mux.sendProxyChunk({
+            reportDelivery(mux.sendProxyChunk({
               requestId: request.requestId,
               data: heldDoneChunkData,
               done: true,
-            });
+            }));
           }
         } catch (err) {
           if (this._aborted) return;
@@ -1208,6 +1351,10 @@ export class SellerRequestHandler {
           if (streamedResponseStarted && isDownload) {
             statusCode = 502;
             responseForAuth = null;
+            // Like the end, the error waits for the chunks already sent while the download is healthy, so the
+            // buyer consumes them first. A cancelled, failed or timed-out download does not wait (it rejects at once),
+            // and a buyer that stops acknowledging fails it within the acknowledgement timeout.
+            await mux.drainDownload(request.requestId).catch(() => {});
             mux.sendProxyError(request.requestId);
           } else if (streamedResponseStarted) {
             // A stream cut mid-line or mid-event is closed first, so the error frame reads as an event of its own.
@@ -1260,11 +1407,19 @@ export class SellerRequestHandler {
             unitCostUsdc = finalBilling.costUsdc;
           }
 
+        // A failed request is never charged: the buyer got an error, not an answer,
+        // even when the error body carries a usage figure or a unit adapter prices it.
+        if (statusCode >= 400) {
+          responseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
+          unitCostUsdc = 0n;
+        }
+
         // Record metering
         const finishedAt = Date.now();
         const latencyMs = finishedAt - startTime;
         // Video jobs are polled and downloaded on their own schedule: their timing says nothing about the model.
         if (!videoRoute && requestedModel !== 'unknown') {
+          streamOutcome.finish(finishedAt);
           const { firstTokenAt } = streamOutcome;
           this._deps.servicePerformance?.record(provider.name, requestedModel, {
             ok: failureMessage === null && !streamOutcome.failed && !isUpstreamFailureStatus(statusCode),
@@ -1295,12 +1450,8 @@ export class SellerRequestHandler {
         // The buyer validates the cost independently and responds with SpendingAuth.
         if (spm && isBillable) {
           const usage = responseUsage;
-          const tokenCostUsdc = computeCostUsdc(
-            usage.freshInputTokens,
-            usage.outputTokens,
-            requestPricing,
-            usage.cachedInputTokens,
-          );
+          // The same rule a buyer and a colony worker price an answer by.
+          const tokenCostUsdc = computeUsageCostUsdc(usage, requestPricing);
           const costUsdc = tokenCostUsdc + unitCostUsdc;
           // Only the channel that admitted this request, never one that replaced it.
           const current = spm.getChannelByPeer(buyerPeerId);
@@ -1311,6 +1462,20 @@ export class SellerRequestHandler {
             debugLog(`[SellerHandler] Not billed (connections closed during stop): buyer=${buyerPeerId.slice(0, 12)}... cost=${costUsdc}`);
           } else if (session) {
             spm.recordSpend(session.sessionId, costUsdc);
+            try {
+              provider.onRequestCharged?.({
+                requestId: request.requestId,
+                request,
+                ...(requestedModel !== 'unknown' ? { service: requestedModel } : {}),
+                costUsdc,
+                inputTokens: usage.inputTokens,
+                outputTokens: usage.outputTokens,
+                freshInputTokens: usage.freshInputTokens,
+                cachedInputTokens: usage.cachedInputTokens,
+              });
+            } catch (err) {
+              debugWarn(`[SellerHandler] ${provider.name} onRequestCharged failed: ${err instanceof Error ? err.message : err}`);
+            }
             const cumulativeSpend = spm.getCumulativeSpend(session.sessionId);
             debugLog(`[SellerHandler] Cost recorded: buyer=${buyerPeerId.slice(0, 12)}... cost=${costUsdc} cumulative=${cumulativeSpend} (in=${usage.inputTokens} cached=${usage.cachedInputTokens} out=${usage.outputTokens})`);
 
@@ -1364,6 +1529,8 @@ export class SellerRequestHandler {
           );
         }
       } finally {
+        // An answer whose end was never sent (the request failed after the provider returned) did not reach the buyer.
+        reportDelivery(false);
         this.adjustProviderLoad(provider.name, -1);
         if (isBillable) spm!.endBillableRequest(buyerPeerId);
         const reportedUsage = responseUsage.freshInputTokens + responseUsage.outputTokens;
@@ -1488,9 +1655,10 @@ export class SellerRequestHandler {
    * After a video create, save the job's owner and its price (charged later,
    * when the buyer downloads the video) against the job's one-off channel.
    * Returns the reply to send: the provider's reply, or a 503 if the job could
-   * not be saved, so no job is handed out that could never be charged. When
-   * no job was accepted, the one-off channel is closed at once so the buyer
-   * gets back everything but the already-settled serious fee.
+   * not be saved, so no job is handed out that could never be charged. Only
+   * an accepted, recorded job tops up its one-off channel (settling the
+   * serious fee); when no job was accepted, the channel is closed at once at
+   * 0, so the buyer gets back the whole reserve.
    */
   private _acceptVideoCreate(
     route: NativeVideoRoute,
@@ -1515,6 +1683,16 @@ export class SellerRequestHandler {
     const charge: PendingResourceCharge | undefined = billing && channelId && billing.costUsdc > 0n
       ? { channelId, service, amount: billing.costUsdc, billingUsage: billing.billingUsage, ...(durationSeconds ? { durationSeconds } : {}) }
       : undefined;
+    // A channel closed under the running create (a restart, a close elsewhere) could never charge this job.
+    if (charge && this._deps.sellerPaymentManager && !this._deps.sellerPaymentManager.oneOffCreateAcceptable(charge.channelId)) {
+      debugWarn(`[SellerHandler] Video job ${resourceId} accepted on a one-off channel that is no longer open; not handing it out`);
+      return {
+        requestId: request.requestId,
+        statusCode: 503,
+        headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ error: { code: 'one_off_channel_closed', message: 'The payment channel for this video closed before the job started' } })),
+      };
+    }
     try {
       this._deps.resourceOwnershipStore?.recordAcceptedCreate(route.protocol, resourceId, buyerPeerId.toLowerCase(), charge);
       if (charge) this._deps.sellerPaymentManager?.markOneOffCreateAccepted(charge.channelId);
@@ -1533,17 +1711,26 @@ export class SellerRequestHandler {
   }
 
   /**
-   * Close the one-off channel of a video job that failed upstream, so the
-   * buyer's reserve is released without waiting for the channel TTL.
+   * Close the one-off channel of a video job that failed upstream or exceeded
+   * the seller's own download size limit, so the buyer's reserve is released
+   * without waiting for the channel TTL.
    */
   private _closeFailedVideoJob(route: NativeVideoRoute, response: SerializedHttpResponse, buyerPeerId: string): void {
     if (!route.resourceId || response.streamedBody) return;
-    const body = tryParseJsonObject(response.body);
-    const status = typeof body?.status === 'string' ? body.status.toUpperCase() : '';
-    if (status !== 'FAILED' && status !== 'ERROR' && status !== 'CANCELLED') return;
+    let reason: string | null = null;
+    if (isPermanentVideoTooLargeResponse(response)) {
+      reason = 'video too large';
+    } else {
+      const body = tryParseJsonObject(response.body);
+      const status = typeof body?.status === 'string' ? body.status.toUpperCase() : '';
+      if (status === 'FAILED' || status === 'ERROR' || status === 'CANCELLED') {
+        reason = `video job ${status.toLowerCase()}`;
+      }
+    }
+    if (!reason) return;
     try {
       const charge = this._deps.resourceOwnershipStore?.getPendingCharge(route.protocol, route.resourceId, buyerPeerId.toLowerCase());
-      if (charge) this._closeOneOffBestEffort(charge.channelId, `video job ${status.toLowerCase()}`);
+      if (charge) this._closeOneOffBestEffort(charge.channelId, reason);
     } catch (err) {
       debugWarn(`[SellerHandler] Failed to look up failed video job ${route.resourceId}: ${err instanceof Error ? err.message : err}`);
     }
@@ -1565,6 +1752,34 @@ export class SellerRequestHandler {
     return true;
   }
 
+  /**
+   * Answers a video create the buyer's own earlier jobs here hold back, with
+   * what the buyer can do about it and which jobs they are (`error.jobs`, the
+   * IDs the buyer got when it started them). Only this buyer's jobs are
+   * listed. Returns whether it answered.
+   */
+  private _sendVideoJobHold(mux: ProxyMux, requestId: string, buyerPeerId: string, hold: VideoJobHold | null): boolean {
+    if (!hold) return false;
+    debugWarn(`[SellerHandler] Buyer ${buyerPeerId.slice(0, 12)}... held back from another video: ${hold.code}`);
+    const message = hold.code === VIDEO_JOB_HOLD_CODES.openLimit
+      ? `You have ${hold.limit} videos on this seller that are not downloaded yet. Download one before starting another here. Their job IDs are in error.jobs.`
+      : 'A video you downloaded from this seller is not paid for yet. New videos start here once it is paid. Its job ID is in error.jobs.';
+    let jobs: Array<{ id: string; protocol: string }> = [];
+    try {
+      jobs = (this._deps.resourceOwnershipStore?.jobsForChannels(buyerPeerId.toLowerCase(), hold.channelIds) ?? [])
+        .map((job) => ({ id: job.resourceId, protocol: job.protocol }));
+    } catch (err) {
+      debugWarn(`[SellerHandler] Could not list held video jobs: ${err instanceof Error ? err.message : err}`);
+    }
+    mux.sendProxyResponse({
+      requestId,
+      statusCode: 409,
+      headers: { 'content-type': 'application/json', 'retry-after': String(hold.retryAfterSeconds) },
+      body: new TextEncoder().encode(JSON.stringify({ error: { code: hold.code, message, jobs } })),
+    });
+    return true;
+  }
+
   private _sendBuyerUsageLimited(mux: ProxyMux, requestId: string, buyerPeerId: string, provider: string, retryAfterSeconds: number): void {
     debugWarn(`[SellerHandler] Buyer ${buyerPeerId.slice(0, 12)}... over its usage limit on provider "${provider}", retry in ${retryAfterSeconds}s`);
     this._sendJsonError(mux, requestId, 429, 'buyer_usage_limited', 'This buyer has reached its usage limit with this seller; retry later', { 'retry-after': String(retryAfterSeconds) });
@@ -1579,6 +1794,52 @@ export class SellerRequestHandler {
     if (this._usageMissingReported.has(key)) return;
     this._usageMissingReported.add(key);
     this._deps.emit('provider:usage-missing', { provider, service });
+  }
+
+  /**
+   * Resolve the buyer's staked standing, screen a free request, and count it
+   * unless screening refused it. An admitted request is recorded for
+   * conversation matching.
+   */
+  private async _screenAndConsumeFreeTier(
+    limiter: SellerFreeTierLimiter,
+    input: {
+      buyerPeerId: string;
+      service: string;
+      delegationsHeader: string | undefined;
+      body: Uint8Array;
+      remoteAddress: string | null | undefined;
+      paid: boolean;
+    },
+  ): Promise<FreeTierOutcome> {
+    const { buyerPeerId, service } = input;
+    // No header means the buyer has no codes any more: '' forgets the remembered ones.
+    const standing = await limiter.resolveStanding(buyerPeerId, input.delegationsHeader ?? '');
+    // Token estimation and parsing happen only when a check needs them.
+    const screen = limiter.screen({
+      buyerPeerId,
+      service,
+      standing,
+      paid: input.paid,
+      inputTokens: () => estimateTokensFromBytesSampled(input.body),
+      body: () => tryParseJsonObject(input.body),
+    });
+    const ip = input.remoteAddress ?? 'unknown';
+    if (screen.refusal) {
+      debugLog(`[SellerHandler] Free tier refused ${service} for ${buyerPeerId.slice(0, 12)}... ip=${ip}: ${describeFreeTierScreenRefusal(screen.refusal)}`);
+    } else if (screen.wouldRefuse) {
+      debugLog(`[SellerHandler] Free tier would refuse ${service} for ${buyerPeerId.slice(0, 12)}... ip=${ip} (log only): ${describeFreeTierScreenRefusal(screen.wouldRefuse)}`);
+    }
+    if (screen.refusal) return { kind: 'refused', refusal: screen.refusal };
+    const decision = limiter.consume({
+      buyerPeerId,
+      service,
+      remoteIp: input.remoteAddress ?? null,
+      standing,
+      ...(input.paid ? { paid: true } : {}),
+    });
+    if (decision.allowed) screen.served();
+    return { kind: 'counted', decision };
   }
 
   private _sendJsonError(
@@ -1688,9 +1949,7 @@ export class SellerRequestHandler {
     const serving = providers.filter(matchesService);
     let provider: Provider | undefined;
     if (requestedProvider) {
-      // Buyers name the provider's ID (with announceProviderIds) or its own name; both are accepted.
-      provider = pick(serving.filter((candidate) =>
-        candidate.name.toLowerCase() === requestedProvider || this.announcedProviderId(candidate.name) === requestedProvider));
+      provider = pick(serving.filter((candidate) => this._matchesRequestedProvider(candidate, requestedProvider)));
     }
     if (!provider && !(videoRoute && requestedProvider)) {
       provider = pick(serving);
@@ -1722,6 +1981,11 @@ export class SellerRequestHandler {
   /** The name buyers see for a provider: its ID with `announceProviderIds`, else the provider's own name. */
   announcedProviderName(providerName: string): string {
     return this._deps.announceProviderIds === true ? this.announcedProviderId(providerName) : providerName;
+  }
+
+  /** Buyers name a provider by its announced ID (with announceProviderIds) or its own name; both are accepted. */
+  private _matchesRequestedProvider(provider: Provider, requestedProvider: string): boolean {
+    return provider.name.toLowerCase() === requestedProvider || this.announcedProviderId(provider.name) === requestedProvider;
   }
 
   /** The ID this seller announces for a provider with `announceProviderIds`. */
@@ -1855,13 +2119,13 @@ export class SellerRequestHandler {
       const cap = await channelsClient?.getFirstSignCap();
       if (cap != null && cap > 0n) firstSignCap = cap;
     } catch (err) {
-      debugWarn(`[SellerHandler] Failed to read first-sign cap; using ${firstSignCap}: ${err instanceof Error ? err.message : err}`);
+      debugWarn(`[SellerHandler] Failed to read first-sign cap; using ${firstSignCap}: ${formatRpcErrorForLog(err)}`);
     }
     try {
       const configured = await channelsClient?.getTopUpSettledThresholdBps();
       if (configured != null && configured > 0n && configured <= 10_000n) thresholdBps = configured;
     } catch (err) {
-      debugWarn(`[SellerHandler] Failed to read top-up threshold; using ${thresholdBps}: ${err instanceof Error ? err.message : err}`);
+      debugWarn(`[SellerHandler] Failed to read top-up threshold; using ${thresholdBps}: ${formatRpcErrorForLog(err)}`);
     }
     return computeOneOffChannelPlan(requestCost, firstSignCap, thresholdBps);
   }
@@ -1899,7 +2163,7 @@ export class SellerRequestHandler {
       return null;
     }
 
-    const inputTokens = estimateTokensFromBytesSampled(request.body);
+    const inputTokens = this._estimatedPromptTokens(request);
     return {
       cost: computeCostUsdc(inputTokens, maxOutputTokens, pricing),
       inputTokens,
@@ -1920,7 +2184,18 @@ export class SellerRequestHandler {
     if (costEstimate && costEstimate.inputTokens > 0) {
       return costEstimate.inputTokens + (costEstimate.maxOutputTokens || DEFAULT_OUTPUT_RESERVATION_TOKENS);
     }
-    return estimateTokensFromBytesSampled(request.body) + (this._requestedMaxOutputTokens(request) || DEFAULT_OUTPUT_RESERVATION_TOKENS);
+    return this._estimatedPromptTokens(request) + (this._requestedMaxOutputTokens(request) || DEFAULT_OUTPUT_RESERVATION_TOKENS);
+  }
+
+  /**
+   * The prompt tokens of a request, for checks before it goes upstream. A JSON body the seller wrote
+   * was estimated as it was read, with each inline image counted as a flat allowance: its base64 is
+   * megabytes of body but not of tokens. Any other body counts its bytes.
+   */
+  private _estimatedPromptTokens(request: SerializedHttpRequest): number {
+    const billed = this._requestedServices.get(request);
+    if (billed && billed.service !== null && billed.body === request.body && billed.promptTokens !== undefined) return billed.promptTokens;
+    return estimateTokensFromBytesSampled(request.body);
   }
 
   /**
@@ -2005,6 +2280,48 @@ export class SellerRequestHandler {
     }
     const response = withHeaders(await provider.handleRequest(request));
     return isDownload ? response : withExposedBody(request, response, sellerCost);
+  }
+
+  /**
+   * Tell `provider` whether its answer to `request` reached the buyer's
+   * connection (Provider.onResponseDelivered): only an end the connection took,
+   * and then sent on with everything before it, did.
+   */
+  private _reportDelivery(provider: Provider, request: SerializedHttpRequest, mux: ProxyMux, endSent: boolean): void {
+    if (!provider.onResponseDelivered) return;
+    const report = (delivered: boolean): void => {
+      try {
+        provider.onResponseDelivered!(request, delivered);
+      } catch (err) {
+        debugWarn(`[SellerHandler] ${provider.name} onResponseDelivered failed: ${err instanceof Error ? err.message : err}`);
+      }
+    };
+    if (!endSent) {
+      report(false);
+      return;
+    }
+    void mux.whenFlushed().then(report, () => report(false));
+  }
+
+  /**
+   * Why a colony-pool request must not reach its worker, or null: the payment
+   * its envelope carries names a channel other than the one it is billed on,
+   * or credits a worker more than the auth this seller settles would
+   * (SellerPaymentManager.admitWorkerPayment).
+   */
+  private async _admitWorkerPayment(
+    request: SerializedHttpRequest,
+    channelId: string,
+    buyerPeerId: string,
+    paymentMux: PaymentMux,
+  ): Promise<string | null> {
+    // Not an envelope, or one without a payment: the pool refuses it.
+    const carried = envelopePayment(tryParseJsonObject(Buffer.from(request.body).toString('utf-8')));
+    if (!carried) return null;
+    if (carried.channel.toLowerCase() !== channelId.toLowerCase()) {
+      return 'The request carries a payment for another channel than the one it is billed on';
+    }
+    return this._deps.sellerPaymentManager!.admitWorkerPayment(buyerPeerId, channelId, carried.pay, paymentMux);
   }
 
   private _sendNeedAuthBestEffort(

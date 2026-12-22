@@ -12,6 +12,7 @@ import type {
   DomainVerificationMethod,
   GithubVerificationConfig,
   SellerFallbackUpstreamConfig,
+  SellerFreeTierCLIConfig,
   SellerProviderConfig,
   SellerServiceConfig,
   TokenPricingUsdPerMillion,
@@ -429,6 +430,9 @@ function cloneSellerFreeTier(
     ...(value.windowMs !== undefined ? { windowMs: value.windowMs } : {}),
     ...(value.stakeTiers !== undefined ? { stakeTiers: value.stakeTiers.map((tier) => ({ ...tier })) } : {}),
     ...(value.stakersOnly !== undefined ? { stakersOnly: value.stakersOnly } : {}),
+    ...(value.newBuyerMaxInputTokens !== undefined ? { newBuyerMaxInputTokens: value.newBuyerMaxInputTokens } : {}),
+    ...(value.newBuyerRequests !== undefined ? { newBuyerRequests: value.newBuyerRequests } : {}),
+    ...(value.movedConversations !== undefined ? { movedConversations: value.movedConversations } : {}),
   };
 }
 
@@ -469,6 +473,14 @@ function normalizeFreeTierProgram(value: Record<string, unknown>): NonNullable<A
     ...(value['stakeTiers'] !== undefined ? { stakeTiers: normalizeSellerFreeTierStakeTiers(value['stakeTiers']) } : {}),
     // Kept as given so validation reports a non-boolean instead of reading it as false.
     ...(value['stakersOnly'] !== undefined ? { stakersOnly: value['stakersOnly'] as boolean } : {}),
+    ...(value['newBuyerMaxInputTokens'] !== undefined
+      ? { newBuyerMaxInputTokens: toFiniteOrNaN(value['newBuyerMaxInputTokens']) }
+      : {}),
+    ...(value['newBuyerRequests'] !== undefined ? { newBuyerRequests: toFiniteOrNaN(value['newBuyerRequests']) } : {}),
+    // Kept as given so validation reports an unknown mode instead of dropping it.
+    ...(value['movedConversations'] !== undefined
+      ? { movedConversations: value['movedConversations'] as SellerFreeTierCLIConfig['movedConversations'] }
+      : {}),
   };
 }
 
@@ -488,6 +500,15 @@ function mergeSellerConfig(
   defaults: AntseedConfig['seller'],
   value: unknown
 ): AntseedConfig['seller'] {
+  // Kept as given when supplied so validation reports a malformed value (e.g. "0") instead of
+  // silently falling back to the default limit.
+  const configuredMetadataLimit = isRecord(value) ? value['metadataRequestsPerIpPerMinute'] : undefined;
+  const metadataLimit = configuredMetadataLimit !== undefined
+    ? { metadataRequestsPerIpPerMinute: configuredMetadataLimit as number }
+    : typeof defaults.metadataRequestsPerIpPerMinute === 'number'
+      ? { metadataRequestsPerIpPerMinute: defaults.metadataRequestsPerIpPerMinute }
+      : {};
+
   if (!isRecord(value)) {
     return {
       reserveFloor: defaults.reserveFloor,
@@ -496,8 +517,10 @@ function mergeSellerConfig(
       publicAddress: defaults.publicAddress,
       ...(typeof defaults.maxUploadBodyBytes === 'number' ? { maxUploadBodyBytes: defaults.maxUploadBodyBytes } : {}),
       ...(typeof defaults.maxInFlightRequestBytes === 'number' ? { maxInFlightRequestBytes: defaults.maxInFlightRequestBytes } : {}),
+      ...(defaults.blockedBuyers ? { blockedBuyers: [...defaults.blockedBuyers] } : {}),
       ...(typeof defaults.maxInboundConnections === 'number' ? { maxInboundConnections: defaults.maxInboundConnections } : {}),
       ...(typeof defaults.maxInboundConnectionsPerIp === 'number' ? { maxInboundConnectionsPerIp: defaults.maxInboundConnectionsPerIp } : {}),
+      ...metadataLimit,
       ...(typeof defaults.announceProviderIds === 'boolean' ? { announceProviderIds: defaults.announceProviderIds } : {}),
       ...(typeof defaults.inboundIdleTimeoutMs === 'number' ? { inboundIdleTimeoutMs: defaults.inboundIdleTimeoutMs } : {}),
       ...(defaults.agentDir ? { agentDir: defaults.agentDir } : {}),
@@ -532,6 +555,12 @@ function mergeSellerConfig(
       : typeof defaults.maxInFlightRequestBytes === 'number'
         ? { maxInFlightRequestBytes: defaults.maxInFlightRequestBytes }
         : {}),
+    // Kept as given so validation reports a malformed list instead of dropping it.
+    ...(value['blockedBuyers'] !== undefined
+      ? { blockedBuyers: value['blockedBuyers'] as string[] }
+      : defaults.blockedBuyers
+        ? { blockedBuyers: [...defaults.blockedBuyers] }
+        : {}),
     ...(typeof value['maxInboundConnections'] === 'number'
       ? { maxInboundConnections: value['maxInboundConnections'] }
       : typeof defaults.maxInboundConnections === 'number'
@@ -542,6 +571,7 @@ function mergeSellerConfig(
       : typeof defaults.maxInboundConnectionsPerIp === 'number'
         ? { maxInboundConnectionsPerIp: defaults.maxInboundConnectionsPerIp }
         : {}),
+    ...metadataLimit,
     ...(typeof value['announceProviderIds'] === 'boolean'
       ? { announceProviderIds: value['announceProviderIds'] }
       : typeof defaults.announceProviderIds === 'boolean'
@@ -682,6 +712,8 @@ function mergeBuyerConfig(
     maxStreamDurationMs: typeof value['maxStreamDurationMs'] === 'number'
       ? value['maxStreamDurationMs']
       : defaults.maxStreamDurationMs,
+    ...(value['maxVideoDownloads'] !== undefined ? { maxVideoDownloads: value['maxVideoDownloads'] as number } : {}),
+    ...(value['maxVideoDownloadBytes'] !== undefined ? { maxVideoDownloadBytes: value['maxVideoDownloadBytes'] as number } : {}),
     disableMetadataV2Services: normalizeBooleanConfigValue(
       value['disableMetadataV2Services'],
       defaults.disableMetadataV2Services,

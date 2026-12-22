@@ -2,6 +2,7 @@ import type { Command } from 'commander'
 import chalk from 'chalk'
 import ora from 'ora'
 import { readFile, rename, writeFile, unlink } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join, resolve, isAbsolute, dirname } from 'node:path'
 import { getGlobalOptions } from '../types.js'
@@ -9,6 +10,7 @@ import pkg from '../../../../package.json' with { type: 'json' }
 import { watchForUpdates } from '../../../update/watch.js'
 import { resolveConfigPath } from '../../../config/loader.js'
 import { configOverridesPath, loadSellerConfig } from '../../../config/overrides.js'
+import { isTeeSeller } from '../../../config/tee-seller.js'
 import { networkNodeOptions } from '../../../config/network.js'
 import { DEFAULT_RESTRICTED_COUNTRIES } from '../../../config/defaults.js'
 import {
@@ -30,17 +32,21 @@ import {
   type Prover,
   type ConfigField,
   type ReserveFailure,
+  type SweepRelayFailure,
   resolveChainConfig,
   loadOrCreateIdentity,
 } from '@antseed/node'
 import type { PaymentConfig } from '@antseed/node/payments'
-import { checkSellerReadiness, DEFAULT_MIN_SETTLE_DELTA_STR, probeRpcEndpoint } from '@antseed/node/payments'
+import { checkSellerReadiness, DEFAULT_MIN_SETTLE_DELTA_STR, probeRpcEndpoint, redactRpcUrls } from '@antseed/node/payments'
 import {
   ANTSEED_BASE_RPC_URL_ENV,
   createIdentityClient,
   createStakingClient,
+  parseUsdcToBaseUnits,
   requireCryptoConfig,
+  resolveBaseFallbackRpcUrls,
   resolveBaseRpcUrlOverride,
+  type CryptoConfigOverrides,
 } from '../../payment-utils.js'
 import type { AntseedConfig, SellerCLIConfig, SellerProviderConfig } from '../../../config/types.js'
 import { ANTSEED_VERIFIER_SDKS_ENV, buildVerifierCapabilities, normalizeVerifierIds } from '../../../plugins/verifier.js'
@@ -50,13 +56,20 @@ import { loadProviderPlugin, loadProverPlugin, buildPluginConfig, getPackageVers
 import { ensurePluginsUpToDate } from '../../../plugins/drift.js'
 import { dropDisabledServices, pricedSellerServices, resolveEffectiveSellerConfig, resolveSellerFreeTier, type SellerRuntimeOverrides } from '../../../config/effective.js'
 import { ensureDerivedIdentityDisplayName } from '../../../config/identity-display-name.js'
+import { sellerCachedPriceProblems } from '../../../config/validation.js'
+import { ALIAS_MAP_KEY, inlineServiceAliases, inlineUnitPricing } from '../../../config/seller-start.js'
+import { UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core'
 import { AntAgentProvider, loadAntAgent, type AntAgentDefinition } from '@antseed/ant-agent'
+import { WORKER_E2E_CAPABILITY } from '@antseed/node/worker-e2e'
 import { resolvePluginPackage } from '../../../plugins/registry.js'
 import { startupReachabilityWarning } from './reachability.js'
-import { initializeProvider } from './provider-init.js'
+import { fillProviders, initializeProvider } from './provider-init.js'
+import { restoreDivergedCapabilities } from './same-name-capabilities.js'
 import { redact, redactUrlsIn, sharedChainProvider } from '../../../proxy/chain-rpc.js'
 import { rpcUsage, withRpcSource } from '../../../proxy/rpc-sources.js'
-import { DEFAULT_LOW_BALANCE_USD, SellerAlerts } from '../../../seller-alerts/alerts.js'
+import { DEFAULT_LOW_BALANCE_USD, SellerAlerts, type SellerAlertsOptions } from '../../../seller-alerts/alerts.js'
+import { alertOverridesPath, alertSecretsPath, DEFAULT_TELEGRAM_TOKEN_ENV } from '../../../seller-alerts/settings.js'
+import { normalizeSellerAlerts } from '../../../config/seller-alerts.js'
 import { UpstreamAlerts } from '../../../seller-alerts/upstream-alerts.js'
 import { ethToWei } from './gas.js'
 import { gasRefuelState, loadGasRefuelHistory, resolveGasRefuelSettings, saveGasRefuelHistory } from './gas-refuel.js'
@@ -94,13 +107,15 @@ export function gasHealthState(
 export function selectSellerProviderNames(
   sellerConfig: SellerCLIConfig,
   rawNames?: string,
-): { selected: string[]; unknown: string[] } {
+): { selected: string[]; unknown: string[]; chosen: boolean } {
   const configured = Object.keys(sellerConfig.providers)
-  const selected = typeof rawNames === 'string' && rawNames.trim().length > 0
+  // Chosen with --provider; otherwise every configured provider, those added later included.
+  const chosen = typeof rawNames === 'string' && rawNames.trim().length > 0
+  const selected = chosen
     ? rawNames.split(',').map((name) => name.trim()).filter((name) => name.length > 0)
     : configured
   const unknown = selected.filter((name) => !sellerConfig.providers[name])
-  return { selected, unknown }
+  return { selected, unknown, chosen }
 }
 
 function parseOptionalBoolEnv(value: string | undefined): boolean | null {
@@ -143,6 +158,16 @@ export function describeBaseRpc(rpcUrl: string, source: 'runtime override' | 'co
   return lines
 }
 
+/** What the unreachable-RPC failure shows: the primary's redacted origin and the number of fallbacks, never a fallback, which can be a secret. */
+export interface UnreachableRpcSummary {
+  primaryDisplay: string
+  fallbackCount: number
+}
+
+export function summarizeUnreachableRpc(urls: string[]): UnreachableRpcSummary {
+  return { primaryDisplay: redact(urls[0] ?? ''), fallbackCount: Math.max(0, urls.length - 1) }
+}
+
 /**
  * Gate `antseed seller start` on required prerequisites:
  *   1. At least one service is configured for the selected provider.
@@ -161,9 +186,9 @@ export async function assertSellerPrerequisites(input: {
   paymentsEnabled: boolean
   runtimePricingOverride: boolean
   skipChainChecks: boolean
-  baseRpcUrlOverride?: string
+  rpcOverrides?: CryptoConfigOverrides
   /** Set when the startup probe got no answer from any RPC: the chain checks fail without querying. */
-  unreachableRpc?: { urls: string[]; pricedServiceIds: string[] }
+  unreachableRpc?: UnreachableRpcSummary & { pricedServiceIds: string[] }
 }): Promise<void> {
   const {
     dataDir,
@@ -173,7 +198,7 @@ export async function assertSellerPrerequisites(input: {
     paymentsEnabled,
     runtimePricingOverride,
     skipChainChecks,
-    baseRpcUrlOverride,
+    rpcOverrides,
     unreachableRpc,
   } = input
 
@@ -203,19 +228,22 @@ export async function assertSellerPrerequisites(input: {
   }
 
   // 3. On-chain readiness — only when payments are actually on.
-  if (paymentsEnabled && config.payments.crypto && !skipChainChecks && unreachableRpc) {
+  const shouldCheckChain = paymentsEnabled && Boolean(config.payments.crypto) && !skipChainChecks
+  if (shouldCheckChain && unreachableRpc) {
     // A priced seller must not fall back to serving for free: fail closed.
+    const { primaryDisplay, fallbackCount } = unreachableRpc
+    const fallbackSummary = fallbackCount > 0 ? ` and ${fallbackCount} fallback${fallbackCount === 1 ? '' : 's'}` : ''
     failures.push({
       title: 'Base RPC unreachable',
-      detail: `No answer from ${unreachableRpc.urls.map(redact).join(', ')} after ${RPC_PROBE_ATTEMPTS} tries (${RPC_PROBE_TIMEOUT_MS / 1000} s each). `
+      detail: `No answer from ${primaryDisplay}${fallbackSummary} after ${RPC_PROBE_ATTEMPTS} tries (${RPC_PROBE_TIMEOUT_MS / 1000} s each). `
         + `This seller charges for ${unreachableRpc.pricedServiceIds.join(', ')}, so it needs the chain to check registration and gas and to settle payments. `
         + 'Check the network, or set a working RPC with --base-rpc-url or payments.crypto.rpcUrl. To run without payments (local testing only), set ANTSEED_ENABLE_SETTLEMENT=false.',
     })
-  } else if (paymentsEnabled && config.payments.crypto && !skipChainChecks) {
+  } else if (shouldCheckChain) {
     try {
       const identity = await loadOrCreateIdentity(dataDir)
-      const identityClient = createIdentityClient(config, { rpcUrl: baseRpcUrlOverride })
-      const stakingClient = createStakingClient(config, { rpcUrl: baseRpcUrlOverride })
+      const identityClient = createIdentityClient(config, rpcOverrides)
+      const stakingClient = createStakingClient(config, rpcOverrides)
       const sellerContract = config.payments.sellerContract?.address
       const checks = await checkSellerReadiness(identity, identityClient, stakingClient, sellerContract)
       for (const check of checks) {
@@ -232,7 +260,8 @@ export async function assertSellerPrerequisites(input: {
       // silently skipping — that's what broke testnet-together earlier today.
       failures.push({
         title: 'On-chain readiness check failed',
-        detail: `Could not query the configured chain (${redactUrlsIn((err as Error).message)}). Set payments.crypto.rpcUrl or pass --skip-prereq-check to bypass.`,
+        // No URL, not even an origin: the failing endpoint may be a secret fallback.
+        detail: `Could not query the configured chain (${redactRpcUrls((err as Error).message)}). Set payments.crypto.rpcUrl or pass --skip-prereq-check to bypass.`,
       })
     }
   }
@@ -248,7 +277,7 @@ export async function assertSellerPrerequisites(input: {
     }
     console.error('')
   }
-  console.error(chalk.dim('Run `antseed seller setup` for a guided walkthrough, or pass --skip-prereq-check to bypass all checks (not recommended).'))
+  console.error(chalk.dim('Run `antseed seller setup` for a guided walkthrough, or pass --skip-prereq-check to skip the on-chain readiness checks (gas balance, registration, and stake; not recommended, service checks still apply).'))
   throw new Error('seller prerequisites not met')
 }
 
@@ -265,18 +294,19 @@ const RPC_PROBE_RETRY_DELAY_MS = 1_000
  */
 export async function probeRpcUrls(
   rpcUrls: readonly string[],
-  options: { timeoutMs?: number; attempts?: number; retryDelayMs?: number } = {},
+  options: { timeoutMs?: number; attempts?: number; retryDelayMs?: number; expectedChainId?: number } = {},
 ): Promise<boolean> {
   const {
     timeoutMs = RPC_PROBE_TIMEOUT_MS,
     attempts = RPC_PROBE_ATTEMPTS,
     retryDelayMs = RPC_PROBE_RETRY_DELAY_MS,
+    expectedChainId,
   } = options
   const urls = [...new Set(rpcUrls.filter((url) => url.length > 0))]
   if (urls.length === 0) return false
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     const answered = await Promise.any(urls.map(async (url) => {
-      if (await probeRpcEndpoint(url, timeoutMs)) return true
+      if (await probeRpcEndpoint(url, timeoutMs, expectedChainId)) return true
       throw new Error('no answer')
     })).catch(() => false)
     if (answered) return true
@@ -297,13 +327,15 @@ export async function resolveSellerPaymentsAfterRpcProbe(input: {
   settlementEnv: boolean | null
   rpcUrls: readonly string[]
   pricedServiceIds: readonly string[]
-  probe?: (rpcUrls: readonly string[]) => Promise<boolean>
+  /** The chain an answering RPC must be on. */
+  expectedChainId?: number | undefined
+  probe?: (rpcUrls: readonly string[], options: { expectedChainId?: number }) => Promise<boolean>
 }): Promise<{ paymentsEnabled: boolean; rpcReachable: boolean | null }> {
-  const { paymentsEnabled, settlementEnv, rpcUrls, pricedServiceIds, probe = probeRpcUrls } = input
+  const { paymentsEnabled, settlementEnv, rpcUrls, pricedServiceIds, expectedChainId, probe = probeRpcUrls } = input
   if (!paymentsEnabled || settlementEnv !== null || rpcUrls.length === 0) {
     return { paymentsEnabled, rpcReachable: null }
   }
-  if (await probe(rpcUrls)) return { paymentsEnabled: true, rpcReachable: true }
+  if (await probe(rpcUrls, expectedChainId === undefined ? {} : { expectedChainId })) return { paymentsEnabled: true, rpcReachable: true }
   return { paymentsEnabled: pricedServiceIds.length > 0, rpcReachable: false }
 }
 
@@ -331,6 +363,16 @@ function toUSDCBaseUnits(value: string | undefined, fallbackBaseUnits: string): 
   const parsed = Number.parseFloat(value.trim())
   if (!Number.isFinite(parsed) || parsed <= 0) return fallbackBaseUnits
   return String(Math.round(parsed * 1_000_000))
+}
+
+/**
+ * Convert a positive --min-settle-delta value from decimal USDC to base units without rounding;
+ * reject values with more than six decimal places. If the flag is omitted, use the config's
+ * base-unit string or the node default.
+ */
+export function resolveMinSettleDelta(flag: string | undefined, configured: string | undefined): string {
+  if (flag === undefined) return configured ?? DEFAULT_MIN_SETTLE_DELTA_STR
+  return parseUsdcToBaseUnits(flag).toString()
 }
 
 /** A whole number from an env var, 0 included (it turns a setting off); undefined when unset or malformed. */
@@ -367,13 +409,18 @@ export function buildSellerRuntimeOverridesFromFlags(options: {
 
 /** Config-key prefix of a provider plugin package. Other plugins use `OPENAI`. */
 const PROVIDER_ENV_PREFIXES: Readonly<Record<string, string>> = {
+  '@antseed/provider-anthropic': 'ANTHROPIC',
+  '@antseed/provider-openai-responses': 'OPENAI_RESPONSES',
   '@antseed/provider-local-llm': 'LOCAL_LLM',
   '@antseed/provider-typesafe': 'TYPESAFE',
   '@antseed/provider-venice-video': 'VENICE_VIDEO',
   '@antseed/provider-fal-video': 'FAL_VIDEO',
   '@antseed/provider-fal-image': 'FAL_IMAGE',
   '@antseed/provider-alibaba-video': 'ALIBABA_VIDEO',
+  '@antseed/provider-runware-video': 'RUNWARE_VIDEO',
+  '@antseed/provider-runware-image': 'RUNWARE_IMAGE',
   '@antseed/provider-irp-router': 'IRP_ROUTER',
+  '@antseed/provider-colony-pool': 'COLONY_POOL',
 }
 
 /**
@@ -413,26 +460,20 @@ export function buildSellerPluginRuntimeEnv(
   // `provider.serviceCategories` in seed.ts below. Keeping categories out of
   // the plugin env avoids dead noise in process.env.
   const servicePricing: Record<string, unknown> = {}
-  const serviceAliasMap: Record<string, string> = {}
+  const serviceAliasMap = inlineServiceAliases(providerCfg.services)
   const serviceImageEditModelMap: Record<string, string> = {}
   const serviceCapabilities: Record<string, unknown> = {}
-  const serviceUnitBillingModels: Record<string, unknown> = {}
+  const serviceUnitBillingModels = inlineUnitPricing(providerCfg.services)
   const serviceExtraProtocols: Record<string, unknown> = {}
   for (const [serviceId, serviceCfg] of Object.entries(providerCfg.services)) {
     if (serviceCfg.pricing) {
       servicePricing[serviceId] = serviceCfg.pricing
-    }
-    if (serviceCfg.upstreamModel && serviceCfg.upstreamModel !== serviceId) {
-      serviceAliasMap[serviceId] = serviceCfg.upstreamModel
     }
     if (serviceCfg.imageEditModel) {
       serviceImageEditModelMap[serviceId] = serviceCfg.imageEditModel
     }
     if (serviceCfg.capabilities) {
       serviceCapabilities[serviceId] = serviceCfg.capabilities
-    }
-    if (serviceCfg.unitBillingModels) {
-      serviceUnitBillingModels[serviceId] = serviceCfg.unitBillingModels
     }
     if (serviceCfg.extraProtocols !== undefined) {
       serviceExtraProtocols[serviceId] = serviceCfg.extraProtocols
@@ -442,7 +483,7 @@ export function buildSellerPluginRuntimeEnv(
     runtimeEnv['ANTSEED_SERVICE_PRICING_JSON'] = JSON.stringify(servicePricing)
   }
   if (Object.keys(serviceAliasMap).length > 0) {
-    runtimeEnv['ANTSEED_SERVICE_ALIAS_MAP_JSON'] = JSON.stringify(serviceAliasMap)
+    runtimeEnv[ALIAS_MAP_KEY] = JSON.stringify(serviceAliasMap)
   }
   if (Object.keys(serviceImageEditModelMap).length > 0) {
     runtimeEnv['ANTSEED_SERVICE_IMAGE_EDIT_MODEL_MAP_JSON'] = JSON.stringify(serviceImageEditModelMap)
@@ -451,7 +492,7 @@ export function buildSellerPluginRuntimeEnv(
     runtimeEnv['ANTSEED_SERVICE_CAPABILITIES_JSON'] = JSON.stringify(serviceCapabilities)
   }
   if (Object.keys(serviceUnitBillingModels).length > 0) {
-    runtimeEnv['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'] = JSON.stringify(serviceUnitBillingModels)
+    runtimeEnv[UNIT_BILLING_MODELS_CONFIG_FIELD.key] = JSON.stringify(serviceUnitBillingModels)
   }
   if (Object.keys(serviceExtraProtocols).length > 0) {
     runtimeEnv['ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON'] = JSON.stringify(serviceExtraProtocols)
@@ -499,6 +540,19 @@ export function buildSellerPluginRuntimeEnv(
   return runtimeEnv
 }
 
+/**
+ * Why `seller.agentDir` can't wrap these providers, or null when it can. An
+ * agent runs its loop on the plaintext prompt and announces only the wrapped
+ * provider's services, not its capabilities: a provider buyers encrypt to its
+ * workers (a Colony pool) would be announced without the capability that
+ * tells them to, so they would send their prompts in plaintext.
+ */
+export function agentWrapProblem(providers: readonly Pick<Provider, 'name' | 'peerCapabilities'>[]): string | null {
+  const sealed = providers.filter((provider) => provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY)).map((provider) => provider.name)
+  if (sealed.length === 0) return null
+  return `seller.agentDir can't be used with ${sealed.join(', ')}: buyers encrypt its requests to the pool's workers, which an ant agent can't read. Remove seller.agentDir, or seed that provider from a seller without one.`
+}
+
 export function getUnsupportedFallbackUpstreamsWarning(
   providerName: string,
   providerConfig: SellerProviderConfig,
@@ -520,7 +574,7 @@ export function getUnsupportedUnitBillingWarning(
     .filter(([, service]) => service.unitBillingModels !== undefined)
     .map(([serviceId]) => serviceId)
   if (configuredServices.length === 0) return undefined
-  if (configFields.some((field) => field.key === 'ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON')) {
+  if (configFields.some((field) => field.key === UNIT_BILLING_MODELS_CONFIG_FIELD.key)) {
     return undefined
   }
   return `Provider "${providerName}" (${providerConfig.plugin}) ignores unitBillingModels for service(s): ${configuredServices.join(', ')} because its plugin does not support unit billing.`
@@ -562,6 +616,62 @@ export function mergeSellerRuntimeEnv(
   return merged
 }
 
+/**
+ * Gives a seller config without a display name one derived from its identity, saved where dashboard saves go. A TEE
+ * seller keeps the name in memory: it writes no settings.
+ */
+export async function ensureSellerDisplayName(config: AntseedConfig, configPath: string, dataDir: string, teeSeller: boolean): Promise<void> {
+  await ensureDerivedIdentityDisplayName({
+    config,
+    configPath,
+    dataDir,
+    // Only the name, where dashboard saves go (the config file, or its overrides when it is read-only):
+    // the config loaded here has the overrides applied, so writing it whole would bake them into the file.
+    // Pass `teeSeller` explicitly so a fresh daemon.state.json left by a crashed TEE seller cannot block a non-TEE start.
+    save: teeSeller ? async () => {} : (displayName) => patchSellerConfig(resolveConfigPath(configPath), dataDir, (raw) => {
+      const identity = (raw.identity && typeof raw.identity === 'object' ? raw.identity : (raw.identity = {})) as Record<string, unknown>
+      identity.displayName = displayName
+    }, undefined, process.env, false).catch(() => {}),
+  })
+}
+
+/**
+ * The settings files saved in a data dir that a TEE seller does not apply, those that exist: the dashboard's config
+ * overrides, alert settings and alert secrets.
+ */
+export function ignoredTeeSavedFiles(dataDir: string): string[] {
+  return [configOverridesPath(dataDir), alertOverridesPath(dataDir), alertSecretsPath(dataDir)].filter((file) => existsSync(file))
+}
+
+/** The start notice naming the saved settings files a TEE seller leaves out; null when there are none. */
+export function ignoredTeeFilesNotice(configPath: string, files: readonly string[]): string | null {
+  if (files.length === 0) return null
+  const named = files.length === 1 ? files[0] : `${files.slice(0, -1).join(', ')} and ${files.at(-1)}`
+  return `TEE seller: running from ${configPath} alone; ${named} ${files.length === 1 ? 'is' : 'are'} not applied.`
+}
+
+/** Whether `seller start` serves the dashboard: unless `--no-dashboard`, and never for a TEE seller, whose settings can't change while it runs. */
+export function sellerDashboardEnabled(dashboardOption: unknown, teeSeller: boolean): boolean {
+  return dashboardOption !== false && !teeSeller
+}
+
+/**
+ * Where a running seller's alert settings come from: the config file, re-read when it changes, so alert edits
+ * (dashboard, console, by hand) apply without a restart; for a TEE seller, the config it loaded at start.
+ */
+export function sellerAlertsSource(config: AntseedConfig, configPath: string, teeSeller: boolean): Pick<SellerAlertsOptions, 'config' | 'configPath'> {
+  if (!teeSeller) return { configPath: resolveConfigPath(configPath) }
+  const alerts = normalizeSellerAlerts(config.seller.alerts)
+  return alerts ? { config: alerts } : {}
+}
+
+/** The start line when no alert channel is set up: how to set one up for this seller. */
+export function alertsOffLine(teeSeller: boolean): string {
+  return teeSeller
+    ? `  alerts: off (journal only). A TEE seller sends them to Telegram or a webhook when \`seller.alerts\` in its config file names one; the Telegram bot token comes from its bot-token environment variable (default ${DEFAULT_TELEGRAM_TOKEN_ENV}).`
+    : '  alerts: off (journal only). Send them to Telegram or a webhook with `antseed seller alerts set` or `antseed seller dashboard`; a running seller picks the change up.'
+}
+
 export function registerSellerStartCommand(sellerCmd: Command): void {
   sellerCmd
     .command('start')
@@ -579,33 +689,27 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
     .option('--signaling-port <number>', 'TCP port for P2P signaling (default: 6882)', parseInt)
     .option('--min-settle-delta <usdc>', 'minimum unsettled delta (USDC decimal, e.g. 0.002) before idle settle submits a tx')
     .option('--base-rpc-url <url>', `runtime-only Base JSON-RPC URL override (also ${ANTSEED_BASE_RPC_URL_ENV})`)
-    .option('--skip-prereq-check', 'skip pre-flight checks (services configured, on-chain registration + stake). Use only for local testing.')
+    .option('--skip-prereq-check', 'skip on-chain readiness checks (gas balance, registration, and stake); service checks still apply. Use only for local testing.')
     .option('--no-dashboard', 'do not serve the local seller dashboard (on by default, 127.0.0.1 only)')
     .option('--dashboard-port <port>', `seller dashboard port (default: ${DEFAULT_SELLER_DASHBOARD_PORT}; another free port if taken)`, parseInt)
     .option('--verifiers <ids>', `comma-separated verifier SDK ids this seller supports (first is default; also ${ANTSEED_VERIFIER_SDKS_ENV})`)
     .action(async (options) => {
       const globalOpts = getGlobalOptions(sellerCmd)
-      // Settings saved from the dashboard when the config file is read-only apply over it.
+      // Settings saved from the dashboard when the config file is read-only apply over it, except in a TEE.
+      const teeSeller = isTeeSeller(process.env)
       let config: AntseedConfig
       let overriddenSettings: string[] = []
       try {
-        ({ config, overridden: overriddenSettings } = await loadSellerConfig(globalOpts.config, globalOpts.dataDir))
+        ({ config, overridden: overriddenSettings } = await loadSellerConfig(globalOpts.config, globalOpts.dataDir, process.env))
       } catch (err) {
         console.error(chalk.red(`Could not load the seller config: ${(err as Error).message}`))
-        console.error(chalk.dim(`  Settings saved from the dashboard are in ${configOverridesPath(globalOpts.dataDir)}; fix or delete that file to start from the config file alone.`))
+        // A TEE seller never reads the data dir's overrides file.
+        if (!teeSeller) console.error(chalk.dim(`  Settings saved from the dashboard are in ${configOverridesPath(globalOpts.dataDir)}; fix or delete that file to start from the config file alone.`))
         process.exit(1)
       }
-      await ensureDerivedIdentityDisplayName({
-        config,
-        configPath: globalOpts.config,
-        dataDir: globalOpts.dataDir,
-        // Only the name, where dashboard saves go (the config file, or its overrides when it is read-only):
-        // the config loaded here has the overrides applied, so writing it whole would bake them into the file.
-        save: (displayName) => patchSellerConfig(resolveConfigPath(globalOpts.config), globalOpts.dataDir, (raw) => {
-          const identity = (raw.identity && typeof raw.identity === 'object' ? raw.identity : (raw.identity = {})) as Record<string, unknown>
-          identity.displayName = displayName
-        }).catch(() => {}),
-      })
+      const ignoredNotice = teeSeller ? ignoredTeeFilesNotice(resolveConfigPath(globalOpts.config), ignoredTeeSavedFiles(globalOpts.dataDir)) : null
+      if (ignoredNotice) console.log(chalk.dim(ignoredNotice))
+      await ensureSellerDisplayName(config, globalOpts.config, globalOpts.dataDir, teeSeller)
       let baseRpcUrlOverride: string | undefined
       try {
         baseRpcUrlOverride = resolveBaseRpcUrlOverride({
@@ -613,6 +717,13 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         })
       } catch (err) {
         console.error(chalk.red(`Error: ${(err as Error).message}`))
+        process.exit(1)
+      }
+      let minSettleDelta: string
+      try {
+        minSettleDelta = resolveMinSettleDelta(options.minSettleDelta as string | undefined, config.payments.minSettleDelta)
+      } catch (err) {
+        console.error(chalk.red(`Error: --min-settle-delta: ${(err as Error).message}`))
         process.exit(1)
       }
 
@@ -662,7 +773,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       )
       await ensurePluginsUpToDate(selectedProviderPackages)
 
-      const providers: Provider[] = []
+      const started: { name: string; provider: Provider; ready: boolean }[] = []
       for (const providerName of selectedProviderNames) {
         const providerCfg = effectiveSellerConfig.providers[providerName]!
         const packageName = resolvePluginPackage(providerCfg.plugin)
@@ -687,20 +798,32 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
             ANTSEED_DATA_DIR: globalOpts.dataDir,
           }
           const provider = await plugin.createProvider(pluginConfig)
+          let ready = true
           if (provider.init) {
             spinner.text = `Validating credentials for "${providerName}"...`
-            const ready = await initializeProvider(provider, effectiveSellerConfig.healthCheck?.enabled !== false)
+            ready = await initializeProvider(provider, effectiveSellerConfig.healthCheck?.enabled !== false)
             if (!ready) {
               spinner.warn(chalk.yellow(`Provider "${providerName}" OAuth unavailable; services hidden until health checks recover`))
             }
           }
-          providers.push(provider)
+          started.push({ name: providerName, provider, ready })
           spinner.succeed(chalk.green(`Provider "${providerName}" loaded via ${packageName}`))
         } catch (err) {
           spinner.fail(chalk.red(`Failed to load provider "${providerName}": ${(err as Error).message}`))
           process.exit(1)
         }
       }
+      // Every ready provider fills what the config left unset from its upstream, all at the same time.
+      const fillSpinner = ora('Reading capabilities from the upstreams...')
+      if (started.some(({ provider, ready }) => ready && provider.fillCapabilities)) fillSpinner.start()
+      const filled = await fillProviders(started)
+      for (const [index, { fillFailure }] of filled.entries()) {
+        if (fillFailure) fillSpinner.warn(chalk.yellow(`Provider "${started[index]!.name}": ${fillFailure}`))
+      }
+      fillSpinner.stop()
+      // Same-name providers whose upstreams filled a shared service differently announce what the config sets.
+      for (const warning of restoreDivergedCapabilities(filled)) console.log(chalk.yellow(`  ${warning}`))
+      const providers = filled.map(({ provider }) => provider)
 
       const bootstrapNodes = config.network.bootstrapNodes.length > 0
         ? toBootstrapConfig(parseBootstrapList(config.network.bootstrapNodes))
@@ -714,7 +837,9 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       const sellerWalletAddress = process.env['ANTSEED_SELLER_WALLET_ADDRESS']
 
       let paymentConfig: PaymentConfig | null = null
+      let evmChainId: number | undefined
       let depositRelayAddress: string | undefined
+      let ethUsdPriceFeedAddress: string | undefined
       let sellerPoolsAddress: string | undefined
       if (preferredMethod === 'crypto') {
         const cc = resolveChainConfig({
@@ -731,7 +856,10 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           depositRelayAddress: config.payments.crypto?.depositRelayAddress,
           sellerPoolsAddress: config.payments.crypto?.sellerPoolsAddress,
         })
+        const fallbackRpcUrls = resolveBaseFallbackRpcUrls(cc)
+        evmChainId = cc.evmChainId
         depositRelayAddress = cc.depositRelayAddress
+        ethUsdPriceFeedAddress = cc.ethUsdPriceFeedAddress
         sellerPoolsAddress = cc.sellerPoolsAddress || undefined
         const defaultLockAmountUSDCBaseUnits = toUSDCBaseUnits(
           config.payments.crypto?.defaultLockAmountUSDC ?? defaultDepositAmountUSDC,
@@ -740,7 +868,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         const cryptoConfig: NonNullable<PaymentConfig['crypto']> = {
           chainId: cc.chainId,
           rpcUrl: cc.rpcUrl,
-          ...(cc.fallbackRpcUrls ? { fallbackRpcUrls: cc.fallbackRpcUrls } : {}),
+          ...(fallbackRpcUrls ? { fallbackRpcUrls } : {}),
           depositsContractAddress: cc.depositsContractAddress,
           channelsContractAddress: cc.channelsContractAddress,
           ...(cc.freeUsageContractAddress ? { freeUsageContractAddress: cc.freeUsageContractAddress } : {}),
@@ -755,13 +883,16 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
 
       const settlementEnv = parseOptionalBoolEnv(process.env['ANTSEED_ENABLE_SETTLEMENT'])
       const cryptoRpcUrl = paymentConfig?.crypto?.rpcUrl
-      const rpcUrls = cryptoRpcUrl ? [cryptoRpcUrl, ...(paymentConfig?.crypto?.fallbackRpcUrls ?? [])] : []
+      const fallbackRpcUrls = paymentConfig?.crypto?.fallbackRpcUrls
+      const rpcUrls = cryptoRpcUrl ? [cryptoRpcUrl, ...(fallbackRpcUrls ?? [])] : []
+      const rpcOverrides = { rpcUrl: baseRpcUrlOverride, fallbackRpcUrls }
       const pricedServiceIds = announcedPricedServices(effectiveSellerConfig, selectedProviderNames, providers)
       const rpcProbe = await resolveSellerPaymentsAfterRpcProbe({
         paymentsEnabled: settlementEnv ?? paymentConfig !== null,
         settlementEnv,
         rpcUrls,
         pricedServiceIds,
+        expectedChainId: evmChainId,
       })
       const paymentsEnabled = rpcProbe.paymentsEnabled
       if (rpcProbe.rpcReachable === false && !paymentsEnabled) {
@@ -786,8 +917,8 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           paymentsEnabled,
           runtimePricingOverride: forcePricingOverride,
           skipChainChecks: Boolean(options.skipPrereqCheck),
-          baseRpcUrlOverride,
-          ...(rpcProbe.rpcReachable === false ? { unreachableRpc: { urls: rpcUrls, pricedServiceIds } } : {}),
+          rpcOverrides,
+          ...(rpcProbe.rpcReachable === false ? { unreachableRpc: { ...summarizeUnreachableRpc(rpcUrls), pricedServiceIds } } : {}),
         })
       } catch {
         process.exit(1)
@@ -843,19 +974,20 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         console.log(
           chalk.dim(
             `  ${providerName} pricing defaults (USD/1M): input=${provider.pricing.defaults.inputUsdPerMillion}, output=${provider.pricing.defaults.outputUsdPerMillion}`
+            + (provider.pricing.defaults.cachedInputUsdPerMillion != null ? `, cached input=${provider.pricing.defaults.cachedInputUsdPerMillion}` : '')
           )
         )
+      }
+      // Buyers skip these offers; the seller still starts so its other models keep serving.
+      const selectedProviders = Object.fromEntries(selectedProviderNames.map((name) => [name, effectiveSellerConfig.providers[name]!]))
+      for (const problem of sellerCachedPriceProblems(selectedProviders)) {
+        console.log(chalk.yellow(`  Warning: ${problem}`))
       }
       const minBudgetPerRequest = config.payments.minBudgetPerRequest ?? '10000'
       console.log(chalk.dim(`  min budget per request: ${minBudgetPerRequest} base units`))
       if (paymentConfig?.crypto?.rpcUrl) {
         for (const line of describeBaseRpc(paymentConfig.crypto.rpcUrl, baseRpcUrlOverride ? 'runtime override' : 'config/default')) console.log(line)
       }
-      // CLI flag (decimal USDC) overrides config JSON (base-unit string).
-      const minSettleDeltaFlag = options.minSettleDelta as string | undefined
-      const minSettleDelta = minSettleDeltaFlag !== undefined
-        ? toUSDCBaseUnits(minSettleDeltaFlag, DEFAULT_MIN_SETTLE_DELTA_STR)
-        : (config.payments.minSettleDelta ?? DEFAULT_MIN_SETTLE_DELTA_STR)
       console.log(chalk.dim(`  min settle delta: ${minSettleDelta} base units`))
       if (config.payments.serveWhileClosePending) {
         console.log(chalk.yellow('  Warning: serveWhileClosePending is enabled. Channels whose buyer already requested close on-chain will still be served, and their withdraw timer may already have matured — work served on them can become uncollectible.'))
@@ -907,6 +1039,14 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       if (maxInFlightRequestBytes !== undefined) {
         console.log(chalk.dim(`  max request bytes in flight: ${maxInFlightRequestBytes}`))
       }
+      // ANTSEED_BLOCKED_BUYERS (comma-separated) replaces seller.blockedBuyers.
+      const blockedBuyersEnv = process.env['ANTSEED_BLOCKED_BUYERS']
+      const blockedBuyers = blockedBuyersEnv !== undefined
+        ? blockedBuyersEnv.split(',').map((id) => id.trim()).filter(Boolean)
+        : effectiveSellerConfig.blockedBuyers ?? []
+      if (blockedBuyers.length > 0) {
+        console.log(chalk.dim(`  blocked buyers: ${blockedBuyers.length}`))
+      }
       const maxInboundConnections = parseOptionalPositiveIntegerEnv(process.env['ANTSEED_MAX_INBOUND_CONNECTIONS'])
         ?? effectiveSellerConfig.maxInboundConnections
       if (maxInboundConnections !== undefined) {
@@ -915,6 +1055,10 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       const maxInboundConnectionsPerIp = effectiveSellerConfig.maxInboundConnectionsPerIp
       if (maxInboundConnectionsPerIp !== undefined) {
         console.log(chalk.dim(`  max inbound connections per IP: ${maxInboundConnectionsPerIp}`))
+      }
+      const metadataRequestsPerIpPerMinute = effectiveSellerConfig.metadataRequestsPerIpPerMinute
+      if (metadataRequestsPerIpPerMinute !== undefined) {
+        console.log(chalk.dim(`  metadata requests per IP per minute: ${metadataRequestsPerIpPerMinute || 'no limit'}`))
       }
       const announceProviderIds = effectiveSellerConfig.announceProviderIds === true
       if (announceProviderIds) {
@@ -990,8 +1134,10 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         }),
         ...(maxUploadBodyBytes !== undefined ? { maxUploadBodyBytes } : {}),
         ...(maxInFlightRequestBytes !== undefined ? { maxInFlightRequestBytes } : {}),
+        ...(blockedBuyers.length > 0 ? { blockedBuyers } : {}),
         ...(maxInboundConnections !== undefined ? { maxInboundConnections } : {}),
         ...(maxInboundConnectionsPerIp !== undefined ? { maxInboundConnectionsPerIp } : {}),
+        ...(metadataRequestsPerIpPerMinute !== undefined ? { metadataRequestsPerIpPerMinute } : {}),
         ...(announceProviderIds ? { announceProviderIds } : {}),
         ...(inboundIdleTimeoutMs !== undefined ? { inboundIdleTimeoutMs } : {}),
         ...(sellerFreeTier ? { freeTier: sellerFreeTier } : {}),
@@ -1007,6 +1153,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           paymentConfig,
           ...(config.payments.defaultAuthDurationSecs !== undefined ? { defaultAuthDurationSecs: config.payments.defaultAuthDurationSecs } : {}),
           minBudgetPerRequest: config.payments.minBudgetPerRequest ?? '10000',
+          ...(config.payments.suggestedReserveAmount ? { suggestedReserveAmount: config.payments.suggestedReserveAmount } : {}),
           minSettleDelta,
           ...(config.payments.serveWhileClosePending !== undefined
             ? { serveWhileClosePending: config.payments.serveWhileClosePending }
@@ -1024,6 +1171,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
             chainId: resolveChainConfig({ chainId: paymentConfig.crypto.chainId }).evmChainId,
             ...(sellerPoolsAddress ? { sellerPoolsAddress } : {}),
             ...(depositRelayAddress ? { depositRelayAddress } : {}),
+            ...(ethUsdPriceFeedAddress ? { ethUsdPriceFeedAddress } : {}),
           } : {}),
         },
         ...(config.relayer ? { relayer: config.relayer } : {}),
@@ -1034,6 +1182,11 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
 
       // Wrap provider with ant agent if configured
       if (effectiveSellerConfig.agentDir) {
+        const problem = agentWrapProblem(providers)
+        if (problem) {
+          console.error(chalk.red(problem))
+          process.exit(1)
+        }
         const baseDir = globalOpts.config ? dirname(resolve(globalOpts.config)) : process.cwd()
         const resolvePath = (p: string) => isAbsolute(p) ? p : resolve(baseDir, p)
 
@@ -1104,8 +1257,8 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       // and sent to the channels in seller.alerts (if any).
       const alerts = new SellerAlerts({
         dataDir: globalOpts.dataDir,
-        // Re-read on change: alert edits (dashboard, console, by hand) apply without a restart.
-        configPath: resolveConfigPath(globalOpts.config),
+        ...sellerAlertsSource(config, globalOpts.config, teeSeller),
+        teeSeller,
         sellerName: config.identity.displayName || `seller ${(node.peerId ?? '').slice(0, 8)}`,
         ...(node.peerId ? { peerId: node.peerId } : {}),
         log: (line) => console.log(chalk.yellow(line)),
@@ -1115,13 +1268,17 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       if (crashed) void alerts.record(crashed)
       void alerts.record({ kind: 'started', severity: 'info', title: `Seller started (v${pkg.version})` })
       if (alerts.channels().length > 0) console.log(chalk.dim(`  alerts: ${alerts.channels().join(', ')}`))
-      else console.log(chalk.dim('  alerts: off (journal only). Send them to Telegram or a webhook with `antseed seller alerts set` or `antseed seller dashboard`; a running seller picks the change up.'))
+      else console.log(chalk.dim(alertsOffLine(teeSeller)))
       // Model and upstream-credit alerts go out per upstream: one message for a round of withdrawals, and the cause when it is billing.
       const upstreamHost = (providerId: string) => {
         const baseUrl = effectiveSellerConfig.providers[providerId]?.baseUrl
         try { return baseUrl ? new URL(baseUrl).host : null } catch { return null }
       }
       const upstreamAlerts = new UpstreamAlerts(alerts, { hostOf: upstreamHost })
+      // A buyer only sees "unavailable on this seller"; the operator sees what the upstream said.
+      node.on('provider:error-masked', ({ provider, service, reason, statusCode, detail }: { provider: string; service: string; reason: string; statusCode: number; detail: string }) => {
+        console.log(chalk.yellow(`Upstream error on ${provider}/${service} answered ${statusCode} to the buyer (${reason}): ${detail}`))
+      })
 
       let healthChecker: ModelHealthChecker | null = null
       if (healthCheckEnabled && registeredProviders.length > 0) {
@@ -1261,6 +1418,8 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           defaultOutputUsdPerMillion: primaryProvider.pricing.defaults.outputUsdPerMillion,
           // The providers this seller starts with (`--provider`, or all configured), models turned off or not.
           selectedProviders: providerSelection.selected,
+          // Without --provider, the next start takes every configured provider, those added since included.
+          providersChosen: providerSelection.chosen,
           providerPricing: Object.fromEntries(registeredProviders.map((provider, index) => {
             const providerName = selectedProviderNames[index]!
             return [providerName, {
@@ -1296,6 +1455,9 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           alerts: alerts.state(),
           // Chain RPC calls this process made, per source (the dashboard and metrics exporter show them).
           rpc: rpcUsage(),
+          // Read by other processes (`antseed seller settings`, the gateway), which may not share this environment:
+          // a TEE seller ignores settings saved in its data dir.
+          teeSeller,
           updatedAt: now,
           proxyPort: null,
         }
@@ -1341,6 +1503,13 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         const reason = redactUrlsIn(error).replace(/\s+/g, ' ').slice(0, 300)
         console.log(chalk.yellow(`Could not open a payment channel on-chain for buyer ${buyerPeerId.slice(0, 12)}… (channel ${channelId.slice(0, 10)}…): ${reason}`))
       })
+      // Relaying buyer deposits needs ETH for gas; without this line a dry wallet only shows up as buyers' stuck top-ups.
+      node.on('sweep:relay-failed', ({ buyer, reason, detail }: SweepRelayFailure) => {
+        const text = redactUrlsIn(detail).replace(/\s+/g, ' ').slice(0, 300)
+        console.log(chalk.yellow(reason === 'insufficient-gas'
+          ? `Declined to relay a deposit for buyer wallet ${buyer.slice(0, 10)}…: ${text}. Add ETH on Base to this seller's wallet to relay deposits.`
+          : `Could not send a relayed deposit for buyer wallet ${buyer.slice(0, 10)}…: ${text}`))
+      })
       node.on('connection', scheduleDaemonStateWrite)
       node.on('session:updated', scheduleDaemonStateWrite)
       node.on('session:finalized', scheduleDaemonStateWrite)
@@ -1363,8 +1532,8 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         const gasWalletAddress = node.identity.wallet.address
         try {
           // Balance reads go through the process's shared provider (coalescing, back-off), tagged for the RPC counters.
-          const gasCrypto = requireCryptoConfig(config, { rpcUrl: baseRpcUrlOverride })
-          const gasProvider = sharedChainProvider({ rpcUrl: gasCrypto.rpcUrl, evmChainId: gasCrypto.evmChainId, ...(gasCrypto.fallbackRpcUrls ? { fallbackRpcUrls: gasCrypto.fallbackRpcUrls } : {}) })
+          const gasCrypto = requireCryptoConfig(config, rpcOverrides)
+          const gasProvider = sharedChainProvider(gasCrypto)
           // Auto-refuel: swap some of the wallet's USDC earnings for ETH before it runs dry (Base mainnet only).
           const usdcAddress = gasCrypto.usdcContractAddress
           const swapDeployment = usdcEthSwapDeployment(resolveChainConfig({ chainId: gasCrypto.chainId }), { evmChainId: gasCrypto.evmChainId, usdcAddress })
@@ -1438,7 +1607,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       // The local dashboard, unless turned off. Its link carries a session token, so it is printed only to a
       // terminal; a service's logs say how to get it (`antseed seller dashboard` reads it from the data dir).
       let dashboard: SellerDashboardServer | null = null
-      if (options.dashboard !== false) {
+      if (sellerDashboardEnabled(options.dashboard, teeSeller)) {
         // A restart from the dashboard is a clean stop: only offered where a supervisor starts the seller again.
         const supervisor = restartSupervisor()
         const restart = {
@@ -1450,7 +1619,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         }
         // A restart keeps the link (and the sessions signed with it), so an open dashboard reconnects.
         const previousToken = previousDashboardToken(globalOpts.dataDir)
-        const dashboardOptions = { dataDir: globalOpts.dataDir, configPath: resolveConfigPath(globalOpts.config), version: pkg.version, host: '127.0.0.1', restart, ...(previousToken ? { token: previousToken } : {}), log: (line: string) => console.log(chalk.dim(line)) }
+        const dashboardOptions = { dataDir: globalOpts.dataDir, configPath: resolveConfigPath(globalOpts.config), version: pkg.version, host: '127.0.0.1', restart, sellerEnv: process.env, ...(previousToken ? { token: previousToken } : {}), log: (line: string) => console.log(chalk.dim(line)) }
         // The flag's port; else the one the last run served on (an open page reconnects there after a restart),
         // then the default, then any free one.
         const previousPort = previousDashboardPort(globalOpts.dataDir)
@@ -1472,6 +1641,8 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         } catch (err) {
           console.log(chalk.yellow(`  dashboard unavailable: ${(err as Error).message}`))
         }
+      } else if (options.dashboard !== false) {
+        console.log(chalk.dim('  dashboard: off (a TEE seller runs from its config file and environment alone)'))
       }
 
       const updateWatch = watchForUpdates({

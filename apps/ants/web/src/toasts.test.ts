@@ -23,6 +23,15 @@ describe('transaction toasts', () => {
     expect(html).toContain('0xabc');
   });
 
+  it('offers an inline action to abandon a wallet request that cannot finish', () => {
+    mocks.jobs.mockReturnValue({ dismissToast: vi.fn(), toasts: [
+      { id: 1, tone: 'info', title: 'Stake · Confirm in your wallet', sticky: true, action: { label: 'Cancel request', onClick: vi.fn() } },
+    ] });
+    const html = renderToStaticMarkup(createElement(Toasts));
+    expect(html).toContain('toast-action');
+    expect(html).toContain('Cancel request');
+  });
+
   it('shows nothing when there are no notifications', () => {
     mocks.jobs.mockReturnValue({ dismissToast: vi.fn(), toasts: [] });
     expect(renderToStaticMarkup(createElement(Toasts))).toBe('');

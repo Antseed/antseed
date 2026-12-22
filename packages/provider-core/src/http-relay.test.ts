@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { HttpRelay, type RelayConfig, type RelayCallbacks } from './http-relay.js';
+import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
+import { HttpRelay, fallbackServesService, type RelayConfig, type RelayCallbacks } from './http-relay.js';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/node';
 
 function makeRequest(overrides?: Partial<SerializedHttpRequest>): SerializedHttpRequest {
@@ -62,6 +62,189 @@ describe('HttpRelay', () => {
     const [url, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe('https://api.example.com/v1/messages');
     expect((opts.headers as Record<string, string>)['x-api-key']).toBe('sk-test-key');
+  });
+
+  it('drops the buyer User-Agent and names none of its own', async () => {
+    fetchMock.mockResolvedValueOnce(new Response('{}', { status: 200 }));
+    const relay = new HttpRelay(makeConfig(), { onResponse: () => undefined });
+
+    await relay.handleRequest(makeRequest({
+      headers: {
+        'content-type': 'application/json',
+        'User-Agent': 'Python-urllib/3.12',
+      },
+    }));
+
+    const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const sentHeaders = opts.headers as Record<string, string>;
+    expect(Object.keys(sentHeaders).filter((key) => key.toLowerCase() === 'user-agent')).toEqual([]);
+  });
+
+  it.each([
+    ['extraHeaders', 'custom-plugin/1.0'],
+    ['defaultHeaders', 'default-plugin/2.0'],
+  ] as const)('preserves a seller plugin User-Agent from %s', async (source, userAgent) => {
+    fetchMock.mockResolvedValueOnce(new Response('{}', { status: 200 }));
+    const relay = new HttpRelay(
+      makeConfig({ [source]: { 'User-Agent': userAgent } }),
+      { onResponse: () => undefined },
+    );
+    await relay.handleRequest(makeRequest({
+      headers: { 'content-type': 'application/json', 'user-agent': 'Python-urllib/3.12' },
+    }));
+    const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const sentHeaders = opts.headers as Record<string, string>;
+    expect(sentHeaders['User-Agent']).toBe(userAgent);
+    expect(sentHeaders['user-agent']).toBeUndefined();
+  });
+
+  it('sends the extraHeadersProvider User-Agent a 401 refresh supplies, after none on the first attempt', async () => {
+    fetchMock
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 200 }));
+
+    const extraHeadersProvider = vi.fn()
+      .mockResolvedValueOnce({})
+      .mockResolvedValue({ 'User-Agent': 'refreshed-plugin/3.0' });
+
+    const relay = new HttpRelay(
+      makeConfig({
+        authHeaderName: 'authorization',
+        authHeaderValue: '',
+        retryOn401: true,
+        tokenProvider: {
+          getToken: async () => 'token-1',
+          forceRefresh: async () => 'token-2',
+        },
+        extraHeadersProvider,
+      }),
+      { onResponse: () => undefined },
+    );
+
+    await relay.handleRequest(makeRequest({
+      headers: { 'content-type': 'application/json', 'user-agent': 'Python-urllib/3.12' },
+    }));
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const firstHeaders = (fetchMock.mock.calls[0] as [string, RequestInit])[1].headers as Record<string, string>;
+    expect(new Headers(firstHeaders).get('user-agent')).toBeNull();
+
+    const retryHeaders = (fetchMock.mock.calls[1] as [string, RequestInit])[1].headers as Record<string, string>;
+    expect(retryHeaders['User-Agent']).toBe('refreshed-plugin/3.0');
+    expect(retryHeaders['user-agent']).toBeUndefined();
+    expect(new Headers(retryHeaders).get('user-agent')).toBe('refreshed-plugin/3.0');
+  });
+
+  it('keeps the extraHeadersProvider User-Agent on a 401 retry when the refresh names none', async () => {
+    fetchMock
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 200 }));
+
+    const extraHeadersProvider = vi.fn()
+      .mockResolvedValueOnce({ 'User-Agent': 'dynamic-plugin/1.0' })
+      .mockResolvedValue({});
+
+    const relay = new HttpRelay(
+      makeConfig({
+        authHeaderName: 'authorization',
+        authHeaderValue: '',
+        retryOn401: true,
+        tokenProvider: {
+          getToken: async () => 'token-1',
+          forceRefresh: async () => 'token-2',
+        },
+        extraHeaders: { 'user-agent': 'static-plugin/1.0' },
+        extraHeadersProvider,
+      }),
+      { onResponse: () => undefined },
+    );
+
+    await relay.handleRequest(makeRequest({
+      headers: { 'content-type': 'application/json', 'user-agent': 'Python-urllib/3.12' },
+    }));
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const call of fetchMock.mock.calls) {
+      const sent = (call as [string, RequestInit])[1].headers as Record<string, string>;
+      expect(Object.keys(sent).filter((key) => key.toLowerCase() === 'user-agent')).toHaveLength(1);
+      expect(new Headers(sent).get('user-agent')).toBe('dynamic-plugin/1.0');
+    }
+  });
+
+  it("keeps a forwarded buyer's User-Agent on a 401 retry", async () => {
+    fetchMock
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 200 }));
+
+    const relay = new HttpRelay(
+      makeConfig({
+        authHeaderName: 'authorization',
+        authHeaderValue: '',
+        retryOn401: true,
+        tokenProvider: {
+          getToken: async () => 'token-1',
+          forceRefresh: async () => 'token-2',
+        },
+        extraHeadersProvider: async () => ({ 'chatgpt-account-id': 'account-1' }),
+        forwardClientUserAgent: /^codex/i,
+      }),
+      { onResponse: () => undefined },
+    );
+
+    await relay.handleRequest(makeRequest({
+      headers: { 'content-type': 'application/json', 'User-Agent': 'codex_cli_rs/0.1.0' },
+    }));
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const call of fetchMock.mock.calls) {
+      const sent = (call as [string, RequestInit])[1].headers as Record<string, string>;
+      expect(Object.keys(sent).filter((key) => key.toLowerCase() === 'user-agent')).toHaveLength(1);
+      expect(new Headers(sent).get('user-agent')).toBe('codex_cli_rs/0.1.0');
+    }
+  });
+
+  it.each([
+    ['non-blank static', 'static-plugin/1.0'],
+    ['blank static', '   '],
+  ] as const)('resolves mixed-case extraHeaders (%s) and extraHeadersProvider User-Agent consistently on initial and 401 retry', async (_label, staticUa) => {
+    fetchMock
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 200 }));
+
+    const extraHeadersProvider = vi.fn()
+      .mockResolvedValueOnce({ 'User-Agent': 'dynamic-first/1.0' })
+      .mockResolvedValue({ 'User-Agent': 'dynamic-retry/2.0' });
+
+    const relay = new HttpRelay(
+      makeConfig({
+        authHeaderName: 'authorization',
+        authHeaderValue: '',
+        retryOn401: true,
+        extraHeaders: { 'user-agent': staticUa },
+        defaultHeaders: { 'User-Agent': 'default-plugin/0.1' },
+        tokenProvider: {
+          getToken: async () => 'token-1',
+          forceRefresh: async () => 'token-2',
+        },
+        extraHeadersProvider,
+      }),
+      { onResponse: () => undefined },
+    );
+
+    await relay.handleRequest(makeRequest({
+      headers: { 'content-type': 'application/json', 'user-agent': 'Python-urllib/3.12' },
+    }));
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const firstHeaders = (fetchMock.mock.calls[0] as [string, RequestInit])[1].headers as Record<string, string>;
+    expect(firstHeaders['User-Agent']).toBe('dynamic-first/1.0');
+    expect(firstHeaders['user-agent']).toBeUndefined();
+    expect(new Headers(firstHeaders).get('user-agent')).toBe('dynamic-first/1.0');
+
+    const retryHeaders = (fetchMock.mock.calls[1] as [string, RequestInit])[1].headers as Record<string, string>;
+    expect(retryHeaders['User-Agent']).toBe('dynamic-retry/2.0');
+    expect(retryHeaders['user-agent']).toBeUndefined();
+    expect(new Headers(retryHeaders).get('user-agent')).toBe('dynamic-retry/2.0');
   });
 
   it('hands fetch a body it does not rewrite without copying it first', async () => {
@@ -405,6 +588,99 @@ describe('HttpRelay', () => {
     expect(sentHeaders['x-antseed-service']).toBeUndefined();
     expect(sentHeaders['host']).toBeUndefined();
     expect(sentHeaders['x-custom']).toBe('keep-me');
+  });
+
+  it('never sends the buyer peer id or any other Antseed header to the upstream', async () => {
+    fetchMock.mockResolvedValueOnce(new Response('{}', { status: 200 }));
+
+    const relay = new HttpRelay(makeConfig(), { onResponse: () => {} });
+    await relay.handleRequest(makeRequest({
+      headers: {
+        'content-type': 'application/json',
+        'x-antseed-buyer-peer-id': '<peerId>',
+        'X-Antseed-Channel-Binding': 'binding',
+        'x-antseed-free-tier-delegations': 'delegations',
+        'x-antseed-pin-peer': '<peerId>',
+        'x-custom': 'keep-me',
+      },
+    }));
+
+    const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const sentHeaders = opts.headers as Record<string, string>;
+    expect(Object.keys(sentHeaders).filter((name) => name.toLowerCase().startsWith('x-antseed-'))).toEqual([]);
+    expect(sentHeaders['x-custom']).toBe('keep-me');
+    expect(sentHeaders['content-type']).toBe('application/json');
+  });
+
+  it('never sends an Antseed header from extraHeadersProvider on the retry after a 401 refresh', async () => {
+    fetchMock
+      .mockResolvedValueOnce(new Response('{}', { status: 401 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 200 }));
+
+    const tokenProvider = {
+      getToken: vi.fn().mockResolvedValue('stale-token'),
+      forceRefresh: vi.fn().mockResolvedValue('refreshed-token'),
+      stop: vi.fn(),
+    };
+    const extraHeadersProvider = vi.fn().mockResolvedValue({
+      'x-antseed-buyer-peer-id': '<peerId>',
+      'x-plugin-session': 'session-1',
+    });
+
+    const relay = new HttpRelay(
+      makeConfig({
+        authHeaderName: 'authorization',
+        authHeaderValue: 'Bearer old-token',
+        tokenProvider,
+        retryOn401: true,
+        extraHeadersProvider,
+      }),
+      { onResponse: () => {} },
+    );
+
+    await relay.handleRequest(makeRequest());
+
+    expect(tokenProvider.forceRefresh).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const [, retryOpts] = fetchMock.mock.calls[1] as [string, RequestInit];
+    const retryHeaders = retryOpts.headers as Record<string, string>;
+    expect(retryHeaders['authorization']).toBe('Bearer refreshed-token');
+    expect(retryHeaders['x-plugin-session']).toBe('session-1');
+    expect(Object.keys(retryHeaders).filter((name) => name.toLowerCase().startsWith('x-antseed-'))).toEqual([]);
+  });
+
+  it('never sends an Antseed-named auth header on the retry after a 401 refresh', async () => {
+    fetchMock
+      .mockResolvedValueOnce(new Response('{}', { status: 401 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 200 }));
+
+    const tokenProvider = {
+      getToken: vi.fn().mockResolvedValue('stale-token'),
+      forceRefresh: vi.fn().mockResolvedValue('refreshed-token'),
+      stop: vi.fn(),
+    };
+
+    const relay = new HttpRelay(
+      makeConfig({
+        authHeaderName: 'x-antseed-upstream-key',
+        authHeaderValue: 'old-token',
+        tokenProvider,
+        retryOn401: true,
+      }),
+      { onResponse: () => {} },
+    );
+
+    await relay.handleRequest(makeRequest({
+      headers: { 'content-type': 'application/json', 'x-custom': 'keep-me' },
+    }));
+
+    expect(tokenProvider.forceRefresh).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const [, opts] of fetchMock.mock.calls as [string, RequestInit][]) {
+      const sentHeaders = opts.headers as Record<string, string>;
+      expect(Object.keys(sentHeaders).filter((name) => name.toLowerCase().startsWith('x-antseed-'))).toEqual([]);
+      expect(sentHeaders['x-custom']).toBe('keep-me');
+    }
   });
 
   it('uses tokenProvider when present', async () => {
@@ -837,6 +1113,131 @@ describe('HttpRelay', () => {
     });
   });
 
+  describe('defaultHeaders', () => {
+    async function sentHeaders(headers: Record<string, string>, config?: Partial<RelayConfig>): Promise<Record<string, string>> {
+      fetchMock.mockResolvedValueOnce(new Response('{}', { status: 200 }));
+      const relay = new HttpRelay(
+        makeConfig({ defaultHeaders: { 'anthropic-version': '2023-06-01' }, ...config }),
+        { onResponse: () => undefined },
+      );
+      await relay.handleRequest(makeRequest({ headers: { 'content-type': 'application/json', ...headers } }));
+      const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
+      return opts.headers as Record<string, string>;
+    }
+
+    it('adds a header the request does not carry', async () => {
+      expect((await sentHeaders({}))['anthropic-version']).toBe('2023-06-01');
+    });
+
+    it('keeps the header the request carries, whatever its case', async () => {
+      const headers = await sentHeaders({ 'Anthropic-Version': '2026-10-21' });
+      expect(headers['Anthropic-Version']).toBe('2026-10-21');
+      expect(headers['anthropic-version']).toBeUndefined();
+    });
+
+    it('replaces a blank header', async () => {
+      const headers = await sentHeaders({ 'Anthropic-Version': ' ' });
+      expect(headers['anthropic-version']).toBe('2023-06-01');
+      expect(headers['Anthropic-Version']).toBeUndefined();
+    });
+
+    it('does not override a header the seller forces', async () => {
+      const headers = await sentHeaders({}, { extraHeaders: { 'anthropic-version': '2024-01-01' } });
+      expect(headers['anthropic-version']).toBe('2024-01-01');
+    });
+  });
+
+  describe('omitJsonFields', () => {
+    const seen: Array<{ path: string; model: string | undefined }> = [];
+    const omitTemperatureForUpstreamB = (request: { path: string; model: string | undefined }) => {
+      seen.push(request);
+      return request.model === 'upstream-b' ? ['temperature', 'top_k'] : [];
+    };
+
+    let warn: MockInstance<typeof console.warn>;
+
+    beforeEach(() => {
+      warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    });
+
+    afterEach(() => {
+      warn.mockRestore();
+    });
+
+    async function sentBody(
+      body: Record<string, unknown>,
+      config?: Partial<RelayConfig>,
+      request?: Partial<SerializedHttpRequest>,
+    ): Promise<Record<string, unknown>> {
+      seen.length = 0;
+      fetchMock.mockResolvedValueOnce(new Response('{}', { status: 200 }));
+      const relay = new HttpRelay(
+        makeConfig({ allowedServices: [], omitJsonFields: omitTemperatureForUpstreamB, ...config }),
+        { onResponse: () => undefined },
+      );
+      await relay.handleRequest(makeRequest({ body: new TextEncoder().encode(JSON.stringify(body)), ...request }));
+      const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
+      return JSON.parse(new TextDecoder().decode(opts.body as Uint8Array)) as Record<string, unknown>;
+    }
+
+    it('drops the named fields and keeps the rest', async () => {
+      const body = await sentBody({ model: 'upstream-b', temperature: 0.2, top_p: 0.9, max_tokens: 8 });
+      expect(body).toEqual({ model: 'upstream-b', top_p: 0.9, max_tokens: 8 });
+      // Only the field that was there is reported.
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]![0])).toContain('dropped temperature (');
+    });
+
+    it('leaves a model it names nothing for untouched, without a log line', async () => {
+      expect(await sentBody({ model: 'upstream-a', temperature: 0.2 })).toEqual({ model: 'upstream-a', temperature: 0.2 });
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it('judges the model the upstream will see, and the path without its query', async () => {
+      const body = await sentBody(
+        { model: 'announced', temperature: 0.2 },
+        { allowedServices: ['announced'], serviceRewriteMap: { announced: 'upstream-b' } },
+        { path: '/v1/messages?beta=true' },
+      );
+      expect(body).toEqual({ model: 'upstream-b' });
+      expect(seen).toEqual([{ path: '/v1/messages', model: 'upstream-b' }]);
+    });
+
+    it('logs a dropped field once per model', async () => {
+      fetchMock.mockResolvedValue(new Response('{}', { status: 200 }));
+      const relay = new HttpRelay(
+        makeConfig({ allowedServices: [], omitJsonFields: omitTemperatureForUpstreamB }),
+        { onResponse: () => undefined },
+      );
+      const body = new TextEncoder().encode(JSON.stringify({ model: 'upstream-b', temperature: 0 }));
+      await relay.handleRequest(makeRequest({ requestId: 'a', body }));
+      await relay.handleRequest(makeRequest({ requestId: 'b', body }));
+      expect(warn).toHaveBeenCalledTimes(1);
+    });
+
+    it('quotes the model in the log line and stops logging after 100 models', async () => {
+      fetchMock.mockResolvedValue(new Response('{}', { status: 200 }));
+      const relay = new HttpRelay(
+        makeConfig({ allowedServices: [], omitJsonFields: () => ['temperature'] }),
+        { onResponse: () => undefined },
+      );
+      for (let i = 0; i < 105; i += 1) {
+        const body = new TextEncoder().encode(JSON.stringify({ model: `m${i}\nfake log line`, temperature: 0 }));
+        await relay.handleRequest(makeRequest({ requestId: `r${i}`, body }));
+      }
+      expect(warn).toHaveBeenCalledTimes(100);
+      expect(String(warn.mock.calls[0]?.[0])).not.toContain('\n');
+    });
+
+    it('runs before injectJsonFields, so an operator can still set a field', async () => {
+      const body = await sentBody(
+        { model: 'upstream-b', temperature: 0.2 },
+        { injectJsonFields: { temperature: 1 } },
+      );
+      expect(body).toEqual({ model: 'upstream-b', temperature: 1 });
+    });
+  });
+
   it('strips body.service when body.model is already present', async () => {
     fetchMock.mockResolvedValueOnce(new Response('{}', { status: 200 }));
 
@@ -1079,6 +1480,14 @@ describe('HttpRelay', () => {
 
       expect(responses.map((res) => res.statusCode)).toEqual([429]);
       expect(calls().map((call) => call.url)).toEqual(['https://primary.example.com/v1/chat/completions']);
+    });
+
+    it('says which services a fallback serves by the rule the relay picks fallbacks by', () => {
+      const listed = { services: ['Kimi-K3.1-Pro '] };
+      expect(fallbackServesService(listed, 'kimi-k3.1-pro')).toBe(true);
+      expect(fallbackServesService(listed, ' KIMI-K3.1-PRO')).toBe(true);
+      expect(fallbackServesService(listed, 'glm-5')).toBe(false);
+      expect(fallbackServesService({}, 'glm-5')).toBe(true);
     });
 
     it('tries a failed upstream last until its cooldown ends, per service', async () => {

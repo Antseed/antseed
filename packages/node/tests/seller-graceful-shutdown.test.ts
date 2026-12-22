@@ -105,6 +105,7 @@ describe('seller graceful shutdown', () => {
         drainPendingPayments: async () => { events.push('payments'); },
         markConnectionsClosed: () => events.push('connections-closed'),
         waitForRunningTopUps: async () => { events.push('top-ups'); return true; },
+        stopChannelEndedCalls: async () => {},
       },
       _announcer: { stopPeriodicAnnounce: () => events.push('stop-advertising'), refreshMetadata: async () => {} },
       _sessionTracker: { finalizeAllSessions: async () => { events.push('finalize'); }, clearTimers: () => {} },

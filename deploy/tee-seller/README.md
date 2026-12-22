@@ -102,9 +102,18 @@ take effect from the verifier release that includes them.
    ```
 
    Add `--rpc-url-secret` to pass `ANTSEED_BASE_RPC_URL` as a secret (or
-   `--env ANTSEED_BASE_RPC_URL=<url>` for one without an API key in it, which buyers can read), and
+   `--env ANTSEED_BASE_RPC_URL=<url>` for one without an API key in it, which buyers can read),
+   `--fallback-rpc-urls-secret` to pass `ANTSEED_BASE_FALLBACK_RPC_URLS` as a secret, a
+   comma-separated list of HTTPS endpoints tried before `payments.crypto.fallbackRpcUrls`,
+   `--alerts-token-secret` to pass the seller alerts' Telegram bot token as the secret
+   `ANTSEED_ALERTS_TELEGRAM_TOKEN`, and
    `--env ANTSEED_VERIFIER_PROVIDER_...=<value>` for provider attestation settings. It prints the
    encrypted variables to allow. [`docker-compose.json`](docker-compose.json) is an example.
+   The fallback list allows HTTP only on loopback. Reads go to the primary first and then to each
+   fallback in order, but settlement transactions are sent to every endpoint at once.
+   Set it only on an image whose CLI reads `ANTSEED_BASE_FALLBACK_RPC_URLS` (an older one ignores
+   it), and only once the buyers that require TEE verification run a verifier that recognizes it:
+   an older verifier rejects a compose file that declares it.
 3. Deploy it as a dstack app with KMS enabled. Pass the printed secrets as encrypted environment
    variables, allow exactly those, and add no pre-launch or init script. Public logs may be on
    (see [Logs and data](#logs-and-data)). With Phala Cloud's `phala` CLI:
@@ -151,8 +160,9 @@ It carries buyers' TCP connections over TLS to the gateway and announces the sel
 at its own address. It sees only ciphertext: buyers verify the seller's signed metadata and
 attestation and run their encrypted session end to end with the CVM. In the seller config, set
 `seller.publicAddress` to the forwarder's `<ip>:6882`, and raise
-`seller.maxInboundConnectionsPerIp` (default 64), since every buyer arrives from the gateway's
-address. For the same reason `seller.restrictedCountries` sees the gateway's location, not the
+`seller.maxInboundConnectionsPerIp` (default 64) and `seller.metadataRequestsPerIpPerMinute`
+(default 60, 0 turns it off), since every buyer arrives from the gateway's address and they all
+share those limits. For the same reason `seller.restrictedCountries` sees the gateway's location, not the
 buyer's.
 
 ## Run a TEE seller on Google Confidential Space
@@ -166,7 +176,12 @@ its listed env variables and never replace its command. Its logs may go to Cloud
 
 1. Write the seller config as for dstack (same rules), and store each secret in Secret Manager:
    `ANTSEED_IDENTITY_HEX`, the API keys the config names, and optionally `ANTSEED_BASE_RPC_URL`
-   (or set it as an env override, which buyers can read, if it holds no API key).
+   and `ANTSEED_BASE_FALLBACK_RPC_URLS` (or set them as env overrides, which buyers can read,
+   if the URLs hold no API keys). Use `ANTSEED_BASE_FALLBACK_RPC_URLS` only with an image that
+   allows it (an older image refuses to start with it), and only once the buyers that require TEE
+   verification run a verifier that recognizes it. Also store
+   `ANTSEED_ALERTS_TELEGRAM_TOKEN`, the bot token for seller alerts (set
+   `seller.alerts.telegram.chatId` in the config; `botTokenEnv` must stay unset).
 2. Release the secrets only to the attested image, through a workload identity pool that trusts
    Google's attestation:
 
