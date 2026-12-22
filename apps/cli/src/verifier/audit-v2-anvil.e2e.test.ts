@@ -650,7 +650,7 @@ async function billingSharedPayoutScenario(world: ModulesWorld): Promise<void> {
   // Sent past the CLI, the contract counts the sibling's report as the same voter.
   const branch = await snapshot(provider)
   await send((contracts.billing.connect(sibling.wallet) as Contract).getFunction('submitBillingAudit')(
-    epoch, modelHash(MODEL), keccak256(toUtf8Bytes('sibling evidence')), 'ipfs://sibling-evidence',
+    epoch, modelHash(MODEL), keccak256(toUtf8Bytes('sibling evidence')), 'ipfs://bafysiblingevidence',
     [[overbilling.agentId, serviceHash(MODEL), BILLING_VERDICT.FAULT, INPUT_OVERBILL]]), provider)
   assert.deepEqual((await reports()).at(-1), [sibling.wallet.address, cold, 1, 2], 'still one vote')
   assert.notEqual(await verdict(), BILLING_VERDICT.FAULT)

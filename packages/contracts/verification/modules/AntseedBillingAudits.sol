@@ -318,7 +318,8 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     // ═══════════════════════════════════════════════════════════════════
 
     /// @notice Billing results of one model's services, sorted by `(agentId, serviceHash)`, about the
-    ///         current epoch, which the caller names as `expectedEpoch`.
+    ///         current epoch, which the caller names as `expectedEpoch`. A batch with a FAULT names its
+    ///         evidence as `ipfs://<cid>`, so the auditor asked to confirm it can read it.
     function submitBillingAudit(
         uint256 expectedEpoch,
         bytes32 modelHash,
@@ -337,6 +338,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         uint256 nonce = _auditorRoundNonce();
         uint16 enabled = enabledChecks;
         uint16 observe = observeChecks;
+        bool ipfsEvidenceValidated;
         bool anyStaked;
         bool skipAgent;
         bool stakedAgent;
@@ -352,6 +354,10 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
             ) revert InvalidResults();
             if (result.verdict == BillingVerdict.FAULT) {
                 if (result.faultFlags == 0 || result.faultFlags & ~enabled != 0) revert InvalidResults();
+                if (!ipfsEvidenceValidated) {
+                    VerificationLib.validateIpfsCidUri(evidenceUri, MAX_EVIDENCE_URI_BYTES);
+                    ipfsEvidenceValidated = true;
+                }
             } else if (result.faultFlags & ~observe != 0) {
                 revert InvalidResults();
             }

@@ -20,7 +20,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
     bytes32 private constant SERVICE_B = bytes32(uint256(2));
     bytes32 private constant SERVICE_C = bytes32(uint256(3));
     bytes32 private constant EVIDENCE = keccak256("evidence");
-    string private constant EVIDENCE_URI = "ipfs://example-evidence";
+    string private constant EVIDENCE_URI = "ipfs://bafyexampleevidence";
 
     uint16 private constant INPUT = BillingCodes.FAULT_INPUT_OVERBILL;
     uint16 private constant OUTPUT = BillingCodes.FAULT_OUTPUT_OVERBILL;
@@ -396,6 +396,39 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         vm.expectRevert(VerificationLib.UnknownAgent.selector);
         billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(0, SERVICE_A, CLEAN, 0)));
         vm.stopPrank();
+    }
+
+    /// @dev A FAULT is confirmed from its published evidence, so nobody could confirm or clear one without a CID.
+    function test_faultRequiresIpfsCidEvidenceUri() public {
+        string[6] memory rejected =
+            ["", "https://example.com/e", "ipfs://", "ipfs:///", "ipfs://bad-cid", "ipfs://bafyvalid/sub"];
+        for (uint256 i; i < rejected.length; ++i) {
+            vm.prank(auditorA);
+            vm.expectRevert(VerificationLib.InvalidUri.selector);
+            billing.submitBillingAudit(
+                EPOCH, MODEL_A, EVIDENCE, rejected[i], _list(_res(agentId, SERVICE_A, FAULT, INPUT))
+            );
+        }
+        vm.startPrank(auditorA);
+        billing.submitBillingAudit(
+            EPOCH, MODEL_A, EVIDENCE, "ipfs://bafyvalidcid123", _list(_res(agentId, SERVICE_A, FAULT, INPUT))
+        );
+        // Results without a FAULT need no publication.
+        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, "", _list(_res(agentId, SERVICE_B, CLEAN, 0)));
+        vm.stopPrank();
+    }
+
+    /// @dev The rule applies to a FAULT anywhere in the batch, and the revert drops the rows before it.
+    function test_faultAfterACleanStillRequiresIpfsEvidence() public {
+        AntseedBillingAudits.ServiceBillingResult[] memory batch = new AntseedBillingAudits.ServiceBillingResult[](2);
+        batch[0] = _res(agentId, SERVICE_A, CLEAN, 0);
+        batch[1] = _res(agentId, SERVICE_B, FAULT, INPUT);
+        vm.prank(auditorA);
+        vm.expectRevert(VerificationLib.InvalidUri.selector);
+        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, "", batch);
+        bytes32 key = billing.reportKey(EPOCH, agentId, SERVICE_A, MODEL_A, billing.reportRound(agentId, SERVICE_A));
+        (AntseedBillingAudits.BillingVerdict verdict,) = billing.reportOf(key, auditorA);
+        assertEq(uint8(verdict), uint8(NONE));
     }
 
     function test_unknownAgentSkipped() public {
