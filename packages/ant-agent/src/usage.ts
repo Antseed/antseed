@@ -1,6 +1,6 @@
 import { extractUsage, parseJsonObject } from '@antseed/api-adapter';
 import { usageForBilling, type ProviderStreamCallbacks, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
-import { SSE_EVENT_DELIMITER } from './sse-parser.js';
+import { answerEvents, failureEvent, SSE_EVENT_DELIMITER } from './sse-parser.js';
 import { stripInternalToolCalls, type RequestFormat } from './tools.js';
 
 type Json = Record<string, unknown>;
@@ -155,7 +155,7 @@ export class LoopUsage {
     const report = this.calls > 0 ? this.add(requestBody, response) : (this._sum = undefined);
     const json = cleaned ?? parseObject(response.body);
     end?.release(json ? undefined : this._sum, report);
-    if (!json) return end?.sent.length ? { ...response, body: Buffer.concat(end.sent) } : response;
+    if (!json) return end?.sent.length && response.statusCode < 400 ? { ...response, body: Buffer.concat(end.sent) } : response;
     const holder = usageHolder(json);
     if (this._sum && holder) holder.usage = usageOf(this._sum, this._format, holder.usage);
     else if (!cleaned) return response;
@@ -169,6 +169,8 @@ export class LoopUsage {
  */
 export class AnswerEnd {
   private readonly _held: { chunk: SerializedHttpResponseChunk; payload?: Json; isReadable: boolean }[] = [];
+  /** Whether the call streamed anything, forwarded or not. */
+  isUsed = false;
 
   constructor(
     private readonly _requestId: string,
@@ -182,6 +184,18 @@ export class AnswerEnd {
   private _send(chunk: SerializedHttpResponseChunk): void {
     this.sent.push(chunk.data);
     this._callbacks.onResponseChunk(chunk);
+  }
+
+  /** A call can answer without events after the stream began. The buyer then gets the events its JSON stands for, or a failure, which is returned as one so that it is not charged. */
+  deliver(response: SerializedHttpResponse): SerializedHttpResponse {
+    if (this.isUsed) return response;
+    const json = parseObject(response.body);
+    const isAnswer = json && response.statusCode < 400 && !isFailure(json) && (this._format !== 'openai-responses' || isFinal(json));
+    const text = isAnswer ? answerEvents(stripInternalToolCalls(json, this._format), this._format) : failureEvent(this._format);
+    // Blank lines first, in case the last event sent did not end in one that every reader sees.
+    for (const event of `\n\n${text}`.split(/(?<=\n\n)/)) this.event(event);
+    this.marker({ requestId: this._requestId, data: new Uint8Array(0), done: true });
+    return isAnswer ? { ...response, body: encoder.encode(text) } : { ...response, statusCode: response.statusCode < 400 ? 502 : response.statusCode };
   }
 
   event(event: string): void {

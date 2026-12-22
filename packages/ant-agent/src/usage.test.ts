@@ -144,16 +144,19 @@ function scriptedProvider(bodies: string[], { chunkBytes = 1e6, failAfterStream 
 async function stream(provider: Provider, format: Format, maxIterations?: number) {
   const chunks: Uint8Array[] = [];
   let ends = 0;
+  let start: SerializedHttpResponse | undefined;
   const returned = await new AntAgentProvider(provider, agent, { maxIterations }).handleRequestStream!(makeReq(format), {
-    onResponseStart: () => {},
+    onResponseStart: (response) => { start = response; },
     onResponseChunk: (chunk) => {
       expect(ends, 'a chunk after the end').toBe(0);
       chunks.push(chunk.data);
       if (chunk.done) ends += 1;
     },
   });
+  // The seller signs the returned headers, the buyer checks them against those the stream started with.
+  if (start) expect(returned.headers).toEqual(start.headers);
   const received = new Uint8Array(Buffer.concat(chunks));
-  return { received, text: decoder.decode(received), ends, returned: returned.body };
+  return { received, text: decoder.decode(received), ends, returned: returned.body, statusCode: returned.statusCode };
 }
 
 describe('agent loop usage of a complete answer', () => {
@@ -188,7 +191,7 @@ describe('agent loop usage of a complete answer', () => {
     expect(cost(returned, 'anthropic')).toBe(TOTAL_COST);
   });
 
-  it('a JSON answer after a stream that did not start is forwarded as it came', async () => {
+  it('a JSON retry after a stream that did not start costs every completed call', async () => {
     const inner = scriptedProvider(JSON_ANSWERS);
     let calls = 0;
     const streamed = inner.handleRequestStream!;
@@ -197,8 +200,8 @@ describe('agent loop usage of a complete answer', () => {
       return streamed(req, callbacks);
     };
     const { text, returned } = await stream(inner, 'anthropic');
-    expect(text).toBe(JSON_ANSWERS[2]);
-    expect(decoder.decode(returned)).toBe(JSON_ANSWERS[2]);
+    expect(cost(returned, 'anthropic')).toBe(TOTAL_COST);
+    expect(decoder.decode(returned)).toBe(text);
   });
 
   // Two chat calls of 1,000 input and 20 output tokens each.
@@ -350,6 +353,135 @@ describe('agent loop usage of a complete answer', () => {
       expect(text.split('\n\n').at(-2)!.split('\n').filter((line) => line === 'data: [DONE]')).toHaveLength(1);
       expect(ends).toBe(1);
     }
+  });
+
+  // The answer comes as JSON without events after a tool round was streamed: the buyer gets it as events.
+  const chatJson = (message: Usage, finish_reason: string) => ({ id: 'chatcmpl-1', object: 'chat.completion', model: 'test-model', choices: [{ index: 0, message: { role: 'assistant', content: null, ...message }, finish_reason }], usage: CHAT });
+  const responsesAnswer = (output: unknown[], more: Usage = {}) => ({ id: 'resp_1', object: 'response', model: 'test-model', status: 'completed', output, usage: { input_tokens: 1000, output_tokens: 20 }, ...more });
+  const textItem = { id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: ANSWER, annotations: [] }] };
+  const called = (name: string) => ({ call_id: `call_${name}`, name, arguments: '{"name":"x"}' });
+  const chatTools = ['buyer_tool', 'antseed_load_knowledge'].map((name) => ({ id: `call_${name}`, type: 'function', function: { name, arguments: '{"name":"x"}' } }));
+  const responsesTools = ['buyer_tool', 'antseed_load_knowledge'].map((name) => ({ type: 'function_call', ...called(name) }));
+  const messagesJson = (content: unknown[], stop_reason: string) => ({ id: 'msg_1', type: 'message', role: 'assistant', model: 'test-model', content, stop_reason, stop_sequence: null, usage: { input_tokens: 1000, output_tokens: 20 } });
+  const messagesTools = ['buyer_tool', 'antseed_load_knowledge'].map((name) => ({ type: 'tool_use', id: `toolu_${name}`, name, input: { name: 'x' } }));
+  const FIRST: Record<Format, string> = {
+    chat: chatSse(false, CHAT), responses: responsesSse(false, { input_tokens: 1000, output_tokens: 20 }), anthropic: anthropicSse(false, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 }),
+  };
+
+  it.each<[name: string, format: Format, answer: unknown, shown: string]>([
+    ['chat text', 'chat', chatJson({ content: ANSWER }, 'stop'), ANSWER],
+    ['chat tools', 'chat', chatJson({ tool_calls: chatTools }, 'tool_calls'), 'buyer_tool'],
+    ['responses text', 'responses', responsesAnswer([textItem]), ANSWER],
+    ['responses text cut at the limit', 'responses', responsesAnswer([textItem], { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } }), ANSWER],
+    ['responses tools', 'responses', responsesAnswer(responsesTools), 'buyer_tool'],
+    ['messages text', 'anthropic', messagesJson([{ type: 'thinking', thinking: 'Hm.', signature: 'sig' }, { type: 'text', text: ANSWER }], 'end_turn'), ANSWER],
+    ['messages tools', 'anthropic', messagesJson(messagesTools, 'tool_use'), 'buyer_tool'],
+  ])('a JSON answer after a streamed tool round reaches the buyer as events that cost every call (%s)', async (_name, format, answer, shown) => {
+    for (const maxIterations of [5, 1]) {
+      const { received, text, ends, returned } = await stream(scriptedProvider([FIRST[format], echoing(JSON.stringify(answer))]), format, maxIterations);
+      expect(cost(received, format)).toBe(CHAT_COST);
+      expect(ends).toBe(1);
+      expect(text).toContain(shown);
+      expect(text).not.toMatch(/antseed_|SECRET/);
+      expect(decoder.decode(returned)).toBe(text);
+      // Every event is one a client of the format can read, also through the adapter.
+      expect(text.endsWith('\n\n')).toBe(true);
+      for (const line of text.split('\n').filter((each) => each.startsWith('data: {'))) expect(() => JSON.parse(line.slice(6))).not.toThrow();
+      for (const other of ['chat', 'responses', 'anthropic'] as const) if (other !== format) {
+        const client = translated(received, format, other);
+        expect(client).toContain(shown);
+        if (shown === 'buyer_tool') expect(client).toMatch(/\{\\"name\\":\\"x\\"\}/);
+      }
+    }
+  });
+
+  it.each([
+    ['chat', { id: 'c', choices: [{ index: 0, finish_reason: 'stop' }] }], ['responses', { id: 'r' }], ['anthropic', { id: 'm', stop_reason: 'end_turn' }],
+  ] as const)('a JSON answer with fields missing still ends the stream (%s)', async (format, answer) => {
+    const { text, ends } = await stream(scriptedProvider([FIRST[format], JSON.stringify(answer)]), format);
+    expect(ends).toBe(1);
+    expect(text).toMatch(/data: \[DONE\]|response\.completed|message_stop/);
+  });
+
+  const FAILURE = { chat: /\n\ndata: \{"error":\{[^\n]*\}\}\n\n$/, responses: /\n\nevent: response\.failed\ndata: [^\n]*"status":"failed"[^\n]*\n\n$/, anthropic: /\n\nevent: error\ndata: \{"type":"error","error":\{[^\n]*\}\}\n\n$/ };
+  it.each((['chat', 'responses', 'anthropic'] as const).flatMap((format) => [
+    [format, 'a JSON error', JSON.stringify({ error: { message: 'account acme is out of credit' } }), 402], [format, 'a JSON error with status 200', '{"error":{"message":"acme"}}', 200], [format, 'no answer', '', 200], [format, 'a page', '<html>acme</html>', 403],
+  ] as const))('%s: %s after a streamed tool round ends the stream with an error that does not quote the upstream', async (format, _name, answer, status) => {
+    const inner = scriptedProvider([FIRST[format]]);
+    const streamed = inner.handleRequestStream!;
+    let calls = 0;
+    inner.handleRequestStream = async (req, callbacks) => (calls++ === 0 ? streamed(req, callbacks)
+      : { requestId: req.requestId, statusCode: status, headers: { 'content-type': 'text/html' }, body: encoder.encode(answer) });
+    const { received, text, ends, returned, statusCode } = await stream(inner, format);
+    expect(ends).toBe(1);
+    expect(text).toMatch(FAILURE[format]);
+    expect(text).not.toContain('acme');
+    // The seller charges nothing for a failed status, and still sees what its upstream said.
+    expect(statusCode).toBe(status === 200 ? 502 : status);
+    if (status !== 200) expect(decoder.decode(returned)).toBe(answer);
+    // At most what the buyer was already sent: the first counts of the Messages tool round.
+    expect(cost(received, format)).toBeLessThanOrEqual(format === 'anthropic' ? 3015 : 0);
+  });
+
+  /** The second streamed call throws, after `forwards` if given. The loop then asks once more without a stream. */
+  function throwsInSecondCall(bodies: string[], forwards?: string): { inner: Provider; retries: () => number } {
+    const inner = scriptedProvider(bodies);
+    const { handleRequest, handleRequestStream } = inner;
+    let calls = 0;
+    let retries = 0;
+    inner.handleRequest = async (req) => { retries += 1; return handleRequest(req); };
+    inner.handleRequestStream = async (req, callbacks) => {
+      if (++calls === 1) return handleRequestStream!(req, callbacks);
+      if (forwards) callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(forwards), done: false });
+      throw new Error('upstream closed the connection');
+    };
+    return { inner, retries: () => retries };
+  }
+
+  it.each([
+    ['chat', chatJson({ content: ANSWER }, 'stop')], ['responses', responsesAnswer([textItem])], ['anthropic', messagesJson([{ type: 'text', text: ANSWER }], 'end_turn')],
+  ] as const)('%s: the JSON retry of a call that failed before it answered reaches the buyer as events that cost every completed call', async (format, answer) => {
+    const { received, text, ends, returned } = await stream(throwsInSecondCall([FIRST[format], JSON.stringify(answer)]).inner, format);
+    expect(cost(received, format)).toBe(CHAT_COST);
+    expect(text).toContain(ANSWER);
+    expect(text).not.toMatch(/^\{/m);
+    expect(ends).toBe(1);
+    expect(decoder.decode(returned)).toBe(text);
+  });
+
+  it('a call that fails in the middle of its answer fails the request, without another call', async () => {
+    const { inner, retries } = throwsInSecondCall([FIRST.chat, JSON.stringify(chatJson({ content: ANSWER }, 'stop'))], `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'part' } }] })}\n\n`);
+    await expect(stream(inner, 'chat')).rejects.toThrow('upstream closed the connection');
+    expect(retries()).toBe(0);
+  });
+
+  it('a JSON answer after a tool round in bare CR starts on a line of its own', async () => {
+    const { received, text } = await stream(scriptedProvider([FIRST.chat.replaceAll('\n', '\r'), JSON.stringify(chatJson({ content: ANSWER }, 'stop'))]), 'chat');
+    expect(text).toMatch(new RegExp(`\\n\\ndata: [^\\n]*${ANSWER}`));
+    expect(cost(received, 'chat')).toBe(CHAT_COST);
+  });
+
+  it('a JSON answer becomes the events its format streams', async () => {
+    const eventsOf = async (format: Format, answer: unknown) => (await stream(scriptedProvider([FIRST[format], JSON.stringify(answer)]), format)).text
+      .split('\n').filter((line) => line.startsWith('data: {')).map((line) => JSON.parse(line.slice(6)) as Usage);
+    // Chat: the reason comes after the content, tools are numbered as sent, and a list without tools is left out.
+    const chat = await eventsOf('chat', chatJson({ content: ANSWER, tool_calls: [{ ...chatTools[0], index: 1 }] }, 'tool_calls'));
+    const choices = chat.flatMap((event) => event.choices as { delta: Usage; finish_reason: string | null }[]).slice(-2);
+    expect(choices).toMatchObject([{ delta: { content: ANSWER, tool_calls: [{ index: 0 }] }, finish_reason: null }, { delta: {}, finish_reason: 'tool_calls' }]);
+    expect(JSON.stringify(await eventsOf('chat', chatJson({ content: ANSWER, tool_calls: [] }, 'stop')))).not.toContain('"tool_calls":[]');
+    // Responses: text, refusals and arguments come as deltas.
+    const refusal = { type: 'message', id: 'msg_2', role: 'assistant', content: [{ type: 'refusal', refusal: 'No.' }] };
+    const responses = await eventsOf('responses', responsesAnswer([textItem, refusal, responsesTools[0]]));
+    expect(responses).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'response.output_text.delta', delta: ANSWER }), expect.objectContaining({ type: 'response.output_text.done', text: ANSWER }),
+      expect.objectContaining({ type: 'response.refusal.delta', delta: 'No.' }), expect.objectContaining({ type: 'response.refusal.done', refusal: 'No.' }),
+      expect.objectContaining({ type: 'response.output_item.added', item: expect.objectContaining({ type: 'function_call', arguments: '', status: 'in_progress' }) }),
+      expect.objectContaining({ type: 'response.function_call_arguments.delta', delta: '{"name":"x"}' }), expect.objectContaining({ type: 'response.function_call_arguments.done', arguments: '{"name":"x"}' }),
+    ]));
+    // Messages: no signature is made up, and one message_delta ends the answer.
+    const messages = await eventsOf('anthropic', { ...messagesJson([{ type: 'thinking', thinking: 'Hm.' }, { type: 'text', text: ANSWER }], 'end_turn'), stop_reason: undefined });
+    expect(JSON.stringify(messages)).not.toContain('signature_delta');
+    expect(messages.filter(({ type }) => type === 'message_delta')).toHaveLength(1);
   });
 
   // The model calls one of the buyer's tools and one of the agent's in its last turn. The loop ends there, and hides
@@ -523,12 +655,11 @@ describe('agent loop usage of an irregular loop', () => {
   });
 
   it.each([
-    ['before its usage report', /event: message_delta[^]*/, 2100 * 3 + 1 * 15],
-    ['after its usage report', /event: message_stop[^]*/, 2100 * 3 + 500 * 15],
-  ])('a stream that breaks %s adds nothing for the JSON answer that follows it', async (_name, cut, expected) => {
+    ['before its usage report', /event: message_delta[^]*/],
+    ['after its usage report', /event: message_stop[^]*/],
+  ])('a stream that breaks %s fails the request, which then costs nothing', async (_name, cut) => {
     const bodies = [STREAMS.anthropic[0]!, STREAMS.anthropic[1]!, STREAMS.anthropic[2]!.replace(cut, ''), JSON_ANSWERS[2]!];
-    const { received } = await stream(scriptedProvider(bodies, { failAfterStream: 2 }), 'anthropic');
-    expect(cost(received, 'anthropic')).toBe(expected);
+    await expect(stream(scriptedProvider(bodies, { failAfterStream: 2 }), 'anthropic')).rejects.toThrow('upstream closed the connection');
   });
 
   // A Responses tool call whose response then fails: the parsed call still runs, the failed round costs nothing.
