@@ -154,6 +154,9 @@ verifiers), verdicts change no points (the policy is not registered), and audits
    pointsPolicyRegistry.registerPolicy(verificationPointsPolicy); // new policy
    ```
 
+   If `AntseedStakeBackedUsagePolicy` (M005) is registered, re-register it after the new policy in
+   the same batch so it stays last (M005's README, *It must be the last policy*).
+
    Then set the new policy's rates (`setBonusBps`, `setPenaltyBps`) as intended.
 4. **Verification owner:** turn rewards on from the launch epoch (at least the epoch after the
    deploy, when KBF's share applies):
@@ -183,7 +186,9 @@ forge script script/DeployVerificationPointsPolicy.s.sol --rpc-url "$RPC_URL" --
 ```
 
 Then, in order: set the new policy's rates with `setPenaltyBps` / `setBonusBps`, remove any earlier
-verification policy from the registry, and register the new one. Set the rates first, so no settlement
+verification policy from the registry, and register the new one. If `AntseedStakeBackedUsagePolicy` (M005) is registered, it
+must stay last: remove it and register it again after the new policy, in the same Safe batch (see
+M005's README, *It must be the last policy*). Set the rates first, so no settlement
 sees the policy without them.
 
 Record the deployment by hand: add a new append-only history record for the release, replace
