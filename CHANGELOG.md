@@ -13,6 +13,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - Buyer payments (`@antseed/buyer-core`; CLI, gateway, desktop and web SDK buyers): when a seller asks for an amount the buyer has already signed, the buyer resends an authorization its reserve covers also when a chain read lags a top-up or the connection was replaced, treats parallel catch-up `402`s as one by when they arrived, and sends a seller one close request at a time. Before, such requests could ask the seller to close a working channel.
+- Sellers and buyers (`@antseed/buyer-core`, through `@antseed/node`, the CLI and the web SDK): one stale receipt check no longer makes a mined transaction count as dropped or replaced, which could fail a seller's channel reserve or close that had landed on chain. It now takes two such checks in a row, about 4 seconds apart, so a real drop is reported about 12 seconds after sending instead of 8.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 
