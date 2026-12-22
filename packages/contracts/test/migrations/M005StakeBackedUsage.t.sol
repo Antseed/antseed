@@ -42,7 +42,8 @@ contract M005StakeBackedUsageTest is Test {
             owner: owner,
             deploymentNonce: vm.getNonce(owner),
             pointsPerAnts: 45_000,
-            buyerBpsAboveCap: 1_000
+            buyerBpsAboveCap: 1_000,
+            commitmentEpochs: 20
         });
     }
 
@@ -56,12 +57,13 @@ contract M005StakeBackedUsageTest is Test {
         assertEq(policy.pendingOwner(), address(0));
         assertEq(policy.pointsPerAnts(), 45_000);
         assertEq(policy.buyerBpsAboveCap(), 1_000);
-        // Deploy, then two settings.
-        assertEq(vm.getNonce(owner), settings.deploymentNonce + 3);
+        assertEq(policy.commitmentEpochs(), 20);
+        // Deploy, then three settings.
+        assertEq(vm.getNonce(owner), settings.deploymentNonce + 4);
 
         AntseedStakeBackedUsagePolicy again = script.runWith(settings);
         assertEq(address(again), address(policy));
-        assertEq(vm.getNonce(owner), settings.deploymentNonce + 3, "a repeat sends nothing");
+        assertEq(vm.getNonce(owner), settings.deploymentNonce + 4, "a repeat sends nothing");
     }
 
     function test_runReadsEnvironment() public {
@@ -72,9 +74,11 @@ contract M005StakeBackedUsageTest is Test {
         vm.setEnv("STAKE_BACKED_DEPLOYMENT_NONCE", vm.toString(vm.getNonce(owner)));
         vm.setEnv("STAKE_BACKED_POINTS_PER_ANTS", "50000");
         vm.setEnv("STAKE_BACKED_BUYER_BPS_ABOVE_CAP", "1000");
+        vm.setEnv("STAKE_BACKED_COMMITMENT_EPOCHS", "15");
         AntseedStakeBackedUsagePolicy policy = script.run();
         assertEq(policy.pointsPerAnts(), 50_000);
         assertEq(policy.buyerBpsAboveCap(), 1_000);
+        assertEq(policy.commitmentEpochs(), 15);
     }
 
     function test_finishesTheSettingsAfterADeployOnly() public {
@@ -85,6 +89,15 @@ contract M005StakeBackedUsageTest is Test {
         assertEq(address(script.runWith(settings)), address(policy));
         assertEq(policy.pointsPerAnts(), 45_000);
         assertEq(policy.buyerBpsAboveCap(), 1_000);
+        assertEq(policy.commitmentEpochs(), 20);
+    }
+
+    function test_keepsTheDefaultWindowWithoutATransaction() public {
+        M005DeployStakeBackedUsage.Config memory settings = config();
+        settings.commitmentEpochs = 10;
+        AntseedStakeBackedUsagePolicy policy = script.runWith(settings);
+        assertEq(policy.commitmentEpochs(), 10);
+        assertEq(vm.getNonce(owner), settings.deploymentNonce + 3);
     }
 
     function test_rejectsChangedNonceRatherThanDeployingElsewhere() public {
@@ -126,6 +139,13 @@ contract M005StakeBackedUsageTest is Test {
         M005DeployStakeBackedUsage.Config memory settings = config();
         settings.buyerBpsAboveCap = 10_001;
         vm.expectRevert(bytes("M005: buyer share above 100%"));
+        script.runWith(settings);
+    }
+
+    function test_rejectsACommitmentWindowAtTheMaxLock() public {
+        M005DeployStakeBackedUsage.Config memory settings = config();
+        settings.commitmentEpochs = 104;
+        vm.expectRevert(bytes("M005: commitment epochs not below the max lock"));
         script.runWith(settings);
     }
 
