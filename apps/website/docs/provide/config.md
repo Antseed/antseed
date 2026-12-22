@@ -115,7 +115,7 @@ After an upstream fails for a service, the seller tries it last for that service
 | `upstreamModel` | Model ID sent upstream. Defaults to the service ID. |
 | `imageEditModel` | Venice image services only: the native edit model that serves `/v1/images/edits` for this service. See [Venice image edits](/docs/provide/media#venice-image-edits). |
 | `extraProtocols` | `openai` text services only: add `openai-responses` and/or `anthropic-messages` alongside Chat Completions. The upstream and fallbacks must already support those APIs; no protocol translation is performed. |
-| `pricing` | `inputUsdPerMillion`, `outputUsdPerMillion` and optional `cachedInputUsdPerMillion`, in USD per million tokens. Overrides the provider's `defaults`. |
+| `pricing` | `inputUsdPerMillion`, `outputUsdPerMillion` and optional `cachedInputUsdPerMillion`, in USD per million tokens. Overrides the provider's `defaults`. May also set `cacheWriteUsdPerMillion` and `contextTiers`: see [Cache-write and long-context prices](#cache-write-and-long-context-prices). |
 | `categories` | Tags announced in discovery. Lowercase letters, digits and hyphens. Buyers can filter on any tag; `privacy`, `legal`, `uncensored`, `coding`, `finance` and `tee` are the well-known ones shown in `antseed network browse --tag`. |
 | `capabilities` | Hints about the model. See below. |
 | `unitBillingModels` | Per-image, per-video, per-character (speech) or per-routing-request pricing. See [Unit-billed services](/docs/provide/media). |
@@ -123,6 +123,36 @@ After an upstream fails for a service, the seller tries it last for that service
 Set `cachedInputUsdPerMillion` when your upstream charges less for cache hits. When any seller of a model advertises a cached-input price, buyers count offers of that model that omit it at half their trust score, which can drop them below the buyer's minimum. Free offers are exempt.
 
 The cached-input price must be at most the input price. Buyers skip an offer whose cached input costs more than its input, so the model would get no requests. `antseed seller setup`, the `antseed config seller` commands, `antseed seller settings` and the Gateway Console refuse such a price, and `antseed seller start` warns about one already in the config. Leave `cachedInputUsdPerMillion` out to bill cached input at the input price. A service with its own `pricing` doesn't take the provider's default cached-input price: set it on the service too.
+
+### Cache-write and long-context prices
+
+A service's own `pricing` can charge for input written to the upstream's prompt cache, and charge more for long requests:
+
+```json
+"pricing": {
+  "inputUsdPerMillion": 0.6,
+  "cachedInputUsdPerMillion": 0.06,
+  "cacheWriteUsdPerMillion": 0.75,
+  "outputUsdPerMillion": 2.5,
+  "contextTiers": [
+    {
+      "aboveInputTokens": 200000,
+      "inputUsdPerMillion": 1.2,
+      "cachedInputUsdPerMillion": 0.12,
+      "cacheWriteUsdPerMillion": 1.5,
+      "outputUsdPerMillion": 5
+    }
+  ]
+}
+```
+
+- **`cacheWriteUsdPerMillion`** is the price of the input tokens the upstream reports as written to its cache. Leave it out to bill them at the input price. All cache writes bill at this one price, also when the upstream charges more for a longer cache lifetime.
+- **`contextTiers`** is a list of 1 to 4 tiers with ascending `aboveInputTokens`. A request whose whole input (fresh, cached and cache writes together) is above it pays the tier's prices for every token, output included. At exactly 200,000 tokens the example still bills the base prices.
+- A tier needs its own input and output price. A cached-input or cache-write price it leaves out is the tier's input price, not the base one. Its cached-input price must be at most its input price.
+
+These prices belong to a service with its own `pricing` that isn't free, never to the provider's `defaults`. A colony pool can't use them, and `antseed seller start` refuses to run one that does.
+
+Buyers on older releases don't see such a service, and get a `pricing_upgrade_required` error if they ask for it by name. Buyers apply their price caps to the highest price any tier can charge, and accept a cache-write price up to twice their input cap.
 
 ### Capabilities
 

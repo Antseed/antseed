@@ -106,6 +106,23 @@ so is empty on the buyer's own outbound connection. A buyer that has no
 capability data for a peer at all SHOULD attempt the close anyway — absence of
 data is not evidence of non-support.
 
+### Token cost
+
+**Source:** `packages/buyer-core/src/pricing.ts` (`computeCostUsd`), `packages/protocol/src/token-pricing.ts`
+
+The seller's charge, its `NeedAuth` claim, the buyer's check of it and the receipt all price token usage the same way:
+
+```
+input = fresh + cached                  // cache writes are a part of fresh
+level = the highest contextTiers entry with aboveInputTokens < input, else the base prices
+cost  = (fresh - cacheWrite) * level.input + cacheWrite * (level.cacheWrite ?? level.input)
+      + cached * (level.cachedInput ?? level.input) + output * level.output
+```
+
+Prices are USD per million tokens as a buyer reads them from the metadata: the shortest decimal with the same float32 (`announcedPrice`). The sum is rounded once, to the nearest USDC base unit.
+
+`NeedAuth.cacheWriteInputTokens` is optional and at most `freshInputTokens`, which still includes it. A buyer that does not know the field prices those tokens as fresh input, which is right for every service it can see: a buyer prices cache writes and context tiers only if it announces the connection capability `payments.token-pricing-ext.v1`, and a seller answers one without it that asks for such a service with HTTP 400 `pricing_upgrade_required`, before any work or payment.
+
 ## 2. EIP-712 Signed Messages
 
 EIP-712 domain for both message types:
