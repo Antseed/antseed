@@ -429,3 +429,25 @@ test('a revoked auditor\'s SAME that a DIFF replaced on chain is no opinion any 
   assert.deepEqual(reports.opinionEvents!.map((event) => event.auditor), [SECOND])
   assert.deepEqual(reports.pending.map((entry) => entry.mine), [true])
 })
+
+test('the planner counts one opinion per payout like submit, and never pays for a seller a sibling key judged', async () => {
+  const payouts = new Map([[FIRST, PAYOUT], [SECOND, PAYOUT]])
+  const same = report(FIRST, VERIFIER_VERDICT.SAME, 0, PAYOUT)
+  const judged = async (events: ServiceAuditedEvent[], me: string) => {
+    const { suite } = chainOf({ events, payouts })
+    const opinions = await loadPlannerOtherOpinions({ reader: v2ReportSource(suite, EPOCH), epoch: EPOCH, epochStartedAt: 0, me })
+    const submit = await prepareKbfV2({ suite, self: me, audit: audit(), ...await guardsOf(suite, me) })
+    return { planner: alreadyJudgedByOther(opinions, 7n, [MODEL], MODEL), submit: submit.dropped.map((row) => row.code) }
+  }
+  // The sibling's UNDETERMINED took the place of the SAME on the contract, so nobody has judged the seller.
+  const replaced = { ...report(SECOND, VERIFIER_VERDICT.UNDETERMINED, 0, PAYOUT), blockNumber: same.blockNumber + 1 }
+  assert.deepEqual(await judged([same, replaced], THIRD), { planner: null, submit: [] })
+  // The other way round the SAME stands.
+  const standing = await judged([{ ...replaced, blockNumber: same.blockNumber - 1 }, same], THIRD)
+  assert.match(standing.planner ?? '', /already judged this epoch/)
+  assert.deepEqual(standing.submit, ['third-opinion'])
+  // For the sibling itself the operator's SAME is no reason to audit again: submit would not send it.
+  const sibling = await judged([same], SECOND)
+  assert.match(sibling.planner ?? '', /already judged this epoch/)
+  assert.deepEqual(sibling.submit, ['already-on-chain'])
+})
