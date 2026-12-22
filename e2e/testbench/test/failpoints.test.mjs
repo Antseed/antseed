@@ -13,16 +13,16 @@ import { cliNodeEnv } from '../lib/cli-node.mjs';
 import { controlClient, newToken, startControlServer } from '../lib/control.mjs';
 import { sanitizeConfig, DEFAULT_SOURCE_CONFIG } from '../lib/config.mjs';
 import {
-  allPointsSpec, armedSpec, drawExitCrashes, keyedDecision, CATALOG_LOAD_REQUESTS, closeCrashCandidates, correlatedCrashSpecs, countsInJournal, crashBlocked, crashesAndDelaysSpec, crashesInJournal, crashesOfArming, crashInJournal, crashSpec,
+  allPointsSpec, armedSpec, drawExitCrashes, keyedDecision, CATALOG_LOAD_REQUESTS, closeCrashCandidates, correlatedCrashSpecs, countsInJournal, crashBlocked, crashesAndDelaysSpec, crashesInJournal, crashesOfArming, crashSpec,
   crashStateAfterKill, crashStateAfterRestart, createFailpointRegistry, delaysInJournal, downWindowsOverlap, drawCloseCrash, drawCorrelatedCrash, drawCrashesAndDelaysPlan, drawLoadCrash, emptyCrashState,
   FAILPOINT_HANDLER_KEY, failpointCrashOfExit, FailpointError, failpointFileName, failpointJournalPath, FAILPOINTS_FILE_ENV, failpointSharedStatePath, graceFor, loadCrashCandidates, MAX_RARE_POINT_P,
-  normalizeFailpointSpec, parseJournal, POINT_CATALOG, pointsOfNode, restartDelayFor, restartFromCrash, triggeredInJournal, triggersInJournal,
+  normalizeFailpointSpec, parseJournal, POINT_CATALOG, pointsOfNode, restartDelayFor, restartFromCrash, triggeredInJournal,
 } from '../lib/failpoints.mjs';
 import { closePhaseSpec, CRASHES_AND_DELAYS_LOAD, crashesAndDelaysPlan, crashesEvidence, crashesFiredLine, crashesPlanLine, drawClosePhasePlan, failpointCoverage } from '../lib/crashes-and-delays.mjs';
 import { createPrng, derive } from '../lib/prng.mjs';
 import { clientSummary, closeWhenReachable, CRASHES_GATE_SLACK, crashesDuringLoad, crashesGate, gateProblems, GATES, runLoad, stressRun, stressTopology } from '../lib/stress.mjs';
 import { scenarioFiles, failpointPlanText } from '../lib/scenarios.mjs';
-import { coverageSummary, readRunOutput, sweepCoverage, sweepSlotArgs, sweepSlotProblem, sweepSummary } from '../lib/sweep.mjs';
+import { coverageSummary, readRunOutput, sweepCoverage, sweepRunProblem, sweepSlotArgs, sweepSlotProblem, sweepSummary } from '../lib/sweep.mjs';
 import { cliFailpointOutcome, createCliRunner } from '../lib/cli-run.mjs';
 import { parseArgs } from '../lib/options.mjs';
 import { createTestbenchApi } from '../lib/tb.mjs';
@@ -117,6 +117,7 @@ describe('fail point spec', () => {
     assert.deepEqual(normalizeFailpointSpec({ seed: 3, points }), { seed: 3, points });
     const point = (rule) => () => normalizeFailpointSpec({ points: { 'chain.top-up.after-send': rule } });
     assert.throws(point([]), /at least one rule/);
+    assert.throws(point([{ action: 'delay', ms: 5, nth: 1 }, { action: 'delay', ms: 9 }]), /takes one delay rule/);
     assert.throws(point([{ action: 'delay', ms: 5 }, { action: 'hang' }]), /action must be one of/);
     assert.throws(point([{ action: 'delay', ms: 5 }, null]), /needs \{ action \}/);
     assert.throws(point({ action: 'delay', ms: [900, 200] }), /delay needs ms/);
@@ -198,7 +199,6 @@ describe('fail point registry', () => {
     // Another arming's triggers, a reached line and a skipped delay do not count.
     const other = [{ pid: 1, point: 'store.before-write', hit: 3, action: 'crash', spec: 'earlier' }, { pid: 1, point: 'store.before-write', reached: true }, { pid: 1, point: 'store.before-write', hit: 1, action: 'delay', spec: 'a', skipped: 'sync point' }];
     assert.deepEqual(triggers(armed({ 'store.before-write': { action: 'crash', nth: 3 } }, { journal: other }), 'store.before-write', 4), [null, null, 'crash', null]);
-    assert.deepEqual(triggersInJournal(journal, 'a'), { 'store.before-write': 1 });
   });
 
   it('arming again restarts the hit counts; disarming triggers nothing', () => {
@@ -236,6 +236,16 @@ describe('fail point registry', () => {
     registry.arm(normalizeFailpointSpec({ id: 'b', points: { 'chain.top-up.after-send': { action: 'delay', ms: 10 } } }));
     assert.deepEqual(registry.delays(), {});
     assert.equal(registry.hit('chain.top-up.after-send').trigger.quiet, undefined);
+  });
+
+  it('a keyed delay is a journal line for every key, so a key fires once over the lives of the node', () => {
+    const points = { 'buyer.spending-auth.after-sign': { action: 'delay', ms: 10, p: 1, keyed: true } };
+    const registry = armed(points);
+    const hit = (from, key) => from.hit('buyer.spending-auth.after-sign', { key }).trigger;
+    const journal = ['c:1', 'c:2'].map((key) => { const { quiet, ...trigger } = hit(registry, key); assert.equal(quiet, undefined); return { pid: 1, point: 'buyer.spending-auth.after-sign', ...trigger, spec: 'a' }; });
+    assert.deepEqual(registry.delays(), { 'buyer.spending-auth.after-sign': 2 });
+    const next = armed(points, { journal });
+    assert.deepEqual(['c:1', 'c:2', 'c:3'].map((key) => hit(next, key)?.action ?? null), [null, null, 'delay']);
   });
 
   it('a delay count holds across lives through the journal\'s delay totals', () => {
@@ -424,8 +434,8 @@ describe('fail point journal', () => {
       { pid: 2, point: 'x.z', hit: 1, action: 'error' },
       { pid: 2, counts: { 'x.y': 9 } },
     ];
-    assert.equal(crashInJournal(entries, 1).hit, 4);
-    assert.equal(crashInJournal(entries, 2), null);
+    assert.equal(failpointCrashOfExit(entries, { pid: 1, signal: 'SIGKILL' }).hit, 4);
+    assert.equal(failpointCrashOfExit(entries, { pid: 2, signal: 'SIGKILL' }), null);
     assert.deepEqual(countsInJournal(entries), { 'x.y': 9 });
     // A helper process that reached nothing leaves empty counts: not the node's.
     assert.deepEqual(countsInJournal([...entries, { pid: 3, counts: {} }]), { 'x.y': 9 });
@@ -1096,13 +1106,13 @@ describe('fail point preload', () => {
         { pid: first.pid, point: 'store.before-write', reached: true },
         { pid: first.pid, point: 'store.before-write', hit: 2, action: 'crash', spec: 'a' },
       ]);
-      assert.equal(crashInJournal(entries, first.pid).point, 'store.before-write');
+      assert.equal(failpointCrashOfExit(entries, first).point, 'store.before-write');
       assert.ok(!Number.isNaN(Date.parse(entries[1].at)));
 
       const second = await runWithPreload(script, { [FAILPOINTS_FILE_ENV]: specPath });
       assert.deepEqual([second.code, second.signal], [0, null]);
       assert.match(second.stdout, /survived 4\nexit handler ran/);
-      assert.equal(crashInJournal(await journalOf(journalPath), second.pid), null);
+      assert.equal(crashesInJournal(await journalOf(journalPath), 'a').some((entry) => entry.pid === second.pid), false);
       // A graceful exit leaves the hit counts.
       assert.deepEqual(countsInJournal(await journalOf(journalPath)), { 'store.before-write': 4 });
     });
@@ -1279,6 +1289,28 @@ describe('fail point preload', () => {
       assert.ok(Date.parse(crash.at) - Date.parse(crash.triggeredAt) >= 300, `${crash.triggeredAt} -> ${crash.at}`);
       assert.equal(failpointCrashOfExit(await journalOf(journalPath), result).point, 'buyer.spending-auth.after-send');
     });
+  });
+
+  it('a put-off kill goes with its spec: after a clear the process survives the other node\'s death, and the next spec fires', async () => {
+    for (const later of [{ killWhenDown: 'seller:seller' }, { killAfterMs: 900 }]) {
+      await withDir(async (specPath) => {
+        await writeFile(specPath, JSON.stringify({ id: 'old', seed: 4, ignoreOthers: true, points: { 'buyer.spending-auth.after-send': { action: 'crash', ...later } } }));
+        const script = `
+          import { renameSync, writeFileSync } from 'node:fs';
+          const h = ${HANDLER};
+          const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+          const arm = async (spec) => { writeFileSync(process.env.SPEC + '.tmp', JSON.stringify(spec)); renameSync(process.env.SPEC + '.tmp', process.env.SPEC); await wait(300); h.hitSync('store.after-write'); };
+          h.hitSync('buyer.spending-auth.after-send', '0xc:7');
+          await arm({ points: {} });
+          writeFileSync(process.env.STATE, JSON.stringify({ down: { 'seller:seller': new Date().toISOString() }, graceUntil: null }));
+          await wait(800);
+          console.log('survived');
+          await arm({ id: 'new', points: { 'store.before-write': { action: 'error' } } });
+          try { h.hitSync('store.before-write'); console.log('nothing fired'); } catch (error) { console.log(error.name); }`;
+        const result = await runWithPreload(script, { [FAILPOINTS_FILE_ENV]: specPath, SPEC: specPath, STATE: failpointSharedStatePath(specPath) });
+        assert.deepEqual([result.signal, result.stdout], [null, 'survived\nFailpointError\n'], result.stderr);
+      });
+    }
   });
 
   it('picks up a spec written while the process runs, and journals the counts up to then', async () => {
@@ -1718,13 +1750,25 @@ describe('fail points in the scenario API', () => {
 describe('a sweep and a testbench that is already running', () => {
   it('starts only on a slot that is free', () => {
     assert.equal(sweepSlotProblem(JSON.stringify({ name: 'wt-example', running: false, lock: 'free' })), null);
-    // A compatible testbench that is up would be reused with its own seed, then stopped by the sweep.
+    // A compatible testbench that is up would be reused with its own seed.
     assert.match(sweepSlotProblem(JSON.stringify({ running: true, manifest: { name: 'wt-example', seed: 7 } })), /wt-example is already running/);
     assert.equal(sweepSlotProblem(`[testbench] Note: something\n${JSON.stringify({ name: 'wt-example', running: false }, null, 2)}\n`), null);
     assert.match(sweepSlotProblem('not json'), /could not read/);
     assert.match(sweepSlotProblem('{}'), /already running/);
   });
-  it('asks about and stops the slot its runs use', () => {
+  it('does not take the word of a run that landed on another session\'s testbench', () => {
+    assert.equal(sweepRunProblem({ seed: 3, reusedTestbench: false }, 3), null);
+    // No report: the run ended before it had a testbench, which its own result says.
+    assert.equal(sweepRunProblem(null, 3), null);
+    assert.match(sweepRunProblem({ seed: 3, reusedTestbench: true }, 3), /did not start itself/);
+    assert.match(sweepRunProblem({ seed: 9, reusedTestbench: false }, 3), /did not start itself/);
+  });
+
+  it('never stops a testbench: only the run that started one does', () => {
+    assert.doesNotMatch(readFileSync(join(here, '../sweep.mjs'), 'utf8'), /'down'/);
+  });
+
+  it('asks about the slot its runs use', () => {
     assert.deepEqual(sweepSlotArgs(['--chain', 'local']), []);
     assert.deepEqual(sweepSlotArgs(['--chain', 'local', '--slot', 'sweep']), ['--slot', 'sweep']);
   });

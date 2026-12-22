@@ -32,7 +32,7 @@ export function parseSweepArgs(argv) {
   return { scenario, seeds, runArgs };
 }
 
-/** The `--slot NAME` of a sweep's run flags as arguments for `status` and `down`; nothing for the default slot. */
+/** The `--slot NAME` of a sweep's run flags as arguments for `status`; nothing for the default slot. */
 export function sweepSlotArgs(runArgs) {
   const at = runArgs.indexOf('--slot');
   return at !== -1 && runArgs[at + 1] !== undefined ? ['--slot', runArgs[at + 1]] : [];
@@ -41,8 +41,7 @@ export function sweepSlotArgs(runArgs) {
 /**
  * Why a sweep must not start, from what `pnpm testbench status --json` printed for its slot; null when the slot is
  * free. A run reuses a testbench that is already up and keeps that testbench's seed, so the first seed would not be
- * the one reported, and the sweep's `down` would stop a testbench it did not start. Output that cannot be read
- * refuses too: the sweep only starts on a slot it knows to be free.
+ * the one reported. Output that cannot be read refuses too: the sweep only starts on a slot it knows to be free.
  */
 export function sweepSlotProblem(statusOutput) {
   let status;
@@ -50,6 +49,15 @@ export function sweepSlotProblem(statusOutput) {
   try { status = JSON.parse(String(statusOutput).slice(String(statusOutput).search(/^\{/m))); } catch { return 'could not read the testbench status of this slot'; }
   if (status?.running === false) return null;
   return `testbench ${status?.manifest?.name ?? status?.name ?? 'of this slot'} is already running: a sweep starts and stops its own testbench for every seed. Stop it with pnpm testbench down, or give the sweep a slot of its own (--slot NAME)`;
+}
+
+/**
+ * Why a run's result does not count for `seed`, from its report.json; null when it does. Another session can take the
+ * slot between two runs, and a run then reuses that testbench, on that testbench's seed. The sweep ends there.
+ */
+export function sweepRunProblem(report, seed) {
+  if (!report || (!report.reusedTestbench && (report.seed ?? seed) === seed)) return null;
+  return `the run for seed ${seed} used a testbench it did not start itself (seed ${report.seed}): another session took the slot. Give the sweep a slot of its own (--slot NAME)`;
 }
 
 const RESULT_BY_CODE = Object.fromEntries(Object.entries(RESULT_EXIT_CODES).map(([result, code]) => [code, result]));

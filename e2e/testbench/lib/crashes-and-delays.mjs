@@ -180,7 +180,14 @@ export async function crashesAndDelays(tb, { nodes }) {
         crashes = recorded.filter((crash) => specIds.includes(crash.spec));
         closeCrashes = recorded.filter((crash) => crash.spec === closeId);
         const journalCrashes = nodes.reduce((sum, node) => sum + ids(node).reduce((count, id) => count + crashesInJournal(journals[node], id).length, 0), 0);
-        const delays = Object.fromEntries(nodes.map((node) => [node, ids(node).reduce((totals, id) => { for (const [point, count] of Object.entries(delaysInJournal(journals[node], id))) totals[point] = (totals[point] ?? 0) + count; return totals; }, {})]));
+        const delays = {};
+        for (const node of nodes) {
+          const totals = {};
+          for (const id of ids(node)) {
+            for (const [point, count] of Object.entries(delaysInJournal(journals[node], id))) totals[point] = (totals[point] ?? 0) + count;
+          }
+          delays[node] = totals;
+        }
         const overlapped = recorded.filter((crash) => crash.overlapped).length;
         tb.metric('crashesAndDelays', { plan, specIds, closeSpecId: closeId, crashes, closeCrashes, closeAttempts, overlapped, delays });
         const armedPoints = Object.fromEntries(nodes.map((node) => [node, [...new Set([...Object.keys(specs[CRASH_NODES[node]].points), ...(node === 'seller' && closeId ? Object.keys(closeSpec.points) : [])])]]));

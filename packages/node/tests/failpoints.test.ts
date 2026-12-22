@@ -66,6 +66,11 @@ describe('channel store fail points', () => {
       () => store.replaceServiceTotals(channel.sessionId, []),
       () => store.replaceMetadataServiceTotals(channel.sessionId, []),
       () => store.commitAuthorization({ ...channel, authMax: '2000000' }, []),
+      () => store.addEndedChannelNotice(channel.sessionId, null),
+      () => store.deferEndedChannelNotice(channel.sessionId, 1, 0),
+      () => store.removeEndedChannelNotice(channel.sessionId),
+      () => store.endChannelWithNotice(channel.sessionId, CHANNEL_STATUS.SETTLED, '10'),
+      () => store.addChannelWorker(channel.sessionId, '0x' + 'dd'.repeat(20)),
     ];
     for (const write of writes) {
       hits.length = 0;
@@ -96,6 +101,15 @@ describe('channel store fail points', () => {
     globals[KEY] = { hit: async () => {}, hitSync: (name: string) => { hits.push(name); } };
     store.updateTokensDelivered(channel.sessionId, '3', 1);
     expect(hits).toEqual(['store.before-write', 'store.after-write']);
+  });
+
+  it('the point after a transaction is past its commit: an error there leaves the whole write on disk', () => {
+    const channel = makeChannel();
+    store.upsertChannel(channel);
+    globals[KEY] = { hit: async () => {}, hitSync: (name: string) => { if (name === 'store.after-write') throw new Error('after'); } };
+    expect(() => store.endChannelWithNotice(channel.sessionId, CHANNEL_STATUS.SETTLED, '10')).toThrow('after');
+    expect(store.getChannel(channel.sessionId)?.status).toBe(CHANNEL_STATUS.SETTLED);
+    expect(store.countEndedChannelNotices()).toBe(1);
   });
 
   it('without a handler the store writes as before', () => {

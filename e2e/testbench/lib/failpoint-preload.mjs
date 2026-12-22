@@ -20,7 +20,8 @@ if (specPath) {
   let checkedAt = -Infinity;
   let shared = null;
   let sharedReadAt = -Infinity;
-  let dying = false;
+  /** The kill a crash rule put off (killAfterMs, killWhenDown): the process fires nothing else until it comes. */
+  let pendingKill = null;
 
   /**
    * The supervisor's shared crash state, asked only when a crash rule would trigger: is another node down, or a grace
@@ -64,6 +65,9 @@ if (specPath) {
     // The counts so far, before the new spec restarts them: a scenario reads how often each point was reached up to now.
     if (stamp !== null) journal({ counts: registry.totals(), ...delayTotals() });
     stamp = next;
+    // A kill the replaced spec put off goes with it: it must not hit a later run, nor keep the new spec from firing.
+    clearInterval(pendingKill);
+    pendingKill = null;
     let spec = null;
     try {
       if (stat) spec = normalizeFailpointSpec(JSON.parse(readFileSync(specPath, 'utf8')));
@@ -76,8 +80,8 @@ if (specPath) {
 
   /** Counts the hit and journals it; returns the trigger to act on, or null. */
   const reach = (name, sync, key) => {
-    if (dying) return null;
     reload();
+    if (pendingKill) return null;
     const { hit, first, trigger } = registry.hit(name, { sync, others, ...(typeof key === 'string' ? { key } : {}) });
     if (first) journal({ point: name, reached: true });
     if (!trigger) return null;
@@ -109,10 +113,9 @@ if (specPath) {
       // die. Either after a set time (a frame it just handed to its connection leaves), or once the shared state
       // says another node is down (that node dies at the same payment step, when it gets there).
       if (later) {
-        dying = true;
-        if (trigger.killWhenDown) {
-          const timer = setInterval(() => { sharedReadAt = -Infinity; if (others().down.includes(trigger.killWhenDown)) { clearInterval(timer); die(); } }, KILL_POLL_MS);
-        } else setTimeout(die, trigger.killAfterMs);
+        pendingKill = trigger.killWhenDown
+          ? setInterval(() => { sharedReadAt = -Infinity; if (others().down.includes(trigger.killWhenDown)) die(); }, KILL_POLL_MS)
+          : setTimeout(die, trigger.killAfterMs);
         return null;
       }
       die();

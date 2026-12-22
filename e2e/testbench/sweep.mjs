@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // pnpm testbench:sweep <scenario> --seeds 1-5 [run flags]: seed search. Runs the scenario once per seed, each on its
-// own fresh testbench (run, then down), one at a time, and prints every failure with its `rerun:` line.
+// own fresh testbench, one at a time, and prints every failure with its `rerun:` line.
 import { spawn } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { coverageSummary, parseSweepArgs, readRunOutput, sweepCoverage, sweepSlotArgs, sweepSlotProblem, sweepSummary } from './lib/sweep.mjs';
+import { coverageSummary, parseSweepArgs, readRunOutput, sweepCoverage, sweepRunProblem, sweepSlotArgs, sweepSlotProblem, sweepSummary } from './lib/sweep.mjs';
 
 const cli = join(dirname(fileURLToPath(import.meta.url)), 'cli.mjs');
 
@@ -22,27 +22,31 @@ function testbench(args, { quiet = false } = {}) {
 async function main() {
   const { scenario, seeds, runArgs } = parseSweepArgs(process.argv.slice(2));
   const slot = sweepSlotArgs(runArgs);
-  // Every seed needs a fresh testbench of the sweep's own: never reuse, and never stop, one that was already there.
+  // Every seed needs a fresh testbench of its own. The sweep itself never stops one: a run stops what it started, and
+  // one whose run died first is stopped by the next run, or by its watchdog.
   const occupied = sweepSlotProblem((await testbench(['status', '--json', ...slot], { quiet: true })).output);
   if (occupied) throw new Error(`Not starting: ${occupied}`);
   const runs = [];
+  // What each run's report says its fail points covered; a run without a report or a plan adds nothing.
+  const coverages = [];
+  let taken = null;
   for (const seed of seeds) {
     console.log(`[sweep] ${scenario} seed ${seed} (${runs.length + 1}/${seeds.length})`);
     const { code, output } = await testbench(['run', scenario, '--seed', String(seed), ...runArgs]);
-    runs.push(readRunOutput(seed, code, output));
-    // A run stops the testbench it started; this covers one that ended before it could. The slot was free when the
-    // sweep began, so whatever is up now is this run's.
-    await testbench(['down', ...slot]);
+    const run = readRunOutput(seed, code, output);
+    const report = run.report ? await readFile(run.report, 'utf8').then(JSON.parse).catch(() => null) : null;
+    taken = sweepRunProblem(report, seed);
+    if (taken) break;
+    runs.push(run);
+    coverages.push(report?.metrics?.failpointCoverage ?? null);
   }
-  // What each run's report says its fail points covered; a run without a report or a plan adds nothing.
-  const coverages = [];
-  for (const run of runs) coverages.push(run.report ? await readFile(run.report, 'utf8').then((text) => JSON.parse(text).metrics?.failpointCoverage ?? null, () => null) : null);
   const coverage = sweepCoverage(coverages);
   const lines = [...sweepSummary(scenario, runs), ...coverageSummary(coverage)];
   for (const line of lines) console.log(`[sweep] ${line}`);
   const out = process.env.ANTSEED_TESTBENCH_SWEEP_OUT;
   if (out) await writeFile(out, `${JSON.stringify({ scenario, runArgs, runs, ...(coverage ? { failpointCoverage: coverage } : {}) }, null, 2)}\n`);
   if (runs.some((run) => run.result !== 'passed')) process.exitCode = 1;
+  if (taken) throw new Error(`Stopped after ${runs.length} of ${seeds.length} seeds: ${taken}`);
 }
 
 main().catch((error) => {

@@ -117,7 +117,7 @@ function normalizeRule(name, rule) {
  * A checked copy of a spec: `{ seed, points: { '<name>': rule | [rule, ...] }, maxCrashes?, graceMs?, restartDelayMs?,
  * ignoreOthers? }` with a rule `{ action: 'crash' | 'error' | 'delay', ms?, nth?, p?, count?, whenDown?, keyed?, group?,
  * killAfterMs? }`. A point
- * with several rules tries them in order on every hit and the first that triggers wins, so one point can carry a delay
+ * with several rules (at most one of them a delay) tries them in order on every hit and the first that triggers wins, so one point can carry a delay
  * and a crash. `nth` triggers on exactly that hit of the point, `p` on a seeded share of hits (both: on the nth hit,
  * with that chance; neither: on every hit), `count` caps the triggers of that rule (no cap, except 1 for a crash rule
  * without `p` in a spec without `maxCrashes`: it would kill every life of the node at the same hit). `id` names one
@@ -164,6 +164,8 @@ export function normalizeFailpointSpec(spec, { names = Object.keys(POINT_CATALOG
     if (Array.isArray(rule)) {
       if (rule.length === 0) throw bad(`Fail point ${name} needs at least one rule`);
       normalized[name] = rule.map((entry) => normalizeRule(name, entry));
+      // The journal totals delays per point, so a second delay rule's `count` could not be restored after a crash.
+      if (normalized[name].filter((entry) => entry.action === 'delay').length > 1) throw bad(`Fail point ${name} takes one delay rule`);
     } else normalized[name] = normalizeRule(name, rule);
   }
   return {
@@ -187,16 +189,6 @@ export function parseJournal(text) {
   return entries;
 }
 
-/** Triggers per point that a journal records for the spec `id`: what an earlier life of this node already did. */
-export function triggersInJournal(entries, id) {
-  const counts = {};
-  for (const entry of entries) {
-    if (!entry.action || entry.skipped || entry.spec !== id) continue;
-    counts[entry.point] = (counts[entry.point] ?? 0) + 1;
-  }
-  return counts;
-}
-
 /** The crash triggers a journal records for the spec `id`, oldest first: one per life of the node this arming ended. */
 export function crashesInJournal(entries, id) {
   return entries.filter((entry) => entry.action === 'crash' && !entry.skipped && entry.spec === id);
@@ -214,11 +206,6 @@ export function delaysInJournal(entries, id) {
     for (const [point, count] of Object.entries(entry.delays)) totals[point] = (totals[point] ?? 0) + count;
   }
   return totals;
-}
-
-/** The crash a journal records for process `pid`, if a fail point killed it: its last crash trigger. */
-export function crashInJournal(entries, pid) {
-  return entries.findLast((entry) => entry.pid === pid && entry.action === 'crash' && !entry.skipped) ?? null;
 }
 
 /**
@@ -264,7 +251,7 @@ export function graceFor(spec, { who, crashNumber, specId }) {
  * so a crash with `count: 1` does not fire again in the process that replaces the killed one. `hit(name, { sync,
  * others })` returns `{ point, hit, first, trigger }`: `first` on the first hit of a point in this process, `trigger`
  * null or `{ action, ms?, rule?, skipped?, quiet?, key?, killAfterMs?, killWhenDown? }` (`rule`: the index in a point's rule list;
- * `quiet`: a delay that is not the first of its point in this arming, which the journal counts instead of listing;
+ * `quiet`: an unkeyed delay that is not the first of its point in this arming, which the journal counts instead of listing;
  * `key`: the key a keyed rule fired on, from the hit's `key`). A delay on a sync point
  * cannot wait: it is returned as `skipped`, and still counts. `others()` returns the shared crash state as
  * `{ blocked, down }` (crashBlocked and the nodes that are down); it is asked only when a crash rule would otherwise
@@ -361,7 +348,8 @@ export function createFailpointRegistry() {
             ...(ms !== undefined ? { ms } : {}),
             ...(Array.isArray(armed) ? { rule: index } : {}),
             ...(skipped ? { skipped: 'sync point' } : {}),
-            ...(waits && delays[name] > 1 ? { quiet: true } : {}),
+            // A keyed delay always gets its line: the next life of the node reads there which keys have fired.
+            ...(waits && delays[name] > 1 && !rule.keyed ? { quiet: true } : {}),
             ...(rule.keyed ? { key: hitKey } : {}),
             ...(rule.killAfterMs ? { killAfterMs: rule.killAfterMs } : {}),
             ...(rule.killWhenDown ? { killWhenDown: rule.killWhenDown } : {}),

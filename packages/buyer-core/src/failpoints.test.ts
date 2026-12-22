@@ -149,11 +149,15 @@ describe('fail points', () => {
     expect(log).toEqual(['buyer.reserve-auth.before-send', 'frame sent', 'buyer.reserve-auth.after-send']);
   });
 
-  it('the points around an auth frame carry the frame\'s channel and cumulative amount as their key', () => {
+  it('the points around an auth frame carry the frame\'s channel and its cumulative amount, or its new ceiling, as their key', () => {
     const keys: Array<[string, string | undefined]> = [];
     globals[KEY] = { hit: async () => {}, hitSync: (name: string, key?: string) => { keys.push([name, key]); } };
     const mux = new PaymentMux({ send: () => {} } as unknown as BuyerConnection);
     mux.sendSpendingAuth({ channelId: CHANNEL, cumulativeAmount: '5', metadataHash: CHANNEL, metadata: '0x', spendingAuthSig: '0x' + '33'.repeat(65) });
     expect(keys).toEqual([['buyer.spending-auth.before-send', `${CHANNEL}:5`], ['buyer.spending-auth.after-send', `${CHANNEL}:5`]]);
+    // A top-up is keyed by its new ceiling, as the seller's seller.top-up.after-verify is.
+    keys.length = 0;
+    mux.sendSpendingAuth({ channelId: CHANNEL, cumulativeAmount: '5', metadataHash: CHANNEL, metadata: '0x', spendingAuthSig: '0x' + '33'.repeat(65), reserveSalt: CHANNEL, reserveMaxAmount: '100', reserveDeadline: 9 });
+    expect(keys).toEqual([['buyer.reserve-auth.before-send', `${CHANNEL}:100`], ['buyer.reserve-auth.after-send', `${CHANNEL}:100`]]);
   });
 });

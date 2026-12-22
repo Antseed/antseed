@@ -358,16 +358,14 @@ export class ChannelStore {
    * Runs one write with a fail point on each side. A write made of other writes (a transaction) is
    * one write: only the outermost call reaches the points.
    */
-  private _write(write: () => void): void {
-    if (this._writing) {
-      write();
-      return;
-    }
+  private _write<T>(write: () => T): T {
+    if (this._writing) return write();
     this._writing = true;
     try {
       hitFailpointSync('store.before-write');
-      write();
+      const result = write();
       hitFailpointSync('store.after-write');
+      return result;
     } finally {
       this._writing = false;
     }
@@ -651,7 +649,7 @@ export class ChannelStore {
    * settled, if any. Returns the stored notice: the one already there, if any.
    */
   addEndedChannelNotice(sessionId: string, channelsAddress: string | null, poolAddress: string | null = null): EndedChannelNotice {
-    this._stmts.addEndedNotice.run(sessionId, channelsAddress, poolAddress, Date.now());
+    this._write(() => this._stmts.addEndedNotice.run(sessionId, channelsAddress, poolAddress, Date.now()));
     return rowToEndedNotice(this._stmts.getEndedNotice.get(sessionId) as EndedNoticeRow);
   }
 
@@ -660,16 +658,16 @@ export class ChannelStore {
    * write, so a crash never leaves an ended channel nobody will be told about.
    */
   endChannelWithNotice(sessionId: string, status: ChannelStatus, settledAmount?: string, poolAddress: string | null = null): EndedChannelNotice {
-    return this._endChannelWithNoticeTxn(sessionId, status, settledAmount, poolAddress);
+    return this._write(() => this._endChannelWithNoticeTxn(sessionId, status, settledAmount, poolAddress));
   }
 
   removeEndedChannelNotice(sessionId: string): void {
-    this._stmts.removeEndedNotice.run(sessionId);
+    this._write(() => this._stmts.removeEndedNotice.run(sessionId));
   }
 
   /** Record a notice's failed attempts so far, and not to try it again before `notBefore`. */
   deferEndedChannelNotice(sessionId: string, failures: number, notBefore: number): void {
-    this._stmts.deferEndedNotice.run(failures, notBefore, sessionId);
+    this._write(() => this._stmts.deferEndedNotice.run(failures, notBefore, sessionId));
   }
 
   /** Up to `limit` notices to try at `now`, the one due longest first. */
@@ -686,7 +684,7 @@ export class ChannelStore {
 
   /** Record that `worker` (lowercase) served a request on `sessionId`. */
   addChannelWorker(sessionId: string, worker: string): void {
-    this._stmts.addChannelWorker.run(sessionId, worker);
+    this._write(() => this._stmts.addChannelWorker.run(sessionId, worker));
   }
 
   /** The workers recorded serving `sessionId`, lowercase. */
