@@ -4,6 +4,8 @@ import { ANTSEED_STREAMING_RESPONSE_HEADER, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
 import { createResponseAuthPayload, hashRequest } from './response-auth.js';
+import { BuyerPaymentNegotiator } from './buyer-payment-negotiator.js';
+import { estimateTokensFromBytesSampled } from './pricing.js';
 import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability, type WorkerE2EClient } from './worker-e2e.js';
 import { Wallet } from 'ethers';
 import { createStreamingAdapter } from '@antseed/api-adapter';
@@ -195,6 +197,30 @@ describe('BuyerRequestHandler payment negotiation', () => {
       // Sent, then ended with no answer.
       expect(negotiator.bpm.endPaidRequest, ending).toHaveBeenCalledWith(makePeer().peerId, request.requestId, false, true);
     }
+  });
+
+  it('ends a cancelled image request whose body is too deeply nested to write again, and bounds it by its bytes', async () => {
+    const { negotiator } = makeHandler([]);
+    const recordDeliveredResponse = vi.fn();
+    const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+    const real = Object.assign(Object.create(BuyerPaymentNegotiator.prototype) as BuyerPaymentNegotiator, { _bpm: { getRequestBilling: () => ({ tokenPricing: pricing }), recordDeliveredResponse } });
+    const handler = new BuyerRequestHandler({}, {
+      localPeerId: toPeerId('4'.repeat(40)),
+      negotiator: { ...negotiator, estimateCostFromPartialResponse: real.estimateCostFromPartialResponse.bind(real) } as never,
+      verificationStorage: null,
+      verificationSampler: null,
+      getConnection: async () => ({ state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn(), channelBinding: null }) as never,
+      getMux: () => ({ sendProxyRequest: vi.fn(), cancelProxyRequest: vi.fn(), activeRequestCount: () => 1 } as never),
+      getVerificationMux: () => ({}) as never,
+      registerPaymentMux: vi.fn(),
+    });
+    const image = '{"type":"image_url","image_url":{"url":"https://example.com/seed.png"}}';
+    const body = Buffer.from(`{"model":"k3","messages":[{"role":"user","content":[${image}]}],"metadata":${'['.repeat(20_000)}${']'.repeat(20_000)}}`);
+    const abort = new AbortController();
+    const pending = handler.sendRequest(chatPeer(), { ...chatRequest(), body }, undefined, { signal: abort.signal });
+    setTimeout(() => abort.abort(), 5);
+    await expect(pending).rejects.toThrow(/aborted/);
+    expect(recordDeliveredResponse.mock.calls[0]![2]).toEqual({ costUsdc: BigInt(estimateTokensFromBytesSampled(body)), cutOff: true });
   });
 
   it('bounds nothing for an attempt the caller gave up before it was sent', async () => {

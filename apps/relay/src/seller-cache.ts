@@ -174,6 +174,7 @@ export class SellerCache {
       const results = await peerLookup.findAllExhaustive();
       const next = new Map<string, PeerMetadata>();
       for (const result of results) {
+        if (result.metadata.version > BROWSER_METADATA_VERSION) continue;
         next.set(result.metadata.peerId.toLowerCase(), result.metadata);
       }
       this.discovered = next;

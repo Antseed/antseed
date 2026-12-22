@@ -409,13 +409,16 @@ describe('SellerCache discovery', () => {
     vi.spyOn(DHTNode.prototype, 'stop').mockResolvedValue();
     vi.spyOn(PeerLookup.prototype, 'findAllExhaustive').mockImplementation(async function (this: unknown) {
       await (this as { config: { metadataResolver: HttpMetadataResolver } }).config.metadataResolver.resolve({ host: '1.1.1.1', port: 6882 });
-      return [];
+      return [20, 21].map((version) => ({ metadata: { peerId: String(version).repeat(20), version } })) as never;
     });
     const fetchMock = vi.fn().mockRejectedValue(new Error('offline'));
     vi.stubGlobal('fetch', fetchMock);
     try {
-      await new SellerCache({ dht: true, pollIntervalMs: 60_000, staticSellers: [] }).poll();
+      const cache = new SellerCache({ dht: true, pollIntervalMs: 60_000, staticSellers: [] });
+      await cache.poll();
       expect(fetchMock.mock.calls[0]![1].headers).toEqual({ [METADATA_VERSION_HEADER]: '20' });
+      // A newer document than asked for is left out.
+      expect([...(cache as unknown as { discovered: Map<string, unknown> }).discovered.keys()]).toEqual(['20'.repeat(20)]);
     } finally {
       vi.unstubAllGlobals();
       vi.restoreAllMocks();

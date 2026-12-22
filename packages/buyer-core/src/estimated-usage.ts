@@ -136,9 +136,12 @@ export function estimatePromptTokensForChecks(request: Record<string, unknown>, 
   return estimateTokensFromBytesSampled(encoder.encode(text)) + images.size * ATTACHMENT_TOKENS;
 }
 
-/** `estimatePromptTokensForChecks` of a request as sent: by its bytes alone when it is not a JSON object. */
+/** `estimatePromptTokensForChecks` of a request as sent: by its bytes alone when it is not a JSON object, or nested too deeply to write again. */
 export function estimateRequestPromptTokens(body: Uint8Array, parsed = parseJsonObject(body)): number {
-  return parsed ? estimatePromptTokensForChecks(parsed, body) : estimateTokensFromBytesSampled(body);
+  try {
+    if (parsed) return estimatePromptTokensForChecks(parsed, body);
+  } catch { /* by its bytes */ }
+  return estimateTokensFromBytesSampled(body);
 }
 
 const positive = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0);

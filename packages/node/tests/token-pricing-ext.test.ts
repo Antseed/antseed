@@ -322,6 +322,21 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     });
   }
 
+  it('serves an older buyer from the flat-priced provider of a service that another provider prices by its context', async () => {
+    const events = anthropicStream({ input_tokens: 100 }, 10);
+    const [tiered, flat] = [{ ...provider(TIERED, events), name: 'a' }, { ...provider(FLAT, events), name: 'b' }];
+    // Asked for by the model alone, or by the provider this buyer can't use.
+    for (const headers of [{}, { 'x-antseed-provider': 'a' }]) {
+      const { response, spent } = await serve([tiered, flat], [], undefined, headers);
+      expect(response.statusCode).toBe(200);
+      expect(spent).toBe(110n);
+    }
+    expect(tiered.handleRequestStream).not.toHaveBeenCalled();
+    // A buyer that can price both gets the first, as before.
+    await serve([tiered, flat], [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1]);
+    expect(tiered.handleRequestStream).toHaveBeenCalledOnce();
+  });
+
   it('lists a service with such prices only to a buyer that can use it', async () => {
     for (const [capabilities, listed] of [[[], []], [[CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], [SERVICE]]] as const) {
       const list = await getModels(provider(WRITES, []), '/v1/models', [...capabilities]);

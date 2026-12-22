@@ -517,7 +517,7 @@ export class SellerRequestHandler {
       // payment handshake or upstream forwarding. Rejecting unknown/missing
       // models locally avoids reserving payment for something we won't serve
       // and surfaces a clear error instead of an opaque upstream 4xx.
-      const provider = this.matchProvider(request);
+      const provider = this.matchProvider(request, conn);
       if (!provider) {
         const requested = this._requestedService(request);
         const allServices = this._deps.providers.flatMap((p) => p.services);
@@ -1909,7 +1909,7 @@ export class SellerRequestHandler {
 
   // -- Provider matching (public for announcer pricing in _startSeller) --
 
-  matchProvider(request: SerializedHttpRequest): Provider | undefined {
+  matchProvider(request: SerializedHttpRequest, conn?: PeerConnection): Provider | undefined {
     const requestedService = this._extractRequestedService(request);
     if (requestedService === null) {
       return undefined;
@@ -1928,7 +1928,12 @@ export class SellerRequestHandler {
     // even after it starts failing.
     const pick = (candidates: Provider[]): Provider | undefined =>
       (videoRoute ? candidates[0] : preferHealthyUpstream(candidates, requestedService));
-    const serving = providers.filter(matchesService);
+    const offering = providers.filter(matchesService);
+    // A buyer that can't use cache-write or context-tier prices sees only the providers without them.
+    const usable = conn && !conn.hasRemoteCapability(CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1)
+      ? offering.filter((provider) => !hasExtendedTokenPricing(provider.pricing.services?.[requestedService]))
+      : offering;
+    const serving = usable.length > 0 ? usable : offering;
     let provider: Provider | undefined;
     if (requestedProvider) {
       provider = pick(serving.filter((candidate) => this._matchesRequestedProvider(candidate, requestedProvider)));
