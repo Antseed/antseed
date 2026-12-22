@@ -194,7 +194,7 @@ test('a request without an API key is answered once its payment on Canton settle
 })
 
 test('a payment whose request failed buys one more try at the same price, also after a restart', async (t) => {
-  const { key, answers, alerted, settled, restart, ask, holdBack } = await sell(t)
+  const { store, key, answers, alerted, settled, restart, ask, holdBack } = await sell(t)
   const { buyer } = answers
   // The gateway is out of credits: the operator is told, and the client is not asked to pay again.
   answers.buyer = (res) => json(res, 402, { error: { code: 'antseed_buyer_fault', param: 'insufficient_deposits', message: 'You are out of Antseed credits' } })
@@ -210,6 +210,8 @@ test('a payment whose request failed buys one more try at the same price, also a
   assert.equal((await ask('tx-1', { model: 'glm-5' })).status, 402)
   assert.equal(settled.length, 2)
 
+  // The payment outlives the request log, and a restart.
+  assert.equal(await store.pruneRequests(Date.now() + 1), 2)
   await restart()
   answers.buyer = buyer
   const forwarded = holdBack('buyer')

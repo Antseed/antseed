@@ -180,12 +180,8 @@ test('request log records outcomes and content, prunes by age, and reports peer 
     assert.equal(store.getRequest(rows[2]!.tag)!.requestBody, '{"in":1}')
     assert.equal(rows[0]!.workspaceId, DEFAULT_WORKSPACE_ID)
     assert.deepEqual(store.peerStats(0), [{ peerId: 'aa11', requests: 3, latencyMsP50: 200, firstTokenMsP50: null, tokensPerSecondP50: null }])
-    store.addRequestPayment('payment', 'payer')
     assert.equal(await store.pruneRequests(1_002), 2)
     assert.equal(store.listRequests({}).length, 1)
-    assert.deepEqual(store.requestPayment('payment'), { state: 'sent', payer: 'payer', receipt: null })
-    assert.equal(await store.pruneRequests(Date.now() + 1), 1)
-    assert.equal(store.requestPayment('payment'), null)
   } finally {
     store.close()
     cleanup()

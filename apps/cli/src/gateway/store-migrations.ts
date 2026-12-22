@@ -501,15 +501,15 @@ export const MIGRATIONS: readonly string[] = [
   // done, statements read the ledger as before.
   statementRollupMigrationSql(),
   // x402 payments for requests sold without an API key. `transaction_id` is unique because one ledger
-  // transaction buys one request, whatever header the payment comes in.
+  // transaction buys one request, whatever header the payment comes in. No row is pruned with the
+  // request log: a settled payment is still owed a request, and a used one must not buy another.
   `
   CREATE TABLE request_payments (
     id TEXT PRIMARY KEY,
     state TEXT NOT NULL,
     payer TEXT NOT NULL,
     transaction_id TEXT UNIQUE,
-    receipt TEXT,
-    created_at INTEGER NOT NULL
+    receipt TEXT
   );
   `,
 ]

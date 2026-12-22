@@ -735,7 +735,7 @@ export class GatewayStore {
   }
 
   addRequestPayment(id: string, payer: string): void {
-    this._stmt("INSERT INTO request_payments (id, state, payer, created_at) VALUES (?, 'sent', ?, ?)").run(id, payer, this._now())
+    this._stmt("INSERT INTO request_payments (id, state, payer) VALUES (?, 'sent', ?)").run(id, payer)
   }
 
   /** False when another payment already has this ledger transaction. */
@@ -1354,7 +1354,7 @@ export class GatewayStore {
   }
 
   /**
-   * Drops the payments and request-log rows started before `before`, `chunkSize` rows per
+   * Drops request-log rows started before `before`, `chunkSize` rows per
    * transaction so a large backlog never holds the write lock for long. Their
    * usage stays in the hourly rollup (`usage_hourly`), which the triggers fed
    * as they were written, so reports keep counting them by the hour (a
@@ -1366,7 +1366,6 @@ export class GatewayStore {
    */
   async pruneRequests(before: number, chunkSize = 5_000): Promise<number> {
     if (!this.usageRollupReady()) return 0
-    this._stmt('DELETE FROM request_payments WHERE created_at < ?').run(before)
     const select = this._stmt('SELECT rowid FROM gateway_requests WHERE started_at < ? ORDER BY started_at LIMIT ?').pluck()
     const remove = this._stmt('DELETE FROM gateway_requests WHERE rowid IN (SELECT value FROM json_each(?))')
     const markPruned = this._stmt('UPDATE usage_rollup_state SET requests_pruned_before = MAX(requests_pruned_before, ?) WHERE id = 1')
