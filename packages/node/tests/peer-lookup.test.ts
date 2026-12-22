@@ -604,17 +604,18 @@ describe('PeerLookup metadata freshness', () => {
     expect(results).toEqual([]);
   });
 
-  it('reports a sweep that found no one but dropped signed metadata only for its timestamp', async () => {
+  it('suspects clock skew after a sweep drops signed metadata only for its timestamp, until a seller is accepted', async () => {
     vi.useFakeTimers();
     // The buyer's clock is an hour behind the seller, which signed its announcement just now.
     const sellerNowMs = new Date('2026-06-01T12:00:00.000Z').getTime();
     vi.setSystemTime(sellerNowMs - 60 * 60 * 1000);
 
-    const signed = buildSignedMetadata(Wallet.createRandom(), { timestamp: sellerNowMs });
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(signed), {
-      status: 200,
+    const wallet = Wallet.createRandom();
+    const serve = (body: string, status = 200) => vi.stubGlobal('fetch', vi.fn(async () => new Response(body, {
+      status,
       headers: { 'content-type': 'application/json' },
     })));
+    serve(JSON.stringify(buildSignedMetadata(wallet, { timestamp: sellerNowMs })));
     const endpoint: PeerEndpoint = { host: '203.0.113.13', port: 6882 };
     const peerLookup = new PeerLookup({
       ...DEFAULT_LOOKUP_CONFIG,
@@ -623,15 +624,43 @@ describe('PeerLookup metadata freshness', () => {
       requireValidSignature: true,
       allowStaleMetadata: false,
     });
-    expect(peerLookup.lastSweep).toBeNull();
+    expect(peerLookup.clockSkewSuspected).toBe(false);
 
     expect(await peerLookup.findAll()).toEqual([]);
-    expect(peerLookup.lastSweep).toMatchObject({ accepted: 0, timestampRejected: 1 });
+    expect(peerLookup.clockSkewSuspected).toBe(true);
 
-    // A metadata fetch that fails is no evidence about the clock.
-    vi.stubGlobal('fetch', vi.fn(async () => new Response('nope', { status: 500 })));
+    // A sweep that sees nothing (a failed fetch, or a budgeted sweep that stops before the
+    // seller's shard) did not recheck the announcement: the evidence stays.
+    serve('nope', 500);
     expect(await peerLookup.findAll()).toEqual([]);
-    expect(peerLookup.lastSweep).toMatchObject({ accepted: 0, timestampRejected: 0 });
+    expect(peerLookup.clockSkewSuspected).toBe(true);
+
+    // A sweep that accepts a seller clears it.
+    serve(JSON.stringify(buildSignedMetadata(wallet, { timestamp: Date.now() })));
+    expect(await peerLookup.findAll()).toHaveLength(1);
+    expect(peerLookup.clockSkewSuspected).toBe(false);
+  });
+
+  it('lets clock-skew evidence lapse after the announcement age limit', async () => {
+    vi.useFakeTimers();
+    const sellerNowMs = new Date('2026-06-01T12:00:00.000Z').getTime();
+    vi.setSystemTime(sellerNowMs - 60 * 60 * 1000);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(
+      JSON.stringify(buildSignedMetadata(Wallet.createRandom(), { timestamp: sellerNowMs })),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )));
+    const peerLookup = new PeerLookup({
+      ...DEFAULT_LOOKUP_CONFIG,
+      dht: { lookup: vi.fn(async () => [{ host: '203.0.113.14', port: 6882 }]) } as unknown as DHTNode,
+      metadataResolver: new HttpMetadataResolver({ timeoutMs: 1_000, failureCooldownMs: 0 }),
+      requireValidSignature: true,
+      allowStaleMetadata: false,
+    });
+    await peerLookup.findAll();
+    expect(peerLookup.clockSkewSuspected).toBe(true);
+
+    vi.setSystemTime(Date.now() + DEFAULT_LOOKUP_CONFIG.maxAnnouncementAgeMs + 1);
+    expect(peerLookup.clockSkewSuspected).toBe(false);
   });
 
   it('accepts fresh metadata within bounds and enforces exact age and future-skew boundaries', async () => {

@@ -1224,13 +1224,13 @@ export class AntseedNode extends EventEmitter {
   }
 
   /**
-   * True when the last completed discovery sweep found no usable seller but
-   * dropped validly signed seller metadata only for its timestamp. A clock that
-   * is off, here or on the sellers, is a possible cause, not a proven one.
+   * True when a recent discovery sweep found no usable seller but dropped
+   * validly signed seller metadata only for its timestamp (see
+   * `PeerLookup.clockSkewSuspected`). A clock that is off, here or on the
+   * sellers, is a possible cause, not a proven one.
    */
   get discoveryClockSkewSuspected(): boolean {
-    const sweep = this._peerLookup?.lastSweep;
-    return sweep != null && sweep.accepted === 0 && sweep.timestampRejected > 0;
+    return this._peerLookup?.clockSkewSuspected ?? false;
   }
 
   /** The exhaustive discovery sweep in progress (it resolves when the sweep ends), or null when none is running. */

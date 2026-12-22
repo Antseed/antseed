@@ -94,18 +94,6 @@ type ResolveLookupResultsOptions = {
 
 type SweepStats = { timestampRejected: number };
 
-/** What the last completed `findAll` / `findAllExhaustive` sweep saw. */
-export interface LookupSweepSummary {
-  /** Metadata results the sweep accepted. */
-  accepted: number;
-  /**
-   * Validly signed metadata the sweep dropped only because its timestamp was
-   * too old or too far in the future for the local clock.
-   */
-  timestampRejected: number;
-  completedAt: number;
-}
-
 /**
  * One result per peerId, keeping the newest signed announcement: a seller
  * that moved hosts can still be listed at its old endpoints for a while.
@@ -125,7 +113,8 @@ export function preferFreshestResultPerPeer(results: LookupResult[]): LookupResu
 export class PeerLookup {
   private readonly config: LookupConfig;
   private nextSubnetStart = 0;
-  private _lastSweep: LookupSweepSummary | null = null;
+  /** When a sweep last found no one but dropped validly signed metadata only for its timestamp. */
+  private _clockSkewSeenAt: number | null = null;
 
   constructor(config: LookupConfig) {
     this.config = config;
@@ -177,12 +166,19 @@ export class PeerLookup {
   }
 
   /**
-   * The last completed sweep, or null before one completes. A sweep that found
-   * no one but dropped validly signed metadata for its timestamp points at a
-   * clock that is off, on this machine or the sellers'.
+   * A recent sweep found no one but dropped validly signed metadata only for
+   * its timestamp, which points at a clock that is off, on this machine or the
+   * sellers'. A sweep that accepts a seller clears it; one that sees nothing
+   * (a budgeted sweep that stops before the shard it came from) does not. The
+   * evidence lapses after `maxAnnouncementAgeMs`, the age at which any
+   * announcement it was drawn from would be stale anyway.
    */
-  get lastSweep(): LookupSweepSummary | null {
-    return this._lastSweep;
+  get clockSkewSuspected(): boolean {
+    if (this._clockSkewSeenAt === null) return false;
+    const maxAgeMs = Number.isFinite(this.config.maxAnnouncementAgeMs)
+      ? Math.max(0, this.config.maxAnnouncementAgeMs)
+      : DEFAULT_LOOKUP_CONFIG.maxAnnouncementAgeMs;
+    return Date.now() - this._clockSkewSeenAt <= maxAgeMs;
   }
 
   private async findAllWithDhtBudget(
@@ -306,8 +302,12 @@ export class PeerLookup {
   }
 
   private _recordSweep(accepted: number, stats: SweepStats): void {
-    this._lastSweep = { accepted, timestampRejected: stats.timestampRejected, completedAt: Date.now() };
-    if (accepted === 0 && stats.timestampRejected > 0) {
+    if (accepted > 0) {
+      this._clockSkewSeenAt = null;
+      return;
+    }
+    if (stats.timestampRejected > 0) {
+      this._clockSkewSeenAt = Date.now();
       debugWarn(
         `[PeerLookup] Sweep found no usable sellers and dropped ${stats.timestampRejected} validly signed `
         + `announcement(s) only for their timestamp: check that this machine's clock is synchronized`,
