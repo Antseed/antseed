@@ -1,4 +1,4 @@
-import { isStreamErrorType, parseJsonObject, parseSseBlock, SseBlockScanner } from '@antseed/api-adapter';
+import { isStreamError, isStreamErrorType, parseJsonObject, parseSseBlock, SseBlockScanner } from '@antseed/api-adapter';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '@antseed/protocol/http';
 import type { BuyerPeerView } from './interfaces.js';
 
@@ -230,7 +230,8 @@ function endsStream(block: string): boolean {
   if (event.data.trim() === '[DONE]' || isTerminalSseEventType(event.event)) return true;
   const data = parseJsonObject(event.data);
   if (!data) return false;
-  if (Boolean(data.error) || isTerminalSseEventType(data.type)) return true;
+  // Holding too much only delays frames until the stream verifies; missing an end would release it early. So a string `error` counts too.
+  if (isStreamError(data) || typeof data.error === 'string' || isTerminalSseEventType(data.type)) return true;
   const type = typeof data.type === 'string' ? data.type : event.event;
   if (type === 'message_delta') {
     const stopReason = (data.delta as { stop_reason?: unknown } | undefined)?.stop_reason;
