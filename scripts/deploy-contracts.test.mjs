@@ -3888,7 +3888,8 @@ const M008_ENV = [
 const M008_AUDITORS = ['0x0000000000000000000000000000000000000a01', '0x0000000000000000000000000000000000000a02'];
 
 function m008Canonical(chainId = 8453) {
-  return { chainId, contracts: Object.fromEntries(Object.entries(M008_CORE).map(([key, address]) => [key, { address }])) };
+  const contracts = { ...M008_CORE, kbfAuditsV2: M006_ADDRESSES.kbfAuditsV2Address };
+  return { chainId, contracts: Object.fromEntries(Object.entries(contracts).map(([key, address]) => [key, { address }])) };
 }
 
 function m008Checkpoint(overrides = {}) {
@@ -4468,6 +4469,41 @@ test('M008 refuses a half-known deployment', async (t) => {
   await assert.rejects(m008.observe(unrecorded), /exist without their history record/);
   state.replies = { [`${M008_CORE.verificationRewards} emissionsGate()(address)`]: ADDRESS.ants };
   await assert.rejects(m008.observe(context), /V2 verification core mismatch/);
+});
+
+test('M008 sends nothing while KBF V2 uses another auditor registry than the planned one', async (t) => {
+  const { makeContext, state } = await m008ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  process.env.EPOCH_BOUNDARIES_BLOCKHASH_STORE = M008_STORE;
+  process.env.BILLING_AUDITORS = M008_AUDITORS.join(',');
+  // The fixture answers for both registries alike (same gate, same owner) and fails on any forge command.
+  const moved = { [`${M006_ADDRESSES.kbfAuditsV2Address} auditorRegistry()(address)`]: ADDRESS.registry };
+  const refusal = /kbfAuditsV2 uses another auditor registry than the planned one/;
+  const first = makeContext('two-registries');
+  assert.equal((await m008.observe(first)).state, 'ready');
+  state.replies = moved;
+  for (const mode of ['dry-run', 'broadcast']) {
+    await assert.rejects(executePhases(m008, { mode, signers: {} }, {}, first), refusal, mode);
+  }
+  await assert.rejects(readFile(first.checkpointFile, 'utf8'), { code: 'ENOENT' }, 'no checkpoint was saved');
+
+  // KBF V2 is moved between the first create and the resume, and again once both contracts stand but the wiring is open.
+  const resumed = makeContext('swapped');
+  const checkpoint = m008Checkpoint({ auditors: M008_AUDITORS });
+  const { billingAudits: _second, ...boundariesOnly } = checkpoint.contracts;
+  for (const [deployed, contracts] of [[1, boundariesOnly], [2, checkpoint.contracts]]) {
+    Object.assign(state, { deployed, replies: {} });
+    await writeJsonAtomic(resumed.checkpointFile, { ...checkpoint, contracts });
+    assert.equal((await m008.observe(resumed)).state, 'ready');
+    state.replies = moved;
+    await assert.rejects(executePhases(m008, { mode: 'broadcast', signers: {} }, {}, resumed), refusal);
+  }
+
+  // Recorded, the owner may move KBF V2 freely.
+  Object.assign(state, { role: 5, replies: {} });
+  assert.equal(await m008.finalize(resumed, await m008.observe(resumed), 'broadcast'), true);
+  state.replies = moved;
+  assert.equal((await m008.observe(resumed)).state, 'active');
 });
 
 test('M008 once recorded leaves every owner change alone and still checks what cannot change', async (t) => {

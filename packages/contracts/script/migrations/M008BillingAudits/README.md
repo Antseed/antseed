@@ -74,6 +74,9 @@ In the same broadcast, from `VERIFICATION_OWNER`:
 A run stops before Forge starts when `packages/contracts/.env` gives one of these settings another value than the run
 uses, since Forge reads that file itself.
 
+Until the release is recorded, a run also stops before Forge when `kbfAuditsV2.auditorRegistry()` is not the auditor
+registry the run plans with, on the first run and on every resume. Bring the ledger or KBF V2 up to date first.
+
 The script checks these before it sends anything:
 
 - **Block hash store.** Base mainnet refuses a zero store unless it is allowed, because the boundaries can

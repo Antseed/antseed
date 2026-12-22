@@ -107,6 +107,7 @@ export function validateBaseline(canonical) {
   for (const name of BASELINE) {
     if (!ADDRESS.test(canonical.contracts?.[name]?.address ?? '')) throw new Error(`M008 missing ${name}; it deploys on top of M006`);
   }
+  if (!ADDRESS.test(canonical.contracts.kbfAuditsV2?.address ?? '')) throw new Error('M008 missing kbfAuditsV2; it deploys on top of M006');
 }
 
 /** Every constructor argument, in Solidity order, from the checkpoint or record configuration. */
@@ -332,6 +333,11 @@ async function observe(context) {
   }
   if (!recorded && !sameAddress(call(rpcUrl, expected.verificationRegistry, 'sellerPools()(address)'), expected.sellerPools)) {
     throw new Error('M008 V2 verification core mismatch');
+  }
+  // Until then billing must share the auditors KBF V2 uses now: its owner may have moved it to another registry since the
+  // ledger was written, and grants and the billing audits would go to the old one.
+  if (!recorded && !sameAddress(call(rpcUrl, canonical.contracts.kbfAuditsV2.address, 'auditorRegistry()(address)'), checkpoint.auditorRegistry)) {
+    throw new Error('M008 kbfAuditsV2 uses another auditor registry than the planned one; stopped before sending anything');
   }
   if (!recorded) checkpoint = await collectReceipts(context, checkpoint);
   if (!recorded && process.env.VERIFICATION_OWNER !== undefined && !sameAddress(verificationOwner(), checkpoint.owner)) {
