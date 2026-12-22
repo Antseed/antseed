@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { Wallet } from 'ethers';
 import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
+import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
 import { ChannelStore, CHANNEL_STATUS } from '../src/payments/channel-store.js';
 import type { PaymentMux } from '../src/p2p/payment-mux.js';
 import type { Identity } from '../src/p2p/identity.js';
@@ -336,6 +337,30 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     deliver('shared-id', 100_000n, other);
     await sellerSends(claim('shared-id', 100_000n, 100_000n));
     expect(signed()).toBe(0n);
+  });
+
+  it('a late report on a failed stream costs nothing, and clears the next seller\'s billing only if the retry reused its request ID', async () => {
+    const negotiator = new BuyerPaymentNegotiator({} as Identity, manager, null, null, store, {}, { emit: vi.fn() });
+    const recorded = vi.spyOn(manager, 'recordDeliveredResponse');
+    const next = peerId('next-seller');
+    const body = Buffer.from('data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\nevent: error\ndata: upstream failed\n\n');
+    for (const [failed, retry, kept] of [['own-1', 'own-2', true], ['shared', 'shared', false]] as const) {
+      send(failed);
+      negotiator.estimateCostFromResponse({ peerId: toPeerId(sellerPeerId), providers: [] }, { requestId: failed, statusCode: 200, headers: {}, body }, 'm', failed, Buffer.from('{"messages":[{"role":"user","content":"hi"}]}'));
+      manager.endPaidRequest(sellerPeerId, failed, true);
+      expect(recorded).toHaveBeenLastCalledWith(sellerPeerId, failed, expect.objectContaining({ costUsdc: 0n }));
+      manager.trackRequestBilling(retry, { context: { sellerPeerId: next, provider: 'p', service: 'm', serviceApiProtocol: 'openai-chat-completions' } });
+      // The seller reports no cost for the failed stream, and asks for 10 more it is owed for other work.
+      await sellerSends(claim(failed, 0n, signed() + 10n));
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+      expect(manager.getRequestBilling(retry) !== undefined).toBe(kept);
+    }
+    // A cost claimed for the failed stream is never verified.
+    send('claimed');
+    negotiator.estimateCostFromResponse({ peerId: toPeerId(sellerPeerId), providers: [] }, { requestId: 'claimed', statusCode: 200, headers: {}, body }, 'm', 'claimed', Buffer.from('{}'));
+    manager.endPaidRequest(sellerPeerId, 'claimed', true);
+    await sellerSends(claim('claimed', 100_000n, signed() + 100_000n));
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
   });
 
   it('signs a claim below what the buyer priced, and nothing more for that response at close', async () => {

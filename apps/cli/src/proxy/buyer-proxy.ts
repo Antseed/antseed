@@ -968,7 +968,6 @@ function streamContentType(value: string | undefined): string {
   return value || 'text/event-stream'
 }
 
-/** How long, and up to how many bytes, a stream's frames before any content are held back from the client. */
 const STREAM_HOLD_MS = 5_000
 const MAX_STREAM_HOLD_BYTES = 256 * 1024
 
@@ -5717,6 +5716,7 @@ export class BuyerProxy {
               freeOnly,
               routingConversationKey,
               extraAttempt: !comparisonUsed && index + 1 < candidates.length,
+              hasFallback: candidates.slice(index + 1).some((candidate) => !unfunded || servesUnfunded(candidate)),
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
@@ -6206,6 +6206,7 @@ export class BuyerProxy {
       freeOnly = false,
       routingConversationKey = null,
       extraAttempt = false,
+      hasFallback = false,
       attemptTimeoutMs = null,
       teeBinding = null,
     }: {
@@ -6213,6 +6214,7 @@ export class BuyerProxy {
       freeOnly?: boolean
       routingConversationKey?: string | null
       extraAttempt?: boolean
+      hasFallback?: boolean
       /** Give up on this seller if it has not started answering by then, so the next one can be tried. */
       attemptTimeoutMs?: number | null
       /** Send only on the connection with this session hash (a required TEE attestation's). */
@@ -6511,39 +6513,34 @@ export class BuyerProxy {
         res.writeHead(statusCode, headers)
       }
     }
-    // While another seller could still be tried: the frames before any content, held back with the head.
     let held = null as Uint8Array[] | null
     let heldBytes = 0
     let holdTimer: ReturnType<typeof setTimeout> | undefined
-    let sellerTracker = null as SseStreamTracker | null
+    // Set once the seller starts streaming: when the first frame arrived, its body, and its tracker.
+    const stream: { start: { at: number; body: Uint8Array; tracker: SseStreamTracker } | null } = { start: null }
     const writeToClient = (bytes: Uint8Array): void => {
       if (bytes.length === 0) return
-      if (held) {
-        held.push(bytes)
-        heldBytes += bytes.length
-        return
-      }
+      if (held) return void held.push(bytes)
       flushStreamHead()
       res.write(Buffer.from(bytes))
       clientTracker?.feed(bytes)
     }
     const releaseHeld = (): void => {
-      clearTimeout(holdTimer)
       if (!held) return
+      clearTimeout(holdTimer)
       const frames = held
       held = null
       if (streamResponseAdapter) flushStreamHead()
       frames.forEach(writeToClient)
     }
-    const releaseAtContent = (): void => {
-      if (sellerTracker?.preContent === 'content' || heldBytes > MAX_STREAM_HOLD_BYTES) releaseHeld()
+    const releaseAtContent = (seller: Uint8Array): void => {
+      heldBytes += seller.length
+      if (stream.start?.tracker.preContent === 'content' || heldBytes > MAX_STREAM_HOLD_BYTES) releaseHeld()
     }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
     try {
       if (wantsStreaming) {
-        // Set once the seller starts streaming: when the first frame arrived, its body, and its tracker.
-        const stream: { start: { at: number; body: Uint8Array; tracker: SseStreamTracker } | null } = { start: null }
         const response = await this._node.sendRequestStream(selectedPeer, requestForPeer, {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
             if (!metadata.streaming) return
@@ -6554,7 +6551,6 @@ export class BuyerProxy {
             // A stream the upstream sent without a content type is read as SSE, as it is served.
             const tracker = new SseStreamTracker(streamContentType(startResponse.headers['content-type']))
             stream.start = { at, body: startResponse.body, tracker }
-            sellerTracker = tracker
             const adaptedStartResponse = streamResponseAdapter
               ? streamResponseAdapter.adaptStart(startResponse)
               : startResponse
@@ -6588,7 +6584,7 @@ export class BuyerProxy {
               clientTracker = new SseStreamTracker(streamingHeaders['content-type'])
             }
             pendingStreamHead = { statusCode: adaptedStartResponse.statusCode, headers: streamingHeaders, at }
-            if (extraAttempt && startResponse.statusCode === 200 && isCompletionRequestPath(requestForPeer.path)) {
+            if (hasFallback && startResponse.statusCode === 200 && isCompletionRequestPath(requestForPeer.path)) {
               held = []
               holdTimer = setTimeout(() => {
                 // A head Node refuses to write must not throw out of a timer.
@@ -6599,7 +6595,7 @@ export class BuyerProxy {
             }
             writeToClient(adaptedStartResponse.body)
             tracker.feed(startResponse.body)
-            releaseAtContent()
+            releaseAtContent(startResponse.body)
           },
           onResponseChunk: (chunk: SerializedHttpResponseChunk) => {
             const started = stream.start
@@ -6613,13 +6609,18 @@ export class BuyerProxy {
               }
             }
             started.tracker.feed(chunk.data)
-            releaseAtContent()
+            releaseAtContent(chunk.data)
           },
         }, nodeRequestOptions)
 
         const started = stream.start
         const streamed = started !== null
-
+        const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer)
+        const trackedSummary = started?.tracker.finish() ?? null
+        // Decided before anything here can throw: the seller may charge for any usage, so such a stream is never retried.
+        const streamFailed = held !== null && started?.tracker.preContent === 'failed' && !requestSignal.aborted
+          && telemetry.usage.totalTokens + telemetry.usage.cachedInputTokens === 0
+        if (!streamFailed) releaseHeld()
         recordRouterUsage(this._modelRoutingClient, routingConversationKey, requestForPeer, response, selectedPeer, requestSignal)
 
         const { response: responseForClient, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty, modelNotFound: sellerLacksModel } = prepareClientResponse(response, !streamed)
@@ -6638,22 +6639,18 @@ export class BuyerProxy {
           log(`${prefix}: ${summarizeErrorResponse(responseForClient)}`)
         }
 
-        const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer)
         // All the seller sent: a stream's first frame comes apart from the rest.
         let wholeBody: Uint8Array | undefined
         const fullBody = (): Uint8Array => (wholeBody ??= started && started.body.length > 0
           ? Buffer.concat([started.body, response.body])
           : response.body)
         // What the seller's stream amounted to, and what the client got of it.
-        const trackedSummary = started?.tracker.finish() ?? null
         const fullBodyByteLength = (started?.body.length ?? 0) + response.body.length
         const sellerSummary = trackedSummary && summarizeStreamedReply(
           response.headers['content-type'],
           trackedSummary,
           { byteLength: fullBodyByteLength, read: fullBody },
         )
-        const streamFailed = held !== null && started?.tracker.preContent === 'failed' && !requestSignal.aborted
-        if (!streamFailed) releaseHeld()
         const clientSummary = clientTracker?.finish() ?? sellerSummary
         const usageTrace = responseForClient.statusCode < 400 ? traceFor(res) : undefined
         if (usageTrace) {
@@ -6829,9 +6826,9 @@ export class BuyerProxy {
       }
     } catch (err) {
       // Read after `finish`: a frame the drop cut short counts as content.
-      sellerTracker?.finish()
+      stream.start?.tracker.finish()
       const streamFailed = held !== null && !requestSignal.aborted && faultAttributionOf(err) !== 'buyer'
-        && (sellerTracker?.preContent === 'opening' || sellerTracker?.preContent === 'failed')
+        && ['opening', 'failed'].includes(stream.start?.tracker.preContent ?? '')
       if (!streamFailed) releaseHeld()
       pendingStreamHead = null
       const latencyMs = Date.now() - startTime

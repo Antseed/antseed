@@ -76,11 +76,11 @@ const SELLER_ERROR_IDS = new Set<unknown>([
 const isBlank = (value: unknown): boolean => value === undefined || value === null || value === ''
 
 /** Reads one frame of a stream that has had no content: anything not known to carry none counts as content. */
-function preContentFrame(event: Json): 'opening' | 'failed' | 'content' {
+function preContentFrame(event: Json, name: string): 'opening' | 'failed' | 'content' {
   const response = asObject(event['response'])
   if (!isBlank(event['usage']) || !isBlank(response?.['usage']) || asObject(event['message']) || hasItems(response?.['output'])) return 'content'
   const choices = event['choices']
-  if (isStreamError(event)) {
+  if (isStreamError(event) || name === 'error') {
     const error = asObject(event['error']) ?? asObject(response?.['error']) ?? event
     const ids = [error['code'], error['type']].filter((id) => !isBlank(id) && id !== 'error')
     return choices === undefined && ids.length > 0 && ids.every((id) => SELLER_ERROR_IDS.has(id)) ? 'failed' : 'content'
@@ -89,9 +89,7 @@ function preContentFrame(event: Json): 'opening' | 'failed' | 'content' {
   // A chat chunk that only names the role.
   return Array.isArray(choices) && choices.length > 0 && choices.every((choice) => Object.entries(asObject(choice) ?? { choice }).every(([key, value]) =>
     key === 'index' || isBlank(value)
-    || (key === 'delta' && Object.entries(asObject(value) ?? { value }).every(([field, part]) => field === 'role' || isBlank(part)))))
-    ? 'opening'
-    : 'content'
+    || (key === 'delta' && Object.entries(asObject(value) ?? { value }).every(([field, part]) => field === 'role' || isBlank(part))))) ? 'opening' : 'content'
 }
 
 /** Accumulates what an answer contained, from a full JSON body or from stream events. */
@@ -667,12 +665,10 @@ export class SseStreamTracker {
 
   private readPreContent(pending: PendingData, name: string, closed: boolean): void {
     if (this.dataLineCount === 0 && name === '' && this.fieldName === '') return // A comment, or nothing.
-    if (this.preContent === 'failed' && closed && pending?.kind === 'done') return
-    let frame: 'opening' | 'failed' | 'content' = 'content'
-    if (closed && pending?.kind === 'json') frame = preContentFrame(typedEvent(pending.event, name))
+    if (closed && pending?.kind === 'json') this.preContent = preContentFrame(typedEvent(pending.event, name), name)
     // The plain-text error frame a seller sends when its provider throws.
-    else if (closed && pending === null && name === 'error' && this.dataLineCount === 1 && !this.data.text.startsWith('{')) frame = 'failed'
-    this.preContent = this.preContent === 'failed' && frame === 'opening' ? 'content' : frame
+    else if (closed && pending === null && name === 'error' && this.dataLineCount === 1 && !this.data.text.startsWith('{')) this.preContent = 'failed'
+    else if (this.preContent !== 'failed' || pending?.kind !== 'done') this.preContent = 'content'
   }
 
   /**

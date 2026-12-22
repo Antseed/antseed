@@ -10311,10 +10311,10 @@ const RELAY_ERROR = 'event: error\ndata: upstream failed\n\n'
 const streamReset = (): never => { throw new Error('connection reset by peer') }
 
 /** Two sellers of one model: the first streams `chunks`, the second answers. */
-async function askTwoSellers(chunks: string[], options: { drop?: boolean; path?: string; headers?: Record<string, string>; protocol?: string } = {}) {
+async function askTwoSellers(chunks: string[], options: { drop?: boolean; path?: string; headers?: Record<string, string>; protocol?: 'openai-responses' } = {}) {
   const { cheap, pricier } = makeModelSellers()
-  if (options.protocol) for (const peer of [cheap, pricier]) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': [options.protocol as 'openai-responses'] } } }
-  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), undefined, priceAndTrustPreferences)
+  if (options.protocol) for (const peer of [cheap, pricier]) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': [options.protocol] } } }
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
   ;(proxy as any)._spendAttribution = new SpendAttributionFeed()
   const sent: Array<{ peerId: string; requestId: string }> = []
   ;(proxy as any)._node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
@@ -10331,11 +10331,12 @@ async function askTwoSellers(chunks: string[], options: { drop?: boolean; path?:
 }
 
 test('a stream that fails before any content goes to the next seller, under its own request ID', async (t) => {
-  const responses = { path: '/v1/responses', protocol: 'openai-responses' }
+  const responses = { path: '/v1/responses', protocol: 'openai-responses' } as const
   const created = 'data: {"type":"response.created","response":{"id":"first","status":"in_progress","output":[],"usage":null}}\n\n'
   const cases: Array<[string, string[], Parameters<typeof askTwoSellers>[1]?]> = [
     ['an error frame from the seller', [OPENING_FRAME, RELAY_ERROR]],
     ['an error chunk with a seller code', [': keepalive\n\n', OPENING_FRAME.slice(0, 40), OPENING_FRAME.slice(40), 'data: {"error":{"code":"server_error"}}\n\ndata: [DONE]\n\n']],
+    ['an error frame with a seller type', [OPENING_FRAME, 'event: error\ndata: {"type":"server_error","code":"server_error","message":"busy"}\n\n']],
     ['a dropped connection', [OPENING_FRAME], { drop: true }],
     ['a failed Responses stream', [created, 'data: {"type":"response.failed","response":{"id":"first","error":{"code":"server_error"},"output":[]}}\n\n'], responses],
     ['a translated stream', [OPENING_FRAME, RELAY_ERROR], { path: '/v1/responses' }],
@@ -10344,16 +10345,46 @@ test('a stream that fails before any content goes to the next seller, under its 
     const { res, sent, proxy, cheap, pricier } = await askTwoSellers(chunks, options)
     assert.deepEqual(sent.map((attempt) => attempt.peerId), [cheap.peerId, pricier.peerId])
     assert.notEqual(sent[0]!.requestId, sent[1]!.requestId)
-    // Both sellers' spend still counts against the gateway key that asked.
-    const feed = (proxy as any)._spendAttribution
-    for (const { peerId, requestId } of sent) feed.record({ requestId, sellerPeerId: peerId, amountUsdc: '1', inputTokens: '0', cachedInputTokens: '0', outputTokens: '0', outputImages: '0' })
-    assert.deepEqual(feed.page(0).events.map((event: { tag: string; sellerPeerId: string }) => [event.tag, event.sellerPeerId]), sent.map(({ peerId }) => ['gw_key1', peerId]))
     assert.equal(res.statusCode, 200)
     assert.match(res.body, /second/)
     assert.doesNotMatch(res.body, /first|"error":\{/)
-    assert.equal(sellerHealthOf(proxy, cheap, Date.now()).failures, 1)
-    assert.equal(sellerHealthOf(proxy, pricier, Date.now()).successes, 1)
+    assert.equal(sellerHealthOf(proxy, cheap, makeTestClock().now()).failures, 1)
+    assert.equal(sellerHealthOf(proxy, pricier, makeTestClock().now()).successes, 1)
   })
+  await t.test('both sellers\' spend counts against the gateway key that asked', async () => {
+    const { sent, proxy } = await askTwoSellers([OPENING_FRAME, RELAY_ERROR])
+    const feed = (proxy as any)._spendAttribution
+    for (const { peerId, requestId } of sent) feed.record({ requestId, sellerPeerId: peerId, amountUsdc: '1', inputTokens: '0', cachedInputTokens: '0', outputTokens: '0', outputImages: '0' })
+    assert.deepEqual(feed.page(0).events.map((event: { tag: string }) => event.tag), ['gw_key1', 'gw_key1'])
+  })
+})
+
+// The seller tried first refuses the request; the last one answers it.
+for (const [name, refuse, lastIsAsked] of [
+  ['a refused request does not stop a later broken stream from moving on', jsonResponse('r', 400, { error: { type: 'invalid_request_error', message: 'unsupported parameter' } }), true],
+  ['without deposits, a free seller with only paid sellers after it is the last one and keeps its stream', { ...jsonResponse('r', 402, { error: 'payment_required', code: 'insufficient_deposits' }), headers: { 'content-type': 'application/json', [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' } }, false],
+] as const) test(name, async () => {
+  const { cheap, pricier, extra } = makeModelSellers()
+  if (!lastIsAsked) pricier.providerPricing = { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { 'gpt-5': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } } }
+  const peers = [cheap, pricier, extra]
+  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), undefined, priceAndTrustPreferences)
+  const plan = (proxy as any)._planModelRoutes.bind(proxy)
+  ;(proxy as any)._planModelRoutes = (input: unknown) => {
+    const planned = plan(input)
+    planned.candidates.sort((a: { peerId: string }, b: { peerId: string }) => a.peerId.localeCompare(b.peerId))
+    return planned
+  }
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+    attempts.push(peer.peerId)
+    if (peer.peerId === cheap.peerId) return refuse
+    return streamingSellerStub(peer.peerId === pricier.peerId ? [OPENING_FRAME, RELAY_ERROR] : ['data: {"choices":[{"index":0,"delta":{"content":"last"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'])(peer, request, callbacks)
+  }
+  const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [], stream: true } }))
+  assert.deepEqual(attempts, (lastIsAsked ? peers : [cheap, pricier]).map((peer) => peer.peerId))
+  assert.equal(res.statusCode, 200)
+  if (lastIsAsked) assert.match(res.body, /last/)
+  else assert.equal(res.body, OPENING_FRAME + RELAY_ERROR)
 })
 
 test('a stream stays with its seller once anything but a known opening frame came, or the request is to blame', async (t) => {
@@ -10368,6 +10399,8 @@ test('a stream stays with its seller once anything but a known opening frame cam
     ['JSON a drop cut short', [OPENING_FRAME, 'data: {"choices":[{"delta":{"con'], { drop: true }],
     ['a request that is too long', [OPENING_FRAME, 'data: {"error":{"code":"context_length_exceeded","type":"server_error"}}\n\n']],
     ['an error of unknown cause', [OPENING_FRAME, 'data: {"error":{"message":"no"}}\n\n']],
+    ['an error the buyer\'s billing does not see', [OPENING_FRAME, 'event: error\rdata: upstream failed\r\r']],
+    ['usage only billing reads', [OPENING_FRAME, ' data: {"usage":{"prompt_tokens":1000}}\n\n', RELAY_ERROR]],
     ['a clean end', [OPENING_FRAME]],
     ['a pinned seller', [OPENING_FRAME, RELAY_ERROR], { headers: { 'x-antseed-pin-peer': 'a'.repeat(40) } }],
   ]
