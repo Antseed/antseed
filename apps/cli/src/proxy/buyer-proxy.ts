@@ -5116,7 +5116,7 @@ export class BuyerProxy {
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, context.trackedRequestIds, { parentRequestId: request.requestId })
-      const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation')
+      const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation', index + 1 < recommendations.length)
       if (result.done) return
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
@@ -5360,6 +5360,8 @@ export class BuyerProxy {
     trackedConversationId: string | null,
     /** `recommendation`: a routing service's pick, whose seller, if it names one, is pinned, but not by the user. */
     source: 'direct' | 'recommendation',
+    /** The router ranked another recommendation after this one. */
+    laterRecommendation = false,
   ): Promise<PeerDispatchResult> {
     // A chat switched while this request is in flight must keep the new route.
     const conversationPinAtRouting = trackedConversationId
@@ -5725,7 +5727,7 @@ export class BuyerProxy {
               freeOnly,
               routingConversationKey,
               extraAttempt: !comparisonUsed && remaining.length > 0,
-              hasFallback: !context.mayBeCharged && (unfunded ? remaining.some(servesUnfunded) : remaining.length > 0),
+              hasFallback: !context.mayBeCharged && (unfunded ? remaining.some(servesUnfunded) : remaining.length > 0 || laterRecommendation),
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
@@ -6050,7 +6052,11 @@ export class BuyerProxy {
       router,
       true,
       signal,
-      { routingConversationKey, teeBinding, freeOnly: isFreeOnlyPolicy(pinnedPolicy) },
+      {
+        routingConversationKey, teeBinding, freeOnly: isFreeOnlyPolicy(pinnedPolicy),
+        // Only a recommendation that names its seller carries this header here: a user's session pin stays hard.
+        hasFallback: laterRecommendation && !context.mayBeCharged && request.headers['x-antseed-pin-peer'] !== undefined,
+      },
     )
     trace?.noteAttemptResult(result, res.statusCode, Date.now())
     const interruption = result.done ? dispatchInterruption(result) : null

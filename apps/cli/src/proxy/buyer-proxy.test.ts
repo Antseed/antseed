@@ -540,8 +540,8 @@ function makeRoutingPeer(seed: string): PeerInfo {
   return peer
 }
 
-function makePinnedRouterFixture() {
-  const fixture = makeRankedRoutingFixture([200, 200, 200])
+function makePinnedRouterFixture(recommendations?: RouteRecommendation[]) {
+  const fixture = makeRankedRoutingFixture([200, 200, 200], recommendations)
   const routingPeer = makeRoutingPeer('d')
   const peers = [...fixture.peers, routingPeer]
   ;(fixture.proxy as any)._getPeers = async () => peers
@@ -7270,7 +7270,7 @@ function jsonResponse(requestId: string, statusCode: number, body: unknown) {
 
 const answer = (content = 'ok') => ({ choices: [{ message: { content }, finish_reason: 'stop' }] })
 const modelRequest = () => makeProxyRequest({ body: { model: 'gpt-5', messages: [] } })
-const sellerHealthOf = (proxy: BuyerProxy, peer: PeerInfo, now: number) => (proxy as any)._sellerHealth.stats(peer.peerId, (proxy as any)._healthServiceKey('gpt-5'), now)
+const sellerHealthOf = (proxy: BuyerProxy, peer: PeerInfo, now: number, service = 'gpt-5') => (proxy as any)._sellerHealth.stats(peer.peerId, (proxy as any)._healthServiceKey(service), now)
 
 /** The first-token times the proxy records for a seller (before seller health estimates anything from them). */
 function recordedFirstTokenMs(proxy: BuyerProxy): Array<SellerSuccessSample['firstTokenMs']> {
@@ -10401,6 +10401,52 @@ test('a broken stream stays with its seller when a seller of an earlier recommen
   const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [], stream: true } }))
   assert.deepEqual(routedAttempts(calls.requests).map(([, model]) => model), ['model-a', 'model-a', 'model-a', 'model-b'])
   assert.equal(res.body, OPENING_FRAME + RELAY_ERROR)
+})
+
+test('a stream that fails before any content goes to the router\'s next recommendation, but not from the user\'s pin or a seller that may charge', async (t) => {
+  const [a, b] = ['a', 'b'].map((seed) => seed.repeat(40)) as [string, string]
+  const exact = [{ serviceId: 'model-a', peerId: a }, { serviceId: 'model-b', peerId: b }]
+  const usage = 'data: {"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":0}}\n\n'
+  type Answer = string[] | 'drop' | SerializedHttpResponse
+  const broken = [OPENING_FRAME, RELAY_ERROR]
+  const second = [textChatStream('second')]
+  const unavailable = jsonResponse('r', 503, { error: { message: 'upstream unavailable' } })
+  // The sellers' answers in order, how many are asked, and the stream the client gets.
+  const cases: Array<[string, RouteRecommendation[], Answer[], number, string, { userPin?: boolean }?]> = [
+    ['an exact recommendation', exact, [broken, second], 2, second.join('')],
+    ['the last seller of a model-only recommendation', [{ serviceId: 'model-a' }, exact[1]!], [unavailable, unavailable, broken, second], 4, second.join('')],
+    ['the last recommendation keeps its stream', exact, [broken, broken], 2, broken.join('')],
+    ['usage was reported', exact, [[OPENING_FRAME, usage, RELAY_ERROR], second], 1, OPENING_FRAME + usage + RELAY_ERROR],
+    ['usage only billing reads', exact, [[OPENING_FRAME, ` ${usage}`, RELAY_ERROR], second], 1, `${OPENING_FRAME} ${usage}${RELAY_ERROR}`],
+    ['a dropped connection', exact, ['drop', second], 1, OPENING_FRAME],
+    ['an earlier recommendation answered empty', [{ serviceId: 'model-a' }, ...exact], [jsonResponse('r', 200, EMPTY_ANSWER), unavailable, unavailable, broken, second], 4, broken.join('')],
+    ['a seller the user pinned', [{ serviceId: 'model-a' }, exact[1]!], [broken, second], 1, broken.join(''), { userPin: true }],
+  ]
+  for (const [name, recommendations, answers, asked, body, options] of cases) await t.test(name, async () => {
+    // With a user pin the request names the router itself, so the router is asked although the session pins a seller.
+    const { proxy, calls, model } = options?.userPin ? makePinnedRouterFixture(recommendations) : { ...makeRankedRoutingFixture([], recommendations), model: 'antseed' }
+    if (options?.userPin) (proxy as any)._pinnedPeer = a
+    // Health fades with time.
+    const { now } = makeTestClock()
+    ;(proxy as any)._now = now
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+      const answer = answers[calls.requests.length]!
+      calls.requests.push({ peer, request })
+      if (answer === 'drop') return streamingSellerStub([OPENING_FRAME], undefined, { failAfterChunks: streamReset })(peer, request, callbacks)
+      return Array.isArray(answer) ? streamingSellerStub(answer)(peer, request, callbacks) : { ...answer, requestId: request.requestId }
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({ body: { model, messages: [{ role: 'user', content: 'Hello' }], stream: true } }))
+    assert.equal(calls.requests.length, asked)
+    assert.equal(calls.routing, 1)
+    assert.equal(res.statusCode, 200)
+    assert.equal(res.body, body)
+    const [last, previous] = calls.requests.slice(-2).reverse()
+    if (body === second.join('')) {
+      assert.deepEqual([last!.peer.peerId, res.headers['x-antseed-router-rank']], [b, '2'])
+      assert.notEqual(last!.request.requestId, previous!.request.requestId)
+      assert.equal(sellerHealthOf(proxy, previous!.peer, now(), 'model-a').failures, 1)
+    }
+  })
 })
 
 test('a stream stays with its seller once anything but a known opening frame came, or the request is to blame', async (t) => {
