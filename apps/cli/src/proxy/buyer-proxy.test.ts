@@ -8990,6 +8990,32 @@ test('a conversation with no session id stays on its seller through a loop of to
   }
 })
 
+test('a conversation with no session id is routed freely once it changes model or provider: its seller has no cache there', async () => {
+  const seller = (seed: string, prices: Record<string, Record<string, number>>): PeerInfo => {
+    const peer = makePeer(seed, Object.keys(prices))
+    peer.reputationScore = 80
+    const services = (models: Record<string, number>) => Object.fromEntries(Object.entries(models).map(([model, usd]) => [model, { inputUsdPerMillion: usd, outputUsdPerMillion: usd }]))
+    peer.providerPricing = Object.fromEntries(Object.entries(prices).map(([provider, models]) => [provider, { defaults: { inputUsdPerMillion: 20, outputUsdPerMillion: 20 }, services: services(models) }]))
+    peer.providerServiceApiProtocols = Object.fromEntries(Object.entries(prices).map(([provider, models]) => [provider, {
+      services: Object.fromEntries(Object.keys(models).map(model => [model, ['openai-chat-completions' as const]])),
+    }]))
+    return peer
+  }
+  // The first is cheaper on gpt-5 through openai, the second on everything else.
+  const first = seller('a', { openai: { 'gpt-5': 1, 'kimi-k3': 10 }, other: { 'gpt-5': 10 } })
+  const second = seller('b', { openai: { 'gpt-5': 10, 'kimi-k3': 1 }, other: { 'gpt-5': 1 } })
+  for (const [name, body, headers, expected] of [
+    ['the same model and provider', {}, {}, first],
+    ['another model', { model: 'kimi-k3' }, {}, second],
+    ['another provider', {}, { 'x-antseed-provider': 'other' }, second],
+  ] as const) {
+    const { forwarded, send } = makeSpreadingProxy({ random: () => 0, explorationRate: 0 }, [first, second])
+    await send({ messages: OPENING }, { ...SDK_HEADERS, 'x-antseed-provider': 'openai' })
+    await send({ messages: laterTurn(OPENING), ...body }, { ...SDK_HEADERS, 'x-antseed-provider': 'openai', ...headers })
+    assert.deepEqual(forwarded.map(entry => entry.peerId), [first.peerId, expected.peerId], name)
+  }
+})
+
 test('separate calls that share an opening keep spreading over sellers', async () => {
   const instruction = { role: 'user', content: 'Summarize the document.' }
   const batches: Record<string, (n: number) => unknown[]> = {
@@ -9030,7 +9056,7 @@ test('a conversation with no session id follows a failover, but not a seller tha
   statuses.set(cheap.peerId, 400)
   assert.equal((await send({ messages: laterTurn(OPENING, 2) })).statusCode, 400)
   assert.equal(forwarded.at(-1)?.peerId, cheap.peerId)
-  assert.equal([...(proxy as any)._derivedSessionAnswers.values()][0].peerId, pricier.peerId)
+  assert.ok([...(proxy as any)._derivedSessionAnswers.values()][0].route.startsWith(pricier.peerId))
 })
 
 test('a conversation with no session id leaves its seller while that seller is at its concurrency limit; named chats and a client preference do not', async () => {

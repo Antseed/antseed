@@ -664,7 +664,12 @@ function rateLimitRetryDelayMs(askedMs: number | null, retryIndex: number): numb
 }
 
 function rateLimitedSellerKey(buyerIdentity: string | undefined, peerId: string, provider: string, serviceId: string | null): string {
-  return `${buyerIdentity ?? ''}\u0000${peerId.toLowerCase()}\u0000${provider.toLowerCase()}\u0000${serviceId ?? ''}`
+  return `${buyerIdentity ?? ''}\u0000${sellerRouteKey(peerId, provider, serviceId)}`
+}
+
+/** One seller's service through one of its providers: where a prompt cache is. */
+function sellerRouteKey(peerId: string, provider: string, serviceId: string | null): string {
+  return `${peerId.toLowerCase()}\u0000${provider.toLowerCase()}\u0000${serviceId ?? ''}`
 }
 
 async function waitForRetry(delayMs: number, signal: AbortSignal): Promise<boolean> {
@@ -1617,8 +1622,8 @@ export class BuyerProxy {
   private readonly _conversations = new ConversationStore()
   /** Keys every session id this buyer derives, so no other buyer derives the same one. Never stored. */
   private readonly _sessionHashSecret = randomBytes(32)
-  /** By derived session id: the seller that last answered it, and the last `history` entry of the request it answered. Oldest answer first. */
-  private readonly _derivedSessionAnswers = new Map<string, { peerId: string; answered: string }>()
+  /** By derived session id: the route (`sellerRouteKey`) that last answered it, and the last `history` entry of the request it answered. Oldest answer first. */
+  private readonly _derivedSessionAnswers = new Map<string, { route: string; answered: string }>()
   /**
    * Wall-clock of the last model-request activity (dispatch or streamed
    * frame). Exposed on /_antseed/buyer-usage so the desktop pill can show a
@@ -2156,8 +2161,8 @@ export class BuyerProxy {
     requiredParameters: readonly string[]
     requestPolicy: RoutingPolicy | null
     preferredPeerId: string | null
-    /** The seller that answered the turn this request continues, for a client that named no session. Unlike `preferredPeerId`, it yields to an explicit order and at its concurrency limit. */
-    derivedPeerId?: string | null
+    /** The route (`sellerRouteKey`) that answered the turn this request continues, for a client that named no session. Unlike `preferredPeerId`, it yields to an explicit order and at the seller's concurrency limit. */
+    derivedRoute?: string | null
     /** Route preview: no random spreading or probing, so it shows the expected order. */
     deterministic?: boolean
     /** Stable key of the conversation, so all its turns go to the seller holding its prompt cache. */
@@ -2384,16 +2389,16 @@ export class BuyerProxy {
     // only where the buyer would spread, below its concurrency limit, and never
     // past a free seller when free ones go first.
     const derivedMayLead = (candidate: (typeof ranked)[number]): boolean => spreads && !isSaturated(candidate)
+      && sellerRouteKey(candidate.peerId, candidate.offer.provider, candidate.serviceId) === input.derivedRoute
       && !(orderingPolicy?.preferFreePeers && modelRouteTotalPrice(candidates[0]!) === 0 && modelRouteTotalPrice(candidate) !== 0)
-    const preferredPeerId = input.preferredPeerId ?? input.derivedPeerId
+    const preferredPeerId = input.preferredPeerId
     let conversationFirst = false
-    if (preferredPeerId && !findModelRoute(effectivePolicy, requestedService)) {
+    if ((preferredPeerId ?? input.derivedRoute) && !findModelRoute(effectivePolicy, requestedService)) {
       const preferredIndex = candidates.findIndex((candidate) => (
-        candidate.peer.peerId.toLowerCase() === preferredPeerId
+        (preferredPeerId ? candidate.peer.peerId.toLowerCase() === preferredPeerId : derivedMayLead(candidate))
         && !isCoolingDown(this._peerHealth.get(candidate.peer.peerId), now)
         && !healthOf(candidate).unhealthy
         && !isRateLimited(candidate)
-        && (input.preferredPeerId !== null || derivedMayLead(candidate))
       ))
       if (preferredIndex > 0) {
         const [preferred] = candidates.splice(preferredIndex, 1)
@@ -5357,11 +5362,11 @@ export class BuyerProxy {
     else res.once('finish', () => this._conversations.recordAnswer(conversationId, route))
   }
 
-  /** Remembers the seller that answered a derived session, so the next turn goes back to it. An error is no answer. */
-  private _recordDerivedSessionAnswer(session: DerivedSession | null, peerId: string, result: CompletedPeerDispatch, statusCode: number): void {
+  /** Remembers the route that answered a derived session, so the next turn goes back to it. An error is no answer. */
+  private _recordDerivedSessionAnswer(session: DerivedSession | null, route: string, result: CompletedPeerDispatch, statusCode: number): void {
     if (!session || !isDispatchAnswer(result, statusCode)) return
     this._derivedSessionAnswers.delete(session.id)
-    this._derivedSessionAnswers.set(session.id, { peerId: peerId.toLowerCase(), answered: session.history.at(-1)! })
+    this._derivedSessionAnswers.set(session.id, { route, answered: session.history.at(-1)! })
     if (this._derivedSessionAnswers.size > MAX_DERIVED_SESSIONS) {
       this._derivedSessionAnswers.delete(this._derivedSessionAnswers.keys().next().value!)
     }
@@ -5528,11 +5533,11 @@ export class BuyerProxy {
       // stay on one seller so its prompt cache keeps paying off.
       const affinityKey = routingConversationKey ?? promptCacheKey(serializedReq)
       // One the buyer derived a session for goes back to the seller that answered
-      // it last, but only when this request starts with exactly the messages that
-      // seller answered. Sharing an opening is no proof: a batch over one prompt
-      // or the same examples keeps spreading.
+      // it last, but only for the same service, and when this request starts with
+      // exactly the messages that seller answered. Sharing an opening is no proof:
+      // a batch over one prompt or the same examples keeps spreading.
       const derivedAnswer = derivedSession ? this._derivedSessionAnswers.get(derivedSession.id) : undefined
-      const derivedPeerId = derivedAnswer && derivedSession?.history.slice(0, -1).includes(derivedAnswer.answered) ? derivedAnswer.peerId : null
+      const derivedRoute = derivedAnswer && derivedSession?.history.slice(0, -1).includes(derivedAnswer.answered) ? derivedAnswer.route : null
       const shape = requestShape(serializedReq)
       const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({
         modelPeers: selection.candidatePeers,
@@ -5545,7 +5550,7 @@ export class BuyerProxy {
         requiredParameters: routeRequiredParameters,
         requestPolicy,
         preferredPeerId: preferredConversationPeerId,
-        derivedPeerId,
+        derivedRoute,
         affinityKey,
         ...(deterministic ? { deterministic } : {}),
       })
@@ -5794,7 +5799,7 @@ export class BuyerProxy {
             if (trackedConversationId && answered) {
               this._recordConversationRoute(res, trackedConversationId, `${selected.peer.peerId}@${selected.serviceId}`, conversationPinAtRouting, result)
             }
-            this._recordDerivedSessionAnswer(derivedSession, selected.peer.peerId, result, res.statusCode)
+            this._recordDerivedSessionAnswer(derivedSession, sellerRouteKey(selected.peer.peerId, selected.offer.provider, selected.serviceId), result, res.statusCode)
             return result
           }
           // Never retry a video on another seller: a create may already have
@@ -6089,7 +6094,7 @@ export class BuyerProxy {
     if (result.done && trackedConversationId && pinnedServiceId && (source === 'direct' || isDispatchAnswer(result, res.statusCode))) {
       this._recordConversationRoute(res, trackedConversationId, `${selectedPeer.peerId}@${pinnedServiceId}`, conversationPinAtRouting, result)
     }
-    if (result.done) this._recordDerivedSessionAnswer(derivedSession, selectedPeer.peerId, result, res.statusCode)
+    if (result.done && selectedPlan) this._recordDerivedSessionAnswer(derivedSession, sellerRouteKey(selectedPeer.peerId, selectedPlan.provider, pinnedServiceId), result, res.statusCode)
     // A pinned peer is never retried against another peer; the caller reports
     // any failure. Failures only the seller can cause still count against it.
     if (!result.done && !isBuyerFault(result) && this._attribution.isBuyerHealthy(this._now())) {
