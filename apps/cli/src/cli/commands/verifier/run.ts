@@ -354,7 +354,7 @@ export async function loadRunHandovers(input: {
   if (input.epochWindow.source !== 'onchain') return []
   let sources: V2ReportSource[]
   try {
-    sources = v2ReportSources(requiredV2Suite(input.config), BigInt(input.epochWindow.epoch), { dataDir: input.dataDir })
+    sources = await v2ReportSources(requiredV2Suite(input.config), BigInt(input.epochWindow.epoch), { dataDir: input.dataDir })
   } catch {
     return []
   }
@@ -514,7 +514,7 @@ export async function loadRunConfirmations(input: {
   if (!suite) return new Map()
   // A waiting KBF DIFF and a waiting billing FAULT each ask for a second auditor.
   const contracts: Array<Map<string, Map<string, ConfirmationTarget>>> = []
-  for (const source of v2ReportSources(suite, BigInt(input.epochWindow.epoch), { dataDir: input.dataDir })) contracts.push(await confirmationsFrom(source, input))
+  for (const source of await v2ReportSources(suite, BigInt(input.epochWindow.epoch), { dataDir: input.dataDir })) contracts.push(await confirmationsFrom(source, input))
   const merged = mergeConfirmationTargets(contracts)
   for (const [model, targets] of merged) {
     for (const { agentId, service, next } of targets.values()) {
@@ -1009,7 +1009,7 @@ export async function runVerifierRound(
             // The sources keep the auditor registry they are made with, so the live one is read first.
             await suite.refreshAuditorRegistry?.()
             const epochNumber = BigInt(epochWindow.epoch)
-            const sources = v2ReportSources(suite, epochNumber, { dataDir: globalOptions.dataDir })
+            const sources = await v2ReportSources(suite, epochNumber, { dataDir: globalOptions.dataDir })
             othersOpinions = await loadOthersOpinions(sources, me, epochNumber, epochWindow.startedAt)
           } catch (error) {
             // Going on without them would pay sellers another auditor already judged, whose results

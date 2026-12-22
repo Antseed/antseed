@@ -14,7 +14,7 @@ import type { ReportEvent } from './pending-confirmations.js'
 import { billingCheckFlags, modelCheckFlag, raisedBillingFlags } from './publish/projection.js'
 import { asServiceAudited, asServiceBillingAudited, billingReportEvent } from './publish/v2-common.js'
 import type { RecordedStatus } from './submission-delta.js'
-import { normalized } from './utils.js'
+import { asError, normalized } from './utils.js'
 
 /** Distinct checksummed addresses in ascending order: the model rotation's roster order. */
 export function sortRoster(roster: readonly string[]): string[] {
@@ -254,10 +254,31 @@ export function v2BillingSource(suite: VerificationV2Suite, epoch: bigint, optio
   }
 }
 
-/** The report sources of `epoch`: KBF V2's, then the billing audits' where they are configured. */
-export function v2ReportSources(suite: VerificationV2Suite, epoch: bigint, options?: { dataDir?: string | null }): V2ReportSource[] {
+/** The report sources of every configured contract, KBF V2's first, also one that is attached nowhere (`v2ReportSources`). */
+export function v2ConfiguredSources(suite: VerificationV2Suite, epoch: bigint, options?: { dataDir?: string | null }): V2ReportSource[] {
   const billing = v2BillingSource(suite, epoch, options)
   return [v2ReportSource(suite, epoch, options), ...(billing ? [billing] : [])]
+}
+
+/**
+ * Whether the billing audits take part in this epoch's work: configured and in a verification registry slot. Everything
+ * that plans a paid audit asks here, so a contract the owner took out asks for no stand-in, first look or confirmation.
+ * A check that fails counts as taken out: nothing is paid on a guess, and KBF V2 goes on without billing until the next run.
+ */
+async function billingTakesPart(suite: AuditorRegistrySuite): Promise<boolean> {
+  if (!suite.billing) return false
+  try {
+    return await suite.billingAttached?.() ?? true
+  } catch (error) {
+    console.warn(`Could not read whether the billing audits are attached (${asError(error).message}); this time only KBF V2 is planned for`)
+    return false
+  }
+}
+
+/** The report sources of `epoch` that take part now: KBF V2's, then the billing audits' while they are attached. */
+export async function v2ReportSources(suite: VerificationV2Suite, epoch: bigint, options?: { dataDir?: string | null }): Promise<V2ReportSource[]> {
+  const sources = v2ConfiguredSources(suite, epoch, options)
+  return sources.length === 1 || await billingTakesPart(suite) ? sources : sources.slice(0, 1)
 }
 
 /** The auditors that hold `role`, sorted: a contract's rotation roster (KBF V2's by default). */
@@ -266,14 +287,13 @@ export async function v2Roster(suite: Pick<VerificationV2Suite, 'auditorRegistry
 }
 
 /** What the auditor registry readers need of the suite: without `billing`, only the KBF role reports. */
-type AuditorRegistrySuite = Pick<VerificationV2Suite, 'auditorRegistry'> & Partial<Pick<VerificationV2Suite, 'refreshAuditorRegistry'>> & { billing?: unknown }
+type AuditorRegistrySuite = Pick<VerificationV2Suite, 'auditorRegistry'> & Partial<Pick<VerificationV2Suite, 'refreshAuditorRegistry'>> 
+  & Partial<Pick<VerificationV2Suite, 'billingAttached'>> & { billing?: unknown }
 
-/** The role each configured audit contract asks for, in `v2ReportSources` order. */
-const reportingRoles = (suite: AuditorRegistrySuite): number[] => (suite.billing ? [AUDITOR_ROLE.KBF, AUDITOR_ROLE.BILLING] : [AUDITOR_ROLE.KBF])
-
-/** The auditors that can report to each configured audit contract, in `v2ReportSources` order: whose first looks it takes. */
+/** The auditors that can report to each audit contract that takes part now, in `v2ReportSources` order: whose first looks it takes. */
 export async function v2Rosters(suite: AuditorRegistrySuite, epoch: bigint): Promise<string[][]> {
-  return Promise.all(reportingRoles(suite).map((role) => v2Roster(suite, epoch, role)))
+  const roles = await billingTakesPart(suite) ? [AUDITOR_ROLE.KBF, AUDITOR_ROLE.BILLING] : [AUDITOR_ROLE.KBF]
+  return Promise.all(roles.map((role) => v2Roster(suite, epoch, role)))
 }
 
 /** Those of `auditors` (the keys that reported this epoch) that no longer hold `role`: no work is given to them. */
@@ -285,8 +305,13 @@ export async function v2RevokedAuditors(
   return new Set(keys.filter((_, index) => !active[index]))
 }
 
-/** Whether `auditor` can still act this epoch for any configured audit contract: `verifier run`'s approval gate. */
+/**
+ * Whether `auditor` can still act this epoch for an audit contract that takes part now: `verifier run`'s approval gate.
+ * Without the KBF role a failed read is thrown, never taken for a removed auditor.
+ */
 export async function v2CanAct(suite: AuditorRegistrySuite, auditor: string, epoch: bigint): Promise<boolean> {
   await suite.refreshAuditorRegistry?.()
-  return (await Promise.all(reportingRoles(suite).map((role) => suite.auditorRegistry.canActAt(auditor, epoch, role)))).includes(true)
+  const holds = (role: number) => suite.auditorRegistry.canActAt(auditor, epoch, role)
+  if (await holds(AUDITOR_ROLE.KBF)) return true
+  return Boolean(suite.billing) && await holds(AUDITOR_ROLE.BILLING) && (await suite.billingAttached?.() ?? true)
 }

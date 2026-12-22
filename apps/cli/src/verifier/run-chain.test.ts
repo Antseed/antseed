@@ -60,7 +60,7 @@ test('the roster is the auditors holding the KBF role, sorted; one that reported
 
 test('KBF V2\'s is the one report source without the billing audits, and its events and statuses keep their check bits', async () => {
   const suite = fakeSuite({ events: [kbfEvent(A, VERIFIER_VERDICT.DIFF, 1 << 1, PAYOUT), kbfEvent(B, VERIFIER_VERDICT.SAME)] })
-  assert.deepEqual(v2ReportSources(suite, 9n).map((entry) => entry.label), ['KBF V2'])
+  assert.deepEqual((await v2ReportSources(suite, 9n)).map((entry) => entry.label), ['KBF V2'])
   const source = v2ReportSource(suite, 9n)
   assert.equal(source.label, 'KBF V2')
   const events = await source.queryServiceAudits(0, 'latest')
@@ -131,7 +131,7 @@ function billingSuite(submissions: Array<ReturnType<typeof billingSubmission>>, 
 
 test('the billing source reads the audited epoch\'s reports alone', async () => {
   const suite = billingSuite([billingSubmission(A, 9n, 1, INPUT | CLAIM, PAYOUT), billingSubmission(C, 8n, 2)])
-  assert.deepEqual(v2ReportSources(suite, 9n).map((source) => source.label), ['KBF V2', 'billing'])
+  assert.deepEqual((await v2ReportSources(suite, 9n)).map((source) => source.label), ['KBF V2', 'billing'])
   const billing = v2BillingSource(suite, 9n)!
   const events = await billing.queryServiceAudits(0, 'latest')
   // Only epoch 9's, with its payout address, as a DIFF on the checks that have a penalty: an observe-only bit asks nobody.
@@ -143,9 +143,9 @@ test('the billing source reads the audited epoch\'s reports alone', async () => 
 
 test('an epoch\'s first block is the one the boundaries contract recorded, and searched for only until it is', async () => {
   const suite = billingSuite([])
-  for (const source of v2ReportSources(suite, 9n)) assert.equal(await source.firstBlockAtOrAfter(0), 6, source.label)
+  for (const source of await v2ReportSources(suite, 9n)) assert.equal(await source.firstBlockAtOrAfter(0), 6, source.label)
   // Epoch 8 is not recorded: the search answers (block 5).
-  for (const source of v2ReportSources(suite, 8n)) assert.equal(await source.firstBlockAtOrAfter(0), 5, source.label)
+  for (const source of await v2ReportSources(suite, 8n)) assert.equal(await source.firstBlockAtOrAfter(0), 5, source.label)
 })
 
 test('a waiting billing FAULT asks a holder of the billing role with another payout address', async () => {
@@ -165,6 +165,19 @@ test('each contract\'s roster holds its own role, and the run\'s gate takes eith
   assert.deepEqual([await v2CanAct(suite, B, 9n), await v2CanAct(suite, C, 9n), await v2CanAct(suite, PAYOUT, 9n)], [true, true, false])
   assert.deepEqual([...await v2ReportSource(suite, 9n).revokedAuditors([A, B, C])], [C])
   assert.deepEqual([...await v2BillingSource(suite, 9n)!.revokedAuditors([A, B, C])], [B])
+})
+
+test('a billing contract the owner took out asks for no work: no source, no roster, no auditor of its role alone', async () => {
+  const suite = Object.assign(billingSuite([billingSubmission(A, 9n, 1)]), { billingAttached: async () => false })
+  assert.deepEqual((await v2ReportSources(suite, 9n)).map((source) => source.label), ['KBF V2'])
+  assert.deepEqual(await v2Rosters(suite, 9n), [[B, A]])
+  assert.deepEqual([await v2CanAct(suite, A, 9n), await v2CanAct(suite, B, 9n), await v2CanAct(suite, C, 9n)], [true, true, false])
+  // Unreadable: KBF V2 is planned for alone, and an auditor of the billing role alone is not taken for a removed one.
+  const unreadable = Object.assign(billingSuite([billingSubmission(A, 9n, 1)]), { billingAttached: async () => { throw new Error('rpc down') } })
+  assert.deepEqual((await v2ReportSources(unreadable, 9n)).map((source) => source.label), ['KBF V2'])
+  assert.deepEqual(await v2Rosters(unreadable, 9n), [[B, A]])
+  assert.equal(await v2CanAct(unreadable, A, 9n), true)
+  await assert.rejects(v2CanAct(unreadable, C, 9n), /rpc down/)
 })
 
 test('v2ReportSource caches scanned ranges and only rescans the reorg tail on subsequent reads', async () => {

@@ -364,6 +364,25 @@ describe('VerificationV2Suite with the optional modules', () => {
     await expect(stubbedSuite(wired(), ALL_ADDRESSES).suite.billingAttached()).resolves.toBe(true);
     await expect(stubbedSuite(wired()).suite.billingAttached()).resolves.toBe(false);
   });
+
+  it.each<[string, (answers: Answers) => void]>([
+    ['auditor registry', (a) => { a.billingAudits.auditorRegistry = [OTHER]; }],
+    ['identity registry', (a) => { a.billingAudits.identityRegistry = [OTHER]; }],
+    ['role', (a) => { a.billingAudits.requiredRole = [AUDITOR_ROLE.KBF]; }],
+  ])('a billing module out of the registry stops nothing with another %s; put back, it has to match', async (_name, change) => {
+    const answers = wired();
+    change(answers);
+    const { suite, call } = stubbedSuite(answers, ALL_ADDRESSES);
+    const answer = call.getMockImplementation()!;
+    call.mockImplementation(async (tx) => {
+      const parsed = String(tx.to) === ADDRESSES.verificationRegistry ? IFACES.verificationRegistry.parseTransaction({ data: tx.data! }) : null;
+      return !parsed?.args.toArray().includes(MODULES.billingAudits)
+        ? answer(tx)
+        : IFACES.verificationRegistry.encodeFunctionResult(parsed.fragment, [0]);
+    });
+    await expect(suite.assertWiring()).resolves.toBeUndefined();
+    await expect(stubbedSuite(answers, ALL_ADDRESSES).suite.assertWiring()).rejects.toThrow(/billing\./);
+  });
 });
 
 describe('BillingAuditsClient', () => {

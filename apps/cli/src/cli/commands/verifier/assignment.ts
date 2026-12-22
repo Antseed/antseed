@@ -46,7 +46,7 @@ export function registerVerifierAssignmentCommand(verifier: Command): void {
       const first = options.epoch === undefined ? BigInt(resolved.window.epoch) : BigInt(options.epoch.trim())
       const availableModels = configuredVerifierModels(config.verifier)
       // The auditor registry keeps no past epochs: every epoch shown rotates over the auditors approved now, as `verifier run` does.
-      const sources = v2ReportSources(suite, BigInt(resolved.window.epoch), { dataDir: globalOptions.dataDir })
+      const sources = await v2ReportSources(suite, BigInt(resolved.window.epoch), { dataDir: globalOptions.dataDir })
       const rosters = await v2Rosters(suite, first)
       const noAuditors = rosters.flat().length === 0
       // Stand-ins exist only in the current epoch: they follow this epoch's audits and how far it has come.
@@ -69,7 +69,7 @@ export function registerVerifierAssignmentCommand(verifier: Command): void {
             auditors,
             epoch: window.epoch,
             availableModels,
-            audits: audits[index]!,
+            audits: audits[index] ?? [],
             epochStartedAt: window.startedAt,
             epochEndsAt: window.endsAt,
             now,

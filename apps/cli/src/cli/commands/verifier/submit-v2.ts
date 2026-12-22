@@ -26,7 +26,7 @@ import { prepareKbfV2, recheckKbfV2, sendKbfV2 } from '../../../verifier/publish
 import { confirmationTurns, moduleGuards } from '../../../verifier/publish/module-guards.js'
 import { projectBilling, projectModel } from '../../../verifier/publish/projection.js'
 import type { DroppedRow, ModuleGuards } from '../../../verifier/publish/v2-common.js'
-import { v2ReportSources, type V2ReportSource } from '../../../verifier/run-chain.js'
+import { v2ConfiguredSources, type V2ReportSource } from '../../../verifier/run-chain.js'
 import { isLocalUrl } from '../../../verifier/test-publication.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { requireCryptoConfig } from '../../payment-utils.js'
@@ -381,7 +381,9 @@ async function prepareEpoch(input: SubmitV2Input, of: {
   const { manifest, runIds } = submission
   const { epoch } = window
   const secondsLeftInEpoch = window.endsAt - await chainNow(suite.provider)
-  const sources = v2ReportSources(suite, epoch, { dataDir: input.dataDir ?? null })
+  // Read once: a billing contract the owner took out neither holds nor sends anything, and a failed read stops billing alone.
+  const billingAttached = suite.billing === null ? false : await suite.billingAttached().catch((error: unknown) => asError(error))
+  const sources = v2ConfiguredSources(suite, epoch, { dataDir: input.dataDir ?? null })
   const kbfSource = sources[0]!
   // Read once per contract for the preparation; every send reads them again (`recheckKbfV2`, `recheckBilling`).
   const firstReports = new Map<V2ReportSource, Promise<ModuleReports>>()
@@ -400,7 +402,8 @@ async function prepareEpoch(input: SubmitV2Input, of: {
   }
   // A model whose started confirmations wait to be audited again is held for them, on every contract: its evidence would
   // publish the questions they are asked again. Only for a report whose confirmer this auditor still is and that is not
-  // settled. Unreadable, every waiting confirmation holds. Nothing is read while none waits.
+  // settled. Unreadable, every waiting confirmation holds, but billing reports hold nothing then: KBF V2 never waits for a
+  // failing billing read. A contract that takes nothing from this auditor is not asked. Nothing is read while none waits.
   const holdsFor = (stillMine: Parameters<typeof confirmationsHoldingSubmit>[0]['stillMine']) => confirmationsHoldingSubmit({
     state: epochState, secondsLeftInEpoch, stillMine, timing: input.testTiming,
   })
@@ -409,7 +412,14 @@ async function prepareEpoch(input: SubmitV2Input, of: {
     try {
       const turns = new Set<string>()
       for (const source of sources) {
-        for (const key of confirmationTurns(await dropSettledConfirmations((await reportsOnce(source)).pending, source, epoch))) turns.add(key)
+        const billing = source.label === 'billing'
+        if (billing ? billingAttached !== true : billingOnly) continue
+        try {
+          for (const key of confirmationTurns(await dropSettledConfirmations((await reportsOnce(source)).pending, source, epoch))) turns.add(key)
+        } catch (error) {
+          if (!billing || billingOnly) throw error
+          console.warn(chalk.yellow(`Could not read which billing confirmations are still this auditor's: ${asError(error).message}; they hold no model this time`))
+        }
       }
       confirmationHolds = holdsFor((cell) => turns.has(confirmationTurnKey(cell) ?? ''))
     } catch (error) {
@@ -535,7 +545,8 @@ async function prepareEpoch(input: SubmitV2Input, of: {
         console.log(chalk.dim(`billing: ${address} has no billing role in epoch ${epoch}; no billing audit is sent for it`))
         continue
       }
-      if (!await suite.billingAttached()) {
+      if (billingAttached instanceof Error) throw billingAttached
+      if (!billingAttached) {
         console.log(chalk.yellow('billing: the billing audits are in no verification registry slot now; no billing audit is sent'))
         continue
       }

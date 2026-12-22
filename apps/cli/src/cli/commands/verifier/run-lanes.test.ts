@@ -139,6 +139,10 @@ interface Scenario {
   firstChecks?: string[]
   /** The billing audits are configured, and the same sellers' FAULT waits there too: on `service` (the model's own name when unset). */
   billingWaits?: { service?: string; firstChecks: string[]; firstReportedAt: number }
+  /** The billing audits are configured, but in no verification registry slot. */
+  billingDetached?: boolean
+  /** The roles the auditor holds on the auditor registry; every role when unset. */
+  roles?: number[]
   /** For each audit, the report it was made to confirm. */
   confirmed: Array<{ service: string; checks: string[]; reportedAt: number | undefined } | null>
   /** Run the auditor's assigned models (no `--all`); the auditor is the only one on the auditor registry. */
@@ -206,26 +210,27 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
       provider: { getBlock: async () => null },
       addresses: {
         kbfAuditsV2: '0x2222222222222222222222222222222222222222',
-        ...(scenario.billingWaits ? { billingAudits: '0x3333333333333333333333333333333333333333' } : {}),
+        ...(scenario.billingWaits || scenario.billingDetached ? { billingAudits: '0x3333333333333333333333333333333333333333' } : {}),
       },
       assertWiring: async () => {
         if (scenario.kbfDetached) throw new Error('kbfAuditsV2 is in no verification registry slot')
       },
       assertRewardsWiring: async () => {},
+      billingAttached: async () => !scenario.billingDetached,
       firstBlockAtOrAfter: async () => 1n,
       registry: {
         latestBlockNumber: async () => 20n,
         moduleSlotPlusOne: async () => (scenario.kbfDetached ? 0 : 1),
       },
       auditorRegistry: {
-        auditorsAt: async () => [AUDITOR],
-        canActAt: async () => {
+        auditorsAt: async (_epoch: bigint, role: number) => (scenario.roles?.includes(role) === false ? [] : [AUDITOR]),
+        canActAt: async (_auditor: string, _epoch: bigint, role: number) => {
           scenario.approvalReads += 1
-          return scenario.approved()
+          return scenario.roles?.includes(role) === false ? false : scenario.approved()
         },
         payoutOfAt: async (auditor: string) => auditor,
       },
-      billing: !scenario.billingWaits ? null : {
+      billing: !scenario.billingWaits && !scenario.billingDetached ? null : {
         requiredFaultReports: async () => 2,
         deploymentBlock: 0,
         observeChecks: async () => 0,
@@ -1286,6 +1291,26 @@ test('a seller waiting on a KBF V2 and a billing confirmation is audited once fo
   assert.equal(scenario.confirmed.length, 1, scenario.log.join('\n'))
   // Both contracts' checks, as of the later of the two reports, so the material is fresh for each.
   assert.deepEqual([scenario.confirmed[0]!.service, [...scenario.confirmed[0]!.checks].sort(), scenario.confirmed[0]!.reportedAt], ['model-a', ['input-overhead', 'kbf'], billingAt])
+}))
+
+test('a billing contract the owner took out asks for no confirmation, and an auditor of its role alone pays nobody', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const peer = 'aa'.repeat(20)
+  const [kbfAt, billingAt] = [nowSeconds - 10_800, nowSeconds - 7_200]
+  scenario.snapshots = [snapshot([{ ...seller(peer, ['model-a']), onChainAgentId: 5 } as PeerInfo])]
+  scenario.confirmations = [{ model: 'model-a', agentId: '5' }]
+  scenario.confirmationsWaitOnDiff = true
+  scenario.firstReportedAt = kbfAt
+  scenario.billingWaits = { firstChecks: ['input-overhead'], firstReportedAt: billingAt }
+  scenario.billingDetached = true
+  scenario.firstResult = passedConfirmation
+  await scenario.run({ peer, confirm: true })
+  assert.deepEqual(scenario.confirmed, [{ service: 'model-a', checks: ['kbf'], reportedAt: kbfAt }], 'KBF V2 goes on with its own report')
+  // The billing role (4) alone: while the contract is out, the assigned run stops before anything is built or paid.
+  scenario.log.length = 0
+  scenario.assigned = true
+  scenario.roles = [4]
+  await assert.rejects(scenario.run(), /not an approved auditor|was taken out/)
+  assert.deepEqual(scenario.log, [])
 }))
 
 test('a KBF V2 confirmation already made never keeps the same seller\'s billing confirmation on another service waiting', LANE_TIMEOUT, () => withScenario(async (scenario) => {

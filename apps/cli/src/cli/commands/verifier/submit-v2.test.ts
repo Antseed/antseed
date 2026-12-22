@@ -389,6 +389,31 @@ test('a model is held while a confirmation of it, still this auditor\'s turn, wa
   }
 })
 
+test('billing reports hold KBF V2\'s results only while the billing audits are attached and readable', async (t) => {
+  const roster = async () => {
+    const fixture = await waitingConfirmationFixture(t)
+    return { fixture, roster: [OTHER_AUDITOR, fixture.auditor.address] }
+  }
+  // The other auditor's FAULT on seller 2 waits for this auditor, and nothing on KBF V2.
+  const waiting = () => [billingEvent(OTHER_AUDITOR, { agentId: 2n, modelHash: modelHash(WAITING_MODEL), serviceHash: serviceHash(WAITING_MODEL), transactionHash: FIRST_TX })]
+  const modelEvents = [{
+    modelHash: modelHash(WAITING_MODEL), auditor: OTHER_AUDITOR, epoch: 7n, evidenceHash: '0x' + '00'.repeat(32), evidenceUri: 'ipfs://example', resultCount: 1,
+    blockNumber: 15, logIndex: 2, transactionHash: FIRST_TX,
+  } as ModelAuditedEvent]
+  const sent = async (billing: MockBilling) => {
+    const { fixture, roster: auditors } = await roster()
+    const mock = mockV2Suite({ epoch: 7n, roster: auditors, billing: { modelEvents, ...billing } })
+    const { lines } = await captured(() => submitFixture(fixture, mock.suite).catch((error: Error) => error))
+    return { kbf: mock.calls.length, lines: lines.join('\n') }
+  }
+  assert.equal((await sent({ serviceEvents: waiting })).kbf, 0, 'attached: the model waits for its billing confirmation')
+  assert.equal((await sent({ serviceEvents: waiting, attached: () => false })).kbf, 1, 'taken out')
+  const unreadable = await sent({ serviceEvents: () => { throw new Error('billing rpc down') } })
+  assert.equal(unreadable.kbf, 1, 'unreadable')
+  assert.match(unreadable.lines, /Could not read which billing confirmations are still this auditor's/)
+  assert.equal((await sent({ serviceEvents: waiting, attached: () => { throw new Error('registry rpc down') } })).kbf, 1, 'unknown whether attached')
+})
+
 test('an audit reported this epoch is not sent again, and goes out on the same evidence once a revocation dropped it', async (t) => {
   const fixture = await prepareFixtureRun(t, '7')
   const first = mockV2Suite({ epoch: 7n })
