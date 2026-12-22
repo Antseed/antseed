@@ -91,6 +91,18 @@ function countUnits(usage: UnitBillingUsage | undefined, unit: UnitBillingUnitV1
   return BigInt(Math.max(0, Math.floor(usage?.units[unit] ?? 0)));
 }
 
+/** How many parts of a claim are rounded apart: two when the buyer's own record of the answer has a cost for both tokens and units. */
+function claimRoundedParts(
+  billing: BuyerRequestBillingEntry | undefined,
+  own: DeliveredResponse['usage'],
+  pricing: ServicePricing | null,
+): bigint {
+  if (!billing?.unitModel || !own?.unitUsage || !pricing) return 1n;
+  // Doubled to include a cost of half a base unit, which can round to 0 here and to 1 at the seller.
+  const doubled = { inputTokens: 2n * own.inputTokens, cachedInputTokens: 2n * own.cachedInputTokens, outputTokens: 2n * own.outputTokens };
+  return computeUsageCostUsdc(doubled, pricing) > 0n && evaluateUnitBilling(billing.unitModel, billing.context, own.unitUsage) > 0n ? 2n : 1n;
+}
+
 function validateUnitNormalizedCost(
   model: UnitBillingModelV1,
   context: UnitBillingContext,
@@ -2161,6 +2173,7 @@ export class BuyerPaymentManager {
     let estimatedOutputTokens: bigint;
     let estimatedCachedInputTokens = 0n;
     let byteEstimatedTokens = false;
+    let hasPrice = true;
     let buyerEstimatedRequestCost: bigint;
 
     const requestBilling = responseStats.requestId != null
@@ -2200,6 +2213,7 @@ export class BuyerPaymentManager {
       // (a worker's at the request's own pricing, as NeedAuth checks it).
       const pricing = (workerUsage ? requestBilling?.tokenPricing : undefined)
         ?? this.getSessionPricing(sellerPeerId, responseStats.service);
+      hasPrice = pricing != null;
       if (pricing) {
         const cost = computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(cachedInputTokens));
         buyerEstimatedRequestCost = cost;
@@ -2219,6 +2233,7 @@ export class BuyerPaymentManager {
       // Fall back to byte-based estimation
       byteEstimatedTokens = true;
       const estimate = this._estimateResponseCost(sellerPeerId, responseStats.inputBytes, responseStats.outputBytes, responseStats.service);
+      hasPrice = estimate != null;
       estimatedInputTokens = estimate ? BigInt(estimate.inputTokens) : 0n;
       estimatedOutputTokens = estimate ? BigInt(estimate.outputTokens) : 0n;
       // No price: the claim counts, as above.
@@ -2250,9 +2265,10 @@ export class BuyerPaymentManager {
 
     // The cost of this response: the seller's claim, so the buyer never
     // underpays by a rounding difference, up to what the buyer's estimate allows.
+    // Without a price there is no estimate to compare: the cost is what was set above.
     const claim = responseStats.sellerClaimedCost ?? 0n;
     let responseCost = buyerEstimatedRequestCost;
-    if (claim > 0n) {
+    if (claim > 0n && hasPrice) {
       const maxAcceptable = byteEstimatedTokens
         ? BigInt(Math.ceil(Number(buyerEstimatedRequestCost) * this._costTolerance))
         : maxAcceptableClaim(buyerEstimatedRequestCost, this._costToleranceFor(requestBilling));
@@ -2561,13 +2577,10 @@ export class BuyerPaymentManager {
     const reportedOutputTokens = BigInt(payload.outputTokens ?? '0');
 
     const unitBillingModel = requestBilling?.unitModel;
-    // Tokens and units are rounded apart: two parts when the buyer's own record of the answer has a cost for both.
-    // The token counts are doubled to include a cost of half a base unit, which can round to 0 here and to 1 at the seller.
-    const own = record?.usage;
-    const ownPricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
-    const roundedParts = requestBilling?.unitModel && own?.unitUsage && ownPricing
-      && computeUsageCostUsdc({ inputTokens: 2n * own.inputTokens, cachedInputTokens: 2n * own.cachedInputTokens, outputTokens: 2n * own.outputTokens }, ownPricing) > 0n
-      && evaluateUnitBilling(requestBilling.unitModel, requestBilling.context, own.unitUsage) > 0n ? 2n : 1n;
+    // Use the buyer's own knowledge of which service it requested, not the seller's claim.
+    // A malicious seller could set service to a more expensive model to inflate the ceiling.
+    const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
+    const roundedParts = claimRoundedParts(requestBilling, record?.usage, pricing);
 
     // Validate the seller's claimed cost if reported
     if (payload.billingUsage) {
@@ -2581,7 +2594,6 @@ export class BuyerPaymentManager {
         const freshIn = sellerFreshExplicit ?? (reportedCachedInputTokens > 0n
           ? BigInt(Math.max(0, Number(reportedInputTokens) - Number(reportedCachedInputTokens)))
           : reportedInputTokens);
-        const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
         const tokenEstimate = pricing
           ? computeCostUsdc(Number(freshIn), Number(reportedOutputTokens), pricing, Number(reportedCachedInputTokens))
           : 0n;
@@ -2603,7 +2615,9 @@ export class BuyerPaymentManager {
           const observedUnitUsage = requestBilling.observedUnitUsage;
           // Rounding in the token part is not a unit cost: a large token cost
           // would otherwise put an honest claim above the units' own allowance.
-          const tokenCostWithRounding = maxAcceptableClaim(tokenEstimate, 1, roundedParts) || roundedParts - 1n;
+          const tokenCostWithRounding = tokenEstimate > 0n
+            ? maxAcceptableClaim(tokenEstimate, 1, roundedParts)
+            : roundedParts - 1n; // Of two parts, the token one can round up from zero.
           const claimedUnitCost = sellerTotalCost > tokenCostWithRounding
             ? sellerTotalCost - tokenCostWithRounding
             : 0n;
@@ -2658,9 +2672,6 @@ export class BuyerPaymentManager {
         ? BigInt(payload.freshInputTokens)
         : null;
 
-      // Use the buyer's own knowledge of which service it requested, not the seller's claim.
-      // A malicious seller could set service to a more expensive model to inflate the ceiling.
-      const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
       if (pricing && sellerCost > 0n) {
         const freshIn = sellerFreshExplicit ?? (sellerCached > 0n
           ? BigInt(Math.max(0, Number(sellerIn) - Number(sellerCached)))
