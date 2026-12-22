@@ -113,7 +113,10 @@ export function preferFreshestResultPerPeer(results: LookupResult[]): LookupResu
 export class PeerLookup {
   private readonly config: LookupConfig;
   private nextSubnetStart = 0;
-  /** When a sweep last found no one but dropped validly signed metadata only for its timestamp. */
+  /**
+   * When a sweep last found no one but dropped validly signed metadata only for its timestamp.
+   * On the monotonic clock: the wall clock is the one in doubt, and correcting it must not stretch the hint.
+   */
   private _clockSkewSeenAt: number | null = null;
 
   constructor(config: LookupConfig) {
@@ -174,11 +177,12 @@ export class PeerLookup {
    * announcement it was drawn from would be stale anyway.
    */
   get clockSkewSuspected(): boolean {
-    if (this._clockSkewSeenAt === null) return false;
-    const maxAgeMs = Number.isFinite(this.config.maxAnnouncementAgeMs)
-      ? Math.max(0, this.config.maxAnnouncementAgeMs)
-      : DEFAULT_LOOKUP_CONFIG.maxAnnouncementAgeMs;
-    return Date.now() - this._clockSkewSeenAt <= maxAgeMs;
+    return this._clockSkewSeenAt !== null && performance.now() - this._clockSkewSeenAt <= this._maxAnnouncementAgeMs;
+  }
+
+  private get _maxAnnouncementAgeMs(): number {
+    const age = this.config.maxAnnouncementAgeMs;
+    return Number.isFinite(age) ? Math.max(0, age) : DEFAULT_LOOKUP_CONFIG.maxAnnouncementAgeMs;
   }
 
   private async findAllWithDhtBudget(
@@ -307,7 +311,7 @@ export class PeerLookup {
       return;
     }
     if (stats.timestampRejected > 0) {
-      this._clockSkewSeenAt = Date.now();
+      this._clockSkewSeenAt = performance.now();
       debugWarn(
         `[PeerLookup] Sweep found no usable sellers and dropped ${stats.timestampRejected} validly signed `
         + `announcement(s) only for their timestamp: check that this machine's clock is synchronized`,
@@ -506,9 +510,7 @@ export class PeerLookup {
         ? clientNowMs - metadata.timestamp
         : Number.NaN
     );
-    const maxAgeMs = Number.isFinite(this.config.maxAnnouncementAgeMs)
-      ? Math.max(0, this.config.maxAnnouncementAgeMs)
-      : DEFAULT_LOOKUP_CONFIG.maxAnnouncementAgeMs;
+    const maxAgeMs = this._maxAnnouncementAgeMs;
     const maxClockSkewMs = Number.isFinite(this.config.maxClientServerClockSkewMs)
       ? Math.max(0, this.config.maxClientServerClockSkewMs)
       : DEFAULT_LOOKUP_CONFIG.maxClientServerClockSkewMs;

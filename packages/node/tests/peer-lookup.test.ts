@@ -604,26 +604,27 @@ describe('PeerLookup metadata freshness', () => {
     expect(results).toEqual([]);
   });
 
-  it('suspects clock skew after a sweep drops signed metadata only for its timestamp, until a seller is accepted', async () => {
-    vi.useFakeTimers();
-    // The buyer's clock is an hour behind the seller, which signed its announcement just now.
+  /** A buyer whose clock is an hour behind a seller that signed its announcement just now. */
+  function setupSkewedDiscovery(endpoint: PeerEndpoint) {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
     const sellerNowMs = new Date('2026-06-01T12:00:00.000Z').getTime();
     vi.setSystemTime(sellerNowMs - 60 * 60 * 1000);
-
     const wallet = Wallet.createRandom();
     const serve = (body: string, status = 200) => vi.stubGlobal('fetch', vi.fn(async () => new Response(body, {
       status,
       headers: { 'content-type': 'application/json' },
     })));
     serve(JSON.stringify(buildSignedMetadata(wallet, { timestamp: sellerNowMs })));
-    const endpoint: PeerEndpoint = { host: '203.0.113.13', port: 6882 };
     const peerLookup = new PeerLookup({
       ...DEFAULT_LOOKUP_CONFIG,
       dht: { lookup: vi.fn(async () => [endpoint]) } as unknown as DHTNode,
       metadataResolver: new HttpMetadataResolver({ timeoutMs: 1_000, failureCooldownMs: 0 }),
-      requireValidSignature: true,
-      allowStaleMetadata: false,
     });
+    return { peerLookup, serve, wallet };
+  }
+
+  it('suspects clock skew after a sweep drops signed metadata only for its timestamp, until a seller is accepted', async () => {
+    const { peerLookup, serve, wallet } = setupSkewedDiscovery({ host: '203.0.113.13', port: 6882 });
     expect(peerLookup.clockSkewSuspected).toBe(false);
 
     expect(await peerLookup.findAll()).toEqual([]);
@@ -641,25 +642,19 @@ describe('PeerLookup metadata freshness', () => {
     expect(peerLookup.clockSkewSuspected).toBe(false);
   });
 
-  it('lets clock-skew evidence lapse after the announcement age limit', async () => {
-    vi.useFakeTimers();
-    const sellerNowMs = new Date('2026-06-01T12:00:00.000Z').getTime();
-    vi.setSystemTime(sellerNowMs - 60 * 60 * 1000);
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(
-      JSON.stringify(buildSignedMetadata(Wallet.createRandom(), { timestamp: sellerNowMs })),
-      { status: 200, headers: { 'content-type': 'application/json' } },
-    )));
-    const peerLookup = new PeerLookup({
-      ...DEFAULT_LOOKUP_CONFIG,
-      dht: { lookup: vi.fn(async () => [{ host: '203.0.113.14', port: 6882 }]) } as unknown as DHTNode,
-      metadataResolver: new HttpMetadataResolver({ timeoutMs: 1_000, failureCooldownMs: 0 }),
-      requireValidSignature: true,
-      allowStaleMetadata: false,
-    });
+  it.each([
+    ['is left alone', 0],
+    ['is set back an hour', -60 * 60 * 1000],
+    ['is set forward an hour', 60 * 60 * 1000],
+  ])('lets clock-skew evidence lapse after the announcement age limit when the wall clock %s', async (_case, wallClockChangeMs) => {
+    const { peerLookup } = setupSkewedDiscovery({ host: '203.0.113.14', port: 6882 });
     await peerLookup.findAll();
+    vi.setSystemTime(Date.now() + wallClockChangeMs);
     expect(peerLookup.clockSkewSuspected).toBe(true);
 
-    vi.setSystemTime(Date.now() + DEFAULT_LOOKUP_CONFIG.maxAnnouncementAgeMs + 1);
+    vi.advanceTimersByTime(DEFAULT_LOOKUP_CONFIG.maxAnnouncementAgeMs);
+    expect(peerLookup.clockSkewSuspected).toBe(true);
+    vi.advanceTimersByTime(1);
     expect(peerLookup.clockSkewSuspected).toBe(false);
   });
 
