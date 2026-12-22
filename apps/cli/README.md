@@ -344,7 +344,7 @@ On SIGINT or SIGTERM, and on a restart from the seller dashboard, the seller:
 
 1. stops advertising, opens no new payment channel, and answers new requests, and ones still waiting on a payment, with 503 `seller_shutting_down`;
 2. lets running requests finish;
-3. collects the final payment authorizations: up to 5 seconds for each connected buyer to sign, and longer for one already signed that waits for a top-up to be mined;
+3. collects the final payment authorizations: up to 5 seconds for each connected buyer to sign, and up to 5 more for payments already signed that wait for a top-up to be mined;
 4. sends what is still buffered, then closes connections and stops.
 
 Steps 2 to 4 share one time limit, 60 seconds by default:

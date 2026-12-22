@@ -233,9 +233,23 @@ describe('SellerPaymentManager', () => {
     }
   });
 
-  it('waits during drain for an auth parked behind a mining top-up, also when its buyer has left', async () => {
+  it('waits briefly during drain for an auth parked behind a mining top-up, also when its buyer has left', async () => {
     const channelId = makeChannelId(76);
     await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);
+    vi.useFakeTimers();
+    try {
+      (manager as any)._overCeilingAuths.set(channelId, new Set([new Promise<void>(() => {})]));
+      let gaveUp = false;
+      const stuck = manager.drainPendingPayments(60_000, () => false).then(() => { gaveUp = true; });
+      await vi.advanceTimersByTimeAsync(4_900);
+      expect(gaveUp).toBe(false);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(gaveUp).toBe(true);
+      await stuck;
+    } finally {
+      vi.useRealTimers();
+    }
+
     let land!: () => void;
     (manager as any)._overCeilingAuths.set(channelId, new Set([new Promise<void>((resolve) => { land = resolve; })
       .finally(() => (manager as any)._overCeilingAuths.delete(channelId))]));

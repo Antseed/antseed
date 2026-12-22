@@ -3675,9 +3675,10 @@ export class SellerPaymentManager {
 
   /**
    * Shutdown drain, within `timeoutMs`: give each connected buyer the usual
-   * catch-up time to sign for the work already served, then let the
-   * SpendingAuths parked behind a mining top-up be judged. Those are waited for
-   * even when their buyer has left: they are signed payments held only in memory.
+   * catch-up time to sign for the work already served, then give the
+   * SpendingAuths parked behind a mining top-up as long again, even when their
+   * buyer has left: they are signed payments held only in memory. A top-up that
+   * takes longer is resubmitted on the next start, and the buyer is asked again.
    */
   async drainPendingPayments(timeoutMs: number, isBuyerConnected: (peerId: string) => boolean = () => true): Promise<void> {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -3690,7 +3691,7 @@ export class SellerPaymentManager {
           await this.awaitAcceptedAtLeast(sessionId, this.getCumulativeSpend(sessionId), Math.min(CLOSE_CATCH_UP_WAIT_MS, remaining()));
           await this.waitForPendingAuths(peerId);
         }
-        await this._waitForOverCeilingAuths(sessionId, remaining());
+        await this._waitForOverCeilingAuths(sessionId, Math.min(CLOSE_CATCH_UP_WAIT_MS, remaining()));
       }));
       return true;
     };
