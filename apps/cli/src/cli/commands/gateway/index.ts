@@ -119,6 +119,11 @@ export function registerGatewayCommands(program: Command): void {
       console.log(chalk.dim(`${runtime.store.countActiveKeys()} active key(s). Manage them in the console or with \`antseed gateway key …\`.`))
       printConsoleInfo(runtime, `${publicUrl ?? `http://localhost:${runtime.port}`}/console`)
       if (topup) console.log(chalk.dim(`x402 top-ups: POST /v1/key/topup, settled by ${topup.facilitatorUrl}`))
+      if (x402Requests) {
+        console.log(runtime.store.getKey(x402Requests.keyId)?.status === 'active'
+          ? chalk.dim(`x402 requests: ${Object.keys(x402Requests.prices).join(', ')} sold without an API key, settled by ${x402Requests.facilitator}`)
+          : chalk.yellow(`x402 requests are refused: "${x402Requests.keyId}" is not the ID of an active key`))
+      }
       const exposure = detectExposure({ publicUrl, listenHost: options.host, host: detectHostFacts() })
       if (exposure.mode === 'local') {
         console.log(chalk.dim('Only this computer can reach this gateway. To serve a team, move it to a server: antseed gateway export --out antseed-gateway.bundle'))

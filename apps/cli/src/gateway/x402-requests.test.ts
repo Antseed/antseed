@@ -632,7 +632,9 @@ test('readX402Requests names what is wrong with its file', () => {
     assert.deepEqual(read(FILE).prices, { 'deepseek-v4-flash': 10_000, 'glm-5': 50_000 })
     assert.throws(() => read({ ...FILE, network: 'eip155:8453' }), /x402-requests\.json.*network/s)
     assert.throws(() => read({ ...FILE, payto: 'operator' }), /payto/)
+    assert.throws(() => read({ ...FILE, payTo: '<your Canton party ID>' }), /party.*payTo/s)
     assert.throws(() => read({ ...FILE, prices: { 'deepseek-v4-flash': '1 cent' } }), /1 cent/)
+    assert.throws(() => read({ ...FILE, prices: { 'deepseek-v4-flash': '0' } }), /prices/)
     for (const name of ['', ' ', ' glm-5', 'glm-5@seller']) assert.throws(() => read({ ...FILE, prices: { [name]: '0.01' } }), /prices/)
   } finally {
     cleanup()

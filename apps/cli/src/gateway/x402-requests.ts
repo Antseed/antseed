@@ -16,16 +16,17 @@ const ALREADY_SETTLED = 'invalid_exact_canton_payment_already_settled'
 /** The refusal of a payment whose ledger transaction has bought a request. */
 const DUPLICATE = { success: false, errorReason: 'duplicate_settlement' }
 
+const party = z.string().regex(/^\S+::\S+$/, 'Not a Canton party ID')
 const ConfigSchema = z.strictObject({
   /** The API key sold requests run under: its spend limits and routing policy apply. */
   keyId: z.string(),
   facilitator: z.url(),
   network: z.string().startsWith('canton:'),
-  payTo: z.string(),
+  payTo: party,
   /** A US dollar token, taken at one dollar. */
-  token: z.strictObject({ id: z.string(), admin: z.string() }),
+  token: z.strictObject({ id: z.string().min(1), admin: party }),
   /** US dollars per request, by model. */
-  prices: z.record(z.string().regex(/^[^@\s]+$/), z.string().transform(parseUsdToUsdc)),
+  prices: z.record(z.string().regex(/^[^@\s]+$/), z.string().transform(parseUsdToUsdc).pipe(z.int().positive())),
   maxInputBytes: z.int().positive(),
   maxOutputTokens: z.int().positive(),
 })
