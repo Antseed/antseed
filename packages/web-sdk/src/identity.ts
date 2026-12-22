@@ -80,10 +80,11 @@ export async function buildSdpAuthEnvelope(
   return { peerId, ts, nonce, sig: await signAuthPayload(signer, payload) };
 }
 
-export class SdpNonceReplayGuard extends NonceReplayGuard {
-  constructor(ttlMs = INTRO_AUTH_MAX_SKEW_MS * 2, maxEntries = 1_024) {
-    super(ttlMs, maxEntries);
-  }
+const SDP_REPLAY_GUARD_MAX_ENTRIES = 1_024;
+
+/** Replay cache for seller SDP answers, sized for a browser buyer. */
+export function createSdpReplayGuard(): NonceReplayGuard {
+  return new NonceReplayGuard(undefined, SDP_REPLAY_GUARD_MAX_ENTRIES);
 }
 
 export interface VerifySdpAuthOptions {

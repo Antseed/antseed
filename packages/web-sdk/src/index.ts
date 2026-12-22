@@ -21,7 +21,6 @@ export {
   type IndexedDbChannelStoreOptions,
 } from './channel-store.js';
 export {
-  SdpNonceReplayGuard,
   buildHelloEnvelope,
   buildSdpAuthEnvelope,
   peerIdOf,

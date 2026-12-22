@@ -45,7 +45,7 @@ import {
   type RtcEnvironment,
 } from './connection.js';
 import { IndexedDbChannelStore, MemoryChannelStore } from './channel-store.js';
-import { SdpNonceReplayGuard, signerFromPrivateKey } from './identity.js';
+import { createSdpReplayGuard, signerFromPrivateKey } from './identity.js';
 import { abortSignalError } from './signaling.js';
 import { BuyerTabLock, type WebLockManagerLike } from './tab-lock.js';
 
@@ -167,7 +167,7 @@ export class AntseedWebClient {
   private readonly sessionsByConn = new WeakMap<BuyerConnection, SessionWiring>();
   private readonly sessionPromises = new Map<PeerId, PendingSession>();
   private readonly signedSdpPeers = new Set<PeerId>();
-  private readonly sdpReplayGuard = new SdpNonceReplayGuard();
+  private readonly sdpReplayGuard = createSdpReplayGuard();
   private closed = false;
 
   constructor(
@@ -409,23 +409,11 @@ export class AntseedWebClient {
     return this.signedSdpPeers.has(peerId) || requiresSignedSdp(this.options.connection);
   }
 
-  private effectivePolicyForPeer(
-    peerId: PeerId,
-    sellerCapabilities?: string[],
-  ): { effectiveCapabilities: string[] | undefined; needSignedSdp: boolean; trustedStrict: boolean } {
-    const trustedStrict = this.hasTrustedSignedSdpRequirement(peerId);
-    const peerCapabilities = this.signedSdpPeers.has(peerId)
-      ? mergeSellerCapabilities(sellerCapabilities, [CONNECTION_CAPABILITY_SIGNED_SDP_V1])
-      : sellerCapabilities;
-    const effectiveCapabilities = mergeSellerCapabilities(
-      this.options.connection?.sellerCapabilities,
-      peerCapabilities,
-    );
-    return {
-      effectiveCapabilities,
-      needSignedSdp: trustedStrict || requiresSignedSdp(undefined, effectiveCapabilities),
-      trustedStrict,
-    };
+  private assertSessionMeetsPolicy(peerId: PeerId, wiring: SessionWiring, needSignedSdp: boolean): SessionWiring {
+    if (needSignedSdp && !wiring.conn.authenticatedSdp) {
+      throw new Error(`refusing unsigned SDP session for ${peerId}: signed SDP is required`);
+    }
+    return wiring;
   }
 
   /** @internal */
@@ -433,16 +421,17 @@ export class AntseedWebClient {
     this.assertOpen();
     const requestedPeerId = toPeerId(peerId.toLowerCase());
     this.assertAllowedSellerPeerId(requestedPeerId);
-    const { effectiveCapabilities, needSignedSdp, trustedStrict } = this.effectivePolicyForPeer(
-      requestedPeerId,
-      sellerCapabilities,
-    );
+    // The trusted requirement covers configured capabilities and verified pins.
+    const trustedStrict = this.hasTrustedSignedSdpRequirement(requestedPeerId);
+    const needSignedSdp = trustedStrict || requiresSignedSdp(undefined, sellerCapabilities);
 
+    // An open or pending session is never interrupted for a discovery hint. A caller whose policy
+    // requires signed SDP gets an error from an unsigned one instead of a silent downgrade.
+    // A trusted requirement (configuration or a verified pin) does replace an unsigned session.
     const existing = this.sessions.get(requestedPeerId);
     if (existing) {
-      // Discovery hints apply to new connections only; never replace an open legacy session.
       if (existing.conn.isOpen && (!trustedStrict || existing.conn.authenticatedSdp)) {
-        return existing;
+        return this.assertSessionMeetsPolicy(requestedPeerId, existing, needSignedSdp);
       }
       existing.conn.close();
       this.dropSession(requestedPeerId);
@@ -450,13 +439,16 @@ export class AntseedWebClient {
 
     const pending = this.sessionPromises.get(requestedPeerId);
     if (pending) {
-      const shared = await pending.promise;
-      if (needSignedSdp && !shared.conn.authenticatedSdp) {
-        throw new Error(`refusing unsigned SDP session for ${requestedPeerId}: signed SDP is required`);
-      }
-      return shared;
+      return this.assertSessionMeetsPolicy(requestedPeerId, await pending.promise, needSignedSdp);
     }
 
+    const peerCapabilities = this.signedSdpPeers.has(requestedPeerId)
+      ? mergeSellerCapabilities(sellerCapabilities, [CONNECTION_CAPABILITY_SIGNED_SDP_V1])
+      : sellerCapabilities;
+    const effectiveCapabilities = mergeSellerCapabilities(
+      this.options.connection?.sellerCapabilities,
+      peerCapabilities,
+    );
     const controller = new AbortController();
     const opening = this.openSession(requestedPeerId, effectiveCapabilities, needSignedSdp, controller);
     const pendingEntry: PendingSession = { promise: opening, controller };
@@ -546,9 +538,6 @@ export class AntseedWebClient {
       if (this.sessions.get(peerId) === wiring) this.dropSession(peerId);
     };
     this.sessions.set(peerId, wiring);
-    if (this.sessionPromises.get(peerId)?.controller === controller) {
-      this.sessionPromises.delete(peerId);
-    }
     return wiring;
   }
 

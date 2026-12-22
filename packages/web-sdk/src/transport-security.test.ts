@@ -17,7 +17,7 @@ import {
 } from '../../node/src/p2p/connection-auth.js';
 import { AntseedWebClient } from './client.js';
 import { SellerConnection } from './connection.js';
-import { SdpNonceReplayGuard, verifySdpAuthEnvelope } from './identity.js';
+import { createSdpReplayGuard, verifySdpAuthEnvelope } from './identity.js';
 import { SignalingSocket, type SignalingMessage, type WebSocketLike } from './signaling.js';
 
 afterEach(() => vi.restoreAllMocks());
@@ -701,6 +701,18 @@ describe('web-sdk transport security', () => {
     expect(liveWiring.conn.isOpen).toBe(true);
     expect(liveWiring.conn.authenticatedSdp).toBe(false);
 
+    // An identical retry once the unsigned session is open keeps the caller's requirement,
+    // and still neither dials again nor interrupts the open legacy session.
+    await expect(
+      client.connect({
+        peerId: SELLER_PEER_ID,
+        providers: [],
+        capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
+      }),
+    ).rejects.toThrow(/unsigned SDP/i);
+    expect(harness.connectionCount()).toBe(1);
+    expect(liveWiring.conn.isOpen).toBe(true);
+
     // Next natural reconnect enforces the discovery hint.
     legacySession.close();
     await expect(
@@ -1368,7 +1380,7 @@ describe('web-sdk transport security', () => {
   });
 
   it('does not record a nonce in the replay guard when SDP signature verification fails', async () => {
-    const guard = new SdpNonceReplayGuard();
+    const guard = createSdpReplayGuard();
     const valid = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
     const badSig = { ...valid, sig: 'ab'.repeat(65) };
 
@@ -1856,7 +1868,7 @@ describe('web-sdk transport security', () => {
     conn.close();
   });
 
-  it('keeps an open legacy session alive when a discovery hint arrives and applies the hint on natural reconnect', async () => {
+  it('keeps an open legacy session alive and refuses a hinted caller, then applies the hint on natural reconnect', async () => {
     let answerMode: 'unsigned' | 'signed' = 'unsigned';
     let incumbentConn: { close(): void } | null = null;
     let helloCount = 0;
@@ -1872,8 +1884,8 @@ describe('web-sdk transport security', () => {
       {
         onHello: () => {
           helloCount += 1;
-          // Model a legacy seller (main's ConnectionManager): a second hello from the same buyer
-          // immediately tears down the incumbent connection.
+          // Model a legacy seller: a second hello from the same buyer immediately tears down
+          // the incumbent connection.
           if (helloCount > 1 && incumbentConn) {
             incumbentConn.close();
             incumbentConn = null;
@@ -1900,17 +1912,23 @@ describe('web-sdk transport security', () => {
     expect(helloCount).toBe(1);
 
     // 2. A discovery hint claiming transport.signed-sdp.v1 arrives while the legacy session is open.
-    //    No replacement connection or hello is sent, so the legacy seller never closes the incumbent.
-    const hintedSession = await client.connect({
-      peerId: SELLER_PEER_ID,
-      providers: [],
-      capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
-    });
+    //    The hinted caller is refused rather than silently handed the unsigned session, and no
+    //    replacement connection or hello is sent, so the legacy seller never closes the incumbent.
+    await expect(
+      client.connect({
+        peerId: SELLER_PEER_ID,
+        providers: [],
+        capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
+      }),
+    ).rejects.toThrow(/unsigned SDP/i);
+    await expect(
+      client.requireSession(SELLER_PEER_ID, [CONNECTION_CAPABILITY_SIGNED_SDP_V1]),
+    ).rejects.toThrow(/unsigned SDP/i);
     expect(harness.connectionCount()).toBe(1);
     expect(helloCount).toBe(1);
     expect(activeWiring.conn.isOpen).toBe(true);
-    expect(await client.requireSession(SELLER_PEER_ID, [CONNECTION_CAPABILITY_SIGNED_SDP_V1])).toBe(activeWiring);
-    expect(hintedSession.peer.capabilities).toContain(CONNECTION_CAPABILITY_SIGNED_SDP_V1);
+    // Callers without the hint keep using the open legacy session.
+    expect(await client.requireSession(SELLER_PEER_ID)).toBe(activeWiring);
 
     // 3. After the legacy session closes naturally, the next reconnect enforces the discovery hint.
     legacySession.close();
