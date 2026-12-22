@@ -13,7 +13,7 @@ import { channelsQuery } from './queries'
 
 /** The open channels of a workspace (shared by the balance figures, the banners and the table). */
 export function useOpenChannels(workspaceId: string, enabled = true) {
-  return useQuery({ ...channelsQuery(workspaceId, false), select: (list) => list.channels, enabled })
+  return useQuery({ ...channelsQuery(workspaceId, false), enabled })
 }
 
 export interface WalletAttention {
@@ -37,7 +37,7 @@ export function useWalletAttention(): WalletAttention {
   const rows = operators.data ?? []
   const missingOperator = new Set(rows.filter(lacksOperator).map((row) => row.workspaceId))
   const current = rows.find((row) => row.workspaceId === workspace.id)
-  const withdrawable = withdrawableSummary(channels.data ?? [])
+  const withdrawable = withdrawableSummary(channels.data?.channels ?? [])
   const currentMissingOperator = missingOperator.has(workspace.id)
   return {
     missingOperator,

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { Command } from 'commander';
 import { ChannelsClient, DepositsClient, loadOrCreateIdentity, type StoredChannel } from '@antseed/node';
 import { openChannelStore } from '../../payment-utils.js';
+import { createBuyerIdentity } from '../../../buyer-identities/store.js';
 import { registerBuyerChannelsCommand } from './channels.js';
 import { registerBuyerWithdrawCommand } from './withdraw.js';
 import { buyerChannel, buyerCommandHarness, MISSING_ON_CHAIN, onChain } from './test-helpers.js';
@@ -367,6 +368,26 @@ for (const step of ['request-close', 'withdraw'] as const) {
     assert.equal(withdraw.mock.callCount(), 0);
   });
 }
+
+test('channels request-close and withdraw --identity exit with that identity\'s wallet, and the next step names it', async (context) => {
+  const harness = await buyerCommandHarness(context);
+  const team = (await createBuyerIdentity(harness.dataDir, 'team-a')).address!;
+  const id = '0x' + 'c3'.repeat(32);
+  const requestClose = context.mock.method(ChannelsClient.prototype, 'requestClose', async () => 'close-tx');
+  const withdraw = context.mock.method(ChannelsClient.prototype, 'withdraw', async () => 'withdraw-tx');
+  const run = (step: string, closeRequestedAt: bigint, authorizedWallet = team) => harness.run(
+    registerBuyerChannelsCommand, ['channels', step, id, '--identity', 'team-a'], { [id]: { ...onChain(team, 1), closeRequestedAt } }, { authorizedWallet },
+  );
+  const signer = async (call: { arguments: unknown[] }) => (call.arguments[0] as { address: string }).address;
+
+  const { stdout } = await run('request-close', 0n);
+  assert.match(stdout, new RegExp(`channels withdraw ${id} --identity team-a`));
+  await run('withdraw', BigInt(Math.floor(Date.now() / 1000) - 901));
+  assert.deepEqual([await signer(requestClose.mock.calls[0]!), await signer(withdraw.mock.calls[0]!)], [team, team]);
+
+  const printed = await runFailing(context, () => run('request-close', 0n, NO_AUTHORIZED_WALLET));
+  assert.match(printed, /set-authorized-wallet --self --identity team-a/);
+});
 
 test('channels request-close when another wallet is authorized names it and sends nothing', async (context) => {
   const harness = await buyerCommandHarness(context);

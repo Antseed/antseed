@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Channel } from '../api/types'
 import {
-  CHANNEL_CLOSE_GRACE_MS, channelAction, channelStatusLabel, cooperativeCloseError, formatCountdown, formatReturns, isEntireBalanceLocked, pendingSpend,
+  CHANNEL_CLOSE_GRACE_MS, channelAction, channelStatusLabel, cooperativeCloseError, exitCommand, formatCountdown, formatFromChannels, formatReturns, isEntireBalanceLocked, pendingSpend,
   walletUsdcMessage, withdrawableSummary,
 } from './channels'
 
@@ -37,9 +37,17 @@ describe('status and countdown', () => {
   })
 })
 
+it('names the workspace\'s wallet in the command for the gateway host', () => {
+  expect(exitCommand('request', '0xc1', 'default')).toBe('antseed buyer channels request-close 0xc1')
+  expect(exitCommand('withdraw', '0xc1', 'team-a')).toBe('antseed buyer channels withdraw 0xc1 --identity team-a')
+})
+
 describe('balances', () => {
   it('sums unsettled spend over open channels only', () => {
-    expect(pendingSpend([channel({}), channel({ status: 'settled', spent: '9.000000', settled: '0.000000' }), channel({ settled: null, spent: '0.100000' }), channel({ retired: true })])).toBeCloseTo(0.4)
+    expect(pendingSpend([channel({}), channel({ status: 'settled', spent: '9.000000', settled: '0.000000' }), channel({ settled: null, spent: '0.100000' })])).toBeCloseTo(0.4)
+  })
+  it('does not show an amount as exact while the channel list is incomplete or not read', () => {
+    expect([formatFromChannels(1.2, { unconfirmed: false }), formatFromChannels(1.2, { unconfirmed: true }), formatFromChannels(1.2, undefined)]).toEqual(['$1.20', 'About $1.20', 'About $1.20'])
   })
   it('sums what withdrawable channels return', () => {
     expect(withdrawableSummary([channel({ status: 'withdrawable' }), channel({})])).toEqual({ count: 1, amount: 1.8 })

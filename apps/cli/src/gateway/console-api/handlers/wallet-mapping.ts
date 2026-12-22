@@ -132,6 +132,10 @@ export interface ChannelChainState {
   deposit: bigint
   settled: bigint
   closeRequestedAt: bigint
+  /** The channels contract it was read on, if an exit there returns the reserve. */
+  contract?: string
+  /** Time of the block this was read in, in seconds; absent on a chain without Multicall3. */
+  blockTime?: number
 }
 
 /** A channel with one of these holds funds, and a buyer row with one is still in use. */
@@ -149,6 +153,7 @@ export const OPEN_STATUSES: ReadonlySet<string> = new Set(['active', 'open', 'cl
  */
 export function applyChannelChainState(channel: Channel, state: ChannelChainState | undefined, nowSeconds: number, deadline: number | null = null): Channel {
   if (!state) return channel
+  if (state.contract) channel = { ...channel, contract: state.contract }
   const retired = !OPEN_STATUSES.has(channel.status)
   if (state.status === 0) {
     return !retired && deadline !== null && deadline > 0 && nowSeconds > deadline
@@ -164,7 +169,6 @@ export function applyChannelChainState(channel: Channel, state: ChannelChainStat
   return {
     ...channel,
     status,
-    ...(open && retired ? { retired: true as const } : {}),
     reserved: open ? baseUnitsToUsdc(state.deposit) : '0.000000',
     canCooperativeClose: channel.canCooperativeClose && open && state.closeRequestedAt === 0n,
     closeRequestedAt: open && state.closeRequestedAt > 0n ? Number(state.closeRequestedAt) * 1000 : null,

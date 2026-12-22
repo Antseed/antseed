@@ -44,6 +44,11 @@ export function formatCountdown(at: number, now = Date.now()): string {
   return `${Math.ceil(left / 1000)} s`
 }
 
+/** The command that sends an on-chain step with the workspace wallet, on the gateway host. */
+export function exitCommand(step: 'request' | 'withdraw', channelId: string, buyerIdentity: string): string {
+  return `antseed buyer channels ${step === 'request' ? 'request-close' : 'withdraw'} ${channelId}${buyerIdentity === 'default' ? '' : ` --identity ${buyerIdentity}`}`
+}
+
 /** What a row's status badge says, e.g. "closing · 12 min left". */
 export function channelStatusLabel(channel: Channel, now = Date.now()): string {
   if (channel.status === 'closing') {
@@ -93,11 +98,15 @@ export function withdrawableSummary(channels: Channel[]): { count: number; amoun
  * Spend the buyer authorized but the seller has not settled on chain yet: it
  * is charged from the channel's reserve at the next settlement. A channel the
  * chain was not read for counts as nothing settled, which overstates pending
- * (conservative), as the desktop does. Channels the buyer stopped using are
- * left out, as in the balance the gateway reports.
+ * (conservative), as the desktop does.
  */
 export function pendingSpend(channels: Channel[]): number {
-  return channels.filter((channel) => isOpenChannel(channel) && !channel.retired).reduce((sum, channel) => sum + Math.max(0, usdcToNumber(channel.spent) - usdcToNumber(channel.settled ?? '0')), 0)
+  return channels.filter(isOpenChannel).reduce((sum, channel) => sum + Math.max(0, usdcToNumber(channel.spent) - usdcToNumber(channel.settled ?? '0')), 0)
+}
+
+/** An amount worked out from the channel list: "About $1.20" while the chain has not confirmed all of the list. */
+export function formatFromChannels(amount: number, list: { unconfirmed: boolean } | undefined): string {
+  return `${list && !list.unconfirmed ? '' : 'About '}${formatUsd(amount)}`
 }
 
 /** Nothing available and nothing waiting in the wallet, yet funds sit in channels: closing them frees it. */

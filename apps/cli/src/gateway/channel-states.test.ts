@@ -222,50 +222,22 @@ test('a retired row is not looked up on its seller\'s own contract, and an answe
   assert.deepEqual([states.get('c1')?.status, confirmed, asked], [0, true, [['c1'], [], []]])
 })
 
-test('says when the reserve of a channel the buyer gave up on can still land', async () => {
-  const chain: Record<string, number> = { c1: 0 }
-  const { clock, reader } = setup(chain)
-  const read = (status: string, deadline?: number) => reader.read({ channels: [{ channelId: 'c1', status, deadline }] }, CHAIN)
-  const deadline = NOW / 1000 + 900
-  assert.deepEqual([(await read('ghost', deadline)).landing, (await read('ghost')).landing, (await read('active', deadline)).landing], [true, false, false])
-  clock.now += 30_001
-  chain['c1'] = 1
-  const landed = await read('ghost', deadline)
-  assert.deepEqual([landed.states.get('c1')?.status, landed.landing], [1, false])
-  chain['c1'] = 0
-  chain['c2'] = 0
-  clock.now += 900_000
-  assert.equal((await reader.read({ channels: [{ channelId: 'c2', status: 'ghost', deadline }] }, CHAIN)).landing, false)
-})
-
-test('"no record" from a read begun before the deadline is not final after it', async (context) => {
-  context.mock.timers.enable({ apis: ['setTimeout'] })
-  const clock = { now: NOW }
-  const answers: Array<(status: number) => void> = []
-  const reader = new ChannelStateReader((_chain, ids) => new Promise((resolve) => {
-    answers.push((status) => resolve(new Map(ids.map((id) => [id, { ...OPEN, status }]))))
-  }), () => clock.now)
-  const read = () => reader.read({ channels: [{ channelId: 'c1', status: 'ghost', deadline: NOW / 1000 + 4 }] }, CHAIN)
-  const settled = () => new Promise((resolve) => setImmediate(resolve))
-  // Read four seconds before the deadline; the answer comes one second after it, when the reserve has landed.
-  const slow = read()
-  await settled()
-  clock.now += 3_000
-  context.mock.timers.tick(3_000)
-  assert.equal((await slow).confirmed, false)
-  clock.now += 2_000
-  answers[0]!(0)
-  await settled()
-  clock.now += 3_000
-  const kept = await read()
-  assert.deepEqual([kept.confirmed, kept.landing, answers.length], [true, true, 1])
-  // So it is asked for again, by a read begun after the deadline.
-  clock.now += 30_000
-  const found = read()
-  await settled()
-  answers[1]!(1)
-  assert.deepEqual([(await found).states.get('c1')?.status, (await found).landing], [1, false])
-  // Without a reserve, that later read is the last word.
-  const other = new ChannelStateReader(async (_chain, ids) => new Map(ids.map((id) => [id, { ...OPEN, status: 0 }])), () => clock.now)
-  assert.equal((await other.read({ channels: [{ channelId: 'c1', status: 'ghost', deadline: NOW / 1000 + 4 }] }, CHAIN)).landing, false)
+test('says when the reserve of a channel the buyer gave up on can still land, by the time of the block it was read in', async () => {
+  const deadline = NOW / 1000
+  const chain: Partial<ChannelChainState> = { status: 0 }
+  const reader = new ChannelStateReader(async (_chain, ids) => new Map(ids.map((id) => [id, { ...OPEN, ...chain }])), () => NOW + 60_000)
+  const landing = async (status: string, blockTime?: number, due: number | undefined = deadline) => {
+    chain.blockTime = blockTime
+    reader.expire()
+    return (await reader.read({ channels: [{ channelId: 'c1', status, deadline: due }] }, CHAIN)).landing
+  }
+  // This clock is a minute past the deadline, but the RPC's block is not: a reserve is valid up to and in the deadline's second.
+  assert.deepEqual([await landing('ghost', deadline - 1), await landing('ghost', deadline)], [true, true])
+  assert.equal(await landing('active', deadline), false)
+  // A block past the deadline is the last word, and so is one for a row without a deadline.
+  assert.deepEqual([await landing('ghost', deadline + 1), await landing('ghost', deadline, 0)], [false, false])
+  // Block time unknown: keep asking.
+  assert.equal(await landing('ghost'), true)
+  chain.status = 1
+  assert.equal(await landing('ghost', deadline), false)
 })

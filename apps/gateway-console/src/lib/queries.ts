@@ -223,18 +223,8 @@ export function useUpdate(enabled = true) {
   })
 }
 
-/** The chain and its contracts: kept for the visit, but asked for again until the channels contract is confirmed. */
-export function chainQuery() {
-  return queryOptions({
-    queryKey: qk.chain,
-    queryFn: api.wallet.chain,
-    staleTime: Infinity,
-    refetchInterval: ({ state: { data } }) => (data?.channelsPending ? 5_000 : false),
-  })
-}
-
 export function useChain(enabled = true) {
-  return useQuery({ ...chainQuery(), enabled })
+  return useQuery({ queryKey: qk.chain, queryFn: api.wallet.chain, staleTime: Infinity, enabled })
 }
 
 /** Every model offered on the network, for model pickers. */

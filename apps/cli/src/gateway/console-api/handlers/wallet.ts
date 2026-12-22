@@ -10,7 +10,6 @@ import { loadBuyerSigningIdentity } from '../../../buyer-identities/store.js'
 import { ChainReadCache } from '../../../proxy/chain-read-cache.js'
 import { memberWalletCredentials, sessionSignIn } from '../../auth/db.js'
 import { ChannelStateReader } from '../../channel-states.js'
-import { withDeadlineFallback } from '../../deadline.js'
 import { errorMessage } from '../../errors.js'
 import { audit, auditActor, requireOrgAdmin, requireWorkspaceAccess } from '../access.js'
 import type { ConsoleDeps } from '../deps.js'
@@ -25,7 +24,7 @@ import { ReceiptUnavailableError, verifyDeposit, type DepositChain, type Verifie
 import { buyerJson, defaultBuyerClient, optionalBuyerJson, withIdentity, type BuyerClient } from './network-buyer.js'
 import { antseedPayBaseUrl, buildCardLink, CARD_PROVIDERS, type CardProvider } from './wallet-card-link.js'
 import { chainInfo, mapBalances, mapChannels, mapDepositWatch, mapRewards, OPEN_STATUSES, record, type ChannelChainState } from './wallet-mapping.js'
-import { createRewardsReader, gatewayChainProvider, readChannelStates, REWARDS_TTL_MS, withChannelsContract } from './wallet-chain.js'
+import { createRewardsReader, gatewayChainProvider, readChannelStates, REWARDS_TTL_MS } from './wallet-chain.js'
 import { registerFreeTierRoutes } from './free-tier.js'
 import { registerOperatorRoutes } from './wallet-operator.js'
 import { registerStatementRoutes, type StatementRouteSeams } from './statements.js'
@@ -474,10 +473,5 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
     }
   })
 
-  router.add('GET', '/chain', async (): Promise<ChainInfo> => {
-    const chain = await resolveChain()
-    // The browser sends channel exits to the channels contract, so it gets none until that is confirmed, and asks again. The rest does not wait.
-    const { channelsPending, ...info } = await withDeadlineFallback(() => withChannelsContract(chain), 3_000, { ...chain, channelsPending: true as const })
-    return channelsPending ? { ...chainInfo({ ...info, channelsContractAddress: undefined }), channelsPending } : chainInfo(info)
-  })
+  router.add('GET', '/chain', async (): Promise<ChainInfo> => chainInfo(await resolveChain()))
 }

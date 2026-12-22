@@ -102,6 +102,8 @@ test('buyer activity lists a channel the buyer retired while the chain holds it 
   // Not the settled channel, nor the one the seller never opened.
   assert.deepEqual(output.match(/0x0{60}\d{4}/g), [id(3), id(1), id(2)])
   assert.doesNotMatch(output, /could not be checked/)
+  // `channels close` refuses the ones the buyer retired.
+  assert.deepEqual(output.match(/0x\S+(?=  \(only `request-close` closes this one\))/g), [id(3), id(2)])
 })
 
 test('buyer activity says when channels could not be checked, and keeps the buyer\'s own list', async (context) => {
@@ -118,7 +120,7 @@ test('buyer activity finds a held reserve behind a long history', async (context
   assert.deepEqual([report.channels.map((channel) => [channel.channelId, channel.status]), report.uncheckedChannels], [[[id(1), 'active']], 0])
 })
 
-test('buyer activity leaves out a retired channel on a seller\'s own contract, which the close commands do not reach', async (context) => {
+test('buyer activity leaves out a retired channel on a seller\'s own contract, which cannot return its funds', async (context) => {
   const output = await activity(context, [{ ...row(1, 'active'), seller: FACADE }, { ...row(2, 'ghost'), seller: FACADE }], {
     [id(1)]: { status: 1, elsewhere: true },
     [id(2)]: { status: 1, elsewhere: true },

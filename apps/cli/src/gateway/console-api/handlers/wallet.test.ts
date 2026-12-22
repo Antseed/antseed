@@ -1,5 +1,3 @@
-import { createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
 import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 import { Wallet, verifyMessage, verifyTypedData } from 'ethers'
@@ -328,13 +326,13 @@ test('GET channels lists a channel the buyer retired while the chain holds it op
   let now = 1_700_000_000_000
   const states = new Map<string, ChannelChainState>([
     ['0xchannel', { status: 1, deposit: 5_000_000n, settled: 0n, closeRequestedAt: 0n }],
-    ['0xold', { status: 1, deposit: 1_000_000n, settled: 0n, closeRequestedAt: 0n }],
+    ['0xold', { status: 1, deposit: 1_000_000n, settled: 0n, closeRequestedAt: 0n, contract: OPERATOR }],
   ])
   const router = setup({ readChannelStates: async () => states }, () => now)
   const open = (await listChannels(router, '/workspaces/ws_team/channels')).body
-  // No cooperative close: the seller already dropped the session.
-  assert.deepEqual(open.map((channel) => [channel.channelId, channel.status, channel.reserved, channel.canCooperativeClose, channel.retired]),
-    [['0xchannel', 'active', '5.000000', true, undefined], ['0xold', 'active', '1.000000', false, true]])
+  // No cooperative close: the seller already dropped the session. The exit goes to the contract it was read on.
+  assert.deepEqual(open.map((channel) => [channel.channelId, channel.status, channel.reserved, channel.canCooperativeClose, channel.contract]),
+    [['0xchannel', 'active', '5.000000', true, undefined], ['0xold', 'active', '1.000000', false, OPERATOR]])
   states.set('0xold', { status: 1, deposit: 1_000_000n, settled: 0n, closeRequestedAt: 1_600_000_000n })
   now += 1_000
   const after = (await listChannels(router, '/workspaces/ws_team/channels?fresh=1')).body
@@ -396,7 +394,7 @@ test('applyChannelChainState lists a retired row only while the chain holds some
   const retired = mapChannel({ channelId: '0xc', peerId: PEER_A, status: 'ghost', cumulativeSigned: '1500000', cooperativeCloseSupported: true })!
   const state = (status: number, settled: bigint): ChannelChainState => ({ status, deposit: 1_000_000n, settled, closeRequestedAt: 0n })
   const open = applyChannelChainState(retired, state(1, 250_000n), 0)
-  assert.deepEqual([open.status, open.reserved, open.settled, open.canCooperativeClose, open.retired], ['active', '1.000000', '0.250000', false, true])
+  assert.deepEqual([open.status, open.reserved, open.settled, open.canCooperativeClose], ['active', '1.000000', '0.250000', false])
   assert.equal(applyChannelChainState(retired, state(1, 1_000_000n), 0).status, 'ghost')
   assert.equal(applyChannelChainState(retired, { ...state(0, 0n), deposit: 0n }, 1001, 1000).status, 'ghost')
   assert.equal(applyChannelChainState(retired, state(2, 250_000n), 0).status, 'settled')
@@ -635,54 +633,18 @@ test('GET rewards serves the last value marked stale when the chain cannot be re
   assert.equal(stale.pendingAnts, first.pendingAnts)
 })
 
-test('GET chain lists contracts, the channels one behind a configured facade, and never leaks the configured RPC URL', async (context) => {
-  // Every call to this chain is the facade naming the channels contract.
-  const underlying = `0x${'c2'.repeat(20)}`
-  const rpc = createServer((req, res) => {
-    void req.toArray().then((chunks) => {
-      const { id } = JSON.parse(Buffer.concat(chunks).toString()) as { id: number }
-      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result: `0x${underlying.slice(2).padStart(64, '0')}` }))
-    })
-  })
-  await new Promise<void>((resolve) => rpc.listen(0, '127.0.0.1', resolve))
-  context.after(() => { rpc.close(); rpc.closeAllConnections() })
-  const router = setup({ resolveChain: async () => ({ ...CHAIN, rpcUrl: `http://127.0.0.1:${(rpc.address() as AddressInfo).port}/v2/SECRET-API-KEY` }) })
+test('GET chain lists contracts and never leaks the configured RPC URL', async () => {
+  const router = setup({ resolveChain: async () => CHAIN })
   const chain = await call(router, 'GET', '/chain', member) as ChainInfo
   assert.equal(chain.chainId, 8453)
   assert.equal(chain.name, 'base-mainnet')
   assert.equal(chain.explorerUrl, 'https://basescan.org')
   assert.ok(chain.rpcUrl && !chain.rpcUrl.includes('SECRET'), String(chain.rpcUrl))
   assert.equal(chain.contracts['deposits'], CHAIN.depositsContractAddress)
-  assert.equal(chain.contracts['channels']?.toLowerCase(), underlying)
+  assert.equal(chain.contracts['channels'], CHAIN.channelsContractAddress)
   assert.equal(chain.contracts['usdc'], CHAIN.usdcContractAddress)
   assert.equal(chain.contracts['usageRewards'], CHAIN.usageRewardsAddress)
   assert.equal(chain.contracts['explorerApiUrl'], undefined)
-})
-
-test('GET chain leaves out the channels contract while its lookup is slow or fails, says so, and has it once it answers', async (context) => {
-  const underlying = `0x${'c2'.repeat(20)}`
-  let failing = false
-  // The lookup takes four seconds; later the endpoint is down.
-  const rpc = createServer((req, res) => {
-    void req.toArray().then((chunks) => {
-      if (failing) { res.writeHead(503).end(); return }
-      const { id } = JSON.parse(Buffer.concat(chunks).toString()) as { id: number }
-      setTimeout(() => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result: `0x${underlying.slice(2).padStart(64, '0')}` })), 4_000)
-    })
-  })
-  await new Promise<void>((resolve) => rpc.listen(0, '127.0.0.1', resolve))
-  context.after(() => { rpc.close(); rpc.closeAllConnections() })
-  const chainWith = (channelsContractAddress: string) => setup({ resolveChain: async () => ({ ...CHAIN, channelsContractAddress, rpcUrl: `http://127.0.0.1:${(rpc.address() as AddressInfo).port}` }) })
-  const slow = chainWith(`0x${'f3'.repeat(20)}`)
-  const seen = async (router: ConsoleRouter) => {
-    const chain = await call(router, 'GET', '/chain', member) as ChainInfo
-    return [chain.contracts['channels']?.toLowerCase(), chain.channelsPending, chain.contracts['deposits']]
-  }
-  assert.deepEqual(await seen(slow), [undefined, true, CHAIN.depositsContractAddress])
-  await new Promise((resolve) => setTimeout(resolve, 1_500))
-  assert.deepEqual(await seen(slow), [underlying, undefined, CHAIN.depositsContractAddress])
-  failing = true
-  assert.deepEqual(await seen(chainWith(`0x${'f4'.repeat(20)}`)), [undefined, true, CHAIN.depositsContractAddress])
 })
 
 test('GET chain never passes on a configured RPC URL for an unknown chain', () => {

@@ -3,9 +3,9 @@ import { readContract, simulateContract } from 'wagmi/actions'
 import { Alert, Button } from '@antseed/ui'
 import type { Channel, ChainInfo } from '../api/types'
 import { CopyButton } from '../components/ui'
-import { contractAddress } from '../lib/chain'
-import { CHANNEL_CLOSE_GRACE_MS, formatCountdown, formatReturns, withdrawableAt } from '../lib/channels'
+import { CHANNEL_CLOSE_GRACE_MS, exitCommand, formatCountdown, formatReturns, withdrawableAt } from '../lib/channels'
 import { shortId } from '../lib/format'
+import { useWallet } from '../lib/queries'
 import { OperatorPreflightError, operatorGate, selfOperatorNotConnected, useOperator, useOperatorRefresh } from '../lib/operator'
 import { CHANNELS_CLOSE_ABI } from './operator-abi'
 import { ConnectedWallet } from './ConnectWallet'
@@ -37,8 +37,8 @@ const GATE_ACTION = { request: 'request-close', withdraw: 'withdraw-reserve' } a
  * The gateway-held wallet is its own operator and is not connected here:
  * connect it if you hold its key, or the CLI on the gateway host signs with it.
  */
-function CliFallback({ channel, step, operator, connected }: { channel: Channel; step: 'request' | 'withdraw'; operator: string | null; connected: string | undefined }) {
-  const command = `antseed buyer channels ${step === 'request' ? 'request-close' : 'withdraw'} ${channel.channelId}`
+function CliFallback({ workspaceId, channel, step, operator, connected }: { workspaceId: string; channel: Channel; step: 'request' | 'withdraw'; operator: string | null; connected: string | undefined }) {
+  const command = exitCommand(step, channel.channelId, useWallet(workspaceId).data?.buyerIdentity ?? 'default')
   return (
     <div className="gc-stack gc-stack--tight">
       <p className="gc-muted">This workspace's authorized wallet is the wallet the gateway holds. Connect it if you hold its key, or run on the gateway host (the workspace wallet pays the network fee in ETH):</p>
@@ -55,10 +55,10 @@ function Steps({ workspaceId, channel, chain, step, onDone, onAuthorize }: Chann
   const { refresh } = useOperatorRefresh(workspaceId)
   const runner = useTxRunner(chain.chainId)
   const { writeContractAsync } = useWriteContract()
-  const contract = contractAddress(chain, 'channels')
+  const contract = channel.contract as Hex | undefined
   if (!contract) return <Alert tone="warning">The gateway did not report the payment channels contract address.</Alert>
 
-  if (selfOperatorNotConnected(operator.data, address)) return <CliFallback channel={channel} step={step} operator={operator.data?.operator ?? null} connected={address} />
+  if (selfOperatorNotConnected(operator.data, address)) return <CliFallback workspaceId={workspaceId} channel={channel} step={step} operator={operator.data?.operator ?? null} connected={address} />
   const gate = operatorGate(operator.data, address, GATE_ACTION[step])
   if (!gate.ok) return <OperatorGateAlert gate={gate} state={operator.data} connected={address} onAuthorize={onAuthorize} />
 

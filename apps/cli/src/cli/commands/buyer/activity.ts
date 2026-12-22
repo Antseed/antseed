@@ -303,7 +303,7 @@ async function readOnChainChannelState(config: AntseedConfig, rows: DaemonChanne
     const crypto = requireCryptoConfig(config)
     const states: Awaited<ReturnType<typeof readChannelStates>> = new Map()
     await inParts(rows, async (part) => {
-      // A retired row is not looked up on its seller's own contract: the close commands do not reach that one.
+      // A retired row is not looked up on a contract its seller names: nothing there can return this wallet's funds.
       const sellers = new Map(part.filter((row) => isCurrentChannelStatus(row.status)).map((row) => [row.channelId, row.seller]))
       const read = await readChannelStates(crypto, part.map((row) => row.channelId), sellers).catch(() => [])
       for (const [channelId, info] of read) states.set(channelId, info)
@@ -503,7 +503,8 @@ export function registerBuyerActivityCommand(buyerCmd: Command): void {
             lockedAmount = `${formatUsd(entry.reserve)} locked ${chalk.dim(`(${formatUsd(entry.reserve - entry.recoverable)} signed, not settled)`)}`
           }
           console.log(`  ${name.padEnd(24)} ${effectiveStatus(row).padEnd(12)} ${lockedAmount}`)
-          console.log(chalk.dim(`    ${row.channelId}`))
+          // The seller is not asked to close a session the buyer retired.
+          console.log(chalk.dim(`    ${row.channelId}${isCurrentChannelStatus(row.status) ? '' : '  (only `request-close` closes this one)'}`))
         }
         if (activeRows.length > MAX_CHANNEL_ROWS) {
           console.log(chalk.dim(`  … ${activeRows.length - MAX_CHANNEL_ROWS} more — see \`antseed buyer activity --json\``))

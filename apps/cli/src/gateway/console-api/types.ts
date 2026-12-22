@@ -589,8 +589,8 @@ export interface Channel {
   closeRequestedAt: number | null
   /** Already settled to the seller on chain; null when the chain was not read. `spent - settled` is authorized but not yet charged. */
   settled: Usdc | null
-  /** The buyer stopped using it, but the chain still holds its reserve. */
-  retired?: true
+  /** The contract the chain has it on, where an on-chain close goes; absent when that was not read or is not one that returns the reserve. */
+  contract?: string
 }
 
 /** AntseedChannels' grace period between an on-chain close request and the withdrawal. */
@@ -623,8 +623,6 @@ export interface ChainInfo {
   rpcUrl: string | null
   explorerUrl: string | null
   contracts: Record<string, string>
-  /** The channels contract is not confirmed yet, so `contracts` leaves it out: ask again. */
-  channelsPending?: true
 }
 
 // ── Alerts ──────────────────────────────────────────────────────────────

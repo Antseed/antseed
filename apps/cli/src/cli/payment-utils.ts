@@ -51,6 +51,8 @@ export interface CryptoConfigOverrides {
   rpcUrl?: string;
   /** Runtime-only fallback list. An empty list disables configured and built-in fallbacks. */
   fallbackRpcUrls?: string[];
+  /** Another channels contract than the configured one: the one the registry names. */
+  channelsContractAddress?: string;
   /** Environment to read ANTSEED_BASE_RPC_URL from. Defaults to process.env. */
   env?: NodeJS.ProcessEnv;
 }
@@ -319,7 +321,7 @@ export function createChannelsClient(config: AntseedConfig, overrides?: CryptoCo
   return new ChannelsClient({
     rpcUrl: crypto.rpcUrl,
     ...fallbackClientOpts(crypto),
-    contractAddress: crypto.channelsContractAddress,
+    contractAddress: overrides?.channelsContractAddress ?? crypto.channelsContractAddress,
     evmChainId: crypto.evmChainId,
   });
 }

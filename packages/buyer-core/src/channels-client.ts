@@ -65,8 +65,6 @@ export class ChannelsClient extends BaseEvmClient {
    * Probed lazily on first read.
    */
   private _readAddressPromise: Promise<string> | null = null;
-  /** The read address once a probe has answered; null while it is only assumed to be the configured one. */
-  confirmedReadAddress: string | null = null;
 
   constructor(config: ChannelsClientConfig) {
     super(config.rpcUrl, config.contractAddress, config.fallbackRpcUrls, config.evmChainId);
@@ -131,7 +129,6 @@ export class ChannelsClient extends BaseEvmClient {
     // reports a cacheable outcome. Otherwise clear the memo post-resolution
     // so the next caller re-probes.
     const valuePromise = attempt.then(({ value, cache }) => {
-      if (cache) this.confirmedReadAddress = value;
       if (!cache && this._readAddressPromise === valuePromise) {
         this._readAddressPromise = null;
       }

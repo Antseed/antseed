@@ -19,7 +19,7 @@ import { channelsQuery, qk, useChain, useWallet } from '../lib/queries'
 import { useOperator } from '../lib/operator'
 import { useNow } from '../lib/use-now'
 import {
-  channelAction, channelStatusLabel, channelStatusTone, cooperativeCloseError, formatReturns, isDepositPending, isEntireBalanceLocked, isOpenChannel, pendingSpend, unspent, walletUsdcMessage, withdrawableAt, withdrawableSummary,
+  channelAction, channelStatusLabel, channelStatusTone, cooperativeCloseError, formatFromChannels, formatReturns, isDepositPending, isEntireBalanceLocked, isOpenChannel, pendingSpend, unspent, walletUsdcMessage, withdrawableAt, withdrawableSummary,
 } from '../lib/channels'
 import { AddFunds } from '../wallet/AddFunds'
 import { DepositConfirmationPage, DepositsPanel } from '../wallet/Deposits'
@@ -156,7 +156,7 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
           <ChainGate chain={chain.data} error={chain.error}>
             {(info) => (
               <Suspense fallback={<LoadingRows rows={2} />}>
-                <ChannelClose workspaceId={workspaceId} channel={dialog.channel} chain={info} step={dialog.mode as 'request' | 'withdraw'}
+                <ChannelClose workspaceId={workspaceId} channel={rows.find((row) => row.channelId === dialog.channel.channelId) ?? dialog.channel} chain={info} step={dialog.mode as 'request' | 'withdraw'}
                   onAuthorize={() => { setDialog(null); onAuthorize() }}
                   onDone={(step) => {
                     void reload().catch(() => undefined)
@@ -175,7 +175,6 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
 
 function BalancePanel({ wallet, workspaceId, onWithdraw }: { wallet: WalletInfo; workspaceId: string; onWithdraw: () => void }) {
   const channels = useOpenChannels(workspaceId)
-  const pending = channels.data ? pendingSpend(channels.data) : null
   // Takes you to the channels and to the action: one open channel opens its menu (Close channel), several focus the first.
   // Scrolling alone looked like nothing happened when the table was already on screen.
   const showChannels = () => {
@@ -211,7 +210,7 @@ function BalancePanel({ wallet, workspaceId, onWithdraw }: { wallet: WalletInfo;
       <div className="gc-grid gc-grid--4 gc-figures">
         <Figure label="Available" value={formatUsd(wallet.available)} strong />
         <Figure label="Reserved in channels" value={formatUsd(wallet.reserved)} />
-        <Figure label="Authorized, not yet charged" value={pending === null ? '…' : formatUsd(pending)} />
+        <Figure label="Authorized, not yet charged" value={channels.data ? formatFromChannels(pendingSpend(channels.data.channels), channels.data) : '…'} />
         <Figure label="Credit limit" value={wallet.creditLimit === null ? 'None' : formatUsd(wallet.creditLimit)} />
       </div>
       {pendingDeposit
