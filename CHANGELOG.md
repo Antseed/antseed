@@ -9,6 +9,9 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - Node: a seller asked to close a channel cooperatively after its in-memory state for that channel was dropped now restores its stored signed SpendingAuth before comparing it with the buyer's, so a lower auth from the buyer can no longer replace the higher signed one in the store and close the channel below what the buyer signed.
+### Changed
+
+- Stake-backed usage policy (contracts): the commitment window is now an owner setting, `commitmentEpochs` (`setCommitmentEpochs`), instead of a fixed 10 epochs. It starts at 10, must stay below the seller pools' max lock, and a change applies to the next settlement. Migration M005 now also requires `STAKE_BACKED_COMMITMENT_EPOCHS` and sets it when it differs from 10. The policy is not deployed yet, so nothing on chain changes.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 
