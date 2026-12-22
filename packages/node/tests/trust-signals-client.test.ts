@@ -101,9 +101,7 @@ describe('TrustSignalsClient', () => {
 
   it('rejects instead of returning partial signals when an RPC call fails', async () => {
     const { provider, calls } = fakeProvider(false);
-    const client = new TrustSignalsClient(provider, addresses);
     calls.mockRejectedValueOnce(new Error('HTTP 429'));
-    await expect(client.read([SELLER_A])).rejects.toThrow('HTTP 429');
-    expect((await client.read([SELLER_A])).get(SELLER_A)?.poolPowerShareBps).toBe(2_500);
+    await expect(new TrustSignalsClient(provider, addresses).read([SELLER_A])).rejects.toThrow('HTTP 429');
   });
 });

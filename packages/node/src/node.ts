@@ -1402,7 +1402,8 @@ export class AntseedNode extends EventEmitter {
       peer.verificationResults = results;
       // Until the chain read answers, identity points alone would score the seller too low.
       const cached = this._onChainStatsCache.get(peer.peerId);
-      const unregistered = cached?.signals === null && cached.sellerContract === sellerContractOf(peer);
+      const unregistered = cached?.signals === null && cached.sellerContract === sellerContractOf(peer)
+        && Date.now() - cached.fetchedAt < ON_CHAIN_STATS_MISS_TTL_MS;
       if (!this._trustSignalsClient || peer.onChainStatsFetchedAt !== undefined || unregistered) applyTrust(peer);
       return peer;
     } catch (err) {

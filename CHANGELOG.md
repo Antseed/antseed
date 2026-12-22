@@ -12,7 +12,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Node: failed chain RPC calls no longer replace a seller's trust score with one built from incomplete chain data. When chain reads are configured, a newly verified identity is scored only once the chain has answered for that seller.
+- Node: failed Multicall3 deployment checks and individual RPC reads no longer replace a seller's trust score with incomplete chain data. During live discovery, newly verified identities wait for a valid chain result when chain reads are configured.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 
