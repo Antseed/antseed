@@ -10412,6 +10412,22 @@ test('a broken stream stays with its seller when a seller of an earlier recommen
   assert.equal(res.body, OPENING_FRAME + RELAY_ERROR)
 })
 
+test('a stream that ends in one whole answer stays with its seller, which is paid for that answer', async () => {
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), undefined, priceAndTrustPreferences)
+  const asked: string[] = []
+  ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, { requestId }: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+    asked.push(peer.peerId)
+    callbacks.onResponseStart?.({ requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(OPENING_FRAME + RELAY_ERROR) }, { streaming: true })
+    const whole = jsonResponse(requestId, 200, { ...answer('whole'), usage: { prompt_tokens: 1000, completion_tokens: 5 } })
+    callbacks.onResponseStart?.(whole, { streaming: false })
+    return whole
+  }
+  const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [], stream: true } }))
+  assert.deepEqual(asked, [cheap.peerId])
+  assert.equal(res.body, OPENING_FRAME + RELAY_ERROR)
+})
+
 test('a stream that fails before any content goes to the router\'s next recommendation, but not from the user\'s pin or a seller that may charge', async (t) => {
   const [a, b] = ['a', 'b'].map((seed) => seed.repeat(40)) as [string, string]
   const exact = [{ serviceId: 'model-a', peerId: a }, { serviceId: 'model-b', peerId: b }]

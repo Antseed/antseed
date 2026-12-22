@@ -6555,8 +6555,8 @@ export class BuyerProxy {
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
     try {
       if (wantsStreaming) {
-        // Set once the seller starts streaming: when the first frame arrived, its body, and its tracker.
-        const stream: { start: { at: number; body: Uint8Array; tracker: SseStreamTracker } | null } = { start: null }
+        // Set once the seller starts streaming: when the first frame arrived, its body, its tracker, and whether the last chunk came.
+        const stream: { start: { at: number; body: Uint8Array; tracker: SseStreamTracker; ended: boolean } | null } = { start: null }
         const releaseAtContent = (seller: Uint8Array): void => {
           if (!held) return
           heldBytes += seller.length
@@ -6571,7 +6571,7 @@ export class BuyerProxy {
             const at = Date.now()
             // A stream the upstream sent without a content type is read as SSE, as it is served.
             const tracker = new SseStreamTracker(streamContentType(startResponse.headers['content-type']))
-            stream.start = { at, body: startResponse.body, tracker }
+            stream.start = { at, body: startResponse.body, tracker, ended: false }
             const adaptedStartResponse = streamResponseAdapter
               ? streamResponseAdapter.adaptStart(startResponse)
               : startResponse
@@ -6621,6 +6621,7 @@ export class BuyerProxy {
           onResponseChunk: (chunk: SerializedHttpResponseChunk) => {
             const started = stream.start
             if (!started) return
+            started.ended ||= chunk.done
             this._markModelActivity()
             if (!streamResponseAdapter) {
               writeToClient(chunk.data)
@@ -6669,8 +6670,8 @@ export class BuyerProxy {
           trackedSummary,
           { byteLength: fullBodyByteLength, read: fullBody },
         )
-        // A seller bills the usage it reported, failed or not, so a retry could then pay twice.
-        const streamFailed = held !== null && started?.tracker.preContent === 'failed' && !requestSignal.aborted && failedStreamOwesNothing(fullBody())
+        // A seller bills the usage it reported, failed or not, and a whole answer that took the stream's place, so a retry could then pay twice.
+        const streamFailed = held !== null && started?.ended === true && started.tracker.preContent === 'failed' && !requestSignal.aborted && failedStreamOwesNothing(fullBody())
         if (!streamFailed) releaseHeld()
         const clientSummary = clientTracker?.finish() ?? sellerSummary
         const usageTrace = responseForClient.statusCode < 400 ? traceFor(res) : undefined

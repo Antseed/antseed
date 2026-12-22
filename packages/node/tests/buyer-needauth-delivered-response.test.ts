@@ -394,6 +394,30 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     }
   });
 
+  it('prices a live stream once, by all the seller sent, its first frame included', async () => {
+    const negotiator = new BuyerPaymentNegotiator({} as Identity, manager, null, null, store, {}, { emit: vi.fn() });
+    const text = 'data: {"choices":[{"index":0,"delta":{"content":"Seeds"}}]}\n\n';
+    const deliverLive = (requestId: string, firstFrame: string): void => {
+      send(requestId);
+      negotiator.estimateCostFromResponse(
+        { peerId: toPeerId(sellerPeerId), providers: [] }, { requestId, statusCode: 200, headers: {}, body: Buffer.from(text) }, 'm', requestId,
+        Buffer.from('{"messages":[{"role":"user","content":"hi"}]}'), Buffer.from(firstFrame + text),
+      );
+      manager.endPaidRequest(sellerPeerId, requestId, true, true);
+    };
+    const totals = () => {
+      const { tokensDelivered, previousConsumption } = manager.getActiveSession(sellerPeerId)!;
+      return [tokensDelivered, previousConsumption];
+    };
+    // The seller bills nothing for this one, though the chunks alone read as an answer.
+    deliverLive('error-first', 'event: error\ndata: upstream failed\n\n');
+    expect(totals()).toEqual(['0', '0']);
+    deliverLive('usage-first', 'data: {"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":20}}\n\n');
+    expect(totals()).toEqual(['1000', '20']);
+    await sellerSends(claim('usage-first', 1_020n, 1_020n));
+    expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([1_020n, 1_020n]);
+  });
+
   it('signs a claim below what the buyer priced, and nothing more for that response at close', async () => {
     send('r1');
     deliver('r1', 100_000n);

@@ -175,7 +175,11 @@ export function estimateChatAnswerUsage(requestBody: Uint8Array, responseBody: U
 export function failedStreamOwesNothing(body: Uint8Array): boolean {
   if (parseJsonObject(body)) return false;
   const usage = parseResponseUsage(body);
-  return usage.inputTokens + usage.outputTokens === 0 && [...readStreamEvents(decoder.decode(body))].some(reportsFailure);
+  if (usage.inputTokens + usage.outputTokens > 0) return false;
+  for (const event of readStreamEvents(decoder.decode(body))) {
+    if (reportsFailure(event)) return true;
+  }
+  return false;
 }
 
 /**

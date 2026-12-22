@@ -1237,8 +1237,10 @@ export class BuyerPaymentNegotiator {
     if (unitBilling && requestId) {
       this._bpm.recordObservedUnitUsage(requestId, unitBilling.usage);
     }
+    // Tokens are priced by the bytes the seller prices them by: a live stream's `response` lacks its first frame.
+    const sent = sentBody ? { ...response, body: sentBody } : response;
     const usage = unitBilling?.tokenUsage
-      ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
+      ?? (requestBody ? usageForBilling(requestBody, sent).usage : parseResponseUsage(sent.body));
     const pricing = billingEntry?.tokenPricing
       ?? this._bpm.getSessionPricing(peer.peerId, service)
         ?? this._peerDefaultPricing(peer);
