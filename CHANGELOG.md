@@ -12,7 +12,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- CLI buyer and gateway: a request for a model that no known seller lists is answered at once with `404 model_not_found`, instead of `502` after a full network search. The buyer refreshes its seller list in the background, so a newly announced model is found on a later request. When the seller list is out of date, or the model is listed but not usable, the buyer still searches first and answers `502` as before.
+- CLI buyer and gateway: a request for a model that no known seller lists is answered at once with `404 model_not_found`, instead of `502` after a full network search. The buyer refreshes its seller list in the background.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 

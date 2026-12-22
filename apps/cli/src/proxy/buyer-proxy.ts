@@ -3475,12 +3475,8 @@ export class BuyerProxy {
   }
 
   /**
-   * A peer told us it does not serve the requested model (or, with a null
-   * `peerId`, no cached peer lists it). Our cached
-   * metadata for it is stale (the seller may have just unadvertised the
-   * model after failing its own health checks), so refresh discovery
-   * metadata in the background — throttled, since one broken model can
-   * produce a burst of these.
+   * Refresh discovery after a seller rejects a model, or no cached seller
+   * lists it (null `peerId`). Throttled across all models and sellers.
    *
    * Deliberately does NOT touch peer health: the response itself is proof of
    * life (`_recordPeerResponseHealth` treats any sub-500 answer as such), and
@@ -5479,21 +5475,14 @@ export class BuyerProxy {
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
       const cacheAgeMs = Date.now() - this._cacheLastUpdatedAtMs
-      const modelNotFound = {
-        type: 'model_not_found',
-        code: 'model_not_found',
-        message: `No policy-allowed peer currently serves model "${requestedService}".`,
-        param: 'model',
-      }
-      // Nobody in a fresh cache lists the model at all: say so now instead of after a full sweep.
+      // No seller in a fresh cache lists the model: answer 404 now, not after a full sweep.
       // A router's recommendation keeps the 502 that moves on to its next one.
-      if (selection.candidatePeers.length === 0 && cacheAgeMs <= this._peerCacheTtlMs
-        && source === 'direct' && !this._initialDiscoveryRunning()
-        && buildNetworkServiceOffers(peers, { includeFailing: true, modelKey: canonicalModelKey(requestedService) }).length === 0) {
+      const fastMiss = source === 'direct' && selection.candidatePeers.length === 0 && routeRequiredParameters.length === 0
+        && cacheAgeMs <= this._peerCacheTtlMs && !this._initialDiscoveryRunning()
+        && findAdvertisedServiceProtocols(peers, requestedService, true).length === 0
+      if (fastMiss) {
         this._onModelNotFound(null, requestedService)
-        return dispatchFailure(404, { 'content-type': 'application/json' }, JSON.stringify({ error: modelNotFound }))
-      }
-      if ((selection.candidatePeers.length === 0 || cacheAgeMs > this._peerCacheTtlMs) && !this._initialDiscoveryRunning()) {
+      } else if ((selection.candidatePeers.length === 0 || cacheAgeMs > this._peerCacheTtlMs) && !this._initialDiscoveryRunning()) {
         discoveredPeers = await this._getPeers({ forceRefresh: true })
         selection = selectModelPeers(discoveredPeers)
       }
@@ -5606,7 +5595,7 @@ export class BuyerProxy {
           log(`Request rejected: no seller of ${requestedService} usable yet; discovery still running`)
           return this._discoveryInProgressFailure(requestedService)
         }
-        return dispatchFailure(capabilityRequired ? 422 : 502, { 'content-type': 'application/json' }, JSON.stringify({
+        return dispatchFailure(capabilityRequired ? 422 : fastMiss ? 404 : 502, { 'content-type': 'application/json' }, JSON.stringify({
           error: capabilityRequired
             ? {
                 type: 'required_capability_unavailable',
@@ -5614,7 +5603,12 @@ export class BuyerProxy {
                 message: `No policy-allowed seller for model "${requestedService}" advertises required parameter(s): ${routeRequiredParameters.join(', ')}.`,
                 param: REQUIRED_PARAMETERS_HEADER,
               }
-            : modelNotFound,
+            : {
+                type: 'model_not_found',
+                code: 'model_not_found',
+                message: `No policy-allowed peer currently serves model "${requestedService}".`,
+                param: 'model',
+              },
         }))
       }
 

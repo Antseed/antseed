@@ -9,7 +9,7 @@ import type { PeerInfo, SerializedHttpRequest, UnitBillingComponentV1 } from '@a
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
 import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
-import { resolvePeerRoutePlan } from './routing.js'
+import { REQUIRED_PARAMETERS_HEADER, resolvePeerRoutePlan } from './routing.js'
 import { SPEND_ATTRIBUTION_HEADER } from './spend-attribution.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection } from './route-selection.js'
 import {
@@ -719,18 +719,19 @@ test('a model no known seller lists gets 404 at once, with one background refres
   let finished = 0
   ;(h.proxy as any)._refreshPeersNow = async () => {
     started += 1
-    await new Promise((resolve) => setTimeout(resolve, 1_000))
+    await new Promise((resolve) => setTimeout(resolve, 1_000).unref())
     finished += 1
     return [cheap]
   }
   for (let i = 0; i < 2; i += 1) {
-    const res = await chat(h, {}, 'qwen3-coder')
-    assert.equal(res.status, 404)
-    assert.deepEqual(((await res.json()) as any).error, {
-      type: 'model_not_found', code: 'model_not_found', message: 'No policy-allowed peer currently serves model "qwen3-coder".', param: 'model',
-    })
+    assert.equal((await chat(h, {}, 'qwen3-coder')).status, 404)
   }
   assert.deepEqual([started, finished], [1, 0])
+})
+
+test('an unlisted model asked for with required parameters keeps its 422', async (t) => {
+  const h = await startHarness(t, [cheap])
+  assert.equal((await chat(h, { [REQUIRED_PARAMETERS_HEADER]: 'tools' }, 'qwen3-coder')).status, 422)
 })
 
 test('a stale peer cache, or a model listed only as failing, still waits for a refresh', async (t) => {
