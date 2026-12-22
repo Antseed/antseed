@@ -65,7 +65,7 @@ In the same broadcast, from `VERIFICATION_OWNER`:
 | `TEE_BOOTSTRAP_REVOCATION_NONCE` | 0 | Roles are granted only while the auditor registry's `revocationNonce` is this. The runner sets it to the value it found at the first run |
 
 A run stops before Forge starts when `packages/contracts/.env` gives one of these settings another value than the run
-uses, since Forge reads that file itself.
+uses, since Forge reads that file itself; write the auditor list there on one line.
 
 ## Re-runs
 
@@ -81,6 +81,10 @@ revoked. Refused before anything is sent:
 
 - **Auditors:** `auditorRegistry.setAuditorRoles(auditor, roles | ROLE_TEE_ATTESTATION)` for anybody not in
   `TEE_AUDITORS`. It sets the whole mask, so include the roles the auditor already has.
+- **Releases, before the first attestations and in this order:** `@antseed/antseed-verifier` with the image digest in its
+  node claim, then Node and CLI releases that pin that version and carry the generated module address. Until an auditor
+  and its running buyer use them, `tee attest` reports nothing. Buyers need no release for M007 beyond the one M006's
+  manual step 4 asks for: they read the registry's combined multiplier.
 - **Points:** the bonus applies to settlements once the V2 points policy is active (M006's manual step 4).
 - **Pause:** `verificationRegistry.setModuleEnabled(1, false)`. Live attestations give their bonus again
   when it is re-enabled.
