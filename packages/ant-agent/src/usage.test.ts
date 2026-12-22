@@ -233,21 +233,26 @@ describe('agent loop usage of a complete answer', () => {
     }
   });
 
-  it('a usage chunk before the text does not hold the text back', async () => {
-    const answer = chatSse(true, CHAT);
-    const usageFirst = `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 1000, completion_tokens: 0 } })}\n\n`;
-    let textBeforeEnd = false;
-    const inner = scriptedProvider([chatSse(false, CHAT), usageFirst + answer]);
+  /** Runs a chat request, and also returns what the buyer had received when the last call had sent everything. */
+  async function streamAndWatch(bodies: string[]) {
+    const chunks: Uint8Array[] = [];
+    let beforeEnd = '';
+    const inner = scriptedProvider(bodies);
     const streamed = inner.handleRequestStream!;
-    const received: Uint8Array[] = [];
     inner.handleRequestStream = async (req, callbacks) => {
       const response = await streamed(req, callbacks);
-      textBeforeEnd = decoder.decode(Buffer.concat(received)).includes(ANSWER);
+      beforeEnd = decoder.decode(Buffer.concat(chunks));
       return response;
     };
-    await new AntAgentProvider(inner, agent).handleRequestStream!(makeReq('chat'), { onResponseStart: () => {}, onResponseChunk: (chunk) => { received.push(chunk.data); } });
-    expect(textBeforeEnd).toBe(true);
-    expect(cost(new Uint8Array(Buffer.concat(received)), 'chat')).toBe(CHAT_COST);
+    await new AntAgentProvider(inner, agent).handleRequestStream!(makeReq('chat'), { onResponseStart: () => {}, onResponseChunk: (chunk) => { chunks.push(chunk.data); } });
+    return { received: new Uint8Array(Buffer.concat(chunks)), beforeEnd };
+  }
+
+  it('a usage chunk before the text does not hold the text back', async () => {
+    const usageFirst = `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 1000, completion_tokens: 0 } })}\n\n`;
+    const { received, beforeEnd } = await streamAndWatch([chatSse(false, CHAT), usageFirst + chatSse(true, CHAT)]);
+    expect(beforeEnd).toContain(ANSWER);
+    expect(cost(received, 'chat')).toBe(CHAT_COST);
   });
 
   it('cache hits reported under different names per call keep the cached price', async () => {
@@ -264,8 +269,38 @@ describe('agent loop usage of a complete answer', () => {
     expect(cost(received, 'chat')).toBe(CHAT_COST);
   });
 
-  it('a usage event of a tool round split over two data lines is counted', async () => {
-    const { received } = await stream(scriptedProvider([splitUsage(chatSse(false, CHAT)), chatSse(true, CHAT)]), 'chat');
+  // `splitUsage` spreads the event over two data lines with a comment between them.
+  const RESPONSES = { input_tokens: 1000, output_tokens: 20 };
+  it.each<[name: string, format: Format, bodies: string[]]>([
+    ['of a tool round', 'chat', [splitUsage(chatSse(false, CHAT)), chatSse(true, CHAT)]],
+    ['of a chat answer', 'chat', [chatSse(false, CHAT), splitUsage(chatSse(true, CHAT))]],
+    ['of a responses answer', 'responses', [responsesSse(false, RESPONSES), splitUsage(responsesSse(true, RESPONSES))]],
+    ['after a one-line one', 'chat', [chatSse(false, CHAT), splitUsage(chatSse(true, CHAT)).replace('"finish_reason":"stop"}],"usage":null', `"finish_reason":"stop"}],"usage":${JSON.stringify({ ...CHAT, completion_tokens: 10 })}`)]],
+  ])('a usage event %s spread over two data lines is counted, and the last report is a valid event', async (_name, format, bodies) => {
+    for (const eol of ['\n', '\r\n']) {
+      const { received, text } = await stream(scriptedProvider(bodies.map((body) => body.replaceAll('\n', eol))), format);
+      expect(cost(received, format)).toBe(CHAT_COST);
+      expect(text.replaceAll(eol, '')).not.toMatch(/[\r\n]/);
+      const events = text.split(eol + eol).map((event) => event.split(eol).filter((line) => line.startsWith('data: ')).map((line) => line.slice(6)).join('\n'));
+      const reports = events.filter((data) => data.startsWith('{')).map((data) => JSON.parse(data)).map((data) => (data.response ?? data).usage).filter(Boolean);
+      expect(reports.at(-1)).toMatchObject(format === 'chat' ? { prompt_tokens: 2000, completion_tokens: 40 } : { input_tokens: 2000, output_tokens: 40 });
+      if (bodies[1]!.includes(': keepalive')) expect(text).toContain(`${eol}: keepalive${eol}${eol}`);
+    }
+  });
+
+  it.each(['stream', 'JSON'])('a Messages %s answer reports the cache writes of every call, at the same price', async (kind) => {
+    const { received, returned } = await stream(scriptedProvider(kind === 'stream' ? STREAMS.anthropic : JSON_ANSWERS), 'anthropic');
+    const answer = kind === 'stream' ? received : returned;
+    // Each call writes 50 of its fresh input tokens to the cache.
+    expect(decoder.decode(answer)).toContain('"input_tokens":2320,"cache_creation_input_tokens":150,"cache_read_input_tokens":4000,"output_tokens":570');
+    expect(cost(answer, 'anthropic')).toBe(TOTAL_COST);
+  });
+
+  it('a chat choice that goes on after another one finished is not held back', async () => {
+    const chunk = (index: number, content: string, finish: string | null, usage: Usage | null = null): [null, unknown] => [null, { choices: [{ index, delta: { content }, finish_reason: finish }], usage }];
+    const answer = sse([chunk(0, 'one', null), chunk(0, '', 'stop', CHAT), chunk(1, 'the other choice', null), chunk(1, '', 'stop'), [null, { choices: [], usage: CHAT }], [null, '[DONE]']]);
+    const { received, beforeEnd } = await streamAndWatch([chatSse(false, CHAT), answer]);
+    expect(beforeEnd).toContain('the other choice');
     expect(cost(received, 'chat')).toBe(CHAT_COST);
   });
 
@@ -398,9 +433,7 @@ describe('agent loop usage of an irregular loop', () => {
   const messagesAnswer = anthropicSse(true, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 });
 
   it.each<[name: string, format: Format, bodies: string[], price: number | null]>([
-    ['the last usage event has two data lines (chat)', 'chat', [chatCall, splitUsage(chatAnswer)], 3300],
-    ['the last usage event has two data lines (responses)', 'responses', [responsesCall, splitUsage(responsesSse(true, usage))], 3300],
-    ['only the last of two usage events has two data lines', 'chat', [chatCall, splitUsage(chatAnswer).replace('"finish_reason":"stop"}],"usage":null', `"finish_reason":"stop"}],${oneUsage}`)], 3300],
+['an event after the last readable usage report is not valid JSON', 'chat', [chatCall, chatAnswer.replace('"finish_reason":"stop"}],"usage":null', `"finish_reason":"stop"}],${oneUsage}`).replace('"choices":[],"usage":{', '"choices":[],"usage":\ndata: garbage{')], 3300],
     ['the answer reports no usage (chat)', 'chat', [chatCall, chatSse(true, null)], null],
     ['the answer reports empty usage (responses)', 'responses', [responsesCall, responsesSse(true, {})], 0],
     ['a tool round reports no usage (responses)', 'responses', [responsesCall, responsesSse(false, {}), responsesSse(true, usage)], 3300],
