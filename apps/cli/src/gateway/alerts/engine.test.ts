@@ -723,6 +723,13 @@ test('verifier: a failed run is over only with a real run, not while its audit w
   assert.match((await alerts.verifierSummary())!.issues[0]!.message, /model-a: out of credit/)
   await recordRunHealth(dir, none(), now)
   assert.deepEqual(await tick(), ['verifier.run_ok'])
+  await recordRunHealth(dir, { ...none(), error: new Error('buyer proxy is not connected') }, now)
+  assert.deepEqual(await tick(), ['verifier.run_failed'])
+  await recordRunHealth(dir, { ...none(), failureWaits: true }, now)
+  assert.deepEqual([await tick(), store.getAlertIncident(workspaceId(), 'verifier.run_failed') !== null], [[], true], 'nobody checked its cause')
+  await updateVerifierHealth(dir, () => ({ epoch: { epoch: '8', endsAt: 2e9, unsubmittedModels: [], minConfirmationRemainingSec: null, confirmationCheckedAt: now } }))
+  await recordRunHealth(dir, { ...none(), failureWaits: true }, now)
+  assert.deepEqual([await tick(), store.getAlertIncident(workspaceId(), 'verifier.run_failed')], [[], null], 'closed without a recovery in the next epoch')
 })
 
 test('verifier: an incident that ends while no destination takes verifier alerts is closed without a word', async () => {

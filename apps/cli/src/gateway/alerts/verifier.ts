@@ -128,7 +128,7 @@ function checkWatch(watch: WatchHealth, watchAlive: boolean, now: number, { add,
   } else over('verifier.running', 'verifier.stopped')
 }
 
-function checkRun(run: NonNullable<VerifierHealthV1['run']>, { add, over }: VerifierCheckHelpers): void {
+function checkRun(run: NonNullable<VerifierHealthV1['run']>, { add, over, supersede }: VerifierCheckHelpers): void {
   const reason = sentence(run.message ?? 'The verifier recorded no reason')
   if (run.depositShortfall) {
     add({
@@ -142,7 +142,8 @@ function checkRun(run: NonNullable<VerifierHealthV1['run']>, { add, over }: Veri
       title: run.failedModels.length > 0 ? `Verifier could not audit ${run.failedModels.length} model${run.failedModels.length === 1 ? '' : 's'}` : 'Verifier run failed',
       message: reason, data: { reason: run.message, failed_models: run.failedModels },
     })
-  } else if (run.ok) over('verifier.run_ok', 'verifier.run_failed')
+  } else if (run.ok && run.endedUnproven) supersede('verifier.run_failed')
+  else if (run.ok) over('verifier.run_ok', 'verifier.run_failed')
 }
 
 function checkGas(submit: NonNullable<VerifierHealthV1['submit']>, { add, over, supersede }: VerifierCheckHelpers): void {

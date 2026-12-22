@@ -363,13 +363,14 @@ export async function recordRunHealth(
   const reasons = [...failedModels].map(([model, reason]) => `${model}: ${healthMessage(reason)}`)
   const problem = depositShortfall ?? (error !== undefined ? error : reasons.length > 0
     ? `${reasons[0]}${reasons.length > 1 ? ` (and ${reasons.length - 1} more model(s))` : ''}` : null)
-  await updateVerifierHealth(evidenceDir, ({ run }) => {
+  await updateVerifierHealth(evidenceDir, ({ run, epoch }) => {
     const shortfall = depositShortfall ?? run?.depositShortfall ?? null
     const recorded = kind === 'ok' && shortfall ? 'deposit_shortfall' : kind
     const message = problem ?? shortfall
-    // Neither an RPC error nor a run that left the failed audit waiting ends an earlier failure.
+    const unproven = kind === 'ok' && problems.failureWaits === true && run?.kind !== 'rpc_error'
+    // An RPC error ends no failure, and a run that proves nothing changes nothing, except a failure of an earlier epoch.
     const stands = (kind === 'rpc_error' && run?.kind === 'failed')
-      || (kind === 'ok' && problems.failureWaits === true && run?.ok === false && run.kind !== 'rpc_error')
+      || (unproven && (run?.ok === true || run?.epoch === epoch?.epoch))
     return {
       run: (busy || stands) && run ? { ...run, at: now } : {
         at: now,
@@ -379,6 +380,8 @@ export async function recordRunHealth(
         message: busy || message === null ? null : healthMessage(message),
         failedModels: [...failedModels.keys()],
         depositShortfall: shortfall ? healthMessage(shortfall) : null,
+        ...(epoch ? { epoch: epoch.epoch } : {}),
+        ...(unproven ? { endedUnproven: true as const } : {}),
       },
     }
   }, now)

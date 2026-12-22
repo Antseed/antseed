@@ -890,7 +890,7 @@ export interface VerifierRoundOutcome {
   failed?: boolean
   /** What of it the operator has to fix, for the health snapshot. */
   problems?: RunAuditProblems
-  /** Nothing was audited, or a failed audit still waits for its retry, so the round ends no earlier failure. */
+  /** Nothing was audited, or an audit that failed for more than the seller's own failure waits for its retry: an earlier failure is not over. */
   failureWaits?: boolean
 }
 
@@ -2660,7 +2660,8 @@ export async function runVerifierRound(
           enrollmentFailures,
           healthEnrollmentFailures,
           failed: status.failures > 0 || skippedUnpriced,
-          failureWaits: left.retryAuditor + left.retrySeller > 0,
+          failureWaits: status.auditsCompleted + extensionTotals.extended === 0
+            || retryMaterialCells(finalState).some((cell) => cell.action === 'retry' && cell.blame !== 'seller'),
           problems: {
             ...auditProblems,
             failedModels: new Map([...unpriced, ...auditProblems.failedModels]),

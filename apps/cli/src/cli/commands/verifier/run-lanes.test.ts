@@ -1748,25 +1748,41 @@ test('verifier run records its outcome and the epoch in the health snapshot, als
   assert.equal((await status(scenario)).state, 'failed')
 }))
 
-test('a failed audit that waits for its retry stays the run\'s outcome until the retry succeeds', async () => withScenario(async (scenario) => {
-  scenario.assigned = true
-  const { loadConfig } = fakeHolder.laneFakes
-  fakeHolder.laneFakes['loadConfig'] = async () => loadConfig!()
-  const sells = (models: string[]) => { scenario.snapshots = [snapshot([{ ...seller('aa'.repeat(20), models), onChainAgentId: 5 } as PeerInfo])] }
-  sells(['model-a'])
-  scenario.questionSets = new Set(['model-a', 'model-b'])
-  const verdict = computeKbfVerdict({ selfHamming: 30, selfTotal: 300, minCoverage: 0.5, minDiffCoverage: 0.8, targetMatchVector: Array.from({ length: 100 }, () => 1) })
-  scenario.firstResult = (model, peerId) => ({
-    ...closeCallResult(model, peerId), status: verdict.verdict, stats: { ...verdict.stats, selfCoverage: 1 }, correctProbeCount: 100, incorrectProbeCount: 0, correctRate: 1,
+/** Runs the real `verifier run` of an auditor with assigned models; returns the run's health and the models it audited. */
+async function healthScenario(body: (input: {
+  scenario: Scenario
+  sells: (...sellers: string[][]) => void
+  runCommand: () => Promise<[string, string[], string[]]>
+}) => Promise<void>): Promise<void> {
+  await withScenario(async (scenario) => {
+    scenario.assigned = true
+    const { loadConfig } = fakeHolder.laneFakes
+    fakeHolder.laneFakes['loadConfig'] = async () => loadConfig!()
+    const verdict = computeKbfVerdict({ selfHamming: 30, selfTotal: 300, minCoverage: 0.5, minDiffCoverage: 0.8, targetMatchVector: Array.from({ length: 100 }, () => 1) })
+    scenario.firstResult = (model, peerId) => ({
+      ...closeCallResult(model, peerId), status: verdict.verdict, stats: { ...verdict.stats, selfCoverage: 1 }, correctProbeCount: 100, incorrectProbeCount: 0, correctRate: 1,
+    })
+    await body({
+      scenario,
+      sells: (...sellers) => {
+        scenario.snapshots = [snapshot(sellers.map((models, index) => (
+          { ...seller(['aa', 'bb', 'cc'][index]!.repeat(20), models), onChainAgentId: 5 + index } as PeerInfo
+        )))]
+      },
+      runCommand: async () => {
+        const program = new Command().exitOverride().option('--data-dir <path>').option('--config <path>')
+        registerVerifierRunCommand(program.command('verifier'))
+        scenario.log.length = 0
+        await program.parseAsync(['--data-dir', scenario.dir, '--config', join(scenario.dir, 'config.json'), 'verifier', 'run', '--skip-version-check'], { from: 'user' })
+        const { kind, failedModels, endedUnproven } = (await readVerifierHealth(scenario.evidenceDir))!.run!
+        return [endedUnproven ? 'closed' : kind, failedModels, [...new Set(scenario.log.filter((line) => line.startsWith('audit')).map((line) => line.match(/model-\w/)![0]))]]
+      },
+    })
   })
-  const runCommand = async () => {
-    const program = new Command().exitOverride().option('--data-dir <path>').option('--config <path>')
-    registerVerifierRunCommand(program.command('verifier'))
-    scenario.log.length = 0
-    await program.parseAsync(['--data-dir', scenario.dir, '--config', join(scenario.dir, 'config.json'), 'verifier', 'run', '--skip-version-check'], { from: 'user' })
-    const { kind, failedModels } = (await readVerifierHealth(scenario.evidenceDir))!.run!
-    return [kind, failedModels, [...new Set(scenario.log.filter((line) => line.startsWith('audit')).map((line) => line.match(/model-\w/)![0]))]]
-  }
+}
+
+test('a failed audit that waits for its retry stays the run\'s outcome until the retry succeeds', async () => healthScenario(async ({ scenario, sells, runCommand }) => {
+  sells(['model-a'])
   scenario.audit = async () => { throw new Error('something broke') }
   assert.deepEqual(await runCommand(), ['failed', ['model-a'], ['model-a']], 'its second round finds nothing due')
   scenario.audit = async () => undefined
@@ -1776,6 +1792,106 @@ test('a failed audit that waits for its retry stays the run\'s outcome until the
   await afterRetrySpacing(async () => {
     assert.deepEqual(await runCommand(), ['ok', [], ['model-a']])
   })
+}))
+
+/** Another epoch starts, in which nothing was audited yet. */
+function nextEpoch(scenario: Scenario): void {
+  const startedAt = Math.floor(Date.now() / 1_000) - 60
+  scenario.window = { ...scenario.window, epoch: String(Number(scenario.window.epoch) + 1), startedAt, endsAt: startedAt + 86_400 }
+}
+
+test('a failed audit whose retry was given up stays in its epoch and closes without a recovery in the next', async () => healthScenario(async ({ scenario, sells, runCommand }) => {
+  sells(['model-a'])
+  scenario.audit = async () => { throw new Error('something broke') }
+  assert.deepEqual(await runCommand(), ['failed', ['model-a'], ['model-a']])
+  await afterRetrySpacing(async () => {
+    sells(['model-c'])
+    assert.deepEqual(await runCommand(), ['failed', ['model-a'], []])
+    nextEpoch(scenario)
+    assert.deepEqual(await runCommand(), ['closed', [], []], 'no seller of an assigned model')
+    assert.deepEqual(await runCommand(), ['closed', [], []], 'another idle run changes nothing')
+  })
+}))
+
+test('a seller\'s own failure that waits for its retry does not hold an auditor failure that is over', async () => healthScenario(async ({ scenario, sells, runCommand }) => {
+  sells(['model-a'])
+  scenario.audit = async () => { throw new Error('buyer proxy stopped') }
+  assert.deepEqual((await runCommand()).slice(0, 2), ['failed', ['model-a']])
+  sells(['model-a'], ['model-b'])
+  scenario.audit = async () => undefined
+  const { firstResult } = scenario
+  scenario.firstResult = (model, peerId) => (model === 'model-a' ? firstResult!(model, peerId) : {
+    ...closeCallResult(model, peerId), status: 'UNDETERMINED', responseAuthVerified: false,
+    outcomeReason: { code: 'transport_error', summary: 'connection reset', retryable: true, source: 'transport', affectedBatchCount: 1, totalBatchCount: 10, nextAction: 'retry later' },
+  })
+  assert.deepEqual(await runCommand(), ['ok', [], ['model-a', 'model-b']])
+}))
+
+test('a run that found no seller to audit does not end a failed question build', async () => healthScenario(async ({ scenario, sells, runCommand }) => {
+  sells(['model-a', 'model-b'])
+  scenario.build = async () => { throw new Error('401 key rejected') }
+  assert.deepEqual(await runCommand(), ['failed', ['model-a', 'model-b'], []])
+  scenario.build = async () => undefined
+  sells(['model-c'])
+  assert.deepEqual(await runCommand(), ['failed', ['model-a', 'model-b'], []])
+  assert.deepEqual(await runCommand(), ['failed', ['model-a', 'model-b'], []], 'nor with a run on record')
+  sells(['model-a'])
+  assert.deepEqual(await runCommand(), ['ok', [], ['model-a']])
+}))
+
+test('used-up attempts keep the failure until a run audits again', async () => healthScenario(async ({ scenario, sells, runCommand }) => {
+  sells(['model-a'])
+  scenario.audit = async () => { throw new Error('buyer proxy stopped') }
+  for (let command = 0; command < 3; command += 1) assert.deepEqual((await runCommand()).slice(0, 2), ['failed', ['model-a']])
+  assert.deepEqual(await runCommand(), ['failed', ['model-a'], []], 'no attempt is left')
+  scenario.audit = async () => undefined
+  sells(['model-a', 'model-b'])
+  assert.deepEqual(await runCommand(), ['ok', [], ['model-b']])
+}))
+
+/** More approved auditors than models, and this one has none in EPOCH or the epoch after it. */
+function assignNothing(scenario: Scenario): void {
+  fakeHolder.laneFakes['loadAuditorSetEvents'] = () => [AUDITOR, ...['2', '3', '4', '5'].map((digit) => `0x${digit.repeat(40)}`)].map((auditor, logIndex) => (
+    { auditor, approved: true, blockNumber: 1, logIndex, timestamp: scenario.window.startedAt - 100, transactionHash: '0x01' }
+  ))
+}
+
+test('a failed confirmation another auditor took over stays in its epoch and closes without a recovery in the next', async () => healthScenario(async ({ scenario, sells, runCommand }) => {
+  assignNothing(scenario)
+  sells(['model-a'])
+  scenario.confirmations = [{ model: 'model-a', agentId: '5' }]
+  scenario.confirmationsWaitOnDiff = true
+  scenario.audit = async () => { throw new Error('buyer proxy stopped') }
+  assert.deepEqual((await runCommand()).slice(0, 2), ['failed', ['model-a']])
+  scenario.confirmations = []
+  assert.deepEqual(await runCommand(), ['failed', ['model-a'], []])
+  nextEpoch(scenario)
+  assert.deepEqual(await runCommand(), ['closed', [], []])
+}))
+
+test('a failed confirmation that waits holds the failure, also after a first look of the same seller', async () => healthScenario(async ({ scenario, sells, runCommand }) => {
+  sells(['model-a'])
+  assert.deepEqual(await runCommand(), ['ok', [], ['model-a']])
+  scenario.confirmations = [{ model: 'model-a', agentId: '5' }]
+  scenario.confirmationsWaitOnDiff = true
+  scenario.firstReportedAt = Math.floor(Date.now() / 1_000) + 60
+  scenario.audit = async () => { throw new Error('buyer proxy stopped') }
+  assert.deepEqual((await runCommand()).slice(0, 2), ['failed', ['model-a']])
+  scenario.audit = async () => undefined
+  sells(['model-a'], ['model-b'])
+  assert.deepEqual(await runCommand(), ['failed', ['model-a'], ['model-b']])
+}))
+
+test('a run that stopped with an error stays the outcome of an idle run until the next epoch', async () => healthScenario(async ({ scenario, runCommand }) => {
+  assignNothing(scenario)
+  await runCommand()
+  const { loadEpochAuditEvents } = fakeHolder.laneFakes
+  fakeHolder.laneFakes['loadEpochAuditEvents'] = () => { throw new Error('something broke') }
+  await assert.rejects(runCommand)
+  fakeHolder.laneFakes['loadEpochAuditEvents'] = loadEpochAuditEvents!
+  assert.deepEqual(await runCommand(), ['failed', [], []])
+  nextEpoch(scenario)
+  assert.deepEqual(await runCommand(), ['closed', [], []])
 }))
 
 test('an RPC error while reading the DIFF hold is still one for the health snapshot', async () => withScenario(async (scenario) => {

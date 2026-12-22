@@ -46,6 +46,10 @@ export interface RunHealth {
   message: string | null
   failedModels: string[]
   depositShortfall: string | null
+  /** The epoch the outcome is from, when known. */
+  epoch?: string
+  /** A new epoch began after a failure and no run has audited since: its alert closes without a recovery. */
+  endedUnproven?: true
 }
 
 export type SubmitHealthKind = 'ok' | 'gas_out' | 'stuck_tx' | 'rpc_error' | 'failed'
