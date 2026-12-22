@@ -157,17 +157,17 @@ import {
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import {
   extractConversationIdentity,
-  derivedSessionId,
+  deriveSession,
   UPSTREAM_SESSION_HEADER,
   requestClientTool,
   hasEarlierTurns,
-  messageCount,
   trackedSessionKey,
   isCompletionRequestPath,
   isTitleGenerationRequest,
   parseRequestBodyObject,
   withUpstreamSessionHeader,
   type ConversationIdentity,
+  type DerivedSession,
 } from './conversation-identity.js'
 import { ConversationStore, conversationId, removeLegacyConversationFiles, type ConversationRouterSelection, type StoredConversation } from './conversation-store.js'
 import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
@@ -902,8 +902,8 @@ type BuyerDispatchContext = {
   chatPinnedModel: string | null
   preferredConversationPeerId: string | null
   routingConversationKey: string | null
-  /** The `session_id` the buyer derived for a client that named no session. */
-  derivedSession: string | null
+  /** The session the buyer derived for a client that named none. */
+  derivedSession: DerivedSession | null
   /** Gateway spend tag of the client request; router purchases and attempts get new IDs and inherit it. */
   spendAttributionTag: string | null
   /** Request IDs tracked for chat spend while this client request runs; ended when it is done. */
@@ -1617,8 +1617,8 @@ export class BuyerProxy {
   private readonly _conversations = new ConversationStore()
   /** Keys every session id this buyer derives, so no other buyer derives the same one. Never stored. */
   private readonly _sessionHashSecret = randomBytes(32)
-  /** By derived session: the seller that last answered it, and how many messages that request had. Oldest answer first. */
-  private readonly _derivedSessionAnswers = new Map<string, { peerId: string; messages: number }>()
+  /** By derived session id: the seller that last answered it, and the last `history` entry of the request it answered. Oldest answer first. */
+  private readonly _derivedSessionAnswers = new Map<string, { peerId: string; answered: string }>()
   /**
    * Wall-clock of the last model-request activity (dispatch or streamed
    * frame). Exposed on /_antseed/buyer-usage so the desktop pill can show a
@@ -2156,6 +2156,8 @@ export class BuyerProxy {
     requiredParameters: readonly string[]
     requestPolicy: RoutingPolicy | null
     preferredPeerId: string | null
+    /** The seller that answered the turn this request continues, for a client that named no session. Unlike `preferredPeerId`, it yields while at its concurrency limit. */
+    derivedPeerId?: string | null
     /** Route preview: no random spreading or probing, so it shows the expected order. */
     deterministic?: boolean
     /** Stable key of the conversation, so all its turns go to the seller holding its prompt cache. */
@@ -2311,6 +2313,8 @@ export class BuyerProxy {
     const isRateLimited = (candidate: (typeof ranked)[number]): boolean =>
       !input.deterministic
       && this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now)
+    const isSaturated = (candidate: (typeof ranked)[number]): boolean => typeof candidate.peer.maxConcurrency === 'number' && candidate.peer.maxConcurrency > 0
+      && (this._inFlightBySeller.get(candidate.peerId.toLowerCase()) ?? 0) >= candidate.peer.maxConcurrency
     const openChannels = input.openChannels ? input.openChannels() : this._openChannelPeers(request.headers[BUYER_IDENTITY_HEADER])
     // Among the sellers the buyer's limits allow, rank by what this buyer has
     // seen them do: expected cost of a successful answer, spread across the
@@ -2326,8 +2330,7 @@ export class BuyerProxy {
         : candidate.minImageUsdPerImage,
       coolingDown: isCooling(candidate) || isRateLimited(candidate),
       ...(openChannels ? { channelOpen: modelRouteTotalPrice(candidate) === 0 || openChannels.has(candidate.peerId.toLowerCase()) } : {}),
-      saturated: typeof candidate.peer.maxConcurrency === 'number' && candidate.peer.maxConcurrency > 0
-        && (this._inFlightBySeller.get(candidate.peerId.toLowerCase()) ?? 0) >= candidate.peer.maxConcurrency,
+      saturated: isSaturated(candidate),
       reported: candidate.offer.performance ?? null,
     }), this._sellerHealth, shape, {
       now,
@@ -2372,7 +2375,7 @@ export class BuyerProxy {
     }
     // Conversation affinity is a soft preference: it only reorders sellers the
     // policy already allows, and yields to an explicit per-model route.
-    const preferredPeerId = input.preferredPeerId
+    const preferredPeerId = input.preferredPeerId ?? input.derivedPeerId
     let conversationFirst = false
     if (preferredPeerId && !findModelRoute(effectivePolicy, requestedService)) {
       const preferredIndex = candidates.findIndex((candidate) => (
@@ -2380,6 +2383,7 @@ export class BuyerProxy {
         && !isCoolingDown(this._peerHealth.get(candidate.peer.peerId), now)
         && !healthOf(candidate).unhealthy
         && !isRateLimited(candidate)
+        && (input.preferredPeerId !== null || !isSaturated(candidate))
       ))
       if (preferredIndex > 0) {
         const [preferred] = candidates.splice(preferredIndex, 1)
@@ -4912,9 +4916,9 @@ export class BuyerProxy {
     // A client that names no session (a plain SDK call) is not a chat, but its
     // conversation still needs one upstream session for its prompt cache.
     const derivedSession = isConversationRequest && !conversationIdentity
-      ? derivedSessionId(serializedReq.headers, conversationBody, { secret: this._sessionHashSecret, buyerIdentity: buyerIdentity ?? null })
+      ? deriveSession(serializedReq.headers, conversationBody, { secret: this._sessionHashSecret, buyerIdentity: buyerIdentity ?? null })
       : null
-    if (derivedSession) serializedReq.headers[UPSTREAM_SESSION_HEADER] = derivedSession
+    if (derivedSession) serializedReq.headers[UPSTREAM_SESSION_HEADER] = derivedSession.id
     // Internal marker from the system proxy: source profile used only for
     // local conversation attribution. Stripped here so it never reaches a seller.
     delete serializedReq.headers[SYSTEM_PROXY_SOURCE_HEADER]
@@ -5348,9 +5352,11 @@ export class BuyerProxy {
     else res.once('finish', () => this._conversations.recordAnswer(conversationId, route))
   }
 
-  private _recordDerivedSessionAnswer(session: string, peerId: string, messages: number): void {
-    this._derivedSessionAnswers.delete(session)
-    this._derivedSessionAnswers.set(session, { peerId: peerId.toLowerCase(), messages })
+  /** Remembers the seller that answered a derived session, so the next turn goes back to it. An error is no answer. */
+  private _recordDerivedSessionAnswer(session: DerivedSession | null, peerId: string, result: CompletedPeerDispatch, statusCode: number): void {
+    if (!session || !isDispatchAnswer(result, statusCode)) return
+    this._derivedSessionAnswers.delete(session.id)
+    this._derivedSessionAnswers.set(session.id, { peerId: peerId.toLowerCase(), answered: session.history.at(-1)! })
     if (this._derivedSessionAnswers.size > MAX_DERIVED_SESSIONS) {
       this._derivedSessionAnswers.delete(this._derivedSessionAnswers.keys().next().value!)
     }
@@ -5519,8 +5525,8 @@ export class BuyerProxy {
       // One the buyer derived a session for goes back to the seller that answered
       // it last, but only when this request continues that turn. Sharing an opening
       // is no proof: a batch over one prompt or the same examples keeps spreading.
-      const derivedAnswer = derivedSession && hasEarlierTurns(conversationBody) ? this._derivedSessionAnswers.get(derivedSession) : undefined
-      const derivedSeller = derivedAnswer && messageCount(conversationBody) > derivedAnswer.messages ? derivedAnswer.peerId : null
+      const derivedAnswer = derivedSession && hasEarlierTurns(conversationBody) ? this._derivedSessionAnswers.get(derivedSession.id) : undefined
+      const derivedPeerId = derivedAnswer && derivedSession?.history.slice(0, -1).includes(derivedAnswer.answered) ? derivedAnswer.peerId : null
       const shape = requestShape(serializedReq)
       const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({
         modelPeers: selection.candidatePeers,
@@ -5532,7 +5538,8 @@ export class BuyerProxy {
         explicitProvider,
         requiredParameters: routeRequiredParameters,
         requestPolicy,
-        preferredPeerId: preferredConversationPeerId ?? derivedSeller,
+        preferredPeerId: preferredConversationPeerId,
+        derivedPeerId,
         affinityKey,
         ...(deterministic ? { deterministic } : {}),
       })
@@ -5781,7 +5788,7 @@ export class BuyerProxy {
             if (trackedConversationId && answered) {
               this._recordConversationRoute(res, trackedConversationId, `${selected.peer.peerId}@${selected.serviceId}`, conversationPinAtRouting, result)
             }
-            if (derivedSession && answered) this._recordDerivedSessionAnswer(derivedSession, selected.peer.peerId, messageCount(conversationBody))
+            this._recordDerivedSessionAnswer(derivedSession, selected.peer.peerId, result, res.statusCode)
             return result
           }
           // Never retry a video on another seller: a create may already have
@@ -6076,6 +6083,7 @@ export class BuyerProxy {
     if (result.done && trackedConversationId && pinnedServiceId && (source === 'direct' || isDispatchAnswer(result, res.statusCode))) {
       this._recordConversationRoute(res, trackedConversationId, `${selectedPeer.peerId}@${pinnedServiceId}`, conversationPinAtRouting, result)
     }
+    if (result.done) this._recordDerivedSessionAnswer(derivedSession, selectedPeer.peerId, result, res.statusCode)
     // A pinned peer is never retried against another peer; the caller reports
     // any failure. Failures only the seller can cause still count against it.
     if (!result.done && !isBuyerFault(result) && this._attribution.isBuyerHealthy(this._now())) {

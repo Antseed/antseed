@@ -280,7 +280,7 @@ export type SessionHashScope = {
 const TEXT_PART_TYPES = new Set(['text', 'input_text', 'output_text'])
 
 /** Content as tagged parts: a string and a text part hash the same, any other part by its JSON, a cache marker not at all. */
-function openingContent(content: unknown): Array<[string, string]> {
+function messageContent(content: unknown): Array<[string, string]> {
   if (content === undefined || content === null) return []
   return (Array.isArray(content) ? content : [content]).map((part): [string, string] => {
     if (typeof part === 'string') return ['text', part]
@@ -291,18 +291,32 @@ function openingContent(content: unknown): Array<[string, string]> {
   })
 }
 
-/** A message as its role, content and participant name; any other item as it is. */
-function openingItem(item: unknown): unknown {
+/** A message as its role, content, participant name and tool calls; any other item as it is. */
+function messageItem(item: unknown): unknown {
   const message = item && typeof item === 'object' ? item as Record<string, unknown> : null
   return typeof message?.['role'] === 'string'
-    ? [message['role'], openingContent(message['content']), message['name'] ?? null]
+    ? [message['role'], messageContent(message['content']), message['name'] ?? null, message['tool_calls'] ?? null]
     : { item }
 }
 
+/** The session the buyer derives for a request that names none. */
+export type DerivedSession = {
+  /** The upstream `session_id`. */
+  id: string
+  /**
+   * A running digest of the request's messages, one entry after each. A request
+   * continues an earlier one when it starts with exactly its messages: when the
+   * earlier one's last entry is among its own, before the last.
+   */
+  history: string[]
+}
+
+const isUserMessage = (item: unknown): boolean => (item as Record<string, unknown> | null)?.['role'] === 'user'
+
 /**
- * An upstream session id for a request that has no conversation identity (a
- * plain SDK call), or null. It is for the upstream's prompt cache only: such a
- * request is never a tracked chat, and separate calls can share one opening.
+ * The upstream session of a request that has no conversation identity (a plain
+ * SDK call), or null. Such a request is never a tracked chat, and separate
+ * calls can share one opening, so the id says nothing about who continues whom.
  *
  * The id is an HMAC, under the buyer's secret, of the conversation's opening:
  * `instructions`, `system`, and the messages through the first user message
@@ -310,25 +324,32 @@ function openingItem(item: unknown): unknown {
  * conversation grows, and a message is read by content, not by shape: a client
  * may send its first turn back as a text part or without the cache marker it
  * had. The model and the tools are left out, so a conversation keeps its
- * session when they change. None when the client sent `session_id` itself, and
- * none for a stored Responses conversation (`previous_response_id`,
- * `conversation`), whose body holds only the new turn.
+ * session when they change. None when the client sent `session_id` itself, none
+ * for a stored Responses conversation (`previous_response_id`,
+ * `conversation`), whose body holds only the new turn, and none when a message
+ * can't be serialized (nested too deep): the request goes out without one.
  */
-export function derivedSessionId(
+export function deriveSession(
   headers: Record<string, string>,
   body: Record<string, unknown> | null,
   scope: SessionHashScope,
-): string | null {
+): DerivedSession | null {
   if (!body || body['previous_response_id'] || body['conversation'] || getHeader(headers, UPSTREAM_SESSION_HEADER).trim()) return null
   const input = body['input']
-  for (const list of [body['messages'], typeof input === 'string' ? [{ role: 'user', content: input }] : input]) {
-    if (!Array.isArray(list)) continue
-    const end = list.findIndex((item) => (item as Record<string, unknown> | null)?.['role'] === 'user')
-    if (end < 0) continue
-    const opening = JSON.stringify([scope.buyerIdentity ?? '', body['instructions'] ?? null, openingContent(body['system']), list.slice(0, end + 1).map(openingItem)])
-    return `synthetic-${createHmac('sha256', scope.secret).update(opening).digest('hex').slice(0, 32)}`
+  const messages = [body['messages'], typeof input === 'string' ? [{ role: 'user', content: input }] : input]
+    .find((list): list is unknown[] => Array.isArray(list) && list.some(isUserMessage))
+  if (!messages) return null
+  try {
+    const items = messages.map((item) => JSON.stringify(messageItem(item)))
+    const opening = JSON.stringify([scope.buyerIdentity ?? '', body['instructions'] ?? null, messageContent(body['system']), items.slice(0, messages.findIndex(isUserMessage) + 1)])
+    let digest = ''
+    return {
+      id: `synthetic-${createHmac('sha256', scope.secret).update(opening).digest('hex').slice(0, 32)}`,
+      history: items.map((item) => (digest = createHash('sha256').update(digest).update(item).digest('base64'))),
+    }
+  } catch {
+    return null
   }
-  return null
 }
 
 /**
@@ -487,11 +508,6 @@ export function hasEarlierTurns(parsedBody: Record<string, unknown> | null): boo
     const { role, type } = item as Record<string, unknown>
     return role === 'assistant' || type === 'function_call' || type === 'function_call_output'
   }))
-}
-
-/** How many messages or input items the request lists; a string `input` counts as none. */
-export function messageCount(parsedBody: Record<string, unknown> | null): number {
-  return [parsedBody?.['messages'], parsedBody?.['input']].reduce<number>((count, list) => count + (Array.isArray(list) ? list.length : 0), 0)
 }
 
 /** Convenience: parse a raw body for identity extraction. */
