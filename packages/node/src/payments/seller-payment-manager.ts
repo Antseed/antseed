@@ -152,6 +152,10 @@ const OVER_CEILING_AUTH_WAIT_MS = 30_000;
 /** How long an auth or request above the ceiling waits for a covering pending top-up to start. */
 const PENDING_TOP_UP_START_MS = 2_000;
 const PENDING_TOP_UP_POLL_MS = 50;
+/** How long a buyer has, from the first ask, to send again what a restart lost. */
+const RESTART_CATCH_UP_WINDOW_MS = 30_000;
+/** Minimum gap between asks for an authorization up to the deposit (askAfterRestart). */
+const RESTART_DEPOSIT_ASK_INTERVAL_MS = 5_000;
 /** Minimum gap between on-chain reads of one channel's deposit. */
 const RESERVE_REFRESH_MIN_INTERVAL_MS = 10_000;
 /** `retryAfterMs` hint returned with 'busy' / 'pending_auth' rejections. */
@@ -385,6 +389,12 @@ export class SellerPaymentManager {
   private readonly _pendingTopUp = new Map<string, PendingTopUp>();
   /** Channels whose stored top-up is still to be checked since startup (a one-off channel's, or one whose RPC read failed): the periodic check restores it. */
   private readonly _topUpRestoreDeferred = new Set<string>();
+  /**
+   * Channels a restart left with spend above the deposit -> when the buyer was
+   * first asked to send again what the restart lost, and last asked for an
+   * authorization up to the deposit (0: not yet). See askAfterRestart.
+   */
+  private readonly _restartAsks = new Map<string, { since: number; depositAskedAt: number }>();
   /** Channels with a background topUp() running, and those asked for another meanwhile. */
   private readonly _topUpsRunning = new Map<string, Promise<void>>();
   /** SpendingAuths parked above the ceiling until a mining top-up lands, per channel. */
@@ -644,6 +654,7 @@ export class SellerPaymentManager {
     this._hydratedChannelIds.delete(channelId);
     this._reserveMax.delete(channelId);
     this._pendingTopUp.delete(channelId);
+    this._restartAsks.delete(channelId);
     this._blockedChannels.delete(channelId);
     this._lastSettledCumulative.delete(channelId);
     this._unacceptedOneOffs.delete(channelId);
@@ -2255,6 +2266,9 @@ export class SellerPaymentManager {
     const channelId = channel.sessionId;
     this._syncReserveWithChain(channelId, onChainDeposit, onChainDeadline);
     if (!channel.latestReserveAuthSig) return;
+    if (this.getCumulativeSpend(channelId) > this.getReserveMax(channelId)) {
+      this._restartAsks.set(channelId, { since: 0, depositAskedAt: 0 });
+    }
     const newMaxAmount = BigInt(channel.reserveMaxAmount ?? '0');
     const deadline = channel.latestReserveDeadline ?? 0;
     if (newMaxAmount <= onChainDeposit || deadline <= Math.floor(Date.now() / 1000)) {
@@ -2527,6 +2541,34 @@ export class SellerPaymentManager {
   /** Whether a background topUp() is being submitted for the channel now. */
   isTopUpRunning(channelId: string): boolean {
     return this._topUpsRunning.has(channelId);
+  }
+
+  /**
+   * What the 402 for a channel past its deposit should require after a
+   * restart, or null to judge the channel as it stands.
+   *
+   * The stored top-up can be past use: mined just before the seller stopped,
+   * or expired while it was down. The buyer still holds its next top-up and
+   * its latest authorization, and sends both again on an ordinary 402, but
+   * gives the channel up on an exhausted one. So for a while it is asked
+   * first, for the deposit: what is accepted can be too low for a topUp(), and
+   * a buyer that signed past the deposit then answers with a close capped
+   * there, the one authorization that can settle. It runs one close at a time,
+   * so requests in parallel ask only for what is already accepted.
+   */
+  askAfterRestart(channelId: string, reserveMax: bigint): bigint | null {
+    const ask = this._restartAsks.get(channelId);
+    if (!ask || this._restartWindowPassed(channelId)) return null;
+    const now = Date.now();
+    ask.since ||= now;
+    if (now - ask.depositAskedAt < RESTART_DEPOSIT_ASK_INTERVAL_MS) return this.getAcceptedCumulative(channelId);
+    ask.depositAskedAt = now;
+    return reserveMax;
+  }
+
+  private _restartWindowPassed(channelId: string): boolean {
+    const since = this._restartAsks.get(channelId)?.since ?? 0;
+    return since > 0 && Date.now() - since >= RESTART_CATCH_UP_WINDOW_MS;
   }
 
   /** Whether topUp() settling `settleAmount` would pass the contract's settled threshold. */
@@ -2945,6 +2987,7 @@ export class SellerPaymentManager {
     this._pendingOneOffCloses.delete(channelId);
     this._reserveMax.delete(channelId);
     this._pendingTopUp.delete(channelId);
+    this._restartAsks.delete(channelId);
     this._blockedChannels.delete(channelId);
     this._lastSettledCumulative.delete(channelId);
     this._hydratedChannelIds.delete(channelId);
@@ -3079,6 +3122,13 @@ export class SellerPaymentManager {
         if (accepted > 0n && buyerDisconnected) {
           debugLog(`[SellerPayment] Channel ${channel.sessionId.slice(0, 18)}... buyer disconnected — attempting close`);
           await this.settleSession(channel.peerId);
+          continue;
+        }
+        // The buyer did not send again what a restart lost: close as its next request would.
+        if (this._restartWindowPassed(channel.sessionId) && !this.isTopUpRunning(channel.sessionId)) {
+          void this.closeSessionWhenIdle(channel.peerId).catch((err) => {
+            debugWarn(`[SellerPayment] Failed to close ${channel.sessionId.slice(0, 18)}... after the restart window: ${this._formatError(err)}`);
+          });
           continue;
         }
         // No auths, buyer gone, deadline elapsed: close with the current
@@ -3526,6 +3576,7 @@ export class SellerPaymentManager {
   /** Set a channel's reserve ceiling and its deadline, which a top-up raises with it, in memory and in the store. */
   private _updateReserveCeiling(channelId: string, reserveMax: bigint, deadline: number): void {
     this._reserveMax.set(channelId, reserveMax);
+    if (this.getCumulativeSpend(channelId) <= reserveMax) this._restartAsks.delete(channelId);
     const session = this._channelStore.getChannel(channelId);
     if (!session) return;
     session.previousConsumption = reserveMax.toString(); // repurposed: stores reserveMax
@@ -3687,6 +3738,15 @@ export class SellerPaymentManager {
     // seller restart), so without the request the wait can only time out.
     let spent = this._spent.get(channelId) ?? 0n;
     let best = this._getSettleParams(channelId);
+    if (this._restartAsks.has(channelId) && (this._pendingTopUp.has(channelId) || this.isTopUpRunning(channelId))) {
+      // The auth just adopted may be what the top-up was waiting for
+      // (askAfterRestart): start it and stay open to be paid through it.
+      this._scheduleTopUp(buyerPeerId, channelId);
+      return reject('pending_auth', `a top-up must land before the spend can be signed for (spent=${spent} signed=${best.amount})`, {
+        retryAfterMs: CLOSE_RETRY_AFTER_MS,
+        requiredCumulativeAmount: spent.toString(),
+      });
+    }
     if (spent > best.amount) {
       const accepted = this._acceptedCumulative.get(channelId) ?? 0n;
       try {

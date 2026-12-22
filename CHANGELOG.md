@@ -10,6 +10,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Stake-backed usage policy (contracts): the commitment window is now an owner setting, `commitmentEpochs` (`setCommitmentEpochs`), instead of a fixed 10 epochs. It starts at 10, must stay below the seller pools' max lock, and a change applies to the next settlement. Migration M005 now also requires `STAKE_BACKED_COMMITMENT_EPOCHS` and sets it when it differs from 10. The policy is not deployed yet, so nothing on chain changes.
 
+### Fixed
+
+- Sellers (`@antseed/node`, CLI): a seller restarted during a reserve top-up now also collects what the buyer signed when the top-up it stored cannot help, because it was mined just before the seller stopped or expired while it was down. It used to answer `channel_exhausted` and close the channel at the last amount it had stored. It now answers an ordinary 402 for up to 30 seconds from the first request, so the buyer sends its top-up and its latest authorization again and the channel goes on; a client can get a retryable 503 meanwhile. After 30 seconds the channel is closed as before.
+
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 
 ### Packages
