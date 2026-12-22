@@ -392,6 +392,20 @@ for (const step of ['request-close', 'withdraw'] as const) {
   });
 }
 
+test('channels request-close on a row the buyer retired, with no authorized wallet, says how to set one and sends nothing', async (context) => {
+  const harness = await buyerCommandHarness(context);
+  const id = '0x' + 'c3'.repeat(32);
+  harness.seed(buyerChannel(id, harness.buyer, { status: 'ghost' }));
+  const requestClose = context.mock.method(ChannelsClient.prototype, 'requestClose', async () => 'close-tx');
+
+  const printed = await runFailing(context, () => harness.run(
+    registerBuyerChannelsCommand, ['channels', 'request-close', id], { [id]: onChain(harness.buyer, 1) }, { authorizedWallet: NO_AUTHORIZED_WALLET },
+  ));
+
+  assert.match(printed, /No authorized wallet is set/);
+  assert.equal(requestClose.mock.callCount(), 0);
+});
+
 test('channels request-close when another wallet is authorized names it and sends nothing', async (context) => {
   const harness = await buyerCommandHarness(context);
   const id = '0x' + 'c2'.repeat(32);

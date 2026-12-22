@@ -78,7 +78,6 @@ async function startBuyer(t: TestContext, chain: { block: number; reserved: bigi
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   t.after(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()))
-    await (proxy as any)._conversations.flush()
     store.close()
     await rm(dataDir, { recursive: true, force: true })
   })

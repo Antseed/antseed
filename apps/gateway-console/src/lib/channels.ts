@@ -55,7 +55,6 @@ export function channelStatusLabel(channel: Channel, now = Date.now()): string {
   return channel.status
 }
 
-
 export type BadgeTone = 'success' | 'warning' | 'info' | 'neutral'
 
 export function channelStatusTone(channel: Pick<Channel, 'status'>): BadgeTone {

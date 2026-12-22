@@ -390,7 +390,6 @@ const PEER_STATE_PERSIST_INTERVAL_MS = 30_000
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000'
 
 
-/** Exact USDC decimal string from base units, e.g. 1500000n -> "1.500000". */
 /** Resolves when `promise` settles or `ms` passes, whichever is first. */
 async function waitAtMost(promise: Promise<unknown>, ms: number): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -429,6 +428,7 @@ function balanceChannelFigures(totals: BuyerChannelTotals) {
   }
 }
 
+/** Exact USDC decimal string from base units, e.g. 1500000n -> "1.500000". */
 function formatUsdcBaseUnits(amount: bigint): string {
   const sign = amount < 0n ? '-' : ''
   const abs = amount < 0n ? -amount : amount
