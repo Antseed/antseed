@@ -16,6 +16,9 @@ const SELLER = `0x${'51'.repeat(20)}`
 /** A seller that is a contract, with its channels on a contract of its own. */
 const FACADE = `0x${'f1'.repeat(20)}`
 const OWN_CHANNELS = `0x${'c2'.repeat(20)}`
+/** Another, whose own contract cannot be read. */
+const BROKEN_FACADE = `0x${'f2'.repeat(20)}`
+const BROKEN_CHANNELS = `0x${'c3'.repeat(20)}`
 const PROBE = new Interface(['function channelsAddress() view returns (address)'])
 const id = (n: number): string => `0x${n.toString(16).padStart(64, '0')}`
 interface OnChain { status: number; deposit?: bigint; settled?: bigint; closeRequestedAt?: bigint; elsewhere?: true; unreadable?: true }
@@ -27,7 +30,7 @@ async function listen(context: TestContext, server: Server): Promise<number> {
 }
 
 /** Runs `antseed buyer activity` against a buyer listing `rows` and an RPC that knows `chain` (null: it is down). */
-async function activity(context: TestContext, rows: Array<Record<string, unknown>>, chain: Record<string, OnChain> | null, args: string[] = [], channelsContractAddress?: string): Promise<string> {
+async function activity(context: TestContext, rows: Array<Record<string, unknown>>, chain: Record<string, OnChain> | null, args: string[] = [], channelsContractAddress?: string, failedProbes = 0): Promise<string> {
   const buyerPort = await listen(context, createServer((req, res) => {
     const body = req.url?.startsWith('/_antseed/channels') ? { channels: rows } : { totals: null }
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body))
@@ -41,6 +44,7 @@ async function activity(context: TestContext, rows: Array<Record<string, unknown
       return MULTICALL.encodeFunctionResult('aggregate3', [results.map((result) => [result !== null, result ?? '0x'])])
     }
     if (data === PROBE.encodeFunctionData('channelsAddress') && params[0]?.to?.toLowerCase() === FACADE) return PROBE.encodeFunctionResult('channelsAddress', [OWN_CHANNELS])
+    if (data === PROBE.encodeFunctionData('channelsAddress') && params[0]?.to?.toLowerCase() === BROKEN_FACADE) return PROBE.encodeFunctionResult('channelsAddress', [BROKEN_CHANNELS])
     // A facade names the channels contract but keeps no channels itself.
     if (params[0]?.to?.toLowerCase() === FACADE) return null
     if (method !== 'eth_call' || !data?.startsWith(CHANNELS.getFunction('channels')!.selector)) return null
@@ -53,6 +57,8 @@ async function activity(context: TestContext, rows: Array<Record<string, unknown
     req.on('data', (chunk: Buffer) => chunks.push(chunk)).on('end', () => {
       if (!chain) { res.writeHead(503).end(); return }
       const sent = Buffer.concat(chunks).toString()
+      if (sent.includes(PROBE.encodeFunctionData('channelsAddress')) && failedProbes-- > 0) { res.writeHead(503).end(); return }
+      if (sent.toLowerCase().includes(BROKEN_CHANNELS.slice(2))) { res.writeHead(503).end(); return }
       if (Object.keys(chain).some((channelId) => chain[channelId]!.unreadable && sent.includes(channelId.slice(2)))) { res.writeHead(503).end(); return }
       const body = JSON.parse(sent) as unknown
       const one = (call: { id: number; method: string; params: Array<{ data?: string }> }) => {
@@ -129,8 +135,14 @@ test('buyer activity keeps what it read when one part of a long history fails', 
   assert.deepEqual(output.match(/0x0{60}\d{4}/g), [id(1)])
 })
 
-test('buyer activity reads the channels behind a facade configured as the channels contract', async (context) => {
-  const output = await activity(context, [row(1, 'active'), row(2, 'ghost')], { [id(1)]: { status: 1, elsewhere: true }, [id(2)]: { status: 1, elsewhere: true } }, [], FACADE)
+test('buyer activity reads the channels behind a facade configured as the channels contract, though the first lookup fails', async (context) => {
+  const output = await activity(context, [row(1, 'active'), row(2, 'ghost')], { [id(1)]: { status: 1, elsewhere: true }, [id(2)]: { status: 1, elsewhere: true } }, [], FACADE, 1)
   assert.match(output, /Active channels +\$2\.00 locked/)
+  assert.doesNotMatch(output, /could not be checked/)
+})
+
+test('buyer activity keeps a working seller\'s answer when a retired seller\'s own contract cannot be read', async (context) => {
+  const output = await activity(context, [{ ...row(1, 'active'), seller: FACADE }, { ...row(2, 'ghost'), seller: BROKEN_FACADE }], { [id(1)]: { status: 2, elsewhere: true } })
+  assert.match(output, /No active channels/)
   assert.doesNotMatch(output, /could not be checked/)
 })

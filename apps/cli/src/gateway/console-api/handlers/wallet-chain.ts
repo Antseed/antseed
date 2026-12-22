@@ -128,7 +128,6 @@ export async function readChannelStates(
       const facadeChannelIds = bySeller.get(seller)!
       for (const channelId of facadeChannelIds) states.delete(channelId)
       await readChannelsAt(provider, underlying, facadeChannelIds, states)
-      for (const channelId of facadeChannelIds) if (states.has(channelId)) states.get(channelId)!.elsewhere = true
     }
   } catch {
     for (const channelIds of bySeller.values()) for (const channelId of channelIds) states.delete(channelId)

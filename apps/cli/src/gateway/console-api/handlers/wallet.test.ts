@@ -267,10 +267,8 @@ test('POST wallet/watch drives the default watcher and refuses other wallets', a
 })
 
 /** The channel list and its headers. */
-async function listChannels(router: ConsoleRouter, path: string): Promise<{ body: Channel[]; headers?: Record<string, string> }> {
-  const answer = await call(router, 'GET', path, member) as Channel[] | { body: Channel[]; headers?: Record<string, string> }
-  return Array.isArray(answer) ? { body: answer } : answer
-}
+const listChannels = async (router: ConsoleRouter, path: string) =>
+  await call(router, 'GET', path, member) as { body: Channel[]; headers?: Record<string, string> }
 
 // ── Channels ─────────────────────────────────────────────────────────────
 
@@ -339,13 +337,6 @@ test('GET channels lists a channel the buyer retired while the chain holds it op
   now += 1_000
   const after = (await listChannels(router, '/workspaces/ws_team/channels?fresh=1')).body
   assert.equal(after[1]?.status, 'withdrawable')
-})
-
-test('GET channels does not offer to close a retired channel held on a seller\'s own contract', async () => {
-  const held = { status: 1, deposit: 1_000_000n, settled: 0n, closeRequestedAt: 0n, elsewhere: true }
-  const router = setup({ readChannelStates: async () => new Map([['0xchannel', held], ['0xold', held]]) })
-  // The one still in use stays listed: its seller can close it.
-  assert.deepEqual((await listChannels(router, '/workspaces/ws_team/channels')).body.map((channel) => channel.channelId), ['0xchannel'])
 })
 
 test('GET channels says in a header when the chain has not answered for all of them, and shows the rest', async () => {

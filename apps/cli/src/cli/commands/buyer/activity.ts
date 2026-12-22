@@ -301,18 +301,21 @@ interface OnChainChannelState {
 async function readOnChainChannelState(config: AntseedConfig, rows: DaemonChannelRow[]): Promise<OnChainChannelState> {
   const state: OnChainChannelState = { locked: new Map(), status: new Map() }
   try {
+    if (rows.length === 0) return state
     // The configured contract can be a seller's facade, which names the one that holds the channels.
-    const crypto = { ...requireCryptoConfig(config), channelsContractAddress: await createChannelsClient(config).readAddress }
+    const client = createChannelsClient(config)
+    await client.readAddress // asks again below if this probe failed
+    const crypto = { ...requireCryptoConfig(config), channelsContractAddress: await client.readAddress }
     const states: Awaited<ReturnType<typeof readChannelStates>> = new Map()
     await inParts(rows, async (part) => {
-      const read = await readChannelStates(crypto, part.map((row) => row.channelId), new Map(part.map((row) => [row.channelId, row.seller]))).catch(() => [])
+      // A retired row is not looked up on its seller's own contract: the close commands do not reach that one.
+      const sellers = new Map(part.filter((row) => isCurrentChannelStatus(row.status)).map((row) => [row.channelId, row.seller]))
+      const read = await readChannelStates(crypto, part.map((row) => row.channelId), sellers).catch(() => [])
       for (const [channelId, info] of read) states.set(channelId, info)
     })
     for (const row of rows) {
       const info = states.get(row.channelId)
       if (!info) continue
-      // A retired row on a seller's own contract stays history: the close commands do not reach that contract.
-      if (info.elsewhere && !isCurrentChannelStatus(row.status)) info.status = 0
       // Record status 0 too: a successful read with no record anywhere means
       // the seller never landed reserve() on-chain (or the channel predates a
       // Channels redeployment) — distinct from a failed read, where nothing

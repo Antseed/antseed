@@ -41,7 +41,6 @@ test('readChannelStates reads a channel missing on the canonical contract behind
   assert.equal(states.get(id(1))?.status, 1)
   // Active on the facade's channels contract, so not missing.
   assert.deepEqual([states.get(id(2))?.status, states.get(id(2))?.deposit], [1, 7n])
-  assert.deepEqual([states.get(id(1))?.elsewhere, states.get(id(2))?.elsewhere], [undefined, true])
   // A plain seller has no other contract: the record really is missing.
   assert.equal(states.get(id(3))?.status, 0)
 })

@@ -62,7 +62,7 @@ test('"no record" is forgotten when the next read fails: the reserve can have la
   assert.equal((await read('c1')).states.get('c1')?.status, 1)
 })
 
-test('a row the buyer retires is read again at once, and what the chain says wins over a retired row', async () => {
+test('a row the buyer retires is read again at once, not taken for open meanwhile, and what the chain says wins', async () => {
   const chain: Record<string, number> = { closed: 1, ghost: 1 }
   const { reads, reader } = setup(chain)
   const rows = (closed: object, ghost: object) => ({ channels: [{ channelId: 'closed', ...closed }, { channelId: 'ghost', ...ghost }] })
@@ -73,7 +73,7 @@ test('a row the buyer retires is read again at once, and what the chain says win
   delete chain['closed']
   delete chain['ghost']
   const { states, confirmed } = await reader.read(ended, CHAIN)
-  assert.deepEqual([reads.length, states.has('closed'), states.get('ghost')?.status, confirmed], [2, false, 1, false])
+  assert.deepEqual([reads.length, states.has('closed'), states.get('ghost')?.status, confirmed], [2, false, undefined, false])
   // The failed read is not repeated at once; after a transaction both answer, open or not.
   await reader.read(ended, CHAIN)
   assert.equal(reads.length, 2)
@@ -177,17 +177,47 @@ test('a slow lookup of a seller\'s own contract does not hide what the same part
   assert.deepEqual([states.get('looked-up')?.status, confirmed], [2, true])
 })
 
-test('after a transaction, a read that began before it neither counts nor overwrites the new state', async () => {
-  const answers: Array<(states: Map<string, ChannelChainState>) => void> = []
-  const reader = new ChannelStateReader(() => new Promise((resolve) => { answers.push(resolve) }))
-  const before = reader.read(body('c1'), CHAIN)
-  reader.expire()
-  const after = reader.read(body('c1'), CHAIN)
+test('a read that began before a transaction does not answer for after it, though the provider shares running calls', async () => {
+  const chain = { state: OPEN }
+  const answers: Array<() => void> = []
+  let running: Promise<Map<string, ChannelChainState>> | null = null
+  const reader = new ChannelStateReader(() => running ??= new Promise((resolve) => {
+    const seen = new Map([['c1', chain.state]])
+    answers.push(() => { running = null; resolve(seen) })
+  }))
+  const rows = (status: string) => ({ channels: [{ channelId: 'c1', status }] })
+  const before = reader.read(rows('active'), CHAIN)
   await new Promise((resolve) => setImmediate(resolve))
-  answers[1]!(new Map([['c1', { ...OPEN, closeRequestedAt: 5n }]]))
-  assert.equal((await after).states.get('c1')?.closeRequestedAt, 5n)
-  answers[0]!(new Map([['c1', OPEN]]))
-  await before
-  const last = await reader.read(body('c1'), CHAIN)
-  assert.deepEqual([last.states.get('c1')?.closeRequestedAt, last.confirmed, answers.length], [5n, true, 2])
+  // The seller closes the channel and the buyer sees it, while the old read still runs.
+  chain.state = { ...OPEN, status: 2 }
+  reader.expire()
+  const after = reader.read(rows('settled'), CHAIN)
+  await new Promise((resolve) => setImmediate(resolve))
+  answers[0]!()
+  assert.equal((await before).confirmed, false)
+  assert.deepEqual(await after, { states: new Map(), confirmed: false })
+  const next = reader.read(rows('settled'), CHAIN)
+  await new Promise((resolve) => setImmediate(resolve))
+  answers[1]!()
+  const { states, confirmed } = await next
+  assert.deepEqual([states.get('c1')?.status, confirmed, answers.length], [2, true, 2])
+})
+
+test('a retired row is not looked up on its seller\'s own contract, and an answer from there does not outlive its use', async () => {
+  const asked: string[][] = []
+  // Only the seller's own contract has the channel, so it is found with a seller to look up and is "no record" without.
+  let down = false
+  const reader = new ChannelStateReader(async (_chain, ids, sellers) => {
+    asked.push([...sellers.keys()])
+    if (down) throw new Error('rpc down')
+    return new Map(ids.map((id) => [id, sellers.has(id) ? OPEN : { ...OPEN, status: 0, deposit: 0n }]))
+  })
+  const rows = (status: string) => ({ channels: [{ channelId: 'c1', status, seller: '0xseller' }] })
+  assert.equal((await reader.read(rows('active'), CHAIN)).states.get('c1')?.status, 1)
+  down = true
+  assert.deepEqual(await reader.read(rows('ghost'), CHAIN), { states: new Map(), confirmed: false })
+  down = false
+  reader.expire()
+  const { states, confirmed } = await reader.read(rows('ghost'), CHAIN)
+  assert.deepEqual([states.get('c1')?.status, confirmed, asked], [0, true, [['c1'], [], []]])
 })

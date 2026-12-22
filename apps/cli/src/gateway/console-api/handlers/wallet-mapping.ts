@@ -132,8 +132,6 @@ export interface ChannelChainState {
   deposit: bigint
   settled: bigint
   closeRequestedAt: bigint
-  /** On the contract its seller's facade names, which the close and withdraw commands do not reach. */
-  elsewhere?: boolean
 }
 
 /** A channel with one of these holds funds, and a buyer row with one is still in use. */
@@ -147,8 +145,7 @@ export const OPEN_STATUSES: ReadonlySet<string> = new Set(['active', 'open', 'cl
  * Status 0 (no record yet, e.g. a reserve still landing) keeps the local row
  * until its reserve deadline passes: the reserve can no longer land then, so
  * the row is 'expired' and holds nothing. A row the buyer retired is listed as
- * open while the chain holds its reserve, but not one held elsewhere: closing it
- * on the configured contract cannot work.
+ * open while the chain holds its reserve.
  */
 export function applyChannelChainState(channel: Channel, state: ChannelChainState | undefined, nowSeconds: number, deadline: number | null = null): Channel {
   if (!state) return channel
@@ -158,7 +155,7 @@ export function applyChannelChainState(channel: Channel, state: ChannelChainStat
       ? { ...channel, status: 'expired', reserved: '0.000000', canCooperativeClose: false }
       : channel
   }
-  if (state.status === 1 && retired && (state.elsewhere || state.deposit <= state.settled)) return channel
+  if (state.status === 1 && retired && state.deposit <= state.settled) return channel
   let status = retired ? 'active' : channel.status
   if (state.status === 2) status = 'settled'
   else if (state.status === 3) status = 'timedout'
