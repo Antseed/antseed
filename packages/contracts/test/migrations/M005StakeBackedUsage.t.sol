@@ -4,7 +4,7 @@ pragma solidity ^0.8.24;
 import { Test } from "forge-std/Test.sol";
 import { AntseedPointsPolicyRegistry } from "../../policies/AntseedPointsPolicyRegistry.sol";
 import { AntseedStakeBackedUsagePolicy } from "../../policies/AntseedStakeBackedUsagePolicy.sol";
-import { M005DeployStakeBackedUsage } from "../../script/migrations/M005StakeBackedUsage/Deploy.s.sol";
+import { M005DeployStakeBackedUsage } from "../../script/migrations/M005StakeBackedUsage/DeployStakeBackedUsage.s.sol";
 import { MockPointsModifier } from "../mocks/MockPointsModifier.sol";
 import { StakeBackedAccountingMock, StakeBackedPoolsMock } from "../AntseedStakeBackedUsagePolicy.t.sol";
 
@@ -66,8 +66,8 @@ contract M005StakeBackedUsageTest is Test {
 
     function test_runReadsEnvironment() public {
         vm.setEnv("EXPECTED_CHAIN_ID", vm.toString(block.chainid));
-        vm.setEnv("USAGE_ACCOUNTING", vm.toString(address(accounting)));
-        vm.setEnv("POINTS_POLICY_REGISTRY", vm.toString(address(registry)));
+        vm.setEnv("STAKE_BACKED_USAGE_ACCOUNTING", vm.toString(address(accounting)));
+        vm.setEnv("STAKE_BACKED_POINTS_POLICY_REGISTRY", vm.toString(address(registry)));
         vm.setEnv("STAKE_BACKED_OWNER", vm.toString(owner));
         vm.setEnv("STAKE_BACKED_DEPLOYMENT_NONCE", vm.toString(vm.getNonce(owner)));
         vm.setEnv("STAKE_BACKED_POINTS_PER_ANTS", "50000");

@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { broadcastPath, mergeBroadcast, parseBroadcast, runForgeScript } from './deployments/runtime/foundry.mjs';
+import { broadcastPath, mergeBroadcast, parseBroadcast, receiptPath, runForgeScript } from './deployments/runtime/foundry.mjs';
 
 import {
   buildMigrationRegistry,
@@ -54,7 +54,7 @@ import { assertSignerOwners, parseSignerSpecs, resolveSigners, signerEnvironment
 import { parseSandboxArgs } from './m001-sandbox.mjs';
 import { renderNetwork } from './generate-contract-chain-config.mjs';
 import {
-  activationRecords as m005ActivationRecords, migration as m005, parseBuyerBpsAboveCap, parsePointsPerAnts,
+  activationRecords as m005ActivationRecords, classifyM005, migration as m005, parseBuyerBpsAboveCap, parsePointsPerAnts,
   RELEASE as M005_RELEASE, stakeBackedOwner,
 } from './deployments/m005.mjs';
 import { activationRecords, DEPLOYMENTS, migration as m003, parseBonusBps, rejectAuditorList, RELEASE as M003_RELEASE, verificationOwner } from './deployments/m003.mjs';
@@ -2727,4 +2727,27 @@ test('M005 activation adds the policy and keeps every earlier contract and setti
   zeroRate.verificationConfiguration.stakeBackedUsage.pointsPerAnts = 0;
   assert.ok(m005.recordErrors(zeroRate).length);
   assert.ok(m005.recordErrors({ ...record, contracts: {} }).length);
+});
+
+test('M005 never replays its settings once the release is recorded', () => {
+  const deploy = m005.phases[0];
+  assert.equal(classifyM005({ deployed: false }), 'ready');
+  assert.equal(classifyM005({ deployed: true, recorded: false, settingsApplied: false }), 'ready', 'a deploy-only run finishes its settings');
+  assert.equal(classifyM005({ deployed: true, recorded: false, settingsApplied: true }), 'active');
+  // The owner later set pointsPerAnts to 0 to turn the cap off: a rerun must leave it.
+  const state = classifyM005({ deployed: true, recorded: true, settingsApplied: false });
+  assert.equal(state, 'active');
+  assert.equal(deploy.guard({ state }), false, 'no phase runs, so no transaction is sent');
+  assert.equal(deploy.guard({ state: 'ready' }), true);
+});
+
+test('M005 keeps its Foundry receipts apart from the Deploy.s.sol migrations', () => {
+  const context = { canonical: { chainId: 8453, contracts: {} }, forkTest: false };
+  const ownFile = m005.phases[0].plan(context, { deployment: { checkpoint: { policyAddress: ADDRESS.ants, pointsPerAnts: 1, buyerBpsAboveCap: 0 } } }).simulationFile;
+  assert.match(ownFile, /broadcast\/DeployStakeBackedUsage\.s\.sol\/8453\/dry-run\/run-latest\.json$/);
+  assert.equal(receiptPath(context, 'Deploy.s.sol'), broadcastPath('Deploy.s.sol', 8453));
+  assert.notEqual(receiptPath(context, 'DeployStakeBackedUsage.s.sol'), broadcastPath('Deploy.s.sol', 8453));
+  const fork = { canonical: { chainId: 8453 }, forkTest: true, receiptDirectory: '/tmp/rehearsal' };
+  assert.match(receiptPath(fork, 'DeployStakeBackedUsage.s.sol', true),
+    /^\/tmp\/rehearsal\/broadcast\/DeployStakeBackedUsage\.s\.sol\/8453\/dry-run\/run-latest\.json$/);
 });

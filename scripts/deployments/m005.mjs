@@ -3,15 +3,14 @@ import { call, cast, chainId, hasCode, numberValue, sameAddress, transactionSucc
 import { sourceCommit } from './runtime/exec.mjs';
 import { requireEnvironment } from './runtime/env.mjs';
 import { fileExists, readJson } from './runtime/fsx.mjs';
-import { broadcastPath, mergeBroadcast, parseBroadcast, runForgeScript, simulationPath } from './runtime/foundry.mjs';
-import { buildArtifactIndex, compareRuntimeCode, findArtifact } from './runtime/bytecode.mjs';
+import { mergeBroadcast, parseBroadcast, receiptPath, runForgeScript } from './runtime/foundry.mjs';
+import { buildArtifactIndex, checkDeployed } from './runtime/bytecode.mjs';
 import {
   applyContractAliases, buildReleaseRecord, historyFile, historyRecordExists, readCheckpoint,
   writeActivationRecords, writeCheckpoint,
 } from './runtime/ledger.mjs';
 import { runMigration } from './runtime/runner.mjs';
 import { clearPlan } from './runtime/plan.mjs';
-import { CONTRACTS_ROOT } from './runtime/paths.mjs';
 
 /**
  * M005 — AIP-7 stake-backed usage policy. Deploys `AntseedStakeBackedUsagePolicy` and sets its
@@ -27,11 +26,12 @@ const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const KEY = 'stakeBackedUsagePolicy';
 const CONTRACT_NAMES = { AntseedStakeBackedUsagePolicy: KEY };
 const BPS = 10_000;
-const TARGET = 'script/migrations/M005StakeBackedUsage/Deploy.s.sol:M005DeployStakeBackedUsage';
+/** Its own file name, so its Foundry receipts never replace M001's or M003's `Deploy.s.sol` ones. */
+const SCRIPT = 'DeployStakeBackedUsage.s.sol';
+const TARGET = `script/migrations/M005StakeBackedUsage/${SCRIPT}:M005DeployStakeBackedUsage`;
 
 function receiptFile(context, simulated = false) {
-  const file = (simulated ? simulationPath : broadcastPath)('Deploy.s.sol', context.canonical.chainId);
-  return context.forkTest ? path.join(context.receiptDirectory, path.relative(CONTRACTS_ROOT, file)) : file;
+  return receiptPath(context, SCRIPT, simulated);
 }
 
 /** The wallet that deploys and owns the policy; it need not own the points policy registry. */
@@ -112,13 +112,19 @@ function settingsApplied(rpcUrl, checkpoint) {
     && numberValue(call(rpcUrl, checkpoint.policyAddress, 'buyerBpsAboveCap()(uint256)')) === checkpoint.buyerBpsAboveCap;
 }
 
-async function observe(context) {
+/**
+ * `ready` while the policy is undeployed, or deployed with its settings still unsent; `active` once
+ * they are on chain or the release is recorded. After the record, settings that differ are the
+ * owner's later change (`setPointsPerAnts(0)` turns the cap off), never something to restore.
+ */
+export function classifyM005({ deployed, recorded, settingsApplied: applied }) {
+  if (!deployed) return 'ready';
+  return recorded || applied ? 'active' : 'ready';
+}
+
+/** The release's checkpoint: from its history record or checkpoint file, or a fresh one. */
+async function resolveCheckpoint(context) {
   const { rpcUrl, expected, canonical } = context;
-  if (chainId(rpcUrl) !== canonical.chainId) throw new Error('M005 wrong RPC chain');
-  if (!hasCode(rpcUrl, expected.usageAccounting) || !hasCode(rpcUrl, expected.pointsPolicyRegistry)
-    || !sameAddress(call(rpcUrl, expected.usageAccounting, 'pointsPolicy()(address)'), expected.pointsPolicyRegistry)) {
-    throw new Error('M005 usage accounting or points policy registry mismatch');
-  }
   let checkpoint = await readCheckpoint(context, RELEASE, (record) => ({
     ...record.verificationConfiguration.stakeBackedUsage,
     sourceCommit: record.sourceCommit, contracts: record.contracts, transactions: record.transactions,
@@ -160,31 +166,39 @@ async function observe(context) {
   if (process.env.STAKE_BACKED_OWNER !== undefined && !sameAddress(stakeBackedOwner(), checkpoint.owner)) {
     throw new Error('M005 STAKE_BACKED_OWNER differs from the original deployment');
   }
+  return checkpoint;
+}
+
+async function observe(context) {
+  const { rpcUrl, expected, canonical } = context;
+  if (chainId(rpcUrl) !== canonical.chainId) throw new Error('M005 wrong RPC chain');
+  if (!hasCode(rpcUrl, expected.usageAccounting) || !hasCode(rpcUrl, expected.pointsPolicyRegistry)
+    || !sameAddress(call(rpcUrl, expected.usageAccounting, 'pointsPolicy()(address)'), expected.pointsPolicyRegistry)) {
+    throw new Error('M005 usage accounting or points policy registry mismatch');
+  }
+  const checkpoint = await resolveCheckpoint(context);
+  const recorded = await historyRecordExists(context, RELEASE);
   const deployed = hasCode(rpcUrl, checkpoint.policyAddress);
   if (!deployed) {
     if (checkpoint.contracts[KEY]
       || numberValue(cast(rpcUrl, ['nonce', checkpoint.owner, '--block', 'pending'])) !== checkpoint.deploymentNonce) {
       throw new Error('M005 deployment is missing or its nonce is in use; reconcile the original broadcast');
     }
-    return { state: 'ready', deployment: { checkpoint } };
+    return { state: classifyM005({ deployed }), deployment: { checkpoint } };
   }
-  const artifacts = await buildArtifactIndex();
-  const found = await findArtifact(artifacts, KEY);
-  if (!found) throw new Error(`M005 missing ${KEY} artifact; run forge build`);
-  const mismatch = compareRuntimeCode(rpcUrl, checkpoint.policyAddress, found.artifact);
-  if (mismatch) throw new Error(`M005 ${KEY} ${mismatch}`);
-  const reads = {
-    'owner()(address)': checkpoint.owner, 'pendingOwner()(address)': ZERO,
-    'usageAccounting()(address)': checkpoint.usageAccounting,
-  };
-  for (const [signature, value] of Object.entries(reads)) {
-    if (!sameAddress(call(rpcUrl, checkpoint.policyAddress, signature), value)) {
-      throw new Error(`M005 ${KEY} wiring or ownership mismatch`);
-    }
-  }
+  // Once recorded, the owner may have handed the policy to the Safe, so ownership is checked only
+  // before then; the code and usage accounting are always checked.
+  await checkDeployed({
+    id: 'M005', rpcUrl, artifacts: await buildArtifactIndex(), key: KEY, address: checkpoint.policyAddress,
+    owner: recorded ? null : checkpoint.owner, wiring: { 'usageAccounting()(address)': checkpoint.usageAccounting },
+  });
+  if (recorded) return { state: classifyM005({ deployed, recorded }), deployment: { checkpoint } };
   if (!checkpoint.contracts[KEY]) throw new Error(`M005 restore confirmed ${KEY} deployment receipts before continuing`);
   // Registering the policy in the points policy registry is a manual step outside M005.
-  return { state: settingsApplied(rpcUrl, checkpoint) ? 'active' : 'ready', deployment: { checkpoint } };
+  return {
+    state: classifyM005({ deployed, recorded, settingsApplied: settingsApplied(rpcUrl, checkpoint) }),
+    deployment: { checkpoint },
+  };
 }
 
 export function activationRecords(context, checkpoint) {
@@ -280,7 +294,8 @@ export const migration = {
     const checkpoint = observation.deployment.checkpoint;
     return {
       ...process.env, ...extra, EXPECTED_CHAIN_ID: String(context.canonical.chainId),
-      USAGE_ACCOUNTING: checkpoint.usageAccounting, POINTS_POLICY_REGISTRY: checkpoint.pointsPolicyRegistry,
+      STAKE_BACKED_USAGE_ACCOUNTING: checkpoint.usageAccounting,
+      STAKE_BACKED_POINTS_POLICY_REGISTRY: checkpoint.pointsPolicyRegistry,
       STAKE_BACKED_OWNER: signers.stakeBackedOwner,
       STAKE_BACKED_DEPLOYMENT_NONCE: String(checkpoint.deploymentNonce),
       STAKE_BACKED_POINTS_PER_ANTS: String(checkpoint.pointsPerAnts),
@@ -304,11 +319,12 @@ export const migration = {
       // Anvil account 1: a deployer that owns neither the protocol registry nor the points registry.
       const owner = '0x70997970C51812dc3A010C7d01b50e0d17dc79C8';
       const overrides = { signers: { stakeBackedOwner: `unlocked:${owner}` } };
-      const names = ['STAKE_BACKED_OWNER', 'STAKE_BACKED_POINTS_PER_ANTS', 'STAKE_BACKED_BUYER_BPS_ABOVE_CAP'];
-      const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
-      Object.assign(process.env, {
+      const rehearsalEnv = {
         STAKE_BACKED_OWNER: owner, STAKE_BACKED_POINTS_PER_ANTS: '45000', STAKE_BACKED_BUYER_BPS_ABOVE_CAP: '1000',
-      });
+      };
+      const names = Object.keys(rehearsalEnv);
+      const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+      Object.assign(process.env, rehearsalEnv);
       let first;
       let second;
       try {

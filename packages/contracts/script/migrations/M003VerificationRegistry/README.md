@@ -150,12 +150,16 @@ verifiers), verdicts change no points (the policy is not registered), and audits
    writing):
 
    ```solidity
+   // One Safe batch, so no settlement sees the cap off or out of place.
    pointsPolicyRegistry.removePolicy(oldPolicy);                 // only if registered
+   pointsPolicyRegistry.removePolicy(stakeBackedUsagePolicy);    // only if M005's policy is registered
    pointsPolicyRegistry.registerPolicy(verificationPointsPolicy); // new policy
+   pointsPolicyRegistry.registerPolicy(stakeBackedUsagePolicy);  // only if removed above: it stays last
    ```
 
-   If `AntseedStakeBackedUsagePolicy` (M005) is registered, re-register it after the new policy in
-   the same batch so it stays last (M005's README, *It must be the last policy*).
+   `AntseedStakeBackedUsagePolicy` (M005) caps points only while it is the last modifier, and
+   `registerPolicy` appends, so leaving out its removal and re-registration switches the cap off
+   (M005's README, *It must be the last policy*).
 
    Then set the new policy's rates (`setBonusBps`, `setPenaltyBps`) as intended.
 4. **Verification owner:** turn rewards on from the launch epoch (at least the epoch after the
@@ -187,8 +191,9 @@ forge script script/DeployVerificationPointsPolicy.s.sol --rpc-url "$RPC_URL" --
 
 Then, in order: set the new policy's rates with `setPenaltyBps` / `setBonusBps`, remove any earlier
 verification policy from the registry, and register the new one. If `AntseedStakeBackedUsagePolicy` (M005) is registered, it
-must stay last: remove it and register it again after the new policy, in the same Safe batch (see
-M005's README, *It must be the last policy*). Set the rates first, so no settlement
+must stay last, so the registry owner sends one Safe batch: `removePolicy(old)`,
+`removePolicy(stakeBackedUsagePolicy)`, `registerPolicy(new)`, `registerPolicy(stakeBackedUsagePolicy)`
+(M005's README, *It must be the last policy*). Set the rates first, so no settlement
 sees the policy without them.
 
 Record the deployment by hand: add a new append-only history record for the release, replace

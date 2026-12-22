@@ -1,6 +1,8 @@
 # M005 — Stake-backed usage policy (AIP-7)
 
-Deploys `AntseedStakeBackedUsagePolicy` and sets it up, and nothing else:
+Deploys `AntseedStakeBackedUsagePolicy` and sets it up, and nothing else. The script is
+`DeployStakeBackedUsage.s.sol`, named apart from the other migrations' `Deploy.s.sol` so its Foundry
+receipts never replace theirs.
 
 | Nonce | Contract | Constructor |
 |---|---|---|
@@ -106,7 +108,10 @@ Then the manual steps above. These commands are instructions, not evidence of a 
 The checkpoint (`.deployments/m005-stake-backed-usage-<network>.json`) saves the deployment nonce,
 the predicted address, owner, usage accounting, points policy registry and both settings before the
 broadcast. Resume with the same command: a deployed policy is checked against the local artifact and
-its owner and usage accounting, and only the missing deploy or settings are sent. If the policy is
+its owner and usage accounting, and only the missing deploy or settings are sent. Once the release is
+recorded, a rerun sends nothing: settings that differ from the record are a later owner change (for
+example `setPointsPerAnts(0)`), so M005 never restores them, and it no longer checks the owner, which
+may be the Safe by then. If the policy is
 absent but its nonce is used or pending, the migration stops instead of deploying elsewhere.
 
 Once deployed and set, the runner appends `history/005-stake-backed-usage.json`, adds
