@@ -539,6 +539,25 @@ describe('SellerLanes', () => {
     lanes.close();
   });
 
+  it('caps one buyer\'s waiters over the whole cold queue, not per service, so another buyer still finds a place', () => {
+    const lanes = fastLanes(4);
+    const on = (buyer: string, service: string): LaneRequest => ({ ...cold(buyer), service });
+    for (const service of ['svc-a', 'svc-b']) {
+      for (let i = 0; i < 2; i += 1) now(lanes.acquire(on(`${service}${i}`, service)));
+      lanes.upstreamStatus(429, { service, sharedCapacity: false });
+      expect(lanes.serviceCap(service)).toBe(2);
+    }
+    // The whole cold queue holds 4: a buyer gets 3 places, whatever services it asks for.
+    for (let i = 0; i < 3; i += 1) waits(lanes.acquire(on('a', 'svc-a')));
+    expect(lanes.wouldRefuseCold('a', 'svc-b')).toBe(true);
+    expect(now(lanes.acquire(on('a', 'svc-b'))).admitted).toBe(false);
+    expect(lanes.stats.buyer_fair_cap).toBe(1);
+    expect(lanes.wouldRefuseCold('b', 'svc-b')).toBe(false);
+    waits(lanes.acquire(on('b', 'svc-b')));
+    expect(lanes.queued).toBe(4);
+    lanes.close();
+  });
+
   it('answers before payment as acquire does when a due raise serves another buyer first', async () => {
     const lanes = new SellerLanes(8);
     // Four slots in use at a limit of 4, mu 2200 ms.

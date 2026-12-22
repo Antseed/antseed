@@ -1298,6 +1298,10 @@ describe('a provider\'s lane refusal before payment', () => {
         : null
     ));
     expect(provider.checkRequest).toHaveBeenCalledOnce();
+    // The buyer's own spelling of the header is gone, so the provider sees only the stamped one.
+    const checked = vi.mocked(provider.checkRequest!).mock.calls[0]![0];
+    expect(Object.entries(checked.headers).filter(([name]) => name.toLowerCase() === 'x-antseed-buyer-peer-id'))
+      .toEqual([['x-antseed-buyer-peer-id', buyer]]);
     expect(response.statusCode).toBe(429);
     expect(response.headers).toEqual({ 'content-type': 'application/json', 'x-antseed-lane-refusal': 'cold_full' });
     // The same answer a lane refusal gets after payment.

@@ -271,7 +271,8 @@ export async function runAgentLoop(
     ...req,
     body: encoder.encode(JSON.stringify(body)),
   };
-  const response = await inner.handleRequest(finalReq);
+  // With maxIterations 0 this is the first call, so it can still be dropped while it waits.
+  const response = await inner.handleRequest(finalReq, maxIterations > 0 ? undefined : signal);
   try {
     const responseBody = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
     const cleaned = stripInternalToolCalls(responseBody, format);
@@ -429,6 +430,8 @@ export async function runAgentLoopStream(
     callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(event), done: false });
   };
   const finalResponse = await inner.handleRequestStream!(finalReq, {
+    // With maxIterations 0 this is the first call, so it can still be dropped while it waits.
+    signal: maxIterations > 0 ? undefined : callbacks.signal,
     onResponseStart: (res) => {
       if (!headersSent) {
         callbacks.onResponseStart(res);

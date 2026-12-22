@@ -437,15 +437,18 @@ export class SellerLanes {
   /**
    * The check that refuses a cold request that cannot start now, or null when it may wait. The relay-wide bound on
    * cold waiters holds whichever limit is full; then each full limit predicts the wait, from the waiters that
-   * compete for its slots: not those another service's own limit holds back.
+   * compete for its slots: not those another service's own limit holds back. Last, the buyer's share of the whole
+   * cold queue, over all services.
    */
   private _coldRefusal(buyer: string, service: string): LaneColdGate | null {
     const places = Math.max(4, this._ceff) - this._coldQueue.length;
     if (places <= 0) return 'hard_full';
-    return (this.active < this._ceff ? null : this._coldGate(buyer, this._ceff, this.active, places,
+    const mine = this._coldQueue.filter((w) => w.request.buyer === buyer).length;
+    return (this.active < this._ceff ? null : this._coldGate(buyer, this._ceff, this.active,
       (w) => w.request.service === service || this._serviceHasRoom(w.request.service)))
-      ?? (this._serviceHasRoom(service) ? null : this._coldGate(buyer, this._serviceCapOf(service), this._activeForService(service), places,
-        (w) => w.request.service === service));
+      ?? (this._serviceHasRoom(service) ? null : this._coldGate(buyer, this._serviceCapOf(service), this._activeForService(service),
+        (w) => w.request.service === service))
+      ?? (passesBuyerFairCap(mine, places) ? null : 'buyer_fair_cap');
   }
 
   private _raiseServiceBy(service: string, now: number): number {
@@ -496,8 +499,8 @@ export class SellerLanes {
     }
   }
 
-  /** The cold front door of one limit (`cap`, with `active` slots in use): `places` are left in the whole cold queue. */
-  private _coldGate(buyer: string, cap: number, active: number, places: number, competes: (w: Waiter) => boolean): LaneColdGate | null {
+  /** The cold front door of one limit (`cap`, with `active` slots in use). */
+  private _coldGate(buyer: string, cap: number, active: number, competes: (w: Waiter) => boolean): LaneColdGate | null {
     const waiting = this._coldQueue.filter(competes);
     const mine = waiting.filter((w) => w.request.buyer === buyer).length;
     const slotMs = this._mu / Math.max(1, cap);
@@ -511,7 +514,7 @@ export class SellerLanes {
     if (waiting.length >= qMax) return 'hard_full';
     if (predicted > (waiting.length === 0 ? COLD_HOLD_MS : COLD_ADMIT_MS)) return 'sojourn_full';
     const qEff = Math.min(qMax, Math.max(1, Math.floor(COLD_ADMIT_MS / coldStepMs)));
-    return passesBuyerFairCap(mine, Math.min(qEff - waiting.length, places)) ? null : 'buyer_fair_cap';
+    return passesBuyerFairCap(mine, qEff - waiting.length) ? null : 'buyer_fair_cap';
   }
 
   /** The waiter a freed slot (or a raised limit) goes to, or null. Warm and cold alternate 1:1 while both wait. */

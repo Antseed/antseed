@@ -471,4 +471,36 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
     expect(response.statusCode).toBe(200);
     expect(signals).toEqual([ac.signal, undefined]);
   });
+
+  it('passes the signal to the only call when maxIterations is 0, and not to the last call after others', async () => {
+    const ac = new AbortController();
+    const resolved = { definition: AGENT, tools: [knowledgeTool(KNOWLEDGE)] };
+    const run = async (maxIterations: number) => {
+      const signals: { buffered: unknown[]; streamed: unknown[] } = { buffered: [], streamed: [] };
+      const answer = (requestId: string, body: string) => ({ requestId, statusCode: 200, headers: {}, body: encoder.encode(body) });
+      const toolCall = { content: [{ type: 'tool_use', id: 't1', name: 'antseed_load_knowledge', input: { name: 'intro' } }], stop_reason: 'tool_use' };
+      const inner: Provider = {
+        name: 'fake',
+        services: ['claude-sonnet-4-5-20250929'],
+        pricing: { defaults: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 } },
+        maxConcurrency: 1,
+        getCapacity: () => ({ current: 0, max: 1 }),
+        handleRequest: async (req, signal) => {
+          signals.buffered.push(signal);
+          return answer(req.requestId, JSON.stringify(toolCall));
+        },
+        handleRequestStream: async (req, callbacks) => {
+          signals.streamed.push(callbacks.signal);
+          return answer(req.requestId, ITER1_SSE);
+        },
+      };
+      await runAgentLoop(inner, makeReq(), () => resolved, { maxIterations }, ac.signal);
+      await runAgentLoopStream(inner, makeReq(), () => resolved, {
+        signal: ac.signal, onResponseStart: () => {}, onResponseChunk: () => {},
+      }, { maxIterations });
+      return signals;
+    };
+    expect(await run(0)).toEqual({ buffered: [ac.signal], streamed: [ac.signal] });
+    expect(await run(1)).toEqual({ buffered: [ac.signal, undefined], streamed: [ac.signal, undefined] });
+  });
 });
