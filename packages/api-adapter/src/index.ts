@@ -71,9 +71,6 @@ export {
   type SpeechRequestFacts,
   toNonNegativeInt,
   isEncryptedReasoning,
-  isReasoningUsageProtocol,
-  reportedReasoningTokens,
-  type ReasoningUsageProtocol,
   type StreamingResponseAdapter,
   type StreamingResponseOutcome,
 } from './utils.js';

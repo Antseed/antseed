@@ -30,8 +30,6 @@ export interface ServiceApiRequestTransformResult {
    * seller wrote on its own for a client that did not ask.
    */
   includeReasoning: boolean;
-  /** How many of a Responses client's `reasoning` items the translated request carries on to the seller. */
-  replayedReasoningItems?: number;
 }
 
 export interface ServiceApiRequestTransformOptions {
@@ -142,8 +140,6 @@ export function transformRequest(
     streamRequested,
     requestedModel: normalized.model,
     includeReasoning: requestsReasoningState(options.from, body),
-    // Only a chat request has a place for it (`reasoningContent` in REQUEST_RENDERERS).
-    replayedReasoningItems: options.to === 'openai-chat-completions' ? normalized.replayedReasoningItems ?? 0 : 0,
   };
 }
 

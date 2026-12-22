@@ -333,20 +333,6 @@ describe('Responses reasoning sent back to a chat model', () => {
     expect(JSON.stringify(body)).not.toContain('Think about the disk.');
   });
 
-  it('counts the reasoning items it sent on, not the ones it dropped', () => {
-    const replayed = (input: unknown[], to: 'openai-chat-completions' | 'anthropic-messages' = 'openai-chat-completions') =>
-      transformRequest(responsesRequest(responsesBody(input)), { from: 'openai-responses', to })!.replayedReasoningItems;
-    const reasoning = (text: string, model = 'example-model') =>
-      ({ ...REASONING_ITEM, content: [{ type: 'reasoning_text', text }], encrypted_content: `${TAG}${model}` });
-
-    // Two items of one turn ride on one message.
-    expect(replayed([user, REASONING_ITEM, reasoning('Then the logs.'), fnCall, fnOutput, answer])).toBe(2);
-    // Another model's items are dropped, also when the kept item holds the same words.
-    expect(replayed([user, reasoning('Think', 'other-model'), reasoning('disk', 'other-model'), REASONING_ITEM, answer])).toBe(1);
-    expect(replayed([user, REASONING_ITEM, user, answer])).toBe(0);
-    expect(replayed([user, REASONING_ITEM, answer], 'anthropic-messages')).toBe(0);
-  });
-
   it('round-trips what a streamed answer returned', () => {
     const response = completedResponse(streamEvents([
       frame({ reasoning_content: 'Look first.' }),

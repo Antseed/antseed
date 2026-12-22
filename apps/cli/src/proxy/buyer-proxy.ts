@@ -13,7 +13,7 @@ import { BUYER_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { randomUUID } from 'node:crypto'
 import { buildRoutingServices, findPinnedRoutingService, routingServiceFreeStatus } from './routing-services.js'
 import { readFileSync, watchFile, unwatchFile } from 'node:fs'
-import { TELEMETRY_TRAFFIC_HEADER, telemetryClientTool, telemetryProtocol, traceFor, trafficTag, type BuyerTelemetry, type ConversationKeySource, type SwitchReason } from '../telemetry/buyer.js'
+import { telemetryClientTool, telemetryProtocol, traceFor, type BuyerTelemetry, type ConversationKeySource, type SwitchReason } from '../telemetry/buyer.js'
 import { finishReasonFromBody } from '../telemetry/finish-reason.js'
 import { readFile, writeFile, rename, mkdir, readdir, stat, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -1210,9 +1210,6 @@ const PROTOCOL_TRANSFORMS: Record<string, ProtocolTransformStrategy> = {
     to: 'openai-responses',
   },
 }
-
-/** The APIs the buyer translates between; telemetry reports translation only for them. */
-const TRANSLATABLE_PROTOCOLS: ReadonlySet<string> = new Set(Object.values(PROTOCOL_TRANSFORMS).map(({ from }) => from))
 
 /**
  * Parses a buyer.state.json blob into PeerInfo[], dropping entries with
@@ -4784,9 +4781,6 @@ export class BuyerProxy {
     delete headers[SYSTEM_ROUTED_MODEL_HEADER]
     const requestedRequestId = headers['x-antseed-request-id']?.trim()
     delete headers['x-antseed-request-id']
-    // Telemetry tag for test traffic: read here, never forwarded.
-    const requestTrafficTag = trafficTag(headers[TELEMETRY_TRAFFIC_HEADER])
-    delete headers[TELEMETRY_TRAFFIC_HEADER]
     // Internal marker from the API-key gateway: report this request's signed
     // spend under the gateway's tag. Stripped so it never reaches a seller.
     const spendAttributionTag = parseSpendAttributionTag(headers[SPEND_ATTRIBUTION_HEADER])
@@ -4895,8 +4889,6 @@ export class BuyerProxy {
     if (isConversationRequest || nativeVideo || isImageOrDecisionRequest(method, serializedReq)) {
       const trace = this._telemetry?.beginRequest(res, this._cachedPeers.length > 0)
       if (trace) {
-        if (serializedReq.requestId === requestedRequestId) trace.noteCallerRequestId(requestedRequestId)
-        if (requestTrafficTag) trace.traffic = requestTrafficTag
         trace.clientTool = telemetryClientTool(conversationIdentity?.tool ?? requestClientTool(serializedReq.headers))
         this._telemetry?.noteRequestBody(trace, method, path, serializedReq.body, conversationBody, `${buyerIdentity ?? ''}\0${routingConversationKey ?? ''}`)
       }
@@ -6272,8 +6264,6 @@ export class BuyerProxy {
     }
     const clientWantsStreaming = requestWantsStreaming(serializedReq.headers, serializedReq.body)
     let adaptResponse: ((response: SerializedHttpResponse) => ServiceApiResponseTransformResult) | null = null
-    /** Of a translated request: the client's reasoning items that went on to the seller (telemetry only). */
-    let replayedReasoningItems = 0
     let streamResponseAdapter: ReturnType<typeof createStreamingAdapter> = null
     // The end of a reply that was not streamed, on either path: whether to ask
     // another seller, the seller's health, and the reply itself.
@@ -6345,7 +6335,6 @@ export class BuyerProxy {
         res.end(`Failed to transform request for ${transformKey}`)
         return { done: true, outcome: 'completed' }
       }
-      replayedReasoningItems = transformed.replayedReasoningItems ?? 0
       requestForPeer = {
         ...transformed.request,
         headers: {
@@ -6397,22 +6386,6 @@ export class BuyerProxy {
       }))
     }
 
-    const attemptTrace = traceFor(res)
-    if (attemptTrace) {
-      // The id this attempt's answer carries in `x-antseed-request-id` (a router attempt has its own).
-      attemptTrace.useRequestId(requestForPeer.requestId)
-      if (requestProtocol && TRANSLATABLE_PROTOCOLS.has(requestProtocol)) {
-        const translated = adaptResponse !== null
-        attemptTrace.noteRoute({
-          translated,
-          sellerProtocol: selectedRoutePlan.selection?.targetProtocol ?? requestProtocol,
-          reasoning: requestProtocol === 'openai-responses'
-            ? { clientBody: serializedReq.body, sent: translated ? replayedReasoningItems : requestForPeer.body }
-            : null,
-        })
-      }
-    }
-
     if (DEBUG()) {
       log(`Outbound request shape: ${summarizeRequestShape(requestForPeer)}`)
     }
@@ -6436,10 +6409,7 @@ export class BuyerProxy {
         await downloadVideo(requestForPeer, res, (request, callbacks, signal) => this._node.sendRequestStream(selectedPeer, request, {
           ...callbacks,
           onResponseChunk: (chunk) => {
-            if (chunk.data.length) {
-              traceFor(res)?.noteFirstByte(Date.now())
-              traceFor(res)?.noteStreamWrite(Date.now())
-            }
+            if (chunk.data.length) traceFor(res)?.noteFirstByte(Date.now())
             return callbacks.onResponseChunk?.(chunk)
           },
         }, {
@@ -6537,7 +6507,6 @@ export class BuyerProxy {
       if (bytes.length === 0) return
       flushStreamHead()
       res.write(Buffer.from(bytes))
-      traceFor(res)?.noteStreamWrite(Date.now())
       clientTracker?.feed(bytes)
     }
     const sellerKey = selectedPeer.peerId.toLowerCase()
@@ -6654,7 +6623,6 @@ export class BuyerProxy {
             ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer)
             : telemetry
           usageTrace.noteUsage(fullTelemetry.usage)
-          usageTrace.noteReplyBody(streamed ? streamContentType(response.headers['content-type']) : response.headers['content-type'], fullBody(), peerResponseProtocol)
           usageTrace.noteAnswerDetails({
             finishReason: sellerSummary?.finishReason ?? finishReasonFromBody(response.headers['content-type'], response.body),
             estimatedCostUsd: fullTelemetry.estimatedCostUsd,
@@ -6785,7 +6753,6 @@ export class BuyerProxy {
         const answerTrace = response.statusCode < 400 ? traceFor(res) : undefined
         if (answerTrace) {
           answerTrace.noteUsage(telemetry.usage)
-          answerTrace.noteReplyBody(upstreamResponse.headers['content-type'], upstreamResponse.body, peerResponseProtocol)
           answerTrace.noteAnswerDetails({
             finishReason: finishReasonFromBody(response.headers['content-type'], response.body),
             estimatedCostUsd: telemetry.estimatedCostUsd,

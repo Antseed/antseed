@@ -171,8 +171,6 @@ export interface CanonicalLlmRequest {
   user?: string;
   promptCacheKey?: string;
   cacheBreakpoints?: CanonicalCacheBreakpoints;
-  /** Of a Responses request: how many of its `reasoning` items ride on an assistant item in `input`. */
-  replayedReasoningItems?: number;
 }
 
 function assignToolsAndToolChoice(
@@ -871,11 +869,6 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
     // A Responses client sends a reasoning item back before the message and calls it led to. When the
     // requested model wrote it, its text rides on that assistant output; reasoning nothing follows is dropped.
     const reasoning = pendingReasoning();
-    let replayed = 0;
-    const replayReasoning = (): { reasoning?: string } => {
-      replayed += reasoning.items;
-      return reasoning.take();
-    };
     for (const item of input) {
       if (!item || typeof item !== 'object') continue;
       const msg = item as Record<string, unknown>;
@@ -904,7 +897,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
             ? msg.call_id : (typeof msg.id === 'string' ? msg.id : ''),
           name: typeof msg.name === 'string' ? msg.name : '',
           arguments: typeof msg.arguments === 'string' ? msg.arguments : JSON.stringify(msg.arguments ?? {}),
-          ...replayReasoning(),
+          ...reasoning.take(),
         });
         continue;
       }
@@ -926,10 +919,9 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
       // text — dropping them avoids injecting empty user messages mid-history.
       if (type !== 'message' && textFromCanonicalContent(content).length === 0) continue;
       const phase = role === 'assistant' ? normalizeResponseMessagePhase(msg.phase) : undefined;
-      if (role === 'user') reasoning.take();
-      request.input.push({ type: 'message', role, content, ...(phase ? { phase } : {}), ...(role === 'assistant' ? replayReasoning() : {}) });
+      const turnReasoning = reasoning.take();
+      request.input.push({ type: 'message', role, content, ...(phase ? { phase } : {}), ...(role === 'assistant' ? turnReasoning : {}) });
     }
-    if (replayed > 0) request.replayedReasoningItems = replayed;
   }
   placeInstructionMessages(request, instructionMessages);
 
@@ -1482,23 +1474,15 @@ function anthropicCacheControlOf(block: unknown): CanonicalCacheControl | undefi
  * Replayed thoughts waiting for the text or call they led to: `add` joins them on a new line, and
  * `take` hands them to one item (or drops them) and starts over.
  */
-function pendingReasoning(): { readonly items: number; add(text: string): void; take(): { reasoning?: string } } {
+function pendingReasoning(): { add(text: string): void; take(): { reasoning?: string } } {
   let reasoning = '';
-  let items = 0;
   return {
-    /** How many added items the text waiting now came from. */
-    get items() {
-      return items;
-    },
     add(text) {
-      if (text.length === 0) return;
-      reasoning = reasoning.length > 0 ? `${reasoning}\n${text}` : text;
-      items += 1;
+      if (text.length > 0) reasoning = reasoning.length > 0 ? `${reasoning}\n${text}` : text;
     },
     take() {
       const taken = reasoning;
       reasoning = '';
-      items = 0;
       return taken.length > 0 ? { reasoning: taken } : {};
     },
   };
