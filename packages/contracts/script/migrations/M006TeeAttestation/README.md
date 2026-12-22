@@ -17,6 +17,9 @@ next epoch ends:
 The module is bonus-only. Its slot has both cap floors at 10,000 and may not revoke bonuses, so a TEE
 report never cuts anybody's points. It earns no auditor credits.
 
+For now auditors attest only sellers that sell directly with their own wallet, not seller contracts. The rule
+can be lifted once there is a design for attestations per peer.
+
 N is `TEE_DEPLOYMENT_NONCE`: the next nonce of `VERIFICATION_OWNER` when M006 first runs, and the same N
 on every later run. That wallet must own the verification registry, and the auditor registry too when
 `TEE_AUDITORS` is set.

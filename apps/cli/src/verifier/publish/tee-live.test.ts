@@ -16,14 +16,13 @@ import { attestTeeFromProxy, attestTeeSellers, type TeeCheckRecordV1 } from './t
 
 const SELF = getAddress('0x' + '1'.repeat(40))
 const POOLS = getAddress('0x' + '7'.repeat(40))
-const PROXY_CONTRACT = getAddress('0x' + '8'.repeat(40))
+const SELLER_CONTRACT = getAddress('0x' + '8'.repeat(40))
 const DIGEST = 'ab'.repeat(32)
 const PEER = 'a'.repeat(40)
 const PEER_ADDRESS = getAddress(`0x${PEER}`)
 const TOKEN = 'f'.repeat(64)
 
 const POOLS_IFACE = new Interface(['function agentIdForSeller(address seller) view returns (uint256)'])
-const SELLER_CONTRACT_IFACE = new Interface(['function isOperator(address operator) view returns (bool)'])
 
 const NODE_CLAIM = `genuine Intel TDX quote (TCB UpToDate); Antseed TEE seller image 0.0.0-test (sha256:${DIGEST}) on dstack test, bound to this connection; bound to this round (antseed-rd-v1)`
 const passing = (): Partial<TeeEvidence> => ({
@@ -41,7 +40,6 @@ function fakeSuite(options: {
   reported?: readonly bigint[]
   agentBySeller?: Record<string, bigint>
   ownerByAgent?: Record<string, string>
-  operators?: Record<string, string[]>
   /** Who the agents' attestation was confirmed for, when the agent has moved since. */
   attested?: string
   validUntilEpoch?: bigint
@@ -55,20 +53,13 @@ function fakeSuite(options: {
   const ownerByAgent = new Map(
     Object.entries(options.ownerByAgent ?? { '7': PEER_ADDRESS }).map(([id, owner]) => [id, getAddress(owner)]),
   )
-  const operators = new Map(
-    Object.entries(options.operators ?? {}).map(([contract, ops]) => [getAddress(contract), new Set(ops.map((op) => getAddress(op)))]),
-  )
   const calls = { simulated: 0, sent: [] as Array<{ level: number; imageDigest: string; evidenceHash: string; expectedOwner: string }> }
   const provider = {
+    getCode: async () => '0x',
     call: async (tx: { to?: string; data?: string }) => {
-      const to = getAddress(String(tx.to))
-      const data = String(tx.data ?? '')
-      if (to === POOLS) {
-        const seller = String(POOLS_IFACE.decodeFunctionData('agentIdForSeller', data)[0])
-        return POOLS_IFACE.encodeFunctionResult('agentIdForSeller', [agentBySeller.get(getAddress(seller)) ?? 0n])
-      }
-      const operator = String(SELLER_CONTRACT_IFACE.decodeFunctionData('isOperator', data)[0])
-      return SELLER_CONTRACT_IFACE.encodeFunctionResult('isOperator', [operators.get(to)?.has(getAddress(operator)) ?? false])
+      assert.equal(getAddress(String(tx.to)), POOLS)
+      const seller = String(POOLS_IFACE.decodeFunctionData('agentIdForSeller', String(tx.data ?? ''))[0])
+      return POOLS_IFACE.encodeFunctionResult('agentIdForSeller', [agentBySeller.get(getAddress(seller)) ?? 0n])
     },
   }
   const suite = {
@@ -341,36 +332,21 @@ test('on-chain agent verification refuses unregistered or mismatched --agent whe
   assert.equal(staleProxy.requests.length, 0)
 })
 
-test('proxy-contract sellers verify operator authorization on chain before resolving their agent', async (t) => {
-  const sellerContract = PROXY_CONTRACT.slice(2).toLowerCase()
-  const metadata = { sellerContract } as PeerInfo['metadata']
-  const proxy = await fakeProxy(t, () => snapshotOf(passing()), { onChainAgentId: undefined, metadata })
-
-  const unauthorized = fakeSuite({
-    agentBySeller: { [PROXY_CONTRACT]: 7n },
-    ownerByAgent: { '7': PROXY_CONTRACT },
-    operators: { [PROXY_CONTRACT]: [] },
-  })
-  const refused = await attestTeeFromProxy({
-    suite: unauthorized.suite, signer, dataDir: proxy.dataDir, evidenceDir: join(proxy.dataDir, 'evidence'),
-    peerId: PEER, agentId: 7n, loadSnapshot: proxy.loadSnapshot,
-  })
-  assert.equal(refused.status, 'refused')
-  assert.match(refused.reason, /not an authorized operator/)
-  assert.equal(proxy.requests.length, 0)
-
-  const authorized = fakeSuite({
-    agentBySeller: { [PROXY_CONTRACT]: 7n },
-    ownerByAgent: { '7': PROXY_CONTRACT },
-    operators: { [PROXY_CONTRACT]: [PEER_ADDRESS] },
-  })
-  const sent = await attestTeeFromProxy({
-    suite: authorized.suite, signer, dataDir: proxy.dataDir, evidenceDir: join(proxy.dataDir, 'evidence'),
-    peerId: PEER, agentId: 7n, loadSnapshot: proxy.loadSnapshot,
-  })
-  assert.equal(sent.status, 'sent', sent.reason)
-  assert.equal(sent.record?.owner, PROXY_CONTRACT)
-  assert.equal(authorized.calls.sent.length, 1)
+test('a seller behind a seller contract is refused by --peer and skipped by --all, unchecked', async (t) => {
+  // The agent is the peer's own, so nothing but the seller contract it names stands in the way.
+  for (const sellerContract of [SELLER_CONTRACT.slice(2).toLowerCase(), 'not-an-address']) {
+    const peer = { onChainAgentId: undefined, capabilities: ['verifier.antseed-verifier'], metadata: { sellerContract } as PeerInfo['metadata'] }
+    const proxy = await fakeProxy(t, () => snapshotOf(passing()), peer)
+    const { suite, calls } = fakeSuite()
+    const options = { suite, signer, dataDir: proxy.dataDir, evidenceDir: join(proxy.dataDir, 'evidence'), loadSnapshot: proxy.loadSnapshot }
+    const refused = await attestTeeFromProxy({ ...options, peerId: PEER })
+    assert.equal(refused.status, 'refused')
+    assert.match(refused.reason, /sells through a seller contract/)
+    const { sellers } = await attestTeeSellers(options)
+    assert.deepEqual(sellers.map((seller) => seller.status), ['skipped'])
+    assert.match(sellers[0]!.reason, /sells through a seller contract/)
+    assert.equal(proxy.requests.length + calls.simulated + calls.sent.length, 0)
+  }
 })
 
 test('a pass the proxy cached earlier in the epoch never counts for a report: the seller is checked again', async (t) => {

@@ -24,6 +24,9 @@ export interface TeeLevelVerdictLike {
   epoch?: string | number
 }
 
+/** What `eth_getCode` answers for a wallet: nothing, or an EIP-7702 delegation (`0xef0100` and the address it runs). */
+const WALLET_CODE = /^0x(?:ef0100[0-9a-f]{40})?$/i
+
 const BYTES32 = /^0x[0-9a-f]{64}$/
 
 /**
@@ -36,6 +39,9 @@ const BYTES32 = /^0x[0-9a-f]{64}$/
  * names another agent, owner or epoch than the target's is refused. A NODE only because the seller sent no upstream
  * evidence waits while the owner's FULL_STACK is unexpired: each payout has one vote per round, and the seller may have
  * failed to fetch the evidence just now. If it stays away, the FULL_STACK expires on its own.
+ *
+ * A level is refused for an agent a contract owns, until there is a design for attestations per peer. A NONE is not, so
+ * whatever is attested can be revoked.
  *
  * A NONE is bound to the owner the unexpired attestation was confirmed for, as the contract requires: that owner gets
  * the attestation back with the agent, so moving the agent to another wallet does not protect it from a revocation.
@@ -109,6 +115,9 @@ export async function submitTeeAttestation(input: {
   if (!state.canAct) return { level, ...outcome('skipped', `${self} does not hold the TEE attestation role in epoch ${state.epoch}`) }
   if ([state.owner, state.currentOwner].some((owner) => owner === self || owner === state.payout)) {
     return { level, ...outcome('skipped', `agent ${agentId} is owned by this auditor or its payout`) }
+  }
+  if (!revoke && !WALLET_CODE.test(await suite.provider.getCode(state.owner))) {
+    return { level, ...outcome('refused', `agent ${agentId} is owned by a contract (${state.owner}); only sellers that use their own wallet can be attested for now`) }
   }
   if (revoke && !state.unexpired) {
     return { level, ...outcome('skipped', `agent ${agentId} has no unexpired attestation to revoke: ${input.verdict.reason}`) }

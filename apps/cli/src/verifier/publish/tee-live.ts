@@ -45,7 +45,6 @@ const CHECK_PATH = '/_antseed/verification/check'
 /** The proxy's own limit is 31 s per check; the call allows for it. */
 const CHECK_TIMEOUT_MS = 45_000
 const SELLER_POOLS_ABI = ['function agentIdForSeller(address seller) view returns (uint256)'] as const
-const SELLER_CONTRACT_ABI = ['function isOperator(address operator) view returns (bool)'] as const
 
 /** POSTs JSON to the local buyer with no Origin header, which the verification routes refuse. */
 export const postToProxy: ProxyPost = (url, token, body) => new Promise((resolve, reject) => {
@@ -161,39 +160,15 @@ export function teeCheckRecordPath(evidenceDir: string, record: Pick<TeeCheckRec
   return join(evidenceDir, 'tee', `agent-${record.agentId}-epoch-${record.epoch}-${record.check.checkedAt}.json`)
 }
 
-/** Whether a read failed because of what the contract at that address answers, not because the RPC did not. */
-const contractRefused = (error: unknown): boolean => isError(error, 'CALL_EXCEPTION') || isError(error, 'BAD_DATA')
-
 /**
- * The checked peer's on-chain seller address: its own, or its seller contract
- * (`peer.metadata.sellerContract`) once the chain says the peer is an authorized operator of it. Throws when the chain
- * could not be read.
+ * The checked peer's on-chain seller address: its own wallet. A peer behind a seller contract is refused until there is
+ * a design for attestations per peer.
  */
-async function resolvePeerSeller(
-  suite: VerificationV2Suite,
-  peer: Pick<PeerInfo, 'peerId' | 'metadata'>,
-): Promise<{ sellerAddress: string } | { refused: string }> {
-  const peerAddress = getAddress(`0x${peerComparisonKey(peer.peerId)}`)
-  let sellerAddress = peerAddress
-  const rawContract = peer.metadata?.sellerContract?.trim()
-  if (rawContract) {
-    if (!/^(?:0x)?[0-9a-f]{40}$/i.test(rawContract)) {
-      return { refused: `${peer.peerId} advertises a malformed seller contract (${rawContract})` }
-    }
-    const contractAddress = getAddress(`0x${peerComparisonKey(rawContract)}`)
-    let authorized = false
-    try {
-      authorized = Boolean(await new Contract(contractAddress, SELLER_CONTRACT_ABI, suite.provider).getFunction('isOperator')(peerAddress))
-    } catch (error) {
-      if (!contractRefused(error)) throw error
-      return { refused: `could not verify ${peer.peerId} as an operator of seller contract ${contractAddress}: ${(error as Error).message}` }
-    }
-    if (!authorized) {
-      return { refused: `${peer.peerId} is not an authorized operator of seller contract ${contractAddress}` }
-    }
-    sellerAddress = contractAddress
+function peerSeller(peer: Pick<PeerInfo, 'peerId' | 'metadata'>): { sellerAddress: string } | { refused: string } {
+  if (peer.metadata?.sellerContract?.trim()) {
+    return { refused: `${peer.peerId} sells through a seller contract; only sellers that use their own wallet can be attested for now` }
   }
-  return { sellerAddress }
+  return { sellerAddress: getAddress(`0x${peerComparisonKey(peer.peerId)}`) }
 }
 
 /** The registered agent that `sellerAddress` owns on chain, or why it has none. Throws when the chain could not be read. */
@@ -211,7 +186,7 @@ async function resolveSellerAgent(
   try {
     owner = getAddress(await suite.agentOwner(resolved))
   } catch (error) {
-    if (!contractRefused(error)) throw error
+    if (!isError(error, 'CALL_EXCEPTION')) throw error
     return { refused: `could not verify owner of agent ${resolved} for ${peer.peerId}: ${(error as Error).message}` }
   }
   if (owner !== sellerAddress) {
@@ -262,7 +237,7 @@ export async function attestTeeFromProxy(input: {
   const snapshot = await (input.loadSnapshot ?? loadBuyerProxySnapshot)(input.dataDir)
   const peer = snapshot.peers.find((candidate) => peerComparisonKey(candidate.peerId) === peerComparisonKey(input.peerId))
   if (!peer) return outcome('refused', `the running buyer has not discovered ${input.peerId}`)
-  const seller = await resolvePeerSeller(input.suite, peer)
+  const seller = peerSeller(peer)
   if ('refused' in seller) return outcome('refused', seller.refused)
   const { sellerAddress } = seller
   const epoch = await tee.currentEpoch()
@@ -331,8 +306,8 @@ async function checkAndReport(input: {
 /**
  * The whole `--all` flow: every seller the running buyer knows that advertises a TEE, one at a time. Asks the buyer for
  * nothing unless this auditor holds the TEE role in the current epoch, and checks no seller this payout already attested
- * in the agent's current round. A seller with no on-chain agent of its own is skipped; one whose chain reads, check or
- * report fail is refused, and the sellers after it are still checked.
+ * in the agent's current round. A seller with no on-chain agent of its own, or behind a seller contract, is skipped; one
+ * whose chain reads, check or report fail is refused, and the sellers after it are still checked.
  */
 export async function attestTeeSellers(input: {
   suite: VerificationV2Suite

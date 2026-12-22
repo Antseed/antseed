@@ -377,6 +377,8 @@ The contract confirms a level once two payout addresses report the same level an
 
 If the seller moved its agent to another wallet, add `--agent <id>` to that command. The attestation stays with the previous owner and doesn't count for the new one, but it counts again if the agent moves back, so a failed check of the previous owner still revokes it. If you verified a seller another way, `antseed verifier tee submit --agent <id> --result <file>` reports from a result file.
 
+For now, only sellers that sell directly with their own wallet can be attested, not those behind a seller contract. This can change once there is a design for attestations per peer.
+
 You can't report on a seller that you or your payout address owns, and TEE reports earn no credits. What an attestation does to points is in [Model verification](/docs/model-verification#tee-attestations).
 
 ## Keeping a verifier running

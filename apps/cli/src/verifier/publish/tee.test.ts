@@ -10,10 +10,11 @@ const EVIDENCE = '0x' + 'ee'.repeat(32)
 const DIGEST = '0x' + 'ab'.repeat(32)
 
 /** A TEE contract whose agents hold an unexpired attestation of `attested`; it counts what is simulated and sent. */
-function fakeSuite(options: { attested?: string; attestedLevel?: number; validUntilEpoch?: bigint; canAct?: boolean; reported?: boolean; payout?: string } = {}) {
+function fakeSuite(options: { attested?: string; attestedLevel?: number; validUntilEpoch?: bigint; canAct?: boolean; reported?: boolean; payout?: string; getCode?: (address: string) => Promise<string> } = {}) {
   const asked: string[] = []
   const calls: { simulated: number; sent: number; owner?: string } = { simulated: 0, sent: 0 }
   const suite = {
+    provider: { getCode: options.getCode ?? (async () => '0x') },
     agentOwner: async () => OWNER,
     auditorRegistry: { payoutOfAt: async () => options.payout ?? SELF, canActAt: async () => options.canAct ?? true },
     tee: {
@@ -74,6 +75,34 @@ test('a result whose inconclusive is not a boolean is refused, at any level', as
 })
 
 const revocation: TeeLevelVerdictLike = { level: TEE_LEVEL.NONE, imageDigest: null, reason: 'TCB status not acceptable', inconclusive: false }
+
+test('a level is never reported for an agent a contract owns, but its attestation can still be revoked', async () => {
+  const asked: string[] = []
+  const answering = (code: string) => async (address: string) => { asked.push(address); return code }
+  const node: TeeLevelVerdictLike = { level: TEE_LEVEL.NODE, imageDigest: DIGEST, reason: 'node attested', inconclusive: false }
+  const delegation = `0xef0100${'5'.repeat(40)}`
+  for (const code of ['0x6080604052', `${delegation}00`, delegation.slice(0, -2), `0xef0101${'5'.repeat(40)}`]) {
+    for (const verdict of [node, { ...node, level: TEE_LEVEL.FULL_STACK }]) {
+      const { suite, calls } = fakeSuite({ getCode: answering(code) })
+      const result = await submit(suite, verdict)
+      assert.equal(result.status, 'refused', code)
+      assert.match(result.reason, /agent 7 is owned by a contract/)
+      assert.deepEqual(calls, { simulated: 0, sent: 0 })
+    }
+    assert.equal((await submit(fakeSuite({ getCode: answering(code) }).suite, revocation)).status, 'sent', code)
+  }
+  assert.deepEqual([...new Set(asked)], [OWNER])
+  // A wallet with an EIP-7702 delegation has code too, and is still a wallet.
+  assert.equal((await submit(fakeSuite({ getCode: answering(delegation) }).suite, node)).status, 'sent')
+})
+
+test('an owner whose code cannot be read is an error, never a skip, and does not hold up a revocation', async () => {
+  const getCode = async () => { throw new Error('429 Too Many Requests') }
+  const { suite, calls } = fakeSuite({ getCode })
+  await assert.rejects(submit(suite, { level: TEE_LEVEL.NODE, imageDigest: DIGEST, reason: 'node attested', inconclusive: false }), /429 Too Many Requests/)
+  assert.deepEqual(calls, { simulated: 0, sent: 0 })
+  assert.equal((await submit(fakeSuite({ getCode }).suite, revocation)).status, 'sent')
+})
 
 test('a revocation targets the owner the unexpired attestation was confirmed for, after the agent moved wallets too', async () => {
   const PREVIOUS = getAddress('0x' + '6'.repeat(40))
