@@ -75,6 +75,50 @@ describe('strict tools of a translated request', () => {
   });
 });
 
+describe('a Messages schema OpenAI strict mode would refuse', () => {
+  const closed = (properties: Record<string, unknown>, required = Object.keys(properties)) =>
+    ({ type: 'object', properties, required, additionalProperties: false });
+  const optional = closed({ city: { type: 'string' }, zip: { type: 'string' } }, ['city']);
+  const refused = {
+    'an optional property': optional,
+    'an optional property in a nested object': closed({ place: optional }),
+    'an optional property in a list item': closed({ places: { type: 'array', items: optional } }),
+    'an open object': { type: 'object', properties: {} },
+    'an anyOf': closed({ zip: { anyOf: [{ type: 'string' }, optional] } }),
+    'a $ref': { ...closed({ place: { $ref: '#/$defs/place' } }), $defs: { place: optional } },
+  };
+  const strictness = (own: unknown) => [CHAT, RESPONSES].flatMap((to) => {
+    const body = translated(MESSAGES, to as ServiceApiProtocol, {
+      output_config: { format: { type: 'json_schema', schema: own } },
+      tools: [{ name: 'find', input_schema: own, strict: true }],
+    });
+    const format = body.response_format?.json_schema ?? body.text.format;
+    const tool = body.tools[0].function ?? body.tools[0];
+    expect([format.schema, tool.parameters]).toEqual([own, own]);
+    return [format.strict, tool.strict ?? false];
+  });
+
+  it.each(Object.entries(refused))('is sent unchanged and not strict for %s', (_label, own) => {
+    expect(strictness(own)).toEqual([false, false, false, false]);
+  });
+
+  it('leaves a nested schema that fits strict', () => {
+    const tag = { type: ['string', 'null'], enum: ['a', null], description: 'A tag' };
+    expect(strictness(closed({ places: { type: 'array', items: closed({ tag }) } }))).toEqual([true, true, true, true]);
+  });
+});
+
+describe('a tool without parameters', () => {
+  const parametersOf = (extra: Record<string, unknown>) =>
+    translated(CHAT, RESPONSES, { tools: [{ type: 'function', function: { name: 'now', ...extra } }] }).tools[0].parameters;
+
+  it('gets the closed schema strict mode requires, only when it is strict, and never in place of its own', () => {
+    expect(parametersOf({ strict: true })).toEqual({ type: 'object', properties: {}, additionalProperties: false });
+    expect(parametersOf({})).toEqual({ type: 'object', properties: {} });
+    expect(parametersOf({ strict: true, parameters: { type: 'object' } })).toEqual({ type: 'object' });
+  });
+});
+
 describe('a client that allows one tool call at a time', () => {
   const off = { parallel_tool_calls: false };
 

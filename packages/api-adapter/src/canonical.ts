@@ -232,10 +232,25 @@ function chatFunctionCallId(id: string): string {
   return id.startsWith('fc_') ? id.slice(3) : id;
 }
 
-function toolParameters(parameters: unknown): Record<string, unknown> {
+/**
+ * Whether a Messages schema already has what OpenAI's strict mode requires and Messages does not: every object
+ * closed and every property required. An unclear part (`$ref`, `anyOf`, no `type`) counts as not having it.
+ */
+function fitsOpenAIStrict(schema: unknown): boolean {
+  if (!schema || typeof schema !== 'object' || '$ref' in schema) return false;
+  const { type, properties, required, items, additionalProperties, enum: _values, ...rest } = schema as Record<string, unknown>;
+  if (!type || Object.values(rest).some((value) => value && typeof value === 'object')) return false;
+  const types = [type].flat();
+  if (types.includes('array') && !fitsOpenAIStrict(items)) return false;
+  return !types.includes('object') || (additionalProperties === false && Object.entries(properties ?? {})
+    .every(([name, property]) => Array.isArray(required) && required.includes(name) && fitsOpenAIStrict(property)));
+}
+
+/** A tool's own schema as it is, or one for no arguments, closed for a strict tool because strict mode refuses an open one. */
+function toolParameters(parameters: unknown, strict: unknown): Record<string, unknown> {
   return parameters && typeof parameters === 'object' && !Array.isArray(parameters)
     ? parameters as Record<string, unknown>
-    : { type: 'object', properties: {} };
+    : { type: 'object', properties: {}, ...(strict === true ? { additionalProperties: false } : {}) };
 }
 
 export function renderCanonicalRequestToOpenAIChatBody(
@@ -805,8 +820,9 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
   if ((body.tool_choice as Record<string, unknown> | null | undefined)?.disable_parallel_tool_use === true) request.parallelToolCalls = false;
   const format = outputFormatOf(body.output_config, 'format');
   if (format) {
-    // OpenAI requires a name, and `strict` to enforce the schema as Messages always does.
-    request.responseFormat = { type: format.type, json_schema: { name: 'response', schema: format.schema, strict: true } };
+    // OpenAI requires a name, and `strict` to enforce the schema as Messages does. One strict mode would refuse still guides the model.
+    const strict = fitsOpenAIStrict(format.schema);
+    request.responseFormat = { type: format.type, json_schema: { name: 'response', schema: format.schema, strict } };
   }
   if (body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)) {
     const metadata = body.metadata as Record<string, unknown>;
@@ -1709,10 +1725,10 @@ function normalizeAnthropicTools(
     if (typeof tool.name !== 'string' || tool.name.length === 0) continue;
     const entry: CanonicalFunctionTool = {
       name: tool.name,
-      parameters: toolParameters(tool.input_schema),
+      parameters: toolParameters(tool.input_schema, tool.strict),
     };
     if (typeof tool.description === 'string' && tool.description.length > 0) entry.description = tool.description;
-    if (tool.strict === true) entry.strict = true;
+    if (tool.strict === true && fitsOpenAIStrict(entry.parameters)) entry.strict = true;
     out.push(entry);
     const marker = anthropicCacheControlOf(tool);
     if (!marker) continue;
@@ -1735,7 +1751,7 @@ function normalizeChatTools(tools: unknown[]): CanonicalFunctionTool[] | undefin
     if (tool.type !== 'function' || !tool.function || typeof tool.function !== 'object') continue;
     const fn = tool.function as Record<string, unknown>;
     if (typeof fn.name !== 'string' || fn.name.length === 0) continue;
-    const entry: CanonicalFunctionTool = { name: fn.name, parameters: toolParameters(fn.parameters) };
+    const entry: CanonicalFunctionTool = { name: fn.name, parameters: toolParameters(fn.parameters, fn.strict) };
     if (typeof fn.description === 'string' && fn.description.length > 0) entry.description = fn.description;
     if (fn.strict === true) entry.strict = true;
     out.push(entry);
@@ -1749,7 +1765,7 @@ function normalizeResponsesTools(tools: unknown[]): CanonicalFunctionTool[] | un
     if (!raw || typeof raw !== 'object') continue;
     const tool = raw as Record<string, unknown>;
     if (tool.type !== 'function' || typeof tool.name !== 'string' || tool.name.length === 0) continue;
-    const entry: CanonicalFunctionTool = { name: tool.name, parameters: toolParameters(tool.parameters) };
+    const entry: CanonicalFunctionTool = { name: tool.name, parameters: toolParameters(tool.parameters, tool.strict) };
     if (typeof tool.description === 'string' && tool.description.length > 0) entry.description = tool.description;
     if (tool.strict === true) entry.strict = true;
     out.push(entry);

@@ -914,6 +914,8 @@ type PeerDispatchResult =
     timedOut?: boolean
     /** Buyer-local fault raised before headers were sent (recorded as local_error in telemetry). */
     buyerFault?: boolean
+    /** Refused here because the seller's API cannot express the request: the seller was never asked. */
+    untranslatable?: boolean
   }
 
 export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
@@ -5104,6 +5106,7 @@ export class BuyerProxy {
     for (const [index, recommendation] of recommendations.entries()) {
       // Never switch sellers once the user has disconnected or a response has started.
       if (signal.aborted || res.headersSent || res.writableEnded) return
+      const rankBefore = res.getHeader(ROUTER_RANK_HEADER)
       res.setHeader(ROUTER_RANK_HEADER, String(index + 1))
       // Each attempt has its own billing ID, but all attempts count as one chat turn.
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
@@ -5111,6 +5114,12 @@ export class BuyerProxy {
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, context.trackedRequestIds, { parentRequestId: request.requestId })
       const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation')
       if (result.done) return
+      // No seller was asked, so nothing is paid for twice: go on, and keep an earlier seller's own failure.
+      if (result.untranslatable) {
+        if (lastFailure && rankBefore !== undefined) res.setHeader(ROUTER_RANK_HEADER, rankBefore)
+        lastFailure ??= result
+        continue
+      }
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
       // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
@@ -5609,6 +5618,7 @@ export class BuyerProxy {
       }
 
       let lastRetry: PeerDispatchResult | null = null
+      let untranslatable: PeerDispatchResult | null = null
       let lastVerificationError: string | null = null
       // Set once a seller refused for lack of deposits: every other paid
       // seller would too, so only free ones are still worth trying.
@@ -5666,6 +5676,7 @@ export class BuyerProxy {
         // Why this seller serves the request, for the gateway's request log. A
         // seller that fails is replaced by the next one's before any header goes out.
         const selection = selections.get(selected)
+        const selectionBefore = res.getHeader(ROUTE_SELECTION_HEADER)
         if (selection && !res.headersSent) {
           res.setHeader(ROUTE_SELECTION_HEADER, encodeServedSelection({
             ...selection,
@@ -5751,6 +5762,12 @@ export class BuyerProxy {
           // Never retry a video on another seller: a create may already have
           // started (and been charged), and follow-ups only exist on one seller.
           if (nativeVideo) return result
+          // This seller was never asked: go on to the next, and answer for it only if no other seller failed.
+          if (result.untranslatable) {
+            untranslatable = result
+            if (selectionBefore !== undefined) res.setHeader(ROUTE_SELECTION_HEADER, selectionBefore)
+            break
+          }
           lastRetry = result
           if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
             const failure = classifyFailedAttempt(result)
@@ -5797,7 +5814,7 @@ export class BuyerProxy {
       }
 
       countFailures(null)
-      return lastRetry ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
+      return lastRetry ?? untranslatable ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
         error: {
           type: 'peer_verification_failed',
           code: 'peer_verification_failed',
@@ -6328,15 +6345,16 @@ export class BuyerProxy {
       })
       if (!transformed) {
         // The request's own fault, so no 5xx: OpenAI clients would send it again.
-        res.writeHead(400, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({
+        const formatRefused = strategy.to === 'anthropic-messages' && extractRequestBodyFields(requestForPeer.headers, requestForPeer.body)
+        const hint = formatRefused ? 'For JSON output, send a json_schema format: anthropic-messages has no other.' : 'Its body must be a JSON object.'
+        const refusal = dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({
           error: {
             type: 'invalid_request_error',
             code: 'untranslatable_request',
-            message: `This request cannot be translated from ${strategy.from} to ${strategy.to}, which this seller speaks. For JSON output, send a json_schema format: json_object has no equivalent in anthropic-messages.`,
+            message: `This request cannot be translated from ${strategy.from} to ${strategy.to}, which this seller speaks. ${hint}`,
           },
-        }))
-        return { done: true, outcome: 'completed' }
+        }), { buyerFault: true })
+        return { ...refusal, untranslatable: true }
       }
       requestForPeer = {
         ...transformed.request,

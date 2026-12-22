@@ -44,6 +44,7 @@ import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import { TeeVerification } from './tee-verification.js'
 import { ConversationStore, conversationId } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
+import { decodeServedSelection, ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { SseStreamTracker, type SseStreamSummary } from './response-quality.js'
 import { findFailingServiceOffers, resolvePeerRoutePlan } from './routing.js'
 import {
@@ -4974,7 +4975,64 @@ test('JSON mode without a schema is refused, not sent as plain text, when the se
   }))
   assert.equal(res.statusCode, 400)
   assert.equal(JSON.parse(res.body).error.code, 'untranslatable_request')
+  assert.match(JSON.parse(res.body).error.message, /send a json_schema format/)
   assert.equal(sent, 0)
+
+  const broken = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/chat/completions', headers: { 'x-antseed-pin-peer': peer.peerId }, rawBody: '{"model": "example-model",',
+  }))
+  assert.equal(broken.statusCode, 400)
+  assert.match(JSON.parse(broken.body).error.message, /body must be a JSON object/)
+  assert.doesNotMatch(JSON.parse(broken.body).error.message, /json_schema/)
+})
+
+test('JSON mode passes over a Messages-only seller without blaming it or hiding the others', async () => {
+  const seller = (seed: string, protocol: 'openai-chat-completions' | 'anthropic-messages', price: number) => {
+    const peer = makePeer(seed, ['p'])
+    peer.reputationScore = 90
+    const pricing = { inputUsdPerMillion: price, outputUsdPerMillion: price }
+    peer.providerPricing = { p: { defaults: pricing, services: { 'example-model': pricing } } }
+    peer.providerServiceApiProtocols = { p: { services: { 'example-model': [protocol] } } }
+    return peer
+  }
+  const failing = seller('a', 'openai-chat-completions', 1)
+  const messagesOnly = seller('b', 'anthropic-messages', 2)
+  const working = seller('c', 'openai-chat-completions', 3)
+  const ask = async (peers: PeerInfo[]) => {
+    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), undefined, priceAndTrustPreferences)
+    const asked: string[] = []
+    const blamed: string[] = []
+    ;(proxy as any)._recordSellerFailure = (peerId: string) => { blamed.push(peerId) }
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      asked.push(peer.peerId)
+      return peer === failing ? jsonResponse(request.requestId, 503, { error: { message: 'overloaded' } }) : chatAnswer(request.requestId)
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/chat/completions',
+      body: { model: 'example-model', messages: [{ role: 'user', content: 'Answer in JSON.' }], response_format: { type: 'json_object' } },
+    }))
+    return { status: res.statusCode, asked, blamed, rank: decodeServedSelection(res.headers[ROUTE_SELECTION_HEADER])?.rank }
+  }
+
+  const served = await ask([failing, messagesOnly, working])
+  assert.deepEqual([served.status, served.asked, served.blamed], [200, [failing.peerId, working.peerId], [failing.peerId]])
+  // The failure the client gets is the one a seller gave, under that seller's rank.
+  const failed = await ask([failing, messagesOnly])
+  assert.deepEqual([failed.status, failed.asked, failed.rank], [503, [failing.peerId], 1])
+  const refused = await ask([messagesOnly])
+  assert.deepEqual([refused.status, refused.asked, refused.blamed], [400, [], []])
+})
+
+test('ranked routing passes over a Messages-only recommendation for JSON mode', async () => {
+  const ask = async (seeds: string[]) => {
+    const { proxy, peers, calls } = makeRankedRoutingFixture([503, 200], seeds.map(seed => ({ serviceId: 'model-a', peerId: seed.repeat(40) })))
+    peers[1]!.providerServiceApiProtocols = { openai: { services: { 'model-a': ['anthropic-messages'] } } }
+    const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [], response_format: { type: 'json_object' } } }))
+    return [res.statusCode, calls.requests.map(entry => entry.peer.peerId[0]), res.headers['x-antseed-router-rank']]
+  }
+  assert.deepEqual(await ask(['a', 'b', 'c']), [200, ['a', 'c'], '3'])
+  assert.deepEqual(await ask(['a', 'b']), [503, ['a'], '1'])
+  assert.deepEqual(await ask(['b']), [400, [], '1'])
 })
 
 test('non-stream transformed responses requests force upstream stream without streaming to client', async () => {
