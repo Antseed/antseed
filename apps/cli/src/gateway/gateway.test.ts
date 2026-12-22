@@ -267,6 +267,7 @@ test('gateway answers /healthz without a key and without logging a rejected sign
     assert.deepEqual(JSON.parse(health.body), { status: 'ok' })
     assert.equal(gateway.logs.some((line) => line.includes('rejected')), false)
     assert.equal((await request(gateway.port, '/v1/models')).status, 401)
+    assert.equal((await request(gateway.port, '/v1/chat/completions', { method: 'POST' })).status, 401)
     assert.equal(gateway.logs.some((line) => line.includes('rejected authentication')), true)
   } finally {
     await gateway.stop()

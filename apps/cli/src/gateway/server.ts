@@ -467,7 +467,7 @@ export class GatewayServer {
     // A request that names no API key can be bought; one with a wrong key is still refused.
     const keyless = !req.headers.authorization && !requestKey
     const sales = keyless && route.prefix === CHAT_COMPLETIONS_PATH ? this._options.x402Requests ?? null : null
-    const authenticated = this._authenticate(res, `${method} ${path}`, sales ? this._options.store.getKey(sales.config.keyId) : requestKey)
+    const authenticated = this._authenticate(res, `${method} ${path}`, sales ? this._options.store.getKey(sales.config.keyId) : requestKey, sales !== null)
     if (!authenticated) return
     const { key, context } = authenticated
 
@@ -522,7 +522,7 @@ export class GatewayServer {
       this._options.accounting.videoCommitmentsReady()
     }
     const committedVideoRetrieve = video?.action === 'retrieve' && videoJob !== undefined && this._options.accounting.hasCommittedVideo(key.id, videoJob)
-    const policy = this._routingPolicy(res, route, key, context, preset, model, requestedPolicy(firstHeader(req.headers[ANTSEED_REQUIRE_TEE_HEADER]) || undefined), committedVideoRetrieve)
+    const policy = this._routingPolicy(res, route, key, context, preset, model, requestedPolicy(firstHeader(req.headers[ANTSEED_REQUIRE_TEE_HEADER]) || undefined), committedVideoRetrieve, sales !== null)
     if (!policy.allowed) return
     // Only the key that created a video job may retrieve it: its delivery is charged to the key that downloads it.
     if (video?.action === 'retrieve' && !this._ownsVideoJob(key, videoJob, video.resourceId)) {
@@ -557,7 +557,7 @@ export class GatewayServer {
       if (bound === 'client-closed') return
       buyerAgent = bound
       if (!buyerAgent && (policy.explicitFreeOnly || !route.paid)) {
-        this._sendFreeOnlyUpgradeRequired(res)
+        this._sendFreeOnlyUpgradeRequired(res, sales !== null)
         return
       }
     }
@@ -571,7 +571,7 @@ export class GatewayServer {
         // A $0 spend limit was raised while probing an unverified buyer; refuse rather than
         // forwarding stale free-only headers to a buyer that has not proven it enforces them.
         this._options.accounting.cancelAdmission(admission.tag)
-        this._sendFreeOnlyUpgradeRequired(res)
+        this._sendFreeOnlyUpgradeRequired(res, sales !== null)
         return
       }
       const { tag } = admission
@@ -623,26 +623,29 @@ export class GatewayServer {
     }
   }
 
-  /** `key` when it is active, and who it is accounted to; answers 401 itself otherwise. */
-  private _authenticate(res: http.ServerResponse, requestLine: string, key: ApiKeyRecord | null): { key: ApiKeyRecord; context: KeyContext } | null {
+  /** `key` when it is active, and who it is accounted to; answers 401 itself otherwise, or 503 when it is the key of sold requests. */
+  private _authenticate(res: http.ServerResponse, requestLine: string, key: ApiKeyRecord | null, sold: boolean): { key: ApiKeyRecord; context: KeyContext } | null {
     const store = this._options.store
+    const refuse = (code: string, message: string): null => {
+      if (sold) return this._soldOut(res, message)
+      sendUnauthorized(res, code, message)
+      return null
+    }
     if (!key || key.status !== 'active') {
       this._log(`gateway rejected authentication: ${requestLine}`)
-      if (key) sendUnauthorized(res, 'key_revoked', 'API key has been revoked')
-      else sendUnauthorized(res, 'invalid_api_key', 'Invalid API key')
-      return null
+      return key ? refuse('key_revoked', 'API key has been revoked') : refuse('invalid_api_key', 'Invalid API key')
     }
-    if (key.expiresAt !== null && key.expiresAt <= Date.now()) {
-      sendUnauthorized(res, 'key_expired', 'API key has expired')
-      return null
-    }
+    if (key.expiresAt !== null && key.expiresAt <= Date.now()) return refuse('key_expired', 'API key has expired')
     // Loaded once and shared by policy resolution and budget admission.
     const member = key.ownerMemberId ? store.getMember(key.ownerMemberId) : null
-    if (member?.status === 'disabled') {
-      sendUnauthorized(res, 'key_revoked', 'API key has been revoked')
-      return null
-    }
+    if (member?.status === 'disabled') return refuse('key_revoked', 'API key has been revoked')
     return { key, context: { member, workspace: store.getWorkspace(key.workspaceId) } }
+  }
+
+  /** Answers with an error, or with `sold_out` to a client without an API key. */
+  private _refuse(res: http.ServerResponse, sold: boolean, status: number, type: string, code: string, message: string): void {
+    if (sold) this._soldOut(res, message)
+    else sendError(res, status, type, code, message)
   }
 
   /** Why requests cannot be sold now is for the operator to know, not for a client without an API key. */
@@ -676,7 +679,7 @@ export class GatewayServer {
   }
 
   /** Whether the buyer reports spend, refreshing the feed once; answers 503 itself when it does not. */
-  private async _spendFeedReporting(res: http.ServerResponse): Promise<boolean> {
+  private async _spendFeedReporting(res: http.ServerResponse, sold: boolean): Promise<boolean> {
     if (this._options.spendFeedState() === 'reporting') return true
     await this._options.refreshSpendFeed()
     let state = this._options.spendFeedState()
@@ -689,7 +692,7 @@ export class GatewayServer {
     }
     if (res.destroyed) return false
     if (state === 'reporting') return true
-    sendError(res, 503, 'api_error', 'spend_tracking_unavailable', SPEND_FEED_UNAVAILABLE_MESSAGES[state])
+    this._refuse(res, sold, 503, 'api_error', 'spend_tracking_unavailable', SPEND_FEED_UNAVAILABLE_MESSAGES[state])
     return false
   }
 
@@ -709,6 +712,7 @@ export class GatewayServer {
     model: string | null,
     requested: RoutingPolicy | null = null,
     committedVideoRetrieve = false,
+    sold = false,
   ): { allowed: false } | { allowed: true; headers: Record<string, string>; policy: RoutingPolicy; explicitFreeOnly: boolean; hasZeroBudget: boolean } {
     const resolved = resolvePolicy(this._options.store, { key, preset, member: context.member, workspace: context.workspace }).policy
     // The request's own requirements only narrow its key's.
@@ -726,7 +730,7 @@ export class GatewayServer {
       policy = narrowPolicy(policy, FREE_ONLY_PRICE_CAPS)
     }
     if ((route.paid || model) && !policyAllowsModel(policy, model)) {
-      sendError(res, 403, 'permission_error', 'model_not_allowed', model
+      this._refuse(res, sold, 403, 'permission_error', 'model_not_allowed', model
         ? `Model "${model}" is not allowed for this API key`
         : 'This API key may only use specific models; name one in the request')
       return { allowed: false }
@@ -736,11 +740,11 @@ export class GatewayServer {
     const controlSecret = this._options.controlSecret ?? null
     const sellersRestricted = restrictsSellers(routed)
     if (!controlSecret && sellersRestricted) {
-      sendError(res, 503, 'api_error', 'routing_policy_unavailable', 'This API key has a routing policy the gateway cannot pass to the buyer')
+      this._refuse(res, sold, 503, 'api_error', 'routing_policy_unavailable', 'This API key has a routing policy the gateway cannot pass to the buyer')
       return { allowed: false }
     }
     if (route.paid && sellersRestricted && this._options.buyerPolicyUnsupported?.()) {
-      sendError(res, 503, 'api_error', 'buyer_policy_unsupported', "The buyer does not apply this API key's routing policy; upgrade it or check the gateway control secret")
+      this._refuse(res, sold, 503, 'api_error', 'buyer_policy_unsupported', "The buyer does not apply this API key's routing policy; upgrade it or check the gateway control secret")
       return { allowed: false }
     }
     if (!controlSecret) return { allowed: true, headers: {}, policy, explicitFreeOnly, hasZeroBudget }
@@ -764,10 +768,10 @@ export class GatewayServer {
     // Caps are only as good as the spend that reaches the ledger, so a key
     // with caps fails closed while its buyer is not reporting spend.
     if (capped) {
-      if (!await this._spendFeedReporting(res)) return null
+      if (!await this._spendFeedReporting(res, sold)) return null
       // Caps count accepted video jobs; refuse rather than admit against commitments that could be lost.
       if (!this._options.accounting.videoCommitmentsReady()) {
-        sendError(res, 503, 'api_error', 'spend_tracking_unavailable', 'Spend limits cannot be applied right now: video jobs could not be stored. Try again shortly.')
+        this._refuse(res, sold, 503, 'api_error', 'spend_tracking_unavailable', 'Spend limits cannot be applied right now: video jobs could not be stored. Try again shortly.')
         return null
       }
       // Read from the buyer now, not from the last poll: a buyer just replaced by an older one must not start the job.
@@ -781,7 +785,7 @@ export class GatewayServer {
     if (admission.breach === null) {
       if (admission.reason === 'video_pricing') {
         res.setHeader('retry-after', '5')
-        sendError(res, 429, 'rate_limit_error', 'video_pricing_in_progress', 'A video started on this spend limit is still being priced and holds the room it may cost. Retry in a few seconds.')
+        this._refuse(res, sold, 429, 'rate_limit_error', 'video_pricing_in_progress', 'A video started on this spend limit is still being priced and holds the room it may cost. Retry in a few seconds.')
       } else {
         sendError(res, 503, 'api_error', 'spend_tracking_unavailable', 'Spend limits cannot be applied right now: video jobs could not be stored. Try again shortly.')
       }
@@ -833,8 +837,8 @@ export class GatewayServer {
     return agent
   }
 
-  private _sendFreeOnlyUpgradeRequired(res: http.ServerResponse): void {
-    sendError(res, 503, 'api_error', 'buyer_upgrade_required',
+  private _sendFreeOnlyUpgradeRequired(res: http.ServerResponse, sold: boolean): void {
+    this._refuse(res, sold, 503, 'api_error', 'buyer_upgrade_required',
       'Free-only routing policies require an updated Antseed buyer that enforces free-only routing.')
   }
 
@@ -1367,8 +1371,10 @@ export class GatewayServer {
       }
       const checked = await sales.check(payment)
       if ('refused' in checked) return refuse(checked.refused)
+      // Nobody pays while the buyer is away, or cannot serve the request.
+      if (!await this._spendFeedReporting(res, true)) return null
       if (freeOnly && !await this._buyerSupports(FREE_ONLY_ROUTING_CAPABILITY)) {
-        this._sendFreeOnlyUpgradeRequired(res)
+        this._sendFreeOnlyUpgradeRequired(res, true)
         return null
       }
       const room = await this._admit(res, !freeOnly, key, context, { checkOnly: true }, true)

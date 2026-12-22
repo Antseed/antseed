@@ -530,11 +530,31 @@ test('room that is being paid for is not sold again, and one payer can only take
   assert.equal(settling.length, paying.length)
 })
 
+test('nobody pays while requests cannot be served, and only the operator learns why', async (t) => {
+  const { store, key, logged, settled, spendFeed, ask } = await sell(t)
+  const refused = async (reason: RegExp) => {
+    const { status, error, receipt } = await ask('tx-1')
+    assert.deepEqual([status, error.code, receipt], [503, 'sold_out', null])
+    assert.match(logged.at(-1)!, reason)
+  }
+  spendFeed.state = 'unauthorized'
+  await refused(/control secret/)
+  spendFeed.state = 'reporting'
+  store.updateKey(key.id, { routingPolicy: { allowedModels: ['glm-5'] } })
+  await refused(/not allowed/)
+  store.updateKey(key.id, { routingPolicy: null })
+  store.updateKey(key.id, { expiresAt: Date.now() - 1 })
+  await refused(/expired/)
+  store.revokeKey(key.id)
+  await refused(/revoked/)
+  assert.equal(settled.length, 0)
+})
+
 test('a key that may not spend sells the answers of free sellers, however long a payment takes to settle', async (t) => {
   const { capabilities, answers, buyerServer, served, settled, ask } = await sell(t, 0)
   // An older buyer would pay other sellers too, so nobody pays for its answers.
   const known = capabilities.splice(0)
-  assert.equal((await ask('tx-1')).error.code, 'buyer_upgrade_required')
+  assert.equal((await ask('tx-1')).error.code, 'sold_out')
   assert.equal(settled.length, 0)
   capabilities.push(...known)
   const { settle } = answers
