@@ -5079,16 +5079,19 @@ export class BuyerProxy {
         routerBinding = outcome.boundTo
       }
       // The router may only recommend destinations the buyer's own policies allow.
-      const eligible = (nativeOnly: boolean) => withServiceCatalogMemo(() => eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
+      const eligible = (nativeOnly: boolean) => eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
         (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
-        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), nativeOnly, allowedModels: selection.allowedModels }))
+        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), nativeOnly, allowedModels: selection.allowedModels })
       const requestProtocol = detectRequestServiceApiProtocol(request)
       const lostField = untranslatableField(requestProtocol, request)
-      const candidates = eligible(lostField !== null)
+      const { candidates, onlyTranslated } = withServiceCatalogMemo(() => {
+        const candidates = eligible(lostField !== null)
+        return { candidates, onlyTranslated: lostField !== null && candidates.length === 0 && eligible(false).length > 0 }
+      })
       // Say why nothing is left, before a ranking is paid for.
-      if (lostField && candidates.length === 0 && eligible(false).length > 0) {
+      if (lostField && onlyTranslated) {
         writeDispatchFailure(res, this._initialDiscoveryRunning()
           ? this._discoveryInProgressFailure(null)
           : nativeOnlyFailure(requestProtocol, lostField))
@@ -5598,7 +5601,7 @@ export class BuyerProxy {
         // Say so instead of claiming nobody serves it.
         const advertisedProtocols = capabilityRequired ? [] : findAdvertisedServiceProtocols(discoveredPeers, requestedService, lostField !== null, lostField ? explicitProvider : null)
         if (advertisedProtocols.length > 0 && (!requestProtocol || !advertisedProtocols.includes(requestProtocol))) {
-          if (lostField && selectTargetProtocolForRequest(requestProtocol, advertisedProtocols as ServiceApiProtocol[])) {
+          if (lostField && selectTargetProtocolForRequest(requestProtocol, advertisedProtocols)) {
             log(`Request rejected: ${requestedService} is served only through translation, which would lose ${lostField}`)
             return this._initialDiscoveryRunning()
               ? this._discoveryInProgressFailure(requestedService)
@@ -5851,16 +5854,18 @@ export class BuyerProxy {
     }
 
     const pinnedFreeOnly = isFreeOnlyPolicy(requestPolicy)
-    const selectPeers = (candidateSources: PeerInfo[], nativeOnly = lostField !== null): CandidatePeerRouteSelection => {
-      const selection = selectCandidatePeersForRouting(
-        narrowToPinned(candidateSources),
+    const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => {
+      const sources = narrowToPinned(candidateSources)
+      const select = (nativeOnly: boolean) => selectCandidatePeersForRouting(
+        sources,
         requestProtocol,
         requestedService,
         explicitProvider,
         { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters, nativeOnly },
       )
+      const selection = select(lostField !== null)
       // Keep a translated route, so that capability and policy still answer before the refusal below.
-      return nativeOnly && selection.candidatePeers.length === 0 ? selectPeers(candidateSources, false) : selection
+      return lostField && selection.candidatePeers.length === 0 ? select(false) : selection
     }
 
     let hasForcedRefresh = false

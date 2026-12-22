@@ -87,7 +87,7 @@ const REQUEST_RENDERERS: Partial<Record<ServiceApiProtocol, RequestRenderer>> = 
   ),
 };
 
-const TARGET_PATHS: Partial<Record<ServiceApiProtocol, string>> = {
+export const TARGET_PATHS: Partial<Record<ServiceApiProtocol, string>> = {
   'anthropic-messages': '/v1/messages',
   'openai-chat-completions': '/v1/chat/completions',
   'openai-responses': '/v1/responses',

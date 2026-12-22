@@ -160,10 +160,10 @@ receive their normal closing frames).
 ```ts
 detectRequestServiceApiProtocol(request): ServiceApiProtocol | null
 inferProviderDefaultServiceApiProtocols(providerName): ServiceApiProtocol[]
-selectTargetProtocolForRequest(requestProtocol, supportedProtocols): TargetProtocolSelection | null
+selectTargetProtocolForRequest(requestProtocol, supportedProtocols, { nativeOnly }): TargetProtocolSelection | null
 ```
 
-`inferProviderDefaultServiceApiProtocols` maps well-known provider names (`'anthropic'`, `'claude-code'`, `'claude-oauth'`, `'openai'`, `'local-llm'`) to their default protocols.
+`inferProviderDefaultServiceApiProtocols` maps well-known provider names (`'anthropic'`, `'claude-code'`, `'claude-oauth'`, `'openai'`, `'local-llm'`) to their default protocols. With `nativeOnly`, `selectTargetProtocolForRequest` returns `null` instead of a protocol that needs translation.
 
 ### Requests
 

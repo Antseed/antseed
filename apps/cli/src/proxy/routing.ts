@@ -330,8 +330,8 @@ function selectProviderByProtocol(
   let transformedFallback: PeerProtocolRoutePlan | null = null
   for (const provider of candidates) {
     const supportedProtocols = getSupportedProtocols(provider)
-    const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols)
-    if (!selection || (nativeOnly && selection.requiresTransform)) {
+    const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols, { nativeOnly })
+    if (!selection) {
       continue
     }
     if (!selection.requiresTransform) {
@@ -459,8 +459,8 @@ function selectAdvertisedServiceByProtocol(
       } else if (offer.protocol) {
         supportedProtocols = [offer.protocol]
       }
-      const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols)
-      if (!selection || (nativeOnly && selection.requiresTransform)) continue
+      const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols, { nativeOnly })
+      if (!selection) continue
       compatible.push({
         offer,
         plan: { provider, selection, serviceId: offer.serviceId },

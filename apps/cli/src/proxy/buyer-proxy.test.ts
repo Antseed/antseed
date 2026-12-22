@@ -3807,17 +3807,17 @@ test('native-only request: a 400 names the field when only translation is left, 
   const pin = { 'x-antseed-pin-peer': chat.peerId }
   const required = { 'x-antseed-required-parameters': 'seed' }
   const blocked = { [GATEWAY_CONTROL_HEADER]: 'secret', [ROUTING_POLICY_HEADER]: encodePolicyHeader({ blockedPeerIds: [chat.peerId] }) }
-  const cases: Array<[string, PeerInfo, Record<string, string>, string, number, string]> = [
-    ['automatic', chat, {}, 'gpt-5', 400, 'native_protocol_required'],
-    ['pinned', chat, pin, 'gpt-5', 400, 'native_protocol_required'],
-    ['translated seller failing', failingChat, {}, 'gpt-5', 400, 'native_protocol_required'],
-    ['unknown model', chat, {}, 'model-z', 502, 'model_not_found'],
-    ['unknown model, seller without metadata', unlisted, {}, 'model-z', 502, 'model_not_found'],
-    ['automatic, required capability', chat, required, 'gpt-5', 422, 'required_capability_unavailable'],
-    ['pinned, required capability', chat, { ...pin, ...required }, 'gpt-5', 422, 'required_capability_unavailable'],
-    ['pinned, blocked by policy', chat, { ...pin, ...blocked }, 'gpt-5', 403, 'peer_not_allowed'],
+  const cases: Array<{ name: string; seller?: PeerInfo; headers?: Record<string, string>; model?: string; status: number; code: string }> = [
+    { name: 'automatic', status: 400, code: 'native_protocol_required' },
+    { name: 'pinned', headers: pin, status: 400, code: 'native_protocol_required' },
+    { name: 'translated seller failing', seller: failingChat, status: 400, code: 'native_protocol_required' },
+    { name: 'unknown model', model: 'model-z', status: 502, code: 'model_not_found' },
+    { name: 'unknown model, seller without metadata', seller: unlisted, model: 'model-z', status: 502, code: 'model_not_found' },
+    { name: 'automatic, required capability', headers: required, status: 422, code: 'required_capability_unavailable' },
+    { name: 'pinned, required capability', headers: { ...pin, ...required }, status: 422, code: 'required_capability_unavailable' },
+    { name: 'pinned, blocked by policy', headers: { ...pin, ...blocked }, status: 403, code: 'peer_not_allowed' },
   ]
-  for (const [name, seller, headers, model, status, code] of cases) {
+  for (const { name, seller = chat, headers, model, status, code } of cases) {
     const { proxy, sent } = makeProtocolProxy([seller])
     const res = await invokeProxy(proxy, continuedRequest(headers, model))
     assert.equal(res.statusCode, status, `${name}: ${res.body}`)

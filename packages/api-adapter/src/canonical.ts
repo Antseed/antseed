@@ -918,8 +918,8 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
       // Non-message items (reasoning, web_search_call, ...) carry no renderable
       // text — dropping them avoids injecting empty user messages mid-history.
       // A user turn holding only an image is a message too.
-      const userImage = role === 'user' && content.some(carriesContent);
-      if (type !== 'message' && !userImage && textFromCanonicalContent(content).length === 0) continue;
+      if (type !== 'message' && textFromCanonicalContent(content).length === 0
+        && !(role === 'user' && content.some(carriesContent))) continue;
       const phase = role === 'assistant' ? normalizeResponseMessagePhase(msg.phase) : undefined;
       const turnReasoning = reasoning.take();
       request.input.push({ type: 'message', role, content, ...(phase ? { phase } : {}), ...(role === 'assistant' ? turnReasoning : {}) });
@@ -1644,7 +1644,7 @@ function appendAnthropicContentBlocks(
   flushMessage();
 }
 
-function normalizeAnthropicTools(
+export function normalizeAnthropicTools(
   toolsRaw: unknown,
 ): {
   tools?: CanonicalFunctionTool[];
@@ -1680,7 +1680,7 @@ function normalizeAnthropicTools(
   };
 }
 
-function normalizeChatTools(tools: unknown[]): CanonicalFunctionTool[] | undefined {
+export function normalizeChatTools(tools: unknown[]): CanonicalFunctionTool[] | undefined {
   const out: CanonicalFunctionTool[] = [];
   for (const raw of tools) {
     if (!raw || typeof raw !== 'object') continue;
@@ -1695,7 +1695,7 @@ function normalizeChatTools(tools: unknown[]): CanonicalFunctionTool[] | undefin
   return out.length > 0 ? out : undefined;
 }
 
-function normalizeResponsesTools(tools: unknown[]): CanonicalFunctionTool[] | undefined {
+export function normalizeResponsesTools(tools: unknown[]): CanonicalFunctionTool[] | undefined {
   const out: CanonicalFunctionTool[] = [];
   for (const raw of tools) {
     if (!raw || typeof raw !== 'object') continue;
@@ -1741,7 +1741,7 @@ function renderCanonicalToolsToOpenAIResponses(tools: CanonicalFunctionTool[] | 
   }));
 }
 
-function normalizeAnthropicToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
+export function normalizeAnthropicToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
   if (typeof toolChoice === 'string') {
     if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
     return undefined;
@@ -1757,7 +1757,7 @@ function normalizeAnthropicToolChoice(toolChoice: unknown): CanonicalToolChoice 
   return undefined;
 }
 
-function normalizeChatToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
+export function normalizeChatToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
   if (typeof toolChoice === 'string') {
     if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
     return undefined;
@@ -1771,7 +1771,7 @@ function normalizeChatToolChoice(toolChoice: unknown): CanonicalToolChoice | und
   return undefined;
 }
 
-function normalizeResponsesToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
+export function normalizeResponsesToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
   if (typeof toolChoice === 'string') {
     if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
     return undefined;

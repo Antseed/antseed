@@ -1,9 +1,15 @@
 import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
 import {
-  normalizeAnthropicMessagesRequestBody,
-  normalizeOpenAIChatRequestBody,
-  normalizeOpenAIResponsesRequestBody,
+  type CanonicalFunctionTool,
+  type CanonicalToolChoice,
+  normalizeAnthropicToolChoice,
+  normalizeAnthropicTools,
+  normalizeChatToolChoice,
+  normalizeChatTools,
+  normalizeResponsesToolChoice,
+  normalizeResponsesTools,
 } from './canonical.js';
+import { TARGET_PATHS } from './request-transform.js';
 import { parseJsonObject } from './utils.js';
 
 type Fields = Record<string, unknown>;
@@ -23,9 +29,9 @@ export function untranslatableField(
     : from === 'openai-chat-completions' ? chatField
       : from === 'anthropic-messages' ? messagesField : null;
   const path = request.path.split('?')[0]!.replace(/\/+$/, '').toLowerCase();
-  if (!inspect) return null;
+  if (!from || !inspect) return null;
   // `/v1/responses/compact`, `/v1/messages/batches`, ... are other operations, not a generation.
-  if (!/^\/v1\/(responses|chat\/completions|messages)$/.test(path)) return 'path';
+  if (path !== TARGET_PATHS[from]) return 'path';
   const body = parseJsonObject(request.body);
   return body && inspect(body);
 }
@@ -34,8 +40,9 @@ function responsesField(body: Fields): string | null {
   // Context held by the seller's upstream, a job to poll, or a result the answer would come without.
   const field = firstSet(body, ['previous_response_id', 'conversation', 'prompt', 'background', 'moderation', 'top_logprobs']);
   if (field) return field;
-  if (Array.isArray(body.include) && (body.include.includes('message.output_text.logprobs')
-    || (body.include.includes('web_search_call.action.sources') && records(body.tools).some((tool) => /^web_search/.test(String(tool.type)))))) return 'include';
+  const searches = records(body.tools).some((tool) => /^web_search/.test(String(tool.type)));
+  if (Array.isArray(body.include) && body.include.some((item) => item === 'message.output_text.logprobs'
+    || (searches && (item === 'web_search_call.action.sources' || item === 'web_search_call.results')))) return 'include';
   if (constrainsFormat(record(body.text).format)) return 'text.format';
   const lost = records(body.input).some((item) => {
     if (item.type === 'function_call_output' && typeof item.output !== 'string') return true;
@@ -45,7 +52,7 @@ function responsesField(body: Fields): string | null {
     return (item.type !== 'message' && item.type !== 'function_call_output' && typeof item.role !== 'string')
       || records(item.content ?? item.output).some((part) => !isText(part) && typeof part.image_url !== 'string');
   });
-  return lost ? 'input' : toolField(body, normalizeOpenAIResponsesRequestBody(body));
+  return lost ? 'input' : toolField(body, normalizeResponsesTools(records(body.tools)), normalizeResponsesToolChoice(body.tool_choice));
 }
 
 function chatField(body: Fields): string | null {
@@ -61,7 +68,7 @@ function chatField(body: Fields): string | null {
     || firstSet(message, ['function_call', 'refusal', 'audio']) !== null
     || records(message.tool_calls).some((call) => !call.function)
     || records(message.content).some((part) => !isText(part) && (message.role === 'tool' || !part.image_url)));
-  return lost ? 'messages' : toolField(body, normalizeOpenAIChatRequestBody(body));
+  return lost ? 'messages' : toolField(body, normalizeChatTools(records(body.tools)), normalizeChatToolChoice(body.tool_choice));
 }
 
 function messagesField(body: Fields): string | null {
@@ -79,14 +86,11 @@ function messagesField(body: Fields): string | null {
     if (block.type === 'image') return record(block.source).type === 'file';
     return !isText(block) && block.type !== 'tool_use' && block.type !== 'thinking' && block.type !== 'redacted_thinking';
   }));
-  return lost ? 'messages' : toolField(body, normalizeAnthropicMessagesRequestBody(body));
+  return lost ? 'messages' : toolField(body, normalizeAnthropicTools(body.tools).tools, normalizeAnthropicToolChoice(body.tool_choice));
 }
 
 /** Compares the tools and the choice the client sent with what the hub keeps of them. */
-function toolField(
-  body: Fields,
-  { tools: kept = [], toolChoice }: Pick<ReturnType<typeof normalizeOpenAIChatRequestBody>, 'tools' | 'toolChoice'>,
-): string | null {
+function toolField(body: Fields, kept: CanonicalFunctionTool[] = [], toolChoice?: CanonicalToolChoice): string | null {
   if (toolChoice === 'none') return null;
   if (body.tool_choice != null && toolChoice === undefined) return 'tool_choice';
   const sent = records(body.tools);
