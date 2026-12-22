@@ -133,13 +133,16 @@ const PROMPT_ESTIMATE_TIER_MARGIN = 2;
 /**
  * The most a request can cost when only its prompt estimate and its largest
  * output are known: all input at the dearest of the input, cached and
- * cache-write prices, at the dearest level that much input could reach.
+ * cache-write prices. When the prompt could reach a context tier, each level
+ * is priced for the most input that falls under it, and the dearest counts.
  */
 export function computeMaxCostUsdc(inputTokens: number, outputTokens: number, pricing: ServicePricing): bigint {
-  const tiers = pricing.contextTiers?.filter((tier) => inputTokens * PROMPT_ESTIMATE_TIER_MARGIN > tier.aboveInputTokens);
+  const largestPrompt = inputTokens * PROMPT_ESTIMATE_TIER_MARGIN;
+  const tiers = pricing.contextTiers?.filter((tier) => largestPrompt > tier.aboveInputTokens) ?? [];
+  const mostInput = tiers.length > 0 ? [...tiers.map((tier) => tier.aboveInputTokens), largestPrompt] : [inputTokens];
   let most = 0n;
-  for (const level of pricingLevels({ ...pricing, contextTiers: tiers })) {
-    const cost = computeCostUsdc(inputTokens, outputTokens, {
+  for (const [i, level] of pricingLevels({ ...pricing, contextTiers: tiers }).entries()) {
+    const cost = computeCostUsdc(mostInput[i]!, outputTokens, {
       inputUsdPerMillion: Math.max(level.inputUsdPerMillion, level.cachedInputUsdPerMillion ?? 0, level.cacheWriteUsdPerMillion ?? 0),
       outputUsdPerMillion: level.outputUsdPerMillion,
     });

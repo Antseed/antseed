@@ -222,10 +222,10 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
       negotiator.estimateCostFromPartialResponse({ peerId: SELLER.peerId } as never, request, { requestId: 'req-1', statusCode: 200, headers: {}, body: new Uint8Array(0) }, SERVICE);
       buyer.endPaidRequest(SELLER.peerId, 'req-1');
       await buyer.handleNeedAuth(SELLER.peerId, { channelId, requestId: 'req-1', lastRequestCost: '900000', requiredCumulativeAmount: '900000', currentAcceptedCumulative: '0', deposit: String(RESERVE) }, mux);
-      // 1,290 or more input tokens at $2 and 1,000 output tokens at $4, with the 1.4 a claim may exceed an estimate by.
+      // Twice the 1,290 or more input tokens at $2 and 1,000 output tokens at $4, with the 1.4 a claim may exceed an estimate by.
       const verified = buyer.getVerifiedCost(SELLER.peerId);
-      expect(verified).toBeGreaterThanOrEqual(6_580n);
-      expect(verified).toBeLessThan(10_000n);
+      expect(verified).toBeGreaterThanOrEqual(9_160n);
+      expect(verified).toBeLessThan(20_000n);
     });
   }
 
