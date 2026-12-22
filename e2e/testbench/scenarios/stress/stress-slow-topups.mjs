@@ -12,11 +12,12 @@ export const BLOCK_TIME_SEC = 12;
 
 export const topology = stressTopology({ buyer: { maxReserveUsdc: '0.25', maxPerRequestUsdc: '0.15' }, chain: { blockTimeSec: BLOCK_TIME_SEC } });
 
-/** How often a run sat at the ceiling with a top-up mining: the seller's two log lines for it, and the 503 the client saw. */
+/** How often a run sat at the ceiling with a top-up mining: the seller's three log lines for it, and the 503 the client saw. */
 export function ceilingWaits({ run, logPatterns }) {
   return {
     stillAtCeiling: logPatterns.seller.stillAtCeiling ?? 0,
     topUpPendingAtBudget: logPatterns.seller.topUpPendingAtBudget ?? 0,
+    topUpLandedBehindSpend: logPatterns.seller.topUpLandedBehindSpend ?? 0,
     clientTopUpPending: Object.entries(run.client.failures).filter(([kind]) => /top_up_pending/.test(kind)).reduce((sum, [, count]) => sum + count, 0),
   };
 }

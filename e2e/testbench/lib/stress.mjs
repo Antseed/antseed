@@ -83,6 +83,8 @@ export const SELLER_PATTERNS = {
   // when its wait budget runs out first (seller-request-handler.ts, TOP_UP_WAIT_MS).
   stillAtCeiling: /Still at the ceiling after a top-up/,
   topUpPendingAtBudget: /Top-up still mining at the wait budget/,
+  // A top-up landed with spend above what the buyer could sign until then: it signs only up to the confirmed ceiling.
+  topUpLandedBehindSpend: /Asked for the catch-up auth after topUp/,
   catchUpBeforeWait: /catch-up-before-wait/,
   fullyExhausted: /Session fully exhausted/,
   cannotReserveReplacement: /Cannot reserve replacement channel/,

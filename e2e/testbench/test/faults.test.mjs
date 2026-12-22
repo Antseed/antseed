@@ -296,6 +296,7 @@ describe('oracle and log counters', () => {
   it('counts the seller\'s ceiling waits and the buyer\'s timeouts', () => {
     assert.match('[SellerHandler] Still at the ceiling after a top-up for abc... (spent=1) — waiting for the next top-up', SELLER_PATTERNS.stillAtCeiling);
     assert.match('[SellerHandler] Top-up still mining at the wait budget for abc... — returning 503 top_up_pending', SELLER_PATTERNS.topUpPendingAtBudget);
+    assert.match('[SellerPayment] Asked for the catch-up auth after topUp: channel=0xabc... spent=3 accepted=2', SELLER_PATTERNS.topUpLandedBehindSpend);
     assert.match('[SellerPayment] Top-up verified: channel=0xabc... ceiling 1 → 2', SELLER_PATTERNS.topUpVerified);
     assert.match('[BuyerRequest] Request 1a2b3c4d timed out after 20001ms (timeout=20000ms, stream=false)', BUYER_PATTERNS.requestTimedOut);
   });
