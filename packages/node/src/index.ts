@@ -17,7 +17,27 @@ export {
 export { DEFAULT_BUYER_IDENTITY, isValidBuyerIdentityName } from './buyer-identity-context.js';
 export type { Provider, ProviderRequestCharge, ProviderRequestRefusal, ProviderStreamCallbacks, ServiceHealthStatus, UpstreamAccountStatus } from './interfaces/seller-provider.js';
 export { PROVIDER_BUSY_HEADER } from './interfaces/seller-provider.js';
-export { VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, VIDEO_DOWNLOAD_MAX_BYTES, VIDEO_DOWNLOAD_CHUNK_BYTES, ANTSEED_STREAMING_RESPONSE_HEADER, ANTSEED_REQUIRE_TEE_HEADER } from './types/http.js';
+export {
+  VIDEO_DOWNLOAD_STREAM_HEADER,
+  VIDEO_DOWNLOAD_STREAM_VERSION,
+  VIDEO_DOWNLOAD_MAX_BYTES,
+  VIDEO_DOWNLOAD_LEGACY_MAX_BYTES,
+  VIDEO_DOWNLOAD_HARD_MAX_BYTES,
+  VIDEO_DOWNLOAD_MAX_BYTES_HEADER,
+  VIDEO_TOO_LARGE_CODE,
+  VIDEO_DOWNLOAD_CHUNK_BYTES,
+  VIDEO_DOWNLOAD_WINDOW_HEADER,
+  VIDEO_DOWNLOAD_DEFAULT_WINDOW,
+  MAX_VIDEO_DOWNLOAD_WINDOW,
+  parseVideoDownloadWindow,
+  parseVideoDownloadMaxBytes,
+  resolveBuyerVideoDownloadMaxBytes,
+  clampVideoDownloadMaxBytes,
+  headerValue,
+  isPermanentVideoTooLargeResponse,
+  ANTSEED_STREAMING_RESPONSE_HEADER,
+  ANTSEED_REQUIRE_TEE_HEADER,
+} from './types/http.js';
 export {
   ModelHealthChecker,
   DEFAULT_HEALTH_CHECK_INTERVAL_MS,
@@ -224,7 +244,18 @@ export {
 } from './discovery/verification-links.js';
 export { MetadataServer, type MetadataServerConfig } from './discovery/metadata-server.js';
 export { parseVerifierCapabilities, normalizeAdvertisedVerifierIds, advertisesTeeSupport } from './discovery/verifier-capabilities.js';
-export { parsePublicAddress, MAX_PUBLIC_ADDRESS_LENGTH, type ParsedPublicAddress } from './discovery/public-address.js';
+export { parsePublicAddress, formatPublicAddress, unwrapBracketedHost, MAX_PUBLIC_ADDRESS_LENGTH, type ParsedPublicAddress } from './discovery/public-address.js';
+export {
+  BlockedAddressError,
+  isBlockedHost,
+  isForbiddenIp,
+  isPrivateDiscoveryNetwork,
+  assertPublicDialAddress,
+  createGuardedLookup,
+  guardedLookup,
+  selectDialLookup,
+  type DialAddressLookup,
+} from './discovery/address-guard.js';
 export { sanitizePeerDisplayName } from './discovery/display-name.js';
 export {
   SELLER_SELF_HEALTH_FAILING_CODE,
@@ -443,6 +474,7 @@ export { resolveProvider } from './proxy/provider-detection.js';
 export {
   detectRequestServiceApiProtocol,
   createStreamingAdapter,
+  errorEventStreamAsJson,
   inferProviderDefaultServiceApiProtocols,
   renderRequestBodyAsOpenAIChat,
   selectTargetProtocolForRequest,

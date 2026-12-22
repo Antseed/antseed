@@ -1253,8 +1253,7 @@ describe('BuyerPaymentNegotiator', () => {
       for (const [statusCode, body] of answers) {
         negotiator.estimateCostFromResponse(peer, { requestId: 'r', statusCode, headers: {}, body: enc.encode(body) }, 'm', 'r', requestBody);
       }
-      // A failed 2xx stream with no usage is no response at all: not even counted as one.
-      expect(vi.mocked(bpm.recordAndPersistTokens).mock.calls).toEqual([[peer.peerId, 0, 0], [peer.peerId, 0, 0]]);
+      expect(vi.mocked(bpm.recordAndPersistTokens).mock.calls).toEqual(answers.map(() => [peer.peerId, 0, 0]));
     });
 
     it('prices a stream written with no blank lines between its events by the same estimate', () => {
@@ -1336,7 +1335,6 @@ describe('BuyerPaymentNegotiator', () => {
       expect(bpm.recordObservedUnitUsage).toHaveBeenCalledWith(
         'req-image-unmatched',
         { units: { output_images: 1 } },
-        peer.peerId,
       );
       expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, 100, 200);
       expect((negotiator as any)._lastResponseCost.has(peer.peerId)).toBe(false);

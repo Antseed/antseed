@@ -530,6 +530,8 @@ const DYNAMIC_KEYS = new Set([
   'seller.gasRefuel.swapUsdc',
   'seller.gasRefuel.maxUsdcPerDay',
   'seller.gasRefuel.slippageBps',
+  'network.noOfficialBootstrap',
+  'network.allowPrivateIPs',
 ]);
 
 export function isDynamicKey(key: string): boolean {
