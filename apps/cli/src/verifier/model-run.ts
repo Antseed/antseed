@@ -1319,7 +1319,8 @@ async function executeProxyProbeBatch(
     try {
       const response = await fetchFn(url, {
         method: 'POST',
-        headers: { ...headers, 'x-antseed-request-id': requestId },
+        // No default effort: audits measure what the seller does with the probe as written.
+        headers: { ...headers, 'x-antseed-request-id': requestId, [DEFAULT_REASONING_EFFORT_HEADER]: REASONING_EFFORT_OFF },
         body,
         signal: controller.signal,
       })
@@ -2018,8 +2019,6 @@ function buildProxyBatchRequest(
     'content-type': 'application/json',
     'x-antseed-pin-peer': target.peerId,
     'x-antseed-capture-response-auth-preimages': '1',
-    // Audits measure what the seller does with the probe as written.
-    [DEFAULT_REASONING_EFFORT_HEADER]: REASONING_EFFORT_OFF,
   }
   const body = buildKbfProbeRequestBody(
     service, settings.queryProfile, probes, promptVariantId, omitSampling,
