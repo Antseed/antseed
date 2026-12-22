@@ -119,7 +119,7 @@ cost  = (fresh - cacheWrite) * level.input + cacheWrite * (level.cacheWrite ?? l
       + cached * (level.cachedInput ?? level.input) + output * level.output
 ```
 
-Prices are USD per million tokens as a buyer reads them from the metadata: the shortest decimal with the same float32 (`announcedPrice`). The sum is rounded once, to the nearest USDC base unit, half a unit up. When the prices that apply name no separate cache-write price, the sum is first divided by 1,000,000 and multiplied back in double precision, as older peers do, which can bring half a unit just below it.
+Prices are USD per million tokens as a buyer reads them from the metadata: the shortest decimal with the same float32 (`announcedPrice`). The sum is computed in double precision and rounded once, to the nearest USDC base unit, so an amount of exactly half a unit can go either way, the same for buyer and seller. When the prices that apply name no separate cache-write price, the sum is first divided by 1,000,000 and multiplied back, as older peers do.
 
 `NeedAuth.cacheWriteInputTokens` is optional and at most `freshInputTokens`, which still includes it. A buyer that does not know the field prices those tokens as fresh input, which is right for every service it can see: a buyer prices cache writes and context tiers only if it announces the connection capability `payments.token-pricing-ext.v1`, and a seller answers one without it that asks for such a service with HTTP 400 `pricing_upgrade_required`, before any work or payment. The web SDK does not announce it, so browser buyers can't use such a service yet.
 
