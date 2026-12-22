@@ -224,11 +224,12 @@ const FLOAT32_PRICE_STEPS = 1n << 23n;
  */
 export function maxAcceptableClaim(buyerCost: bigint, multiplier: number): bigint {
   if (buyerCost <= 0n || !Number.isFinite(multiplier) || multiplier <= 0) return 0n;
+  const rounding = ROUNDED_COST_PARTS + (buyerCost + FLOAT32_PRICE_STEPS - 1n) / FLOAT32_PRICE_STEPS;
+  if (multiplier === 1) return buyerCost + rounding;
   const scaled = Math.ceil(Number(buyerCost) * multiplier);
   // A finite but absurd multiplier can still overflow the product: fail closed.
   if (!Number.isFinite(scaled)) return 0n;
-  const priceError = (buyerCost + FLOAT32_PRICE_STEPS - 1n) / FLOAT32_PRICE_STEPS;
-  return BigInt(scaled) + ROUNDED_COST_PARTS + priceError;
+  return BigInt(scaled) + rounding;
 }
 
 export function validateUnitBillingUsage(

@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Buyers (`@antseed/buyer-core` with `@antseed/protocol`, and so the CLI, desktop, gateway and browser SDK): a seller's charge for a response counts only up to the buyer's own price for it plus rounding (three base units, 0.000003 USDC, for a charge up to about $8). Before, up to 1.4 times that price was accepted, so a seller could add up to 40% to every request. Sellers that charge what the buyer computes are not affected. A token charge above the limit is counted at the buyer's price, and the rest is signed only inside the overdraft window (`maxPerRequestUsdc`); a unit-billed charge (such as images or speech) above it is refused. The browser SDK's `costToleranceMultiplier` still sets a wider limit.
+- Buyers (`@antseed/buyer-core` with `@antseed/protocol`, and so the CLI, desktop, gateway and browser SDK): a seller's charge for a response counts only up to the buyer's own price for it plus rounding (three base units, 0.000003 USDC, for a charge up to about $8). Before, up to 1.4 times that price was accepted, so a seller could add up to 40% to every request. Sellers that charge what the buyer computes are not affected. A token charge above the limit counts only up to it, and the rest is signed only inside the overdraft window (`maxPerRequestUsdc`). A unit-billed charge (such as images or speech) is refused when it is above that limit for the units and tokens it reports; one that reports more tokens than the response shows is treated like a token charge. The browser SDK's `costToleranceMultiplier` still sets a wider limit.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 

@@ -6,13 +6,12 @@ import { randomBytes } from 'node:crypto';
 import { Wallet } from 'ethers';
 import { BuyerPaymentManager, type BuyerPaymentConfig } from '../src/payments/buyer-payment-manager.js';
 import { ChannelStore } from '../src/payments/channel-store.js';
-import { estimateCostFromBytes } from '../src/payments/pricing.js';
 import type { PaymentMux } from '../src/p2p/payment-mux.js';
 import type { Identity } from '../src/p2p/identity.js';
 import { bytesToHex } from '../src/utils/hex.js';
 import { toPeerId } from '../src/types/peer.js';
-import { announcedServicePricing, captureUnitBillingContext, computeCostUsdc, usageForBilling } from '@antseed/buyer-core';
-import { evaluateUnitBilling } from '@antseed/protocol/billing';
+import { announcedPrice, announcedServicePricing, captureUnitBillingContext, computeCostUsdc, usageForBilling } from '@antseed/buyer-core';
+import { usdToMicroUsdc } from '@antseed/protocol/billing';
 import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
 import { computeOneOffChannelPlan, type NeedAuthPayload, type SpendingAuthPayload } from '@antseed/protocol/messages';
 
@@ -40,8 +39,7 @@ const peerId = (name: string): string => Buffer.from(name).toString('hex').padEn
  * or take rounding, and nothing above that counts as verified. A chat answer with
  * no usage in its body is priced by the same estimate a current seller bills
  * by, from the same request and answer, and is held to the same limit on a
- * NeedAuth. Only signPerRequestAuth called with no token counts at all, which
- * counts raw bytes, keeps the wider 1.4x fallback tolerance.
+ * NeedAuth.
  */
 describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () => {
   let tempDir: string;
@@ -150,19 +148,6 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       ).toBeLessThanOrEqual(owed + WINDOW);
     });
 
-    it('signPerRequestAuth caps a 1.39x claim on reported tokens at the buyer\'s cost plus rounding', async () => {
-      const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
-        inputBytes: new Uint8Array(0),
-        outputBytes: new Uint8Array(0),
-        sellerClaimedCost: INFLATED,
-        reportedInputTokens: OWN_COST,
-        reportedOutputTokens: 0n,
-        service: 'example-model',
-      });
-      expect(BigInt(payload.cumulativeAmount)).toBe(OWN_COST + ROUNDING);
-      expect(signed()).toBe(OWN_COST + ROUNDING);
-    });
-
     it('an honest claim of exactly the buyer\'s cost is counted and signed in full', async () => {
       deliver('honest', OWN_COST);
       await sellerClaims('honest', OWN_COST);
@@ -194,21 +179,6 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
 
   describe('a response whose body carried no usage', () => {
     const enc = new TextEncoder();
-    const INPUT = enc.encode(JSON.stringify({ messages: [{ role: 'user', content: 'Count the ants in the colony. '.repeat(400) }] }));
-    const OUTPUT = enc.encode('There are many ants in the colony, more than anyone counted. '.repeat(400));
-    const ESTIMATE = estimateCostFromBytes(INPUT, OUTPUT, PRICING).cost;
-
-    it('signPerRequestAuth with no token counts at all accepts a claim 1.35x its own byte estimate in full', async () => {
-      expect(ESTIMATE).toBeGreaterThan(1_000n);
-      const claim = BigInt(Math.ceil(Number(ESTIMATE) * 1.35));
-      const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
-        inputBytes: INPUT,
-        outputBytes: OUTPUT,
-        sellerClaimedCost: claim,
-        service: 'example-model',
-      });
-      expect(BigInt(payload.cumulativeAmount)).toBe(claim);
-    });
 
     it('a NeedAuth for a response with no usage counts only the buyer\'s estimate plus rounding, not a claim 1.39x above it', async () => {
       // The seller left usage out of the body: the buyer prices the answer by
@@ -416,7 +386,7 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
     });
 
-    it('refuses a unit-billed image claim above the buyer\'s price plus rounding, and pays the buyer\'s price at its own signing', async () => {
+    it('refuses a unit-billed image claim above the price of the usage it reports, and pays the buyer\'s price at its own signing', async () => {
       trackImage('image-over');
       manager.recordObservedUnitUsage('image-over', { units: { output_images: 1 } });
       manager.recordDeliveredResponse(sellerPeerId, 'image-over', { costUsdc: 40_000n });
@@ -449,46 +419,54 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       expect(BigInt(payload.cumulativeAmount)).toBe(40_000n);
     });
 
-    it('accepts honest image claims whose token part prices higher at the price the seller configured than at its float32', async () => {
-      // More digits than a float32 holds: the buyer reads the token price back slightly lower.
-      const configured = { inputUsdPerMillion: 1.00000005, outputUsdPerMillion: 1.00000005 };
-      const announced = announcedServicePricing(configured);
-      const claimImage = async (id: string, tokens: number, images: number): Promise<{ claim: bigint; own: bigint }> => {
-        const units = { output_images: images };
-        const unitModel = { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd: 0.04 }] };
-        const context = { sellerPeerId, provider: 'openai', service: 'example-image', serviceApiProtocol: 'openai-images' as const };
-        const imageCost = evaluateUnitBilling(unitModel, context, { units });
-        const claim = computeCostUsdc(tokens, 0, configured) + imageCost;
-        const own = computeCostUsdc(tokens, 0, announced) + imageCost;
-        manager.trackRequestBilling(id, {
-          context, requestFacts: { kind: 'image', image: {} }, unitModel, tokenPricing: announced,
-        });
-        manager.recordObservedUnitUsage(id, { units });
-        manager.recordDeliveredResponse(sellerPeerId, id, { costUsdc: own });
-        await manager.handleNeedAuth(sellerPeerId, {
-          channelId,
-          requestId: id,
-          requiredCumulativeAmount: (signed() + claim).toString(),
-          currentAcceptedCumulative: signed().toString(),
-          deposit: RESERVE.toString(),
-          lastRequestCost: claim.toString(),
-          inputTokens: String(tokens),
-          freshInputTokens: String(tokens),
-          cachedInputTokens: '0',
-          outputTokens: '0',
-          billingUsage: { version: 1, units: { output_images: String(images) } },
-        }, mux);
-        return { claim, own };
-      };
-      // A token cost so large that its own price error exceeds the image's allowance.
-      const large = await claimImage('large-tokens', 90_000_000, 1);
-      expect(large.claim - large.own).toBeGreaterThan(3n);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(large.claim);
+    /** An image answer the buyer prices at `buyer` prices, and the seller's NeedAuth for `claim`. */
+    const claimImage = async (requestId: string, answer: {
+      claim: bigint; own: bigint; reportedTokens: number; images: number; imagePrice: number; tokenPricing: typeof PRICING;
+    }): Promise<void> => {
+      const units = { output_images: answer.images };
+      manager.trackRequestBilling(requestId, {
+        context: { sellerPeerId, provider: 'openai', service: 'example-image', serviceApiProtocol: 'openai-images' },
+        requestFacts: { kind: 'image', image: {} },
+        unitModel: { version: 1, components: [{ unit: 'output_images', priceUsd: answer.imagePrice }] },
+        tokenPricing: answer.tokenPricing,
+      });
+      manager.recordObservedUnitUsage(requestId, { units });
+      manager.recordDeliveredResponse(sellerPeerId, requestId, { costUsdc: answer.own });
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requestId,
+        requiredCumulativeAmount: (signed() + answer.claim).toString(),
+        currentAcceptedCumulative: signed().toString(),
+        deposit: RESERVE.toString(),
+        lastRequestCost: answer.claim.toString(),
+        inputTokens: String(answer.reportedTokens),
+        freshInputTokens: String(answer.reportedTokens),
+        cachedInputTokens: '0',
+        outputTokens: '0',
+        billingUsage: { version: 1, units: { output_images: String(answer.images) } },
+      }, mux);
+    };
 
-      // No image delivered: the whole difference is token rounding.
-      const none = await claimImage('no-image', 15_000_000, 0);
-      expect(none.claim - none.own).toBeGreaterThan(0n);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(large.claim + none.claim);
+    it.each([
+      { name: 'both parts round up', tokens: 23, tokenPrice: 0.06521739173913044, images: 1, imagePrice: 0.06250750000001, excess: 2n },
+      { name: 'a token cost large enough for its float32 price to matter', tokens: 90_000_000, tokenPrice: 1.00000005, images: 1, imagePrice: 0.04, excess: 5n },
+      { name: 'only the token part rounds up, with no image delivered', tokens: 23, tokenPrice: 0.06521739173913044, images: 0, imagePrice: 0.04, excess: 1n },
+    ])('counts an honest image claim in full: $name', async ({ tokens, tokenPrice, images, imagePrice, excess }) => {
+      // The seller prices with the values it configured, the buyer with what their float32 reads back as.
+      const configured = { inputUsdPerMillion: tokenPrice, outputUsdPerMillion: tokenPrice };
+      const announced = announcedServicePricing(configured);
+      const claim = computeCostUsdc(tokens, 0, configured) + usdToMicroUsdc(images * imagePrice);
+      const own = computeCostUsdc(tokens, 0, announced) + usdToMicroUsdc(images * announcedPrice(imagePrice));
+      expect(claim - own).toBe(excess);
+      await claimImage('honest-image', { claim, own, reportedTokens: tokens, images, imagePrice: announcedPrice(imagePrice), tokenPricing: announced });
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(claim);
+    });
+
+    it('an image claim with more tokens than the response shows is verified up to the buyer\'s cost, and the rest signed inside the overdraft window', async () => {
+      // One $0.04 image and 1,000 tokens cost 41,000; the seller reports 16,000 tokens and claims 56,000.
+      await claimImage('image-tokens-inflated', { claim: 56_000n, own: 41_000n, reportedTokens: 16_000, images: 1, imagePrice: 0.04, tokenPricing: PRICING });
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(41_000n + ROUNDING);
+      expect(signed()).toBe(56_000n);
     });
 
     it('refuses a one-off video NeedAuth whose reported seconds price below the video\'s price, and signs the honest report', async () => {

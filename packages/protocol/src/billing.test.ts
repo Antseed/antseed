@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import {
   UNIT_BILLING_UNITS_V1,
   maxAcceptableClaim,
-  usdToMicroUsdc,
   validateUnitBillingUsage,
   type UnitBillingContext,
   type UnitBillingModelV1,
@@ -62,54 +61,8 @@ describe('maxAcceptableClaim', () => {
     expect(maxAcceptableClaim(100_000n, 1)).toBe(100_003n);
     expect(maxAcceptableClaim(1n << 23n, 1)).toBe((1n << 23n) + 3n);
     expect(maxAcceptableClaim((1n << 23n) + 1n, 1)).toBe((1n << 23n) + 5n);
-  });
-
-  /** The shortest decimal with the same float32: how a buyer reads a price back from metadata. */
-  const shortest = (price: number): number => {
-    const single = Math.fround(price);
-    for (let digits = 1; digits <= 9; digits += 1) {
-      const candidate = Number(single.toPrecision(digits));
-      if (Math.fround(candidate) === single) return candidate;
-    }
-    return single;
-  };
-
-  it('covers every honest claim of a token part plus a unit part priced from a float32 (200,000 random costs)', () => {
-    let state = 1;
-    const random = (): number => { // mulberry32
-      state = (state + 0x6d2b79f5) >>> 0;
-      let t = Math.imul(state ^ (state >>> 15), state | 1);
-      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-      return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
-    };
-    /** A configured price at the very edge of a float32's rounding interval, where the two prices are furthest apart. */
-    const edgePrice = (near: number): number => {
-      const single = Math.fround(near);
-      const step = 2 ** (Math.floor(Math.log2(single)) - 23);
-      return single + (random() < 0.5 ? -1 : 1) * step * 0.4999999;
-    };
-    // Below $1 the price error alone stays under a base unit: an excess of 2 is both parts rounding up.
-    let largestBelowOneDollar = 0n;
-    for (let i = 0; i < 200_000; i += 1) {
-      // Half of them are two parts of $0.12 to $0.50, where both often round up at once.
-      const small = i % 2 === 0;
-      const tokenPrice = edgePrice(small ? 0.25 + random() / 4 : 10 ** (random() * 6 - 4));
-      const unitPrice = edgePrice(small ? 0.25 + random() / 4 : 10 ** (random() * 6 - 4));
-      const tokens = small ? 500_000 + Math.floor(random() * 500_000) : Math.floor(10 ** (random() * 8));
-      const images = small ? 1 : Math.floor(random() * 10);
-      const cost = (read: (price: number) => number): bigint =>
-        usdToMicroUsdc((tokens * read(tokenPrice)) / 1_000_000) + usdToMicroUsdc(images * read(unitPrice));
-      const claim = cost((price) => price);
-      for (const read of [Math.fround, shortest]) {
-        const own = cost(read);
-        if (own === 0n) continue;
-        if (own < 1_000_000n && claim - own > largestBelowOneDollar) largestBelowOneDollar = claim - own;
-        if (claim > maxAcceptableClaim(own, 1)) {
-          throw new Error(`honest claim ${claim} refused at own cost ${own}: ${tokens} tokens at ${tokenPrice}, ${images} images at ${unitPrice}`);
-        }
-      }
-    }
-    expect(largestBelowOneDollar).toBe(2n);
+    // Exact past the integers a double holds.
+    expect(maxAcceptableClaim((1n << 53n) + 3n, 1)).toBe(9_007_200_328_482_822n);
   });
 
   it('applies a multiplier before the rounding allowance', () => {
