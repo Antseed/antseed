@@ -5001,8 +5001,15 @@ function makeSellerOf(seed: string, prices: Partial<Record<'openai-chat-completi
 
 const JSON_MODE = { response_format: { type: 'json_object' } }
 
-/** Sends a chat request for `example-model` to `peers`, and says which provider and path each attempt went to. */
-async function askSellers(peers: PeerInfo[], fields: Record<string, unknown>, headers: Record<string, string> = {}, prepare: (proxy: BuyerProxy) => unknown = () => {}) {
+const chatSchema = (schema: unknown) => ({ response_format: { type: 'json_schema', json_schema: { name: 'place', schema } } })
+/** A schema Messages cannot express, and one OpenAI's strict mode cannot. */
+const OPEN_MAP = chatSchema({ type: 'object', additionalProperties: { type: 'string' } })
+const OPTIONAL_PROPERTY = {
+  max_tokens: 64, output_config: { format: { type: 'json_schema', schema: { type: 'object', properties: { zip: { type: 'string' } }, required: [], additionalProperties: false } } },
+}
+
+/** Sends a request for `example-model` to `peers`, a chat request unless `path` says otherwise, and says which provider and path each attempt went to. */
+async function askSellers(peers: PeerInfo[], fields: Record<string, unknown>, headers: Record<string, string> = {}, prepare: (proxy: BuyerProxy) => unknown = () => {}, path = '/v1/chat/completions') {
   const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), undefined, priceAndTrustPreferences)
   const sent: string[] = []
   const paths: string[] = []
@@ -5013,7 +5020,7 @@ async function askSellers(peers: PeerInfo[], fields: Record<string, unknown>, he
   }
   await prepare(proxy)
   const res = await invokeProxy(proxy, makeProxyRequest({
-    path: '/v1/chat/completions', headers, body: { model: 'example-model', messages: [{ role: 'user', content: 'Answer in JSON.' }], ...fields },
+    path, headers, body: { model: 'example-model', messages: [{ role: 'user', content: 'Answer in JSON.' }], ...fields },
   }))
   const isJson = res.body.startsWith('{')
   return { status: res.statusCode, body: res.body, code: isJson ? JSON.parse(res.body).error?.code : undefined, sent, paths }
@@ -5033,6 +5040,31 @@ test('JSON mode takes a dearer OpenAI offer of a seller whose cheapest offer spe
   const both = makeSellerOf('a', { 'anthropic-messages': 1 })
   both.providerServiceApiProtocols = { 'anthropic-messages': { services: { 'example-model': ['anthropic-messages', 'openai-responses'] } } }
   assert.equal((await askSellers([both], JSON_MODE)).paths[0], '/v1/responses')
+})
+
+test('JSON schema goes to a dearer seller whose API can enforce it, and is refused when none is left', async () => {
+  const messages = makeSellerOf('a', { 'anthropic-messages': 1 })
+  const openAI = makeSellerOf('a', { 'openai-chat-completions': 1 })
+  const directions = [
+    { path: '/v1/chat/completions', fields: OPEN_MAP, cheap: messages, dear: makeSellerOf('b', { 'openai-responses': 2 }), reason: /additionalProperties/ },
+    { path: '/v1/messages', fields: OPTIONAL_PROPERTY, cheap: openAI, dear: makeSellerOf('b', { 'anthropic-messages': 2 }), reason: /every property required.*\(untranslatable_request\)$/ },
+  ]
+  for (const { path, fields, cheap, dear, reason } of directions) {
+    const ask = (peers: PeerInfo[], own: Record<string, unknown>, headers = {}) => askSellers(peers, own, headers, undefined, path)
+    assert.equal((await ask([cheap, dear], fields)).sent[0]?.[0], 'b', path)
+    // The same request without the format still goes to the cheapest seller.
+    assert.equal((await ask([cheap, dear], { max_tokens: 64 })).sent[0]?.[0], 'a', path)
+    for (const headers of [{}, { 'x-antseed-pin-peer': cheap.peerId }]) {
+      const { status, body, sent } = await ask([cheap], fields, headers)
+      assert.deepEqual([status, sent], [400, []], body)
+      const parsed = JSON.parse(body)
+      assert.match(parsed.error.message, reason)
+      // A Messages client gets that API's own error shape.
+      assert.deepEqual([parsed.type, parsed.error.code], path === '/v1/messages' ? ['error', undefined] : [undefined, 'untranslatable_request'])
+    }
+  }
+  // A schema that says nothing of other keys can be closed, so the cheapest seller takes it.
+  assert.deepEqual((await askSellers([messages], chatSchema({ type: 'object', properties: {} }))).sent, ['a anthropic-messages'])
 })
 
 test('JSON mode does not send a pinned request through an offer above the price limit', async () => {
@@ -5077,24 +5109,25 @@ test('JSON mode gets a 400 when only Messages offers are left, and other refusal
   })
   const pin = { 'x-antseed-pin-peer': messagesOnly.peerId }
   const required = { 'x-antseed-required-parameters': 'seed' }
-  const cases: Array<[string, Awaited<ReturnType<typeof askSellers>>, number, string]> = [
-    ['automatic', await askSellers([messagesOnly], JSON_MODE), 400, 'untranslatable_request'],
-    ['pinned', await askSellers([messagesOnly], JSON_MODE, pin), 400, 'untranslatable_request'],
-    ['OpenAI seller blocked by the gateway, Messages one allowed', await askSellers([messagesOnly, blockedOpenAI], JSON_MODE, block, gateway), 400, 'untranslatable_request'],
-    ['OpenAI seller blocked by the buyer, Messages one allowed', await askSellers([messagesOnly, blockedOpenAI], JSON_MODE, {}, buyerBlocks), 400, 'untranslatable_request'],
-    ['OpenAI seller blocked and failing, Messages one allowed', await askSellers([messagesOnly, failing('b', 'openai-chat-completions')], JSON_MODE, block, gateway), 400, 'untranslatable_request'],
-    ['OpenAI seller failing, Messages one allowed', await askSellers([messagesOnly, failing('c', 'openai-chat-completions')], JSON_MODE), 503, 'seller_self_health_failing'],
-    ['OpenAI sellers blocked and failing, Messages one allowed', await askSellers([messagesOnly, blockedOpenAI, failing('c', 'openai-chat-completions')], JSON_MODE, block, gateway), 503, 'seller_self_health_failing'],
+  const cases: Array<[string, () => ReturnType<typeof askSellers>, number, string]> = [
+    ['automatic', () => askSellers([messagesOnly], JSON_MODE), 400, 'untranslatable_request'],
+    ['pinned', () => askSellers([messagesOnly], JSON_MODE, pin), 400, 'untranslatable_request'],
+    ['OpenAI seller blocked by the gateway, Messages one allowed', () => askSellers([messagesOnly, blockedOpenAI], JSON_MODE, block, gateway), 400, 'untranslatable_request'],
+    ['OpenAI seller blocked by the buyer, Messages one allowed', () => askSellers([messagesOnly, blockedOpenAI], JSON_MODE, {}, buyerBlocks), 400, 'untranslatable_request'],
+    ['OpenAI seller blocked and failing, Messages one allowed', () => askSellers([messagesOnly, failing('b', 'openai-chat-completions')], JSON_MODE, block, gateway), 400, 'untranslatable_request'],
+    ['OpenAI seller failing, Messages one allowed', () => askSellers([messagesOnly, failing('c', 'openai-chat-completions')], JSON_MODE), 503, 'seller_self_health_failing'],
+    ['OpenAI sellers blocked and failing, Messages one allowed', () => askSellers([messagesOnly, blockedOpenAI, failing('c', 'openai-chat-completions')], JSON_MODE, block, gateway), 503, 'seller_self_health_failing'],
     // Without JSON mode no seller would be left either, so these get the answer of any other request.
-    ['Messages seller blocked by the gateway', await askSellers([blockedMessages], JSON_MODE, block, gateway), 400, 'unsupported_protocol'],
-    ['the same without JSON mode', await askSellers([blockedMessages], {}, block, gateway), 400, 'unsupported_protocol'],
-    ['Messages seller failing', await askSellers([failing('a', 'anthropic-messages')], JSON_MODE), 503, 'seller_self_health_failing'],
-    ['named Messages provider', await askSellers([both], JSON_MODE, { 'x-antseed-provider': 'anthropic-messages' }), 400, 'untranslatable_request'],
-    ['first discovery running', await askSellers([messagesOnly], JSON_MODE, {}, discovering), 503, 'discovery_in_progress'],
-    ['unknown model', await askSellers([messagesOnly], { ...JSON_MODE, model: 'model-z' }), 502, 'model_not_found'],
-    ['pinned, required capability', await askSellers([messagesOnly], JSON_MODE, { ...pin, ...required }), 422, 'required_capability_unavailable'],
+    ['Messages seller blocked by the gateway', () => askSellers([blockedMessages], JSON_MODE, block, gateway), 400, 'unsupported_protocol'],
+    ['the same without JSON mode', () => askSellers([blockedMessages], {}, block, gateway), 400, 'unsupported_protocol'],
+    ['Messages seller failing', () => askSellers([failing('a', 'anthropic-messages')], JSON_MODE), 503, 'seller_self_health_failing'],
+    ['named Messages provider', () => askSellers([both], JSON_MODE, { 'x-antseed-provider': 'anthropic-messages' }), 400, 'untranslatable_request'],
+    ['first discovery running', () => askSellers([messagesOnly], JSON_MODE, {}, discovering), 503, 'discovery_in_progress'],
+    ['unknown model', () => askSellers([messagesOnly], { ...JSON_MODE, model: 'model-z' }), 502, 'model_not_found'],
+    ['pinned, required capability', () => askSellers([messagesOnly], JSON_MODE, { ...pin, ...required }), 422, 'required_capability_unavailable'],
   ]
-  for (const [name, { status, code, body, sent }, wantedStatus, wantedCode] of cases) {
+  for (const [name, run, wantedStatus, wantedCode] of cases) {
+    const { status, code, body, sent } = await run()
     assert.deepEqual([status, code, sent], [wantedStatus, wantedCode, []], `${name}: ${body}`)
   }
 })
@@ -5140,7 +5173,8 @@ test('JSON mode passes over a Messages-only seller without blaming it or hiding 
   assert.deepEqual([refused.status, refused.asked, refused.blamed], [400, [], []])
 })
 
-test('JSON mode turn that leaves a Messages-only seller is not reported as a failed attempt of it', async () => {
+/** Sends the turns of one chat to a Messages-only seller `a` and a dearer Chat seller `b`, and returns their statuses, who was asked and the telemetry. */
+async function reportedTurns(turns: Array<{ fields: Record<string, unknown>; headers?: Record<string, string> }>) {
   const events: PostHogEvent[] = []
   const telemetry = new BuyerTelemetry({
     configPath: null,
@@ -5160,32 +5194,48 @@ test('JSON mode turn that leaves a Messages-only seller is not reported as a fai
   }
   const server = createServer((req, res) => { void (proxy as any)._handleRequest(req, res) })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const statuses: number[] = []
   try {
-    for (const fields of [{}, JSON_MODE]) {
+    for (const { fields, headers } of turns) {
       const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`, {
-        method: 'POST', headers: { 'content-type': 'application/json' },
+        method: 'POST', headers: { 'content-type': 'application/json', ...headers },
         body: JSON.stringify({ model: 'example-model', prompt_cache_key: 'chat-1', messages: [{ role: 'user', content: 'Answer in JSON.' }], ...fields }),
       })
-      assert.equal(res.status, 200, await res.text())
+      await res.text()
+      statuses.push(res.status)
     }
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()))
     await telemetry.close()
   }
-  assert.deepEqual(asked, ['a', 'b'])
-  const finished = events.filter((event) => event.event === 'buyer_request_finished').map((event) => event.properties)
+  return {
+    statuses, asked,
+    finished: events.filter((event) => event.event === 'buyer_request_finished').map((event) => event.properties),
+    attempts: events.filter((event) => event.event === 'buyer_seller_attempt').length,
+  }
+}
+
+test('JSON mode turn that leaves a Messages-only seller is not reported as a failed attempt of it', async () => {
+  const { statuses, asked, finished, attempts } = await reportedTurns([{ fields: {} }, { fields: JSON_MODE }])
+  assert.deepEqual([statuses, asked, attempts], [[200, 200], ['a', 'b'], 2])
   assert.deepEqual(finished.map((turn) => [turn['sellers_tried'], turn['switch_reason']]), [['1', undefined], ['1', 'previous_unavailable']])
-  assert.equal(events.filter((event) => event.event === 'buyer_seller_attempt').length, 2)
+})
+
+test('JSON mode refused by a pinned Messages-only seller is not reported as an attempt', async () => {
+  const { statuses, asked, finished, attempts } = await reportedTurns([{ fields: JSON_MODE, headers: { 'x-antseed-pin-peer': 'a'.repeat(40) } }])
+  assert.deepEqual([statuses, asked, attempts], [[400], [], 0])
+  assert.deepEqual(finished.map((turn) => turn['sellers_tried']), ['0'])
 })
 
 test('ranked routing offers the router no Messages-only destination for JSON mode, and buys no ranking when none is left', async () => {
-  const ask = async (messagesSeeds: string[], fields: Record<string, unknown>, allowedModels?: Array<{ provider: string; serviceId: string }>) => {
+  const ask = async (messagesSeeds: string[], fields: Record<string, unknown>, allowedModels?: Array<{ provider: string; serviceId: string }>, prepare: (proxy: BuyerProxy, peers: PeerInfo[]) => void = () => {}) => {
     const { proxy, peers, calls, client } = makeRankedRoutingFixture([503, 200], ['a', 'b', 'c'].map(seed => ({ serviceId: 'model-a', peerId: seed.repeat(40) })))
     for (const peer of peers) {
       const protocol = messagesSeeds.includes(peer.peerId[0]!) ? 'anthropic-messages' : 'openai-chat-completions'
       peer.providerServiceApiProtocols = { openai: { services: { 'model-a': [protocol], 'model-b': ['openai-chat-completions'] } } }
     }
     if (allowedModels) setRouter(proxy, { kind: 'router', service: chatRouterSelection('a', 5).service, allowedModels })
+    prepare(proxy, peers)
     let offered: string[] = []
     const selectRoute = client.selectRoute.bind(client)
     client.selectRoute = async (request, routePeers, context) => {
@@ -5200,6 +5250,26 @@ test('ranked routing offers the router no Messages-only destination for JSON mod
   assert.deepEqual((await ask(['b'], {})).offered, ['a', 'b', 'c'])
   assert.deepEqual(await ask(['a', 'b', 'c'], JSON_MODE, modelA), { status: 400, code: 'untranslatable_request', bought: 0, offered: [], sent: [] })
   assert.deepEqual(await ask([], JSON_MODE, [{ provider: 'openai', serviceId: 'model-z' }]), { status: 422, code: 'no_eligible_candidates', bought: 0, offered: [], sent: [] })
+
+  // The OpenAI seller `a` is only out for now, so the unchanged request is worth a retry.
+  const failing = (_proxy: BuyerProxy, peers: PeerInfo[]) => {
+    peers[0]!.providerServiceHealth = { openai: { services: { 'model-a': { status: 'failing', checkedAt: Date.now(), reason: 'upstream_error' } } } }
+  }
+  const cooling = (proxy: BuyerProxy, peers: PeerInfo[]) => {
+    (proxy as any)._peerHealth.set(peers[0]!.peerId, { failureStreak: 3, cooldownUntil: Date.now() + 60_000, lastFailureAt: Date.now(), lastReason: 'request-failed' })
+  }
+  const retryable = { status: 503, code: 'sellers_temporarily_unavailable', bought: 0, offered: [], sent: [] }
+  for (const out of [failing, cooling]) assert.deepEqual(await ask(['b', 'c'], JSON_MODE, modelA, out), retryable, out.name)
+  // A request without an output format keeps its own answer when every seller is out, and is served while one is left.
+  const allOut = (proxy: BuyerProxy, peers: PeerInfo[]) => { for (const peer of peers) cooling(proxy, [peer]) }
+  assert.deepEqual(await ask([], {}, modelA, allOut), { ...retryable, status: 422, code: 'no_eligible_candidates' })
+  assert.deepEqual((await ask([], {}, modelA, cooling)).offered, ['b', 'c'])
+  // Out for now, but outside the buyer's policy too: a retry would not help.
+  const coolingAndBlocked = (proxy: BuyerProxy, peers: PeerInfo[]) => {
+    cooling(proxy, peers)
+    ;(proxy as any)._node.router.allowsPeerForPolicy = (_request: unknown, peer: PeerInfo) => peer.peerId !== peers[0]!.peerId
+  }
+  assert.equal((await ask(['b', 'c'], JSON_MODE, modelA, coolingAndBlocked)).code, 'untranslatable_request')
 })
 
 test('non-stream transformed responses requests force upstream stream without streaming to client', async () => {

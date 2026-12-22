@@ -169,10 +169,12 @@ selectTargetProtocolForRequest(requestProtocol, supportedProtocols): TargetProto
 
 ```ts
 transformRequest(request, { from, to, streamRequested, chatCacheControl }): ServiceApiRequestTransformResult | null
-needsJsonMode(from, request): boolean
+untranslatableFormat(from, request): { targets, reason } | null
 ```
 
-`from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`. So does JSON output without a schema (`json_object`) toward `anthropic-messages`, which has no such mode: dropping it would give the client plain text. `needsJsonMode` tells you beforehand, so you can pick another target.
+`from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`. So does an output format the target cannot express, instead of an answer the client's format was not enforced on: toward `anthropic-messages`, JSON output without a schema (`json_object`) or a schema with an object that allows `additionalProperties` or lists no `properties`; toward an OpenAI protocol, a Messages schema its strict mode refuses, such as one with an optional property. `untranslatableFormat` tells you beforehand which targets that rules out and why, so you can pick another.
+
+An OpenAI schema that leaves `additionalProperties` out of an object with `properties` is sent to `anthropic-messages` with that object closed, as Messages requires. Strict tools follow the same rules, except that one the target cannot enforce is sent without `strict` and with its own schema: a single tool does not cost the client the whole request.
 
 `chatCacheControl` is off by default. When set to `true` for an `openai-chat-completions` target, it keeps the Anthropic-style `cache_control: { type: 'ephemeral' }` breakpoints the client declared (including request-level `cache_control` and validated `ttl` of `'5m'` or `'1h'`; any other `ttl` value is omitted) on the exact system blocks, message content parts, tool results, and tool definitions without synthesizing new ones. A marked tool call with no text beside it is not carried (Chat Completions has no place for it). Strict OpenAI-compatible upstreams may reject `cache_control` or content-part arrays on text-only `system`, `assistant`, or `tool` messages, and the adapter does not retry without them.
 

@@ -5,11 +5,11 @@ export {
   extractRequestBodyFields,
   inferProviderDefaultServiceApiProtocols,
   isNativeVideoProtocol,
-  needsJsonMode,
   selectTargetProtocolForRequest,
   transformRequest,
   transformResponse,
   transformResponseWithOutcome,
+  untranslatableFormat,
   withoutAdapterReasoningItems,
   withoutAdapterThinkingBlocks,
 } from '@antseed/api-adapter'

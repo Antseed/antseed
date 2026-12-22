@@ -3,11 +3,12 @@ import {
   normalizeAnthropicMessagesRequestBody,
   normalizeOpenAIChatRequestBody,
   normalizeOpenAIResponsesRequestBody,
-  outputFormatOf,
   renderCanonicalRequestToAnthropicMessagesBody,
   renderCanonicalRequestToOpenAIChatBody,
   renderCanonicalRequestToOpenAIResponsesBody,
+  untranslatableFormatOf,
   type CanonicalLlmRequest,
+  type UntranslatableFormat,
 } from './canonical.js';
 import {
   encodeJson,
@@ -121,8 +122,7 @@ export function transformRequest(
 
   const render = REQUEST_RENDERERS[options.to];
   if (!render) return null;
-  // Messages has no JSON mode without a schema. Sent without it, the client would parse prose as JSON.
-  if (options.to === 'anthropic-messages' && isJsonMode(normalized.responseFormat)) return null;
+  if (untranslatableFormatOf(options.from, body)?.targets.includes(options.to)) return null;
   const requestForRender = streamRequested === normalized.stream
     ? normalized
     : { ...normalized, stream: streamRequested };
@@ -146,18 +146,12 @@ export function transformRequest(
   };
 }
 
-/**
- * Whether an OpenAI request asks for JSON output without a schema (`json_object`), which `transformRequest`
- * refuses toward `anthropic-messages`: that API has no such mode.
- */
-export function needsJsonMode(from: ServiceApiProtocol | null, request: Pick<SerializedHttpRequest, 'body'>): boolean {
-  if (from !== 'openai-chat-completions' && from !== 'openai-responses') return false;
+/** The targets `transformRequest` refuses a request for because they cannot express its output format, and why; null when there is none. */
+export function untranslatableFormat(from: ServiceApiProtocol | null, request: Pick<SerializedHttpRequest, 'body'>): UntranslatableFormat | null {
+  // Another protocol's body can be large and is no JSON document with an output format.
+  if (!from || !REQUEST_NORMALIZERS[from]) return null;
   const body = parseJsonObject(request.body);
-  return isJsonMode(from === 'openai-responses' ? outputFormatOf(body?.text, 'format') : outputFormatOf(body, 'response_format'));
-}
-
-function isJsonMode(format: Record<string, unknown> | undefined): boolean {
-  return format !== undefined && format.type !== 'json_schema';
+  return body && untranslatableFormatOf(from, body);
 }
 
 function requestsReasoningState(from: ServiceApiProtocol, body: Record<string, unknown>): boolean {

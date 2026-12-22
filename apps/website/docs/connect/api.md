@@ -230,10 +230,12 @@ Streaming responses carry only the request id, seller identity, price and route-
 | 400 | `missing_routing_target` | The request has no model and no pin. |
 | 400 | `no_default_route` | `model: "antseed"` was sent but the buyer has no default route saved. |
 | 400 | `invalid_routing` | A routing service serves the request and the body's `routing` object is malformed or has a setting the router's protocol does not accept (for `irp-suggest`: `cost_quality_tradeoff`, an integer from 0 to 10). On other requests a `routing` object is removed and ignored. |
+| 400 | `untranslatable_request` | The body is not a JSON object, or the only sellers left speak another API that cannot express the JSON output format you asked for. The message says what to change. |
 | 422 | `no_eligible_candidates` | A routing service was named, but no allowed model is left for it to rank. Nothing was charged. |
 | 402 | `antseed_buyer_fault` with `insufficient_deposits` | The wallet has too few credits for a paid seller. Run `antseed buyer deposit` to show your funding address, or add funds in the desktop app. Free sellers need no funds: pin one as `<peerId>@<model>`. |
 | 413 | `upload_body_too_large` | The request is larger than the seller's upload limit. |
 | 502 | `model_not_found` | No seller your routing preferences allow offers this model. |
+| 503 | `sellers_temporarily_unavailable` | A routing service was named, and every seller that can take the JSON output format you asked for is failing its health check or was paused after errors. Try again later. Nothing was charged. |
 | 503 | `discovery_in_progress` | The buyer started less than two minutes ago and is still discovering sellers. It has not found a seller it can use for this model yet. Retry after the `Retry-After` seconds. |
 
 The 402 comes back with the code `antseed_buyer_fault`, which marks a failure on the buyer's side, not the seller's. In OpenAI format the reason is in `error.param`:
