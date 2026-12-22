@@ -3833,8 +3833,29 @@ test('native-only request: a 400 names the field when only translation is left, 
     body: { model: 'gpt-5', max_tokens: 8, inference_geo: 'us', messages: [{ role: 'user', content: 'hi' }] },
   }))
   assert.equal(messages.statusCode, 400, messages.body)
-  assert.equal(JSON.parse(messages.body).type, 'error')
-  assert.equal(JSON.parse(messages.body).error.type, 'invalid_request_error')
+  const { type, error } = JSON.parse(messages.body)
+  assert.deepEqual([type, Object.keys(error), error.type], ['error', ['type', 'message'], 'invalid_request_error'])
+  assert.match(error.message, /inference_geo .*\(native_protocol_required\)$/)
+})
+
+test('native-only request: a named translated provider is refused by field though the seller has a native one', async () => {
+  const { proxy, sent } = makeProtocolProxy([makeProtocolSeller('a', 'openai-chat-completions', 'openai-responses')])
+  const res = await invokeProxy(proxy, continuedRequest({ 'x-antseed-provider': 'openai-chat-completions' }))
+  assert.equal(res.statusCode, 400, res.body)
+  assert.equal(JSON.parse(res.body).error.code, 'native_protocol_required')
+  assert.deepEqual(sent, [])
+})
+
+test('native-only request: the price cap judges the provider a pinned request is sent through', async () => {
+  const seller = makeProtocolSeller('a', 'openai-chat-completions', 'openai-responses')
+  const { proxy, sent } = makeProtocolProxy([seller])
+  ;(proxy as any)._node.router = await localPlugin.createRouter({
+    ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: { inputUsdPerMillion: 1.5, outputUsdPerMillion: 1.5 } }),
+  })
+  const res = await invokeProxy(proxy, continuedRequest({ 'x-antseed-pin-peer': seller.peerId }))
+  assert.deepEqual(sent, [])
+  assert.equal(res.statusCode, 502, res.body)
+  assert.match(res.body, /outside your buyer routing policy/)
 })
 
 test('native-only request: asks to retry while the first discovery may still find a native seller', async () => {
@@ -3862,6 +3883,15 @@ test('native-only request: a router ranks only native sellers, and no ranking is
   await send()
   assert.equal(calls.routing, 1)
   assert.deepEqual(calls.requests.map(({ peer, request }) => [peer.peerId, request.path]), [[peers[0]!.peerId, '/v1/responses']])
+})
+
+test('native-only request: a router whose allow list matches no model keeps its own 422', async () => {
+  const { proxy, calls } = makeRankedRoutingFixture([200])
+  setRouter(proxy, { kind: 'router', service: chatRouterSelection('a', 5).service, allowedModels: [{ provider: 'openai', serviceId: 'model-z' }] })
+  const res = await invokeProxy(proxy, continuedRequest({}, 'antseed'))
+  assert.equal(res.statusCode, 422, res.body)
+  assert.equal(JSON.parse(res.body).error.code, 'no_eligible_candidates')
+  assert.deepEqual([calls.routing, calls.requests.length], [0, 0])
 })
 
 test('model-only routing does not fail over after a buyer-attributed failure', async () => {

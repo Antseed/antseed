@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Buyer proxy (`@antseed/api-adapter`, `@antseed/cli`): a request that translation to another API would silently change (such as `previous_response_id`, `n` above 1, a hosted tool, a file or an output format) now goes only to sellers that speak the client's API. When there is none it gets a `400` with code `native_protocol_required` that names the field, and nothing is paid. An Anthropic hosted tool offered beside client tools is no longer sent to other sellers as a made-up function, and an image sent alone in a Responses message is no longer dropped.
+- Buyer proxy (`@antseed/api-adapter`, `@antseed/cli`): a request with a field that changes what it asks for and that translation to another API would lose (such as `previous_response_id`, `n` above 1, a hosted tool, a file or an output format) now goes only to sellers that speak the client's API. When there is none it gets a `400` (`native_protocol_required`) that names the field, and nothing is paid. Tuning the other API has no field for, such as `top_k`, is still dropped. A pinned seller's price is checked against the buyer's limits for the provider the request is sent through. An Anthropic hosted tool offered beside client tools is no longer sent to other sellers as a made-up function, and an image sent alone in a Responses message is no longer dropped.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 

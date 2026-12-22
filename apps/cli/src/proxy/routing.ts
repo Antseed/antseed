@@ -247,12 +247,12 @@ export function findExactAdvertisedServiceOffer(
  * whether it fits the current request. Lets the proxy tell "nobody serves
  * this model" apart from "it is served, but not on this API".
  */
-export function findAdvertisedServiceProtocols(peers: PeerInfo[], requestedService: string, includeFailing = false): string[] {
+export function findAdvertisedServiceProtocols(peers: PeerInfo[], requestedService: string, includeFailing = false, provider: string | null = null): string[] {
   const requestedKey = canonicalModelKey(requestedService)
   if (!requestedKey) return []
   const protocols = new Set<string>()
   for (const offer of buildNetworkServiceOffers(peers, { includeFailing })) {
-    if (!isRequestedServiceMatch(offer.serviceId, requestedService)) continue
+    if ((provider && offer.provider !== provider) || !isRequestedServiceMatch(offer.serviceId, requestedService)) continue
     for (const protocol of offer.protocols) protocols.add(protocol)
     if (offer.protocol) protocols.add(offer.protocol)
   }

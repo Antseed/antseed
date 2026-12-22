@@ -172,7 +172,7 @@ transformRequest(request, { from, to, streamRequested, chatCacheControl }): Serv
 untranslatableField(from, request): string | null
 ```
 
-`untranslatableField` names the field that translation would lose and that changes what the client asked for (`previous_response_id`, `n` above 1, a hosted tool, ...). `transformRequest` does not refuse such a request: check first, and send it only to a seller that speaks `from`.
+`untranslatableField` names the field that translation would lose and that changes what the client asked for (`previous_response_id`, `n` above 1, a hosted tool, ...). `transformRequest` does not refuse such a request: check first, and send it only to a seller that speaks `from`. `null` does not mean that nothing is lost: settings the target has no field for (`top_k`, penalties, `store`, ...) are still dropped.
 
 `from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`.
 

@@ -34,7 +34,8 @@ function responsesField(body: Fields): string | null {
   // Context held by the seller's upstream, a job to poll, or a result the answer would come without.
   const field = firstSet(body, ['previous_response_id', 'conversation', 'prompt', 'background', 'moderation', 'top_logprobs']);
   if (field) return field;
-  if (Array.isArray(body.include) && body.include.includes('message.output_text.logprobs')) return 'include';
+  if (Array.isArray(body.include) && (body.include.includes('message.output_text.logprobs')
+    || (body.include.includes('web_search_call.action.sources') && records(body.tools).some((tool) => /^web_search/.test(String(tool.type)))))) return 'include';
   if (constrainsFormat(record(body.text).format)) return 'text.format';
   const lost = records(body.input).some((item) => {
     if (item.type === 'function_call_output' && typeof item.output !== 'string') return true;

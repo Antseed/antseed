@@ -939,15 +939,13 @@ function dispatchFailure(
 
 /** Refuses, in the client's own error shape, a request that every seller left would get without `lostField`. */
 function nativeOnlyFailure(protocol: ServiceApiProtocol | null, lostField: string): DispatchFailure {
-  return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({
-    ...(protocol === 'anthropic-messages' ? { type: 'error' } : {}),
-    error: {
-      type: 'invalid_request_error',
-      code: 'native_protocol_required',
-      message: `This request needs a seller that speaks ${protocol}: its ${lostField} would be lost in translation to another API.`,
-      param: lostField === 'path' ? null : lostField,
-    },
-  }))
+  const type = 'invalid_request_error'
+  const code = 'native_protocol_required'
+  const message = `This request needs a seller that speaks ${protocol}: its ${lostField} would be lost in translation to another API.`
+  // A Messages error has no `code` or `param`, so its message carries the code.
+  return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify(protocol === 'anthropic-messages'
+    ? { type: 'error', error: { type, message: `${message} (${code})` } }
+    : { error: { type, code, message, param: lostField === 'path' ? null : lostField } }))
 }
 
 function writeDispatchFailure(res: ServerResponse, result: DispatchFailure): void {
@@ -5085,7 +5083,7 @@ export class BuyerProxy {
         (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
-        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), nativeOnly }))
+        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), nativeOnly, allowedModels: selection.allowedModels }))
       const requestProtocol = detectRequestServiceApiProtocol(request)
       const lostField = untranslatableField(requestProtocol, request)
       const candidates = eligible(lostField !== null)
@@ -5598,7 +5596,7 @@ export class BuyerProxy {
         // The model exists on the network but only behind an API this
         // request does not speak (e.g. a decision model asked via chat).
         // Say so instead of claiming nobody serves it.
-        const advertisedProtocols = capabilityRequired ? [] : findAdvertisedServiceProtocols(discoveredPeers, requestedService, lostField !== null)
+        const advertisedProtocols = capabilityRequired ? [] : findAdvertisedServiceProtocols(discoveredPeers, requestedService, lostField !== null, lostField ? explicitProvider : null)
         if (advertisedProtocols.length > 0 && (!requestProtocol || !advertisedProtocols.includes(requestProtocol))) {
           if (lostField && selectTargetProtocolForRequest(requestProtocol, advertisedProtocols as ServiceApiProtocol[])) {
             log(`Request rejected: ${requestedService} is served only through translation, which would lose ${lostField}`)
@@ -6012,7 +6010,8 @@ export class BuyerProxy {
         }))
       }
     }
-    if (!peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer)) {
+    // Price policy against the provider this route sends through, not the router's own pick.
+    if (!peerAllowedByPolicy(policyRouter, selectedPlan ? withProviderHeader(pinnedRequest, selectedPlan.provider) : pinnedRequest, selectedPeer)) {
       log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy`)
       return dispatchFailure(502, { 'content-type': 'text/plain' },
         `Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is outside your buyer routing policy. `

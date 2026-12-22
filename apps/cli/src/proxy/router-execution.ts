@@ -52,6 +52,7 @@ function modelsKey(target: RoutingServiceTarget): readonly [string, string, stri
 }
 
 type ExecutionCandidate = RouteCandidate & { peer: PeerInfo }
+type RouterSelection = Extract<RoutingSelection, { kind: 'router' }>
 
 /**
  * Build the text-model destinations this buyer's policies allow. The router chooses among them.
@@ -65,7 +66,7 @@ export function eligibleRouterCandidates(
   requiredParameters: readonly string[],
   preferences: ModelRoutingPreferences | null,
   allowsPeer: (request: SerializedHttpRequest, peer: PeerInfo) => boolean,
-  options: { preferFreeRoutes?: boolean; nativeOnly?: boolean } = {},
+  options: { preferFreeRoutes?: boolean; nativeOnly?: boolean; allowedModels?: RouterSelection['allowedModels'] } = {},
 ): ExecutionCandidate[] {
   const protocol = detectRequestServiceApiProtocol(request)
   const explicitProvider = getExplicitProviderOverride(request)
@@ -122,7 +123,13 @@ export function eligibleRouterCandidates(
     const existing = candidatesByKey.get(key)
     if (!existing || routeCandidatePrice(candidate) < routeCandidatePrice(existing)) candidatesByKey.set(key, candidate)
   }
-  return [...candidatesByKey.values()]
+  return [...candidatesByKey.values()].filter(isAllowedModel(options.allowedModels))
+}
+
+/** Whether the router's saved model allow list, if it has one, takes a destination. */
+function isAllowedModel(allowedModels: RouterSelection['allowedModels']): (candidate: RouteCandidate) => boolean {
+  return candidate => allowedModels === undefined || allowedModels.some(model =>
+    model.provider === candidate.provider && model.serviceId === candidate.serviceId)
 }
 
 function routeCandidatePrice(candidate: Pick<RouteCandidate, 'inputUsdPerMillion' | 'outputUsdPerMillion'>): number {
@@ -184,7 +191,7 @@ export async function executeRouterSelection(args: {
   peers: PeerInfo[];
   candidates: ExecutionCandidate[];
   conversationKey: string | null;
-  selection: Extract<RoutingSelection, { kind: 'router' }>;
+  selection: RouterSelection;
   signal: AbortSignal;
   modelsCache?: RoutingModelsCache;
   onRoutingRequest?: (requestId: string) => void;
@@ -205,9 +212,7 @@ export async function executeRouterSelection(args: {
   const options = protocol ? validateRouterOptions(routingClientAdapter(protocol).options, args.selection.options) : args.selection.options
   const attempt = async (): Promise<RouteRecommendation[]> => {
     const routerModel = routerModelResolver(await untilAborted(signal, modelsCache.get(client, routingService, peers, node)))
-    const allowed = args.candidates
-      .filter(candidate => allowedModels === undefined || allowedModels.some(model =>
-        model.provider === candidate.provider && model.serviceId === candidate.serviceId))
+    const allowed = args.candidates.filter(isAllowedModel(allowedModels))
     if (!allowed.length && allowedModels !== undefined) throw new NoEligibleCandidatesError('None of the allowed models is in this router’s model allow list.')
     // Send only models the router lists, within its price limits, named the way the router names them.
     const candidates: RouteCandidate[] = allowed.flatMap(({ peer: _peer, ...candidate }) => {

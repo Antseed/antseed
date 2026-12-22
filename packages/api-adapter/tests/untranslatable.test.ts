@@ -29,6 +29,7 @@ describe('untranslatableField', () => {
     ['openai-responses', 'conversation', { conversation: 'conv_1' }],
     ['openai-responses', 'background', { background: true }],
     ['openai-responses', 'include', { include: ['message.output_text.logprobs'] }],
+    ['openai-responses', 'include', { include: ['web_search_call.action.sources'], tools: [fn, { type: 'web_search' }] }],
     ['openai-responses', 'text.format', { text: { format: { type: 'json_schema', name: 'out', schema: {} } } }],
     ['openai-responses', 'input', { input: [{ id: 'msg_1' }] }],
     ['openai-responses', 'input', { input: [{ type: 'compaction', encrypted_content: 'x' }] }],
