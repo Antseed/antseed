@@ -10539,10 +10539,20 @@ test('a config edit changes the default effort without a restart', async () => {
     assert.equal(sentJson(sent[1]!)['reasoning_effort'], 'high')
 
     // An invalid file keeps the last valid setting.
-    await writeFile(configPath, JSON.stringify({ buyer: { reasoningEffort: { default: 'low', models: { 'model-a': 3 } } } }))
+    for (const models of [{ 'model-a': 3 }, null]) {
+      await writeFile(configPath, JSON.stringify({ buyer: { reasoningEffort: { default: 'low', models } } }))
+      await (proxy as any)._reloadRoutingPreferences()
+      await invokeProxy(proxy, makeProxyRequest({ body: { model: 'model-a', messages: [] } }))
+      assert.equal(sentJson(sent.at(-1)!)['reasoning_effort'], 'high', JSON.stringify(models))
+    }
+
+    // So a model set to "off" does not fall back to the default.
+    await writeFile(configPath, JSON.stringify({ buyer: { reasoningEffort: { default: 'low', models: { 'model-a': 'off' } } } }))
+    await (proxy as any)._reloadRoutingPreferences()
+    await writeFile(configPath, JSON.stringify({ buyer: { reasoningEffort: { default: 'low', models: null } } }))
     await (proxy as any)._reloadRoutingPreferences()
     await invokeProxy(proxy, makeProxyRequest({ body: { model: 'model-a', messages: [] } }))
-    assert.equal(sentJson(sent[2]!)['reasoning_effort'], 'high')
+    assert.equal('reasoning_effort' in sentJson(sent.at(-1)!), false)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

@@ -678,7 +678,7 @@ function mergeBuyerReasoningEffort(
   if (value === undefined) return { default: defaults.default, models: { ...defaults.models } };
   if (!isRecord(value)) return value as BuyerReasoningEffortConfig;
   const trimmed = (level: unknown) => (typeof level === 'string' ? level.trim() : level);
-  const models = value['models'] ?? {};
+  const models = value['models'] === undefined ? {} : value['models'];
   return {
     default: value['default'] === undefined ? defaults.default : trimmed(value['default']),
     // Keys stay as written, so `config show` prints what the user typed; lookups canonicalize them.

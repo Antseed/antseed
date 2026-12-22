@@ -157,6 +157,7 @@ test('an invalid buyer.reasoningEffort is refused', async () => {
     [{ default: 'very high' }, `buyer.reasoningEffort.default ${rule}`],
     [{ default: '\u81ea\u52d5' }, `buyer.reasoningEffort.default ${rule}`],
     [{ default: 'off', models: ['model-a'] }, 'buyer.reasoningEffort.models must be an object of model ids to levels'],
+    [{ default: 'high', models: null }, 'buyer.reasoningEffort.models must be an object of model ids to levels'],
     [{ default: 'off', models: { 'model-a': 'very high' } }, `buyer.reasoningEffort.models.model-a ${rule}`],
     [{ default: 'off', models: { 'model-a': false } }, `buyer.reasoningEffort.models.model-a ${rule}`],
     [{ default: 'off', models: { 'model-b': 'high', 'vendor/model-b': 'low' } }, 'buyer.reasoningEffort.models has two entries for the same model: "model-b" and "vendor/model-b"'],
