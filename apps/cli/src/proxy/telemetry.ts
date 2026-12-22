@@ -1,5 +1,5 @@
 import { computeUsageCostUsdc, isExposedResponseHeader, selectPricingLevel, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse, type TokenPricingUsdPerMillion } from '@antseed/node'
-import { advertisedTokenPricing } from './offer-pricing.js'
+import { billedTokenPricing } from './offer-pricing.js'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
 import { extractRequestedService } from './request-utils.js'
@@ -90,7 +90,7 @@ function setUnitPricedHeader(headers: Record<string, string>, peer: PeerInfo, pr
 }
 
 /** Price headers: the given prices, or null for what the seller advertises no usable value of. */
-function resolvedPricing(pricing: TokenPricingUsdPerMillion | null): ResolvedPricing {
+function resolvedPricing(pricing: TokenPricingUsdPerMillion | undefined): ResolvedPricing {
   return {
     inputUsdPerMillion: toFiniteNumberOrNull(pricing?.inputUsdPerMillion),
     outputUsdPerMillion: toFiniteNumberOrNull(pricing?.outputUsdPerMillion),
@@ -109,7 +109,7 @@ export function computeResponseTelemetry(
 ): ResponseTelemetry {
   const provider = pickProviderForPeer(selectedPeer, request)
   const service = extractRequestedService(request)
-  const advertised = advertisedTokenPricing(selectedPeer, provider, service)
+  const advertised = billedTokenPricing(selectedPeer, request)
   // The seller bills the same figure from the same bytes.
   const { usage: billed, estimated } = usageForBilling(request.body, response)
   const totalTokens = billed.inputTokens + billed.outputTokens
@@ -215,7 +215,7 @@ export function attachStreamingAntseedHeaders(
   const service = extractRequestedService(request)
   if (service) headers['x-antseed-service'] = service
   const provider = pickProviderForPeer(selectedPeer, request)
-  setPricingHeaders(headers, resolvedPricing(advertisedTokenPricing(selectedPeer, provider, service)))
+  setPricingHeaders(headers, resolvedPricing(billedTokenPricing(selectedPeer, request)))
   setUnitPricedHeader(headers, selectedPeer, provider, service)
   return headers
 }

@@ -1,27 +1,22 @@
 import {
   CACHE_WRITE_CAP_INPUT_MULTIPLE,
-  estimateTokensFromBytesSampled,
+  estimateRequestPromptTokens,
+  findPeerServicePricing,
   pricingLevels,
+  selectBillingRoute,
   selectPricingLevel,
   type PeerInfo,
+  type SerializedHttpRequest,
   type ServiceTokenPricing,
   type TokenPricingUsdPerMillion,
 } from '@antseed/node'
+import { extractRequestedService } from './request-utils.js'
 
-/** What a seller advertises for one provider and service: the service's own price, else the provider's, else the peer's default. */
-export function advertisedTokenPricing(peer: PeerInfo, provider: string, service: string | null): ServiceTokenPricing | null {
-  // Routing lowercases provider names; a seller announces them as it likes.
-  const wanted = provider.trim().toLowerCase()
-  const providerPricing = peer.providerPricing?.[provider]
-    ?? Object.entries(peer.providerPricing ?? {}).find(([name]) => name.trim().toLowerCase() === wanted)?.[1]
-  const own = service ? providerPricing?.services?.[service] : undefined
-  if (own ?? providerPricing?.defaults) return own ?? providerPricing!.defaults
-  if (peer.defaultInputUsdPerMillion === undefined || peer.defaultOutputUsdPerMillion === undefined) return null
-  return {
-    inputUsdPerMillion: peer.defaultInputUsdPerMillion,
-    outputUsdPerMillion: peer.defaultOutputUsdPerMillion,
-    ...(peer.defaultCachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: peer.defaultCachedInputUsdPerMillion } : {}),
-  }
+/** The prices this buyer would be billed at for a request to `peer`, by the buyer's own choice of provider and service. */
+export function billedTokenPricing(peer: PeerInfo, request: SerializedHttpRequest): ServiceTokenPricing | undefined {
+  const service = extractRequestedService(request) ?? ''
+  const route = selectBillingRoute(peer, request, service)
+  return route ? route.tokenPricing : findPeerServicePricing(peer, service)
 }
 
 type HighestPrices = TokenPricingUsdPerMillion & { cacheWriteUsdPerMillion?: number }
@@ -44,21 +39,22 @@ export function highestTokenPrices(pricing: ServiceTokenPricing): HighestPrices 
   }
 }
 
-/** The prices an offer bills a request with this body at, by the buyer's own estimate of its input tokens. */
-export function pricesForRequest(pricing: ServiceTokenPricing, body: Uint8Array): TokenPricingUsdPerMillion {
-  return pricing.contextTiers ? selectPricingLevel(pricing, estimateTokensFromBytesSampled(body)) : pricing
+/** Whether an offer is priced by tokens. */
+export function hasTokenPrices<T extends Partial<ServiceTokenPricing>>(offer: T): offer is T & ServiceTokenPricing {
+  return offer.inputUsdPerMillion !== undefined && offer.outputUsdPerMillion !== undefined
 }
 
-/** An offer's token pricing, or null when it has no token prices. */
-export function offerTokenPricing(offer: Partial<ServiceTokenPricing>): ServiceTokenPricing | null {
-  const { inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion, cacheWriteUsdPerMillion, contextTiers } = offer
-  if (inputUsdPerMillion === undefined || outputUsdPerMillion === undefined) return null
-  return {
-    inputUsdPerMillion,
-    outputUsdPerMillion,
-    ...(cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion } : {}),
-    ...(cacheWriteUsdPerMillion !== undefined ? { cacheWriteUsdPerMillion } : {}),
-    ...(contextTiers !== undefined ? { contextTiers } : {}),
+/**
+ * Reads the prices each offer bills a request at (the offer itself when it has no tiers), by the buyer's own
+ * estimate of the input tokens in the body sent for its service: made once per service, when an offer has tiers.
+ */
+export function requestPricer(routedBody: (serviceId: string) => Uint8Array) {
+  const estimates = new Map<string, number>()
+  return <T extends Partial<ServiceTokenPricing> & { serviceId: string }>(offer: T): T | ReturnType<typeof selectPricingLevel> => {
+    if (!hasTokenPrices(offer) || !offer.contextTiers) return offer
+    const inputTokens = estimates.get(offer.serviceId) ?? estimateRequestPromptTokens(routedBody(offer.serviceId))
+    estimates.set(offer.serviceId, inputTokens)
+    return selectPricingLevel(offer, inputTokens)
   }
 }
 

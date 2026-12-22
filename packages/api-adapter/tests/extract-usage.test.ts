@@ -390,6 +390,11 @@ describe('extractUsage and cache writes', () => {
     expect(extractUsage({ usage: { input_tokens: 180, output_tokens: 7, input_tokens_details: { cached_tokens: 50, cache_write_tokens: 30 } } })).toEqual(split);
   });
 
+  it('reads them from a Responses answer that reports no cache hits', () => {
+    expect(extractUsage({ usage: { input_tokens: 100, output_tokens: 0, input_tokens_details: { cache_write_tokens: 30 } } }))
+      .toEqual({ inputTokens: 100, freshInputTokens: 100, cachedInputTokens: 0, outputTokens: 0, cacheWriteInputTokens: 30 });
+  });
+
   it('never counts more of them than fresh input', () => {
     const usage = extractUsage({ usage: { prompt_tokens: 100, completion_tokens: 0, prompt_tokens_details: { cached_tokens: 80, cache_write_tokens: 500 } } });
     expect(usage).toMatchObject({ freshInputTokens: 20, cacheWriteInputTokens: 20 });

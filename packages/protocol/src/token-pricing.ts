@@ -53,7 +53,9 @@ export function extendedTokenPricingProblems(pricing: ServiceTokenPricing, path:
       problems.push(`${path}.${field} must be a number from 0 to ${MAX_EXTENDED_USD_PER_MILLION}`);
     }
   };
-  if (!(pricing.inputUsdPerMillion > 0 || pricing.outputUsdPerMillion > 0)) {
+  // As float32, which is how prices are signed and billed: a price too small for it is free.
+  const isPaid = (level: Partial<PricingLevel>): boolean => Math.fround(level.inputUsdPerMillion!) > 0 || Math.fround(level.outputUsdPerMillion!) > 0;
+  if (!isPaid(pricing)) {
     problems.push(`${path} has a cache-write price or context tiers on a free base price`);
   }
   if (pricing.cacheWriteUsdPerMillion !== undefined) checkPrice(pricing.cacheWriteUsdPerMillion, 'cacheWriteUsdPerMillion');
@@ -79,6 +81,8 @@ export function extendedTokenPricingProblems(pricing: ServiceTokenPricing, path:
     }
     checkPrice(tier.inputUsdPerMillion, `${field}.inputUsdPerMillion`);
     checkPrice(tier.outputUsdPerMillion, `${field}.outputUsdPerMillion`);
+    // The service is paid, and a level without either price would look free wherever a request's own prices are read.
+    if (!isPaid(tier)) problems.push(`${path}.${field} must have an input or output price above 0`);
     if (tier.cacheWriteUsdPerMillion !== undefined) checkPrice(tier.cacheWriteUsdPerMillion, `${field}.cacheWriteUsdPerMillion`);
     if (tier.cachedInputUsdPerMillion !== undefined) {
       checkPrice(tier.cachedInputUsdPerMillion, `${field}.cachedInputUsdPerMillion`);

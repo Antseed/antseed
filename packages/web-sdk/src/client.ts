@@ -30,6 +30,7 @@ import {
   CONNECTION_CAPABILITY_SIGNED_SDP_V1,
   CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1,
   MessageType,
+  hasExtendedTokenPricing,
   mergeProviderAnnouncements,
   toPeerId,
   type CloseChannelResultPayload,
@@ -169,6 +170,8 @@ export class AntseedWebClient {
   private readonly sessionsByConn = new WeakMap<BuyerConnection, SessionWiring>();
   private readonly sessionPromises = new Map<PeerId, PendingSession>();
   private readonly signedSdpPeers = new Set<PeerId>();
+  /** The last view of each seller that had its prices, for callers that name only the peer ID. */
+  private readonly pricedSellers = new Map<PeerId, Partial<BuyerPeerView>>();
   private readonly sdpReplayGuard = createSdpReplayGuard();
   private closed = false;
 
@@ -367,6 +370,7 @@ export class AntseedWebClient {
       for (const metadata of body.peers) {
         const peer = sellerSummaryFromMetadata(metadata);
         byId.set(peer.peerId, peer);
+        this.pricedSellers.set(peer.peerId, peer);
       }
     }
     return [...byId.values()];
@@ -380,9 +384,7 @@ export class AntseedWebClient {
     this.assertOpen();
     const sellerPeerId = typeof seller === 'string' ? seller : seller.peerId;
     const peerId = toPeerId(sellerPeerId.toLowerCase());
-    const sellerView = typeof seller === 'string'
-      ? {}
-      : seller as unknown as Partial<BuyerPeerView>;
+    const sellerView = this.withKnownPrices(peerId, typeof seller === 'string' ? {} : seller);
     const mergedCapabilities = mergeSellerCapabilities(
       peerCapabilitiesOf(sellerView),
       peerCapabilitiesOf(peer),
@@ -393,8 +395,26 @@ export class AntseedWebClient {
       peerId,
       ...(mergedCapabilities ? { capabilities: mergedCapabilities } : {}),
     };
+    if (peerView.providerPricing) this.pricedSellers.set(peerId, peerView);
     await this.requireSession(peerId, mergedCapabilities);
     return new SellerSession(this, peerView);
+  }
+
+  /** `peer`, or what discovery last said of this seller when it has no prices: an ID or a static relay entry. */
+  private withKnownPrices<T extends Partial<BuyerPeerView>>(peerId: PeerId, peer: T): T {
+    const known = peer.providerPricing ? undefined : this.pricedSellers.get(peerId);
+    return known ? { ...known, ...peer, providers: known.providers } : peer;
+  }
+
+  /**
+   * What this client announces to a seller. A seller serves cache-write and long-context prices to a client
+   * that says it can price them, so that is said only when the client has such prices of this seller.
+   */
+  private announcedCapabilities(peerId: PeerId): string[] {
+    const hasThem = Object.values(this.pricedSellers.get(peerId)?.providerPricing ?? {})
+      .some(({ services }) => Object.values(services ?? {}).some(hasExtendedTokenPricing));
+    return [...(this.options.connection?.capabilities ?? DEFAULT_CAPABILITIES)]
+      .filter((capability) => hasThem || capability !== CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1);
   }
 
   private configuredSellerPeerId(): PeerId | null {
@@ -489,6 +509,7 @@ export class AntseedWebClient {
       }
       conn = await SellerConnection.connect(bridgeUrl, this.identity.wallet, this.env, {
         ...this.options.connection,
+        capabilities: this.announcedCapabilities(peerId),
         ...(this.options.connection?.sellerPeerId === undefined ? { sellerPeerId: peerId } : {}),
         replayGuard: this.options.connection?.replayGuard ?? this.sdpReplayGuard,
         signal: controller.signal,
@@ -560,7 +581,8 @@ export class AntseedWebClient {
             callbacks.onChunk!(chunk.data, chunk.done),
         }
       : undefined;
-    return this.handler.sendRequest(peer, req, streamCallbacks);
+    // A session opened by ID may since have reconnected with prices discovered later.
+    return this.handler.sendRequest(this.withKnownPrices(peer.peerId, peer), req, streamCallbacks);
   }
 
   disconnect(sellerPeerId: string): void {

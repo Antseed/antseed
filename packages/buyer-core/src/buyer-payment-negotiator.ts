@@ -37,7 +37,7 @@ import { debugLog, debugWarn } from './debug.js';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
 import { parseResponseUsage } from './response-usage.js';
-import { estimatePromptTokensForChecks, usageForBilling } from './estimated-usage.js';
+import { estimateRequestPromptTokens, usageForBilling } from './estimated-usage.js';
 import { computeMaxCostUsdc, computeUsageCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
@@ -136,16 +136,8 @@ export interface SelectedBillingRoute {
   videoOptions?: VideoOptions;
 }
 
-/** The most tokens a request's prompt is likely to count as: by its bytes, or with a flat allowance for each image when that is more (an image sent as a link is few bytes). */
-function largestPromptTokens(body: Uint8Array): number {
-  const parsed = tryParseJsonObject(body);
-  const byBytes = estimateTokensFromBytesSampled(body);
-  return parsed ? Math.max(byBytes, estimatePromptTokensForChecks(parsed, body)) : byBytes;
-}
-
 /** The output limit a chat, messages or responses request sets for itself, or 0. */
-function requestedMaxOutputTokens(body: Uint8Array): number {
-  const parsed = tryParseJsonObject(body);
+function requestedMaxOutputTokens(parsed: Record<string, unknown> | null): number {
   for (const field of ['max_completion_tokens', 'max_tokens', 'max_output_tokens']) {
     const value = parsed?.[field];
     if (typeof value === 'number' && Number.isFinite(value) && value > 0) return Math.floor(value);
@@ -1172,8 +1164,9 @@ export class BuyerPaymentNegotiator {
       ?? this._bpm.getSessionPricing(peer.peerId, service)
         ?? this._peerDefaultPricing(peer);
     if (partial.statusCode >= 400 || !pricing || billingEntry?.unitModel || billingEntry?.requestFacts?.kind === 'video') return;
-    const outputTokens = Math.max(estimateTokensFromBytesSampled(partial.body), requestedMaxOutputTokens(request.body));
-    const costUsdc = computeMaxCostUsdc(largestPromptTokens(request.body), outputTokens, pricing);
+    const parsed = tryParseJsonObject(request.body);
+    const outputTokens = Math.max(estimateTokensFromBytesSampled(partial.body), requestedMaxOutputTokens(parsed));
+    const costUsdc = computeMaxCostUsdc(estimateRequestPromptTokens(request.body, parsed), outputTokens, pricing);
     debugLog(
       `[BuyerNegotiator] ${peer.peerId.slice(0, 12)}... may bill up to ${costUsdc} for ${request.requestId.slice(0, 8)}, ` +
       `cut off after ${partial.body.length}b`,

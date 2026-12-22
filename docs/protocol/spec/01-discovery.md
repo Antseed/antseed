@@ -204,7 +204,7 @@ Per provider (repeated providerCount times):
     A cached-input float32 of 0 means "none" (the input price) unless this block names it, so
     "free" and "none" sign different bytes. Through v19 both sign as 0 and decode as none.
   [extendedPricingCount : 2 bytes uint16 ]                      // v21+
-  Per service with a cache-write price or context tiers (code-unit sorted):
+  Per service with a cache-write price or context tiers (code-unit sorted on every host; no locale order):
     [serviceLen : 1 byte   uint8 ]
     [service    : N bytes  UTF-8  ]   // a servicePricing entry, whose prices this adds to
     [flags      : 1 byte   uint8 ][cacheWriteUsdPerMillion : float32 ]?
@@ -356,7 +356,7 @@ Additional validation rules enforced by `validateMetadata()`:
 - Each `servicePricing[service].inputUsdPerMillion` and `servicePricing[service].outputUsdPerMillion` (if present) must be non-negative.
 - Each `servicePricing[service].cachedInputUsdPerMillion` (if present) must be non-negative. Defaults to the service's `inputUsdPerMillion` when omitted.
 - From v20, a cached-input price of exactly 0 is signed as free (see the free cached input block); through v19 it signs the same as an omitted one.
-- `cacheWriteUsdPerMillion` and `contextTiers` require v21, and belong to a service listed in `providers[].services`, never to `defaultPricing`. The service's base input and output prices must not both be 0. `aboveInputTokens` ascends from at least 1 to at most 10,000,000; cache-write and tier prices are at most 1,000,000; a tier's cached-input price is at most its input price. A document for an older version leaves such a service out, because its buyers would price the answers lower than the seller bills them.
+- `cacheWriteUsdPerMillion` and `contextTiers` require v21, and belong to a service listed in `providers[].services`, never to `defaultPricing`. The service's base input and output prices must not both be 0, nor a tier's. `aboveInputTokens` ascends from at least 1 to at most 10,000,000; cache-write and tier prices are at most 1,000,000; a tier's cached-input price is at most its input price. A document for an older version leaves such a service out, because its buyers would price the answers lower than the seller bills them.
 - `serviceCategories` (if present) must reference services listed in `providers[].services`.
 - Each category must be lowercase alphanumeric or hyphen: `^[a-z0-9][a-z0-9-]*$`.
 - Categories must be non-empty, unique per service, and within per-service/per-tag limits above.

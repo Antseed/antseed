@@ -14,15 +14,13 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Changed
 
 - Stake-backed usage policy (contracts): the commitment window is now an owner setting, `commitmentEpochs` (`setCommitmentEpochs`), instead of a fixed 10 epochs. It starts at 10, must stay below the seller pools' max lock, and a change applies to the next settlement. Migration M005 now also requires `STAKE_BACKED_COMMITMENT_EPOCHS` and sets it when it differs from 10. The policy is not deployed yet, so nothing on chain changes.
+- Sellers announce and bill prices at the precision their signed metadata carries (float32). A price with up to 6 significant digits stays as configured; a longer one can change by less than 1 part in 8 million.
 - Buyer proxy: `buyer.maxPricing` is also enforced by the proxy itself, for every price a service can charge: its long-context tiers count, and its cache-write price may be up to twice the input cap. An installed router plugin that knows only the base prices can't let a dearer seller through.
 
 ### Fixed
 
-- Sellers bill at the prices buyers read in their metadata. A price the metadata can't carry exactly used to be billed a little differently from what the buyer computed.
 - Buyer proxy: responses show the price and cost of a seller whose provider name isn't all lowercase.
-
-### Fixed
-
+- Buyer: what a cancelled request may still be billed counts an image as an image, not by the size of its base64 or of its link.
 - Sellers and buyers (`@antseed/buyer-core`, through `@antseed/node`, the CLI and the web SDK): one stale receipt check no longer makes a mined transaction count as dropped or replaced, which could fail a seller's channel reserve or close that had landed on chain. It now takes two such checks in a row, about 4 seconds apart, so a real drop is reported about 12 seconds after sending instead of 8.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117

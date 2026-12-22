@@ -1939,7 +1939,7 @@ export class SellerRequestHandler {
     return provider;
   }
 
-  /** The prices a request is billed at, as buyers read them from the metadata (announcedPrice). */
+  /** The prices a request is billed at: those the announcer puts in the metadata, by the same helper. */
   resolveProviderPricing(
     provider: Provider,
     request: SerializedHttpRequest,

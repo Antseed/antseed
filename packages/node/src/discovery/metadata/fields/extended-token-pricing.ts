@@ -1,16 +1,16 @@
 import { hasExtendedTokenPricing } from "@antseed/protocol/token-pricing";
 import type { ContextPricingTier } from "../../peer-metadata.js";
-import { compareServiceNames, type ProviderField } from "../field.js";
-import type { MetadataReader, MetadataWriter } from "../wire.js";
+import type { ProviderField } from "../field.js";
+import { compareCodeUnits, type MetadataReader, type MetadataWriter } from "../wire.js";
 
 const HAS_CACHE_WRITE = 1;
 const HAS_CACHED_INPUT = 2;
 
 /**
  * [count:1|2] then [serviceLen:1][service:N][flags:1][cacheWrite:f32]? [tierCount:1]
- * and per tier [aboveInputTokens:4][flags:1][input:f32][output:f32][cachedInput:f32]?[cacheWrite:f32]?
+ * and per tier [aboveInputTokens:4][input:f32][output:f32][flags:1][cachedInput:f32]?[cacheWrite:f32]?
  *
- * The services priced by cache writes or context tiers. It adds to the prices
+ * The services priced by cache writes or context tiers, in code-unit order on every host. It adds to the prices
  * `servicePricingField` wrote, so it comes after that field. The flags say
  * which optional prices follow, so a price of 0 is not read as none.
  */
@@ -18,7 +18,7 @@ export const extendedTokenPricingField: ProviderField = {
   encode(writer, provider, ctx) {
     const entries = Object.entries(provider.servicePricing ?? {})
       .filter(([, pricing]) => hasExtendedTokenPricing(pricing))
-      .sort(([a], [b]) => compareServiceNames(a, b, ctx));
+      .sort(([a], [b]) => compareCodeUnits(a, b));
     writer.serviceEntryCount(entries.length, ctx.wideServiceCounts);
     for (const [service, { cacheWriteUsdPerMillion, contextTiers = [] }] of entries) {
       writer.utf8Wrapping(service);

@@ -1156,7 +1156,7 @@ function extractRequestedService(peer: BuyerPeerView, request: SerializedHttpReq
   return undefined;
 }
 
-/** The provider, protocol and pricing a request to `peer` is billed under. Exported for tests. */
+/** The provider, protocol and pricing a request to `peer` is billed under. */
 export function selectBillingRoute(
   peer: BuyerPeerView,
   request: SerializedHttpRequest,
@@ -1537,23 +1537,13 @@ function isPeerServiceFree(peer: BuyerPeerView, service: string): boolean {
     && (servicePricing.cachedInputUsdPerMillion ?? 0) === 0;
 }
 
-function findPeerServicePricing(peer: BuyerPeerView, service: string): {
-  inputUsdPerMillion?: number;
-  outputUsdPerMillion?: number;
-  cachedInputUsdPerMillion?: number;
-} | null {
+/** What `peer` asks for `service` when no provider can be chosen for it. */
+export function findPeerServicePricing(peer: BuyerPeerView, service: string): SelectedBillingRoute["tokenPricing"] {
   for (const providerPricing of Object.values(peer.providerPricing ?? {})) {
     const servicePricing = providerPricing.services?.[service];
     if (servicePricing) return servicePricing;
   }
-  if (peer.defaultInputUsdPerMillion != null || peer.defaultOutputUsdPerMillion != null) {
-    return {
-      inputUsdPerMillion: peer.defaultInputUsdPerMillion ?? 0,
-      outputUsdPerMillion: peer.defaultOutputUsdPerMillion ?? 0,
-      cachedInputUsdPerMillion: peer.defaultCachedInputUsdPerMillion,
-    };
-  }
-  return null;
+  return peerDefaultPricing(peer);
 }
 
 function concatChunks(chunks: Uint8Array[]): Uint8Array {

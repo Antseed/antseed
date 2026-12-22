@@ -63,7 +63,8 @@ export interface ConnectionOptions {
   /**
    * Capabilities announced to sellers, in place of the defaults. Without
    * `payments.token-pricing-ext.v1` sellers refuse this client the services
-   * with cache-write or long-context prices.
+   * with cache-write or long-context prices. `AntseedWebClient` announces it
+   * only to a seller whose such prices it has discovered.
    */
   capabilities?: string[];
   /**

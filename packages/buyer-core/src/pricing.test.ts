@@ -56,6 +56,13 @@ describe('cache-write prices and context tiers', () => {
     expect(computeCostUsdc(130, 0, { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, 0, 30)).toBe(130n);
   });
 
+  it('rounds a cache write at the input price as if it had not been reported', () => {
+    const flat = { inputUsdPerMillion: 0.3, outputUsdPerMillion: 0.3 };
+    for (const pricing of [flat, { ...flat, cacheWriteUsdPerMillion: 0.3 }]) {
+      expect(computeCostUsdc(1_035, 0, pricing, 0, 1_027)).toBe(computeCostUsdc(1_035, 0, flat));
+    }
+  });
+
   it('counts no more cache writes than there is fresh input', () => {
     expect(computeCostUsdc(100, 0, writes, 0, 1_000)).toBe(200n);
   });

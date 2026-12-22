@@ -1,6 +1,6 @@
 import { QueryClient } from '@tanstack/query-core'
 import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest, type TokenPricingUsdPerMillion } from '@antseed/node'
-import { highestTokenPrices, offerTokenPricing, pricesForRequest } from './offer-pricing.js'
+import { hasTokenPrices, highestTokenPrices, requestPricer } from './offer-pricing.js'
 import { detectRequestServiceApiProtocol } from './service-api-adapter.js'
 import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan } from './routing.js'
 import { overrideRoutedModelInBody, withProviderHeader } from './request-utils.js'
@@ -87,7 +87,8 @@ export function eligibleRouterCandidates(
     : rawOffers
   // As in automatic routing, a missing cached-input price lowers a seller's effective reputation
   // only when some seller of the same request does advertise one.
-  const preferCachedPricing = offers.some(offer => offer.type === 'text' && offer.cachedInputUsdPerMillion !== undefined)
+  const pricesOf = requestPricer((serviceId) => overrideRoutedModelInBody(request.body, request.headers, serviceId).body)
+  const preferCachedPricing = offers.some(offer => offer.type === 'text' && pricesOf(offer).cachedInputUsdPerMillion !== undefined)
   for (const offer of offers) {
     // Keep only available, priced text services compatible with the request and required parameters.
     const peer = peerById.get(offer.peerId)
@@ -101,24 +102,23 @@ export function eligibleRouterCandidates(
     const selectedOffer = selectedRaw && preferFreeRoutes && plan.serviceId !== offer.serviceId
       ? narrowOfferToFreeProtocols(peer, selectedRaw)
       : selectedRaw
-    const pricing = selectedOffer && offerTokenPricing(selectedOffer)
-    if (!pricing) continue
+    if (!selectedOffer || !hasTokenPrices(selectedOffer)) continue
     const rewritten = overrideRoutedModelInBody(request.body, request.headers, plan.serviceId)
     // Check peer policy against the model/provider we would actually send, not the automatic alias.
     const policyRequest = withProviderHeader({ ...request, body: rewritten.body, headers: rewritten.headers }, offer.provider)
     if (!allowsPeer(policyRequest, peer)) continue
-    const prices = pricesForRequest(pricing, request.body)
+    const prices = pricesOf(selectedOffer)
     const candidate = {
       peer, peerId: peer.peerId, provider: offer.provider, serviceId: plan.serviceId,
       inputUsdPerMillion: prices.inputUsdPerMillion, outputUsdPerMillion: prices.outputUsdPerMillion,
       ...(prices.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: prices.cachedInputUsdPerMillion } : {}),
-      highestPrices: highestTokenPrices(pricing),
+      highestPrices: highestTokenPrices(selectedOffer),
     }
     const effectiveReputationScore = effectiveModelReputationScore(
       normalizedModelReputationScore(peer),
-      pricing.cachedInputUsdPerMillion !== undefined,
+      prices.cachedInputUsdPerMillion !== undefined,
       preferCachedPricing,
-      pricing.inputUsdPerMillion === 0 && pricing.outputUsdPerMillion === 0,
+      prices.inputUsdPerMillion === 0 && prices.outputUsdPerMillion === 0,
       // The verdict of the service the request is sent to, not of the alias that resolved to it.
       hasLiveDiffVerdict(peer, plan.serviceId),
     )

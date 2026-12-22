@@ -137,7 +137,6 @@ import {
   isOfferFreeByPrice,
   narrowOfferToFreeProtocols,
   parseRequiredParametersHeader,
-  pickProviderForPeer,
   REQUIRED_PARAMETERS_HEADER,
   resolvePeerRoutePlan,
   selectCandidatePeersForRouting,
@@ -231,7 +230,7 @@ import {
   routingServicePolicy,
   type PolicyPeerFacts,
 } from './route-policy.js'
-import { advertisedTokenPricing, highestTokenPrices, maxPricingRejection, offerTokenPricing, pricesForRequest } from './offer-pricing.js'
+import { billedTokenPricing, hasTokenPrices, highestTokenPrices, maxPricingRejection, requestPricer } from './offer-pricing.js'
 
 // Re-export for backward compatibility (used by tests and other consumers)
 export { selectCandidatePeersForRouting, type CandidatePeerRouteSelection } from './routing.js'
@@ -2009,8 +2008,8 @@ export class BuyerProxy {
   /** Why `buyer.maxPricing` refuses what this request can cost at this peer, or null. */
   private _maxPricingRejection(request: SerializedHttpRequest, peer: PeerInfo): string | null {
     if (!this._maxPricing) return null
-    const pricing = advertisedTokenPricing(peer, pickProviderForPeer(peer, request), extractRequestedService(request))
-    return pricing && maxPricingRejection(pricing, this._maxPricing)
+    const pricing = billedTokenPricing(peer, request)
+    return pricing ? maxPricingRejection(pricing, this._maxPricing) : null
   }
 
   private _policyFacts(
@@ -2029,8 +2028,7 @@ export class BuyerProxy {
       ? isOfferFreeByPrice(peer, offer, options.targetProtocol)
       : undefined
     // Caps judge the most the offer can charge, whatever the request's length.
-    const pricing = offer && offerTokenPricing(offer)
-    const highest = pricing ? highestTokenPrices(pricing) : offer
+    const highest = offer && hasTokenPrices(offer) ? highestTokenPrices(offer) : offer
     return {
       peerId: peer.peerId,
       trustScore: modelTrust.trust,
@@ -2189,6 +2187,7 @@ export class BuyerProxy {
       }
       return cached
     }
+    const pricesOf = requestPricer((serviceId) => routedRequestFor(serviceId).body)
     for (const peer of modelPeers) {
       const plan = modelPlans.get(peer.peerId)
         ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, preferFreeRoutes: freeOnlyPlan, requiredParameters })
@@ -2222,8 +2221,7 @@ export class BuyerProxy {
       const nativeBillingReason = freeOnlyPlan
         ? this._nativeBillingExclusion(peer, policyRequest, plan.selection?.requiresTransform === true)
         : null
-      const pricing = offerTokenPricing(offer)
-      const prices = pricing ? pricesForRequest(pricing, request.body) : offer
+      const prices = pricesOf(offer)
       routeCandidates.push({
         offer,
         peer,
@@ -2232,7 +2230,7 @@ export class BuyerProxy {
         targetProtocol: plan.selection?.targetProtocol ?? requestProtocol,
         nativeBillingReason,
         reputation: normalizedModelReputationScore(peer) ?? -1,
-        hasCachedInputPricing: offer.cachedInputUsdPerMillion !== undefined,
+        hasCachedInputPricing: prices.cachedInputUsdPerMillion !== undefined,
         hasDiffVerdict: hasLiveDiffVerdict(peer, plan.serviceId, this._now()),
         inputUsdPerMillion: prices.inputUsdPerMillion ?? null,
         outputUsdPerMillion: prices.outputUsdPerMillion ?? null,

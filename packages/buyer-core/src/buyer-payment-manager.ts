@@ -2163,12 +2163,9 @@ export class BuyerPaymentManager {
       estimatedInputTokens = responseStats.reportedInputTokens ?? 0n;
       estimatedCachedInputTokens = responseStats.reportedCachedInputTokens ?? 0n;
       estimatedOutputTokens = responseStats.reportedOutputTokens ?? 0n;
-      const freshInputTokens = estimatedCachedInputTokens > 0n
-        ? BigInt(Math.max(0, Number(estimatedInputTokens) - Number(estimatedCachedInputTokens)))
-        : estimatedInputTokens;
       const pricing = requestBilling.tokenPricing ?? this.getSessionPricing(sellerPeerId, responseStats.service);
       const tokenCost = pricing
-        ? computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(estimatedCachedInputTokens), Number(responseStats.reportedCacheWriteInputTokens ?? 0n))
+        ? computeUsageCostUsdc({ inputTokens: estimatedInputTokens, cachedInputTokens: estimatedCachedInputTokens, outputTokens: estimatedOutputTokens, cacheWriteInputTokens: responseStats.reportedCacheWriteInputTokens }, pricing)
         : 0n;
       const unitCost = validateUnitNormalizedCost(unitBillingModel, requestBilling.context, responseStats.unitUsage);
       buyerEstimatedRequestCost = tokenCost + unitCost;
@@ -2180,18 +2177,12 @@ export class BuyerPaymentManager {
       estimatedOutputTokens = responseStats.reportedOutputTokens ?? 0n;
       const cachedInputTokens = responseStats.reportedCachedInputTokens ?? 0n;
       estimatedCachedInputTokens = cachedInputTokens;
-      // For cost estimation, reportedInputTokens is normalized to total logical
-      // input tokens (fresh + cached), so split fresh by subtracting cached.
-      const freshInputTokens = cachedInputTokens > 0n
-        ? BigInt(Math.max(0, Number(estimatedInputTokens) - Number(cachedInputTokens)))
-        : estimatedInputTokens;
       // Compute cost from reported tokens using service-specific pricing
       // (a worker's at the request's own pricing, as NeedAuth checks it).
       const pricing = (workerUsage ? requestBilling?.tokenPricing : undefined)
         ?? this.getSessionPricing(sellerPeerId, responseStats.service);
       if (pricing) {
-        const cost = computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(cachedInputTokens), Number(responseStats.reportedCacheWriteInputTokens ?? 0n));
-        buyerEstimatedRequestCost = cost;
+        buyerEstimatedRequestCost = computeUsageCostUsdc({ inputTokens: estimatedInputTokens, cachedInputTokens, outputTokens: estimatedOutputTokens, cacheWriteInputTokens: responseStats.reportedCacheWriteInputTokens }, pricing);
       } else if (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost > 0n) {
         // No local pricing available (e.g. after buyer restart before session pricing is restored).
         // Use seller's claimed cost for verifiedCost accumulation so _maxSignable can grow.

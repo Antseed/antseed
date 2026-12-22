@@ -3021,6 +3021,32 @@ test('model-only request applies a cached-input pricing reputation penalty', asy
   assert.equal(selectedPeerId, priced.peerId)
 })
 
+test('the cached-input penalty follows the prices of the tier a request reaches', async () => {
+  const seller = (id: string, reputation: number, pricing: object): PeerInfo => {
+    const peer = makePeer(id, ['openai'])
+    peer.reputationScore = reputation
+    peer.providerPricing = { openai: { defaults: BASE, services: { 'cache-model': { ...BASE, ...pricing } } } } as PeerInfo['providerPricing']
+    peer.providerServiceApiProtocols = { openai: { services: { 'cache-model': ['openai-chat-completions'] } } }
+    return peer
+  }
+  const BASE = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+  const tier = (cached: object) => ({ contextTiers: [{ aboveInputTokens: 1_000, ...BASE, ...cached }] })
+  const cached = { cachedInputUsdPerMillion: 0.1 }
+  const strong = seller('a', 90, tier(cached))
+  const steady = seller('b', 75, { ...cached, ...tier(cached) })
+  const proxy = makeBuyerProxyWithPeers([strong, steady], [strong, steady], permissiveRouter())
+  let selected = ''
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    selected = peer.peerId
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ ok: true })) }
+  }
+  const send = (content: string) => invokeProxy(proxy, makeProxyRequest({ body: { model: 'cache-model', messages: [{ role: 'user', content }] } }))
+  await send('Hi')
+  assert.equal(selected, steady.peerId)
+  await send('Hello there. '.repeat(2_000))
+  assert.equal(selected, strong.peerId)
+})
+
 test('model-only routing cuts a live DIFF service to 10% and excludes it under the trust minimum', async () => {
   const pricing = { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'diff-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } }
   const protocols: PeerInfo['providerServiceApiProtocols'] = { openai: { services: { 'diff-model': ['openai-chat-completions'] } } }
@@ -10318,9 +10344,14 @@ test('the proxy enforces buyer.maxPricing on context tiers and cache writes itse
   const tier = seller('a', 'openai', { 'kimi-k3': dearTier })
   const write = seller('b', 'openai', { 'kimi-k3': { ...base, cacheWriteUsdPerMillion: 10.5 } })
   const mixedCase = seller('c', 'OpenAI', { 'kimi-k3': dearTier })
+  // Two providers whose names differ only in case: the buyer is billed by the first.
+  const twoCases = seller('e', 'openai', { 'kimi-k3': base })
+  twoCases.providers = ['OpenAI', 'openai']
+  twoCases.providerPricing = { ...mixedCase.providerPricing, ...twoCases.providerPricing }
+  twoCases.providerServiceApiProtocols = { ...mixedCase.providerServiceApiProtocols, ...twoCases.providerServiceApiProtocols }
   // Within the caps, beside another service of the same seller that is not.
   const within = seller('d', 'openai', { 'kimi-k3': { ...base, cacheWriteUsdPerMillion: 10 }, 'glm-5.3': dearTier })
-  const peers = [tier, write, mixedCase, within]
+  const peers = [tier, write, mixedCase, twoCases, within]
   const baseOnlyRouter = { allowsPeerForPricing: () => true, onResult: () => {} }
   const proxy = makeBuyerProxyWithPeers(peers, peers, baseOnlyRouter, undefined, undefined, undefined, { maxPricing: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 } })
   const reached: string[] = []
@@ -10333,7 +10364,7 @@ test('the proxy enforces buyer.maxPricing on context tiers and cache writes itse
   for (let i = 0; i < 4; i += 1) assert.equal((await send()).statusCode, 200)
   assert.deepEqual([...new Set(reached)], [within.peerId])
   reached.length = 0
-  for (const peer of [tier, write, mixedCase]) assert.equal((await send({ 'x-antseed-pin-peer': peer.peerId })).statusCode, 502)
+  for (const peer of [tier, write, mixedCase, twoCases]) assert.equal((await send({ 'x-antseed-pin-peer': peer.peerId })).statusCode, 502)
   assert.deepEqual(reached, [])
   assert.equal((await send({ 'x-antseed-pin-peer': within.peerId })).statusCode, 200)
 })

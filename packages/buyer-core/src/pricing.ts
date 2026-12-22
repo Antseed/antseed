@@ -98,11 +98,10 @@ export function computeCostUsd(
   cacheWriteInputTokens = 0,
 ): number {
   const level = selectPricingLevel(pricing, freshInputTokens + cachedInputTokens);
-  let freshCost = freshInputTokens * level.inputUsdPerMillion;
-  if (level.cacheWriteUsdPerMillion !== undefined && cacheWriteInputTokens > 0) {
-    const writes = Math.min(cacheWriteInputTokens, freshInputTokens);
-    freshCost = (freshInputTokens - writes) * level.inputUsdPerMillion + writes * level.cacheWriteUsdPerMillion;
-  }
+  const writePrice = level.cacheWriteUsdPerMillion ?? level.inputUsdPerMillion;
+  // At one price they are not split, which could round the sum differently.
+  const writes = writePrice === level.inputUsdPerMillion ? 0 : Math.max(0, Math.min(cacheWriteInputTokens, freshInputTokens));
+  const freshCost = (freshInputTokens - writes) * level.inputUsdPerMillion + writes * writePrice;
   const cachedCost = cachedInputTokens * (level.cachedInputUsdPerMillion ?? level.inputUsdPerMillion);
   const outputCost = outputTokens * level.outputUsdPerMillion;
   return (freshCost + cachedCost + outputCost) / 1_000_000;

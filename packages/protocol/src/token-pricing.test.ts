@@ -37,6 +37,8 @@ describe('extendedTokenPricingProblems', () => {
     ['thresholds that do not ascend', { ...BASE, contextTiers: [TIER, TIER] }],
     ['a threshold of 0', { ...BASE, contextTiers: [{ ...TIER, aboveInputTokens: 0 }] }],
     ['a tier without an output price', { ...BASE, contextTiers: [{ aboveInputTokens: 1, inputUsdPerMillion: 6 }] }],
+    ['a base price that is free once signed as float32', { ...BASE, inputUsdPerMillion: 1e-50, outputUsdPerMillion: 0, contextTiers: [TIER] }],
+    ['a tier with neither an input nor an output price', { ...BASE, contextTiers: [{ aboveInputTokens: 1, inputUsdPerMillion: 0, outputUsdPerMillion: 0, cacheWriteUsdPerMillion: 2 }] }],
     ['a tier cached price above its input price', { ...BASE, contextTiers: [{ ...TIER, cachedInputUsdPerMillion: 7 }] }],
   ];
   for (const [name, pricing] of refused) {

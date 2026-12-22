@@ -376,3 +376,22 @@ test('a router\'s price limit judges every context tier, while the candidate car
   assert.deepEqual(sent.map((candidate) => candidate['serviceId']), ['flat'])
   assert.equal('highestPrices' in sent[0]!, false)
 })
+
+test('the cached-input penalty follows the prices of the tier a request reaches', () => {
+  const base = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+  const cached = { cachedInputUsdPerMillion: 0.1 }
+  const tier = (prices: object) => ({ contextTiers: [{ aboveInputTokens: 1_000, ...base, ...prices }] })
+  const seller = (id: string, prices: object) => ({ ...peer, peerId: id.repeat(40), providerPricing: { openai: { defaults: base, services: { 'model-a': { ...base, ...prices } } } } }) as unknown as PeerInfo
+  const long = { ...request, body: Buffer.from(JSON.stringify({ model: 'antseed', messages: [{ role: 'user', content: 'Hello there. '.repeat(2_000) }] })) }
+  // Trust 90, or 45 for a seller without the discount another one offers.
+  const allowed = (sent: SerializedHttpRequest, sellers: PeerInfo[]) =>
+    eligibleRouterCandidates(sent, sellers, [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, minTrustScore: 60 }, () => true).map((candidate) => candidate.peerId[0])
+  const always = seller('b', { ...cached, ...tier(cached) })
+  const longOnly = seller('c', tier(cached))
+  const shortOnly = seller('d', { ...cached, ...tier({}) })
+  const never = seller('e', {})
+  assert.deepEqual(allowed(request, [always, longOnly, shortOnly]), ['b', 'd'])
+  assert.deepEqual(allowed(long, [always, longOnly, shortOnly]), ['b', 'c'])
+  // Nobody discounts cache hits at this length, so nobody is marked down.
+  assert.deepEqual(allowed(long, [shortOnly, never]), ['d', 'e'])
+})

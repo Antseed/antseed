@@ -5,6 +5,7 @@ import { capabilityTopic, sellerTopics, topicToInfoHash } from "./dht-node.js";
 import type { PeerOffering } from "../types/capability.js";
 import type { DomainVerificationClaim, DomainVerificationMethod, GithubVerificationClaim, PeerMetadata, PeerVerifications, ProviderAnnouncement, ServiceCapabilities, ServiceHealth, ServicePerformance } from "./peer-metadata.js";
 import type { ProviderPricingMatrixEntry } from "@antseed/protocol/peer-pricing";
+import { announcedServicePricing } from "@antseed/buyer-core/pricing";
 import { METADATA_VERSION } from "./peer-metadata.js";
 import {
   MAX_DOMAIN_LENGTH,
@@ -331,12 +332,15 @@ export class PeerAnnouncer {
         const providerAnnouncement: ProviderAnnouncement = {
           provider: p.provider,
           services: p.services,
-          defaultPricing: pricing.defaults,
+          // Buyers read the JSON, which would keep digits the signature doesn't cover: announce what the seller bills.
+          defaultPricing: announcedServicePricing(pricing.defaults),
           maxConcurrency: p.maxConcurrency,
           currentLoad: this.loadMap.get(p.provider) ?? 0,
         };
         if (pricing.services) {
-          providerAnnouncement.servicePricing = pricing.services;
+          providerAnnouncement.servicePricing = Object.fromEntries(
+            Object.entries(pricing.services).map(([service, price]) => [service, announcedServicePricing(price)]),
+          );
         }
         const normalizedServiceCategories = this._normalizeServiceCategories(p.serviceCategories, p.services);
         if (normalizedServiceCategories) {
