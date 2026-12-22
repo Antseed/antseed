@@ -64,6 +64,8 @@ export interface AuthStore {
   listWorkspaces?(): WorkspaceSummary[]
   workspaceForKey?(keyId: string): WorkspaceSummary | null
   usageStats?(keyId: string, since?: number): { requests: number; spentUsdc: number }
+  /** Records that a member joined (they now have a sign-in method), if not already. */
+  markMemberJoined?(memberId: string): void
   /** Used by OIDC / Cloudflare Access domain auto-join; falls back to createInvite + consumeInvite. */
   createMember?(input: NewAuthMember): AuthMember
   createInvite?(input: {
