@@ -161,7 +161,7 @@ export function registerGatewayMemberCommands(gateway: Command): void {
     .action((idOrEmail: string, options: ConsoleLocationOptions & { expiresInHours?: number; json: boolean }, cmd: Command) => withGateway(cmd, ({ store, ctx, actor }) => {
       const target = requireMember(store, idOrEmail)
       const location = resolveConsoleLocation(store, options)
-      const created = resendInvite(ctx, actor, target.id, { expiresInHours: options.expiresInHours, createdBy: null }, credentialStore(store))
+      const created = resendInvite(ctx, actor, target.id, { expiresInHours: options.expiresInHours, createdBy: null }, credentialStore(store).credentialsFor)
       printInviteLink(created, location, options.json, `New invite for ${created.invite.label}`)
     }))
 
@@ -170,7 +170,7 @@ export function registerGatewayMemberCommands(gateway: Command): void {
     .argument('<member>', 'member id or email')
     .action((idOrEmail: string, _options: unknown, cmd: Command) => withGateway(cmd, ({ store, ctx, actor }) => {
       const target = requireMember(store, idOrEmail)
-      removeUnjoinedMember(ctx, actor, target.id, credentialStore(store))
+      removeUnjoinedMember(ctx, actor, target.id, credentialStore(store).credentialsFor)
       console.log(`Removed ${target.label} (${target.id}).`)
     }))
 
@@ -320,7 +320,7 @@ export function registerGatewayMemberCommands(gateway: Command): void {
     .argument('<member>', 'member id or email')
     .action((idOrEmail: string, _options: unknown, cmd: Command) => withGateway(cmd, ({ store, ctx, actor }) => {
       const target = requireMember(store, idOrEmail)
-      enableMember(ctx, actor, target.id, credentialStore(store))
+      enableMember(ctx, actor, target.id, credentialStore(store).credentialsFor)
       console.log(`Enabled ${target.label} (${target.id}).`)
     }))
 
