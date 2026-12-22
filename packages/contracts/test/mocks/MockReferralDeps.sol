@@ -5,7 +5,6 @@ import { IERC1271 } from "@openzeppelin/contracts/interfaces/IERC1271.sol";
 import { ECDSA } from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 
 import { IAntseedUsageAccounting } from "../../interfaces/IAntseedUsageAccounting.sol";
-import { IReferrerGate } from "../../interfaces/IReferrerGate.sol";
 
 /// @notice The slice of AntseedDeposits the referral contracts read, with setters.
 contract MockReferralDeposits {
@@ -42,10 +41,15 @@ contract MockReferralDeposits {
 ///         `addUsage` keeps buyer points summing to the epoch total, as the real
 ///         ledger does.
 contract MockReferralAccounting {
+    address public immutable emissionsGate;
     mapping(uint256 => uint256) public totalBuyerPointsByEpoch;
     mapping(uint256 => mapping(address => uint256)) public buyerPointsByEpoch;
     mapping(uint256 => mapping(address => uint256)) public sellerAgentIdByEpoch;
     mapping(uint256 => mapping(address => mapping(uint256 => uint256))) private _buyerAgentPoints;
+
+    constructor(address emissionsGate_) {
+        emissionsGate = emissionsGate_;
+    }
 
     function addUsage(uint256 epoch, address buyer, uint256 agentId, uint256 points) external {
         totalBuyerPointsByEpoch[epoch] += points;
@@ -69,31 +73,6 @@ contract MockReferralAccounting {
     {
         usage.points = _buyerAgentPoints[epoch][buyer][agentId];
         usage.weightedPoints = usage.points;
-    }
-}
-
-/// @notice Seller -> agent lookup standing in for the staking source.
-contract MockReferralAgentLookup {
-    mapping(address => uint256) public agentIdBySeller;
-
-    function setAgent(address seller, uint256 agentId) external {
-        agentIdBySeller[seller] = agentId;
-    }
-
-    function getAgentId(address seller) external view returns (uint256) {
-        return agentIdBySeller[seller];
-    }
-}
-
-contract AllowlistReferrerGate is IReferrerGate {
-    mapping(address => bool) public allowed;
-
-    function setAllowed(address referrer, bool value) external {
-        allowed[referrer] = value;
-    }
-
-    function isEligibleReferrer(address referrer) external view returns (bool) {
-        return allowed[referrer];
     }
 }
 

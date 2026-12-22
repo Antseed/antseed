@@ -28,10 +28,9 @@ import { TypedDataSigner } from "./mocks/TypedDataSigner.sol";
 ///         Channels, AntseedSellerRegistry as `registry.staking()` (agent
 ///         identity from ERC-8004 ownership), seller pools, usage accounting
 ///         with the points policy registry and the verification policy (1.5x
-///         at a verified seller), the emissions gate and ANTS. Covers every
-///         bind path (pre-operator, by operator, by signatures with an EOA or
-///         an ERC-1271 operator), real settlements at two sellers, every claim
-///         and stake entrypoint and the remainder settlement.
+///         at a verified seller), the emissions gate and ANTS. Covers pre-operator
+///         and ERC-1271 operator binds, real settlements at two sellers, every
+///         claim and stake entrypoint and the remainder settlement.
 contract AntseedReferralsIntegrationTest is TypedDataSigner {
     address constant KNOWN_ANTS_TOKEN = 0xa87EE81b2C0Bc659307ca2D9ffdC38514DD85263;
     uint256 constant GATE_GENESIS = 1_775_728_461;
@@ -70,6 +69,7 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
     uint256 constant SELLER2_PK = 0x5E2;
     uint256 constant OPERATOR_PK = 0x0BE4;
     uint256 constant WALLET_OWNER_PK = 0x5AFE;
+    uint256 constant REFERRER_PK = 0x4EFE44E4;
     address buyer;
     address seller1;
     address seller2;
@@ -77,7 +77,7 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
     uint256 agent1;
     /// @dev Unverified: buyer points equal the USDC spent.
     uint256 agent2;
-    address referrer = address(0x4EFE44E4);
+    address referrer = vm.addr(REFERRER_PK);
     address operator;
     address funder = address(0xF0D);
     address relayer = address(0x4E1A7);
@@ -133,12 +133,9 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
         accounting.setPointsPolicy(address(pointsPolicies));
 
         referralRegistry = new AntseedReferralRegistry(address(deposits), address(gate));
-        referrals = new AntseedReferrals(
-            address(gate), address(accounting), address(deposits), address(referralRegistry), address(pools)
-        );
+        referrals = new AntseedReferrals(address(accounting), address(referralRegistry), address(pools));
         gate.setMinter(REFERRALS_ID, address(referrals), 2_000, true);
         token.setTransferWhitelist(address(referrals), true);
-        referralRegistry.setDisqualifier(address(referrals), true);
 
         agent1 = _createSeller(SELLER1_PK);
         agent2 = _createSeller(SELLER2_PK);
@@ -456,36 +453,6 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
         assertEq(token.balanceOf(operator), half5);
     }
 
-    function test_endToEnd_bindByOperator() public {
-        _warpEpoch(5);
-        _fund(buyer, 40e6);
-        _setOperator(BUYER_PK, operator);
-
-        uint256 deadline = block.timestamp + 1 hours;
-        bytes memory sig = _buyerBindSig(BUYER_PK, deadline);
-        // Only the buyer's operator may submit.
-        vm.prank(relayer);
-        vm.expectRevert(IAntseedReferralRegistry.NotAuthorized.selector);
-        referralRegistry.bindByOperator(buyer, referrer, deadline, TERMS, sig);
-        vm.prank(operator);
-        referralRegistry.bindByOperator(buyer, referrer, deadline, TERMS, sig);
-        assertEq(referralRegistry.boundOperator(buyer), operator);
-
-        _spend(BUYER_PK, SELLER2_PK, keccak256("s1"), 6e6);
-        _warpEpoch(6);
-        _spend(BUYER_PK, SELLER1_PK, keccak256("s2"), 4e6);
-        _warpEpoch(8);
-
-        uint256 half = referrals.pendingRefereeReward(buyer, 5);
-        assertGt(half, 0);
-        vm.prank(operator);
-        assertEq(referrals.claimRefereeRewards(buyer, 5), half);
-        vm.prank(referrer);
-        (uint256 claimed,) = referrals.claimReferrerRewards(5, _one(buyer));
-        assertEq(claimed, half);
-        assertEq(token.balanceOf(buyer), 0);
-    }
-
     /// @notice A Safe or Coinbase Smart Wallet operator signs BindOperator
     ///         through ERC-1271, and is then paid as the buyer's operator.
     function test_endToEnd_bindWithSignaturesErc1271Operator() public {
@@ -506,7 +473,6 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
         bytes memory walletSig = _sign(WALLET_OWNER_PK, referralRegistry.domainSeparator(), opStruct);
         vm.prank(relayer);
         referralRegistry.bindWithSignatures(buyer, referrer, deadline, TERMS, buyerSig, walletSig);
-        assertEq(referralRegistry.boundOperator(buyer), address(wallet));
         assertEq(referralRegistry.operatorNonces(address(wallet)), 1);
 
         _spend(BUYER_PK, SELLER2_PK, keccak256("s1"), 6e6);
@@ -537,6 +503,35 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
         bytes memory bindSig = _buyerBindSig(BUYER_PK, deadline);
         vm.expectRevert(IAntseedReferralRegistry.BuyerAlreadyActive.selector);
         referralRegistry.bindPreOperator(buyer, referrer, deadline, TERMS, bindSig);
+    }
+
+    /// @notice The referrer opens its own channel after the bind and never takes an
+    ///         operator: it is a buyer wallet now, so only its half is refused.
+    function test_endToEnd_referrerThatStartsBuyingIsNotPaid() public {
+        _warpEpoch(5);
+        _fund(buyer, 40e6);
+        _bindPre(BUYER_PK);
+        _setOperator(BUYER_PK, operator);
+        _spend(BUYER_PK, SELLER1_PK, keccak256("s1"), 6e6);
+        _warpEpoch(6);
+        _spend(BUYER_PK, SELLER2_PK, keccak256("s2"), 7e6);
+        _fund(referrer, 5e6);
+        _spend(REFERRER_PK, SELLER2_PK, keccak256("r1"), 1e6);
+        assertEq(deposits.getOperator(referrer), address(0));
+        _warpEpoch(8);
+
+        vm.startPrank(referrer);
+        vm.expectRevert(IAntseedReferrals.NotRewardRecipient.selector);
+        referrals.claimReferrerRewards(5, _one(buyer));
+        vm.expectRevert(IAntseedReferrals.NotRewardRecipient.selector);
+        referrals.stakeReferrerRewards(5, _one(buyer), agent1, 4);
+        vm.stopPrank();
+
+        uint256 half = referrals.pendingRefereeReward(buyer, 5);
+        assertGt(half, 0);
+        vm.prank(operator);
+        assertEq(referrals.claimRefereeRewards(buyer, 5), half);
+        assertEq(token.balanceOf(referrer), 0);
     }
 
     function test_endToEnd_selfReferralFoundAtClaimPersists() public {

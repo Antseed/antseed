@@ -18,14 +18,6 @@ interface IAntseedReferrals {
 
     event SellerPoolsSet(address indexed sellerPools);
     event ReferralConfigSet(ReferralConfig config, uint256 fromEpoch);
-    event ReferralEpochFrozen(
-        uint256 indexed epoch,
-        uint256 maxBudget,
-        uint256 totalBuyerPoints,
-        uint256 effectiveBudget,
-        uint256 allocatedMax,
-        uint256 maxReferrerCap
-    );
     event ReferrerRewardClaimed(
         address indexed referrer,
         address indexed buyer,
@@ -54,10 +46,6 @@ interface IAntseedReferrals {
         uint256 qualifyingPoints,
         uint256 amount
     );
-    event SelfReferralEnforced(address indexed buyer, address indexed referrer, bool recorded);
-    event ReferralRemainderSettled(
-        uint256 indexed epoch, uint256 unallocatedAmount, uint256 burnedAmount, uint256 reserveAmount
-    );
 
     error InvalidAddress();
     error InvalidValue();
@@ -81,7 +69,6 @@ interface IAntseedReferrals {
         external
         returns (uint256 newPositionId, uint256 staked);
     function settleEpochRemainder(uint256 epoch) external returns (uint256 burnedAmount, uint256 reserveAmount);
-    function enforceSelfReferral(address buyer) external returns (bool disqualified);
 
     function configAt(uint256 epoch) external view returns (ReferralConfig memory);
     function qualifyingPoints(address buyer, uint256 epoch) external view returns (uint256);

@@ -10,7 +10,7 @@ import { AntseedDeposits } from "../payments/AntseedDeposits.sol";
 import { AntseedReferralRegistry } from "../rewards/AntseedReferralRegistry.sol";
 import { IAntseedReferralRegistry } from "../interfaces/IAntseedReferralRegistry.sol";
 import { MockUSDC } from "./mocks/MockUSDC.sol";
-import { AllowlistReferrerGate, MockERC1271Wallet } from "./mocks/MockReferralDeps.sol";
+import { MockERC1271Wallet } from "./mocks/MockReferralDeps.sol";
 import { TypedDataSigner } from "./mocks/TypedDataSigner.sol";
 
 contract AntseedReferralRegistryTest is TypedDataSigner {
@@ -133,8 +133,6 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
         assertEq(registry.domainSeparator(), _domainSeparator(block.chainid, address(registry)));
         assertEq(registry.BIND_BUYER_TYPEHASH(), BIND_BUYER_TYPEHASH);
         assertEq(registry.BIND_OPERATOR_TYPEHASH(), BIND_OPERATOR_TYPEHASH);
-        assertEq(registry.maxNewBuyersPerEpoch(), 0);
-        assertEq(address(registry.referrerGate()), address(0));
     }
 
     // ─── bindByOperator ──────────────────────────────────────────────
@@ -154,13 +152,8 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
         assertFalse(b.disqualified);
         assertEq(b.disqualifyReason, 0);
         assertEq(registry.referrerOf(buyer), referrer);
-        assertEq(registry.boundOperator(buyer), operator);
         assertEq(registry.buyerNonces(buyer), 1);
         assertEq(registry.operatorNonces(operator), 0);
-        // The velocity cap is off by default, so nothing is counted.
-        assertEq(registry.referrerEpochBindCount(4, referrer), 0);
-        assertEq(registry.boundBuyerCount(), 1);
-        assertEq(registry.boundBuyerAt(0), buyer);
     }
 
     function test_bindByOperator_onlyTheBuyersOperator() public {
@@ -178,7 +171,9 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
 
     function test_bindByOperator_rejectsWrongSigner() public {
         _setOperator(BUYER_PK, operator);
-        bytes memory sig = _buyerSig(OPERATOR_PK, referrer, 0, _deadline()); // operator signs as "buyer"
+        // The exact message, signed by the operator instead of the buyer.
+        bytes32 structHash = keccak256(abi.encode(BIND_BUYER_TYPEHASH, buyer, referrer, 0, _deadline(), TERMS));
+        bytes memory sig = _sign(OPERATOR_PK, registry.domainSeparator(), structHash);
         vm.prank(operator);
         vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
         registry.bindByOperator(buyer, referrer, _deadline(), TERMS, sig);
@@ -196,7 +191,6 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
         registry.bindWithSignatures(buyer, referrer, deadline, TERMS, buyerSig, opSig);
 
         assertEq(registry.referrerOf(buyer), referrer);
-        assertEq(registry.boundOperator(buyer), operator);
         assertEq(registry.operatorNonces(operator), 1);
         assertEq(registry.buyerNonces(buyer), 1);
     }
@@ -214,7 +208,10 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
         uint256 deadline = _deadline();
         bytes memory buyerSig = _buyerSig(BUYER_PK, referrer, 0, deadline);
 
-        bytes memory strangerSig = _operatorSig(0x57A, buyer, referrer, 0, deadline);
+        // The exact message, signed by a stranger instead of the operator.
+        bytes32 structHash =
+            keccak256(abi.encode(BIND_OPERATOR_TYPEHASH, buyer, operator, referrer, 0, deadline, TERMS));
+        bytes memory strangerSig = _sign(0x57A, registry.domainSeparator(), structHash);
         vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
         registry.bindWithSignatures(buyer, referrer, deadline, TERMS, buyerSig, strangerSig);
 
@@ -282,7 +279,6 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
         registry.bindWithSignatures(buyer, referrer, deadline, TERMS, buyerSig, walletSig);
 
         assertEq(registry.referrerOf(buyer), referrer);
-        assertEq(registry.boundOperator(buyer), address(wallet));
         assertEq(registry.operatorNonces(address(wallet)), 1);
         assertEq(registry.buyerNonces(buyer), 1);
     }
@@ -316,7 +312,6 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
         bytes memory sig = _buyerSig(BUYER_PK, referrer, 0, _deadline());
         vm.prank(address(wallet));
         registry.bindByOperator(buyer, referrer, _deadline(), TERMS, sig);
-        assertEq(registry.boundOperator(buyer), address(wallet));
     }
 
     // ─── bindPreOperator ─────────────────────────────────────────────
@@ -324,7 +319,6 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
     function test_bindPreOperator_bindsWithoutOperator() public {
         _bindPre(BUYER_PK, referrer);
         assertEq(registry.referrerOf(buyer), referrer);
-        assertEq(registry.boundOperator(buyer), address(0));
     }
 
     function test_bindPreOperator_refusesOnceAnOperatorExists() public {
@@ -557,140 +551,46 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
         assertEq(registry.referrerOf(buyer), referrer);
     }
 
-    // ─── Velocity cap ────────────────────────────────────────────────
-
-    function test_maxNewBuyersPerEpoch_capsEachReferrerPerEpoch() public {
-        registry.setMaxNewBuyersPerEpoch(2);
-        _bindPre(0x1001, referrer);
-        _bindPre(0x1002, referrer);
-
-        uint256 deadline = _deadline();
-        bytes memory sig = _buyerSig(0x1003, referrer, 0, deadline);
-        vm.expectRevert(IAntseedReferralRegistry.ReferrerEpochCapExceeded.selector);
-        registry.bindPreOperator(vm.addr(0x1003), referrer, deadline, TERMS, sig);
-
-        // Another referrer is not affected.
-        _bindPre(0x1004, address(0xA2));
-        assertEq(registry.referrerEpochBindCount(4, referrer), 2);
-
-        // The count resets next epoch.
-        _warpEpoch(5);
-        _bindPre(0x1003, referrer);
-        assertEq(registry.referrerEpochBindCount(5, referrer), 1);
-        assertEq(registry.getBinding(vm.addr(0x1003)).boundAtEpoch, 5);
-    }
-
-    function test_maxNewBuyersPerEpoch_zeroDisablesTheCap() public {
-        registry.setMaxNewBuyersPerEpoch(3);
-        registry.setMaxNewBuyersPerEpoch(0);
-        for (uint256 pk = 0x2001; pk < 0x2001 + 25; ++pk) {
-            _bindPre(pk, referrer);
-        }
-        // With the cap off, binds are not counted at all.
-        assertEq(registry.referrerEpochBindCount(4, referrer), 0);
-        assertEq(registry.boundBuyerCount(), 25);
-        assertEq(registry.boundBuyerAt(24), vm.addr(0x2001 + 24));
-    }
-
-    /// @notice P1-1: the default is off, so a griefer who binds throwaway
-    ///         buyers to a public referral link cannot lock real buyers out.
-    function test_maxNewBuyersPerEpoch_defaultOffSurvivesBindSpam() public {
-        assertEq(registry.maxNewBuyersPerEpoch(), 0);
-        // Throwaway keys, no deposit, submitted by anyone: past the old cap of 20.
-        for (uint256 pk = 0x3001; pk < 0x3001 + 40; ++pk) {
-            _bindPre(pk, referrer);
-        }
-        assertEq(registry.referrerEpochBindCount(4, referrer), 0);
-
-        // A real buyer following the same link still binds, in the same epoch.
-        _bindPre(BUYER_PK, referrer);
-        assertEq(registry.referrerOf(buyer), referrer);
-        assertEq(registry.getBinding(buyer).boundAtEpoch, 4);
-        assertEq(registry.boundBuyerCount(), 41);
-    }
-
-    function test_maxNewBuyersPerEpoch_countsFromZeroWhenEnabledMidEpoch() public {
-        for (uint256 pk = 0x7001; pk < 0x7001 + 5; ++pk) {
-            _bindPre(pk, referrer);
-        }
-        vm.expectEmit(false, false, false, true, address(registry));
-        emit IAntseedReferralRegistry.MaxNewBuyersPerEpochSet(2);
-        registry.setMaxNewBuyersPerEpoch(2);
-        // The five uncounted binds do not use up the new quota.
-        _bindPre(0x7101, referrer);
-        _bindPre(0x7102, referrer);
-        assertEq(registry.referrerEpochBindCount(4, referrer), 2);
-        uint256 deadline = _deadline();
-        bytes memory sig = _buyerSig(0x7103, referrer, 0, deadline);
-        vm.expectRevert(IAntseedReferralRegistry.ReferrerEpochCapExceeded.selector);
-        registry.bindPreOperator(vm.addr(0x7103), referrer, deadline, TERMS, sig);
-    }
-
-    // ─── Referrer gate ───────────────────────────────────────────────
-
-    function test_referrerGate_swapsEligibilityPolicy() public {
-        // Unset: anyone may refer.
-        _bindPre(0x5001, referrer);
-
-        AllowlistReferrerGate allowlist = new AllowlistReferrerGate();
-        vm.expectEmit(true, false, false, false, address(registry));
-        emit IAntseedReferralRegistry.ReferrerGateSet(address(allowlist));
-        registry.setReferrerGate(address(allowlist));
-
-        uint256 deadline = _deadline();
-        bytes memory sig = _buyerSig(0x5002, referrer, 0, deadline);
-        vm.expectRevert(IAntseedReferralRegistry.ReferrerNotEligible.selector);
-        registry.bindPreOperator(vm.addr(0x5002), referrer, deadline, TERMS, sig);
-
-        allowlist.setAllowed(referrer, true);
-        registry.bindPreOperator(vm.addr(0x5002), referrer, deadline, TERMS, sig);
-
-        // Back to open.
-        registry.setReferrerGate(address(0));
-        _bindPre(0x5003, address(0xA2));
-        assertEq(registry.referrerOf(vm.addr(0x5003)), address(0xA2));
-    }
-
-    function test_referrerGate_mustBeAContract() public {
-        vm.expectRevert(IAntseedReferralRegistry.InvalidAddress.selector);
-        registry.setReferrerGate(address(0xBEEF));
-    }
-
     // ─── Disqualification ────────────────────────────────────────────
 
-    function test_disqualify_onlyDisqualifierOrOwner() public {
-        _bindPre(BUYER_PK, referrer);
-        address disqualifier = address(0xD15);
-
-        vm.prank(disqualifier);
-        vm.expectRevert(IAntseedReferralRegistry.NotAuthorized.selector);
-        registry.disqualify(buyer, 1);
-
-        registry.setDisqualifier(disqualifier, true);
-        vm.expectEmit(true, true, true, true, address(registry));
-        emit IAntseedReferralRegistry.BindingDisqualified(buyer, referrer, 3, disqualifier);
-        vm.prank(disqualifier);
-        registry.disqualify(buyer, 3);
-        assertTrue(registry.isDisqualified(buyer));
-        assertEq(registry.getBinding(buyer).disqualifyReason, 3);
-
-        registry.setDisqualifier(disqualifier, false);
-        _bindPre(0x6001, referrer);
-        vm.prank(disqualifier);
-        vm.expectRevert(IAntseedReferralRegistry.NotAuthorized.selector);
-        registry.disqualify(vm.addr(0x6001), 1);
-    }
-
-    function test_disqualify_validatesInput() public {
-        vm.expectRevert(IAntseedReferralRegistry.InvalidAddress.selector);
-        registry.setDisqualifier(address(0), true);
-
+    function test_disqualify_ownerOnlyAndValidated() public {
         vm.expectRevert(IAntseedReferralRegistry.NotBound.selector);
         registry.disqualify(buyer, 1);
-
         _bindPre(BUYER_PK, referrer);
         vm.expectRevert(IAntseedReferralRegistry.InvalidValue.selector);
         registry.disqualify(buyer, 0);
+        vm.prank(relayer);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, relayer));
+        registry.disqualify(buyer, 3);
+
+        vm.expectEmit(true, true, true, true, address(registry));
+        emit IAntseedReferralRegistry.BindingDisqualified(buyer, referrer, 3, address(this));
+        registry.disqualify(buyer, 3);
+        assertTrue(registry.isDisqualified(buyer));
+    }
+
+    function test_enforceSelfReferral_anyoneRecordsOnlyARealOne() public {
+        assertFalse(registry.enforceSelfReferral(buyer)); // unbound
+        _bindPre(BUYER_PK, referrer);
+        _setOperator(BUYER_PK, operator);
+        // The referrer naming the buyer's operator, or the buyer, proves nothing.
+        _setOperator(REFERRER_PK, operator);
+        vm.prank(referrer);
+        assertFalse(registry.enforceSelfReferral(buyer));
+
+        vm.prank(operator);
+        deposits.transferOperator(buyer, referrer);
+        registry.pause(); // works while paused
+        vm.expectEmit(true, true, true, true, address(registry));
+        emit IAntseedReferralRegistry.BindingDisqualified(buyer, referrer, registry.REASON_SELF_REFERRAL(), relayer);
+        vm.prank(relayer);
+        assertTrue(registry.enforceSelfReferral(buyer));
+        assertFalse(registry.enforceSelfReferral(buyer)); // already recorded
+
+        // Moving the operator away does not undo it.
+        vm.prank(referrer);
+        deposits.transferOperator(buyer, operator);
+        assertTrue(registry.isDisqualified(buyer));
     }
 
     function test_disqualify_idempotentStickyAndWorksWhilePaused() public {
@@ -730,13 +630,9 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
     function test_adminFunctionsAreOwnerOnly() public {
         vm.startPrank(relayer);
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, relayer));
-        registry.setDisqualifier(relayer, true);
-        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, relayer));
-        registry.setReferrerGate(address(0));
-        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, relayer));
-        registry.setMaxNewBuyersPerEpoch(1);
-        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, relayer));
         registry.pause();
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, relayer));
+        registry.unpause();
         vm.stopPrank();
     }
 
@@ -752,14 +648,9 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
 
         // The new owner can disqualify; the old one no longer can.
         _bindPre(BUYER_PK, referrer);
-        vm.expectRevert(IAntseedReferralRegistry.NotAuthorized.selector);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, address(this)));
         registry.disqualify(buyer, 1);
         vm.prank(newOwner);
         registry.disqualify(buyer, 1);
-    }
-
-    function test_boundBuyerAt_outOfRangeReverts() public {
-        vm.expectRevert();
-        registry.boundBuyerAt(0);
     }
 }

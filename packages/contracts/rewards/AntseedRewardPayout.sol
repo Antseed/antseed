@@ -18,7 +18,6 @@ library AntseedRewardPayout {
     using SafeERC20 for IERC20;
 
     error InvalidAddress();
-    error InvalidValue();
 
     function mint(
         IAntseedEmissionsGate gate,
@@ -28,16 +27,12 @@ library AntseedRewardPayout {
         uint256 reserveAmount
     ) internal {
         if (claimableAmount != 0) gate.claim(epoch, recipient, claimableAmount);
-        if (reserveAmount != 0) gate.claim(epoch, emissionsReserve(gate), reserveAmount);
-    }
-
-    function emissionsReserve(IAntseedEmissionsGate gate) internal view returns (address reserve) {
-        reserve = gate.emissionsReserve();
-        if (reserve == address(0)) revert InvalidAddress();
+        if (reserveAmount != 0) gate.claim(epoch, gate.emissionsReserve(), reserveAmount);
     }
 
     /// @notice Mint to the calling controller, then stake the claimable part for `staker`.
-    ///         The reserve part goes to the emissions reserve as in `mint`.
+    ///         The reserve part goes to the emissions reserve as in `mint`. The caller
+    ///         passes a non-zero claimable amount and agent.
     function stake(
         IAntseedEmissionsGate gate,
         IAntseedSellerPools pools,
@@ -48,17 +43,9 @@ library AntseedRewardPayout {
         uint256 claimableAmount,
         uint256 reserveAmount
     ) internal returns (uint256 newPositionId) {
-        if (address(pools) == address(0) || staker == address(0) || stakeAgentId == 0) {
-            revert InvalidAddress();
-        }
-        // A zero stake would revert inside the pool after the reserve was minted;
-        // refuse it up front instead.
-        if (claimableAmount == 0) revert InvalidValue();
-
+        if (address(pools) == address(0)) revert InvalidAddress();
         // Approve the token the pool actually pulls: its pinned immutable.
         IERC20 token = pools.antsToken();
-        if (address(token) == address(0)) revert InvalidAddress();
-
         mint(gate, epoch, address(this), claimableAmount, reserveAmount);
 
         token.forceApprove(address(pools), claimableAmount);
