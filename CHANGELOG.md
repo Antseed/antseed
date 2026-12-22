@@ -12,7 +12,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- CLI: fixed the buyer proxy giving up too early on a seller because it read the output tokens an image or speech answer bills as text-generation time.
+- CLI: fixed the buyer proxy giving up too early on a seller because it read the output tokens an image or speech answer bills as text-generation time. Choosing a seller for such a request no longer counts text-generation time either.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 

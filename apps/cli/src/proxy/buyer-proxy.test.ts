@@ -8706,6 +8706,18 @@ test('a seller that usually takes 40 s for an image is not given up on, whatever
   assert.equal(sellerHealthOf(proxy, slow, clock.now()).failures, 0)
 })
 
+test('an image seller does not lose to a dearer one over the text speed it reports', async (t) => {
+  const { slow, proxy } = proxyWithImageSellers(t)
+  slow.providerServicePerformance = { openai: { services: { 'gpt-5': { requests: 300, successRate: 1, tokensPerSecondP50: 1 } } } }
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    attempts.push(peer.peerId)
+    return jsonResponse(request.requestId, 200, { created: 1, data: [{ b64_json: 'aW1hZ2U=' }], usage: IMAGE_USAGE })
+  }
+  await invokeProxy(proxy, imageRequest())
+  assert.deepEqual(attempts, [slow.peerId])
+})
+
 test('a streamed image is timed by its first frame, and its billed tokens give the seller no speed', async (t) => {
   const { clock, slow, proxy } = proxyWithImageSellers(t)
   const text = Buffer.from(`event: image_generation.completed\ndata: ${JSON.stringify({ type: 'image_generation.completed', b64_json: 'aW1hZ2U=', usage: IMAGE_USAGE })}\n\n`)

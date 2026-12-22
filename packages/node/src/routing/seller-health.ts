@@ -323,7 +323,13 @@ export function successProbability(stats: SellerHealthStats | null, prior = SELL
 }
 
 /** Size and delivery mode of the request being routed, for weighing price against time. */
-export type RouteRequestShape = { inputTokens: number; outputTokens: number; streamed?: boolean }
+export type RouteRequestShape = {
+  inputTokens: number
+  outputTokens: number
+  streamed?: boolean
+  /** An image or speech request: its output tokens are a billing figure and take no time of their own. */
+  media?: boolean
+}
 
 export type AdaptiveRouteInput = {
   peerId: string
@@ -445,7 +451,7 @@ export function scoreAdaptiveRoute(
   const fallbackSpeed = input.reported?.tokensPerSecondP50 ?? network.tokensPerSecond
   const ownTokensPerSecond = observedTokensPerSecond(stats, shape.streamed === true, fallbackSpeed)
   const tokensPerSecond = ownTokensPerSecond ?? fallbackSpeed
-  const expectedSeconds = firstTokenMs / 1000 + shape.outputTokens / Math.max(1, tokensPerSecond)
+  const expectedSeconds = firstTokenMs / 1000 + (shape.media ? 0 : shape.outputTokens / Math.max(1, tokensPerSecond))
     + (input.channelOpen === false ? NEW_RESERVE_SECONDS : 0)
   const expectedPriceUsd = finiteNonNegative(input.requestUsd)
     ? input.requestUsd
