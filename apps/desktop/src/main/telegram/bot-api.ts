@@ -210,7 +210,25 @@ export function createTelegramBotClient(token: string): TelegramBotClient {
   };
 }
 
-/** Telegram messages cap at 4096 chars; split on line boundaries when possible. */
+/** The code fence still open at the end of `text`, or null when every fence in it is closed. */
+function openCodeFence(text: string): { index: number; lang: string; lineComplete: boolean } | null {
+  const pieces = text.split('```');
+  if (pieces.length % 2 === 1) return null;
+  const code = pieces.at(-1)!;
+  const newline = code.indexOf('\n');
+  const lang = newline >= 0 ? code.slice(0, newline).trim() : '';
+  return {
+    index: text.length - code.length - 3,
+    lang: /^[\w+-]{1,32}$/.test(lang) ? lang : '',
+    lineComplete: newline >= 0,
+  };
+}
+
+/**
+ * Telegram messages cap at 4096 chars; split on line boundaries when possible.
+ * A code block that spans a split is opened again in the next message, so each
+ * message formats on its own and the code keeps its indentation.
+ */
 export function splitTelegramMessage(text: string, limit = 4096): string[] {
   const trimmed = text.trim();
   if (trimmed.length === 0) return [];
@@ -221,8 +239,22 @@ export function splitTelegramMessage(text: string, limit = 4096): string[] {
     let cut = rest.lastIndexOf('\n', limit);
     if (cut < limit / 2) cut = rest.lastIndexOf(' ', limit);
     if (cut < limit / 2) cut = limit;
+    let fence = openCodeFence(rest.slice(0, cut));
+    if (fence && !fence.lineComplete && fence.index > 0) {
+      // The block would only just open here: move all of it to the next message.
+      cut = fence.index;
+      fence = null;
+    }
     parts.push(rest.slice(0, cut).trimEnd());
-    rest = rest.slice(cut).trimStart();
+    rest = rest.slice(cut);
+    if (!fence) {
+      rest = rest.trimStart();
+    } else if (/^\s*```/.test(rest)) {
+      // Only the closing fence was left of the block.
+      rest = rest.replace(/^\s*```/, '').trimStart();
+    } else {
+      rest = `\`\`\`${fence.lang}\n${rest.replace(/^\n/, '')}`;
+    }
   }
   if (rest.length > 0) parts.push(rest);
   return parts;
