@@ -177,7 +177,7 @@ TEE attestations can only add to that:
 - **Its slot can't cut points.** Both of its lowest caps are 100% and it may not turn off other
   modules' bonuses, so a missing or expired attestation costs nothing.
 
-Bonuses add up, so the seller with 6 SAME services gets 137% with Full TEE, and with 1 DIFF 96% of
+Bonuses add up, so the seller with 6 verified models gets 137% with Full TEE, and with 1 DIFF 96% of
 that, about 131.5%. If the owner lets KBF's slot revoke bonuses, a DIFF turns the TEE bonus off too,
 and that seller stays at 96%. See [TEE attestations](/docs/model-verification#tee-attestations).
 

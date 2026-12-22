@@ -200,7 +200,7 @@ export function registerVerifierWatchCommand(verifier: Command): void {
     .command('watch')
     .description('keep auditing: every interval, run this auditor\'s assigned models and the reports from other auditors waiting for its confirmation, then submit the results and the TEE attestations of an auditor with the TEE role (unless --no-submit)')
     .option('--interval <minutes>', 'minutes between ticks', String(DEFAULT_WATCH_INTERVAL_MINUTES))
-    .option('--once', 'run one tick (run, then submit) and exit, e.g. from cron')
+    .option('--once', 'run one tick (run, submit, then the TEE attestations) and exit, e.g. from cron')
     .option('--no-submit', 'only audit: every tick runs run and nothing is signed or submitted, so no keystore password is needed; send the results with `antseed verifier submit` before the epoch ends')
     .option('--auditor <address>', 'auditor address to assign models for (default: verifier.auditor, verifier.keystore, or the data-dir identity)')
     .option('--keystore <path>', 'sign with this encrypted JSON keystore; the password is read from ANTSEED_KEYSTORE_PASSWORD or asked once at start')
