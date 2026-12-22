@@ -6325,9 +6325,11 @@ export class BuyerProxy {
         to: strategy.to,
         streamRequested: clientWantsStreaming,
         chatCacheControl: strategy.chatCacheControl,
-        // A text-only seller would reject the image now and on every later turn, so images need an announcement.
-        toolResultImages: findExactAdvertisedServiceOffer(selectedPeer, selectedRoutePlan.provider, latencyServiceId ?? '', true)
-          ?.capabilities?.inputs?.includes('image') === true,
+        // A text-only seller would reject the image now and on every later turn, so images need an announcement
+        // for exactly the routed service: another one's id may differ only by case.
+        toolResultImages: Object.entries(selectedPeer.providerServiceCapabilities ?? {})
+          .find(([provider]) => provider.toLowerCase() === selectedRoutePlan.provider)?.[1]
+          .services?.[latencyServiceId ?? '']?.inputs?.includes('image') === true,
       })
       if (!transformed) {
         res.writeHead(502, { 'content-type': 'text/plain' })

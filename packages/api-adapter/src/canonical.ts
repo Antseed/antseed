@@ -220,7 +220,7 @@ function toolParameters(parameters: unknown): Record<string, unknown> {
 export function withoutToolResultImages(request: CanonicalLlmRequest): CanonicalLlmRequest {
   return {
     ...request,
-    input: request.input.map((item) => (item.type === 'function_call_output' ? { ...item, parts: undefined } : item)),
+    input: request.input.map((item) => (item.type === 'function_call_output' && item.parts ? { ...item, parts: undefined } : item)),
   };
 }
 
@@ -942,8 +942,9 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
       // Non-message items (reasoning, web_search_call, ...) carry no renderable
       // text — dropping them avoids injecting empty user messages mid-history.
       // A user turn holding only an image is a message too.
-      const userImage = role === 'user' && content.some(carriesContent);
-      if (type !== 'message' && !userImage && textFromCanonicalContent(content).length === 0) continue;
+      if (type !== 'message' && !content.some((part) => (
+        part.type === 'text' ? part.text.length > 0 : role === 'user' && carriesContent(part)
+      ))) continue;
       const phase = role === 'assistant' ? normalizeResponseMessagePhase(msg.phase) : undefined;
       const turnReasoning = reasoning.take();
       request.input.push({ type: 'message', role, content, ...(phase ? { phase } : {}), ...(role === 'assistant' ? turnReasoning : {}) });
@@ -1375,6 +1376,7 @@ function renderCanonicalContentToOpenAIChat(
     }
     if (textOnly) continue;
     const url = imageUrlFromCanonicalPart(part);
+    // `detail` takes the same words here as in Responses, `original` included (openai/openai-openapi, `main`).
     if (url) rendered.push({ type: 'image_url', image_url: { url, ...(part.detail ? { detail: part.detail } : {}) } });
   }
   return rendered;
@@ -1417,22 +1419,11 @@ function imageUrlFromCanonicalPart(part: Extract<CanonicalContentPart, { type: '
 }
 
 function canonicalContentFromOpenAIChat(value: unknown): CanonicalContentPart[] {
-  if (typeof value === 'string') return value.length > 0 ? [{ type: 'text', text: value }] : [];
-  if (!Array.isArray(value)) return textFromContent(value).length > 0 ? [{ type: 'text', text: textFromContent(value) }] : [];
-  return value.flatMap((part): CanonicalContentPart[] => {
-    if (!part || typeof part !== 'object') return [];
-    const block = part as Record<string, unknown>;
-    if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
-    if (block.type === 'image_url' && block.image_url && typeof block.image_url === 'object') {
-      const { url, detail } = block.image_url as Record<string, unknown>;
-      return typeof url === 'string' ? [canonicalImageFromUrl(url, detail)] : [];
-    }
-    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url, block.detail)];
-    return [];
-  });
+  return canonicalContentFromOpenAIResponses(Array.isArray(value) ? value : textFromContent(value), true);
 }
 
-function canonicalContentFromOpenAIResponses(value: unknown): CanonicalContentPart[] {
+/** `chatImages` also reads Chat Completions' `image_url` parts, which nest the URL and detail in an object. */
+function canonicalContentFromOpenAIResponses(value: unknown, chatImages = false): CanonicalContentPart[] {
   if (typeof value === 'string') return value.length > 0 ? [{ type: 'text', text: value }] : [];
   if (!Array.isArray(value)) return [];
   return value.flatMap((part): CanonicalContentPart[] => {
@@ -1440,11 +1431,14 @@ function canonicalContentFromOpenAIResponses(value: unknown): CanonicalContentPa
     const block = part as Record<string, unknown>;
     if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
     if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url, block.detail)];
+    if (chatImages && block.type === 'image_url' && block.image_url && typeof block.image_url === 'object') {
+      const { url, detail } = block.image_url as Record<string, unknown>;
+      return typeof url === 'string' ? [canonicalImageFromUrl(url, detail)] : [];
+    }
     return [];
   });
 }
 
-/** `detail` is copied as the client wrote it: both OpenAI protocols use the same words. */
 function canonicalImageFromUrl(url: string, detail: unknown): CanonicalContentPart {
   const data = url.match(/^data:([^;,]+);base64,(.*)$/);
   return {

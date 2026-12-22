@@ -9896,22 +9896,38 @@ function chatAnswer(requestId: string) {
   })
 }
 
+const TOOL_IMAGE_BODY = JSON.stringify({
+  model: 'example-model',
+  max_tokens: 256,
+  messages: [
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'c1', name: 'snap', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: [
+      { type: 'text', text: 'Captured.' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } },
+    ] }] },
+  ],
+})
+
+test('a translated tool-result image follows the routed service, not one whose id differs only by case', async () => {
+  for (const [routed, other] of [[['text', 'image'], ['text']], [undefined, ['text', 'image']]] as const) {
+    const peer = chatOnlySeller('c')
+    peer.providerServiceApiProtocols = {
+      openai: { services: { 'Example-Model': ['openai-images'], 'example-model': ['openai-chat-completions'] } },
+    }
+    peer.providerServiceCapabilities = { openai: { services: {
+      'Example-Model': { inputs: [...other] },
+      ...(routed ? { 'example-model': { inputs: [...routed] } } : {}),
+    } } }
+    const sent = await bytesSentToPeer(peer, TOOL_IMAGE_BODY, '/v1/messages')
+    assert.equal(sent.includes('aW1hZ2U='), routed !== undefined, `routed ${JSON.stringify(routed)}: ${sent}`)
+  }
+})
+
 test('a translated tool-result image reaches only a seller that announces image input', async () => {
-  const raw = JSON.stringify({
-    model: 'example-model',
-    max_tokens: 256,
-    messages: [
-      { role: 'assistant', content: [{ type: 'tool_use', id: 'c1', name: 'snap', input: {} }] },
-      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: [
-        { type: 'text', text: 'Captured.' },
-        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } },
-      ] }] },
-    ],
-  })
   for (const [inputs, imageSent] of [[['text', 'image'], true], [['text'], false], [undefined, false]] as const) {
     const peer = chatOnlySeller('c')
     if (inputs) peer.providerServiceCapabilities = { openai: { services: { 'example-model': { inputs: [...inputs] } } } }
-    const sent = await bytesSentToPeer(peer, raw, '/v1/messages')
+    const sent = await bytesSentToPeer(peer, TOOL_IMAGE_BODY, '/v1/messages')
     assert.ok(sent.includes('Captured.'), sent)
     assert.equal(sent.includes('aW1hZ2U='), imageSent, `inputs ${JSON.stringify(inputs)}: ${sent}`)
   }
