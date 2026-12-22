@@ -324,6 +324,8 @@ export class SellerRequestHandler {
   private _aborted = false;
   /** Requests being served, which shutdown waits for. */
   private readonly _pendingRequests = new Set<Promise<void>>();
+  /** Wakes the requests waiting on a payment, so shutdown refuses them instead of waiting for them. */
+  private readonly _drainWakers = new Set<() => void>();
   /** Request bodies in memory on every connection: uploads still arriving and requests being served. */
   private readonly _inFlightRequestBytes: ByteBudget;
 
@@ -335,9 +337,10 @@ export class SellerRequestHandler {
     ));
   }
 
-  /** Refuse new requests and wait for the ones in flight; false when `timeoutMs` passed first, and those are then cut off. */
+  /** Refuse requests that have not started and wait for the ones being served; false when `timeoutMs` passed first, and those are then cut off. */
   async drain(timeoutMs: number): Promise<boolean> {
     this._draining = true;
+    for (const wake of this._drainWakers) wake();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const completed = await Promise.race([
@@ -349,6 +352,26 @@ export class SellerRequestHandler {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /** `wait`, for a request that has not started yet: cut short (undefined) once shutdown begins. */
+  private async _unlessDraining<T>(wait: Promise<T>): Promise<T | undefined> {
+    let wake!: () => void;
+    const drainStarted = new Promise<undefined>((resolve) => { wake = () => resolve(undefined); });
+    if (this._draining) wake();
+    this._drainWakers.add(wake);
+    try {
+      return await Promise.race([drainStarted, wait]);
+    } finally {
+      this._drainWakers.delete(wake);
+    }
+  }
+
+  private _refuseForShutdown(mux: ProxyMux, requestId: string): void {
+    this._sendJsonError(
+      mux, requestId, 503, 'seller_shutting_down',
+      'Seller is shutting down; retry with another peer', { 'retry-after': '2' },
+    );
   }
 
   /** Free provider control routes: no payment or metering, rate limited per buyer and remote address. */
@@ -855,8 +878,11 @@ export class SellerRequestHandler {
           // Drain any in-flight SpendingAuth processing (e.g. an on-chain top-up
           // that has queued later auths behind its per-buyer mutex) so we don't
           // 402 against a stale accepted cumulative.
-          await spm.waitForPendingAuths(buyerPeerId);
-          if (this._aborted) return;
+          await this._unlessDraining(spm.waitForPendingAuths(buyerPeerId));
+          if (this._draining) {
+            this._refuseForShutdown(mux, request.requestId);
+            return;
+          }
           // Re-read after the await — the session may have been evicted (timeout
           // checker, disconnect) while the on-chain top-up was confirming.
           const sendSessionExpired = (during: string): void => {
@@ -920,7 +946,11 @@ export class SellerRequestHandler {
             let ceiling = reserveMax;
             let caughtUp = true;
             while (caughtUp && spent > accepted) {
-              caughtUp = await spm.awaitAcceptedAtLeast(session.sessionId, spent, Math.max(0, deadline - Date.now()));
+              caughtUp = (await this._unlessDraining(spm.awaitAcceptedAtLeast(session.sessionId, spent, Math.max(0, deadline - Date.now())))) ?? false;
+              if (this._draining) {
+                this._refuseForShutdown(mux, request.requestId);
+                return;
+              }
               accepted = spm.getAcceptedCumulative(session.sessionId);
               spent = spm.getCumulativeSpend(session.sessionId);
               // Auths above the ceiling are parked until a top-up lands, and on
@@ -929,7 +959,11 @@ export class SellerRequestHandler {
               // a moment to apply instead of a 402 for spend the buyer signed.
               if (!caughtUp && spent > accepted && spent > ceiling && Date.now() < topUpDeadline) {
                 if (spm.isTopUpRunning(session.sessionId)) {
-                  await spm.waitForTopUp(session.sessionId, Math.max(0, topUpDeadline - Date.now()));
+                  await this._unlessDraining(spm.waitForTopUp(session.sessionId, Math.max(0, topUpDeadline - Date.now())));
+                  if (this._draining) {
+                    this._refuseForShutdown(mux, request.requestId);
+                    return;
+                  }
                 }
                 const raised = spm.getEffectiveReserveMax(session.sessionId);
                 if (raised > ceiling) {
@@ -972,9 +1006,13 @@ export class SellerRequestHandler {
             while (true) {
               const ceilingBefore = reserveMax;
               if (spm.isTopUpRunning(session.sessionId) || spm.isTopUpPendingFor(session.sessionId, spent)) {
-                topUpLanded = await spm.waitForTopUp(session.sessionId, Math.max(0, topUpDeadline - Date.now()), spent);
+                topUpLanded = (await this._unlessDraining(spm.waitForTopUp(session.sessionId, Math.max(0, topUpDeadline - Date.now()), spent))) ?? false;
               }
-              reserveMax = await spm.refreshReserveMaxFromChain(session.sessionId);
+              if (!this._draining) reserveMax = (await this._unlessDraining(spm.refreshReserveMaxFromChain(session.sessionId))) ?? reserveMax;
+              if (this._draining) {
+                this._refuseForShutdown(mux, request.requestId);
+                return;
+              }
               // The channel may have closed during the read: never admit work
               // on a channel that is gone, and judge the others on fresh counters.
               if (spm.getChannelByPeer(buyerPeerId)?.sessionId !== session.sessionId) {
@@ -1178,7 +1216,12 @@ export class SellerRequestHandler {
         // A close takes seconds on-chain (a disconnect, an exhausted channel).
         // Let it finish, then ask for a new channel: the buyer opens one and
         // retries this request, instead of the client getting an error.
-        if (await spm!.waitForClosingChannel(buyerPeerId, CLOSING_CHANNEL_WAIT_MS) && !spm!.hasSession(buyerPeerId)) {
+        const closed = await this._unlessDraining(spm!.waitForClosingChannel(buyerPeerId, CLOSING_CHANNEL_WAIT_MS));
+        if (this._draining) {
+          this._refuseForShutdown(mux, request.requestId);
+          return;
+        }
+        if (closed && !spm!.hasSession(buyerPeerId)) {
           mux.sendProxyResponse({
             requestId: request.requestId,
             statusCode: 402,
@@ -1541,10 +1584,7 @@ export class SellerRequestHandler {
     };
     mux.onProxyRequest(async (request: SerializedHttpRequest) => {
       if (this._draining) {
-        this._sendJsonError(
-          mux, request.requestId, 503, 'seller_shutting_down',
-          'Seller is shutting down; retry with another peer', { 'retry-after': '2' },
-        );
+        this._refuseForShutdown(mux, request.requestId);
         return;
       }
       // The body stays in memory until the response is sent, so it counts until then.

@@ -7,7 +7,7 @@ import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { MessageType } from '../src/types/protocol.js';
 import { PeerConnection } from '../src/p2p/connection-manager.js';
 
-function harness() {
+function harness(paymentOverrides: Record<string, unknown> = {}) {
   let finish!: () => void;
   let callbacks!: ProviderStreamCallbacks;
   const body = new TextEncoder().encode(JSON.stringify({ usage: { prompt_tokens: 2, completion_tokens: 3 } }));
@@ -33,6 +33,7 @@ function harness() {
     getAcceptedCumulative: () => 0n, getCumulativeSpend: () => 0n, getEffectiveReserveMax: () => 1_000_000n,
     waitForPendingAuths: async () => {}, isChannelBlocked: () => false, hasClosingChannel: () => false,
     beginBillableRequest: vi.fn(), endBillableRequest: vi.fn(), recordSpend,
+    ...paymentOverrides,
   };
   const handler = new SellerRequestHandler({
     identity: { peerId: 'a'.repeat(40) } as any, providers: [provider],
@@ -44,7 +45,7 @@ function harness() {
     type: MessageType.HttpRequest, messageId: 1,
     payload: encodeHttpRequest({ requestId, method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'model', stream: true })) }),
   });
-  return { provider, handler, send, frames, recordSpend, sendNeedAuth, finish: () => finish(), started: () => Boolean(finish) };
+  return { provider, payments: payments as Record<string, any>, handler, send, frames, recordSpend, sendNeedAuth, finish: () => finish(), started: () => Boolean(finish) };
 }
 
 describe('seller graceful shutdown', () => {
@@ -67,6 +68,23 @@ describe('seller graceful shutdown', () => {
     expect(state.sendNeedAuth).toHaveBeenCalledOnce();
     expect(state.provider.handleRequestStream).toHaveBeenCalledOnce();
     expect(state.frames).toHaveLength(3);
+  });
+
+  it('refuses at once a request still waiting for its payment, which the provider never saw', async () => {
+    const state = harness({
+      getAcceptedCumulative: () => 100n, getCumulativeSpend: () => 100n, getEffectiveReserveMax: () => 100n,
+      isTopUpRunning: () => true, waitForTopUp: vi.fn(() => new Promise(() => {})), refreshReserveMaxFromChain: vi.fn(),
+    });
+    state.send('parked');
+    await vi.waitFor(() => expect(state.payments.waitForTopUp).toHaveBeenCalled());
+
+    expect(await state.handler.drain(1000)).toBe(true);
+    expect(state.frames).toHaveLength(1);
+    const refused = decodeHttpResponse(decodeFrame(state.frames[0]!)!.message.payload);
+    expect(refused.statusCode).toBe(503);
+    expect(JSON.parse(new TextDecoder().decode(refused.body)).error.code).toBe('seller_shutting_down');
+    expect(state.payments.refreshReserveMaxFromChain).not.toHaveBeenCalled();
+    expect(state.provider.handleRequestStream).not.toHaveBeenCalled();
   });
 
   it('times out a stuck provider without allowing late frames or billing', async () => {

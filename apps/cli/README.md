@@ -342,7 +342,7 @@ For production sellers, prefer a dedicated Base JSON-RPC endpoint over public de
 
 On SIGINT or SIGTERM, and on a restart from the seller dashboard, the seller:
 
-1. stops advertising, answers new requests with 503 `seller_shutting_down`, and opens no new payment channel;
+1. stops advertising, opens no new payment channel, and answers new requests, and ones still waiting on a payment, with 503 `seller_shutting_down`;
 2. lets running requests finish;
 3. collects the final payment authorizations: up to 5 seconds for each connected buyer to sign, and longer for one already signed that waits for a top-up to be mined;
 4. sends what is still buffered, then closes connections and stops.
