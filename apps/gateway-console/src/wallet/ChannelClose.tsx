@@ -44,7 +44,7 @@ function CliFallback({ workspaceId, channel, step, operator, connected }: { work
   const workspace = useWorkspace(workspaceId)
   return (
     <div className="gc-stack gc-stack--tight">
-      <p className="gc-muted">This workspace's authorized wallet is the wallet the gateway holds. Connect it if you hold its key, or run on the gateway host (the workspace wallet pays the network fee in ETH):</p>
+      <p className="gc-muted">This workspace's authorized wallet is the wallet the gateway holds. Connect it if you hold its key, or run this on the gateway host, with the gateway's --data-dir and --config if it does not use the defaults (the workspace wallet pays the network fee in ETH):</p>
       <QueryView query={workspace}>
         {({ buyerIdentity }) => {
           const command = exitCommand(step, channel.channelId, buyerIdentity)

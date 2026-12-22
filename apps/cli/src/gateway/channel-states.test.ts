@@ -222,22 +222,23 @@ test('a retired row is not looked up on its seller\'s own contract, and an answe
   assert.deepEqual([states.get('c1')?.status, confirmed, asked], [0, true, [['c1'], [], []]])
 })
 
-test('says when the reserve of a channel with no record can still show up: until a read five minutes past its deadline', async () => {
+test('says that a reserve can still show up until a block past its deadline has no record of it', async () => {
   let now = NOW
-  let status = 0
-  const reader = new ChannelStateReader(async (_chain, ids) => new Map(ids.map((id) => [id, { ...OPEN, status }])), () => now)
-  const landing = async (row: string, deadline = NOW / 1000) => (await reader.read({ channels: [{ channelId: row, status: row, deadline }] }, CHAIN)).landing
-  assert.deepEqual([await landing('ghost'), await landing('active'), await landing('settled', 0)], [true, true, false])
-  now = NOW + 300_000 - 1
-  assert.deepEqual([await landing('ghost'), await landing('active')], [true, true])
-  // Past the five minutes, but what is known was read before it.
-  now += 2
-  assert.equal(await landing('ghost'), true)
-  now += 30_000
+  const deadline = NOW / 1000
+  let state: ChannelChainState = { ...OPEN, status: 0 }
+  const reader = new ChannelStateReader(async (_chain, ids) => new Map(ids.map((id) => [id, state])), () => now)
+  const landing = async (row: string, until = deadline) => (await reader.read({ channels: [{ channelId: row, status: row, deadline: until }] }, CHAIN)).landing
+  // Hours later by this clock, the RPC still answers from a block at the deadline, or does not say.
+  for (const blockTime of [undefined, deadline - 2, deadline]) {
+    now += 3_600_000
+    state = { ...state, ...(blockTime ? { blockTime } : {}) }
+    assert.deepEqual([await landing('ghost'), await landing('active'), await landing('settled', 0)], [true, true, false])
+  }
+  now += 30_001
+  state = { ...state, blockTime: deadline + 1 }
   assert.deepEqual([await landing('ghost'), await landing('active')], [false, false])
-  now = NOW
-  status = 1
-  reader.expire()
+  now += 30_001
+  state = OPEN
   assert.equal(await landing('ghost'), false)
 })
 

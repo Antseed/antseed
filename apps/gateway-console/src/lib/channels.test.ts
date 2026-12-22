@@ -26,12 +26,14 @@ describe('channelAction', () => {
     expect(channelAction(channel({ status: 'settled' }), false)).toBe('none')
   })
   it('offers no on-chain step on a contract that cannot return the reserve', () => {
-    const sellers = channel({ contract: undefined })
+    const sellers = channel({ contract: null })
     expect([channelAction(sellers, false), channelAction(sellers, true)]).toEqual(['cooperative', 'none'])
     expect(channelAction({ ...sellers, status: 'withdrawable' }, false)).toBe('none')
     expect(withdrawableSummary([{ ...sellers, status: 'withdrawable' }]).count).toBe(0)
-    // Not read from the chain yet: the dialog says so.
-    expect(channelAction({ ...sellers, settled: null }, true)).toBe('on-chain')
+    // Not read from the chain yet, or from an older gateway that does not name the contract: the check before signing decides.
+    const unknown = channel({ contract: undefined, status: 'withdrawable' })
+    expect([channelAction(unknown, false), withdrawableSummary([unknown]).count]).toEqual(['withdraw', 1])
+    expect(channelAction({ ...unknown, status: 'active', settled: null }, true)).toBe('on-chain')
   })
 })
 

@@ -9,8 +9,6 @@ import { inParts } from './console-api/handlers/wallet-chain.js'
 import { OPEN_STATUSES, record, type ChannelChainState } from './console-api/handlers/wallet-mapping.js'
 
 const READ_TTL_MS = 30_000
-/** How long after its deadline a reserve may still show up here: the block read can be older than this clock. */
-const RESERVE_LANDING_GRACE_SECS = 5 * 60
 /** A request waits this long for the chain, then gets the last known states. */
 const MAX_WAIT_MS = 3_000
 
@@ -40,7 +38,7 @@ export class ChannelStateReader {
   /**
    * The states of the channels in a `GET /_antseed/channels` body, reading
    * those with no current answer. `confirmed` is false while any has none;
-   * `landing` while a reserve can still show up for one with no record.
+   * `landing` until a block past its deadline has no record of one: only then can its reserve no longer show up.
    */
   async read(channelsBody: unknown, resolveChain: () => Promise<AntsChainConfig>): Promise<{ states: States; confirmed: boolean; landing: boolean }> {
     const at = this.now()
@@ -48,7 +46,8 @@ export class ChannelStateReader {
     const rows: Row[] = (Array.isArray(list) ? list : []).map(record).map((row) => ({
       id: String(row['channelId'] ?? row['sessionId'] ?? ''), seller: String(row['seller'] ?? ''), status: String(row['status']), deadline: Number(row['deadline'] ?? 0),
     })).filter((row) => row.id)
-    // Settled (2) and timed out (3) are final: never read again.
+    // Settled (2) and timed out (3) are final: never read again, or every refresh would read the whole history.
+    // A close on a block that is dropped later therefore stays until a restart.
     const isRead = ({ id, status }: Row): boolean => {
       const known = this.known.get(id)
       return known !== undefined && ((known.state?.status ?? 0) > 1 || (known.round === this.round && known.status === status && known.readAt >= at - READ_TTL_MS))
@@ -72,7 +71,7 @@ export class ChannelStateReader {
       confirmed &&= current
       const state = current ? known?.state : lastState(known, row)
       if (state) states.set(row.id, state)
-      landing ||= state?.status === 0 && row.deadline > 0 && known!.readAt <= (row.deadline + RESERVE_LANDING_GRACE_SECS) * 1000
+      landing ||= state?.status === 0 && row.deadline > 0 && !(state.blockTime! > row.deadline)
     }
     return { states, confirmed, landing }
   }

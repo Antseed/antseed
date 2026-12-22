@@ -5,7 +5,7 @@
  * read here: they come from the buyer's cached `GET /_antseed/balances`.
  */
 import { AntsContext, rewards, type AntsChainConfig, type RewardsView } from '@antseed/ants'
-import { multicallRead } from '@antseed/node/payments'
+import { MULTICALL3_ADDRESS, multicallRead } from '@antseed/node/payments'
 import { Contract, Interface, ZeroAddress, type AbstractProvider } from 'ethers'
 import { sharedChainProvider, type ChainRpcProvider } from '../../../proxy/chain-rpc.js'
 import type { ChannelChainState } from './wallet-mapping.js'
@@ -69,16 +69,24 @@ const CHANNELS_READ_IFACE = new Interface([
 
 const SELLER_FACADE_IFACE = new Interface(['function channelsAddress() view returns (address)'])
 
+const BLOCK_TIME = { target: MULTICALL3_ADDRESS, iface: new Interface(['function getCurrentBlockTimestamp() view returns (uint256)']), method: 'getCurrentBlockTimestamp' }
+
 async function readChannelsAt(provider: AbstractProvider, address: string, channelIds: string[], states: Map<string, ChannelChainState>, exits = true): Promise<void> {
-  const results = await multicallRead(provider, channelIds.map((channelId) => ({
+  // Between two reads of its block's time: where an RPC makes the batch split, one of them still shares the channel's
+  // block (while three calls fit in one), so the earlier one is never later than that block.
+  const results = await multicallRead(provider, [BLOCK_TIME, ...channelIds.flatMap((channelId) => [{
     target: address,
     iface: CHANNELS_READ_IFACE,
     method: 'channels',
     args: [channelId],
-  })))
-  results.forEach((result, index) => {
+  }, BLOCK_TIME])], { chunkSize: channelIds.length * 2 + 1 })
+  channelIds.forEach((channelId, index) => {
+    const [before, result, after] = results.slice(index * 2, index * 2 + 3)
     if (!result) return
-    states.set(channelIds[index]!, { ...(exits ? { contract: address } : {}), deposit: result[2] as bigint, settled: result[3] as bigint, closeRequestedAt: result[7] as bigint, status: Number(result[8]) })
+    states.set(channelId, {
+      contract: exits ? address : null, deposit: result[2] as bigint, settled: result[3] as bigint, closeRequestedAt: result[7] as bigint, status: Number(result[8]),
+      ...(before && after ? { blockTime: Math.min(Number(before[0]), Number(after[0])) } : {}),
+    })
   })
 }
 
@@ -93,7 +101,8 @@ export async function inParts<T>(channels: T[], read: (part: T[]) => Promise<voi
 type ChannelsChain = Pick<AntsChainConfig, 'evmChainId' | 'rpcUrl' | 'fallbackRpcUrls' | 'depositsContractAddress'>
 /** The registry can name a new contract, so it is asked again after this. */
 const CHANNELS_CONTRACT_TTL_MS = 10 * 60_000
-const channelsContracts = new Map<string, { address: string; until: number }>()
+/** Cleared when the browser asks for a fresh read. */
+export const channelsContracts = new Map<string, { address: string; until: number }>()
 
 /**
  * The channels contract the deposits contract accepts: only it can lock and release a wallet's funds, whatever
@@ -121,7 +130,7 @@ export async function channelsContract(chain: ChannelsChain, provider: AbstractP
  * live behind its seller's facade (`sellers`: channel id → seller address),
  * on the contract the facade names, as the desktop resolves it. When that
  * cannot be checked, the id is left out rather than reported as missing.
- * No `contract` for one found there: the deposits contract takes no release
+ * `contract` is null for one found there: the deposits contract takes no release
  * from it, so an exit there returns nothing.
  * `onRead` gets the records found on the contract in use before that lookup.
  */

@@ -131,6 +131,7 @@ test('buyer activity leaves out a retired channel on a seller\'s own contract, w
   })
   assert.match(output, /Active channels +\$1\.00 locked/)
   assert.deepEqual(output.match(/0x0{60}\d{4}/g), [id(1)])
+  assert.match(output, /\(only `close` closes this one\)/)
   assert.doesNotMatch(output, /could not be checked/)
 })
 

@@ -294,7 +294,7 @@ interface OnChainChannelState {
    * close, not settled — so rows must be dropped by on-chain status, never
    * shown as locked.
    */
-  status: Map<string, { status: number; closeRequestedAt: number }>
+  status: Map<string, { status: number; closeRequestedAt: number; contract?: string | null }>
 }
 
 async function readOnChainChannelState(config: AntseedConfig, rows: DaemonChannelRow[]): Promise<OnChainChannelState> {
@@ -315,7 +315,7 @@ async function readOnChainChannelState(config: AntseedConfig, rows: DaemonChanne
       // the seller never landed reserve() on-chain (or the channel predates a
       // Channels redeployment) — distinct from a failed read, where nothing
       // is recorded and the amount stays genuinely unknown.
-      state.status.set(row.channelId, { status: info.status, closeRequestedAt: Number(info.closeRequestedAt) })
+      state.status.set(row.channelId, { status: info.status, closeRequestedAt: Number(info.closeRequestedAt), contract: info.contract })
       if (info.status !== 1) continue // settled/timed-out: nothing is held any more
       const { deposit, settled } = info
       const signed = safeBigInt(row.cumulativeSigned)
@@ -503,8 +503,9 @@ export function registerBuyerActivityCommand(buyerCmd: Command): void {
             lockedAmount = `${formatUsd(entry.reserve)} locked ${chalk.dim(`(${formatUsd(entry.reserve - entry.recoverable)} signed, not settled)`)}`
           }
           console.log(`  ${name.padEnd(24)} ${effectiveStatus(row).padEnd(12)} ${lockedAmount}`)
-          // The seller is not asked to close a session the buyer retired.
-          console.log(chalk.dim(`    ${row.channelId}${isCurrentChannelStatus(row.status) ? '' : '  (only `request-close` closes this one)'}`))
+          // An on-chain close cannot return the reserve from a contract only the seller names, and the seller is not asked to close a session the buyer retired.
+          const only = onChainStatus.get(row.channelId)?.contract === null ? 'close' : isCurrentChannelStatus(row.status) ? null : 'request-close'
+          console.log(chalk.dim(`    ${row.channelId}${only ? `  (only \`${only}\` closes this one)` : ''}`))
         }
         if (activeRows.length > MAX_CHANNEL_ROWS) {
           console.log(chalk.dim(`  … ${activeRows.length - MAX_CHANNEL_ROWS} more — see \`antseed buyer activity --json\``))

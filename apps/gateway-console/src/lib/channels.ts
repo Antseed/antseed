@@ -20,9 +20,9 @@ export function isOpenChannel(channel: Pick<Channel, 'status'>): boolean {
   return channel.status === 'active' || channel.status === 'open' || channel.status === 'closing' || channel.status === 'withdrawable'
 }
 
-/** Read on a contract that cannot return the reserve (one only its seller names), a channel has no on-chain close. */
-export function canExitOnChain(channel: Pick<Channel, 'settled' | 'contract'>): boolean {
-  return channel.settled === null || channel.contract !== undefined
+/** Not on a contract that only its seller names, which cannot return the reserve. Where that is not known, the check before signing decides. */
+export function canExitOnChain(channel: Pick<Channel, 'contract'>): boolean {
+  return channel.contract !== null
 }
 
 /**
@@ -116,7 +116,7 @@ export function pendingSpend(channels: Channel[]): number {
 
 /** Whether these are all the channels behind the wallet's reserve, as of the same moment: the deposits contract reserves what they hold. */
 export function addsUpTo(channels: Channel[], reserved: Usdc): boolean {
-  const held = channels.filter((channel) => isOpenChannel(channel) && channel.contract).reduce((sum, channel) => sum + heldOnChain(channel), 0)
+  const held = channels.filter((channel) => isOpenChannel(channel) && channel.settled !== null && channel.contract !== null).reduce((sum, channel) => sum + heldOnChain(channel), 0)
   return Math.round(held * 1e6) === Math.round(usdcToNumber(reserved) * 1e6)
 }
 

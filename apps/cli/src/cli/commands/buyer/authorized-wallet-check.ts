@@ -1,5 +1,5 @@
 import { ZeroAddress } from 'ethers';
-import type { DepositsClient } from '@antseed/node';
+import { DEFAULT_BUYER_IDENTITY, type DepositsClient } from '@antseed/node';
 
 /**
  * Closing a channel on chain and withdrawing deposits only accept the buyer's
@@ -18,8 +18,10 @@ export async function assertBuyerIsAuthorizedWallet(
   if (authorized.toLowerCase() === ZeroAddress) {
     throw new Error(
       `No authorized wallet is set for ${buyer}, and only the authorized wallet can ${action}. `
-      + `Run \`antseed buyer set-authorized-wallet --self${identity ? ` --identity ${identity}` : ''}\` to authorize the buyer wallet `
-      + '(it needs a little ETH on Base for the network fee), then try again.',
+      + (identity && identity !== DEFAULT_BUYER_IDENTITY
+        ? `Authorize a separate wallet in the Gateway Console, under Wallet & Funding, and ${action} there with it.`
+        : 'Run `antseed buyer set-authorized-wallet --self` to authorize the buyer wallet '
+          + '(it needs a little ETH on Base for the network fee), then try again.'),
     );
   }
   throw new Error(

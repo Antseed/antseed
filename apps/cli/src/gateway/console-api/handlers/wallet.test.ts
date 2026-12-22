@@ -16,6 +16,7 @@ import {
   type FakeBuyer,
 } from './network-test-helpers.js'
 import { registerWalletRoutes, type WalletRouteOverrides } from './wallet.js'
+import { channelsContracts } from './wallet-chain.js'
 import { buildCardLink, cardAmountString, cardLinkMessage, DEFAULT_ANTSEED_PAY_URL } from './wallet-card-link.js'
 import { applyChannelChainState, baseUnitsToUsdc, chainInfo, decimalUsdc, mapBalances, mapChannel, mapDepositWatch, type ChannelChainState } from './wallet-mapping.js'
 
@@ -335,7 +336,9 @@ test('GET channels lists a channel the buyer retired while the chain holds it op
     [['0xchannel', 'active', '5.000000', true, undefined], ['0xold', 'active', '1.000000', false, OPERATOR]])
   states.set('0xold', { status: 1, deposit: 1_000_000n, settled: 0n, closeRequestedAt: 1_600_000_000n })
   now += 1_000
+  channelsContracts.set('any', { address: '0x', until: Infinity })
   const after = (await listChannels(router, '/workspaces/ws_team/channels?fresh=1')).body
+  assert.equal(channelsContracts.size, 0, 'a fresh read asks again which contract the deposits contract accepts')
   assert.equal(after[1]?.status, 'withdrawable')
 })
 

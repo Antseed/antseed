@@ -132,8 +132,10 @@ export interface ChannelChainState {
   deposit: bigint
   settled: bigint
   closeRequestedAt: bigint
-  /** The channels contract it was read on, if an exit there returns the reserve. */
-  contract?: string
+  /** The channels contract it was read on, or null when an exit there does not return the reserve (one only its seller names). */
+  contract?: string | null
+  /** The time of the block it was read at, or a little before; absent when not known. */
+  blockTime?: number
 }
 
 /** A channel with one of these holds funds, and a buyer row with one is still in use. */
@@ -165,7 +167,7 @@ export function applyChannelChainState(channel: Channel, state: ChannelChainStat
   const open = state.status === 1
   return {
     ...channel,
-    ...(state.contract ? { contract: state.contract } : {}),
+    ...(state.contract !== undefined ? { contract: state.contract } : {}),
     status,
     reserved: open ? baseUnitsToUsdc(state.deposit) : '0.000000',
     canCooperativeClose: channel.canCooperativeClose && open && state.closeRequestedAt === 0n,

@@ -387,7 +387,9 @@ test('channels request-close and withdraw --identity exit with that identity\'s 
   assert.deepEqual([await signer(requestClose.mock.calls[0]!), await signer(withdraw.mock.calls[0]!)], [team, team]);
 
   const printed = await runFailing(context, () => run('request-close', 0n, NO_AUTHORIZED_WALLET));
-  assert.match(printed, /set-authorized-wallet --self --identity team-a/);
+  // Not the advice to fund the workspace's signing key and hand it the deposits.
+  assert.match(printed, /Authorize a separate wallet in the Gateway Console/);
+  assert.doesNotMatch(printed, /--self/);
 });
 
 test('channels request-close when another wallet is authorized names it and sends nothing', async (context) => {
