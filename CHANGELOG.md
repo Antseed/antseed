@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Sellers and buyers (`@antseed/buyer-core`, used by `@antseed/node`, the CLI, the desktop and the web SDK): a transaction that was mined is no longer reported as dropped or replaced because one RPC node did not have its receipt yet. A seller could fail a channel reserve or close that had landed on chain. A transaction now counts as dropped only when two checks in a row, about 10 seconds apart, find its nonce used and no receipt, so one that really was dropped is reported about 10 seconds later than before.
+- Sellers and buyers (`@antseed/buyer-core`, through `@antseed/node` and the CLI): a transaction that was mined is no longer reported as dropped or replaced because one RPC node did not have its receipt yet. A seller could fail a channel reserve or close that had landed on chain. A transaction now counts as dropped only when two checks in a row, about 10 seconds apart, find its nonce used and no receipt, so one that really was dropped is reported about 10 seconds later than before.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 

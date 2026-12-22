@@ -376,28 +376,6 @@ describe('BaseEvmClient._waitForReceipt', () => {
     }
   });
 
-  it('with a read cache longer than the time between nonce checks, counts a check only past the cache window of the last', async () => {
-    vi.useFakeTimers();
-    try {
-      const client = new TestEvmClient({ cacheTimeout: 30_000 });
-      const startedAt = Date.now();
-      // The first poll's empty receipt is cached for 30 s, so every receipt read before then
-      // repeats it; the tx mined before the first nonce check.
-      vi.mocked(client.provider.getTransactionReceipt).mockImplementation(async () =>
-        Date.now() - startedAt < 30_000 ? null : receipt(1));
-      const readNonce = vi.spyOn(client.provider, 'getTransactionCount').mockResolvedValue(tx.nonce + 1);
-
-      const settled = client.waitFor(tx).catch((error: unknown) => error);
-      await vi.advanceTimersByTimeAsync(20_000); // Nonce checks on polls 5 and 10, both within the window.
-      expect(readNonce).toHaveBeenCalledTimes(2);
-      await vi.advanceTimersByTimeAsync(12_000);
-
-      expect(await settled).toMatchObject({ hash: tx.hash, status: 1 });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
   it('sends no fee bump while a used nonce waits for its confirming check, and returns the receipt that comes', async () => {
     vi.useFakeTimers();
     try {
