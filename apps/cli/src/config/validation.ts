@@ -8,14 +8,13 @@ import type {
   SellerProviderConfig,
   TokenPricingUsdPerMillion,
 } from './types.js';
-import { FREE_TIER_MOVED_CONVERSATIONS_MODES, MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, validateFreeTierStakeTiers, VIDEO_DOWNLOAD_HARD_MAX_BYTES } from '@antseed/node';
+import { FREE_TIER_MOVED_CONVERSATIONS_MODES, isReasoningEffort, MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, validateFreeTierStakeTiers, VIDEO_DOWNLOAD_HARD_MAX_BYTES } from '@antseed/node';
 import { validateServiceMetadata } from './service-metadata.js';
 import { parseHostPort } from './public-address.js';
 import { appendVerifierConfigErrors } from '../verifier/config-schema.js';
 import { sellerAlertsErrors } from './seller-alerts.js';
 import { ALIAS_MAP_KEY, configUnitPricingProblems, environmentUnitPricing, startProblemsAdded, unpricedServices, type UnpricedService } from './seller-start.js';
 import { canonicalModelKey } from '@antseed/node/model-identity';
-import { isReasoningEffortSetting } from '../proxy/default-reasoning-effort.js';
 
 const BUYER_PEER_ID_PATTERN = /^(0x)?[0-9a-fA-F]{40}$/;
 
@@ -457,7 +456,7 @@ function validateBuyerReasoningEffort(reasoningEffort: unknown, errors: string[]
     errors.push('buyer.reasoningEffort must be an object with "default" and "models"');
     return;
   }
-  if (!isReasoningEffortSetting(reasoningEffort['default'])) {
+  if (!isReasoningEffort(reasoningEffort['default'])) {
     errors.push(`buyer.reasoningEffort.default ${REASONING_EFFORT_VALUE_RULE}`);
   }
   const models = reasoningEffort['models'];
@@ -471,7 +470,7 @@ function validateBuyerReasoningEffort(reasoningEffort: unknown, errors: string[]
       errors.push('buyer.reasoningEffort.models has an empty model id');
       continue;
     }
-    if (!isReasoningEffortSetting(level)) {
+    if (!isReasoningEffort(level)) {
       errors.push(`buyer.reasoningEffort.models.${model} ${REASONING_EFFORT_VALUE_RULE}`);
     }
     const key = canonicalModelKey(model);

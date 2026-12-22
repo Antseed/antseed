@@ -14,26 +14,24 @@ const EFFORT_REQUEST_PATHS: ReadonlyMap<string, ServiceApiProtocol> = new Map([
   ['/v1/chat/completions', 'openai-chat-completions'],
   ['/v1/responses', 'openai-responses'],
 ])
-/** Seller formats an added effort survives into. Add 'anthropic-messages' when translation carries it. */
+/** Seller formats that get an added effort. Not Anthropic Messages, where thinking has its own switch. */
 const EFFORT_TARGET_PROTOCOLS: ReadonlySet<string> = new Set(['openai-chat-completions', 'openai-responses'])
 /** Top-level request fields that mean the client made its own reasoning choice. */
 const CLIENT_REASONING_KEYS: readonly string[] = [
   'reasoning_effort', 'thinking', 'enable_thinking', 'thinking_budget', 'thinking_config', 'include_reasoning', 'think',
 ]
-/** Fields of a `chat_template_kwargs` object that mean the same. */
-const CLIENT_TEMPLATE_REASONING_KEYS: readonly string[] = ['enable_thinking', 'thinking']
+/** Fields inside a top-level object that mean the same. */
+const CLIENT_NESTED_REASONING_KEYS: Readonly<Record<string, readonly string[]>> = {
+  chat_template_kwargs: ['enable_thinking', 'thinking'],
+  venice_parameters: ['disable_thinking'],
+}
 
 export function isReasoningEffortOff(value: string): boolean {
   return value.toLowerCase() === REASONING_EFFORT_OFF
 }
 
-/** A valid setting or header value: "off" in any letter case, or a protocol reasoning effort label. */
-export function isReasoningEffortSetting(value: unknown): value is string {
-  return typeof value === 'string' && (isReasoningEffortOff(value) || isReasoningEffort(value))
-}
-
 function levelOrNull(value: string): string | null {
-  return isReasoningEffortSetting(value) && !isReasoningEffortOff(value) ? value : null
+  return isReasoningEffort(value) && !isReasoningEffortOff(value) ? value : null
 }
 
 /**
@@ -68,8 +66,10 @@ function hasOwn(obj: Record<string, unknown>, key: string): boolean {
 
 function clientChoseReasoning(body: Record<string, unknown>): boolean {
   if (CLIENT_REASONING_KEYS.some((key) => hasOwn(body, key))) return true
-  const kwargs = body['chat_template_kwargs']
-  return isPlainObject(kwargs) && CLIENT_TEMPLATE_REASONING_KEYS.some((key) => hasOwn(kwargs, key))
+  return Object.entries(CLIENT_NESTED_REASONING_KEYS).some(([field, keys]) => {
+    const nested = body[field]
+    return isPlainObject(nested) && keys.some((key) => hasOwn(nested, key))
+  })
 }
 
 /**

@@ -5,7 +5,6 @@ import type { BuyerReasoningEffortConfig } from '../config/types.js'
 import type { ServiceApiProtocol } from './service-api-adapter.js'
 import {
   applyDefaultReasoningEffort,
-  isReasoningEffortSetting,
   type DefaultReasoningEffortInput,
 } from './default-reasoning-effort.js'
 
@@ -116,6 +115,7 @@ test('leaves a request that carries another reasoning control untouched', () => 
     { think: false },
     { chat_template_kwargs: { enable_thinking: false } },
     { chat_template_kwargs: { thinking: false } },
+    { venice_parameters: { disable_thinking: true } },
   ]
   for (const extra of controls) {
     for (const protocol of ['openai-chat-completions', 'openai-responses'] as const) {
@@ -218,28 +218,4 @@ test('a body that parses but cannot be written again is returned as is', () => {
   const depth = 20_000
   const raw = `{"model":"model-a","messages":[],"metadata":${'{"a":'.repeat(depth)}1${'}'.repeat(depth)}}`
   assertUntouched({ ...input({}), request: request(null, raw) })
-})
-
-test('isReasoningEffortSetting accepts off and visible ASCII labels only', () => {
-  const cases: Array<[unknown, boolean]> = [
-    ['low', true],
-    ['xhigh', true],
-    ['off', true],
-    ['OFF', true],
-    ['effort-2.5', true],
-    ['x'.repeat(64), true],
-    ['x'.repeat(65), false],
-    ['', false],
-    ['has space', false],
-    ['tab\there', false],
-    ['new\nline', false],
-    ['bell\u0007', false],
-    ['zero\u200bwidth', false],
-    ['\u81ea\u52d5', false],
-    [42, false],
-    [null, false],
-  ]
-  for (const [value, expected] of cases) {
-    assert.equal(isReasoningEffortSetting(value), expected, JSON.stringify(value))
-  }
 })
