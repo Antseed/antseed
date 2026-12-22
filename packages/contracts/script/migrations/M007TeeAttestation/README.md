@@ -83,8 +83,9 @@ revoked. Refused before anything is sent:
   `TEE_AUDITORS`. It sets the whole mask, so include the roles the auditor already has.
 - **Releases, before the first attestations and in this order:** `@antseed/antseed-verifier` with the image digest in its
   node claim, then Node and CLI releases that pin that version and carry the generated module address. Until an auditor
-  and its running buyer use them, `tee attest` reports nothing. Buyers need no release for M007 beyond the one M006's
-  manual step 4 asks for: they read the registry's combined multiplier.
+  and its running buyer use them, `tee attest` can't report NODE or FULL_STACK; a check that clearly fails can still
+  report NONE. Buyers need no release for M007 beyond the one M006's manual step 4 asks for: they read the registry's
+  combined multiplier.
 - **Points:** the bonus applies to settlements once the V2 points policy is active (M006's manual step 4).
 - **Pause:** `verificationRegistry.setModuleEnabled(1, false)`. Live attestations give their bonus again
   when it is re-enabled.
