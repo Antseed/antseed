@@ -171,15 +171,19 @@ export function estimateChatAnswerUsage(requestBody: Uint8Array, responseBody: U
   };
 }
 
-/** Whether `body`, all the seller sent, is a stream that reported it failed and no usage: `usageForBilling` bills nothing for it. */
-export function failedStreamOwesNothing(body: Uint8Array): boolean {
+/** Whether `body`, all the seller sent, is a stream that reported it failed. */
+export function streamReportedFailure(body: Uint8Array): boolean {
   if (parseJsonObject(body)) return false;
-  const usage = parseResponseUsage(body);
-  if (usage.inputTokens + usage.outputTokens > 0) return false;
   for (const event of readStreamEvents(decoder.decode(body))) {
     if (reportsFailure(event)) return true;
   }
   return false;
+}
+
+/** Whether `body`, all the seller sent, is a stream that reported it failed and no usage: `usageForBilling` bills nothing for it. */
+export function failedStreamOwesNothing(body: Uint8Array): boolean {
+  const usage = parseResponseUsage(body);
+  return usage.inputTokens + usage.outputTokens === 0 && streamReportedFailure(body);
 }
 
 /**

@@ -37,7 +37,7 @@ import { debugLog, debugWarn } from './debug.js';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
 import { parseResponseUsage } from './response-usage.js';
-import { failedStreamOwesNothing, usageForBilling } from './estimated-usage.js';
+import { failedStreamOwesNothing, streamReportedFailure, usageForBilling } from './estimated-usage.js';
 import { computeCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
@@ -1237,8 +1237,10 @@ export class BuyerPaymentNegotiator {
     if (unitBilling && requestId) {
       this._bpm.recordObservedUnitUsage(requestId, unitBilling.usage);
     }
-    // Tokens are priced by the bytes the seller prices them by: a live stream's `response` lacks its first frame.
-    const sent = sentBody ? { ...response, body: sentBody } : response;
+    // A live stream's first frame, which `response` lacks, adds to the price only if the stream did not fail.
+    const tokenBody = unitBilling ? undefined : sentBody;
+    const owesNothing = tokenBody !== undefined && failedStreamOwesNothing(tokenBody);
+    const sent = tokenBody && (owesNothing || !streamReportedFailure(tokenBody)) ? { ...response, body: tokenBody } : response;
     const usage = unitBilling?.tokenUsage
       ?? (requestBody ? usageForBilling(requestBody, sent).usage : parseResponseUsage(sent.body));
     const pricing = billingEntry?.tokenPricing
@@ -1254,7 +1256,7 @@ export class BuyerPaymentNegotiator {
     // What the seller may charge for this response, with its NeedAuth or
     // through the buyer's own signing before a close. An error answer, or a stream that
     // failed with no usage, is not a delivered response: nothing is owed for it, either way.
-    const delivered = response.statusCode < 400 && !(sentBody && !unitBilling && failedStreamOwesNothing(sentBody));
+    const delivered = response.statusCode < 400 && !owesNothing;
     if (requestId && delivered) this._bpm.recordDeliveredResponse(peer.peerId, requestId, {
       costUsdc,
       service,
