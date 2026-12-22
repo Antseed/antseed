@@ -177,6 +177,18 @@ function remapAnthropicBlockIndex(
   return [...otherLines, `data: ${JSON.stringify({ ...payload, index: mapped })}`, '', ''].join(ending);
 }
 
+/** Upstream sends the name, so it may be missing or not a string. */
+function isInternalToolName(name: unknown): boolean {
+  return typeof name === 'string' && name.startsWith(TOOL_PREFIX);
+}
+
+/** The event that opens a response, sent to the buyer once however many rounds run. */
+const ENVELOPE_START_TYPE: Record<RequestFormat, string | undefined> = {
+  anthropic: 'message_start',
+  'openai-responses': 'response.created',
+  openai: undefined,
+};
+
 /**
  * Check if an SSE event contains an internal (antseed_*) tool call.
  * Used during streaming to decide whether to forward events to the buyer.
@@ -184,13 +196,13 @@ function remapAnthropicBlockIndex(
 function eventHasInternalToolCall({ type, payload }: DecodedSseEvent, format: RequestFormat): boolean {
   if (!payload) return false;
   if (format === 'openai') {
-    const choices = payload.choices as { delta?: { tool_calls?: { function?: { name?: string } }[] } }[] | undefined;
+    const choices = payload.choices as { delta?: { tool_calls?: unknown } }[] | undefined;
     const toolCalls = choices?.[0]?.delta?.tool_calls;
-    return toolCalls?.some(tc => tc.function?.name?.startsWith(TOOL_PREFIX)) ?? false;
+    return Array.isArray(toolCalls) && toolCalls.some(tc => isInternalToolName(tc?.function?.name));
   }
   if (format === 'anthropic') {
-    const block = payload.content_block as { type?: string; name?: string } | undefined;
-    return type === 'content_block_start' && block?.type === 'tool_use' && (block.name?.startsWith(TOOL_PREFIX) ?? false);
+    const block = payload.content_block as { type?: string; name?: unknown } | undefined;
+    return type === 'content_block_start' && block?.type === 'tool_use' && isInternalToolName(block.name);
   }
   // Responses API: the name can sit in an output item or in a whole response.
   // Serializing the payload gives one spelling, however the provider spaced it.
@@ -308,6 +320,7 @@ export async function runAgentLoopStream(
   const { agent, reqTag } = prepared;
   let { body } = prepared;
   const format = detectRequestFormat(req.path);
+  const envelopeStartType = ENVELOPE_START_TYPE[format];
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
   let headersSent = false;
   let messageStartSent = false;
@@ -348,12 +361,8 @@ export async function runAgentLoopStream(
         suppressingChunks = true;
         return;
       }
-      if (format === 'anthropic' && decoded.type === 'message_start') {
-        // Suppress message_start if we already sent one (one continuous envelope)
-        if (messageStartSent) return;
-        messageStartSent = true;
-      }
-      if (format === 'openai-responses' && decoded.type === 'response.created') {
+      if (decoded.type === envelopeStartType) {
+        // Suppress the event if we already sent one (one continuous envelope)
         if (messageStartSent) return;
         messageStartSent = true;
       }
@@ -440,9 +449,7 @@ export async function runAgentLoopStream(
   const forwardFinalBuyerEvent = createBuyerEventForwarder();
   const forwardFinalEvent = (event: string): void => {
     const decoded = decodeSseEvent(event);
-    if (format === 'anthropic' && messageStartSent && decoded.type === 'message_start') return;
-    // Responses API: suppress response.created if we already sent one
-    if (format === 'openai-responses' && messageStartSent && decoded.type === 'response.created') return;
+    if (messageStartSent && decoded.type === envelopeStartType) return;
     forwardFinalBuyerEvent(event, decoded);
   };
   return inner.handleRequestStream!(finalReq, {

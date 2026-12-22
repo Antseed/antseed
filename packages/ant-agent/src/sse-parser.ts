@@ -50,6 +50,13 @@ export function decodeSseEvent(event: string): DecodedSseEvent {
   return { type, payload, otherLines };
 }
 
+/** Decode the events of an LF-normalized SSE stream one at a time, as they are read. */
+function* decodeSseEvents(text: string): IterableIterator<DecodedSseEvent> {
+  for (const event of text.split(/\n{2,}/)) {
+    yield decodeSseEvent(event);
+  }
+}
+
 /**
  * Parse OpenAI SSE format into a non-streaming response object.
  *
@@ -57,7 +64,7 @@ export function decodeSseEvent(event: string): DecodedSseEvent {
  *   data: {"id":"...","choices":[{"delta":{"content":"Hi"}}]}
  *   data: [DONE]
  */
-function parseOpenAISSE(events: DecodedSseEvent[]): Record<string, unknown> {
+function parseOpenAISSE(events: Iterable<DecodedSseEvent>): Record<string, unknown> {
   let id = '';
   let model = '';
   let content = '';
@@ -138,7 +145,7 @@ function appendFragment(builder: Record<string, unknown>, field: string, fragmen
  *   event: content_block_start / content_block_delta / content_block_stop
  *   event: message_delta / message_stop
  */
-function parseAnthropicSSE(events: DecodedSseEvent[]): Record<string, unknown> {
+function parseAnthropicSSE(events: Iterable<DecodedSseEvent>): Record<string, unknown> {
   let id = '';
   let model = '';
   let stopReason = '';
@@ -222,7 +229,7 @@ function parseAnthropicSSE(events: DecodedSseEvent[]): Record<string, unknown> {
  *          response.output_text.delta / response.function_call_arguments.delta /
  *          response.output_item.done / response.completed
  */
-function parseOpenAIResponsesSSE(events: DecodedSseEvent[]): Record<string, unknown> {
+function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>): Record<string, unknown> {
   let id = '';
   let model = '';
   let status = 'completed';
@@ -316,7 +323,7 @@ export function parseSSEResponse(
     }
   }
 
-  const events = text.split(/\n{2,}/).map(decodeSseEvent);
+  const events = decodeSseEvents(text);
   if (format === 'openai-responses') return parseOpenAIResponsesSSE(events);
   return format === 'openai' ? parseOpenAISSE(events) : parseAnthropicSSE(events);
 }

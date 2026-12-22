@@ -14,15 +14,17 @@ import type { AntAgentDefinition, KnowledgeModule } from './loader.js';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-function sse(event: string, data: Record<string, unknown>): string {
-  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+/** Format one SSE event. With an indent, its JSON payload spans several `data` lines. */
+function sse(event: string, data: Record<string, unknown>, indent = 0): string {
+  const json = JSON.stringify(data, null, indent).replaceAll('\n', '\ndata: ');
+  return `event: ${event}\ndata: ${json}\n\n`;
 }
 
-function makeReq(): SerializedHttpRequest {
+function makeReq(path = '/v1/messages'): SerializedHttpRequest {
   return {
     requestId: 'req-1',
     method: 'POST',
-    path: '/v1/messages',
+    path,
     headers: {},
     body: encoder.encode(JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] })),
   };
@@ -204,17 +206,11 @@ function assembleBlocks(payloads: BlockEvent[]): Array<{ type: string; text?: st
   return blocks;
 }
 
-/** Re-frame an event so its JSON payload spans several `data` lines. */
-function multilineSse(event: string, data: Record<string, unknown>): string {
-  const lines = JSON.stringify(data, null, 2).split('\n').map(line => `data: ${line}\n`);
-  return `event: ${event}\n${lines.join('')}\n`;
-}
-
-async function runLoop(inner: Provider, maxIterations?: number): Promise<{ text: string; payloads: string[]; doneCount: number }> {
+async function runLoop(inner: Provider, maxIterations?: number, path?: string): Promise<{ text: string; payloads: string[]; doneCount: number }> {
   const buyer = collectBuyerStream();
   await runAgentLoopStream(
     inner,
-    makeReq(),
+    makeReq(path),
     () => ({ definition: AGENT, tools: [knowledgeTool(KNOWLEDGE)] }),
     buyer.callbacks,
     { maxIterations },
@@ -289,7 +285,7 @@ describe('runAgentLoopStream — multiline SSE payloads', () => {
   it('keeps indexes unique when a multiline block start precedes a single-line one', async () => {
     const stream = [
       messageStart,
-      multilineSse('content_block_start', start(0)),
+      sse('content_block_start', start(0), 2),
       sse('content_block_delta', delta(0, 'First')),
       sse('content_block_stop', stop(0)),
       sse('content_block_start', start(1)),
@@ -313,7 +309,7 @@ describe('runAgentLoopStream — multiline SSE payloads', () => {
     const second = [
       messageStart,
       sse('content_block_start', start(0)),
-      `id: 7\n${multilineSse('content_block_delta', delta(0, 'Final answer'))}`,
+      `id: 7\n${sse('content_block_delta', delta(0, 'Final answer'), 2)}`,
       sse('content_block_stop', stop(0)),
       messageStop,
     ].join('').replaceAll('\n', ending);
@@ -332,10 +328,10 @@ describe('runAgentLoopStream — multiline SSE payloads', () => {
     const thinking = { type: 'thinking', thinking: 'Plan', signature: 'upstream-signature' };
     const first = [
       messageStart,
-      multilineSse('content_block_start', { type: 'content_block_start', index: 0, content_block: thinking }),
-      multilineSse('content_block_stop', stop(0)),
-      multilineSse('content_block_start', { type: 'content_block_start', index: 1, content_block: { ...KNOWLEDGE_CALL, input: KNOWLEDGE_INPUT } }),
-      multilineSse('content_block_stop', stop(1)),
+      sse('content_block_start', { type: 'content_block_start', index: 0, content_block: thinking }, 2),
+      sse('content_block_stop', stop(0), 2),
+      sse('content_block_start', { type: 'content_block_start', index: 1, content_block: { ...KNOWLEDGE_CALL, input: KNOWLEDGE_INPUT } }, 2),
+      sse('content_block_stop', stop(1), 2),
       messageStop,
     ].join('');
     const requests: Array<{ messages: unknown[] }> = [];
@@ -416,6 +412,20 @@ describe('runAgentLoopStream — multiline SSE payloads', () => {
 });
 
 describe('runAgentLoopStream — chunk-boundary handling', () => {
+  it.each([
+    { name: 'is not a list', toolCalls: {} },
+    { name: 'holds an entry without a usable name', toolCalls: [null, { function: { name: 7 } }] },
+  ])('forwards the rest of an OpenAI chunk when tool_calls $name', async ({ toolCalls }) => {
+    const chunk = (delta: unknown, finishReason: string | null) =>
+      `data: ${JSON.stringify({ id: 'c1', choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`;
+    const stream = [chunk({ tool_calls: toolCalls }, null), chunk({}, 'stop'), 'data: [DONE]\n\n'].join('');
+
+    const { text, doneCount } = await runLoop(streamFake([stream], [[]]), undefined, '/v1/chat/completions');
+
+    expect(text).toBe(stream);
+    expect(doneCount).toBe(1);
+  });
+
   it('forwards well-formed events when chunks align with events (no splits)', async () => {
     const { text, doneCount } = await runLoop(streamFake([ITER1_SSE, ITER2_SSE], [[], []]));
 
