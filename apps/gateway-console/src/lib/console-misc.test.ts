@@ -4,7 +4,7 @@ import type { Invite, Member } from '../api/types'
 import { budgetWarnings, runway } from './budget'
 import { fromDateInput, toDateInput } from './dates'
 import { HEARTBEAT_MS, startDepositHeartbeat } from './deposit-watch'
-import { duplicateInviteWarnings } from './members'
+import { duplicateInviteWarnings, isNeverJoined, memberActions } from './members'
 import { assertSameMember, reauthWithWallet, withReauth } from './reauth'
 import { buyerSettingsErrors, isOverridden, numberFieldError, peerIdsError, splitEntries, urlsError } from './settings'
 
@@ -61,6 +61,19 @@ describe('invite duplicates', () => {
     expect(duplicateInviteWarnings({ label: 'Other', email: 'SAM@example.com' }, members, invites)).toEqual(['Sam already uses sam@example.com.'])
     expect(duplicateInviteWarnings({ label: 'robin', email: '' }, members, invites)).toEqual(['A pending invite for Robin already exists.'])
     expect(duplicateInviteWarnings({ label: 'New', email: '' }, members, invites)).toEqual([])
+  })
+  it('treats invited or flagged members as never joined', () => {
+    expect(isNeverJoined({ status: 'disabled', neverJoined: true })).toBe(true)
+    expect(isNeverJoined({ status: 'disabled', neverJoined: false })).toBe(false)
+    expect(isNeverJoined({ status: 'invited' })).toBe(true)
+    expect(isNeverJoined({ status: 'disabled' })).toBe(false)
+  })
+  it('keeps Disable for an open invite and offers a new invite, not Enable, once disabled before joining', () => {
+    expect(memberActions({ status: 'invited', neverJoined: true })).toEqual(['remove', 'resend', 'disable'])
+    expect(memberActions({ status: 'invited' })).toEqual(['remove', 'resend', 'disable'])
+    expect(memberActions({ status: 'disabled', neverJoined: true })).toEqual(['remove', 'resend'])
+    expect(memberActions({ status: 'disabled', neverJoined: false })).toEqual(['enable'])
+    expect(memberActions({ status: 'active', neverJoined: false })).toEqual(['disable'])
   })
 })
 
