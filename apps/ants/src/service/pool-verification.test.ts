@@ -3,7 +3,7 @@ import { multicallRead } from '@antseed/node/payments';
 import type { AntsContext } from './context.js';
 import type { PoolView } from '../api-types.js';
 import { AntscanIndexer, parseVerifications, VERIFICATIONS_TTL_MS } from './indexer.js';
-import { attachVerification, loadV2Multipliers, poolVerification, verificationServiceUrl } from './pool-verification.js';
+import { attachVerification, loadMultipliers, poolVerification, verificationServiceUrl } from './pool-verification.js';
 
 vi.mock('@antseed/node/payments', async original => ({ ...await original<object>(), multicallRead: vi.fn() }));
 
@@ -165,11 +165,11 @@ describe('verification registry multipliers', () => {
       }));
   };
   const multiplier = async (agentId: number, pointsPolicyRegistryAddress = POLICY_REGISTRY, usageAccountingAddress = USAGE_ACCOUNTING) =>
-    poolVerification(agentId, verified, await loadV2Multipliers(context(REGISTRY, pointsPolicyRegistryAddress, usageAccountingAddress), [7, 8]))!.pointsMultiplierBps;
+    poolVerification(agentId, verified, await loadMultipliers(context(REGISTRY, pointsPolicyRegistryAddress, usageAccountingAddress), [7, 8]))!.pointsMultiplierBps;
 
   it('reads the policy flag, live settlement policy, and every agent in one multicall on the common path', async () => {
     answer(true, { 7: 4_000n, 8: 12_000n });
-    expect(await loadV2Multipliers(context(REGISTRY, POLICY_REGISTRY, USAGE_ACCOUNTING), [7, 8, 7, 0])).toEqual({
+    expect(await loadMultipliers(context(REGISTRY, POLICY_REGISTRY, USAGE_ACCOUNTING), [7, 8, 7, 0])).toEqual({
       policyActive: true,
       agents: new Map([[7, 4_000], [8, 12_000]]),
     });
@@ -185,7 +185,7 @@ describe('verification registry multipliers', () => {
 
   it('hides the multiplier when the V2 registry is detached from the live points policy registry', async () => {
     answer(true, { 7: 4_000n }, { registeredByTarget: { [POLICY_REGISTRY.toLowerCase()]: false } });
-    expect(await loadV2Multipliers(context(REGISTRY, POLICY_REGISTRY, USAGE_ACCOUNTING), [7])).toEqual({
+    expect(await loadMultipliers(context(REGISTRY, POLICY_REGISTRY, USAGE_ACCOUNTING), [7])).toEqual({
       policyActive: false,
       agents: new Map([[7, 4_000]]),
     });
@@ -195,7 +195,7 @@ describe('verification registry multipliers', () => {
     expect(await multiplier(7)).toBe(4_000);
     // When registration lookup fails, treat the batch as unreadable.
     answer(true, { 7: 4_000n }, { registeredByTarget: { [POLICY_REGISTRY.toLowerCase()]: null } });
-    expect(await loadV2Multipliers(context(REGISTRY, POLICY_REGISTRY, USAGE_ACCOUNTING), [7])).toBeNull();
+    expect(await loadMultipliers(context(REGISTRY, POLICY_REGISTRY, USAGE_ACCOUNTING), [7])).toBeNull();
   });
 
   it('hides the multiplier when usageAccounting moves to a replacement policy without V2 even if the old registry still lists V2', async () => {
@@ -207,7 +207,7 @@ describe('verification registry multipliers', () => {
         [REPLACEMENT_POLICY_REGISTRY.toLowerCase()]: false,
       },
     });
-    expect(await loadV2Multipliers(context(REGISTRY, POLICY_REGISTRY, USAGE_ACCOUNTING), [7])).toEqual({
+    expect(await loadMultipliers(context(REGISTRY, POLICY_REGISTRY, USAGE_ACCOUNTING), [7])).toEqual({
       policyActive: false,
       agents: new Map([[7, 4_000]]),
     });
@@ -218,11 +218,11 @@ describe('verification registry multipliers', () => {
       registeredByTarget: { [POLICY_REGISTRY.toLowerCase()]: true },
       nonRegistryTargets: new Set([STANDALONE_POLICY.toLowerCase()]),
     });
-    expect(await loadV2Multipliers(context(REGISTRY, POLICY_REGISTRY, USAGE_ACCOUNTING), [7])).toBeNull();
+    expect(await loadMultipliers(context(REGISTRY, POLICY_REGISTRY, USAGE_ACCOUNTING), [7])).toBeNull();
     expect(await multiplier(7)).toBeNull();
     // Direct V2 wiring (usageAccounting.pointsPolicy() === verificationRegistry) is incompatible with IAntseedPointsPolicy.
     answer(true, { 7: 4_000n }, { livePolicy: REGISTRY });
-    expect(await loadV2Multipliers(context(REGISTRY, POLICY_REGISTRY, USAGE_ACCOUNTING), [7])).toEqual({
+    expect(await loadMultipliers(context(REGISTRY, POLICY_REGISTRY, USAGE_ACCOUNTING), [7])).toEqual({
       policyActive: false,
       agents: new Map([[7, 4_000]]),
     });
@@ -232,7 +232,7 @@ describe('verification registry multipliers', () => {
       livePolicy: REPLACEMENT_POLICY_REGISTRY,
       registeredByTarget: { [REPLACEMENT_POLICY_REGISTRY.toLowerCase()]: false },
     });
-    expect(await loadV2Multipliers(context(REGISTRY), [7])).toEqual({
+    expect(await loadMultipliers(context(REGISTRY), [7])).toEqual({
       policyActive: false,
       agents: new Map([[7, 4_000]]),
     });
@@ -248,14 +248,14 @@ describe('verification registry multipliers', () => {
 
   it('keeps the verdicts without a multiplier when the read fails', async () => {
     answer(null, { 7: 4_000n });
-    expect(await loadV2Multipliers(context(REGISTRY, POLICY_REGISTRY, USAGE_ACCOUNTING), [7])).toBeNull();
+    expect(await loadMultipliers(context(REGISTRY, POLICY_REGISTRY, USAGE_ACCOUNTING), [7])).toBeNull();
     vi.mocked(multicallRead).mockRejectedValue(new Error('rpc down'));
-    expect(await loadV2Multipliers(context(REGISTRY, POLICY_REGISTRY, USAGE_ACCOUNTING), [7])).toBeNull();
+    expect(await loadMultipliers(context(REGISTRY, POLICY_REGISTRY, USAGE_ACCOUNTING), [7])).toBeNull();
     expect(poolVerification(7, verified, null)).toMatchObject({ sameCount: 1, pointsMultiplierBps: null });
   });
 
   it('reads nothing without a registry', async () => {
-    expect(await loadV2Multipliers(context(), [7])).toBeNull();
+    expect(await loadMultipliers(context(), [7])).toBeNull();
     expect(multicallRead).not.toHaveBeenCalled();
   });
 });

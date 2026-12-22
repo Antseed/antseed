@@ -5,40 +5,23 @@
  * Verdict counts come from one cached Antscan read for every provider. The multiplier is the
  * registry's `agentMultipliers(agentId).sellerBps`, every enabled module's live effect combined,
  * shown while `policyActive` is true. Until the cutover to V2, while the V1 points policy is still
- * registered, it is computed from the verdict counts with that policy's rates instead. Those reads go
- * in one multicall per view load.
+ * registered, it is computed from the verdict counts with that policy's rates instead.
  */
 
 import { Interface } from 'ethers';
 import { verificationPointsMultiplierBps, type VerificationPointsRates } from '@antseed/node';
 import {
-  agentMultipliersRequest, buildLivePolicyPlan, multicallRead, resolveLivePolicyState,
-  POINTS_POLICY_REGISTRY_ABI, type MulticallRequest,
+  agentMultipliersRequest, buildLivePolicyPlan, isPolicyRegisteredRequest, multicallRead, resolveLivePolicyState,
+  type MulticallRequest,
 } from '@antseed/node/payments';
 import type { AntsContext } from './context.js';
 import type { PoolVerification, PoolView } from '../api-types.js';
 import type { IndexedVerifications } from './indexer.js';
 
-const POINTS_POLICY_REGISTRY_IFACE = new Interface(POINTS_POLICY_REGISTRY_ABI);
 const V1_POLICY_IFACE = new Interface(['function bonusBps() view returns (uint256)', 'function penaltyBps() view returns (uint256)']);
 
-/** The V1 points policy's rates while it is still registered; null after the cutover, or when unread or not configured. */
-export async function loadV1Rates(ctx: AntsContext): Promise<VerificationPointsRates | null> {
-  const { verificationPointsPolicyAddress: policy, pointsPolicyRegistryAddress: registry } = ctx.chain;
-  if (!policy || !registry) return null;
-  try {
-    const [registered, bonus, penalty] = await multicallRead(ctx.requirePools().provider, [
-      { target: registry, iface: POINTS_POLICY_REGISTRY_IFACE, method: 'isPolicyRegistered', args: [policy] },
-      { target: policy, iface: V1_POLICY_IFACE, method: 'bonusBps' },
-      { target: policy, iface: V1_POLICY_IFACE, method: 'penaltyBps' },
-    ]);
-    const bonusBps = bonus?.[0], penaltyBps = penalty?.[0];
-    return registered?.[0] === true && typeof bonusBps === 'bigint' && typeof penaltyBps === 'bigint' ? { bonusBps, penaltyBps } : null;
-  } catch { return null; }
-}
-
 /** Seller multipliers as the live V1 policy computes them from the indexed verdict counts. */
-export function v1Multipliers(verifications: IndexedVerifications | null, rates: VerificationPointsRates): PointsMultipliers {
+function v1Multipliers(verifications: IndexedVerifications | null, rates: VerificationPointsRates): PointsMultipliers {
   return {
     policyActive: true,
     agents: new Map([...(verifications?.providers ?? [])].map(([agentId, provider]) => (
@@ -56,39 +39,49 @@ export interface PointsMultipliers {
 }
 
 /**
- * `policyActive()`, live `usageAccounting.pointsPolicy()` settlement check, and
- * `agentMultipliers(agentId)` for every agent, in one multicall on the common path;
- * null when the registry is not configured or the live policy state cannot be read.
+ * The multipliers settlements apply now, V1's or V2's, from one multicall on the common path, so both
+ * sides of the cutover come from the same block: while the V1 points policy is registered, its rates over
+ * the indexed verdict counts; then `agentMultipliers(agentId)` with `policyActive()` and the live
+ * `usageAccounting.pointsPolicy()` settlement check. Null when neither is configured or readable.
  */
-export async function loadV2Multipliers(ctx: AntsContext, agentIds: readonly number[]): Promise<PointsMultipliers | null> {
-  const target = ctx.chain.verificationRegistryAddress;
-  if (!target) return null;
-  let results: Array<unknown[] | null>;
-  let policyPlan: ReturnType<typeof buildLivePolicyPlan>;
-  let provider: ReturnType<AntsContext['requirePools']>['provider'];
+export async function loadMultipliers(
+  ctx: AntsContext, agentIds: readonly number[], verifications: Promise<IndexedVerifications | null> | null = null,
+): Promise<PointsMultipliers | null> {
+  const {
+    verificationRegistryAddress: target, usageAccountingAddress: usageAccounting,
+    pointsPolicyRegistryAddress: pointsPolicyRegistry, verificationPointsPolicyAddress: v1Policy,
+  } = ctx.chain;
   const ids = [...new Set(agentIds.filter(id => Number.isSafeInteger(id) && id > 0))];
   try {
-    provider = ctx.requirePools().provider;
-    policyPlan = buildLivePolicyPlan({
-      verificationRegistry: target,
-      ...(ctx.chain.usageAccountingAddress ? { usageAccounting: ctx.chain.usageAccountingAddress } : {}),
-      ...(ctx.chain.pointsPolicyRegistryAddress ? { pointsPolicyRegistry: ctx.chain.pointsPolicyRegistryAddress } : {}),
-    });
-    const requests: MulticallRequest[] = [
-      ...policyPlan.requests,
-      ...ids.map(id => agentMultipliersRequest(policyPlan.verificationRegistry, id)),
+    const plan = target ? buildLivePolicyPlan({
+      verificationRegistry: target, ...(usageAccounting ? { usageAccounting } : {}), ...(pointsPolicyRegistry ? { pointsPolicyRegistry } : {}),
+    }) : null;
+    const v1Requests: MulticallRequest[] = v1Policy && pointsPolicyRegistry ? [
+      isPolicyRegisteredRequest(pointsPolicyRegistry, v1Policy),
+      { target: v1Policy, iface: V1_POLICY_IFACE, method: 'bonusBps' },
+      { target: v1Policy, iface: V1_POLICY_IFACE, method: 'penaltyBps' },
+    ] : [];
+    const requests = [
+      ...v1Requests, ...(plan ? [...plan.requests, ...ids.map(id => agentMultipliersRequest(plan.verificationRegistry, id))] : []),
     ];
-    results = await multicallRead(provider, requests);
+    if (requests.length === 0) return null;
+    const { provider } = ctx.requirePools();
+    const results = await multicallRead(provider, requests);
+    if (v1Requests.length > 0 && results[0]?.[0] === true) {
+      const bonusBps = results[1]?.[0], penaltyBps = results[2]?.[0];
+      if (typeof bonusBps !== 'bigint' || typeof penaltyBps !== 'bigint') return null;
+      return v1Multipliers(await verifications, { bonusBps, penaltyBps });
+    }
+    if (!plan) return null;
+    const policy = await resolveLivePolicyState(results, plan, (follow) => multicallRead(provider, follow), v1Requests.length);
+    if (policy.state === 'unknown') return null;
+    const agents = new Map<number, number>();
+    ids.forEach((id, index) => {
+      const sellerBps = results[v1Requests.length + plan.requests.length + index]?.[0];
+      if (sellerBps !== undefined) agents.set(id, Number(sellerBps));
+    });
+    return { policyActive: policy.state === 'active', agents };
   } catch { return null; }
-  const policy = await resolveLivePolicyState(results, policyPlan, (follow) => multicallRead(provider, follow));
-  if (policy.state === 'unknown') return null;
-  const agentOffset = policyPlan.requests.length;
-  const agents = new Map<number, number>();
-  ids.forEach((id, index) => {
-    const sellerBps = results[index + agentOffset]?.[0];
-    if (sellerBps !== undefined) agents.set(id, Number(sellerBps));
-  });
-  return { policyActive: policy.state === 'active', agents };
 }
 
 /** Antscan's page for one service of one agent. */

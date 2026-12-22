@@ -262,11 +262,15 @@ describe('pool verification', () => {
     Object.assign(ctx.chain, { verificationPointsPolicyAddress: V1_POLICY });
     const shadow = vi.mocked(multicallRead).getMockImplementation()!;
     let cutOver = false;
+    let lagging = false;
     vi.mocked(multicallRead).mockImplementation(async (provider, requests) => {
+      // A load balancer whose nodes are a block apart: every other call answers from before the swap.
+      if (lagging && requests.some(r => r.method === 'isPolicyRegistered')) cutOver = !cutOver;
+      const swapped = cutOver;
       const results = await shadow(provider, requests);
       return requests.map((r, i) => (
-        r.method === 'isPolicyRegistered' ? [(r.args![0] === V1_POLICY) !== cutOver]
-          : r.method === 'policyActive' ? [cutOver]
+        r.method === 'isPolicyRegistered' ? [(r.args![0] === V1_POLICY) !== swapped]
+          : r.method === 'policyActive' ? [swapped]
             : r.method === 'bonusBps' ? [200n]
               : r.method === 'penaltyBps' ? [400n]
                 : results[i]!
@@ -275,6 +279,11 @@ describe('pool verification', () => {
     expect((await singlePool(ctx, 1)).verification).toMatchObject({ sameCount: 6, diffCount: 1, pointsMultiplierBps: 10_800 });
     cutOver = true;
     expect((await singlePool(ctx, 1)).verification).toMatchObject({ sameCount: 6, diffCount: 1, pointsMultiplierBps: 12_000 });
+    // One view reads V1 and V2 from the same block, so it shows either multiplier but never none.
+    lagging = true;
+    cutOver = false;
+    expect([10_800, 12_000]).toContain((await singlePool(ctx, 1)).verification!.pointsMultiplierBps);
+    expect([10_800, 12_000]).toContain((await singlePool(ctx, 1)).verification!.pointsMultiplierBps);
   });
 
   it('leaves the pools view intact and keeps the active on-chain multiplier when Antscan verifications fail', async () => {
