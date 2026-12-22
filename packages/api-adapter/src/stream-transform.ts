@@ -220,8 +220,8 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
   };
 
   const parser = createChatStreamParser({
-    onText(delta) {
-      emitText(thinkCloser.push(delta, sawReasoningOrTool));
+    onText(delta, withToolCall) {
+      emitText(thinkCloser.push(delta, sawReasoningOrTool || withToolCall));
     },
     onReasoning(delta) {
       if (hasReasoningText(delta)) sawReasoningOrTool = true;

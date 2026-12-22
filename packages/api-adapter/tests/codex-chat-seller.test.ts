@@ -75,6 +75,14 @@ describe('a closing think tag a chat seller leaks at the start of its answer', (
     });
   }
 
+  it('is removed from text that comes in one delta with a tool call, and the text stays before the call', () => {
+    const text = '</think>Checking now.';
+    const out = stream(RESPONSES, [chunk({ content: text, tool_calls: [{ index: 0, ...run }] }), chunk({}, 'tool_calls')]);
+    expect(streamedText(out)).toBe('Checking now.');
+    expect(itemTypes(out.at(-1)!.response)).toEqual(['message', 'function_call']);
+    expect(JSON.parse(buffered(RESPONSES, { role: 'assistant', content: text, tool_calls: [run] })).output_text).toBe('Checking now.');
+  });
+
   it.each(['</think>', '</mm:think>', '</think> closes a block.'])('is the answer when the seller sent no reasoning and no tool call: %j', (text) => {
     for (const deltas of [[text], [...text]]) {
       const out = stream(RESPONSES, [...deltas.map((content) => chunk({ content })), chunk({}, 'stop')]);

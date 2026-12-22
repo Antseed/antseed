@@ -113,6 +113,7 @@ import {
   SYSTEM_ROUTED_MODEL_HEADER,
   BUYER_IDENTITY_HEADER,
   MAX_VIDEO_COST_HEADER,
+  STREAM_HEARTBEAT,
   normalizePeerId,
   takeRoutingOptions,
   type RequestRoutingOptions,
@@ -1627,7 +1628,7 @@ export class BuyerProxy {
   private readonly _resourceRoutes = new ResourceRoutes()
   private readonly _videoDownloadSlots: VideoDownloadSlots
   /**
-   * A translated stream that sent the client nothing for this long gets a keep-alive event: clients give up on a
+   * A translated stream that sent the client nothing for this long gets a keep-alive: clients give up on a
    * silent stream (Codex after 5 minutes, then it sends the turn again).
    */
   private readonly _streamKeepAliveMs = 15_000
@@ -6569,7 +6570,9 @@ export class BuyerProxy {
               res.writeHead(adaptedStartResponse.statusCode, streamingHeaders)
               const adapter = streamResponseAdapter
               keepAliveTimer = setInterval(() => {
-                const event = adapter.keepAlive()
+                // Written directly: a keep-alive is no answer, so clientTracker must not read it. Before the first
+                // event, and for Chat Completions, the protocol has none to send.
+                const event = adapter.keepAlive() ?? (adapter.outcome() === null ? STREAM_HEARTBEAT : null)
                 if (event && !res.writableEnded && !res.destroyed) res.write(Buffer.from(event))
               }, this._streamKeepAliveMs)
             } else {

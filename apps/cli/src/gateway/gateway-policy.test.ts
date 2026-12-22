@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { CAPABILITIES_ONLY_PARAM, SpendAttributionFeed, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
-import { BUYER_IDENTITY_HEADER } from '../proxy/request-utils.js'
+import { BUYER_IDENTITY_HEADER, STREAM_HEARTBEAT } from '../proxy/request-utils.js'
 import { EXCLUDE_VIDEO_MODELS_HEADER, FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, decodePolicyHeader } from '../routing-policy/policy.js'
 import { GatewayAccounting } from './accounting.js'
 import { OBSERVABILITY_SETTING } from './observability.js'
@@ -54,6 +54,8 @@ interface FakeBuyerOptions {
   closeOnSpendFeed?: boolean
   spendFeedHandler?: (req: http.IncomingMessage, res: http.ServerResponse) => void
   models?: Array<{ id: string; aliases: string[]; type?: string }>
+  /** A stream starts with the buyer's heartbeat, and its answer this much later. */
+  heartbeatMs?: number
 }
 
 async function fakeBuyer(options: FakeBuyerOptions = {}) {
@@ -100,8 +102,13 @@ async function fakeBuyer(options: FakeBuyerOptions = {}) {
       }
       if (Buffer.concat(chunks).toString('utf8').includes('"stream":true')) {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'x-antseed-request-id': requestId, 'x-antseed-peer-id': 'f00d', 'x-antseed-first-token-ms': '150' })
-        res.write('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n')
-        setTimeout(() => res.end('data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":40,"total_tokens":50}}\n\ndata: [DONE]\n\n'), 200)
+        const answer = () => {
+          res.write('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n')
+          setTimeout(() => res.end('data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":40,"total_tokens":50}}\n\ndata: [DONE]\n\n'), 200)
+        }
+        if (!options.heartbeatMs) return answer()
+        res.write(STREAM_HEARTBEAT)
+        setTimeout(answer, options.heartbeatMs)
         return
       }
       if (req.url === '/api/v1/video/queue') {
@@ -177,6 +184,20 @@ test('a streamed answer logs the buyer\'s time to first token and the output spe
     const [stat] = ctx.store.peerStats(0)
     assert.equal(stat!.firstTokenMsP50, 150)
     assert.equal(stat!.tokensPerSecondP50, streamed!.tokensPerSecond)
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('the output speed counts from the answer, not from the heartbeat the buyer sends before it', async () => {
+  const ctx = await setup({ heartbeatMs: 800 })
+  try {
+    const { secret, key } = ctx.store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
+    const response = await ctx.send(secret, '/v1/chat/completions', { model: 'm', stream: true })
+    assert.equal(response.status, 200)
+    const [streamed] = ctx.store.listRequests({ keyId: key.id })
+    assert.equal(streamed!.firstTokenMs, 150)
+    assert.ok(streamed!.tokensPerSecond! > 50, `40 tokens over ~200ms, not ~1000ms (${streamed!.tokensPerSecond})`)
   } finally {
     await ctx.close()
   }

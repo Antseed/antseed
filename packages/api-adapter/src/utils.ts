@@ -1012,7 +1012,8 @@ export interface ChatStreamFinishInfo {
 }
 
 export interface ChatStreamCallbacks {
-  onText(delta: string): void;
+  /** `withToolCall`: the same delta carries a tool call, reported after its text. */
+  onText(delta: string, withToolCall: boolean): void;
   onReasoning?(delta: string): void;
   onToolCallStart(index: number, id: string, name: string): void;
   onToolCallDelta(index: number, id: string, argumentsDelta: string): void;
@@ -1163,7 +1164,7 @@ export function createChatStreamParser(
         const deltaToolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
         if (textDelta.length > 0 || deltaToolCalls.length > 0) flushHeldReasoning();
         if (textDelta.length > 0) {
-          callbacks.onText(textDelta);
+          callbacks.onText(textDelta, deltaToolCalls.length > 0);
         }
 
         for (const tcRaw of deltaToolCalls) {
