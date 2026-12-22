@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { Wallet } from 'ethers';
+import { Wallet, ZeroAddress } from 'ethers';
 import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
 import { BuyerPaymentNegotiator, type Handle402Result } from '../src/payments/buyer-payment-negotiator.js';
 import { ChannelStore, CHANNEL_STATUS, type StoredChannel } from '../src/payments/channel-store.js';
@@ -610,6 +610,7 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
     const resend = manager.resendCurrentSpendingAuth.bind(manager);
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
+    const checked = vi.spyOn(manager, 'getSellerAcceptedCumulative');
     const queued = vi.spyOn(manager, 'resendCurrentSpendingAuth').mockImplementationOnce(async (peerId, pmux) => {
       await held;
       if (!sent) throw new Error('could not store the authorization');
@@ -629,7 +630,7 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
     outcomes.push(ask());
     clock.mockReturnValue(start + 8_000);
     outcomes.push(ask());
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await vi.waitFor(() => expect(checked).toHaveBeenCalledTimes(3));
     const beforeSend = { answered: [...answered], closeRequests: seller.closeRequests() };
     release();
 
@@ -680,6 +681,74 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
       outcomes: ['retry', 'retry'],
       closeRequests: ['500000'],
       closed: CHANNEL_STATUS.SETTLED,
+      opened: [RESERVE.toString()],
+    });
+  });
+
+  it('waits for a close a parallel 402 asked for while this one read the chain, and sends nothing more', async () => {
+    const seller = sellerConnection();
+    const channelId = await openChannel(seller, 500_000n);
+    const ask = () => outcomeOf(negotiator.handle402(catchUp402(channelId, 500_000n, 400_000n), PEER, seller.conn, REQUEST));
+    expect(await ask()).toBe('retry');
+    seller.idle = true;
+    seller.served = 500_000n;
+    let answer!: () => void;
+    seller.closesAnswered = new Promise((resolve) => { answer = resolve; });
+    const sentBefore = { auths: seller.spendingAuths().length, reserves: seller.reserveAuths().length };
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10_000);
+
+    const read = holdNextRead();
+    let lateAnswered = false;
+    const late = ask().finally(() => { lateAnswered = true; });
+    await read.started;
+    const closing = ask();
+    await vi.waitFor(() => expect(seller.closeRequests()).toHaveLength(1));
+    const reconciled = vi.spyOn(manager, 'reconcileReserveAmount');
+    read.release();
+    await vi.waitFor(() => expect(reconciled).toHaveBeenCalled());
+    await new Promise((resolve) => setImmediate(resolve));
+    const whileClosing = { lateAnswered, auths: seller.spendingAuths().slice(sentBefore.auths) };
+    answer();
+
+    expect({
+      whileClosing,
+      outcomes: await Promise.all([closing, late]),
+      closeRequests: seller.closeRequests(),
+      opened: seller.reserveAuths().slice(sentBefore.reserves),
+    }).toEqual({
+      whileClosing: { lateAnswered: false, auths: [] },
+      outcomes: ['retry', 'retry'],
+      closeRequests: ['500000'],
+      opened: [RESERVE.toString()],
+    });
+  });
+
+  it.each([
+    { how: 'found it closed on-chain', target: 500_000n, status: 2 },
+    { how: 'could not sign what the seller asks for', target: 600_000n, status: 1 },
+  ])('joins the channel a parallel 402 opened when that one $how before the close was answered', async ({ target, status }) => {
+    const seller = sellerConnection();
+    const channelId = await openChannel(seller, 500_000n);
+    const ask = (amount: bigint) => outcomeOf(negotiator.handle402(catchUp402(channelId, amount, 400_000n), PEER, seller.conn, REQUEST));
+    expect(await ask(500_000n)).toBe('retry');
+    seller.idle = true;
+    seller.served = 500_000n;
+    let answer!: () => void;
+    seller.closesAnswered = new Promise((resolve) => { answer = resolve; });
+    const reservesBefore = seller.reserveAuths().length;
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10_000);
+    const closing = ask(500_000n);
+    await vi.waitFor(() => expect(seller.closeRequests()).toHaveLength(1));
+
+    // The replacement's reserve is not on-chain yet.
+    const missing = { ...chainInfo(0n), buyer: ZeroAddress, seller: ZeroAddress, status: 0 };
+    channels.getSession.mockImplementation(async (id: string) => id === channelId ? { ...chainInfo(RESERVE), status } : missing);
+    const parallel = await ask(target);
+    answer();
+
+    expect({ closing: await closing, parallel, opened: seller.reserveAuths().slice(reservesBefore) }).toEqual({
+      closing: 'retry',
+      parallel: 'retry',
       opened: [RESERVE.toString()],
     });
   });

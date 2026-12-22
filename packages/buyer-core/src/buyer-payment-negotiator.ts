@@ -1929,42 +1929,52 @@ export class BuyerPaymentNegotiator {
       // authorization above the reserve ceiling (the confirmed deposit, or a
       // top-up on its way, replayed above) can never be accepted, so such a
       // channel goes straight to a close capped at the deposit.
-      if (this._bpm.getSellerAcceptedCumulative(peer.peerId) >= targetCumulative) {
-        // The seller has since reported accepting this target: the 402 was
-        // waiting behind other work while the channel moved on. Retry, even
-        // with more signed than the deposit (a top-up on its way).
-        return true;
-      }
+      const accepted = () => this._bpm.getSellerAcceptedCumulative(peer.peerId) >= targetCumulative;
       const resendable = deposit <= 0n || signedCumulative <= deposit
         || signedCumulative <= this._bpm.getReserveCeiling(peer.peerId);
       // A resend over another connection (one that has since dropped) says
       // nothing about this one.
       const lastResend = this._resentForTarget.get(peer.peerId);
       const resent = lastResend?.target === targetCumulative && lastResend.pmux === pmux ? lastResend : null;
-      if (resendable && resent) {
-        // Parallel requests parked on the same spend get the same target at
-        // once and share one resend. It may still be queued behind other
-        // signing: wait for it, then retry instead of reading their 402s as
-        // the seller refusing it. If it fails, so do they.
-        const completedAt = await resent.completedAt;
+      // Parallel requests parked on the same spend get the same target at
+      // once and share one resend. It may still be queued behind other
+      // signing: wait for it, then retry instead of reading their 402s as
+      // the seller refusing it. If it fails, so do they.
+      let resentAt: number | null = null;
+      if (resendable && resent && !accepted()) {
+        resentAt = await resent.completedAt;
         this._assertLiveChannel(peer.peerId, session.sessionId);
-        if (receivedAt - completedAt < RESEND_SETTLE_MS) return true;
       }
+      // A parallel request may be closing the channel: nothing sent or retried
+      // on it helps now, so share that close's answer. Checked after the wait
+      // above, and with no await from here on unless one is running, so
+      // parallel requests can't both start a resend or a close.
+      const running = this._closesInFlight.get(peer.peerId);
+      const closing = running?.conn === conn && running.channelId === session.sessionId ? running.result : null;
+      if (closing) {
+        await closing.catch(() => undefined);
+        this._assertLiveChannel(peer.peerId, session.sessionId);
+      }
+      if (accepted()) {
+        // The seller has since reported accepting this target: the 402 was
+        // waiting behind other work while the channel moved on. Retry, even
+        // with more signed than the deposit (a top-up on its way).
+        return true;
+      }
+      if (closing) return false;
+      if (resentAt != null && receivedAt - resentAt < RESEND_SETTLE_MS) return true;
       if (!resendable || resent) {
         // The resend did not reach the seller either (or could not be
         // accepted). Close the channel cooperatively so its reserve is
         // released before a replacement is funded; never forget a channel
         // that is still active on-chain.
         this._resentForTarget.delete(peer.peerId);
-        // A parallel request may be asking for this close already: share its answer.
-        const running = this._closesInFlight.get(peer.peerId);
-        const shared = running?.conn === conn && running.channelId === session.sessionId ? running.result : null;
         try {
-          const result = await (shared ?? this.requestChannelClose(
+          const result = await this.requestChannelClose(
             peer.peerId,
             conn,
             deposit > 0n ? { maxCumulative: deposit } : {},
-          ));
+          );
           if (result.status !== 'closed') {
             debugWarn(
               `[BuyerNegotiator] Seller ${peer.peerId.slice(0, 12)}... keeps asking for ${targetCumulative} ` +
@@ -1977,8 +1987,9 @@ export class BuyerPaymentNegotiator {
             `${err instanceof Error ? err.message : err}`,
           );
         }
-        // Closed by the request that asked: join the channel it opens instead.
-        if (shared) this._assertLiveChannel(peer.peerId, session.sessionId);
+        // A parallel request replaced the channel before the answer came: join the replacement.
+        const live = this._bpm.getActiveSession(peer.peerId);
+        if (live && live.createdAt > session.createdAt) this._assertLiveChannel(peer.peerId, session.sessionId);
         return false;
       }
       const resend = {
