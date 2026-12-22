@@ -13,6 +13,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - Agent sellers (`@antseed/ant-agent`, CLI): buyers of agent services pay for every model call of a request when every one of them completes and reports its token usage. An agent that uses its tools answers one request with several model calls, one per tool round plus the answer, and each call resends the conversation. Before, only part of that usage was billed (in most formats, just the last call), so the seller lost the rest. The token usage at the end of the answer is now the sum of the calls, with fresh input, cached input and output counted apart, and buyer and seller price the request from it. Requests that use tools therefore show more tokens and cost more. A request answered in one model call, and a request in which any call fails, breaks off or reports no usage, cost the same as before. Sellers who raised their price to make up for the unbilled calls should lower it when they update.
+- Sellers and buyers (`@antseed/buyer-core`, through `@antseed/node`, the CLI and the web SDK): one stale receipt check no longer makes a mined transaction count as dropped or replaced, which could fail a seller's channel reserve or close that had landed on chain. It now takes two such checks in a row, about 4 seconds apart, so a real drop is reported about 12 seconds after sending instead of 8.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 
