@@ -236,6 +236,8 @@ test("the level goes into the client's own responses reasoning object, whatever 
     `{"reasoning":{^"summary":"auto","x":{"reasoning":{"a":1}}},${text},${nested}}`,
     `{"a\\"reasoning":{"b":1},"model":"reasoning","reasoning":{"summary":"auto"},"reasoning":{^"summary":null}}`,
     `{"reasoning":{^},${nested}}`,
+    `{"re\\u0061soning":{^"summary":"auto"},${nested}}`,
+    `{"model":"model-a\\\\","input":[{"reasoning":{"a":1}},"}]"],"reasoning":{^"summary":"auto"}}`,
   ]) {
     const raw = marked.replace('^', '')
     const result = applyDefaultReasoningEffort(responses(raw))
@@ -243,6 +245,16 @@ test("the level goes into the client's own responses reasoning object, whatever 
     assert.equal(result.added, 'medium')
     assert.equal(result.request.headers['content-length'], String(result.request.body.length))
   }
-  // A key spelled with escapes is not found, so nothing is added.
-  assertUntouched(responses('{"re\\u0061soning":{"summary":"auto"}}'))
+})
+
+test('many tools with a reasoning property do not make the body parsed again for each', (t) => {
+  const tools = Array.from({ length: 200 }, (_, i) => ({ type: 'function', name: `tool-${i}`, parameters: { properties: { reasoning: { type: 'string' } } } }))
+  const raw = JSON.stringify({ model: 'model-a', input: 'hi', tools, reasoning: { summary: 'auto' } })
+  const value = input({ requestProtocol: 'openai-responses', request: request(null, raw, '/v1/responses') })
+  const parse = t.mock.method(JSON, 'parse')
+  const result = applyDefaultReasoningEffort(value)
+  const parsed = parse.mock.calls.filter((call) => String(call.arguments[0]).length > 1000).length
+  parse.mock.restore()
+  assert.equal(Buffer.from(result.request.body).toString('utf8'), raw.replace('"reasoning":{"summary"', '"reasoning":{"effort":"medium","summary"'))
+  assert.equal(parsed, 1)
 })

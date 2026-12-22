@@ -83,6 +83,30 @@ function withMember(request: SerializedHttpRequest, at: number, member: string, 
 }
 
 /**
+ * The byte after the `{` of the body's own `reasoning` object, the last one when the key is repeated, as parsers
+ * read it. `json` is a JSON object that parsed and has one. A single pass, so a large body costs milliseconds.
+ */
+function reasoningStart(json: Uint8Array): number {
+  let start = 0
+  let depth = 0
+  let key = '' // the last string at the top level: before a `{` there, that object's key
+  for (let at = 0; at < json.length; at++) {
+    const byte = json[at]
+    if (byte === 0x22) { // a string: on to its closing quote, past escapes
+      const from = at++
+      while (at < json.length && json[at] !== 0x22) at += json[at] === 0x5c ? 2 : 1
+      if (depth === 1) key = at - from < 64 ? JSON.parse(Buffer.from(json.subarray(from, at + 1)).toString()) as string : ''
+    } else if (byte === 0x7b || byte === 0x5b) { // { [
+      if (byte === 0x7b && depth === 1 && key === 'reasoning') start = at + 1
+      depth++
+    } else if (byte === 0x7d || byte === 0x5d) { // } ]
+      depth--
+    }
+  }
+  return start
+}
+
+/**
  * `request` with `effort` added in `protocol`'s own field, or the same object when the client
  * already made a reasoning choice or the body is not a JSON object. The body is never written
  * again: that would round a number such as a 64-bit `seed`.
@@ -101,14 +125,7 @@ function addReasoningEffort(
   }
   const reasoning = body['reasoning']
   if (protocol !== 'openai-responses' || !isPlainObject(reasoning) || hasOwn(reasoning, 'effort')) return request
-  // A nested object can have the same key, so each place is tried and the parser says which one is the
-  // request's own `reasoning`. Read as latin1, a character's index is its byte's.
-  for (const found of Buffer.from(request.body).toString('latin1').matchAll(/"reasoning"\s*:\s*\{/g)) {
-    const next = withMember(request, found.index + found[0].length, `"effort":${level}`, Object.keys(reasoning).length === 0)
-    const added = parseJsonObject(next.body)?.['reasoning']
-    if (isPlainObject(added) && added['effort'] === effort) return next
-  }
-  return request
+  return withMember(request, reasoningStart(request.body), `"effort":${level}`, Object.keys(reasoning).length === 0)
 }
 
 /** The client format of a create request (`POST`, query and one trailing slash ignored), or null. */
