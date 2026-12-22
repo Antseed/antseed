@@ -114,6 +114,15 @@ test('the shell is offered only when allowed, runs in the scratch directory with
   }
 })
 
+test('the shell keeps a character whole when the command writes its bytes in two parts', async () => {
+  const tools = chatTools({ sandboxDir: await sandbox(), allowShell: true, approvedCommandCalls: new Set(['t']) })
+  // é is C3 A9; the pause makes the two bytes arrive in separate chunks.
+  const parts = "printf 'caf\\303'; sleep 0.3; printf '\\251 ok'"
+  const result = await run(tools, 'run_command', { command: `${parts}; { ${parts}; } >&2` })
+  assert.equal(result.stdout, 'café ok')
+  assert.equal(result.stderr, 'café ok')
+})
+
 test('the shell refuses a call the user did not approve', async () => {
   const root = await sandbox()
   for (const approvedCommandCalls of [undefined, new Set<string>(), new Set(['another-call'])]) {

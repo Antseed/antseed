@@ -338,8 +338,9 @@ function runCommand(root: string, command: string): Promise<{ exitCode: number |
     let stdout = ''
     let stderr = ''
     let timedOut = false
-    child.stdout.on('data', (chunk: Buffer) => { if (stdout.length < MAX_COMMAND_OUTPUT) stdout += chunk.toString('utf8') })
-    child.stderr.on('data', (chunk: Buffer) => { if (stderr.length < MAX_COMMAND_OUTPUT) stderr += chunk.toString('utf8') })
+    // Decoded by the stream, so a character split between two chunks stays whole.
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => { if (stdout.length < MAX_COMMAND_OUTPUT) stdout += chunk })
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => { if (stderr.length < MAX_COMMAND_OUTPUT) stderr += chunk })
     const timer = setTimeout(() => {
       timedOut = true
       try { process.kill(-child.pid!, 'SIGKILL') } catch { child.kill('SIGKILL') }
