@@ -490,6 +490,8 @@ function collapseResponsesSseResponse(
   response: SerializedHttpResponse,
   movedInstructions?: string,
 ): SerializedHttpResponse {
+  // The buyer reads an HTTP error sent as SSE itself, with its status and code.
+  if (response.statusCode >= 400) return response;
   const result = parseResponsesSse(new TextDecoder().decode(response.body));
   if (!result) {
     return response;
@@ -512,11 +514,12 @@ function collapseResponsesSseResponse(
 function parseResponsesSse(text: string): { body: Record<string, unknown>; statusCode?: number } | null {
   const outputItems: Array<Record<string, unknown> | undefined> = [];
 
-  for (const block of text.replace(/\r\n/g, '\n').split('\n\n')) {
+  // SSE lines end in LF, CRLF or a lone CR, and the space after a field's colon is optional.
+  for (const block of text.replace(/\r\n?/g, '\n').split('\n\n')) {
     const lines = block.split('\n');
     const event = lines
-      .find((line) => line.startsWith('event: '))
-      ?.slice('event: '.length)
+      .find((line) => line.startsWith('event:'))
+      ?.slice('event:'.length)
       .trim();
     // `response.incomplete` ends a stream that hit `max_output_tokens`; it carries
     // the partial answer like `response.completed`.
@@ -531,8 +534,8 @@ function parseResponsesSse(text: string): { body: Record<string, unknown>; statu
     }
 
     const data = lines
-      .filter((line) => line.startsWith('data: '))
-      .map((line) => line.slice('data: '.length))
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice('data:'.length))
       .join('\n')
       .trim();
     if (!data || data === '[DONE]') continue;

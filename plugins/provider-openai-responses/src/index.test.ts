@@ -523,7 +523,7 @@ describe('provider-openai-responses plugin', () => {
       .map((data) => JSON.parse(data) as { response?: { instructions?: unknown } })
       .filter((event) => event.response !== undefined);
 
-    const setup = (body: Uint8Array | ReadableStream<Uint8Array>) => {
+    const setup = (body: Uint8Array | ReadableStream<Uint8Array>, status = 200) => {
       const authFile = writeAuthFile({
         tokens: {
           access_token: makeJwt({}),
@@ -531,7 +531,7 @@ describe('provider-openai-responses plugin', () => {
         },
       });
       globalThis.fetch = vi.fn().mockResolvedValue(new Response(body, {
-        status: 200,
+        status,
         headers: { 'content-type': 'text/event-stream' },
       })) as unknown as typeof fetch;
       const provider = plugin.createProvider({
@@ -555,6 +555,32 @@ describe('provider-openai-responses plugin', () => {
       expect(body.instructions).toBe('Be brief.');
       expect(body.usage).toEqual({ input_tokens: 3, output_tokens: 1, total_tokens: 4 });
       cleanup();
+    });
+
+    it.each([
+      ['no space after the colon', sse.replace(/^(event|data): /gm, '$1:')],
+      ['data split over lines with no space', sse.replace(/^data: \{/gm, 'data:{\ndata:')],
+      ['lone CR line ends', sse.replaceAll('\n', '\r')],
+    ])('in a buffered answer whose SSE has %s', async (_name, stream) => {
+      const { provider, cleanup } = setup(new TextEncoder().encode(stream));
+      const response = await provider.handleRequest(request(false));
+      expect(response.headers['content-type']).toBe('application/json');
+      expect(JSON.parse(new TextDecoder().decode(response.body))).toEqual({
+        ...(JSON.parse(completed) as { response: Record<string, unknown> }).response,
+        instructions: 'Be brief.',
+      });
+      cleanup();
+    });
+
+    it('but leaves an HTTP error sent as SSE to the buyer, with its status and code', async () => {
+      const error = '{"type":"error","code":"context_length_exceeded","message":"too long","param":null}';
+      for (const stream of [`event: error\ndata: ${error}\n\n`, `event:error\ndata:${error}\n\n`]) {
+        const { provider, cleanup } = setup(new TextEncoder().encode(stream), 400);
+        const response = await provider.handleRequest(request(false));
+        expect(response.statusCode).toBe(400);
+        expect(new TextDecoder().decode(response.body)).toBe(stream);
+        cleanup();
+      }
     });
 
     it('in every streamed response event, however the stream is cut', async () => {
