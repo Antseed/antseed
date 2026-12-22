@@ -433,6 +433,8 @@ describe('SellerPaymentManager.handleCloseChannelRequest', () => {
     const needAuth = mux.sentNeedAuths.at(-1) as Record<string, unknown>;
     expect(needAuth.channelId).toBe(CHANNEL_ID);
     expect(needAuth.requiredCumulativeAmount).toBe('750000');
+    // `deposit` is the reserve ceiling, not the accepted amount (400000).
+    expect(needAuth.deposit).toBe('10000000');
   }, 10_000);
 
   it('asks for the catch-up auth before waiting, so a buyer that answers gets its close', async () => {

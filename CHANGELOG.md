@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Node: the `deposit` field of a seller's NeedAuth now always carries the channel's reserve ceiling, as its name says. Five of the six places that send a NeedAuth put the buyer's accepted amount there, which `currentAcceptedCumulative` already carries. Antseed buyers do not read the field.
+
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 
 ### Packages

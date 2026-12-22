@@ -2477,7 +2477,7 @@ export class SellerPaymentManager {
         channelId,
         requiredCumulativeAmount: spent.toString(),
         currentAcceptedCumulative: accepted.toString(),
-        deposit: this._channelStore.getChannel(channelId)?.authMax ?? '0',
+        deposit: this.getReserveMax(channelId).toString(),
       });
       debugLog(`[SellerPayment] Asked for the catch-up auth after topUp: channel=${channelId.slice(0, 18)}... spent=${spent} accepted=${accepted}`);
     } catch (err) {
@@ -3694,7 +3694,7 @@ export class SellerPaymentManager {
           channelId,
           requiredCumulativeAmount: spent.toString(),
           currentAcceptedCumulative: accepted.toString(),
-          deposit: session.authMax ?? '0',
+          deposit: this.getReserveMax(channelId).toString(),
         });
       } catch (err) {
         debugWarn(`[SellerPayment] Failed to send catch-up NeedAuth before close: ${this._formatError(err)}`);
