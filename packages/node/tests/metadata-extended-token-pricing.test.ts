@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Wallet } from 'ethers';
 import { PeerAnnouncer, type AnnouncerConfig } from '../src/discovery/announcer.js';
 import { decodeMetadata, encodeMetadata, encodeMetadataForSigning, getMetadataCodec } from '../src/discovery/metadata-codec.js';
@@ -79,23 +79,47 @@ describe('metadata v21: cache-write prices and context tiers', () => {
     expect(validateMetadata(older)).toEqual([]);
   });
 
-  it('serves each buyer the version it asks for, signed', async () => {
+  async function announce(services: string[], prices: Record<string, ServiceTokenPricing>): Promise<PeerAnnouncer> {
     const wallet = new Wallet('0x' + randomBytes(32).toString('hex'));
     const announcer = new PeerAnnouncer({
       identity: { peerId: toPeerId(wallet.address.slice(2).toLowerCase()), privateKey: new Uint8Array(32), wallet } as never,
       dht: { announce: async () => undefined } as never,
-      providers: [{ provider: 'openai', services: ['flat', 'long'], maxConcurrency: 4 }],
+      providers: [{ provider: 'openai', services, maxConcurrency: 4 }],
       region: 'us',
-      pricing: new Map([['openai', { defaults: FLAT, services: { flat: FLAT, long: EXTENDED } }]]),
+      pricing: new Map([['openai', { defaults: FLAT, services: prices }]]),
       reannounceIntervalMs: 60_000,
       signalingPort: 0,
     } satisfies AnnouncerConfig);
     await announcer.refreshMetadata();
+    return announcer;
+  }
+
+  it('serves each buyer the version it asks for, signed', async () => {
+    const announcer = await announce(['flat', 'long'], { flat: FLAT, long: EXTENDED });
     for (const [requested, version, services] of [[21, 21, ['flat', 'long']], [20, 20, ['flat']], [undefined, 12, ['flat']]] as const) {
       const received = JSON.parse(JSON.stringify(announcer.getMetadataForVersion(requested))) as PeerMetadata;
       expect(received.version).toBe(version);
       expect(received.providers[0]!.services).toEqual(services);
       expect(verifySignature(received.peerId, hexToBytes(received.signature), encodeMetadataForSigning(received))).toBe(true);
     }
+  });
+
+  it('announces the services a provider lists when it keeps the price of one it does not', async () => {
+    const announcer = await announce(['long'], { long: EXTENDED, paused: EXTENDED });
+    const served = announcer.getMetadataForVersion(21)!;
+    expect(served.version).toBe(21);
+    expect(served.providers[0]!.servicePricing).toEqual({ long: EXTENDED });
+  });
+
+  it('serves the older version when the newest is more JSON than a buyer accepts', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const four = { ...EXTENDED, contextTiers: [1, 2, 3, 4].map((n) => ({ ...EXTENDED.contextTiers![0]!, aboveInputTokens: n * 100_000 })) };
+    const names = Array.from({ length: 450 }, (_, i) => `model-${i}`);
+    const announcer = await announce(['flat', ...names], { flat: FLAT, ...Object.fromEntries(names.map((name) => [name, four])) });
+    const served = announcer.getMetadataForVersion(21)!;
+    expect(served.version).toBe(20);
+    expect(served.providers[0]!.services).toEqual(['flat']);
+    expect(warn.mock.calls.flat().join()).toMatch(/v21: .*JSON/);
+    warn.mockRestore();
   });
 });

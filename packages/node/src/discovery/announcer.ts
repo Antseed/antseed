@@ -6,7 +6,9 @@ import type { PeerOffering } from "../types/capability.js";
 import type { DomainVerificationClaim, DomainVerificationMethod, GithubVerificationClaim, PeerMetadata, PeerVerifications, ProviderAnnouncement, ServiceCapabilities, ServiceHealth, ServicePerformance } from "./peer-metadata.js";
 import type { ProviderPricingMatrixEntry } from "@antseed/protocol/peer-pricing";
 import { announcedServicePricing } from "@antseed/buyer-core/pricing";
-import { METADATA_VERSION } from "./peer-metadata.js";
+import { EXTENDED_TOKEN_PRICING_METADATA_VERSION, METADATA_VERSION } from "./peer-metadata.js";
+import { hasExtendedTokenPricing } from "@antseed/protocol/token-pricing";
+import { MAX_METADATA_HTTP_RESPONSE_SIZE } from "./http-metadata-resolver.js";
 import {
   MAX_DOMAIN_LENGTH,
   MAX_DOMAIN_VERIFICATION_CLAIMS,
@@ -339,7 +341,10 @@ export class PeerAnnouncer {
         };
         if (pricing.services) {
           providerAnnouncement.servicePricing = Object.fromEntries(
-            Object.entries(pricing.services).map(([service, price]) => [service, announcedServicePricing(price)]),
+            Object.entries(pricing.services)
+              // A price may be kept for a service that is not on offer now; an extended one would fail the whole document.
+              .filter(([service, price]) => p.services.includes(service) || !hasExtendedTokenPricing(price))
+              .map(([service, price]) => [service, announcedServicePricing(price)]),
           );
         }
         const normalizedServiceCategories = this._normalizeServiceCategories(p.serviceCategories, p.services);
@@ -410,7 +415,12 @@ export class PeerAnnouncer {
     const failures: string[] = [];
     for (const version of SERVED_METADATA_VERSIONS) {
       try {
-        signed.set(version, this._signAndValidateMetadata(getMetadataCodec(version).fromLatest(latest)));
+        const metadata = this._signAndValidateMetadata(getMetadataCodec(version).fromLatest(latest));
+        // Context tiers take far more room as JSON than signed, and a buyer refuses an answer this large.
+        if (version >= EXTENDED_TOKEN_PRICING_METADATA_VERSION && Buffer.byteLength(JSON.stringify(metadata)) > MAX_METADATA_HTTP_RESPONSE_SIZE) {
+          throw new Error(`its JSON exceeds ${MAX_METADATA_HTTP_RESPONSE_SIZE} bytes`);
+        }
+        signed.set(version, metadata);
       } catch (err) {
         failures.push(`v${version}: ${err instanceof Error ? err.message : String(err)}`);
       }
