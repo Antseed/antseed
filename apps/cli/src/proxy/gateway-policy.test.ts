@@ -729,21 +729,28 @@ test('a model no known seller lists gets 404 at once, with one background refres
   assert.deepEqual([started, finished], [1, 0])
 })
 
-test('an unlisted model asked for with required parameters keeps its 422', async (t) => {
-  const h = await startHarness(t, [cheap])
-  assert.equal((await chat(h, { [REQUIRED_PARAMETERS_HEADER]: 'tools' }, 'qwen3-coder')).status, 422)
-})
-
-test('a stale peer cache, or a model listed only as failing, still waits for a refresh', async (t) => {
+test('a stale peer cache, a listed model no route fits, or required parameters still wait for a refresh', async (t) => {
   const services = { openai: { services: { 'qwen3-coder': ['openai-chat-completions' as const] } } }
   const seller = { ...makePeer('e', { input: 1, output: 1, trust: 90 }), providerServiceApiProtocols: services }
   const failing = { ...seller, providerServiceHealth: { openai: { services: { 'qwen3-coder': { status: 'failing' as const } } } } }
-  for (const [cached, updatedAtMs] of [[cheap, 1], [failing, Date.now()]] as const) {
+  const noProtocol = { ...cheap, providers: ['custom'], providerPricing: { custom: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'qwen3-coder': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } } }, providerServiceApiProtocols: undefined }
+  for (const [cached, updatedAtMs, headers, status] of [
+    [cheap, 1, {}, 200],
+    [failing, Date.now(), {}, 200],
+    [noProtocol, Date.now(), {}, 200],
+    [cheap, Date.now(), { [REQUIRED_PARAMETERS_HEADER]: 'tools' }, 422],
+  ] as const) {
     const h = await startHarness(t, [cached])
     delete (h.proxy as any)._getPeers
     ;(h.proxy as any)._cacheLastUpdatedAtMs = updatedAtMs
-    ;(h.proxy as any)._refreshPeersNow = async () => [seller]
-    assert.equal((await chat(h, {}, 'qwen3-coder')).status, 200)
+    let refreshed = false
+    ;(h.proxy as any)._refreshPeersNow = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      refreshed = true
+      return [seller]
+    }
+    const { status: answered } = await chat(h, headers, 'qwen3-coder')
+    assert.deepEqual([answered, refreshed], [status, true])
   }
 })
 

@@ -135,6 +135,7 @@ import {
   getExplicitProviderOverride,
   getExplicitPeerIdOverride,
   isOfferFreeByPrice,
+  isRequestedServiceMatch,
   narrowOfferToFreeProtocols,
   parseRequiredParametersHeader,
   REQUIRED_PARAMETERS_HEADER,
@@ -5475,11 +5476,10 @@ export class BuyerProxy {
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
       const cacheAgeMs = Date.now() - this._cacheLastUpdatedAtMs
-      // No seller in a fresh cache lists the model: answer 404 now, not after a full sweep.
       // A router's recommendation keeps the 502 that moves on to its next one.
       const fastMiss = source === 'direct' && selection.candidatePeers.length === 0 && routeRequiredParameters.length === 0
         && cacheAgeMs <= this._peerCacheTtlMs && !this._initialDiscoveryRunning()
-        && findAdvertisedServiceProtocols(peers, requestedService, true).length === 0
+        && !buildNetworkServiceOffers(peers, { includeFailing: true }).some((offer) => isRequestedServiceMatch(offer.serviceId, requestedService))
       if (fastMiss) {
         this._onModelNotFound(null, requestedService)
       } else if ((selection.candidatePeers.length === 0 || cacheAgeMs > this._peerCacheTtlMs) && !this._initialDiscoveryRunning()) {
