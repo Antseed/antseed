@@ -7,7 +7,7 @@ import type { ChannelChainState } from './console-api/handlers/wallet-mapping.js
 const CHAIN = async (): Promise<AntsChainConfig> => ({}) as AntsChainConfig
 const OPEN = { status: 1, deposit: 1_000_000n, settled: 0n, closeRequestedAt: 0n }
 const NOW = 1_700_000_000_000
-const body = (...ids: string[]) => ({ channels: ids.map((channelId) => ({ channelId, status: 'ghost', deadline: NOW / 1000 + 900 })) })
+const body = (...ids: string[]) => ({ channels: ids.map((channelId) => ({ channelId, status: 'ghost' })) })
 
 /** A reader on a chain that answers `chain[id]` (absent: that read fails), its clock, and what each read asked for. */
 function setup(chain: Record<string, number>) {
@@ -33,23 +33,77 @@ test('open channels are read at most every 30 s, all of them, and closed ones on
   assert.deepEqual(reads[1], ids)
 })
 
-test('a reserve that lands after "no record" was read is found, by a fresh read at once', async () => {
+test('a reserve that lands after "no record" was read is found within 30 s, and by a read after a transaction at once', async () => {
   const chain: Record<string, number> = { c1: 0 }
-  const { reads, clock, reader, read } = setup(chain)
-  await read('c1')
+  const { clock, reader, read } = setup(chain)
+  assert.deepEqual([(await read('c1')).states.get('c1')?.status, (await read('c1')).confirmed], [0, true])
   chain['c1'] = 1
-  clock.now += 1_000
   reader.expire()
   assert.equal((await read('c1')).states.get('c1')?.status, 1)
-  // The ordinary interval applies until the reserve deadline (15 minutes) has passed, ten minutes after it.
-  await read('c2')
+  // Long after the reserve deadline too: the interval is the same for every open row.
   chain['c2'] = 0
-  for (const [step, asked] of [[30_001, true], [30_001, true], [900_000, true], [60_000, false], [540_001, true]] as const) {
-    clock.now += step
-    const before = reads.length
-    await read('c2')
-    assert.equal(reads.length > before, asked, `after ${clock.now - NOW} ms`)
+  clock.now += 3_600_000
+  await read('c2')
+  chain['c2'] = 1
+  clock.now += 30_001
+  assert.equal((await read('c2')).states.get('c2')?.status, 1)
+})
+
+test('"no record" is forgotten when the next read fails: the reserve can have landed since', async () => {
+  const chain: Record<string, number> = { c1: 0 }
+  const { clock, read } = setup(chain)
+  await read('c1')
+  delete chain['c1']
+  clock.now += 30_001
+  assert.deepEqual(await read('c1'), { states: new Map(), confirmed: false })
+  chain['c1'] = 1
+  clock.now += 30_001
+  assert.equal((await read('c1')).states.get('c1')?.status, 1)
+})
+
+test('a row the buyer retires is read again at once, and what the chain says wins over a retired row', async () => {
+  const chain: Record<string, number> = { closed: 1, ghost: 1 }
+  const { reads, reader } = setup(chain)
+  const rows = (closed: object, ghost: object) => ({ channels: [{ channelId: 'closed', ...closed }, { channelId: 'ghost', ...ghost }] })
+  const active = { status: 'active', settledAmount: null }
+  await reader.read(rows(active, active), CHAIN)
+  // The buyer sees one close and gives up on the other; the chain cannot be read just then.
+  const ended = rows({ status: 'settled', settledAmount: '900000' }, { status: 'ghost', settledAmount: null })
+  delete chain['closed']
+  delete chain['ghost']
+  const { states, confirmed } = await reader.read(ended, CHAIN)
+  assert.deepEqual([reads.length, states.has('closed'), states.get('ghost')?.status, confirmed], [2, false, 1, false])
+  // The failed read is not repeated at once; after a transaction both answer, open or not.
+  await reader.read(ended, CHAIN)
+  assert.equal(reads.length, 2)
+  Object.assign(chain, { closed: 1, ghost: 1 })
+  reader.expire()
+  const after = await reader.read(ended, CHAIN)
+  assert.deepEqual([after.states.get('closed')?.status, after.states.get('ghost')?.status, after.confirmed], [1, 1, true])
+  // Read open with the row as it is: a later failure does not hide it again.
+  delete chain['closed']
+  reader.expire()
+  assert.equal((await reader.read(ended, CHAIN)).states.get('closed')?.status, 1)
+})
+
+test('a read slower than the interval is joined, and counts from when it ends', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const clock = { now: NOW }
+  const answers: Array<(states: Map<string, ChannelChainState>) => void> = []
+  const reader = new ChannelStateReader(() => new Promise((resolve) => { answers.push(resolve) }), () => clock.now)
+  for (let second = 0; second < 40; second += 8) {
+    const waiting = reader.read(body('c1'), CHAIN)
+    await new Promise((resolve) => setImmediate(resolve))
+    context.mock.timers.tick(3_000)
+    assert.equal((await waiting).confirmed, false)
+    clock.now += 8_000
   }
+  assert.equal(answers.length, 1)
+  answers[0]!(new Map([['c1', OPEN]]))
+  await new Promise((resolve) => setImmediate(resolve))
+  clock.now += 5_000
+  assert.equal((await reader.read(body('c1'), CHAIN)).confirmed, true)
+  assert.equal(answers.length, 1)
 })
 
 test('a failed read keeps the last states, unconfirmed, beside the ones that answered, and is not repeated for 30 s', async () => {
@@ -86,11 +140,9 @@ test('a chain that does not answer holds its own request for 3 s, and nobody els
 })
 
 test('after a transaction, a read that began before it neither counts nor overwrites the new state', async () => {
-  const clock = { now: NOW }
   const answers: Array<(states: Map<string, ChannelChainState>) => void> = []
-  const reader = new ChannelStateReader(() => new Promise((resolve) => { answers.push(resolve) }), () => clock.now)
+  const reader = new ChannelStateReader(() => new Promise((resolve) => { answers.push(resolve) }))
   const before = reader.read(body('c1'), CHAIN)
-  clock.now += 1
   reader.expire()
   const after = reader.read(body('c1'), CHAIN)
   await new Promise((resolve) => setImmediate(resolve))

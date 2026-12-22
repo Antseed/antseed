@@ -223,20 +223,18 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
 
       const localChannel = resolveOnChainChannel(globalOpts.dataDir, address, channelId);
 
-      // The chain decides, not the local status: the buyer retires a row when it
-      // gives up on the session, which leaves the channel open with its reserve locked.
+      // The chain decides, not the local status: a retired row can still be open, with its reserve locked.
       const spinner = ora(`Requesting timeout close for channel ${shortId(localChannel.sessionId, 18)}...`).start();
       try {
         const onChain = await channelsClient.getSession(localChannel.sessionId);
-        // Status first: a reserve that never landed reads as no channel at all, with no buyer.
         if (onChain.status === 0) {
           throw new Error('No channel with this id is recorded on-chain.');
         }
-        if (onChain.status !== ON_CHAIN_STATUS_ACTIVE) {
-          throw new Error(`On-chain channel is ${CHANNEL_STATUS_LABELS[onChain.status] ?? `status ${onChain.status}`}, not active.`);
-        }
         if (onChain.buyer.toLowerCase() !== address.toLowerCase()) {
           throw new Error(`Configured wallet ${address} is not the on-chain buyer for this channel.`);
+        }
+        if (onChain.status !== ON_CHAIN_STATUS_ACTIVE) {
+          throw new Error(`On-chain channel is ${CHANNEL_STATUS_LABELS[onChain.status] ?? `status ${onChain.status}`}, not active.`);
         }
         if (onChain.closeRequestedAt > 0n) {
           const waitSeconds = secondsUntilChannelWithdrawReady(

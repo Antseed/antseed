@@ -13,7 +13,7 @@ import { ChainReadCache } from '../proxy/chain-read-cache.js'
 import { buyerFetch } from './buyer-control.js'
 import { ChannelStateReader, sharedChannelStates } from './channel-states.js'
 import { createRewardsReader, gatewayChainProvider, REWARDS_TTL_MS } from './console-api/handlers/wallet-chain.js'
-import { baseUnitsToUsdc, mapBalances, OPEN_STATUSES, record, type ChannelChainState } from './console-api/handlers/wallet-mapping.js'
+import { baseUnitsToUsdc, CLOSED_STATUSES, mapBalances, OPEN_STATUSES, record, type ChannelChainState } from './console-api/handlers/wallet-mapping.js'
 import type { KeyRewards, KeyWalletBalance } from './server.js'
 
 const PRICES_TTL_MS = 10 * 60_000
@@ -49,7 +49,7 @@ export function pendingSpend(channelsBody: unknown, states: ReadonlyMap<string, 
     const inUse = OPEN_STATUSES.has(text(row['status']))
     const state = states.get(id)
     if (!state && inUse) unread.add(id)
-    if (state ? state.status !== 1 : !unread.has(id)) continue
+    if (state ? state.status !== 1 : !unread.has(id) || CLOSED_STATUSES.has(text(row['status']))) continue
     let signed = baseUnits(row['cumulativeSigned'])
     if (state && !inUse && signed > state.deposit) signed = state.deposit
     const settled = state ? state.settled : baseUnits(row['settledAmount'])

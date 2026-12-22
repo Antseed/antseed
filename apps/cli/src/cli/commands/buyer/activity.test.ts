@@ -79,10 +79,10 @@ test('buyer activity lists a channel the buyer retired while the chain holds it 
     // 5: the seller never opened it.
   })
   assert.match(output, /Active channels +\$2\.75 locked/)
-  assert.match(output, /\$0\.99 locked/)
+  assert.match(output, /\$1\.00 locked \(\$0\.01 signed, not settled\)/)
   assert.match(output, /closing +\$1\.00 locked/)
   // Signed away in full, not settled: the seller may still claim it.
-  assert.match(output, /up to \$0\.75 not settled yet/)
+  assert.match(output, /\$0\.75 locked \(\$0\.75 signed, not settled\)/)
   // Not the settled channel, nor the one the seller never opened.
   assert.deepEqual(output.match(/0x0{60}\d{4}/g), [id(3), id(1), id(2)])
   assert.doesNotMatch(output, /could not be checked/)

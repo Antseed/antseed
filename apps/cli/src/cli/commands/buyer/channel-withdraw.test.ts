@@ -161,17 +161,11 @@ for (const [status, label] of [[2, 'settled'], [3, 'timed out']] as const) {
     const id = '0x' + 'b2'.repeat(32);
     harness.seed(buyerChannel(id, harness.buyer, { status: 'ghost' }));
     const requestClose = context.mock.method(ChannelsClient.prototype, 'requestClose', async () => 'close-tx');
-    const written: string[] = [];
-    context.mock.method(process.stderr, 'write', (chunk: string | Uint8Array) => { written.push(String(chunk)); return true; });
-    context.mock.method(process, 'exit', (code?: string | number | null) => { throw new Error(`process.exit(${code})`); });
 
-    await assert.rejects(
-      harness.run(registerBuyerChannelsCommand, ['channels', 'request-close', id], { [id]: onChain(harness.buyer, status) }),
-      /process\.exit\(1\)/,
-    );
+    const message = await runFailing(context, () => harness.run(registerBuyerChannelsCommand, ['channels', 'request-close', id], { [id]: onChain(harness.buyer, status) }));
 
     // Refused by the chain read, not by the local status.
-    assert.match(written.join(''), new RegExp(`On-chain channel is ${label}, not active`));
+    assert.match(message, new RegExp(`On-chain channel is ${label}, not active`));
     assert.equal(requestClose.mock.callCount(), 0);
   });
 }
@@ -181,16 +175,10 @@ test('channels request-close says when no channel with the id is recorded on-cha
   const id = '0x' + 'b3'.repeat(32);
   harness.seed(buyerChannel(id, harness.buyer, { status: 'ghost' }));
   const requestClose = context.mock.method(ChannelsClient.prototype, 'requestClose', async () => 'close-tx');
-  const written: string[] = [];
-  context.mock.method(process.stderr, 'write', (chunk: string | Uint8Array) => { written.push(String(chunk)); return true; });
-  context.mock.method(process, 'exit', (code?: string | number | null) => { throw new Error(`process.exit(${code})`); });
 
-  await assert.rejects(
-    harness.run(registerBuyerChannelsCommand, ['channels', 'request-close', id], { [id]: MISSING_ON_CHAIN }),
-    /process\.exit\(1\)/,
-  );
+  const message = await runFailing(context, () => harness.run(registerBuyerChannelsCommand, ['channels', 'request-close', id], { [id]: MISSING_ON_CHAIN }));
 
-  assert.match(written.join(''), /No channel with this id is recorded on-chain/);
+  assert.match(message, /No channel with this id is recorded on-chain/);
   assert.equal(requestClose.mock.callCount(), 0);
 });
 
@@ -227,16 +215,10 @@ for (const operation of ['request-close', 'withdraw'] as const) {
     const id = '0x' + 'b6'.repeat(32);
     const requestClose = context.mock.method(ChannelsClient.prototype, 'requestClose', async () => 'close-tx');
     const withdraw = context.mock.method(ChannelsClient.prototype, 'withdraw', async () => 'withdraw-tx');
-    const written: string[] = [];
-    context.mock.method(process.stderr, 'write', (chunk: string | Uint8Array) => { written.push(String(chunk)); return true; });
-    context.mock.method(process, 'exit', (code?: string | number | null) => { throw new Error(`process.exit(${code})`); });
 
-    await assert.rejects(
-      harness.run(registerBuyerChannelsCommand, ['channels', operation, id], { [id]: onChain('0x' + '77'.repeat(20), 1) }),
-      /process\.exit\(1\)/,
-    );
+    const message = await runFailing(context, () => harness.run(registerBuyerChannelsCommand, ['channels', operation, id], { [id]: onChain('0x' + '77'.repeat(20), 1) }));
 
-    assert.match(written.join(''), /is not the on-chain buyer for this channel/);
+    assert.match(message, /is not the on-chain buyer for this channel/);
     assert.equal(requestClose.mock.callCount() + withdraw.mock.callCount(), 0);
   });
 
@@ -256,16 +238,10 @@ test('channels withdraw says when no channel with the id is recorded on-chain', 
   const harness = await buyerCommandHarness(context);
   const id = '0x' + 'b9'.repeat(32);
   const withdraw = context.mock.method(ChannelsClient.prototype, 'withdraw', async () => 'withdraw-tx');
-  const written: string[] = [];
-  context.mock.method(process.stderr, 'write', (chunk: string | Uint8Array) => { written.push(String(chunk)); return true; });
-  context.mock.method(process, 'exit', (code?: string | number | null) => { throw new Error(`process.exit(${code})`); });
 
-  await assert.rejects(
-    harness.run(registerBuyerChannelsCommand, ['channels', 'withdraw', id], { [id]: MISSING_ON_CHAIN }),
-    /process\.exit\(1\)/,
-  );
+  const message = await runFailing(context, () => harness.run(registerBuyerChannelsCommand, ['channels', 'withdraw', id], { [id]: MISSING_ON_CHAIN }));
 
-  assert.match(written.join(''), /No channel with this id is recorded on-chain/);
+  assert.match(message, /No channel with this id is recorded on-chain/);
   assert.equal(withdraw.mock.callCount(), 0);
 });
 

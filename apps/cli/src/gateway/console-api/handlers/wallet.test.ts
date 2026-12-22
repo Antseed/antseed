@@ -367,6 +367,17 @@ test('GET channels says in a header when the chain has not answered for all of t
   assert.deepEqual(await list(), [['0xchannel', '0xold'], '1'])
 })
 
+test('GET channels shows a channel the buyer saw close as closed though the chain cannot be read just then', async () => {
+  const row: Record<string, unknown> = { channelId: '0xc', peerId: PEER_A, status: 'active', cumulativeSigned: '900000', settledAmount: null }
+  const states = new Map<string, ChannelChainState>([['0xc', { status: 1, deposit: 1_000_000n, settled: 0n, closeRequestedAt: 0n }]])
+  const router = setup({ buyer: async () => new Response(JSON.stringify({ channels: [row] })), readChannelStates: async () => new Map(states) })
+  const statuses = async () => (await listChannels(router, '/workspaces/ws_team/channels?all=1')).body.map((channel) => [channel.status, channel.reserved])
+  assert.deepEqual(await statuses(), [['active', '1.000000']])
+  Object.assign(row, { status: 'settled', settledAmount: '900000' })
+  states.clear()
+  assert.deepEqual(await statuses(), [['settled', '0.000000']])
+})
+
 test('applyChannelChainState lists a retired row only while the chain holds something for it', () => {
   const retired = mapChannel({ channelId: '0xc', peerId: PEER_A, status: 'ghost', cumulativeSigned: '1500000', cooperativeCloseSupported: true })!
   const state = (status: number, settled: bigint): ChannelChainState => ({ status, deposit: 1_000_000n, settled, closeRequestedAt: 0n })

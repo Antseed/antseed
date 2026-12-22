@@ -136,6 +136,8 @@ export interface ChannelChainState {
 
 /** A channel with one of these holds funds, and a buyer row with one is still in use. */
 export const OPEN_STATUSES: ReadonlySet<string> = new Set(['active', 'open', 'pending', 'closing', 'close_requested', 'withdrawable'])
+/** A buyer row with one of these saw its channel close; any other retired row only gave up on it. */
+export const CLOSED_STATUSES: ReadonlySet<string> = new Set(['settled', 'timeout'])
 
 /**
  * The buyer's channel store can lag the chain (a seller-side settle or close

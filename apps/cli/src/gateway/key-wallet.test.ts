@@ -105,6 +105,34 @@ test('a channel retired before the chain answered for it still counts, unconfirm
   })
 })
 
+test('a channel the buyer sees close is not charged twice, whether or not the chain answers just then', async () => {
+  for (const up of [true, false]) {
+    const row = channel({ cumulativeSigned: '900000' })
+    let state: typeof OPEN | null = OPEN
+    await withBuyer(() => [row], async (_chain, ids) => new Map(state ? ids.map((id) => [id, state!]) : []), async (reader, clock) => {
+      assert.deepEqual(pendingOf(await reader.balance('team-a')), ['0.900000', false])
+      // Closed outside the console, a few seconds later: the deposits already lack what was settled.
+      clock.now += 5_000
+      Object.assign(row, { status: 'settled', settledAmount: '900000' })
+      state = up ? { ...OPEN, status: 2, settled: 900_000n } : null
+      assert.deepEqual(pendingOf(await reader.balance('team-a')), ['0.000000', !up])
+    })
+  }
+})
+
+test('signed spend counts while the chain cannot say whether a reserve landed, past its deadline too', async () => {
+  let state: typeof OPEN | null = { ...OPEN, status: 0, deposit: 0n }
+  await withBuyer(() => [channel({ cumulativeSigned: '900000', deadline: 1_700_000_015 })], async (_chain, ids) => new Map(state ? ids.map((id) => [id, state!]) : []), async (reader, clock) => {
+    await reader.balance('team-a')
+    state = null
+    clock.now += 50_000
+    assert.deepEqual(pendingOf(await reader.balance('team-a')), ['0.900000', true])
+    state = OPEN
+    clock.now += 35_000
+    assert.deepEqual(pendingOf(await reader.balance('team-a')), ['0.900000', false])
+  })
+})
+
 test('a failed channel list keeps the last pending spend, marked stale, instead of zero', async () => {
   let channelsUp = true
   await withBuyer(() => (channelsUp ? [channel({ cumulativeSigned: '400000' })] : null), async (_chain, ids) => new Map(ids.map((id) => [id, OPEN])), async (reader) => {

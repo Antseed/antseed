@@ -300,14 +300,14 @@ interface OnChainChannelState {
 async function readOnChainChannelState(config: AntseedConfig, rows: DaemonChannelRow[]): Promise<OnChainChannelState> {
   const state: OnChainChannelState = { locked: new Map(), status: new Map() }
   try {
-    // Batched; a channel behind its seller's facade contract is found there.
     const states = await readChannelStates(requireCryptoConfig(config), rows.map((row) => row.channelId), new Map(rows.map((row) => [row.channelId, row.seller])))
     for (const row of rows) {
       const info = states.get(row.channelId)
-      if (!info) continue // not read: its amount stays unknown
-      // Status 0 is recorded too: a successful read with no record anywhere means
+      if (!info) continue
+      // Record status 0 too: a successful read with no record anywhere means
       // the seller never landed reserve() on-chain (or the channel predates a
-      // Channels redeployment).
+      // Channels redeployment) — distinct from a failed read, where nothing
+      // is recorded and the amount stays genuinely unknown.
       state.status.set(row.channelId, { status: info.status, closeRequestedAt: Number(info.closeRequestedAt) })
       if (info.status !== 1) continue // settled/timed-out: nothing is held any more
       const { deposit, settled } = info
@@ -490,10 +490,10 @@ export function registerBuyerActivityCommand(buyerCmd: Command): void {
           let lockedAmount: string
           if (!entry) {
             lockedAmount = chalk.dim('locked amount unavailable')
-          } else if (entry.recoverable === 0n) {
-            lockedAmount = chalk.dim(`up to ${formatUsd(entry.reserve)} not settled yet`)
+          } else if (entry.recoverable === entry.reserve) {
+            lockedAmount = `${formatUsd(entry.reserve)} locked`
           } else {
-            lockedAmount = `${formatUsd(entry.recoverable)} locked`
+            lockedAmount = `${formatUsd(entry.reserve)} locked ${chalk.dim(`(${formatUsd(entry.reserve - entry.recoverable)} signed, not settled)`)}`
           }
           console.log(`  ${name.padEnd(24)} ${effectiveStatus(row).padEnd(12)} ${lockedAmount}`)
           console.log(chalk.dim(`    ${row.channelId}`))
