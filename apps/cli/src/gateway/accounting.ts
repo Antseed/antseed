@@ -146,6 +146,8 @@ export interface AdmitOptions {
   videoCreate?: boolean
   /** A video job's own poll or download, admitted without that job's commitment. */
   videoJob?: string
+  /** Checks that there is room without holding it, for a request that is not paid yet. */
+  checkOnly?: boolean
 }
 
 export type Admission =
@@ -450,6 +452,11 @@ export class GatewayAccounting {
   }
 
 
+  /** What each request holds against its key's caps while in flight. */
+  get holdUsdc(): number {
+    return this._options.holdUsdc
+  }
+
   /** Whether any level above or at the key caps spend (so admission depends on the spend feed). */
   hasBudgets(key: ApiKeyRecord, context: KeyContext = this._context(key)): boolean {
     return this._budgetChecks(key, context).some(({ limits }) => hasSpendLimits(limits))
@@ -487,7 +494,7 @@ export class GatewayAccounting {
    * admitted without its own commitment (`videoJob`), which they would
    * otherwise count twice.
    */
-  admit(key: ApiKeyRecord, context: KeyContext = this._context(key), { videoCreate = false, videoJob }: AdmitOptions = {}): Admission {
+  admit(key: ApiKeyRecord, context: KeyContext = this._context(key), { videoCreate = false, videoJob, checkOnly = false }: AdmitOptions = {}): Admission {
     const now = this._now()
     // A job that still holds its price already covers its delivery's charge, and one that holds nothing (free,
     // or already charged: the buyer charges a job once) has none to come: its own polls and download are
@@ -521,6 +528,7 @@ export class GatewayAccounting {
     // at once cannot both be told the same room.
     if (videoCreate && remainingUsdc !== null) remainingUsdc = Math.min(remainingUsdc, this._maxVideoRequestUsdc)
     const tag = newRequestTag()
+    if (checkOnly) return { ok: true, tag, remainingUsdc }
     const hold: Hold = {
       keyId: key.id,
       memberId: key.ownerMemberId,

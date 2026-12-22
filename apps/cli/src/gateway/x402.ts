@@ -207,9 +207,9 @@ export class X402Facilitator {
   }
 
   /** Like `verify`, but throws when the answer leaves open whether the payment is valid. */
-  async verifyOrThrow(payment: PaymentPayload<unknown>, requirements: PaymentRequirements): Promise<{ isValid: boolean; invalidReason?: string }> {
+  async verifyOrThrow(payment: PaymentPayload<unknown>, requirements: PaymentRequirements): Promise<{ isValid: boolean; invalidReason?: string; payer?: string }> {
     const { status, body } = await this._post('verify', payment, requirements)
-    const answer = body as { isValid: boolean; invalidReason?: string }
+    const answer = body as { isValid: boolean; invalidReason?: string; payer?: string }
     if (typeof answer.isValid === 'boolean') return answer
     // A payment that the facilitator cannot read is no better the next time.
     if (status === 400) return { isValid: false, invalidReason: 'invalid_payload' }

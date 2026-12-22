@@ -9,8 +9,8 @@ import { X402Facilitator, decodeHeaderJson, type PaymentPayload, type PaymentReq
 
 /** Canton tokens have 10 decimals, USD amounts here 6. */
 const CANTON_UNITS_PER_USDC_UNIT = 10_000
-/** Payments checked at once: a slow facilitator must not pile up requests that are not paid yet. */
-const MAX_CHECKS = 32
+/** Payments checked at once, and settled at once: requests that are not paid yet must not pile up, nor keep out one that passed the check. */
+const MAX_PENDING = 32
 /** The answer of a facilitator that remembers settling the payment before. */
 const ALREADY_SETTLED = 'invalid_exact_canton_payment_already_settled'
 /** The refusal of a payment whose ledger transaction has bought a request. */
@@ -87,7 +87,7 @@ export interface RequestPayment {
 export class X402Requests {
   /** Payments being settled, or whose request is being answered: two requests never share one. */
   private readonly _inUse = new Set<string>()
-  private _checks = 0
+  private readonly _pending = { check: 0, settle: 0 }
   private readonly _facilitator: X402Facilitator
   private readonly _request: ReturnType<typeof soldRequest>
   private _facilitatorExtra: Record<string, unknown> | null = null
@@ -123,33 +123,28 @@ export class X402Requests {
     return { id: createHash('sha256').update(`${requirements.amount} ${signature}`).digest('hex'), model, signature, requirements, owed: true }
   }
 
-  /** What is wrong with a payment, or null. It is not settled yet. */
-  async check({ id, signature, requirements }: RequestPayment): Promise<string | null> {
-    if (!signature) return 'PAYMENT-SIGNATURE header is required'
+  /** Who signed a payment (its own id when that is not known), or what is wrong with it. It is not settled yet. */
+  async check({ id, signature, requirements }: RequestPayment): Promise<{ payer: string } | { refused: string }> {
+    if (!signature) return { refused: 'PAYMENT-SIGNATURE header is required' }
     // It passed before it was sent to be settled, and by now it may have settled or expired.
-    if (this._store.requestPayment(id)) return null
+    const known = this._store.requestPayment(id)
+    if (known) return { payer: known.payer }
     const payload = decodeHeaderJson<PaymentPayload<unknown>>(signature)
-    if (!payload) return 'invalid_payload'
-    if (this._checks >= MAX_CHECKS) throw new Error('too many payments are being checked')
-    this._checks += 1
-    try {
-      const { isValid, invalidReason } = await this._facilitator.verifyOrThrow(payload, requirements)
-      return isValid ? null : invalidReason ?? 'invalid_payload'
-    } finally {
-      this._checks -= 1
-    }
+    if (!payload) return { refused: 'invalid_payload' }
+    const { isValid, invalidReason, payer } = await this._limited('check', () => this._facilitator.verifyOrThrow(payload, requirements))
+    return isValid ? { payer: payer ?? id } : { refused: invalidReason ?? 'invalid_payload' }
   }
 
   /**
-   * Settles a checked payment and keeps it for one request, until `finish`.
+   * Settles a payment of `payer` that passed the check, and keeps it for one request, until `finish`.
    * Throws when its outcome is not known: the client may have paid.
    */
-  async settle(payment: RequestPayment): Promise<SettlementResponse> {
+  async settle(payment: RequestPayment, payer: string): Promise<SettlementResponse> {
     if (this._inUse.has(payment.id)) throw new Error('the payment is in use')
     this._inUse.add(payment.id)
     let settled = false
     try {
-      const settlement = await this._settle(payment)
+      const settlement = await this._settle(payment, payer)
       settled = settlement.success
       return settlement
     } finally {
@@ -163,12 +158,14 @@ export class X402Requests {
     this._inUse.delete(id)
   }
 
-  private async _settle({ id, signature, requirements }: RequestPayment): Promise<SettlementResponse> {
+  private async _settle({ id, signature, requirements }: RequestPayment, payer: string): Promise<SettlementResponse> {
     const known = this._store.requestPayment(id)
     if (known?.state === 'settled') return known.receipt
     if (known?.state === 'used') return { ...known.receipt, ...DUPLICATE }
-    if (!known) this._store.addRequestPayment(id)
-    const answer = await this._facilitator.settleOrThrow(decodeHeaderJson<PaymentPayload<unknown>>(signature)!, requirements)
+    const answer = await this._limited('settle', () => {
+      if (!known) this._store.addRequestPayment(id, payer)
+      return this._facilitator.settleOrThrow(decodeHeaderJson<PaymentPayload<unknown>>(signature)!, requirements)
+    })
     // `known`: this gateway sent the payment before, and the facilitator's answer got lost.
     if (answer.success || (known && answer.transaction && answer.errorReason === ALREADY_SETTLED)) {
       const receipt = { ...answer, success: true, errorReason: undefined }
@@ -179,5 +176,15 @@ export class X402Requests {
     }
     this._store.deleteRequestPayment(id)
     return answer.success ? { ...answer, ...DUPLICATE } : answer
+  }
+
+  private async _limited<T>(step: 'check' | 'settle', call: () => Promise<T>): Promise<T> {
+    if (this._pending[step] >= MAX_PENDING) throw new Error(`too many payments are pending (${step})`)
+    this._pending[step] += 1
+    try {
+      return await call()
+    } finally {
+      this._pending[step] -= 1
+    }
   }
 }

@@ -152,10 +152,11 @@ async function sell(t: TestContext, daily: number | null = null) {
 }
 
 test('a request without an API key is answered once its payment on Canton settles', async (t) => {
-  const { secret, answers, served, settled, ask } = await sell(t)
+  const { secret, answers, logged, served, settled, ask } = await sell(t)
   const { verify } = answers
   const asked = await ask(null)
   assert.equal(asked.status, 402)
+  assert.equal(asked.headers['x-should-retry'], undefined)
   assert.deepEqual(asked.required!.accepts, [{
     scheme: 'exact',
     network: 'canton:mainnet',
@@ -172,6 +173,7 @@ test('a request without an API key is answered once its payment on Canton settle
   ] as const) {
     answers.verify = (res) => json(res, status, answer)
     assert.equal((await ask('tx-1')).required!.error, error)
+    assert.ok(logged.some((message) => message.endsWith(`reason=${error}`)))
   }
   answers.verify = verify
   assert.equal(settled.length, 0)
@@ -192,20 +194,25 @@ test('a request without an API key is answered once its payment on Canton settle
 })
 
 test('a payment whose request failed buys one more try at the same price, also after a restart', async (t) => {
-  const { key, answers, alerted, settled, restart, ask } = await sell(t)
+  const { key, answers, alerted, settled, restart, ask, holdBack } = await sell(t)
   const { buyer } = answers
   // The gateway is out of credits: the operator is told, and the client is not asked to pay again.
-  const outOfCredits = { code: 'antseed_buyer_fault', param: 'insufficient_deposits', message: 'You are out of Antseed credits' }
-  answers.buyer = (res) => json(res, 402, { error: outOfCredits })
+  answers.buyer = (res) => json(res, 402, { error: { code: 'antseed_buyer_fault', param: 'insufficient_deposits', message: 'You are out of Antseed credits' } })
   const failed = await ask('tx-1')
   assert.equal(failed.status, 503)
-  assert.deepEqual(failed.error, outOfCredits)
+  assert.equal(failed.error.code, 'sold_out')
+  // Nor when a seller wants more than the gateway pays.
+  answers.buyer = (res) => json(res, 402, { error: 'payment_required', peerId: 'a'.repeat(40) })
+  assert.equal((await ask('tx-1')).error.code, 'sold_out')
   assert.deepEqual(alerted, [key.id])
+  // An SDK that tried again by itself would sign another payment.
+  assert.equal(failed.headers['x-should-retry'], 'false')
   assert.equal((await ask('tx-1', { model: 'glm-5' })).status, 402)
   assert.equal(settled.length, 2)
 
   await restart()
-  const forwarded = new Promise<() => void>((resolve) => { answers.buyer = (...args) => resolve(() => buyer(...args)) })
+  answers.buyer = buyer
+  const forwarded = holdBack('buyer')
   const again = ask('tx-1')
   const answer = await forwarded
   assert.equal((await ask('tx-1')).status, 503)
@@ -255,7 +262,7 @@ test('an answer that breaks off, or is an error, does not use its payment', asyn
 })
 
 test('a client that leaves before its request is sent keeps its payment, one that leaves later has used it', async (t) => {
-  const { answers, buyerServer, logged, served, settled, restart, open, ask } = await sell(t)
+  const { answers, buyerServer, logged, served, settled, spendFeed, restart, open, ask, holdBack } = await sell(t, 100_000_000)
   const { buyer, settle } = answers
   const leave = async (req: http.ClientRequest) => {
     req.on('error', () => {})
@@ -263,40 +270,53 @@ test('a client that leaves before its request is sent keeps its payment, one tha
     // Another round trip: by then the gateway has seen the first client leave.
     await ask(null)
   }
-  const settling = new Promise<() => void>((resolve) => { answers.settle = (...args) => resolve(() => settle(...args)) })
-  const early = open('tx-1')
-  const finishSettling = await settling
-  await leave(early)
-  finishSettling()
-  answers.settle = settle
-  await ask(null)
-  assert.equal(served.length, 0)
+  // It pays only when it is still there after the check.
+  for (const [step, payment] of [['verify', 'tx-0'], ['settle', 'tx-1']] as const) {
+    const reached = holdBack(step)
+    const leaving = open(payment)
+    const answer = await reached
+    await leave(leaving)
+    answer()
+    await ask(null)
+  }
 
-  // Once it is paid, it waits for a buyer that is restarting.
+  // Once it is paid, it waits for a buyer that is restarting: before it is sent, or when the buyer refused it.
+  answers.settle = (...args) => {
+    answers.settle = settle
+    spendFeed.state = 'unreachable'
+    settle(...args)
+  }
+  const unsent = open('tx-2')
+  await waitFor(() => logged.some((message) => message.includes('update-of-tx-2')))
+  await leave(unsent)
+  spendFeed.state = 'reporting'
   const { port } = buyerServer.address() as AddressInfo
   await new Promise((resolve) => buyerServer.close(resolve))
-  const waiting = open('tx-1')
+  const refused = open('tx-1')
   await waitFor(() => logged.some((message) => message.includes('until the buyer is back')))
-  await leave(waiting)
+  await leave(refused)
   await once(buyerServer.listen(port, '127.0.0.1'), 'listening')
-  assert.equal((await ask('tx-1')).status, 200)
-  assert.equal(settled.length, 1)
+  assert.equal(served.length, 0)
+  for (const payment of ['tx-1', 'tx-2']) assert.equal((await ask(payment)).status, 200)
 
-  const stream = async (payment: string, status = 200) => {
+  const stream = async (payment: string, status = 200, last = '') => {
     const streaming = new Promise<http.IncomingMessage>((resolve) => {
       answers.buyer = (res, req) => {
-        res.writeHead(status, { 'content-type': 'text/event-stream' }).write(event({ content: 'Hel' }))
+        res.writeHead(status, { 'content-type': 'text/event-stream' }).write(event({ content: 'Hel' }) + last)
         resolve(req)
       }
     })
     const late = open(payment, { stream: true })
-    const [upstream] = await Promise.all([streaming, once(late, 'response')])
+    const [upstream, [res]] = await Promise.all([streaming, once(late, 'response')])
+    await once(res, 'data')
     late.on('error', () => {})
     answers.buyer = buyer
     return { late, upstream }
   }
-  for (const [payment, status, next] of [['tx-2', 200, 402], ['tx-3', 503, 200]] as const) {
-    const { late, upstream } = await stream(payment, status)
+  // An SDK closes the connection when it reads an error.
+  const failure = 'event: error\ndata: {"error":{"message":"The provider failed"}}\n\n'
+  for (const [payment, status, last, next] of [['tx-3', 200, '', 402], ['tx-4', 503, '', 200], ['tx-6', 200, failure, 200]] as const) {
+    const { late, upstream } = await stream(payment, status, last)
     await Promise.all([once(upstream.socket, 'close'), leave(late)])
     assert.equal((await ask(payment, { stream: true })).status, next)
   }
@@ -315,9 +335,10 @@ test('a client that leaves before its request is sent keeps its payment, one tha
   assert.equal((await ask('tx-7')).status, 200)
 
   // When the gateway stops first, the payment still buys the request.
-  await stream('tx-4')
+  await stream('tx-5')
   await restart()
-  assert.equal((await ask('tx-4', { stream: true })).status, 200)
+  assert.equal((await ask('tx-5', { stream: true })).status, 200)
+  assert.deepEqual(settled.map(({ paymentPayload }) => paymentPayload.payload.hash), ['tx-1', 'tx-2', 'tx-3', 'tx-4', 'tx-6', 'tx-7', 'tx-5'])
 })
 
 test('a payment with an unknown outcome is answered 503, never 402', async (t) => {
@@ -389,23 +410,32 @@ test('one ledger transaction buys one request, whatever header it comes in', asy
   assert.equal(served.length, 1)
 })
 
-test('payments being checked hold none of the budget, and their number is limited', async (t) => {
-  const { store, key, secret, answers, settled, ask } = await sell(t)
-  // Room for one request at a time.
-  store.updateWorkspace(key.workspaceId, { limits: { daily: 300_000 } })
-  const waiting: http.ServerResponse[] = []
-  const stalled = new Promise<void>((resolve) => { answers.verify = (res) => { if (waiting.push(res) === 32) resolve() } })
-  const refused = Array.from({ length: 32 }, (_, index) => ask(`tx-${index}`))
-  await stalled
-  assert.equal((await ask('tx-32')).status, 503)
-  assert.equal((await ask(null)).status, 402)
-  assert.equal((await ask(null, {}, { authorization: `Bearer ${secret}` })).status, 200)
-
-  answers.verify = (res) => json(res, 200, { isValid: false, invalidReason: 'invalid_exact_canton_signature' })
-  for (const res of waiting) answers.verify(res, res.req, '')
-  for (const { status } of await Promise.all(refused)) assert.equal(status, 402)
-  assert.equal((await ask('tx-32')).required!.error, 'invalid_exact_canton_signature')
-  assert.equal(settled.length, 0)
+test('the number of payments with the facilitator is limited', async (t) => {
+  const { secret, answers, ask } = await sell(t)
+  const { settle } = answers
+  answers.settle = (res) => res.destroy()
+  assert.equal((await ask('tx-checked')).status, 503)
+  answers.settle = settle
+  for (const [step, refusal] of [
+    ['verify', { isValid: false, invalidReason: 'invalid_exact_canton_signature' }],
+    ['settle', { success: false, errorReason: 'invalid_exact_canton_insufficient_funds' }],
+  ] as const) {
+    const working = answers[step]
+    const waiting: http.ServerResponse[] = []
+    const stalled = new Promise<void>((resolve) => { answers[step] = (res) => { if (waiting.push(res) === 32) resolve() } })
+    const refused = Array.from({ length: 32 }, (_, index) => ask(`tx-${index}`))
+    await stalled
+    assert.equal((await ask('tx-32')).status, 503)
+    assert.equal((await ask(null)).status, 402)
+    assert.equal((await ask(null, {}, { authorization: `Bearer ${secret}` })).status, 200)
+    // Payments that are being checked don't keep out one that has passed the check.
+    if (step === 'verify') assert.equal((await ask('tx-checked')).status, 200)
+    answers[step] = (res) => json(res, 200, refusal)
+    for (const res of waiting) json(res, 200, refusal)
+    // The one that found no place was not sent, so its refusal is final too.
+    for (const { required } of [...await Promise.all(refused), await ask('tx-32')]) assert.equal(required!.error, Object.values(refusal)[1])
+    answers[step] = working
+  }
 })
 
 test('a request that can cost more than its price is refused before it is paid', async (t) => {
@@ -427,13 +457,87 @@ test('a request that can cost more than its price is refused before it is paid',
   assert.equal(settled.length, 0)
 })
 
-test('a request its key has no budget for is refused before it is paid', async (t) => {
-  const { store, key, settled, ask } = await sell(t, 1_000_000)
-  store.recordLedgerEntry({ kind: 'spend', keyId: key.id, buyerIdentity: key.buyerIdentity, amountUsdc: 1_000_000, externalRef: 'spent', createdAt: Date.now() })
-  const { required, error } = await ask('tx-1')
-  assert.equal(error.code, 'spend_limit_reached')
-  assert.equal(required, null)
+test('a request holds budget only once it is paid, and is not sold without room for it', async (t) => {
+  const { store, key, secret, logged, settled, spendFeed, ask, holdBack } = await sell(t)
+  const askWithKey = () => ask(null, {}, { authorization: `Bearer ${secret}` })
+  const refusedUnpaid = async (payment: string) => {
+    const { status, error, receipt } = await ask(payment)
+    assert.deepEqual([status, error.code, receipt], [503, 'sold_out', null])
+  }
+  // Room for one request, which holds it for a while after its answer too.
+  store.updateWorkspace(key.workspaceId, { limits: { daily: 300_000 } })
+  const settling = holdBack('settle')
+  const first = ask('tx-1')
+  const settle = await settling
+  // One client is paying for that room, so it is not sold twice. Nor is it while the paid request waits for a buyer that is restarting.
+  await refusedUnpaid('tx-2')
+  let refresh = () => {}
+  spendFeed.refreshed = new Promise((resolve) => { refresh = resolve })
+  spendFeed.state = 'unreachable'
+  settle()
+  await waitFor(() => logged.some((message) => message.includes('update-of-tx-1')))
+  spendFeed.state = 'reporting'
+  await refusedUnpaid('tx-2')
+  // A request with a key can still take it.
+  assert.equal((await askWithKey()).status, 200)
+  refresh()
+  const { status, error, receipt } = await first
+  assert.deepEqual([status, error.code, receipt], [503, 'sold_out', receiptOf('tx-1')])
+  await refusedUnpaid('tx-2')
+
+  // Room for one more.
+  store.updateWorkspace(key.workspaceId, { limits: { daily: 600_000 } })
+  const forwarded = holdBack('buyer')
+  const again = ask('tx-1')
+  const answer = await forwarded
+  assert.equal((await askWithKey()).error.code, 'spend_limit_reached')
+  answer()
+  assert.equal((await again).status, 200)
+  assert.equal(settled.length, 1)
+})
+
+test('room that is being paid for is not sold again, and one payer can only take a part of it', async (t) => {
+  // Room for six.
+  const { answers, ask } = await sell(t, 1_800_000)
+  const { settle } = answers
+  // Copies of a used payment pass this check too. A facilitator need not name the payer.
+  answers.verify = (res, _req, body) => json(res, 200, { isValid: true, payer: JSON.parse(body).paymentPayload.payload.hash.startsWith('a') ? 'a' : null })
+  // These were sent before, with an unknown outcome, and are not checked again.
+  answers.settle = (res) => json(res, 429, {})
+  for (const payment of ['a-1', 'a-5']) assert.equal((await ask(payment)).status, 503)
+  const settling: Array<() => unknown> = []
+  answers.settle = (...args) => settling.push(() => settle(...args))
+  const paying: Array<ReturnType<typeof ask>> = []
+  for (const [payment, sold] of [['a-1', true], ['a-2', true], ['a-3', true], ['a-4', true], ['a-5', false], ['b-1', true], ['c-1', true], ['d-1', false]] as const) {
+    const asked = ask(payment)
+    if (sold) {
+      paying.push(asked)
+      await waitFor(() => settling.length === paying.length)
+    } else {
+      assert.equal((await asked).error.code, 'sold_out')
+    }
+  }
+  for (const answer of settling) answer()
+  // Everyone who paid is served.
+  assert.deepEqual((await Promise.all(paying)).map(({ status }) => status), paying.map(() => 200))
+  assert.equal(settling.length, paying.length)
+})
+
+test('a key that may not spend sells the answers of free sellers, however long a payment takes to settle', async (t) => {
+  const { capabilities, answers, buyerServer, served, settled, ask } = await sell(t, 0)
+  // An older buyer would pay other sellers too, so nobody pays for its answers.
+  const known = capabilities.splice(0)
+  assert.equal((await ask('tx-1')).error.code, 'buyer_upgrade_required')
   assert.equal(settled.length, 0)
+  capabilities.push(...known)
+  const { settle } = answers
+  answers.settle = (...args) => {
+    // As the buyer does with a connection that is idle for some seconds.
+    buyerServer.closeIdleConnections()
+    setTimeout(() => settle(...args), 20)
+  }
+  assert.equal((await ask('tx-1')).status, 200)
+  assert.match(String(served[0]!.headers['x-antseed-routing-policy']), /./)
 })
 
 test('readX402Requests names what is wrong with its file', () => {

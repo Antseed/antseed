@@ -90,6 +90,10 @@ const CHAT_COMPLETIONS_PATH = '/v1/chat/completions'
 const MAX_SOLD_HEADER_BYTES = 32 * 1024
 /** A longer response is no answer to a sold request, whose output is limited. */
 const MAX_SOLD_ANSWER_BYTES = 4 * 1024 * 1024
+/** Requests that one payer can be paying for at once: copies of a used payment pass the check too, and take room from others. */
+const MAX_PAYING_PER_PAYER = 4
+/** Told to a client without an API key when its request cannot be served: the reason is not its business. */
+const SOLD_OUT = { error: { message: 'Sold out for now. Send the request again later, with the same PAYMENT-SIGNATURE.', type: 'api_error', code: 'sold_out' } }
 /** How much of a failed response is read for its error code and message. */
 const MAX_ERROR_BODY_BYTES = 16 * 1024
 const MAX_ERROR_MESSAGE_CHARS = 500
@@ -305,6 +309,8 @@ export class GatewayServer {
   private _retentionTimer: ReturnType<typeof setInterval> | null = null
   private _backfilling: Promise<void> | null = null
   private _pruning: Promise<number> | null = null
+  /** Who pays for the sold requests that are being paid for, or are paid and hold no budget yet. */
+  private readonly _paying = new Map<http.ServerResponse, string>()
   private readonly _exporter: OtlpExporter
 
   constructor(private readonly _options: GatewayServerOptions) {
@@ -322,7 +328,7 @@ export class GatewayServer {
         this._log(`gateway error: ${errorMessage(error)}`)
         if (!res.headersSent) sendError(res, 500, 'api_error', 'internal_error', 'Gateway error')
         else res.destroy()
-      })
+      }).finally(() => this._paying.delete(res))
     })
     await new Promise<void>((resolve, reject) => {
       this._server!.once('error', reject)
@@ -460,7 +466,7 @@ export class GatewayServer {
     const requestKey = this._requestKey(req)
     // A request that names no API key can be bought; one with a wrong key is still refused.
     const keyless = !req.headers.authorization && !requestKey
-    const sales = keyless && route.prefix === CHAT_COMPLETIONS_PATH ? this._options.x402Requests : null
+    const sales = keyless && route.prefix === CHAT_COMPLETIONS_PATH ? this._options.x402Requests ?? null : null
     const authenticated = this._authenticate(res, `${method} ${path}`, sales ? this._options.store.getKey(sales.config.keyId) : requestKey)
     if (!authenticated) return
     const { key, context } = authenticated
@@ -535,8 +541,8 @@ export class GatewayServer {
       resumed.resume(res)
       return
     }
-    // Before admission, so that a request without a valid payment holds none of the key's budget.
-    const payment = sales && quote ? await this._checkPayment(req, res, sales, quote) : null
+    // First, because it can take minutes: until it is paid, a request holds no budget and no buyer connection.
+    const payment = sales && quote ? await this._takePayment(req, res, sales, quote, key, context, isFreeOnlyPolicy(policy.policy)) : null
     if (sales && !payment) return
     // Any request carrying a free-only policy (inference, video creates, or model discovery)
     // must reach a buyer verified on the forwarding socket to advertise `free-only-routing`.
@@ -559,7 +565,7 @@ export class GatewayServer {
     try {
       const skipBudgetAdmission = route.paid && !video && buyerAgent !== null
       const needsBudgetAdmission = route.paid && !skipBudgetAdmission
-      const admission = await this._admit(res, needsBudgetAdmission, key, context, { videoCreate: video?.action === 'create', ...(videoJob ? { videoJob } : {}) })
+      const admission = await this._admit(res, needsBudgetAdmission, key, context, { videoCreate: video?.action === 'create', ...(videoJob ? { videoJob } : {}) }, sales !== null)
       if (!admission) return
       if (needsFreeOnlyBuyer && !buyerAgent) {
         // A $0 spend limit was raised while probing an unverified buyer; refuse rather than
@@ -569,10 +575,6 @@ export class GatewayServer {
         return
       }
       const { tag } = admission
-      if (sales && payment && !await this._settlePayment(req, res, sales, payment)) {
-        this._options.accounting.cancelAdmission(tag)
-        return
-      }
 
       const request: ForwardedRequest = {
         tag,
@@ -641,6 +643,13 @@ export class GatewayServer {
       return null
     }
     return { key, context: { member, workspace: store.getWorkspace(key.workspaceId) } }
+  }
+
+  /** Why requests cannot be sold now is for the operator to know, not for a client without an API key. */
+  private _soldOut(res: http.ServerResponse, reason: string): null {
+    this._log(`gateway cannot sell a request: ${reason}`)
+    sendJson(res, 503, SOLD_OUT)
+    return null
   }
 
   /**
@@ -748,8 +757,8 @@ export class GatewayServer {
     }
   }
 
-  /** The request's tag; a request needing budget admission runs preflight and checks its caps first (402 answered here when one is spent). */
-  private async _admit(res: http.ServerResponse, needsBudgetAdmission: boolean, key: ApiKeyRecord, context: KeyContext, video: AdmitOptions): Promise<{ tag: string; remainingUsdc: number | null } | null> {
+  /** The request's tag; a request needing budget admission runs preflight and checks its caps first (when one is spent, 402 is answered here, or 503 to a client that pays per request). */
+  private async _admit(res: http.ServerResponse, needsBudgetAdmission: boolean, key: ApiKeyRecord, context: KeyContext, options: AdmitOptions, sold: boolean): Promise<{ tag: string; remainingUsdc: number | null } | null> {
     if (!needsBudgetAdmission) return { tag: newRequestTag(), remainingUsdc: null }
     const capped = this._options.accounting.hasBudgets(key, context)
     // Caps are only as good as the spend that reaches the ledger, so a key
@@ -762,12 +771,12 @@ export class GatewayServer {
         return null
       }
       // Read from the buyer now, not from the last poll: a buyer just replaced by an older one must not start the job.
-      if (video.videoCreate && !await this._buyerSupports(VIDEO_BUDGET_CAPABILITY)) {
+      if (options.videoCreate && !await this._buyerSupports(VIDEO_BUDGET_CAPABILITY)) {
         sendError(res, 503, 'api_error', 'buyer_upgrade_required', 'Videos cannot be started on a key with spend limits until the Antseed buyer is updated: this buyer cannot check a video\'s price against the limit before it starts.')
         return null
       }
     }
-    const admission = this._options.accounting.admit(key, context, video)
+    const admission = this._options.accounting.admit(key, context, options)
     if (admission.ok) return { tag: admission.tag, remainingUsdc: admission.remainingUsdc }
     if (admission.breach === null) {
       if (admission.reason === 'video_pricing') {
@@ -779,7 +788,9 @@ export class GatewayServer {
       return null
     }
     this._log(`gateway spend limit reached: key=${key.id} level=${admission.breach.level ?? 'key'} period=${admission.breach.period}`)
-    sendJson(res, 402, { error: spendLimitError(admission.breach) })
+    // To a client without an API key a 402 means to pay.
+    if (sold) this._soldOut(res, 'a spend limit is reached')
+    else sendJson(res, 402, { error: spendLimitError(admission.breach) })
     this._options.alerts?.limitRefused(key, admission.breach)
     return null
   }
@@ -903,12 +914,11 @@ export class GatewayServer {
 
   /** The buyer's out-of-credits 402 rewritten for the key's workspace, or null to pass it on unchanged. */
   private async _workspaceOutOfCredits({ key, payment }: ForwardedRequest, body: Buffer): Promise<Buffer | null> {
-    // Any other 402 (a seller's own, say) passes through without a store read or an address lookup.
     const parsed = parseBuyerOutOfCredits(body)
+    if (parsed) this._options.alerts?.outOfCredits(key)
+    if (payment) return Buffer.from(JSON.stringify(SOLD_OUT))
+    // Any other 402 (a seller's own, say) passes through without a store read or an address lookup.
     if (!parsed) return null
-    this._options.alerts?.outOfCredits(key)
-    // Whoever bought this request has no part in the workspace or its wallet.
-    if (payment) return null
     try {
       const workspace = this._options.store.getWorkspace(key.workspaceId)
       if (!workspace) return null
@@ -1335,35 +1345,43 @@ export class GatewayServer {
     }
   }
 
-  /** The x402 payment of a sold request, checked but not settled. Null when the client was answered instead. */
-  private async _checkPayment(req: http.IncomingMessage, res: http.ServerResponse, sales: X402Requests, quote: Quote): Promise<RequestPayment | null> {
-    try {
-      const payment = await sales.payment(quote, firstHeader(req.headers[PAYMENT_SIGNATURE_HEADER]))
-      const problem = await sales.check(payment)
-      if (!problem) return payment
-      sendPaymentRequired(req, res, CHAT_COMPLETIONS_PATH, `One ${quote.model} request`, payment.requirements, problem)
-    } catch (error) {
-      this._sendPaymentUnavailable(res, error)
-    }
-    return null
-  }
-
   /**
-   * Settles the payment of a sold request. False when the client was answered instead: 402 asks for
-   * another payment, 503 means that the outcome of this one is not known.
+   * The settled x402 payment of a sold request. Null when the client was answered instead: 402 asks for
+   * another payment, 503 means that this one cannot be taken now, or that its outcome is not known.
    */
-  private async _settlePayment(req: http.IncomingMessage, res: http.ServerResponse, sales: X402Requests, payment: RequestPayment): Promise<boolean> {
+  private async _takePayment(req: http.IncomingMessage, res: http.ServerResponse, sales: X402Requests, quote: Quote, key: ApiKeyRecord, context: KeyContext, freeOnly: boolean): Promise<RequestPayment | null> {
+    const signature = firstHeader(req.headers[PAYMENT_SIGNATURE_HEADER])
+    // An SDK that tries again by itself would pay again: x402 libraries sign a new payment for every call.
+    if (signature) res.setHeader('x-should-retry', 'false')
     try {
-      const settlement = await sales.settle(payment)
-      res.setHeader(PAYMENT_RESPONSE_HEADER, encodeHeaderJson(settlement))
-      if (!settlement.success) {
-        sendPaymentRequired(req, res, CHAT_COMPLETIONS_PATH, `One ${payment.model} request`, payment.requirements, settlement.errorReason ?? 'unexpected_settle_error')
-        return false
+      const payment = await sales.payment(quote, signature)
+      const refuse = (reason: string): null => {
+        if (signature) this._log(`gateway refused an x402 payment: model=${quote.model} reason=${reason}`)
+        sendPaymentRequired(req, res, CHAT_COMPLETIONS_PATH, `One ${quote.model} request`, payment.requirements, reason)
+        return null
       }
+      const checked = await sales.check(payment)
+      if ('refused' in checked) return refuse(checked.refused)
+      if (freeOnly && !await this._buyerSupports(FREE_ONLY_ROUTING_CAPABILITY)) {
+        this._sendFreeOnlyUpgradeRequired(res)
+        return null
+      }
+      const room = await this._admit(res, !freeOnly, key, context, { checkOnly: true }, true)
+      if (!room) return null
+      // Room that is being paid for is taken.
+      const paying = [...this._paying.values()]
+      if (room.remainingUsdc !== null && room.remainingUsdc <= paying.length * this._options.accounting.holdUsdc) return this._soldOut(res, `${paying.length} other requests are being paid for`)
+      if (paying.filter((payer) => payer === checked.payer).length >= MAX_PAYING_PER_PAYER) return this._soldOut(res, `${checked.payer} is paying for ${MAX_PAYING_PER_PAYER} other requests`)
+      // A client that has left by now does not pay.
+      if (res.destroyed) return null
+      this._paying.set(res, checked.payer)
+      const settlement = await sales.settle(payment, checked.payer)
+      res.setHeader(PAYMENT_RESPONSE_HEADER, encodeHeaderJson(settlement))
+      if (!settlement.success) return refuse(settlement.errorReason ?? 'unexpected_settle_error')
       this._log(`gateway sold a request: model=${payment.model} payer=${settlement.payer} tx=${settlement.transaction}`)
       if (res.destroyed) {
         sales.finish(payment, false)
-        return false
+        return null
       }
       res.once('close', () => {
         // A client that leaves once the buyer has its request has used its payment: a seller may have been paid.
@@ -1375,16 +1393,12 @@ export class GatewayServer {
           this._log(`gateway could not record payment ${settlement.transaction}: ${errorMessage(error)}`)
         }
       })
-      return true
+      return payment
     } catch (error) {
-      this._sendPaymentUnavailable(res, error)
-      return false
+      this._log(`gateway x402 payment: ${errorMessage(error)}`)
+      sendError(res, 503, 'api_error', 'payment_unavailable', 'The payment could not be settled now, or its outcome is not known. Send the request again, with the same PAYMENT-SIGNATURE if you sent one. Sign another payment only if this one has not left your wallet.')
+      return null
     }
-  }
-
-  private _sendPaymentUnavailable(res: http.ServerResponse, error: unknown): void {
-    this._log(`gateway x402 payment: ${errorMessage(error)}`)
-    sendError(res, 503, 'api_error', 'payment_unavailable', 'The payment could not be settled now, or its outcome is not known. Send the request again, with the same PAYMENT-SIGNATURE if you sent one.')
   }
 
   /**

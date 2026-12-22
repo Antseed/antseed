@@ -247,9 +247,10 @@ export interface LedgerEntryInput {
 }
 
 /** An x402 payment for a sold request: sent to the facilitator, settled, or used once the request was answered. */
-export type RequestPaymentRecord =
+export type RequestPaymentRecord = { payer: string } & (
   | { state: 'sent'; receipt: null }
   | { state: 'settled' | 'used'; receipt: SettlementResponse }
+)
 
 export interface VideoCommitmentRecord {
   job: string
@@ -729,12 +730,12 @@ export class GatewayStore {
   // ── Payments for sold requests ──────────────────────────────────────────
 
   requestPayment(id: string): RequestPaymentRecord | null {
-    const row = this._stmt('SELECT state, receipt FROM request_payments WHERE id = ?').get(id) as { state: string; receipt: string | null } | undefined
-    return row ? { state: row.state, receipt: row.receipt && JSON.parse(row.receipt) } as RequestPaymentRecord : null
+    const row = this._stmt('SELECT state, payer, receipt FROM request_payments WHERE id = ?').get(id) as { state: string; payer: string; receipt: string | null } | undefined
+    return row ? { ...row, receipt: row.receipt && JSON.parse(row.receipt) } as RequestPaymentRecord : null
   }
 
-  addRequestPayment(id: string): void {
-    this._stmt("INSERT INTO request_payments (id, state, created_at) VALUES (?, 'sent', ?)").run(id, this._now())
+  addRequestPayment(id: string, payer: string): void {
+    this._stmt("INSERT INTO request_payments (id, state, payer, created_at) VALUES (?, 'sent', ?, ?)").run(id, payer, this._now())
   }
 
   /** False when another payment already has this ledger transaction. */

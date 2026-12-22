@@ -506,6 +506,7 @@ export const MIGRATIONS: readonly string[] = [
   CREATE TABLE request_payments (
     id TEXT PRIMARY KEY,
     state TEXT NOT NULL,
+    payer TEXT NOT NULL,
     transaction_id TEXT UNIQUE,
     receipt TEXT,
     created_at INTEGER NOT NULL
