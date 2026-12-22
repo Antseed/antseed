@@ -440,6 +440,12 @@ export function localConfirmationDecision(
   return decidedChecks(result)
 }
 
+/** Whether a test judges the seller's model or its billing. */
+function subjectOfCheck(check: AuditCheckId): 'model' | 'billing' {
+  const findings = METHODS.flatMap((entry) => entry.findings as readonly CheckFinding<CheckSlot>[])
+  return findings.find((finding) => finding.id === check)?.subject ?? QUESTIONS_CHECK.subject
+}
+
 /** A plain name for people, as in a verdict reason. */
 export function describeAuditCheck(check: AuditCheckId): string {
   return checkLabel(check)
@@ -821,6 +827,11 @@ export interface AuditVerdict {
  *    contract counts any two DIFF reports, and only the same test confirms a DIFF.
  * A confirmation of the questions whose close call still waits for its extra set waits with it.
  *
+ * One that answers a KBF V2 and a billing report at once is judged for each contract by itself, by its own repeated tests:
+ * while one part is undecided the whole audit is, so it is asked again (what decided is carried, `decidedRecords`) and
+ * held until both parts decided or its attempts are used up. Each contract is then sent its own part (`projectModel`,
+ * `projectBilling`).
+ *
  * `readings` hold the questions' own finding (`readingsOfEvidence`, `readingsOfSummary`), so `kbf` flags only on the
  * questions' own DIFF. `questions` is their verdict after any close call.
  */
@@ -842,20 +853,28 @@ export function verdictOf(
   // A confirmation's FLIPS scored between its bars under a rule whose such score clears like a pass (`between`).
   const clearsBetween = readings.filter((reading) => reading.between === true).map((reading) => reading.check)
   if (confirming && confirming.length > 0) {
-    // 1. The same test flags again.
-    if (confirming.some((check) => flaggedBy.includes(check))) return { verdict: 'DIFF', flaggedBy, passedBy, undecidedConfirmation: null }
-    // The questions still waiting for an extra set are not undecided yet: the confirmation waits with them.
-    if (options.questionsPending === true && confirming.includes('kbf') && !passedBy.includes('kbf')) {
-      return { verdict: 'UNDETERMINED', flaggedBy, passedBy, undecidedConfirmation: null }
+    const isBilling = (check: AuditCheckId): boolean => (
+      (readings.find((reading) => reading.check === check)?.subject ?? subjectOfCheck(check)) === 'billing'
+    )
+    // The verdict on one contract's report, by the tests of it this audit repeats; the open tests when they did not decide.
+    const partOf = (billing: boolean): 'SAME' | 'DIFF' | 'waits' | AuditCheckId[] => {
+      const repeated = confirming.filter((check) => isBilling(check) === billing)
+      // 1. The same test flags again.
+      if (repeated.some((check) => flaggedBy.includes(check))) return 'DIFF'
+      // The questions still waiting for an extra set are not undecided yet: the confirmation waits with them.
+      if (options.questionsPending === true && repeated.includes('kbf') && !passedBy.includes('kbf')) return 'waits'
+      const open = repeated.filter((check) => !passedBy.includes(check) && !clearsBetween.includes(check))
+      // 2. Every repeated test passed; 3. the questions say SAME and nothing that counts flagged (except any open
+      // confirmation whose table rule requires its own passing repeat to clear).
+      if (open.length === 0 || (questions === 'SAME' && flaggedBy.length === 0 && !open.some(testClearsOnlyByOwnPass))) return 'SAME'
+      // 4. Nothing decided, or another test flagged while the repeat did not pass.
+      return open
     }
-    const open = confirming.filter((check) => !passedBy.includes(check) && !clearsBetween.includes(check))
-    // 2. Every repeated test passed; 3. the questions say SAME and nothing that counts flagged (except any open
-    // confirmation whose table rule requires its own passing repeat to clear).
-    if (open.length === 0 || (questions === 'SAME' && flaggedBy.length === 0 && !open.some(testClearsOnlyByOwnPass))) {
-      return { verdict: 'SAME', flaggedBy, passedBy, undecidedConfirmation: null }
-    }
-    // 4. Nothing decided, or another test flagged while the repeat did not pass.
-    return { verdict: 'UNDETERMINED', flaggedBy, passedBy, undecidedConfirmation: open }
+    const parts = [false, true].filter((billing) => confirming.some((check) => isBilling(check) === billing)).map(partOf)
+    if (parts.includes('waits')) return { verdict: 'UNDETERMINED', flaggedBy, passedBy, undecidedConfirmation: null }
+    const open = parts.flatMap((part) => (Array.isArray(part) ? part : []))
+    if (open.length > 0) return { verdict: 'UNDETERMINED', flaggedBy, passedBy, undecidedConfirmation: open }
+    return { verdict: parts.includes('DIFF') ? 'DIFF' : 'SAME', flaggedBy, passedBy, undecidedConfirmation: null }
   }
   if (flaggedBy.length > 0) return { verdict: 'DIFF', flaggedBy, passedBy, undecidedConfirmation: null }
   // A SAME needs passed every active test the table says blocks it: one with no result, or not run for this seller,

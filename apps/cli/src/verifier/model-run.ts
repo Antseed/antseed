@@ -393,6 +393,11 @@ export interface ModelVerificationTargetResult extends Partial<CheckSummaries> {
    * only when the confirmation decision sends it for the report waiting now.
    */
   offeredAsAlternate?: true
+  /**
+   * Set by the epoch submission on a confirmation for both contracts that decided one contract's report and left the
+   * other's open (`partlyDecidedConfirmation`): only the decided part is sent.
+   */
+  openPartHeld?: true
   /** An undecided confirmation's cause when it was the auditor's own (`outcomeReason` says `confirmation_undecided`). */
   undecidedCause?: VerificationOutcomeReasonV1 | null
   /**

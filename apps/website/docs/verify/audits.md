@@ -402,7 +402,7 @@ A `DIFF` is recorded only when two auditors flag the seller with the same check.
 - **What is sent: a confirmation always sends a result.** Its audit decides, in this order:
   1. the check that flagged first flags again: `DIFF`, and the contract records it (2 of 2);
   2. otherwise, that check passes: `SAME`, and the waiting `DIFF` is not recorded;
-  3. otherwise (nothing decided, such as questions with too few answers): `UNDETERMINED`. The seller is audited again at least 10 minutes later, up to 3 attempts in the epoch, and the last attempt's `UNDETERMINED` is sent, so the waiting `DIFF` is answered.
+  3. otherwise (nothing decided, such as questions with too few answers): `UNDETERMINED`. The seller is audited again at least 10 minutes later, up to 3 attempts in the epoch, and the last attempt's `UNDETERMINED` is sent, so the waiting `DIFF` is answered. One audit can answer a waiting model `DIFF` and a waiting billing `FAULT` of the same seller: each is decided by its own checks, and while one is open the seller is asked again, without paying again for what the finished checks already have. If no attempt is left to decide it, the decided one is still sent.
 
   An `UNDETERMINED` the auditor's own failure caused (its reference down, say) is not sent. `verifier submit` decides this again right before each transaction, on the chain as it is then.
 - **A `DIFF` needs published evidence.** A confirmer can only read a `DIFF` whose evidence is on IPFS, so `verifier submit --no-publish-ipfs` sends no `DIFF` or `FAULT` and says why.

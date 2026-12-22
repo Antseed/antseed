@@ -21,6 +21,7 @@ import {
   modelAuditLedgerPath, resultTimeKey, type ModelAuditLedgerEntryV1, type ModelAuditLedgerV1, type PreparedModelAudit, type PreparedRowDecisionV1,
 } from '../../../verifier/model-audit.js'
 import { epochQuestionSetPath } from '../../../verifier/probe-bank.js'
+import { loadEpochRetryCandidates } from './run.js'
 import { decisionsAfterGuards, mergeDecisions, submitV2, v2SubmissionSource, withLedgerKey, type SubmitV2Input } from './submit-v2.js'
 
 function manifest(runId: string, epoch: string, overrides: Partial<VerifierRunManifestV1> = {}): VerifierRunManifestV1 {
@@ -899,7 +900,7 @@ test('another auditor\'s reports count on their own contract and for their own e
  * A first auditor's billing FAULT for overbilled input, published and reported at 00:10. `submit` sends a second auditor's
  * run of `audits` to both contracts while the FAULT waits.
  */
-async function waitingBillingFault(t: test.TestContext) {
+async function waitingBillingFault(t: test.TestContext, options: { kbfToo?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'antseed-submit-v2-billing-alternate-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const [seller, first, auditor] = Array.from({ length: 3 }, () => new Wallet(Wallet.createRandom().privateKey)) as [Wallet, Wallet, Wallet]
@@ -914,7 +915,7 @@ async function waitingBillingFault(t: test.TestContext) {
   const dirs = (name: string) => ({ evidenceDir: join(root, name, 'evidence'), banksDir: join(root, name, 'banks') })
 
   // The first auditor's FAULT, sent at 00:10.
-  await writeSignedAuditRun({ ...dirs('first'), runId: 'first', epoch: '7', auditor: first, audits: [await overbilled()] })
+  await writeSignedAuditRun({ ...dirs('first'), runId: 'first', epoch: '7', auditor: first, audits: [await overbilled(options.kbfToo ? { questionsVerdict: 'DIFF' } : {})] })
   const reported = mockV2Suite({ epoch: 7n, billing: {} })
   await submitFixture({ ...dirs('first'), auditor: first, seller, config }, reported.suite, { target })
   const sent = reported.billingCalls[0]!
@@ -926,9 +927,22 @@ async function waitingBillingFault(t: test.TestContext) {
   t.after(() => new Promise((done) => server.close(done)))
   const testGatewayUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`
 
-  const submit = async (audits: FixtureAudit[], now = '02:00:00') => {
-    await writeSignedAuditRun({ ...dirs('second'), runId: 'run-1', epoch: '7', auditor, completedAt: '2026-10-07T01:30:00.000Z', audits })
+  // With `kbfToo` the same evidence made a DIFF of its questions, waiting on KBF V2.
+  const kbfReport = options.kbfToo ? reported.calls[0]! : null
+  const KBF_TX = '0x' + 'f2'.repeat(32)
+  const chain = !kbfReport ? {} : {
+    serviceEvents: () => [kbfEvent(first.address, {
+      agentId: 2n, modelHash: modelHash(WAITING_MODEL), serviceHash: serviceHash(WAITING_MODEL), verdict: VERIFIER_VERDICT.DIFF, checks: 1, required: 2, transactionHash: KBF_TX,
+    })],
+    modelEvents: [{
+      modelHash: modelHash(WAITING_MODEL), auditor: first.address, epoch: 7n, evidenceHash: kbfReport.evidenceHash, evidenceUri: kbfReport.evidenceUri, resultCount: 1,
+      blockNumber: 15, logIndex: 2, transactionHash: KBF_TX,
+    } as ModelAuditedEvent],
+  }
+  const submit = async (audits: FixtureAudit[], now = '02:00:00', run: { runId: string; completedAt: string; merged?: true } = { runId: 'run-1', completedAt: '01:30:00' }) => {
+    await writeSignedAuditRun({ ...dirs('second'), runId: run.runId, epoch: '7', auditor, completedAt: `2026-10-07T${run.completedAt}.000Z`, audits })
     const mock = mockV2Suite({
+      ...chain,
       epoch: 7n, roster: [first.address, auditor.address], blockTime: (block) => atEpochTime(block === 15 ? '00:10:00' : now),
       billing: {
         serviceEvents: () => [billingEvent(first.address, { agentId: 2n, modelHash: modelHash(WAITING_MODEL), serviceHash: serviceHash(WAITING_MODEL), transactionHash: FIRST_TX })],
@@ -938,7 +952,7 @@ async function waitingBillingFault(t: test.TestContext) {
         } as ModelAuditedEvent],
       },
     })
-    const { dropped } = await submitFixture({ ...dirs('second'), auditor, seller, config }, mock.suite, { runId: 'run-1', target, testGatewayUrl })
+    const { dropped } = await submitFixture({ ...dirs('second'), auditor, seller, config }, mock.suite, { ...(run.merged ? {} : { runId: run.runId }), target, testGatewayUrl })
     return { mock, dropped }
   }
   const confirming = { confirmsDiff: true as const, confirming: { checks: ['billing' as const], reportedAt: atEpochTime('00:10:00') } }
@@ -981,6 +995,57 @@ test('an offered result no billing test ran for never takes the place of the sel
   ], '23:50:00')
   assert.deepEqual(billingRows(mock.billingCalls), [[7n, [[2n, BILLING_VERDICT.FAULT, INPUT_OVERBILL]]]])
   assert.deepEqual(dropped.filter((row) => row.audit === 'billing'), [])
+})
+
+for (const [name, decided, open, sent] of [
+  ['the questions flag again and the billing test stays open', 'kbf', 'billing', { kbf: VERIFIER_VERDICT.DIFF, billing: BILLING_VERDICT.UNDETERMINED }],
+  ['the billing test flags again and the questions stay open', 'billing', 'kbf', { kbf: VERIFIER_VERDICT.UNDETERMINED, billing: BILLING_VERDICT.FAULT }],
+] as const) {
+  test(`a confirmation for both contracts, ${name}: asked again with the decided part kept, held on both, and sent whole at its last attempt`, async (t) => {
+    const { base, overbilled, submit, evidenceDir } = await waitingBillingFault(t, { kbfToo: true })
+    const confirming = { confirmsDiff: true as const, confirming: { checks: ['kbf' as const, 'billing' as const], reportedAt: atEpochTime('00:10:00') } }
+    const attempt = async (salt: string): Promise<FixtureAudit> => {
+      if (decided === 'billing') return overbilled({ verdict: 'UNDETERMINED', questionsVerdict: 'UNDETERMINED', auditSalt: salt, ...confirming })
+      const audit: FixtureAudit = { ...base, verdict: 'UNDETERMINED', questionsVerdict: 'DIFF', auditSalt: salt, ...confirming }
+      return { ...audit, billing: await signedBilling({ audit, behaviour: { protocols: ['anthropic-messages'], cache: 'exact', unavailable: true } }) }
+    }
+    const rows = (mock: ReturnType<typeof mockV2Suite>) => ({
+      kbf: mock.calls.flatMap((call) => call.results.map((row) => row.verdict)), billing: mock.billingCalls.flatMap((call) => call.results.map((row) => row.verdict)),
+    })
+    for (const [number, completedAt, now] of [[1, '01:30:00', '01:35:00'], [2, '01:45:00', '01:50:00']] as const) {
+      const { mock } = await submit([await attempt(`try-${number}`)], now, { runId: `run-${number}`, completedAt, merged: true })
+      assert.deepEqual(rows(mock), { kbf: [], billing: [] }, `attempt ${number}`)
+      const state = await loadEpochState(evidenceDir, '7')
+      const [cell] = [...state.reportCells!.values()]
+      assert.deepEqual([cell!.state, cell!.action, cell!.attempts, cell!.result!.outcomeReason?.code], ['undetermined', 'retry', number, 'confirmation_undecided'])
+      assert.match(cell!.result!.outcomeReason!.summary, new RegExp(open))
+      // The retry resumes the attempt: the answered questions and the decided billing record are not asked again.
+      const [retry] = [...(await loadEpochRetryCandidates(state, [WAITING_MODEL])).values()]
+      assert.ok(retry && retry.exchanges.length > 0)
+      assert.equal(retry.records?.billing !== undefined, decided === 'billing')
+    }
+    // Too late in the epoch for another attempt: the decided part goes out alone, the open one is no answer yet.
+    const late = await submit([], '23:50:00', { runId: 'run-2b', completedAt: '01:46:00', merged: true })
+    assert.deepEqual(rows(late.mock), decided === 'kbf' ? { kbf: [sent.kbf], billing: [] } : { kbf: [], billing: [sent.billing] })
+    const { mock } = await submit([await attempt('try-3')], '02:05:00', { runId: 'run-3', completedAt: '02:00:00', merged: true })
+    assert.deepEqual(rows(mock), { kbf: [sent.kbf], billing: [sent.billing] })
+  })
+}
+
+test('a confirmation for both contracts whose questions the auditor itself could not ask still sends its billing part', async (t) => {
+  const { overbilled, submit, evidenceDir } = await waitingBillingFault(t, { kbfToo: true })
+  const confirming = { confirmsDiff: true as const, confirming: { checks: ['kbf' as const, 'billing' as const], reportedAt: atEpochTime('00:10:00') } }
+  await submit([await overbilled({ verdict: 'UNDETERMINED', questionsVerdict: 'UNDETERMINED', ...confirming })], '01:35:00', { runId: 'run-1', completedAt: '01:30:00', merged: true })
+  // The buyer's own refusal is what kept the questions from an answer: that attempt counts on the auditor's side.
+  const { summaryPath } = (await loadEpochState(evidenceDir, '7')).manifests[0]!.models[0]!
+  const summary = JSON.parse(await readFile(summaryPath, 'utf8')) as { results: Array<Record<string, unknown>> }
+  const cause = { version: 1, code: 'policy_rejected', summary: 'the buyer refused the request', retryable: true, source: 'buyer', affectedBatchCount: 1, totalBatchCount: 1, nextAction: 'retry later' }
+  Object.assign(summary.results[0]!, { undecidedCause: cause, questionsOutcomeReason: cause })
+  await writeFile(summaryPath, JSON.stringify(summary))
+  const [cell] = [...(await loadEpochState(evidenceDir, '7')).reportCells!.values()]
+  assert.deepEqual([cell!.blame, cell!.attempts], ['auditor', 0])
+  const { mock } = await submit([], '23:50:00', { runId: 'run-2', completedAt: '01:46:00', merged: true })
+  assert.deepEqual([mock.calls, mock.billingCalls.flatMap((call) => call.results.map((row) => row.verdict))], [[], [BILLING_VERDICT.FAULT]])
 })
 
 test('a dry run counts a row as sent when either contract takes it', () => {

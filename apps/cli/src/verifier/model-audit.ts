@@ -540,6 +540,12 @@ export async function prepareModelAudits(input: {
     }> = []
     let referenceModel: string | null = null
     for (let result of summary.results) {
+      // Whether a confirmation decided the report of the contract prepared for, whatever it left open for the other one.
+      const decidedHere = (of: typeof result, stored: ProxyAuditEvidenceV1): boolean => {
+        if (!input.projectCandidate || !input.checkFlags || !scopeConfirmation(stored.confirming, input.checkFlags)) return false
+        const part = input.projectCandidate(resultReadingsOf(stored, questionsVerdictOf(of)))
+        return part !== null && part.verdict !== verifierVerdict('UNDETERMINED')
+      }
       const exclude = (reason: string, code: string): void => {
         excluded.push({ peerId: result.peerId, agentId: result.agentId, service: result.service, auditId: result.auditId, reason })
         decide(model, result, 'excluded', code)
@@ -654,10 +660,17 @@ export async function prepareModelAudits(input: {
           : 'close call without its extra questions, so it is not submitted', result.extensionPending ? 'close-call-waiting' : 'close-call-unfinished')
         continue
       }
+      if (result.openPartHeld && !decidedHere(result, evidence)) {
+        exclude('this confirmation decided the other contract\'s report and left this one open: it is audited again within its '
+          + 'attempts, and only the decided part is sent', 'confirmation-reaudit')
+        continue
+      }
       // A confirmation always sends its result, an undecided one its last attempt's UNDETERMINED (the epoch plan asks it
       // again within its attempts and holds the model's submit meanwhile, `confirmationsHoldingSubmit`). Only one this
-      // auditor's own failure left undecided is not sent: it says nothing about the seller.
-      if (result.outcomeReason?.code === 'confirmation_undecided' && failureBlame(result.undecidedCause ?? null) === 'auditor') {
+      // auditor's own failure left undecided is not sent: it says nothing about the seller. A contract whose own report it
+      // decided still gets that part.
+      if (result.outcomeReason?.code === 'confirmation_undecided' && failureBlame(result.undecidedCause ?? null) === 'auditor'
+        && !decidedHere(result, evidence)) {
         exclude(`a confirmation left undecided by this auditor's own failure (${result.undecidedCause?.summary ?? 'audit failed'}), so it is not submitted`, 'auditor-caused-undetermined')
         continue
       }

@@ -332,6 +332,29 @@ test('a confirmation of two flags: a DIFF when one flags again, a SAME when both
   assert.deepEqual(judge('pass', 'inconclusive'), ['UNDETERMINED', ['kbf']])
 })
 
+test('a confirmation for both contracts is decided when each contract\'s own part is: one decided part never ends the other', () => {
+  type Outcome = 'flag' | 'pass' | 'inconclusive'
+  const judge = (kbf: Outcome, billing: Outcome, options: { pending?: boolean; confirming?: AuditCheckId[] } = {}) => {
+    const readings = [{ check: 'billing' as const, subject: 'billing' as const, outcome: billing }, { check: 'kbf' as const, subject: 'model' as const, outcome: kbf }]
+    const questions = kbf === 'flag' ? 'DIFF' : kbf === 'pass' ? 'SAME' : 'UNDETERMINED'
+    const result = verdictOf(readings, questions, options.confirming ?? ['kbf', 'billing'], { questionsPending: options.pending === true })
+    return [result.verdict, result.undecidedConfirmation]
+  }
+  // One part flagged again, the other open: asked again, naming only what is open.
+  assert.deepEqual(judge('flag', 'inconclusive'), ['UNDETERMINED', ['billing']])
+  assert.deepEqual(judge('inconclusive', 'flag'), ['UNDETERMINED', ['kbf']])
+  assert.deepEqual(judge('pass', 'inconclusive'), ['UNDETERMINED', ['billing']])
+  assert.deepEqual(judge('inconclusive', 'inconclusive'), ['UNDETERMINED', ['kbf', 'billing']])
+  // Both decided: finished, a DIFF when either flagged.
+  assert.deepEqual([judge('flag', 'pass'), judge('pass', 'flag'), judge('flag', 'flag')], [['DIFF', null], ['DIFF', null], ['DIFF', null]])
+  assert.deepEqual(judge('pass', 'pass'), ['SAME', null])
+  // The questions' close call still waits for its extra set, also beside a billing part that decided.
+  assert.deepEqual(judge('inconclusive', 'flag', { pending: true }), ['UNDETERMINED', null])
+  // A confirmation of one contract alone ends with its own part, as before.
+  assert.deepEqual(judge('flag', 'inconclusive', { confirming: ['kbf'] }), ['DIFF', null])
+  assert.deepEqual(judge('inconclusive', 'flag', { confirming: ['billing'] }), ['DIFF', null])
+})
+
 test('a retry carries only the tests that decided; a test with no result is asked again', () => {
   const records = {
     tokenizerPrecheck: { outcome: 'match' } as never,
