@@ -776,6 +776,8 @@ export function anthropicStopReasonToCanonical(stopReason: unknown): string | nu
   if (typeof stopReason !== 'string' || stopReason.length === 0) return null;
   if (stopReason === 'end_turn') return 'stop';
   if (stopReason === 'max_tokens' || stopReason === 'model_context_window_exceeded') return 'length';
+  // The output never matched the client's schema and may be cut short, so it is no finished answer.
+  if (stopReason === 'schema_enforcement_failed') return 'length';
   if (stopReason === 'tool_use') return 'tool_calls';
   return stopReason;
 }

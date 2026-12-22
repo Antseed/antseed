@@ -529,6 +529,7 @@ describe('an answer cut at a limit, for a Responses client', () => {
     ['Chat content_filter', CHAT, chatBody('content_filter'), chatStream('content_filter'), 'content_filter'],
     ['Messages max_tokens', MESSAGES, messagesBody('max_tokens'), messagesStream('max_tokens'), 'max_output_tokens'],
     ['Messages model_context_window_exceeded', MESSAGES, messagesBody('model_context_window_exceeded'), messagesStream('model_context_window_exceeded'), 'max_output_tokens'],
+    ['Messages schema_enforcement_failed', MESSAGES, messagesBody('schema_enforcement_failed'), messagesStream('schema_enforcement_failed'), 'max_output_tokens'],
   ];
 
   it.each(CASES)('reports %s in a not-streamed answer', (_label, from, body, _frames, reason) => {

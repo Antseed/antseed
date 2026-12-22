@@ -6327,8 +6327,15 @@ export class BuyerProxy {
         chatCacheControl: strategy.chatCacheControl,
       })
       if (!transformed) {
-        res.writeHead(502, { 'content-type': 'text/plain' })
-        res.end(`Failed to transform request for ${transformKey}`)
+        // The request's own fault, so no 5xx: OpenAI clients would send it again.
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          error: {
+            type: 'invalid_request_error',
+            code: 'untranslatable_request',
+            message: `This request cannot be translated from ${strategy.from} to ${strategy.to}, which this seller speaks. For JSON output, send a json_schema format: json_object has no equivalent in anthropic-messages.`,
+          },
+        }))
         return { done: true, outcome: 'completed' }
       }
       requestForPeer = {

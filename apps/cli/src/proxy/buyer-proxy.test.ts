@@ -4958,6 +4958,25 @@ test('a Messages request to a Messages seller loses only the thinking blocks the
   assert.equal(await bytesSentToPeer(peer, rawWithTag, '/v1/messages'), rawWithTag)
 })
 
+test('JSON mode without a schema is refused, not sent as plain text, when the seller speaks Messages', async () => {
+  const peer = makePeer('a', ['anthropic'])
+  peer.providerServiceApiProtocols = { anthropic: { services: { 'example-model': ['anthropic-messages'] } } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer])
+  let sent = 0
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+    sent += 1
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
+  }
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/chat/completions',
+    headers: { 'x-antseed-pin-peer': peer.peerId },
+    body: { model: 'example-model', messages: [{ role: 'user', content: 'Answer in JSON.' }], response_format: { type: 'json_object' } },
+  }))
+  assert.equal(res.statusCode, 400)
+  assert.equal(JSON.parse(res.body).error.code, 'untranslatable_request')
+  assert.equal(sent, 0)
+})
+
 test('non-stream transformed responses requests force upstream stream without streaming to client', async () => {
   const peer = makePeer('a', ['openai-responses'])
   peer.providerServiceApiProtocols = {

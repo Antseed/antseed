@@ -120,6 +120,9 @@ export function transformRequest(
 
   const render = REQUEST_RENDERERS[options.to];
   if (!render) return null;
+  // Messages has no JSON mode without a schema. Sent without it, the client would parse prose as JSON.
+  const format = normalized.responseFormat;
+  if (options.to === 'anthropic-messages' && format && format.type !== 'json_schema') return null;
   const requestForRender = streamRequested === normalized.stream
     ? normalized
     : { ...normalized, stream: streamRequested };

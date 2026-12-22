@@ -1,0 +1,98 @@
+import { describe, expect, it } from 'vitest';
+import { transformRequest, type ServiceApiProtocol } from '../src/index.js';
+
+const MESSAGES = 'anthropic-messages';
+const CHAT = 'openai-chat-completions';
+const RESPONSES = 'openai-responses';
+
+const schema = { type: 'object', properties: { city: { type: 'string' } }, required: ['city'], additionalProperties: false };
+
+function transform(from: ServiceApiProtocol, to: ServiceApiProtocol, fields: Record<string, unknown>) {
+  const prompt = from === RESPONSES ? { input: 'Where?' } : { messages: [{ role: 'user', content: 'Where?' }] };
+  return transformRequest({
+    requestId: 'req-structured-outputs',
+    method: 'POST',
+    path: '/',
+    headers: { 'content-type': 'application/json' },
+    body: new TextEncoder().encode(JSON.stringify({ model: 'example-model', ...prompt, ...fields })),
+  }, { from, to });
+}
+
+/** The body a seller that speaks `to` receives for a client request in `from` carrying `fields`. */
+function translated(from: ServiceApiProtocol, to: ServiceApiProtocol, fields: Record<string, unknown>): Record<string, any> {
+  return JSON.parse(new TextDecoder().decode(transform(from, to, fields)!.request.body));
+}
+
+/** A one-tool request in each protocol, with `extra` on the tool definition. */
+function withTool(protocol: ServiceApiProtocol, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  if (protocol === MESSAGES) return { tools: [{ name: 'find', input_schema: schema, ...extra }] };
+  if (protocol === RESPONSES) return { tools: [{ type: 'function', name: 'find', parameters: schema, ...extra }] };
+  return { tools: [{ type: 'function', function: { name: 'find', parameters: schema, ...extra } }] };
+}
+
+describe('JSON output format of a translated request', () => {
+  const jsonSchema = { name: 'place', description: 'A place', schema, strict: true };
+  const chatFormat = { response_format: { type: 'json_schema', json_schema: jsonSchema } };
+  const responsesFormat = { text: { format: { type: 'json_schema', ...jsonSchema } } };
+
+  it('preserves a JSON schema between the OpenAI protocols', () => {
+    expect(translated(CHAT, RESPONSES, chatFormat).text).toEqual(responsesFormat.text);
+    expect(translated(RESPONSES, CHAT, responsesFormat).response_format).toEqual(chatFormat.response_format);
+  });
+
+  it('preserves a JSON schema for a Messages seller, beside the effort', () => {
+    const output_config = { effort: 'high', format: { type: 'json_schema', schema } };
+    expect(translated(CHAT, MESSAGES, { ...chatFormat, reasoning_effort: 'high' }).output_config).toEqual(output_config);
+    expect(translated(RESPONSES, MESSAGES, { ...responsesFormat, reasoning: { effort: 'high' } }).output_config).toEqual(output_config);
+  });
+
+  it('preserves a Messages schema for an OpenAI seller, as strict as Messages enforces it', () => {
+    const fields = { output_config: { format: { type: 'json_schema', schema } } };
+    const named = { name: 'response', schema, strict: true };
+    expect(translated(MESSAGES, CHAT, fields).response_format).toEqual({ type: 'json_schema', json_schema: named });
+    expect(translated(MESSAGES, RESPONSES, fields).text).toEqual({ format: { type: 'json_schema', ...named } });
+  });
+
+  it('preserves JSON mode between the OpenAI protocols and refuses it for Messages, which has none', () => {
+    const format = { type: 'json_object' };
+    expect(translated(CHAT, RESPONSES, { response_format: format }).text).toEqual({ format });
+    expect(translated(RESPONSES, CHAT, { text: { format } }).response_format).toEqual(format);
+    expect(transform(CHAT, MESSAGES, { response_format: format })).toBeNull();
+    expect(transform(RESPONSES, MESSAGES, { text: { format } })).toBeNull();
+    // Plain text, the default, is no format to refuse.
+    expect(translated(CHAT, MESSAGES, { response_format: { type: 'text' } }).output_config).toBeUndefined();
+  });
+});
+
+describe('strict tools of a translated request', () => {
+  const strictOf = (body: Record<string, any>) => (body.tools[0].function ?? body.tools[0]).strict;
+  const pairs = [[CHAT, RESPONSES], [CHAT, MESSAGES], [RESPONSES, CHAT], [RESPONSES, MESSAGES], [MESSAGES, CHAT], [MESSAGES, RESPONSES]] as const;
+
+  it.each(pairs)('preserves strict: true from %s to %s, and demands it of no tool that left it out', (from, to) => {
+    expect(strictOf(translated(from, to, withTool(from, { strict: true })))).toBe(true);
+    // Responses alone tries strict mode by default, so there a tool that is not strict has to say so.
+    expect(strictOf(translated(from, to, withTool(from)))).toBe(to === RESPONSES ? false : undefined);
+  });
+});
+
+describe('a client that allows one tool call at a time', () => {
+  const off = { parallel_tool_calls: false };
+
+  it('preserves the choice between the OpenAI protocols', () => {
+    expect(translated(CHAT, RESPONSES, { ...withTool(CHAT), ...off }).parallel_tool_calls).toBe(false);
+    expect(translated(RESPONSES, CHAT, { ...withTool(RESPONSES), ...off }).parallel_tool_calls).toBe(false);
+  });
+
+  it.each([CHAT, RESPONSES] as const)('preserves the choice of a %s client in the Messages tool_choice', (from) => {
+    const choice = (fields: Record<string, unknown>) => translated(from, MESSAGES, { ...withTool(from), ...off, ...fields }).tool_choice;
+    expect(choice({})).toEqual({ type: 'auto', disable_parallel_tool_use: true });
+    expect(choice({ tool_choice: 'required' })).toEqual({ type: 'any', disable_parallel_tool_use: true });
+    expect(choice({ tool_choice: 'none' })).toEqual({ type: 'none' });
+  });
+
+  it.each([CHAT, RESPONSES] as const)('preserves the choice of a Messages client for a %s seller', (to) => {
+    const body = translated(MESSAGES, to, { ...withTool(MESSAGES), tool_choice: { type: 'any', disable_parallel_tool_use: true } });
+    expect(body.tool_choice).toBe('required');
+    expect(body.parallel_tool_calls).toBe(false);
+  });
+});
