@@ -113,6 +113,7 @@ import {
   SYSTEM_ROUTED_MODEL_HEADER,
   BUYER_IDENTITY_HEADER,
   MAX_VIDEO_COST_HEADER,
+  STREAM_HEARTBEAT,
   normalizePeerId,
   takeRoutingOptions,
   type RequestRoutingOptions,
@@ -1626,6 +1627,11 @@ export class BuyerProxy {
   private _stateWriteChain: Promise<void> = Promise.resolve()
   private readonly _resourceRoutes = new ResourceRoutes()
   private readonly _videoDownloadSlots: VideoDownloadSlots
+  /**
+   * A translated stream that sent the client nothing for this long gets a keep-alive: clients give up on a
+   * silent stream (Codex after 5 minutes, then it sends the turn again).
+   */
+  private readonly _streamKeepAliveMs = 15_000
   private readonly _maxVideoDownloadBytes: number
   /** Retrieves of one video job run one at a time, so a job retired as failed cannot be delivered by a retrieve already under way. */
   private readonly _videoJobQueues = new Map<string, Promise<void>>()
@@ -6349,6 +6355,7 @@ export class BuyerProxy {
           streamRequested: transformed.streamRequested,
           fallbackModel: transformed.requestedModel,
           includeReasoning: transformed.includeReasoning,
+          namespacedTools: transformed.namespacedTools,
         }) ?? { response }
       if (transformed.streamRequested) {
         streamResponseAdapter = createStreamingAdapter({
@@ -6356,6 +6363,7 @@ export class BuyerProxy {
           to: strategy.from,
           fallbackModel: transformed.requestedModel,
           includeReasoning: transformed.includeReasoning,
+          namespacedTools: transformed.namespacedTools,
         })
         if (!streamResponseAdapter) {
           res.writeHead(502, { 'content-type': 'text/plain' })
@@ -6503,9 +6511,11 @@ export class BuyerProxy {
         res.writeHead(statusCode, headers)
       }
     }
+    let keepAliveTimer: ReturnType<typeof setInterval> | undefined
     const writeToClient = (bytes: Uint8Array): void => {
       if (bytes.length === 0) return
       flushStreamHead()
+      keepAliveTimer?.refresh()
       res.write(Buffer.from(bytes))
       clientTracker?.feed(bytes)
     }
@@ -6558,6 +6568,13 @@ export class BuyerProxy {
               clientTracker = new SseStreamTracker(streamingHeaders['content-type'])
               traceFor(res)?.noteFirstByte(at)
               res.writeHead(adaptedStartResponse.statusCode, streamingHeaders)
+              const adapter = streamResponseAdapter
+              keepAliveTimer = setInterval(() => {
+                // Written directly: a keep-alive is no answer, so clientTracker must not read it. Before the first
+                // event, and for Chat Completions, the protocol has none to send.
+                const event = adapter.keepAlive() ?? (adapter.outcome() === null ? STREAM_HEARTBEAT : null)
+                if (event && !res.writableEnded && !res.destroyed) res.write(Buffer.from(event))
+              }, this._streamKeepAliveMs)
             } else {
               pendingStreamHead = { statusCode: adaptedStartResponse.statusCode, headers: streamingHeaders, at }
             }
@@ -6972,6 +6989,7 @@ export class BuyerProxy {
 
       return failureResult
     } finally {
+      clearInterval(keepAliveTimer)
       sellerClock.stopDeadline()
       const remaining = (this._inFlightBySeller.get(sellerKey) ?? 1) - 1
       if (remaining > 0) this._inFlightBySeller.set(sellerKey, remaining)

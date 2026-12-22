@@ -6,6 +6,13 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): three fixes for a Responses or Messages client (such as Codex or Claude Code) answered by a seller that speaks another API.
+  - A closing think tag (`</think>` or `</mm:think>`) that a Chat Completions seller leaks at the very start of its answer is no longer shown. A tag that is the whole answer stays.
+  - A translated stream that sent the client nothing for 15 seconds gets a keep-alive: an event of its own protocol (`response.in_progress` or `ping`), or an SSE comment before the first event and for Chat Completions clients. So a client no longer gives up while the seller prepares a long tool call. The buyer's own limit on a silent seller (`requestTimeoutMs`) is unchanged.
+  - The functions Codex groups in a `namespace` tool, such as `spawn_agent`, now reach the seller, and a call to one comes back with its `namespace`.
+
 ## 2026-12-23 — CLI 0.1.287, Node 0.2.209
 
 ### Packages

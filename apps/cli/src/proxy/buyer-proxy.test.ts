@@ -4913,6 +4913,60 @@ test('a chat model\'s reasoning reaches a streaming Responses client only when i
   assert.doesNotMatch(await streamed(), /reasoning_text|antseed\.reasoning/)
 })
 
+test('a translated stream is kept alive while the seller is silent, and a call to a namespace tool comes back as Codex defined it', async () => {
+  const frame = (delta: Record<string, unknown>, finish: string | null = null) => `data: ${JSON.stringify({
+    id: 'chatcmpl-1', object: 'chat.completion.chunk', model: 'model-a', choices: [{ index: 0, delta, finish_reason: finish }],
+  })}\n\n`
+  const run = async (path: string, body: Record<string, unknown>) => {
+    const peer = makePeer('a', ['openai'])
+    peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }
+    const proxy = makeBuyerProxyWithPeers([peer], [peer])
+    ;(proxy as any)._streamKeepAliveMs = 10
+    const frames = [
+      ': processing\n\n',
+      frame({ role: 'assistant', content: '' }),
+      frame({ tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'spawn_agent', arguments: '{}' } }] }),
+      frame({}, 'tool_calls'),
+      'data: [DONE]\n\n',
+    ]
+    let sentTools: Array<{ function: { name: string } }> = []
+    ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+      sentTools = JSON.parse(new TextDecoder().decode(request.body)).tools ?? []
+      const headers = { 'content-type': 'text/event-stream' }
+      callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+      for (const [index, data] of frames.entries()) {
+        if (index < 3) await new Promise((resolve) => setTimeout(resolve, 100))
+        callbacks.onResponseChunk?.({ requestId: request.requestId, data: Buffer.from(data), done: index === frames.length - 1 })
+      }
+      return { requestId: request.requestId, statusCode: 200, headers, body: Buffer.from(frames.join('')) }
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({ path, headers: { 'x-antseed-pin-peer': peer.peerId }, body: { model: 'model-a', stream: true, ...body } }))
+    const ended = res.body
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.equal(res.body, ended, 'nothing is written after the end')
+    return { body: ended, seller: frames.join(''), sentTools: sentTools.map((tool) => tool.function.name) }
+  }
+  const spawn = { name: 'spawn_agent', parameters: { type: 'object', properties: {} } }
+
+  const codex = await run('/v1/responses', { input: 'hi', tools: [{ type: 'namespace', name: 'multi_agent_v1', tools: [{ type: 'function', ...spawn }] }] })
+  assert.deepEqual(codex.sentTools, ['spawn_agent'])
+  // Before the seller names its answer there is no event to send: SSE comments, which clients skip.
+  assert.match(codex.body, /^(: antseed keep-alive\n\n)+event: response\.created\n/)
+  const events = codex.body.split('\n').filter((line) => line.startsWith('data: {')).map((line) => JSON.parse(line.slice('data: '.length)))
+  assert.equal(events[0].type, 'response.created')
+  assert.equal(events[1].type, 'response.in_progress')
+  assert.deepEqual(events.map((event) => event.sequence_number), events.map((_, index) => index))
+  const [call] = events.at(-1).response.output
+  assert.deepEqual([call.name, call.namespace], ['spawn_agent', 'multi_agent_v1'])
+
+  const claude = await run('/v1/messages', { max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] })
+  assert.match(claude.body, /^(: antseed keep-alive\n\n)+event: message_start\n.*\n\nevent: ping\n/)
+
+  // A stream the seller speaks natively stays the seller's own, byte for byte.
+  const native = await run('/v1/chat/completions', { messages: [{ role: 'user', content: 'hi' }], tools: [{ type: 'function', function: spawn }] })
+  assert.equal(native.body, native.seller)
+})
+
 test('a Responses request to a Responses seller loses only the reasoning items the adapter made', async () => {
   const peer = makePeer('a', ['openai-responses'])
   peer.providerServiceApiProtocols = { 'openai-responses': { services: { 'example-model': ['openai-responses'] } } }

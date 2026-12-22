@@ -1,8 +1,10 @@
+import type { NamespacedTool } from './canonical.js';
 import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
 import {
   adapterThinkingSignature,
   anthropicStopReasonToCanonical,
   createChatStreamParser,
+  createLeakedThinkCloserFilter,
   encodeSseEvents,
   extractErrorMessage,
   extractReportedUsage,
@@ -37,6 +39,8 @@ export interface ServiceApiStreamTransformOptions {
   fallbackModel?: string | null;
   /** The client takes the model's reasoning (see `includeReasoning` on transformRequest). */
   includeReasoning?: boolean;
+  /** See `namespacedTools` on transformRequest. */
+  namespacedTools?: ReadonlyMap<string, NamespacedTool>;
 }
 
 interface CanonicalStreamToolCall {
@@ -75,6 +79,7 @@ type CanonicalStreamRenderer = (options: StreamTransformInternals) => ProtocolSt
 interface StreamTransformInternals {
   fallbackModel: string | null;
   includeReasoning: boolean;
+  namespacedTools?: ReadonlyMap<string, NamespacedTool>;
 }
 
 interface ProtocolStreamNormalizer {
@@ -87,6 +92,8 @@ interface ProtocolStreamRenderer {
     chunk: SerializedHttpResponseChunk,
     outcome: StreamingResponseOutcome | null,
   ): SerializedHttpResponseChunk[];
+  /** See `StreamingResponseAdapter.keepAlive`; called only before the stream ends. */
+  keepAlive?(): Uint8Array | null;
 }
 
 const ZERO_USAGE: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
@@ -121,6 +128,7 @@ export function createStreamingAdapter(
   const internals = {
     fallbackModel: options.fallbackModel ?? null,
     includeReasoning: options.includeReasoning === true,
+    namespacedTools: options.namespacedTools,
   };
   const normalizer = createNormalizer(internals);
   const renderer = createRenderer(internals);
@@ -184,6 +192,7 @@ export function createStreamingAdapter(
     adaptChunk,
     failStream,
     outcome: () => ending,
+    keepAlive: () => (ending === null ? renderer.keepAlive?.() ?? null : null),
   };
 }
 
@@ -202,16 +211,23 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
     });
   };
 
+  const thinkCloser = createLeakedThinkCloserFilter();
+  const emitText = (delta: string): void => {
+    if (delta.length === 0) return;
+    emitStart(parser.getId(), parser.getModel());
+    emitted.push({ type: 'text_delta', delta });
+  };
+
   const parser = createChatStreamParser({
     onText(delta) {
-      emitStart(parser.getId(), parser.getModel());
-      emitted.push({ type: 'text_delta', delta });
+      emitText(thinkCloser.push(delta));
     },
     onReasoning(delta) {
       emitStart(parser.getId(), parser.getModel());
       emitted.push({ type: 'reasoning_delta', delta });
     },
     onToolCallStart(index, id, name) {
+      emitText(thinkCloser.flush(true));
       emitStart(parser.getId(), parser.getModel());
       emitted.push({ type: 'tool_call_start', index, id, name });
     },
@@ -219,11 +235,12 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
       emitted.push({ type: 'tool_call_delta', index, argumentsDelta });
     },
     onFinish(info) {
+      emitText(thinkCloser.flush(info.toolCalls.length > 0));
       emitStart(info.id, info.model, info.usage);
       emitted.push({
         type: 'response_done',
         id: info.id,
-        model: info.model,
+        model: info.model || options.fallbackModel || 'unknown',
         finishReason: info.finishReason,
         endTurn: responsesEndTurn(info.toolCalls.length),
         usage: info.usage,
@@ -235,13 +252,18 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
     },
   }, {
     id: '',
-    model: options.fallbackModel ?? 'unknown',
+    // Empty until the seller names one: `emitStart` falls back to the requested model.
+    model: '',
   });
 
   return {
     feed(chunk) {
       emitted.length = 0;
       parser.feed(chunk.data, chunk.done);
+      // A first frame with only the role starts the stream too: a seller may then be silent until a whole
+      // tool call is ready, and only a started stream can be kept alive. Not before the seller named its model,
+      // which the start event tells the client.
+      if (emitted.length === 0 && parser.getId() && parser.getModel()) emitStart(parser.getId(), parser.getModel());
       return [...emitted];
     },
   };
@@ -794,6 +816,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
   };
 
   return {
+    keepAlive: () => (messageStarted ? encodeSseEvents([{ event: 'ping', data: { type: 'ping' } }]) : null),
     render(events, chunk) {
       const emitted: Array<{ event?: string; data: unknown | string }> = [];
 
@@ -979,7 +1002,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   type ItemStatus = 'completed' | 'incomplete';
   type AnswerItem =
     | { type: 'message'; id: string; role: 'assistant'; status: ItemStatus; content: Array<{ type: 'output_text'; text: string; annotations: unknown[] }>; phase?: 'commentary' }
-    | { type: 'function_call'; id: string; call_id: string; name: string; arguments: string; status: ItemStatus };
+    | { type: 'function_call'; id: string; call_id: string; name: string; namespace?: string; arguments: string; status: ItemStatus };
   const answerItems = (ending: ReturnType<typeof openAIResponsesEnding>): Array<{ index: number; item: AnswerItem }> => {
     const phase = toolCalls.size > 0 ? { phase: 'commentary' as const } : {};
     const items: Array<{ index: number; item: AnswerItem }> = [];
@@ -996,7 +1019,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           type: 'function_call',
           id: openAIResponsesFunctionCallId(toolCall.id),
           call_id: toolCall.id,
-          name: toolCall.name,
+          ...clientTool(toolCall.name),
           arguments: toolCall.arguments,
           status: openAIResponsesItemStatus(ending, toolCall.index === lastWritten, toolCall.arguments, closedToolCalls.has(toolCall.index)),
         },
@@ -1004,6 +1027,20 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
     }
     return items.sort((a, b) => a.index - b.index);
   };
+
+  const startedResponse = (usage: ReportedUsage): Record<string, unknown> => ({
+    id: getResponseId(),
+    object: 'response',
+    model: responseModel,
+    status: 'in_progress',
+    created_at: createdAt,
+    output: [],
+    output_text: '',
+    usage: openAIResponsesUsage(usage),
+  });
+
+  // A call to a function from a `namespace` tool goes back under the name and namespace the client gave it.
+  const clientTool = (name: string): { name: string; namespace?: string } => options.namespacedTools?.get(name) ?? { name };
 
   const ensureResponseCreated = (
     emitted: Array<{ event?: string; data: unknown | string }>,
@@ -1015,18 +1052,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
     }
     if (responseCreated) return;
     responseCreated = true;
-    pushEvent(emitted, 'response.created', {
-      response: {
-        id: getResponseId(),
-        object: 'response',
-        model: responseModel,
-        status: 'in_progress',
-        created_at: createdAt,
-        output: [],
-        output_text: '',
-        usage: openAIResponsesUsage(event?.usage ?? ZERO_USAGE),
-      },
-    });
+    pushEvent(emitted, 'response.created', { response: startedResponse(event?.usage ?? ZERO_USAGE) });
   };
 
   // A failed response lists no output: the client retries it whole.
@@ -1074,6 +1100,12 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   };
 
   return {
+    keepAlive() {
+      if (!responseCreated) return null;
+      const emitted: Array<{ event?: string; data: unknown | string }> = [];
+      pushEvent(emitted, 'response.in_progress', { response: startedResponse(ZERO_USAGE) });
+      return encodeSseEvents(emitted);
+    },
     render(events, chunk, outcome) {
       const emitted: Array<{ event?: string; data: unknown | string }> = [];
 
@@ -1145,7 +1177,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
               type: 'function_call',
               id: itemId,
               call_id: toolCall.id,
-              name: toolCall.name,
+              ...clientTool(toolCall.name),
               arguments: '',
               status: 'in_progress',
             },

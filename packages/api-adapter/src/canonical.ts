@@ -17,6 +17,7 @@ import {
   openAIResponsesUsage,
   parseJsonSafe,
   reasoningUsageFields,
+  createLeakedThinkCloserFilter,
   responsesEndTurn,
   responsesReasoningTextFor,
   textFromResponsesContent,
@@ -28,6 +29,14 @@ export interface CanonicalFunctionTool {
   name: string;
   description?: string;
   parameters: Record<string, unknown>;
+  /** Set when the function came out of a Responses `namespace` tool; `name` is then the name the seller sees. */
+  origin?: NamespacedTool;
+}
+
+/** A function as a Responses client defined it inside a `namespace` tool, and expects calls to it back. */
+export interface NamespacedTool {
+  namespace: string;
+  name: string;
 }
 
 export type CanonicalToolChoice =
@@ -860,6 +869,8 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
     input: [],
   };
   if (typeof body.instructions === 'string') appendInstructions(request, body.instructions);
+  // Before the input: an earlier call to a namespaced function takes the name its tool has here.
+  if (Array.isArray(body.tools)) request.tools = normalizeResponsesTools(body.tools);
 
   const instructionMessages: InstructionMessage[] = [];
   const input = body.input;
@@ -895,7 +906,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
           type: 'function_call',
           id: typeof msg.call_id === 'string' && msg.call_id.length > 0
             ? msg.call_id : (typeof msg.id === 'string' ? msg.id : ''),
-          name: typeof msg.name === 'string' ? msg.name : '',
+          name: calledToolName(request.tools, msg),
           arguments: typeof msg.arguments === 'string' ? msg.arguments : JSON.stringify(msg.arguments ?? {}),
           ...reasoning.take(),
         });
@@ -935,8 +946,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
   if (typeof body.temperature === 'number') request.temperature = body.temperature;
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (typeof body.stop === 'string' || Array.isArray(body.stop)) request.stop = body.stop as string | string[];
-  if (Array.isArray(body.tools)) request.tools = normalizeResponsesTools(body.tools);
-  const toolChoice = normalizeResponsesToolChoice(body.tool_choice);
+  const toolChoice = normalizeResponsesToolChoice(body.tool_choice, request.tools);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
   if (body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)) {
     request.metadata = body.metadata as Record<string, unknown>;
@@ -962,10 +972,12 @@ export function normalizeOpenAIChatResponseBody(
     ? firstChoice.message as Record<string, unknown>
     : {};
 
-  // A refusal is the model's answer: it is carried as text, as a streamed one is.
-  const text = toStringContent(message.content) + (typeof message.refusal === 'string' ? message.refusal : '');
   const reasoning = chatReasoningText(message);
   const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+  const thinkCloser = createLeakedThinkCloserFilter();
+  // A refusal is the model's answer: it is carried as text, as a streamed one is.
+  const content = toStringContent(message.content) + (typeof message.refusal === 'string' ? message.refusal : '');
+  const text = thinkCloser.push(content) + thinkCloser.flush(toolCalls.length > 0);
   const output: CanonicalOutputItem[] = [];
   if (text.length > 0) {
     output.push({ type: 'text', text, phase: toolCalls.length > 0 ? 'commentary' : undefined });
@@ -1118,7 +1130,10 @@ export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmRe
   };
 }
 
-export function renderCanonicalResponseToOpenAIResponsesBody(response: CanonicalLlmResponse): Record<string, unknown> {
+export function renderCanonicalResponseToOpenAIResponsesBody(
+  response: CanonicalLlmResponse,
+  namespacedTools?: ReadonlyMap<string, NamespacedTool>,
+): Record<string, unknown> {
   const output: unknown[] = [];
   const textItems = response.output
     .filter((item): item is Extract<CanonicalOutputItem, { type: 'text' }> => item.type === 'text');
@@ -1149,7 +1164,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
       type: 'function_call',
       id: openAIResponsesFunctionCallId(item.id),
       call_id: item.id,
-      name: item.name,
+      ...(namespacedTools?.get(item.name) ?? { name: item.name }),
       arguments: stringifyToolArguments(item.arguments),
       status: openAIResponsesItemStatus(ending, item === last, item.arguments),
     });
@@ -1691,15 +1706,65 @@ function normalizeChatTools(tools: unknown[]): CanonicalFunctionTool[] | undefin
   return out.length > 0 ? out : undefined;
 }
 
+/** The tool that a call, a tool choice or a definition names: a namespaced function, or a plain one without `namespace`. */
+function toolNamed(
+  tools: CanonicalFunctionTool[] | undefined,
+  { namespace, name }: { namespace?: unknown; name?: unknown },
+): CanonicalFunctionTool | undefined {
+  return tools?.find((tool) => (tool.origin?.namespace ?? '') === (namespace ?? '') && (tool.origin?.name ?? tool.name) === name);
+}
+
+// The longest function name OpenAI and Anthropic take.
+const MAX_TOOL_NAME_CHARS = 64;
+
+/** The function's own name, or when that is taken `<namespace>__<name>`, with a number behind it when that is taken too. */
+function freeToolName(taken: ReadonlySet<string>, namespace: unknown, name: string): string {
+  // Cut from the front: the function's own name is at the end.
+  const full = typeof namespace === 'string' && namespace ? `${namespace}__${name}` : name;
+  let free = taken.has(name) ? full.slice(-MAX_TOOL_NAME_CHARS) : name;
+  for (let n = 2; taken.has(free); n++) free = `${full.slice(-MAX_TOOL_NAME_CHARS + `_${n}`.length)}_${n}`;
+  return free;
+}
+
+/** The name an earlier call is sent under: its tool's, or one no active tool has when its tool is gone. */
+function calledToolName(tools: CanonicalFunctionTool[] | undefined, call: Record<string, unknown>): string {
+  const name = typeof call.name === 'string' ? call.name : '';
+  return toolNamed(tools, call)?.name ?? freeToolName(new Set(tools?.map((tool) => tool.name)), call.namespace, name);
+}
+
+/**
+ * The function tools of a Responses request. Codex groups some in a `namespace` tool, which no other protocol
+ * has: each becomes a function of its own, named `<namespace>__<name>` when another tool has its name (plain
+ * functions keep theirs), with a number behind it when that is taken too. Tools the provider itself runs
+ * (`web_search`) have no counterpart and are left out.
+ */
 function normalizeResponsesTools(tools: unknown[]): CanonicalFunctionTool[] | undefined {
   const out: CanonicalFunctionTool[] = [];
-  for (const raw of tools) {
-    if (!raw || typeof raw !== 'object') continue;
-    const tool = raw as Record<string, unknown>;
-    if (tool.type !== 'function' || typeof tool.name !== 'string' || tool.name.length === 0) continue;
-    const entry: CanonicalFunctionTool = { name: tool.name, parameters: toolParameters(tool.parameters) };
+  const functions = (values: unknown[]): Array<Record<string, unknown> & { name: string }> =>
+    values.filter((value): value is Record<string, unknown> & { name: string } => {
+      const tool = value as Record<string, unknown> | null;
+      return tool?.type === 'function' && typeof tool.name === 'string' && tool.name.length > 0;
+    });
+  const push = (tool: Record<string, unknown>, name: string, origin?: NamespacedTool): void => {
+    const entry: CanonicalFunctionTool = { name, parameters: toolParameters(tool.parameters) };
     if (typeof tool.description === 'string' && tool.description.length > 0) entry.description = tool.description;
+    if (origin) entry.origin = origin;
     out.push(entry);
+  };
+  const taken = new Set(functions(tools).map((tool) => tool.name));
+  for (const raw of tools) {
+    const group = raw as Record<string, unknown> | null;
+    if (group?.type !== 'namespace' || typeof group.name !== 'string' || !group.name || !Array.isArray(group.tools)) {
+      for (const tool of functions([raw])) push(tool, tool.name);
+      continue;
+    }
+    for (const tool of functions(group.tools)) {
+      const origin = { namespace: group.name, name: tool.name };
+      if (toolNamed(out, origin)) continue;
+      const name = freeToolName(taken, group.name, tool.name);
+      taken.add(name);
+      push(tool, name, origin);
+    }
   }
   return out.length > 0 ? out : undefined;
 }
@@ -1767,7 +1832,7 @@ function normalizeChatToolChoice(toolChoice: unknown): CanonicalToolChoice | und
   return undefined;
 }
 
-function normalizeResponsesToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
+function normalizeResponsesToolChoice(toolChoice: unknown, tools: CanonicalFunctionTool[] | undefined): CanonicalToolChoice | undefined {
   if (typeof toolChoice === 'string') {
     if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
     return undefined;
@@ -1775,7 +1840,7 @@ function normalizeResponsesToolChoice(toolChoice: unknown): CanonicalToolChoice 
   if (!toolChoice || typeof toolChoice !== 'object' || Array.isArray(toolChoice)) return undefined;
   const choice = toolChoice as Record<string, unknown>;
   if (choice.type === 'function' && typeof choice.name === 'string') {
-    return { type: 'function', name: choice.name };
+    return { type: 'function', name: toolNamed(tools, choice)?.name ?? choice.name };
   }
   return undefined;
 }

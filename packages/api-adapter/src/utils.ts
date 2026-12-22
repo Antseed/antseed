@@ -27,6 +27,11 @@ export interface StreamingResponseAdapter {
    * Chat Completions clients still receive their normal closing frames.
    */
   outcome?(): StreamingResponseOutcome | null;
+  /**
+   * An event of the client's protocol that changes nothing in the answer, to write while the seller is
+   * silent. Null before the stream's first event, after its end, and for Chat Completions, which has none.
+   */
+  keepAlive?(): Uint8Array | null;
 }
 
 export interface ParsedSseEvent {
@@ -1015,6 +1020,40 @@ export interface ChatStreamCallbacks {
   onFinish(info: ChatStreamFinishInfo): void;
   /** The stream reported a failure before saying it finished. `failure` is the event's parsed data. */
   onError(failure: unknown): void;
+}
+
+const LEAKED_THINK_CLOSERS = ['</mm:think>', '</think>'];
+
+/**
+ * Removes a closing think tag that opens a Chat Completions answer: some sellers cut the model's reasoning
+ * off but leave the tag that ended it in `content`. A tag nothing follows is the answer itself, so `push`
+ * holds it back until more text comes. `flush` gives up what is held: without the tag beside a tool call,
+ * else as it came.
+ */
+export function createLeakedThinkCloserFilter(): {
+  push(delta: string): string;
+  flush(toolCalled: boolean): string;
+} {
+  let held = '';
+  let settled = false;
+  const closerOf = (text: string): string | undefined => LEAKED_THINK_CLOSERS.find((tag) => text.startsWith(tag));
+  return {
+    push(delta) {
+      if (settled) return delta;
+      const text = held + delta;
+      const closer = closerOf(text);
+      settled = closer ? text.trimEnd() !== closer : !LEAKED_THINK_CLOSERS.some((tag) => tag.startsWith(text));
+      held = settled ? '' : text;
+      if (!settled) return '';
+      return closer ? text.slice(closer.length) : text;
+    },
+    flush(toolCalled) {
+      const text = held;
+      held = '';
+      if (text.length > 0) settled = true;
+      return toolCalled && closerOf(text) ? '' : text;
+    },
+  };
 }
 
 export interface ChatStreamParser {

@@ -287,6 +287,25 @@ describe('ModelRoutingClient', () => {
     expect(sent.tools.map((tool: { function: { name: string } }) => tool.function.name)).toEqual(['lookup'])
   })
 
+  it('shows the router the functions of a Responses namespace tool, and earlier calls to them under the same name', async () => {
+    const state = setup()
+    const fn = (name: string) => ({ type: 'function', name, parameters: { type: 'object', properties: {} } })
+    await state.client.selectRoute({ ...request(), path: '/v1/responses', body: encode({
+      model: 'antseed',
+      tools: [fn('search'), { type: 'namespace', name: 'docs', tools: [fn('search'), fn('open')] }],
+      input: [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Look it up' }] },
+        { type: 'function_call', call_id: 'call_1', namespace: 'docs', name: 'search', arguments: '{}' },
+        { type: 'function_call_output', call_id: 'call_1', output: 'found' },
+      ],
+    }) }, [peer], state.context)
+    const [, serviceRequest] = state.sendRequest.mock.calls[0]!
+    expect(serviceRequest.path).toBe('/v1/routing/rank')
+    const { request: ranked } = decode(serviceRequest.body)
+    expect(ranked.tools.map((tool: any) => tool.function.name)).toEqual(['search', 'docs__search', 'open'])
+    expect(ranked.messages[1].tool_calls[0].function.name).toBe('docs__search')
+  })
+
   it('rejects request formats the adapters cannot convert before paying', async () => {
     const state = setup()
     await expect(state.client.selectRoute({ ...request(), path: '/v1/embeddings' }, [peer], state.context)).rejects.toThrow('Routing supports')

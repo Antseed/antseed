@@ -28,6 +28,7 @@ export {
 export {
   DEFAULT_ANTHROPIC_MAX_TOKENS,
   anthropicReasoningEffortFields,
+  type NamespacedTool,
 } from './canonical.js';
 
 export {

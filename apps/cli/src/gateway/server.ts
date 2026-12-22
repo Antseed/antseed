@@ -6,7 +6,7 @@ import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SPE
 import { FREE_ONLY_ROUTING_CAPABILITY, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type ServedSelection } from '../proxy/route-selection.js'
 import { coveredByFreeAllowance, ROUTER_PEER_ID_HEADER, ROUTER_RANK_HEADER, ROUTER_SERVICE_HEADER } from '../proxy/telemetry.js'
-import { BUYER_IDENTITY_HEADER, MAX_VIDEO_COST_HEADER } from '../proxy/request-utils.js'
+import { BUYER_IDENTITY_HEADER, MAX_VIDEO_COST_HEADER, STREAM_HEARTBEAT } from '../proxy/request-utils.js'
 import { EXCLUDE_VIDEO_MODELS_HEADER, FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, encodePolicyHeader, isFreeOnlyPolicy, meaningfulPolicy, narrowPolicy, policyAllowsModel, withoutPriceCaps, type RoutingPolicy } from '../routing-policy/policy.js'
 import { effectiveKeyLimits, newRequestTag, videoJobKey, type AdmitOptions, type GatewayAccounting, type KeyContext } from './accounting.js'
 import { probeBuyerCapability } from './buyer-capability-probe.js'
@@ -1044,6 +1044,14 @@ export class GatewayServer {
           reportedLatency = latencyHeader(firstHeader(upstreamRes.headers['x-antseed-latency-ms']))
           firstTokenMs = status < 400 ? latencyHeader(firstHeader(upstreamRes.headers['x-antseed-first-token-ms'])) : null
           respondedAt = Date.now()
+          if (firstTokenMs !== null) {
+            const onData = (chunk: Buffer): void => {
+              if (chunk.equals(STREAM_HEARTBEAT)) return
+              respondedAt = Date.now()
+              upstreamRes.off('data', onData)
+            }
+            upstreamRes.on('data', onData)
+          }
           const contentType = firstHeader(upstreamRes.headers['content-type']).toLowerCase()
           // Videos are priced per second, not per token: zero token prices do not make them
           // free. Other services are free at zero token prices unless the buyer says a unit
