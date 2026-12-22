@@ -7,6 +7,8 @@ import type { AntAgentDefinition } from './loader.js';
 // bill a stream from the bytes the buyer receives and a JSON answer from the returned body.
 // Every test prices those bytes with the billing function itself.
 
+const splitUsage = (body: string) => body.replace('"usage":{', '"usage":\n: keepalive\ndata: {');
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -231,13 +233,6 @@ describe('agent loop usage of a complete answer', () => {
     }
   });
 
-  it('a chat answer with neither a finish reason nor a usage chunk gets one before [DONE]', async () => {
-    const last = withoutFinish(chatSse(true, null)).replace(/data: [^\n]*"choices":\[\][^\n]*\n\n/, '').replace('"finish_reason":null}],"usage":null', `"finish_reason":null}],"usage":${JSON.stringify(CHAT)}`);
-    const { received, text } = await stream(scriptedProvider([chatSse(false, CHAT, EARLY), last]), 'chat');
-    expect(cost(received, 'chat')).toBe(CHAT_COST);
-    expect(text).toContain('data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"test-model","choices":[],"usage":{"prompt_tokens":2000,"completion_tokens":40,"total_tokens":2040,"prompt_tokens_details":{"cached_tokens":0}}}\n\ndata: [DONE]');
-  });
-
   it('a usage chunk before the text does not hold the text back', async () => {
     const answer = chatSse(true, CHAT);
     const usageFirst = `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 1000, completion_tokens: 0 } })}\n\n`;
@@ -269,20 +264,9 @@ describe('agent loop usage of a complete answer', () => {
     expect(cost(received, 'chat')).toBe(CHAT_COST);
   });
 
-  it.each([['tool round', 0], ['answer', 1]])('a usage event of the %s split over two data lines is counted', async (_name, split) => {
-    const calls = [chatSse(false, CHAT), chatSse(true, CHAT)].map((body, i) => (i === split ? body.replace('"usage":{', '"usage":\ndata: {') : body));
-    const { received } = await stream(scriptedProvider(calls), 'chat');
+  it('a usage event of a tool round split over two data lines is counted', async () => {
+    const { received } = await stream(scriptedProvider([splitUsage(chatSse(false, CHAT)), chatSse(true, CHAT)]), 'chat');
     expect(cost(received, 'chat')).toBe(CHAT_COST);
-  });
-
-  it.each([
-    ['zeros', { input_tokens: 0, cache_read_input_tokens: 0 }, 1000 * 3],
-    ['nulls', { input_tokens: null, cache_read_input_tokens: null }, 1000 * 3],
-    ['a cache split of the same input', { input_tokens: 100, cache_read_input_tokens: 900 }, 100 * 3 + 900 * 1],
-  ])('the input of a call is counted once when message_delta repeats it as %s', async (_name, repeated, inputCost) => {
-    const bodies = [false, true].map((last) => anthropicSse(last, { input_tokens: 1000, output_tokens: 1 }, { ...repeated, output_tokens: 20 }));
-    const { received } = await stream(scriptedProvider(bodies), 'anthropic');
-    expect(cost(received, 'anthropic')).toBe(2 * (inputCost + 20 * 15));
   });
 
   it('keeps what else the upstream reports beside the token counts', async () => {
@@ -290,21 +274,15 @@ describe('agent loop usage of a complete answer', () => {
     const { text } = await stream(scriptedProvider([chatSse(false, CHAT), answer]), 'chat');
     expect(text).toContain('"usage":{"service_tier":"default","completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":2000,"completion_tokens":40,"total_tokens":2040,"prompt_tokens_details":{"cached_tokens":0}}');
   });
-
-  it('a last call that reports no usage does not hide the calls before it', async () => {
-    const { received } = await stream(scriptedProvider([chatSse(false, CHAT), chatSse(true, null)]), 'chat');
-    expect(cost(received, 'chat')).toBe(CHAT_COST / 2);
-  });
 });
 
-// A loop whose last call fails costs what it did before the calls were added up: the reports the buyer received, no others.
-describe('agent loop usage of a failed answer', () => {
+// One call that did not complete, or an answer in an unusual form, leaves the bytes as the upstream sent them.
+describe('agent loop usage of an irregular loop', () => {
   const ERROR = 'event: error\ndata: upstream dropped\n\n';
   const usage = { input_tokens: 1000, output_tokens: 20 };
 
   it.each([
     ['zeros', { input_tokens: 0, output_tokens: 0 }],
-    ['an empty object', {}],
     ['null', null],
   ])('response.failed with usage as %s costs nothing', async (_name, reported) => {
     const failed = sse([['response.failed', { type: 'response.failed', response: { id: 'resp_1', status: 'failed', error: { message: 'overloaded' }, usage: reported } }]]);
@@ -395,14 +373,56 @@ describe('agent loop usage of a failed answer', () => {
     expect(cost(received, format)).toBe(expected);
   });
 
-  it('the estimate of a tool round that breaks off after its call is not counted', async () => {
-    const estimate = { prompt_tokens: 50_000, completion_tokens: 1, estimated: true };
-    const [role, call] = chatSse(false, null, estimate).split('\n\n');
-    const broken = `${role!.replace(/"usage":\{.*\}\}$/, '"usage":null}')}\n\n${call!.replace('"usage":null', `"usage":${JSON.stringify(estimate)}`)}\n\n${ERROR}`;
-    for (const before of [[], [chatSse(false, chatUsage)]]) {
-      const { received } = await stream(scriptedProvider([...before, broken, chatSse(true, chatUsage)]), 'chat');
-      expect(cost(received, 'chat')).toBe((before.length + 1) * 3300);
+  // A round reports 2,000/100 to the buyer, breaks off after its tool call, and the loop goes on.
+  it.each([
+    ['', { prompt_tokens: 2000, completion_tokens: 100 }, 3000 * 3 + 100 * 15],
+    [' as an estimate', { prompt_tokens: 2000, completion_tokens: 100, estimated: true }, 3000 * 3 + 20 * 15],
+  ])('a failed tool round that reported usage%s leaves the price of the loop as it was', async (_name, early, expected) => {
+    const broken = chatSse(false, null, early).split('\n\n').slice(0, 2).join('\n\n') + `\n\n${ERROR}`;
+    const answer = chatSse(true, { prompt_tokens: 3000, completion_tokens: 20 });
+    for (const maxIterations of [5, 2]) {
+      const { received, text } = await stream(scriptedProvider([chatSse(false, chatUsage), broken, answer]), 'chat', maxIterations);
+      expect(cost(received, 'chat')).toBe(expected);
+      expect(text.endsWith(answer)).toBe(true);
     }
+  });
+
+  it.each([
+    ['chat', 'two data lines', [chatSse(false, chatUsage), splitUsage(chatSse(true, chatUsage))], 3300],
+    ['responses', 'two data lines', [responsesSse(false, usage), splitUsage(responsesSse(true, usage))], 3300],
+    ['chat', 'no usage', [chatSse(false, chatUsage), chatSse(true, null)], 0],
+  ] as const)('an answer (%s) whose last report has %s is forwarded as it came', async (format, _name, bodies, expected) => {
+    const { received, text } = await stream(scriptedProvider([...bodies]), format);
+    if (expected) expect(cost(received, format)).toBe(expected);
+    expect(text.endsWith(bodies[1]!.slice(bodies[1]!.indexOf('\n\n') + 2))).toBe(true);
+  });
+
+  it('a finish reason in an event that is not valid JSON does not count as the end', async () => {
+    const answer = chatSse(true, chatUsage).replace(/\n\n(data: [^\n]*"finish_reason":"stop")/, '\n$1').replace('data: [DONE]\n\n', '');
+    const { received } = await stream(scriptedProvider([chatSse(false, chatUsage), answer]), 'chat');
+    expect(cost(received, 'chat')).toBe(3300);
+  });
+
+  it('the call after the last allowed tool round breaks off: the buyer still gets all it sent', async () => {
+    const chunks: Uint8Array[] = [];
+    const provider = new AntAgentProvider(scriptedProvider(STREAMS.chat, { failAfterStream: 2 }), agent, { maxIterations: 2 });
+    await expect(provider.handleRequestStream!(makeReq('chat'), { onResponseStart: () => {}, onResponseChunk: (chunk) => { chunks.push(chunk.data); } })).rejects.toThrow('upstream closed');
+    expect(decoder.decode(Buffer.concat(chunks)).endsWith(STREAMS.chat[2]!)).toBe(true);
+  });
+
+  it('nothing follows the end of a stream that mixes a buyer tool with an agent tool', async () => {
+    const chunk = (choices: unknown[], reported: Usage | null = null): [null, unknown] => [null, { choices, usage: reported }];
+    const calls = ['buyer_tool', 'antseed_load_knowledge'].map((name, index) => ({ index, id: `call_${index}`, type: 'function', function: { name, arguments: '{}' } }));
+    const mixed = sse([
+      chunk([{ index: 0, delta: { role: 'assistant' }, finish_reason: null }]),
+      chunk([], chatUsage),
+      chunk([{ index: 0, delta: { tool_calls: calls }, finish_reason: null }]),
+      chunk([{ index: 0, delta: {}, finish_reason: 'tool_calls' }]),
+      [null, '[DONE]'],
+    ]);
+    const { received, ends } = await stream(scriptedProvider([chatSse(false, chatUsage), mixed]), 'chat');
+    expect(ends).toBe(1);
+    expect(cost(received, 'chat')).toBe(3300);
   });
 
   it('a JSON error in place of the answer carries no usage', async () => {

@@ -383,10 +383,11 @@ export async function runAgentLoopStream(
       if (suppressingChunks) {
         // We suppressed chunks (detected internal tool call) but inspectResponse
         // resolved as done (e.g. mixed buyer+internal calls). Close the buyer's stream.
+        end.release();
         callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
       }
       debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls)`);
-      return usage.finish(augReq.body, streamResponse, end);
+      return suppressingChunks ? streamResponse : usage.finish(augReq.body, streamResponse, end);
     }
     end.release();
     usage.add(augReq.body, streamResponse);
@@ -426,6 +427,9 @@ export async function runAgentLoopStream(
     onResponseChunk: (chunk) => {
       forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { end.marker(c); });
     },
+  }).catch((err: unknown) => {
+    end.release();
+    throw err;
   });
   return usage.finish(finalReq.body, response, end);
 }
