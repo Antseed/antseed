@@ -87,6 +87,13 @@ function parseOpenAISSE(sseText: string): Record<string, unknown> {
   };
 }
 
+/** Append a streamed string fragment to a block field, ignoring non-string values. */
+function appendFragment(builder: Record<string, unknown>, field: string, fragment: unknown): void {
+  if (typeof fragment === 'string') {
+    builder[field] = ((builder[field] as string) ?? '') + fragment;
+  }
+}
+
 /**
  * Parse Anthropic SSE format into a non-streaming response object.
  *
@@ -105,22 +112,31 @@ function parseAnthropicSSE(sseText: string): Record<string, unknown> {
 
   const lines = sseText.split('\n');
   let currentEvent = '';
+  let pendingData = '';
 
   for (const line of lines) {
     if (line.startsWith('event: ')) {
       currentEvent = line.slice(7).trim();
       continue;
     }
+    if (line.trimEnd() === '') {
+      currentEvent = '';
+      pendingData = '';
+      continue;
+    }
     if (!line.startsWith('data: ')) continue;
 
+    // The payload may span several `data` lines, so keep adding until it parses.
+    pendingData += line.slice(6);
     let data: Record<string, unknown>;
-    const event = currentEvent;
-    currentEvent = '';
     try {
-      data = JSON.parse(line.slice(6).trimEnd()) as Record<string, unknown>;
+      data = JSON.parse(pendingData) as Record<string, unknown>;
     } catch {
       continue;
     }
+    const event = currentEvent;
+    currentEvent = '';
+    pendingData = '';
 
     if (event === 'message_start') {
       const msg = data.message as Record<string, unknown> | undefined;
@@ -139,16 +155,19 @@ function parseAnthropicSSE(sseText: string): Record<string, unknown> {
       const delta = data.delta as Record<string, unknown> | undefined;
       const builder = blockBuilders.get(idx);
       if (delta && builder) {
-        if (delta.type === 'text_delta' && typeof delta.text === 'string') {
-          builder.text = ((builder.text as string) ?? '') + delta.text;
-        } else if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
-          builder.input_json = ((builder.input_json as string) ?? '') + delta.partial_json;
-        } else if (builder.type === 'thinking') {
-          if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
-            builder.thinking = ((builder.thinking as string) ?? '') + delta.thinking;
-          } else if (delta.type === 'signature_delta' && typeof delta.signature === 'string') {
-            builder.signature = ((builder.signature as string) ?? '') + delta.signature;
-          }
+        switch (delta.type) {
+          case 'text_delta':
+            appendFragment(builder, 'text', delta.text);
+            break;
+          case 'input_json_delta':
+            appendFragment(builder, 'input_json', delta.partial_json);
+            break;
+          case 'thinking_delta':
+            if (builder.type === 'thinking') appendFragment(builder, 'thinking', delta.thinking);
+            break;
+          case 'signature_delta':
+            if (builder.type === 'thinking') appendFragment(builder, 'signature', delta.signature);
+            break;
         }
       }
     } else if (event === 'content_block_stop') {

@@ -152,34 +152,46 @@ function eventHasMessageStart(event: string): boolean {
   return event.includes('event: message_start') || event.includes('"type":"message_start"') || event.includes('"type": "message_start"');
 }
 
+/**
+ * Rewrite a content block event's upstream index to its buyer-facing index.
+ *
+ * An event's payload is all of its `data` lines joined with newlines (SSE
+ * spec), so its JSON may span several lines. When the index changes, one
+ * rewritten `data` line replaces them all and every other line stays as it was.
+ */
 function remapAnthropicBlockIndex(
   event: string,
   indexes: Map<number, number>,
   allocateIndex: () => number,
 ): string {
-  return event.replace(/^data: ?([^\r\n]*)/m, (line, json: string) => {
-    let payload: { type?: string; index?: number } | null;
-    try {
-      payload = JSON.parse(json);
-    } catch {
-      return line;
-    }
-    if (!payload || typeof payload.index !== 'number') return line;
+  // Each line keeps its own ending: CRLF, LF or CR.
+  const lines = event.match(/[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+$/g) ?? [];
+  const isData = (line: string) => line.startsWith('data:');
 
-    const { type, index } = payload;
-    if (type !== 'content_block_start' && type !== 'content_block_delta' && type !== 'content_block_stop') {
-      return line;
-    }
+  let payload: { type?: string; index?: number } | null;
+  try {
+    payload = JSON.parse(lines.filter(isData).map(line => line.slice('data:'.length)).join(''));
+  } catch {
+    return event;
+  }
+  if (!payload || typeof payload.index !== 'number') return event;
 
-    let mapped = indexes.get(index);
-    if (mapped === undefined && type === 'content_block_start') {
-      mapped = allocateIndex();
-      indexes.set(index, mapped);
-    }
-    return mapped === undefined || mapped === index
-      ? line
-      : `data: ${JSON.stringify({ ...payload, index: mapped })}`;
-  });
+  const { type, index } = payload;
+  if (type !== 'content_block_start' && type !== 'content_block_delta' && type !== 'content_block_stop') {
+    return event;
+  }
+
+  let mapped = indexes.get(index);
+  if (mapped === undefined && type === 'content_block_start') {
+    mapped = allocateIndex();
+    indexes.set(index, mapped);
+  }
+  if (mapped === undefined || mapped === index) return event;
+
+  const first = lines.findIndex(isData);
+  const ending = /[\r\n]*$/.exec(lines[first]!)![0];
+  lines[first] = `data: ${JSON.stringify({ ...payload, index: mapped })}${ending}`;
+  return lines.filter((line, i) => i === first || !isData(line)).join('');
 }
 
 /** Check if an SSE event is a Responses API response.created event. */

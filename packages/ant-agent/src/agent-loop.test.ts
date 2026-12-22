@@ -152,21 +152,62 @@ function collectBuyerStream() {
   };
 }
 
-/** Every non-empty line of a forwarded SSE stream must be a complete SSE line. */
-function expectWellFormedSse(text: string): string[] {
+interface BlockEvent {
+  type: string;
+  index: number;
+  content_block: { type: string; text?: string };
+  delta: { type: string; text?: string };
+}
+
+/**
+ * Every non-empty line of a forwarded SSE stream must be a complete SSE line.
+ * Returns the events and their parsed payloads.
+ */
+function expectWellFormedSse(text: string): { events: string[]; payloads: BlockEvent[] } {
   const lines = text.split('\n').filter(l => l.length > 0);
   for (const line of lines) {
     expect(line.startsWith('event: ') || line.startsWith('data: ') || line.startsWith(':'),
       `malformed SSE line: ${JSON.stringify(line)}`).toBe(true);
   }
   const events = text.split('\n\n').filter(e => e.length > 0);
+  const payloads: BlockEvent[] = [];
   for (const event of events) {
-    const dataLine = event.split('\n').find(l => l.startsWith('data: '));
-    if (!dataLine) continue;
-    expect(() => JSON.parse(dataLine.slice(6)),
-      `unparseable SSE event data: ${JSON.stringify(event)}`).not.toThrow();
+    const dataLines = event.split('\n').filter(l => l.startsWith('data: '));
+    if (dataLines.length === 0) continue;
+    expect(() => {
+      payloads.push(JSON.parse(dataLines.map(l => l.slice(6)).join('\n')));
+    }, `unparseable SSE event data: ${JSON.stringify(event)}`).not.toThrow();
   }
-  return events;
+  return { events, payloads };
+}
+
+/** Assemble the buyer's blocks by index, as a client does. Every block must start, stop and be unique. */
+function assembleBlocks(payloads: BlockEvent[]): Array<{ type: string; text?: string }> {
+  const blocks: Array<{ type: string; text?: string }> = [];
+  const open = new Set<number>();
+  for (const { type, index, content_block, delta } of payloads) {
+    if (type === 'content_block_start') {
+      expect(index).toBe(blocks.length);
+      blocks.push({ ...content_block });
+      open.add(index);
+    } else if (type === 'content_block_delta') {
+      expect(open.has(index)).toBe(true);
+      if (delta.type === 'text_delta') {
+        expect(blocks[index].type).toBe('text');
+        blocks[index].text += delta.text!;
+      }
+    } else if (type === 'content_block_stop') {
+      expect(open.delete(index)).toBe(true);
+    }
+  }
+  expect(open.size).toBe(0);
+  return blocks;
+}
+
+/** Re-frame an event so its JSON payload spans several `data` lines. */
+function multilineSse(event: string, data: Record<string, unknown>): string {
+  const lines = JSON.stringify(data, null, 2).split('\n').map(line => `data: ${line}\n`);
+  return `event: ${event}\n${lines.join('')}\n`;
 }
 
 async function runLoop(inner: Provider, maxIterations?: number): Promise<{ text: string; payloads: string[]; doneCount: number }> {
@@ -228,29 +269,8 @@ describe('runAgentLoopStream — Anthropic thinking', () => {
         content: [expect.objectContaining({ type: 'tool_result', tool_use_id: 'toolu_1' })],
       },
     ]);
-    const events = expectWellFormedSse(text);
-    const blocks: Array<{ type: string; text?: string }> = [];
-    const open = new Set<number>();
-    for (const event of events) {
-      const data = event.split('\n').find(line => line.startsWith('data: '));
-      if (!data) continue;
-      const payload = JSON.parse(data.slice(6));
-      const { index } = payload;
-      if (payload.type === 'content_block_start') {
-        expect(index).toBe(blocks.length);
-        blocks.push(payload.content_block);
-        open.add(index);
-      } else if (payload.type === 'content_block_delta') {
-        expect(open.has(index)).toBe(true);
-        if (payload.delta.type === 'text_delta') {
-          expect(blocks[index].type).toBe('text');
-          blocks[index].text += payload.delta.text;
-        }
-      } else if (payload.type === 'content_block_stop') {
-        expect(open.delete(index)).toBe(true);
-      }
-    }
-    expect(open.size).toBe(0);
+    const { events, payloads } = expectWellFormedSse(text);
+    const blocks = assembleBlocks(payloads);
     expect(blocks.map(block => block.type)).toEqual(['thinking', 'redacted_thinking', 'text']);
     expect(blocks[2].text).toBe('Final answer');
     expect(events.filter(event => event.startsWith('event: message_start'))).toHaveLength(1);
@@ -259,11 +279,85 @@ describe('runAgentLoopStream — Anthropic thinking', () => {
   });
 });
 
+describe('runAgentLoopStream — multiline SSE payloads', () => {
+  const start = (index: number) => ({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } });
+  const delta = (index: number, text: string) => ({ type: 'content_block_delta', index, delta: { type: 'text_delta', text } });
+  const stop = (index: number) => ({ type: 'content_block_stop', index });
+  const messageStart = sse('message_start', { type: 'message_start', message: { id: 'msg_1', model: 'claude' } });
+  const messageStop = sse('message_stop', { type: 'message_stop' });
+
+  it('keeps indexes unique when a multiline block start precedes a single-line one', async () => {
+    const stream = [
+      messageStart,
+      multilineSse('content_block_start', start(0)),
+      sse('content_block_delta', delta(0, 'First')),
+      sse('content_block_stop', stop(0)),
+      sse('content_block_start', start(1)),
+      sse('content_block_delta', delta(1, 'Second')),
+      sse('content_block_stop', stop(1)),
+      messageStop,
+    ].join('');
+
+    const { text } = await runLoop(streamFake([stream], [[]]));
+
+    // No index changes in a single round, so every event passes through as is.
+    expect(text).toBe(stream);
+    expect(assembleBlocks(expectWellFormedSse(text).payloads).map(block => block.text)).toEqual(['First', 'Second']);
+  });
+
+  it.each([
+    { name: 'LF', ending: '\n' },
+    { name: 'CRLF', ending: '\r\n' },
+    { name: 'CR', ending: '\r' },
+  ])('remaps a multiline delta after a tool round with $name line endings', async ({ ending }) => {
+    const second = [
+      messageStart,
+      sse('content_block_start', start(0)),
+      `id: 7\n${multilineSse('content_block_delta', delta(0, 'Final answer'))}`,
+      sse('content_block_stop', stop(0)),
+      messageStop,
+    ].join('').replaceAll('\n', ending);
+
+    const { payloads } = await runLoop(streamFake([ITER1_SSE, second], [[], []]));
+
+    const remapped = payloads.find(event => event.startsWith('id: 7'))!;
+    expect(remapped).toBe(
+      ['id: 7', 'event: content_block_delta', `data: ${JSON.stringify(delta(1, 'Final answer'))}`, '', ''].join(ending),
+    );
+    const forwarded = payloads.join('').replace(/\r\n|\r/g, '\n').replace('id: 7\n', '');
+    expect(assembleBlocks(expectWellFormedSse(forwarded).payloads).map(block => block.text)).toEqual(['Hello buyer', 'Final answer']);
+  });
+
+  it('replays signed thinking and runs the tool when their payloads are multiline', async () => {
+    const thinking = { type: 'thinking', thinking: 'Plan', signature: 'upstream-signature' };
+    const first = [
+      messageStart,
+      multilineSse('content_block_start', { type: 'content_block_start', index: 0, content_block: thinking }),
+      multilineSse('content_block_stop', stop(0)),
+      multilineSse('content_block_start', { type: 'content_block_start', index: 1, content_block: { ...KNOWLEDGE_CALL, input: KNOWLEDGE_INPUT } }),
+      multilineSse('content_block_stop', stop(1)),
+      messageStop,
+    ].join('');
+    const requests: Array<{ messages: unknown[] }> = [];
+
+    const { text } = await runLoop(streamFake([first, ITER2_SSE], [[], []], req => {
+      requests.push(JSON.parse(decoder.decode(req.body)));
+    }));
+
+    expect(requests).toHaveLength(2);
+    expect(requests[1].messages.at(-2)).toEqual({
+      role: 'assistant',
+      content: [thinking, { ...KNOWLEDGE_CALL, input: KNOWLEDGE_INPUT }],
+    });
+    expect(text).toContain('Final answer');
+  });
+});
+
 describe('runAgentLoopStream — chunk-boundary handling', () => {
   it('forwards well-formed events when chunks align with events (no splits)', async () => {
     const { text, doneCount } = await runLoop(streamFake([ITER1_SSE, ITER2_SSE], [[], []]));
 
-    const events = expectWellFormedSse(text);
+    const { events } = expectWellFormedSse(text);
     expect(doneCount).toBe(1);
     expect(events.filter(e => e.includes('event: message_start'))).toHaveLength(1);
     expect(events.filter(e => e.includes('event: message_stop'))).toHaveLength(1);
@@ -291,7 +385,7 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
 
     const { text } = await runLoop(streamFake([ITER1_SSE, ITER2_SSE], [[cut], []]));
 
-    const events = expectWellFormedSse(text);
+    const { events } = expectWellFormedSse(text);
     expect(events.filter(e => e.includes('event: message_start'))).toHaveLength(1);
     expect(events.filter(e => e.includes('event: message_stop'))).toHaveLength(1);
     expect(text).toContain('Hello buyer');
@@ -313,7 +407,7 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
 
     expect(doneCount).toBe(1);
     for (const payload of payloads) expect(payload.endsWith('\r\r')).toBe(true);
-    const events = expectWellFormedSse(text.replace(/\r/g, '\n'));
+    const { events } = expectWellFormedSse(text.replace(/\r/g, '\n'));
     expect(events.filter(e => e.includes('event: message_start'))).toHaveLength(1);
     expect(events.filter(e => e.includes('event: message_stop'))).toHaveLength(1);
     expect(text).toContain('Hello buyer');
@@ -338,7 +432,7 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
       expect(payload.endsWith('\r\n\r\n')).toBe(true);
       expect(payload.startsWith('\n')).toBe(false);
     }
-    const events = expectWellFormedSse(text.replace(/\r\n/g, '\n'));
+    const { events } = expectWellFormedSse(text.replace(/\r\n/g, '\n'));
     expect(events.filter(e => e.includes('event: message_start'))).toHaveLength(1);
     expect(text).toContain('Hello buyer');
     expect(text).toContain('Final answer');
@@ -353,7 +447,7 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
 
     const { text } = await runLoop(streamFake([ITER1_SSE, ITER2_SSE], [[cut], []]));
 
-    const events = expectWellFormedSse(text);
+    const { events } = expectWellFormedSse(text);
     expect(events.filter(e => e.includes('event: message_start'))).toHaveLength(1);
     // No truncated prefix from the first chunk leaked through as its own event.
     expect(events.some(e => e.startsWith('event: mess\n'))).toBe(false);
@@ -401,7 +495,7 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
 
     const { text } = await runLoop(streamFake([ITER1_SSE, ITER2_SSE], [[], [cut]]));
 
-    const events = expectWellFormedSse(text);
+    const { events } = expectWellFormedSse(text);
     expect(events.filter(e => e.includes('message_start'))).toHaveLength(1);
     expect(events.filter(e => e.includes('event: message_stop'))).toHaveLength(1);
     expect(text).toContain('Final answer');
