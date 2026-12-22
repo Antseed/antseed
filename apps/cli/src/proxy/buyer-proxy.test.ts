@@ -9923,6 +9923,19 @@ test('a translated tool-result image follows the routed service, not one whose i
   }
 })
 
+test('a translated tool-result image follows the routed service under provider names that differ only by case', async () => {
+  const peer = makePeer('c', ['OpenAI', 'openai'])
+  peer.providerServiceApiProtocols = {
+    OpenAI: { services: { 'other-model': ['openai-chat-completions'] } },
+    openai: { services: { 'example-model': ['openai-chat-completions'] } },
+  }
+  peer.providerServiceCapabilities = {
+    OpenAI: { services: { 'other-model': { inputs: ['text'] } } },
+    openai: { services: { 'example-model': { inputs: ['text', 'image'] } } },
+  }
+  assert.ok((await bytesSentToPeer(peer, TOOL_IMAGE_BODY, '/v1/messages')).includes('aW1hZ2U='))
+})
+
 test('a translated tool-result image reaches only a seller that announces image input', async () => {
   // The last one is what a malformed peer cache can hold.
   for (const [inputs, imageSent] of [[['text', 'image'], true], [['text'], false], [undefined, false], [{ image: true }, false]] as const) {

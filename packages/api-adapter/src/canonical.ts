@@ -623,7 +623,7 @@ function resolveCacheBreakpoints(request: CanonicalLlmRequest): CanonicalCacheBr
 
   const instructionsLength = request.instructions?.length ?? 0;
   const inputLength = request.input.reduce((total, item) => (
-    total + (item.type === 'message' ? textFromCanonicalContent(item.content).length : item.type === 'function_call_output' ? textFromCanonicalContent(item.output).length : 0)
+    total + (item.type === 'function_call' ? 0 : textFromCanonicalContent(item.type === 'message' ? item.content : item.output).length)
   ), 0);
   if (instructionsLength + inputLength < MIN_SYNTHESIZED_CACHE_CHARS) {
     return { instructions: false, tools: false, inputIndices: [] };

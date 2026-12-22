@@ -134,7 +134,6 @@ import {
   findFailingServiceOffers,
   getExplicitProviderOverride,
   getExplicitPeerIdOverride,
-  getProviderServiceCapabilities,
   isOfferFreeByPrice,
   narrowOfferToFreeProtocols,
   parseRequiredParametersHeader,
@@ -6321,15 +6320,13 @@ export class BuyerProxy {
       }
 
       log(`Applying protocol adapter ${transformKey} via provider "${selectedRoutePlan.provider}"`)
-      // A text-only seller would reject a tool image now and on every later turn, so images need an announcement
-      // for exactly the routed service: another one's id may differ only by case.
-      const routedInputs = getProviderServiceCapabilities(selectedPeer, selectedRoutePlan.provider)?.[selectedRoutePlan.serviceId ?? '']?.inputs
       const transformed = transformRequest(requestForPeer, {
         from: strategy.from,
         to: strategy.to,
         streamRequested: clientWantsStreaming,
         chatCacheControl: strategy.chatCacheControl,
-        toolResultImages: Array.isArray(routedInputs) && routedInputs.includes('image'),
+        // A text-only seller would reject a tool image now and on every later turn. A cached list can be malformed.
+        toolResultImages: Array.isArray(selectedRoutePlan.inputs) && selectedRoutePlan.inputs.includes('image'),
       })
       if (!transformed) {
         res.writeHead(502, { 'content-type': 'text/plain' })

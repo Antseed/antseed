@@ -27,6 +27,8 @@ export type PeerProtocolRoutePlan = {
   provider: string
   selection: TargetProtocolSelection | null
   serviceId: string | null
+  /** The input types announced for exactly this service: another provider's or service's name may differ only by case. */
+  inputs?: string[]
 }
 
 export type CandidatePeerRouteSelection = {
@@ -56,12 +58,6 @@ export function parseRequiredParametersHeader(value: string | undefined): string
   return parameters
 }
 
-/** What the peer announces for each service of a provider, whose name matches in any case. */
-export function getProviderServiceCapabilities(peer: PeerInfo, provider: string) {
-  return Object.entries(peer.providerServiceCapabilities ?? {})
-    .find(([key]) => key.toLowerCase() === provider.toLowerCase())?.[1]?.services
-}
-
 /** Required parameters are strict: missing capability metadata is unsupported. */
 export function findMissingRequiredParameters(
   peer: PeerInfo,
@@ -74,7 +70,9 @@ export function findMissingRequiredParameters(
   const service = requestedService?.trim()
   if (!service) return [...requiredParameters]
 
-  const services = getProviderServiceCapabilities(peer, provider)
+  const providerKey = Object.keys(peer.providerServiceCapabilities ?? {})
+    .find((key) => key.toLowerCase() === provider.toLowerCase())
+  const services = providerKey ? peer.providerServiceCapabilities?.[providerKey]?.services : undefined
   const lowered = service.toLowerCase()
   const serviceKey = services
     ? Object.keys(services).find((key) => key.trim().toLowerCase() === lowered)
@@ -462,7 +460,7 @@ function selectAdvertisedServiceByProtocol(
       if (!selection) continue
       compatible.push({
         offer,
-        plan: { provider, selection, serviceId: offer.serviceId },
+        plan: { provider, selection, serviceId: offer.serviceId, inputs: offer.capabilities?.inputs },
       })
     }
   }
@@ -647,7 +645,9 @@ export function findUnannouncedRequestParameters(
   const normalizedService = requestedService?.trim().toLowerCase()
   if (!requestProtocol || !normalizedService) return []
 
-  const services = getProviderServiceCapabilities(peer, provider)
+  const providerKey = Object.keys(peer.providerServiceCapabilities ?? {})
+    .find((key) => key.toLowerCase() === provider.toLowerCase())
+  const services = providerKey ? peer.providerServiceCapabilities?.[providerKey]?.services : undefined
   if (!services) return []
   const serviceKey = Object.keys(services).find((key) => key.toLowerCase() === normalizedService)
   const announced = serviceKey ? services[serviceKey]?.supportedParameters : undefined
