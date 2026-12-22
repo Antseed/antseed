@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Stake-backed usage policy (contracts): the commitment window is now an owner setting, `commitmentEpochs` (`setCommitmentEpochs`), instead of a fixed 10 epochs. It starts at 10, must stay below the seller pools' max lock, and a change applies to the next settlement. Migration M005 now also requires `STAKE_BACKED_COMMITMENT_EPOCHS` and sets it when it differs from 10. The policy is not deployed yet, so nothing on chain changes.
+
 ### Fixed
 
 - **Money held by channels the buyer gave up on is shown and can be taken back.** A payment channel whose session ended early can stay open on-chain with its reserve locked. The Gateway Console and `antseed buyer activity` now list it, and you can close it and withdraw. `antseed buyer channels request-close` and `withdraw` follow the chain, not the buyer's own record, and take any full channel id. The balance also counts what such a channel has signed but not settled, so it can drop until the channel closes.
