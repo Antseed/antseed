@@ -24,14 +24,14 @@ export interface X402Asset {
   version: string
 }
 
-export interface PaymentRequirements {
+export interface PaymentRequirements<Extra = Record<string, unknown>> {
   scheme: 'exact'
   network: string
   amount: string
   asset: string
   payTo: string
   maxTimeoutSeconds: number
-  extra: Record<string, unknown>
+  extra: Extra
 }
 
 export interface PaymentRequired {
@@ -77,7 +77,11 @@ export function decodeHeaderJson<T>(value: string): T | null {
   }
 }
 
-export function buildPaymentRequirements(asset: X402Asset, payTo: string, amountUsdc: number): PaymentRequirements {
+export function buildPaymentRequirements(
+  asset: X402Asset,
+  payTo: string,
+  amountUsdc: number,
+): PaymentRequirements<{ assetTransferMethod: 'eip3009'; name: string; version: string }> {
   return {
     scheme: 'exact',
     network: asset.network,

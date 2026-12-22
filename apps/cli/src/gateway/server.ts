@@ -39,7 +39,7 @@ import {
   type X402Asset,
   type X402Facilitator,
 } from './x402.js'
-import type { RequestPayment, X402Requests } from './x402-requests.js'
+import type { Quote, RequestPayment, X402Requests } from './x402-requests.js'
 import type { ApiKeyRecord, GatewayStore, PresetRecord, RequestError, RequestRouter } from './store.js'
 import { GATEWAY_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
@@ -479,14 +479,14 @@ export class GatewayServer {
     if (!body) return sendBodyTooLarge(res, sales?.config.maxInputBytes)
     const contentType = req.headers['content-type']
     let parsed = parseJsonBody(body, contentType)
-    // What the buyer routes by (`service ?? model`), so the allow list and
-    // the request log see the model that is actually bought.
-    let model = effectiveRequestModel(parsed, body, contentType)
-    const refusal = sales?.refusal(req.headers, parsed)
-    if (refusal) {
-      sendError(res, 400, 'invalid_request_error', 'request_not_sold', `Not sold without an API key: ${refusal}`)
+    const quote = sales?.quote(req.headers, parsed)
+    if (quote && 'refused' in quote) {
+      sendError(res, 400, 'invalid_request_error', 'request_not_sold', `Not sold without an API key: ${quote.refused}`)
       return
     }
+    // What the buyer routes by (`service ?? model`), so the allow list and
+    // the request log see the model that is actually bought.
+    let model = quote?.model ?? effectiveRequestModel(parsed, body, contentType)
 
     // `model: "@preset/<slug>"` runs the workspace's (or org's) preset.
     const slug = presetSlug(model)
@@ -533,7 +533,7 @@ export class GatewayServer {
       return
     }
     // Before admission, so that a request without a valid payment holds none of the key's budget.
-    const payment = sales ? await this._checkPayment(req, res, sales, model!) : null
+    const payment = sales && quote ? await this._checkPayment(req, res, sales, quote) : null
     if (sales && !payment) return
     // Any request carrying a free-only policy (inference, video creates, or model discovery)
     // must reach a buyer verified on the forwarding socket to advertise `free-only-routing`.
@@ -1327,12 +1327,12 @@ export class GatewayServer {
   }
 
   /** The x402 payment of a sold request, checked but not settled. Null when the client was answered instead. */
-  private async _checkPayment(req: http.IncomingMessage, res: http.ServerResponse, sales: X402Requests, model: string): Promise<RequestPayment | null> {
+  private async _checkPayment(req: http.IncomingMessage, res: http.ServerResponse, sales: X402Requests, quote: Quote): Promise<RequestPayment | null> {
     try {
-      const payment = await sales.payment(model, firstHeader(req.headers[PAYMENT_SIGNATURE_HEADER]))
+      const payment = await sales.payment(quote, firstHeader(req.headers[PAYMENT_SIGNATURE_HEADER]))
       const problem = await sales.check(payment)
       if (!problem) return payment
-      sendPaymentRequired(req, res, CHAT_COMPLETIONS_PATH, `One ${model} request`, payment.requirements, problem)
+      sendPaymentRequired(req, res, CHAT_COMPLETIONS_PATH, `One ${quote.model} request`, payment.requirements, problem)
     } catch (error) {
       this._sendPaymentUnavailable(res, error)
     }

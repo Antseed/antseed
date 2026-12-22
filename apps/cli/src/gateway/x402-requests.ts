@@ -53,12 +53,28 @@ function soldRequest({ prices, maxOutputTokens }: X402RequestsConfig) {
   })
 }
 
+/** What a request costs. */
+export interface Quote {
+  model: string
+  priceUsdc: number
+}
+
+/** Set by the facilitator: who relays the payment, and where it settles. */
+type FacilitatorExtra = { feePayer: string; synchronizerId: string }
+
+type CantonExtra = FacilitatorExtra & {
+  assetTransferMethod: 'transfer-factory'
+  paymentFlow: 'upfront'
+  instrumentId: X402RequestsConfig['token']
+  executeBeforeSeconds: number
+}
+
 /** The payment a request came with, if any, and what it has to pay. */
 export interface RequestPayment {
   id: string
   model: string
   signature: string
-  requirements: PaymentRequirements
+  requirements: PaymentRequirements<CantonExtra>
 }
 
 /**
@@ -79,23 +95,24 @@ export class X402Requests {
     this._request = soldRequest(config)
   }
 
-  /** Why a request is not sold, or null when it is. */
-  refusal(headers: http.IncomingHttpHeaders, body: unknown): string | null {
+  /** The price of a request, or why it is not sold. */
+  quote(headers: http.IncomingHttpHeaders, body: unknown): Quote | { refused: string } {
     // These can pick the seller, and a client's own seller could charge the gateway more than the price.
     const header = Object.keys(headers).find((name) => name.startsWith('x-antseed-'))
-    if (header) return `${header} needs an API key`
-    const { error } = this._request.safeParse(body)
-    return error ? error.issues.map(({ path, message }) => [...path, message].join(': ')).join('; ') : null
+    if (header) return { refused: `${header} needs an API key` }
+    const { data, error } = this._request.safeParse(body)
+    if (error) return { refused: error.issues.map(({ path, message }) => [...path, message].join(': ')).join('; ') }
+    return { model: data.model, priceUsdc: this.config.prices[data.model]! }
   }
 
-  async payment(model: string, signature: string): Promise<RequestPayment> {
-    const { network, payTo, token, prices } = this.config
+  async payment({ model, priceUsdc }: Quote, signature: string): Promise<RequestPayment> {
+    const { network, payTo, token } = this.config
     this._facilitatorExtra ??= await this._facilitator.supportedExtra(network)
-    const { feePayer, synchronizerId } = this._facilitatorExtra
-    const requirements: PaymentRequirements = {
+    const { feePayer, synchronizerId } = this._facilitatorExtra as FacilitatorExtra
+    const requirements: PaymentRequirements<CantonExtra> = {
       scheme: 'exact',
       network,
-      amount: String(prices[model]! * CANTON_UNITS_PER_USDC_UNIT),
+      amount: String(priceUsdc * CANTON_UNITS_PER_USDC_UNIT),
       asset: token.id,
       payTo,
       maxTimeoutSeconds: 60,
