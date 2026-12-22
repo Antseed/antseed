@@ -30,7 +30,7 @@ A service is not audited when it costs more than the model does upstream, meanin
 - That service keeps only 10% of its reputation, so buyers' automatic routing stops sending requests to it. Your overall trust score is scaled like your points (below), so you rank a little lower for your other models too.
 - Your ANTS points go down on every settlement, whatever model it was for, because rewards count all your services together. One DIFF service costs 4%, two cost 16%, three 36%, four 64%. From five on you earn no points at all.
 
-The DIFF cut applies to your points after the SAME bonus, so 6 SAME services and 1 DIFF give you 96% of 112%, about 107.5% of your usual points. Your buyers' points and your pool's staker rewards move by the same amount, so a DIFF also costs the buyers and stakers who chose you.
+The DIFF cut applies to your points after the SAME bonus, so a live SAME on 6 distinct models and 1 DIFF service give you 96% of 112%, about 107.5% of your usual points. Your buyers' points and your pool's staker rewards move by the same amount, so a DIFF also costs the buyers and stakers who chose you.
 
 **UNDETERMINED** costs no points. It replaces that service's SAME, so you lose the 2% for it, and it never lifts a DIFF. It usually means your service returned errors, timed out or sent empty answers during the audit. If your answers to the questions match, the on-chain result is SAME, whatever the other tests found ([how a verdict is formed](/docs/verify/audits#one-audit)).
 

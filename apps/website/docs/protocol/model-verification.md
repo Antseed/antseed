@@ -247,16 +247,16 @@ Until then it runs in shadow mode: points pass through unchanged, and `agentMult
 already shows what would apply.
 
 Where a DIFF in reputation is about one service, the multiplier is about the whole seller. It
-counts the seller's live SAME and DIFF services:
+counts the distinct models with a live SAME and the services with a live DIFF:
 
-- Each model with a SAME service adds **2%**, up to **+50%** in total. Several services of one seller that
+- Each distinct model with a live SAME adds **2%**, up to **+50%** in total. Several services of one seller that
   sell the same model count once.
 - DIFF services cost **4% × (DIFF count)²** of the points after that bonus: −4% for one, −16%
   for two, −36% for three, −64% for four, and all points from five on.
 - UNDETERMINED services count for neither.
 
-So a seller with 6 SAME services and no DIFF earns 112% of its points, and one with 6 SAME
-and 1 DIFF earns 96% of that, about 107.5%. If the owner lets KBF's slot revoke bonuses
+So a seller with a live SAME on 6 distinct models and no DIFF earns 112% of its points, and one
+with those 6 models and 1 DIFF service earns 96% of that, about 107.5%. If the owner lets KBF's slot revoke bonuses
 (`canRevokeBonuses`, off by default), a DIFF turns off every module's bonus instead, and that
 seller earns 96%. Its buyers' points get the same multiplier. A verdict applies from the next
 settlement after it is recorded and until it expires or is replaced. Points already recorded do

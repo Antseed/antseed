@@ -19,7 +19,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Changed
 
 - Verifier (`@antseed/cli`): `verifier run`, `submit`, `check` and `rewards` use the new contracts only. On a chain without them, Base mainnet included until they are deployed there, verifiers can't submit and `verifier check` needs `--audit <ipfs://cid>`, so auditors on Base keep their current CLI until then. For your own deployment, set `auditorRegistryAddress`, `verificationRegistryAddress`, `verificationRewardsAddress` and `kbfAuditsV2Address` under `payments.crypto`, all four or none, and optionally `verificationV2DeployBlock`.
-- Buyers (`@antseed/node`, `@antseed/cli`): a buyer keeps applying the current contracts' verdicts and points multiplier while their points policy is registered on-chain, and switches to the new contracts by itself once the policy is replaced.
+- Buyers (`@antseed/node`, `@antseed/cli`): a buyer keeps applying the current contracts' verdicts and points multiplier while their points policy is registered on-chain, and switches to the new contracts by itself once the policy is replaced. That also holds when you set the new contracts' addresses yourself on Base.
 - Verifier (`@antseed/cli`): a `DIFF` needs two auditors that flag the same check; one `SAME` still replaces one that still counts. `UNDETERMINED` needs one auditor, replaces a `SAME`, and never lifts a `DIFF`. `verifier submit` sends every `SAME` of a seller, and the contract counts one bonus per model, however many service names it has. A model with more than 40 results is sent in several transactions, since Base limits the gas of one. Both the questions and the randomness check can make an on-chain `DIFF`: tokenizer pre-check, cap, and echo flags stay in the published evidence.
 - Rewards, with the new contracts: verified models add 2% each up to +50%, and the `DIFF` penalty is unchanged in size but now cuts the points after that bonus instead of being subtracted from it, so 6 verified models and 1 `DIFF` give about 107.5% instead of 108% (and 5 `DIFF`s always yield 0 points).
 - Staking dashboard (`@antseed/ants`): a pool's points multiplier follows the same switch, and with the new contracts it is shown even when indexed model verdicts are unavailable.
@@ -36,7 +36,8 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Removed
 
-- `@antseed/node` and `@antseed/cli`: the auditor clients for the earlier verification contracts, the `payments.crypto.verificationDeployBlock` key and `verifier submit --publish-only`.
+- Breaking for SDK users (`@antseed/node/payments`): `VerifierClient`, the auditor client for the earlier verification contracts, and its types `VerifierClientConfig`, `SubmitModelAuditInput`, `AuditorSetEvent`, `AuditorCredits`, `RequiredReports` and `VerifierServiceStatus`. `ServiceAuditedEvent` and `ModelAuditedEvent` now describe the new contracts' events, and `onChainVerificationStatus` on a peer has `sellerMultiplierBps` and `buyerMultiplierBps` instead of `pointsMultiplierBps`. Use `VerificationV2Suite` with the new contracts, or keep your current version for the earlier ones.
+- `@antseed/node` and `@antseed/cli`: the `payments.crypto.verificationDeployBlock` key and `verifier submit --publish-only`.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 

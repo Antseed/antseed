@@ -54,7 +54,7 @@ The auditors also look at how a seller counts and bills tokens. Those findings a
 | 4 | −64% |
 | 5 or more | No points at all |
 
-A seller with 6 SAME services and no DIFF earns 112% of its usual points. Its buyers earn 112% too. With 6 SAME and 1 DIFF, both get 96% of that, about 107.5%. Because staker rewards follow the points of the seller's pool, people staking in that pool see the same effect.
+A seller with a live SAME on 6 distinct models and no DIFF earns 112% of its usual points. Its buyers earn 112% too. With those 6 models and 1 DIFF service, both get 96% of that, about 107.5%. Because staker rewards follow the points of the seller's pool, people staking in that pool see the same effect.
 
 These are the contracts' default settings, and they apply once the points adjustment is switched on. The contracts are [not on Base mainnet yet](/docs/contracts#verification-contracts), and until they replace the current ones there, buyers keep using the current results. The contract owner can change the settings, and a change applies from the next settlement.
 

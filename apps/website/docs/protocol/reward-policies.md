@@ -148,9 +148,9 @@ The buyer multiplier is never above the seller's. Each slot limits what its modu
 far it can cut the seller and the buyer, how much bonus it can give each of them, and whether a
 fault it reports turns off the bonuses of every module.
 
-With KBF as the only module, the result depends on the seller's live SAME and DIFF services:
+With KBF as the only module, the result depends on the seller's distinct models with a live SAME and its services with a live DIFF:
 
-- **SAME:** +2% per model with a SAME service, at most +50% in total. Several services of one seller that
+- **SAME:** +2% per distinct model with a live SAME, at most +50% in total. Several services of one seller that
   sell the same model count once.
 - **DIFF:** a 4% penalty that grows with the square of the DIFF count, applied on top of any SAME
   bonus:
@@ -163,8 +163,8 @@ With KBF as the only module, the result depends on the seller's live SAME and DI
 | 4 | −64% |
 | 5 or more | −100% (no points) |
 
-For example, a seller with 6 SAME services gets 112% of its points. With 6 SAME and 1 DIFF it
-gets 96% of that, about 107.5%. Its buyers get the same multiplier, so they earn more on verified
+For example, a seller with a live SAME on 6 distinct models gets 112% of its points. With those 6
+models and 1 DIFF service it gets 96% of that, about 107.5%. Its buyers get the same multiplier, so they earn more on verified
 sellers and less on sellers serving a different model. KBF's slot is deployed without the power to
 revoke bonuses; if the owner grants it, a DIFF turns off every module's bonus instead, and the same
 seller gets 96%.
