@@ -1,6 +1,6 @@
 import { usageForBilling, type ProviderStreamCallbacks, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
 import { SSE_EVENT_DELIMITER } from './sse-parser.js';
-import type { RequestFormat } from './tools.js';
+import { stripInternalToolCalls, type RequestFormat } from './tools.js';
 
 type Json = Record<string, unknown>;
 
@@ -65,16 +65,19 @@ function completedCall({ statusCode, body }: SerializedHttpResponse, format: Req
 const usageHolder = (payload: Json | undefined): (Json & { usage: Json }) | undefined =>
   [payload, payload?.response, payload?.message].filter(isObject).find((part): part is Json & { usage: Json } => isObject(part.usage));
 
-/** `payload` with `total` as its format's own usage. What else the upstream said there stays. */
+const without = (object: unknown, dropped: RegExp): Json => Object.fromEntries(Object.entries(isObject(object) ? object : {}).filter(([key]) => !dropped.test(key)));
+
+/** `payload` with `total` as its format's own usage. What else the upstream said there stays, except counts that `total` makes wrong. */
 function withUsage(payload: Json, { fresh, written, cached, output }: Tokens, format: RequestFormat): string {
   const holder = usageHolder(payload)!;
-  const kept = Object.entries(holder.usage).filter(([key]) => !/_tokens$|cache|^(input|prompt)_tokens_details$|^estimated$/.test(key));
+  const { prompt_tokens_details, input_tokens_details = prompt_tokens_details, ...rest } = holder.usage;
+  const details = { ...without(input_tokens_details, /cache|^text_tokens$/), cached_tokens: cached };
   const input = fresh + cached;
   holder.usage = {
-    ...Object.fromEntries(kept),
+    ...without(rest, /_tokens$|cache|^estimated$/),
     ...(format === 'anthropic' ? { input_tokens: fresh - written, cache_creation_input_tokens: written, cache_read_input_tokens: cached, output_tokens: output }
-      : format === 'openai' ? { prompt_tokens: input, completion_tokens: output, total_tokens: input + output, prompt_tokens_details: { cached_tokens: cached } }
-        : { input_tokens: input, output_tokens: output, total_tokens: input + output, input_tokens_details: { cached_tokens: cached } }),
+      : format === 'openai' ? { prompt_tokens: input, completion_tokens: output, total_tokens: input + output, prompt_tokens_details: details }
+        : { input_tokens: input, output_tokens: output, total_tokens: input + output, input_tokens_details: details }),
   };
   return JSON.stringify(payload);
 }
@@ -90,19 +93,31 @@ export class LoopUsage {
 
   constructor(private readonly _format: RequestFormat) {}
 
-  add(requestBody: Uint8Array, response: SerializedHttpResponse): void {
+  /** Count a call. Returns its payloads if the sum still holds. */
+  add(requestBody: Uint8Array, response: SerializedHttpResponse): Json[] {
     this.calls += 1;
     const sum = this._sum;
     this._sum = undefined;
     const payloads = sum && completedCall(response, this._format);
-    if (!payloads) return;
+    if (!payloads) return [];
     const { usage, estimated } = usageForBilling(requestBody, response);
-    if (estimated || (usage.inputTokens <= 0 && usage.outputTokens <= 0)) return;
+    if (estimated || (usage.inputTokens <= 0 && usage.outputTokens <= 0)) return [];
     // Messages itemises cache writes, billed as fresh input. Their count is in the report that the billed input comes from.
     const inputOf = (report: Json): number => usageForBilling(requestBody, { statusCode: 200, body: encoder.encode(JSON.stringify({ usage: report })) }).usage.inputTokens;
     const report = (this._format === 'anthropic' ? payloads : []).map((payload) => usageHolder(payload)?.usage).filter(isObject).filter((each) => inputOf(each) === usage.inputTokens).pop();
     const written = Math.min(usage.freshInputTokens, Math.max(0, Number.parseInt(String(report?.cache_creation_input_tokens), 10) || 0));
     this._sum = { fresh: sum.fresh + usage.freshInputTokens, written: sum.written + written, cached: sum.cached + usage.cachedInputTokens, output: sum.output + usage.outputTokens };
+    return payloads;
+  }
+
+  /** Count the call that ends a loop with its end hidden from the buyer, and return the sum in an event made from its last report, without any tool call. */
+  finishHidden(requestBody: Uint8Array, response: SerializedHttpResponse): string {
+    const payloads = this.calls > 0 ? this.add(requestBody, response) : [];
+    const report = payloads.filter((payload) => usageHolder(payload) && !payload.message).pop();
+    if (!report || !this._sum) return '';
+    if (report.choices) report.choices = [];
+    if (isObject(report.response)) report.response = stripInternalToolCalls(report.response, this._format);
+    return `${report.type ? `event: ${String(report.type)}\n` : ''}data: ${withUsage(report, this._sum, this._format)}\n\n`;
   }
 
   /** Count the call that ends a loop, and put the sum in the end of its stream, held in `end`, or in the JSON `body` to return. */

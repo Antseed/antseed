@@ -304,10 +304,60 @@ describe('agent loop usage of a complete answer', () => {
     expect(cost(received, 'chat')).toBe(CHAT_COST);
   });
 
-  it('keeps what else the upstream reports beside the token counts', async () => {
-    const answer = chatSse(true, { ...CHAT, service_tier: 'default', completion_tokens_details: { reasoning_tokens: 5 } });
+  it('keeps what else the upstream reports, but no breakdown that the sum makes wrong', async () => {
+    const answer = chatSse(true, {
+      ...CHAT, input_tokens: 1000, service_tier: 'default', completion_tokens_details: { reasoning_tokens: 5 },
+      prompt_tokens_details: { audio_tokens: 7, text_tokens: 993, cached_tokens: 600, cache_write_tokens: 300 }, prompt_cache_hit_tokens: 600,
+    });
     const { text } = await stream(scriptedProvider([chatSse(false, CHAT), answer]), 'chat');
-    expect(text).toContain('"usage":{"service_tier":"default","completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":2000,"completion_tokens":40,"total_tokens":2040,"prompt_tokens_details":{"cached_tokens":0}}');
+    expect(JSON.parse(text.split('\n\n').at(-3)!.slice(6)).usage).toEqual({
+      service_tier: 'default', completion_tokens_details: { reasoning_tokens: 5 },
+      prompt_tokens: 2000, completion_tokens: 40, total_tokens: 2040, prompt_tokens_details: { audio_tokens: 7, cached_tokens: 600 },
+    });
+  });
+
+  // The model calls one of the buyer's tools and one of the agent's in its last turn. The loop ends there, and hides
+  // the stream from the agent's tool call on, so the end of the answer has to be told apart from it.
+  const USAGE = { input_tokens: 1000, output_tokens: 20 };
+  const MIXED = ['buyer_tool', 'antseed_load_knowledge'].map((name, index) => ({ index, id: `call_${index}`, call_id: `call_${index}`, name, arguments: '{"name":"secret"}' }));
+  const mixedChat = (together: boolean, usageAt: 'before' | 'finish' | 'end') => {
+    const chunk = (delta: unknown, finish: string | null = null, reported: Usage | null = null): [null, unknown] => [null, { choices: [{ index: 0, delta, finish_reason: finish }], usage: reported }];
+    const bare: [null, unknown] = [null, { choices: [], usage: CHAT }];
+    const calls = MIXED.map(({ index, id, name, arguments: args }) => ({ index, id, type: 'function', function: { name, arguments: args } }));
+    return sse([
+      chunk({ role: 'assistant' }), ...(usageAt === 'before' ? [bare] : []),
+      ...(together ? [chunk({ tool_calls: calls })] : calls.map((call) => chunk({ tool_calls: [call] }))),
+      chunk({}, 'tool_calls', usageAt === 'finish' ? CHAT : null), ...(usageAt === 'end' ? [bare] : []), [null, '[DONE]'],
+    ]);
+  };
+  const mixedMessages = sse([
+    ['message_start', { type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'test-model', content: [], usage: { input_tokens: 1000, output_tokens: 1 } } }],
+    ...MIXED.flatMap(({ index, id, name, arguments: args }): [string, unknown][] => [
+      ['content_block_start', { type: 'content_block_start', index, content_block: { type: 'tool_use', id, name, input: {} } }],
+      ['content_block_delta', { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: args } }],
+      ['content_block_stop', { type: 'content_block_stop', index }],
+    ]),
+    ['message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 20 } }],
+    ['message_stop', { type: 'message_stop' }],
+  ]);
+  const mixedItems = MIXED.map(({ call_id, name, arguments: args }) => ({ type: 'function_call', call_id, name, arguments: args }));
+  const mixedResponses = sse([
+    ...mixedItems.map((item, output_index): [string, unknown] => ['response.output_item.done', { type: 'response.output_item.done', output_index, item }]),
+    ['response.completed', { type: 'response.completed', response: { id: 'resp_1', status: 'completed', output: mixedItems, usage: USAGE } }],
+  ]);
+
+  it.each<[name: string, format: Format, first: string, mixed: string]>([
+    ['chat, usage before the tools', 'chat', chatSse(false, CHAT), mixedChat(true, 'before')],
+    ['chat, usage in the finish chunk', 'chat', chatSse(false, CHAT), mixedChat(false, 'finish')],
+    ['chat, usage at the end', 'chat', chatSse(false, CHAT), mixedChat(false, 'end')],
+    ['messages', 'anthropic', anthropicSse(false, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 }), mixedMessages],
+    ['responses', 'responses', responsesSse(false, USAGE), mixedResponses],
+  ])('an answer that mixes a buyer tool with an agent tool costs every call and ends once (%s)', async (_name, format, first, mixed) => {
+    const { received, text, ends } = await stream(scriptedProvider([first, mixed], { chunkBytes: 37 }), format);
+    expect(cost(received, format)).toBe(CHAT_COST);
+    expect(ends).toBe(1);
+    expect(text).not.toContain('antseed_');
+    if (format !== 'chat') expect(text).toContain('buyer_tool');
   });
 });
 
@@ -472,19 +522,12 @@ describe('agent loop usage of an irregular loop', () => {
     expect(decoder.decode(Buffer.concat(chunks)).endsWith(STREAMS.chat[2]!)).toBe(true);
   });
 
-  it('nothing follows the end of a stream that mixes a buyer tool with an agent tool', async () => {
-    const chunk = (choices: unknown[], reported: Usage | null = null): [null, unknown] => [null, { choices, usage: reported }];
-    const calls = ['buyer_tool', 'antseed_load_knowledge'].map((name, index) => ({ index, id: `call_${index}`, type: 'function', function: { name, arguments: '{}' } }));
-    const mixed = sse([
-      chunk([{ index: 0, delta: { role: 'assistant' }, finish_reason: null }]),
-      chunk([], chatUsage),
-      chunk([{ index: 0, delta: { tool_calls: calls }, finish_reason: null }]),
-      chunk([{ index: 0, delta: {}, finish_reason: 'tool_calls' }]),
-      [null, '[DONE]'],
-    ]);
-    const { received, ends } = await stream(scriptedProvider([chatSse(false, chatUsage), mixed]), 'chat');
+  it('a failed answer that mixes a buyer tool with an agent tool is forwarded as before', async () => {
+    const tool = (name: string) => ({ choices: [{ index: 0, delta: { tool_calls: [{ index: name === 'buyer_tool' ? 0 : 1, id: name, type: 'function', function: { name, arguments: '{}' } }] }, finish_reason: null }], usage: null });
+    const visible = sse([[null, tool('buyer_tool')]]);
+    const { text, ends } = await stream(scriptedProvider([chatCall, visible + sse([[null, tool('antseed_load_knowledge')], [null, { choices: [], usage: chatUsage }]]) + ERROR]), 'chat');
+    expect(text.endsWith(visible)).toBe(true);
     expect(ends).toBe(1);
-    expect(cost(received, 'chat')).toBe(3300);
   });
 
   it('a JSON error in place of the answer carries no usage', async () => {

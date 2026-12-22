@@ -382,6 +382,8 @@ export async function runAgentLoopStream(
         // We suppressed chunks (detected internal tool call) but inspectResponse
         // resolved as done (e.g. mixed buyer+internal calls). Close the buyer's stream.
         end.release();
+        const report = usage.finishHidden(augReq.body, streamResponse);
+        if (report) callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(report), done: false });
         callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
       }
       debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls)`);
