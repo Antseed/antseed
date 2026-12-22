@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ExposedSseStream, exposedJsonBody, type SellerCost } from '../src/utils/response-body.js';
+import { parseResponseUsage } from '../src/utils/response-usage.js';
 import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '../src/types/http.js';
@@ -57,6 +58,14 @@ describe('ExposedSseStream', () => {
     const delta = `data: ${JSON.stringify({ type: 'message_delta', usage: { output_tokens: 10 } })}\n`;
     const events = decode(stream.push(encode(start + delta))).split('\n').filter(Boolean).map((line) => JSON.parse(line.slice(6)));
     expect(events[1].usage.estimated_cost).toBe(0.00024);
+  });
+
+  it('shows the billed price when only the last report has the cache hits', () => {
+    const report = (usage: Record<string, unknown>) => `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 1000, ...usage } })}\n\n`;
+    const out = decode(new ExposedSseStream(cost).push(encode(report({ completion_tokens: 1 }) + report({ completion_tokens: 20, prompt_tokens_details: { cached_tokens: 800 } }))));
+    const shown = [...out.matchAll(/"estimated_cost":([\d.e-]+)/g)].map((match) => Number(match[1]));
+    expect(shown).toEqual([0.001004, 0.00068]);
+    expect(shown.at(-1)).toBe(cost(parseResponseUsage(encode(out))));
   });
 
   it('prices an event whose JSON spans several data lines, split across chunks', () => {

@@ -87,8 +87,8 @@ const LINE_END = /\r\n|\r|\n/g;
  * JSON spans several `data:` lines (joined with newlines, as SSE defines) is
  * held until the blank line that ends it, then rewritten whole.
  * Usage can arrive in parts (Anthropic sends input counts at the start and
- * output counts at the end), so each usage event is priced on the running
- * totals, the way the seller meters the stream.
+ * output counts at the end), so each usage event is priced on what the seller
+ * would bill for the stream up to there (`UsageTally`).
  */
 export class ExposedSseStream {
   private _pending = '';
@@ -99,10 +99,7 @@ export class ExposedSseStream {
   // Each stream decodes on its own, since a character split across chunks
   // leaves partial bytes in the decoder until the next chunk.
   private readonly _decoder = new TextDecoder();
-  private readonly _totals: TokenUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
-  /** The usage as the seller bills it, which prices the events once one was an upstream's estimate: a real report replaces it. */
   private readonly _billed = new UsageTally();
-  private _hasEstimate = false;
 
   constructor(private readonly _cost?: SellerCost) {}
 
@@ -174,16 +171,8 @@ export class ExposedSseStream {
   }
 
   private _rewrite(parsed: unknown): boolean {
-    const reports = parsed && typeof parsed === 'object' ? usageObjects(parsed as Record<string, unknown>) : [];
-    if (reports.length > 0) {
-      this._billed.add(parsed);
-      this._hasEstimate ||= reports.some((report) => report['estimated'] === true);
-      const usage = extractUsage(parsed as Record<string, unknown>);
-      for (const key of Object.keys(this._totals) as (keyof TokenUsage)[]) {
-        this._totals[key] = Math.max(this._totals[key], usage[key]);
-      }
-    }
-    return rewrite(parsed, this._cost, this._hasEstimate ? this._billed.usage : { ...this._totals });
+    this._billed.add(parsed);
+    return rewrite(parsed, this._cost, this._billed.usage);
   }
 }
 
