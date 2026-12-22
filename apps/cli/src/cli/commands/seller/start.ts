@@ -31,6 +31,7 @@ import {
   type Provider,
   type Prover,
   type ConfigField,
+  type MeteringRetentionFailure,
   type ReserveFailure,
   type SweepRelayFailure,
   resolveChainConfig,
@@ -63,6 +64,7 @@ import { AntAgentProvider, loadAntAgent, type AntAgentDefinition } from '@antsee
 import { WORKER_E2E_CAPABILITY } from '@antseed/node/worker-e2e'
 import { resolvePluginPackage } from '../../../plugins/registry.js'
 import { startupReachabilityWarning } from './reachability.js'
+import { meteringRetentionLine } from './metering-retention.js'
 import { fillProviders, initializeProvider } from './provider-init.js'
 import { restoreDivergedCapabilities } from './same-name-capabilities.js'
 import { redact, redactUrlsIn, sharedChainProvider } from '../../../proxy/chain-rpc.js'
@@ -1061,9 +1063,6 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       const inboundIdleTimeoutMs = parseOptionalNonNegativeIntegerEnv(process.env['ANTSEED_INBOUND_IDLE_TIMEOUT_MS'])
         ?? effectiveSellerConfig.inboundIdleTimeoutMs
       const meteringRetentionDays = effectiveSellerConfig.meteringRetentionDays
-      if (meteringRetentionDays !== undefined) {
-        console.log(chalk.dim(`  metering records: kept ${meteringRetentionDays} day(s), except open sessions and channels`))
-      }
       if (inboundIdleTimeoutMs !== undefined) {
         console.log(chalk.dim(`  idle buyer connections: ${inboundIdleTimeoutMs === 0 ? 'kept' : `closed after ${Math.round(inboundIdleTimeoutMs / 60_000)} min`}`))
       }
@@ -1238,8 +1237,15 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         if (requestedVerifierIds.length > 0) {
           console.log(chalk.dim(`  Verifiers advertised: ${requestedVerifierIds.join(', ')}`))
         }
-        if (meteringRetentionDays !== undefined && !node.meteringRetentionActive) {
-          console.warn(chalk.yellow('  metering retention is set but not running: the local payment channel store could not be opened, so all metering records are kept'))
+        if (meteringRetentionDays !== undefined) {
+          const failure = node.meteringRetentionFailure
+          const line = `  ${meteringRetentionLine(meteringRetentionDays, failure)}`
+          if (failure) console.warn(chalk.yellow(line))
+          else console.log(chalk.dim(line))
+          // A pass runs once a day, so this repeats at most daily.
+          node.on('metering:retention-failed', (later: MeteringRetentionFailure) => {
+            console.warn(chalk.yellow(meteringRetentionLine(meteringRetentionDays, later)))
+          })
         }
       } catch (err) {
         nodeSpinner.fail(chalk.red(`Failed to start seeding: ${(err as Error).message}`))

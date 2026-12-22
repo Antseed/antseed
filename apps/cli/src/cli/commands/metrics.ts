@@ -7,7 +7,7 @@ import { loadConfig } from '../../config/loader.js';
 import { getGlobalOptions } from './types.js';
 import { createDepositsClient, requireCryptoConfig } from '../payment-utils.js';
 import { FileIdentityStore, identityFromPrivateKeyHex } from '@antseed/node';
-import { MeteringStorage } from '@antseed/node/metering';
+import { MeteringStorage, type PrunedTotals } from '@antseed/node/metering';
 import { parseGas, parseModelHealth, readDaemonState, SELLER_STALE_MS } from '../../seller-monitor/reader.js';
 import { sharedChainProvider } from '../../proxy/chain-rpc.js';
 import { rpcUsage, withRpcSource } from '../../proxy/rpc-sources.js';
@@ -351,14 +351,17 @@ async function addSellerMetrics(samples: MetricSample[], baseLabels: Record<stri
     if (!existsSync(meteringPath)) return;
     const metering = new MeteringStorage(meteringPath, { readonly: true });
     try {
-      const totals = advanceMeteringTotals(meteringPath, metering);
+      // One snapshot, so records pruned meanwhile are counted once: as records or as pruned totals.
+      const { totals, sessionsTotal } = metering.readSnapshot(() => ({
+        totals: advanceMeteringTotals(meteringPath, metering),
+        sessionsTotal: metering.getPrunedTotals().sessions + metering.getSessionSummary(0, Date.now() + DAY_MS).channelCount,
+      }));
       const today = Math.floor(Date.now() / DAY_MS);
       const todayEvents = totals.eventDays.get(today);
-      const allSessions = metering.getSessionSummary(0, Date.now() + DAY_MS);
       const todaySessions = metering.getSessionSummary(dayStart, Date.now() + DAY_MS);
 
       addSample(samples, sellerLabels, { name: 'antseed_seller_metering_backfill_complete', help: 'Whether the exporter has read the whole metering ledger; metering totals are only reported once it has.', type: 'gauge', value: totals.caughtUp ? 1 : 0 });
-      addSample(samples, sellerLabels, { name: 'antseed_seller_sessions_total', help: 'Seller metering session count.', type: 'counter', value: allSessions.channelCount });
+      addSample(samples, sellerLabels, { name: 'antseed_seller_sessions_total', help: 'Seller metering session count.', type: 'counter', value: sessionsTotal });
       addSample(samples, sellerLabels, { name: 'antseed_seller_sessions_today', help: 'Seller metering session count since UTC day start.', type: 'gauge', value: todaySessions.channelCount });
       if (totals.caughtUp) {
         addSample(samples, sellerLabels, { name: 'antseed_seller_metering_requests_total', help: 'Seller metering event request count.', type: 'counter', value: totals.events.requests });
@@ -399,6 +402,8 @@ interface MeteringTotals {
   eventsCheckpoint: string | null;
   receiptsCheckpoint: string | null;
   receiptsCursor: number;
+  /** `PrunedTotals.revision` these totals account for. */
+  prunedRevision: number;
   events: EventTotals;
   receiptCents: number;
   eventDays: Map<number, EventTotals>;
@@ -408,15 +413,22 @@ interface MeteringTotals {
 
 const meteringTotalsByPath = new Map<string, MeteringTotals>();
 
-function emptyMeteringTotals(fileIdentity: string): MeteringTotals {
+/** Totals before reading any record: what retention pruning already deleted. */
+function initialMeteringTotals(fileIdentity: string, pruned: PrunedTotals): MeteringTotals {
   return {
     fileIdentity,
     eventsCursor: 0,
     eventsCheckpoint: null,
     receiptsCheckpoint: null,
     receiptsCursor: 0,
-    events: { requests: 0, totalTokens: 0, inputTokens: 0, outputTokens: 0 },
-    receiptCents: 0,
+    prunedRevision: pruned.revision,
+    events: {
+      requests: pruned.requests,
+      totalTokens: pruned.totalTokens,
+      inputTokens: pruned.inputTokens,
+      outputTokens: pruned.outputTokens,
+    },
+    receiptCents: pruned.receiptRevenueCents,
     eventDays: new Map(),
     receiptDays: new Map(),
     caughtUp: false,
@@ -433,11 +445,13 @@ function pruneDays<T>(days: Map<number, T>, today: number): void {
 export function advanceMeteringTotals(path: string, metering: MeteringStorage, rowsPerScrape = METERING_ROWS_PER_SCRAPE): MeteringTotals {
   const { dev, ino } = statSync(path);
   const fileIdentity = `${dev}:${ino}`;
+  const pruned = metering.getPrunedTotals();
   let totals = meteringTotalsByPath.get(path);
-  if (!totals || ledgerChanged(totals, fileIdentity, metering)) {
-    totals = emptyMeteringTotals(fileIdentity);
+  if (!totals || ledgerChanged(totals, fileIdentity, metering) || prunedUnread(totals, pruned)) {
+    totals = initialMeteringTotals(fileIdentity, pruned);
     meteringTotalsByPath.set(path, totals);
   }
+  totals.prunedRevision = pruned.revision;
   const max = metering.getMaxRowids();
 
   const events = metering.summarizeEventsAfter(totals.eventsCursor, rowsPerScrape);
@@ -477,7 +491,8 @@ export function advanceMeteringTotals(path: string, metering: MeteringStorage, r
  * The totals no longer describe the ledger at this path: the file was
  * replaced (new inode), shrank below a cursor, or the row at a cursor now
  * holds a different id (rebuilt in place). A row at a cursor that is gone
- * (pruned) is not a change.
+ * (pruned) is not a change. Starting over after a prune is safe too: the
+ * pruned totals and the records left add up to the same totals.
  */
 function ledgerChanged(totals: MeteringTotals, fileIdentity: string, metering: MeteringStorage): boolean {
   if (totals.fileIdentity !== fileIdentity) return true;
@@ -488,7 +503,13 @@ function ledgerChanged(totals: MeteringTotals, fileIdentity: string, metering: M
     || (current.receiptId !== null && current.receiptId !== totals.receiptsCheckpoint);
 }
 
-async function collectMetrics(options: MetricsOptions, dataDir: string, configPath: string): Promise<string> {
+/** Records were pruned since the last read that these totals may not have counted, being past a cursor. */
+function prunedUnread(totals: MeteringTotals, pruned: PrunedTotals): boolean {
+  return pruned.revision !== totals.prunedRevision
+    && (pruned.maxEventRowid > totals.eventsCursor || pruned.maxReceiptRowid > totals.receiptsCursor);
+}
+
+export async function collectMetrics(options: MetricsOptions, dataDir: string, configPath: string): Promise<string> {
   const role = (options.role ?? 'auto').toLowerCase();
   const instance = options.instance || process.env.ANTSEED_METRICS_INSTANCE || process.env.HOSTNAME || 'antseed';
   const baseLabels = { instance };

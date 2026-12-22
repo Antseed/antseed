@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { MeteringStorage } from '../src/metering/storage.js';
-import { startMeteringRetention } from '../src/metering/retention.js';
+import { startMeteringRetention, type MeteringRetentionFailure } from '../src/metering/retention.js';
 import { AntseedNode } from '../src/node.js';
 import { ChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from '../src/payments/index.js';
 import type { MeteringEvent, SessionMetrics, TokenCount, UsageReceipt } from '../src/types/metering.js';
@@ -104,6 +104,36 @@ describe('MeteringStorage.pruneFinishedOlderThan', () => {
     expect(left(storage, 'long').session).toBe(true);
   });
 
+  it('adds what it deletes to the pruned totals, pass after pass', () => {
+    expect(storage.getPrunedTotals()).toMatchObject({ revision: 0, requests: 0, sessions: 0 });
+    seed(storage, 'first', 'buyer-a', OLD + 1_000);
+    seed(storage, 'recent', 'buyer-b', RECENT + 1_000, RECENT);
+    storage.pruneFinishedOlderThan(NOW - 30 * DAY_MS);
+    const once = { requests: 1, totalTokens: 10, inputTokens: 6, outputTokens: 4, receiptRevenueCents: 0.1, sessions: 1 };
+    expect(storage.getPrunedTotals()).toMatchObject({ revision: 1, ...once });
+
+    // A pass with nothing to delete changes nothing.
+    storage.pruneFinishedOlderThan(NOW - 30 * DAY_MS);
+    expect(storage.getPrunedTotals()).toMatchObject({ revision: 1, ...once });
+
+    storage.pruneFinishedOlderThan(NOW);
+    expect(storage.getPrunedTotals()).toMatchObject({ revision: 2, requests: 2, totalTokens: 20, receiptRevenueCents: 0.2, sessions: 2 });
+  });
+
+  it('keeps an event as long as its receipt, so a failed request never turns into revenue', () => {
+    const cutoff = NOW - 30 * DAY_MS;
+    storage.insertEvent({ ...event('failed', 's', 'buyer', cutoff - 1), statusCode: 500 });
+    storage.insertReceipt({ ...receipt('failed-receipt', 's', 'buyer', cutoff + 1), eventId: 'failed' });
+
+    storage.pruneFinishedOlderThan(cutoff);
+    expect(storage.getEventsBySession('s')).toHaveLength(1);
+    expect(storage.getRevenueCents(0, NOW)).toBe(0);
+
+    storage.pruneFinishedOlderThan(cutoff + DAY_MS);
+    expect(storage.getEventsBySession('s')).toHaveLength(0);
+    expect(storage.getPrunedTotals()).toMatchObject({ requests: 1, receiptRevenueCents: 0 });
+  });
+
   it('leaves free-tier usage alone', () => {
     storage.consumeFreeTierRequest({
       buyerAddress: '0x1', remoteIp: null, service: 'free', maxRequestsPerAddress: 10, maxRequestsPerIp: null,
@@ -134,6 +164,7 @@ describe('metering retention schedule', () => {
       let liveSessionIds = ['live-session'];
       const stop = startMeteringRetention({
         metering: storage, retentionDays: 30, openChannelBuyers: () => openChannelBuyers, liveSessionIds: () => liveSessionIds,
+        onPass: () => {},
       });
 
       expect(left(storage, 'done').session).toBe(false);
@@ -162,13 +193,15 @@ describe('metering retention schedule', () => {
     const pruneFinishedOlderThan = vi.fn()
       .mockImplementationOnce(() => { throw new Error('database is locked'); })
       .mockReturnValue(zero);
+    const onPass = vi.fn();
     let stop: (() => void) | undefined;
     try {
       expect(() => {
-        stop = startMeteringRetention({ metering: { pruneFinishedOlderThan }, retentionDays: 30, openChannelBuyers: () => [], liveSessionIds: () => [] });
+        stop = startMeteringRetention({ metering: { pruneFinishedOlderThan }, retentionDays: 30, openChannelBuyers: () => [], liveSessionIds: () => [], onPass });
       }).not.toThrow();
       vi.advanceTimersByTime(DAY_MS);
       expect(pruneFinishedOlderThan).toHaveBeenCalledTimes(2);
+      expect(onPass.mock.calls).toEqual([['database is locked'], [null]]);
     } finally {
       stop?.();
     }
@@ -181,8 +214,7 @@ describe('AntseedNode metering retention', () => {
     _channelStore: ChannelStore | null;
     _startMeteringRetention(dataDir: string): void;
     _stopMeteringRetention: (() => void) | null;
-    _retentionChannelStore: ChannelStore | null;
-    meteringRetentionActive: boolean;
+    meteringRetentionFailure: MeteringRetentionFailure | null;
   };
 
   let dataDir: string;
@@ -230,7 +262,7 @@ describe('AntseedNode metering retention', () => {
       node._channelStore = channels;
       node._startMeteringRetention(dataDir);
 
-      expect(node.meteringRetentionActive).toBe(true);
+      expect(node.meteringRetentionFailure).toBeNull();
       expect(left(storage, 'done').session).toBe(false);
       expect(left(storage, 'ended').session).toBe(false);
       expect(left(storage, 'paid').session).toBe(true);
@@ -255,12 +287,11 @@ describe('AntseedNode metering retention', () => {
       node._metering = storage;
       node._startMeteringRetention(dataDir);
 
-      expect(node.meteringRetentionActive).toBe(true);
+      expect(node.meteringRetentionFailure).toBeNull();
       expect(left(storage, 'done').session).toBe(false);
       expect(left(storage, 'paid').session).toBe(true);
     } finally {
       node._stopMeteringRetention?.();
-      node._retentionChannelStore?.close();
       storage.close();
     }
   });
@@ -279,10 +310,41 @@ describe('AntseedNode metering retention', () => {
       noStore._metering = storage;
       noStore._startMeteringRetention(blocked);
       expect(left(storage, 'done').session).toBe(true);
-      expect(unset.meteringRetentionActive).toBe(false);
-      expect(noStore.meteringRetentionActive).toBe(false);
+      expect(unset.meteringRetentionFailure).toBeNull();
+      expect(noStore.meteringRetentionFailure).toMatchObject({ reason: 'channel-store' });
+
+      const noMetering = new AntseedNode({ role: 'seller', meteringRetentionDays: 30 }) as unknown as RetentionInternals;
+      noMetering._startMeteringRetention(dataDir);
+      expect(noMetering.meteringRetentionFailure).toMatchObject({ reason: 'metering-store' });
     } finally {
       storage.close();
+    }
+  });
+
+  it('reports a pass that fails, on start and later, until one succeeds', () => {
+    vi.useFakeTimers();
+    const node = new AntseedNode({ role: 'seller', meteringRetentionDays: 30 });
+    const internals = node as unknown as RetentionInternals;
+    const zero = { eventsDeleted: 0, receiptsDeleted: 0, verificationsDeleted: 0, sessionsDeleted: 0 };
+    const pruneFinishedOlderThan = vi.fn().mockImplementation(() => { throw new Error('database or disk is full'); });
+    const reported: MeteringRetentionFailure[] = [];
+    node.on('metering:retention-failed', (failure: MeteringRetentionFailure) => reported.push(failure));
+    const full = { reason: 'prune', error: 'database or disk is full' };
+    try {
+      internals._metering = { pruneFinishedOlderThan } as unknown as MeteringStorage;
+      internals._startMeteringRetention(dataDir);
+      expect(node.meteringRetentionFailure).toEqual(full);
+
+      vi.advanceTimersByTime(DAY_MS);
+      expect(reported).toEqual([full, full]);
+
+      pruneFinishedOlderThan.mockReturnValue(zero);
+      vi.advanceTimersByTime(DAY_MS);
+      expect(node.meteringRetentionFailure).toBeNull();
+      expect(reported).toHaveLength(2);
+    } finally {
+      internals._stopMeteringRetention?.();
+      vi.useRealTimers();
     }
   });
 });

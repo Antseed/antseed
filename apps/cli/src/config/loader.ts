@@ -508,6 +508,12 @@ function mergeSellerConfig(
     : typeof defaults.metadataRequestsPerIpPerMinute === 'number'
       ? { metadataRequestsPerIpPerMinute: defaults.metadataRequestsPerIpPerMinute }
       : {};
+  const configuredRetentionDays = isRecord(value) ? value['meteringRetentionDays'] : undefined;
+  const meteringRetention = configuredRetentionDays !== undefined
+    ? { meteringRetentionDays: configuredRetentionDays as number }
+    : typeof defaults.meteringRetentionDays === 'number'
+      ? { meteringRetentionDays: defaults.meteringRetentionDays }
+      : {};
 
   if (!isRecord(value)) {
     return {
@@ -523,7 +529,7 @@ function mergeSellerConfig(
       ...metadataLimit,
       ...(typeof defaults.announceProviderIds === 'boolean' ? { announceProviderIds: defaults.announceProviderIds } : {}),
       ...(typeof defaults.inboundIdleTimeoutMs === 'number' ? { inboundIdleTimeoutMs: defaults.inboundIdleTimeoutMs } : {}),
-      ...(typeof defaults.meteringRetentionDays === 'number' ? { meteringRetentionDays: defaults.meteringRetentionDays } : {}),
+      ...meteringRetention,
       ...(defaults.agentDir ? { agentDir: defaults.agentDir } : {}),
       ...(normalizeVerifications(undefined, defaults.verifications)),
       ...(normalizeSellerHealthCheck(undefined, defaults.healthCheck)),
@@ -578,12 +584,7 @@ function mergeSellerConfig(
       : typeof defaults.announceProviderIds === 'boolean'
         ? { announceProviderIds: defaults.announceProviderIds }
         : {}),
-    // Kept as given when supplied so validation reports a malformed value instead of dropping it.
-    ...(value['meteringRetentionDays'] !== undefined
-      ? { meteringRetentionDays: value['meteringRetentionDays'] as number }
-      : typeof defaults.meteringRetentionDays === 'number'
-        ? { meteringRetentionDays: defaults.meteringRetentionDays }
-        : {}),
+    ...meteringRetention,
     ...(typeof value['inboundIdleTimeoutMs'] === 'number'
       ? { inboundIdleTimeoutMs: value['inboundIdleTimeoutMs'] }
       : typeof defaults.inboundIdleTimeoutMs === 'number'

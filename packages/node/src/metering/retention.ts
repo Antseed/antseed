@@ -1,9 +1,16 @@
 import type { MeteringStorage } from './storage.js';
-import { debugLog, debugWarn } from '../utils/debug.js';
+import { debugLog } from '../utils/debug.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-export interface MeteringRetentionOptions {
+/** Why metering records past the retention period are still there. */
+export interface MeteringRetentionFailure {
+  /** The store that could not be opened, or `prune` when a pass itself failed (the next daily pass tries again). */
+  reason: 'metering-store' | 'channel-store' | 'prune';
+  error: string;
+}
+
+interface MeteringRetentionOptions {
   metering: Pick<MeteringStorage, 'pruneFinishedOlderThan'>;
   /** Keep metering records this many days. */
   retentionDays: number;
@@ -11,15 +18,14 @@ export interface MeteringRetentionOptions {
   openChannelBuyers: () => Iterable<string>;
   /** Sessions this process is serving: their records are kept. */
   liveSessionIds: () => Iterable<string>;
-  /** How often to prune after the first run. Default: once a day. */
-  intervalMs?: number;
-  now?: () => number;
+  /** Called after every pass, with what went wrong or null when it succeeded. */
+  onPass: (error: string | null) => void;
 }
 
 /** Delete a seller's finished metering records older than the retention period. */
 function pruneMeteringRecords(options: MeteringRetentionOptions): void {
-  const now = options.now ?? Date.now;
-  const cutoff = now() - options.retentionDays * DAY_MS;
+  const cutoff = Date.now() - options.retentionDays * DAY_MS;
+  let error: string | null = null;
   try {
     const result = options.metering.pruneFinishedOlderThan(cutoff, options.openChannelBuyers(), options.liveSessionIds());
     debugLog(
@@ -28,14 +34,15 @@ function pruneMeteringRecords(options: MeteringRetentionOptions): void {
       + `${result.sessionsDeleted} session(s)`,
     );
   } catch (err) {
-    debugWarn(`[Metering] Retention pruning failed: ${err instanceof Error ? err.message : err}`);
+    error = err instanceof Error ? err.message : String(err);
   }
+  options.onPass(error);
 }
 
-/** Prune now and then every `intervalMs` until the returned stop function is called. */
+/** Prune now and then once a day until the returned stop function is called. */
 export function startMeteringRetention(options: MeteringRetentionOptions): () => void {
   pruneMeteringRecords(options);
-  const timer = setInterval(() => pruneMeteringRecords(options), options.intervalMs ?? DAY_MS);
+  const timer = setInterval(() => pruneMeteringRecords(options), DAY_MS);
   timer.unref?.();
   return () => clearInterval(timer);
 }
