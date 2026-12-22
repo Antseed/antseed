@@ -24,6 +24,10 @@ This project uses selective package publishing. Each release entry lists the pub
 - Staking dashboard (`@antseed/ants`): a pool's points multiplier is read from the verification registry and shown only while the registry adjusts points. Its explanation now mentions the billing checks.
 - Verifier (`@antseed/cli`): the verifier compat is now 6, so auditors on an earlier release must update before they run or submit. GPT-6.3 Astra is audited in place of GPT-6.2 Astra, its older version.
 
+### Fixed
+
+- Buyers (`@antseed/buyer-core`, `@antseed/cli`): a request whose model name has spaces around it is charged at the model's own session price, as the seller charges it, instead of the seller's default price.
+
 ### Removed
 
 - `@antseed/node` and `@antseed/cli`: the clients for the earlier verification contracts, their `payments.crypto` keys (`verificationContractAddress`, `verificationResultsAddress`, `verificationPointsPolicyAddress`, `verificationDeployBlock`) and `verifier submit --publish-only`.
