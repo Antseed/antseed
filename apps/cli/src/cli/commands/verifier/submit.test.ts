@@ -8,12 +8,12 @@ import type { AuditPublicationV1, ModelAuditLedgerEntryV1, ModelAuditLedgerV1, P
 import { modelAuditEvidencePath } from '../../../verifier/model-audit.js'
 import { VerifierEventCache, type RawEventSource } from '../../../verifier/event-cache.js'
 import type { ModelAuditedEvent } from '@antseed/node/payments'
-import { epochHealth, readVerifierHealth, recordSubmitHealth, updateVerifierHealth, type SubmitReport } from '../../../verifier/health.js'
+import { ChainUnreadableError, epochHealth, readVerifierHealth, recordSubmitHealth, updateVerifierHealth, type SubmitReport } from '../../../verifier/health.js'
 import { loadBlockTimestamps } from '../../../verifier/pending-confirmations.js'
 import { createPublishedFlagReader } from '../../../verifier/same-check.js'
 import { webhookBody } from '../../../gateway/alerts/channels.js'
 import { verifierIssueEvent } from '../../../gateway/alerts/events.js'
-import { checkVerifier } from '../../../gateway/alerts/verifier.js'
+import { checkVerifier, verifierSummary } from '../../../gateway/alerts/verifier.js'
 import {
   applyNothingToSend, applySendTallyToReport, earlierAttemptToCheck, everythingOnChain, ownEpochSubmissions,
   readLiveConfirmationDeadline, readSubmitGasTelemetry, recheckAuditBeforeSend, RunInProgressError, recheckStuckSubmitOnIdle, recordSubmitCatch,
@@ -598,7 +598,7 @@ test('readSubmitGasTelemetry marks the buyer identity as signer and skips --dry-
   )
   assert.deepEqual(
     await readSubmitGasTelemetry({ skipped: false, address, source: 'data-dir', getBalance }),
-    { auditorAddress: null, auditorUsesBuyerIdentity: true, ethBalanceWei: 5n },
+    { auditorAddress: address, auditorUsesBuyerIdentity: true, ethBalanceWei: 5n },
   )
 })
 
@@ -609,8 +609,10 @@ test('gas alerts and their webhook name no wallet address, whatever signer or ol
   try {
     const outOfGas = Object.assign(new Error('insufficient funds for gas'), { code: 'INSUFFICIENT_FUNDS' })
     const check = async (type: string, advice: RegExp) => {
-      const { issues } = checkVerifier({ health: (await readVerifierHealth(dir))!, watchAlive: true }, Date.now())
+      const snapshot = { health: (await readVerifierHealth(dir))!, watchAlive: true }
+      const { issues } = checkVerifier(snapshot, Date.now())
       assert.deepEqual(issues.map((issue) => issue.type), [type])
+      assert.doesNotMatch(JSON.stringify(verifierSummary(snapshot, Date.now())), /0x/, 'what the console gets')
       const body = webhookBody(verifierIssueEvent({ id: 'w', name: 'Default' } as never, issues[0]!, null, 0))
       assert.doesNotMatch(body, /0x|auditor_address/)
       assert.match(body, advice)
@@ -623,7 +625,7 @@ test('gas alerts and their webhook name no wallet address, whatever signer or ol
       const old = (await readVerifierHealth(dir))!
       await writeFile(join(dir, 'health.json'), JSON.stringify({ ...old, submit: { ...old.submit, buyerAddressUnknown: true } }))
       await check(type, separate)
-      await recordSubmitHealth(dir, { errors: [...errors], auditorAddress: null, auditorUsesBuyerIdentity: true, ethBalanceWei: 1n })
+      await recordSubmitHealth(dir, { errors: [...errors], auditorAddress, auditorUsesBuyerIdentity: true, ethBalanceWei: 1n })
       await check(type, /Configure a separate approved auditor keystore/)
     }
   } finally {
@@ -750,7 +752,7 @@ test('idle submit ticks recheck a known stuck transaction and clear it once the 
     // Unreadable nonce on idle tick keeps stuck_tx open.
     const unreadable: SubmitReport = { errors: [], idle: true, unsubmittedModels: [] }
     await recheckStuckSubmitOnIdle({
-      health: await readVerifierHealth(dir), report: unreadable, config: undefined, dataDir: dir,
+      health: await readVerifierHealth(dir), report: unreadable,
       checkPending: async () => null,
     })
     await recordSubmitHealth(dir, unreadable, 30)
@@ -759,7 +761,7 @@ test('idle submit ticks recheck a known stuck transaction and clear it once the 
     // Still pending keeps stuck_tx open.
     const stillPending: SubmitReport = { errors: [], idle: true, unsubmittedModels: [] }
     await recheckStuckSubmitOnIdle({
-      health: await readVerifierHealth(dir), report: stillPending, config: undefined, dataDir: dir,
+      health: await readVerifierHealth(dir), report: stillPending,
       checkPending: async () => 1,
     })
     await recordSubmitHealth(dir, stillPending, 40)
@@ -769,7 +771,7 @@ test('idle submit ticks recheck a known stuck transaction and clear it once the 
     // Confirmed zero pending clears stuck_tx and triggers verifier.submit_ok recovery.
     const cleared: SubmitReport = { errors: [], idle: true, unsubmittedModels: [] }
     await recheckStuckSubmitOnIdle({
-      health: await readVerifierHealth(dir), report: cleared, config: undefined, dataDir: dir,
+      health: await readVerifierHealth(dir), report: cleared,
       checkPending: async (addr) => { assert.equal(addr, auditor); return 0 },
     })
     assert.equal(cleared.stuckCleared, true)
@@ -786,6 +788,57 @@ test('idle submit ticks recheck a known stuck transaction and clear it once the 
   }
 })
 
+test('an idle submit checks only the wallet that sent the pending transaction', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-idle-sender-'))
+  const buyer = '0x00000000000000000000000000000000000000Aa'
+  const keystore = '0x00000000000000000000000000000000000000Bb'
+  try {
+    const recovered = async () => checkVerifier({ health: (await readVerifierHealth(dir))!, watchAlive: true }, Date.now()).recovered.map(({ type }) => type)
+    // Nothing to send: with a signer when a run had results that were all held or sent, without one when no run completed.
+    const idle = async (pending: Record<string, number>, signer: Partial<SubmitReport> = {}) => {
+      const checked: string[] = []
+      const report: SubmitReport = { errors: [], idle: true, ...signer }
+      await recheckStuckSubmitOnIdle({
+        health: await readVerifierHealth(dir), report, checkPending: async (address) => { checked.push(address); return pending[address]! },
+      })
+      await recordSubmitHealth(dir, report)
+      return [checked, (await readVerifierHealth(dir))!.submit!.kind]
+    }
+    // Sent with the buyer identity. The operator then switches to a keystore, which has nothing pending.
+    await recordSubmitHealth(dir, { errors: [], auditorAddress: buyer, auditorUsesBuyerIdentity: true, pendingTxCount: 1 })
+    const pending = { [buyer]: 1, [keystore]: 0 }
+    assert.deepEqual(await idle(pending), [[buyer], 'stuck_tx'])
+    const switched = { auditorAddress: keystore, auditorUsesBuyerIdentity: false }
+    assert.deepEqual(await idle(pending, switched), [[buyer], 'stuck_tx'])
+    await recordSubmitHealth(dir, { errors: [new ChainUnreadableError('no chain')], ...switched })
+    assert.deepEqual(await idle(pending, switched), [[buyer], 'stuck_tx'])
+    assert.ok(!(await recovered()).includes('verifier.submit_ok'))
+    assert.deepEqual(await idle({ [buyer]: 0 }), [[buyer], 'ok'])
+    assert.ok((await recovered()).includes('verifier.submit_ok'))
+
+    // Snapshots of earlier builds do not say who sent it: nothing is checked, and only a real submit ends the incident.
+    const old = {
+      at: 1, ok: false, consecutiveStuckTicks: 2, consecutiveRpcErrors: 0, pendingTxCount: 1, message: 'x',
+      ethBalanceWei: '1500000000000000', ethBalanceAt: 1, auditorAddress: null, usesBuyerIdentity: true, unsentPreviousEpoch: null,
+    }
+    const writeOld = (submit: object) => writeFile(join(dir, 'health.json'), JSON.stringify({ version: 1, updatedAt: 1, submit: { ...old, ...submit } }))
+    await writeOld({ kind: 'stuck_tx' })
+    assert.deepEqual(await idle({}), [[], 'stuck_tx'])
+    assert.deepEqual(await idle({}, switched), [[], 'stuck_tx'])
+    assert.deepEqual(await idle({}, switched), [[], 'stuck_tx'])
+    assert.ok(!(await recovered()).includes('verifier.submit_ok'))
+    await recordSubmitHealth(dir, { errors: [], ...switched, sent: true })
+    assert.ok((await recovered()).includes('verifier.submit_ok'))
+
+    // Nor whose gas ran out: the same balance is no top-up.
+    await writeOld({ kind: 'gas_out', pendingTxCount: 0, gasOut: { at: 1, balanceWei: '1500000000000000' } })
+    await idle({}, { ...switched, ethBalanceWei: 1_500_000_000_000_000n })
+    assert.deepEqual(await recovered(), [])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('a submit that held every audit for a run ends no earlier failure, and a stuck transaction only once none is pending', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-held-'))
   try {
@@ -796,7 +849,7 @@ test('a submit that held every audit for a run ends no earlier failure, and a st
       const report: SubmitReport = { errors: [], auditorAddress: '0x00000000000000000000000000000000000000Aa' }
       applySendTallyToReport(report, await sendModelAudits(items, ledger, deps), items, ledger, [])
       assert.equal(report.idle, true)
-      await recheckStuckSubmitOnIdle({ health: await readVerifierHealth(dir), report, config: undefined, dataDir: dir, checkPending: async () => pending })
+      await recheckStuckSubmitOnIdle({ health: await readVerifierHealth(dir), report, checkPending: async () => pending })
       await recordSubmitHealth(dir, report)
       return (await readVerifierHealth(dir))!.submit!.kind
     }
@@ -830,7 +883,7 @@ test('a submit with nothing to send reports no gas, stuck or failed alert as ove
     try {
       const after = async (report: SubmitReport) => {
         const health = await readVerifierHealth(dir)
-        if (report.idle) await recheckStuckSubmitOnIdle({ health, report, config: undefined, dataDir: dir, checkPending: async () => 1 })
+        if (report.idle) await recheckStuckSubmitOnIdle({ health, report, checkPending: async () => 1 })
         await recordSubmitHealth(dir, report)
         const now = (await readVerifierHealth(dir))!
         return [now.submit!.kind, checkVerifier({ health: now, watchAlive: true }, Date.now()).recovered.some((entry) => entry.type === recovery)]

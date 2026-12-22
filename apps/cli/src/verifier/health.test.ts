@@ -52,6 +52,7 @@ test('messages carry no URLs, local paths, tokens or keys, and stay on one line'
     `rpc https://rpc.example.com/v2/secret-key failed\n  Bearer abc.def sk-aaaaaaaaaaaaaaaa eyJhbGci.eyJzdWIi.c2ln 0x${'ab'.repeat(32)}`,
   ))
   assert.equal(message, 'rpc [url] failed Bearer [redacted] [redacted] [redacted] [redacted]')
+  assert.equal(healthMessage(new Error(`auditor wallet 0x${'aB'.repeat(20)} is not approved`)), 'auditor wallet [redacted] is not approved')
   assert.equal(healthMessage(Object.assign(new Error('long (transaction={...})'), { shortMessage: 'insufficient funds' })), 'insufficient funds')
 
   // Question-set read failures keep actionable advice without exposing the private bank path or raw OS error.
@@ -384,9 +385,9 @@ test('a balance a submit did not read keeps the last one of the same wallet', as
   await recordSubmitHealth(dir, { errors: [], auditorAddress: '0xb', ethBalanceWei: null })
   assert.deepEqual([(await submit()).ethBalanceWei, (await submit()).auditorAddress], [null, '0xb'])
 
-  // Falling back to the buyer signing identity clears auditorAddress and marks usesBuyerIdentity.
-  await recordSubmitHealth(dir, { errors: [], auditorAddress: null, auditorUsesBuyerIdentity: true, ethBalanceWei: 3n })
-  assert.deepEqual([(await submit()).auditorAddress, (await submit()).usesBuyerIdentity, (await submit()).ethBalanceWei], [null, true, '3'])
+  // Falling back to the buyer signing identity marks usesBuyerIdentity.
+  await recordSubmitHealth(dir, { errors: [], auditorAddress: '0xbuyer', auditorUsesBuyerIdentity: true, ethBalanceWei: 3n })
+  assert.deepEqual([(await submit()).auditorAddress, (await submit()).usesBuyerIdentity, (await submit()).ethBalanceWei], ['0xbuyer', true, '3'])
   // Switching from buyer identity to a separate keystore resets stale balance.
   await recordSubmitHealth(dir, { errors: [], auditorAddress: '0xsep', auditorUsesBuyerIdentity: false, ethBalanceWei: null })
   assert.deepEqual([(await submit()).auditorAddress, (await submit()).usesBuyerIdentity, (await submit()).ethBalanceWei], ['0xsep', undefined, null])
@@ -507,6 +508,13 @@ test('gas_out stays active across unrelated errors until a fresh top-up or succe
   const { recovered } = checkVerifier({ health: (await readVerifierHealth(dir))!, watchAlive: true }, 1_100)
   assert.ok(!recovered.some((entry) => entry.type === 'verifier.gas_ok'))
   assert.equal((await submit()).kind, 'gas_out')
+
+  // The same key read from the data dir first and from a keystore then is the same wallet, so the same balance is no top-up.
+  const buyer = { auditorAddress: '0xd', ethBalanceWei: 1_500_000_000_000_000n }
+  await recordSubmitHealth(dir, { errors: [outOfGas], ...buyer, auditorUsesBuyerIdentity: true }, 1_200)
+  await recordSubmitHealth(dir, { errors: [], ...buyer, auditorUsesBuyerIdentity: false, idle: true }, 1_300)
+  const sameKey = checkVerifier({ health: (await readVerifierHealth(dir))!, watchAlive: true }, 1_300)
+  assert.deepEqual([sameKey.issues.map((issue) => issue.type), sameKey.recovered], [['verifier.gas_out'], []])
 })
 
 test('minConfirmationDeadlineSeconds picks the soonest target deadline matching the configured service, or null', () => {

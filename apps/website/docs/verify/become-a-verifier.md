@@ -101,7 +101,7 @@ A verifier uses two keys:
 | **Buyer wallet** | `identity.key` in the data dir, created by `buyer status` (step 2) | Pays sellers for the audit requests, from the USDC you deposit for it |
 | **Auditor key** | An encrypted JSON keystore you create, named in `verifier.keystore` | Signs `verifier submit` and `verifier rewards --claim`. It's the address that gets approved, it holds a little ETH on Base for gas, and it claims your ANTS rewards |
 
-Without `verifier.keystore`, the buyer wallet signs as the auditor too: then it's the address that gets approved and needs the ETH. A separate auditor key keeps your approval, your gas and your rewards off the key that pays sellers.
+Without `verifier.keystore`, the buyer wallet signs as the auditor too, but that wallet should not hold ETH. Create a separate auditor key, get it approved and fund it before you submit. A separate auditor key keeps your approval, your gas and your rewards off the key that pays sellers.
 
 Create the auditor key with Foundry's `cast`. It asks for a password and prints the address:
 

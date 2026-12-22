@@ -740,7 +740,7 @@ test('verifier: a stuck transaction stays open across an RPC error until none is
   const rpcError = () => recordSubmitHealth(dir, { errors: [new ChainUnreadableError('no chain')] }, now)
   const idle = async (pending: number | null) => {
     const report: SubmitReport = { errors: [], idle: true, epochOnChain: true }
-    await recheckStuckSubmitOnIdle({ health: await readVerifierHealth(dir), report, config: undefined, dataDir: dir, checkPending: async () => pending })
+    await recheckStuckSubmitOnIdle({ health: await readVerifierHealth(dir), report, checkPending: async () => pending })
     await recordSubmitHealth(dir, report, now)
   }
 

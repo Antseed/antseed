@@ -171,7 +171,7 @@ function findReferenceEndpointStatus(error: unknown): number | null {
   return null
 }
 
-/** The text of an error for the snapshot: one plain line, without upstream bodies, URLs, local paths, tokens or keys. */
+/** The text of an error for the snapshot: one plain line, without upstream bodies, URLs, local paths, tokens, keys or addresses. */
 export function healthMessage(error: unknown): string {
   const refStatus = findReferenceEndpointStatus(error)
   if (refStatus !== null) return referenceEndpointAlertMessage(refStatus)
@@ -197,7 +197,7 @@ export function healthMessage(error: unknown): string {
     .replace(/(^|[\s('":=,])(?:~\/[^\s'",;:()[\]{}]*|\/(?:[^\s'",;:()[\]{}]+\/)+[^\s'",;:()[\]{}]*)/g, '$1[path]')
     .replace(/\b[A-Za-z]:\\[^\s'",;:()[\]{}]+/g, '[path]')
     .replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]+/g, '[redacted]')
-    .replace(/\b(?:0x)?[0-9a-f]{64,}\b/gi, '[redacted]'))
+    .replace(/\b(?:0x)?[0-9a-f]{40,}\b/gi, '[redacted]'))
 }
 
 const RPC_CODES = new Set(['NETWORK_ERROR', 'SERVER_ERROR', 'TIMEOUT', 'RPC_UNAVAILABLE'])
@@ -522,11 +522,10 @@ function nextSubmitGasState(
   kind: SubmitHealthKind,
   now: number,
 ): Pick<SubmitHealth, 'ethBalanceWei' | 'ethBalanceAt' | 'auditorAddress' | 'usesBuyerIdentity' | 'gasOut'> {
-  const prevUsesBuyer = previous.usesBuyerIdentity === true
-  const signerReported = report.auditorUsesBuyerIdentity !== undefined || report.auditorAddress !== undefined
-  const usesBuyerIdentity = report.auditorUsesBuyerIdentity ?? (report.auditorAddress !== undefined ? false : prevUsesBuyer)
-  const auditorAddress = usesBuyerIdentity ? null : (report.auditorAddress !== undefined ? report.auditorAddress : previous.auditorAddress)
-  const sameAuditor = !signerReported || (usesBuyerIdentity === prevUsesBuyer && auditorAddress === previous.auditorAddress)
+  const auditorAddress = report.auditorAddress ?? previous.auditorAddress
+  const usesBuyerIdentity = report.auditorAddress ? report.auditorUsesBuyerIdentity : previous.usesBuyerIdentity
+  // A snapshot without an address may be of the same wallet, so its gas failure stands until a top-up or a send.
+  const sameAuditor = previous.auditorAddress === null || auditorAddress === previous.auditorAddress
   const freshWei = report.ethBalanceWei ?? null
   const ethBalanceWei = freshWei !== null ? freshWei.toString() : (sameAuditor ? previous.ethBalanceWei : null)
   const ethBalanceAt = freshWei !== null ? now : (sameAuditor ? (previous.ethBalanceAt ?? null) : null)
@@ -595,6 +594,8 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
           consecutiveRpcErrors: kind === 'rpc_error' ? previous.consecutiveRpcErrors + 1 : 0,
           // Kept across an RPC error, so the next submit with nothing to send still checks the stuck transaction.
           pendingTxCount: report.pendingTxCount ?? (kind === 'stuck_tx' ? 1 : kind === 'rpc_error' ? previous.pendingTxCount : 0),
+          // A submit with nothing to send checked the earlier sender, whoever signs now.
+          pendingTxFrom: report.idle || kind === 'rpc_error' ? previous.pendingTxFrom : gas.auditorAddress,
           message: kind === 'ok' ? null : kind === 'stuck_tx' ? STUCK_MESSAGE : worst ? healthMessage(worst.error) : null,
           ...(endedUnproven ? { endedUnproven: true as const } : {}),
         }),

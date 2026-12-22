@@ -57,6 +57,8 @@ export interface SubmitHealth {
   consecutiveStuckTicks: number
   consecutiveRpcErrors: number
   pendingTxCount: number
+  /** The wallet `pendingTxCount` was read for: the signer may change before its transaction is mined. */
+  pendingTxFrom?: string | null
   message: string | null
   /** An earlier failure is over or unknown, but nothing was sent since: its alert closes without a recovery. */
   endedUnproven?: true
@@ -64,6 +66,7 @@ export interface SubmitHealth {
   ethBalanceWei: string | null
   /** When `ethBalanceWei` was actually read from the chain; null before any read. */
   ethBalanceAt?: number | null
+  /** The wallet the last submit signed with. Local only: no alert, webhook or console response carries it. */
   auditorAddress: string | null
   /** True when `submit` fell back to the buyer signing identity instead of a separate auditor keystore. */
   usesBuyerIdentity?: boolean

@@ -45,10 +45,8 @@ type PublicationTarget = { kind: 'pinata'; jwt: string } | { kind: 'local-test';
 import { retireEpochQuestionSet } from '../../../verifier/probe-bank.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { DIFF_HOLD_EPOCHS, diffHolds } from '../../../verifier/diff-hold.js'
-import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
-import { buyerIdentityAddress } from '../../../buyer-identities/store.js'
 import { createVerifierClient, requireCryptoConfig, useVerifierEventCache } from '../../payment-utils.js'
-import { keystoreAddress, resolveAuditorAddress, resolveAuditorSigner, type AuditorSigner, type AuditorSource } from './auditor-identity.js'
+import { resolveAuditorAddress, resolveAuditorSigner, type AuditorSigner, type AuditorSource } from './auditor-identity.js'
 import { writeEpochOverview } from '../../../verifier/epoch-overview.js'
 import { heldForConfirmationRecheck, loadEpochState, writeEpochSubmissionManifest } from '../../../verifier/epoch-plan.js'
 import {
@@ -185,9 +183,6 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         await recheckStuckSubmitOnIdle({
           health: await readVerifierHealth(evidenceDir),
           report,
-          config: config.verifier,
-          dataDir: globalOptions.dataDir,
-          keystoreFlag: options.keystore,
           checkPending: (auditor) => pendingTransactionCount(verifierClient, auditor),
         })
       }
@@ -767,31 +762,19 @@ export function shouldRecordSubmitHealth(input: {
 
 /**
  * When a previous submit left a transaction stuck (also with an RPC error since) and this one has nothing to send (no completed run yet, or only held
- * results), recheck that wallet's pending nonce read-only so the incident clears once the transaction mines or drops.
+ * results), recheck the sender's pending nonce read-only so the incident clears once the transaction mines or drops. A
+ * snapshot that does not name the sender leaves the incident to the next real submit.
  */
 export async function recheckStuckSubmitOnIdle(input: {
   health: VerifierHealthV1 | null
   report: SubmitReport
-  config: { auditor?: string; keystore?: string } | undefined
-  dataDir: string
-  keystoreFlag?: string
   checkPending: (auditor: string) => Promise<number | null>
-  readKeystoreAddress?: (path: string) => Promise<string | null>
-  readBuyerAddress?: (dataDir: string, name: string) => Promise<string | null>
 }): Promise<void> {
   const previous = input.health?.submit
   if (!previous?.pendingTxCount || (previous.kind !== 'stuck_tx' && previous.kind !== 'rpc_error')) return
   input.report.idle = true
-  const readKeystore = input.readKeystoreAddress ?? keystoreAddress
-  const readBuyer = input.readBuyerAddress ?? buyerIdentityAddress
-  const stuckAuditor = previous.auditorAddress
-    ?? (previous.usesBuyerIdentity ? await readBuyer(input.dataDir, DEFAULT_BUYER_IDENTITY) : null)
-    ?? (input.keystoreFlag?.trim() ? await readKeystore(input.keystoreFlag.trim()).catch(() => null) : null)
-    ?? (input.config?.auditor ? getAddress(input.config.auditor) : null)
-    ?? (input.config?.keystore ? await readKeystore(input.config.keystore).catch(() => null) : null)
-    ?? await readBuyer(input.dataDir, DEFAULT_BUYER_IDENTITY)
-  if (!stuckAuditor) return
-  const stillPending = await input.checkPending(stuckAuditor)
+  if (!previous.pendingTxFrom) return
+  const stillPending = await input.checkPending(previous.pendingTxFrom)
   if (stillPending === 0) {
     input.report.pendingTxCount = 0
     input.report.stuckCleared = true
@@ -957,10 +940,9 @@ export async function readSubmitGasTelemetry(input: {
   getBalance: (address: string) => Promise<bigint>
 }): Promise<Pick<SubmitReport, 'auditorAddress' | 'auditorUsesBuyerIdentity' | 'ethBalanceWei'>> {
   if (input.skipped) return {}
-  const usesBuyerIdentity = input.source === 'data-dir'
   return {
-    auditorAddress: usesBuyerIdentity ? null : input.address,
-    auditorUsesBuyerIdentity: usesBuyerIdentity,
+    auditorAddress: input.address,
+    auditorUsesBuyerIdentity: input.source === 'data-dir',
     ethBalanceWei: await input.getBalance(input.address).catch(() => null),
   }
 }
