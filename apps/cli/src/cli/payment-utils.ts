@@ -144,19 +144,6 @@ export function formatUsdc(baseUnits: bigint): string {
   return `${whole}.${fracStr}`;
 }
 
-/**
- * What to do with USDC already in a wallet that can't use automatic deposits,
- * or null when there is none. `headroom` is what the credit limit still allows:
- * the contract refuses a deposit above it.
- */
-export function stuckUsdcHint(balance: bigint, headroom: bigint): string | null {
-  if (balance <= 0n) return null;
-  const safe = `The wallet holds ${formatUsdc(balance)} USDC, and it is safe there.`;
-  if (headroom <= 0n) return `${safe} Your deposits balance is at its credit limit: spend or withdraw before depositing more.`;
-  const partial = headroom < balance;
-  return `${safe} To deposit ${partial ? 'what your credit limit allows' : 'it'}, add a little ETH on Base for gas and run \`antseed buyer deposit --onchain ${formatUsdc(partial ? headroom : balance)}\`.`;
-}
-
 export function shortId(value: string, len = 10): string {
   return value.length > len ? `${value.slice(0, len)}...` : value;
 }

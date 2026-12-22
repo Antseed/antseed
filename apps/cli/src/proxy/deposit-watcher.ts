@@ -24,10 +24,11 @@ export type DepositWatchPhase = 'deferred' | 'received' | 'sweeping' | 'credited
  *   must arrive before anything moves.
  * credit-limit — the deposits balance is at (or near) the buyer's credit
  *   limit; the wallet tops up automatically once spending frees half of it.
+ * unsupported-wallet — the wallet's own code (such as an EIP-7702 delegation)
+ *   refuses the signature a sweep needs. The user adds the USDC themselves.
  */
-export type DepositDeferReason = 'below-minimum' | 'credit-limit'
+export type DepositDeferReason = 'below-minimum' | 'credit-limit' | 'unsupported-wallet'
 
-/** The wallet's own code (such as an EIP-7702 delegation) refuses the signature a sweep needs. */
 export const UNSUPPORTED_WALLET_MESSAGE = "This wallet can't use automatic deposits."
 
 export interface DepositWatchEvent {
@@ -37,8 +38,8 @@ export interface DepositWatchEvent {
   amountBaseUnits?: string
   txHash?: string
   error?: string
-  /** Set on 'deferred' events, and 'unsupported-wallet' on the 'error' a retry cannot fix. */
-  reason?: DepositDeferReason | 'unsupported-wallet'
+  /** Set on 'deferred' events, and on the 'error' when USDC arrives in an unsupported wallet. */
+  reason?: DepositDeferReason
   /** below-minimum only: the wallet balance a sweep needs (fee included). */
   minRequiredBaseUnits?: string
   at: number
@@ -382,7 +383,7 @@ export class DepositWatcher {
       this._readMinFirstDeposit(),
     ])
     if (unsupported) {
-      this._emitUnsupported(usdcBalance)
+      this._emitUnsupported('error', usdcBalance)
       return
     }
 
@@ -501,17 +502,17 @@ export class DepositWatcher {
     // Forget an earlier warning, so a new deposit flow is told again, or no longer.
     if (this._lastEvent?.reason === 'unsupported-wallet') this._lastEvent = null
     const { relayClient, wallet, usdcAddress } = this._deps
-    if (await relayClient.refusesPlainSignature(wallet, usdcAddress) && !this._stopped) this._emitUnsupported(this._lastBalance)
+    if (await relayClient.refusesPlainSignature(wallet, usdcAddress) && !this._stopped) this._emitUnsupported('deferred', this._lastBalance)
   }
 
   /** Emit once per state: the 60s retry (the wallet's code can be removed) would otherwise repeat it forever. */
-  private _emitUnsupported(balance: bigint): void {
+  private _emitUnsupported(phase: 'deferred' | 'error', balance: bigint): void {
     const event = balance > 0n
-      ? { amountBaseUnits: balance.toString(), error: `${UNSUPPORTED_WALLET_MESSAGE} Your USDC is safe in the wallet.` }
-      : { error: `${UNSUPPORTED_WALLET_MESSAGE} Pay from a connected wallet instead.` }
+      ? { amountBaseUnits: balance.toString(), error: `${UNSUPPORTED_WALLET_MESSAGE} Your USDC is safe in the wallet. To add it, connect this same wallet on the payment page, with a little ETH on Base for gas.` }
+      : { error: `${UNSUPPORTED_WALLET_MESSAGE} USDC arrives in the wallet first. You then add it from there, with a little ETH on Base for gas.` }
     const last = this._lastEvent
     if (last?.reason === 'unsupported-wallet' && last.amountBaseUnits === event.amountBaseUnits) return
-    this._emit({ phase: 'error', reason: 'unsupported-wallet', ...event })
+    this._emit({ phase, reason: 'unsupported-wallet', ...event })
   }
 
   /** Emit a deferral once — the 60s retry would otherwise repeat it forever. */

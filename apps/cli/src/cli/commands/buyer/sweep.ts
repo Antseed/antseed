@@ -10,7 +10,6 @@ import {
   requireCryptoConfig,
   formatUsdc,
   parseUsdcToBaseUnits,
-  stuckUsdcHint,
 } from '../../payment-utils.js'
 import { AntseedNode, buildReceiveAuthorization, makeUsdcDomain, peerRelaysSweeps } from '@antseed/node'
 import type { DepositRelayClient, DepositsClient, SweepRequestPayload, SweepReceiptPayload } from '@antseed/node'
@@ -225,8 +224,7 @@ export function registerBuyerSweepCommand(buyerCmd: Command): void {
         const headroom = creditLimit > depositsBalance ? creditLimit - depositsBalance : 0n
         if (unsupported) {
           console.error(chalk.red(`Error: ${UNSUPPORTED_WALLET_MESSAGE}`))
-          const hint = stuckUsdcHint(usdcBalance, headroom)
-          if (hint) console.error(chalk.dim(hint))
+          console.error(chalk.dim('USDC in the wallet is safe. To add it, run `antseed buyer deposit --onchain <usdc>`, with a little ETH on Base for gas.'))
           process.exit(1)
         }
         if (headroom === 0n) {

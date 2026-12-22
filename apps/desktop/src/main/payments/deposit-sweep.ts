@@ -22,7 +22,7 @@ type DepositWatchStatus = {
   amountBaseUnits?: string;
   txHash?: string;
   error?: string;
-  /** Why a 'deferred' sweep is waiting (absent from older daemons), or an 'error' no retry can fix. */
+  /** Why a sweep is not running (absent from older daemons). */
   reason?: 'below-minimum' | 'credit-limit' | 'unsupported-wallet';
   /** below-minimum: the wallet balance a sweep needs, relay fee included. */
   minRequiredBaseUnits?: string;
@@ -59,13 +59,11 @@ let pendingDaemonMode: 'active' | 'background' | null = null;
 function sendDepositWatchStatus(status: DepositWatchStatus): void {
   // Funds arriving at the hot wallet means an in-flight checkout (Fun card /
   // sign-in popup) succeeded — close its windows and bring the app back up
-  // so the user lands on the deposit progress banner.
-  if (status.phase === 'received' || status.phase === 'credited') {
+  // so the user lands on the deposit progress banner. In a wallet the sweep
+  // can't empty, that arrival is an 'error'.
+  if (status.phase === 'received' || status.phase === 'credited' || (status.phase === 'error' && status.reason === 'unsupported-wallet')) {
     if (closeCheckoutWindows()) focusMainWindow();
   }
-  // A checkout opened before the wallet check answered would deliver to a
-  // wallet the sweep can't empty: close it, the deposit view says why.
-  if (status.reason === 'unsupported-wallet' && closeCheckoutWindows()) focusMainWindow();
   getMainWindow()?.webContents.send('deposits:watch-status', status);
 }
 
@@ -149,8 +147,7 @@ async function pollDaemonWatch(): Promise<void> {
     // Anonymous funnel telemetry: only coarse buckets leave the device —
     // never the exact amount, wallet address, or tx hash.
     void getTelemetryService()?.recordDepositCredited(event.amountBaseUnits ?? '0');
-  } else if (event.phase === 'error' && (event.reason !== 'unsupported-wallet' || event.amountBaseUnits)) {
-    // An unsupported wallet without USDC is a warning before paying, not a failed deposit.
+  } else if (event.phase === 'error') {
     void getTelemetryService()?.recordDepositFailed(classifyDepositFailure(event.error ?? ''));
   }
   sendDepositWatchStatus({

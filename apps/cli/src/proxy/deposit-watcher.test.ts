@@ -437,19 +437,20 @@ test('deposit watcher warns once, before any USDC is sent, that the wallet refus
   watcher.promote()
   await waitFor(() => events.length > 0)
   assert.deepEqual(events.map(({ phase, reason, error, amountBaseUnits }) => ({ phase, reason, error, amountBaseUnits })), [{
-    phase: 'error',
+    phase: 'deferred',
     reason: 'unsupported-wallet',
-    error: "This wallet can't use automatic deposits. Pay from a connected wallet instead.",
+    error: "This wallet can't use automatic deposits. USDC arrives in the wallet first. You then add it from there, with a little ETH on Base for gas.",
     amountBaseUnits: undefined,
   }])
 
-  // USDC arrives anyway: nothing is signed or offered, and the retry does not repeat the error.
+  // USDC arrives (a card payment, say): nothing is signed or offered, and the retry does not repeat the error.
   chain.walletBalance = 5_000_000n
   watcher.applyBalance(5_000_000n)
   await waitFor(() => events.length === 3)
   await watcher.sweepNow()
-  assert.deepEqual(events.map((e) => e.phase), ['error', 'received', 'error'])
-  assert.equal(events[2]!.error, "This wallet can't use automatic deposits. Your USDC is safe in the wallet.")
+  assert.deepEqual(events.map((e) => e.phase), ['deferred', 'received', 'error'])
+  assert.equal(events[2]!.reason, 'unsupported-wallet')
+  assert.match(events[2]!.error!, /Your USDC is safe in the wallet\. To add it, connect this same wallet/)
   assert.equal(events[2]!.amountBaseUnits, '5000000')
   assert.equal(dispatched.length, 0)
 
@@ -477,7 +478,17 @@ test('deposit watcher tells a reopened deposit flow again, but not every heartbe
   watcher.promote()
   await waitFor(() => events.length === 2)
 
+  // Reopened with USDC still in the wallet: a reminder, not another arrival (the desktop closes checkouts on those).
+  chain.walletBalance = 5_000_000n
+  watcher.applyBalance(5_000_000n)
+  await waitFor(() => events.length === 4)
+  watcher.promote()
+  await waitFor(() => events.length === 5)
+  assert.deepEqual(events.slice(3).map(({ phase, amountBaseUnits }) => [phase, amountBaseUnits]), [['error', '5000000'], ['deferred', '5000000']])
+
   chain.refusesPlainSignature = false
+  chain.walletBalance = 0n
+  watcher.applyBalance(0n)
   watcher.promote()
   await waitFor(() => watcher.status().lastEvent === null)
 })

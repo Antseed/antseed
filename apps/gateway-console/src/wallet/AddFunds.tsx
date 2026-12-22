@@ -47,7 +47,7 @@ function statusLine(deposit: DepositWatch, baseline: number): StatusLine {
     return { tone: 'error', text: deposit.status === 'buyer-unreachable' ? 'The buyer is not reachable, so deposits are not watched right now.' : 'This wallet is not watched for deposits right now; USDC sent to it is credited once the buyer watches it again.' }
   }
   const event = deposit.event && deposit.event.seq > baseline ? deposit.event : null
-  if (!event || event.phase === 'deferred') return { tone: 'idle', text: 'Waiting for USDC on Base…' }
+  if (!event || event.phase === 'deferred') return { tone: 'idle', text: event?.error ?? 'Waiting for USDC on Base…' }
   const amount = event.amount ? formatUsd(event.amount) : 'USDC'
   if (event.phase === 'received') return { tone: 'busy', text: `Received ${amount}, preparing the deposit…` }
   if (event.phase === 'sweeping') return { tone: 'busy', text: `Depositing ${amount} to the credits…` }

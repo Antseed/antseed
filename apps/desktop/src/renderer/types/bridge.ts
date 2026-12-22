@@ -94,7 +94,7 @@ export type DepositWatchStatus = {
   amountBaseUnits?: string;
   txHash?: string;
   error?: string;
-  /** Why a 'deferred' sweep is waiting (absent from older daemons), or an 'error' no retry can fix. */
+  /** Why a sweep is not running (absent from older daemons). */
   reason?: 'below-minimum' | 'credit-limit' | 'unsupported-wallet';
   /** below-minimum: the wallet balance a sweep needs, relay fee included. */
   minRequiredBaseUnits?: string;

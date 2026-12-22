@@ -12,7 +12,6 @@ import {
   requireCryptoConfig,
   formatUsdc,
   parseUsdcToBaseUnits,
-  stuckUsdcHint,
 } from '../../payment-utils.js'
 import { AntseedNode, peerRelaysSweeps } from '@antseed/node'
 import { standaloneBuyerNodeOptions } from '../../../config/buyer-network.js'
@@ -102,6 +101,14 @@ async function startWebCheckout(config: AntseedConfig, paths: DepositPaths, amou
 
 /** Render a watcher event onto the spinner; returns true when the flow is done. */
 function renderEvent(spinner: Ora, event: DepositWatchEvent): boolean {
+  if (event.reason === 'unsupported-wallet') {
+    // Printed for good: the spinner line is too short for what the user has to do.
+    if (event.amountBaseUnits) {
+      spinner.warn(chalk.yellow(`Received ${formatUsdc(BigInt(event.amountBaseUnits))} USDC. ${event.error} Or run \`antseed buyer deposit --onchain <usdc>\`.`))
+    }
+    spinner.start('Waiting for USDC to arrive (Ctrl+C to stop watching)...')
+    return false
+  }
   switch (event.phase) {
     case 'received':
       spinner.text = `Received ${formatUsdc(BigInt(event.amountBaseUnits ?? '0'))} USDC in the hot wallet — sweeping into deposits...`
@@ -120,9 +127,7 @@ function renderEvent(spinner: Ora, event: DepositWatchEvent): boolean {
       }
       return false
     case 'error':
-      spinner.text = event.reason === 'unsupported-wallet'
-        ? event.error ?? UNSUPPORTED_WALLET_MESSAGE
-        : `${event.error ?? 'Sweep attempt failed'} (retrying automatically)`
+      spinner.text = `${event.error ?? 'Sweep attempt failed'} (retrying automatically)`
       return false
     case 'credited':
       spinner.succeed(chalk.green(
@@ -151,13 +156,15 @@ async function printFinalBalance(config: AntseedConfig, address: string): Promis
  */
 interface WatchContext {
   config: AntseedConfig
+  /** The wallet refuses sweeps: the user adds arriving USDC themselves. */
+  unsupported: boolean
   address: string
   web: WebCheckout | null
   depositsTotal: () => Promise<bigint | null>
   initialTotal: bigint | null
 }
 
-async function makeWatchContext(config: AntseedConfig, paths: DepositPaths, address: string, amountUsdc: string | null): Promise<WatchContext> {
+async function makeWatchContext(config: AntseedConfig, paths: DepositPaths, address: string, amountUsdc: string | null, unsupported: boolean): Promise<WatchContext> {
   const depositsClient = createDepositsClient(config)
   const depositsTotal = async (): Promise<bigint | null> => {
     try {
@@ -168,7 +175,7 @@ async function makeWatchContext(config: AntseedConfig, paths: DepositPaths, addr
     }
   }
   const web = await startWebCheckout(config, paths, amountUsdc)
-  return { config, address, web, depositsTotal, initialTotal: await depositsTotal() }
+  return { config, unsupported, address, web, depositsTotal, initialTotal: await depositsTotal() }
 }
 
 function printWebCheckoutHint(web: WebCheckout | null): void {
@@ -189,42 +196,15 @@ async function checkExternalCompletion(ctx: WatchContext, sweeping: boolean): Pr
   return null
 }
 
-/**
- * The wallet can't use automatic deposits, so its address and QR code are not
- * shown: USDC sent there would stay there. A connected wallet pays straight
- * into the credits.
- */
-async function depositFromConnectedWallet(ctx: WatchContext): Promise<void> {
-  if (!ctx.web) {
-    console.log(chalk.dim(`The payment page could not start: port ${PAYMENTS_PORT} is in use. Close the Antseed app or the other command using it, then retry.`))
-    process.exit(1)
-  }
-  console.log(`  Open: ${chalk.bold(ctx.web.url)}`)
-  console.log(chalk.dim('  (connect MetaMask / Coinbase Wallet / Rabby there — funds go straight into your deposits)'))
-  console.log('')
-  const spinner = ora({ text: 'Waiting for your payment (Ctrl+C to stop)...', discardStdin: false }).start()
-  process.on('SIGINT', () => {
-    spinner.info('Stopped waiting.')
-    process.exit(0)
-  })
-  for (;;) {
-    const message = await checkExternalCompletion(ctx, false)
-    if (message) {
-      spinner.succeed(chalk.green(message))
-      await printFinalBalance(ctx.config, ctx.address)
-      process.exit(0)
-    }
-    await sleep(BALANCE_CHECK_INTERVAL_MS)
-  }
-}
-
 /** Watch through the running buyer daemon's watcher (the normal path). */
 async function watchViaDaemon(ctx: WatchContext, port: number): Promise<void> {
+  // Read first: the watcher can report on this wallet as soon as it is active.
+  let lastSeq = (await daemonDepositsStatus(port))?.status?.lastEvent?.seq ?? 0
   await daemonSetWatchMode(port, 'active')
   // discardStdin would put the TTY in raw mode for the whole (long-lived)
   // watch, which stops the terminal from ever delivering SIGINT on Ctrl+C.
   const spinner = ora({
-    text: 'Waiting for USDC to arrive (Ctrl+C to stop watching — funds sweep automatically either way)...',
+    text: `Waiting for USDC to arrive (Ctrl+C to stop watching${ctx.unsupported ? '' : ' — funds sweep automatically either way'})...`,
     discardStdin: false,
   }).start()
 
@@ -237,7 +217,7 @@ async function watchViaDaemon(ctx: WatchContext, port: number): Promise<void> {
     return daemonSetWatchMode(port, 'background').catch(() => {})
   }
   process.on('SIGINT', () => {
-    spinner.info('Stopped watching. The connection keeps sweeping incoming USDC in the background.')
+    spinner.info(`Stopped watching.${ctx.unsupported ? '' : ' The connection keeps sweeping incoming USDC in the background.'}`)
     // Let the demote request land, but never hang the exit on it.
     setTimeout(() => process.exit(0), 2_000)
     void demote().finally(() => process.exit(0))
@@ -250,9 +230,6 @@ async function watchViaDaemon(ctx: WatchContext, port: number): Promise<void> {
     process.exit(0)
   }
 
-  let lastSeq = 0
-  const initial = await daemonDepositsStatus(port)
-  if (initial?.status?.lastEvent) lastSeq = initial.status.lastEvent.seq
   let lastBalanceCheckAt = 0
 
   for (;;) {
@@ -326,7 +303,7 @@ async function watchStandalone(
 
   process.on('SIGINT', () => {
     watcher.stop()
-    spinner.info('Stopped watching. Funds already sent stay safe in the hot wallet — run `antseed buyer sweep` to deposit them.')
+    spinner.info(`Stopped watching. Funds already sent stay safe in the hot wallet — run \`antseed buyer ${ctx.unsupported ? 'deposit --onchain <usdc>' : 'sweep'}\` to deposit them.`)
     // Let the ephemeral node close cleanly, but never hang the exit on it.
     setTimeout(() => process.exit(0), 2_000)
     void (node ? node.stop().catch(() => {}) : Promise.resolve()).then(() => process.exit(0))
@@ -392,20 +369,8 @@ export async function runDepositAction(cmd: Command, options: DepositCommandOpti
 
     const crypto = requireCryptoConfig(config)
     const { wallet, address } = await loadCryptoContext(globalOpts.dataDir)
-    if (crypto.depositRelayAddress && await createDepositRelayClient(config).refusesPlainSignature(wallet, crypto.usdcContractAddress)) {
-      console.log('')
-      console.log(chalk.yellow(`${UNSUPPORTED_WALLET_MESSAGE} Pay from a connected wallet instead.`))
-      const depositsClient = createDepositsClient(config)
-      const hint = await Promise.all([
-        depositsClient.getUSDCBalance(address),
-        depositsClient.getBuyerBalance(address),
-        depositsClient.getBuyerCreditLimit(address),
-      ]).then(([usdc, deposits, limit]) => stuckUsdcHint(usdc, limit - deposits.available - deposits.reserved), () => null)
-      if (hint) console.log(chalk.dim(hint))
-      console.log('')
-      if (options.watch) await depositFromConnectedWallet(await makeWatchContext(config, paths, address, options.amount ?? null))
-      return
-    }
+    const unsupported = crypto.depositRelayAddress !== undefined
+      && await createDepositRelayClient(config).refusesPlainSignature(wallet, crypto.usdcContractAddress)
     const amountBaseUnits = options.amount ? parseUsdcToBaseUnits(options.amount) : null
     const uri = buildPaymentUri(crypto.usdcContractAddress, crypto.evmChainId, address, amountBaseUnits)
 
@@ -417,7 +382,9 @@ export async function runDepositAction(cmd: Command, options: DepositCommandOpti
     console.log(`  Address: ${chalk.bold(address)}`)
     if (amountBaseUnits) console.log(`  Amount:  ${formatUsdc(amountBaseUnits)} USDC`)
     console.log(chalk.yellow('  Only send USDC on the Base network to this address.'))
-    console.log(chalk.dim('  Incoming USDC is swept into your deposits balance by the relayer network (fixed ~$0.05 fee, no ETH needed).'))
+    console.log(unsupported
+      ? chalk.yellow(`  ${UNSUPPORTED_WALLET_MESSAGE} USDC arrives in the wallet first. You then add it from there with \`antseed buyer deposit --onchain <usdc>\` or on the payment page, with a little ETH on Base for gas.`)
+      : chalk.dim('  Incoming USDC is swept into your deposits balance by the relayer network (fixed ~$0.05 fee, no ETH needed).'))
     console.log('')
 
     if (!crypto.depositRelayAddress) {
@@ -427,12 +394,13 @@ export async function runDepositAction(cmd: Command, options: DepositCommandOpti
     }
 
     if (!options.watch) {
+      if (unsupported) return
       console.log(chalk.dim('Not watching (--no-watch). A running buyer connection sweeps incoming USDC automatically;'))
       console.log(chalk.dim('without one, run `antseed buyer sweep` once the funds arrive.'))
       return
     }
 
-    const ctx = await makeWatchContext(config, paths, address, options.amount ?? null)
+    const ctx = await makeWatchContext(config, paths, address, options.amount ?? null, unsupported)
     printWebCheckoutHint(ctx.web)
 
     const proxyPort = config.buyer.proxyPort
