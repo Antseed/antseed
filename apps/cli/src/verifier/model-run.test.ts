@@ -650,6 +650,15 @@ test('target eligibility skips colony pool worker-encrypted routes while keeping
   assert.deepEqual(auditableSellers([mixed], ['gpt-5.6-sol'], targetPolicy), [])
   assert.deepEqual(auditableSellers([mixed], ['plain-model'], targetPolicy), [{ peerId: mixed.peerId, service: 'plain-model' }])
 
+  // The ordinary provider may list the service only in the protocol matrix, at its default price: the buyer sends plaintext.
+  const matrixOnly = {
+    ...mixed,
+    providers: ['openai', 'colony-pool'],
+    providerPricing: { ...mixed.providerPricing, openai: { defaults: offer, services: {} } },
+    providerServiceApiProtocols: { openai: { services: { 'gpt-5.6-sol': ['openai-chat-completions' as const] } } },
+  }
+  assert.equal(classifyVerificationTarget(matrixOnly, 'gpt-5.6-sol', targetPolicy).eligible, true)
+
   // Announcing WORKER_E2E_CAPABILITY without the provider-scoped cap on an ordinary provider still takes plaintext traffic, so it stays audited.
   const spoofedPlaintext = peer({
     peerId: '44'.repeat(20) as PeerId,
