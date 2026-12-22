@@ -7,10 +7,11 @@ import { serviceHash } from '@antseed/node/payments'
 import { acquirePidFileLock, LockHeldError } from './atomic-files.js'
 import { readVerifierStatus, writeVerifierRunManifest, writeVerifierStatus, type VerifierRunManifestV1, type VerifierStatusV1 } from './audit-artifacts.js'
 import {
-  addModelAuditProblems, ChainUnreadableError, epochHealth, healthMessage, isAuditorCausedUndecided, isRpcError, minConfirmationDeadlineSeconds,
+  addModelAuditProblems, ChainUnreadableError, clearSubmittedModels, epochHealth, healthMessage, isAuditorCausedUndecided, isRpcError, minConfirmationDeadlineSeconds,
   readVerifierHealth, readVerifierHealthFile, recordFailedRunStatus, recordRunHealth, recordStepExit, recordSubmitHealth, recordWatchProgress,
   runAuditProblems, updateVerifierHealth, verifierHealthPath, verifierRunLockPath, type RunAuditProblems,
 } from './health.js'
+import { recordSubmittedRuns } from './epoch-submission-record.js'
 import { ReferenceEndpointError } from './model-reference.js'
 import { PreRunError } from './pre-run-checks.js'
 
@@ -491,4 +492,26 @@ test('minConfirmationDeadlineSeconds picks the soonest target deadline matching 
     5_000,
     'ignores unconfigured service reports for the same model and seller',
   )
+})
+
+test('a submit that records no health of its own clears the models it sent, but only once every run is covered', async () => {
+  const manifest = (runId: string) => ({
+    version: 1, kind: 'antseed-verifier-run-manifest', runId, state: 'completed', epoch: '7', epochSource: 'onchain',
+    startedAt: '2026-11-01T10:00:00.000Z', completedAt: '2026-11-01T11:00:00.000Z', models: [], modelOrder: [],
+  }) as unknown as VerifierRunManifestV1
+  const [first, second] = [`0x${'a'.repeat(64)}`, `0x${'b'.repeat(64)}`]
+  const pending = async () => (await readVerifierHealth(dir))!.epoch!.unsubmittedModels
+  await writeVerifierRunManifest(dir, manifest(first))
+  await writeVerifierRunManifest(dir, manifest(second))
+  await updateVerifierHealth(dir, () => ({ epoch: epochHealth(undefined, { epoch: '7', endsAt: 1_000, unsubmittedModels: ['model-a', 'model-b'] }) }))
+
+  await recordSubmittedRuns(dir, '7', [first])
+  await clearSubmittedModels(dir, '7', ['model-a', 'model-b'])
+  assert.deepEqual(await pending(), ['model-a', 'model-b'], 'another run is still unsent')
+
+  await recordSubmittedRuns(dir, '7', [second])
+  await clearSubmittedModels(dir, '6', ['model-a', 'model-b'])
+  assert.deepEqual(await pending(), ['model-a', 'model-b'], 'another epoch changes nothing')
+  await clearSubmittedModels(dir, '7', ['model-a'])
+  assert.deepEqual(await pending(), ['model-b'], 'a model audited during the submit stays listed')
 })

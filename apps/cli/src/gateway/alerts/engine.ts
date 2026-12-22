@@ -427,11 +427,7 @@ export class GatewayAlerts {
   /** Delivers `event` about `incidents` to each destination; it supersedes what was sent about them before. */
   private _dispatch(destinations: AlertDestinationRecord[], event: AlertEvent, incidents: string[]): void {
     if (destinations.length === 0) return
-    const dispatch: Dispatch = {
-      keys: incidents.map((incident) => incidentKey(event.workspace.id, incident)),
-      current: true,
-      pending: destinations.length,
-    }
+    const dispatch: Dispatch = { keys: incidents.map((incident) => incidentKey(event.workspace.id, incident)), current: true, pending: destinations.length }
     for (const key of dispatch.keys) {
       const previous = this._dispatches.get(key)
       if (previous) previous.current = false

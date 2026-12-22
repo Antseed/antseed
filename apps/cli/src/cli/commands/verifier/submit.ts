@@ -52,7 +52,7 @@ import { keystoreAddress, resolveAuditorAddress, resolveAuditorSigner, type Audi
 import { writeEpochOverview } from '../../../verifier/epoch-overview.js'
 import { heldForConfirmationRecheck, loadEpochState, writeEpochSubmissionManifest } from '../../../verifier/epoch-plan.js'
 import {
-  ChainUnreadableError, minConfirmationDeadlineSeconds, readVerifierHealth, recordSubmitHealth, VERIFIER_WATCH_ENV, verifierEvidenceDir, verifierRunLockPath,
+  ChainUnreadableError, clearSubmittedModels, minConfirmationDeadlineSeconds, readVerifierHealth, recordSubmitHealth, VERIFIER_WATCH_ENV, verifierEvidenceDir, verifierRunLockPath,
   warnUnsentPreviousEpoch as discoverUnsentPreviousEpoch,
   type SubmitErrorStage, type SubmitReport, type SubmitStageError, type VerifierHealthV1,
 } from '../../../verifier/health.js'
@@ -814,7 +814,10 @@ function withSubmitHealth(
     try {
       const config = await loadConfig(globalOptions.config)
       evidenceDir = verifierEvidenceDir(config.verifier, globalOptions.dataDir)
+      const outOfScope = report.skipped === true && !options.dryRun && !options.publishOnly
+      const before = outOfScope ? (await readVerifierHealth(evidenceDir))?.epoch : undefined
       await submit(options, { globalOptions, config, evidenceDir, report })
+      if (before) await clearSubmittedModels(evidenceDir, before.epoch, before.unsubmittedModels)
     } catch (error) {
       recordSubmitCatch(report, error)
       throw error

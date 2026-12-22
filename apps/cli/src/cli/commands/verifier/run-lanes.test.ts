@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import nodeModule from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -57,6 +57,7 @@ registerHooks({
 const { setAuditedModelsForTesting } = await import('../../../verifier/audited-models.js')
 const { registerVerifierRunCommand, runVerifierRound, updateRetryGiveUps } = await import('./run.js')
 const { isRpcError, readVerifierHealth, recordSubmitHealth } = await import('../../../verifier/health.js')
+const { unsentEpochRuns } = await import('../../../verifier/epoch-submission-record.js')
 const { checkVerifier } = await import('../../../gateway/alerts/verifier.js')
 const { registerVerifierSubmitCommand } = await import('./submit.js')
 const { readVerifierStatus } = await import('../../../verifier/audit-artifacts.js')
@@ -1786,6 +1787,34 @@ test('a submit with no run to send keeps an earlier submit\'s failure and balanc
   const health = (await readVerifierHealth(scenario.evidenceDir))!
   assert.equal(health.epoch!.epoch, EPOCH, 'this submit did run')
   assert.deepEqual([health.submit!.kind, health.submit!.ethBalanceWei, health.submit!.auditorAddress], ['failed', '1', AUDITOR])
+}))
+
+test('a run of watch --no-submit reports the previous epoch\'s unsubmitted results, once', async () => withScenario(async (scenario) => {
+  scenario.assigned = true
+  scenario.snapshots = [snapshot([seller('aa'.repeat(20), ['model-a'])])]
+  scenario.questionSets = new Set(['model-a'])
+  const lostEpoch = (BigInt(scenario.window.epoch) - 1n).toString()
+  const runId = `0x${'e'.repeat(64)}`
+  await mkdir(join(scenario.evidenceDir, 'runs'), { recursive: true })
+  await writeFile(join(scenario.evidenceDir, 'runs', `${runId}.json`), JSON.stringify({
+    version: 1, kind: 'antseed-verifier-run-manifest', runId, state: 'completed', epoch: lostEpoch, epochSource: 'onchain',
+    startedAt: '2026-01-01T00:00:00.000Z', completedAt: '2026-01-01T01:00:00.000Z', models: [], modelOrder: [],
+  }))
+  const lost = async () => (await readVerifierHealth(scenario.evidenceDir))?.submit?.unsentPreviousEpoch ?? null
+
+  const previous = process.env['ANTSEED_VERIFIER_WATCH']
+  try {
+    process.env['ANTSEED_VERIFIER_WATCH'] = '1'
+    await scenario.run({ confirm: true })
+    assert.equal(await lost(), null, 'a watch that submits leaves it to its submit step')
+    process.env['ANTSEED_VERIFIER_WATCH'] = 'no-submit'
+    await scenario.run({ confirm: true })
+    assert.equal((await lost())?.epoch, lostEpoch)
+  } finally {
+    if (previous === undefined) delete process.env['ANTSEED_VERIFIER_WATCH']
+    else process.env['ANTSEED_VERIFIER_WATCH'] = previous
+  }
+  assert.equal(await unsentEpochRuns(scenario.evidenceDir, lostEpoch), null, 'marked as reported')
 }))
 
 test('an audit-only run records newly completed submittable models so deadline alerts fire without submit', async () => withScenario(async (scenario) => {

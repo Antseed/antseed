@@ -576,6 +576,19 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
   }, now)
 }
 
+/**
+ * After a submit that records no health of its own (`--run-id`, `--keystore`): drops `models`, the ones listed before
+ * it, once the epoch's submission record covers every run, so what it sent is not still reported as unsubmitted.
+ */
+export async function clearSubmittedModels(evidenceDir: string, epoch: string, models: readonly string[]): Promise<void> {
+  if (models.length === 0) return
+  const covered = await unsentEpochRuns(evidenceDir, epoch).then((unsent) => unsent === null, () => false)
+  if (!covered) return
+  await updateVerifierHealth(evidenceDir, (current) => (current.epoch?.epoch === epoch ? {
+    epoch: { ...current.epoch, unsubmittedModels: current.epoch.unsubmittedModels.filter((model) => !models.includes(model)) },
+  } : null))
+}
+
 // ── watch ───────────────────────────────────────────────────────────────
 
 /** Records a step of `watch` that exited with an error without recording its own outcome, e.g. a crash. */
