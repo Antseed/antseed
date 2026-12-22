@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   PeerAttributionTracker,
   CORROBORATION_WINDOW_MS,
+  CORRELATION_SUPPRESSION_MS,
   CORRELATION_WINDOW_MS,
   HEARTBEAT_MS,
   SUSPEND_JUMP_MS,
@@ -66,6 +67,33 @@ test('sellers that answer with an error are not read as a buyer-side outage', ()
     )
   }
   assert.equal(tracker.isBuyerHealthy(3_000), true)
+})
+
+test('a seller answering with an error does not renew a buyer-side outage', () => {
+  const tracker = new PeerAttributionTracker()
+  const start = 1_000_000
+  for (const [index, peerId] of [A, B, C].entries()) {
+    tracker.classify({ peerId, reasonEscalates: true, now: start + index * 1_000 })
+  }
+  const { suppressedUntil } = tracker.snapshot(start + 2_000)
+  assert.equal(suppressedUntil, start + 2_000 + CORRELATION_SUPPRESSION_MS)
+
+  tracker.recordSuccess('peer-z', start + 30_000)
+  const answered = tracker.classify({ peerId: D, reasonEscalates: true, fault: 'peer', now: start + 55_000 })
+  assert.deepEqual(answered.rollbackPeerIds, [])
+  assert.equal(tracker.snapshot(start + 55_000).suppressedUntil, suppressedUntil)
+  assert.equal(tracker.isBuyerHealthy(start + 65_000), true)
+})
+
+test('two sellers answering with an error and one timing out are not a buyer-side outage', () => {
+  const tracker = new PeerAttributionTracker()
+  tracker.recordSuccess(D, 1_000_000)
+  tracker.classify({ peerId: A, reasonEscalates: true, fault: 'peer', now: 1_001_000 })
+  tracker.classify({ peerId: B, reasonEscalates: true, fault: 'peer', now: 1_002_000 })
+  assert.deepEqual(
+    tracker.classify({ peerId: C, reasonEscalates: true, now: 1_003_000 }),
+    { verdict: { escalate: true }, rollbackPeerIds: [] },
+  )
 })
 
 test('repeated failures on a single peer do not trip correlation suppression', () => {

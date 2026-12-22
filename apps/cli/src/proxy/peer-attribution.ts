@@ -131,9 +131,10 @@ export class PeerAttributionTracker {
 
     // Gate 1b: several distinct peers failing at once means the common factor
     // is us. Trip suppression and undo what this outage already recorded. A
-    // failure known to be the seller's is no sign of an outage on our side.
+    // failure known to be the seller's is no sign of an outage on our side: it
+    // neither counts towards one nor renews one.
     const distinctPeers = new Set(this._recentFailures.filter((f) => !f.buyerOnline).map((f) => f.peerId))
-    if (distinctPeers.size >= CORRELATED_DISTINCT_PEERS) {
+    if (fault !== 'peer' && distinctPeers.size >= CORRELATED_DISTINCT_PEERS) {
       this._suppressedUntil = now + CORRELATION_SUPPRESSION_MS
       this._lastSuppressedBy = 'correlated-failure'
       return {
