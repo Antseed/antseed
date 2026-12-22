@@ -824,6 +824,43 @@ test('start() reports discovery until the node\'s first sweep ends', async (t) =
   assert.equal(await status(), false)
 })
 
+test('with no seller found and signed metadata dropped for its timestamp, the no-seller error and status hint at the clock', async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'antseed-clock-hint-'))
+  let clockSkewSuspected = true
+  const node = {
+    router: null,
+    buyerIdentities: () => [],
+    startBackgroundPeerDiscoverySweep: () => {},
+    get peerDiscoverySweep() { return null },
+    get discoveryClockSkewSuspected() { return clockSkewSuspected },
+    discoverPeers: async () => [],
+  }
+  const proxy = new BuyerProxy({ port: 0, dataDir, node: node as any, backgroundRefreshIntervalMs: 60_000 })
+  t.after(async () => {
+    await proxy.stop()
+    await rm(dataDir, { recursive: true, force: true })
+  })
+  await proxy.start()
+  const { port } = (proxy as any)._server.address() as AddressInfo
+  const ask = () => fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] }),
+  })
+  const status = async () => ((await (await fetch(`http://127.0.0.1:${port}/_antseed/status`)).json()) as any).clockSkewSuspected
+
+  const res = await ask()
+  assert.equal(res.status, 502)
+  assert.match(await res.text(), /No sellers available on the network\. Is a seeder running\? .*check that system time is synchronized\./)
+  assert.equal(await status(), true)
+
+  clockSkewSuspected = false
+  const plain = await ask()
+  assert.equal(plain.status, 502)
+  assert.equal(await plain.text(), 'No sellers available on the network. Is a seeder running?')
+  assert.equal(await status(), false)
+})
+
 test('the buyer\'s own limits are judged once, by its router, not again by a gateway policy', async (t) => {
   // The router plugin (fake: allows everyone) is where buyer.minPeerReputation
   // is enforced; a gateway policy must not re-apply it with other inputs.

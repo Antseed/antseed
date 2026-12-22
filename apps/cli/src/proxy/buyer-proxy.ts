@@ -844,6 +844,9 @@ const INITIAL_DISCOVERY_REQUEST_WAIT_MS = 10_000
 const INITIAL_DISCOVERY_POLL_MS = 500
 const INITIAL_DISCOVERY_RETRY_AFTER_SECONDS = 5
 export const DISCOVERY_IN_PROGRESS_CODE = 'discovery_in_progress'
+/** Added to the no-seller error when discovery dropped signed seller metadata only for its timestamp. */
+export const DISCOVERY_CLOCK_HINT = 'Discovery rejected signed seller announcements only for their timestamps. '
+  + "A clock that is off, on this machine or on the sellers', can cause this: check that system time is synchronized."
 
 /**
  * Statuses that prove the peer is alive and serving. Any response short of a
@@ -3668,6 +3671,11 @@ export class BuyerProxy {
     return this._cachedPeers
   }
 
+  /** Discovery found no one but dropped validly signed seller metadata only for its timestamp. */
+  private _discoveryClockSkewSuspected(): boolean {
+    return this._node.discoveryClockSkewSuspected === true
+  }
+
   private _discoveryInProgressFailure(requestedService: string | null): DispatchFailure {
     const seconds = Math.max(1, Math.round((Date.now() - this._startedAtMs) / 1000))
     const what = requestedService ? `no usable seller of "${requestedService}" found yet` : 'no sellers found yet'
@@ -3779,6 +3787,7 @@ export class BuyerProxy {
         startedAt: this._startedAtMs,
         uptimeMs: this._startedAtMs > 0 ? Date.now() - this._startedAtMs : 0,
         discovering: this._initialDiscoveryRunning(),
+        clockSkewSuspected: this._discoveryClockSkewSuspected(),
       }))
       return
     }
@@ -5446,7 +5455,8 @@ export class BuyerProxy {
         return this._discoveryInProgressFailure(null)
       }
       log('No sellers available')
-      return dispatchFailure(502, { 'content-type': 'text/plain' }, 'No sellers available on the network. Is a seeder running?')
+      const clockHint = this._discoveryClockSkewSuspected() ? ` ${DISCOVERY_CLOCK_HINT}` : ''
+      return dispatchFailure(502, { 'content-type': 'text/plain' }, `No sellers available on the network. Is a seeder running?${clockHint}`)
     }
 
     if (!explicitPeerId && requestedService) {
