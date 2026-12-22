@@ -6,6 +6,29 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-22 — CLI 0.1.286, Node 0.2.208
+
+### Packages
+
+- `@antseed/antseed-verifier@0.1.15`
+- `@antseed/api-adapter@0.1.79`
+- `@antseed/buyer-core@0.1.69`
+- `@antseed/connected-apps@0.1.21`
+- `@antseed/node@0.2.208`
+- `@antseed/protocol@0.1.27`
+- `@antseed/web-sdk@0.1.63`
+- `@antseed/provider-alibaba-video@0.1.28`
+- `@antseed/provider-colony-pool@0.1.6`
+- `@antseed/provider-fal-image@0.1.24`
+- `@antseed/provider-fal-video@0.1.40`
+- `@antseed/provider-runware-image@0.1.10`
+- `@antseed/provider-runware-video@0.1.9`
+- `@antseed/provider-venice-video@0.1.41`
+- `@antseed/ants@0.1.94`
+- `@antseed/cli@0.1.286`
+- `@antseed/payments@0.1.135`
+- `@antseed/relay@0.1.3`
+
 ### Added
 
 - Contracts deployment: migration M005 (`pnpm contracts:deploy -- M005 --network <network> --dry-run`, then `--broadcast`) deploys the AIP-7 `AntseedStakeBackedUsagePolicy` and sets `pointsPerAnts` and `buyerBpsAboveCap` (both required). It does not register the policy: the points policy registry owner appends it as the last modifier, a manual step, and it must stay last when other modifiers are added or replaced. The M005 README gives the Safe batches.
