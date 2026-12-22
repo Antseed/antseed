@@ -500,4 +500,15 @@ export const MIGRATIONS: readonly string[] = [
   // recorded before are rolled up in the background (see `backfillStatementRollup`); until that is
   // done, statements read the ledger as before.
   statementRollupMigrationSql(),
+  // x402 payments for requests sold without an API key. `transaction_id` is unique because one ledger
+  // transaction buys one request, whatever header the payment comes in.
+  `
+  CREATE TABLE request_payments (
+    id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    transaction_id TEXT UNIQUE,
+    receipt TEXT,
+    created_at INTEGER NOT NULL
+  );
+  `,
 ]

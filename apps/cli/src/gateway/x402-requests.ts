@@ -1,12 +1,20 @@
+import { createHash } from 'node:crypto'
 import type http from 'node:http'
 import { readFileSync } from 'node:fs'
 import { z } from 'zod'
 import { errorMessage } from './errors.js'
 import { parseUsdToUsdc } from './money.js'
+import type { GatewayStore } from './store.js'
 import { X402Facilitator, decodeHeaderJson, type PaymentPayload, type PaymentRequirements, type SettlementResponse } from './x402.js'
 
 /** Canton tokens have 10 decimals, USD amounts here 6. */
 const CANTON_UNITS_PER_USDC_UNIT = 10_000
+/** Payments checked at once: a slow facilitator must not pile up requests that are not paid yet. */
+const MAX_CHECKS = 32
+/** The answer of a facilitator that remembers settling the payment before. */
+const ALREADY_SETTLED = 'invalid_exact_canton_payment_already_settled'
+/** The refusal of a payment whose ledger transaction has bought a request. */
+const DUPLICATE = { success: false, errorReason: 'duplicate_settlement' }
 
 const ConfigSchema = z.strictObject({
   /** The API key sold requests run under: its spend limits and routing policy apply. */
@@ -17,7 +25,7 @@ const ConfigSchema = z.strictObject({
   /** A US dollar token, taken at one dollar. */
   token: z.strictObject({ id: z.string(), admin: z.string() }),
   /** US dollars per request, by model. */
-  prices: z.record(z.string().regex(/^[^@]+$/, 'must be a model name'), z.string().transform(parseUsdToUsdc)),
+  prices: z.record(z.string().regex(/^[^@\s]+$/), z.string().transform(parseUsdToUsdc)),
   maxInputBytes: z.int().positive(),
   maxOutputTokens: z.int().positive(),
 })
@@ -45,19 +53,28 @@ function soldRequest({ prices, maxOutputTokens }: X402RequestsConfig) {
   })
 }
 
+/** The payment a request came with, if any, and what it has to pay. */
+export interface RequestPayment {
+  id: string
+  model: string
+  signature: string
+  requirements: PaymentRequirements
+}
+
 /**
  * Chat completions sold to clients without an API key, paid with x402 on Canton: the `exact`
  * scheme in its `upfront` flow, settled before the request goes to a seller.
  * See https://github.com/x402-foundation/x402/blob/main/specs/schemes/exact/scheme_exact_canton.md
  */
 export class X402Requests {
-  /** Settled payments whose request failed, by amount and PAYMENT-SIGNATURE. Each buys another try. */
-  private readonly _unused = new Map<string, SettlementResponse>()
+  /** Payments being settled, or whose request is being answered: two requests never share one. */
+  private readonly _inUse = new Set<string>()
+  private _checks = 0
   private readonly _facilitator: X402Facilitator
   private readonly _request: ReturnType<typeof soldRequest>
   private _facilitatorExtra: Record<string, unknown> | null = null
 
-  constructor(readonly config: X402RequestsConfig) {
+  constructor(readonly config: X402RequestsConfig, private readonly _store: GatewayStore) {
     this._facilitator = new X402Facilitator({ url: config.facilitator })
     this._request = soldRequest(config)
   }
@@ -71,11 +88,11 @@ export class X402Requests {
     return error ? error.issues.map(({ path, message }) => [...path, message].join(': ')).join('; ') : null
   }
 
-  async requirements(model: string): Promise<PaymentRequirements> {
+  async payment(model: string, signature: string): Promise<RequestPayment> {
     const { network, payTo, token, prices } = this.config
     this._facilitatorExtra ??= await this._facilitator.supportedExtra(network)
     const { feePayer, synchronizerId } = this._facilitatorExtra
-    return {
+    const requirements: PaymentRequirements = {
       scheme: 'exact',
       network,
       amount: String(prices[model]! * CANTON_UNITS_PER_USDC_UNIT),
@@ -84,27 +101,63 @@ export class X402Requests {
       maxTimeoutSeconds: 60,
       extra: { assetTransferMethod: 'transfer-factory', paymentFlow: 'upfront', feePayer, synchronizerId, instrumentId: token, executeBeforeSeconds: 120 },
     }
+    return { id: createHash('sha256').update(`${requirements.amount} ${signature}`).digest('hex'), model, signature, requirements }
   }
 
-  /** Settles a payment, once. Throws when its outcome is not known: the client may have paid. */
-  async settle(signature: string, requirements: PaymentRequirements): Promise<SettlementResponse> {
-    const id = `${requirements.amount} ${signature}`
-    const unused = this._unused.get(id)
-    if (unused) {
-      this._unused.delete(id)
-      return unused
+  /** What is wrong with a payment, or null. It is not settled yet. */
+  async check({ id, signature, requirements }: RequestPayment): Promise<string | null> {
+    if (!signature) return 'PAYMENT-SIGNATURE header is required'
+    // It passed before it was sent to be settled, and by now it may have settled or expired.
+    if (this._store.requestPayment(id)) return null
+    const payload = decodeHeaderJson<PaymentPayload<unknown>>(signature)
+    if (!payload) return 'invalid_payload'
+    if (this._checks >= MAX_CHECKS) throw new Error('too many payments are being checked')
+    this._checks += 1
+    try {
+      const { isValid, invalidReason } = await this._facilitator.verify(payload, requirements)
+      if (typeof isValid !== 'boolean') throw new Error('the facilitator did not check the payment')
+      return isValid ? null : invalidReason ?? 'invalid_payload'
+    } finally {
+      this._checks -= 1
     }
-    const payment = decodeHeaderJson<PaymentPayload>(signature)
-    if (!payment) return { success: false, errorReason: 'invalid_payload', transaction: '', network: requirements.network, payer: '' }
-    const settlement = await this._facilitator.settle(payment, requirements)
-    if (typeof settlement.success !== 'boolean' || settlement.errorReason === 'settlement_pending') {
-      throw new Error(settlement.errorReason ?? 'the facilitator gave no outcome')
-    }
-    return settlement
   }
 
-  /** Lets a settled payment buy another try. */
-  giveBack(signature: string, requirements: PaymentRequirements, settlement: SettlementResponse): void {
-    this._unused.set(`${requirements.amount} ${signature}`, settlement)
+  /**
+   * Settles a checked payment and keeps it for one request, until `finish`.
+   * Throws when its outcome is not known: the client may have paid.
+   */
+  async settle(payment: RequestPayment): Promise<SettlementResponse> {
+    if (this._inUse.has(payment.id)) throw new Error('the payment is in use')
+    this._inUse.add(payment.id)
+    let settled = false
+    try {
+      const settlement = await this._settle(payment)
+      settled = settlement.success
+      return settlement
+    } finally {
+      if (!settled) this._inUse.delete(payment.id)
+    }
+  }
+
+  /** Ends the use of a settled payment. One whose request was not answered buys another try, also after a restart. */
+  finish({ id }: RequestPayment, answered: boolean): void {
+    if (answered) this._store.useRequestPayment(id)
+    this._inUse.delete(id)
+  }
+
+  private async _settle({ id, signature, requirements }: RequestPayment): Promise<SettlementResponse> {
+    const known = this._store.requestPayment(id)
+    if (known?.state === 'settled') return known.receipt
+    if (known?.state === 'used') return { ...known.receipt, ...DUPLICATE }
+    if (!known) this._store.addRequestPayment(id)
+    const answer = await this._facilitator.settle(decodeHeaderJson<PaymentPayload<unknown>>(signature)!, requirements)
+    if (typeof answer.success !== 'boolean' || answer.errorReason === 'settlement_pending') throw new Error(answer.errorReason ?? 'the facilitator gave no outcome')
+    // `known`: this gateway sent the payment before, and the facilitator's answer got lost.
+    if (answer.success || (known && answer.errorReason === ALREADY_SETTLED)) {
+      const receipt = { ...answer, success: true, errorReason: undefined }
+      if (this._store.settleRequestPayment(id, receipt)) return receipt
+    }
+    this._store.deleteRequestPayment(id)
+    return answer.success ? { ...answer, ...DUPLICATE } : answer
   }
 }

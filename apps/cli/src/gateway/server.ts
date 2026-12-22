@@ -39,7 +39,7 @@ import {
   type X402Asset,
   type X402Facilitator,
 } from './x402.js'
-import type { X402Requests } from './x402-requests.js'
+import type { RequestPayment, X402Requests } from './x402-requests.js'
 import type { ApiKeyRecord, GatewayStore, PresetRecord, RequestError, RequestRouter } from './store.js'
 import { GATEWAY_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
@@ -84,7 +84,7 @@ const HOP_BY_HOP = new Set([
  */
 const MAX_BODY_BYTES = 64 * 1024 * 1024
 /** The path sold to clients without an API key (see x402-requests.ts). */
-const SOLD_PATH = '/v1/chat/completions'
+const CHAT_COMPLETIONS_PATH = '/v1/chat/completions'
 /** A payment on Canton is a header of up to 16 KiB, which is Node's default limit for all headers together. */
 const MAX_SOLD_HEADER_BYTES = 32 * 1024
 /** How much of a failed response is read for its error code and message. */
@@ -132,7 +132,7 @@ const ALLOWED_ROUTES: ReadonlyArray<{ method: string; prefix: string; paid: bool
   { method: 'GET', prefix: MODELS_PATH, paid: false },
   { method: 'POST', prefix: '/v1/messages', paid: true },
   { method: 'POST', prefix: '/v1/messages/count_tokens', paid: false },
-  { method: 'POST', prefix: '/v1/chat/completions', paid: true },
+  { method: 'POST', prefix: CHAT_COMPLETIONS_PATH, paid: true },
   { method: 'POST', prefix: '/v1/responses', paid: true },
   { method: 'POST', prefix: '/v1/images/generations', paid: true },
   { method: 'POST', prefix: '/v1/images/edits', paid: true },
@@ -454,10 +454,11 @@ export class GatewayServer {
       sendError(res, 404, 'invalid_request_error', 'not_found', 'Not found')
       return
     }
+    const requestKey = this._requestKey(req)
     // A request that names no API key can be bought; one with a wrong key is still refused.
-    const keyless = !req.headers.authorization && !this._requestKey(req)
-    const sales = keyless && route.prefix === SOLD_PATH ? this._options.x402Requests : null
-    const authenticated = this._authenticate(req, res, `${method} ${path}`, sales?.config.keyId)
+    const keyless = !req.headers.authorization && !requestKey
+    const sales = keyless && route.prefix === CHAT_COMPLETIONS_PATH ? this._options.x402Requests : null
+    const authenticated = this._authenticate(res, `${method} ${path}`, sales ? this._options.store.getKey(sales.config.keyId) : requestKey)
     if (!authenticated) return
     const { key, context } = authenticated
 
@@ -531,6 +532,9 @@ export class GatewayServer {
       resumed.resume(res)
       return
     }
+    // Before admission, so that a request without a valid payment holds none of the key's budget.
+    const payment = sales ? await this._checkPayment(req, res, sales, model!) : null
+    if (sales && !payment) return
     // Any request carrying a free-only policy (inference, video creates, or model discovery)
     // must reach a buyer verified on the forwarding socket to advertise `free-only-routing`.
     // Only non-video paid routes skip budget admission once bound; video stays accounted.
@@ -562,7 +566,7 @@ export class GatewayServer {
         return
       }
       const { tag } = admission
-      if (sales && !await this._takePayment(req, res, sales, model!)) {
+      if (sales && payment && !await this._settlePayment(req, res, sales, payment)) {
         this._options.accounting.cancelAdmission(tag)
         return
       }
@@ -614,10 +618,9 @@ export class GatewayServer {
     }
   }
 
-  /** The request's active API key (`keyId` when it is sold) and who it is accounted to; answers 401 itself otherwise. */
-  private _authenticate(req: http.IncomingMessage, res: http.ServerResponse, requestLine: string, keyId?: string): { key: ApiKeyRecord; context: KeyContext } | null {
+  /** `key` when it is active, and who it is accounted to; answers 401 itself otherwise. */
+  private _authenticate(res: http.ServerResponse, requestLine: string, key: ApiKeyRecord | null): { key: ApiKeyRecord; context: KeyContext } | null {
     const store = this._options.store
-    const key = keyId ? store.getKey(keyId) : this._requestKey(req)
     if (!key || key.status !== 'active') {
       this._log(`gateway rejected authentication: ${requestLine}`)
       if (key) sendUnauthorized(res, 'key_revoked', 'API key has been revoked')
@@ -1059,8 +1062,9 @@ export class GatewayServer {
           headers,
           ...(request.buyerAgent ? { agent: request.buyerAgent } : {}),
         }, (upstreamRes) => {
+          const upstreamStatus = upstreamRes.statusCode ?? 502
           // A sold request is paid for: a 402 here is about the gateway's credits, not its client's.
-          const status = request.sold && upstreamRes.statusCode === 402 ? 503 : upstreamRes.statusCode ?? 502
+          const status = request.sold && upstreamStatus === 402 ? 503 : upstreamStatus
           const buyerRequestId = firstHeader(upstreamRes.headers['x-antseed-request-id']) || null
           sellerPeerId = firstHeader(upstreamRes.headers['x-antseed-peer-id']).slice(0, 200) || null
           servedModel = firstHeader(upstreamRes.headers['x-antseed-service']).slice(0, 200) || null
@@ -1147,7 +1151,7 @@ export class GatewayServer {
           }
           // The buyer's out-of-credits answer names the desktop app and the CLI; here the funds are the workspace's.
           // Only a small body can be that answer; a larger one streams through unchanged, with backpressure.
-          if (upstreamRes.statusCode === 402 && contentType.startsWith('application/json')) {
+          if (upstreamStatus === 402 && contentType.startsWith('application/json')) {
             const chunks: Buffer[] = []
             let buffered = 0
             let passThrough = false
@@ -1322,34 +1326,56 @@ export class GatewayServer {
     }
   }
 
-  /**
-   * Settles the x402 payment of a sold request. False when the client was answered instead: 402 asks
-   * for a payment, 503 means that the outcome of the one it sent is not known.
-   */
-  private async _takePayment(req: http.IncomingMessage, res: http.ServerResponse, sales: X402Requests, model: string): Promise<boolean> {
-    const signature = firstHeader(req.headers[PAYMENT_SIGNATURE_HEADER])
+  /** The x402 payment of a sold request, checked but not settled. Null when the client was answered instead. */
+  private async _checkPayment(req: http.IncomingMessage, res: http.ServerResponse, sales: X402Requests, model: string): Promise<RequestPayment | null> {
     try {
-      const requirements = await sales.requirements(model)
-      const settlement = signature ? await sales.settle(signature, requirements) : null
-      if (settlement) res.setHeader(PAYMENT_RESPONSE_HEADER, encodeHeaderJson(settlement))
-      if (!settlement?.success) {
-        sendPaymentRequired(req, res, SOLD_PATH, `One ${model} request`, requirements, settlement?.errorReason ?? 'PAYMENT-SIGNATURE header is required')
+      const payment = await sales.payment(model, firstHeader(req.headers[PAYMENT_SIGNATURE_HEADER]))
+      const problem = await sales.check(payment)
+      if (!problem) return payment
+      sendPaymentRequired(req, res, CHAT_COMPLETIONS_PATH, `One ${model} request`, payment.requirements, problem)
+    } catch (error) {
+      this._sendPaymentUnavailable(res, error)
+    }
+    return null
+  }
+
+  /**
+   * Settles the payment of a sold request. False when the client was answered instead: 402 asks for
+   * another payment, 503 means that the outcome of this one is not known.
+   */
+  private async _settlePayment(req: http.IncomingMessage, res: http.ServerResponse, sales: X402Requests, payment: RequestPayment): Promise<boolean> {
+    try {
+      const settlement = await sales.settle(payment)
+      res.setHeader(PAYMENT_RESPONSE_HEADER, encodeHeaderJson(settlement))
+      if (!settlement.success) {
+        sendPaymentRequired(req, res, CHAT_COMPLETIONS_PATH, `One ${payment.model} request`, payment.requirements, settlement.errorReason ?? 'unexpected_settle_error')
         return false
       }
-      this._log(`gateway sold a request: model=${model} payer=${settlement.payer} tx=${settlement.transaction}`)
-      const giveBack = (): void => sales.giveBack(signature, requirements, settlement)
+      this._log(`gateway sold a request: model=${payment.model} payer=${settlement.payer} tx=${settlement.transaction}`)
       if (res.destroyed) {
-        giveBack()
+        sales.finish(payment, false)
         return false
       }
-      // A client that leaves before its answer ends has used its payment: a seller may have been paid.
-      res.once('close', () => { if (res.writableFinished && res.statusCode >= 400) giveBack() })
+      res.once('close', () => {
+        // A client that leaves before its answer ends has used its payment: a seller may have been paid.
+        // When this gateway stops first, the payment still buys the request.
+        const answered = res.writableFinished ? res.statusCode < 400 : this._server !== null
+        try {
+          sales.finish(payment, answered)
+        } catch (error) {
+          this._log(`gateway could not record payment ${settlement.transaction}: ${errorMessage(error)}`)
+        }
+      })
       return true
     } catch (error) {
-      this._log(`gateway x402 payment: ${errorMessage(error)}`)
-      sendError(res, 503, 'api_error', 'payment_unavailable', 'The payment could not be settled now, or its outcome is not known. Send the request again, with the same PAYMENT-SIGNATURE if you sent one.')
+      this._sendPaymentUnavailable(res, error)
       return false
     }
+  }
+
+  private _sendPaymentUnavailable(res: http.ServerResponse, error: unknown): void {
+    this._log(`gateway x402 payment: ${errorMessage(error)}`)
+    sendError(res, 503, 'api_error', 'payment_unavailable', 'The payment could not be settled now, or its outcome is not known. Send the request again, with the same PAYMENT-SIGNATURE if you sent one.')
   }
 
   /**

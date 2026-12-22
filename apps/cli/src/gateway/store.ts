@@ -25,6 +25,7 @@ import { MIGRATIONS } from './store-migrations.js'
 import { HOUR_MS as ROLLUP_HOUR_MS, USAGE_TOTALS, usageRollupLedgerBackfillSql, usageRollupRequestBackfillSql } from './usage-rollup-sql.js'
 import { parseServedSelection, type ServedSelection } from '../proxy/route-selection.js'
 import { requestVideoJob } from './video-jobs.js'
+import type { SettlementResponse } from './x402.js'
 
 export type ApiKeySource = 'created' | 'tunnel-env'
 export type ApiKeyStatus = 'active' | 'revoked'
@@ -244,6 +245,11 @@ export interface LedgerEntryInput {
   /** Spend that paid a routing service for its ranking, not a seller for inference. */
   routingFee?: boolean
 }
+
+/** An x402 payment for a sold request: sent to the facilitator, settled, or used once the request was answered. */
+export type RequestPaymentRecord =
+  | { state: 'sent'; receipt: null }
+  | { state: 'settled' | 'used'; receipt: SettlementResponse }
 
 export interface VideoCommitmentRecord {
   job: string
@@ -718,6 +724,31 @@ export class GatewayStore {
         this._db.pragma(`user_version = ${index + 1}`)
       }
     }).immediate()
+  }
+
+  // ── Payments for sold requests ──────────────────────────────────────────
+
+  requestPayment(id: string): RequestPaymentRecord | null {
+    const row = this._stmt('SELECT state, receipt FROM request_payments WHERE id = ?').get(id) as { state: string; receipt: string | null } | undefined
+    return row ? { state: row.state, receipt: row.receipt && JSON.parse(row.receipt) } as RequestPaymentRecord : null
+  }
+
+  addRequestPayment(id: string): void {
+    this._stmt("INSERT INTO request_payments (id, state, created_at) VALUES (?, 'sent', ?)").run(id, this._now())
+  }
+
+  /** False when another payment already has this ledger transaction. */
+  settleRequestPayment(id: string, receipt: SettlementResponse): boolean {
+    return this._stmt("UPDATE OR IGNORE request_payments SET state = 'settled', transaction_id = ?, receipt = ? WHERE id = ?")
+      .run(receipt.transaction, JSON.stringify(receipt), id).changes > 0
+  }
+
+  useRequestPayment(id: string): void {
+    this._stmt("UPDATE request_payments SET state = 'used' WHERE id = ?").run(id)
+  }
+
+  deleteRequestPayment(id: string): void {
+    this._stmt('DELETE FROM request_payments WHERE id = ?').run(id)
   }
 
   // ── Workspaces ──────────────────────────────────────────────────────────
@@ -1322,7 +1353,7 @@ export class GatewayStore {
   }
 
   /**
-   * Drops request-log rows started before `before`, `chunkSize` rows per
+   * Drops the payments and request-log rows started before `before`, `chunkSize` rows per
    * transaction so a large backlog never holds the write lock for long. Their
    * usage stays in the hourly rollup (`usage_hourly`), which the triggers fed
    * as they were written, so reports keep counting them by the hour (a
@@ -1334,6 +1365,7 @@ export class GatewayStore {
    */
   async pruneRequests(before: number, chunkSize = 5_000): Promise<number> {
     if (!this.usageRollupReady()) return 0
+    this._stmt('DELETE FROM request_payments WHERE created_at < ?').run(before)
     const select = this._stmt('SELECT rowid FROM gateway_requests WHERE started_at < ? ORDER BY started_at LIMIT ?').pluck()
     const remove = this._stmt('DELETE FROM gateway_requests WHERE rowid IN (SELECT value FROM json_each(?))')
     const markPruned = this._stmt('UPDATE usage_rollup_state SET requests_pruned_before = MAX(requests_pruned_before, ?) WHERE id = 1')

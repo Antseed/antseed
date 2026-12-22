@@ -50,11 +50,11 @@ export interface Eip3009Authorization {
   nonce: string
 }
 
-export interface PaymentPayload {
+export interface PaymentPayload<T = { signature: string; authorization: Eip3009Authorization }> {
   x402Version: number
   resource?: PaymentRequired['resource']
   accepted: PaymentRequirements
-  payload: { signature: string; authorization: Eip3009Authorization }
+  payload: T
 }
 
 export interface SettlementResponse {
@@ -196,37 +196,43 @@ export interface FacilitatorOptions {
 export class X402Facilitator {
   constructor(private readonly _options: FacilitatorOptions) {}
 
-  async verify(payment: PaymentPayload, requirements: PaymentRequirements): Promise<{ isValid: boolean; invalidReason?: string }> {
+  async verify(payment: PaymentPayload<unknown>, requirements: PaymentRequirements): Promise<{ isValid: boolean; invalidReason?: string }> {
     return this._post('verify', payment, requirements) as Promise<{ isValid: boolean; invalidReason?: string }>
   }
 
-  async settle(payment: PaymentPayload, requirements: PaymentRequirements): Promise<SettlementResponse> {
+  async settle(payment: PaymentPayload<unknown>, requirements: PaymentRequirements): Promise<SettlementResponse> {
     return this._post('settle', payment, requirements) as Promise<SettlementResponse>
   }
 
   /** What the facilitator adds to `exact` payment requirements on `network`. */
   async supportedExtra(network: string): Promise<Record<string, unknown>> {
-    const response = await (this._options.fetchImpl ?? fetch)(`${this._options.url.replace(/\/+$/, '')}/supported`, { signal: AbortSignal.timeout(15_000) })
+    const response = await this._request('supported')
     const { kinds } = await response.json() as { kinds?: Array<{ scheme: string; network: string; extra?: Record<string, unknown> }> }
     const kind = kinds?.find((entry) => entry.scheme === 'exact' && entry.network === network)
     if (!kind) throw new Error(`Facilitator does not settle exact payments on ${network}`)
     return kind.extra ?? {}
   }
 
-  private async _post(path: 'verify' | 'settle', payment: PaymentPayload, requirements: PaymentRequirements): Promise<unknown> {
-    const fetchImpl = this._options.fetchImpl ?? fetch
-    const endpointUrl = `${this._options.url.replace(/\/+$/, '')}/${path}`
-    const response = await fetchImpl(endpointUrl, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        ...(this._options.authorize ? { authorization: this._options.authorize(endpointUrl) } : {}),
-      },
-      body: JSON.stringify({ x402Version: X402_VERSION, paymentPayload: payment, paymentRequirements: requirements }),
-      signal: AbortSignal.timeout(path === 'settle' ? 90_000 : 15_000),
-    })
+  private async _post(path: 'verify' | 'settle', payment: PaymentPayload<unknown>, requirements: PaymentRequirements): Promise<unknown> {
+    const response = await this._request(path, { x402Version: X402_VERSION, paymentPayload: payment, paymentRequirements: requirements })
     const body = await response.json().catch(() => null)
     if (!body || typeof body !== 'object') throw new Error(`Facilitator /${path} answered ${response.status} without a JSON body`)
     return body
+  }
+
+  private _request(path: 'supported' | 'verify' | 'settle', body?: object): Promise<Response> {
+    const fetchImpl = this._options.fetchImpl ?? fetch
+    const endpointUrl = `${this._options.url.replace(/\/+$/, '')}/${path}`
+    return fetchImpl(endpointUrl, {
+      ...(body && {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(this._options.authorize ? { authorization: this._options.authorize(endpointUrl) } : {}),
+        },
+        body: JSON.stringify(body),
+      }),
+      signal: AbortSignal.timeout(path === 'settle' ? 90_000 : 15_000),
+    })
   }
 }

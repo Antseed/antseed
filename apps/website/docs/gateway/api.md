@@ -343,7 +343,7 @@ The flow is standard x402 v2:
 2. It sends the request again with a signed `PAYMENT-SIGNATURE` header.
 3. Once the payment settles on Canton, the request goes to a seller. The answer has a `PAYMENT-RESPONSE` header.
 
-If a paid request fails, the client sends it again with the same `PAYMENT-SIGNATURE`. A payment is used once an answer starts or the client disconnects. The gateway forgets unused ones when it restarts.
+If a paid request fails, the client sends it again with the same `PAYMENT-SIGNATURE`, also after a restart of the gateway. A payment is used once an answer starts or the client disconnects.
 
 ## Advanced: buyer identities {#buyer-identities}
 

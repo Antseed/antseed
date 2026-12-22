@@ -242,7 +242,7 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
     controlSecret,
     buyerPolicyUnsupported: () => policyProbe.policyUnsupported(),
     topup,
-    x402Requests: options.x402Requests ? new X402Requests(options.x402Requests) : null,
+    x402Requests: options.x402Requests ? new X402Requests(options.x402Requests, store) : null,
     store,
     accounting,
     buyerPort,
