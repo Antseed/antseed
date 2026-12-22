@@ -31,14 +31,16 @@ const isFailure = (payload: Json | undefined): boolean => Boolean(payload?.error
 /** Whether a Responses result is final. One that names no status counts as final. */
 const isFinal = (result: unknown): boolean => !isObject(result) || /^(completed|incomplete)$/.test(String(result.status ?? 'completed'));
 
+const isReason = (reason: unknown): boolean => typeof reason === 'string' && reason !== '';
+
 /** Whether an event's payload says that the answer reached its end. */
 function isEnd(payload: Json | undefined, format: RequestFormat): boolean {
-  if (format === 'anthropic') return payload?.type === 'message_stop' || (isObject(payload?.delta) && Boolean(payload.delta.stop_reason));
+  if (format === 'anthropic') return payload?.type === 'message_stop' || (payload?.type === 'message_delta' && isObject(payload.delta) && isReason(payload.delta.stop_reason));
   if (format === 'openai-responses') return (payload?.type === 'response.completed' || payload?.type === 'response.incomplete') && isFinal(payload.response);
-  return Array.isArray(payload?.choices) && payload.choices.some((choice) => isObject(choice) && Boolean(choice.finish_reason));
+  return Array.isArray(payload?.choices) && payload.choices.some((choice) => isObject(choice) && isReason(choice.finish_reason));
 }
 
-/** Whether a call completed: it reports no failure, and a stream has an end signal in an event that a blank line closes. */
+/** Whether a call completed: it reports no failure, and a stream has an end signal and no data after its last blank line. */
 function isCompleted({ statusCode, body }: SerializedHttpResponse, format: RequestFormat): boolean {
   if (statusCode >= 400) return false;
   const text = decoder.decode(body);
@@ -46,14 +48,14 @@ function isCompleted({ statusCode, body }: SerializedHttpResponse, format: Reque
   if (json) return !isFailure(json) && (format !== 'openai-responses' || isFinal(json));
   const events = text.split(SSE_EVENT_DELIMITER);
   let ended = false;
-  for (const [i, event] of events.entries()) {
+  for (const event of events) {
     const lines = fields(event, 'data');
-    const payload = parseObject(lines.filter((line) => line !== '[DONE]').join('\n'));
-    // Lines that do not join into JSON are read one by one for failures, as the shared usage reader does.
-    if (fields(event, 'event').some((type) => isFailure({ type })) || (payload ? [payload] : lines.map(parseObject)).some(isFailure)) return false;
-    ended ||= i < events.length - 1 && (isEnd(payload, format) || (format === 'openai' && lines.includes('[DONE]')));
+    // A failure also counts in a single line or next to a `[DONE]`, as the shared usage reader reads them.
+    const parts = [lines.filter((line) => line !== '[DONE]').join('\n'), ...lines].map(parseObject);
+    if (parts.some(isFailure) || fields(event, 'event').some((type) => isFailure({ type }))) return false;
+    ended ||= isEnd(parseObject(lines.join('\n')), format) || (format === 'openai' && lines.join('\n') === '[DONE]');
   }
-  return ended;
+  return ended && fields(events.at(-1)!, 'data').length === 0;
 }
 
 /** The part of a payload that reports usage: the payload itself, or its `response`. */
@@ -75,8 +77,8 @@ function withUsage(payload: Json, { fresh, cached, output }: Tokens, format: Req
 
 /**
  * Token usage of a whole agent loop. A request is priced from its answer alone, so the answer reports the sum of
- * the calls, each read with the function buyer and seller bill by. One call that did not complete, or whose usage
- * had to be estimated, switches the sum off: the answer then stays as the upstream sent it.
+ * the calls, each read with the function buyer and seller bill by. One call that did not complete or reported no
+ * usage switches the sum off: the answer then stays as the upstream sent it.
  */
 export class LoopUsage {
   private _sum: Tokens | undefined = { fresh: 0, cached: 0, output: 0 };
@@ -86,22 +88,21 @@ export class LoopUsage {
 
   add(requestBody: Uint8Array, response: SerializedHttpResponse): void {
     this.calls += 1;
+    const sum = this._sum;
+    this._sum = undefined;
+    if (!sum || !isCompleted(response, this._format)) return;
     const { usage, estimated } = usageForBilling(requestBody, response);
-    if (estimated || !isCompleted(response, this._format)) this._sum = undefined;
-    if (!this._sum) return;
-    this._sum.fresh += usage.freshInputTokens;
-    this._sum.cached += usage.cachedInputTokens;
-    this._sum.output += usage.outputTokens;
+    if (estimated || (usage.inputTokens <= 0 && usage.outputTokens <= 0)) return;
+    this._sum = { fresh: sum.fresh + usage.freshInputTokens, cached: sum.cached + usage.cachedInputTokens, output: sum.output + usage.outputTokens };
   }
 
-  /** Count the call that ends a loop, and put the sum in the end of its stream, held in `end`, or in its JSON body. */
-  finish(requestBody: Uint8Array, response: SerializedHttpResponse, end?: AnswerEnd): SerializedHttpResponse {
-    if (this.calls === 0) return response;
+  /** Count the call that ends a loop, and put the sum in the end of its stream, held in `end`, or in the JSON `body` to return. */
+  finish(requestBody: Uint8Array, response: SerializedHttpResponse, end?: AnswerEnd, body = response.body): SerializedHttpResponse {
+    if (this.calls === 0) return { ...response, body };
     this.add(requestBody, response);
     end?.release(this._sum);
-    const json = parseObject(decoder.decode(response.body));
-    if (!this._sum || !json || !usageHolder(json)) return response;
-    return { ...response, body: encoder.encode(withUsage(json, this._sum, this._format)) };
+    const json = this._sum && parseObject(decoder.decode(body));
+    return { ...response, body: usageHolder(json) ? encoder.encode(withUsage(json!, this._sum!, this._format)) : body };
   }
 }
 
@@ -110,7 +111,7 @@ export class LoopUsage {
  * report, `[DONE]`) waits for the outcome of the call, or for more of the answer: a sent report can't be taken back.
  */
 export class AnswerEnd {
-  private readonly _held: { chunk: SerializedHttpResponseChunk; payload?: Json }[] = [];
+  private readonly _held: { chunk: SerializedHttpResponseChunk; lines: string[]; payload?: Json }[] = [];
   private _closed = false;
 
   constructor(
@@ -121,29 +122,27 @@ export class AnswerEnd {
   ) {}
 
   event(event: string): void {
+    const chunk = { requestId: this._requestId, data: encoder.encode(event), done: false };
+    if (!this._hold) return this.marker(chunk);
     const lines = fields(event, 'data');
-    // Only an event with one data line can get the sum.
-    const payload = lines.length === 1 ? parseObject(lines[0]!) : undefined;
+    const payload = parseObject(lines.join('\n'));
     this._closed ||= isEnd(payload, this._format);
     const isBareUsage = isObject(payload?.usage) && !(Array.isArray(payload.choices) && payload.choices.length > 0);
-    this._held.push({ chunk: { requestId: this._requestId, data: encoder.encode(event), done: false }, payload });
-    if (!this._hold || !(this._closed || isBareUsage || lines.includes('[DONE]'))) this.release();
+    this._held.push({ chunk, lines, payload });
+    if (!this._closed && !isBareUsage && !lines.includes('[DONE]')) this.release();
   }
 
-  /** A chunk without payload: a keep-alive, or the end of the stream, which waits behind what is held. */
+  /** A chunk to send as it is. The end of the stream waits behind what is held. */
   marker(chunk: SerializedHttpResponseChunk): void {
-    if (this._held.length > 0 && chunk.done) this._held.push({ chunk });
+    if (this._held.length > 0 && chunk.done) this._held.push({ chunk, lines: [] });
     else this._callbacks.onResponseChunk(chunk);
   }
 
-  /** Send what is held, with `total`, if there is one, in place of its last usage report. */
+  /** Send what is held, with `total` in place of its last usage report if every held event has one data line at most. */
   release(total?: Tokens): void {
     const held = this._held.splice(0);
-    const last = total && held.filter(({ payload }) => usageHolder(payload)).pop();
-    if (last) {
-      const data = `data: ${withUsage(last.payload!, total, this._format)}`;
-      last.chunk.data = encoder.encode(decoder.decode(last.chunk.data).replace(/^data:[^\r\n]*/m, () => data));
-    }
+    const last = total && held.every(({ lines }) => lines.length <= 1) && held.filter(({ payload }) => usageHolder(payload)).pop();
+    if (last) last.chunk.data = encoder.encode(decoder.decode(last.chunk.data).replace(/^data:[^\r\n]*/m, () => `data: ${withUsage(last.payload!, total!, this._format)}`));
     for (const { chunk } of held) this._callbacks.onResponseChunk(chunk);
   }
 }

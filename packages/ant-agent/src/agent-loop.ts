@@ -243,7 +243,7 @@ export async function runAgentLoop(
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
       const cleaned = stripInternalToolCalls(responseBody, format);
-      return usage.finish(augReq.body, { ...response, body: encoder.encode(JSON.stringify(cleaned)) });
+      return usage.finish(augReq.body, response, undefined, encoder.encode(JSON.stringify(cleaned)));
     }
     usage.add(augReq.body, response);
 
@@ -263,7 +263,7 @@ export async function runAgentLoop(
   try {
     const responseBody = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
     const cleaned = stripInternalToolCalls(responseBody, format);
-    return usage.finish(finalReq.body, { ...response, body: encoder.encode(JSON.stringify(cleaned)) });
+    return usage.finish(finalReq.body, response, undefined, encoder.encode(JSON.stringify(cleaned)));
   } catch {
     return response;
   }
@@ -358,14 +358,12 @@ export async function runAgentLoopStream(
         const cleaned = stripInternalToolCalls(parsed, format);
         responseBody = encoder.encode(JSON.stringify(cleaned));
       } catch { /* non-JSON — use as-is */ }
-      let cleanedResponse: SerializedHttpResponse = { ...response, body: responseBody };
-      // Once a stream has started, its bytes set the price, and JSON after them can't replace what they report.
+      const cleanedResponse = { ...response, body: responseBody };
       if (!headersSent) {
-        cleanedResponse = usage.finish(augReqNonStream.body, cleanedResponse);
         callbacks.onResponseStart(cleanedResponse);
         headersSent = true;
       }
-      callbacks.onResponseChunk({ requestId: req.requestId, data: cleanedResponse.body, done: true });
+      callbacks.onResponseChunk({ requestId: req.requestId, data: responseBody, done: true });
       return cleanedResponse;
     }
 

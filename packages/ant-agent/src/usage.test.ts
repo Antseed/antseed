@@ -186,7 +186,7 @@ describe('agent loop usage of a complete answer', () => {
     expect(cost(returned, 'anthropic')).toBe(TOTAL_COST);
   });
 
-  it('a stream that fails before it starts is replaced by a JSON answer that costs every call, each once', async () => {
+  it('a JSON answer after a stream that did not start is forwarded as it came', async () => {
     const inner = scriptedProvider(JSON_ANSWERS);
     let calls = 0;
     const streamed = inner.handleRequestStream!;
@@ -194,9 +194,9 @@ describe('agent loop usage of a complete answer', () => {
       if (++calls === 3) throw new Error('connection refused');
       return streamed(req, callbacks);
     };
-    const { received, returned } = await stream(inner, 'anthropic');
-    expect(cost(returned, 'anthropic')).toBe(TOTAL_COST);
-    expect(cost(received, 'anthropic')).toBe(TOTAL_COST);
+    const { text, returned } = await stream(inner, 'anthropic');
+    expect(text).toBe(JSON_ANSWERS[2]);
+    expect(decoder.decode(returned)).toBe(JSON_ANSWERS[2]);
   });
 
   // Two chat calls of 1,000 input and 20 output tokens each.
@@ -387,20 +387,49 @@ describe('agent loop usage of an irregular loop', () => {
     }
   });
 
-  it.each([
-    ['chat', 'two data lines', [chatSse(false, chatUsage), splitUsage(chatSse(true, chatUsage))], 3300],
-    ['responses', 'two data lines', [responsesSse(false, usage), splitUsage(responsesSse(true, usage))], 3300],
-    ['chat', 'no usage', [chatSse(false, chatUsage), chatSse(true, null)], 0],
-  ] as const)('an answer (%s) whose last report has %s is forwarded as it came', async (format, _name, bodies, expected) => {
-    const { received, text } = await stream(scriptedProvider([...bodies]), format);
-    if (expected) expect(cost(received, format)).toBe(expected);
-    expect(text.endsWith(bodies[1]!.slice(bodies[1]!.indexOf('\n\n') + 2))).toBe(true);
+  // Each loop is one call away from regular, and the buyer gets what the loop forwarded before calls were added up:
+  // every call up to its tool call, and the answer whole.
+  const oneUsage = `"usage":${JSON.stringify(chatUsage)}`;
+  const chatCall = chatSse(false, chatUsage);
+  const chatAnswer = chatSse(true, chatUsage);
+  const chatEnd = chatAnswer.replace('data: [DONE]\n\n', '');
+  const responsesCall = responsesSse(false, usage);
+  const messagesCall = anthropicSse(false, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 });
+  const messagesAnswer = anthropicSse(true, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 });
+
+  it.each<[name: string, format: Format, bodies: string[], price: number | null]>([
+    ['the last usage event has two data lines (chat)', 'chat', [chatCall, splitUsage(chatAnswer)], 3300],
+    ['the last usage event has two data lines (responses)', 'responses', [responsesCall, splitUsage(responsesSse(true, usage))], 3300],
+    ['only the last of two usage events has two data lines', 'chat', [chatCall, splitUsage(chatAnswer).replace('"finish_reason":"stop"}],"usage":null', `"finish_reason":"stop"}],${oneUsage}`)], 3300],
+    ['the answer reports no usage (chat)', 'chat', [chatCall, chatSse(true, null)], null],
+    ['the answer reports empty usage (responses)', 'responses', [responsesCall, responsesSse(true, {})], 0],
+    ['a tool round reports no usage (responses)', 'responses', [responsesCall, responsesSse(false, {}), responsesSse(true, usage)], 3300],
+    ['a tool round reports no usage (messages)', 'anthropic', [messagesCall, anthropicSse(false, {}, {}), messagesAnswer], 3300],
+    ['the answer is cut inside its usage event', 'chat', [chatCall, chatEnd.replace(/\n$/, '')], 3300],
+    ['a tool round is cut inside its usage event', 'chat', [chatCall.replace(/\n\ndata: \[DONE\]\n\n$/, '\n'), chatAnswer], 3300],
+    ['the finish reason is a number', 'chat', [chatCall, chatEnd.replace('"finish_reason":"stop"', '"finish_reason":1')], 3300],
+    ['the finish reason is empty', 'chat', [chatCall, chatEnd.replace('"finish_reason":"stop"', '"finish_reason":""')], 3300],
+    ['the stop reason is true', 'anthropic', [messagesCall, messagesAnswer.replace('"stop_reason":"end_turn"', '"stop_reason":true').replace(/event: message_stop[^]*/, '')], 3300],
+    ['[DONE] shares its event with other data', 'chat', [chatCall, chatEnd.replace('"finish_reason":"stop"', '"finish_reason":null') + 'data: garbage\ndata: [DONE]\n\n'], 3300],
+    ['the finish reason is in an event that is not valid JSON', 'chat', [chatCall, chatEnd.replace(/\n\n(data: [^\n]*"finish_reason":"stop")/, '\n$1')], 3300],
+  ])('%s: the bytes and the price stay', async (_name, format, bodies, price) => {
+    const visible = bodies.map((body, i) => {
+      const events = body.split(/(?<=\n\n)/).filter((event) => i === 0 || !/message_start|response\.created/.test(event));
+      const call = events.findIndex((event) => event.includes('antseed_'));
+      return (call < 0 ? events : events.slice(0, call)).join('');
+    }).join('');
+    for (const maxIterations of [5, bodies.length - 1]) {
+      const { received, text } = await stream(scriptedProvider(bodies), format, maxIterations);
+      expect(text).toBe(visible);
+      if (price !== null) expect(cost(received, format)).toBe(price);
+    }
   });
 
-  it('a finish reason in an event that is not valid JSON does not count as the end', async () => {
-    const answer = chatSse(true, chatUsage).replace(/\n\n(data: [^\n]*"finish_reason":"stop")/, '\n$1').replace('data: [DONE]\n\n', '');
-    const { received } = await stream(scriptedProvider([chatSse(false, chatUsage), answer]), 'chat');
-    expect(cost(received, 'chat')).toBe(3300);
+  it('a cancelled Responses JSON result with usage and an agent tool call keeps its price', async () => {
+    const message = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Partial' }] };
+    const bodies = [responsesJson('completed', [toolItem], usage), responsesJson('cancelled', [message, toolItem], { input_tokens: 1200, output_tokens: 5 })];
+    const buffered = await new AntAgentProvider(scriptedProvider(bodies), agent, { maxIterations: 1 }).handleRequest(makeReq('responses'));
+    expect(cost(buffered.body, 'responses')).toBe(1200 * 3 + 5 * 15);
   });
 
   it('the call after the last allowed tool round breaks off: the buyer still gets all it sent', async () => {
