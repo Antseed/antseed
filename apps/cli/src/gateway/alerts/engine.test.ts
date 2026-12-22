@@ -478,7 +478,7 @@ test('verifier incidents alert once each and recover; nothing is read without a 
   destination(['verifier'])
   assert.deepEqual(await tick(), ['verifier.stopped'])
   assert.equal(sent[0]!.event.title, 'Default: verifier stopped')
-  assert.equal(sent[0]!.event.data['console_url'], `https://gateway.example.test/console/alerts?workspace=${workspaceId()}`)
+  assert.equal(sent[0]!.event.data['console_url'], 'https://gateway.example.test/console/alerts')
   assert.deepEqual(await tick(), [], 'once while it stays stopped')
   snapshot = { health: healthy, watchAlive: true }
   assert.deepEqual(await tick(), ['verifier.running'])
@@ -519,14 +519,22 @@ test('verifier incidents alert once each and recover; nothing is read without a 
   assert.deepEqual(await tick(), [])
 })
 
-test('a verifier that cannot be read changes nothing', async () => {
+test('a verifier that cannot be read preserves incidents and reports a read-error summary instead of null', async () => {
   destination(['verifier'])
   store.openAlertIncident(workspaceId(), 'verifier.stopped')
-  alerts = makeAlerts({ verifier: async () => { throw new Error('unreadable') } })
+  alerts = makeAlerts({ verifier: async () => { throw new Error('EACCES: /private/verifier/health.json') } })
   await alerts.tick()
   await settle()
   assert.deepEqual(types(), [])
   assert.equal(store.listAlertIncidents(workspaceId()).length, 1)
+
+  const summary = await alerts.verifierSummary()
+  assert.ok(summary !== null, 'distinct from absent verifier (null)')
+  assert.equal(summary.running, false)
+  assert.ok(summary.readError)
+  assert.equal(summary.readError.includes('/private/verifier'), false, 'never leaks raw local path')
+  assert.equal(summary.issues[0]?.code, 'verifier.unreadable')
+  assert.equal(summary.issues[0]?.title, 'Verifier monitoring unavailable')
 })
 
 test('only the default workspace receives host verifier alerts, and stale verifier incidents elsewhere close quietly', async () => {
@@ -573,44 +581,36 @@ test('verifier: a completed one-shot watch never falsely resolves an open verifi
   assert.deepEqual(await tick(), ['verifier.running'])
 })
 
-test('verifier: an offline gateway still alerts durable unsentEpochs once after later submits succeed, without duplicates on restart', async () => {
-  const notices = [
-    { epoch: '5', discoveredEpoch: '6', summary: 'model-b: failed' },
-    { epoch: '4', discoveredEpoch: '6', summary: 'model-a: failed' },
-  ]
-  const baseHealth: VerifierHealthV1 = {
+test('verifier: advancing the clock past an open deadline closes it silently without verifier.deadline_ok', async () => {
+  const freshWatch = () => ({ pid: 1, intervalMs: 600_000, startedAt: T0 - 10_000, lastTickStartedAt: now - 5_000, lastTickFinishedAt: now - 1_000, tickCount: 1 })
+  const epochEndsAt = Math.floor(now / 1_000) + 3_600 // 1h left in epoch 7
+  let health: VerifierHealthV1 = {
     version: 1, updatedAt: now,
-    watch: { pid: 1, intervalMs: 600_000, startedAt: now - 60_000, lastTickStartedAt: now - 10_000, lastTickFinishedAt: now - 1_000, tickCount: 2 },
-    submit: {
-      at: now, ok: true, kind: 'ok', consecutiveStuckTicks: 0, consecutiveRpcErrors: 0, pendingTxCount: 0, message: null,
-      ethBalanceWei: '5000000000000000', auditorAddress: null, unsentPreviousEpoch: null,
-    },
-    unsentEpochs: notices,
+    watch: freshWatch(),
+    epoch: { epoch: '7', endsAt: epochEndsAt, unsubmittedModels: ['model-a'], minConfirmationRemainingSec: null, confirmationCheckedAt: null },
   }
-  let snapshot: VerifierSnapshot = { health: baseHealth, watchAlive: true }
-  alerts = makeAlerts({ verifier: async () => snapshot })
+  alerts = makeAlerts({ verifier: async () => ({ health: { ...health, watch: freshWatch() }, watchAlive: true }) })
   destination(['verifier'])
-  const tick = async () => { sent = []; await alerts.tick(); await settle(); return sent.map(({ event }) => event.data['unsent_epoch']) }
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return types() }
 
-  // Gateway wakes up after epoch 6 already succeeded (submit.unsentPreviousEpoch === null):
-  // both historical missed epochs are still delivered once.
-  assert.deepEqual(await tick(), ['5', '4'])
-  assert.ok(store.getAlertIncident(workspaceId(), 'verifier.epoch_unsent:5'))
-  assert.ok(store.getAlertIncident(workspaceId(), 'verifier.epoch_unsent:4'))
-  // Live Console summary stays healthy once submit.unsentPreviousEpoch cleared.
-  assert.deepEqual((await alerts.verifierSummary())!.issues, [])
+  // Opens deadline_risk in epoch 7.
+  assert.deepEqual(await tick(), ['verifier.deadline_risk'])
+  assert.ok(store.getAlertIncident(workspaceId(), 'verifier.deadline_risk:7'))
 
-  // Subsequent ticks and a fresh GatewayAlerts instance (simulated restart) never duplicate either alert.
-  assert.deepEqual(await tick(), [])
-  alerts = makeAlerts({ verifier: async () => snapshot })
-  assert.deepEqual(await tick(), [])
+  // Clock advances past epoch 7's end without submitting model-a: no false verifier.deadline_ok!
+  now += 2 * 3_600_000
+  assert.deepEqual(await tick(), [], 'expiry must not send verifier.deadline_ok')
+  assert.equal(store.getAlertIncident(workspaceId(), 'verifier.deadline_risk:7'), null)
 
-  // While submit.unsentPreviousEpoch is active in the discovery epoch, the Console banner shows every epoch discovered in that cycle.
-  snapshot = { health: { ...baseHealth, submit: { ...baseHealth.submit!, unsentPreviousEpoch: notices[0]! } }, watchAlive: true }
-  const summary = (await alerts.verifierSummary())!
-  assert.equal(summary.issues.length, 2)
-  assert.deepEqual(summary.issues.map((issue) => issue.title), [
-    'Verifier results of epoch 5 were not all submitted',
-    'Verifier results of epoch 4 were not all submitted',
-  ])
+  // Even if gateway ticks only after epoch 8 has started with an open epoch-7 deadline, no false verifier.deadline_ok!
+  now = T0
+  health = { ...health, epoch: { epoch: '7', endsAt: Math.floor(now / 1_000) + 3_600, unsubmittedModels: ['model-a'], minConfirmationRemainingSec: null, confirmationCheckedAt: null } }
+  assert.deepEqual(await tick(), ['verifier.deadline_risk'])
+  now += 2 * 3_600_000
+  health = {
+    ...health,
+    epoch: { epoch: '8', endsAt: Math.floor(now / 1_000) + 24 * 3_600, unsubmittedModels: [], minConfirmationRemainingSec: null, confirmationCheckedAt: null },
+  }
+  assert.deepEqual(await tick(), [], 'epoch rollover closes prior epoch deadline silently without verifier.deadline_ok')
+  assert.equal(store.getAlertIncident(workspaceId(), 'verifier.deadline_risk:7'), null)
 })

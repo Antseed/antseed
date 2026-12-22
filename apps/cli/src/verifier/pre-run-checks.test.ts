@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { depositShortfall, formatUsdcAmount, preRunError } from './pre-run-checks.js'
+import { depositShortfall, formatUsdcAmount, PreRunError } from './pre-run-checks.js'
 
 test('USDC amounts read as dollars', () => {
   assert.equal(formatUsdcAmount(1_000_000n), '$1.00')
@@ -19,7 +19,7 @@ test('the deposit must cover a reserve for every new seller channel', () => {
 
 test('the stop error lists every problem', () => {
   assert.equal(
-    preRunError(['a', 'b']).message,
+    new PreRunError({ problems: ['a', 'b'], depositShortfall: null, chainUnreadable: false }).message,
     'verifier run stopped before sending any request: 2 problem(s) on the auditor\'s side:\n  - a\n  - b',
   )
 })

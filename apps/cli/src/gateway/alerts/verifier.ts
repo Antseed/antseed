@@ -7,7 +7,7 @@ import { formatEther } from 'ethers'
 import { readJsonIfExists } from '../../verifier/atomic-files.js'
 import {
   isWatchTickActive, LOW_GAS_WEI, readVerifierHealthFile, verifierEvidenceDir, verifierWatchLockPath,
-  type UnsentEpochNotice, type VerifierHealthV1, type WatchHealth,
+  type VerifierHealthV1, type WatchHealth,
 } from '../../verifier/health-snapshot.js'
 import type { VerifierAlertSummary } from '../console-api/types.js'
 import { processExists } from '../process-exists.js'
@@ -18,6 +18,9 @@ export const VERIFIER_DATA_DIR_ENV = 'ANTSEED_VERIFIER_DATA_DIR'
 
 /** The incident of one epoch's lost results: `verifier.epoch_unsent:<epoch>`. */
 export const VERIFIER_EPOCH_UNSENT = 'verifier.epoch_unsent:'
+
+/** Incident prefix for an epoch's deadline warning: `verifier.deadline_risk:<epoch>`. */
+export const VERIFIER_DEADLINE_RISK = 'verifier.deadline_risk:'
 
 const MINUTE = 60_000
 const HOUR_SECONDS = 3_600
@@ -187,19 +190,8 @@ function checkSubmit(submit: NonNullable<VerifierHealthV1['submit']>, helpers: V
       message: reason.charAt(0).toUpperCase() + reason.slice(1), data: { reason: submit.message, pending_tx_count: submit.pendingTxCount },
     })
   } else if (submit.ok) over('verifier.submit_ok', 'verifier.submit_failed')
-}
-
-function checkUnsentEpochs(health: VerifierHealthV1, { add }: VerifierCheckHelpers): void {
-  const seen = new Set<string>()
-  const notices: UnsentEpochNotice[] = []
-  for (const entry of health.unsentEpochs ?? []) {
-    if (seen.has(entry.epoch)) continue
-    seen.add(entry.epoch)
-    notices.push(entry)
-  }
-  const legacy = health.submit?.unsentPreviousEpoch
-  if (legacy && !seen.has(legacy.epoch)) notices.push(legacy)
-  for (const lost of notices) {
+  const lost = submit.unsentPreviousEpoch
+  if (lost) {
     add({
       type: 'verifier.submit_failed', incident: `${VERIFIER_EPOCH_UNSENT}${lost.epoch}`, severity: 'critical',
       title: `Verifier results of epoch ${lost.epoch} were not all submitted`,
@@ -209,7 +201,8 @@ function checkUnsentEpochs(health: VerifierHealthV1, { add }: VerifierCheckHelpe
   }
 }
 
-function checkDeadlines(epoch: NonNullable<VerifierHealthV1['epoch']>, now: number, { add, over }: VerifierCheckHelpers): void {
+function checkDeadlines(epoch: NonNullable<VerifierHealthV1['epoch']>, now: number, { add, over, supersede }: VerifierCheckHelpers): void {
+  const incident = `${VERIFIER_DEADLINE_RISK}${epoch.epoch}`
   const untilEnd = epoch.endsAt - Math.floor(now / 1_000)
   const unsubmitted = untilEnd > 0 && untilEnd <= EPOCH_END_WARNING_SECONDS ? epoch.unsubmittedModels : []
   const confirmation = epoch.minConfirmationRemainingSec === null ? 0
@@ -217,7 +210,7 @@ function checkDeadlines(epoch: NonNullable<VerifierHealthV1['epoch']>, now: numb
   const confirming = untilEnd > 0 && confirmation > 0 && confirmation <= CONFIRMATION_WARNING_SECONDS
   if (unsubmitted.length > 0 || confirming) {
     add({
-      type: 'verifier.deadline_risk', severity: 'warning', title: 'Verifier deadline is close',
+      type: 'verifier.deadline_risk', incident, severity: 'warning', title: 'Verifier deadline is close',
       message: [
         unsubmitted.length > 0 ? `Epoch ${epoch.epoch} ends in ${duration(untilEnd)} and ${unsubmitted.length} model(s) are not submitted: ${unsubmitted.join(', ')}.` : '',
         confirming ? `A DIFF waits for this auditor’s confirmation, due in ${duration(confirmation)}.` : '',
@@ -227,7 +220,16 @@ function checkDeadlines(epoch: NonNullable<VerifierHealthV1['epoch']>, now: numb
         confirmation_remaining_seconds: confirming ? confirmation : null,
       },
     })
-  } else over('verifier.deadline_ok', 'verifier.deadline_risk')
+    return
+  }
+  const expiredWithoutClear = untilEnd <= 0 || (epoch.minConfirmationRemainingSec !== null && confirmation <= 0)
+  if (expiredWithoutClear) {
+    // Clock expiry without verified completion closes the warning silently — never emit a false recovery.
+    supersede(incident)
+    supersede('verifier.deadline_risk')
+  } else {
+    over('verifier.deadline_ok', incident, 'verifier.deadline_risk')
+  }
 }
 
 export function checkVerifier({ health, watchAlive }: VerifierSnapshot, now: number): VerifierCheck {
@@ -241,38 +243,21 @@ export function checkVerifier({ health, watchAlive }: VerifierSnapshot, now: num
   if (health.watch) checkWatch(health.watch, watchAlive, now, helpers)
   if (health.run) checkRun(health.run, helpers)
   if (health.submit) checkSubmit(health.submit, helpers)
-  checkUnsentEpochs(health, helpers)
   if (health.epoch) checkDeadlines(health.epoch, now, helpers)
   return check
 }
 
 export function verifierSummary(snapshot: VerifierSnapshot, now: number): VerifierAlertSummary {
-  const activeUnsent = snapshot.health?.submit?.unsentPreviousEpoch ?? null
   const { issues } = checkVerifier(snapshot, now)
-  // Historical unsent-epoch notices remain in `health.unsentEpochs` so an offline gateway never drops
-  // an outbound alert; the live Console banner shows only notices from the active discovery cycle.
-  const activeEpochs = new Set<string>()
-  if (activeUnsent) {
-    activeEpochs.add(activeUnsent.epoch)
-    if (activeUnsent.discoveredEpoch) {
-      for (const entry of snapshot.health?.unsentEpochs ?? []) {
-        if (entry.discoveredEpoch === activeUnsent.discoveredEpoch) activeEpochs.add(entry.epoch)
-      }
-    }
-  }
-  const visibleIssues = issues.filter((issue) => (
-    !issue.incident.startsWith(VERIFIER_EPOCH_UNSENT)
-    || activeEpochs.has(issue.incident.slice(VERIFIER_EPOCH_UNSENT.length))
-  ))
   const watch = snapshot.health?.watch
   const notStarted = !watch && !snapshot.watchAlive
   const idle = Boolean(watch?.once && !snapshot.watchAlive)
   return {
-    running: !notStarted && !idle && !visibleIssues.some((issue) => issue.type === 'verifier.stopped'),
+    running: !notStarted && !idle && !issues.some((issue) => issue.type === 'verifier.stopped'),
     ...(notStarted ? { notStarted: true } : {}),
     ...(idle ? { idle: true } : {}),
     lastTickAt: watch?.lastTickFinishedAt ?? null,
     epoch: snapshot.health?.epoch?.epoch ?? null,
-    issues: visibleIssues.map(({ type, severity, title, message }) => ({ code: type, severity, title, message })),
+    issues: issues.map(({ type, severity, title, message }) => ({ code: type, severity, title, message })),
   }
 }

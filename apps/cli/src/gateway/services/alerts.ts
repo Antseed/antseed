@@ -160,6 +160,15 @@ export function findAlertDestination(ctx: ServiceContext, workspace: WorkspaceRe
   return found
 }
 
+/** Looks up a workspace destination and verifies the caller may manage it (including verifier-subscribed destinations). */
+export function requireManageableAlertDestination(
+  ctx: ServiceContext, workspace: WorkspaceRecord, id: string, access?: AlertDestinationAccess,
+): AlertDestinationRecord {
+  const found = findAlertDestination(ctx, workspace, id)
+  requireVerifierAccess(found.events, access)
+  return found
+}
+
 export function createAlertDestination(
   ctx: ServiceContext, actor: Actor, workspace: WorkspaceRecord, input: Partial<AlertDestinationInput>, access?: AlertDestinationAccess,
 ): AlertDestinationCreated {
@@ -184,8 +193,7 @@ export function createAlertDestination(
 export function updateAlertDestination(
   ctx: ServiceContext, actor: Actor, workspace: WorkspaceRecord, id: string, input: Partial<AlertDestinationInput>, access?: AlertDestinationAccess,
 ): AlertDestination {
-  const current = findAlertDestination(ctx, workspace, id)
-  requireVerifierAccess(current.events, access)
+  const current = requireManageableAlertDestination(ctx, workspace, id, access)
   if (input.kind !== undefined && input.kind !== current.kind) throw badRequest('The kind of a destination cannot change; add a new one')
   const patch: Parameters<typeof ctx.store.updateAlertDestination>[1] = {}
   if (input.label !== undefined) patch.label = requiredText(typeof input.label === 'string' ? input.label : '', 'label', 100)
@@ -213,8 +221,7 @@ export function updateAlertDestination(
 export function rotateAlertSigningSecret(
   ctx: ServiceContext, actor: Actor, workspace: WorkspaceRecord, id: string, access?: AlertDestinationAccess,
 ): AlertDestinationCreated {
-  const current = findAlertDestination(ctx, workspace, id)
-  requireVerifierAccess(current.events, access)
+  const current = requireManageableAlertDestination(ctx, workspace, id, access)
   if (current.kind !== 'webhook') throw badRequest('Only webhooks have a signing secret')
   const signingSecret = newSigningSecret()
   const updated = ctx.store.updateAlertDestination(id, { secret: signingSecret })
@@ -225,8 +232,7 @@ export function rotateAlertSigningSecret(
 export function deleteAlertDestination(
   ctx: ServiceContext, actor: Actor, workspace: WorkspaceRecord, id: string, access?: AlertDestinationAccess,
 ): void {
-  const current = findAlertDestination(ctx, workspace, id)
-  requireVerifierAccess(current.events, access)
+  const current = requireManageableAlertDestination(ctx, workspace, id, access)
   ctx.store.deleteAlertDestination(id)
   recordAudit(ctx, actor, 'alerts.destination.delete', auditTarget(current), { workspaceId: workspace.id, kind: current.kind })
 }

@@ -8,7 +8,7 @@ import { Brand, ThemeToggle } from '../components/Shell'
 import { ROLE_LABELS } from '../lib/nav'
 import { qk, useAuthConfig } from '../lib/queries'
 import { isPasskeyCancel, PASSKEY_CANCELLED } from '../lib/reauth'
-import { navigate, rememberReturnPath, safeReturnPath, takeReturnPath, useLocation } from '../lib/router'
+import { navigate } from '../lib/router'
 
 const WalletSignIn = lazy(() => import('../wallet/WalletSignIn'))
 
@@ -64,13 +64,11 @@ function AuthLayout({ title, subtitle, children }: { title: ReactNode; subtitle?
   )
 }
 
-function useSignedIn(next?: string | null) {
+function useSignedIn() {
   const queryClient = useQueryClient()
   return (me: MeResponse) => {
     queryClient.setQueryData(qk.me, me)
-    const saved = takeReturnPath()
-    const destination = next !== undefined && me.kind === 'member' ? (next ?? saved) : null
-    navigate(me.kind === 'key' ? 'key' : (destination ?? 'overview'), { replace: true })
+    navigate(me.kind === 'key' ? 'key' : 'overview', { replace: true })
   }
 }
 
@@ -159,13 +157,8 @@ function MethodList({ config, enrollment, onSignedIn, mode }: { config: AuthConf
 
 export function LoginPage() {
   const config = useAuthConfig()
-  const location = useLocation()
-  const errorCode = location.query.get('error')
-  const next = safeReturnPath(location.query.get('next'))
-  const onSignedIn = useSignedIn(next)
-  useEffect(() => {
-    if (next) rememberReturnPath(next)
-  }, [next])
+  const onSignedIn = useSignedIn()
+  const errorCode = new URLSearchParams(window.location.search).get('error')
 
   return (
     <AuthLayout title="Sign in" subtitle="Manage keys, budgets, routing and funding for this gateway.">

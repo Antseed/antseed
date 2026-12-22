@@ -10,10 +10,11 @@ import { ReceiptWaitTimeoutError, serviceHash } from '@antseed/node/payments'
 import { redactUrlsIn } from '../proxy/chain-rpc.js'
 import { acquirePidFileLock, isPidFileLockHeld, LockHeldError, writeJsonAtomic, type FileLock } from './atomic-files.js'
 import { readVerifierRunManifest, readVerifierStatus, writeVerifierStatus, type VerifierStatusV1 } from './audit-artifacts.js'
+import { markUnsentReported, unsentEpochRuns, unsentEpochRunsMessage } from './epoch-submission-record.js'
 import { failureBlame } from './failure-blame.js'
 import {
-  isWatchTickActive, LOW_GAS_WEI, readVerifierHealth, readVerifierHealthFile, verifierEvidenceDir, verifierHealthPath, verifierRunLockPath, verifierWatchLockPath,
-  type EpochHealth, type RunHealth, type RunHealthKind, type SubmitHealth, type SubmitHealthKind, type UnsentEpochNotice, type VerifierHealthV1, type WatchHealth,
+  isWatchTickActive, LOW_GAS_WEI, readVerifierHealth, readVerifierHealthFile, VERIFIER_WATCH_ENV, verifierEvidenceDir, verifierHealthPath, verifierRunLockPath, verifierWatchLockPath,
+  type EpochHealth, type RunHealth, type RunHealthKind, type SubmitHealth, type SubmitHealthKind, type VerifierHealthV1, type WatchHealth,
 } from './health-snapshot.js'
 import { ReferenceEndpointError } from './model-reference.js'
 import type { ModelVerificationFailure, ModelVerificationTargetResult } from './model-run.js'
@@ -23,8 +24,8 @@ import { emptyAuditCostSummary } from './proxy-evidence.js'
 import { asError, sleep } from './utils.js'
 
 export {
-  isWatchTickActive, LOW_GAS_WEI, readVerifierHealth, readVerifierHealthFile, verifierEvidenceDir, verifierHealthPath, verifierRunLockPath, verifierWatchLockPath,
-  type EpochHealth, type RunHealth, type RunHealthKind, type SubmitHealth, type SubmitHealthKind, type UnsentEpochNotice, type VerifierHealthV1, type WatchHealth,
+  isWatchTickActive, LOW_GAS_WEI, readVerifierHealth, readVerifierHealthFile, VERIFIER_WATCH_ENV, verifierEvidenceDir, verifierHealthPath, verifierRunLockPath, verifierWatchLockPath,
+  type EpochHealth, type RunHealth, type RunHealthKind, type SubmitHealth, type SubmitHealthKind, type VerifierHealthV1, type WatchHealth,
 }
 
 const HEALTH_LOCK_ATTEMPTS = 40
@@ -95,47 +96,46 @@ export async function updateVerifierHealth(
   await writeVerifierHealthUpdate(evidenceDir, change, now)
 }
 
-function mergeUnsentEpochs(
-  existing: readonly UnsentEpochNotice[] | undefined,
-  incoming: readonly UnsentEpochNotice[],
-): UnsentEpochNotice[] {
-  const byEpoch = new Map<string, UnsentEpochNotice>()
-  for (const notice of existing ?? []) byEpoch.set(notice.epoch, notice)
-  for (const notice of incoming) byEpoch.set(notice.epoch, notice)
-  return [...byEpoch.values()].sort((left, right) => {
-    const lNum = /^\d+$/.test(left.epoch)
-    const rNum = /^\d+$/.test(right.epoch)
-    if (lNum && rNum) {
-      const diff = BigInt(right.epoch) - BigInt(left.epoch)
-      return diff > 0n ? 1 : diff < 0n ? -1 : 0
-    }
-    return right.epoch.localeCompare(left.epoch)
-  })
+/** Records a missed-previous-epoch notice into `submit.unsentPreviousEpoch` (used on epoch rollover). */
+export async function recordUnsentPreviousEpoch(
+  evidenceDir: string,
+  notice: NonNullable<SubmitHealth['unsentPreviousEpoch']>,
+  now = Date.now(),
+): Promise<boolean> {
+  return writeVerifierHealthUpdate(evidenceDir, (current) => ({
+    submit: { ...(current.submit ?? IDLE_SUBMIT), unsentPreviousEpoch: notice },
+  }), now)
 }
 
 /**
- * Durably persists newly discovered expired-epoch notices into `health.json` (both in the durable
- * `unsentEpochs` list that later submits never clear, and in `submit.unsentPreviousEpoch` for the
- * Console banner) before marking epochs reported on disk. Returns the set of epoch strings retained
- * in `health.json`, or `null` when writing the snapshot failed.
+ * Says once, on rollover into `currentEpoch`, when `currentEpoch - 1` ended with runs no submit
+ * covered. Persists the notice into `health.json` before marking the epoch reported so both
+ * `verifier submit` and audit-only `verifier watch --no-submit` alert the gateway.
  */
-export async function recordUnsentEpochs(
+export async function warnUnsentPreviousEpoch(
   evidenceDir: string,
-  notices: readonly UnsentEpochNotice[],
-  now = Date.now(),
-): Promise<ReadonlySet<string> | null> {
-  if (notices.length === 0) return new Set()
-  const newest = notices[0]!
-  let persisted: ReadonlySet<string> | null = null
-  const ok = await writeVerifierHealthUpdate(evidenceDir, (current) => {
-    const merged = mergeUnsentEpochs(current.unsentEpochs, notices)
-    persisted = new Set(merged.map((entry) => entry.epoch))
-    return {
-      unsentEpochs: merged,
-      submit: { ...(current.submit ?? IDLE_SUBMIT), unsentPreviousEpoch: newest },
+  currentEpoch: bigint,
+  warn: (text: string) => void = (text) => console.warn(text),
+  persistNotice: (dir: string, notice: NonNullable<SubmitHealth['unsentPreviousEpoch']>) => Promise<boolean> = recordUnsentPreviousEpoch,
+): Promise<SubmitHealth['unsentPreviousEpoch']> {
+  if (currentEpoch === 0n) return null
+  try {
+    const previousEpoch = (currentEpoch - 1n).toString()
+    const unsent = await unsentEpochRuns(evidenceDir, previousEpoch)
+    if (!unsent) return null
+    warn(unsentEpochRunsMessage(unsent))
+    const items = unsent.outstanding?.items ?? []
+    const notice = {
+      epoch: previousEpoch,
+      summary: items.length > 0
+        ? `${items.slice(0, 2).map((item) => healthMessage(item)).join('; ')}${items.length > 2 ? `; and ${items.length - 2} more` : ''}`
+        : `${unsent.runIds.length} run(s) were never submitted in full`,
     }
-  }, now)
-  return ok ? persisted : null
+    if (await persistNotice(evidenceDir, notice)) await markUnsentReported(evidenceDir, previousEpoch)
+    return notice
+  } catch {
+    return null
+  }
 }
 
 const PROBE_BANK_UNUSABLE = /the probe bank for epoch (\d+) can't be used \(.*\);\s*move .+ aside and run again to build a new one/gi
@@ -156,10 +156,17 @@ function referenceEndpointAlertMessage(status: number): string {
   return upstreamHttpAlertMessage('reference endpoint returned', status, 'the reference provider credentials', 'reference provider credits or billing')
 }
 
-function findReferenceEndpointStatus(error: unknown): number | null {
+/** Walks `error` and up to four chained `.cause` objects without risking cycles. */
+function* errorCauses(error: unknown): Generator<object> {
   for (let current = error, depth = 0; current && typeof current === 'object' && depth < 5; depth += 1) {
-    if (current instanceof ReferenceEndpointError) return current.status
+    yield current
     current = (current as { cause?: unknown }).cause
+  }
+}
+
+function findReferenceEndpointStatus(error: unknown): number | null {
+  for (const cause of errorCauses(error)) {
+    if (cause instanceof ReferenceEndpointError) return cause.status
   }
   return null
 }
@@ -198,10 +205,9 @@ const RPC_CODES = new Set(['NETWORK_ERROR', 'SERVER_ERROR', 'TIMEOUT', 'RPC_UNAV
 /** The codes of an error and its causes (ethers', `RpcUnavailableError`'s). */
 function errorCodes(error: unknown): string[] {
   const codes: string[] = []
-  for (let current = error, depth = 0; current && typeof current === 'object' && depth < 5; depth += 1) {
-    const { code, cause } = current as { code?: unknown; cause?: unknown }
+  for (const cause of errorCauses(error)) {
+    const { code } = cause as { code?: unknown }
     if (typeof code === 'string') codes.push(code)
-    current = cause
   }
   return codes
 }
@@ -432,10 +438,8 @@ export interface SubmitReport {
   /** What stopped it, or stopped some of its models (optionally tagged with its submit stage). */
   errors: Array<unknown | SubmitStageError>
   epoch?: Pick<EpochHealth, 'epoch' | 'endsAt'>
-  /** Authoritative epoch-wide unsubmitted models (set only after an epoch-wide reconciliation). */
+  /** Models still pending submission in this epoch. */
   unsubmittedModels?: string[]
-  /** Pending models from a scoped submit (`--run-id`), merged without clearing other runs' pending models. */
-  addUnsubmittedModels?: string[]
   /** Updated confirmation deadline when this submit re-checked pending confirmations on-chain. */
   minConfirmationRemainingSec?: number | null
   /** Unix ms when `minConfirmationRemainingSec` was read, so slow sends do not stretch the deadline. */
@@ -531,17 +535,16 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
   await updateVerifierHealth(evidenceDir, (current) => {
     const previous = current.submit ?? IDLE_SUBMIT
     const lost = report.unsentPreviousEpoch ?? previous.unsentPreviousEpoch
-    if (report.skipped) return { submit: { ...previous, at: now, unsentPreviousEpoch: lost } }
+    if (report.skipped) {
+      if (!current.submit && !report.unsentPreviousEpoch) return null
+      return { submit: { ...previous, at: now, unsentPreviousEpoch: lost } }
+    }
     const worst = primarySubmitFailure(report.errors)
     const kind = worst?.kind ?? (report.pendingTxCount ? 'stuck_tx' : 'ok')
-    // Lost results are reported until this epoch's reach the chain, or the discovery epoch is over too.
-    const expiredNotice = report.epoch !== undefined && lost !== null && (
-      lost.discoveredEpoch !== undefined
-        ? epochsApart(lost.discoveredEpoch, report.epoch.epoch) >= 1n
-        : epochsApart(lost.epoch, report.epoch.epoch) > 1n
-    )
+    // Lost results are reported until this epoch's reach the chain, or the epoch after the lost one is over too.
     const reported = !report.unsentPreviousEpoch && lost !== null
-      && ((kind === 'ok' && report.sent === true) || expiredNotice)
+      && ((kind === 'ok' && report.sent === true)
+        || (report.epoch !== undefined && epochsApart(lost.epoch, report.epoch.epoch) > 1n))
     const stands = report.idle === true && kind === 'ok' && !previous.ok && previous.kind !== 'rpc_error'
       && !(previous.kind === 'stuck_tx' && report.stuckCleared === true)
     const gas = nextSubmitGasState(previous, report, kind, stands, now)
@@ -550,7 +553,6 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
         epoch: epochHealth(current.epoch, {
           ...report.epoch,
           unsubmittedModels: report.unsubmittedModels,
-          addUnsubmittedModels: report.addUnsubmittedModels,
           ...(report.minConfirmationRemainingSec !== undefined ? {
             minConfirmationRemainingSec: report.minConfirmationRemainingSec,
             confirmationCheckedAt: report.confirmationCheckedAt,

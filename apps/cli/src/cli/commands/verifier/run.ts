@@ -135,7 +135,7 @@ import {
   type EpochState,
 } from '../../../verifier/epoch-plan.js'
 import {
-  addModelAuditProblems, ChainUnreadableError, createWatchProgressReporter, epochHealth, healthMessage, isAuditorCausedUndecided, isRpcError, minConfirmationDeadlineSeconds, readVerifierHealth, recordFailedRunStatus, recordRunHealth, updateVerifierHealth, verifierEvidenceDir, verifierRunLockPath,
+  addModelAuditProblems, ChainUnreadableError, createWatchProgressReporter, epochHealth, healthMessage, isAuditorCausedUndecided, isRpcError, minConfirmationDeadlineSeconds, recordFailedRunStatus, recordRunHealth, updateVerifierHealth, VERIFIER_WATCH_ENV, verifierEvidenceDir, verifierRunLockPath, warnUnsentPreviousEpoch,
   type RunAuditProblems,
 } from '../../../verifier/health.js'
 import { getGlobalOptions } from '../types.js'
@@ -482,7 +482,6 @@ export async function loadRunConfirmations(input: {
   targets: Map<string, Map<string, ConfirmationTarget>>
   minConfirmationRemainingSec: number | null | undefined
   confirmationCheckedAt: number
-  auditorAddress?: string
 }> {
   const confirmationCheckedAt = input.observedAt ?? Date.now()
   const nowSec = input.now ?? Math.floor(confirmationCheckedAt / 1_000)
@@ -496,12 +495,10 @@ export async function loadRunConfirmations(input: {
     return { targets: new Map(), minConfirmationRemainingSec: undefined, confirmationCheckedAt }
   }
   let minConfirmationRemainingSec: number | null | undefined
-  let auditorAddress: string | undefined
   try {
     const auditor = await resolveAuditorAddress({
       config: input.config.verifier, dataDir: input.dataDir, flag: input.auditorFlag,
     })
-    auditorAddress = auditor.address
     const [auditors, events, required] = await Promise.all([
       input.approvedAuditors ?? loadApprovedAuditors(input.config, input.dataDir, input.epochWindow),
       loadEpochAuditEvents({ reader: client, epochStartedAt: input.epochWindow.startedAt, deploymentBlock: client.deploymentBlock }),
@@ -605,10 +602,10 @@ export async function loadRunConfirmations(input: {
         )
       }
     }
-    return { targets, minConfirmationRemainingSec, confirmationCheckedAt, auditorAddress }
+    return { targets, minConfirmationRemainingSec, confirmationCheckedAt }
   } catch (error) {
     console.warn(chalk.yellow(`Could not read reports waiting for a confirmation: ${asError(error).message}`))
-    return { targets: new Map(), minConfirmationRemainingSec, confirmationCheckedAt, auditorAddress }
+    return { targets: new Map(), minConfirmationRemainingSec, confirmationCheckedAt }
   }
 }
 
@@ -751,6 +748,15 @@ export function registerVerifierRunCommand(verifier: Command): void {
       const startedAt = Date.now()
       const globals = getGlobalOptions(command)
       const evidenceDir = verifierEvidenceDir((await loadConfig(globals.config).catch(() => null))?.verifier, globals.dataDir)
+      const recordHealth = shouldRecordRunHealth({
+        modelValue,
+        all: options.all,
+        peer: options.peer,
+        resumeRun: options.resumeRun,
+        confirm: options.confirm,
+        auditor: options.auditor,
+        fromWatch: process.env[VERIFIER_WATCH_ENV] === '1' || process.env[VERIFIER_WATCH_ENV] === 'no-submit',
+      })
       let last: VerifierRoundOutcome | null
       try {
         last = await runVerifierRounds(
@@ -759,13 +765,15 @@ export function registerVerifierRunCommand(verifier: Command): void {
         )
       } catch (error) {
         await recordFailedRunStatus(evidenceDir, startedAt, error)
-        await recordRunHealth(evidenceDir, { failedModels: new Map(), depositShortfall: null, error })
+        if (recordHealth) await recordRunHealth(evidenceDir, { failedModels: new Map(), depositShortfall: null, error })
         throw error
       }
-      await recordRunHealth(evidenceDir, {
-        failedModels: new Map([...(last?.healthEnrollmentFailures ?? last?.enrollmentFailures ?? []), ...last?.problems?.failedModels ?? []]),
-        depositShortfall: last?.problems?.depositShortfall ?? null,
-      })
+      if (recordHealth) {
+        await recordRunHealth(evidenceDir, {
+          failedModels: new Map([...(last?.healthEnrollmentFailures ?? last?.enrollmentFailures ?? []), ...last?.problems?.failedModels ?? []]),
+          depositShortfall: last?.problems?.depositShortfall ?? null,
+        })
+      }
       const exitCode = runCommandExitCode(last)
       if (exitCode !== 0) process.exitCode = exitCode
       console.log(`Next: antseed verifier submit`)
@@ -773,31 +781,22 @@ export function registerVerifierRunCommand(verifier: Command): void {
 }
 
 /**
- * Whether a run scanned pending confirmations for every configured model of the monitored auditor,
- * so its countdown may replace the shared epoch deadline in `health.json`.
+ * Only standard unscoped runs (or child runs spawned by `verifier watch`) update `health.json`,
+ * so ad-hoc single-model, `--all`, `--peer`, `--resume-run`, `--no-confirm`, or alternate
+ * `--auditor` runs never overwrite watch's shared status or confirmation countdown.
  */
-export function isFullConfirmationScan(input: {
-  assigned: boolean
-  configuredModels: readonly string[]
-  scannedModels: readonly string[]
-  resumeRun: boolean
-  confirmEnabled: boolean
-  auditorFlag?: string
-  /** Resolved auditor address whose confirmations were scanned. */
-  auditorAddress?: string
-  /** Auditor selected by the active `verifier watch` session, if any (`WatchHealth.auditor`). */
-  monitoredAuditor?: string | null
+export function shouldRecordRunHealth(input: {
+  modelValue?: string
+  all?: boolean
+  peer?: string
+  resumeRun?: string
+  confirm?: boolean
+  auditor?: string
+  fromWatch?: boolean
 }): boolean {
-  if (input.resumeRun || !input.confirmEnabled) return false
-  const resolvedAuditor = input.auditorAddress ?? input.auditorFlag?.trim()
-  if (input.monitoredAuditor) {
-    if (!resolvedAuditor || resolvedAuditor.toLowerCase() !== input.monitoredAuditor.toLowerCase()) return false
-  } else if (input.auditorFlag?.trim()) {
-    return false
-  }
-  if (input.assigned) return true
-  const scanned = new Set(input.scannedModels.map((model) => model.toLowerCase()))
-  return input.configuredModels.every((model) => scanned.has(model.toLowerCase()))
+  if (input.resumeRun) return false
+  if (input.fromWatch) return true
+  return !input.modelValue && !input.all && !input.peer?.trim() && !input.auditor?.trim() && input.confirm !== false
 }
 
 /**
@@ -1057,11 +1056,20 @@ export async function runVerifierRound(
       // are audited here too, as the same model, on this auditor's own probes.
       const configuredModels = configuredVerifierModels(config.verifier)
       const confirmationModels = assignedModels ? configuredModels : requestedModels
+      const recordHealth = shouldRecordRunHealth({
+        modelValue,
+        all: options.all,
+        peer: options.peer,
+        resumeRun: options.resumeRun,
+        confirm: options.confirm,
+        auditor: options.auditor,
+        fromWatch: process.env[VERIFIER_WATCH_ENV] === '1' || process.env[VERIFIER_WATCH_ENV] === 'no-submit',
+      })
       const scanNow = requestedResumeManifest || options.confirm === false
         ? null
         : { nowSec: await clock(), observedAt: Date.now() }
-      const { targets: confirmations, minConfirmationRemainingSec, confirmationCheckedAt, auditorAddress } = scanNow === null
-        ? { targets: new Map<string, Map<string, ConfirmationTarget>>(), minConfirmationRemainingSec: undefined, confirmationCheckedAt: Date.now(), auditorAddress: undefined }
+      const { targets: confirmations, minConfirmationRemainingSec, confirmationCheckedAt } = scanNow === null
+        ? { targets: new Map<string, Map<string, ConfirmationTarget>>(), minConfirmationRemainingSec: undefined, confirmationCheckedAt: Date.now() }
         : await loadRunConfirmations({
           config, dataDir: globalOptions.dataDir, auditorFlag: options.auditor, epochWindow, approvedAuditors,
           now: scanNow.nowSec, observedAt: scanNow.observedAt, testTiming,
@@ -1069,25 +1077,27 @@ export async function runVerifierRound(
           // every audited model's it is responsible for.
           models: confirmationModels,
         })
-      const monitoredAuditor = (await readVerifierHealth(evidenceDir))?.watch?.auditor ?? null
-      const fullConfirmationScan = isFullConfirmationScan({
-        assigned: Boolean(assignedModels),
-        configuredModels,
-        scannedModels: confirmationModels,
-        resumeRun: Boolean(requestedResumeManifest),
-        confirmEnabled: options.confirm !== false,
-        auditorFlag: options.auditor,
-        auditorAddress,
-        monitoredAuditor,
-      })
-      if (epochWindow.source === 'onchain') {
-        await updateVerifierHealth(evidenceDir, (current) => ({
-          epoch: epochHealth(current.epoch, {
-            epoch: epochWindow.epoch,
-            endsAt: epochWindow.endsAt,
-            ...(fullConfirmationScan ? { minConfirmationRemainingSec, confirmationCheckedAt } : {}),
-          }, confirmationCheckedAt),
-        }), confirmationCheckedAt)
+      if (recordHealth && epochWindow.source === 'onchain') {
+        // When watch runs with `--no-submit`, `submit` never runs to check rollover; report any
+        // missed previous epoch here and clear stale rollover notices once a newer epoch passes.
+        const watchNoSubmit = process.env[VERIFIER_WATCH_ENV] === 'no-submit'
+        const unsentPreviousEpoch = watchNoSubmit && /^\d+$/.test(epochWindow.epoch)
+          ? await warnUnsentPreviousEpoch(evidenceDir, BigInt(epochWindow.epoch), (line) => console.warn(chalk.yellow(line)))
+          : null
+        await updateVerifierHealth(evidenceDir, (current) => {
+          const lost = current.submit?.unsentPreviousEpoch
+          const clearExpiredLost = !unsentPreviousEpoch && lost != null
+            && /^\d+$/.test(lost.epoch) && /^\d+$/.test(epochWindow.epoch)
+            && BigInt(epochWindow.epoch) - BigInt(lost.epoch) > 1n
+          return {
+            epoch: epochHealth(current.epoch, {
+              epoch: epochWindow.epoch,
+              endsAt: epochWindow.endsAt,
+              ...(options.confirm !== false ? { minConfirmationRemainingSec, confirmationCheckedAt } : {}),
+            }, confirmationCheckedAt),
+            ...(clearExpiredLost && current.submit ? { submit: { ...current.submit, unsentPreviousEpoch: null } } : {}),
+          }
+        }, confirmationCheckedAt)
       }
       // Models outside this run's own models are audited only for the sellers awaiting a confirmation.
       const confirmationOnly = new Map<string, Map<string, ConfirmationTarget>>([...confirmations].filter(([model]) => (
@@ -2526,7 +2536,7 @@ export async function runVerifierRound(
             ...(testTiming ? { testTiming } : {}),
           })
           const pendingSubmitModels = models.map((entry) => entry.model).filter((model) => submittableModels.has(model))
-          if (epochWindow.source === 'onchain' && pendingSubmitModels.length > 0) {
+          if (recordHealth && epochWindow.source === 'onchain' && pendingSubmitModels.length > 0) {
             await updateVerifierHealth(evidenceDir, (current) => ({
               epoch: epochHealth(current.epoch, {
                 epoch: epochWindow.epoch,

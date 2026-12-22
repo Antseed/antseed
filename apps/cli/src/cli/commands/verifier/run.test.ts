@@ -550,93 +550,18 @@ test('a FLIPS probe value that cannot be read is no probe, with the reason, and 
   assert.deepEqual(parseFlipsProbe('{"pairs":[["amber","basin"],["dune","ember"]]}').probe, { pairs: [['amber', 'basin'], ['dune', 'ember']] })
 })
 
-test('a scoped single-model run preserves another model\'s imminent confirmation deadline', async () => {
-  const { isFullConfirmationScan } = await import('./run.js')
-  const { epochHealth } = await import('../../../verifier/health.js')
-  const { checkVerifier } = await import('../../../gateway/alerts/verifier.js')
+test('only standard unscoped runs or watch child runs record shared verifier health', async () => {
+  const { shouldRecordRunHealth } = await import('./run.js')
 
-  const NOW = Date.UTC(2026, 10, 10, 12)
-  const ENDS_AT = NOW / 1_000 + 24 * 3_600
-  const configuredModels = ['model-a', 'model-b']
-
-  // Full scan opened a deadline alert for model-b (30 min remaining).
-  assert.equal(isFullConfirmationScan({ assigned: true, configuredModels, scannedModels: configuredModels, resumeRun: false, confirmEnabled: true }), true)
-  const initialEpoch = epochHealth(undefined, { epoch: '7', endsAt: ENDS_AT, minConfirmationRemainingSec: 1_800, confirmationCheckedAt: NOW }, NOW)
-  assert.deepEqual(
-    checkVerifier({ health: { version: 1, updatedAt: NOW, epoch: initialEpoch }, watchAlive: true }, NOW + 1_000).issues.map((issue) => issue.type),
-    ['verifier.deadline_risk'],
-  )
-
-  // Scoped run for model-a only (or --resume-run / --no-confirm / --auditor) must not overwrite model-b's countdown.
-  assert.equal(isFullConfirmationScan({ assigned: false, configuredModels, scannedModels: ['model-a'], resumeRun: false, confirmEnabled: true }), false)
-  assert.equal(isFullConfirmationScan({ assigned: false, configuredModels, scannedModels: configuredModels, resumeRun: true, confirmEnabled: true }), false)
-  assert.equal(isFullConfirmationScan({ assigned: false, configuredModels, scannedModels: configuredModels, resumeRun: false, confirmEnabled: false }), false)
-  assert.equal(isFullConfirmationScan({ assigned: true, configuredModels, scannedModels: configuredModels, resumeRun: false, confirmEnabled: true, auditorFlag: '0x1' }), false)
-
-  const scopedFull = isFullConfirmationScan({ assigned: false, configuredModels, scannedModels: ['model-a'], resumeRun: false, confirmEnabled: true })
-  const afterScoped = epochHealth(initialEpoch, {
-    epoch: '7', endsAt: ENDS_AT, ...(scopedFull ? { minConfirmationRemainingSec: null, confirmationCheckedAt: NOW + 60_000 } : {}),
-  }, NOW + 60_000)
-  assert.equal(afterScoped.minConfirmationRemainingSec, 1_800)
-  assert.equal(afterScoped.confirmationCheckedAt, NOW)
-  const checked = checkVerifier({ health: { version: 1, updatedAt: NOW + 60_000, epoch: afterScoped }, watchAlive: true }, NOW + 60_000)
-  assert.deepEqual(checked.issues.map((issue) => issue.type), ['verifier.deadline_risk'])
-  assert.deepEqual(checked.recovered, [])
-
-  // An unscoped --all scan covering every configured model may clear the countdown.
-  assert.equal(isFullConfirmationScan({ assigned: false, configuredModels, scannedModels: ['MODEL-A', 'model-b'], resumeRun: false, confirmEnabled: true }), true)
-
-  // `verifier watch --no-submit --auditor <addr>` (and `watch --keystore`) records `watch.auditor`,
-  // so its assigned child `run --auditor <addr>` still updates the countdown while a one-off run for another auditor does not.
-  const dir = await mkdtemp(join(tmpdir(), 'antseed-watch-auditor-'))
-  try {
-    const { readVerifierHealth, updateVerifierHealth } = await import('../../../verifier/health.js')
-    const watchedAuditor = '0x00000000000000000000000000000000000000Aa'
-    const otherAuditor = '0x00000000000000000000000000000000000000bB'
-    await updateVerifierHealth(dir, () => ({
-      watch: { pid: 42, intervalMs: 600_000, startedAt: NOW, lastTickStartedAt: NOW, lastTickFinishedAt: null, tickCount: 1, auditor: watchedAuditor },
-    }), NOW)
-    const monitoredAuditor = (await readVerifierHealth(dir))?.watch?.auditor ?? null
-    assert.equal(
-      isFullConfirmationScan({
-        assigned: true, configuredModels, scannedModels: configuredModels, resumeRun: false, confirmEnabled: true,
-        auditorFlag: watchedAuditor.toLowerCase(), monitoredAuditor,
-      }),
-      true,
-    )
-    assert.equal(
-      isFullConfirmationScan({
-        assigned: true, configuredModels, scannedModels: configuredModels, resumeRun: false, confirmEnabled: true,
-        auditorFlag: otherAuditor, monitoredAuditor,
-      }),
-      false,
-    )
-    // Even without --auditor, a manual run resolved to a different auditor must not replace watch's countdown.
-    assert.equal(
-      isFullConfirmationScan({
-        assigned: false, configuredModels, scannedModels: configuredModels, resumeRun: false, confirmEnabled: true,
-        auditorAddress: otherAuditor, monitoredAuditor,
-      }),
-      false,
-    )
-    assert.equal(
-      isFullConfirmationScan({
-        assigned: false, configuredModels, scannedModels: configuredModels, resumeRun: false, confirmEnabled: true,
-        auditorAddress: watchedAuditor.toLowerCase(), monitoredAuditor,
-      }),
-      true,
-    )
-    await updateVerifierHealth(dir, (current) => ({
-      epoch: epochHealth(current.epoch, { epoch: '7', endsAt: ENDS_AT, minConfirmationRemainingSec: 1_800, confirmationCheckedAt: NOW }, NOW),
-    }), NOW)
-    const afterWatchTick = (await readVerifierHealth(dir))!
-    assert.deepEqual(
-      checkVerifier({ health: afterWatchTick, watchAlive: true }, NOW + 1_000).issues.map((issue) => issue.type),
-      ['verifier.deadline_risk'],
-    )
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
+  assert.equal(shouldRecordRunHealth({}), true)
+  assert.equal(shouldRecordRunHealth({ fromWatch: true, auditor: '0x1', confirm: false }), true)
+  assert.equal(shouldRecordRunHealth({ modelValue: 'model-a' }), false)
+  assert.equal(shouldRecordRunHealth({ all: true }), false)
+  assert.equal(shouldRecordRunHealth({ peer: '0xpeer' }), false)
+  assert.equal(shouldRecordRunHealth({ resumeRun: '0xrun' }), false)
+  assert.equal(shouldRecordRunHealth({ resumeRun: '0xrun', fromWatch: true }), false)
+  assert.equal(shouldRecordRunHealth({ auditor: '0x1' }), false)
+  assert.equal(shouldRecordRunHealth({ confirm: false }), false)
 })
 
 test('loadRunConfirmations anchors confirmationCheckedAt to pre-scan observedAt so slow scans do not delay warnings', async () => {

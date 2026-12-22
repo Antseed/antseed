@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { Button, DataTable, Modal, TextField, useToast } from '@antseed/ui'
-import { api } from '../api'
+import { api, errorMessage } from '../api'
 import type { AlertDelivery, AlertDestination, AlertsConfig, AlertSettings, VerifierAlertSummary } from '../api/types'
 import { useConsole } from '../app/context'
 import { Icon } from '../components/icons'
@@ -159,18 +160,25 @@ function lastDelivery(destination: AlertDestination) {
 
 function Destinations({ workspaceId, config, canManageVerifier }: { workspaceId: string; config: AlertsConfig; canManageVerifier: boolean }) {
   const toast = useToast()
+  const queryClient = useQueryClient()
   const [dialog, setDialog] = useState<{ editing: AlertDestination | null } | null>(null)
   const [secret, setSecret] = useState<string | null>(null)
   const [deleting, setDeleting] = useState<AlertDestination | null>(null)
   const [rotating, setRotating] = useState<AlertDestination | null>(null)
   const invalidate = [qk.alertsScope(workspaceId)]
+  const onWriteError = (error: Error) => {
+    toast(errorMessage(error), 'danger')
+    void queryClient.invalidateQueries({ queryKey: qk.alertsScope(workspaceId) })
+  }
   const test = useConsoleMutation({
     mutationFn: (destination: AlertDestination) => api.alerts.test(workspaceId, destination.id),
     onSuccess: (result, destination) => toast(result.ok ? `Test alert sent to ${destination.label}` : `Test to ${destination.label} failed: ${result.error}`, result.ok ? 'success' : 'danger'),
+    onError: onWriteError,
     invalidate,
   })
   const enable = useConsoleMutation({
     mutationFn: (destination: AlertDestination) => api.alerts.updateDestination(workspaceId, destination.id, { enabled: !destination.enabled }),
+    onError: onWriteError,
     invalidate,
   })
   const rotate = useConsoleMutation({
@@ -289,14 +297,17 @@ export default function Alerts() {
     <div className="gc-page">
       <PageHeader title="Alerts" description={`Hear about low credits and spend limits in ${workspace.name} before requests start failing.`} />
       <QueryView query={config} keepDataOnError={!isTerminalAlertsError(config.error)} refreshErrorTitle="Could not refresh alerts">
-        {(data) => (
-          <div className="gc-stack">
-            {canManageVerifier && data.verifierAvailable && data.verifier && <VerifierStatus verifier={data.verifier} />}
-            <Destinations workspaceId={workspace.id} config={data} canManageVerifier={canManageVerifier} />
-            <Thresholds workspaceId={workspace.id} settings={data.settings} />
-            <Deliveries workspaceId={workspace.id} destinations={data.destinations} canManageVerifier={canManageVerifier} />
-          </div>
-        )}
+        {(data) => {
+          const liveCanManageVerifier = canManageVerifier && data.canManageVerifier !== false
+          return (
+            <div className="gc-stack">
+              {liveCanManageVerifier && data.verifierAvailable && data.verifier && <VerifierStatus verifier={data.verifier} />}
+              <Destinations workspaceId={workspace.id} config={data} canManageVerifier={liveCanManageVerifier} />
+              <Thresholds workspaceId={workspace.id} settings={data.settings} />
+              <Deliveries workspaceId={workspace.id} destinations={data.destinations} canManageVerifier={liveCanManageVerifier} />
+            </div>
+          )
+        }}
       </QueryView>
     </div>
   )

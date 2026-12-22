@@ -137,7 +137,7 @@ antseed-verifier buyer start
 
 To manage deposits in the [Gateway Console](/docs/gateway) and get Telegram, webhook or email alerts for the verifier, run `antseed-verifier gateway start` instead of `buyer start`. The gateway runs and supervises the buyer in the same data directory, so `verifier run` finds `buyer.state.json` automatically. Keep that gateway dedicated to auditing so its higher price cap does not apply to everyday traffic.
 
-If another Antseed app already uses port 8377, set `buyer.proxyPort` to a free port in the config first.
+If another Antseed app already uses port 8377, set `buyer.proxyPort` to a free port in the config first. When starting a second gateway on the same host, also pass `--port <free-port>` to `antseed-verifier gateway start` (the gateway listens on port 8379 by default).
 
 If its price cap is too low for an audited model, `verifier run` stops and says what to set (see [Your buyer's price cap](/docs/verify/audits#your-buyers-price-cap)).
 

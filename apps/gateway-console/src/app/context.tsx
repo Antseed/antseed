@@ -28,11 +28,10 @@ export function rememberWorkspace(workspaceId: string): void {
   try { localStorage.setItem(WORKSPACE_KEY, workspaceId) } catch { /* storage unavailable */ }
 }
 
-/** Picks the requested workspace if accessible, else the remembered one, else the default, else the first. */
-export function pickWorkspace(me: Me, remembered: string | null, requested?: string | null): WorkspaceSummary | null {
+/** Picks the remembered workspace if still accessible, else the default, else the first. */
+export function pickWorkspace(me: Me, remembered: string | null): WorkspaceSummary | null {
   const entries = me.workspaces.map((entry) => entry.workspace)
-  const byId = (id: string | null | undefined) => (id ? entries.find((ws) => ws.id === id) : undefined)
-  return byId(requested) ?? byId(remembered) ?? entries.find((ws) => ws.isDefault) ?? entries[0] ?? null
+  return entries.find((ws) => ws.id === remembered) ?? entries.find((ws) => ws.isDefault) ?? entries[0] ?? null
 }
 
 /** Usage/log filter for the current scope: the open workspace, narrowed to the member unless they administer it. */

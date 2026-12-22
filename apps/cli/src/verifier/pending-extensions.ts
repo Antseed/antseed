@@ -1,5 +1,6 @@
-import { readFile } from 'node:fs/promises'
-import { epochVerifierRunManifests, type ModelAuditSummaryV1 } from './audit-artifacts.js'
+import { readdir, readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { ModelAuditSummaryV1, VerifierRunManifestV1 } from './audit-artifacts.js'
 import type { ModelVerificationTargetResult } from './model-run.js'
 import { verifyProxyAuditEvidenceFile } from './proxy-evidence.js'
 import { extensionSets, stageOneVerdict } from './close-call.js'
@@ -29,7 +30,7 @@ export async function loadPendingExtensions(
 ): Promise<Map<string, PendingExtension>> {
   const wanted = new Set(models.map((model) => model.toLowerCase()))
   const latest = new Map<string, Omit<PendingExtension, 'firstReferenceId'>>()
-  for (const manifest of await epochVerifierRunManifests(evidenceDir, epoch)) {
+  for (const manifest of await epochRunManifests(evidenceDir, epoch)) {
     for (const entry of manifest.models) {
       if (!wanted.has(entry.model.toLowerCase())) continue
       let summary: ModelAuditSummaryV1
@@ -59,4 +60,26 @@ export async function loadPendingExtensions(
     pending.set(key, { ...entry, firstReferenceId })
   }
   return pending
+}
+
+async function epochRunManifests(evidenceDir: string, epoch: string): Promise<VerifierRunManifestV1[]> {
+  const runsDir = join(evidenceDir, 'runs')
+  let names: string[]
+  try {
+    names = await readdir(runsDir)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw error
+  }
+  const manifests: VerifierRunManifestV1[] = []
+  for (const name of names) {
+    if (!name.endsWith('.json') || name.endsWith('.summary.json')) continue
+    try {
+      const parsed = JSON.parse(await readFile(join(runsDir, name), 'utf8')) as VerifierRunManifestV1
+      if (parsed.kind === 'antseed-verifier-run-manifest' && parsed.epoch === epoch) manifests.push(parsed)
+    } catch {
+      // A manifest being written or a foreign file.
+    }
+  }
+  return manifests.sort((left, right) => left.completedAt.localeCompare(right.completedAt))
 }

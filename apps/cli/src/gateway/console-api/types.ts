@@ -714,6 +714,8 @@ export interface VerifierAlertSummary {
   notStarted?: boolean
   /** True when the latest run was `antseed verifier watch --once` and has finished (process exited on purpose). */
   idle?: boolean
+  /** Present when the gateway could not read the verifier health snapshot (permissions, corrupt JSON, I/O error). */
+  readError?: string
   /** When its last finished tick ended; null before the first one. */
   lastTickAt: number | null
   epoch: string | null
@@ -725,6 +727,8 @@ export interface AlertsConfig {
   destinations: AlertDestination[]
   /** Whether the gateway host has an SMTP server for alert emails (ANTSEED_GATEWAY_SMTP_URL and ANTSEED_GATEWAY_SMTP_FROM). */
   emailAvailable: boolean
+  /** Whether the current caller is permitted to view and manage host verifier alerts in this workspace. */
+  canManageVerifier?: boolean
   /** Whether a verifier is configured or has run on the gateway's host. Absent from older gateways. */
   verifierAvailable?: boolean
   verifier?: VerifierAlertSummary | null

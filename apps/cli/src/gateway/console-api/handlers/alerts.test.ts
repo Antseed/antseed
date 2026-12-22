@@ -154,7 +154,7 @@ test('host verifier alerts and status are restricted to org admins in the defaul
   try {
     // Non-default workspace never exposes host verifier status or subscriptions, even to an org owner.
     const ownerOther = (await call(server.port, 'GET', otherBase, { who: 'owner' })).body as AlertsConfig
-    assert.deepEqual([ownerOther.verifierAvailable, ownerOther.verifier], [false, null])
+    assert.deepEqual([ownerOther.canManageVerifier, ownerOther.verifierAvailable, ownerOther.verifier], [false, false, null])
     assert.equal(
       (await call(server.port, 'POST', `${otherBase}/destinations`, {
         who: 'owner', body: { kind: 'email', label: 'Other V', target: 'ops@example.com', events: ['verifier'] },
@@ -174,7 +174,7 @@ test('host verifier alerts and status are restricted to org admins in the defaul
     // Delegated workspace admin sees no host verifier on either workspace and cannot create or tamper with verifier destinations.
     for (const path of [base, otherBase]) {
       const cfg = (await call(server.port, 'GET', path, { who: 'wsAdmin' })).body as AlertsConfig
-      assert.deepEqual([cfg.verifierAvailable, cfg.verifier], [false, null])
+      assert.deepEqual([cfg.canManageVerifier, cfg.verifierAvailable, cfg.verifier], [false, false, null])
       assert.equal(
         (await call(server.port, 'POST', `${path}/destinations`, {
           who: 'wsAdmin', body: { kind: 'webhook', label: 'Sneaky', target: 'https://hooks.example.test/v', events: ['verifier'] },
@@ -213,6 +213,8 @@ test('host verifier alerts and status are restricted to org admins in the defaul
 
     const ownerConfig = (await call(server.port, 'GET', base, { who: 'owner' })).body as AlertsConfig
     const adminConfig = (await call(server.port, 'GET', base, { who: 'wsAdmin' })).body as AlertsConfig
+    assert.equal(ownerConfig.canManageVerifier, true)
+    assert.equal(adminConfig.canManageVerifier, false)
     assert.equal(ownerConfig.destinations.find((d) => d.id === verifierOnlyId)!.lastError, 'HTTP 502 verifier')
     assert.notEqual(ownerConfig.destinations.find((d) => d.id === verifierOnlyId)!.lastSentAt, null)
     assert.equal(ownerConfig.destinations.find((d) => d.id === destId)!.lastError, 'HTTP 500 verifier')
@@ -263,6 +265,19 @@ test('host verifier alerts and status are restricted to org admins in the defaul
     assert.equal((await call(server.port, 'DELETE', `${base}/destinations/${regularId}`, { who: 'wsAdmin' })).status, 200)
     assert.equal((await call(server.port, 'DELETE', `${base}/destinations/${verifierOnlyId}`, { who: 'owner' })).status, 200)
     assert.equal((await call(server.port, 'DELETE', `${base}/destinations/${destId}`, { who: 'owner' })).status, 200)
+    // When verifier health cannot be read, authorized org admins see the read-error state while delegated admins stay blind.
+    verifier = {
+      running: false,
+      readError: 'The gateway cannot read the verifier health snapshot.',
+      lastTickAt: null,
+      epoch: null,
+      issues: [{ code: 'verifier.unreadable', severity: 'warning', title: 'Verifier monitoring unavailable', message: 'Cannot read.' }],
+    }
+    const ownerUnreadable = (await call(server.port, 'GET', base, { who: 'owner' })).body as AlertsConfig
+    assert.equal(ownerUnreadable.verifierAvailable, true)
+    assert.equal(ownerUnreadable.verifier?.readError, 'The gateway cannot read the verifier health snapshot.')
+    const adminUnreadable = (await call(server.port, 'GET', base, { who: 'wsAdmin' })).body as AlertsConfig
+    assert.deepEqual([adminUnreadable.canManageVerifier, adminUnreadable.verifierAvailable, adminUnreadable.verifier], [false, false, null])
   } finally {
     verifier = savedVerifier
   }

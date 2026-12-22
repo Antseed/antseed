@@ -188,16 +188,29 @@ test('submits: failed, stuck or unreachable twice in a row, and an epoch\'s lost
   assert.deepEqual(incidents({ submit: submit({ unsentPreviousEpoch: { epoch: '6', summary: 'model-a' } }) }), ['verifier.epoch_unsent:6'])
 })
 
-test('deadlines: unsent models in the last 2 hours, a confirmation in its last 3', () => {
-  const ends = (hours: number, models = ['model-a']) => incidents({ epoch: epoch({ endsAt: NOW / 1_000 + hours * 3_600, unsubmittedModels: models }) })
-  assert.deepEqual(ends(3), [])
-  assert.deepEqual(ends(2), ['verifier.deadline_risk'])
-  assert.deepEqual(ends(1, []), [])
-  assert.deepEqual(ends(-1), [], 'the epoch is over')
-  const confirms = (remaining: number, checkedAgoMs = 0) => incidents({ epoch: epoch({ minConfirmationRemainingSec: remaining, confirmationCheckedAt: NOW - checkedAgoMs }) })
-  assert.deepEqual(confirms(4 * 3_600), [])
-  assert.deepEqual(confirms(4 * 3_600, 2 * HOUR), ['verifier.deadline_risk'], 'counted down since it was read')
-  assert.deepEqual(confirms(3_600, 2 * HOUR), [], 'another auditor\'s turn now')
+test('deadlines: unsent models in the last 2 hours, a confirmation in its last 3, and expiry never emits recovery', () => {
+  const ends = (hours: number, models = ['model-a']) => checkVerifier(
+    snapshot({ epoch: epoch({ endsAt: NOW / 1_000 + hours * 3_600, unsubmittedModels: models }) }), NOW,
+  )
+  assert.deepEqual(ends(3).issues.map((i) => i.incident), [])
+  assert.deepEqual(ends(2).issues.map((i) => i.incident), ['verifier.deadline_risk:7'])
+  assert.deepEqual(ends(1, []).issues.map((i) => i.incident), [])
+  assert.deepEqual(ends(1, []).recovered.map((r) => r.type), ['verifier.deadline_ok'], 'verified clear before cutoff recovers')
+
+  const expiredEpoch = ends(-1)
+  assert.deepEqual(expiredEpoch.issues, [], 'the epoch is over')
+  assert.deepEqual(expiredEpoch.recovered, [], 'expired unsubmitted epoch never emits verifier.deadline_ok')
+  assert.ok(expiredEpoch.superseded.includes('verifier.deadline_risk:7'))
+
+  const confirms = (remaining: number, checkedAgoMs = 0) => checkVerifier(
+    snapshot({ epoch: epoch({ minConfirmationRemainingSec: remaining, confirmationCheckedAt: NOW - checkedAgoMs }) }), NOW,
+  )
+  assert.deepEqual(confirms(4 * 3_600).issues.map((i) => i.incident), [])
+  assert.deepEqual(confirms(4 * 3_600, 2 * HOUR).issues.map((i) => i.incident), ['verifier.deadline_risk:7'], 'counted down since it was read')
+  const expiredConfirm = confirms(3_600, 2 * HOUR)
+  assert.deepEqual(expiredConfirm.issues, [], 'another auditor\'s turn now')
+  assert.deepEqual(expiredConfirm.recovered, [], 'expired confirmation turn never emits verifier.deadline_ok')
+  assert.ok(expiredConfirm.superseded.includes('verifier.deadline_risk:7'))
 })
 
 test('the console summary lists the issues without their data', () => {

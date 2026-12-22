@@ -50,8 +50,3 @@ export class PreRunError extends Error {
     this.code = found.chainUnreadable ? 'RPC_UNAVAILABLE' : undefined
   }
 }
-
-/** The error that stops a run, listing every problem found before it started. */
-export function preRunError(problems: readonly string[], causes: Partial<Omit<PreRunProblems, 'problems'>> = {}): PreRunError {
-  return new PreRunError({ depositShortfall: null, chainUnreadable: false, ...causes, problems })
-}

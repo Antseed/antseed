@@ -1727,13 +1727,14 @@ test('a first look still to be recovered stops holding its window once a complet
 }))
 
 test('verifier run records its outcome and the epoch in the health snapshot, also when it stops before it starts', async () => withScenario(async (scenario) => {
+  scenario.assigned = true
   const { loadConfig } = fakeHolder.laneFakes
   fakeHolder.laneFakes['loadConfig'] = async () => loadConfig!()
   const runCommand = async () => {
     const program = new Command().exitOverride().option('--data-dir <path>').option('--config <path>')
     const verifier = program.command('verifier')
     registerVerifierRunCommand(verifier)
-    await program.parseAsync(['--data-dir', scenario.dir, '--config', join(scenario.dir, 'config.json'), 'verifier', 'run', '--all', '--no-confirm', '--skip-version-check'], { from: 'user' })
+    await program.parseAsync(['--data-dir', scenario.dir, '--config', join(scenario.dir, 'config.json'), 'verifier', 'run', '--skip-version-check'], { from: 'user' })
   }
   await runCommand()
   const health = (await readVerifierHealth(scenario.evidenceDir))!
@@ -1788,6 +1789,7 @@ test('a submit with no run to send keeps an earlier submit\'s failure and balanc
 }))
 
 test('an audit-only run records newly completed submittable models so deadline alerts fire without submit', async () => withScenario(async (scenario) => {
+  scenario.assigned = true
   const peer = 'aa'.repeat(20)
   scenario.snapshots = [snapshot([{ ...seller(peer, ['model-a']), onChainAgentId: 7 } as PeerInfo])]
   const verdict = computeKbfVerdict({ selfHamming: 30, selfTotal: 300, minCoverage: 0.5, minDiffCoverage: 0.8, targetMatchVector: Array.from({ length: 100 }, () => 1) })
@@ -1796,7 +1798,7 @@ test('an audit-only run records newly completed submittable models so deadline a
     correctProbeCount: 100, incorrectProbeCount: 0, correctRate: 1,
   })
   scenario.questionSets = new Set(['model-a'])
-  await scenario.run()
+  await scenario.run({ confirm: true })
   const health = (await readVerifierHealth(scenario.evidenceDir))!
   assert.deepEqual(health.epoch!.unsubmittedModels, ['model-a'])
   // Entering the last 2 hours of the epoch without running submit must raise verifier.deadline_risk.

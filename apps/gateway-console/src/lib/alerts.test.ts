@@ -1,8 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { environmentManager, QueryClient, QueryObserver } from '@tanstack/react-query'
 import { ConsoleApiError } from '../api/client'
-import type { AlertsConfig, Me } from '../api/types'
-import { pickWorkspace } from '../app/context'
+import type { AlertsConfig } from '../api/types'
 import {
   alertGroupsFor, alertSettingsDraft, alertSettingsErrors, alertSettingsInput, destinationChanges, destinationReady, EMPTY_DESTINATION, newDestinationInput,
   verifierAttention, verifierStatusText,
@@ -12,7 +11,6 @@ import {
   ALERTS_VERIFIER_POLL_MS, ALERTS_VERIFIER_REDISCOVER_MS, alertDeliveriesQueryOptions, alertsConfigQueryOptions, alertsRefetchInterval,
   isTerminalAlertsError,
 } from './queries'
-import { formatConsolePath, loginPathFor, parseLocation, safeReturnPath } from './router'
 
 describe('alert settings form', () => {
   it('shows saved USD amounts without trailing zeros and sends them back as typed', () => {
@@ -81,6 +79,8 @@ describe('verifier alerts', () => {
     expect(verifierStatusText({ ...verifier, running: false, notStarted: true, issues: [issue('a')] })).toBe('Verifier: 1 issue')
     expect(verifierStatusText({ ...verifier, running: false, idle: true, issues: [] })).toBe('Verifier idle')
     expect(verifierStatusText({ ...verifier, running: false, idle: true, issues: [issue('a')] })).toBe('Verifier: 1 issue')
+    expect(verifierStatusText({ ...verifier, running: false, readError: 'cannot read', issues: [issue('Verifier monitoring unavailable')] }))
+      .toBe('Verifier monitoring unavailable')
   })
 
   it('keeps polling slowly when a current gateway reports no verifier and discovers one started later', async () => {
@@ -232,50 +232,8 @@ describe('verifier alerts', () => {
     expect(verifierAttention(withIssue, new ConsoleApiError(403, 'forbidden', 'revoked'))).toBeNull()
     expect(verifierAttention(withIssue, new ConsoleApiError(404, 'not_found', 'deleted'))).toBeNull()
     expect(verifierAttention(withIssue, new ConsoleApiError(502, 'bad_gateway', 'busy'))).toBe('Verifier run failed')
-  })
-
-  it('formats console paths consistently with segments, query strings and hashes', () => {
-    expect(formatConsolePath({ page: 'alerts', rest: [], query: new URLSearchParams('tab=all'), hash: 'top' })).toBe('alerts?tab=all#top')
-    expect(formatConsolePath({ page: 'requests', rest: ['a/b'], query: new URLSearchParams() })).toBe('requests/a%2Fb')
-    expect(formatConsolePath({ page: '', rest: [], query: new URLSearchParams() })).toBe('')
-  })
-
-  it('preserves a verifier notification link and requested workspace through sign-in while blocking unsafe redirects', () => {
-    const me = {
-      workspaces: [
-        { workspace: { id: 'ws_default', name: 'Default', isDefault: true }, role: 'admin' },
-        { workspace: { id: 'ws_team', name: 'Team', isDefault: false }, role: 'admin' },
-      ],
-    } as Me
-    // Signed-out visitor opens an alert link while another workspace was remembered.
-    const opened = parseLocation('/console/alerts', '?workspace=ws_default')
-    const loginPath = loginPathFor(opened)
-    expect(loginPath).toBe('login?next=alerts%3Fworkspace%3Dws_default')
-
-    // After sign-in, LoginPage restores the validated return path and MemberConsole switches to Default.
-    const loginLocation = parseLocation(`/console/${loginPath.split('?')[0]}`, `?${loginPath.split('?')[1]}`)
-    const restored = safeReturnPath(loginLocation.query.get('next'))
-    expect(restored).toBe('alerts?workspace=ws_default')
-    const [restoredPage, restoredSearch] = restored!.split('?')
-    const afterLogin = parseLocation(`/console/${restoredPage}`, `?${restoredSearch}`)
-    expect(afterLogin.page).toBe('alerts')
-    expect(pickWorkspace(me, 'ws_team', afterLogin.query.get('workspace'))?.id).toBe('ws_default')
-
-    // An inaccessible workspace falls back to the remembered one.
-    expect(pickWorkspace(me, 'ws_team', 'ws_other')?.id).toBe('ws_team')
-
-    // External URLs, protocol-relative paths, raw/encoded traversals and auth pages are rejected.
-    expect(safeReturnPath('https://evil.example/alerts')).toBeNull()
-    expect(safeReturnPath('//evil.example/alerts')).toBeNull()
-    expect(safeReturnPath('javascript:alert(1)')).toBeNull()
-    expect(safeReturnPath('alerts/../settings')).toBeNull()
-    expect(safeReturnPath('alerts/%2e%2e/settings')).toBeNull()
-    expect(safeReturnPath('alerts/%2E%2E/settings')).toBeNull()
-    expect(safeReturnPath('alerts/%2e/settings')).toBeNull()
-    expect(safeReturnPath('alerts/%2e%2e')).toBeNull()
-    expect(safeReturnPath('alerts/%5csettings')).toBeNull()
-    expect(safeReturnPath('login?next=alerts')).toBeNull()
-    expect(safeReturnPath('\\evil')).toBeNull()
+    // Live server capability revocation clears the nav dot even before /me refreshes.
+    expect(verifierAttention({ ...withIssue, canManageVerifier: false })).toBeNull()
   })
 
   it('immediately hides cached verifier issues, destination status and deliveries when an org admin is demoted', () => {

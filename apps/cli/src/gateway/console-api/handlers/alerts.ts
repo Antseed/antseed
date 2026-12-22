@@ -5,7 +5,7 @@
 import { emailConfigured } from '../../alerts/channels.js'
 import {
   alertDeliveryView, alertDestinationView, alertSettingsView, createAlertDestination, deleteAlertDestination,
-  findAlertDestination, requireVerifierAccess, rotateAlertSigningSecret, updateAlertDestination, updateAlertSettings,
+  requireManageableAlertDestination, rotateAlertSigningSecret, updateAlertDestination, updateAlertSettings,
 } from '../../services/alerts.js'
 import { canAccessVerifierAlerts, requestActor, requireWorkspaceAccess } from '../access.js'
 import type { ConsoleDeps } from '../deps.js'
@@ -32,6 +32,7 @@ export function registerAlertRoutes(router: ConsoleRouter, deps: ConsoleDeps): v
       settings: alertSettingsView(store.getAlertSettings(ws.id)),
       destinations: store.listAlertDestinations(ws.id).map((record) => alertDestinationView(record, { includeVerifierStatus: allowVerifier })),
       emailAvailable: deps.alerts ? deps.alerts.emailConfigured() : emailConfigured(process.env),
+      canManageVerifier: allowVerifier,
       verifierAvailable: allowVerifier && verifier !== null,
       verifier,
     }
@@ -69,8 +70,10 @@ export function registerAlertRoutes(router: ConsoleRouter, deps: ConsoleDeps): v
 
   router.add('POST', '/workspaces/:id/alerts/destinations/:dest/test', async (request): Promise<AlertTestResult> => {
     const ws = workspace(request)
-    const destination = findAlertDestination(deps, ws, request.params['dest'] ?? '')
-    requireVerifierAccess(destination.events, { allowVerifier: canAccessVerifierAlerts(store, request.principal, ws) })
+    const destination = requireManageableAlertDestination(
+      deps, ws, request.params['dest'] ?? '',
+      { allowVerifier: canAccessVerifierAlerts(store, request.principal, ws) },
+    )
     if (!deps.alerts) throw new ConsoleError(503, 'alerts_unavailable', 'Alerts are not running in this gateway.')
     return deps.alerts.sendTest(destination)
   })

@@ -8,7 +8,7 @@ import { SellerShell } from '../components/SellerShell'
 import { ErrorAlert, LoadingRows } from '../components/ui'
 import { canOpen, isSellerPage, movedPagePath, viewerFor, type PageId, NAV_ITEMS } from '../lib/nav'
 import { useBranding, useMe } from '../lib/queries'
-import { formatConsolePath, loginPathFor, navigate, parseLocation, rememberReturnPath, returnPathFromLocation, takeReturnPath, useLocation } from '../lib/router'
+import { navigate, parseLocation, useLocation } from '../lib/router'
 import { EnrollPage, LoginPage } from '../pages/Auth'
 import { ConsoleContext, pickWorkspace, rememberedWorkspace, rememberWorkspace, type ConsoleContextValue } from './context'
 
@@ -80,32 +80,14 @@ function isPageId(value: string): value is PageId {
 }
 
 function MemberConsole({ me, page }: { me: Me; page: string }) {
-  const location = useLocation()
-  const requestedWorkspace = location.query.get('workspace')
-  const [workspaceId, setWorkspaceId] = useState<string | null>(() => pickWorkspace(me, rememberedWorkspace(), requestedWorkspace)?.id ?? null)
+  const [workspaceId, setWorkspaceId] = useState<string | null>(() => pickWorkspace(me, rememberedWorkspace())?.id ?? null)
   const workspace = pickWorkspace(me, workspaceId)
   const queryClientInstance = useQueryClient()
+  const location = useLocation()
   const moved = movedPagePath(location.page, location.rest)
   useEffect(() => {
     if (moved) navigate(moved, { replace: true })
   }, [moved])
-  // Restore a saved post-login destination when an OIDC redirect lands back on bare `/console`.
-  useEffect(() => {
-    if (location.page !== '') return
-    const saved = takeReturnPath()
-    if (saved) navigate(saved, { replace: true })
-  }, [location.page])
-  useEffect(() => {
-    if (!requestedWorkspace) return
-    if (me.workspaces.some((entry) => entry.workspace.id === requestedWorkspace)) {
-      rememberWorkspace(requestedWorkspace)
-      setWorkspaceId(requestedWorkspace)
-    }
-    if (moved) return
-    const nextQuery = new URLSearchParams(location.query)
-    nextQuery.delete('workspace')
-    navigate(formatConsolePath({ page: location.page, rest: location.rest, query: nextQuery, hash: location.hash }), { replace: true })
-  }, [me, moved, requestedWorkspace, location.page, location.rest, location.query, location.hash])
 
   const value = useMemo<ConsoleContextValue | null>(() => {
     if (!workspace) return null
@@ -179,13 +161,10 @@ function SessionGate({ page }: { page: string }) {
   const me = useMe(sellerLinkToken === null || !sellerSession.isPending)
   // The seller dashboard has no sign-in page: its session comes from the link the CLI printed.
   const sellerLink = isApiError(me.error, 'seller_link_required')
-  const location = useLocation()
   const unauthorized = isApiError(me.error) && me.error.status === 401 && !sellerLink
   useEffect(() => {
-    if (!unauthorized) return
-    rememberReturnPath(returnPathFromLocation(location))
-    navigate(loginPathFor(location), { replace: true })
-  }, [unauthorized, location])
+    if (unauthorized) navigate('login', { replace: true })
+  }, [unauthorized])
 
   if ((sellerLinkToken !== null && sellerSession.isPending) || me.isLoading || unauthorized) return <div className="gc-centered"><LoadingRows rows={3} /></div>
   if (sellerLink) {

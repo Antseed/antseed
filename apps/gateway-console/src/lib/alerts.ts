@@ -26,6 +26,7 @@ function issueCount(count: number): string {
 
 /** The verifier in one line. */
 export function verifierStatusText(verifier: VerifierAlertSummary): string {
+  if (verifier.readError) return 'Verifier monitoring unavailable'
   const { notStarted, idle, running, issues } = verifier
   if (!notStarted && !idle && !running) return 'Verifier stopped'
   if (issues.length > 0) return `Verifier: ${issueCount(issues.length)}`
@@ -34,12 +35,12 @@ export function verifierStatusText(verifier: VerifierAlertSummary): string {
   return 'Verifier running'
 }
 
-/** Why the Alerts nav item has a dot, or null. Older gateways report no verifier, and terminal access errors clear stale status. */
+/** Why the Alerts nav item has a dot, or null. Older gateways report no verifier, and revoked/terminal access clears stale status. */
 export function verifierAttention(
-  config: Pick<AlertsConfig, 'verifierAvailable' | 'verifier'> | undefined,
+  config: Pick<AlertsConfig, 'canManageVerifier' | 'verifierAvailable' | 'verifier'> | undefined,
   error?: unknown,
 ): string | null {
-  if (isTerminalAlertsError(error)) return null
+  if (isTerminalAlertsError(error) || config?.canManageVerifier === false) return null
   const issues = config?.verifierAvailable ? config.verifier?.issues ?? [] : []
   return issues.length > 1 ? `Verifier: ${issueCount(issues.length)}` : issues[0]?.title ?? null
 }

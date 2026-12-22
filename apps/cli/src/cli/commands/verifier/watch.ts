@@ -1,8 +1,6 @@
 import type { Command } from 'commander'
 import { spawn } from 'node:child_process'
 import chalk from 'chalk'
-import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
-import { buyerIdentityAddress } from '../../../buyer-identities/store.js'
 import { loadConfig } from '../../../config/loader.js'
 import { acquirePidFileLock } from '../../../verifier/atomic-files.js'
 import { promptHidden } from '../../prompt-hidden.js'
@@ -11,7 +9,7 @@ import { keystoreAddress, loadKeystoreSigner } from './auditor-identity.js'
 import { RUN_TUNING_OPTIONS, auditEpochReader, chainClock, runTuningArgs, validateRunTuningOptions, verifierTestTiming, type RunOptions } from './run.js'
 import { describeTestTiming } from '../../../verifier/test-timing.js'
 import { resolveAuditEpochWindow } from '../../../verifier/audit-epoch.js'
-import { recordStepExit, updateVerifierHealth, verifierEvidenceDir, verifierWatchLockPath, type WatchHealth } from '../../../verifier/health.js'
+import { recordStepExit, updateVerifierHealth, VERIFIER_WATCH_ENV, verifierEvidenceDir, verifierWatchLockPath, type WatchHealth } from '../../../verifier/health.js'
 import { getGlobalOptions, type GlobalOptions } from '../types.js'
 
 /** Besides its own options, `watch` takes `run`'s tuning options (`RUN_TUNING_OPTIONS`) for every tick's run. */
@@ -213,8 +211,8 @@ export function registerVerifierWatchCommand(verifier: Command): void {
       // tick, unless both the run's chain RPC and the submit's (`--rpc-url`) are on this machine.
       const testTiming = verifierTestTiming(config)
       if (options.submit !== false && options.rpcUrl) verifierTestTiming(config, options.rpcUrl)
-      const env = { ...process.env }
       const submits = options.submit !== false
+      const env: NodeJS.ProcessEnv = { ...process.env, [VERIFIER_WATCH_ENV]: submits ? '1' : 'no-submit' }
       // With --no-submit no tick signs, so no tick's run gets a password to unlock anything with.
       if (!submits) delete env['ANTSEED_KEYSTORE_PASSWORD']
       // Every tick signs in a child process, which has no terminal to ask on, so ask once here.
@@ -246,15 +244,8 @@ export function registerVerifierWatchCommand(verifier: Command): void {
       process.on('SIGINT', stop)
       process.on('SIGTERM', stop)
       const startedAt = Date.now()
-      const monitoredRaw = auditor
-        ?? keystoreSigner
-        ?? config.verifier?.auditor
-        ?? (config.verifier?.keystore ? await keystoreAddress(config.verifier.keystore).catch(() => null) : null)
-        ?? await buyerIdentityAddress(globals.dataDir, DEFAULT_BUYER_IDENTITY)
-      const monitoredAuditor = monitoredRaw ? getAddress(monitoredRaw) : undefined
       const health: WatchHealth = {
         pid: process.pid, intervalMs, startedAt, lastTickStartedAt: startedAt, lastTickFinishedAt: null, tickCount: 0,
-        ...(monitoredAuditor ? { auditor: monitoredAuditor } : {}),
         ...(options.once ? { once: true } : {}),
       }
       const recordHealth = () => updateVerifierHealth(evidenceDir, () => ({ watch: health }))

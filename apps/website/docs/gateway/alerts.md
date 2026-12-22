@@ -99,12 +99,12 @@ When a verifier is configured on the gateway's host (through `verifier` settings
 
 | Alert | When | Resolves with |
 | --- | --- | --- |
-| Verifier stopped (`verifier.stopped`) | The watch process is gone, or it has made no progress for a long time. | `verifier.running` |
+| Verifier stopped (`verifier.stopped`) | Continuous `antseed verifier watch` is gone, or it has made no progress for a long time. One-shot `watch --once` runs are not monitored for missed or stalled ticks; monitor those through your cron or systemd timer. | `verifier.running` |
 | Deposit too low (`verifier.deposit_shortfall`) | A run stopped, or the buyer refused an audit, for lack of USDC deposits. | `verifier.deposit_ok` |
 | ETH low (`verifier.gas_low`), out of ETH (`verifier.gas_out`) | The auditor wallet has less than 0.001 ETH on Base, or a submit could not pay for gas. | `verifier.gas_ok` |
 | Run failed (`verifier.run_failed`) | A run or some of its models failed, or the Base RPC did not answer two runs in a row. One seller's own failure does not count. | `verifier.run_ok` |
 | Submit failed (`verifier.submit_failed`) | A submit failed, a transaction stayed pending for two submits, the Base RPC did not answer two submits in a row, or an epoch ended with results that were not submitted. | `verifier.submit_ok`. Expired-epoch result alerts are sent once, with neither reminders nor a recovery notification. |
-| Deadline close (`verifier.deadline_risk`) | The epoch ends within 2 hours and results are not submitted, or a confirmation this auditor owes is due within 3 hours. | `verifier.deadline_ok` |
+| Deadline close (`verifier.deadline_risk`) | The epoch ends within 2 hours and results are not submitted, or a confirmation this auditor owes is due within 3 hours. | `verifier.deadline_ok` (when resolved before the deadline) |
 
 The gateway looks in its own data directory (`verifier/evidence/health.json`), or in `verifier.evidenceDir` when the gateway's config sets it. For a verifier with another data directory that uses the default `verifier/evidence` subdirectory, set `ANTSEED_VERIFIER_DATA_DIR` to that data directory in the gateway's environment and restart the gateway. If the verifier writes to a custom `verifier.evidenceDir`, set `verifier.evidenceDir` in the gateway's config instead, leave `ANTSEED_VERIFIER_DATA_DIR` unset (the environment variable always looks under `<dir>/verifier/evidence`), and restart the gateway.
 

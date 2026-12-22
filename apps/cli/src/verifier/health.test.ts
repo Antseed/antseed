@@ -12,7 +12,7 @@ import {
   runAuditProblems, updateVerifierHealth, verifierHealthPath, verifierRunLockPath, type RunAuditProblems,
 } from './health.js'
 import { ReferenceEndpointError } from './model-reference.js'
-import { preRunError } from './pre-run-checks.js'
+import { PreRunError } from './pre-run-checks.js'
 
 const NONE: RunAuditProblems = { failedModels: new Map(), depositShortfall: null }
 const coded = (message: string, code: string) => Object.assign(new Error(message), { code })
@@ -118,11 +118,15 @@ test('an RPC failure is found in the causes too, and a refused buyer connection 
 })
 
 test('runs: shortfall, repeated RPC errors, other failures and recovery', async () => {
-  await recordRunHealth(dir, { ...NONE, error: preRunError(['deposit: $2.00 needed'], { depositShortfall: '$2.00 needed' }) })
+  await recordRunHealth(dir, {
+    ...NONE, error: new PreRunError({ problems: ['deposit: $2.00 needed'], depositShortfall: '$2.00 needed', chainUnreadable: false }),
+  })
   assert.deepEqual([(await run()).kind, (await run()).depositShortfall, (await run()).message], ['deposit_shortfall', '$2.00 needed', '$2.00 needed'])
 
   await recordRunHealth(dir, { ...NONE, error: new ChainUnreadableError('no chain') })
-  await recordRunHealth(dir, { ...NONE, error: preRunError(['no chain'], { chainUnreadable: true }) })
+  await recordRunHealth(dir, {
+    ...NONE, error: new PreRunError({ problems: ['no chain'], depositShortfall: null, chainUnreadable: true }),
+  })
   assert.deepEqual([(await run()).kind, (await run()).consecutiveRpcErrors], ['rpc_error', 2])
 
   await recordRunHealth(dir, { ...NONE, error: new Error('buyer proxy is not connected') })
@@ -291,15 +295,6 @@ test('lost results stay reported until this epoch\'s are sent or the epoch after
   assert.deepEqual((await submit()).unsentPreviousEpoch, lost, 'a dry run is told only once too')
   await recordSubmitHealth(dir, { errors: [], epoch: { epoch: '6', endsAt: 99_000 } })
   assert.equal((await submit()).unsentPreviousEpoch, null)
-
-  // Lost results discovered after a multi-epoch outage survive later ticks in the discovery epoch and clear on the next epoch.
-  const multiEpochLost = { epoch: '4', discoveredEpoch: '6', summary: 'model-a: failed' }
-  await recordSubmitHealth(dir, { errors: [], epoch: { epoch: '6', endsAt: 99_000 }, unsentPreviousEpoch: multiEpochLost })
-  assert.deepEqual((await submit()).unsentPreviousEpoch, multiEpochLost)
-  await recordSubmitHealth(dir, { errors: [], epoch: { epoch: '6', endsAt: 99_000 } })
-  assert.deepEqual((await submit()).unsentPreviousEpoch, multiEpochLost, 'stays visible across ticks in the discovery epoch')
-  await recordSubmitHealth(dir, { errors: [], epoch: { epoch: '7', endsAt: 199_000 } })
-  assert.equal((await submit()).unsentPreviousEpoch, null, 'clears once the discovery epoch ends')
 })
 
 test('what is known of an epoch is kept within it and dropped with it', () => {

@@ -22,7 +22,7 @@ import {
   spendTrackingDownEvent, spendTrackingOkEvent, testEvent, verifierIssueEvent, verifierRecoveryEvent,
   type AlertEvent, type BalanceFacts, type LimitFacts,
 } from './events.js'
-import { checkVerifier, verifierSummary, VERIFIER_EPOCH_UNSENT, type VerifierCheck, type VerifierSnapshot } from './verifier.js'
+import { checkVerifier, verifierSummary, VERIFIER_DEADLINE_RISK, VERIFIER_EPOCH_UNSENT, type VerifierCheck, type VerifierSnapshot } from './verifier.js'
 
 /** What the engine reads about a workspace wallet; USD amounts as the buyer's decimal strings. */
 export interface AlertWalletBalance {
@@ -190,7 +190,18 @@ export class GatewayAlerts {
       return snapshot ? verifierSummary(snapshot, this._now()) : null
     } catch (error) {
       this._log(`gateway alerts: could not read the verifier: ${errorMessage(error)}`)
-      return null
+      return {
+        running: false,
+        readError: 'The gateway cannot read the verifier health snapshot. Check file permissions or ANTSEED_VERIFIER_DATA_DIR and gateway logs.',
+        lastTickAt: null,
+        epoch: null,
+        issues: [{
+          code: 'verifier.unreadable',
+          severity: 'warning',
+          title: 'Verifier monitoring unavailable',
+          message: 'The gateway cannot read the verifier health snapshot, so verifier alerts are paused. Check file permissions or ANTSEED_VERIFIER_DATA_DIR and gateway logs.',
+        }],
+      }
     }
   }
 
@@ -312,7 +323,7 @@ export class GatewayAlerts {
   }
 
   private async _checkVerifier(workspace: WorkspaceRecord, { issues, superseded, recovered }: VerifierCheck): Promise<void> {
-    const consoleUrl = this._link(`/alerts?workspace=${encodeURIComponent(workspace.id)}`)
+    const consoleUrl = this._link('/alerts')
     for (const issue of issues) {
       // Lost results cannot be recovered, so they are never repeated.
       await this._raise(workspace, issue.incident, verifierIssueEvent(workspace, issue, consoleUrl, this._now()), {
@@ -323,10 +334,14 @@ export class GatewayAlerts {
     for (const { type, incidents } of recovered) {
       await this._resolve(workspace, incidents, () => verifierRecoveryEvent(workspace, type, consoleUrl, this._now()))
     }
-    // The epoch's results that were lost are no news once later ones reach the chain; nothing was recovered.
+    // Expired-epoch notices and earlier-epoch deadline warnings close quietly once no longer active.
     const open = new Set(issues.map((issue) => issue.incident))
+    const recoveredIncidents = new Set(recovered.flatMap((entry) => entry.incidents))
     for (const { incident } of this._store.listAlertIncidents(workspace.id)) {
       if (incident.startsWith(VERIFIER_EPOCH_UNSENT) && !open.has(incident)) this._close(workspace.id, incident)
+      if (incident.startsWith(VERIFIER_DEADLINE_RISK) && !open.has(incident) && !recoveredIncidents.has(incident)) {
+        this._close(workspace.id, incident)
+      }
     }
   }
 
@@ -412,7 +427,11 @@ export class GatewayAlerts {
   /** Delivers `event` about `incidents` to each destination; it supersedes what was sent about them before. */
   private _dispatch(destinations: AlertDestinationRecord[], event: AlertEvent, incidents: string[]): void {
     if (destinations.length === 0) return
-    const dispatch: Dispatch = { keys: incidents.map((incident) => incidentKey(event.workspace.id, incident)), current: true, pending: destinations.length }
+    const dispatch: Dispatch = {
+      keys: incidents.map((incident) => incidentKey(event.workspace.id, incident)),
+      current: true,
+      pending: destinations.length,
+    }
     for (const key of dispatch.keys) {
       const previous = this._dispatches.get(key)
       if (previous) previous.current = false

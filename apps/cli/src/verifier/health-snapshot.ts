@@ -16,8 +16,6 @@ export interface WatchHealth {
   /** Last meaningful audit/build progress during an active tick; reset when a new tick starts. */
   lastProgressAt?: number | null
   tickCount: number
-  /** Checksummed auditor address this watch session monitors when explicitly selected (`--auditor` or `--keystore`). */
-  auditor?: string
   /** `--once`: its process is gone between ticks on purpose. */
   once?: true
 }
@@ -48,12 +46,6 @@ export interface RunHealth {
 
 export type SubmitHealthKind = 'ok' | 'gas_out' | 'stuck_tx' | 'rpc_error' | 'failed'
 
-export interface UnsentEpochNotice {
-  epoch: string
-  summary: string
-  discoveredEpoch?: string
-}
-
 export interface SubmitHealth {
   at: number
   ok: boolean
@@ -71,8 +63,8 @@ export interface SubmitHealth {
   usesBuyerIdentity?: boolean
   /** Active gas-out failure; stays set across unrelated errors until a send succeeds or a fresh balance exceeds it. */
   gasOut?: { at: number; balanceWei: string | null } | null
-  /** Results of an earlier epoch that never reached the chain (shown as active in Console until this epoch submits or ends). */
-  unsentPreviousEpoch: UnsentEpochNotice | null
+  /** Results of the previous epoch that never reached the chain; cleared once this epoch submits or ends. */
+  unsentPreviousEpoch: { epoch: string; summary: string } | null
 }
 
 /** Times are Unix ms unless a field says otherwise. */
@@ -83,12 +75,10 @@ export interface VerifierHealthV1 {
   epoch?: EpochHealth
   run?: RunHealth
   submit?: SubmitHealth
-  /**
-   * Durable ring of expired epochs whose results never reached the chain. Kept independently of
-   * `submit` so a later successful submit never erases a notice before an offline gateway sees it.
-   */
-  unsentEpochs?: UnsentEpochNotice[]
 }
+
+/** Set by `verifier watch` on its child `run` and `submit` processes so they always record health. */
+export const VERIFIER_WATCH_ENV = 'ANTSEED_VERIFIER_WATCH'
 
 /** Below this an auditor wallet counts as low on gas: 0.001 ETH. */
 export const LOW_GAS_WEI = 1_000_000_000_000_000n
