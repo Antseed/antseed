@@ -65,6 +65,8 @@ export interface PeerInfo {
   displayName?: string;
   /** Last known STUN-resolved public address. */
   publicAddress?: string;
+  /** Validated DHT discovery endpoint kept as a guarded fallback when `publicAddress` is a different override. */
+  discoveryAddress?: string;
   /** Last seen timestamp (Unix ms). */
   lastSeen: number;
   /**

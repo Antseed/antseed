@@ -1,4 +1,4 @@
-# M005 — Verification modules (V2)
+# M006 — Verification modules (V2)
 
 Deploys the V2 verification core and wires what its owner can wire alone. It does not touch the
 emissions gate, the points policy registry, the M003 contracts, staking or the protocol registry.
@@ -21,7 +21,7 @@ emissions gate, the points policy registry, the M003 contracts, staking or the p
   `claimDelayEpochs` whole epochs after it ends (by default 0, so at `e + 1`).
 - **KBF:** the first module. Another module takes a free slot later, without a new core.
 
-N is `VERIFICATION_V2_DEPLOYMENT_NONCE`: the deployer's next nonce when M005 first runs, and the
+N is `VERIFICATION_V2_DEPLOYMENT_NONCE`: the deployer's next nonce when M006 first runs, and the
 same N on every later run, never the nonce the deployer has by then. All four are deployed from
 `VERIFICATION_OWNER`, which owns them. The emissions gate is read from usage accounting's
 `emissionsGate()`. `V2_MINTER_ID` is `keccak256("antseed.emissions.verification.v2")`, a new gate
@@ -32,26 +32,28 @@ minter id: M003's results layer keeps `keccak256("antseed.emissions.verification
 Use the deployment runner, not a bare `forge script`:
 
 ```bash
-pnpm contracts:deploy -- M005 --network base-mainnet --fork-test   # rehearsal on a Base fork after M001
-pnpm contracts:deploy -- M005 --network base-mainnet --dry-run     # writes the plan to review
-pnpm contracts:deploy -- M005 --network base-mainnet --broadcast --signer verificationOwner=<spec>
+pnpm contracts:deploy -- M006 --network base-mainnet --fork-test   # rehearsal on a local Base fork (BASE_MAINNET_RPC_URL)
+pnpm contracts:deploy -- M006 --network base-mainnet --dry-run     # writes the plan to review
+pnpm contracts:deploy -- M006 --network base-mainnet --broadcast --signer verificationOwner=<spec>
 ```
 
-The runner (`scripts/deployments/m005.mjs`) broadcasts only from a clean tree and after a typed
+The runner (`scripts/deployments/m006.mjs`) broadcasts only from a clean tree and after a typed
 confirmation. At its first run it pins N (the owner's pending nonce), the owner, the baseline
 addresses and any optional setting, KBF's slot guardrails included, in a
 checkpoint, and every later run passes those to the script. A later run that asks for other values is
-refused. It compares each deployed contract's code with the local build and checks its
+refused. Broadcast well before an epoch ends: if the epoch turns between the simulation and the last
+transaction, setting the rewards start epoch reverts, and a new `--dry-run` and `--broadcast` resume from
+the contracts already deployed. The runner compares each deployed contract's code with the local build and checks its
 constructor wiring and owner. Once the history record exists it checks only what can never change, so a
 new owner, or KBF moved to another auditor registry, never breaks a later run. The deployment counts as active only once KBF has its slot, it is
-an audit on the rewards and the rewards have a start epoch. The runner then writes the history record `005-verification-modules`, adds
+an audit on the rewards and the rewards have a start epoch. The runner then writes the history record `006-verification-modules`, adds
 the four contracts to `current.json` and regenerates the node's contract addresses
 (`verificationV2DeployBlock` is the auditor registry's block, the first of the four).
 
 ## Re-runs
 
 A re-run resumes: a contract whose predicted address already has code is not deployed again. Re-run
-with the original N. A nonce that lands just after an earlier M005 deployment from the same owner
+with the original N. A nonce that lands just after an earlier M006 deployment from the same owner
 (an auditor registry of the same gate and owner within the 64 nonces before it) is refused, so a re-run with the
 then-current nonce never deploys a second set. If a contract is missing but its nonce has been used,
 the script stops instead of deploying at another address.

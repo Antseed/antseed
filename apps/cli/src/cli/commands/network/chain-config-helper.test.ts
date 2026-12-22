@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { getChainConfig } from '@antseed/node'
 import { buildPaymentsConfig, resolveBuyerChainConfig, usableVerificationV2 } from './chain-config-helper.js'
 
 const CUSTOM_USAGE_ACCOUNTING = '0x' + '11'.repeat(20)
@@ -69,4 +70,14 @@ test('usableVerificationV2 and buildPaymentsConfig disable V2 signals with a war
   })
   assert.ok(payments, 'buyer payments config still initializes without throwing')
   assert.equal(payments.verificationV2, undefined)
+})
+
+test('a default Base buyer keeps the V1 contracts and the policies the cutover is read from', () => {
+  const payments = buildPaymentsConfig({ chainId: 'base-mainnet' })
+  const chain = getChainConfig('base-mainnet')
+  assert.ok(chain.verificationContractAddress)
+  assert.ok(chain.verificationPointsPolicyAddress)
+  for (const key of ['verificationContractAddress', 'verificationResultsAddress', 'verificationPointsPolicyAddress', 'pointsPolicyRegistryAddress'] as const) {
+    assert.equal(payments?.[key], chain[key], key)
+  }
 })

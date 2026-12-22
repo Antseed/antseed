@@ -4,19 +4,51 @@
  *
  * Verdict counts come from one cached Antscan read for every provider. The multiplier is the
  * registry's `agentMultipliers(agentId).sellerBps`, every enabled module's live effect combined,
- * shown while `policyActive` is true. Those reads go in one multicall per view load.
+ * shown while `policyActive` is true. Until the cutover to V2, while the V1 points policy is still
+ * registered, it is computed from the verdict counts with that policy's rates instead. Those reads go
+ * in one multicall per view load.
  */
 
+import { Interface } from 'ethers';
+import { verificationPointsMultiplierBps, type VerificationPointsRates } from '@antseed/node';
 import {
   agentMultipliersRequest, buildLivePolicyPlan, multicallRead, resolveLivePolicyState,
-  type MulticallRequest,
+  POINTS_POLICY_REGISTRY_ABI, type MulticallRequest,
 } from '@antseed/node/payments';
 import type { AntsContext } from './context.js';
 import type { PoolVerification, PoolView } from '../api-types.js';
 import type { IndexedVerifications } from './indexer.js';
 
-/** The verification registry's seller multipliers for one view load. */
-export interface V2Multipliers {
+const POINTS_POLICY_REGISTRY_IFACE = new Interface(POINTS_POLICY_REGISTRY_ABI);
+const V1_POLICY_IFACE = new Interface(['function bonusBps() view returns (uint256)', 'function penaltyBps() view returns (uint256)']);
+
+/** The V1 points policy's rates while it is still registered; null after the cutover, or when unread or not configured. */
+export async function loadV1Rates(ctx: AntsContext): Promise<VerificationPointsRates | null> {
+  const { verificationPointsPolicyAddress: policy, pointsPolicyRegistryAddress: registry } = ctx.chain;
+  if (!policy || !registry) return null;
+  try {
+    const [registered, bonus, penalty] = await multicallRead(ctx.requirePools().provider, [
+      { target: registry, iface: POINTS_POLICY_REGISTRY_IFACE, method: 'isPolicyRegistered', args: [policy] },
+      { target: policy, iface: V1_POLICY_IFACE, method: 'bonusBps' },
+      { target: policy, iface: V1_POLICY_IFACE, method: 'penaltyBps' },
+    ]);
+    const bonusBps = bonus?.[0], penaltyBps = penalty?.[0];
+    return registered?.[0] === true && typeof bonusBps === 'bigint' && typeof penaltyBps === 'bigint' ? { bonusBps, penaltyBps } : null;
+  } catch { return null; }
+}
+
+/** Seller multipliers as the live V1 policy computes them from the indexed verdict counts. */
+export function v1Multipliers(verifications: IndexedVerifications | null, rates: VerificationPointsRates): PointsMultipliers {
+  return {
+    policyActive: true,
+    agents: new Map([...(verifications?.providers ?? [])].map(([agentId, provider]) => (
+      [agentId, verificationPointsMultiplierBps(provider.sameCount, provider.diffCount, rates)]
+    ))),
+  };
+}
+
+/** Seller points multipliers for one view load. */
+export interface PointsMultipliers {
   /** Whether settlements apply the multipliers now (registry active AND selected by live usage accounting policy). */
   policyActive: boolean;
   /** Seller multiplier in bps by agent id; an agent whose read failed is left out. */
@@ -28,7 +60,7 @@ export interface V2Multipliers {
  * `agentMultipliers(agentId)` for every agent, in one multicall on the common path;
  * null when the registry is not configured or the live policy state cannot be read.
  */
-export async function loadV2Multipliers(ctx: AntsContext, agentIds: readonly number[]): Promise<V2Multipliers | null> {
+export async function loadV2Multipliers(ctx: AntsContext, agentIds: readonly number[]): Promise<PointsMultipliers | null> {
   const target = ctx.chain.verificationRegistryAddress;
   if (!target) return null;
   let results: Array<unknown[] | null>;
@@ -71,10 +103,10 @@ export function verificationServiceUrl(baseUrl: string, agentId: number, service
 export function poolVerification(
   agentId: number,
   verifications: IndexedVerifications | null,
-  v2: V2Multipliers | null,
+  multipliers: PointsMultipliers | null,
 ): PoolVerification | undefined {
   const provider = verifications?.providers.get(agentId);
-  const pointsMultiplierBps = v2?.policyActive ? v2.agents.get(agentId) ?? null : null;
+  const pointsMultiplierBps = multipliers?.policyActive ? multipliers.agents.get(agentId) ?? null : null;
   if (!verifications || !provider || !(provider.sameCount > 0 || provider.diffCount > 0)) {
     if (pointsMultiplierBps === null || pointsMultiplierBps === 10_000) return undefined;
     return {
@@ -103,10 +135,10 @@ export function poolVerification(
  * Set `verification` on each view. When indexed verdicts are unavailable (Antscan lag/failure) or
  * absent for a seller, any active non-neutral on-chain multiplier is still attached.
  */
-export function attachVerification(views: PoolView[], verifications: IndexedVerifications | null, v2: V2Multipliers | null): void {
-  if (!verifications && !v2?.policyActive) return;
+export function attachVerification(views: PoolView[], verifications: IndexedVerifications | null, multipliers: PointsMultipliers | null): void {
+  if (!verifications && !multipliers?.policyActive) return;
   for (const view of views) {
-    const verification = poolVerification(view.agentId, verifications, v2);
+    const verification = poolVerification(view.agentId, verifications, multipliers);
     if (verification) view.verification = verification;
     else delete view.verification;
   }

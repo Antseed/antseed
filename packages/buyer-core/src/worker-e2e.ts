@@ -1,4 +1,4 @@
-import { isStreamError, parseSseBlock, SseBlockScanner } from '@antseed/api-adapter';
+import { isStreamError, isStreamErrorType, parseJsonObject, parseSseBlock, SseBlockScanner } from '@antseed/api-adapter';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '@antseed/protocol/http';
 import type { BuyerPeerView } from './interfaces.js';
 
@@ -216,22 +216,27 @@ export function isWorkerReassign(response: SerializedHttpResponse): boolean {
   return workerErrorCode(response) === WORKER_REASSIGN_CODE;
 }
 
+function isTerminalSseEventType(type: unknown): boolean {
+  return type === 'message_stop'
+    || type === 'response.completed'
+    || type === 'response.incomplete'
+    || isStreamErrorType(type);
+}
+
 /** Whether an SSE event ends its stream: `[DONE]`, a finish or stop reason, `message_stop`, the Responses API's last event, or an error. */
 function endsStream(block: string): boolean {
   const event = parseSseBlock(block);
   if (!event) return false;
-  if (event.data.trim() === '[DONE]' || event.event === 'message_stop' || event.event === 'error') return true;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(event.data);
-  } catch {
-    return false;
+  if (event.data.trim() === '[DONE]' || isTerminalSseEventType(event.event)) return true;
+  const data = parseJsonObject(event.data);
+  if (!data) return false;
+  // Holding too much only delays frames until the stream verifies; missing an end would release it early. So a string `error` counts too.
+  if (isStreamError(data) || typeof data.error === 'string' || isTerminalSseEventType(data.type)) return true;
+  const type = typeof data.type === 'string' ? data.type : event.event;
+  if (type === 'message_delta') {
+    const stopReason = (data.delta as { stop_reason?: unknown } | undefined)?.stop_reason;
+    return typeof stopReason === 'string' && stopReason.length > 0;
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
-  const data = parsed as Record<string, unknown>;
-  if (isStreamError(data)) return true;
-  if (data.type === 'message_stop' || data.type === 'response.completed' || data.type === 'response.incomplete') return true;
-  if (data.type === 'message_delta') return typeof (data.delta as { stop_reason?: unknown } | undefined)?.stop_reason === 'string';
   return Array.isArray(data.choices) && data.choices.some((choice) =>
     typeof (choice as { finish_reason?: unknown } | null)?.finish_reason === 'string' && (choice as { finish_reason: string }).finish_reason.length > 0);
 }

@@ -92,11 +92,16 @@ describe('recognized-usage deployment configuration', () => {
     }
   });
 
-  it('exposes no retired V1 verification field on any chain', () => {
-    const retired = ['verificationContractAddress', 'verificationResultsAddress', 'verificationPointsPolicyAddress', 'verificationDeployBlock'];
-    for (const config of [...Object.values(CHAIN_CONFIGS), resolveChainConfig({ chainId: 'base-mainnet' })]) {
-      expect(Object.keys(config).filter((key) => retired.includes(key)), config.chainId).toEqual([]);
-    }
+  it('keeps the live V1 contracts on Base, and drops the built-in ones for a caller\'s own V2 deployment', () => {
+    const v1 = {
+      verificationContractAddress: DEPLOYED_CONTRACT_ADDRESSES['base-mainnet'].verificationContractAddress,
+      verificationResultsAddress: DEPLOYED_CONTRACT_ADDRESSES['base-mainnet'].verificationResultsAddress,
+      verificationPointsPolicyAddress: DEPLOYED_CONTRACT_ADDRESSES['base-mainnet'].verificationPointsPolicyAddress,
+    };
+    expect(v1.verificationContractAddress).toBeDefined();
+    expect(resolveChainConfig({ chainId: 'base-mainnet' })).toMatchObject(v1);
+    const own = resolveChainConfig({ chainId: 'base-mainnet', ...V2_FIELDS });
+    for (const key of Object.keys(v1) as Array<keyof typeof v1>) expect(own[key], key).toBeUndefined();
   });
 
   it('does not expose mainnet deployment metadata for local chains', () => {

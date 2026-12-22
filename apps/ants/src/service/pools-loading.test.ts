@@ -256,6 +256,27 @@ describe('pool verification', () => {
     expect((await poolsView(ctx)).pools[0]!.verification).toMatchObject({ sameCount: 6, diffCount: 1, pointsMultiplierBps: null });
   });
 
+  it('shows the V1 multiplier while the V1 policy is registered and V2 is in shadow mode, then V2', async () => {
+    const V1_POLICY = '0x00000000000000000000000000000000000000d7';
+    const { ctx } = withRegistry([12_000n, 12_000n, false], false);
+    Object.assign(ctx.chain, { verificationPointsPolicyAddress: V1_POLICY });
+    const shadow = vi.mocked(multicallRead).getMockImplementation()!;
+    let cutOver = false;
+    vi.mocked(multicallRead).mockImplementation(async (provider, requests) => {
+      const results = await shadow(provider, requests);
+      return requests.map((r, i) => (
+        r.method === 'isPolicyRegistered' ? [(r.args![0] === V1_POLICY) !== cutOver]
+          : r.method === 'policyActive' ? [cutOver]
+            : r.method === 'bonusBps' ? [200n]
+              : r.method === 'penaltyBps' ? [400n]
+                : results[i]!
+      ));
+    });
+    expect((await singlePool(ctx, 1)).verification).toMatchObject({ sameCount: 6, diffCount: 1, pointsMultiplierBps: 10_800 });
+    cutOver = true;
+    expect((await singlePool(ctx, 1)).verification).toMatchObject({ sameCount: 6, diffCount: 1, pointsMultiplierBps: 12_000 });
+  });
+
   it('leaves the pools view intact and keeps the active on-chain multiplier when Antscan verifications fail', async () => {
     const { ctx, indexer } = withRegistry();
     Object.assign(indexer, { verifications: vi.fn(async () => { throw new Error('down'); }) });

@@ -42,7 +42,7 @@ The auditors also look at how a seller counts and bills tokens. Those findings a
 
 **ANTS rewards.** Every settlement with a seller earns points for the seller and the buyer, and those points decide how much ANTS each of them gets. A seller's results scale those points, counting all of its services together:
 
-- Each service with a SAME adds 2%, up to +50% in total.
+- Each model with a SAME adds 2%, up to +50% in total. Several services that sell the same model count once.
 - Services with a DIFF take away 4% times the number of DIFF services squared, on top of that bonus.
 
 | DIFF services | Effect on points, after the SAME bonus |
@@ -56,7 +56,7 @@ The auditors also look at how a seller counts and bills tokens. Those findings a
 
 A seller with 6 SAME services and no DIFF earns 112% of its usual points. Its buyers earn 112% too. With 6 SAME and 1 DIFF, both get 96% of that, about 107.5%. Because staker rewards follow the points of the seller's pool, people staking in that pool see the same effect.
 
-These are the contracts' default settings, and they apply once the points adjustment is switched on. The contracts are [not on Base mainnet yet](/docs/contracts#verification-contracts), and until they are, buyers there apply no results to routing. The contract owner can change the settings, and a change applies from the next settlement.
+These are the contracts' default settings, and they apply once the points adjustment is switched on. The contracts are [not on Base mainnet yet](/docs/contracts#verification-contracts), and until they replace the current ones there, buyers keep using the current results. The contract owner can change the settings, and a change applies from the next settlement.
 
 Results never touch USDC payments. A seller with a DIFF is still paid for what it served.
 

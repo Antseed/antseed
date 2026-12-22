@@ -13,7 +13,7 @@ import { displayData, type DisplayData } from './display-snapshot.js';
 import { liveWalletPositions } from './indexed-wallet.js';
 import type { LivePositions } from './position-feed.js';
 import { IndexerSyncingError } from '../read-state.js';
-import { attachVerification, loadV2Multipliers, loadVerifications } from './pool-verification.js';
+import { attachVerification, loadV1Rates, loadV2Multipliers, loadVerifications, v1Multipliers } from './pool-verification.js';
 
 const VOLUME_EPOCHS = 9;
 /** Epochs of per-pool history returned by the single-pool endpoint for charts. */
@@ -65,10 +65,12 @@ class Batch {
   }
 }
 
-/** Seller verification on each view, from the Antscan read started with the view and the registry's multipliers. */
+/** Seller verification on each view, from the Antscan read started with the view and the live policy's multipliers. */
 async function addVerification(ctx: AntsContext, views: PoolView[], verifications: Promise<IndexedVerifications | null>): Promise<void> {
-  const [indexed, v2] = await Promise.all([verifications, loadV2Multipliers(ctx, views.map(view => view.agentId))]);
-  attachVerification(views, indexed, v2);
+  const [indexed, v1Rates, v2] = await Promise.all([
+    verifications, loadV1Rates(ctx), loadV2Multipliers(ctx, views.map(view => view.agentId)),
+  ]);
+  attachVerification(views, indexed, v1Rates ? v1Multipliers(indexed, v1Rates) : v2);
 }
 
 const big = (read: () => unknown[] | null, index = 0): bigint => {

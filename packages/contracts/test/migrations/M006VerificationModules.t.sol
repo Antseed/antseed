@@ -15,9 +15,9 @@ import { MockERC8004Registry } from "../mocks/MockERC8004Registry.sol";
 import { MockVerificationEmissionsGate } from "../mocks/MockVerificationEmissionsGate.sol";
 import { MockVerificationSellerPools } from "../mocks/MockVerificationSellerPools.sol";
 import { DeployLocalFull, LocalCutoverPolicyPlan } from "../../script/DeployLocalFull.s.sol";
-import { M005DeployVerificationModules } from "../../script/migrations/M005VerificationModules/Deploy.s.sol";
+import { M006DeployVerificationModules } from "../../script/migrations/M006VerificationModules/DeployVerificationModules.s.sol";
 
-contract M005UsageAccounting {
+contract M006UsageAccounting {
     address public sellerPools;
     address public pointsPolicy;
     address public emissionsGate;
@@ -30,7 +30,7 @@ contract M005UsageAccounting {
 }
 
 /// @notice Stands in for a registered modifier: passes points through unchanged.
-contract M005PolicyStandIn {
+contract M006PolicyStandIn {
     function points(bytes32, address, address, uint256 sellerPoints, uint256 buyerPoints)
         external
         pure
@@ -42,7 +42,7 @@ contract M005PolicyStandIn {
 
 /// @notice A V1 verification points policy as `wireVerificationV2` identifies it when unnamed:
 ///         bound to the stack's V1 verification controller (`results()`) and `usageAccounting()`.
-contract M005V1PolicyStandIn {
+contract M006V1PolicyStandIn {
     address public results;
     address public usageAccounting;
 
@@ -61,7 +61,7 @@ contract M005V1PolicyStandIn {
 }
 
 /// @notice Minimal seller pools implementing the stake-backed policy's committed-stake views.
-contract M005StakeBackedPools {
+contract M006StakeBackedPools {
     uint256 public constant MAX_STAKE_EPOCHS = 104;
     mapping(address seller => uint256 agentId) public agentIdForSeller;
     mapping(uint256 agentId => uint256 weight) private _weight;
@@ -83,20 +83,20 @@ contract M005StakeBackedPools {
 }
 
 /// @notice An unrelated registered modifier that also happens to expose a 32-byte `results()` view.
-contract M005UnrelatedResultsModifier {
+contract M006UnrelatedResultsModifier {
     address public results = address(0xDEAD);
 }
 
-contract M005VerificationModulesTest is Test {
+contract M006VerificationModulesTest is Test {
     uint256 private constant ANVIL_ACCOUNT_0_KEY = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
 
-    M005DeployVerificationModules private script;
+    M006DeployVerificationModules private script;
     AntseedRegistry private registry;
     MockERC8004Registry private identity;
     MockVerificationSellerPools private pools;
     MockVerificationEmissionsGate private gate;
     AntseedPointsPolicyRegistry private pointsPolicyRegistry;
-    M005UsageAccounting private accounting;
+    M006UsageAccounting private accounting;
     address private owner = address(0xA11CE);
     address private auditor = address(0xB0B);
     address private otherAuditor = address(0xB0B2);
@@ -106,7 +106,7 @@ contract M005VerificationModulesTest is Test {
         gate.setSchedule(1_000_000, 7 days);
         gate.setCurrentEpoch(3);
         _deployProtocol(address(gate), owner);
-        script = new M005DeployVerificationModules();
+        script = new M006DeployVerificationModules();
         vm.deal(owner, 10 ether);
     }
 
@@ -116,12 +116,12 @@ contract M005VerificationModulesTest is Test {
         pools = new MockVerificationSellerPools();
         registry.setIdentityRegistry(address(identity));
         pointsPolicyRegistry = new AntseedPointsPolicyRegistry(policyRegistryOwner);
-        accounting = new M005UsageAccounting(address(pools), address(pointsPolicyRegistry), gate_);
+        accounting = new M006UsageAccounting(address(pools), address(pointsPolicyRegistry), gate_);
         registry.setEmissions(address(accounting));
         registry.setStaking(address(0x5111));
     }
 
-    function config() private view returns (M005DeployVerificationModules.Config memory c) {
+    function config() private view returns (M006DeployVerificationModules.Config memory c) {
         c.chainId = block.chainid;
         c.registry = address(registry);
         c.identityRegistry = address(identity);
@@ -135,7 +135,7 @@ contract M005VerificationModulesTest is Test {
         c.rewardsClaimDelayEpochs = script.UNSET();
     }
 
-    function _assertKbfSlot(M005DeployVerificationModules.Deployment memory d, uint16 maxBonus) private view {
+    function _assertKbfSlot(M006DeployVerificationModules.Deployment memory d, uint16 maxBonus) private view {
         AntseedVerificationRegistry.ModuleSlot memory s = d.verificationRegistry.moduleSlot(0);
         assertEq(s.module, address(d.kbf), "slot module");
         assertEq(d.verificationRegistry.moduleSlotPlusOne(address(d.kbf)), 1, "moduleSlotPlusOne");
@@ -149,8 +149,8 @@ contract M005VerificationModulesTest is Test {
     }
 
     function test_deploysWiresAndRepeatsAsANoOp() public {
-        M005DeployVerificationModules.Config memory settings = config();
-        M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
+        M006DeployVerificationModules.Config memory settings = config();
+        M006DeployVerificationModules.Deployment memory d = script.runWith(settings);
         uint256 n = settings.deploymentNonce;
         assertEq(address(d.auditorRegistry), vm.computeCreateAddress(owner, n));
         assertEq(address(d.verificationRegistry), vm.computeCreateAddress(owner, n + 1));
@@ -185,11 +185,11 @@ contract M005VerificationModulesTest is Test {
 
         assertEq(d.auditorRegistry.auditorCount(), 0, "no auditors by default");
         assertEq(d.rewards.claimDelayEpochs(), 0);
-        assertEq(pointsPolicyRegistry.policyCount(), 0, "M005 never touches the points policy registry");
+        assertEq(pointsPolicyRegistry.policyCount(), 0, "M006 never touches the points policy registry");
 
         uint64 nonce = vm.getNonce(owner);
         vm.recordLogs();
-        M005DeployVerificationModules.Deployment memory again = script.runWith(settings);
+        M006DeployVerificationModules.Deployment memory again = script.runWith(settings);
         assertEq(vm.getRecordedLogs().length, 0, "nothing is sent again");
         assertEq(vm.getNonce(owner), nonce);
         assertEq(address(again.auditorRegistry), address(d.auditorRegistry));
@@ -209,7 +209,7 @@ contract M005VerificationModulesTest is Test {
         vm.setEnv("POINTS_POLICY_REGISTRY", vm.toString(address(pointsPolicyRegistry)));
         vm.setEnv("VERIFICATION_OWNER", vm.toString(owner));
         vm.setEnv("VERIFICATION_V2_DEPLOYMENT_NONCE", vm.toString(vm.getNonce(owner)));
-        M005DeployVerificationModules.Deployment memory d = script.run();
+        M006DeployVerificationModules.Deployment memory d = script.run();
 
         _assertKbfSlot(d, 5_000);
         assertTrue(d.rewards.isAudit(address(d.kbf)));
@@ -223,7 +223,7 @@ contract M005VerificationModulesTest is Test {
         vm.setEnv("VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS", "1");
         vm.setEnv("V2_AUDITORS", string.concat(vm.toString(auditor), ",", vm.toString(otherAuditor)));
         vm.setEnv("V2_AUDITOR_ROLE_MASK", "1");
-        M005DeployVerificationModules.Config memory c = script.withEnvOptions(config());
+        M006DeployVerificationModules.Config memory c = script.withEnvOptions(config());
         assertEq(c.kbfSlot.maxSellerBonusBps, 1_500);
         assertEq(c.kbfSlot.maxBuyerBonusBps, 5_000, "unset fields keep their default");
         assertTrue(c.kbfSlot.canRevokeBonuses);
@@ -235,13 +235,13 @@ contract M005VerificationModulesTest is Test {
     }
 
     function test_optionalTimingRewardsAndAuditors() public {
-        M005DeployVerificationModules.Config memory settings = config();
+        M006DeployVerificationModules.Config memory settings = config();
         settings.rewardsStartEpoch = 5;
         settings.rewardsClaimDelayEpochs = 2;
         settings.auditors = new address[](2);
         settings.auditors[0] = auditor;
         settings.auditors[1] = otherAuditor;
-        M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
+        M006DeployVerificationModules.Deployment memory d = script.runWith(settings);
         AntseedAuditorRegistry auditorRegistry = d.auditorRegistry;
         uint32 mask = auditorRegistry.ROLE_KBF();
         assertEq(auditorRegistry.roles(auditor), mask);
@@ -269,12 +269,12 @@ contract M005VerificationModulesTest is Test {
     }
 
     function test_resumesAfterAPartialDeployment() public {
-        M005DeployVerificationModules.Config memory settings = config();
+        M006DeployVerificationModules.Config memory settings = config();
         vm.startPrank(owner);
         AntseedAuditorRegistry auditorRegistry = new AntseedAuditorRegistry(address(gate), owner);
         AntseedVerificationRegistry vr = new AntseedVerificationRegistry(address(gate), address(accounting), owner);
         vm.stopPrank();
-        M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
+        M006DeployVerificationModules.Deployment memory d = script.runWith(settings);
         assertEq(address(d.auditorRegistry), address(auditorRegistry));
         assertEq(address(d.verificationRegistry), address(vr));
         assertEq(address(d.kbf.auditorRegistry()), address(auditorRegistry));
@@ -283,7 +283,7 @@ contract M005VerificationModulesTest is Test {
 
     /// @dev Every way a broadcast can stop between the wiring transactions resumes to the same state.
     function test_resumesBetweenWiringSteps() public {
-        M005DeployVerificationModules.Config memory settings = config();
+        M006DeployVerificationModules.Config memory settings = config();
         uint256 clean = vm.snapshotState();
         for (uint256 done; done < 4; ++done) {
             vm.startBroadcast(owner);
@@ -301,7 +301,7 @@ contract M005VerificationModulesTest is Test {
 
             uint64 nonceBefore = vm.getNonce(owner);
             assertEq(nonceBefore, settings.deploymentNonce + uint64(4 + done), "pre-applied broadcast nonces");
-            M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
+            M006DeployVerificationModules.Deployment memory d = script.runWith(settings);
             assertEq(address(d.kbf), address(kbf));
             _assertKbfSlot(d, 5_000);
             assertTrue(d.rewards.isAudit(address(kbf)));
@@ -315,7 +315,7 @@ contract M005VerificationModulesTest is Test {
     /// @dev The rewards contract takes no start epoch in the past: a deployment resumed epochs later starts
     ///      the rewards in the current epoch, also when the epoch asked for at the first run has passed.
     function test_resumesInALaterEpoch() public {
-        M005DeployVerificationModules.Config memory settings = config();
+        M006DeployVerificationModules.Config memory settings = config();
         vm.startPrank(owner);
         AntseedAuditorRegistry auditorRegistry = new AntseedAuditorRegistry(address(gate), owner);
         new AntseedVerificationRegistry(address(gate), address(accounting), owner);
@@ -330,7 +330,7 @@ contract M005VerificationModulesTest is Test {
         uint64[3] memory started = [uint64(7), 7, 9];
         for (uint256 i; i < asked.length; ++i) {
             settings.rewardsStartEpoch = asked[i];
-            M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
+            M006DeployVerificationModules.Deployment memory d = script.runWith(settings);
             assertEq(d.rewards.rewardsStartEpoch(), started[i]);
             vm.revertToState(interrupted);
         }
@@ -340,11 +340,11 @@ contract M005VerificationModulesTest is Test {
     ///      settings: guardrails, a stopped audit, a later start epoch, timing and roles. The
     ///      re-run sends nothing.
     function test_rerunKeepsWhatTheOwnerChanged() public {
-        M005DeployVerificationModules.Config memory settings = config();
+        M006DeployVerificationModules.Config memory settings = config();
         settings.rewardsClaimDelayEpochs = 2;
         settings.auditors = new address[](1);
         settings.auditors[0] = auditor;
-        M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
+        M006DeployVerificationModules.Deployment memory d = script.runWith(settings);
         AntseedVerificationRegistry.ModuleGuardrails memory g = script.defaultGuardrails();
         g.maxSellerBonusBps = 1_000;
         g.maxBuyerBonusBps = 1_000;
@@ -377,14 +377,14 @@ contract M005VerificationModulesTest is Test {
         assertFalse(d.verificationRegistry.moduleSlot(0).enabled, "a disabled slot stays disabled");
     }
 
-    /// @dev Once an auditor has been revoked (bumping `revocationNonce`), re-running M005 with the
+    /// @dev Once an auditor has been revoked (bumping `revocationNonce`), re-running M006 with the
     ///      same `V2_AUDITORS` skips bootstrap grants so the revoked auditor stays at role mask 0.
     function test_rerunNeverReapprovesRevokedAuditor() public {
-        M005DeployVerificationModules.Config memory settings = config();
+        M006DeployVerificationModules.Config memory settings = config();
         settings.auditors = new address[](2);
         settings.auditors[0] = auditor;
         settings.auditors[1] = otherAuditor;
-        M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
+        M006DeployVerificationModules.Deployment memory d = script.runWith(settings);
         AntseedAuditorRegistry auditorRegistry = d.auditorRegistry;
         uint32 mask = auditorRegistry.ROLE_KBF();
         assertEq(auditorRegistry.roles(auditor), mask);
@@ -408,9 +408,9 @@ contract M005VerificationModulesTest is Test {
     }
 
     /// @dev A broadcast that stopped after some creates, and one that finished: re-run with the nonce the
-    ///      owner has then, instead of the original N, M005 refuses rather than deploying a second set.
+    ///      owner has then, instead of the original N, M006 refuses rather than deploying a second set.
     function test_refusesTheNonceAfterAnEarlierDeployment() public {
-        M005DeployVerificationModules.Config memory settings = config();
+        M006DeployVerificationModules.Config memory settings = config();
         uint256 n = settings.deploymentNonce;
         vm.startPrank(owner);
         new AntseedAuditorRegistry(address(gate), owner);
@@ -420,7 +420,7 @@ contract M005VerificationModulesTest is Test {
         vm.expectRevert(
             bytes(
                 string.concat(
-                    "M005: an M005 deployment already starts at nonce ",
+                    "M006: an M006 deployment already starts at nonce ",
                     vm.toString(n),
                     "; resume it with VERIFICATION_V2_DEPLOYMENT_NONCE=",
                     vm.toString(n)
@@ -435,7 +435,7 @@ contract M005VerificationModulesTest is Test {
         vm.expectRevert(
             bytes(
                 string.concat(
-                    "M005: an M005 deployment already starts at nonce ",
+                    "M006: an M006 deployment already starts at nonce ",
                     vm.toString(n),
                     "; resume it with VERIFICATION_V2_DEPLOYMENT_NONCE=",
                     vm.toString(n)
@@ -445,7 +445,7 @@ contract M005VerificationModulesTest is Test {
         script.runWith(settings);
     }
 
-    /// @dev The deployer owns neither the emissions gate nor the points policy registry: M005 needs
+    /// @dev The deployer owns neither the emissions gate nor the points policy registry: M006 needs
     ///      neither, and changes neither.
     function test_deployerOwnsNeitherTheGateNorThePointsRegistry() public {
         address other = address(0xD00D);
@@ -453,7 +453,7 @@ contract M005VerificationModulesTest is Test {
         vm.prank(other);
         AntseedEmissionsGate realGate = new AntseedEmissionsGate(address(0x7EA), address(0x5E5E), 15_000, 15_000);
         _deployProtocol(address(realGate), other);
-        M005DeployVerificationModules.Deployment memory d = script.runWith(config());
+        M006DeployVerificationModules.Deployment memory d = script.runWith(config());
         assertEq(address(d.rewards.emissionsGate()), address(realGate));
         assertEq(realGate.owner(), other);
         assertEq(pointsPolicyRegistry.owner(), other);
@@ -464,42 +464,42 @@ contract M005VerificationModulesTest is Test {
     }
 
     function test_rejectsChangedNonceRatherThanDeployingElsewhere() public {
-        M005DeployVerificationModules.Config memory settings = config();
+        M006DeployVerificationModules.Config memory settings = config();
         vm.setNonce(owner, uint64(settings.deploymentNonce + 1));
-        vm.expectRevert("M005: deployment nonce changed");
+        vm.expectRevert("M006: deployment nonce changed");
         script.runWith(settings);
     }
 
     function test_rejectsBadConfig() public {
-        M005DeployVerificationModules.Config memory settings = config();
+        M006DeployVerificationModules.Config memory settings = config();
         settings.chainId++;
-        vm.expectRevert("M005: wrong chain");
+        vm.expectRevert("M006: wrong chain");
         script.runWith(settings);
 
         settings = config();
         settings.rewardsStartEpoch = type(uint64).max;
-        vm.expectRevert("M005: rewards cannot be left off");
+        vm.expectRevert("M006: rewards cannot be left off");
         script.runWith(settings);
 
         settings = config();
         settings.identityRegistry = address(new MockERC8004Registry());
-        vm.expectRevert("M005: wrong identity registry");
+        vm.expectRevert("M006: wrong identity registry");
         script.runWith(settings);
 
         settings = config();
         settings.pointsPolicyRegistry = address(new AntseedPointsPolicyRegistry(owner));
-        vm.expectRevert("M005: wrong points policy registry");
+        vm.expectRevert("M006: wrong points policy registry");
         script.runWith(settings);
 
         // The ranges the contracts accept, checked before anything is sent.
         settings = config();
         settings.kbfSlot.maxSellerBonusBps = 10_001;
-        vm.expectRevert("M005: slot bonus above 10000");
+        vm.expectRevert("M006: slot bonus above 10000");
         script.runWith(settings);
 
         settings = config();
         settings.rewardsClaimDelayEpochs = 9;
-        vm.expectRevert("M005: rewards claim delay outside 0..8 epochs");
+        vm.expectRevert("M006: rewards claim delay outside 0..8 epochs");
         script.runWith(settings);
 
         settings = config();
@@ -508,15 +508,15 @@ contract M005VerificationModulesTest is Test {
     }
 
     function test_rejectsPendingOwnershipTransfer() public {
-        M005DeployVerificationModules.Config memory settings = config();
-        M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
+        M006DeployVerificationModules.Config memory settings = config();
+        M006DeployVerificationModules.Deployment memory d = script.runWith(settings);
         vm.prank(owner);
         d.kbf.transferOwnership(address(0xCAFE));
-        vm.expectRevert("M005: pending ownership transfer");
+        vm.expectRevert("M006: pending ownership transfer");
         script.runWith(settings);
     }
 
-    /// @dev M005 on the real emissions gate, then `DeployLocalFull.wireVerificationV2With`: the V1
+    /// @dev M006 on the real emissions gate, then `DeployLocalFull.wireVerificationV2With`: the V1
     ///      minter's share moves to the V2 rewards under the new minter id from the next epoch, and the
     ///      points policy cuts over in one broadcast.
     function test_localWireVerificationV2() public {
@@ -533,12 +533,12 @@ contract M005VerificationModulesTest is Test {
         vm.warp(block.timestamp + 7 days); // minter shares apply from the epoch after they are set
         assertEq(realGate.totalMinterShareBps(), 100_000, "the gate is full, as on a local chain");
         _deployProtocol(address(realGate), deployer);
-        address policyV1 = address(new M005PolicyStandIn());
+        address policyV1 = address(new M006PolicyStandIn());
         vm.prank(deployer);
         pointsPolicyRegistry.registerPolicy(policyV1);
 
         owner = deployer;
-        M005DeployVerificationModules.Deployment memory d = script.runWith(config());
+        M006DeployVerificationModules.Deployment memory d = script.runWith(config());
         assertFalse(d.rewards.minterIdMatches(), "not wired before the owner steps");
 
         DeployLocalFull local = new DeployLocalFull();
@@ -591,9 +591,9 @@ contract M005VerificationModulesTest is Test {
         vm.stopPrank();
         vm.warp(block.timestamp + 7 days);
         _deployProtocol(address(realGate), deployer);
-        address policyV1 = address(new M005V1PolicyStandIn(address(0x9999), address(accounting)));
-        address washTrading = address(new M005PolicyStandIn());
-        address unrelatedResults = address(new M005UnrelatedResultsModifier());
+        address policyV1 = address(new M006V1PolicyStandIn(address(0x9999), address(accounting)));
+        address washTrading = address(new M006PolicyStandIn());
+        address unrelatedResults = address(new M006UnrelatedResultsModifier());
         vm.startPrank(deployer);
         pointsPolicyRegistry.registerPolicy(washTrading);
         pointsPolicyRegistry.registerPolicy(unrelatedResults);
@@ -601,7 +601,7 @@ contract M005VerificationModulesTest is Test {
         vm.stopPrank();
 
         owner = deployer;
-        M005DeployVerificationModules.Deployment memory d = script.runWith(config());
+        M006DeployVerificationModules.Deployment memory d = script.runWith(config());
         // The earlier run stopped after two of its steps.
         vm.startPrank(deployer);
         realGate.removeMinter(v1Id);
@@ -668,12 +668,12 @@ contract M005VerificationModulesTest is Test {
         vm.stopPrank();
         vm.warp(block.timestamp + 7 days);
         _deployProtocol(address(realGate), deployer);
-        address policyV1 = address(new M005V1PolicyStandIn(address(0x9999), address(accounting)));
+        address policyV1 = address(new M006V1PolicyStandIn(address(0x9999), address(accounting)));
         vm.prank(deployer);
         pointsPolicyRegistry.registerPolicy(policyV1);
 
         owner = deployer;
-        M005DeployVerificationModules.Deployment memory d = script.runWith(config());
+        M006DeployVerificationModules.Deployment memory d = script.runWith(config());
         // Simulate interruption right after removing the V1 minter and before setting V2.
         vm.prank(deployer);
         realGate.removeMinter(v1Id);
@@ -713,9 +713,9 @@ contract M005VerificationModulesTest is Test {
         _deployProtocol(address(realGate), deployer);
         owner = deployer;
         uint256 shareEpoch = realGate.currentEpoch() + 1;
-        M005DeployVerificationModules.Config memory settings = config();
+        M006DeployVerificationModules.Config memory settings = config();
         settings.rewardsStartEpoch = shareEpoch + 1;
-        M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
+        M006DeployVerificationModules.Deployment memory d = script.runWith(settings);
 
         DeployLocalFull local = new DeployLocalFull();
         DeployLocalFull.WireVerificationV2 memory w = DeployLocalFull.WireVerificationV2({
@@ -775,7 +775,7 @@ contract M005VerificationModulesTest is Test {
         vm.stopPrank();
         vm.warp(block.timestamp + 7 days);
 
-        M005StakeBackedPools stakePools = new M005StakeBackedPools();
+        M006StakeBackedPools stakePools = new M006StakeBackedPools();
         // 1 ANTS locked at max lock (104 epochs) => committedStake = (104 - 10) / (104 - 10) = 1 ANTS.
         stakePools.setPool(seller, agentId, 1e18, 104e18);
 
@@ -789,8 +789,8 @@ contract M005VerificationModulesTest is Test {
         localRegistry.setIdentityRegistry(address(localIdentity));
         localRegistry.setEmissions(address(realAccounting));
 
-        address washTrading = address(new M005PolicyStandIn());
-        address policyV1 = address(new M005V1PolicyStandIn(address(0x9999), address(realAccounting)));
+        address washTrading = address(new M006PolicyStandIn());
+        address policyV1 = address(new M006V1PolicyStandIn(address(0x9999), address(realAccounting)));
         AntseedStakeBackedUsagePolicy stakeCap = new AntseedStakeBackedUsagePolicy(address(realAccounting), deployer);
         // Cap = 1,000 points per committed ANTS; keep 20% (2,000 bps) of buyer points above the cap.
         stakeCap.setPointsPerAnts(1_000);
@@ -808,8 +808,8 @@ contract M005VerificationModulesTest is Test {
         assertEq(realAccounting.agentEpochUsage(epoch, agentId).points, 1_000, "pre-cutover seller capped");
         assertEq(realAccounting.buyerAgentEpochUsage(epoch, buyer, agentId).points, 1_800, "pre-cutover buyer above cap");
 
-        // Deploy V2 via M005 and run the local cutover helper.
-        M005DeployVerificationModules.Config memory settings;
+        // Deploy V2 via M006 and run the local cutover helper.
+        M006DeployVerificationModules.Config memory settings;
         settings.chainId = block.chainid;
         settings.registry = address(localRegistry);
         settings.identityRegistry = address(localIdentity);
@@ -822,7 +822,7 @@ contract M005VerificationModulesTest is Test {
         settings.rewardsStartEpoch = script.UNSET();
         settings.rewardsClaimDelayEpochs = script.UNSET();
         settings.auditorRoleMask = 1;
-        M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
+        M006DeployVerificationModules.Deployment memory d = script.runWith(settings);
         // Advance past rewards.firstEpoch() so cutover can move the minter share.
         vm.warp(block.timestamp + 7 days);
 
@@ -881,12 +881,12 @@ contract M005VerificationModulesTest is Test {
         vm.stopPrank();
         vm.warp(block.timestamp + 7 days);
         _deployProtocol(address(realGate), deployer);
-        address realPolicyV1 = address(new M005V1PolicyStandIn(address(0x9999), address(accounting)));
+        address realPolicyV1 = address(new M006V1PolicyStandIn(address(0x9999), address(accounting)));
         vm.prank(deployer);
         pointsPolicyRegistry.registerPolicy(realPolicyV1);
 
         owner = deployer;
-        M005DeployVerificationModules.Deployment memory d = script.runWith(config());
+        M006DeployVerificationModules.Deployment memory d = script.runWith(config());
 
         DeployLocalFull local = new DeployLocalFull();
         DeployLocalFull.WireVerificationV2 memory stale = DeployLocalFull.WireVerificationV2({
@@ -919,20 +919,20 @@ contract M005VerificationModulesTest is Test {
     /// @dev When `expectedRewardsStartEpoch` pins the dry-run reviewed epoch (E+1), an epoch rollover
     ///      to E+1 before broadcast fails before any deployment transaction is sent.
     function test_rejectsRewardsStartEpochRolloverSinceReview() public {
-        M005DeployVerificationModules.Config memory settings = config();
+        M006DeployVerificationModules.Config memory settings = config();
         uint256 dryRunStart = gate.currentEpoch() + 1;
         settings.expectedRewardsStartEpoch = dryRunStart;
 
         // Simulate epoch rollover between dry-run and broadcast: new deployment would pick E+2.
         gate.setCurrentEpoch(dryRunStart);
         uint256 nonceBefore = vm.getNonce(owner);
-        vm.expectRevert("M005: rewards start epoch changed since review");
+        vm.expectRevert("M006: rewards start epoch changed since review");
         script.runWith(settings);
         assertEq(vm.getNonce(owner), nonceBefore, "reverted before broadcasting any deployment");
 
         // Updating expectedRewardsStartEpoch to the new reviewed value (E+2) succeeds.
         settings.expectedRewardsStartEpoch = gate.currentEpoch() + 1;
-        M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
+        M006DeployVerificationModules.Deployment memory d = script.runWith(settings);
         assertEq(d.rewards.rewardsStartEpoch(), gate.currentEpoch() + 1);
     }
 
@@ -949,7 +949,7 @@ contract M005VerificationModulesTest is Test {
         vm.stopPrank();
         vm.warp(block.timestamp + 7 days);
 
-        M005StakeBackedPools stakePools = new M005StakeBackedPools();
+        M006StakeBackedPools stakePools = new M006StakeBackedPools();
         vm.startPrank(deployer);
         AntseedRegistry localRegistry = new AntseedRegistry();
         MockERC8004Registry localIdentity = new MockERC8004Registry();
@@ -960,15 +960,15 @@ contract M005VerificationModulesTest is Test {
         localRegistry.setIdentityRegistry(address(localIdentity));
         localRegistry.setEmissions(address(realAccounting));
 
-        address washTrading = address(new M005PolicyStandIn());
-        address policyV1 = address(new M005V1PolicyStandIn(address(0x9999), address(realAccounting)));
+        address washTrading = address(new M006PolicyStandIn());
+        address policyV1 = address(new M006V1PolicyStandIn(address(0x9999), address(realAccounting)));
         AntseedStakeBackedUsagePolicy stakeCap = new AntseedStakeBackedUsagePolicy(address(realAccounting), deployer);
         localPolicyRegistry.registerPolicy(washTrading);
         localPolicyRegistry.registerPolicy(policyV1);
         localPolicyRegistry.registerPolicy(address(stakeCap));
         vm.stopPrank();
 
-        M005DeployVerificationModules.Config memory settings;
+        M006DeployVerificationModules.Config memory settings;
         settings.chainId = block.chainid;
         settings.registry = address(localRegistry);
         settings.identityRegistry = address(localIdentity);
@@ -981,7 +981,7 @@ contract M005VerificationModulesTest is Test {
         settings.rewardsStartEpoch = script.UNSET();
         settings.rewardsClaimDelayEpochs = script.UNSET();
         settings.auditorRoleMask = 1;
-        M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
+        M006DeployVerificationModules.Deployment memory d = script.runWith(settings);
         vm.warp(block.timestamp + 7 days);
 
         // Simulate an interrupted broadcast that persisted the target order via LocalCutoverPolicyPlan

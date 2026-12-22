@@ -43,8 +43,7 @@ export const PAYMENTS_NONCES = {
 /**
  * The full layout's other contracts, by deployer nonce, after Deploy.s.sol: DeployLocalFull.s.sol run() (24-56),
  * M001 Cutover.s.sol (57-58), DeployFreeUsage.s.sol (59-60), M003 Deploy.s.sol (61-65), wireVerification() (66-67).
- * Keys ending in Address are chain-config fields; the others reach scenarios through tb.contracts only, like M003's
- * retired V1 verification contracts (verificationResults, verification), which no chain config names any more.
+ * Keys ending in Address are chain-config fields; the others reach scenarios through tb.contracts only.
  */
 export const FULL_NONCES = {
   washTradingBlockhashStore: 26,
@@ -61,8 +60,8 @@ export const FULL_NONCES = {
   usageRewardsAddress: 41,
   legacyEmissionsEscrowAddress: 45,
   freeUsageContractAddress: 59,
-  verificationResults: 61,
-  verification: 62,
+  verificationResultsAddress: 61,
+  verificationContractAddress: 62,
   verificationPointsPolicy: 63,
 };
 /** Deployer nonce once each layout is deployed: the next deploy step must start exactly here. */
@@ -120,14 +119,6 @@ export function localLayout(layout = DEFAULT_CONTRACT_LAYOUT) {
 /** Chain-config fields only the full layout deploys: the payments layout's chain config leaves them out. */
 export const FULL_ONLY_CHAIN_KEYS = Object.keys(FULL_NONCES).filter((key) => key.endsWith('Address'));
 
-/** Retired V1 verification fields that a pre-V2 SDK preset might carry and payments-only configs must never keep. */
-export const RETIRED_FULL_CHAIN_KEYS = [
-  'verificationContractAddress',
-  'verificationResultsAddress',
-  'verificationPointsPolicyAddress',
-  'verificationDeployBlock',
-];
-
 /**
  * The testbench chain config of a local layout, from the node's `base-local` preset. Fails when the preset and the
  * deploy scripts' deterministic addresses disagree. 'payments' drops the full layout's contracts, so no node is
@@ -149,7 +140,7 @@ export function localChainConfig(preset, layout = DEFAULT_CONTRACT_LAYOUT) {
     };
   }
   const config = { ...preset, ...localLayout('payments').chain };
-  for (const key of [...FULL_ONLY_CHAIN_KEYS, ...RETIRED_FULL_CHAIN_KEYS]) delete config[key];
+  for (const key of FULL_ONLY_CHAIN_KEYS) delete config[key];
   delete config.recognizedUsage;
   return config;
 }
@@ -157,7 +148,7 @@ export function localChainConfig(preset, layout = DEFAULT_CONTRACT_LAYOUT) {
 /**
  * Every contract address of the testbench chain, for manifest.chain.contracts and tb.contracts: the chain config's
  * `*Address` fields (the `Address` suffix dropped) plus, on the local chain, the layout's contracts no chain-config
- * field names (development verifier, V1 verification, points policies, Deploy.s.sol's original ANTS token).
+ * field names (development verifier, points policies, Deploy.s.sol's original ANTS token).
  */
 export function chainContracts(chain, layout = null) {
   const contracts = {};
@@ -311,15 +302,15 @@ export async function deployLocalStack({ repo, rpcUrl, env = process.env, layout
         DIEM_STAKING_PROXY: '0x0000000000000000000000000000000000000000',
       });
       await script('DeployFreeUsage.s.sol', 'script/DeployFreeUsage.s.sol', common);
-      await expectNonce(FULL_NONCES.verificationResults, 'DeployFreeUsage.s.sol');
+      await expectNonce(FULL_NONCES.verificationResultsAddress, 'DeployFreeUsage.s.sol');
       await script('M003 Deploy.s.sol', 'script/migrations/M003VerificationRegistry/Deploy.s.sol', {
         ...common, EXPECTED_CHAIN_ID: String(LOCAL_CHAIN_ID), EXPECTED_IDENTITY_REGISTRY: chain.identityRegistryAddress,
         SELLER_POOLS: chain.sellerPoolsAddress, USAGE_ACCOUNTING: chain.usageAccountingAddress, POINTS_POLICY_REGISTRY: chain.pointsPolicyRegistryAddress,
-        VERIFICATION_OWNER: LOCAL_DEPLOYER, VERIFICATION_DEPLOYMENT_NONCE: String(FULL_NONCES.verificationResults),
+        VERIFICATION_OWNER: LOCAL_DEPLOYER, VERIFICATION_DEPLOYMENT_NONCE: String(FULL_NONCES.verificationResultsAddress),
       });
       await script('DeployLocalFull.s.sol wireVerification', 'script/DeployLocalFull.s.sol', {
         EMISSIONS_GATE: chain.emissionsGateAddress, POINTS_POLICY_REGISTRY: chain.pointsPolicyRegistryAddress,
-        VERIFICATION_RESULTS: extra.verificationResults, VERIFICATION_POINTS_POLICY: extra.verificationPointsPolicy,
+        VERIFICATION_RESULTS: chain.verificationResultsAddress, VERIFICATION_POINTS_POLICY: extra.verificationPointsPolicy,
       }, ['--sig', 'wireVerification()']);
       await expectNonce(LAYOUT_END_NONCE.full, 'wireVerification()');
     }

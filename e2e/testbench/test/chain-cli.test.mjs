@@ -8,7 +8,7 @@ import { CLI_EVENT_STREAM_LIMIT, cliCommandEnv, cliEventData, createCliRunner, p
 import {
   alignChainClock, assertContractLayout, chainContracts, copyContract, expectedRegistryPointers, FULL_NONCES, FULL_ONLY_CHAIN_KEYS,
   LAYOUT_END_NONCE, LOCAL_CLOCK_LEAD_SECONDS, LOCAL_DEPLOYER, localChainConfig, localGenesisTimestamp, localLayout, MAINNET_ANTS_TOKEN,
-  PAYMENTS_NONCES, RETIRED_FULL_CHAIN_KEYS,
+  PAYMENTS_NONCES,
 } from '../lib/local-deploy.mjs';
 import { parseArgs } from '../lib/options.mjs';
 import { cliActiveChannels } from '../lib/stress.mjs';
@@ -54,9 +54,6 @@ describe('local contract layout', () => {
 
   it('matches chain-config base-local, and refuses a preset that drifted from the deploy', () => {
     assert.doesNotThrow(() => localChainConfig(preset, 'full'));
-    // The preset names no V1 verification contract, though M003 still deploys them (a stale node dist/ may name them).
-    const { verificationResultsAddress: _results, verificationContractAddress: _verification, ...current } = preset;
-    for (const layout of ['full', 'payments']) assert.doesNotThrow(() => localChainConfig(current, layout));
     assert.throws(() => localChainConfig({ ...preset, registryContractAddress: '0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0' }, 'full'), /registryContractAddress is 0x9fE4.*deploy puts it at 0xCf7E/);
     assert.throws(() => localChainConfig({ ...preset, sellerPoolsAddress: undefined }, 'payments'), /sellerPoolsAddress is unset/);
   });
@@ -69,15 +66,6 @@ describe('local contract layout', () => {
     assert.equal(full.legacyEmissionsContractAddress, preset.emissionsContractAddress);
     const payments = localChainConfig(preset, 'payments');
     for (const key of FULL_ONLY_CHAIN_KEYS) assert.equal(payments[key], undefined, key);
-    // Retired V1 verification fields from a pre-V2 preset are stripped from payments-only configs too.
-    const withLegacyV1 = localChainConfig({
-      ...preset,
-      verificationContractAddress: '0x0000000000000000000000000000000000000001',
-      verificationResultsAddress: '0x0000000000000000000000000000000000000002',
-      verificationPointsPolicyAddress: '0x0000000000000000000000000000000000000003',
-      verificationDeployBlock: 123,
-    }, 'payments');
-    for (const key of RETIRED_FULL_CHAIN_KEYS) assert.equal(withLegacyV1[key], undefined, key);
     assert.equal(payments.stakingContractAddress, preset.stakingContractAddress);
     assert.equal(payments.antsTokenAddress, localLayout('full').extra.legacyAntsToken);
     assert.equal(payments.recognizedUsage, undefined);
@@ -97,8 +85,7 @@ describe('local contract layout', () => {
     assert.equal(contracts.registry, preset.registryContractAddress);
     assert.equal(contracts.usdc, preset.usdcContractAddress);
     assert.equal(contracts.freeUsage, preset.freeUsageContractAddress);
-    assert.equal(contracts.verification, localLayout('full').extra.verification);
-    assert.equal(contracts.verificationResults, localLayout('full').extra.verificationResults);
+    assert.equal(contracts.verification, preset.verificationContractAddress);
     assert.equal(contracts.staking, preset.sellerRegistryAddress);
     assert.equal(contracts.legacyStaking, preset.stakingContractAddress);
     assert.equal(contracts.verificationPointsPolicy, localLayout('full').extra.verificationPointsPolicy);

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { Interface, type AbstractProvider } from 'ethers';
 import { AntseedNode } from '../src/node.js';
-import { VerificationV2SignalsClient } from '../src/payments/evm/verification-signals-client.js';
+import { VerificationV2SignalsClient } from '../src/payments/evm/verification-v2-signals-client.js';
 import { MULTICALL3_ADDRESS, MULTICALL3_AGGREGATE3 } from '../src/payments/evm/multicall.js';
 import type { VerificationV2Addresses } from '../src/payments/chain-config.js';
 import {

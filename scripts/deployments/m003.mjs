@@ -3,8 +3,8 @@ import { call, cast, chainId, hasCode, numberValue, sameAddress } from './runtim
 import { sourceCommit } from './runtime/exec.mjs';
 import { requireEnvironment } from './runtime/env.mjs';
 import { fileExists, readJson } from './runtime/fsx.mjs';
-import { broadcastPath, collectDeploymentReceipts, runForgeScript, simulationPath } from './runtime/foundry.mjs';
-import { buildArtifactIndex, compareRuntimeCode, findArtifact } from './runtime/bytecode.mjs';
+import { collectDeploymentReceipts, receiptPath, runForgeScript } from './runtime/foundry.mjs';
+import { buildArtifactIndex, checkDeployed } from './runtime/bytecode.mjs';
 import {
   applyContractAliases, buildReleaseRecord, historyFile, historyRecordExists, readCheckpoint,
   writeActivationRecords, writeCheckpoint,
@@ -43,8 +43,7 @@ const MAX_BONUS_BPS = 5_000;
 const TARGET = 'script/migrations/M003VerificationRegistry/Deploy.s.sol:M003DeployVerificationRegistry';
 
 function receiptFile(context, simulated = false) {
-  const file = (simulated ? simulationPath : broadcastPath)('Deploy.s.sol', context.canonical.chainId);
-  return context.forkTest ? path.join(context.receiptDirectory, path.relative(CONTRACTS_ROOT, file)) : file;
+  return receiptPath(context, 'Deploy.s.sol', simulated);
 }
 
 /** M003 never approves auditors; the owner does that separately with setAuditor after the deploy. */
@@ -130,19 +129,6 @@ function predictAddresses(rpcUrl, owner, deploymentNonce) {
   }));
 }
 
-async function checkDeployed(context, checkpoint, key, field, wiring, artifacts) {
-  const { rpcUrl } = context;
-  const address = checkpoint[field];
-  const found = await findArtifact(artifacts, key);
-  if (!found) throw new Error(`M003 missing ${key} artifact; run forge build`);
-  const mismatch = compareRuntimeCode(rpcUrl, address, found.artifact);
-  if (mismatch) throw new Error(`M003 ${key} ${mismatch}`);
-  const reads = { 'owner()(address)': checkpoint.owner, 'pendingOwner()(address)': ZERO, ...wiring };
-  for (const [signature, expected] of Object.entries(reads)) {
-    if (!sameAddress(call(rpcUrl, address, signature), expected)) throw new Error(`M003 ${key} wiring or ownership mismatch`);
-  }
-}
-
 async function observe(context) {
   const { rpcUrl, expected, canonical } = context;
   if (chainId(rpcUrl) !== canonical.chainId) throw new Error('M003 wrong RPC chain');
@@ -223,7 +209,9 @@ async function observe(context) {
   // One artifact index per observation, built only when something is deployed.
   const artifacts = count > 0 ? await buildArtifactIndex() : null;
   for (const [key, field] of DEPLOYMENTS.slice(0, count)) {
-    await checkDeployed(context, checkpoint, key, field, wiring[key], artifacts);
+    await checkDeployed({
+      id: 'M003', rpcUrl, artifacts, key, address: checkpoint[field], owner: checkpoint.owner, wiring: wiring[key],
+    });
   }
   for (const [key] of DEPLOYMENTS.slice(0, count)) {
     if (!checkpoint.contracts[key]) throw new Error(`M003 restore confirmed ${key} deployment receipts before continuing`);

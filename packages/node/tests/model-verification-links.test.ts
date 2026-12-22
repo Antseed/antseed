@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { keccak256, toUtf8Bytes } from 'ethers';
-import { computeTrustScore, hasLiveSameVerdict, liveVerificationVerdict, verificationServiceUrl } from '../src/index.js';
+import { computeTrustScore, hasLiveSameVerdict, liveVerificationVerdict, verificationPointsMultiplierBps, verificationServiceUrl } from '../src/index.js';
 
 describe('verificationServiceUrl', () => {
   it('builds the explorer page of one service from its agent id and name', () => {
@@ -36,6 +36,14 @@ describe('verification multiplier in the trust score', () => {
     peerId: 'p', lastSeen: now, providers: [], onChainUsageEpoch: 22, onChainUsageShareBps: 500, onChainPoolPowerShareBps: 500,
     onChainWashFlagged: false, onChainVerificationFetchedAt: now - 60_000,
   } as any;
+
+  it('matches the V1 policy multiplier', () => {
+    const rates = { bonusBps: 200n, penaltyBps: 400n };
+    expect(verificationPointsMultiplierBps(6, 1, rates)).toBe(10_800);
+    expect(verificationPointsMultiplierBps(2, 4, rates)).toBe(4_000);
+    expect(verificationPointsMultiplierBps(0, 5, rates)).toBe(0);
+    expect(verificationPointsMultiplierBps(30, 0, rates)).toBe(15_000);
+  });
 
   const status = (sameCount: number, diffCount: number, sellerMultiplierBps: number, policyActive = true) => ({
     sameCount, diffCount, sellerMultiplierBps, buyerMultiplierBps: sellerMultiplierBps === 10_000 ? 10_000 : Math.max(0, sellerMultiplierBps - 500), anyFault: diffCount > 0, policyActive,

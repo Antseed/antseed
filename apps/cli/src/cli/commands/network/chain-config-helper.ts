@@ -5,6 +5,7 @@ import {
   verificationV2Addresses,
   type VerificationV2Addresses,
   type VerificationV2ConfigFields,
+  type ChainConfig,
   type NodePaymentsConfig,
 } from '@antseed/node';
 
@@ -27,6 +28,9 @@ export interface ChainCryptoOverrides extends VerificationV2Overrides {
   usdcContractAddress?: string;
   stakingContractAddress?: string;
   identityRegistryAddress?: string;
+  verificationContractAddress?: string;
+  verificationResultsAddress?: string;
+  verificationPointsPolicyAddress?: string;
   emissionsContractAddress?: string;
   legacyEmissionsContractAddress?: string;
   legacyStakingContractAddress?: string;
@@ -85,6 +89,45 @@ export function usableVerificationV2(
   return validated as VerificationV2Addresses;
 }
 
+/** A buyer node's verification contracts: the chain's V1 ones, and V2 when usable (`usableVerificationV2`). */
+export function verificationAddresses(
+  chain: ChainConfig,
+  warn: (message: string) => void,
+): Pick<NodePaymentsConfig, 'verificationContractAddress' | 'verificationResultsAddress' | 'verificationPointsPolicyAddress' | 'verificationV2'> {
+  const verificationV2 = usableVerificationV2(chain, warn);
+  return {
+    ...(chain.verificationContractAddress ? { verificationContractAddress: chain.verificationContractAddress } : {}),
+    ...(chain.verificationResultsAddress ? { verificationResultsAddress: chain.verificationResultsAddress } : {}),
+    ...(chain.verificationPointsPolicyAddress ? { verificationPointsPolicyAddress: chain.verificationPointsPolicyAddress } : {}),
+    ...(verificationV2 ? { verificationV2 } : {}),
+  };
+}
+
+/** Resolve the buyer's chain config from `payments.crypto` overrides plus an optional RPC override. */
+export function resolveBuyerChainConfig(
+  cryptoOverrides: ChainCryptoOverrides | undefined,
+  rpcUrlOverride?: string,
+) {
+  return resolveChainConfig({
+    chainId: cryptoOverrides?.chainId,
+    rpcUrl: rpcUrlOverride ?? cryptoOverrides?.rpcUrl,
+    depositsContractAddress: cryptoOverrides?.depositsContractAddress,
+    channelsContractAddress: cryptoOverrides?.channelsContractAddress,
+    freeUsageContractAddress: cryptoOverrides?.freeUsageContractAddress,
+    usdcContractAddress: cryptoOverrides?.usdcContractAddress,
+    ...(cryptoOverrides?.stakingContractAddress ? { stakingContractAddress: cryptoOverrides.stakingContractAddress } : {}),
+    ...(cryptoOverrides?.identityRegistryAddress ? { identityRegistryAddress: cryptoOverrides.identityRegistryAddress } : {}),
+    ...(cryptoOverrides?.sellerPoolsAddress ? { sellerPoolsAddress: cryptoOverrides.sellerPoolsAddress } : {}),
+    ...(cryptoOverrides?.usageAccountingAddress ? { usageAccountingAddress: cryptoOverrides.usageAccountingAddress } : {}),
+    ...(cryptoOverrides?.washTradingRegistryAddress ? { washTradingRegistryAddress: cryptoOverrides.washTradingRegistryAddress } : {}),
+    ...(cryptoOverrides?.pointsPolicyRegistryAddress ? { pointsPolicyRegistryAddress: cryptoOverrides.pointsPolicyRegistryAddress } : {}),
+    verificationContractAddress: cryptoOverrides?.verificationContractAddress,
+    verificationResultsAddress: cryptoOverrides?.verificationResultsAddress,
+    verificationPointsPolicyAddress: cryptoOverrides?.verificationPointsPolicyAddress,
+    ...verificationV2Overrides(cryptoOverrides),
+  });
+}
+
 /**
  * Build the `NodePaymentsConfig` an ad-hoc `AntseedNode` needs to enrich peers
  * with on-chain stats (channel count, ghost count, total volume, last-settled).
@@ -104,34 +147,11 @@ export function usableVerificationV2(
  * registry addresses feed the `TrustSignalsClient` behind the buyer trust
  * score; without them the usage, stake and wash parts of `peer.trust` stay null.
  */
-/** Resolve the buyer's chain config from `payments.crypto` overrides plus an optional RPC override. */
-export function resolveBuyerChainConfig(
-  cryptoOverrides: ChainCryptoOverrides | undefined,
-  rpcUrlOverride?: string,
-) {
-  return resolveChainConfig({
-    chainId: cryptoOverrides?.chainId,
-    rpcUrl: rpcUrlOverride ?? cryptoOverrides?.rpcUrl,
-    depositsContractAddress: cryptoOverrides?.depositsContractAddress,
-    channelsContractAddress: cryptoOverrides?.channelsContractAddress,
-    freeUsageContractAddress: cryptoOverrides?.freeUsageContractAddress,
-    usdcContractAddress: cryptoOverrides?.usdcContractAddress,
-    ...(cryptoOverrides?.stakingContractAddress ? { stakingContractAddress: cryptoOverrides.stakingContractAddress } : {}),
-    ...(cryptoOverrides?.identityRegistryAddress ? { identityRegistryAddress: cryptoOverrides.identityRegistryAddress } : {}),
-    ...(cryptoOverrides?.sellerPoolsAddress ? { sellerPoolsAddress: cryptoOverrides.sellerPoolsAddress } : {}),
-    ...(cryptoOverrides?.usageAccountingAddress ? { usageAccountingAddress: cryptoOverrides.usageAccountingAddress } : {}),
-    ...(cryptoOverrides?.washTradingRegistryAddress ? { washTradingRegistryAddress: cryptoOverrides.washTradingRegistryAddress } : {}),
-    ...(cryptoOverrides?.pointsPolicyRegistryAddress ? { pointsPolicyRegistryAddress: cryptoOverrides.pointsPolicyRegistryAddress } : {}),
-    ...verificationV2Overrides(cryptoOverrides),
-  });
-}
-
 export function buildPaymentsConfig(
   cryptoOverrides: ChainCryptoOverrides | undefined,
 ): NodePaymentsConfig | undefined {
   try {
     const resolved = resolveBuyerChainConfig(cryptoOverrides);
-    const verificationV2 = usableVerificationV2(resolved, (message) => console.warn(message));
     const paymentsConfig: NodePaymentsConfig = {
       enabled: true,
       rpcUrl: resolved.rpcUrl,
@@ -147,7 +167,7 @@ export function buildPaymentsConfig(
       ...(resolved.usageAccountingAddress ? { usageAccountingAddress: resolved.usageAccountingAddress } : {}),
       ...(resolved.washTradingRegistryAddress ? { washTradingRegistryAddress: resolved.washTradingRegistryAddress } : {}),
       ...(resolved.pointsPolicyRegistryAddress ? { pointsPolicyRegistryAddress: resolved.pointsPolicyRegistryAddress } : {}),
-      ...(verificationV2 ? { verificationV2 } : {}),
+      ...verificationAddresses(resolved, (message) => console.warn(message)),
     };
     return paymentsConfig;
   } catch {

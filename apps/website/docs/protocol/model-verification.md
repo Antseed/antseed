@@ -156,9 +156,9 @@ first. The registry has 16 slots for modules, so a later method takes a free slo
 replacing the others.
 
 :::note Not on Base mainnet yet
-The built-in configuration lists no Base mainnet addresses for these contracts yet. On a chain
-without them, buyers apply no verification results. The rates on this page are the defaults
-the contracts are deployed with. See [Contract addresses](/docs/contracts#verification-contracts).
+The built-in configuration lists no Base mainnet addresses for these contracts yet. Until
+they replace the current ones there, buyers keep using the current contracts' results. The rates on
+this page are the defaults the new contracts are deployed with. See [Contract addresses](/docs/contracts#verification-contracts).
 :::
 
 ### Model audits
@@ -249,7 +249,8 @@ already shows what would apply.
 Where a DIFF in reputation is about one service, the multiplier is about the whole seller. It
 counts the seller's live SAME and DIFF services:
 
-- Each SAME service adds **2%**, up to **+50%** in total.
+- Each model with a SAME service adds **2%**, up to **+50%** in total. Several services of one seller that
+  sell the same model count once.
 - DIFF services cost **4% × (DIFF count)²** of the points after that bonus: −4% for one, −16%
   for two, −36% for three, −64% for four, and all points from five on.
 - UNDETERMINED services count for neither.

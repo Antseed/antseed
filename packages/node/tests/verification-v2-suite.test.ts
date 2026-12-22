@@ -43,7 +43,7 @@ const IFACES = {
 };
 type Answers = { [K in keyof typeof IFACES]: Record<string, unknown[]> };
 
-/** One deployment, wired as M005 leaves it. */
+/** One deployment, wired as M006 leaves it. */
 const wired = (): Answers => ({
   auditorRegistry: { emissionsGate: [GATE] },
   verificationRegistry: { emissionsGate: [GATE], moduleSlotPlusOne: [1] },

@@ -229,7 +229,7 @@ contract DeployLocalFull is Script {
     }
 
     /**
-     * @notice M005's manual owner steps (script/migrations/M005VerificationModules/README.md), not part of run():
+     * @notice M006's manual owner steps (script/migrations/M006VerificationModules/README.md), not part of run():
      *         a) the verification bucket moves to the V2 rewards contract under its own minter id: the V1 minter's
      *            share drops to 0 (`removeMinter`, which keeps its controller so M003's earlier epochs stay
      *            claimable) and the V2 rewards contract becomes minter `VERIFICATION_V2_MINTER_ID` with that
