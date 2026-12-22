@@ -168,6 +168,9 @@ Request:
     buyer still sends the seller's service ID with the inference request.
   - `pricing` is the seller's price in USD per 1M tokens. Sellers that publish no
     cached-input price bill cache reads at the input price, so `cache_read` equals `input`.
+    IRP has no cache-write price: when a seller charges more for cache writes than for
+    input, `input` is the cache-write price. A seller with context tiers is priced at the
+    tier the buyer expects the request to reach.
   - `expected_usage.cache_read_tokens` is the buyer's estimate of prompt tokens this
     destination can serve from its cache, observed on earlier turns of the conversation.
     It is omitted when nothing was observed.

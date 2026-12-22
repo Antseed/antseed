@@ -106,10 +106,13 @@ export function eligibleRouterCandidates(
     const policyRequest = withProviderHeader({ ...request, body: rewritten.body, headers: rewritten.headers }, offer.provider)
     if (!allowsPeer(policyRequest, peer)) continue
     const prices = pricesOf(selectedOffer, rewritten.body)
+    // Routing protocols have no cache-write price: rank a seller that charges more for writes by that price.
+    const inputUsdPerMillion = Math.max(prices.inputUsdPerMillion, prices.cacheWriteUsdPerMillion ?? 0)
+    const cachedInputUsdPerMillion = prices.cachedInputUsdPerMillion ?? (inputUsdPerMillion > prices.inputUsdPerMillion ? prices.inputUsdPerMillion : undefined)
     allowed.push({ peer, prices, candidate: {
       peer, peerId: peer.peerId, provider: offer.provider, serviceId: plan.serviceId,
-      inputUsdPerMillion: prices.inputUsdPerMillion, outputUsdPerMillion: prices.outputUsdPerMillion,
-      ...(prices.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: prices.cachedInputUsdPerMillion } : {}),
+      inputUsdPerMillion, outputUsdPerMillion: prices.outputUsdPerMillion,
+      ...(cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion } : {}),
       highestPrices: highestTokenPrices(selectedOffer),
     } })
   }

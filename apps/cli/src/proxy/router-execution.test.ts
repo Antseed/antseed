@@ -4,7 +4,7 @@ import { setFlagsFromString } from 'node:v8'
 import { runInNewContext } from 'node:vm'
 import { DEFAULT_MODEL_ROUTING_PREFERENCES, type PeerInfo, type SerializedHttpRequest } from '@antseed/node'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
-import { RouterCannotRankError } from '@antseed/router-core'
+import { candidatePricing, RouterCannotRankError } from '@antseed/router-core'
 import { eligibleRouterCandidates, executeRouterSelection, requestForRecommendation, resolveRouterRecommendations, RoutingModelsCache } from './router-execution.js'
 
 const peer = {
@@ -436,4 +436,14 @@ test('an offer the request excludes does not mark down one it allows for having 
   assert.deepEqual(allowed({}, () => true), ['c'])
   assert.deepEqual(allowed({ 'x-antseed-provider': 'openai' }, () => true), ['b'])
   assert.deepEqual(allowed({}, (id) => id === plain.peerId), ['b'])
+})
+
+test('a router ranks a seller whose cache writes cost more than input by the cache-write price', () => {
+  const seller = (id: string, prices: object) => ({ ...peer, peerId: id.repeat(40), providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-a': { outputUsdPerMillion: 2, ...prices } } } } }) as unknown as PeerInfo
+  const found = eligibleRouterCandidates(request, [seller('b', { inputUsdPerMillion: 1, cacheWriteUsdPerMillion: 2 }), seller('c', { inputUsdPerMillion: 1.5 })], [], null, () => true)
+  // Cache hits are still billed at the seller's input price.
+  assert.deepEqual(found.map(candidatePricing), [
+    { inputUsdPerMillion: 2, cachedInputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+    { inputUsdPerMillion: 1.5, cachedInputUsdPerMillion: 1.5, outputUsdPerMillion: 2 },
+  ])
 })
