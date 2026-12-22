@@ -7,7 +7,6 @@ import { crashBlocked, createFailpointRegistry, FAILPOINT_HANDLER_KEY, Failpoint
 
 const RELOAD_EVERY_MS = 200;
 const SHARED_MAX_AGE_MS = 50;
-const KILL_POLL_MS = 25;
 const specPath = process.env[FAILPOINTS_FILE_ENV];
 // The node itself is the one the supervisor watches and restarts: a helper process it starts gets no handler.
 delete process.env[FAILPOINTS_FILE_ENV];
@@ -20,8 +19,6 @@ if (specPath) {
   let checkedAt = -Infinity;
   let shared = null;
   let sharedReadAt = -Infinity;
-  /** The timer of a kill a crash rule put off (killWhenDown): the process fires nothing else until it comes. */
-  let pendingKill = null;
 
   /**
    * The supervisor's shared crash state, asked only when a crash rule would trigger: is another node down, or a grace
@@ -53,11 +50,11 @@ if (specPath) {
     const delays = registry.delays();
     return Object.keys(delays).length ? { delays, ...(registry.spec()?.id !== undefined ? { spec: registry.spec().id } : {}) } : {};
   };
-  const ruleLabel = (rule) => `${rule.action}${rule.nth ? `@${rule.nth}` : ''}${rule.p !== undefined ? `~${Number(rule.p.toPrecision(3))}` : ''}${rule.keyed ? '(keyed)' : ''}${rule.killWhenDown ? `(kill once ${rule.killWhenDown} is down)` : ''}`;
+  const ruleLabel = (rule) => `${rule.action}${rule.nth ? `@${rule.nth}` : ''}${rule.p !== undefined ? `~${Number(rule.p.toPrecision(3))}` : ''}`;
 
-  const reload = (force = false) => {
+  const reload = () => {
     const now = Date.now();
-    if (!force && now - checkedAt < RELOAD_EVERY_MS) return;
+    if (now - checkedAt < RELOAD_EVERY_MS) return;
     checkedAt = now;
     const stat = statSync(specPath, { throwIfNoEntry: false });
     const next = stat ? `${stat.mtimeMs}:${stat.size}:${stat.ino}` : 'none';
@@ -65,9 +62,6 @@ if (specPath) {
     // The counts so far, before the new spec restarts them: a scenario reads how often each point was reached up to now.
     if (stamp !== null) journal({ counts: registry.totals(), ...delayTotals() });
     stamp = next;
-    // A kill the replaced spec put off goes with it: it must not hit a later run, nor keep the new spec from firing.
-    clearInterval(pendingKill);
-    pendingKill = null;
     let spec = null;
     try {
       if (stat) spec = normalizeFailpointSpec(JSON.parse(readFileSync(specPath, 'utf8')));
@@ -79,10 +73,9 @@ if (specPath) {
   };
 
   /** Counts the hit and journals it; returns the trigger to act on, or null. */
-  const reach = (name, sync, key) => {
+  const reach = (name, sync) => {
     reload();
-    if (pendingKill) return null;
-    const { hit, first, trigger } = registry.hit(name, { sync, others, ...(typeof key === 'string' ? { key } : {}) });
+    const { hit, first, trigger } = registry.hit(name, { sync, others });
     if (first) journal({ point: name, reached: true });
     if (!trigger) return null;
     // Only the first delay of a point is a line of its own: the rest are counted in the `delays` entry of this arming.
@@ -90,38 +83,18 @@ if (specPath) {
       point: name, hit, action: trigger.action,
       ...(trigger.ms !== undefined ? { ms: trigger.ms } : {}),
       ...(trigger.rule !== undefined ? { rule: trigger.rule } : {}),
-      ...(trigger.key !== undefined ? { key: trigger.key } : {}),
       ...(registry.spec()?.id !== undefined ? { spec: registry.spec().id } : {}),
       ...(trigger.skipped ? { skipped: trigger.skipped } : {}),
     };
-    // A crash that comes after its point is journaled when it kills, so the line's time is the time of death.
-    const later = trigger.action === 'crash' && !trigger.skipped && trigger.killWhenDown;
-    if (!trigger.quiet && !later) journal(entry);
-    say(`[Failpoint] ${name} hit=${hit} action=${trigger.action}${trigger.key !== undefined ? ` key=${trigger.key}` : ''}${trigger.skipped ? ` (skipped: ${trigger.skipped})` : ''}${trigger.killWhenDown ? ` (kill once ${trigger.killWhenDown} is down)` : ''}`);
+    if (!trigger.quiet) journal(entry);
+    say(`[Failpoint] ${name} hit=${hit} action=${trigger.action}${trigger.skipped ? ` (skipped: ${trigger.skipped})` : ''}`);
     if (trigger.skipped) return null;
     if (trigger.action === 'crash') {
-      const die = () => {
-        if (later) journal({ ...entry, triggeredAt });
-        // The delays of this life would die with it.
-        const delays = delayTotals();
-        if (delays.delays) journal(delays);
-        // A real crash: no exit handlers, no settle, no close.
-        process.kill(process.pid, 'SIGKILL');
-      };
-      const triggeredAt = new Date().toISOString();
-      // A crash that comes after its point: the node runs on, and nothing else fires in a process that is about to
-      // die, until the shared state says another node is down (that node dies at the same payment step, when it gets there).
-      if (later) {
-        pendingKill = setInterval(() => {
-          sharedReadAt = -Infinity;
-          if (!others().down.includes(trigger.killWhenDown)) return;
-          // An idle node may not have seen yet that its spec was cleared or replaced: that cancels the kill.
-          reload(true);
-          if (pendingKill) die();
-        }, KILL_POLL_MS);
-        return null;
-      }
-      die();
+      // The delays of this life would die with it.
+      const delays = delayTotals();
+      if (delays.delays) journal(delays);
+      // A real crash: no exit handlers, no settle, no close.
+      process.kill(process.pid, 'SIGKILL');
       throw new FailpointError(name);
     }
     if (trigger.action === 'error') throw new FailpointError(name);
@@ -129,18 +102,18 @@ if (specPath) {
   };
 
   globalThis[Symbol.for(FAILPOINT_HANDLER_KEY)] = {
-    hit(name, key) {
-      const trigger = reach(name, false, key);
+    hit(name) {
+      const trigger = reach(name, false);
       return trigger?.action === 'delay' ? new Promise((resolve) => setTimeout(resolve, trigger.ms)) : undefined;
     },
-    hitSync(name, key) {
-      reach(name, true, key);
+    hitSync(name) {
+      reach(name, true);
     },
   };
 
   // How often each point was reached, for a node that stops gracefully: what the catalog's hit counts come from.
   process.on('exit', () => journal({ counts: registry.totals(), ...delayTotals() }));
   // An idle node reaches no point, so it would never notice a new spec: look for one on a timer too.
-  setInterval(() => reload(true), 1000).unref();
+  setInterval(reload, 1000).unref();
   reload();
 }

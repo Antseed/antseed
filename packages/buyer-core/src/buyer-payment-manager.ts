@@ -1830,7 +1830,7 @@ export class BuyerPaymentManager {
     const signature = signSpendingAuth(this._signer, this._channelsDomain, message);
     if (!failpointsArmed()) return signature;
     return signature.then(async (signed) => {
-      await hitFailpoint('buyer.spending-auth.after-sign', `${message.channelId}:${message.cumulativeAmount}`);
+      await hitFailpoint('buyer.spending-auth.after-sign');
       return signed;
     });
   }

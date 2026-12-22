@@ -5,7 +5,7 @@ import { armedSpec, closeCrashCandidates, crashesAndDelaysSpec, crashesInJournal
 import { createPrng, derive } from './prng.mjs';
 import { closeWhenReachable, crashesDuringLoad, crashesGate, stressRun, stressTopology, warmUp } from './stress.mjs';
 
-export const CRASH_NODES = { seller: 'seller:seller', buyer: 'buyer' };
+export const CRASH_NODES = { seller: 'seller:seller' };
 /** Long enough for several crashes: about two minutes of traffic around them (measured, see the README). */
 export const CRASHES_AND_DELAYS_LOAD = { concurrency: 16, requests: 480 };
 /** The last payments of a load are stored within a few seconds; a crash they trigger comes in that time. */

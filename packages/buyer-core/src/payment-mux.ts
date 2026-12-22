@@ -98,15 +98,13 @@ export class PaymentMux {
   // --- Sending ---
   /**
    * Every SpendingAuth and ReserveAuth frame the buyer sends goes through here. A frame with a reserve
-   * ceiling is a ReserveAuth (the opening reserve or a top-up); anything else is a SpendingAuth. Its fail
-   * points are keyed by that ceiling, as the seller's are.
+   * ceiling is a ReserveAuth (the opening reserve or a top-up); anything else is a SpendingAuth.
    */
   sendSpendingAuth(payload: SpendingAuthPayload): void {
     const kind = payload.reserveMaxAmount !== undefined ? 'reserve-auth' : 'spending-auth';
-    const amount = payload.reserveMaxAmount ?? payload.cumulativeAmount;
-    hitFailpointSync(`buyer.${kind}.before-send`, `${payload.channelId}:${amount}`);
+    hitFailpointSync(`buyer.${kind}.before-send`);
     this._send(MessageType.SpendingAuth, codec.encodeSpendingAuth(payload));
-    hitFailpointSync(`buyer.${kind}.after-send`, `${payload.channelId}:${amount}`);
+    hitFailpointSync(`buyer.${kind}.after-send`);
   }
   sendAuthAck(payload: AuthAckPayload): void {
     this._send(MessageType.AuthAck, codec.encodeAuthAck(payload));

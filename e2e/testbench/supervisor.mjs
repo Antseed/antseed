@@ -314,7 +314,7 @@ function nodeExited(who, pid, { code, signal }) {
   // ask for it): a crash while another node is down is recorded as such, never hidden.
   const alsoDown = Object.keys(crashState.down).filter((other) => other !== who);
   const record = {
-    who, point: crash.point, hit: crash.hit, at: crash.at, pid, ...(crash.spec !== undefined ? { spec: crash.spec } : {}), ...(crash.key !== undefined ? { key: crash.key } : {}),
+    who, point: crash.point, hit: crash.hit, at: crash.at, pid, ...(crash.spec !== undefined ? { spec: crash.spec } : {}),
     restartDelayMs, graceMs, ...(alsoDown.length ? { overlapped: true, alsoDown } : {}),
   };
   state.health.failpointCrashes.push(record);
@@ -1042,7 +1042,7 @@ async function main() {
         const spec = body.clear === true ? null : { ...normalizeFailpointSpec(body.spec), id: `${Date.now()}-${(failpointArmings += 1)}` };
         // Written whole, then moved into place: the node re-reads the file when it changes and must never see half of it.
         await saveJson(file, spec ?? { points: {} });
-        log(spec ? `Fail points armed on ${params.who}: ${JSON.stringify(spec.points)} seed=${spec.seed} id=${spec.id}${spec.maxCrashes ? ` maxCrashes=${spec.maxCrashes}` : ''}${spec.graceMs !== undefined ? ` graceMs=${[spec.graceMs].flat().join('-')}` : ''}${spec.ignoreOthers ? ' ignoreOthers' : ''}${spec.restartDelayMs ? ` restartDelayMs=${spec.restartDelayMs.join('-')}` : ''} (control request)` : `Fail points cleared on ${params.who} (control request)`);
+        log(spec ? `Fail points armed on ${params.who}: ${JSON.stringify(spec.points)} seed=${spec.seed} id=${spec.id}${spec.maxCrashes ? ` maxCrashes=${spec.maxCrashes}` : ''}${spec.graceMs !== undefined ? ` graceMs=${[spec.graceMs].flat().join('-')}` : ''}${spec.restartDelayMs ? ` restartDelayMs=${spec.restartDelayMs.join('-')}` : ''} (control request)` : `Fail points cleared on ${params.who} (control request)`);
         return { spec };
       },
       'POST /sellers/:id/mock': ({ params, body }) => {

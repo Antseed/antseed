@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
-- Fail points for testing (`@antseed/buyer-core`, `@antseed/node`): the payment path names the places between two steps that must both happen (around a channel store write, a reserve, top-up, settle or close transaction, a NeedAuth, a SpendingAuth) and exports them as `@antseed/buyer-core/failpoints`. Nothing Antseed ships installs a handler for them, and without one a point does nothing and adds no wait: no setting or environment variable turns one on. At the SpendingAuth, NeedAuth, cost-recorded and top-up points the code also hands a handler a key for the payment step (the channel id and a cumulative amount it already holds); without a handler it is not looked at. The worktree testbench installs a handler from outside to crash a node at a chosen point (`e2e/testbench/README.md`, Fail points).
+- Fail points for testing (`@antseed/buyer-core`, `@antseed/node`): the payment path names the places between two steps that must both happen (around a channel store write, a reserve, top-up, settle or close transaction, a NeedAuth, a SpendingAuth) and exports them as `@antseed/buyer-core/failpoints`. Nothing Antseed ships installs a handler for them, and without one a point does nothing and adds no wait: no setting or environment variable turns one on. The worktree testbench installs a handler from outside to crash a node at a chosen point (`e2e/testbench/README.md`, Fail points).
 
 ### Fixed
 

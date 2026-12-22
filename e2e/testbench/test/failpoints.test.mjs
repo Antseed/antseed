@@ -13,8 +13,8 @@ import { cliNodeEnv } from '../lib/cli-node.mjs';
 import { controlClient, newToken, startControlServer } from '../lib/control.mjs';
 import { sanitizeConfig, DEFAULT_SOURCE_CONFIG } from '../lib/config.mjs';
 import {
-  allPointsSpec, armedSpec, drawExitCrashes, keyedDecision, CATALOG_LOAD_REQUESTS, closeCrashCandidates, correlatedCrashSpecs, crashBlocked, crashesAndDelaysSpec, crashesInJournal, crashesOfArming, crashSpec,
-  crashStateAfterKill, crashStateAfterRestart, createFailpointRegistry, delaysInJournal, downWindowsOverlap, drawCloseCrash, drawCorrelatedCrash, drawCrashesAndDelaysPlan, emptyCrashState,
+  allPointsSpec, armedSpec, drawExitCrashes, CATALOG_LOAD_REQUESTS, closeCrashCandidates, crashBlocked, crashesAndDelaysSpec, crashesInJournal, crashesOfArming, crashSpec,
+  crashStateAfterKill, crashStateAfterRestart, createFailpointRegistry, delaysInJournal, drawCloseCrash, drawCrashesAndDelaysPlan, emptyCrashState,
   FAILPOINT_HANDLER_KEY, failpointCrashOfExit, FailpointError, failpointFileName, failpointJournalPath, FAILPOINTS_FILE_ENV, failpointSharedStatePath, graceFor, MAX_RARE_POINT_P,
   normalizeFailpointSpec, parseJournal, POINT_CATALOG, pointsOfNode, restartDelayFor, restartFromCrash, triggeredInJournal,
 } from '../lib/failpoints.mjs';
@@ -27,7 +27,6 @@ import { cliFailpointOutcome, createCliRunner } from '../lib/cli-run.mjs';
 import { parseArgs } from '../lib/options.mjs';
 import { createTestbenchApi } from '../lib/tb.mjs';
 import { assertScenarioSupported, normalizeTopology, topologyFingerprint, validateScenarioModule } from '../lib/topology.mjs';
-import { run as runCorrelated } from '../scenarios/stress/stress-crashes-correlated.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '../../..');
@@ -127,20 +126,18 @@ describe('fail point spec', () => {
     assert.throws(point({ action: 'crash', ms: [1, 2] }), /only a delay takes ms/);
   });
 
-  it('keeps and checks the spec-level settings: maxCrashes, graceMs, restartDelayMs, ignoreOthers', () => {
+  it('keeps and checks the spec-level settings: maxCrashes, graceMs, restartDelayMs', () => {
     const spec = { seed: 1, maxCrashes: 3, graceMs: 9000, restartDelayMs: [1500, 8000], points: { 'store.before-write': { action: 'crash', p: 0.01 } } };
     assert.deepEqual(normalizeFailpointSpec(spec), spec);
     assert.deepEqual(normalizeFailpointSpec({ ...spec, id: 'x', graceMs: 0, restartDelayMs: [0, 0] }), { id: 'x', ...spec, graceMs: 0, restartDelayMs: [0, 0] });
-    // The grace window is a number or a range drawn per crash; a spec can opt out of the shared rule.
-    assert.deepEqual(normalizeFailpointSpec({ ...spec, graceMs: [5000, 20_000], ignoreOthers: true }), { seed: 1, maxCrashes: 3, graceMs: [5000, 20_000], restartDelayMs: [1500, 8000], ignoreOthers: true, points: spec.points });
-    assert.equal('ignoreOthers' in normalizeFailpointSpec({ ...spec, ignoreOthers: false }), false);
+    // The grace window is a number or a range drawn per crash.
+    assert.deepEqual(normalizeFailpointSpec({ ...spec, graceMs: [5000, 20_000] }), { seed: 1, maxCrashes: 3, graceMs: [5000, 20_000], restartDelayMs: [1500, 8000], points: spec.points });
     const withSetting = (setting) => () => normalizeFailpointSpec({ points: {}, ...setting });
     assert.throws(withSetting({ maxCrashes: 0 }), /maxCrashes must be a positive integer/);
     assert.throws(withSetting({ maxCrashes: 1.5 }), /maxCrashes/);
     assert.throws(withSetting({ graceMs: -1 }), /graceMs must be a non-negative integer/);
     assert.throws(withSetting({ graceMs: [9000, 5000] }), /graceMs/);
     assert.throws(withSetting({ graceMs: [0, 120_001] }), /graceMs/);
-    assert.throws(withSetting({ ignoreOthers: 'yes' }), /ignoreOthers must be true or false/);
     assert.throws(withSetting({ restartDelayMs: 1000 }), /restartDelayMs must be \[min, max\]/);
     assert.throws(withSetting({ restartDelayMs: [5000, 1000] }), /restartDelayMs/);
     assert.throws(withSetting({ restartDelayMs: [0, 120_001] }), /restartDelayMs/);
@@ -230,16 +227,6 @@ describe('fail point registry', () => {
     assert.equal(registry.hit('chain.top-up.after-send').trigger.quiet, undefined);
   });
 
-  it('a keyed delay is a journal line for every key, so a key fires once over the lives of the node', () => {
-    const points = { 'buyer.spending-auth.after-sign': { action: 'delay', ms: 10, p: 1, keyed: true } };
-    const registry = armed(points);
-    const hit = (from, key) => from.hit('buyer.spending-auth.after-sign', { key }).trigger;
-    const journal = ['c:1', 'c:2'].map((key) => { const { quiet, ...trigger } = hit(registry, key); assert.equal(quiet, undefined); return { pid: 1, point: 'buyer.spending-auth.after-sign', ...trigger, spec: 'a' }; });
-    assert.deepEqual(registry.delays(), { 'buyer.spending-auth.after-sign': 2 });
-    const next = armed(points, { journal });
-    assert.deepEqual(['c:1', 'c:2', 'c:3'].map((key) => hit(next, key)?.action ?? null), [null, null, 'delay']);
-  });
-
   it('a delay count holds across lives through the journal\'s delay totals', () => {
     const journal = [{ pid: 1, point: 'chain.top-up.after-send', hit: 1, action: 'delay', ms: 10, spec: 'a' }, { pid: 1, delays: { 'chain.top-up.after-send': 2 }, spec: 'a' }, { pid: 0, delays: { 'chain.top-up.after-send': 9 }, spec: 'earlier' }];
     assert.deepEqual(triggers(armed({ 'chain.top-up.after-send': { action: 'delay', ms: 10, count: 3 } }, { journal }), 'chain.top-up.after-send', 3), ['delay', null, null]);
@@ -306,12 +293,6 @@ describe('fail point registry', () => {
     assert.deepEqual([later.hit('store.before-write', { others: blocked }).trigger, later.hit('store.before-write', { others: free }).trigger?.action], [null, 'crash']);
   });
 
-  it('ignoreOthers takes a crash out of the one-node-down rule', () => {
-    const ignoring = createFailpointRegistry();
-    ignoring.arm(normalizeFailpointSpec({ id: 'a', ignoreOthers: true, points: { 'store.before-write': { action: 'crash' } } }));
-    assert.equal(ignoring.hit('store.before-write', { others: () => ({ blocked: true, down: ['buyer'] }) }).trigger.action, 'crash');
-  });
-
   it('a p crash rule has no cap of its own: it can kill every life of the node, another draw each', () => {
     const points = { 'store.before-write': { action: 'crash', p: 1 } };
     const crash = (pid) => ({ pid, point: 'store.before-write', hit: 1, action: 'crash', spec: 'a' });
@@ -342,50 +323,6 @@ describe('fail point registry', () => {
     // The two rules of one point draw from different streams: unblocked, the crash rule fires where the error rule did not.
     const both = pattern([], 2);
     assert.ok(both.includes('e') && both.includes('c'), both);
-  });
-
-  it('a keyed rule decides by the key: the same seed and key give the same decision in any order, once per key', () => {
-    const keys = Array.from({ length: 400 }, (_, index) => `0xchannel:${1000 + index * 37}`);
-    const fired = (order, { seed = 9, point = 'seller.spending-auth.after-verify', group, journal = [] } = {}) => {
-      const registry = createFailpointRegistry();
-      registry.arm(normalizeFailpointSpec({ seed, id: 'k', points: { [point]: { action: 'error', p: 0.1, keyed: true, ...(group ? { group } : {}) } } }), journal);
-      return order.filter((key) => registry.hit(point, { sync: true, key }).trigger).sort();
-    };
-    const picked = fired(keys);
-    assert.ok(picked.length >= 20 && picked.length <= 65, `${picked.length} of 400 keys at p 0.1`);
-    // Any order, interleaved with other hits, in another process: the same keys.
-    assert.deepEqual(fired([...keys].reverse()), picked);
-    assert.deepEqual(fired(keys.filter((_, index) => index % 2).concat(keys.filter((_, index) => index % 2 === 0))), picked);
-    assert.deepEqual(picked, keys.filter((key) => keyedDecision(9, 'seller.spending-auth.after-verify', key, 0.1)).sort());
-    // Another seed, or another point, picks other keys; two points with one group pick the same.
-    assert.notDeepEqual(fired(keys, { seed: 10 }), picked);
-    assert.notDeepEqual(fired(keys, { point: 'buyer.spending-auth.after-send' }), picked);
-    assert.deepEqual(fired(keys, { point: 'buyer.spending-auth.after-send', group: 'spending-auth' }), fired(keys, { group: 'spending-auth' }));
-    // Once per key: a key seen again does not trigger again, in this life or (through the journal) the next.
-    const registry = createFailpointRegistry();
-    registry.arm(normalizeFailpointSpec({ seed: 9, id: 'k', points: { 'seller.spending-auth.after-verify': { action: 'error', p: 1, keyed: true } } }));
-    const hit = (key) => registry.hit('seller.spending-auth.after-verify', { sync: true, ...(key === undefined ? {} : { key }) }).trigger;
-    assert.deepEqual([hit('a'), hit('a'), hit('b'), hit('a')], [{ action: 'error', key: 'a' }, null, { action: 'error', key: 'b' }, null]);
-    assert.deepEqual(fired([picked[0], picked[1]], { journal: [{ pid: 1, point: 'seller.spending-auth.after-verify', hit: 4, action: 'error', key: picked[0], spec: 'k' }, { pid: 1, point: 'seller.spending-auth.after-verify', hit: 5, action: 'error', key: picked[1], spec: 'other' }] }), [picked[1]]);
-    // A hit without a key never triggers a keyed rule, whatever its p; an unkeyed rule ignores the key.
-    assert.deepEqual([hit(undefined), hit(undefined)], [null, null]);
-    const plain = createFailpointRegistry();
-    plain.arm(normalizeFailpointSpec({ id: 'k', points: { 'store.before-write': { action: 'error', nth: 2 } } }));
-    assert.deepEqual([plain.hit('store.before-write', { key: 'a' }).trigger, plain.hit('store.before-write', { key: 'a' }).trigger], [null, { action: 'error' }]);
-  });
-
-  it('a keyed crash carries its key to the kill, is held back by the shared state, and can then fire on another key', () => {
-    const registry = createFailpointRegistry();
-    registry.arm(normalizeFailpointSpec({ seed: 1, id: 'k', maxCrashes: 2, points: { 'buyer.spending-auth.after-send': { action: 'crash', p: 1, keyed: true, group: 'spending-auth' } } }));
-    assert.equal(registry.hit('buyer.spending-auth.after-send', { key: 'a', others: () => ({ blocked: true, down: ['seller:seller'] }) }).trigger, null);
-    assert.deepEqual(registry.hit('buyer.spending-auth.after-send', { key: 'b' }).trigger, { action: 'crash', key: 'b' });
-    const rule = (extra) => () => normalizeFailpointSpec({ points: { 'buyer.spending-auth.after-send': { action: 'crash', ...extra } } });
-    assert.throws(rule({ keyed: true }), /a keyed rule decides per key with p/);
-    assert.throws(rule({ keyed: true, p: 0.1, nth: 3 }), /takes no nth/);
-    assert.throws(rule({ keyed: 'yes', p: 0.1 }), /keyed must be true or false/);
-    assert.throws(rule({ p: 0.1, group: 'spending-auth' }), /group names what a keyed rule hashes/);
-    assert.throws(rule({ p: 0.1, keyed: true, group: 'Not A Group' }), /group/);
-    assert.deepEqual(normalizeFailpointSpec({ points: { 'store.before-write': { action: 'crash', p: 0.5, keyed: true, group: 'g' } } }).points['store.before-write'], { action: 'crash', p: 0.5, keyed: true, group: 'g' });
   });
 
   it('a delay on a sync point is reported as skipped', () => {
@@ -517,16 +454,6 @@ describe('fail point journal', () => {
     assert.equal(failpointSharedStatePath('/tb/failpoints/buyer.json'), '/tb/failpoints/crash-state.json');
   });
 
-  it('down windows overlap when each node died before the other was back', () => {
-    const crash = (at, restartedAt) => ({ at: `2026-01-01T00:00:${at}.000Z`, ...(restartedAt ? { restartedAt: `2026-01-01T00:00:${restartedAt}.000Z` } : {}) });
-    assert.equal(downWindowsOverlap(crash('10', '40'), crash('12', '20')), true);
-    assert.equal(downWindowsOverlap(crash('12', '20'), crash('10', '40')), true);
-    assert.equal(downWindowsOverlap(crash('10', '20'), crash('20', '30')), false);
-    assert.equal(downWindowsOverlap(crash('10', '20'), crash('25', '30')), false);
-    // A node that never came back is down for good.
-    assert.equal(downWindowsOverlap(crash('10'), crash('50', '55')), true);
-  });
-
   it('names a node\'s files and refuses anything that is not a node', () => {
     assert.equal(failpointFileName('buyer'), 'buyer.json');
     assert.equal(failpointFileName('seller:fast-1'), 'seller-fast-1.json');
@@ -607,7 +534,7 @@ describe('fail point plans', () => {
       assert.ok(low >= 200 && low <= high && high <= 3000, `delay ms ${entry.delay.msRange}`);
       // The plan's spec passes the registry's checks, carries the shared settings and no cap.
       const spec = normalizeFailpointSpec(crashesAndDelaysSpec(entry, { requests: 480 }));
-      assert.deepEqual([spec.maxCrashes, spec.graceMs, spec.restartDelayMs, spec.ignoreOthers], [undefined, entry.graceMs, entry.restartDelayMs, undefined]);
+      assert.deepEqual([spec.maxCrashes, spec.graceMs, spec.restartDelayMs], [undefined, entry.graceMs, entry.restartDelayMs]);
       assert.deepEqual(Object.keys(spec.points), pointsOfNode('seller').map((point) => point.point));
       for (const { point, hits } of pointsOfNode('seller')) {
         const crash = [spec.points[point]].flat().at(-1);
@@ -687,63 +614,6 @@ describe('fail point plans', () => {
     assert.deepEqual(spec.points['chain.close.after-receipt'], [delay, { action: 'crash', p: 0.06 }]);
     // A store write cannot wait.
     assert.deepEqual(spec.points['store.after-write'], { action: 'crash', p: 0.06 });
-  });
-
-  it('a correlated crash arms both nodes with one seed and a keyed rule on the same payment step', () => {
-    const plan = drawCorrelatedCrash(5);
-    assert.deepEqual(plan, { seed: derive(5, 'crashes-correlated'), group: 'spending-auth', p: 0.06, buyerPoint: 'buyer.spending-auth.after-send', sellerPoint: 'seller.spending-auth.after-verify' });
-    assert.deepEqual(drawCorrelatedCrash(5), plan);
-    assert.notEqual(drawCorrelatedCrash(6).seed, plan.seed);
-    const specs = correlatedCrashSpecs(plan, { seller: 'seller:seller', buyer: 'buyer' });
-    const buyer = normalizeFailpointSpec(specs.buyer);
-    const seller = normalizeFailpointSpec(specs.seller);
-    assert.deepEqual([buyer.seed, seller.seed], [plan.seed, plan.seed]);
-    assert.deepEqual([buyer.maxCrashes, buyer.ignoreOthers, seller.maxCrashes, seller.ignoreOthers], [1, true, 1, true]);
-    // The buyer dies within a moment of the seller, and each stays down for seconds: the windows overlap.
-    assert.ok(buyer.restartDelayMs[0] >= 3000 && seller.restartDelayMs[0] >= 6000);
-    assert.deepEqual(buyer.points, { 'buyer.spending-auth.after-send': { action: 'crash', p: 0.06, keyed: true, group: 'spending-auth', killWhenDown: 'seller:seller' } });
-    assert.deepEqual(seller.points, { 'seller.spending-auth.after-verify': { action: 'crash', p: 0.06, keyed: true, group: 'spending-auth' } });
-
-    // In two registries, with the SpendingAuths arriving in different orders: both pick the same key, and only such keys.
-    const keys = Array.from({ length: 300 }, (_, index) => `0xchannel:${5000 + index * 211}`);
-    const dies = (spec, point, order) => {
-      const registry = createFailpointRegistry();
-      registry.arm({ ...spec, id: 'c' });
-      for (const key of order) { const { trigger } = registry.hit(point, { sync: true, key, others: () => crashBlocked(emptyCrashState(), 0) }); if (trigger) return trigger; }
-      return null;
-    };
-    const buyerDies = dies(buyer, plan.buyerPoint, keys);
-    const sellerDies = dies(seller, plan.sellerPoint, keys);
-    assert.deepEqual(buyerDies, { action: 'crash', key: buyerDies.key, killWhenDown: 'seller:seller' });
-    assert.deepEqual(sellerDies, { action: 'crash', key: buyerDies.key });
-    assert.equal(buyerDies.key, keys.find((key) => keyedDecision(plan.seed, 'spending-auth', key, 0.06)));
-    // A seller that sees the SpendingAuths in another order still dies at one both pick, never at one the buyer would pass.
-    assert.ok(keyedDecision(plan.seed, 'spending-auth', dies(seller, plan.sellerPoint, [...keys].reverse()).key, 0.06));
-    // One crash per node: the restarted seller does not die again at the next picked key.
-    const restarted = createFailpointRegistry();
-    restarted.arm({ ...seller, id: 'c' }, [{ pid: 1, point: plan.sellerPoint, hit: 9, action: 'crash', key: sellerDies.key, spec: 'c' }]);
-    assert.equal(keys.every((key) => restarted.hit(plan.sellerPoint, { sync: true, key }).trigger === null), true);
-    const rule = (extra) => () => normalizeFailpointSpec({ points: { 'store.before-write': { action: 'crash', ...extra } } });
-    assert.throws(rule({ killWhenDown: 'anvil' }), /killWhenDown names the node/);
-    assert.throws(() => normalizeFailpointSpec({ points: { 'store.before-write': { action: 'error', killWhenDown: 'buyer' } } }), /killWhenDown/);
-  });
-
-  it('the payment steps, and no chain or store point, pass a key, built from two values the call site already holds', () => {
-    const text = ['packages/buyer-core/src', 'packages/node/src'].flatMap((dir) => codeFiles(join(repo, dir))).filter((file) => !/\.test\.ts$/.test(file) && !/failpoints\.ts$/.test(file)).map((file) => readFileSync(file, 'utf8')).join('\n');
-    const calls = [...text.matchAll(/hitFailpoint(?:Sync)?\((['`])([^'`]+)\1(,\s*`[^`]+`)?\)/g)].map((match) => ({ name: match[2], keyed: Boolean(match[3]), key: match[3] ?? '' }));
-    assert.ok(calls.length >= 14, `found ${calls.length} call sites`);
-    const keyed = new Set();
-    for (const call of calls) {
-      const points = call.name.includes('${') ? Object.keys(POINT_CATALOG).filter((point) => new RegExp(`^${call.name.replace(/[.]/g, '\\.').replace(/\$\{[^}]+\}/g, '[a-z-]+')}$`).test(point)) : [call.name];
-      assert.ok(points.length >= 1, call.name);
-      for (const point of points) assert.equal(/^(chain|store)\./.test(point), !call.keyed, `${point} key`);
-      if (call.keyed) points.forEach((point) => keyed.add(point));
-      // A key is a template of two values the call site already holds: no call, no await, nothing else built.
-      if (call.keyed) assert.match(call.key, /^,\s*`\$\{[\w.]+\}:\$\{[\w.]+\}`$/, call.name);
-    }
-    // The correlated crash decides by the key at both of its points.
-    const { buyerPoint, sellerPoint } = drawCorrelatedCrash(1);
-    assert.ok(keyed.has(buyerPoint) && keyed.has(sellerPoint), [...keyed].join(' '));
   });
 
   it('the run\'s lines and evidence say what was armed and what fired', () => {
@@ -828,7 +698,7 @@ describe('fail point plans are fixed by the seed', () => {
       const scenario = validateScenarioModule(await import(pathToFileURL(file).href), name);
       if (scenario.failpointPlan) planned.push(scenario);
     }
-    assert.deepEqual(planned.map((scenario) => scenario.name), ['stress-crashes-and-delays', 'stress-crashes-correlated', 'stress-failpoint-close', 'stress-failpoint-exit']);
+    assert.deepEqual(planned.map((scenario) => scenario.name), ['stress-crashes-and-delays', 'stress-failpoint-close', 'stress-failpoint-exit']);
   });
 
   it('the plan and every armed spec of a scenario are identical for one seed, print after print, and differ between seeds', () => {
@@ -1154,77 +1024,6 @@ describe('fail point preload', () => {
     });
   });
 
-  it('the handler passes the key of a hit on: a keyed crash is journaled with its key, and an unkeyed hit never fires it', async () => {
-    await withDir(async (specPath, journalPath) => {
-      await writeFile(specPath, JSON.stringify({ id: 'k', seed: 4, points: { 'seller.spending-auth.after-verify': { action: 'crash', p: 1, keyed: true }, 'buyer.spending-auth.after-sign': { action: 'error', p: 1, keyed: true } } }));
-      const script = `
-        const h = ${HANDLER};
-        h.hitSync('seller.spending-auth.after-verify');
-        console.log('unkeyed survived');
-        console.log(await Promise.resolve().then(() => h.hit('buyer.spending-auth.after-sign', '0xc:5')).then(() => 'resolved', (error) => error.name));
-        h.hitSync('seller.spending-auth.after-verify', '0xc:7');
-        console.log('outlived the kill');`;
-      const result = await runWithPreload(script, { [FAILPOINTS_FILE_ENV]: specPath });
-      assert.deepEqual([result.signal, result.stdout], ['SIGKILL', 'unkeyed survived\nFailpointError\n'], result.stderr);
-      assert.match(result.stderr, /armed seller\.spending-auth\.after-verify=crash~1\(keyed\)/);
-      assert.match(result.stderr, /seller\.spending-auth\.after-verify hit=2 action=crash key=0xc:7/);
-      const crash = crashesInJournal(await journalOf(journalPath), 'k')[0];
-      assert.deepEqual([crash.point, crash.key, crash.hit], ['seller.spending-auth.after-verify', '0xc:7', 2]);
-      assert.equal((await journalOf(journalPath)).filter((entry) => entry.action).length, 2);
-    });
-  });
-
-  it('a killWhenDown crash marks the step at its point and kills once the shared state names the other node down', async () => {
-    await withDir(async (specPath, journalPath) => {
-      await writeFile(specPath, JSON.stringify({ id: 'w', seed: 4, maxCrashes: 1, ignoreOthers: true, points: { 'buyer.spending-auth.after-send': { action: 'crash', p: 1, keyed: true, killWhenDown: 'seller:seller' }, 'store.before-write': { action: 'error' } } }));
-      const script = `
-        import { writeFileSync } from 'node:fs';
-        const h = ${HANDLER};
-        const started = Date.now();
-        h.hitSync('buyer.spending-auth.after-send', '0xc:7');
-        // A process that is about to die fires nothing more: this error rule would throw.
-        h.hitSync('store.before-write');
-        console.log('marked');
-        setTimeout(() => writeFileSync(process.env.STATE, JSON.stringify({ down: { 'seller:seller': new Date().toISOString() }, graceUntil: null })), 400);
-        setInterval(() => console.log(Date.now() - started), 20);`;
-      const result = await runWithPreload(script, { [FAILPOINTS_FILE_ENV]: specPath, STATE: failpointSharedStatePath(specPath) });
-      const lines = result.stdout.trim().split('\n');
-      assert.deepEqual([result.signal, lines[0]], ['SIGKILL', 'marked'], result.stderr);
-      // Alive until the seller was noted down, dead within a few polls of it.
-      const survivedUntil = Number(lines.at(-1));
-      assert.ok(survivedUntil >= 350 && survivedUntil <= 700, `alive until ${survivedUntil} ms`);
-      assert.match(result.stderr, /buyer\.spending-auth\.after-send hit=1 action=crash key=0xc:7 \(kill once seller:seller is down\)/);
-      const [crash] = crashesInJournal(await journalOf(journalPath), 'w');
-      assert.deepEqual([crash.key, crash.pid], ['0xc:7', result.pid]);
-      // The line is written at the kill, with the time of the point beside it.
-      assert.ok(Date.parse(crash.at) - Date.parse(crash.triggeredAt) >= 300, `${crash.triggeredAt} -> ${crash.at}`);
-      assert.equal(failpointCrashOfExit(await journalOf(journalPath), result).point, 'buyer.spending-auth.after-send');
-    });
-  });
-
-  it('a put-off kill goes with its spec: an idle node whose spec was cleared or replaced survives the other node\'s death, and the next spec fires', async () => {
-    for (const next of [{ points: {} }, { id: 'other', points: { 'store.after-write': { action: 'error' } } }]) {
-      await withDir(async (specPath) => {
-        await writeFile(specPath, JSON.stringify({ id: 'old', seed: 4, ignoreOthers: true, points: { 'buyer.spending-auth.after-send': { action: 'crash', killWhenDown: 'seller:seller' } } }));
-        // No hit after the kill was put off: nothing but the kill itself makes the node look at its spec again.
-        const script = `
-          import { renameSync, writeFileSync } from 'node:fs';
-          const h = ${HANDLER};
-          const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-          const arm = async (spec) => { writeFileSync(process.env.SPEC + '.tmp', JSON.stringify(spec)); renameSync(process.env.SPEC + '.tmp', process.env.SPEC); await wait(300); };
-          h.hitSync('buyer.spending-auth.after-send', '0xc:7');
-          await arm(JSON.parse(process.env.NEXT));
-          writeFileSync(process.env.STATE, JSON.stringify({ down: { 'seller:seller': new Date().toISOString() }, graceUntil: null }));
-          await wait(400);
-          console.log('survived');
-          await arm({ id: 'new', points: { 'store.before-write': { action: 'error' } } });
-          try { h.hitSync('store.before-write'); console.log('nothing fired'); } catch (error) { console.log(error.name); }`;
-        const result = await runWithPreload(script, { [FAILPOINTS_FILE_ENV]: specPath, SPEC: specPath, STATE: failpointSharedStatePath(specPath), NEXT: JSON.stringify(next) });
-        assert.deepEqual([result.signal, result.stdout], [null, 'survived\nFailpointError\n'], result.stderr);
-      });
-    }
-  });
-
   it('picks up a spec written while the process runs, and journals the counts up to then', async () => {
     await withDir(async (specPath, journalPath) => {
       const script = `
@@ -1362,19 +1161,6 @@ async function withTb({ proxyUrl = 'http://127.0.0.1:1', control, seed = 0 }, te
 const CLEAN_HEALTH = { unexpectedExits: [], forcedStops: [], unhandledRejections: [], failpointCrashes: [] };
 
 describe('fail points in the scenario API', () => {
-  it('a scenario whose second arming fails disarms both nodes, also when the first clear fails', async () => {
-    const calls = [];
-    const control = {
-      setFailpoints: async (who, spec) => { calls.push(`arm ${who}`); if (who === 'buyer') throw new Error('arming failed'); return { spec: { ...spec, id: '1' } }; },
-      clearFailpoints: async (who) => { calls.push(`clear ${who}`); if (who === 'seller:seller') throw new Error('clearing failed'); },
-    };
-    await withTb({ control, seed: 1 }, async (tb) => {
-      await assert.rejects(runCorrelated(tb), /arming failed/);
-      assert.deepEqual(calls, ['arm seller:seller', 'arm buyer', 'clear seller:seller', 'clear buyer']);
-      await assert.rejects(tb.faults.clearFailpoints(['seller:seller', 'buyer']), /clearing failed/);
-    });
-  });
-
   it('runLoad asks `hold` before every request and waits for what it returns', async () => {
     let down = false;
     const server = await flakyServer(() => down);

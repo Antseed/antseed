@@ -499,7 +499,7 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
       /**
        * Arms fail points on a running node (cli mode, a topology with `failpoints: true`). `who` is 'buyer' or
        * 'seller:<id>'; `spec` is `{ seed, points: { '<name>': { action: 'crash' | 'error' | 'delay', ms, nth, p, count } },
-       * maxCrashes, graceMs, restartDelayMs, ignoreOthers }` (lib/failpoints.mjs; `seed` defaults to one derived from the
+       * maxCrashes, graceMs, restartDelayMs }` (lib/failpoints.mjs; `seed` defaults to one derived from the
        * run seed and `who`). It replaces what was armed and
        * restarts the hit counts. A node a crash kills is started again by the supervisor. Resolves once the node has
        * the spec: it re-reads its spec file at most every 200 ms.
@@ -510,14 +510,10 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
         await sleep(FAILPOINT_ARM_MS);
         return armed;
       },
-      /** Disarms a node's fail points, or those of a list of nodes (each is tried, then the first failure is thrown); the journals keep what already happened. */
+      /** Disarms a node's fail points; its journal keeps what already happened. */
       async clearFailpoints(who) {
-        const failures = [];
-        for (const node of [who].flat()) {
-          await control.clearFailpoints(node).catch((error) => failures.push(error));
-          await event('fault-failpoints-clear', { who: node }).catch((error) => failures.push(error));
-        }
-        if (failures.length) throw failures[0];
+        await control.clearFailpoints(who);
+        await event('fault-failpoints-clear', { who });
         await sleep(FAILPOINT_ARM_MS);
       },
       /**
