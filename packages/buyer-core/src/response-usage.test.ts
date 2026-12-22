@@ -76,6 +76,14 @@ describe('parseResponseUsage and cache writes', () => {
     }
   });
 
+  it('keeps a write count that a later report of the same input leaves out, but not one it reports as 0 or for other input', () => {
+    const first = chunk({ prompt_tokens: 100, completion_tokens: 1, prompt_tokens_details: { cached_tokens: 10, cache_write_tokens: 30 } }, 'Blue');
+    const writesAfter = (details: Record<string, unknown>) => parseResponseUsage(stream(first, chunk({ prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: details }))).cacheWriteInputTokens;
+    expect(writesAfter({ cached_tokens: 10 })).toBe(30);
+    expect(writesAfter({ cached_tokens: 10, cache_write_tokens: 0 })).toBeFalsy();
+    expect(writesAfter({ cached_tokens: 20 })).toBeUndefined();
+  });
+
   it('takes it from the report the input comes from', () => {
     const larger = { type: 'message_delta', usage: { input_tokens: 10, cache_read_input_tokens: 200, output_tokens: 10 } };
     expect(parseResponseUsage(encode([start, larger])))

@@ -64,11 +64,14 @@ export class UsageTally {
     this.reportedAny = true;
     if (!estimated) this.finalReported = true;
     if (usage.inputTokens > 0 && usage.inputTokens >= total.inputTokens) {
+      // A report that repeats the input without naming its cache writes leaves the known count standing.
+      const repeated = usage.inputTokens === total.inputTokens && usage.cachedInputTokens === total.cachedInputTokens;
+      const cacheWrites = usage.cacheWriteInputTokens ?? (repeated ? total.cacheWriteInputTokens : undefined);
       total.inputTokens = usage.inputTokens;
       total.freshInputTokens = usage.freshInputTokens;
       total.cachedInputTokens = usage.cachedInputTokens;
       delete total.cacheWriteInputTokens;
-      if (usage.cacheWriteInputTokens) total.cacheWriteInputTokens = usage.cacheWriteInputTokens;
+      if (cacheWrites) total.cacheWriteInputTokens = cacheWrites;
     }
     total.outputTokens = Math.max(total.outputTokens, usage.outputTokens);
   }

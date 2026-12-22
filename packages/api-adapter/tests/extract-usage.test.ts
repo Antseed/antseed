@@ -194,6 +194,7 @@ describe('extractUsage', () => {
       outputTokens: 1,
       freshInputTokens: 23,
       cachedInputTokens: 15000,
+      cacheWriteInputTokens: 0,
     });
   });
 

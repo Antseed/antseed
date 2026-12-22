@@ -355,15 +355,14 @@ export function extractUsage(parsed: Record<string, unknown>): TokenUsage {
     : rawInput + cachedInputTokens;
 
   // A write count says nothing about the shape: it only marks a part of the fresh input.
-  const reportedWrites = promptDetails.cache_write_tokens ?? inputDetails.cache_write_tokens ?? (isSubsetShape ? 0 : cacheCreationInputTokens);
-  const cacheWriteInputTokens = Math.min(toNonNegativeInt(reportedWrites), freshInputTokens);
+  const reportedWrites = promptDetails.cache_write_tokens ?? inputDetails.cache_write_tokens ?? (isSubsetShape ? undefined : usage.cache_creation_input_tokens);
 
   return {
     inputTokens,
     outputTokens,
     freshInputTokens,
     cachedInputTokens,
-    ...(cacheWriteInputTokens > 0 ? { cacheWriteInputTokens } : {}),
+    ...(reportedWrites != null ? { cacheWriteInputTokens: Math.min(toNonNegativeInt(reportedWrites), freshInputTokens) } : {}),
   };
 }
 
