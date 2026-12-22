@@ -171,13 +171,12 @@ function failedAnswerError(parsed: Record<string, unknown>, from: ServiceApiProt
   if (!failed && ![code, type, rawMessage].some(isNonEmptyString)) return null;
   const message = isNonEmptyString(rawMessage) ? rawMessage : extractErrorMessage(parsed);
   const accountError = isAboutSellerAccount(code) || isAboutSellerAccount(type);
-  const accountWords = isAboutSellerAccount(message);
-  // Any mention of an API key is taken to be of the seller's, but `api_key` in an `invalid_request_error` is an argument.
-  const aboutKey = (type === 'invalid_request_error' ? /api[- ]key/i : /api[-_ ]key/i).test(message);
-  // Upstreams also give `invalid_request_error` for the seller's own credit or key: only a specific code or type
-  // keeps such an error the request's. Its message may still name the account, so it is replaced.
+  // Upstreams also give a bare `invalid_request_error` for the seller's own credit or key: it proves nothing by itself.
   const requestCode = [code, type].some((value) => value !== 'invalid_request_error' && REQUEST_ERRORS.has(value));
-  if (accountError || (accountWords || aboutKey) && !requestCode) {
+  // Any mention of an API key is taken to be of the seller's, but `api_key` in a bare `invalid_request_error` is an argument.
+  const accountWords = isAboutSellerAccount(message)
+    || (type === 'invalid_request_error' && !requestCode ? /api[- ]key/i : /api[-_ ]key/i).test(message);
+  if (accountError || accountWords && !requestCode) {
     return { type: 'upstream_unavailable', code: 'upstream_unavailable', message: 'The service is unavailable on this seller right now' };
   }
   return { message: accountWords ? 'The request was not accepted' : message, type, param, code: typeof code === 'object' ? null : code };

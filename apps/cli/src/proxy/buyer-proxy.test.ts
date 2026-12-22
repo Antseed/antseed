@@ -8283,7 +8283,8 @@ test('a buffered Responses reply that failed asks one more seller when it was em
     const refused = await ask(code, 3)
     assert.equal(refused.status, status, code)
     assert.equal(JSON.parse(refused.body).error.code, code)
-    assert.equal(refused.attempts, 2, code)
+    // An error of the request's own goes straight back.
+    assert.equal(refused.attempts, status === 400 ? 1 : 2, code)
     assert.deepEqual(refused.failures, [0, 0, 0], code)
     assert.equal(refused.cooling, false, code)
     // Each seller that lacks the model has its stale catalog refreshed, but that asks no further seller.

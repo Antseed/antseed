@@ -6303,11 +6303,11 @@ export class BuyerProxy {
           : response.statusCode < 300 && isEmptyAnswer(response.headers['content-type'], response.body)
       )
       // A 2xx that said it failed is an error for the client, but the seller may have charged for it:
-      // as before this change, only an empty 2xx is asked of another seller, once.
+      // only an empty one is asked of another seller, once, and not when the request is at fault (400).
       const failedAnswer = adaptedNoAnswer !== undefined && response.statusCode >= 400
       // Only an automatically chosen seller's empty answer is retried or counted against it.
       const emptyAutoRoutedAnswer = recognizedEmptyAnswer && !pinned
-      const retryEmptyAnswer = extraAttempt && emptyAutoRoutedAnswer
+      const retryEmptyAnswer = extraAttempt && emptyAutoRoutedAnswer && response.statusCode !== 400
       if (retryEmptyAnswer || !failedAnswer && shouldTryNextPeer(response.statusCode, {
         modelNotFound,
         pinned,

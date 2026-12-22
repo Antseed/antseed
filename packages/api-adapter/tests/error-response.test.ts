@@ -188,7 +188,6 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
     [{ code: 'some_new_code' }, 502],
     // Words an error about the request may use too.
     [{ type: 'invalid_request_error', message: 'Tool "lookup" made an unauthorized call: invalid api_key argument.' }, 400],
-    [{ code: 'invalid_prompt', message: 'Do not put an API key in a prompt.' }, 400],
   ])('gives the error %j the status %i', (error, status) => {
     const { response: result, errorCode } = translate('openai-responses', 'openai-chat-completions', { status: 'failed', error: { message: 'No.', ...error }, output: [] });
     expect(result.statusCode).toBe(status);
@@ -245,8 +244,11 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
     expect([messages.statusCode, jsonOf(messages)]).toEqual([502, { type: 'error', error: { type: 'api_error', message } }]);
   });
 
-  it('keeps an error with a request code a 400, without its message, when that has the words of an account error', () => {
-    const error = { code: 'invalid_prompt', message: 'The prompt quotes "extra usage" of example-org.' };
+  it.each([
+    { code: 'invalid_prompt', message: 'The prompt quotes "extra usage" of example-org.' },
+    { code: 'invalid_prompt', message: 'The API key example-key has expired.' },
+    { code: 'invalid_image', type: 'invalid_request_error', message: 'OPENAI_API_KEY example-key has expired.' },
+  ])('keeps an error with a request code a 400, without its message, when that has the words of an account error: %j', (error) => {
     const message = 'The request was not accepted';
     const chat = translate('openai-responses', 'openai-chat-completions', { status: 'failed', error, output: [] });
     expect([chat.response.statusCode, jsonOf(chat.response), chat.errorCode]).toEqual([400, { error: { type: 'api_error', ...error, message } }, error.code]);
