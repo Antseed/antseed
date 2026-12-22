@@ -502,15 +502,17 @@ export const MIGRATIONS: readonly string[] = [
   statementRollupMigrationSql(),
   // When each member joined (first used an invite, claimed the console, or added a sign-in method), so a member
   // who never joined can be told apart from one who joined and later lost every sign-in method. Backfilled from
-  // used invites, then from the member's own sign-in, claim or sign-in method in the audit log; a member no
-  // invite or invite audit entry names (the first owner) joined when created. Members with sign-in methods are
-  // marked by console auth when it opens the database.
+  // used invites, then from the member's own sign-in, claim or sign-in method in the audit log, then from an
+  // admin enabling them (an enabled member could sign in through Cloudflare Access by email, which leaves no
+  // record of its own); a member no invite or invite audit entry names (the first owner) joined when created.
+  // Members with sign-in methods are marked by console auth when it opens the database.
   `
   ALTER TABLE members ADD COLUMN joined_at INTEGER;
   UPDATE members SET joined_at = COALESCE(
     (SELECT MIN(i.used_at) FROM invites i WHERE i.member_id = members.id AND i.used_at IS NOT NULL),
     (SELECT MIN(a.at) FROM audit_log a WHERE a.actor_kind = 'member' AND a.actor_id = members.id
       AND a.action IN ('auth.sign_in', 'auth.credential_add', 'auth.invite_accept', 'auth.recovery_claim')),
+    (SELECT MIN(a.at) FROM audit_log a WHERE a.action = 'member.enable' AND a.target_kind = 'member' AND a.target_id = members.id),
     CASE
       WHEN EXISTS (SELECT 1 FROM invites i WHERE i.member_id = members.id) THEN NULL
       WHEN EXISTS (SELECT 1 FROM audit_log a WHERE a.action = 'invite.create' AND a.target_kind = 'member' AND a.target_id = members.id) THEN NULL

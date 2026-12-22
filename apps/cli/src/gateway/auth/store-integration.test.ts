@@ -6,6 +6,7 @@ import { afterEach, describe, it } from 'node:test'
 import { Wallet } from 'ethers'
 import { exportJWK, generateKeyPair, SignJWT, createLocalJWKSet, type JWK } from 'jose'
 import { GatewayStore } from '../store.js'
+import { sha256Hex } from './db.js'
 import { SoftwarePasskey, startHarness, type Harness } from './test-helpers.js'
 
 let harness: Harness | null = null
@@ -58,7 +59,7 @@ describe('console auth against the real GatewayStore', () => {
     assert.equal(keyLogin.body.me.key.limits.monthly, '2.000000')
   })
 
-  it('a new invite link cancels sign-ups started from the old one; a sign-in method marks the member joined', async () => {
+  it('a new invite link cancels sign-ups started from the old one, even one written after it; a sign-in method marks the member joined', async () => {
     harness = await startHarness({ makeStore: realStore() })
     const store = harness.store as unknown as GatewayStore
     const browser = harness.browser()
@@ -66,7 +67,15 @@ describe('console auth against the real GatewayStore', () => {
     const first = store.createInvite({ label: 'Noor', email: null, orgRole: 'member', workspaces: [], expiresAt: harness.clock.now + 3_600_000, createdBy: null })
     const stale = await browser.request('POST', '/auth/invite', { token: first.token })
     assert.equal(stale.status, 200)
-    const resent = store.reissueInvite(first.invite.memberId, { expiresAt: harness.clock.now + 3_600_000, createdBy: null })!
+    // The CLI replaces the invite on its own database connection.
+    const cli = new GatewayStore(dataDir!, () => harness!.clock.now)
+    const resent = cli.reissueInvite(first.invite.memberId, { expiresAt: harness.clock.now + 3_600_000, createdBy: null })!
+    cli.close()
+    // A sign-up from the old link whose ticket was written just after the replacement (the request checked the
+    // old invite first): it stays bound to the old invite, so it cannot use the new one.
+    const late = 'late-sign-up-ticket'
+    store.database.prepare('INSERT INTO auth_enrollments (token_hash, member_id, invite_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?)')
+      .run(sha256Hex(late), first.invite.memberId, sha256Hex(first.token), harness.clock.now, harness.clock.now + 600_000)
 
     const wallet = Wallet.createRandom()
     const signUp = async (enrollment: string) => {
@@ -75,6 +84,9 @@ describe('console auth against the real GatewayStore', () => {
     }
     const refused = await signUp(stale.body.enrollment)
     assert.equal(refused.status, 400, JSON.stringify(refused.body))
+    const lateRefused = await signUp(late)
+    assert.equal(lateRefused.status, 400, JSON.stringify(lateRefused.body))
+    assert.equal(lateRefused.body.error.code, 'invite_expired')
     assert.equal(store.getMember(first.invite.memberId)!.status, 'invited')
     assert.equal(store.getMember(first.invite.memberId)!.joinedAt, null)
 

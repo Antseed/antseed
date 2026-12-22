@@ -4,7 +4,7 @@ import { badRequest, notFound } from '../console-api/serialize.js'
 import type { Member } from '../console-api/types.js'
 import type { BudgetLimits } from '../limits.js'
 import { checkPolicyInput, policyInputProblem } from '../policy-resolver.js'
-import { memberHasNotJoined, type InviteRecord, type MemberRecord, type OrgRole, type WorkspaceRole } from '../store.js'
+import { memberNeverJoined, type InviteRecord, type MemberRecord, type OrgRole, type WorkspaceRole } from '../store.js'
 import { changedFields, recordAudit, requiredText, throwIfProblem, type Actor, type PolicyConfirmations, type ServiceContext } from './context.js'
 
 export const ORG_ROLES: readonly OrgRole[] = ['owner', 'admin', 'member']
@@ -86,27 +86,19 @@ export function cancelInvite(ctx: ServiceContext, actor: Actor, id: string): Inv
   return invite
 }
 
-/**
- * Invited and never joined: not active, never joined by the store's record
- * and no sign-in method. A disabled member whose invite was revoked or
- * expired counts too; a member who joined and later lost every sign-in
- * method does not. The console's `neverJoined` flag comes from here.
- */
-export function memberNeverJoined(member: MemberRecord, credentials: readonly unknown[]): boolean {
-  return memberHasNotJoined(member) && credentials.length === 0
-}
-
-function neverJoinedWith(member: MemberRecord, credentials?: MemberCredentials): boolean {
-  return memberNeverJoined(member, credentials?.credentialsFor(member.id) ?? [])
-}
-
 /** Reads a member's sign-in methods; absent where auth is not wired (the methods are then unknown, so none). */
-export type MemberCredentials = Pick<CredentialStore, 'credentialsFor'>
+export type CredentialsFor = (memberId: string) => Member['credentials']
 
-function requireNeverJoined(member: MemberRecord, credentials?: MemberCredentials): void {
-  if (!neverJoinedWith(member, credentials)) {
-    throw new ConsoleError(409, 'member_joined', `${member.label} has joined the console; disable them instead`)
-  }
+function neverJoinedWith(member: MemberRecord, credentialsFor?: CredentialsFor): boolean {
+  return memberNeverJoined(member, credentialsFor?.(member.id) ?? [])
+}
+
+function memberJoined(member: MemberRecord): ConsoleError {
+  return new ConsoleError(409, 'member_joined', `${member.label} has joined the console; disable them instead`)
+}
+
+function requireNeverJoined(member: MemberRecord, credentialsFor?: CredentialsFor): void {
+  if (!neverJoinedWith(member, credentialsFor)) throw memberJoined(member)
 }
 
 /**
@@ -119,12 +111,12 @@ export function resendInvite(
   actor: Actor,
   memberId: string,
   input: { expiresInHours?: number; createdBy: string | null },
-  credentials?: MemberCredentials,
+  credentialsFor?: CredentialsFor,
 ): { invite: InviteRecord; token: string } {
   const target = requireMemberRecord(ctx, memberId)
-  requireNeverJoined(target, credentials)
+  requireNeverJoined(target, credentialsFor)
   const result = ctx.store.reissueInvite(target.id, { expiresAt: inviteExpiresAt(ctx, input.expiresInHours), createdBy: input.createdBy })
-  if (!result) throw new ConsoleError(409, 'member_joined', `${target.label} has joined the console; disable them instead`)
+  if (!result) throw memberJoined(target)
   ctx.log(`console: invite ${result.invite.id} re-sent to member ${target.id}`)
   recordAudit(ctx, actor, 'invite.resend', { kind: 'member', id: target.id, label: target.label }, {
     inviteId: result.invite.id, expiresAt: result.invite.expiresAt,
@@ -137,14 +129,14 @@ export function resendInvite(
  * be invited again. Anyone who joined, or whom a key or request names, can
  * only be disabled: their history stays attributed.
  */
-export function removeUnjoinedMember(ctx: ServiceContext, actor: Actor, memberId: string, credentials?: MemberCredentials): MemberRecord {
+export function removeUnjoinedMember(ctx: ServiceContext, actor: Actor, memberId: string, credentialsFor?: CredentialsFor): MemberRecord {
   const { store } = ctx
   const target = requireMemberRecord(ctx, memberId)
-  requireNeverJoined(target, credentials)
+  requireNeverJoined(target, credentialsFor)
   if (store.memberHasHistory(target.id)) {
     throw new ConsoleError(409, 'member_has_history', `Keys or requests belong to ${target.label}; disable them instead`)
   }
-  if (!store.deleteUnjoinedMember(target.id)) throw new ConsoleError(409, 'member_joined', `${target.label} has joined the console; disable them instead`)
+  if (!store.deleteUnjoinedMember(target.id)) throw memberJoined(target)
   ctx.log(`console: member ${target.id} removed (never joined)`)
   recordAudit(ctx, actor, 'member.delete', { kind: 'member', id: target.id, label: target.label }, { email: target.email })
   return target
@@ -220,9 +212,9 @@ export function disableMember(ctx: ServiceContext, actor: Actor, id: string): { 
 }
 
 /** Re-enables a disabled member; their revoked keys stay revoked. */
-export function enableMember(ctx: ServiceContext, actor: Actor, id: string, credentials?: MemberCredentials): MemberRecord {
+export function enableMember(ctx: ServiceContext, actor: Actor, id: string, credentialsFor?: CredentialsFor): MemberRecord {
   const target = requireMemberRecord(ctx, id)
-  if (target.status === 'invited' || neverJoinedWith(target, credentials)) {
+  if (target.status === 'invited' || neverJoinedWith(target, credentialsFor)) {
     throw new ConsoleError(409, 'invite_pending', 'This member has not accepted their invite yet; send them a new invite instead')
   }
   const member = ctx.store.setMemberStatus(target.id, 'active')

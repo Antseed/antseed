@@ -285,7 +285,7 @@ test('a report by end user keeps the largest users and folds the rest into one r
   }
 })
 
-test('upgrading records when existing members joined: used invites, audited sign-ins and the first owner did, invitees did not', () => {
+test('upgrading records when existing members joined: used invites, audited sign-ins, enabled members and the first owner did, invitees did not', () => {
   const { dir, cleanup } = tempDir()
   try {
     mkdirSync(join(dir, 'gateway'), { recursive: true })
@@ -309,6 +309,12 @@ test('upgrading records when existing members joined: used invites, audited sign
     db.prepare("INSERT INTO audit_log (id, at, actor_kind, action, target_kind, target_id) VALUES ('aud_2', 5, 'cli', 'invite.create', 'member', 'mem_recovered')").run()
     db.prepare("INSERT INTO audit_log (id, at, actor_kind, actor_id, action, target_kind, target_id) VALUES ('aud_3', 30, 'member', 'mem_recovered', 'auth.credential_add', 'member', 'mem_recovered')").run()
     db.prepare("INSERT INTO audit_log (id, at, actor_kind, actor_id, action, target_kind, target_id) VALUES ('aud_4', 31, 'member', 'mem_recovered', 'auth.sign_in', NULL, NULL)").run()
+    // Enabled by an admin before joining, then signed in through Cloudflare Access by email (no credential, no
+    // sign-in record) and disabled again: the enable is what shows they could have joined.
+    member.run('mem_access', 'Access', 'member', 'disabled', 6)
+    invite.run('inv_access', 'h4', 'mem_access', null)
+    db.prepare("INSERT INTO audit_log (id, at, actor_kind, action, target_kind, target_id) VALUES ('aud_5', 6, 'cli', 'invite.create', 'member', 'mem_access')").run()
+    db.prepare("INSERT INTO audit_log (id, at, actor_kind, action, target_kind, target_id) VALUES ('aud_6', 20, 'cli', 'member.enable', 'member', 'mem_access')").run()
     db.close()
     const store = new GatewayStore(dir)
     try {
@@ -320,6 +326,8 @@ test('upgrading records when existing members joined: used invites, audited sign
       assert.equal(store.memberNeverJoined('mem_owner'), false)
       assert.equal(store.memberNeverJoined('mem_revoked'), true)
       assert.equal(store.memberNeverJoined('mem_recovered'), false)
+      assert.equal(store.getMember('mem_access')!.joinedAt, 20, 'enabled before the upgrade')
+      assert.equal(store.memberNeverJoined('mem_access'), false)
     } finally {
       store.close()
     }

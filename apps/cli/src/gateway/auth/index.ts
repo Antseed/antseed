@@ -31,6 +31,7 @@ import {
   sessionSignIn,
   sha256Hex,
   type CredentialRow,
+  type Enrolled,
   type NewCredential,
 } from './db.js'
 import {
@@ -270,12 +271,12 @@ export function createConsoleAuth(deps: AuthDeps, options: ConsoleAuthOptions = 
    * binding) also accepts an active member by email, since Access already
    * gates who reaches the gateway.
    */
-  function resolveExternalMember(identity: ExternalIdentity, enrollmentMemberId: string | null, bindCredential: boolean, req: http.IncomingMessage | null = null): { member: AuthMember } | { error: LoginError } {
+  function resolveExternalMember(identity: ExternalIdentity, enrolled: Enrolled | null, bindCredential: boolean, req: http.IncomingMessage | null = null): { member: AuthMember } | { error: LoginError } {
     if (bindCredential) {
       const credential = db.findOidc(identity.issuer, identity.subject)
       if (credential) {
         // Linking or enrolling an account another member already signs in with must not switch to that member.
-        if (enrollmentMemberId && credential.member_id !== enrollmentMemberId) return { error: 'credential_exists' }
+        if (enrolled && credential.member_id !== enrolled.memberId) return { error: 'credential_exists' }
         const member = store.getMember(credential.member_id)
         if (!member) return { error: 'not_invited' }
         if (member.status !== 'active') return { error: 'disabled' }
@@ -285,16 +286,16 @@ export function createConsoleAuth(deps: AuthDeps, options: ConsoleAuthOptions = 
     }
     const bind = (member: AuthMember): { member: AuthMember } => {
       if (bindCredential) {
-        addCredential(req, member, { kind: 'oidc', label: `${oidcConfig?.label ?? 'Single sign-on'} (${identity.email})`, issuer: identity.issuer, subject: identity.subject }, enrollmentMemberId ? 'enrollment' : 'sign-in')
+        addCredential(req, member, { kind: 'oidc', label: `${oidcConfig?.label ?? 'Single sign-on'} (${identity.email})`, issuer: identity.issuer, subject: identity.subject }, enrolled ? 'enrollment' : 'sign-in')
       }
       return { member }
     }
-    if (enrollmentMemberId) {
-      const member = store.getMember(enrollmentMemberId)
+    if (enrolled) {
+      const member = store.getMember(enrolled.memberId)
       if (!member) return { error: 'invalid_enrollment' }
       if (member.status === 'disabled') return { error: 'disabled' }
       if (member.status === 'invited') {
-        const activated = activateWithInvite(member.id, req)
+        const activated = activateWithInvite(member.id, req, enrolled.inviteHash)
         return activated ? bind(activated) : { error: 'not_invited' }
       }
       return bind(member)
@@ -320,11 +321,16 @@ export function createConsoleAuth(deps: AuthDeps, options: ConsoleAuthOptions = 
     return { error: 'not_invited' }
   }
 
-  /** Activates an invited member by consuming their newest live (unexpired, unused) invite; null when there is none. */
-  function activateWithInvite(memberId: string, req: http.IncomingMessage | null): AuthMember | null {
+  /**
+   * Activates an invited member by consuming an invite: the one their sign-up
+   * came from (`inviteHash`), or else their newest live one. Null when that
+   * invite is used, expired, replaced or cancelled.
+   */
+  function activateWithInvite(memberId: string, req: http.IncomingMessage | null, inviteHash: string | null = null): AuthMember | null {
     const now = deps.now()
-    const hash = store.liveInviteHash(memberId, now)
-    const member = hash ? store.consumeInvite(hash, now) : null
+    const hash = inviteHash ?? store.liveInviteHash(memberId, now)
+    const found = hash ? store.consumeInvite(hash, now) : null
+    const member = found?.id === memberId ? found : null
     if (member && req) recordAudit(req, { kind: 'member', id: member.id, label: member.label }, 'auth.invite_accept')
     return member
   }
@@ -484,11 +490,11 @@ export function createConsoleAuth(deps: AuthDeps, options: ConsoleAuthOptions = 
    */
   function enrollCredential(req: http.IncomingMessage, enrollment: string, credential: NewCredential): { member: AuthMember; credential: CredentialRow } {
     return db.transaction(() => {
-      const memberId = db.consumeEnrollment(enrollment)
-      let member = memberId ? store.getMember(memberId) : null
-      if (!member) throw new ConsoleError(400, 'invalid_enrollment', 'This sign-up link has expired. Ask for a new one.')
+      const enrolled = db.consumeEnrollment(enrollment)
+      let member = enrolled ? store.getMember(enrolled.memberId) : null
+      if (!enrolled || !member) throw new ConsoleError(400, 'invalid_enrollment', 'This sign-up link has expired. Ask for a new one.')
       if (member.status === 'invited') {
-        member = activateWithInvite(member.id, req)
+        member = activateWithInvite(member.id, req, enrolled.inviteHash)
         if (!member) throw new ConsoleError(400, 'invite_expired', 'This invite link has expired. Ask for a new one.')
       }
       return { member, credential: addCredential(req, member, credential, 'enrollment') }
@@ -539,8 +545,9 @@ export function createConsoleAuth(deps: AuthDeps, options: ConsoleAuthOptions = 
     return { member, viaSession: true }
   }
 
-  function enrollmentFor(member: AuthMember): Enrollment {
-    return { enrollment: db.createEnrollment(member.id), label: member.label, orgRole: member.orgRole }
+  /** A sign-up ticket for `member`; one from an invite link is bound to that invite (`inviteHash`). */
+  function enrollmentFor(member: AuthMember, inviteHash: string | null = null): Enrollment {
+    return { enrollment: db.createEnrollment(member.id, inviteHash), label: member.label, orgRole: member.orgRole }
   }
 
   function loginRedirectTo(res: http.ServerResponse, error: string): undefined {
@@ -669,7 +676,7 @@ export function createConsoleAuth(deps: AuthDeps, options: ConsoleAuthOptions = 
         if (state === 'expired') throw new ConsoleError(400, 'invite_expired', 'This invite link has expired.')
         throw new ConsoleError(400, 'invalid_token', 'This invite link is invalid.')
       }
-      return enrollmentFor(found.member)
+      return enrollmentFor(found.member, tokenHash)
     }), PUBLIC)
   }
 
@@ -874,12 +881,13 @@ export function createConsoleAuth(deps: AuthDeps, options: ConsoleAuthOptions = 
         deps.log(`Console: OIDC sign-in rejected: ${errorMessage(error)}`)
         return loginRedirect('oidc_failed')
       }
-      let enrollmentMemberId: string | null = null
-      if (saved.enrollmentHash) {
-        enrollmentMemberId = db.consumeEnrollmentHash(saved.enrollmentHash)
-        if (!enrollmentMemberId) return loginRedirect('invalid_enrollment')
-      }
-      const resolved = db.transaction(() => resolveExternalMember(identity, enrollmentMemberId, true, raw))
+      // The enrollment is used up in the same transaction that activates the member, so a replaced invite
+      // either removed it first (invalid_enrollment) or comes after the member joined.
+      const resolved = db.transaction((): ReturnType<typeof resolveExternalMember> => {
+        const enrolled = saved.enrollmentHash ? db.consumeEnrollmentHash(saved.enrollmentHash) : null
+        if (saved.enrollmentHash && !enrolled) return { error: 'invalid_enrollment' }
+        return resolveExternalMember(identity, enrolled, true, raw)
+      })
       if ('error' in resolved) return loginRedirect(resolved.error === 'disabled' ? 'member_disabled' : resolved.error)
       if (resolved.member.status !== 'active') return loginRedirect('member_disabled')
       startSession(raw, res, { kind: 'member', memberId: resolved.member.id }, 'oidc', db.findOidc(identity.issuer, identity.subject)?.id ?? null)

@@ -1,11 +1,10 @@
 import { isRoutingPolicy, normalizePolicy, type RoutingPolicy } from '../../routing-policy/policy.js'
 import { BUDGET_PERIODS, periodStart, type BudgetLimits } from '../limits.js'
 import { optionalUsdcToDecimalString, parseUsdToUsdc, usdcToDecimalString } from '../money.js'
-import type { ApiKeyRecord, GatewayStore, KeyUsageSummary, MemberRecord, WorkspaceRecord } from '../store.js'
+import { memberNeverJoined, type ApiKeyRecord, type GatewayStore, type KeyUsageSummary, type MemberRecord, type WorkspaceRecord } from '../store.js'
 import type { ConsoleDeps } from './deps.js'
 import { ConsoleError } from './router.js'
 import type { ApiKey, Member, MemberSummary, SpendLimits, Workspace, WorkspaceSummary } from './types.js'
-import { memberNeverJoined } from '../services/members.js'
 
 export function badRequest(message: string, code = 'invalid_request'): ConsoleError {
   return new ConsoleError(400, code, message)
