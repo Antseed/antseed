@@ -134,6 +134,7 @@ export class VerificationV2Suite {
   async assertTeeWiring(): Promise<void> {
     if (!this.tee) throw new VerificationV2WiringError(['teeAttestationAudits is not configured']);
     await this.assertRewardsWiring();
+    await this.refreshAuditorRegistry();
     const [gate, identity, teeGate, teeAuditorRegistry, teeIdentity, slotPlusOne] = await Promise.all([
       this.registry.emissionsGate(), this.kbf.identityRegistry(),
       this.tee.emissionsGate(), this.tee.auditorRegistry(), this.tee.identityRegistry(),

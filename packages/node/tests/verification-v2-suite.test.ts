@@ -153,6 +153,22 @@ describe('VerificationV2Suite', () => {
     await expect(suite.assertTeeWiring()).rejects.toThrow(/teeAttestationAudits is in no verification registry slot/);
   });
 
+  it('compares the TEE module with the auditor registry KBF names now, also after an earlier check', async () => {
+    const swapped = address('f5');
+    const answers = wiredWithTee();
+    const { suite, call } = stubbedSuite(answers, WITH_TEE);
+    const base = call.getMockImplementation()!;
+    call.mockImplementation(async (tx) => (
+      String(tx.to) === swapped ? IFACES.auditorRegistry.encodeFunctionResult('emissionsGate', [GATE]) : base(tx)
+    ));
+    await suite.assertTeeWiring();
+    answers.kbfAuditsV2.auditorRegistry = [swapped];
+    await expect(suite.assertTeeWiring()).rejects.toThrow(/tee\.auditorRegistry\(\) is/);
+    answers.teeAttestationAudits.auditorRegistry = [swapped];
+    await expect(suite.assertTeeWiring()).resolves.toBeUndefined();
+    expect(suite.auditorRegistry.contractAddress).toBe(swapped);
+  });
+
   it.each<[string, (answers: Answers) => void, RegExp]>([
     ['gate', (a) => { a.teeAttestationAudits.emissionsGate = [OTHER]; }, /^tee\.emissionsGate\(\) is/],
     ['auditor registry', (a) => { a.teeAttestationAudits.auditorRegistry = [OTHER]; }, /^tee\.auditorRegistry\(\) is/],
