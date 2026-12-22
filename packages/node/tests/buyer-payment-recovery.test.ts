@@ -811,7 +811,29 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
     expect(replacement).not.toBe(channelId);
   });
 
-  it('keeps the channel a parallel 402 opened while this one checked the old channel again', async () => {
+  it('checks every channel stored at the same time before it opens a new one', async () => {
+    const seller = sellerConnection();
+    const channelId = await openChannel(seller, 500_000n);
+    seller.idle = true;
+    const other = '0x' + 'a2'.repeat(32);
+    store.upsertChannel({ ...store.getChannel(channelId)!, sessionId: other });
+    const reservesBefore = seller.reserveAuths().length;
+    channels.getSession.mockImplementation(async () => ({ ...chainInfo(RESERVE), status: 2 }));
+
+    const live = manager.getActiveSession(SELLER)!.sessionId;
+    const outcome = await outcomeOf(negotiator.handle402(catchUp402(live, 500_000n, 400_000n), PEER, seller.conn, REQUEST));
+
+    expect({ outcome, old: [channelId, other].map((id) => store.getChannel(id)?.status), opened: seller.reserveAuths().slice(reservesBefore) }).toEqual({
+      outcome: 'retry',
+      old: [CHANNEL_STATUS.SETTLED, CHANNEL_STATUS.SETTLED],
+      opened: [RESERVE.toString()],
+    });
+  });
+
+  it.each([
+    { clock: 'running', shift: 0 },
+    { clock: 'set back before it opened', shift: -60_000 },
+  ])('keeps the channel a parallel 402 opened while this one checked the old channel again, with the clock $clock', async ({ shift }) => {
     const seller = sellerConnection();
     const channelId = await openChannel(seller, 500_000n);
     seller.idle = true;
@@ -821,9 +843,11 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
     getBuyerBalance.mockResolvedValue({ available: 10n ** 12n, reserved: 0n, lastActivityAt: 0n });
     channels.getSession.mockRejectedValueOnce(new Error('RPC timed out'));
     const fallback = holdNextRead();
-    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10_000);
+    const now = Date.now() + 10_000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
     const late = ask();
     await fallback.started;
+    clock.mockReturnValue(now + shift);
     channels.getSession.mockImplementation(async (id: string) => id === channelId ? { ...chainInfo(RESERVE), status: 2 } : { ...chainInfo(0n), buyer: ZeroAddress, seller: ZeroAddress, status: 0 });
     expect(await ask()).toBe('retry');
     const replacement = manager.getActiveSession(SELLER)!.sessionId;
@@ -965,6 +989,37 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
         late: `error Connection to ${SELLER} failed during request ${REQUEST.requestId}`,
         reserves: [],
       });
+    });
+
+    it('signs nothing for a close once its connection dropped, and sends nothing over the new one', async () => {
+      const before = sellerConnection();
+      const channelId = await openChannel(before, 500_000n);
+      expect(await outcomeOf(negotiator.handle402(catchUp402(channelId, 500_000n, 400_000n), PEER, before.conn, REQUEST))).toBe('retry');
+      negotiator.estimateCostFromResponse(PEER, {
+        requestId: 'req-2',
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 0, completion_tokens: 100 } })),
+      });
+      const signed = vi.spyOn(manager, 'signPerRequestAuth');
+      let release!: () => void;
+      vi.spyOn(manager, 'handleNeedAuth').mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }));
+      void negotiator.getPaymentMux(SELLER)!.handleFrame({ type: MessageType.NeedAuth, messageId: 0, payload: NEED_AUTH });
+      const close = negotiator.requestChannelClose(SELLER, before.conn).then(() => 'sent', (err: Error) => err.message);
+
+      before.drop(false);
+      const after = sellerConnection();
+      negotiator.getOrCreatePaymentMux(SELLER, after.conn);
+      release();
+
+      expect({ close: await close, signed: signed.mock.calls.length, sent: [...after.spendingAuths(), ...after.reserveAuths(), ...after.closeRequests()] }).toEqual({
+        close: `Connection to ${SELLER} failed before the channel close request was sent`,
+        signed: 0,
+        sent: [],
+      });
+      // The response is still paid for, on the new connection.
+      await negotiator.sendPostResponseAuthTo(SELLER, after.conn);
+      expect(after.spendingAuths()).toHaveLength(1);
     });
 
     it('sends no close over a new connection for a close asked on the dropped one', async () => {

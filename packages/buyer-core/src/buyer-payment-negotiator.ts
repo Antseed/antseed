@@ -751,9 +751,15 @@ export class BuyerPaymentNegotiator {
       );
     }
 
+    // A replacement connection may be wired after any wait below: what was
+    // decided on this connection says nothing about the channel on that one.
+    const assertConnected = () => {
+      if (isConnectionDown(conn)) throw new Error(`Connection to ${peerId} ${conn.state.toLowerCase()} before the channel close request was sent`);
+    };
     // Flush any SpendingAuth the buyer still owes for the last response first —
     // otherwise the seller rejects with 'pending_auth' on the very first try.
     await this.drainPendingNeedAuth(peerId);
+    assertConnected();
     // A close request can carry a claimable SpendingAuth. If persisting the
     // outstanding response authorization fails, abort rather than signing and
     // transmitting another authorization from non-durable in-memory state.
@@ -766,12 +772,8 @@ export class BuyerPaymentNegotiator {
     }
 
     const pmux = this.getOrCreatePaymentMux(peerId, conn);
-    const payload = await this._bpm.buildCloseChannelRequest(peerId, { includeAuth, maxCumulative });
-    // A replacement connection may be wired by now, and `pmux` its mux: what
-    // was decided on this connection says nothing about the channel on that one.
-    if (isConnectionDown(conn)) {
-      throw new Error(`Connection to ${peerId} ${conn.state.toLowerCase()} before the channel close request was sent`);
-    }
+    const payload = await this._bpm.buildCloseChannelRequest(peerId, { includeAuth, maxCumulative, channelId: session.sessionId });
+    assertConnected();
 
     const result = await new Promise<CloseChannelResultPayload>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -1077,6 +1079,8 @@ export class BuyerPaymentNegotiator {
       this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
       this._forgetSellerSession(peer.peerId);
     } else if (hasActiveSession) {
+      const stored = this._channelStore?.getActiveChannelsByBuyer(CHANNEL_ROLE.BUYER, this._identity.wallet.address) ?? [];
+      const known = new Set([session?.sessionId, ...stored.map((channel) => channel.sessionId)]);
       let recovered: boolean;
       try {
         recovered = await this._recoverExistingSession(
@@ -1102,11 +1106,11 @@ export class BuyerPaymentNegotiator {
         return { action: 'retry' };
       }
 
-      // Another channel, no older than the one recovered here, is a parallel
-      // request's replacement: never retired below, and joined.
+      // A channel not stored yet when this began is a parallel request's
+      // replacement: never retired below, and joined.
       const isReplaced = () => {
         const live = this._bpm.getActiveSession(peer.peerId);
-        return live != null && live.sessionId !== session?.sessionId && live.createdAt >= (session?.createdAt ?? 0);
+        return live != null && !known.has(live.sessionId);
       };
       // Older stored sessions for this seller (e.g. from a reserve that never
       // locked) would each block a fresh reserve; check every one on-chain.

@@ -88,6 +88,7 @@ function createMockChannelStore(): ChannelStore {
   return {
     upsertChannel: vi.fn(),
     getActiveChannelByPeer: vi.fn().mockReturnValue(null),
+    getActiveChannelsByBuyer: vi.fn().mockReturnValue([]),
   } as unknown as ChannelStore;
 }
 
@@ -918,8 +919,9 @@ describe('BuyerPaymentNegotiator', () => {
 
     it('retires every stored session whose channel is closed on-chain before renegotiating', async () => {
       const newer = { ...makeActiveSession(peer.peerId), sessionId: '0x' + 'a1'.repeat(32) };
-      const older = { ...newer, sessionId: '0x' + 'a2'.repeat(32), createdAt: newer.createdAt - 1 };
+      const older = { ...newer, sessionId: '0x' + 'a2'.repeat(32) };
       const stored = [newer, older];
+      (channelStore.getActiveChannelsByBuyer as ReturnType<typeof vi.fn>).mockReturnValue([newer, older]);
       (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockImplementation(() => stored[0] ?? null);
       (bpm.retireSession as ReturnType<typeof vi.fn>).mockImplementation(() => { stored.shift(); });
       const onChain = (status: number): ChannelInfo => ({
@@ -1599,7 +1601,7 @@ describe('BuyerPaymentNegotiator', () => {
       const promise = negotiator.requestChannelClose(SELLER_PEER_ID, conn, { includeAuth: false });
       await vi.waitFor(() => expect(conn.send).toHaveBeenCalled());
       expect((bpm as Record<string, unknown>).buildCloseChannelRequest)
-        .toHaveBeenCalledWith(SELLER_PEER_ID, { includeAuth: false });
+        .toHaveBeenCalledWith(SELLER_PEER_ID, { includeAuth: false, channelId: CHANNEL_ID });
 
       replyWithResult({ version: 1, channelId: CHANNEL_ID, status: 'closed', finalAmount: '0' });
       await promise;
