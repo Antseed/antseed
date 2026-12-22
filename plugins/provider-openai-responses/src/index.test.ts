@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi, onTestFinished } from 'vitest';
 
 import plugin, {
   decodeJwtPayload,
@@ -1663,6 +1663,8 @@ describe('reasoning efforts from the Codex model list', () => {
 
 describe('the check before payment', () => {
   it('judges the request the relay gets, so a warm follow-up with moved instructions is not refused', async () => {
+    vi.stubEnv('ANTSEED_SELLER_LANES', 'on');
+    onTestFinished(() => { vi.unstubAllEnvs(); });
     const authFile = writeAuthFile({ tokens: { access_token: makeJwt({}), account_id: 'acct-file' } });
     const sse = 'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","output":[]}}\n\n';
     const answer = () => new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
@@ -1721,6 +1723,8 @@ describe('the check before payment', () => {
   });
 
   it('scopes warm priority to the effective upstream cache session and skips sessionless requests', async () => {
+    vi.stubEnv('ANTSEED_SELLER_LANES', 'on');
+    onTestFinished(() => { vi.unstubAllEnvs(); });
     const authFile = writeAuthFile({ tokens: { access_token: makeJwt({}), account_id: 'acct-file' } });
     const sse = 'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","output":[]}}\n\n';
     const answer = () => new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
@@ -1783,6 +1787,8 @@ describe('the check before payment', () => {
   });
 
   it('preserves the advertised service alias in preflight and dispatch even when x-antseed-service is omitted', async () => {
+    vi.stubEnv('ANTSEED_SELLER_LANES', 'on');
+    onTestFinished(() => { vi.unstubAllEnvs(); });
     const authFile = writeAuthFile({ tokens: { access_token: makeJwt({}), account_id: 'acct-file' } });
     const sse = 'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","output":[]}}\n\n';
     const answer = () => new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });

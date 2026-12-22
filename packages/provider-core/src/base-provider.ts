@@ -140,6 +140,11 @@ export class BaseProvider implements Provider {
     }
   }
 
+  /** True while the relay runs its lanes: a request can wait here, so the seller tells it when the buyer leaves. */
+  get queuesRequests(): boolean {
+    return this._relay.queuesRequests;
+  }
+
   /**
    * The relay's lanes refuse a cold request before payment when its lane is full. A provider that rewrites the
    * request before `handleRequest` passes that rewrite as `prepareRequest`, or its warm requests look cold; it runs

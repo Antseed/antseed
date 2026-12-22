@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi, onTestFinished } from 'vitest';
 import type { Provider } from '@antseed/node';
 import plugin from './index.js';
 import { modelEntryReasoning, modelsListingPath, modelsListingUrl } from './reasoning.js';
@@ -271,6 +271,8 @@ describe('reasoning efforts from the upstream model listing', () => {
   });
 
   it('forwards callbacks.signal through VeniceImageEditProvider to cancel a queued image edit on disconnect', async () => {
+    vi.stubEnv('ANTSEED_SELLER_LANES', 'on');
+    onTestFinished(() => { vi.unstubAllEnvs(); });
     let finishFirst!: (response: Response) => void;
     let finishSecond!: (response: Response) => void;
     let calls = 0;

@@ -12,6 +12,9 @@ function isErrorPayload(payload: Record<string, unknown>): boolean {
   return Boolean(payload.error && typeof payload.error === 'object' && !Array.isArray(payload.error));
 }
 
+/** Whether text can hold an error payload at all: an ordinary token of a stream is never parsed. */
+const mayHoldError = (text: string): boolean => /"error"|response\.failed/i.test(text);
+
 function parseJsonObject(raw: string): Record<string, unknown> | null {
   try {
     const parsed = JSON.parse(raw) as unknown;
@@ -189,7 +192,7 @@ export class SseErrorDetector {
 
   private _dispatch(): void {
     if (this._dataLines > 0 && !this.failed && !isErrorEventName(this._event)) {
-      const event = this._dataOverflowed ? null : this._parseEvent(this._data, false);
+      const event = this._dataOverflowed ? null : this._parseEvent(this._data, true);
       if (event) {
         if (isErrorPayload(event)) this.failed = true;
       } else if (this._linesStandAlone() && this._lineFailed) {
@@ -209,7 +212,7 @@ export class SseErrorDetector {
   private _parseEvent(raw: string, errorHintOnly: boolean): Record<string, unknown> | null {
     const payload = raw.trim();
     if (payload === '' || payload === '[DONE]' || !payload.startsWith('{')) return null;
-    if (errorHintOnly && !payload.includes('"error"') && !payload.includes('response.failed')) return null;
+    if (errorHintOnly && !mayHoldError(payload)) return null;
     return parseJsonObject(payload);
   }
 }

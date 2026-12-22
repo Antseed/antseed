@@ -200,7 +200,7 @@ const LANE_REFUSALS: ReadonlySet<string> = new Set<LaneRefusal>(['warm_full', 'c
  * The lane a provider's answer names in `x-antseed-lane-refusal` (in any letter case), or null when it names none
  * or a value that is not a lane: such an answer is not a lane refusal.
  */
-export function parseLaneRefusalHeader(headers: Record<string, string> | undefined): LaneRefusal | null {
+function parseLaneRefusalHeader(headers: Record<string, string> | undefined): LaneRefusal | null {
   for (const [name, value] of Object.entries(headers ?? {})) {
     if (name.toLowerCase() !== LANE_REFUSAL_HEADER) continue;
     const lane = value.trim().toLowerCase();
@@ -219,25 +219,14 @@ export function laneRefusalOf(
 }
 
 /**
- * Thrown by a streaming wrapper (such as an agent tool loop) when a later iteration is refused by
- * the seller's own priority lanes after 200 headers were already sent to the buyer, so the seller
- * terminates the stream without counting the refusal against upstream health or performance.
+ * The lane named by a `SellerLaneRefusalError`, or null for any other error. A streaming wrapper (an agent's tool
+ * loop) throws one when the seller's own lanes refuse a later call after a 200 already started, so the stream is
+ * ended without counting against the upstream. It is known by its name: the wrapper has no runtime import of this package.
  */
-export class SellerLaneRefusalError extends Error {
-  constructor(readonly laneRefusal: LaneRefusal, message: string) {
-    super(message);
-    this.name = 'SellerLaneRefusalError';
-  }
-}
-
-/** Extracts the lane refusal from a {@link SellerLaneRefusalError} (works across realms). */
 export function sellerLaneRefusalErrorOf(err: unknown): LaneRefusal | null {
-  if (err instanceof SellerLaneRefusalError) return err.laneRefusal;
-  if (err instanceof Error && err.name === 'SellerLaneRefusalError') {
-    const lane = (err as { laneRefusal?: unknown }).laneRefusal;
-    if (typeof lane === 'string' && LANE_REFUSALS.has(lane)) return lane as LaneRefusal;
-  }
-  return null;
+  if (!(err instanceof Error) || err.name !== 'SellerLaneRefusalError') return null;
+  const lane = (err as { laneRefusal?: unknown }).laneRefusal;
+  return typeof lane === 'string' && LANE_REFUSALS.has(lane) ? lane as LaneRefusal : null;
 }
 
 /**

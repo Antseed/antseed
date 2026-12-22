@@ -377,7 +377,7 @@ export class SellerRequestHandler {
     const requestSignal = (requestId: string): AbortSignal | undefined => {
       if (!watchingConnection) {
         watchingConnection = true;
-        conn.on?.('stateChange', (state: ConnectionState) => { if (isEnded(state)) mux.abortRequests(); });
+        conn.on('stateChange', (state: ConnectionState) => { if (isEnded(state)) mux.abortRequests(); });
       }
       if (isEnded(conn.state)) mux.abortRequests();
       return mux.requestSignal(requestId);
@@ -1217,7 +1217,9 @@ export class SellerRequestHandler {
       }
       if (isBillable) spm!.beginBillableRequest(buyerPeerId);
       this.adjustProviderLoad(provider.name, 1);
-      const signal = isDownload ? mux.downloadSignal(request.requestId) : requestSignal(request.requestId);
+      const queuesRequest = provider.queuesRequests === true && !isVideoRetrieve;
+      const signal = isDownload ? mux.downloadSignal(request.requestId)
+        : colonyPoolRoute || queuesRequest ? requestSignal(request.requestId) : undefined;
       try {
         // A colony pool's worker serves on the payment the request carries: the
         // auth this seller settles must pay that worker at least as much.
@@ -1367,7 +1369,7 @@ export class SellerRequestHandler {
             }));
           }
         } catch (err) {
-          if (!isDownload && signal?.aborted && err instanceof Error && err.name === 'AbortError') {
+          if (queuesRequest && signal?.aborted && err instanceof Error && err.name === 'AbortError') {
             debugLog(`[SellerHandler] Request cancelled after buyer disconnected (reqId=${request.requestId.slice(0, 8)})`);
             if (videoRoute?.action === 'create') this._closeOneOffBestEffort(oneOffChannelId, 'buyer disconnected before upstream');
             return;

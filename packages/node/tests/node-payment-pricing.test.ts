@@ -4,7 +4,6 @@ import type { FreeRouteLimiter } from '../src/free-route-limiter.js';
 import { SellerBuyerLimiter } from '../src/payments/seller-buyer-limiter.js';
 import { SellerFreeTierLimiter } from '../src/payments/seller-free-tier-limiter.js';
 import { SellerRequestHandler, assertSingleRoutingService } from '../src/seller-request-handler.js';
-import { SellerLaneRefusalError } from '../src/health/self-health-error.js';
 import { ConnectionState } from '../src/types/connection.js';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '../src/types/http.js';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
@@ -332,6 +331,7 @@ function makeProvider(inputUsdPerMillion: number, outputUsdPerMillion: number, o
   servicePricing?: Record<string, { inputUsdPerMillion: number; outputUsdPerMillion: number; cachedInputUsdPerMillion?: number }>;
   serviceApiProtocols?: Provider['serviceApiProtocols'];
   serviceUnitBillingModels?: Provider['serviceUnitBillingModels'];
+  queuesRequests?: boolean;
 }): Provider {
   return {
     name: opts.name,
@@ -342,6 +342,7 @@ function makeProvider(inputUsdPerMillion: number, outputUsdPerMillion: number, o
     },
     ...(opts.serviceApiProtocols ? { serviceApiProtocols: opts.serviceApiProtocols } : {}),
     ...(opts.serviceUnitBillingModels ? { serviceUnitBillingModels: opts.serviceUnitBillingModels } : {}),
+    ...(opts.queuesRequests ? { queuesRequests: true } : {}),
     maxConcurrency: 1,
     async handleRequest(_req) {
       return {
@@ -1357,7 +1358,10 @@ describe('response auth for a lane refusal before payment', () => {
     await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest(request) });
     busy = false;
     await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 2, payload: encodeHttpRequest(request) });
+    return answersIn(frames);
+  }
 
+  async function answersIn(frames: Uint8Array[]) {
     const buyerMux = new VerificationMux({ send: () => {} } as any);
     const answers: Array<{ response: ReturnType<typeof decodeHttpResponse>; auth: Promise<ResponseAuthPayload | null> }> = [];
     for (const frame of frames) {
@@ -1372,10 +1376,10 @@ describe('response auth for a lane refusal before payment', () => {
     return Promise.all(answers.map(async ({ response, auth }) => ({ response, auth: await auth })));
   }
 
-  function verify(answer: { response: SerializedHttpResponse; auth: ResponseAuthPayload | null }, channelId: string | null) {
+  function verify(answer: { response: SerializedHttpResponse; auth: ResponseAuthPayload | null }, channelId: string | null, sent = request, advertisedService = 'test-model') {
     if (!answer.auth) return 'missing';
     const result = verifyResponseAuth(answer.auth, {
-      request, response: answer.response, buyerPeerId: buyer, sellerPeerId: seller.peerId, advertisedService: 'test-model', channelId,
+      request: sent, response: answer.response, buyerPeerId: buyer, sellerPeerId: seller.peerId, advertisedService, channelId,
     });
     return result.valid ? 'valid' : result.reason;
   }
@@ -1444,6 +1448,12 @@ describe('response auth for a lane refusal before payment', () => {
     const unclaimed = await runWithClaim(true);
     expect(unclaimed.claimOneOffChannel).toHaveBeenCalledWith('one-off-req-video-busy');
     expect(unclaimed.closeOneOffChannel).toHaveBeenCalledWith('one-off-req-video-busy', 'video create refused: seller busy');
+    // The buyer gets one busy answer, with a receipt that names the channel just retired.
+    const answers = await answersIn(unclaimed.frames);
+    expect(answers).toHaveLength(1);
+    expect(answers[0]!.response.statusCode).toBe(429);
+    expect(answers[0]!.response.headers['x-antseed-lane-refusal']).toBe('cold_full');
+    expect(verify(answers[0]!, 'one-off-req-video-busy', videoReq, 'video-model')).toBe('valid');
 
     const alreadyClaimed = await runWithClaim(false);
     expect(alreadyClaimed.claimOneOffChannel).toHaveBeenCalledWith('one-off-req-video-busy');
@@ -1451,7 +1461,7 @@ describe('response auth for a lane refusal before payment', () => {
   });
 
   it('aborts a queued request signal on buyer disconnect without emitting provider:failure', async () => {
-    const provider = makeProvider(1, 1, { name: 'p', services: ['test-model'] });
+    const provider = makeProvider(1, 1, { name: 'p', services: ['test-model'], queuesRequests: true });
     const events: string[] = [];
     let observedSignal: AbortSignal | undefined;
     let releaseWait!: () => void;
@@ -1509,7 +1519,7 @@ describe('response auth for a lane refusal before payment', () => {
         data: prefix,
         done: false,
       });
-      throw new SellerLaneRefusalError('cold_full', 'Agent tool follow-up refused by seller lane (cold_full)');
+      throw Object.assign(new Error('Agent tool follow-up refused by seller lane (cold_full)'), { name: 'SellerLaneRefusalError', laneRefusal: 'cold_full' });
     });
     const handler = new SellerRequestHandler({
       identity: seller, providers: [provider], sellerPaymentManager: null,
@@ -1562,7 +1572,7 @@ describe('response auth for a lane refusal before payment', () => {
   });
 
   it('forwards the buyer disconnect signal to buffered-only providers without handleRequestStream', async () => {
-    const provider = makeProvider(1, 1, { name: 'buffered', services: ['test-model'] });
+    const provider = makeProvider(1, 1, { name: 'buffered', services: ['test-model'], queuesRequests: true });
     delete provider.handleRequestStream;
     const events: string[] = [];
     let observedSignal: AbortSignal | undefined;
@@ -1601,7 +1611,7 @@ describe('response auth for a lane refusal before payment', () => {
   });
 
   it('exits cleanly on buyer disconnect AbortError even after onResponseStart without emitting provider:failure or recording servicePerformance', async () => {
-    const provider = makeProvider(1, 1, { name: 'p', services: ['test-model'] });
+    const provider = makeProvider(1, 1, { name: 'p', services: ['test-model'], queuesRequests: true });
     const events: string[] = [];
     const recordPerf = vi.fn();
     let observedSignal: AbortSignal | undefined;

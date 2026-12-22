@@ -773,6 +773,10 @@ class OpenAIResponsesProvider implements Provider {
     return this.inner.getCapacity();
   }
 
+  get queuesRequests(): boolean {
+    return this.inner.queuesRequests;
+  }
+
   /**
    * The relay's lanes refuse a cold request before payment while they are busy. They judge the request the relay
    * gets (model rewritten, instructions moved), so a warm follow-up matches the prompt they recorded; it is prepared

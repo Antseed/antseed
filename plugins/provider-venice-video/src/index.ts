@@ -537,6 +537,7 @@ const plugin: AntseedProviderPlugin = {
       maxConcurrency,
       getCapacity: () => relay.getCapacity(),
       init,
+      queuesRequests: relay.queuesRequests,
       checkRequest,
       handleRequest,
       async checkServiceHealth(checked) {

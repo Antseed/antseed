@@ -25,14 +25,12 @@ export type LaneRefusal = 'warm_full' | 'cold_full';
  *   holds `max(4, C_eff)` (`hard_full`); its predicted wait is over 3 s with the queue empty, else over 2.4 s
  *   (`sojourn_full`); its buyer already waits there and the queue has too few free places left (`buyer_fair_cap`).
  *   Admitted, it waits up to 3 s.
- * - A freed slot: while both queues wait, warm and cold alternate 1:1; else whichever waits. Each queue keeps a
- *   count of admissions per buyer and a floor that only rises while the queue stays busy: the fewest admissions
- *   among the buyers waiting there. A buyer's count is never below the floor, so a buyer new to the queue, or back
- *   after a pause, shares the slots with the buyers already there instead of taking every turn until it catches up.
- *   The warm queue serves the buyer with the fewest admissions, then the fewest slots in use, then the oldest
- *   waiter; within that buyer, the oldest waiter past 500 ms, else the longest matched prefix. The cold queue serves
- *   the buyer with the fewest slots in use plus admissions, ties to the oldest waiter, in arrival order within a
- *   buyer. The counts start over when a queue empties.
+ * - A freed slot: while both queues wait, warm and cold alternate 1:1; else whichever waits. Each queue is in turn
+ *   order: a buyer that gets a slot goes to the back with everything it still has waiting. The slot goes to the
+ *   buyer with the fewest slots in use, ties to the earliest turn; but once the earliest turn is 1 s old, it goes
+ *   first. From then on each other buyer gets at most one slot before it, whoever finishes, returns or arrives.
+ *   Waiters of a service at its own limit are skipped and keep their turn. Within a buyer, the oldest waiter past
+ *   500 ms goes first, else the longest matched prefix (cold waiters have none: arrival order).
  * - The predicted cold wait comes from `mu`, the mean slot holding time of successful (2xx) requests, and
  *   `wShare`, the warm share of released slots, plus the time for the slots in use over `C_eff` to free.
  *
@@ -58,6 +56,8 @@ const WARM_HOLD_MS = 5000;
 const COLD_HOLD_MS = 3000;
 const COLD_ADMIT_MS = 2400;
 const AGING_MS = 500;
+/** After this long the earliest turn in a queue goes first, whatever slots its buyer holds. */
+const TURN_MS = 1000;
 /** Warm waiters served in a row before a cold waiter's turn. */
 const W = 1;
 const MU_INIT_MS = 2000;
@@ -137,27 +137,29 @@ export function promptBoundaries(body: unknown): PromptBoundaries | null {
   return { hashes, tokens, promptTokens: total };
 }
 
-const LANES_OFF = new Set(['off', '0', 'false']);
-const LANES_ON = new Set(['', 'on', '1', 'true']);
+const LANES_OFF = new Set(['', 'off', '0', 'false']);
+const LANES_ON = new Set(['on', '1', 'true']);
 let warnedLaneSetting = false;
 
 /**
- * Whether a relay runs the lanes, from `ANTSEED_SELLER_LANES`: unset, `on`, `1` or `true` runs them, and `off`, `0`
- * or `false` keeps the plain concurrency limit. Any other value runs the lanes and warns once.
+ * Whether a relay runs the lanes, from `ANTSEED_SELLER_LANES`: `on`, `1` or `true` runs them. Unset, `off`, `0` or
+ * `false` keeps the plain concurrency limit, and so does any other value, which warns once.
  */
 export function sellerLanesFromEnv(env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = (env.ANTSEED_SELLER_LANES ?? '').trim().toLowerCase();
-  if (LANES_OFF.has(raw)) return false;
-  if (!LANES_ON.has(raw) && !warnedLaneSetting) {
+  if (LANES_ON.has(raw)) return true;
+  if (!LANES_OFF.has(raw) && !warnedLaneSetting) {
     warnedLaneSetting = true;
-    console.warn(`[seller-lanes] ANTSEED_SELLER_LANES=${JSON.stringify(raw)} is not on or off; running the lanes`);
+    console.warn(`[seller-lanes] ANTSEED_SELLER_LANES=${JSON.stringify(raw)} is not on or off; the lanes stay off`);
   }
-  return true;
+  return false;
 }
 
 interface Waiter {
   request: LaneRequest;
   at: number;
+  /** When it joined the back of the queue: on arrival, and again each time its buyer gets a slot from the queue. */
+  turnAt: number;
   resolve: (admission: LaneAdmission) => void;
   timer: ReturnType<typeof setTimeout> | null;
   cleanup: (() => void) | null;
@@ -174,19 +176,6 @@ interface ServiceCapState {
   ceff: number;
   lastLimitAt: number;
   lastIncrease: number;
-}
-
-/** The numbers the cold front door reads: the lanes as they are, or as an arrival would find them. */
-interface ColdGateView {
-  ceff: number;
-  active: number;
-  warmQueued: number;
-  coldQueued: number;
-  /** Total cold waiters across all services (for the hard queue bound); defaults to `coldQueued`. */
-  totalColdQueued?: number;
-  consecutiveWarm: number;
-  /** The arriving buyer's competing waiters in the cold queue. */
-  mine: number;
 }
 
 /** Elapsed time, never negative. */
@@ -213,13 +202,6 @@ export class SellerLanes {
   private _wShare = 0.5;
   private readonly _warmQueue: Waiter[] = [];
   private readonly _coldQueue: Waiter[] = [];
-  /** Buyer -> warm-queue admissions, for the buyers counted above `_warmFloor`. */
-  private readonly _warmServed = new Map<string, number>();
-  /** Buyer -> cold-queue admissions, for the buyers counted above `_coldFloor`. */
-  private readonly _coldServed = new Map<string, number>();
-  /** The fewest admissions a buyer counts in each queue: it only rises while the queue stays busy. */
-  private _warmFloor = 0;
-  private _coldFloor = 0;
   private _consecutiveWarm = 0;
   /**
    * Counters for the seller's log. `hard_full`, `sojourn_full` and `buyer_fair_cap` count the cold front door's
@@ -301,38 +283,21 @@ export class SellerLanes {
     if (signal?.aborted) return { admitted: false, cancelled: true, heldMs: 0 };
     const now = this._now();
     const service = normalizeService(request.service);
-    const normRequest = service === (request.service ?? '') ? request : { ...request, service };
-    this._raise(now);
-    if (service) this._raiseService(service, now);
+    const normRequest = { ...request, service };
+    this._raiseDue(service, now);
     if (normRequest.warm) this.stats.warmArrivals += 1;
     else this.stats.coldArrivals += 1;
     if (this._canAdmitService(service)) return this._admit(normRequest, now);
     if (normRequest.warm) {
-      const effCap = service ? Math.min(this._ceff, this._serviceCapOf(service)) : this._ceff;
-      const free = Math.max(4, effCap) - this._warmQueue.length;
-      const mine = waitersOf(this._warmQueue, normRequest.buyer);
+      const free = Math.max(4, this.serviceCap(service)) - this._warmQueue.length;
+      const mine = this._warmQueue.filter((w) => w.request.buyer === normRequest.buyer).length;
       if (free > 0 && passesBuyerFairCap(mine, free)) {
         this.stats.warmQueued += 1;
         return this._enqueue(this._warmQueue, normRequest, now, WARM_HOLD_MS, signal);
       }
       return this._refuse(true, 0);
     }
-    const globalRefusal = this.active >= this._ceff
-      ? this._evaluateColdGate(this._globalColdGateView(normRequest.buyer, service))
-      : null;
-    const svcCap = this._serviceCapOf(service);
-    const svcActive = service ? this._activeForService(service) : 0;
-    const serviceRefusal = !globalRefusal && service && svcActive >= svcCap
-      ? this._evaluateColdGate({
-          ceff: svcCap,
-          active: svcActive,
-          warmQueued: serviceWaiters(this._warmQueue, service),
-          coldQueued: serviceWaiters(this._coldQueue, service),
-          consecutiveWarm: this._consecutiveWarm,
-          mine: serviceWaitersOf(this._coldQueue, normRequest.buyer, service),
-        })
-      : null;
-    const refusal = globalRefusal ?? serviceRefusal;
+    const refusal = this._coldRefusal(normRequest.buyer, service);
     if (refusal) {
       this.stats[refusal] += 1;
       return this._refuse(false, 0);
@@ -342,27 +307,13 @@ export class SellerLanes {
   }
 
   /**
-   * Whether a cold request from `buyer` (for `service`, if named) would be refused at once right now. Read-only:
-   * it changes no state and no counter, so a seller can ask before it negotiates payment. It plays out what
-   * `acquire` would do first: a raised limit whose new slots go to the waiters before the arrival.
+   * Whether `acquire` would refuse a cold request from `buyer` (for `service`, if named) at once right now, so a
+   * seller can ask before it negotiates payment. It first gives a raise that is due to the waiters, as `acquire` does.
    */
   wouldRefuseCold(buyer: string, service?: string): boolean {
-    const now = this._now();
     const svc = normalizeService(service);
-    const globalView = projectColdGateAfterRaise(this._globalColdGateView(buyer, svc), this._raiseBy(now));
-    if (globalView.active >= globalView.ceff && this._evaluateColdGate(globalView) !== null) {
-      return true;
-    }
-    if (!svc || !this._serviceCaps.has(svc)) return false;
-    const svcView = projectColdGateAfterRaise({
-      ceff: this._serviceCapOf(svc),
-      active: this._activeForService(svc),
-      warmQueued: serviceWaiters(this._warmQueue, svc),
-      coldQueued: serviceWaiters(this._coldQueue, svc),
-      consecutiveWarm: this._consecutiveWarm,
-      mine: serviceWaitersOf(this._coldQueue, buyer, svc),
-    }, this._raiseServiceBy(svc, now), Math.max(0, globalView.ceff - globalView.active));
-    return svcView.active >= svcView.ceff && this._evaluateColdGate(svcView) !== null;
+    this._raiseDue(svc, this._now());
+    return !this._canAdmitService(svc) && this._coldRefusal(buyer, svc) !== null;
   }
 
   /**
@@ -474,54 +425,27 @@ export class SellerLanes {
     return service ? (this._activeByService.get(service) ?? 0) : this.active;
   }
 
-  private _serviceHasRoom(service: string | undefined): boolean {
-    const svc = normalizeService(service);
-    return !svc || this._activeForService(svc) < this._serviceCapOf(svc);
+  /** Whether `service` is under its own limit; one without a reduced limit always is. */
+  private _serviceHasRoom(service = ''): boolean {
+    return !this._serviceCaps.has(service) || this._activeForService(service) < this._serviceCapOf(service);
   }
 
   private _canAdmitService(service: string): boolean {
-    return this.active < this._ceff && (!service || this._activeForService(service) < this._serviceCapOf(service));
+    return this.active < this._ceff && this._serviceHasRoom(service);
   }
 
   /**
-   * Relay-wide cold gate view for an arriving `service`: keeps the total cold-queue bound, while estimating
-   * wait time only from waiters that can compete for the arriving service's slots (excluding waiters currently
-   * blocked by another service's cap, which dequeue skips when an unrelated slot frees).
+   * The check that refuses a cold request that cannot start now, or null when it may wait. The relay-wide bound on
+   * cold waiters holds whichever limit is full; then each full limit predicts the wait, from the waiters that
+   * compete for its slots: not those another service's own limit holds back.
    */
-  private _globalColdGateView(buyer: string, service: string): ColdGateView {
-    if (this._serviceCaps.size === 0) {
-      return {
-        ceff: this._ceff,
-        active: this.active,
-        warmQueued: this._warmQueue.length,
-        coldQueued: this._coldQueue.length,
-        totalColdQueued: this._coldQueue.length,
-        consecutiveWarm: this._consecutiveWarm,
-        mine: waitersOf(this._coldQueue, buyer),
-      };
-    }
-    const competes = (w: Waiter): boolean => {
-      const ws = normalizeService(w.request.service);
-      return !ws || ws === service || this._activeForService(ws) < this._serviceCapOf(ws);
-    };
-    let warmQueued = 0;
-    for (const w of this._warmQueue) if (competes(w)) warmQueued += 1;
-    let coldQueued = 0;
-    let mine = 0;
-    for (const w of this._coldQueue) {
-      if (!competes(w)) continue;
-      coldQueued += 1;
-      if (w.request.buyer === buyer) mine += 1;
-    }
-    return {
-      ceff: this._ceff,
-      active: this.active,
-      warmQueued,
-      coldQueued,
-      totalColdQueued: this._coldQueue.length,
-      consecutiveWarm: this._consecutiveWarm,
-      mine,
-    };
+  private _coldRefusal(buyer: string, service: string): LaneColdGate | null {
+    const places = Math.max(4, this._ceff) - this._coldQueue.length;
+    if (places <= 0) return 'hard_full';
+    return (this.active < this._ceff ? null : this._coldGate(buyer, this._ceff, this.active, places,
+      (w) => w.request.service === service || this._serviceHasRoom(w.request.service)))
+      ?? (this._serviceHasRoom(service) ? null : this._coldGate(buyer, this._serviceCapOf(service), this._activeForService(service), places,
+        (w) => w.request.service === service));
   }
 
   private _raiseServiceBy(service: string, now: number): number {
@@ -547,6 +471,12 @@ export class SellerLanes {
     this._fill(now);
   }
 
+  /** Raises the relay's limit and `service`'s own where a raise is due. */
+  private _raiseDue(service: string, now: number): void {
+    this._raise(now);
+    if (service) this._raiseService(service, now);
+  }
+
   /** Raises `C_eff` when a raise is due. The new slots are freed slots: the waiters get them first. */
   private _raise(now: number): void {
     const raise = this._raiseBy(now);
@@ -566,148 +496,61 @@ export class SellerLanes {
     }
   }
 
-  /** The cold front door: the check that refuses a cold request (null admits it to the queue). */
-  private _evaluateColdGate(view: ColdGateView): LaneColdGate | null {
-    const slotMs = this._mu / Math.max(1, view.ceff);
-    const coldShare = Math.max(1 / (W + 1), 1 - this._wShare);
-    const coldStepMs = slotMs / coldShare;
-    const qMax = Math.max(4, view.ceff);
-    const pos = view.coldQueued + 1;
-    const warmAhead = Math.min(view.warmQueued, Math.max(0, W * pos - view.consecutiveWarm));
-    // After a cut, the slots in use over `C_eff` free before any waiter gets one.
-    const drainMs = Math.max(0, view.active - view.ceff) * (this._mu / Math.max(1, view.active));
+  /** The cold front door of one limit (`cap`, with `active` slots in use): `places` are left in the whole cold queue. */
+  private _coldGate(buyer: string, cap: number, active: number, places: number, competes: (w: Waiter) => boolean): LaneColdGate | null {
+    const waiting = this._coldQueue.filter(competes);
+    const mine = waiting.filter((w) => w.request.buyer === buyer).length;
+    const slotMs = this._mu / Math.max(1, cap);
+    const coldStepMs = slotMs / Math.max(1 / (W + 1), 1 - this._wShare);
+    const qMax = Math.max(4, cap);
+    const pos = waiting.length + 1;
+    const warmAhead = Math.min(this._warmQueue.filter(competes).length, Math.max(0, W * pos - this._consecutiveWarm));
+    // After a cut, the slots in use over the limit free before any waiter gets one.
+    const drainMs = Math.max(0, active - cap) * (this._mu / Math.max(1, active));
     const predicted = drainMs + Math.max(pos * coldStepMs, (pos + warmAhead) * slotMs);
-    const totalCold = view.totalColdQueued ?? view.coldQueued;
-    if (totalCold >= qMax) return 'hard_full';
-    if (predicted > (view.coldQueued === 0 ? COLD_HOLD_MS : COLD_ADMIT_MS)) return 'sojourn_full';
+    if (waiting.length >= qMax) return 'hard_full';
+    if (predicted > (waiting.length === 0 ? COLD_HOLD_MS : COLD_ADMIT_MS)) return 'sojourn_full';
     const qEff = Math.min(qMax, Math.max(1, Math.floor(COLD_ADMIT_MS / coldStepMs)));
-    const free = Math.min(qEff - view.coldQueued, qMax - totalCold);
-    if (!passesBuyerFairCap(view.mine, free)) return 'buyer_fair_cap';
-    return null;
+    return passesBuyerFairCap(mine, Math.min(qEff - waiting.length, places)) ? null : 'buyer_fair_cap';
   }
 
   /** The waiter a freed slot (or a raised limit) goes to, or null. Warm and cold alternate 1:1 while both wait. */
   private _dequeue(): Waiter | null {
-    const eligible = this._serviceCaps.size === 0
-      ? () => true
-      : (w: Waiter) => this._serviceHasRoom(w.request.service);
-    const hasWarm = this._serviceCaps.size === 0
-      ? this._warmQueue.length > 0
-      : this._warmQueue.some(eligible);
-    const hasCold = this._serviceCaps.size === 0
-      ? this._coldQueue.length > 0
-      : this._coldQueue.some(eligible);
-    let waiter: Waiter | null = null;
-    if (shouldServeWarm(Number(hasWarm), Number(hasCold), this._consecutiveWarm)) {
-      waiter = this._pickWarm(eligible);
-      this.stats.warmQueueAdmitted += 1;
-      this._consecutiveWarm += 1;
-    } else if (hasCold) {
-      if (hasWarm) this.stats.antiStarvation += 1;
-      waiter = this._pickColdFair(eligible);
-      this.stats.coldQueueAdmitted += 1;
-      this._consecutiveWarm = 0;
-    }
+    const hasRoom = (w: Waiter): boolean => this._serviceHasRoom(w.request.service);
+    const hasWarm = this._warmQueue.some(hasRoom);
+    const hasCold = this._coldQueue.some(hasRoom);
+    if (!hasWarm && !hasCold) return null;
+    const warm = hasWarm && (!hasCold || this._consecutiveWarm < W);
+    if (warm) this.stats.warmQueueAdmitted += 1;
+    else this.stats.coldQueueAdmitted += 1;
+    if (!warm && hasWarm) this.stats.antiStarvation += 1;
+    this._consecutiveWarm = warm ? this._consecutiveWarm + 1 : 0;
+    const waiter = this._pick(warm ? this._warmQueue : this._coldQueue, hasRoom);
     this._noteEmpty();
     return waiter;
   }
 
-  /** Fewest warm-queue admissions, then fewest slots in use, then oldest waiter. */
-  private _pickWarm(eligible: (waiter: Waiter) => boolean): Waiter {
-    const queue = this._warmQueue;
-    // The queue is in arrival order, so a buyer's first waiter is its oldest, and a tie keeps the older buyer.
-    let first = -1;
-    let bestServed = Infinity;
-    let bestActive = Infinity;
-    const seen = new Set<string>();
-    for (let i = 0; i < queue.length; i += 1) {
-      const waiter = queue[i]!;
-      if (!eligible(waiter)) continue;
-      const buyer = waiter.request.buyer;
-      if (seen.has(buyer)) continue;
-      seen.add(buyer);
-      const served = this._servedOf(this._warmServed, this._warmFloor, buyer);
-      const active = this._activeByBuyer.get(buyer) ?? 0;
-      if (served < bestServed || (served === bestServed && active < bestActive)) {
-        first = i;
-        bestServed = served;
-        bestActive = active;
-      }
-    }
-    // Within the buyer: its oldest waiter once past 500 ms, else its longest matched prefix (ties to the oldest).
-    const buyer = queue[first]!.request.buyer;
-    let pick = first;
-    if (since(this._now(), queue[first]!.at) < AGING_MS) {
-      for (let i = first + 1; i < queue.length; i += 1) {
-        const waiter = queue[i]!;
-        if (eligible(waiter) && waiter.request.buyer === buyer && waiter.request.matchedTokens > queue[pick]!.request.matchedTokens) pick = i;
-      }
-    }
-    const [waiter] = queue.splice(pick, 1);
-    this._warmServed.set(buyer, bestServed + 1);
-    this._warmFloor = this._advanceFloor(this._warmServed, this._warmFloor, queue, buyer);
-    return waiter!;
-  }
-
-  /** Fewest slots in use plus cold-queue admissions, ties to the oldest waiter; arrival order within a buyer. */
-  private _pickColdFair(eligible: (waiter: Waiter) => boolean): Waiter {
-    const queue = this._coldQueue;
-    let best = -1;
-    let bestScore = Infinity;
-    let bestServed = 0;
-    const seen = new Set<string>();
-    for (let i = 0; i < queue.length; i += 1) {
-      const waiter = queue[i]!;
-      if (!eligible(waiter)) continue;
-      const buyer = waiter.request.buyer;
-      if (seen.has(buyer)) continue;
-      seen.add(buyer);
-      const served = this._servedOf(this._coldServed, this._coldFloor, buyer);
-      const score = (this._activeByBuyer.get(buyer) ?? 0) + served;
-      if (score < bestScore) { best = i; bestScore = score; bestServed = served; }
-    }
-    const [waiter] = queue.splice(best, 1);
-    this._coldServed.set(waiter!.request.buyer, bestServed + 1);
-    this._coldFloor = this._advanceFloor(this._coldServed, this._coldFloor, queue, waiter!.request.buyer);
-    return waiter!;
-  }
-
-  /** A buyer's admissions in a queue: never below the queue's floor. */
-  private _servedOf(served: Map<string, number>, floor: number, buyer: string): number {
-    return Math.max(served.get(buyer) ?? 0, floor);
-  }
-
   /**
-   * The floor after `picked`'s admission: the fewest admissions among the buyers still waiting, never lower than
-   * before. Counts at or below it say nothing more than the floor, and a buyer that neither waits nor holds a slot
-   * comes back at the floor like a newcomer, so both are forgotten: the map holds only buyers in the queue or in a
-   * slot.
+   * Takes the next waiter from a queue, which is in turn order: the earliest turn once it is `TURN_MS` old, else the
+   * buyer with the fewest slots in use, ties to the earliest turn. The buyer's other waiters go to the back.
    */
-  private _advanceFloor(served: Map<string, number>, floor: number, queue: Waiter[], picked: string): number {
-    if (!queue.length) return floor;
-    let next = Infinity;
-    const waiting = new Set<string>();
-    for (const waiter of queue) {
-      waiting.add(waiter.request.buyer);
-      next = Math.min(next, this._servedOf(served, floor, waiter.request.buyer));
-    }
-    for (const [buyer, count] of served) {
-      const present = buyer === picked || waiting.has(buyer) || this._activeByBuyer.has(buyer);
-      if (count <= next || !present) served.delete(buyer);
-    }
-    return next;
+  private _pick(queue: Waiter[], hasRoom: (waiter: Waiter) => boolean): Waiter {
+    const now = this._now();
+    const ready = queue.filter(hasRoom);
+    const slots = (w: Waiter): number => this._activeByBuyer.get(w.request.buyer) ?? 0;
+    const next = since(now, ready[0]!.turnAt) >= TURN_MS ? ready[0]!
+      : ready.reduce((best, w) => (slots(w) < slots(best) ? w : best));
+    const { buyer } = next.request;
+    const waiter = since(now, next.at) >= AGING_MS ? next
+      : ready.reduce((best, w) => (w.request.buyer === buyer && w.request.matchedTokens > best.request.matchedTokens ? w : best), next);
+    const rest = queue.filter((w) => w !== waiter && w.request.buyer === buyer);
+    for (const w of rest) w.turnAt = now;
+    queue.splice(0, queue.length, ...queue.filter((w) => w.request.buyer !== buyer), ...rest);
+    return waiter;
   }
 
   private _noteEmpty(): void {
-    if (!this._warmQueue.length) {
-      this._warmServed.clear();
-      this._warmFloor = 0;
-    }
-    if (!this._coldQueue.length) {
-      this._consecutiveWarm = 0;
-      this._coldServed.clear();
-      this._coldFloor = 0;
-    }
+    if (!this._coldQueue.length) this._consecutiveWarm = 0;
   }
 
   private _admit(request: LaneRequest, now: number, heldMs = 0): LaneAdmission {
@@ -732,7 +575,7 @@ export class SellerLanes {
     const dropped: Waiter[] = [];
     for (let i = queue.length - 1; i >= 0; i -= 1) {
       const waiter = queue[i]!;
-      if (service && (waiter.request.service?.trim().toLowerCase() ?? '') !== service) continue;
+      if (service && waiter.request.service !== service) continue;
       queue.splice(i, 1);
       dropped.push(waiter);
     }
@@ -751,7 +594,7 @@ export class SellerLanes {
     signal?: AbortSignal,
   ): Promise<LaneAdmission> {
     return new Promise<LaneAdmission>((resolve) => {
-      const waiter: Waiter = { request, at: now, resolve, timer: null, cleanup: null };
+      const waiter: Waiter = { request, at: now, turnAt: now, resolve, timer: null, cleanup: null };
       waiter.timer = setTimeout(() => {
         waiter.timer = null;
         const index = queue.indexOf(waiter);
@@ -801,72 +644,11 @@ function slotsToRaise(announced: number, cap: number, active: number, elapsedMs:
   return steps >= 1 ? Math.min(announced - cap, steps, Math.max(1, cap)) : 0;
 }
 
-/** Projects a cold-gate view forward after a `raise` hands up to `maxDrain` new slots to queued waiters. */
-function projectColdGateAfterRaise(view: ColdGateView, raise: number, maxDrain = raise): ColdGateView {
-  const ceff = view.ceff + raise;
-  let active = view.active;
-  let warmQueued = view.warmQueued;
-  let coldQueued = view.coldQueued;
-  let totalColdQueued = view.totalColdQueued ?? view.coldQueued;
-  let consecutiveWarm = view.consecutiveWarm;
-  let drained = 0;
-  let coldDrained = 0;
-  while (raise > 0 && drained < maxDrain && active < ceff && warmQueued + coldQueued > 0) {
-    if (shouldServeWarm(warmQueued, coldQueued, consecutiveWarm)) {
-      warmQueued -= 1;
-      consecutiveWarm += 1;
-    } else {
-      coldQueued -= 1;
-      totalColdQueued = Math.max(0, totalColdQueued - 1);
-      coldDrained += 1;
-      consecutiveWarm = 0;
-    }
-    if (!coldQueued) consecutiveWarm = 0;
-    active += 1;
-    drained += 1;
-  }
-  return {
-    ceff,
-    active,
-    warmQueued,
-    coldQueued,
-    totalColdQueued,
-    consecutiveWarm,
-    mine: Math.max(0, view.mine - coldDrained),
-  };
-}
-
-/** Whether the next freed slot goes to the warm queue rather than the cold queue. */
-function shouldServeWarm(warmQueued: number, coldQueued: number, consecutiveWarm: number): boolean {
-  return warmQueued > 0 && (coldQueued === 0 || consecutiveWarm < W);
-}
-
 /** Whether a buyer already holding `mine` waiters can take another when `free` places remain. */
 function passesBuyerFairCap(mine: number, free: number): boolean {
   return mine === 0 || (free >= 2 && mine < 2 * free);
 }
 
-/** How many of `queue`'s waiters are `buyer`'s. */
-function waitersOf(queue: Waiter[], buyer: string): number {
-  let count = 0;
-  for (const waiter of queue) if (waiter.request.buyer === buyer) count += 1;
-  return count;
-}
-
 function normalizeService(service: string | undefined): string {
   return service ? service.trim().toLowerCase() : '';
-}
-
-function serviceWaiters(queue: Waiter[], service: string): number {
-  let count = 0;
-  for (const waiter of queue) if (normalizeService(waiter.request.service) === service) count += 1;
-  return count;
-}
-
-function serviceWaitersOf(queue: Waiter[], buyer: string, service: string): number {
-  let count = 0;
-  for (const waiter of queue) {
-    if (waiter.request.buyer === buyer && normalizeService(waiter.request.service) === service) count += 1;
-  }
-  return count;
 }

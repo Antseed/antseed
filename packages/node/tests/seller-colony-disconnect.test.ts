@@ -89,14 +89,10 @@ describe('colony pool requests when the buyer leaves', () => {
     });
   }
 
-  it('hands other providers the same signal, so a request waiting in a relay\'s lanes is dropped', async () => {
-    const { done, received, close } = serve([]);
+  it('hands other providers no such signal', async () => {
+    const { received } = serve([]);
     await vi.waitFor(() => expect(received).toHaveLength(1));
-    const signal = received[0]!.signal!;
-    expect(signal.aborted).toBe(false);
-    close(ConnectionState.Closed);
-    expect(signal.aborted).toBe(true);
-    await done;
+    expect(received[0]!.signal).toBeUndefined();
   });
 });
 

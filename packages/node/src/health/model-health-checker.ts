@@ -470,15 +470,6 @@ export class ModelHealthChecker {
     const probeStartedAt = Date.now();
     state.lastProbeAt = probeStartedAt;
 
-    const skipIfLaneRefused = (result: { statusCode: number; headers?: Record<string, string> } | null | undefined): boolean => {
-      if (!laneRefusalOf(result)) return false;
-      state.lastProbeAt = previousProbeAt;
-      state.lastStatusCode = 429;
-      state.lastDetail = 'Skipped: the provider is at its working limit';
-      debugLog(`[ModelHealth] ${provider.name}/${service}: ${state.lastDetail}`);
-      return true;
-    };
-
     let outcome: ProbeOutcome;
     let reason: ServiceHealthReason;
     let errorText: string | null = null;
@@ -491,17 +482,17 @@ export class ModelHealthChecker {
         return;
       }
       const request = buildHealthProbeRequest(service, protocol);
-      // A provider whose lanes would refuse the probe at once is at its working limit: the probe would only wait
-      // for a slot a paying buyer needs. No result either way, and recovery backoff is not restarted.
-      if (skipIfLaneRefused(probeProvider.checkRequest?.(request))) {
-        return;
-      }
       const response = await withTimeout(
         probeProvider.handleHealthProbe ? probeProvider.handleHealthProbe(request) : probeProvider.handleRequest(request),
         this._probeTimeoutMs,
         `health probe for ${service} timed out after ${this._probeTimeoutMs}ms`,
       );
-      if (skipIfLaneRefused(response)) {
+      if (laneRefusalOf(response)) {
+        // The provider's own lanes are full: no result either way, and recovery backoff is not restarted.
+        state.lastProbeAt = previousProbeAt;
+        state.lastStatusCode = 429;
+        state.lastDetail = 'Skipped: the provider is at its working limit';
+        debugLog(`[ModelHealth] ${provider.name}/${service}: ${state.lastDetail}`);
         return;
       }
       state.lastStatusCode = response.statusCode;
@@ -909,7 +900,7 @@ export function buildHealthProbeRequest(service: string, protocol: ServiceApiPro
     requestId: `health-${Math.random().toString(36).slice(2, 10)}-${Date.now().toString(36)}`,
     method: 'POST',
     path,
-    headers: { 'content-type': 'application/json', 'x-antseed-service': service },
+    headers: { 'content-type': 'application/json' },
     body: new TextEncoder().encode(JSON.stringify(body)),
   };
 }

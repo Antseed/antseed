@@ -8,10 +8,9 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
-- Sellers (`@antseed/provider-core`, `@antseed/node`, `@antseed/buyer-core`, `@antseed/ant-agent`, `@antseed/provider-openai`, `@antseed/provider-venice-video`): when a seller is at its concurrency limit, requests that continue a prompt it recently answered for the same buyer ("warm") no longer lose their slot to a burst of new ("cold") ones. A request starts at once while the seller and its service have a free slot. At the limit a warm request waits up to 5 seconds, and a cold one up to 3 seconds, or gets a 429 at once when its expected wait is too long. Freed slots alternate between the two while both have requests that can run, and are shared fairly across buyers.
+- Sellers (`@antseed/provider-core`, `@antseed/node`, `@antseed/buyer-core`, `@antseed/ant-agent`, `@antseed/provider-openai`, `@antseed/provider-openai-responses`, `@antseed/provider-claude-oauth`, `@antseed/provider-venice-video`): optional priority lanes, off by default; set `ANTSEED_SELLER_LANES=on` to run them. When a seller with lanes is at its concurrency limit, requests that continue a prompt it recently answered for the same buyer ("warm") no longer lose their slot to a burst of new ("cold") ones. A request starts at once while the seller and its service have a free slot. At the limit a warm request waits up to 5 seconds, and a cold one up to 3 seconds, or gets a 429 at once when its expected wait is too long. Freed slots alternate between the two while both have requests that can run, and are shared fairly across buyers.
   - An upstream 429 or 503 lowers the seller's working limit for a while, only for that service when the seller serves several, and refuses its waiting cold requests.
   - A refusal is a 429 with error code `seller_busy` and an `x-antseed-lane-refusal` header (`warm_full` or `cold_full`). It does not count against the upstream's health or performance. A cold request the seller has no room for is refused before any payment step.
-  - `ANTSEED_SELLER_LANES=off` keeps the plain concurrency limit.
 
 ### Fixed
 
@@ -25,6 +24,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - Sellers (`@antseed/node`): a provider whose load passes its `maxConcurrency` (it counts requests it holds in a queue) no longer fails its signed metadata check; the announced load is kept within 0 and `maxConcurrency`.
+- Sellers (`@antseed/node`): the receipt for a stream that fails midway now covers everything the buyer was sent, not only the final error.
 - Telemetry: buyers started by Antseed Desktop's local gateway now report `buyer_host: desktop`, not `gateway`.
 - Sellers (`@antseed/node`, CLI): a seller settles and closes idle channels it reloaded after a restart. The idle settle (10 minutes) and idle close (12 hours) timers were kept only for buyers that had sent a request since the seller started, so a channel whose buyer never came back after a restart stayed open on-chain with the buyer's reservation locked, and work delivered shortly before the restart was never settled. The seller now also judges idleness from each stored channel's last payment activity, at startup and every minute, so the timeouts hold across restarts; a channel with nothing left to collect is closed at the amount already settled. On its first start with this version, a seller settles and closes its whole backlog of old idle channels, one transaction per channel, and pays the gas; startup doesn't wait for it. Fixes #1509.
 - Sellers and buyers (`@antseed/buyer-core`, through `@antseed/node`, the CLI and the web SDK): one stale receipt check no longer makes a mined transaction count as dropped or replaced, which could fail a seller's channel reserve or close that had landed on chain. It now takes two such checks in a row, about 4 seconds apart, so a real drop is reported about 12 seconds after sending instead of 8.

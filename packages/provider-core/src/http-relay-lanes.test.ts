@@ -1,15 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { SerializedHttpRequest, SerializedHttpResponse } from '@antseed/node';
+import { readdirSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { BaseProvider } from './base-provider.js';
 import {
   LANE_REFUSAL_HEADER as NODE_LANE_REFUSAL_HEADER,
   SELLER_BUSY_CODE as NODE_SELLER_BUSY_CODE,
   buildSellerBusyResponse as nodeBuildSellerBusyResponse,
-  type SerializedHttpRequest,
-  type SerializedHttpResponse,
-} from '@antseed/node';
-import { readdirSync, readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { BaseProvider } from './base-provider.js';
+} from '../../node/src/health/self-health-error.js';
 import { HttpRelay, type RelayConfig } from './http-relay.js';
+import { SseErrorDetector } from './sse-error.js';
 import { LANE_REFUSAL_HEADER, SELLER_BUSY_CODE, promptBoundaries, type SellerLanes } from './seller-lanes.js';
 
 const SERVICE = 'test-model';
@@ -117,18 +117,6 @@ describe('HttpRelay with seller lanes', () => {
       error: { type: 'seller_busy', code: 'seller_busy', message: 'Max concurrency reached' },
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    finish(json(200));
-    await first;
-  });
-
-  it('runs the plain limit when lanes are off', async () => {
-    const { relay, responses, first, finish } = await busyRelay({ lanes: false });
-    expect(lanesOf(relay)).toBeNull();
-    expect(relay.checkRequest(chat('check', 'b'))).toBeNull();
-    await relay.handleRequest(chat('cold', 'b'));
-    const refusal = responses.find((response) => response.requestId === 'cold')!;
-    expect(refusal.statusCode).toBe(429);
-    expect(refusal.headers).toEqual({ 'content-type': 'application/json' });
     finish(json(200));
     await first;
   });
@@ -505,5 +493,134 @@ describe('HttpRelay with seller lanes', () => {
     finish1(json(200));
     finish2(json(200));
     await Promise.all([a1, a2, aQueued]);
+  });
+});
+
+describe('HttpRelay without ANTSEED_SELLER_LANES', () => {
+  const originalFetch = globalThis.fetch;
+  let fetchMock: ReturnType<typeof vi.fn>;
+  let log: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    fetchMock = vi.fn();
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  /** A one-slot relay with the lanes left to the setting. */
+  function relayOf(overrides: Partial<RelayConfig> = {}) {
+    const responses = new Map<string, SerializedHttpResponse>();
+    const relay = new HttpRelay(config({ lanes: undefined, ...overrides }), { onResponse: (response) => { responses.set(response.requestId, response); } });
+    return { relay, responses };
+  }
+  function holdSlot(relay: HttpRelay) {
+    let finish!: (response: Response) => void;
+    fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve; }));
+    const first = relay.handleRequest(chat('busy', 'holder'));
+    return { first, finish: () => finish(json(200)) };
+  }
+
+  for (const setting of [undefined, 'off']) {
+    it(`refuses every request over the limit at once, warm ones too, when the setting is ${setting ?? 'unset'}`, async () => {
+      if (setting) vi.stubEnv('ANTSEED_SELLER_LANES', setting);
+      const { relay, responses } = relayOf();
+      expect(relay.queuesRequests).toBe(false);
+      // Seen before by this buyer: a warm request if the lanes ran.
+      fetchMock.mockResolvedValueOnce(json(200));
+      await relay.handleRequest(chat('seen', 'b'));
+      const { first, finish } = holdSlot(relay);
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+      // The check before payment refuses nothing and does not prepare the request.
+      const prepare = vi.fn((request: SerializedHttpRequest) => request);
+      expect(relay.checkRequest(chat('check', 'c'), prepare)).toBeNull();
+      expect(prepare).not.toHaveBeenCalled();
+
+      vi.useFakeTimers();
+      try {
+        // Nothing waits: the answer is there without any time passing.
+        const refused = relay.handleRequest(chat('again', 'b', 2));
+        expect(responses.get('again')).toEqual({
+          requestId: 'again', statusCode: 429, headers: { 'content-type': 'application/json' },
+          body: new TextEncoder().encode(JSON.stringify({ error: 'Max concurrency reached' })),
+        });
+        await refused;
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+      finish();
+      await first;
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(log.mock.calls.flat().join('\n')).not.toContain('[seller-lanes]');
+    });
+  }
+
+  it('keeps its whole limit after an upstream 429', async () => {
+    const { relay, responses } = relayOf({ maxConcurrency: 4 });
+    for (let i = 0; i < 3; i += 1) {
+      fetchMock.mockResolvedValueOnce(json(429));
+      await relay.handleRequest(chat(`limited-${i}`, 'a'));
+    }
+    const finish: Array<() => void> = [];
+    fetchMock.mockImplementation(() => new Promise<Response>((resolve) => { finish.push(() => resolve(json(200))); }));
+    const running = Array.from({ length: 4 }, (_, i) => relay.handleRequest(chat(`r${i}`, 'a')));
+    await vi.waitFor(() => expect(finish).toHaveLength(4));
+    finish.forEach((done) => done());
+    await Promise.all(running);
+    expect([0, 1, 2, 3].map((i) => responses.get(`r${i}`)!.statusCode)).toEqual([200, 200, 200, 200]);
+  });
+
+  it('serves a request whose buyer already left, as it is billed for it', async () => {
+    const { relay, responses } = relayOf();
+    fetchMock.mockResolvedValueOnce(json(200));
+    await relay.handleRequest(chat('gone', 'a'), AbortSignal.abort());
+    expect(responses.get('gone')!.statusCode).toBe(200);
+  });
+
+  it('picks the backup upstream by the body\'s model, not by the service header', async () => {
+    const { relay, responses } = relayOf({
+      allowedServices: [SERVICE, 'other-model'],
+      fallbackUpstreams: [{ baseUrl: 'https://backup.example.com', services: [SERVICE] }],
+    });
+    const request = chat('r1', 'a');
+    request.headers['x-antseed-service'] = 'other-model';
+    fetchMock.mockResolvedValueOnce(json(500)).mockResolvedValueOnce(json(200));
+    await relay.handleRequest(request);
+    expect(responses.get('r1')!.statusCode).toBe(200);
+    expect(String(fetchMock.mock.calls[1]![0])).toContain('backup.example.com');
+  });
+
+  it('looks for errors in a stream only with the lanes on, and never parses an ordinary token', async () => {
+    const observe = vi.spyOn(SseErrorDetector.prototype, 'observe');
+    const token = '{"choices":[{"delta":{"content":"hi"}}]}';
+    const stream = () => new Response(`data: ${token}\n\n`.repeat(20) + 'data: [DONE]\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    fetchMock.mockResolvedValueOnce(stream());
+    await relayOf().relay.handleRequest(chat('off', 'a'));
+    expect(observe).not.toHaveBeenCalled();
+    vi.stubEnv('ANTSEED_SELLER_LANES', 'on');
+    fetchMock.mockResolvedValueOnce(stream());
+    const parse = vi.spyOn(JSON, 'parse');
+    await relayOf().relay.handleRequest(chat('on', 'a'));
+    expect(observe).toHaveBeenCalled();
+    expect(parse.mock.calls.filter(([raw]) => raw === token)).toEqual([]);
+  });
+
+  it('runs the lanes once the setting is on', async () => {
+    vi.stubEnv('ANTSEED_SELLER_LANES', 'on');
+    const { relay, responses } = relayOf();
+    expect(relay.queuesRequests).toBe(true);
+    const { first, finish } = holdSlot(relay);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    expect(relay.checkRequest(chat('check', 'c'))).toMatchObject({ statusCode: 429, headers: { [LANE_REFUSAL_HEADER]: 'cold_full' } });
+    await relay.handleRequest(chat('cold', 'c'));
+    expect(responses.get('cold')!.headers[LANE_REFUSAL_HEADER]).toBe('cold_full');
+    finish();
+    await first;
   });
 });

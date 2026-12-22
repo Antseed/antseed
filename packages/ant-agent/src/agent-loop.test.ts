@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { sellerLaneRefusalErrorOf } from '@antseed/node';
+import { sellerLaneRefusalErrorOf } from '../../node/src/health/self-health-error.js';
 import type {
   Provider,
   SerializedHttpRequest,

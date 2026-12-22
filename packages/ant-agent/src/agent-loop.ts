@@ -317,11 +317,8 @@ export async function runAgentLoopStream(
     // For Anthropic format: suppress message_start on non-first iterations and
     // message_stop on non-final iterations to maintain one continuous SSE envelope.
     // For all formats: suppress antseed_* tool call events.
-    const hadHeadersBeforeCall = headersSent;
-    let startedWithSuccess = false;
     let streamResponse: SerializedHttpResponse;
     let suppressingChunks = false;
-    let iterationDoneSent = false;
     // Only the first call can be dropped while it waits: a buyer that leaves after it still owes for the answer.
     const signal = i === 0 ? callbacks.signal : undefined;
     const eventBuffer = createSseEventBuffer();
@@ -349,17 +346,13 @@ export async function runAgentLoopStream(
           if (!headersSent) {
             callbacks.onResponseStart(res);
             headersSent = true;
-            startedWithSuccess = res.statusCode < 400;
           }
         },
         onResponseChunk: (chunk) => {
           // Once suppression starts, drop everything of this iteration, including the provider's done chunk.
           if (suppressingChunks) return;
           forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (c) => {
-            if (!suppressingChunks) {
-              if (c.done) iterationDoneSent = true;
-              callbacks.onResponseChunk(c);
-            }
+            if (!suppressingChunks) callbacks.onResponseChunk(c);
           });
         },
       });
@@ -372,9 +365,7 @@ export async function runAgentLoopStream(
         body: encoder.encode(JSON.stringify({ ...body, stream: false })),
       };
       const response = await inner.handleRequest(augReqNonStream, signal);
-      if ((hadHeadersBeforeCall || startedWithSuccess) && response.statusCode >= 400) {
-        throw followUpError(response, 'Agent follow-up');
-      }
+      if (headersSent) throwIfLaneRefused(response);
       let responseBody: Uint8Array = response.body;
       try {
         const parsed = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
@@ -390,33 +381,22 @@ export async function runAgentLoopStream(
       return cleanedResponse;
     }
 
-    // An unsuccessful follow-up after 200 headers were already sent (such as a buffered lane 429)
-    // must propagate to the seller's stream-failure path so the buyer gets an error event and terminal chunk.
-    // On the initial call when no 200 stream started (including held 429s or JSON 4xx errors), return as-is.
-    if (streamResponse.statusCode >= 400) {
-      if (hadHeadersBeforeCall || startedWithSuccess) {
-        throw followUpError(streamResponse, 'Agent tool follow-up');
-      }
-      return streamResponse;
-    }
+    if (headersSent) throwIfLaneRefused(streamResponse);
 
     // Parse the buffered SSE response to check for tool calls
     let responseBody: Record<string, unknown>;
     try {
       responseBody = parseSSEResponse(streamResponse.body, format);
     } catch {
-      if (headersSent && !iterationDoneSent) {
-        callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
-      }
       // Can't parse — treat as done
       return streamResponse;
     }
 
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
-      if (suppressingChunks || (headersSent && !iterationDoneSent)) {
-        // We suppressed chunks (detected internal tool call) or received a non-streaming answer
-        // after headers were already sent. Close the buyer's stream.
+      if (suppressingChunks) {
+        // We suppressed chunks (detected internal tool call) but inspectResponse
+        // resolved as done (e.g. mixed buyer+internal calls). Close the buyer's stream.
         callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
       }
       debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls)`);
@@ -448,55 +428,29 @@ export async function runAgentLoopStream(
     if (format === 'openai-responses' && messageStartSent && eventHasResponseCreated(event)) return;
     callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(event), done: false });
   };
-  const hadHeadersBeforeFinal = headersSent;
-  let finalStartedWithSuccess = false;
-  let finalDoneSent = false;
   const finalResponse = await inner.handleRequestStream!(finalReq, {
     onResponseStart: (res) => {
       if (!headersSent) {
         callbacks.onResponseStart(res);
-        headersSent = true;
-        finalStartedWithSuccess = res.statusCode < 400;
       }
     },
     onResponseChunk: (chunk) => {
-      forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => {
-        if (c.done) finalDoneSent = true;
-        callbacks.onResponseChunk(c);
-      });
+      forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { callbacks.onResponseChunk(c); });
     },
   });
-  if (finalResponse.statusCode >= 400) {
-    if (hadHeadersBeforeFinal || finalStartedWithSuccess) {
-      throw followUpError(finalResponse, 'Agent final follow-up');
-    }
-    return finalResponse;
-  }
-  if (headersSent && !finalDoneSent) {
-    callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
-  }
+  if (headersSent) throwIfLaneRefused(finalResponse);
   return finalResponse;
 }
 
-type LaneRefusal = 'warm_full' | 'cold_full';
-
-/** Local lane-refusal lookup matching `@antseed/node` without requiring new runtime exports across its peer range. */
-function laneRefusalOfResponse(response: SerializedHttpResponse): LaneRefusal | null {
-  if (response.statusCode !== 429) return null;
-  for (const [name, value] of Object.entries(response.headers ?? {})) {
-    if (name.toLowerCase() !== 'x-antseed-lane-refusal') continue;
-    const lane = value.trim().toLowerCase();
-    return lane === 'warm_full' || lane === 'cold_full' ? lane : null;
-  }
-  return null;
-}
-
-/** Matches `@antseed/node`'s `sellerLaneRefusalErrorOf` by `name` + `laneRefusal` without hard runtime imports. */
-function followUpError(response: SerializedHttpResponse, label: string): Error {
-  const lane = laneRefusalOfResponse(response);
-  if (!lane) return new Error(`${label} failed with HTTP ${response.statusCode}`);
-  const err = new Error(`${label} refused by seller lane (${lane})`) as Error & { laneRefusal: LaneRefusal };
-  err.name = 'SellerLaneRefusalError';
-  err.laneRefusal = lane;
-  return err;
+/**
+ * After a 200 already started, a follow-up call the seller's own lanes refuse has no answer to send: this error makes
+ * the seller end the stream without counting it against the upstream. `@antseed/node` knows it by name
+ * (`sellerLaneRefusalErrorOf`), so this package needs no runtime import of it.
+ */
+function throwIfLaneRefused(response: SerializedHttpResponse): void {
+  if (response.statusCode !== 429) return;
+  const lane = Object.entries(response.headers ?? {})
+    .find(([name]) => name.toLowerCase() === 'x-antseed-lane-refusal')?.[1].trim().toLowerCase();
+  if (lane !== 'warm_full' && lane !== 'cold_full') return;
+  throw Object.assign(new Error(`Agent follow-up refused by seller lane (${lane})`), { name: 'SellerLaneRefusalError', laneRefusal: lane });
 }

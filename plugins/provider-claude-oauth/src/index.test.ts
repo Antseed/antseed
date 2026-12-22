@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, onTestFinished } from 'vitest';
 import plugin from './index.js';
 
 describe('provider-claude-oauth plugin manifest', () => {
@@ -191,6 +191,8 @@ describe('Claude Code identity system prompt', () => {
   });
 
   it('checks a request before payment with the identity added, so a warm follow-up is not refused', async () => {
+    vi.stubEnv('ANTSEED_SELLER_LANES', 'on');
+    onTestFinished(() => { vi.unstubAllEnvs(); });
     const fetchMock = vi.fn().mockResolvedValueOnce(new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }));
     vi.stubGlobal('fetch', fetchMock);
     const provider = plugin.createProvider({ CLAUDE_ACCESS_TOKEN: 'test-access-token', ANTSEED_MAX_CONCURRENCY: '1' });

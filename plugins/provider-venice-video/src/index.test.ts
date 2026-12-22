@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi, onTestFinished } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -687,6 +687,8 @@ it('refuses reference videos before payment unless the service prices them', asy
 });
 
 it('refuses a create the busy relay would refuse before payment, after the checks of its options', async () => {
+  vi.stubEnv('ANTSEED_SELLER_LANES', 'on');
+  onTestFinished(() => { vi.unstubAllEnvs(); });
   let finish!: (response: Response) => void;
   const fetchMock = vi.fn().mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve; }));
   vi.stubGlobal('fetch', fetchMock);
@@ -711,6 +713,8 @@ it('refuses a create the busy relay would refuse before payment, after the check
 });
 
 it('forwards the disconnect signal through buffered handleRequest to cancel a queued create', async () => {
+  vi.stubEnv('ANTSEED_SELLER_LANES', 'on');
+  onTestFinished(() => { vi.unstubAllEnvs(); });
   let f1!: (response: Response) => void;
   let f2!: (response: Response) => void;
   const fetchMock = vi.fn()

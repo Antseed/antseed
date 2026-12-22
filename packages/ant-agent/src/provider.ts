@@ -36,6 +36,7 @@ export class AntAgentProvider implements Provider {
   get serviceUnitBillingModels() { return this._inner.serviceUnitBillingModels; }
   get serviceCapabilities() { return this._inner.serviceCapabilities; }
   getCapacity() { return this._inner.getCapacity(); }
+  get queuesRequests() { return this._inner.queuesRequests; }
   async init() { return this._inner.init?.(); }
 
   /**

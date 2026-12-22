@@ -73,8 +73,13 @@ export interface Provider {
   maxConcurrency: number;
 
   /**
-   * Handle an incoming inference request and return the response.
-   * An optional `signal` aborts while the request is waiting in local admission before upstream work starts.
+   * True while requests can wait in a queue of the provider's own. The seller then passes a `signal` that aborts when
+   * the buyer leaves, only to drop a request that still waits: one that started is finished and billed.
+   */
+  readonly queuesRequests?: boolean;
+
+  /**
+   * Handle an incoming inference request and return the response. For `signal`, see `queuesRequests`.
    */
   handleRequest(req: SerializedHttpRequest, signal?: AbortSignal): Promise<SerializedHttpResponse>;
 
@@ -233,6 +238,7 @@ export interface ProviderRequestRefusal {
 }
 
 export interface ProviderStreamCallbacks {
+  /** The buyer left. Outside colony pools and video downloads it may only drop a request whose upstream call has not started. */
   signal?: AbortSignal;
   onResponseStart: (response: SerializedHttpResponse) => void;
   onResponseChunk: (chunk: SerializedHttpResponseChunk) => void | Promise<void>;
