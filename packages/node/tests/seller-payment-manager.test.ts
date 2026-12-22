@@ -4274,6 +4274,24 @@ describe('SellerPaymentManager', () => {
         expect(close.mock.calls.map((call) => call.slice(1))).toEqual([[channelId, 600_000n, auth.metadata, auth.spendingAuthSig]]);
       });
 
+      it('closes at the higher close auth of a buyer that disconnects while the deposit is read for it', async () => {
+        const channelId = makeChannelId(69);
+        const { mgr, onChain, getSession, close } = await restartWithIdleChannel(channelId, 0, {
+          seed: { authMax: '500000', tokensDelivered: '600000' },
+        });
+        let answer!: () => void;
+        getSession.mockImplementationOnce(() => new Promise((resolve) => { answer = () => resolve(onChain()); }));
+        const auth = await signAuth(channelId, 600_000n);
+        const closing = mgr.handleCloseChannelRequest(buyerIdentity.peerId, { version: 1, ...auth }, mux);
+        await vi.waitFor(() => expect(answer).toBeDefined());
+
+        mgr.onBuyerDisconnect(buyerIdentity.peerId);
+        answer();
+
+        expect(await closing).toMatchObject({ status: 'closed', finalAmount: '600000' });
+        expect(close.mock.calls.map((call) => call.slice(1))).toEqual([[channelId, 600_000n, auth.metadata, auth.spendingAuthSig]]);
+      });
+
       it('leaves the close to a returning buyer that is asked for its latest signature', async () => {
         const channelId = makeChannelId(63);
         const { mgr, settle, close } = await restartWithIdleChannel(channelId, 13 * HOUR, {

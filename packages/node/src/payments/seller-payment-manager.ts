@@ -3044,9 +3044,10 @@ export class SellerPaymentManager {
 
     const settleOnDisconnect = this._config.settleOnDisconnect ?? true;
 
-    // A request still being served has yet to record its spend on this channel:
+    // A request still being served has yet to record its spend on this channel,
+    // and a higher signature may still be on its way into it (_closeMustWait):
     // keep it, and let the timeout checker close it once that is done.
-    if (settleOnDisconnect && !this.hasInFlightRequests(buyerPeerId)) {
+    if (settleOnDisconnect && !this.hasInFlightRequests(buyerPeerId) && !this._closeMustWait(buyerPeerId, session.sessionId)) {
       const accepted = this._acceptedCumulative.get(session.sessionId) ?? 0n;
       if (accepted > 0n) {
         debugLog(`[SellerPayment] Buyer ${buyerPeerId.slice(0, 12)}... disconnected — closing channel immediately`);
