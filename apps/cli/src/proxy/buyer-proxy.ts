@@ -1255,6 +1255,9 @@ export function parsePersistedPeers(
     const displayName = sanitizePeerDisplayName(entry.displayName)
     if (displayName) peer.displayName = displayName
     if (typeof entry.publicAddress === 'string') peer.publicAddress = entry.publicAddress
+    if (typeof entry.discoveryAddress === 'string' && entry.discoveryAddress.length > 0) {
+      peer.discoveryAddress = entry.discoveryAddress
+    }
     if (entry.providerPricing && typeof entry.providerPricing === 'object') {
       peer.providerPricing = entry.providerPricing as PeerInfo['providerPricing']
     }
@@ -3231,6 +3234,8 @@ export class BuyerProxy {
       for (const field of PEER_CATALOG_FIELDS) {
         if (peer[field] === undefined) delete mergedPeer[field]
       }
+      // Fresh observations are authoritative for discoveryAddress so a retired fallback endpoint is cleared.
+      if (peer.discoveryAddress === undefined) delete mergedPeer.discoveryAddress
       if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) {
         mergedPeer.lastReachedAt = prev.lastReachedAt
       }
@@ -3282,6 +3287,7 @@ export class BuyerProxy {
         peerId: p.peerId,
         displayName: p.displayName ?? null,
         publicAddress: p.publicAddress ?? null,
+        discoveryAddress: p.discoveryAddress ?? null,
         providers: p.providers,
         capabilities: p.capabilities ?? p.metadata?.capabilities ?? [],
         services,

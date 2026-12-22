@@ -5640,6 +5640,124 @@ test('parsePersistedPeers preserves provider metadata so routing filters still w
   assert.equal(result.candidatePeers.length, 1)
   assert.equal(result.candidatePeers[0]?.peerId, validPeerId)
   assert.equal(result.routePlanByPeerId.get(validPeerId)?.provider, 'claude-oauth')
+  // Older persisted entries without discoveryAddress stay cleanly readable.
+  assert.equal(peer!.discoveryAddress, undefined)
+})
+
+test('buyer peer cache round-trips discoveryAddress so warm-cache routing retains DHT fallback before discovery completes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'buyer-proxy-discovery-fallback-'))
+  const stateFile = join(dir, 'buyer.state.json')
+  try {
+    const cachedPeer: PeerInfo = {
+      ...makePeer('a', ['openai']),
+      publicAddress: 'split-horizon.seller.example:6882',
+      discoveryAddress: '34.134.97.133:6882',
+      lastSeen: Date.now(),
+      providerPricing: {
+        openai: {
+          defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          services: { 'gpt-4o': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+        },
+      },
+      providerServiceApiProtocols: {
+        openai: { services: { 'gpt-4o': ['openai-chat-completions'] } },
+      },
+    }
+    const writer = new BuyerProxy({ port: 0, dataDir: dir, node: { router: permissiveRouter() } as any })
+    ;(writer as any)._cachedPeers = [cachedPeer]
+    const patch = (writer as any)._peersStatePatch() as Record<string, unknown>
+    await writeFile(stateFile, JSON.stringify(patch))
+
+    const routedPeers: PeerInfo[] = []
+    const handleSend = async (peer: PeerInfo, request: SerializedHttpRequest): Promise<SerializedHttpResponse> => {
+      routedPeers.push(peer)
+      assert.equal(peer.publicAddress, 'split-horizon.seller.example:6882')
+      assert.equal(peer.discoveryAddress, '34.134.97.133:6882')
+      return {
+        requestId: request.requestId,
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: Buffer.from(JSON.stringify({ id: 'chatcmpl-fallback', choices: [] })),
+      }
+    }
+    const restarted = new BuyerProxy({
+      port: 0,
+      dataDir: dir,
+      node: {
+        router: permissiveRouter(),
+        discoverPeers: () => new Promise(() => {}),
+        sendRequest: handleSend,
+        sendRequestStream: handleSend,
+      } as any,
+    })
+    ;(restarted as any)._startedAtMs = Date.now()
+    ;(restarted as any)._initialDiscoveryPending = true
+    ;(restarted as any)._getPeers = async () => {
+      throw new Error('should route from hydrated cache while initial discovery is running')
+    }
+    assert.equal((restarted as any)._initialDiscoveryRunning(), true)
+
+    await (restarted as any)._hydratePeersFromStateFile()
+    const hydratedPeers = (restarted as any)._cachedPeers as PeerInfo[]
+    assert.equal(hydratedPeers.length, 1)
+    assert.equal(hydratedPeers[0]!.publicAddress, 'split-horizon.seller.example:6882')
+    assert.equal(hydratedPeers[0]!.discoveryAddress, '34.134.97.133:6882')
+
+    const response = await invokeProxy(
+      restarted,
+      makeProxyRequest({
+        path: '/v1/chat/completions',
+        body: { model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }] },
+      }),
+    )
+    assert.equal(response.statusCode, 200)
+    assert.equal(routedPeers.length, 1)
+    assert.equal(routedPeers[0]!.discoveryAddress, '34.134.97.133:6882')
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 })
+  }
+})
+
+test('_replacePeers makes fresh observations authoritative for discoveryAddress including when absent', async () => {
+  const peerWithFallback: PeerInfo = {
+    ...makePeer('a', ['openai']),
+    publicAddress: 'split-horizon.seller.example:6882',
+    discoveryAddress: '34.134.97.133:6882',
+    lastSeen: Date.now() - 5_000,
+    lastReachedAt: Date.now() - 1_000,
+  }
+  const proxy = makeBuyerProxyWithPeers([peerWithFallback], [peerWithFallback])
+  ;(proxy as any)._cachedPeers = [peerWithFallback]
+  ;(proxy as any)._mergeStateFile = async () => true
+
+  // Fresh observation with a rotated fallback updates discoveryAddress while preserving lastReachedAt.
+  const rotatedFallback: PeerInfo = {
+    ...makePeer('a', ['openai']),
+    publicAddress: 'split-horizon.seller.example:6882',
+    discoveryAddress: '34.134.97.200:6882',
+    lastSeen: Date.now(),
+  }
+  ;(proxy as any)._replacePeers([rotatedFallback])
+  let cached = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
+  assert.equal(cached.discoveryAddress, '34.134.97.200:6882')
+  assert.equal(cached.lastReachedAt, peerWithFallback.lastReachedAt)
+
+  // Fresh observation converging to a single endpoint omits discoveryAddress; the retired fallback must be cleared.
+  const singleEndpoint: PeerInfo = {
+    ...makePeer('a', ['openai']),
+    publicAddress: '34.134.97.200:6882',
+    lastSeen: Date.now() + 1_000,
+  }
+  ;(proxy as any)._replacePeers([singleEndpoint])
+  cached = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
+  assert.equal(cached.publicAddress, '34.134.97.200:6882')
+  assert.equal(cached.discoveryAddress, undefined)
+  assert.equal('discoveryAddress' in cached, false)
+  assert.equal(cached.lastReachedAt, peerWithFallback.lastReachedAt)
+  if ((proxy as any)._peerStatePersistTimer) {
+    clearTimeout((proxy as any)._peerStatePersistTimer)
+    ;(proxy as any)._peerStatePersistTimer = null
+  }
 })
 
 test('parsePersistedPeers re-derives the trust score from persisted on-chain signals', () => {
