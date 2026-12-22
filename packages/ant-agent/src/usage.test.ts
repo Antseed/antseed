@@ -307,23 +307,33 @@ describe('agent loop usage of a complete answer', () => {
 
   it('keeps what else the upstream reports, but no token count that covers the last call only', async () => {
     const answer = chatSse(true, {
-      ...CHAT, input_tokens: 1000, citation_tokens: 3, service_tier: 'default', completion_tokens_details: { reasoning_tokens: 5, tier: 'high' },
-      prompt_tokens_details: { audio_tokens: 7, cached_tokens: 600, cache_write_tokens: 300, tier: 'low' }, prompt_cache_hit_tokens: 600,
+      ...CHAT, input_tokens: 1000, citation_tokens: 3, estimated: false, service_tier: 'default', completion_tokens_details: { reasoning_tokens: 5, tier: 'high', estimated: true },
+      prompt_tokens_details: { audio_tokens: 7, cached_tokens: 600, cache_write_tokens: 300, cache_tier: 'low' }, prompt_cache_hit_tokens: 600,
     });
     const { text } = await stream(scriptedProvider([chatSse(false, CHAT), answer]), 'chat');
     expect(JSON.parse(text.split('\n\n').at(-3)!.slice(6)).usage).toEqual({
-      service_tier: 'default', completion_tokens_details: { tier: 'high' },
-      prompt_tokens: 2000, completion_tokens: 40, total_tokens: 2040, prompt_tokens_details: { cached_tokens: 600, tier: 'low' },
+      service_tier: 'default', completion_tokens_details: { tier: 'high', estimated: true },
+      prompt_tokens: 2000, completion_tokens: 40, total_tokens: 2040, prompt_tokens_details: { cached_tokens: 600, cache_tier: 'low' },
     });
   });
 
-  it.each(['anthropic', 'chat', 'responses'] as const)('a tool round with CR line endings is counted, and no byte of it changes (%s)', async (format) => {
-    const [first, ...rest] = STREAMS[format];
-    const { received, text } = await stream(scriptedProvider([first!.replaceAll('\n', '\r'), ...rest], { chunkBytes: 37 }), format);
-    expect(cost(received, format)).toBe(TOTAL_COST);
-    const { text: sameInLf } = await stream(scriptedProvider(STREAMS[format]), format);
-    expect(text.replaceAll('\r', '\n')).toBe(sameInLf);
-    expect(text.includes('\r')).toBe(true);
+  // The reader buyer and seller bill by ends a line at LF only, so it can't see events in bare CR. Both must find the
+  // total, whichever version they run: that reader, and one that ends a line at CR too, as the SSE standard says.
+  const CR_LOOPS = (['anthropic', 'chat', 'responses'] as const).flatMap((format) => [[true, true, true], [true, true, false], [false, false, true]].map((inCr) => [format, inCr] as const));
+  it.each(CR_LOOPS)('%s calls in bare CR (%j) cost every call for a reader of LF lines and of CR lines', async (format, inCr) => {
+    const bodies = STREAMS[format].map((body, call) => (inCr[call] ? body.replaceAll('\n', '\r') : body));
+    const { received, text, ends, returned } = await stream(scriptedProvider(bodies, { chunkBytes: 37 }), format);
+    const readable = text.split('\n').map((line) => line.trim()).filter((line) => /^data:.*\}$/.test(line) && !line.includes('\r')).join('\n\n');
+    for (const bytes of [received, encoder.encode(readable), encoder.encode(text.replace(/\r\n?/g, '\n'))]) expect(cost(bytes, format)).toBe(TOTAL_COST);
+    expect(text).toContain(ANSWER);
+    expect(ends).toBe(1);
+    expect(decoder.decode(returned)).toBe(text);
+  });
+
+  it('an answer in bare CR that mixes a buyer tool with an agent tool costs every call', async () => {
+    const calls = [chatSse(false, CHAT), mixedChat(false, 'end')].map((body) => body.replaceAll('\n', '\r'));
+    const { received, text } = await stream(scriptedProvider(calls), 'chat');
+    for (const bytes of [received, encoder.encode(text.replace(/\r\n?/g, '\n'))]) expect(cost(bytes, 'chat')).toBe(CHAT_COST);
   });
 
   it.each([['with', 5], ['without', 4]])('chat usage that comes before the finish chunk is totalled (%s [DONE])', async (_name, count) => {

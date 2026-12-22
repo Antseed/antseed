@@ -15,6 +15,9 @@ const isObject = (value: unknown): value is Json => typeof value === 'object' &&
 
 const parseObject = (body: Uint8Array | string): Json | undefined => parseJsonObject(body) ?? undefined;
 
+/** `text` with every bare CR turned into LF: the reader buyer and seller bill by ends a line at LF only. */
+const inLf = (text: string): string => text.replace(/\r(?!\n)/g, '\n');
+
 /** The values of an SSE event's `data:` or `event:` lines. */
 const fields = (event: string, name: 'data' | 'event'): string[] =>
   [...event.matchAll(/^(data|event):([^\r\n]*)/gm)].filter((line) => line[1] === name).map((line) => line[2]!.trim());
@@ -69,9 +72,9 @@ function completedCall({ statusCode, body }: SerializedHttpResponse, format: Req
 const usageHolder = (payload: Json | undefined): (Json & { usage: Json }) | undefined =>
   [payload, payload?.response, payload?.message].filter(isObject).find((part): part is Json & { usage: Json } => isObject(part.usage));
 
-/** `total` as the format's own usage. What else `reported` said stays, except token counts at any depth: they cover one call only. */
+/** `total` as the format's own usage. What else `reported` said stays, except token counts at any depth, which cover one call only. */
 function usageOf({ fresh, written, cached, output }: Tokens, format: RequestFormat, reported: Json = {}): Json {
-  const kept = JSON.parse(JSON.stringify(reported, (key, value: unknown) => (/_tokens$|cache|^estimated$/.test(key) ? undefined : value))) as Record<string, Json | undefined>;
+  const kept = JSON.parse(JSON.stringify({ ...reported, estimated: undefined }, (key, value: unknown) => (/_tokens$|^cache_creation$/.test(key) ? undefined : value))) as Record<string, Json | undefined>;
   const input = fresh + cached;
   return {
     ...kept,
@@ -110,7 +113,7 @@ export class LoopUsage {
     this._sum = undefined;
     const payloads = sum && completedCall(response, this._format);
     if (!payloads) return;
-    const { usage, estimated } = usageForBilling(requestBody, response);
+    const { usage, estimated } = usageForBilling(requestBody, { ...response, body: encoder.encode(inLf(decoder.decode(response.body))) });
     if (estimated || (usage.inputTokens <= 0 && usage.outputTokens <= 0)) return;
     // Messages itemises cache writes, billed as fresh input. Their count is in the report that the billed input comes from.
     const report = (this._format === 'anthropic' ? payloads : []).map((payload) => usageHolder(payload)?.usage).filter(isObject)
@@ -176,22 +179,28 @@ export class AnswerEnd {
     else this._send(chunk);
   }
 
+  /** Send the event with the total in lines that end in LF, apart from what was sent before, so that every reader finds it. */
+  private _sendTotal(event: string): void {
+    const before = this.sent.filter((data) => data.length > 0).pop();
+    const gap = before && before.at(-1) !== 10 ? '\n\n' : '';
+    this._send({ requestId: this._requestId, data: encoder.encode(gap + inLf(event)), done: false });
+  }
+
   /** Send what is held, with `total` in its last usage report or else in an event of its own, unless held data can't be read. */
   release(total?: Tokens, report?: Json): void {
     const held = this._held.splice(0);
-    if (total && report && held.every(({ isReadable }) => isReadable)) {
-      const last = held.filter(({ payload }) => usageHolder(payload)).pop();
-      const holder = usageHolder(last?.payload);
-      if (last && holder) {
+    const adds = total && report && held.every(({ isReadable }) => isReadable);
+    const last = adds ? held.filter(({ payload }) => usageHolder(payload)).pop() : undefined;
+    if (adds && !last) this._sendTotal(usageEvent(total, this._format, report));
+    for (const each of held) {
+      const holder = each === last ? usageHolder(each.payload) : undefined;
+      if (total && holder) {
         holder.usage = usageOf(total, this._format, holder.usage);
-        // One data line takes the place of the event's data lines. Its other lines and its line endings stay.
-        const event = decoder.decode(last.chunk.data);
+        // One data line takes the place of the event's data lines. Its other lines stay.
+        const event = decoder.decode(each.chunk.data);
         const first = event.search(/^data:/m);
-        last.chunk.data = encoder.encode(event.replace(/^data:[^\r\n]*(\r\n|\r|\n)/gm, (_line, eol: string, at: number) => (at === first ? `data: ${JSON.stringify(last.payload)}${eol}` : '')));
-      } else {
-        this._send({ requestId: this._requestId, data: encoder.encode(usageEvent(total, this._format, report)), done: false });
-      }
+        this._sendTotal(event.replace(/^data:[^\r\n]*(\r\n|\r|\n)/gm, (_line, eol: string, at: number) => (at === first ? `data: ${JSON.stringify(each.payload)}${eol}` : '')));
+      } else this._send(each.chunk);
     }
-    for (const { chunk } of held) this._send(chunk);
   }
 }
