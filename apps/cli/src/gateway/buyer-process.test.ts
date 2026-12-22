@@ -4,9 +4,11 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
+import { text } from 'node:stream/consumers'
 import { test } from 'node:test'
 import type { ChildProcess } from 'node:child_process'
 import { FileIdentityStore } from '@antseed/node'
+import { TELEMETRY_HOST_ENV } from '@antseed/telemetry'
 import { BUYER_RESTART_EXIT_CODE, BUYER_SHUTDOWN_DEADLINE_MS } from '../proxy/buyer-proxy.js'
 import { BUYER_STOP_TIMEOUT_MS, GatewayBuyer, spawnCliBuyer, superviseAttachedBuyer, watchAttachedBuyer } from './buyer-process.js'
 
@@ -141,6 +143,20 @@ test('hands the wallet passphrase to the buyer on stdin, not in its environment'
     assert.deepEqual(JSON.parse(output), { inEnv: false, unlocked: passphrase })
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the buyer keeps the desktop as its telemetry host, and is hosted by the gateway otherwise', async (t) => {
+  const before = process.env[TELEMETRY_HOST_ENV]
+  t.after(() => {
+    if (before === undefined) delete process.env[TELEMETRY_HOST_ENV]
+    else process.env[TELEMETRY_HOST_ENV] = before
+  })
+  for (const [inherited, expected] of [['desktop', 'desktop'], ['nope', 'gateway'], [undefined, 'gateway']] as const) {
+    if (inherited === undefined) delete process.env[TELEMETRY_HOST_ENV]
+    else process.env[TELEMETRY_HOST_ENV] = inherited
+    const child = spawnCliBuyer([], ['-p', `process.env.${TELEMETRY_HOST_ENV}`])
+    assert.equal((await text(child.stdout!)).trimEnd(), expected)
   }
 })
 
