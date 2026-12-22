@@ -137,6 +137,14 @@ change no points. Do them in this order:
    (including enough distinct reports to confirm any live V1 `DIFF`s), and verify coverage on
    `verificationRegistry.agentMultipliers(agentId)`. Removing V1 before V2 has replacement verdicts
    drops live V1 penalties and bonuses on new settlements until V2 audits land.
+
+   **Before step 4, buyers must be able to follow the swap:**
+   - A CLI and Node release with the generated V2 addresses is published, and a desktop release that runs that CLI.
+   - A buyer on that release with its default configuration reads V1 before the swap. Its debug log says
+     `Verification signals initialized (v1=true v2=true)`, and there is no warning that the switch cannot be checked.
+   - Buyers have had time to update. **A buyer on an older version keeps reading V1 after the swap:** it never checks
+     whether the V1 policy is still registered, so it applies V1 verdicts and the V1 multiplier until those verdicts
+     expire, sees no V2 verdict, and has no verdicts at all after that.
 4. **Points policy registry owner and verification owner (final cutover):** once V2 has replacement
    verdicts for live services, switch the points policy over without a gap or overlap, **and preserve
    modifier order** so any trailing last-only modifier (such as `AntseedStakeBackedUsagePolicy`, which
