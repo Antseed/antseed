@@ -3815,50 +3815,91 @@ describe('SellerPaymentManager', () => {
       expect(store.getChannel(channelId)?.latestReserveAuthSig).toBeNull();
     });
 
-    it('asks the buyer of a channel restored past its deposit for 60 seconds, then closes it', async () => {
-      vi.useFakeTimers({ toFake: ['Date'] });
-      try {
-        const channelId = makeChannelId(170);
+    describe('a channel restored with a top-up that expired', () => {
+      const deposit = 2_000_000n;
+
+      beforeEach(() => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+      });
+
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      /** The channel as stored, with work past its deposit unless `opts` says otherwise, and a seller started over it. */
+      function restartOver(channelId: string, opts: Partial<StoredChannel> = {}) {
         seedChannel(store, channelId, buyerIdentity, sellerIdentity, {
-          authMax: '1000000', tokensDelivered: '2100000', previousConsumption: '2000000',
+          authMax: '1000000', tokensDelivered: '2100000', previousConsumption: deposit.toString(),
           reserveMaxAmount: '4000000', latestReserveAuthSig: '0xreserve', latestReserveDeadline: Math.floor(Date.now() / 1000) - 1,
+          ...opts,
         });
         const mgr = makeFreshManager();
-        vi.spyOn(mgr.channelsClient, 'getSession').mockResolvedValue(makeOnChainChannel(buyerIdentity, sellerIdentity, { deposit: 2_000_000n, settled: 0n }));
+        const getSession = vi.spyOn(mgr.channelsClient, 'getSession').mockResolvedValue(makeOnChainChannel(buyerIdentity, sellerIdentity, { deposit, settled: 0n }));
+        return { mgr, getSession };
+      }
+
+      it('asks the buyer for 60 seconds, then closes', async () => {
+        const channelId = makeChannelId(170);
+        const { mgr } = restartOver(channelId);
         const close = vi.spyOn(mgr, 'closeSessionWhenIdle').mockResolvedValue();
         await mgr.validateHydratedChannels();
-        const ask = () => mgr.askAfterRestart(channelId, 2_000_000n);
 
-        // Of the requests that ask at once, one asks for the deposit; it is asked for again 5 seconds later.
-        expect([ask(), ask(), ask()]).toEqual([2_000_000n, 1_000_000n, 1_000_000n]);
-        vi.setSystemTime(Date.now() + 5_000);
-        expect(ask()).toBe(2_000_000n);
-        vi.setSystemTime(Date.now() + 54_999);
+        expect(mgr.askAfterRestart(channelId)).toBe(true);
+        vi.setSystemTime(Date.now() + 59_999);
+        expect(mgr.askAfterRestart(channelId)).toBe(true);
         await mgr.checkTimeouts();
         expect(close).not.toHaveBeenCalled();
 
         vi.setSystemTime(Date.now() + 1);
-        expect(ask()).toBeNull();
+        expect(mgr.askAfterRestart(channelId)).toBe(false);
         await mgr.checkTimeouts();
         expect(close).toHaveBeenCalledOnce();
-      } finally {
-        vi.useRealTimers();
-      }
-    });
-
-    it('does not ask for work that passes the deposit only after the restart', async () => {
-      const channelId = makeChannelId(171);
-      seedChannel(store, channelId, buyerIdentity, sellerIdentity, {
-        authMax: '1900000', tokensDelivered: '1900000', previousConsumption: '2000000',
-        reserveMaxAmount: '4000000', latestReserveAuthSig: '0xreserve', latestReserveDeadline: Math.floor(Date.now() / 1000) - 1,
       });
-      const mgr = makeFreshManager();
-      vi.spyOn(mgr.channelsClient, 'getSession').mockResolvedValue(makeOnChainChannel(buyerIdentity, sellerIdentity, { deposit: 2_000_000n, settled: 0n }));
-      await mgr.validateHydratedChannels();
 
-      mgr.recordSpend(channelId, 200_000n);
+      it('does not ask for work that passes the deposit only after the restart', async () => {
+        const channelId = makeChannelId(171);
+        const { mgr } = restartOver(channelId, { tokensDelivered: '1900000' });
+        await mgr.validateHydratedChannels();
 
-      expect(mgr.askAfterRestart(channelId, 2_000_000n)).toBeNull();
+        mgr.recordSpend(channelId, 200_000n);
+
+        expect(mgr.askAfterRestart(channelId)).toBe(false);
+      });
+
+      it('does not ask once a chain read shows the buyer asked to close', async () => {
+        const closing = makeOnChainChannel(buyerIdentity, sellerIdentity, { deposit, settled: 0n, closeRequestedAt: 1n });
+        // The startup read fails, and the check that restores the channel later sees the pending close.
+        const deferredId = makeChannelId(172);
+        const deferred = restartOver(deferredId);
+        deferred.getSession.mockRejectedValueOnce(new Error('rpc timeout')).mockResolvedValue(closing);
+        await deferred.mgr.validateHydratedChannels();
+        await deferred.mgr.checkTimeouts();
+        expect(deferred.mgr.askAfterRestart(deferredId)).toBe(false);
+
+        // The buyer is already being asked when a request's read of the deposit sees it.
+        const askedId = makeChannelId(173);
+        store.updateChannelStatus(deferredId, CHANNEL_STATUS.SETTLED);
+        const asked = restartOver(askedId);
+        await asked.mgr.validateHydratedChannels();
+        expect(asked.mgr.askAfterRestart(askedId)).toBe(true);
+        asked.getSession.mockResolvedValue(closing);
+        await asked.mgr.refreshReserveMaxFromChain(askedId);
+        expect(asked.mgr.askAfterRestart(askedId)).toBe(false);
+      });
+
+      it('still releases a reserve nothing was signed for once its deadline passes', async () => {
+        const channelId = makeChannelId(174);
+        const { mgr } = restartOver(channelId, { authMax: '0', latestBuyerSig: null, latestSpendingAuthSig: null });
+        const close = vi.spyOn(mgr.channelsClient, 'close').mockResolvedValue('0xclose');
+        await mgr.validateHydratedChannels();
+        expect(mgr.askAfterRestart(channelId)).toBe(true);
+
+        // Past the ask and past the channel's deadline.
+        vi.setSystemTime(Date.now() + 3_601_000);
+        await mgr.checkTimeouts();
+
+        expect(close.mock.calls.map((call) => call.slice(1))).toEqual([[channelId, 0n, '0x', '0x']]);
+      });
     });
 
     it('blocks and closes the channel when a resubmitted top-up is rejected', async () => {

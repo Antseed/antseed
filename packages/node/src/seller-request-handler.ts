@@ -1007,10 +1007,10 @@ export class SellerRequestHandler {
             // check also returns target=spent: it is a hard stop before routing
             // work that cannot fit inside the currently locked reserve.
             // A restarted seller asks before it closes (askAfterRestart).
-            const restartAsk = isBlocked ? null : spm.askAfterRestart(session.sessionId, reserveMax);
-            const target = restartAsk ?? spent;
+            const askAgain = !isBlocked && spm.askAfterRestart(session.sessionId);
+            const target = askAgain ? reserveMax : spent;
             const isAlreadyExhausted = reserveMax > 0n && (accepted >= reserveMax || target > reserveMax);
-            const isFullyExhausted = restartAsk == null && (isBlocked || estimatedCostExceedsLockedReserve || isAlreadyExhausted);
+            const isFullyExhausted = !askAgain && (isBlocked || estimatedCostExceedsLockedReserve || isAlreadyExhausted);
             const requirements = {
               ...baseRequirements,
               requiredCumulativeAmount: target.toString(),

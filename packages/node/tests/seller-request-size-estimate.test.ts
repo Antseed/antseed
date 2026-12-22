@@ -70,7 +70,7 @@ function paymentManager(reserveMax: bigint) {
     // No top-up is mining: the reserve is what it is.
     isTopUpRunning: () => false,
     isTopUpPendingFor: () => false,
-    askAfterRestart: () => null,
+    askAfterRestart: () => false,
     waitForTopUp: async () => false,
     refreshReserveMaxFromChain: async () => reserveMax,
     getPaymentRequirements: () => ({ minBudgetPerRequest: '0', suggestedAmount: '0' }),

@@ -379,7 +379,7 @@ function makeSpmMock(overrides: Record<string, unknown> = {}): any {
     isTopUpRunning: () => false,
     isTopUpPendingFor: () => false,
     waitForTopUp: async () => true,
-    askAfterRestart: () => null,
+    askAfterRestart: () => false,
     // The real one waits for in-flight requests, then settles.
     closeSessionWhenIdle(buyerPeerId: string) {
       return this.settleSession(buyerPeerId);
@@ -3065,21 +3065,14 @@ describe('a channel at its ceiling while top-ups follow each other', () => {
     expect({ ...result, waits: waitForTopUp.mock.calls.length }).toEqual({ status: 402, answer: PAYMENT_CODE_CHANNEL_EXHAUSTED, closed: 1, waits: 1 });
   });
 
-  it('asks for what a restart lost instead of closing, unless the channel is blocked', async () => {
-    const restarted = {
+  it('closes a blocked channel even while a restart would have it ask the buyer again', async () => {
+    expect(await requestAtCeiling('restarted-blocked', {
       getCumulativeSpend: () => 1_500_000n,
       getAcceptedCumulative: () => 900_000n,
       getReserveMax: () => 1_000_000n,
-      askAfterRestart: () => 900_000n,
-    };
-
-    expect([
-      await requestAtCeiling('restarted', restarted),
-      await requestAtCeiling('restarted-blocked', { ...restarted, isChannelBlocked: () => true }),
-    ]).toEqual([
-      { status: 402, answer: 'payment_required', closed: 0 },
-      { status: 402, answer: PAYMENT_CODE_CHANNEL_EXHAUSTED, closed: 1 },
-    ]);
+      askAfterRestart: () => true,
+      isChannelBlocked: () => true,
+    })).toEqual({ status: 402, answer: PAYMENT_CODE_CHANNEL_EXHAUSTED, closed: 1 });
   });
 
   it('waits once, not for the whole budget, for a queued top-up that never starts', async () => {

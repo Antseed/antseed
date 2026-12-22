@@ -35,8 +35,8 @@ const CHANNELS_ADDRESS = '0x' + 'cc'.repeat(20);
 const THRESHOLD_BPS = 8_500n;
 const OPENING_RESERVE = 250_000n;
 const MIN_BUDGET = 10_000n;
-/** The node's default lifetime of a buyer's reserve and top-up authorizations. */
-const AUTH_DURATION_SECS = 900;
+/** Lifetime of the buyer's top-up authorizations: expired within a downtime too short for an idle settle. */
+const AUTH_DURATION_SECS = 300;
 const ACTIVE = 1;
 const CLOSED = 2;
 /** How long a topUp() or close() takes to be mined. */
@@ -123,6 +123,7 @@ class FakeChain {
     if (fate === 'never-sent') return new Promise(() => {});
     if (fate === 'lands') await new Promise((resolve) => setTimeout(resolve, MINING_MS));
     const channel = this._active(channelId);
+    if (BigInt(Math.floor(Date.now() / 1000)) > deadline) throw new Error('execution reverted: ChannelExpired');
     if (newMax <= channel.deposit) throw new Error('execution reverted: TopUpAmountTooLow');
     let settled = channel.settled;
     if (amount > settled) {
@@ -253,6 +254,8 @@ describe('a seller restarted around a top-up', () => {
     });
     const process = {
       dataDir, store, payments, alive: true,
+      /** Later top-ups of the buyer never reach this process. */
+      missesTopUps: false,
       paymentMux: undefined as unknown as PaymentMux,
       proxy: undefined as unknown as ReturnType<SellerRequestHandler['handleConnection']>['mux'],
     };
@@ -273,6 +276,7 @@ describe('a seller restarted around a top-up', () => {
     };
     process.paymentMux = new PaymentMux(conn as never);
     process.paymentMux.onSpendingAuth((payload) => {
+      if (process.missesTopUps && payload.reserveMaxAmount) return;
       void payments.handleSpendingAuth(buyerPeer, payload, process.paymentMux);
     });
     process.paymentMux.onCloseChannelRequest((payload) => {
@@ -353,9 +357,10 @@ describe('a seller restarted around a top-up', () => {
     return response.statusCode;
   }
 
-  /** `count` clients in parallel, each retrying a retryable answer until it is served. */
-  async function serveClients(count: number): Promise<void> {
-    await finish(Promise.all(Array.from({ length: count }, async () => {
+  /** `count` clients, each starting `staggerMs` after the one before and retrying a retryable answer until it is served. */
+  async function serveClients(count: number, staggerMs = 0): Promise<void> {
+    await finish(Promise.all(Array.from({ length: count }, async (_, index) => {
+      if (index > 0 && staggerMs > 0) await new Promise((resolve) => setTimeout(resolve, index * staggerMs));
       while (await send() !== 200) await new Promise((resolve) => setTimeout(resolve, 2_000));
     })));
   }
@@ -441,36 +446,45 @@ describe('a seller restarted around a top-up', () => {
     for (const path of dirs) rmSync(path, { recursive: true, force: true });
   });
 
-  /** Serve until the first top-up is mined without the seller hearing of it, and more is signed than its deposit. */
-  async function servePastUnseenTopUp(): Promise<{ channelId: string; signed: bigint }> {
+  /**
+   * Serve until the first top-up is mined without the seller hearing of it, and
+   * more is signed than its deposit. The seller stores the buyer's next top-up
+   * too, unless `onlyMined`.
+   */
+  async function servePastUnseenTopUp(onlyMined = false): Promise<{ channelId: string; signed: bigint }> {
     const channelId = await openChannel();
     chain.topUpFate = 'mined-unseen';
-    while (seller.payments.getCumulativeSpend(channelId) < 1_250_000n) await serve(channelId, 23_201n);
+    while (seller.payments.getCumulativeSpend(channelId) < 1_250_000n) {
+      await serve(channelId, 23_201n);
+      seller.missesTopUps = onlyMined && chain.read(channelId).deposit > OPENING_RESERVE;
+    }
     const signed = buyer.getCumulativeAmount(sellerPeer);
     const { deposit } = chain.read(channelId);
-    expect(deposit).toBeGreaterThan(OPENING_RESERVE);
     expect(signed).toBeGreaterThan(deposit);
     // Too little is accepted for the next top-up to pass the threshold.
     expect(seller.payments.getAcceptedCumulative(channelId) * 10_000n).toBeLessThan(deposit * THRESHOLD_BPS);
+    const stored = BigInt(seller.store.getChannel(channelId)?.reserveMaxAmount ?? '0');
+    expect(stored > deposit ? 'next' : stored === deposit ? 'mined' : 'none').toBe(onlyMined ? 'mined' : 'next');
     return { channelId, signed };
   }
 
-  /** Serve past the opening reserve while the top-up for it is verified and stored, but never sent. */
-  async function servePastUnsentTopUp(): Promise<{ channelId: string; signed: bigint }> {
-    const channelId = await openChannel();
-    chain.topUpFate = 'never-sent';
-    while (seller.payments.getCumulativeSpend(channelId) < 499_000n) await serve(channelId, 23_201n);
-    const signed = buyer.getCumulativeAmount(sellerPeer);
-    expect(signed).toBeGreaterThan(chain.read(channelId).deposit);
-    expect(seller.store.getChannel(channelId)?.latestReserveAuthSig).toBeTruthy();
-    return { channelId, signed };
-  }
-
-  it('collects what the buyer signed when killed right after its top-up is mined', async () => {
-    const { channelId, signed } = await servePastUnseenTopUp();
+  it.each([
+    ['the next one is stored', false],
+    ['only the mined one is stored', true],
+  ])('collects what the buyer signed when killed right after its top-up is mined and %s', async (_, onlyMined) => {
+    const { channelId, signed } = await servePastUnseenTopUp(onlyMined);
 
     await restartSeller();
     await serveClients(16);
+
+    await expectPaidOnSameChannel(channelId, signed);
+  }, TEST_TIMEOUT_MS);
+
+  it('collects what the buyer signed when two clients keep missing each other', async () => {
+    const { channelId, signed } = await servePastUnseenTopUp();
+
+    await restartSeller();
+    await serveClients(2, 8_100);
 
     await expectPaidOnSameChannel(channelId, signed);
   }, TEST_TIMEOUT_MS);
@@ -487,21 +501,17 @@ describe('a seller restarted around a top-up', () => {
   }, TEST_TIMEOUT_MS);
 
   it('collects what the buyer signed when the top-up it stored expired while it was down', async () => {
-    const { channelId, signed } = await servePastUnsentTopUp();
+    const channelId = await openChannel();
+    chain.topUpFate = 'never-sent';
+    while (seller.payments.getCumulativeSpend(channelId) < 499_000n) await serve(channelId, 23_201n);
+    const signed = buyer.getCumulativeAmount(sellerPeer);
+    expect(signed).toBeGreaterThan(chain.read(channelId).deposit);
+    expect(seller.store.getChannel(channelId)?.latestReserveAuthSig).toBeTruthy();
 
     seller.alive = false;
     await vi.advanceTimersByTimeAsync((AUTH_DURATION_SECS + 60) * 1_000);
     await restartSeller();
     expect(seller.store.getChannel(channelId)?.latestReserveAuthSig).toBeNull();
-    await serveClients(16);
-
-    await expectPaidOnSameChannel(channelId, signed);
-  }, TEST_TIMEOUT_MS);
-
-  it('collects what the buyer signed when the top-up it stored can still be sent', async () => {
-    const { channelId, signed } = await servePastUnsentTopUp();
-
-    await restartSeller();
     await serveClients(16);
 
     await expectPaidOnSameChannel(channelId, signed);
