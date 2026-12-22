@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Stake-backed usage policy (contracts): the commitment window is now an owner setting, `commitmentEpochs` (`setCommitmentEpochs`), instead of a fixed 10 epochs. It starts at 10, must stay below the seller pools' max lock, and a change applies to the next settlement. Migration M005 now also requires `STAKE_BACKED_COMMITMENT_EPOCHS` and sets it when it differs from 10. The policy is not deployed yet, so nothing on chain changes.
+
 ### Fixed
 
 - Buyers (`@antseed/buyer-core` with `@antseed/protocol`, and so the CLI, desktop, gateway and browser SDK): a seller's charge for a response counts only up to the buyer's own price for it plus rounding (three base units, 0.000003 USDC, for a charge up to about $8). Before, up to 1.4 times that price was accepted, so a seller could add up to 40% to every request. Sellers that charge what the buyer computes are not affected. A token charge above the limit counts only up to it, and the rest is signed only inside the overdraft window (`maxPerRequestUsdc`). A unit-billed charge (such as images or speech) is refused when it is above that limit for the units and tokens it reports; one that reports more tokens than the response shows is treated like a token charge. A charge for a response the buyer prices at zero counts for nothing and is signed only inside that window, as before. The browser SDK's `costToleranceMultiplier` still sets a wider limit.
