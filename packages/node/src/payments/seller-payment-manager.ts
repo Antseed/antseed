@@ -157,8 +157,6 @@ const DEFAULT_MIN_SETTLE_DELTA = BigInt(DEFAULT_MIN_SETTLE_DELTA_STR);
 const CLOSE_CATCH_UP_WAIT_MS = 5_000;
 /** How long an auth only a mining top-up covers waits for it (outside the buyer lock). */
 const OVER_CEILING_AUTH_WAIT_MS = 30_000;
-/** How often the shutdown drain rechecks that a buyer it waits on is still connected. */
-const DRAIN_POLL_MS = 250;
 /** How long an auth or request above the ceiling waits for a covering pending top-up to start. */
 const PENDING_TOP_UP_START_MS = 2_000;
 const PENDING_TOP_UP_POLL_MS = 50;
@@ -1671,6 +1669,8 @@ export class SellerPaymentManager {
       if (this._oneOffChannelIds.has(payload.channelId)) {
         return await this._acceptOneOffSpendingAuth(buyerPeerId, payload, channelsDomain);
       }
+      // As for session channels: none is opened once shutdown has begun.
+      if (this._draining) return 'rejected';
       return await this._openOneOffChannel(buyerPeerId, payload, paymentMux, channelsDomain);
     } catch (err) {
       debugWarn(`[SellerPayment] Failed to process one-off SpendingAuth: ${this._formatError(err)}`);
@@ -3674,34 +3674,32 @@ export class SellerPaymentManager {
   }
 
   /**
-   * Shutdown drain: wait (up to `timeoutMs`) until every connected buyer has
-   * signed for the work already served, including SpendingAuths parked behind
-   * a mining top-up. A buyer that disconnects stops being waited for: its
-   * channel is closed on disconnect at what it signed.
+   * Shutdown drain, within `timeoutMs`: give each connected buyer the usual
+   * catch-up time to sign for the work already served, then let the
+   * SpendingAuths parked behind a mining top-up be judged. Those are waited for
+   * even when their buyer has left: they are signed payments held only in memory.
    */
   async drainPendingPayments(timeoutMs: number, isBuyerConnected: (peerId: string) => boolean = () => true): Promise<void> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = Date.now() + timeoutMs;
     const remaining = () => Math.max(0, deadline - Date.now());
+    const drained = async (): Promise<true> => {
+      await Promise.all([...this._buyerLocks.values()]);
+      await Promise.all(this._channelStore.getActiveChannels(CHANNEL_ROLE.SELLER).map(async ({ sessionId, peerId }) => {
+        if (isBuyerConnected(peerId)) {
+          await this.awaitAcceptedAtLeast(sessionId, this.getCumulativeSpend(sessionId), Math.min(CLOSE_CATCH_UP_WAIT_MS, remaining()));
+          await this.waitForPendingAuths(peerId);
+        }
+        await this._waitForOverCeilingAuths(sessionId, remaining());
+      }));
+      return true;
+    };
     try {
-      const complete = await Promise.race([
-        (async () => {
-          await Promise.all([...this._buyerLocks.values()]);
-          const results = await Promise.all(this._channelStore.getActiveChannels(CHANNEL_ROLE.SELLER).map(async (channel) => {
-            const channelId = channel.sessionId;
-            await this._waitForOverCeilingAuths(channelId, remaining());
-            let reached = false;
-            while (!reached && remaining() > 0 && isBuyerConnected(channel.peerId)) {
-              reached = await this.awaitAcceptedAtLeast(channelId, this.getCumulativeSpend(channelId), Math.min(DRAIN_POLL_MS, remaining()));
-            }
-            await this.waitForPendingAuths(channel.peerId);
-            return reached || this.getAcceptedCumulative(channelId) >= this.getCumulativeSpend(channelId) || !isBuyerConnected(channel.peerId);
-          }));
-          return results.every(Boolean);
-        })(),
+      const inTime = await Promise.race([
+        drained(),
         new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
       ]);
-      if (!complete) debugWarn('[SellerPayment] Shutdown deadline reached before all final spending authorizations arrived');
+      if (!inTime) debugWarn('[SellerPayment] Shutdown deadline reached before all final spending authorizations arrived');
     } finally {
       clearTimeout(timer);
     }

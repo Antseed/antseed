@@ -16,6 +16,7 @@ function harness() {
     pricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
     getCapacity: () => ({ current: 0, max: 10 }),
     handleRequest: vi.fn(),
+    onResponseDelivered: vi.fn(),
     handleRequestStream: vi.fn(async (request, streamCallbacks) => {
       callbacks = streamCallbacks;
       callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() });
@@ -78,6 +79,8 @@ describe('seller graceful shutdown', () => {
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(state.frames).toHaveLength(count);
     expect(state.recordSpend).not.toHaveBeenCalled();
+    expect(state.provider.onResponseDelivered).toHaveBeenCalledOnce();
+    expect(state.provider.onResponseDelivered).toHaveBeenCalledWith(expect.anything(), false);
   });
 
   it('rejects invalid shutdown deadlines', () => {

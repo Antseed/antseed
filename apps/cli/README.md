@@ -340,21 +340,22 @@ For production sellers, prefer a dedicated Base JSON-RPC endpoint over public de
 
 ### Graceful seller shutdown
 
-On SIGINT or SIGTERM, and on a restart from the seller dashboard, the seller stops advertising and rejects new requests with
-503 (new requests and new channel reserves) while allowing running requests,
-final payment authorizations (including ones waiting on a top-up being mined),
-and outgoing transport buffers to drain. A buyer that disconnects during the
-drain is not waited for; its channel closes on disconnect as usual. The default drain budget is 60 seconds:
+On SIGINT or SIGTERM, and on a restart from the seller dashboard, the seller:
+
+1. stops advertising, answers new requests with 503 `seller_shutting_down`, and opens no new payment channel;
+2. lets running requests finish;
+3. collects the final payment authorizations: up to 5 seconds for each connected buyer to sign, and longer for one already signed that waits for a top-up to be mined;
+4. sends what is still buffered, then closes connections and stops.
+
+Steps 2 to 4 share one time limit, 60 seconds by default:
 
 ```bash
 antseed seller start --shutdown-drain-timeout-ms 120000
 ```
 
-The SDK equivalent is `new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 120000 })`.
-Set the timeout to `0` to skip waiting. Requests still running at the deadline are
-disconnected; forced termination (such as SIGKILL) cannot be drained. A service
-manager's termination timeout should exceed the drain budget and leave time for
-settlement and cleanup.
+The SDK equivalent is `new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 120000 })`. `0` skips the wait. Requests still running at the limit are cut off and not billed.
+
+Give the service manager a longer stop timeout than this limit, with time left for cleanup: Docker sends SIGKILL after 10 seconds by default and Kubernetes after 30, and a killed seller cannot drain.
 
 ### Metadata v12 rollout
 

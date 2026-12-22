@@ -335,6 +335,7 @@ export class SellerRequestHandler {
     ));
   }
 
+  /** Refuse new requests and wait for the ones in flight; false when `timeoutMs` passed first, and those are then cut off. */
   async drain(timeoutMs: number): Promise<boolean> {
     this._draining = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1252,8 +1253,8 @@ export class SellerRequestHandler {
               return mux.whenWritable();
             },
           }, isDownload);
-          if (this._aborted) return;
           providerAnswered = true;
+          if (this._aborted) return;
           // Before the answer's end reaches the buyer, which may then credit its worker.
           if (colonyPoolRoute && billedChannelId && response.statusCode < 400) {
             const worker = sealedResponseWorker(response.body);

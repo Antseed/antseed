@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
-- Seller shutdown, including a restart from the seller dashboard, now drains instead of cutting off: the seller stops advertising, answers new requests and new channel reserves with 503 `seller_shutting_down`, lets requests in flight finish, and waits for their final SpendingAuths (including ones waiting on a top-up being mined) before closing connections. A buyer that disconnects is not waited for. Configure the default 60-second drain budget with `antseed seller start --shutdown-drain-timeout-ms` or the SDK's `shutdownDrainTimeoutMs` option; `0` skips the wait.
+- Sellers (`@antseed/node`, CLI): stopping a seller, or restarting it from the seller dashboard, now lets the requests it is serving finish instead of cutting them off. It stops advertising, answers new requests with 503 `seller_shutting_down` so buyers move to another seller, opens no new payment channel, and collects the final SpendingAuths, including ones waiting for a top-up to be mined, before it closes connections. The wait is at most 60 seconds: set it with `antseed seller start --shutdown-drain-timeout-ms` or the SDK's `shutdownDrainTimeoutMs`; `0` skips it. A service manager's stop timeout should be longer than that.
 
 ### Fixed
 

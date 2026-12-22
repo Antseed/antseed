@@ -369,6 +369,7 @@ export interface NodeVerificationConfig {
 
 export interface NodeConfig {
   role: 'seller' | 'buyer';
+  /** Seller: how long `stop()` lets requests in flight and their final payments finish (default 60000; 0 skips the wait). */
   shutdownDrainTimeoutMs?: number;
   displayName?: string;
   /** Seller address ("host:port") announced in metadata; its port is announced alongside the listening port in the DHT. */
@@ -817,7 +818,7 @@ export class AntseedNode extends EventEmitter {
 
   /** Resume DHT announcements after `pauseAdvertising` (announces immediately). */
   resumeAdvertising(): void {
-    if (this._stopPromise) return;
+    if (this._stopping) return;
     if (this._advertisingPausedReason === null) return;
     this._advertisingPausedReason = null;
     this._announcer?.startPeriodicAnnounce();

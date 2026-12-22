@@ -212,18 +212,40 @@ describe('SellerPaymentManager', () => {
     expect(manager.getCumulativeSpend(channelId)).toBe(101n);
   });
 
-  it('stops waiting during drain for a buyer that disconnected', async () => {
+  it('does not wait during drain for a buyer that is gone, and gives a silent one only the catch-up time', async () => {
     const channelId = makeChannelId(73);
     const payload = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true });
     await manager.handleSpendingAuth(buyerIdentity.peerId, payload, mux);
     manager.recordSpend(channelId, 100n);
-    let connected = true;
-    const startedAt = Date.now();
-    const draining = manager.drainPendingPayments(10_000, () => connected);
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    connected = false;
+    vi.useFakeTimers();
+    try {
+      await manager.drainPendingPayments(60_000, () => false);
+
+      let drained = false;
+      const draining = manager.drainPendingPayments(60_000, () => true).then(() => { drained = true; });
+      await vi.advanceTimersByTimeAsync(4_900);
+      expect(drained).toBe(false);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(drained).toBe(true);
+      await draining;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('waits during drain for an auth parked behind a mining top-up, also when its buyer has left', async () => {
+    const channelId = makeChannelId(76);
+    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);
+    let land!: () => void;
+    (manager as any)._overCeilingAuths.set(channelId, new Set([new Promise<void>((resolve) => { land = resolve; })
+      .finally(() => (manager as any)._overCeilingAuths.delete(channelId))]));
+    let drained = false;
+    const draining = manager.drainPendingPayments(10_000, () => false).then(() => { drained = true; });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(drained).toBe(false);
+    land();
     await draining;
-    expect(Date.now() - startedAt).toBeLessThan(2_000);
+    expect(drained).toBe(true);
   });
 
   it('rejects a new channel reserve once draining, but still accepts auths on open channels', async () => {
@@ -3137,6 +3159,16 @@ describe('SellerPaymentManager', () => {
 
       expect(manager.channelsClient.reserve).toHaveBeenCalledTimes(UNPAID_LIMIT);
       expect(outcomes.slice(UNPAID_LIMIT)).toEqual(['rejected', 'rejected', 'rejected']);
+    });
+
+    it('opens none once draining, but still takes the auth for one already open', async () => {
+      await openUnusedChannel(buyerIdentity, 1);
+      manager.beginDrain();
+
+      expect(await openUnusedChannel(buyerIdentity, 2)).toBe('rejected');
+      expect(manager.channelsClient.reserve).toHaveBeenCalledOnce();
+      const auth = await buildSpendingAuth(buyerIdentity, sellerIdentity, makeChannelId(1), { cumulativeAmount: 800_000n });
+      expect(await manager.handleSpendingAuth(buyerIdentity.peerId, auth, mux)).toBe('accepted');
     });
 
     it('does not count a reserve that fails: nothing was opened or paid for', async () => {
