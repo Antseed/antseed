@@ -11,7 +11,7 @@ This project uses selective package publishing. Each release entry lists the pub
 - (`@antseed/cli`) An automatically routed stream whose seller fails after its opening frames but before any content now goes to the next seller that can serve the request, or to the next recommendation of a routing service, instead of reaching the client as a broken answer. This covers an error the seller reports in the stream, only when the buyer calculates no usage for the failed attempt and no earlier seller of the request answered empty or gave no answer (it may charge for that). A dropped connection is still not retried, because the seller may finish the answer and charge for it. The buyer proxy holds the opening frames for at most 5 seconds and 256 KiB; after that the stream stays with its seller.
 - Buyers (`@antseed/buyer-core`, through `@antseed/node`, the CLI and the web SDK): a paid stream in which the seller reports an error and no usage no longer counts as a delivered answer, so a payment request that names it with a cost is refused, as after an error status. A live stream that did not fail is now priced with its first frame included, as the seller bills it. Image and video answers priced per unit, and answers encrypted by a colony-pool worker, are judged as before.
 
-## 2026-12-23 — CLI 0.1.287, Node 0.2.209
+## 2026-12-23 — CLI 0.1.287, Node 0.2.209, Desktop 0.2.118
 
 ### Packages
 
@@ -22,6 +22,10 @@ This project uses selective package publishing. Each release entry lists the pub
 - `@antseed/web-sdk@0.1.64`
 - `@antseed/payments@0.1.136`
 - `@antseed/ants@0.1.95`
+
+### Desktop
+
+- `@antseed/desktop@0.2.118`
 
 ### Changed
 
