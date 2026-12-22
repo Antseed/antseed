@@ -20,7 +20,6 @@ import {
   selectTargetProtocolForRequest,
   type ServiceApiProtocol,
   type TargetProtocolSelection,
-  type UntranslatableRequest,
 } from './service-api-adapter.js'
 import { log, normalizePeerId } from './request-utils.js'
 
@@ -97,8 +96,6 @@ export interface RoutePlanOptions {
   preferFreeRoutes?: boolean
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
-  /** Rejects cross-protocol translations that would lose a native-only request requirement. */
-  translationCheck?: (target: ServiceApiProtocol) => UntranslatableRequest | null
 }
 
 export function getExplicitProviderOverride(request: SerializedHttpRequest): string | null {
@@ -285,7 +282,6 @@ export function findFailingServiceRoutes(
   requestedService: string,
   explicitProvider: string | null,
   requiredParameters: readonly string[],
-  translationCheck?: RoutePlanOptions['translationCheck'],
 ): Array<{ peerId: string; serviceId: string; health: ServiceHealth }> {
   const routes: Array<{ peerId: string; serviceId: string; health: ServiceHealth }> = []
   for (const peer of peers) {
@@ -293,10 +289,7 @@ export function findFailingServiceRoutes(
     // parameters must not hide a capable one that is failing.
     const providers = explicitProvider ? [explicitProvider] : [...new Set(peer.providers.map((provider) => provider.trim().toLowerCase()))]
     for (const provider of providers) {
-      const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, provider, {
-        serviceFilterMode: 'lenient',
-        ...(translationCheck ? { translationCheck } : {}),
-      })
+      const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, provider, { serviceFilterMode: 'lenient' })
       if (!plan?.serviceId) continue
       const health = providerServiceHealthFor(peer.providerServiceHealth, plan.provider, plan.serviceId)
       if (!isServiceHealthFailing(health)) continue
@@ -329,12 +322,11 @@ function selectProviderByProtocol(
   candidates: string[],
   requestProtocol: ServiceApiProtocol,
   getSupportedProtocols: (provider: string) => ServiceApiProtocol[],
-  canTranslateTo?: (target: ServiceApiProtocol) => boolean,
 ): PeerProtocolRoutePlan | null {
   let transformedFallback: PeerProtocolRoutePlan | null = null
   for (const provider of candidates) {
     const supportedProtocols = getSupportedProtocols(provider)
-    const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols, canTranslateTo)
+    const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols)
     if (!selection) {
       continue
     }
@@ -443,7 +435,6 @@ function selectAdvertisedServiceByProtocol(
   voice: unknown,
   preferFreeRoutes: boolean,
   requiredParameters: readonly string[],
-  canTranslateTo?: (target: ServiceApiProtocol) => boolean,
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
@@ -463,7 +454,7 @@ function selectAdvertisedServiceByProtocol(
       } else if (offer.protocol) {
         supportedProtocols = [offer.protocol]
       }
-      const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols, canTranslateTo)
+      const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols)
       if (!selection) continue
       compatible.push({
         offer,
@@ -508,8 +499,7 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [], translationCheck } = options
-  const canTranslateTo = translationCheck ? (target: ServiceApiProtocol) => !translationCheck(target) : undefined
+  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [] } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -575,7 +565,6 @@ export function resolvePeerRoutePlan(
         voice,
         preferFreeRoutes,
         requiredParameters,
-        canTranslateTo,
       )
       if (exactPlan) return exactPlan
     }
@@ -592,37 +581,7 @@ export function resolvePeerRoutePlan(
     candidates,
     requestProtocol,
     (provider) => getPeerProviderProtocols(peer, provider, requestedService, serviceFilterMode),
-    canTranslateTo,
   )
-}
-
-/**
- * Returns the native-only refusal when no peer has an allowed route under `translationCheck`,
- * yet at least one peer would have served the request via cross-protocol translation.
- */
-export function nativeOnlyRouteRefusal(
-  peers: PeerInfo[],
-  requestProtocol: ServiceApiProtocol | null,
-  requestedService: string | null,
-  explicitProvider: string | null,
-  translationCheck: NonNullable<RoutePlanOptions['translationCheck']>,
-  serviceFilterMode: ServiceFilterMode = 'strict',
-  requiredParameters: readonly string[] = [],
-): UntranslatableRequest | null {
-  if (!requestProtocol) return null
-  let refusal: UntranslatableRequest | null = null
-  for (const peer of peers) {
-    if (resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode, requiredParameters, translationCheck })) {
-      return null
-    }
-    if (!refusal) {
-      const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode, requiredParameters })
-      if (plan?.selection?.requiresTransform && findMissingRouteParameters(peer, plan, plan.serviceId ?? requestedService, requiredParameters).length === 0) {
-        refusal = translationCheck(plan.selection.targetProtocol)
-      }
-    }
-  }
-  return refusal
 }
 
 export function selectCandidatePeersForRouting(

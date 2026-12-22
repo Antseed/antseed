@@ -1,7 +1,7 @@
 import { QueryClient } from '@tanstack/query-core'
 import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
 import { detectRequestServiceApiProtocol } from './service-api-adapter.js'
-import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan, type RoutePlanOptions } from './routing.js'
+import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan } from './routing.js'
 import { overrideRoutedModelInBody, withProviderHeader } from './request-utils.js'
 import type { RoutingSelection, RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, InvalidRouterOptionsError, RouterCannotRankError, routerModelResolver, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
@@ -65,12 +65,11 @@ export function eligibleRouterCandidates(
   requiredParameters: readonly string[],
   preferences: ModelRoutingPreferences | null,
   allowsPeer: (request: SerializedHttpRequest, peer: PeerInfo) => boolean,
-  options: { preferFreeRoutes?: boolean; translationCheck?: RoutePlanOptions['translationCheck'] } = {},
+  options: { preferFreeRoutes?: boolean } = {},
 ): ExecutionCandidate[] {
   const protocol = detectRequestServiceApiProtocol(request)
   const explicitProvider = getExplicitProviderOverride(request)
   const preferFreeRoutes = options.preferFreeRoutes === true
-  const translationCheck = options.translationCheck
   // A seller may advertise one model under several names (`glm-5.3`, `glm-5-3`, `z-ai-glm-5-3`)
   // that all resolve to the same service. Keep one destination per seller, provider and service:
   // routing protocols require unique candidate IDs. The cheapest advertised offer wins.
@@ -92,11 +91,7 @@ export function eligibleRouterCandidates(
     const peer = peerById.get(offer.peerId)
     if (!peer || offer.type !== 'text' || (explicitProvider && offer.provider !== explicitProvider)) continue
     if (offer.inputUsdPerMillion === undefined || offer.outputUsdPerMillion === undefined) continue
-    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, {
-      preferFreeRoutes,
-      requiredParameters,
-      ...(translationCheck ? { translationCheck } : {}),
-    })
+    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters })
     if (!plan?.serviceId || findMissingRouteParameters(peer, plan, plan.serviceId, requiredParameters).length) continue
     const selectedRaw = plan.serviceId === offer.serviceId
       ? offer
@@ -178,16 +173,6 @@ export function requestForRecommendation(request: SerializedHttpRequest, route: 
   return { ...request, requestId, body: rewritten.body, headers }
 }
 
-/** Keep only candidates permitted by the router's `allowedModels` (`undefined` allows all, `[]` allows none). */
-export function filterAllowedRouterModels<T extends { provider: string; serviceId: string }>(
-  candidates: readonly T[],
-  allowedModels: Extract<RoutingSelection, { kind: 'router' }>['allowedModels'],
-): T[] {
-  if (allowedModels === undefined) return [...candidates]
-  return candidates.filter((candidate) => allowedModels.some((model) =>
-    model.provider === candidate.provider && model.serviceId === candidate.serviceId))
-}
-
 /**
  * Buy recommendations from the selected routing service and keep only allowed ones.
  * This does not send inference; BuyerProxy dispatches each recommendation normally.
@@ -220,7 +205,9 @@ export async function executeRouterSelection(args: {
   const options = protocol ? validateRouterOptions(routingClientAdapter(protocol).options, args.selection.options) : args.selection.options
   const attempt = async (): Promise<RouteRecommendation[]> => {
     const routerModel = routerModelResolver(await untilAborted(signal, modelsCache.get(client, routingService, peers, node)))
-    const allowed = filterAllowedRouterModels(args.candidates, allowedModels)
+    const allowed = args.candidates
+      .filter(candidate => allowedModels === undefined || allowedModels.some(model =>
+        model.provider === candidate.provider && model.serviceId === candidate.serviceId))
     if (!allowed.length && allowedModels !== undefined) throw new NoEligibleCandidatesError('None of the allowed models is in this router’s model allow list.')
     // Send only models the router lists, within its price limits, named the way the router names them.
     const candidates: RouteCandidate[] = allowed.flatMap(({ peer: _peer, ...candidate }) => {

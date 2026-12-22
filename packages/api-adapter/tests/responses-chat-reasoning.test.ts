@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import { normalizeOpenAIResponsesRequestBody } from '../src/canonical.js';
 import { renderRequestBodyAsOpenAIChat, transformRequest, withoutAdapterReasoningItems } from '../src/request-transform.js';
 import { transformResponse } from '../src/response-transform.js';
 import { createStreamingAdapter } from '../src/stream-transform.js';
@@ -316,10 +315,9 @@ describe('Responses reasoning sent back to a chat model', () => {
 
   it('drops reasoning that a built-in tool call separates from the next assistant message', () => {
     const webSearch = { type: 'web_search_call', id: 'ws_1', status: 'completed' };
-    // Requests with built-in calls stay native-only on cross-protocol transform, so test the normalizer directly.
-    const { input } = normalizeOpenAIResponsesRequestBody(responsesBody([user, REASONING_ITEM, webSearch, answer]));
+    const messages = toChatMessages([user, REASONING_ITEM, webSearch, answer]).messages as Array<Record<string, unknown>>;
 
-    expect(input.some((item) => 'reasoning' in item)).toBe(false);
+    expect(messages.some((m) => 'reasoning_content' in m)).toBe(false);
   });
 
   it('ignores reasoning it cannot read, and reasoning no assistant output follows', () => {
@@ -416,8 +414,7 @@ describe('a Responses request asks for reasoning state', () => {
 
   it('when its include lists reasoning.encrypted_content', () => {
     expect(asks({ include: ['reasoning.encrypted_content'] })).toBe(true);
-    expect(asks({ include: ['message.output_text.logprobs'] }, 'openai-responses')).toBe(false);
-    expect(asks({ include: ['web_search_call.action.sources'] })).toBe(false);
+    expect(asks({ include: ['message.output_text.logprobs'] })).toBe(false);
     expect(asks({})).toBe(false);
     expect(asks({ include: ['reasoning.encrypted_content'] }, 'openai-responses')).toBe(true);
   });

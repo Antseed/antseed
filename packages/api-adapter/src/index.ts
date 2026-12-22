@@ -6,19 +6,11 @@ export { detectNativeVideoProtocol, nativeVideoRoute, nativeVideoAcceptance, nat
 export {
   renderRequestBodyAsOpenAIChat,
   transformRequest,
-  transformRequestWithOutcome,
   withoutAdapterReasoningItems,
   withoutAdapterThinkingBlocks,
   type ServiceApiRequestTransformOptions,
-  type ServiceApiRequestTransformOutcome,
   type ServiceApiRequestTransformResult,
 } from './request-transform.js';
-
-export {
-  createRequestTranslationChecker,
-  untranslatableRequest,
-  type UntranslatableRequest,
-} from './untranslatable.js';
 
 export {
   errorEventStreamAsJson,

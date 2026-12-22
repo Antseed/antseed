@@ -16,8 +16,6 @@ import {
   openAIResponsesMessageId,
   parseJsonObject,
 } from './utils.js';
-import { GENERATION_PATHS, isTranslatedProtocol } from './detect.js';
-import { untranslatableRequest, type UntranslatableRequest } from './untranslatable.js';
 
 export interface ServiceApiRequestTransformResult {
   request: SerializedHttpRequest;
@@ -89,46 +87,39 @@ const REQUEST_RENDERERS: Partial<Record<ServiceApiProtocol, RequestRenderer>> = 
   ),
 };
 
-export type ServiceApiRequestTransformOutcome =
-  | { kind: 'transformed'; result: ServiceApiRequestTransformResult }
-  | { kind: 'native-only'; refusal: UntranslatableRequest }
-  | { kind: 'unsupported' };
+const TARGET_PATHS: Partial<Record<ServiceApiProtocol, string>> = {
+  'anthropic-messages': '/v1/messages',
+  'openai-chat-completions': '/v1/chat/completions',
+  'openai-responses': '/v1/responses',
+};
 
-export function transformRequestWithOutcome(
+export function transformRequest(
   request: SerializedHttpRequest,
   options: ServiceApiRequestTransformOptions,
-): ServiceApiRequestTransformOutcome {
+): ServiceApiRequestTransformResult | null {
   const normalize = REQUEST_NORMALIZERS[options.from];
-  const path = isTranslatedProtocol(options.to) ? GENERATION_PATHS[options.to] : undefined;
-  if (!normalize || !path) return { kind: 'unsupported' };
+  const path = TARGET_PATHS[options.to];
+  if (!normalize || !path) return null;
 
   const body = parseJsonObject(request.body);
-  const refusal = untranslatableRequest(options.from, options.to, request, body);
-  if (refusal) return { kind: 'native-only', refusal };
-  if (!body) return { kind: 'unsupported' };
+  if (!body) return null;
 
   const normalized = normalize(body);
   const streamRequested = options.streamRequested ?? normalized.stream;
-  const metadata = {
-    streamRequested,
-    requestedModel: normalized.model,
-    includeReasoning: requestsReasoningState(options.from, body),
-  };
   if (options.from === options.to) {
     const repairedBody = options.from === 'openai-responses'
       ? repairLegacyResponsesItemIds(body)
       : null;
     return {
-      kind: 'transformed',
-      result: {
-        request: repairedBody ? { ...request, body: encodeJson(repairedBody) } : request,
-        ...metadata,
-      },
+      request: repairedBody ? { ...request, body: encodeJson(repairedBody) } : request,
+      streamRequested,
+      requestedModel: normalized.model,
+      includeReasoning: requestsReasoningState(options.from, body),
     };
   }
 
   const render = REQUEST_RENDERERS[options.to];
-  if (!render) return { kind: 'unsupported' };
+  if (!render) return null;
   const requestForRender = streamRequested === normalized.stream
     ? normalized
     : { ...normalized, stream: streamRequested };
@@ -140,25 +131,16 @@ export function transformRequestWithOutcome(
   }
 
   return {
-    kind: 'transformed',
-    result: {
-      request: {
-        ...request,
-        path,
-        headers: transformedHeaders,
-        body: encodeJson(transformedBody),
-      },
-      ...metadata,
+    request: {
+      ...request,
+      path,
+      headers: transformedHeaders,
+      body: encodeJson(transformedBody),
     },
+    streamRequested,
+    requestedModel: normalized.model,
+    includeReasoning: requestsReasoningState(options.from, body),
   };
-}
-
-export function transformRequest(
-  request: SerializedHttpRequest,
-  options: ServiceApiRequestTransformOptions,
-): ServiceApiRequestTransformResult | null {
-  const outcome = transformRequestWithOutcome(request, options);
-  return outcome.kind === 'transformed' ? outcome.result : null;
 }
 
 function requestsReasoningState(from: ServiceApiProtocol, body: Record<string, unknown>): boolean {

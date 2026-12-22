@@ -17,6 +17,11 @@ export interface StreamingResponseAdapter {
   adaptStart(response: SerializedHttpResponse): SerializedHttpResponse;
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
   /**
+   * Ends an unfinished translated stream with an explicit protocol-native error event carrying
+   * `message` (and optional `code`). Returns `[]` if the stream already reached a terminal state.
+   */
+  failStream?(requestId: string, message: string, code?: string | null): SerializedHttpResponseChunk[];
+  /**
    * Canonical terminal verdict of the translated stream, or `null` until the stream has ended.
    * For a Responses client `'no_answer'` ends the stream as `response.failed`; Messages and
    * Chat Completions clients still receive their normal closing frames.
@@ -29,14 +34,13 @@ export interface ParsedSseEvent {
   data: string;
 }
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
 export function parseJsonObject(body: Uint8Array | string): Record<string, unknown> | null {
   try {
     const parsed = JSON.parse(typeof body === 'string' ? body : decoder.decode(body)) as unknown;
-    return isRecord(parsed) ? parsed : null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed as Record<string, unknown>;
   } catch {
     return null;
   }
@@ -640,11 +644,6 @@ export function isDeliveredImageOutput(value: unknown): boolean {
 /** Whether a value is a string that holds more than whitespace. */
 export function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
-}
-
-/** Whether an Anthropic tool `type` names a standard client-executed function tool. */
-export function isAnthropicClientToolType(type: unknown): boolean {
-  return type == null || type === 'custom';
 }
 
 function toStringContentBlock(block: Record<string, unknown>): string {

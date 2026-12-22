@@ -4,7 +4,6 @@ import { DEFAULT_MODEL_ROUTING_PREFERENCES, type PeerInfo, type SerializedHttpRe
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { RouterCannotRankError } from '@antseed/router-core'
 import { eligibleRouterCandidates, executeRouterSelection, requestForRecommendation, resolveRouterRecommendations, RoutingModelsCache } from './router-execution.js'
-import { createRequestTranslationChecker } from './service-api-adapter.js'
 
 const peer = {
   peerId: 'a'.repeat(40) as PeerInfo['peerId'], providers: ['openai'], lastSeen: Date.now(), reputationScore: 90,
@@ -347,33 +346,4 @@ test('one seller advertising a model under several names is sent to the router o
     assert.deepEqual(sent, [{ serviceId: 'glm-5-3', peerId: aliased.peerId }, { serviceId: 'glm-5-3', peerId: other.peerId }])
     assert.deepEqual(routes, [{ serviceId: 'glm-5-3', peerId: aliased.peerId, provider: 'openai' }])
   }
-})
-
-test('candidate construction drops translated-only offers when translationCheck refuses them', () => {
-  const nativePeer = {
-    ...peer,
-    peerId: 'b'.repeat(40) as PeerInfo['peerId'],
-    providerServiceApiProtocols: { openai: { services: { 'model-a': ['openai-responses'] } } },
-  } as PeerInfo
-  const nativeOnlyRequest: SerializedHttpRequest = {
-    requestId: 'resp-native',
-    method: 'POST',
-    path: '/v1/responses',
-    headers: { 'content-type': 'application/json' },
-    body: Buffer.from(JSON.stringify({ model: 'antseed', input: 'hi', previous_response_id: 'resp_1' })),
-  }
-  const translatableRequest: SerializedHttpRequest = {
-    ...nativeOnlyRequest,
-    requestId: 'resp-plain',
-    body: Buffer.from(JSON.stringify({ model: 'antseed', input: 'hi' })),
-  }
-  const nativeOnly = eligibleRouterCandidates(nativeOnlyRequest, [peer, nativePeer], [], null, () => true, {
-    translationCheck: createRequestTranslationChecker('openai-responses', nativeOnlyRequest),
-  })
-  assert.deepEqual(nativeOnly.map((candidate) => candidate.peerId), [nativePeer.peerId])
-
-  const translatable = eligibleRouterCandidates(translatableRequest, [peer, nativePeer], [], null, () => true, {
-    translationCheck: createRequestTranslationChecker('openai-responses', translatableRequest),
-  })
-  assert.deepEqual(translatable.map((candidate) => candidate.peerId), [peer.peerId, nativePeer.peerId])
 })

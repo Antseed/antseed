@@ -11,21 +11,6 @@ const STANDARD_ADAPTER_FALLBACKS: Partial<Record<ServiceApiProtocol, ServiceApiP
   'openai-responses': ['openai-chat-completions', 'anthropic-messages'],
 };
 
-/** Generation endpoint of each protocol the adapter translates between. */
-export const GENERATION_PATHS = {
-  'anthropic-messages': '/v1/messages',
-  'openai-chat-completions': '/v1/chat/completions',
-  'openai-responses': '/v1/responses',
-} as const;
-
-export type TranslatedProtocol = keyof typeof GENERATION_PATHS;
-
-export function isTranslatedProtocol(
-  protocol: ServiceApiProtocol | null | undefined,
-): protocol is TranslatedProtocol {
-  return protocol != null && Object.prototype.hasOwnProperty.call(GENERATION_PATHS, protocol);
-}
-
 export interface TargetProtocolSelection {
   targetProtocol: ServiceApiProtocol;
   requiresTransform: boolean;
@@ -37,16 +22,16 @@ export function detectRequestServiceApiProtocol(
   const normalizedPath = request.path.toLowerCase();
   const videoProtocol = detectNativeVideoProtocol(request.path);
   if (videoProtocol) return videoProtocol;
-  if (normalizedPath.startsWith(GENERATION_PATHS['anthropic-messages']) || normalizedPath.startsWith('/v1/complete')) {
+  if (normalizedPath.startsWith('/v1/messages') || normalizedPath.startsWith('/v1/complete')) {
     return 'anthropic-messages';
   }
-  if (normalizedPath.startsWith(GENERATION_PATHS['openai-chat-completions'])) {
+  if (normalizedPath.startsWith('/v1/chat/completions')) {
     return 'openai-chat-completions';
   }
   if (normalizedPath.startsWith('/v1/completions')) {
     return 'openai-completions';
   }
-  if (normalizedPath.startsWith(GENERATION_PATHS['openai-responses'])) {
+  if (normalizedPath.startsWith('/v1/responses')) {
     return 'openai-responses';
   }
   if (
@@ -91,7 +76,6 @@ export function inferProviderDefaultServiceApiProtocols(providerName: string): S
 export function selectTargetProtocolForRequest(
   requestProtocol: ServiceApiProtocol | null,
   supportedProtocols: ServiceApiProtocol[],
-  canTranslateTo?: (target: ServiceApiProtocol) => boolean,
 ): TargetProtocolSelection | null {
   if (!requestProtocol) return null;
   if (supportedProtocols.includes(requestProtocol)) {
@@ -100,7 +84,7 @@ export function selectTargetProtocolForRequest(
 
   const fallbackProtocols = STANDARD_ADAPTER_FALLBACKS[requestProtocol] ?? [];
   for (const targetProtocol of fallbackProtocols) {
-    if (supportedProtocols.includes(targetProtocol) && (!canTranslateTo || canTranslateTo(targetProtocol))) {
+    if (supportedProtocols.includes(targetProtocol)) {
       return { targetProtocol, requiresTransform: true };
     }
   }
