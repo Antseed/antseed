@@ -93,11 +93,11 @@ import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type Bil
 import { FreeRouteLimiter } from './free-route-limiter.js';
 import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, upstreamBotBlock } from './health/self-health-error.js';
 import type { ServicePerformanceTracker } from './health/service-performance.js';
+import type { ReplacedPrices } from './billing/replaced-prices.js';
 import { StreamOutcome } from './health/stream-outcome.js';
 import { routingProtocolForPath, routingProtocolOf, routingRequestOf, routingWireProtocol, ROUTING_PROTOCOLS, type RoutingProtocol } from '@antseed/protocol/routing';
 
 type ProviderTokenPricing = import('./interfaces/seller-provider.js').ProviderTokenPricingUsdPerMillion;
-type ProviderPricing = import('./interfaces/seller-provider.js').ProviderPricing;
 
 /** A seller's services of one routing protocol. */
 function routingServices(providers: readonly Provider[], protocol: RoutingProtocol): Array<{ provider: Provider; service: string }> {
@@ -133,8 +133,10 @@ export function sameNameServiceKey(providerName: string, service: string): strin
  * video service has one upstream per name: a job stays in the account that
  * accepted it, so its creates and retrieves must reach the same upstream.
  */
-export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): void {
-  const terms = new Map<string, { provider: Provider; terms: string }>();
+export function assertSameNameUpstreamsAgree(
+  providers: readonly Pick<Provider, 'name' | 'services' | 'pricing' | 'serviceApiProtocols' | 'serviceUnitBillingModels' | 'serviceCapabilities'>[],
+): void {
+  const terms = new Map<string, { provider: Pick<Provider, 'name'>; terms: string }>();
   for (const provider of providers) {
     for (const service of provider.services) {
       const video = provider.serviceApiProtocols?.[service]?.some(isNativeVideoProtocol) ?? false;
@@ -241,6 +243,8 @@ export interface SellerRequestHandlerDeps {
   providers: Provider[];
   provers?: Prover[];
   sellerPaymentManager: SellerPaymentManager | null;
+  /** Prices replaced while running, still billed to the channels opened before the change. */
+  replacedPrices?: ReplacedPrices;
   sellerFreeUsageManager?: SellerFreeUsageManager | null;
   sellerFreeTierLimiter?: SellerFreeTierLimiter | null;
   /** Per-buyer token limits; requests over them are answered 429 before any payment step. */
@@ -552,13 +556,15 @@ export class SellerRequestHandler {
       }
 
 
-      // Buyers with an open channel are billed at the rates pinned when that
-      // channel was reserved; everyone else sees the live (possibly reloaded) rates.
-      const pinnedChannel = this._deps.sellerPaymentManager?.getChannelByPeer(buyerPeerId);
-      const pinnedPricing = pinnedChannel
-        ? this._deps.sellerPaymentManager?.getChannelPricing?.(pinnedChannel.sessionId)?.get(provider)
+      const livePricing = this.resolveProviderPricing(provider, request);
+      // A channel opened before a price change keeps the lower price; a new channel is quoted the live one.
+      const replacedPrices = this._deps.replacedPrices;
+      const channelOpenedAt = replacedPrices && !replacedPrices.isEmpty
+        ? this._deps.sellerPaymentManager?.getChannelByPeer(buyerPeerId)?.reservedAt
         : undefined;
-      const requestPricing = this.resolveProviderPricing(provider, request, pinnedPricing);
+      const requestPricing = replacedPrices && channelOpenedAt !== undefined
+        ? replacedPrices.priceForChannel(provider, this._extractRequestedService(request), channelOpenedAt)
+        : livePricing;
       let requestBilling: SellerBillingContext | null;
       let unitBillingModel: UnitBillingModelV1 | undefined;
       try {
@@ -1004,8 +1010,9 @@ export class SellerRequestHandler {
           const estimatedCostExceedsLockedReserve = estimateExceedsReserve();
 
           if (isBlocked || (spent > 0n && (spent > accepted || isAtExactSpendLimit)) || estimatedCostExceedsLockedReserve) {
+            // A buyer whose channel is exhausted opens its next one at this price, so it is the live one.
             const baseRequirements = spm.getPaymentRequirements(
-              request.requestId, buyerPeerId, requestPricing,
+              request.requestId, buyerPeerId, livePricing,
             );
             // Tell the buyer exactly how much delivered spend remains unsigned.
             // Do not add forward headroom here: SpendingAuth is claimable
@@ -1926,16 +1933,15 @@ export class SellerRequestHandler {
   resolveProviderPricing(
     provider: Provider,
     request: SerializedHttpRequest,
-    pricing: ProviderPricing = provider.pricing,
   ): ProviderTokenPricing {
     const requestedService = this._extractRequestedService(request);
     if (requestedService) {
-      const servicePricing = pricing.services?.[requestedService];
+      const servicePricing = provider.pricing.services?.[requestedService];
       if (servicePricing) {
         return servicePricing;
       }
     }
-    return pricing.defaults;
+    return provider.pricing.defaults;
   }
 
   resolveProviderUnitBillingModel(

@@ -79,6 +79,7 @@ import { DEFAULT_INBOUND_IDLE_TIMEOUT_MS, FREE_SESSION_IDLE_TIMEOUT_MS, InboundI
 import { MessageType } from "./types/protocol.js";
 import type {
   Provider,
+  ProviderPricing,
   ProviderStreamCallbacks,
 } from "./interfaces/seller-provider.js";
 import type { Router } from "./interfaces/buyer-router.js";
@@ -134,6 +135,7 @@ import { Contract as EthersContract, type AbstractProvider } from "ethers";
 import { SellerPaymentManager, type EndedChannelAuth, type SellerPaymentConfig } from "./payments/seller-payment-manager.js";
 import { IdentityClient } from "./payments/evm/identity-client.js";
 import { SellerRequestHandler, assertSameNameUpstreamsAgree, assertSingleRoutingService } from "./seller-request-handler.js";
+import { ReplacedPrices } from "./billing/replaced-prices.js";
 import { ServicePerformanceTracker } from "./health/service-performance.js";
 import { announcedProviderName, withDefaultServiceApiProtocols } from "./discovery/provider-id.js";
 import {
@@ -712,6 +714,7 @@ export class AntseedNode extends EventEmitter {
   private _buyerHandler: BuyerRequestHandler | null = null;
   /** Seller-side payment manager (initialized when seller has payment config). */
   private _sellerPaymentManager: SellerPaymentManager | null = null;
+  private readonly _replacedPrices = new ReplacedPrices();
   /** This seller's colony pool contract, once a channel of it ended without the pool's close. */
   /** Per pool contract: an ended channel's hold is in the pool it was reserved for. */
   private readonly _colonyPoolClients = new Map<string, ColonyPoolClient>();
@@ -795,6 +798,28 @@ export class AntseedNode extends EventEmitter {
    */
   async refreshSellerMetadata(): Promise<void> {
     await this._announcer?.refreshMetadata();
+  }
+
+  /**
+   * Replace the token prices of registered providers while the seller runs, and
+   * re-sign the metadata buyers read them from. New channels pay the new
+   * prices; an open channel pays the lowest price since it opened (see
+   * `ReplacedPrices`). Throws, changing nothing, when upstreams that share a
+   * provider name would no longer agree on a service's price.
+   */
+  updateProviderPricing(updates: ReadonlyMap<Provider, ProviderPricing>): void {
+    assertSameNameUpstreamsAgree(this._providers.map((provider) => ({
+      name: provider.name,
+      services: provider.services,
+      pricing: updates.get(provider) ?? provider.pricing,
+      serviceApiProtocols: provider.serviceApiProtocols,
+      serviceUnitBillingModels: provider.serviceUnitBillingModels,
+      serviceCapabilities: provider.serviceCapabilities,
+    })));
+    const openedAt = (this._channelStore?.getActiveChannels(CHANNEL_ROLE.SELLER) ?? []).map((channel) => channel.reservedAt);
+    this._replacedPrices.prune(openedAt.reduce((oldest, at) => Math.min(oldest, at), Infinity));
+    for (const [provider, pricing] of updates) this._replacedPrices.replace(provider, pricing);
+    void this.refreshSellerMetadata().catch((err) => debugWarn(`[Node] Metadata refresh after a price change failed: ${err instanceof Error ? err.message : err}`));
   }
 
   /**
@@ -2542,10 +2567,15 @@ export class AntseedNode extends EventEmitter {
           // A colony pool offers only the services its connected workers serve: with none it
           // leaves the snapshot, since its configured protocols alone would still read as offers.
           isAvailable: () => this._advertisingPausedReason === null && !(isColonyPool && p.services.length === 0),
-          // Announce every default price, the cached-input one included: a default the seller bills by but does not
-          // announce is a cost buyers cannot see. A cached-input price of 0 is signed as free from metadata v20 on.
-          // The provider's own object, read on every refresh, so a price reload is announced.
-          pricing: p.pricing,
+          // Read on every refresh: `updateProviderPricing` changes it while the seller runs.
+          get pricing() {
+            return {
+              // Announce every default price, the cached-input one included: a default the seller bills by but does not
+              // announce is a cost buyers cannot see. A cached-input price of 0 is signed as free from metadata v20 on.
+              defaults: { ...p.pricing.defaults },
+              ...(p.pricing.services ? { services: { ...p.pricing.services } } : {}),
+            };
+          },
           };
         }),
         ...(this._config.displayName ? { displayName: this._config.displayName } : {}),
@@ -2603,6 +2633,7 @@ export class AntseedNode extends EventEmitter {
       providers: this._providers,
       provers: this._provers,
       sellerPaymentManager: this._sellerPaymentManager,
+      replacedPrices: this._replacedPrices,
       sellerFreeUsageManager: this._sellerFreeUsageManager,
       sellerFreeTierLimiter,
       sellerBuyerLimiter,
@@ -3047,11 +3078,6 @@ export class AntseedNode extends EventEmitter {
         this._channelStore,
         (buyerPeerId) => this._paymentMuxes.get(buyerPeerId as PeerId),
       );
-      const providers = this._providers;
-      this._sellerPaymentManager.setPricingSource(() => new Map(providers.map((p) => [
-        p,
-        { defaults: p.pricing.defaults, ...(p.pricing.services ? { services: p.pricing.services } : {}) },
-      ])));
       debugLog(`[Node] SellerPaymentManager initialized`);
 
       // Deposit-sweep relayer (opt-out — ON by default when the chain has a relay)

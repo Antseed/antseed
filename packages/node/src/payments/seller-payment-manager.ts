@@ -28,7 +28,6 @@ import { EndedChannelDispatcher } from './ended-channel-dispatcher.js';
 import { classifyOnChainChannel, matchesChannelParties, type OnChainChannelState } from './channel-session-state.js';
 import { decodeWorkerTail, workerTailProblem } from '@antseed/protocol/worker-attribution';
 import { isContractSignature, type WorkerPayment } from '../colony-pool/worker-payment.js';
-import type { Provider, ProviderPricing } from '../interfaces/seller-provider.js';
 
 export interface SellerPaymentConfig {
   rpcUrl: string;
@@ -464,9 +463,6 @@ export class SellerPaymentManager {
   private readonly _settlementIdleMs: number;
 
   private readonly _serveWhileClosePending: boolean;
-  /** Provider token pricing pinned when each channel was reserved/recovered (memory only). */
-  private readonly _channelPricing = new Map<string, ReadonlyMap<Provider, ProviderPricing>>();
-  private _pricingSource: (() => ReadonlyMap<Provider, ProviderPricing>) | null = null;
 
   /** Max close() retries before giving up (buyer must requestClose on-chain) */
   private static readonly MAX_CLOSE_RETRIES = 3;
@@ -664,7 +660,6 @@ export class SellerPaymentManager {
     this._pendingTopUp.delete(channelId);
     this._blockedChannels.delete(channelId);
     this._lastSettledCumulative.delete(channelId);
-    this._channelPricing.delete(channelId);
     this._idleSettleAttemptAt.delete(channelId);
     this._unacceptedOneOffs.delete(channelId);
     this._heldOneOffTopUps.delete(channelId);
@@ -2764,10 +2759,6 @@ export class SellerPaymentManager {
   ): void {
     this._channelStore.upsertChannel(session);
     this._hydratedChannelIds.delete(session.sessionId);
-    const pricing = this._pricingSource?.();
-    if (pricing && !this._channelPricing.has(session.sessionId)) {
-      this._channelPricing.set(session.sessionId, pricing);
-    }
     this._acceptedCumulative.set(session.sessionId, cumulativeAmount);
     this._reserveMax.set(session.sessionId, reserveMaxAmount);
     this._spent.set(session.sessionId, spent);
@@ -2987,7 +2978,6 @@ export class SellerPaymentManager {
     this._lastSettledCumulative.delete(channelId);
     this._idleSettleAttemptAt.delete(channelId);
     this._hydratedChannelIds.delete(channelId);
-    this._channelPricing.delete(channelId);
     this._unacceptedOneOffs.delete(channelId);
     this._heldOneOffTopUps.delete(channelId);
     this._releaseAcceptedWaiters(channelId);
@@ -3388,21 +3378,6 @@ export class SellerPaymentManager {
   }
 
   // ── Queries ───────────────────────────────────────────────────
-
-  /** Snapshot source used to pin token pricing when a channel is activated. */
-  setPricingSource(source: () => ReadonlyMap<Provider, ProviderPricing>): void {
-    this._pricingSource = source;
-    // Channels hydrated from disk keep the prices this process started with.
-    const startupPricing = source();
-    for (const channel of this._channelStore.getActiveChannels(CHANNEL_ROLE.SELLER)) {
-      if (!this._channelPricing.has(channel.sessionId)) this._channelPricing.set(channel.sessionId, startupPricing);
-    }
-  }
-
-  /** Pricing pinned for a channel activated in this process, if any. */
-  getChannelPricing(channelId: string): ReadonlyMap<Provider, ProviderPricing> | undefined {
-    return this._channelPricing.get(channelId);
-  }
 
   /**
    * Stop serving a buyer's channel when its SpendingAuth can no longer be

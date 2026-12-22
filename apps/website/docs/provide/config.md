@@ -124,6 +124,14 @@ Set `cachedInputUsdPerMillion` when your upstream charges less for cache hits. W
 
 The cached-input price must be at most the input price. Buyers skip an offer whose cached input costs more than its input, so the model would get no requests. `antseed seller setup`, the `antseed config seller` commands, `antseed seller settings` and the Gateway Console refuse such a price, and `antseed seller start` warns about one already in the config. Leave `cachedInputUsdPerMillion` out to bill cached input at the input price. A service with its own `pricing` doesn't take the provider's default cached-input price: set it on the service too.
 
+### Changing token prices
+
+A running seller applies edits to `defaults` and `pricing` within seconds, without a restart, wherever you make them: in `config.json`, with `antseed seller settings set` or in the dashboard. If an edit can't be applied, the seller keeps its current prices and logs why.
+
+New payment channels pay the new prices. An open channel pays the lowest price since it opened: a price cut applies to it at once, a raise never does. Buyers refresh prices every 5 minutes, so channels opened in the 10 minutes after a raise still pay the old price. After a restart, every channel pays the configured prices.
+
+A restart is still needed to make a paid model free or a free one paid, to change the prices of a Colony pool, and to change `unitBillingModels`. A TEE seller never applies edits while it runs.
+
 ### Capabilities
 
 Capabilities tell buyers what a service can do. They are hints, not enforced limits, and an omitted field means "unknown".

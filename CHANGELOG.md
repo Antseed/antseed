@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
-- `antseed seller start` now hot-reloads token pricing (`defaults` and per-service `pricing`, including `cachedInputUsdPerMillion`) from its config file and re-announces discovery metadata. New payment channels use the new prices; open channels keep the rates they were reserved at until the seller restarts. CLI/env pricing overrides still take precedence, and an invalid config keeps the current prices. Other settings still require a restart.
+- Sellers (CLI, `@antseed/node`): a running `antseed seller start` applies token price edits within seconds, without a restart, whether they are made in the config file, with `antseed seller settings set` or in the dashboard. New payment channels pay the new prices; an open channel pays the lowest price since it opened, so a cut applies to it at once and a raise never does. Price flags and environment variables keep winning, and an edit that can't be applied keeps the current prices and logs why. Turning a paid model free or a free one paid, Colony pool prices, prices billed by other units and every other setting still need a restart, and a TEE seller never applies edits while it runs. SDK sellers can call `AntseedNode.updateProviderPricing()`.
 
 ### Fixed
 

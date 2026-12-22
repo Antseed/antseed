@@ -1,195 +1,147 @@
-import { watch, type FSWatcher } from 'node:fs'
-import { readFile } from 'node:fs/promises'
-import { basename, dirname, resolve } from 'node:path'
-import type { ConfigField, Provider } from '@antseed/node'
+import { isDeepStrictEqual } from 'node:util'
+import { isChargeablePrice, type ConfigField, type Provider } from '@antseed/node'
+import { WORKER_E2E_CAPABILITY } from '@antseed/node/worker-e2e'
 import { parseNonNegativeNumber, parseServicePricingJson } from '@antseed/provider-core'
-import { loadConfig } from '../../../config/loader.js'
+import { resolveConfigPath } from '../../../config/loader.js'
+import { configOverridesPath, loadSellerConfig } from '../../../config/overrides.js'
 import { resolveEffectiveSellerConfig, type SellerRuntimeOverrides } from '../../../config/effective.js'
-import type { AntseedConfig } from '../../../config/types.js'
-import { buildSellerPluginRuntimeEnv, mergeSellerRuntimeEnv } from './start.js'
+import type { SellerCLIConfig } from '../../../config/types.js'
+import { fileStamp } from '../../../seller-alerts/settings.js'
 
 type ProviderPricing = Provider['pricing']
 
-export interface PriceReloadTarget {
-  /** Config provider name (`seller.providers.<name>`). */
+/** How often a running seller looks for edits to its config file and the dashboard's overrides. */
+const CHECK_MS = 2_000
+
+const INPUT = 'ANTSEED_INPUT_USD_PER_MILLION'
+const OUTPUT = 'ANTSEED_OUTPUT_USD_PER_MILLION'
+const CACHED = 'ANTSEED_CACHED_INPUT_USD_PER_MILLION'
+
+export interface PriceReloadProvider {
+  /** Its name in `seller.providers`. */
   name: string
-  /** Unwrapped plugin provider; agent wrappers share its `pricing` object. */
+  /** The provider registered with the node. */
   provider: Provider
-  configFields: ConfigField[]
-  /** Plugin config built from env at startup, before seller runtime env merge. */
+  configFields: readonly ConfigField[]
+  /** The plugin config read from the environment at start, before the seller config is merged in. */
   basePluginConfig: Record<string, string>
 }
 
 export interface PriceReloadOptions {
   configPath: string
-  targets: PriceReloadTarget[]
+  dataDir: string
+  /** The seller config this run started with. */
+  started: SellerCLIConfig
   runtimeOverrides: SellerRuntimeOverrides
-  forcePricingOverride: boolean
-  /** Called after new prices were applied (refresh/re-announce metadata). */
-  onApplied: () => Promise<void>
-  log?: (message: string) => void
-  warn?: (message: string) => void
-  debounceMs?: number
-  pollMs?: number
+  /** The plugin config `seller start` builds for a provider from the seller config. */
+  pluginConfig: (seller: SellerCLIConfig, target: PriceReloadProvider) => Record<string, string>
+  providers: readonly PriceReloadProvider[]
+  /** Applies the new prices of the providers whose prices changed; throws to refuse them all. */
+  apply: (updates: ReadonlyMap<Provider, ProviderPricing>) => void
+  log: (message: string) => void
+  warn: (message: string) => void
 }
 
-const INPUT = 'ANTSEED_INPUT_USD_PER_MILLION'
-const OUTPUT = 'ANTSEED_OUTPUT_USD_PER_MILLION'
-const CACHED = 'ANTSEED_CACHED_INPUT_USD_PER_MILLION'
-const SERVICES = 'ANTSEED_SERVICE_PRICING_JSON'
-
-/**
- * Resolve token pricing for every target exactly the way `seller start` does:
- * effective config (env + CLI overrides) -> plugin runtime env -> plugin parsers.
- * Throws without side effects if anything is invalid.
- */
-export function resolveReloadedPricing(
-  config: AntseedConfig,
-  options: Pick<PriceReloadOptions, 'targets' | 'runtimeOverrides' | 'forcePricingOverride'>,
-): ProviderPricing[] {
-  const effective = resolveEffectiveSellerConfig({ config, sellerOverrides: options.runtimeOverrides })
-  return options.targets.map(({ name, provider, configFields, basePluginConfig }) => {
-    if (!effective.providers[name]) {
-      throw new Error(`provider "${name}" is no longer configured (provider changes need a restart)`)
-    }
-    const env = mergeSellerRuntimeEnv(basePluginConfig, buildSellerPluginRuntimeEnv(effective, name), {
-      forcePricingOverride: options.forcePricingOverride,
-    })
-    const field = (key: string) => configFields.find((candidate) => candidate.key === key)
-    const number = (key: string, current: number) => {
-      const spec = field(key)
-      return spec ? parseNonNegativeNumber(env[key], key, Number(spec.default ?? 0)) : current
-    }
-    const current = provider.pricing
-    const cached = field(CACHED)
-      ? (env[CACHED] ? parseNonNegativeNumber(env[CACHED], CACHED, 0) : undefined)
-      : current.defaults.cachedInputUsdPerMillion
-    const services = field(SERVICES) ? parseServicePricingJson(env[SERVICES]) : current.services
-    return {
-      defaults: {
-        inputUsdPerMillion: number(INPUT, current.defaults.inputUsdPerMillion),
-        outputUsdPerMillion: number(OUTPUT, current.defaults.outputUsdPerMillion),
-        ...(cached != null ? { cachedInputUsdPerMillion: cached } : {}),
-      },
-      ...(services ? { services } : {}),
-    }
-  })
-}
-
-/**
- * Swap in new pricing. The shared `pricing` object is updated in place (agent
- * wrappers only expose it through a getter), but its leaf objects are replaced,
- * never mutated, so channel snapshots and in-flight requests keep old rates.
- */
-export function applyReloadedPricing(targets: PriceReloadTarget[], next: ProviderPricing[]): boolean {
-  let changed = false
-  targets.forEach(({ provider }, index) => {
-    const pricing = provider.pricing
-    const update = next[index]!
-    if (JSON.stringify(pricing) === JSON.stringify(update)) return
-    changed = true
-    pricing.defaults = update.defaults
-    if (update.services) pricing.services = update.services
-    else delete pricing.services
-  })
-  return changed
-}
-
-export function startSellerPriceReload(options: PriceReloadOptions): { reload: () => Promise<void>; stop: () => void } {
-  const configPath = resolve(options.configPath)
-  const log = options.log ?? console.log
-  const warn = options.warn ?? console.warn
-  let stopped = false
-  let running: Promise<void> | null = null
-  let rerun = false
-  let lastRaw: string | null = null
-  let debounceTimer: ReturnType<typeof setTimeout> | null = null
-
-  const reloadOnce = async (): Promise<void> => {
-    let raw: string
-    try {
-      raw = await readFile(configPath, 'utf-8')
-    } catch (err) {
-      raw = `<unreadable:${(err as NodeJS.ErrnoException).code ?? 'error'}>`
-      if (raw !== lastRaw && !stopped) warn(`Price reload skipped: cannot read ${configPath}; keeping current prices.`)
-      lastRaw = raw
-      return
-    }
-    if (raw === lastRaw || stopped) return
-    lastRaw = raw
-    let next: ProviderPricing[]
-    try {
-      JSON.parse(raw)
-      const config = await loadConfig(configPath)
-      next = resolveReloadedPricing(config, options)
-    } catch (err) {
-      if (!stopped) warn(`Price reload skipped: invalid config (${(err as Error).message}); keeping current prices.`)
-      return
-    }
-    if (stopped || !applyReloadedPricing(options.targets, next)) return
-    for (const { name, provider } of options.targets) {
-      const d = provider.pricing.defaults
-      log(`Reloaded ${name} pricing (USD/1M): input=${d.inputUsdPerMillion}, output=${d.outputUsdPerMillion}${d.cachedInputUsdPerMillion != null ? `, cached=${d.cachedInputUsdPerMillion}` : ''}`)
-    }
-    await options.onApplied()
-  }
-
-  const reload = async (): Promise<void> => {
-    if (stopped) return
-    if (running) {
-      rerun = true
-      return running
-    }
-    running = (async () => {
-      try {
-        do {
-          rerun = false
-          await reloadOnce()
-        } while (rerun && !stopped)
-      } catch (err) {
-        warn(`Price reload failed: ${(err as Error).message}`)
-      } finally {
-        running = null
-      }
-    })()
-    return running
-  }
-
-  const schedule = () => {
-    if (stopped) return
-    if (debounceTimer) clearTimeout(debounceTimer)
-    debounceTimer = setTimeout(() => {
-      debounceTimer = null
-      void reload()
-    }, options.debounceMs ?? 250)
-  }
-
-  // Catch edits made between startup config load and now (no-op otherwise).
-  schedule()
-
-  // Watch the directory, not the file: atomic saves replace the inode.
-  let watcher: FSWatcher | null = null
-  try {
-    const fileName = basename(configPath)
-    watcher = watch(dirname(configPath), (_event, changed) => {
-      if (!changed || changed.toString() === fileName) schedule()
-    })
-    watcher.on('error', () => { watcher?.close(); watcher = null })
-  } catch {
-    watcher = null
-  }
-  const poll = setInterval(schedule, options.pollMs ?? 30_000)
-  poll.unref?.()
-
+/** A provider's token prices as `seller start` and the plugin resolve them: config, environment and flags. */
+function configuredPricing(env: Record<string, string>, target: PriceReloadProvider): ProviderPricing {
+  const price = (key: string) => parseNonNegativeNumber(env[key], key, Number(target.configFields.find((field) => field.key === key)?.default ?? 0))
+  const services = parseServicePricingJson(env['ANTSEED_SERVICE_PRICING_JSON'])
   return {
-    reload,
-    stop: () => {
-      stopped = true
-      watcher?.close()
-      watcher = null
-      clearInterval(poll)
-      if (debounceTimer) clearTimeout(debounceTimer)
-      debounceTimer = null
+    defaults: {
+      inputUsdPerMillion: price(INPUT),
+      outputUsdPerMillion: price(OUTPUT),
+      ...(env[CACHED] ? { cachedInputUsdPerMillion: price(CACHED) } : {}),
     },
+    ...(services ? { services } : {}),
+  }
+}
+
+const priceOf = (pricing: ProviderPricing, service: string) => pricing.services?.[service] ?? pricing.defaults
+
+/**
+ * Applies token price edits to a running seller: the config file and the
+ * dashboard's overrides, read the way `seller start` reads them. Every other
+ * setting still waits for a restart, and so does a price that turns a paid
+ * service free or a free one paid, which decides at start whether the seller
+ * needs payments. An edit that can't be applied keeps every current price.
+ */
+export class SellerPriceReload {
+  private readonly _targets: readonly { target: PriceReloadProvider; atStart: ProviderPricing; reloadable: boolean }[]
+  private _timer: ReturnType<typeof setInterval> | null = null
+  private _stamp = ''
+  private _checking = false
+
+  constructor(private readonly _options: PriceReloadOptions) {
+    this._targets = _options.providers.map((target) => {
+      const atStart = configuredPricing(_options.pluginConfig(_options.started, target), target)
+      // Not for a plugin that sets prices of its own, nor a colony pool, which gave its workers the prices it started with.
+      const reloadable = isDeepStrictEqual(atStart, target.provider.pricing) && !target.provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY)
+      return { target, atStart, reloadable }
+    })
+  }
+
+  start(): this {
+    this._timer = setInterval(() => void this.check(), CHECK_MS)
+    this._timer.unref()
+    return this
+  }
+
+  stop(): void {
+    if (this._timer) clearInterval(this._timer)
+    this._timer = null
+  }
+
+  async check(): Promise<void> {
+    const { configPath, dataDir, runtimeOverrides, apply, log, warn } = this._options
+    if (this._checking) return
+    const stamp = `${fileStamp(resolveConfigPath(configPath))}|${fileStamp(configOverridesPath(dataDir))}`
+    if (stamp === this._stamp) return
+    this._stamp = stamp
+    this._checking = true
+    try {
+      const { config } = await loadSellerConfig(configPath, dataDir)
+      const updates = this._changedPrices(resolveEffectiveSellerConfig({ config, sellerOverrides: runtimeOverrides }))
+      if (updates.size === 0) return
+      apply(new Map([...updates].map(([target, pricing]) => [target.provider, pricing])))
+      log(`New prices applied for ${[...updates.keys()].map((target) => target.name).join(', ')}. Open payment channels never pay more than before.`)
+    } catch (error) {
+      warn(`Keeping the current prices: ${(error as Error).message}`)
+    } finally {
+      this._checking = false
+    }
+  }
+
+  private _changedPrices(seller: SellerCLIConfig): Map<PriceReloadProvider, ProviderPricing> {
+    const updates = new Map<PriceReloadProvider, ProviderPricing>()
+    for (const { target, atStart, reloadable } of this._targets) {
+      const { name, provider } = target
+      // A provider taken out of the config runs, at its current prices, until the restart.
+      if (!seller.providers[name]) continue
+      const next = configuredPricing(this._options.pluginConfig(seller, target), target)
+      const startServices = this._options.started.providers[name]?.services ?? {}
+      const offered = new Set([...Object.keys(startServices), ...Object.keys(atStart.services ?? {})])
+      const defaultsChange = !isDeepStrictEqual(next.defaults, provider.pricing.defaults)
+      // Likewise a service taken out; one added is not offered yet.
+      const services = Object.fromEntries([...offered].flatMap((service) => {
+        const removed = service in startServices && !(service in seller.providers[name]!.services)
+        const price = removed
+          ? provider.pricing.services?.[service] ?? (defaultsChange ? provider.pricing.defaults : undefined)
+          : next.services?.[service]
+        return price ? [[service, price]] : []
+      }))
+      const pricing: ProviderPricing = { defaults: next.defaults, ...(Object.keys(services).length > 0 ? { services } : {}) }
+      if (isDeepStrictEqual(pricing, provider.pricing)) continue
+      if (!reloadable) {
+        if (isDeepStrictEqual(pricing, atStart)) continue
+        throw new Error(`"${name}" takes new prices only when the seller restarts`)
+      }
+      for (const service of new Set([...offered, ...provider.services])) {
+        if (isChargeablePrice(priceOf(pricing, service)) !== isChargeablePrice(priceOf(provider.pricing, service))) {
+          throw new Error(`"${service}" changes between free and paid, which needs a seller restart`)
+        }
+      }
+      updates.set(target, pricing)
+    }
+    return updates
   }
 }
