@@ -10481,7 +10481,9 @@ test('a stream that fails before any content goes to the router\'s next recommen
       // Why the failed seller was picked, and its price, says nothing about this one.
       assert.equal(res.headers['x-antseed-route-selection'], undefined)
       assert.notEqual(last!.request.requestId, previous!.request.requestId)
-      assert.equal(sellerHealthOf(proxy, previous!.peer, now(), 'model-a').failures, 1)
+      // Three sellers that refuse in a row may be the buyer's own fault: none is blamed.
+      const blamed = answers.filter((answer) => answer === unavailable).length < 3 ? 1 : 0
+      assert.equal(sellerHealthOf(proxy, previous!.peer, now(), 'model-a')?.failures ?? 0, blamed)
     }
   })
 })
