@@ -1,10 +1,10 @@
 /**
  * Fail points: named places in the payment path, each between two steps that must both happen for the
  * books to stay consistent (right before or after a durable write or a send). The payment code only
- * reaches a point. Nothing in this repo's packages or apps installs a handler, reads a switch for one
- * or exports a way to set one, so in a shipped build every point returns at once. A test process
- * installs the handler on `globalThis` from outside (the testbench preloads one into the nodes it
- * starts) and decides there what a hit does: nothing, a crash, an error or a delay.
+ * reaches a point, which looks for a handler on `globalThis` and does nothing without one. Nothing in
+ * this repo's packages, apps or plugins installs one or reads a switch for one. The key is a public
+ * symbol, so any code that runs in the same process could: the testbench preloads a handler into the
+ * nodes it starts and decides there what a hit does (nothing, a crash, an error or a delay).
  */
 
 /** What a test process installs under `Symbol.for('antseed.failpoints')` on `globalThis`. */
@@ -69,6 +69,14 @@ export const FAILPOINTS = [
 ] as const;
 
 export type FailpointName = typeof FAILPOINTS[number];
+
+/**
+ * Whether a handler is installed. A call site asks before it awaits a point, so that without a handler
+ * it adds no turn to the path around it.
+ */
+export function failpointsArmed(): boolean {
+  return installedHandler() !== undefined;
+}
 
 /**
  * Reaches a fail point in an async path. Without a handler it returns one shared resolved promise.

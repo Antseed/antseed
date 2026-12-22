@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AbstractProvider, AbstractSigner } from 'ethers';
+import { BaseEvmClient, type ChainFailpointOp } from './base-evm-client.js';
+import { BuyerPaymentManager } from './buyer-payment-manager.js';
 import { ChannelsClient } from './channels-client.js';
+import { makeChannelsDomain, signSpendingAuth } from '@antseed/protocol/signatures';
 import { DepositsClient } from './deposits-client.js';
 import { FAILPOINTS, hitFailpoint, hitFailpointSync } from './failpoints.js';
 import { PaymentMux } from './payment-mux.js';
@@ -114,6 +117,36 @@ describe('fail points', () => {
       await call();
       expect(log).toEqual([`chain.${op}.before-send`, 'tx sent', `chain.${op}.after-send`, 'receipt read', `chain.${op}.after-receipt`]);
     }
+  });
+
+  it('without a handler a write with fail points keeps its place among the sends of one signer', async () => {
+    class Writer extends BaseEvmClient {
+      constructor(address: string, private readonly _op: ChainFailpointOp | null) { super('http://127.0.0.1:1', address, undefined, 31340); }
+      protected override _failpointOp() { return this._op; }
+      write(signer: AbstractSigner) { return this._execWrite(signer, ['function poke()'], 'poke'); }
+    }
+    const { provider, signer } = fakeChain([]);
+    const sent: string[] = [];
+    const send = signer.sendTransaction.bind(signer);
+    signer.sendTransaction = async (tx) => { sent.push(String(tx.to).slice(-2)); return send(tx); };
+    // Both are started at once and take the same steps, so both are ready to send in the same turn, in this order.
+    const first = new Writer('0x00000000000000000000000000000000000000c1', 'request-close').withProvider(provider);
+    const second = new Writer('0x00000000000000000000000000000000000000c2', null).withProvider(provider);
+    await Promise.all([first.write(signer), second.write(signer)]);
+    expect(sent.map((to) => to.toLowerCase())).toEqual(['c1', 'c2']);
+  });
+
+  it('without a handler a SpendingAuth is signed in as many turns as signSpendingAuth takes alone', async () => {
+    const signer = { signTypedData: async () => '0x11' } as unknown as AbstractSigner;
+    const domain = makeChannelsDomain(31341, ADDRESS);
+    const message = { channelId: CHANNEL, cumulativeAmount: 5n, metadataHash: CHANNEL };
+    const manager = Object.assign(Object.create(BuyerPaymentManager.prototype), { _signer: signer, _channelsDomain: domain }) as { _signSpendingAuth(m: typeof message): Promise<string> };
+    const order: string[] = [];
+    await Promise.all([
+      manager._signSpendingAuth(message).then(() => { order.push('manager'); }),
+      signSpendingAuth(signer, domain, message).then(() => { order.push('alone'); }),
+    ]);
+    expect(order).toEqual(['manager', 'alone']);
   });
 
   it('an error at a chain point stops the write there', async () => {

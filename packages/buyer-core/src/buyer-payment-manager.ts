@@ -26,7 +26,7 @@ import {
 import type { SpendingAuthMessage, SpendingAuthMetadata } from '@antseed/protocol/signatures';
 import { decodeWorkerTail, MAX_WORKERS_PER_CHANNEL, withWorkerAttribution } from '@antseed/protocol/worker-attribution';
 import { debugLog, debugWarn } from './debug.js';
-import { hitFailpoint } from './failpoints.js';
+import { failpointsArmed, hitFailpoint } from './failpoints.js';
 import { peerIdToAddress, type PeerId } from '@antseed/protocol/peer-id';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import type { PeerMetadata } from '@antseed/protocol/peer-metadata';
@@ -1826,10 +1826,13 @@ export class BuyerPaymentManager {
    * Every SpendingAuth the buyer signs. The fail point sits after the signature exists and before
    * anything is done with it: persisting it comes first, sending it after that.
    */
-  private async _signSpendingAuth(message: SpendingAuthMessage): Promise<string> {
-    const signature = await signSpendingAuth(this._signer, this._channelsDomain, message);
-    await hitFailpoint('buyer.spending-auth.after-sign', `${message.channelId}:${message.cumulativeAmount}`);
-    return signature;
+  private _signSpendingAuth(message: SpendingAuthMessage): Promise<string> {
+    const signature = signSpendingAuth(this._signer, this._channelsDomain, message);
+    if (!failpointsArmed()) return signature;
+    return signature.then(async (signed) => {
+      await hitFailpoint('buyer.spending-auth.after-sign', `${message.channelId}:${message.cumulativeAmount}`);
+      return signed;
+    });
   }
 
   private _signReserveAuth(channelId: string, maxAmount: bigint, deadline: number): Promise<string> {

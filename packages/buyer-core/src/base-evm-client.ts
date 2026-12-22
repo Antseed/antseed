@@ -21,7 +21,7 @@ import {
   type TransactionRequest,
   type TransactionResponse,
 } from 'ethers';
-import { hitFailpoint } from './failpoints.js';
+import { failpointsArmed, hitFailpoint } from './failpoints.js';
 
 const FALLBACK_STALL_TIMEOUT_MS = 750;
 
@@ -417,15 +417,17 @@ export abstract class BaseEvmClient {
     failpointOp: ChainFailpointOp | null = null,
   ): Promise<TransactionReceipt> {
     const owner = {};
-    if (failpointOp) await hitFailpoint(`chain.${failpointOp}.before-send`);
+    // Unarmed, a write must reach the nonce lock in the turn it was ready in: no await may come before it.
+    const op = failpointsArmed() ? failpointOp : null;
+    if (op) await hitFailpoint(`chain.${op}.before-send`);
     const tx = await this._sendBuffered(connected, signerAddress, populated, owner);
-    if (failpointOp) await hitFailpoint(`chain.${failpointOp}.after-send`);
+    if (op) await hitFailpoint(`chain.${op}.after-send`);
     const replaceable = !(connected instanceof NonceManager) && typeof tx.nonce === 'number' && tx.nonce === populated.nonce;
-    const receipt = await this._waitForReceipt(
+    const receipt = this._waitForReceipt(
       tx,
       replaceable ? () => this._speedUp(connected, signerAddress, populated, owner, maxFeePerGasWei) : undefined,
     );
-    if (failpointOp) await hitFailpoint(`chain.${failpointOp}.after-receipt`);
+    if (op) await receipt.then(() => hitFailpoint(`chain.${op}.after-receipt`));
     return receipt;
   }
 
