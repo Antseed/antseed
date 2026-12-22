@@ -470,12 +470,6 @@ export {
   type StoredVerificationSample,
   type VerificationSampleConfig,
 } from './verification/index.js';
-export {
-  MAX_ATTESTED_CONFIG_JSON_LENGTH,
-  MAX_ATTESTED_BODY_INJECT_LENGTH,
-  parseAttestedSellerConfig,
-  type AttestedSellerConfig,
-} from './verification/tee-status.js';
 export { resolveProvider } from './proxy/provider-detection.js';
 export {
   detectRequestServiceApiProtocol,

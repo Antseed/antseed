@@ -5,7 +5,12 @@ import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type VerifyOutcome } from '../plugins/verifier.js'
 
 type Peer = { peerId: string; capabilities?: string[] }
-type Entry = { outcome?: Omit<VerifyOutcome, 'ok'>; checkedAt: number; failures?: number; expiresAt?: number }
+type Entry = { outcome?: Omit<VerifyOutcome, 'ok'>; checkedAt: number; failures?: number; expiresAt?: number; rejection?: Entry }
+
+/** The entry's last definitive verdict: its own, or the rejection a transient result could not replace. */
+function settledEntry(entry: Entry | undefined): Entry | undefined {
+  return entry?.outcome?.transient ? entry.rejection : entry
+}
 
 export interface TeeSnapshotOptions {
   /** Return evidence only for this peer, including its bounded `sellerConfig` when verified. */
@@ -72,21 +77,24 @@ export class TeeVerification {
     })
     let entry = previous?.state.data
     const priorFailures = entry?.failures
-    if (force && previous && entry !== undefined) {
-      // A forced recheck (e.g. after a reconnect) must immediately retire any
-      // prior cached verdict — even if a refresh is already pending — so a
-      // timeout or busy error cannot leave stale proof in teeProvenScope/snapshot.
+    const settled = settledEntry(entry)
+    const rejection = settled?.outcome?.sellerNodeVerified ? undefined : settled
+    // A forced recheck (e.g. after a reconnect) retires a prior pass at once, so a timeout or
+    // busy error cannot leave stale proof in teeProvenScope/snapshot. It also replaces a pending
+    // check, unless that one was forced too. A prior rejection stands until a check settles.
+    if (force && previous && entry !== undefined && (!rejection || (pending && previous.meta?.forced !== true))) {
       cache.remove(previous)
-      previous = undefined
+      if (rejection) this.queries.setQueryData<Entry>(queryKey, entry)
+      else entry = undefined
+      previous = cache.find<Entry>({ queryKey, exact: true })
       pending = false
-      entry = undefined
     }
     // A pass that a newer failure (another identity's check) has overtaken is
     // not reused: the seller is checked again before it counts.
     const overtaken = entry?.outcome?.verified === true
       && cache.findAll({ queryKey: [peer.peerId, chosen ?? '', fingerprint] }).some((other) => {
-        const verdict = other.state.data as Entry | undefined
-        return Boolean(verdict?.outcome && !verdict.outcome.transient && !verdict.outcome.verified && verdict.checkedAt > entry.checkedAt)
+        const verdict = settledEntry(other.state.data as Entry | undefined)
+        return Boolean(verdict?.outcome && !verdict.outcome.verified && verdict.checkedAt > entry.checkedAt)
       })
     if (!pending && !force && !overtaken && entry?.outcome && !entry.outcome.transient && this.cacheExpiry(entry, maxAgeMs) > this.now()) return allow(entry.outcome)
     if (!pending && this.activeChecks >= 8) {
@@ -98,19 +106,19 @@ export class TeeVerification {
     }
     const checkedAt = pending ? Number(previous!.meta?.checkedAt) : this.now()
     const options = {
-      queryKey, staleTime: 0, meta: { checkedAt },
+      queryKey, staleTime: 0, meta: { checkedAt, forced: force },
       queryFn: async (): Promise<Entry> => {
         this.activeChecks += 1
         try {
           const { ok: _allowed, ...outcome } = await Promise.resolve().then(run)
-          if (outcome.transient) return { checkedAt, outcome, failures: priorFailures }
+          if (outcome.transient) return { checkedAt, outcome, failures: priorFailures, rejection }
           if (chosen !== TEE_VERIFIER_ID || outcome.verified === true) return { checkedAt, outcome }
           const failures = (priorFailures ?? 0) + 1
           const jitter = failures === 1 ? 1 : 1 + (this.random() - 0.5) * 0.4
           const delay = Math.round(Math.min(TEE_MAX_AGE_MS * 2 ** (failures - 1) * jitter, TEE_FAILURE_MAX_RETRY_DELAY_MS))
           return { checkedAt, outcome, failures, expiresAt: checkedAt + delay }
         } catch (error: unknown) {
-          return { checkedAt, failures: priorFailures, outcome: {
+          return { checkedAt, failures: priorFailures, rejection, outcome: {
             verified: false, transient: true, reason: error instanceof Error ? error.message : 'Verification unavailable',
           } }
         } finally {
@@ -140,8 +148,8 @@ export class TeeVerification {
     let newestFailure: Entry | undefined
     for (const query of this.teeQueries(peer)) {
       if (query.state.fetchStatus === 'fetching') continue
-      const entry = query.state.data as Entry | undefined
-      if (!entry?.outcome || entry.outcome.transient) continue
+      const entry = settledEntry(query.state.data as Entry | undefined)
+      if (!entry?.outcome) continue
       if (entry.outcome.sellerNodeVerified) {
         latestPassAt = Math.max(latestPassAt, entry.checkedAt)
       } else if ((!newestFailure || entry.checkedAt > newestFailure.checkedAt) && this.cacheExpiry(entry, TEE_MAX_AGE_MS) > now) {
@@ -174,8 +182,8 @@ export class TeeVerification {
   private newestSettledCheck(peer: Peer): Entry | null {
     let newest: Entry | null = null
     for (const query of this.teeQueries(peer)) {
-      const entry = query.state.data as Entry | undefined
-      if (!entry?.outcome || entry.outcome.transient) continue
+      const entry = settledEntry(query.state.data as Entry | undefined)
+      if (!entry?.outcome) continue
       if (!newest || entry.checkedAt > newest.checkedAt) newest = entry
     }
     return newest
@@ -210,19 +218,20 @@ export class TeeVerification {
       const checking = query.state.fetchStatus === 'fetching'
       const entry = checking ? { checkedAt: Number(query.meta?.checkedAt) } : query.state.data
       if (!entry) continue
-      // As in teeProvenScope, a newer failure under any buyer identity supersedes this pass.
-      const includeSellerConfig = sellerConfigPeerId !== undefined && normalizedPeerId === sellerConfigPeerId
-        && this.newestSettledCheck(peer)?.outcome?.sellerNodeVerified === true
+      // As in teeProvenScope, a newer verdict under any buyer identity supersedes this one.
+      const newest = checking ? null : this.newestSettledCheck(peer)
+      const latest: Entry = newest && newest.checkedAt > entry.checkedAt ? newest : entry
+      const { outcome } = latest
       evidence.push({
-        peerId: peer.peerId, verifierId: TEE_VERIFIER_ID, verifierVersion: entry.outcome?.version,
-        fingerprint, checkedAt: entry.checkedAt, expiresAt: checking ? 0 : this.cacheExpiry(entry, TEE_BADGE_MAX_AGE_MS),
-        sellerNodeVerified: entry.outcome?.sellerNodeVerified === true,
-        claims: entry.outcome?.claims ?? [], reason: entry.outcome?.reason,
-        ...(includeSellerConfig && entry.outcome?.sellerNodeVerified === true && entry.outcome.sellerConfig
-          ? { sellerConfig: entry.outcome.sellerConfig }
+        peerId: peer.peerId, verifierId: TEE_VERIFIER_ID, verifierVersion: outcome?.version,
+        fingerprint, checkedAt: latest.checkedAt, expiresAt: checking ? 0 : this.cacheExpiry(latest, TEE_BADGE_MAX_AGE_MS),
+        sellerNodeVerified: outcome?.sellerNodeVerified === true,
+        claims: outcome?.claims ?? [], reason: outcome?.reason,
+        ...(normalizedPeerId === sellerConfigPeerId && outcome?.sellerNodeVerified === true && outcome.sellerConfig
+          ? { sellerConfig: outcome.sellerConfig }
           : {}),
         checking,
-        unavailable: entry.outcome?.transient === true,
+        unavailable: outcome?.transient === true,
       })
     }
     return {

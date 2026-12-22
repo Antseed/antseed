@@ -6282,7 +6282,6 @@ export class BuyerProxy {
     const {
       'x-antseed-pin-peer': _pinPeer,
       'x-antseed-prefer-peer': _preferPeer,
-      [ANTSEED_REQUIRE_TEE_HEADER]: _requireTee,
       [BUYER_IDENTITY_HEADER]: buyerIdentity,
       [MAX_VIDEO_COST_HEADER]: maxVideoCostHeader,
       [REQUIRED_PARAMETERS_HEADER]: _requiredParameters,

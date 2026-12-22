@@ -460,26 +460,111 @@ test('snapshot omits sellerConfig on bulk reads, returns it on per-peer/checked 
   service.close();
 });
 
-test('a newer failed attestation from another identity hides the sellerConfig an older pass gave', async () => {
-  const sellerConfig: AttestedSellerConfig = {
-    platform: 'dstack',
-    configJson: JSON.stringify({ providers: [{ plugin: 'openai', baseUrl: 'https://api.example.com' }] }),
-  };
+test('evidence for a seller comes from its newest settled check under any identity', async () => {
+  const config = (name: string): AttestedSellerConfig => ({ platform: 'dstack', configJson: JSON.stringify({ name }) });
   const fail = async (): Promise<VerifyOutcome> => ({ ok: false, verified: false, sellerNodeVerified: false, reason: 'not an approved TEE seller build' });
   let now = 100;
   const service = new TeeVerification(strict, () => now);
-  await service.verifyForDisplay(peer, async () => ({ ...pass, sellerConfig }));
-  assert.deepEqual(service.snapshot([peer], { peerId: peer.peerId }).evidence[0]?.sellerConfig, sellerConfig);
+  const read = () => {
+    const evidence = service.snapshot([peer], { peerId: peer.peerId }).evidence[0]!;
+    assert.deepEqual(service.snapshot([peer], { includeSellerConfigForPeerId: peer.peerId }).evidence[0], evidence, 'checked read');
+    return evidence;
+  };
+  const checkAs = async (identity: string, run: () => Promise<VerifyOutcome>) => {
+    now += 1_000;
+    await service.verify(peer, strict, run, false, identity);
+    return read();
+  };
+  await service.verifyForDisplay(peer, async () => ({ ...pass, version: '1', sellerConfig: config('old') }));
+  assert.deepEqual(read().sellerConfig, config('old'));
 
-  now += 1_000;
-  await service.verify(peer, strict, fail, false, 'team-a');
-  assert.equal('sellerConfig' in service.snapshot([peer], { peerId: peer.peerId }).evidence[0]!, false, 'per-peer read');
-  assert.equal('sellerConfig' in service.snapshot([peer], { includeSellerConfigForPeerId: peer.peerId }).evidence[0]!, false, 'checked read');
+  // A redeploy another identity attested: the display check still reuses its day-long pass, the evidence is the newer one.
+  const redeployed = await checkAs('team-a', async () => ({ ...pass, version: '2', sellerConfig: config('new') }));
+  assert.equal((await service.verifyForDisplay(peer, async () => { assert.fail('the display pass is in date'); })).ok, true);
+  assert.deepEqual(read(), redeployed);
+  assert.deepEqual([redeployed.sellerConfig, redeployed.verifierVersion, redeployed.checkedAt, redeployed.expiresAt],
+    [config('new'), '2', now, now + TEE_BADGE_MAX_AGE_MS]);
 
-  now += 1_000;
-  await service.verify(peer, strict, async () => pass, false, 'team-b');
-  assert.deepEqual(service.snapshot([peer], { peerId: peer.peerId }).evidence[0]?.sellerConfig, sellerConfig, 'a newer pass restores it');
+  const failed = await checkAs('team-b', fail);
+  assert.deepEqual([failed.sellerNodeVerified, failed.reason, failed.checkedAt], [false, 'not an approved TEE seller build', now]);
+  assert.equal('sellerConfig' in failed, false, 'a newer rejection hides it');
+
+  const passed = await checkAs('team-c', async () => pass);
+  assert.equal(passed.sellerNodeVerified, true);
+  assert.equal('sellerConfig' in passed, false, 'a newer pass without a config never brings an older one back');
   service.close();
+});
+
+test('a forced recheck replaces a pending check, keeps the rejection, and is shared', async () => {
+  let now = 100;
+  const service = new TeeVerification(strict, () => now);
+  await service.verifyForDisplay(peer, async () => pass);
+  now += 1_000;
+  await service.verify(peer, strict, failAttestation, false, 'team-a');
+  now += TEE_MAX_AGE_MS;
+  let finishPending!: (outcome: VerifyOutcome) => void;
+  const pending = service.verify(peer, strict, () => new Promise<VerifyOutcome>((resolve) => { finishPending = resolve; }), false, 'team-a');
+  await Promise.resolve();
+
+  let forcedRuns = 0;
+  let finishForced!: (outcome: VerifyOutcome) => void;
+  const force = () => service.verify(peer, strict, () => new Promise<VerifyOutcome>((resolve) => { forcedRuns += 1; finishForced = resolve; }), true, 'team-a');
+  const forced = [force(), force()];
+  await Promise.resolve();
+  assert.equal(forcedRuns, 1, 'one new check, which a second forced caller joins');
+  assert.equal(service.teeProvenScope(peer), null, 'the rejection stands while it runs');
+
+  finishPending(pass);
+  assert.equal((await pending).ok, false, 'the check from before the reconnect does not count');
+  assert.equal(service.teeProvenScope(peer), null);
+  finishForced({ ok: false, verified: false, transient: true, reason: 'Request aborted' });
+  assert.deepEqual((await Promise.all(forced)).map((outcome) => outcome.reason), ['Request aborted', 'Request aborted']);
+  assert.equal(service.teeProvenScope(peer), null, 'the rejection stands after it could not finish');
+
+  now += 1_000;
+  await service.verify(peer, strict, async () => pass, true, 'team-a');
+  assert.equal(service.teeProvenScope(peer), 'seller-node');
+  service.close();
+});
+
+test('a rejection outlives retries that could not finish, until a check passes', async () => {
+  const sellerConfig: AttestedSellerConfig = { platform: 'dstack', configJson: '{}' };
+  const reject = async (): Promise<VerifyOutcome> => ({ ok: false, verified: false, sellerNodeVerified: false, reason: 'not an approved TEE seller build' });
+  const retries: [string, () => Promise<VerifyOutcome>, boolean][] = [
+    ['cancelled', async () => ({ ok: false, verified: false, transient: true, reason: 'Request aborted' }), false],
+    ['throwing', async () => { throw new Error('connection closed'); }, false],
+    ['forced and cancelled', async () => ({ ok: false, verified: false, transient: true, reason: 'Request aborted' }), true],
+  ];
+  for (const [name, retry, force] of retries) {
+    let now = 100;
+    const service = new TeeVerification(strict, () => now);
+    const assertHidden = (when: string): void => {
+      assert.equal('sellerConfig' in service.snapshot([peer], { peerId: peer.peerId }).evidence[0]!, false, `${name}: config ${when}`);
+      assert.equal(service.teeProvenScope(peer), null, `${name}: scope ${when}`);
+    };
+    await service.verifyForDisplay(peer, async () => ({ ...pass, sellerConfig }));
+    now += 1_000;
+    await service.verify(peer, strict, reject, false, 'team-a');
+    if (!force) now += TEE_MAX_AGE_MS;
+    let runs = 0;
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      const retried = service.verify(peer, strict, async () => { runs += 1; return retry(); }, force, 'team-a');
+      assertHidden(`during retry ${attempt}`);
+      assert.equal((await retried).transient, true);
+      assert.equal(runs, attempt, `${name}: an unfinished retry can be repeated at once`);
+      assertHidden(`after retry ${attempt}`);
+    }
+    // The rejection keeps its own date: it blocks a request only while it is in date.
+    assert.equal(service.teeFailure(peer), force ? 'not an approved TEE seller build' : null, `${name}: failure`);
+
+    let displayRuns = 0;
+    await service.verifyForDisplay(peer, async () => { displayRuns += 1; return { ...pass, sellerConfig }; });
+    assert.equal(displayRuns, 1, `${name}: the overtaken pass is not reused`);
+    assert.deepEqual(service.snapshot([peer], { peerId: peer.peerId }).evidence[0]?.sellerConfig, sellerConfig, `${name}: a newer pass restores it`);
+    assert.equal(service.teeProvenScope(peer), 'seller-node');
+    assert.equal(service.teeFailure(peer), null);
+    service.close();
+  }
 });
 
 test('forced recheck during a pending refresh immediately invalidates old proof across routing, teeProvenScope, and snapshot', async () => {
