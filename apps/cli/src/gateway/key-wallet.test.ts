@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { GatewayAlerts } from './alerts/engine.js'
 import { createKeyWalletReader } from './key-wallet.js'
+import { GatewayStore } from './store.js'
 
 const NOW = 1_800_000_000
 const channel = (overrides: Record<string, unknown>) => ({ channelId: 'c1', status: 'active', cumulativeSigned: '500000', settledAmount: null, ...overrides })
@@ -55,14 +60,46 @@ test('the key balance reports the pending spend the buyer works out from its sto
   )
 })
 
-test('the key balance is stale when the buyer says no current chain read confirms its figures', async () => {
+test('channel figures no current chain read confirms mark the pending spend stale, not the balance', async () => {
+  let balanceStale = false
   await withBuyer(
-    () => ({ ...BALANCES, channels: { pending: '0.100000', held: '0.000000', unaccountedReserved: null, stale: true } }),
+    () => ({ ...BALANCES, ...(balanceStale ? { stale: true } : {}), channels: { pending: '0.100000', held: '0.000000', unaccountedReserved: null, stale: true } }),
     async (reader) => {
       const balance = await reader.balance('team-a')
-      assert.deepEqual([balance?.pending, balance?.stale], ['0.100000', true])
+      assert.deepEqual([balance?.pending, balance?.stale, balance?.pendingStale], ['0.100000', false, true])
+      balanceStale = true
+      assert.equal((await reader.balance('team-a'))?.stale, true, 'the buyer could not read the balance itself')
     },
   )
+})
+
+test('a low balance alerts while the buyer is still reading its channels from the chain', async (context) => {
+  const dir = mkdtempSync(join(tmpdir(), 'antseed-key-wallet-'))
+  const store = new GatewayStore(dir)
+  context.after(() => {
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const { id: workspaceId } = store.defaultWorkspace()
+  store.createAlertDestination({ workspaceId, kind: 'webhook', label: 'Ops', target: 'https://hooks.example.test/x', secret: 'whsec_test', events: ['balance'], enabled: true })
+  store.setAlertSettings(workspaceId, { lowBalanceUsdc: 10_000_000, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
+  const sent: string[] = []
+  await withBuyer(
+    () => ({ ...BALANCES, channels: { pending: '0.100000', held: '1.000000', unaccountedReserved: null, stale: true } }),
+    async (reader) => {
+      const alerts = new GatewayAlerts({
+        store,
+        transport: { send: async (_destination, event) => { sent.push(event.type) }, emailConfigured: () => false },
+        balance: (name) => reader.balance(name),
+        walletAddress: async () => null,
+        spendFeedState: () => 'reporting',
+        emptyRecoveryUsdc: 500_000,
+      })
+      await alerts.tick()
+      await alerts.stop()
+    },
+  )
+  assert.deepEqual(sent, ['balance.low'])
 })
 
 test('for a buyer that predates reporting pending spend, the rows its store calls open count', async () => {
@@ -75,12 +112,12 @@ test('for a buyer that predates reporting pending spend, the rows its store call
     ] } : null),
     async (reader, paths) => {
       const first = await reader.balance('team-a')
-      assert.deepEqual([first?.pending, first?.stale], ['0.400000', false])
+      assert.deepEqual([first?.pending, first?.pendingStale], ['0.400000', false])
       assert.deepEqual(paths, ['/_antseed/balances', '/_antseed/channels'])
-      // Its channel list fails: the last known pending, not zero, marked stale.
+      // Its channel list fails: the last known pending, not zero, marked stale (the balance itself was read).
       channelsUp = false
       const second = await reader.balance('team-a')
-      assert.deepEqual([second?.pending, second?.stale], ['0.400000', true])
+      assert.deepEqual([second?.pending, second?.pendingStale], ['0.400000', true])
       assert.equal(await reader.balance('team-b'), null, 'never read for this wallet: unknown')
     },
   )

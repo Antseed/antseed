@@ -75,7 +75,7 @@ export function createKeyWalletReader(options: KeyWalletReaderOptions) {
   })
   const cache = new ChainReadCache({ now, errorRetryMs: 30_000 })
   // For a buyer that predates reporting pending spend: the last figure read
-  // per identity, served (as stale) when its channel list fails, since zero
+  // per identity, served (as `pendingStale`) when its channel list fails, since zero
   // would count signed spend as still owned.
   const lastPending = new Map<string, bigint>()
   let prices: { at: number; value: RetailPriceMap | null } | null = null
@@ -117,7 +117,8 @@ export function createKeyWalletReader(options: KeyWalletReaderOptions) {
         wallet: raw['walletUsdc'] === null || raw['walletUsdc'] === undefined ? null : balances.walletUsdc,
         creditLimit: balances.creditLimit,
         operator: balances.operator,
-        stale: raw['stale'] === true || pendingStale,
+        stale: raw['stale'] === true,
+        pendingStale,
       }
     },
 
