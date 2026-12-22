@@ -7,7 +7,7 @@ import { SellerRequestHandler, assertSingleRoutingService } from '../src/seller-
 import { ConnectionState } from '../src/types/connection.js';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '../src/types/http.js';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
-import { decodeHttpResponse, decodeHttpResponseChunk, encodeHttpRequest } from '../src/proxy/request-codec.js';
+import { decodeHttpResponse, encodeHttpRequest } from '../src/proxy/request-codec.js';
 import { ProxyMux } from '../src/proxy/proxy-mux.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1, MessageType, PAYMENT_CODE_CHANNEL_EXHAUSTED, type ResponseAuthPayload } from '../src/types/protocol.js';
@@ -1540,10 +1540,11 @@ describe('response auth for a lane refusal before payment', () => {
     // Read the streamed response through the buyer's own mux and verify the ResponseAuth receipt against it.
     let startResp: SerializedHttpResponse | null = null;
     const chunks: Uint8Array[] = [];
+    const done: boolean[] = [];
     const buyerMux = new VerificationMux({ send: () => {} } as any);
     const authPromise = buyerMux.waitForResponseAuth(request.requestId, 100);
     const buyerProxy = new ProxyMux({ send: () => {} } as any);
-    buyerProxy.sendProxyRequest(request, (response) => { startResp = response; }, (chunk) => { if (chunk.data.length > 0) chunks.push(chunk.data); });
+    buyerProxy.sendProxyRequest(request, (response) => { startResp = response; }, (chunk) => { chunks.push(chunk.data); done.push(chunk.done); });
     for (const frame of frames) {
       const { message } = decodeFrame(frame)!;
       await (message.type === MessageType.VerificationResponseAuth ? buyerMux : buyerProxy).handleFrame(message);
@@ -1554,6 +1555,9 @@ describe('response auth for a lane refusal before payment', () => {
       .filter((type) => type === MessageType.HttpResponseChunk || type === MessageType.HttpResponseEnd);
     expect(answerTypes.filter((type) => type === MessageType.HttpResponseEnd)).toHaveLength(1);
     expect(answerTypes.at(-1)).toBe(MessageType.HttpResponseEnd);
+    // The buyer sees that end too. Its mux drops whatever follows, so the frames are checked as well.
+    expect(done.filter(Boolean)).toHaveLength(1);
+    expect(done.at(-1)).toBe(true);
     expect(startResp).not.toBeNull();
     const reconstructedBody = Buffer.concat(chunks.map((c) => Buffer.from(c)));
     expect(reconstructedBody.toString('utf8')).toContain('event: message_start');
