@@ -412,4 +412,13 @@ describe('AntseedNode verification signals', () => {
       }
     });
   });
+
+  it('disables verification signals instead of throwing when an optional V2 KBF address is malformed', async () => {
+    await withNode(
+      { verificationV2: { ...ADDRESSES, kbfAuditsV2: 'not-a-valid-address' } },
+      async (node) => {
+        expect(node._verificationSignalsClient).toBeNull();
+      },
+    );
+  });
 });

@@ -720,3 +720,44 @@ test('a late-mined tx whose rows are now already-on-chain still reconciles its f
   assert.equal(repaired.models['model-a']?.blockNumber, 42)
   assert.equal(repaired.models['model-a']?.error, null)
 })
+
+test('retrying a split model submission carries an already-mined part-1 SAME reservation into part 2', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'antseed-submit-v2-split-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const evidenceDir = join(root, 'evidence')
+  const banksDir = join(root, 'banks')
+  const auditor = new Wallet(Wallet.createRandom().privateKey)
+  const seller = new Wallet(Wallet.createRandom().privateKey)
+  const [aliasA, aliasB] = ['model-a', 'model-a-alias']
+  const [hashA, hashB] = [serviceHash(aliasA), serviceHash(aliasB)]
+  // Order so the lower-hash service sits in part 1 (already mined) and the higher-hash service sits in part 2.
+  const firstAlias = hashA < hashB ? aliasA : aliasB
+  const secondAlias = hashA < hashB ? aliasB : aliasA
+  const minedHash = serviceHash(firstAlias)
+  const secondHash = serviceHash(secondAlias)
+  const ref = referenceFixture('model-a', 20)
+  await writeSignedAuditRun({
+    evidenceDir, banksDir, runId: 'run-split', epoch: '7', auditor,
+    audits: [
+      { agentId: '1', seller, model: 'model-a', service: firstAlias, verdict: 'SAME', reference: ref, auditSalt: 'part-1' },
+      { agentId: '1', seller, model: 'model-a', service: secondAlias, verdict: 'SAME', reference: ref, auditSalt: 'part-2' },
+    ],
+  })
+  const config = { verifier: FIXTURE_CONFIG } as unknown as AntseedConfig
+  const { suite, calls } = mockV2Suite({ epoch: 7n })
+  ;(suite.kbf as unknown as { reportKey: (_e: bigint, _a: bigint, svc: string) => Promise<string> }).reportKey = async (_e, _a, svc) => svc
+  ;(suite.kbf as unknown as { reportOf: (key: string) => Promise<number> }).reportOf = async (key) => (
+    key === minedHash ? VERIFIER_VERDICT.SAME : VERIFIER_VERDICT.NONE
+  )
+
+  // maxResultsPerSubmission: 1 forces agent 1's two aliases into part 1 (mined) and part 2 (retry).
+  const res = await submitV2({
+    config, suite, evidenceDir, banksDir, address: auditor.address, signer: auditor,
+    testTiming: null, target: null, dryRun: false, runId: 'run-split', maxResultsPerSubmission: 1,
+  })
+  assert.equal(calls.length, 0, 'part 2 must not submit a second SAME for the already-mined seller')
+  assert.deepEqual(
+    res.dropped.map((row) => [row.serviceHash, row.code]),
+    [[minedHash, 'already-on-chain'], [secondHash, 'one-same-per-seller']],
+  )
+})

@@ -29,11 +29,18 @@ export function forgeSupportsEtherscanApiVersion(help = null) {
   return text.includes('--etherscan-api-version');
 }
 
+/** Compiles contracts using the exact compiler flags and environment that a broadcast will run with. */
+export function buildForgeContracts({ env, replaceEnv = false } = {}) {
+  run('forge', ['build', '--via-ir'], { cwd: CONTRACTS_ROOT, env, replaceEnv });
+}
+
 /**
  * Runs a Foundry script. `contractNames` maps Solidity contract names to
  * ledger keys so a migration never has to parse broadcast files itself.
  */
-export function runForgeScript({ target, rpcUrl, broadcast, verify, etherscanApiKey, env, walletArgs = [], slow = false }) {
+export function runForgeScript({
+  target, rpcUrl, broadcast, verify, etherscanApiKey, env, replaceEnv = false, walletArgs = [], slow = false,
+}) {
   const args = ['script', target, '--rpc-url', rpcUrl, '--via-ir', ...walletArgs];
   if (broadcast) {
     args.push('--broadcast', '--slow');
@@ -45,7 +52,7 @@ export function runForgeScript({ target, rpcUrl, broadcast, verify, etherscanApi
       if (forgeSupportsEtherscanApiVersion()) args.push('--etherscan-api-version', 'v2');
     }
   }
-  run('forge', args, { cwd: CONTRACTS_ROOT, env });
+  run('forge', args, { cwd: CONTRACTS_ROOT, env, replaceEnv });
 }
 
 /** Converts a Foundry broadcast file into ledger transactions and contract entries. */

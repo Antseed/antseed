@@ -75,7 +75,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
     bytes32 private constant SERVICE_A = bytes32(uint256(1));
     bytes32 private constant SERVICE_B = bytes32(uint256(2));
     bytes32 private constant EVIDENCE = keccak256("evidence");
-    string private constant EVIDENCE_URI = "ipfs://example-evidence";
+    string private constant EVIDENCE_URI = "ipfs://bafyexampleevidence";
 
     AntseedKbfAuditsV2.ModelVerdict private constant NONE = AntseedKbfAuditsV2.ModelVerdict.NONE;
     AntseedKbfAuditsV2.ModelVerdict private constant SAME = AntseedKbfAuditsV2.ModelVerdict.SAME;
@@ -283,6 +283,26 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         }
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, "", _one(agentId, SERVICE_A, SAME));
         vm.stopPrank();
+    }
+
+    function test_diffRequiresIpfsCidEvidenceUri() public {
+        string[6] memory rejected = [
+            "", "https://example.com/e", "ipfs://", "ipfs:///", "ipfs://bad-cid", "ipfs://bafyvalid/sub"
+        ];
+        vm.startPrank(auditorA);
+        for (uint256 i; i < rejected.length; ++i) {
+            vm.expectRevert(VerificationLib.InvalidUri.selector);
+            kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, rejected[i], _one(agentId, SERVICE_A, DIFF));
+        }
+        // Non-DIFF batches keep accepting empty or HTTPS evidence URIs.
+        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, "", _one(agentId, SERVICE_A, SAME));
+        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, "", _one(agentId, SERVICE_B, UNDETERMINED));
+        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, "https://example.com/e", _one(agentId, SERVICE_A, SAME));
+        // DIFF batches require an `ipfs://<cid>` URI (with optional trailing slash).
+        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, "ipfs://bafyvalidcid123", _one(agentId, SERVICE_A, DIFF));
+        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, "ipfs://bafyvalidcid123/", _one(agentId, SERVICE_B, DIFF));
+        vm.stopPrank();
+        assertEq(uint8(kbf.reportOf(_key(), auditorA)), uint8(DIFF));
     }
 
     function test_evidenceUriRejectsUnsafeCharacters() public {

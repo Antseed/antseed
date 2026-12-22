@@ -6,7 +6,7 @@ import { createCachedMulticallReader, type MulticallRequest } from './multicall.
 import { VERIFIER_VERDICT, serviceHash } from './verification/common.js';
 import { KBF_AUDITS_V2_ABI } from './verification/kbf-audits-v2-client.js';
 import { buildLivePolicyPlan, resolveLivePolicyState } from './verification/live-policy.js';
-import { VERIFICATION_REGISTRY_ABI } from './verification/verification-registry-client.js';
+import { agentMultipliersRequest } from './verification/verification-registry-client.js';
 
 export interface VerificationServiceQuery {
   agentId: number;
@@ -30,7 +30,6 @@ export interface ServiceVerdicts {
   policyInactive?: boolean;
 }
 
-const REGISTRY_IFACE = new Interface(VERIFICATION_REGISTRY_ABI);
 const KBF_IFACE = new Interface(KBF_AUDITS_V2_ABI);
 
 /** Distinct verification keys per positive agent id. */
@@ -110,7 +109,7 @@ export class VerificationV2SignalsClient {
       return {
         agentId,
         status: push({ target: this._kbf, iface: KBF_IFACE, method: 'modelStatus', args: [id] }),
-        multipliers: push({ target: this._registry, iface: REGISTRY_IFACE, method: 'agentMultipliers', args: [id] }),
+        multipliers: push(agentMultipliersRequest(this._registry, id)),
         services: keys.map((key) => ({
           key,
           verdict: push({ target: this._kbf, iface: KBF_IFACE, method: 'liveModelVerdict', args: [id, serviceHash(key)] }),

@@ -178,8 +178,8 @@ describe('verification registry multipliers', () => {
       [REGISTRY, 'policyActive', []],
       [USAGE_ACCOUNTING, 'pointsPolicy', []],
       [POLICY_REGISTRY, 'isPolicyRegistered', [expect.stringMatching(new RegExp(`^${REGISTRY}$`, 'i'))]],
-      [REGISTRY, 'agentMultipliers', [7]],
-      [REGISTRY, 'agentMultipliers', [8]],
+      [REGISTRY, 'agentMultipliers', [7n]],
+      [REGISTRY, 'agentMultipliers', [8n]],
     ]);
   });
 

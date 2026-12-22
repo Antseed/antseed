@@ -189,11 +189,6 @@ type ResolvedCryptoConfig = NonNullable<AntseedConfig['payments']['crypto']> & {
   legacyEmissionsEscrowAddress?: string;
   washTradingRegistryAddress?: string;
   pointsPolicyRegistryAddress?: string;
-  auditorRegistryAddress?: string;
-  verificationRegistryAddress?: string;
-  verificationRewardsAddress?: string;
-  kbfAuditsV2Address?: string;
-  verificationV2DeployBlock?: number;
   depositRelayAddress?: string;
   explorerApiUrl?: string;
   evmChainId: number;

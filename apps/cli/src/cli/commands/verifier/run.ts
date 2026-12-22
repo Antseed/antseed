@@ -47,7 +47,7 @@ import {
   requireVerificationSuite,
 } from '../../payment-utils.js'
 import { testPublicationFor } from '../../../verifier/test-publication.js'
-import { v2CanAct, v2ReportSource, v2RevokedAuditors, v2Roster, type V2ReportSource } from '../../../verifier/run-chain.js'
+import { v2CanAct, v2ReportSource, v2Roster, type V2ReportSource } from '../../../verifier/run-chain.js'
 import type { VerificationV2Suite } from '@antseed/node/payments'
 import { describeTestTiming, testTimingFor, type TestTimingConfig } from '../../../verifier/test-timing.js'
 import type { AntseedConfig } from '../../../config/types.js'
@@ -62,8 +62,8 @@ import { acquirePidFileLock, readJsonIfExists, writeJsonAtomic } from '../../../
 import { findAdvertisedService } from '../../../verifier/service-discovery.js'
 import { configuredVerifierModels, resolveVerifierCommandModels, verifierModelServices } from '../../../verifier/model-config.js'
 import { describeAuditorSource, resolveAuditorAddress } from './auditor-identity.js'
-import { alreadyJudgedByOther, otherOpinions, type OtherOpinion } from '../../../verifier/third-opinion.js'
-import { retirePreSwapWaitingReports } from '../../../verifier/module-reports.js'
+import { alreadyJudgedByOther, type OtherOpinion } from '../../../verifier/third-opinion.js'
+import { loadPlannerOtherOpinions } from '../../../verifier/module-reports.js'
 import { attachFirstFlags, createPublishedFlagReader, isFreshConfirmation } from '../../../verifier/same-check.js'
 import { fetchIpfsText } from '@antseed/model-verifier'
 import { DIFF_HOLD_EPOCHS, diffHolds, type DiffHolds } from '../../../verifier/diff-hold.js'
@@ -157,7 +157,6 @@ import {
   describeTallies,
   dropSettledConfirmations,
   loadDisputedSellers,
-  loadEpochAuditEvents,
   localResultAnswersConfirmation,
   ownLatestReports,
   reportKey,
@@ -946,6 +945,7 @@ export async function runVerifierRound(
         let client: V2ReportSource | null = null
         let me = ''
         try {
+          await requiredV2Suite(config).refreshAuditorRegistry?.()
           client = modelReportReader(config, epochWindow, globalOptions.dataDir)
           me = (await resolveAuditorAddress({ config: config.verifier, dataDir: globalOptions.dataDir, flag: options.auditor })).address
         } catch (error) {
@@ -955,19 +955,12 @@ export async function runVerifierRound(
         }
         if (client) {
           try {
-            const swapFromBlock = client.deploymentBlock !== undefined
-              ? client.deploymentBlock
-              : await client.firstBlockAtOrAfter(epochWindow.startedAt, 0)
-            const [events, swapEvents] = await Promise.all([
-              loadEpochAuditEvents({ reader: client, epochStartedAt: epochWindow.startedAt, deploymentBlock: client.deploymentBlock }),
-              client.queryAuditorRegistrySet ? client.queryAuditorRegistrySet(swapFromBlock, 'latest') : Promise.resolve([]),
-            ])
-            const registrySwaps = swapEvents.map((event) => ({ blockNumber: event.blockNumber, logIndex: event.logIndex }))
-            const activeEvents = retirePreSwapWaitingReports(events, registrySwaps)
-            // A revoked auditor's reports no longer count, so they are no opinion (see `otherOpinions`).
-            const revoked = await v2RevokedAuditors(requiredV2Suite(config), BigInt(epochWindow.epoch), activeEvents.map((event) => event.auditor))
-            // Counted per key here, not per payout address: a seller another key of this operator judged is not paid for twice.
-            othersOpinions = otherOpinions(activeEvents.map(({ reporter: _payout, ...event }) => event), me, revoked)
+            othersOpinions = await loadPlannerOtherOpinions({
+              reader: client,
+              epoch: BigInt(epochWindow.epoch),
+              epochStartedAt: epochWindow.startedAt,
+              me,
+            })
           } catch (error) {
             // Going on without them would pay sellers another auditor already judged, whose results
             // `submit` then drops. Stop the round instead: the next tick reads them again.

@@ -1,15 +1,15 @@
+import { getAddress } from 'ethers';
 import {
   resolveChainConfig,
   VERIFICATION_V2_ADDRESS_KEYS,
   verificationV2Addresses,
-  type VerificationV2AddressKey,
+  type VerificationV2Addresses,
+  type VerificationV2ConfigFields,
   type NodePaymentsConfig,
 } from '@antseed/node';
 
 /** The V2 verification fields of `payments.crypto`: the four addresses and their deployment block. */
-export type VerificationV2Overrides = Partial<Record<`${VerificationV2AddressKey}Address`, string>> & {
-  verificationV2DeployBlock?: number;
-};
+export type VerificationV2Overrides = VerificationV2ConfigFields;
 
 /**
  * The subset of the CLI's `payments.crypto` user overrides that chain-aware
@@ -57,17 +57,32 @@ export function verificationV2Overrides(crypto: VerificationV2Overrides | undefi
     : { ...addresses, verificationV2DeployBlock: crypto.verificationV2DeployBlock };
 }
 
-/** The chain's V2 verification deployment; null, after a `warn`, when only some of its addresses are set. */
+/**
+ * The chain's V2 verification deployment, with all four addresses validated and checksummed; null,
+ * after a `warn`, when only some addresses are set or any address is malformed.
+ */
 export function usableVerificationV2(
   chain: Parameters<typeof verificationV2Addresses>[0],
   warn: (message: string) => void,
 ): ReturnType<typeof verificationV2Addresses> {
+  let raw: VerificationV2Addresses | null;
   try {
-    return verificationV2Addresses(chain);
+    raw = verificationV2Addresses(chain);
   } catch (err) {
     warn(`V2 verification signals are off: ${(err as Error).message}`);
     return null;
   }
+  if (!raw) return null;
+  const validated: Partial<VerificationV2Addresses> = {};
+  for (const key of VERIFICATION_V2_ADDRESS_KEYS) {
+    try {
+      validated[key] = getAddress(raw[key]);
+    } catch {
+      warn(`V2 verification signals are off: invalid ${key}Address`);
+      return null;
+    }
+  }
+  return validated as VerificationV2Addresses;
 }
 
 /**

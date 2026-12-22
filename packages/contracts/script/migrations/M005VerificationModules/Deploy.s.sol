@@ -63,6 +63,9 @@ contract M005DeployVerificationModules is Script {
         /// @dev `UNSET`: the rewards contract's `firstEpoch`, or the current epoch when resumed later.
         ///      Rewards are never left off.
         uint256 rewardsStartEpoch;
+        /// @dev 0: no review check. When non-zero, `runWith` fails before broadcasting if the effective
+        ///      rewards start epoch would differ from the reviewed dry-run plan (e.g. after an epoch rollover).
+        uint256 expectedRewardsStartEpoch;
         uint256 rewardsClaimDelayEpochs;
         address[] auditors;
         /// @dev 0: `ROLE_KBF`, read from the auditor registry.
@@ -93,6 +96,7 @@ contract M005DeployVerificationModules is Script {
     function withEnvOptions(Config memory config) public view returns (Config memory) {
         config.kbfSlot = _envGuardrails("KBF", defaultGuardrails());
         config.rewardsStartEpoch = vm.envOr("V2_REWARDS_START_EPOCH", UNSET);
+        config.expectedRewardsStartEpoch = vm.envOr("V2_EXPECTED_REWARDS_START_EPOCH", uint256(0));
         config.rewardsClaimDelayEpochs = vm.envOr("VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS", UNSET);
         config.auditors = vm.envOr("V2_AUDITORS", ",", new address[](0));
         config.auditorRoleMask = vm.envOr("V2_AUDITOR_ROLE_MASK", uint256(0));
@@ -125,6 +129,12 @@ contract M005DeployVerificationModules is Script {
         });
         address gate = IM005UsageAccounting(config.usageAccounting).emissionsGate();
         if (p[0].code.length == 0) _rejectEarlierDeployment(config, gate);
+        if (config.expectedRewardsStartEpoch != 0) {
+            require(
+                _plannedRewardsStartEpoch(config, d, gate) == config.expectedRewardsStartEpoch,
+                "M005: rewards start epoch changed since review"
+            );
+        }
         _logPlan(config, p);
 
         vm.startBroadcast(config.owner);
@@ -199,13 +209,29 @@ contract M005DeployVerificationModules is Script {
     ///      The rewards contract takes no start before its `firstEpoch` or the current epoch, so a run
     ///      resumed after the configured start epoch passed starts the rewards in the current one:
     ///      nothing could be credited before.
+    function _plannedRewardsStartEpoch(Config memory config, Deployment memory d, address gate)
+        private
+        view
+        returns (uint256 startEpoch)
+    {
+        if (address(d.rewards).code.length > 0) {
+            uint64 current = d.rewards.rewardsStartEpoch();
+            if (current != d.rewards.REWARDS_OFF()) return current;
+        }
+        uint256 epoch = IAntseedEpochSchedule(gate).currentEpoch();
+        uint256 firstEpoch = address(d.rewards).code.length > 0 ? d.rewards.firstEpoch() : epoch + 1;
+        startEpoch = epoch < firstEpoch ? firstEpoch : epoch;
+        if (config.rewardsStartEpoch != UNSET && config.rewardsStartEpoch > startEpoch) {
+            startEpoch = config.rewardsStartEpoch;
+        }
+    }
+
     function _wireRewards(Config memory config, Deployment memory d) private {
         AntseedVerificationRewards rewards = d.rewards;
         _allowAudit(rewards, address(d.kbf), "KBF");
-        uint256 startEpoch = rewards.emissionsGate().currentEpoch();
-        if (startEpoch < rewards.firstEpoch()) startEpoch = rewards.firstEpoch();
-        if (config.rewardsStartEpoch != UNSET && config.rewardsStartEpoch > startEpoch) {
-            startEpoch = config.rewardsStartEpoch;
+        uint256 startEpoch = _plannedRewardsStartEpoch(config, d, address(rewards.emissionsGate()));
+        if (config.expectedRewardsStartEpoch != 0) {
+            require(startEpoch == config.expectedRewardsStartEpoch, "M005: rewards start epoch changed since review");
         }
         _setRewardsStart(rewards, startEpoch);
     }

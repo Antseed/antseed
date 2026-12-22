@@ -14,7 +14,7 @@ import { AntseedKbfAuditsV2 } from "../../verification/modules/AntseedKbfAuditsV
 import { MockERC8004Registry } from "../mocks/MockERC8004Registry.sol";
 import { MockVerificationEmissionsGate } from "../mocks/MockVerificationEmissionsGate.sol";
 import { MockVerificationSellerPools } from "../mocks/MockVerificationSellerPools.sol";
-import { DeployLocalFull } from "../../script/DeployLocalFull.s.sol";
+import { DeployLocalFull, LocalCutoverPolicyPlan } from "../../script/DeployLocalFull.s.sol";
 import { M005DeployVerificationModules } from "../../script/migrations/M005VerificationModules/Deploy.s.sol";
 
 contract M005UsageAccounting {
@@ -913,6 +913,118 @@ contract M005VerificationModulesTest is Test {
         stale.policyV1 = address(0xDEAD);
         vm.recordLogs();
         local.wireVerificationV2With(stale);
+        assertEq(vm.getRecordedLogs().length, 0);
+    }
+
+    /// @dev When `expectedRewardsStartEpoch` pins the dry-run reviewed epoch (E+1), an epoch rollover
+    ///      to E+1 before broadcast fails before any deployment transaction is sent.
+    function test_rejectsRewardsStartEpochRolloverSinceReview() public {
+        M005DeployVerificationModules.Config memory settings = config();
+        uint256 dryRunStart = gate.currentEpoch() + 1;
+        settings.expectedRewardsStartEpoch = dryRunStart;
+
+        // Simulate epoch rollover between dry-run and broadcast: new deployment would pick E+2.
+        gate.setCurrentEpoch(dryRunStart);
+        uint256 nonceBefore = vm.getNonce(owner);
+        vm.expectRevert("M005: rewards start epoch changed since review");
+        script.runWith(settings);
+        assertEq(vm.getNonce(owner), nonceBefore, "reverted before broadcasting any deployment");
+
+        // Updating expectedRewardsStartEpoch to the new reviewed value (E+2) succeeds.
+        settings.expectedRewardsStartEpoch = gate.currentEpoch() + 1;
+        M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
+        assertEq(d.rewards.rewardsStartEpoch(), gate.currentEpoch() + 1);
+    }
+
+    /// @dev If a local cutover broadcast stops after persisting the policy plan and removing both V1
+    ///      and the trailing `AntseedStakeBackedUsagePolicy`, retrying restores V2 in V1's slot and
+    ///      restores the stake-backed cap last.
+    function test_wireVerificationV2ResumesAfterRemovingCapAndV1() public {
+        address deployer = vm.addr(ANVIL_ACCOUNT_0_KEY);
+        bytes32 v1Id = keccak256("antseed.emissions.verification.v1");
+        vm.warp(1_775_728_461 + 10 * 7 days + 1);
+        vm.startPrank(deployer);
+        AntseedEmissionsGate realGate = new AntseedEmissionsGate(address(0x7EA), address(0x5E5E), 50_000, 40_000);
+        realGate.setMinter(v1Id, address(0x9999), 10_000, true);
+        vm.stopPrank();
+        vm.warp(block.timestamp + 7 days);
+
+        M005StakeBackedPools stakePools = new M005StakeBackedPools();
+        vm.startPrank(deployer);
+        AntseedRegistry localRegistry = new AntseedRegistry();
+        MockERC8004Registry localIdentity = new MockERC8004Registry();
+        AntseedPointsPolicyRegistry localPolicyRegistry = new AntseedPointsPolicyRegistry(deployer);
+        AntseedUsageAccounting realAccounting =
+            new AntseedUsageAccounting(address(stakePools), address(0xC0DE), address(realGate));
+        realAccounting.setPointsPolicy(address(localPolicyRegistry));
+        localRegistry.setIdentityRegistry(address(localIdentity));
+        localRegistry.setEmissions(address(realAccounting));
+
+        address washTrading = address(new M005PolicyStandIn());
+        address policyV1 = address(new M005V1PolicyStandIn(address(0x9999), address(realAccounting)));
+        AntseedStakeBackedUsagePolicy stakeCap = new AntseedStakeBackedUsagePolicy(address(realAccounting), deployer);
+        localPolicyRegistry.registerPolicy(washTrading);
+        localPolicyRegistry.registerPolicy(policyV1);
+        localPolicyRegistry.registerPolicy(address(stakeCap));
+        vm.stopPrank();
+
+        M005DeployVerificationModules.Config memory settings;
+        settings.chainId = block.chainid;
+        settings.registry = address(localRegistry);
+        settings.identityRegistry = address(localIdentity);
+        settings.sellerPools = address(stakePools);
+        settings.usageAccounting = address(realAccounting);
+        settings.pointsPolicyRegistry = address(localPolicyRegistry);
+        settings.owner = deployer;
+        settings.deploymentNonce = vm.getNonce(deployer);
+        settings.kbfSlot = script.defaultGuardrails();
+        settings.rewardsStartEpoch = script.UNSET();
+        settings.rewardsClaimDelayEpochs = script.UNSET();
+        settings.auditorRoleMask = 1;
+        M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
+        vm.warp(block.timestamp + 7 days);
+
+        // Simulate an interrupted broadcast that persisted the target order via LocalCutoverPolicyPlan
+        // and then stopped after removing both V1 and the trailing stake-backed cap.
+        bytes32 planSalt = keccak256(
+            abi.encode("antseed.local.v2.policy-plan", address(localPolicyRegistry), address(d.verificationRegistry))
+        );
+        address[] memory targetOrder = new address[](3);
+        targetOrder[0] = washTrading;
+        targetOrder[1] = address(d.verificationRegistry);
+        targetOrder[2] = address(stakeCap);
+
+        vm.startBroadcast(ANVIL_ACCOUNT_0_KEY);
+        LocalCutoverPolicyPlan plan = new LocalCutoverPolicyPlan{ salt: planSalt }(deployer);
+        plan.setPolicies(targetOrder);
+        localPolicyRegistry.removePolicy(policyV1);
+        localPolicyRegistry.removePolicy(address(stakeCap));
+        vm.stopBroadcast();
+
+        assertEq(localPolicyRegistry.policyCount(), 1, "interrupted state has only wash trading");
+        assertEq(localPolicyRegistry.policyAt(0), washTrading);
+
+        DeployLocalFull local = new DeployLocalFull();
+        DeployLocalFull.WireVerificationV2 memory w = DeployLocalFull.WireVerificationV2({
+            deployerKey: ANVIL_ACCOUNT_0_KEY,
+            gate: address(realGate),
+            pointsPolicyRegistry: address(localPolicyRegistry),
+            verificationRegistry: address(d.verificationRegistry),
+            rewards: address(d.rewards),
+            policyV1: address(0),
+            minterShare: 0
+        });
+        local.wireVerificationV2With(w);
+
+        assertEq(localPolicyRegistry.policyCount(), 3, "full modifier set restored");
+        assertEq(localPolicyRegistry.policyAt(0), washTrading, "wash trading stays first");
+        assertEq(localPolicyRegistry.policyAt(1), address(d.verificationRegistry), "V2 restored in middle");
+        assertEq(localPolicyRegistry.policyAt(2), address(stakeCap), "stake-backed cap restored last");
+        assertEq(plan.policies().length, 0, "persisted plan cleared after completion");
+
+        // Subsequent rerun is a no-op.
+        vm.recordLogs();
+        local.wireVerificationV2With(w);
         assertEq(vm.getRecordedLogs().length, 0);
     }
 }

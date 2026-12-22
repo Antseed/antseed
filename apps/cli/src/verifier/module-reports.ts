@@ -1,4 +1,5 @@
-import type { AuditorRolesSetEvent } from '@antseed/node/payments'
+import { getAddress } from 'ethers'
+import { VERIFIER_VERDICT, type AuditorRolesSetEvent } from '@antseed/node/payments'
 import type { V2ReportSource } from './run-chain.js'
 import {
   epochReports, loadBlockTimestamps, loadEpochAuditEvents, pendingConfirmations, waitingReportBlocks,
@@ -6,15 +7,22 @@ import {
 } from './pending-confirmations.js'
 import type { RevocationPoint } from './submission-delta.js'
 import type { TestTimingConfig } from './test-timing.js'
+import { otherOpinions, type OtherOpinion } from './third-opinion.js'
+import { normalized } from './utils.js'
 
 /** One audit contract's reports of an epoch, and which of them wait for a confirmation and from whom. */
 export interface ModuleReports {
   events: ReportEvent[]
+  /**
+   * Opinion-bearing events after retiring waiting votes invalidated by role revocations or registry
+   * swaps, dropping revoked waiting votes, and preserving settled verdicts still recorded on-chain.
+   */
+  opinionEvents?: ReportEvent[]
   reports: Map<string, EpochReport>
   /** Auditors that can confirm the contract's reports, and each one's payout address (`confirmationRoster`). */
   auditors: string[]
   payoutByAuditor: Map<string, string>
-  /** Auditors that reported this epoch and can no longer act: their reports do not count. */
+  /** Auditors that reported this epoch and can no longer act: their waiting votes do not count. */
   revoked: Set<string>
   /** Log positions where `revocationNonce` increased or an auditor-registry swap bumped open report rounds. */
   revocations: RevocationPoint[]
@@ -29,28 +37,76 @@ export interface ModuleReports {
 
 /**
  * Drops unconfirmed waiting reports (`reports < required`) emitted strictly before the latest
- * `AuditorRegistrySet` swap. On-chain, swapping the auditor registry increments `_roundOffset` so
- * pre-swap unconfirmed votes can never reach quorum and must not block a fresh audit by the newly
- * assigned auditor (even when the prior reporter remains approved on the new registry). Pre-swap
- * verdicts that already reached quorum (`reports >= required`) and all post-swap events are kept.
+ * round-reset point (either an `AuditorRolesSet` role removal that incremented `revocationNonce` or
+ * an `AuditorRegistrySet` swap that incremented `_roundOffset`). On-chain, both resets advance
+ * `currentReportRound` for every service so earlier unconfirmed votes can never reach quorum and
+ * must not block a fresh audit in the new round. Verdicts that already reached quorum
+ * (`reports >= required`) and all post-reset events are kept.
  */
-export function retirePreSwapWaitingReports(
+export function retireWaitingReports(
   events: readonly ReportEvent[],
-  registrySwaps: readonly RevocationPoint[],
+  resets: readonly RevocationPoint[],
 ): ReportEvent[] {
-  if (registrySwaps.length === 0) return [...events]
-  let latestSwap = registrySwaps[0]!
-  for (const swap of registrySwaps) {
-    if (swap.blockNumber > latestSwap.blockNumber
-      || (swap.blockNumber === latestSwap.blockNumber && swap.logIndex > latestSwap.logIndex)) {
-      latestSwap = swap
+  if (resets.length === 0) return [...events]
+  let latestReset = resets[0]!
+  for (const reset of resets) {
+    if (reset.blockNumber > latestReset.blockNumber
+      || (reset.blockNumber === latestReset.blockNumber && reset.logIndex > latestReset.logIndex)) {
+      latestReset = reset
     }
   }
   return events.filter((event) => {
-    const beforeSwap = event.blockNumber < latestSwap.blockNumber
-      || (event.blockNumber === latestSwap.blockNumber && event.logIndex < latestSwap.logIndex)
-    return !beforeSwap || event.reports >= event.required
+    const beforeReset = event.blockNumber < latestReset.blockNumber
+      || (event.blockNumber === latestReset.blockNumber && event.logIndex < latestReset.logIndex)
+    return !beforeReset || event.reports >= event.required
   })
+}
+
+/**
+ * Filters epoch report events down to those that still count as opinions for planning and submission:
+ * - retires all waiting votes (`reports < required`) emitted before the latest revocation or registry swap;
+ * - drops waiting votes from signers that cannot act under the current auditor registry (`revoked`);
+ * - preserves settled verdicts (`reports >= required`) whose signer is absent/revoked under the current
+ *   registry whenever that same-epoch verdict is still recorded on-chain (e.g. a SAME recorded before
+ *   an auditor-registry swap), while dropping ones that were cleared on-chain.
+ */
+export async function resolveOpinionEvents(input: {
+  events: readonly ReportEvent[]
+  revoked: ReadonlySet<string>
+  resets: readonly RevocationPoint[]
+  epoch: bigint
+  serviceStatusByHash: V2ReportSource['serviceStatusByHash']
+}): Promise<ReportEvent[]> {
+  const afterResets = retireWaitingReports(input.events, input.resets)
+  if (input.revoked.size === 0) return afterResets
+  const statusCache = new Map<string, Promise<Awaited<ReturnType<V2ReportSource['serviceStatusByHash']>>>>()
+  const readStatus = (agentId: bigint, serviceHash: string) => {
+    const key = `${agentId}:${normalized(serviceHash)}`
+    let cached = statusCache.get(key)
+    if (!cached) {
+      cached = input.serviceStatusByHash(agentId, serviceHash)
+      statusCache.set(key, cached)
+    }
+    return cached
+  }
+  const kept: ReportEvent[] = []
+  for (const event of afterResets) {
+    if (!input.revoked.has(getAddress(event.auditor))) {
+      kept.push(event)
+      continue
+    }
+    if (event.reports < event.required) continue
+    if (event.verdict !== VERIFIER_VERDICT.SAME && event.verdict !== VERIFIER_VERDICT.DIFF) continue
+    const status = await readStatus(event.agentId, event.serviceHash)
+    if (
+      status.epoch === input.epoch
+      && normalized(status.modelHash) === normalized(event.modelHash)
+      && (status.verdict === VERIFIER_VERDICT.SAME || status.verdict === VERIFIER_VERDICT.DIFF)
+    ) {
+      kept.push(event)
+    }
+  }
+  return kept
 }
 
 /**
@@ -78,6 +134,64 @@ export function extractRevocationPoints(
   return points
 }
 
+/** Loads both role-revocation nonce bumps and `AuditorRegistrySet` swaps since deployment or epoch start. */
+export async function loadRoundResets(
+  source: V2ReportSource,
+  epochStartedAt: number,
+): Promise<{ revocations: RevocationPoint[]; registrySwaps: RevocationPoint[] }> {
+  if (!source.queryAuditorRolesSet && !source.queryAuditorRegistrySet) {
+    return { revocations: [], registrySwaps: [] }
+  }
+  const fromDeployment = source.deploymentBlock !== undefined
+  const fromBlock = fromDeployment
+    ? source.deploymentBlock!
+    : await source.firstBlockAtOrAfter(epochStartedAt, 0)
+  const [initialNonce, roleEvents, swapEvents] = await Promise.all([
+    !fromDeployment && source.queryAuditorRolesSet
+      ? (fromBlock <= 0
+        ? Promise.resolve(0n)
+        : source.revocationNonceAtBlock?.(fromBlock - 1).catch(() => null) ?? Promise.resolve(null))
+      : Promise.resolve(null),
+    source.queryAuditorRolesSet ? source.queryAuditorRolesSet(fromBlock, 'latest') : Promise.resolve([]),
+    source.queryAuditorRegistrySet ? source.queryAuditorRegistrySet(fromBlock, 'latest') : Promise.resolve([]),
+  ])
+  const registrySwaps = swapEvents
+    .map((event): RevocationPoint => ({ blockNumber: event.blockNumber, logIndex: event.logIndex }))
+    .sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex)
+  const revocations = [
+    ...extractRevocationPoints(roleEvents, fromDeployment, initialNonce),
+    ...registrySwaps,
+  ].sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex)
+  return { revocations, registrySwaps }
+}
+
+/**
+ * Loads other auditors' active opinions for `verifier run`'s planner: retires waiting votes reset by
+ * role revocations or registry swaps, preserves still-recorded same-epoch verdicts across swaps, and
+ * counts opinions per key so a seller judged by another key of this operator is not paid for twice.
+ */
+export async function loadPlannerOtherOpinions(input: {
+  reader: V2ReportSource
+  epoch: bigint
+  epochStartedAt: number
+  me: string
+}): Promise<Map<string, Map<string, OtherOpinion>>> {
+  const { reader, epoch, epochStartedAt, me } = input
+  const [events, { revocations }] = await Promise.all([
+    loadEpochAuditEvents({ reader, epochStartedAt, deploymentBlock: reader.deploymentBlock }),
+    loadRoundResets(reader, epochStartedAt),
+  ])
+  const revoked = await reader.revokedAuditors(events.map((event) => event.auditor))
+  const activeEvents = await resolveOpinionEvents({
+    events,
+    revoked,
+    resets: revocations,
+    epoch,
+    serviceStatusByHash: (agentId, serviceHash) => reader.serviceStatusByHash(agentId, serviceHash),
+  })
+  return otherOpinions(activeEvents.map(({ reporter: _payout, ...event }) => event), me)
+}
+
 /** Reads one audit contract's reports of `epoch`, as `verifier run` plans its confirmations and `verifier submit` sends them. */
 export async function readModuleReports(source: V2ReportSource, input: {
   epoch: string | number | bigint
@@ -90,41 +204,21 @@ export async function readModuleReports(source: V2ReportSource, input: {
   models?: readonly string[]
   timing?: TestTimingConfig | null
 }): Promise<ModuleReports> {
-  const loadResets = async (): Promise<{ revocations: RevocationPoint[]; registrySwaps: RevocationPoint[] }> => {
-    if (!source.queryAuditorRolesSet && !source.queryAuditorRegistrySet) {
-      return { revocations: [], registrySwaps: [] }
-    }
-    const fromDeployment = source.deploymentBlock !== undefined
-    const fromBlock = fromDeployment
-      ? source.deploymentBlock!
-      : await source.firstBlockAtOrAfter(input.epochStartedAt, 0)
-    const [initialNonce, roleEvents, swapEvents] = await Promise.all([
-      !fromDeployment && source.queryAuditorRolesSet
-        ? (fromBlock <= 0
-          ? Promise.resolve(0n)
-          : source.revocationNonceAtBlock?.(fromBlock - 1).catch(() => null) ?? Promise.resolve(null))
-        : Promise.resolve(null),
-      source.queryAuditorRolesSet ? source.queryAuditorRolesSet(fromBlock, 'latest') : Promise.resolve([]),
-      source.queryAuditorRegistrySet ? source.queryAuditorRegistrySet(fromBlock, 'latest') : Promise.resolve([]),
-    ])
-    const registrySwaps = swapEvents
-      .map((event): RevocationPoint => ({ blockNumber: event.blockNumber, logIndex: event.logIndex }))
-      .sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex)
-    const revocations = [
-      ...extractRevocationPoints(roleEvents, fromDeployment, initialNonce),
-      ...registrySwaps,
-    ].sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex)
-    return { revocations, registrySwaps }
-  }
   const [{ auditors, payoutByAuditor }, events, required, { revocations, registrySwaps }] = await Promise.all([
     source.confirmationRoster(),
     loadEpochAuditEvents({ reader: source, epochStartedAt: input.epochStartedAt, deploymentBlock: source.deploymentBlock }),
     source.requiredDiffReports(),
-    loadResets(),
+    loadRoundResets(source, input.epochStartedAt),
   ])
   const revoked = await source.revokedAuditors(events.map((event) => event.auditor))
-  const activeEvents = retirePreSwapWaitingReports(events, registrySwaps)
-  const reports = epochReports(activeEvents, { revoked })
+  const opinionEvents = await resolveOpinionEvents({
+    events,
+    revoked,
+    resets: revocations,
+    epoch: BigInt(input.epoch),
+    serviceStatusByHash: (agentId, serviceHash) => source.serviceStatusByHash(agentId, serviceHash),
+  })
+  const reports = epochReports(opinionEvents)
   const blockTimestamps = await loadBlockTimestamps(
     { getBlock: (block) => source.provider.getBlock(block) }, waitingReportBlocks(reports),
   )
@@ -132,5 +226,5 @@ export async function readModuleReports(source: V2ReportSource, input: {
     reports, epoch: input.epoch, blockTimestamps, now: input.now, auditor: input.auditor, auditors, payoutByAuditor,
     auditedModels: input.auditedModels, ...(input.models ? { models: input.models } : {}), timing: input.timing,
   })
-  return { events, reports, auditors, payoutByAuditor, revoked, revocations, registrySwaps, required, blockTimestamps, pending }
+  return { events, opinionEvents, reports, auditors, payoutByAuditor, revoked, revocations, registrySwaps, required, blockTimestamps, pending }
 }

@@ -375,7 +375,7 @@ async function sharedPayoutScenario(world: World): Promise<void> {
   // Sent past the CLI, the contract counts the sibling's report as the same voter.
   const branch = await snapshot(provider)
   await send((contracts.kbf.connect(siblingWallet) as Contract).getFunction('submitModelAudit')(
-    epoch, modelHash(MODEL), keccak256(toUtf8Bytes('sibling evidence')), 'ipfs://sibling-evidence',
+    epoch, modelHash(MODEL), keccak256(toUtf8Bytes('sibling evidence')), 'ipfs://bafysiblingevidence',
     [[swapped.agentId, serviceHash(MODEL), VERIFIER_VERDICT.DIFF, 1 << KBF_V2_CHECK.QUESTIONS]]), provider)
   assert.ok((await waitingReports(world, swapped)).every(([, reports]) => reports === 1), 'still one vote')
   assert.notEqual(await verdictOf(world, swapped), VERIFIER_VERDICT.DIFF)

@@ -3030,12 +3030,16 @@ export class AntseedNode extends EventEmitter {
         ...(payments.usageAccountingAddress ? { usageAccounting: payments.usageAccountingAddress } : {}),
         ...(payments.pointsPolicyRegistryAddress ? { pointsPolicyRegistry: payments.pointsPolicyRegistryAddress } : {}),
       };
-      this._verificationSignalsClient = new VerificationV2SignalsClient(
-        payments.readProvider ?? this._channelsClient.provider,
-        payments.verificationV2,
-        Object.keys(signalOptions).length > 0 ? signalOptions : undefined,
-      );
-      debugLog(`[Node] VerificationV2SignalsClient initialized (registry=${payments.verificationV2.verificationRegistry.slice(0, 10)}...)`);
+      try {
+        this._verificationSignalsClient = new VerificationV2SignalsClient(
+          payments.readProvider ?? this._channelsClient.provider,
+          payments.verificationV2,
+          Object.keys(signalOptions).length > 0 ? signalOptions : undefined,
+        );
+        debugLog(`[Node] VerificationV2SignalsClient initialized (registry=${payments.verificationV2.verificationRegistry.slice(0, 10)}...)`);
+      } catch {
+        debugLog('[Node] VerificationV2SignalsClient disabled: invalid verification contract address');
+      }
     }
 
     // Initialize IdentityClient (ERC-8004 IdentityRegistry)

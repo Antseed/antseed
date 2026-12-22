@@ -264,6 +264,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         if (count == 0 || count > MAX_RESULTS_PER_AUDIT) revert InvalidResults();
 
         uint256 nonce = _auditorRoundNonce();
+        bool ipfsEvidenceValidated;
         bool anyStaked;
         bool skipAgent;
         bool stakedAgent;
@@ -277,6 +278,10 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
                     || (result.agentId == previousAgent && result.serviceHash <= previousService)
                     || !_checksValid(result.verdict, result.checks)
             ) revert InvalidResults();
+            if (result.verdict == ModelVerdict.DIFF && !ipfsEvidenceValidated) {
+                VerificationLib.validateIpfsCidUri(evidenceUri, MAX_EVIDENCE_URI_BYTES);
+                ipfsEvidenceValidated = true;
+            }
             if (i == 0 || result.agentId != previousAgent) {
                 (skipAgent, stakedAgent) = _checkBatchAgent(result.agentId, epoch, modelHash, payout);
                 if (stakedAgent) anyStaked = true;

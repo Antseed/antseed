@@ -1,7 +1,7 @@
 import { getAddress } from 'ethers'
 import { diffHolds } from '../diff-hold.js'
 import { resultTimeKey, sentAuditTimes } from '../model-audit.js'
-import { retirePreSwapWaitingReports, type ModuleReports } from '../module-reports.js'
+import { resolveOpinionEvents, type ModuleReports } from '../module-reports.js'
 import { dropSettledConfirmations, type PendingConfirmation } from '../pending-confirmations.js'
 import type { V2ReportSource } from '../run-chain.js'
 import { sameCheckFilter, type PublishedFlagReader } from '../same-check.js'
@@ -26,8 +26,9 @@ export function pendingDiffCheckTurns(pending: readonly PendingConfirmation[]): 
 
 /**
  * The guards of one audit contract (`guardRows`) over its reports as `reports` read them. The contract counts payout
- * addresses, so every guard takes a report of another key of the same operator as this auditor's own. Reports of an
- * auditor that can no longer act are left out: they count for nobody.
+ * addresses, so every guard takes a report of another key of the same operator as this auditor's own. Waiting votes
+ * reset by a role revocation or registry swap, or sent by a signer that can no longer act, are retired; verdicts
+ * already recorded on-chain for this epoch still stand.
  */
 export async function moduleGuards(input: {
   source: V2ReportSource
@@ -41,8 +42,15 @@ export async function moduleGuards(input: {
 }): Promise<ModuleGuards> {
   const { source, auditor, epoch, reader } = input
   const { revoked, revocations, registrySwaps, pending } = input.reports
+  const resets = revocations.length > 0 ? revocations : (registrySwaps ?? [])
   const events = input.reports.events.filter((event) => !revoked.has(getAddress(event.auditor)))
-  const activeOpinionEvents = retirePreSwapWaitingReports(events, registrySwaps ?? [])
+  const activeOpinionEvents = input.reports.opinionEvents ?? await resolveOpinionEvents({
+    events: input.reports.events,
+    revoked,
+    resets,
+    epoch,
+    serviceStatusByHash: (agentId, serviceHash) => source.serviceStatusByHash(agentId, serviceHash),
+  })
   const voter = await source.payoutOf(auditor)
   // The finish times of what this auditor sent to this contract from any run here, read once when a report needs them.
   let sentTimes: ReturnType<typeof sentAuditTimes> | null = null

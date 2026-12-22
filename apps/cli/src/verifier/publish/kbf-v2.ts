@@ -4,8 +4,8 @@ import { checkLabel, type AuditCheckId } from '../audit-checks.js'
 import { mapConcurrently } from '../audit-concurrency.js'
 import { failureBlame } from '../failure-blame.js'
 import { resultTimeKey, selectOneSamePerSeller, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
+import { normalized } from '../utils.js'
 import { MODEL_CHECK_BITS, modelCheckFlag, projectModel, type ModelProjection } from './projection.js'
-import { v2PayoutOf } from '../run-chain.js'
 import { revertReason } from './outcome.js'
 import {
   guardRows, pruneAuditToKept, recheckRows, rowAuditedAt, sameCheckCandidate, selfOwnedAgents, sortRows,
@@ -27,6 +27,12 @@ export interface KbfV2Prepared {
   audit: PreparedModelAudit | null
   results: KbfV2ServiceResult[]
   dropped: DroppedRow[]
+  /**
+   * Sellers already holding a live/recorded SAME for this model (including already-on-chain rows and
+   * earlier-batch claims) or receiving a queued SAME in this part. Carried across split parts so a
+   * later part (including on retry after an earlier part mines) never submits a second SAME bonus.
+   */
+  sameClaims: ReadonlyMap<bigint, { serviceHash: string; service: string }>
   reason: string | null
   /** Nothing can go out because the epoch moved on: its results are lost. */
   closed?: true
@@ -40,11 +46,17 @@ export async function prepareKbfV2(input: {
   audit: PreparedModelAudit
   /** False when the evidence is not published: a DIFF is then held, since no confirmer could read it. Default true. */
   allowDiff?: boolean
-  /** Sellers that already have a winning SAME queued in an earlier batch of the same model. */
+  /** Sellers that already have a recorded or queued SAME in an earlier batch of the same model. */
   claimedSameAgents?: ReadonlyMap<bigint, { serviceHash: string; service: string }>
 } & Partial<ModuleGuards>): Promise<KbfV2Prepared> {
   const { suite, self, audit } = input
-  const none = (reason: string): KbfV2Prepared => ({ audit: null, results: [], dropped: [], reason })
+  const occupiedSameByAgent = new Map<bigint, { serviceHash: string; service: string }>(input.claimedSameAgents)
+  const recordOccupiedSame = (agentId: bigint, serviceHash: string, service: string) => {
+    if (!occupiedSameByAgent.has(agentId)) occupiedSameByAgent.set(agentId, { serviceHash, service })
+  }
+  const none = (reason: string): KbfV2Prepared => ({
+    audit: null, results: [], dropped: [], sameClaims: new Map(occupiedSameByAgent), reason,
+  })
   const epoch = await suite.registry.currentEpoch()
   if (audit.expectedEpoch !== epoch) {
     return { ...none(`KBF V2 takes only the current epoch (${epoch}); this audit is of epoch ${audit.expectedEpoch}`), closed: true }
@@ -52,7 +64,7 @@ export async function prepareKbfV2(input: {
   if (!await suite.auditorRegistry.canActAt(self, epoch, AUDITOR_ROLE.KBF)) {
     return { ...none(`${self} has no KBF role in epoch ${epoch}`), noRole: true }
   }
-  const payout = await v2PayoutOf(suite, epoch, self)
+  const payout = await suite.auditorRegistry.payoutOfAt(self, epoch)
   const rows = audit.evidence.results
   const own = await selfOwnedAgents(suite, rows.map((row) => BigInt(row.agentId)), self, payout)
   const dropped: DroppedRow[] = []
@@ -85,18 +97,18 @@ export async function prepareKbfV2(input: {
     return { row, agentId, model, live, reportedVerdict, reportedChecks }
   })
   const ready: GuardedRow[] = []
-  const serviceByKey = new Map<string, string>()
-  const verdictByKey = new Map<string, number>()
-  const onChainSameAnchors: Array<{ agentId: bigint; serviceHash: string; service: string; preferred: false }> = []
-  if (input.claimedSameAgents) {
-    for (const [agentId, claimed] of input.claimedSameAgents) {
-      onChainSameAnchors.push({ agentId, serviceHash: claimed.serviceHash, service: claimed.service, preferred: false })
-    }
-  }
+  const rowMetaByKey = new Map<string, { service: string; verdict: number }>()
   for (const { row, agentId, model, live, reportedVerdict, reportedChecks } of resolvedRows) {
     const rowKey = resultTimeKey(agentId, row.serviceHash)
-    serviceByKey.set(rowKey, row.service)
-    verdictByKey.set(rowKey, model.value)
+    rowMetaByKey.set(rowKey, { service: row.service, verdict: model.value })
+    if (
+      live && live.verdict === VERIFIER_VERDICT.SAME && epoch < live.validUntilEpoch
+      && normalized(live.modelHash) === normalized(audit.modelHash)
+    ) {
+      // Any already-live SAME on-chain for this seller and model occupies the seller's single SAME slot
+      // so a second alias can never add a duplicate bonus on-chain.
+      recordOccupiedSame(agentId, row.serviceHash, row.service)
+    }
     if (live && live.verdict === VERIFIER_VERDICT.DIFF && epoch < live.validUntilEpoch && live.diffChecks !== 0) {
       // Never clear a live DIFF with a SAME confirmation that did not pass every check in the recorded DIFF mask
       // (e.g. a randomness-only confirmation passing while a questions DIFF is live on-chain).
@@ -109,7 +121,7 @@ export async function prepareKbfV2(input: {
     // The contract keeps one report per payout address, whichever of the operator's keys sent it.
     if (reportedVerdict === model.value && reportedChecks === model.checks) {
       if (model.value === VERIFIER_VERDICT.SAME) {
-        onChainSameAnchors.push({ agentId, serviceHash: row.serviceHash, service: row.service, preferred: false })
+        recordOccupiedSame(agentId, row.serviceHash, row.service)
       }
       drop(row, `already reported ${model.verdict} this round`, 'already-on-chain')
       continue
@@ -126,13 +138,9 @@ export async function prepareKbfV2(input: {
   for (const droppedRow of guarded.dropped) {
     if (droppedRow.code !== 'already-on-chain') continue
     const rowKey = resultTimeKey(droppedRow.agentId, droppedRow.serviceHash)
-    if (verdictByKey.get(rowKey) === VERIFIER_VERDICT.SAME) {
-      onChainSameAnchors.push({
-        agentId: droppedRow.agentId,
-        serviceHash: droppedRow.serviceHash,
-        service: serviceByKey.get(rowKey) ?? droppedRow.serviceHash,
-        preferred: false,
-      })
+    const meta = rowMetaByKey.get(rowKey)
+    if (meta?.verdict === VERIFIER_VERDICT.SAME) {
+      recordOccupiedSame(droppedRow.agentId, droppedRow.serviceHash, meta.service)
     }
   }
   const publishable = input.allowDiff === false
@@ -146,30 +154,28 @@ export async function prepareKbfV2(input: {
     })
     : guarded.kept
   // Select at most one SAME per seller AFTER all submission-eligibility checks have run, so an ineligible
-  // lower-hash service can never eliminate a seller's only publishable SAME. Already-on-chain SAME rows and
-  // SAMEs already queued in earlier batches of this model anchor ordinary SAME selection so a verified seller
-  // never receives a duplicate SAME on another alias, while eligible passing confirmations (`preferred: true`)
-  // rank ahead of ordinary SAME rows unless another batch already claimed that agent.
-  const claimedInEarlierBatch = input.claimedSameAgents
-  const sameOf = selectOneSamePerSeller([
-    ...onChainSameAnchors,
-    ...publishable
-      .filter((entry) => entry.verdict === VERIFIER_VERDICT.SAME && !claimedInEarlierBatch?.has(entry.agentId))
+  // lower-hash service can never eliminate a seller's only publishable SAME. An already-live, already-recorded,
+  // or earlier-batch SAME occupies the seller's single SAME slot for this model unconditionally — a newly
+  // eligible lower-hash alias can never outrank it and grant a duplicate bonus on-chain.
+  const sameOf = selectOneSamePerSeller(
+    publishable
+      .filter((entry) => entry.verdict === VERIFIER_VERDICT.SAME && !occupiedSameByAgent.has(entry.agentId))
       .map((entry) => ({
         agentId: entry.agentId,
         serviceHash: entry.serviceHash,
-        service: serviceByKey.get(resultTimeKey(entry.agentId, entry.serviceHash)) ?? entry.serviceHash,
+        service: rowMetaByKey.get(resultTimeKey(entry.agentId, entry.serviceHash))?.service ?? entry.serviceHash,
         preferred: Boolean(entry.confirmation),
       })),
-  ])
+  )
   const kept = publishable.filter((entry) => {
     if (entry.verdict !== VERIFIER_VERDICT.SAME) return true
-    const earlier = claimedInEarlierBatch?.get(entry.agentId)
-    if (earlier) {
+    const occupied = occupiedSameByAgent.get(entry.agentId)
+    if (occupied) {
+      if (normalized(occupied.serviceHash) === normalized(entry.serviceHash)) return true
       dropped.push({
         agentId: entry.agentId,
         serviceHash: entry.serviceHash,
-        reason: `seller already verified for this model via ${earlier.service}; the bonus counts once per model`,
+        reason: `seller already verified for this model via ${occupied.service}; the bonus counts once per model`,
         code: 'one-same-per-seller',
       })
       return false
@@ -184,16 +190,20 @@ export async function prepareKbfV2(input: {
     })
     return false
   })
+  const sameClaims = new Map(occupiedSameByAgent)
+  for (const [agentId, winner] of sameOf) {
+    if (!sameClaims.has(agentId)) sameClaims.set(agentId, { serviceHash: winner.serviceHash, service: winner.service })
+  }
   const results = sortRows(kept.map(({ agentId, serviceHash, verdict, flags }) => ({
     agentId, serviceHash, verdict, checks: flags,
   })))
-  if (results.length === 0) return { audit: null, results, dropped, reason: 'no model result left to send' }
+  if (results.length === 0) return { audit: null, results, dropped, sameClaims, reason: 'no model result left to send' }
   return {
     audit: {
       ...pruneAuditToKept(audit, kept),
       results: results.map((result) => ({ agentId: result.agentId, serviceHash: result.serviceHash, verdict: result.verdict })),
     },
-    results, dropped, reason: null,
+    results, dropped, sameClaims, reason: null,
   }
 }
 

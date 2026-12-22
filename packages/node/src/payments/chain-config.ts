@@ -32,7 +32,7 @@ export interface UsdcEthSwapDeployment {
   poolFee: number;
 }
 
-export interface ChainConfig {
+export interface ChainConfig extends VerificationV2ConfigFields {
   chainId: ChainId;
   evmChainId: number;
   rpcUrl: string;
@@ -77,17 +77,6 @@ export interface ChainConfig {
   statsDeployBlock?: number;
   /** Public REST API of the chain explorer (Antscan). Serves per-seller on-chain stats at /api/sellers. */
   explorerApiUrl?: string;
-  /**
-   * V2 verification (M005): `AntseedAuditorRegistry`, `AntseedVerificationRegistry`,
-   * `AntseedVerificationRewards` and `AntseedKbfAuditsV2`. All four or none (`verificationV2Addresses`);
-   * without them a chain has no on-chain verification.
-   */
-  auditorRegistryAddress?: string;
-  verificationRegistryAddress?: string;
-  verificationRewardsAddress?: string;
-  kbfAuditsV2Address?: string;
-  /** Block the auditor registry, the first V2 contract, was deployed at. Floor for V2 event scans. */
-  verificationV2DeployBlock?: number;
   /** AntseedDepositRelay contract for gasless USDC sweeps from buyer hot wallets. */
   depositRelayAddress?: string;
   /** Where sellers swap USDC for ETH to refuel gas; absent on chains without a deep pool. */
@@ -100,7 +89,16 @@ export interface ChainConfig {
 export const VERIFICATION_V2_ADDRESS_KEYS = ['auditorRegistry', 'verificationRegistry', 'verificationRewards', 'kbfAuditsV2'] as const;
 export type VerificationV2AddressKey = (typeof VERIFICATION_V2_ADDRESS_KEYS)[number];
 export type VerificationV2Addresses = Record<VerificationV2AddressKey, string>;
-type VerificationV2AddressFields = Partial<Record<`${VerificationV2AddressKey}Address`, string>>;
+export type VerificationV2AddressFields = Partial<Record<`${VerificationV2AddressKey}Address`, string>>;
+/**
+ * V2 verification (M005) deployment fields: `AntseedAuditorRegistry`, `AntseedVerificationRegistry`,
+ * `AntseedVerificationRewards`, `AntseedKbfAuditsV2`, and their deployment block floor. All four
+ * addresses or none (`verificationV2Addresses`); without them a chain has no on-chain verification.
+ */
+export type VerificationV2ConfigFields = VerificationV2AddressFields & {
+  /** Block the auditor registry, the first V2 contract, was deployed at. Floor for V2 event scans. */
+  verificationV2DeployBlock?: number;
+};
 
 // The generated ledger still records the retired V1 verification contracts (M003); nothing reads them, so they stay out.
 const {
@@ -260,8 +258,7 @@ export function resolveChainConfig(overrides?: {
   washTradingRegistryAddress?: string;
   pointsPolicyRegistryAddress?: string;
   depositRelayAddress?: string;
-  verificationV2DeployBlock?: number;
-} & VerificationV2AddressFields): ChainConfig {
+} & VerificationV2ConfigFields): ChainConfig {
   const base = getChainConfig(overrides?.chainId);
   // If the caller overrode the primary rpcUrl without providing their own
   // fallbacks, drop the defaults — they picked a specific endpoint, respect

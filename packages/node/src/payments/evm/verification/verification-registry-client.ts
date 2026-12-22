@@ -1,4 +1,5 @@
-import { ZeroAddress, ZeroHash, getAddress, type AbstractSigner } from 'ethers';
+import { Interface, ZeroAddress, ZeroHash, getAddress, type AbstractSigner } from 'ethers';
+import type { MulticallRequest } from '../multicall.js';
 import { VerificationContractClient, big, type VerificationContractClientConfig, type VerificationWriteResult } from './contract-client.js';
 
 /**
@@ -38,6 +39,13 @@ export const VERIFICATION_REGISTRY_ABI = [
   'error ModuleInOtherSlot()',
   'error OwnableUnauthorizedAccount(address account)',
 ] as const;
+
+const VERIFICATION_REGISTRY_IFACE = new Interface(VERIFICATION_REGISTRY_ABI);
+
+/** Multicall request for `AntseedVerificationRegistry.agentMultipliers(agentId)`. */
+export function agentMultipliersRequest(registry: string, agentId: number | bigint): MulticallRequest {
+  return { target: registry, iface: VERIFICATION_REGISTRY_IFACE, method: 'agentMultipliers', args: [big(agentId)] };
+}
 
 export interface ModuleSlot {
   module: string;

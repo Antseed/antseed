@@ -7,16 +7,13 @@
  * shown while `policyActive` is true. Those reads go in one multicall per view load.
  */
 
-import { Interface } from 'ethers';
 import {
-  buildLivePolicyPlan, multicallRead, resolveLivePolicyState, VERIFICATION_REGISTRY_ABI,
+  agentMultipliersRequest, buildLivePolicyPlan, multicallRead, resolveLivePolicyState,
   type MulticallRequest,
 } from '@antseed/node/payments';
 import type { AntsContext } from './context.js';
 import type { PoolVerification, PoolView } from '../api-types.js';
 import type { IndexedVerifications } from './indexer.js';
-
-const REGISTRY_IFACE = new Interface(VERIFICATION_REGISTRY_ABI);
 
 /** The verification registry's seller multipliers for one view load. */
 export interface V2Multipliers {
@@ -47,7 +44,7 @@ export async function loadV2Multipliers(ctx: AntsContext, agentIds: readonly num
     });
     const requests: MulticallRequest[] = [
       ...policyPlan.requests,
-      ...ids.map(id => ({ target: policyPlan.verificationRegistry, iface: REGISTRY_IFACE, method: 'agentMultipliers', args: [id] })),
+      ...ids.map(id => agentMultipliersRequest(policyPlan.verificationRegistry, id)),
     ];
     results = await multicallRead(provider, requests);
   } catch { return null; }

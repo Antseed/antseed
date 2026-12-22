@@ -5,6 +5,7 @@ import type {
   ServiceApiProtocol,
   ServiceCapabilities,
   UnitBillingModelV1,
+  VerificationV2ConfigFields,
 } from '@antseed/node';
 import type { ModelRoutingPreferences } from '@antseed/node/model-routing';
 import type { VerifierCLIConfig } from '../verifier/config-schema.js';
@@ -483,7 +484,7 @@ export interface PaymentsCLIConfig {
     address: string;
   };
   /** Optional crypto settlement settings (Base network) */
-  crypto?: {
+  crypto?: VerificationV2ConfigFields & {
     /** Chain identifier */
     chainId: 'base-local' | 'base-sepolia' | 'base-mainnet';
     /** Base JSON-RPC URL override (e.g. http://127.0.0.1:8545 for local anvil) */
@@ -506,16 +507,6 @@ export interface PaymentsCLIConfig {
     identityRegistryAddress?: string;
     /** Deployed AntseedEmissions contract address */
     emissionsContractAddress?: string;
-    /**
-     * The V2 verification deployment. The four addresses are one deployment: setting any of them replaces the
-     * built-in set, so set all four. Without them the verifier commands that read or write the chain refuse to run.
-     */
-    auditorRegistryAddress?: string;
-    verificationRegistryAddress?: string;
-    verificationRewardsAddress?: string;
-    kbfAuditsV2Address?: string;
-    /** Deployment block of the V2 verification contracts; floor for their event scans */
-    verificationV2DeployBlock?: number;
     legacyEmissionsContractAddress?: string;
     legacyStakingContractAddress?: string;
     legacyEmissionsV1ContractAddress?: string;

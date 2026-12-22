@@ -3,8 +3,12 @@ pragma solidity ^0.8.24;
 
 import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
 
+import { ANTSToken } from "../../core/ANTSToken.sol";
 import { AntseedRegistry } from "../../core/AntseedRegistry.sol";
+import { AntseedEmissionsGate } from "../../emissions/AntseedEmissionsGate.sol";
+import { AntseedLegacyEmissionsEscrow } from "../../emissions/AntseedLegacyEmissionsEscrow.sol";
 import { AntseedUsageAccounting } from "../../emissions/AntseedUsageAccounting.sol";
+import { AntseedEmissions } from "../../legacy/AntseedEmissions.sol";
 import { AntseedChannels } from "../../payments/AntseedChannels.sol";
 import { AntseedDeposits } from "../../payments/AntseedDeposits.sol";
 import { IAntseedUsageAccounting } from "../../interfaces/IAntseedUsageAccounting.sol";
@@ -14,6 +18,7 @@ import { AntseedWashTradingPointsPolicy } from "../../policies/AntseedWashTradin
 import { AntseedStaking } from "../../staking/AntseedStaking.sol";
 import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistry.sol";
 import { AntseedVerificationRegistry } from "../../verification/AntseedVerificationRegistry.sol";
+import { AntseedVerificationRewards } from "../../verification/AntseedVerificationRewards.sol";
 import { AntseedKbfAuditsV2 } from "../../verification/modules/AntseedKbfAuditsV2.sol";
 import { MockERC8004Registry } from "../mocks/MockERC8004Registry.sol";
 import { MockUSDC } from "../mocks/MockUSDC.sol";
@@ -665,6 +670,111 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         vm.prank(kbfAuditors[0]);
         kbf.submitModelAudit(NOW_EPOCH, keccak256("example-replacement-after"), keccak256("ev1"), "ipfs://bafy1", list);
         assertEq(rewards.recipientCredits(NOW_EPOCH, kbfAuditors[0]), 1);
+    }
+
+    /// @dev Full cutover and first V2 reward claim against the production `AntseedEmissionsGate` and
+    ///      `ANTSToken` (funded legacy escrow, V1 -> V2 minter transition, credited KBF audit in the first
+    ///      V2-funded epoch, and claim after epoch finalization asserting auditor + reserve token balances
+    ///      and the gate's `minterEpochMinted` total).
+    function test_firstV2RewardClaimAgainstRealEmissionsGate() public {
+        address knownAntsToken = 0xa87EE81b2C0Bc659307ca2D9ffdC38514DD85263;
+        address teamWallet = address(0x7EA1);
+        address reserveWallet = address(0x5E5E);
+        bytes32 v1MinterId = keccak256("antseed.emissions.verification.v1");
+        bytes32 v2MinterId = keccak256("antseed.emissions.verification.v2");
+
+        // Deploy ANTSToken at the gate's hardcoded mainnet address and wire the legacy escrow backlog.
+        deployCodeTo("ANTSToken.sol:ANTSToken", knownAntsToken);
+        ANTSToken token = ANTSToken(knownAntsToken);
+        AntseedRegistry coreRegistry = new AntseedRegistry();
+        coreRegistry.setAntsToken(knownAntsToken);
+        coreRegistry.setTeamWallet(teamWallet);
+        coreRegistry.setProtocolReserve(reserveWallet);
+        token.setRegistry(address(coreRegistry));
+        token.enableTransfers();
+
+        AntseedEmissions legacyEmissions = new AntseedEmissions(address(coreRegistry), 1_000 ether, 1 weeks);
+        coreRegistry.setEmissions(address(legacyEmissions));
+
+        // Warp to epoch 10 on the real gate clock and deploy the real gate with a V1 verification minter.
+        vm.warp(1_775_728_461 + 10 * 7 days + 1);
+        AntseedEmissionsGate realGate = new AntseedEmissionsGate(teamWallet, reserveWallet, 15_000, 15_000);
+        realGate.setMinter(v1MinterId, address(0x9999), 10_000, true);
+        realGate.setMinter(keccak256("antseed.emissions.seller-pools.v1"), address(0x5001), 40_000, true);
+        realGate.setMinter(keccak256("antseed.emissions.usage.v1"), address(0x5002), 20_000, true);
+
+        // Move into the gate's effective epoch and fund the legacy escrow so production claims can mint.
+        vm.warp(realGate.genesis() + realGate.epochDuration() * realGate.effectiveEpoch() + 1);
+        token.setRegistry(address(realGate));
+        AntseedLegacyEmissionsEscrow escrow = new AntseedLegacyEmissionsEscrow(address(coreRegistry), address(legacyEmissions));
+        token.setTransferWhitelist(address(escrow), true);
+        realGate.fundLegacyEscrow(address(escrow));
+        legacyEmissions.setRegistry(address(escrow));
+
+        // Deploy the V2 verification contracts against the real gate and cut the verification share over from V1 to V2.
+        MockVerificationSellerPools realPools = new MockVerificationSellerPools();
+        MockERC8004Registry realIdentity = new MockERC8004Registry();
+        AntseedAuditorRegistry realAuditors = new AntseedAuditorRegistry(address(realGate), address(this));
+        AntseedVerificationRewards realRewards =
+            new AntseedVerificationRewards(address(realGate), v2MinterId, address(this));
+        AntseedKbfAuditsV2 realKbf = new AntseedKbfAuditsV2(
+            address(realAuditors), address(realRewards), address(realPools), address(realIdentity), address(this)
+        );
+        realRewards.setAudit(address(realKbf), true);
+        uint256 fundedEpoch = realGate.currentEpoch() + 1;
+        realRewards.setRewardsStartEpoch(uint64(fundedEpoch));
+
+        // Minter share changes take effect from `fundedEpoch` (`currentEpoch() + 1`).
+        realGate.removeMinter(v1MinterId);
+        realGate.setMinter(v2MinterId, address(realRewards), 10_000, true);
+
+        address auditor = address(0xA0D1);
+        realAuditors.setAuditorRoles(auditor, realAuditors.ROLE_KBF());
+        vm.prank(sellerOwner);
+        uint256 stakedAgent = realIdentity.register();
+        realPools.setPower(stakedAgent, fundedEpoch, 1_000);
+
+        // Enter the first V2-funded epoch and submit a credited KBF audit.
+        vm.warp(realGate.genesis() + realGate.epochDuration() * fundedEpoch + 1);
+        assertEq(realGate.currentEpoch(), fundedEpoch);
+        uint256 epochBudget = realGate.minterEpochBudget(v2MinterId, fundedEpoch);
+        assertGt(epochBudget, 0, "V2 minter must have a live budget in the first V2-funded epoch");
+
+        AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](1);
+        list[0] = AntseedKbfAuditsV2.ServiceResult({
+            agentId: stakedAgent,
+            serviceHash: bytes32(uint256(1)),
+            verdict: SAME,
+            checks: 0
+        });
+        vm.prank(auditor);
+        realKbf.submitModelAudit(fundedEpoch, KBF_MODEL, keccak256("real-gate-ev"), "ipfs://bafyrealgate", list);
+        assertEq(realRewards.recipientCredits(fundedEpoch, auditor), 1);
+        assertEq(realRewards.epochTotalCredits(fundedEpoch), 1);
+
+        // Advance past the claim boundary and claim through the real emissions gate.
+        vm.warp(realGate.genesis() + realGate.epochDuration() * (fundedEpoch + 1) + 1);
+        assertTrue(realRewards.isClaimable(fundedEpoch));
+
+        uint256 reserveBefore = token.balanceOf(reserveWallet);
+        // Default maxAuditorShareBps is 2_000 (20%): lone auditor receives 20% and 80% routes to emissionsReserve.
+        uint256 expectedAuditorPayout = (epochBudget * 2_000) / BPS;
+        uint256 expectedReserveRemainder = epochBudget - expectedAuditorPayout;
+
+        vm.prank(auditor);
+        uint256 paid = realRewards.claimAuditorReward(fundedEpoch);
+        assertEq(paid, expectedAuditorPayout, "auditor paid 20% capped share");
+        assertEq(token.balanceOf(auditor), expectedAuditorPayout, "auditor ANTS balance matches payout");
+        assertEq(
+            token.balanceOf(reserveWallet) - reserveBefore,
+            expectedReserveRemainder,
+            "uncapped remainder routed to emissionsReserve"
+        );
+        assertEq(
+            realGate.minterEpochMinted(v2MinterId, fundedEpoch),
+            epochBudget,
+            "real emissions gate tracks full V2 minter minted total"
+        );
     }
 
     function _settleCall(AntseedChannels channels, bytes32 channelId, uint128 cumulativeAmount)

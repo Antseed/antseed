@@ -1,7 +1,7 @@
 import chalk from 'chalk'
 import { getAddress, type AbstractSigner } from 'ethers'
 import { fetchIpfsText } from '@antseed/model-verifier'
-import { AUDITOR_ROLE, VERIFIER_VERDICT, type VerificationV2Suite, type VerifierVerdict } from '@antseed/node/payments'
+import { AUDITOR_ROLE, type VerificationV2Suite, type VerifierVerdict } from '@antseed/node/payments'
 import type { AntseedConfig } from '../../../config/types.js'
 import { readAuditWindow } from '../../../verifier/audit-window.js'
 import { readVerifierRunManifest, type VerifierRunManifestV1 } from '../../../verifier/audit-artifacts.js'
@@ -30,7 +30,7 @@ import { isLocalUrl } from '../../../verifier/test-publication.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { requireCryptoConfig } from '../../payment-utils.js'
 import {
-  epochSubmissionManifest, pendingTransactionCount, publish, sendModelAudits, validateRunEpoch, warnUnsentPreviousEpoch,
+  emptySendLoopTally, epochSubmissionManifest, pendingTransactionCount, publish, sendModelAudits, validateRunEpoch, warnUnsentPreviousEpoch,
   type EpochWindow, type PublicationTarget, type SendLoopTally,
 } from './submit-workflow.js'
 
@@ -58,6 +58,8 @@ export interface SubmitV2Input {
   testGatewayUrl?: string
   dryRun: boolean
   runId?: string
+  /** Optional cap on results per submitted model batch (defaults to `MAX_RESULTS_PER_MODEL_AUDIT`). */
+  maxResultsPerSubmission?: number
   /** Pre-resolved epoch window and submission source (when `submit.ts` checked for completed runs before unlocking credentials). */
   prefetched?: { window: EpochWindow; submission: V2SubmissionSource }
   /** Asked once with the number of transactions before any is sent; it throws to cancel. */
@@ -105,7 +107,9 @@ export interface SubmitV2Result {
 
 function deferredTally(keys: readonly string[], reason: string): SendLoopTally {
   return {
-    submitted: 0, recovered: 0, rerun: 0, failed: keys.length, notMined: 0, deferred: keys.length, held: 0, heldForRun: 0,
+    ...emptySendLoopTally(),
+    failed: keys.length,
+    deferred: keys.length,
     unsent: keys.map((key) => `${key}: ${reason}`),
   }
 }
@@ -291,6 +295,7 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
     evidenceDir, banksDir, manifest, auditor: address,
     resolveAgentOwner: (agentId) => suite.agentOwner(agentId),
     config: input.config.verifier,
+    ...(input.maxResultsPerSubmission !== undefined ? { maxResultsPerSubmission: input.maxResultsPerSubmission } : {}),
     auditWindow: (model) => readAuditWindow(evidenceDir, manifest.epoch, model),
     confirmationHold: (model) => confirmationHoldReason(confirmationHolds.get(model.trim().toLowerCase())),
     sameCheck: guards.sameCheck,
@@ -341,16 +346,10 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
       model: audit.model, sent: kbf.results, dropped: kbf.dropped,
       none: kbf.audit || kbf.dropped.length > 0 ? null : kbf.closed ? 'epoch-over' : 'no-role',
     })
+    for (const [agentId, claimed] of kbf.sameClaims) {
+      if (!modelClaimed.has(agentId)) modelClaimed.set(agentId, claimed)
+    }
     if (kbf.audit) {
-      const serviceByKey = new Map(kbf.audit.evidence.results.map((row) => [resultTimeKey(row.agentId, row.serviceHash), row.service]))
-      for (const row of kbf.results) {
-        if (row.verdict === VERIFIER_VERDICT.SAME && !modelClaimed.has(row.agentId)) {
-          modelClaimed.set(row.agentId, {
-            serviceHash: row.serviceHash,
-            service: serviceByKey.get(resultTimeKey(row.agentId, row.serviceHash)) ?? row.serviceHash,
-          })
-        }
-      }
       items.push({
         audit: withLedgerKey(kbf.audit, ledger, evidenceDir, manifest.runId),
         original: audit,
@@ -430,7 +429,7 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
   }
   if (preRecovered > 0) {
     if (result.tally) result.tally.recovered += preRecovered
-    else result.tally = { submitted: 0, recovered: preRecovered, rerun: 0, failed: 0, notMined: 0, deferred: 0, held: 0, heldForRun: 0, unsent: [] }
+    else result.tally = { ...emptySendLoopTally(), recovered: preRecovered }
   }
 
   if (!input.dryRun) {

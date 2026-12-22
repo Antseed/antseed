@@ -1,4 +1,4 @@
-import { ZeroAddress, getAddress, type AbstractProvider } from 'ethers'
+import { getAddress, type AbstractProvider } from 'ethers'
 import {
   AUDITOR_ROLE,
   VERIFIER_VERDICT,
@@ -67,13 +67,7 @@ async function firstBlock(suite: VerificationV2Suite, timestamp: number, floor =
 
 /** Each auditor's payout address at `epoch`, by checksummed auditor address. */
 export async function v2Payouts(suite: Pick<VerificationV2Suite, 'auditorRegistry'>, epoch: bigint, auditors: readonly string[]): Promise<Map<string, string>> {
-  return new Map(await Promise.all(auditors.map(async (auditor) => [getAddress(auditor), await v2PayoutOf(suite, epoch, auditor)] as const)))
-}
-
-/** `auditor`'s payout address at `epoch`; defaults to `auditor` when no separate payout is configured. */
-export async function v2PayoutOf(suite: Pick<VerificationV2Suite, 'auditorRegistry'>, epoch: bigint, auditor: string): Promise<string> {
-  const payout = await suite.auditorRegistry.payoutOfAt(auditor, epoch)
-  return getAddress(payout === ZeroAddress ? auditor : payout)
+  return new Map(await Promise.all(auditors.map(async (auditor) => [getAddress(auditor), await suite.auditorRegistry.payoutOfAt(auditor, epoch)] as const)))
 }
 
 /**
@@ -150,7 +144,7 @@ export function v2ReportSource(suite: VerificationV2Suite, epoch: bigint, option
       const auditors = await v2Roster(suite, epoch)
       return { auditors, payoutByAuditor: await v2Payouts(suite, epoch, auditors) }
     },
-    payoutOf: (auditor) => v2PayoutOf(suite, epoch, auditor),
+    payoutOf: (auditor) => suite.auditorRegistry.payoutOfAt(auditor, epoch),
     revokedAuditors: (auditors) => v2RevokedAuditors(suite, epoch, auditors),
   }
 }

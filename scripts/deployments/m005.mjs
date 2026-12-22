@@ -4,7 +4,7 @@ import { call, cast, chainId, firstValue, hasCode, numberValue, sameAddress } fr
 import { sourceCommit } from './runtime/exec.mjs';
 import { requireEnvironment } from './runtime/env.mjs';
 import { fileExists, readJson } from './runtime/fsx.mjs';
-import { broadcastPath, collectDeploymentReceipts, runForgeScript, simulationPath } from './runtime/foundry.mjs';
+import { broadcastPath, buildForgeContracts, collectDeploymentReceipts, runForgeScript, simulationPath } from './runtime/foundry.mjs';
 import { buildArtifactIndex, compareRuntimeCode, findArtifact } from './runtime/bytecode.mjs';
 import {
   applyContractAliases, buildReleaseRecord, historyFile, historyRecordExists, readCheckpoint,
@@ -298,14 +298,32 @@ function checkpointFromHistory(record) {
   };
 }
 
+/** Effective rewards start epoch that Deploy.s.sol will write (or keep) for `checkpoint` at current chain state. */
+export function computeEffectiveRewardsStartEpoch(rpcUrl, checkpoint, rewardsDeployed, read = call) {
+  if (rewardsDeployed) {
+    const current = BigInt(firstValue(read(rpcUrl, checkpoint.verificationRewardsAddress, 'rewardsStartEpoch()(uint64)').trim()));
+    if (current !== REWARDS_OFF) return Number(current);
+  }
+  const epoch = BigInt(firstValue(read(rpcUrl, checkpoint.emissionsGate, 'currentEpoch()(uint256)').trim()));
+  const firstEpoch = rewardsDeployed
+    ? BigInt(firstValue(read(rpcUrl, checkpoint.verificationRewardsAddress, 'firstEpoch()(uint64)').trim()))
+    : epoch + 1n;
+  let startEpoch = epoch < firstEpoch ? firstEpoch : epoch;
+  if (checkpoint.rewardsStartEpoch !== undefined && BigInt(checkpoint.rewardsStartEpoch) > startEpoch) {
+    startEpoch = BigInt(checkpoint.rewardsStartEpoch);
+  }
+  return Number(startEpoch);
+}
+
 /** Normalized deployment inputs captured in the dry-run plan and verified before broadcast. */
-export function deploymentInputsOf(checkpoint) {
+export function deploymentInputsOf(checkpoint, effectiveRewardsStartEpoch = undefined) {
   return {
     owner: checkpoint.owner,
     deploymentNonce: checkpoint.deploymentNonce,
     ...Object.fromEntries(BASELINE.map((key) => [key, checkpoint[key]])),
     ...Object.fromEntries(DEPLOYMENTS.map(([, field]) => [field, checkpoint[field]])),
     optionalWiring: optionalWiringOf(checkpoint),
+    ...(effectiveRewardsStartEpoch !== undefined ? { effectiveRewardsStartEpoch } : {}),
   };
 }
 
@@ -322,6 +340,7 @@ function firstInputDrift(planned, current) {
     if (!sameAddress(planned[key], current[key])) return key;
   }
   if (!sameOptionalWiring(planned.optionalWiring, current.optionalWiring)) return 'optionalWiring';
+  if (planned.effectiveRewardsStartEpoch !== current.effectiveRewardsStartEpoch) return 'effectiveRewardsStartEpoch';
   return null;
 }
 
@@ -456,8 +475,17 @@ async function observe(context) {
   }
   const active = count === DEPLOYMENTS.length && (recorded || wired(rpcUrl, checkpoint));
   const state = active ? 'active' : 'ready';
+  const effectiveRewardsStartEpoch = !recorded && !active
+    ? computeEffectiveRewardsStartEpoch(rpcUrl, checkpoint, count > 2)
+    : undefined;
   // The gate minter and the points policy cutover are manual steps outside M005 (README).
-  return { state, deployment: { checkpoint } };
+  return {
+    state,
+    deployment: {
+      checkpoint,
+      ...(effectiveRewardsStartEpoch !== undefined ? { effectiveRewardsStartEpoch } : {}),
+    },
+  };
 }
 
 export function activationRecords(context, checkpoint) {
@@ -501,19 +529,24 @@ const deployPhase = {
     const checkpoint = observation.deployment.checkpoint;
     const hasCheckpoint = await fileExists(context.checkpointFile);
     const currentCommit = sourceCommit();
-    if (hasCheckpoint && checkpoint.sourceCommit && currentCommit !== checkpoint.sourceCommit) {
-      throw new Error(
-        `M005 resume sourceCommit mismatch: checkpoint was created at ${checkpoint.sourceCommit}, `
-        + `current commit is ${currentCommit}; check out ${checkpoint.sourceCommit} to finish the interrupted deployment`,
-      );
+    if (hasCheckpoint) {
+      if (checkpoint.sourceCommit && currentCommit !== checkpoint.sourceCommit) {
+        throw new Error(
+          `M005 resume sourceCommit mismatch: checkpoint was created at ${checkpoint.sourceCommit}, `
+          + `current commit is ${currentCommit}; check out ${checkpoint.sourceCommit} to finish the interrupted deployment`,
+        );
+      }
+      await assertPinnedArtifacts(checkpoint);
     }
-    await assertPinnedArtifacts(checkpoint);
     const reviewedPlan = await readPlan(context, RELEASE);
     if (!hasCheckpoint && !reviewedPlan?.inputs) {
       throw new Error('M005 requires a reviewed --dry-run plan before broadcasting; run with --dry-run first');
     }
     if (reviewedPlan?.inputs) {
-      const drift = firstInputDrift(reviewedPlan.inputs, deploymentInputsOf(checkpoint));
+      const drift = firstInputDrift(
+        reviewedPlan.inputs,
+        deploymentInputsOf(checkpoint, observation.deployment.effectiveRewardsStartEpoch),
+      );
       if (drift) {
         throw new Error(
           `M005 broadcast settings differ from the reviewed dry-run plan (${drift}); `
@@ -530,7 +563,7 @@ const deployPhase = {
   },
   plan: (context, observation) => ({
     release: RELEASE, phaseId: 'deploy', simulationFile: receiptFile(context, true),
-    inputs: deploymentInputsOf(observation.deployment.checkpoint),
+    inputs: deploymentInputsOf(observation.deployment.checkpoint, observation.deployment.effectiveRewardsStartEpoch),
     pointerChanges: {
       ...Object.fromEntries(DEPLOYMENTS.map(([key, field]) => [`current.contracts.${key}`, {
         before: context.canonical.contracts[key]?.address ?? 'not deployed',
@@ -543,11 +576,20 @@ const deployPhase = {
     },
   }),
   async run(context, mode, environment, observation, wallet) {
-    if (mode === 'broadcast') await writeCheckpoint(context, observation.deployment.checkpoint);
+    if (mode === 'broadcast') {
+      const hasCheckpoint = await fileExists(context.checkpointFile);
+      if (!hasCheckpoint) {
+        // Build with the exact broadcast compiler flags and environment BEFORE pinning artifact hashes
+        // into the checkpoint, so the pinned hashes always come from the build that supplies the broadcast.
+        buildForgeContracts({ env: environment, replaceEnv: true });
+        observation.deployment.checkpoint.artifactHashes = await computeArtifactHashes();
+        await writeCheckpoint(context, observation.deployment.checkpoint);
+      }
+    }
     try {
       runForgeScript({
         target: TARGET, rpcUrl: context.rpcUrl, broadcast: mode === 'broadcast', verify: !context.forkTest,
-        etherscanApiKey: environment.BASESCAN_API_KEY, env: environment, walletArgs: wallet.forgeArgs,
+        etherscanApiKey: environment.BASESCAN_API_KEY, env: environment, replaceEnv: true, walletArgs: wallet.forgeArgs,
       });
     } finally {
       if (mode === 'broadcast') await collectReceipts(context, observation.deployment.checkpoint);
@@ -563,12 +605,12 @@ const deployPhase = {
 export const migration = {
   id: 'M005',
   checkpointName: 'm005-verification-modules',
-  networks: ['base-sepolia', 'base-mainnet'],
+  networks: ['base-mainnet'],
   releases: [RELEASE],
   phases: [deployPhase],
   validateOptions(options) {
-    if (!this.networks.includes(options.network) || (options.mode === 'fork-test' && options.network !== 'base-mainnet')) {
-      throw new Error('M005 supports Base Sepolia/mainnet dry-run/broadcast and Base mainnet fork-test');
+    if (!this.networks.includes(options.network)) {
+      throw new Error('M005 supports base-mainnet only (Base Sepolia does not have the required recognized-usage baseline)');
     }
   },
   validateBaseline,
@@ -591,6 +633,10 @@ export const migration = {
       VERIFICATION_V2_DEPLOYMENT_NONCE: String(checkpoint.deploymentNonce),
       ...(context.forkTest ? { FOUNDRY_BROADCAST: path.join(context.receiptDirectory, 'broadcast') } : {}),
     };
+    delete env.V2_EXPECTED_REWARDS_START_EPOCH;
+    if (observation.deployment?.effectiveRewardsStartEpoch !== undefined) {
+      env.V2_EXPECTED_REWARDS_START_EPOCH = String(observation.deployment.effectiveRewardsStartEpoch);
+    }
     for (const { env: envName, field, format } of OPTIONAL_WIRING) {
       const formatted = format ? format(optional[field]) : optional[field];
       if (formatted === null || formatted === undefined) delete env[envName];

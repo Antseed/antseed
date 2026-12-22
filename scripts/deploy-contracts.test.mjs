@@ -2692,10 +2692,10 @@ test('M005 registers one deploy phase, rehearses after M001 and uses its own min
   assert.deepEqual(m005.phases.map((phase) => phase.id), ['deploy']);
   assert.deepEqual(m005.phases[0].signers(), ['verificationOwner']);
   assert.equal(buildReleaseOwners().get(M005_RELEASE), m005);
-  for (const network of ['base-sepolia', 'base-mainnet']) {
-    assert.equal(parseDeployArgs(['M005', '--network', network, '--dry-run']).migration, 'M005');
-  }
-  assert.throws(() => parseDeployArgs(['M005', '--network', 'base-sepolia', '--fork-test']), /M005 supports/);
+  assert.equal(parseDeployArgs(['M005', '--network', 'base-mainnet', '--dry-run']).migration, 'M005');
+  assert.throws(() => parseDeployArgs(['M005', '--network', 'base-sepolia', '--dry-run']), /M005 supports base-mainnet only/);
+  assert.throws(() => parseDeployArgs(['M005', '--network', 'base-sepolia', '--broadcast']), /M005 supports base-mainnet only/);
+  assert.throws(() => parseDeployArgs(['M005', '--network', 'base-sepolia', '--fork-test']), /M005 supports base-mainnet only/);
   const rehearsal = resolveRehearsal(m005, { ...REHEARSAL_OPTIONS, migration: 'M005' }, deploymentMigrations);
   assert.deepEqual(rehearsal.migrations.map((entry) => entry.id), ['M001', 'M005']);
   assert.equal(V2_MINTER_ID, keccak256(toUtf8Bytes('antseed.emissions.verification.v2')));
@@ -2933,6 +2933,8 @@ async function m005ObserveFixture(t) {
 
   const state = {
     chainId: 8453,
+    currentEpoch: 10,
+    firstEpoch: 11,
     deployed: false,
     kbfStart: M005_REWARDS_OFF,
     claimDelay: 0,
@@ -2977,6 +2979,8 @@ async function m005ObserveFixture(t) {
         return { status: 0, stdout: callArgs[0] === M005_ADDRESSES.kbfAuditsV2Address ? '1' : '0', stderr: '' };
       }
       if (signature === 'rewardsStartEpoch()(uint64)') return { status: 0, stdout: String(state.kbfStart), stderr: '' };
+      if (signature === 'currentEpoch()(uint256)') return { status: 0, stdout: String(state.currentEpoch), stderr: '' };
+      if (signature === 'firstEpoch()(uint64)') return { status: 0, stdout: String(state.firstEpoch), stderr: '' };
       if (signature === 'claimDelayEpochs()(uint8)') return { status: 0, stdout: String(state.claimDelay), stderr: '' };
       if (signature === 'revocationNonce()(uint256)') return { status: 0, stdout: String(state.revocationNonce), stderr: '' };
       if (signature === 'roles(address)(uint32)') return { status: 0, stdout: String(state.auditorRole), stderr: '' };
@@ -2993,15 +2997,14 @@ test('M005 observe checkpoints optional wiring and stays ready until it is appli
   const { envKeys, makeContext, state } = await m005ObserveFixture(t);
   const auditorA = '0x0000000000000000000000000000000000000a01';
 
-  // 1. A first run without optional wiring records no optional field, on either network.
+  // 1. A first run without optional wiring records no optional field on base-mainnet.
   process.env.VERIFICATION_OWNER = ADDRESS.ants;
-  state.chainId = 84532;
-  const plain = await m005.observe(makeContext(84532, 'sepolia'));
+  const plain = await m005.observe(makeContext(8453, 'plain'));
   assert.equal(plain.state, 'ready');
   assert.equal(Object.hasOwn(plain.deployment.checkpoint, 'kbfShareBps'), false, 'no per-audit share');
   assert.equal(plain.deployment.checkpoint.deploymentNonce, 40);
   assert.equal(Object.hasOwn(plain.deployment.checkpoint, 'rewardsStartEpoch'), false, 'left to the script');
-  state.chainId = 8453;
+  assert.equal(plain.deployment.effectiveRewardsStartEpoch, 11, 'fresh deployment plans E+1');
 
   // 2. A first run with optional wiring persists every field and binds it into environment().
   process.env.V2_REWARDS_START_EPOCH = '5';
@@ -3264,7 +3267,7 @@ test('M005 repairs missing current.json from recorded history even after ownersh
 });
 
 test('M005 binds broadcast to the reviewed dry-run plan settings and rejects drift', async (t) => {
-  const { envKeys, makeContext } = await m005ObserveFixture(t);
+  const { envKeys, makeContext, state } = await m005ObserveFixture(t);
   process.env.VERIFICATION_OWNER = ADDRESS.ants;
   process.env.KBF_SLOT_ENABLED = 'false';
 
@@ -3279,8 +3282,9 @@ test('M005 binds broadcast to the reviewed dry-run plan settings and rejects dri
     /requires a reviewed --dry-run plan/,
   );
 
-  // Write the reviewed dry-run plan with KBF_SLOT_ENABLED=false.
+  // Write the reviewed dry-run plan with KBF_SLOT_ENABLED=false at epoch 10 (effective start epoch 11).
   const planDescriptor = deployPhase.plan(context, dryRunObservation);
+  assert.equal(planDescriptor.inputs.effectiveRewardsStartEpoch, 11);
   const planPath = path.join(context.outputRoot, context.network, 'pending', `${M005_RELEASE}.plan.json`);
   await writeJsonAtomic(planPath, {
     migration: 'M005',
@@ -3290,8 +3294,20 @@ test('M005 binds broadcast to the reviewed dry-run plan settings and rejects dri
     inputs: planDescriptor.inputs,
   });
 
-  // Matching settings pass preflight cleanly.
+  // Matching settings pass preflight cleanly and bind V2_EXPECTED_REWARDS_START_EPOCH into Forge's env.
   await deployPhase.preflight(context, dryRunObservation, 'broadcast');
+  const env = m005.environment(context, dryRunObservation, { verificationOwner: ADDRESS.ants });
+  assert.equal(env.V2_EXPECTED_REWARDS_START_EPOCH, '11');
+
+  // Epoch rollover with identical commit, nonce, and env inputs drifts effectiveRewardsStartEpoch (11 -> 12).
+  state.currentEpoch = 11;
+  const rolledOver = await m005.observe(context);
+  assert.equal(rolledOver.deployment.effectiveRewardsStartEpoch, 12);
+  await assert.rejects(
+    deployPhase.preflight(context, rolledOver, 'broadcast'),
+    /broadcast settings differ from the reviewed dry-run plan \(effectiveRewardsStartEpoch\)/,
+  );
+  state.currentEpoch = 10;
 
   // Changing optional wiring (e.g. unsetting KBF_SLOT_ENABLED before broadcast) is rejected.
   for (const key of envKeys) delete process.env[key];
@@ -3310,6 +3326,89 @@ test('M005 binds broadcast to the reviewed dry-run plan settings and rejects dri
     deployPhase.preflight(context, driftedNonce, 'broadcast'),
     /broadcast settings differ from the reviewed dry-run plan \(deploymentNonce\)/,
   );
+});
+
+test('M005 keeps blank optional env vars out of the Forge child process and pins artifacts from the broadcast build', async (t) => {
+  const { makeContext } = await m005ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  // Simulate a blank optional variable in the ambient shell or .env file.
+  process.env.KBF_SLOT_ENABLED = '';
+  process.env.V2_REWARDS_START_EPOCH = '   ';
+
+  const context = makeContext(8453, 'build-pin-and-env');
+  const addrOrder = M005_DEPLOYMENTS.map(([, field]) => M005_ADDRESSES[field]);
+  let artifactBytecode = '0xdead';
+  let deployedCount = 0;
+  const forgeCalls = [];
+
+  const realReadFile = fsPromises.readFile;
+  t.mock.method(fsPromises, 'readFile', async (file, ...args) => {
+    if (String(file).includes(`${path.sep}out${path.sep}`) && String(file).endsWith('.json')) {
+      return JSON.stringify({
+        bytecode: { object: artifactBytecode },
+        deployedBytecode: { object: artifactBytecode, immutableReferences: {} },
+      });
+    }
+    return realReadFile(file, ...args);
+  });
+
+  const baseSpawn = childProcess.spawnSync;
+  t.mock.method(childProcess, 'spawnSync', (command, args, options) => {
+    if (command === 'forge') {
+      forgeCalls.push({ args: [...args], env: options?.env });
+      if (args[0] === 'build') {
+        // Forge rebuilds with broadcast compiler settings, replacing the stale `0xdead` artifacts.
+        artifactBytecode = '0x6001';
+        return { status: 0, stdout: '', stderr: '' };
+      }
+      if (args[0] === 'script') {
+        // Simulate partial deployment (first two contracts deployed) followed by an interruption.
+        deployedCount = 2;
+        return { status: 1, stdout: '', stderr: 'interrupted broadcast' };
+      }
+    }
+    if (command === 'cast' && args[0] === 'nonce') {
+      return { status: 0, stdout: String(40 + deployedCount), stderr: '' };
+    }
+    if (command === 'cast' && args[0] === 'code') {
+      const idx = addrOrder.indexOf(args[1]);
+      if (idx !== -1) return { status: 0, stdout: idx < deployedCount ? artifactBytecode : '0x', stderr: '' };
+    }
+    return baseSpawn(command, args, options);
+  });
+  syncBuiltinESMExports();
+
+  const initialObservation = await m005.observe(context);
+  const environment = m005.environment(context, initialObservation, { verificationOwner: ADDRESS.ants });
+  const wallet = { forgeArgs: ['--account', 'verification-owner'] };
+  await assert.rejects(
+    m005.phases[0].run(context, 'broadcast', environment, initialObservation, wallet),
+    /forge exited with status 1/,
+  );
+
+  // 1. Both forge build and forge script received an env where blank optional vars were completely omitted.
+  assert.equal(forgeCalls.length, 2);
+  assert.deepEqual(forgeCalls[0].args, ['build', '--via-ir']);
+  assert.equal(forgeCalls[1].args[0], 'script');
+  for (const call of forgeCalls) {
+    assert.equal(Object.hasOwn(call.env, 'KBF_SLOT_ENABLED'), false, 'blank KBF_SLOT_ENABLED must not reach forge');
+    assert.equal(Object.hasOwn(call.env, 'V2_REWARDS_START_EPOCH'), false, 'blank V2_REWARDS_START_EPOCH must not reach forge');
+  }
+
+  // 2. Checkpoint pinned the rebuilt broadcast bytecode (`0x6001`), NOT the stale pre-build bytecode (`0xdead`),
+  // so resuming after the partial deployment succeeds once receipts are reconciled and rejects subsequent drift.
+  const savedCheckpoint = JSON.parse(await readFile(context.checkpointFile, 'utf8'));
+  const completeReceipts = m005Checkpoint();
+  savedCheckpoint.contracts = {
+    auditorRegistry: completeReceipts.contracts.auditorRegistry,
+    verificationRegistry: completeReceipts.contracts.verificationRegistry,
+  };
+  await writeJsonAtomic(context.checkpointFile, savedCheckpoint);
+  assert.equal((await m005.observe(context)).state, 'ready', 'resume succeeds against the rebuilt broadcast artifacts');
+
+  // If artifacts later drift to a third build, resume rejects it.
+  artifactBytecode = '0x6002';
+  await assert.rejects(m005.observe(context), /local artifact for .* changed since checkpoint was created/);
 });
 
 test('M005 rejects resuming an interrupted deployment when sourceCommit or an undeployed artifact changes', async (t) => {

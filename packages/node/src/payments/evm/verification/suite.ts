@@ -130,13 +130,10 @@ export class VerificationV2Suite {
     } else {
       try { liveAuditorRegistry = await this.kbf.auditorRegistry(); } catch { liveAuditorRegistry = null; }
     }
-    if (liveAuditorRegistry && liveAuditorRegistry.toLowerCase() !== this._auditorRegistry.contractAddress.toLowerCase()) {
-      const adopted = await this._tryAdoptAuditorRegistry(liveAuditorRegistry, gate);
-      if (!adopted && strict) {
-        throw new VerificationV2WiringError([
-          `kbf.auditorRegistry() is ${liveAuditorRegistry}, expected a registry on emissions gate ${gate}`,
-        ]);
-      }
+    if (!await this._acceptLiveAuditorRegistry(liveAuditorRegistry, gate) && strict) {
+      throw new VerificationV2WiringError([
+        `kbf.auditorRegistry() is ${liveAuditorRegistry}, expected a registry on emissions gate ${gate}`,
+      ]);
     }
     return this._auditorRegistry;
   }
@@ -179,11 +176,9 @@ export class VerificationV2Suite {
         mismatches.push(`kbf.rewards() is ${kbfRewards}, expected ${verificationRewards}`);
       }
       if (slotPlusOne === 0) mismatches.push('kbfAuditsV2 is in no verification registry slot');
-      if (liveAuditorRegistry.toLowerCase() !== this._auditorRegistry.contractAddress.toLowerCase()) {
-        // KBF supports `setAuditorRegistry(newRegistry)` on the same epoch clock; follow it if valid.
-        if (!await this._tryAdoptAuditorRegistry(liveAuditorRegistry, gate)) {
-          mismatches.push(`kbf.auditorRegistry() is ${liveAuditorRegistry}, expected ${auditorRegistry}`);
-        }
+      // KBF supports `setAuditorRegistry(newRegistry)` on the same epoch clock; follow it if valid.
+      if (!await this._acceptLiveAuditorRegistry(liveAuditorRegistry, gate)) {
+        mismatches.push(`kbf.auditorRegistry() is ${liveAuditorRegistry}, expected ${auditorRegistry}`);
       }
     } else {
       // Rewards-only wiring still follows a valid `kbf.setAuditorRegistry(newRegistry)` swap on the
@@ -191,12 +186,15 @@ export class VerificationV2Suite {
       // without requiring KBF to remain in a live slot or blocking explicit `--recipient` claims.
       let liveAuditorRegistry: string | null = null;
       try { liveAuditorRegistry = await this.kbf.auditorRegistry(); } catch { liveAuditorRegistry = null; }
-      if (liveAuditorRegistry && liveAuditorRegistry.toLowerCase() !== this._auditorRegistry.contractAddress.toLowerCase()) {
-        await this._tryAdoptAuditorRegistry(liveAuditorRegistry, gate);
-      }
+      await this._acceptLiveAuditorRegistry(liveAuditorRegistry, gate);
     }
     if (mismatches.length > 0) throw new VerificationV2WiringError(mismatches);
     this._gate = gate;
+  }
+
+  private async _acceptLiveAuditorRegistry(address: string | null, gate: string): Promise<boolean> {
+    if (!address || address.toLowerCase() === this._auditorRegistry.contractAddress.toLowerCase()) return true;
+    return this._tryAdoptAuditorRegistry(address, gate);
   }
 
   private async _tryAdoptAuditorRegistry(address: string, gate: string): Promise<boolean> {

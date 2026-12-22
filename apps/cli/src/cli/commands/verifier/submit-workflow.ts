@@ -280,12 +280,17 @@ export interface SendLoopTally {
   unsent: string[]
 }
 
+/** Fresh zeroed tally for normal sends, deferred sends, and recovery-only runs. */
+export function emptySendLoopTally(): SendLoopTally {
+  return { submitted: 0, recovered: 0, rerun: 0, failed: 0, notMined: 0, deferred: 0, held: 0, heldForRun: 0, unsent: [] }
+}
+
 export async function sendModelAudits(
   items: ReadonlyArray<{ audit: PreparedModelAudit; previous: ModelAuditLedgerEntryV1 | null }>,
   ledger: ModelAuditLedgerV1,
   deps: SendLoopDeps,
 ): Promise<SendLoopTally> {
-  const tally: SendLoopTally = { submitted: 0, recovered: 0, rerun: 0, failed: 0, notMined: 0, deferred: 0, held: 0, heldForRun: 0, unsent: [] }
+  const tally: SendLoopTally = emptySendLoopTally()
   for (const { audit, previous } of items) {
     if (tally.notMined > 0) {
       tally.deferred += 1
