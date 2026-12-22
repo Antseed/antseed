@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isStreamError, isStreamErrorType, SseLineScanner } from '../src/index.js';
+import { createStreamingAdapter, isStreamError, isStreamErrorType, SseLineScanner } from '../src/index.js';
 
 describe('stream errors', () => {
   it('names an Anthropic error event and a failed OpenAI Responses event', () => {
@@ -60,5 +60,46 @@ describe('SseLineScanner', () => {
       lines: ['a', ''],
       trailing: 'b',
     });
+  });
+});
+
+describe('createStreamingAdapter.failStream', () => {
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+
+  it.each([
+    { from: 'openai-chat-completions', to: 'anthropic-messages', expectEvent: 'event: error' },
+    { from: 'anthropic-messages', to: 'openai-chat-completions', expectEvent: '"type":"buyer_stream_limit"' },
+    { from: 'openai-chat-completions', to: 'openai-responses', expectEvent: 'event: response.failed' },
+  ] as const)('renders explicit failure reason for $from -> $to and returns [] once ended', ({ from, to, expectEvent }) => {
+    const adapter = createStreamingAdapter({ from, to, fallbackModel: 'test-model' })!;
+    const msg = 'Response exceeded local stream buffer limit';
+    const chunks = adapter.failStream('req-1', msg, 'buyer_stream_limit');
+    const text = chunks.map((c) => decoder.decode(c.data)).join('');
+    expect(text).toContain(expectEvent);
+    expect(text).toContain(msg);
+    expect(adapter.outcome()).toBe('error');
+    // Calling failStream again after the stream already ended emits nothing.
+    expect(adapter.failStream('req-1', 'second error', 'buyer_stream_limit')).toEqual([]);
+  });
+
+  it('returns [] when the stream already reached a terminal completion event', () => {
+    const adapter = createStreamingAdapter({
+      from: 'anthropic-messages',
+      to: 'openai-chat-completions',
+      fallbackModel: 'test-model',
+    })!;
+    adapter.adaptChunk({
+      requestId: 'req-done',
+      data: encoder.encode(
+        'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","model":"test-model","usage":{"input_tokens":5,"output_tokens":0}}}\n\n'
+        + 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n'
+        + 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n'
+        + 'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      ),
+      done: false,
+    });
+    expect(adapter.outcome()).toBe('completed');
+    expect(adapter.failStream('req-done', 'Response exceeded local stream buffer limit', 'buyer_stream_limit')).toEqual([]);
   });
 });
