@@ -3447,6 +3447,7 @@ test('M006 sends nothing and saves nothing when the broadcast build differs from
   const context = makeContext(8453, 'reviewed-build');
   context.forkTest = false;
   let rewardsBytecode = '0xdead';
+  let builtBytecode = '0x02';
   const realReadFile = fsPromises.readFile;
   t.mock.method(fsPromises, 'readFile', async (file, ...args) => (
     String(file).endsWith('AntseedVerificationRewards.json')
@@ -3459,8 +3460,9 @@ test('M006 sends nothing and saves nothing when the broadcast build differs from
     if (command !== 'forge') return baseSpawn(command, args, ...rest);
     const broadcasting = args.includes('--broadcast');
     forgeCalls.push(broadcasting ? 'broadcast' : args[0]);
-    // The dry run's simulation replaces the stale build that was on disk.
+    // The dry run's simulation replaces the stale build that was on disk; a build writes what its compiler settings give.
     if (args[0] === 'script' && !broadcasting) rewardsBytecode = '0x01';
+    if (args[0] === 'build') rewardsBytecode = builtBytecode;
     return { status: broadcasting ? 1 : 0, stdout: '', stderr: '' };
   });
   syncBuiltinESMExports();
@@ -3481,15 +3483,25 @@ test('M006 sends nothing and saves nothing when the broadcast build differs from
   };
 
   // Another compiler or dependency on the broadcasting machine: same commit, other bytecode.
-  rewardsBytecode = '0x02';
   await assert.rejects(broadcast(), /verificationRewards bytecode differs from the reviewed dry-run build/);
   assert.equal(forgeCalls.includes('broadcast'), false, 'no transaction was sent');
   await assert.rejects(readFile(context.checkpointFile, 'utf8'), { code: 'ENOENT' }, 'no checkpoint was saved');
 
   // The reviewed build goes on to the broadcast (which this test stops there).
-  rewardsBytecode = '0x01';
+  builtBytecode = '0x01';
   await assert.rejects(broadcast(), /forge exited with status 1/);
   assert.equal(forgeCalls.includes('broadcast'), true);
+
+  // A resume builds again too: the matching files still in out/ say nothing about what this broadcast would compile.
+  const saved = await readFile(context.checkpointFile, 'utf8');
+  builtBytecode = '0x02';
+  await assert.rejects(broadcast(), /verificationRewards bytecode differs from the build this deployment started with/);
+  assert.equal(forgeCalls.includes('broadcast'), false, 'the resume sent nothing');
+  assert.equal(await readFile(context.checkpointFile, 'utf8'), saved);
+  rewardsBytecode = '0x01';
+  builtBytecode = '0x01';
+  await assert.rejects(broadcast(), /forge exited with status 1/);
+  assert.equal(forgeCalls.includes('broadcast'), true, 'the original build resumes');
 });
 
 test('M006 never saves an owner it could not read, so an interrupted broadcast stays resumable', async (t) => {

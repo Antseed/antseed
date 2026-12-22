@@ -567,18 +567,23 @@ const deployPhase = {
     },
   }),
   async run(context, mode, environment, observation, wallet) {
+    // `out` is the directory the hashes are read from, whatever FOUNDRY_OUT says.
+    const env = { ...environment, FOUNDRY_OUT: 'out' };
     if (mode === 'broadcast') {
       const hasCheckpoint = await fileExists(context.checkpointFile);
+      // Every broadcast, a resume too, builds with its own compiler settings and compares that build before it saves or
+      // sends anything: files already in `out` say nothing about what `forge script` would compile and send.
+      buildForgeContracts({ env, replaceEnv: true });
+      const artifactHashes = await computeArtifactHashes();
+      const expected = hasCheckpoint ? observation.deployment.checkpoint.artifactHashes
+        : context.forkTest ? artifactHashes : (await readPlan(context, RELEASE))?.inputs?.artifactHashes;
+      const changed = DEPLOYMENTS.find(([key]) => expected?.[key] !== artifactHashes[key])?.[0];
+      if (changed) {
+        throw new Error(`M006 ${changed} bytecode differs from ${hasCheckpoint
+          ? 'the build this deployment started with; use the same Foundry version and settings to finish it'
+          : 'the reviewed dry-run build; re-run --dry-run and review before broadcasting'}`);
+      }
       if (!hasCheckpoint) {
-        // Build with the exact broadcast compiler flags and environment BEFORE pinning artifact hashes
-        // into the checkpoint, so the pinned hashes always come from the build that supplies the broadcast.
-        buildForgeContracts({ env: environment, replaceEnv: true });
-        const artifactHashes = await computeArtifactHashes();
-        const reviewed = context.forkTest ? artifactHashes : (await readPlan(context, RELEASE))?.inputs?.artifactHashes;
-        const changed = DEPLOYMENTS.find(([key]) => reviewed?.[key] !== artifactHashes[key])?.[0];
-        if (changed) {
-          throw new Error(`M006 ${changed} bytecode differs from the reviewed dry-run build; re-run --dry-run and review before broadcasting`);
-        }
         observation.deployment.checkpoint.artifactHashes = artifactHashes;
         await writeCheckpoint(context, observation.deployment.checkpoint);
       }
@@ -586,7 +591,7 @@ const deployPhase = {
     try {
       runForgeScript({
         target: TARGET, rpcUrl: context.rpcUrl, broadcast: mode === 'broadcast', verify: !context.forkTest,
-        etherscanApiKey: environment.BASESCAN_API_KEY, env: environment, replaceEnv: true, walletArgs: wallet.forgeArgs,
+        etherscanApiKey: environment.BASESCAN_API_KEY, env, replaceEnv: true, walletArgs: wallet.forgeArgs,
       });
     } finally {
       if (mode === 'broadcast') await collectReceipts(context, observation.deployment.checkpoint);
