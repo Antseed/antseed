@@ -1920,7 +1920,8 @@ export class BuyerPaymentNegotiator {
         // with more signed than the deposit (a top-up on its way).
         return true;
       }
-      const resendable = deposit <= 0n || signedCumulative <= this._bpm.getReserveCeiling(peer.peerId);
+      const resendable = deposit <= 0n || signedCumulative <= deposit
+        || signedCumulative <= this._bpm.getReserveCeiling(peer.peerId);
       // A resend over another connection (one that has since dropped) says
       // nothing about this one.
       const lastResend = this._resentForTarget.get(peer.peerId);

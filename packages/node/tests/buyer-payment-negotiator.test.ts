@@ -479,6 +479,20 @@ describe('BuyerPaymentNegotiator', () => {
         expect(bpm.retireSession).not.toHaveBeenCalled();
       });
 
+      it('resends an authorization the deposit it just read covers, whatever the ceiling says', async () => {
+        setSigned(2_500_000n, 3_000_000n);
+        // An older top-up replay finishing meanwhile set the ceiling back.
+        (bpm.getReserveCeiling as ReturnType<typeof vi.fn>).mockReturnValue(2_000_000n);
+        const close = closeConfirmed();
+        const result = await negotiator.handle402(make402Response({
+          ...catchUp, requiredCumulativeAmount: '2500000', currentSpent: '2500000', currentAcceptedCumulative: '2400000',
+        }), peer, conn, makeRequest());
+
+        expect(result.action).toBe('retry');
+        expect(bpm.resendCurrentSpendingAuth).toHaveBeenCalledTimes(1);
+        expect(close).not.toHaveBeenCalled();
+      });
+
       it('retries parallel requests parked on the same target instead of closing the channel', async () => {
         setSigned(5_600_000n);
         const close = closeConfirmed();
