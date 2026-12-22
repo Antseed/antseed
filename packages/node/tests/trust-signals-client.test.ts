@@ -108,9 +108,12 @@ describe('TrustSignalsClient', () => {
   });
 
   it('keeps the wash verdict of a seller without an agent id', async () => {
-    const { signals, unregistered } = await new TrustSignalsClient(fakeProvider(true).provider, addresses).readWithMisses([SELLER_C, SELLER_D]);
+    const client = new TrustSignalsClient(fakeProvider(true).provider, addresses);
+    const { signals, unregistered } = await client.readWithMisses([SELLER_C, SELLER_D]);
     expect([...unregistered]).toEqual([SELLER_C]);
     expect([...signals]).toEqual([[SELLER_D, { agentId: 0, washFlagged: true, washShareBps: 0 }]]);
+    // The plain read still leaves out every seller without an agent id.
+    expect([...(await client.read([SELLER_A, SELLER_C, SELLER_D])).keys()]).toEqual([SELLER_A]);
   });
 
   it('counts a seller as unregistered only when its wash verdict was read or no registry is configured', async () => {

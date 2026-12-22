@@ -6108,6 +6108,42 @@ test('the first request after a restart applies a live DIFF penalty to a seller 
   assert.deepEqual((await firstRequestAfterRestart(penalized, noAgentId, 1)).sentTo, [])
 })
 
+test('after a restart, a seller without an agent id is scored on its saved identity until the identity check has run again', async () => {
+  const now = Date.now()
+  const verifications = { github: [{ username: 'portfolio' }] }
+  const saved = { ...verifiedIdentity(now), verifications, onChainAgentId: 7, onChainChannelCount: 20, onChainTotalVolumeUsdcMicros: 100_000_000,
+    onChainUsageEpoch: 22, onChainUsageShareBps: 1_500, onChainPoolPowerShareBps: 1_500, onChainReputationScore: 60 }
+  // What the restarted node reports: the chain confirmed "no agent id", and the identity check is still running.
+  const node = new AntseedNode({ role: 'buyer' }) as any
+  node._sellerAddressResolver = { resolveSellerAddress: async () => 'seller' }
+  node._trustSignalsClient = { readWithMisses: async () => ({ signals: new Map(), unregistered: new Set(['seller']) }) }
+  const scan = async (claims: object): Promise<Partial<PeerInfo>> => {
+    const peer = { ...makePeer('a', ['openai']), metadata: { peerId: 'a'.repeat(40), version: 19, providers: [], region: 'unknown', timestamp: now, signature: '', ...claims } } as unknown as PeerInfo
+    await node._enrichPeersWithOnChainStats([peer])
+    assert.equal(peer.onChainReputationScore, undefined)
+    return peer
+  }
+  const identityScore = computeTrustScore({ ...makePeer('a', ['openai']), ...verifiedIdentity(now) })!.score
+  assert.ok(identityScore > 1)
+
+  const { sentTo, state } = await firstRequestAfterRestart(saved, await scan({ verifications }), 1)
+  assert.deepEqual(sentTo, ['a'.repeat(40)])
+  assert.equal(Math.round(state.onChainReputationScore * 1_000), Math.round(identityScore * 1_000))
+  for (const field of ['onChainAgentId', 'onChainChannelCount', 'onChainTotalVolumeUsdcMicros', 'onChainUsageEpoch', 'onChainUsageShareBps', 'onChainPoolPowerShareBps']) {
+    assert.equal(state[field], null, field)
+  }
+
+  const penalty = { onChainVerificationFetchedAt: now, onChainVerificationStatus: { sameCount: 0, diffCount: 5, pointsMultiplierBps: 0 } }
+  const penalized = await firstRequestAfterRestart({ ...saved, ...penalty }, await scan({ verifications }), 1)
+  assert.deepEqual(penalized.sentTo, [])
+  assert.equal(penalized.state.onChainReputationScore, 0)
+
+  // Evidence that no longer counts: the seller dropped its claims, or the check is too old.
+  assert.equal((await firstRequestAfterRestart(saved, await scan({}), 1)).state.onChainReputationScore, null)
+  const expired = { ...saved, ...verifiedIdentity(now - 8 * 86_400_000) }
+  assert.equal((await firstRequestAfterRestart(expired, await scan({ verifications }), 1)).state.onChainReputationScore, null)
+})
+
 for (const pinned of [false, true]) {
   const path = pinned ? 'a pinned lookup' : 'a forced refresh'
   const saved = { sellerContract: 'c'.repeat(40), onChainReputationScore: 72 }

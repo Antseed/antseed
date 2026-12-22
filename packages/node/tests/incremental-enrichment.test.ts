@@ -262,6 +262,21 @@ describe('AntseedNode incremental discovery enrichment', () => {
     expect(failing).toHaveBeenCalledTimes(2);
   });
 
+  it('shows the previous snapshot after a failed read when the cache is full', async () => {
+    const node = new AntseedNode({ role: 'buyer' }) as any;
+    const address = 'a'.repeat(40);
+    node._trustSignalsClient = trustClient(async (sellers) => new Map(sellers.map((seller) => [seller, signals()])));
+    await node._enrichPeersWithOnChainStats([makePeer(address)]);
+    const cache = node._onChainStatsCache;
+    cache.get(address).fetchedAt -= ON_CHAIN_STATS_TTL_MS;
+    for (let i = 0; cache.size < 4_096; i += 1) cache.set(`other-${i}`, { signals: signals(), fetchedAt: Date.now(), sellerContract: null });
+    node._trustSignalsClient = trustClient(vi.fn().mockRejectedValue(new Error('HTTP 429')));
+    const rediscovered = makePeer(address);
+    await node._enrichPeersWithOnChainStats([rediscovered]);
+    expect(rediscovered.onChainReputationScore).toBeGreaterThan(30);
+    expect(cache.size).toBeLessThan(4_096);
+  });
+
   it('zeroes the score of a proven wash trader', async () => {
     const node = new AntseedNode({ role: 'buyer' });
     const peer = makePeer();

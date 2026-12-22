@@ -30,7 +30,7 @@ export interface TrustSignalsAddresses {
 }
 
 export interface TrustSignals {
-  /** 0 for a proven wash trader without an agent id; only its wash verdict is set. */
+  /** 0 for a proven wash trader without an agent id (`readWithMisses` only); only its wash verdict is set. */
   agentId: number;
   channelCount?: number;
   ghostCount?: number;
@@ -120,10 +120,11 @@ export class TrustSignalsClient {
 
   /**
    * Read trust signals for `sellers` (EVM addresses). Sellers without an agent
-   * id are omitted from the result, except proven wash traders.
+   * id are omitted from the result.
    */
   async read(sellers: readonly string[]): Promise<Map<string, TrustSignals>> {
-    return (await this.readWithMisses(sellers)).signals;
+    const { signals } = await this.readWithMisses(sellers);
+    return new Map([...signals].filter(([, read]) => read.agentId > 0));
   }
 
   /**

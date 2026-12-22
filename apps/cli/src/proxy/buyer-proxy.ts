@@ -3248,11 +3248,14 @@ export class BuyerProxy {
       }
       // Giving up its agent id does not lift a seller's DIFF penalty: it runs until its read expires.
       const status = peer.onChainAgentId === undefined && !peer.onChainVerificationStatus ? prev.onChainVerificationStatus : undefined
-      if (status && (status.pointsMultiplierBps ?? VERIFICATION_POINTS_BPS) < VERIFICATION_POINTS_BPS) {
-        mergedPeer.onChainVerificationStatus = status
-        const trust = peer.trust ? computeTrustScore(mergedPeer, now) : null
-        if (trust) Object.assign(mergedPeer, { trust, onChainReputationScore: trust.score })
-      }
+      const penalized = status !== undefined && (status.pointsMultiplierBps ?? VERIFICATION_POINTS_BPS) < VERIFICATION_POINTS_BPS
+      if (penalized) mergedPeer.onChainVerificationStatus = status
+      // A confirmed "no agent id" clears the score. After a restart the node may not have checked the seller's
+      // identity again yet: the saved evidence still counts, as long as the seller still announces its claims.
+      const cleared = 'onChainReputationScore' in peer && peer.onChainReputationScore === undefined
+        && (!announced || announced.verifications !== undefined)
+      const trust = cleared || (penalized && peer.trust) ? computeTrustScore(mergedPeer, now) : null
+      if (trust) Object.assign(mergedPeer, { trust, onChainReputationScore: trust.score })
       return mergedPeer
     })
 

@@ -1647,7 +1647,6 @@ export class AntseedNode extends EventEmitter {
       debugWarn(`[Node] On-chain trust signal read failed: ${err instanceof Error ? err.message : err}`);
     }
     const fetchedAt = Date.now();
-    this._pruneOnChainStatsCache(fetchedAt);
     for (const { peer: p, address } of stale) {
       const read = signals.get(address);
       if (read) {
@@ -1667,6 +1666,8 @@ export class AntseedNode extends EventEmitter {
         }
       }
     }
+    // Only now: a failed read above still needs its previous snapshot.
+    this._pruneOnChainStatsCache(fetchedAt);
     this._applyTrust(peers, peersWithCompleteStats);
   }
 
