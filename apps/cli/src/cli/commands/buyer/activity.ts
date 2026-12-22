@@ -16,7 +16,7 @@ import {
   formatAnts,
   formatUsdc,
 } from '../../payment-utils.js'
-import { readChannelStates } from '../../../gateway/console-api/handlers/wallet-chain.js'
+import { inParts, readChannelStates } from '../../../gateway/console-api/handlers/wallet-chain.js'
 import { daemonJson } from './daemon.js'
 import { pastEpochs } from '../emissions.js'
 
@@ -300,10 +300,17 @@ interface OnChainChannelState {
 async function readOnChainChannelState(config: AntseedConfig, rows: DaemonChannelRow[]): Promise<OnChainChannelState> {
   const state: OnChainChannelState = { locked: new Map(), status: new Map() }
   try {
-    const states = await readChannelStates(requireCryptoConfig(config), rows.map((row) => row.channelId), new Map(rows.map((row) => [row.channelId, row.seller])))
+    const crypto = requireCryptoConfig(config)
+    const states: Awaited<ReturnType<typeof readChannelStates>> = new Map()
+    await inParts(rows, async (part) => {
+      const read = await readChannelStates(crypto, part.map((row) => row.channelId), new Map(part.map((row) => [row.channelId, row.seller]))).catch(() => [])
+      for (const [channelId, info] of read) states.set(channelId, info)
+    })
     for (const row of rows) {
       const info = states.get(row.channelId)
       if (!info) continue
+      // A retired row on a seller's own contract stays history: the close commands do not reach that contract.
+      if (info.elsewhere && !isCurrentChannelStatus(row.status)) info.status = 0
       // Record status 0 too: a successful read with no record anywhere means
       // the seller never landed reserve() on-chain (or the channel predates a
       // Channels redeployment) — distinct from a failed read, where nothing

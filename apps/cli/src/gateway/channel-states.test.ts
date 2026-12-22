@@ -23,14 +23,15 @@ function setup(chain: Record<string, number>) {
 test('open channels are read at most every 30 s, all of them, and closed ones once', async () => {
   const ids = Array.from({ length: 2_000 }, (_, index) => `open-${index}`)
   const { reads, clock, read } = setup({ ...Object.fromEntries(ids.map((id) => [id, 1])), settled: 2, timedout: 3 })
-  // Requests at the same time share one read.
+  // Requests at the same time share one read, made in parts.
   const [first] = await Promise.all([read(...ids, 'settled', 'timedout'), read(...ids, 'settled', 'timedout')])
-  assert.deepEqual([reads.length, first.states.size, first.confirmed], [1, 2_002, true])
+  assert.deepEqual([reads.flat(), first.states.size, first.confirmed], [[...ids, 'settled', 'timedout'], 2_002, true])
+  assert.equal(Math.max(...reads.map((part) => part.length)), 80)
   await read(...ids, 'settled', 'timedout')
-  assert.equal(reads.length, 1)
+  assert.equal(reads.length, 26)
   clock.now += 30_001
   assert.equal((await read(...ids, 'settled', 'timedout')).confirmed, true)
-  assert.deepEqual(reads[1], ids)
+  assert.deepEqual(reads.slice(26).flat(), ids)
 })
 
 test('a reserve that lands after "no record" was read is found within 30 s, and by a read after a transaction at once', async () => {
@@ -137,6 +138,25 @@ test('a chain that does not answer holds its own request for 3 s, and nobody els
   assert.equal((await reader.read(body('cold'), CHAIN)).confirmed, true)
   context.mock.timers.tick(3_000)
   assert.deepEqual(await slow, { states: new Map(), confirmed: false })
+})
+
+test('a part of a long history that is slow or fails does not hide what the others answered', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  let answerSlow = (): void => {}
+  const reader = new ChannelStateReader(async (_chain, ids) => {
+    if (ids.includes('fails')) throw new Error('rpc timeout')
+    if (ids.includes('slow')) await new Promise<void>((resolve) => { answerSlow = resolve })
+    return new Map(ids.map((id) => [id, OPEN]))
+  })
+  const rows = Array.from({ length: 240 }, (_, index) => ({ 0: 'slow', 80: 'fails', 160: 'open' })[index] ?? `row-${index}`)
+  const waiting = reader.read(body(...rows), CHAIN)
+  await new Promise((resolve) => setImmediate(resolve))
+  context.mock.timers.tick(3_000)
+  const { states, confirmed } = await waiting
+  assert.deepEqual([states.get('open'), states.has('slow'), states.has('fails'), states.size, confirmed], [OPEN, false, false, 80, false])
+  answerSlow()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal((await reader.read(body(...rows), CHAIN)).states.size, 160)
 })
 
 test('after a transaction, a read that began before it neither counts nor overwrites the new state', async () => {

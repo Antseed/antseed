@@ -5,7 +5,7 @@
  * up on can stay open on chain with its reserve locked.
  */
 import type { AntsChainConfig } from '@antseed/ants'
-import { readChannelStates } from './console-api/handlers/wallet-chain.js'
+import { inParts, readChannelStates } from './console-api/handlers/wallet-chain.js'
 import { CLOSED_STATUSES, record, type ChannelChainState } from './console-api/handlers/wallet-mapping.js'
 
 const READ_TTL_MS = 30_000
@@ -52,9 +52,10 @@ export class ChannelStateReader {
     const due = rows.filter((row) => !isRead(row))
     const unasked = due.filter(({ id }) => this.inFlight.get(id)?.round !== this.round)
     if (unasked.length > 0) {
-      const flight = { round: this.round, done: this.load(unasked, resolveChain, this.round) }
-      for (const { id } of unasked) this.inFlight.set(id, flight)
-      void flight.done.then(() => { for (const { id } of unasked) if (this.inFlight.get(id) === flight) this.inFlight.delete(id) })
+      const round = this.round
+      const chain = resolveChain()
+      const done = inParts(unasked, (part) => this.load(part, chain, round))
+      for (const { id } of unasked) this.inFlight.set(id, { round, done })
     }
     const done = new Set(due.map(({ id }) => this.inFlight.get(id)?.done))
     await Promise.race([Promise.all(done), new Promise((resolve) => { setTimeout(resolve, MAX_WAIT_MS).unref() })])
@@ -70,14 +71,15 @@ export class ChannelStateReader {
     return { states, confirmed }
   }
 
-  private async load(rows: Row[], resolveChain: () => Promise<AntsChainConfig>, round: number): Promise<void> {
+  private async load(rows: Row[], chain: Promise<AntsChainConfig>, round: number): Promise<void> {
     let read = new Map<string, ChannelChainState>()
     try {
-      read = await this.readStates(await resolveChain(), rows.map((row) => row.id), new Map(rows.map((row) => [row.id, row.seller])))
+      read = await this.readStates(await chain, rows.map((row) => row.id), new Map(rows.map((row) => [row.id, row.seller])))
     } catch {
       // Unreadable chain: each channel keeps its last state, unconfirmed.
     }
     for (const row of rows) {
+      if (this.inFlight.get(row.id)?.round === round) this.inFlight.delete(row.id)
       const last = this.known.get(row.id)
       if (last && last.round > round) continue // a later read already answered
       const state = read.get(row.id)

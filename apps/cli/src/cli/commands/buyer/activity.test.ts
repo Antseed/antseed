@@ -13,8 +13,12 @@ const CHANNELS = new Interface(['function channels(bytes32) view returns (addres
 const MULTICALL = new Interface(['function aggregate3(tuple(address target, bool allowFailure, bytes callData)[] calls) payable returns (tuple(bool success, bytes returnData)[])'])
 const BUYER = `0x${'b1'.repeat(20)}`
 const SELLER = `0x${'51'.repeat(20)}`
+/** A seller that is a contract, with its channels on a contract of its own. */
+const FACADE = `0x${'f1'.repeat(20)}`
+const OWN_CHANNELS = `0x${'c2'.repeat(20)}`
+const PROBE = new Interface(['function channelsAddress() view returns (address)'])
 const id = (n: number): string => `0x${n.toString(16).padStart(64, '0')}`
-interface OnChain { status: number; deposit?: bigint; settled?: bigint; closeRequestedAt?: bigint }
+interface OnChain { status: number; deposit?: bigint; settled?: bigint; closeRequestedAt?: bigint; elsewhere?: true; unreadable?: true }
 
 async function listen(context: TestContext, server: Server): Promise<number> {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -28,23 +32,27 @@ async function activity(context: TestContext, rows: Array<Record<string, unknown
     const body = req.url?.startsWith('/_antseed/channels') ? { channels: rows } : { totals: null }
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body))
   }))
-  const answer = (method: string, params: Array<{ data?: string }>): string | null => {
+  const answer = (method: string, params: Array<{ to?: string; data?: string }>): string | null => {
     if (method === 'eth_chainId' || method === 'net_version') return '0x7a69'
     if (method === 'eth_getCode') return '0x01'
     const data = params[0]?.data
     if (data?.startsWith(MULTICALL.getFunction('aggregate3')!.selector)) {
-      const results = [...MULTICALL.decodeFunctionData('aggregate3', data)[0]].map((call) => answer('eth_call', [{ data: call.callData as string }]))
+      const results = [...MULTICALL.decodeFunctionData('aggregate3', data)[0]].map((call) => answer('eth_call', [{ to: call.target as string, data: call.callData as string }]))
       return MULTICALL.encodeFunctionResult('aggregate3', [results.map((result) => [result !== null, result ?? '0x'])])
     }
+    if (data === PROBE.encodeFunctionData('channelsAddress') && params[0]?.to?.toLowerCase() === FACADE) return PROBE.encodeFunctionResult('channelsAddress', [OWN_CHANNELS])
     if (method !== 'eth_call' || !data?.startsWith(CHANNELS.getFunction('channels')!.selector)) return null
-    const state = chain![CHANNELS.decodeFunctionData('channels', data)[0] as string] ?? { status: 0 }
+    const known = chain![CHANNELS.decodeFunctionData('channels', data)[0] as string]
+    const state = known && (!known.elsewhere || params[0]?.to?.toLowerCase() === OWN_CHANNELS) ? known : { status: 0 }
     return CHANNELS.encodeFunctionResult('channels', [BUYER, SELLER, state.deposit ?? 1_000_000n, state.settled ?? 0n, id(0), 0n, 0n, state.closeRequestedAt ?? 0n, state.status])
   }
   const rpcPort = await listen(context, createServer((req, res) => {
     const chunks: Buffer[] = []
     req.on('data', (chunk: Buffer) => chunks.push(chunk)).on('end', () => {
       if (!chain) { res.writeHead(503).end(); return }
-      const body = JSON.parse(Buffer.concat(chunks).toString()) as unknown
+      const sent = Buffer.concat(chunks).toString()
+      if (Object.keys(chain).some((channelId) => chain[channelId]!.unreadable && sent.includes(channelId.slice(2)))) { res.writeHead(503).end(); return }
+      const body = JSON.parse(sent) as unknown
       const one = (call: { id: number; method: string; params: Array<{ data?: string }> }) => {
         const result = answer(call.method, call.params)
         return { jsonrpc: '2.0', id: call.id, ...(result === null ? { error: { code: 3, message: 'execution reverted', data: '0x' } } : { result }) }
@@ -100,4 +108,21 @@ test('buyer activity finds a held reserve behind a long history', async (context
   const output = await activity(context, [...history, row(1, 'ghost')], { ...chain, [id(1)]: { status: 1 } }, ['--json'])
   const report = JSON.parse(output) as { channels: Array<{ channelId: string; status: string }>; uncheckedChannels: number }
   assert.deepEqual([report.channels.map((channel) => [channel.channelId, channel.status]), report.uncheckedChannels], [[[id(1), 'active']], 0])
+})
+
+test('buyer activity leaves out a retired channel on a seller\'s own contract, which the close commands do not reach', async (context) => {
+  const output = await activity(context, [{ ...row(1, 'active'), seller: FACADE }, { ...row(2, 'ghost'), seller: FACADE }], {
+    [id(1)]: { status: 1, elsewhere: true },
+    [id(2)]: { status: 1, elsewhere: true },
+  })
+  assert.match(output, /Active channels +\$1\.00 locked/)
+  assert.deepEqual(output.match(/0x0{60}\d{4}/g), [id(1)])
+  assert.doesNotMatch(output, /could not be checked/)
+})
+
+test('buyer activity keeps what it read when one part of a long history fails', async (context) => {
+  const history = Array.from({ length: 80 }, (_, index) => row(index + 10, 'settled'))
+  const output = await activity(context, [...history, row(1, 'ghost')], { [id(10)]: { status: 2, unreadable: true }, [id(1)]: { status: 1 } })
+  assert.match(output, /80 channels could not be checked on-chain/)
+  assert.deepEqual(output.match(/0x0{60}\d{4}/g), [id(1)])
 })

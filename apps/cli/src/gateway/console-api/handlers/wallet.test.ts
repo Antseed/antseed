@@ -341,6 +341,13 @@ test('GET channels lists a channel the buyer retired while the chain holds it op
   assert.equal(after[1]?.status, 'withdrawable')
 })
 
+test('GET channels does not offer to close a retired channel held on a seller\'s own contract', async () => {
+  const held = { status: 1, deposit: 1_000_000n, settled: 0n, closeRequestedAt: 0n, elsewhere: true }
+  const router = setup({ readChannelStates: async () => new Map([['0xchannel', held], ['0xold', held]]) })
+  // The one still in use stays listed: its seller can close it.
+  assert.deepEqual((await listChannels(router, '/workspaces/ws_team/channels')).body.map((channel) => channel.channelId), ['0xchannel'])
+})
+
 test('GET channels says in a header when the chain has not answered for all of them, and shows the rest', async () => {
   const states = new Map<string, ChannelChainState>()
   let now = 1_700_000_000_000

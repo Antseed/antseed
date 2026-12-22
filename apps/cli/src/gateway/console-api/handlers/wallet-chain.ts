@@ -82,16 +82,16 @@ async function readChannelsAt(provider: AbstractProvider, address: string, chann
   })
 }
 
-/** Eighty channels at a time, four at once: a read the RPC fails leaves out its own channels only. */
-async function readChannelsInParts(provider: AbstractProvider, address: string, channelIds: string[], states: Map<string, ChannelChainState>): Promise<void> {
-  const parts = Array.from({ length: Math.ceil(channelIds.length / 80) }, (_, index) => channelIds.slice(index * 80, (index + 1) * 80))
+/** Eighty channels at a time, four at once, so a part that is slow or fails holds up only its own. */
+export async function inParts<T>(channels: T[], read: (part: T[]) => Promise<void>): Promise<void> {
+  const parts = Array.from({ length: Math.ceil(channels.length / 80) }, (_, index) => channels.slice(index * 80, (index + 1) * 80))
   await Promise.all(Array.from({ length: 4 }, async () => {
-    for (let part = parts.shift(); part; part = parts.shift()) await readChannelsAt(provider, address, part, states).catch(() => undefined)
+    for (let part = parts.shift(); part; part = parts.shift()) await read(part)
   }))
 }
 
 /**
- * On-chain records for `channelIds`, read through Multicall3; ids it could not
+ * On-chain records for `channelIds` in one Multicall3 read; ids it could not
  * read are left out. A channel with no record on the configured contract may
  * live behind its seller's facade (`sellers`: channel id → seller address),
  * on the contract the facade names, as the desktop resolves it. When that
@@ -106,7 +106,7 @@ export async function readChannelStates(
   const states = new Map<string, ChannelChainState>()
   const canonical = chain.channelsContractAddress
   if (!canonical || channelIds.length === 0) return states
-  await readChannelsInParts(provider, canonical, channelIds, states)
+  await readChannelsAt(provider, canonical, channelIds, states)
   const bySeller = new Map<string, string[]>()
   for (const channelId of channelIds) {
     const seller = sellers.get(channelId)?.toLowerCase()
@@ -124,7 +124,8 @@ export async function readChannelStates(
       // The canonical miss says nothing for a facade's channel: only its own contract's answer counts.
       const facadeChannelIds = bySeller.get(seller)!
       for (const channelId of facadeChannelIds) states.delete(channelId)
-      await readChannelsInParts(provider, underlying, facadeChannelIds, states)
+      await readChannelsAt(provider, underlying, facadeChannelIds, states)
+      for (const channelId of facadeChannelIds) if (states.has(channelId)) states.get(channelId)!.elsewhere = true
     }
   } catch {
     for (const channelIds of bySeller.values()) for (const channelId of channelIds) states.delete(channelId)

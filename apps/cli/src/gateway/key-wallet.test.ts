@@ -64,15 +64,16 @@ const pendingOf = (balance: Awaited<ReturnType<ReturnType<typeof createKeyWallet
 
 test('the balance counts what a retired channel has signed and not settled, and keeps it while the chain cannot be read', async () => {
   let up = true
-  const rows = [channel({ cumulativeSigned: '400000' }), channel({ channelId: 'c2', status: 'ghost', cumulativeSigned: '1000000' })]
+  const rows = [channel({ cumulativeSigned: '400000' }), channel({ channelId: 'c2', status: 'ghost', cumulativeSigned: '1000000' }),
+    channel({ channelId: 'on-its-sellers-contract', status: 'ghost', cumulativeSigned: '50000' })]
   await withBuyer(() => rows, async (_chain, ids) => {
     if (!up) throw new Error('rpc down')
-    return new Map(ids.map((id) => [id, { ...OPEN, settled: id === 'c2' ? 250_000n : 0n }]))
+    return new Map(ids.map((id) => [id, { ...OPEN, settled: id === 'c2' ? 250_000n : 0n, elsewhere: id === 'on-its-sellers-contract' }]))
   }, async (reader, clock) => {
-    assert.deepEqual(pendingOf(await reader.balance('team-a')), ['1.150000', false])
+    assert.deepEqual(pendingOf(await reader.balance('team-a')), ['1.200000', false])
     up = false
     clock.now += 31_000
-    assert.deepEqual(pendingOf(await reader.balance('team-a')), ['1.150000', true])
+    assert.deepEqual(pendingOf(await reader.balance('team-a')), ['1.200000', true])
   })
 })
 
