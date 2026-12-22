@@ -2094,8 +2094,9 @@ export class BuyerPaymentManager {
    * the token counts passed in, or from a raw byte count when none are. A claim
    * above that cost, plus rounding (1.4 times it for a raw byte count), is
    * capped there: at nothing for a cost of zero. Without a price for the service
-   * the claim counts. With a request ID the claim is not used: the response
-   * counts at the cost the buyer recorded for it.
+   * the claim counts, unless the token counts passed in are zero. With a request
+   * ID the claim is not used: the response counts at the cost the buyer recorded
+   * for it.
    * The cumulative is also capped at the overdraft limit
    * (verifiedCost + maxPerRequestUsdc) and the reserve ceiling.
    *
@@ -2153,8 +2154,8 @@ export class BuyerPaymentManager {
     // Also treat seller-claimed cost of 0 as authoritative — don't fall back to byte estimation.
     // A count passed in, or a worker's authenticated usage, is the count even when it is zero.
     const workerUsage = workerDelivery?.usage;
-    const hasReportedTokens = workerUsage != null || responseStats.reportedInputTokens != null ||
-      responseStats.reportedOutputTokens != null || responseStats.sellerClaimedCost === 0n;
+    const hasReportedTokens = responseStats.reportedInputTokens != null || responseStats.reportedOutputTokens != null ||
+      responseStats.sellerClaimedCost === 0n;
 
     let estimatedInputTokens: bigint;
     let estimatedOutputTokens: bigint;
@@ -2202,10 +2203,11 @@ export class BuyerPaymentManager {
       if (pricing) {
         const cost = computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(cachedInputTokens));
         buyerEstimatedRequestCost = cost;
-      } else if (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost > 0n) {
+      } else if (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost > 0n
+        && estimatedInputTokens + estimatedOutputTokens + cachedInputTokens > 0n) {
         // No local pricing available (e.g. after buyer restart before session pricing is restored).
         // Use seller's claimed cost for verifiedCost accumulation so _maxSignable can grow.
-        // The seller's claim is still validated against tolerance below.
+        // Zero tokens cost nothing at any price.
         buyerEstimatedRequestCost = responseStats.sellerClaimedCost;
       } else {
         buyerEstimatedRequestCost = 0n;

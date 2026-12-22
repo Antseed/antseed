@@ -52,6 +52,8 @@ export interface BuyerSellerStackOptions {
   maxReserveAmountUsdc: bigint;
   /** Services the seller offers besides `chat-model`. */
   extraServices?: string[];
+  /** The seller's provider, instead of the one that answers every chat with `usage`. */
+  provider?: Provider;
 }
 
 export interface BuyerSellerStack {
@@ -62,7 +64,7 @@ export interface BuyerSellerStack {
   /** The seller's `reserve()` on the fake chain: one call per channel opened. */
   reserve: ReturnType<typeof vi.fn>;
   chat(requestId: string, service?: string): SerializedHttpRequest;
-  send(request: SerializedHttpRequest, options?: RequestExecutionOptions): ReturnType<BuyerRequestHandler['sendRequest']>;
+  send(request: SerializedHttpRequest, options?: RequestExecutionOptions, stream?: Parameters<BuyerRequestHandler['sendRequest']>[2]): ReturnType<BuyerRequestHandler['sendRequest']>;
   /** Lets the seller's NeedAuth prompts and the buyer's answers finish. */
   settle(): Promise<void>;
   /** Highest cumulative the buyer signed, per channel. */
@@ -105,7 +107,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
   });
 
   const { usage } = options;
-  const provider: Provider = {
+  const provider: Provider = options.provider ?? {
     name: providerName,
     services: [service, ...(options.extraServices ?? [])],
     pricing: options.sellerPricing,
@@ -193,7 +195,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
 
   return {
     chain, sentAuths, reserve, chat,
-    send: (request, requestOptions) => buyerHandler.sendRequest(peer, request, undefined, requestOptions),
+    send: (request, requestOptions, stream) => buyerHandler.sendRequest(peer, request, stream, requestOptions),
     settle: async () => {
       for (let round = 0; round < 4; round += 1) {
         await negotiator.drainPendingNeedAuth();

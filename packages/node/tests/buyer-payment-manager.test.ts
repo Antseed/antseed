@@ -570,6 +570,20 @@ describe('BuyerPaymentManager', () => {
     expect(BigInt(payload.cumulativeAmount)).toBe(0n);
   });
 
+  it('signPerRequestAuth counts nothing of a claim for zero tokens when it has no price either', async () => {
+    const sellerPeerId = fakePeerId('seller-zero-counts-no-price');
+    await manager.authorizeSpending(sellerPeerId, mux, 10_000n);
+    const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
+      inputBytes: SAMPLE_INPUT,
+      outputBytes: SAMPLE_OUTPUT,
+      sellerClaimedCost: 5_000n,
+      reportedInputTokens: 0n,
+      reportedOutputTokens: 0n,
+    });
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+    expect(BigInt(payload.cumulativeAmount)).toBe(0n);
+  });
+
   it('signPerRequestAuth trusts seller claimed cost of zero (no byte fallback)', async () => {
     const sellerPeerId = fakePeerId('seller-zero-claim');
     await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
