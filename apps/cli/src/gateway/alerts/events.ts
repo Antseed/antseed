@@ -50,16 +50,33 @@ export interface BalanceFacts {
   consoleUrl: string | null
 }
 
+/**
+ * What the workspace can still spend: its credits plus the USDC in its wallet,
+ * which the buyer moves into the credits as they free up (deposits are capped
+ * at the buyer's credit limit, so a large top-up waits in the wallet).
+ */
+export function fundsUsdc(facts: Pick<BalanceFacts, 'availableUsdc' | 'walletUsdc'>): number {
+  return Math.max(0, facts.availableUsdc) + Math.max(0, facts.walletUsdc ?? 0)
+}
+
 /** What a top-up should add: up to the target when one is set, else back over the threshold. */
-export function suggestedTopup(facts: Pick<BalanceFacts, 'availableUsdc' | 'thresholdUsdc' | 'topupTargetUsdc'>): number | null {
+export function suggestedTopup(facts: Pick<BalanceFacts, 'availableUsdc' | 'walletUsdc' | 'thresholdUsdc' | 'topupTargetUsdc'>): number | null {
   const goal = facts.topupTargetUsdc ?? facts.thresholdUsdc
   if (goal === null) return null
-  return Math.max(0, goal - Math.max(0, facts.availableUsdc))
+  return Math.max(0, goal - fundsUsdc(facts))
+}
+
+/** "$X" or, with USDC still in the wallet, "$X ($C in credits, $W in the wallet)". */
+function fundsPhrase(facts: BalanceFacts): string {
+  const total = formatUsdc(fundsUsdc(facts))
+  if (!facts.walletUsdc || facts.walletUsdc <= 0) return total
+  return `${total} (${formatUsdc(Math.max(0, facts.availableUsdc))} in credits, ${formatUsdc(facts.walletUsdc)} in the wallet)`
 }
 
 function balanceData(facts: BalanceFacts): Record<string, unknown> {
   return {
     wallet_address: facts.walletAddress,
+    funds_usd: usd(fundsUsdc(facts)),
     available_usd: usd(facts.availableUsdc),
     wallet_usd: usd(facts.walletUsdc),
     threshold_usd: usd(facts.thresholdUsdc),
@@ -86,7 +103,7 @@ export function balanceLowEvent(workspace: Workspace, facts: BalanceFacts & { th
   return {
     ...base('balance.low', 'balance', 'warning', workspace, now),
     title: `${workspace.name}: credits are low`,
-    message: `${formatUsdc(facts.availableUsdc)} of credits left, below the alert threshold of ${formatUsdc(facts.thresholdUsdc)}.${topupSentence(facts)}`,
+    message: `${fundsPhrase(facts)} left, below the alert threshold of ${formatUsdc(facts.thresholdUsdc)}.${topupSentence(facts)}`,
     data: balanceData(facts),
   }
 }
@@ -104,7 +121,7 @@ export function balanceOkEvent(workspace: Workspace, facts: BalanceFacts, now: n
   return {
     ...base('balance.ok', 'balance', 'info', workspace, now),
     title: `${workspace.name}: credits topped up`,
-    message: `${formatUsdc(facts.availableUsdc)} of credits available again.`,
+    message: `${fundsPhrase(facts)} available again.`,
     data: balanceData(facts),
   }
 }

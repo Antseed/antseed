@@ -34,17 +34,35 @@ function isEstimatedUsage(value: Record<string, unknown>): boolean {
  * `estimated` counts only when the stream reports nothing else.
  */
 export function streamUsage(events: Iterable<StreamEvent>): ResponseUsage {
-  const reports: Array<{ usage: ResponseUsage; estimated: boolean }> = [];
+  const tally = new UsageTally();
   for (const event of events) {
-    for (const value of event.values) {
-      if (!isObject(value)) continue;
-      const usage = extractUsage(value);
-      if (usage.inputTokens > 0 || usage.outputTokens > 0) reports.push({ usage, estimated: isEstimatedUsage(value) });
-    }
+    for (const value of event.values) tally.add(value);
   }
-  const final = reports.some((report) => !report.estimated) ? reports.filter((report) => !report.estimated) : reports;
-  const total: ResponseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
-  for (const { usage } of final) {
+  return tally.usage;
+}
+
+const emptyUsage = (): ResponseUsage => ({ inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 });
+
+/**
+ * Folds an answer's usage reports, one at a time, into the usage `streamUsage` reads from them: how a
+ * seller bills a response. A colony worker's sealed answer, the clear copy its seller meters and the
+ * buyer's check of the two are all read through this, so each counts the same tokens.
+ */
+export class UsageTally {
+  private readonly final = emptyUsage();
+  private readonly estimated = emptyUsage();
+  private finalReported = false;
+  private reportedAny = false;
+
+  /** Count one parsed event (or a buffered body): its usage, if it reports any tokens. */
+  add(value: unknown): void {
+    if (!isObject(value)) return;
+    const usage = extractUsage(value);
+    if (usage.inputTokens <= 0 && usage.outputTokens <= 0) return;
+    const estimated = isEstimatedUsage(value);
+    const total = estimated ? this.estimated : this.final;
+    this.reportedAny = true;
+    if (!estimated) this.finalReported = true;
     if (usage.inputTokens > 0 && usage.inputTokens >= total.inputTokens) {
       total.inputTokens = usage.inputTokens;
       total.freshInputTokens = usage.freshInputTokens;
@@ -52,7 +70,15 @@ export function streamUsage(events: Iterable<StreamEvent>): ResponseUsage {
     }
     total.outputTokens = Math.max(total.outputTokens, usage.outputTokens);
   }
-  return total;
+
+  /** Whether any report counted tokens. */
+  get reported(): boolean {
+    return this.reportedAny;
+  }
+
+  get usage(): ResponseUsage {
+    return { ...(this.finalReported ? this.final : this.estimated) };
+  }
 }
 
 /** One event of a server-sent event stream: the names its `event:` lines give and the JSON values its data carries. */

@@ -1,21 +1,123 @@
-import { describe, expect, it, vi } from 'vitest';
-import { VIDEO_DOWNLOAD_BUSY_CODE as NODE_BUSY_CODE } from '@antseed/node';
-import type { SerializedHttpRequest } from '@antseed/node';
-import { type VideoStreamer, DEFAULT_MAX_VIDEO_DOWNLOADS, VIDEO_DOWNLOAD_BUSY_CODE, VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS, VideoFile, createVideoResponseStreamer, fetchVideoFile, readCompleteVideoJson, readVideoJson, parseMaxVideoDownloads, VideoJsonTooLargeError, retrieveVideo, streamVideoResponse, videoDownloadSignal, videoJsonResponse } from './video-download.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  VIDEO_DOWNLOAD_BUSY_CODE as NODE_BUSY_CODE,
+  VIDEO_DOWNLOAD_HARD_MAX_BYTES as NODE_VIDEO_DOWNLOAD_HARD_MAX_BYTES,
+  VIDEO_DOWNLOAD_LEGACY_MAX_BYTES as NODE_VIDEO_DOWNLOAD_LEGACY_MAX_BYTES,
+  VIDEO_DOWNLOAD_MAX_BYTES as NODE_VIDEO_DOWNLOAD_MAX_BYTES,
+  VIDEO_DOWNLOAD_MAX_BYTES_HEADER as NODE_VIDEO_DOWNLOAD_MAX_BYTES_HEADER,
+  VIDEO_JOB_RETIRED_HEADER,
+  VIDEO_TOO_LARGE_CODE as NODE_VIDEO_TOO_LARGE_CODE,
+  isPermanentVideoTooLargeResponse,
+  resolveBuyerVideoDownloadMaxBytes,
+  type SerializedHttpRequest,
+} from '@antseed/node';
+import {
+  type VideoStreamer,
+  DEFAULT_MAX_VIDEO_DOWNLOAD_BYTES,
+  DEFAULT_MAX_VIDEO_DOWNLOADS,
+  MAX_VIDEO_DOWNLOAD_BYTES_CONFIG_FIELD,
+  VIDEO_DOWNLOAD_BUSY_CODE,
+  VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS,
+  VIDEO_DOWNLOAD_HARD_MAX_BYTES,
+  VIDEO_DOWNLOAD_IDLE_TIMEOUT_MS,
+  VIDEO_DOWNLOAD_LEGACY_MAX_BYTES,
+  VIDEO_DOWNLOAD_MAX_BYTES_HEADER,
+  VIDEO_DOWNLOAD_MAX_DURATION_MS,
+  VIDEO_TOO_LARGE_CODE,
+  VideoFile,
+  createVideoResponseStreamer,
+  fetchVideoFile,
+  readCompleteVideoJson,
+  readVideoJson,
+  parseMaxVideoDownloadBytes,
+  parseMaxVideoDownloads,
+  VideoJsonTooLargeError,
+  retrieveVideo,
+  streamVideoResponse,
+  videoDownloadSignal,
+  videoJsonResponse,
+} from './video-download.js';
 
 const request: SerializedHttpRequest = { requestId: 'r', method: 'POST', path: '/fal/v1/video/retrieve', headers: {}, body: new Uint8Array(0) };
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 describe('createVideoResponseStreamer', () => {
   it('answers a download past its limit as busy, with a retry-after the seller passes on', async () => {
     const stream = createVideoResponseStreamer(0);
-    const response = await stream(request, new Response('video'), { onResponseStart: () => {}, onResponseChunk: async () => {} }, videoDownloadSignal(new AbortController().signal));
-    expect(response.statusCode).toBe(429);
-    expect(response.headers['retry-after']).toBe(String(VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS));
-    expect(JSON.parse(Buffer.from(response.body).toString()).error.code).toBe(VIDEO_DOWNLOAD_BUSY_CODE);
+    const download = videoDownloadSignal(new AbortController().signal);
+    try {
+      const response = await stream(request, new Response('video'), { onResponseStart: () => {}, onResponseChunk: async () => {} }, download);
+      expect(response.statusCode).toBe(429);
+      expect(response.headers['retry-after']).toBe(String(VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS));
+      expect(JSON.parse(Buffer.from(response.body).toString()).error.code).toBe(VIDEO_DOWNLOAD_BUSY_CODE);
+    } finally {
+      download.done();
+    }
   });
 
-  it('uses the busy code the seller recognizes', () => {
+  it('matches the video download protocol constants in @antseed/node', async () => {
     expect(VIDEO_DOWNLOAD_BUSY_CODE).toBe(NODE_BUSY_CODE);
+    expect(VIDEO_TOO_LARGE_CODE).toBe(NODE_VIDEO_TOO_LARGE_CODE);
+    expect(VIDEO_DOWNLOAD_MAX_BYTES_HEADER).toBe(NODE_VIDEO_DOWNLOAD_MAX_BYTES_HEADER);
+    expect(VIDEO_DOWNLOAD_LEGACY_MAX_BYTES).toBe(NODE_VIDEO_DOWNLOAD_LEGACY_MAX_BYTES);
+    expect(VIDEO_DOWNLOAD_HARD_MAX_BYTES).toBe(NODE_VIDEO_DOWNLOAD_HARD_MAX_BYTES);
+    expect(DEFAULT_MAX_VIDEO_DOWNLOAD_BYTES).toBe(NODE_VIDEO_DOWNLOAD_MAX_BYTES);
+    expect(DEFAULT_MAX_VIDEO_DOWNLOAD_BYTES).toBe(512 * 1024 * 1024);
+
+    // Verify provider-core's local header parser agrees with @antseed/node's resolveBuyerVideoDownloadMaxBytes.
+    const cases: Array<Record<string, string>> = [
+      {},
+      { [VIDEO_DOWNLOAD_MAX_BYTES_HEADER]: '0' },
+      { [VIDEO_DOWNLOAD_MAX_BYTES_HEADER]: 'invalid' },
+      { [VIDEO_DOWNLOAD_MAX_BYTES_HEADER]: '0123' },
+      { 'X-Antseed-Video-Max-Bytes': ' 200 ' },
+      { [VIDEO_DOWNLOAD_MAX_BYTES_HEADER]: '999999999999' },
+    ];
+    for (const headers of cases) {
+      const expectedCap = resolveBuyerVideoDownloadMaxBytes(headers);
+      const bytes = expectedCap + 1;
+      const download = videoDownloadSignal(new AbortController().signal);
+      try {
+        const res = await streamVideoResponse(
+          { ...request, headers },
+          new Response(new ReadableStream<Uint8Array>({}), { status: 200, headers: { 'content-type': 'video/mp4', 'content-length': String(bytes) } }),
+          { signal: new AbortController().signal, onResponseStart() {}, onResponseChunk() {} },
+          download,
+          { maxBytes: VIDEO_DOWNLOAD_HARD_MAX_BYTES },
+        );
+        expect(res.statusCode).toBe(413);
+        expect(JSON.parse(Buffer.from(res.body).toString()).error.max_bytes).toBe(expectedCap);
+      } finally {
+        download.done();
+      }
+    }
+  });
+
+  it('threads configured seller maxBytes to streamed files and deferred fetches', async () => {
+    const stream = createVideoResponseStreamer(2, { maxBytes: 100 });
+    const req: SerializedHttpRequest = { ...request, headers: { [VIDEO_DOWNLOAD_MAX_BYTES_HEADER]: '200' } };
+    const oversized = new Response('x'.repeat(150), { status: 200, headers: { 'content-type': 'video/mp4', 'content-length': '150' } });
+    const download = videoDownloadSignal(new AbortController().signal);
+    try {
+      const response = await stream(req, async () => ({ file: oversized }), { onResponseStart: () => {}, onResponseChunk: async () => {} }, download);
+      expect(response.statusCode).toBe(413);
+      expect(JSON.parse(Buffer.from(response.body).toString())).toEqual({
+        error: {
+          code: VIDEO_TOO_LARGE_CODE,
+          message: 'Video file size (150 bytes) exceeds seller download limit (100 bytes)',
+          bytes: 150,
+          max_bytes: 100,
+          seller_max_bytes: 100,
+        },
+        retryable: false,
+      });
+      expect(isPermanentVideoTooLargeResponse(response)).toBe(true);
+    } finally {
+      download.done();
+    }
   });
 });
 
@@ -28,6 +130,21 @@ describe('parseMaxVideoDownloads', () => {
 
   it.each(['0', '-1', '1.5', 'many'])('rejects %s', (value) => {
     expect(() => parseMaxVideoDownloads({ ANTSEED_MAX_VIDEO_DOWNLOADS: value })).toThrow('ANTSEED_MAX_VIDEO_DOWNLOADS');
+  });
+});
+
+describe('parseMaxVideoDownloadBytes', () => {
+  it('defaults to 512 MiB and accepts positive decimal integers up to uint32 max', () => {
+    expect(MAX_VIDEO_DOWNLOAD_BYTES_CONFIG_FIELD.key).toBe('ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES');
+    expect(MAX_VIDEO_DOWNLOAD_BYTES_CONFIG_FIELD.default).toBe(DEFAULT_MAX_VIDEO_DOWNLOAD_BYTES);
+    expect(parseMaxVideoDownloadBytes({})).toBe(DEFAULT_MAX_VIDEO_DOWNLOAD_BYTES);
+    expect(parseMaxVideoDownloadBytes({ ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES: '1' })).toBe(1);
+    expect(parseMaxVideoDownloadBytes({ ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES: ' 104857600 ' })).toBe(104_857_600);
+    expect(parseMaxVideoDownloadBytes({ ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES: String(VIDEO_DOWNLOAD_HARD_MAX_BYTES) })).toBe(VIDEO_DOWNLOAD_HARD_MAX_BYTES);
+  });
+
+  it.each(['', '  ', '0', '-1', '1.5', '0123', '1e6', '512MB', String(VIDEO_DOWNLOAD_HARD_MAX_BYTES + 1)])('rejects %s', (value) => {
+    expect(() => parseMaxVideoDownloadBytes({ ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES: value })).toThrow('ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES');
   });
 });
 
@@ -121,6 +238,476 @@ describe('streamVideoResponse on an abort', () => {
     await expect(streamed).rejects.toThrow();
     expect(chunks.some(chunk => chunk.done)).toBe(false);
     download.done();
+  });
+});
+
+describe('streamVideoResponse size negotiation, 413 video_too_large, and edge cases', () => {
+  const callbacks = (onChunk?: (bytes: number) => void) => ({
+    signal: new AbortController().signal,
+    onResponseStart() {},
+    async onResponseChunk(chunk: { data: Uint8Array; done: boolean }) {
+      if (chunk.data.length > 0) onChunk?.(chunk.data.length);
+    },
+  });
+
+  const makeFixedChunkStream = (totalChunks: number, chunkBytes: number) => {
+    const chunk = new Uint8Array(chunkBytes);
+    let sent = 0;
+    return new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent >= totalChunks) {
+          controller.close();
+          return;
+        }
+        sent += 1;
+        controller.enqueue(chunk);
+      },
+    });
+  };
+
+  it('streams a video larger than 64 MiB under the raised 512 MiB default when buyer negotiates a higher limit', async () => {
+    const chunkBytes = 64 * 1024;
+    const totalChunks = 1025; // 64 MiB + 64 KiB = 67,174,400 bytes
+    const totalBytes = totalChunks * chunkBytes;
+    const req: SerializedHttpRequest = {
+      ...request,
+      headers: { [VIDEO_DOWNLOAD_MAX_BYTES_HEADER]: String(512 * 1024 * 1024) },
+    };
+    const upstream = new Response(makeFixedChunkStream(totalChunks, chunkBytes), {
+      status: 200,
+      headers: { 'content-type': 'video/mp4', 'content-length': String(totalBytes) },
+    });
+    const download = videoDownloadSignal(new AbortController().signal);
+    let received = 0;
+    try {
+      const response = await streamVideoResponse(req, upstream, callbacks(n => { received += n; }), download);
+      expect(response.statusCode).toBe(200);
+      expect(response.headers['content-length']).toBe(String(totalBytes));
+      expect(received).toBe(totalBytes);
+    } finally {
+      download.done();
+    }
+  });
+
+  it('streams a video larger than 512 MiB when both seller custom maxBytes and buyer header allow it', async () => {
+    const req: SerializedHttpRequest = {
+      ...request,
+      headers: { [VIDEO_DOWNLOAD_MAX_BYTES_HEADER]: String(1024 * 1024 * 1024) },
+    };
+    const body = new Uint8Array(128).fill(1);
+    const upstream = new Response(body, {
+      status: 200,
+      headers: { 'content-type': 'video/mp4', 'content-length': String(body.length) },
+    });
+    const download = videoDownloadSignal(new AbortController().signal);
+    let received = 0;
+    try {
+      const response = await streamVideoResponse(req, upstream, callbacks(n => { received += n; }), download, { maxBytes: 1024 * 1024 * 1024 });
+      expect(response.statusCode).toBe(200);
+      expect(received).toBe(body.length);
+    } finally {
+      download.done();
+    }
+  });
+
+  it('caps a legacy buyer (no x-antseed-video-max-bytes header) at 64 MiB without retiring the job', async () => {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({ cancel() { cancelled = true; } });
+    const bytes = 70 * 1024 * 1024;
+    const upstream = new Response(body, {
+      status: 200,
+      headers: { 'content-type': 'video/mp4', 'content-length': String(bytes) },
+    });
+    const download = videoDownloadSignal(new AbortController().signal);
+    try {
+      const response = await streamVideoResponse(request, upstream, callbacks(), download);
+      expect(cancelled).toBe(true);
+      expect(response.statusCode).toBe(413);
+      expect(response.headers[VIDEO_JOB_RETIRED_HEADER]).toBeUndefined();
+      expect(JSON.parse(Buffer.from(response.body).toString())).toEqual({
+        error: {
+          code: VIDEO_TOO_LARGE_CODE,
+          message: `Video file size (${bytes} bytes) exceeds buyer download limit (${VIDEO_DOWNLOAD_LEGACY_MAX_BYTES} bytes)`,
+          bytes,
+          max_bytes: VIDEO_DOWNLOAD_LEGACY_MAX_BYTES,
+          seller_max_bytes: DEFAULT_MAX_VIDEO_DOWNLOAD_BYTES,
+        },
+        retryable: false,
+      });
+      expect(isPermanentVideoTooLargeResponse(response)).toBe(false);
+    } finally {
+      download.done();
+    }
+  });
+
+  it('caps an upgraded buyer with a lower header (case-insensitive) at the buyer limit without retiring the job', async () => {
+    const bytes = 100 * 1024 * 1024;
+    const buyerCap = 80 * 1024 * 1024;
+    const req: SerializedHttpRequest = {
+      ...request,
+      headers: { 'X-Antseed-Video-Max-Bytes': String(buyerCap) },
+    };
+    const upstream = new Response(new ReadableStream<Uint8Array>({}), {
+      status: 200,
+      headers: { 'content-type': 'video/mp4', 'content-length': String(bytes) },
+    });
+    const download = videoDownloadSignal(new AbortController().signal);
+    try {
+      const response = await streamVideoResponse(req, upstream, callbacks(), download, { maxBytes: 256 * 1024 * 1024 });
+      expect(response.statusCode).toBe(413);
+      expect(response.headers[VIDEO_JOB_RETIRED_HEADER]).toBeUndefined();
+      expect(JSON.parse(Buffer.from(response.body).toString())).toEqual({
+        error: {
+          code: VIDEO_TOO_LARGE_CODE,
+          message: `Video file size (${bytes} bytes) exceeds buyer download limit (${buyerCap} bytes)`,
+          bytes,
+          max_bytes: buyerCap,
+          seller_max_bytes: 256 * 1024 * 1024,
+        },
+        retryable: false,
+      });
+      expect(isPermanentVideoTooLargeResponse(response)).toBe(false);
+    } finally {
+      download.done();
+    }
+  });
+
+  it('returns 413 video_too_large with permanent seller_max_bytes metadata (and no wire retirement header) when file exceeds sellerMaxBytes', async () => {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({ cancel() { cancelled = true; } });
+    const bytes = 600 * 1024 * 1024;
+    const req: SerializedHttpRequest = {
+      ...request,
+      headers: { [VIDEO_DOWNLOAD_MAX_BYTES_HEADER]: String(1024 * 1024 * 1024) },
+    };
+    const upstream = new Response(body, {
+      status: 200,
+      headers: { 'content-type': 'video/mp4', 'content-length': String(bytes) },
+    });
+    const download = videoDownloadSignal(new AbortController().signal);
+    try {
+      const response = await streamVideoResponse(req, upstream, callbacks(), download);
+      expect(cancelled).toBe(true);
+      expect(response.statusCode).toBe(413);
+      expect(response.headers[VIDEO_JOB_RETIRED_HEADER]).toBeUndefined();
+      expect(JSON.parse(Buffer.from(response.body).toString())).toEqual({
+        error: {
+          code: VIDEO_TOO_LARGE_CODE,
+          message: `Video file size (${bytes} bytes) exceeds seller download limit (${DEFAULT_MAX_VIDEO_DOWNLOAD_BYTES} bytes)`,
+          bytes,
+          max_bytes: DEFAULT_MAX_VIDEO_DOWNLOAD_BYTES,
+          seller_max_bytes: DEFAULT_MAX_VIDEO_DOWNLOAD_BYTES,
+        },
+        retryable: false,
+      });
+      expect(isPermanentVideoTooLargeResponse(response)).toBe(true);
+    } finally {
+      download.done();
+    }
+  });
+
+  it('reports seller limit exceeded when bytes exceed both buyerMaxBytes and sellerMaxBytes', async () => {
+    const req: SerializedHttpRequest = {
+      ...request,
+      headers: { [VIDEO_DOWNLOAD_MAX_BYTES_HEADER]: '200' },
+    };
+    const upstream = new Response(new ReadableStream<Uint8Array>({}), {
+      status: 200,
+      headers: { 'content-type': 'video/mp4', 'content-length': '500' },
+    });
+    const download = videoDownloadSignal(new AbortController().signal);
+    try {
+      const response = await streamVideoResponse(req, upstream, callbacks(), download, {
+        maxBytes: 300,
+      });
+      expect(response.statusCode).toBe(413);
+      expect(response.headers[VIDEO_JOB_RETIRED_HEADER]).toBeUndefined();
+      expect(JSON.parse(Buffer.from(response.body).toString())).toEqual({
+        error: {
+          code: VIDEO_TOO_LARGE_CODE,
+          message: 'Video file size (500 bytes) exceeds seller download limit (300 bytes)',
+          bytes: 500,
+          max_bytes: 200,
+          seller_max_bytes: 300,
+        },
+        retryable: false,
+      });
+      expect(isPermanentVideoTooLargeResponse(response)).toBe(true);
+    } finally {
+      download.done();
+    }
+  });
+
+  it('aborts cleanly when a chunked response without Content-Length exceeds effectiveMaxBytes', async () => {
+    let cancelled = false;
+    let count = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        count += 1;
+        controller.enqueue(new Uint8Array(64));
+        if (count >= 10) controller.close();
+      },
+      cancel() { cancelled = true; },
+    });
+    const req: SerializedHttpRequest = {
+      ...request,
+      headers: { [VIDEO_DOWNLOAD_MAX_BYTES_HEADER]: '128' },
+    };
+    const upstream = new Response(body, { status: 200, headers: { 'content-type': 'video/mp4' } });
+    const download = videoDownloadSignal(new AbortController().signal);
+    const chunks: Array<{ done: boolean }> = [];
+    try {
+      await expect(streamVideoResponse(req, upstream, {
+        signal: new AbortController().signal,
+        onResponseStart() {},
+        onResponseChunk(chunk) { chunks.push({ done: chunk.done }); },
+      }, download, { maxBytes: 128 })).rejects.toThrow();
+      expect(cancelled).toBe(true);
+      expect(chunks.some(c => c.done)).toBe(false);
+    } finally {
+      download.done();
+    }
+  });
+
+  it.each([Number.NaN, 0, -1, 1.5, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
+    'rejects invalid programmatic seller maxBytes (%s) instead of silently restoring the default',
+    async (invalidMaxBytes) => {
+      const expected = `maxBytes must be an integer in [1, ${VIDEO_DOWNLOAD_HARD_MAX_BYTES}], got ${invalidMaxBytes}`;
+      expect(() => createVideoResponseStreamer(1, { maxBytes: invalidMaxBytes })).toThrow(expected);
+
+      let cancelled = false;
+      const upstream = new Response(new ReadableStream<Uint8Array>({ cancel() { cancelled = true; } }), {
+        status: 200,
+        headers: { 'content-type': 'video/mp4', 'content-length': '16' },
+      });
+      const download = videoDownloadSignal(new AbortController().signal);
+      try {
+        await expect(streamVideoResponse(request, upstream, callbacks(), download, { maxBytes: invalidMaxBytes }))
+          .rejects.toThrow(expected);
+        expect(cancelled).toBe(true);
+      } finally {
+        download.done();
+      }
+
+      const retrieveReq: SerializedHttpRequest = { ...request, headers: { 'x-antseed-video-download': 'video-stream-v1' } };
+      await expect(retrieveVideo(
+        retrieveReq,
+        callbacks(),
+        createVideoResponseStreamer(1),
+        'Upstream',
+        async () => videoJsonResponse(retrieveReq, 200, { status: 'IN_QUEUE' }),
+        { maxBytes: invalidMaxBytes },
+      )).rejects.toThrow(expected);
+    },
+  );
+
+  it('clamps programmatic seller maxBytes above VIDEO_DOWNLOAD_HARD_MAX_BYTES to VIDEO_DOWNLOAD_HARD_MAX_BYTES', async () => {
+    const req: SerializedHttpRequest = {
+      ...request,
+      headers: { [VIDEO_DOWNLOAD_MAX_BYTES_HEADER]: String(VIDEO_DOWNLOAD_HARD_MAX_BYTES) },
+    };
+    const oversized = new Response(new ReadableStream<Uint8Array>({}), {
+      status: 200,
+      headers: { 'content-type': 'video/mp4', 'content-length': String(VIDEO_DOWNLOAD_HARD_MAX_BYTES + 1) },
+    });
+    const download = videoDownloadSignal(new AbortController().signal);
+    try {
+      const response = await streamVideoResponse(req, oversized, callbacks(), download, {
+        maxBytes: VIDEO_DOWNLOAD_HARD_MAX_BYTES + 1024,
+      });
+      expect(response.statusCode).toBe(413);
+      expect(JSON.parse(Buffer.from(response.body).toString()).error).toMatchObject({
+        code: VIDEO_TOO_LARGE_CODE,
+        max_bytes: VIDEO_DOWNLOAD_HARD_MAX_BYTES,
+        seller_max_bytes: VIDEO_DOWNLOAD_HARD_MAX_BYTES,
+      });
+    } finally {
+      download.done();
+    }
+  });
+
+  it('still loads and matches headers case-insensitively under an older @antseed/node without headerValue', async () => {
+    vi.resetModules();
+    vi.doMock('@antseed/node', async () => {
+      const actual = await vi.importActual<Record<string, unknown>>('@antseed/node');
+      const { headerValue: _omitted, ...legacyNode } = actual;
+      return legacyNode;
+    });
+    try {
+      const legacyMod = await import('./video-download.js');
+      const req: SerializedHttpRequest = {
+        ...request,
+        headers: {
+          'X-Antseed-Video-Download': 'video-stream-v1',
+          'X-Antseed-Video-Max-Bytes': '100',
+        },
+      };
+      const oversized = new Response(new ReadableStream<Uint8Array>({}), {
+        status: 200,
+        headers: { 'content-type': 'video/mp4', 'content-length': '150' },
+      });
+      const response = await legacyMod.retrieveVideo(
+        req,
+        callbacks(),
+        legacyMod.createVideoResponseStreamer(1, { maxBytes: 500 }),
+        'LegacyUpstream',
+        async () => new legacyMod.VideoFile(oversized),
+      );
+      expect(response.statusCode).toBe(413);
+      expect(JSON.parse(Buffer.from(response.body).toString()).error).toMatchObject({
+        code: VIDEO_TOO_LARGE_CODE,
+        max_bytes: 100,
+        seller_max_bytes: 500,
+      });
+    } finally {
+      vi.doUnmock('@antseed/node');
+      vi.resetModules();
+    }
+  });
+
+  it('checks upstream HTTP status and content-type before the size limit', async () => {
+    const huge = String(600 * 1024 * 1024);
+    const download = videoDownloadSignal(new AbortController().signal);
+    try {
+      const notFound = await streamVideoResponse(request, new Response(new ReadableStream<Uint8Array>({}), {
+        status: 404,
+        headers: { 'content-type': 'video/mp4', 'content-length': huge },
+      }), callbacks(), download);
+      expect(notFound.statusCode).toBe(404);
+      expect(JSON.parse(Buffer.from(notFound.body).toString()).error.code).toBe('video_download_unavailable');
+
+      const badGateway = await streamVideoResponse(request, new Response(new ReadableStream<Uint8Array>({}), {
+        status: 500,
+        headers: { 'content-type': 'video/mp4', 'content-length': huge },
+      }), callbacks(), download);
+      expect(badGateway.statusCode).toBe(502);
+      expect(JSON.parse(Buffer.from(badGateway.body).toString()).error.code).toBe('video_download_unavailable');
+
+      const html = await streamVideoResponse(request, new Response(new ReadableStream<Uint8Array>({}), {
+        status: 200,
+        headers: { 'content-type': 'text/html', 'content-length': huge },
+      }), callbacks(), download);
+      expect(html.statusCode).toBe(502);
+      expect(JSON.parse(Buffer.from(html.body).toString()).error.code).toBe('video_download_unavailable');
+    } finally {
+      download.done();
+    }
+  });
+
+  it('matches content-type and content-encoding case-insensitively', async () => {
+    const upstream = new Response(new Uint8Array(16).fill(3), {
+      status: 200,
+      headers: { 'content-type': 'VIDEO/MP4; codecs="avc1.42E01E"', 'content-encoding': 'Identity', 'content-length': '16' },
+    });
+    const download = videoDownloadSignal(new AbortController().signal);
+    let received = 0;
+    try {
+      const response = await streamVideoResponse(request, upstream, callbacks(n => { received += n; }), download);
+      expect(response.statusCode).toBe(200);
+      expect(received).toBe(16);
+    } finally {
+      download.done();
+    }
+  });
+});
+
+describe('videoDownloadSignal idle timeout and max duration ceiling', () => {
+  it('uses a 60 s idle timeout and a 30 min max duration ceiling by default', () => {
+    expect(VIDEO_DOWNLOAD_IDLE_TIMEOUT_MS).toBe(60_000);
+    expect(VIDEO_DOWNLOAD_MAX_DURATION_MS).toBe(30 * 60_000);
+  });
+
+  it('resets the idle timeout on progress() and aborts on a stall', () => {
+    vi.useFakeTimers();
+    const download = videoDownloadSignal(new AbortController().signal, { idleTimeoutMs: 1_000, maxDurationMs: 10_000 });
+    vi.advanceTimersByTime(700);
+    expect(download.signal.aborted).toBe(false);
+    download.progress();
+    vi.advanceTimersByTime(700);
+    expect(download.signal.aborted).toBe(false);
+    download.progress();
+    vi.advanceTimersByTime(700);
+    expect(download.signal.aborted).toBe(false);
+    // Stall past 1000 ms without progress -> aborts.
+    vi.advanceTimersByTime(300);
+    expect(download.signal.aborted).toBe(true);
+    expect(String(download.signal.reason)).toContain('stalled');
+    download.done();
+  });
+
+  it('aborts at the max-duration ceiling even while progress() keeps firing', () => {
+    vi.useFakeTimers();
+    const download = videoDownloadSignal(new AbortController().signal, { idleTimeoutMs: 1_000, maxDurationMs: 2_500 });
+    for (let i = 0; i < 4; i += 1) {
+      vi.advanceTimersByTime(600);
+      expect(download.signal.aborted).toBe(false);
+      download.progress();
+    }
+    vi.advanceTimersByTime(100);
+    expect(download.signal.aborted).toBe(true);
+    expect(String(download.signal.reason)).toContain('maximum duration');
+    download.done();
+  });
+
+  it('clears both timers on done() and ignores subsequent progress() calls', () => {
+    vi.useFakeTimers();
+    const download = videoDownloadSignal(new AbortController().signal, { idleTimeoutMs: 1_000, maxDurationMs: 2_000 });
+    download.done();
+    download.progress();
+    vi.advanceTimersByTime(10_000);
+    expect(download.signal.aborted).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('clears both timers immediately when the caller aborts or is already aborted', () => {
+    vi.useFakeTimers();
+    const caller = new AbortController();
+    const download = videoDownloadSignal(caller.signal, { idleTimeoutMs: 1_000, maxDurationMs: 2_000 });
+    expect(vi.getTimerCount()).toBe(2);
+    caller.abort(new Error('client left'));
+    expect(download.signal.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+
+    const already = videoDownloadSignal(caller.signal, { idleTimeoutMs: 1_000, maxDurationMs: 2_000 });
+    expect(already.signal.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps an active retrieveVideo download alive past idleTimeoutMs while chunks flow, and aborts on a stall', async () => {
+    const retrieve: SerializedHttpRequest = { ...request, headers: { 'x-antseed-video-download': 'video-stream-v1' } };
+    const slowFlow = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        for (let i = 0; i < 4; i += 1) {
+          await new Promise(resolve => setTimeout(resolve, 20));
+          controller.enqueue(new Uint8Array(16));
+        }
+        controller.close();
+      },
+    });
+    let received = 0;
+    const ok = await retrieveVideo(
+      retrieve,
+      { signal: new AbortController().signal, onResponseStart() {}, onResponseChunk(chunk) { received += chunk.data.length; } },
+      createVideoResponseStreamer(1),
+      'Upstream',
+      async () => new VideoFile(new Response(slowFlow, { headers: { 'content-type': 'video/mp4', 'content-length': '64' } })),
+      { idleTimeoutMs: 50, maxDurationMs: 1_000 },
+    );
+    expect(ok.statusCode).toBe(200);
+    expect(received).toBe(64);
+
+    // A stalled stream past idleTimeoutMs rejects after streaming started.
+    const stalled = new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new Uint8Array(8)); },
+    });
+    await expect(retrieveVideo(
+      retrieve,
+      { signal: new AbortController().signal, onResponseStart() {}, onResponseChunk() {} },
+      createVideoResponseStreamer(1),
+      'Upstream',
+      async () => new VideoFile(new Response(stalled, { headers: { 'content-type': 'video/mp4' } })),
+      { idleTimeoutMs: 30, maxDurationMs: 1_000 },
+    )).rejects.toThrow('Video download interrupted');
   });
 });
 
