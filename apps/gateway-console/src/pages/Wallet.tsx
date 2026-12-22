@@ -128,7 +128,7 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
               { key: 'status', header: 'Status', render: (channel) => <Badge tone={channelStatusTone(channel)}>{channelStatusLabel(channel, now)}</Badge> },
               { key: 'reserved', header: 'Reserved', align: 'right', render: (channel) => formatUsd(channel.reserved) },
               { key: 'spent', header: 'Spent', align: 'right', render: (channel) => formatUsd(channel.spent) },
-              { key: 'held', header: 'Held', align: 'right', render: (channel) => (isOpenChannel(channel) ? formatHeld(channel) : '—') },
+              { key: 'held', header: 'Held', align: 'right', secondary: true, render: (channel) => (isOpenChannel(channel) ? formatHeld(channel) : '—') },
               { key: 'returns', header: 'Returns on close', align: 'right', secondary: true, optional: true, render: (channel) => (isOpenChannel(channel) ? formatReturns(channel) : '—') },
               { key: 'opened', header: 'Opened', secondary: true, render: (channel) => formatDateTime(channel.openedAt) },
             ]} />
