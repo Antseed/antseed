@@ -1,25 +1,8 @@
-import type { PeerMetadata } from "./peer-metadata.js";
-
 export type PeerVerificationLink = {
   kind: "domain" | "github";
   label: string;
   href: string;
 };
-
-/**
- * Stable key for the external identity claims announced in a peer's metadata,
- * or `null` when the peer announces no domain or GitHub claims.
- */
-export function externalVerificationClaimsKey(peer: { metadata?: Pick<PeerMetadata, 'verifications'> }): string | null {
-  const verifications = peer.metadata?.verifications;
-  const domainCount = verifications?.domains?.length ?? 0;
-  const githubCount = verifications?.github?.length ?? 0;
-  if (domainCount + githubCount === 0) return null;
-  return JSON.stringify({
-    domains: verifications?.domains ?? [],
-    github: verifications?.github ?? [],
-  });
-}
 
 function buildHttpsUrl(hostname: string): string | null {
   const normalized = hostname.trim().toLowerCase();

@@ -48,29 +48,16 @@ function answer(target: string, data: string): string {
   }
 }
 
-type FailPredicate = (method: string, seller: string | undefined, agentId: bigint | undefined) => boolean;
-
-function matchesFailure(data: string, shouldFail?: FailPredicate): boolean {
-  if (!shouldFail) return false;
-  const parsed = IFACE.parseTransaction({ data })!;
-  const [arg0, arg1] = parsed.args as unknown[];
-  const seller = typeof arg0 === 'string' ? arg0.toLowerCase() : typeof arg1 === 'string' ? arg1.toLowerCase() : undefined;
-  const agentId = typeof arg0 === 'bigint' && (parsed.name === 'getAgentStats' || parsed.name === 'poolWeightAtEpoch' || parsed.name === 'poolActiveStakeAtEpoch') ? arg0 : undefined;
-  return shouldFail(parsed.name, seller, agentId);
-}
-
-function fakeProvider(multicall: boolean, shouldFail?: FailPredicate) {
+function fakeProvider(multicall: boolean) {
   const calls = vi.fn(async (tx: { to?: string; data?: string }): Promise<string> => {
     if (tx.to?.toLowerCase() === MULTICALL3_ADDRESS.toLowerCase()) {
       const [requests] = MULTICALL_IFACE.decodeFunctionData('aggregate3', tx.data!) as unknown as [Array<{ target: string; callData: string }>];
       const results = requests.map((request) => {
-        if (matchesFailure(request.callData, shouldFail)) return { success: false, returnData: '0x' };
         try { return { success: true, returnData: answer(request.target, request.callData) }; }
         catch { return { success: false, returnData: '0x' }; }
       });
       return MULTICALL_IFACE.encodeFunctionResult('aggregate3', [results]);
     }
-    if (matchesFailure(tx.data!, shouldFail)) throw new Error('simulated RPC failure');
     return answer(tx.to!, tx.data!);
   });
   const provider = { call: calls, getCode: vi.fn(async () => (multicall ? '0x6080' : '0x')), provider: undefined } as unknown as AbstractProvider;
@@ -110,78 +97,5 @@ describe('TrustSignalsClient', () => {
     const signals = await new TrustSignalsClient(provider, addresses).read([SELLER_A]);
     expect(signals.get(SELLER_A)?.usageShareBps).toBe(2_500);
     expect(calls.mock.calls.length).toBeGreaterThan(2);
-  });
-
-  it('omits sellers with incomplete configured on-chain reads from both signals and unregistered', async () => {
-    // Failed currentEpoch leaves usage and power unread: skip round 2 and treat
-    // registered sellers as failed reads while keeping confirmed unregistered intact.
-    const noEpochRpc = fakeProvider(true, (method) => method === 'currentEpoch');
-    const noEpoch = await new TrustSignalsClient(noEpochRpc.provider, addresses).readWithMisses([SELLER_A, SELLER_C]);
-    expect(noEpochRpc.calls).toHaveBeenCalledTimes(1);
-    expect(noEpoch.signals.has(SELLER_A)).toBe(false);
-    expect(noEpoch.unregistered.has(SELLER_A)).toBe(false);
-    expect(noEpoch.unregistered.has(SELLER_C)).toBe(true);
-
-    const perSellerFailures: Array<{ label: string; shouldFail: FailPredicate }> = [
-      { label: 'sellerPointsByEpoch', shouldFail: (method, seller) => method === 'sellerPointsByEpoch' && seller === SELLER_A },
-      { label: 'poolWeightAtEpoch', shouldFail: (method, _seller, agentId) => method === 'poolWeightAtEpoch' && agentId === 7n },
-      { label: 'isProvenWashTrader', shouldFail: (method, seller) => method === 'isProvenWashTrader' && seller === SELLER_A },
-      { label: 'getAgentStats', shouldFail: (method, _seller, agentId) => method === 'getAgentStats' && agentId === 7n },
-    ];
-    for (const { label, shouldFail } of perSellerFailures) {
-      const result = await new TrustSignalsClient(fakeProvider(true, shouldFail).provider, addresses).readWithMisses([SELLER_A, SELLER_B]);
-      expect(result.signals.has(SELLER_A), `${label}: omit failed seller from signals`).toBe(false);
-      expect(result.unregistered.has(SELLER_A), `${label}: omit failed seller from unregistered`).toBe(false);
-      expect(result.signals.has(SELLER_B), `${label}: keep healthy seller`).toBe(true);
-    }
-
-    // Even for an unregistered seller (agentId === 0), an unread configured wash-trading
-    // verdict must omit the seller from both `signals` and `unregistered`.
-    const unregWashFailed = await new TrustSignalsClient(
-      fakeProvider(true, (method, seller) => method === 'isProvenWashTrader' && seller === SELLER_C).provider,
-      addresses,
-    ).readWithMisses([SELLER_A, SELLER_C]);
-    expect(unregWashFailed.signals.has(SELLER_C)).toBe(false);
-    expect(unregWashFailed.unregistered.has(SELLER_C)).toBe(false);
-    expect(unregWashFailed.signals.has(SELLER_A)).toBe(true);
-
-    // Confirmed wash-trading verdict in Round 1 is preserved in `washFlagged` even when
-    // currentEpoch or Round 2 fails for that seller.
-    const washedNoEpoch = await new TrustSignalsClient(
-      fakeProvider(true, (method) => method === 'currentEpoch').provider,
-      addresses,
-    ).readWithMisses([SELLER_A, SELLER_B]);
-    expect(washedNoEpoch.signals.has(SELLER_B)).toBe(false);
-    expect(washedNoEpoch.washFlagged.get(SELLER_B)).toEqual({ shareBps: 4_000 });
-    expect(washedNoEpoch.washFlagged.has(SELLER_A)).toBe(false);
-
-    const washedPartialStats = await new TrustSignalsClient(
-      fakeProvider(true, (method, _seller, agentId) => method === 'getAgentStats' && agentId === 8n).provider,
-      addresses,
-    ).readWithMisses([SELLER_A, SELLER_B]);
-    expect(washedPartialStats.signals.has(SELLER_B)).toBe(false);
-    expect(washedPartialStats.unregistered.has(SELLER_B)).toBe(false);
-    expect(washedPartialStats.washFlagged.get(SELLER_B)).toEqual({ shareBps: 4_000 });
-    expect(washedPartialStats.signals.has(SELLER_A)).toBe(true);
-
-    // Round 2 transport rejection still preserves Round 1 unregistered and washFlagged verdicts
-    // while leaving registered sellers omitted from `signals` so callers report RPC failure.
-    const { provider: baseProvider, calls: baseCalls } = fakeProvider(true);
-    let multicallRound = 0;
-    const round2RejectProvider = {
-      ...baseProvider,
-      call: vi.fn(async (tx: { to?: string; data?: string }) => {
-        multicallRound += 1;
-        if (multicallRound === 2) throw new Error('RPC 502');
-        return baseCalls(tx);
-      }),
-    } as unknown as AbstractProvider;
-    (round2RejectProvider as unknown as { provider: unknown }).provider = round2RejectProvider;
-    const round2Failed = await new TrustSignalsClient(round2RejectProvider, addresses).readWithMisses([SELLER_A, SELLER_B, SELLER_C]);
-    expect(round2Failed.signals.size).toBe(0);
-    expect(round2Failed.unregistered.has(SELLER_C)).toBe(true);
-    expect(round2Failed.unregistered.has(SELLER_A)).toBe(false);
-    expect(round2Failed.unregistered.has(SELLER_B)).toBe(false);
-    expect(round2Failed.washFlagged.get(SELLER_B)).toEqual({ shareBps: 4_000 });
   });
 });

@@ -3,6 +3,12 @@ import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
+import {
+  STREAM_ERROR_CODE_TRAILER,
+  STREAM_ERROR_MESSAGE_TRAILER,
+  STREAM_ERROR_TRAILER_HEADER,
+  sanitizeStreamErrorTrailerValue,
+} from '../http/stream-interruption.js'
 import { BUYER_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { randomUUID } from 'node:crypto'
 import { buildRoutingServices, findPinnedRoutingService, routingServiceFreeStatus } from './routing-services.js'
@@ -24,12 +30,7 @@ import {
   SELLER_SELF_HEALTH_FAILING_CODE,
   isFreeTierExhaustedResponse,
   isRequestFreeByPrice,
-  applyTrustScore,
-  clearOnChainTrustFields,
-  copyOnChainSnapshot,
-  copyOnChainVerdicts,
-  peerSellerContract,
-  externalVerificationClaimsKey,
+  computeTrustScore,
   decodeSweepRequest,
   faultAttributionOf,
   faultCodeOf,
@@ -38,7 +39,6 @@ import {
   modelRouteReputationScore,
   modelRouteTotalPrice,
   normalizedModelReputationScore,
-  ON_CHAIN_STATS_TTL_MS,
   hasLiveDiffVerdict,
   verificationServiceKey,
   DIFF_VERIFICATION_REPUTATION_MULTIPLIER,
@@ -89,7 +89,6 @@ import {
   extractRequestBodyFields,
   type ServiceApiProtocol,
   type ServiceApiResponseTransformResult,
-  type StreamingResponseAdapter,
   type StreamingResponseOutcome,
   transformRequest,
   transformResponseWithOutcome,
@@ -814,214 +813,6 @@ const PEER_CATALOG_FIELDS = [
   'providerServiceHealth',
   'providerServicePerformance',
 ] as const satisfies readonly (keyof PeerInfo)[]
-
-type LatestOnChainState = {
-  sellerContract: string | null
-  seq?: number
-  cleared?: 'unregistered' | 'unauthorized'
-}
-
-function hasRawOnChainSignals(peer: PeerInfo): boolean {
-  return (
-    (peer.onChainChannelCount !== undefined && peer.onChainTotalVolumeUsdcMicros !== undefined)
-    || (peer.onChainUsageEpoch !== undefined && (peer.onChainUsageShareBps !== undefined || peer.onChainPoolPowerShareBps !== undefined))
-    || typeof peer.onChainWashFlagged === 'boolean'
-  )
-}
-
-function applyIncomingWashFlag(target: PeerInfo, source: PeerInfo): boolean {
-  if (source.onChainWashFlagged !== true) return false
-  target.onChainWashFlagged = true
-  if (source.onChainWashShareBps !== undefined) target.onChainWashShareBps = source.onChainWashShareBps
-  return true
-}
-
-function mergeOnChainTrust(
-  mergedPeer: PeerInfo,
-  peer: PeerInfo,
-  prev: PeerInfo | undefined,
-  now: number,
-  latestStateByPeer: Map<string, LatestOnChainState>,
-  settlementDisabled: boolean,
-): void {
-  const currentContract = peerSellerContract(mergedPeer)
-  const sellerContractChanged = prev !== undefined
-    && peer.metadata !== undefined
-    && peerSellerContract(peer) !== peerSellerContract(prev)
-  const incomingFetchedAt = typeof peer.onChainStatsFetchedAt === 'number' ? peer.onChainStatsFetchedAt : null
-  const prevFetchedAt = typeof prev?.onChainStatsFetchedAt === 'number' ? prev.onChainStatsFetchedAt : null
-  const incomingSeq = typeof peer.onChainStatsSeq === 'number' ? peer.onChainStatsSeq : null
-  const incomingCleared = peer.onChainStatsCleared
-  const incomingHasChainStats = incomingFetchedAt !== null
-  const prevHasChainStats = prevFetchedAt !== null
-
-  const copyField = <K extends keyof PeerInfo>(source: PeerInfo, field: K): void => {
-    if (source[field] !== undefined) mergedPeer[field] = source[field]
-    else delete mergedPeer[field]
-  }
-  const restorePrevOnChainState = (trackedCleared?: 'unregistered' | 'unauthorized'): void => {
-    if (!prev) {
-      clearOnChainTrustFields(mergedPeer)
-      return
-    }
-    if (prevHasChainStats) {
-      copyOnChainSnapshot(mergedPeer, prev)
-      copyOnChainVerdicts(mergedPeer, prev)
-      if (hasRawOnChainSignals(mergedPeer)) {
-        applyTrustScore(mergedPeer, now)
-      }
-      return
-    }
-    clearOnChainTrustFields(mergedPeer)
-    if (prev.onChainWashFlagged === true) {
-      applyIncomingWashFlag(mergedPeer, prev)
-      applyTrustScore(mergedPeer, now)
-      return
-    }
-    if (
-      trackedCleared !== 'unauthorized'
-      && (settlementDisabled || trackedCleared === 'unregistered')
-      && mergedPeer.verificationResults !== undefined
-    ) {
-      applyTrustScore(mergedPeer, now)
-    }
-  }
-
-  delete mergedPeer.onChainStatsCleared
-  delete mergedPeer.onChainStatsSeq
-
-  if (sellerContractChanged) {
-    latestStateByPeer.delete(peer.peerId)
-  }
-
-  const tracked = latestStateByPeer.get(peer.peerId)
-  const sameContractTracked = tracked && tracked.sellerContract === currentContract ? tracked : undefined
-  const isStaleBySeq = incomingSeq !== null
-    && sameContractTracked?.seq !== undefined
-    && incomingSeq < sameContractTracked.seq
-
-  // Reject any out-of-order chain update (snapshot, clear, or wash verdict)
-  // whose read sequence is older than the latest accepted chain outcome for
-  // this seller contract.
-  if (isStaleBySeq) {
-    restorePrevOnChainState(sameContractTracked.cleared)
-    return
-  }
-
-  // Authoritative negative outcomes are terminal: clear stale on-chain state
-  // and record the read sequence so older snapshots arriving late cannot undo them.
-  if (incomingCleared === 'unauthorized' || incomingCleared === 'unregistered') {
-    latestStateByPeer.set(peer.peerId, {
-      sellerContract: currentContract,
-      seq: incomingSeq ?? sameContractTracked?.seq,
-      cleared: incomingCleared,
-    })
-    clearOnChainTrustFields(mergedPeer)
-    if (incomingCleared === 'unregistered') {
-      const washFlagged = applyIncomingWashFlag(mergedPeer, peer)
-      if (washFlagged || mergedPeer.verificationResults !== undefined) {
-        applyTrustScore(mergedPeer, now)
-      } else if (peer.onChainReputationScore !== undefined) {
-        mergedPeer.onChainReputationScore = peer.onChainReputationScore
-        if (peer.trust !== undefined) mergedPeer.trust = peer.trust
-      }
-    }
-    return
-  }
-
-  // Fallback for updates without a node sequence (e.g. direct test fixtures or
-  // persisted rows): reject snapshots strictly older than prev's verified
-  // snapshot on the same contract, without applying their wash flag.
-  const incomingOlderWithoutSeq = incomingSeq === null
-    && !sellerContractChanged
-    && incomingFetchedAt !== null
-    && prevFetchedAt !== null
-    && incomingFetchedAt < prevFetchedAt
-  if (incomingOlderWithoutSeq) {
-    restorePrevOnChainState(sameContractTracked?.cleared)
-    return
-  }
-
-  if (sellerContractChanged || incomingHasChainStats) {
-    if (incomingHasChainStats) {
-      latestStateByPeer.set(peer.peerId, {
-        sellerContract: currentContract,
-        seq: incomingSeq ?? sameContractTracked?.seq,
-      })
-    }
-    copyOnChainSnapshot(mergedPeer, peer)
-    const agentIdChanged = prev?.onChainAgentId !== undefined && peer.onChainAgentId !== prev.onChainAgentId
-    if (sellerContractChanged || agentIdChanged) {
-      copyOnChainVerdicts(mergedPeer, peer)
-    }
-    const retainedPrevVerdicts = !sellerContractChanged
-      && !agentIdChanged
-      && peer.onChainVerificationFetchedAt === undefined
-      && prev !== undefined
-      && prev.onChainVerificationFetchedAt !== undefined
-    if (retainedPrevVerdicts) {
-      copyOnChainVerdicts(mergedPeer, prev)
-    }
-    if (
-      incomingHasChainStats
-      && (
-        (peer.verificationResults === undefined && mergedPeer.verificationResults !== undefined)
-        || retainedPrevVerdicts
-      )
-      && hasRawOnChainSignals(mergedPeer)
-    ) {
-      applyTrustScore(mergedPeer, now)
-    } else if (
-      !incomingHasChainStats
-      && (mergedPeer.onChainWashFlagged === true || (settlementDisabled && mergedPeer.verificationResults !== undefined))
-    ) {
-      applyTrustScore(mergedPeer, now)
-    }
-    return
-  }
-
-  if (prev && prevHasChainStats) {
-    copyOnChainSnapshot(mergedPeer, prev)
-    if (peer.onChainVerificationFetchedAt === undefined && prev.onChainVerificationFetchedAt !== undefined) {
-      copyOnChainVerdicts(mergedPeer, prev)
-    }
-    const incomingWash = applyIncomingWashFlag(mergedPeer, peer)
-    if (incomingWash && incomingSeq !== null) {
-      latestStateByPeer.set(peer.peerId, {
-        sellerContract: currentContract,
-        seq: incomingSeq,
-      })
-    }
-    if (hasRawOnChainSignals(mergedPeer)) {
-      applyTrustScore(mergedPeer, now)
-    }
-    return
-  }
-
-  // Neither incoming nor previous carries verified on-chain stats.
-  copyField(peer, 'onChainReputationScore')
-  copyField(peer, 'trust')
-  if (applyIncomingWashFlag(mergedPeer, peer)) {
-    if (incomingSeq !== null) {
-      latestStateByPeer.set(peer.peerId, {
-        sellerContract: currentContract,
-        seq: incomingSeq,
-      })
-    }
-    applyTrustScore(mergedPeer, now)
-    return
-  }
-  if (prev?.onChainWashFlagged === true) {
-    applyIncomingWashFlag(mergedPeer, prev)
-    applyTrustScore(mergedPeer, now)
-    return
-  }
-  if (settlementDisabled && mergedPeer.verificationResults !== undefined) {
-    delete mergedPeer.onChainReputationScore
-    delete mergedPeer.trust
-    applyTrustScore(mergedPeer, now)
-  }
-}
 /**
  * How long a request stays in the spend-attribution map after it ended. Spend
  * can be signed after the response (a seller-initiated auth), so an entry
@@ -1121,12 +912,27 @@ type PeerDispatchResult =
     emptyAnswer?: boolean
     /** Given up on after the per-attempt timeout: slow, not necessarily broken. */
     timedOut?: boolean
+    /** Buyer-local fault raised before headers were sent (recorded as local_error in telemetry). */
+    buyerFault?: boolean
   }
 
 export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
 
-function dispatchFailure(statusCode: number, responseHeaders: Record<string, string>, body: string | Uint8Array): DispatchFailure {
-  return { done: false, statusCode, responseHeaders, responseBody: typeof body === 'string' ? Buffer.from(body) : Buffer.from(body), errorMessage: null }
+function dispatchFailure(
+  statusCode: number,
+  responseHeaders: Record<string, string>,
+  body: string | Uint8Array,
+  extras?: { errorMessage?: string | null; timedOut?: boolean; buyerFault?: boolean },
+): DispatchFailure {
+  return {
+    done: false,
+    statusCode,
+    responseHeaders,
+    responseBody: typeof body === 'string' ? Buffer.from(body) : Buffer.from(body),
+    errorMessage: extras?.errorMessage ?? null,
+    ...(extras?.timedOut !== undefined ? { timedOut: extras.timedOut } : {}),
+    ...(extras?.buyerFault !== undefined ? { buyerFault: extras.buyerFault } : {}),
+  }
 }
 
 function writeDispatchFailure(res: ServerResponse, result: DispatchFailure): void {
@@ -1449,6 +1255,9 @@ export function parsePersistedPeers(
     const displayName = sanitizePeerDisplayName(entry.displayName)
     if (displayName) peer.displayName = displayName
     if (typeof entry.publicAddress === 'string') peer.publicAddress = entry.publicAddress
+    if (typeof entry.discoveryAddress === 'string' && entry.discoveryAddress.length > 0) {
+      peer.discoveryAddress = entry.discoveryAddress
+    }
     if (entry.providerPricing && typeof entry.providerPricing === 'object') {
       peer.providerPricing = entry.providerPricing as PeerInfo['providerPricing']
     }
@@ -1533,25 +1342,8 @@ export function parsePersistedPeers(
     if (typeof entry.onChainWashShareBps === 'number' && Number.isFinite(entry.onChainWashShareBps)) {
       peer.onChainWashShareBps = entry.onChainWashShareBps
     }
-    const persistedFetchedAt = typeof entry.onChainStatsFetchedAt === 'number' && Number.isFinite(entry.onChainStatsFetchedAt)
-      ? entry.onChainStatsFetchedAt
-      : undefined
-    // Older buyer.state.json files wrote `onChainStatsFetchedAt` even on partial
-    // chain reads (for example when wash or pool subcalls failed). Only trust a
-    // persisted timestamp when the row carries `onChainStatsComplete: true` or
-    // all required on-chain inputs are present.
-    const hasPersistedCompleteChainStats = entry.onChainStatsComplete === true || (
-      peer.onChainChannelCount !== undefined
-      && peer.onChainTotalVolumeUsdcMicros !== undefined
-      && typeof peer.onChainWashFlagged === 'boolean'
-      && (
-        peer.onChainUsageEpoch === undefined
-        || (peer.onChainUsageShareBps !== undefined && peer.onChainPoolPowerShareBps !== undefined)
-      )
-    )
-    const hasIncompleteTimestampedLegacyRow = persistedFetchedAt !== undefined && !hasPersistedCompleteChainStats
-    if (persistedFetchedAt !== undefined && hasPersistedCompleteChainStats) {
-      peer.onChainStatsFetchedAt = persistedFetchedAt
+    if (typeof entry.onChainStatsFetchedAt === 'number' && Number.isFinite(entry.onChainStatsFetchedAt)) {
+      peer.onChainStatsFetchedAt = entry.onChainStatsFetchedAt
     }
     for (const key of ['onChainDiffServices', 'onChainSameServices'] as const) {
       const services = entry[key]
@@ -1586,24 +1378,11 @@ export function parsePersistedPeers(
     }
     // Re-score from the persisted signals rather than trusting the stored
     // number: identity evidence expires, so a cached score can go stale. When
-    // an unmarked legacy row has a timestamp with incomplete chain signals,
-    // drop the partial stats (keeping any confirmed wash flag) so it cannot be
-    // treated as verified across restarts. When the previous run explicitly
-    // persisted an unscored peer without on-chain stats (for example during an
-    // RPC outage), keep it unscored instead of computing an off-chain
-    // identity+free-model score. When nothing scoreable was persisted, keep
-    // whatever score the row carried.
-    if (hasIncompleteTimestampedLegacyRow) {
-      const washFlagged = peer.onChainWashFlagged === true
-      const washShareBps = peer.onChainWashShareBps
-      clearOnChainTrustFields(peer)
-      if (washFlagged) {
-        peer.onChainWashFlagged = true
-        if (washShareBps !== undefined) peer.onChainWashShareBps = washShareBps
-        applyTrustScore(peer, nowMs)
-      }
-    } else if (!(entry.onChainReputationScore === null && peer.onChainStatsFetchedAt === undefined)) {
-      applyTrustScore(peer, nowMs)
+    // nothing scoreable was persisted, keep whatever score the row carried.
+    const trust = computeTrustScore(peer, nowMs)
+    if (trust) {
+      peer.trust = trust
+      peer.onChainReputationScore = trust.score
     }
     peers.push(peer)
   }
@@ -1901,29 +1680,6 @@ export class BuyerProxy {
   private _firstPeerListQueued = false
   /** Set by stop() before its final write: later changes die with the process. */
   private _peerStatePersistClosed = false
-  private _stopped = false
-  /** True only after this proxy owns the listening socket in start(), cleared in stop(). */
-  private _ownsListener = false
-  /** True when `payments:rpc-ready` fired while a peer refresh was already running. */
-  private _rpcRecoveryRefreshPending = false
-  /** Latest accepted on-chain outcome per peer, so out-of-order snapshots/clears/wash flags are ignored. */
-  private readonly _latestOnChainState = new Map<string, LatestOnChainState>()
-  private _needsTrustRefresh(): boolean {
-    const now = this._now()
-    return this._cachedPeers.some(
-      (peer) => typeof peer.onChainStatsFetchedAt !== 'number' || now - peer.onChainStatsFetchedAt >= ON_CHAIN_STATS_TTL_MS,
-    )
-  }
-  private readonly _onRpcReady = (): void => {
-    if (!this._ownsListener || this._stopped) return
-    if (this._peerRefreshPromise) {
-      this._rpcRecoveryRefreshPending = true
-      return
-    }
-    if (!this._needsTrustRefresh()) return
-    log('Chain RPC became reachable; refreshing peers with missing or stale on-chain stats')
-    void this._refreshPeersNow().catch(() => {})
-  }
   /** The peer cache changed since it was last written; saved with the next peer state write. */
   private _peersPersistPending = false
   private readonly _adaptiveRouting: NonNullable<BuyerProxyConfig['adaptiveRouting']>
@@ -2080,28 +1836,6 @@ export class BuyerProxy {
         log(`Background discovery found ${peers.length} peer(s)`)
         this._replacePeers(peers)
       })
-    }
-  }
-
-  private _attachRpcReadyListener(): void {
-    this._detachRpcReadyListener()
-    const rpcEventNode = this._node as AntseedNode & {
-      on?: (event: 'payments:rpc-ready', listener: () => void) => unknown
-    }
-    if (typeof rpcEventNode.on === 'function') {
-      rpcEventNode.on('payments:rpc-ready', this._onRpcReady)
-    }
-  }
-
-  private _detachRpcReadyListener(): void {
-    const rpcEventNode = this._node as AntseedNode & {
-      off?: (event: 'payments:rpc-ready', listener: () => void) => unknown
-      removeListener?: (event: 'payments:rpc-ready', listener: () => void) => unknown
-    }
-    if (typeof rpcEventNode.off === 'function') {
-      rpcEventNode.off('payments:rpc-ready', this._onRpcReady)
-    } else if (typeof rpcEventNode.removeListener === 'function') {
-      rpcEventNode.removeListener('payments:rpc-ready', this._onRpcReady)
     }
   }
 
@@ -2269,18 +2003,10 @@ export class BuyerProxy {
       : null
   }
 
-  private _isChainRpcUnreachable(): boolean {
-    return (this._node as Partial<Pick<AntseedNode, 'getPaymentsStatus'>>).getPaymentsStatus?.()?.rpc?.state === 'unreachable'
-  }
-
-  private _isSettlementDisabled(): boolean {
-    return (this._node as Partial<Pick<AntseedNode, 'getPaymentsStatus'>>).getPaymentsStatus?.()?.configured === false
-  }
-
   private _policyFacts(
     peer: PeerInfo,
     offer: NetworkServiceOffer | null,
-    options: { includeFreeOnlyPricing?: boolean; targetProtocol?: ServiceApiProtocol | null; chainRpcUnreachable?: boolean } = {},
+    options: { includeFreeOnlyPricing?: boolean; targetProtocol?: ServiceApiProtocol | null } = {},
   ): PolicyPeerFacts {
     const score = normalizedModelReputationScore(peer)
     // Trust is judged per model on every path (automatic, pinned, offer listing): a live DIFF
@@ -2292,11 +2018,9 @@ export class BuyerProxy {
     const freeBillingRoute = includeFreeOnly
       ? isOfferFreeByPrice(peer, offer, options.targetProtocol)
       : undefined
-    const chainRpcUnreachable = options.chainRpcUnreachable ?? this._isChainRpcUnreachable()
     return {
       peerId: peer.peerId,
       trustScore: modelTrust.trust,
-      ...(modelTrust.trust === null && chainRpcUnreachable ? { trustUnavailable: true } : {}),
       ...(modelTrust.cut ? { trustPenalty: diffTrustPenalty(modelTrust.raw) } : {}),
       reputation: score,
       inputUsdPerMillion: offer?.inputUsdPerMillion ?? null,
@@ -2521,7 +2245,6 @@ export class BuyerProxy {
     let candidates: typeof ranked
     const routingPreferences = this._routingPreferences
     const advanceRotation = input.deterministic !== true
-    const chainRpcUnreachable = this._isChainRpcUnreachable()
     if (requestPolicy && effectivePolicy) {
       // Exclusions from the merged chain, reported per level: the gateway's
       // policy on raw trust, the buyer's preferences on the effective trust
@@ -2531,11 +2254,7 @@ export class BuyerProxy {
       const buyerPreferences = this._buyerPreferencePolicy()
       const includeFreeOnlyPricing = isFreeOnlyPolicy(requestPolicy)
       const allowed = ranked.filter((candidate) => {
-        const facts = this._policyFacts(candidate.peer, candidate.offer, {
-          includeFreeOnlyPricing,
-          targetProtocol: candidate.targetProtocol,
-          chainRpcUnreachable,
-        })
+        const facts = this._policyFacts(candidate.peer, candidate.offer, { includeFreeOnlyPricing, targetProtocol: candidate.targetProtocol })
         const reasons = policyExclusionReasons(requestPolicy, facts)
         if (includeFreeOnlyPricing && candidate.nativeBillingReason) {
           reasons.push(candidate.nativeBillingReason)
@@ -2563,13 +2282,7 @@ export class BuyerProxy {
           candidates.push(candidate)
         } else {
           verdicts.get(candidate.peerId)?.reasons.push(
-            ...preferenceExclusionReasons(
-              routingPreferences,
-              candidate.peerId,
-              modelRouteReputationScore(candidate),
-              trustPenalty(candidate),
-              chainRpcUnreachable,
-            ),
+            ...preferenceExclusionReasons(routingPreferences, candidate.peerId, modelRouteReputationScore(candidate), trustPenalty(candidate)),
           )
         }
       }
@@ -3117,7 +2830,6 @@ export class BuyerProxy {
   }
 
   async start(): Promise<void> {
-    this._stopped = false
     this._startedAtMs = Date.now()
     // A previous stop() closed state writes; this lifecycle saves its own.
     this._peerStatePersistClosed = false
@@ -3166,8 +2878,6 @@ export class BuyerProxy {
     // the data dir to the buyer already on it. A data dir has one buyer at a
     // time: the desktop and the gateway start a new one only after the old
     // one has exited, so no older version is left to write the file again.
-    this._ownsListener = true
-    this._attachRpcReadyListener()
     await removeLegacyConversationFiles(this._stateDir)
     this._startBackgroundRefresh()
     this._startSuspendHeartbeat()
@@ -3225,10 +2935,6 @@ export class BuyerProxy {
   }
 
   async stop(): Promise<void> {
-    this._stopped = true
-    this._ownsListener = false
-    this._rpcRecoveryRefreshPending = false
-    this._detachRpcReadyListener()
     this._teeVerification.close()
     await this._teeControl.close()
     if (this._stateWatchDebounce) {
@@ -3503,104 +3209,7 @@ export class BuyerProxy {
     }, this._bgRefreshIntervalMs)
   }
 
-  private _resolvePinnedLookupPeer(found: PeerInfo, mergedFound: PeerInfo | undefined): PeerInfo {
-    if (!mergedFound) return found
-    const foundTs = found.metadata?.timestamp
-    const mergedTs = mergedFound.metadata?.timestamp
-    const foundSuperseded = typeof foundTs === 'number'
-      && Number.isFinite(foundTs)
-      && typeof mergedTs === 'number'
-      && Number.isFinite(mergedTs)
-      && foundTs < mergedTs
-    if (!foundSuperseded) return mergedFound
-
-    // `_replacePeers` preserved the newer announcement in the shared cache,
-    // but `findPeer` reached this alternate endpoint directly: build a
-    // request-local candidate that keeps `found`'s reachable endpoint and
-    // advertised offers while borrowing verified chain trust only if it
-    // belongs to the same seller contract.
-    const candidate: PeerInfo = { ...found }
-    delete candidate.onChainStatsCleared
-    delete candidate.onChainStatsSeq
-    if (found.onChainStatsCleared === 'unauthorized') {
-      clearOnChainTrustFields(candidate)
-      return candidate
-    }
-    const sameContract = peerSellerContract(found) === peerSellerContract(mergedFound)
-    if (sameContract && typeof found.onChainStatsFetchedAt !== 'number') {
-      if (typeof mergedFound.onChainStatsFetchedAt === 'number') {
-        copyOnChainSnapshot(candidate, mergedFound)
-        copyOnChainVerdicts(candidate, mergedFound)
-        if (
-          candidate.verificationResults === undefined
-          && mergedFound.verificationResults !== undefined
-          && externalVerificationClaimsKey(found) === externalVerificationClaimsKey(mergedFound)
-        ) {
-          candidate.verificationResults = mergedFound.verificationResults
-        }
-        if (hasRawOnChainSignals(candidate)) {
-          applyTrustScore(candidate, this._now())
-        }
-      } else if (mergedFound.onChainWashFlagged === true) {
-        applyIncomingWashFlag(candidate, mergedFound)
-        applyTrustScore(candidate, this._now())
-      }
-    }
-    return candidate
-  }
-
-  private _mergeDiscoveredPeer(peer: PeerInfo, prev: PeerInfo | undefined, now: number): PeerInfo {
-    const settlementDisabled = this._isSettlementDisabled()
-    if (!prev) {
-      const nextPeer: PeerInfo = { ...peer }
-      mergeOnChainTrust(nextPeer, peer, undefined, now, this._latestOnChainState, settlementDisabled)
-      return nextPeer
-    }
-    const incomingMetadata = peer.metadata
-    const prevTimestamp = prev.metadata?.timestamp
-    const incomingTimestamp = incomingMetadata?.timestamp
-    if (
-      typeof prevTimestamp === 'number'
-      && Number.isFinite(prevTimestamp)
-      && typeof incomingTimestamp === 'number'
-      && Number.isFinite(incomingTimestamp)
-      && incomingTimestamp < prevTimestamp
-    ) {
-      return { ...prev }
-    }
-    const metadata = incomingMetadata || prev.metadata
-      ? { ...(prev.metadata ?? {}), ...(incomingMetadata ?? {}) } as PeerMetadata
-      : undefined
-    if (metadata && incomingMetadata) {
-      if (!incomingMetadata.sellerContract) delete metadata.sellerContract
-      if (!incomingMetadata.verifications) delete metadata.verifications
-    }
-    const mergedPeer: PeerInfo = {
-      ...prev,
-      ...peer,
-      ...(metadata ? { metadata } : {}),
-    }
-    if (peer.verificationResults === undefined && incomingMetadata) {
-      const prevClaimsKey = externalVerificationClaimsKey(prev)
-      const incomingClaimsKey = externalVerificationClaimsKey(peer)
-      if (incomingClaimsKey === null || incomingClaimsKey !== prevClaimsKey) {
-        delete mergedPeer.verificationResults
-      }
-    }
-    // The seller's announced catalog comes only from this scan: a seller
-    // that stopped advertising a service (for example after failed health
-    // checks) leaves these fields out, and the cached copy must not survive.
-    for (const field of PEER_CATALOG_FIELDS) {
-      if (peer[field] === undefined) delete mergedPeer[field]
-    }
-    if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) {
-      mergedPeer.lastReachedAt = prev.lastReachedAt
-    }
-    mergeOnChainTrust(mergedPeer, peer, prev, now, this._latestOnChainState, settlementDisabled)
-    return mergedPeer
-  }
-
-  private _replacePeers(incoming: PeerInfo[]): PeerInfo[] {
+  private _replacePeers(incoming: PeerInfo[]): void {
     const incomingById = new Map(incoming.map((p) => [p.peerId, p]))
     const prevById = new Map(this._cachedPeers.map((p) => [p.peerId, p]))
     const now = Date.now()
@@ -3608,10 +3217,30 @@ export class BuyerProxy {
     // For peers re-observed in this scan, preserve `lastReachedAt` from the
     // previous cache entry — the DHT announcement doesn't carry that field,
     // and losing it on each refresh would defeat the carry-forward tracking.
-    const merged: PeerInfo[] = incoming.map((peer) =>
-      this._mergeDiscoveredPeer(peer, prevById.get(peer.peerId), now),
-    )
-    const observed = merged.slice()
+    const merged: PeerInfo[] = incoming.map((peer) => {
+      const prev = prevById.get(peer.peerId)
+      if (!prev) return peer
+      const metadata = peer.metadata || prev.metadata
+        ? { ...(prev.metadata ?? {}), ...(peer.metadata ?? {}) } as PeerMetadata
+        : undefined
+      const mergedPeer: PeerInfo = {
+        ...prev,
+        ...peer,
+        ...(metadata ? { metadata } : {}),
+      }
+      // The seller's announced catalog comes only from this scan: a seller
+      // that stopped advertising a service (for example after failed health
+      // checks) leaves these fields out, and the cached copy must not survive.
+      for (const field of PEER_CATALOG_FIELDS) {
+        if (peer[field] === undefined) delete mergedPeer[field]
+      }
+      // Fresh observations are authoritative for discoveryAddress so a retired fallback endpoint is cleared.
+      if (peer.discoveryAddress === undefined) delete mergedPeer.discoveryAddress
+      if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) {
+        mergedPeer.lastReachedAt = prev.lastReachedAt
+      }
+      return mergedPeer
+    })
 
     // Carry forward previously known peers that are missing from this scan.
     // A missed DHT scan doesn't mean the peer is unavailable — it just wasn't
@@ -3624,11 +3253,6 @@ export class BuyerProxy {
       if (freshnessAnchor > 0 && now - freshnessAnchor < CARRY_FORWARD_TTL_MS) {
         merged.push({ ...prev })
       }
-    }
-
-    const retainedPeerIds = new Set<string>(merged.map((peer) => peer.peerId))
-    for (const peerId of this._latestOnChainState.keys()) {
-      if (!retainedPeerIds.has(peerId)) this._latestOnChainState.delete(peerId)
     }
 
     this._cachedPeers = merged
@@ -3644,7 +3268,6 @@ export class BuyerProxy {
     } else {
       this._schedulePeerStatePersist()
     }
-    return observed
   }
 
   private _peersStatePatch(): Record<string, unknown> {
@@ -3664,6 +3287,7 @@ export class BuyerProxy {
         peerId: p.peerId,
         displayName: p.displayName ?? null,
         publicAddress: p.publicAddress ?? null,
+        discoveryAddress: p.discoveryAddress ?? null,
         providers: p.providers,
         capabilities: p.capabilities ?? p.metadata?.capabilities ?? [],
         services,
@@ -3703,7 +3327,6 @@ export class BuyerProxy {
         onChainSybilRisk: p.onChainSybilRisk ?? null,
         onChainSybilFlags: p.onChainSybilFlags ?? null,
         onChainStatsFetchedAt: p.onChainStatsFetchedAt ?? null,
-        ...(typeof p.onChainStatsFetchedAt === 'number' ? { onChainStatsComplete: true } : {}),
         // Services with a live DIFF verdict on AntseedVerificationResults; their
         // effective reputation keeps 10%.
         onChainDiffServices: p.onChainDiffServices ?? null,
@@ -3997,7 +3620,8 @@ export class BuyerProxy {
       const peers = await this._discoverPeersFromNetwork()
       if (peers.length > 0) {
         this._consecutiveEmptyDiscoveries = 0
-        return this._replacePeers(peers)
+        this._replacePeers(peers)
+        return peers
       }
       this._consecutiveEmptyDiscoveries += 1
 
@@ -4007,18 +3631,12 @@ export class BuyerProxy {
       if (fallbackPeers.length > 0) {
         // Preserve stale cache as fallback when discovery transiently fails.
         log('Discovery returned 0 peers; preserving most-recent cached peers as fallback.')
-        return this._replacePeers(fallbackPeers)
+        this._replacePeers(fallbackPeers)
+        return fallbackPeers
       }
       return peers
     })().finally(() => {
       this._peerRefreshPromise = null
-      if (this._rpcRecoveryRefreshPending) {
-        this._rpcRecoveryRefreshPending = false
-        if (this._ownsListener && !this._stopped && this._needsTrustRefresh()) {
-          log('Chain RPC became reachable during discovery; running follow-up peer refresh')
-          void this._refreshPeersNow().catch(() => {})
-        }
-      }
     })
 
     return this._peerRefreshPromise
@@ -6249,9 +5867,8 @@ export class BuyerProxy {
       // own topic, which also picks up a seller that moved to a new address.
       const found = await this._node.findPeer(pinnedPeerId).catch(() => null)
       if (found) {
-        const [mergedFound] = this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)])
-        const resolvedFound = this._resolvePinnedLookupPeer(found, mergedFound)
-        discoveredPeers = [resolvedFound, ...discoveredPeers.filter((peer) => peer.peerId !== resolvedFound.peerId)]
+        this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)])
+        discoveredPeers = [found, ...discoveredPeers.filter((peer) => peer.peerId !== found.peerId)]
         ;({ candidatePeers: routingPeers, routePlanByPeerId: routingPlans } = selectPeers(discoveredPeers))
         pinnedDiscovered = true
       }
@@ -6643,7 +6260,7 @@ export class BuyerProxy {
     }
     const clientWantsStreaming = requestWantsStreaming(serializedReq.headers, serializedReq.body)
     let adaptResponse: ((response: SerializedHttpResponse) => ServiceApiResponseTransformResult) | null = null
-    let streamResponseAdapter: StreamingResponseAdapter | null = null
+    let streamResponseAdapter: ReturnType<typeof createStreamingAdapter> = null
     // The end of a reply that was not streamed, on either path: whether to ask
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
@@ -6864,11 +6481,27 @@ export class BuyerProxy {
       ...(teeBinding ? { channelBinding: teeBinding } : {}),
     }
     let streamedStatusCode = 0
+    let streamStarted = false
+    let advertisedStreamErrorTrailer = false
     // What the client got, read to tell whether it got a whole answer: only
     // when the adapter rewrites the stream, otherwise it is the seller's own.
     let clientTracker = null as SseStreamTracker | null
+    // For native streams, defer committing HTTP headers until the first non-empty payload byte
+    // (or clean empty completion) so pre-payload failures such as buyer-stream-limit can still
+    // return a structured HTTP error response instead of resetting the socket.
+    let pendingStreamHead: { statusCode: number; headers: Record<string, string>; at: number } | null = null
+    const flushStreamHead = (): void => {
+      if (!pendingStreamHead) return
+      const { statusCode, headers, at } = pendingStreamHead
+      pendingStreamHead = null
+      if (!res.headersSent && !res.writableEnded) {
+        traceFor(res)?.noteFirstByte(at)
+        res.writeHead(statusCode, headers)
+      }
+    }
     const writeToClient = (bytes: Uint8Array): void => {
       if (bytes.length === 0) return
+      flushStreamHead()
       res.write(Buffer.from(bytes))
       clientTracker?.feed(bytes)
     }
@@ -6881,10 +6514,10 @@ export class BuyerProxy {
         const response = await this._node.sendRequestStream(selectedPeer, requestForPeer, {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
             if (!metadata.streaming) return
+            streamStarted = true
             // The seller is answering: from here a slow answer is still an answer.
             sellerClock.stopDeadline()
             const at = Date.now()
-            traceFor(res)?.noteFirstByte(at)
             // A stream the upstream sent without a content type is read as SSE, as it is served.
             const tracker = new SseStreamTracker(streamContentType(startResponse.headers['content-type']))
             stream.start = { at, body: startResponse.body, tracker }
@@ -6902,8 +6535,28 @@ export class BuyerProxy {
             // omit it, which can cause the client's fetch body reader to not
             // detect end-of-stream properly.
             streamingHeaders['content-type'] = streamContentType(streamingHeaders['content-type'])
-            if (streamResponseAdapter) clientTracker = new SseStreamTracker(streamingHeaders['content-type'])
-            res.writeHead(adaptedStartResponse.statusCode, streamingHeaders)
+            if (streamResponseAdapter) {
+              if (
+                adaptedStartResponse.statusCode >= 200
+                && adaptedStartResponse.statusCode !== 204
+                && adaptedStartResponse.statusCode !== 304
+                && res.useChunkedEncodingByDefault !== false
+              ) {
+                for (const key of Object.keys(streamingHeaders)) {
+                  const lower = key.toLowerCase()
+                  if (lower === 'content-length' || lower === 'transfer-encoding' || lower === 'trailer') {
+                    delete streamingHeaders[key]
+                  }
+                }
+                streamingHeaders['trailer'] = STREAM_ERROR_TRAILER_HEADER
+                advertisedStreamErrorTrailer = true
+              }
+              clientTracker = new SseStreamTracker(streamingHeaders['content-type'])
+              traceFor(res)?.noteFirstByte(at)
+              res.writeHead(adaptedStartResponse.statusCode, streamingHeaders)
+            } else {
+              pendingStreamHead = { statusCode: adaptedStartResponse.statusCode, headers: streamingHeaders, at }
+            }
             writeToClient(adaptedStartResponse.body)
             tracker.feed(startResponse.body)
           },
@@ -6982,7 +6635,7 @@ export class BuyerProxy {
         // keeps the first terminal event and detects cutoffs). Native streams stay on the raw
         // classifier. Client cancellation prevents counting a cut-off or empty stream against
         // the seller, while an explicit upstream error still counts even after cancellation.
-        const adapterOutcome = streamedOk ? (streamResponseAdapter?.outcome?.() ?? null) : null
+        const adapterOutcome = streamedOk ? (streamResponseAdapter?.outcome() ?? null) : null
         // Do not penalize the seller when the raw stream positively answered with output the adapter cannot translate
         // (for example a hosted Responses tool call); clientTracker still reports incomplete-client-answer.
         const sellerStream = adapterOutcome !== null
@@ -7036,7 +6689,8 @@ export class BuyerProxy {
               streamed: true,
             })
           }
-          // Headers already sent to client, can't retry
+          // Flush staged headers if the stream completed cleanly with an empty body.
+          flushStreamHead()
           if (!res.writableEnded) {
             res.end()
           }
@@ -7126,6 +6780,7 @@ export class BuyerProxy {
         })
       }
     } catch (err) {
+      pendingStreamHead = null
       const latencyMs = Date.now() - startTime
       const timedOut = sellerClock.deadlineSignal.aborted && !requestSignal.aborted
       const message = timedOut
@@ -7175,23 +6830,68 @@ export class BuyerProxy {
       const hadSentHeaders = res.headersSent
       if (hadSentHeaders) {
         // Headers already sent (streaming), can't retry
-        if (!res.writableEnded) {
-          // No final chunk came, so a translated stream has not ended in the client's protocol yet. The adapter
-          // ends it: as cut off, unless the answer had already finished.
-          const ending = streamResponseAdapter?.adaptChunk({ requestId: requestForPeer.requestId, data: new Uint8Array(0), done: true }) ?? []
-          for (const chunk of ending) {
-            writeToClient(chunk.data)
-          }
-          res.end()
-        }
+        const hitBufferLimit = faultCode === 'buyer-stream-limit'
+        // No final chunk came, so a translated stream has not ended in the client's protocol yet.
+        // A local buffer-limit trip reports that failure explicitly; other faults end as cut off unless already finished.
+        const ending = !res.writableEnded
+          ? (hitBufferLimit
+            ? (streamResponseAdapter?.failStream(
+              requestForPeer.requestId,
+              'Response exceeded local stream buffer limit',
+              'buyer_stream_limit',
+            ) ?? [])
+            : (streamResponseAdapter?.adaptChunk({ requestId: requestForPeer.requestId, data: new Uint8Array(0), done: true }) ?? []))
+          : []
         // A transport fault after the adapter already delivered a terminal answer (`completed`,
         // `incomplete`, or `no_answer`) did not interrupt what the client received: skip
         // transport-failure bookkeeping and judge the outcome the adapter delivered. Usage and
         // speed telemetry are omitted for this narrow post-terminal reset (billing still reads
         // the seller's raw stream in the node).
         const adapterOutcome = fault !== 'buyer' && streamedStatusCode > 0 && streamedStatusCode < 300
-          ? (streamResponseAdapter?.outcome?.() ?? null)
+          ? (streamResponseAdapter?.outcome() ?? null)
           : null
+        const alreadyFinishedAnswer = adapterOutcome === 'completed'
+          || adapterOutcome === 'incomplete'
+          || adapterOutcome === 'no_answer'
+        if (!res.writableEnded) {
+          // Mark interruptions before ending/destroying so the ServerResponse 'close' handler
+          // cannot race ahead as a clean 200 success or client cancel.
+          if (!alreadyFinishedAnswer) {
+            const trace = traceFor(res)
+            if (trace && trace.interrupted === null) {
+              trace.interrupted = fault === 'buyer' ? 'buyer' : 'seller'
+            }
+          }
+          if (hitBufferLimit && !ending.some((chunk) => chunk.data.length > 0)) {
+            // Native streams (and adapters that already closed) have no in-band failure signal
+            // once HTTP 200 headers are sent: abort the HTTP transfer instead of terminating
+            // cleanly with a chunked EOF.
+            res.destroy()
+          } else {
+            for (const chunk of ending) {
+              writeToClient(chunk.data)
+            }
+            if (!alreadyFinishedAnswer && advertisedStreamErrorTrailer && res.chunkedEncoding !== false && typeof res.addTrailers === 'function') {
+              const trailerCode = hitBufferLimit
+                ? 'buyer_stream_limit'
+                : (fault === 'buyer'
+                  ? (faultCode ? faultCode.replace(/-/g, '_') : 'buyer_stream_error')
+                  : 'upstream_stream_interrupted')
+              const trailerMessage = hitBufferLimit
+                ? 'Response exceeded local stream buffer limit'
+                : message
+              try {
+                res.addTrailers({
+                  [STREAM_ERROR_CODE_TRAILER]: sanitizeStreamErrorTrailerValue(trailerCode, 'upstream_stream_interrupted'),
+                  [STREAM_ERROR_MESSAGE_TRAILER]: sanitizeStreamErrorTrailerValue(trailerMessage, 'Upstream stream failed'),
+                })
+              } catch {
+                // Best-effort: only chunked HTTP/1.1 transports support trailing headers.
+              }
+            }
+            res.end()
+          }
+        }
         if (adapterOutcome === 'completed' || adapterOutcome === 'incomplete') {
           const clientSummary = clientTracker?.finish() ?? null
           return completedStreamDispatch(
@@ -7222,45 +6922,51 @@ export class BuyerProxy {
           : { done: true, outcome: 'seller-interrupted', reason: 'stream-error' }
       }
 
-      if (fault === 'buyer') {
-        const buyerResponse = adaptBuyerFaultErrorResponse({
-          requestId: requestForPeer.requestId,
-          statusCode: buyerFaultStatusCode(faultCode),
-          headers: {
-            'content-type': 'application/json',
-            [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer',
-          },
-          body: Buffer.from(JSON.stringify({
-            error: {
-              type: 'buyer_request_failed',
-              code: faultCode ?? 'buyer_request_failed',
-              message,
+      const failureResponse = fault === 'buyer'
+        ? adaptBuyerFaultErrorResponse({
+            requestId: requestForPeer.requestId,
+            statusCode: buyerFaultStatusCode(faultCode),
+            headers: {
+              'content-type': 'application/json',
+              [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer',
             },
-          })),
-        }, requestProtocol)
-        return {
-          done: false,
-          statusCode: buyerResponse.statusCode,
-          responseBody: Buffer.from(buyerResponse.body),
-          responseHeaders: buyerResponse.headers,
-          errorMessage: message,
+            body: Buffer.from(JSON.stringify({
+              error: {
+                type: 'buyer_request_failed',
+                code: faultCode ?? 'buyer_request_failed',
+                message,
+              },
+            })),
+          }, requestProtocol)
+        : adaptPeerResponse({
+            requestId: requestForPeer.requestId,
+            statusCode: 502,
+            headers: { 'content-type': 'text/plain' },
+            body: Buffer.from(message),
+          })
+      const failureResult = dispatchFailure(
+        failureResponse.statusCode,
+        failureResponse.headers,
+        failureResponse.body,
+        fault === 'buyer'
+          ? { errorMessage: message, buyerFault: true }
+          : { errorMessage: message, timedOut },
+      )
+
+      // Once the seller started streaming, never fall back to another seller even if native
+      // HTTP headers were still staged waiting for the first payload byte.
+      if (streamStarted) {
+        const trace = traceFor(res)
+        if (trace && trace.interrupted === null) {
+          trace.interrupted = fault === 'buyer' ? 'buyer' : 'seller'
         }
+        writeDispatchFailure(res, failureResult)
+        return fault === 'buyer'
+          ? { done: true, outcome: 'buyer-interrupted' }
+          : { done: true, outcome: 'seller-interrupted', reason: 'stream-error' }
       }
 
-      const peerResponse = adaptPeerResponse({
-        requestId: requestForPeer.requestId,
-        statusCode: 502,
-        headers: { 'content-type': 'text/plain' },
-        body: Buffer.from(message),
-      })
-      return {
-        done: false,
-        statusCode: peerResponse.statusCode,
-        responseBody: Buffer.from(peerResponse.body),
-        responseHeaders: peerResponse.headers,
-        errorMessage: message,
-        timedOut,
-      }
+      return failureResult
     } finally {
       sellerClock.stopDeadline()
       const remaining = (this._inFlightBySeller.get(sellerKey) ?? 1) - 1

@@ -1,7 +1,6 @@
 // Main facade
 export {
   AntseedNode,
-  ON_CHAIN_STATS_TTL_MS,
   type NodeConfig,
   type NodePaymentsConfig,
   type NodeRelayerConfig,
@@ -239,14 +238,24 @@ export {
 } from './discovery/github-verification.js';
 export {
   collectPeerVerificationLinks,
-  externalVerificationClaimsKey,
   isGithubName,
   isGithubRepository,
   type PeerVerificationLink,
 } from './discovery/verification-links.js';
 export { MetadataServer, type MetadataServerConfig } from './discovery/metadata-server.js';
 export { parseVerifierCapabilities, normalizeAdvertisedVerifierIds, advertisesTeeSupport } from './discovery/verifier-capabilities.js';
-export { parsePublicAddress, MAX_PUBLIC_ADDRESS_LENGTH, type ParsedPublicAddress } from './discovery/public-address.js';
+export { parsePublicAddress, formatPublicAddress, unwrapBracketedHost, MAX_PUBLIC_ADDRESS_LENGTH, type ParsedPublicAddress } from './discovery/public-address.js';
+export {
+  BlockedAddressError,
+  isBlockedHost,
+  isForbiddenIp,
+  isPrivateDiscoveryNetwork,
+  assertPublicDialAddress,
+  createGuardedLookup,
+  guardedLookup,
+  selectDialLookup,
+  type DialAddressLookup,
+} from './discovery/address-guard.js';
 export { sanitizePeerDisplayName } from './discovery/display-name.js';
 export {
   SELLER_SELF_HEALTH_FAILING_CODE,
@@ -521,8 +530,7 @@ export { ANTSEED_ATTEST_PATH, ANTSEED_CHANNEL_BINDING_HEADER, ANTSEED_PROVIDER_C
 // Reputation
 export { UptimeTracker } from './reputation/uptime-tracker.js';
 export {
-  applyTrustScore, clearOnChainTrustFields, computeTrustScore, copyOnChainSnapshot, copyOnChainVerdicts,
-  historyCurve, peerSellerContract, trustScore, shareCurve, SHARE_CURVE_RANGE,
+  computeTrustScore, historyCurve, trustScore, shareCurve, SHARE_CURVE_RANGE,
   TRUST_FULL_SHARE_BPS, TRUST_HISTORY_CHANNEL_TARGET, TRUST_HISTORY_VOLUME_USDC_MICROS_TARGET, TRUST_IDENTITY_BONUS, TRUST_WEIGHTS, TRUST_FREE_MODELS_BONUS,
   type TrustBreakdown,
 } from './reputation/trust-score.js';

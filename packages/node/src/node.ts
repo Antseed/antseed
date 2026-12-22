@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { IDENTITY_HISTORY_TTL_MS, IdentityHistoryCollector } from './reputation/identity-history.js';
-import { applyTrustScore, clearOnChainTrustFields, peerSellerContract } from './reputation/trust-score.js';
+import { computeTrustScore } from './reputation/trust-score.js';
 import { TrustSignalsClient, type TrustSignals } from './payments/evm/trust-signals-client.js';
 import { VerificationSignalsClient, type ServiceVerdicts } from './payments/evm/verification-signals-client.js';
 import { VERIFICATION_STATUS_STALE_MAX_MS, verificationServiceKey } from './reputation/model-reputation.js';
@@ -46,7 +46,6 @@ import type { PeerVerifications, ServiceHealth } from "./discovery/peer-metadata
 import { mergeProviderAnnouncements, serviceHealthOf } from "./discovery/peer-metadata.js";
 import { verifyPeerMetadataDomains } from "./discovery/domain-verification.js";
 import { verifyPeerMetadataGithub } from "./discovery/github-verification.js";
-import { externalVerificationClaimsKey } from "./discovery/verification-links.js";
 import { normalizePeerId } from "./discovery/verification-utils.js";
 import {
   PeerLookup,
@@ -86,6 +85,13 @@ import type { Router } from "./interfaces/buyer-router.js";
 import type { Prover } from "./interfaces/plugin.js";
 import { NatTraversal } from "./p2p/nat-traversal.js";
 import { getOrOpenOutboundConnection } from "./p2p/outbound-connection.js";
+import {
+  bindPeerMux,
+  muxMatchesConnection,
+  muxOwnedByClosingConnection,
+  paymentMuxOwnedByConnection,
+  retryOnConnectionNotOpen,
+} from "./p2p/mux-binding.js";
 import { signUtf8 } from "./p2p/identity.js";
 import {
   BalanceManager,
@@ -113,13 +119,14 @@ import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from "./colony-poo
 import { ColonyPoolClient } from "./payments/evm/colony-pool-client.js";
 import { endedColonyPool, settleEndedChannelHeld } from "./colony-pool/held-release.js";
 import { formatRpcErrorForLog } from "./payments/rpc-error-log.js";
-import { parsePublicAddress } from "./discovery/public-address.js";
+import { formatPublicAddress, parsePublicAddress } from "./discovery/public-address.js";
+import { isBlockedHost, isPrivateDiscoveryNetwork } from "./discovery/address-guard.js";
 import { MAX_PEER_CAPABILITIES } from "./discovery/metadata-validator.js";
 import { sanitizePeerDisplayName } from "./discovery/display-name.js";
 import { BuyerPaymentManager, type BuyerPaymentConfig } from "./payments/buyer-payment-manager.js";
 import { BuyerPaymentNegotiator } from "./payments/buyer-payment-negotiator.js";
 import { RpcHealthMonitor, type RpcHealthStatus } from "./payments/rpc-health.js";
-import { SellerAddressResolver, SellerAuthorizationError } from "./discovery/seller-address-resolver.js";
+import { SellerAddressResolver } from "./discovery/seller-address-resolver.js";
 import { SellerPoolsClient } from "./payments/evm/seller-pools-client.js";
 import { FreeTierStakeResolver } from "./payments/free-tier-stake-resolver.js";
 import { encodeFreeTierDelegationsHeader, type FreeTierDelegation } from "./payments/free-tier-delegation.js";
@@ -146,6 +153,14 @@ import {
   DEFAULT_BUYER_IDENTITY,
   isValidBuyerIdentityName,
 } from "./buyer-identity-context.js";
+
+/** Store the trust score on the peer; leaves the fields untouched when the peer is unscored. */
+function applyTrust(peer: PeerInfo): void {
+  const trust = computeTrustScore(peer);
+  if (!trust) return;
+  peer.trust = trust;
+  peer.onChainReputationScore = trust.score;
+}
 
 /** How long an on-chain trust read of a peer is reused before it is read again. */
 export const ON_CHAIN_STATS_TTL_MS = 120_000;
@@ -180,6 +195,10 @@ function advertisedVerificationKeys(p: PeerInfo): string[] {
   return [...keys].sort();
 }
 
+function sellerContractOf(p: PeerInfo): string | null {
+  return p.metadata?.sellerContract?.toLowerCase().replace(/^0x/, '') ?? null;
+}
+
 /** Copy one batched trust read onto a peer. */
 function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): void {
   p.onChainAgentId = read.agentId;
@@ -197,29 +216,7 @@ function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): 
   if (read.washFlagged !== undefined) p.onChainWashFlagged = read.washFlagged;
   if (read.washShareBps !== undefined) p.onChainWashShareBps = read.washShareBps;
   p.onChainStatsFetchedAt = fetchedAt;
-  delete p.onChainStatsCleared;
 }
-
-type WashVerdict = { shareBps?: number };
-
-/** Apply a confirmed wash-trading verdict onto a peer. */
-function applyConfirmedWashFlag(p: PeerInfo, wash: WashVerdict): void {
-  p.onChainWashFlagged = true;
-  if (wash.shareBps !== undefined) p.onChainWashShareBps = wash.shareBps;
-}
-
-type OnChainStatsCacheBase = { sellerContract: string | null; seq: number };
-type OnChainStatsCacheEntry = OnChainStatsCacheBase & (
-  | { kind: 'snapshot'; signals: TrustSignals; fetchedAt: number }
-  | { kind: 'unregistered'; fetchedAt: number; washFlagged?: WashVerdict }
-  | { kind: 'wash-only'; washFlagged: WashVerdict }
-);
-
-type ExternalVerificationInFlight = {
-  target: PeerInfo;
-  promise: Promise<PeerVerificationResults | null>;
-  resolve: (results: PeerVerificationResults | null) => void;
-};
 
 export type { Provider, ProviderStreamCallbacks };
 export type { Router };
@@ -475,6 +472,8 @@ export interface NodeConfig {
   colonyPoolAllowedTeamIds?: string[];
   /** Allow private/loopback IPs in DHT lookups. Default: false. Set true for local testing. */
   allowPrivateIPs?: boolean;
+  /** Allow dialing and fetching metadata from private/loopback/link-local addresses. Default: false. */
+  allowPrivateAddresses?: boolean;
   /** Use only the provided bootstrapNodes and skip the official public DHT nodes. Default: false.
    *  Set true for isolated local testing where official nodes must not be contacted. */
   noOfficialBootstrap?: boolean;
@@ -660,6 +659,7 @@ export class AntseedNode extends EventEmitter {
   private _advertisingPausedReason: string | null = null;
   private _peerLookup: PeerLookup | null = null;
   private _muxes = new Map<PeerId, ProxyMux>();
+  private _muxConnections = new WeakMap<object, PeerConnection>();
   private _decoders = new Map<PeerId, FrameDecoder>();
   private _keepalives = new Map<PeerId, KeepaliveManager>();
   /** Seller side: closes buyer connections left idle with nothing open on them. */
@@ -750,13 +750,7 @@ export class AntseedNode extends EventEmitter {
    * than on the objects; peers read within ON_CHAIN_STATS_TTL_MS skip both
    * the seller-address resolution and the chain read.
    */
-  private _onChainStatsCache = new Map<PeerId, OnChainStatsCacheEntry>();
-  /** Monotonic per-process sequence assigned when starting an on-chain trust read. */
-  private _nextOnChainReadSeq = 0;
-  /** Latest authoritative on-chain trust read sequence committed per peer. */
-  private _latestCommittedReadSeq = new Map<PeerId, number>();
-  /** Latest signed `metadata.timestamp` observed per peer, to ignore superseded async updates. */
-  private _latestPeerAnnouncementTs = new Map<PeerId, number>();
+  private _onChainStatsCache = new Map<PeerId, { signals: TrustSignals | null; fetchedAt: number; sellerContract: string | null }>();
   /** Serializes non-blocking external claim verification for discovered peers. */
   private _externalVerificationChain: Promise<void> = Promise.resolve();
   private _identityHistoryCollector: IdentityHistoryCollector | undefined;
@@ -765,7 +759,7 @@ export class AntseedNode extends EventEmitter {
     checkedAtMs: number;
     results: PeerVerificationResults;
   }>();
-  private _externalVerificationInFlight = new Map<string, ExternalVerificationInFlight>();
+  private _externalVerificationInFlight = new Set<string>();
 
   constructor(config: NodeConfig) {
     super();
@@ -1166,12 +1160,6 @@ export class AntseedNode extends EventEmitter {
     this._verificationSignalsClient = null;
     this._verificationStatusCache.clear();
     this._onChainStatsCache.clear();
-    this._latestCommittedReadSeq.clear();
-    this._latestPeerAnnouncementTs.clear();
-    for (const entry of this._externalVerificationInFlight.values()) {
-      entry.resolve(null);
-    }
-    this._externalVerificationInFlight.clear();
     this._pendingPartialEnrichment.clear();
     this._identityClient = null;
     this._sellerAddressResolver = null;
@@ -1285,13 +1273,7 @@ export class AntseedNode extends EventEmitter {
       return;
     }
     const wasEmpty = this._pendingPartialEnrichment.size === 0;
-    for (const peer of peers) {
-      this._recordPeerAnnouncementTs(peer);
-      if (!this._isSupersededAnnouncement(peer)) {
-        this._pendingPartialEnrichment.set(peer.peerId, peer);
-      }
-    }
-    if (this._pendingPartialEnrichment.size === 0) return;
+    for (const peer of peers) this._pendingPartialEnrichment.set(peer.peerId, peer);
     // A pass is already queued and will pick these peers up with the rest.
     if (!wasEmpty) return;
     this._partialPeerEnrichmentChain = this._partialPeerEnrichmentChain.then(async () => {
@@ -1300,22 +1282,11 @@ export class AntseedNode extends EventEmitter {
       if (!this._started || !this._trustSignalsClient || peersToEnrich.length === 0) {
         return;
       }
-      const activePeers = peersToEnrich.filter((peer) => !this._isSupersededAnnouncement(peer));
-      if (activePeers.length === 0) {
-        return;
-      }
-      await this._enrichPeersWithOnChainStats(activePeers);
+      await this._enrichPeersWithOnChainStats(peersToEnrich);
       if (!this._started) {
         return;
       }
-      const enriched = activePeers.filter((peer) =>
-        !this._isSupersededAnnouncement(peer)
-        && (
-          typeof peer.onChainStatsFetchedAt === "number"
-          || typeof peer.onChainReputationScore === "number"
-          || peer.onChainStatsCleared !== undefined
-        ),
-      );
+      const enriched = peersToEnrich.filter((peer) => typeof peer.onChainStatsFetchedAt === "number");
       if (enriched.length === 0) {
         return;
       }
@@ -1326,93 +1297,57 @@ export class AntseedNode extends EventEmitter {
     });
   }
 
-  private _getFreshExternalVerification(
-    peerId: PeerId,
-    claimsKey: string,
-    nowMs: number,
-  ): PeerVerificationResults | undefined {
-    const cached = this._externalVerificationCache.get(peerId);
-    if (
-      cached
-      && cached.claimsKey === claimsKey
-      && nowMs - cached.checkedAtMs < EXTERNAL_VERIFICATION_RESULT_TTL_MS
-    ) {
-      return cached.results;
-    }
-    return undefined;
-  }
-
   private _attachCachedExternalVerificationResults(peers: PeerInfo[]): void {
     const nowMs = Date.now();
     for (const peer of peers) {
-      const claimsKey = externalVerificationClaimsKey(peer);
+      const claimsKey = this._externalVerificationClaimsKey(peer);
       if (!claimsKey) continue;
-      const results = this._getFreshExternalVerification(peer.peerId, claimsKey, nowMs);
-      if (results) {
-        peer.verificationResults = results;
-        if (!this._trustSignalsClient) {
-          applyTrustScore(peer);
-        }
+      const cached = this._externalVerificationCache.get(peer.peerId);
+      if (
+        cached
+        && cached.claimsKey === claimsKey
+        && nowMs - cached.checkedAtMs < EXTERNAL_VERIFICATION_RESULT_TTL_MS
+      ) {
+        peer.verificationResults = cached.results;
       }
-    }
-  }
-
-  private _updateInFlightVerificationTarget(
-    inFlight: ExternalVerificationInFlight,
-    peer: PeerInfo,
-    strictlyNewer = false,
-  ): void {
-    const incomingTs = peer.metadata?.timestamp;
-    const existingTs = inFlight.target.metadata?.timestamp;
-    if (typeof incomingTs !== 'number' || !Number.isFinite(incomingTs)) return;
-    if (typeof existingTs !== 'number' || !Number.isFinite(existingTs)) {
-      inFlight.target = peer;
-      return;
-    }
-    if (strictlyNewer ? incomingTs > existingTs : incomingTs >= existingTs) {
-      inFlight.target = peer;
     }
   }
 
   private _queueExternalVerification(peers: PeerInfo[]): void {
-    const queued: Array<{ peer: PeerInfo; cacheKey: string; entry: ExternalVerificationInFlight }> = [];
+    const queued: PeerInfo[] = [];
     const nowMs = Date.now();
     for (const peer of peers) {
-      this._recordPeerAnnouncementTs(peer);
-      if (this._isSupersededAnnouncement(peer)) continue;
       if (this._externalVerificationInFlight.size >= 512) break;
-      const claimsKey = externalVerificationClaimsKey(peer);
+      const claimsKey = this._externalVerificationClaimsKey(peer);
       if (!claimsKey) continue;
       const cacheKey = `${peer.peerId}:${claimsKey}`;
-      const existing = this._externalVerificationInFlight.get(cacheKey);
-      if (existing) {
-        this._updateInFlightVerificationTarget(existing, peer);
+      if (this._externalVerificationInFlight.has(cacheKey)) continue;
+      const cached = this._externalVerificationCache.get(peer.peerId);
+      if (
+        cached
+        && cached.claimsKey === claimsKey
+        && nowMs - cached.checkedAtMs < EXTERNAL_VERIFICATION_RESULT_TTL_MS
+      ) {
         continue;
       }
-      if (this._getFreshExternalVerification(peer.peerId, claimsKey, nowMs)) {
-        continue;
-      }
-      let resolve!: (results: PeerVerificationResults | null) => void;
-      const promise = new Promise<PeerVerificationResults | null>((r) => { resolve = r; });
-      const entry: ExternalVerificationInFlight = { target: peer, promise, resolve };
-      this._externalVerificationInFlight.set(cacheKey, entry);
-      queued.push({ peer, cacheKey, entry });
+      this._externalVerificationInFlight.add(cacheKey);
+      queued.push(peer);
     }
     if (queued.length === 0) return;
 
     this._externalVerificationChain = this._externalVerificationChain.then(async () => {
       if (!this._started) return;
-      const verifiedPeers = await this._verifyExternalClaimsForPeers(queued.map((item) => item.peer));
+      const verifiedPeers = await this._verifyExternalClaimsForPeers(queued);
       if (!this._started || verifiedPeers.length === 0) return;
       debugLog(`[Node] External verification emitted ${verifiedPeers.length} peer update(s)`);
       this.emit("peers:discovered", verifiedPeers);
     }).catch((err) => {
       debugWarn(`[Node] External verification failed: ${err instanceof Error ? err.message : err}`);
     }).finally(() => {
-      for (const { cacheKey, entry } of queued) {
-        entry.resolve(null);
-        if (this._externalVerificationInFlight.get(cacheKey) === entry) {
-          this._externalVerificationInFlight.delete(cacheKey);
+      for (const peer of queued) {
+        const claimsKey = this._externalVerificationClaimsKey(peer);
+        if (claimsKey) {
+          this._externalVerificationInFlight.delete(`${peer.peerId}:${claimsKey}`);
         }
       }
     });
@@ -1426,7 +1361,7 @@ export class AntseedNode extends EventEmitter {
       for (;;) {
         const peer = queue.shift();
         if (!peer) return;
-        const verified = await this._verifyExternalClaimsForPeer(peer, true);
+        const verified = await this._verifyExternalClaimsForPeer(peer);
         if (verified) {
           verifiedPeers.push(verified);
         }
@@ -1436,28 +1371,10 @@ export class AntseedNode extends EventEmitter {
     return verifiedPeers;
   }
 
-  private async _verifyExternalClaimsForPeer(peer: PeerInfo, fromQueue = false): Promise<PeerInfo | null> {
-    this._recordPeerAnnouncementTs(peer);
+  private async _verifyExternalClaimsForPeer(peer: PeerInfo): Promise<PeerInfo | null> {
     const metadata = peer.metadata;
-    const claimsKey = externalVerificationClaimsKey(peer);
+    const claimsKey = this._externalVerificationClaimsKey(peer);
     if (!metadata || !claimsKey) return null;
-    const cacheKey = `${peer.peerId}:${claimsKey}`;
-    const existingInFlight = this._externalVerificationInFlight.get(cacheKey);
-
-    if (!fromQueue && existingInFlight) {
-      this._updateInFlightVerificationTarget(existingInFlight, peer, true);
-      const results = await existingInFlight.promise;
-      if (!results || this._isSupersededAnnouncement(peer)) return null;
-      peer.verificationResults = results;
-      this._applyTrustAfterExternalVerification(peer);
-      return peer;
-    }
-
-    const initialTarget = fromQueue ? (existingInFlight?.target ?? peer) : peer;
-    if (this._isSupersededAnnouncement(initialTarget)) {
-      if (fromQueue) existingInFlight?.resolve(null);
-      return null;
-    }
 
     try {
       const [domains, github] = await Promise.all([
@@ -1474,129 +1391,32 @@ export class AntseedNode extends EventEmitter {
       };
       this._identityHistoryCollector ??= new IdentityHistoryCollector();
       results.identityHistory = await this._identityHistoryCollector.collect(results);
-      const inFlight = this._externalVerificationInFlight.get(cacheKey);
-      const target = fromQueue ? (inFlight?.target ?? peer) : peer;
-      if (this._isSupersededAnnouncement(target)) {
-        if (fromQueue) inFlight?.resolve(null);
-        return null;
-      }
       if (this._externalVerificationCache.size >= 512) {
         this._externalVerificationCache.delete(this._externalVerificationCache.keys().next().value!);
       }
-      this._externalVerificationCache.set(target.peerId, {
+      this._externalVerificationCache.set(peer.peerId, {
         claimsKey,
         checkedAtMs,
         results,
       });
-      target.verificationResults = results;
-      this._applyTrustAfterExternalVerification(target);
-      if (fromQueue) {
-        inFlight?.resolve(results);
-      } else if (inFlight) {
-        if (inFlight.target !== target && !this._isSupersededAnnouncement(inFlight.target)) {
-          inFlight.target.verificationResults = results;
-          this._applyTrustAfterExternalVerification(inFlight.target);
-        }
-        inFlight.resolve(results);
-      }
-      return target;
+      peer.verificationResults = results;
+      applyTrust(peer);
+      return peer;
     } catch (err) {
-      if (fromQueue) this._externalVerificationInFlight.get(cacheKey)?.resolve(null);
       debugWarn(`[Node] External verification failed for ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
       return null;
     }
   }
 
-  private _recordPeerAnnouncementTs(peer: PeerInfo): void {
-    const ts = peer.metadata?.timestamp;
-    if (typeof ts !== 'number' || !Number.isFinite(ts)) return;
-    const prev = this._latestPeerAnnouncementTs.get(peer.peerId);
-    if (prev !== undefined && ts <= prev) return;
-    if (prev === undefined && this._latestPeerAnnouncementTs.size >= ON_CHAIN_STATS_CACHE_MAX_ENTRIES) {
-      const oldest = this._latestPeerAnnouncementTs.keys().next().value;
-      if (oldest !== undefined) this._latestPeerAnnouncementTs.delete(oldest);
-    }
-    this._latestPeerAnnouncementTs.set(peer.peerId, ts);
-  }
-
-  private _isSupersededAnnouncement(peer: PeerInfo): boolean {
-    const ts = peer.metadata?.timestamp;
-    if (typeof ts !== 'number' || !Number.isFinite(ts)) return false;
-    const latest = this._latestPeerAnnouncementTs.get(peer.peerId);
-    return latest !== undefined && ts < latest;
-  }
-
-  private _recordCommittedReadSeq(peerId: PeerId, readSeq: number): void {
-    const prev = this._latestCommittedReadSeq.get(peerId);
-    if (prev !== undefined && readSeq <= prev) return;
-    if (prev === undefined && this._latestCommittedReadSeq.size >= ON_CHAIN_STATS_CACHE_MAX_ENTRIES) {
-      const oldest = this._latestCommittedReadSeq.keys().next().value;
-      if (oldest !== undefined) this._latestCommittedReadSeq.delete(oldest);
-    }
-    this._latestCommittedReadSeq.set(peerId, readSeq);
-  }
-
-  /** True when trust/operator reads share the monitored settlement RPC rather than a custom readProvider. */
-  private _trustReadsUseMonitoredRpc(): boolean {
-    return !this._config.payments?.readProvider;
-  }
-
-  private _cachedOnChainStatsForPeer(peer: PeerInfo): OnChainStatsCacheEntry | undefined {
-    const cached = this._onChainStatsCache.get(peer.peerId);
-    return cached && cached.sellerContract === peerSellerContract(peer) ? cached : undefined;
-  }
-
-  private _applyVerificationStatusFields(
-    peer: PeerInfo,
-    services: readonly string[],
-    entry: { diffServices: string[]; sameServices: string[]; agent?: ServiceVerdicts['agent']; fetchedAt: number },
-  ): void {
-    peer.onChainDiffServices = entry.diffServices.filter((service) => services.includes(service));
-    peer.onChainSameServices = entry.sameServices.filter((service) => services.includes(service));
-    if (entry.agent) peer.onChainVerificationStatus = { ...entry.agent };
-    else delete peer.onChainVerificationStatus;
-    peer.onChainVerificationFetchedAt = entry.fetchedAt;
-  }
-
-  private _applyCachedVerificationStatusForAgent(peer: PeerInfo, nowMs = Date.now()): void {
-    const agentId = peer.onChainAgentId;
-    if (typeof agentId !== 'number' || !Number.isSafeInteger(agentId) || agentId <= 0) return;
-    const entry = this._verificationStatusCache.get(agentId);
-    if (!entry || nowMs - entry.fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS) return;
-    this._applyVerificationStatusFields(peer, advertisedVerificationKeys(peer), entry);
-  }
-
-  /**
-   * Recompute trust after external claim verification completes. When on-chain
-   * trust reads are enabled, only score once this peer has a confirmed on-chain
-   * outcome (complete stats, confirmed wash verdict, or confirmed unregistered),
-   * so an RPC outage or slower chain read never produces a partial identity+free-model score.
-   */
-  private _applyTrustAfterExternalVerification(peer: PeerInfo): void {
-    if (peer.onChainStatsCleared === 'unauthorized') return;
-    if (!this._trustSignalsClient || typeof peer.onChainStatsFetchedAt === 'number') {
-      if (typeof peer.onChainVerificationFetchedAt !== 'number') {
-        this._applyCachedVerificationStatusForAgent(peer);
-      }
-      applyTrustScore(peer);
-      return;
-    }
-    const cached = this._cachedOnChainStatsForPeer(peer);
-    if (!cached) return;
-    if (cached.kind === 'snapshot') {
-      applyTrustSignals(peer, cached.signals, cached.fetchedAt);
-      this._applyCachedVerificationStatusForAgent(peer);
-      peer.onChainStatsSeq = cached.seq;
-      applyTrustScore(peer);
-    } else if (cached.kind === 'wash-only') {
-      applyConfirmedWashFlag(peer, cached.washFlagged);
-      peer.onChainStatsSeq = cached.seq;
-      applyTrustScore(peer);
-    } else if (cached.washFlagged || Date.now() - cached.fetchedAt < ON_CHAIN_STATS_MISS_TTL_MS) {
-      if (cached.washFlagged) applyConfirmedWashFlag(peer, cached.washFlagged);
-      peer.onChainStatsSeq = cached.seq;
-      applyTrustScore(peer);
-    }
+  private _externalVerificationClaimsKey(peer: PeerInfo): string | null {
+    const verifications = peer.metadata?.verifications;
+    const domainCount = verifications?.domains?.length ?? 0;
+    const githubCount = verifications?.github?.length ?? 0;
+    if (domainCount + githubCount === 0) return null;
+    return JSON.stringify({
+      domains: verifications?.domains ?? [],
+      github: verifications?.github ?? [],
+    });
   }
 
   /**
@@ -1642,7 +1462,7 @@ export class AntseedNode extends EventEmitter {
     );
     const peer = this._lookupResultToPeerInfo(best);
     this._attachCachedExternalVerificationResults([peer]);
-    if (options?.awaitExternalVerification && !peer.verificationResults && externalVerificationClaimsKey(peer)) {
+    if (options?.awaitExternalVerification && !peer.verificationResults && this._externalVerificationClaimsKey(peer)) {
       await this._verifyExternalClaimsForPeer(peer);
     } else {
       this._queueExternalVerification([peer]);
@@ -1665,7 +1485,6 @@ export class AntseedNode extends EventEmitter {
    * configured — callers can safely invoke this regardless.
    */
   private async _enrichPeersWithOnChainStats(peers: PeerInfo[]): Promise<void> {
-    for (const peer of peers) this._recordPeerAnnouncementTs(peer);
     await this._enrichPeersWithTrustSignals(peers);
     await this._enrichPeersWithVerificationStatus(peers);
   }
@@ -1684,7 +1503,6 @@ export class AntseedNode extends EventEmitter {
     const nowMs = Date.now();
     const targets: Array<{ peer: PeerInfo; agentId: number; services: string[] }> = [];
     for (const peer of peers) {
-      if (this._isSupersededAnnouncement(peer)) continue;
       const agentId = peer.onChainAgentId;
       if (typeof agentId !== 'number' || !Number.isSafeInteger(agentId) || agentId <= 0) continue;
       const services = advertisedVerificationKeys(peer);
@@ -1693,9 +1511,13 @@ export class AntseedNode extends EventEmitter {
     }
     if (targets.length === 0) return;
     const apply = (peer: PeerInfo, services: readonly string[], entry: { diffServices: string[]; sameServices: string[]; agent?: ServiceVerdicts['agent']; fetchedAt: number }): void => {
-      this._applyVerificationStatusFields(peer, services, entry);
+      peer.onChainDiffServices = entry.diffServices.filter((service) => services.includes(service));
+      peer.onChainSameServices = entry.sameServices.filter((service) => services.includes(service));
+      if (entry.agent) peer.onChainVerificationStatus = { ...entry.agent };
+      else delete peer.onChainVerificationStatus;
+      peer.onChainVerificationFetchedAt = entry.fetchedAt;
       // The trust score carries the verification multiplier: recompute it from its parts.
-      applyTrustScore(peer);
+      applyTrust(peer);
     };
     const stale = new Map<number, string[]>();
     for (const target of targets) {
@@ -1746,7 +1568,7 @@ export class AntseedNode extends EventEmitter {
         delete target.peer.onChainSameServices;
         delete target.peer.onChainVerificationStatus;
         delete target.peer.onChainVerificationFetchedAt;
-        applyTrustScore(target.peer);
+        applyTrust(target.peer);
         continue;
       }
       apply(target.peer, target.services, entry);
@@ -1762,181 +1584,76 @@ export class AntseedNode extends EventEmitter {
     const nowMs = Date.now();
     const peersWithCompleteStats = new Set<PeerInfo>();
     const toResolve: PeerInfo[] = [];
-    const monitoredRpc = this._trustReadsUseMonitoredRpc() ? this._rpcHealth : null;
-    let hadRpcFailure = false;
-
-    const applyResolved = (
-      p: PeerInfo,
-      entry: Extract<OnChainStatsCacheEntry, { kind: 'snapshot' | 'unregistered' }>,
-    ): void => {
-      if (entry.kind === 'snapshot') {
-        applyTrustSignals(p, entry.signals, entry.fetchedAt);
-      } else {
-        clearOnChainTrustFields(p);
-        p.onChainStatsCleared = 'unregistered';
-        if (entry.washFlagged) applyConfirmedWashFlag(p, entry.washFlagged);
-      }
-      p.onChainStatsSeq = entry.seq;
-      peersWithCompleteStats.add(p);
-    };
-
-    const restoreCachedSnapshot = (p: PeerInfo): void => {
-      const previous = this._cachedOnChainStatsForPeer(p);
-      if (!previous) return;
-      if (previous.kind === 'snapshot') {
-        applyResolved(p, previous);
-      } else if (previous.washFlagged) {
-        applyConfirmedWashFlag(p, previous.washFlagged);
-        p.onChainStatsSeq = previous.seq;
+    for (const p of peers) {
+      if (typeof p.onChainStatsFetchedAt === 'number' && nowMs - p.onChainStatsFetchedAt < ON_CHAIN_STATS_TTL_MS) {
         peersWithCompleteStats.add(p);
+        continue;
       }
-    };
-
-    const isStaleRead = (p: PeerInfo, readSeq: number): boolean =>
-      this._isSupersededAnnouncement(p) || (this._latestCommittedReadSeq.get(p.peerId) ?? 0) > readSeq;
-
-    try {
-      for (const p of peers) {
-        if (this._isSupersededAnnouncement(p)) continue;
-        if (typeof p.onChainStatsFetchedAt === 'number' && nowMs - p.onChainStatsFetchedAt < ON_CHAIN_STATS_TTL_MS) {
+      const cached = this._onChainStatsCache.get(p.peerId);
+      // A changed seller contract resolves to another address: read again.
+      const cacheTtlMs = cached?.signals ? ON_CHAIN_STATS_TTL_MS : ON_CHAIN_STATS_MISS_TTL_MS;
+      if (cached && cached.sellerContract === sellerContractOf(p) && nowMs - cached.fetchedAt < cacheTtlMs) {
+        if (cached.signals) {
+          applyTrustSignals(p, cached.signals, cached.fetchedAt);
           peersWithCompleteStats.add(p);
-          continue;
         }
-        const cached = this._cachedOnChainStatsForPeer(p);
-        // A changed seller contract resolves to another address: read again.
-        // Wash-only entries carry no complete snapshot so they always retry.
-        if (cached && cached.kind !== 'wash-only') {
-          const cacheTtlMs = cached.kind === 'snapshot' ? ON_CHAIN_STATS_TTL_MS : ON_CHAIN_STATS_MISS_TTL_MS;
-          if (nowMs - cached.fetchedAt < cacheTtlMs) {
-            applyResolved(p, cached);
-            continue;
-          }
-        }
-        toResolve.push(p);
+        continue;
       }
-      if (toResolve.length === 0) {
-        return;
-      }
-      if (monitoredRpc && !monitoredRpc.reachable) {
-        for (const p of toResolve) restoreCachedSnapshot(p);
-        return;
-      }
-      const toRead = toResolve.map((peer) => ({
-        peer,
-        readSeq: ++this._nextOnChainReadSeq,
-      }));
-      const stale: Array<{ peer: PeerInfo; address: string; readSeq: number }> = [];
-      // Resolving a seller contract's operator is an eth_call per peer (cached
-      // by the resolver), so they run one at a time.
-      for (const { peer: p, readSeq } of toRead) {
-        try {
-          const address = resolver
-            ? await resolver.resolveSellerAddress(p.peerId, p.metadata)
-            : peerIdToAddress(p.peerId);
-          if (isStaleRead(p, readSeq)) continue;
-          stale.push({ peer: p, address, readSeq });
-        } catch (err) {
-          if (isStaleRead(p, readSeq)) continue;
-          // Permanent peer-not-authorized is not an RPC outage and must not keep
-          // a cached snapshot from an earlier authorization.
-          if (err instanceof SellerAuthorizationError && err.code === 'peer-not-authorized') {
-            this._recordCommittedReadSeq(p.peerId, readSeq);
-            this._onChainStatsCache.delete(p.peerId);
-            clearOnChainTrustFields(p);
-            p.onChainStatsCleared = 'unauthorized';
-            p.onChainStatsSeq = readSeq;
-            continue;
-          }
-          hadRpcFailure = true;
-          restoreCachedSnapshot(p);
-        }
-      }
-      if (stale.length === 0) {
-        return;
-      }
-      let batch: Awaited<ReturnType<TrustSignalsClient['readWithMisses']>>;
-      try {
-        batch = await client.readWithMisses([...new Set(stale.map((entry) => entry.address))]);
-      } catch (err) {
-        debugWarn(`[Node] On-chain trust signal read failed: ${err instanceof Error ? err.message : err}`);
-        for (const { peer: p, readSeq } of stale) {
-          if (!isStaleRead(p, readSeq)) restoreCachedSnapshot(p);
-        }
-        hadRpcFailure = true;
-        return;
-      }
-      const { signals, unregistered, washFlagged } = batch;
-      const fetchedAt = Date.now();
-      this._pruneOnChainStatsCache(fetchedAt);
-      for (const { peer: p, address, readSeq } of stale) {
-        if (isStaleRead(p, readSeq)) continue;
-        const read = signals.get(address);
-        const flagged = washFlagged.get(address);
-        if (!read && !unregistered.has(address)) {
-          // The read failed or returned incomplete data: nothing is cached as
-          // fresh so the next pass retries it, and a previous snapshot is still shown.
-          hadRpcFailure = true;
-          restoreCachedSnapshot(p);
-          if (flagged) {
-            // A confirmed wash-trading verdict must take effect immediately even
-            // when other scoring reads failed, without refreshing the snapshot TTL.
-            applyConfirmedWashFlag(p, flagged);
-            p.onChainStatsSeq = readSeq;
-            this._recordCommittedReadSeq(p.peerId, readSeq);
-            const previous = this._cachedOnChainStatsForPeer(p);
-            if (previous?.kind === 'snapshot') {
-              this._onChainStatsCache.set(p.peerId, {
-                ...previous,
-                seq: readSeq,
-                signals: {
-                  ...previous.signals,
-                  washFlagged: true,
-                  ...(flagged.shareBps !== undefined ? { washShareBps: flagged.shareBps } : {}),
-                },
-              });
-            } else {
-              this._onChainStatsCache.set(p.peerId, {
-                kind: 'wash-only',
-                sellerContract: peerSellerContract(p),
-                seq: readSeq,
-                washFlagged: flagged,
-              });
-            }
-            peersWithCompleteStats.add(p);
-          }
-          continue;
-        }
-        const entry: Extract<OnChainStatsCacheEntry, { kind: 'snapshot' | 'unregistered' }> = read
-          ? {
-            kind: 'snapshot',
-            signals: read,
-            fetchedAt,
-            sellerContract: peerSellerContract(p),
-            seq: readSeq,
-          }
-          : {
-            kind: 'unregistered',
-            fetchedAt,
-            sellerContract: peerSellerContract(p),
-            seq: readSeq,
-            ...(flagged ? { washFlagged: flagged } : {}),
-          };
-        this._recordCommittedReadSeq(p.peerId, readSeq);
-        this._onChainStatsCache.set(p.peerId, entry);
-        applyResolved(p, entry);
-      }
-    } finally {
-      this._applyTrust(peers, peersWithCompleteStats);
-      if (hadRpcFailure) monitoredRpc?.reportFailure();
+      toResolve.push(p);
     }
+    const stale: Array<{ peer: PeerInfo; address: string }> = [];
+    // Resolving a seller contract's operator is an eth_call per peer (cached
+    // by the resolver), so they run one at a time.
+    for (const p of toResolve) {
+      try {
+        const address = resolver
+          ? await resolver.resolveSellerAddress(p.peerId, p.metadata)
+          : peerIdToAddress(p.peerId);
+        stale.push({ peer: p, address });
+      } catch {
+        // Unresolvable seller address: leave the previous snapshot in place.
+      }
+    }
+    if (stale.length === 0) {
+      this._applyTrust(peers, peersWithCompleteStats);
+      return;
+    }
+    let signals: Map<string, TrustSignals>;
+    let unregistered: Set<string>;
+    try {
+      ({ signals, unregistered } = await client.readWithMisses([...new Set(stale.map((entry) => entry.address))]));
+    } catch (err) {
+      debugWarn(`[Node] On-chain trust signal read failed: ${err instanceof Error ? err.message : err}`);
+      this._applyTrust(peers, peersWithCompleteStats);
+      return;
+    }
+    const fetchedAt = Date.now();
+    this._pruneOnChainStatsCache(fetchedAt);
+    for (const { peer: p, address } of stale) {
+      const read = signals.get(address);
+      if (read) {
+        this._onChainStatsCache.set(p.peerId, { signals: read, fetchedAt, sellerContract: sellerContractOf(p) });
+        applyTrustSignals(p, read, fetchedAt);
+        peersWithCompleteStats.add(p);
+      } else if (unregistered.has(address)) {
+        this._onChainStatsCache.set(p.peerId, { signals: null, fetchedAt, sellerContract: sellerContractOf(p) });
+      } else {
+        // The read failed (e.g. a throttled call): nothing is cached, so the
+        // next pass retries it, and a previous snapshot is still shown.
+        const previous = this._onChainStatsCache.get(p.peerId);
+        if (previous?.signals && previous.sellerContract === sellerContractOf(p)) {
+          applyTrustSignals(p, previous.signals, previous.fetchedAt);
+          peersWithCompleteStats.add(p);
+        }
+      }
+    }
+    this._applyTrust(peers, peersWithCompleteStats);
   }
 
   private _pruneOnChainStatsCache(nowMs: number): void {
     if (this._onChainStatsCache.size < ON_CHAIN_STATS_CACHE_MAX_ENTRIES) return;
     for (const [peerId, entry] of this._onChainStatsCache) {
-      if (entry.kind === 'wash-only' || nowMs - entry.fetchedAt >= ON_CHAIN_STATS_TTL_MS) {
-        this._onChainStatsCache.delete(peerId);
-      }
+      if (nowMs - entry.fetchedAt >= ON_CHAIN_STATS_TTL_MS) this._onChainStatsCache.delete(peerId);
     }
     // Still full of fresh entries: drop the oldest insertions.
     for (const peerId of this._onChainStatsCache.keys()) {
@@ -1958,7 +1675,7 @@ export class AntseedNode extends EventEmitter {
         p.onChainSybilRisk = sybil.risk;
         p.onChainSybilFlags = sybil.flags;
       }
-      applyTrustScore(p);
+      applyTrust(p);
     }
   }
 
@@ -1972,12 +1689,19 @@ export class AntseedNode extends EventEmitter {
       await context.connect(peer);
       return;
     }
-    const conn = await this._getOrCreateConnection(peer);
-    this._getOrCreateMux(peer.peerId, conn);
-    const negotiator = this._buyerNegotiator;
-    if (negotiator) {
-      this._paymentMuxes.set(peer.peerId, negotiator.getOrCreatePaymentMux(peer.peerId, conn));
-    }
+    await this._connectToPeerAndBindMuxes(peer);
+  }
+
+  private _connectToPeerAndBindMuxes(peer: PeerInfo): Promise<PeerConnection> {
+    return retryOnConnectionNotOpen(async () => {
+      const conn = await this._getOrCreateConnection(peer);
+      this._getOrCreateMux(peer.peerId, conn);
+      const negotiator = this._buyerNegotiator;
+      if (negotiator) {
+        this._paymentMuxes.set(peer.peerId, negotiator.getOrCreatePaymentMux(peer.peerId, conn));
+      }
+      return conn;
+    });
   }
 
   /**
@@ -2049,12 +1773,7 @@ export class AntseedNode extends EventEmitter {
       );
     }
     if (context) return context.connect(peer);
-    await this.connectToPeer(peer);
-    const conn = this._connectionManager!.getConnection(peer.peerId);
-    if (!conn) {
-      throw new Error(`Failed to establish a connection to seller ${peerId.slice(0, 12)}...`);
-    }
-    return conn;
+    return this._connectToPeerAndBindMuxes(peer);
   }
 
   /**
@@ -2309,9 +2028,11 @@ export class AntseedNode extends EventEmitter {
     if (!this._buyerHandler) throw buyerFault("Node not started or not in buyer mode", "node-not-started");
     const { buyerIdentity, ...executionOptions } = options ?? {};
     const context = this._buyerContext(buyerIdentity);
-    return context
-      ? context.sendRequest(peer, req, callbacks, executionOptions)
-      : this._buyerHandler.sendRequest(peer, req, callbacks, executionOptions);
+    if (context) {
+      return context.sendRequest(peer, req, callbacks, executionOptions);
+    }
+    const handler = this._buyerHandler;
+    return retryOnConnectionNotOpen(() => handler.sendRequest(peer, req, callbacks, executionOptions));
   }
 
   /** Buyer payment settings shared by every identity; null when payments are off. */
@@ -2441,6 +2162,7 @@ export class AntseedNode extends EventEmitter {
       },
       maxUploadBodyBytes: this._config.maxUploadBodyBytes,
       requireSecureTransport: this._config.requireSecureTransport,
+      allowPrivateAddresses: this._allowsPrivateAddresses(),
       workerPolicy: this._workerPolicy(),
       freeTierDelegationsHeader: () => this._freeTierDelegationsHeader(identity.wallet.address),
       shared: {
@@ -2527,10 +2249,10 @@ export class AntseedNode extends EventEmitter {
         conn.fail(err instanceof Error ? err : new Error(message));
         return;
       }
-      const proxyMux = this._muxes.get(peerId);
-      const paymentMux = this._paymentMuxes.get(peerId);
-      const verificationMux = this._verificationMuxes.get(peerId);
-      const sweepMux = this._sweepMuxes.get(peerId);
+      const proxyMux = muxMatchesConnection(this._muxConnections, this._muxes.get(peerId), conn);
+      const paymentMux = paymentMuxOwnedByConnection(this._paymentMuxes.get(peerId), conn);
+      const verificationMux = muxMatchesConnection(this._muxConnections, this._verificationMuxes.get(peerId), conn);
+      const sweepMux = muxMatchesConnection(this._muxConnections, this._sweepMuxes.get(peerId), conn);
       for (const frame of frames) {
         // Keepalive: respond to Ping, dispatch Pong to manager
         if (frame.type === MessageType.Ping) {
@@ -2586,24 +2308,36 @@ export class AntseedNode extends EventEmitter {
     conn.on("stateChange", (state: ConnectionState) => {
       if (state === ConnectionState.Closed || state === ConnectionState.Failed) {
         this._inboundIdle?.untrack(peerId, conn);
+        const isCurrentSession = this._decoders.get(peerId) === decoder;
+        // Evict only muxes bound to this closing connection so a live replacement mux is never removed.
+        const proxyMux = this._muxes.get(peerId);
+        if (muxOwnedByClosingConnection(this._muxConnections, proxyMux, conn, isCurrentSession)) {
+          proxyMux!.abortPendingUploads();
+          this._muxes.delete(peerId);
+        }
+        if (paymentMuxOwnedByConnection(this._paymentMuxes.get(peerId), conn)) {
+          this._paymentMuxes.delete(peerId);
+        }
+        const verificationMux = this._verificationMuxes.get(peerId);
+        if (muxOwnedByClosingConnection(this._muxConnections, verificationMux, conn, isCurrentSession)) {
+          verificationMux!.close();
+          this._verificationMuxes.delete(peerId);
+        }
+        const sweepMux = this._sweepMuxes.get(peerId);
+        if (muxOwnedByClosingConnection(this._muxConnections, sweepMux, conn, isCurrentSession)) {
+          this._sweepMuxes.delete(peerId);
+        }
         // Guard against stale close events: if a reconnect arrived before this
         // connection finished closing, a new decoder will have been registered.
         // Wiping the maps would evict the live session, so bail out early.
-        if (this._decoders.get(peerId) !== decoder) return;
+        if (!isCurrentSession) return;
         // Stop keepalive for this peer
         this._keepalives.get(peerId)?.stop();
         this._keepalives.delete(peerId);
-        // Flush any in-progress chunked uploads so buffers are not leaked
-        this._muxes.get(peerId)?.abortPendingUploads();
-        this._muxes.delete(peerId);
-        this._paymentMuxes.delete(peerId);
         // Other buyer identities share this map; keep it while one is still connected.
         if (![...this._buyerIdentities.values()].some((context) => context.liveConnection(peerId))) {
           this._peerCapabilities.delete(peerId);
         }
-        this._verificationMuxes.get(peerId)?.close();
-        this._verificationMuxes.delete(peerId);
-        this._sweepMuxes.delete(peerId);
         this._decoders.delete(peerId);
         // Clean up buyer-side payment state on disconnect
         this._buyerNegotiator?.onPeerDisconnect(peerId);
@@ -2719,6 +2453,7 @@ export class AntseedNode extends EventEmitter {
     // Create ConnectionManager and start listening
     this._connectionManager = await ConnectionManager.init(undefined, {
       requireSecureTransport: this._config.requireSecureTransport,
+      allowPrivateAddresses: this._allowsPrivateAddresses(),
       ...(this._config.acceptInboundAddress ? { acceptInboundAddress: this._config.acceptInboundAddress } : {}),
       ...(this._config.maxInboundConnections !== undefined ? { maxInboundConnections: this._config.maxInboundConnections } : {}),
       ...(this._config.maxInboundConnectionsPerIp !== undefined ? { maxInboundConnectionsPerIp: this._config.maxInboundConnectionsPerIp } : {}),
@@ -2912,6 +2647,7 @@ export class AntseedNode extends EventEmitter {
     // Create ConnectionManager for outbound connections
     this._connectionManager = await ConnectionManager.init(undefined, {
       requireSecureTransport: this._config.requireSecureTransport,
+      allowPrivateAddresses: this._allowsPrivateAddresses(),
     });
     this._connectionManager.setLocalIdentity(identity);
     this._connectionManager.on("error", (err: Error) => {
@@ -2922,6 +2658,7 @@ export class AntseedNode extends EventEmitter {
     const metadataResolver = new HttpMetadataResolver({
       timeoutMs: this._config.metadataFetchTimeoutMs ?? 1500,
       maxConcurrent: 24,
+      allowPrivateAddresses: this._allowsPrivateAddresses(),
     });
     const lookupConfig: LookupConfig = {
       dht: this._dht,
@@ -3100,6 +2837,7 @@ export class AntseedNode extends EventEmitter {
       });
     }
     this._paymentMuxes.set(buyerPeerId, paymentMux);
+    this._muxConnections.set(verificationMux, conn);
     this._verificationMuxes.set(buyerPeerId, verificationMux);
 
     // Deposit-sweep relaying (seller side, opt-out)
@@ -3112,10 +2850,12 @@ export class AntseedNode extends EventEmitter {
         });
       });
     }
+    this._muxConnections.set(sweepMux, conn);
     this._sweepMuxes.set(buyerPeerId, sweepMux);
 
     const { mux } = this._sellerHandler!.handleConnection(conn, buyerPeerId, paymentMux, verificationMux);
 
+    this._muxConnections.set(mux, conn);
     this._muxes.set(buyerPeerId, mux);
     this._wireConnection(conn, buyerPeerId);
     this._inboundIdle?.track(buyerPeerId, conn);
@@ -3428,46 +3168,47 @@ export class AntseedNode extends EventEmitter {
       peer,
       this._peerCapabilities,
       (conn) => this._wireConnection(conn, peer.peerId),
+      { allowPrivateAddresses: this._allowsPrivateAddresses() },
     );
   }
 
   private _getOrCreateMux(peerId: PeerId, conn: PeerConnection): ProxyMux {
-    const existing = this._muxes.get(peerId);
-    if (existing) {
-      return existing;
-    }
-
-    const mux = new ProxyMux(conn, {
-      maxUploadBodyBytes: this._config.maxUploadBodyBytes,
-    });
-    this._muxes.set(peerId, mux);
-    return mux;
+    return bindPeerMux(
+      peerId,
+      conn,
+      this._muxes,
+      this._muxConnections,
+      () => new ProxyMux(conn, { maxUploadBodyBytes: this._config.maxUploadBodyBytes }),
+      (existing) => existing.abortPendingUploads(),
+    );
   }
 
   private _getOrCreateVerificationMux(peerId: PeerId, conn: PeerConnection): VerificationMux {
-    const existing = this._verificationMuxes.get(peerId);
-    if (existing) {
-      return existing;
-    }
-
-    const mux = new VerificationMux(conn);
-    this._verificationMuxes.set(peerId, mux);
-    return mux;
+    return bindPeerMux(
+      peerId,
+      conn,
+      this._verificationMuxes,
+      this._muxConnections,
+      () => new VerificationMux(conn),
+      (existing) => existing.close(),
+    );
   }
 
   private _getOrCreateSweepMux(peerId: PeerId, conn: PeerConnection): SweepMux {
-    const existing = this._sweepMuxes.get(peerId);
-    if (existing) {
-      return existing;
-    }
-
-    const mux = new SweepMux(conn);
-    // Buyer side: surface relayer progress reports as node events.
-    mux.onSweepReceipt((payload: SweepReceiptPayload) => {
-      this.emit('sweep:receipt', { peerId, payload });
-    });
-    this._sweepMuxes.set(peerId, mux);
-    return mux;
+    return bindPeerMux(
+      peerId,
+      conn,
+      this._sweepMuxes,
+      this._muxConnections,
+      () => {
+        const mux = new SweepMux(conn);
+        // Buyer side: surface relayer progress reports as node events.
+        mux.onSweepReceipt((payload: SweepReceiptPayload) => {
+          this.emit('sweep:receipt', { peerId, payload });
+        });
+        return mux;
+      },
+    );
   }
 
   /**
@@ -3625,12 +3366,38 @@ export class AntseedNode extends EventEmitter {
     return sent;
   }
 
-  private _resolvePublicAddress(result: LookupResult): string {
-    const metadataPublicAddress = result.metadata.publicAddress?.trim();
-    if (metadataPublicAddress && parsePublicAddress(metadataPublicAddress) !== null) {
-      return metadataPublicAddress;
+  // Isolated local networks (noOfficialBootstrap + allowPrivateIPs) opt in unless explicitly overridden.
+  private _allowsPrivateAddresses(): boolean {
+    if (this._config.allowPrivateAddresses !== undefined) {
+      return this._config.allowPrivateAddresses;
     }
-    return `${result.host}:${result.port}`;
+    return isPrivateDiscoveryNetwork(this._config);
+  }
+
+  private _resolvePeerAddresses(result: LookupResult): Pick<PeerInfo, 'publicAddress' | 'discoveryAddress'> {
+    const allowPrivate = this._allowsPrivateAddresses();
+    const discoveryAddress = (allowPrivate || !isBlockedHost(result.host))
+      ? formatPublicAddress(result.host, result.port)
+      : undefined;
+    const metadataPublicAddress = result.metadata.publicAddress?.trim();
+    if (metadataPublicAddress) {
+      const parsed = parsePublicAddress(metadataPublicAddress);
+      if (parsed !== null) {
+        if (allowPrivate || !isBlockedHost(parsed.host)) {
+          const publicAddress = formatPublicAddress(parsed.host, parsed.port);
+          return {
+            publicAddress,
+            ...(discoveryAddress && discoveryAddress !== publicAddress ? { discoveryAddress } : {}),
+          };
+        }
+        debugWarn(`[Node] Ignoring blocked metadata publicAddress ${metadataPublicAddress} from ${result.host}:${result.port}`);
+      }
+    }
+    if (!discoveryAddress) {
+      debugWarn(`[Node] Ignoring blocked DHT endpoint ${result.host}:${result.port}`);
+      return {};
+    }
+    return { publicAddress: discoveryAddress };
   }
 
   private _lookupResultToPeerInfo(result: LookupResult): PeerInfo {
@@ -3647,7 +3414,7 @@ export class AntseedNode extends EventEmitter {
     const providerServiceHealth = nonEmpty(matrices.providerServiceHealth);
     const providerServicePerformance = nonEmpty(matrices.providerServicePerformance);
 
-    const peer: PeerInfo = {
+    return {
       peerId: result.metadata.peerId,
       displayName,
       // `metadata.timestamp` is signed by the seller and validated against this
@@ -3661,7 +3428,7 @@ export class AntseedNode extends EventEmitter {
       ...(result.metadata.capabilities && result.metadata.capabilities.length > 0
         ? { capabilities: [...result.metadata.capabilities] }
         : {}),
-      publicAddress: this._resolvePublicAddress(result),
+      ...this._resolvePeerAddresses(result),
       ...(providerPricing ? { providerPricing } : {}),
       ...(providerServiceCategories ? { providerServiceCategories } : {}),
       ...(providerServiceApiProtocols ? { providerServiceApiProtocols } : {}),
@@ -3681,8 +3448,6 @@ export class AntseedNode extends EventEmitter {
       onChainChannelCount: result.metadata.onChainChannelCount,
       onChainGhostCount: result.metadata.onChainGhostCount,
     };
-    this._recordPeerAnnouncementTs(peer);
-    return peer;
   }
 
   /** Replace the buyer's free-tier delegations; later requests send the new set. */

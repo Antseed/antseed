@@ -70,10 +70,7 @@ function exclusion(policy: RoutingPolicy, candidate: Candidate, peer: Peer | und
   if (policy.allowedPeerIds && !policy.allowedPeerIds.some((entry) => normalizePeerId(entry) === id)) return 'does not allow it'
   if (policy.requireTee && peer && !peer.tee) return 'requires a TEE'
   if (policy.requireVerified && peer && !peer.verified) return 'requires a verified seller'
-  if (policy.minTrustScore !== undefined && policy.minTrustScore > 0) {
-    if (candidate.trustScore === null && candidate.trustScoreBeforeCut === undefined) {
-      return `requires trust ${policy.minTrustScore}+ (trust score unavailable)`
-    }
+  if (policy.minTrustScore !== undefined) {
     // A buyer that cut the score already says so (`trustScoreBeforeCut`): its `trustScore` is the
     // one routing judged. Older buyers send the raw score; cut it here from the peer's verdicts.
     const before = candidate.trustScoreBeforeCut

@@ -2,11 +2,16 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
-import { createServer } from 'node:http'
+import { createServer, request as httpRequest } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { invokeProxy, makeProxyRequest, makeProxyResponse, makeVerifiedGithubPeerMetadata, makeVerifiedGithubResults, repeatSseFrameBeyondInspectionLimit, streamingSellerStub } from './proxy-test-support.js'
+import { collectStreamingHttpOutcome, invokeProxy, makeProxyRequest, makeProxyResponse, postStreamingChat, repeatSseFrameBeyondInspectionLimit, streamingSellerStub } from './proxy-test-support.js'
+import {
+  STREAM_ERROR_CODE_TRAILER,
+  STREAM_ERROR_MESSAGE_TRAILER,
+  STREAM_ERROR_TRAILER_HEADER,
+} from '../http/stream-interruption.js'
 import test, { type TestContext } from 'node:test'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
@@ -17,10 +22,8 @@ import {
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
   CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1,
   adaptPeerFaultErrorResponse,
-  applyTrustScore,
   buyerFault,
   computeTrustScore,
-  ON_CHAIN_STATS_TTL_MS,
   requestBodyService,
   type ModelRoutingPreferences,
   type RouteSelectionContext,
@@ -33,7 +36,10 @@ import {
   type SellerSuccessSample,
 } from '@antseed/node'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
+import { WorkerStreamEndHold } from '@antseed/node/worker-e2e/testing'
 
+import { BuyerTelemetry } from '../telemetry/buyer.js'
+import type { PostHogEvent } from '@antseed/telemetry'
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import { TeeVerification } from './tee-verification.js'
 import { ConversationStore, conversationId } from './conversation-store.js'
@@ -2032,7 +2038,7 @@ function makeBuyerProxyWithPeers(
   now?: () => number,
   routingPreferences?: ModelRoutingPreferences,
   modelRoutingClient?: ModelRoutingClientApi,
-  options: Pick<BuyerProxyConfig, 'referencePrices' | 'maxVideoDownloadBytes'> = {},
+  options: Pick<BuyerProxyConfig, 'referencePrices' | 'maxVideoDownloadBytes' | 'telemetry'> = {},
 ): BuyerProxy {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
@@ -5634,6 +5640,124 @@ test('parsePersistedPeers preserves provider metadata so routing filters still w
   assert.equal(result.candidatePeers.length, 1)
   assert.equal(result.candidatePeers[0]?.peerId, validPeerId)
   assert.equal(result.routePlanByPeerId.get(validPeerId)?.provider, 'claude-oauth')
+  // Older persisted entries without discoveryAddress stay cleanly readable.
+  assert.equal(peer!.discoveryAddress, undefined)
+})
+
+test('buyer peer cache round-trips discoveryAddress so warm-cache routing retains DHT fallback before discovery completes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'buyer-proxy-discovery-fallback-'))
+  const stateFile = join(dir, 'buyer.state.json')
+  try {
+    const cachedPeer: PeerInfo = {
+      ...makePeer('a', ['openai']),
+      publicAddress: 'split-horizon.seller.example:6882',
+      discoveryAddress: '34.134.97.133:6882',
+      lastSeen: Date.now(),
+      providerPricing: {
+        openai: {
+          defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          services: { 'gpt-4o': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+        },
+      },
+      providerServiceApiProtocols: {
+        openai: { services: { 'gpt-4o': ['openai-chat-completions'] } },
+      },
+    }
+    const writer = new BuyerProxy({ port: 0, dataDir: dir, node: { router: permissiveRouter() } as any })
+    ;(writer as any)._cachedPeers = [cachedPeer]
+    const patch = (writer as any)._peersStatePatch() as Record<string, unknown>
+    await writeFile(stateFile, JSON.stringify(patch))
+
+    const routedPeers: PeerInfo[] = []
+    const handleSend = async (peer: PeerInfo, request: SerializedHttpRequest): Promise<SerializedHttpResponse> => {
+      routedPeers.push(peer)
+      assert.equal(peer.publicAddress, 'split-horizon.seller.example:6882')
+      assert.equal(peer.discoveryAddress, '34.134.97.133:6882')
+      return {
+        requestId: request.requestId,
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: Buffer.from(JSON.stringify({ id: 'chatcmpl-fallback', choices: [] })),
+      }
+    }
+    const restarted = new BuyerProxy({
+      port: 0,
+      dataDir: dir,
+      node: {
+        router: permissiveRouter(),
+        discoverPeers: () => new Promise(() => {}),
+        sendRequest: handleSend,
+        sendRequestStream: handleSend,
+      } as any,
+    })
+    ;(restarted as any)._startedAtMs = Date.now()
+    ;(restarted as any)._initialDiscoveryPending = true
+    ;(restarted as any)._getPeers = async () => {
+      throw new Error('should route from hydrated cache while initial discovery is running')
+    }
+    assert.equal((restarted as any)._initialDiscoveryRunning(), true)
+
+    await (restarted as any)._hydratePeersFromStateFile()
+    const hydratedPeers = (restarted as any)._cachedPeers as PeerInfo[]
+    assert.equal(hydratedPeers.length, 1)
+    assert.equal(hydratedPeers[0]!.publicAddress, 'split-horizon.seller.example:6882')
+    assert.equal(hydratedPeers[0]!.discoveryAddress, '34.134.97.133:6882')
+
+    const response = await invokeProxy(
+      restarted,
+      makeProxyRequest({
+        path: '/v1/chat/completions',
+        body: { model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }] },
+      }),
+    )
+    assert.equal(response.statusCode, 200)
+    assert.equal(routedPeers.length, 1)
+    assert.equal(routedPeers[0]!.discoveryAddress, '34.134.97.133:6882')
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 })
+  }
+})
+
+test('_replacePeers makes fresh observations authoritative for discoveryAddress including when absent', async () => {
+  const peerWithFallback: PeerInfo = {
+    ...makePeer('a', ['openai']),
+    publicAddress: 'split-horizon.seller.example:6882',
+    discoveryAddress: '34.134.97.133:6882',
+    lastSeen: Date.now() - 5_000,
+    lastReachedAt: Date.now() - 1_000,
+  }
+  const proxy = makeBuyerProxyWithPeers([peerWithFallback], [peerWithFallback])
+  ;(proxy as any)._cachedPeers = [peerWithFallback]
+  ;(proxy as any)._mergeStateFile = async () => true
+
+  // Fresh observation with a rotated fallback updates discoveryAddress while preserving lastReachedAt.
+  const rotatedFallback: PeerInfo = {
+    ...makePeer('a', ['openai']),
+    publicAddress: 'split-horizon.seller.example:6882',
+    discoveryAddress: '34.134.97.200:6882',
+    lastSeen: Date.now(),
+  }
+  ;(proxy as any)._replacePeers([rotatedFallback])
+  let cached = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
+  assert.equal(cached.discoveryAddress, '34.134.97.200:6882')
+  assert.equal(cached.lastReachedAt, peerWithFallback.lastReachedAt)
+
+  // Fresh observation converging to a single endpoint omits discoveryAddress; the retired fallback must be cleared.
+  const singleEndpoint: PeerInfo = {
+    ...makePeer('a', ['openai']),
+    publicAddress: '34.134.97.200:6882',
+    lastSeen: Date.now() + 1_000,
+  }
+  ;(proxy as any)._replacePeers([singleEndpoint])
+  cached = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
+  assert.equal(cached.publicAddress, '34.134.97.200:6882')
+  assert.equal(cached.discoveryAddress, undefined)
+  assert.equal('discoveryAddress' in cached, false)
+  assert.equal(cached.lastReachedAt, peerWithFallback.lastReachedAt)
+  if ((proxy as any)._peerStatePersistTimer) {
+    clearTimeout((proxy as any)._peerStatePersistTimer)
+    ;(proxy as any)._peerStatePersistTimer = null
+  }
 })
 
 test('parsePersistedPeers re-derives the trust score from persisted on-chain signals', () => {
@@ -5836,868 +5960,6 @@ test('parsePersistedPeers restores GitHub identity history but never trusts pers
   assert.ok(trust.score > 0 && trust.score < 20, `expected a modest identity-only score, got ${trust.score}`)
   const [stale] = parsePersistedPeers(JSON.parse(JSON.stringify(stored)), NOW + 8 * 86_400_000)
   assert.equal(stale, undefined)
-})
-
-test('parsePersistedPeers keeps explicitly unscored peers unscored across restarts', () => {
-  const verificationResults = {
-    identityHistory: {
-      version: 1,
-      identities: [{
-        kind: 'domain', claim: 'example.com', identityId: 'domain:example.com',
-        status: 'available', fetchedAtMs: NOW - 500, createdAtMs: NOW - 10 * 365.25 * 86_400_000,
-      }],
-    },
-    verified: true,
-    checkedAtMs: NOW - 500,
-    domains: [{
-      domain: 'example.com', peerId: validPeerId, verified: true, method: 'dns-txt',
-      checkedAtMs: NOW - 500, attempts: [{ method: 'dns-txt', verified: true }],
-    }],
-    github: [],
-  }
-  const [peer] = parsePersistedPeers({
-    discoveredPeers: [{
-      peerId: validPeerId,
-      providers: ['openai'],
-      providerPricing: {
-        openai: {
-          defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
-          services: { 'free-model': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
-        },
-      },
-      lastSeen: NOW - 1_000,
-      onChainStatsFetchedAt: null,
-      onChainReputationScore: null,
-      verifications: { domains: [{ domain: 'example.com', methods: ['dns-txt'] }] },
-      verificationResults,
-    }],
-  }, NOW)
-  assert.ok(peer)
-  assert.equal(peer!.onChainReputationScore, undefined)
-  assert.equal(peer!.trust, undefined)
-})
-
-test('parsePersistedPeers rejects incomplete timestamped legacy rows while keeping confirmed wash flags and complete snapshots', () => {
-  const recent = Date.now()
-  // Legacy buyer.state.json row (no onChainStatsComplete) with partial signals (missing wash verdict):
-  // must stay unscored without onChainStatsFetchedAt so an RPC outage cannot treat it as verified.
-  const [incompleteLegacy] = parsePersistedPeers({
-    discoveredPeers: [{
-      peerId: validPeerId,
-      providers: ['openai'],
-      lastSeen: recent - 1_000,
-      onChainAgentId: 7,
-      onChainChannelCount: 20,
-      onChainTotalVolumeUsdcMicros: 100_000_000,
-      onChainUsageEpoch: 22,
-      onChainUsageShareBps: 1_000,
-      onChainPoolPowerShareBps: 1_000,
-      onChainWashFlagged: null,
-      onChainReputationScore: 77,
-      onChainStatsFetchedAt: recent - 5_000,
-    }],
-  }, recent)
-  assert.ok(incompleteLegacy)
-  assert.equal(incompleteLegacy!.onChainStatsFetchedAt, undefined)
-  assert.equal(incompleteLegacy!.onChainReputationScore, undefined)
-  assert.equal(incompleteLegacy!.trust, undefined)
-
-  // Unscored refresh during RPC outage must not restore or fabricate a score for the incomplete legacy row.
-  const proxy = makeBuyerProxyWithPeers([incompleteLegacy!], [incompleteLegacy!], permissiveRouter())
-  ;(proxy as any)._mergeStateFile = async () => true
-  ;(proxy as any)._replacePeers([{
-    peerId: validPeerId as PeerInfo['peerId'],
-    providers: ['openai'],
-    lastSeen: recent,
-  }])
-  const afterOutage = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
-  assert.equal(afterOutage.onChainStatsFetchedAt, undefined)
-  assert.equal(afterOutage.onChainReputationScore, undefined)
-
-  // Legacy incomplete timestamped row WITH a confirmed wash flag keeps score 0 while clearing partial stats.
-  const [washedLegacy] = parsePersistedPeers({
-    discoveredPeers: [{
-      peerId: validPeerId,
-      providers: ['openai'],
-      lastSeen: recent - 1_000,
-      onChainUsageEpoch: 22,
-      onChainUsageShareBps: 1_000,
-      onChainWashFlagged: true,
-      onChainWashShareBps: 6_000,
-      onChainStatsFetchedAt: recent - 5_000,
-    }],
-  }, recent)
-  assert.ok(washedLegacy)
-  assert.equal(washedLegacy!.onChainStatsFetchedAt, undefined)
-  assert.equal(washedLegacy!.onChainWashFlagged, true)
-  assert.equal(washedLegacy!.onChainReputationScore, 0)
-  assert.equal(washedLegacy!.trust?.washFlagged, true)
-
-  // Marked complete row (even without optional contracts) and complete legacy rows hydrate normally.
-  const [markedComplete, completeLegacy] = parsePersistedPeers({
-    discoveredPeers: [
-      {
-        peerId: validPeerId,
-        providers: ['openai'],
-        lastSeen: recent - 1_000,
-        onChainAgentId: 7,
-        onChainChannelCount: 20,
-        onChainTotalVolumeUsdcMicros: 100_000_000,
-        onChainStatsFetchedAt: recent - 5_000,
-        onChainStatsComplete: true,
-      },
-      {
-        peerId: 'b'.repeat(40),
-        providers: ['openai'],
-        lastSeen: recent - 1_000,
-        onChainAgentId: 8,
-        onChainChannelCount: 20,
-        onChainTotalVolumeUsdcMicros: 100_000_000,
-        onChainUsageEpoch: 22,
-        onChainUsageShareBps: 1_000,
-        onChainPoolPowerShareBps: 1_000,
-        onChainWashFlagged: false,
-        onChainStatsFetchedAt: recent - 5_000,
-      },
-    ],
-  }, recent)
-  assert.equal(markedComplete!.onChainStatsFetchedAt, recent - 5_000)
-  assert.equal(completeLegacy!.onChainStatsFetchedAt, recent - 5_000)
-  assert.ok((completeLegacy!.onChainReputationScore ?? 0) > 60)
-
-  // _peersStatePatch marks persisted timestamped rows with onChainStatsComplete: true.
-  const patchProxy = makeBuyerProxyWithPeers([completeLegacy!], [completeLegacy!], permissiveRouter())
-  ;(patchProxy as any)._mergeStateFile = async () => true
-  ;(patchProxy as any)._replacePeers([completeLegacy!])
-  const patch = (patchProxy as any)._peersStatePatch() as { discoveredPeers: Array<Record<string, unknown>> }
-  assert.equal(patch.discoveredPeers[0]!.onChainStatsComplete, true)
-})
-
-test('BuyerProxy._replacePeers preserves verified on-chain scores for the same contract and drops them when sellerContract changes', () => {
-  const recent = Date.now()
-  const peerId = 'a'.repeat(40) as PeerInfo['peerId']
-  const contractA = '0x' + '1'.repeat(40)
-  const contractB = '0x' + '2'.repeat(40)
-  const baseMetadata = (sellerContract?: string, timestamp = recent): PeerInfo['metadata'] =>
-    makeVerifiedGithubPeerMetadata(peerId, timestamp, { sellerContract })
-  const verified: PeerInfo = {
-    peerId,
-    providers: ['openai'],
-    lastSeen: recent - 10_000,
-    metadata: baseMetadata(contractA),
-    onChainAgentId: 7,
-    onChainChannelCount: 40,
-    onChainTotalVolumeUsdcMicros: 100_000_000,
-    onChainUsageEpoch: 22,
-    onChainUsageShareBps: 500,
-    onChainPoolPowerShareBps: 1_000,
-    onChainWashFlagged: false,
-    onChainDiffServices: ['gpt-5'],
-    onChainStatsFetchedAt: recent - 10_000,
-    onChainReputationScore: 73.5,
-    trust: {
-      score: 73.5,
-      history: { score: 0, channelCount: 40, totalVolumeUsdcMicros: 100_000_000 },
-      usage: { score: 20, shareBps: 500, epoch: 21 },
-      power: { score: 53.5, shareBps: 1_000, epoch: 22 },
-      identity: null,
-      freeModels: null,
-      washFlagged: false,
-    },
-  }
-  const proxy = makeBuyerProxyWithPeers([verified], [verified], permissiveRouter())
-  ;(proxy as any)._mergeStateFile = async () => true
-  ;(proxy as any)._replacePeers([verified])
-
-  // An incoming partial update without onChainStatsFetchedAt (same contract, explicit
-  // undefined on-chain fields from _lookupResultToPeerInfo plus external verification)
-  // preserves the verified on-chain snapshot and combines it with verified identity.
-  const verifiedDomainResults = {
-    verified: true,
-    checkedAtMs: recent,
-    domains: [{
-      domain: 'example.com', peerId, verified: true, method: 'dns-txt' as const,
-      checkedAtMs: recent, attempts: [{ method: 'dns-txt' as const, verified: true }],
-    }],
-    github: [],
-    identityHistory: {
-      version: 1 as const,
-      identities: [{
-        kind: 'domain' as const, claim: 'example.com', identityId: 'domain:example.com',
-        status: 'available' as const, fetchedAtMs: recent, createdAtMs: recent - 10 * 365.25 * 86_400_000,
-      }],
-    },
-  }
-  const partialUpdate: PeerInfo = {
-    peerId,
-    providers: ['openai'],
-    lastSeen: recent,
-    metadata: baseMetadata(contractA.toUpperCase()),
-    onChainChannelCount: undefined,
-    onChainGhostCount: undefined,
-    onChainStatsFetchedAt: undefined,
-    verificationResults: verifiedDomainResults,
-    onChainReputationScore: 5.16,
-    trust: {
-      score: 5.16,
-      history: null,
-      usage: null,
-      power: null,
-      identity: { score: 0.16, kind: 'domain', claim: 'example.com' },
-      freeModels: { score: 5, service: 'free-model' },
-      washFlagged: null,
-    },
-  }
-  ;(proxy as any)._replacePeers([partialUpdate])
-  const afterPartial = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
-  assert.ok((afterPartial.onChainReputationScore ?? 0) > 60, `expected verified score to survive, got ${afterPartial.onChainReputationScore}`)
-  assert.equal(afterPartial.onChainChannelCount, 40)
-  assert.equal(afterPartial.onChainStatsFetchedAt, recent - 10_000)
-  assert.equal(afterPartial.trust?.history?.channelCount, 40)
-  assert.notEqual(afterPartial.trust?.power, null)
-  assert.equal(afterPartial.trust?.identity?.kind, 'domain')
-
-  // Rotating to a different sellerContract drops the old contract's on-chain snapshot and verdicts.
-  ;(proxy as any)._replacePeers([{
-    peerId,
-    providers: ['openai'],
-    lastSeen: recent + 1_000,
-    metadata: baseMetadata(contractB),
-  }])
-  const afterRotation = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
-  assert.equal(afterRotation.metadata?.sellerContract, contractB)
-  assert.equal(afterRotation.onChainStatsFetchedAt, undefined)
-  assert.equal(afterRotation.onChainAgentId, undefined)
-  assert.equal(afterRotation.onChainReputationScore, undefined)
-  assert.equal(afterRotation.trust, undefined)
-  assert.equal(afterRotation.onChainDiffServices, undefined)
-
-  // Dropping sellerContract from new metadata also clears both sellerContract and old on-chain stats.
-  ;(proxy as any)._replacePeers([{
-    ...verified,
-    metadata: baseMetadata(contractB),
-    lastSeen: recent + 2_000,
-    onChainStatsFetchedAt: recent + 2_000,
-  }])
-  ;(proxy as any)._replacePeers([{
-    peerId,
-    providers: ['openai'],
-    lastSeen: recent + 3_000,
-    metadata: baseMetadata(undefined),
-  }])
-  const afterDropContract = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
-  assert.equal(afterDropContract.metadata?.sellerContract, undefined)
-  assert.equal(afterDropContract.onChainStatsFetchedAt, undefined)
-  assert.equal(afterDropContract.onChainReputationScore, undefined)
-  assert.equal(afterDropContract.trust, undefined)
-
-  // A delayed async update for an older announcement (smaller metadata.timestamp) must not
-  // overwrite a newer announcement's contract, catalog, or cleared trust state.
-  ;(proxy as any)._replacePeers([{
-    peerId,
-    providers: ['openai'],
-    lastSeen: recent + 4_000,
-    metadata: baseMetadata(contractB, recent + 4_000),
-    providerPricing: { openai: { defaults: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } } },
-  }])
-  ;(proxy as any)._replacePeers([{
-    ...verified,
-    lastSeen: recent + 5_000,
-    metadata: baseMetadata(contractA, recent),
-    providerPricing: { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
-    onChainStatsFetchedAt: recent,
-    onChainReputationScore: 73.5,
-  }])
-  const afterSuperseded = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
-  assert.equal(afterSuperseded.metadata?.sellerContract, contractB)
-  assert.equal(afterSuperseded.metadata?.timestamp, recent + 4_000)
-  assert.equal(afterSuperseded.providerPricing?.openai?.defaults.inputUsdPerMillion, 2)
-  assert.equal(afterSuperseded.onChainReputationScore, undefined)
-  assert.equal(afterSuperseded.trust, undefined)
-})
-
-function makeSeededMergeFixture(now = Date.now()) {
-  const peerId = 'd'.repeat(40) as PeerInfo['peerId']
-  const contract = '0x' + '3'.repeat(40)
-  const makeMetadata = (verifications?: NonNullable<PeerInfo['metadata']>['verifications']): PeerInfo['metadata'] =>
-    makeVerifiedGithubPeerMetadata(peerId, now, { sellerContract: contract, verifications })
-  const verifiedPeer: PeerInfo = {
-    peerId,
-    providers: ['openai'],
-    lastSeen: now - 5_000,
-    metadata: makeMetadata({ github: [{ username: 'octocat', repository: 'proof' }] }),
-    verificationResults: makeVerifiedGithubResults(peerId, now),
-    onChainAgentId: 9,
-    onChainChannelCount: 40,
-    onChainTotalVolumeUsdcMicros: 100_000_000,
-    onChainUsageEpoch: 22,
-    onChainUsageShareBps: 100,
-    onChainPoolPowerShareBps: 200,
-    onChainWashFlagged: false,
-    onChainDiffServices: ['gpt-5'],
-    onChainStatsFetchedAt: now - 5_000,
-  }
-  const initialTrust = applyTrustScore(verifiedPeer, now)!
-  assert.ok(initialTrust.score > 60, `expected chain+identity score > 60, got ${initialTrust.score}`)
-
-  const proxy = makeBuyerProxyWithPeers([verifiedPeer], [verifiedPeer], permissiveRouter())
-  ;(proxy as any)._mergeStateFile = async () => true
-  ;(proxy as any)._replacePeers([verifiedPeer])
-  const seeded = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
-  assert.equal(seeded.onChainStatsFetchedAt, verifiedPeer.onChainStatsFetchedAt)
-  assert.ok((seeded.onChainReputationScore ?? 0) > 60)
-
-  return { now, peerId, contract, makeMetadata, verifiedPeer, proxy }
-}
-
-test('BuyerProxy._replacePeers clears cached trust on authoritative unauthorized and unregistered outcomes', () => {
-  // Authoritative unauthorized clears cached score, snapshot, and verdicts, without persisting runtime-only fields.
-  {
-    const { now, peerId, makeMetadata, proxy } = makeSeededMergeFixture()
-    ;(proxy as any)._replacePeers([{
-      peerId,
-      providers: ['openai'],
-      lastSeen: now,
-      metadata: makeMetadata({ github: [{ username: 'octocat', repository: 'proof' }] }),
-      onChainStatsCleared: 'unauthorized',
-      onChainStatsSeq: 2,
-    }])
-    const afterUnauth = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
-    assert.equal(afterUnauth.onChainStatsCleared, undefined)
-    assert.equal(afterUnauth.onChainStatsSeq, undefined)
-    assert.equal(afterUnauth.onChainStatsFetchedAt, undefined)
-    assert.equal(afterUnauth.onChainAgentId, undefined)
-    assert.equal(afterUnauth.onChainReputationScore, undefined)
-    assert.equal(afterUnauth.trust, undefined)
-    assert.equal(afterUnauth.onChainDiffServices, undefined)
-    const statePatch = (proxy as any)._peersStatePatch() as { discoveredPeers: Array<Record<string, unknown>> }
-    assert.equal('onChainStatsCleared' in statePatch.discoveredPeers[0]!, false)
-    assert.equal('onChainStatsSeq' in statePatch.discoveredPeers[0]!, false)
-  }
-
-  // Authoritative unregistered clears stale on-chain snapshot and verdicts, retaining only valid off-chain identity score.
-  {
-    const { now, peerId, makeMetadata, proxy } = makeSeededMergeFixture()
-    ;(proxy as any)._replacePeers([{
-      peerId,
-      providers: ['openai'],
-      lastSeen: now + 1_000,
-      metadata: makeMetadata({ github: [{ username: 'octocat', repository: 'proof' }] }),
-      onChainStatsCleared: 'unregistered',
-      onChainStatsSeq: 2,
-    }])
-    const afterUnregWithId = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
-    assert.equal(afterUnregWithId.onChainStatsCleared, undefined)
-    assert.equal(afterUnregWithId.onChainStatsFetchedAt, undefined)
-    assert.equal(afterUnregWithId.onChainAgentId, undefined)
-    assert.equal(afterUnregWithId.onChainDiffServices, undefined)
-    assert.equal(afterUnregWithId.trust?.power, null)
-    assert.equal(afterUnregWithId.trust?.usage, null)
-    assert.equal(afterUnregWithId.trust?.identity?.kind, 'github')
-    assert.ok((afterUnregWithId.onChainReputationScore ?? 0) > 0 && (afterUnregWithId.onChainReputationScore ?? 100) <= 20)
-  }
-})
-
-test('BuyerProxy._replacePeers drops identity bonuses when claims are withdrawn or replaced, and preserves live verification multipliers on identity updates', () => {
-  // Withdrawing verifications in new metadata clears verificationResults and drops the identity bonus on fresh chain reads.
-  {
-    const { now, peerId, makeMetadata, proxy } = makeSeededMergeFixture()
-    const chainOnlyPeer: PeerInfo = {
-      peerId,
-      providers: ['openai'],
-      lastSeen: now + 2_000,
-      metadata: makeMetadata(undefined),
-      onChainAgentId: 9,
-      onChainChannelCount: 40,
-      onChainTotalVolumeUsdcMicros: 100_000_000,
-      onChainUsageEpoch: 22,
-      onChainUsageShareBps: 100,
-      onChainPoolPowerShareBps: 200,
-      onChainWashFlagged: false,
-      onChainStatsFetchedAt: now + 2_000,
-    }
-    const chainOnlyTrust = applyTrustScore(chainOnlyPeer, now + 2_000)!
-    assert.ok(chainOnlyTrust.score < 60, `expected chain-only score < 60, got ${chainOnlyTrust.score}`)
-
-    ;(proxy as any)._replacePeers([chainOnlyPeer])
-    const afterWithdraw = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
-    assert.equal(afterWithdraw.metadata?.verifications, undefined)
-    assert.equal(afterWithdraw.verificationResults, undefined)
-    assert.equal(afterWithdraw.trust?.identity, null)
-    assert.equal(afterWithdraw.onChainReputationScore, chainOnlyTrust.score)
-  }
-
-  // Replacing verifications with a different claim clears stale verificationResults immediately even on a partial update.
-  {
-    const { now, peerId, makeMetadata, proxy } = makeSeededMergeFixture()
-    ;(proxy as any)._replacePeers([{
-      peerId,
-      providers: ['openai'],
-      lastSeen: now + 3_000,
-      metadata: makeMetadata({ github: [{ username: 'different-user', repository: 'proof' }] }),
-    }])
-    const afterReplaceClaim = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
-    assert.equal(afterReplaceClaim.verificationResults, undefined)
-    assert.equal(afterReplaceClaim.trust?.identity, null)
-    assert.ok((afterReplaceClaim.onChainReputationScore ?? 100) < 60, `expected score without old identity bonus, got ${afterReplaceClaim.onChainReputationScore}`)
-  }
-
-  // An identity update carrying cached chain signals without verification verdicts must keep prev's live verification multiplier.
-  {
-    const { now, peerId, makeMetadata, verifiedPeer } = makeSeededMergeFixture()
-    const penalizedPeer: PeerInfo = {
-      ...verifiedPeer,
-      verificationResults: undefined,
-      onChainVerificationStatus: { sameCount: 0, diffCount: 1, pointsMultiplierBps: 5_000 },
-      onChainVerificationFetchedAt: now - 1_000,
-    }
-    applyTrustScore(penalizedPeer, now)
-    assert.equal(penalizedPeer.trust?.verification?.multiplierBps, 5_000)
-
-    const proxy = makeBuyerProxyWithPeers([penalizedPeer], [penalizedPeer], permissiveRouter())
-    ;(proxy as any)._mergeStateFile = async () => true
-    ;(proxy as any)._replacePeers([penalizedPeer])
-
-    const identityUpdateWithoutVerdicts: PeerInfo = {
-      ...verifiedPeer,
-      lastSeen: now,
-      metadata: makeMetadata({ github: [{ username: 'octocat', repository: 'proof' }] }),
-      verificationResults: makeVerifiedGithubResults(peerId, now),
-      onChainDiffServices: undefined,
-      onChainVerificationStatus: undefined,
-      onChainVerificationFetchedAt: undefined,
-    }
-    applyTrustScore(identityUpdateWithoutVerdicts, now)
-    assert.ok((identityUpdateWithoutVerdicts.onChainReputationScore ?? 0) > 60)
-
-    ;(proxy as any)._replacePeers([identityUpdateWithoutVerdicts])
-    const merged = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
-    assert.equal(merged.onChainVerificationStatus?.pointsMultiplierBps, 5_000)
-    assert.equal(merged.trust?.verification?.multiplierBps, 5_000)
-    assert.equal(merged.trust?.identity?.kind, 'github')
-    assert.ok((merged.onChainReputationScore ?? 100) < 60, `expected halved trust < 60, got ${merged.onChainReputationScore}`)
-  }
-})
-
-test('BuyerProxy._replacePeers does not carry off-chain-only scores into unscored refreshes during an RPC outage', () => {
-  const recent = Date.now()
-  const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter())
-  ;(proxy as any)._mergeStateFile = async () => true
-
-  const unregPeerId = 'e'.repeat(40) as PeerInfo['peerId']
-  ;(proxy as any)._replacePeers([{
-    peerId: unregPeerId,
-    providers: ['openai'],
-    lastSeen: recent,
-    metadata: makeVerifiedGithubPeerMetadata(unregPeerId, recent, {
-      verifications: { github: [{ username: 'octocat', repository: 'proof' }] },
-    }),
-    verificationResults: makeVerifiedGithubResults(unregPeerId, recent),
-    providerPricing: {
-      openai: {
-        defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
-        services: { 'free-model': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
-      },
-    },
-    onChainStatsCleared: 'unregistered',
-    onChainStatsSeq: 1,
-  }])
-  const offChainScored = ((proxy as any)._cachedPeers as PeerInfo[]).find((p) => p.peerId === unregPeerId)!
-  assert.equal(offChainScored.onChainStatsFetchedAt, undefined)
-  assert.ok((offChainScored.onChainReputationScore ?? 0) > 20)
-
-  // Negative cache expires and RPC is unreachable: refresh arrives unscored and withdraws the free model.
-  ;(proxy as any)._replacePeers([{
-    peerId: unregPeerId,
-    providers: ['openai'],
-    lastSeen: recent + 5_000,
-    metadata: makeVerifiedGithubPeerMetadata(unregPeerId, recent + 5_000, {
-      verifications: { github: [{ username: 'octocat', repository: 'proof' }] },
-    }),
-    providerPricing: {
-      openai: {
-        defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
-        services: { 'paid-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
-      },
-    },
-  }])
-  const afterUnscoredRefresh = ((proxy as any)._cachedPeers as PeerInfo[]).find((p) => p.peerId === unregPeerId)!
-  assert.equal(afterUnscoredRefresh.onChainReputationScore, undefined)
-  assert.equal(afterUnscoredRefresh.trust, undefined)
-})
-
-test('BuyerProxy._replacePeers zeroes cached verified trust on wash verdicts and keeps cold wash-flagged peers at 0 across outages', () => {
-  const { now, peerId, makeMetadata, verifiedPeer, proxy } = makeSeededMergeFixture()
-  ;(proxy as any)._replacePeers([{
-    peerId,
-    providers: ['openai'],
-    lastSeen: now + 6_000,
-    metadata: makeMetadata({ github: [{ username: 'octocat', repository: 'proof' }] }),
-    onChainWashFlagged: true,
-    onChainWashShareBps: 5_000,
-    onChainStatsSeq: 3,
-  }])
-  const afterPartialWash = ((proxy as any)._cachedPeers as PeerInfo[]).find((p) => p.peerId === peerId)!
-  assert.equal(afterPartialWash.onChainWashFlagged, true)
-  assert.equal(afterPartialWash.onChainWashShareBps, 5_000)
-  assert.equal(afterPartialWash.onChainReputationScore, 0)
-  assert.equal(afterPartialWash.trust?.washFlagged, true)
-  assert.equal(afterPartialWash.onChainStatsFetchedAt, verifiedPeer.onChainStatsFetchedAt)
-
-  const coldWashId = 'c'.repeat(40) as PeerInfo['peerId']
-  ;(proxy as any)._replacePeers([{
-    peerId: coldWashId,
-    providers: ['openai'],
-    lastSeen: now,
-    onChainWashFlagged: true,
-    onChainWashShareBps: 4_000,
-    onChainStatsSeq: 1,
-  }])
-  const coldWash = ((proxy as any)._cachedPeers as PeerInfo[]).find((p) => p.peerId === coldWashId)!
-  assert.equal(coldWash.onChainStatsFetchedAt, undefined)
-  assert.equal(coldWash.onChainReputationScore, 0)
-  assert.equal(coldWash.trust?.washFlagged, true)
-  // Unscored refresh during RPC outage keeps the confirmed wash-flagged peer at 0.
-  ;(proxy as any)._replacePeers([{
-    peerId: coldWashId,
-    providers: ['openai'],
-    lastSeen: now + 1_000,
-  }])
-  const coldWashDuringOutage = ((proxy as any)._cachedPeers as PeerInfo[]).find((p) => p.peerId === coldWashId)!
-  assert.equal(coldWashDuringOutage.onChainWashFlagged, true)
-  assert.equal(coldWashDuringOutage.onChainReputationScore, 0)
-})
-
-test('BuyerProxy._replacePeers uses onChainStatsSeq to reject out-of-order snapshots, clears, and wash verdicts', () => {
-  const recent = Date.now()
-  const contract = '0x' + '3'.repeat(40)
-  const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter())
-  ;(proxy as any)._mergeStateFile = async () => true
-
-  const racePeerId = 'f'.repeat(40) as PeerInfo['peerId']
-  const raceMeta = makeVerifiedGithubPeerMetadata(racePeerId, recent, { sellerContract: contract })
-  ;(proxy as any)._replacePeers([{
-    peerId: racePeerId,
-    providers: ['openai'],
-    lastSeen: recent,
-    metadata: raceMeta,
-    onChainAgentId: 10,
-    onChainStatsFetchedAt: recent - 10_000,
-    onChainReputationScore: 75,
-    onChainStatsSeq: 1,
-  }])
-  // Pass 2 confirms unregistered (seq 2).
-  ;(proxy as any)._replacePeers([{
-    peerId: racePeerId,
-    providers: ['openai'],
-    lastSeen: recent + 100,
-    metadata: raceMeta,
-    onChainStatsCleared: 'unregistered',
-    onChainStatsSeq: 2,
-  }])
-  // Pass 1 finishes late with older snapshot (seq 1): rejected.
-  ;(proxy as any)._replacePeers([{
-    peerId: racePeerId,
-    providers: ['openai'],
-    lastSeen: recent + 200,
-    metadata: raceMeta,
-    onChainAgentId: 10,
-    onChainStatsFetchedAt: recent - 10_000,
-    onChainReputationScore: 75,
-    onChainStatsSeq: 1,
-  }])
-  const afterOlderSnapshot = ((proxy as any)._cachedPeers as PeerInfo[]).find((p) => p.peerId === racePeerId)!
-  assert.equal(afterOlderSnapshot.onChainStatsCleared, undefined)
-  assert.equal(afterOlderSnapshot.onChainStatsSeq, undefined)
-  assert.equal(afterOlderSnapshot.onChainStatsFetchedAt, undefined)
-  assert.equal(afterOlderSnapshot.onChainReputationScore, undefined)
-
-  // A genuinely newer registration (seq 3) is accepted.
-  const newerRegPeer: PeerInfo = {
-    peerId: racePeerId,
-    providers: ['openai'],
-    lastSeen: recent + 5_000,
-    metadata: raceMeta,
-    onChainAgentId: 11,
-    onChainChannelCount: 40,
-    onChainTotalVolumeUsdcMicros: 100_000_000,
-    onChainUsageEpoch: 22,
-    onChainUsageShareBps: 500,
-    onChainPoolPowerShareBps: 1_000,
-    onChainWashFlagged: false,
-    onChainStatsFetchedAt: recent + 5_000,
-    onChainStatsSeq: 3,
-  }
-  applyTrustScore(newerRegPeer, recent + 5_000)
-  const newerRegScore = newerRegPeer.onChainReputationScore!
-  ;(proxy as any)._replacePeers([newerRegPeer])
-  const afterNewerRegistration = ((proxy as any)._cachedPeers as PeerInfo[]).find((p) => p.peerId === racePeerId)!
-  assert.equal(afterNewerRegistration.onChainAgentId, 11)
-  assert.equal(afterNewerRegistration.onChainReputationScore, newerRegScore)
-
-  // A delayed clear (seq 2 < 3) must NOT clear the newer registered snapshot.
-  ;(proxy as any)._replacePeers([{
-    peerId: racePeerId,
-    providers: ['openai'],
-    lastSeen: recent + 5_050,
-    metadata: raceMeta,
-    onChainStatsCleared: 'unregistered',
-    onChainStatsSeq: 2,
-  }])
-  const afterDelayedClear = ((proxy as any)._cachedPeers as PeerInfo[]).find((p) => p.peerId === racePeerId)!
-  assert.equal(afterDelayedClear.onChainAgentId, 11)
-  assert.equal(afterDelayedClear.onChainStatsFetchedAt, recent + 5_000)
-  assert.equal(afterDelayedClear.onChainReputationScore, newerRegScore)
-
-  // A delayed wash-flagged cached snapshot (seq 1 < 3) must NOT zero the newer clean snapshot.
-  ;(proxy as any)._replacePeers([{
-    peerId: racePeerId,
-    providers: ['openai'],
-    lastSeen: recent + 5_100,
-    metadata: raceMeta,
-    onChainAgentId: 11,
-    onChainWashFlagged: true,
-    onChainWashShareBps: 5_000,
-    onChainStatsFetchedAt: recent + 1_000,
-    onChainReputationScore: 0,
-    onChainStatsSeq: 1,
-  }])
-  const afterDelayedWash = ((proxy as any)._cachedPeers as PeerInfo[]).find((p) => p.peerId === racePeerId)!
-  assert.equal(afterDelayedWash.onChainWashFlagged, false)
-  assert.equal(afterDelayedWash.onChainReputationScore, newerRegScore)
-
-  // A strictly older chain snapshot without seq (fallback) must NOT overwrite or reapply wash flags either.
-  ;(proxy as any)._replacePeers([{
-    peerId: racePeerId,
-    providers: ['openai'],
-    lastSeen: recent + 5_150,
-    metadata: raceMeta,
-    onChainAgentId: 10,
-    onChainWashFlagged: true,
-    onChainStatsFetchedAt: recent + 1_000,
-    onChainReputationScore: 0,
-  }])
-  const afterStaleNoSeq = ((proxy as any)._cachedPeers as PeerInfo[]).find((p) => p.peerId === racePeerId)!
-  assert.equal(afterStaleNoSeq.onChainAgentId, 11)
-  assert.equal(afterStaleNoSeq.onChainWashFlagged, false)
-  assert.equal(afterStaleNoSeq.onChainReputationScore, newerRegScore)
-
-  // A newer incomplete read (seq 4 > 3) confirming washFlagged while reusing an older fetchedAt IS accepted.
-  const newerWashPeer: PeerInfo = {
-    ...newerRegPeer,
-    lastSeen: recent + 5_200,
-    onChainWashFlagged: true,
-    onChainWashShareBps: 5_000,
-    onChainStatsFetchedAt: recent + 1_000,
-    onChainStatsSeq: 4,
-  }
-  applyTrustScore(newerWashPeer, recent + 5_200)
-  ;(proxy as any)._replacePeers([newerWashPeer])
-  const afterNewerWash = ((proxy as any)._cachedPeers as PeerInfo[]).find((p) => p.peerId === racePeerId)!
-  assert.equal(afterNewerWash.onChainWashFlagged, true)
-  assert.equal(afterNewerWash.onChainReputationScore, 0)
-  assert.equal(afterNewerWash.trust?.washFlagged, true)
-})
-
-test('BuyerProxy._replacePeers keeps verified identity trust across normal refreshes when settlement is disabled', () => {
-  const recent = Date.now()
-  const noSettlementPeerId = 'b'.repeat(40) as PeerInfo['peerId']
-  const noSettlementMeta = makeVerifiedGithubPeerMetadata(noSettlementPeerId, recent, {
-    verifications: { github: [{ username: 'octocat', repository: 'proof' }] },
-  })
-  const noSettlementProxy = makeBuyerProxyWithPeers([], [], permissiveRouter())
-  ;(noSettlementProxy as any)._mergeStateFile = async () => true
-  ;(noSettlementProxy as any)._node.getPaymentsStatus = () => ({
-    configured: false,
-    buyerActive: false,
-    sellerActive: false,
-    chainId: null,
-    rpc: null,
-  })
-  const verifiedNoSettlement: PeerInfo = {
-    peerId: noSettlementPeerId,
-    providers: ['openai'],
-    lastSeen: recent,
-    metadata: noSettlementMeta,
-    verificationResults: makeVerifiedGithubResults(noSettlementPeerId, recent),
-    providerPricing: {
-      openai: {
-        defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
-        services: { 'free-model': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
-      },
-    },
-  }
-  applyTrustScore(verifiedNoSettlement, recent)
-  ;(noSettlementProxy as any)._replacePeers([verifiedNoSettlement])
-  const seededNoSettlement = ((noSettlementProxy as any)._cachedPeers as PeerInfo[])[0]!
-  assert.ok((seededNoSettlement.onChainReputationScore ?? 0) > 20)
-
-  // Subsequent normal refresh carries the cached proof and no incoming score, and withdraws the free model:
-  // identity trust survives and reflects the updated catalog (drops +5 free-model bonus, keeps identity points).
-  ;(noSettlementProxy as any)._replacePeers([{
-    peerId: noSettlementPeerId,
-    providers: ['openai'],
-    lastSeen: recent + 5_000,
-    metadata: makeVerifiedGithubPeerMetadata(noSettlementPeerId, recent + 5_000, {
-      verifications: { github: [{ username: 'octocat', repository: 'proof' }] },
-    }),
-    verificationResults: makeVerifiedGithubResults(noSettlementPeerId, recent),
-    providerPricing: {
-      openai: {
-        defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
-        services: { 'paid-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
-      },
-    },
-  }])
-  const refreshedNoSettlement = ((noSettlementProxy as any)._cachedPeers as PeerInfo[])[0]!
-  assert.equal(refreshedNoSettlement.trust?.identity?.kind, 'github')
-  assert.equal(refreshedNoSettlement.trust?.freeModels, null)
-  assert.ok((refreshedNoSettlement.onChainReputationScore ?? 0) > 10 && (refreshedNoSettlement.onChainReputationScore ?? 100) <= 20)
-})
-
-test('BuyerProxy refreshes peers on payments:rpc-ready only after owning the listener and when cached peers lack fresh on-chain stats', async (t) => {
-  const now = 1_750_000_000_000
-  const dataDir = await mkdtemp(join(tmpdir(), 'antseed-rpc-ready-'))
-  t.after(() => rm(dataDir, { recursive: true, force: true }))
-  const emitter = new EventEmitter()
-  let discoverCalls = 0
-  let stateWrites = 0
-  const node = Object.assign(emitter, {
-    router: null,
-    startBackgroundPeerDiscoverySweep: () => {},
-    peerDiscoverySweep: null,
-    discoverPeers: async (): Promise<PeerInfo[]> => {
-      discoverCalls += 1
-      return []
-    },
-  })
-
-  // 1. Before start() (and after an EADDRINUSE bind failure), rpc-ready triggers neither discovery nor state writes.
-  const blocker = createServer()
-  await new Promise<void>((resolve) => blocker.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise<void>((resolve) => blocker.close(() => resolve())))
-  const occupiedPort = (blocker.address() as AddressInfo).port
-
-  const failedProxy = new BuyerProxy({
-    adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
-    port: occupiedPort,
-    dataDir,
-    node: node as any,
-    now: () => now,
-  })
-  ;(failedProxy as any)._mergeStateFile = async () => {
-    stateWrites += 1
-    return true
-  }
-  ;(failedProxy as any)._cachedPeers = [{
-    peerId: 'a'.repeat(40) as PeerInfo['peerId'],
-    providers: ['openai'],
-    lastSeen: now,
-  }]
-  emitter.emit('payments:rpc-ready')
-  await Promise.resolve()
-  assert.equal(discoverCalls, 0)
-  assert.equal(stateWrites, 0)
-
-  await assert.rejects(() => failedProxy.start(), /EADDRINUSE/)
-  emitter.emit('payments:rpc-ready')
-  await Promise.resolve()
-  assert.equal(discoverCalls, 0)
-  assert.equal(stateWrites, 0)
-
-  // 2. Once a proxy owns its listener, rpc-ready refreshes missing/stale stats and skips fresh stats.
-  const proxy = new BuyerProxy({
-    adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
-    port: 0,
-    dataDir,
-    node: node as any,
-    now: () => now,
-  })
-  ;(proxy as any)._mergeStateFile = async () => true
-  await proxy.start()
-  t.after(() => proxy.stop().catch(() => {}))
-
-  // Fresh peer already has on-chain stats within TTL: rpc-ready should not trigger a redundant refresh.
-  ;(proxy as any)._cachedPeers = [{
-    peerId: 'a'.repeat(40) as PeerInfo['peerId'],
-    providers: ['openai'],
-    lastSeen: now,
-    onChainStatsFetchedAt: now - 10_000,
-    onChainReputationScore: 80,
-  }]
-  emitter.emit('payments:rpc-ready')
-  await Promise.resolve()
-  assert.equal(discoverCalls, 0)
-
-  // Missing on-chain stats: rpc-ready triggers an immediate refresh.
-  ;(proxy as any)._cachedPeers = [{
-    peerId: 'a'.repeat(40) as PeerInfo['peerId'],
-    providers: ['openai'],
-    lastSeen: now,
-  }]
-  emitter.emit('payments:rpc-ready')
-  await (proxy as any)._peerRefreshPromise
-  assert.equal(discoverCalls, 1)
-
-  // Stale on-chain stats past TTL: rpc-ready triggers a refresh.
-  ;(proxy as any)._cachedPeers = [{
-    peerId: 'a'.repeat(40) as PeerInfo['peerId'],
-    providers: ['openai'],
-    lastSeen: now,
-    onChainStatsFetchedAt: now - ON_CHAIN_STATS_TTL_MS,
-    onChainReputationScore: 80,
-  }]
-  emitter.emit('payments:rpc-ready')
-  await (proxy as any)._peerRefreshPromise
-  assert.equal(discoverCalls, 2)
-
-  // Mid-flight rpc-ready queues a follow-up refresh once the active discovery finishes with unscored peers.
-  let releaseMidFlight!: () => void
-  const midFlightGate = new Promise<void>((resolve) => { releaseMidFlight = resolve })
-  let markMidFlightStarted!: () => void
-  const midFlightStarted = new Promise<void>((resolve) => { markMidFlightStarted = resolve })
-  let followUpDone!: () => void
-  const followUpFinished = new Promise<void>((resolve) => { followUpDone = resolve })
-  const midPeerId = 'd'.repeat(40) as PeerInfo['peerId']
-  let midCall = 0
-  node.discoverPeers = async (): Promise<PeerInfo[]> => {
-    discoverCalls += 1
-    midCall += 1
-    if (midCall === 1) {
-      markMidFlightStarted()
-      await midFlightGate
-      // First pass finishes while RPC was down: peer has no on-chain stats.
-      return [{ peerId: midPeerId, providers: ['openai'], lastSeen: now }]
-    }
-    const scored: PeerInfo = {
-      peerId: midPeerId,
-      providers: ['openai'],
-      lastSeen: now + 100,
-      onChainStatsFetchedAt: now + 100,
-      onChainReputationScore: 88,
-    }
-    followUpDone()
-    return [scored]
-  }
-  ;(proxy as any)._cachedPeers = [{ peerId: midPeerId, providers: ['openai'], lastSeen: now }]
-  const firstRefresh = (proxy as any)._refreshPeersNow() as Promise<PeerInfo[]>
-  await midFlightStarted
-  // RPC recovers while the first discovery is still in flight.
-  emitter.emit('payments:rpc-ready')
-  releaseMidFlight()
-  await firstRefresh
-  await followUpFinished
-  await (proxy as any)._peerRefreshPromise
-  assert.equal(discoverCalls, 4)
-  const recoveredPeer = ((proxy as any)._cachedPeers as PeerInfo[]).find((p) => p.peerId === midPeerId)!
-  assert.equal(recoveredPeer.onChainReputationScore, 88)
-  assert.equal(recoveredPeer.onChainStatsFetchedAt, now + 100)
-
-  // Stopped proxy detaches its listener and ignores late rpc-ready events.
-  await proxy.stop()
-  emitter.emit('payments:rpc-ready')
-  await Promise.resolve()
-  assert.equal(discoverCalls, 4)
 })
 
 test('parsePersistedPeers leaves metadata undefined when sellerContract is absent', () => {
@@ -10701,4 +9963,344 @@ test('chat cache_control: an Anthropic request to an Anthropic seller passes as 
   // The spacing is not what a re-serialized body would have, so equal bytes mean no translation ran.
   const raw = JSON.stringify(cachedMessagesBody(), null, 1)
   assert.equal(await bytesSentToPeer(peer, raw, '/v1/messages'), raw)
+})
+
+function streamLimitFault(requestId: string): never {
+  throw buyerFault(`Stream ${requestId} exceeded max buffered size (128 bytes)`, 'buyer-stream-limit')
+}
+
+test('mid-stream buyer-stream-limit aborts native HTTP streams instead of ending with a clean 200 EOF', async () => {
+  const peer = chatOnlySeller('b')
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  let releaseOverflow!: () => void
+  const overflowGate = new Promise<void>((resolve) => { releaseOverflow = resolve })
+  ;(proxy as any)._node.sendRequestStream = streamingSellerStub(
+    ['data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"partial"}}]}\n\n'],
+    { 'content-type': 'text/event-stream' },
+    {
+      failAfterChunks: async (requestId) => {
+        await overflowGate
+        return streamLimitFault(requestId)
+      },
+    },
+  )
+
+  const serverErrors: Error[] = []
+  const server = createServer((req, res) => {
+    res.on('error', (err) => { serverErrors.push(err) })
+    void (proxy as any)._handleRequest(req, res)
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as AddressInfo).port
+
+  try {
+    // Wait until the client actually receives the partial SSE chunk before overflowing.
+    const outcome = await postStreamingChat(port, { onData: () => releaseOverflow() })
+
+    assert.equal(outcome.timedOut, false, 'streaming HTTP request must not time out before receiving the partial chunk')
+    assert.equal(outcome.statusCode, 200)
+    assert.match(outcome.body, /partial/)
+    assert.equal(outcome.endedCleanly, false, 'HTTP client must not receive a clean chunked EOF after buyer-stream-limit')
+    assert.equal(outcome.complete, false, 'HTTP response must be marked incomplete on abrupt stream termination')
+    assert.equal(outcome.failed, true, 'HTTP client must observe an aborted/error transfer')
+    assert.deepEqual(serverErrors, [], 'destroying the server response without an error argument must not emit server-side errors')
+  } finally {
+    releaseOverflow()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
+test('mid-stream buyer-stream-limit reports the local buffer limit on translated streams and aborts if already ended', async () => {
+  const peer = chatOnlySeller('d')
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  ;(proxy as any)._node.sendRequestStream = streamingSellerStub(
+    ['data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"example-model","choices":[{"index":0,"delta":{"role":"assistant","content":"partial"},"finish_reason":null}]}\n\n'],
+    { 'content-type': 'text/event-stream' },
+    { failAfterChunks: streamLimitFault },
+  )
+
+  const res = await invokeProxy(proxy, messagesRequest({ ...cachedMessagesBody(), stream: true }))
+  assert.equal(res.statusCode, 200)
+  assert.equal(res.destroyed, false)
+  assert.equal(res.writableEnded, true)
+  assert.match(res.body, /partial/)
+  assert.match(res.body, /event: error/)
+  assert.match(res.body, /local stream buffer limit/)
+  assert.doesNotMatch(res.body, /upstream ended the stream/i)
+  assert.doesNotMatch(res.body, /event: message_stop/)
+
+  // If the adapter already ended cleanly (e.g. Anthropic message_stop) before trailing bytes hit buyer-stream-limit, abort instead of res.end().
+  const anthropicPeer = makePeer('e', ['anthropic'])
+  anthropicPeer.providerServiceApiProtocols = {
+    anthropic: { services: { 'example-model': ['anthropic-messages'] } },
+  }
+  const anthropicProxy = makeBuyerProxyWithPeers([anthropicPeer], [anthropicPeer], permissiveRouter())
+  ;(anthropicProxy as any)._node.sendRequestStream = streamingSellerStub(
+    [
+      'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_2","model":"example-model","usage":{"input_tokens":5,"output_tokens":0}}}\n\n'
+      + 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}\n\n'
+      + 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n'
+      + 'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ],
+    { 'content-type': 'text/event-stream' },
+    { failAfterChunks: streamLimitFault },
+  )
+  const trailingOverflow = await invokeProxy(anthropicProxy, makeProxyRequest({
+    path: '/v1/chat/completions',
+    headers: { accept: 'text/event-stream' },
+    body: { model: 'example-model', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(trailingOverflow.statusCode, 200)
+  assert.equal(trailingOverflow.destroyed, true)
+  assert.equal(trailingOverflow.writableEnded, false)
+})
+
+test('sealed Responses stream holds event-name-only response.completed so later buyer-stream-limit delivers translated error', async () => {
+  const responsesPeer = makePeer('f', ['openai'])
+  responsesPeer.providerServiceApiProtocols = {
+    openai: { services: { 'example-model': ['openai-responses'] } },
+  }
+  const proxy = makeBuyerProxyWithPeers([responsesPeer], [responsesPeer], permissiveRouter())
+  ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, sent: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+    const start = { requestId: sent.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() }
+    callbacks.onResponseStart?.(start, { streaming: true })
+    const hold = new WorkerStreamEndHold()
+    const frames = [
+      'event: response.output_text.delta\ndata: {"delta":"partial"}\n\n',
+      'event: response.completed\ndata: {"response":{"id":"resp_1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]}]}}\n\n',
+    ]
+    for (const frame of frames) {
+      const forward = hold.push(Buffer.from(frame))
+      if (forward.length > 0) {
+        await callbacks.onResponseChunk?.({ requestId: sent.requestId, data: forward, done: false })
+      }
+    }
+    return streamLimitFault(sent.requestId)
+  }
+
+  const res = await invokeProxy(proxy, messagesRequest({ ...cachedMessagesBody(), stream: true }))
+  assert.equal(res.statusCode, 200)
+  assert.equal(res.destroyed, false)
+  assert.equal(res.writableEnded, true)
+  assert.match(res.body, /partial/)
+  assert.match(res.body, /event: error/)
+  assert.match(res.body, /local stream buffer limit/)
+  assert.doesNotMatch(res.body, /event: message_stop/)
+})
+
+test('mid-stream buyer-stream-limit on a translated HTTP stream records BuyerTelemetry as failed/local_error', async () => {
+  const makeTelemetry = () => {
+    const events: PostHogEvent[] = []
+    const telemetry = new BuyerTelemetry({
+      configPath: null,
+      getDistinctId: () => '0x1111111111111111111111111111111111111111',
+      env: { POSTHOG_HOST: 'https://posthog.example.com', POSTHOG_PROJECT_API_KEY: 'phc_test' },
+      sender: async (batch) => { events.push(...batch) },
+      forceEnabled: true,
+    })
+    return { events, telemetry }
+  }
+  const makeProxy = (telemetry: BuyerTelemetry) => {
+    const peer = chatOnlySeller('g')
+    const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter(), undefined, undefined, undefined, { telemetry })
+    ;(proxy as any)._node.sendRequestStream = streamingSellerStub(
+      ['data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"example-model","choices":[{"index":0,"delta":{"role":"assistant","content":"partial"},"finish_reason":null}]}\n\n'],
+      { 'content-type': 'text/event-stream' },
+      { failAfterChunks: streamLimitFault },
+    )
+    return proxy
+  }
+
+  // 1) Real http.createServer + ServerResponse end-to-end check.
+  const httpRun = makeTelemetry()
+  const httpProxy = makeProxy(httpRun.telemetry)
+  const server = createServer((req, res) => {
+    void (httpProxy as any)._handleRequest(req, res)
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as AddressInfo).port
+
+  try {
+    const response = await collectStreamingHttpOutcome(
+      (onResponse) => httpRequest(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path: '/v1/messages',
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
+        },
+        onResponse,
+      ),
+      { body: JSON.stringify({ ...cachedMessagesBody(), stream: true }) },
+    )
+
+    assert.equal(response.statusCode, 200)
+    assert.equal(response.endedCleanly, true)
+    assert.equal(response.headers['trailer'], STREAM_ERROR_TRAILER_HEADER)
+    assert.equal(response.trailers[STREAM_ERROR_CODE_TRAILER], 'buyer_stream_limit')
+    assert.equal(response.trailers[STREAM_ERROR_MESSAGE_TRAILER], 'Response exceeded local stream buffer limit')
+    assert.match(response.body, /partial/)
+    assert.match(response.body, /event: error/)
+    assert.match(response.body, /local stream buffer limit/)
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await httpRun.telemetry.close()
+  }
+
+  const httpFinished = httpRun.events.filter((event) => event.event === 'buyer_request_finished').map((event) => event.properties)
+  assert.equal(httpFinished.length, 1)
+  assert.equal(httpFinished[0]!['outcome'], 'failed')
+  assert.equal(httpFinished[0]!['failure_reason'], 'local_error')
+
+  // 2) Close firing immediately on res.end() before the outer await resumes must still see trace.interrupted = 'buyer'.
+  const earlyCloseRun = makeTelemetry()
+  const earlyCloseProxy = makeProxy(earlyCloseRun.telemetry)
+  const emitter = new EventEmitter()
+  const baseRes = makeProxyResponse()
+  const origEnd = baseRes.end.bind(baseRes)
+  const res = Object.assign(baseRes, {
+    once: emitter.once.bind(emitter),
+    on: emitter.on.bind(emitter),
+    end(chunk?: string | Buffer | Uint8Array) {
+      origEnd(chunk)
+      queueMicrotask(() => emitter.emit('close'))
+      return res
+    },
+  })
+  await (earlyCloseProxy as any)._handleRequest(messagesRequest({ ...cachedMessagesBody(), stream: true }), res)
+  await earlyCloseRun.telemetry.close()
+
+  const earlyFinished = earlyCloseRun.events.filter((event) => event.event === 'buyer_request_finished').map((event) => event.properties)
+  assert.equal(earlyFinished.length, 1)
+  assert.equal(earlyFinished[0]!['outcome'], 'failed')
+  assert.equal(earlyFinished[0]!['failure_reason'], 'local_error')
+})
+
+test('buyer-stream-limit before first payload byte on a native stream returns a structured HTTP error instead of resetting the socket', async () => {
+  const events: PostHogEvent[] = []
+  const telemetry = new BuyerTelemetry({
+    configPath: null,
+    getDistinctId: () => '0x1111111111111111111111111111111111111111',
+    env: { POSTHOG_HOST: 'https://posthog.example.com', POSTHOG_PROJECT_API_KEY: 'phc_test' },
+    sender: async (batch) => { events.push(...batch) },
+    forceEnabled: true,
+  })
+  const peer = chatOnlySeller('9')
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter(), undefined, undefined, undefined, { telemetry })
+  // Stream opens with an empty start frame and an empty plaintext chunk (e.g., sealed wire events),
+  // then trips buyer-stream-limit before any non-empty payload bytes reach the HTTP client.
+  ;(proxy as any)._node.sendRequestStream = streamingSellerStub(
+    [''],
+    { 'content-type': 'text/event-stream' },
+    { failAfterChunks: streamLimitFault },
+  )
+
+  const serverErrors: Error[] = []
+  const server = createServer((req, res) => {
+    res.on('error', (err) => { serverErrors.push(err) })
+    void (proxy as any)._handleRequest(req, res)
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as AddressInfo).port
+
+  try {
+    const limitOutcome = await postStreamingChat(port)
+    assert.equal(limitOutcome.failed, false, 'client must receive a structured HTTP error response, not a socket reset')
+    assert.equal(limitOutcome.endedCleanly, true)
+    assert.equal(limitOutcome.complete, true)
+    assert.equal(limitOutcome.statusCode, 503)
+    assert.match(String(limitOutcome.headers['content-type'] ?? ''), /application\/json/)
+    assert.equal(limitOutcome.headers['x-antseed-fault-attribution'], 'buyer')
+    const parsed = JSON.parse(limitOutcome.body) as { error?: { code?: string; param?: string; message?: string } }
+    assert.equal(parsed.error?.code, 'antseed_buyer_fault')
+    assert.equal(parsed.error?.param, 'buyer-stream-limit')
+    assert.match(parsed.error?.message ?? '', /exceeded max buffered size/i)
+
+    // Clean empty native stream still flushes HTTP 200 SSE headers and completes cleanly.
+    ;(proxy as any)._node.sendRequestStream = streamingSellerStub([], { 'content-type': 'text/event-stream' })
+    const emptyOutcome = await postStreamingChat(port)
+    assert.equal(emptyOutcome.failed, false)
+    assert.equal(emptyOutcome.endedCleanly, true)
+    assert.equal(emptyOutcome.complete, true)
+    assert.equal(emptyOutcome.statusCode, 200)
+    assert.match(String(emptyOutcome.headers['content-type'] ?? ''), /text\/event-stream/)
+    assert.equal(emptyOutcome.body, '')
+    assert.deepEqual(serverErrors, [])
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await telemetry.close()
+  }
+
+  const finished = events.filter((event) => event.event === 'buyer_request_finished').map((event) => event.properties)
+  assert.equal(finished.length, 2)
+  assert.equal(finished[0]!['outcome'], 'failed')
+  assert.equal(finished[0]!['failure_reason'], 'local_error')
+  assert.equal(finished[1]!['outcome'], 'success')
+
+  const attempts = events.filter((event) => event.event === 'buyer_seller_attempt').map((event) => event.properties)
+  assert.equal(attempts.length, 2)
+  assert.equal(attempts[0]!['outcome'], 'failed')
+  assert.equal(attempts[0]!['failure_reason'], 'local_error')
+})
+
+test('disconnect after an empty native stream start frame does not retry another seller', async () => {
+  const events: PostHogEvent[] = []
+  const telemetry = new BuyerTelemetry({
+    configPath: null,
+    getDistinctId: () => '0x1111111111111111111111111111111111111111',
+    env: { POSTHOG_HOST: 'https://posthog.example.com', POSTHOG_PROJECT_API_KEY: 'phc_test' },
+    sender: async (batch) => { events.push(...batch) },
+    forceEnabled: true,
+  })
+  const seller1 = chatOnlySeller('a')
+  const seller2 = chatOnlySeller('b')
+  seller1.reputationScore = 95
+  seller2.reputationScore = 80
+  const proxy = makeBuyerProxyWithPeers([seller1, seller2], [seller1, seller2], permissiveRouter(), undefined, undefined, undefined, { telemetry })
+  const calledPeers: string[] = []
+  ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, sent: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+    calledPeers.push(peer.peerId)
+    if (peer.peerId === seller1.peerId) {
+      const start = { requestId: sent.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() }
+      callbacks.onResponseStart?.(start, { streaming: true })
+      throw new Error(`Connection to ${peer.peerId} closed during request ${sent.requestId}`)
+    }
+    const start = { requestId: sent.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() }
+    callbacks.onResponseStart?.(start, { streaming: true })
+    const chunk = 'data: {"id":"chatcmpl-2","choices":[{"delta":{"content":"from-seller-2"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+    await callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(chunk), done: true })
+    return { ...start, body: Buffer.from(chunk) }
+  }
+
+  const server = createServer((req, res) => {
+    void (proxy as any)._handleRequest(req, res)
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as AddressInfo).port
+
+  try {
+    const outcome = await postStreamingChat(port)
+    assert.deepEqual(calledPeers, [seller1.peerId], 'must not dispatch a second seller after seller 1 started streaming')
+    assert.equal(outcome.failed, false, 'client must receive a clean HTTP error response instead of hanging or resetting')
+    assert.equal(outcome.endedCleanly, true)
+    assert.equal(outcome.complete, true)
+    assert.equal(outcome.statusCode, 502)
+    assert.doesNotMatch(outcome.body, /from-seller-2/)
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await telemetry.close()
+  }
+
+  const finished = events.filter((event) => event.event === 'buyer_request_finished').map((event) => event.properties)
+  assert.equal(finished.length, 1)
+  assert.equal(finished[0]!['outcome'], 'failed')
+  assert.equal(finished[0]!['failure_reason'], 'seller_dropped_before_output')
+  assert.equal(finished[0]!['fell_back'], false)
+  assert.equal(finished[0]!['sellers_tried'], '1')
+
+  const attempts = events.filter((event) => event.event === 'buyer_seller_attempt').map((event) => event.properties)
+  assert.equal(attempts.length, 1)
+  assert.equal(attempts[0]!['outcome'], 'failed')
+  assert.equal(attempts[0]!['failure_reason'], 'seller_dropped_before_output')
 })

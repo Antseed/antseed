@@ -103,22 +103,6 @@ test('a DIFF-penalized trust score names the verification verdict', () => {
   assert.deepEqual(preferenceExclusionReasons(prefs, id('a'), 9, penalty), [`trust 9 (${penalty}) below buyer minimum 60`])
 })
 
-test('unavailable on-chain trust reports why the seller is excluded while keeping minTrustScore enforced', () => {
-  assert.deepEqual(
-    policyExclusionReasons({ minTrustScore: 60 }, facts({ trustScore: null, trustUnavailable: true })),
-    ['trust unverified (on-chain data unavailable), minimum 60'],
-  )
-  assert.deepEqual(
-    policyExclusionReasons({ minTrustScore: 0 }, facts({ trustScore: null, trustUnavailable: true })),
-    [],
-  )
-  const prefs = { preferFreePeers: false, maxInputUsdPerMillion: 25, minTrustScore: 60, allowedPeerIds: [], blockedPeerIds: [] }
-  assert.deepEqual(
-    preferenceExclusionReasons(prefs, id('a'), null, null, true),
-    ['trust unverified (on-chain data unavailable), buyer minimum 60'],
-  )
-})
-
 test('buyer hard limits narrow a gateway policy; routing preferences are not part of them', () => {
   const buyer = buyerHardPolicy({ minPeerReputation: 50, verifierRequired: true })
   assert.deepEqual(buyer, { minReputation: 50, requireVerified: true })

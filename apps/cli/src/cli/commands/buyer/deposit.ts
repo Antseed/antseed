@@ -14,8 +14,7 @@ import {
   parseUsdcToBaseUnits,
 } from '../../payment-utils.js'
 import { AntseedNode, peerRelaysSweeps } from '@antseed/node'
-import { parseBootstrapList, toBootstrapConfig } from '@antseed/node/discovery'
-import { buildBuyerBootstrapEntries } from './start.js'
+import { standaloneBuyerNodeOptions } from '../../../config/buyer-network.js'
 import {
   DepositWatcher,
   reserveBaseUnits,
@@ -247,10 +246,7 @@ async function watchStandalone(
   let latestReceipt: AttributedSweepReceipt | null = null
   const ensureNode = async (): Promise<AntseedNode> => {
     if (node) return node
-    const bootstrapNodes = toBootstrapConfig(
-      parseBootstrapList(buildBuyerBootstrapEntries(config.network?.bootstrapNodes)),
-    )
-    node = new AntseedNode({ role: 'buyer', bootstrapNodes, allowPrivateIPs: true, dataDir, autoReconcileBuyerChannels: false })
+    node = new AntseedNode(standaloneBuyerNodeOptions(config.network, dataDir))
     await node.start()
     node.on('sweep:receipt', (event: AttributedSweepReceipt) => {
       if (supersedesSweepReceipt(latestReceipt, event)) latestReceipt = event

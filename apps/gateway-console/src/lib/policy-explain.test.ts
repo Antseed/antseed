@@ -86,19 +86,4 @@ describe('which level keeps a seller out', () => {
   it('counts what each level keeps out', () => {
     expect(Object.fromEntries(exclusionCounts(preview, PEERS))).toEqual({ buyer: 1, gateway: 1, workspace: 1 })
   })
-
-  it('explains missing trust score as unavailable rather than zero', () => {
-    const unscored = { ...candidate(C, false, 0), trustScore: null }
-    const withUnscored: RoutePreview = {
-      ...preview,
-      sources: [
-        { level: 'buyer', id: null, policy: { minTrustScore: 60 } },
-        { level: 'gateway', id: null, policy: { minTrustScore: 0 } },
-      ],
-      candidates: [unscored],
-    }
-    expect(exclusionsFor(withUnscored, unscored, PEERS).map((entry) => `${entry.level}: ${entry.rule}`)).toEqual([
-      'buyer: requires trust 60+ (trust score unavailable)',
-    ])
-  })
 })

@@ -49,6 +49,8 @@ export interface PeerInfo {
   displayName?: string;
   /** Last known STUN-resolved public address. */
   publicAddress?: string;
+  /** Validated DHT discovery endpoint kept as a guarded fallback when `publicAddress` is a different override. */
+  discoveryAddress?: string;
   /** Last seen timestamp (Unix ms). */
   lastSeen: number;
   /**
@@ -146,21 +148,6 @@ export interface PeerInfo {
    * Used to throttle repeat chain reads across discovery cycles.
    */
   onChainStatsFetchedAt?: number;
-  /**
-   * Authoritative negative outcome from the buyer's on-chain check:
-   * - `'unregistered'`: registry confirmed the seller has no agent id
-   * - `'unauthorized'`: seller contract confirmed this peer is not an authorized operator
-   * Consumed by BuyerProxy when merging peer updates so stale cached on-chain
-   * snapshots are cleared instead of restored. Not persisted.
-   */
-  onChainStatsCleared?: 'unregistered' | 'unauthorized';
-  /**
-   * Monotonic per-process sequence assigned when the node starts an on-chain
-   * trust read for this peer. Lets BuyerProxy ignore out-of-order chain
-   * snapshots, clears, and wash verdicts from overlapping discovery passes.
-   * Not persisted.
-   */
-  onChainStatsSeq?: number;
   /** Full peer metadata, if available (set after metadata resolution). */
   metadata?: PeerMetadata;
   /** Buyer-computed results for external ownership claims announced in metadata. */

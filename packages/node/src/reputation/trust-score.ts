@@ -63,69 +63,6 @@ export const TRUST_HISTORY_VOLUME_USDC_MICROS_TARGET = 100_000_000;
 /** Dynamic range of the share curve: a share of 1/SHARE_CURVE_RANGE maps to ~0. */
 export const SHARE_CURVE_RANGE = 1_000;
 
-/**
- * On-chain trust snapshot fields populated by the buyer's chain reads. Preserved
- * across partial metadata/verification updates for the same seller contract, and
- * cleared on contract rotation or authoritative negative on-chain outcomes.
- */
-const ON_CHAIN_SNAPSHOT_FIELDS = [
-  'onChainStatsFetchedAt',
-  'onChainAgentId',
-  'onChainChannelCount',
-  'onChainGhostCount',
-  'onChainTotalVolumeUsdcMicros',
-  'onChainLastSettledAtSec',
-  'onChainStakedAtSec',
-  'onChainUsageEpoch',
-  'onChainUsageShareBps',
-  'onChainUsageLastEpochUsdcMicros',
-  'onChainPoolStakeAnts',
-  'onChainPoolPowerShareBps',
-  'onChainWashFlagged',
-  'onChainWashShareBps',
-  'onChainSybilRisk',
-  'onChainSybilFlags',
-  'onChainReputationScore',
-  'trust',
-] as const satisfies readonly (keyof PeerInfo)[];
-
-/** On-chain model-verification verdict fields tied to the seller's agent id. */
-const ON_CHAIN_VERDICT_FIELDS = [
-  'onChainDiffServices',
-  'onChainSameServices',
-  'onChainVerificationStatus',
-  'onChainVerificationFetchedAt',
-] as const satisfies readonly (keyof PeerInfo)[];
-
-function copyPeerFields<K extends keyof PeerInfo>(target: PeerInfo, source: PeerInfo, fields: readonly K[]): void {
-  for (const field of fields) {
-    if (source[field] !== undefined) target[field] = source[field];
-    else delete target[field];
-  }
-}
-
-/** Normalized lowercase `sellerContract` (without `0x` prefix), or `null` when unset. */
-export function peerSellerContract(peer: Pick<PeerInfo, 'metadata'>): string | null {
-  const contract = peer.metadata?.sellerContract;
-  return contract ? contract.toLowerCase().replace(/^0x/, '') : null;
-}
-
-/** Copy all chain-derived trust snapshot fields from `source` to `target`, deleting any absent on `source`. */
-export function copyOnChainSnapshot(target: PeerInfo, source: PeerInfo): void {
-  copyPeerFields(target, source, ON_CHAIN_SNAPSHOT_FIELDS);
-}
-
-/** Copy all on-chain model-verification verdict fields from `source` to `target`, deleting any absent on `source`. */
-export function copyOnChainVerdicts(target: PeerInfo, source: PeerInfo): void {
-  copyPeerFields(target, source, ON_CHAIN_VERDICT_FIELDS);
-}
-
-/** Clear all chain-derived stats, verdicts, and trust score fields from a peer. */
-export function clearOnChainTrustFields(peer: PeerInfo): void {
-  for (const field of ON_CHAIN_SNAPSHOT_FIELDS) delete peer[field];
-  for (const field of ON_CHAIN_VERDICT_FIELDS) delete peer[field];
-}
-
 export interface TrustBreakdown {
   /** Final trust score, 0-100. */
   score: number;
@@ -266,16 +203,4 @@ function verificationMultiplierBps(peer: PeerInfo, nowMs: number): number | null
 /** Trust score alone, or `null` when the peer is unscored. */
 export function trustScore(peer: PeerInfo, nowMs = Date.now()): number | null {
   return computeTrustScore(peer, nowMs)?.score ?? null;
-}
-
-/**
- * Compute and store the trust score on the peer; leaves the fields untouched
- * when the peer is unscored.
- */
-export function applyTrustScore(peer: PeerInfo, nowMs = Date.now()): TrustBreakdown | null {
-  const trust = computeTrustScore(peer, nowMs);
-  if (!trust) return null;
-  peer.trust = trust;
-  peer.onChainReputationScore = trust.score;
-  return trust;
 }
