@@ -2128,7 +2128,7 @@ test('a gateway price cap judges the service that is sent and billed, not anothe
   const base = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
   const seller = makePeer('a', { input: 1, output: 1, trust: 90 })
   seller.providerPricing = { openai: { defaults: base, services: {
-    'Model-X': { inputUsdPerMillion: 2, outputUsdPerMillion: 2 },
+    'Model-X': { inputUsdPerMillion: 2, outputUsdPerMillion: 20 },
     'model-x': { ...base, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] },
   } } }
   seller.providerServiceApiProtocols = { openai: { services: { 'Model-X': ['openai-chat-completions'], 'model-x': ['openai-chat-completions'] } } }

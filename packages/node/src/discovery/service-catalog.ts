@@ -4,6 +4,7 @@ import { AUDIO_SPEECH_PROTOCOLS, NATIVE_VIDEO_PROTOCOLS, isAudioSpeechProtocol, 
 import { isServiceHealthFailing, providerServiceHealthFor, providerServicePerformanceFor, type ServiceCapabilities, type ServiceHealth, type ServicePerformance, type ServiceTokenPricing } from '@antseed/protocol/peer-metadata';
 import type { ProviderServiceHealthMatrixEntry, ProviderServicePerformanceMatrixEntry } from '@antseed/protocol/peer-pricing';
 import { componentMatchesAttributes } from '@antseed/protocol/billing';
+import { pricingLevels } from '@antseed/protocol/token-pricing';
 
 export type CatalogServiceProtocol =
   | 'anthropic-messages'
@@ -364,7 +365,10 @@ function comparableOfferPrice(offer: NetworkServiceOffer): number {
   if (offer.inputUsdPerMillion === undefined || offer.outputUsdPerMillion === undefined) {
     return Number.POSITIVE_INFINITY;
   }
-  return offer.inputUsdPerMillion + offer.outputUsdPerMillion;
+  // The most it can charge, which is what price caps judge: a low base price must not hide an offer within them.
+  const levels = pricingLevels(offer as ServiceTokenPricing);
+  return Math.max(...levels.map((level) => Math.max(level.inputUsdPerMillion, level.cacheWriteUsdPerMillion ?? 0)))
+    + Math.max(...levels.map((level) => level.outputUsdPerMillion));
 }
 
 export function compareNetworkServiceOfferPrice(a: NetworkServiceOffer, b: NetworkServiceOffer): number {

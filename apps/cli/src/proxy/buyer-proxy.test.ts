@@ -10394,3 +10394,27 @@ test('a pin through a seller\'s affordable provider is not refused for the price
   assert.equal(response.statusCode, 200)
   assert.deepEqual(providers, ['second'])
 })
+
+test('a seller\'s long-context offer over the price cap does not hide its flat offer within it', async () => {
+  const base = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
+  const seller = makePeer('a', ['tiered', 'flat'])
+  seller.reputationScore = 90
+  seller.providerPricing = {
+    tiered: { defaults: base, services: { 'kimi-k3': { ...base, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 10, outputUsdPerMillion: 1 }] } } },
+    flat: { defaults: base, services: { 'kimi-k3': { inputUsdPerMillion: 2, outputUsdPerMillion: 1 } } },
+  }
+  const chat = { services: { 'kimi-k3': ['openai-chat-completions'] } }
+  seller.providerServiceApiProtocols = { tiered: chat, flat: chat } as PeerInfo['providerServiceApiProtocols']
+  const maxPricing = { inputUsdPerMillion: 3, outputUsdPerMillion: 5 }
+  const router = await localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: maxPricing }) })
+  const proxy = makeBuyerProxyWithPeers([seller], [seller], router, undefined, undefined, undefined, { maxPricing })
+  const providers: Array<string | undefined> = []
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+    providers.push(request.headers['x-antseed-provider'])
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ ok: true })) }
+  }
+  for (const headers of [{}, { 'x-antseed-pin-peer': seller.peerId }] as Array<Record<string, string>>) {
+    assert.equal((await invokeProxy(proxy, makeProxyRequest({ body: { model: 'kimi-k3', messages: [] }, headers }))).statusCode, 200)
+  }
+  assert.deepEqual(providers, ['flat', 'flat'])
+})
