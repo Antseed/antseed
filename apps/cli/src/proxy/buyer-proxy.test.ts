@@ -8920,7 +8920,7 @@ function makeSpreadingProxy(adaptiveRouting: { random: () => number; exploration
   const forwarded = captureForwardedHeaders(proxy)
   const send = (body: Record<string, unknown>, headers: Record<string, string> = SDK_HEADERS) =>
     invokeProxy(proxy, makeProxyRequest({ headers, body: { model: 'gpt-5', ...body } }))
-  return { proxy, forwarded, send, cheap, pricier, extra }
+  return { proxy, forwarded, send, clock, cheap, pricier, extra }
 }
 
 test('a chained Responses request or one with its own session_id gets no derived session', async () => {
@@ -8947,10 +8947,10 @@ test('a conversation that opens with a title-like prompt or an image keeps one d
 })
 
 const OPENING = [{ role: 'user', content: 'Refactor the payment service.' }]
-/** The conversation that opened with `opening`, `turns` answers later. */
-const laterTurn = (opening: unknown[], turns = 1): unknown[] => [
+/** The conversation that opened with `opening`, `turns` answers later. Its `name` tells its answers from another one's. */
+const laterTurn = (opening: unknown[], turns = 1, name = ''): unknown[] => [
   ...opening,
-  ...Array.from({ length: turns }, (_, n) => [{ role: 'assistant', content: `answer ${n}` }, { role: 'user', content: `turn ${n + 2}` }]).flat(),
+  ...Array.from({ length: turns }, (_, n) => [{ role: 'assistant', content: `${name} answer ${n}` }, { role: 'user', content: `turn ${n + 2}` }]).flat(),
 ]
 
 test('a conversation with no session id stays on the seller that answered its first turn, also one the buyer probed', async () => {
@@ -9013,11 +9013,8 @@ test('a conversation with no session id stays on its seller through a loop of to
 test('two conversations with one opening each stay on their own seller, however long the other one grows', async () => {
   let draw = 0
   const { proxy, forwarded, send, cheap, pricier } = makeSpreadingProxy({ random: () => draw, explorationRate: 0 })
-  const chat = (name: string, turns: number): unknown[] => [
-    ...OPENING, ...Array.from({ length: turns }, (_, n) => [{ role: 'assistant', content: `${name} answer ${n}` }, { role: 'user', content: `${name} turn ${n}` }]).flat(),
-  ]
   const servedBy = async (name: string, turns: number): Promise<string | undefined> => {
-    await send({ messages: chat(name, turns) })
+    await send({ messages: laterTurn(OPENING, turns, name) })
     return forwarded.at(-1)?.peerId
   }
   assert.equal(await servedBy('a', 0), cheap.peerId)
@@ -9041,6 +9038,51 @@ test('two conversations with one opening each stay on their own seller, however 
 
   for (let n = 0; n < 20; n += 1) await send({ messages: [...OPENING, { role: 'user', content: `document ${n}` }] })
   assert.equal([...(proxy as any)._derivedSessionAnswers.values()][0].size, 8, 'one opening keeps at most 8 answered requests')
+})
+
+test('a turn sent again, or with only user messages added, is routed freely, not to the seller of the shared opening', async () => {
+  for (const again of [[], [{ role: 'user', content: 'And be brief.' }]]) {
+    let draw = 0
+    const { forwarded, send, cheap, pricier } = makeSpreadingProxy({ random: () => draw, explorationRate: 0 })
+    await send({ messages: OPENING })
+    await send({ messages: laterTurn(OPENING, 1, 'a') })
+    draw = 0.99
+    await send({ messages: OPENING })
+    await send({ messages: laterTurn(OPENING, 1, 'b') })
+    // Conversation b now holds the opening. A free draw goes to a's own seller, then away from it.
+    draw = 0
+    const retry = [...laterTurn(OPENING, 1, 'a'), ...again]
+    await send({ messages: retry })
+    draw = 0.99
+    await send({ messages: laterTurn(retry) })
+    draw = 0
+    await send({ messages: laterTurn(OPENING, 2, 'b') })
+    await send({ messages: laterTurn(OPENING, 1, 'c') })
+    const [a, b] = [cheap.peerId, pricier.peerId]
+    assert.deepEqual(forwarded.map(entry => entry.peerId), [a, a, b, b, a, a, b, b], again.length ? 'one more user message' : 'the same turn')
+  }
+})
+
+test('a turn sent again after a failover does not go back to the seller of the opening', async () => {
+  let draw = 0
+  const { proxy, forwarded, send, clock, cheap, pricier } = makeSpreadingProxy({ random: () => draw, explorationRate: 0 })
+  const answerFrom = (proxy as any)._node.sendRequest
+  let cheapFails = false
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    const ok = await answerFrom(peer, request)
+    return cheapFails && peer.peerId === cheap.peerId ? jsonResponse(request.requestId, 503, { error: { message: 'down' } }) : ok
+  }
+  await send({ messages: OPENING })
+  cheapFails = true
+  await send({ messages: laterTurn(OPENING) })
+  cheapFails = false
+  clock.advance(60 * 60_000)
+  draw = 0.99
+  await send({ messages: laterTurn(OPENING) })
+  draw = 0
+  await send({ messages: laterTurn(OPENING, 2) })
+  const [a, b] = [cheap.peerId, pricier.peerId]
+  assert.deepEqual(forwarded.map(entry => entry.peerId), [a, a, b, b, b])
 })
 
 test('calls that only add user messages to an answered prompt keep spreading over sellers', async () => {

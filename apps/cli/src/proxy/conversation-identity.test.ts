@@ -448,6 +448,10 @@ test('a derived session\'s history tells a request that continues an earlier one
   assert.equal(continues(paused, hi), true)
   const resumed = session({ messages: [...paused.messages, { role: 'assistant', content: 'Done' }, user('Thanks')] })
   assert.equal(continuedRequest(resumed, answered(paused, hi)), session(paused).history.at(-1))
+  // An answered request sent again, alone or with more user messages, continues nothing: not a shorter one either.
+  const asked = { messages: [...paused.messages, user('Go on')] }
+  assert.equal(continuedRequest(session(asked), answered(asked, hi)), undefined)
+  assert.equal(continuedRequest(session({ messages: [...asked.messages, user('Now')] }), answered(asked, hi)), undefined)
   assert.equal(continues({ messages: [{ role: 'system', content: 'Be brief' }, ...paused.messages] }, { messages: [{ role: 'system', content: 'Be brief' }, user('Hi')] }), true)
   for (const type of ['reasoning', 'local_shell_call', 'mcp_approval_request', 'some_future_call']) {
     assert.equal(continues({ input: [user('Hi'), { type }] }, { input: 'Hi' }), true, type)

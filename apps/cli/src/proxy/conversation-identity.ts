@@ -319,13 +319,15 @@ function isModelItem(item: unknown): boolean {
 }
 
 /**
- * The longest answered request (by its last `history` entry) that this one
- * continues: it starts with exactly those messages, and something the model
- * produced follows them. More user messages alone are a new question, as in a
- * batch over one prompt.
+ * The answered request (by its last `history` entry) that this one continues:
+ * the longest one it starts with, if something the model produced follows it.
+ * Without that this is the same question again, or a new one as in a batch over
+ * one prompt. A shorter request doesn't count then: it may be another conversation's.
  */
 export function continuedRequest(session: DerivedSession, answered: ReadonlyMap<string, unknown>): string | undefined {
-  return session.history.slice(0, Math.max(session.lastAnswer, 0)).reverse().find((digest) => answered.has(digest))
+  let index = session.history.length - 1
+  while (index >= 0 && !answered.has(session.history[index]!)) index -= 1
+  return index < session.lastAnswer ? session.history[index] : undefined
 }
 
 /**
