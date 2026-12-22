@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Stake-backed usage policy (contracts): the commitment window is now an owner setting, `commitmentEpochs` (`setCommitmentEpochs`), instead of a fixed 10 epochs. It starts at 10, must stay below the seller pools' max lock, and a change applies to the next settlement. Migration M005 now also requires `STAKE_BACKED_COMMITMENT_EPOCHS` and sets it when it differs from 10. The policy is not deployed yet, so nothing on chain changes.
+
 ### Fixed
 
 - Sellers (`@antseed/node`, CLI): a seller settles and closes idle channels it reloaded after a restart. The idle settle (10 minutes) and idle close (12 hours) timers were kept only for buyers that had sent a request since the seller started, so a channel whose buyer never came back after a restart stayed open on-chain with the buyer's reservation locked, and work delivered shortly before the restart was never settled. The seller now also judges idleness from each stored channel's last payment activity, at startup and every minute, so the timeouts hold across restarts; a channel with nothing left to collect is closed at the amount already settled. On its first start with this version, a seller settles and closes its whole backlog of old idle channels, one transaction per channel, and pays the gas; startup doesn't wait for it. Fixes #1509.
