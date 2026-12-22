@@ -54,8 +54,8 @@ interface FakeBuyerOptions {
   closeOnSpendFeed?: boolean
   spendFeedHandler?: (req: http.IncomingMessage, res: http.ServerResponse) => void
   models?: Array<{ id: string; aliases: string[]; type?: string }>
-  /** A stream starts with the buyer's heartbeat, and its answer this much later. */
-  heartbeatMs?: number
+  /** A stream starts with this SSE comment, and its answer comes 800 ms later. */
+  leadingComment?: string
 }
 
 async function fakeBuyer(options: FakeBuyerOptions = {}) {
@@ -106,9 +106,9 @@ async function fakeBuyer(options: FakeBuyerOptions = {}) {
           res.write('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n')
           setTimeout(() => res.end('data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":40,"total_tokens":50}}\n\ndata: [DONE]\n\n'), 200)
         }
-        if (!options.heartbeatMs) return answer()
-        res.write(STREAM_HEARTBEAT)
-        setTimeout(answer, options.heartbeatMs)
+        if (!options.leadingComment) return answer()
+        res.write(options.leadingComment)
+        setTimeout(answer, 800)
         return
       }
       if (req.url === '/api/v1/video/queue') {
@@ -190,16 +190,18 @@ test('a streamed answer logs the buyer\'s time to first token and the output spe
 })
 
 test('the output speed counts from the answer, not from the heartbeat the buyer sends before it', async () => {
-  const ctx = await setup({ heartbeatMs: 800 })
-  try {
-    const { secret, key } = ctx.store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
-    const response = await ctx.send(secret, '/v1/chat/completions', { model: 'm', stream: true })
-    assert.equal(response.status, 200)
-    const [streamed] = ctx.store.listRequests({ keyId: key.id })
-    assert.equal(streamed!.firstTokenMs, 150)
-    assert.ok(streamed!.tokensPerSecond! > 50, `40 tokens over ~200ms, not ~1000ms (${streamed!.tokensPerSecond})`)
-  } finally {
-    await ctx.close()
+  // A comment of the seller's own is part of its stream, and counts.
+  for (const [leadingComment, skipped] of [[STREAM_HEARTBEAT.toString(), true], [': keep-alive\n\n', false]] as const) {
+    const ctx = await setup({ leadingComment })
+    try {
+      const { secret, key } = ctx.store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
+      assert.equal((await ctx.send(secret, '/v1/chat/completions', { model: 'm', stream: true })).status, 200)
+      const [streamed] = ctx.store.listRequests({ keyId: key.id })
+      assert.equal(streamed!.firstTokenMs, 150)
+      assert.equal(streamed!.tokensPerSecond! > 50, skipped, `40 tokens over ~200ms or ~1000ms (${streamed!.tokensPerSecond})`)
+    } finally {
+      await ctx.close()
+    }
   }
 })
 

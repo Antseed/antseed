@@ -326,8 +326,9 @@ export const SYSTEM_PROXY_SOURCE_HEADER = 'x-antseed-system-proxy-source'
 export const BUYER_IDENTITY_HEADER = 'x-antseed-buyer-identity'
 
 /** An SSE comment the buyer writes while a translated stream has no event of the client's protocol to send.
-    Clients skip it, and the gateway does not take it for the start of the answer. */
-export const STREAM_HEARTBEAT = Buffer.from(': keep-alive\n\n')
+    Clients skip it, and the gateway does not take it for the start of the answer: named so no seller's own
+    comment is mistaken for it. */
+export const STREAM_HEARTBEAT = Buffer.from(': antseed keep-alive\n\n')
 
 /** The most a video create may cost, in USDC base units (the gateway sends what
     is left of the key's spend limits). Can only lower the buyer's own video

@@ -4951,7 +4951,7 @@ test('a translated stream is kept alive while the seller is silent, and a call t
   const codex = await run('/v1/responses', { input: 'hi', tools: [{ type: 'namespace', name: 'multi_agent_v1', tools: [{ type: 'function', ...spawn }] }] })
   assert.deepEqual(codex.sentTools, ['spawn_agent'])
   // Before the seller names its answer there is no event to send: SSE comments, which clients skip.
-  assert.match(codex.body, /^(: keep-alive\n\n)+event: response\.created\n/)
+  assert.match(codex.body, /^(: antseed keep-alive\n\n)+event: response\.created\n/)
   const events = codex.body.split('\n').filter((line) => line.startsWith('data: {')).map((line) => JSON.parse(line.slice('data: '.length)))
   assert.equal(events[0].type, 'response.created')
   assert.equal(events[1].type, 'response.in_progress')
@@ -4960,7 +4960,7 @@ test('a translated stream is kept alive while the seller is silent, and a call t
   assert.deepEqual([call.name, call.namespace], ['spawn_agent', 'multi_agent_v1'])
 
   const claude = await run('/v1/messages', { max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] })
-  assert.match(claude.body, /^(: keep-alive\n\n)+event: message_start\n.*\n\nevent: ping\n/)
+  assert.match(claude.body, /^(: antseed keep-alive\n\n)+event: message_start\n.*\n\nevent: ping\n/)
 
   // A stream the seller speaks natively stays the seller's own, byte for byte.
   const native = await run('/v1/chat/completions', { messages: [{ role: 'user', content: 'hi' }], tools: [{ type: 'function', function: spawn }] })
