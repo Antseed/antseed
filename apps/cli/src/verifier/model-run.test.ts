@@ -679,24 +679,35 @@ test('target eligibility skips sellers priced above the model reference price', 
   assert.equal(classifyVerificationTarget(pricedAt(16.99, 84.99), 'gpt-5.6-sol', targetPolicy).eligible, false)
 })
 
-test('an audit request is sent at a price no higher than the one its seller was judged by', () => {
+test('a seller is audited only if every long-context or cache-write offer an audit request can reach fits the cap', () => {
   const service = 'gpt-5.6-sol'
-  const checked = { inputUsdPerMillion: 3, outputUsdPerMillion: 3 }
-  // Over the audit cap on a long request, and dearer than the offer that is judged.
-  const tiered = { inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] }
-  const seller = peer({
-    providers: ['first', 'second'],
-    providerPricing: { first: { defaults: checked, services: { [service]: checked } }, second: { defaults: checked, services: { [service]: tiered } } },
-    providerServiceApiProtocols: Object.fromEntries(['first', 'second'].map((provider) => [provider, { services: { [service]: ['openai-chat-completions' as const] } }])),
-  })
-  assert.equal(classifyVerificationTarget(seller, service, targetPolicy).eligible, true)
-  const providerFor = (content: string) => {
-    const body = new TextEncoder().encode(JSON.stringify({ model: service, messages: [{ role: 'user', content }] }))
-    const pricesOf = requestPricer({ body, headers: { 'content-type': 'application/json' } })
-    return resolvePeerRoutePlan(seller, 'openai-chat-completions', service, null, { serviceFilterMode: 'lenient', pricesOf })?.provider
+  const flat = { inputUsdPerMillion: 3, outputUsdPerMillion: 20 }
+  const tiered = (input: number) => ({ inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: input, outputUsdPerMillion: 1 }] })
+  const seller = (...offers: Array<[name: string, price: object]>) => {
+    const providers = offers.map((_, index) => `provider-${index}`)
+    return peer({
+      providers,
+      providerPricing: Object.fromEntries(offers.map(([name, price], index) => [providers[index]!, { defaults: flat, services: { [name]: price } }])) as PeerInfo['providerPricing'],
+      providerServiceApiProtocols: Object.fromEntries(offers.map(([name], index) => [providers[index]!, { services: { [name]: ['openai-chat-completions' as const] } }])),
+    })
   }
-  assert.equal(providerFor('Hi'), 'second')
-  assert.equal(providerFor('Hello there. '.repeat(2_000)), 'first')
+  const judged = (...offers: Array<[string, object]>) => {
+    const target = classifyVerificationTarget(seller(...offers), service, targetPolicy)
+    return target.eligible || target.code
+  }
+  // The proxy sends a long request to the tiered offer: $9 + $1 is less than $3 + $20, but $9 is over the $5 input cap.
+  const dear: [string, object] = [service, tiered(9)]
+  const long = new TextEncoder().encode(JSON.stringify({ model: service, messages: [{ role: 'user', content: 'Hello there. '.repeat(2_000) }] }))
+  const pricesOf = requestPricer({ body: long, headers: { 'content-type': 'application/json' } })
+  assert.equal(resolvePeerRoutePlan(seller([service, flat], dear), 'openai-chat-completions', service, null, { serviceFilterMode: 'lenient', pricesOf })?.provider, 'provider-1')
+  assert.equal(judged([service, flat], dear), 'price_above_reference')
+  assert.equal(judged(dear, [service, flat]), 'price_above_reference')
+  assert.equal(judged([service, flat], ['GPT-5-6-SOL', tiered(9)]), 'price_above_reference')
+  assert.equal(judged([service, flat], [service, { ...flat, cacheWriteUsdPerMillion: 11 }]), 'price_above_reference')
+  assert.equal(judged([service, flat], [service, tiered(5)]), true)
+  // Another model's price does not count, and a flat second offer is judged as before.
+  assert.equal(judged([service, flat], ['other-model', tiered(9)]), true)
+  assert.equal(judged([service, flat], [service, { inputUsdPerMillion: 9, outputUsdPerMillion: 1 }]), true)
 })
 
 test('target eligibility refuses cached input priced above input, as the buyer router does', () => {

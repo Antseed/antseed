@@ -70,13 +70,18 @@ function provider(pricing: ServiceTokenPricing, events: string[]): Provider {
   };
 }
 
-/** What a buyer reads of these providers: from the signed JSON the seller serves, as it goes over the wire. */
-async function readByBuyers(providers: Provider[], version: number): Promise<PeerInfo> {
+async function announce(providers: Provider[]): Promise<PeerAnnouncer> {
   const announcer = new PeerAnnouncer({
     identity: SELLER, dht: { announce: async () => undefined } as never, region: 'us', reannounceIntervalMs: 60_000, signalingPort: 0,
     providers: providers.map((p) => ({ provider: p.name, services: p.services, maxConcurrency: 1 })), pricing: new Map(providers.map((p) => [p.name, p.pricing])),
   });
   await announcer.refreshMetadata();
+  return announcer;
+}
+
+/** What a buyer reads of these providers: from the signed JSON the seller serves, as it goes over the wire. */
+async function readByBuyers(providers: Provider[], version: number): Promise<PeerInfo> {
+  const announcer = await announce(providers);
   const metadata = JSON.parse(JSON.stringify(announcer.getMetadataForVersion(version))) as PeerMetadata;
   expect(verifySignature(metadata.peerId, hexToBytes(metadata.signature), encodeMetadataForSigning(metadata))).toBe(true);
   return { peerId: metadata.peerId, providers: metadata.providers.map((p) => p.provider), ...mergeProviderAnnouncements(metadata.providers) } as unknown as PeerInfo;
@@ -88,7 +93,7 @@ async function priceBuyersRead(p: Provider, version = 21): Promise<ServiceTokenP
 }
 
 /** Serves one streamed request through the real seller handler to a buyer with these capabilities. */
-async function serve(p: Provider | Provider[], capabilities: string[], channelId = '0x' + 'ab'.repeat(32), headers: Record<string, string> = {}) {
+async function serve(p: Provider | Provider[], capabilities: string[], channelId = '0x' + 'ab'.repeat(32), headers: Record<string, string> = {}, announcer: PeerAnnouncer | null = null) {
   let spent = 0n;
   const paymentSteps = vi.fn();
   const manager = {
@@ -105,7 +110,7 @@ async function serve(p: Provider | Provider[], capabilities: string[], channelId
     recordSpend: (_channel: string, amount: bigint) => { spent += amount; },
   };
   const handler = new SellerRequestHandler({
-    identity: SELLER, providers: [p].flat(), sellerPaymentManager: manager as never, sessionTracker: null, channelsClient: {} as never, announcer: null, emit: () => false,
+    identity: SELLER, providers: [p].flat(), sellerPaymentManager: manager as never, sessionTracker: null, channelsClient: {} as never, announcer, emit: () => false,
   });
   const conn = { send: vi.fn(), hasRemoteCapability: (capability: string) => capabilities.includes(capability) };
   const sendNeedAuth = vi.fn();
@@ -127,9 +132,9 @@ async function serve(p: Provider | Provider[], capabilities: string[], channelId
   };
 }
 
-async function getModels(p: Provider, path: string, capabilities: string[]) {
+async function getModels(p: Provider, path: string, capabilities: string[], announcer: PeerAnnouncer | null = null) {
   const handler = new SellerRequestHandler({
-    identity: SELLER, providers: [p], sellerPaymentManager: null, sessionTracker: null, channelsClient: null, announcer: null, emit: () => false,
+    identity: SELLER, providers: [p], sellerPaymentManager: null, sessionTracker: null, channelsClient: null, announcer, emit: () => false,
   });
   const conn = { send: vi.fn(), hasRemoteCapability: (capability: string) => capabilities.includes(capability) };
   const { mux } = handler.handleConnection(conn as never, '22'.repeat(20), {} as never, new VerificationMux(conn as never));
@@ -277,13 +282,14 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
   });
 
   const inexact: Array<[string, ServiceTokenPricing, Record<string, number>, number, bigint]> = [
-    // As configured, 24,691,367 for the first and 0 for the second.
-    ['a large bill', { inputUsdPerMillion: 12.3456784, outputUsdPerMillion: 1 }, { input_tokens: 2_000_000 }, 10, 24_691_366n],
+    // Flat prices stay as configured. With extended prices, 0 and 24,691,367 as configured.
+    ['a flat price', { inputUsdPerMillion: 12.3456784, outputUsdPerMillion: 1 }, { input_tokens: 2_000_000 }, 10, 24_691_367n],
+    ['a flat price at the edge of nothing', { inputUsdPerMillion: 0.0049999999, outputUsdPerMillion: 0 }, { input_tokens: 100 }, 0, 0n],
     ['a bill at the edge of nothing', { ...WRITES, cacheWriteUsdPerMillion: 0.0049999999 }, { input_tokens: 0, cache_creation_input_tokens: 100 }, 0, 1n],
     ['a context tier', { ...FLAT, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 12.3456784, outputUsdPerMillion: 1 }] }, { input_tokens: 2_000_000 }, 10, 24_691_366n],
   ];
   for (const [name, configured, input, output, cost] of inexact) {
-    it(`bills a price with more digits than its signature covers as buyers read it from the metadata: ${name}`, async () => {
+    it(`bills a price with many digits as buyers read it from the metadata: ${name}`, async () => {
       const p = provider(configured, anthropicStream(input, output));
       const { spent, needAuth } = await serve(p, [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1]);
       expect(spent).toBe(cost);
@@ -294,17 +300,15 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     });
   }
 
-  it('announces the same price to buyers that ask for older metadata', async () => {
-    const p = provider({ inputUsdPerMillion: 12.3456784, outputUsdPerMillion: 0.0049999999 }, []);
-    const current = await priceBuyersRead(p);
-    expect(current).toEqual({ inputUsdPerMillion: 12.345678, outputUsdPerMillion: 0.005 });
-    expect(await priceBuyersRead(p, 20)).toEqual(current);
+  it('announces a flat price as configured, whatever metadata version a buyer asks for', async () => {
+    const flat = { inputUsdPerMillion: 12.3456784, outputUsdPerMillion: 0.0049999999 };
+    for (const version of [20, 21]) expect(await priceBuyersRead(provider(flat, []), version)).toEqual(flat);
   });
 
   it('announces a price of up to 6 significant digits as configured', async () => {
     for (const price of [0.07, 0.6, 2.5, 3.75, 0.000123, 12.3456, 123456]) {
-      const flat = { inputUsdPerMillion: price, outputUsdPerMillion: price, cachedInputUsdPerMillion: price };
-      expect(await priceBuyersRead(provider(flat, []))).toEqual(flat);
+      const configured = { inputUsdPerMillion: price, outputUsdPerMillion: price, cachedInputUsdPerMillion: price, cacheWriteUsdPerMillion: price };
+      expect(await priceBuyersRead(provider(configured, []))).toEqual(configured);
     }
   });
 
@@ -326,6 +330,27 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
       expect(spent).toBe(0n);
     });
   }
+
+  it('refuses any buyer an extended service its metadata has no room for, and does not list it', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const four = { ...WRITES, contextTiers: [1, 2, 3, 4].map((n) => ({ ...WRITES, aboveInputTokens: n * 100_000 })) };
+    const names = Array.from({ length: 450 }, (_, i) => `model-${i}`);
+    const p = provider(four, anthropicStream({ input_tokens: 1 }, 1));
+    p.services = [SERVICE, 'flat', ...names];
+    p.pricing.services = { [SERVICE]: four, flat: FLAT, ...Object.fromEntries(names.map((name) => [name, four])) };
+    const announcer = await announce([p]);
+    warn.mockRestore();
+    const capable = [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1];
+    const { response, paymentSteps, spent } = await serve(p, capable, undefined, {}, announcer);
+    expect(JSON.parse(Buffer.from(response.body).toString()).error.code).toBe('pricing_upgrade_required');
+    expect(p.handleRequestStream).not.toHaveBeenCalled();
+    expect([paymentSteps, spent]).toEqual([0, 0n]);
+    const listed = JSON.parse(Buffer.from((await getModels(p, '/v1/models', capable, announcer)).body).toString()) as { data: Array<{ id: string }> };
+    expect(listed.data.map(({ id }) => id)).toEqual(['flat']);
+    // With room for its prices, the same buyer is served.
+    const small = provider(four, anthropicStream({ input_tokens: 1 }, 1));
+    expect((await serve(small, capable, undefined, {}, await announce([small]))).response.statusCode).toBe(200);
+  });
 
   it('serves an older buyer only at a price it reads: not when it names the provider whose prices it can\'t use', async () => {
     const events = anthropicStream({ input_tokens: 2_000 }, 100);

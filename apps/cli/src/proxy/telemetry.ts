@@ -158,8 +158,8 @@ export const COST_HEADER = 'x-antseed-estimated-cost-usd'
  */
 export const EXTENDED_PRICING_HEADER = 'x-antseed-extended-pricing'
 
-/** Headers only the buyer sets: which router ranked a request, why routing picked its seller, and how it is priced. */
-const BUYER_ROUTING_HEADERS = new Set([EXTENDED_PRICING_HEADER, ROUTER_PEER_ID_HEADER, ROUTER_SERVICE_HEADER, ROUTER_RANK_HEADER, ROUTE_SELECTION_HEADER])
+/** Headers only the buyer sets: which router ranked a request, why routing picked its seller, and how it is priced and what it cost. */
+const BUYER_ROUTING_HEADERS = new Set([COST_HEADER, EXTENDED_PRICING_HEADER, ROUTER_PEER_ID_HEADER, ROUTER_SERVICE_HEADER, ROUTER_RANK_HEADER, ROUTE_SELECTION_HEADER])
 
 /**
  * The seller's headers a buyer passes on to its client: Antseed's own and the

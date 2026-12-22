@@ -131,6 +131,9 @@ describe('LocalRouter', () => {
     const long = { ...request, body: new TextEncoder().encode(JSON.stringify({ model: 'model-x', messages: [{ role: 'user', content: 'Hello there. '.repeat(2_000) }] })) };
     expect(router.selectPeer(request, [flat, tiered])).toBe(tiered);
     expect(router.selectPeer(long, [flat, tiered])).toBe(flat);
+    // An image counts as an image, whether its link is short or it is sent inline.
+    const image = { ...request, body: new TextEncoder().encode(JSON.stringify({ model: 'model-x', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png' } }] }] })) };
+    expect(router.selectPeer(image, [flat, tiered])).toBe(flat);
     expect(router.selectPeer(request, [flat, seller('d', { cacheWriteUsdPerMillion: 5 })])).toBe(flat);
   });
 

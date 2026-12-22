@@ -5469,6 +5469,8 @@ export class BuyerProxy {
       return dispatchFailure(502, { 'content-type': 'text/plain' }, 'No sellers available on the network. Is a seeder running?')
     }
 
+    // A router picked this name of the model within its own price limits, which a seller's other names may not fit.
+    const exactService = source === 'recommendation'
     if (!explicitPeerId && requestedService) {
       // An image edit needs a seller that takes an input image, so automatic
       // routing requires `image` as if the caller had sent it in
@@ -5497,6 +5499,7 @@ export class BuyerProxy {
           requiredParameters: routeRequiredParameters,
           withinCaps: this._withinCaps(requestPolicy),
           pricesOf,
+          exactService,
         })
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
@@ -5850,16 +5853,14 @@ export class BuyerProxy {
     }
 
     const pinnedFreeOnly = isFreeOnlyPolicy(requestPolicy)
-    const withinCaps = this._withinCaps(requestPolicy)
     const pinnedPlanOptions: RoutePlanOptions = {
       serviceFilterMode: 'lenient',
       voice: requestedVoice,
       preferFreeRoutes: pinnedFreeOnly,
       requiredParameters,
-      // A router picked this name of the model within its own price limits, which the seller's other names may not fit.
-      withinCaps: (peer, offer, targetProtocol) =>
-        (source === 'direct' || offer.serviceId === requestedService) && withinCaps(peer, offer, targetProtocol),
+      withinCaps: this._withinCaps(requestPolicy),
       pricesOf: requestPricer(serializedReq),
+      exactService,
     }
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
       narrowToPinned(candidateSources),

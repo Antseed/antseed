@@ -31,6 +31,8 @@ import {
   responsesEndTurn,
   textFromResponsesContent,
   type ReportedUsage,
+  UsageTally,
+  withBilledInput,
 } from './utils.js';
 
 export interface ServiceApiStreamTransformOptions {
@@ -254,6 +256,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
   const sseBlocks = new SseBlockScanner();
   let responseId = '';
   let responseModel = options.fallbackModel ?? 'unknown';
+  const tally = new UsageTally();
   let usage: ReportedUsage = ZERO_USAGE;
   // Raw Messages usage fields seen so far. message_delta may repeat some fields and omit others,
   // so fields it leaves out keep their message_start values instead of reading as zero.
@@ -320,7 +323,8 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           if (typeof message.id === 'string') responseId = message.id;
           if (typeof message.model === 'string') responseModel = message.model;
           rawUsage = usageFields(message.usage);
-          usage = extractReportedUsage({ usage: rawUsage }, 'anthropic-messages');
+          tally.add(data);
+          usage = withBilledInput(extractReportedUsage({ usage: rawUsage }, 'anthropic-messages'), tally);
           emitStart(emitted);
           continue;
         }
@@ -398,7 +402,8 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           rawUsage = { ...rawUsage, ...reported };
           // The reasoning breakdown belongs to the report that gives the output total: one from an earlier report does not outlive a newer total.
           if ('output_tokens' in reported && !('output_tokens_details' in reported)) delete rawUsage.output_tokens_details;
-          usage = extractReportedUsage({ usage: rawUsage }, 'anthropic-messages');
+          tally.add(data);
+          usage = withBilledInput(extractReportedUsage({ usage: rawUsage }, 'anthropic-messages'), tally);
           continue;
         }
 
@@ -424,6 +429,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   const sseBlocks = new SseBlockScanner();
   let responseId = '';
   let responseModel = options.fallbackModel ?? 'unknown';
+  const tally = new UsageTally();
   let usage: ReportedUsage = ZERO_USAGE;
   let responseStarted = false;
   let streamedText = false;
@@ -476,6 +482,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           const response = objectValue(data.response);
           if (typeof response.id === 'string') responseId = response.id;
           if (typeof response.model === 'string') responseModel = response.model;
+          tally.add(data);
           usage = extractReportedUsage({ usage: response.usage }, 'openai-responses');
           emitStart(emitted);
           continue;
@@ -538,7 +545,8 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           const response = objectValue(data.response);
           if (typeof response.id === 'string') responseId = response.id;
           if (typeof response.model === 'string') responseModel = response.model;
-          usage = mergeUsage(usage, extractReportedUsage({ usage: response.usage }, 'openai-responses'));
+          tally.add(data);
+          usage = withBilledInput(mergeUsage(usage, extractReportedUsage({ usage: response.usage }, 'openai-responses')), tally);
           const terminalOutput = Array.isArray(response.output) && response.output.length > 0
             ? response.output
             : [...doneItems.entries()].sort((a, b) => a[0] - b[0]).map(([, item]) => item);
@@ -664,6 +672,7 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
 
 function createAnthropicStreamRenderer(options: StreamTransformInternals): ProtocolStreamRenderer {
   let messageStarted = false;
+  let startedWithCacheWrites = false;
   // Each block takes the next index when it first appears, whatever the order: thinking, text, each
   // tool call, and text again after a call.
   let nextBlockIndex = 0;
@@ -713,6 +722,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
     }
     if (messageStarted) return;
     messageStarted = true;
+    startedWithCacheWrites = Boolean(event?.usage.cacheWriteInputTokens);
     emitted.push({
       event: 'message_start',
       data: {
@@ -894,7 +904,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
                 ? {
                     ...anthropicUsage(event.usage),
                     cache_read_input_tokens: event.usage.cachedInputTokens,
-                    ...(event.usage.cacheWriteInputTokens !== undefined ? { cache_creation_input_tokens: event.usage.cacheWriteInputTokens } : {}),
+                    ...(startedWithCacheWrites ? { cache_creation_input_tokens: event.usage.cacheWriteInputTokens ?? 0 } : {}),
                   }
                 : { output_tokens: event.usage.outputTokens, ...reasoningUsageFields(event.usage, 'anthropic-messages') },
             },
@@ -1347,15 +1357,11 @@ function mergeUsage(previous: ReportedUsage, next: ReportedUsage): ReportedUsage
   // event does not outlive a newer output total that came without one. A report that itemises
   // reasoning is a report on the output even when both are 0.
   const output = next.outputTokens > 0 || next.reasoningTokens !== undefined ? next : previous;
-  // A report that repeats the input without naming its cache writes leaves the known count standing, as billing reads it.
-  const repeated = next.inputTokens === previous.inputTokens && next.cachedInputTokens === previous.cachedInputTokens;
-  const cacheWrites = input.cacheWriteInputTokens ?? (repeated ? previous.cacheWriteInputTokens : undefined);
   return {
     inputTokens: input.inputTokens,
     outputTokens: output.outputTokens,
     freshInputTokens: input.freshInputTokens,
     cachedInputTokens: input.cachedInputTokens,
-    ...(cacheWrites !== undefined ? { cacheWriteInputTokens: cacheWrites } : {}),
     ...(output.reasoningTokens !== undefined ? { reasoningTokens: output.reasoningTokens } : {}),
   };
 }

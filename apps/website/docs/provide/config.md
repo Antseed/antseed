@@ -152,7 +152,7 @@ A service's own `pricing` can charge for input written to the upstream's prompt 
 
 These prices belong to a service with its own `pricing` that isn't free, never to the provider's `defaults`. A colony pool can't use them, and `antseed seller start` refuses to run one that does.
 
-Buyers on older releases and browser buyers on the web SDK don't see such a service, and get a `pricing_upgrade_required` error if they ask for it by name. Buyers apply their price caps to the highest price any tier can charge, and accept a cache-write price up to twice their input cap.
+Buyers on older releases and browser buyers on the web SDK don't see such a service, and get a `pricing_upgrade_required` error if they ask for it by name. If a seller has hundreds of such services, its metadata can grow too large to announce them: the seller logs a warning and doesn't sell them. Buyers apply their price caps to the highest price any tier can charge, and accept a cache-write price up to twice their input cap.
 
 ### Capabilities
 

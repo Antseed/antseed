@@ -28,8 +28,11 @@ import {
 } from '@antseed/fingerprints'
 import {
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
+  buildNetworkServiceOffers,
+  canonicalModelKey,
   decodeHttpRequest,
   decodeHttpResponse,
+  hasExtendedTokenPricing,
   trustScore,
   type PeerInfo,
   type StoredResponseAuth,
@@ -46,6 +49,8 @@ import { AuditNotStarted, type MethodScreen, type SellerAudit, type SellerAuditS
 import { asSuppression, needsSellerDiscovery, referenceDiscoveryStrategy, requestApiOf, requestCarries, resolveThinking, type ThinkingSetting } from './audit-thinking.js'
 import { settleAuditVerdict } from './close-call.js'
 import { parsePersistedPeers } from '../proxy/buyer-proxy.js'
+import { hasTokenPrices } from '../proxy/offer-pricing.js'
+import { isRequestedServiceMatch } from '../proxy/routing.js'
 import { auditPriceRejection, type AuditPriceCap } from './audit-price.js'
 import { kbfAuditBatches } from './kbf-batching.js'
 import {
@@ -564,7 +569,14 @@ export function classifyVerificationTarget(
   }
   const offer = advertised.offer
 
-  const priceRejection = auditPriceRejection(offer, policy.priceCap)
+  // Audit requests pin the seller, not this offer, and the proxy may send a long one to another offer of the
+  // model: one with cache-write prices or context tiers must fit the cap at its highest prices too.
+  const extended = buildNetworkServiceOffers([peer], {
+    includeFailing: true,
+    modelKey: canonicalModelKey(service),
+    only: (_provider, serviceId) => isRequestedServiceMatch(serviceId, service),
+  }).filter(hasTokenPrices).filter(hasExtendedTokenPricing)
+  const priceRejection = [offer, ...extended].map((price) => auditPriceRejection(price, policy.priceCap)).find((reason) => reason !== null)
   if (priceRejection) {
     return { eligible: false, code: 'price_above_reference', service, reason: priceRejection }
   }
@@ -618,8 +630,7 @@ export function auditableSellers(
  * The seller's price for the model, as the buyer's router reads it: a provider's offer for the
  * service (or that provider's defaults) is final, so an invalid one is refused rather than replaced
  * by a cheaper or valid fallback, which would let the audit pick a seller the buyer never routes to.
- * Audit requests pin the seller, not this provider, so a provider that stops serving doesn't end an audit. The
- * proxy may pick another of the seller's offers, but only one that asks no more at the context tier the request reaches.
+ * Audit requests pin the seller, not this provider, so a provider that stops serving doesn't end an audit.
  */
 function resolveAdvertisedOffer(
   peer: PeerInfo,

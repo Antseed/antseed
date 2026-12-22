@@ -1,3 +1,4 @@
+import * as antseedNode from '@antseed/node';
 import {
   estimateTokensFromBytesSampled,
   detectRequestServiceApiProtocol,
@@ -121,12 +122,16 @@ export class LocalRouter implements Router {
       return candidates[0]!.peer;
     }
 
+    // Estimated once, and only when a price depends on it. An older `@antseed/node` has only the estimate by bytes.
+    let estimated: number | undefined;
+    const promptTokens = (): number => estimated ??= (antseedNode.estimateRequestPromptTokens ?? estimateTokensFromBytesSampled)(req.body);
+
     // Delegate scoring to router-core
     const scoringInput = candidates.map((c) => ({
       peer: c.peer,
       provider: c.provider,
       providerRank: 0,
-      offer: this._offerForScoring(c.offer, req),
+      offer: this._offerForScoring(c.offer, promptTokens),
       metrics: this._metrics.getMetrics(c.peer.peerId),
     }));
 
@@ -335,8 +340,8 @@ export class LocalRouter implements Router {
    * The offer at the context tier the request is estimated to reach, with a cache-write price above the input
    * price as its input price: how much of the prompt will be written to a cache isn't known yet.
    */
-  private _offerForScoring(offer: ServiceTokenPricing, req: SerializedHttpRequest): TokenPricingUsdPerMillion {
-    const inputTokens = offer.contextTiers ? estimateTokensFromBytesSampled(req.body) : 0;
+  private _offerForScoring(offer: ServiceTokenPricing, promptTokens: () => number): TokenPricingUsdPerMillion {
+    const inputTokens = offer.contextTiers ? promptTokens() : 0;
     const level = offer.contextTiers?.filter((tier) => inputTokens > tier.aboveInputTokens).at(-1) ?? offer;
     return { ...level, inputUsdPerMillion: Math.max(level.inputUsdPerMillion, level.cacheWriteUsdPerMillion ?? 0) };
   }

@@ -366,6 +366,73 @@ export function extractUsage(parsed: Record<string, unknown>): TokenUsage {
   };
 }
 
+const isObject = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+/**
+ * Whether an event's usage is marked as the upstream's own early estimate (`estimated: true`), read
+ * from the usage object `extractUsage` counts: `usage`, else `response.usage`, else `message.usage`.
+ */
+function isEstimatedUsage(value: Record<string, unknown>): boolean {
+  const envelope = isObject(value.usage) ? value : isObject(value.response) ? value.response : isObject(value.message) ? value.message : undefined;
+  return isObject(envelope?.usage) && envelope.usage.estimated === true;
+}
+
+const emptyUsage = (): TokenUsage => ({ inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 });
+
+/**
+ * Folds an answer's usage reports, one at a time, into the usage `streamUsage` reads from them: how a
+ * seller bills a response. A colony worker's sealed answer, the clear copy its seller meters and the
+ * buyer's check of the two are all read through this, so each counts the same tokens.
+ */
+export class UsageTally {
+  private readonly final = emptyUsage();
+  private readonly estimated = emptyUsage();
+  private finalReported = false;
+  private reportedAny = false;
+
+  /** Count one parsed event (or a buffered body): its usage, if it reports any tokens. */
+  add(value: unknown): void {
+    if (!isObject(value)) return;
+    const usage = extractUsage(value);
+    if (usage.inputTokens <= 0 && usage.outputTokens <= 0) return;
+    const estimated = isEstimatedUsage(value);
+    const total = estimated ? this.estimated : this.final;
+    this.reportedAny = true;
+    if (!estimated) this.finalReported = true;
+    if (usage.inputTokens > 0 && usage.inputTokens >= total.inputTokens) {
+      // A report that repeats the input without naming its cache writes leaves the known count standing.
+      const repeated = usage.inputTokens === total.inputTokens && usage.cachedInputTokens === total.cachedInputTokens;
+      const cacheWrites = usage.cacheWriteInputTokens ?? (repeated ? total.cacheWriteInputTokens : undefined);
+      total.inputTokens = usage.inputTokens;
+      total.freshInputTokens = usage.freshInputTokens;
+      total.cachedInputTokens = usage.cachedInputTokens;
+      delete total.cacheWriteInputTokens;
+      if (cacheWrites) total.cacheWriteInputTokens = cacheWrites;
+    }
+    total.outputTokens = Math.max(total.outputTokens, usage.outputTokens);
+  }
+
+  /** Whether any report counted tokens. */
+  get reported(): boolean {
+    return this.reportedAny;
+  }
+
+  get usage(): TokenUsage {
+    return { ...(this.finalReported ? this.final : this.estimated) };
+  }
+}
+
+/**
+ * `usage`, as a stream reported it last, with the input counts the answer is billed by (`UsageTally`), so a
+ * translated answer names the input, cache hits and cache writes the seller's bill is worked out from.
+ */
+export function withBilledInput(usage: ReportedUsage, tally: UsageTally): ReportedUsage {
+  const { outputTokens: _last, ...input } = tally.usage;
+  if (input.inputTokens === 0) return usage;
+  const { cacheWriteInputTokens: _replaced, ...reported } = usage;
+  return { ...reported, ...input };
+}
+
 export function extractProviderResponseFacts(parsed: Record<string, unknown>): ProviderResponseFacts {
   const tokenUsage = extractUsage(parsed);
   const data = Array.isArray(parsed.data) ? parsed.data : undefined;
@@ -1073,6 +1140,7 @@ export function createChatStreamParser(
   const streamDecoder = new TextDecoder();
   let id = fallbacks?.id ?? '';
   let model = fallbacks?.model ?? 'unknown';
+  const tally = new UsageTally();
   let usage: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
   let finishReason: string | null = null;
   let sawDoneMarker = false;
@@ -1139,7 +1207,8 @@ export function createChatStreamParser(
         if (typeof p.model === 'string' && p.model.length > 0) model = p.model;
 
         if (p.usage && typeof p.usage === 'object') {
-          usage = extractReportedUsage(p, 'openai-chat-completions');
+          tally.add(p);
+          usage = withBilledInput(extractReportedUsage(p, 'openai-chat-completions'), tally);
         }
 
         // Once the first finish reason arrives, only trailing usage and [DONE] still matter.

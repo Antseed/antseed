@@ -5,7 +5,7 @@ import { capabilityTopic, sellerTopics, topicToInfoHash } from "./dht-node.js";
 import type { PeerOffering } from "../types/capability.js";
 import type { DomainVerificationClaim, DomainVerificationMethod, GithubVerificationClaim, PeerMetadata, PeerVerifications, ProviderAnnouncement, ServiceCapabilities, ServiceHealth, ServicePerformance } from "./peer-metadata.js";
 import type { ProviderPricingMatrixEntry } from "@antseed/protocol/peer-pricing";
-import { announcedServicePricing } from "@antseed/buyer-core/pricing";
+import { billedServicePricing } from "@antseed/buyer-core/pricing";
 import { EXTENDED_TOKEN_PRICING_METADATA_VERSION, METADATA_VERSION } from "./peer-metadata.js";
 import { hasExtendedTokenPricing } from "@antseed/protocol/token-pricing";
 import { MAX_METADATA_HTTP_RESPONSE_SIZE } from "./http-metadata-resolver.js";
@@ -334,8 +334,7 @@ export class PeerAnnouncer {
         const providerAnnouncement: ProviderAnnouncement = {
           provider: p.provider,
           services: p.services,
-          // Buyers read the JSON, which would keep digits the signature doesn't cover: announce what the seller bills.
-          defaultPricing: announcedServicePricing(pricing.defaults),
+          defaultPricing: pricing.defaults,
           maxConcurrency: p.maxConcurrency,
           currentLoad: this.loadMap.get(p.provider) ?? 0,
         };
@@ -344,7 +343,7 @@ export class PeerAnnouncer {
             Object.entries(pricing.services)
               // A price may be kept for a service that is not on offer now; an extended one would fail the whole document.
               .filter(([service, price]) => p.services.includes(service) || !hasExtendedTokenPricing(price))
-              .map(([service, price]) => [service, announcedServicePricing(price)]),
+              .map(([service, price]) => [service, billedServicePricing(price)]),
           );
         }
         const normalizedServiceCategories = this._normalizeServiceCategories(p.serviceCategories, p.services);

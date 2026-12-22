@@ -50,6 +50,14 @@ export function announcedServicePricing<T extends ServicePricing>(pricing: T): T
   };
 }
 
+/**
+ * The prices a seller announces for a service and bills it at. With cache-write prices or context tiers, those its
+ * signature covers (`announcedServicePricing`); flat prices stay as configured.
+ */
+export function billedServicePricing<T extends ServicePricing>(pricing: T): T {
+  return hasExtendedTokenPricing(pricing) ? announcedServicePricing(pricing) : pricing;
+}
+
 /** Estimate token count from raw bytes using tokenx (~95-98% accuracy). */
 export function estimateTokensFromBytes(bytes: Uint8Array): number {
   const text = textDecoder.decode(bytes);

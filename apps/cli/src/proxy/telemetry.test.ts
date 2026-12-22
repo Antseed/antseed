@@ -148,4 +148,6 @@ test('a long request with cache writes shows the tier it is billed at and the co
   // A stream starts before its tier is known, so it says its base prices are not the whole story. A seller can't.
   assert.equal(attachStreamingAntseedHeaders({}, tiered, messages)['x-antseed-extended-pricing'], '1')
   assert.equal(attachStreamingAntseedHeaders({ 'x-antseed-extended-pricing': '1' }, peer, request)['x-antseed-extended-pricing'], undefined)
+  // Nor can it name a cost: the chat would show it.
+  assert.equal(attachStreamingAntseedHeaders({ 'x-antseed-estimated-cost-usd': '0.000000' }, tiered, messages)['x-antseed-estimated-cost-usd'], undefined)
 })

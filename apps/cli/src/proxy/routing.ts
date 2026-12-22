@@ -99,6 +99,8 @@ export interface RoutePlanOptions {
   requiredParameters?: readonly string[]
   /** Whether the price caps take an offer: one that fits is preferred, so a cheaper-looking one over them does not hide it. */
   withinCaps?: (peer: PeerInfo, offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null) => boolean
+  /** Take only a service under exactly the requested name, not another name of the model: a router's pick. */
+  exactService?: boolean
   /** The prices of the request being routed, so a seller's offers are compared at the context tier it reaches; without it, at their base prices. */
   pricesOf?: ReturnType<typeof requestPricer>
 }
@@ -187,6 +189,7 @@ function findAdvertisedServiceOffers(
   provider: string,
   requestedService: string,
   includeFailing = false,
+  exactService = false,
 ): NetworkServiceOffer[] {
   const requestedKey = canonicalModelKey(requestedService)
   if (!requestedKey) return []
@@ -197,7 +200,7 @@ function findAdvertisedServiceOffers(
     includeFailing,
     modelKey: requestedKey,
     only: (offerProvider, serviceId) => offerProvider.toLowerCase() === wantedProvider
-      && isRequestedServiceMatch(serviceId, requestedService),
+      && (exactService ? serviceId === requestedService : isRequestedServiceMatch(serviceId, requestedService)),
   })
 }
 
@@ -446,11 +449,11 @@ function selectAdvertisedServiceByProtocol(
   requestProtocol: ServiceApiProtocol,
   requestedService: string,
   includeFailing: boolean,
-  { voice, preferFreeRoutes = false, requiredParameters = [], withinCaps, pricesOf }: RoutePlanOptions,
+  { voice, preferFreeRoutes = false, requiredParameters = [], withinCaps, pricesOf, exactService }: RoutePlanOptions,
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
-    const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
+    const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing, exactService)
     for (const offer of offers) {
       let supportedProtocols: ServiceApiProtocol[] = []
       if (offer.protocols.length > 0) {
@@ -543,7 +546,7 @@ export function resolvePeerRoutePlan(
     if (requestedService) {
       for (const includeFailing of healthPasses) {
         let pool = candidates.flatMap((provider) =>
-          findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing).map((offer) => ({ provider, offer })))
+          findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing, options.exactService).map((offer) => ({ provider, offer })))
         const prefer = (keep: (candidate: (typeof pool)[number]) => boolean): void => {
           const kept = pool.filter(keep)
           if (kept.length > 0) pool = kept

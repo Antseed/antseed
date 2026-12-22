@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createStreamingAdapter, extractUsage, transformResponse, type ServiceApiProtocol } from '../src/index.js';
+import { createStreamingAdapter, extractUsage, transformResponse, UsageTally, type ServiceApiProtocol } from '../src/index.js';
 
 const MESSAGES = 'anthropic-messages';
 const CHAT = 'openai-chat-completions';
@@ -110,4 +110,35 @@ describe('cache counts of a translated answer', () => {
     expect(read({ cached_tokens: 50 })).toEqual(SPLIT);
     expect(read({ cached_tokens: 50, cache_write_tokens: 0 })).toEqual({ ...SPLIT, cacheWriteInputTokens: 0 });
   });
+
+  const chat = (usage: Record<string, unknown>, choices: unknown[] = []) => `data: ${JSON.stringify({ id: 'chatcmpl-1', object: 'chat.completion.chunk', model: 'example-model', choices, usage })}\n\n`;
+  const chatStream = (first: Record<string, unknown>, second: Record<string, unknown>) => chat(first, [{ index: 0, delta: { role: 'assistant', content: 'Done.' }, finish_reason: 'stop' }]) + chat(second) + 'data: [DONE]\n\n';
+  const messagesStream = (first: Record<string, unknown>, second: Record<string, unknown>) =>
+    event('message_start', { message: { ...sellerJson(MESSAGES), content: [], stop_reason: null, usage: first } })
+    + event('content_block_start', { index: 0, content_block: { type: 'text', text: '' } })
+    + event('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'Done.' } })
+    + event('content_block_stop', { index: 0 })
+    + event('message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: second })
+    + event('message_stop', {});
+  const responsesStream = (first: Record<string, unknown>, second: Record<string, unknown>) =>
+    event('response.created', { response: { id: 'resp_1', model: 'example-model', usage: first } })
+    + event('response.output_text.delta', { delta: 'Done.' })
+    + event('response.completed', { response: { ...sellerJson(RESPONSES), usage: second } });
+  const start = { input_tokens: 100, cache_read_input_tokens: 50, cache_creation_input_tokens: 30, output_tokens: 1 };
+  const [plain, reads] = [{ prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 10 } }, { cached_tokens: 10, cache_write_tokens: 30 }];
+  const reports: Array<[string, ServiceApiProtocol, string, [input: number, cached: number, writes: number]]> = [
+    ['Chat that repeats the input without its writes', CHAT, chatStream({ ...plain, prompt_tokens_details: reads }, plain), [100, 10, 30]],
+    ['Chat whose first report is an estimate', CHAT, chatStream({ prompt_tokens: 2_000, completion_tokens: 1, estimated: true }, plain), [100, 10, 0]],
+    ['Messages whose last report has more input and no writes', MESSAGES, messagesStream(start, { input_tokens: 10, cache_read_input_tokens: 200, output_tokens: 7 }), [210, 200, 0]],
+    ['Messages whose last report has less input', MESSAGES, messagesStream(start, { input_tokens: 10, output_tokens: 7 }), [180, 50, 30]],
+    ['Responses whose last report has more input and no writes', RESPONSES, responsesStream(USAGE[RESPONSES]!, { input_tokens: 210, output_tokens: 7, input_tokens_details: { cached_tokens: 200 } }), [210, 200, 0]],
+  ];
+  it.each(reports.flatMap(([name, from, stream, counts]) => PROTOCOLS.filter((to) => to !== from).map((to) => ({ name, from, to, stream, counts }))))(
+    'names the input a stream is billed by: $name, to $to', ({ from, to, stream, counts }) => {
+      const billed = new UsageTally();
+      for (const line of stream.split('\n')) if (line.startsWith('data: {')) billed.add(JSON.parse(line.slice(6)));
+      for (const usage of [billed.usage, extractUsage({ usage: clientUsage(translateStream(from, to, stream)) })]) {
+        expect([usage.inputTokens, usage.cachedInputTokens, usage.cacheWriteInputTokens ?? 0]).toEqual(counts);
+      }
+    });
 });

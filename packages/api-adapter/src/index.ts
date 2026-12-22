@@ -41,6 +41,7 @@ export {
   extractImageRequestFacts,
   extractProviderResponseFacts,
   extractUsage,
+  UsageTally,
   type ImageRequestFacts,
   type ProviderResponseFacts,
   type TokenUsage,

@@ -43,7 +43,7 @@ import type {
   SerializedHttpResponse,
 } from './types/http.js';
 import {
-  announcedServicePricing,
+  billedServicePricing,
   computeCostUsd,
   computeMaxCostUsdc,
   computeUsageCostUsdc,
@@ -79,7 +79,7 @@ import { captureUnitBillingContext, computeFinalUnitBilling, estimateUnitRequest
 import { nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestService, type NativeVideoRoute } from '@antseed/api-adapter';
 import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/resource-ownership-store.js';
 import type { ServiceApiProtocol } from './types/service-api.js';
-import type { ServiceCapabilities, ServiceTokenPricing } from './discovery/peer-metadata.js';
+import { EXTENDED_TOKEN_PRICING_METADATA_VERSION, type ServiceCapabilities, type ServiceTokenPricing } from './discovery/peer-metadata.js';
 import { announcedProviderId } from './discovery/provider-id.js';
 import { isNativeVideoProtocol } from '@antseed/protocol/service-api';
 import { hasExtendedTokenPricing } from '@antseed/protocol/token-pricing';
@@ -568,10 +568,12 @@ export class SellerRequestHandler {
       }
 
       const requestPricing = this.resolveProviderPricing(provider, request);
-      // A buyer that can't price cache writes or context tiers would refuse to pay the bill. It does not
+      // A buyer that can't read cache-write or context-tier prices would refuse to pay the bill. It does not
       // see the service in its metadata, but can still ask for it by name: refuse before any work or payment.
-      if (hasExtendedTokenPricing(requestPricing) && !conn.hasRemoteCapability(CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1)) {
-        this._sendJsonError(mux, request.requestId, 400, 'pricing_upgrade_required', 'This service has cache-write or long-context prices, which this buyer does not support. Update the buyer to use it.');
+      if (!this._readsPrices(conn, requestPricing)) {
+        this._sendJsonError(mux, request.requestId, 400, 'pricing_upgrade_required', conn.hasRemoteCapability(CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1)
+          ? 'This service has cache-write or long-context prices, which this seller currently can\'t announce. Use another service or seller.'
+          : 'This service has cache-write or long-context prices, which this buyer does not support. Update the buyer to use it.');
         return;
       }
       let requestBilling: SellerBillingContext | null;
@@ -1866,7 +1868,7 @@ export class SellerRequestHandler {
   }
 
   private _handleModelsRequest(request: SerializedHttpRequest, conn: PeerConnection): SerializedHttpResponse {
-    const allServices = this._deps.providers.flatMap((p) => p.services.filter((service) => !hasExtendedTokenPricing(p.pricing.services?.[service]) || conn.hasRemoteCapability(CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1)));
+    const allServices = this._deps.providers.flatMap((p) => p.services.filter((service) => this._readsPrices(conn, p.pricing.services?.[service])));
     const now = Math.floor(Date.now() / 1000);
 
     // GET /v1/models/:id — single model lookup
@@ -1929,10 +1931,8 @@ export class SellerRequestHandler {
     const pick = (candidates: Provider[]): Provider | undefined =>
       (videoRoute ? candidates[0] : preferHealthyUpstream(candidates, requestedService));
     const offering = providers.filter(matchesService);
-    // A buyer that can't use cache-write or context-tier prices sees only the providers without them.
-    const usable = conn && !conn.hasRemoteCapability(CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1)
-      ? offering.filter((provider) => !hasExtendedTokenPricing(provider.pricing.services?.[requestedService]))
-      : offering;
+    // A buyer that can't read cache-write or context-tier prices sees only the providers without them.
+    const usable = conn ? offering.filter((provider) => this._readsPrices(conn, provider.pricing.services?.[requestedService])) : offering;
     const serving = usable.length > 0 ? usable : offering;
     let provider: Provider | undefined;
     if (requestedProvider) {
@@ -1947,6 +1947,16 @@ export class SellerRequestHandler {
     return provider;
   }
 
+  /**
+   * Whether this buyer can read a service's prices. Cache-write prices and context tiers take a buyer that knows
+   * them and a metadata version that carries them, which a seller with too many of them can't serve.
+   */
+  private _readsPrices(conn: PeerConnection, pricing: ServiceTokenPricing | undefined): boolean {
+    if (!hasExtendedTokenPricing(pricing)) return true;
+    const served = this._deps.announcer?.getMetadataForVersion(EXTENDED_TOKEN_PRICING_METADATA_VERSION);
+    return conn.hasRemoteCapability(CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1) && (!served || served.version >= EXTENDED_TOKEN_PRICING_METADATA_VERSION);
+  }
+
   /** The prices a request is billed at: those the announcer puts in the metadata, by the same helper. */
   resolveProviderPricing(
     provider: Provider,
@@ -1954,7 +1964,7 @@ export class SellerRequestHandler {
   ): ServiceTokenPricing {
     const requestedService = this._extractRequestedService(request);
     const servicePricing = requestedService ? provider.pricing.services?.[requestedService] : undefined;
-    return announcedServicePricing(servicePricing ?? provider.pricing.defaults);
+    return billedServicePricing(servicePricing ?? provider.pricing.defaults);
   }
 
   resolveProviderUnitBillingModel(
