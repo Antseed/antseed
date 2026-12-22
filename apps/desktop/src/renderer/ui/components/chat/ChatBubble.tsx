@@ -11,9 +11,12 @@ import { ChatCopyButton } from './ChatCopyButton';
 import { RoutedModelIndicator } from './RoutedModelIndicator';
 import { ImageGenerationPlaceholder } from './ImageGenerationPlaceholder';
 import type { ChatMessage, ContentBlock } from './chat-shared';
+import { splitStudioMessage } from '../../../modules/studio/track-view';
 import {
   buildChatMetaParts,
   formatToolExecutionLabel,
+  getToolKind,
+  toolMediaAttachmentBlock,
 } from './chat-shared';
 
 type ToolRenderItem = {
@@ -28,10 +31,6 @@ type ToolRenderItem = {
   removals: number;
   previewUrl?: string;
 };
-
-function getToolKind(name: unknown): string {
-  return String(name || '').trim().toLowerCase();
-}
 
 function getToolInputString(input: unknown, keys: string[]): string {
   if (!input || typeof input !== 'object') return '';
@@ -112,7 +111,12 @@ function summarizeToolItems(items: ToolRenderItem[]): string {
   const counts: Record<VerbBucket, number> = {
     edit: 0, read: 0, bash: 0, search: 0, browse: 0, write: 0, other: 0,
   };
-  for (const item of items) counts[bucketForKind(item.kind)] += 1;
+  // A failed call counts as failed, never as a file written or a command run.
+  let failed = 0;
+  for (const item of items) {
+    if (item.status === 'error') failed += 1;
+    else counts[bucketForKind(item.kind)] += 1;
+  }
 
   const phrase = (n: number, singular: string, plural: string) =>
     `${n} ${n === 1 ? singular : plural}`;
@@ -125,6 +129,7 @@ function summarizeToolItems(items: ToolRenderItem[]): string {
   if (counts.bash > 0)   parts.push(`Executed ${phrase(counts.bash, 'command', 'commands')}`);
   if (counts.browse > 0) parts.push(`Opened ${phrase(counts.browse, 'page',    'pages')}`);
   if (counts.other > 0)  parts.push(`Used ${phrase(counts.other,    'tool',    'tools')}`);
+  if (failed > 0)        parts.push(`${phrase(failed, 'tool', 'tools')} failed`);
 
   if (parts.length === 0) return '';
   if (parts.length === 1) return parts[0];
@@ -133,11 +138,12 @@ function summarizeToolItems(items: ToolRenderItem[]): string {
 
 function buildToolRenderItem(block: ContentBlock, index: number): ToolRenderItem {
   const output = String(block.content || '');
-  const diff = extractToolDiff(block);
-  const diffStats = countDiffStats(diff);
   const status = block.status === 'running' || block.status === 'error' || block.status === 'success'
     ? block.status
     : 'success';
+  // A failed call's input is not shown as a change it made.
+  const diff = status === 'error' ? '' : extractToolDiff(block);
+  const diffStats = countDiffStats(diff);
   return {
     id: String(block.id || `tool-${index}`),
     label: formatToolExecutionLabel(block.name, block.input),
@@ -434,6 +440,19 @@ function ToolModal({ item, onClose }: { item: ToolRenderItem; onClose: () => voi
   );
 }
 
+/** A chat for people, not code (Studio's): it says the agent is working while a tool runs, and never shows the commands. */
+function QuietToolGroup({ blocks }: { blocks: ContentBlock[] }) {
+  if (!blocks.some((block) => block.status === 'running')) return null;
+  return (
+    <div className="tool-group streaming status-running" role="status">
+      <div className="tool-group-summary-bar">
+        <span className="tool-group-summary-text">Working…</span>
+        <span className="thinking-dots" aria-hidden="true"><span /><span /><span /></span>
+      </div>
+    </div>
+  );
+}
+
 function ToolGroupView({ blocks, onOpenPreview }: { blocks: ContentBlock[]; onOpenPreview?: (url: string) => void }) {
   const [manualToggle, setManualToggle] = useState<boolean | null>(null);
   const [modalItem, setModalItem] = useState<ToolRenderItem | null>(null);
@@ -592,42 +611,40 @@ export function isRunningVideoGenerationTool(block: ContentBlock): boolean {
   return VIDEO_GENERATION_COMMAND.test(getToolInputString(block.input, ['command', 'cmd']));
 }
 
-/** Converts a successful show_media tool result into an inline generated file block. */
-export function toolMediaAttachmentBlock(block: ContentBlock): ContentBlock | null {
-  if (block.type !== 'tool_use' || block.is_error || block.status === 'error') return null;
-  if (getToolKind(block.name) !== 'show_media') return null;
-  const media = block.details?.mediaAttachment;
-  if (!media || typeof media !== 'object') return null;
-  const { attachmentId, fileName, mimeType, size } = media as Record<string, unknown>;
-  if (typeof attachmentId !== 'string' || !attachmentId) return null;
-  if (typeof mimeType !== 'string' || !/^(video|image)\//.test(mimeType)) return null;
-  return {
-    type: 'file',
-    fileName: typeof fileName === 'string' && fileName ? fileName : 'media',
-    mimeType,
-    ...(typeof size === 'number' ? { size } : {}),
-    status: 'ready',
-    attachmentId,
-    generated: true,
-  };
-}
+type AssistantBlockOptions = {
+  streaming?: boolean;
+  messagePrefix?: string;
+  onOpenPreview?: (url: string) => void;
+  conversationId?: string;
+  highlightQuery?: string;
+  activeHighlight?: boolean;
+  blockUnsafePaymentInstructions?: boolean;
+  /** Studio's chat: the agent's commands show as "Working…", and its reasoning stays hidden. */
+  quietWork?: boolean;
+};
 
-function renderAssistantBlocks(
-  blocks: ContentBlock[],
-  streaming = false,
-  messagePrefix = '',
-  onOpenPreview?: (url: string) => void,
-  conversationId?: string,
-  highlightQuery?: string,
-  activeHighlight?: boolean,
-  blockUnsafePaymentInstructions = false,
-): ReactNode[] {
+function renderAssistantBlocks(blocks: ContentBlock[], options: AssistantBlockOptions = {}): ReactNode[] {
+  const {
+    streaming = false,
+    messagePrefix = '',
+    onOpenPreview,
+    conversationId,
+    highlightQuery,
+    activeHighlight,
+    blockUnsafePaymentInstructions = false,
+    quietWork = false,
+  } = options;
   const nodes: ReactNode[] = [];
   let toolGroup: ContentBlock[] = [];
   let thinkingGroup: ContentBlock[] = [];
 
   const flushThinkingGroup = (): void => {
     if (thinkingGroup.length === 0) return;
+    // A quiet chat keeps the agent's reasoning to itself: it names ids and files the user never needs.
+    if (quietWork) {
+      thinkingGroup = [];
+      return;
+    }
     const first = thinkingGroup[0];
     const index = blocks.indexOf(first);
     nodes.push(renderBlock(
@@ -646,13 +663,13 @@ function renderAssistantBlocks(
   const flushToolGroup = (): void => {
     if (toolGroup.length === 0) return;
     const groupKey = `${messagePrefix}-tool-group-${nodes.length}-${String(toolGroup[0]?.id || toolGroup[0]?.tool_use_id || '')}`;
-    nodes.push(
+    nodes.push(quietWork ? <QuietToolGroup key={groupKey} blocks={toolGroup} /> : (
       <ToolGroupView
         key={groupKey}
         blocks={toolGroup}
         onOpenPreview={onOpenPreview}
-      />,
-    );
+      />
+    ));
     // Skill-driven media: a running video job shows the generation
     // placeholder, and show_media results render inline as generated files.
     if (toolGroup.some(isRunningVideoGenerationTool)) {
@@ -942,6 +959,23 @@ function CopyResponseButton({ content }: { content: unknown }) {
   );
 }
 
+type StudioChip = { label: string; context: string };
+
+/** A user message sent with a Studio selection keeps it as a chip, as in the composer; the agent gets the full line. */
+function withoutStudioContext(content: unknown): { chip: StudioChip | null; content: unknown } {
+  if (typeof content === 'string') {
+    const split = splitStudioMessage(content);
+    return split ? { chip: split, content: split.rest } : { chip: null, content };
+  }
+  if (Array.isArray(content)) {
+    const blocks = content as ContentBlock[];
+    const index = blocks.findIndex((block) => block.type === 'text');
+    const split = index === -1 ? null : splitStudioMessage(String(blocks[index]!.text || ''));
+    if (split) return { chip: split, content: blocks.map((block, at) => (at === index ? { ...block, text: split.rest } : block)) };
+  }
+  return { chip: null, content };
+}
+
 type ChatBubbleProps = {
   message: ChatMessage;
   streaming?: boolean;
@@ -951,9 +985,11 @@ type ChatBubbleProps = {
   conversationId?: string;
   searchQuery?: string;
   searchActive?: boolean;
+  /** Show that the agent is working, not the commands it runs or its reasoning: for a chat beside something people make, like a Studio project. */
+  quietWork?: boolean;
 };
 
-export function ChatBubble({ message, streaming = false, onOpenPreview, conversationId, searchQuery, searchActive }: ChatBubbleProps) {
+export function ChatBubble({ message, streaming = false, onOpenPreview, conversationId, searchQuery, searchActive, quietWork = false }: ChatBubbleProps) {
   const metaParts = useMemo(() => buildChatMetaParts(message), [message]);
   const hasStreamingBlocks = useMemo(
     () =>
@@ -974,21 +1010,37 @@ export function ChatBubble({ message, streaming = false, onOpenPreview, conversa
   const content = useMemo(() => {
     if (message.role === 'assistant') {
       if (Array.isArray(message.content)) {
-        return renderAssistantBlocks(message.content as ContentBlock[], isStreamingBubble, messagePrefix, onOpenPreview, conversationId, searchQuery, searchActive, true);
+        return renderAssistantBlocks(message.content as ContentBlock[], {
+          streaming: isStreamingBubble,
+          messagePrefix,
+          onOpenPreview,
+          conversationId,
+          highlightQuery: searchQuery,
+          activeHighlight: searchActive,
+          blockUnsafePaymentInstructions: true,
+          quietWork,
+        });
       }
       return <MarkdownContent text={String(message.content)} highlightQuery={searchQuery} activeHighlight={searchActive} blockUnsafePaymentInstructions />;
     }
 
-    if (typeof message.content === 'string') {
-      return <MarkdownContent text={message.content} highlightQuery={searchQuery} activeHighlight={searchActive} />;
+    const { chip, content: userContent } = withoutStudioContext(message.content);
+    const chipNode = chip ? (
+      <span className={styles.contextChip} title={chip.context}>
+        <span className={styles.contextLabel}>{chip.label}</span>
+      </span>
+    ) : null;
+
+    if (typeof userContent === 'string') {
+      return <>{chipNode}{userContent ? <MarkdownContent text={userContent} highlightQuery={searchQuery} activeHighlight={searchActive} /> : null}</>;
     }
 
-    if (Array.isArray(message.content)) {
-      return (message.content as ContentBlock[]).map((block, index) => renderBlock(block, index, isStreamingBubble, messagePrefix, conversationId, searchQuery, searchActive, false));
+    if (Array.isArray(userContent)) {
+      return <>{chipNode}{(userContent as ContentBlock[]).map((block, index) => renderBlock(block, index, isStreamingBubble, messagePrefix, conversationId, searchQuery, searchActive, false))}</>;
     }
 
     return <div className="chat-bubble-content">{JSON.stringify(message.content)}</div>;
-  }, [message, isStreamingBubble, messagePrefix, onOpenPreview, conversationId, searchQuery, searchActive]);
+  }, [message, isStreamingBubble, messagePrefix, onOpenPreview, conversationId, searchQuery, searchActive, quietWork]);
 
   const bubbleMeta =
     metaParts.length > 0 && !isStreamingBubble ? (

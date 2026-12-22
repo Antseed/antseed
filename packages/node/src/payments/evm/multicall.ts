@@ -3,9 +3,9 @@ import { Contract, Interface, isError, type AbstractProvider } from 'ethers';
 /** Canonical Multicall3 deployment (same address on Base, Base Sepolia, and most EVM chains). */
 export const MULTICALL3_ADDRESS = '0xcA11bde05977b3631167028862bE2a173976CA11';
 
-const MULTICALL3_ABI = [
-  'function aggregate3(tuple(address target, bool allowFailure, bytes callData)[] calls) payable returns (tuple(bool success, bytes returnData)[] returnData)',
-] as const;
+/** Multicall3 `aggregate3`: each call may fail on its own (`allowFailure`) without reverting the batch. */
+export const MULTICALL3_AGGREGATE3 = 'function aggregate3(tuple(address target, bool allowFailure, bytes callData)[] calls) payable returns (tuple(bool success, bytes returnData)[] returnData)';
+const MULTICALL3_ABI = [MULTICALL3_AGGREGATE3] as const;
 
 export interface MulticallRequest {
   target: string;

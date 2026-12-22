@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   recordPeerFailureEntry,
+  markPeerAnswered,
   clearPeerHealthEntry,
   isCoolingDown,
   parsePersistedPeerHealth,
@@ -13,16 +14,22 @@ import {
   PEER_HEALTH_MAX_COOLDOWN_MS,
   PEER_HEALTH_RETENTION_MS,
   PEER_HEALTH_MAX_ENTRIES,
+  type PeerFailureReason,
   type PeerHealthEntry,
 } from './peer-health.js'
 
 const NOW = 1_700_000_000_000
 const A = 'a'.repeat(40)
 
-function escalatingFailures(count: number, startAt = NOW, stepMs = 2_000): PeerHealthEntry {
+function escalatingFailures(
+  count: number,
+  startAt = NOW,
+  stepMs = 2_000,
+  reason: PeerFailureReason = 'request-failed',
+): PeerHealthEntry {
   let entry: PeerHealthEntry | undefined
   for (let i = 0; i < count; i += 1) {
-    entry = recordPeerFailureEntry(entry, 'request-failed', startAt + i * stepMs, true)
+    entry = recordPeerFailureEntry(entry, reason, startAt + i * stepMs, true)
   }
   return entry!
 }
@@ -126,6 +133,36 @@ test('a success clears the streak and releases the cooldown', () => {
   assert.equal(recovered.cooldownUntil, 0)
   assert.equal(recovered.lastSuccessAt, cooling.lastFailureAt + 1_000)
   assert.equal(isCoolingDown(recovered, recovered.lastSuccessAt), false)
+})
+
+test('markPeerAnswered stamps lastSuccessAt without clearing the streak or cooldown', () => {
+  const fresh = markPeerAnswered(undefined, NOW)
+  assert.equal(fresh.lastSuccessAt, NOW)
+  assert.equal(fresh.failureStreak, 0)
+  assert.equal(fresh.cooldownUntil, 0)
+
+  const cooling = escalatingFailures(3)
+  const answeredAt = cooling.lastFailureAt + 1_000
+  const reached = markPeerAnswered(cooling, answeredAt)
+  assert.equal(reached.lastSuccessAt, answeredAt)
+  assert.equal(reached.failureStreak, cooling.failureStreak)
+  assert.equal(reached.cooldownUntil, cooling.cooldownUntil)
+  assert.equal(isCoolingDown(reached, answeredAt), true)
+})
+
+test('a failure during a cooldown that outlasts the window continues the streak', () => {
+  for (const reason of ['request-failed', 'seller-5xx', 'seller-timeout'] as const) {
+    const cooling = escalatingFailures(7, NOW, 2_000, reason)
+    assert.equal(cooling.cooldownUntil - cooling.lastFailureAt, PEER_HEALTH_MAX_COOLDOWN_MS, reason)
+    const at = cooling.lastFailureAt + PEER_HEALTH_WINDOW_MS + 60_000
+    assert.equal(isCoolingDown(cooling, at), true, `${reason}: the cooldown outlasts the window`)
+    const next = recordPeerFailureEntry(cooling, reason, at, true)
+    assert.deepEqual({ streak: next.failureStreak, cooldownUntil: next.cooldownUntil },
+      { streak: 8, cooldownUntil: at + PEER_HEALTH_MAX_COOLDOWN_MS }, reason)
+    const afterCooldown = recordPeerFailureEntry(cooling, reason, cooling.cooldownUntil + 1, true)
+    assert.deepEqual({ streak: afterCooldown.failureStreak, cooldownUntil: afterCooldown.cooldownUntil },
+      { streak: 1, cooldownUntil: 0 }, `${reason}: once the cooldown is over, a lapsed window starts a fresh streak`)
+  }
 })
 
 test('isCoolingDown rejects an impossibly distant cooldown', () => {

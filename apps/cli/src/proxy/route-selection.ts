@@ -17,7 +17,11 @@ export type RouteSelection = {
   observations: number
   /** `model`: this seller on this model; `other-models`: its other models at half weight; `none`: no record yet. */
   record: 'model' | 'other-models' | 'none'
-  /** Measured on this model only. */
+  /**
+   * The buyer's own figures on this model that `expectedSeconds` counts for this request: the start of the
+   * seller's streams for a streamed request, and the speed its whole answers prove where that is the higher.
+   * Null where it counts the seller's reported figure or the network's typical one instead.
+   */
   firstTokenMs: number | null
   tokensPerSecond: number | null
   lastSuccessAt: number | null

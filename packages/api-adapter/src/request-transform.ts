@@ -10,7 +10,9 @@ import {
 } from './canonical.js';
 import {
   encodeJson,
+  isAdapterReasoningItem,
   openAIResponsesFunctionCallId,
+  ADAPTER_REASONING_TAG,
   openAIResponsesMessageId,
   parseJsonObject,
 } from './utils.js';
@@ -19,12 +21,33 @@ export interface ServiceApiRequestTransformResult {
   request: SerializedHttpRequest;
   streamRequested: boolean;
   requestedModel: string | null;
+  /**
+   * The client asked for the model's reasoning: a Responses request whose `include` lists
+   * `reasoning.encrypted_content` (it keeps reasoning state), a Chat Completions request that names a
+   * `reasoning_effort` other than `none`, or a Messages request that switches `thinking` on (`enabled` or
+   * `adaptive`). Pass it to `createStreamingAdapter` and `transformResponse`, which then return the
+   * reasoning as a `reasoning` item, `reasoning_content` or a `thinking` block, and leave out reasoning a
+   * seller wrote on its own for a client that did not ask.
+   */
+  includeReasoning: boolean;
 }
 
 export interface ServiceApiRequestTransformOptions {
   from: ServiceApiProtocol;
   to: ServiceApiProtocol;
   streamRequested?: boolean;
+  /**
+   * Off by default. For `openai-chat-completions` targets that accept Anthropic-style `cache_control`,
+   * preserve client-declared breakpoints (including request-level `cache_control` and validated
+   * `ttl: '5m' | '1h'`; other `ttl` values are omitted) without synthesizing new ones. Each marker
+   * stays on the exact system block, tool definition, tool result, or content part the client marked
+   * (splitting multi-block text around breakpoints); a marked tool call closes the prefix on preceding
+   * assistant text when present and is omitted when no text precedes it, while images, blank text, and
+   * discarded blocks or tools are never marked. Strict upstreams may reject `cache_control` or
+   * content-part arrays on text-only `system`, `assistant`, or `tool` messages; the adapter does not
+   * retry without them.
+   */
+  chatCacheControl?: boolean;
 }
 
 const CLIENT_STREAM_REQUESTED_HEADER = 'x-antseed-client-stream-requested';
@@ -48,8 +71,11 @@ const REQUEST_RENDERERS: Partial<Record<ServiceApiProtocol, RequestRenderer>> = 
     request,
     {
       toolCallContent: options.from === 'openai-responses' ? null : undefined,
-      groupAssistantToolCallsWithPreviousMessage: options.from === 'anthropic-messages',
-      preserveResponsesAgentSemantics: options.from === 'openai-responses',
+      groupAssistantToolCallsWithPreviousMessage: groupsAssistantToolCalls(options.from),
+      // A model's own earlier reasoning, which a Responses or Messages client returns, goes back to it
+      // (see normalizeOpenAIResponsesRequestBody, adapterThinkingTextFor); a plain rendering leaves it out.
+      reasoningContent: true,
+      cacheControl: options.chatCacheControl === true,
     },
   ),
   'openai-responses': (request, options) => renderCanonicalRequestToOpenAIResponsesBody(
@@ -88,6 +114,7 @@ export function transformRequest(
       request: repairedBody ? { ...request, body: encodeJson(repairedBody) } : request,
       streamRequested,
       requestedModel: normalized.model,
+      includeReasoning: requestsReasoningState(options.from, body),
     };
   }
 
@@ -112,15 +139,28 @@ export function transformRequest(
     },
     streamRequested,
     requestedModel: normalized.model,
+    includeReasoning: requestsReasoningState(options.from, body),
   };
+}
+
+function requestsReasoningState(from: ServiceApiProtocol, body: Record<string, unknown>): boolean {
+  if (from === 'openai-responses') return Array.isArray(body.include) && body.include.includes('reasoning.encrypted_content');
+  if (from === 'openai-chat-completions') return typeof body.reasoning_effort === 'string' && body.reasoning_effort !== 'none';
+  return requestsThinking(body);
+}
+
+/** Whether a Messages request switches thinking on, with a budget (`enabled`) or without one (`adaptive`). */
+function requestsThinking(body: Record<string, unknown>): boolean {
+  const thinking = body.thinking;
+  if (!thinking || typeof thinking !== 'object' || Array.isArray(thinking)) return false;
+  const type = (thinking as Record<string, unknown>).type;
+  return type === 'enabled' || type === 'adaptive';
 }
 
 /**
  * Render a Chat Completions, Anthropic Messages or Responses request body as a plain
- * OpenAI Chat Completions body, using the same normalizers as `transformRequest`.
- * Unlike a transform for dispatch, no downstream-execution additions are made (no
- * Responses agent instructions or synthetic tools), so the result describes exactly
- * what the client asked for. Returns null for unsupported protocols.
+ * OpenAI Chat Completions body, using the same normalizers and message grouping as
+ * `transformRequest`. Returns null for unsupported protocols.
  */
 export function renderRequestBodyAsOpenAIChat(
   from: ServiceApiProtocol,
@@ -130,15 +170,27 @@ export function renderRequestBodyAsOpenAIChat(
   const normalize = REQUEST_NORMALIZERS[from];
   if (!normalize) return null;
   return renderCanonicalRequestToOpenAIChatBody(normalize(body), {
-    groupAssistantToolCallsWithPreviousMessage: from === 'anthropic-messages',
+    groupAssistantToolCallsWithPreviousMessage: groupsAssistantToolCalls(from),
   });
+}
+
+/**
+ * Anthropic and Responses send an assistant's text and the tool calls it introduces as
+ * separate blocks or items. Chat Completions holds them in one assistant message; sent as
+ * two, the text reads as a reply that ended without acting.
+ */
+function groupsAssistantToolCalls(from: ServiceApiProtocol): boolean {
+  return from === 'anthropic-messages' || from === 'openai-responses';
 }
 
 function repairLegacyResponsesItemIds(body: Record<string, unknown>): Record<string, unknown> | null {
   if (!Array.isArray(body.input)) return null;
 
   let changed = false;
-  const input = body.input.map((item) => {
+  // See withoutAdapterReasoningItems.
+  const kept = body.input.filter((item) => !isAdapterReasoningInput(item));
+  if (kept.length !== body.input.length) changed = true;
+  const input = kept.map((item) => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
     const record = item as Record<string, unknown>;
     if (typeof record.id !== 'string') return item;
@@ -166,6 +218,62 @@ function repairLegacyResponsesItemIds(body: Record<string, unknown>): Record<str
   });
 
   return changed ? { ...body, input } : null;
+}
+
+/**
+ * A Responses request for a Responses seller, without the reasoning items this adapter made from a
+ * chat model's reasoning in earlier turns: no provider can resolve their `encrypted_content`. Every
+ * other item stays as it is (a `content-length` follows the new body), and a request with none of
+ * them is returned unchanged.
+ */
+export function withoutAdapterReasoningItems(request: SerializedHttpRequest): SerializedHttpRequest {
+  if (!new TextDecoder().decode(request.body).includes(ADAPTER_REASONING_TAG)) return request;
+  const body = parseJsonObject(request.body);
+  if (!body || !Array.isArray(body.input)) return request;
+  const input = body.input.filter((item) => !isAdapterReasoningInput(item));
+  if (input.length === body.input.length) return request;
+  return withBody(request, { ...body, input });
+}
+
+function isAdapterReasoningInput(item: unknown): boolean {
+  return Boolean(item) && typeof item === 'object' && !Array.isArray(item) && isAdapterReasoningItem(item as Record<string, unknown>);
+}
+
+/**
+ * A Messages request for a Messages seller, without the `thinking` blocks this adapter made from a
+ * chat model's reasoning in earlier turns: their `signature` is the adapter's tag, which that seller
+ * cannot verify. Unsigned and provider-signed blocks stay, an assistant message left with no blocks is
+ * dropped, and a request with none of them is returned unchanged.
+ */
+export function withoutAdapterThinkingBlocks(request: SerializedHttpRequest): SerializedHttpRequest {
+  if (!new TextDecoder().decode(request.body).includes(ADAPTER_REASONING_TAG)) return request;
+  const body = parseJsonObject(request.body);
+  if (!body || !Array.isArray(body.messages)) return request;
+  let removed = false;
+  const messages = body.messages.flatMap((message: unknown) => {
+    if (!message || typeof message !== 'object' || !Array.isArray((message as Record<string, unknown>).content)) return [message];
+    const content = ((message as Record<string, unknown>).content as unknown[]).filter((block) => !isAdapterThinkingBlock(block));
+    if (content.length === ((message as Record<string, unknown>).content as unknown[]).length) return [message];
+    removed = true;
+    return content.length > 0 ? [{ ...message, content }] : [];
+  });
+  return removed ? withBody(request, { ...body, messages }) : request;
+}
+
+function isAdapterThinkingBlock(block: unknown): boolean {
+  if (!block || typeof block !== 'object') return false;
+  const { type, signature } = block as Record<string, unknown>;
+  return type === 'thinking' && typeof signature === 'string' && signature.startsWith(ADAPTER_REASONING_TAG);
+}
+
+/** The request with a new JSON body; a `content-length` follows it. */
+function withBody(request: SerializedHttpRequest, body: Record<string, unknown>): SerializedHttpRequest {
+  const rewritten = encodeJson(body);
+  const headers = { ...request.headers };
+  for (const name of Object.keys(headers)) {
+    if (name.toLowerCase() === 'content-length') headers[name] = String(rewritten.length);
+  }
+  return { ...request, headers, body: rewritten };
 }
 
 function headersForTargetProtocol(

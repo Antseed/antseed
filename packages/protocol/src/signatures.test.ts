@@ -6,7 +6,7 @@
  * METADATA_VERSION bump; the previous version's bytes stay pinned below.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, expectTypeOf } from 'vitest';
 import { AbiCoder, TypedDataEncoder, Wallet, keccak256, verifyTypedData } from 'ethers';
 import {
   SPENDING_AUTH_TYPES,
@@ -22,7 +22,9 @@ import {
   makeChannelsDomain,
   signSpendingAuth,
   signReserveAuth,
+  type DecodedSpendingAuthMetadata,
 } from './signatures.js';
+import type { WorkerAttribution } from './worker-attribution.js';
 import { buildConnectionAuthPayload } from './connection-auth.js';
 import { signUtf8, verifyUtf8 } from './signing.js';
 
@@ -167,7 +169,7 @@ describe('SpendingAuth metadata versions', () => {
     const decoded = decodeSpendingAuthMetadata(encoded);
     expect(decoded.version).toBe(5n);
     const byId = (a: { serviceId: string }, b: { serviceId: string }) => (a.serviceId < b.serviceId ? -1 : 1);
-    expect(decoded).toEqual({ version: 5n, ...v5, services: [...v5.services].sort(byId) });
+    expect(decoded).toEqual({ version: 5n, ...v5, services: [...v5.services].sort(byId), workers: [] });
     expect(encodeMetadata(decoded)).toBe(encoded);
     // Words 1-3 (tokens, requests) are what AntseedStats reads, in every version.
     const words = (hex: string) => hex.slice(2).match(/.{64}/g)!;
@@ -190,6 +192,24 @@ describe('SpendingAuth metadata versions', () => {
     expect(zeroMetadataForHash(ZERO_METADATA_HASH)).toBe(encodeMetadata({ cumulativeInputTokens: 0n, cumulativeOutputTokens: 0n, cumulativeRequestCount: 0n }));
     expect(zeroMetadataForHash(keccak256(zeroV4).toUpperCase().replace('0X', '0x'))).toBe(zeroV4);
     expect(zeroMetadataForHash('0x' + '22'.repeat(32))).toBeUndefined();
+  });
+
+  it('keeps workers optional on decoded metadata, so non-Colony objects still type-check', () => {
+    // Compile-time check (typecheck runs over the tests): no workers property.
+    const decoded: DecodedSpendingAuthMetadata = {
+      version: 5n,
+      cumulativeInputTokens: 0n,
+      cumulativeOutputTokens: 0n,
+      cumulativeRequestCount: 0n,
+      cumulativeOutputImages: 0n,
+      cumulativeVideoGenerations: 0n,
+      cumulativeVideoSeconds: 0n,
+      cumulativeInputCharacters: 0n,
+      services: [],
+    };
+    expectTypeOf(decoded).toMatchTypeOf<DecodedSpendingAuthMetadata>();
+    expectTypeOf<DecodedSpendingAuthMetadata['workers']>().toEqualTypeOf<WorkerAttribution[] | undefined>();
+    expect(encodeMetadata(decoded)).toBe(encodeMetadata(decodeSpendingAuthMetadata(encodeMetadata(decoded))));
   });
 
   it('refuses versions it does not know', () => {

@@ -5,13 +5,16 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import type { PeerInfo, SerializedHttpRequest } from '@antseed/node'
+import type { PeerInfo, SerializedHttpRequest, UnitBillingComponentV1 } from '@antseed/node'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
 import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
+import { resolvePeerRoutePlan } from './routing.js'
 import { SPEND_ATTRIBUTION_HEADER } from './spend-attribution.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection } from './route-selection.js'
 import {
+  EXCLUDE_VIDEO_MODELS_HEADER,
+  FREE_ONLY_PRICE_CAPS,
   GATEWAY_CONTROL_HEADER,
   GATEWAY_CONTROL_SECRET_FILE,
   ROUTING_POLICY_HEADER,
@@ -40,19 +43,14 @@ function makePeer(seed: string, opts: { input: number; output: number; trust: nu
 interface Harness {
   proxy: BuyerProxy
   url: string
-  dispatched: Array<{ peerId: string; headers: Record<string, string>; buyerIdentity?: string; channelBinding?: string }>
+  dispatched: Array<{ peerId: string; headers: Record<string, string>; body?: Uint8Array; buyerIdentity?: string; channelBinding?: string }>
   /** The session hash the buyer's node reports for its connection to any seller. */
   binding: { current: string | null }
 }
 
 async function startHarness(t: TestContext, peers: PeerInfo[], extra: Partial<BuyerProxyConfig> = {}, withSecret = true): Promise<Harness> {
   const dataDir = await mkdtemp(join(tmpdir(), 'antseed-gateway-policy-'))
-  let proxy: BuyerProxy | undefined
-  // Conversation writes land in the data dir: let them finish before removing it.
-  t.after(async () => {
-    await (proxy as any)?._conversations.flush()
-    await rm(dataDir, { recursive: true, force: true })
-  })
+  t.after(() => rm(dataDir, { recursive: true, force: true }))
   if (withSecret) {
     await mkdir(join(dataDir, 'gateway'), { recursive: true })
     await writeFile(join(dataDir, GATEWAY_CONTROL_SECRET_FILE), `${SECRET}\n`, { mode: 0o600 })
@@ -64,11 +62,11 @@ async function startHarness(t: TestContext, peers: PeerInfo[], extra: Partial<Bu
     router: { allowsPeerForPolicy: () => true, onResult: () => {} },
     buyerIdentities: () => [{ name: 'default', address: '0x' + '1'.repeat(40) }],
     sendRequest: async (peer: PeerInfo, request: SerializedHttpRequest, options?: { buyerIdentity?: string; channelBinding?: string }) => {
-      dispatched.push({ peerId: peer.peerId, headers: request.headers, buyerIdentity: options?.buyerIdentity, ...(options?.channelBinding ? { channelBinding: options.channelBinding } : {}) })
+      dispatched.push({ peerId: peer.peerId, headers: request.headers, body: request.body, buyerIdentity: options?.buyerIdentity, ...(options?.channelBinding ? { channelBinding: options.channelBinding } : {}) })
       return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
     },
   }
-  proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir, node: node as any, ...extra })
+  const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir, node: node as any, ...extra })
   ;(proxy as any)._getPeers = async () => peers
   ;(proxy as any)._cachedPeers = peers
   ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
@@ -934,17 +932,24 @@ test('without a control secret the attributed-spend feed stays readable and unac
   assert.equal(((await res.json()) as any).ok, true)
 })
 
+/** The buyer's record of a seller on a model. */
+function sellerStats(proxy: BuyerProxy, peerId: string, model: string) {
+  return proxy['_sellerHealth'].stats(peerId, proxy['_healthServiceKey'](model), proxy['_now']())
+}
+
 test('latency and throughput are measured per seller and model', async (t) => {
   const h = await startHarness(t, [cheap])
   const proxy = h.proxy as any
   proxy._recordSellerSuccess(cheap.peerId, 'gpt-5', { firstTokenMs: 100, streamMs: 1000, outputTokens: 50, streamed: true })
   proxy._recordSellerSuccess(cheap.peerId, 'GPT-5', { firstTokenMs: 200, streamMs: 1000, outputTokens: 100, streamed: true })
   proxy._recordSellerSuccess(cheap.peerId, 'big-model', { firstTokenMs: 5000, streamMs: 1000, outputTokens: 5, streamed: true })
-  assert.equal(proxy._peerLatency(cheap.peerId, 'gpt-5'), 130)
-  assert.equal(proxy._peerThroughput(cheap.peerId, 'gpt-5'), 65)
-  assert.equal(proxy._peerLatency(cheap.peerId, 'big-model'), 5000)
-  assert.equal(proxy._peerThroughput(cheap.peerId, 'big-model'), null, 'too few tokens to measure speed')
-  assert.equal(proxy._peerLatency(cheap.peerId, 'other'), null)
+  const gpt5 = sellerStats(h.proxy, cheap.peerId, 'gpt-5')
+  const bigModel = sellerStats(h.proxy, cheap.peerId, 'big-model')
+  assert.equal(gpt5?.firstTokenMs ?? null, 130)
+  assert.equal(gpt5?.tokensPerSecond ?? null, 65)
+  assert.equal(bigModel?.firstTokenMs ?? null, 5000)
+  assert.equal(bigModel?.tokensPerSecond ?? null, null, 'too few tokens to measure speed')
+  assert.equal(sellerStats(h.proxy, cheap.peerId, 'other')?.firstTokenMs ?? null, null)
 })
 
 test('a streamed answer records time to first frame and tokens per second; a non-streamed one only an estimate of when it started', async (t) => {
@@ -964,15 +969,17 @@ test('a streamed answer records time to first frame and tokens per second; a non
   })
   assert.equal(streamed.status, 200)
   await streamed.text()
-  const latency = proxy._peerLatency(cheap.peerId, 'gpt-5')
-  const throughput = proxy._peerThroughput(cheap.peerId, 'gpt-5')
-  assert.ok(latency >= 45 && latency < 200, `time to first frame, not the whole answer (${latency})`)
-  assert.ok(throughput > 100 && throughput <= 205, `40 tokens over ~200ms (${throughput})`)
+  const stats1 = sellerStats(h.proxy, cheap.peerId, 'gpt-5')
+  const latency = stats1?.firstTokenMs ?? null
+  const throughput = stats1?.tokensPerSecond ?? null
+  assert.ok(latency !== null && latency >= 45 && latency < 200, `time to first frame, not the whole answer (${latency})`)
+  assert.ok(throughput !== null && throughput > 100 && throughput <= 205, `40 tokens over ~200ms (${throughput})`)
 
   const h2 = await startHarness(t, [cheap])
   assert.equal((await chat(h2)).status, 200)
-  assert.notEqual((h2.proxy as any)._peerLatency(cheap.peerId, 'gpt-5'), null)
-  assert.equal((h2.proxy as any)._peerThroughput(cheap.peerId, 'gpt-5'), null)
+  const stats2 = sellerStats(h2.proxy, cheap.peerId, 'gpt-5')
+  assert.notEqual(stats2?.firstTokenMs ?? null, null)
+  assert.equal(stats2?.tokensPerSecond ?? null, null)
 })
 
 test('gateway-policy automatic routing falls back to a free seller when a paid one cannot be funded, and remembers only the seller that answered', async (t) => {
@@ -1184,18 +1191,22 @@ test('a seller that answers with an error does not become the chat\'s route', as
   assert.equal((h.proxy as any)._conversations.get('antseed-chat:thread-err')?.pinnedModel ?? null, null)
 })
 
-function makeRoutingPeer(seed: string): PeerInfo {
+function makeRoutingPeer(seed: string, rankingPriceUsd = 0.001, tokenPriceUsd = 0): PeerInfo {
+  const unitModel = { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd: rankingPriceUsd }] }
   return {
     peerId: seed.repeat(40) as PeerInfo['peerId'],
     lastSeen: Date.now(),
     providers: ['alpha'],
     onChainReputationScore: 90,
+    providerPricing: { alpha: { defaults: { inputUsdPerMillion: tokenPriceUsd, outputUsdPerMillion: tokenPriceUsd } } },
+    providerServiceApiProtocols: { alpha: { services: { 'alpha-route': ['irp-suggest'] } } },
+    providerServiceUnitBillingModels: { alpha: { services: { 'alpha-route': { 'irp-suggest': unitModel } } } },
     metadata: {
       peerId: seed.repeat(40), version: 12, timestamp: Date.now(), signature: '', region: 'test',
       providers: [{ provider: 'alpha', services: ['alpha-route'], maxConcurrency: 1, currentLoad: 0,
-        defaultPricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+        defaultPricing: { inputUsdPerMillion: tokenPriceUsd, outputUsdPerMillion: tokenPriceUsd },
         serviceApiProtocols: { 'alpha-route': ['irp-suggest'] },
-        serviceUnitBillingModels: { 'alpha-route': { 'irp-suggest': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.001 }] } } },
+        serviceUnitBillingModels: { 'alpha-route': { 'irp-suggest': unitModel } },
       }],
     } as unknown as NonNullable<PeerInfo['metadata']>,
   }
@@ -1205,9 +1216,15 @@ function routerClient(recommend: PeerInfo, contexts: Array<{ options?: Record<st
   return {
     listModels: async () => [{ id: 'gpt-5' }],
     async selectRoute(_request: SerializedHttpRequest, _peers: PeerInfo[], context: any) {
+      // Mirror ModelRoutingClient's exact (peerId, provider, serviceId) target check.
+      const peer = _peers.find((candidate) => candidate.peerId === context.routingService.peerId)
+      const provider = peer?.metadata?.providers?.find(
+        (entry) => entry.provider === context.routingService.provider && entry.services.includes(context.routingService.serviceId),
+      )
+      if (!peer || !provider) throw new Error('Selected routing service is not advertised by the selected peer')
       contexts.push(context)
       // Pay for the ranking through the buyer's send path, as the real client does.
-      await context.sendRequest(_peers.find((peer) => peer.peerId === context.routingService.peerId)!,
+      await context.sendRequest(peer,
         { requestId: `rank-${contexts.length}`, method: 'POST', path: '/v1/routing/rank', headers: {}, body: new Uint8Array() })
       const routes = [{ serviceId: 'gpt-5', peerId: recommend.peerId, provider: 'openai' }]
       assert.equal(context.acceptRecommendations(routes), true)
@@ -1289,6 +1306,704 @@ test('a pinned routing service is held to the key policy\'s seller rules and mod
   const capped = await chat(h, withPolicy({ maxInputUsdPerMillion: 5, maxOutputUsdPerMillion: 5 }), model)
   assert.equal(capped.status, 200, await capped.text())
   assert.equal(contexts.length, 1)
+})
+
+test('under free-only price caps a paid routing service is refused before any ranking is bought; a free one still ranks', async (t) => {
+  const free = makePeer('e', { input: 0, output: 0, trust: 70 })
+  const paidRouter = makeRoutingPeer('d')
+  const tokenPricedRouter = makeRoutingPeer('b', 0, 2)
+  const freeRouter = makeRoutingPeer('c', 0)
+  const contexts: Array<{ options?: Record<string, unknown>; candidates: Array<{ peerId?: string }> }> = []
+  const h = await startHarness(t, [free, cheap, paidRouter, tokenPricedRouter, freeRouter], { modelRoutingClient: routerClient(free, contexts) as any })
+
+  for (const router of [paidRouter, tokenPricedRouter]) {
+    const refused = await chat(h, withPolicy(FREE_ONLY_PRICE_CAPS), `${router.peerId}@alpha-route`)
+    assert.equal(refused.status, 403)
+    const error = ((await refused.json()) as any).error
+    assert.equal(error.code, 'peer_not_allowed')
+    assert.match(error.message, /ranking/)
+  }
+  assert.equal(contexts.length, 0)
+  assert.equal(h.dispatched.length, 0)
+
+  // Saved default router ("model": "antseed") is also refused when paid or unknown, and ranks when free.
+  const saveRoute = (routerPeer: PeerInfo, provider = 'alpha') => fetch(`${h.url}/_antseed/route`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ router: { service: { peerId: routerPeer.peerId, provider, serviceId: 'alpha-route' } } }),
+  })
+  assert.equal((await saveRoute(paidRouter)).status, 200)
+  const savedPaid = await chat(h, withPolicy(FREE_ONLY_PRICE_CAPS), 'antseed')
+  assert.equal(savedPaid.status, 403)
+  assert.equal(((await savedPaid.json()) as any).error.code, 'peer_not_allowed')
+  assert.equal(contexts.length, 0)
+
+  const unknownRouter = makeRoutingPeer('9', 0)
+  assert.equal((await saveRoute(unknownRouter)).status, 200)
+  const savedUnknown = await chat(h, withPolicy(FREE_ONLY_PRICE_CAPS), 'antseed')
+  assert.equal(savedUnknown.status, 403)
+  assert.match(((await savedUnknown.json()) as any).error.message, /ranking price unknown/)
+  assert.equal(contexts.length, 0)
+
+  // A routing service the policy cannot pay is not listed either.
+  const routers = await fetch(`${h.url}/v1/models?type=router`, { headers: withPolicy({ ...FREE_ONLY_PRICE_CAPS, allowedModels: ['alpha-route', 'gpt-5'] }) })
+  const listed = ((await routers.json()) as any).data as Array<{ peers: Array<{ peerId: string }> }>
+  assert.deepEqual(listed.flatMap((entry) => entry.peers.map((peer) => peer.peerId)), [freeRouter.peerId])
+
+  assert.equal((await saveRoute(freeRouter)).status, 200)
+  const savedFree = await chat(h, withPolicy(FREE_ONLY_PRICE_CAPS), 'antseed')
+  assert.equal(savedFree.status, 200, await savedFree.text())
+  const ranked = await chat(h, withPolicy(FREE_ONLY_PRICE_CAPS), `${freeRouter.peerId}@alpha-route`)
+  assert.equal(ranked.status, 200, await ranked.text())
+  assert.equal(contexts.length, 2)
+  assert.deepEqual(contexts[0]!.candidates.map((candidate) => candidate.peerId), [free.peerId])
+  assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [freeRouter.peerId, free.peerId, freeRouter.peerId, free.peerId])
+})
+
+/** A seller of the image service `img-model` at `perImage` USD per image and `perMillionTokens` USD per million tokens. */
+function makeImagePeer(seed: string, perImage: number, perMillionTokens: number, extraComponents: UnitBillingComponentV1[] = []): PeerInfo {
+  return {
+    peerId: seed.repeat(40) as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['openai'],
+    onChainReputationScore: 80,
+    displayName: `Test image seller ${seed}`,
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: perMillionTokens, outputUsdPerMillion: perMillionTokens } } },
+    providerServiceApiProtocols: { openai: { services: { 'img-model': ['openai-images'] } } },
+    providerServiceUnitBillingModels: { openai: { services: { 'img-model': {
+      'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: perImage }, ...extraComponents] },
+    } } } },
+  }
+}
+
+function draw(h: Harness, headers: Record<string, string> = {}, model = 'img-model'): Promise<Response> {
+  return fetch(`${h.url}/v1/images/generations`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify({ model, prompt: 'An ant' }),
+  })
+}
+
+test('under free-only price caps paid sellers are refused on every path and free ones serve', async (t) => {
+  const freeText = makePeer('e', { input: 0, output: 0, trust: 60 })
+  const paidText = makePeer('a', { input: 1, output: 1, trust: 95 })
+  const policy = withPolicy(FREE_ONLY_PRICE_CAPS)
+
+  // Text: automatic routing skips the more trusted paid seller; pinning it is refused.
+  const text = await startHarness(t, [paidText, freeText])
+  assert.equal((await chat(text, withPolicy({ ...FREE_ONLY_PRICE_CAPS, sort: 'trust' }))).status, 200)
+  const pinnedText = await chat(text, { ...policy, 'x-antseed-pin-peer': paidText.peerId })
+  assert.equal(pinnedText.status, 403)
+  assert.equal(((await pinnedText.json()) as any).error.code, 'peer_not_allowed')
+  assert.equal((await chat(text, policy, `${paidText.peerId}@gpt-5`)).status, 403)
+  assert.equal((await chat(text, policy, `${freeText.peerId}@gpt-5`)).status, 200)
+  assert.deepEqual(text.dispatched.map((entry) => entry.peerId), [freeText.peerId, freeText.peerId])
+
+  // Images: a seller is free only when its image price, any other unit component, and its tokens all cost nothing (known $0).
+  const paidImage = makeImagePeer('a', 0.04, 0)
+  const tokenBilled = makeImagePeer('b', 0, 5)
+  const extraUnitBilled = makeImagePeer('c', 0, 0, [{ unit: 'input_characters', priceUsd: 0.02 }])
+  const unknownTokenImage: PeerInfo = {
+    ...makeImagePeer('d', 0, 0),
+    providerPricing: undefined,
+  }
+  const freeImage = makeImagePeer('e', 0, 0)
+  const images = await startHarness(t, [paidImage, tokenBilled, extraUnitBilled, unknownTokenImage, freeImage])
+  assert.equal((await draw(images, withPolicy({ ...FREE_ONLY_PRICE_CAPS, sort: 'trust' }))).status, 200)
+  for (const seller of [paidImage, tokenBilled, extraUnitBilled, unknownTokenImage]) {
+    const pinned = await draw(images, { ...policy, 'x-antseed-pin-peer': seller.peerId })
+    assert.equal(pinned.status, 403, `pinned ${seller.displayName}`)
+    assert.equal(((await pinned.json()) as any).error.code, 'peer_not_allowed')
+  }
+  assert.equal((await draw(images, policy, `${freeImage.peerId}@img-model`)).status, 200)
+  assert.deepEqual(images.dispatched.map((entry) => entry.peerId), [freeImage.peerId, freeImage.peerId])
+
+  // Multi-protocol service at $0 chat tokens with a paid speech unit model:
+  // paid speech is refused while free chat (direct AND router discovery + ranking) succeeds in BOTH protocol announcement orders.
+  for (const protocols of [
+    ['openai-chat-completions', 'openai-audio-speech'] as const,
+    ['openai-audio-speech', 'openai-chat-completions'] as const,
+  ]) {
+    const multiProtoPaid: PeerInfo = {
+      peerId: '7'.repeat(40) as PeerInfo['peerId'],
+      lastSeen: Date.now(),
+      providers: ['openai'],
+      onChainReputationScore: 95,
+      displayName: 'Test multi-protocol paid',
+      providerPricing: { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      providerServiceApiProtocols: { openai: { services: { 'tts-model': [...protocols] } } },
+      providerServiceUnitBillingModels: { openai: { services: { 'tts-model': {
+        'openai-audio-speech': { version: 1, components: [{ unit: 'input_characters', priceUsd: 0.00003 }] },
+      } } } },
+    }
+    const freeRouter = makeRoutingPeer('c', 0)
+    const rankedCandidates: string[][] = []
+    const multi = await startHarness(t, [multiProtoPaid, freeRouter], {
+      modelRoutingClient: {
+        listModels: async () => [{ id: 'tts-model' }],
+        async selectRoute(_request: SerializedHttpRequest, _peers: PeerInfo[], context: any) {
+          rankedCandidates.push(context.candidates.map((candidate: { serviceId: string }) => candidate.serviceId))
+          await context.sendRequest(
+            freeRouter,
+            { requestId: `rank-multi-${rankedCandidates.length}`, method: 'POST', path: '/v1/routing/rank', headers: {}, body: new Uint8Array() },
+          )
+          const routes = [{ serviceId: 'tts-model', peerId: multiProtoPaid.peerId, provider: 'openai' }]
+          assert.equal(context.acceptRecommendations(routes), true)
+          return routes
+        },
+      } as any,
+    })
+    assert.equal((await speak(multi, { ...policy, 'x-antseed-pin-peer': multiProtoPaid.peerId })).status, 403, protocols.join(','))
+    assert.equal((await speak(multi, policy)).status, 502, protocols.join(','))
+    assert.equal((await chat(multi, { ...policy, 'x-antseed-pin-peer': multiProtoPaid.peerId }, 'tts-model')).status, 200, protocols.join(','))
+    assert.equal((await chat(multi, policy, 'tts-model')).status, 200, protocols.join(','))
+    assert.deepEqual(multi.dispatched.map((entry) => entry.peerId), [multiProtoPaid.peerId, multiProtoPaid.peerId])
+    // A service with free chat and paid speech must never appear in the free-only speech catalog,
+    // and its /v1/models entry must advertise only its free chat protocol (never paid speech).
+    const speechCatalog = await fetch(`${multi.url}/v1/models?type=speech`, { headers: policy })
+    assert.equal(speechCatalog.status, 200)
+    assert.deepEqual(((await speechCatalog.json()) as { data: unknown[] }).data, [], protocols.join(','))
+    const allCatalog = await fetch(`${multi.url}/v1/models`, { headers: policy })
+    assert.equal(allCatalog.status, 200)
+    const listedModels = ((await allCatalog.json()) as { data: Array<{ id: string; type: string; supported_protocols: string[] }> }).data
+    assert.equal(listedModels.length, 1, protocols.join(','))
+    assert.equal(listedModels[0]!.id, 'tts-model', protocols.join(','))
+    assert.equal(listedModels[0]!.type, 'text', protocols.join(','))
+    assert.deepEqual(listedModels[0]!.supported_protocols, ['openai-chat-completions'], protocols.join(','))
+    // Router discovery AND ranking agree in BOTH protocol orders.
+    const routerCatalog = await fetch(`${multi.url}/v1/models?type=router`, { headers: policy })
+    assert.equal(routerCatalog.status, 200)
+    const routerPeers = ((await routerCatalog.json()) as { data: Array<{ peers: Array<{ models: string[] | null }> }> }).data[0]!.peers
+    assert.deepEqual(routerPeers[0]!.models, ['tts-model'], protocols.join(','))
+    const routedChat = await chat(multi, policy, `${freeRouter.peerId}@alpha-route`)
+    assert.equal(routedChat.status, 200, `${protocols.join(',')}: ${await routedChat.text()}`)
+    assert.deepEqual(rankedCandidates, [['tts-model']], protocols.join(','))
+  }
+
+  // Speech: verified zero-cost speech (with $0 unit model OR omitted unit model + $0 tokens) serves;
+  // paid speech or speech with non-zero token pricing is refused.
+  const paidSpeech = makeSpeechPeer('a', 0.00003, 95)
+  const tokenPricedSpeech: PeerInfo = {
+    ...makeSpeechPeer('b', 0, 90),
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 5 } } },
+  }
+  const omittedUnitSpeech: PeerInfo = {
+    ...makeSpeechPeer('f', 0, 50),
+    providerServiceUnitBillingModels: undefined,
+  }
+  const speech = await startHarness(t, [paidSpeech, tokenPricedSpeech, freeSpeech, omittedUnitSpeech])
+  assert.equal((await speak(speech, withPolicy({ ...FREE_ONLY_PRICE_CAPS, sort: 'trust' }))).status, 200)
+  for (const seller of [paidSpeech, tokenPricedSpeech]) {
+    const pinned = await speak(speech, { ...policy, 'x-antseed-pin-peer': seller.peerId })
+    assert.equal(pinned.status, 403, `pinned ${seller.displayName}`)
+    assert.equal(((await pinned.json()) as any).error.code, 'peer_not_allowed')
+  }
+  assert.equal((await speak(speech, { ...policy, 'x-antseed-pin-peer': freeSpeech.peerId })).status, 200)
+  assert.equal((await speak(speech, { ...policy, 'x-antseed-pin-peer': omittedUnitSpeech.peerId })).status, 200)
+  assert.deepEqual(speech.dispatched.map((entry) => entry.peerId), [freeSpeech.peerId, freeSpeech.peerId, omittedUnitSpeech.peerId])
+})
+
+test('under free-only price caps a paid alias cannot slip through via a failing free alias, multipart edit, or service-only JSON', async (t) => {
+  const policy = withPolicy(FREE_ONLY_PRICE_CAPS)
+
+  // Pinned healthy paid alias alongside a failing free canonical alias on the same provider.
+  const mixedHealthPeer: PeerInfo = {
+    peerId: '6'.repeat(40) as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['openai'],
+    onChainReputationScore: 90,
+    providerPricing: {
+      openai: {
+        defaults: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 },
+        services: {
+          'gpt-5': { inputUsdPerMillion: 2, outputUsdPerMillion: 4 },
+          'openai/gpt-5': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+        },
+      },
+    },
+    providerServiceApiProtocols: {
+      openai: { services: { 'gpt-5': ['openai-chat-completions'], 'openai/gpt-5': ['openai-chat-completions'] } },
+    },
+    providerServiceHealth: {
+      openai: { services: { 'openai/gpt-5': { status: 'failing', reason: 'timeout' } } },
+    },
+  }
+  const hPinned = await startHarness(t, [mixedHealthPeer])
+  const pinnedRefused = await chat(hPinned, policy, `${mixedHealthPeer.peerId}@gpt-5`)
+  assert.equal(pinnedRefused.status, 403)
+  assert.equal(((await pinnedRefused.json()) as any).error.code, 'peer_not_allowed')
+  assert.equal(hPinned.dispatched.length, 0)
+
+  // Multipart image edit & service-only JSON naming a paid alias while a free canonical alias exists on the same provider:
+  // the selected free alias must be serialized into both body formats (preserving binary files byte-for-byte),
+  // while a seller with only a paid alias is still refused without dispatching.
+  const aliasImagePeer: PeerInfo = {
+    peerId: '5'.repeat(40) as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['openai'],
+    onChainReputationScore: 90,
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+    providerServiceApiProtocols: {
+      openai: { services: { 'img-model': ['openai-images'], 'openai/img-model': ['openai-images'] } },
+    },
+    providerServiceCapabilities: {
+      openai: {
+        services: {
+          'img-model': { supportedParameters: ['image'] },
+          'openai/img-model': { supportedParameters: ['image'] },
+        },
+      },
+    },
+    providerServiceUnitBillingModels: {
+      openai: {
+        services: {
+          'img-model': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] } },
+          'openai/img-model': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0 }] } },
+        },
+      },
+    },
+  }
+  const hAlias = await startHarness(t, [aliasImagePeer])
+  const boundary = '----antseed-edit'
+  const binaryPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00, 0xfe])
+  const multipartBody = Buffer.concat([
+    Buffer.from(
+      `--${boundary}\r\n`
+      + 'Content-Disposition: form-data; name="model"\r\n\r\n'
+      + 'img-model\r\n'
+      + `--${boundary}\r\n`
+      + 'Content-Disposition: form-data; name="image"; filename="ant.png"\r\n'
+      + 'Content-Type: image/png\r\n\r\n',
+      'utf8',
+    ),
+    binaryPng,
+    Buffer.from(
+      `\r\n--${boundary}\r\n`
+      + 'Content-Disposition: form-data; name="prompt"\r\n\r\n'
+      + `An ant\r\n--${boundary}--\r\n`,
+      'utf8',
+    ),
+  ])
+  const editAuto = await fetch(`${hAlias.url}/v1/images/edits`, {
+    method: 'POST',
+    headers: { 'content-type': `multipart/form-data; boundary=${boundary}`, ...policy },
+    body: multipartBody,
+  })
+  assert.equal(editAuto.status, 200, await editAuto.text())
+  const editPinned = await fetch(`${hAlias.url}/v1/images/edits`, {
+    method: 'POST',
+    headers: { 'content-type': `multipart/form-data; boundary=${boundary}`, ...policy, 'x-antseed-pin-peer': aliasImagePeer.peerId },
+    body: multipartBody,
+  })
+  assert.equal(editPinned.status, 200, await editPinned.text())
+
+  const serviceOnlyAuto = await fetch(`${hAlias.url}/v1/images/generations`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...policy },
+    body: JSON.stringify({ service: 'img-model', prompt: 'An ant' }),
+  })
+  assert.equal(serviceOnlyAuto.status, 200, await serviceOnlyAuto.text())
+  const serviceOnlyPinned = await fetch(`${hAlias.url}/v1/images/generations`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...policy, 'x-antseed-pin-peer': aliasImagePeer.peerId },
+    body: JSON.stringify({ service: 'img-model', prompt: 'An ant' }),
+  })
+  assert.equal(serviceOnlyPinned.status, 200, await serviceOnlyPinned.text())
+  assert.equal(hAlias.dispatched.length, 4)
+  for (const entry of hAlias.dispatched) {
+    assert.equal(entry.headers['x-antseed-service'], 'openai/img-model')
+  }
+  for (const multipartDispatch of hAlias.dispatched.slice(0, 2)) {
+    const buf = Buffer.from(multipartDispatch.body!)
+    assert.ok(buf.includes(Buffer.from('openai/img-model', 'utf8')), 'free alias must be serialized into multipart body')
+    assert.ok(buf.includes(binaryPng), 'binary file part must remain intact byte-for-byte')
+  }
+  for (const jsonDispatch of hAlias.dispatched.slice(2)) {
+    assert.deepEqual(JSON.parse(Buffer.from(jsonDispatch.body!).toString('utf8')), { service: 'openai/img-model', prompt: 'An ant' })
+  }
+
+  // When no free alias exists on the peer, multipart edit and service-only JSON are still refused with 0 dispatches.
+  const paidOnlyImagePeer: PeerInfo = {
+    ...makeImagePeer('9', 0.04, 0),
+    providerServiceCapabilities: { openai: { services: { 'img-model': { supportedParameters: ['image'] } } } },
+  }
+  const hPaidOnly = await startHarness(t, [paidOnlyImagePeer])
+  assert.equal((await fetch(`${hPaidOnly.url}/v1/images/edits`, {
+    method: 'POST',
+    headers: { 'content-type': `multipart/form-data; boundary=${boundary}`, ...policy, 'x-antseed-pin-peer': paidOnlyImagePeer.peerId },
+    body: multipartBody,
+  })).status, 403)
+  assert.equal((await fetch(`${hPaidOnly.url}/v1/images/generations`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...policy, 'x-antseed-pin-peer': paidOnlyImagePeer.peerId },
+    body: JSON.stringify({ service: 'img-model', prompt: 'An ant' }),
+  })).status, 403)
+  assert.equal(hPaidOnly.dispatched.length, 0)
+})
+
+test('under free-only price caps required parameters are checked before choosing a seller\'s free provider', async (t) => {
+  const policy = withPolicy(FREE_ONLY_PRICE_CAPS)
+  // Both providers on the only free seller offer img-model at $0, but only the
+  // second supports image edits (`image` required parameter).
+  const dualFreeImagePeer: PeerInfo = {
+    peerId: '8'.repeat(40) as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['alpha-gen', 'beta-edit'],
+    onChainReputationScore: 90,
+    providerPricing: {
+      'alpha-gen': { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+      'beta-edit': { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+    },
+    providerServiceApiProtocols: {
+      'alpha-gen': { services: { 'img-model': ['openai-images'] } },
+      'beta-edit': { services: { 'img-model': ['openai-images'] } },
+    },
+    providerServiceCapabilities: {
+      'alpha-gen': { services: { 'img-model': { supportedParameters: ['size'] } } },
+      'beta-edit': { services: { 'img-model': { supportedParameters: ['image', 'size'] } } },
+    },
+    providerServiceUnitBillingModels: {
+      'alpha-gen': { services: { 'img-model': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0 }] } } } },
+      'beta-edit': { services: { 'img-model': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0 }] } } } },
+    },
+  }
+  const h = await startHarness(t, [dualFreeImagePeer])
+  const boundary = '----antseed-edit-cap'
+  const body = [
+    `--${boundary}`,
+    'Content-Disposition: form-data; name="model"',
+    '',
+    'img-model',
+    `--${boundary}`,
+    'Content-Disposition: form-data; name="prompt"',
+    '',
+    'Edit this',
+    `--${boundary}--`,
+    '',
+  ].join('\r\n')
+  const res = await fetch(`${h.url}/v1/images/edits`, {
+    method: 'POST',
+    headers: { 'content-type': `multipart/form-data; boundary=${boundary}`, ...policy },
+    body,
+  })
+  assert.equal(res.status, 200, await res.text())
+  assert.deepEqual(h.dispatched.map((entry) => entry.headers['x-antseed-provider']), ['beta-edit'])
+
+  // Same provider announcing two free aliases with different supportedParameters:
+  // the exact alias capabilities must be checked so a generation-only alias cannot hide an edit-capable alias.
+  for (const [firstAlias, secondAlias, editAlias] of [
+    ['a/img-model', 'b/img-model', 'b/img-model'] as const,
+    ['a/img-model', 'b/img-model', 'a/img-model'] as const,
+  ]) {
+    const dualAliasPeer: PeerInfo = {
+      peerId: '7'.repeat(40) as PeerInfo['peerId'],
+      lastSeen: Date.now(),
+      providers: ['openai'],
+      onChainReputationScore: 90,
+      providerPricing: { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      providerServiceApiProtocols: {
+        openai: { services: { [firstAlias]: ['openai-images'], [secondAlias]: ['openai-images'] } },
+      },
+      providerServiceCapabilities: {
+        openai: {
+          services: {
+            [firstAlias]: { supportedParameters: firstAlias === editAlias ? ['image', 'size'] : ['size'] },
+            [secondAlias]: { supportedParameters: secondAlias === editAlias ? ['image', 'size'] : ['size'] },
+          },
+        },
+      },
+      providerServiceUnitBillingModels: {
+        openai: {
+          services: {
+            [firstAlias]: { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0 }] } },
+            [secondAlias]: { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0 }] } },
+          },
+        },
+      },
+    }
+    const hAliases = await startHarness(t, [dualAliasPeer])
+    const editRes = await fetch(`${hAliases.url}/v1/images/edits`, {
+      method: 'POST',
+      headers: { 'content-type': `multipart/form-data; boundary=${boundary}`, ...policy },
+      body,
+    })
+    assert.equal(editRes.status, 200, `${editAlias}: ${await editRes.text()}`)
+    assert.deepEqual(hAliases.dispatched.map((entry) => entry.headers['x-antseed-service']), [editAlias])
+  }
+})
+
+test('free-only discovery removes excluded video peers before grouping and drops paid image quotes for excluded protocols', async (t) => {
+  const policy = withPolicy(FREE_ONLY_PRICE_CAPS)
+  // Shared canonical model served as free text by one seller and free video by another:
+  // under x-antseed-exclude-video-models=1 the video seller and protocol are stripped before grouping.
+  const freeTextPeer: PeerInfo = {
+    ...makePeer('e', { input: 0, output: 0, trust: 80 }),
+    providerServiceApiProtocols: { openai: { services: { 'shared-model': ['openai-chat-completions'] } } },
+  }
+  const freeVideoPeer: PeerInfo = {
+    peerId: '6'.repeat(40) as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['venice'],
+    onChainReputationScore: 90,
+    providerPricing: { venice: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+    providerServiceApiProtocols: { venice: { services: { 'shared-model': ['venice-video'] } } },
+    providerServiceUnitBillingModels: {
+      venice: { services: { 'shared-model': { 'venice-video': { version: 1, components: [{ unit: 'video_generations', priceUsd: 0 }] } } } },
+    },
+  }
+  // Mixed service with free chat, paid openai-images, and image output capability:
+  // narrowing drops openai-images and must NOT carry the excluded paid per-image quote into /v1/models.
+  const chatWithImageCapPeer: PeerInfo = {
+    peerId: '5'.repeat(40) as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['openai'],
+    onChainReputationScore: 85,
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+    providerServiceApiProtocols: { openai: { services: { 'multimodal-chat': ['openai-chat-completions', 'openai-images'] } } },
+    providerServiceCapabilities: { openai: { services: { 'multimodal-chat': { outputs: ['text', 'image'] } } } },
+    providerServiceUnitBillingModels: {
+      openai: { services: { 'multimodal-chat': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] } } } },
+    },
+  }
+  const h = await startHarness(t, [freeTextPeer, freeVideoPeer, chatWithImageCapPeer])
+  const res = await fetch(`${h.url}/v1/models`, {
+    headers: { ...policy, [EXCLUDE_VIDEO_MODELS_HEADER]: '1' },
+  })
+  assert.equal(res.status, 200)
+  const listed = ((await res.json()) as {
+    data: Array<{
+      id: string
+      type: string
+      supported_protocols: string[]
+      peers: Array<{ peerId: string }>
+      pricing?: { image?: unknown; min_image_usd?: unknown; max_image_usd?: unknown }
+    }>
+  }).data
+  const shared = listed.find((entry) => entry.id === 'shared-model')
+  assert.ok(shared)
+  assert.equal(shared.type, 'text')
+  assert.deepEqual(shared.supported_protocols, ['openai-chat-completions'])
+  assert.deepEqual(shared.peers.map((peer) => peer.peerId), [freeTextPeer.peerId])
+
+  const multimodal = listed.find((entry) => entry.id === 'multimodal-chat')
+  assert.ok(multimodal)
+  assert.deepEqual(multimodal.supported_protocols, ['openai-chat-completions'])
+  assert.equal(multimodal.pricing?.image, undefined)
+  assert.equal(multimodal.pricing?.min_image_usd, undefined)
+  assert.equal(multimodal.pricing?.max_image_usd, undefined)
+})
+
+test('under free-only price caps a paid provider on the same seller cannot hide a free provider', async (t) => {
+  const policy = withPolicy(FREE_ONLY_PRICE_CAPS)
+  // Both providers announce $0/image, so alphabetical tie-break would pick `alpha`
+  // unless free-only filtering excludes token-priced `alpha` before provider ranking.
+  const dualProviderPeer: PeerInfo = {
+    peerId: '4'.repeat(40) as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['alpha', 'beta'],
+    onChainReputationScore: 90,
+    providerPricing: {
+      alpha: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 5 } },
+      beta: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+    },
+    providerServiceApiProtocols: {
+      alpha: { services: { 'img-model': ['openai-images'] } },
+      beta: { services: { 'img-model': ['openai-images'] } },
+    },
+    providerServiceUnitBillingModels: {
+      alpha: { services: { 'img-model': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0 }] } } } },
+      beta: { services: { 'img-model': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0 }] } } } },
+    },
+  }
+  const h = await startHarness(t, [dualProviderPeer])
+  const autoRes = await draw(h, policy)
+  assert.equal(autoRes.status, 200, await autoRes.text())
+  const pinnedRes = await draw(h, { ...policy, 'x-antseed-pin-peer': dualProviderPeer.peerId })
+  assert.equal(pinnedRes.status, 200, await pinnedRes.text())
+  assert.deepEqual(h.dispatched.map((entry) => entry.headers['x-antseed-provider']), ['beta', 'beta'])
+
+  // /v1/models and /v1/models/<id> under FREE_ONLY_PRICE_CAPS list free models and hide paid-only ones.
+  const freeChat: PeerInfo = {
+    ...makePeer('e', { input: 0, output: 0, trust: 70 }),
+    providerServiceApiProtocols: { openai: { services: { 'free-model': ['openai-chat-completions'] } } },
+  }
+  const paidChat: PeerInfo = {
+    ...makePeer('a', { input: 2, output: 4, trust: 90 }),
+    providerServiceApiProtocols: { openai: { services: { 'paid-only-model': ['openai-chat-completions'] } } },
+  }
+  const hModels = await startHarness(t, [freeChat, paidChat])
+  const listRes = await fetch(`${hModels.url}/v1/models`, { headers: policy })
+  assert.equal(listRes.status, 200)
+  const ids = (((await listRes.json()) as { data: Array<{ id: string }> }).data).map((entry) => entry.id)
+  assert.deepEqual(ids, ['free-model'])
+  assert.equal((await fetch(`${hModels.url}/v1/models/free-model`, { headers: policy })).status, 200)
+  assert.equal((await fetch(`${hModels.url}/v1/models/paid-only-model`, { headers: policy })).status, 404)
+})
+
+test('under free-only price caps router candidate planning picks the free cached-input alias', async (t) => {
+  const policy = withPolicy(FREE_ONLY_PRICE_CAPS)
+  // Two canonical aliases on one provider both have $0 input/output, but the
+  // lexically first alias charges for cached input while the second is truly free.
+  const cachedTieSeller: PeerInfo = {
+    peerId: '3'.repeat(40) as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['openai'],
+    onChainReputationScore: 90,
+    providerPricing: {
+      openai: {
+        defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+        services: {
+          'a/gpt-5': { inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 0.5 },
+          'b/gpt-5': { inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 0 },
+        },
+      },
+    },
+    providerServiceApiProtocols: {
+      openai: { services: { 'a/gpt-5': ['openai-chat-completions'], 'b/gpt-5': ['openai-chat-completions'] } },
+    },
+  }
+  const freeRouter = makeRoutingPeer('c', 0)
+  const contexts: Array<{ options?: Record<string, unknown>; candidates: Array<{ peerId?: string; serviceId?: string }> }> = []
+  const h = await startHarness(t, [cachedTieSeller, freeRouter], {
+    modelRoutingClient: {
+      listModels: async () => [{ id: 'gpt-5' }],
+      async selectRoute(_request: SerializedHttpRequest, _peers: PeerInfo[], context: any) {
+        contexts.push(context)
+        await context.sendRequest(
+          _peers.find((peer) => peer.peerId === context.routingService.peerId)!,
+          { requestId: `rank-${contexts.length}`, method: 'POST', path: '/v1/routing/rank', headers: {}, body: new Uint8Array() },
+        )
+        const routes = [{ serviceId: 'b/gpt-5', peerId: cachedTieSeller.peerId, provider: 'openai' }]
+        assert.equal(context.acceptRecommendations(routes), true)
+        return routes
+      },
+    } as any,
+  })
+  const routed = await chat(h, policy, `${freeRouter.peerId}@alpha-route`)
+  assert.equal(routed.status, 200, await routed.text())
+  assert.deepEqual(contexts[0]!.candidates.map((candidate) => candidate.serviceId), ['b/gpt-5'])
+})
+
+test('under free-only price caps external spending auth is refused even on a free seller', async (t) => {
+  const freeSeller = makePeer('e', { input: 0, output: 0, trust: 70 })
+  const h = await startHarness(t, [freeSeller])
+  const extAuth = await chat(h, { ...withPolicy(FREE_ONLY_PRICE_CAPS), 'x-antseed-spending-auth': 'signed-auth-payload' }, `${freeSeller.peerId}@gpt-5`)
+  assert.equal(extAuth.status, 403)
+  assert.equal(((await extAuth.json()) as any).error.code, 'spending_auth_not_allowed')
+  assert.equal(h.dispatched.length, 0)
+})
+
+test('under free-only price caps router catalogs hide paid-only models and multi-provider routers stamp the chosen provider', async (t) => {
+  const policy = withPolicy(FREE_ONLY_PRICE_CAPS)
+  const freeSeller: PeerInfo = {
+    ...makePeer('e', { input: 0, output: 0, trust: 70 }),
+    providerServiceApiProtocols: { openai: { services: { 'free-model': ['openai-chat-completions'] } } },
+  }
+  const paidSeller: PeerInfo = {
+    ...makePeer('a', { input: 2, output: 4, trust: 90 }),
+    providerServiceApiProtocols: { openai: { services: { 'paid-model': ['openai-chat-completions'] } } },
+  }
+  // Multi-provider router peer where providers[0] has a paid irp-suggest unit model
+  // without serviceApiProtocols and providers[1] has a $0 irp-suggest service:
+  // stamping x-antseed-provider to the chosen provider ('free-ranker') bills and routes under the free provider.
+  const splitProviderRouter: PeerInfo = {
+    peerId: '1'.repeat(40) as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['paid-ranker', 'free-ranker'],
+    onChainReputationScore: 90,
+    providerPricing: {
+      'paid-ranker': { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+      'free-ranker': { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+    },
+    providerServiceApiProtocols: {
+      'free-ranker': { services: { 'smart-route': ['irp-suggest'] } },
+    },
+    providerServiceUnitBillingModels: {
+      'paid-ranker': { services: { 'smart-route': { 'irp-suggest': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 5 }] } } } },
+      'free-ranker': { services: { 'smart-route': { 'irp-suggest': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0 }] } } } },
+    },
+    metadata: {
+      peerId: '1'.repeat(40), version: 12, timestamp: Date.now(), signature: '', region: 'test',
+      providers: [
+        {
+          provider: 'paid-ranker', services: ['smart-route'], maxConcurrency: 1, currentLoad: 0,
+          defaultPricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+          serviceUnitBillingModels: { 'smart-route': { 'irp-suggest': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 5 }] } } },
+        },
+        {
+          provider: 'free-ranker', services: ['smart-route'], maxConcurrency: 1, currentLoad: 0,
+          defaultPricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+          serviceApiProtocols: { 'smart-route': ['irp-suggest'] },
+          serviceUnitBillingModels: { 'smart-route': { 'irp-suggest': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0 }] } } },
+        },
+      ],
+    } as unknown as NonNullable<PeerInfo['metadata']>,
+  }
+  const h = await startHarness(t, [freeSeller, paidSeller, splitProviderRouter], {
+    modelRoutingClient: {
+      async listModels(_target: unknown, _peers: PeerInfo[], _context: unknown) {
+        return [{ id: 'free-model' }, { id: 'paid-model' }]
+      },
+      async selectRoute(_request: SerializedHttpRequest, _peers: PeerInfo[], context: any) {
+        await context.sendRequest(
+          splitProviderRouter,
+          { requestId: 'rank-1', method: 'POST', path: '/v1/routing/rank', headers: {}, body: new Uint8Array() },
+        )
+        const routes = [{ serviceId: 'free-model', peerId: freeSeller.peerId, provider: 'openai' }]
+        assert.equal(context.acceptRecommendations(routes), true)
+        return routes
+      },
+    } as any,
+  })
+  // GET /v1/models?type=router hides paid-only models from the router's listed catalog.
+  const routersRes = await fetch(`${h.url}/v1/models?type=router`, { headers: policy })
+  assert.equal(routersRes.status, 200)
+  const routersBody = (await routersRes.json()) as { data: Array<{ id: string; peers: Array<{ peerId: string; models: string[] | null }> }> }
+  assert.equal(routersBody.data.length, 1)
+  assert.equal(routersBody.data[0]!.id, 'smart-route')
+  assert.deepEqual(routersBody.data[0]!.peers[0]!.models, ['free-model'])
+
+  // Ranking through the multi-provider router succeeds and stamps x-antseed-provider='free-ranker'.
+  const routed = await chat(h, policy, `${splitProviderRouter.peerId}@smart-route`)
+  assert.equal(routed.status, 200, await routed.text())
+  assert.equal(h.dispatched[0]!.peerId, splitProviderRouter.peerId)
+  assert.equal(h.dispatched[0]!.headers['x-antseed-provider'], 'free-ranker')
+  assert.equal(h.dispatched[1]!.peerId, freeSeller.peerId)
+})
+
+test('protocol-neutral route preview selects the cheapest matching alias even when a pricier alias is listed first', () => {
+  const multiAliasPeer: PeerInfo = {
+    peerId: '2'.repeat(40) as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['openai'],
+    onChainReputationScore: 90,
+    providerPricing: {
+      openai: {
+        defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 10 },
+        services: {
+          'expensive/gpt-5': { inputUsdPerMillion: 10, outputUsdPerMillion: 10 },
+          'cheap/gpt-5': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        },
+      },
+    },
+    providerServiceApiProtocols: {
+      openai: { services: { 'expensive/gpt-5': ['openai-chat-completions'], 'cheap/gpt-5': ['openai-chat-completions'] } },
+    },
+  }
+  assert.equal(resolvePeerRoutePlan(multiAliasPeer, null, 'gpt-5', null)?.serviceId, 'cheap/gpt-5')
+})
+
+test('attributed-spend?capabilitiesOnly=1 returns capabilities without events and still requires the control secret', async (t) => {
+  const h = await startHarness(t, [cheap])
+  assert.equal((await fetch(`${h.url}/_antseed/attributed-spend?capabilitiesOnly=1`)).status, 401)
+  const res = await fetch(`${h.url}/_antseed/attributed-spend?capabilitiesOnly=1`, {
+    headers: { [GATEWAY_CONTROL_HEADER]: SECRET },
+  })
+  assert.equal(res.status, 200)
+  const body = (await res.json()) as { ok: boolean; capabilities: string[]; events?: unknown }
+  assert.equal(body.ok, true)
+  assert.equal(body.events, undefined)
+  assert.ok(body.capabilities.includes('free-only-routing'))
 })
 
 test('spend on a pinned router, ranking and inference, is attributed to the gateway key', async (t) => {

@@ -37,6 +37,9 @@ const OPEN_CHANNEL_STATUSES = new Set(['active', 'open', 'closing', 'withdrawabl
 const CHANNEL_CLOSE_TIMEOUT_MS = 70_000
 /** After a failed rewards read, the chain is not asked again for this long (the last value is served, marked stale). */
 const REWARDS_ERROR_RETRY_MS = 30_000
+/** A wallet's `fresh=1` rewards read goes to the chain at most this often; others are answered like a plain read. */
+const REWARDS_FRESH_FLOOR_MS = 5_000
+const rewardsCacheKey = (address: string): string => `rewards:${address.toLowerCase()}`
 /** One rewards reader per process: one ANTS context and provider per chain. */
 const sharedRewardsReader = createRewardsReader()
 
@@ -75,8 +78,8 @@ export interface WalletRouteOverrides {
   sessionSignIn?: (sessionId: string) => { authenticatedAt: number; credentialId: string | null } | null
   /** A member's wallet credentials (lower-case addresses, when added) and credential count; defaults to auth's credentials table. */
   memberWallets?: (memberId: string) => { wallets: Array<{ id: string; address: string; createdAt: number }>; total: number }
-  /** Purchase statements' outside reads (the chain explorer, the buyer's peers). */
-  statements?: Pick<StatementRouteSeams, 'fetchSettlements' | 'peers'>
+  /** Purchase statements' outside reads (the chain explorer, the buyer's peers), and how long one waits for the explorer. */
+  statements?: Pick<StatementRouteSeams, 'fetchSettlements' | 'peers' | 'responseDeadlineMs'>
 }
 
 interface WorkspaceWallet {
@@ -116,6 +119,8 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
   const memberWallets = overrides.memberWallets ?? ((memberId: string) => memberWalletCredentials(deps.store.database, memberId))
   // One cache for the chain reads this router makes itself: rewards (`rewards:<address>`), the operator (`operator:<address>`) and channel states (`channels:<ids hash>`).
   const chainCache = new ChainReadCache({ now: deps.now, errorRetryMs: REWARDS_ERROR_RETRY_MS })
+  /** When each wallet's last forced rewards read was let through (oldest first, bounded). */
+  const lastFreshRewards = new Map<string, number>()
 
   const workspace = (request: ConsoleRequest, minRole: 'member' | 'admin' = 'member'): WorkspaceWallet => {
     const id = request.params['id'] ?? ''
@@ -389,7 +394,7 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
     cache: chainCache,
     onOperatorChanged: (address, buyerIdentity) => {
       // Rewards carry the operator (their recipient); the buyer caches it with the balances for 5 min.
-      chainCache.invalidate(`rewards:${address.toLowerCase()}`)
+      chainCache.invalidate(rewardsCacheKey(address))
       void optionalBuyerJson(buyer, withIdentity('/_antseed/balances?fresh=1', buyerIdentity))
     },
   })
@@ -458,9 +463,23 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
     if (!address) address = mapBalances(await buyerJson(buyer, withIdentity('/_antseed/balances', ws.buyerIdentity))).address
     if (!address) throw new ConsoleError(409, 'wallet_unavailable', 'This workspace has no wallet address yet.')
     const owner = address
+    const cacheKey = rewardsCacheKey(owner)
+    // `fresh=1` (after a claim) reads the chain now, after any read already in flight, keeping the
+    // last value to serve as stale if the chain can't be read. At most once per floor per wallet.
+    let force = false
+    if (request.query.get('fresh') === '1') {
+      const now = deps.now()
+      const last = lastFreshRewards.get(cacheKey)
+      if (last === undefined || now - last >= REWARDS_FRESH_FLOOR_MS) {
+        force = true
+        lastFreshRewards.delete(cacheKey)
+        lastFreshRewards.set(cacheKey, now)
+        if (lastFreshRewards.size > 1_000) lastFreshRewards.delete(lastFreshRewards.keys().next().value!)
+      }
+    }
     try {
       // Five-minute cache; a page visit within ten minutes is answered at once while it refreshes.
-      const read = await chainCache.read(`rewards:${owner.toLowerCase()}`, { ttlMs: REWARDS_TTL_MS, staleWhileRevalidateMs: REWARDS_TTL_MS },
+      const read = await chainCache.read(cacheKey, { ttlMs: REWARDS_TTL_MS, staleWhileRevalidateMs: REWARDS_TTL_MS, force, afterInFlight: force },
         async () => mapRewards(await readRewards(await resolveChain(), owner), owner))
       return read.stale ? { ...read.value, stale: true } : read.value
     } catch (err) {

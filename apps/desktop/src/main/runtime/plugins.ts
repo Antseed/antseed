@@ -159,9 +159,13 @@ export function windowsNpmInvocation(cmdPath: string, exists: (file: string) => 
   return exists(node) ? { bin: node, leadingArgs: [cli] } : viaOwnRuntime(cli);
 }
 
-export function resolveNpmInvocation(): NpmInvocation {
-  const envNpmExecPath = process.env['npm_execpath']?.trim();
-  if (envNpmExecPath && existsSync(envNpmExecPath)) {
+export function resolveNpmInvocation(
+  npmExecPath = process.env['npm_execpath'],
+): NpmInvocation {
+  // npm_execpath names npm's own CLI only when npm started this process. Other package managers set it to themselves:
+  // pnpm 12 to its native executable (also for `pnpm exec electron` in a dev launch), which is not a Node script.
+  const envNpmExecPath = npmExecPath?.trim();
+  if (envNpmExecPath && path.basename(envNpmExecPath) === 'npm-cli.js' && existsSync(envNpmExecPath)) {
     return viaOwnRuntime(envNpmExecPath);
   }
 
@@ -246,7 +250,11 @@ async function removeDefaultRouterRuntimePackages(): Promise<void> {
 }
 
 async function resetBundledPluginInstall(): Promise<void> {
-  await rm(path.join(DEFAULT_PLUGINS_DIR, 'node_modules'), { recursive: true, force: true });
+  // The CLI installs its plugins into this same directory, so keep
+  // node_modules. Each package the bundle ships is deleted and recopied whole
+  // in copyBundledPackage, so no stale files survive in those. Drop the
+  // lockfiles, which describe the tree before the copy.
+  await rm(path.join(DEFAULT_PLUGINS_DIR, 'node_modules', '.package-lock.json'), { force: true });
   await rm(path.join(DEFAULT_PLUGINS_DIR, 'package-lock.json'), { force: true });
   await rm(path.join(DEFAULT_PLUGINS_DIR, 'npm-shrinkwrap.json'), { force: true });
 }

@@ -101,7 +101,7 @@ the dependencies of that code. The list below is a minimum, not the full set:
 - CLI: `apps/cli/src/gateway/`, `apps/cli/src/proxy/` (deposit and chain code),
   `apps/cli/src/cli/commands/payments.ts`, `apps/cli/src/cli/commands/ants/`.
 - Desktop: `apps/desktop/src/main/payments/`, `apps/desktop/src/main/identity.ts`.
-- Web apps: `apps/payments`, `apps/ants`, `apps/diem-staking`, `apps/gateway-console/src/wallet/`.
+- Web apps: `apps/payments`, `apps/ants`, `apps/gateway-console/src/wallet/`.
 - Protocol and wire format: `packages/protocol`, `docs/protocol`.
 
 <a id="one-problem"></a>
@@ -117,7 +117,8 @@ the dependencies of that code. The list below is a minimum, not the full set:
 - Update `CHANGELOG.md` for user-facing changes: add a bullet under `## Unreleased`, in
   `### Added`, `### Changed` or `### Fixed`, that names the affected packages and says what
   changed for users, like the entries already there. If there is no user-facing change, say
-  so in the PR description.
+  so in the PR description. Never add to a dated release section: when a release goes out,
+  maintainers move everything under `## Unreleased` into that release's section.
 
 <a id="evidence"></a>
 ## Evidence
@@ -138,10 +139,11 @@ the dependencies of that code. The list below is a minimum, not the full set:
   failures in the same PR.
 - The `PR guard` check reads every PR's diff for signs of a supply-chain attack. It fails on
   invisible or bidirectional Unicode characters, packages resolved from anywhere but the npm
-  registry, and new install scripts (`preinstall`, `install`, `postinstall`, `prepare`) from
-  outside contributors. A dependency that needs an install script goes in
-  `pnpm.onlyBuiltDependencies` in its own PR, after a maintainer agrees in an issue. Changes to
-  CI, agent instructions, dependencies and build tooling get a maintainer's closer read.
+  registry, and added or changed install scripts (`preinstall`, `install`, `postinstall`,
+  `prepare`) or changes to pnpm hooks and workspace install settings from outside contributors.
+  To approve a dependency's install script, set its `allowBuilds` entry to `true` in
+  `pnpm-workspace.yaml` in its own PR, after a maintainer agrees in an issue. Changes to CI,
+  agent instructions, dependencies and build tooling get a maintainer's closer read.
 
 Use the test runner in the package's own `test` script. Most packages use vitest. A few, such
 as `apps/cli`, use `node --test` on built output, so run `pnpm run build` once first.
@@ -190,7 +192,7 @@ If an agent works for you, three things apply to it:
 
 ## Developer setup
 
-You need Node.js 24 (pinned in `.nvmrc`) and pnpm 9.
+You need Node.js 24 (pinned in `.nvmrc`) and pnpm 12.
 
 ```bash
 git clone https://github.com/<your-user>/antseed   # your fork
@@ -222,7 +224,7 @@ flow on a local chain, follow "Local Testing" in [CLAUDE.md](CLAUDE.md).
 | Provider and router plugins | `plugins/` |
 | CLI (`antseed`) | `apps/cli` |
 | Desktop app (Electron) | `apps/desktop` |
-| Payments, ANTS staking and DIEM staking web apps | `apps/payments`, `apps/ants`, `apps/diem-staking` |
+| Payments and ANTS staking web apps | `apps/payments`, `apps/ants` |
 | Website and user docs | `apps/website` |
 | Relay, gateway console, network stats, download proxy | other folders in `apps/` |
 | Protocol specification and plugin templates | `docs/protocol` |
