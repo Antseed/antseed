@@ -392,9 +392,14 @@ describe('AntseedNode incremental discovery enrichment', () => {
       // The next read says it lost its agent id: the score from the old snapshot is replaced.
       const next = { ...makePeer(), metadata: peer.metadata, verificationResults: peer.verificationResults };
       (node as any)._trustSignalsClient = trustClient(async () => new Map());
-      await (node as any)._enrichPeersWithOnChainStats([next]);
-      expect(next.trust?.power).toBeNull();
-      expect(next.trust?.identity?.kind).toBe('github');
+      const discovered = vi.fn();
+      node.on('peers:discovered', discovered);
+      (node as any)._started = true;
+      (node as any)._queuePartialPeerEnrichment([next]);
+      await (node as any)._partialPeerEnrichmentChain;
+      const emitted = discovered.mock.calls.at(-1)?.[0]?.[0] as PeerInfo | undefined;
+      expect(emitted?.trust?.power).toBeNull();
+      expect(emitted?.trust?.identity?.kind).toBe('github');
     } finally {
       proofFetch.mockRestore();
     }

@@ -1286,7 +1286,7 @@ export class AntseedNode extends EventEmitter {
       if (!this._started) {
         return;
       }
-      const enriched = peersToEnrich.filter((peer) => typeof peer.onChainStatsFetchedAt === "number");
+      const enriched = peersToEnrich.filter((peer) => typeof peer.onChainStatsFetchedAt === "number" || peer.trust);
       if (enriched.length === 0) {
         return;
       }

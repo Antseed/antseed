@@ -12,7 +12,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Node: failed Multicall3 deployment checks and individual RPC reads no longer cache partial trust signals, and a failed read keeps the seller's previous ones. During live discovery, a new identity check waits for a first chain answer before it scores a seller when chain reads are configured.
+- Node: failed Multicall3 deployment checks and individual RPC reads no longer cache partial trust signals, and a failed read keeps the seller's previous ones. During live discovery, an identity check alone no longer scores a seller before the first chain answer when chain reads are configured.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 
