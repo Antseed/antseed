@@ -44,15 +44,12 @@ contract AntseedEpochBoundaries {
     /// @notice Records `epoch`'s first block from its header and its parent's. Recording the same
     ///         boundary again is a no-op; a different one reverts.
     function recordEpochStartBlock(uint256 epoch, bytes calldata firstHeader, bytes calldata previousHeader) external {
+        EpochBoundaryLib.EpochBoundary storage recorded = _boundaries[epoch];
+        // Compared with the stored hash first: the block's own hash may no longer be provable.
+        if (recorded.blockNumber != 0 && recorded.blockHash == keccak256(firstHeader)) return;
         EpochBoundaryLib.EpochBoundary memory boundary =
             EpochBoundaryLib.verify(firstHeader, previousHeader, epochStartTime(epoch), blockhashStore);
-        EpochBoundaryLib.EpochBoundary storage recorded = _boundaries[epoch];
-        if (recorded.blockNumber != 0) {
-            if (recorded.blockNumber != boundary.blockNumber || recorded.blockHash != boundary.blockHash) {
-                revert EpochStartBlockConflict(epoch, recorded.blockNumber);
-            }
-            return;
-        }
+        if (recorded.blockNumber != 0) revert EpochStartBlockConflict(epoch, recorded.blockNumber);
         _boundaries[epoch] = boundary;
         emit EpochStartBlockRecorded(epoch, boundary.blockNumber, boundary.blockHash, msg.sender);
     }

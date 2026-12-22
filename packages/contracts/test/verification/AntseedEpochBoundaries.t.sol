@@ -53,6 +53,18 @@ contract AntseedEpochBoundariesTest is ActivityTestBase {
         assertEq(endBlock, 0, "open until the next start is recorded");
     }
 
+    function test_recordingAgainAfterTheHashExpiredIsANoOp() public {
+        uint256 start = boundaries.epochStartTime(3);
+        bytes memory previous = TestHeaders.header(keccak256(abi.encode("parent", uint256(3))), 1_299, start - 1);
+        bytes memory first = TestHeaders.header(keccak256(previous), 1_300, start);
+        bytes32 hash3 = _recordBoundary(3);
+        assertEq(keccak256(first), hash3);
+        // Past blockhash()'s 256 blocks and the history contract's 8,191; the store does not have it.
+        vm.roll(1_300 + 10_000);
+        boundaries.recordEpochStartBlock(3, first, previous);
+        assertEq(boundaries.epochStartBlockHash(3), hash3);
+    }
+
     function test_epochBoundaryConflictReverts() public {
         _recordBoundary(3);
         uint256 start = boundaries.epochStartTime(3);
