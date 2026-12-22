@@ -3855,6 +3855,9 @@ export class SellerPaymentManager {
     // and any spend it recorded must be signed for or the close settles short.
     // Everything from here to the submission is synchronous, so nothing can
     // land in between.
+    if (this._channelStore.getActiveChannelByPeer(buyerPeerId, CHANNEL_ROLE.SELLER)?.sessionId !== channelId) {
+      return reject('no_channel', 'channel was closed while the close request was being processed');
+    }
     if (this.hasInFlightRequests(buyerPeerId)) {
       return reject('busy', 'a request is still being served on this channel', {
         retryAfterMs: CLOSE_RETRY_AFTER_MS,
