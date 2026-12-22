@@ -364,6 +364,52 @@ describe('AntseedNode incremental discovery enrichment', () => {
     }
   });
 
+  it('does not score a verified identity alone until the chain has answered', async () => {
+    const node = new AntseedNode({ role: 'buyer' });
+    (node as any)._identityHistoryCollector = githubHistoryCollector();
+    const claimingPeer = (id: string): PeerInfo => ({
+      ...makePeer(id.repeat(40)),
+      metadata: { peerId: id.repeat(40), verifications: { github: [{ username: 'octocat', repository: 'proof' }] } } as unknown as PeerInfo['metadata'],
+    });
+    const proofFetch = vi.spyOn(publicJson, 'fetchPublicProof');
+    const verifyIdentity = async (peer: PeerInfo): Promise<void> => {
+      proofFetch.mockResolvedValueOnce(new Response(JSON.stringify({
+        type: GITHUB_VERIFICATION_PROOF_TYPE, peerId: peer.peerId, username: 'octocat',
+      }), { status: 200 }));
+      await (node as any)._verifyExternalClaimsForPeer(peer);
+      expect(peer.verificationResults?.verified).toBe(true);
+    };
+    const readChain = (peer: PeerInfo): Promise<void> => (node as any)._enrichPeersWithOnChainStats([peer]);
+    try {
+      // The chain read fails: the score stays unknown instead of a low identity-only one.
+      (node as any)._trustSignalsClient = trustClient(async () => { throw new Error('RPC down'); });
+      const peer = claimingPeer('a');
+      await readChain(peer);
+      await verifyIdentity(peer);
+      expect(peer.onChainReputationScore).toBeUndefined();
+
+      // The chain answers again: identity and chain signals are scored together.
+      (node as any)._trustSignalsClient = trustClient(async ([seller]) => new Map([[seller!, signals()]]));
+      await readChain(peer);
+      expect(peer.trust?.identity?.score).toBeGreaterThan(0);
+      expect(peer.trust?.power?.score).toBeGreaterThan(0);
+
+      // "No agent id" is an answer too, whichever finishes first.
+      (node as any)._trustSignalsClient = trustClient(async () => new Map());
+      const identityFirst = claimingPeer('b');
+      await verifyIdentity(identityFirst);
+      expect(identityFirst.trust).toBeUndefined();
+      await readChain(identityFirst);
+      expect(identityFirst.trust?.identity?.score).toBeGreaterThan(0);
+      const chainFirst = claimingPeer('c');
+      await readChain(chainFirst);
+      await verifyIdentity(chainFirst);
+      expect(chainFirst.trust?.identity?.score).toBeGreaterThan(0);
+    } finally {
+      proofFetch.mockRestore();
+    }
+  });
+
   it('reuses verified identity results for the full identity-history TTL', () => {
     const node = new AntseedNode({ role: 'buyer' });
     const peer = makePeer();
