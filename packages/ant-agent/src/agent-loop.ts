@@ -18,7 +18,7 @@ import {
   stripInternalToolCalls,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
-import { decodeSseEvent, parseSSEResponse, SSE_LINE_ENDING, type DecodedSseEvent } from './sse-parser.js';
+import { decodeSseEvent, parseSSEResponse, rewriteSseData, type DecodedSseEvent } from './sse-parser.js';
 import { TOOL_PREFIX } from './tools.js';
 
 const encoder = new TextEncoder();
@@ -147,13 +147,7 @@ function forwardChunkAsEvents(
   }
 }
 
-/**
- * Rewrite a content block event's upstream index to its buyer-facing index.
- *
- * A rewritten event is serialized anew: its other fields, one `data` line and a
- * blank line, all with the same line ending. Reusing the received endings could
- * join a CR and an LF from different lines into one CRLF and lose the blank line.
- */
+/** Rewrite a content block event's upstream index to its buyer-facing index. */
 function remapAnthropicBlockIndex(
   event: string,
   { type, payload, otherLines }: DecodedSseEvent,
@@ -173,8 +167,7 @@ function remapAnthropicBlockIndex(
   }
   if (mapped === undefined || mapped === index) return event;
 
-  const ending = SSE_LINE_ENDING.exec(event)?.[0] ?? '\n';
-  return [...otherLines, `data: ${JSON.stringify({ ...payload, index: mapped })}`, '', ''].join(ending);
+  return rewriteSseData(event, otherLines, { ...payload, index: mapped });
 }
 
 /** Upstream sends the name, so it may be missing or not a string. */
@@ -204,9 +197,12 @@ function eventHasInternalToolCall({ type, payload }: DecodedSseEvent, format: Re
     const block = payload.content_block as { type?: string; name?: unknown } | undefined;
     return type === 'content_block_start' && block?.type === 'tool_use' && isInternalToolName(block.name);
   }
-  // Responses API: the name can sit in an output item or in a whole response.
-  // Serializing the payload gives one spelling, however the provider spaced it.
-  return JSON.stringify(payload).includes(`"name":"${TOOL_PREFIX}`);
+  // Responses API: a call is an output item, sent alone or in a whole response.
+  // Tool definitions carry the same names, and a response may echo those too.
+  const { output } = (payload.response ?? payload) as { output?: unknown };
+  const items = [payload.item, ...(Array.isArray(output) ? output : [])] as
+    ({ type?: string; name?: unknown } | null | undefined)[];
+  return items.some(item => item?.type === 'function_call' && isInternalToolName(item.name));
 }
 
 /** Prepare the request body: parse, resolve agent, inject system prompt + tools. */

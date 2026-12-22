@@ -8,7 +8,7 @@ import type { RequestFormat } from './tools.js';
 const decoder = new TextDecoder();
 
 /** An SSE line may end in CRLF, LF or CR. */
-export const SSE_LINE_ENDING = /\r\n|\n|\r/;
+const SSE_LINE_ENDING = /\r\n|\n|\r/;
 
 export interface DecodedSseEvent {
   /** The `event` field, or the payload's own `type` when the event has none. */
@@ -40,14 +40,27 @@ export function decodeSseEvent(event: string): DecodedSseEvent {
     if (line.startsWith('event:')) type = line.slice('event:'.length).trim();
   }
 
+  const data = dataLines.join('\n');
+  if (data === '' || data === '[DONE]') return { type, payload: undefined, otherLines };
+
   let payload: DecodedSseEvent['payload'];
   try {
-    const parsed: unknown = JSON.parse(dataLines.join('\n'));
+    const parsed: unknown = JSON.parse(data);
     if (typeof parsed === 'object' && parsed !== null) payload = parsed as Record<string, unknown>;
-  } catch { /* no data, or not JSON (such as [DONE]) */ }
+  } catch { /* not JSON */ }
 
   if (!type && typeof payload?.type === 'string') type = payload.type;
   return { type, payload, otherLines };
+}
+
+/**
+ * Serialize an event anew with another payload: its other fields, one `data` line and
+ * a blank line, all with the same line ending. Reusing the received endings could join
+ * a CR and an LF from different lines into one CRLF and lose the blank line.
+ */
+export function rewriteSseData(event: string, otherLines: string[], payload: Record<string, unknown>): string {
+  const ending = SSE_LINE_ENDING.exec(event)?.[0] ?? '\n';
+  return [...otherLines, `data: ${JSON.stringify(payload)}`, '', ''].join(ending);
 }
 
 /** Decode the events of an LF-normalized SSE stream one at a time, as they are read. */

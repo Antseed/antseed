@@ -102,6 +102,15 @@ function streamFake(
   });
 }
 
+/** Collect the decoded body of every request a fake provider receives. */
+function captureRequests() {
+  const requests: Array<{ messages: Array<{ content: unknown[] }> }> = [];
+  const onRequest = (req: SerializedHttpRequest): void => {
+    requests.push(JSON.parse(decoder.decode(req.body)));
+  };
+  return { requests, onRequest };
+}
+
 const KNOWLEDGE_CALL = { type: 'tool_use', id: 'toolu_1', name: 'antseed_load_knowledge' };
 const KNOWLEDGE_INPUT = { name: 'linkedin-posting' };
 
@@ -243,10 +252,8 @@ describe('runAgentLoopStream — Anthropic thinking', () => {
       sse({ type: 'message_delta', delta: { stop_reason: 'tool_use' } }),
       sse({ type: 'message_stop' }),
     ].join('');
-    const requests: Array<{ messages: unknown[] }> = [];
-    const provider = streamFake([first, ITER2_SSE], [[first.indexOf('upstream-signature') + 4], []], req => {
-      requests.push(JSON.parse(decoder.decode(req.body)));
-    });
+    const { requests, onRequest } = captureRequests();
+    const provider = streamFake([first, ITER2_SSE], [[first.indexOf('upstream-signature') + 4], []], onRequest);
 
     const { text, doneCount } = await runLoop(provider, maxIterations);
 
@@ -334,11 +341,9 @@ describe('runAgentLoopStream — multiline SSE payloads', () => {
       sse(stop(1), 2),
       messageStop,
     ].join('');
-    const requests: Array<{ messages: unknown[] }> = [];
+    const { requests, onRequest } = captureRequests();
 
-    const { text } = await runLoop(streamFake([first, ITER2_SSE], [[], []], req => {
-      requests.push(JSON.parse(decoder.decode(req.body)));
-    }));
+    const { text } = await runLoop(streamFake([first, ITER2_SSE], [[], []], onRequest));
 
     expect(requests).toHaveLength(2);
     expect(requests[1].messages.at(-2)).toEqual({
@@ -381,11 +386,9 @@ describe('runAgentLoopStream — multiline SSE payloads', () => {
       ...knowledgeCallSse(1),
       messageStop,
     ].join('');
-    const requests: Array<{ messages: Array<{ content: unknown[] }> }> = [];
+    const { requests, onRequest } = captureRequests();
 
-    await runLoop(streamFake([first, ITER2_SSE], [[], []], req => {
-      requests.push(JSON.parse(decoder.decode(req.body)));
-    }));
+    await runLoop(streamFake([first, ITER2_SSE], [[], []], onRequest));
 
     expect(requests).toHaveLength(2);
     expect(requests[1].messages.at(-2)!.content[0]).toEqual({
@@ -424,6 +427,48 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
 
     expect(text).toBe(stream);
     expect(doneCount).toBe(1);
+  });
+
+  describe('with a Responses API stream', () => {
+    const tools = [{ type: 'function', name: 'antseed_load_knowledge', parameters: {} }];
+    const answer = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Final answer' }] };
+    const call = {
+      type: 'function_call', call_id: 'call_1', name: 'antseed_load_knowledge', arguments: JSON.stringify(KNOWLEDGE_INPUT),
+    };
+    const answerStream = [
+      sse({ type: 'response.created', response: { id: 'resp_1', output: [], tools } }),
+      sse({ type: 'response.output_text.delta', output_index: 0, delta: 'Final answer' }),
+      sse({ type: 'response.output_item.done', output_index: 0, item: answer }),
+      sse({ type: 'response.completed', response: { id: 'resp_1', output: [answer], tools } }),
+    ].join('');
+
+    it('forwards a plain answer whose events echo an internal tool definition', async () => {
+      const { text, doneCount } = await runLoop(streamFake([answerStream], [[]]), undefined, '/v1/responses');
+
+      expect(text).toBe(answerStream);
+      expect(doneCount).toBe(1);
+    });
+
+    it.each([
+      { name: 'an output item', event: sse({ type: 'response.output_item.added', output_index: 0, item: call }) },
+      { name: 'a whole response', event: sse({ type: 'response.completed', id: 'resp_1', output: [call], tools }) },
+    ])('hides an internal tool call that arrives in $name', async ({ event }) => {
+      const callStream = [
+        sse({ type: 'response.created', response: { id: 'resp_1', output: [], tools } }),
+        event,
+      ].join('');
+      const { requests, onRequest } = captureRequests();
+
+      const { text, payloads, doneCount } = await runLoop(
+        streamFake([callStream, answerStream], [[], []], onRequest), undefined, '/v1/responses',
+      );
+
+      expect(requests).toHaveLength(2);
+      expect(text).not.toContain('call_1');
+      expect(text).toContain('Final answer');
+      expect(payloads.filter(p => p.startsWith('event: response.created'))).toHaveLength(1);
+      expect(doneCount).toBe(1);
+    });
   });
 
   it('forwards the real message_start after one that carries no data', async () => {
