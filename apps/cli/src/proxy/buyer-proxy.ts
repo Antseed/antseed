@@ -940,6 +940,8 @@ function dispatchFailure(
 function writeDispatchFailure(res: ServerResponse, result: DispatchFailure): void {
   if (res.headersSent || res.writableEnded) return
   traceFor(res)?.noteFailure(result)
+  // The official SDKs repeat a 5xx by themselves, and each repeat could be charged for again.
+  if (result.mayBeCharged) res.setHeader('x-should-retry', 'false')
   // A refusal can carry the seller's own headers: never let it name a router.
   res.writeHead(result.statusCode, withoutRouterHeaders(result.responseHeaders))
   res.end(result.responseBody)
@@ -5763,6 +5765,7 @@ export class BuyerProxy {
             return result
           }
           if (result.mayBeCharged) failedReply = result
+          else if (failedReply) result.mayBeCharged = true
           lastRetry = result
           if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
             const failure = classifyFailedAttempt(result)
@@ -5809,7 +5812,6 @@ export class BuyerProxy {
       }
 
       countFailures(null)
-      if (lastRetry && failedReply) return { ...lastRetry, mayBeCharged: true }
       return lastRetry ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
         error: {
           type: 'peer_verification_failed',
@@ -6330,6 +6332,7 @@ export class BuyerProxy {
         if (trace) trace.firstByteAtMs = null
         return failedReply
       }
+      if (failedAnswer || failedReply && response.statusCode >= 400) responseHeaders['x-should-retry'] = 'false'
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
       if (recognizedEmptyAnswer) return { done: true, outcome: 'empty' }
@@ -6565,6 +6568,7 @@ export class BuyerProxy {
             // omit it, which can cause the client's fetch body reader to not
             // detect end-of-stream properly.
             streamingHeaders['content-type'] = streamContentType(streamingHeaders['content-type'])
+            if (failedReply && adaptedStartResponse.statusCode >= 400) streamingHeaders['x-should-retry'] = 'false'
             if (streamResponseAdapter) {
               if (
                 adaptedStartResponse.statusCode >= 200
@@ -6992,7 +6996,7 @@ export class BuyerProxy {
         if (trace && trace.interrupted === null) {
           trace.interrupted = fault === 'buyer' ? 'buyer' : 'seller'
         }
-        writeDispatchFailure(res, failureResult)
+        writeDispatchFailure(res, { ...failureResult, mayBeCharged: failedReply !== null })
         return fault === 'buyer'
           ? { done: true, outcome: 'buyer-interrupted' }
           : { done: true, outcome: 'seller-interrupted', reason: 'stream-error' }

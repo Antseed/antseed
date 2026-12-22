@@ -177,8 +177,6 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
   }
 
   it.each([
-    // Not a 429, which the buyer sends to the same seller again: a seller charges for each 200.
-    [{ code: 'rate_limit_exceeded' }, 502],
     [{ type: 'request_too_large' }, 400],
     [{ code: 'invalid_prompt' }, 400],
     [{ code: 'image_too_large' }, 400],
@@ -195,6 +193,22 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
     expect(errorCode).toBe((error as { code?: string }).code);
   });
 
+  it.each([
+    { code: 'rate_limit_exceeded' },
+    { code: 'rate_limit_exceeded', type: 'tokens' },
+    // The type alone would make it the request's fault.
+    { code: 'rate_limit_exceeded', type: 'invalid_request_error' },
+    { type: 'rate_limit_error' },
+  ])('gives a rate limit the status 502 and no word of the seller\'s account: %j', (error) => {
+    // Not a 429, which the buyer sends to the same seller again: a seller charges for each 200.
+    const message = 'Rate limit reached for example-model in organization example-org. Limit: 20 / min. Current: 24 / min. Send your API key owner a note.';
+    const failed = { status: 'failed', error: { ...error, message }, output: [] };
+    const chat = translate('openai-responses', 'openai-chat-completions', failed);
+    expect([chat.response.statusCode, jsonOf(chat.response), chat.errorCode]).toEqual([502, { error: { type: 'api_error', ...error, message: 'Rate limit reached' } }, error.code]);
+    const messages = translate('openai-responses', 'anthropic-messages', failed).response;
+    expect([messages.statusCode, jsonOf(messages)]).toEqual([502, { type: 'error', error: { type: 'api_error', message: 'Rate limit reached' } }]);
+  });
+
   it('does not pass on an error code or type that is no text', () => {
     const malformed = { toString: null, valueOf: null };
     const { response: result, errorCode } = translate('openai-responses', 'openai-chat-completions', { status: 'failed', error: { code: malformed, type: malformed, message: 'No.' }, output: [] });
@@ -209,8 +223,9 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
     [{ code: 'invalid_prompt', message: 'Slow down.' }, 400],
   ])('reads the code of the flat error %j', (body, status) => {
     const code = body.code ?? body.error;
+    const message = code === 'rate_limit_exceeded' ? 'Rate limit reached' : 'Slow down.';
     const chat = translate('openai-responses', 'openai-chat-completions', body);
-    expect([chat.response.statusCode, jsonOf(chat.response), chat.errorCode]).toEqual([status, { error: { type: 'api_error', code, message: 'Slow down.', ...('param' in body ? { param: null } : {}) } }, code]);
+    expect([chat.response.statusCode, jsonOf(chat.response), chat.errorCode]).toEqual([status, { error: { type: 'api_error', code, message, ...('param' in body ? { param: null } : {}) } }, code]);
     // A Messages error has no code of its own, so the outcome says it.
     expect(translate('openai-responses', 'anthropic-messages', body).errorCode).toBe(code);
   });

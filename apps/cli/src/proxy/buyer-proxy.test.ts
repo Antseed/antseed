@@ -1136,6 +1136,7 @@ for (const recommended of ['seller', 'model'] as const) {
     const response = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', body: { model: 'antseed', input: 'Hello' } }))
     assert.equal(response.statusCode, 502, response.body)
     assert.match(response.body, /backend failed/)
+    assert.equal(response.headers['x-should-retry'], 'false')
     assert.equal(calls.requests.length, 1)
   })
 }
@@ -1151,6 +1152,7 @@ test('after a 200 that says it failed, other sellers\' refusals do not move to t
   }
   const response = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', body: { model: 'antseed', input: 'Hello' } }))
   assert.equal(response.statusCode, 503, response.body)
+  assert.equal(response.headers['x-should-retry'], 'false')
   assert.deepEqual(models, ['model-a', 'model-a', 'model-a'])
 })
 
@@ -8268,6 +8270,8 @@ test('a buffered Responses reply that failed asks one more seller when it was em
     const res = await invokeProxy(proxy, modelRequest())
     const failures = sellers.map((seller) => sellerHealthOf(proxy, seller, clock.now())?.failures ?? 0)
     const cooling = sellers.some((seller) => healthOf(proxy, seller)?.lastReason === 'seller-5xx')
+    // An SDK repeats a 5xx by itself, and the seller may have charged for this one: only an error says not to.
+    assert.equal(res.headers['x-should-retry'], res.statusCode === 200 ? undefined : 'false', code)
     return { status: res.statusCode, body: res.body, attempts, failures, cooling, missingModel: missingModel.length }
   }
   const output = [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Hello.' }] }]
@@ -8332,6 +8336,31 @@ for (const second of ['empty', 'bodiless', 'untranslatable', 'after an empty rep
   })
 }
 
+for (const [failure, status] of [['refusal', 409], ['error stream', 503], ['broken stream', 502], ['buyer fault', 503]] as const) {
+  test(`only after a failed 200 does an extra seller's ${failure} tell the client's SDK not to retry`, async () => {
+    for (const [first, expected] of [[{ error: { message: 'backend failed' } }, 'false'], [{ status: 'completed', output: [] }, undefined]] as const) {
+      const { cheap, pricier } = makeModelSellers()
+      cheap.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+      const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), undefined, priceAndTrustPreferences)
+      const whole = wholeResponseSellers([], (peer, requestId) => peer.peerId === cheap.peerId
+        ? jsonResponse(requestId, 200, first)
+        // A seller's own word on retries never reaches the client.
+        : { ...jsonResponse(requestId, 409, { error: { message: 'busy' } }), headers: { 'content-type': 'application/json', 'x-should-retry': 'true' } })
+      ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+        if (peer.peerId === cheap.peerId || failure === 'refusal') return whole(peer, request, callbacks)
+        if (failure === 'buyer fault') throw buyerFault('No session', 'buyer-session-state')
+        const start = { requestId: request.requestId, statusCode: failure === 'error stream' ? 503 : 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(failure === 'error stream' ? 'data: {"error":{"message":"busy"}}\n\n' : '') }
+        callbacks.onResponseStart?.(start, { streaming: true })
+        if (failure === 'broken stream') throw new Error('connection lost')
+        return { ...start, body: Buffer.alloc(0) }
+      }
+      const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', stream: true, messages: [] } }))
+      assert.equal(res.statusCode, status, res.body)
+      assert.equal(res.headers['x-should-retry'], expected)
+    }
+  })
+}
+
 test('an extra seller\'s stream after a failed 200 reaches the client live', { timeout: 10_000 }, async () => {
   const { cheap, pricier } = makeModelSellers()
   cheap.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
@@ -8356,6 +8385,7 @@ test('an extra seller\'s stream after a failed 200 reaches the client live', { t
     // The first data is the reasoning.
     const res = await postStreamingChat((server.address() as AddressInfo).port, { model: 'gpt-5', onData: () => clientRead() })
     assert.equal(res.statusCode, 200)
+    assert.equal(res.headers['x-should-retry'], undefined)
     assert.match(res.body, /thinking[^]*from the extra seller[^]*\[DONE\]/)
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()))

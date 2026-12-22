@@ -137,14 +137,16 @@ const REQUEST_ERRORS = new Set<unknown>([
   'empty_image_file', 'failed_to_download_image', 'image_file_not_found',
 ]);
 
+const isRateLimit = (value: unknown): boolean => value === 'rate_limit_exceeded' || value === 'rate_limit_error';
+
 /**
  * The HTTP status of a failure sent with a 2xx: 400 when the request is at fault, so that the client
  * does not retry it, else 502. A rate limit is a 502 too: the buyer asks a 429's seller again up to
  * twice, and a seller charges for each 2xx it sends.
  */
 function failedAnswerStatus({ code, type }: Record<string, unknown>): number {
-  // OpenAI types this one as a request error, but it is the seller's.
-  if (code === 'model_not_found') return 502;
+  // Upstreams type these as request errors too, but they are the seller's.
+  if (code === 'model_not_found' || isRateLimit(code) || isRateLimit(type)) return 502;
   return REQUEST_ERRORS.has(code) || REQUEST_ERRORS.has(type) ? 400 : 502;
 }
 
@@ -169,7 +171,9 @@ function failedAnswerError(parsed: Record<string, unknown>, from: ServiceApiProt
     && !['choices', 'output', 'content'].some((field) => field in parsed);
   const { code, type, param, message: rawMessage } = frameErrorOf(parsed, null) ?? (failed || flat ? parsed : {});
   if (!failed && ![code, type, rawMessage].some(isNonEmptyString)) return null;
-  const message = isNonEmptyString(rawMessage) ? rawMessage : extractErrorMessage(parsed);
+  // A rate limit's own message can name the seller's organization, limits and usage.
+  const message = isRateLimit(code) || isRateLimit(type) ? 'Rate limit reached'
+    : isNonEmptyString(rawMessage) ? rawMessage : extractErrorMessage(parsed);
   const accountError = isAboutSellerAccount(code) || isAboutSellerAccount(type);
   // Upstreams also give a bare `invalid_request_error` for the seller's own credit or key: it proves nothing by itself.
   const requestCode = [code, type].some((value) => value !== 'invalid_request_error' && REQUEST_ERRORS.has(value));
