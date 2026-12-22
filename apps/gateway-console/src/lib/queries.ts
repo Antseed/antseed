@@ -171,12 +171,12 @@ export function useWallet(workspaceId: string, enabled = true) {
   })
 }
 
-/** A workspace's channels, asked for again while the chain has not confirmed all of them. */
+/** A workspace's channels, asked for again while the chain has not confirmed all of them or a reserve can still land. */
 export function channelsQuery(workspaceId: string, all: boolean) {
   return queryOptions({
     queryKey: qk.channels(workspaceId, all),
     queryFn: () => api.wallet.channels(workspaceId, all),
-    refetchInterval: (query) => (query.state.data?.unconfirmed ? 5_000 : false),
+    refetchInterval: ({ state: { data } }) => (data?.unconfirmed ? 5_000 : data?.landing ? 30_000 : false),
   })
 }
 

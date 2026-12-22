@@ -56,7 +56,7 @@ test('"no record" is forgotten when the next read fails: the reserve can have la
   await read('c1')
   delete chain['c1']
   clock.now += 30_001
-  assert.deepEqual(await read('c1'), { states: new Map(), confirmed: false })
+  assert.deepEqual(await read('c1'), { states: new Map(), confirmed: false, landing: false })
   chain['c1'] = 1
   clock.now += 30_001
   assert.equal((await read('c1')).states.get('c1')?.status, 1)
@@ -137,7 +137,7 @@ test('a chain that does not answer holds its own request for 3 s, and nobody els
   assert.equal((await reader.read(body(), CHAIN)).confirmed, true)
   assert.equal((await reader.read(body('cold'), CHAIN)).confirmed, true)
   context.mock.timers.tick(3_000)
-  assert.deepEqual(await slow, { states: new Map(), confirmed: false })
+  assert.deepEqual(await slow, { states: new Map(), confirmed: false, landing: false })
 })
 
 test('a part of a long history that is slow or fails does not hide what the others answered', async (context) => {
@@ -170,7 +170,7 @@ test('a slow lookup of a seller\'s own contract does not hide what the same part
   const waiting = reader.read(body('found', 'looked-up'), CHAIN)
   await new Promise((resolve) => setImmediate(resolve))
   context.mock.timers.tick(3_000)
-  assert.deepEqual(await waiting, { states: new Map([['found', OPEN]]), confirmed: false })
+  assert.deepEqual(await waiting, { states: new Map([['found', OPEN]]), confirmed: false, landing: false })
   answerLookup()
   await new Promise((resolve) => setImmediate(resolve))
   const { states, confirmed } = await reader.read(body('found', 'looked-up'), CHAIN)
@@ -195,7 +195,7 @@ test('a read that began before a transaction does not answer for after it, thoug
   await new Promise((resolve) => setImmediate(resolve))
   answers[0]!()
   assert.equal((await before).confirmed, false)
-  assert.deepEqual(await after, { states: new Map(), confirmed: false })
+  assert.deepEqual(await after, { states: new Map(), confirmed: false, landing: false })
   const next = reader.read(rows('settled'), CHAIN)
   await new Promise((resolve) => setImmediate(resolve))
   answers[1]!()
@@ -215,9 +215,25 @@ test('a retired row is not looked up on its seller\'s own contract, and an answe
   const rows = (status: string) => ({ channels: [{ channelId: 'c1', status, seller: '0xseller' }] })
   assert.equal((await reader.read(rows('active'), CHAIN)).states.get('c1')?.status, 1)
   down = true
-  assert.deepEqual(await reader.read(rows('ghost'), CHAIN), { states: new Map(), confirmed: false })
+  assert.deepEqual(await reader.read(rows('ghost'), CHAIN), { states: new Map(), confirmed: false, landing: false })
   down = false
   reader.expire()
   const { states, confirmed } = await reader.read(rows('ghost'), CHAIN)
   assert.deepEqual([states.get('c1')?.status, confirmed, asked], [0, true, [['c1'], [], []]])
+})
+
+test('says when the reserve of a channel the buyer gave up on can still land', async () => {
+  const chain: Record<string, number> = { c1: 0 }
+  const { clock, reader } = setup(chain)
+  const read = (status: string, deadline?: number) => reader.read({ channels: [{ channelId: 'c1', status, deadline }] }, CHAIN)
+  const deadline = NOW / 1000 + 900
+  assert.deepEqual([(await read('ghost', deadline)).landing, (await read('ghost')).landing, (await read('active', deadline)).landing], [true, false, false])
+  clock.now += 30_001
+  chain['c1'] = 1
+  const landed = await read('ghost', deadline)
+  assert.deepEqual([landed.states.get('c1')?.status, landed.landing], [1, false])
+  chain['c1'] = 0
+  chain['c2'] = 0
+  clock.now += 900_000
+  assert.equal((await reader.read({ channels: [{ channelId: 'c2', status: 'ghost', deadline }] }, CHAIN)).landing, false)
 })

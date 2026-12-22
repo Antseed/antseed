@@ -206,12 +206,13 @@ export class ChannelsClient extends BaseEvmClient {
     );
   }
 
+  /** A buyer's exits go to the contract that holds the channel: a seller facade has no method for them. */
   async requestClose(signer: AbstractSigner, channelId: string): Promise<string> {
-    return this._execWrite(signer, CHANNELS_ABI, 'requestClose', channelId);
+    return this._execWriteAt(await this._getReadAddress(), signer, null, CHANNELS_ABI, 'requestClose', channelId);
   }
 
   async withdraw(signer: AbstractSigner, channelId: string): Promise<string> {
-    return this._execWrite(signer, CHANNELS_ABI, 'withdraw', channelId);
+    return this._execWriteAt(await this._getReadAddress(), signer, null, CHANNELS_ABI, 'withdraw', channelId);
   }
 
   async getSession(channelId: string): Promise<ChannelInfo> {

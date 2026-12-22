@@ -5,7 +5,7 @@
  * read here: they come from the buyer's cached `GET /_antseed/balances`.
  */
 import { AntsContext, rewards, type AntsChainConfig, type RewardsView } from '@antseed/ants'
-import { multicallRead } from '@antseed/node/payments'
+import { ChannelsClient, multicallRead } from '@antseed/node/payments'
 import { Interface, ZeroAddress, type AbstractProvider } from 'ethers'
 import { sharedChainProvider, type ChainRpcProvider } from '../../../proxy/chain-rpc.js'
 import type { ChannelChainState } from './wallet-mapping.js'
@@ -90,6 +90,22 @@ export async function inParts<T>(channels: T[], read: (part: T[]) => Promise<voi
   }))
 }
 
+type ChannelsChain = Pick<AntsChainConfig, 'evmChainId' | 'rpcUrl' | 'fallbackRpcUrls' | 'channelsContractAddress'>
+const channelsClients = new Map<string, ChannelsClient>()
+
+/**
+ * `chain` with the contract that holds the channels, for a buyer's reads and exits: the configured one can be a
+ * seller's facade, which names it. While that cannot be looked up it stays the configured one, and the next call asks again.
+ */
+export async function withChannelsContract<T extends ChannelsChain>(chain: T, provider: AbstractProvider = gatewayChainProvider(chain)): Promise<T> {
+  const contractAddress = chain.channelsContractAddress
+  if (!contractAddress) return chain
+  const key = `${chain.evmChainId}:${contractAddress}`
+  const client = (channelsClients.get(key) ?? new ChannelsClient({ rpcUrl: chain.rpcUrl, contractAddress, evmChainId: chain.evmChainId })).withProvider(provider)
+  channelsClients.set(key, client)
+  return { ...chain, channelsContractAddress: await client.readAddress }
+}
+
 /**
  * On-chain records for `channelIds` in one Multicall3 read; ids it could not
  * read are left out. A channel with no record on the configured contract may
@@ -99,15 +115,16 @@ export async function inParts<T>(channels: T[], read: (part: T[]) => Promise<voi
  * `onRead` gets the records found on the configured contract before that lookup.
  */
 export async function readChannelStates(
-  chain: Pick<AntsChainConfig, 'evmChainId' | 'rpcUrl' | 'fallbackRpcUrls' | 'channelsContractAddress'>,
+  chain: ChannelsChain,
   channelIds: string[],
   sellers: ReadonlyMap<string, string> = new Map(),
   provider: AbstractProvider = gatewayChainProvider(chain),
   onRead?: (found: Map<string, ChannelChainState>) => void,
 ): Promise<Map<string, ChannelChainState>> {
   const states = new Map<string, ChannelChainState>()
-  const canonical = chain.channelsContractAddress
-  if (!canonical || channelIds.length === 0) return states
+  if (channelIds.length === 0) return states
+  const canonical = (await withChannelsContract(chain, provider)).channelsContractAddress
+  if (!canonical) return states
   await readChannelsAt(provider, canonical, channelIds, states)
   onRead?.(new Map([...states].filter(([, state]) => state.status !== 0)))
   const bySeller = new Map<string, string[]>()
@@ -127,7 +144,7 @@ export async function readChannelStates(
       // The canonical miss says nothing for a facade's channel: only its own contract's answer counts.
       const facadeChannelIds = bySeller.get(seller)!
       for (const channelId of facadeChannelIds) states.delete(channelId)
-      await readChannelsAt(provider, underlying, facadeChannelIds, states)
+      await readChannelsAt(provider, underlying, facadeChannelIds, states).catch(() => undefined) // left out; the other sellers still count
     }
   } catch {
     for (const channelIds of bySeller.values()) for (const channelId of channelIds) states.delete(channelId)

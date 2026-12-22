@@ -256,11 +256,12 @@ export function createApiClient(fetchImpl: FetchLike = (input, init) => fetch(in
       /** `fresh` re-reads the channels from the chain now (after a close request or withdrawal). */
       channels: async (workspaceId: string, all = false, fresh = false) => {
         let unconfirmed = false
+        let landing = false
         const channels = await request<Channel[]>('GET', `/workspaces/${id(workspaceId)}/channels`, {
           query: { all: all ? 1 : undefined, fresh: fresh ? 1 : undefined },
-          onResponse: (response) => { unconfirmed = response.headers.has('x-antseed-channels-unconfirmed') },
+          onResponse: ({ headers }) => { unconfirmed = headers.has('x-antseed-channels-unconfirmed'); landing = headers.has('x-antseed-channels-landing') },
         })
-        return { channels, unconfirmed }
+        return { channels, unconfirmed, landing }
       },
       closeChannel: (workspaceId: string, peerId: string, channelId: string) => post<{ ok: true }>(`/workspaces/${id(workspaceId)}/channels/close`, { peerId, channelId }),
       /** `fresh` re-reads the rewards from the chain now (after a claim). */

@@ -75,7 +75,7 @@ async function activity(context: TestContext, rows: Array<Record<string, unknown
   const dir = mkdtempSync(join(tmpdir(), 'antseed-activity-'))
   context.after(() => rmSync(dir, { recursive: true, force: true }))
   const configPath = join(dir, 'config.json')
-  writeFileSync(configPath, JSON.stringify({ buyer: { proxyPort: buyerPort }, payments: { crypto: { chainId: 'base-local', rpcUrl: `http://127.0.0.1:${rpcPort}`, channelsContractAddress } } }))
+  writeFileSync(configPath, JSON.stringify({ buyer: { proxyPort: buyerPort }, payments: { crypto: { chainId: 'base-local', rpcUrl: `http://127.0.0.1:${rpcPort}`, fallbackRpcUrls: [`http://127.0.0.1:${rpcPort}/fallback`], channelsContractAddress } } }))
   const log = context.mock.method(console, 'log', () => {})
   const program = new Command().option('--data-dir <path>', '', dir).option('--config <path>', '', configPath)
   registerBuyerActivityCommand(program.command('buyer'))
@@ -135,7 +135,7 @@ test('buyer activity keeps what it read when one part of a long history fails', 
   assert.deepEqual(output.match(/0x0{60}\d{4}/g), [id(1)])
 })
 
-test('buyer activity reads the channels behind a facade configured as the channels contract, though the first lookup fails', async (context) => {
+test('buyer activity reads the channels behind a facade configured as the channels contract, though the first endpoint fails the lookup', async (context) => {
   const output = await activity(context, [row(1, 'active'), row(2, 'ghost')], { [id(1)]: { status: 1, elsewhere: true }, [id(2)]: { status: 1, elsewhere: true } }, [], FACADE, 1)
   assert.match(output, /Active channels +\$2\.00 locked/)
   assert.doesNotMatch(output, /could not be checked/)

@@ -15,7 +15,7 @@ const MAX_WAIT_MS = 3_000
 type States = Map<string, ChannelChainState>
 /** `onRead` may get some of the states early. */
 type ReadStates = (chain: AntsChainConfig, ids: string[], sellers: ReadonlyMap<string, string>, onRead: (found: States) => void) => Promise<States>
-interface Row { id: string; seller: string; status: string }
+interface Row { id: string; seller: string; status: string; deadline: number }
 /** The last state read, and the latest read: the row's status then, when it ended and whether it failed. */
 interface Known { state?: ChannelChainState; status: string; round: number; readAt: number; failed: boolean }
 
@@ -37,13 +37,14 @@ export class ChannelStateReader {
 
   /**
    * The states of the channels in a `GET /_antseed/channels` body, reading
-   * those with no current answer. `confirmed` is false while any has none.
+   * those with no current answer. `confirmed` is false while any has none;
+   * `landing` is true while the reserve of one the buyer gave up on can still land.
    */
-  async read(channelsBody: unknown, resolveChain: () => Promise<AntsChainConfig>): Promise<{ states: States; confirmed: boolean }> {
+  async read(channelsBody: unknown, resolveChain: () => Promise<AntsChainConfig>): Promise<{ states: States; confirmed: boolean; landing: boolean }> {
     const at = this.now()
     const list = record(channelsBody)['channels']
     const rows: Row[] = (Array.isArray(list) ? list : []).map(record).map((row) => ({
-      id: String(row['channelId'] ?? row['sessionId'] ?? ''), seller: String(row['seller'] ?? ''), status: String(row['status']),
+      id: String(row['channelId'] ?? row['sessionId'] ?? ''), seller: String(row['seller'] ?? ''), status: String(row['status']), deadline: Number(row['deadline'] ?? 0),
     })).filter((row) => row.id)
     // Settled (2) and timed out (3) are final: never read again.
     const isRead = ({ id, status }: Row): boolean => {
@@ -62,14 +63,16 @@ export class ChannelStateReader {
     await Promise.race([Promise.all(done), new Promise((resolve) => { setTimeout(resolve, MAX_WAIT_MS).unref() })])
     const states: States = new Map()
     let confirmed = true
+    let landing = false
     for (const row of rows) {
       const known = this.known.get(row.id)
       const current = isRead(row) && !known?.failed
       confirmed &&= current
       const state = current ? known?.state : lastState(known, row)
       if (state) states.set(row.id, state)
+      landing ||= state?.status === 0 && !OPEN_STATUSES.has(row.status) && row.deadline * 1000 > at
     }
-    return { states, confirmed }
+    return { states, confirmed, landing }
   }
 
   private async load(rows: Row[], chain: Promise<AntsChainConfig>, round: number): Promise<void> {

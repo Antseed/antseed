@@ -43,14 +43,17 @@ describe('console API client', () => {
     expect(result).toBeUndefined()
   })
 
-  it('says with the channel list whether the chain has answered for all of it, and asks again until it has', async () => {
+  it('says with the channel list whether the chain has answered for all of it, and asks again until it has and no reserve can still land', async () => {
     const answer = json(200, [])
     answer.headers.set('x-antseed-channels-unconfirmed', '1')
     const unconfirmed = await createApiClient(fakeFetch(answer)).wallet.channels('ws_1')
     const confirmed = await createApiClient(fakeFetch(json(200, []))).wallet.channels('ws_1')
-    expect([unconfirmed, confirmed]).toEqual([{ channels: [], unconfirmed: true }, { channels: [], unconfirmed: false }])
+    const waiting = json(200, [])
+    waiting.headers.set('x-antseed-channels-landing', '1')
+    const landing = await createApiClient(fakeFetch(waiting)).wallet.channels('ws_1')
+    expect([unconfirmed, confirmed, landing].map((data) => [data.unconfirmed, data.landing])).toEqual([[true, false], [false, false], [false, true]])
     const interval = channelsQuery('ws_1', false).refetchInterval as (query: unknown) => number | false
-    expect([unconfirmed, confirmed].map((data) => interval({ state: { data } }))).toEqual([5_000, false])
+    expect([unconfirmed, confirmed, landing].map((data) => interval({ state: { data } }))).toEqual([5_000, false, 30_000])
   })
 
   it('calls the authorized-wallet routes through typed wallet methods', async () => {

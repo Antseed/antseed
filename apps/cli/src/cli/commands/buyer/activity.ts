@@ -10,7 +10,6 @@ import { loadConfig } from '../../../config/loader.js'
 import type { AntseedConfig } from '../../../config/types.js'
 import {
   loadCryptoContext,
-  createChannelsClient,
   createDepositsClient,
   createEmissionsClient,
   requireCryptoConfig,
@@ -301,11 +300,7 @@ interface OnChainChannelState {
 async function readOnChainChannelState(config: AntseedConfig, rows: DaemonChannelRow[]): Promise<OnChainChannelState> {
   const state: OnChainChannelState = { locked: new Map(), status: new Map() }
   try {
-    if (rows.length === 0) return state
-    // The configured contract can be a seller's facade, which names the one that holds the channels.
-    const client = createChannelsClient(config)
-    await client.readAddress // asks again below if this probe failed
-    const crypto = { ...requireCryptoConfig(config), channelsContractAddress: await client.readAddress }
+    const crypto = requireCryptoConfig(config)
     const states: Awaited<ReturnType<typeof readChannelStates>> = new Map()
     await inParts(rows, async (part) => {
       // A retired row is not looked up on its seller's own contract: the close commands do not reach that one.

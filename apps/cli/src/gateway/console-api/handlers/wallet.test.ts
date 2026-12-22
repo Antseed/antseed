@@ -1,3 +1,5 @@
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 import { Wallet, verifyMessage, verifyTypedData } from 'ethers'
@@ -111,7 +113,7 @@ before(async () => {
         ok: true,
         channels: [
           { channelId: '0xchannel', peerId: PEER_A, seller: OPERATOR, reserveCeiling: '5000000', cumulativeSigned: '1250000', reservedAt: 1_700_000_000_000, deadline: 1_600_000_000, status: 'active', sellerDisplayName: ' Fake Seller ', cooperativeCloseSupported: true },
-          { channelId: '0xold', peerId: PEER_A, reserveCeiling: null, cumulativeSigned: '42', reservedAt: 0, status: 'settled', sellerDisplayName: null, cooperativeCloseSupported: true },
+          { channelId: '0xold', peerId: PEER_A, reserveCeiling: null, cumulativeSigned: '42', reservedAt: 0, deadline: 1_700_000_900, status: 'settled', sellerDisplayName: null, cooperativeCloseSupported: true },
           { peerId: PEER_A },
         ],
       },
@@ -337,6 +339,20 @@ test('GET channels lists a channel the buyer retired while the chain holds it op
   now += 1_000
   const after = (await listChannels(router, '/workspaces/ws_team/channels?fresh=1')).body
   assert.equal(after[1]?.status, 'withdrawable')
+})
+
+test('GET channels says in a header when a retired channel can still get its reserve, and lists it once it has', async () => {
+  let now = 1_700_000_000_000
+  let status = 0
+  const router = setup({ readChannelStates: async (_chain, ids) => new Map(ids.map((id) => [id, { status, deposit: 1_000_000n, settled: 0n, closeRequestedAt: 0n }])) }, () => now)
+  const list = async () => {
+    const { body, headers } = await listChannels(router, '/workspaces/ws_team/channels')
+    return [body.some((channel) => channel.channelId === '0xold'), headers]
+  }
+  assert.deepEqual(await list(), [false, { 'x-antseed-channels-landing': '1' }])
+  status = 1
+  now += 30_001
+  assert.deepEqual(await list(), [true, {}])
 })
 
 test('GET channels says in a header when the chain has not answered for all of them, and shows the rest', async () => {
@@ -619,15 +635,25 @@ test('GET rewards serves the last value marked stale when the chain cannot be re
   assert.equal(stale.pendingAnts, first.pendingAnts)
 })
 
-test('GET chain lists contracts and never leaks the configured RPC URL', async () => {
-  const router = setup({ resolveChain: async () => CHAIN })
+test('GET chain lists contracts, the channels one behind a configured facade, and never leaks the configured RPC URL', async (context) => {
+  // Every call to this chain is the facade naming the channels contract.
+  const underlying = `0x${'c2'.repeat(20)}`
+  const rpc = createServer((req, res) => {
+    void req.toArray().then((chunks) => {
+      const { id } = JSON.parse(Buffer.concat(chunks).toString()) as { id: number }
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result: `0x${underlying.slice(2).padStart(64, '0')}` }))
+    })
+  })
+  await new Promise<void>((resolve) => rpc.listen(0, '127.0.0.1', resolve))
+  context.after(() => { rpc.close(); rpc.closeAllConnections() })
+  const router = setup({ resolveChain: async () => ({ ...CHAIN, rpcUrl: `http://127.0.0.1:${(rpc.address() as AddressInfo).port}/v2/SECRET-API-KEY` }) })
   const chain = await call(router, 'GET', '/chain', member) as ChainInfo
   assert.equal(chain.chainId, 8453)
   assert.equal(chain.name, 'base-mainnet')
   assert.equal(chain.explorerUrl, 'https://basescan.org')
   assert.ok(chain.rpcUrl && !chain.rpcUrl.includes('SECRET'), String(chain.rpcUrl))
   assert.equal(chain.contracts['deposits'], CHAIN.depositsContractAddress)
-  assert.equal(chain.contracts['channels'], CHAIN.channelsContractAddress)
+  assert.equal(chain.contracts['channels']?.toLowerCase(), underlying)
   assert.equal(chain.contracts['usdc'], CHAIN.usdcContractAddress)
   assert.equal(chain.contracts['usageRewards'], CHAIN.usageRewardsAddress)
   assert.equal(chain.contracts['explorerApiUrl'], undefined)

@@ -10,6 +10,7 @@ import { loadBuyerSigningIdentity } from '../../../buyer-identities/store.js'
 import { ChainReadCache } from '../../../proxy/chain-read-cache.js'
 import { memberWalletCredentials, sessionSignIn } from '../../auth/db.js'
 import { ChannelStateReader } from '../../channel-states.js'
+import { withDeadlineFallback } from '../../deadline.js'
 import { errorMessage } from '../../errors.js'
 import { audit, auditActor, requireOrgAdmin, requireWorkspaceAccess } from '../access.js'
 import type { ConsoleDeps } from '../deps.js'
@@ -24,7 +25,7 @@ import { ReceiptUnavailableError, verifyDeposit, type DepositChain, type Verifie
 import { buyerJson, defaultBuyerClient, optionalBuyerJson, withIdentity, type BuyerClient } from './network-buyer.js'
 import { antseedPayBaseUrl, buildCardLink, CARD_PROVIDERS, type CardProvider } from './wallet-card-link.js'
 import { chainInfo, mapBalances, mapChannels, mapDepositWatch, mapRewards, OPEN_STATUSES, record, type ChannelChainState } from './wallet-mapping.js'
-import { createRewardsReader, gatewayChainProvider, readChannelStates, REWARDS_TTL_MS } from './wallet-chain.js'
+import { createRewardsReader, gatewayChainProvider, readChannelStates, REWARDS_TTL_MS, withChannelsContract } from './wallet-chain.js'
 import { registerFreeTierRoutes } from './free-tier.js'
 import { registerOperatorRoutes } from './wallet-operator.js'
 import { registerStatementRoutes, type StatementRouteSeams } from './statements.js'
@@ -410,11 +411,11 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
     const body = await buyerJson(buyer, withIdentity('/_antseed/channels?all=1', ws.buyerIdentity))
     // After a close request or withdrawal the browser asks for a re-read rather than wait out the cache.
     if (request.query.get('fresh') === '1') channelStates.expire()
-    const { states, confirmed } = await channelStates.read(body, resolveChain)
+    const { states, confirmed, landing } = await channelStates.read(body, resolveChain)
     const channels = mapChannels(body, states, Math.floor(deps.now() / 1000))
     return respond(200, request.query.get('all') === '1' ? channels : channels.filter((channel) => OPEN_STATUSES.has(channel.status)),
       // Said in a header, so the body stays the list: a channel may be missing or out of date.
-      confirmed ? {} : { headers: { 'x-antseed-channels-unconfirmed': '1' } })
+      { headers: { ...(confirmed ? {} : { 'x-antseed-channels-unconfirmed': '1' }), ...(landing ? { 'x-antseed-channels-landing': '1' } : {}) } })
   })
 
   router.add('POST', '/workspaces/:id/channels/close', async (request): Promise<{ ok: true }> => {
@@ -473,5 +474,9 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
     }
   })
 
-  router.add('GET', '/chain', async (): Promise<ChainInfo> => chainInfo(await resolveChain()))
+  router.add('GET', '/chain', async (): Promise<ChainInfo> => {
+    const chain = await resolveChain()
+    // The browser sends channel exits there. A slow lookup does not hold up the page.
+    return chainInfo(await withDeadlineFallback(() => withChannelsContract(chain), 3_000, chain))
+  })
 }
