@@ -10,7 +10,7 @@ const NOW = 1_700_000_000_000
 function channel(extra: Partial<Channel>): Channel {
   return {
     channelId: '0xc', peerId: 'aa'.repeat(20), sellerName: 'Fake Seller', status: 'active', reserved: '2.000000', spent: '0.500000',
-    openedAt: NOW, canCooperativeClose: true, closeRequestedAt: null, settled: '0.200000', ...extra,
+    openedAt: NOW, canCooperativeClose: true, closeRequestedAt: null, settled: '0.200000', contract: '0xc0', ...extra,
   }
 }
 
@@ -24,6 +24,14 @@ describe('channelAction', () => {
     expect(channelAction(channel({ status: 'closing', closeRequestedAt: NOW }), false)).toBe('none')
     expect(channelAction(channel({ status: 'withdrawable', closeRequestedAt: NOW }), false)).toBe('withdraw')
     expect(channelAction(channel({ status: 'settled' }), false)).toBe('none')
+  })
+  it('offers no on-chain step on a contract that cannot return the reserve', () => {
+    const sellers = channel({ contract: undefined })
+    expect([channelAction(sellers, false), channelAction(sellers, true)]).toEqual(['cooperative', 'none'])
+    expect(channelAction({ ...sellers, status: 'withdrawable' }, false)).toBe('none')
+    expect(withdrawableSummary([{ ...sellers, status: 'withdrawable' }]).count).toBe(0)
+    // Not read from the chain yet: the dialog says so.
+    expect(channelAction({ ...sellers, settled: null }, true)).toBe('on-chain')
   })
 })
 
@@ -46,8 +54,14 @@ describe('balances', () => {
   it('sums unsettled spend over open channels only', () => {
     expect(pendingSpend([channel({}), channel({ status: 'settled', spent: '9.000000', settled: '0.000000' }), channel({ settled: null, spent: '0.100000' })])).toBeCloseTo(0.4)
   })
-  it('does not show an amount as exact while the channel list is incomplete or not read', () => {
-    expect([formatFromChannels(1.2, { unconfirmed: false }), formatFromChannels(1.2, { unconfirmed: true }), formatFromChannels(1.2, undefined)]).toEqual(['$1.20', 'About $1.20', 'About $1.20'])
+  it('counts no more than the reserve once a close is requested, as it cannot be raised then', () => {
+    const over = channel({ spent: '0.254844', reserved: '0.250000', settled: '0.200000' })
+    expect(pendingSpend([over])).toBeCloseTo(0.054844, 6)
+    expect(pendingSpend([{ ...over, status: 'closing', closeRequestedAt: NOW }])).toBeCloseTo(0.05, 6)
+  })
+  it('does not show an amount as exact while the channel list is incomplete, not read or a reserve can still land', () => {
+    const list = { unconfirmed: false, landing: false }
+    expect([list, { ...list, unconfirmed: true }, { ...list, landing: true }, undefined].map((state) => formatFromChannels(1.2, state))).toEqual(['$1.20', 'About $1.20', 'About $1.20', 'About $1.20'])
   })
   it('sums what withdrawable channels return', () => {
     expect(withdrawableSummary([channel({ status: 'withdrawable' }), channel({})])).toEqual({ count: 1, amount: 1.8 })

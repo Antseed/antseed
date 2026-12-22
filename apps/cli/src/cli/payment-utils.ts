@@ -51,7 +51,7 @@ export interface CryptoConfigOverrides {
   rpcUrl?: string;
   /** Runtime-only fallback list. An empty list disables configured and built-in fallbacks. */
   fallbackRpcUrls?: string[];
-  /** Another channels contract than the configured one: the one the registry names. */
+  /** Another channels contract than the configured one: the one the deposits contract accepts. */
   channelsContractAddress?: string;
   /** Environment to read ANTSEED_BASE_RPC_URL from. Defaults to process.env. */
   env?: NodeJS.ProcessEnv;

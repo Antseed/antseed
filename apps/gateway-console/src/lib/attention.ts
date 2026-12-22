@@ -5,6 +5,7 @@
  * Workspace admins and org admins only: plain members cannot act on either.
  */
 import { useQuery } from '@tanstack/react-query'
+import type { Usdc } from '../api/types'
 import { useConsole } from '../app/context'
 import { withdrawableSummary } from './channels'
 import { isWorkspaceAdmin } from './nav'
@@ -12,8 +13,8 @@ import { lacksOperator, useWorkspaceOperators } from './operator'
 import { channelsQuery } from './queries'
 
 /** The open channels of a workspace (shared by the balance figures, the banners and the table). */
-export function useOpenChannels(workspaceId: string, enabled = true) {
-  return useQuery({ ...channelsQuery(workspaceId, false), enabled })
+export function useOpenChannels(workspaceId: string, enabled = true, reserved?: Usdc) {
+  return useQuery({ ...channelsQuery(workspaceId, false, reserved), enabled })
 }
 
 export interface WalletAttention {

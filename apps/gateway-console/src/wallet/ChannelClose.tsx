@@ -2,10 +2,10 @@ import { useAccount, useConfig, useWriteContract } from 'wagmi'
 import { readContract, simulateContract } from 'wagmi/actions'
 import { Alert, Button } from '@antseed/ui'
 import type { Channel, ChainInfo } from '../api/types'
-import { CopyButton } from '../components/ui'
+import { CopyButton, QueryView } from '../components/ui'
 import { CHANNEL_CLOSE_GRACE_MS, exitCommand, formatCountdown, formatReturns, withdrawableAt } from '../lib/channels'
 import { shortId } from '../lib/format'
-import { useWallet } from '../lib/queries'
+import { useWorkspace } from '../lib/queries'
 import { OperatorPreflightError, operatorGate, selfOperatorNotConnected, useOperator, useOperatorRefresh } from '../lib/operator'
 import { CHANNELS_CLOSE_ABI } from './operator-abi'
 import { ConnectedWallet } from './ConnectWallet'
@@ -38,11 +38,16 @@ const GATE_ACTION = { request: 'request-close', withdraw: 'withdraw-reserve' } a
  * connect it if you hold its key, or the CLI on the gateway host signs with it.
  */
 function CliFallback({ workspaceId, channel, step, operator, connected }: { workspaceId: string; channel: Channel; step: 'request' | 'withdraw'; operator: string | null; connected: string | undefined }) {
-  const command = exitCommand(step, channel.channelId, useWallet(workspaceId).data?.buyerIdentity ?? 'default')
+  const workspace = useWorkspace(workspaceId)
   return (
     <div className="gc-stack gc-stack--tight">
       <p className="gc-muted">This workspace's authorized wallet is the wallet the gateway holds. Connect it if you hold its key, or run on the gateway host (the workspace wallet pays the network fee in ETH):</p>
-      <div className="gc-address"><code className="gc-mono">{command}</code><CopyButton value={command} label="Copy command" /></div>
+      <QueryView query={workspace}>
+        {({ buyerIdentity }) => {
+          const command = exitCommand(step, channel.channelId, buyerIdentity)
+          return <div className="gc-address"><code className="gc-mono">{command}</code><CopyButton value={command} label="Copy command" /></div>
+        }}
+      </QueryView>
       <ConnectOperatorButton operator={operator} connected={connected} />
     </div>
   )

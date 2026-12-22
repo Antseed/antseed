@@ -13,16 +13,16 @@ import { registerBuyerChannelsCommand } from './channels.js'
 
 /** A seller's facade, which names the channels contract and has no buyer method. */
 const FACADE = `0x${'f1'.repeat(20)}`
-/** The registry has moved on from this channels contract, which has no record of the channel. */
+/** The registry has moved on from this channels contract, so the deposits contract takes no release from it. */
 const OTHER = `0x${'c1'.repeat(20)}`
 const UNDERLYING = `0x${'c2'.repeat(20)}`
 const REGISTRY = `0x${'e1'.repeat(20)}`
 const DEPOSITS = `0x${'d1'.repeat(20)}`
 const ID = `0x${'e7'.repeat(32)}`
-const ZERO = `0x${'00'.repeat(20)}`
 const HASH = `0x${'00'.repeat(32)}`
 const ABI = new Interface([
   'function channelsAddress() view returns (address)',
+  'function registry() view returns (address)',
   'function channels() view returns (address)',
   'function channels(bytes32) view returns (address buyer, address seller, uint128 deposit, uint128 settled, bytes32 metadataHash, uint256 deadline, uint256 settledAt, uint256 closeRequestedAt, uint8 status)',
   'function getOperator(address) view returns (address)',
@@ -38,7 +38,7 @@ async function listen(context: TestContext, server: Server): Promise<number> {
   return (server.address() as AddressInfo).port
 }
 
-for (const [configured, where] of [[FACADE, 'behind the configured facade'], [OTHER, 'on the contract the registry names']] as const) test(`a retired channel ${where} is listed, closed and withdrawn there`, async (context) => {
+for (const [configured, where] of [[FACADE, 'behind the configured facade'], [OTHER, 'on the contract that replaced the configured one']] as const) test(`a retired channel ${where} is listed, closed and withdrawn there`, async (context) => {
   const dir = mkdtempSync(join(tmpdir(), 'antseed-facade-exit-'))
   context.after(() => rmSync(dir, { recursive: true, force: true }))
   const buyer = (await loadOrCreateIdentity(dir)).wallet.address
@@ -50,8 +50,10 @@ for (const [configured, where] of [[FACADE, 'behind the configured facade'], [OT
     const target = to.toLowerCase()
     if (target === FACADE && method === 'channelsAddress') return ABI.encodeFunctionResult(method, [UNDERLYING])
     if (target === REGISTRY && data === ABI.encodeFunctionData('channels()')) return ABI.encodeFunctionResult('channels()', [UNDERLYING])
+    if (target === DEPOSITS && method === 'registry') return ABI.encodeFunctionResult(method, [REGISTRY])
     if (target === DEPOSITS && method === 'getOperator') return ABI.encodeFunctionResult(method, [buyer])
-    if (target === OTHER && data.startsWith(CHANNELS)) return ABI.encodeFunctionResult(CHANNELS, [ZERO, ZERO, 0n, 0n, HASH, 0n, 0n, 0n, 0])
+    // The replaced contract holds a channel with this id too; an exit there would revert.
+    if (target === OTHER && data.startsWith(CHANNELS)) return ABI.encodeFunctionResult(CHANNELS, [buyer, FACADE, 9_000_000n, 0n, HASH, 0n, 0n, 0n, 1])
     if (target === UNDERLYING && data.startsWith(CHANNELS)) return ABI.encodeFunctionResult(CHANNELS, [buyer, FACADE, 1_000_000n, 0n, HASH, 0n, 0n, channel.closeRequestedAt, channel.status])
     return null
   }
@@ -100,7 +102,7 @@ for (const [configured, where] of [[FACADE, 'behind the configured facade'], [OT
   }))
   const configPath = join(dir, 'config.json')
   writeFileSync(configPath, JSON.stringify({ buyer: { proxyPort: buyerPort }, payments: { crypto: {
-    chainId: 'base-local', rpcUrl: `http://127.0.0.1:${rpcPort}`, channelsContractAddress: configured, depositsContractAddress: DEPOSITS, registryContractAddress: REGISTRY,
+    chainId: 'base-local', rpcUrl: `http://127.0.0.1:${rpcPort}`, channelsContractAddress: configured, depositsContractAddress: DEPOSITS,
   } } }))
   // Retail prices come from the internet; no test does.
   const realFetch = globalThis.fetch

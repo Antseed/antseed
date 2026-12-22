@@ -9,7 +9,7 @@ import { openChannelStore } from '../../payment-utils.js';
 import { createBuyerIdentity } from '../../../buyer-identities/store.js';
 import { registerBuyerChannelsCommand } from './channels.js';
 import { registerBuyerWithdrawCommand } from './withdraw.js';
-import { buyerChannel, buyerCommandHarness, MISSING_ON_CHAIN, onChain } from './test-helpers.js';
+import { buyerChannel, buyerCommandHarness, MISSING_ON_CHAIN, onChain, stubChannelsContract } from './test-helpers.js';
 import {
   CHANNEL_CLOSE_GRACE_PERIOD_SECONDS,
   resolveBuyerChannelById,
@@ -98,6 +98,7 @@ for (const operation of ['list', 'request-close', 'withdraw', 'close'] as const)
     }
     const configPath = join(dataDir, 'config.json');
     writeFileSync(configPath, JSON.stringify({ payments: { crypto: { chainId: 'base-local' } } }));
+    stubChannelsContract(context);
     context.mock.method(ChannelsClient.prototype, 'getSession', async () => ({
       buyer: identity.wallet.address,
       status: 1,
@@ -179,7 +180,7 @@ test('channels request-close says when no channel with the id is recorded on-cha
 
   const message = await runFailing(context, () => harness.run(registerBuyerChannelsCommand, ['channels', 'request-close', id], { [id]: MISSING_ON_CHAIN }));
 
-  assert.match(message, /No channel with this id is recorded on the configured channels contract/);
+  assert.match(message, /No channel with this id is recorded on the channels contract in use/);
   assert.equal(requestClose.mock.callCount(), 0);
 });
 
@@ -242,7 +243,7 @@ test('channels withdraw says when no channel with the id is recorded on-chain', 
 
   const message = await runFailing(context, () => harness.run(registerBuyerChannelsCommand, ['channels', 'withdraw', id], { [id]: MISSING_ON_CHAIN }));
 
-  assert.match(message, /No channel with this id is recorded on the configured channels contract/);
+  assert.match(message, /No channel with this id is recorded on the channels contract in use/);
   assert.equal(withdraw.mock.callCount(), 0);
 });
 

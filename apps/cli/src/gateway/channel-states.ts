@@ -6,7 +6,7 @@
  */
 import type { AntsChainConfig } from '@antseed/ants'
 import { inParts } from './console-api/handlers/wallet-chain.js'
-import { OPEN_STATUSES, record, type ChannelChainState } from './console-api/handlers/wallet-mapping.js'
+import { OPEN_STATUSES, record, RESERVE_LANDING_GRACE_SECS, type ChannelChainState } from './console-api/handlers/wallet-mapping.js'
 
 const READ_TTL_MS = 30_000
 /** A request waits this long for the chain, then gets the last known states. */
@@ -38,7 +38,7 @@ export class ChannelStateReader {
   /**
    * The states of the channels in a `GET /_antseed/channels` body, reading
    * those with no current answer. `confirmed` is false while any has none;
-   * `landing` is true until a block past its deadline has no reserve for one the buyer gave up on.
+   * `landing` while a reserve can still show up for one with no record.
    */
   async read(channelsBody: unknown, resolveChain: () => Promise<AntsChainConfig>): Promise<{ states: States; confirmed: boolean; landing: boolean }> {
     const at = this.now()
@@ -70,7 +70,7 @@ export class ChannelStateReader {
       confirmed &&= current
       const state = current ? known?.state : lastState(known, row)
       if (state) states.set(row.id, state)
-      landing ||= state?.status === 0 && !OPEN_STATUSES.has(row.status) && !(state.blockTime! > row.deadline)
+      landing ||= state?.status === 0 && row.deadline > 0 && known!.readAt <= (row.deadline + RESERVE_LANDING_GRACE_SECS) * 1000
     }
     return { states, confirmed, landing }
   }
@@ -94,7 +94,8 @@ export class ChannelStateReader {
     this.inFlight.delete(row.id)
     const last = lastState(this.known.get(row.id), row)
     // The chain never deletes a channel: "no record" of one seen open is a wrong read.
-    const failed = !state || (state.status === 0 && last?.status === 1)
+    // Unless the contract in use has changed since.
+    const failed = !state || (state.status === 0 && last?.status === 1 && (last.contract ?? state.contract) === state.contract)
     this.known.set(row.id, { state: failed ? last : state, status: row.status, round, readAt: this.now(), failed })
   }
 }

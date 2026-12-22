@@ -19,7 +19,9 @@ const OWN_CHANNELS = `0x${'c2'.repeat(20)}`
 /** Another, whose own contract cannot be read. */
 const BROKEN_FACADE = `0x${'f2'.repeat(20)}`
 const BROKEN_CHANNELS = `0x${'c3'.repeat(20)}`
-const PROBE = new Interface(['function channelsAddress() view returns (address)'])
+const PROBE = new Interface(['function channelsAddress() view returns (address)', 'function registry() view returns (address)', 'function channels() view returns (address)'])
+/** Each run has deposits of its own: the channels contract found for them is remembered. */
+let runs = 0
 const id = (n: number): string => `0x${n.toString(16).padStart(64, '0')}`
 interface OnChain { status: number; deposit?: bigint; settled?: bigint; closeRequestedAt?: bigint; elsewhere?: true; unreadable?: true }
 
@@ -45,6 +47,8 @@ async function activity(context: TestContext, rows: Array<Record<string, unknown
     }
     if (data === PROBE.encodeFunctionData('channelsAddress') && params[0]?.to?.toLowerCase() === FACADE) return PROBE.encodeFunctionResult('channelsAddress', [OWN_CHANNELS])
     if (data === PROBE.encodeFunctionData('channelsAddress') && params[0]?.to?.toLowerCase() === BROKEN_FACADE) return PROBE.encodeFunctionResult('channelsAddress', [BROKEN_CHANNELS])
+    if (data === PROBE.encodeFunctionData('registry')) return PROBE.encodeFunctionResult('registry', [SELLER])
+    if (data === PROBE.encodeFunctionData('channels')) return PROBE.encodeFunctionResult('channels', [channelsContractAddress ? OWN_CHANNELS : BUYER])
     // A facade names the channels contract but keeps no channels itself.
     if (params[0]?.to?.toLowerCase() === FACADE) return null
     if (method !== 'eth_call' || !data?.startsWith(CHANNELS.getFunction('channels')!.selector)) return null
@@ -57,7 +61,7 @@ async function activity(context: TestContext, rows: Array<Record<string, unknown
     req.on('data', (chunk: Buffer) => chunks.push(chunk)).on('end', () => {
       if (!chain) { res.writeHead(503).end(); return }
       const sent = Buffer.concat(chunks).toString()
-      if (sent.includes(PROBE.encodeFunctionData('channelsAddress')) && failedProbes-- > 0) { res.writeHead(503).end(); return }
+      if (sent.includes(PROBE.encodeFunctionData('registry')) && failedProbes-- > 0) { res.writeHead(503).end(); return }
       if (sent.toLowerCase().includes(BROKEN_CHANNELS.slice(2))) { res.writeHead(503).end(); return }
       if (Object.keys(chain).some((channelId) => chain[channelId]!.unreadable && sent.includes(channelId.slice(2)))) { res.writeHead(503).end(); return }
       const body = JSON.parse(sent) as unknown
@@ -75,7 +79,7 @@ async function activity(context: TestContext, rows: Array<Record<string, unknown
   const dir = mkdtempSync(join(tmpdir(), 'antseed-activity-'))
   context.after(() => rmSync(dir, { recursive: true, force: true }))
   const configPath = join(dir, 'config.json')
-  writeFileSync(configPath, JSON.stringify({ buyer: { proxyPort: buyerPort }, payments: { crypto: { chainId: 'base-local', rpcUrl: `http://127.0.0.1:${rpcPort}`, fallbackRpcUrls: [`http://127.0.0.1:${rpcPort}/fallback`], channelsContractAddress } } }))
+  writeFileSync(configPath, JSON.stringify({ buyer: { proxyPort: buyerPort }, payments: { crypto: { chainId: 'base-local', rpcUrl: `http://127.0.0.1:${rpcPort}`, fallbackRpcUrls: [`http://127.0.0.1:${rpcPort}/fallback`], channelsContractAddress, depositsContractAddress: `0x${String(++runs).padStart(40, 'd')}` } } }))
   const log = context.mock.method(console, 'log', () => {})
   const program = new Command().option('--data-dir <path>', '', dir).option('--config <path>', '', configPath)
   registerBuyerActivityCommand(program.command('buyer'))

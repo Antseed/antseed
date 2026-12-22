@@ -7,7 +7,7 @@ import { getGlobalOptions } from '../types.js';
 import { loadConfig } from '../../../config/loader.js';
 import type { AntseedConfig } from '../../../config/types.js';
 import { assertBuyerIsAuthorizedWallet } from './authorized-wallet-check.js';
-import { registeredChannels } from '../../../gateway/console-api/handlers/wallet-chain.js';
+import { channelsContract } from '../../../gateway/console-api/handlers/wallet-chain.js';
 import { loadAuthorizingIdentity } from './set-authorized-wallet.js';
 import {
   createChannelsClient,
@@ -89,17 +89,12 @@ function resolveOnChainChannel(dataDir: string, address: string, channelIdOrPref
   }
 }
 
-/** The buyer's channel on the contract that holds it: the configured one or, when that has no record, the one the registry names. */
+/** The buyer's channel on the only contract that can return its reserve. */
 async function readOwnChannel(config: AntseedConfig, address: string, channelId: string): Promise<{ channelsClient: ChannelsClient; onChain: ChannelInfo }> {
-  let channelsClient = createChannelsClient(config);
-  let onChain = await channelsClient.getSession(channelId);
-  const registered = onChain.status === 0 ? await registeredChannels(requireCryptoConfig(config)).catch(() => undefined) : undefined;
-  if (registered) {
-    channelsClient = createChannelsClient(config, { channelsContractAddress: registered });
-    onChain = await channelsClient.getSession(channelId);
-  }
+  const channelsClient = createChannelsClient(config, { channelsContractAddress: await channelsContract(requireCryptoConfig(config)) });
+  const onChain = await channelsClient.getSession(channelId);
   if (onChain.status === 0) {
-    throw new Error('No channel with this id is recorded on the configured channels contract.');
+    throw new Error('No channel with this id is recorded on the channels contract in use.');
   }
   if (onChain.buyer.toLowerCase() !== address.toLowerCase()) {
     throw new Error(`Configured wallet ${address} is not the on-chain buyer for this channel.`);

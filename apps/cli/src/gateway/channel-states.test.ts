@@ -222,22 +222,37 @@ test('a retired row is not looked up on its seller\'s own contract, and an answe
   assert.deepEqual([states.get('c1')?.status, confirmed, asked], [0, true, [['c1'], [], []]])
 })
 
-test('says when the reserve of a channel the buyer gave up on can still land, by the time of the block it was read in', async () => {
-  const deadline = NOW / 1000
-  const chain: Partial<ChannelChainState> = { status: 0 }
-  const reader = new ChannelStateReader(async (_chain, ids) => new Map(ids.map((id) => [id, { ...OPEN, ...chain }])), () => NOW + 60_000)
-  const landing = async (status: string, blockTime?: number, due: number | undefined = deadline) => {
-    chain.blockTime = blockTime
-    reader.expire()
-    return (await reader.read({ channels: [{ channelId: 'c1', status, deadline: due }] }, CHAIN)).landing
-  }
-  // This clock is a minute past the deadline, but the RPC's block is not: a reserve is valid up to and in the deadline's second.
-  assert.deepEqual([await landing('ghost', deadline - 1), await landing('ghost', deadline)], [true, true])
-  assert.equal(await landing('active', deadline), false)
-  // A block past the deadline is the last word, and so is one for a row without a deadline.
-  assert.deepEqual([await landing('ghost', deadline + 1), await landing('ghost', deadline, 0)], [false, false])
-  // Block time unknown: keep asking.
+test('says when the reserve of a channel with no record can still show up: until a read an hour past its deadline', async () => {
+  let now = NOW
+  let status = 0
+  const reader = new ChannelStateReader(async (_chain, ids) => new Map(ids.map((id) => [id, { ...OPEN, status }])), () => now)
+  const landing = async (row: string, deadline = NOW / 1000) => (await reader.read({ channels: [{ channelId: row, status: row, deadline }] }, CHAIN)).landing
+  assert.deepEqual([await landing('ghost'), await landing('active'), await landing('settled', 0)], [true, true, false])
+  now = NOW + 3_600_000 - 1
+  assert.deepEqual([await landing('ghost'), await landing('active')], [true, true])
+  // Past the hour, but what is known was read before it.
+  now += 2
   assert.equal(await landing('ghost'), true)
-  chain.status = 1
-  assert.equal(await landing('ghost', deadline), false)
+  now += 30_000
+  assert.deepEqual([await landing('ghost'), await landing('active')], [false, false])
+  now = NOW
+  status = 1
+  reader.expire()
+  assert.equal(await landing('ghost'), false)
+})
+
+test('a channel seen open on a contract that has been replaced is no longer offered there', async () => {
+  let state: ChannelChainState = { ...OPEN, contract: 'old' }
+  const reader = new ChannelStateReader(async (_chain, ids) => new Map(ids.map((id) => [id, state])), () => NOW)
+  const rows = { channels: [{ channelId: 'c1', status: 'ghost' }] }
+  await reader.read(rows, CHAIN)
+  const next = async (contract: string) => {
+    state = { ...OPEN, status: 0, contract }
+    reader.expire()
+    const { states, confirmed } = await reader.read(rows, CHAIN)
+    return [states.get('c1')?.status, confirmed]
+  }
+  // On the same contract, "no record" of an open channel is a wrong read.
+  assert.deepEqual(await next('old'), [1, false])
+  assert.deepEqual(await next('new'), [0, true])
 })

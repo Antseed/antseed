@@ -1,7 +1,7 @@
 import { queryOptions, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, type ApiClient, type UsageFilter } from '../api'
-import type { Workspace } from '../api/types'
-import { isDepositPending } from './channels'
+import type { Channel, Usdc, Workspace } from '../api/types'
+import { addsUpTo, isDepositPending } from './channels'
 
 /**
  * Query keys. One key holds one shape: the first segment groups a resource
@@ -171,12 +171,17 @@ export function useWallet(workspaceId: string, enabled = true) {
   })
 }
 
-/** A workspace's channels, asked for again while the chain has not confirmed all of them or a reserve can still land. */
-export function channelsQuery(workspaceId: string, all: boolean) {
+/**
+ * A workspace's channels, asked for again while the chain has not confirmed all of them or a reserve can still land.
+ * With the wallet's `reserved`, also while they do not add up to it: a seller has just settled, or a channel is missing.
+ */
+export function channelsQuery(workspaceId: string, all: boolean, reserved?: Usdc) {
+  const landing = (data: { channels: Channel[]; landing: boolean }) => data.landing || (reserved !== undefined && !addsUpTo(data.channels, reserved))
   return queryOptions({
     queryKey: qk.channels(workspaceId, all),
     queryFn: () => api.wallet.channels(workspaceId, all),
-    refetchInterval: ({ state: { data } }) => (data?.unconfirmed ? 5_000 : data?.landing ? 30_000 : false),
+    refetchInterval: ({ state: { data } }) => (data?.unconfirmed ? 5_000 : data && landing(data) ? 30_000 : false),
+    select: (data) => ({ ...data, landing: landing(data) }),
   })
 }
 

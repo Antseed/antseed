@@ -20,6 +20,11 @@ export function isOpenChannel(channel: Pick<Channel, 'status'>): boolean {
   return channel.status === 'active' || channel.status === 'open' || channel.status === 'closing' || channel.status === 'withdrawable'
 }
 
+/** Read on a contract that cannot return the reserve (one only its seller names), a channel has no on-chain close. */
+export function canExitOnChain(channel: Pick<Channel, 'settled' | 'contract'>): boolean {
+  return channel.settled === null || channel.contract !== undefined
+}
+
 /**
  * The close action a row offers. A cooperative close is tried first while the
  * seller supports it and it has not failed for this channel; otherwise the
@@ -27,9 +32,10 @@ export function isOpenChannel(channel: Pick<Channel, 'status'>): boolean {
  * ends, then the withdrawal.
  */
 export function channelAction(channel: Channel, cooperativeFailed: boolean): ChannelAction {
-  if (channel.status === 'withdrawable') return 'withdraw'
+  const onChain = canExitOnChain(channel)
+  if (channel.status === 'withdrawable') return onChain ? 'withdraw' : 'none'
   if (channel.status !== 'active' && channel.status !== 'open') return 'none'
-  return channel.canCooperativeClose && !cooperativeFailed ? 'cooperative' : 'on-chain'
+  return channel.canCooperativeClose && !cooperativeFailed ? 'cooperative' : onChain ? 'on-chain' : 'none'
 }
 
 /** When the unused reserve of a requested close can be withdrawn (ms), or null. */
@@ -90,7 +96,7 @@ export function formatReturns(channel: Pick<Channel, 'reserved' | 'spent' | 'set
 
 /** Channels whose grace period ended, and the most withdrawing them returns. */
 export function withdrawableSummary(channels: Channel[]): { count: number; amount: number } {
-  const ready = channels.filter((channel) => channel.status === 'withdrawable')
+  const ready = channels.filter((channel) => channelAction(channel, true) === 'withdraw')
   return { count: ready.length, amount: ready.reduce((sum, channel) => sum + heldOnChain(channel), 0) }
 }
 
@@ -98,15 +104,25 @@ export function withdrawableSummary(channels: Channel[]): { count: number; amoun
  * Spend the buyer authorized but the seller has not settled on chain yet: it
  * is charged from the channel's reserve at the next settlement. A channel the
  * chain was not read for counts as nothing settled, which overstates pending
- * (conservative), as the desktop does.
+ * (conservative), as the desktop does. Once a close is requested the reserve
+ * cannot be raised, so no more than it can be charged.
  */
 export function pendingSpend(channels: Channel[]): number {
-  return channels.filter(isOpenChannel).reduce((sum, channel) => sum + Math.max(0, usdcToNumber(channel.spent) - usdcToNumber(channel.settled ?? '0')), 0)
+  return channels.filter(isOpenChannel).reduce((sum, { spent, reserved, settled, closeRequestedAt }) => {
+    const signed = closeRequestedAt === null ? usdcToNumber(spent) : Math.min(usdcToNumber(spent), usdcToNumber(reserved))
+    return sum + Math.max(0, signed - usdcToNumber(settled ?? '0'))
+  }, 0)
 }
 
-/** An amount worked out from the channel list: "About $1.20" while the chain has not confirmed all of the list. */
-export function formatFromChannels(amount: number, list: { unconfirmed: boolean } | undefined): string {
-  return `${list && !list.unconfirmed ? '' : 'About '}${formatUsd(amount)}`
+/** Whether these are all the channels behind the wallet's reserve, as of the same moment: the deposits contract reserves what they hold. */
+export function addsUpTo(channels: Channel[], reserved: Usdc): boolean {
+  const held = channels.filter((channel) => isOpenChannel(channel) && channel.contract).reduce((sum, channel) => sum + heldOnChain(channel), 0)
+  return Math.round(held * 1e6) === Math.round(usdcToNumber(reserved) * 1e6)
+}
+
+/** An amount worked out from the channel list: "About $1.20" while the chain has not confirmed all of the list, or it can still change. */
+export function formatFromChannels(amount: number, list: { unconfirmed: boolean; landing: boolean } | undefined): string {
+  return `${list && !list.unconfirmed && !list.landing ? '' : 'About '}${formatUsd(amount)}`
 }
 
 /** Nothing available and nothing waiting in the wallet, yet funds sit in channels: closing them frees it. */

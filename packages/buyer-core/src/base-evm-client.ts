@@ -368,21 +368,9 @@ export abstract class BaseEvmClient {
     method: string,
     ...args: unknown[]
   ): Promise<string> {
-    return this._execWriteAt(this._contractAddress, signer, maxFeePerGasWei, abi, method, ...args);
-  }
-
-  /** `_execWriteWithin` on another contract than the configured one. */
-  protected async _execWriteAt(
-    contractAddress: string,
-    signer: AbstractSigner,
-    maxFeePerGasWei: bigint | null,
-    abi: InterfaceAbi,
-    method: string,
-    ...args: unknown[]
-  ): Promise<string> {
     const connected = this._ensureConnected(signer);
     const signerAddress = await connected.getAddress();
-    const contract = new Contract(contractAddress, abi, connected);
+    const contract = new Contract(this._contractAddress, abi, connected);
     const populated = await contract.getFunction(method).populateTransaction(...args);
     const receipt = await this._sendAndWait(connected, signerAddress, populated, maxFeePerGasWei);
     return receipt.hash;

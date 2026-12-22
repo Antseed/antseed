@@ -134,9 +134,10 @@ export interface ChannelChainState {
   closeRequestedAt: bigint
   /** The channels contract it was read on, if an exit there returns the reserve. */
   contract?: string
-  /** Time of the block this was read in, in seconds; absent on a chain without Multicall3. */
-  blockTime?: number
 }
+
+/** How long after its deadline a reserve may still show up here: the block read can be older than this clock (as in buyer-core's channel-reconcile). */
+export const RESERVE_LANDING_GRACE_SECS = 60 * 60
 
 /** A channel with one of these holds funds, and a buyer row with one is still in use. */
 export const OPEN_STATUSES: ReadonlySet<string> = new Set(['active', 'open', 'closing', 'withdrawable'])
@@ -147,7 +148,7 @@ export const OPEN_STATUSES: ReadonlySet<string> = new Set(['active', 'open', 'cl
  * configured per-channel maximum for a channel it has not touched since it
  * started. Where the chain answered, its status and locked deposit win.
  * Status 0 (no record yet, e.g. a reserve still landing) keeps the local row
- * until its reserve deadline passes: the reserve can no longer land then, so
+ * until an hour after its reserve deadline: the reserve can no longer land then, so
  * the row is 'expired' and holds nothing. A row the buyer retired is listed as
  * open while the chain holds its reserve.
  */
@@ -156,7 +157,7 @@ export function applyChannelChainState(channel: Channel, state: ChannelChainStat
   if (state.contract) channel = { ...channel, contract: state.contract }
   const retired = !OPEN_STATUSES.has(channel.status)
   if (state.status === 0) {
-    return !retired && deadline !== null && deadline > 0 && nowSeconds > deadline
+    return !retired && deadline !== null && deadline > 0 && nowSeconds > deadline + RESERVE_LANDING_GRACE_SECS
       ? { ...channel, status: 'expired', reserved: '0.000000', canCooperativeClose: false }
       : channel
   }

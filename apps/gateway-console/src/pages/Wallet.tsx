@@ -17,9 +17,10 @@ import { isOrgAdmin, isWorkspaceAdmin } from '../lib/nav'
 import { useLocation } from '../lib/router'
 import { channelsQuery, qk, useChain, useWallet } from '../lib/queries'
 import { useOperator } from '../lib/operator'
+import { useVisiblePolling } from '../lib/chain-polling'
 import { useNow } from '../lib/use-now'
 import {
-  channelAction, channelStatusLabel, channelStatusTone, cooperativeCloseError, formatFromChannels, formatReturns, isDepositPending, isEntireBalanceLocked, isOpenChannel, pendingSpend, unspent, walletUsdcMessage, withdrawableAt, withdrawableSummary,
+  canExitOnChain, channelAction, channelStatusLabel, channelStatusTone, cooperativeCloseError, formatFromChannels, formatReturns, isDepositPending, isEntireBalanceLocked, isOpenChannel, pendingSpend, unspent, walletUsdcMessage, withdrawableAt, withdrawableSummary,
 } from '../lib/channels'
 import { AddFunds } from '../wallet/AddFunds'
 import { DepositConfirmationPage, DepositsPanel } from '../wallet/Deposits'
@@ -93,7 +94,7 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
       actions={<Switch checked={all} onChange={setAll} label="Include closed" />}>
       {ready.count > 0 && (
         <Alert tone="warning" title={`${ready.count} channel${ready.count === 1 ? '' : 's'} ready to withdraw`}
-          action={<Button size="sm" onClick={() => open(rows.find((channel) => channel.status === 'withdrawable')!)}>Withdraw</Button>}>
+          action={<Button size="sm" onClick={() => open(rows.find((channel) => channelAction(channel, true) === 'withdraw')!)}>Withdraw</Button>}>
           Up to {formatUsd(ready.amount)} of unused reserve can return to the balance. The authorized wallet signs the withdrawal.
         </Alert>
       )}
@@ -105,7 +106,7 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
               const action = channelAction(channel, failed.has(channel.channelId) || !canCooperate)
               return [
                 action === 'cooperative' && { label: 'Close channel', onSelect: () => open(channel) },
-                (action === 'cooperative' || action === 'on-chain') && { label: 'Close on chain', onSelect: () => open(channel, true) },
+                (action === 'cooperative' || action === 'on-chain') && canExitOnChain(channel) && { label: 'Close on chain', onSelect: () => open(channel, true) },
                 action === 'withdraw' && { label: 'Withdraw reserve', onSelect: () => open(channel) },
               ]
             }}
@@ -174,7 +175,9 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
 }
 
 function BalancePanel({ wallet, workspaceId, onWithdraw }: { wallet: WalletInfo; workspaceId: string; onWithdraw: () => void }) {
-  const channels = useOpenChannels(workspaceId)
+  const channels = useOpenChannels(workspaceId, true, wallet.reserved)
+  // Either side can be the older one.
+  useVisiblePolling(qk.wallet(workspaceId))
   // Takes you to the channels and to the action: one open channel opens its menu (Close channel), several focus the first.
   // Scrolling alone looked like nothing happened when the table was already on screen.
   const showChannels = () => {

@@ -108,7 +108,7 @@ export function AddFunds({ wallet, chain, workspaceId }: { wallet: WalletInfo; c
   const [opening, setOpening] = useState<CardProvider | null>(null)
   const queryClient = useQueryClient()
   const toast = useToast()
-  const channels = useOpenChannels(workspaceId)
+  const channels = useOpenChannels(workspaceId, true, wallet.reserved)
   useDepositWatchHeartbeat(workspaceId)
   // Only events after the dialog opened count; an old "credited" is not news.
   const baseline = useRef(wallet.deposit.event?.seq ?? 0)
