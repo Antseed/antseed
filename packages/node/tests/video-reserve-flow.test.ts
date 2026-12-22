@@ -484,7 +484,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
 
   it('tops up and settles an agent seller\'s chats in full when each takes more model calls than the estimate before it covers', async () => {
     // Each chat takes three upstream calls of 1,000 output tokens: $0.30, estimated at $0.10 (one call's max_tokens).
-    const chunk = (delta: unknown, usage: unknown = null) => `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: null }], usage })}\n\n`;
+    const chunk = (choices: unknown[], usage: unknown = null) => `data: ${JSON.stringify({ choices, usage })}\n\n`;
     const callUsage = { prompt_tokens: 0, completion_tokens: 1000, total_tokens: 1000 };
     const toolCall = { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] };
     const agent = { name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge: [{ name: 'facts', description: 'Facts', content: 'Seeds.' }] };
@@ -496,7 +496,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
           handleRequestStream: async (call: SerializedHttpRequest, upstreamCallbacks: typeof callbacks) => {
             calls += 1;
             const start = { requestId: call.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' }, body: new Uint8Array(0) };
-            const body = Buffer.from(`${chunk(calls < 3 ? toolCall : { content: 'Seeds.' })}${chunk({}, callUsage)}data: [DONE]\n\n`);
+            const body = Buffer.from(`${chunk([{ index: 0, delta: calls < 3 ? toolCall : { content: 'Seeds.' }, finish_reason: calls < 3 ? 'tool_calls' : 'stop' }])}${chunk([], callUsage)}data: [DONE]\n\n`);
             upstreamCallbacks.onResponseStart(start);
             upstreamCallbacks.onResponseChunk({ requestId: call.requestId, data: body, done: false });
             upstreamCallbacks.onResponseChunk({ requestId: call.requestId, data: new Uint8Array(0), done: true });

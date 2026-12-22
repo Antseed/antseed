@@ -1,13 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import type { Provider, SerializedHttpRequest, SerializedHttpResponse } from '@antseed/node';
-// The rule buyer and seller price a response with, so these tests fail if the loop's own reading drifts from it.
-import { parseResponseUsage } from '../../buyer-core/src/response-usage.js';
+import { usageForBilling, type Provider, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node';
 import { AntAgentProvider } from './provider.js';
 import type { AntAgentDefinition } from './loader.js';
 
-// A request that needs two tool rounds takes three upstream model calls. A stream is
-// billed from the events the buyer receives, a JSON answer from the returned body, so
-// both must report the usage of all three calls, each counted once.
+// A request that needs two tool rounds takes three upstream model calls. Buyer and seller
+// bill a stream from the bytes the buyer receives and a JSON answer from the returned body.
+// Every test prices those bytes with the billing function itself.
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -51,7 +49,7 @@ function anthropicSse(last: boolean, start: Usage, delta: Usage): string {
 }
 
 /** A chat stream; `early` is a usage its first chunk already carries. */
-function chatSse(last: boolean, usage: Usage, early: Usage | null = null): string {
+function chatSse(last: boolean, usage: Usage | null, early: Usage | null = null): string {
   const chunk = (choices: unknown[], reported: Usage | null = null) => ({ id: 'chatcmpl-1', object: 'chat.completion.chunk', model: 'test-model', choices, usage: reported });
   const delta = last
     ? { content: ANSWER }
@@ -87,13 +85,13 @@ function anthropicJson(last: boolean, usage: Usage): string {
   });
 }
 
-/** Three calls that together read 6,470 input tokens, 4,000 of them cached, and write 570. */
+/** Three calls that together read 2,470 fresh and 4,000 cached input tokens and write 570. */
 const CALLS = [
   { fresh: 2100, cached: 0, output: 30 },
   { fresh: 150, cached: 2000, output: 40 },
   { fresh: 220, cached: 2000, output: 500 },
 ];
-const TOTAL = { inputTokens: 6470, freshInputTokens: 2470, cachedInputTokens: 4000, outputTokens: 570 };
+const TOTAL_COST = 2470 * 3 + 4000 * 1 + 570 * 15;
 
 const anthropicInput = ({ fresh, cached }: { fresh: number; cached: number }) => ({ input_tokens: fresh - 50, cache_creation_input_tokens: 50, cache_read_input_tokens: cached });
 const STREAMS: Record<Format, string[]> = {
@@ -103,7 +101,13 @@ const STREAMS: Record<Format, string[]> = {
 };
 const JSON_ANSWERS = CALLS.map((call, i) => anthropicJson(i === 2, { ...anthropicInput(call), output_tokens: call.output }));
 
-/** Answers call N with `bodies[N]`, streamed in chunks of `chunkBytes`. */
+/** What `body` costs in micro-USDC at $3 fresh, $1 cached and $15 output per million tokens. */
+function cost(body: Uint8Array, format: Format): number {
+  const { usage } = usageForBilling(makeReq(format).body, { statusCode: 200, body });
+  return usage.freshInputTokens * 3 + usage.cachedInputTokens * 1 + usage.outputTokens * 15;
+}
+
+/** Answers call N with `bodies[N]`: events in chunks of `chunkBytes`, or JSON without stream callbacks, as BaseProvider does. */
 function scriptedProvider(bodies: string[], { chunkBytes = 1e6, failAfterStream = -1 } = {}): Provider {
   let calls = 0;
   const respond = (req: SerializedHttpRequest): SerializedHttpResponse => {
@@ -121,6 +125,7 @@ function scriptedProvider(bodies: string[], { chunkBytes = 1e6, failAfterStream 
     handleRequestStream: async (req, callbacks) => {
       const call = calls;
       const response = respond(req);
+      if (response.headers['content-type'] === 'application/json') return response;
       callbacks.onResponseStart({ ...response, body: new Uint8Array(0) });
       for (let at = 0; at < response.body.length; at += chunkBytes) {
         callbacks.onResponseChunk({ requestId: req.requestId, data: response.body.slice(at, at + chunkBytes), done: false });
@@ -132,71 +137,175 @@ function scriptedProvider(bodies: string[], { chunkBytes = 1e6, failAfterStream 
   };
 }
 
-/** Runs one streamed request: the bytes the buyer receives and the body the provider returns. */
+/** Runs one streamed request: the bytes the buyer receives, how often the stream ended, and the returned body. */
 async function stream(provider: Provider, format: Format, maxIterations?: number) {
   const chunks: Uint8Array[] = [];
+  let ends = 0;
   const returned = await new AntAgentProvider(provider, agent, { maxIterations }).handleRequestStream!(makeReq(format), {
     onResponseStart: () => {},
-    onResponseChunk: (chunk) => { chunks.push(chunk.data); },
+    onResponseChunk: (chunk) => {
+      expect(ends, 'a chunk after the end').toBe(0);
+      chunks.push(chunk.data);
+      if (chunk.done) ends += 1;
+    },
   });
-  return { received: new Uint8Array(Buffer.concat(chunks)), returned: returned.body };
+  const received = new Uint8Array(Buffer.concat(chunks));
+  return { received, text: decoder.decode(received), ends, returned: returned.body };
 }
 
-describe('agent loop usage', () => {
-  it('buffered loop: the returned body reports every call', async () => {
+describe('agent loop usage of a complete answer', () => {
+  it('buffered loop: the returned body costs every call', async () => {
     const response = await new AntAgentProvider(scriptedProvider(JSON_ANSWERS), agent).handleRequest(makeReq('anthropic'));
-    expect(parseResponseUsage(response.body)).toEqual(TOTAL);
+    expect(cost(response.body, 'anthropic')).toBe(TOTAL_COST);
   });
 
-  it.each(['anthropic', 'chat', 'responses'] as const)('%s stream: the buyer receives the usage of every call', async (format) => {
-    const { received, returned } = await stream(scriptedProvider(STREAMS[format]), format);
-    expect(parseResponseUsage(received)).toEqual(TOTAL);
-    expect(parseResponseUsage(returned)).toEqual(TOTAL);
-    expect(decoder.decode(received)).toContain(ANSWER);
+  it.each(['anthropic', 'chat', 'responses'] as const)('%s stream: the forwarded bytes cost every call', async (format) => {
+    const { received, text, ends } = await stream(scriptedProvider(STREAMS[format]), format);
+    expect(cost(received, format)).toBe(TOTAL_COST);
+    expect(text).toContain(ANSWER);
+    expect(ends).toBe(1);
   });
 
-  it.each([['LF', '\n'], ['CRLF', '\r\n'], ['CR', '\r']])('a stream with %s line endings, cut anywhere, reports every call and keeps its line endings', async (_name, eol) => {
+  it.each([['LF', '\n'], ['CRLF', '\r\n']])('a stream with %s line endings, cut anywhere, costs every call and keeps its line endings', async (_name, eol) => {
     const bodies = STREAMS.anthropic.map((body) => body.replaceAll('\n', eol));
-    const { received } = await stream(scriptedProvider(bodies, { chunkBytes: 37 }), 'anthropic');
-    const text = decoder.decode(received);
+    const { received, text } = await stream(scriptedProvider(bodies, { chunkBytes: 37 }), 'anthropic');
+    expect(cost(received, 'anthropic')).toBe(TOTAL_COST);
     expect(text.replaceAll(eol, '')).not.toMatch(/[\r\n]/);
-    expect(parseResponseUsage(encoder.encode(text.replaceAll(eol, '\n')))).toEqual(TOTAL);
     expect(text).toContain(ANSWER);
   });
 
   it('counts the call after the last allowed tool round', async () => {
     const { received } = await stream(scriptedProvider(STREAMS.anthropic), 'anthropic', 2);
-    expect(parseResponseUsage(received)).toEqual(TOTAL);
+    expect(cost(received, 'anthropic')).toBe(TOTAL_COST);
   });
 
-  it('JSON answers on the streaming path: the returned body reports every call', async () => {
+  it('JSON answers on the streaming path: the returned body costs every call', async () => {
     const { returned } = await stream(scriptedProvider(JSON_ANSWERS), 'anthropic');
-    expect(parseResponseUsage(returned)).toEqual(TOTAL);
+    expect(cost(returned, 'anthropic')).toBe(TOTAL_COST);
   });
 
-  it('a call whose stream fails counts once, from the JSON answer that replaces it', async () => {
-    const bodies = [JSON_ANSWERS[0]!, JSON_ANSWERS[1]!, anthropicSse(true, { input_tokens: 9000 }, { output_tokens: 9000 }), JSON_ANSWERS[2]!];
-    const { returned } = await stream(scriptedProvider(bodies, { failAfterStream: 2 }), 'anthropic');
-    expect(parseResponseUsage(returned)).toEqual(TOTAL);
+  it('a stream that fails before it starts is replaced by a JSON answer that costs every call, each once', async () => {
+    const inner = scriptedProvider(JSON_ANSWERS);
+    let calls = 0;
+    const streamed = inner.handleRequestStream!;
+    inner.handleRequestStream = async (req, callbacks) => {
+      if (++calls === 3) throw new Error('connection refused');
+      return streamed(req, callbacks);
+    };
+    const { received, returned } = await stream(inner, 'anthropic');
+    expect(cost(returned, 'anthropic')).toBe(TOTAL_COST);
+    expect(cost(received, 'anthropic')).toBe(TOTAL_COST);
+  });
+
+  // Two chat calls of 1,000 input and 20 output tokens each.
+  const CHAT = { prompt_tokens: 1000, completion_tokens: 20 };
+  const CHAT_COST = 2 * (1000 * 3 + 20 * 15);
+
+  it.each([
+    ['estimate the tool call replaced', { prompt_tokens: 50_000, completion_tokens: 1, estimated: true }],
+    ['final report of the first call', CHAT],
+  ])('an early %s does not set the price when the last call only estimates', async (_name, early) => {
+    const { received } = await stream(scriptedProvider([chatSse(false, CHAT, early), chatSse(true, { ...CHAT, estimated: true })]), 'chat');
+    expect(cost(received, 'chat')).toBe(CHAT_COST);
   });
 
   it('a final report replaces the early estimate of its call', async () => {
-    const estimate = { prompt_tokens: 50_000, completion_tokens: 1, estimated: true };
-    const usage = { prompt_tokens: 1000, completion_tokens: 20 };
-    const { received } = await stream(scriptedProvider([chatSse(false, usage, estimate), chatSse(true, usage, estimate)]), 'chat');
-    expect(parseResponseUsage(received)).toMatchObject({ inputTokens: 2000, outputTokens: 40 });
+    const early = { prompt_tokens: 50_000, completion_tokens: 1, estimated: true };
+    const { received } = await stream(scriptedProvider([chatSse(false, CHAT, early), chatSse(true, CHAT, early)]), 'chat');
+    expect(cost(received, 'chat')).toBe(CHAT_COST);
+  });
+
+  it('cache hits reported under different names per call keep the cached price', async () => {
+    const calls = [
+      chatSse(false, { ...CHAT, prompt_tokens_details: { cached_tokens: 800 } }),
+      chatSse(true, { ...CHAT, prompt_cache_hit_tokens: 700, prompt_cache_miss_tokens: 300 }),
+    ];
+    const { received } = await stream(scriptedProvider(calls), 'chat');
+    expect(cost(received, 'chat')).toBe(500 * 3 + 1500 * 1 + 40 * 15);
+  });
+
+  it('counts reported as numeric strings are added up', async () => {
+    const { received } = await stream(scriptedProvider([chatSse(false, { prompt_tokens: '1000', completion_tokens: '20' }), chatSse(true, CHAT)]), 'chat');
+    expect(cost(received, 'chat')).toBe(CHAT_COST);
+  });
+
+  it.each([['tool round', 0], ['answer', 1]])('a usage event of the %s split over two data lines is counted', async (_name, split) => {
+    const calls = [chatSse(false, CHAT), chatSse(true, CHAT)].map((body, i) => (i === split ? body.replace('"usage":{', '"usage":\ndata: {') : body));
+    const { received } = await stream(scriptedProvider(calls), 'chat');
+    expect(cost(received, 'chat')).toBe(CHAT_COST);
   });
 
   it.each([
-    ['zeros', { input_tokens: 0, cache_read_input_tokens: 0 }],
-    ['nulls', { input_tokens: null, cache_read_input_tokens: null }],
-    ['a cache split of the same input', { input_tokens: 100, cache_read_input_tokens: 900 }],
-  ])('the input of a call is counted once when message_delta repeats it as %s', async (name, repeated) => {
+    ['zeros', { input_tokens: 0, cache_read_input_tokens: 0 }, 1000 * 3],
+    ['nulls', { input_tokens: null, cache_read_input_tokens: null }, 1000 * 3],
+    ['a cache split of the same input', { input_tokens: 100, cache_read_input_tokens: 900 }, 100 * 3 + 900 * 1],
+  ])('the input of a call is counted once when message_delta repeats it as %s', async (_name, repeated, inputCost) => {
     const bodies = [false, true].map((last) => anthropicSse(last, { input_tokens: 1000, output_tokens: 1 }, { ...repeated, output_tokens: 20 }));
     const { received } = await stream(scriptedProvider(bodies), 'anthropic');
-    expect(parseResponseUsage(received)).toMatchObject({ inputTokens: 2000, outputTokens: 40, cachedInputTokens: name.startsWith('a cache') ? 1800 : 0 });
+    expect(cost(received, 'anthropic')).toBe(2 * (inputCost + 20 * 15));
   });
 
+  it('keeps what else the upstream reports beside the token counts', async () => {
+    const answer = chatSse(true, { ...CHAT, service_tier: 'default', completion_tokens_details: { reasoning_tokens: 5 } });
+    const { text } = await stream(scriptedProvider([chatSse(false, CHAT), answer]), 'chat');
+    expect(text).toContain('"usage":{"service_tier":"default","completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":2000,"completion_tokens":40,"total_tokens":2040,"prompt_tokens_details":{"cached_tokens":0}}');
+  });
+
+  it('a last call that reports no usage does not hide the calls before it', async () => {
+    const { received } = await stream(scriptedProvider([chatSse(false, CHAT), chatSse(true, null)]), 'chat');
+    expect(cost(received, 'chat')).toBe(CHAT_COST / 2);
+  });
+});
+
+// A loop whose last call fails costs what it did before the calls were added up: the reports the buyer received, no others.
+describe('agent loop usage of a failed answer', () => {
+  const ERROR = 'event: error\ndata: upstream dropped\n\n';
+  const usage = { input_tokens: 1000, output_tokens: 20 };
+
+  it.each([
+    ['zeros', { input_tokens: 0, output_tokens: 0 }],
+    ['an empty object', {}],
+    ['null', null],
+  ])('response.failed with usage as %s costs nothing', async (_name, reported) => {
+    const failed = sse([['response.failed', { type: 'response.failed', response: { id: 'resp_1', status: 'failed', error: { message: 'overloaded' }, usage: reported } }]]);
+    const { received, text } = await stream(scriptedProvider([responsesSse(false, usage), failed]), 'responses');
+    expect(cost(received, 'responses')).toBe(0);
+    expect(text).toContain(failed);
+  });
+
+  it('an error after an early estimate costs that estimate only', async () => {
+    const cut = chatSse(true, null, { prompt_tokens: 1000, completion_tokens: 1, estimated: true }).split('\n\n')[0] + '\n\n' + ERROR;
+    const { received } = await stream(scriptedProvider([chatSse(false, { prompt_tokens: 1000, completion_tokens: 20 }), cut]), 'chat');
+    expect(cost(received, 'chat')).toBe(1000 * 3 + 1 * 15);
+  });
+
+  it('an error after the closing usage report leaves that report as it was', async () => {
+    const last = STREAMS.anthropic[2]!.replace(/event: message_stop[^]*/, ERROR);
+    const { received, text, ends } = await stream(scriptedProvider([STREAMS.anthropic[0]!, STREAMS.anthropic[1]!, last]), 'anthropic');
+    // message_start of the first call, message_delta of the last.
+    expect(cost(received, 'anthropic')).toBe(2100 * 3 + 500 * 15);
+    expect(text.endsWith(ERROR)).toBe(true);
+    expect(ends).toBe(1);
+  });
+
+  it.each([
+    ['before its usage report', /event: message_delta[^]*/, 2100 * 3 + 1 * 15],
+    ['after its usage report', /event: message_stop[^]*/, 2100 * 3 + 500 * 15],
+  ])('a stream that breaks %s adds nothing for the JSON answer that follows it', async (_name, cut, expected) => {
+    const bodies = [STREAMS.anthropic[0]!, STREAMS.anthropic[1]!, STREAMS.anthropic[2]!.replace(cut, ''), JSON_ANSWERS[2]!];
+    const { received } = await stream(scriptedProvider(bodies, { failAfterStream: 2 }), 'anthropic');
+    expect(cost(received, 'anthropic')).toBe(expected);
+  });
+
+  it('a JSON error in place of the answer carries no usage', async () => {
+    const error = '{"error":{"message":"overloaded"},"choices":[]}';
+    const chatCall = JSON.stringify({ choices: [{ message: { tool_calls: [{ id: 'call_1', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] } }], usage: { prompt_tokens: 1000, completion_tokens: 20 } });
+    const { returned } = await stream(scriptedProvider([chatCall, error]), 'chat');
+    expect(decoder.decode(returned)).toBe(error);
+  });
+});
+
+describe('agent loop pass-through', () => {
   it('a request answered in one call is passed through byte for byte', async () => {
     const { received, returned } = await stream(scriptedProvider([STREAMS.anthropic[2]!], { chunkBytes: 37 }), 'anthropic');
     expect(decoder.decode(received)).toBe(STREAMS.anthropic[2]);

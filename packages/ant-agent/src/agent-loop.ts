@@ -20,7 +20,7 @@ import {
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
 import { parseSSEResponse } from './sse-parser.js';
 import { TOOL_PREFIX } from './tools.js';
-import { LoopUsage } from './usage.js';
+import { AnswerEnd, LoopUsage } from './usage.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -225,7 +225,7 @@ export async function runAgentLoop(
   let { body } = prepared;
   const format = detectRequestFormat(req.path);
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
-  const usage = new LoopUsage();
+  const usage = new LoopUsage(format);
 
   // Force non-streaming for the buffered loop
   delete body.stream;
@@ -250,9 +250,9 @@ export async function runAgentLoop(
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
       const cleaned = stripInternalToolCalls(responseBody, format);
-      return usage.total({ ...response, body: encoder.encode(JSON.stringify(cleaned)) });
+      return usage.finish(augReq.body, { ...response, body: encoder.encode(JSON.stringify(cleaned)) });
     }
-    usage.finishCall(response.body);
+    usage.add(augReq.body, response);
 
     debugLog(`${reqTag}: executing ${action.internalCalls.length} tool(s): ${action.internalCalls.map(c => c.name).join(', ')}`);
     const results = await executeTools(action.internalCalls, agent.tools);
@@ -270,7 +270,7 @@ export async function runAgentLoop(
   try {
     const responseBody = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
     const cleaned = stripInternalToolCalls(responseBody, format);
-    return usage.total({ ...response, body: encoder.encode(JSON.stringify(cleaned)) });
+    return usage.finish(finalReq.body, { ...response, body: encoder.encode(JSON.stringify(cleaned)) });
   } catch {
     return response;
   }
@@ -296,7 +296,7 @@ export async function runAgentLoopStream(
   let { body } = prepared;
   const format = detectRequestFormat(req.path);
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
-  const usage = new LoopUsage();
+  const usage = new LoopUsage(format);
   let headersSent = false;
   let messageStartSent = false;
 
@@ -316,9 +316,9 @@ export async function runAgentLoopStream(
     let streamResponse: SerializedHttpResponse;
     let suppressingChunks = false;
     const eventBuffer = createSseEventBuffer();
+    const end = new AnswerEnd(req.requestId, callbacks, format, usage.calls > 0);
     const forwardEvent = (event: string): void => {
       if (suppressingChunks) return;
-      const data = usage.addTo(event);
       if (eventHasInternalToolCall(event, format)) {
         suppressingChunks = true;
         return;
@@ -332,7 +332,7 @@ export async function runAgentLoopStream(
         if (messageStartSent) return;
         messageStartSent = true;
       }
-      callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(data), done: false });
+      end.event(event);
     };
     try {
       streamResponse = await inner.handleRequestStream!(augReq, {
@@ -346,13 +346,14 @@ export async function runAgentLoopStream(
           // Once suppression starts, drop everything of this iteration, including the provider's done chunk.
           if (suppressingChunks) return;
           forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (c) => {
-            if (!suppressingChunks) callbacks.onResponseChunk(c);
+            if (!suppressingChunks) end.marker(c);
           });
         },
       });
     } catch (err) {
       // If streaming fails, try non-streaming fallback with tool call stripping
       debugLog(`${reqTag}: stream failed, falling back to non-streaming`);
+      end.release();
       const augReqNonStream: SerializedHttpRequest = {
         ...req,
         body: encoder.encode(JSON.stringify({ ...body, stream: false })),
@@ -364,7 +365,8 @@ export async function runAgentLoopStream(
         const cleaned = stripInternalToolCalls(parsed, format);
         responseBody = encoder.encode(JSON.stringify(cleaned));
       } catch { /* non-JSON — use as-is */ }
-      const cleanedResponse = usage.total({ ...response, body: responseBody });
+      // Once a stream has started, its bytes set the price, and JSON after them can't replace what they report.
+      const cleanedResponse = headersSent ? { ...response, body: responseBody } : usage.finish(augReqNonStream.body, { ...response, body: responseBody });
       if (!headersSent) {
         callbacks.onResponseStart(cleanedResponse);
         headersSent = true;
@@ -379,7 +381,7 @@ export async function runAgentLoopStream(
       responseBody = parseSSEResponse(streamResponse.body, format);
     } catch {
       // Can't parse — treat as done
-      return usage.total(streamResponse);
+      return usage.finish(augReq.body, streamResponse, end);
     }
 
     const action = inspectResponse(responseBody, format);
@@ -390,9 +392,10 @@ export async function runAgentLoopStream(
         callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
       }
       debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls)`);
-      return usage.total(streamResponse);
+      return usage.finish(augReq.body, streamResponse, end);
     }
-    usage.finishCall(streamResponse.body);
+    end.release();
+    usage.add(augReq.body, streamResponse);
 
     // Internal tool calls found — execute them
     debugLog(`${reqTag}: stream iteration ${i + 1} — executing ${action.internalCalls.length} tool(s): ${action.internalCalls.map(c => c.name).join(', ')}`);
@@ -413,21 +416,22 @@ export async function runAgentLoopStream(
     body: encoder.encode(JSON.stringify({ ...body, stream: true })),
   };
   const finalEventBuffer = createSseEventBuffer();
+  const end = new AnswerEnd(req.requestId, callbacks, format, usage.calls > 0);
   const forwardFinalEvent = (event: string): void => {
-    const data = usage.addTo(event);
     if (format === 'anthropic' && messageStartSent && eventHasMessageStart(event)) return;
     // Responses API: suppress response.created if we already sent one
     if (format === 'openai-responses' && messageStartSent && eventHasResponseCreated(event)) return;
-    callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(data), done: false });
+    end.event(event);
   };
-  return usage.total(await inner.handleRequestStream!(finalReq, {
+  const response = await inner.handleRequestStream!(finalReq, {
     onResponseStart: (res) => {
       if (!headersSent) {
         callbacks.onResponseStart(res);
       }
     },
     onResponseChunk: (chunk) => {
-      forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { callbacks.onResponseChunk(c); });
+      forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { end.marker(c); });
     },
-  }));
+  });
+  return usage.finish(finalReq.body, response, end);
 }
