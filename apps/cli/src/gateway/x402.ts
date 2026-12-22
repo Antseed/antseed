@@ -12,6 +12,8 @@ export const PAYMENT_SIGNATURE_HEADER = 'payment-signature'
 export const PAYMENT_RESPONSE_HEADER = 'payment-response'
 
 const DEFAULT_MAX_TIMEOUT_SECONDS = 300
+/** Failures of a settlement that leave open whether the payment settled. */
+const UNKNOWN_OUTCOMES = new Set(['settlement_pending', 'unexpected_settle_error'])
 
 export interface X402Asset {
   /** CAIP-2 network id, e.g. `eip155:8453` for Base. */
@@ -196,16 +198,37 @@ export interface FacilitatorOptions {
   fetchImpl?: typeof fetch
 }
 
-/** Client for the standard facilitator `/verify` and `/settle` endpoints. */
+/** Client for the standard facilitator `/verify`, `/settle` and `/supported` endpoints. */
 export class X402Facilitator {
   constructor(private readonly _options: FacilitatorOptions) {}
 
   async verify(payment: PaymentPayload<unknown>, requirements: PaymentRequirements): Promise<{ isValid: boolean; invalidReason?: string }> {
-    return this._post('verify', payment, requirements) as Promise<{ isValid: boolean; invalidReason?: string }>
+    return (await this._post('verify', payment, requirements)).body as { isValid: boolean; invalidReason?: string }
+  }
+
+  /** Like `verify`, but throws when the answer leaves open whether the payment is valid. */
+  async verifyOrThrow(payment: PaymentPayload<unknown>, requirements: PaymentRequirements): Promise<{ isValid: boolean; invalidReason?: string }> {
+    const { status, body } = await this._post('verify', payment, requirements)
+    const answer = body as { isValid: boolean; invalidReason?: string }
+    if (typeof answer.isValid === 'boolean') return answer
+    // A payment that the facilitator cannot read is no better the next time.
+    if (status === 400) return { isValid: false, invalidReason: 'invalid_payload' }
+    throw new Error(`Facilitator /verify answered ${status}: no outcome`)
   }
 
   async settle(payment: PaymentPayload<unknown>, requirements: PaymentRequirements): Promise<SettlementResponse> {
-    return this._post('settle', payment, requirements) as Promise<SettlementResponse>
+    return (await this._post('settle', payment, requirements)).body as SettlementResponse
+  }
+
+  /** Like `settle`, but throws when the answer leaves open whether the payment settled. */
+  async settleOrThrow(payment: PaymentPayload<unknown>, requirements: PaymentRequirements): Promise<SettlementResponse> {
+    const { status, body } = await this._post('settle', payment, requirements)
+    const answer = body as SettlementResponse
+    const { success, transaction, errorReason } = answer
+    const settled = success === true && transaction
+    const refused = success === false && errorReason && !UNKNOWN_OUTCOMES.has(errorReason)
+    if (status === 429 || status >= 500 || !(settled || refused)) throw new Error(`Facilitator /settle answered ${status}: ${errorReason || 'no outcome'}`)
+    return answer
   }
 
   /** What the facilitator adds to `exact` payment requirements on `network`. */
@@ -217,11 +240,11 @@ export class X402Facilitator {
     return kind.extra ?? {}
   }
 
-  private async _post(path: 'verify' | 'settle', payment: PaymentPayload<unknown>, requirements: PaymentRequirements): Promise<unknown> {
+  private async _post(path: 'verify' | 'settle', payment: PaymentPayload<unknown>, requirements: PaymentRequirements): Promise<{ status: number; body: object }> {
     const response = await this._request(path, { x402Version: X402_VERSION, paymentPayload: payment, paymentRequirements: requirements })
     const body = await response.json().catch(() => null)
     if (!body || typeof body !== 'object') throw new Error(`Facilitator /${path} answered ${response.status} without a JSON body`)
-    return body
+    return { status: response.status, body }
   }
 
   private _request(path: 'supported' | 'verify' | 'settle', body?: object): Promise<Response> {

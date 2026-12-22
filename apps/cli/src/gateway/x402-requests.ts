@@ -131,8 +131,7 @@ export class X402Requests {
     if (this._checks >= MAX_CHECKS) throw new Error('too many payments are being checked')
     this._checks += 1
     try {
-      const { isValid, invalidReason } = await this._facilitator.verify(payload, requirements)
-      if (typeof isValid !== 'boolean') throw new Error('the facilitator did not check the payment')
+      const { isValid, invalidReason } = await this._facilitator.verifyOrThrow(payload, requirements)
       return isValid ? null : invalidReason ?? 'invalid_payload'
     } finally {
       this._checks -= 1
@@ -167,12 +166,14 @@ export class X402Requests {
     if (known?.state === 'settled') return known.receipt
     if (known?.state === 'used') return { ...known.receipt, ...DUPLICATE }
     if (!known) this._store.addRequestPayment(id)
-    const answer = await this._facilitator.settle(decodeHeaderJson<PaymentPayload<unknown>>(signature)!, requirements)
-    if (typeof answer.success !== 'boolean' || answer.errorReason === 'settlement_pending') throw new Error(answer.errorReason ?? 'the facilitator gave no outcome')
+    const answer = await this._facilitator.settleOrThrow(decodeHeaderJson<PaymentPayload<unknown>>(signature)!, requirements)
     // `known`: this gateway sent the payment before, and the facilitator's answer got lost.
-    if (answer.success || (known && answer.errorReason === ALREADY_SETTLED)) {
+    if (answer.success || (known && answer.transaction && answer.errorReason === ALREADY_SETTLED)) {
       const receipt = { ...answer, success: true, errorReason: undefined }
       if (this._store.settleRequestPayment(id, receipt)) return receipt
+    } else if (known) {
+      // It may have settled then: the ledger refuses a payment that it has executed.
+      throw new Error(`a payment sent before is refused now: ${answer.errorReason}`)
     }
     this._store.deleteRequestPayment(id)
     return answer.success ? { ...answer, ...DUPLICATE } : answer

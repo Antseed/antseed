@@ -8,6 +8,7 @@ import { test, type TestContext } from 'node:test'
 import { GatewayAccounting } from './accounting.js'
 import { tempDataDir } from './console-api/test-support.js'
 import { GatewayServer } from './server.js'
+import type { SpendFeedState } from './spend-feed.js'
 import { GatewayStore } from './store.js'
 import { StreamResumeStore } from './stream-resume.js'
 import { X402Requests, readX402Requests } from './x402-requests.js'
@@ -37,8 +38,11 @@ async function sell(t: TestContext, daily: number | null = null) {
   const { dir, store, cleanup } = tempDataDir()
   const { key, secret } = store.createKey({ label: 'Sold requests', buyerIdentity: 'team-a', limits: { daily, monthly: null, total: null }, expiresAt: null })
   const paid = new Set<string>()
-  const answers: Record<'buyer' | 'verify' | 'settle', Answer> = {
-    buyer: (res) => json(res, 200, { ok: true }),
+  const capabilities = ['free-only-routing']
+  const answers: Record<'buyer' | 'supported' | 'verify' | 'settle', Answer> = {
+    // The gateway also asks its buyer what it can do.
+    buyer: (res) => json(res, 200, { capabilities, choices: [{ message: { role: 'assistant', content: 'Hello' }, finish_reason: 'stop' }] }),
+    supported: (res) => json(res, 200, { kinds: [{ x402Version: 2, scheme: 'exact', network: 'canton:mainnet', extra: { ...FEE, carriages: ['inline'] } }] }),
     verify: (res) => json(res, 200, { isValid: true }),
     // Like the Canton ledger, it settles a payment once.
     settle: (res, _req, body) => {
@@ -48,8 +52,10 @@ async function sell(t: TestContext, daily: number | null = null) {
     },
   }
   const alerted: string[] = []
-  const served: http.IncomingMessage[] = []
-  const settled: Array<{ paymentRequirements: object }> = []
+  const logged: string[] = []
+  const served: Array<{ path: string; headers: http.IncomingHttpHeaders; body: string }> = []
+  const settled: Array<{ paymentPayload: { payload: { hash: string } }; paymentRequirements: object }> = []
+  const spendFeed: { state: SpendFeedState; refreshed?: Promise<void> } = { state: 'reporting' }
   const listen = async (answer: Answer): Promise<http.Server> => {
     const server = http.createServer(async (req, res) => {
       const chunks: Buffer[] = []
@@ -61,32 +67,33 @@ async function sell(t: TestContext, daily: number | null = null) {
   }
   const portOf = (server: http.Server): number => (server.address() as AddressInfo).port
   const buyer = await listen((res, req, body) => {
-    served.push(req)
+    if (req.method === 'POST') served.push({ path: req.url!, headers: req.headers, body })
     answers.buyer(res, req, body)
   })
   const facilitator = await listen((res, req, body) => {
-    if (req.url === '/supported') return json(res, 200, { kinds: [{ x402Version: 2, scheme: 'exact', network: 'canton:mainnet', extra: { ...FEE, carriages: ['inline'] } }] })
-    if (req.url === '/verify') return answers.verify(res, req, body)
-    settled.push(JSON.parse(body))
-    answers.settle(res, req, body)
+    if (req.url === '/settle') settled.push(JSON.parse(body))
+    answers[req.url!.slice(1) as 'supported' | 'verify' | 'settle'](res, req, body)
   })
   const file = join(dir, 'x402-requests.json')
   writeFileSync(file, JSON.stringify({ ...FILE, keyId: key.id, facilitator: `http://127.0.0.1:${portOf(facilitator)}` }))
   let port = 0
   const start = async () => {
     const store = new GatewayStore(dir)
-    const accounting = new GatewayAccounting(store, { holdUsdc: 300_000, settleGraceMs: 50 })
+    const accounting = new GatewayAccounting(store, { holdUsdc: 300_000 })
     const gateway = new GatewayServer({
       store,
       accounting,
       buyerPort: portOf(buyer),
       identityAddress: async () => null,
-      spendFeedState: () => 'reporting',
-      refreshSpendFeed: async () => {},
+      controlSecret: 'secret',
+      buyerHasCapability: (capability) => capabilities.includes(capability),
+      spendFeedState: () => spendFeed.state,
+      refreshSpendFeed: async () => spendFeed.refreshed,
       alerts: { limitRefused: () => {}, outOfCredits: ({ id }) => alerted.push(id) },
       streamResume: new StreamResumeStore({ dir: join(dir, 'stream-resume') }),
       x402Requests: new X402Requests(readX402Requests(file), store),
       shutdownDrainMs: 50,
+      onLog: (message) => logged.push(message),
     })
     port = await gateway.start()
     return async () => {
@@ -109,10 +116,10 @@ async function sell(t: TestContext, daily: number | null = null) {
     cleanup()
   })
   /** Sends a request without a key. `payment` names the transaction that its PAYMENT-SIGNATURE of over 16 KiB carries. */
-  const open = (payment: string | null, body: object = {}, headers: http.OutgoingHttpHeaders = {}): http.ClientRequest => {
+  const open = (payment: string | null, body: object | string | Buffer = {}, headers: http.OutgoingHttpHeaders = {}): http.ClientRequest => {
     const signature = payment && encodeHeaderJson({ x402Version: 2, payload: { hash: payment, transaction: 'x'.repeat(12 * 1024) } })
-    const req = http.request({ port, path: '/v1/chat/completions', method: 'POST', headers: { 'content-type': 'application/json', ...(signature ? { 'payment-signature': signature } : {}), ...headers } })
-    req.end(JSON.stringify({ model: 'deepseek-v4-flash', messages: [{ role: 'user', content: 'Hello' }], max_tokens: 500, ...body }))
+    const req = http.request({ port, path: '/v1/chat/completions?beta=true', method: 'POST', headers: { 'content-type': 'application/json', ...(signature ? { 'payment-signature': signature } : {}), ...headers } })
+    req.end(typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify({ model: 'deepseek-v4-flash', messages: [{ role: 'user', content: 'Hello' }], max_tokens: 500, ...body }))
     return req
   }
   const ask = async (...args: Parameters<typeof open>) => {
@@ -120,9 +127,17 @@ async function sell(t: TestContext, daily: number | null = null) {
     const chunks: Buffer[] = []
     for await (const chunk of res) chunks.push(chunk as Buffer)
     const header = <T>(name: string): T | null => decodeHeaderJson<T>(String(res.headers[name] ?? ''))
-    return { status: res.statusCode, error: JSON.parse(Buffer.concat(chunks).toString('utf8')).error, required: header<PaymentRequired>('payment-required'), receipt: header<SettlementResponse>('payment-response') }
+    return { status: res.statusCode, headers: res.headers, error: JSON.parse(Buffer.concat(chunks).toString('utf8')).error, required: header<PaymentRequired>('payment-required'), receipt: header<SettlementResponse>('payment-response') }
   }
-  return { store, key, secret, paid, answers, alerted, served, settled, restart, open, ask }
+  /** Keeps the next answer of a server back; resolves to the function that sends it. */
+  const holdBack = (step: keyof typeof answers) => new Promise<() => void>((resolve) => {
+    const answer = answers[step]
+    answers[step] = (...args) => {
+      answers[step] = answer
+      resolve(() => answer(...args))
+    }
+  })
+  return { store, key, secret, paid, capabilities, answers, buyerServer: buyer, alerted, logged, served, settled, spendFeed, restart, open, ask, holdBack }
 }
 
 test('a request without an API key is answered once its payment on Canton settles', async (t) => {
@@ -140,8 +155,13 @@ test('a request without an API key is answered once its payment on Canton settle
     extra: { assetTransferMethod: 'transfer-factory', paymentFlow: 'upfront', ...FEE, instrumentId: FILE.token, executeBeforeSeconds: 120 },
   }])
   assert.equal((await ask(null, {}, { 'payment-signature': 'not a payment' })).required!.error, 'invalid_payload')
-  answers.verify = (res) => json(res, 200, { isValid: false, invalidReason: 'invalid_exact_canton_signature' })
-  assert.equal((await ask('tx-1')).required!.error, 'invalid_exact_canton_signature')
+  for (const [status, answer, error] of [
+    [200, { isValid: false, invalidReason: 'invalid_exact_canton_signature' }, 'invalid_exact_canton_signature'],
+    [400, { error: 'paymentPayload.accepted is required' }, 'invalid_payload'],
+  ] as const) {
+    answers.verify = (res) => json(res, status, answer)
+    assert.equal((await ask('tx-1')).required!.error, error)
+  }
   answers.verify = verify
   assert.equal(settled.length, 0)
   assert.equal(served.length, 0)
@@ -150,12 +170,12 @@ test('a request without an API key is answered once its payment on Canton settle
   assert.equal(paid.status, 200)
   assert.deepEqual(paid.receipt, receiptOf('tx-1'))
   assert.deepEqual(settled[0]!.paymentRequirements, asked.required!.accepts[0])
-  assert.equal(served[0]!.headers['payment-signature'], undefined)
   assert.equal((await ask('tx-1')).status, 402)
   assert.equal(served.length, 1)
 
   // A request with a key does not pay, and one with a wrong key is still refused.
-  assert.equal((await ask(null, {}, { authorization: `Bearer ${secret}` })).status, 200)
+  assert.equal((await ask('tx-2', {}, { authorization: `Bearer ${secret}` })).status, 200)
+  assert.equal(served[1]!.headers['payment-signature'], undefined)
   assert.equal((await ask('tx-2', {}, { authorization: 'Bearer wrong' })).status, 401)
   assert.equal(settled.length, 1)
 })
@@ -233,33 +253,51 @@ test('a client that leaves before its request is sent keeps its payment, one tha
 test('a payment with an unknown outcome is answered 503, never 402', async (t) => {
   const { paid, answers, served, restart, ask } = await sell(t)
   const { verify, settle } = answers
-  const unknown = async () => {
-    const { status, error } = await ask('tx-1')
+  const unknown = async (payment: string) => {
+    const { status, error } = await ask(payment)
     assert.equal(status, 503)
     assert.equal(error.code, 'payment_unavailable')
   }
   answers.verify = (res) => json(res, 429, { error: 'rate limited' })
-  await unknown()
+  await unknown('tx-0')
   answers.verify = verify
-  for (const outcome of [{ success: false, errorReason: 'settlement_pending' }, { error: 'rate limited' }]) {
-    answers.settle = (res) => json(res, 503, outcome)
-    await unknown()
+
+  const refusal = { success: false, errorReason: 'invalid_exact_canton_insufficient_funds' }
+  const lost: Answer[] = [
+    (res) => json(res, 200, { success: false, errorReason: 'settlement_pending' }),
+    (res) => json(res, 200, { success: false, errorReason: 'unexpected_settle_error' }),
+    (res) => json(res, 200, { success: false, errorReason: null }),
+    (res) => json(res, 200, { success: true, transaction: '' }),
+    (res) => json(res, 400, { errorReason: 'rate_limited' }),
+    (res) => json(res, 429, refusal),
+    (res) => json(res, 500, refusal),
+    (res) => res.destroy(),
+  ]
+  for (const [index, answer] of lost.entries()) {
+    const payment = `tx-${index}`
+    // It settles all the same.
+    paid.add(payment)
+    answers.settle = answer
+    await unknown(payment)
+    // The ledger refuses a payment that it has executed, and a facilitator need not know why, or in which transaction.
+    for (const errorReason of ['invalid_exact_canton_execute_failed', 'invalid_exact_canton_payment_already_settled']) {
+      answers.settle = (res) => json(res, 200, { success: false, errorReason, transaction: '' })
+      await unknown(payment)
+    }
   }
-  // It settles, but the facilitator's answer gets lost, and by the next try it would not pass a check.
-  answers.settle = (res) => {
-    paid.add('tx-1')
-    res.destroy()
-  }
-  await unknown()
   assert.equal(served.length, 0)
+
   await restart()
   answers.settle = settle
+  // By now a payment would not pass a check.
   answers.verify = (res) => json(res, 200, { isValid: false, invalidReason: 'invalid_exact_canton_expired' })
-  const { status, receipt } = await ask('tx-1')
-  assert.equal(status, 200)
-  assert.deepEqual(receipt, receiptOf('tx-1'))
-  assert.equal((await ask('tx-1')).status, 402)
-  assert.equal(served.length, 1)
+  for (const index of lost.keys()) {
+    const { status, receipt } = await ask(`tx-${index}`)
+    assert.equal(status, 200)
+    assert.deepEqual(receipt, receiptOf(`tx-${index}`))
+    assert.equal((await ask(`tx-${index}`)).status, 402)
+  }
+  assert.equal(served.length, lost.length)
 })
 
 test('one ledger transaction buys one request, whatever header it comes in', async (t) => {
