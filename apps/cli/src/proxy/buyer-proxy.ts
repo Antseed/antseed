@@ -5894,8 +5894,9 @@ export class BuyerProxy {
       // own topic, which also picks up a seller that moved to a new address.
       const found = await this._node.findPeer(pinnedPeerId).catch(() => null)
       if (found) this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)])
-      // Not found: a seller known from before is still tried at its last known address.
-      if (this._cachedPeers.some((peer) => peer.peerId === pinnedPeerId)) {
+      // Not found: a seller the user picked is still tried at its last known address, if known. A router's
+      // pick is not: a connection error there would keep the request from its next recommendation.
+      if (found || (source === 'direct' && this._cachedPeers.some((peer) => peer.peerId === pinnedPeerId))) {
         discoveredPeers = this._cachedPeers
         ;({ candidatePeers: routingPeers, routePlanByPeerId: routingPlans } = selectPeers(discoveredPeers))
         pinnedDiscovered = true

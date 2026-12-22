@@ -1137,6 +1137,30 @@ test('ranked routing skips a recommendation that fails required verification', a
   assert.deepEqual(calls.requests.map(entry => entry.peer.peerId), [peers[1]!.peerId])
 })
 
+test('ranked routing moves on from a recommended seller that neither the refresh nor its own lookup finds', async () => {
+  const { proxy, peers, calls } = makeRankedRoutingFixture([])
+  const [offline, live] = peers as [PeerInfo, PeerInfo]
+  const node = (proxy as any)._node
+  const send = node.sendRequest
+  node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    const response = await send(peer, request)
+    if (peer.peerId === offline.peerId) throw new Error('connect ECONNREFUSED')
+    return response
+  }
+  const lookups: string[] = []
+  node.discoverPeers = async () => [live]
+  node.findPeer = async (peerId: string) => { lookups.push(peerId); return null }
+  // Route from the real, stale cache: it knows both sellers, and the first recommendation refreshes it.
+  delete (proxy as any)._getPeers
+  ;(proxy as any)._mergeStateFile = async () => true
+  ;(proxy as any)._cachedPeers = peers
+  ;(proxy as any)._cacheLastUpdatedAtMs = 0
+  const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [] } }))
+  assert.deepEqual(lookups, [offline.peerId])
+  assert.deepEqual(routedAttempts(calls.requests), [[live.peerId, 'model-b']])
+  assert.equal(response.statusCode, 200, response.body)
+})
+
 test('ranked routing can try another recommended model on the same peer with a new billing ID', async () => {
   const { proxy, calls } = makeRankedRoutingFixture([503, 200], [
     { serviceId: 'model-a', peerId: 'a'.repeat(40) },
