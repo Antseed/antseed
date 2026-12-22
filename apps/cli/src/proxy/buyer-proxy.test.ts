@@ -10311,7 +10311,7 @@ const RELAY_ERROR = 'event: error\ndata: upstream failed\n\n'
 const streamReset = (): never => { throw new Error('connection reset by peer') }
 
 /** Two sellers of one model: the first streams `chunks`, the second answers. */
-async function askTwoSellers(chunks: string[], options: { drop?: boolean; path?: string; headers?: Record<string, string>; protocol?: 'openai-responses' } = {}) {
+async function askTwoSellers(chunks: string[], options: { drop?: boolean; failAfterEnd?: boolean; startBody?: string; path?: string; headers?: Record<string, string>; protocol?: 'openai-responses' } = {}) {
   const { cheap, pricier } = makeModelSellers()
   if (options.protocol) for (const peer of [cheap, pricier]) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': [options.protocol] } } }
   const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
@@ -10320,10 +10320,10 @@ async function askTwoSellers(chunks: string[], options: { drop?: boolean; path?:
   ;(proxy as any)._node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
     sent.push({ peerId: peer.peerId, requestId: request.requestId })
     const seller = peer.peerId === cheap.peerId
-      ? streamingSellerStub(chunks, undefined, options.drop ? { failAfterChunks: streamReset } : undefined)
+      ? streamingSellerStub(chunks, undefined, { ...options, ...(options.drop || options.failAfterEnd ? { failAfterChunks: streamReset } : {}) })
       : streamingSellerStub([options.protocol === 'openai-responses'
         ? 'data: {"type":"response.output_text.delta","delta":"second"}\n\ndata: {"type":"response.completed","response":{"id":"second","status":"completed","output":[]}}\n\n'
-        : 'data: {"id":"second","choices":[{"index":0,"delta":{"content":"second"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'])
+        : textChatStream('second')])
     return seller(peer, request, callbacks)
   }
   const res = await invokeProxy(proxy, makeProxyRequest({ path: options.path, headers: { [SPEND_ATTRIBUTION_HEADER]: 'gw_key1', ...options.headers }, body: { model: 'gpt-5', messages: [], input: 'hi', stream: true } }))
@@ -10337,6 +10337,7 @@ test('a stream that fails before any content goes to the next seller, under its 
     ['an error frame from the seller', [OPENING_FRAME, RELAY_ERROR]],
     ['an error chunk with a seller code', [': keepalive\n\n', OPENING_FRAME.slice(0, 40), OPENING_FRAME.slice(40), 'data: {"error":{"code":"server_error"}}\n\ndata: [DONE]\n\n']],
     ['an error frame with a seller type', [OPENING_FRAME, 'event: error\ndata: {"type":"server_error","code":"server_error","message":"busy"}\n\n']],
+    ['an opening frame that came with the head', [RELAY_ERROR], { startBody: OPENING_FRAME }],
     ['a dropped connection', [OPENING_FRAME], { drop: true }],
     ['a failed Responses stream', [created, 'data: {"type":"response.failed","response":{"id":"first","error":{"code":"server_error"},"output":[]}}\n\n'], responses],
     ['a translated stream', [OPENING_FRAME, RELAY_ERROR], { path: '/v1/responses' }],
@@ -10359,7 +10360,7 @@ test('a stream that fails before any content goes to the next seller, under its 
   })
 })
 
-// The seller tried first refuses the request; the last one answers it.
+// The seller tried first refuses the request, the second one's stream breaks; the last one is asked only if it can be paid.
 for (const [name, refuse, lastIsAsked] of [
   ['a refused request does not stop a later broken stream from moving on', jsonResponse('r', 400, { error: { type: 'invalid_request_error', message: 'unsupported parameter' } }), true],
   ['without deposits, a free seller with only paid sellers after it is the last one and keeps its stream', { ...jsonResponse('r', 402, { error: 'payment_required', code: 'insufficient_deposits' }), headers: { 'content-type': 'application/json', [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' } }, false],
@@ -10378,7 +10379,7 @@ for (const [name, refuse, lastIsAsked] of [
   ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
     attempts.push(peer.peerId)
     if (peer.peerId === cheap.peerId) return refuse
-    return streamingSellerStub(peer.peerId === pricier.peerId ? [OPENING_FRAME, RELAY_ERROR] : ['data: {"choices":[{"index":0,"delta":{"content":"last"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'])(peer, request, callbacks)
+    return streamingSellerStub(peer.peerId === pricier.peerId ? [OPENING_FRAME, RELAY_ERROR] : [textChatStream('last')])(peer, request, callbacks)
   }
   const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [], stream: true } }))
   assert.deepEqual(attempts, (lastIsAsked ? peers : [cheap, pricier]).map((peer) => peer.peerId))
@@ -10393,13 +10394,17 @@ test('a stream stays with its seller once anything but a known opening frame cam
     ['reasoning', [OPENING_FRAME, chunk({ reasoning_content: 'hm' }), RELAY_ERROR]],
     ['a tool call', [OPENING_FRAME, chunk({ tool_calls: [{ index: 0 }] }), RELAY_ERROR]],
     ['usage', [OPENING_FRAME, chunk({}, { usage: { prompt_tokens: 9 } }), RELAY_ERROR]],
-    ['a finish reason', [OPENING_FRAME, 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n', RELAY_ERROR]],
+    ['a finish reason', [OPENING_FRAME, FINISH_FRAME, RELAY_ERROR]],
     ['an unknown frame', [OPENING_FRAME, 'data: {"type":"vendor.note"}\n\n', RELAY_ERROR]],
     ['malformed JSON', [OPENING_FRAME, 'data: {"choices":[{"delta":{"con\n\n', RELAY_ERROR]],
     ['JSON a drop cut short', [OPENING_FRAME, 'data: {"choices":[{"delta":{"con'], { drop: true }],
     ['a request that is too long', [OPENING_FRAME, 'data: {"error":{"code":"context_length_exceeded","type":"server_error"}}\n\n']],
     ['an error of unknown cause', [OPENING_FRAME, 'data: {"error":{"message":"no"}}\n\n']],
     ['an error the buyer\'s billing does not see', [OPENING_FRAME, 'event: error\rdata: upstream failed\r\r']],
+    ['the same error, its opening frame with the head', ['event: error\rdata: upstream failed\r\r'], { startBody: OPENING_FRAME }],
+    ['the same error, and a failure in the buyer once the stream ended', [OPENING_FRAME, 'event: error\rdata: upstream failed\r\r'], { failAfterEnd: true }],
+    ['an error with a second code that blames the request', [OPENING_FRAME, 'event: error\ndata: {"code":"context_length_exceeded","error":{"type":"server_error"}}\n\n']],
+    ['a chunk that names no role', ['data: {"choices":[{"index":0,"delta":{}}]}\n\n'], { drop: true }],
     ['usage only billing reads', [OPENING_FRAME, ' data: {"usage":{"prompt_tokens":1000}}\n\n', RELAY_ERROR]],
     ['a clean end', [OPENING_FRAME]],
     ['a pinned seller', [OPENING_FRAME, RELAY_ERROR], { headers: { 'x-antseed-pin-peer': 'a'.repeat(40) } }],
@@ -10408,7 +10413,7 @@ test('a stream stays with its seller once anything but a known opening frame cam
     const { res, sent, cheap } = await askTwoSellers(chunks, options)
     assert.deepEqual(sent.map((attempt) => attempt.peerId), [cheap.peerId])
     assert.equal(res.statusCode, 200)
-    assert.equal(res.body, chunks.join(''))
+    assert.equal(res.body, (options?.startBody ?? '') + chunks.join(''))
   })
 })
 

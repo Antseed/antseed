@@ -81,15 +81,18 @@ function preContentFrame(event: Json, name: string): 'opening' | 'failed' | 'con
   if (!isBlank(event['usage']) || !isBlank(response?.['usage']) || asObject(event['message']) || hasItems(response?.['output'])) return 'content'
   const choices = event['choices']
   if (isStreamError(event) || name === 'error') {
-    const error = asObject(event['error']) ?? asObject(response?.['error']) ?? event
-    const ids = [error['code'], error['type']].filter((id) => !isBlank(id) && id !== 'error')
+    const ids = [event, event['error'], response?.['error']].map(asObject).flatMap((error) => [error?.['code'], error?.['type']])
+      .filter((id) => !isBlank(id) && !isStreamErrorType(id))
     return choices === undefined && ids.length > 0 && ids.every((id) => SELLER_ERROR_IDS.has(id)) ? 'failed' : 'content'
   }
   if (event['type'] === 'response.created' || event['type'] === 'response.in_progress') return 'opening'
-  // A chat chunk that only names the role.
-  return Array.isArray(choices) && choices.length > 0 && choices.every((choice) => Object.entries(asObject(choice) ?? { choice }).every(([key, value]) =>
-    key === 'index' || isBlank(value)
-    || (key === 'delta' && Object.entries(asObject(value) ?? { value }).every(([field, part]) => field === 'role' || isBlank(part))))) ? 'opening' : 'content'
+  return Array.isArray(choices) && choices.length > 0 && choices.every((raw) => {
+    const choice = asObject(raw)
+    const delta = asObject(choice?.['delta'])
+    return choice !== null && delta !== null && hasText(delta['role'])
+      && Object.entries(choice).every(([key, value]) => key === 'index' || key === 'delta' || isBlank(value))
+      && Object.entries(delta).every(([key, value]) => key === 'role' || isBlank(value))
+  }) ? 'opening' : 'content'
 }
 
 /** Accumulates what an answer contained, from a full JSON body or from stream events. */

@@ -6,18 +6,19 @@ import type { BuyerProxy } from './buyer-proxy.js'
 
 /**
  * A seller's `sendRequestStream` that streams `chunks` as its whole answer, with
- * `headers`; the last chunk ends the wire.
+ * `headers`; the last chunk ends the wire. `startBody` comes with the head and,
+ * as from the node, is not in the resolved body. `failAfterEnd` fails once the wire ended.
  */
 export function streamingSellerStub(
   chunks: string[],
   headers: Record<string, string> = { 'content-type': 'text/event-stream' },
-  options?: { failAfterChunks?: (requestId: string) => Promise<never> | never },
+  options?: { failAfterChunks?: (requestId: string) => Promise<never> | never; failAfterEnd?: boolean; startBody?: string },
 ): AntseedNode['sendRequestStream'] {
   return async (_peer, sent, callbacks) => {
-    const start = { requestId: sent.requestId, statusCode: 200, headers, body: new Uint8Array() }
+    const start = { requestId: sent.requestId, statusCode: 200, headers, body: new Uint8Array(Buffer.from(options?.startBody ?? '')) }
     callbacks.onResponseStart?.(start, { streaming: true })
     for (const [index, part] of chunks.entries()) {
-      const done = !options?.failAfterChunks && index === chunks.length - 1
+      const done = (!options?.failAfterChunks || options.failAfterEnd === true) && index === chunks.length - 1
       await callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(part), done })
     }
     if (options?.failAfterChunks) return await options.failAfterChunks(sent.requestId)

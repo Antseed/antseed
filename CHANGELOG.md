@@ -12,7 +12,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- (`@antseed/cli`) An automatically routed stream whose seller fails after its opening frames but before any content now goes to the next seller that can serve the request, instead of reaching the client as a broken answer. This covers a seller-side error or a dropped connection, only when nothing is billed for the stream. The buyer proxy holds the opening frames for at most 5 seconds and 256 KiB; after that the stream stays with its seller.
+- (`@antseed/cli`) An automatically routed stream whose seller fails after its opening frames but before any content now goes to the next seller that can serve the request, instead of reaching the client as a broken answer. This covers a seller-side error or a dropped connection, only when the buyer calculates no usage for the failed attempt. The buyer proxy holds the opening frames for at most 5 seconds and 256 KiB; after that the stream stays with its seller.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 

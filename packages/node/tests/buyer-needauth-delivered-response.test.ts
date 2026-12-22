@@ -339,7 +339,7 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     expect(signed()).toBe(0n);
   });
 
-  it('a late report on a failed stream costs nothing, and clears the next seller\'s billing only if the retry reused its request ID', async () => {
+  it('a late report on a stream priced at nothing clears the next seller\'s billing only if the retry reused its request ID', async () => {
     const negotiator = new BuyerPaymentNegotiator({} as Identity, manager, null, null, store, {}, { emit: vi.fn() });
     const recorded = vi.spyOn(manager, 'recordDeliveredResponse');
     const next = peerId('next-seller');
@@ -355,12 +355,6 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
       expect(manager.getRequestBilling(retry) !== undefined).toBe(kept);
     }
-    // A cost claimed for the failed stream is never verified.
-    send('claimed');
-    negotiator.estimateCostFromResponse({ peerId: toPeerId(sellerPeerId), providers: [] }, { requestId: 'claimed', statusCode: 200, headers: {}, body }, 'm', 'claimed', Buffer.from('{}'));
-    manager.endPaidRequest(sellerPeerId, 'claimed', true);
-    await sellerSends(claim('claimed', 100_000n, signed() + 100_000n));
-    expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
   });
 
   it('signs a claim below what the buyer priced, and nothing more for that response at close', async () => {

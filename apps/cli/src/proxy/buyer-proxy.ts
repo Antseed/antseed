@@ -5684,7 +5684,8 @@ export class BuyerProxy {
         // Sellers that asked this buyer to retry later are ordered last and
         // are no fallback to time this one against: it keeps the full timeout.
         const now = this._now()
-        const unmarkedAfter = candidates.slice(index + 1).some((candidate) =>
+        const remaining = candidates.slice(index + 1)
+        const unmarkedAfter = remaining.some((candidate) =>
           !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now))
         for (let peerAttempt = 0; peerAttempt < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER; peerAttempt += 1) {
           // A long retry-after from an earlier attempt marks this seller; its answer ends that mark.
@@ -5715,8 +5716,8 @@ export class BuyerProxy {
               gatewayRouted: requestPolicy !== null,
               freeOnly,
               routingConversationKey,
-              extraAttempt: !comparisonUsed && index + 1 < candidates.length,
-              hasFallback: candidates.slice(index + 1).some((candidate) => !unfunded || servesUnfunded(candidate)),
+              extraAttempt: !comparisonUsed && remaining.length > 0,
+              hasFallback: unfunded ? remaining.some(servesUnfunded) : remaining.length > 0,
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
@@ -5774,7 +5775,7 @@ export class BuyerProxy {
             }
           }
           if (isBuyerFault(result)) {
-            const freeLeft = candidates.slice(index + 1).some(servesUnfunded)
+            const freeLeft = remaining.some(servesUnfunded)
             if (result.statusCode === 402 && freeLeft) {
               unfunded = true
               log(`No deposits to pay peer ${selected.peer.peerId.slice(0, 12)}...; trying free sellers and free allowances only.`)
@@ -6495,7 +6496,6 @@ export class BuyerProxy {
       ...(teeBinding ? { channelBinding: teeBinding } : {}),
     }
     let streamedStatusCode = 0
-    let streamStarted = false
     let advertisedStreamErrorTrailer = false
     // What the client got, read to tell whether it got a whole answer: only
     // when the adapter rewrites the stream, otherwise it is the seller's own.
@@ -6516,6 +6516,7 @@ export class BuyerProxy {
     let held = null as Uint8Array[] | null
     let heldBytes = 0
     let holdTimer: ReturnType<typeof setTimeout> | undefined
+    let streamEnded = false
     // Set once the seller starts streaming: when the first frame arrived, its body, and its tracker.
     const stream: { start: { at: number; body: Uint8Array; tracker: SseStreamTracker } | null } = { start: null }
     const writeToClient = (bytes: Uint8Array): void => {
@@ -6534,6 +6535,7 @@ export class BuyerProxy {
       frames.forEach(writeToClient)
     }
     const releaseAtContent = (seller: Uint8Array): void => {
+      if (!held) return
       heldBytes += seller.length
       if (stream.start?.tracker.preContent === 'content' || heldBytes > MAX_STREAM_HOLD_BYTES) releaseHeld()
     }
@@ -6544,7 +6546,6 @@ export class BuyerProxy {
         const response = await this._node.sendRequestStream(selectedPeer, requestForPeer, {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
             if (!metadata.streaming) return
-            streamStarted = true
             // The seller is answering: from here a slow answer is still an answer.
             sellerClock.stopDeadline()
             const at = Date.now()
@@ -6600,6 +6601,7 @@ export class BuyerProxy {
           onResponseChunk: (chunk: SerializedHttpResponseChunk) => {
             const started = stream.start
             if (!started) return
+            streamEnded = chunk.done
             this._markModelActivity()
             if (!streamResponseAdapter) {
               writeToClient(chunk.data)
@@ -6615,12 +6617,7 @@ export class BuyerProxy {
 
         const started = stream.start
         const streamed = started !== null
-        const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer)
-        const trackedSummary = started?.tracker.finish() ?? null
-        // Decided before anything here can throw: the seller may charge for any usage, so such a stream is never retried.
-        const streamFailed = held !== null && started?.tracker.preContent === 'failed' && !requestSignal.aborted
-          && telemetry.usage.totalTokens + telemetry.usage.cachedInputTokens === 0
-        if (!streamFailed) releaseHeld()
+
         recordRouterUsage(this._modelRoutingClient, routingConversationKey, requestForPeer, response, selectedPeer, requestSignal)
 
         const { response: responseForClient, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty, modelNotFound: sellerLacksModel } = prepareClientResponse(response, !streamed)
@@ -6639,26 +6636,32 @@ export class BuyerProxy {
           log(`${prefix}: ${summarizeErrorResponse(responseForClient)}`)
         }
 
+        const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer)
         // All the seller sent: a stream's first frame comes apart from the rest.
         let wholeBody: Uint8Array | undefined
         const fullBody = (): Uint8Array => (wholeBody ??= started && started.body.length > 0
           ? Buffer.concat([started.body, response.body])
           : response.body)
         // What the seller's stream amounted to, and what the client got of it.
+        const trackedSummary = started?.tracker.finish() ?? null
         const fullBodyByteLength = (started?.body.length ?? 0) + response.body.length
         const sellerSummary = trackedSummary && summarizeStreamedReply(
           response.headers['content-type'],
           trackedSummary,
           { byteLength: fullBodyByteLength, read: fullBody },
         )
+        // A stream's first frame (Anthropic's message_start) can carry the
+        // input and cache counts, so its usage is read from the whole body.
+        const fullTelemetry = started && started.body.length > 0
+          ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer)
+          : telemetry
+        // The buyer prices the resolved body, the seller the whole stream: with usage in either, a retry could pay twice.
+        const streamFailed = held !== null && started?.tracker.preContent === 'failed' && !requestSignal.aborted
+          && [telemetry, fullTelemetry].every(({ usage }) => usage.totalTokens + usage.cachedInputTokens === 0)
+        if (!streamFailed) releaseHeld()
         const clientSummary = clientTracker?.finish() ?? sellerSummary
         const usageTrace = responseForClient.statusCode < 400 ? traceFor(res) : undefined
         if (usageTrace) {
-          // A stream's first frame (Anthropic's message_start) can carry the
-          // input and cache counts, so its usage is read from the whole body.
-          const fullTelemetry = started && started.body.length > 0
-            ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer)
-            : telemetry
           usageTrace.noteUsage(fullTelemetry.usage)
           usageTrace.noteAnswerDetails({
             finishReason: sellerSummary?.finishReason ?? finishReasonFromBody(response.headers['content-type'], response.body),
@@ -6825,9 +6828,9 @@ export class BuyerProxy {
         })
       }
     } catch (err) {
-      // Read after `finish`: a frame the drop cut short counts as content.
+      // Read after `finish`: a frame the drop cut short counts as content. A stream that ended may have been priced.
       stream.start?.tracker.finish()
-      const streamFailed = held !== null && !requestSignal.aborted && faultAttributionOf(err) !== 'buyer'
+      const streamFailed = held !== null && !streamEnded && !requestSignal.aborted && faultAttributionOf(err) !== 'buyer'
         && ['opening', 'failed'].includes(stream.start?.tracker.preContent ?? '')
       if (!streamFailed) releaseHeld()
       pendingStreamHead = null
@@ -7006,7 +7009,7 @@ export class BuyerProxy {
       if (streamFailed) return { ...failureResult, streamFailed }
       // Otherwise, once the seller started streaming, never fall back to another seller even if native
       // HTTP headers were still staged waiting for the first payload byte.
-      if (streamStarted) {
+      if (stream.start) {
         const trace = traceFor(res)
         if (trace && trace.interrupted === null) {
           trace.interrupted = fault === 'buyer' ? 'buyer' : 'seller'
