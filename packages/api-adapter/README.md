@@ -190,7 +190,7 @@ transformResponse(response, { from, to, streamRequested, fallbackModel }): Seria
 transformResponseWithOutcome(response, { from, to, streamRequested, fallbackModel }): ServiceApiResponseTransformResult | null
 ```
 
-`from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`. When `streamRequested` is true, a successful non-stream provider response is rendered as target-protocol SSE. A successful reply sent as a buffered SSE stream is read into one answer and translated like JSON; a 2xx JSON reply carrying an `error`, `status: 'failed'`, a still-queued job, or invalid tool arguments, or a failed, cancelled, unreadable, or prematurely cut-off stream (ending before the adapter sees a completion signal—note that a Chat `finish_reason` or Messages `stop_reason` can suffice without the final `[DONE]` or `message_stop` marker), becomes an error in the target protocol, while an explicit `response.incomplete` preserves partial output and its stop reason. `transformResponseWithOutcome` returns `{ response, noAnswer? }`, where `noAnswer` reports the adapter's canonical no-answer verdict for any translated 2xx answer, JSON or buffered SSE. `transformResponse` returns only the response.
+`from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`. When `streamRequested` is true, a successful non-stream provider response is rendered as target-protocol SSE. `transformResponseWithOutcome` returns `{ response, noAnswer? }`, where `noAnswer` reports the adapter's canonical no-answer verdict for any translated 2xx JSON answer.
 
 ### Streaming
 

@@ -1,6 +1,5 @@
 import type { SerializedHttpResponse, ServiceApiProtocol } from './types.js';
 import {
-  isUnfinishedCall,
   normalizeAnthropicMessagesResponseBody,
   normalizeOpenAIChatResponseBody,
   normalizeOpenAIResponsesResponseBody,
@@ -9,28 +8,17 @@ import {
   renderCanonicalResponseToOpenAIResponsesBody,
   type CanonicalLlmResponse,
 } from './canonical.js';
-import { bufferedSseAnswer } from './buffered-sse.js';
-import { isTruncatedJsonObjectPrefix } from './json-object-prefix.js';
 import {
-  anthropicMessageDeltaUsage,
-  anthropicUsage,
   encodeJson,
   encodeText,
   endedWithoutAnswer,
   extractErrorMessage,
   headerValue,
-  isCutStopReason,
-  isNonEmptyString,
-  isRecord,
-  isUpstreamAccountError,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
-  openAIChatUsage,
   parseJsonObject,
   parseSseBlock,
-  stringifyCompletedToolArguments,
-  toolArgumentsObject,
-  UPSTREAM_UNAVAILABLE_MESSAGE,
+  reasoningUsageFields,
   type ReportedUsage,
 } from './utils.js';
 
@@ -48,8 +36,8 @@ export interface ServiceApiResponseTransformOptions {
 export interface ServiceApiResponseTransformResult {
   response: SerializedHttpResponse;
   /**
-   * Present for any translated 2xx answer, JSON or a buffered SSE stream: true when the model stopped
-   * with no text and no tool call under a normal finish reason (`endedWithoutAnswer`).
+   * Present for any translated 2xx JSON answer: true when the model stopped with no text
+   * and no tool call under a normal finish reason (`endedWithoutAnswer`).
    */
   noAnswer?: boolean;
 }
@@ -91,27 +79,11 @@ export function transformResponseWithOutcome(
 
   // An error sent as an event stream is read as the JSON error it stands for, in the seller's protocol.
   const source = errorEventStreamAsJson(response, options.from);
-  const text = decoder.decode(source.body);
-  const success = source.statusCode >= 200 && source.statusCode < 300;
-  const parsed = parseJsonObject(text) ?? (success ? bufferedSseAnswer(options.from, text) : null);
+  const parsed = parseJsonObject(source.body);
+  if (!parsed) return { response };
+
   if (source.statusCode >= 400) {
-    // Redact seller upstream-account errors (billing/auth/quota) to a generic retryable 502 with no account details.
-    if (parsed && isUpstreamAccountError(parsed.error, parsed)) {
-      return failedAnswer(source, options, UPSTREAM_UNAVAILABLE_FAILURE);
-    }
-    // Anthropic's 529 (overloaded) is no HTTP status an OpenAI client knows; 503 is the standard one (needs no body).
-    const statusCode = source.statusCode === 529 && options.to !== 'anthropic-messages' ? 503 : source.statusCode;
-    const mapped = statusCode === source.statusCode ? source : { ...source, statusCode };
-    return { response: parsed ? transformErrorResponse(mapped, parsed, options) : mapped };
-  }
-  if (!parsed) {
-    return success
-      ? failedAnswer(response, options, { message: 'The upstream returned an unreadable or unfinished answer' })
-      : { response };
-  }
-  if (success) {
-    const failure = bufferedFailure(parsed, options.from);
-    if (failure) return failedAnswer(response, options, failure);
+    return { response: transformErrorResponse(source, parsed, options) };
   }
 
   const normalized = normalize(parsed, {
@@ -119,12 +91,10 @@ export function transformResponseWithOutcome(
     model: options.fallbackModel ?? 'unknown',
     requestedModel: options.fallbackModel ?? null,
   });
-  const toolFailure = success ? validateBufferedToolCalls(normalized) : null;
-  if (toolFailure) return failedAnswer(response, options, toolFailure);
   const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
   const canonical: CanonicalLlmResponse = options.includeReasoning === true ? normalized : withoutReasoning;
   const body = render(canonical);
-  const noAnswer = success
+  const noAnswer = response.statusCode < 300
     ? canonicalEndedWithoutAnswer(canonical)
     : undefined;
 
@@ -141,105 +111,6 @@ export function transformResponseWithOutcome(
   return {
     response: { ...response, ...rendered },
     ...(noAnswer !== undefined ? { noAnswer } : {}),
-  };
-}
-
-interface BufferedFailure {
-  message: string;
-  status?: number;
-  error?: Record<string, unknown>;
-}
-
-const REQUEST_ERRORS = new Set([
-  'invalid_request_error', 'invalid_prompt', 'context_length_exceeded', 'data_residency_mismatch',
-  'bio_policy', 'misalignment_policy_violation', 'invalid_image', 'invalid_image_format', 'invalid_base64_image',
-  'invalid_image_url', 'image_too_large', 'image_too_small', 'image_parse_error', 'image_content_policy_violation',
-  'invalid_image_mode', 'image_file_too_large', 'unsupported_image_media_type', 'empty_image_file',
-  'failed_to_download_image', 'image_file_not_found',
-]);
-
-const UPSTREAM_UNAVAILABLE_FAILURE: BufferedFailure = {
-  status: 502,
-  message: UPSTREAM_UNAVAILABLE_MESSAGE,
-  error: { type: 'api_error' },
-};
-
-/** An overloaded upstream is the standard 503, never Anthropic's own 529. Seller-account errors are redacted above. */
-const MESSAGES_ERROR_STATUS = new Map<unknown, number>([
-  ['invalid_request_error', 400], ['not_found_error', 404], ['request_too_large', 413],
-  ['rate_limit_error', 429], ['api_error', 500], ['timeout_error', 504], ['overloaded_error', 503],
-]);
-
-/** The HTTP status of an OpenAI error object: a request error is the buyer's 400, a rate limit 429, any other 502. */
-function openAIErrorStatus(error: Record<string, unknown>): number {
-  const type = typeof error.type === 'string' ? error.type : '';
-  const code = typeof error.code === 'string' && error.code.trim() ? error.code : type;
-  if (code === 'rate_limit_exceeded') return 429;
-  if (REQUEST_ERRORS.has(code) || type === 'invalid_request_error') return 400;
-  return 502;
-}
-
-/**
- * The first broken tool call of a 2xx answer, or null. A call a cut answer was still writing, its
- * arguments a valid prefix of an object, is marked incomplete instead.
- */
-function validateBufferedToolCalls(response: CanonicalLlmResponse): BufferedFailure | null {
-  const cut = response.incomplete || isCutStopReason(response.stopReason);
-  for (const item of response.output) {
-    if (item.type !== 'function_call') continue;
-    if (toolArgumentsObject(item.arguments)) {
-      // Chat and Messages leave out an unfinished call and Responses marks it incomplete, so only
-      // a call to execute needs its name.
-      if (isUnfinishedCall(response, item) || isNonEmptyString(item.name)) continue;
-      return { message: 'The upstream sent a tool call without a name' };
-    }
-    // A cut answer may stop mid-object in any call still being written (parallel calls can
-    // interleave): that call is unfinished. A whole JSON value that is no object, other text,
-    // or a call the upstream marked completed is broken.
-    if (!cut || item.status === 'completed' || !isTruncatedJsonObjectPrefix(item.arguments)) {
-      return { message: 'The upstream returned invalid tool arguments' };
-    }
-    item.status = 'incomplete';
-  }
-  return null;
-}
-
-/** Validate the source envelope before normalization defaults missing lists to empty answers. */
-function bufferedFailure(body: Record<string, unknown>, from: ServiceApiProtocol): BufferedFailure | null {
-  const responses = from === 'openai-responses';
-  const cancelled = responses && body.status === 'cancelled';
-  if (body.error || body.type === 'error' || cancelled || (responses && body.status === 'failed')) {
-    const error = isRecord(body.error) ? body.error : {};
-    if (isUpstreamAccountError(error, body)) return UPSTREAM_UNAVAILABLE_FAILURE;
-    const status = from === 'anthropic-messages' ? MESSAGES_ERROR_STATUS.get(error.type) : openAIErrorStatus(error);
-    const message = cancelled && !error.message && !body.message && typeof body.error !== 'string'
-      ? 'The response was cancelled' : extractErrorMessage(body);
-    return { message, status, error };
-  }
-  const invalid = { message: 'The upstream returned a body that does not contain an answer' };
-  if (responses) {
-    if (body.status === 'queued' || body.status === 'in_progress') {
-      return { message: `The upstream response is still ${body.status}` };
-    }
-    return Array.isArray(body.output) ? null : invalid;
-  }
-  if (from === 'anthropic-messages') return Array.isArray(body.content) ? null : invalid;
-  if (!Array.isArray(body.choices)) return invalid;
-  // Empty choices already have a distinct noAnswer outcome used by the buyer proxy.
-  if (!body.choices.length) return null;
-  const choice = body.choices[0];
-  if (!isRecord(choice)) return invalid;
-  if (choice.finish_reason === 'error') return { message: 'The upstream failed to generate an answer' };
-  return isRecord(choice.message) ? null : invalid;
-}
-
-function failedAnswer(
-  response: SerializedHttpResponse,
-  options: ServiceApiResponseTransformOptions,
-  { status = 502, message, error }: BufferedFailure,
-): ServiceApiResponseTransformResult {
-  return {
-    response: transformErrorResponse({ ...response, statusCode: status }, { error: { ...error, message } }, options),
   };
 }
 
@@ -413,6 +284,10 @@ function frameErrorOf(parsed: Record<string, unknown>, eventName: string | null)
   return null;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
 function renderCanonicalResponseStream(
   targetProtocol: ServiceApiProtocol,
   body: Record<string, unknown>,
@@ -448,7 +323,7 @@ function buildAnthropicMessagesStream(
       ...body,
       content: [],
       stop_reason: null,
-      usage: anthropicUsage({ ...usage, outputTokens: 0, reasoningTokens: undefined }),
+      usage: { input_tokens: usage.inputTokens, output_tokens: 0 },
     },
   });
 
@@ -473,8 +348,8 @@ function buildAnthropicMessagesStream(
   pushEvent('message_delta', {
     type: 'message_delta',
     delta: { stop_reason: body.stop_reason ?? null, stop_sequence: null },
-    // Cumulative, as a translated live stream ends.
-    usage: anthropicMessageDeltaUsage(usage),
+    // As the Messages API does: the reasoning breakdown comes with the final message_delta.
+    usage: { output_tokens: usage.outputTokens, ...reasoningUsageFields(usage, 'anthropic-messages') },
   });
   pushEvent('message_stop', { type: 'message_stop' });
   return encodeText(chunks.join(''));
@@ -508,7 +383,6 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
       if (item.text.length > 0) pushChunk({ content: item.text });
       continue;
     }
-    if (isUnfinishedCall(response, item)) continue;
     pushChunk({
       tool_calls: [{
         index: toolCallIndex++,
@@ -516,17 +390,18 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
         type: 'function',
         function: {
           name: item.name,
-          arguments: stringifyCompletedToolArguments(item.arguments),
+          arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments),
         },
       }],
     });
   }
 
-  pushChunk(
-    {},
-    openAIChatFinishReason(response.stopReason, response.incomplete === true, toolCallIndex > 0),
-    openAIChatUsage(response.usage),
-  );
+  pushChunk({}, openAIChatFinishReason(response.stopReason, response.incomplete === true, response.output.some((item) => item.type === 'function_call')), {
+    prompt_tokens: response.usage.inputTokens,
+    completion_tokens: response.usage.outputTokens,
+    total_tokens: response.usage.inputTokens + response.usage.outputTokens,
+    ...reasoningUsageFields(response.usage, 'openai-chat-completions'),
+  });
   chunks.push('data: [DONE]\n\n');
   return encodeText(chunks.join(''));
 }
@@ -656,14 +531,14 @@ function normalizeOpenAIError(parsed: Record<string, unknown>): Record<string, u
   };
 }
 
-const BODY_HEADERS = ['content-type', 'content-length', 'content-encoding', 'transfer-encoding'];
+const BODY_HEADERS = ['content-type', 'content-length'];
 const ERROR_BODY_HEADERS = [...BODY_HEADERS, 'cache-control'];
 
 function withoutHeaders(headers: Record<string, string>, names: readonly string[]): Record<string, string> {
   return Object.fromEntries(Object.entries(headers).filter(([name]) => !names.includes(name.toLowerCase())));
 }
 
-/** The headers of an answer rewritten as JSON: no other casing of its type and no stale length or encoding. Its caching policy stays. */
+/** The headers of an answer rewritten as JSON: no other casing of its type and no stale length. Its caching policy stays. */
 function jsonHeaders(headers: Record<string, string>): Record<string, string> {
   return { ...withoutHeaders(headers, BODY_HEADERS), 'content-type': 'application/json' };
 }
@@ -673,7 +548,6 @@ function errorJsonHeaders(headers: Record<string, string>): Record<string, strin
   return { ...withoutHeaders(headers, ERROR_BODY_HEADERS), 'content-type': 'application/json' };
 }
 
-/** The headers of a buffered answer synthesized as SSE: strip stale framing headers before setting the stream type. */
 function streamHeaders(headers: Record<string, string>): Record<string, string> {
-  return { ...withoutHeaders(headers, ERROR_BODY_HEADERS), 'content-type': 'text/event-stream', 'cache-control': 'no-cache' };
+  return { ...headers, 'content-type': 'text/event-stream', 'cache-control': 'no-cache' };
 }

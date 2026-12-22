@@ -2,30 +2,23 @@ import {
   adapterThinkingSignature,
   adapterThinkingTextFor,
   anthropicStopReasonToCanonical,
-  anthropicUsage,
   chatReasoningText,
   extractReportedUsage,
   hasReasoningText,
-  isCutStopReason,
   isNonEmptyString as isMarkableText,
-  isRecord,
-  isUnfinishedResponsesItemStatus,
   mapFinishReasonToAnthropicStopReason,
   openAIChatFinishReason,
-  openAIChatUsage,
   openAIResponsesEnding,
   openAIResponsesItemStatus,
   openAIResponsesFunctionCallId,
   openAIResponsesMessageId,
   openAIResponsesReasoningItem,
   openAIResponsesStopReason,
-  openAIResponsesToolEnding,
   openAIResponsesUsage,
+  parseJsonSafe,
+  reasoningUsageFields,
   responsesEndTurn,
   responsesReasoningTextFor,
-  stringifyCompletedToolArguments,
-  stringifyToolArguments,
-  toolArgumentsObject,
   textFromResponsesContent,
   toStringContent,
   type ReportedUsage,
@@ -192,7 +185,7 @@ function assignToolsAndToolChoice(
 
 export type CanonicalOutputItem =
   | { type: 'text'; text: string; phase?: CanonicalResponseMessagePhase }
-  | { type: 'function_call'; id: string; name: string; arguments: Record<string, unknown> | string; status?: 'completed' | 'incomplete' };
+  | { type: 'function_call'; id: string; name: string; arguments: Record<string, unknown> | string };
 
 export interface CanonicalLlmResponse {
   id: string;
@@ -987,7 +980,7 @@ export function normalizeOpenAIChatResponseBody(
       type: 'function_call',
       id: typeof toolCall.id === 'string' && toolCall.id.length > 0 ? toolCall.id : `call_${index + 1}`,
       name: typeof fn.name === 'string' ? fn.name : '',
-      arguments: fn.arguments === undefined ? '' : stringifyToolArguments(fn.arguments),
+      arguments: typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? {}),
     });
   }
 
@@ -1013,7 +1006,6 @@ export function normalizeOpenAIResponsesResponseBody(
   const output: CanonicalOutputItem[] = [];
 
   const items = Array.isArray(body.output) ? body.output : [];
-  let cutCall = false;
   for (const itemRaw of items) {
     if (!itemRaw || typeof itemRaw !== 'object') continue;
     const item = itemRaw as Record<string, unknown>;
@@ -1024,10 +1016,6 @@ export function normalizeOpenAIResponsesResponseBody(
       continue;
     }
     if (item.type === 'function_call') {
-      // A call still in progress is unfinished, like an incomplete one: never one to execute.
-      const incomplete = isUnfinishedResponsesItemStatus(item.status);
-      if (incomplete) cutCall = true;
-      const status = incomplete ? 'incomplete' : item.status === 'completed' ? 'completed' : undefined;
       const idValue = typeof item.call_id === 'string' && item.call_id.length > 0
         ? item.call_id
         : (typeof item.id === 'string' ? item.id : '');
@@ -1035,17 +1023,14 @@ export function normalizeOpenAIResponsesResponseBody(
         type: 'function_call',
         id: chatFunctionCallId(idValue),
         name: typeof item.name === 'string' ? item.name : '',
-        // A sparse unfinished item may omit its arguments: it has none yet, not the JSON value null.
-        arguments: incomplete && item.arguments === undefined ? '' : stringifyToolArguments(item.arguments ?? null),
-        ...(status ? { status } : {}),
+        arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? {}),
       });
     }
   }
 
   const usage = extractReportedUsage(body, 'openai-responses');
-  const stopReason = cutCall && body.status !== 'incomplete' ? 'length'
-    : openAIResponsesStopReason(body, output.some((item) => item.type === 'function_call' && item.status !== 'incomplete'));
-  return { id, model, output, stopReason, ...(cutCall || body.status === 'incomplete' ? { incomplete: true } : {}), usage };
+  const stopReason = openAIResponsesStopReason(body, output.some((item) => item.type === 'function_call'));
+  return { id, model, output, stopReason, ...(body.status === 'incomplete' ? { incomplete: true } : {}), usage };
 }
 
 export function normalizeAnthropicMessagesResponseBody(
@@ -1057,7 +1042,6 @@ export function normalizeAnthropicMessagesResponseBody(
   const output: CanonicalOutputItem[] = [];
   const thoughts: string[] = [];
   let answerStarted = false;
-  const stopReason = anthropicStopReasonToCanonical(body.stop_reason);
 
   const content = Array.isArray(body.content) ? body.content : [];
   for (const blockRaw of content) {
@@ -1082,14 +1066,15 @@ export function normalizeAnthropicMessagesResponseBody(
         type: 'function_call',
         id: typeof block.id === 'string' ? block.id : '',
         name: typeof block.name === 'string' ? block.name : '',
-        arguments: messagesToolArguments(block.input, stopReason),
-        // Set by the buffered stream reader on a cut answer's blocks: one it never closed, or one closed whole.
-        ...(block.status === 'completed' || block.status === 'incomplete' ? { status: block.status } : {}),
+        arguments: block.input && typeof block.input === 'object' && !Array.isArray(block.input)
+          ? block.input as Record<string, unknown>
+          : {},
       });
     }
   }
 
   const usage = extractReportedUsage(body, 'anthropic-messages');
+  const stopReason = anthropicStopReasonToCanonical(body.stop_reason);
   const reasoning = thoughts.join('\n');
   return {
     id,
@@ -1101,37 +1086,17 @@ export function normalizeAnthropicMessagesResponseBody(
   };
 }
 
-/** Only a cut answer streams input as a string: what it held when cut. Any other string is a JSON value. */
-function messagesToolArguments(input: unknown, stopReason: string | null): Record<string, unknown> | string {
-  if (isRecord(input)) return input;
-  if (typeof input === 'string' && isCutStopReason(stopReason)) return input;
-  return JSON.stringify(input ?? null);
-}
-
-/**
- * A call that is no call to execute, left out where there is no per-call status (Messages, Chat):
- * one the upstream marked incomplete, or one a cut answer ended before it had any arguments.
- */
-export function isUnfinishedCall(
-  response: CanonicalLlmResponse,
-  item: Extract<CanonicalOutputItem, { type: 'function_call' }>,
-): boolean {
-  if (item.status === 'incomplete') return true;
-  const cut = response.incomplete === true || isCutStopReason(response.stopReason);
-  return cut && item.status !== 'completed' && typeof item.arguments === 'string' && item.arguments.trim() === '';
-}
-
 export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmResponse): Record<string, unknown> {
   const text = response.output
     .filter((item): item is { type: 'text'; text: string } => item.type === 'text')
     .map((item) => item.text)
     .join('');
   const toolCalls = response.output
-    .filter((item): item is Extract<CanonicalOutputItem, { type: 'function_call' }> => item.type === 'function_call' && !isUnfinishedCall(response, item))
+    .filter((item): item is Extract<CanonicalOutputItem, { type: 'function_call' }> => item.type === 'function_call')
     .map((item) => ({
       id: chatFunctionCallId(item.id),
       type: 'function',
-      function: { name: item.name, arguments: stringifyCompletedToolArguments(item.arguments) },
+      function: { name: item.name, arguments: stringifyToolArguments(item.arguments) },
     }));
 
   return {
@@ -1178,17 +1143,15 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
     });
   }
 
-  const itemEnding = openAIResponsesToolEnding(ending, response.stopReason);
   for (const item of response.output) {
     if (item.type !== 'function_call') continue;
-    const status = item.status ?? openAIResponsesItemStatus(itemEnding, item === last, item.arguments);
     output.push({
       type: 'function_call',
       id: openAIResponsesFunctionCallId(item.id),
       call_id: item.id,
       name: item.name,
-      arguments: status === 'completed' ? stringifyCompletedToolArguments(item.arguments) : stringifyToolArguments(item.arguments),
-      status,
+      arguments: stringifyToolArguments(item.arguments),
+      status: openAIResponsesItemStatus(ending, item === last, item.arguments),
     });
   }
 
@@ -1216,10 +1179,12 @@ export function renderCanonicalResponseToAnthropicMessagesBody(response: Canonic
       content.push({ type: 'text', text: item.text });
       continue;
     }
-    // Only a cut answer can reach here with partial JSON or an unfinished call. Messages has no partial input object.
-    if (isUnfinishedCall(response, item)) continue;
-    const input = toolArgumentsObject(item.arguments);
-    if (input) content.push({ type: 'tool_use', id: item.id, name: item.name, input });
+    content.push({
+      type: 'tool_use',
+      id: item.id,
+      name: item.name || 'tool',
+      input: parseToolArguments(item.arguments),
+    });
   }
 
   return {
@@ -1234,8 +1199,38 @@ export function renderCanonicalResponseToAnthropicMessagesBody(response: Canonic
   };
 }
 
+function openAIChatUsage(usage: ReportedUsage): Record<string, unknown> {
+  return {
+    prompt_tokens: usage.inputTokens,
+    completion_tokens: usage.outputTokens,
+    total_tokens: usage.inputTokens + usage.outputTokens,
+    ...(usage.cachedInputTokens > 0
+      ? { prompt_tokens_details: { cached_tokens: usage.cachedInputTokens } }
+      : {}),
+    ...reasoningUsageFields(usage, 'openai-chat-completions'),
+  };
+}
+
+function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
+  return {
+    input_tokens: usage.freshInputTokens,
+    output_tokens: usage.outputTokens,
+    ...(usage.cachedInputTokens > 0 ? { cache_read_input_tokens: usage.cachedInputTokens } : {}),
+    ...reasoningUsageFields(usage, 'anthropic-messages'),
+  };
+}
+
+function stringifyToolArguments(args: Record<string, unknown> | string): string {
+  return typeof args === 'string' ? args : JSON.stringify(args);
+}
+
 function parseToolArguments(args: Record<string, unknown> | string): Record<string, unknown> {
-  return toolArgumentsObject(args) ?? { raw: args };
+  if (typeof args !== 'string') return args;
+  const parsed = parseJsonSafe(args);
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    return parsed as Record<string, unknown>;
+  }
+  return { raw: args };
 }
 
 function modelFromBody(body: Record<string, unknown>): string | null {

@@ -17,6 +17,11 @@ export interface StreamingResponseAdapter {
   adaptStart(response: SerializedHttpResponse): SerializedHttpResponse;
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
   /**
+   * Ends an unfinished translated stream with an explicit protocol-native error event carrying
+   * `message` (and optional `code`). Returns `[]` if the stream already reached a terminal state.
+   */
+  failStream?(requestId: string, message: string, code?: string | null): SerializedHttpResponseChunk[];
+  /**
    * Canonical terminal verdict of the translated stream, or `null` until the stream has ended.
    * For a Responses client `'no_answer'` ends the stream as `response.failed`; Messages and
    * Chat Completions clients still receive their normal closing frames.
@@ -31,59 +36,14 @@ export interface ParsedSseEvent {
 
 export function parseJsonObject(body: Uint8Array | string): Record<string, unknown> | null {
   try {
-    const parsed: unknown = JSON.parse(typeof body === 'string' ? body : decoder.decode(body));
-    return isRecord(parsed) ? parsed : null;
+    const parsed = JSON.parse(typeof body === 'string' ? body : decoder.decode(body)) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed as Record<string, unknown>;
   } catch {
     return null;
   }
-}
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-/** The value as a JSON object, or an empty object when it is not one. */
-export function objectValue(value: unknown): Record<string, unknown> {
-  return isRecord(value) ? value : {};
-}
-
-/**
- * Usage reports are cumulative, not increments: null or absent fields don't replace earlier counts.
- * A total and its breakdown are one report, so a newer total without a breakdown ends the older one.
- */
-export function mergeReportedUsageFields(
-  previous: unknown,
-  next: unknown,
-  breakdownPairs: ReadonlyArray<readonly [string, string]>,
-): Record<string, unknown> {
-  // Built from entries, so a `__proto__` key in the JSON stays a plain field.
-  const reported = Object.fromEntries(Object.entries(objectValue(next)).filter(([, field]) => field != null));
-  const merged = { ...objectValue(previous), ...reported };
-  for (const [total, details] of breakdownPairs) {
-    if (Object.hasOwn(reported, total) && !Object.hasOwn(reported, details)) delete merged[details];
-  }
-  return merged;
-}
-
-/** Tool arguments as the JSON text a Chat or Responses function call carries. */
-export function stringifyToolArguments(args: unknown): string {
-  return typeof args === 'string' ? args : JSON.stringify(args);
-}
-
-/** Tool arguments for a completed call: blank string means no arguments (`{}`). */
-export function stringifyCompletedToolArguments(args: unknown): string {
-  const serialized = stringifyToolArguments(args);
-  return serialized.trim() === '' ? '{}' : serialized;
-}
-
-/**
- * Tool arguments as the object a Messages `tool_use` input needs: empty arguments are a call with
- * no arguments, and any JSON value other than an object is none.
- */
-export function toolArgumentsObject(args: Record<string, unknown> | string): Record<string, unknown> | null {
-  if (typeof args !== 'string') return args;
-  if (args.trim() === '') return {};
-  return parseJsonObject(args);
 }
 
 export function encodeJson(value: unknown): Uint8Array {
@@ -717,8 +677,7 @@ export function chatReasoningText(message: Record<string, unknown>): string {
   return isEncryptedReasoning(message, field) ? '' : field;
 }
 
-/** The reasoning field a Chat message or delta uses: `reasoning_content` when it holds text, else `reasoning`. */
-export function chatReasoningField(message: Record<string, unknown>): string {
+function chatReasoningField(message: Record<string, unknown>): string {
   if (typeof message.reasoning_content === 'string' && message.reasoning_content.length > 0) return message.reasoning_content;
   return typeof message.reasoning === 'string' ? message.reasoning : '';
 }
@@ -785,24 +744,6 @@ export function openAIResponsesEnding(finishReason: string | null): {
   return { status: 'completed' };
 }
 
-/** Whether a Responses output item's status says the upstream never finished it. */
-export function isUnfinishedResponsesItemStatus(status: unknown): boolean {
-  return status === 'incomplete' || status === 'in_progress';
-}
-
-/** Whether a canonical finish reason cut the answer short: at the output limit, by a content filter, or by a refusal. */
-export function isCutStopReason(stopReason: string | null): boolean {
-  return stopReason === 'length' || stopReason === 'content_filter' || stopReason === 'refusal';
-}
-
-/** A refusal completes the answer, yet still cuts the tool call it was writing. */
-export function openAIResponsesToolEnding(
-  ending: { status: 'completed' | 'incomplete' },
-  finishReason: string | null,
-): { status: 'completed' | 'incomplete' } {
-  return isCutStopReason(finishReason) ? { status: 'incomplete' } : ending;
-}
-
 /**
  * The status of one item of a Responses answer, streamed or not. An answer cut at a limit was cut in the item it
  * was writing (`writtenLast`), and in any tool call whose arguments stop mid-value or never arrived (`toolClosed`
@@ -831,9 +772,6 @@ function toolArgumentsWhole(args: unknown, allowEmpty = false): boolean {
   }
 }
 
-/** Messages blocks of tools the provider runs itself: they stream their input like `tool_use`, but are no call to execute. */
-export const ANTHROPIC_HOSTED_TOOL_BLOCKS: ReadonlySet<unknown> = new Set(['server_tool_use', 'mcp_tool_use']);
-
 export function anthropicStopReasonToCanonical(stopReason: unknown): string | null {
   if (typeof stopReason !== 'string' || stopReason.length === 0) return null;
   if (stopReason === 'end_turn') return 'stop';
@@ -854,65 +792,21 @@ export function openAIResponsesUsage(usage: ReportedUsage): Record<string, unkno
   };
 }
 
-export function openAIChatUsage(usage: ReportedUsage): Record<string, unknown> {
-  return {
-    prompt_tokens: usage.inputTokens,
-    completion_tokens: usage.outputTokens,
-    total_tokens: usage.inputTokens + usage.outputTokens,
-    ...(usage.cachedInputTokens > 0
-      ? { prompt_tokens_details: { cached_tokens: usage.cachedInputTokens } }
-      : {}),
-    ...reasoningUsageFields(usage, 'openai-chat-completions'),
-  };
-}
-
-/** Messages usage: `input_tokens` is the fresh input, cache reads are their own count. */
-export function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
-  return {
-    input_tokens: usage.freshInputTokens,
-    output_tokens: usage.outputTokens,
-    ...(usage.cachedInputTokens > 0 ? { cache_read_input_tokens: usage.cachedInputTokens } : {}),
-    ...reasoningUsageFields(usage, 'anthropic-messages'),
-  };
-}
-
-/**
- * The final Messages `message_delta` usage, cumulative: the reasoning breakdown comes with it, and
- * a reported input split repeats its cache reads even at 0.
- */
-export function anthropicMessageDeltaUsage(usage: ReportedUsage): Record<string, unknown> {
-  return reportsInput(usage)
-    ? { ...anthropicUsage(usage), cache_read_input_tokens: usage.cachedInputTokens }
-    : { output_tokens: usage.outputTokens, ...reasoningUsageFields(usage, 'anthropic-messages') };
-}
-
-/** Whether a usage reported any input, fresh or cached (a cache hit can come with a zero prompt count). */
-export function reportsInput(usage: ReportedUsage): boolean {
-  return usage.inputTokens > 0 || usage.cachedInputTokens > 0;
-}
-
-/**
- * Extracts visible text and refusal text from a Responses message `content` array or string.
- * Adjacent text parts concatenate directly (matching OpenAI's `output_text` semantics), while
- * refusals stay separated with `\n`.
- */
+/** Extracts visible text and refusal text from a Responses message `content` array or string. */
 export function textFromResponsesContent(value: unknown): string {
   if (typeof value === 'string') return value;
   if (!Array.isArray(value)) return '';
-  let result = '';
-  let prevWasText = false;
-  for (const part of value) {
-    if (!part || typeof part !== 'object') continue;
-    const record = part as Record<string, unknown>;
-    if (typeof record.text === 'string' && record.text.length > 0) {
-      result += result.length > 0 && !prevWasText ? `\n${record.text}` : record.text;
-      prevWasText = true;
-    } else if (typeof record.refusal === 'string' && record.refusal.length > 0) {
-      result += result.length > 0 ? `\n${record.refusal}` : record.refusal;
-      prevWasText = false;
-    }
-  }
-  return result;
+  return value
+    .filter((part): part is Record<string, unknown> => Boolean(part) && typeof part === 'object')
+    .map((part) => (
+      typeof part.text === 'string'
+        ? part.text
+        : typeof part.refusal === 'string'
+          ? part.refusal
+          : ''
+    ))
+    .filter((text) => text.length > 0)
+    .join('\n');
 }
 
 export function openAIChatFinishReason(
@@ -920,8 +814,6 @@ export function openAIChatFinishReason(
   incomplete: boolean,
   hasToolCalls = false,
 ): string | null {
-  // Chat has no `refusal` finish reason; `content_filter` is its standard one for a withheld answer.
-  if (finishReason === 'refusal') return 'content_filter';
   if (incomplete) return finishReason === 'length' || finishReason === 'content_filter' ? finishReason : null;
   return finishReason ?? (hasToolCalls ? 'tool_calls' : 'stop');
 }
@@ -1003,10 +895,10 @@ export function parseSseBlock(block: string): ParsedSseEvent | null {
   return dataLines.length > 0 ? { event, data: dataLines.join('\n') } : null;
 }
 
-/** Parses a complete SSE buffer into its events (LF, CRLF, or CR line endings); `remainder` is any unfinished trailing block (LF-joined, not resumable across chunk boundaries). */
+/** Parses a complete SSE buffer into its events; `remainder` is any unfinished trailing block (LF-joined, not resumable across chunk boundaries). */
 export function parseSseBuffer(buffer: string): { events: ParsedSseEvent[]; remainder: string } {
   const scanner = new SseBlockScanner();
-  const events = scanner.push(buffer.replace(/\r\n?/g, '\n')).flatMap((block) => parseSseBlock(block) ?? []);
+  const events = scanner.push(buffer).flatMap((block) => parseSseBlock(block) ?? []);
   return { events, remainder: scanner.flush() ?? '' };
 }
 
@@ -1022,53 +914,16 @@ export function encodeSseEvents(events: Array<{ event?: string; data: unknown | 
   return encoder.encode(chunks.join(''));
 }
 
-/** The message of an error body in any of the standards, or `fallback` (`Upstream error`). */
-export function extractErrorMessage(parsed: Record<string, unknown>, fallback = 'Upstream error'): string {
+/** The message of an error body in any of the standards, or a generic one. */
+export function extractErrorMessage(parsed: Record<string, unknown>): string {
   const error = parsed.error;
   if (error && typeof error === 'object' && !Array.isArray(error)) {
     const message = (error as Record<string, unknown>).message;
-    if (isNonEmptyString(message)) return message;
+    if (typeof message === 'string' && message.length > 0) return message;
   }
-  if (isNonEmptyString(parsed.message)) return parsed.message;
-  if (isNonEmptyString(error)) return error;
-  return fallback;
-}
-
-/** An error object, given the first usable message from around it when its own is missing or blank. */
-export function withOuterMessage(error: unknown, ...outer: unknown[]): unknown {
-  if (typeof error === 'string') return error.trim() ? error : (outer.find(isNonEmptyString) ?? error);
-  if (!isRecord(error) || isNonEmptyString(error.message)) return error;
-  const message = outer.find(isNonEmptyString);
-  return message === undefined ? error : { ...error, message };
-}
-
-/**
- * Upstream seller-account errors (quota, credit balance, credentials, org permissions) belong to the
- * seller's upstream account, never the buyer. Redact them to a generic message so account details,
- * balances, and identifiers are never forwarded and 402 never collides with the buyer payment flow.
- */
-const UPSTREAM_ACCOUNT_ERRORS: ReadonlySet<unknown> = new Set([
-  'billing_error',
-  'authentication_error',
-  'permission_error',
-  'insufficient_quota',
-  'billing_hard_limit_reached',
-  'billing_not_active',
-  'invalid_api_key',
-  'account_deactivated',
-]);
-
-export const UPSTREAM_UNAVAILABLE_MESSAGE = 'Upstream provider unavailable';
-
-export function isUpstreamAccountError(error: unknown, envelope?: Record<string, unknown>): boolean {
-  if (UPSTREAM_ACCOUNT_ERRORS.has(error)) return true;
-  if (isRecord(error) && (UPSTREAM_ACCOUNT_ERRORS.has(error.type) || UPSTREAM_ACCOUNT_ERRORS.has(error.code))) {
-    return true;
-  }
-  if (!envelope) return false;
-  return UPSTREAM_ACCOUNT_ERRORS.has(envelope.error)
-    || UPSTREAM_ACCOUNT_ERRORS.has(envelope.code)
-    || UPSTREAM_ACCOUNT_ERRORS.has(envelope.type);
+  if (typeof parsed.message === 'string' && parsed.message.length > 0) return parsed.message;
+  if (typeof error === 'string' && error.length > 0) return error;
+  return 'Upstream error';
 }
 
 /**
@@ -1168,30 +1023,6 @@ export interface ChatStreamParser {
   feed(data: Uint8Array, done: boolean): void;
 }
 
-/**
- * Chat tool-call slots. Some OpenAI-compatible upstreams send parallel calls under one index (or
- * none) and tell them apart only by `id`: an id seen before resumes its call, and a new id on an
- * occupied slot starts a new call instead of appending to it.
- */
-export function createChatToolSlotTracker(): {
-  resolve(id: string, index: number | null, calls: ReadonlyMap<number, { id?: string }>): number;
-} {
-  const slotByIndex = new Map<number, number>();
-  const slotById = new Map<string, number>();
-  let lastSlot: number | undefined;
-  return {
-    resolve(id, index, calls) {
-      let slot = (id ? slotById.get(id) : undefined) ?? (index !== null ? slotByIndex.get(index) : lastSlot);
-      const previousId = slot === undefined ? undefined : calls.get(slot)?.id;
-      if (slot === undefined || (id && previousId && id !== previousId)) slot = calls.size;
-      if (id) slotById.set(id, slot);
-      if (index !== null) slotByIndex.set(index, slot);
-      lastSlot = slot;
-      return slot;
-    },
-  };
-}
-
 export function createChatStreamParser(
   callbacks: ChatStreamCallbacks,
   fallbacks?: { id?: string; model?: string },
@@ -1204,7 +1035,13 @@ export function createChatStreamParser(
   let finishReason: string | null = null;
   let sawDoneMarker = false;
   const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
-  const toolSlots = createChatToolSlotTracker();
+  // Upstream `index` -> our tool call slot. Some OpenAI-compatible upstreams
+  // send parallel calls under one index (or none) and tell them apart only by
+  // `id`: an id seen before resumes its call, a new one starts a new call
+  // instead of appending to the last.
+  const slotByIndex = new Map<number, number>();
+  const slotById = new Map<string, number>();
+  let lastSlot: number | null = null;
   // Once any reasoning is encrypted, the rest of this answer's reasoning is dropped: an encrypted
   // item continues in later deltas without its marker. Text that may be the start of the marker
   // (`__ENCRYPTED_` with `REASONING__…` in the next delta) is held back until the next delta decides.
@@ -1298,7 +1135,17 @@ export function createChatStreamParser(
           const incomingId = typeof tc.id === 'string' && tc.id.length > 0 ? tc.id : '';
           const hasIndex = typeof tc.index === 'number' && Number.isFinite(tc.index);
           const rawIdx = hasIndex ? Math.max(0, Math.floor(tc.index as number)) : null;
-          const idx = toolSlots.resolve(incomingId, rawIdx, toolCalls);
+          let idx = incomingId ? slotById.get(incomingId) : undefined;
+          if (idx === undefined) {
+            idx = rawIdx !== null ? slotByIndex.get(rawIdx) : (lastSlot ?? undefined);
+            const current = idx !== undefined ? toolCalls.get(idx) : undefined;
+            if (idx === undefined || (incomingId && current?.id && incomingId !== current.id)) {
+              idx = toolCalls.size;
+            }
+          }
+          if (incomingId) slotById.set(incomingId, idx);
+          if (rawIdx !== null) slotByIndex.set(rawIdx, idx);
+          lastSlot = idx;
           const existing = toolCalls.get(idx);
           const tcId = incomingId || (existing?.id ?? '');
           const tcName = typeof fn.name === 'string' && fn.name.length > 0
