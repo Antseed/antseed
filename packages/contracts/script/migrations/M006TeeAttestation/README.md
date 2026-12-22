@@ -36,7 +36,8 @@ refuses to start before M005 is recorded. At its first run it pins N, the owner,
 the settings below and the auditor registry's `revocationNonce` in a checkpoint. A later run that asks for other
 values is refused. It compares the deployed code with the local build and checks the wiring and the owner.
 The deployment counts as active once the module holds slot 1 and every `TEE_AUDITORS` address has the TEE
-role. The runner then writes the history record `006-tee-attestation`, adds `teeAttestationAudits` to
+role, or, when any role was revoked since the first run, once the module holds slot 1: grant the missing
+roles yourself then. The runner then writes the history record `006-tee-attestation`, adds `teeAttestationAudits` to
 `current.json` and regenerates the node's contract addresses.
 
 Once the history record exists, the runner never wires again and checks only what can never change.

@@ -7,7 +7,7 @@ import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistr
 import { AntseedVerificationRegistry } from "../../verification/AntseedVerificationRegistry.sol";
 import { AntseedTeeAttestationAudits } from "../../verification/modules/AntseedTeeAttestationAudits.sol";
 import { DeployLocalFull } from "../../script/DeployLocalFull.s.sol";
-import { M006DeployTeeAttestation } from "../../script/migrations/M006TeeAttestation/Deploy.s.sol";
+import { M006DeployTeeAttestation } from "../../script/migrations/M006TeeAttestation/DeployTeeAttestation.s.sol";
 import { MockERC8004Registry } from "../mocks/MockERC8004Registry.sol";
 import { MockVerificationEmissionsGate } from "../mocks/MockVerificationEmissionsGate.sol";
 import { MockVerificationModule } from "../mocks/MockVerificationModule.sol";

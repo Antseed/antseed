@@ -33,7 +33,7 @@ const CONTRACT_NAME = 'AntseedTeeAttestationAudits';
 const TEE_SLOT = 1;
 const ZERO = '0x0000000000000000000000000000000000000000';
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
-const TARGET = 'script/migrations/M006TeeAttestation/Deploy.s.sol:M006DeployTeeAttestation';
+const TARGET = 'script/migrations/M006TeeAttestation/DeployTeeAttestation.s.sol:M006DeployTeeAttestation';
 const MAX_BPS = 10_000;
 const SETTINGS_ENV = [
   ['TEE_SLOT_ENABLED', 'teeSlotEnabled'],
@@ -47,8 +47,8 @@ const SETTINGS_ENV = [
 const BASELINE = ['registry', 'identityRegistry', 'auditorRegistry', 'verificationRegistry', 'emissionsGate'];
 
 function receiptFile(context, simulated = false) {
-  // M005's script is also named Deploy.s.sol, so its receipts share this path: the module's create tells them apart.
-  const file = (simulated ? simulationPath : broadcastPath)('Deploy.s.sol', context.canonical.chainId);
+  // Foundry names the receipts after the script file, so this name is no other migration's.
+  const file = (simulated ? simulationPath : broadcastPath)('DeployTeeAttestation.s.sol', context.canonical.chainId);
   return context.forkTest ? path.join(context.receiptDirectory, path.relative(CONTRACTS_ROOT, file)) : file;
 }
 
@@ -134,8 +134,6 @@ async function collectReceipts(context, checkpoint) {
   const created = parsed.contracts[CONTRACT_KEY];
   // Another deployment's receipts: nothing of this one.
   if (created ? !sameAddress(created.address, checkpoint[ADDRESS_FIELD]) : !checkpoint.contracts[CONTRACT_KEY]) return checkpoint;
-  // So is a file with any other create, as M005's: M006 deploys one contract, and M005's owner calls share its targets.
-  if (parsed.transactions.some((transaction) => transaction.to === null && transaction.hash !== created?.transactionHash)) return checkpoint;
   // The module's create and the owner's calls that wire it: its slot and its auditors' roles.
   const wiringTargets = [checkpoint.verificationRegistry, checkpoint.auditorRegistry];
   const transactions = parsed.transactions.filter((transaction) => sameAddress(transaction.from, checkpoint.owner)

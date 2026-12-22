@@ -3579,13 +3579,14 @@ test('M006 stays active once recorded, sends nothing on a rerun and still checks
   await assert.rejects(m006.observe(context), /M006 history address mismatch/);
 });
 
-test('M006 takes only its own create and the owner\'s wiring from the broadcast file it shares with M005', async (t) => {
+test('M006 takes only its own create and the owner\'s wiring from its own broadcast file, never M005\'s', async (t) => {
   const { makeContext, state } = await m006ObserveFixture(t);
   const context = makeContext(8453, 'receipts');
   const checkpoint = { ...m006Checkpoint(), contracts: {}, transactions: [] };
   await writeJsonAtomic(context.checkpointFile, checkpoint);
-  const file = path.join(context.receiptDirectory, 'broadcast', 'Deploy.s.sol', '8453', 'run-latest.json');
-  // M005's own broadcast: not this deployment's.
+  const broadcastFile = (target, script) => path.join(target.receiptDirectory, 'broadcast', script, '8453', 'run-latest.json');
+  const file = broadcastFile(context, 'DeployTeeAttestation.s.sol');
+  // Another deployment's broadcast: not this one's.
   await writeJsonAtomic(file, { chain: 8453, commit: 'c'.repeat(40), receipts: [], transactions: [
     { hash: `0x${'5'.repeat(64)}`, transactionType: 'CREATE', contractName: 'AntseedAuditorRegistry', contractAddress: M005_ADDRESSES.auditorRegistryAddress,
       arguments: [], transaction: { from: ADDRESS.ants, to: null, input: '0x' } },
@@ -3595,7 +3596,8 @@ test('M006 takes only its own create and the owner\'s wiring from the broadcast 
   assert.deepEqual(observed.deployment.checkpoint.transactions, []);
   assert.deepEqual(observed.deployment.checkpoint.contracts, {});
 
-  // A resume whose own create is already recorded: M005's owner calls reach the same auditor registry and verification registry, and are still not this deployment's.
+  // A resume whose own create is already recorded: M005's owner calls reach the same auditor registry and verification registry,
+  // but Foundry writes them to M005's own file, with or without a create among them.
   const word = (digit) => `0x${digit.repeat(64)}`;
   const owned = (hash, to, name) => ({
     hash, transactionType: to ? 'CALL' : 'CREATE', contractName: name, function: to ? name : null,
@@ -3611,11 +3613,13 @@ test('M006 takes only its own create and the owner\'s wiring from the broadcast 
   }));
   state.deployed = true;
   const resumed = makeContext(8453, 'resumed');
-  const resumedFile = path.join(resumed.receiptDirectory, 'broadcast', 'Deploy.s.sol', '8453', 'run-latest.json');
+  const resumedFile = broadcastFile(resumed, 'DeployTeeAttestation.s.sol');
   await writeJsonAtomic(resumed.checkpointFile, m006Checkpoint());
-  await writeJsonAtomic(resumedFile, { chain: 8453, commit: 'c'.repeat(40), receipts: receiptsOf(m005Calls), transactions: m005Calls });
-  const untouched = await m006.observe(resumed);
-  assert.deepEqual(untouched.deployment.checkpoint.transactions, m006Checkpoint().transactions);
+  for (const calls of [m005Calls, m005Calls.slice(1)]) {
+    await writeJsonAtomic(broadcastFile(resumed, 'Deploy.s.sol'), { chain: 8453, commit: 'c'.repeat(40), receipts: receiptsOf(calls), transactions: calls });
+    const untouched = await m006.observe(resumed);
+    assert.deepEqual(untouched.deployment.checkpoint.transactions, m006Checkpoint().transactions);
+  }
   assert.deepEqual(JSON.parse(await readFile(resumed.checkpointFile, 'utf8')), m006Checkpoint());
   // Its own resumed broadcast, with the owner's calls and no create, is recorded.
   const ownCalls = m005Calls.slice(1);
@@ -3628,7 +3632,7 @@ test('M006 takes only its own create and the owner\'s wiring from the broadcast 
   const broadcast = JSON.parse(await readFile(file, 'utf8'));
   broadcast.transactions[0].contractName = 'AntseedTeeAttestationAudits';
   const fresh = makeContext(8453, 'fresh');
-  await writeJsonAtomic(path.join(fresh.receiptDirectory, 'broadcast', 'Deploy.s.sol', '8453', 'run-latest.json'), broadcast);
+  await writeJsonAtomic(broadcastFile(fresh, 'DeployTeeAttestation.s.sol'), broadcast);
   process.env.VERIFICATION_OWNER = ADDRESS.ants;
   state.deployed = false;
   await assert.rejects(m006.observe(fresh), /M006 prior broadcast exists/);
