@@ -8735,7 +8735,9 @@ test('a streamed image is timed by its first frame, and its billed tokens give t
   await invokeProxy(proxy, imageRequest(true))
 
   const health = sellerHealthOf(proxy, slow, clock.now())
-  assert.deepEqual(health.media, { firstTokenMs: null, streamFirstTokenMs: SELLER_MS })
+  assert.equal(health.media.firstTokenMs, null)
+  assert.equal(health.media.streamFirstTokenMs, SELLER_MS)
+  assert.ok(health.media.streamCompleteMs >= SELLER_MS, 'the end of the stream is timed for ranking')
   assert.equal(health.streamFirstTokenMs, null)
   assert.equal(health.tokensPerSecond, null)
 })

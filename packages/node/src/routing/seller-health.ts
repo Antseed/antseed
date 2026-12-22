@@ -110,9 +110,11 @@ export type SellerHealthStats = {
 
 /**
  * When a seller's image or speech answers come; see `SellerHealthStats.media`. `firstTokenMs` is the whole time of
- * answers without a stream, `streamFirstTokenMs` the time to the first frame of streamed ones.
+ * answers without a stream, `streamFirstTokenMs` the time to the first frame of streamed ones (what the wait before
+ * trying another seller reads), and `streamCompleteMs` the time to their end (what ranking reads: an early preview
+ * frame says nothing of when the answer is done).
  */
-export type SellerMediaTiming = { firstTokenMs: number | null; streamFirstTokenMs: number | null }
+export type SellerMediaTiming = { firstTokenMs: number | null; streamFirstTokenMs: number | null; streamCompleteMs: number | null }
 
 export type SellerSuccessTiming = {
   /** Time until the answer started. For a non-streamed answer, the whole request. */
@@ -160,7 +162,10 @@ function parseMediaTiming(raw: unknown): SellerMediaTiming | null {
   const saved = raw as Record<string, unknown>
   const firstTokenMs = finiteNonNegative(saved.firstTokenMs) ? saved.firstTokenMs : null
   const streamFirstTokenMs = finiteNonNegative(saved.streamFirstTokenMs) ? saved.streamFirstTokenMs : null
-  return firstTokenMs === null && streamFirstTokenMs === null ? null : { firstTokenMs, streamFirstTokenMs }
+  const streamCompleteMs = finiteNonNegative(saved.streamCompleteMs) ? saved.streamCompleteMs : null
+  return firstTokenMs === null && streamFirstTokenMs === null && streamCompleteMs === null
+    ? null
+    : { firstTokenMs, streamFirstTokenMs, streamCompleteMs }
 }
 
 function finiteNonNegative(value: unknown): value is number {
@@ -209,10 +214,17 @@ export class SellerHealthBook {
         // A stream's first frame can come long before the media is done, so it never stands for the whole time
         // of an answer without a stream: each kind of answer keeps its own figure.
         if (initialResponseMs === null) return next
-        const media = stats.media ?? { firstTokenMs: null, streamFirstTokenMs: null }
-        next.media = timing.streamed
-          ? { ...media, streamFirstTokenMs: ema(media.streamFirstTokenMs, initialResponseMs) }
-          : { ...media, firstTokenMs: ema(media.firstTokenMs, initialResponseMs) }
+        const media = stats.media ?? { firstTokenMs: null, streamFirstTokenMs: null, streamCompleteMs: null }
+        if (!timing.streamed) {
+          next.media = { ...media, firstTokenMs: ema(media.firstTokenMs, initialResponseMs) }
+          return next
+        }
+        const mediaStreamMs = finiteNonNegative(timing.streamMs) ? timing.streamMs : null
+        next.media = {
+          ...media,
+          streamFirstTokenMs: ema(media.streamFirstTokenMs, initialResponseMs),
+          streamCompleteMs: mediaStreamMs === null ? media.streamCompleteMs : ema(media.streamCompleteMs, initialResponseMs + mediaStreamMs),
+        }
         return next
       }
       const outputTokens = finiteNonNegative(timing.outputTokens) ? timing.outputTokens : 0
@@ -442,8 +454,9 @@ function median(values: number[]): number | null {
 }
 
 /**
- * When the buyer saw the seller's answers start: for a streamed request, on its streams when it has any; for an
- * image or speech request, on its media answers only.
+ * When the buyer saw the seller's answers start, what the wait before trying another seller reads. A streamed request
+ * reads a measured stream start when it has one, and otherwise the time of whole answers, which is never shorter. A
+ * request without a stream never reads a stream start. An image or speech request reads media answers only, never text.
  */
 function observedFirstTokenMs(stats: SellerHealthStats | null, { streamed = false, media = false }: TimingMode = {}): number | null {
   const timing = media ? stats?.media : stats
@@ -452,6 +465,16 @@ function observedFirstTokenMs(stats: SellerHealthStats | null, { streamed = fals
 
 /** Which of a seller's timings a request reads: of streamed or whole answers, of text or of media. */
 type TimingMode = Pick<RouteRequestShape, 'streamed' | 'media'>
+
+/**
+ * When the answer is expected to start, for ranking. A streamed image or speech answer counts until its end, as
+ * the time of a whole one would: a seller whose preview frame comes first can finish last. Everything else counts
+ * its start, as `observedFirstTokenMs`; text adds its generation time from the seller's speed.
+ */
+function observedRankingMs(stats: SellerHealthStats | null, mode: TimingMode = {}): number | null {
+  if (mode.media && mode.streamed) return stats?.media?.streamCompleteMs ?? stats?.media?.firstTokenMs ?? null
+  return observedFirstTokenMs(stats, mode)
+}
 
 /**
  * The buyer's own speed for a seller, or null where `fallback` (the speed it reports, or the network's typical
@@ -482,7 +505,7 @@ function throughputSample(outputTokens: number, durationMs: number | null): numb
 export function networkSpeed(stats: Array<SellerHealthStats | null>, mode: TimingMode = {}): NetworkSpeed {
   return {
     firstTokenMs: median(stats.flatMap((entry) => {
-      const ms = observedFirstTokenMs(entry, mode)
+      const ms = observedRankingMs(entry, mode)
       return ms != null ? [ms] : []
     })) ?? DEFAULT_FIRST_TOKEN_MS,
     // Image and speech requests count no generation time, so they read no text speed.
@@ -501,7 +524,7 @@ export function scoreAdaptiveRoute(
   timeValueUsdPerSecond = DEFAULT_TIME_VALUE_USD_PER_SECOND,
 ): AdaptiveRouteScore {
   const probability = successProbability(stats, reportedSuccessPrior(input.reported) ?? SELLER_SUCCESS_PRIOR)
-  const ownFirstTokenMs = observedFirstTokenMs(stats, shape)
+  const ownFirstTokenMs = observedRankingMs(stats, shape)
   // The first-token time a seller reports is timed on generated text, so it says nothing of when media comes.
   const reportedFirstTokenMs = shape.media ? undefined : input.reported?.firstTokenMsP50
   const firstTokenMs = ownFirstTokenMs ?? reportedFirstTokenMs ?? network.firstTokenMs
@@ -692,8 +715,6 @@ export function adaptiveFirstTokenTimeoutMs(
   { media = false }: { media?: boolean } = {},
 ): number | null {
   if (!stats || stats.successes < 2) return null
-  // A streamed answer is timed on the seller's stream starts alone, once it has any: its answers without a
-  // stream, fast or slow, say nothing about when a stream starts.
   const firstTokenMs = observedFirstTokenMs(stats, { streamed, media })
   // A seller the buyer knows but has not timed this kind of media from (its record may predate media timings)
   // still gets the longest wait, so one that stalls does not hold the request until the transport gives up.
