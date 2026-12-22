@@ -6500,6 +6500,7 @@ export class BuyerProxy {
       ...(teeBinding ? { channelBinding: teeBinding } : {}),
     }
     let streamedStatusCode = 0
+    let streamStarted = false
     let advertisedStreamErrorTrailer = false
     // What the client got, read to tell whether it got a whole answer: only
     // when the adapter rewrites the stream, otherwise it is the seller's own.
@@ -6520,9 +6521,6 @@ export class BuyerProxy {
     let held = null as Uint8Array[] | null
     let heldBytes = 0
     let holdTimer: ReturnType<typeof setTimeout> | undefined
-    let streamEnded = false
-    // Set once the seller starts streaming: when the first frame arrived, its body, and its tracker.
-    const stream: { start: { at: number; body: Uint8Array; tracker: SseStreamTracker } | null } = { start: null }
     const writeToClient = (bytes: Uint8Array): void => {
       if (bytes.length === 0) return
       if (held) return void held.push(bytes)
@@ -6538,21 +6536,21 @@ export class BuyerProxy {
       if (streamResponseAdapter) flushStreamHead()
       frames.forEach(writeToClient)
     }
-    const releaseAtContent = (seller: Uint8Array): void => {
-      if (!held) return
-      heldBytes += seller.length
-      if (stream.start?.tracker.preContent === 'content' || heldBytes > MAX_STREAM_HOLD_BYTES) releaseHeld()
-    }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
     try {
       if (wantsStreaming) {
+        // Set once the seller starts streaming: when the first frame arrived, its body, and its tracker.
+        const stream: { start: { at: number; body: Uint8Array; tracker: SseStreamTracker } | null } = { start: null }
+        const releaseAtContent = (seller: Uint8Array): void => {
+          if (!held) return
+          heldBytes += seller.length
+          if (stream.start?.tracker.preContent === 'content' || heldBytes > MAX_STREAM_HOLD_BYTES) releaseHeld()
+        }
         const response = await this._node.sendRequestStream(selectedPeer, requestForPeer, {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
-            if (!metadata.streaming) {
-              streamEnded = true // A whole response ends a stream too.
-              return
-            }
+            if (!metadata.streaming) return
+            streamStarted = true
             // The seller is answering: from here a slow answer is still an answer.
             sellerClock.stopDeadline()
             const at = Date.now()
@@ -6608,7 +6606,6 @@ export class BuyerProxy {
           onResponseChunk: (chunk: SerializedHttpResponseChunk) => {
             const started = stream.start
             if (!started) return
-            streamEnded = chunk.done
             this._markModelActivity()
             if (!streamResponseAdapter) {
               writeToClient(chunk.data)
@@ -6835,11 +6832,8 @@ export class BuyerProxy {
         })
       }
     } catch (err) {
-      // Read after `finish`: a frame the drop cut short counts as content. A stream that ended may have been priced.
-      stream.start?.tracker.finish()
-      const streamFailed = held !== null && !streamEnded && !requestSignal.aborted && faultAttributionOf(err) !== 'buyer'
-        && ['opening', 'failed'].includes(stream.start?.tracker.preContent ?? '')
-      if (!streamFailed) releaseHeld()
+      // Never retried: a seller whose connection dropped finishes the answer and charges for it.
+      releaseHeld()
       pendingStreamHead = null
       const latencyMs = Date.now() - startTime
       const timedOut = sellerClock.deadlineSignal.aborted && !requestSignal.aborted
@@ -7013,10 +7007,9 @@ export class BuyerProxy {
           : { errorMessage: message, timedOut },
       )
 
-      if (streamFailed) return { ...failureResult, streamFailed }
-      // Otherwise, once the seller started streaming, never fall back to another seller even if native
+      // Once the seller started streaming, never fall back to another seller even if native
       // HTTP headers were still staged waiting for the first payload byte.
-      if (stream.start) {
+      if (streamStarted) {
         const trace = traceFor(res)
         if (trace && trace.interrupted === null) {
           trace.interrupted = fault === 'buyer' ? 'buyer' : 'seller'

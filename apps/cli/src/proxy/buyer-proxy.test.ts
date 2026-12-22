@@ -10311,7 +10311,7 @@ const RELAY_ERROR = 'event: error\ndata: upstream failed\n\n'
 const streamReset = (): never => { throw new Error('connection reset by peer') }
 
 /** Two sellers of one model: the first streams `chunks`, the second answers. */
-async function askTwoSellers(chunks: string[], options: { drop?: boolean; failAfterEnd?: boolean; endsWhole?: boolean; startBody?: string; path?: string; headers?: Record<string, string>; protocol?: 'openai-responses' } = {}) {
+async function askTwoSellers(chunks: string[], options: { drop?: boolean; startBody?: string; path?: string; headers?: Record<string, string>; protocol?: 'openai-responses' } = {}) {
   const { cheap, pricier } = makeModelSellers()
   if (options.protocol) for (const peer of [cheap, pricier]) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': [options.protocol] } } }
   const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
@@ -10320,10 +10320,7 @@ async function askTwoSellers(chunks: string[], options: { drop?: boolean; failAf
   ;(proxy as any)._node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
     sent.push({ peerId: peer.peerId, requestId: request.requestId })
     const seller = peer.peerId === cheap.peerId
-      ? streamingSellerStub(chunks, undefined, { ...options, ...(options.drop || options.failAfterEnd ? { failAfterChunks: streamReset } : {}), ...(options.endsWhole ? { failAfterChunks: () => {
-        callbacks.onResponseStart?.(jsonResponse(request.requestId, 200, { usage: { prompt_tokens: 1000 } }), { streaming: false })
-        return streamReset()
-      } } : {}) })
+      ? streamingSellerStub(chunks, undefined, { startBody: options.startBody, ...(options.drop ? { failAfterChunks: streamReset } : {}) })
       : streamingSellerStub([options.protocol === 'openai-responses'
         ? 'data: {"type":"response.output_text.delta","delta":"second"}\n\ndata: {"type":"response.completed","response":{"id":"second","status":"completed","output":[]}}\n\n'
         : textChatStream('second')])
@@ -10341,7 +10338,6 @@ test('a stream that fails before any content goes to the next seller, under its 
     ['an error chunk with a seller code', [': keepalive\n\n', OPENING_FRAME.slice(0, 40), OPENING_FRAME.slice(40), 'data: {"error":{"code":"server_error"}}\n\ndata: [DONE]\n\n']],
     ['an error frame with a seller type', [OPENING_FRAME, 'event: error\ndata: {"type":"server_error","message":"busy"}\n\n']],
     ['an opening frame that came with the head', [RELAY_ERROR], { startBody: OPENING_FRAME }],
-    ['a dropped connection', [OPENING_FRAME], { drop: true }],
     ['a failed Responses stream', [created, 'data: {"type":"response.failed","response":{"id":"first","error":{"code":"server_error"},"output":[]}}\n\n'], responses],
     ['a translated stream', [OPENING_FRAME, RELAY_ERROR], { path: '/v1/responses' }],
   ]
@@ -10400,16 +10396,16 @@ test('a stream stays with its seller once anything but a known opening frame cam
     ['a finish reason', [OPENING_FRAME, FINISH_FRAME, RELAY_ERROR]],
     ['an unknown frame', [OPENING_FRAME, 'data: {"type":"vendor.note"}\n\n', RELAY_ERROR]],
     ['malformed JSON', [OPENING_FRAME, 'data: {"choices":[{"delta":{"con\n\n', RELAY_ERROR]],
-    ['JSON a drop cut short', [OPENING_FRAME, 'data: {"choices":[{"delta":{"con'], { drop: true }],
+    // The seller finishes a dropped answer and charges for it, so another seller would be paid twice.
+    ['a dropped connection', [OPENING_FRAME], { drop: true }],
+    ['a connection that dropped after an error', [OPENING_FRAME, RELAY_ERROR], { drop: true }],
     ['a request that is too long', [OPENING_FRAME, 'data: {"error":{"code":"context_length_exceeded","type":"server_error"}}\n\n']],
     ['an error of unknown cause', [OPENING_FRAME, 'data: {"error":{"message":"no"}}\n\n']],
     ['an error the buyer\'s billing does not see', [OPENING_FRAME, 'event: error\rdata: upstream failed\r\r']],
     ['the same error, its opening frame with the head', ['event: error\rdata: upstream failed\r\r'], { startBody: OPENING_FRAME }],
-    ['the same error, and a failure in the buyer once the stream ended', [OPENING_FRAME, 'event: error\rdata: upstream failed\r\r'], { failAfterEnd: true }],
     ['an error with a second code that blames the request', [OPENING_FRAME, 'event: error\ndata: {"code":"context_length_exceeded","error":{"type":"server_error"}}\n\n']],
-    ['a failure in the buyer once a whole response ended the stream', [OPENING_FRAME], { endsWhole: true }],
     ['an error with an unknown nested code', [OPENING_FRAME, 'event: error\ndata: {"type":"error","error":{"type":"server_error","code":"error"}}\n\n']],
-    ['a chunk that names no role', ['data: {"choices":[{"index":0,"delta":{}}]}\n\n'], { drop: true }],
+    ['a chunk that names no role', ['data: {"choices":[{"index":0,"delta":{}}]}\n\n', RELAY_ERROR]],
     ['usage only billing reads', [OPENING_FRAME, ' data: {"usage":{"prompt_tokens":1000}}\n\n', RELAY_ERROR]],
     ['a clean end', [OPENING_FRAME]],
     ['a pinned seller', [OPENING_FRAME, RELAY_ERROR], { headers: { 'x-antseed-pin-peer': 'a'.repeat(40) } }],
