@@ -71,7 +71,7 @@ This is a search for an **LLM API without an account**, not a search for a free 
 
 ## The short answer
 
-Two providers need zero account for basic use: Pollinations' original text endpoint and LLM7, which accepts the literal string `unused` as an API key. Antseed needs no account and no funds to start: models that a provider serves for free answer right away, and paid models are paid per request from a balance you fund. Puter needs no key from the developer, but the end user gets prompted to log into a Puter account to cover the cost. Everything else on this list — OpenRouter's free tier, Google AI Studio, Groq, Cloudflare Workers AI, GitHub Models, and Hugging Face's Inference API — markets itself as easy and free, and every one of them requires an account before you get a real completion.
+Three options need zero account for basic use. Two are hosted endpoints: Pollinations' original text endpoint and LLM7, which accepts the literal string `unused` as an API key. The third is Antseed, a gateway you run yourself, which needs no account and no funds to start: models that a provider serves for free answer right away, and paid models are paid per request from a balance you fund. Puter needs no key from the developer, but the end user gets prompted to log into a Puter account to cover the cost. Everything else on this list — OpenRouter's free tier, Google AI Studio, Groq, Cloudflare Workers AI, GitHub Models, and Hugging Face's Inference API — markets itself as easy and free, and every one of them requires an account before you get a real completion.
 
 ## How we checked this
 
@@ -133,17 +133,22 @@ The quickest way in is to paste one line into your coding agent (Claude Code, Co
 Set up Antseed for me: https://antseed.com/skill.md
 ```
 
-The agent installs the gateway, shows you an answer from a free model at $0.00, creates an API key for your tools and only then tells you how to add funds. To do it yourself on macOS or Linux (Node.js 20+):
+The agent installs the gateway, tries a free model if one is available and shows you the answer at $0.00, creates an API key for your tools and only then tells you how to add funds. To do it yourself on macOS or Linux (Node.js 20+), installing for your user:
 
 ```bash
-curl -fsSL https://antseed.com/install.sh | bash
+curl -fsSL https://antseed.com/install.sh | bash -s -- --local
 ```
 
-On first run the CLI generates a secp256k1 key at `~/.antseed/identity.key`. That one key is your peer ID, your signing identity and your wallet, all at once. There's no signup screen anywhere in this flow. The gateway serves an OpenAI- and Anthropic-compatible API at `http://localhost:8379/v1`, protected by API keys you create on your own machine (`antseed gateway key create`), so nothing about you is registered anywhere.
+On a server, follow the [server install](/docs/install#on-a-server) instead.
+
+On first run the CLI generates a secp256k1 key at `~/.antseed/identity.key`. That one key is your peer ID, your signing identity and your wallet, all at once. There's no signup screen anywhere in this flow. The gateway serves an OpenAI- and Anthropic-compatible API at `http://localhost:8379/v1`, protected by API keys you create on your own machine, so nothing about you is registered anywhere. Create one and put the secret it prints into `ANTSEED_API_KEY`, then list the models:
 
 ```bash
+export ANTSEED_API_KEY=$(antseed gateway key create --label "Blog quickstart" --json | jq -r .apiKey)
 curl http://localhost:8379/v1/models -H "Authorization: Bearer $ANTSEED_API_KEY"
 ```
+
+The [Quickstart](/docs/quickstart) takes it from there to your first completion.
 
 Free models are real but limited: providers that serve a model at $0 usually cap it, for example per address per day. For every other model you fund the workspace's wallet: by card in the Gateway Console or Antseed Desktop (between $1 and $200 a payment, not available in every region; US customers also have a Stripe-powered option), or by sending USDC on Base from an exchange or another wallet. You don't need to hold crypto first: a card payment delivers USDC for you. [Funding](/docs/gateway/funding) has the details. Each provider sets its own price per million input and output tokens, and you pay per request.
 
