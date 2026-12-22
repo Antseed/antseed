@@ -123,7 +123,7 @@ export interface BuyerPaymentConfig {
   maxVideoRequestUsdc?: bigint;
   /**
    * Max ratio of a seller's claimed cost to the buyer's own cost of the response, before rounding.
-   * Default: 1; 1.4 for an estimate from raw bytes, and before a token claim is refused.
+   * Unset: 1, but 1.4 for an estimate from raw bytes and before a token claim is refused.
    * Never applies to a video.
    */
   costToleranceMultiplier?: number;
@@ -2255,7 +2255,7 @@ export class BuyerPaymentManager {
     if (claim > 0n) {
       const maxAcceptable = byteEstimatedTokens
         ? BigInt(Math.ceil(Number(buyerEstimatedRequestCost) * this._costTolerance))
-        : maxAcceptableClaim(buyerEstimatedRequestCost, this._costToleranceFor(requestBilling), 1n);
+        : maxAcceptableClaim(buyerEstimatedRequestCost, this._costToleranceFor(requestBilling));
       if (claim > maxAcceptable) {
         debugWarn(
           `[BuyerPayment] Seller claimed ${claim} exceeds buyer estimate ${buyerEstimatedRequestCost} — capping at ${maxAcceptable}`,
@@ -2561,6 +2561,8 @@ export class BuyerPaymentManager {
     const reportedOutputTokens = BigInt(payload.outputTokens ?? '0');
 
     const unitBillingModel = requestBilling?.unitModel;
+    // Tokens and units are rounded apart: two parts when the buyer's own record of the answer has both.
+    const roundedParts = unitBillingModel && record?.usage && record.usage.inputTokens + record.usage.outputTokens > 0n ? 2n : 1n;
 
     // Validate the seller's claimed cost if reported
     if (payload.billingUsage) {
@@ -2596,7 +2598,7 @@ export class BuyerPaymentManager {
           const observedUnitUsage = requestBilling.observedUnitUsage;
           // Rounding in the token part is not a unit cost: a large token cost
           // would otherwise put an honest claim above the units' own allowance.
-          const tokenCostWithRounding = maxAcceptableClaim(tokenEstimate, 1);
+          const tokenCostWithRounding = maxAcceptableClaim(tokenEstimate, 1, roundedParts) || roundedParts - 1n;
           const claimedUnitCost = sellerTotalCost > tokenCostWithRounding
             ? sellerTotalCost - tokenCostWithRounding
             : 0n;
@@ -2619,7 +2621,7 @@ export class BuyerPaymentManager {
         if (sellerTotalCost > 0n && buyerEstimate <= 0n) {
           throw new Error("Positive NeedAuth total cost recomputed to zero");
         }
-        const maxAcceptable = maxAcceptableClaim(buyerEstimate, this._costToleranceFor(requestBilling));
+        const maxAcceptable = maxAcceptableClaim(buyerEstimate, this._costToleranceFor(requestBilling), roundedParts);
         if (sellerTotalCost > maxAcceptable) {
           throw new Error(`Seller total cost ${sellerTotalCost} exceeds buyer estimate ${buyerEstimate}`);
         }
@@ -2659,7 +2661,7 @@ export class BuyerPaymentManager {
           ? BigInt(Math.max(0, Number(sellerIn) - Number(sellerCached)))
           : sellerIn);
         const buyerEstimate = computeCostUsdc(Number(freshIn), Number(sellerOut), pricing, Number(sellerCached));
-        const maxAcceptable = BigInt(Math.ceil(Number(buyerEstimate) * this._costTolerance));
+        const maxAcceptable = maxAcceptableClaim(buyerEstimate, this._costTolerance);
         if (buyerEstimate <= 0n && sellerCost > 0n && isUnitBilledProtocol(buyerBillingContext?.serviceApiProtocol)) {
           debugWarn(
             `[BuyerPayment] NeedAuth rejected: positive unit cost recomputed to zero`,
@@ -2688,7 +2690,7 @@ export class BuyerPaymentManager {
     // the frame is not refused: the rest is signed only while it fits the
     // overdraft window, like any prompt.
     const verifiableCost = record
-      ? maxAcceptableClaim(record.costUsdc, this._costToleranceFor(requestBilling), unitBillingModel ? 2n : 1n)
+      ? maxAcceptableClaim(record.costUsdc, this._costToleranceFor(requestBilling), roundedParts)
       : 0n;
     if (verifiedCostDelta > verifiableCost) {
       debugWarn(

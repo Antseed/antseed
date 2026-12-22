@@ -173,6 +173,14 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
     });
   });
 
+  it('with costToleranceMultiplier set to 1, its default, still counts and signs an honest claim that differs by rounding', async () => {
+    await newManager({ costToleranceMultiplier: 1 });
+    deliver('explicit-default', OWN_COST);
+    await sellerClaims('explicit-default', OWN_COST + ROUNDING, OWN_COST);
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(OWN_COST + ROUNDING);
+    expect(signed()).toBe(OWN_COST + ROUNDING);
+  });
+
   describe('a response whose body carried no usage', () => {
     const enc = new TextEncoder();
 
@@ -362,7 +370,10 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
         tokenPricing: answer.tokenPricing,
       });
       manager.recordObservedUnitUsage(requestId, { units });
-      manager.recordDeliveredResponse(sellerPeerId, requestId, { costUsdc: answer.own });
+      manager.recordDeliveredResponse(sellerPeerId, requestId, {
+        costUsdc: answer.own,
+        usage: { inputTokens: BigInt(answer.reportedTokens), cachedInputTokens: 0n, outputTokens: 0n, unitUsage: { units } },
+      });
       await manager.handleNeedAuth(sellerPeerId, {
         channelId,
         requestId,
@@ -381,6 +392,7 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
     it.each([
       { name: 'both parts round up', tokens: 23, tokenPrice: 0.06521739173913044, images: 1, imagePrice: 0.06250750000001, excess: 2n },
       { name: 'a token cost large enough for its float32 price to matter', tokens: 90_000_000, tokenPrice: 1.00000005, images: 1, imagePrice: 0.04, excess: 5n },
+      { name: 'both parts round up, the tokens from zero at the buyer', tokens: 23, tokenPrice: 0.02173913045652174, images: 1, imagePrice: 0.06250750000001, excess: 2n },
       { name: 'only the token part rounds up, with no image delivered', tokens: 23, tokenPrice: 0.06521739173913044, images: 0, imagePrice: 0.04, excess: 1n },
     ])('counts an honest image claim in full: $name', async ({ tokens, tokenPrice, images, imagePrice, excess }) => {
       // The seller prices with the values it configured, the buyer with what their float32 reads back as.
@@ -398,6 +410,30 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       await claimImage('image-tokens-inflated', { claim: 56_000n, own: 41_000n, reportedTokens: 16_000, images: 1, imagePrice: 0.04, tokenPricing: PRICING });
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(41_002n);
       expect(signed()).toBe(56_000n);
+    });
+
+    it.each([[2n, 2n], [3n, 0n]])('a one-unit ranking has one rounded part: a claim of %s verifies %s', async (claim, verified) => {
+      const units = { completed_requests: 1 };
+      manager.trackRequestBilling('ranking', {
+        context: { sellerPeerId, provider: 'example', service: 'example-ranker', serviceApiProtocol: 'irp-suggest', unitLimits: units },
+        requestFacts: { kind: 'routing', protocol: 'irp-suggest', candidateIds: ['a'] },
+        unitModel: { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.000001 }] },
+      });
+      manager.recordObservedUnitUsage('ranking', { units });
+      manager.recordDeliveredResponse(sellerPeerId, 'ranking', { costUsdc: 1n, usage: { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 0n, unitUsage: { units } } });
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requestId: 'ranking',
+        requiredCumulativeAmount: claim.toString(),
+        currentAcceptedCumulative: '0',
+        deposit: RESERVE.toString(),
+        lastRequestCost: claim.toString(),
+        inputTokens: '0',
+        outputTokens: '0',
+        billingUsage: { version: 1, units: { completed_requests: '1' } },
+      }, mux);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(verified);
+      expect(signed()).toBe(verified);
     });
 
     it('refuses a one-off video NeedAuth whose reported seconds price below the video\'s price, and signs the honest report', async () => {

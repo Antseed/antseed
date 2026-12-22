@@ -216,12 +216,12 @@ const FLOAT32_PRICE_STEPS = 1n << 23n;
  * The most a seller may claim for work the buyer prices at `buyerCost` itself:
  * that cost times `multiplier`, plus room for rounding. A seller prices with
  * the values it configured and the buyer with the float32 it announced, so
- * each part of an honest claim rounded on its own (`roundedParts`: tokens and
- * units, or 1 for tokens alone) can end one base unit above the buyer's, and
- * the prices themselves differ by less than 1 part in 2^23. Nothing is
- * acceptable for work the buyer prices at zero.
+ * each part of an honest claim rounded on its own (`roundedParts`: 2 for tokens
+ * and units together) can end one base unit above the buyer's, and the prices
+ * themselves differ by less than 1 part in 2^23. Nothing is acceptable for work
+ * the buyer prices at zero.
  */
-export function maxAcceptableClaim(buyerCost: bigint, multiplier: number, roundedParts = 2n): bigint {
+export function maxAcceptableClaim(buyerCost: bigint, multiplier: number, roundedParts = 1n): bigint {
   if (buyerCost <= 0n || !Number.isFinite(multiplier) || multiplier <= 0) return 0n;
   const rounding = roundedParts + buyerCost / FLOAT32_PRICE_STEPS;
   if (multiplier === 1) return buyerCost + rounding;

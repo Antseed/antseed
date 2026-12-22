@@ -57,17 +57,17 @@ describe('unit billing registry', () => {
 
 describe('maxAcceptableClaim', () => {
   it('allows one base unit per rounded part and 1 part in 2^23 above the buyer\'s own cost, and no more', () => {
-    expect(maxAcceptableClaim(1n, 1, 1n)).toBe(2n);
-    expect(maxAcceptableClaim(100_000n, 1, 1n)).toBe(100_001n);
-    expect(maxAcceptableClaim(100_000n, 1)).toBe(100_002n);
-    expect(maxAcceptableClaim((1n << 23n) - 1n, 1)).toBe((1n << 23n) + 1n);
-    expect(maxAcceptableClaim(1n << 23n, 1)).toBe((1n << 23n) + 3n);
+    expect(maxAcceptableClaim(1n, 1)).toBe(2n);
+    expect(maxAcceptableClaim(100_000n, 1)).toBe(100_001n);
+    expect(maxAcceptableClaim(100_000n, 1, 2n)).toBe(100_002n);
+    expect(maxAcceptableClaim((1n << 23n) - 1n, 1)).toBe(1n << 23n);
+    expect(maxAcceptableClaim(1n << 23n, 1)).toBe((1n << 23n) + 2n);
     // Exact past the integers a double holds.
-    expect(maxAcceptableClaim((1n << 53n) + 3n, 1)).toBe(9_007_200_328_482_821n);
+    expect(maxAcceptableClaim((1n << 53n) + 3n, 1)).toBe(9_007_200_328_482_820n);
   });
 
   it('applies a multiplier before the rounding allowance', () => {
-    expect(maxAcceptableClaim(100_000n, 1.4)).toBe(140_002n);
+    expect(maxAcceptableClaim(100_000n, 1.4)).toBe(140_001n);
   });
 
   it('accepts nothing for work the buyer prices at zero or less', () => {
@@ -102,12 +102,12 @@ describe('validateUnitBillingUsage at a multiplier of 1', () => {
 
   it('accepts the buyer\'s price and rounding above it', () => {
     expect(validateUnitBillingUsage(model, context, oneImage, 40_000n, 1, observed)).toBe(40_000n);
-    expect(validateUnitBillingUsage(model, context, oneImage, 40_002n, 1, observed)).toBe(40_000n);
+    expect(validateUnitBillingUsage(model, context, oneImage, 40_001n, 1, observed)).toBe(40_000n);
   });
 
   it('refuses a cost above the buyer\'s price plus rounding', () => {
-    expect(() => validateUnitBillingUsage(model, context, oneImage, 40_003n, 1, observed))
-      .toThrow('Seller unit billing cost 40003 exceeds buyer estimate 40000');
+    expect(() => validateUnitBillingUsage(model, context, oneImage, 40_002n, 1, observed))
+      .toThrow('Seller unit billing cost 40002 exceeds buyer estimate 40000');
   });
 
   it('refuses a positive cost for units that price to zero', () => {
