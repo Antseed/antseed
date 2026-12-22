@@ -10,6 +10,7 @@ import { loadConfig } from '../../../config/loader.js'
 import type { AntseedConfig } from '../../../config/types.js'
 import {
   loadCryptoContext,
+  createChannelsClient,
   createDepositsClient,
   createEmissionsClient,
   requireCryptoConfig,
@@ -300,7 +301,8 @@ interface OnChainChannelState {
 async function readOnChainChannelState(config: AntseedConfig, rows: DaemonChannelRow[]): Promise<OnChainChannelState> {
   const state: OnChainChannelState = { locked: new Map(), status: new Map() }
   try {
-    const crypto = requireCryptoConfig(config)
+    // The configured contract can be a seller's facade, which names the one that holds the channels.
+    const crypto = { ...requireCryptoConfig(config), channelsContractAddress: await createChannelsClient(config).readAddress }
     const states: Awaited<ReturnType<typeof readChannelStates>> = new Map()
     await inParts(rows, async (part) => {
       const read = await readChannelStates(crypto, part.map((row) => row.channelId), new Map(part.map((row) => [row.channelId, row.seller]))).catch(() => [])

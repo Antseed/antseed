@@ -589,6 +589,8 @@ export interface Channel {
   closeRequestedAt: number | null
   /** Already settled to the seller on chain; null when the chain was not read. `spent - settled` is authorized but not yet charged. */
   settled: Usdc | null
+  /** The buyer stopped using it, but the chain still holds its reserve. */
+  retired?: true
 }
 
 /** AntseedChannels' grace period between an on-chain close request and the withdrawal. */

@@ -39,7 +39,7 @@ describe('status and countdown', () => {
 
 describe('balances', () => {
   it('sums unsettled spend over open channels only', () => {
-    expect(pendingSpend([channel({}), channel({ status: 'settled', spent: '9.000000', settled: '0.000000' }), channel({ settled: null, spent: '0.100000' })])).toBeCloseTo(0.4)
+    expect(pendingSpend([channel({}), channel({ status: 'settled', spent: '9.000000', settled: '0.000000' }), channel({ settled: null, spent: '0.100000' }), channel({ retired: true })])).toBeCloseTo(0.4)
   })
   it('sums what withdrawable channels return', () => {
     expect(withdrawableSummary([channel({ status: 'withdrawable' }), channel({})])).toEqual({ count: 1, amount: 1.8 })
@@ -50,6 +50,8 @@ describe('balances', () => {
     expect(formatReturns(channel({ spent: '2.000000', settled: '0.250000' }))).toBe('up to $1.75')
     // Under a cent: still not certain to come back.
     expect(formatReturns(channel({ reserved: '1.000000', spent: '1.000000', settled: '0.996000' }))).toBe('up to $0.004')
+    // Settled past what the buyer's row had signed: never more than the chain holds.
+    expect(formatReturns(channel({ settled: '0.800000' }))).toBe('$1.20')
     // Not read from the chain: what the buyer knows.
     expect(formatReturns(channel({ settled: null }))).toBe('$1.50')
   })

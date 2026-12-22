@@ -96,17 +96,20 @@ export async function inParts<T>(channels: T[], read: (part: T[]) => Promise<voi
  * live behind its seller's facade (`sellers`: channel id → seller address),
  * on the contract the facade names, as the desktop resolves it. When that
  * cannot be checked, the id is left out rather than reported as missing.
+ * `onRead` gets the records found on the configured contract before that lookup.
  */
 export async function readChannelStates(
   chain: Pick<AntsChainConfig, 'evmChainId' | 'rpcUrl' | 'fallbackRpcUrls' | 'channelsContractAddress'>,
   channelIds: string[],
   sellers: ReadonlyMap<string, string> = new Map(),
   provider: AbstractProvider = gatewayChainProvider(chain),
+  onRead?: (found: Map<string, ChannelChainState>) => void,
 ): Promise<Map<string, ChannelChainState>> {
   const states = new Map<string, ChannelChainState>()
   const canonical = chain.channelsContractAddress
   if (!canonical || channelIds.length === 0) return states
   await readChannelsAt(provider, canonical, channelIds, states)
+  onRead?.(new Map([...states].filter(([, state]) => state.status !== 0)))
   const bySeller = new Map<string, string[]>()
   for (const channelId of channelIds) {
     const seller = sellers.get(channelId)?.toLowerCase()

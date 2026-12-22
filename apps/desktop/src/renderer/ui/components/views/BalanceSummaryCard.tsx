@@ -1,7 +1,6 @@
 import type { ReactNode } from 'react';
-import { Button, Skeleton } from '@antseed/ui';
+import { Skeleton } from '@antseed/ui';
 import { formatCredits } from '../../../core/format';
-import { openGatewayConsole } from '../../../modules/app/console-launch';
 import { VprCard } from '../vpr/VprKit';
 import { useUiSelector } from '../../hooks/useUiSelector';
 import { hasPositiveAmount, type BalanceBreakdownValues } from './balance-breakdown';
@@ -19,7 +18,7 @@ export function BalanceSummaryCard({ values, actions, notice }: {
   const split = balanceKnown && (hasPositiveAmount(values.reserved) || hasPositiveAmount(values.wallet))
     ? [
       { label: 'available', value: values.available },
-      ...(hasPositiveAmount(values.reserved) ? [{ label: 'held in sessions', value: values.reserved, link: true }] : []),
+      ...(hasPositiveAmount(values.reserved) ? [{ label: 'held in sessions', value: values.reserved }] : []),
       ...(hasPositiveAmount(values.wallet) ? [{ label: 'not deposited yet', value: values.wallet }] : []),
     ]
     : null;
@@ -40,8 +39,7 @@ export function BalanceSummaryCard({ values, actions, notice }: {
           {split.map((part, index) => (
             <span key={part.label}>
               {index > 0 ? <span className={styles.splitSep} aria-hidden="true">·</span> : null}
-              <strong>${formatCredits(part.value)}</strong>{' '}
-              {'link' in part ? <Button variant="link" size="sm" onClick={() => { void openGatewayConsole('/wallet'); }}>{part.label}</Button> : part.label}
+              <strong>${formatCredits(part.value)}</strong> {part.label}
             </span>
           ))}
         </span>

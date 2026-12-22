@@ -76,8 +76,9 @@ export function heldOnChain(channel: Pick<Channel, 'reserved' | 'spent' | 'settl
 
 /** What a close returns: "$0.70", "$0.70–$1.00", or "up to $1.00" when all of it is signed but not settled. */
 export function formatReturns(channel: Pick<Channel, 'reserved' | 'spent' | 'settled'>): string {
-  const least = formatUsd(unspent(channel))
   const most = formatUsd(heldOnChain(channel))
+  // The seller can have settled more than the buyer's row knew of.
+  const least = formatUsd(Math.min(unspent(channel), heldOnChain(channel)))
   if (least === most) return most
   return unspent(channel) === 0 ? `up to ${most}` : `${least}–${most}`
 }
@@ -92,10 +93,11 @@ export function withdrawableSummary(channels: Channel[]): { count: number; amoun
  * Spend the buyer authorized but the seller has not settled on chain yet: it
  * is charged from the channel's reserve at the next settlement. A channel the
  * chain was not read for counts as nothing settled, which overstates pending
- * (conservative), as the desktop does.
+ * (conservative), as the desktop does. Channels the buyer stopped using are
+ * left out, as in the balance the gateway reports.
  */
 export function pendingSpend(channels: Channel[]): number {
-  return channels.filter(isOpenChannel).reduce((sum, channel) => sum + Math.max(0, usdcToNumber(channel.spent) - usdcToNumber(channel.settled ?? '0')), 0)
+  return channels.filter((channel) => isOpenChannel(channel) && !channel.retired).reduce((sum, channel) => sum + Math.max(0, usdcToNumber(channel.spent) - usdcToNumber(channel.settled ?? '0')), 0)
 }
 
 /** Nothing available and nothing waiting in the wallet, yet funds sit in channels: closing them frees it. */

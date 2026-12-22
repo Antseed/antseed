@@ -137,9 +137,7 @@ export interface ChannelChainState {
 }
 
 /** A channel with one of these holds funds, and a buyer row with one is still in use. */
-export const OPEN_STATUSES: ReadonlySet<string> = new Set(['active', 'open', 'pending', 'closing', 'close_requested', 'withdrawable'])
-/** A buyer row with one of these saw its channel close; any other retired row only gave up on it. */
-export const CLOSED_STATUSES: ReadonlySet<string> = new Set(['settled', 'timeout'])
+export const OPEN_STATUSES: ReadonlySet<string> = new Set(['active', 'open', 'closing', 'withdrawable'])
 
 /**
  * The buyer's channel store can lag the chain (a seller-side settle or close
@@ -149,8 +147,8 @@ export const CLOSED_STATUSES: ReadonlySet<string> = new Set(['settled', 'timeout
  * Status 0 (no record yet, e.g. a reserve still landing) keeps the local row
  * until its reserve deadline passes: the reserve can no longer land then, so
  * the row is 'expired' and holds nothing. A row the buyer retired is listed as
- * open while the chain holds its reserve; the seller can charge at most that.
- * Not one held elsewhere: closing it on the configured contract cannot work.
+ * open while the chain holds its reserve, but not one held elsewhere: closing it
+ * on the configured contract cannot work.
  */
 export function applyChannelChainState(channel: Channel, state: ChannelChainState | undefined, nowSeconds: number, deadline: number | null = null): Channel {
   if (!state) return channel
@@ -169,7 +167,7 @@ export function applyChannelChainState(channel: Channel, state: ChannelChainStat
   return {
     ...channel,
     status,
-    ...(open && retired && BigInt(channel.spent.replace('.', '')) > state.deposit ? { spent: baseUnitsToUsdc(state.deposit) } : {}),
+    ...(open && retired ? { retired: true as const } : {}),
     reserved: open ? baseUnitsToUsdc(state.deposit) : '0.000000',
     canCooperativeClose: channel.canCooperativeClose && open && state.closeRequestedAt === 0n,
     closeRequestedAt: open && state.closeRequestedAt > 0n ? Number(state.closeRequestedAt) * 1000 : null,

@@ -333,8 +333,8 @@ test('GET channels lists a channel the buyer retired while the chain holds it op
   const router = setup({ readChannelStates: async () => states }, () => now)
   const open = (await listChannels(router, '/workspaces/ws_team/channels')).body
   // No cooperative close: the seller already dropped the session.
-  assert.deepEqual(open.map((channel) => [channel.channelId, channel.status, channel.reserved, channel.canCooperativeClose]),
-    [['0xchannel', 'active', '5.000000', true], ['0xold', 'active', '1.000000', false]])
+  assert.deepEqual(open.map((channel) => [channel.channelId, channel.status, channel.reserved, channel.canCooperativeClose, channel.retired]),
+    [['0xchannel', 'active', '5.000000', true, undefined], ['0xold', 'active', '1.000000', false, true]])
   states.set('0xold', { status: 1, deposit: 1_000_000n, settled: 0n, closeRequestedAt: 1_600_000_000n })
   now += 1_000
   const after = (await listChannels(router, '/workspaces/ws_team/channels?fresh=1')).body
@@ -389,8 +389,7 @@ test('applyChannelChainState lists a retired row only while the chain holds some
   const retired = mapChannel({ channelId: '0xc', peerId: PEER_A, status: 'ghost', cumulativeSigned: '1500000', cooperativeCloseSupported: true })!
   const state = (status: number, settled: bigint): ChannelChainState => ({ status, deposit: 1_000_000n, settled, closeRequestedAt: 0n })
   const open = applyChannelChainState(retired, state(1, 250_000n), 0)
-  // The seller can take no more than the deposit, whatever was signed.
-  assert.deepEqual([open.status, open.reserved, open.spent, open.settled, open.canCooperativeClose], ['active', '1.000000', '1.000000', '0.250000', false])
+  assert.deepEqual([open.status, open.reserved, open.settled, open.canCooperativeClose, open.retired], ['active', '1.000000', '0.250000', false, true])
   assert.equal(applyChannelChainState(retired, state(1, 1_000_000n), 0).status, 'ghost')
   assert.equal(applyChannelChainState(retired, { ...state(0, 0n), deposit: 0n }, 1001, 1000).status, 'ghost')
   assert.equal(applyChannelChainState(retired, state(2, 250_000n), 0).status, 'settled')

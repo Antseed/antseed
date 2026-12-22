@@ -228,7 +228,7 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
       try {
         const onChain = await channelsClient.getSession(localChannel.sessionId);
         if (onChain.status === 0) {
-          throw new Error('No channel with this id is recorded on-chain.');
+          throw new Error('No channel with this id is recorded on the configured channels contract.');
         }
         if (onChain.buyer.toLowerCase() !== address.toLowerCase()) {
           throw new Error(`Configured wallet ${address} is not the on-chain buyer for this channel.`);
@@ -296,7 +296,7 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
       try {
         const onChain = await channelsClient.getSession(localChannel.sessionId);
         if (onChain.status === 0) {
-          throw new Error('No channel with this id is recorded on-chain.');
+          throw new Error('No channel with this id is recorded on the configured channels contract.');
         }
         if (onChain.buyer.toLowerCase() !== address.toLowerCase()) {
           throw new Error(`Configured wallet ${address} is not the on-chain buyer for this channel.`);

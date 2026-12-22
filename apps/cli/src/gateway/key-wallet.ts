@@ -6,18 +6,20 @@
  * app on a key, Antseed Desktop included, reads these here rather than from
  * the chain or a buyer of its own.
  */
+import { createHash } from 'node:crypto'
 import { formatAntsExact, resolveAntsChain, type AntsChainConfig } from '@antseed/ants'
 import { Contract } from 'ethers'
 import type { RetailPriceMap } from '@antseed/node/retail-prices'
 import { ChainReadCache } from '../proxy/chain-read-cache.js'
 import { buyerFetch } from './buyer-control.js'
-import { ChannelStateReader, sharedChannelStates } from './channel-states.js'
-import { createRewardsReader, gatewayChainProvider, REWARDS_TTL_MS } from './console-api/handlers/wallet-chain.js'
-import { baseUnitsToUsdc, CLOSED_STATUSES, mapBalances, OPEN_STATUSES, record, type ChannelChainState } from './console-api/handlers/wallet-mapping.js'
+import { createRewardsReader, gatewayChainProvider, readChannelStates, REWARDS_TTL_MS } from './console-api/handlers/wallet-chain.js'
+import { baseUnitsToUsdc, mapBalances, record, type ChannelChainState } from './console-api/handlers/wallet-mapping.js'
 import type { KeyRewards, KeyWalletBalance } from './server.js'
 
+const CHANNELS_TTL_MS = 30_000
 const PRICES_TTL_MS = 10 * 60_000
 const PRICES_RETRY_MS = 60_000
+const OPEN_STATUSES = new Set(['active', 'open', 'pending', 'closing', 'close_requested', 'withdrawable'])
 
 const text = (value: unknown): string => (typeof value === 'string' ? value : typeof value === 'number' ? String(value) : '')
 
@@ -30,28 +32,22 @@ function baseUnits(value: unknown): bigint {
 }
 
 /**
- * Signed but not yet settled on the buyer's open channels, in base units. A
- * channel the buyer gave up on counts while the chain holds it open, up to its
- * deposit: nothing more is signed on it.
+ * Signed but not yet settled on the buyer's open channels, in base units.
  * The chain's settled amount wins where it was read; a channel the chain
  * calls closed holds nothing. Where it couldn't be read the buyer's own
  * settled amount (often none) is used, which overstates what is pending, so
- * the balance shown errs low, never high. `unread` remembers the channels
- * counted that way, so one retired before the chain answers still counts.
+ * the balance shown errs low, never high.
  */
-export function pendingSpend(channelsBody: unknown, states: ReadonlyMap<string, ChannelChainState>, unread: Set<string> = new Set()): bigint {
+export function pendingSpend(channelsBody: unknown, states: ReadonlyMap<string, ChannelChainState>): bigint {
   const rows = record(channelsBody)['channels']
   if (!Array.isArray(rows)) return 0n
   let total = 0n
   for (const raw of rows) {
     const row = record(raw)
-    const id = text(row['channelId'])
-    const inUse = OPEN_STATUSES.has(text(row['status']))
-    const state = states.get(id)
-    if (!state && inUse) unread.add(id)
-    if (state ? state.status !== 1 : !unread.has(id) || CLOSED_STATUSES.has(text(row['status']))) continue
-    let signed = baseUnits(row['cumulativeSigned'])
-    if (state && !inUse && signed > state.deposit) signed = state.deposit
+    if (!OPEN_STATUSES.has(text(row['status']))) continue
+    const state = states.get(text(row['channelId']))
+    if (state && state.status !== 1) continue
+    const signed = baseUnits(row['cumulativeSigned'])
     const settled = state ? state.settled : baseUnits(row['settledAmount'])
     if (signed > settled) total += signed - settled
   }
@@ -75,7 +71,7 @@ export interface KeyWalletReaderOptions {
 export function createKeyWalletReader(options: KeyWalletReaderOptions) {
   const now = options.now ?? Date.now
   const resolveChain = options.resolveChain ?? (() => resolveAntsChain(options.configPath))
-  const channelStates = options.readStates ? new ChannelStateReader(options.readStates, now) : sharedChannelStates
+  const readStates = options.readStates ?? ((chain, ids, sellers) => readChannelStates(chain, ids, sellers))
   const readRewards = options.readRewards ?? createRewardsReader()
   const transfersEnabled = options.transfersEnabled ?? (async (chain: AntsChainConfig) => {
     if (!chain.antsTokenAddress) return false
@@ -86,7 +82,6 @@ export function createKeyWalletReader(options: KeyWalletReaderOptions) {
   // The last pending spend read per buyer identity, served (as stale) when a
   // channel read fails: zero would count signed spend as still owned.
   const lastPending = new Map<string, bigint>()
-  const unread = new Set<string>()
   let prices: { at: number; value: RetailPriceMap | null } | null = null
 
   async function buyerJson(path: string, identity: string): Promise<unknown | null> {
@@ -94,36 +89,51 @@ export function createKeyWalletReader(options: KeyWalletReaderOptions) {
     return response.ok ? response.json() : null
   }
 
-  /** The wallet's deposits alone, which alerts go by: neither its channels nor the chain can hold them up. */
-  async function deposits(identity: string, fresh = false): Promise<Omit<KeyWalletBalance, 'pending'> | null> {
-    const body = await buyerJson(`/_antseed/balances${fresh ? '?fresh=1' : ''}`, identity)
-    if (!body) return null
-    const { available, reserved, walletUsdc, creditLimit, operator } = mapBalances(body)
-    const raw = record(body)
-    // The buyer sends null for a wallet read that failed; mapBalances would make it zero.
-    return { available, reserved, wallet: (raw['walletUsdc'] ?? null) === null ? null : walletUsdc, creditLimit, operator, stale: raw['stale'] === true }
+  async function channelStates(body: unknown): Promise<Map<string, ChannelChainState>> {
+    const rows = record(body)['channels']
+    if (!Array.isArray(rows)) return new Map()
+    const open = rows.map(record).filter((row) => OPEN_STATUSES.has(text(row['status'])))
+    const ids = open.map((row) => text(row['channelId'])).filter(Boolean).sort()
+    if (ids.length === 0) return new Map()
+    const sellers = new Map(open.map((row) => [text(row['channelId']), text(row['seller'])] as [string, string]).filter(([, seller]) => seller))
+    try {
+      const key = `channels:${createHash('sha256').update(ids.join(',')).digest('hex')}`
+      return (await cache.read(key, { ttlMs: CHANNELS_TTL_MS }, async () => readStates(await resolveChain(), ids, sellers))).value
+    } catch {
+      return new Map()
+    }
   }
 
   return {
-    deposits,
-
-    /** The wallet's deposits with what its channels hold signed but unsettled; null when the buyer can't say. */
+    /** The wallet's deposits; null when the buyer can't say. */
     async balance(identity: string, { fresh = false }: { fresh?: boolean } = {}): Promise<KeyWalletBalance | null> {
-      const balance = await deposits(identity, fresh)
-      if (!balance) return null
-      // Retired rows too: the chain can still hold what they signed.
-      const channels = await buyerJson('/_antseed/channels?all=1', identity).catch(() => null)
-      let pending = lastPending.get(identity)
-      let pendingStale = true
+      const body = await buyerJson(`/_antseed/balances${fresh ? '?fresh=1' : ''}`, identity)
+      if (!body) return null
+      const balances = mapBalances(body)
+      const channels = await buyerJson('/_antseed/channels', identity).catch(() => null)
+      let pending: bigint
+      let pendingStale = false
       if (channels) {
-        const { states, confirmed } = await channelStates.read(channels, resolveChain)
-        pending = pendingSpend(channels, states, unread)
-        pendingStale = !confirmed
+        pending = pendingSpend(channels, await channelStates(channels))
         lastPending.set(identity, pending)
+      } else {
+        const last = lastPending.get(identity)
+        // Never read: what this wallet has signed away is unknown, so its balance is too.
+        if (last === undefined) return null
+        pending = last
+        pendingStale = true
       }
-      // Never read: what this wallet has signed away is unknown, so its balance is too.
-      if (pending === undefined) return null
-      return { ...balance, pending: baseUnitsToUsdc(pending), stale: balance.stale || pendingStale }
+      const raw = record(body)
+      return {
+        available: balances.available,
+        reserved: balances.reserved,
+        pending: baseUnitsToUsdc(pending),
+        // The buyer sends null for a read that failed; mapBalances would make it zero.
+        wallet: raw['walletUsdc'] === null || raw['walletUsdc'] === undefined ? null : balances.walletUsdc,
+        creditLimit: balances.creditLimit,
+        operator: balances.operator,
+        stale: raw['stale'] === true || pendingStale,
+      }
     },
 
     /** Buyer rewards for an address on the gateway's chain, cached five minutes. */

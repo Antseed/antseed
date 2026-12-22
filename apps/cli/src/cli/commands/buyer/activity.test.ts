@@ -27,7 +27,7 @@ async function listen(context: TestContext, server: Server): Promise<number> {
 }
 
 /** Runs `antseed buyer activity` against a buyer listing `rows` and an RPC that knows `chain` (null: it is down). */
-async function activity(context: TestContext, rows: Array<Record<string, unknown>>, chain: Record<string, OnChain> | null, args: string[] = []): Promise<string> {
+async function activity(context: TestContext, rows: Array<Record<string, unknown>>, chain: Record<string, OnChain> | null, args: string[] = [], channelsContractAddress?: string): Promise<string> {
   const buyerPort = await listen(context, createServer((req, res) => {
     const body = req.url?.startsWith('/_antseed/channels') ? { channels: rows } : { totals: null }
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body))
@@ -41,6 +41,8 @@ async function activity(context: TestContext, rows: Array<Record<string, unknown
       return MULTICALL.encodeFunctionResult('aggregate3', [results.map((result) => [result !== null, result ?? '0x'])])
     }
     if (data === PROBE.encodeFunctionData('channelsAddress') && params[0]?.to?.toLowerCase() === FACADE) return PROBE.encodeFunctionResult('channelsAddress', [OWN_CHANNELS])
+    // A facade names the channels contract but keeps no channels itself.
+    if (params[0]?.to?.toLowerCase() === FACADE) return null
     if (method !== 'eth_call' || !data?.startsWith(CHANNELS.getFunction('channels')!.selector)) return null
     const known = chain![CHANNELS.decodeFunctionData('channels', data)[0] as string]
     const state = known && (!known.elsewhere || params[0]?.to?.toLowerCase() === OWN_CHANNELS) ? known : { status: 0 }
@@ -67,7 +69,7 @@ async function activity(context: TestContext, rows: Array<Record<string, unknown
   const dir = mkdtempSync(join(tmpdir(), 'antseed-activity-'))
   context.after(() => rmSync(dir, { recursive: true, force: true }))
   const configPath = join(dir, 'config.json')
-  writeFileSync(configPath, JSON.stringify({ buyer: { proxyPort: buyerPort }, payments: { crypto: { chainId: 'base-local', rpcUrl: `http://127.0.0.1:${rpcPort}` } } }))
+  writeFileSync(configPath, JSON.stringify({ buyer: { proxyPort: buyerPort }, payments: { crypto: { chainId: 'base-local', rpcUrl: `http://127.0.0.1:${rpcPort}`, channelsContractAddress } } }))
   const log = context.mock.method(console, 'log', () => {})
   const program = new Command().option('--data-dir <path>', '', dir).option('--config <path>', '', configPath)
   registerBuyerActivityCommand(program.command('buyer'))
@@ -125,4 +127,10 @@ test('buyer activity keeps what it read when one part of a long history fails', 
   const output = await activity(context, [...history, row(1, 'ghost')], { [id(10)]: { status: 2, unreadable: true }, [id(1)]: { status: 1 } })
   assert.match(output, /80 channels could not be checked on-chain/)
   assert.deepEqual(output.match(/0x0{60}\d{4}/g), [id(1)])
+})
+
+test('buyer activity reads the channels behind a facade configured as the channels contract', async (context) => {
+  const output = await activity(context, [row(1, 'active'), row(2, 'ghost')], { [id(1)]: { status: 1, elsewhere: true }, [id(2)]: { status: 1, elsewhere: true } }, [], FACADE)
+  assert.match(output, /Active channels +\$2\.00 locked/)
+  assert.doesNotMatch(output, /could not be checked/)
 })

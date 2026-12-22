@@ -66,10 +66,10 @@ test('a row the buyer retires is read again at once, and what the chain says win
   const chain: Record<string, number> = { closed: 1, ghost: 1 }
   const { reads, reader } = setup(chain)
   const rows = (closed: object, ghost: object) => ({ channels: [{ channelId: 'closed', ...closed }, { channelId: 'ghost', ...ghost }] })
-  const active = { status: 'active', settledAmount: null }
+  const active = { status: 'active' }
   await reader.read(rows(active, active), CHAIN)
   // The buyer sees one close and gives up on the other; the chain cannot be read just then.
-  const ended = rows({ status: 'settled', settledAmount: '900000' }, { status: 'ghost', settledAmount: null })
+  const ended = rows({ status: 'settled' }, { status: 'ghost' })
   delete chain['closed']
   delete chain['ghost']
   const { states, confirmed } = await reader.read(ended, CHAIN)
@@ -157,6 +157,24 @@ test('a part of a long history that is slow or fails does not hide what the othe
   answerSlow()
   await new Promise((resolve) => setImmediate(resolve))
   assert.equal((await reader.read(body(...rows), CHAIN)).states.size, 160)
+})
+
+test('a slow lookup of a seller\'s own contract does not hide what the same part already found', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  let answerLookup = (): void => {}
+  const reader = new ChannelStateReader(async (_chain, _ids, _sellers, onRead) => {
+    onRead(new Map([['found', OPEN]]))
+    await new Promise<void>((resolve) => { answerLookup = resolve })
+    return new Map([['found', OPEN], ['looked-up', { ...OPEN, status: 2 }]])
+  })
+  const waiting = reader.read(body('found', 'looked-up'), CHAIN)
+  await new Promise((resolve) => setImmediate(resolve))
+  context.mock.timers.tick(3_000)
+  assert.deepEqual(await waiting, { states: new Map([['found', OPEN]]), confirmed: false })
+  answerLookup()
+  await new Promise((resolve) => setImmediate(resolve))
+  const { states, confirmed } = await reader.read(body('found', 'looked-up'), CHAIN)
+  assert.deepEqual([states.get('looked-up')?.status, confirmed], [2, true])
 })
 
 test('after a transaction, a read that began before it neither counts nor overwrites the new state', async () => {

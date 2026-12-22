@@ -178,7 +178,7 @@ test('channels request-close says when no channel with the id is recorded on-cha
 
   const message = await runFailing(context, () => harness.run(registerBuyerChannelsCommand, ['channels', 'request-close', id], { [id]: MISSING_ON_CHAIN }));
 
-  assert.match(message, /No channel with this id is recorded on-chain/);
+  assert.match(message, /No channel with this id is recorded on the configured channels contract/);
   assert.equal(requestClose.mock.callCount(), 0);
 });
 
@@ -241,7 +241,7 @@ test('channels withdraw says when no channel with the id is recorded on-chain', 
 
   const message = await runFailing(context, () => harness.run(registerBuyerChannelsCommand, ['channels', 'withdraw', id], { [id]: MISSING_ON_CHAIN }));
 
-  assert.match(message, /No channel with this id is recorded on-chain/);
+  assert.match(message, /No channel with this id is recorded on the configured channels contract/);
   assert.equal(withdraw.mock.callCount(), 0);
 });
 

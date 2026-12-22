@@ -34,7 +34,10 @@ function fakeProvider(records: Record<string, Record<string, { deposit: bigint; 
 test('readChannelStates reads a channel missing on the canonical contract behind its seller facade', async () => {
   const provider = fakeProvider({ [CANONICAL]: { [id(1)]: { deposit: 5n, status: 1 } }, [UNDERLYING]: { [id(2)]: { deposit: 7n, status: 1 } } })
   const sellers = new Map([[id(2), FACADE], [id(3), PLAIN_SELLER]])
-  const states = await readChannelStates(CHAIN, [id(1), id(2), id(3)], sellers, provider)
+  const early: string[][] = []
+  const states = await readChannelStates(CHAIN, [id(1), id(2), id(3)], sellers, provider, (found) => { early.push([...found.keys()]) })
+  // What the configured contract has is passed on before the facade is looked up.
+  assert.deepEqual(early, [[id(1)]])
   assert.equal(states.get(id(1))?.status, 1)
   // Active on the facade's channels contract, so not missing.
   assert.deepEqual([states.get(id(2))?.status, states.get(id(2))?.deposit], [1, 7n])

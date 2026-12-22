@@ -210,7 +210,7 @@ export function seed() {
       { channelId: `0x${'c3'.repeat(32)}`, peerId: fakePeerId(3), sellerName: null, status: 'closing', reserved: '1.000000', spent: '0.120000', settled: '0.120000', openedAt: now - 3 * DAY, canCooperativeClose: false, closeRequestedAt: now - 6 * 60_000 },
       { channelId: `0x${'c4'.repeat(32)}`, peerId: fakePeerId(4), sellerName: 'Fake Seller Delta', status: 'withdrawable', reserved: '2.000000', spent: '0.450000', settled: '0.450000', openedAt: now - 5 * DAY, canCooperativeClose: false, closeRequestedAt: now - 40 * 60_000 },
       // The buyer gave up on this session: signed in full, still open on chain.
-      { channelId: `0x${'c5'.repeat(32)}`, peerId: fakePeerId(5), sellerName: 'Fake Seller Epsilon', status: 'active', reserved: '1.000000', spent: '1.000000', settled: '0.250000', openedAt: now - 4 * DAY, canCooperativeClose: false, closeRequestedAt: null },
+      { channelId: `0x${'c5'.repeat(32)}`, peerId: fakePeerId(5), sellerName: 'Fake Seller Epsilon', status: 'active', reserved: '1.000000', spent: '1.000000', settled: '0.250000', openedAt: now - 4 * DAY, canCooperativeClose: false, closeRequestedAt: null, retired: true },
     ],
     ws_research: [],
   }

@@ -1,26 +1,29 @@
 /**
- * What the chain says of a buyer's payment channels, read when a page or an
- * app asks and remembered by this process. A row's status in the buyer's
+ * What the chain says of a buyer's payment channels, read when the console
+ * asks and remembered by this process. A row's status in the buyer's
  * store only says whether the buyer still uses the session: a channel it gave
  * up on can stay open on chain with its reserve locked.
  */
 import type { AntsChainConfig } from '@antseed/ants'
-import { inParts, readChannelStates } from './console-api/handlers/wallet-chain.js'
-import { CLOSED_STATUSES, record, type ChannelChainState } from './console-api/handlers/wallet-mapping.js'
+import { inParts } from './console-api/handlers/wallet-chain.js'
+import { record, type ChannelChainState } from './console-api/handlers/wallet-mapping.js'
 
 const READ_TTL_MS = 30_000
 /** A request waits this long for the chain, then gets the last known states. */
 const MAX_WAIT_MS = 3_000
+/** A buyer row with one of these saw its channel close; any other retired row only gave up on it. */
+const CLOSED_STATUSES: ReadonlySet<string> = new Set(['settled', 'timeout'])
 
-type ReadStates = (chain: AntsChainConfig, ids: string[], sellers: ReadonlyMap<string, string>) => Promise<Map<string, ChannelChainState>>
-/** A buyer row; `says` is what it reports of the channel's end. */
-interface Row { id: string; seller: string; closed: boolean; says: string }
-/** The last state read, and the latest read: what the row said, when it ended and whether it failed. */
-interface Known { state?: ChannelChainState; says: string; round: number; readAt: number; failed: boolean }
+type States = Map<string, ChannelChainState>
+/** `onRead` may get some of the states early. */
+type ReadStates = (chain: AntsChainConfig, ids: string[], sellers: ReadonlyMap<string, string>, onRead: (found: States) => void) => Promise<States>
+interface Row { id: string; seller: string; status: string }
+/** The last state read, and the latest read: the row's status then, when it ended and whether it failed. */
+interface Known { state?: ChannelChainState; status: string; round: number; readAt: number; failed: boolean }
 
 /** Without a current answer the row counts where it can know more: a reserve can land after "no record", and the buyer can see a channel close. */
 const lastState = (known: Known | undefined, row: Row): ChannelChainState | undefined =>
-  known?.state?.status === 0 || (row.closed && known?.says !== row.says) ? undefined : known?.state
+  known?.state?.status === 0 || (CLOSED_STATUSES.has(row.status) && known?.status !== row.status) ? undefined : known?.state
 
 export class ChannelStateReader {
   private readonly known = new Map<string, Known>()
@@ -38,16 +41,16 @@ export class ChannelStateReader {
    * The states of the channels in a `GET /_antseed/channels` body, reading
    * those with no current answer. `confirmed` is false while any has none.
    */
-  async read(channelsBody: unknown, resolveChain: () => Promise<AntsChainConfig>): Promise<{ states: Map<string, ChannelChainState>; confirmed: boolean }> {
+  async read(channelsBody: unknown, resolveChain: () => Promise<AntsChainConfig>): Promise<{ states: States; confirmed: boolean }> {
     const at = this.now()
     const list = record(channelsBody)['channels']
     const rows: Row[] = (Array.isArray(list) ? list : []).map(record).map((row) => ({
-      id: String(row['channelId'] ?? row['sessionId'] ?? ''), seller: String(row['seller'] ?? ''), closed: CLOSED_STATUSES.has(String(row['status'])), says: `${row['status']} ${row['settledAmount']}`,
+      id: String(row['channelId'] ?? row['sessionId'] ?? ''), seller: String(row['seller'] ?? ''), status: String(row['status']),
     })).filter((row) => row.id)
     // Settled (2) and timed out (3) are final: never read again.
-    const isRead = ({ id, says }: Row): boolean => {
+    const isRead = ({ id, status }: Row): boolean => {
       const known = this.known.get(id)
-      return known !== undefined && ((known.state?.status ?? 0) > 1 || (known.round === this.round && known.says === says && known.readAt >= at - READ_TTL_MS))
+      return known !== undefined && ((known.state?.status ?? 0) > 1 || (known.round === this.round && known.status === status && known.readAt >= at - READ_TTL_MS))
     }
     const due = rows.filter((row) => !isRead(row))
     const unasked = due.filter(({ id }) => this.inFlight.get(id)?.round !== this.round)
@@ -59,7 +62,7 @@ export class ChannelStateReader {
     }
     const done = new Set(due.map(({ id }) => this.inFlight.get(id)?.done))
     await Promise.race([Promise.all(done), new Promise((resolve) => { setTimeout(resolve, MAX_WAIT_MS).unref() })])
-    const states = new Map<string, ChannelChainState>()
+    const states: States = new Map()
     let confirmed = true
     for (const row of rows) {
       const known = this.known.get(row.id)
@@ -72,23 +75,24 @@ export class ChannelStateReader {
   }
 
   private async load(rows: Row[], chain: Promise<AntsChainConfig>, round: number): Promise<void> {
-    let read = new Map<string, ChannelChainState>()
+    const left = new Set(rows)
+    const keep = (read: States): void => {
+      for (const row of left) if (read.has(row.id) && left.delete(row)) this.keep(row, read.get(row.id), round)
+    }
     try {
-      read = await this.readStates(await chain, rows.map((row) => row.id), new Map(rows.map((row) => [row.id, row.seller])))
+      keep(await this.readStates(await chain, rows.map((row) => row.id), new Map(rows.map((row) => [row.id, row.seller])), keep))
     } catch {
       // Unreadable chain: each channel keeps its last state, unconfirmed.
     }
-    for (const row of rows) {
-      if (this.inFlight.get(row.id)?.round === round) this.inFlight.delete(row.id)
-      const last = this.known.get(row.id)
-      if (last && last.round > round) continue // a later read already answered
-      const state = read.get(row.id)
-      // The chain never deletes a channel: "no record" of one seen open is a wrong read.
-      const failed = !state || (state.status === 0 && last?.state?.status === 1)
-      this.known.set(row.id, { state: failed ? lastState(last, row) : state, says: row.says, round, readAt: this.now(), failed })
-    }
+    for (const row of left) this.keep(row, undefined, round)
+  }
+
+  private keep(row: Row, state: ChannelChainState | undefined, round: number): void {
+    if (this.inFlight.get(row.id)?.round === round) this.inFlight.delete(row.id)
+    const last = this.known.get(row.id)
+    if (last && last.round > round) return // a later read already answered
+    // The chain never deletes a channel: "no record" of one seen open is a wrong read.
+    const failed = !state || (state.status === 0 && last?.state?.status === 1)
+    this.known.set(row.id, { state: failed ? lastState(last, row) : state, status: row.status, round, readAt: this.now(), failed })
   }
 }
-
-/** One per process, so the console and the key balances share their reads. */
-export const sharedChannelStates = new ChannelStateReader((chain, ids, sellers) => readChannelStates(chain, ids, sellers))
