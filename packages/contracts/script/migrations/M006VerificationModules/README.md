@@ -39,7 +39,8 @@ pnpm contracts:deploy -- M006 --network base-mainnet --broadcast --signer verifi
 
 The runner (`scripts/deployments/m006.mjs`) broadcasts only from a clean tree and after a typed
 confirmation. A first broadcast needs the reviewed dry-run plan, and its own build must give the same bytecode
-for all four contracts as the dry run's; otherwise it stops before it saves or sends anything. At its first run it pins N (the owner's pending nonce), the owner, the baseline
+for all four contracts as the dry run's; otherwise it stops before it saves or sends anything. A resumed broadcast
+builds again too, and must match the build the deployment started with. At its first run it pins N (the owner's pending nonce), the owner, the baseline
 addresses and any optional setting, KBF's slot guardrails included, in a
 checkpoint, and every later run passes those to the script. A later run that asks for other values is
 refused. Broadcast well before an epoch ends: if the epoch turns between the simulation and the last
@@ -193,6 +194,8 @@ Limits around the points policy swap:
   choose V1 or V2 by whether the V1 policy is registered.
 - A V1 bonus can stay in a buyer's trust score for up to 15 minutes after the swap, and an RPC node that lags
   behind can show the old multiplier for a moment.
+- An RPC node still before the swap can show a buyer V1 again for one refresh.
+- A read of many sellers goes out as several multicalls, so for one refresh around the swap it can span two blocks.
 - Keep `kbf.requiredReports(SAME)` at 1: the CLI does not send a second `SAME`.
 - After an owner clears a verdict, auditors audit that service again from the next epoch.
 
