@@ -6,6 +6,7 @@ import { gatewayConsole, normalizePublicUrl } from '../../../gateway/console.js'
 import { detectExposure, detectHostFacts, unencryptedWalletWarning } from '../../../gateway/exposure.js'
 import { startGatewayRuntime, type GatewayRuntime } from '../../../gateway/runtime.js'
 import { createGatewayUpdates } from '../../../gateway/updates.js'
+import { readX402Requests } from '../../../gateway/x402-requests.js'
 import { requestShutdown, setupShutdownHandler } from '../../shutdown.js'
 import { stopWhenParentExits, stopWhenStdinCloses } from '../../../gateway/stop-on-stdin-close.js'
 import { walletPassphraseForStart } from '../../wallet-passphrase.js'
@@ -55,6 +56,7 @@ export function registerGatewayCommands(program: Command): void {
     .option('--x402-facilitator <url>', 'accept x402 top-ups of key wallets, settled by this facilitator: a URL, "cdp" or "payai" (env: ANTSEED_X402_FACILITATOR_URL)')
     .option('--topup-min-usd <usd>', 'smallest top-up accepted (default: 2)')
     .option('--topup-max-usd <usd>', 'largest top-up accepted (default: 500)')
+    .option('--x402-requests <file>', 'sell chat completions to clients without an API key, paid with x402 on Canton, as this JSON file says (env: ANTSEED_X402_REQUESTS)')
     .action(async (options: {
       port: number
       host: string
@@ -65,8 +67,11 @@ export function registerGatewayCommands(program: Command): void {
       x402Facilitator?: string
       topupMinUsd?: string
       topupMaxUsd?: string
+      x402Requests?: string
     }) => {
       const topup = topupConfig(options)
+      const x402RequestsFile = options.x402Requests ?? process.env['ANTSEED_X402_REQUESTS']
+      const x402Requests = x402RequestsFile ? readX402Requests(x402RequestsFile) : null
       const globalOptions = getGlobalOptions(gateway)
       const publicUrl = normalizePublicUrl(options.publicUrl ?? process.env['ANTSEED_GATEWAY_PUBLIC_URL'])
       const log = (message: string): void => { process.stderr.write(`[gateway] ${message}\n`) }
@@ -90,6 +95,7 @@ export function registerGatewayCommands(program: Command): void {
           listenHost: options.host,
           buyerPort,
           ...(topup ? { topup } : {}),
+          ...(x402Requests ? { x402Requests } : {}),
           ...(options.console
             ? {
                 createConsole: gatewayConsole({

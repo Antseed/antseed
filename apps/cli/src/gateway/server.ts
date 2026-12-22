@@ -39,6 +39,7 @@ import {
   type X402Asset,
   type X402Facilitator,
 } from './x402.js'
+import type { X402Requests } from './x402-requests.js'
 import type { ApiKeyRecord, GatewayStore, PresetRecord, RequestError, RequestRouter } from './store.js'
 import { GATEWAY_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
@@ -82,6 +83,10 @@ const HOP_BY_HOP = new Set([
  * accounting, so the two must never disagree about it.
  */
 const MAX_BODY_BYTES = 64 * 1024 * 1024
+/** The path sold to clients without an API key (see x402-requests.ts). */
+const SOLD_PATH = '/v1/chat/completions'
+/** A payment on Canton is a header of up to 16 KiB, which is Node's default limit for all headers together. */
+const MAX_SOLD_HEADER_BYTES = 32 * 1024
 /** How much of a failed response is read for its error code and message. */
 const MAX_ERROR_BODY_BYTES = 16 * 1024
 const MAX_ERROR_MESSAGE_CHARS = 500
@@ -183,6 +188,8 @@ interface ForwardedRequest {
   buyerAgent?: http.Agent
   /** Identifies a retry of this request (`streamFingerprint`); null when its stream is not kept for one. */
   resumeKey: string | null
+  /** Bought with x402 by a client without an API key. */
+  sold: boolean
 }
 
 /** A buyer wallet's deposits, as decimal USDC strings. */
@@ -239,6 +246,8 @@ export interface GatewayServerOptions {
   buyerHasCapability?: (capability: string) => boolean
   /** x402 top-ups into a key's buyer wallet; null disables `POST /v1/key/topup`. */
   topup?: GatewayTopupOptions | null
+  /** Sells chat completions to clients without an API key; null refuses them. */
+  x402Requests?: X402Requests | null
   listenPort?: number
   listenHost?: string
   onLog?: (message: string) => void
@@ -305,7 +314,7 @@ export class GatewayServer {
 
   async start(): Promise<number> {
     if (this._server) return this._port
-    this._server = http.createServer((req, res) => {
+    this._server = http.createServer(this._options.x402Requests ? { maxHeaderSize: MAX_SOLD_HEADER_BYTES } : {}, (req, res) => {
       this._handle(req, res).catch((error: unknown) => {
         this._log(`gateway error: ${errorMessage(error)}`)
         if (!res.headersSent) sendError(res, 500, 'api_error', 'internal_error', 'Gateway error')
@@ -445,7 +454,10 @@ export class GatewayServer {
       sendError(res, 404, 'invalid_request_error', 'not_found', 'Not found')
       return
     }
-    const authenticated = this._authenticate(req, res, `${method} ${path}`)
+    // A request that names no API key can be bought; one with a wrong key is still refused.
+    const keyless = !req.headers.authorization && !this._requestKey(req)
+    const sales = keyless && route.prefix === SOLD_PATH ? this._options.x402Requests : null
+    const authenticated = this._authenticate(req, res, `${method} ${path}`, sales?.config.keyId)
     if (!authenticated) return
     const { key, context } = authenticated
 
@@ -462,13 +474,18 @@ export class GatewayServer {
       return
     }
 
-    let body = await readBody(req)
-    if (!body) return sendBodyTooLarge(res)
+    let body = await readBody(req, sales?.config.maxInputBytes)
+    if (!body) return sendBodyTooLarge(res, sales?.config.maxInputBytes)
     const contentType = req.headers['content-type']
     let parsed = parseJsonBody(body, contentType)
     // What the buyer routes by (`service ?? model`), so the allow list and
     // the request log see the model that is actually bought.
     let model = effectiveRequestModel(parsed, body, contentType)
+    const refusal = sales?.refusal(req.headers, parsed)
+    if (refusal) {
+      sendError(res, 400, 'invalid_request_error', 'request_not_sold', `Not sold without an API key: ${refusal}`)
+      return
+    }
 
     // `model: "@preset/<slug>"` runs the workspace's (or org's) preset.
     const slug = presetSlug(model)
@@ -505,7 +522,7 @@ export class GatewayServer {
     // A client that lost its connection mid-stream sends the same request again: replay the
     // retained answer before probing the buyer or running admission, since replay starts no new work.
     const streamResume = this._options.streamResume ?? null
-    const resumeKey = streamResume && route.paid && !video && method === 'POST'
+    const resumeKey = streamResume && route.paid && !video && !sales && method === 'POST'
       ? streamFingerprint(key.id, method, route.path, generationRequirements(req.headers, policy.headers), body)
       : null
     const resumed = resumeKey ? streamResume!.claim(resumeKey) : null
@@ -545,6 +562,10 @@ export class GatewayServer {
         return
       }
       const { tag } = admission
+      if (sales && !await this._takePayment(req, res, sales, model!)) {
+        this._options.accounting.cancelAdmission(tag)
+        return
+      }
 
       const request: ForwardedRequest = {
         tag,
@@ -564,6 +585,7 @@ export class GatewayServer {
         remainingUsdc: admission.remainingUsdc,
         ...(buyerAgent ? { buyerAgent } : {}),
         resumeKey,
+        sold: Boolean(sales),
       }
       try {
         this._options.store.startRequest({
@@ -592,10 +614,10 @@ export class GatewayServer {
     }
   }
 
-  /** The request's active API key and who it is accounted to; answers 401 itself otherwise. */
-  private _authenticate(req: http.IncomingMessage, res: http.ServerResponse, requestLine: string): { key: ApiKeyRecord; context: KeyContext } | null {
+  /** The request's active API key (`keyId` when it is sold) and who it is accounted to; answers 401 itself otherwise. */
+  private _authenticate(req: http.IncomingMessage, res: http.ServerResponse, requestLine: string, keyId?: string): { key: ApiKeyRecord; context: KeyContext } | null {
     const store = this._options.store
-    const key = this._requestKey(req)
+    const key = keyId ? store.getKey(keyId) : this._requestKey(req)
     if (!key || key.status !== 'active') {
       this._log(`gateway rejected authentication: ${requestLine}`)
       if (key) sendUnauthorized(res, 'key_revoked', 'API key has been revoked')
@@ -874,11 +896,13 @@ export class GatewayServer {
   }
 
   /** The buyer's out-of-credits 402 rewritten for the key's workspace, or null to pass it on unchanged. */
-  private async _workspaceOutOfCredits(key: ApiKeyRecord, body: Buffer): Promise<Buffer | null> {
+  private async _workspaceOutOfCredits({ key, sold }: ForwardedRequest, body: Buffer): Promise<Buffer | null> {
     // Any other 402 (a seller's own, say) passes through without a store read or an address lookup.
     const parsed = parseBuyerOutOfCredits(body)
     if (!parsed) return null
     this._options.alerts?.outOfCredits(key)
+    // Whoever bought this request has no part in the workspace or its wallet.
+    if (sold) return null
     try {
       const workspace = this._options.store.getWorkspace(key.workspaceId)
       if (!workspace) return null
@@ -1035,7 +1059,8 @@ export class GatewayServer {
           headers,
           ...(request.buyerAgent ? { agent: request.buyerAgent } : {}),
         }, (upstreamRes) => {
-          const status = upstreamRes.statusCode ?? 502
+          // A sold request is paid for: a 402 here is about the gateway's credits, not its client's.
+          const status = request.sold && upstreamRes.statusCode === 402 ? 503 : upstreamRes.statusCode ?? 502
           const buyerRequestId = firstHeader(upstreamRes.headers['x-antseed-request-id']) || null
           sellerPeerId = firstHeader(upstreamRes.headers['x-antseed-peer-id']).slice(0, 200) || null
           servedModel = firstHeader(upstreamRes.headers['x-antseed-service']).slice(0, 200) || null
@@ -1122,7 +1147,7 @@ export class GatewayServer {
           }
           // The buyer's out-of-credits answer names the desktop app and the CLI; here the funds are the workspace's.
           // Only a small body can be that answer; a larger one streams through unchanged, with backpressure.
-          if (status === 402 && contentType.startsWith('application/json')) {
+          if (upstreamRes.statusCode === 402 && contentType.startsWith('application/json')) {
             const chunks: Buffer[] = []
             let buffered = 0
             let passThrough = false
@@ -1144,7 +1169,7 @@ export class GatewayServer {
                 return
               }
               const original = Buffer.concat(chunks)
-              const answer = await this._workspaceOutOfCredits(key, original) ?? original
+              const answer = await this._workspaceOutOfCredits(request, original) ?? original
               delete responseHeaders['transfer-encoding']
               res.writeHead(status, { ...responseHeaders, 'content-length': String(answer.length) })
               res.end(answer)
@@ -1298,6 +1323,36 @@ export class GatewayServer {
   }
 
   /**
+   * Settles the x402 payment of a sold request. False when the client was answered instead: 402 asks
+   * for a payment, 503 means that the outcome of the one it sent is not known.
+   */
+  private async _takePayment(req: http.IncomingMessage, res: http.ServerResponse, sales: X402Requests, model: string): Promise<boolean> {
+    const signature = firstHeader(req.headers[PAYMENT_SIGNATURE_HEADER])
+    try {
+      const requirements = await sales.requirements(model)
+      const settlement = signature ? await sales.settle(signature, requirements) : null
+      if (settlement) res.setHeader(PAYMENT_RESPONSE_HEADER, encodeHeaderJson(settlement))
+      if (!settlement?.success) {
+        sendPaymentRequired(req, res, SOLD_PATH, `One ${model} request`, requirements, settlement?.errorReason ?? 'PAYMENT-SIGNATURE header is required')
+        return false
+      }
+      this._log(`gateway sold a request: model=${model} payer=${settlement.payer} tx=${settlement.transaction}`)
+      const giveBack = (): void => sales.giveBack(signature, requirements, settlement)
+      if (res.destroyed) {
+        giveBack()
+        return false
+      }
+      // A client that leaves before its answer ends has used its payment: a seller may have been paid.
+      res.once('close', () => { if (res.writableFinished && res.statusCode >= 400) giveBack() })
+      return true
+    } catch (error) {
+      this._log(`gateway x402 payment: ${errorMessage(error)}`)
+      sendError(res, 503, 'api_error', 'payment_unavailable', 'The payment could not be settled now, or its outcome is not known. Send the request again, with the same PAYMENT-SIGNATURE if you sent one.')
+      return false
+    }
+  }
+
+  /**
    * x402 top-up: the key holder pays USDC straight to the key's buyer wallet.
    * The buyer's deposit watcher then sweeps it into that identity's credits.
    * Without a PAYMENT-SIGNATURE the answer is the 402 an x402 client pays.
@@ -1340,17 +1395,8 @@ export class GatewayServer {
 
     const asset = await topup.asset()
     const requirements = buildPaymentRequirements(asset, payTo, amountUsdc)
-    const proto = firstHeader(req.headers['x-forwarded-proto']) || 'http'
-    const resource = {
-      url: `${proto}://${req.headers.host ?? 'localhost'}${TOPUP_PATH}`,
-      description: `Add ${formatUsdc(amountUsdc)} of credits to API key ${key.id}`,
-      mimeType: 'application/json',
-    }
-    const paymentRequired = (error: string): void => {
-      const body: PaymentRequired = { x402Version: X402_VERSION, error, resource, accepts: [requirements] }
-      res.setHeader(PAYMENT_REQUIRED_HEADER, encodeHeaderJson(body))
-      sendJson(res, 402, body)
-    }
+    const paymentRequired = (error: string): void =>
+      sendPaymentRequired(req, res, TOPUP_PATH, `Add ${formatUsdc(amountUsdc)} of credits to API key ${key.id}`, requirements, error)
 
     const signature = firstHeader(req.headers[PAYMENT_SIGNATURE_HEADER])
     if (!signature) {
@@ -1580,14 +1626,23 @@ function sendError(res: http.ServerResponse, status: number, type: string, code:
   sendJson(res, status, { error: { message, type, code } })
 }
 
+/** Asks for an x402 payment for `path`. */
+function sendPaymentRequired(req: http.IncomingMessage, res: http.ServerResponse, path: string, description: string, requirements: PaymentRequirements, error: string): void {
+  const proto = firstHeader(req.headers['x-forwarded-proto']) || 'http'
+  const resource = { url: `${proto}://${req.headers.host ?? 'localhost'}${path}`, description, mimeType: 'application/json' }
+  const body: PaymentRequired = { x402Version: X402_VERSION, error, resource, accepts: [requirements] }
+  res.setHeader(PAYMENT_REQUIRED_HEADER, encodeHeaderJson(body))
+  sendJson(res, 402, body)
+}
+
 function sendUnauthorized(res: http.ServerResponse, code: string, message: string): void {
   res.setHeader('www-authenticate', 'Bearer')
   sendError(res, 401, 'authentication_error', code, message)
 }
 
-/** The request body, or null once it exceeds MAX_BODY_BYTES (the rest is drained, not kept). */
-async function readBody(req: http.IncomingMessage): Promise<Buffer | null> {
-  if (Number(req.headers['content-length']) > MAX_BODY_BYTES) {
+/** The request body, or null once it exceeds `maxBytes` (the rest is drained, not kept). */
+async function readBody(req: http.IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Buffer | null> {
+  if (Number(req.headers['content-length']) > maxBytes) {
     req.resume()
     return null
   }
@@ -1595,13 +1650,14 @@ async function readBody(req: http.IncomingMessage): Promise<Buffer | null> {
   let size = 0
   for await (const chunk of req) {
     size += (chunk as Buffer).length
-    if (size <= MAX_BODY_BYTES) chunks.push(chunk as Buffer)
+    if (size <= maxBytes) chunks.push(chunk as Buffer)
   }
-  return size > MAX_BODY_BYTES ? null : Buffer.concat(chunks)
+  return size > maxBytes ? null : Buffer.concat(chunks)
 }
 
-function sendBodyTooLarge(res: http.ServerResponse): void {
-  sendError(res, 413, 'invalid_request_error', 'request_too_large', `Request bodies are limited to ${MAX_BODY_BYTES / 1024 / 1024} MiB`)
+function sendBodyTooLarge(res: http.ServerResponse, maxBytes?: number): void {
+  const limit = maxBytes ? `${maxBytes} bytes without an API key` : `${MAX_BODY_BYTES / 1024 / 1024} MiB`
+  sendError(res, 413, 'invalid_request_error', 'request_too_large', `Request bodies are limited to ${limit}`)
 }
 
 /** A JSON object body, or null (empty, not JSON, not an object). */
@@ -1772,6 +1828,7 @@ const STRIPPED_HEADERS = new Set([
   END_USER_HEADER,
   ANTSEED_REQUIRE_TEE_HEADER,
   ANTSEED_SPENDING_AUTH_HEADER,
+  PAYMENT_SIGNATURE_HEADER,
   // Proxy-internal hooks for the local verifier; a key holder must not choose them.
   'x-antseed-request-id',
   'x-antseed-capture-response-auth-preimages',

@@ -31,7 +31,7 @@ export interface PaymentRequirements {
   asset: string
   payTo: string
   maxTimeoutSeconds: number
-  extra: { assetTransferMethod: 'eip3009'; name: string; version: string }
+  extra: Record<string, unknown>
 }
 
 export interface PaymentRequired {
@@ -202,6 +202,15 @@ export class X402Facilitator {
 
   async settle(payment: PaymentPayload, requirements: PaymentRequirements): Promise<SettlementResponse> {
     return this._post('settle', payment, requirements) as Promise<SettlementResponse>
+  }
+
+  /** What the facilitator adds to `exact` payment requirements on `network`. */
+  async supportedExtra(network: string): Promise<Record<string, unknown>> {
+    const response = await (this._options.fetchImpl ?? fetch)(`${this._options.url.replace(/\/+$/, '')}/supported`, { signal: AbortSignal.timeout(15_000) })
+    const { kinds } = await response.json() as { kinds?: Array<{ scheme: string; network: string; extra?: Record<string, unknown> }> }
+    const kind = kinds?.find((entry) => entry.scheme === 'exact' && entry.network === network)
+    if (!kind) throw new Error(`Facilitator does not settle exact payments on ${network}`)
+    return kind.extra ?? {}
   }
 
   private async _post(path: 'verify' | 'settle', payment: PaymentPayload, requirements: PaymentRequirements): Promise<unknown> {
