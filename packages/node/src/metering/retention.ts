@@ -7,7 +7,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 export interface MeteringRetentionFailure {
   /**
    * `metering-store`, `channel-store`: the store could not be opened, so retention is not running.
-   * `channel-history`: paid sessions from before the channel store's history were kept.
+   * `channel-history`: sessions from before the channel store's history were kept.
    * `prune`: a pass failed; the next daily one tries again.
    */
   reason: 'metering-store' | 'channel-store' | 'channel-history' | 'prune';
@@ -27,7 +27,7 @@ interface MeteringRetentionOptions {
   openChannelBuyers: () => Iterable<string>;
   /** Sessions this process is serving: their records are kept. */
   liveSessionIds: () => Iterable<string>;
-  /** Since when the payment channel store knows of channels: a paid session from before is kept. */
+  /** Since when the payment channel store knows of channels: a session from before is kept. */
   channelHistoryStart: () => number;
   /** Called when a pass ends, with why records were left or null when none were. */
   onPass: (failure: MeteringRetentionFailure | null) => void;
@@ -49,7 +49,7 @@ async function pruneMeteringRecords(options: MeteringRetentionOptions, signal: A
       + `${result.eventsDeleted} event(s), ${result.receiptsDeleted} receipt(s), ${result.verificationsDeleted} verification(s)`,
     );
     if (result.unknownChannelSessions) {
-      failure = { reason: 'channel-history', error: 'paid sessions are older than the payment channel store, so their channels may still be open' };
+      failure = { reason: 'channel-history', error: 'they are older than the payment channel store, so their channels may still be open' };
     }
   } catch (err) {
     failure = { reason: 'prune', error: err instanceof Error ? err.message : String(err) };

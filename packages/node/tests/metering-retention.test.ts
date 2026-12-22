@@ -111,29 +111,37 @@ describe('MeteringStorage.pruneFinishedSessions', () => {
     storage.insertEvent(event('unsaved-event', 'unsaved-session', 'buyer-unsaved', OLD));
     storage.insertEvent(event('unsaved-live-event', 'unsaved-live-session', 'buyer-live', OLD));
     storage.insertEvent(event('unsaved-kept-event', 'unsaved-kept-session', 'buyer-kept', OLD));
+    storage.insertReceipt(receipt('unsaved-receipt-only-receipt', 'unsaved-receipt-only-session', 'buyer-unsaved', OLD));
 
     await prune({ keep: ['buyer-kept'], live: ['unsaved-live-session'] });
 
     expect(left(storage, 'abandoned')).toEqual({ session: false, events: 0, receipts: 0 });
     expect(left(storage, 'late')).toEqual({ session: true, events: 1, receipts: 0 });
     expect(left(storage, 'unsaved').events).toBe(0);
+    expect(left(storage, 'unsaved-receipt-only').receipts).toBe(0);
     expect(left(storage, 'unsaved-live').events).toBe(1);
     expect(left(storage, 'unsaved-kept').events).toBe(1);
   });
 
-  it('keeps a paid session from before the known channel history, and says so', async () => {
+  it('keeps every session from before the known channel history, and says so', async () => {
     seed(storage, 'paid', 'buyer-paid', OLD + 1_000);
-    seed(storage, 'free', 'buyer-free', OLD + 1_000);
-    storage.insertEvent(event('gift-event', 'gift-session', 'buyer-gift', OLD));
-    storage.upsertSession(session('gift-session', 'buyer-gift', OLD, OLD + 1_000));
-    storage.insertReceipt({ ...receipt('gift-receipt', 'gift-session', 'buyer-gift', OLD), unitPriceCentsPerThousandTokens: 0 });
+    // Paid per image: its receipt counts no tokens and no price, like a free request's.
+    const noTokens: TokenCount = { inputTokens: 0, outputTokens: 0, totalTokens: 0, method: 'fallback', confidence: 'low' };
+    storage.upsertSession(session('image-session', 'buyer-image', OLD, OLD + 1_000));
+    storage.insertReceipt({
+      ...receipt('image-receipt', 'image-session', 'buyer-image', OLD), tokens: noTokens, unitPriceCentsPerThousandTokens: 0, costCents: 0,
+    });
+    storage.insertEvent(event('unsaved-event', 'unsaved-session', 'buyer-unsaved', OLD));
+    seed(storage, 'later', 'buyer-later', OLD + 2 * DAY_MS, OLD + 2 * DAY_MS);
 
-    const result = await prune({ channelHistoryStartMs: OLD + DAY_MS });
-    expect(result).toMatchObject({ sessionsDeleted: 1, unknownChannelSessions: true });
+    expect(await prune({ channelHistoryStartMs: OLD + DAY_MS })).toMatchObject({ sessionsDeleted: 1, unknownChannelSessions: true });
     expect(left(storage, 'paid')).toEqual({ session: true, events: 1, receipts: 1 });
-    expect(left(storage, 'gift').session).toBe(false);
+    expect(left(storage, 'image')).toEqual({ session: true, events: 0, receipts: 1 });
+    expect(left(storage, 'unsaved').events).toBe(1);
+    expect(left(storage, 'later').session).toBe(false);
 
     expect(await prune({ channelHistoryStartMs: OLD })).toMatchObject({ sessionsDeleted: 2, unknownChannelSessions: false });
+    expect(left(storage, 'unsaved').events).toBe(0);
   });
 
   it('works in batches, lets other work run between them, and stops when asked', async () => {
@@ -142,7 +150,7 @@ describe('MeteringStorage.pruneFinishedSessions', () => {
     const running = prune({ batchSize: 2, signal: abort.signal });
     abort.abort();
     expect(await running).toMatchObject({ sessionsDeleted: 2 });
-    expect(await prune({ batchSize: 2 })).toMatchObject({ sessionsDeleted: 3 });
+    expect(await prune({ batchSize: 0 })).toMatchObject({ sessionsDeleted: 3 });
     expect(storage.getPrunedTotals()).toMatchObject({ requests: 5, sessions: 5 });
   });
 
@@ -325,7 +333,7 @@ describe('AntseedNode metering retention', () => {
     expect(left(storage, 'paid').session).toBe(true);
   });
 
-  it('keeps paid sessions when the channel store is missing, also once a new one took its place', async () => {
+  it('keeps the sessions when the channel store is missing, also once a new one took its place', async () => {
     seedOld('paid', 'buyer-paid');
     for (const run of ['the store is created', 'the store from the last run is there']) {
       expect(await firstPass(), run).toMatchObject({ state: 'failed', failure: { reason: 'channel-history' } });

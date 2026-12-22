@@ -496,7 +496,7 @@ export interface NodeConfig {
    * naming a buyer) this many days. Finished sessions older than that are
    * deleted whole, in the background on start and once a day. Kept whatever
    * their age: a session it is serving, those of a buyer whose payment channel
-   * is not known to have ended, and paid ones from before the local payment
+   * is not known to have ended, and those from before the local payment
    * channel store. Needs that store (opened for this even when payments are
    * off). `meteringRetention` tells how it is doing. Unset keeps everything.
    */
@@ -1234,7 +1234,7 @@ export class AntseedNode extends EventEmitter {
     return filtered;
   }
 
-  /** How metering retention (`meteringRetentionDays`) is doing, or null when it is not set. Each change is a `metering:retention` event. */
+  /** How metering retention (`meteringRetentionDays`) is doing, or null when it is not set. A `metering:retention` event follows every pass. */
   get meteringRetention(): MeteringRetentionStatus | null {
     return this._meteringRetention;
   }
