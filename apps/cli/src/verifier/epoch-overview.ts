@@ -1,5 +1,6 @@
 import { readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { modelHash } from '@antseed/node/payments'
 import { writeTextAtomic } from './atomic-files.js'
 import {
   epochDirectory,
@@ -7,8 +8,11 @@ import {
   type VerifierRunManifestV1,
 } from './audit-artifacts.js'
 import { finalAuditVerdict } from './model-audit.js'
-import { extensionSets, latestExtension } from './close-call.js'
+import { auditDecision, extensionSets, latestExtension } from './close-call.js'
 import { explainInconclusive, explainSkipReason, type PlainReason } from './plain-reason.js'
+import { describeAuditCheck, flaggedSummaryChecks } from './audit-checks.js'
+import { disputeKey } from './pending-confirmations.js'
+import { describeTokenizerCounts } from './methods/tokens/tokenizer-precheck.js'
 import { normalized } from './utils.js'
 
 /**
@@ -27,6 +31,10 @@ export interface OverviewCell {
   correctRate: number | null
   answered: number | null
   asked: number | null
+  /** The tokenizer pre-check found a mismatch: in plain words, with the counts. The questions still ran beside it. */
+  tokenizerMismatch?: string
+  /** The questions' own verdict, apart from the audit's (a DIFF of another test can stand beside questions that say SAME). */
+  questionsStatus?: string
   /** Extra questions after a close-call first check; absent on cells from before close calls were extended. */
   extension?: { probeCount: number; extraSets: number; firstPValue: number | null; pooledPValue: number | null; verdict: string } | null
   /** Plain-language reason for grey and yellow cells. */
@@ -125,13 +133,16 @@ export async function buildEpochOverview(
           correctRate: result.correctRate,
           answered: result.parsedProbeCount,
           asked: result.probeCount,
+          ...(result.tokenizerPrecheck?.outcome === 'mismatch' ? { tokenizerMismatch: describeTokenizerCounts(result.tokenizerPrecheck) } : {}),
+          ...(result.questionsStatus ? { questionsStatus: result.questionsStatus } : {}),
           extension: result.extension
             ? {
               probeCount: extensionSets(result).reduce((sum, set) => sum + set.probeCount, 0),
               extraSets: extensionSets(result).length,
               firstPValue: result.extension.firstLook.pValue,
               pooledPValue: latestExtension(result)!.pooled.pValueBinomial,
-              verdict: latestExtension(result)!.pooled.extendNext ? 'still close' : latestExtension(result)!.pooled.verdict,
+              // Pending by the one shared decision, not by the stored continuation flag.
+              verdict: auditDecision(result).pending ? 'still close' : latestExtension(result)!.pooled.verdict,
             }
             : null,
         }
@@ -157,7 +168,10 @@ export async function buildEpochOverview(
               answered: result.parsedProbeCount,
               asked: result.probeCount,
             })
-            : null,
+            : state === 'diff'
+              // Every test that flagged it, not only the questions.
+              ? { headline: 'Flagged', detail: `Flagged by ${flaggedSummaryChecks(result).map(describeAuditCheck).join(', ') || 'no test the summary shows'}.` }
+              : null,
           audits: (previous?.audits ?? 0) + 1,
         })
       }
@@ -197,7 +211,13 @@ export async function buildEpochOverview(
 }
 
 /** Writes `epochs/<epoch>/overview.html`; `runIds` limits it to those runs (default: every run of the epoch). */
-export async function writeEpochOverview(evidenceDir: string, epoch: string, runIds?: string[]): Promise<string | null> {
+export async function writeEpochOverview(
+  evidenceDir: string,
+  epoch: string,
+  runIds?: string[],
+  /** Sellers two auditors disagree on (`disputedSellers`), read from the chain; a page from local files alone has none. */
+  disputed: ReadonlySet<string> = new Set(),
+): Promise<string | null> {
   let manifests = await epochRunManifests(evidenceDir, epoch)
   if (runIds && runIds.length > 0) {
     const wanted = runIds.map(normalized)
@@ -208,7 +228,7 @@ export async function writeEpochOverview(evidenceDir: string, epoch: string, run
   const overview = await buildEpochOverview(evidenceDir, epoch, manifests)
   if (overview.runIds.length === 0) return null
   const path = epochOverviewPath(evidenceDir, epoch)
-  await writeTextAtomic(path, renderEpochOverview(overview))
+  await writeTextAtomic(path, renderEpochOverview(overview, disputed))
   return path
 }
 
@@ -225,8 +245,11 @@ function percent(rate: number | null): string {
 
 function cellDetail(cell: OverviewCell): string[] {
   const lines: string[] = []
-  if (cell.state !== 'skipped' || cell.answered !== null) {
-    lines.push(`1st check: ${percent(cell.correctRate)} match (${cell.answered ?? 0} of ${cell.asked ?? 0} answered)`)
+  if (cell.tokenizerMismatch) lines.push(`Tokenizer pre-check: ${cell.tokenizerMismatch}`)
+  // Every test runs: the questions' score is shown beside a pre-check mismatch too, with their own verdict.
+  if (cell.answered || (!cell.tokenizerMismatch && (cell.state !== 'skipped' || cell.answered !== null))) {
+    lines.push(`1st check: ${percent(cell.correctRate)} match (${cell.answered ?? 0} of ${cell.asked ?? 0} answered)`
+      + (cell.questionsStatus && cell.questionsStatus !== cell.state.toUpperCase() ? `; questions ${cell.questionsStatus}` : ''))
   }
   if (cell.extension) {
     const p = (value: number | null): string => value === null ? '?' : value.toFixed(3)
@@ -238,7 +261,7 @@ function cellDetail(cell: OverviewCell): string[] {
   return lines
 }
 
-export function renderEpochOverview(overview: EpochOverview): string {
+export function renderEpochOverview(overview: EpochOverview, disputed: ReadonlySet<string> = new Set()): string {
   const all = overview.sellers.flatMap((seller) => [...seller.cells.values()])
   const count = (state: OverviewCellState): number => all.filter((cell) => cell.state === state).length
   const sellersWith = (state: OverviewCellState): number =>
@@ -252,7 +275,8 @@ export function renderEpochOverview(overview: EpochOverview): string {
     const tally = (state: OverviewCellState): number => cells.filter((cell) => cell.state === state).length
     const columns = overview.models.map((model) => {
       const cell = seller.cells.get(model)
-      return cell ? `<td>${renderCell(cell)}</td>` : '<td></td>'
+      const isDisputed = cell !== undefined && seller.agentId !== null && disputed.has(disputeKey(seller.agentId, modelHash(cell.model)))
+      return cell ? `<td>${renderCell(cell, isDisputed)}</td>` : '<td></td>'
     }).join('')
     const name = `${seller.label} ${seller.agentId ?? ''} ${seller.peerId}`.toLowerCase()
     const sub = seller.agentId ? `agent ${seller.agentId}` : `${seller.peerId.slice(0, 12)}…`
@@ -289,6 +313,7 @@ tbody tr{border-bottom:1px solid #2c2c2f}tbody tr:hover{background:#26272b}
 td{text-align:center;padding:6px 4px}td.num{white-space:nowrap;font-size:12px}
 .tg{color:#5cc26d}.tr{color:#e0524a}.ty{color:#e2b33c}
 .cell{position:relative;display:inline-block}
+.disputed{color:#e0a84f;font-weight:700}
 .dot{display:inline-block;width:17px;height:17px;border-radius:50%;vertical-align:middle;cursor:help}
 .same{background:#5cb85c}.diff{background:#e0524a}.undetermined{background:#e2b33c}.skipped{background:#d8d8d8}
 .cell sup{font-size:9px;color:#aaa;position:absolute;left:19px;top:-2px}
@@ -309,7 +334,7 @@ td{text-align:center;padding:6px 4px}td.num{white-space:nowrap;font-size:12px}
 <div class="card"><h3>NOT SUBMITTED</h3><div class="v">${count('skipped')}</div><small>tried, not audited or not confirmed</small></div>
 </div>
 <div class="box">
-<div class="legend">${(Object.keys(STATE_LABEL) as OverviewCellState[]).map((state) => `<span><span class="dot ${state}"></span> ${STATE_LABEL[state]}</span>`).join('')}<span style="color:#888;font-weight:400">blank = not offered · hover a grey or yellow dot for the reason</span></div>
+<div class="legend">${(Object.keys(STATE_LABEL) as OverviewCellState[]).map((state) => `<span><span class="dot ${state}"></span> ${STATE_LABEL[state]}</span>`).join('')}<span style="color:#888;font-weight:400">blank = not offered · each dot is the seller's latest result this epoch, whatever report it was for · hover a dot for the reason</span></div>
 <div class="filters"><button class="on" data-f="all">All ${overview.sellers.length}</button><button data-f="ver">Verified ${verifiedSellers}</button><button data-f="diff">Has DIFF ${sellersWith('diff')}</button><input id="q" placeholder="Seller or agent ID"></div>
 <table><thead><tr><th style="text-align:left;padding-left:14px">Seller</th><th>S · D · U</th>${header}</tr></thead>
 <tbody>
@@ -332,15 +357,16 @@ function isVerified(seller: OverviewSeller): boolean {
   return cells.some((cell) => cell.state === 'same') && !cells.some((cell) => cell.state === 'diff')
 }
 
-function renderCell(cell: OverviewCell): string {
+function renderCell(cell: OverviewCell, disputed = false): string {
   const headline = cell.reason?.headline ?? STATE_LABEL[cell.state]
   const lines = [
+    disputed ? '<span class="disputed">Disputed: two auditors disagree, so the SAME stands and nobody else is asked this epoch.</span>' : '',
     cell.reason ? `<span>${escapeHtml(cell.reason.detail)}</span>` : '',
     ...cellDetail(cell).map((line) => `<span>${escapeHtml(line)}</span>`),
   ].join('')
   const meta = `${cell.model} · service ${cell.service} · run ${cell.runId.slice(0, 10)}…`
     + (cell.audits > 1 ? ` · ${cell.audits} audits` : '')
-  const sup = cell.audits > 1 ? `<sup>${cell.audits}</sup>` : ''
+  const sup = `${disputed ? '<sup class="disputed">disputed</sup>' : ''}${cell.audits > 1 ? `<sup>${cell.audits}</sup>` : ''}`
   return `<span class="cell" tabindex="0" aria-label="${escapeHtml(`${headline}. ${cell.reason?.detail ?? ''}`)}">`
     + `<span class="dot ${cell.state}"></span>${sup}`
     + `<span class="card-tip" role="tooltip"><b>${escapeHtml(headline)}</b>${lines}<i>${escapeHtml(meta)}</i></span></span>`

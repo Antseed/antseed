@@ -3,10 +3,9 @@ const HOP_BY_HOP_HEADERS = new Set([
   'te', 'trailers', 'transfer-encoding', 'upgrade',
 ]);
 
-const INTERNAL_HEADERS = new Set([
-  'x-antseed-provider',
-  'x-antseed-service',
-]);
+// Antseed's own headers are for the node and its plugins (the billed service, the buyer's peer id,
+// payment and routing data), never for the upstream.
+const INTERNAL_HEADER_PREFIX = 'x-antseed-';
 
 export interface StripRelayRequestHeadersOptions {
   stripHeaderPrefixes?: string[];
@@ -25,7 +24,7 @@ export function stripRelayRequestHeaders(
     const lower = key.toLowerCase();
     if (
       HOP_BY_HOP_HEADERS.has(lower)
-      || INTERNAL_HEADERS.has(lower)
+      || lower.startsWith(INTERNAL_HEADER_PREFIX)
       || lower === 'host'
       || lower === 'content-length'
       || lower === 'accept-encoding'

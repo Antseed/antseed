@@ -245,7 +245,7 @@ describe('a seller restarted around a top-up', () => {
       chainId: CHAIN_ID,
       dataDir,
       minBudgetPerRequest: MIN_BUDGET.toString(),
-    }, store);
+    }, store, () => (process.alive ? process.paymentMux : undefined));
     const handler = new SellerRequestHandler({
       identity: sellerIdentity,
       providers: [createProvider()],

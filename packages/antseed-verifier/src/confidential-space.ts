@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import type { JWTPayload, JWTVerifyGetKey } from 'jose'
 import type { ApprovedSellerImage } from './approved-seller-images.js'
 import { isTcbAcceptable } from './tcb-policy.js'
-import { LITERAL_ENV, RuleError, check, checkHiddenSecrets, checkSellerConfig, isObj, parseJson, type SellerUpstream } from './seller-config-rules.js'
+import { RuleError, check, checkHiddenSecrets, checkSellerConfig, isLiteralEnvName, isObj, parseJson, type SellerUpstream } from './seller-config-rules.js'
 
 /**
  * Google Confidential Space runs one container on a TDX VM under a Google-built OS with no
@@ -12,7 +12,7 @@ import { LITERAL_ENV, RuleError, check, checkHiddenSecrets, checkSellerConfig, i
  * and the buyer checks Google's signature and these claims instead of a raw TDX quote.
  *
  * A conforming workload runs an approved Antseed TEE seller image on a production (non-debug)
- * Confidential Space image on Intel TDX. Its only overrides are the settings LITERAL_ENV allows,
+ * Confidential Space image on Intel TDX. Its only overrides are the settings isLiteralEnvName allows,
  * the seller config (ANTSEED_SELLER_CONFIG_JSON, checked by the seller config rules), where
  * its secrets come from (ANTSEED_GCP_SECRETS) and where it keeps its state across restarts
  * (ANTSEED_GCP_STATE). Secrets themselves are fetched from Secret Manager inside the attested
@@ -93,7 +93,7 @@ export function checkConfidentialSpaceClaims(
     check(isObj(env), 'container env_override must be a map')
     for (const [key, value] of Object.entries(env)) {
       check(typeof value === 'string', `environment ${key} must be a string`)
-      check(LITERAL_ENV.test(key) || key === CS_SELLER_CONFIG_ENV || key === CS_SECRETS_ENV || key === CS_STATE_ENV, `environment ${key} is not allowed`)
+      check(isLiteralEnvName(key) || key === CS_SELLER_CONFIG_ENV || key === CS_SECRETS_ENV || key === CS_STATE_ENV, `environment ${key} is not allowed`)
     }
     const state = env[CS_STATE_ENV]
     check(state === undefined || parseStateLocation(state as string), `${CS_STATE_ENV} must be a gs://<bucket>/<prefix> URL`)

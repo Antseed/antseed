@@ -8,6 +8,7 @@ import type {
 } from '../types/protocol.js';
 import { peerIdToAddress } from '../types/peer.js';
 import { debugLog, debugWarn } from '../utils/debug.js';
+import { formatRpcErrorForLog } from './rpc-error-log.js';
 import { FreeUsageClient } from './evm/free-usage-client.js';
 import type { SellerFreeTierLimiter } from './seller-free-tier-limiter.js';
 import {
@@ -113,7 +114,7 @@ export class SellerFreeUsageManager {
     });
     this._buyerLocks.set(buyerPeerId, lock.catch(() => {}));
     void lock.catch((err) => {
-      debugWarn(`[SellerFreeUsage] Open failed for ${buyerPeerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
+      debugWarn(`[SellerFreeUsage] Open failed for ${buyerPeerId.slice(0, 12)}...: ${formatRpcErrorForLog(err)}`);
     });
   }
 
@@ -123,7 +124,7 @@ export class SellerFreeUsageManager {
     });
     this._buyerLocks.set(buyerPeerId, lock.catch(() => {}));
     void lock.catch((err) => {
-      debugWarn(`[SellerFreeUsage] UsageAuth failed for ${buyerPeerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
+      debugWarn(`[SellerFreeUsage] UsageAuth failed for ${buyerPeerId.slice(0, 12)}...: ${formatRpcErrorForLog(err)}`);
     });
   }
 
@@ -493,7 +494,7 @@ export class SellerFreeUsageManager {
       debugWarn(
         `[SellerFreeUsage] Deferred record failed for ${buyerPeerId.slice(0, 12)}... ` +
         `channel=${session.channelId.slice(0, 18)}... sequence=${record.sequence}: ` +
-        `${err instanceof Error ? err.message : err}`,
+        `${formatRpcErrorForLog(err)}`,
       );
       return false;
     }

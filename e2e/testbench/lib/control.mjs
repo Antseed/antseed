@@ -2,6 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { assertLocalUrl } from './env.mjs';
 import { readJson } from './manifest.mjs';
+import { isValidVideoDownloadBytes, isValidVideoDownloadCount, VIDEO_DOWNLOAD_HARD_MAX_BYTES } from './topology.mjs';
 
 export function newToken() {
   return randomBytes(24).toString('hex');
@@ -77,11 +78,14 @@ export function controlClient({ url, token }) {
     warp: (seconds) => call('POST', '/chain/warp', { seconds }),
     stopSeller: (id) => call('POST', `/sellers/${id}/stop`),
     crashSeller: (id) => call('POST', `/sellers/${id}/crash`),
-    startSeller: (id) => call('POST', `/sellers/${id}/start`, {}, 180_000),
+    startSeller: (id, options = {}) => call('POST', `/sellers/${id}/start`, options, 180_000),
+    setSellerPricing: (id, change) => call('POST', `/sellers/${id}/pricing`, change),
     stopBuyer: () => call('POST', '/buyer/stop'),
     startBuyer: () => call('POST', '/buyer/start', {}, 180_000),
+    setBuyerConfig: (patch) => call('POST', '/buyer/config', patch),
     setMockLatency: (id, latencyMs) => call('POST', `/sellers/${id}/mock`, { latencyMs }),
     setMockFaults: (id, faults) => call('POST', `/sellers/${id}/mock`, faults),
+    setMockVideo: (id, video) => call('POST', `/sellers/${id}/mock`, { video }),
     deliveries: (id) => call('GET', `/sellers/${id}/deliveries`),
     holdTopUp: (id) => call('POST', `/sellers/${id}/top-up-hold`, { action: 'arm' }),
     topUpHold: (id) => call('GET', `/sellers/${id}/top-up-hold`, undefined, 10_000),
@@ -100,4 +104,84 @@ export async function loadControlClient(controlPath) {
   const control = await readJson(controlPath);
   if (!control?.url || !control?.token) throw new Error('Testbench control endpoint is not available');
   return controlClient(control);
+}
+
+const BUYER_CONFIG_RULES = new Map([
+  ['maxVideoDownloadBytes', {
+    accepts: isValidVideoDownloadBytes,
+    expected: `null or an integer in range 1-${VIDEO_DOWNLOAD_HARD_MAX_BYTES}`,
+  }],
+  ['maxVideoDownloads', {
+    accepts: isValidVideoDownloadCount,
+    expected: 'null or a positive integer',
+  }],
+]);
+
+/**
+ * Coordinates buyer start/stop and stopped-only config patches for the supervisor control API.
+ * Marks `state.buyerStarting` synchronously before awaiting launch and clears it in `finally`,
+ * so a concurrent `POST /buyer/config` while CLI startup is in progress returns 409.
+ */
+export function createBuyerControl({ state, getRuntime, launchBuyer, stopBuyerProcess }) {
+  const start = async (port) => {
+    if (state.buyer) return { started: false, port: null, limits: null };
+    if (state.buyerStarting) {
+      throw Object.assign(new Error('Buyer is already starting'), { statusCode: 409 });
+    }
+    state.buyerStarting = true;
+    try {
+      const runtime = getRuntime();
+      const limits = {
+        maxVideoDownloadBytes: runtime.maxVideoDownloadBytes ?? null,
+        maxVideoDownloads: runtime.maxVideoDownloads ?? null,
+      };
+      const boundPort = await launchBuyer(port);
+      return { started: true, port: boundPort, limits };
+    } finally {
+      state.buyerStarting = false;
+    }
+  };
+
+  const stop = async () => {
+    if (state.buyerStarting) {
+      throw Object.assign(new Error('Buyer is starting; wait for startup to finish before stopping'), { statusCode: 409 });
+    }
+    return await stopBuyerProcess();
+  };
+
+  const updateConfig = (body) => {
+    if (state.buyer || state.buyerStarting) {
+      throw Object.assign(
+        new Error(state.buyerStarting
+          ? 'Buyer is starting; wait for it to finish and stop it before changing buyer config'
+          : 'Buyer is running; stop it before changing buyer config'),
+        { statusCode: 409 },
+      );
+    }
+    const runtime = getRuntime();
+    const bad = (message) => Object.assign(new Error(message), { statusCode: 400 });
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('buyer config patch must be an object');
+    for (const key of Object.keys(body)) {
+      if (!BUYER_CONFIG_RULES.has(key)) throw bad(`Unknown buyer config key ${JSON.stringify(key)}`);
+    }
+    const patch = {};
+    for (const [key, rule] of BUYER_CONFIG_RULES) {
+      const value = body[key];
+      if (value === undefined) continue;
+      if (value === null) {
+        patch[key] = undefined;
+      } else if (!rule.accepts(value)) {
+        throw bad(`${key} must be ${rule.expected}`);
+      } else {
+        patch[key] = value;
+      }
+    }
+    Object.assign(runtime, patch);
+    return {
+      maxVideoDownloadBytes: runtime.maxVideoDownloadBytes ?? null,
+      maxVideoDownloads: runtime.maxVideoDownloads ?? null,
+    };
+  };
+
+  return { start, stop, updateConfig };
 }

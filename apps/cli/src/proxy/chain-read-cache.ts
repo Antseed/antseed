@@ -11,6 +11,8 @@ export interface CachedRead<T> {
   /** True when the value could not be refreshed (the chain is unreachable or rate limited). */
   stale: boolean
   fetchedAt: number
+  /** True when the value is past its TTL, served while a refresh loads (`staleWhileRevalidateMs`). */
+  revalidating?: boolean
 }
 
 export interface ReadOptions {
@@ -19,6 +21,11 @@ export interface ReadOptions {
   staleWhileRevalidateMs?: number
   /** Ignore a cached value younger than the TTL (still shares an in-flight load). */
   force?: boolean
+  /**
+   * With `force`: a load already in flight started before this call and may predate the change the
+   * caller is waiting for, so wait for it and load once more. Every such call shares that one load.
+   */
+  afterInFlight?: boolean
   /** False: a failed refresh is an error, never the last value (for reads that must not be stale). */
   serveStaleOnError?: boolean
   /** Overrides the cache's `errorRetryMs` for this read. */
@@ -30,6 +37,8 @@ interface Entry {
   fetchedAt: number
   hasValue: boolean
   loading: Promise<unknown> | null
+  /** The load queued behind `loading` by an `afterInFlight` read. */
+  followUp: Promise<unknown> | null
   failedAt: number | null
   error: unknown
 }
@@ -57,10 +66,12 @@ export class ChainReadCache {
       if (entry.hasValue && staleOnError) return { value: entry.value as T, stale: true, fetchedAt: entry.fetchedAt }
       throw entry.error
     }
-    const loading = this.start(key, entry, load)
+    const loading = options.force && options.afterInFlight && entry.loading
+      ? this.followUp(key, entry, load)
+      : this.start(key, entry, load)
     if (entry.hasValue && !options.force && now - entry.fetchedAt < options.ttlMs + (options.staleWhileRevalidateMs ?? 0)) {
       loading.catch(() => {})
-      return { value: entry.value as T, stale: false, fetchedAt: entry.fetchedAt }
+      return { value: entry.value as T, stale: false, fetchedAt: entry.fetchedAt, revalidating: true }
     }
     try {
       const value = await loading as T
@@ -107,14 +118,28 @@ export class ChainReadCache {
         const oldest = this.entries.keys().next().value
         if (oldest !== undefined) this.entries.delete(oldest)
       }
-      entry = { fetchedAt: 0, hasValue: false, loading: null, failedAt: null, error: undefined }
+      entry = { fetchedAt: 0, hasValue: false, loading: null, followUp: null, failedAt: null, error: undefined }
       this.entries.set(key, entry)
     }
     return entry
   }
 
-  private start(key: string, entry: Entry, load: () => Promise<unknown>): Promise<unknown> {
-    if (entry.loading) return entry.loading
+  /** One load after the one in flight settles, shared by every caller that asks before it starts. */
+  private followUp(key: string, entry: Entry, load: () => Promise<unknown>): Promise<unknown> {
+    if (entry.followUp) return entry.followUp
+    const prior = entry.loading
+    const followUp = (async () => {
+      await prior?.catch(() => {})
+      entry.followUp = null
+      return this.start(key, entry, load, prior)
+    })()
+    entry.followUp = followUp
+    return followUp
+  }
+
+  /** Starts a load, or joins the one in flight unless it is `settled` (finished, though not yet cleared). */
+  private start(key: string, entry: Entry, load: () => Promise<unknown>, settled: Promise<unknown> | null = null): Promise<unknown> {
+    if (entry.loading && entry.loading !== settled) return entry.loading
     const loading = (async () => load())()
     entry.loading = loading
     loading.then((value) => {

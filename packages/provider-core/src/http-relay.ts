@@ -5,6 +5,7 @@ import { swapAuthHeader, validateRequestService } from './auth-swap.js';
 import Bottleneck from 'bottleneck';
 import { stripRelayRequestHeaders, stripRelayResponseHeaders } from './http-headers.js';
 import { pinnedUpstreamModel } from './pinned-upstream-model.js';
+import { serviceAliasKey } from './service-alias.js';
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 5 * 60_000;
 
@@ -31,6 +32,22 @@ export interface RelayConfig {
   stripHeaderPrefixes?: string[];
   /** Optional lowercase map: announced service -> upstream service. */
   serviceRewriteMap?: Record<string, string>;
+  /** Headers set only when the request does not carry them (any case; a blank value counts as missing). */
+  defaultHeaders?: Record<string, string>;
+  /**
+   * A buyer User-Agent that matches is sent upstream; any other buyer User-Agent is still
+   * dropped. Only for a login that belongs to one client app, whose upstream
+   * reads that app's User-Agent (Anthropic rejects newer models by the Claude Code version in
+   * `claude-cli/<version>`). A public API never sets it: bot protection in front of it may refuse
+   * a buyer's client. A User-Agent the plugin sets in `extraHeaders` or `extraHeadersProvider` wins.
+   */
+  forwardClientUserAgent?: RegExp;
+  /**
+   * Top-level JSON body fields to drop, given the path sent upstream (no query string) and the
+   * model the upstream will see (after alias rewrite and pin). For fields the upstream's own
+   * standard rejects for that model. Runs before `injectJsonFields`.
+   */
+  omitJsonFields?: (request: { path: string; model: string | undefined }) => readonly string[];
   /** Fields to deep-merge into the JSON request body before forwarding upstream. */
   injectJsonFields?: Record<string, unknown>;
   /** If true, retry once with a force-refreshed token on 401. Only meaningful for providers with a refreshable tokenProvider (e.g. OAuth). */
@@ -82,6 +99,17 @@ export interface RelayFallbackUpstream {
   pathRewrite?: Record<string, string>;
 }
 
+/** The services a fallback serves, keyed as the relay reads a request's service; null serves every service. */
+function fallbackServiceKeys(services: readonly string[] | undefined): ReadonlySet<string> | null {
+  return services ? new Set(services.map(serviceAliasKey)) : null;
+}
+
+/** Whether the relay may send a request for `service` to this fallback upstream (the rule it picks fallbacks by). */
+export function fallbackServesService(fallback: Pick<RelayFallbackUpstream, 'services'>, service: string): boolean {
+  const keys = fallbackServiceKeys(fallback.services);
+  return keys === null || keys.has(serviceAliasKey(service));
+}
+
 /**
  * Upstream statuses that move a request to the next upstream: auth, credit,
  * missing model, rate limit or quota, and server errors. Request errors such
@@ -104,7 +132,8 @@ interface ResolvedUpstream {
 
 export interface RelayCallbacks {
   onResponse: (response: SerializedHttpResponse) => void;
-  onResponseChunk?: (chunk: SerializedHttpResponseChunk) => void;
+  /** A returned promise is awaited before the relay reads more of the upstream stream. */
+  onResponseChunk?: (chunk: SerializedHttpResponseChunk) => void | Promise<void>;
 }
 
 function deepMerge(target: Record<string, unknown>, source: Record<string, unknown>): Record<string, unknown> {
@@ -123,6 +152,52 @@ function deepMerge(target: Record<string, unknown>, source: Record<string, unkno
 export function getHeader(headers: Record<string, string>, name: string): string {
   const entry = Object.entries(headers).find(([key]) => key.toLowerCase() === name.toLowerCase());
   return entry?.[1] ?? '';
+}
+
+function deleteHeader(headers: Record<string, string>, name: string): void {
+  const lowerName = name.toLowerCase();
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lowerName) delete headers[key];
+  }
+}
+
+function setHeaderDefault(headers: Record<string, string>, name: string, value: string): void {
+  if (getHeader(headers, name).trim().length > 0) return;
+  deleteHeader(headers, name);
+  headers[name] = value;
+}
+
+function findNonBlankHeader(headers: Record<string, string> | undefined, name: string): [string, string] | null {
+  if (!headers) return null;
+  const lowerName = name.toLowerCase();
+  let found: [string, string] | null = null;
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === lowerName && value.trim().length > 0) {
+      found = [key, value];
+    }
+  }
+  return found;
+}
+
+/**
+ * Resolves the upstream User-Agent case-insensitively across seller sources
+ * (dynamic override > static override > forwarded client > configured default),
+ * removing all existing case variants before writing the selected header. With none of them
+ * the request names no User-Agent, so the upstream sees fetch's own (`node`), as for any Node
+ * client: the buyer's client is not passed on, and the seller announces nothing about itself.
+ */
+function applySellerUserAgent(
+  headers: Record<string, string>,
+  sources: ReadonlyArray<Record<string, string> | undefined>,
+): void {
+  deleteHeader(headers, 'user-agent');
+  for (const source of sources) {
+    const entry = findNonBlankHeader(source, 'user-agent');
+    if (entry) {
+      headers[entry[0]] = entry[1];
+      return;
+    }
+  }
 }
 
 function multipartBoundary(contentType: string): string {
@@ -218,6 +293,7 @@ export class HttpRelay {
   private readonly _upstreams: ResolvedUpstream[];
   /** `${upstreamIndex}:${service}` -> time until which that upstream is tried last for the service. */
   private readonly _cooldownUntil = new Map<string, number>();
+  private readonly _loggedOmissions = new Set<string>();
   private _activeCount = 0;
 
   constructor(config: RelayConfig, callbacks: RelayCallbacks) {
@@ -252,7 +328,7 @@ export class HttpRelay {
         serviceRewriteMap: config.serviceRewriteMap || fallback.serviceRewriteMap
           ? { ...config.serviceRewriteMap, ...fallback.serviceRewriteMap }
           : undefined,
-        services: fallback.services ? new Set(fallback.services.map((m) => m.trim().toLowerCase())) : null,
+        services: fallbackServiceKeys(fallback.services),
         pathRewrite: fallback.pathRewrite ?? config.pathRewrite,
         primary: false,
       })),
@@ -274,7 +350,8 @@ export class HttpRelay {
 
   async handleRequest(request: SerializedHttpRequest): Promise<void> {
     // Validate service against pre-computed set (normalized at construction time).
-    const validationError = validateRequestService(request, this._validationServices);
+    const jsonBody = new JsonBody(request);
+    const validationError = validateRequestService(request, this._validationServices, jsonBody.read);
     if (validationError) {
       this._sendError(request.requestId, 403, validationError);
       return;
@@ -290,14 +367,14 @@ export class HttpRelay {
     this._activeCount++;
 
     try {
-      const service = this._upstreams.length > 1 ? serviceOfRequest(request) : '';
+      const service = this._upstreams.length > 1 ? serviceOfRequest(request, jsonBody) : '';
       const candidates = this._candidateUpstreams(service);
       for (const [position, { upstream, index }] of candidates.entries()) {
         const isLast = position === candidates.length - 1;
         let attempt: UpstreamAttempt | undefined;
         try {
           try {
-            attempt = await this._fetchUpstream(request, upstream);
+            attempt = await this._fetchUpstream(request, upstream, jsonBody);
           } catch (err) {
             if (isLast) throw err;
             this._coolDown(index, service, null);
@@ -367,7 +444,19 @@ export class HttpRelay {
     );
   }
 
-  private async _fetchUpstream(request: SerializedHttpRequest, upstream: ResolvedUpstream): Promise<UpstreamAttempt> {
+  /**
+   * Once per model and field set: a seller should see that it happens, not every request.
+   * The model is the buyer's text, so it is quoted and cut, and the set is capped.
+   */
+  private _logOmittedFields(model: string | undefined, fields: readonly string[]): void {
+    const name = JSON.stringify((model ?? '').slice(0, 80));
+    const key = `${name}:${fields.join(',')}`;
+    if (this._loggedOmissions.has(key) || this._loggedOmissions.size >= 100) return;
+    this._loggedOmissions.add(key);
+    console.warn(`[http-relay] ${name}: dropped ${fields.join(', ')} (the upstream rejects them for this model)`);
+  }
+
+  private async _fetchUpstream(request: SerializedHttpRequest, upstream: ResolvedUpstream, jsonBody: JsonBody): Promise<UpstreamAttempt> {
     // Every decision below reads the path fetch will send, so a decision and the URL cannot disagree.
     const { pathname, search } = new URL(`http://local${request.path.startsWith('/') ? '' : '/'}${request.path}`);
     const requestPath = `${pathname}${search}`;
@@ -386,8 +475,9 @@ export class HttpRelay {
       const headerValue = isBearer ? `Bearer ${freshToken}` : freshToken;
       effectiveConfig = { ...effectiveConfig, authHeaderValue: headerValue };
     }
+    let providedHeaders: Record<string, string> | undefined;
     if (this._config.extraHeadersProvider) {
-      const providedHeaders = await this._config.extraHeadersProvider();
+      providedHeaders = await this._config.extraHeadersProvider();
       if (providedHeaders && Object.keys(providedHeaders).length > 0) {
         effectiveConfig = {
           ...effectiveConfig,
@@ -399,8 +489,22 @@ export class HttpRelay {
       }
     }
 
-    // Swap auth headers
+    // Swap auth headers. applySellerUserAgent then drops the buyer's User-Agent so script UAs
+    // (e.g. Python-urllib) never reach upstreams behind Cloudflare, while letting seller plugins
+    // supply their own via extraHeadersProvider/extraHeaders/defaultHeaders.
     let swappedRequest = swapAuthHeader(request, effectiveConfig);
+    const headers = swappedRequest.headers;
+    for (const [name, value] of Object.entries(this._config.defaultHeaders ?? {})) {
+      setHeaderDefault(headers, name, value);
+    }
+    // Only a buyer that is the login's own client app keeps its User-Agent (`forwardClientUserAgent`).
+    const clientUserAgent = getHeader(request.headers, 'user-agent').trim();
+    // `search`, not `test`: `test` moves the `lastIndex` of a `g` or `y` regex, so every other request would miss.
+    const forwardPattern = this._config.forwardClientUserAgent;
+    const forwardedClient = clientUserAgent && forwardPattern && clientUserAgent.search(forwardPattern) >= 0
+      ? { 'user-agent': clientUserAgent }
+      : undefined;
+    applySellerUserAgent(headers, [providedHeaders, this._config.extraHeaders, forwardedClient, this._config.defaultHeaders]);
     const pinnedModel = pinnedUpstreamModel(request);
 
     // Normalize the requested service into the upstream model for both JSON
@@ -424,7 +528,7 @@ export class HttpRelay {
         }
       } else {
         try {
-          const decoded = JSON.parse(new TextDecoder().decode(swappedRequest.body)) as Record<string, unknown>;
+          const decoded = jsonBody.read() as Record<string, unknown>;
           const transformed: Record<string, unknown> = { ...decoded };
 
           // Read from both "model" (upstream API compat) and "service" (native) fields
@@ -465,6 +569,14 @@ export class HttpRelay {
             transformed.stream_options = { ...existing, include_usage: true };
           }
 
+          if (this._config.omitJsonFields) {
+            const upstreamModel = typeof transformed.model === 'string' ? transformed.model : undefined;
+            const dropped = this._config.omitJsonFields({ path: upstreamPath.split('?')[0] ?? upstreamPath, model: upstreamModel })
+              .filter((field) => field in transformed);
+            for (const field of dropped) delete transformed[field];
+            if (dropped.length > 0) this._logOmittedFields(upstreamModel, dropped);
+          }
+
           // Body injection targets chat-style APIs. Image and speech APIs
           // reject unknown fields (Venice validates them strictly).
           const lowerPath = requestPath.toLowerCase();
@@ -479,6 +591,8 @@ export class HttpRelay {
         }
       }
     }
+    // The body is written; what was parsed from it is not held while the upstream answers.
+    jsonBody.release();
 
     // Build upstream URL
     const base = upstream.baseUrl.replace(/\/+$/, '');
@@ -494,8 +608,12 @@ export class HttpRelay {
 
     const doFetch = async (headers: Record<string, string>): Promise<UpstreamAttempt> => {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(new Error(`Upstream request timed out after ${timeoutMs}ms`)), timeoutMs);
+      let paused = false;
+      const timeout = setTimeout(() => {
+        if (!paused) controller.abort(new Error(`Upstream request timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
       const refreshTimeout = () => {
+        paused = false;
         if (!controller.signal.aborted) timeout.refresh();
       };
       try {
@@ -503,14 +621,18 @@ export class HttpRelay {
           redirect: this._config.redirect ?? 'error',
           method: swappedRequest.method,
           headers,
+          // A view, not a copy: fetch takes its own copy of the bytes.
           body: swappedRequest.method !== 'GET' && swappedRequest.method !== 'HEAD'
-            ? Buffer.from(swappedRequest.body)
+            ? Buffer.from(swappedRequest.body.buffer, swappedRequest.body.byteOffset, swappedRequest.body.byteLength)
             : undefined,
           signal: controller.signal,
         });
         refreshTimeout();
         return {
           response, headers, url, signal: controller.signal, refreshTimeout,
+          pauseTimeout: () => {
+            paused = true;
+          },
           dispose: () => {
             clearTimeout(timeout);
             controller.abort();
@@ -566,21 +688,43 @@ export class HttpRelay {
       const refreshedToken = await this._config.tokenProvider.forceRefresh();
       const isBearer = this._config.authHeaderName === 'authorization';
       const newHeaderValue = isBearer ? `Bearer ${refreshedToken}` : refreshedToken;
-      currentHeaders = { ...currentHeaders };
-      currentHeaders[this._config.authHeaderName] = newHeaderValue;
+      let retryHeaders: Record<string, string> = {
+        ...currentHeaders,
+        [this._config.authHeaderName]: newHeaderValue,
+      };
+      let refreshedHeaders: Record<string, string> | undefined;
       if (this._config.extraHeadersProvider) {
-        const providedHeaders = await this._config.extraHeadersProvider();
-        if (providedHeaders) {
-          currentHeaders = {
-            ...currentHeaders,
-            ...providedHeaders,
-          };
+        refreshedHeaders = await this._config.extraHeadersProvider();
+        if (refreshedHeaders) {
+          retryHeaders = { ...retryHeaders, ...refreshedHeaders };
         }
       }
+      // A refresh that names no User-Agent keeps the one the plugin supplied for the first attempt.
+      applySellerUserAgent(retryHeaders, [refreshedHeaders, providedHeaders, this._config.extraHeaders, forwardedClient, this._config.defaultHeaders]);
+      // The same filter as the first request, so the retry sends upstream only what it would.
+      currentHeaders = stripRelayRequestHeaders(retryHeaders, {
+        stripHeaderPrefixes: stripPrefixes,
+      });
       result = await fetchWithRetries();
     }
 
+    // The attempt's timeout handlers keep this scope reachable until the response is delivered,
+    // and nothing fetches again: let go of the body written for the upstream.
+    swappedRequest = { ...swappedRequest, body: new Uint8Array(0) };
     return result;
+  }
+
+  /**
+   * Delivers a chunk that closes a stream and waits for it to be taken. A delivery that rejects
+   * is dropped: the stream is ending either way, and there is no one left to tell.
+   */
+  private async _deliverClosingChunk(chunk: SerializedHttpResponseChunk): Promise<void> {
+    const delivered = this._callbacks.onResponseChunk?.(chunk);
+    try {
+      await delivered;
+    } catch {
+      // The buyer is gone.
+    }
   }
 
   private async _deliver(request: SerializedHttpRequest, attempt: UpstreamAttempt): Promise<void> {
@@ -612,15 +756,22 @@ export class HttpRelay {
           attempt.refreshTimeout();
           totalStreamBytes += value.byteLength;
           if (value.byteLength > 0) tail = [...tail, ...value.subarray(-2)].slice(-2);
-          this._callbacks.onResponseChunk?.({
+          // Waiting here leaves the rest of the stream with the upstream instead of in memory.
+          const delivered = this._callbacks.onResponseChunk?.({
             requestId: request.requestId,
             data: value,
             done: false,
           });
+          if (delivered) {
+            // The upstream is not what is slow here: its deadline starts again once the buyer has the chunk.
+            attempt.pauseTimeout();
+            await delivered;
+            attempt.refreshTimeout();
+          }
         }
       } catch (err) {
         const error = attempt.signal.aborted ? attempt.signal.reason : err;
-        this._callbacks.onResponseChunk?.({
+        await this._deliverClosingChunk({
           requestId: request.requestId,
           // A stream cut mid-line or mid-event is closed first, so the error frame reads as an event of its own.
           data: new TextEncoder().encode(
@@ -636,7 +787,7 @@ export class HttpRelay {
         console.warn(`[http-relay] Short stream (${totalStreamBytes}b) model="${model}" url=${url.split('?')[0]}`);
       }
 
-      this._callbacks.onResponseChunk?.({
+      await this._deliverClosingChunk({
         requestId: request.requestId,
         data: new Uint8Array(0),
         done: true,
@@ -661,6 +812,8 @@ interface UpstreamAttempt {
   signal: AbortSignal;
   /** Activity resets the body timeout without capping a healthy stream's duration. */
   refreshTimeout: () => void;
+  /** Stop the body timeout until the next `refreshTimeout`, while nothing is being read from the upstream. */
+  pauseTimeout: () => void;
   /** Clear the deadline and abort any unread response body before discarding it. */
   dispose: () => void;
   /** The complete response body, once buffered for a non-streaming response. */
@@ -699,8 +852,35 @@ function isStreamingAttempt({ response, headers }: UpstreamAttempt): boolean {
   return contentType.includes('text/event-stream') || (acceptedSSE && !contentType && response.status >= 200 && response.status < 300);
 }
 
+/**
+ * A request's body read as JSON, parsed once for every reader of one relayed request. `release`
+ * drops what was parsed; a read after it (an upstream tried after a failover) parses again.
+ */
+class JsonBody {
+  private _parsed: { value: unknown } | { error: unknown } | undefined;
+
+  constructor(private readonly _request: Pick<SerializedHttpRequest, 'body'>) {}
+
+  /** The parsed body. Throws what `JSON.parse` threw when the body is not JSON. */
+  readonly read = (): unknown => {
+    if (!this._parsed) {
+      try {
+        this._parsed = { value: JSON.parse(new TextDecoder().decode(this._request.body)) as unknown };
+      } catch (error) {
+        this._parsed = { error };
+      }
+    }
+    if ('error' in this._parsed) throw this._parsed.error;
+    return this._parsed.value;
+  };
+
+  release(): void {
+    this._parsed = undefined;
+  }
+}
+
 /** Lowercase service named by a JSON or multipart request body, or '' when there is none. */
-function serviceOfRequest(request: SerializedHttpRequest): string {
+function serviceOfRequest(request: SerializedHttpRequest, jsonBody: JsonBody): string {
   if (request.method === 'GET' || request.method === 'HEAD') return '';
   const contentType = getHeader(request.headers, 'content-type');
   if (/^multipart\/form-data/i.test(contentType.trim())) {
@@ -711,7 +891,7 @@ function serviceOfRequest(request: SerializedHttpRequest): string {
     return (fields.get('service') || fields.get('model') || '').toLowerCase();
   }
   try {
-    const decoded = JSON.parse(new TextDecoder().decode(request.body)) as Record<string, unknown> | null;
+    const decoded = jsonBody.read() as Record<string, unknown> | null;
     const service = decoded?.service ?? decoded?.model;
     return typeof service === 'string' ? service.trim().toLowerCase() : '';
   } catch {

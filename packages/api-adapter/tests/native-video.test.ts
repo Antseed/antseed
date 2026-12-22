@@ -11,7 +11,7 @@ import {
   detectNativeVideoProtocol,
   isNativeVideoProtocol,
   NATIVE_VIDEO_PROTOCOLS,
-} from '../src/index.js';
+ videoDurationSeconds } from '../src/index.js';
 
 describe('native video API contracts', () => {
   const request = (path: string, body: object = {}, method = 'POST') => ({
@@ -141,5 +141,18 @@ describe('reference videos in a video create', () => {
     expect(referenceVideoPriceProblem(venice({ reference_video_urls: ['v'] }), 'm', byAspect, { aspectRatios: ['16:9'] })).toBeNull();
     expect(referenceVideoPriceProblem(venice({ reference_video_urls: ['v'] }), 'm', byAspect, { aspectRatios: ['21:9'] })).toBe(refused);
     expect(referenceVideoPriceProblem(create('/fal/v1/video/queue', { model: 'm', duration: '5', image_urls: ['i'] }), 'm', [{}])).toBeNull();
+  });
+});
+
+describe('videoDurationSeconds', () => {
+  it('reads a fal duration as a number, "5" or "5s"', () => {
+    expect(videoDurationSeconds(5)).toBe(5);
+    expect(videoDurationSeconds('5')).toBe(5);
+    expect(videoDurationSeconds(' 10s ')).toBe(10);
+  });
+
+  it('is undefined when absent and null when not a positive whole number', () => {
+    expect(videoDurationSeconds(undefined)).toBeUndefined();
+    for (const value of [0, -1, 2.5, '2.5', '6.0', 'auto', '', null]) expect(videoDurationSeconds(value)).toBeNull();
   });
 });

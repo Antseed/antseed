@@ -1,0 +1,105 @@
+import { describe, expect, it } from 'vitest';
+import { createStreamingAdapter, isStreamError, isStreamErrorType, SseLineScanner } from '../src/index.js';
+
+describe('stream errors', () => {
+  it('names an Anthropic error event and a failed OpenAI Responses event', () => {
+    expect(isStreamErrorType('error')).toBe(true);
+    expect(isStreamErrorType('response.failed')).toBe(true);
+    expect(isStreamErrorType('response.completed')).toBe(false);
+    expect(isStreamErrorType(undefined)).toBe(false);
+  });
+
+  it('reads an error event in every protocol, and an error object on any event', () => {
+    expect(isStreamError({ type: 'error', error: { type: 'overloaded_error' } })).toBe(true);
+    expect(isStreamError({ type: 'response.failed', response: { status: 'failed' } })).toBe(true);
+    expect(isStreamError({ error: { message: 'boom' } })).toBe(true);
+    expect(isStreamError({ choices: [{ delta: { content: 'ok' } }], error: null })).toBe(false);
+    expect(isStreamError({ error: 'a string is no error object' })).toBe(false);
+    expect(isStreamError({ error: [] })).toBe(false);
+    expect(isStreamError({ type: 'response.completed' })).toBe(false);
+  });
+});
+
+describe('SseLineScanner', () => {
+  function collectLines(chunks: string[]): { lines: string[]; trailing: string } {
+    const scanner = new SseLineScanner();
+    const lines: string[] = [];
+    let partial = '';
+    for (const chunk of chunks) {
+      scanner.push(chunk, (start, end, endsLine) => {
+        partial += chunk.slice(start, end);
+        if (endsLine) {
+          lines.push(partial);
+          partial = '';
+        }
+      });
+    }
+    return { lines, trailing: partial };
+  }
+
+  it('splits LF, bare CR, and CRLF identically across arbitrary chunk boundaries', () => {
+    const body = 'event: msg\ndata: one\n\ndata: two\ntrailing';
+    for (const variant of [body, body.replace(/\n/g, '\r\n'), body.replace(/\n/g, '\r')]) {
+      for (const step of [variant.length, 1, 2, 5]) {
+        const chunks: string[] = [];
+        for (let i = 0; i < variant.length; i += step) chunks.push(variant.slice(i, i + step));
+        expect(collectLines(chunks)).toEqual({
+          lines: ['event: msg', 'data: one', '', 'data: two'],
+          trailing: 'trailing',
+        });
+      }
+    }
+  });
+
+  it('keeps a CRLF split by an empty chunk as one line break, while CR+CR produces a blank line', () => {
+    expect(collectLines(['a\r', '', '\nb\r', '', '\n\r', '', '\nc'])).toEqual({
+      lines: ['a', 'b', ''],
+      trailing: 'c',
+    });
+    expect(collectLines(['a\r', '\r', 'b'])).toEqual({
+      lines: ['a', ''],
+      trailing: 'b',
+    });
+  });
+});
+
+describe('createStreamingAdapter.failStream', () => {
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+
+  it.each([
+    { from: 'openai-chat-completions', to: 'anthropic-messages', expectEvent: 'event: error' },
+    { from: 'anthropic-messages', to: 'openai-chat-completions', expectEvent: '"type":"buyer_stream_limit"' },
+    { from: 'openai-chat-completions', to: 'openai-responses', expectEvent: 'event: response.failed' },
+  ] as const)('renders explicit failure reason for $from -> $to and returns [] once ended', ({ from, to, expectEvent }) => {
+    const adapter = createStreamingAdapter({ from, to, fallbackModel: 'test-model' })!;
+    const msg = 'Response exceeded local stream buffer limit';
+    const chunks = adapter.failStream('req-1', msg, 'buyer_stream_limit');
+    const text = chunks.map((c) => decoder.decode(c.data)).join('');
+    expect(text).toContain(expectEvent);
+    expect(text).toContain(msg);
+    expect(adapter.outcome()).toBe('error');
+    // Calling failStream again after the stream already ended emits nothing.
+    expect(adapter.failStream('req-1', 'second error', 'buyer_stream_limit')).toEqual([]);
+  });
+
+  it('returns [] when the stream already reached a terminal completion event', () => {
+    const adapter = createStreamingAdapter({
+      from: 'anthropic-messages',
+      to: 'openai-chat-completions',
+      fallbackModel: 'test-model',
+    })!;
+    adapter.adaptChunk({
+      requestId: 'req-done',
+      data: encoder.encode(
+        'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","model":"test-model","usage":{"input_tokens":5,"output_tokens":0}}}\n\n'
+        + 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n'
+        + 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n'
+        + 'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      ),
+      done: false,
+    });
+    expect(adapter.outcome()).toBe('completed');
+    expect(adapter.failStream('req-done', 'Response exceeded local stream buffer limit', 'buyer_stream_limit')).toEqual([]);
+  });
+});

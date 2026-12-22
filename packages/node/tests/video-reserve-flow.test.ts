@@ -15,17 +15,16 @@ import { VerificationMux } from '../src/verification/verification-mux.js';
 import { BuyerRequestHandler } from '../src/buyer-request-handler.js';
 import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import { ResourceOwnershipStore } from '../src/resources/resource-ownership-store.js';
-import { FrameDecoder } from '../src/p2p/message-protocol.js';
+import { connectionPair, wireFrames } from './helpers/framed-connection.js';
+import { fakeChannelChain, type ChainChannel } from './helpers/fake-channel-chain.js';
 import { ConnectionState } from '../src/types/connection.js';
 import { toPeerId, type PeerInfo } from '../src/types/peer.js';
 import type { Identity } from '../src/p2p/identity.js';
 import type { PeerConnection } from '../src/p2p/connection-manager.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
-import type { SerializedHttpRequest } from '../src/types/http.js';
+import type { SerializedHttpRequest, SerializedHttpResponseChunk } from '../src/types/http.js';
 import type { NeedAuthPayload, SpendingAuthPayload } from '../src/types/protocol.js';
-import { computeChannelId } from '@antseed/protocol/signatures';
 
-interface ChainChannel { deposit: bigint; settled: bigint; status: number }
 
 /**
  * End-to-end one-off video channel flow over the real buyer and seller stacks.
@@ -58,59 +57,6 @@ function identity(): Identity {
   };
 }
 
-type Listener = (...args: any[]) => void;
-
-/**
- * Two ends of an in-memory framed connection. Delivery is async like a real socket. With `coalesce`, all that
- * one end sends before the other end reads arrives as a single chunk, as on a byte-stream transport.
- */
-function connectionPair(coalesce = false): { buyerSide: PeerConnection; sellerSide: PeerConnection } {
-  const make = () => {
-    const listeners = new Map<string, Set<Listener>>();
-    const end: any = {
-      state: ConnectionState.Open,
-      remoteAddress: '203.0.113.9',
-      hasRemoteCapability: () => false,
-      on(event: string, listener: Listener) {
-        if (!listeners.has(event)) listeners.set(event, new Set());
-        listeners.get(event)!.add(listener);
-      },
-      off(event: string, listener: Listener) { listeners.get(event)?.delete(listener); },
-      emitMessage(data: Uint8Array) { for (const listener of listeners.get('message') ?? []) listener(data); },
-      send: (_data: Uint8Array) => {},
-      /** The connection reports a new state to its listeners, as a real one does when it closes. */
-      emitState(state: ConnectionState) { for (const listener of listeners.get('stateChange') ?? []) listener(state); },
-    };
-    return end;
-  };
-  const buyerSide = make();
-  const sellerSide = make();
-  const sendTo = (target: any) => {
-    let unread: Uint8Array[] = [];
-    return (data: Uint8Array) => {
-      const copy = data.slice();
-      if (!coalesce) return void setImmediate(() => target.emitMessage(copy));
-      if (unread.push(copy) === 1) setImmediate(() => { const chunk = Buffer.concat(unread); unread = []; target.emitMessage(chunk); });
-    };
-  };
-  buyerSide.send = sendTo(sellerSide);
-  sellerSide.send = sendTo(buyerSide);
-  return { buyerSide, sellerSide };
-}
-
-/** Route incoming frames the same way AntseedNode._wireConnection does. */
-function wireFrames(conn: PeerConnection, muxes: { proxy: { handleFrame(frame: any): Promise<unknown> }; payment: PaymentMux; verification: VerificationMux }): void {
-  const decoder = new FrameDecoder();
-  conn.on('message', (data: Uint8Array) => {
-    for (const frame of decoder.feed(data)) {
-      const target = PaymentMux.isPaymentMessage(frame.type)
-        ? muxes.payment
-        : VerificationMux.isVerificationMessage(frame.type) ? muxes.verification : muxes.proxy;
-      void target.handleFrame(frame).catch(() => {});
-    }
-  });
-}
-
 interface Harness {
   buyerIdentity: Identity;
   sellerIdentity: Identity;
@@ -126,17 +72,25 @@ interface Harness {
   reserve: ReturnType<typeof vi.fn>;
   topUp: ReturnType<typeof vi.fn>;
   close: ReturnType<typeof vi.fn>;
+  /** What the seller's read of the buyer's available deposits returns from now on. */
+  setSellerAvailable(amount: bigint): void;
+  /** Lets a create held by `holdCreates` reach the provider's answer. */
+  releaseCreate(): void;
+  /** A fresh seller payment manager on the same identity, channel store and chain, as after a restart. */
+  restartSeller(): SellerPaymentManager;
   disconnect(): void;
   providerCreates: SerializedHttpRequest[];
   sentAuths: SpendingAuthPayload[];
   releaseTopUp(): void;
-  send(request: SerializedHttpRequest, stream?: { onResponseStart(): void; onResponseChunk(): void }): ReturnType<BuyerRequestHandler['sendRequest']>;
+  send(request: SerializedHttpRequest, stream?: { onResponseStart(): void; onResponseChunk(chunk: SerializedHttpResponseChunk): void | Promise<void> }): ReturnType<BuyerRequestHandler['sendRequest']>;
   videoRequest(requestId: string, duration?: string): SerializedHttpRequest;
   retrieveRequest(requestId: string, queueId: string): SerializedHttpRequest;
   chatRequest(requestId: string): SerializedHttpRequest;
   settle(): Promise<void>;
   /** A fresh buyer payment manager on the same identity and channel store, as after a restart. */
   restartBuyer(): BuyerPaymentManager;
+  /** A negotiator for a restarted buyer, on the same store and chain. */
+  negotiatorFor(bpm: BuyerPaymentManager): BuyerPaymentNegotiator;
   buyerChannel(channelId: string): { status: string } | null;
 }
 
@@ -159,9 +113,13 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     topUpBehavior?: 'land' | 'revert' | 'slow';
     videoPricing?: 'flat' | 'per-second' | 'resolution-tiered' | 'cheap';
     processingPolls?: number;
-    retrieveStatus?: 'FAILED' | 'REFUSED_400' | 'BUSY_429';
+    retrieveStatus?: 'FAILED' | 'REFUSED_400' | 'BUSY_429' | 'TOO_LARGE_PERMANENT' | 'TOO_LARGE_BUYER_ONLY';
     createResponse?: 'rejected';
+    /** Hold each video create at the provider until releaseCreate(). */
+    holdCreates?: boolean;
     availableBalance?: bigint;
+    /** Available deposits the seller's own read sees, when it differs from the buyer's (funds withdrawn or spent meanwhile). */
+    sellerAvailableBalance?: bigint;
     reserveEstimateOverdraftUsdc?: bigint;
     freeTier?: { consume: ReturnType<typeof vi.fn>; reportUsageRequest: ReturnType<typeof vi.fn> };
     /** Chat request IDs the seller's upstream answers with a 502. */
@@ -171,9 +129,15 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     chatBody?: (request: SerializedHttpRequest) => { statusCode: number; body: unknown } | null;
     maxPerRequestUsdc?: bigint;
     requestTimeoutMs?: number;
+    maxVideoDownloadBytes?: number;
     /** Deliver frames sent together as one chunk (see connectionPair). */
     coalesceFrames?: boolean;
+    /** The finished video the provider streams, in 64 KiB chunks (VIDEO_FILE when unset). */
+    videoFile?: Uint8Array;
+    /** The provider fails the download after sending this many of its chunks, before the end. */
+    failVideoAfterChunks?: number;
   } = {}): Harness {
+    const videoFile = options.videoFile ?? VIDEO_FILE;
     const buyerIdentity = identity();
     const sellerIdentity = identity();
     const buyerStore = new ChannelStore(join(directory, 'buyer'));
@@ -199,61 +163,28 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     };
     const buyer = new BuyerPaymentManager(buyerIdentity, buyerConfig, buyerStore);
     buyer.setSigner(buyerIdentity.wallet);
-    const seller = new SellerPaymentManager(sellerIdentity, {
+    let sellerAvailable = options.sellerAvailableBalance ?? options.availableBalance ?? 20_000_000n;
+    const sellerConfig = {
       ...common, dataDir: join(directory, 'seller'), minBudgetPerRequest: '10000',
-    }, sellerStore);
+      readBuyerAvailableDeposit: vi.fn(async () => sellerAvailable),
+    };
+    const seller = new SellerPaymentManager(sellerIdentity, sellerConfig, sellerStore);
 
     // Every on-chain channel, keyed by channelId, shared by both sides through the same ChannelsClient.
-    const chain = new Map<string, ChainChannel>();
-    const channelOf = (channelId: string): ChainChannel => {
-      const channel = chain.get(channelId);
-      if (!channel) throw new Error('execution reverted: ChannelNotFound');
-      return channel;
-    };
     let releaseTopUp: (() => void) | null = null;
     const topUpBehavior = options.topUpBehavior ?? 'land';
-    vi.spyOn(seller.channelsClient, 'getFirstSignCap').mockResolvedValue(FIRST_SIGN_CAP);
-    vi.spyOn(seller.channelsClient, 'getTopUpSettledThresholdBps').mockResolvedValue(8_500n);
-    const reserve = vi.spyOn(seller.channelsClient, 'reserve').mockImplementation(async (_signer, buyerAddr, salt, maxAmount) => {
-      if (maxAmount > FIRST_SIGN_CAP) throw new Error('execution reverted: FirstSignCapExceeded');
-      const channelId = computeChannelId(buyerAddr, sellerIdentity.wallet.address, salt);
-      if (chain.has(channelId)) throw new Error('execution reverted: ChannelExists');
-      chain.set(channelId, { deposit: maxAmount, settled: 0n, status: 1 });
-      return '0xreserve';
-    }) as unknown as ReturnType<typeof vi.fn>;
-    const topUp = vi.spyOn(seller.channelsClient, 'topUp').mockImplementation(async (_signer, channelId, cumulative, _meta, _sig, newMax) => {
-      if (topUpBehavior === 'revert') throw new Error('execution reverted: InsufficientBalance');
-      if (topUpBehavior === 'slow') await new Promise<void>((resolve) => { releaseTopUp = resolve; });
-      const channel = channelOf(channelId);
-      if (cumulative > channel.deposit) throw new Error('execution reverted: InvalidAmount');
-      if (cumulative > channel.settled) channel.settled = cumulative;
-      if (channel.settled * 10_000n < channel.deposit * 8_500n) throw new Error('execution reverted: TopUpThresholdNotMet');
-      channel.deposit = newMax;
-      return '0xtopup';
-    }) as unknown as ReturnType<typeof vi.fn>;
-    const close = vi.spyOn(seller.channelsClient, 'close').mockImplementation(async (_signer, channelId, finalAmount) => {
-      const channel = channelOf(channelId);
-      if (channel.status !== 1) throw new Error('execution reverted: ChannelNotActive');
-      if (finalAmount < channel.settled) throw new Error('execution reverted: FinalAmountBelowSettled');
-      if (finalAmount > channel.deposit) throw new Error('execution reverted: InvalidAmount');
-      channel.settled = finalAmount;
-      channel.status = 2;
-      return '0xclose';
-    }) as unknown as ReturnType<typeof vi.fn>;
-    vi.spyOn(seller.channelsClient, 'settle').mockImplementation(async (_signer, channelId, amount) => {
-      channelOf(channelId).settled = amount;
-      return '0xsettle';
-    });
-    vi.spyOn(seller.channelsClient, 'getSession').mockImplementation(async (channelId) => {
-      const channel = chain.get(channelId) ?? { deposit: 0n, settled: 0n, status: 0 };
-      return {
-        buyer: buyerIdentity.wallet.address, seller: sellerIdentity.wallet.address,
-        deposit: channel.deposit, settled: channel.settled, metadataHash: '0x' + '00'.repeat(32),
-        deadline: 0n, settledAt: 0n, closeRequestedAt: 0n, status: channel.status,
-      };
+    const { chain, reserve, topUp, close } = fakeChannelChain(seller.channelsClient, {
+      buyerAddress: buyerIdentity.wallet.address,
+      sellerAddress: sellerIdentity.wallet.address,
+      firstSignCap: FIRST_SIGN_CAP,
+      beforeTopUp: async () => {
+        if (topUpBehavior === 'revert') throw new Error('execution reverted: InsufficientBalance');
+        if (topUpBehavior === 'slow') await new Promise<void>((resolve) => { releaseTopUp = resolve; });
+      },
     });
 
     const providerCreates: SerializedHttpRequest[] = [];
+    const heldCreates: Array<() => void> = [];
     let jobCounter = 0;
     let processingPolls = options.processingPolls ?? 0;
     const videoUnitModel = options.videoPricing === 'resolution-tiered'
@@ -284,6 +215,27 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
           if (streamed) return streamed;
         }
         if (!request.path.endsWith('/video/retrieve')) return provider.handleRequest(request);
+        if (options.retrieveStatus === 'TOO_LARGE_PERMANENT' || options.retrieveStatus === 'TOO_LARGE_BUYER_ONLY') {
+          const permanent = options.retrieveStatus === 'TOO_LARGE_PERMANENT';
+          const sellerMaxBytes = 512 * 1024 * 1024;
+          const bytes = permanent ? sellerMaxBytes + 1024 : 80 * 1024 * 1024;
+          const maxBytes = permanent ? sellerMaxBytes : 64 * 1024 * 1024;
+          return {
+            requestId: request.requestId,
+            statusCode: 413,
+            headers: { 'content-type': 'application/json' },
+            body: Buffer.from(JSON.stringify({
+              error: {
+                code: 'video_too_large',
+                message: `Video file size (${bytes} bytes) exceeds ${permanent ? 'seller' : 'buyer'} download limit (${maxBytes} bytes)`,
+                bytes,
+                max_bytes: maxBytes,
+                seller_max_bytes: sellerMaxBytes,
+              },
+              retryable: false,
+            })),
+          };
+        }
         if (options.retrieveStatus === 'REFUSED_400' || options.retrieveStatus === 'BUSY_429') {
           const refused = options.retrieveStatus === 'REFUSED_400';
           return {
@@ -309,16 +261,21 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
         }
         const start = {
           requestId: request.requestId, statusCode: 200, body: new Uint8Array(0),
-          headers: { 'content-type': 'video/mp4', 'content-length': String(VIDEO_FILE.length), 'x-antseed-streaming': '1', 'x-antseed-video-download': 'video-stream-v1' },
+          headers: { 'content-type': 'video/mp4', 'content-length': String(videoFile.length), 'x-antseed-streaming': '1', 'x-antseed-video-download': 'video-stream-v1' },
         };
         callbacks.onResponseStart(start);
-        await callbacks.onResponseChunk({ requestId: request.requestId, data: VIDEO_FILE, done: false });
+        for (let offset = 0, sent = 0; offset < videoFile.length; offset += 64 * 1024, sent += 1) {
+          if (sent === options.failVideoAfterChunks) throw new Error('upstream read failed');
+          await callbacks.onResponseChunk({ requestId: request.requestId, data: videoFile.subarray(offset, offset + 64 * 1024), done: false });
+        }
+        if (options.failVideoAfterChunks !== undefined) throw new Error('upstream read failed');
         await callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
         return start;
       },
       handleRequest: vi.fn(async (request: SerializedHttpRequest) => {
         if (request.path.endsWith('/video/queue')) {
           providerCreates.push(request);
+          if (options.holdCreates) await new Promise<void>((resolve) => { heldCreates.push(resolve); });
           if (options.createResponse === 'rejected') {
             return { requestId: request.requestId, statusCode: 400, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ error: 'content policy' })) };
           }
@@ -369,7 +326,12 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     const buyerProxy = new ProxyMux(buyerSide);
     const buyerVerification = new VerificationMux(buyerSide);
     wireFrames(buyerSide, { proxy: buyerProxy, payment: buyerPayment, verification: buyerVerification });
-    const buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: options.requestTimeoutMs ?? 120_000 }, {
+    const buyerHandler = new BuyerRequestHandler(
+      {
+        requestTimeoutMs: options.requestTimeoutMs ?? 120_000,
+        ...(options.maxVideoDownloadBytes !== undefined ? { maxVideoDownloadBytes: options.maxVideoDownloadBytes } : {}),
+      },
+      {
       localPeerId: buyerIdentity.peerId,
       negotiator,
       verificationStorage: null,
@@ -425,6 +387,14 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     return {
       buyerIdentity, sellerIdentity, peer, buyer, seller, buyerHandler, negotiator, buyerConn: buyerSide, chain, sessionChannelId, oneOffChannelIds,
       reserve, topUp, close, providerCreates, sentAuths,
+      setSellerAvailable: (amount) => { sellerAvailable = amount; },
+      releaseCreate: () => { const release = heldCreates.shift(); expect(release).toBeDefined(); release!(); },
+      restartSeller: () => {
+        const restarted = new SellerPaymentManager(sellerIdentity, sellerConfig, sellerStore);
+        // The same chain: the restarted seller's transactions and reads reach the fake contract.
+        (restarted as unknown as { _channelsClient: unknown })._channelsClient = seller.channelsClient;
+        return restarted;
+      },
       disconnect: () => seller.onBuyerDisconnect(buyerIdentity.peerId),
       releaseTopUp: () => { expect(releaseTopUp).not.toBeNull(); releaseTopUp!(); },
       send: (request, stream) => buyerHandler.sendRequest(peer, request, stream ?? (request.path.endsWith('/video/retrieve') ? { onResponseStart() {}, onResponseChunk() {} } : undefined)),
@@ -440,6 +410,9 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
         }
       },
       restartBuyer: () => new BuyerPaymentManager(buyerIdentity, buyerConfig, buyerStore),
+      negotiatorFor: (bpm) => new BuyerPaymentNegotiator(buyerIdentity, bpm, new DepositsClient({
+        rpcUrl: common.rpcUrl, contractAddress: '0x' + 'dd'.repeat(20), usdcAddress: '0x' + 'ee'.repeat(20), evmChainId: 31337,
+      } as any), seller.channelsClient, buyerStore, {}, { emit: vi.fn() }),
       buyerChannel: (channelId) => buyerStore.getChannel(channelId) as { status: string } | null,
     };
   }
@@ -623,6 +596,67 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     // The chat channel is still open and still at its own spend.
     expect(h.chain.get(h.sessionChannelId())).toMatchObject({ settled: 0n, status: 1 });
     expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(CHAT_DELIVERED);
+  });
+
+  it('delivers a multi-chunk video over a download window to a slow consumer, in order, and charges it once', async () => {
+    const file = mp4Video(5_000, 20 * 64 * 1024 + 123);
+    const h = setup({ videoFile: file });
+    await openChannelWithChat(h);
+    await h.send(h.videoRequest('video-1'));
+    await h.settle();
+    const { channelId } = onlyOneOff(h);
+
+    const received: Uint8Array[] = [];
+    const windowed = h.retrieveRequest('retrieve-1', 'job-1');
+    windowed.headers['x-antseed-download-window'] = '16';
+    const delivered = await h.send(windowed, {
+      onResponseStart() {},
+      // A consumer slower than the wire: chunks queue at the buyer, and the end must not overtake them.
+      async onResponseChunk(chunk) {
+        await new Promise(resolve => setTimeout(resolve, 2));
+        if (chunk.data.length) received.push(chunk.data.slice());
+      },
+    });
+    expect(delivered.statusCode).toBe(200);
+    expect(Buffer.concat(received)).toEqual(Buffer.from(file));
+    await h.settle();
+
+    expect(h.close).toHaveBeenCalledOnce();
+    expect(h.close.mock.calls[0]![1]).toBe(channelId);
+    expect(h.close.mock.calls[0]![2]).toBe(VIDEO_PRICE);
+  }, 15_000);
+
+  it('delivers every chunk sent before a provider failure to the consumer before reporting the failure, and charges nothing', async () => {
+    const h = setup({ videoFile: mp4Video(5_000, 150_000), failVideoAfterChunks: 3 });
+    await openChannelWithChat(h);
+    await h.send(h.videoRequest('video-1'));
+    await h.settle();
+    const { channelId } = onlyOneOff(h);
+
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let started = 0;
+    let completed = 0;
+    const windowed = h.retrieveRequest('retrieve-1', 'job-1');
+    windowed.headers['x-antseed-download-window'] = '4';
+    const result = h.send(windowed, {
+      onResponseStart() {},
+      async onResponseChunk(chunk) {
+        if (!chunk.data.length) return;
+        started += 1;
+        // The first consumer is held: the seller's error must wait for the chunks already on their way.
+        if (started === 1) await held;
+        completed += 1;
+      },
+    }).then(() => null, (error: Error) => error);
+    await vi.waitFor(() => expect(started).toBe(1));
+    await new Promise(resolve => setTimeout(resolve, 50));
+    release();
+    const error = await result;
+    expect(error?.message).toBe('Video download interrupted');
+    expect([started, completed]).toEqual([3, 3]);
+    await h.settle();
+    expect(h.close.mock.calls.find((call) => call[1] === channelId)).toBeUndefined();
   });
 
   it('records a delivery whose request billing other requests evicted while it streamed', async () => {
@@ -831,6 +865,95 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(h.buyer.getOneOffChannelForRequest(h.peer.peerId, 'video-1')).toBeNull();
   });
 
+  it('closes at the serious fee and retires buyer tracking on permanent 413 video_too_large (> $1.00)', async () => {
+    const h = setup({ retrieveStatus: 'TOO_LARGE_PERMANENT' });
+    await h.send(h.videoRequest('video-1'));
+    await h.settle();
+    const { channelId } = onlyOneOff(h);
+
+    const tooLarge = await h.send(h.retrieveRequest('retrieve-1', 'job-1'));
+    expect(tooLarge.statusCode).toBe(413);
+    expect(JSON.parse(Buffer.from(tooLarge.body).toString())).toMatchObject({
+      error: { code: 'video_too_large' },
+      retryable: false,
+    });
+    await h.settle();
+
+    expect(h.close).toHaveBeenCalledOnce();
+    expect(h.close.mock.calls[0]![2]).toBe(SERIOUS_FEE);
+    expect(h.chain.get(channelId)).toMatchObject({ settled: SERIOUS_FEE, status: 2 });
+    expect(h.buyer.getOneOffChannelForRequest(h.peer.peerId, 'video-1')).toBeNull();
+  });
+
+  it('closes at 0 and retires buyer tracking on permanent 413 video_too_large (<= $1.00)', async () => {
+    const h = setup({ videoPricing: 'cheap', retrieveStatus: 'TOO_LARGE_PERMANENT' });
+    await h.send(h.videoRequest('video-cheap'));
+    await h.settle();
+    const { channelId } = onlyOneOff(h);
+
+    const tooLarge = await h.send(h.retrieveRequest('retrieve-1', 'job-1'));
+    expect(tooLarge.statusCode).toBe(413);
+    await h.settle();
+
+    expect(h.close).toHaveBeenCalledOnce();
+    expect(h.close.mock.calls[0]![2]).toBe(0n);
+    expect(h.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 });
+    expect(h.buyer.getOneOffChannelForRequest(h.peer.peerId, 'video-cheap')).toBeNull();
+  });
+
+  it('keeps the one-off channel and buyer job open when 413 video_too_large is caused only by the buyer limit', async () => {
+    const h = setup({ retrieveStatus: 'TOO_LARGE_BUYER_ONLY' });
+    await h.send(h.videoRequest('video-1'));
+    await h.settle();
+    const { channelId } = onlyOneOff(h);
+
+    const tooLarge = await h.send(h.retrieveRequest('retrieve-1', 'job-1'));
+    expect(tooLarge.statusCode).toBe(413);
+    await h.settle();
+
+    expect(h.close).not.toHaveBeenCalled();
+    expect(h.chain.get(channelId)).toMatchObject({ settled: SERIOUS_FEE, status: 1 });
+    expect(h.buyer.getOneOffChannelForRequest(h.peer.peerId, 'video-1')).not.toBeNull();
+  });
+
+  it('enforces buyer maxVideoDownloadBytes without split-braining the seller hash cap', async () => {
+    const file = mp4Video(5_000, 128 * 1024);
+    const h = setup({ videoFile: file, maxVideoDownloadBytes: 64 * 1024 });
+    await h.send(h.videoRequest('video-1'));
+    await h.settle();
+
+    await expect(h.send(h.retrieveRequest('retrieve-1', 'job-1'), {
+      onResponseStart() {},
+      onResponseChunk() {},
+    })).rejects.toThrow('Video exceeds content length');
+  });
+
+  it('delivers a finished video larger than 64 MiB end-to-end over a sliding window and charges it once', async () => {
+    const file = mp4Video(5_000, 65 * 1024 * 1024);
+    const h = setup({ videoFile: file });
+    await openChannelWithChat(h);
+    await h.send(h.videoRequest('video-1'));
+    await h.settle();
+    const { channelId } = onlyOneOff(h);
+
+    let receivedBytes = 0;
+    const windowed = h.retrieveRequest('retrieve-1', 'job-1');
+    windowed.headers['x-antseed-download-window'] = '16';
+    const delivered = await h.send(windowed, {
+      onResponseStart() {},
+      onResponseChunk(chunk) {
+        receivedBytes += chunk.data.length;
+      },
+    });
+    expect(delivered.statusCode).toBe(200);
+    expect(receivedBytes).toBe(file.length);
+    await h.settle();
+
+    expect(h.close).toHaveBeenCalledOnce();
+    expect(h.close.mock.calls[0]![1]).toBe(channelId);
+    expect(h.close.mock.calls[0]![2]).toBe(VIDEO_PRICE);
+  }, 15_000);
+
   it('keeps the job open when retrieve answers a JSON 400, so a bad retrieve cannot close a live job', async () => {
     const h = setup({ retrieveStatus: 'REFUSED_400' });
     await h.send(h.videoRequest('video-1'));
@@ -853,7 +976,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(h.buyerChannel(channelId)?.status).toBe('active');
   });
 
-  it('closes at the serious fee when the provider rejects the create', async () => {
+  it('closes at 0 with no topUp when the provider refuses the create', async () => {
     const h = setup({ createResponse: 'rejected' });
 
     const response = await h.send(h.videoRequest('video-1'));
@@ -861,10 +984,52 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
 
     expect(response.statusCode).toBe(400);
     const { channelId } = onlyOneOff(h);
+    // The buyer's threshold auth and top-up were held, never sent: nothing was settled.
+    expect(h.topUp).not.toHaveBeenCalled();
     expect(h.close).toHaveBeenCalledOnce();
-    expect(h.close.mock.calls[0]![2]).toBe(SERIOUS_FEE);
-    expect(h.chain.get(channelId)).toMatchObject({ status: 2 });
+    expect(h.close.mock.calls[0]![2]).toBe(0n);
+    expect(h.chain.get(channelId)).toMatchObject({ deposit: FIRST_RESERVE, settled: 0n, status: 2 });
+    expect(h.seller.getChannel(channelId)).toMatchObject({ status: 'settled', settledAmount: '0' });
     expect(h.buyer.getOneOffChannelForRequest(h.peer.peerId, 'video-1')).toBeNull();
+  });
+
+  it('keeps the threshold auth out of every stored or settleable place until the create is accepted', async () => {
+    const h = setup({ holdCreates: true, createResponse: 'rejected' });
+
+    const pending = h.send(h.videoRequest('video-1'));
+    await vi.waitFor(() => expect(h.providerCreates).toHaveLength(1));
+    const { channelId } = onlyOneOff(h);
+    expect(h.chain.get(channelId)).toMatchObject({ deposit: FIRST_RESERVE, settled: 0n, status: 1 });
+    expect(h.seller.getChannel(channelId)).toMatchObject({ authMax: '0', latestSpendingAuthSig: null });
+    expect(h.seller.getAcceptedCumulative(channelId)).toBe(0n);
+    expect(h.topUp).not.toHaveBeenCalled();
+
+    h.releaseCreate();
+    expect((await pending).statusCode).toBe(400);
+    await h.settle();
+    expect(h.close.mock.calls.map((call) => call[2])).toEqual([0n]);
+  });
+
+  it('closes a refused create at 0 through the timed-out retry when its closes keep failing', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const h = setup({ createResponse: 'rejected' });
+    const landOnChain = h.close.getMockImplementation()!;
+    h.close.mockImplementation(async () => { throw new Error('execution reverted: SomethingElse'); });
+
+    expect((await h.send(h.videoRequest('video-1'))).statusCode).toBe(400);
+    await h.settle();
+    const { channelId } = onlyOneOff(h);
+    // Three failed closes give the channel up to the slow timed-out retry.
+    for (let attempt = 0; attempt < 3; attempt += 1) await h.seller.checkTimeouts();
+    expect(h.seller.isOneOffChannel(channelId)).toBe(false);
+    expect(h.seller.getChannel(channelId)?.status).toBe('timeout');
+
+    h.close.mockImplementation(landOnChain);
+    advanceClock(11 * 60_000);
+    await h.seller.checkTimeouts();
+
+    expect(h.close.mock.calls.every((call) => call[2] === 0n)).toBe(true);
+    expect(h.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 });
   });
 
   it('retries a failed close of a rejected video on the next timeout check', async () => {
@@ -888,19 +1053,174 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
 
     expect(h.close).toHaveBeenCalledTimes(2);
     expect(h.close.mock.calls[1]![1]).toBe(channelId);
-    expect(h.close.mock.calls[1]![2]).toBe(SERIOUS_FEE);
-    expect(h.chain.get(channelId)).toMatchObject({ status: 2 });
+    expect(h.close.mock.calls[1]![2]).toBe(0n);
+    expect(h.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 });
     expect(h.seller.isOneOffChannel(channelId)).toBe(false);
   });
 
-  it('releases the whole reserve and does not send the create when topUp reverts', async () => {
+  it('keeps a job whose topUp after accept reverts at the serious fee, and holds the buyer back like an unpaid video', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const h = setup({ topUpBehavior: 'revert' });
     await openChannelWithChat(h);
 
-    await expect(h.send(h.videoRequest('video-1'))).rejects.toMatchObject({ code: 'buyer-session-state' });
+    // The buyer withdrew the rest of the price after the seller's check: the create runs, its topUp reverts.
+    const response = await h.send(h.videoRequest('video-1'));
     await h.settle();
 
+    expect(response.statusCode).toBe(200);
+    expect(h.providerCreates).toHaveLength(1);
+    const { channelId } = onlyOneOff(h);
+    expect(h.topUp).toHaveBeenCalledOnce();
+    // The channel stays at its opening reserve, with the threshold auth as the most it can settle.
+    expect(h.close).not.toHaveBeenCalled();
+    expect(h.chain.get(channelId)).toMatchObject({ deposit: FIRST_RESERVE, settled: 0n, status: 1 });
+    expect(h.seller.getAcceptedCumulative(channelId)).toBe(SERIOUS_FEE);
+    expect(h.seller.getChannel(channelId)).toMatchObject({ authMax: SERIOUS_FEE.toString(), latestReserveAuthSig: null });
+    // One running job alone does not hold the buyer back.
+    expect(h.seller.videoJobHold(h.buyerIdentity.peerId, 'next')).toBeNull();
+
+    // Its delivery cannot be paid on this channel: the buyer is held back as for any video it took without paying.
+    expect((await h.send(h.retrieveRequest('retrieve-1', 'job-1'))).statusCode).toBe(200);
+    await h.settle();
+    expect(h.close).not.toHaveBeenCalled();
+    expect(h.seller.videoJobHold(h.buyerIdentity.peerId, 'next')?.code).toBe('video_payment_pending');
+
+    // The TTL closes it at no more than the serious fee.
+    advanceClock(24 * 60 * 60_000 + 1);
+    await h.seller.checkTimeouts();
+    expect(h.close.mock.calls.map((call) => [call[1], call[2]])).toEqual([[channelId, SERIOUS_FEE]]);
+    expect(h.chain.get(channelId)).toMatchObject({ deposit: FIRST_RESERVE, settled: SERIOUS_FEE, status: 2 });
+    expect(h.chain.get(h.sessionChannelId())).toMatchObject({ status: 1 });
+  });
+
+  it('runs no more jobs whose topUp fails than the open-jobs limit allows', async () => {
+    const h = setup({ topUpBehavior: 'revert' });
+
+    const answers = await sendVideos(h, UNPAID_LIMIT + 2, 'unfunded');
+
+    expect(statusesOf(answers)).toEqual([...repeat(200, UNPAID_LIMIT), 409, 409]);
+    expect(errorOf(answers.at(-1)!).code).toBe('video_jobs_open_limit');
+    expect(h.providerCreates).toHaveLength(UNPAID_LIMIT);
+    expect(h.close).not.toHaveBeenCalled();
+  }, 60_000);
+
+  it('does not hand out a job its channel closed under, and charges nothing for it', async () => {
+    const h = setup({ holdCreates: true });
+    const pending = h.send(h.videoRequest('video-1'));
+    await vi.waitFor(() => expect(h.providerCreates).toHaveLength(1));
+    const { channelId } = onlyOneOff(h);
+
+    // Something closes the channel while the create is with the provider.
+    expect(await h.seller.closeOneOffChannel(channelId, 'closed under the create')).toBe(true);
+    h.releaseCreate();
+    const response = await pending;
+    await h.settle();
+
+    expect(response.statusCode).toBe(503);
+    expect(h.topUp).not.toHaveBeenCalled();
+    expect(h.close.mock.calls.map((call) => call[2])).toEqual([0n]);
+    expect((await h.send(h.retrieveRequest('retrieve-1', 'job-1'))).statusCode).not.toBe(200);
+  });
+
+  it('keeps an accepted, topped-up channel open when the periodic check read it before the accept', async () => {
+    const h = setup({ holdCreates: true });
+    const pending = h.send(h.videoRequest('video-1'));
+    await vi.waitFor(() => expect(h.providerCreates).toHaveLength(1));
+    const { channelId } = onlyOneOff(h);
+
+    // The periodic check reads the store, then waits on the chain read.
+    const readChain = vi.mocked(h.seller.channelsClient.getSession).getMockImplementation()!;
+    let releaseRead!: () => void;
+    const readHeld = new Promise<void>((resolve) => { releaseRead = resolve; });
+    let holdNext = true;
+    vi.mocked(h.seller.channelsClient.getSession).mockImplementation(async (id) => {
+      if (holdNext) { holdNext = false; await readHeld; }
+      return readChain(id);
+    });
+    const check = h.seller.checkTimeouts();
+
+    // Meanwhile the provider accepts and the topUp lands.
+    h.releaseCreate();
+    expect((await pending).statusCode).toBe(200);
+    await vi.waitFor(() => expect(h.seller.getReserveMax(channelId)).toBe(VIDEO_PRICE));
+
+    releaseRead();
+    await check;
+    await h.settle();
+    expect(h.close).not.toHaveBeenCalled();
+    expect(h.chain.get(channelId)).toMatchObject({ deposit: VIDEO_PRICE, settled: SERIOUS_FEE, status: 1 });
+
+    expect((await h.send(h.retrieveRequest('retrieve-1', 'job-1'))).statusCode).toBe(200);
+    await h.settle();
+    expect(h.close.mock.calls.map((call) => call[2])).toEqual([VIDEO_PRICE]);
+  });
+
+  it('keeps a channel whose create was claimed while the periodic check was reading the chain', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const h = setup();
+    const readChain = vi.mocked(h.seller.channelsClient.getSession).getMockImplementation()!;
+    let releaseRead!: () => void;
+    const readHeld = new Promise<void>((resolve) => { releaseRead = resolve; });
+    let check: Promise<void> | undefined;
+    // The check lists its rows as the channel opens, past the unclaimed TTL, then waits on the chain read.
+    const sendAuthAck = PaymentMux.prototype.sendAuthAck;
+    vi.spyOn(PaymentMux.prototype, 'sendAuthAck').mockImplementation(function (this: PaymentMux, payload) {
+      if (!check) {
+        vi.mocked(h.seller.channelsClient.getSession).mockImplementationOnce(async (id) => { await readHeld; return readChain(id); });
+        advanceClock(11 * 60_000);
+        check = h.seller.checkTimeouts();
+        advanceClock(-11 * 60_000);
+      }
+      return sendAuthAck.call(this, payload);
+    });
+
+    // Meanwhile the create is claimed and accepted, and its topUp lands.
+    expect((await h.send(h.videoRequest('video-1'))).statusCode).toBe(200);
+    const { channelId } = onlyOneOff(h);
+    await vi.waitFor(() => expect(h.seller.getReserveMax(channelId)).toBe(VIDEO_PRICE));
+    releaseRead();
+    await check;
+    await h.settle();
+
+    expect(h.close).not.toHaveBeenCalled();
+    expect(h.chain.get(channelId)).toMatchObject({ deposit: VIDEO_PRICE, settled: SERIOUS_FEE, status: 1 });
+  });
+
+  it('runs only as many parallel creates as the buyer deposits can top up', async () => {
+    const h = setup();
+    // Deposits cover the rest of one price beyond its opening reserve; a landed topUp locks it.
+    const rest = VIDEO_PRICE - FIRST_RESERVE;
+    const config = (h.seller as unknown as { _config: { readBuyerAvailableDeposit: () => Promise<bigint> } })._config;
+    config.readBuyerAvailableDeposit = async () => {
+      const locked = [...h.chain.values()].filter((channel) => channel.status === 1 && channel.deposit > FIRST_RESERVE)
+        .reduce((sum, channel) => sum + channel.deposit - FIRST_RESERVE, 0n);
+      return rest - locked;
+    };
+
+    const answers = await Promise.all([h.send(h.videoRequest('video-a')), h.send(h.videoRequest('video-b'))]);
+    await h.settle();
+
+    expect(answers.map((answer) => answer.statusCode).sort()).toEqual([200, 409]);
+    const refused = answers.find((answer) => answer.statusCode === 409)!;
+    expect(errorOf(refused).code).toBe('one_off_channel_unfunded');
+    expect(h.providerCreates).toHaveLength(1);
+    expect(h.topUp).toHaveBeenCalledOnce();
+    expect(h.close.mock.calls.map((call) => call[2])).toEqual([0n]);
+  });
+
+  it('refuses the create before it runs when the buyer deposits cannot cover the rest of the price', async () => {
+    // The buyer could cover the whole price when it checked; by the seller's read it no longer can.
+    const h = setup({ sellerAvailableBalance: VIDEO_PRICE - FIRST_RESERVE - 1n });
+    await openChannelWithChat(h);
+
+    // Checked when the create is claimed, just before it would reach the provider.
+    const response = await h.send(h.videoRequest('video-1'));
+    await h.settle();
+
+    expect(response.statusCode).toBe(409);
+    expect(errorOf(response).code).toBe('one_off_channel_unfunded');
     expect(h.providerCreates).toHaveLength(0);
+    expect(h.topUp).not.toHaveBeenCalled();
     const sessionId = h.sessionChannelId();
     const videoChannels = [...h.chain.keys()].filter((channelId) => channelId !== sessionId);
     expect(videoChannels).toHaveLength(1);
@@ -909,7 +1229,140 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(h.close.mock.calls[0]![2]).toBe(0n);
     expect(h.chain.get(videoChannels[0]!)).toMatchObject({ settled: 0n, status: 2 });
     expect(h.buyer.getOneOffChannelForRequest(h.peer.peerId, 'video-1')).toBeNull();
-    expect(h.chain.get(h.sessionChannelId())).toMatchObject({ status: 1 });
+    expect(h.chain.get(sessionId)).toMatchObject({ status: 1 });
+  });
+
+  it('sends the topUp only after the provider accepts the create, and charges the price on delivery', async () => {
+    const h = setup();
+    const landOnChain = h.topUp.getMockImplementation()!;
+    let createsSeenByTopUp = -1;
+    h.topUp.mockImplementation(async (...args: unknown[]) => {
+      createsSeenByTopUp = h.providerCreates.length;
+      return landOnChain(...args);
+    });
+
+    const response = await h.send(h.videoRequest('video-1'));
+    await h.settle();
+
+    expect(response.statusCode).toBe(200);
+    expect(h.topUp).toHaveBeenCalledOnce();
+    expect(createsSeenByTopUp).toBe(1);
+    const { channelId } = onlyOneOff(h);
+    expect(h.chain.get(channelId)).toMatchObject({ deposit: VIDEO_PRICE, settled: SERIOUS_FEE, status: 1 });
+    expect(h.seller.getReserveMax(channelId)).toBe(VIDEO_PRICE);
+
+    expect((await h.send(h.retrieveRequest('retrieve-1', 'job-1'))).statusCode).toBe(200);
+    await h.settle();
+    expect(h.close).toHaveBeenCalledOnce();
+    expect(h.close.mock.calls[0]![2]).toBe(VIDEO_PRICE);
+    expect(h.chain.get(channelId)).toMatchObject({ settled: VIDEO_PRICE, status: 2 });
+  });
+
+  it('charges a delivery that arrives while the topUp after accept is still mining, once it lands', async () => {
+    const h = setup({ topUpBehavior: 'slow' });
+
+    // The create is answered while the topUp is still mining.
+    const response = await Promise.race([h.send(h.videoRequest('video-1')), new Promise<null>((resolve) => setTimeout(() => resolve(null), 3_000))]);
+    expect(response?.statusCode).toBe(200);
+    await vi.waitFor(() => expect(h.topUp).toHaveBeenCalledOnce());
+    const { channelId } = onlyOneOff(h);
+    expect(h.chain.get(channelId)).toMatchObject({ deposit: FIRST_RESERVE, settled: 0n });
+
+    expect((await h.send(h.retrieveRequest('retrieve-1', 'job-1'))).statusCode).toBe(200);
+    await h.settle();
+    expect(h.close).not.toHaveBeenCalled();
+
+    h.releaseTopUp();
+    await h.settle();
+    expect(h.close).toHaveBeenCalledOnce();
+    expect(h.close.mock.calls[0]![2]).toBe(VIDEO_PRICE);
+    expect(h.chain.get(channelId)).toMatchObject({ deposit: VIDEO_PRICE, settled: VIDEO_PRICE, status: 2 });
+  });
+
+  it('keeps the serious fee when the buyer requests close while the create is with the provider', async () => {
+    const h = setup({ holdCreates: true });
+    const pending = h.send(h.videoRequest('video-1'));
+    await vi.waitFor(() => expect(h.providerCreates).toHaveLength(1));
+    const { channelId } = onlyOneOff(h);
+
+    // The buyer's operator calls requestClose() on-chain; the contract then refuses the topUp.
+    const readChain = vi.mocked(h.seller.channelsClient.getSession).getMockImplementation()!;
+    vi.mocked(h.seller.channelsClient.getSession).mockImplementation(async (id) => ({ ...(await readChain(id)), closeRequestedAt: 1n }));
+    await h.seller.handleCloseRequested(channelId);
+    h.topUp.mockImplementation(async () => { throw new Error('execution reverted: CloseAlreadyRequested'); });
+    h.releaseCreate();
+    expect((await pending).statusCode).toBe(200);
+    await h.settle();
+
+    expect(h.close.mock.calls.map((call) => call[2])).toEqual([SERIOUS_FEE]);
+    expect(h.chain.get(channelId)).toMatchObject({ deposit: FIRST_RESERVE, settled: SERIOUS_FEE, status: 2 });
+  });
+
+  it('closes at 0 after a seller restart between the reserve and the create being accepted', async () => {
+    const h = setup({ holdCreates: true });
+    const pending = h.send(h.videoRequest('video-1'));
+    pending.catch(() => undefined);
+    await vi.waitFor(() => expect(h.providerCreates).toHaveLength(1));
+    const { channelId } = onlyOneOff(h);
+
+    const restarted = h.restartSeller();
+    await restarted.validateHydratedChannels();
+
+    expect(h.topUp).not.toHaveBeenCalled();
+    expect(h.close.mock.calls.map((call) => [call[1], call[2]])).toEqual([[channelId, 0n]]);
+    expect(h.chain.get(channelId)).toMatchObject({ deposit: FIRST_RESERVE, settled: 0n, status: 2 });
+    expect(restarted.isOneOffChannel(channelId)).toBe(false);
+    expect(restarted.getChannel(channelId)).toMatchObject({ status: 'settled', settledAmount: '0' });
+  });
+
+  it('tops up after a seller restart between the create being accepted and its topUp landing', async () => {
+    const h = setup();
+    const landOnChain = h.topUp.getMockImplementation()!;
+    // The first topUp is sent but never mines before the seller stops.
+    h.topUp.mockImplementationOnce(() => new Promise<string>(() => {}));
+    const pending = h.send(h.videoRequest('video-1'));
+    pending.catch(() => undefined);
+    await vi.waitFor(() => expect(h.topUp).toHaveBeenCalledOnce(), { timeout: 3_000 });
+    expect(h.providerCreates).toHaveLength(1);
+    const { channelId } = onlyOneOff(h);
+    expect(h.chain.get(channelId)).toMatchObject({ deposit: FIRST_RESERVE, settled: 0n, status: 1 });
+
+    h.topUp.mockImplementation(landOnChain);
+    const restarted = h.restartSeller();
+    await restarted.validateHydratedChannels();
+    await vi.waitFor(() => expect(h.topUp).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(restarted.getReserveMax(channelId)).toBe(VIDEO_PRICE));
+
+    expect(h.topUp.mock.calls[1]![2]).toBe(SERIOUS_FEE);
+    expect(h.topUp.mock.calls[1]![5]).toBe(VIDEO_PRICE);
+    expect(h.chain.get(channelId)).toMatchObject({ deposit: VIDEO_PRICE, settled: SERIOUS_FEE, status: 1 });
+    expect(h.close).not.toHaveBeenCalled();
+  });
+
+  it('tops up on the next check after a seller restart whose first chain read of the accepted channel failed', async () => {
+    const h = setup();
+    const landOnChain = h.topUp.getMockImplementation()!;
+    h.topUp.mockImplementationOnce(() => new Promise<string>(() => {}));
+    const pending = h.send(h.videoRequest('video-1'));
+    pending.catch(() => undefined);
+    await vi.waitFor(() => expect(h.topUp).toHaveBeenCalledOnce(), { timeout: 3_000 });
+    const { channelId } = onlyOneOff(h);
+
+    h.topUp.mockImplementation(landOnChain);
+    const readChain = vi.mocked(h.seller.channelsClient.getSession).getMockImplementation()!;
+    let failNext = true;
+    vi.mocked(h.seller.channelsClient.getSession).mockImplementation(async (id) => {
+      if (failNext && id === channelId) { failNext = false; throw new Error('rpc unavailable'); }
+      return readChain(id);
+    });
+    const restarted = h.restartSeller();
+    await restarted.validateHydratedChannels();
+    await restarted.checkTimeouts();
+
+    await vi.waitFor(() => expect(h.topUp).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(restarted.getReserveMax(channelId)).toBe(VIDEO_PRICE));
+    expect(h.chain.get(channelId)).toMatchObject({ deposit: VIDEO_PRICE, settled: SERIOUS_FEE, status: 1 });
+    expect(h.close).not.toHaveBeenCalled();
   });
 
   it('retries a top-up whose RPC node has not seen the reserve yet', async () => {
@@ -923,21 +1376,22 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     await h.settle();
 
     expect(response.statusCode).toBe(200);
-    expect(h.topUp).toHaveBeenCalledTimes(2);
+    // The top-up runs after accept, in the background: its retry lands after a short wait.
+    await vi.waitFor(() => expect(h.topUp).toHaveBeenCalledTimes(2), { timeout: 3_000 });
+    await vi.waitFor(() => expect(h.seller.getReserveMax(onlyOneOff(h).channelId)).toBe(VIDEO_PRICE));
     expect(h.close).not.toHaveBeenCalled();
   });
 
-  it('keeps a reserved channel whose top-up and release both failed, and closes it on the next check', async () => {
-    const h = setup({ topUpBehavior: 'revert' });
+  it('keeps a reserved channel whose deposit check and release both failed, and closes it on the next check', async () => {
+    const h = setup({ sellerAvailableBalance: 0n });
     await openChannelWithChat(h);
     const landOnChain = h.close.getMockImplementation()!;
     h.close.mockImplementationOnce(async () => {
       throw new Error('execution reverted: ChannelNotActive');
     });
 
-    // The buyer keeps waiting for the channel while the seller still holds it.
-    const pending = h.send(h.videoRequest('video-1'));
-    pending.catch(() => undefined);
+    // The create is refused at its claim; the release that follows fails.
+    expect((await h.send(h.videoRequest('video-1'))).statusCode).toBe(409);
     await vi.waitFor(() => expect(h.close).toHaveBeenCalledOnce());
 
     const sessionId = h.sessionChannelId();
@@ -952,7 +1406,6 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
 
     h.close.mockImplementation(landOnChain);
     await h.seller.checkTimeouts();
-    await expect(pending).rejects.toMatchObject({ code: 'buyer-session-state' });
 
     expect(h.close).toHaveBeenCalledTimes(2);
     expect(h.close.mock.calls[1]![1]).toBe(videoChannel);
@@ -969,13 +1422,242 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect((await opened.send(opened.videoRequest('video-1'))).statusCode).toBe(200);
     expect(openedSpends).toEqual([SERIOUS_FEE.toString()]);
 
-    const failed = setup({ topUpBehavior: 'revert' });
+    const failed = setup({ sellerAvailableBalance: 0n });
     await openChannelWithChat(failed);
     const failedSpends: string[] = [];
     failed.buyer.setSpendListener((event) => { failedSpends.push(event.amountUsdc); });
-    await expect(failed.send(failed.videoRequest('video-1'))).rejects.toMatchObject({ code: 'buyer-session-state' });
+    expect((await failed.send(failed.videoRequest('video-1'))).statusCode).toBe(409);
+    await failed.settle();
     expect(failedSpends).toEqual([]);
   });
+
+  it('reports nothing as spent for a create the provider refuses', async () => {
+    const h = setup({ createResponse: 'rejected' });
+    const spends: string[] = [];
+    h.buyer.setSpendListener((event) => { spends.push(event.amountUsdc); });
+
+    expect((await h.send(h.videoRequest('video-1'))).statusCode).toBe(400);
+    await h.settle();
+
+    expect(h.chain.get(onlyOneOff(h).channelId)).toMatchObject({ settled: 0n, status: 2 });
+    expect(spends).toEqual([]);
+  });
+
+  it('leaves no unhandled rejection when the buyer store fails while a refused create is retired', async () => {
+    const h = setup({ createResponse: 'rejected' });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    cleanups.push(() => { process.off('unhandledRejection', onUnhandled); });
+    Object.assign((h.buyer as unknown as { _channelStore: object })._channelStore, { updateChannelStatus: () => { throw new Error('database is locked'); } });
+
+    expect((await h.send(h.videoRequest('video-1'))).statusCode).toBe(400);
+    await h.settle();
+
+    expect(unhandled).toEqual([]);
+  });
+
+  it('reports the serious fee for a refused create an older seller had already taken it for', async () => {
+    const h = setup({ createResponse: 'rejected', holdCreates: true });
+    const spends: string[] = [];
+    h.buyer.setSpendListener((event) => { spends.push(event.amountUsdc); });
+
+    const pending = h.send(h.videoRequest('video-1'));
+    await vi.waitFor(() => expect(h.providerCreates).toHaveLength(1));
+    // An older seller tops up, taking the serious fee, before it sends the create on.
+    Object.assign(h.chain.get(onlyOneOff(h).channelId)!, { deposit: VIDEO_PRICE, settled: SERIOUS_FEE });
+    h.releaseCreate();
+    expect((await pending).statusCode).toBe(400);
+    await h.settle();
+
+    expect(spends).toEqual([SERIOUS_FEE.toString()]);
+  });
+
+  it('reports the serious fee when the create is accepted, and the rest of the price on delivery', async () => {
+    const h = setup();
+    const spends: string[] = [];
+    h.buyer.setSpendListener((event) => { spends.push(event.amountUsdc); });
+
+    expect((await h.send(h.videoRequest('video-1'))).statusCode).toBe(200);
+    expect(spends).toEqual([SERIOUS_FEE.toString()]);
+
+    expect((await h.send(h.retrieveRequest('retrieve-1', 'job-1'))).statusCode).toBe(200);
+    await h.settle();
+    expect(spends).toEqual([SERIOUS_FEE.toString(), (VIDEO_PRICE - SERIOUS_FEE).toString()]);
+  });
+
+  it('reports the serious fee of a create that got no answer at once, and only once', async () => {
+    for (const outcome of ['refused', 'accepted'] as const) {
+      const h = setup({ holdCreates: true, requestTimeoutMs: 300, ...(outcome === 'refused' ? { createResponse: 'rejected' as const } : {}) });
+      const spends: string[] = [];
+      h.buyer.setSpendListener((event) => { spends.push(event.amountUsdc); });
+
+      await expect(h.send(h.videoRequest('video-1'))).rejects.toBeDefined();
+      // Nothing more will tell the buyer whether the seller took the fee: it is reported while the request is attributable.
+      expect(spends).toEqual([SERIOUS_FEE.toString()]);
+
+      h.releaseCreate();
+      const { channelId } = onlyOneOff(h);
+      if (outcome === 'refused') {
+        await vi.waitFor(() => expect(h.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 }));
+      } else {
+        await vi.waitFor(() => expect(h.chain.get(channelId)).toMatchObject({ settled: SERIOUS_FEE }));
+        // The seller closes an uncollected job at the serious fee.
+        h.chain.get(channelId)!.status = 2;
+      }
+      await h.negotiator.reconcileChannelsWithChain();
+
+      expect(h.buyerChannel(channelId)?.status).not.toBe('active');
+      expect(spends).toEqual([SERIOUS_FEE.toString()]);
+    }
+  });
+
+  it('reports an accepted job that failed once across a buyer restart', async () => {
+    const h = setup({ retrieveStatus: 'FAILED' });
+    const spends: string[] = [];
+    h.buyer.setSpendListener((event) => { spends.push(event.amountUsdc); });
+    expect((await h.send(h.videoRequest('video-1'))).statusCode).toBe(200);
+    const { channelId } = onlyOneOff(h);
+    await h.send(h.retrieveRequest('retrieve-1', 'job-1'));
+    await h.settle();
+    expect(h.chain.get(channelId)).toMatchObject({ settled: SERIOUS_FEE, status: 2 });
+    expect(spends).toEqual([SERIOUS_FEE.toString()]);
+
+    const restarted = h.restartBuyer();
+    restarted.setSpendListener((event) => { spends.push(event.amountUsdc); });
+    await h.negotiatorFor(restarted).reconcileChannelsWithChain();
+
+    expect(spends).toEqual([SERIOUS_FEE.toString()]);
+  });
+
+  it('reports a delivered job once when the buyer restarts before signing for it', async () => {
+    const h = setup();
+    const spends: string[] = [];
+    h.buyer.setSpendListener((event) => { spends.push(event.amountUsdc); });
+    expect((await h.send(h.videoRequest('video-1'))).statusCode).toBe(200);
+    const { channelId } = onlyOneOff(h);
+    h.buyer.recordVideoDelivered(h.peer.peerId, 'venice-video', 'job-1', 'retrieve-x');
+
+    const restarted = h.restartBuyer();
+    restarted.setSpendListener((event) => { spends.push(event.amountUsdc); });
+    Object.assign(h.chain.get(channelId)!, { settled: SERIOUS_FEE, status: 2 });
+    await h.negotiatorFor(restarted).reconcileChannelsWithChain();
+
+    expect(spends).toEqual([SERIOUS_FEE.toString()]);
+  });
+
+  it('reports only the rest of the price for a video a restarted buyer downloads and signs for', async () => {
+    const h = setup();
+    const spends: string[] = [];
+    h.buyer.setSpendListener((event) => { spends.push(event.amountUsdc); });
+    expect((await h.send(h.videoRequest('video-1'))).statusCode).toBe(200);
+    expect(spends).toEqual([SERIOUS_FEE.toString()]);
+
+    // The restarted buyer takes over the same connection and downloads the video.
+    const restarted = h.restartBuyer();
+    restarted.setSigner(h.buyerIdentity.wallet);
+    restarted.setSpendListener((event) => { spends.push(event.amountUsdc); });
+    (h.negotiator as unknown as { _bpm: BuyerPaymentManager })._bpm = restarted;
+    expect((await h.send(h.retrieveRequest('retrieve-1', 'job-1'))).statusCode).toBe(200);
+    await h.settle();
+
+    expect(h.close.mock.calls.map((call) => call[2])).toEqual([VIDEO_PRICE]);
+    expect(spends).toEqual([SERIOUS_FEE.toString(), (VIDEO_PRICE - SERIOUS_FEE).toString()]);
+  });
+
+  it('reports nothing for a create the caller gave up on before it was sent', async () => {
+    const h = setup();
+    const spends: string[] = [];
+    h.buyer.setSpendListener((event) => { spends.push(event.amountUsdc); });
+    const handleAuthAck = h.buyer.handleAuthAck.bind(h.buyer);
+    const held: Array<() => Promise<void>> = [];
+    vi.spyOn(h.buyer, 'handleAuthAck').mockImplementation(async (peerId, payload) => {
+      if (!h.oneOffChannelIds().includes(payload.channelId)) return handleAuthAck(peerId, payload);
+      held.push(() => handleAuthAck(peerId, payload));
+    });
+    const controller = new AbortController();
+    const pending = h.buyerHandler.sendRequest(h.peer, h.videoRequest('video-1'), undefined, { signal: controller.signal });
+    pending.catch(() => {});
+    await vi.waitFor(() => expect(held).toHaveLength(1));
+    controller.abort(new DOMException('caller gave up', 'AbortError'));
+    await held[0]!();
+    await expect(pending).rejects.toBeDefined();
+    await h.settle();
+
+    expect(h.providerCreates).toHaveLength(0);
+    const { channelId } = onlyOneOff(h);
+    // The seller releases the unclaimed channel at 0.
+    h.chain.get(channelId)!.status = 2;
+    await h.negotiator.reconcileChannelsWithChain();
+    expect(spends).toEqual([]);
+  });
+
+  it('reports nothing for a create whose send threw on a closed connection', async () => {
+    const h = setup();
+    const spends: string[] = [];
+    h.buyer.setSpendListener((event) => { spends.push(event.amountUsdc); });
+    const handleAuthAck = h.buyer.handleAuthAck.bind(h.buyer);
+    const held: Array<() => Promise<void>> = [];
+    vi.spyOn(h.buyer, 'handleAuthAck').mockImplementation(async (peerId, payload) => {
+      if (!h.oneOffChannelIds().includes(payload.channelId)) return handleAuthAck(peerId, payload);
+      held.push(() => handleAuthAck(peerId, payload));
+    });
+    const pending = h.send(h.videoRequest('video-1'));
+    pending.catch(() => {});
+    await vi.waitFor(() => expect(held).toHaveLength(1));
+    (h.buyerConn as any).send = () => { throw new Error('Cannot send in state closed'); };
+    await held[0]!();
+    await expect(pending).rejects.toThrow('Cannot send');
+
+    expect(h.providerCreates).toHaveLength(0);
+    expect(spends).toEqual([]);
+  });
+
+  it('does not send the create early to a seller that acknowledges only after a slow topUp', async () => {
+    const h = setup();
+    const handleAuthAck = h.buyer.handleAuthAck.bind(h.buyer);
+    const heldAcks: Array<() => Promise<void>> = [];
+    vi.spyOn(h.buyer, 'handleAuthAck').mockImplementation(async (peerId, payload) => {
+      if (!h.oneOffChannelIds().includes(payload.channelId)) return handleAuthAck(peerId, payload);
+      heldAcks.push(() => handleAuthAck(peerId, payload));
+    });
+    vi.useFakeTimers({ toFake: ['Date'] });
+
+    const pending = h.send(h.videoRequest('video-1'));
+    pending.catch(() => {});
+    await vi.waitFor(() => expect(heldAcks).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    // Well past the full-reserve grace, with only the opening reserve on-chain: an older seller still mining its topUp.
+    vi.setSystemTime(Date.now() + 31_000);
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    expect(h.providerCreates).toHaveLength(0);
+
+    await heldAcks[0]!();
+    expect((await pending).statusCode).toBe(200);
+    expect(h.providerCreates).toHaveLength(1);
+  }, 15_000);
+
+  it('confirms a video channel from the chain at its opening reserve when the AuthAck is lost', async () => {
+    const h = setup();
+    const handleAuthAck = h.buyer.handleAuthAck.bind(h.buyer);
+    vi.spyOn(h.buyer, 'handleAuthAck').mockImplementation(async (peerId, payload) => {
+      if (h.oneOffChannelIds().includes(payload.channelId)) return;
+      return handleAuthAck(peerId, payload);
+    });
+    vi.useFakeTimers({ toFake: ['Date'] });
+
+    const pending = h.send(h.videoRequest('video-1'));
+    pending.catch(() => {});
+    await vi.waitFor(() => expect(h.oneOffChannelIds()).toHaveLength(1));
+    await vi.waitFor(() => expect(h.chain.get(h.oneOffChannelIds()[0]!)).toMatchObject({ deposit: FIRST_RESERVE, status: 1 }));
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    // The wait runs out with the opening reserve on-chain and no AuthAck.
+    vi.setSystemTime(Date.now() + 46_000);
+
+    const response = await Promise.race([pending, new Promise((resolve) => setTimeout(() => resolve('still waiting'), 5_000))]);
+    expect(response).toMatchObject({ statusCode: 200 });
+    expect(h.topUp).toHaveBeenCalledOnce();
+  }, 15_000);
 
   it('reports the serious fee once when an AuthAck and an on-chain confirmation overlap', async () => {
     const h = setup({ topUpBehavior: 'slow' });
@@ -1093,6 +1775,8 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
   }
 
   const statusesOf = (answers: Array<{ statusCode: number }>) => answers.map((answer) => answer.statusCode);
+  const errorOf = (answer: { body: Uint8Array }) => JSON.parse(Buffer.from(answer.body).toString()).error as { code: string; message: string; jobs: Array<{ id: string; protocol: string }> };
+  const jobIdsOf = (answer: { body: Uint8Array }) => errorOf(answer).jobs.map((job) => job.id);
   const repeat = <T,>(value: T, count: number): T[] => Array.from({ length: count }, () => value);
   const advanceClock = (ms: number) => vi.setSystemTime(Date.now() + ms);
 
@@ -1163,7 +1847,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(h.close.mock.calls.map((call) => call[2])).toEqual(repeat(800_000n, UNPAID_LIMIT));
   }, 30_000);
 
-  it('asks the rest of a batch above the limit to retry shortly, and serves it then', async () => {
+  it('asks the rest of a batch above the limit to retry shortly, and serves it once the buyer collects as many', async () => {
     const h = setup({ videoPricing: 'cheap' });
 
     const answers = await Promise.all(Array.from({ length: UNPAID_LIMIT + 4 }, (_, index) => h.send(h.videoRequest(`batch-${index}`))));
@@ -1172,6 +1856,14 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     const heldBack = answers.flatMap((answer, index) => (answer.statusCode === 429 ? [{ answer, index }] : []));
     expect(heldBack).toHaveLength(4);
     for (const { answer } of heldBack) expect(answer.headers['retry-after']).toBe('5');
+
+    // The accepted batch is still uncollected: the retries wait for it.
+    const tooEarly = await Promise.all(heldBack.map(({ index }) => h.send(h.videoRequest(`batch-${index}`))));
+    expect(statusesOf(tooEarly)).toEqual(repeat(409, 4));
+    for (const answer of tooEarly) expect(errorOf(answer).code).toBe('video_jobs_open_limit');
+
+    for (let job = 1; job <= 4; job += 1) expect((await h.send(h.retrieveRequest(`retrieve-${job}`, `job-${job}`))).statusCode).toBe(200);
+    await h.settle();
 
     const retried = await Promise.all(heldBack.map(({ index }) => h.send(h.videoRequest(`batch-${index}`))));
     expect(statusesOf(retried)).toEqual(repeat(200, 4));
@@ -1196,13 +1888,54 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(statusesOf(await sendVideos(h, UNPAID_LIMIT - 1, 'after'))).toEqual(repeat(400, UNPAID_LIMIT - 1));
   }, 30_000);
 
-  it('never holds back a buyer for jobs still running, however many', async () => {
+  it('holds back a buyer with as many uncollected jobs as the limit, until it collects one', async () => {
     const h = setup({ videoPricing: 'cheap' });
 
-    expect(statusesOf(await sendVideos(h, UNPAID_LIMIT + 4, 'running'))).toEqual(repeat(200, UNPAID_LIMIT + 4));
-
-    expect(h.reserve).toHaveBeenCalledTimes(UNPAID_LIMIT + 4);
+    const answers = await sendVideos(h, UNPAID_LIMIT + 2, 'running');
+    expect(statusesOf(answers)).toEqual([...repeat(200, UNPAID_LIMIT), 409, 409]);
+    expect(answers.at(-1)!.headers['retry-after']).toBe('5');
+    expect(errorOf(answers.at(-1)!)).toMatchObject({
+      code: 'video_jobs_open_limit',
+      message: `You have ${UNPAID_LIMIT} videos on this seller that are not downloaded yet. Download one before starting another here. Their job IDs are in error.jobs.`,
+    });
+    expect(jobIdsOf(answers.at(-1)!)).toEqual(Array.from({ length: UNPAID_LIMIT }, (_, index) => `job-${index + 1}`));
+    expect(h.reserve).toHaveBeenCalledTimes(UNPAID_LIMIT);
     expect(h.close).not.toHaveBeenCalled();
+
+    expect((await h.send(h.retrieveRequest('retrieve-1', 'job-1'))).statusCode).toBe(200);
+    await h.settle();
+    expect(h.close.mock.calls.map((call) => call[2])).toEqual([800_000n]);
+
+    expect((await h.send(h.videoRequest('after-collecting'))).statusCode).toBe(200);
+    expect((await h.send(h.videoRequest('limit-again'))).statusCode).toBe(409);
+  }, 30_000);
+
+  it('does not hold back a buyer for one job left uncollected for over an hour', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const h = setup({ videoPricing: 'cheap' });
+    expect((await h.send(h.videoRequest('first'))).statusCode).toBe(200);
+    await h.settle();
+
+    // A job stuck upstream stays uncollected however often the buyer polls; it counts toward the limit only.
+    advanceClock(2 * 60 * 60_000);
+    expect((await h.send(h.videoRequest('after-an-old-job'))).statusCode).toBe(200);
+    expect(h.reserve).toHaveBeenCalledTimes(2);
+  }, 30_000);
+
+  it('holds back a buyer that took a video without signing for it', async () => {
+    const h = setup({ videoPricing: 'cheap' });
+    vi.spyOn(h.buyer, 'handleNeedAuth').mockResolvedValue(undefined);
+    expect((await h.send(h.videoRequest('first'))).statusCode).toBe(200);
+    expect((await h.send(h.retrieveRequest('retrieve-1', 'job-1'))).statusCode).toBe(200);
+    await h.settle();
+    expect(h.close).not.toHaveBeenCalled();
+
+    const heldBack = await h.send(h.videoRequest('unpaid'));
+    expect(heldBack.statusCode).toBe(409);
+    expect(errorOf(heldBack).code).toBe('video_payment_pending');
+    expect(jobIdsOf(heldBack)).toEqual(['job-1']);
+    expect(heldBack.headers['retry-after']).toBe('5');
+    expect(h.reserve).toHaveBeenCalledTimes(1);
   }, 30_000);
 
   it('counts a video that was accepted and then failed: the buyer paid nothing for it', async () => {
@@ -1219,24 +1952,27 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(h.reserve).toHaveBeenCalledTimes(UNPAID_LIMIT);
   }, 30_000);
 
-  it('keeps opening channels for refused creates that pay the opening fee', async () => {
+  it('counts refused creates above the first-sign cap, which now close at 0', async () => {
     const h = setup({ createResponse: 'rejected' });
 
     const answers = await sendVideos(h, UNPAID_LIMIT + 4, 'refused');
 
-    expect(statusesOf(answers)).toEqual(repeat(400, UNPAID_LIMIT + 4));
-    expect(h.reserve).toHaveBeenCalledTimes(UNPAID_LIMIT + 4);
-    expect(h.close.mock.calls.map((call) => call[2])).toEqual(repeat(SERIOUS_FEE, UNPAID_LIMIT + 4));
+    expect(statusesOf(answers)).toEqual([...repeat(400, UNPAID_LIMIT), ...repeat(429, 4)]);
+    expect(JSON.parse(Buffer.from(answers.at(-1)!.body).toString()).error.code).toBe('one_off_channel_backoff');
+    expect(h.reserve).toHaveBeenCalledTimes(UNPAID_LIMIT);
+    expect(h.topUp).not.toHaveBeenCalled();
+    expect(h.close.mock.calls.map((call) => call[2])).toEqual(repeat(0n, UNPAID_LIMIT));
   }, 30_000);
 
-  it('counts a channel whose top-up failed: the buyer paid nothing for it', async () => {
-    const h = setup({ topUpBehavior: 'revert' });
+  it('counts a channel refused for want of deposits: the buyer paid nothing for it', async () => {
+    const h = setup({ sellerAvailableBalance: 0n });
 
-    const answers = await Promise.allSettled(Array.from({ length: UNPAID_LIMIT + 4 }, (_, index) => h.send(h.videoRequest(`burst-${index}`))));
+    const answers = await Promise.all(Array.from({ length: UNPAID_LIMIT + 4 }, (_, index) => h.send(h.videoRequest(`burst-${index}`))));
     await h.settle();
 
     expect(h.reserve).toHaveBeenCalledTimes(UNPAID_LIMIT);
-    expect(answers.filter((answer) => answer.status === 'rejected')).toHaveLength(UNPAID_LIMIT);
+    expect(answers.filter((answer) => answer.statusCode === 409 && errorOf(answer).code === 'one_off_channel_unfunded')).toHaveLength(UNPAID_LIMIT);
+    expect(h.providerCreates).toHaveLength(0);
     expect((await h.send(h.videoRequest('after'))).statusCode).toBe(429);
   }, 60_000);
 
@@ -1428,7 +2164,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(signedByBuyerItself, 'the error answer was paid at close').toBe(CHAT_DELIVERED.toString());
   }, 30_000);
 
-  it('a seller billing a cut-off stream past what the request allows is paid through 402 retries, one window each', async () => {
+  it('a seller billing a cut-off stream past what the request allows is paid inside the overdraft window, and the next chat on a new channel', async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const h = setup({ maxPerRequestUsdc: 200_000n, streamChat: streamedChat(7_000, gate, ['chat-2']) });
@@ -1442,16 +2178,32 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     release();
     await h.settle();
     expect(spentOnSession(h)).toBe(CHAT_DELIVERED + 700_000n);
+    // The mock streams 7,000 output tokens for a request that allows 1,000. The buyer counts chat-2
+    // at the most the request allows within the 1.4x tolerance ($0.14) and signs the rest of the claim
+    // only inside the $0.20 overdraft window: $0.10 + $0.14 + $0.20.
+    const firstChannel = h.sessionChannelId();
+    const signedOnFirst = 440_000n;
+    expect(h.buyer.getVerifiedCost(h.peer.peerId)).toBe(CHAT_DELIVERED + 140_000n);
+    expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(signedOnFirst);
 
     const startedAt = Date.now();
     const next = await h.send(h.chatRequest('chat-3'));
     const elapsed = Date.now() - startedAt;
     await h.settle();
     console.log(`[probe] $0.20 window, aborted $0.70 stream: next chat status=${next.statusCode} ${Buffer.from(next.body).toString().slice(0, 120)} after ${elapsed}ms; signed=${h.buyer.getCumulativeAmount(h.peer.peerId)} spent=${spentOnSession(h)}`);
-    // The mock streams 7,000 output tokens for a request that allows 1,000:
-    // the excess is not verifiable, so it waits for the buyer's 402 retries.
+    // The seller holds chat-3 for its catch-up wait, then answers 402 for the rest of chat-2. The buyer
+    // received nothing it has not paid for, so its retry signs nothing more: it retires the channel and
+    // pays chat-3 on a new one.
+    const highestSigned = (channelId: string): bigint => h.sentAuths
+      .filter((auth) => auth.channelId === channelId)
+      .reduce((highest, auth) => (BigInt(auth.cumulativeAmount) > highest ? BigInt(auth.cumulativeAmount) : highest), 0n);
+    expect(highestSigned(firstChannel), 'signed more on the first channel after the 402').toBe(signedOnFirst);
+    expect(h.buyerChannel(firstChannel)?.status).toBe('ghost');
+    expect(h.sessionChannelId()).not.toBe(firstChannel);
+    expect(h.reserve).toHaveBeenCalledTimes(2);
     expect(next.statusCode).toBe(200);
     expect(elapsed).toBeGreaterThanOrEqual(4_500);
+    expect(highestSigned(h.sessionChannelId())).toBe(CHAT_DELIVERED);
     expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(spentOnSession(h));
   }, 60_000);
 
@@ -1513,7 +2265,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
 });
 
 /** Minimal MP4 (ftyp, mvhd duration, small mdat) that passes the delivery check. */
-function mp4Video(durationMs: number): Uint8Array {
+function mp4Video(durationMs: number, minBytes = 0): Uint8Array {
   const box = (type: string, body: Uint8Array) => {
     const out = new Uint8Array(8 + body.length);
     new DataView(out.buffer).setUint32(0, out.length);
@@ -1524,7 +2276,7 @@ function mp4Video(durationMs: number): Uint8Array {
   const mvhd = new Uint8Array(20);
   new DataView(mvhd.buffer).setUint32(12, 1000);
   new DataView(mvhd.buffer).setUint32(16, durationMs);
-  const parts = [box('ftyp', new TextEncoder().encode('isom\0\0\0\0isom')), box('moov', box('mvhd', mvhd)), box('mdat', new Uint8Array(1024).fill(7))];
+  const parts = [box('ftyp', new TextEncoder().encode('isom\0\0\0\0isom')), box('moov', box('mvhd', mvhd)), box('mdat', new Uint8Array(Math.max(1024, minBytes - 64)).fill(7))];
   const out = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
   let offset = 0;
   for (const part of parts) { out.set(part, offset); offset += part.length; }

@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { CONTRACTS_ROOT } from './paths.mjs';
 import { run } from './exec.mjs';
@@ -16,9 +17,24 @@ export function simulationPath(scriptName, chainId) {
   return path.join(CONTRACTS_ROOT, 'broadcast', scriptName, String(chainId), 'dry-run', 'run-latest.json');
 }
 
+/**
+ * Where a migration's Foundry receipt for `scriptName` lands: the broadcast (or, with `simulated`,
+ * the dry-run) `run-latest.json`, moved under the rehearsal's own directory on a fork test.
+ */
+export function receiptPath(context, scriptName, simulated = false) {
+  const file = (simulated ? simulationPath : broadcastPath)(scriptName, context.canonical.chainId);
+  return context.forkTest ? path.join(context.receiptDirectory, path.relative(CONTRACTS_ROOT, file)) : file;
+}
+
 export function parseHexNumber(value) {
   if (typeof value === 'number') return value;
   return Number(BigInt(value));
+}
+
+/** Whether the installed `forge script` still accepts `--etherscan-api-version`. */
+export function forgeSupportsEtherscanApiVersion(help = null) {
+  const text = help ?? (spawnSync('forge', ['script', '--help'], { encoding: 'utf8' }).stdout ?? '');
+  return text.includes('--etherscan-api-version');
 }
 
 /**
@@ -31,7 +47,11 @@ export function runForgeScript({ target, rpcUrl, broadcast, verify, etherscanApi
     args.push('--broadcast', '--slow');
     // Basescan only accepts Etherscan V2 API keys; pin the version so a stale
     // Foundry default cannot fail verification after transactions were sent.
-    if (verify) args.push('--verify', '--etherscan-api-key', etherscanApiKey, '--etherscan-api-version', 'v2');
+    // Foundry 1.x dropped the flag (V2 is its only API), so pass it only where it exists.
+    if (verify) {
+      args.push('--verify', '--etherscan-api-key', etherscanApiKey);
+      if (forgeSupportsEtherscanApiVersion()) args.push('--etherscan-api-version', 'v2');
+    }
   }
   run('forge', args, { cwd: CONTRACTS_ROOT, env });
 }

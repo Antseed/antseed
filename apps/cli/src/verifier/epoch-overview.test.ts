@@ -4,7 +4,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { writeJsonAtomic } from './atomic-files.js'
-import { buildEpochOverview, epochOverviewPath, writeEpochOverview } from './epoch-overview.js'
+import { modelHash } from '@antseed/node/payments'
+import {
+  buildEpochOverview, epochOverviewPath, renderEpochOverview, writeEpochOverview, type EpochOverview, type OverviewCell,
+} from './epoch-overview.js'
+import { disputeKey } from './pending-confirmations.js'
 import { explainInconclusive, explainSkipReason } from './plain-reason.js'
 import { emptyAuditCostSummary } from './proxy-evidence.js'
 
@@ -41,6 +45,16 @@ test('epoch overview merges runs in submit order; a DIFF counts as found', async
         result('p3', '3', 'UNDETERMINED', { outcomeReason: { code: 'malformed_output', summary: 'x' } }),
         result('p4', '4', 'DIFF'),
         result('p5', '5', 'UNDETERMINED', { outcomeReason: { code: 'deadline_exceeded', summary: 'x' }, parsedProbeCount: 17 }),
+        // A DIFF from the tokenizer pre-check.
+        result('p7', '7', 'DIFF', {
+          parsedProbeCount: 0, correctProbeCount: 0, incorrectProbeCount: 0, correctRate: null,
+          tokenizerPrecheck: { rule: 'tokenizer-precheck-v1', outcome: 'mismatch', sellerTokens: [193, 176, 176], modelTokens: [141, 130, 145] },
+        }),
+        // Every test runs: a pre-check DIFF beside questions that were answered and say SAME.
+        result('p8', '8', 'DIFF', {
+          questionsStatus: 'SAME', parsedProbeCount: 100, correctProbeCount: 98, incorrectProbeCount: 2, correctRate: 0.98,
+          tokenizerPrecheck: { rule: 'tokenizer-precheck-v1', outcome: 'mismatch', sellerTokens: [190, 170, 170], modelTokens: [141, 130, 145] },
+        }),
       ],
       skipped: [{
         peerId: 'p6', displayName: 'Pricey', agentId: '6', service: 'model-a', status: 'SKIPPED', code: 'price_above_reference',
@@ -68,6 +82,11 @@ test('epoch overview merges runs in submit order; a DIFF counts as found', async
     assert.equal(cell('3').reason?.headline, "Inconclusive: answers couldn't be read")
     assert.equal(cell('4').state, 'diff', 'a DIFF is submitted as found; another auditor confirms it')
     assert.match(cell('5').reason!.detail, /answered 17 of 100 questions/)
+    // A pre-check DIFF says what the seller signed next to what the model counts, not a share of answers.
+    assert.equal(cell('7').state, 'diff')
+    assert.equal(cell('7').tokenizerMismatch, 'signed 193/176/176 input tokens where the model counts 141/130/145')
+    assert.equal(cell('8').questionsStatus, 'SAME')
+    assert.match(cell('8').reason!.detail, /Flagged by the tokenizer pre-check|Flagged by .*token/)
     assert.equal(cell('6').state, 'skipped')
     assert.match(cell('6').reason!.detail, /\$17 in \/ \$85 out .* \$10 in \/ \$50 out for model-a/)
 
@@ -75,6 +94,9 @@ test('epoch overview merges runs in submit order; a DIFF counts as found', async
     assert.equal(path, epochOverviewPath(dir, '9'))
     const html = await readFile(path!, 'utf8')
     assert.match(html, /KBF audits · epoch 9/)
+    assert.match(html, /Tokenizer pre-check: signed 193\/176\/176 input tokens where the model counts 141\/130\/145/)
+    // The questions' score and verdict are shown beside the mismatch, not hidden by it.
+    assert.match(html, /Tokenizer pre-check: signed 190\/170\/170 input tokens[^<]*<\/span>[\s\S]*?1st check: 98% match \(100 of 100 answered\); questions SAME/)
     assert.match(html, /Inconclusive: answers couldn&#39;t be read/)
     assert.match(html, /Not audited: the auditor won&#39;t pay this price/)
     // A single auditor's DIFF is one report, not a confirmed result.
@@ -99,4 +121,24 @@ test('plain reasons match the AntScan wording', () => {
     'The seller returned an error: “Invalid request parameters”.',
   )
   assert.equal(explainSkipReason('something new').headline, 'Not audited')
+})
+
+test('a disputed seller is marked on its model only', () => {
+  const cell = (model: string): OverviewCell => ({
+    state: 'same', model, service: model, runId: 'run-1', correctRate: 1, answered: 10, asked: 10, reason: null, audits: 1,
+  })
+  const overview: EpochOverview = {
+    epoch: '7',
+    runIds: ['run-1'],
+    models: ['model-a', 'model-b'],
+    sellers: [{
+      key: 'agent:1', label: 'Seller', agentId: '1', peerId: 'peer',
+      cells: new Map([['model-a', cell('model-a')], ['model-b', cell('model-b')]]),
+    }],
+  }
+  const marker = '<sup class="disputed">'
+  assert.equal(renderEpochOverview(overview).includes(marker), false)
+  const html = renderEpochOverview(overview, new Set([disputeKey('1', modelHash('model-a'))]))
+  assert.equal(html.split(marker).length - 1, 1)
+  assert.match(html, /Disputed: two auditors disagree/)
 })
