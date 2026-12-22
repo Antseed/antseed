@@ -440,4 +440,35 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
     await runAgentLoop(inner, makeReq(), () => resolved, undefined, ac.signal);
     expect(inner.handleRequest).toHaveBeenCalledWith(expect.anything(), ac.signal);
   });
+
+  it('finishes the answer of a buyer that leaves after the first call, so it is still billed', async () => {
+    const ac = new AbortController();
+    const signals: Array<AbortSignal | undefined> = [];
+    const answers = [ITER1_SSE, ITER2_SSE];
+    const inner: Provider = {
+      name: 'fake',
+      services: ['claude-sonnet-4-5-20250929'],
+      pricing: { defaults: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 } },
+      maxConcurrency: 1,
+      getCapacity: () => ({ current: 0, max: 1 }),
+      handleRequest: async () => { throw new Error('unexpected non-streaming call'); },
+      handleRequestStream: async (req, callbacks) => {
+        // As the relay does: a request whose buyer is gone never starts.
+        if (callbacks.signal?.aborted) throw Object.assign(new Error('Request cancelled: buyer disconnected'), { name: 'AbortError' });
+        signals.push(callbacks.signal);
+        const body = encoder.encode(answers.shift()!);
+        const res = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body };
+        callbacks.onResponseStart({ ...res, body: new Uint8Array(0) });
+        callbacks.onResponseChunk({ requestId: req.requestId, data: body, done: true });
+        ac.abort();
+        return res;
+      },
+    };
+    const resolved = { definition: AGENT, tools: [knowledgeTool(KNOWLEDGE)] };
+    const response = await runAgentLoopStream(inner, makeReq(), () => resolved, {
+      signal: ac.signal, onResponseStart: () => {}, onResponseChunk: () => {},
+    });
+    expect(response.statusCode).toBe(200);
+    expect(signals).toEqual([ac.signal, undefined]);
+  });
 });

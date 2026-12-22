@@ -243,7 +243,8 @@ export async function runAgentLoop(
       body: encoder.encode(JSON.stringify(body)),
     };
 
-    const response = await inner.handleRequest(augReq, signal);
+    // Only the first call can be dropped while it waits: a buyer that leaves after it still owes for the answer.
+    const response = await inner.handleRequest(augReq, i === 0 ? signal : undefined);
 
     let responseBody: Record<string, unknown>;
     try {
@@ -270,7 +271,7 @@ export async function runAgentLoop(
     ...req,
     body: encoder.encode(JSON.stringify(body)),
   };
-  const response = await inner.handleRequest(finalReq, signal);
+  const response = await inner.handleRequest(finalReq);
   try {
     const responseBody = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
     const cleaned = stripInternalToolCalls(responseBody, format);
@@ -321,6 +322,8 @@ export async function runAgentLoopStream(
     let streamResponse: SerializedHttpResponse;
     let suppressingChunks = false;
     let iterationDoneSent = false;
+    // Only the first call can be dropped while it waits: a buyer that leaves after it still owes for the answer.
+    const signal = i === 0 ? callbacks.signal : undefined;
     const eventBuffer = createSseEventBuffer();
     const forwardEvent = (event: string): void => {
       if (suppressingChunks) return;
@@ -341,7 +344,7 @@ export async function runAgentLoopStream(
     };
     try {
       streamResponse = await inner.handleRequestStream!(augReq, {
-        signal: callbacks.signal,
+        signal,
         onResponseStart: (res) => {
           if (!headersSent) {
             callbacks.onResponseStart(res);
@@ -361,16 +364,14 @@ export async function runAgentLoopStream(
         },
       });
     } catch (err) {
-      if (callbacks.signal?.aborted) {
-        throw err;
-      }
+      if (signal?.aborted) throw err;
       // If streaming fails, try non-streaming fallback with tool call stripping
       debugLog(`${reqTag}: stream failed, falling back to non-streaming`);
       const augReqNonStream: SerializedHttpRequest = {
         ...req,
         body: encoder.encode(JSON.stringify({ ...body, stream: false })),
       };
-      const response = await inner.handleRequest(augReqNonStream, callbacks.signal);
+      const response = await inner.handleRequest(augReqNonStream, signal);
       if ((hadHeadersBeforeCall || startedWithSuccess) && response.statusCode >= 400) {
         throw followUpError(response, 'Agent follow-up');
       }
@@ -451,7 +452,6 @@ export async function runAgentLoopStream(
   let finalStartedWithSuccess = false;
   let finalDoneSent = false;
   const finalResponse = await inner.handleRequestStream!(finalReq, {
-    signal: callbacks.signal,
     onResponseStart: (res) => {
       if (!headersSent) {
         callbacks.onResponseStart(res);
