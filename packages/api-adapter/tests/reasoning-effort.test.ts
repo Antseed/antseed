@@ -127,9 +127,7 @@ describe('reasoning effort from an Anthropic Messages client to an OpenAI seller
     });
 
     it(`ignores an output_config with no usable effort for a ${to} seller`, () => {
-      // A format without a schema is refused outright (tests/structured-outputs.test.ts).
-      const format = { type: 'json_schema', schema: { type: 'object', additionalProperties: false, properties: {} } };
-      expect(reasoningFields(translated(MESSAGES, to, { max_tokens: 4096, output_config: { format } }))).toEqual({});
+      expect(reasoningFields(translated(MESSAGES, to, { max_tokens: 4096, output_config: { format: { type: 'json_schema' } } }))).toEqual({});
       expect(reasoningFields(translated(MESSAGES, to, { max_tokens: 4096, output_config: { effort: '' } }))).toEqual({});
       expect(reasoningFields(translated(MESSAGES, to, { max_tokens: 4096, output_config: { effort: 3 } }))).toEqual({});
     });

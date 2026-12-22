@@ -94,7 +94,7 @@ describe('a translated Responses stream with no answer in it', () => {
     expect(ends.map((e) => e.type)).toEqual(['response.incomplete']);
   });
 
-  it('carries a streamed chat refusal through as a refusal part, not as a failure', () => {
+  it('carries a streamed chat refusal through as the answer\'s text, not as a failure', () => {
     const events = responsesEvents(chunk({ role: 'assistant', refusal: 'I can not help with that.' }) + chunk({}, 'stop') + 'data: [DONE]\n\n');
     const ends = terminal(events);
     expect(ends.map((e) => e.type)).toEqual(['response.completed']);
@@ -144,7 +144,7 @@ describe('an Anthropic stream with no answer, rendered for a Responses client', 
     expect(terminal(anthropicEvents('end_turn', textBlock('', 'Hi.'))).map((e) => e.type)).toEqual(['response.completed']);
   });
 
-  it.each([['refusal', 'response.incomplete'], ['pause_turn', 'response.completed'], ['max_tokens', 'response.incomplete']])('leaves an empty %s stop the model\'s own outcome (%s), not a failure', (stopReason, ending) => {
+  it.each([['refusal', 'response.completed'], ['pause_turn', 'response.completed'], ['max_tokens', 'response.incomplete']])('leaves an empty %s stop the model\'s own outcome (%s), not a failure', (stopReason, ending) => {
     expect(terminal(anthropicEvents(stopReason)).map((e) => e.type)).toEqual([ending]);
   });
 });

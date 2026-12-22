@@ -64,8 +64,8 @@ const result = transformRequest(incomingRequest, {
   to: 'openai-chat-completions',
 });
 if (result) {
-  const { request, streamRequested, requestedModel, structuredOutput } = result;
-  // forward `request` to the provider, and pass `structuredOutput` to response adaptation
+  const { request, streamRequested, requestedModel } = result;
+  // forward `request` to the provider
 }
 
 // Buyer sent an Anthropic request; provider only speaks OpenAI Responses
@@ -83,26 +83,20 @@ import {
 } from '@antseed/api-adapter';
 
 // Provider returned an OpenAI Chat response; buyer expects Anthropic
-if (result) {
-  const adapted = transformResponse(providerResponse, {
-    from: 'openai-chat-completions',
-    to: 'anthropic-messages',
-    streamRequested: false,
-    fallbackModel: 'claude-sonnet',
-    structuredOutput: result.structuredOutput,
-  });
-}
+const adapted = transformResponse(providerResponse, {
+  from: 'openai-chat-completions',
+  to: 'anthropic-messages',
+  streamRequested: false,
+  fallbackModel: 'claude-sonnet',
+});
 
 // Provider returned an OpenAI Responses response; buyer expects Anthropic
-if (responsesResult) {
-  const adaptedFromResponses = transformResponse(providerResponse, {
-    from: 'openai-responses',
-    to: 'anthropic-messages',
-    streamRequested: false,
-    fallbackModel: 'claude-sonnet',
-    structuredOutput: responsesResult.structuredOutput,
-  });
-}
+const adaptedFromResponses = transformResponse(providerResponse, {
+  from: 'openai-responses',
+  to: 'anthropic-messages',
+  streamRequested: false,
+  fallbackModel: 'claude-sonnet',
+});
 ```
 
 ### Adapt a streaming response incrementally
@@ -112,24 +106,21 @@ For streaming responses, create an adapter once per request and feed it chunks a
 ```ts
 import { createStreamingAdapter } from '@antseed/api-adapter';
 
-if (result) {
-  const adapter = createStreamingAdapter({
-    from: 'openai-chat-completions',
-    to: 'anthropic-messages',
-    fallbackModel: 'claude-sonnet',
-    structuredOutput: result.structuredOutput,
-  });
-  if (!adapter) throw new Error('Unsupported stream transform');
+const adapter = createStreamingAdapter({
+  from: 'openai-chat-completions',
+  to: 'anthropic-messages',
+  fallbackModel: 'claude-sonnet',
+});
+if (!adapter) throw new Error('Unsupported stream transform');
 
-  // On first response headers:
-  const startResponse = adapter.adaptStart(providerResponse);
-  // startResponse.headers['content-type'] === 'text/event-stream'
-  // Forward startResponse.body when non-empty (providers may send initial SSE events with headers)
+// On first response headers:
+const startResponse = adapter.adaptStart(providerResponse);
+// startResponse.headers['content-type'] === 'text/event-stream'
+// Forward startResponse.body when non-empty (providers may send initial SSE events with headers)
 
-  // On each incoming SSE chunk:
-  const outChunks = adapter.adaptChunk(incomingChunk);
-  // outChunks is an array of SerializedHttpResponseChunk in Anthropic SSE format
-}
+// On each incoming SSE chunk:
+const outChunks = adapter.adaptChunk(incomingChunk);
+// outChunks is an array of SerializedHttpResponseChunk in Anthropic SSE format
 ```
 
 The same pattern applies for any supported stream transform between Anthropic
@@ -155,10 +146,7 @@ silently. This holds for a stream and for a whole answer rendered as one
 (`transformResponse` with `streamRequested`). A stop at the output or context
 limit (`length` / `max_tokens` / `model_context_window_exceeded`) or by a
 content filter stays `incomplete`, an explicit `stop_sequence` or `pause_turn`
-retains its own outcome, and a refusal stays an answer. A Messages refusal
-streamed as ordinary text completes for Responses clients and ends with
-`content_filter` for Chat Completions clients; an empty Messages refusal ends
-as a content filter stop for both. The streaming adapter's
+retains its own outcome, and a refusal stays an answer. The streaming adapter's
 `outcome()` reports the canonical terminal verdict
 (`'completed'`, `'incomplete'`, `'no_answer'`, `'error'`, `'cut_off'`, or
 `null` until the stream ends — for a Responses client `'no_answer'` ends the
@@ -172,7 +160,7 @@ receive their normal closing frames).
 ```ts
 detectRequestServiceApiProtocol(request): ServiceApiProtocol | null
 inferProviderDefaultServiceApiProtocols(providerName): ServiceApiProtocol[]
-selectTargetProtocolForRequest(requestProtocol, supportedProtocols, canTranslateTo?): TargetProtocolSelection | null
+selectTargetProtocolForRequest(requestProtocol, supportedProtocols): TargetProtocolSelection | null
 ```
 
 `inferProviderDefaultServiceApiProtocols` maps well-known provider names (`'anthropic'`, `'claude-code'`, `'claude-oauth'`, `'openai'`, `'local-llm'`) to their default protocols.
@@ -181,17 +169,9 @@ selectTargetProtocolForRequest(requestProtocol, supportedProtocols, canTranslate
 
 ```ts
 transformRequest(request, { from, to, streamRequested, chatCacheControl }): ServiceApiRequestTransformResult | null
-transformRequestWithOutcome(request, { from, to, streamRequested, chatCacheControl }): ServiceApiRequestTransformOutcome
 ```
 
-`from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`, and so does a cross-protocol request whose schema constraints (an explicit JSON output format, strict tools, or Responses function tools whose omitted `strict` defaults to strict) the target protocol cannot enforce (`transformRequestWithOutcome` distinguishes `{ kind: 'schema-incompatible', problem }` from `{ kind: 'unsupported' }`). In the buyer proxy, schema-incompatible translated offers and candidates are filtered out before automatic, pinned, and router-backed route selection, and HTTP 400 is returned when no compatible route exists.
-
-```ts
-assessSchemaCompatibility(body: Record<string, unknown>, from, to): SchemaProblem | null
-createSchemaCompatibilityChecker(from, request, body?): (target: ServiceApiProtocol) => SchemaProblem | null
-```
-
-Exported (along with `SchemaProblem`) so routing callers can exclude schema-incompatible cross-protocol targets before selecting a route (`createSchemaCompatibilityChecker` lazily parses once and caches per target). `assessSchemaCompatibility` takes a decoded JSON request body (`Record<string, unknown>`) and returns `{ param, message }` naming the request field the target cannot enforce and why, or `null` when no schema problem is reported (`null` covers both compatible schemas and pairs that are not checked here: same-protocol requests, which the upstream validates, and protocol pairs the adapter cannot translate).
+`from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`.
 
 `chatCacheControl` is off by default. When set to `true` for an `openai-chat-completions` target, it keeps the Anthropic-style `cache_control: { type: 'ephemeral' }` breakpoints the client declared (including request-level `cache_control` and validated `ttl` of `'5m'` or `'1h'`; any other `ttl` value is omitted) on the exact system blocks, message content parts, tool results, and tool definitions without synthesizing new ones. A marked tool call with no text beside it is not carried (Chat Completions has no place for it). Strict OpenAI-compatible upstreams may reject `cache_control` or content-part arrays on text-only `system`, `assistant`, or `tool` messages, and the adapter does not retry without them.
 
@@ -203,13 +183,11 @@ Exported (along with `SchemaProblem`) so routing callers can exclude schema-inco
 
 When the client sends the item or the `thinking` block back in a request for that same model, ignoring case and a provider prefix, its text goes to the model as `reasoning_content`; for any other model it is dropped. `withoutAdapterReasoningItems(request)` removes these items from a Responses request bound for a Responses seller, and `withoutAdapterThinkingBlocks(request)` removes these `thinking` blocks from a Messages request bound for a Messages seller. Neither changes anything else.
 
-It also carries `structuredOutput` (the client asked for JSON output) and `mayCallTools` (the request declares function tools and `toolChoice !== 'none'`). Pass `structuredOutput` to `transformResponse` (or `transformResponseWithOutcome`) and both flags to `createStreamingAdapter` (when `mayCallTools` is `false`, structured Chat-to-Responses streams emit text deltas live instead of holding them to check for tool calls). A buffered Responses answer split across text parts is then joined as it is, so JSON stays intact; without it, plain-text parts are joined on separate lines. Responses `commentary` messages are excluded from structured answer text while `final_answer` and untagged text, refusals, and tool calls stay; untagged streamed Responses text waits until a declared phase or the terminal response (deferring tool calls behind it so late-tagged `commentary` never leaks and late-tagged `final_answer` is preserved), and `commentary` or untagged tool-turn prose preambles are omitted on structured OpenAI targets (keeping explicit `final_answer` text alongside tool calls). Messages marks a refusal only by its stop reason, after the refused text, so when a Messages response or stream goes to an OpenAI client with `structuredOutput` set, buffered and streamed refusals both map to OpenAI `refusal` fields/parts (a stream holds text until the stop reason arrives or a tool call drops the preamble, and fails with an error if the stream closes without a stop reason while text is held); unstructured Messages refusals stay plain text with `content_filter` on Chat and completed text on Responses, buffered and streamed alike. The client then receives the text at once, as its answer or as a refusal, rather than piece by piece; refusal prose never reaches the JSON it parses.
-
 ### Responses
 
 ```ts
-transformResponse(response, { from, to, streamRequested, fallbackModel, includeReasoning, structuredOutput }): SerializedHttpResponse | null
-transformResponseWithOutcome(response, { from, to, streamRequested, fallbackModel, includeReasoning, structuredOutput }): ServiceApiResponseTransformResult | null
+transformResponse(response, { from, to, streamRequested, fallbackModel }): SerializedHttpResponse | null
+transformResponseWithOutcome(response, { from, to, streamRequested, fallbackModel }): ServiceApiResponseTransformResult | null
 ```
 
 `from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`. When `streamRequested` is true, a successful non-stream provider response is rendered as target-protocol SSE. `transformResponseWithOutcome` returns `{ response, noAnswer? }`, where `noAnswer` reports the adapter's canonical no-answer verdict for any translated 2xx JSON answer.
@@ -217,7 +195,7 @@ transformResponseWithOutcome(response, { from, to, streamRequested, fallbackMode
 ### Streaming
 
 ```ts
-createStreamingAdapter({ from, to, fallbackModel, includeReasoning, structuredOutput, mayCallTools }): StreamingResponseAdapter | null
+createStreamingAdapter({ from, to, fallbackModel }): StreamingResponseAdapter | null
 ```
 
 Returns a per-request adapter for streaming response chunks, or `null` for unsupported or same-protocol paths.
@@ -251,7 +229,6 @@ interface ServiceApiResponseTransformResult {
   noAnswer?: boolean;
 }
 
-type SchemaProblem = { param: string; message: string };
 type StreamingResponseOutcome = 'completed' | 'incomplete' | 'no_answer' | 'error' | 'cut_off';
 
 interface StreamingResponseAdapter {

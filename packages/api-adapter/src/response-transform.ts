@@ -6,21 +6,14 @@ import {
   renderCanonicalResponseToAnthropicMessagesBody,
   renderCanonicalResponseToOpenAIChatBody,
   renderCanonicalResponseToOpenAIResponsesBody,
-  withoutStructuredToolText,
   type CanonicalLlmResponse,
-  type OpenAIResponsesRenderedBody,
 } from './canonical.js';
 import {
-  emitResponsesContentDelta,
-  emitResponsesContentDone,
-  responsesMessagePart,
   encodeJson,
   encodeText,
   endedWithoutAnswer,
   extractErrorMessage,
   headerValue,
-  isNonEmptyString,
-  isRecord,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
   parseJsonObject,
@@ -38,8 +31,6 @@ export interface ServiceApiResponseTransformOptions {
   fallbackModel?: string | null;
   /** The client takes the model's reasoning (see `includeReasoning` on transformRequest). */
   includeReasoning?: boolean;
-  /** The client asked for JSON output (see `structuredOutput` on transformRequest). */
-  structuredOutput?: boolean;
 }
 
 export interface ServiceApiResponseTransformResult {
@@ -53,13 +44,9 @@ export interface ServiceApiResponseTransformResult {
 
 type ResponseNormalizer = (
   body: Record<string, unknown>,
-  fallbacks: { id: string; model: string; requestedModel?: string | null; structuredOutput?: boolean },
+  fallbacks: { id: string; model: string; requestedModel?: string | null },
 ) => CanonicalLlmResponse;
-type ResponseEncoder = (
-  canonical: CanonicalLlmResponse,
-  streamRequested: boolean,
-  noAnswer: boolean,
-) => Uint8Array;
+type ResponseRenderer = (response: CanonicalLlmResponse) => Record<string, unknown>;
 
 const RESPONSE_NORMALIZERS: Partial<Record<ServiceApiProtocol, ResponseNormalizer>> = {
   'anthropic-messages': normalizeAnthropicMessagesResponseBody,
@@ -67,20 +54,10 @@ const RESPONSE_NORMALIZERS: Partial<Record<ServiceApiProtocol, ResponseNormalize
   'openai-responses': normalizeOpenAIResponsesResponseBody,
 };
 
-const RESPONSE_ENCODERS: Partial<Record<ServiceApiProtocol, ResponseEncoder>> = {
-  'anthropic-messages': (canonical, streamRequested) => {
-    const body = renderCanonicalResponseToAnthropicMessagesBody(canonical);
-    return streamRequested ? buildAnthropicMessagesStream(body, canonical.usage) : encodeJson(body);
-  },
-  'openai-chat-completions': (canonical, streamRequested) => (
-    streamRequested
-      ? buildOpenAIChatStream(canonical)
-      : encodeJson(renderCanonicalResponseToOpenAIChatBody(canonical))
-  ),
-  'openai-responses': (canonical, streamRequested, noAnswer) => {
-    const body = renderCanonicalResponseToOpenAIResponsesBody(canonical);
-    return streamRequested ? renderOpenAIResponsesStream(body, noAnswer) : encodeJson(body);
-  },
+const RESPONSE_RENDERERS: Partial<Record<ServiceApiProtocol, ResponseRenderer>> = {
+  'anthropic-messages': renderCanonicalResponseToAnthropicMessagesBody,
+  'openai-chat-completions': renderCanonicalResponseToOpenAIChatBody,
+  'openai-responses': renderCanonicalResponseToOpenAIResponsesBody,
 };
 
 export function transformResponse(
@@ -97,8 +74,8 @@ export function transformResponseWithOutcome(
   if (options.from === options.to) return { response };
 
   const normalize = RESPONSE_NORMALIZERS[options.from];
-  const encode = RESPONSE_ENCODERS[options.to];
-  if (!normalize || !encode) return null;
+  const render = RESPONSE_RENDERERS[options.to];
+  if (!normalize || !render) return null;
 
   // An error sent as an event stream is read as the JSON error it stands for, in the seller's protocol.
   const source = errorEventStreamAsJson(response, options.from);
@@ -113,23 +90,23 @@ export function transformResponseWithOutcome(
     id: fallbackResponseId(response.requestId, options.to),
     model: options.fallbackModel ?? 'unknown',
     requestedModel: options.fallbackModel ?? null,
-    structuredOutput: options.structuredOutput === true,
   });
   const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
-  const baseCanonical: CanonicalLlmResponse = options.includeReasoning === true ? normalized : withoutReasoning;
-  const omitToolText = options.structuredOutput === true
-    && (options.to === 'openai-chat-completions' || options.to === 'openai-responses');
-  const canonical: CanonicalLlmResponse = omitToolText
-    ? { ...baseCanonical, output: withoutStructuredToolText(baseCanonical.output) }
-    : baseCanonical;
+  const canonical: CanonicalLlmResponse = options.includeReasoning === true ? normalized : withoutReasoning;
+  const body = render(canonical);
   const noAnswer = response.statusCode < 300
     ? canonicalEndedWithoutAnswer(canonical)
     : undefined;
 
-  const rendered = {
-    headers: options.streamRequested ? streamHeaders(response.headers) : jsonHeaders(response.headers),
-    body: encode(canonical, options.streamRequested === true, noAnswer === true),
-  };
+  const rendered = options.streamRequested
+    ? {
+        headers: streamHeaders(response.headers),
+        body: renderCanonicalResponseStream(options.to, body, canonical, options.to === 'openai-responses' && noAnswer === true),
+      }
+    : {
+        headers: jsonHeaders(response.headers),
+        body: encodeJson(body),
+      };
 
   return {
     response: { ...response, ...rendered },
@@ -139,9 +116,7 @@ export function transformResponseWithOutcome(
 
 function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {
   if (canonical.incomplete) return false;
-  // A refusal is the model's answer, as text is.
-  const hasText = canonical.output.some((item) => (item.type === 'text' && isNonEmptyString(item.text))
-    || (item.type === 'refusal' && isNonEmptyString(item.refusal)));
+  const hasText = canonical.output.some((item) => item.type === 'text' && item.text.trim().length > 0);
   const hasToolCalls = canonical.output.some((item) => item.type === 'function_call');
   return endedWithoutAnswer(hasText, hasToolCalls, canonical.stopReason);
 }
@@ -309,12 +284,24 @@ function frameErrorOf(parsed: Record<string, unknown>, eventName: string | null)
   return null;
 }
 
-function renderOpenAIResponsesStream(
-  body: OpenAIResponsesRenderedBody,
-  noAnswer: boolean,
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function renderCanonicalResponseStream(
+  targetProtocol: ServiceApiProtocol,
+  body: Record<string, unknown>,
+  canonical: CanonicalLlmResponse,
+  responsesNoAnswer: boolean,
 ): Uint8Array {
+  if (targetProtocol === 'anthropic-messages') {
+    return buildAnthropicMessagesStream(body, canonical.usage);
+  }
+  if (targetProtocol === 'openai-chat-completions') {
+    return buildOpenAIChatStream(canonical);
+  }
   // The same rule as a streamed answer: no answer ends a Responses stream as failed, so an agent retries.
-  if (noAnswer) {
+  if (responsesNoAnswer) {
     return buildOpenAIResponsesStream({ ...body, status: 'failed', error: NO_ANSWER_ERROR, output: [], output_text: '' });
   }
   return buildOpenAIResponsesStream(body);
@@ -391,16 +378,9 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
 
   if (response.reasoning) pushChunk({ reasoning_content: response.reasoning });
   let toolCallIndex = 0;
-  let hasRefusal = false;
   for (const item of response.output) {
     if (item.type === 'text') {
       if (item.text.length > 0) pushChunk({ content: item.text });
-      continue;
-    }
-    if (item.type === 'refusal') {
-      if (item.refusal.length === 0) continue;
-      hasRefusal = true;
-      pushChunk({ refusal: item.refusal });
       continue;
     }
     pushChunk({
@@ -416,7 +396,7 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
     });
   }
 
-  pushChunk({}, openAIChatFinishReason(response.stopReason, response.incomplete === true, toolCallIndex > 0, hasRefusal), {
+  pushChunk({}, openAIChatFinishReason(response.stopReason, response.incomplete === true, response.output.some((item) => item.type === 'function_call')), {
     prompt_tokens: response.usage.inputTokens,
     completion_tokens: response.usage.outputTokens,
     total_tokens: response.usage.inputTokens + response.usage.outputTokens,
@@ -426,7 +406,7 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
   return encodeText(chunks.join(''));
 }
 
-function buildOpenAIResponsesStream(body: OpenAIResponsesRenderedBody): Uint8Array {
+function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
   const sseEvents: string[] = [];
   let sequenceNumber = 0;
   const pushEvent = (event: string, data: Record<string, unknown>): void => {
@@ -441,24 +421,50 @@ function buildOpenAIResponsesStream(body: OpenAIResponsesRenderedBody): Uint8Arr
     response: { ...started, status: 'in_progress', output: [], output_text: '' },
   });
 
-  for (const [outputIndex, outputItem] of body.output.entries()) {
+  const output = Array.isArray(body.output) ? body.output as Record<string, unknown>[] : [];
+  for (const [outputIndex, outputItem] of output.entries()) {
     if (outputItem.type === 'message') {
+      const content = Array.isArray(outputItem.content)
+        ? outputItem.content as Record<string, unknown>[]
+        : [];
       pushEvent('response.output_item.added', {
         output_index: outputIndex,
         item: { ...outputItem, status: 'in_progress', content: [] },
       });
-      for (const [contentIndex, part] of outputItem.content.entries()) {
-        const location = { output_index: outputIndex, item_id: outputItem.id, content_index: contentIndex };
-        pushEvent('response.content_part.added', { ...location, part: responsesMessagePart(part.type, '') });
-        emitResponsesContentDelta(pushEvent, location, part.type, part.type === 'refusal' ? part.refusal : part.text);
-        emitResponsesContentDone(pushEvent, location, part);
+      for (const [contentIndex, part] of content.entries()) {
+        pushEvent('response.content_part.added', {
+          output_index: outputIndex,
+          item_id: outputItem.id,
+          content_index: contentIndex,
+          part: { ...part, text: '' },
+        });
+        pushEvent('response.output_text.delta', {
+          output_index: outputIndex,
+          item_id: outputItem.id,
+          content_index: contentIndex,
+          delta: typeof part.text === 'string' ? part.text : '',
+          logprobs: [],
+        });
+        pushEvent('response.output_text.done', {
+          output_index: outputIndex,
+          item_id: outputItem.id,
+          content_index: contentIndex,
+          text: typeof part.text === 'string' ? part.text : '',
+          logprobs: [],
+        });
+        pushEvent('response.content_part.done', {
+          output_index: outputIndex,
+          item_id: outputItem.id,
+          content_index: contentIndex,
+          part,
+        });
       }
       pushEvent('response.output_item.done', { output_index: outputIndex, item: outputItem });
       continue;
     }
 
     if (outputItem.type === 'function_call') {
-      const argumentsText = outputItem.arguments;
+      const argumentsText = typeof outputItem.arguments === 'string' ? outputItem.arguments : '';
       pushEvent('response.output_item.added', {
         output_index: outputIndex,
         item: { ...outputItem, status: 'in_progress', arguments: '' },

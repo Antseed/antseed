@@ -17,6 +17,11 @@ export interface StreamingResponseAdapter {
   adaptStart(response: SerializedHttpResponse): SerializedHttpResponse;
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
   /**
+   * Ends an unfinished translated stream with an explicit protocol-native error event carrying
+   * `message` (and optional `code`). Returns `[]` if the stream already reached a terminal state.
+   */
+  failStream?(requestId: string, message: string, code?: string | null): SerializedHttpResponseChunk[];
+  /**
    * Canonical terminal verdict of the translated stream, or `null` until the stream has ended.
    * For a Responses client `'no_answer'` ends the stream as `response.failed`; Messages and
    * Chat Completions clients still receive their normal closing frames.
@@ -29,14 +34,13 @@ export interface ParsedSseEvent {
   data: string;
 }
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
 export function parseJsonObject(body: Uint8Array | string): Record<string, unknown> | null {
   try {
     const parsed = JSON.parse(typeof body === 'string' ? body : decoder.decode(body)) as unknown;
-    return isRecord(parsed) ? parsed : null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed as Record<string, unknown>;
   } catch {
     return null;
   }
@@ -92,11 +96,7 @@ export function adapterThinkingTextFor(block: Record<string, unknown>, model: st
  * A chat model's reasoning as a Responses `reasoning` item: the text as `reasoning_text` content,
  * which a Responses client keeps in its history and sends back, tagged with `model` (see the tag).
  */
-export function openAIResponsesReasoningItem(
-  responseId: string,
-  text: string,
-  model: string,
-): { type: 'reasoning'; id: string; summary: unknown[]; content: Array<{ type: 'reasoning_text'; text: string }>; encrypted_content: string } {
+export function openAIResponsesReasoningItem(responseId: string, text: string, model: string): Record<string, unknown> {
   return {
     type: 'reasoning',
     id: `rs_${responseId}_0`,
@@ -734,17 +734,13 @@ export function openAIResponsesStopReason(
   return hasToolCalls ? 'tool_calls' : 'stop';
 }
 
-/** How a Responses answer reports a canonical finish reason: one cut at a limit is `incomplete`, with the reason.
- * A refusal it carries as a refusal part completes, and so does a Messages refusal streamed as ordinary text (the stream reports
- * that one as a stop); an empty refusal is a content filter stop. */
-export function openAIResponsesEnding(finishReason: string | null, hasRefusal = false): {
+/** How a Responses answer reports a canonical finish reason: one cut at a limit is `incomplete`, with the reason. */
+export function openAIResponsesEnding(finishReason: string | null): {
   status: 'completed' | 'incomplete';
   incomplete_details?: { reason: string };
 } {
   if (finishReason === 'length') return { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } };
-  if (finishReason === 'content_filter' || (finishReason === 'refusal' && !hasRefusal)) {
-    return { status: 'incomplete', incomplete_details: { reason: 'content_filter' } };
-  }
+  if (finishReason === 'content_filter') return { status: 'incomplete', incomplete_details: { reason: 'content_filter' } };
   return { status: 'completed' };
 }
 
@@ -796,91 +792,39 @@ export function openAIResponsesUsage(usage: ReportedUsage): Record<string, unkno
   };
 }
 
-export type ResponsesContentPart = { type: 'text'; text: string } | { type: 'refusal'; refusal: string };
-
-/** The visible text or refusal of one Responses message content part, if it has any. Text wins over a refusal
- * on the same part, and an empty value is nothing. */
-export function readResponsesContentPart(entry: unknown): ResponsesContentPart | null {
-  if (!entry || typeof entry !== 'object') return null;
-  const { text, refusal } = entry as Record<string, unknown>;
-  if (typeof text === 'string') return text.length > 0 ? { type: 'text', text } : null;
-  return typeof refusal === 'string' && refusal.length > 0 ? { type: 'refusal', refusal } : null;
+/** Extracts visible text and refusal text from a Responses message `content` array or string. */
+export function textFromResponsesContent(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (!Array.isArray(value)) return '';
+  return value
+    .filter((part): part is Record<string, unknown> => Boolean(part) && typeof part === 'object')
+    .map((part) => (
+      typeof part.text === 'string'
+        ? part.text
+        : typeof part.refusal === 'string'
+          ? part.refusal
+          : ''
+    ))
+    .filter((text) => text.length > 0)
+    .join('\n');
 }
 
-/** The visible text and refusals of a Responses message `content` array or string, in order. Neighbors of
- * one kind are joined as they are, as their deltas are, so JSON split across parts stays intact; a plain-text
- * answer can pass a `textSeparator` to keep its text blocks apart. */
-export function responsesContentParts(value: unknown, textSeparator = ''): ResponsesContentPart[] {
-  if (typeof value === 'string') return value.length > 0 ? [{ type: 'text', text: value }] : [];
-  const parts: ResponsesContentPart[] = [];
-  for (const entry of Array.isArray(value) ? value : []) {
-    const part = readResponsesContentPart(entry);
-    if (!part) continue;
-    const last = parts.at(-1);
-    if (part.type === 'text' && last?.type === 'text') last.text += textSeparator + part.text;
-    else if (part.type === 'refusal' && last?.type === 'refusal') last.refusal += part.refusal;
-    else parts.push(part);
-  }
-  return parts;
-}
-
-export type ResponsesMessagePart = { type: 'output_text'; text: string; annotations: unknown[] } | { type: 'refusal'; refusal: string };
-
-/** A Responses message content part as it goes on the wire. */
-export function responsesMessagePart(kind: ResponsesMessagePart['type'], value: string): ResponsesMessagePart {
-  return kind === 'refusal' ? { type: 'refusal', refusal: value } : { type: 'output_text', text: value, annotations: [] };
-}
-
-/** Streams a piece of a Responses message content part. */
-export function emitResponsesContentDelta(
-  emit: (event: string, data: Record<string, unknown>) => void,
-  location: Record<string, unknown>,
-  kind: 'output_text' | 'refusal',
-  delta: string,
-): void {
-  if (kind === 'refusal') emit('response.refusal.delta', { ...location, delta });
-  else emit('response.output_text.delta', { ...location, delta, logprobs: [] });
-}
-
-/** Closes a Responses message content part: its `.done` event with the whole value, then `content_part.done`. */
-export function emitResponsesContentDone(
-  emit: (event: string, data: Record<string, unknown>) => void,
-  location: Record<string, unknown>,
-  part: ResponsesMessagePart,
-): void {
-  if (part.type === 'refusal') {
-    emit('response.refusal.done', { ...location, refusal: part.refusal });
-  } else {
-    emit('response.output_text.done', { ...location, text: part.text, logprobs: [] });
-  }
-  emit('response.content_part.done', { ...location, part });
-}
-
-/** Chat ends a refusal it carries in `refusal` with `stop`; one whose text went out as content ends with `content_filter`. */
 export function openAIChatFinishReason(
   finishReason: string | null,
   incomplete: boolean,
   hasToolCalls = false,
-  hasRefusal = false,
 ): string | null {
   if (incomplete) return finishReason === 'length' || finishReason === 'content_filter' ? finishReason : null;
-  if (finishReason === 'refusal') return hasRefusal ? 'stop' : 'content_filter';
   return finishReason ?? (hasToolCalls ? 'tool_calls' : 'stop');
 }
 
-function mapFinishReasonToAnthropicStopReason(value: string | null): string | null {
-  if (!value) return null;
+export function mapFinishReasonToAnthropicStopReason(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length === 0) return null;
   if (value === 'stop') return 'end_turn';
   if (value === 'length') return 'max_tokens';
   if (value === 'tool_calls' || value === 'function_call') return 'tool_use';
   if (value === 'content_filter') return 'refusal';
   return value;
-}
-
-/** Messages ends a refused answer with its own stop reason, which a refusal from another standard keeps. */
-export function anthropicStopReason(finishReason: string | null, refused: boolean): string | null {
-  const stopReason = mapFinishReasonToAnthropicStopReason(finishReason);
-  return refused && (stopReason === 'end_turn' || stopReason === null) ? 'refusal' : stopReason;
 }
 
 /**
@@ -1064,8 +1008,6 @@ export interface ChatStreamFinishInfo {
 
 export interface ChatStreamCallbacks {
   onText(delta: string): void;
-  /** The model's refusal, apart from its text. */
-  onRefusal(delta: string): void;
   onReasoning?(delta: string): void;
   onToolCallStart(index: number, id: string, name: string): void;
   onToolCallDelta(index: number, id: string, argumentsDelta: string): void;
@@ -1176,15 +1118,13 @@ export function createChatStreamParser(
           if (reasoningDelta.length > 0 || delta.reasoning_encrypted === true) onReasoningDelta(delta, reasoningDelta);
         }
 
-        const textDelta = typeof delta?.content === 'string' ? delta.content : '';
-        const refusalDelta = typeof delta?.refusal === 'string' ? delta.refusal : '';
+        // A refusal is the model's answer: it is carried as text, as a refusal in a whole response is.
+        const textDelta = (typeof delta?.content === 'string' ? delta.content : '')
+          + (typeof delta?.refusal === 'string' ? delta.refusal : '');
         const deltaToolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
-        if (textDelta.length > 0 || refusalDelta.length > 0 || deltaToolCalls.length > 0) flushHeldReasoning();
+        if (textDelta.length > 0 || deltaToolCalls.length > 0) flushHeldReasoning();
         if (textDelta.length > 0) {
           callbacks.onText(textDelta);
-        }
-        if (refusalDelta.length > 0) {
-          callbacks.onRefusal(refusalDelta);
         }
 
         for (const tcRaw of deltaToolCalls) {
