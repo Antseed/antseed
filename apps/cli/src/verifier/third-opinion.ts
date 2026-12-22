@@ -6,7 +6,8 @@ import { normalized } from './utils.js'
 
 /**
  * Never a third opinion: in one epoch a seller's service is judged by its model's assigned auditor
- * and, when that verdict is a DIFF, by one confirmer. Nobody else reports on it. The contract does not
+ * and, when that report needs a second one (a DIFF, or a SAME while an earlier DIFF is live), by one
+ * confirmer. Nobody else reports on it. The contract does not
  * enforce this (any approved auditor may report on any seller, and with `diffReplacementReports` at 1
  * one later SAME clears a DIFF two auditors agreed on), so the CLI does: a returning auditor whose
  * model a stand-in already audited, a second stand-in, a manual `verifier run <model>` on someone
@@ -90,13 +91,14 @@ export function otherOpinions(
 
 /**
  * Why a result must not be sent, or null when it may: no other opinion yet (the first look), or
- * exactly one other opinion that is a DIFF still waiting for its confirmation and this result is that
- * confirmation (`confirmsDiff`, set by `verifier run` for the sellers the planner gave this auditor).
+ * exactly one other opinion that still waits for its second report and this auditor is the one asked for it: a DIFF
+ * to confirm (`confirmsDiff`, set by `verifier run` for the sellers the planner gave this auditor), or a SAME that
+ * replaces a live DIFF only with a second one.
  */
 export function thirdOpinionReason(
   opinions: ReadonlyMap<string, OtherOpinion> | undefined,
   candidate: Pick<SubmissionCandidate, 'confirmsDiff'>,
-  /** True when this auditor is the rotation's current confirmer for the seller's waiting DIFF (`pendingConfirmations().mine`). */
+  /** True when this auditor is the rotation's current confirmer for the seller's waiting report (`pendingConfirmations().mine`). */
   myConfirmation = false,
 ): string | null {
   if (!opinions || opinions.size === 0) return null
@@ -114,6 +116,11 @@ export function thirdOpinionReason(
       }
       return `another auditor's DIFF waits for its confirmer (${describe(other)}); this result is not that confirmation, so it is not sent`
     }
+    if (other.reports < other.required) {
+      // Without the second report the seller keeps the live DIFF, and its penalty, until that expires.
+      if (myConfirmation) return null
+      return `another auditor's SAME waits for a second report before it replaces the seller's live DIFF (${describe(other)}); it is not this auditor's turn, so it is not sent`
+    }
     return `already judged this epoch (${describe(other)}); a seller gets one audit and, for a DIFF, one confirmation, never a second opinion on a SAME`
   }
   return `already has ${list.length} opinions this epoch (${list.map(describe).join(', ')}); never a third`
@@ -126,7 +133,7 @@ export function thirdOpinionReason(
 export function thirdOpinionFilter(input: {
   events: readonly ReportEvent[]
   auditor: string
-  /** `opinionKey`s of the waiting DIFFs whose current confirmer is this auditor (`pendingConfirmations().mine`). */
+  /** `opinionKey`s of the waiting reports whose current confirmer is this auditor (`pendingConfirmations().mine`). */
   myConfirmations?: ReadonlySet<string>
   /** Auditors revoked this epoch, whose reports are no opinion (see `otherOpinions`). */
   revoked?: ReadonlySet<string>

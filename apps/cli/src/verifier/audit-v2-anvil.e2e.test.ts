@@ -16,6 +16,8 @@ import {
   AUDITOR_ROLE, BILLING_CHECK, BILLING_VERDICT, KBF_V2_CHECK, VERIFIER_VERDICT, VerificationV2Suite, billingFlag, modelHash, serviceHash,
 } from '@antseed/node/payments'
 import { FIXTURE_CONFIG, referenceFixture, signedBilling, signedInputOverhead, writeSignedAuditRun, type FixtureAudit } from './model-audit-fixtures.test-support.js'
+import { loadConfig } from '../config/loader.js'
+import { loadRunConfirmations } from '../cli/commands/verifier/run.js'
 import { auditorRotationForModel } from './audit-assignment.js'
 import { configuredVerifierModels } from './model-config.js'
 import { readModuleReports } from './module-reports.js'
@@ -140,6 +142,7 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     const modules = (body: (world: ModulesWorld) => Promise<void>) => async (core: World) => body(await withModules(core))
     await scenario('verifier epoch record proves and stores the epoch\'s first block from its real headers', modules(boundaryScenario))
     await scenario('a billing FAULT from two auditors cuts seller and buyer and cancels the KBF bonus', modules(billingFaultScenario))
+    await scenario('after a billing FAULT, the next epoch\'s two CLEANs from assigned auditors make the seller neutral again', modules(billingReplacementScenario))
     await scenario('two keys with one payout address are one billing vote', modules(billingSharedPayoutScenario))
     await scenario('the billing rewards are claimed with the KBF ones, to the payout address', modules(billingRewardsScenario))
   } finally {
@@ -565,6 +568,58 @@ async function billingFaultScenario(world: ModulesWorld): Promise<void> {
   assert.deepEqual(await multipliersOf(world, honest.agentId), [10_200, 10_200, false])
   const { sellerPoints, buyerPoints } = await suite.registry.points(overbilling.wallet.address, 1_000_000n, 1_000_000n)
   assert.deepEqual([sellerPoints, buyerPoints], [900_000n, 900_000n], 'settlements carry it')
+}
+
+/**
+ * A seller with a live FAULT fixed its billing. In the next epoch the first CLEAN is 1 of 2 and changes nothing; the
+ * rotation's auditor plans the second, sends it, and the cut is gone. An auditor whose turn it is not sends nothing.
+ */
+async function billingReplacementScenario(world: ModulesWorld): Promise<void> {
+  const { suite, sellers, auditors, provider } = world
+  const [first] = auditors as [Auditor]
+  const seller = sellers[1]!
+  const reportedAt = await writeAudits(world, first, 'fault-1', [await billedAudit(first, seller, true)])
+  submit(world, first)
+  await warpTo(provider, reportedAt + CONFIRMATION_SECONDS + 60)
+  const second = await confirmerOf(world, auditors, seller, EPOCH, 'billing')
+  await writeAudits(world, second, 'fault-2', [await billedAudit(second, seller, true)])
+  submit(world, second)
+  assert.deepEqual(await multipliersOf(world, seller.agentId), [9_000, 9_000, true])
+
+  const epoch = EPOCH + 1n
+  await enterEpoch(world, epoch, 3_600)
+  await writeAudits(world, first, 'clean-1', [await billedAudit(first, seller)], epoch)
+  assert.match(submit(world, first).output, new RegExp(`agent ${seller.agentId}: CLEAN 1/2`))
+  const billingVerdict = async () => Number((await suite.billing!.serviceStatus(seller.agentId, serviceHash(MODEL))).verdict)
+  assert.equal(await billingVerdict(), BILLING_VERDICT.FAULT, 'one CLEAN does not clear a live FAULT')
+
+  const planned = async (auditor: Auditor) => {
+    const config = await loadConfig(auditor.configPath)
+    const targets = await loadRunConfirmations({
+      config, dataDir: auditor.dataDir, models: [MODEL], now: await chainTime(provider),
+      epochWindow: { epoch: epoch.toString(), startedAt: epochStart(epoch), endsAt: epochStart(epoch + 1n), source: 'onchain' },
+    })
+    return targets.get(MODEL)?.get(String(seller.agentId))?.waiting
+  }
+  const asked = await confirmerOf(world, auditors, seller, epoch, 'billing')
+  const other = auditors.find((auditor) => auditor !== first && auditor !== asked)!
+  assert.notEqual(asked, first)
+  assert.deepEqual(await planned(asked), [{ verdict: 'SAME', reports: 1, required: 2 }], 'the planner gives it the seller')
+  for (const auditor of [first, other]) assert.equal(await planned(auditor), undefined, 'nobody else pays for it')
+
+  const reports = async () => (await eventsOf(world, BILLING_MODEL_AUDITED, suite.addresses.billingAudits)).length
+  const before = await reports()
+  await writeAudits(world, other, 'clean-other', [await billedAudit(other, seller)], epoch)
+  submit(world, other)
+  assert.equal(await reports(), before, 'not its turn')
+  await writeAudits(world, asked, 'clean-2', [await billedAudit(asked, seller)], epoch)
+  submit(world, asked)
+  assert.equal(await billingVerdict(), BILLING_VERDICT.CLEAN)
+  assert.deepEqual(await multipliersOf(world, seller.agentId), [10_200, 10_200, false], 'the cut is gone; the +2% is its model SAME')
+  const { sellerPoints, buyerPoints } = await suite.registry.points(seller.wallet.address, 1_000_000n, 1_000_000n)
+  assert.deepEqual([sellerPoints, buyerPoints], [1_020_000n, 1_020_000n], 'settlements carry it')
+  submit(world, other)
+  assert.equal(await reports(), before + 1, 'never a third')
 }
 
 /** One operator's two keys flag the same seller: one billing vote. Another operator's FAULT is the second. */

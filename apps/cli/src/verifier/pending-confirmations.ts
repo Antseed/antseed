@@ -625,6 +625,23 @@ export function localResultAnswersConfirmation(
 }
 
 /**
+ * Whether this auditor's own first look answers a report that names no check to repeat: a SAME waiting for the second one
+ * that replaces a live DIFF, or an UNDETERMINED. Any finished one of the reported service does, also one that ended
+ * without a result, so the seller is not paid for again while it waits to be submitted. One this auditor already
+ * reported, in a round the contract no longer counts, does not (`finishedAt`, unset when it is not known).
+ */
+export function firstLookAnswersConfirmation(
+  target: Pick<ConfirmationTarget, 'service' | 'ownReportedAt'>,
+  cell: { action: string; result: { service: string } | null } | undefined,
+  finishedAt: number | undefined,
+): boolean {
+  if (cell?.action !== 'done') return false
+  if (!cell.result) return true
+  return normalized(cell.result.service) === normalized(target.service)
+    && (target.ownReportedAt === null || finishedAt === undefined || finishedAt > target.ownReportedAt)
+}
+
+/**
  * The confirmations a model's run must cover, by seller agent id: the service each waiting report
  * is for, among the model's configured service names. Only confirmations that are `mine`; a report
  * for a service name this CLI does not audit under the model cannot be confirmed by it.

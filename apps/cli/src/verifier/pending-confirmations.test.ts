@@ -25,6 +25,7 @@ import {
   verdictTallies,
   waitingReportBlocks,
   auditableConfirmation,
+  firstLookAnswersConfirmation,
   mergeConfirmationTargets,
   type ConfirmationTarget,
   type ReportEvent,
@@ -768,4 +769,16 @@ test('a seller both contracts wait for is confirmed once for both; on two servic
 
   // A seller only one contract waits for stays as it is.
   assert.deepEqual(mergeConfirmationTargets([new Map(), of(billing)]).get('model-a')!.get('5'), billing)
+})
+
+test('a finished first look answers a waiting SAME, so its seller is not paid for again before it is submitted', () => {
+  const target = { service: 'Model-A', ownReportedAt: null }
+  const done = { action: 'done', result: { service: 'model-a' } }
+  assert.equal(firstLookAnswersConfirmation(target, done, undefined), true)
+  assert.equal(firstLookAnswersConfirmation(target, { action: 'done', result: null }, undefined), true, 'its attempts are used up')
+  assert.equal(firstLookAnswersConfirmation(target, undefined, undefined), false, 'not audited yet')
+  assert.equal(firstLookAnswersConfirmation(target, { ...done, action: 'retry' }, undefined), false)
+  assert.equal(firstLookAnswersConfirmation(target, { ...done, result: { service: 'model-b' } }, undefined), false, 'another service')
+  assert.equal(firstLookAnswersConfirmation({ ...target, ownReportedAt: 100 }, done, 90), false, 'already reported, in an earlier round')
+  assert.equal(firstLookAnswersConfirmation({ ...target, ownReportedAt: 100 }, done, 110), true)
 })

@@ -294,6 +294,35 @@ test('billing: a recent FAULT holds nothing back, since only KBF V2 has a DIFF h
   assert.deepEqual(prepared.results.map((row) => row.verdict), [BILLING_VERDICT.CLEAN])
 })
 
+test('billing: a CLEAN that is 1 of 2 while a FAULT is live is completed by the auditor whose turn it is, and by nobody else', async () => {
+  const lastFault = { modelHash: modelHash(MODEL), verdict: BILLING_VERDICT.FAULT, epoch: EPOCH - 1n, faultFlags: 1, updatedAt: 1n }
+  const waiting = { ...report(FIRST, BILLING_VERDICT.CLEAN), required: 2 }
+  const { chain, suite } = billingChainOf({ events: [waiting], status: lastFault })
+  const original = audit()
+  const prepare = async (auditor: string, by = original) => prepareBilling({ suite, self: auditor, audit: by, ...await billingGuards(suite, auditor) })
+  const codes = async (auditor: string) => (await prepare(auditor)).dropped.map((row) => row.code)
+
+  const prepared = await prepare(SECOND)
+  assert.deepEqual([prepared.results.map((row) => row.verdict), prepared.dropped], [[BILLING_VERDICT.CLEAN], []], 'its turn')
+  assert.deepEqual(await codes(THIRD), ['third-opinion'], 'not its turn')
+  assert.deepEqual(await codes(FIRST), ['already-on-chain'], 'its own report')
+  const recheck = () => recheckBilling(suite, SECOND, prepared.audit!, { original, results: prepared.results, guards: () => billingGuards(suite, SECOND) })
+  assert.equal(await recheck(), null)
+
+  // Another auditor completed it meanwhile: the contract recorded the CLEAN and moved the round on.
+  chain.events = [waiting, { ...report(THIRD, BILLING_VERDICT.CLEAN), reports: 2, required: 2 }]
+  chain.round = 1n
+  chain.status = { ...lastFault, verdict: BILLING_VERDICT.CLEAN, epoch: EPOCH, faultFlags: 0 }
+  assert.match((await recheck())!, /never a third/)
+  // The owner cleared the FAULT: the CLEAN waits for nothing any more.
+  chain.events = [waiting]
+  assert.match((await recheck())!, /not this auditor's turn/)
+  // A CLEAN that counted at once is settled, whoever is asked for something else.
+  chain.round = 0n
+  chain.events = [report(FIRST, BILLING_VERDICT.CLEAN)]
+  assert.deepEqual(await codes(SECOND), ['third-opinion'])
+})
+
 test('billing: the last read before a send holds a row another auditor answered meanwhile', async () => {
   const { chain, suite } = billingChainOf()
   const original = audit()

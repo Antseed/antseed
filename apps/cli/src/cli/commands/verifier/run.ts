@@ -161,6 +161,7 @@ import {
 } from '../../../verifier/audit-checks.js'
 import {
   confirmationTargetsByModel,
+  firstLookAnswersConfirmation,
   describeTallies,
   dropSettledConfirmations,
   loadDisputedSellers,
@@ -1326,6 +1327,13 @@ export async function runVerifierRound(
           const finished = await auditFinishedAt(cell.result)
           if (finished !== null) reportCellFinishedAt.set(cell, finished)
         }
+        // The same for a first look that may have to be newer than this auditor's own report to answer a waiting one.
+        const firstLookFinishedAt = new Map<EpochCell, number>()
+        for (const cell of (epochState?.ordinaryCells ?? epochState?.cells)?.values() ?? []) {
+          const reported = [...confirmations.get(cell.model)?.values() ?? []].some((target) => !target.firstChecks && target.ownReportedAt !== null)
+          const finished = reported && cell.result ? await auditFinishedAt(cell.result) : null
+          if (finished !== null) firstLookFinishedAt.set(cell, finished)
+        }
         // A report's result whose evidence cannot be read is unusable, whatever the attempts.
         const unusableReportResult = (cell: EpochCell): boolean => (
           cell.confirmationReport !== undefined && cell.result !== null && !reportCellFinishedAt.has(cell)
@@ -1372,6 +1380,7 @@ export async function runVerifierRound(
           const confirmation = confirmationFor(model, peer)
           if (!confirmation) return undefined
           const cell = epochCellFor(model, peer)
+          if (!confirmation.firstChecks) return firstLookAnswersConfirmation(confirmation, cell, cell && firstLookFinishedAt.get(cell)) ? undefined : confirmation
           // A report whose attempts are used up without a result to send (failures, runtime skips) is finished: nothing
           // is sent for it, and the seller is not audited for it again.
           // Only the seller's own attempts finish it: the auditor's failures never do.
