@@ -1389,7 +1389,8 @@ function renderCanonicalContentToOpenAIResponses(content: CanonicalContentPart[]
       continue;
     }
     const url = imageUrlFromCanonicalPart(part);
-    if (url) rendered.push({ type: 'input_image', image_url: url, ...(part.detail ? { detail: part.detail } : {}) });
+    const detail = ['auto', 'low', 'high', 'original'].find((word) => word === part.detail);
+    if (url) rendered.push({ type: 'input_image', image_url: url, ...(detail ? { detail } : {}) });
   }
   return rendered;
 }

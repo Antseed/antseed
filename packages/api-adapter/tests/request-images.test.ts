@@ -58,6 +58,11 @@ describe('images in translated requests', () => {
     }
   });
 
+  it('keeps an image but leaves out a detail value the Responses API does not list', () => {
+    expect(translate(CHAT, RESPONSES, { messages: [user([chatImage(url, 'medium')])] }))
+      .toEqual([{ type: 'message', ...user([inputImage(url)]) }]);
+  });
+
   it('preserves text and images inside Responses tool results sent to Messages', () => {
     expect(translate(RESPONSES, MESSAGES, { input: responsesTools }, { toolResultImages: true }).at(-1)).toEqual(user([
       { type: 'tool_result', tool_use_id: 'c1', content: 'one\ntwo' },
