@@ -576,13 +576,21 @@ const isMediaProtocol = (protocol: string | null): boolean => protocol === 'open
  * from the body size (~4 bytes a token), output from the requested cap.
  * `protocol` is the API the request came in on.
  */
+/** Output tokens a request without a cap is expected to produce, for weighing its sellers. */
+const DEFAULT_ROUTE_OUTPUT_TOKENS = 400
+
+/** A request's input tokens, estimated from its body's size. */
+function estimateRouteInputTokens(body: Uint8Array): number {
+  return Math.round(body.length / 4)
+}
+
 function requestShape(request: SerializedHttpRequest, protocol: ServiceApiProtocol | null): RouteRequestShape {
   const fields = extractRequestBodyFields(request.headers, request.body)
   const cap = [fields?.['max_tokens'], fields?.['max_completion_tokens'], fields?.['max_output_tokens']]
     .find((value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0)
   return {
-    inputTokens: Math.round(request.body.length / 4),
-    outputTokens: Math.min(cap ?? 400, 2_000),
+    inputTokens: estimateRouteInputTokens(request.body),
+    outputTokens: Math.min(cap ?? DEFAULT_ROUTE_OUTPUT_TOKENS, 2_000),
     streamed: requestWantsStreaming(request.headers, request.body, fields),
     media: isMediaProtocol(protocol),
   }
@@ -4642,13 +4650,12 @@ export class BuyerProxy {
     }
     const freeOnly = isFreeOnlyPolicy(requestPolicy)
     const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, { preferFreeRoutes: freeOnly })
-    // The size comes from the made-up body either way; `requestProtocol` only filters the sellers.
-    const shape = requestShape(request, null)
     return this._planModelRoutes({
       modelPeers: candidatePeers,
       modelPlans: routePlanByPeerId,
       request,
-      shape: { ...shape, media, streamed: !media && shape.streamed },
+      // `requestProtocol` only filters the sellers: the request ranked is a streamed chat one, or a whole image.
+      shape: { inputTokens: estimateRouteInputTokens(request.body), outputTokens: DEFAULT_ROUTE_OUTPUT_TOKENS, streamed: !media, media },
       requestProtocol,
       requestedService: model,
       explicitProvider: null,

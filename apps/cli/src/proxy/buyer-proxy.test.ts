@@ -8853,12 +8853,14 @@ test('the route preview of an image-only model ranks its sellers on their image 
     ;(proxy as any)._recordSellerSuccess(other.peerId, 'gpt-5', { firstTokenMs: 5_000, outputTokens: 4_160, streamed: false, media: true })
   }
 
-  const preview = await (proxy as any)._routePreview('gpt-5', null)
+  const preview = await proxy['_routePreview']('gpt-5', null)
 
-  assert.deepEqual(preview.filter((c: any) => c.eligible).map((c: any) => c.peerId), [other.peerId, slow.peerId])
-  assert.equal(preview[0].selection.firstTokenMs, 5_000)
-  assert.equal(preview[0].selection.tokensPerSecond, null)
-  assert.deepEqual(preview[1].selection.reported, { requests: 300, successRate: 1, firstTokenMsP50: null, tokensPerSecondP50: null })
+  assert.deepEqual(preview.filter((c) => c.eligible).map((c) => c.peerId), [other.peerId, slow.peerId])
+  const [first, second] = preview
+  assert.ok(first?.selection && second?.selection)
+  assert.equal(first.selection.firstTokenMs, 5_000)
+  assert.equal(first.selection.tokensPerSecond, null)
+  assert.deepEqual(second.selection.reported, { requests: 300, successRate: 1, firstTokenMsP50: null, tokensPerSecondP50: null })
 })
 
 for (const [name, sellerStartAfterPayment] of [

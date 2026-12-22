@@ -474,7 +474,10 @@ export function networkSpeed(stats: Array<SellerHealthStats | null>, streamed = 
       const ms = observedFirstTokenMs(entry, streamed, media)
       return ms != null ? [ms] : []
     })) ?? DEFAULT_FIRST_TOKEN_MS,
-    tokensPerSecond: median(stats.flatMap((entry) => entry?.tokensPerSecond != null ? [entry.tokensPerSecond] : [])) ?? DEFAULT_TOKENS_PER_SECOND,
+    // Image and speech requests count no generation time, so they read no text speed.
+    tokensPerSecond: media
+      ? DEFAULT_TOKENS_PER_SECOND
+      : median(stats.flatMap((entry) => entry?.tokensPerSecond != null ? [entry.tokensPerSecond] : [])) ?? DEFAULT_TOKENS_PER_SECOND,
   }
 }
 
