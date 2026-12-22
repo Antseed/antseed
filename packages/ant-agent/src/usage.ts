@@ -110,23 +110,14 @@ export class LoopUsage {
     return payloads;
   }
 
-  /** Count the call that ends a loop with its end hidden from the buyer, and return the sum in an event made from its last report, without any tool call. */
-  finishHidden(requestBody: Uint8Array, response: SerializedHttpResponse): string {
-    const payloads = this.calls > 0 ? this.add(requestBody, response) : [];
-    const report = payloads.filter((payload) => usageHolder(payload) && !payload.message).pop();
-    if (!report || !this._sum) return '';
-    if (report.choices) report.choices = [];
-    if (isObject(report.response)) report.response = stripInternalToolCalls(report.response, this._format);
-    return `${report.type ? `event: ${String(report.type)}\n` : ''}data: ${withUsage(report, this._sum, this._format)}\n\n`;
-  }
-
-  /** Count the call that ends a loop, and put the sum in the end of its stream, held in `end`, or in the JSON `body` to return. */
+  /** Count the call that ends a loop, and put the sum in the end of its stream or in the JSON `body` to return. A stream returns what was forwarded. */
   finish(requestBody: Uint8Array, response: SerializedHttpResponse, end?: AnswerEnd, body = response.body): SerializedHttpResponse {
-    if (this.calls === 0) return { ...response, body };
-    this.add(requestBody, response);
-    end?.release(this._sum);
-    const json = this._sum && parseObject(decoder.decode(body));
-    return { ...response, body: usageHolder(json) ? encoder.encode(withUsage(json!, this._sum!, this._format)) : body };
+    const payloads = this.calls > 0 ? this.add(requestBody, response) : [];
+    const total = this.calls > 0 ? this._sum : undefined;
+    const json = parseObject(decoder.decode(body));
+    end?.release(json ? undefined : total, payloads);
+    if (json) return { ...response, body: total && usageHolder(json) ? encoder.encode(withUsage(json, total, this._format)) : body };
+    return { ...response, body: end?.sent.length ? Buffer.concat(end.sent) : body };
   }
 }
 
@@ -142,11 +133,18 @@ export class AnswerEnd {
     private readonly _callbacks: ProviderStreamCallbacks,
     private readonly _format: RequestFormat,
     private readonly _hold: boolean,
+    /** Everything forwarded so far, by every call of the loop. */
+    readonly sent: Uint8Array[],
   ) {}
+
+  private _send(chunk: SerializedHttpResponseChunk): void {
+    this.sent.push(chunk.data);
+    this._callbacks.onResponseChunk(chunk);
+  }
 
   event(event: string): void {
     const chunk = { requestId: this._requestId, data: encoder.encode(event), done: false };
-    if (!this._hold) return this.marker(chunk);
+    if (!this._hold) return this._send(chunk);
     const data = fields(event, 'data').join('\n');
     const payload = parseObject(data);
     const isLast = isEnd(payload, this._format);
@@ -154,26 +152,38 @@ export class AnswerEnd {
     const hasChoices = Array.isArray(payload?.choices) && payload.choices.length > 0;
     this._held.push({ chunk, payload, isReadable: Boolean(payload) || data === '' || data === '[DONE]' });
     // A choice that finishes is not the end: other choices may go on.
-    if (hasChoices ? !(isLast && reports) : !(isLast || reports || data === '[DONE]' || this._held.length > 1)) this.release();
+    if (!(hasChoices ? isLast && reports : isLast || reports || data === '[DONE]' || this._held.length > 1)) this.release();
   }
 
-  /** A chunk to send as it is. The end of the stream waits behind what is held. */
+  /** A chunk to send as it is. The end of the stream waits for the outcome of the call. */
   marker(chunk: SerializedHttpResponseChunk): void {
-    if (this._held.length > 0 && chunk.done) this._held.push({ chunk, isReadable: true });
-    else this._callbacks.onResponseChunk(chunk);
+    if (this._hold && chunk.done) this._held.push({ chunk, isReadable: true });
+    else this._send(chunk);
   }
 
-  /** Send what is held, with `total` in place of its last usage report, unless the data of a held event can't be read. */
-  release(total?: Tokens): void {
+  /**
+   * Send what is held, with `total` in place of its last usage report, unless held data can't be read. If that report
+   * was already sent or hidden, an event made from the last one in `payloads`, without any tool call, comes first.
+   */
+  release(total?: Tokens, payloads: Json[] = []): void {
     const held = this._held.splice(0);
-    const last = total && held.every(({ isReadable }) => isReadable) && held.filter(({ payload }) => usageHolder(payload)).pop();
-    if (last) {
-      // One data line takes the place of the event's data lines. Its other lines and its line endings stay.
-      const event = decoder.decode(last.chunk.data);
-      const first = event.search(/^data:/m);
-      const data = `data: ${withUsage(last.payload!, total, this._format)}`;
-      last.chunk.data = encoder.encode(event.replace(/^data:[^\r\n]*(\r\n|\r|\n)/gm, (_line, eol: string, at: number) => (at === first ? data + eol : '')));
+    const last = held.filter(({ payload }) => usageHolder(payload)).pop();
+    const report = payloads.filter((payload) => usageHolder(payload) && !payload.message).pop();
+    if (total && held.every(({ isReadable }) => isReadable)) {
+      if (last) {
+        // One data line takes the place of the event's data lines. Its other lines and its line endings stay.
+        const event = decoder.decode(last.chunk.data);
+        const first = event.search(/^data:/m);
+        const data = `data: ${withUsage(last.payload!, total, this._format)}`;
+        last.chunk.data = encoder.encode(event.replace(/^data:[^\r\n]*(\r\n|\r|\n)/gm, (_line, eol: string, at: number) => (at === first ? data + eol : '')));
+      } else if (report) {
+        const clean = stripInternalToolCalls(report, this._format);
+        if (clean.choices) clean.choices = [];
+        if (isObject(clean.response)) clean.response = stripInternalToolCalls(clean.response, this._format);
+        const data = `${clean.type ? `event: ${String(clean.type)}\n` : ''}data: ${withUsage(clean, total, this._format)}\n\n`;
+        this._send({ requestId: this._requestId, data: encoder.encode(data), done: false });
+      }
     }
-    for (const { chunk } of held) this._callbacks.onResponseChunk(chunk);
+    for (const { chunk } of held) this._send(chunk);
   }
 }

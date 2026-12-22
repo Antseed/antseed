@@ -79,7 +79,7 @@ describe('review probe: ant-agent seller billing', () => {
     });
 
     const received: Uint8Array[] = [];
-    await agent.handleRequestStream!({
+    const response = await agent.handleRequestStream!({
       requestId: 'req-1', method: 'POST', path: '/v1/messages', headers: {},
       body: encoder.encode(JSON.stringify({ model: 'claude', stream: true, messages: [{ role: 'user', content: 'help' }] })),
     }, {
@@ -91,6 +91,7 @@ describe('review probe: ant-agent seller billing', () => {
     const forwarded = Buffer.concat(received);
     expect(parseResponseUsage(forwarded)).toMatchObject({ inputTokens: 11_000, outputTokens: 340 });
     expect(cost(forwarded)).toBe(38_100n);
+    expect(cost(response.body)).toBe(38_100n);
   });
 
   it('an OpenAI chat stream with an internal tool turn costs every model call', async () => {
@@ -114,7 +115,7 @@ describe('review probe: ant-agent seller billing', () => {
       knowledge: [{ name: 'playbook', description: 'The playbook', content: 'x'.repeat(28_000) }],
     });
     const received: Uint8Array[] = [];
-    await agent.handleRequestStream!({
+    const response = await agent.handleRequestStream!({
       requestId: 'req-2', method: 'POST', path: '/v1/chat/completions', headers: {},
       body: encoder.encode(JSON.stringify({ model: 'claude', stream: true, messages: [{ role: 'user', content: 'help' }] })),
     }, {
@@ -122,6 +123,7 @@ describe('review probe: ant-agent seller billing', () => {
       onResponseChunk: (chunk) => { received.push(chunk.data); },
     });
     // Both model calls are billed: (2,000 + 9,000) * 3 + (40 + 300) * 15 = 38,100.
-    expect(cost(Buffer.concat(received))).toBe(38_100n);
+    expect(cost(Buffer.concat(received))).toBe(cost(response.body));
+    expect(cost(response.body)).toBe(38_100n);
   });
 });

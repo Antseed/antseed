@@ -290,6 +290,7 @@ export async function runAgentLoopStream(
   const format = detectRequestFormat(req.path);
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
   const usage = new LoopUsage(format);
+  const sent: Uint8Array[] = [];
   let headersSent = false;
   let messageStartSent = false;
 
@@ -309,7 +310,7 @@ export async function runAgentLoopStream(
     let streamResponse: SerializedHttpResponse;
     let suppressingChunks = false;
     const eventBuffer = createSseEventBuffer();
-    const end = new AnswerEnd(req.requestId, callbacks, format, usage.calls > 0);
+    const end = new AnswerEnd(req.requestId, callbacks, format, usage.calls > 0, sent);
     const forwardEvent = (event: string): void => {
       if (suppressingChunks) return;
       if (eventHasInternalToolCall(event, format)) {
@@ -378,16 +379,14 @@ export async function runAgentLoopStream(
 
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
+      const response = usage.finish(augReq.body, streamResponse, end);
       if (suppressingChunks) {
         // We suppressed chunks (detected internal tool call) but inspectResponse
         // resolved as done (e.g. mixed buyer+internal calls). Close the buyer's stream.
-        end.release();
-        const report = usage.finishHidden(augReq.body, streamResponse);
-        if (report) callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(report), done: false });
         callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
       }
       debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls)`);
-      return suppressingChunks ? streamResponse : usage.finish(augReq.body, streamResponse, end);
+      return response;
     }
     end.release();
     usage.add(augReq.body, streamResponse);
@@ -411,7 +410,7 @@ export async function runAgentLoopStream(
     body: encoder.encode(JSON.stringify({ ...body, stream: true })),
   };
   const finalEventBuffer = createSseEventBuffer();
-  const end = new AnswerEnd(req.requestId, callbacks, format, usage.calls > 0);
+  const end = new AnswerEnd(req.requestId, callbacks, format, usage.calls > 0, sent);
   const forwardFinalEvent = (event: string): void => {
     if (format === 'anthropic' && messageStartSent && eventHasMessageStart(event)) return;
     // Responses API: suppress response.created if we already sent one

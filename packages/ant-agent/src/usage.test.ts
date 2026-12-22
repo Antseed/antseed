@@ -162,8 +162,9 @@ describe('agent loop usage of a complete answer', () => {
   });
 
   it.each(['anthropic', 'chat', 'responses'] as const)('%s stream: the forwarded bytes cost every call', async (format) => {
-    const { received, text, ends } = await stream(scriptedProvider(STREAMS[format]), format);
+    const { received, text, ends, returned } = await stream(scriptedProvider(STREAMS[format]), format);
     expect(cost(received, format)).toBe(TOTAL_COST);
+    expect(decoder.decode(returned)).toBe(text);
     expect(text).toContain(ANSWER);
     expect(ends).toBe(1);
   });
@@ -316,6 +317,14 @@ describe('agent loop usage of a complete answer', () => {
     });
   });
 
+  it.each([['with', 5], ['without', 4]])('chat usage that comes before the finish chunk is totalled (%s [DONE])', async (_name, count) => {
+    const [role, content, finish, usage, done] = chatSse(true, CHAT).split(/(?<=\n\n)/);
+    const answer = [role, content, usage, finish, done].slice(0, count).join('');
+    const { received, ends } = await stream(scriptedProvider([chatSse(false, CHAT), answer]), 'chat');
+    expect(cost(received, 'chat')).toBe(CHAT_COST);
+    expect(ends).toBe(1);
+  });
+
   // The model calls one of the buyer's tools and one of the agent's in its last turn. The loop ends there, and hides
   // the stream from the agent's tool call on, so the end of the answer has to be told apart from it.
   const USAGE = { input_tokens: 1000, output_tokens: 20 };
@@ -345,6 +354,7 @@ describe('agent loop usage of a complete answer', () => {
     ...mixedItems.map((item, output_index): [string, unknown] => ['response.output_item.done', { type: 'response.output_item.done', output_index, item }]),
     ['response.completed', { type: 'response.completed', response: { id: 'resp_1', status: 'completed', output: mixedItems, usage: USAGE } }],
   ]);
+  const flatResponses = sse([['response.completed', { type: 'response.completed', id: 'resp_1', status: 'completed', output: mixedItems, usage: USAGE }]]);
 
   it.each<[name: string, format: Format, first: string, mixed: string]>([
     ['chat, usage before the tools', 'chat', chatSse(false, CHAT), mixedChat(true, 'before')],
@@ -352,11 +362,13 @@ describe('agent loop usage of a complete answer', () => {
     ['chat, usage at the end', 'chat', chatSse(false, CHAT), mixedChat(false, 'end')],
     ['messages', 'anthropic', anthropicSse(false, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 }), mixedMessages],
     ['responses', 'responses', responsesSse(false, USAGE), mixedResponses],
+    ['responses, output at the top level', 'responses', responsesSse(false, USAGE), flatResponses],
   ])('an answer that mixes a buyer tool with an agent tool costs every call and ends once (%s)', async (_name, format, first, mixed) => {
-    const { received, text, ends } = await stream(scriptedProvider([first, mixed], { chunkBytes: 37 }), format);
+    const { received, text, ends, returned } = await stream(scriptedProvider([first, mixed], { chunkBytes: 37 }), format);
     expect(cost(received, format)).toBe(CHAT_COST);
     expect(ends).toBe(1);
     expect(text).not.toContain('antseed_');
+    expect(decoder.decode(returned)).toBe(text);
     if (format !== 'chat') expect(text).toContain('buyer_tool');
   });
 });
