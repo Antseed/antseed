@@ -5636,6 +5636,8 @@ export class BuyerProxy {
       // answer) get one extra seller to compare against, not the whole list:
       // when every seller fails, the client gets that answer quickly.
       let comparisonUsed = false
+      // The error of a seller whose 2xx said it failed: the extra seller's empty buffered answer does not replace it.
+      let failedReply: DispatchFailure | null = null
       // A priced model with its own free allowance may still serve a buyer
       // without deposits: the seller answers 402 only when the allowance is out.
       const servesUnfunded = (candidate: (typeof candidates)[number]): boolean =>
@@ -5711,6 +5713,7 @@ export class BuyerProxy {
               freeOnly,
               routingConversationKey,
               extraAttempt: !comparisonUsed && index + 1 < candidates.length,
+              failedReply,
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
@@ -5751,6 +5754,11 @@ export class BuyerProxy {
           // Never retry a video on another seller: a create may already have
           // started (and been charged), and follow-ups only exist on one seller.
           if (nativeVideo) return result
+          if (result === failedReply) {
+            countFailures(null)
+            return result
+          }
+          if (result.emptyAnswer && result.statusCode >= 400) failedReply = result
           lastRetry = result
           if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
             const failure = classifyFailedAttempt(result)
@@ -6194,6 +6202,7 @@ export class BuyerProxy {
       freeOnly = false,
       routingConversationKey = null,
       extraAttempt = false,
+      failedReply = null,
       attemptTimeoutMs = null,
       teeBinding = null,
     }: {
@@ -6201,6 +6210,8 @@ export class BuyerProxy {
       freeOnly?: boolean
       routingConversationKey?: string | null
       extraAttempt?: boolean
+      /** Returned as it is, with nothing sent to the client, when this seller's buffered answer is empty. */
+      failedReply?: DispatchFailure | null
       /** Give up on this seller if it has not started answering by then, so the next one can be tried. */
       attemptTimeoutMs?: number | null
       /** Send only on the connection with this session hash (a required TEE attestation's). */
@@ -6287,7 +6298,7 @@ export class BuyerProxy {
           : response.statusCode < 300 && isEmptyAnswer(response.headers['content-type'], response.body)
       )
       // A 2xx that said it failed is an error for the client, but the seller may have charged for it:
-      // like any 2xx, only an empty one is asked of another seller, once.
+      // as before this change, only an empty 2xx is asked of another seller, once.
       const failedAnswer = adaptedNoAnswer !== undefined && response.statusCode >= 400
       // Only an automatically chosen seller's empty answer is retried or counted against it.
       const emptyAutoRoutedAnswer = recognizedEmptyAnswer && !pinned
@@ -6302,14 +6313,15 @@ export class BuyerProxy {
         // A failed answer's model_not_found must not lift the limit of one more seller.
         return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound: modelNotFound && !failedAnswer, emptyAnswer: retryEmptyAnswer }
       }
+      // A reply with no body is no answer for the client either; it is
+      // neither retried nor counted against the seller, as before.
+      const bodiless = !isVideo && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path)
+      if (failedReply && response.statusCode < 300 && (emptyAutoRoutedAnswer || bodiless)) return failedReply
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
       }
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
-      // A reply with no body is no answer for the client either; it is
-      // neither retried nor counted against the seller, as before.
-      const bodiless = !isVideo && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path)
       if (recognizedEmptyAnswer) return { done: true, outcome: 'empty' }
       return bodiless || untranslatedClientEmpty ? { done: true, outcome: 'incomplete-client-answer', reason: 'empty' } : { done: true, outcome: 'completed' }
     }
@@ -6435,7 +6447,7 @@ export class BuyerProxy {
     const prepareClientResponse = (
       upstream: SerializedHttpResponse,
       allowTranslation: boolean,
-    ): { response: SerializedHttpResponse; freeTierRefusal: SerializedHttpResponse | null; adaptedNoAnswer: boolean | undefined; untranslatedClientEmpty: boolean; modelNotFound: boolean } => {
+    ): { response: SerializedHttpResponse; peerHealthResponse: SerializedHttpResponse; freeTierRefusal: SerializedHttpResponse | null; adaptedNoAnswer: boolean | undefined; untranslatedClientEmpty: boolean; modelNotFound: boolean } => {
       // An error the seller sent as an event stream is read as the JSON error it stands for, in the
       // seller's protocol, before anything else reads it: the peer-fault check then sees its code
       // (a context_length_exceeded stays the client's to act on), and the client gets JSON, as from
@@ -6473,7 +6485,9 @@ export class BuyerProxy {
       if (prepared.statusCode === 402) {
         prepared = inject402PeerId(prepared, selectedPeer.peerId)
       }
-      return { response: prepared, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty, modelNotFound }
+      // A translated 2xx shows the seller is up, even when it said it failed.
+      const peerHealthResponse = adaptedNoAnswer === undefined ? prepared : upstream
+      return { response: prepared, peerHealthResponse, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty, modelNotFound }
     }
     const startTime = Date.now()
     const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs)
@@ -6586,7 +6600,7 @@ export class BuyerProxy {
 
         recordRouterUsage(this._modelRoutingClient, routingConversationKey, requestForPeer, response, selectedPeer, requestSignal)
 
-        const { response: responseForClient, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty, modelNotFound: sellerLacksModel } = prepareClientResponse(response, !streamed)
+        const { response: responseForClient, peerHealthResponse, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty, modelNotFound: sellerLacksModel } = prepareClientResponse(response, !streamed)
 
         const finishedAt = Date.now()
         if (!streamed) {
@@ -6674,8 +6688,7 @@ export class BuyerProxy {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
           this._recordPeerResponseHealth(
-            // A translated 2xx shows the seller is up, even when it said it failed.
-            selectedPeer.peerId, healthStatusFor(adaptedNoAnswer === undefined ? responseForClient : response), requestForPeer.path, { streamFailed: interruptionReason !== null },
+            selectedPeer.peerId, healthStatusFor(peerHealthResponse), requestForPeer.path, { streamFailed: interruptionReason !== null },
           )
         }
 
@@ -6739,7 +6752,7 @@ export class BuyerProxy {
         )) {
           await this._persistResourceRoutes().catch(error => console.error('[proxy] Accepted video route was not persisted:', error))
         }
-        const { response, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty, modelNotFound } = prepareClientResponse(upstreamResponse, true)
+        const { response, peerHealthResponse, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty, modelNotFound } = prepareClientResponse(upstreamResponse, true)
         const answeredAt = Date.now()
         const latencyMs = answeredAt - startTime
         this._markModelActivity()
@@ -6781,7 +6794,7 @@ export class BuyerProxy {
         if (responseFault === 'buyer') {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
-          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(adaptedNoAnswer === undefined ? response : upstreamResponse), requestForPeer.path)
+          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(peerHealthResponse), requestForPeer.path)
         }
 
         return finishBufferedResponse(response, {

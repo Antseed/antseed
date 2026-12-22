@@ -98,7 +98,6 @@ export function transformResponseWithOutcome(
   });
   const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
   const canonical: CanonicalLlmResponse = options.includeReasoning === true ? normalized : withoutReasoning;
-  const body = render(canonical);
   const noAnswer = response.statusCode < 300
     ? canonicalEndedWithoutAnswer(canonical)
     : undefined;
@@ -111,6 +110,7 @@ export function transformResponseWithOutcome(
     };
   }
 
+  const body = render(canonical);
   const rendered = options.streamRequested
     ? {
         headers: streamHeaders(response.headers),
@@ -148,8 +148,11 @@ function failedAnswerStatus({ code, type }: Record<string, unknown>): number {
   return REQUEST_ERRORS.has(code) || REQUEST_ERRORS.has(type) ? 400 : 502;
 }
 
-/** Codes and types of an error about the seller's own account, beside the words for its credit. */
-const SELLER_ACCOUNT_ERROR = /\b(?:invalid_api_key|authentication_error|permission_error|billing_error|credit_balance_exhausted|\w+_(?:spend|usage)_limit_exceeded)\b/i;
+/**
+ * An error about the seller's own account, beside the words for its credit: its code or type, or what
+ * upstreams say of a rejected key. "Unauthorized" counts only as a code, a type or a message's first word.
+ */
+const SELLER_ACCOUNT_ERROR = /\b(?:invalid_api_key|authentication_error|permission_error|billing_error|credit_balance_exhausted|\w+_(?:spend|usage)_limit_exceeded|(?:incorrect|invalid) (?:x-)?api[- ]key|invalid authentication)\b|^unauthorized\b/im;
 
 /**
  * The error of a body that says it failed, or null. Only the standard fields of an error: never the
@@ -160,10 +163,10 @@ function failedAnswerError(parsed: Record<string, unknown>, from: ServiceApiProt
   // A bare `{"code":...,"message":...}` sent in place of an answer.
   const flat = isNonEmptyString(parsed.code) && isNonEmptyString(parsed.message)
     && !['choices', 'output', 'content'].some((field) => field in parsed);
-  const { code, type, param, ...error } = errorObjectOf(parsed, null) ?? (failed || flat ? parsed : {});
-  if (!failed && ![code, type, error.message].some(isNonEmptyString)) return null;
-  const message = isNonEmptyString(error.message) ? error.message : extractErrorMessage(parsed);
-  const text = [code, type, message].filter(isNonEmptyString).join(' ');
+  const { code, type, param, message: rawMessage } = frameErrorOf(parsed, null) ?? (failed || flat ? parsed : {});
+  if (!failed && ![code, type, rawMessage].some(isNonEmptyString)) return null;
+  const message = isNonEmptyString(rawMessage) ? rawMessage : extractErrorMessage(parsed);
+  const text = [code, type, message].filter(isNonEmptyString).join('\n');
   if (SELLER_ACCOUNT_ERROR.test(text) || mentionsUpstreamCreditExhaustion(text)) {
     return { type: 'upstream_unavailable', code: 'upstream_unavailable', message: 'The service is unavailable on this seller right now' };
   }

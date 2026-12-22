@@ -186,10 +186,12 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
     // The seller's own fault, though OpenAI types it as a request error: another seller can answer.
     [{ code: 'model_not_found', type: 'invalid_request_error' }, 502],
     [{ code: 'some_new_code' }, 502],
+    // Words an error about the request may use too.
+    [{ type: 'invalid_request_error', message: 'Tool "lookup" made an unauthorized call: invalid api_key argument.' }, 400],
   ])('gives the error %j the status %i', (error, status) => {
-    const { response: result, errorCode } = translate('openai-responses', 'openai-chat-completions', { status: 'failed', error: { ...error, message: 'No.' }, output: [] });
+    const { response: result, errorCode } = translate('openai-responses', 'openai-chat-completions', { status: 'failed', error: { message: 'No.', ...error }, output: [] });
     expect(result.statusCode).toBe(status);
-    expect(jsonOf(result).error).toMatchObject({ ...error, message: 'No.' });
+    expect(jsonOf(result).error).toMatchObject({ message: 'No.', ...error });
     expect(errorCode).toBe((error as { code?: string }).code);
   });
 
@@ -226,6 +228,10 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
     { type: 'permission_error', message: 'example-org may not use this model.' },
     { type: 'billing_error', message: 'example-org has not paid.' },
     { type: 'invalid_request_error', message: 'Your credit balance is too low to access the API.' },
+    { message: 'Incorrect API key provided: example-key.' },
+    { message: 'invalid x-api-key example-key' },
+    { type: 'invalid_request_error', message: 'Invalid Authentication for example-key' },
+    { message: 'Unauthorized: example-key was refused' },
   ])('hides an error about the seller\'s own account: %j', (error) => {
     const message = 'The service is unavailable on this seller right now';
     const chat = translate('openai-responses', 'openai-chat-completions', { status: 'failed', error: { ...error, param: 'example-param' }, output: [] }).response;
