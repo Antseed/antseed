@@ -157,7 +157,7 @@ export interface FirstFlag {
 
 /**
  * The filter `prepareModelAudits` takes (`sameCheck`): one decision or null per candidate. Null for a result
- * that answers no waiting DIFF (a first look), and for an UNDETERMINED; third opinions are left out before
+ * that answers no waiting DIFF and was not made as a confirmation (a first look); third opinions are left out before
  * this runs (`third-opinion.ts`).
  */
 export function sameCheckFilter(input: {
@@ -176,7 +176,7 @@ export function sameCheckFilter(input: {
       return { kind: 'exclude', code: 'diff-names-no-check', reason: 'a DIFF that names no check that flagged it is not valid evidence, so it is not sent' }
     }
     const reports = waiting.get(opinionKey(candidate.agentId, candidate.serviceHash, modelHash)) ?? []
-    if (reports.length === 0) return null
+    if (reports.length === 0) return notWaiting(candidate)
     let round: number
     try {
       // The contract's round now: a revocation moves it on without an event for the service.
@@ -185,7 +185,7 @@ export function sameCheckFilter(input: {
       return { kind: 'hold', reason: holdReason(error) }
     }
     const live = reports.filter((report) => report.round === round)
-    if (live.length === 0) return null
+    if (live.length === 0) return notWaiting(candidate)
     const own = candidate.peerId === undefined ? null : peerAddress(candidate.peerId)
     const settled = await Promise.allSettled(live.map(async (report) => {
       const first = await readFirst(report, candidate.agentId, candidate.serviceHash)
@@ -223,6 +223,15 @@ export function sameCheckFilter(input: {
     }
     return { kind: 'hold', reason: holdReason(failed[0]!.error) }
   }))
+}
+
+/**
+ * No DIFF waits for this result. A first look is judged as one (null). A confirmation was judged on the checks it repeats
+ * alone, so once its report no longer waits (its round was reset, or it was settled) it is no first verdict either.
+ */
+function notWaiting(candidate: SameCheckCandidate): SameCheckDecision | null {
+  if (!candidate.confirming) return null
+  return { kind: 'exclude', code: 'confirms-another-report', reason: 'the DIFF this audit was made to confirm no longer waits; it is not sent as a first look, and the seller is audited again' }
 }
 
 /** A seller address as hex without a prefix, in lower case; null when it is not one. */

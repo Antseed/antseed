@@ -68,7 +68,7 @@ export function retireWaitingReports(
  * - drops waiting votes from signers that cannot act under the current auditor registry (`revoked`);
  * - preserves settled verdicts (`reports >= required`) whose signer is absent/revoked under the current
  *   registry whenever that same-epoch verdict is still recorded on-chain (e.g. a SAME recorded before
- *   an auditor-registry swap), while dropping ones that were cleared on-chain.
+ *   an auditor-registry swap), while dropping ones that were cleared or replaced on-chain.
  */
 export async function resolveOpinionEvents(input: {
   events: readonly ReportEvent[]
@@ -101,7 +101,7 @@ export async function resolveOpinionEvents(input: {
     if (
       status.epoch === input.epoch
       && normalized(status.modelHash) === normalized(event.modelHash)
-      && (status.verdict === VERIFIER_VERDICT.SAME || status.verdict === VERIFIER_VERDICT.DIFF)
+      && status.verdict === event.verdict
     ) {
       kept.push(event)
     }

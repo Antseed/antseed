@@ -391,3 +391,41 @@ test('a role revocation of an unrelated auditor retires an approved auditor\'s w
   assert.deepEqual(freshSubmit.dropped, [], 'submit accepts a fresh audit in the new round')
   assert.deepEqual(freshSubmit.results.map((row) => row.verdict), [VERIFIER_VERDICT.SAME])
 })
+
+test('a confirmation whose waiting DIFF was retired never goes out as a first look', async () => {
+  const waiting = report(FIRST, VERIFIER_VERDICT.DIFF)
+  // Made to repeat FIRST's questions, which passed here; the randomness check flagged by itself. A confirmation keeps only
+  // the checks it repeats, so this projects to SAME, which as a first look it would not be.
+  const confirmation = audit()
+  const [row] = confirmation.evidence.results
+  row!.confirming = { checks: ['kbf'], reportedAt: 1 }
+  const read = confirmation.readings![resultTimeKey(7n, SERVICE)]!
+  read.confirming = ['kbf']
+  read.readings.push({ check: 'flips', subject: 'model', outcome: 'flag' })
+  const at = { blockNumber: waiting.blockNumber + 1, logIndex: 0, transactionHash: '0x' + 'ab'.repeat(32) }
+  const retired = {
+    'the registry was swapped': { events: [waiting], round: 1n, registrySwaps: [{ auditorRegistry: getAddress('0x' + '77'.repeat(20)), ...at }] },
+    'its auditor was revoked': { events: [waiting], round: 1n, removed: new Set([FIRST]), roleEvents: [{ auditor: FIRST, roleMask: 0, revocationNonce: 1n, ...at }] },
+    'only the round moved on': { events: [waiting], round: 1n },
+  }
+  for (const [name, chain] of Object.entries(retired)) {
+    const { suite } = chainOf(chain)
+    const { sameCheck } = await guardsOf(suite, SECOND)
+    const prepared = await prepareKbfV2({ suite, self: SECOND, audit: confirmation, sameCheck })
+    assert.deepEqual([prepared.audit, prepared.dropped.map((entry) => entry.code)], [null, ['confirms-another-report']], name)
+    // A real first look of the same seller still goes out.
+    const first = await prepareKbfV2({ suite, self: SECOND, audit: audit(), sameCheck })
+    assert.deepEqual(first.results.map((result) => result.verdict), [VERIFIER_VERDICT.SAME], name)
+  }
+})
+
+test('a revoked auditor\'s SAME that a DIFF replaced on chain is no opinion any more, so the other check gets its confirmer', async () => {
+  const { suite } = chainOf({
+    events: [report(FIRST, VERIFIER_VERDICT.SAME), report(SECOND, VERIFIER_VERDICT.DIFF, 2)],
+    removed: new Set([FIRST]),
+    status: { modelHash: modelHash(MODEL), verdict: VERIFIER_VERDICT.DIFF, epoch: EPOCH, validUntilEpoch: EPOCH + 2n, updatedAt: 100n, diffChecks: 1 },
+  })
+  const reports = await readModuleReports(v2ReportSource(suite, EPOCH), { epoch: EPOCH, epochStartedAt: 0, now: NOW, auditor: THIRD, auditedModels: [MODEL] })
+  assert.deepEqual(reports.opinionEvents!.map((event) => event.auditor), [SECOND])
+  assert.deepEqual(reports.pending.map((entry) => entry.mine), [true])
+})
