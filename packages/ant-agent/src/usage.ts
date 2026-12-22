@@ -129,13 +129,13 @@ export class LoopUsage {
     if (estimated || (usage.inputTokens <= 0 && usage.outputTokens <= 0)) return undefined;
     // The parts of a billed count are in the report it comes from. Messages itemises cache writes, billed as fresh input.
     const reportsOf = (count: 'inputTokens' | 'outputTokens'): Json[] => payloads.map((payload) => usageHolder(payload)?.usage).filter(isObject)
-      .filter((each) => extractUsage({ usage: each })[count] === usage[count]);
-    const written = Math.min(usage.freshInputTokens, Math.max(0, Number.parseInt(String(reportsOf('inputTokens').pop()?.cache_creation_input_tokens), 10) || 0));
+      .filter((each) => each.estimated !== true && extractUsage({ usage: each })[count] === usage[count]);
+    const [inputs, outputs] = [reportsOf('inputTokens'), reportsOf('outputTokens')];
+    // Billing falls back to the upstream's own estimates. They are no usage to add up.
+    if (inputs.length === 0 || outputs.length === 0) return undefined;
+    const written = Math.min(usage.freshInputTokens, Math.max(0, Number.parseInt(String(inputs.pop()?.cache_creation_input_tokens), 10) || 0));
     const [details, count] = REASONING[this._format];
-    // As in billing, an estimate counts only when nothing else is reported.
-    const outputs = reportsOf('outputTokens');
-    const real = outputs.filter((each) => each.estimated !== true);
-    const reasoning = Math.floor((real.length > 0 ? real : outputs).map((each) => (each[details] as Json | undefined)?.[count])
+    const reasoning = Math.floor(outputs.map((each) => (each[details] as Json | undefined)?.[count])
       .filter((each): each is number => typeof each === 'number' && each >= 0).pop() ?? NaN);
     this._sum = { fresh: sum.fresh + usage.freshInputTokens, written: sum.written + written, cached: sum.cached + usage.cachedInputTokens, output: sum.output + usage.outputTokens, reasoning: sum.reasoning + reasoning };
     return payloads.filter((payload) => (this._format === 'openai-responses' ? isEnd(payload, this._format) : usageHolder(payload))).pop();

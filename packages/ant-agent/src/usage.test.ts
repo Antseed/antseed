@@ -206,14 +206,6 @@ describe('agent loop usage of a complete answer', () => {
   const CHAT_COST = 2 * (1000 * 3 + 20 * 15);
   const EARLY = { prompt_tokens: 50_000, completion_tokens: 1, estimated: true };
 
-  it.each([
-    ['estimate the tool call replaced', EARLY],
-    ['final report of the first call', CHAT],
-  ])('an early %s does not set the price when the last call only estimates', async (_name, early) => {
-    const { received } = await stream(scriptedProvider([chatSse(false, CHAT, early), chatSse(true, { ...CHAT, estimated: true })]), 'chat');
-    expect(cost(received, 'chat')).toBe(CHAT_COST);
-  });
-
   it('a final report replaces the early estimate of its call', async () => {
     const { received } = await stream(scriptedProvider([chatSse(false, CHAT, EARLY), chatSse(true, CHAT, EARLY)]), 'chat');
     expect(cost(received, 'chat')).toBe(CHAT_COST);
@@ -222,10 +214,10 @@ describe('agent loop usage of a complete answer', () => {
   const withoutFinish = (body: string) => body.replace(/data: [^\n]*"finish_reason":"stop"[^\n]*\n\n/, '');
 
   it.each([
-    ['an early estimate and a last call that only estimates', EARLY, { ...CHAT, estimated: true }],
-    ['real reports', null, CHAT],
-  ])('a chat answer that ends with [DONE] alone costs every call: %s', async (_name, early, last) => {
-    const calls = [chatSse(false, CHAT, early), withoutFinish(chatSse(true, last))];
+    ['an early estimate', EARLY],
+    ['real reports', null],
+  ])('a chat answer that ends with [DONE] alone costs every call: %s', async (_name, early) => {
+    const calls = [chatSse(false, CHAT, early), withoutFinish(chatSse(true, CHAT))];
     for (const maxIterations of [5, 1]) {
       const { received, text, ends } = await stream(scriptedProvider(calls), 'chat', maxIterations);
       expect(cost(received, 'chat')).toBe(CHAT_COST);
@@ -609,6 +601,8 @@ describe('agent loop usage of an irregular loop', () => {
   const oneUsage = `"usage":${JSON.stringify(chatUsage)}`;
   const chatCall = chatSse(false, chatUsage);
   const chatAnswer = chatSse(true, chatUsage);
+  const estimate = { ...chatUsage, prompt_tokens: 50_000, estimated: true };
+  const estimatedAnswer = chatSse(true, { ...chatUsage, estimated: true });
   const chatEnd = chatAnswer.replace('data: [DONE]\n\n', '');
   const responsesCall = responsesSse(false, usage);
   const messagesCall = anthropicSse(false, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 });
@@ -621,6 +615,9 @@ describe('agent loop usage of an irregular loop', () => {
     ['the answer reports empty usage (responses)', 'responses', [responsesCall, responsesSse(true, {})], 0],
     ['a tool round reports no usage (responses)', 'responses', [responsesCall, responsesSse(false, {}), responsesSse(true, usage)], 3300],
     ['a tool round reports no usage (messages)', 'anthropic', [messagesCall, anthropicSse(false, {}, {}), messagesAnswer], 3300],
+    ['a tool round only estimates', 'chat', [chatSse(false, estimate), chatAnswer], 3300],
+    ['the answer only estimates, after a visible estimate', 'chat', [chatSse(false, chatUsage, estimate), estimatedAnswer], 50_000 * 3 + 20 * 15],
+    ['the answer only estimates, after a visible real report', 'chat', [chatSse(false, chatUsage, chatUsage), estimatedAnswer], 3300],
     ['the answer is cut inside its usage event', 'chat', [chatCall, chatEnd.replace(/\n$/, '')], 3300],
     ['a tool round is cut inside its usage event', 'chat', [chatCall.replace(/\n\ndata: \[DONE\]\n\n$/, '\n'), chatAnswer], 3300],
     ['the finish reason is a number', 'chat', [chatCall, chatEnd.replace('"finish_reason":"stop"', '"finish_reason":1')], 3300],
