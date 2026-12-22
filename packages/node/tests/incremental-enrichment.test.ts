@@ -277,6 +277,21 @@ describe('AntseedNode incremental discovery enrichment', () => {
     expect(cache.size).toBeLessThan(4_096);
   });
 
+  it.each([true, false])('keeps a seller read in this pass when the full cache is pruned (agent id: %s)', async (registered) => {
+    const node = new AntseedNode({ role: 'buyer' }) as any;
+    const address = 'a'.repeat(40);
+    node._trustSignalsClient = trustClient(async (sellers) => new Map(registered ? sellers.map((seller) => [seller, signals()]) : []));
+    await node._enrichPeersWithOnChainStats([makePeer(address)]);
+    const cache = node._onChainStatsCache;
+    // The seller is the oldest entry, and its read has expired.
+    cache.get(address).fetchedAt -= ON_CHAIN_STATS_TTL_MS;
+    for (let i = 0; cache.size < 4_095; i += 1) cache.set(`other-${i}`, { signals: signals(), fetchedAt: Date.now(), sellerContract: null });
+    await node._enrichPeersWithOnChainStats([makePeer(address), makePeer('b'.repeat(40))]);
+    expect(cache.size).toBe(4_095);
+    expect(cache.has(address)).toBe(true);
+    expect(cache.has('other-0')).toBe(false);
+  });
+
   it('zeroes the score of a proven wash trader', async () => {
     const node = new AntseedNode({ role: 'buyer' });
     const peer = makePeer();

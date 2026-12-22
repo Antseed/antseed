@@ -1649,6 +1649,8 @@ export class AntseedNode extends EventEmitter {
     const fetchedAt = Date.now();
     for (const { peer: p, address } of stale) {
       const read = signals.get(address);
+      // A new read moves to the end of the map: pruning drops the oldest insertions first.
+      if (read || unregistered.has(address)) this._onChainStatsCache.delete(p.peerId);
       if (read) {
         this._onChainStatsCache.set(p.peerId, { signals: read, fetchedAt, sellerContract: sellerContractOf(p) });
         applyTrustSignals(p, read, fetchedAt);

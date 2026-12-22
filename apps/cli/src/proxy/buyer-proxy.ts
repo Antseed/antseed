@@ -3243,6 +3243,11 @@ export class BuyerProxy {
       if (peer.discoveryAddress === undefined) delete mergedPeer.discoveryAddress
       // A new announcement without a seller contract retires the old one: payments must not go through it.
       if (announced && !announced.sellerContract) delete mergedPeer.metadata?.sellerContract
+      // The same for identity claims, with the check results that went with them.
+      if (announced && !announced.verifications) {
+        delete mergedPeer.metadata?.verifications
+        delete mergedPeer.verificationResults
+      }
       if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) {
         mergedPeer.lastReachedAt = prev.lastReachedAt
       }
@@ -3253,7 +3258,7 @@ export class BuyerProxy {
       // A confirmed "no agent id" clears the score. After a restart the node may not have checked the seller's
       // identity again yet: the saved evidence still counts, as long as the seller still announces its claims.
       const cleared = 'onChainReputationScore' in peer && peer.onChainReputationScore === undefined
-        && (!announced || announced.verifications !== undefined)
+        && mergedPeer.metadata?.verifications !== undefined
       const trust = cleared || (penalized && peer.trust) ? computeTrustScore(mergedPeer, now) : null
       if (trust) Object.assign(mergedPeer, { trust, onChainReputationScore: trust.score })
       return mergedPeer

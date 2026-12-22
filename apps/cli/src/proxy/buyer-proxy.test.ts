@@ -6092,7 +6092,7 @@ async function firstRequestAfterRestart(saved: Record<string, unknown>, scanned:
   assert.equal(proxy._cachedPeers.length, 1)
   await invokeProxy(proxy, makeProxyRequest({ headers: pinned ? { 'x-antseed-pin-peer': seller.peerId } : {}, body: { model: 'gpt-4o', messages: [] } }))
   const state = proxy._peersStatePatch().discoveredPeers.find((peer: { peerId: string }) => peer.peerId === seller.peerId)
-  return { sentTo: sent.map((peer) => peer.peerId), sent, state }
+  return { sentTo: sent.map((peer) => peer.peerId), sent, state, proxy }
 }
 
 test('the first request after a restart ranks a seller by its saved score when the chain does not answer', async () => {
@@ -6108,7 +6108,7 @@ test('the first request after a restart applies a live DIFF penalty to a seller 
   assert.deepEqual((await firstRequestAfterRestart(penalized, noAgentId, 1)).sentTo, [])
 })
 
-test('after a restart, a seller without an agent id is scored on its saved identity until the identity check has run again', async () => {
+test('after a restart, a seller without an agent id is scored on its saved identity until the identity check has run again', async (t) => {
   const now = Date.now()
   const verifications = { github: [{ username: 'portfolio' }] }
   const saved = { ...verifiedIdentity(now), verifications, onChainAgentId: 7, onChainChannelCount: 20, onChainTotalVolumeUsdcMicros: 100_000_000,
@@ -6138,10 +6138,33 @@ test('after a restart, a seller without an agent id is scored on its saved ident
   assert.deepEqual(penalized.sentTo, [])
   assert.equal(penalized.state.onChainReputationScore, 0)
 
-  // Evidence that no longer counts: the seller dropped its claims, or the check is too old.
-  assert.equal((await firstRequestAfterRestart(saved, await scan({}), 1)).state.onChainReputationScore, null)
+  // Evidence that no longer counts: the check is too old, or the seller dropped its claims.
   const expired = { ...saved, ...verifiedIdentity(now - 8 * 86_400_000) }
   assert.equal((await firstRequestAfterRestart(expired, await scan({ verifications }), 1)).state.onChainReputationScore, null)
+
+  // Dropped claims stay dropped when the cached seller is merged again, and when an older announcement still has them.
+  const other = makePeer('b', ['openai'])
+  const late = await scan({ verifications, timestamp: now - 1 })
+  for (const again of ['an empty scan', 'a pinned lookup of another seller', 'a late older announcement']) {
+    await t.test(`dropped claims stay dropped after ${again}`, async () => {
+      const { proxy, sent } = await firstRequestAfterRestart(saved, await scan({}), 1)
+      if (again === 'an empty scan') {
+        proxy._node.discoverPeers = async () => []
+        proxy._cacheLastUpdatedAtMs = 0
+      } else if (again === 'a pinned lookup of another seller') {
+        proxy._node.discoverPeers = async () => [makePeer('c', ['openai'])]
+        proxy._node.findPeer = async () => other
+        await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': other.peerId }, body: { model: 'gpt-4o', messages: [] } }))
+        assert.ok(proxy._cachedPeers.some((peer: PeerInfo) => peer.peerId === other.peerId))
+      } else {
+        proxy._replacePeers([{ ...proxy._cachedPeers[0], ...late }])
+      }
+      await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-4o', messages: [] } }))
+      assert.ok(!sent.some((peer) => peer.peerId === 'a'.repeat(40)))
+      const state = proxy._peersStatePatch().discoveredPeers.find((peer: { peerId: string }) => peer.peerId === 'a'.repeat(40))
+      assert.deepEqual([state.onChainReputationScore, state.trust, state.verifications, state.verificationResults], [null, null, null, null])
+    })
+  }
 })
 
 for (const pinned of [false, true]) {
