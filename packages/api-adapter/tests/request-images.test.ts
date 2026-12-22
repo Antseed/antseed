@@ -6,10 +6,10 @@ const CHAT = 'openai-chat-completions';
 const RESPONSES = 'openai-responses';
 const MESSAGES = 'anthropic-messages';
 
-function translate(from: ServiceApiProtocol, to: ServiceApiProtocol, body: unknown, toolResultImages?: boolean): unknown[] {
+function translate(from: ServiceApiProtocol, to: ServiceApiProtocol, body: unknown, options: { toolResultImages?: boolean } = { toolResultImages: true }): unknown[] {
   const result = transformRequest(
     { requestId: 'req-images', method: 'POST', path: '/', headers: {}, body: new TextEncoder().encode(JSON.stringify(body)) },
-    { from, to, toolResultImages },
+    { from, to, ...options },
   );
   const translated = JSON.parse(new TextDecoder().decode(result!.request.body));
   return translated.input ?? translated.messages;
@@ -88,7 +88,7 @@ describe('images in translated requests', () => {
     ]);
   });
 
-  it('keeps only the text of tool results for ranking and for a target that takes no images', () => {
+  it('keeps only the text of tool results for ranking and unless the caller asks for the images', () => {
     const textOnly = [
       { role: 'tool', tool_call_id: 'c1', content: 'one\ntwo' },
       { role: 'tool', tool_call_id: 'c2', content: 'second' },
@@ -96,6 +96,8 @@ describe('images in translated requests', () => {
     ];
     const ranked = renderRequestBodyAsOpenAIChat(RESPONSES, { input: responsesTools })!.messages as unknown[];
     expect(ranked.slice(1)).toEqual(textOnly);
-    expect(translate(RESPONSES, CHAT, { input: responsesTools }, false).slice(1)).toEqual(textOnly);
+    for (const options of [{}, { toolResultImages: false }]) {
+      expect(translate(RESPONSES, CHAT, { input: responsesTools }, options).slice(1)).toEqual(textOnly);
+    }
   });
 });

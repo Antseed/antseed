@@ -103,8 +103,8 @@ export type CanonicalInputItem =
     reasoning?: string;
   }
   | { type: 'function_call'; id: string; name: string; arguments: Record<string, unknown> | string; reasoning?: string }
-  /** `output` is the result's text; `parts` is its whole content in order, set only when it holds an image. */
-  | { type: 'function_call_output'; callId: string; output: string; parts?: CanonicalContentPart[] };
+  /** `output` is the result's text, or its ordered parts when it holds an image. */
+  | { type: 'function_call_output'; callId: string; output: string | CanonicalContentPart[] };
 
 export type CanonicalCacheControlTtl = '5m' | '1h';
 
@@ -220,7 +220,7 @@ function toolParameters(parameters: unknown): Record<string, unknown> {
 export function withoutToolResultImages(request: CanonicalLlmRequest): CanonicalLlmRequest {
   return {
     ...request,
-    input: request.input.map((item) => (item.type === 'function_call_output' && item.parts ? { ...item, parts: undefined } : item)),
+    input: request.input.map((item) => (item.type === 'function_call_output' ? { ...item, output: textFromCanonicalContent(item.output) } : item)),
   };
 }
 
@@ -270,10 +270,6 @@ export function renderCanonicalRequestToOpenAIChatBody(
     });
   }
 
-  // A Chat Completions tool message takes text only, so the images of a run of tool results follow the
-  // whole run in one user message, each named by its result's position in the run.
-  let toolResultImages: CanonicalContentPart[] = [];
-  let toolResultNumber = 0;
   for (const [index, item] of request.input.entries()) {
     if (item.type === 'message') {
       const isBreakpoint = breakpointInputIndices?.has(index) ?? false;
@@ -329,20 +325,20 @@ export function renderCanonicalRequestToOpenAIChatBody(
       // No marker here: this message's content is '' or null, and an empty text part is invalid.
       continue;
     }
-    const toolMessage: Record<string, unknown> = { role: 'tool', tool_call_id: item.callId, content: item.output };
+    const toolMessage: Record<string, unknown> = { role: 'tool', tool_call_id: item.callId, content: textFromCanonicalContent(item.output) };
     messages.push(toolMessage);
     markIfBreakpoint(toolMessage, index);
-    toolResultNumber += 1;
-    if (item.parts) {
-      toolResultImages.push(
-        { type: 'text', text: `Images from tool result ${toolResultNumber}:` },
-        ...item.parts.filter((part) => part.type === 'image'),
-      );
-    }
+    // A Chat Completions tool message takes text only, so the images of a run of tool results follow the
+    // whole run in one user message, each named by its result's position in the run.
     if (request.input[index + 1]?.type === 'function_call_output') continue;
-    if (toolResultImages.length > 0) messages.push({ role: 'user', content: renderCanonicalContentToOpenAIChat(toolResultImages) });
-    toolResultImages = [];
-    toolResultNumber = 0;
+    let start = index;
+    while (request.input[start - 1]?.type === 'function_call_output') start -= 1;
+    const images = request.input.slice(start, index + 1).flatMap((result, position): CanonicalContentPart[] => (
+      result.type === 'function_call_output' && typeof result.output !== 'string'
+        ? [{ type: 'text', text: `Images from tool result ${position + 1}:` }, ...result.output.filter((part) => part.type === 'image')]
+        : []
+    ));
+    if (images.length > 0) messages.push({ role: 'user', content: renderCanonicalContentToOpenAIChat(images) });
   }
 
   const body: Record<string, unknown> = {
@@ -415,7 +411,7 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
     input.push({
       type: 'function_call_output',
       call_id: responseFunctionCallId(item.callId),
-      output: item.parts ? renderCanonicalContentToOpenAIResponses(item.parts, 'user') : item.output,
+      output: typeof item.output === 'string' ? item.output : renderCanonicalContentToOpenAIResponses(item.output, 'user'),
     });
   }
 
@@ -627,7 +623,7 @@ function resolveCacheBreakpoints(request: CanonicalLlmRequest): CanonicalCacheBr
 
   const instructionsLength = request.instructions?.length ?? 0;
   const inputLength = request.input.reduce((total, item) => (
-    total + (item.type === 'message' ? textFromCanonicalContent(item.content).length : item.type === 'function_call_output' ? item.output.length : 0)
+    total + (item.type === 'message' ? textFromCanonicalContent(item.content).length : item.type === 'function_call_output' ? textFromCanonicalContent(item.output).length : 0)
   ), 0);
   if (instructionsLength + inputLength < MIN_SYNTHESIZED_CACHE_CHARS) {
     return { instructions: false, tools: false, inputIndices: [] };
@@ -677,7 +673,7 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
       appendBlock('user', {
         type: 'tool_result',
         tool_use_id: item.callId,
-        content: item.parts ? renderCanonicalContentToAnthropic(item.parts) : item.output,
+        content: typeof item.output === 'string' ? item.output : renderCanonicalContentToAnthropic(item.output),
       });
     }
     if (breakpoints.inputIndices.includes(index)) {
@@ -909,7 +905,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
         request.input.push({
           type: 'function_call_output',
           callId: typeof msg.call_id === 'string' ? msg.call_id : '',
-          ...toolResultContent(canonicalContentFromOpenAI(msg.output, 'responses')),
+          output: toolResultOutput(canonicalContentFromOpenAI(msg.output, 'responses')),
         });
         continue;
       }
@@ -1338,7 +1334,8 @@ function isAssistantMessageWithToolCalls(value: unknown): value is Record<string
   return isAssistantMessage(value) && Array.isArray(value.tool_calls);
 }
 
-function textFromCanonicalContent(content: CanonicalContentPart[]): string {
+function textFromCanonicalContent(content: string | CanonicalContentPart[]): string {
+  if (typeof content === 'string') return content;
   return content
     .filter((part): part is Extract<CanonicalContentPart, { type: 'text' }> => part.type === 'text')
     .map((part) => part.text)
@@ -1455,9 +1452,8 @@ function canonicalContentFromAnthropicToolResult(content: unknown): CanonicalCon
   });
 }
 
-function toolResultContent(content: CanonicalContentPart[]): { output: string; parts?: CanonicalContentPart[] } {
-  const hasImage = content.some((part) => part.type === 'image' && carriesContent(part));
-  return { output: textFromCanonicalContent(content), ...(hasImage ? { parts: content } : {}) };
+function toolResultOutput(content: CanonicalContentPart[]): string | CanonicalContentPart[] {
+  return content.some((part) => part.type === 'image' && carriesContent(part)) ? content : textFromCanonicalContent(content);
 }
 
 function canonicalImageFromAnthropicSource(source: unknown): CanonicalContentPart | undefined {
@@ -1653,7 +1649,7 @@ function appendAnthropicContentBlocks(
       const callId = typeof block.tool_use_id === 'string' ? block.tool_use_id : '';
       if (callId.length > 0) {
         appendItem(
-          { type: 'function_call_output', callId, ...toolResultContent(canonicalContentFromAnthropicToolResult(block.content)) },
+          { type: 'function_call_output', callId, output: toolResultOutput(canonicalContentFromAnthropicToolResult(block.content)) },
           anthropicCacheControlOf(block),
         );
       }

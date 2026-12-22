@@ -9924,9 +9924,10 @@ test('a translated tool-result image follows the routed service, not one whose i
 })
 
 test('a translated tool-result image reaches only a seller that announces image input', async () => {
-  for (const [inputs, imageSent] of [[['text', 'image'], true], [['text'], false], [undefined, false]] as const) {
+  // The last one is what a malformed peer cache can hold.
+  for (const [inputs, imageSent] of [[['text', 'image'], true], [['text'], false], [undefined, false], [{ image: true }, false]] as const) {
     const peer = chatOnlySeller('c')
-    if (inputs) peer.providerServiceCapabilities = { openai: { services: { 'example-model': { inputs: [...inputs] } } } }
+    if (inputs) peer.providerServiceCapabilities = { openai: { services: { 'example-model': { inputs: inputs as unknown as 'image'[] } } } }
     const sent = await bytesSentToPeer(peer, TOOL_IMAGE_BODY, '/v1/messages')
     assert.ok(sent.includes('Captured.'), sent)
     assert.equal(sent.includes('aW1hZ2U='), imageSent, `inputs ${JSON.stringify(inputs)}: ${sent}`)

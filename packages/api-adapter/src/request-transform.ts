@@ -50,8 +50,8 @@ export interface ServiceApiRequestTransformOptions {
    */
   chatCacheControl?: boolean;
   /**
-   * On by default. When translating, `false` keeps only the text of tool results, for a target not known to
-   * take images: one it rejects would fail this request and every later one that repeats the history.
+   * Off by default: a translated request keeps only the text of tool results. Set it for a target known to take
+   * images: one it rejects would fail this request and every later one that repeats the history.
    */
   toolResultImages?: boolean;
 }
@@ -130,7 +130,7 @@ export function transformRequest(
     ? normalized
     : { ...normalized, stream: streamRequested };
   const transformedBody = render(
-    options.toolResultImages === false ? withoutToolResultImages(requestForRender) : requestForRender,
+    options.toolResultImages === true ? requestForRender : withoutToolResultImages(requestForRender),
     options,
   );
   const transformedHeaders = headersForTargetProtocol(request.headers, options.to);
