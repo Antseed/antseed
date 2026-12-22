@@ -786,8 +786,8 @@ auditor's report and a changed verdict are always sent; a report is sent again
 only when an auditor revocation stopped it counting, or when the audit is newer
 than a DIFF change that started a new report round. Re-running is safe: a ledger under
 `<evidenceDir>/submissions/<run-id>/` records each model, a retry after a failed
-transaction re-sends the same evidence, and models already recorded on-chain are
-skipped. A seller service's SAME or DIFF verdict counts
+transaction checks the results again and re-sends the same evidence unless one
+of them dropped out, and models already recorded on-chain are skipped. A seller service's SAME or DIFF verdict counts
 through the next epoch and then drops out on its own. One report records a SAME;
 a DIFF needs two auditors that flag the same check. An UNDETERMINED needs one
 report: it clears a SAME and its bonus, but never a DIFF that still counts.

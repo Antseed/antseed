@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { Interface, type AbstractProvider } from 'ethers';
 import { AntseedNode } from '../src/node.js';
+import { VerificationCutoverSignalsClient } from '../src/payments/evm/verification-cutover-signals-client.js';
+import { VerificationSignalsClient } from '../src/payments/evm/verification-signals-client.js';
 import { VerificationV2SignalsClient } from '../src/payments/evm/verification-v2-signals-client.js';
 import { MULTICALL3_ADDRESS, MULTICALL3_AGGREGATE3 } from '../src/payments/evm/multicall.js';
 import type { VerificationV2Addresses } from '../src/payments/chain-config.js';
@@ -257,6 +259,8 @@ describe('AntseedNode verification signals', () => {
   async function withNode(
     verification: {
       verificationV2?: VerificationV2Addresses;
+      verificationContractAddress?: string;
+      verificationPointsPolicyAddress?: string;
       usageAccountingAddress?: string;
       pointsPolicyRegistryAddress?: string;
       readProvider?: AbstractProvider;
@@ -281,6 +285,41 @@ describe('AntseedNode verification signals', () => {
 
   it('reads no verification without the V2 addresses', async () => {
     await withNode({}, async (node) => { expect(node._verificationSignalsClient).toBeNull(); });
+  });
+
+  it('with V1 and V2 but no points policy registry, finds it through usage accounting and reads V1 until the cutover', async () => {
+    const { provider, chain } = fakeProvider();
+    const v1Policy = address('b2');
+    const registered = chain.registeredByRegistry[POINTS_POLICY_REGISTRY.toLowerCase()]!.add(v1Policy);
+    const both = { verificationV2: ADDRESSES, verificationContractAddress: address('b1'), readProvider: provider };
+    await withNode({ ...both, verificationPointsPolicyAddress: v1Policy, usageAccountingAddress: USAGE_ACCOUNTING }, async (node) => {
+      const client = node._verificationSignalsClient;
+      expect(client).toBeInstanceOf(VerificationCutoverSignalsClient);
+      const v1 = vi.spyOn(client._v1, 'readServiceVerdicts').mockResolvedValue(new Map());
+      const v2 = vi.spyOn(client._v2, 'readServiceVerdicts').mockResolvedValue(new Map());
+      await client.readServiceVerdicts([{ agentId: 7, services: ['model-a'] }]);
+      expect([v1.mock.calls.length, v2.mock.calls.length]).toEqual([1, 0]);
+      registered.delete(v1Policy);
+      await client.readServiceVerdicts([{ agentId: 7, services: ['model-a'] }]);
+      expect([v1.mock.calls.length, v2.mock.calls.length]).toEqual([1, 1]);
+      // Usage accounting that cannot be read says nothing, so the node keeps its last good answer.
+      chain.revert.add('pointsPolicy');
+      await expect(client.readServiceVerdicts([{ agentId: 7, services: ['model-a'] }])).rejects.toThrow(/pointsPolicy read failed/);
+    });
+    // Nothing to check the cutover with: V1 stays, with a warning that names what is missing.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await withNode({ ...both, usageAccountingAddress: USAGE_ACCOUNTING }, async (node) => {
+        expect(node._verificationSignalsClient).toBeInstanceOf(VerificationSignalsClient);
+      });
+      await withNode({ ...both, verificationPointsPolicyAddress: v1Policy }, async (node) => {
+        expect(node._verificationSignalsClient).toBeInstanceOf(VerificationSignalsClient);
+      });
+      expect(warn.mock.calls.map(([line]) => String(line)).filter((line) => /reading V1/.test(line)))
+        .toEqual([expect.stringMatching(/verificationPointsPolicyAddress/), expect.stringMatching(/usageAccountingAddress/)]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('marks a peer from a V2 read, invalidates detached/replaced/warm caches, and expires stale multipliers independently', async () => {

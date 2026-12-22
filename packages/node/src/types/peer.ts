@@ -30,9 +30,9 @@ import type { TrustBreakdown } from '../reputation/trust-score.js';
 
 /** A seller agent's live status on the verification contracts, every service counted, advertised or not. */
 export interface OnChainVerificationStatus {
-  /** Services with a live SAME verdict. */
+  /** V1: services with a live SAME. V2: distinct models with a live SAME, so two services of one model count once. */
   sameCount: number;
-  /** Services with a live DIFF verdict. */
+  /** Services with a live DIFF verdict, on both versions. */
   diffCount: number;
   /** The verification registry's multiplier on the seller's points, in bps (10,000 = unchanged). */
   sellerMultiplierBps: number;
