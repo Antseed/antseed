@@ -12,6 +12,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Sellers and buyers (`@antseed/buyer-core`, through `@antseed/node`, the CLI and the web SDK): one stale receipt check no longer makes a mined transaction count as dropped or replaced, which could fail a seller's channel reserve or close that had landed on chain. It now takes two such checks in a row, about 4 seconds apart, so a real drop is reported about 12 seconds after sending instead of 8.
 - Buyer proxy (`@antseed/api-adapter`, `@antseed/cli`): a request translated for a seller of another API keeps its JSON output format, strict tools and one-tool-call-at-a-time setting (a Messages schema OpenAI's strict mode would refuse is sent as not strict). JSON mode without a schema (`json_object`) has no Anthropic Messages equivalent, so offers that speak only Messages are not used for it, by automatic routing, a routing service or a pinned seller, and the answer is a 400 error, not plain text, when no other offer is left.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
