@@ -1080,7 +1080,12 @@ export class GatewayServer {
           const upstreamStatus = upstreamRes.statusCode ?? 502
           // A sold request is paid for: a 402 here is about the gateway's credits, not its client's.
           const status = request.payment && upstreamStatus === 402 ? 503 : upstreamStatus
-          if (request.payment && status >= 400) request.payment.owed = true
+          if (request.payment && status >= 400) {
+            request.payment.owed = true
+            // An error costs nothing, so one payment must not fill the limits by failing again and again. But a seller
+            // that gave an empty answer before may be paid, so its charge is counted first.
+            void this._options.refreshSpendFeed().then(() => this._options.accounting.release(tag), () => {})
+          }
           const buyerRequestId = firstHeader(upstreamRes.headers['x-antseed-request-id']) || null
           sellerPeerId = firstHeader(upstreamRes.headers['x-antseed-peer-id']).slice(0, 200) || null
           servedModel = firstHeader(upstreamRes.headers['x-antseed-service']).slice(0, 200) || null

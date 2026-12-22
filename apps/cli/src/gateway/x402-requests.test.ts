@@ -458,7 +458,7 @@ test('a request that can cost more than its price is refused before it is paid',
 })
 
 test('a request holds budget only once it is paid, and is not sold without room for it', async (t) => {
-  const { store, key, secret, logged, settled, spendFeed, ask, holdBack } = await sell(t)
+  const { store, key, secret, answers, logged, settled, spendFeed, ask, holdBack } = await sell(t)
   const askWithKey = () => ask(null, {}, { authorization: `Bearer ${secret}` })
   const refusedUnpaid = async (payment: string) => {
     const { status, error, receipt } = await ask(payment)
@@ -485,8 +485,15 @@ test('a request holds budget only once it is paid, and is not sold without room 
   assert.deepEqual([status, error.code, receipt], [503, 'sold_out', receiptOf('tx-1')])
   await refusedUnpaid('tx-2')
 
-  // Room for one more.
+  // Room for one more. An error leaves none of it held, once what another seller charged before is counted.
   store.updateWorkspace(key.workspaceId, { limits: { daily: 600_000 } })
+  const { buyer } = answers
+  answers.buyer = (res) => json(res, 502, { error: { code: 'model_not_found' } })
+  spendFeed.refreshed = new Promise((resolve) => { refresh = resolve })
+  assert.equal((await ask('tx-1')).status, 502)
+  assert.equal((await askWithKey()).error.code, 'spend_limit_reached')
+  refresh()
+  answers.buyer = buyer
   const forwarded = holdBack('buyer')
   const again = ask('tx-1')
   const answer = await forwarded
