@@ -9,6 +9,16 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - CLI buyer: an image generation or edit (`/v1/images/*`) is no longer abandoned by the adaptive attempt timeout when another seller is available. It waits for the normal request timeout, as video generation already did, so a slow image is not generated a second time by the next seller while the first seller still pays its upstream for it.
+### Changed
+
+- Stake-backed usage policy (contracts): the commitment window is now an owner setting, `commitmentEpochs` (`setCommitmentEpochs`), instead of a fixed 10 epochs. It starts at 10, must stay below the seller pools' max lock, and a change applies to the next settlement. Migration M005 now also requires `STAKE_BACKED_COMMITMENT_EPOCHS` and sets it when it differs from 10. The policy is not deployed yet, so nothing on chain changes.
+
+### Fixed
+
+- Telemetry: buyers started by Antseed Desktop's local gateway now report `buyer_host: desktop`, not `gateway`.
+- Sellers (`@antseed/node`, CLI): a seller settles and closes idle channels it reloaded after a restart. The idle settle (10 minutes) and idle close (12 hours) timers were kept only for buyers that had sent a request since the seller started, so a channel whose buyer never came back after a restart stayed open on-chain with the buyer's reservation locked, and work delivered shortly before the restart was never settled. The seller now also judges idleness from each stored channel's last payment activity, at startup and every minute, so the timeouts hold across restarts; a channel with nothing left to collect is closed at the amount already settled. On its first start with this version, a seller settles and closes its whole backlog of old idle channels, one transaction per channel, and pays the gas; startup doesn't wait for it. Fixes #1509.
+- Sellers and buyers (`@antseed/buyer-core`, through `@antseed/node`, the CLI and the web SDK): one stale receipt check no longer makes a mined transaction count as dropped or replaced, which could fail a seller's channel reserve or close that had landed on chain. It now takes two such checks in a row, about 4 seconds apart, so a real drop is reported about 12 seconds after sending instead of 8.
+- Buyer proxy (CLI, desktop, gateway): remembers the seller, pin and router choice of up to 10,000 chats, up from 50, so a busy buyer is less likely to move a chat to another seller between turns and miss its prompt cache. The 7-day idle limit is unchanged, and `/_antseed/conversations` still lists the 50 most recent chats.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 

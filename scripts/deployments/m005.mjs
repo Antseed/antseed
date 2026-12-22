@@ -14,12 +14,12 @@ import { clearPlan } from './runtime/plan.mjs';
 
 /**
  * M005 — AIP-7 stake-backed usage policy. Deploys `AntseedStakeBackedUsagePolicy` and sets its
- * rate and buyer share. It does not register the policy: the points policy registry owner appends
+ * rate, buyer share and commitment window. It does not register the policy: the points policy registry owner appends
  * it as the last modifier separately, and until then no points change.
  */
 export const RELEASE = '005-stake-backed-usage';
-export const POLICY_NOTE = 'M005 deploys the AIP-7 stake-backed usage policy and sets pointsPerAnts and '
-  + 'buyerBpsAboveCap. It does not register the policy in the points policy registry; the registry owner '
+export const POLICY_NOTE = 'M005 deploys the AIP-7 stake-backed usage policy and sets pointsPerAnts, '
+  + 'buyerBpsAboveCap and commitmentEpochs. It does not register the policy in the points policy registry; the registry owner '
   + 'appends it as the last modifier separately, so no points change until then.';
 const ZERO = '0x0000000000000000000000000000000000000000';
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
@@ -63,6 +63,16 @@ export function parseBuyerBpsAboveCap(value) {
   return parsed;
 }
 
+/** Epochs of lock stake must have beyond to count. Required; the script checks it is below the max lock. */
+export function parseCommitmentEpochs(value) {
+  const text = String(value ?? '').trim();
+  const parsed = Number(text);
+  if (!/^\d+$/.test(text) || !Number.isSafeInteger(parsed)) {
+    throw new Error('STAKE_BACKED_COMMITMENT_EPOCHS must be a non-negative integer');
+  }
+  return parsed;
+}
+
 export function validateBaseline(canonical) {
   for (const name of ['usageAccounting', 'pointsPolicyRegistry']) {
     if (!ADDRESS.test(canonical.contracts?.[name]?.address ?? '')) throw new Error(`M005 missing ${name}`);
@@ -85,6 +95,7 @@ export function recordErrors(record) {
   }
   try { parsePointsPerAnts(config.pointsPerAnts); } catch (error) { errors.push(error.message); }
   try { parseBuyerBpsAboveCap(config.buyerBpsAboveCap); } catch (error) { errors.push(error.message); }
+  try { parseCommitmentEpochs(config.commitmentEpochs); } catch (error) { errors.push(error.message); }
   if (!Number.isSafeInteger(config.deploymentNonce) || config.deploymentNonce < 0) errors.push('M005 invalid nonce');
   return errors;
 }
@@ -109,7 +120,8 @@ async function collectReceipts(context, checkpoint) {
 
 function settingsApplied(rpcUrl, checkpoint) {
   return numberValue(call(rpcUrl, checkpoint.policyAddress, 'pointsPerAnts()(uint256)')) === checkpoint.pointsPerAnts
-    && numberValue(call(rpcUrl, checkpoint.policyAddress, 'buyerBpsAboveCap()(uint256)')) === checkpoint.buyerBpsAboveCap;
+    && numberValue(call(rpcUrl, checkpoint.policyAddress, 'buyerBpsAboveCap()(uint256)')) === checkpoint.buyerBpsAboveCap
+    && numberValue(call(rpcUrl, checkpoint.policyAddress, 'commitmentEpochs()(uint256)')) === checkpoint.commitmentEpochs;
 }
 
 /**
@@ -146,6 +158,7 @@ async function resolveCheckpoint(context) {
       ...expected, owner, deploymentNonce, policyAddress,
       pointsPerAnts: parsePointsPerAnts(process.env.STAKE_BACKED_POINTS_PER_ANTS),
       buyerBpsAboveCap: parseBuyerBpsAboveCap(process.env.STAKE_BACKED_BUYER_BPS_ABOVE_CAP),
+      commitmentEpochs: parseCommitmentEpochs(process.env.STAKE_BACKED_COMMITMENT_EPOCHS),
       sourceCommit: sourceCommit(), contracts: {}, transactions: [],
     };
   } else {
@@ -160,6 +173,10 @@ async function resolveCheckpoint(context) {
     if (process.env.STAKE_BACKED_BUYER_BPS_ABOVE_CAP !== undefined
       && parseBuyerBpsAboveCap(process.env.STAKE_BACKED_BUYER_BPS_ABOVE_CAP) !== checkpoint.buyerBpsAboveCap) {
       throw new Error('M005 buyerBpsAboveCap differs from the original deployment; change it on the policy instead');
+    }
+    if (process.env.STAKE_BACKED_COMMITMENT_EPOCHS !== undefined
+      && parseCommitmentEpochs(process.env.STAKE_BACKED_COMMITMENT_EPOCHS) !== checkpoint.commitmentEpochs) {
+      throw new Error('M005 commitmentEpochs differs from the original deployment; change it on the policy instead');
     }
     checkpoint = await collectReceipts(context, checkpoint);
   }
@@ -249,6 +266,7 @@ const deployPhase = {
         },
         [`${KEY}.pointsPerAnts`]: { before: '0', after: String(checkpoint.pointsPerAnts) },
         [`${KEY}.buyerBpsAboveCap`]: { before: '0', after: String(checkpoint.buyerBpsAboveCap) },
+        [`${KEY}.commitmentEpochs`]: { before: '10', after: String(checkpoint.commitmentEpochs) },
         'pointsPolicyRegistry.policies': { before: 'unchanged', after: 'unchanged (append the policy last, manually)' },
       },
     };
@@ -300,6 +318,7 @@ export const migration = {
       STAKE_BACKED_DEPLOYMENT_NONCE: String(checkpoint.deploymentNonce),
       STAKE_BACKED_POINTS_PER_ANTS: String(checkpoint.pointsPerAnts),
       STAKE_BACKED_BUYER_BPS_ABOVE_CAP: String(checkpoint.buyerBpsAboveCap),
+      STAKE_BACKED_COMMITMENT_EPOCHS: String(checkpoint.commitmentEpochs),
       ...(context.forkTest ? { FOUNDRY_BROADCAST: path.join(context.receiptDirectory, 'broadcast') } : {}),
     };
   },
@@ -321,6 +340,7 @@ export const migration = {
       const overrides = { signers: { stakeBackedOwner: `unlocked:${owner}` } };
       const rehearsalEnv = {
         STAKE_BACKED_OWNER: owner, STAKE_BACKED_POINTS_PER_ANTS: '45000', STAKE_BACKED_BUYER_BPS_ABOVE_CAP: '1000',
+        STAKE_BACKED_COMMITMENT_EPOCHS: '10',
       };
       const names = Object.keys(rehearsalEnv);
       const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
