@@ -917,7 +917,9 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
       const content = canonicalContentFromOpenAIResponses(msg.content);
       // Non-message items (reasoning, web_search_call, ...) carry no renderable
       // text — dropping them avoids injecting empty user messages mid-history.
-      if (type !== 'message' && textFromCanonicalContent(content).length === 0) continue;
+      // A user turn holding only an image is a message too.
+      const userImage = role === 'user' && content.some(carriesContent);
+      if (type !== 'message' && !userImage && textFromCanonicalContent(content).length === 0) continue;
       const phase = role === 'assistant' ? normalizeResponseMessagePhase(msg.phase) : undefined;
       const turnReasoning = reasoning.take();
       request.input.push({ type: 'message', role, content, ...(phase ? { phase } : {}), ...(role === 'assistant' ? turnReasoning : {}) });
@@ -1656,6 +1658,8 @@ function normalizeAnthropicTools(
   for (const toolRaw of toolsRaw) {
     if (!toolRaw || typeof toolRaw !== 'object' || Array.isArray(toolRaw)) continue;
     const tool = toolRaw as Record<string, unknown>;
+    // Any other type is Anthropic's own tool, which no client function stands in for.
+    if (tool.type != null && tool.type !== 'custom') continue;
     if (typeof tool.name !== 'string' || tool.name.length === 0) continue;
     const entry: CanonicalFunctionTool = {
       name: tool.name,

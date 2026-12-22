@@ -96,6 +96,8 @@ export interface RoutePlanOptions {
   preferFreeRoutes?: boolean
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
+  /** Skip routes that translate the request, which would lose something it asks for (`untranslatableField`). */
+  nativeOnly?: boolean
 }
 
 export function getExplicitProviderOverride(request: SerializedHttpRequest): string | null {
@@ -282,6 +284,7 @@ export function findFailingServiceRoutes(
   requestedService: string,
   explicitProvider: string | null,
   requiredParameters: readonly string[],
+  nativeOnly = false,
 ): Array<{ peerId: string; serviceId: string; health: ServiceHealth }> {
   const routes: Array<{ peerId: string; serviceId: string; health: ServiceHealth }> = []
   for (const peer of peers) {
@@ -289,7 +292,7 @@ export function findFailingServiceRoutes(
     // parameters must not hide a capable one that is failing.
     const providers = explicitProvider ? [explicitProvider] : [...new Set(peer.providers.map((provider) => provider.trim().toLowerCase()))]
     for (const provider of providers) {
-      const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, provider, { serviceFilterMode: 'lenient' })
+      const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, provider, { serviceFilterMode: 'lenient', nativeOnly })
       if (!plan?.serviceId) continue
       const health = providerServiceHealthFor(peer.providerServiceHealth, plan.provider, plan.serviceId)
       if (!isServiceHealthFailing(health)) continue
@@ -322,12 +325,13 @@ function selectProviderByProtocol(
   candidates: string[],
   requestProtocol: ServiceApiProtocol,
   getSupportedProtocols: (provider: string) => ServiceApiProtocol[],
+  nativeOnly: boolean,
 ): PeerProtocolRoutePlan | null {
   let transformedFallback: PeerProtocolRoutePlan | null = null
   for (const provider of candidates) {
     const supportedProtocols = getSupportedProtocols(provider)
     const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols)
-    if (!selection) {
+    if (!selection || (nativeOnly && selection.requiresTransform)) {
       continue
     }
     if (!selection.requiresTransform) {
@@ -435,6 +439,7 @@ function selectAdvertisedServiceByProtocol(
   voice: unknown,
   preferFreeRoutes: boolean,
   requiredParameters: readonly string[],
+  nativeOnly: boolean,
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
@@ -455,7 +460,7 @@ function selectAdvertisedServiceByProtocol(
         supportedProtocols = [offer.protocol]
       }
       const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols)
-      if (!selection) continue
+      if (!selection || (nativeOnly && selection.requiresTransform)) continue
       compatible.push({
         offer,
         plan: { provider, selection, serviceId: offer.serviceId },
@@ -499,7 +504,7 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [] } = options
+  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [], nativeOnly = false } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -565,6 +570,7 @@ export function resolvePeerRoutePlan(
         voice,
         preferFreeRoutes,
         requiredParameters,
+        nativeOnly,
       )
       if (exactPlan) return exactPlan
     }
@@ -581,6 +587,7 @@ export function resolvePeerRoutePlan(
     candidates,
     requestProtocol,
     (provider) => getPeerProviderProtocols(peer, provider, requestedService, serviceFilterMode),
+    nativeOnly,
   )
 }
 

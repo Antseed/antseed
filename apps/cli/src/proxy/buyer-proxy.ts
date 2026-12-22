@@ -87,11 +87,13 @@ import {
   detectRequestServiceApiProtocol,
   errorEventStreamAsJson,
   extractRequestBodyFields,
+  selectTargetProtocolForRequest,
   type ServiceApiProtocol,
   type ServiceApiResponseTransformResult,
   type StreamingResponseOutcome,
   transformRequest,
   transformResponseWithOutcome,
+  untranslatableField,
   withoutAdapterReasoningItems,
   withoutAdapterThinkingBlocks,
 } from './service-api-adapter.js'
@@ -933,6 +935,19 @@ function dispatchFailure(
     ...(extras?.timedOut !== undefined ? { timedOut: extras.timedOut } : {}),
     ...(extras?.buyerFault !== undefined ? { buyerFault: extras.buyerFault } : {}),
   }
+}
+
+/** Refuses, in the client's own error shape, a request that every seller left would get without `lostField`. */
+function nativeOnlyFailure(protocol: ServiceApiProtocol | null, lostField: string): DispatchFailure {
+  return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({
+    ...(protocol === 'anthropic-messages' ? { type: 'error' } : {}),
+    error: {
+      type: 'invalid_request_error',
+      code: 'native_protocol_required',
+      message: `This request needs a seller that speaks ${protocol}: its ${lostField} would be lost in translation to another API.`,
+      param: lostField === 'path' ? null : lostField,
+    },
+  }))
 }
 
 function writeDispatchFailure(res: ServerResponse, result: DispatchFailure): void {
@@ -5066,11 +5081,21 @@ export class BuyerProxy {
         routerBinding = outcome.boundTo
       }
       // The router may only recommend destinations the buyer's own policies allow.
-      const candidates = withServiceCatalogMemo(() => eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
+      const eligible = (nativeOnly: boolean) => withServiceCatalogMemo(() => eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
         (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
-        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy) }))
+        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), nativeOnly }))
+      const requestProtocol = detectRequestServiceApiProtocol(request)
+      const lostField = untranslatableField(requestProtocol, request)
+      const candidates = eligible(lostField !== null)
+      // Say why nothing is left, before a ranking is paid for.
+      if (lostField && candidates.length === 0 && eligible(false).length > 0) {
+        writeDispatchFailure(res, this._initialDiscoveryRunning()
+          ? this._discoveryInProgressFailure(null)
+          : nativeOnlyFailure(requestProtocol, lostField))
+        return
+      }
       recommendations = await executeRouterSelection({
         node: this._node, client, request, peers, candidates,
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
@@ -5449,6 +5474,7 @@ export class BuyerProxy {
       return dispatchFailure(502, { 'content-type': 'text/plain' }, 'No sellers available on the network. Is a seeder running?')
     }
 
+    const lostField = untranslatableField(requestProtocol, serializedReq)
     if (!explicitPeerId && requestedService) {
       // An image edit needs a seller that takes an input image, so automatic
       // routing requires `image` as if the caller had sent it in
@@ -5474,6 +5500,7 @@ export class BuyerProxy {
           voice: requestedVoice,
           preferFreeRoutes: freeOnly,
           requiredParameters: routeRequiredParameters,
+          nativeOnly: lostField !== null,
         })
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
@@ -5549,7 +5576,7 @@ export class BuyerProxy {
         })
         const failingRoutes = healthyRouteExists
           ? []
-          : findFailingServiceRoutes(discoveredPeers, requestProtocol, requestedService, explicitProvider, routeRequiredParameters)
+          : findFailingServiceRoutes(discoveredPeers, requestProtocol, requestedService, explicitProvider, routeRequiredParameters, lostField !== null)
         if (failingRoutes.length > 0) {
           const latest = failingRoutes.reduce((a, b) => ((b.health.checkedAt ?? 0) > (a.health.checkedAt ?? 0) ? b : a))
           const sellers = new Set(failingRoutes.map((route) => route.peerId)).size
@@ -5571,8 +5598,14 @@ export class BuyerProxy {
         // The model exists on the network but only behind an API this
         // request does not speak (e.g. a decision model asked via chat).
         // Say so instead of claiming nobody serves it.
-        const advertisedProtocols = capabilityRequired ? [] : findAdvertisedServiceProtocols(discoveredPeers, requestedService)
+        const advertisedProtocols = capabilityRequired ? [] : findAdvertisedServiceProtocols(discoveredPeers, requestedService, lostField !== null)
         if (advertisedProtocols.length > 0 && (!requestProtocol || !advertisedProtocols.includes(requestProtocol))) {
+          if (lostField && selectTargetProtocolForRequest(requestProtocol, advertisedProtocols as ServiceApiProtocol[])) {
+            log(`Request rejected: ${requestedService} is served only through translation, which would lose ${lostField}`)
+            return this._initialDiscoveryRunning()
+              ? this._discoveryInProgressFailure(requestedService)
+              : nativeOnlyFailure(requestProtocol, lostField)
+          }
           const hint = advertisedProtocols.includes('typesafe-systemone')
             ? ` "${requestedService}" is a decision model; call POST /v1/systemone.`
             : ''
@@ -5820,13 +5853,17 @@ export class BuyerProxy {
     }
 
     const pinnedFreeOnly = isFreeOnlyPolicy(requestPolicy)
-    const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
-      narrowToPinned(candidateSources),
-      requestProtocol,
-      requestedService,
-      explicitProvider,
-      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters },
-    )
+    const selectPeers = (candidateSources: PeerInfo[], nativeOnly = lostField !== null): CandidatePeerRouteSelection => {
+      const selection = selectCandidatePeersForRouting(
+        narrowToPinned(candidateSources),
+        requestProtocol,
+        requestedService,
+        explicitProvider,
+        { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters, nativeOnly },
+      )
+      // Keep a translated route, so that capability and policy still answer before the refusal below.
+      return nativeOnly && selection.candidatePeers.length === 0 ? selectPeers(candidateSources, false) : selection
+    }
 
     let hasForcedRefresh = false
     const refreshPeerSelection = async (reason: string): Promise<void> => {
@@ -5982,6 +6019,7 @@ export class BuyerProxy {
         + 'Pick a different service in Discover or adjust your buyer pricing/reputation limits.',
       )
     }
+    if (lostField && selectedPlan?.selection?.requiresTransform) return nativeOnlyFailure(requestProtocol, lostField)
 
     let teeBinding: string | null = null
     if (this._verifier || pinnedPolicy?.requireTee === true) {

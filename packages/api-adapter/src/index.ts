@@ -12,6 +12,8 @@ export {
   type ServiceApiRequestTransformResult,
 } from './request-transform.js';
 
+export { untranslatableField } from './untranslatable.js';
+
 export {
   errorEventStreamAsJson,
   transformResponse,

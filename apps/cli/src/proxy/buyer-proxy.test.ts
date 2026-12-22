@@ -46,6 +46,7 @@ import { ConversationStore, conversationId } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
 import { SseStreamTracker, type SseStreamSummary } from './response-quality.js'
 import { findFailingServiceOffers, resolvePeerRoutePlan } from './routing.js'
+import { encodePolicyHeader, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER } from '../routing-policy/policy.js'
 import {
   BuyerProxy,
   classifyFailedAttempt,
@@ -3752,6 +3753,115 @@ test('chat requests to a decision-only model get unsupported_protocol, not model
   assert.deepEqual(JSON.parse(models.body).data.map((model: { id: string; type: string }) => [model.id, model.type]), [['jev-latest', 'decision']])
   const text = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/v1/models?type=text' }))
   assert.deepEqual(JSON.parse(text.body).data, [])
+})
+
+/** A seller of `gpt-5`, one provider per protocol; the first is the cheapest. */
+function makeProtocolSeller(seed: string, ...protocols: Array<'openai-chat-completions' | 'openai-responses'>): PeerInfo {
+  const peer = makePeer(seed, protocols)
+  peer.reputationScore = 90
+  peer.providerServiceApiProtocols = Object.fromEntries(protocols.map((protocol) => [protocol, { services: { 'gpt-5': [protocol] } }]))
+  peer.providerPricing = Object.fromEntries(protocols.map((protocol, index) => {
+    const price = { inputUsdPerMillion: index + 1, outputUsdPerMillion: index + 1 }
+    return [protocol, { defaults: price, services: { 'gpt-5': price } }]
+  }))
+  return peer
+}
+
+function makeProtocolProxy(peers: PeerInfo[], joining = peers) {
+  const proxy = makeBuyerProxyWithPeers(peers, joining, permissiveRouter())
+  ;(proxy as any)._controlSecret = 'secret'
+  const sent: Array<string | undefined> = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    sent.push(`${peer.peerId[0]} ${request.headers['x-antseed-provider']} ${request.path}`)
+    return jsonResponse(request.requestId, 200, {
+      id: 'resp_2', object: 'response', status: 'completed', model: 'gpt-5',
+      output: [{ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'ok' }] }],
+    })
+  }
+  return { proxy, sent }
+}
+
+const continuedRequest = (headers: Record<string, string> = {}, model = 'gpt-5') => makeProxyRequest({
+  path: '/v1/responses', headers, body: { model, input: 'go on', previous_response_id: 'resp_1' },
+})
+
+test('native-only request: goes to a dearer native seller or provider, never to a translated one', async () => {
+  const chat = makeProtocolSeller('a', 'openai-chat-completions')
+  const both = makeProtocolSeller('b', 'openai-chat-completions', 'openai-responses')
+  const pinBoth = { 'x-antseed-pin-peer': both.peerId }
+  for (const headers of [{}, pinBoth]) {
+    const { proxy, sent } = makeProtocolProxy([chat, both])
+    const res = await invokeProxy(proxy, continuedRequest(headers))
+    assert.equal(res.statusCode, 200, res.body)
+    assert.deepEqual(sent, ['b openai-responses /v1/responses'])
+  }
+})
+
+test('native-only request: a 400 names the field when only translation is left, and other refusals keep their own answer', async () => {
+  const chat = makeProtocolSeller('a', 'openai-chat-completions')
+  const failingChat = makeProtocolSeller('a', 'openai-chat-completions')
+  failingChat.providerServiceHealth = {
+    'openai-chat-completions': { services: { 'gpt-5': { status: 'failing', checkedAt: Date.now(), reason: 'upstream_error' } } },
+  }
+  const unlisted = makePeer('a', ['openai'])
+  const pin = { 'x-antseed-pin-peer': chat.peerId }
+  const required = { 'x-antseed-required-parameters': 'seed' }
+  const blocked = { [GATEWAY_CONTROL_HEADER]: 'secret', [ROUTING_POLICY_HEADER]: encodePolicyHeader({ blockedPeerIds: [chat.peerId] }) }
+  const cases: Array<[string, PeerInfo, Record<string, string>, string, number, string]> = [
+    ['automatic', chat, {}, 'gpt-5', 400, 'native_protocol_required'],
+    ['pinned', chat, pin, 'gpt-5', 400, 'native_protocol_required'],
+    ['translated seller failing', failingChat, {}, 'gpt-5', 400, 'native_protocol_required'],
+    ['unknown model', chat, {}, 'model-z', 502, 'model_not_found'],
+    ['unknown model, seller without metadata', unlisted, {}, 'model-z', 502, 'model_not_found'],
+    ['automatic, required capability', chat, required, 'gpt-5', 422, 'required_capability_unavailable'],
+    ['pinned, required capability', chat, { ...pin, ...required }, 'gpt-5', 422, 'required_capability_unavailable'],
+    ['pinned, blocked by policy', chat, { ...pin, ...blocked }, 'gpt-5', 403, 'peer_not_allowed'],
+  ]
+  for (const [name, seller, headers, model, status, code] of cases) {
+    const { proxy, sent } = makeProtocolProxy([seller])
+    const res = await invokeProxy(proxy, continuedRequest(headers, model))
+    assert.equal(res.statusCode, status, `${name}: ${res.body}`)
+    const { error } = JSON.parse(res.body)
+    assert.equal(error.code, code, name)
+    if (status === 400) assert.equal(error.param, 'previous_response_id', name)
+    assert.deepEqual(sent, [], name)
+  }
+
+  // An Anthropic client gets the Messages API's own error shape.
+  const messages = await invokeProxy(makeProtocolProxy([chat]).proxy, makeProxyRequest({
+    path: '/v1/messages',
+    body: { model: 'gpt-5', max_tokens: 8, inference_geo: 'us', messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(messages.statusCode, 400, messages.body)
+  assert.equal(JSON.parse(messages.body).type, 'error')
+  assert.equal(JSON.parse(messages.body).error.type, 'invalid_request_error')
+})
+
+test('native-only request: asks to retry while the first discovery may still find a native seller', async () => {
+  const { proxy, sent } = makeProtocolProxy([makeProtocolSeller('a', 'openai-chat-completions')])
+  Object.assign(proxy as any, {
+    _cachedPeers: [makeProtocolSeller('a', 'openai-chat-completions')],
+    _startedAtMs: Date.now(), _initialDiscoveryPending: true, _initialDiscoveryWaitMs: 20,
+  })
+  const res = await invokeProxy(proxy, continuedRequest())
+  assert.equal(res.statusCode, 503, res.body)
+  assert.equal(JSON.parse(res.body).error.code, 'discovery_in_progress')
+  assert.deepEqual(sent, [])
+})
+
+test('native-only request: a router ranks only native sellers, and no ranking is bought when there are none', async () => {
+  const { proxy, peers, calls } = makeRankedRoutingFixture([200])
+  const send = () => invokeProxy(proxy, continuedRequest({}, 'antseed'))
+
+  const refused = await send()
+  assert.equal(refused.statusCode, 400, refused.body)
+  assert.equal(JSON.parse(refused.body).error.code, 'native_protocol_required')
+  assert.deepEqual([calls.routing, calls.requests.length], [0, 0])
+
+  peers[0]!.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-responses'], 'model-b': ['openai-chat-completions'] } } }
+  await send()
+  assert.equal(calls.routing, 1)
+  assert.deepEqual(calls.requests.map(({ peer, request }) => [peer.peerId, request.path]), [[peers[0]!.peerId, '/v1/responses']])
 })
 
 test('model-only routing does not fail over after a buyer-attributed failure', async () => {

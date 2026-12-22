@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Buyer proxy (`@antseed/api-adapter`, `@antseed/cli`): a request that translation to another API would silently change (such as `previous_response_id`, `n` above 1, a hosted tool, a file or an output format) now goes only to sellers that speak the client's API. When there is none it gets a `400` with code `native_protocol_required` that names the field, and nothing is paid. An Anthropic hosted tool offered beside client tools is no longer sent to other sellers as a made-up function, and an image sent alone in a Responses message is no longer dropped.
+
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 
 ### Packages
