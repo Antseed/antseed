@@ -296,7 +296,6 @@ describe('VerificationV2Suite with the optional modules', () => {
     ['billing gate', (a) => { a.billingAudits.emissionsGate = [OTHER]; }, /^billing\.emissionsGate\(\) is/],
     ['billing auditor registry', (a) => { a.billingAudits.auditorRegistry = [OTHER]; }, /^billing\.auditorRegistry\(\) is/],
     ['billing rewards', (a) => { a.billingAudits.rewards = [OTHER]; }, /^billing\.rewards\(\) is/],
-    ['billing seller pools', (a) => { a.billingAudits.sellerPools = [OTHER]; }, /^billing\.sellerPools\(\) is/],
     ['billing identity registry', (a) => { a.billingAudits.identityRegistry = [OTHER]; }, /^billing\.identityRegistry\(\) is/],
   ])('refuses another %s, and only with the modules configured', async (_name, change, expected) => {
     const answers = wired();
@@ -305,6 +304,12 @@ describe('VerificationV2Suite with the optional modules', () => {
     expect(mismatches).toHaveLength(1);
     expect(mismatches[0]).toMatch(expected);
     await expect(stubbedSuite(answers).suite.assertWiring()).resolves.toBeUndefined();
+  });
+
+  it('goes on while the owner has moved only one of KBF and billing to new seller pools', async () => {
+    const answers = wired();
+    answers.kbfAuditsV2.sellerPools = [OTHER];
+    await expect(stubbedSuite(answers, ALL_ADDRESSES).suite.assertWiring()).resolves.toBeUndefined();
   });
 
   /** A suite on `addresses` over the contracts of `wired()` at `ALL_ADDRESSES`: a view a contract lacks reverts. */

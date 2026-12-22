@@ -128,8 +128,9 @@ export class VerificationV2Suite {
    * pick up a live `kbf.setAuditorRegistry(...)` swap.
    *
    * Configured epoch boundaries must be on the same gate, and a configured billing module must name the same auditor
-   * registry, rewards, seller pools and identity registry as KBF. A billing module in no registry slot is no mismatch:
-   * the owner may take it out, and KBF goes on without it (`billingAttached`). KBF and billing hold the same links, so
+   * registry, rewards and identity registry as KBF. Other seller pools are no mismatch: the owner moves each module on
+   * its own. Neither is a billing module in no registry slot: the owner may take it out, and KBF goes on without it
+   * (`billingAttached`). KBF and billing hold the same links, so
    * each module is first asked what only it answers: addresses given for one another are refused.
    */
   assertWiring(): Promise<void> {
@@ -190,7 +191,7 @@ export class VerificationV2Suite {
     if (mismatches.length > 0) throw new VerificationV2WiringError(mismatches);
   }
 
-  /** The links of the optional modules: both on `gate`, and billing on the auditor registry, rewards, seller pools and identity registry KBF uses. */
+  /** The links of the optional modules: both on `gate`, and billing on the auditor registry, rewards and identity registry KBF uses. */
   private async _moduleMismatches(gate: string): Promise<string[]> {
     const { boundaries, billing, kbf } = this;
     const links: Array<Promise<[label: string, actual: string, expected: string]>> = [];
@@ -202,7 +203,6 @@ export class VerificationV2Suite {
       link('billing.emissionsGate()', billing.emissionsGate(), gate);
       link('billing.auditorRegistry()', billing.auditorRegistry(), this._auditorRegistry.contractAddress);
       link('billing.rewards()', billing.rewards(), this.addresses.verificationRewards);
-      link('billing.sellerPools()', billing.sellerPools(), kbf.sellerPools());
       link('billing.identityRegistry()', billing.identityRegistry(), kbf.identityRegistry());
     }
     return (await Promise.all(links)).flatMap(([label, actual, expected]) => (
