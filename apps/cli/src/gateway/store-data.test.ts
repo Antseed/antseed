@@ -66,7 +66,7 @@ test('eighteen processes opening a v2 database at once migrate it exactly once',
     const store = new GatewayStore(dir)
     try {
       assert.equal(store.database.pragma('user_version', { simple: true }), MIGRATIONS.length)
-      assert.equal(MIGRATIONS.length, 21, 'the console schema, chat history, free-seller requests, deposits, pinned-model splitting, response speed, video jobs, video commitments, routed requests, favorite models, route selections, transfer deposits, purchase statements, billing notes, video prices, the hourly usage rollup, alerts, the monthly statement rollup and member join times are nineteen migrations on top of the two that shipped')
+      assert.equal(MIGRATIONS.length, 22, 'the console schema, chat history, free-seller requests, deposits, pinned-model splitting, response speed, video jobs, video commitments, routed requests, favorite models, route selections, transfer deposits, purchase statements, billing notes, video prices, the hourly usage rollup, alerts, the monthly statement rollup, member join times and joins of enabled members are twenty migrations on top of the two that shipped')
       assert.equal(store.spendByPeriod({ keyId: 'key_team' }).total, 250_000, 'rollups were backfilled once')
       assert.deepEqual(store.listWorkspaces().map((ws) => ws.buyerIdentity), ['default', 'team-a'])
       assert.equal((store.database.prepare('SELECT COUNT(*) AS n FROM auth_schema_version').get() as { n: number }).n, 1)
@@ -285,7 +285,34 @@ test('a report by end user keeps the largest users and folds the rest into one r
   }
 })
 
-test('upgrading records when existing members joined: used invites, audited sign-ins and the first owner did, invitees did not', () => {
+test('a gateway already on schema 21 counts members enabled before it as joined', () => {
+  const { dir, cleanup } = tempDir()
+  try {
+    mkdirSync(join(dir, 'gateway'), { recursive: true })
+    const db = new Database(join(dir, 'gateway', 'gateway.db'))
+    for (const sql of MIGRATIONS.slice(0, 21)) db.exec(sql)
+    db.pragma('user_version = 21')
+    const member = db.prepare("INSERT INTO members (id, label, email, org_role, status, created_at) VALUES (?, ?, NULL, 'member', 'disabled', ?)")
+    // Enabled before joining, signed in through Cloudflare Access (no record of its own), disabled again.
+    member.run('mem_access', 'Access', 6)
+    db.prepare("INSERT INTO invites (id, token_hash, member_id, label, org_role, expires_at, used_at, created_at) VALUES ('inv_access', 'h4', 'mem_access', 'x', 'member', 50, NULL, 5)").run()
+    db.prepare("INSERT INTO audit_log (id, at, actor_kind, action, target_kind, target_id) VALUES ('aud_1', 20, 'cli', 'member.enable', 'member', 'mem_access')").run()
+    member.run('mem_pending', 'Pending', 7)
+    db.close()
+    const store = new GatewayStore(dir)
+    try {
+      assert.equal(store.getMember('mem_access')!.joinedAt, 20)
+      assert.equal(store.memberNeverJoined('mem_access'), false)
+      assert.equal(store.getMember('mem_pending')!.joinedAt, null)
+    } finally {
+      store.close()
+    }
+  } finally {
+    cleanup()
+  }
+})
+
+test('upgrading records when existing members joined: used invites, audited sign-ins, enabled members and the first owner did, invitees did not', () => {
   const { dir, cleanup } = tempDir()
   try {
     mkdirSync(join(dir, 'gateway'), { recursive: true })
@@ -309,6 +336,12 @@ test('upgrading records when existing members joined: used invites, audited sign
     db.prepare("INSERT INTO audit_log (id, at, actor_kind, action, target_kind, target_id) VALUES ('aud_2', 5, 'cli', 'invite.create', 'member', 'mem_recovered')").run()
     db.prepare("INSERT INTO audit_log (id, at, actor_kind, actor_id, action, target_kind, target_id) VALUES ('aud_3', 30, 'member', 'mem_recovered', 'auth.credential_add', 'member', 'mem_recovered')").run()
     db.prepare("INSERT INTO audit_log (id, at, actor_kind, actor_id, action, target_kind, target_id) VALUES ('aud_4', 31, 'member', 'mem_recovered', 'auth.sign_in', NULL, NULL)").run()
+    // Enabled by an admin before joining, then signed in through Cloudflare Access by email (no credential, no
+    // sign-in record) and disabled again: the enable is what shows they could have joined.
+    member.run('mem_access', 'Access', 'member', 'disabled', 6)
+    invite.run('inv_access', 'h4', 'mem_access', null)
+    db.prepare("INSERT INTO audit_log (id, at, actor_kind, action, target_kind, target_id) VALUES ('aud_5', 6, 'cli', 'invite.create', 'member', 'mem_access')").run()
+    db.prepare("INSERT INTO audit_log (id, at, actor_kind, action, target_kind, target_id) VALUES ('aud_6', 20, 'cli', 'member.enable', 'member', 'mem_access')").run()
     db.close()
     const store = new GatewayStore(dir)
     try {
@@ -320,6 +353,8 @@ test('upgrading records when existing members joined: used invites, audited sign
       assert.equal(store.memberNeverJoined('mem_owner'), false)
       assert.equal(store.memberNeverJoined('mem_revoked'), true)
       assert.equal(store.memberNeverJoined('mem_recovered'), false)
+      assert.equal(store.getMember('mem_access')!.joinedAt, 20, 'enabled before the upgrade')
+      assert.equal(store.memberNeverJoined('mem_access'), false)
     } finally {
       store.close()
     }
