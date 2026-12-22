@@ -9,11 +9,13 @@ import { IAntseedUsageAccounting } from "../../interfaces/IAntseedUsageAccountin
 /// @notice The slice of AntseedDeposits the referral contracts read, with setters.
 contract MockReferralDeposits {
     mapping(address => address) private _operators;
+    mapping(address => uint256) private _operatorNonces;
     mapping(address => uint256) private _firstChannelAt;
     mapping(address => uint256) public uniqueSellersCharged;
 
     function setOperator(address buyer, address operator) external {
         _operators[buyer] = operator;
+        ++_operatorNonces[buyer]; // never goes back to 0, as in Deposits
     }
 
     function setFirstChannelAt(address buyer, uint256 timestamp) external {
@@ -31,9 +33,9 @@ contract MockReferralDeposits {
     function buyers(address buyer)
         external
         view
-        returns (uint256, uint256, uint256, uint256 firstChannelAt, address operator, uint256)
+        returns (uint256, uint256, uint256, uint256 firstChannelAt, address operator, uint256 operatorNonce)
     {
-        return (0, 0, 0, _firstChannelAt[buyer], _operators[buyer], 0);
+        return (0, 0, 0, _firstChannelAt[buyer], _operators[buyer], _operatorNonces[buyer]);
     }
 }
 

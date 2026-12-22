@@ -625,23 +625,28 @@ contract AntseedReferralsTest is ReferralsFixture {
     }
 
     /// @notice A referrer names its operator without anyone's consent, so whoever it
-    ///         names, only its own payout stops.
+    ///         names, only its own payout stops. Clearing the operator does not undo it.
     function test_referrerWithAnOperatorLosesOnlyItsOwnPayout() public {
         _payableBuyer();
         uint256 half = _expectedHalf(5, 6e6);
-        address[3] memory named = [op, buyer, address(0x57A)];
+        address[3] memory named = [op, buyer, address(0)];
         for (uint256 i; i < named.length; ++i) {
             deposits.setOperator(referrer, named[i]);
             _assertOnlyReferrerRefused(half);
         }
         vm.prank(op);
         assertEq(referrals.claimRefereeRewards(buyer, 5), half);
+    }
 
-        // Nothing was used up: without an operator the referrer can claim again.
-        deposits.setOperator(referrer, address(0));
-        vm.prank(referrer);
-        (uint256 claimed,) = referrals.claimReferrerRewards(5, _one(buyer));
-        assertEq(claimed, half);
+    /// @notice A referrer that is later bound as a buyer itself, with no operator or channel yet.
+    function test_referrerBoundAsABuyerLosesOnlyItsOwnPayout() public {
+        referrer = vm.addr(0x4EF);
+        _payableBuyer();
+        uint256 half = _expectedHalf(5, 6e6);
+        _bind(0x4EF, address(0xA2));
+        _assertOnlyReferrerRefused(half);
+        vm.prank(op);
+        assertEq(referrals.claimRefereeRewards(buyer, 5), half);
     }
 
     /// @notice A referrer that opens a channel after the bind, still without an operator.
@@ -655,16 +660,18 @@ contract AntseedReferralsTest is ReferralsFixture {
         assertEq(staked, half);
     }
 
-    /// @notice The buyer's operator is a buyer wallet: the buyer itself, another buyer
-    ///         with an operator, or one that opened a channel. Only that half waits.
+    /// @notice The buyer's operator is a buyer wallet: the buyer itself, or another one that
+    ///         was only bound, cleared its operator or opened a channel. Only that half waits.
     function test_operatorThatIsABuyerWalletIsNeverPaid() public {
         _payableBuyer();
         uint256 half = _expectedHalf(5, 6e6);
-        address withOperator = address(0xB0B0);
+        address bound_ = _bind(0xB2, referrer);
+        address clearedOperator = address(0xB0B0);
         address withChannel = address(0xB0B1);
-        deposits.setOperator(withOperator, address(0x57A));
+        deposits.setOperator(clearedOperator, address(0x57A));
+        deposits.setOperator(clearedOperator, address(0));
         deposits.setFirstChannelAt(withChannel, block.timestamp);
-        address[3] memory wallets = [buyer, withOperator, withChannel];
+        address[4] memory wallets = [buyer, bound_, clearedOperator, withChannel];
         for (uint256 i; i < wallets.length; ++i) {
             deposits.setOperator(buyer, wallets[i]);
             assertEq(referrals.pendingRefereeReward(buyer, 5), 0);
@@ -1365,18 +1372,8 @@ contract ReferralsHandler is TypedDataSigner {
     /// @dev Default rules, a whale config (no lifetime cap, a tiny volume
     ///      target and a small referrer share, so the referrer cap binds) or
     ///      a rate-bound config (a tiny maxAntsPerPoint, so rateCapTotal binds).
-    function configFor(uint256 preset, uint256 seed) public pure returns (IAntseedReferrals.ReferralConfig memory cfg) {
-        cfg = IAntseedReferrals.ReferralConfig({
-            windowEpochs: 12,
-            activationMinWeeks: 2,
-            activationMinSellers: 2,
-            maxReferrerShareBps: 500,
-            claimDelayEpochs: 1,
-            lifetimeSpendCap: 500e6,
-            activationMinSpend: 10e6,
-            volumeTarget: 1_000_000e6,
-            maxAntsPerPoint: 1e17
-        });
+    function configFor(uint256 preset, uint256 seed) public view returns (IAntseedReferrals.ReferralConfig memory cfg) {
+        cfg = referrals.configAt(0); // the constructor defaults
         uint256 kind = preset % 3;
         if (kind == 1) {
             cfg.activationMinWeeks = uint16(seed % 2);
@@ -1483,16 +1480,16 @@ contract ReferralsHandler is TypedDataSigner {
         address[] memory batch = _batchFor(referrer, buyerMask);
         if (batch.length == 0 || !_claimable(epoch)) return;
         (bool[] memory wasClaimed, uint256[] memory points) = _snapshot(batch, epoch);
-        uint256 quoted; // every payable half, paid out or sent to the reserve
-        uint256 quotedClaimable;
+        uint256 expectedReserve; // every payable half, minus what still fits under the cap
         for (uint256 i; i < batch.length; ++i) {
             (uint256 claimable, uint256 toReserve) = referrals.pendingReferrerReward(referrer, batch[i], epoch);
-            quoted += claimable + toReserve;
-            quotedClaimable += claimable;
+            expectedReserve += claimable + toReserve;
         }
+        (,,, uint256 cap) = referrals.epochBudgets(epoch);
+        uint256 expectedPaid = Math.min(expectedReserve, cap - referrals.referrerEpochClaimed(epoch, referrer));
+        expectedReserve -= expectedPaid;
         uint256 paid;
         uint256 reserved;
-        bool ok = true;
         vm.prank(referrer);
         if (stake) {
             try referrals.stakeReferrerRewards(epoch, batch, stakeAgentId, 4) returns (
@@ -1500,15 +1497,14 @@ contract ReferralsHandler is TypedDataSigner {
             ) {
                 (paid, reserved) = (staked, reserve);
             } catch {
-                ok = quotedClaimable == 0; // a stake refuses a reserve-only batch
-                quoted = 0;
+                if (expectedPaid == 0) expectedReserve = 0; // a stake refuses a reserve-only batch
             }
         } else {
             try referrals.claimReferrerRewards(epoch, batch) returns (uint256 claimed, uint256 reserve) {
                 (paid, reserved) = (claimed, reserve);
             } catch { }
         }
-        if (!ok || paid + reserved != quoted) payoutBroken = true;
+        if (paid != expectedPaid || reserved != expectedReserve) payoutBroken = true;
         _recordReferrer(referrer, epoch, batch, wasClaimed, points, paid, reserved);
     }
 

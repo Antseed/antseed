@@ -386,7 +386,7 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
         uint256 deadline = _deadline();
         bytes32 structHash = keccak256(abi.encode(BIND_BUYER_TYPEHASH, buyer, referrer, 0, deadline, TERMS));
 
-        bytes memory otherChain = _sign(BUYER_PK, _domainSeparator(1, address(registry)), structHash);
+        bytes memory otherChain = _sign(BUYER_PK, _domainSeparator(block.chainid ^ 1, address(registry)), structHash);
         vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
         registry.bindPreOperator(buyer, referrer, deadline, TERMS, otherChain);
 
@@ -513,6 +513,18 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
         uint256 snapshot = vm.snapshotState();
         _setOperator(REFERRER_PK, address(0x0A0A)); // unrelated to the buyer
         bytes memory sig = _buyerSig(BUYER_PK, referrer, 0, _deadline());
+        vm.expectRevert(IAntseedReferralRegistry.ReferrerNotEligible.selector);
+        registry.bindPreOperator(buyer, referrer, _deadline(), TERMS, sig);
+
+        // Clearing the operator does not hide the wallet.
+        vm.prank(address(0x0A0A));
+        deposits.transferOperator(referrer, address(0));
+        vm.expectRevert(IAntseedReferralRegistry.ReferrerNotEligible.selector);
+        registry.bindPreOperator(buyer, referrer, _deadline(), TERMS, sig);
+
+        // Nor does it take an operator: its own bind as a buyer is enough.
+        vm.revertToState(snapshot);
+        _bindPre(REFERRER_PK, address(0xA2));
         vm.expectRevert(IAntseedReferralRegistry.ReferrerNotEligible.selector);
         registry.bindPreOperator(buyer, referrer, _deadline(), TERMS, sig);
 

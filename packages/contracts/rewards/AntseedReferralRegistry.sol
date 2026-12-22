@@ -56,7 +56,6 @@ contract AntseedReferralRegistry is IAntseedReferralRegistry, EIP712, Ownable2St
 
     // ─── Bindings ────────────────────────────────────────────────────
     mapping(address buyer => Binding) private _bindings;
-    mapping(address buyer => uint256 nonce) public buyerNonces;
     mapping(address operator => uint256 nonce) public operatorNonces;
 
     constructor(address _deposits, address _emissionsGate) EIP712("AntseedReferralRegistry", "1") Ownable(msg.sender) {
@@ -163,12 +162,19 @@ contract AntseedReferralRegistry is IAntseedReferralRegistry, EIP712, Ownable2St
     //                        VIEWS
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @notice Whether `account` is a known buyer wallet: it has a Deposits operator or
-    ///         opened a channel. Such a wallet never receives rewards. A balance alone
-    ///         proves nothing, because anyone can deposit for any address.
+    /// @notice Whether `account` is a known buyer wallet: it was bound here, ever had a
+    ///         Deposits operator (setting one bumps the nonce, clearing it does not) or
+    ///         opened a channel. Each needs the account's own signature and is permanent.
+    ///         Such a wallet never receives rewards. A balance alone proves nothing,
+    ///         because anyone can deposit for any address.
     function isBuyerWallet(address account) public view returns (bool) {
-        (,,, uint256 firstChannelAt, address operator,) = deposits.buyers(account);
-        return operator != address(0) || firstChannelAt != 0;
+        (,,, uint256 firstChannelAt,, uint256 operatorNonce) = deposits.buyers(account);
+        return _bindings[account].referrer != address(0) || operatorNonce != 0 || firstChannelAt != 0;
+    }
+
+    /// @notice The nonce `buyer` signs in BindBuyer: 0 until its one bind, then 1.
+    function buyerNonces(address buyer) public view returns (uint256) {
+        return _bindings[buyer].referrer == address(0) ? 0 : 1;
     }
 
     function domainSeparator() external view returns (bytes32) {
@@ -199,7 +205,7 @@ contract AntseedReferralRegistry is IAntseedReferralRegistry, EIP712, Ownable2St
     {
         if (block.timestamp > deadline) revert SignatureExpired();
         bytes32 structHash =
-            keccak256(abi.encode(BIND_BUYER_TYPEHASH, buyer, referrer, buyerNonces[buyer], deadline, termsHash));
+            keccak256(abi.encode(BIND_BUYER_TYPEHASH, buyer, referrer, buyerNonces(buyer), deadline, termsHash));
         (address recovered, ECDSA.RecoverError err,) = ECDSA.tryRecoverCalldata(_hashTypedDataV4(structHash), buyerSig);
         if (err != ECDSA.RecoverError.NoError || recovered != buyer) revert InvalidSignature();
     }
@@ -216,7 +222,6 @@ contract AntseedReferralRegistry is IAntseedReferralRegistry, EIP712, Ownable2St
         if (firstChannelAt != 0) revert BuyerAlreadyActive();
 
         uint256 epoch = emissionsGate.currentEpoch();
-        buyerNonces[buyer] += 1;
         _bindings[buyer] = Binding({
             referrer: referrer, boundAtEpoch: SafeCast.toUint64(epoch), disqualified: false, disqualifyReason: 0
         });

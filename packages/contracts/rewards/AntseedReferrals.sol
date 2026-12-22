@@ -54,11 +54,12 @@ import { AntseedRewardPayout } from "./AntseedRewardPayout.sol";
  *         claim delay, the budget curve, the rate and the referrer cap.
  *
  *         Hot wallets. A known buyer wallet (the registry's `isBuyerWallet`: it
- *         has a Deposits operator or opened a channel) cannot claim or stake,
- *         as a referrer or as a buyer's operator, the buyer itself included.
- *         Only that side is refused, and its claim stays unused. A buyer can
- *         move to another operator. A referrer cannot change: once it opened a
- *         channel, its half is never paid.
+ *         was bound as a buyer, ever had a Deposits operator or opened a
+ *         channel) cannot claim or stake, as a referrer or as a buyer's
+ *         operator, the buyer itself included. Only that side is refused, and
+ *         its claim stays unused. A buyer can move to another operator. A
+ *         referrer cannot change: once it is a buyer wallet, its half is never
+ *         paid.
  *
  *         Self-referral found at claim time (the buyer's operator is the
  *         referrer) makes the registry disqualify the binding and pays neither
