@@ -1112,6 +1112,33 @@ for (const status of [400, 402, 404, 408, 422, 504]) {
   })
 }
 
+for (const recommended of ['seller', 'model'] as const) {
+  test(`a recommended ${recommended}'s 200 that says it failed never moves to the next recommendation: it may be charged for`, async () => {
+    const { proxy, calls } = makeRankedRoutingFixture([], recommended === 'seller' ? undefined : [
+      { serviceId: 'model-a' },
+      { serviceId: 'model-b', peerId: 'b'.repeat(40) },
+    ])
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      calls.requests.push({ peer, request })
+      return jsonResponse(request.requestId, 200, { error: { code: 'server_error', message: 'backend failed' } })
+    }
+    if (recommended === 'model') {
+      // The model's two other sellers fail their check, so the one extra attempt finds nobody.
+      let checks = 0
+      ;(proxy as any)._verifier = { require: true, prefer: ['antseed-verifier'] }
+      ;(proxy as any)._verifyPeer = async () => {
+        checks += 1
+        const ok = checks !== 2 && checks !== 3
+        return { ok, verified: ok }
+      }
+    }
+    const response = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', body: { model: 'antseed', input: 'Hello' } }))
+    assert.equal(response.statusCode, 502, response.body)
+    assert.match(response.body, /backend failed/)
+    assert.equal(calls.requests.length, 1)
+  })
+}
+
 test('ranked routing exhausts only listed destinations and never purchases another decision', async () => {
   const { proxy, peers, calls } = makeRankedRoutingFixture([503, 503])
   const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [] } }))
@@ -8210,37 +8237,52 @@ test('a buffered Chat reply with empty choices translated to Messages fails over
   assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, 0)
 })
 
-test('a buffered Responses reply that failed goes to the next seller, and a failure of the request asks only one more', async () => {
-  const ask = async (code: string, failing: number) => {
+test('a buffered Responses reply that failed asks one more seller when it was empty, and none when it carried output', async () => {
+  const ask = async (code: string, failing: number, failedOutput: unknown[] = []) => {
     const clock = makeTestClock()
     const { cheap, pricier, extra } = makeModelSellers()
     const sellers = [cheap, pricier, extra]
     for (const seller of sellers) seller.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
     const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const missingModel = recordModelNotFound(proxy)
     let attempts = 0
     ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
       attempts += 1
-      const output = [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Hello.' }] }]
       return jsonResponse(request.requestId, 200, attempts <= failing
-        ? { id: 'resp_1', status: 'failed', error: { code, message: 'No.' }, output: code === 'server_error' ? output : [] }
+        ? { id: 'resp_1', status: 'failed', error: { code, message: 'No.' }, output: failedOutput }
         : { id: 'resp_2', status: 'completed', error: null, output })
     }
     const res = await invokeProxy(proxy, modelRequest())
     const failures = sellers.map((seller) => sellerHealthOf(proxy, seller, clock.now())?.failures ?? 0)
-    return { status: res.statusCode, body: JSON.parse(res.body), attempts, failures }
+    const cooling = sellers.some((seller) => healthOf(proxy, seller)?.lastReason === 'seller-5xx')
+    return { status: res.statusCode, body: res.body, attempts, failures, cooling, missingModel: missingModel.length }
   }
+  const output = [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Hello.' }] }]
 
   const served = await ask('server_error', 1)
   assert.equal(served.status, 200)
-  assert.equal(served.body.choices[0].message.content, 'Hello.')
+  assert.match(served.body, /Hello\./)
   assert.equal(served.attempts, 2)
   assert.deepEqual(served.failures, [1, 0, 0])
 
-  const refused = await ask('invalid_prompt', 3)
-  assert.equal(refused.status, 400)
-  assert.equal(refused.body.error.code, 'invalid_prompt')
-  assert.equal(refused.attempts, 2)
-  assert.deepEqual(refused.failures, [0, 0, 0])
+  // The seller may have charged for each of these 200s: never more attempts than for an empty answer, and no cooldown.
+  for (const [code, status] of [['server_error', 502], ['rate_limit_exceeded', 502], ['model_not_found', 502], ['invalid_prompt', 400]] as const) {
+    const refused = await ask(code, 3)
+    assert.equal(refused.status, status, code)
+    assert.equal(JSON.parse(refused.body).error.code, code)
+    assert.equal(refused.attempts, 2, code)
+    assert.deepEqual(refused.failures, [0, 0, 0], code)
+    assert.equal(refused.cooling, false, code)
+    // Each seller that lacks the model has its stale catalog refreshed, but that asks no further seller.
+    assert.equal(refused.missingModel, code === 'model_not_found' ? 2 : 0, code)
+  }
+
+  for (const [code, status] of [['server_error', 502], ['invalid_prompt', 400]] as const) {
+    const partial = await ask(code, 3, output)
+    assert.equal(partial.status, status, code)
+    assert.equal(partial.attempts, 1, code)
+    assert.doesNotMatch(partial.body, /Hello\./)
+  }
 })
 
 test('a seller\'s 200 with an error cannot pass as the buyer\'s own fault once translated', async () => {
@@ -8255,7 +8297,7 @@ test('a seller\'s 200 with an error cannot pass as the buyer\'s own fault once t
   assert.deepEqual(JSON.parse(res.body), { error: { code: 'upstream_error', type: 'upstream_error', message: 'No.' } })
 })
 
-test('a 200 that became an error for a streaming client gives telemetry no first token', async () => {
+function makeTelemetry() {
   const events: PostHogEvent[] = []
   const telemetry = new BuyerTelemetry({
     configPath: null,
@@ -8264,6 +8306,11 @@ test('a 200 that became an error for a streaming client gives telemetry no first
     sender: async (batch) => { events.push(...batch) },
     forceEnabled: true,
   })
+  return { events, telemetry }
+}
+
+test('a 200 that became an error for a streaming client gives telemetry no first token', async () => {
+  const { events, telemetry } = makeTelemetry()
   const peer = chatOnlySeller('9')
   const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter(), undefined, undefined, undefined, { telemetry })
   ;(proxy as any)._node.sendRequestStream = wholeResponseSellers([], (_peer, requestId) =>
@@ -8286,6 +8333,7 @@ test('a 200 that became an error for a streaming client gives telemetry no first
   const [attempt] = events.filter((event) => event.event === 'buyer_seller_attempt').map((event) => event.properties)
   assert.equal(attempt!['outcome'], 'failed')
   assert.equal('seller_ttft_ms' in attempt!, false)
+  assert.notEqual(healthOf(proxy, peer).lastReason, 'seller-5xx')
 })
 
 test('a keepalive-only Chat stream translated to Messages is scored as an unfinished seller failure, not a success', async () => {
@@ -10167,17 +10215,6 @@ test('sealed Responses stream holds event-name-only response.completed so later 
 })
 
 test('mid-stream buyer-stream-limit on a translated HTTP stream records BuyerTelemetry as failed/local_error', async () => {
-  const makeTelemetry = () => {
-    const events: PostHogEvent[] = []
-    const telemetry = new BuyerTelemetry({
-      configPath: null,
-      getDistinctId: () => '0x1111111111111111111111111111111111111111',
-      env: { POSTHOG_HOST: 'https://posthog.example.com', POSTHOG_PROJECT_API_KEY: 'phc_test' },
-      sender: async (batch) => { events.push(...batch) },
-      forceEnabled: true,
-    })
-    return { events, telemetry }
-  }
   const makeProxy = (telemetry: BuyerTelemetry) => {
     const peer = chatOnlySeller('g')
     const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter(), undefined, undefined, undefined, { telemetry })

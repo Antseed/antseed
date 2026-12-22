@@ -148,7 +148,7 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
         for (const output of [[], OUTPUT]) {
           const error = { code: 'server_error', message: 'backend failed' };
           const result = translate('openai-responses', to, { id: 'resp_1', status: 'failed', error, output }, streamRequested);
-          expect(result.noAnswer).toBeUndefined();
+          expect(result.noAnswer).toBe(output.length === 0);
           expect(result.response.statusCode).toBe(502);
           expect(result.response.headers).toEqual({ 'x-request-id': 'upstream-1', 'content-type': 'application/json' });
           expect(jsonOf(result.response)).toEqual(to === 'anthropic-messages'
@@ -168,7 +168,7 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
   for (const { from, to } of TRANSLATED_PAIRS) {
     it(`answers a 200 error body from ${from} as a ${to} error`, () => {
       const { response: result, noAnswer } = translate(from, to, { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } });
-      expect(noAnswer).toBeUndefined();
+      expect(noAnswer).toBe(true);
       expect(result.statusCode).toBe(502);
       expect(jsonOf(result)).toEqual(to === 'anthropic-messages'
         ? { type: 'error', error: { type: 'api_error', message: 'Overloaded' } }
@@ -187,9 +187,35 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
     [{ code: 'model_not_found', type: 'invalid_request_error' }, 502],
     [{ code: 'some_new_code' }, 502],
   ])('gives the error %j the status %i', (error, status) => {
-    const { response: result } = translate('openai-responses', 'openai-chat-completions', { status: 'failed', error: { ...error, message: 'No.' }, output: [] });
+    const { response: result, errorCode } = translate('openai-responses', 'openai-chat-completions', { status: 'failed', error: { ...error, message: 'No.' }, output: [] });
     expect(result.statusCode).toBe(status);
     expect(jsonOf(result).error).toMatchObject({ ...error, message: 'No.' });
+    expect(errorCode).toBe((error as { code?: string }).code);
+  });
+
+  it('does not pass on an error code or type that is no text', () => {
+    const malformed = { toString: null, valueOf: null };
+    const { response: result, errorCode } = translate('openai-responses', 'openai-chat-completions', { status: 'failed', error: { code: malformed, type: malformed, message: 'No.' }, output: [] });
+    expect([result.statusCode, jsonOf(result), errorCode]).toEqual([502, { error: { code: null, type: 'api_error', message: 'No.' } }, undefined]);
+  });
+
+  it.each([
+    [{ status: 'failed', error: null, code: 'rate_limit_exceeded', message: 'Slow down.', output: OUTPUT }, 502],
+    [{ type: 'error', code: 'rate_limit_exceeded', message: 'Slow down.', param: null, sequence_number: 0 }, 502],
+    [{ code: 'rate_limit_exceeded', message: 'Slow down.' }, 502],
+    [{ error: 'rate_limit_exceeded', message: 'Slow down.' }, 502],
+    [{ code: 'invalid_prompt', message: 'Slow down.' }, 400],
+  ])('reads the code of the flat error %j', (body, status) => {
+    const code = body.code ?? body.error;
+    const chat = translate('openai-responses', 'openai-chat-completions', body);
+    expect([chat.response.statusCode, jsonOf(chat.response), chat.errorCode]).toEqual([status, { error: { type: 'api_error', code, message: 'Slow down.', ...('param' in body ? { param: null } : {}) } }, code]);
+    // A Messages error has no code of its own, so the outcome says it.
+    expect(translate('openai-responses', 'anthropic-messages', body).errorCode).toBe(code);
+  });
+
+  it('leaves an answer that also has a top-level code and message as it was', () => {
+    const { response: result, errorCode } = translate('openai-responses', 'anthropic-messages', { status: 'completed', code: 'ok', message: 'success', output: OUTPUT });
+    expect([result.statusCode, jsonOf(result).stop_reason, errorCode]).toEqual([200, 'tool_use', undefined]);
   });
 
   it.each([

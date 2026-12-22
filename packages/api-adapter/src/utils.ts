@@ -641,6 +641,19 @@ export function isDeliveredImageOutput(value: unknown): boolean {
   return isNonEmptyString(item.b64_json) || isNonEmptyString(item.url);
 }
 
+const OUT_OF_CREDIT = /\b(?:positive balance|insufficient[_ ](?:balance|credits?|funds)|insufficient_quota|billing_hard_limit_reached|credit balance is too low|out of credits?|extra usage)\b/i;
+
+/**
+ * Whether an upstream error's text says its account is out of credit, in the words upstreams use
+ * (DeepInfra "positive balance", OpenAI `insufficient_quota`, Anthropic "credit balance is too low",
+ * OpenRouter "insufficient credits", a Claude subscription whose third-party use draws from its
+ * "extra usage"). A per-minute quota ("exceeded your current quota" with RESOURCE_EXHAUSTED) is a
+ * rate limit, not credit.
+ */
+export function mentionsUpstreamCreditExhaustion(text: string): boolean {
+  return OUT_OF_CREDIT.test(text);
+}
+
 /** Whether a value is a string that holds more than whitespace. */
 export function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;

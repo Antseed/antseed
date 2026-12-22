@@ -15,6 +15,7 @@ import {
   extractErrorMessage,
   headerValue,
   isNonEmptyString,
+  mentionsUpstreamCreditExhaustion,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
   parseJsonObject,
@@ -37,10 +38,13 @@ export interface ServiceApiResponseTransformOptions {
 export interface ServiceApiResponseTransformResult {
   response: SerializedHttpResponse;
   /**
-   * Present for any translated 2xx JSON answer that did not fail: true when the model stopped with no text
-   * and no tool call under a normal finish reason (`endedWithoutAnswer`).
+   * Present for any translated 2xx JSON answer: true when the model stopped with no text
+   * and no tool call under a normal finish reason (`endedWithoutAnswer`). With an error response, it
+   * says this of the 2xx the seller sent, which it may have charged for.
    */
   noAnswer?: boolean;
+  /** The error code of a 2xx that said it failed: a Messages error, for one, has no field for it. */
+  errorCode?: string;
 }
 
 type ResponseNormalizer = (
@@ -86,10 +90,6 @@ export function transformResponseWithOutcome(
   if (source.statusCode >= 400) {
     return { response: transformErrorResponse(source, parsed, options) };
   }
-  const failure = source.statusCode < 300 ? failedAnswerError(parsed, options.from) : null;
-  if (failure) {
-    return { response: transformErrorResponse({ ...response, statusCode: failedAnswerStatus(failure) }, { error: failure }, options) };
-  }
 
   const normalized = normalize(parsed, {
     id: fallbackResponseId(response.requestId, options.to),
@@ -102,6 +102,14 @@ export function transformResponseWithOutcome(
   const noAnswer = response.statusCode < 300
     ? canonicalEndedWithoutAnswer(canonical)
     : undefined;
+  const failure = noAnswer !== undefined ? failedAnswerError(parsed, options.from) : null;
+  if (failure) {
+    return {
+      response: transformErrorResponse({ ...response, statusCode: failedAnswerStatus(failure) }, { error: failure }, options),
+      noAnswer,
+      ...(isNonEmptyString(failure.code) ? { errorCode: failure.code } : {}),
+    };
+  }
 
   const rendered = options.streamRequested
     ? {
@@ -130,9 +138,9 @@ const REQUEST_ERRORS = new Set<unknown>([
 ]);
 
 /**
- * The HTTP status of a failure sent with a 2xx: 400 when the request is at fault, so that the buyer
- * does not ask every seller, else 502. A rate limit is a 502 too: the buyer asks a 429's seller again
- * up to twice, and a seller charges for each 2xx it sends.
+ * The HTTP status of a failure sent with a 2xx: 400 when the request is at fault, so that the client
+ * does not retry it, else 502. A rate limit is a 502 too: the buyer asks a 429's seller again up to
+ * twice, and a seller charges for each 2xx it sends.
  */
 function failedAnswerStatus({ code, type }: Record<string, unknown>): number {
   // OpenAI types this one as a request error, but it is the seller's.
@@ -140,20 +148,26 @@ function failedAnswerStatus({ code, type }: Record<string, unknown>): number {
   return REQUEST_ERRORS.has(code) || REQUEST_ERRORS.has(type) ? 400 : 502;
 }
 
-/** An error about the seller's own account: its key, or its credit in the words node's `isUpstreamOutOfCredit` reads. */
-const SELLER_ACCOUNT_ERROR = /\b(?:invalid_api_key|authentication_error|permission_error|billing_error|credit_balance_exhausted|\w+_(?:spend|usage)_limit_exceeded|positive balance|insufficient[_ ](?:balance|credits?|funds)|insufficient_quota|billing_hard_limit_reached|credit balance is too low|out of credits?|extra usage)\b/i;
+/** Codes and types of an error about the seller's own account, beside the words for its credit. */
+const SELLER_ACCOUNT_ERROR = /\b(?:invalid_api_key|authentication_error|permission_error|billing_error|credit_balance_exhausted|\w+_(?:spend|usage)_limit_exceeded)\b/i;
 
-/** The error of a body that says it failed, or null. Never the body's output, nor anything of the seller's account. */
+/**
+ * The error of a body that says it failed, or null. Only the standard fields of an error: never the
+ * body's output, nor anything of the seller's account.
+ */
 function failedAnswerError(parsed: Record<string, unknown>, from: ServiceApiProtocol): Record<string, unknown> | null {
-  const { status } = parsed;
-  const error = isRecord(parsed.error) ? parsed.error : {};
-  const named = [error.code, error.type, error.message].some(isNonEmptyString);
-  if (!named && !(from === 'openai-responses' && (status === 'failed' || status === 'cancelled'))) return null;
-  const message = extractErrorMessage(parsed);
-  if (SELLER_ACCOUNT_ERROR.test(`${error.code} ${error.type} ${message}`)) {
+  const failed = from === 'openai-responses' && (parsed.status === 'failed' || parsed.status === 'cancelled');
+  // A bare `{"code":...,"message":...}` sent in place of an answer.
+  const flat = isNonEmptyString(parsed.code) && isNonEmptyString(parsed.message)
+    && !['choices', 'output', 'content'].some((field) => field in parsed);
+  const { code, type, param, ...error } = errorObjectOf(parsed, null) ?? (failed || flat ? parsed : {});
+  if (!failed && ![code, type, error.message].some(isNonEmptyString)) return null;
+  const message = isNonEmptyString(error.message) ? error.message : extractErrorMessage(parsed);
+  const text = [code, type, message].filter(isNonEmptyString).join(' ');
+  if (SELLER_ACCOUNT_ERROR.test(text) || mentionsUpstreamCreditExhaustion(text)) {
     return { type: 'upstream_unavailable', code: 'upstream_unavailable', message: 'The service is unavailable on this seller right now' };
   }
-  return named ? error : { message };
+  return { message, type, param, code: typeof code === 'object' ? null : code };
 }
 
 function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {

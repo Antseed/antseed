@@ -67,6 +67,7 @@ export {
   MAX_MULTIPART_TEXT_FIELD_BYTES,
   SPEECH_REQUEST_FIELDS,
   extractSpeechRequestFacts,
+  mentionsUpstreamCreditExhaustion,
   speechAudioDelivered,
   type SpeechRequestFacts,
   toNonNegativeInt,

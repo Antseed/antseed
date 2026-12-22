@@ -5113,8 +5113,8 @@ export class BuyerProxy {
       if (result.done) return
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
-      // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
-      if (result.errorMessage !== null || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
+      // transport failure, timeout or empty 2xx (the seller may have done paid work) or a buyer-side fault.
+      if (result.errorMessage !== null || result.emptyAnswer || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
       log(`Recommendation ${recommendation.peerId ? `${recommendation.peerId.slice(0, 12)}...@` : ''}${recommendation.serviceId} failed (${result.statusCode}); trying the next recommendation.`)
     }
     if (signal.aborted) return
@@ -6281,22 +6281,26 @@ export class BuyerProxy {
       // Translated 2xx JSON replies follow the adapter's canonical no-answer verdict
       // (`endedWithoutAnswer`), matching streamed translations; native and non-JSON replies
       // keep the raw emptiness check.
-      const recognizedEmptyAnswer = response.statusCode < 300 && !isVideo && (
+      const recognizedEmptyAnswer = !isVideo && (
         adaptedNoAnswer !== undefined
           ? adaptedNoAnswer
-          : isEmptyAnswer(response.headers['content-type'], response.body)
+          : response.statusCode < 300 && isEmptyAnswer(response.headers['content-type'], response.body)
       )
+      // A 2xx that said it failed is an error for the client, but the seller may have charged for it:
+      // like any 2xx, only an empty one is asked of another seller, once.
+      const failedAnswer = adaptedNoAnswer !== undefined && response.statusCode >= 400
       // Only an automatically chosen seller's empty answer is retried or counted against it.
       const emptyAutoRoutedAnswer = recognizedEmptyAnswer && !pinned
       const retryEmptyAnswer = extraAttempt && emptyAutoRoutedAnswer
-      if (retryEmptyAnswer || shouldTryNextPeer(response.statusCode, {
+      if (retryEmptyAnswer || !failedAnswer && shouldTryNextPeer(response.statusCode, {
         modelNotFound,
         pinned,
         gatewayAutoRoute,
         extraAttempt: extraAttempt && responseFault !== 'buyer',
         buyerFault: responseFault === 'buyer',
       })) {
-        return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer }
+        // A failed answer's model_not_found must not lift the limit of one more seller.
+        return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound: modelNotFound && !failedAnswer, emptyAnswer: retryEmptyAnswer }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
@@ -6440,7 +6444,7 @@ export class BuyerProxy {
       let prepared = adaptBuyerFaultErrorResponse(upstreamJson, requestProtocol)
       // Read before translation: a Messages error has no `code`, so a translated reply no longer says it.
       // No later step adds that code to a 400 or 404, so this verdict is the reply's.
-      const modelNotFound = !isControlPlaneServicesPath(requestForPeer.path) && isModelNotFoundResponse(prepared)
+      let modelNotFound = !isControlPlaneServicesPath(requestForPeer.path) && isModelNotFoundResponse(prepared)
       const freeTierRefusal = adaptFreeTierRefusal(prepared)
       prepared = freeTierRefusal ?? adaptPeerResponse(prepared)
       let adaptedNoAnswer: boolean | undefined
@@ -6454,6 +6458,7 @@ export class BuyerProxy {
         const adapted = adaptResponse(prepared)
         // A seller's 200 can become an error only here, after the marker check above.
         prepared = sanitizePeerBuyerFaultMarker(adapted.response)
+        if (adapted.errorCode === 'model_not_found') modelNotFound = true
         // Do not blame the seller when the raw reply carried valid output the adapter cannot translate,
         // while keeping incomplete-client attribution for the empty reply the client received.
         if (adapted.noAnswer === true && readAnswerBody(upstream.headers['content-type'], upstream.body).hasAnswer) {
@@ -6669,7 +6674,8 @@ export class BuyerProxy {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
           this._recordPeerResponseHealth(
-            selectedPeer.peerId, healthStatusFor(responseForClient), requestForPeer.path, { streamFailed: interruptionReason !== null },
+            // A translated 2xx shows the seller is up, even when it said it failed.
+            selectedPeer.peerId, healthStatusFor(adaptedNoAnswer === undefined ? responseForClient : response), requestForPeer.path, { streamFailed: interruptionReason !== null },
           )
         }
 
@@ -6775,7 +6781,7 @@ export class BuyerProxy {
         if (responseFault === 'buyer') {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
-          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path)
+          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(adaptedNoAnswer === undefined ? response : upstreamResponse), requestForPeer.path)
         }
 
         return finishBufferedResponse(response, {
