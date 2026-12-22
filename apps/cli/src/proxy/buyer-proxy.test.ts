@@ -8884,8 +8884,6 @@ test('requests of one conversation with no session id stay on one seller; other 
   })
   ;(proxy as any)._getPeers = async () => [cheap, pricier]
   ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
-  // A fixed secret, so each conversation's key, and with it its seller, is the same on every run.
-  ;(proxy as any)._sessionHashSecret = new Uint8Array(32).fill(1)
   const served: string[] = []
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
     served.push(peer.peerId)
@@ -8936,52 +8934,100 @@ function makeSpreadingProxy(adaptiveRouting: { random: () => number; exploration
   })
   ;(proxy as any)._getPeers = async () => sellers ?? [cheap, pricier]
   ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
-  const served: Array<{ peerId: string; session: string | undefined }> = []
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string; headers: Record<string, string> }) => {
-    served.push({ peerId: peer.peerId, session: request.headers['session_id'] })
-    return jsonResponse(request.requestId, 200, answer())
-  }
+  const forwarded = captureForwardedHeaders(proxy)
   const send = (body: Record<string, unknown>, headers: Record<string, string> = SDK_HEADERS) =>
     invokeProxy(proxy, makeProxyRequest({ headers, body: { model: 'gpt-5', ...body } }))
-  return { proxy, served, send, cheap, pricier, extra }
+  return { proxy, forwarded, send, cheap, pricier, extra }
 }
 
 test('a chained Responses request or one with its own session_id gets no derived session', async () => {
-  const { served, send } = makeSpreadingProxy({ random: () => 0, explorationRate: 0 })
+  const { forwarded, send } = makeSpreadingProxy({ random: () => 0, explorationRate: 0 })
   await send({ instructions: 'be brief', input: 'What is 2+2?' })
   await send({ instructions: 'be brief', previous_response_id: 'resp_1', input: 'And 3+3?' })
-  assert.match(served[0]?.session ?? '', DERIVED_SESSION)
-  assert.equal(served[1]?.session, undefined, 'its body holds only the new turn')
   await send({ input: 'What is 2+2?' }, { ...SDK_HEADERS, session_id: 'client-session' })
-  assert.equal(served[2]?.session, 'client-session', 'a client session_id is kept as sent')
+  const [first, chained, named] = forwarded.map(entry => entry.headers['session_id'])
+  assert.match(first ?? '', DERIVED_SESSION)
+  assert.equal(chained, undefined, 'its body holds only the new turn')
+  assert.equal(named, 'client-session', 'a client session_id is kept as sent')
 })
 
 test('a conversation that opens with a title-like prompt or an image keeps one derived session', async () => {
-  const { served, send } = makeSpreadingProxy({ random: () => 0, explorationRate: 0 })
+  const { forwarded, send } = makeSpreadingProxy({ random: () => 0, explorationRate: 0 })
   const image = { role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] }
   for (const opening of [{ role: 'user', content: 'Write a short title for my book' }, image]) {
-    served.length = 0
+    forwarded.length = 0
     await send({ messages: [opening] })
-    await send({ messages: [opening, { role: 'assistant', content: 'Here you go.' }, { role: 'user', content: 'Make it shorter.' }] })
-    assert.match(served[0]?.session ?? '', DERIVED_SESSION)
-    assert.equal(served[1]?.session, served[0]?.session)
+    await send({ messages: laterTurn([opening]) })
+    assert.match(forwarded[0]?.headers['session_id'] ?? '', DERIVED_SESSION)
+    assert.equal(forwarded[1]?.headers['session_id'], forwarded[0]?.headers['session_id'])
   }
 })
 
-test('the first turn of a conversation with a derived session may probe a stale seller; later turns never do', async () => {
-  const { cheap, extra } = makeModelSellers()
-  const { served, send } = makeSpreadingProxy({ random: () => 0, explorationRate: 1 }, [cheap, extra])
-  const opening = [{ role: 'user', content: 'Refactor the payment service.' }]
-  // The later turn goes first, so the stale seller is still stale for both.
-  await send({ messages: [...opening, { role: 'assistant', content: 'Done.' }, { role: 'user', content: 'Now the tests.' }] })
-  await send({ messages: opening })
-  assert.deepEqual(served.map(entry => entry.peerId), [cheap.peerId, extra.peerId])
-  assert.equal(served[1]?.session, served[0]?.session)
+const OPENING = [{ role: 'user', content: 'Refactor the payment service.' }]
+/** The conversation that opened with `opening`, `turns` answers later. */
+const laterTurn = (opening: unknown[], turns = 1): unknown[] => [
+  ...opening,
+  ...Array.from({ length: turns }, (_, n) => [{ role: 'assistant', content: `answer ${n}` }, { role: 'user', content: `turn ${n + 2}` }]).flat(),
+]
 
-  // A chat keeps today's rule: its key never probes, on any turn.
-  const chat = makeSpreadingProxy({ random: () => 0, explorationRate: 1 }, [cheap, extra])
-  await chat.send({ messages: opening, prompt_cache_key: 'chat-1' })
-  assert.deepEqual(chat.served.map(entry => entry.peerId), [cheap.peerId])
+test('a conversation with no session id stays on the seller that answered its first turn, also one the buyer probed', async () => {
+  const { cheap, extra } = makeModelSellers()
+  const { forwarded, send } = makeSpreadingProxy({ random: () => 0, explorationRate: 1 }, [cheap, extra])
+  await send({ messages: OPENING })
+  await send({ messages: laterTurn(OPENING, 1) })
+  await send({ messages: laterTurn(OPENING, 2) })
+  assert.deepEqual(forwarded.map(entry => entry.peerId), [extra.peerId, extra.peerId, extra.peerId], 'the probed seller holds the cache')
+  await send({ messages: laterTurn(OPENING, 3) }, { ...SDK_HEADERS, 'x-antseed-prefer-peer': cheap.peerId })
+  assert.equal(forwarded.at(-1)?.peerId, cheap.peerId, 'the client\'s own preference wins')
+})
+
+test('separate calls that share an opening keep spreading over sellers', async () => {
+  const instruction = { role: 'user', content: 'Summarize the document.' }
+  const batches: Record<string, (n: number) => unknown[]> = {
+    'the same prompt': () => [instruction],
+    'one instruction, then a document': n => [instruction, { role: 'user', content: `document ${n}` }],
+    'the same examples, then a document': n => [instruction, { role: 'assistant', content: 'An example.' }, { role: 'user', content: `document ${n}` }],
+  }
+  for (const [name, messages] of Object.entries(batches)) {
+    let draw = 0
+    const { forwarded, send, cheap } = makeSpreadingProxy({ random: () => { draw = (draw + 0.37) % 1; return draw }, explorationRate: 0 })
+    for (let n = 0; n < 30; n += 1) await send({ messages: messages(n) })
+    const onCheap = forwarded.filter(entry => entry.peerId === cheap.peerId).length
+    assert.ok(onCheap >= 8 && onCheap <= 22, `${name}: ${onCheap} of ${forwarded.length} on one seller`)
+  }
+})
+
+test('a conversation with no session id follows a failover, but not a seller that answered with an error', async () => {
+  const { proxy, forwarded, send, cheap, pricier } = makeSpreadingProxy({ random: () => 0, explorationRate: 0 })
+  const answerFrom = (proxy as any)._node.sendRequest
+  const statuses = new Map<string, number>()
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string; headers: Record<string, string> }) => {
+    const ok = await answerFrom(peer, request)
+    const status = statuses.get(peer.peerId)
+    return status ? jsonResponse(request.requestId, status, { error: { type: 'invalid_request_error', message: 'refused' } }) : ok
+  }
+
+  statuses.set(cheap.peerId, 503)
+  assert.equal((await send({ messages: OPENING })).statusCode, 200)
+  statuses.clear()
+  await send({ messages: laterTurn(OPENING, 1) })
+  assert.deepEqual(forwarded.map(entry => entry.peerId), [cheap.peerId, pricier.peerId, pricier.peerId])
+
+  statuses.set(pricier.peerId, 503)
+  statuses.set(cheap.peerId, 400)
+  assert.equal((await send({ messages: laterTurn(OPENING, 2) })).statusCode, 400)
+  assert.equal(forwarded.at(-1)?.peerId, cheap.peerId)
+  assert.equal([...(proxy as any)._derivedSessionAnswers.values()][0].peerId, pricier.peerId)
+})
+
+test('the buyer remembers the sellers of at most 10,000 derived sessions, dropping the one answered longest ago', () => {
+  const { proxy, cheap } = makeSpreadingProxy({ random: () => 0, explorationRate: 0 })
+  const answers = (proxy as any)._derivedSessionAnswers as Map<string, unknown>
+  for (let n = 0; n < 10_000; n += 1) (proxy as any)._recordDerivedSessionAnswer(`session-${n}`, cheap.peerId, 1)
+  ;(proxy as any)._recordDerivedSessionAnswer('session-0', cheap.peerId, 3)
+  ;(proxy as any)._recordDerivedSessionAnswer('session-10000', cheap.peerId, 1)
+  assert.equal(answers.size, 10_000)
+  assert.deepEqual(['session-0', 'session-1', 'session-2'].map(session => answers.has(session)), [true, false, true])
 })
 
 test('spreading stays on sellers with an open channel instead of reserving on new ones', async () => {

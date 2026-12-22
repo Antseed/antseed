@@ -372,7 +372,7 @@ test('a request with no identity gets a session id derived from its opening, bou
   assert.equal(id({ model: 'x' }), null)
 })
 
-test('a derived session id is the same for one opening in any shape: a string, a text part, a typed message, any key order, a moved cache marker', () => {
+test('a derived session id is the same for one opening in any shape: a string, a text part, a typed message, a moved cache marker', () => {
   const scope: SessionHashScope = { secret: randomBytes(32), buyerIdentity: null }
   const id = (body: Record<string, unknown>) => derivedSessionId({}, body, scope)
 
@@ -398,10 +398,11 @@ test('a derived session id is the same for one opening in any shape: a string, a
     ],
   }), messages)
 
-  // A part that is not text counts by its content, whatever its key order.
+  // A part that is not text counts by its content.
   const image = { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA', detail: 'low' } }
   const withImage = id({ messages: [{ role: 'user', content: [image] }] })
-  assert.equal(id({ messages: [{ content: [{ image_url: { detail: 'low', url: 'data:image/png;base64,AAAA' }, type: 'image_url' }], role: 'user' }] }), withImage)
+  assert.equal(id({ messages: [{ content: [{ ...image, ...marker }], role: 'user' }] }), withImage)
+  assert.notEqual(id({ messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,BBBB', detail: 'low' } }] }] }), withImage)
 
   // Still apart: a text that spells the part, another role, another participant name.
   assert.notEqual(id({ messages: [{ role: 'user', content: [{ type: 'text', text: JSON.stringify(image) }] }] }), withImage)

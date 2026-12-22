@@ -161,6 +161,7 @@ import {
   UPSTREAM_SESSION_HEADER,
   requestClientTool,
   hasEarlierTurns,
+  messageCount,
   trackedSessionKey,
   isCompletionRequestPath,
   isTitleGenerationRequest,
@@ -358,6 +359,8 @@ export const BUYER_RESTART_EXIT_CODE = 75
 const CHAT_REQUEST_PROTOCOLS: readonly ServiceApiProtocol[] = ['openai-chat-completions', 'openai-responses', 'anthropic-messages']
 
 const MIN_RESTART_INTERVAL_MS = 30_000
+/** Derived sessions whose last seller the buyer remembers, as many as the chats it keeps. */
+const MAX_DERIVED_SESSIONS = 10_000
 const BALANCE_CACHE_TTL_MS = 15_000
 /** A balance up to this much past its TTL is answered at once while it refreshes. */
 const BALANCE_REVALIDATE_MS = 45_000
@@ -899,8 +902,8 @@ type BuyerDispatchContext = {
   chatPinnedModel: string | null
   preferredConversationPeerId: string | null
   routingConversationKey: string | null
-  /** Seller key of a conversation whose session the buyer derived (the client named none). */
-  derivedAffinityKey: string | null
+  /** The `session_id` the buyer derived for a client that named no session. */
+  derivedSession: string | null
   /** Gateway spend tag of the client request; router purchases and attempts get new IDs and inherit it. */
   spendAttributionTag: string | null
   /** Request IDs tracked for chat spend while this client request runs; ended when it is done. */
@@ -1614,6 +1617,8 @@ export class BuyerProxy {
   private readonly _conversations = new ConversationStore()
   /** Keys every session id this buyer derives, so no other buyer derives the same one. Never stored. */
   private readonly _sessionHashSecret = randomBytes(32)
+  /** By derived session: the seller that last answered it, and how many messages that request had. Oldest answer first. */
+  private readonly _derivedSessionAnswers = new Map<string, { peerId: string; messages: number }>()
   /**
    * Wall-clock of the last model-request activity (dispatch or streamed
    * frame). Exposed on /_antseed/buyer-usage so the desktop pill can show a
@@ -2155,8 +2160,6 @@ export class BuyerProxy {
     deterministic?: boolean
     /** Stable key of the conversation, so all its turns go to the seller holding its prompt cache. */
     affinityKey?: string | null
-    /** Probe a stale seller even with an `affinityKey` (a derived key's first turn). */
-    allowProbe?: boolean
     /** The buyer's open-channel sellers, when the caller plans many models and read them once. */
     openChannels?: () => Set<string> | null
   }) {
@@ -2329,7 +2332,6 @@ export class BuyerProxy {
     }), this._sellerHealth, shape, {
       now,
       affinityKey: input.affinityKey ?? null,
-      allowProbe: input.allowProbe ?? false,
       ...this._adaptiveRouting,
       // The preview keeps the real sharing pool (so it can show who shares the
       // traffic) but always draws its first seller and never probes.
@@ -4908,7 +4910,7 @@ export class BuyerProxy {
       Object.assign(serializedReq.headers, withUpstreamSessionHeader(serializedReq.headers, conversationIdentity))
     }
     // A client that names no session (a plain SDK call) is not a chat, but its
-    // conversation still needs one upstream session and one seller for its prompt cache.
+    // conversation still needs one upstream session for its prompt cache.
     const derivedSession = isConversationRequest && !conversationIdentity
       ? derivedSessionId(serializedReq.headers, conversationBody, { secret: this._sessionHashSecret, buyerIdentity: buyerIdentity ?? null })
       : null
@@ -5016,7 +5018,7 @@ export class BuyerProxy {
       preferredConversationPeerId,
       // Cache-reuse observations only feed a router, so skip them when none is configured.
       routingConversationKey: activeSelection ? routingConversationKey : null,
-      derivedAffinityKey: derivedSession ? `derived:${derivedSession}` : null,
+      derivedSession,
       spendAttributionTag,
       trackedRequestIds: [],
     }
@@ -5346,6 +5348,14 @@ export class BuyerProxy {
     else res.once('finish', () => this._conversations.recordAnswer(conversationId, route))
   }
 
+  private _recordDerivedSessionAnswer(session: string, peerId: string, messages: number): void {
+    this._derivedSessionAnswers.delete(session)
+    this._derivedSessionAnswers.set(session, { peerId: peerId.toLowerCase(), messages })
+    if (this._derivedSessionAnswers.size > MAX_DERIVED_SESSIONS) {
+      this._derivedSessionAnswers.delete(this._derivedSessionAnswers.keys().next().value!)
+    }
+  }
+
   /** Send a fixed-model or pinned-seller request without buying a model recommendation. */
   private async _dispatchDirectModelRequest(res: ServerResponse, context: BuyerDispatchContext): Promise<void> {
     const prepared = this._prepareInferenceRequest(res, context)
@@ -5376,7 +5386,7 @@ export class BuyerProxy {
     const nativeVideo = nativeVideoRoute(request)
     let serializedReq = request
     const { requiredParameters, requestPolicy, signal, effectivePinnedPeer,
-      preferredConversationPeerId, routingConversationKey, derivedAffinityKey } = context
+      preferredConversationPeerId, routingConversationKey, derivedSession, conversationBody } = context
     const {
       body: servicePinBody,
       headers: servicePinHeaders,
@@ -5503,9 +5513,14 @@ export class BuyerProxy {
         selection = selectModelPeers(discoveredPeers)
       }
       const router = this._node.router
-      // A conversation (the client's session id or prompt-cache key, or a session
-      // the buyer derived) stays on one seller so its prompt cache keeps paying off.
-      const affinityKey = routingConversationKey ?? promptCacheKey(serializedReq) ?? derivedAffinityKey
+      // Conversations the client identifies (session id, prompt-cache key)
+      // stay on one seller so its prompt cache keeps paying off.
+      const affinityKey = routingConversationKey ?? promptCacheKey(serializedReq)
+      // One the buyer derived a session for goes back to the seller that answered
+      // it last, but only when this request continues that turn. Sharing an opening
+      // is no proof: a batch over one prompt or the same examples keeps spreading.
+      const derivedAnswer = derivedSession && hasEarlierTurns(conversationBody) ? this._derivedSessionAnswers.get(derivedSession) : undefined
+      const derivedSeller = derivedAnswer && messageCount(conversationBody) > derivedAnswer.messages ? derivedAnswer.peerId : null
       const shape = requestShape(serializedReq)
       const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({
         modelPeers: selection.candidatePeers,
@@ -5517,10 +5532,8 @@ export class BuyerProxy {
         explicitProvider,
         requiredParameters: routeRequiredParameters,
         requestPolicy,
-        preferredPeerId: preferredConversationPeerId,
+        preferredPeerId: preferredConversationPeerId ?? derivedSeller,
         affinityKey,
-        // A derived key's first turn may still probe a stale seller, as it could before it had a key.
-        allowProbe: derivedAffinityKey !== null && !hasEarlierTurns(context.conversationBody),
         ...(deterministic ? { deterministic } : {}),
       })
       let plan = planRoutes(selection)
@@ -5768,6 +5781,7 @@ export class BuyerProxy {
             if (trackedConversationId && answered) {
               this._recordConversationRoute(res, trackedConversationId, `${selected.peer.peerId}@${selected.serviceId}`, conversationPinAtRouting, result)
             }
+            if (derivedSession && answered) this._recordDerivedSessionAnswer(derivedSession, selected.peer.peerId, messageCount(conversationBody))
             return result
           }
           // Never retry a video on another seller: a create may already have
