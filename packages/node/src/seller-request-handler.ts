@@ -1010,7 +1010,7 @@ export class SellerRequestHandler {
             // deposit: the buyer treats a higher one as exhausted even without the code.
             const askAgain = !isBlocked && spm.askAfterRestart(session.sessionId);
             const target = askAgain ? reserveMax : spent;
-            const isAlreadyExhausted = reserveMax > 0n && (accepted >= reserveMax || target > reserveMax);
+            const isAlreadyExhausted = reserveMax > 0n && (accepted >= reserveMax || spent > reserveMax);
             const isFullyExhausted = !askAgain && (isBlocked || estimatedCostExceedsLockedReserve || isAlreadyExhausted);
             const requirements = {
               ...baseRequirements,
@@ -1029,14 +1029,12 @@ export class SellerRequestHandler {
                 reason = 'insufficient locked reserve for estimated request';
               }
               debugLog(`[SellerHandler] Session ${reason} for ${buyerPeerId.slice(0, 12)}... (spent=${spent} accepted=${accepted} target=${target} reserveMax=${reserveMax} remainingLockedReserve=${remainingLockedReserve} reserveEstimateOverdraft=${reserveEstimateOverdraft ?? 'disabled'} effectiveEstimateLimit=${effectiveEstimateLimit ?? 'disabled'} estimatedRequestCost=${estimatedRequestCost} estimatedInputTokens=${requestCostEstimate?.inputTokens ?? 0} estimatedMaxOutputTokens=${requestCostEstimate?.maxOutputTokens ?? 0}) — returning 402`);
-              if (isBlocked || isAlreadyExhausted || estimatedCostExceedsLockedReserve) {
-                // Default settleSession() performs final close(); do not use
-                // settleOnly here because exhausted channels must release the
-                // buyer's unused reserve before the buyer opens a replacement.
-                void spm.closeSessionWhenIdle(buyerPeerId).catch((err) => {
-                  debugWarn(`[SellerHandler] Failed to close exhausted session: ${err instanceof Error ? err.message : err}`);
-                });
-              }
+              // Default settleSession() performs final close(); do not use
+              // settleOnly here because exhausted channels must release the
+              // buyer's unused reserve before the buyer opens a replacement.
+              void spm.closeSessionWhenIdle(buyerPeerId).catch((err) => {
+                debugWarn(`[SellerHandler] Failed to close exhausted session: ${err instanceof Error ? err.message : err}`);
+              });
             } else {
               const comparator = spent > accepted ? '>' : '==';
               debugLog(`[SellerHandler] Budget exhausted for ${buyerPeerId.slice(0, 12)}... (spent=${spent} ${comparator} accepted=${accepted}) — returning 402 with requiredCumulativeAmount=${target}, awaiting higher SpendingAuth`);
