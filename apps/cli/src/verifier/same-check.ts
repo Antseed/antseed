@@ -136,7 +136,7 @@ export function createPublishedFlagReader(chain: PublishedFlagChain, fetchText: 
     reportRound: (agentId, service) => chain.reportRound(agentId, service),
     blockTimestamp: async (blockNumber) => {
       const block = await chain.provider.getBlock(blockNumber)
-      if (!block) throw new Error(`block ${blockNumber} is unavailable`)
+      if (!block) throw Object.assign(new Error(`block ${blockNumber} is unavailable`), { code: 'RPC_UNAVAILABLE' })
       return block.timestamp
     },
   }

@@ -46,7 +46,7 @@ import { retireEpochQuestionSet } from '../../../verifier/probe-bank.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { DIFF_HOLD_EPOCHS, diffHolds } from '../../../verifier/diff-hold.js'
 import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
-import { buyerIdentityAddress, knownDefaultBuyerAddress } from '../../../buyer-identities/store.js'
+import { buyerIdentityAddress } from '../../../buyer-identities/store.js'
 import { createVerifierClient, requireCryptoConfig, useVerifierEventCache } from '../../payment-utils.js'
 import { keystoreAddress, resolveAuditorAddress, resolveAuditorSigner, type AuditorSigner, type AuditorSource } from './auditor-identity.js'
 import { writeEpochOverview } from '../../../verifier/epoch-overview.js'
@@ -234,7 +234,6 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         skipped: Boolean(report.skipped),
         address,
         source,
-        dataDir: globalOptions.dataDir,
         getBalance: (addr) => verifierClient.provider.getBalance(addr),
       }))
       const publishIpfs = options.publishIpfs !== false
@@ -948,28 +947,20 @@ export async function acquireSubmitLock(evidenceDir: string): Promise<FileLock |
 }
 
 /**
- * Reads auditor gas telemetry for `health.json` on real submits without creating a buyer identity key.
- * Skipped runs (`--dry-run` / `--publish-only`) touch neither the identity store nor the chain.
+ * Reads auditor gas telemetry for `health.json` on real submits; skipped runs (`--dry-run` / `--publish-only`) read nothing.
+ * Whether a keystore holds a buyer's wallet is not known here, so no alert names its address.
  */
 export async function readSubmitGasTelemetry(input: {
   skipped: boolean
   address: string
   source: AuditorSource | AuditorSigner['source']
-  dataDir: string
   getBalance: (address: string) => Promise<bigint>
-  readBuyerAddress?: (dataDir: string) => Promise<string | null>
-}): Promise<Pick<SubmitReport, 'auditorAddress' | 'auditorUsesBuyerIdentity' | 'buyerAddressUnknown' | 'ethBalanceWei'>> {
+}): Promise<Pick<SubmitReport, 'auditorAddress' | 'auditorUsesBuyerIdentity' | 'ethBalanceWei'>> {
   if (input.skipped) return {}
-  const readBuyer = input.readBuyerAddress ?? knownDefaultBuyerAddress
-  const buyerAddress = input.source === 'data-dir'
-    ? input.address
-    : await readBuyer(input.dataDir)
   const usesBuyerIdentity = input.source === 'data-dir'
-    || (buyerAddress !== null && input.address.toLowerCase() === buyerAddress.toLowerCase())
   return {
     auditorAddress: usesBuyerIdentity ? null : input.address,
     auditorUsesBuyerIdentity: usesBuyerIdentity,
-    ...(buyerAddress === null ? { buyerAddressUnknown: true as const } : {}),
     ethBalanceWei: await input.getBalance(input.address).catch(() => null),
   }
 }

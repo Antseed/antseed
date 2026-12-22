@@ -166,7 +166,7 @@ test('gas: low under 0.001 ETH, out when a submit could not pay, unknown when un
   }), NOW).issues
   assert.equal(buyerGasLow.length, 1)
   assert.equal(buyerGasLow[0]!.type, 'verifier.gas_low')
-  assert.equal(buyerGasLow[0]!.data['auditor_address'], null)
+  assert.ok(!('auditor_address' in buyerGasLow[0]!.data))
   assert.doesNotMatch(buyerGasLow[0]!.message, /0xbuyer|Send ETH on Base to/)
   assert.match(buyerGasLow[0]!.message, /separate approved auditor keystore/)
 
@@ -175,7 +175,7 @@ test('gas: low under 0.001 ETH, out when a submit could not pay, unknown when un
   }), NOW).issues
   assert.equal(buyerGasOut.length, 1)
   assert.equal(buyerGasOut[0]!.type, 'verifier.gas_out')
-  assert.equal(buyerGasOut[0]!.data['auditor_address'], null)
+  assert.ok(!('auditor_address' in buyerGasOut[0]!.data))
   assert.doesNotMatch(buyerGasOut[0]!.message, /0xbuyer|Send ETH on Base to/)
   assert.match(buyerGasOut[0]!.message, /separate approved auditor keystore/)
 })

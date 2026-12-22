@@ -147,33 +147,25 @@ function checkRun(run: NonNullable<VerifierHealthV1['run']>, { add, over }: Veri
 
 function checkGas(submit: NonNullable<VerifierHealthV1['submit']>, { add, over, supersede }: VerifierCheckHelpers): void {
   const balance = /^\d+$/.test(submit.ethBalanceWei ?? '') ? BigInt(submit.ethBalanceWei!) : null
-  const usesBuyerIdentity = submit.usesBuyerIdentity === true
-  const auditorAddress = usesBuyerIdentity || submit.buyerAddressUnknown ? null : submit.auditorAddress
-  const gasData = { auditor_address: auditorAddress, eth_balance: balance === null ? null : formatEther(balance) }
-  const wallet = auditorAddress ? `the auditor wallet ${auditorAddress}` : 'the auditor wallet'
-  const separateSignerAdvice = usesBuyerIdentity
+  const gasData = { eth_balance: balance === null ? null : formatEther(balance) }
+  // No address: the keystore may hold a buyer's wallet by mistake, and the verifier does not know every buyer identity.
+  const advice = submit.usesBuyerIdentity
     ? 'Configure a separate approved auditor keystore (verifier.keystore) and fund that wallet with ETH on Base instead of sending funds to the buyer signing wallet.'
-    : submit.buyerAddressUnknown
-      ? 'The buyer’s wallet address could not be checked, so the auditor wallet may be the buyer’s, which should not hold ETH. '
-        + 'Check that verifier.keystore is a separate approved auditor keystore, or set one up, before you fund it.'
-      : null
+    : 'Top up ETH on Base in the wallet of your separate approved auditor keystore (verifier.keystore). '
+      + 'Check first that it is not the buyer’s wallet, which should not hold ETH.'
   const gasOutActive = submit.kind === 'gas_out' || (submit.gasOut !== undefined && submit.gasOut !== null)
   const freshBalance = submit.ethBalanceAt === undefined || submit.ethBalanceAt === submit.at
   if (gasOutActive) {
     add({
       type: 'verifier.gas_out', severity: 'critical', title: 'Auditor wallet is out of ETH',
-      message: separateSignerAdvice
-        ? `A submit failed because it cannot pay for gas. ${separateSignerAdvice}`
-        : `A submit failed because it cannot pay for gas. Send ETH on Base to ${wallet}.`,
+      message: `A submit failed because it cannot pay for gas. ${advice}`,
       data: gasData,
     })
     supersede('verifier.gas_low')
   } else if (balance !== null && balance < LOW_GAS_WEI) {
     add({
       type: 'verifier.gas_low', severity: 'warning', title: 'Auditor wallet is low on ETH',
-      message: separateSignerAdvice
-        ? `${formatEther(balance)} ETH left, below ${formatEther(LOW_GAS_WEI)} ETH. ${separateSignerAdvice}`
-        : `${formatEther(balance)} ETH left, below ${formatEther(LOW_GAS_WEI)} ETH. Send ETH on Base to ${wallet} so results can still be submitted.`,
+      message: `${formatEther(balance)} ETH left, below ${formatEther(LOW_GAS_WEI)} ETH. ${advice}`,
       data: gasData,
     })
     supersede('verifier.gas_out')

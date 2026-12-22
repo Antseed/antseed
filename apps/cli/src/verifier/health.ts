@@ -463,7 +463,6 @@ export interface SubmitReport {
   auditorAddress?: string | null
   /** True when `submit` is signing with the buyer hot wallet rather than a separate auditor keystore. */
   auditorUsesBuyerIdentity?: boolean
-  buyerAddressUnknown?: true
   ethBalanceWei?: bigint | null
   /** Transactions still pending, so nothing (more) was sent. */
   pendingTxCount?: number
@@ -519,10 +518,10 @@ export function lostEpochNoticeExpired(lostEpoch: string, currentEpoch: string):
 
 function nextSubmitGasState(
   previous: SubmitHealth,
-  report: Pick<SubmitReport, 'auditorAddress' | 'auditorUsesBuyerIdentity' | 'buyerAddressUnknown' | 'ethBalanceWei' | 'sent'>,
+  report: Pick<SubmitReport, 'auditorAddress' | 'auditorUsesBuyerIdentity' | 'ethBalanceWei' | 'sent'>,
   kind: SubmitHealthKind,
   now: number,
-): Pick<SubmitHealth, 'ethBalanceWei' | 'ethBalanceAt' | 'auditorAddress' | 'usesBuyerIdentity' | 'buyerAddressUnknown' | 'gasOut'> {
+): Pick<SubmitHealth, 'ethBalanceWei' | 'ethBalanceAt' | 'auditorAddress' | 'usesBuyerIdentity' | 'gasOut'> {
   const prevUsesBuyer = previous.usesBuyerIdentity === true
   const signerReported = report.auditorUsesBuyerIdentity !== undefined || report.auditorAddress !== undefined
   const usesBuyerIdentity = report.auditorUsesBuyerIdentity ?? (report.auditorAddress !== undefined ? false : prevUsesBuyer)
@@ -548,7 +547,6 @@ function nextSubmitGasState(
     ethBalanceAt,
     auditorAddress,
     ...(usesBuyerIdentity ? { usesBuyerIdentity: true } : {}),
-    ...((signerReported ? report : previous).buyerAddressUnknown ? { buyerAddressUnknown: true as const } : {}),
     gasOut,
   }
 }

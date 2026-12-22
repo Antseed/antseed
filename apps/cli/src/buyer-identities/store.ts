@@ -222,16 +222,6 @@ export async function buyerIdentityAddress(dataDir: string, name: string): Promi
 }
 
 /**
- * The default wallet the buyer pays from, also when its key is locked; null when this process cannot tell.
- * A desktop's buyer runs on identity.enc, so an identity.key beside it may be another wallet.
- */
-export async function knownDefaultBuyerAddress(dataDir: string): Promise<string | null> {
-  const loaded = await loadDefaultBuyerIdentity(dataDir).catch(() => null)
-  if (loaded?.fromEnv && loaded.identity) return loaded.identity.wallet.address
-  return await hasDesktopIdentity(dataDir) ? null : storedDefaultIdentityAddress(dataDir)
-}
-
-/**
  * The address of the default wallet stored in a data dir (its identity.key),
  * never ANTSEED_IDENTITY_HEX: for a data dir that is not the one this
  * process's buyer runs on, such as a freshly imported bundle. The node's

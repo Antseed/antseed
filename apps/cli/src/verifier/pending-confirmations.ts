@@ -209,14 +209,14 @@ export function waitingReportBlocks(reports: ReadonlyMap<string, EpochReport>): 
   return [...blocks]
 }
 
-/** Unix seconds of each block; a block the node cannot return is an error, so no two auditors work out different turns. */
+/** Unix seconds of each block; a block the node cannot return is an RPC error, so no two auditors work out different turns. */
 export async function loadBlockTimestamps(
   reader: { getBlock(block: number): Promise<{ timestamp: number } | null> },
   blocks: readonly number[],
 ): Promise<Map<number, number>> {
   const timestamps = await mapConcurrently(blocks, SETTLED_READ_CONCURRENCY, async (block) => {
     const header = await reader.getBlock(block)
-    if (!header) throw new Error(`block ${block} of an earlier report is unavailable`)
+    if (!header) throw Object.assign(new Error(`block ${block} of an earlier report is unavailable`), { code: 'RPC_UNAVAILABLE' })
     return [block, header.timestamp] as const
   })
   return new Map(timestamps)

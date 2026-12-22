@@ -1,17 +1,18 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { execFile } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { promisify } from 'node:util'
-import { encryptIdentityKey, identityFromPrivateKeyHex } from '@antseed/node'
 import { modelHash, serviceHash, verifierVerdict } from '@antseed/node/payments'
 import type { AuditPublicationV1, ModelAuditLedgerEntryV1, ModelAuditLedgerV1, PreparedModelAudit } from '../../../verifier/model-audit.js'
 import { modelAuditEvidencePath } from '../../../verifier/model-audit.js'
 import { VerifierEventCache, type RawEventSource } from '../../../verifier/event-cache.js'
 import type { ModelAuditedEvent } from '@antseed/node/payments'
 import { epochHealth, readVerifierHealth, recordSubmitHealth, updateVerifierHealth, type SubmitReport } from '../../../verifier/health.js'
+import { loadBlockTimestamps } from '../../../verifier/pending-confirmations.js'
+import { createPublishedFlagReader } from '../../../verifier/same-check.js'
+import { webhookBody } from '../../../gateway/alerts/channels.js'
+import { verifierIssueEvent } from '../../../gateway/alerts/events.js'
 import { checkVerifier } from '../../../gateway/alerts/verifier.js'
 import {
   applyNothingToSend, applySendTallyToReport, earlierAttemptToCheck, everythingOnChain, ownEpochSubmissions,
@@ -585,96 +586,48 @@ test('only standard unscoped submits or watch child submits record shared verifi
   assert.equal(shouldRecordSubmitHealth({ auditor: '0x1' }), false)
 })
 
-test('readSubmitGasTelemetry never creates a buyer identity key and skips --dry-run / --publish-only', async () => {
-  const { readdir } = await import('node:fs/promises')
-  const dataDir = await mkdtemp(join(tmpdir(), 'antseed-submit-gas-'))
-  const auditor = '0x00000000000000000000000000000000000000Aa'
-  try {
-    let balanceCalls = 0
-    const getBalance = async () => { balanceCalls += 1; return 5_000_000_000_000_000n }
-
-    // Skipped runs (--dry-run / --publish-only) do not touch identity store or chain.
-    assert.deepEqual(
-      await readSubmitGasTelemetry({ skipped: true, address: auditor, source: 'keystore', dataDir, getBalance }),
-      {},
-    )
-    assert.equal(balanceCalls, 0)
-    assert.deepEqual(await readdir(dataDir), [])
-
-    // Keystore-backed real submit in a fresh dataDir reads buyer identity without creating identity.key. The buyer may
-    // run elsewhere or on a key from its environment, so its address is unknown.
-    assert.deepEqual(
-      await readSubmitGasTelemetry({ skipped: false, address: auditor, source: 'keystore', dataDir, getBalance }),
-      { auditorAddress: auditor, auditorUsesBuyerIdentity: false, buyerAddressUnknown: true, ethBalanceWei: 5_000_000_000_000_000n },
-    )
-    assert.equal(balanceCalls, 1)
-    assert.deepEqual(await readdir(dataDir), [], 'no identity.key created in an empty dataDir')
-
-    // Matching buyer address marks usesBuyerIdentity and clears auditorAddress.
-    assert.deepEqual(
-      await readSubmitGasTelemetry({
-        skipped: false, address: auditor, source: 'keystore', dataDir, getBalance,
-        readBuyerAddress: async () => auditor.toLowerCase(),
-      }),
-      { auditorAddress: null, auditorUsesBuyerIdentity: true, ethBalanceWei: 5_000_000_000_000_000n },
-    )
-
-    // Data-dir signer directly marks usesBuyerIdentity without probing again.
-    assert.deepEqual(
-      await readSubmitGasTelemetry({ skipped: false, address: auditor, source: 'data-dir', dataDir, getBalance }),
-      { auditorAddress: null, auditorUsesBuyerIdentity: true, ethBalanceWei: 5_000_000_000_000_000n },
-    )
-  } finally {
-    await rm(dataDir, { recursive: true, force: true })
-  }
+test('readSubmitGasTelemetry marks the buyer identity as signer and skips --dry-run / --publish-only', async () => {
+  const address = '0x00000000000000000000000000000000000000Aa'
+  let balanceCalls = 0
+  const getBalance = async () => { balanceCalls += 1; return 5n }
+  assert.deepEqual(await readSubmitGasTelemetry({ skipped: true, address, source: 'keystore', getBalance }), {})
+  assert.equal(balanceCalls, 0)
+  assert.deepEqual(
+    await readSubmitGasTelemetry({ skipped: false, address, source: 'keystore', getBalance }),
+    { auditorAddress: address, auditorUsesBuyerIdentity: false, ethBalanceWei: 5n },
+  )
+  assert.deepEqual(
+    await readSubmitGasTelemetry({ skipped: false, address, source: 'data-dir', getBalance }),
+    { auditorAddress: null, auditorUsesBuyerIdentity: true, ethBalanceWei: 5n },
+  )
 })
 
-test('a gas alert never names the buyer wallet, also when its key is locked or unknown', async () => {
-  const dataDir = await mkdtemp(join(tmpdir(), 'antseed-submit-buyer-'))
-  const key = '11'.repeat(32)
-  const buyer = identityFromPrivateKeyHex(key).wallet.address
-  const other = '0x00000000000000000000000000000000000000Aa'
-  const gasLow = async (address: string) => {
-    const report = await readSubmitGasTelemetry({ skipped: false, address, source: 'keystore', dataDir, getBalance: async () => 1n })
-    await recordSubmitHealth(dataDir, { errors: [], ...report })
-    // A submit that stops before it reads the signer keeps what the last one knew.
-    await recordSubmitHealth(dataDir, { errors: [new Error('x')] })
-    const issue = checkVerifier({ health: (await readVerifierHealth(dataDir))!, watchAlive: true }, Date.now())
-      .issues.find(({ type }) => type === 'verifier.gas_low')!
-    return { message: issue.message, address: issue.data['auditor_address'] }
-  }
-  const withheld = async (address: string, advice: RegExp) => {
-    const issue = await gasLow(address)
-    assert.equal(issue.address, null)
-    assert.doesNotMatch(issue.message, /0x|Send ETH on Base to/)
-    assert.match(issue.message, advice)
-  }
+test('gas alerts and their webhook name no wallet address, whatever signer or older snapshot they come from', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-gas-alert-'))
+  const auditorAddress = '0x00000000000000000000000000000000000000Aa'
+  const separate = /Top up ETH on Base in the wallet of your separate approved auditor keystore \(verifier\.keystore\).*not the buyer’s wallet/
   try {
-    // Encrypted, and no passphrase here: the file still names its address.
-    await writeFile(join(dataDir, 'identity.key'), await encryptIdentityKey(key, 'a long test passphrase', { N: 2 ** 14, r: 8, p: 1 }))
-    await withheld(buyer, /instead of sending funds to the buyer signing wallet/)
-    assert.equal((await gasLow(other)).address, other, 'known to be a separate wallet')
-
-    // The desktop's buyer runs on identity.enc, so identity.key may be another wallet.
-    await writeFile(join(dataDir, 'identity.enc'), 'encrypted by the desktop')
-    await withheld(other, /could not be checked.*separate approved auditor keystore/)
-    await rm(join(dataDir, 'identity.enc'))
-    await writeFile(join(dataDir, 'identity.key'), '{damaged')
-    await withheld(buyer, /could not be checked.*separate approved auditor keystore/)
-
-    // In a process of its own: the key in ANTSEED_IDENTITY_HEX is the buyer's for the whole process, whatever the files say.
-    await writeFile(join(dataDir, 'identity.enc'), 'encrypted by the desktop')
-    const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', `
-      const { readSubmitGasTelemetry } = await import(${JSON.stringify(new URL('./submit.js', import.meta.url).href)})
-      const read = (address) => readSubmitGasTelemetry({ skipped: false, address, source: 'keystore', dataDir: ${JSON.stringify(dataDir)}, getBalance: async () => { throw new Error('x') } })
-      console.log(JSON.stringify([await read('${buyer}'), await read('${other}')]))
-    `], { env: { ...process.env, HOME: dataDir, ANTSEED_IDENTITY_HEX: key } })
-    assert.deepEqual(JSON.parse(stdout.trim().split('\n').at(-1)!), [
-      { auditorAddress: null, auditorUsesBuyerIdentity: true, ethBalanceWei: null },
-      { auditorAddress: other, auditorUsesBuyerIdentity: false, ethBalanceWei: null },
-    ])
+    const outOfGas = Object.assign(new Error('insufficient funds for gas'), { code: 'INSUFFICIENT_FUNDS' })
+    const check = async (type: string, advice: RegExp) => {
+      const { issues } = checkVerifier({ health: (await readVerifierHealth(dir))!, watchAlive: true }, Date.now())
+      assert.deepEqual(issues.map((issue) => issue.type), [type])
+      const body = webhookBody(verifierIssueEvent({ id: 'w', name: 'Default' } as never, issues[0]!, null, 0))
+      assert.doesNotMatch(body, /0x|auditor_address/)
+      assert.match(body, advice)
+    }
+    for (const [type, errors] of [['verifier.gas_low', []], ['verifier.gas_out', [{ stage: 'transaction' as const, error: outOfGas }]]] as const) {
+      // A keystore's signer: a separate wallet, or by mistake a named buyer identity or a buyer whose key is locked. Submit cannot tell.
+      await recordSubmitHealth(dir, { errors: [...errors], auditorAddress, auditorUsesBuyerIdentity: false, ethBalanceWei: 1n })
+      await check(type, separate)
+      // The same from a snapshot an earlier build wrote.
+      const old = (await readVerifierHealth(dir))!
+      await writeFile(join(dir, 'health.json'), JSON.stringify({ ...old, submit: { ...old.submit, buyerAddressUnknown: true } }))
+      await check(type, separate)
+      await recordSubmitHealth(dir, { errors: [...errors], auditorAddress: null, auditorUsesBuyerIdentity: true, ethBalanceWei: 1n })
+      await check(type, /Configure a separate approved auditor keystore/)
+    }
   } finally {
-    await rm(dataDir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true })
   }
 })
 
@@ -693,14 +646,24 @@ test('an audit held right before its send is reported as what happened, and an R
       const health = (await readVerifierHealth(dir))!
       return [health.submit!, checkVerifier({ health, watchAlive: true }, Date.now()).issues.map(({ type }) => type)] as const
     }
-    const unreadable: SendLoopDeps['recheckBeforeSend'] = (value) => recheckAuditBeforeSend({
-      audit: value, auditor: '0x00000000000000000000000000000000000000Aa', readMyConfirmations: async () => new Set(),
-      readEvents: async () => { throw Object.assign(new Error('request timeout'), { code: 'TIMEOUT' }) },
-    })
-    const [first, quiet] = await submitWith(unreadable)
-    assert.deepEqual([first.kind, quiet], ['rpc_error', []])
-    assert.match(first.message!, /could not re-read this epoch's reports/)
-    assert.deepEqual((await submitWith(unreadable))[1], ['verifier.submit_failed'])
+    const missing = { getBlock: async () => null }
+    const reads: Array<() => Promise<unknown>> = [
+      async () => { throw Object.assign(new Error('request timeout'), { code: 'TIMEOUT' }) },
+      // The RPC answers, but without the block of an earlier report.
+      () => loadBlockTimestamps(missing, [10]),
+      () => createPublishedFlagReader({ provider: missing } as never, async () => '').blockTimestamp(10),
+    ]
+    for (const read of reads) {
+      const unreadable: SendLoopDeps['recheckBeforeSend'] = (value) => recheckAuditBeforeSend({
+        audit: value, auditor: '0x00000000000000000000000000000000000000Aa', readEvents: async () => [],
+        readMyConfirmations: async () => { await read(); return new Set() },
+      })
+      await recordSubmitHealth(dir, { errors: [], sent: true })
+      const [first, quiet] = await submitWith(unreadable)
+      assert.deepEqual([first.kind, quiet], ['rpc_error', []])
+      assert.match(first.message!, /could not re-read this epoch's reports/)
+      assert.deepEqual((await submitWith(unreadable))[1], ['verifier.submit_failed'])
+    }
 
     const [held] = await submitWith(async () => '1 of its 1 result(s) changed since it was prepared (x)')
     assert.equal(held.kind, 'failed')
