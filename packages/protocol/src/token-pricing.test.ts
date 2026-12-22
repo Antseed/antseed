@@ -41,6 +41,13 @@ describe('extendedTokenPricingProblems', () => {
     ['a tier with neither an input nor an output price', { ...BASE, contextTiers: [{ aboveInputTokens: 1, inputUsdPerMillion: 0, outputUsdPerMillion: 0, cacheWriteUsdPerMillion: 2 }] }],
     ['a tier cached price above its input price', { ...BASE, contextTiers: [{ ...TIER, cachedInputUsdPerMillion: 7 }] }],
   ];
+  it('reports a price that is no number at all, instead of throwing', () => {
+    const notAPrice = JSON.parse('{"toString":1,"valueOf":1}') as number;
+    expect(extendedTokenPricingProblems({ ...BASE, contextTiers: [{ ...TIER, inputUsdPerMillion: notAPrice, cachedInputUsdPerMillion: notAPrice }] }, 'p'))
+      .toEqual(['p.contextTiers[0].inputUsdPerMillion', 'p.contextTiers[0].cachedInputUsdPerMillion'].map((field) => `${field} must be a number from 0 to 1000000`));
+    expect(extendedTokenPricingProblems({ ...BASE, inputUsdPerMillion: notAPrice, contextTiers: [TIER] }, 'p')).toEqual([]);
+  });
+
   for (const [name, pricing] of refused) {
     it(`refuses ${name}`, () => {
       expect(extendedTokenPricingProblems(pricing as ServiceTokenPricing, 'p')).not.toEqual([]);
