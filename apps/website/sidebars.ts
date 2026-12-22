@@ -12,6 +12,7 @@ const sidebars: SidebarsConfig = {
         'start/intro',
         'start/quickstart',
         'start/install',
+        'start/pay-as-you-go',
       ],
     },
     {
