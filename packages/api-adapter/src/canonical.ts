@@ -1456,9 +1456,9 @@ function canonicalImageFromUrl(url: string, detail: unknown): CanonicalContentPa
 
 /** The ordered parts of an Anthropic `tool_result`: its text and images. */
 function canonicalContentFromAnthropicToolResult(content: unknown): CanonicalContentPart[] {
-  return (Array.isArray(content) ? content : [content]).flatMap((part): CanonicalContentPart[] => {
+  return (Array.isArray(content) ? content : [content]).map((part: Record<string, unknown> | null): CanonicalContentPart => {
     const image = part?.type === 'image' ? canonicalImageFromAnthropicSource(part.source) : undefined;
-    return image ? [image] : [{ type: 'text', text: toStringContent(part) }];
+    return image ?? { type: 'text', text: toStringContent(part) };
   });
 }
 

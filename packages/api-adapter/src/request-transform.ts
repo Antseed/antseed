@@ -50,8 +50,8 @@ export interface ServiceApiRequestTransformOptions {
    */
   chatCacheControl?: boolean;
   /**
-   * On by default. `false` keeps only the text of tool results, for a target known to take no images: one
-   * image a tool returned would otherwise fail this request and every later one that repeats the history.
+   * On by default. When translating, `false` keeps only the text of tool results, for a target not known to
+   * take images: one it rejects would fail this request and every later one that repeats the history.
    */
   toolResultImages?: boolean;
 }

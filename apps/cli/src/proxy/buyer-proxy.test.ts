@@ -9896,7 +9896,7 @@ function chatAnswer(requestId: string) {
   })
 }
 
-test('a translated tool-result image reaches a seller unless it announces inputs without images', async () => {
+test('a translated tool-result image reaches only a seller that announces image input', async () => {
   const raw = JSON.stringify({
     model: 'example-model',
     max_tokens: 256,
@@ -9908,7 +9908,7 @@ test('a translated tool-result image reaches a seller unless it announces inputs
       ] }] },
     ],
   })
-  for (const [inputs, imageSent] of [[undefined, true], [['text', 'image'], true], [['text'], false]] as const) {
+  for (const [inputs, imageSent] of [[['text', 'image'], true], [['text'], false], [undefined, false]] as const) {
     const peer = chatOnlySeller('c')
     if (inputs) peer.providerServiceCapabilities = { openai: { services: { 'example-model': { inputs: [...inputs] } } } }
     const sent = await bytesSentToPeer(peer, raw, '/v1/messages')

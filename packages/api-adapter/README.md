@@ -173,7 +173,7 @@ transformRequest(request, { from, to, streamRequested, chatCacheControl, toolRes
 
 `from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`.
 
-A Chat Completions `tool` message takes text only, so the images of tool results follow the whole run of tool messages in one `user` message, each after a line that numbers its result (`Images from tool result 2:`). `toolResultImages: false` leaves tool-result images out for any target, for a seller known to take no images.
+A Chat Completions `tool` message takes text only, so the images of tool results follow the whole run of tool messages in one `user` message, each after a line that numbers its result (`Images from tool result 2:`). When translating, `toolResultImages: false` keeps only the text of tool results, for a seller not known to take images; a same-protocol request keeps its images.
 
 `chatCacheControl` is off by default. When set to `true` for an `openai-chat-completions` target, it keeps the Anthropic-style `cache_control: { type: 'ephemeral' }` breakpoints the client declared (including request-level `cache_control` and validated `ttl` of `'5m'` or `'1h'`; any other `ttl` value is omitted) on the exact system blocks, message content parts, tool results, and tool definitions without synthesizing new ones. A marked tool call with no text beside it is not carried (Chat Completions has no place for it). Strict OpenAI-compatible upstreams may reject `cache_control` or content-part arrays on text-only `system`, `assistant`, or `tool` messages, and the adapter does not retry without them.
 

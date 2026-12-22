@@ -126,7 +126,6 @@ import {
   type NetworkRouterEntry,
 } from './network-models.js'
 import {
-  announcesNoImageInput,
   findFailingServiceRoutes,
   findMissingRouteParameters,
   findUnannouncedRequestParameters,
@@ -6326,7 +6325,9 @@ export class BuyerProxy {
         to: strategy.to,
         streamRequested: clientWantsStreaming,
         chatCacheControl: strategy.chatCacheControl,
-        toolResultImages: !announcesNoImageInput(selectedPeer, selectedRoutePlan.provider, latencyServiceId),
+        // A text-only seller would reject the image now and on every later turn, so images need an announcement.
+        toolResultImages: findExactAdvertisedServiceOffer(selectedPeer, selectedRoutePlan.provider, latencyServiceId ?? '', true)
+          ?.capabilities?.inputs?.includes('image') === true,
       })
       if (!transformed) {
         res.writeHead(502, { 'content-type': 'text/plain' })
