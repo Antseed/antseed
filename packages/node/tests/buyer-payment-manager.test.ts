@@ -508,14 +508,14 @@ describe('BuyerPaymentManager', () => {
       const sellerPeerId = fakePeerId('seller-reported-cap');
       await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
       const { payload } = await signReported(sellerPeerId, BigInt(Math.ceil(Number(REPORTED_COST) * 1.3)));
-      expect(BigInt(payload.cumulativeAmount)).toBe(REPORTED_COST + 1n);
+      expect(BigInt(payload.cumulativeAmount)).toBe(REPORTED_COST + 3n);
     });
 
-    it('accepts a claim one base unit above the buyer\'s cost (rounding) in full', async () => {
+    it('accepts a claim three base units above the buyer\'s cost (rounding) in full', async () => {
       const sellerPeerId = fakePeerId('seller-reported-rounding');
       await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
-      const { payload } = await signReported(sellerPeerId, REPORTED_COST + 1n);
-      expect(BigInt(payload.cumulativeAmount)).toBe(REPORTED_COST + 1n);
+      const { payload } = await signReported(sellerPeerId, REPORTED_COST + 3n);
+      expect(BigInt(payload.cumulativeAmount)).toBe(REPORTED_COST + 3n);
     });
 
     it('accepts a claim 1.3x the buyer\'s cost when costToleranceMultiplier is set to 1.4', async () => {

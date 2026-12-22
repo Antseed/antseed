@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   UNIT_BILLING_UNITS_V1,
   maxAcceptableClaim,
+  usdToMicroUsdc,
   validateUnitBillingUsage,
   type UnitBillingContext,
   type UnitBillingModelV1,
@@ -56,21 +57,63 @@ describe('unit billing registry', () => {
 });
 
 describe('maxAcceptableClaim', () => {
-  it('allows the buyer\'s own cost and one base unit of rounding, and no more', () => {
-    expect(maxAcceptableClaim(100_000n, 1)).toBe(100_001n);
-    expect(maxAcceptableClaim(1n, 1)).toBe(2n);
+  it('allows two base units and 1 part in 2^23 above the buyer\'s own cost, and no more', () => {
+    expect(maxAcceptableClaim(1n, 1)).toBe(4n);
+    expect(maxAcceptableClaim(100_000n, 1)).toBe(100_003n);
+    expect(maxAcceptableClaim(1n << 23n, 1)).toBe((1n << 23n) + 3n);
+    expect(maxAcceptableClaim((1n << 23n) + 1n, 1)).toBe((1n << 23n) + 5n);
   });
 
-  it('allows a little more rounding on a very large cost (32-bit float prices)', () => {
-    expect(maxAcceptableClaim(50_000_000n, 1)).toBe(50_000_006n);
-    // A 32-bit float price is within ~6e-8 of the configured one: the allowance covers it.
-    const configured = 50_000_000n;
-    const fromF32 = BigInt(Math.ceil(Number(configured) * (1 + 6e-8)));
-    expect(fromF32).toBeLessThanOrEqual(maxAcceptableClaim(configured, 1));
+  /** The shortest decimal with the same float32: how a buyer reads a price back from metadata. */
+  const shortest = (price: number): number => {
+    const single = Math.fround(price);
+    for (let digits = 1; digits <= 9; digits += 1) {
+      const candidate = Number(single.toPrecision(digits));
+      if (Math.fround(candidate) === single) return candidate;
+    }
+    return single;
+  };
+
+  it('covers every honest claim of a token part plus a unit part priced from a float32 (200,000 random costs)', () => {
+    let state = 1;
+    const random = (): number => { // mulberry32
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), state | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
+    };
+    /** A configured price at the very edge of a float32's rounding interval, where the two prices are furthest apart. */
+    const edgePrice = (near: number): number => {
+      const single = Math.fround(near);
+      const step = 2 ** (Math.floor(Math.log2(single)) - 23);
+      return single + (random() < 0.5 ? -1 : 1) * step * 0.4999999;
+    };
+    // Below $1 the price error alone stays under a base unit: an excess of 2 is both parts rounding up.
+    let largestBelowOneDollar = 0n;
+    for (let i = 0; i < 200_000; i += 1) {
+      // Half of them are two parts of $0.12 to $0.50, where both often round up at once.
+      const small = i % 2 === 0;
+      const tokenPrice = edgePrice(small ? 0.25 + random() / 4 : 10 ** (random() * 6 - 4));
+      const unitPrice = edgePrice(small ? 0.25 + random() / 4 : 10 ** (random() * 6 - 4));
+      const tokens = small ? 500_000 + Math.floor(random() * 500_000) : Math.floor(10 ** (random() * 8));
+      const images = small ? 1 : Math.floor(random() * 10);
+      const cost = (read: (price: number) => number): bigint =>
+        usdToMicroUsdc((tokens * read(tokenPrice)) / 1_000_000) + usdToMicroUsdc(images * read(unitPrice));
+      const claim = cost((price) => price);
+      for (const read of [Math.fround, shortest]) {
+        const own = cost(read);
+        if (own === 0n) continue;
+        if (own < 1_000_000n && claim - own > largestBelowOneDollar) largestBelowOneDollar = claim - own;
+        if (claim > maxAcceptableClaim(own, 1)) {
+          throw new Error(`honest claim ${claim} refused at own cost ${own}: ${tokens} tokens at ${tokenPrice}, ${images} images at ${unitPrice}`);
+        }
+      }
+    }
+    expect(largestBelowOneDollar).toBe(2n);
   });
 
   it('applies a multiplier before the rounding allowance', () => {
-    expect(maxAcceptableClaim(100_000n, 1.4)).toBe(140_001n);
+    expect(maxAcceptableClaim(100_000n, 1.4)).toBe(140_003n);
   });
 
   it('accepts nothing for work the buyer prices at zero or less', () => {
@@ -103,14 +146,14 @@ describe('validateUnitBillingUsage at a multiplier of 1', () => {
   const oneImage = { version: 1 as const, units: { output_images: '1' } };
   const observed = { units: { output_images: 1 } };
 
-  it('accepts the buyer\'s price and one base unit of rounding above it', () => {
+  it('accepts the buyer\'s price and rounding above it', () => {
     expect(validateUnitBillingUsage(model, context, oneImage, 40_000n, 1, observed)).toBe(40_000n);
-    expect(validateUnitBillingUsage(model, context, oneImage, 40_001n, 1, observed)).toBe(40_000n);
+    expect(validateUnitBillingUsage(model, context, oneImage, 40_003n, 1, observed)).toBe(40_000n);
   });
 
-  it('refuses two base units above the buyer\'s price', () => {
-    expect(() => validateUnitBillingUsage(model, context, oneImage, 40_002n, 1, observed))
-      .toThrow('Seller unit billing cost 40002 exceeds buyer estimate 40000');
+  it('refuses a cost above the buyer\'s price plus rounding', () => {
+    expect(() => validateUnitBillingUsage(model, context, oneImage, 40_004n, 1, observed))
+      .toThrow('Seller unit billing cost 40004 exceeds buyer estimate 40000');
   });
 
   it('refuses a positive cost for units that price to zero', () => {

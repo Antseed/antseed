@@ -52,7 +52,7 @@ import { WorkerDeliveryTracker, type WorkerDelivery } from './worker-delivery-tr
 /**
  * Default tolerance: a seller's claim counts up to the buyer's own cost plus
  * rounding, and no more. Both sides price the same usage by the same function:
- * the usage the response reported, or for a response that carried none, the
+ * the usage the response reported, or for a chat answer that carried none, the
  * same estimate from the same request and answer bytes. An honest seller
  * claims the buyer's cost.
  */
@@ -130,7 +130,11 @@ export interface BuyerPaymentConfig {
    * Default: 5000000 ($5.00).
    */
   maxVideoRequestUsdc?: bigint;
-  /** Max ratio of a seller's claimed cost to the buyer's own cost of the response (before rounding). Default: 1 (1.4 only when signPerRequestAuth gets no token counts and estimates from raw bytes). A video is always paid exactly. */
+  /**
+   * Max ratio of a seller's claimed cost to the buyer's own cost of the response, before rounding.
+   * Default: 1 (1.4 when signPerRequestAuth gets no token counts and estimates from raw bytes).
+   * Never applies to a video.
+   */
   costToleranceMultiplier?: number;
   /** Disable per-service attribution in metadata v2. Default: false. */
   disableMetadataV2Services?: boolean;
@@ -660,7 +664,7 @@ export class BuyerPaymentManager {
    * How far above the buyer's own cost a seller's claim may go (before
    * rounding, see maxAcceptableClaim). A video's price is fixed by the
    * seller's advertised unit pricing, known before the job starts and reported
-   * to callers as its price: it is paid exactly, never with a tolerance.
+   * to callers as its price: no tolerance applies, even a configured one.
    * Otherwise both sides price the same usage, so an honest claim matches the
    * buyer's cost; only signPerRequestAuth's raw byte count (`byteCountFallback`,
    * no token counts at all) gets a wider tolerance.
@@ -2615,8 +2619,11 @@ export class BuyerPaymentManager {
           // rejected once the wait expires.
           // Waited for at the top of _signForNeedAuth.
           const observedUnitUsage = requestBilling.observedUnitUsage;
-          const claimedUnitCost = sellerTotalCost > tokenEstimate
-            ? sellerTotalCost - tokenEstimate
+          // Rounding in the token part is not a unit cost: a large token cost
+          // would otherwise put an honest claim above the units' own allowance.
+          const tokenCostWithRounding = maxAcceptableClaim(tokenEstimate, 1);
+          const claimedUnitCost = sellerTotalCost > tokenCostWithRounding
+            ? sellerTotalCost - tokenCostWithRounding
             : 0n;
           acceptedUnitCost = validateUnitBillingUsage(
             unitBillingModel,
@@ -2637,10 +2644,6 @@ export class BuyerPaymentManager {
         if (sellerTotalCost > 0n && buyerEstimate <= 0n) {
           throw new Error("Positive NeedAuth total cost recomputed to zero");
         }
-        // The token and unit parts are each rounded on both sides, so an honest
-        // total could in theory land two base units above the buyer's when both
-        // roundings flip at once (unit prices are whole base units in practice).
-        // A refusal there only leaves the response to the buyer's own signing.
         const maxAcceptable = maxAcceptableClaim(buyerEstimate, this._costToleranceFor(requestBilling));
         if (sellerTotalCost > maxAcceptable) {
           throw new Error(`Seller total cost ${sellerTotalCost} exceeds buyer estimate ${buyerEstimate}`);
@@ -2717,7 +2720,7 @@ export class BuyerPaymentManager {
     }
 
     // The most of the claim that counts as verified: the buyer's own cost of
-    // the response, plus rounding. That holds for a response that carried no
+    // the response, plus rounding. That holds for a chat answer that carried no
     // usage too: the buyer priced it by the estimate a current seller bills by,
     // from the same bytes. A seller can claim more than the response shows (an
     // agent's internal tool turns, a different usage report or estimator, a

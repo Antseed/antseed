@@ -209,20 +209,26 @@ export function unitUsageFromReport(report: UnitBillingUsageReportV1): UnitBilli
   return { units };
 }
 
+/** Parts of a cost rounded to base units on their own: tokens and units. */
+const ROUNDED_COST_PARTS = 2n;
+/** A configured price and the one read back from its float32 are less than 1 part in 2^23 apart. */
+const FLOAT32_PRICE_STEPS = 1n << 23n;
+
 /**
  * The most a seller may claim for work the buyer prices at `buyerCost` itself:
- * that cost times `multiplier`, plus room for rounding. Announced prices travel
- * as 32-bit floats while a seller prices with the values it configured, so an
- * honest claim can round one base unit above the buyer's own figure, and a
- * little more on a very large one. Nothing is acceptable for work the buyer
- * prices at zero.
+ * that cost times `multiplier`, plus room for rounding. A seller prices with
+ * the values it configured and the buyer with the float32 it announced, so
+ * each part of an honest claim can round one base unit above the buyer's, and
+ * the prices themselves differ by up to 1 part in 2^23. Nothing is acceptable
+ * for work the buyer prices at zero.
  */
 export function maxAcceptableClaim(buyerCost: bigint, multiplier: number): bigint {
   if (buyerCost <= 0n || !Number.isFinite(multiplier) || multiplier <= 0) return 0n;
   const scaled = Math.ceil(Number(buyerCost) * multiplier);
   // A finite but absurd multiplier can still overflow the product: fail closed.
   if (!Number.isFinite(scaled)) return 0n;
-  return BigInt(scaled) + 1n + buyerCost / 10_000_000n;
+  const priceError = (buyerCost + FLOAT32_PRICE_STEPS - 1n) / FLOAT32_PRICE_STEPS;
+  return BigInt(scaled) + ROUNDED_COST_PARTS + priceError;
 }
 
 export function validateUnitBillingUsage(
