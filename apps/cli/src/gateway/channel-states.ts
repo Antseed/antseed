@@ -6,9 +6,11 @@
  */
 import type { AntsChainConfig } from '@antseed/ants'
 import { inParts } from './console-api/handlers/wallet-chain.js'
-import { OPEN_STATUSES, record, RESERVE_LANDING_GRACE_SECS, type ChannelChainState } from './console-api/handlers/wallet-mapping.js'
+import { OPEN_STATUSES, record, type ChannelChainState } from './console-api/handlers/wallet-mapping.js'
 
 const READ_TTL_MS = 30_000
+/** How long after its deadline a reserve may still show up here: the block read can be older than this clock. */
+const RESERVE_LANDING_GRACE_SECS = 5 * 60
 /** A request waits this long for the chain, then gets the last known states. */
 const MAX_WAIT_MS = 3_000
 

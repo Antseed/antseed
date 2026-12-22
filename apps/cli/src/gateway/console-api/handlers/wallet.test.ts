@@ -390,6 +390,21 @@ test('GET channels shows a channel the buyer saw close as closed though the chai
   assert.deepEqual(await statuses(), [['settled', '0.000000']])
 })
 
+test('GET channels shows no reserve that never landed once its deadline passed, and the channel if it turns up late', async () => {
+  let now = 1_700_000_120_000
+  let state: ChannelChainState = { status: 0, deposit: 0n, settled: 0n, closeRequestedAt: 0n }
+  const row = { channelId: '0xc', peerId: PEER_A, status: 'active', reserveCeiling: '1000000', cumulativeSigned: '0', deadline: 1_700_000_000 }
+  const router = setup({ buyer: async () => new Response(JSON.stringify({ channels: [row] })), readChannelStates: async () => new Map([['0xc', state]]) }, () => now)
+  const list = async () => {
+    const { body, headers } = await listChannels(router, '/workspaces/ws_team/channels')
+    return [body.map((channel) => [channel.status, channel.reserved]), headers]
+  }
+  assert.deepEqual(await list(), [[], { 'x-antseed-channels-landing': '1' }])
+  state = { ...state, status: 1, deposit: 1_000_000n }
+  now += 30_001
+  assert.deepEqual(await list(), [[['active', '1.000000']], {}])
+})
+
 test('applyChannelChainState lists a retired row only while the chain holds something for it', () => {
   const retired = mapChannel({ channelId: '0xc', peerId: PEER_A, status: 'ghost', cumulativeSigned: '1500000', cooperativeCloseSupported: true })!
   const state = (status: number, settled: bigint): ChannelChainState => ({ status, deposit: 1_000_000n, settled, closeRequestedAt: 0n })
@@ -410,10 +425,10 @@ test('applyChannelChainState maps close requests and ignores unknown channels', 
   assert.equal(closing.closeRequestedAt, 1_000_000)
   assert.equal(closing.canCooperativeClose, false)
   assert.equal(applyChannelChainState(base, { status: 1, deposit: 1_000_000n, settled: 0n, closeRequestedAt: 1000n }, 1000 + 900).status, 'withdrawable')
-  // No on-chain record: kept while the reserve can still land, expired five minutes after its deadline. No contract holds it.
+  // No on-chain record: kept while the reserve can still land, expired after its deadline. No contract holds it.
   const none = { status: 0, deposit: 0n, settled: 0n, closeRequestedAt: 0n }
-  assert.equal(applyChannelChainState(base, { ...none, contract: OPERATOR }, 1300, 1000), base)
-  const expired = applyChannelChainState(base, none, 1301, 1000)
+  assert.equal(applyChannelChainState(base, { ...none, contract: OPERATOR }, 1000, 1000), base)
+  const expired = applyChannelChainState(base, none, 1001, 1000)
   assert.equal(expired.status, 'expired')
   assert.equal(expired.reserved, '0.000000')
   assert.equal(expired.canCooperativeClose, false)

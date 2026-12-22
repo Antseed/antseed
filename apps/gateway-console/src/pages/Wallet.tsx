@@ -17,7 +17,7 @@ import { isOrgAdmin, isWorkspaceAdmin } from '../lib/nav'
 import { useLocation } from '../lib/router'
 import { channelsQuery, qk, useChain, useWallet } from '../lib/queries'
 import { useOperator } from '../lib/operator'
-import { CHAIN_POLL_MS, useVisiblePolling } from '../lib/chain-polling'
+import { useVisiblePolling } from '../lib/chain-polling'
 import { useNow } from '../lib/use-now'
 import {
   canExitOnChain, channelAction, channelStatusLabel, channelStatusTone, cooperativeCloseError, formatFromChannels, formatReturns, isDepositPending, isEntireBalanceLocked, isOpenChannel, pendingSpend, unspent, walletUsdcMessage, withdrawableAt, withdrawableSummary,
@@ -74,7 +74,7 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
       setDialog(null)
       toast('Channel closed by the seller')
     },
-    onError: (_error, channel) => setFailed((prev) => new Set(prev).add(channel.channelId)),
+    onError: (_error, channel) => canExitOnChain(channel) && setFailed((prev) => new Set(prev).add(channel.channelId)),
     invalidate: [['channels', workspaceId], qk.wallet(workspaceId)],
   })
 
@@ -177,8 +177,8 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
 
 function BalancePanel({ wallet, workspaceId, onWithdraw }: { wallet: WalletInfo; workspaceId: string; onWithdraw: () => void }) {
   const channels = useOpenChannels(workspaceId, true, wallet.reserved)
-  // When the two do not match, the wallet can be the older one.
-  useVisiblePolling(qk.wallet(workspaceId), channels.data?.landing ? CHAIN_POLL_MS : null)
+  // Beside the channels, which are read again as often: either can be the older one, also when the two match.
+  useVisiblePolling(qk.wallet(workspaceId))
   // Takes you to the channels and to the action: one open channel opens its menu (Close channel), several focus the first.
   // Scrolling alone looked like nothing happened when the table was already on screen.
   const showChannels = () => {
