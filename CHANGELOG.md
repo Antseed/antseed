@@ -13,12 +13,16 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Changed
 
 - Connected-app configs that set a context window (Codex, OpenCode, Pi-format tools, Crush, Goose, Hermes and Zed) and the `antseed codex` and `antseed opencode` wrappers now use 200,000 tokens, down from 280,000. Desktop chat uses the same default when no seller announces a window.
+- CLI: `network.noOfficialBootstrap` and `network.allowPrivateIPs` can be set with `antseed config set`. Setting both lets buyers and sellers connect over private addresses on an isolated local network, as the local seller testing guide (`/docs/provide/test-locally`) now shows. With `network.noOfficialBootstrap`, a buyer no longer adds the local seller's DHT port as a bootstrap node.
 
 ### Fixed
 
 - `@antseed/antseed-verifier`: a TEE seller config may set `seller.metadataRequestsPerIpPerMinute`, as `deploy/tee-seller/README.md` tells a forwarded seller to, instead of failing attestation with `seller.metadataRequestsPerIpPerMinute is not allowed in a TEE seller config`.
 - Desktop: preserve saved buyer `maxPricing` defaults above the initial `$5` input / `$30` output per 1M tokens across app restarts instead of resetting them on startup.
 - Buyer proxy, API adapter and buyer core (so browser buyers on the web SDK too): a seller's error before any answer (such as a 400 `context_length_exceeded` or a 404 `model_not_found`) now reaches a streaming client as a JSON error, as the OpenAI and Anthropic APIs send it (a translated Anthropic error takes the error type the Messages API gives its status), instead of as SSE frames that coding agents and the official SDKs could not parse. A seller error sent as an event stream is read the same way, so a request that is too long stays the client's to fix, a missing model still moves to the next seller (also when the client speaks Anthropic Messages) and a free-tier refusal keeps its limit.
+- Node, CLI and relay: buyers and the relay no longer connect to private, loopback or other internal addresses that a seller advertises or that its hostname resolves to. This covers peer connections, metadata fetches and relay bridges, including IPv4 addresses hidden in IPv6 forms. `@antseed/relay` now needs `@antseed/node` 0.2.208 or later.
+- Node and CLI: when a seller's advertised address is blocked, the buyer connects to the address the DHT saw the seller at instead. The relay does not, and refuses the bridge.
+- Node and CLI: concurrent requests to the same seller share one connection attempt, and request and payment messages stay on the connection they started on, so a reconnect no longer mixes them up.
 
 ## 2026-12-19 — CLI 0.1.285, Desktop 0.2.116
 
