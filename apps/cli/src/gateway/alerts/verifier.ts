@@ -84,8 +84,8 @@ export interface VerifierCheck {
   issues: VerifierIssue[]
   /** Incidents another issue stands in for; closed without a recovery. */
   superseded: string[]
-  /** What is known to be over. A condition the snapshot cannot tell is in neither list and stays as it is. */
-  recovered: Array<{ type: VerifierRecoveryType; incidents: string[] }>
+  /** What is known to be over; an incident open at `missedAt` was missed, so it closes without a recovery. A condition the snapshot cannot tell is in neither list and stays as it is. */
+  recovered: Array<{ type: VerifierRecoveryType; incidents: string[]; missedAt?: number }>
 }
 
 /** Why `watch` counts as stopped, or null while it runs. */
@@ -112,6 +112,7 @@ function duration(seconds: number): string {
 interface VerifierCheckHelpers {
   add: (issue: Omit<VerifierIssue, 'incident'> & { incident?: string }) => void
   over: (type: VerifierRecoveryType, ...incidents: string[]) => void
+  recovered: (entry: VerifierCheck['recovered'][number]) => void
   supersede: (incident: string) => void
 }
 
@@ -201,7 +202,7 @@ function checkSubmit(submit: NonNullable<VerifierHealthV1['submit']>, helpers: V
   }
 }
 
-function checkDeadlines(epoch: NonNullable<VerifierHealthV1['epoch']>, now: number, { add, over, supersede }: VerifierCheckHelpers): void {
+function checkDeadlines(epoch: NonNullable<VerifierHealthV1['epoch']>, now: number, { add, recovered, supersede }: VerifierCheckHelpers): void {
   const incident = `${VERIFIER_DEADLINE_RISK}${epoch.epoch}`
   const untilEnd = epoch.endsAt - Math.floor(now / 1_000)
   const unsubmitted = untilEnd > 0 && untilEnd <= EPOCH_END_WARNING_SECONDS ? epoch.unsubmittedModels : []
@@ -228,7 +229,7 @@ function checkDeadlines(epoch: NonNullable<VerifierHealthV1['epoch']>, now: numb
     supersede(incident)
     supersede('verifier.deadline_risk')
   } else {
-    over('verifier.deadline_ok', incident, 'verifier.deadline_risk')
+    recovered({ type: 'verifier.deadline_ok', incidents: [incident, 'verifier.deadline_risk'], missedAt: epoch.confirmationMissedAt })
   }
 }
 
@@ -238,6 +239,7 @@ export function checkVerifier({ health, watchAlive }: VerifierSnapshot, now: num
   const helpers: VerifierCheckHelpers = {
     add: (issue) => check.issues.push({ incident: issue.type, ...issue }),
     over: (type, ...incidents) => check.recovered.push({ type, incidents }),
+    recovered: (entry) => check.recovered.push(entry),
     supersede: (incident) => check.superseded.push(incident),
   }
   if (health.watch) checkWatch(health.watch, watchAlive, now, helpers)
@@ -248,7 +250,9 @@ export function checkVerifier({ health, watchAlive }: VerifierSnapshot, now: num
 }
 
 export function verifierSummary(snapshot: VerifierSnapshot, now: number): VerifierAlertSummary {
-  const { issues } = checkVerifier(snapshot, now)
+  const lost = snapshot.health?.submit?.unsentPreviousEpoch
+  const settled = lost?.settled ? `${VERIFIER_EPOCH_UNSENT}${lost.epoch}` : null
+  const issues = checkVerifier(snapshot, now).issues.filter((issue) => issue.incident !== settled)
   const watch = snapshot.health?.watch
   const notStarted = !watch && !snapshot.watchAlive
   const idle = Boolean(watch?.once && !snapshot.watchAlive)

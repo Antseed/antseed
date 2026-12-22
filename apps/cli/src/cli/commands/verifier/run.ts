@@ -135,7 +135,7 @@ import {
   type EpochState,
 } from '../../../verifier/epoch-plan.js'
 import {
-  addModelAuditProblems, ChainUnreadableError, createWatchProgressReporter, epochHealth, healthMessage, isAuditorCausedUndecided, isRpcError, minConfirmationDeadlineSeconds, recordFailedRunStatus, recordRunHealth, updateVerifierHealth, VERIFIER_WATCH_ENV, verifierEvidenceDir, verifierRunLockPath, warnUnsentPreviousEpoch,
+  addModelAuditProblems, ChainUnreadableError, createWatchProgressReporter, epochHealth, healthMessage, isAuditorCausedUndecided, isRpcError, isVerifierWatchChild, lostEpochNoticeExpired, minConfirmationDeadlineSeconds, recordFailedRunStatus, recordRunHealth, updateVerifierHealth, VERIFIER_WATCH_ENV, verifierEvidenceDir, verifierRunLockPath, warnUnsentPreviousEpoch,
   type RunAuditProblems,
 } from '../../../verifier/health.js'
 import { getGlobalOptions } from '../types.js'
@@ -748,15 +748,7 @@ export function registerVerifierRunCommand(verifier: Command): void {
       const startedAt = Date.now()
       const globals = getGlobalOptions(command)
       const evidenceDir = verifierEvidenceDir((await loadConfig(globals.config).catch(() => null))?.verifier, globals.dataDir)
-      const recordHealth = shouldRecordRunHealth({
-        modelValue,
-        all: options.all,
-        peer: options.peer,
-        resumeRun: options.resumeRun,
-        confirm: options.confirm,
-        auditor: options.auditor,
-        fromWatch: process.env[VERIFIER_WATCH_ENV] === '1' || process.env[VERIFIER_WATCH_ENV] === 'no-submit',
-      })
+      const recordHealth = shouldRecordRunHealth({ ...options, modelValue, fromWatch: isVerifierWatchChild() })
       let last: VerifierRoundOutcome | null
       try {
         last = await runVerifierRounds(
@@ -1056,15 +1048,7 @@ export async function runVerifierRound(
       // are audited here too, as the same model, on this auditor's own probes.
       const configuredModels = configuredVerifierModels(config.verifier)
       const confirmationModels = assignedModels ? configuredModels : requestedModels
-      const recordHealth = shouldRecordRunHealth({
-        modelValue,
-        all: options.all,
-        peer: options.peer,
-        resumeRun: options.resumeRun,
-        confirm: options.confirm,
-        auditor: options.auditor,
-        fromWatch: process.env[VERIFIER_WATCH_ENV] === '1' || process.env[VERIFIER_WATCH_ENV] === 'no-submit',
-      })
+      const recordHealth = shouldRecordRunHealth({ ...options, modelValue, fromWatch: isVerifierWatchChild() })
       const scanNow = requestedResumeManifest || options.confirm === false
         ? null
         : { nowSec: await clock(), observedAt: Date.now() }
@@ -1086,9 +1070,7 @@ export async function runVerifierRound(
           : null
         await updateVerifierHealth(evidenceDir, (current) => {
           const lost = current.submit?.unsentPreviousEpoch
-          const clearExpiredLost = !unsentPreviousEpoch && lost != null
-            && /^\d+$/.test(lost.epoch) && /^\d+$/.test(epochWindow.epoch)
-            && BigInt(epochWindow.epoch) - BigInt(lost.epoch) > 1n
+          const clearExpiredLost = !unsentPreviousEpoch && lost != null && lostEpochNoticeExpired(lost.epoch, epochWindow.epoch)
           return {
             epoch: epochHealth(current.epoch, {
               epoch: epochWindow.epoch,

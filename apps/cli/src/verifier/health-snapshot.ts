@@ -30,6 +30,8 @@ export interface EpochHealth {
   minConfirmationRemainingSec: number | null
   /** Unix ms. */
   confirmationCheckedAt: number | null
+  /** Unix ms when the latest of this epoch's countdowns ran out before a scan saw its confirmation settled. */
+  confirmationMissedAt?: number
 }
 
 export type RunHealthKind = 'ok' | 'deposit_shortfall' | 'rpc_error' | 'failed'
@@ -63,8 +65,11 @@ export interface SubmitHealth {
   usesBuyerIdentity?: boolean
   /** Active gas-out failure; stays set across unrelated errors until a send succeeds or a fresh balance exceeds it. */
   gasOut?: { at: number; balanceWei: string | null } | null
-  /** Results of the previous epoch that never reached the chain; cleared once this epoch submits or ends. */
-  unsentPreviousEpoch: { epoch: string; summary: string } | null
+  /**
+   * Results of the previous epoch that never reached the chain; kept until this epoch ends, so a gateway that was down
+   * still alerts them. `settled` once a later submit went through: the console shows them no more.
+   */
+  unsentPreviousEpoch: { epoch: string; summary: string; settled?: true } | null
 }
 
 /** Times are Unix ms unless a field says otherwise. */
@@ -79,6 +84,11 @@ export interface VerifierHealthV1 {
 
 /** Set by `verifier watch` on its child `run` and `submit` processes so they always record health. */
 export const VERIFIER_WATCH_ENV = 'ANTSEED_VERIFIER_WATCH'
+
+/** Whether this process is a `run` or `submit` that `verifier watch` started. */
+export function isVerifierWatchChild(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env[VERIFIER_WATCH_ENV] === '1' || env[VERIFIER_WATCH_ENV] === 'no-submit'
+}
 
 /** Below this an auditor wallet counts as low on gas: 0.001 ETH. */
 export const LOW_GAS_WEI = 1_000_000_000_000_000n

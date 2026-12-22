@@ -52,7 +52,7 @@ import { keystoreAddress, resolveAuditorAddress, resolveAuditorSigner, type Audi
 import { writeEpochOverview } from '../../../verifier/epoch-overview.js'
 import { heldForConfirmationRecheck, loadEpochState, writeEpochSubmissionManifest } from '../../../verifier/epoch-plan.js'
 import {
-  ChainUnreadableError, clearSubmittedModels, minConfirmationDeadlineSeconds, readVerifierHealth, recordSubmitHealth, VERIFIER_WATCH_ENV, verifierEvidenceDir, verifierRunLockPath,
+  ChainUnreadableError, clearSubmittedModels, isVerifierWatchChild, minConfirmationDeadlineSeconds, readVerifierHealth, recordSubmitHealth, verifierEvidenceDir, verifierRunLockPath,
   warnUnsentPreviousEpoch as discoverUnsentPreviousEpoch,
   type SubmitErrorStage, type SubmitReport, type SubmitStageError, type VerifierHealthV1,
 } from '../../../verifier/health.js'
@@ -798,23 +798,14 @@ function withSubmitHealth(
   submit: (options: SubmitOptions, context: SubmitHealthContext) => Promise<void>,
 ): (options: SubmitOptions, command: Command) => Promise<void> {
   return async (options, command) => {
-    const report: SubmitReport = {
-      errors: [],
-      skipped: !shouldRecordSubmitHealth({
-        dryRun: options.dryRun,
-        publishOnly: options.publishOnly,
-        runId: options.runId,
-        auditor: options.auditor,
-        keystore: options.keystore,
-        fromWatch: process.env[VERIFIER_WATCH_ENV] === '1' || process.env[VERIFIER_WATCH_ENV] === 'no-submit',
-      }),
-    }
+    const recordsHealth = shouldRecordSubmitHealth({ ...options, fromWatch: isVerifierWatchChild() })
+    const report: SubmitReport = { errors: [], skipped: !recordsHealth }
     const globalOptions = getGlobalOptions(command)
     let evidenceDir = verifierEvidenceDir(undefined, globalOptions.dataDir)
     try {
       const config = await loadConfig(globalOptions.config)
       evidenceDir = verifierEvidenceDir(config.verifier, globalOptions.dataDir)
-      const outOfScope = report.skipped === true && !options.dryRun && !options.publishOnly
+      const outOfScope = !recordsHealth && !options.dryRun && !options.publishOnly
       const before = outOfScope ? (await readVerifierHealth(evidenceDir))?.epoch : undefined
       await submit(options, { globalOptions, config, evidenceDir, report })
       if (before) await clearSubmittedModels(evidenceDir, before.epoch, before.unsubmittedModels)
@@ -822,7 +813,7 @@ function withSubmitHealth(
       recordSubmitCatch(report, error)
       throw error
     } finally {
-      await recordSubmitHealth(evidenceDir, report)
+      if (recordsHealth) await recordSubmitHealth(evidenceDir, report)
     }
   }
 }

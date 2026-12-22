@@ -88,6 +88,8 @@ describe('verifier alerts', () => {
     expect(alertsRefetchInterval({})).toBe(false)
     expect(alertsRefetchInterval({ verifierAvailable: false })).toBe(ALERTS_VERIFIER_REDISCOVER_MS)
     expect(alertsRefetchInterval({ verifierAvailable: true })).toBe(ALERTS_VERIFIER_POLL_MS)
+    expect(alertsRefetchInterval({ canManageVerifier: false, verifierAvailable: false })).toBe(false)
+    expect(alertsRefetchInterval({ canManageVerifier: true, verifierAvailable: false })).toBe(ALERTS_VERIFIER_REDISCOVER_MS)
     expect(alertsRefetchInterval(undefined, new Error('network down'))).toBe(ALERTS_VERIFIER_REDISCOVER_MS)
     expect(alertsRefetchInterval(undefined, new ConsoleApiError(502, 'bad_gateway', 'gateway down'))).toBe(ALERTS_VERIFIER_REDISCOVER_MS)
     expect(alertsRefetchInterval(undefined, new ConsoleApiError(401, 'unauthorized', 'sign in'))).toBe(false)

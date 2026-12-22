@@ -331,7 +331,11 @@ export class GatewayAlerts {
       })
     }
     for (const incident of superseded) this._close(workspace.id, incident)
-    for (const { type, incidents } of recovered) {
+    for (const { type, incidents, missedAt } of recovered) {
+      for (const incident of missedAt === undefined ? [] : incidents) {
+        const open = this._store.getAlertIncident(workspace.id, incident)
+        if (open && open.openedAt <= missedAt!) this._close(workspace.id, incident)
+      }
       await this._resolve(workspace, incidents, () => verifierRecoveryEvent(workspace, type, consoleUrl, this._now()))
     }
     // Expired-epoch notices and earlier-epoch deadline warnings close quietly once no longer active.

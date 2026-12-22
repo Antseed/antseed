@@ -212,14 +212,14 @@ export function isTerminalAlertsError(error: unknown): boolean {
 /**
  * Poll every minute while a verifier is present, slower when a current gateway explicitly reports none
  * or when the initial request fails with a transient error (so a verifier started later or a gateway
- * recovering from an outage still appears), and stop on older gateways that omit `verifierAvailable`
- * or after auth/permission/not-found errors.
+ * recovering from an outage still appears), and stop on older gateways that omit `verifierAvailable`,
+ * for a viewer who may not see the verifier, or after auth/permission/not-found errors.
  */
 export function alertsRefetchInterval(
-  data: Pick<AlertsConfig, 'verifierAvailable'> | undefined,
+  data: Pick<AlertsConfig, 'canManageVerifier' | 'verifierAvailable'> | undefined,
   error?: unknown,
 ): number | false {
-  if (isTerminalAlertsError(error)) return false
+  if (isTerminalAlertsError(error) || data?.canManageVerifier === false) return false
   if (data?.verifierAvailable === true) return ALERTS_VERIFIER_POLL_MS
   if (data?.verifierAvailable === false) return ALERTS_VERIFIER_REDISCOVER_MS
   if (data === undefined && error) return ALERTS_VERIFIER_REDISCOVER_MS

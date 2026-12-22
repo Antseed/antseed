@@ -13,7 +13,7 @@ import { readVerifierRunManifest, readVerifierStatus, writeVerifierStatus, type 
 import { markUnsentReported, unsentEpochRuns, unsentEpochRunsMessage } from './epoch-submission-record.js'
 import { failureBlame } from './failure-blame.js'
 import {
-  isWatchTickActive, LOW_GAS_WEI, readVerifierHealth, readVerifierHealthFile, VERIFIER_WATCH_ENV, verifierEvidenceDir, verifierHealthPath, verifierRunLockPath, verifierWatchLockPath,
+  isVerifierWatchChild, isWatchTickActive, LOW_GAS_WEI, readVerifierHealth, readVerifierHealthFile, VERIFIER_WATCH_ENV, verifierEvidenceDir, verifierHealthPath, verifierRunLockPath, verifierWatchLockPath,
   type EpochHealth, type RunHealth, type RunHealthKind, type SubmitHealth, type SubmitHealthKind, type VerifierHealthV1, type WatchHealth,
 } from './health-snapshot.js'
 import { ReferenceEndpointError } from './model-reference.js'
@@ -24,7 +24,7 @@ import { emptyAuditCostSummary } from './proxy-evidence.js'
 import { asError, sleep } from './utils.js'
 
 export {
-  isWatchTickActive, LOW_GAS_WEI, readVerifierHealth, readVerifierHealthFile, VERIFIER_WATCH_ENV, verifierEvidenceDir, verifierHealthPath, verifierRunLockPath, verifierWatchLockPath,
+  isVerifierWatchChild, isWatchTickActive, LOW_GAS_WEI, readVerifierHealth, readVerifierHealthFile, VERIFIER_WATCH_ENV, verifierEvidenceDir, verifierHealthPath, verifierRunLockPath, verifierWatchLockPath,
   type EpochHealth, type RunHealth, type RunHealthKind, type SubmitHealth, type SubmitHealthKind, type VerifierHealthV1, type WatchHealth,
 }
 
@@ -243,6 +243,13 @@ export function minConfirmationDeadlineSeconds(
   return earliest
 }
 
+/** When the countdown `known` holds ran out, in Unix ms, if it had by `checkedAt`. */
+function expiredCountdownAt(known: EpochHealth | undefined, checkedAt: number): number | undefined {
+  if (known?.minConfirmationRemainingSec == null || known.confirmationCheckedAt === null) return undefined
+  const endedAt = known.confirmationCheckedAt + known.minConfirmationRemainingSec * 1_000
+  return endedAt <= checkedAt ? endedAt : undefined
+}
+
 /** Records the current epoch; what is known about its submissions and confirmations is kept within the epoch. */
 export function epochHealth(
   current: EpochHealth | undefined,
@@ -261,10 +268,14 @@ export function epochHealth(
   for (const model of next.addUnsubmittedModels ?? []) {
     if (!unsubmittedModels.some((entry) => entry.toLowerCase() === model.toLowerCase())) unsubmittedModels.push(model)
   }
+  const missedAt = next.minConfirmationRemainingSec === undefined
+    ? undefined : expiredCountdownAt(known, next.confirmationCheckedAt ?? now)
+  const confirmationMissedAt = missedAt ?? known?.confirmationMissedAt
   return {
     epoch: next.epoch,
     endsAt: next.endsAt,
     unsubmittedModels,
+    ...(confirmationMissedAt === undefined ? {} : { confirmationMissedAt }),
     ...(next.minConfirmationRemainingSec === undefined
       ? { minConfirmationRemainingSec: known?.minConfirmationRemainingSec ?? null, confirmationCheckedAt: known?.confirmationCheckedAt ?? null }
       : { minConfirmationRemainingSec: next.minConfirmationRemainingSec, confirmationCheckedAt: next.confirmationCheckedAt ?? now }),
@@ -493,6 +504,11 @@ function epochsApart(earlier: string, later: string): bigint {
   return /^\d+$/.test(earlier) && /^\d+$/.test(later) ? BigInt(later) - BigInt(earlier) : 0n
 }
 
+/** Whether the epoch after `lostEpoch` is over too, so its lost results are no news any more. */
+export function lostEpochNoticeExpired(lostEpoch: string, currentEpoch: string): boolean {
+  return epochsApart(lostEpoch, currentEpoch) > 1n
+}
+
 function nextSubmitGasState(
   previous: SubmitHealth,
   report: Pick<SubmitReport, 'auditorAddress' | 'auditorUsesBuyerIdentity' | 'ethBalanceWei' | 'sent'>,
@@ -541,10 +557,9 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
     }
     const worst = primarySubmitFailure(report.errors)
     const kind = worst?.kind ?? (report.pendingTxCount ? 'stuck_tx' : 'ok')
-    // Lost results are reported until this epoch's reach the chain, or the epoch after the lost one is over too.
-    const reported = !report.unsentPreviousEpoch && lost !== null
-      && ((kind === 'ok' && report.sent === true)
-        || (report.epoch !== undefined && epochsApart(lost.epoch, report.epoch.epoch) > 1n))
+    const expired = !report.unsentPreviousEpoch && lost !== null
+      && report.epoch !== undefined && lostEpochNoticeExpired(lost.epoch, report.epoch.epoch)
+    const settled = !report.unsentPreviousEpoch && lost !== null && kind === 'ok' && report.sent === true
     const stands = report.idle === true && kind === 'ok' && !previous.ok && previous.kind !== 'rpc_error'
       && !(previous.kind === 'stuck_tx' && report.stuckCleared === true)
     const gas = nextSubmitGasState(previous, report, kind, stands, now)
@@ -570,7 +585,7 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
         }),
         at: now,
         ...gas,
-        unsentPreviousEpoch: reported ? null : lost,
+        unsentPreviousEpoch: expired ? null : settled ? { ...lost, settled: true } : lost,
       },
     }
   }, now)

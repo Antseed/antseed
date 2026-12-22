@@ -281,7 +281,7 @@ test('submits: gas, stuck transactions, RPC errors and other failures', async ()
   assert.deepEqual([(await submit()).ok, (await submit()).consecutiveRpcErrors], [true, 0])
 })
 
-test('lost results stay reported until this epoch\'s are sent or the epoch after is over', async () => {
+test('lost results are settled once this epoch\'s are sent, and kept until the epoch after is over', async () => {
   const lost = { epoch: '4', summary: 'model-a: failed' }
   const epoch = { epoch: '5', endsAt: 9_000 }
   // The submit that finds them does not clear them, whatever else it does.
@@ -290,7 +290,9 @@ test('lost results stay reported until this epoch\'s are sent or the epoch after
   await recordSubmitHealth(dir, { errors: [], epoch })
   assert.deepEqual((await submit()).unsentPreviousEpoch, lost)
   await recordSubmitHealth(dir, { errors: [], epoch, sent: true })
-  assert.equal((await submit()).unsentPreviousEpoch, null)
+  assert.deepEqual((await submit()).unsentPreviousEpoch, { ...lost, settled: true })
+  await recordSubmitHealth(dir, { errors: [], epoch })
+  assert.deepEqual((await submit()).unsentPreviousEpoch, { ...lost, settled: true })
 
   await recordSubmitHealth(dir, { errors: [], skipped: true, unsentPreviousEpoch: lost })
   assert.deepEqual((await submit()).unsentPreviousEpoch, lost, 'a dry run is told only once too')

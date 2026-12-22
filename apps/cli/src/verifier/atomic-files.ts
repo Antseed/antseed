@@ -94,7 +94,7 @@ export async function acquirePidFileLock(path: string, options: { heldMessage?: 
   }
 }
 
-/** Whether a live process holds the lock at `path`. */
+/** Whether the stale-lock check treats the lock at `path` as held, also when its owner cannot be told. */
 export async function isPidFileLockHeld(path: string): Promise<boolean> {
   return await readStaleLock(path) === null
 }

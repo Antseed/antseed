@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
-import type { VerifierHealthV1 } from '../../verifier/health.js'
+import { epochHealth, readVerifierHealth, recordSubmitHealth, updateVerifierHealth, type VerifierHealthV1 } from '../../verifier/health.js'
 import type { SpendFeedState } from '../spend-feed.js'
 import { GatewayStore, type AlertDestinationRecord, type AlertEventGroup } from '../store.js'
 import type { AlertTransport } from './channels.js'
@@ -613,4 +613,49 @@ test('verifier: advancing the clock past an open deadline closes it silently wit
   }
   assert.deepEqual(await tick(), [], 'epoch rollover closes prior epoch deadline silently without verifier.deadline_ok')
   assert.equal(store.getAlertIncident(workspaceId(), 'verifier.deadline_risk:7'), null)
+})
+
+test('verifier: results lost at a rollover are still alerted when the next submit succeeded before the gateway looked', async () => {
+  const epoch = { epoch: '8', endsAt: Math.floor(now / 1_000) + 24 * 3_600 }
+  await recordSubmitHealth(dir, { errors: [], epoch, sent: true, unsentPreviousEpoch: { epoch: '7', summary: 'model-a: failed' } }, now)
+  await recordSubmitHealth(dir, { errors: [], epoch, sent: true }, now + 600_000)
+  alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
+  destination(['verifier'])
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return types() }
+  assert.deepEqual(await tick(), ['verifier.submit_failed'])
+  assert.equal(sent[0]!.event.data['unsent_epoch'], '7')
+  assert.deepEqual(await tick(), [], 'said once')
+  assert.deepEqual((await alerts.verifierSummary())!.issues, [], 'the console no longer shows it once a later submit went through')
+
+  // It leaves the snapshot, and the incident closes quietly, once the epoch after the lost one is over.
+  await recordSubmitHealth(dir, { errors: [], epoch: { ...epoch, epoch: '9' } }, now + 1_200_000)
+  assert.deepEqual(await tick(), [])
+  assert.equal(store.getAlertIncident(workspaceId(), 'verifier.epoch_unsent:7'), null)
+})
+
+test('verifier: a confirmation whose turn passed is no recovery, even when the scan after it came before the gateway looked', async () => {
+  const window = { epoch: '7', endsAt: Math.floor(now / 1_000) + 100 * 3_600 }
+  const scan = (minConfirmationRemainingSec: number | null) => updateVerifierHealth(dir, (current) => ({
+    epoch: epochHealth(current.epoch, { ...window, minConfirmationRemainingSec, confirmationCheckedAt: now }),
+  }), now)
+  alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
+  destination(['verifier'])
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return types() }
+
+  for (const next of [null, 8 * 3_600]) {
+    await scan(3_600)
+    assert.deepEqual(await tick(), ['verifier.deadline_risk'])
+    now += 3_601_000
+    await scan(next)
+    assert.deepEqual(await tick(), [], 'the turn passed unanswered')
+    assert.equal(store.getAlertIncident(workspaceId(), 'verifier.deadline_risk:7'), null)
+    now += 1_000
+  }
+
+  // A later confirmation answered in time still ends with a recovery.
+  await scan(3_600)
+  assert.deepEqual(await tick(), ['verifier.deadline_risk'])
+  now += 1_800_000
+  await scan(null)
+  assert.deepEqual(await tick(), ['verifier.deadline_ok'])
 })

@@ -1787,6 +1787,13 @@ test('a submit with no run to send keeps an earlier submit\'s failure and balanc
   const health = (await readVerifierHealth(scenario.evidenceDir))!
   assert.equal(health.epoch!.epoch, EPOCH, 'this submit did run')
   assert.deepEqual([health.submit!.kind, health.submit!.ethBalanceWei, health.submit!.auditorAddress], ['failed', '1', AUDITOR])
+
+  // A dry run beside a watch leaves the submit's record alone, so a crash of the watch's own submit is still noticed.
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  const dryRun = new Command().exitOverride().option('--data-dir <path>').option('--config <path>')
+  registerVerifierSubmitCommand(dryRun.command('verifier'))
+  await dryRun.parseAsync(['--data-dir', scenario.dir, '--config', join(scenario.dir, 'config.json'), 'verifier', 'submit', '--dry-run', '--skip-version-check'], { from: 'user' }).catch(() => undefined)
+  assert.deepEqual((await readVerifierHealth(scenario.evidenceDir))!.submit, health.submit)
 }))
 
 test('a run of watch --no-submit reports the previous epoch\'s unsubmitted results, once', async () => withScenario(async (scenario) => {
