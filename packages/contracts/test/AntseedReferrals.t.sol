@@ -462,7 +462,7 @@ contract AntseedReferralsTest is ReferralsFixture {
         assertEq(token.balanceOf(op), expectedTotal);
     }
 
-    // ─── Referrer self-seller exclusion ──────────────────────────────
+    // ─── Epochs the referrer sold in ─────────────────────────────────
 
     /// @notice Any sale by the referrer drops that epoch for both sides, whatever its agent.
     function test_epochInWhichTheReferrerSoldCountsForNothing() public {
@@ -1669,7 +1669,7 @@ contract AntseedReferralsHandlerTest is ReferralsHandlerFixture {
     ///         live-input mutation, while every invariant holds.
     function test_handlerReachesCapReserveRateCapConfigAndDrift() public {
         // Epoch 5: schedule the whale config for epoch 6.
-        handler.setConfig(1, 300); // share 301 bps, delay 1, min weeks 0, min sellers 0
+        handler.setConfig(1, 300); // share 301 bps, delay 1, min weeks 0
         assertEq(referrals.configAt(6).lifetimeSpendCap, type(uint128).max);
         handler.advance(0); // epoch 6
         // Epoch 6: whale buyers, and the rate-bound config for epoch 7.
