@@ -3815,7 +3815,7 @@ describe('SellerPaymentManager', () => {
       expect(store.getChannel(channelId)?.latestReserveAuthSig).toBeNull();
     });
 
-    it('asks the buyer of a channel restored past its deposit for 30 seconds, then closes it', async () => {
+    it('asks the buyer of a channel restored past its deposit for 60 seconds, then closes it', async () => {
       vi.useFakeTimers({ toFake: ['Date'] });
       try {
         const channelId = makeChannelId(170);
@@ -3833,7 +3833,7 @@ describe('SellerPaymentManager', () => {
         expect([ask(), ask(), ask()]).toEqual([2_000_000n, 1_000_000n, 1_000_000n]);
         vi.setSystemTime(Date.now() + 5_000);
         expect(ask()).toBe(2_000_000n);
-        vi.setSystemTime(Date.now() + 24_999);
+        vi.setSystemTime(Date.now() + 54_999);
         await mgr.checkTimeouts();
         expect(close).not.toHaveBeenCalled();
 

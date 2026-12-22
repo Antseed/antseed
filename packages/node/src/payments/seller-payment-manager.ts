@@ -153,7 +153,7 @@ const OVER_CEILING_AUTH_WAIT_MS = 30_000;
 const PENDING_TOP_UP_START_MS = 2_000;
 const PENDING_TOP_UP_POLL_MS = 50;
 /** How long a buyer has, from the first ask, to send again what a restart lost. */
-const RESTART_CATCH_UP_WINDOW_MS = 30_000;
+const RESTART_CATCH_UP_WINDOW_MS = 60_000;
 /** Minimum gap between asks for an authorization up to the deposit (askAfterRestart). */
 const RESTART_DEPOSIT_ASK_INTERVAL_MS = 5_000;
 /** Minimum gap between on-chain reads of one channel's deposit. */
