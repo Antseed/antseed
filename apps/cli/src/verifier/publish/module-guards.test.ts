@@ -47,7 +47,7 @@ function chainOf(overrides: Partial<Chain> = {}): { chain: Chain; suite: Verific
   const suite = {
     provider: { getBlock: async () => ({ timestamp: NOW }), getNetwork: async () => ({ chainId: 8453n }) },
     addresses: { kbfAuditsV2: '0x' + '0a'.repeat(20) },
-    registry: { currentEpoch: async () => EPOCH, latestBlockNumber: async () => 100n },
+    registry: { currentEpoch: async () => EPOCH, latestBlockNumber: async () => 100n, moduleSlotPlusOne: async () => 1 },
     firstBlockAtOrAfter: async () => 5n,
     auditorRegistry: {
       auditorsAt: async () => AUDITORS.filter((auditor) => !chain.removed.has(auditor)),
