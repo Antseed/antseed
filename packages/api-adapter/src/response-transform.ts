@@ -8,7 +8,21 @@ import {
   renderCanonicalResponseToOpenAIResponsesBody,
   type CanonicalLlmResponse,
 } from './canonical.js';
-import { encodeJson, encodeText, parseJsonObject, reasoningUsageFields, type ReportedUsage } from './utils.js';
+import {
+  encodeJson,
+  encodeText,
+  endedWithoutAnswer,
+  extractErrorMessage,
+  headerValue,
+  NO_ANSWER_ERROR,
+  openAIChatFinishReason,
+  parseJsonObject,
+  parseSseBlock,
+  reasoningUsageFields,
+  type ReportedUsage,
+} from './utils.js';
+
+const decoder = new TextDecoder();
 
 export interface ServiceApiResponseTransformOptions {
   from: ServiceApiProtocol;
@@ -17,6 +31,15 @@ export interface ServiceApiResponseTransformOptions {
   fallbackModel?: string | null;
   /** The client takes the model's reasoning (see `includeReasoning` on transformRequest). */
   includeReasoning?: boolean;
+}
+
+export interface ServiceApiResponseTransformResult {
+  response: SerializedHttpResponse;
+  /**
+   * Present for any translated 2xx JSON answer: true when the model stopped with no text
+   * and no tool call under a normal finish reason (`endedWithoutAnswer`).
+   */
+  noAnswer?: boolean;
 }
 
 type ResponseNormalizer = (
@@ -41,17 +64,26 @@ export function transformResponse(
   response: SerializedHttpResponse,
   options: ServiceApiResponseTransformOptions,
 ): SerializedHttpResponse | null {
-  if (options.from === options.to) return response;
+  return transformResponseWithOutcome(response, options)?.response ?? null;
+}
+
+export function transformResponseWithOutcome(
+  response: SerializedHttpResponse,
+  options: ServiceApiResponseTransformOptions,
+): ServiceApiResponseTransformResult | null {
+  if (options.from === options.to) return { response };
 
   const normalize = RESPONSE_NORMALIZERS[options.from];
   const render = RESPONSE_RENDERERS[options.to];
   if (!normalize || !render) return null;
 
-  const parsed = parseJsonObject(response.body);
-  if (!parsed) return response;
+  // An error sent as an event stream is read as the JSON error it stands for, in the seller's protocol.
+  const source = errorEventStreamAsJson(response, options.from);
+  const parsed = parseJsonObject(source.body);
+  if (!parsed) return { response };
 
-  if (response.statusCode >= 400) {
-    return transformErrorResponse(response, parsed, options);
+  if (source.statusCode >= 400) {
+    return { response: transformErrorResponse(source, parsed, options) };
   }
 
   const normalized = normalize(parsed, {
@@ -62,96 +94,215 @@ export function transformResponse(
   const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
   const canonical: CanonicalLlmResponse = options.includeReasoning === true ? normalized : withoutReasoning;
   const body = render(canonical);
+  const noAnswer = response.statusCode < 300
+    ? canonicalEndedWithoutAnswer(canonical)
+    : undefined;
 
-  if (options.streamRequested) {
-    return {
-      ...response,
-      headers: streamHeaders(response.headers),
-      body: renderCanonicalResponseStream(options.to, body, canonical),
-    };
-  }
+  const rendered = options.streamRequested
+    ? {
+        headers: streamHeaders(response.headers),
+        body: renderCanonicalResponseStream(options.to, body, canonical, options.to === 'openai-responses' && noAnswer === true),
+      }
+    : {
+        headers: jsonHeaders(response.headers),
+        body: encodeJson(body),
+      };
 
   return {
-    ...response,
-    headers: jsonHeaders(response.headers),
-    body: encodeJson(body),
+    response: { ...response, ...rendered },
+    ...(noAnswer !== undefined ? { noAnswer } : {}),
   };
 }
 
+function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {
+  if (canonical.incomplete) return false;
+  const hasText = canonical.output.some((item) => item.type === 'text' && item.text.trim().length > 0);
+  const hasToolCalls = canonical.output.some((item) => item.type === 'function_call');
+  return endedWithoutAnswer(hasText, hasToolCalls, canonical.stopReason);
+}
+
+/**
+ * A seller's error before any answer, in the client's protocol. Always JSON, even for a streamed
+ * request: OpenAI and Anthropic answer every HTTP error as `application/json`, and their clients
+ * parse it as such (an SSE error body reaches the user as raw frames, unclassified).
+ */
 function transformErrorResponse(
   response: SerializedHttpResponse,
   parsed: Record<string, unknown>,
   options: ServiceApiResponseTransformOptions,
 ): SerializedHttpResponse {
-  if (options.to === 'anthropic-messages') {
-    return transformAnthropicErrorResponse(response, parsed, options.streamRequested === true);
-  }
-
-  return transformOpenAICompatibleErrorResponse(response, parsed, options);
-}
-
-function transformAnthropicErrorResponse(
-  response: SerializedHttpResponse,
-  parsed: Record<string, unknown>,
-  streamRequested: boolean,
-): SerializedHttpResponse {
-  const body = { type: 'error', error: { type: 'api_error', message: extractErrorMessage(parsed) } };
-  if (streamRequested) {
-    return {
-      ...response,
-      headers: streamHeaders(response.headers),
-      body: encodeText(`event: error\ndata: ${JSON.stringify(body)}\n\n`),
-    };
-  }
-
+  const body = options.to === 'anthropic-messages'
+    ? { type: 'error', error: { type: anthropicErrorType(response.statusCode), message: extractErrorMessage(parsed) } }
+    : { error: normalizeOpenAIError(parsed) };
   return {
     ...response,
-    headers: jsonHeaders(response.headers),
+    headers: errorJsonHeaders(response.headers),
     body: encodeJson(body),
   };
 }
 
-function transformOpenAICompatibleErrorResponse(
-  response: SerializedHttpResponse,
-  parsed: Record<string, unknown>,
-  options: ServiceApiResponseTransformOptions,
-): SerializedHttpResponse {
-  const body = { error: normalizeOpenAIError(parsed) };
-  if (options.streamRequested) {
-    return {
-      ...response,
-      headers: streamHeaders(response.headers),
-      body: encodeText(formatOpenAICompatibleErrorStream(options.to, body)),
-    };
+/**
+ * The Messages API's error type for an HTTP status, as it answers one itself. It may give
+ * `invalid_request_error` for a 4xx status it names no type for.
+ */
+function anthropicErrorType(statusCode: number): string {
+  switch (statusCode) {
+    case 400: return 'invalid_request_error';
+    case 401: return 'authentication_error';
+    case 402: return 'billing_error';
+    case 403: return 'permission_error';
+    case 404: return 'not_found_error';
+    case 409: return 'conflict_error';
+    case 413: return 'request_too_large';
+    case 429: return 'rate_limit_error';
+    case 504: return 'timeout_error';
+    case 529: return 'overloaded_error';
+    default: return statusCode >= 400 && statusCode < 500 ? 'invalid_request_error' : 'api_error';
   }
-
-  return {
-    ...response,
-    headers: jsonHeaders(response.headers),
-    body: encodeJson(body),
-  };
 }
 
-function formatOpenAICompatibleErrorStream(
-  targetProtocol: ServiceApiProtocol,
-  body: Record<string, unknown>,
-): string {
-  if (targetProtocol === 'openai-chat-completions') {
-    return `data: ${JSON.stringify(body)}\n\ndata: [DONE]\n\n`;
+/** Error text with no structured error is cut to this many characters. */
+const MAX_ERROR_TEXT_CHARS = 1_000;
+
+/**
+ * An error stream is read for at most this many frames. Past them, its error is its text so far: a
+ * stream of frames that are not errors (each one a failed parse) must not hold the event loop for
+ * the whole of what the buyer buffered.
+ */
+export const MAX_SSE_ERROR_FRAMES = 1_000;
+
+/**
+ * Fields a seller's free-tier refusal carries beside its error, flat (as the seller writes them) or
+ * under `free_tier` (as the buyer rewrites them). The buyer reads them from the outer body to tell
+ * the client its limit, so an error read out of an event stream keeps them beside the error.
+ */
+const FREE_TIER_REFUSAL_FIELDS = [
+  'free_tier', 'peerId', 'limitedBy', 'limit', 'windowMs', 'retryAfterSeconds', 'baseLimit', 'stakersOnly', 'stakeTiers', 'stakePower',
+] as const;
+
+/**
+ * An HTTP error (status 400 or above) sent as `text/event-stream`, as the JSON error body of
+ * `protocol`, the form every standard answers an error in. Any other response is returned as it is.
+ * A JSON body under the stream label keeps its bytes; an SSE body gives its first error frame, or
+ * its text when it has none.
+ *
+ * Size: a structured error is kept whole, as the JSON error body it stands for would have been; its
+ * size is bounded by what the caller buffered of the response. Only text with no structured error
+ * is cut, to `MAX_ERROR_TEXT_CHARS`.
+ */
+export function errorEventStreamAsJson(
+  response: SerializedHttpResponse,
+  protocol: ServiceApiProtocol,
+): SerializedHttpResponse {
+  if (response.statusCode < 400) return response;
+  if (!headerValue(response.headers, 'content-type').toLowerCase().includes('text/event-stream')) return response;
+
+  const headers = errorJsonHeaders(response.headers);
+  const text = decoder.decode(response.body).trim();
+  if (text.startsWith('{') && parseJsonObject(text)) return { ...response, headers };
+
+  const { error, envelope } = readSseError(text);
+  const refusal: Record<string, unknown> = {};
+  for (const field of FREE_TIER_REFUSAL_FIELDS) {
+    if (envelope?.[field] !== undefined) refusal[field] = envelope[field];
   }
-  return `event: error\ndata: ${JSON.stringify(body)}\n\n`;
+  const body = protocol === 'anthropic-messages'
+    ? {
+        ...refusal,
+        type: 'error',
+        error: {
+          ...error,
+          // Not the type the status would give: this runs before the buyer's peer-fault check, which
+          // passes `invalid_request_error` on as the client's to fix. Translation (transformErrorResponse)
+          // gives the status's type after that check.
+          type: typeof error.type === 'string' && error.type.length > 0 ? error.type : 'api_error',
+          message: extractErrorMessage({ error }),
+        },
+      }
+    : { ...refusal, error: normalizeOpenAIError({ error }) };
+  return { ...response, headers, body: encodeJson(body) };
+}
+
+/**
+ * The error of an SSE body, read in one pass over its events (LF, CRLF or lone-CR lines): the
+ * first frame with a structured error, with the frame it came in; else the events' data as text
+ * (never `[DONE]`), or the body itself when it has no events. Only the first
+ * `MAX_SSE_ERROR_FRAMES` frames are read, and only data that opens a JSON object is parsed.
+ */
+function readSseError(text: string): { error: Record<string, unknown>; envelope: Record<string, unknown> | null } {
+  const lines = text.replace(/\r\n?/g, '\n');
+  let fallback = '';
+  let sawEvent = false;
+  for (let start = 0, frames = 0; start < lines.length && frames < MAX_SSE_ERROR_FRAMES; frames++) {
+    const end = lines.indexOf('\n\n', start);
+    const block = lines.slice(start, end === -1 ? lines.length : end);
+    start = end === -1 ? lines.length : end + 2;
+    const event = parseSseBlock(block);
+    if (!event) continue;
+    sawEvent = true;
+    const data = event.data.trim();
+    if (data.length === 0 || data === '[DONE]') continue;
+    const parsed = data.startsWith('{') ? parseJsonObject(data) : null;
+    const error = parsed ? errorObjectOf(parsed, event.event) : null;
+    if (error) return { error, envelope: parsed };
+    // Only as much text as the message can hold is kept.
+    const room = MAX_ERROR_TEXT_CHARS - fallback.length;
+    if (room > 0) fallback += `${fallback ? '\n' : ''}${data.slice(0, room)}`.slice(0, room);
+  }
+  const message = (sawEvent ? fallback : text).slice(0, MAX_ERROR_TEXT_CHARS).trim();
+  return { error: { message: message || 'Upstream error' }, envelope: null };
+}
+
+/**
+ * The error in one frame, in every shape the buyer reads from a JSON error body (`parsePeerError`).
+ * `eventName` is the frame's `event:`; an outer `details` joins an error that has none.
+ */
+function errorObjectOf(parsed: Record<string, unknown>, eventName: string | null): Record<string, unknown> | null {
+  const error = frameErrorOf(parsed, eventName);
+  return error && parsed.details !== undefined && error.details === undefined
+    ? { ...error, details: parsed.details }
+    : error;
+}
+
+function frameErrorOf(parsed: Record<string, unknown>, eventName: string | null): Record<string, unknown> | null {
+  // Chat `{"error":{...}}`, Responses `event: error` and Anthropic `{"type":"error","error":{...}}`.
+  if (isRecord(parsed.error)) return parsed.error;
+  // A flat error: `{"error":"<code>","message":"..."}`, or the code alone.
+  if (typeof parsed.error === 'string' && parsed.error.trim().length > 0) {
+    return { message: typeof parsed.message === 'string' ? parsed.message : parsed.error, code: parsed.error };
+  }
+  // Responses `response.failed`.
+  if (isRecord(parsed.response) && isRecord(parsed.response.error)) return parsed.response.error;
+  // Responses' top-level error event `{"type":"error","code":...,"message":...}`, or a flat
+  // `{"code":...,"message":...}` in an `event: error` frame. A `type` of `error` names the event,
+  // not the error.
+  if ((parsed.type === 'error' || eventName === 'error') && typeof parsed.message === 'string') {
+    const { sequence_number: _sequence, ...fields } = parsed;
+    if (fields.type === 'error') delete fields.type;
+    return fields;
+  }
+  return null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
 function renderCanonicalResponseStream(
   targetProtocol: ServiceApiProtocol,
   body: Record<string, unknown>,
   canonical: CanonicalLlmResponse,
+  responsesNoAnswer: boolean,
 ): Uint8Array {
   if (targetProtocol === 'anthropic-messages') {
     return buildAnthropicMessagesStream(body, canonical.usage);
   }
   if (targetProtocol === 'openai-chat-completions') {
     return buildOpenAIChatStream(canonical);
+  }
+  // The same rule as a streamed answer: no answer ends a Responses stream as failed, so an agent retries.
+  if (responsesNoAnswer) {
+    return buildOpenAIResponsesStream({ ...body, status: 'failed', error: NO_ANSWER_ERROR, output: [], output_text: '' });
   }
   return buildOpenAIResponsesStream(body);
 }
@@ -245,7 +396,7 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
     });
   }
 
-  pushChunk({}, response.stopReason ?? 'stop', {
+  pushChunk({}, openAIChatFinishReason(response.stopReason, response.incomplete === true, response.output.some((item) => item.type === 'function_call')), {
     prompt_tokens: response.usage.inputTokens,
     completion_tokens: response.usage.outputTokens,
     total_tokens: response.usage.inputTokens + response.usage.outputTokens,
@@ -264,8 +415,10 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
     );
   };
 
+  // The answer's ending is the final event's to tell.
+  const { incomplete_details: _ending, error: _error, ...started } = body;
   pushEvent('response.created', {
-    response: { ...body, status: 'in_progress', output: [], output_text: '' },
+    response: { ...started, status: 'in_progress', output: [], output_text: '' },
   });
 
   const output = Array.isArray(body.output) ? body.output as Record<string, unknown>[] : [];
@@ -276,7 +429,7 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
         : [];
       pushEvent('response.output_item.added', {
         output_index: outputIndex,
-        item: { ...outputItem, status: 'in_progress', content: content.map((part) => ({ ...part, text: '' })) },
+        item: { ...outputItem, status: 'in_progress', content: [] },
       });
       for (const [contentIndex, part] of content.entries()) {
         pushEvent('response.content_part.added', {
@@ -339,7 +492,9 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
     }
   }
 
-  pushEvent('response.completed', { response: body });
+  pushEvent(`response.${body.status}`, { response: body });
+  // A failed stream ends at its failure, as a streamed one does.
+  if (body.status === 'failed') return encodeText(sseEvents.join(''));
   sseEvents.push('data: [DONE]\n\n');
 
   return encodeText(sseEvents.join(''));
@@ -349,17 +504,6 @@ function fallbackResponseId(requestId: string, targetProtocol: ServiceApiProtoco
   if (targetProtocol === 'anthropic-messages') return `msg_${requestId}`;
   if (targetProtocol === 'openai-responses') return `resp_${requestId}`;
   return `chatcmpl-${requestId}`;
-}
-
-function extractErrorMessage(parsed: Record<string, unknown>): string {
-  const error = parsed.error;
-  if (error && typeof error === 'object' && !Array.isArray(error)) {
-    const message = (error as Record<string, unknown>).message;
-    if (typeof message === 'string' && message.length > 0) return message;
-  }
-  if (typeof parsed.message === 'string' && parsed.message.length > 0) return parsed.message;
-  if (typeof error === 'string' && error.length > 0) return error;
-  return 'Upstream error';
 }
 
 function normalizeOpenAIError(parsed: Record<string, unknown>): Record<string, unknown> {
@@ -387,8 +531,21 @@ function normalizeOpenAIError(parsed: Record<string, unknown>): Record<string, u
   };
 }
 
+const BODY_HEADERS = ['content-type', 'content-length'];
+const ERROR_BODY_HEADERS = [...BODY_HEADERS, 'cache-control'];
+
+function withoutHeaders(headers: Record<string, string>, names: readonly string[]): Record<string, string> {
+  return Object.fromEntries(Object.entries(headers).filter(([name]) => !names.includes(name.toLowerCase())));
+}
+
+/** The headers of an answer rewritten as JSON: no other casing of its type and no stale length. Its caching policy stays. */
 function jsonHeaders(headers: Record<string, string>): Record<string, string> {
-  return { ...headers, 'content-type': 'application/json' };
+  return { ...withoutHeaders(headers, BODY_HEADERS), 'content-type': 'application/json' };
+}
+
+/** The headers of an error rewritten as JSON: as `jsonHeaders`, and no caching left from a stream (`no-cache`). */
+function errorJsonHeaders(headers: Record<string, string>): Record<string, string> {
+  return { ...withoutHeaders(headers, ERROR_BODY_HEADERS), 'content-type': 'application/json' };
 }
 
 function streamHeaders(headers: Record<string, string>): Record<string, string> {

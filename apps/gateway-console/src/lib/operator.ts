@@ -77,7 +77,7 @@ export interface OperatorView {
 /**
  * The panel for each state:
  *   none     → owner: authorize one of their wallets; others: read only.
- *   self     → the gateway-held wallet is its own operator; hand it over from the CLI.
+ *   self     → the gateway-held wallet is its own operator; hand it over from the CLI, or connect it to transfer.
  *   yours    → connect it to transfer or clear.
  *   member   → that member connects it to transfer or clear.
  *   unknown  → danger: only that address can change it.
@@ -112,10 +112,10 @@ export function operatorView(state: OperatorState, connected: string | null | un
         badge: 'Workspace wallet',
         title: 'The workspace wallet authorizes itself',
         summary: 'Withdrawals and rewards stay in the wallet the gateway holds.',
-        body: 'Withdrawals and rewards stay in the wallet the gateway holds. To hand the role to a personal wallet, run `antseed gateway workspace operator transfer <workspace> <address>` on the gateway host (the workspace wallet pays the gas).',
+        body: 'Withdrawals and rewards stay in the wallet the gateway holds. To hand the role to a personal wallet, run `antseed gateway workspace operator transfer <workspace> <address>` on the gateway host, or connect the workspace wallet here if you hold its key (the workspace wallet pays the gas).',
         canAuthorize: false,
-        canManage: false,
-        manageHint: null,
+        canManage: isOperator,
+        manageHint: isOperator ? null : `Only ${short} can transfer or remove it: run \`antseed gateway workspace operator transfer\` on the gateway host, or connect ${short} if you hold its key.`,
         canLink: false,
       }
     case 'yours':
@@ -166,11 +166,32 @@ export interface Gate {
   operator: string | null
 }
 
+/** An action only the authorized wallet can sign. */
+export type OperatorGateAction = 'withdraw' | 'claim' | 'request-close' | 'withdraw-reserve'
+
+const GATE_VERB: Record<OperatorGateAction, string> = {
+  withdraw: 'withdraw',
+  claim: 'claim rewards',
+  'request-close': 'close channels on chain',
+  'withdraw-reserve': 'withdraw channel reserves',
+}
+
+/**
+ * The gateway-held wallet is its own operator, and the browser has no wallet
+ * connected or a different one: whoever holds its key connects it, anyone
+ * else signs from the gateway host.
+ */
+export function selfOperatorNotConnected(state: OperatorState | null | undefined, connected: string | null | undefined): boolean {
+  return state?.relation === 'self' && !sameAddress(connected, state.operator)
+}
+
 /**
  * Withdrawals (USDC) and reward claims (ANTS) are sent to the operator and
- * must be signed by it. `verb` is "withdraw" or "claim rewards".
+ * must be signed by it; channel closes are signed by it too. A self-authorized
+ * workspace wallet signs all of them when connected, like any other operator.
  */
-export function operatorGate(state: OperatorState | null | undefined, connected: string | null | undefined, verb: string): Gate {
+export function operatorGate(state: OperatorState | null | undefined, connected: string | null | undefined, action: OperatorGateAction): Gate {
+  const verb = GATE_VERB[action]
   if (!state) return { ok: false, reason: 'Checking the authorized wallet…', operator: null }
   const operator = isSetAddress(state.operator) ? state.operator : null
   if (!operator) {
@@ -180,14 +201,46 @@ export function operatorGate(state: OperatorState | null | undefined, connected:
       reason: `Only the authorized wallet can ${verb}, and none is set. ${state.canAuthorize ? 'Authorize one of your wallets under Authorized wallet.' : 'Ask the organization owner to authorize one.'}`,
     }
   }
-  if (state.relation === 'self') {
-    return { ok: false, operator, reason: `This workspace's authorized wallet is the gateway-held wallet itself, so a browser wallet cannot ${verb}. Use the antseed CLI on the gateway host, or transfer the role to a personal wallet.` }
+  // Whoever also holds the gateway-held wallet's key in a browser wallet signs like any other
+  // operator; everyone else signs from the gateway host.
+  if (selfOperatorNotConnected(state, connected)) {
+    return { ok: false, operator, reason: `This workspace's authorized wallet is the gateway-held wallet ${shortId(operator)} itself. Connect it if you hold its key, use the antseed CLI on the gateway host, or transfer the role to a personal wallet.` }
   }
   if (!connected) return { ok: false, operator, reason: `Connect the authorized wallet ${shortId(operator)} to ${verb}. Funds go to that wallet.` }
   if (!sameAddress(connected, operator)) {
     return { ok: false, operator, reason: `The connected wallet ${shortId(connected)} is not the authorized wallet ${shortId(operator)}. Switch to ${shortId(operator)} in your wallet to ${verb}.` }
   }
   return { ok: true, operator, reason: null }
+}
+
+/** Auto-sweep was just turned off from the Withdraw form: the buyer restarts itself, or must be restarted by hand. */
+export interface SweepRestart { kind: 'auto' | 'manual'; at: number }
+
+/** How long after an automatic restart the form keeps saying the buyer is restarting. */
+export const SWEEP_RESTART_GRACE_MS = 30_000
+
+export type SelfSweepNotice = 'turn-off' | 'restarting' | 'restart-needed' | 'ask-admin'
+
+/**
+ * What the Withdraw form says about auto-sweep. A self-authorized workspace
+ * wallet withdraws into the buyer's own wallet, which the deposit watcher
+ * sweeps back into credits while auto-sweep runs. Org admins (who can read
+ * the setting) get a way to turn it off; anyone else is told to ask one. A
+ * saved "off" is not yet a stopped watcher: until the buyer has restarted,
+ * the form keeps warning. `autoSweep` is undefined while unknown.
+ */
+export function selfWithdrawSweepNotice(input: {
+  state: OperatorState | null | undefined
+  autoSweep: boolean | undefined
+  isOrgAdmin: boolean
+  restart: SweepRestart | null | undefined
+  now: number
+}): SelfSweepNotice | null {
+  if (input.state?.relation !== 'self') return null
+  if (input.restart?.kind === 'manual') return 'restart-needed'
+  if (input.restart?.kind === 'auto' && input.now - input.restart.at < SWEEP_RESTART_GRACE_MS) return 'restarting'
+  if (!input.isOrgAdmin) return 'ask-admin'
+  return input.autoSweep === true ? 'turn-off' : null
 }
 
 export interface EligibleWallet {

@@ -1,8 +1,11 @@
 import {
   buildNetworkServiceOffers,
+  isRouteFreeByPrice,
   isServiceHealthFailing,
   providerServiceHealthFor,
+  resolveServiceProtocol,
   selectLowestPricedNetworkServiceOffer,
+  serviceOfferType,
   speechVoiceProblem,
   type NetworkServiceOffer,
   type PeerInfo,
@@ -59,6 +62,7 @@ export function findMissingRequiredParameters(
   provider: string,
   requestedService: string | null,
   requiredParameters: readonly string[],
+  exactService = false,
 ): string[] {
   if (requiredParameters.length === 0) return []
   const service = requestedService?.trim()
@@ -67,8 +71,10 @@ export function findMissingRequiredParameters(
   const providerKey = Object.keys(peer.providerServiceCapabilities ?? {})
     .find((key) => key.toLowerCase() === provider.toLowerCase())
   const services = providerKey ? peer.providerServiceCapabilities?.[providerKey]?.services : undefined
+  const lowered = service.toLowerCase()
   const serviceKey = services
-    ? Object.keys(services).find((key) => isRequestedServiceMatch(key, service))
+    ? Object.keys(services).find((key) => key.trim().toLowerCase() === lowered)
+      ?? (exactService ? undefined : Object.keys(services).find((key) => isRequestedServiceMatch(key, service)))
     : undefined
   const announced = serviceKey ? services?.[serviceKey]?.supportedParameters : undefined
   if (!announced) return [...requiredParameters]
@@ -81,6 +87,16 @@ export function findMissingRequiredParameters(
 // falls back to the provider's protocol set so a pinned peer still dispatches
 // and surfaces the seller's real upstream error.
 export type ServiceFilterMode = 'strict' | 'lenient'
+
+export interface RoutePlanOptions {
+  serviceFilterMode?: ServiceFilterMode
+  /** A speech request's `voice`: providers that list it are preferred. */
+  voice?: unknown
+  /** Prefer a free offer within the current compatible pool; retain the ordinary fallback so downstream policy can explain the rejection. */
+  preferFreeRoutes?: boolean
+  /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
+  requiredParameters?: readonly string[]
+}
 
 export function getExplicitProviderOverride(request: SerializedHttpRequest): string | null {
   const provider = request.headers['x-antseed-provider']?.trim().toLowerCase()
@@ -161,6 +177,35 @@ function isRequestedServiceMatch(advertisedService: string, requestedService: st
   return !CODING_ONLY_SERVICE_ID.test(advertisedService)
 }
 
+function findAdvertisedServiceOffers(
+  peer: PeerInfo,
+  provider: string,
+  requestedService: string,
+  includeFailing = false,
+): NetworkServiceOffer[] {
+  const requestedKey = canonicalModelKey(requestedService)
+  if (!requestedKey) return []
+  const wantedProvider = provider.toLowerCase()
+  // Only the matching services are built: a seller announces hundreds, and
+  // route planning asks for one of them per seller, per model.
+  return buildNetworkServiceOffers([peer], {
+    includeFailing,
+    modelKey: requestedKey,
+    only: (offerProvider, serviceId) => offerProvider.toLowerCase() === wantedProvider
+      && isRequestedServiceMatch(serviceId, requestedService),
+  })
+}
+
+function pickAdvertisedServiceOffer(
+  requestedService: string,
+  offers: NetworkServiceOffer[],
+): NetworkServiceOffer | null {
+  if (CODING_ONLY_SERVICE_ID.test(requestedService)) {
+    return offers[0] ?? null
+  }
+  return selectLowestPricedNetworkServiceOffer(offers)
+}
+
 export function findAdvertisedServiceOffer(
   peer: PeerInfo,
   provider: string,
@@ -168,21 +213,31 @@ export function findAdvertisedServiceOffer(
   /** Also match services the seller's own health check announces as failing (pinned requests). */
   includeFailing = false,
 ): NetworkServiceOffer | null {
-  const requestedKey = canonicalModelKey(requestedService)
-  if (!requestedKey) return null
+  const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
+  return pickAdvertisedServiceOffer(requestedService, offers)
+}
+
+/**
+ * Look up the offer for one exact `(provider, serviceId)` already chosen by
+ * route planning, without expanding to other canonical aliases.
+ */
+export function findExactAdvertisedServiceOffer(
+  peer: PeerInfo,
+  provider: string,
+  serviceId: string,
+  includeFailing = false,
+): NetworkServiceOffer | null {
   const wantedProvider = provider.toLowerCase()
-  // Only the matching services are built: a seller announces hundreds, and
-  // route planning asks for one of them per seller, per model.
+  const wantedService = serviceId.trim().toLowerCase()
+  const modelKey = canonicalModelKey(serviceId)
+  if (!wantedService || !modelKey) return null
   const offers = buildNetworkServiceOffers([peer], {
     includeFailing,
-    modelKey: requestedKey,
-    only: (offerProvider, serviceId) => offerProvider.toLowerCase() === wantedProvider
-      && isRequestedServiceMatch(serviceId, requestedService),
+    modelKey,
+    only: (offerProvider, advertisedService) => offerProvider.toLowerCase() === wantedProvider
+      && advertisedService.trim().toLowerCase() === wantedService,
   })
-  if (CODING_ONLY_SERVICE_ID.test(requestedService)) {
-    return offers[0] ?? null
-  }
-  return selectLowestPricedNetworkServiceOffer(offers)
+  return offers[0] ?? null
 }
 
 /**
@@ -211,7 +266,10 @@ export function findMissingRouteParameters(
 ): string[] {
   if (requiredParameters.length === 0) return []
   if (plan.selection?.requiresTransform) return [...requiredParameters]
-  return findMissingRequiredParameters(peer, plan.provider, plan.serviceId ?? requestedService, requiredParameters)
+  if (plan.serviceId) {
+    return findMissingRequiredParameters(peer, plan.provider, plan.serviceId, requiredParameters, true)
+  }
+  return findMissingRequiredParameters(peer, plan.provider, requestedService, requiredParameters, false)
 }
 
 /**
@@ -231,7 +289,7 @@ export function findFailingServiceRoutes(
     // parameters must not hide a capable one that is failing.
     const providers = explicitProvider ? [explicitProvider] : [...new Set(peer.providers.map((provider) => provider.trim().toLowerCase()))]
     for (const provider of providers) {
-      const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, provider, 'lenient')
+      const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, provider, { serviceFilterMode: 'lenient' })
       if (!plan?.serviceId) continue
       const health = providerServiceHealthFor(peer.providerServiceHealth, plan.provider, plan.serviceId)
       if (!isServiceHealthFailing(health)) continue
@@ -283,6 +341,91 @@ function selectProviderByProtocol(
   return transformedFallback
 }
 
+function offerBillingProtocols(offer: NetworkServiceOffer): string[] {
+  if (offer.protocols.length > 0) return offer.protocols
+  return [offer.protocol ?? 'openai-chat-completions']
+}
+
+/**
+ * Mirrors `buyer-core`'s `selectBillingRoute` + `isBillingRouteFree` for an
+ * offer on `targetProtocol`. Without `targetProtocol`, non-text catalog entries
+ * (speech, image, video, decision) are judged on the media protocol they are
+ * listed under so a free chat protocol cannot list a paid speech route.
+ */
+export function isOfferFreeByPrice(
+  peer: PeerInfo,
+  offer: NetworkServiceOffer,
+  targetProtocol?: ServiceApiProtocol | null,
+): boolean {
+  if (targetProtocol) {
+    return isRouteFreeByPrice(peer, offer.provider, offer.serviceId, targetProtocol)
+  }
+  if (offer.type && offer.type !== 'text' && offer.protocol) {
+    return isRouteFreeByPrice(peer, offer.provider, offer.serviceId, offer.protocol)
+  }
+  return offerBillingProtocols(offer).some((protocol) =>
+    isRouteFreeByPrice(peer, offer.provider, offer.serviceId, protocol as ServiceApiProtocol),
+  )
+}
+
+/**
+ * Retains only the protocols on `offer` that are free under `buyer-core`'s
+ * billing predicate, updating `protocol`, `protocols`, `type`, and unit/image
+ * pricing to match only the retained protocols. Returns `null` when none remain.
+ */
+export function narrowOfferToFreeProtocols(
+  peer: PeerInfo,
+  offer: NetworkServiceOffer,
+  options: { excludeVideo?: boolean } = {},
+): NetworkServiceOffer | null {
+  const freeProtocols = offerBillingProtocols(offer).filter((proto) =>
+    (!options.excludeVideo || !isNativeVideoProtocol(proto))
+    && isRouteFreeByPrice(peer, offer.provider, offer.serviceId, proto as ServiceApiProtocol),
+  )
+  if (freeProtocols.length === 0) return null
+  const protocol = resolveServiceProtocol(freeProtocols, offer.provider)
+  const type = serviceOfferType(protocol, offer.capabilities)
+  const unitPriced = type === 'video' || type === 'speech'
+  const {
+    minImageUsdPerImage: _minImg,
+    maxImageUsdPerImage: _maxImg,
+    unitBillingModels,
+    inputUsdPerMillion,
+    outputUsdPerMillion,
+    cachedInputUsdPerMillion,
+    ...rest
+  } = offer
+  const billingByProtocol = peer.providerServiceUnitBillingModels?.[offer.provider]?.services?.[offer.serviceId]
+  const retainedImagePrices = freeProtocols.flatMap((proto) =>
+    (billingByProtocol?.[proto as ServiceApiProtocol]?.components ?? [])
+      .filter((component) => component.unit === 'output_images' && Number.isFinite(component.priceUsd) && component.priceUsd >= 0)
+      .map((component) => component.priceUsd),
+  )
+  const filteredUnitModels = unitPriced && unitBillingModels
+    ? Object.fromEntries(Object.entries(unitBillingModels).filter(([proto]) => freeProtocols.includes(proto)))
+    : undefined
+  return {
+    ...rest,
+    protocol,
+    protocols: freeProtocols,
+    type,
+    ...(retainedImagePrices.length > 0 ? {
+      minImageUsdPerImage: Math.min(...retainedImagePrices),
+      maxImageUsdPerImage: Math.max(...retainedImagePrices),
+    } : {}),
+    ...(!unitPriced ? {
+      inputUsdPerMillion: inputUsdPerMillion ?? 0,
+      outputUsdPerMillion: outputUsdPerMillion ?? 0,
+      cachedInputUsdPerMillion: cachedInputUsdPerMillion ?? 0,
+    } : {}),
+    ...(filteredUnitModels ? { unitBillingModels: filteredUnitModels } : {}),
+  }
+}
+
+type CompatiblePlan = PeerProtocolRoutePlan & {
+  selection: NonNullable<PeerProtocolRoutePlan['selection']>
+}
+
 function selectAdvertisedServiceByProtocol(
   peer: PeerInfo,
   candidates: string[],
@@ -290,31 +433,34 @@ function selectAdvertisedServiceByProtocol(
   requestedService: string,
   includeFailing: boolean,
   voice: unknown,
+  preferFreeRoutes: boolean,
+  requiredParameters: readonly string[],
 ): PeerProtocolRoutePlan | null {
-  const compatible: Array<{ offer: NetworkServiceOffer; plan: PeerProtocolRoutePlan }> = []
+  const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
-    const offer = findAdvertisedServiceOffer(peer, provider, requestedService, includeFailing)
-    if (!offer) continue
-    let supportedProtocols: ServiceApiProtocol[] = []
-    if (offer.protocols.length > 0) {
-      supportedProtocols = offer.protocols.filter((protocol): protocol is ServiceApiProtocol => (
-        protocol === 'anthropic-messages'
-        || protocol === 'openai-chat-completions'
-        || protocol === 'openai-responses'
-        || protocol === 'openai-images'
-        || protocol === 'openai-audio-speech'
-        || protocol === 'typesafe-systemone'
-        || isNativeVideoProtocol(protocol)
-      ))
-    } else if (offer.protocol) {
-      supportedProtocols = [offer.protocol]
+    const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
+    for (const offer of offers) {
+      let supportedProtocols: ServiceApiProtocol[] = []
+      if (offer.protocols.length > 0) {
+        supportedProtocols = offer.protocols.filter((protocol): protocol is ServiceApiProtocol => (
+          protocol === 'anthropic-messages'
+          || protocol === 'openai-chat-completions'
+          || protocol === 'openai-responses'
+          || protocol === 'openai-images'
+          || protocol === 'openai-audio-speech'
+          || protocol === 'typesafe-systemone'
+          || isNativeVideoProtocol(protocol)
+        ))
+      } else if (offer.protocol) {
+        supportedProtocols = [offer.protocol]
+      }
+      const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols)
+      if (!selection) continue
+      compatible.push({
+        offer,
+        plan: { provider, selection, serviceId: offer.serviceId },
+      })
     }
-    const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols)
-    if (!selection) continue
-    compatible.push({
-      offer,
-      plan: { provider, selection, serviceId: offer.serviceId },
-    })
   }
   // A speech request goes to the cheapest provider that offers its voice. When
   // none does, the cheapest provider is still planned, so routing can tell the
@@ -322,7 +468,26 @@ function selectAdvertisedServiceByProtocol(
   const voiced = voice === undefined
     ? compatible
     : compatible.filter((candidate) => !speechVoiceProblem(candidate.offer.capabilities?.speech, voice))
-  const pool = voiced.length > 0 ? voiced : compatible
+  let pool = voiced.length > 0 ? voiced : compatible
+  if (requiredParameters.length > 0) {
+    // Check required parameters before narrowing to a single free/cheapest offer
+    // so an incapable free offer cannot hide a capable free offer on the same peer.
+    const capable = pool.filter(
+      (candidate) => findMissingRouteParameters(peer, candidate.plan, candidate.offer.serviceId, requiredParameters).length === 0,
+    )
+    if (capable.length > 0) pool = capable
+  }
+  if (preferFreeRoutes) {
+    // Filter out paid offers before ranking so a paid provider or alias on the
+    // same seller cannot tie-break ahead of a free one and drop the peer.
+    const free = pool.filter((candidate) => isRouteFreeByPrice(
+      peer,
+      candidate.plan.provider,
+      candidate.offer.serviceId,
+      candidate.plan.selection.targetProtocol,
+    ))
+    if (free.length > 0) pool = free
+  }
   const selectedOffer = selectLowestPricedNetworkServiceOffer(pool.map((candidate) => candidate.offer))
   return pool.find((candidate) => candidate.offer === selectedOffer)?.plan ?? null
 }
@@ -332,10 +497,9 @@ export function resolvePeerRoutePlan(
   requestProtocol: ServiceApiProtocol | null,
   requestedService: string | null,
   explicitProvider: string | null,
-  serviceFilterMode: ServiceFilterMode = 'strict',
-  /** A speech request's `voice`: providers that list it are preferred. */
-  voice?: unknown,
+  options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
+  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [] } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -362,10 +526,26 @@ export function resolvePeerRoutePlan(
   if (!requestProtocol) {
     if (requestedService) {
       for (const includeFailing of healthPasses) {
+        let fallback: PeerProtocolRoutePlan | null = null
+        let capableFallback: PeerProtocolRoutePlan | null = null
         for (const provider of candidates) {
-          const offer = findAdvertisedServiceOffer(peer, provider, requestedService, includeFailing)
-          if (offer) return { provider, selection: null, serviceId: offer.serviceId }
+          const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
+          if (offers.length === 0) continue
+          const capable = requiredParameters.length > 0
+            ? offers.filter((offer) => findMissingRequiredParameters(peer, provider, offer.serviceId, requiredParameters, true).length === 0)
+            : offers
+          const activePool = capable.length > 0 ? capable : offers
+          const isCapable = capable.length > 0
+          const freeOffers = preferFreeRoutes ? activePool.filter((offer) => isOfferFreeByPrice(peer, offer)) : []
+          const chosen = pickAdvertisedServiceOffer(requestedService, freeOffers.length > 0 ? freeOffers : activePool)
+          if (!chosen) continue
+          const plan: PeerProtocolRoutePlan = { provider, selection: null, serviceId: chosen.serviceId }
+          if (isCapable && (!preferFreeRoutes || freeOffers.length > 0)) return plan
+          if (isCapable && !capableFallback) capableFallback = plan
+          if (!fallback) fallback = plan
         }
+        if (capableFallback) return capableFallback
+        if (fallback) return fallback
       }
       if (serviceFilterMode === 'strict' || !candidates[0]) return null
       return { provider: candidates[0], selection: null, serviceId: null }
@@ -376,7 +556,16 @@ export function resolvePeerRoutePlan(
 
   if (requestedService?.trim()) {
     for (const includeFailing of healthPasses) {
-      const exactPlan = selectAdvertisedServiceByProtocol(peer, candidates, requestProtocol, requestedService, includeFailing, voice)
+      const exactPlan = selectAdvertisedServiceByProtocol(
+        peer,
+        candidates,
+        requestProtocol,
+        requestedService,
+        includeFailing,
+        voice,
+        preferFreeRoutes,
+        requiredParameters,
+      )
       if (exactPlan) return exactPlan
     }
     if (isNativeVideoProtocol(requestProtocol)) return null
@@ -400,9 +589,7 @@ export function selectCandidatePeersForRouting(
   requestProtocol: ServiceApiProtocol | null,
   requestedService: string | null,
   explicitProvider: string | null,
-  serviceFilterMode: ServiceFilterMode = 'strict',
-  /** A speech request's `voice`; see resolvePeerRoutePlan. */
-  voice?: unknown,
+  options: RoutePlanOptions = {},
 ): CandidatePeerRouteSelection {
   const routePlanByPeerId = new Map<string, PeerProtocolRoutePlan>()
   if (!requestProtocol && !explicitProvider) {
@@ -413,7 +600,7 @@ export function selectCandidatePeersForRouting(
   }
 
   const candidatePeers = peers.filter((peer) => {
-    const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, serviceFilterMode, voice)
+    const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, options)
     if (!plan) return false
     routePlanByPeerId.set(peer.peerId, plan)
     return true

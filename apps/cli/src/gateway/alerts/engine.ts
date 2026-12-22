@@ -16,7 +16,7 @@ import type { SpendFeedState } from '../spend-feed.js'
 import type { AlertDestinationRecord, AlertEventGroup, AlertIncidentRecord, AlertSettingsRecord, ApiKeyRecord, BudgetScope, GatewayStore, WorkspaceRecord } from '../store.js'
 import type { AlertTransport } from './channels.js'
 import {
-  balanceEmptyEvent, balanceLowEvent, balanceOkEvent, limitNearEvent, limitReachedEvent,
+  balanceEmptyEvent, balanceLowEvent, balanceOkEvent, fundsUsdc, limitNearEvent, limitReachedEvent,
   spendTrackingDownEvent, spendTrackingOkEvent, testEvent,
   type AlertEvent, type BalanceFacts, type LimitFacts,
 } from './events.js'
@@ -260,14 +260,18 @@ export class GatewayAlerts {
     // An unread or stale balance changes nothing: an alert says only what the buyer reports now.
     if (!facts) return
     const threshold = settings.lowBalanceUsdc
-    // Out of credits is over once the credits are above the threshold or, without one, one request's hold.
-    const emptyOver = facts.availableUsdc >= (threshold ?? this._options.emptyRecoveryUsdc)
+    // The threshold is about everything the workspace can still spend: credits plus the USDC in its wallet
+    // (deposits are capped at the buyer's credit limit, so a large top-up waits there until credits free up).
+    const funds = fundsUsdc(facts)
+    // Out of credits is over once requests can pay again (one request's hold in the credits) and the funds
+    // are above the threshold or, without one, that same hold.
+    const emptyOver = facts.availableUsdc >= this._options.emptyRecoveryUsdc && funds >= (threshold ?? this._options.emptyRecoveryUsdc)
     if (emptyOpen && !emptyOver) {
       // Still out: its reminder is due on schedule even with no request refused since; it says all low would.
       await this._raise(workspace, BALANCE_EMPTY, balanceEmptyEvent(workspace, facts, this._now()))
       return
     }
-    if (threshold !== null && facts.availableUsdc < threshold) {
+    if (threshold !== null && funds < threshold) {
       await this._raise(workspace, BALANCE_LOW, balanceLowEvent(workspace, { ...facts, thresholdUsdc: threshold }, this._now()))
       return
     }

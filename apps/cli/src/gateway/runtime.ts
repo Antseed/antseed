@@ -248,7 +248,7 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
     retailPrices: () => keyWallet.retailPrices(),
     spendFeedState: () => spendFeed.state,
     refreshSpendFeed: () => spendFeed.pollOnce(),
-    videoBudgetEnforced: () => spendFeed.videoBudgetEnforced,
+    buyerHasCapability: (name) => spendFeed.hasCapability(name),
     listenPort: options.listenPort,
     listenHost,
     onLog: options.onLog,

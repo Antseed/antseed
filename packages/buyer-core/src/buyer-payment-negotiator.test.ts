@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
+import { Wallet } from 'ethers';
+import { makeChannelsDomain, signReserveAuth } from '@antseed/protocol/signatures';
 import { BuyerPaymentNegotiator } from './buyer-payment-negotiator.js';
+import { BuyerPaymentManager } from './buyer-payment-manager.js';
 import type { BuyerConnection, BuyerPeerView } from './interfaces.js';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { OneOffChannelPlan } from '@antseed/protocol/messages';
@@ -45,6 +48,14 @@ describe('BuyerPaymentNegotiator', () => {
       spendingAuthSig: '0x1234',
     };
     const peer: BuyerPeerView = { peerId: toPeerId('4'.repeat(40)) };
+    const wallet = new Wallet(`0x${'11'.repeat(32)}`);
+    const domain = makeChannelsDomain(8453, `0x${'7'.repeat(40)}`);
+    // Only the ReserveAuth check of the real payment manager is used.
+    const bpm = Object.assign(Object.create(BuyerPaymentManager.prototype) as object, {
+      _channelsDomain: domain,
+      _identity: { wallet },
+      adoptPersistedAuthorization: vi.fn(),
+    });
     const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn() } as unknown as BuyerConnection;
 
     function header(value: Record<string, unknown>): string {
@@ -59,6 +70,8 @@ describe('BuyerPaymentNegotiator', () => {
         getOrCreatePaymentMux: () => ({ sendSpendingAuth }),
         _resolveSellerAddr: async () => `0x${'3'.repeat(40)}`,
         _channelStore: channelStore,
+        _identity: { wallet: { address: wallet.address } },
+        _bpm: bpm,
         _waitForLockConfirmation: async () => {},
         _lockedPeers: new Set(),
         _paymentWork: new Map(),
@@ -87,6 +100,89 @@ describe('BuyerPaymentNegotiator', () => {
         .rejects.toMatchObject({ code: 'invalid-spending-auth-header' });
       expect({ stored: store.commitAuthorization.mock.calls.length + store.upsertChannel.mock.calls.length, sent: sendSpendingAuth.mock.calls.length })
         .toEqual({ stored: 0, sent: 0 });
+    });
+
+    // Replaces the whole row on write, like the browser buyer's stores.
+    function rowStore() {
+      const rows = new Map<string, { deadline: number }>();
+      const store = {
+        getChannel: (id: string) => rows.get(id) ?? null,
+        commitAuthorization: vi.fn(async (row: { sessionId: string; deadline: number }) => { rows.set(row.sessionId, row); }),
+      };
+      return { rows, store };
+    }
+    const signedBy = (signer: Wallet, maxAmount: string, deadline: number) =>
+      signReserveAuth(signer, domain, { channelId: payload.channelId, maxAmount: BigInt(maxAmount), deadline: BigInt(deadline) });
+    const reserveHeader = async (reserveDeadline: number, reserveMaxAmount = '1000000') => header({
+      ...payload,
+      cumulativeAmount: '0',
+      reserveSalt: `0x${'6'.repeat(64)}`,
+      reserveMaxAmount,
+      reserveDeadline,
+      spendingAuthSig: await signedBy(wallet, reserveMaxAmount, reserveDeadline),
+    });
+    const reserveDeadline = Math.floor(Date.now() / 1000) + 900;
+
+    it('takes the deadline of a later reserve this buyer signed', async () => {
+      const { rows, store } = rowStore();
+      const { negotiator } = negotiatorWith(store);
+
+      await negotiator.applyExternalSpendingAuth(peer, connection, await reserveHeader(reserveDeadline));
+      await negotiator.applyExternalSpendingAuth(peer, connection, await reserveHeader(reserveDeadline + 3600, '2000000'));
+
+      expect(rows.get(payload.channelId)?.deadline).toBe(reserveDeadline + 3600);
+    });
+
+    it.each([
+      { label: 'without a deadline', extra: {} },
+      { label: 'with a deadline', extra: { reserveDeadline: reserveDeadline + 3600 } },
+      { label: 'with a deadline and a max amount that are not signed', extra: { reserveDeadline: reserveDeadline + 3600, reserveMaxAmount: '2000000' } },
+    ])('keeps the stored deadline after a spending header $label', async ({ extra }) => {
+      const { rows, store } = rowStore();
+      const { negotiator } = negotiatorWith(store);
+
+      await negotiator.applyExternalSpendingAuth(peer, connection, await reserveHeader(reserveDeadline));
+      await negotiator.applyExternalSpendingAuth(peer, connection, header({ ...payload, ...extra }));
+
+      expect(rows.get(payload.channelId)?.deadline).toBe(reserveDeadline);
+    });
+
+    it('keeps the stored deadline after a reserve another wallet signed', async () => {
+      const { rows, store } = rowStore();
+      const { negotiator } = negotiatorWith(store);
+      const other = new Wallet(`0x${'22'.repeat(32)}`);
+
+      await negotiator.applyExternalSpendingAuth(peer, connection, await reserveHeader(reserveDeadline));
+      await negotiator.applyExternalSpendingAuth(peer, connection, header({
+        ...payload, reserveMaxAmount: '2000000', reserveDeadline: reserveDeadline + 3600,
+        spendingAuthSig: await signedBy(other, '2000000', reserveDeadline + 3600),
+      }));
+
+      expect(rows.get(payload.channelId)?.deadline).toBe(reserveDeadline);
+    });
+
+    it('takes the deadline of an opening reserve without a max amount, signed again for a stored channel', async () => {
+      const { rows, store } = rowStore();
+      const { negotiator } = negotiatorWith(store);
+      // The seller checks such a header as a ReserveAuth over its cumulative amount.
+      const legacy = async (deadline: number) => header({
+        ...payload, cumulativeAmount: '1000000', reserveDeadline: deadline,
+        spendingAuthSig: await signedBy(wallet, '1000000', deadline),
+      });
+
+      await negotiator.applyExternalSpendingAuth(peer, connection, await legacy(reserveDeadline));
+      await negotiator.applyExternalSpendingAuth(peer, connection, await legacy(reserveDeadline + 3600));
+
+      expect(rows.get(payload.channelId)?.deadline).toBe(reserveDeadline + 3600);
+    });
+
+    it('stores the deadline of a first header without a reserve max amount', async () => {
+      const { rows, store } = rowStore();
+      const { negotiator } = negotiatorWith(store);
+
+      await negotiator.applyExternalSpendingAuth(peer, connection, header({ ...payload, cumulativeAmount: '1000000', reserveDeadline }));
+
+      expect(rows.get(payload.channelId)?.deadline).toBe(reserveDeadline);
     });
   });
 

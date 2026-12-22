@@ -16,6 +16,8 @@ export interface BaseProviderConfig {
   serviceApiProtocols?: Record<string, ServiceApiProtocol[]>;
   serviceUnitBillingModels?: Provider['serviceUnitBillingModels'];
   serviceCapabilities?: Provider['serviceCapabilities'];
+  /** Becomes the provider's `fillCapabilities` (see `Provider.fillCapabilities`). */
+  fillCapabilities?: Provider['fillCapabilities'];
   relay: RelayConfig;
 }
 
@@ -30,6 +32,7 @@ export class BaseProvider implements Provider {
   readonly serviceApiProtocols?: Record<string, ServiceApiProtocol[]>;
   readonly serviceUnitBillingModels?: Provider['serviceUnitBillingModels'];
   readonly serviceCapabilities?: Provider['serviceCapabilities'];
+  readonly fillCapabilities?: Provider['fillCapabilities'];
   readonly maxConcurrency: number;
 
   private readonly _relay: HttpRelay;
@@ -44,6 +47,7 @@ export class BaseProvider implements Provider {
     this.serviceApiProtocols = config.serviceApiProtocols;
     this.serviceUnitBillingModels = config.serviceUnitBillingModels;
     this.serviceCapabilities = config.serviceCapabilities;
+    this.fillCapabilities = config.fillCapabilities;
     this.maxConcurrency = config.relay.maxConcurrency;
 
     this._relay = new HttpRelay(config.relay, {

@@ -262,7 +262,7 @@ function resolveImagePriceRange(peer: NetworkServiceCatalogPeer, provider: strin
 }
 
 /** What an offer is, by its protocol first and then, for image models served elsewhere, its outputs. */
-function serviceOfferType(
+export function serviceOfferType(
   protocol: CatalogServiceProtocol | null,
   capabilities: CatalogServiceCapabilities | undefined,
 ): NetworkServiceOfferType {

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { safeWalletFailure } from './wallet-errors.js';
+import { safeWalletFailure, WalletStepError } from './wallet-errors.js';
 import { CONFIRMATION_WINDOW_MS } from './confirmation-window.js';
 import { AbstractSigner, getAddress, isError, resolveProperties, type Provider, type TransactionReceipt, type TransactionRequest, type TransactionResponse, type TypedDataDomain, type TypedDataField } from 'ethers';
 
@@ -85,10 +85,10 @@ export class BrowserSigning {
   private drop(pending: Pending, reason: string): void {
     clearTimeout(pending.timer);
     if (this.pending === pending) this.pending = null;
-    pending.reject(new Error(reason));
+    pending.reject(new WalletStepError(reason));
   }
   async send(address: string, provider: Provider, generation: number, tx: TransactionRequest): Promise<TransactionResponse> {
-    if (generation !== this.generation) throw new Error('The signing wallet changed. Reopen the action.');
+    if (generation !== this.generation) throw new WalletStepError('The signing wallet changed. Reopen the action.');
     if (this.pending) throw new Error('Another wallet approval is pending.');
     const resolved = await resolveProperties(tx);
     if (!resolved.to || typeof resolved.to !== 'string') throw new Error('Contract creation is not supported.');
@@ -99,7 +99,7 @@ export class BrowserSigning {
     const nonceFloor = await provider.getTransactionCount(address, 'latest');
     // Simulate using the actual external sender before asking for approval.
     await provider.call({ from: address, to: request.to, data: request.data, value: BigInt(request.value) });
-    if (generation !== this.generation) throw new Error('The signing wallet changed.');
+    if (generation !== this.generation) throw new WalletStepError('The signing wallet changed.');
     return new Promise((resolve, reject) => {
       this.pending = { request, provider, nonceFloor, resolve, reject, timer: this.expiry(request.id, APPROVAL_IDLE_MS) };
     });
@@ -182,18 +182,26 @@ export class BrowserSigning {
   }
   /** Wait for `hash` and check it is the reviewed transaction, sent by the same wallet, and that it succeeded. */
   private async verify(reviewed: Reviewed, hash: string): Promise<TransactionResponse> {
-    const receipt = await this.awaitReceipt(reviewed.provider, hash);
-    if (!receipt) throw new Error(`Transaction ${hash} was not confirmed within 30 minutes. It may still be pending in your wallet; check it there before retrying. Nothing was automatically resubmitted.`);
-    const tx = await this.lookupTransaction(reviewed.provider, hash);
+    // The wallet may have sent it: a read that fails leaves its outcome unknown, never a failed transaction.
+    const checked = async <T>(read: () => Promise<T>): Promise<T> => {
+      try {
+        return await read();
+      } catch {
+        throw new WalletStepError(`Transaction ${hash} was sent, but the RPC endpoints could not check it. It may have gone through; check it in your wallet or the explorer before retrying. Nothing was automatically resubmitted.`);
+      }
+    };
+    const receipt = await checked(() => this.awaitReceipt(reviewed.provider, hash));
+    if (!receipt) throw new WalletStepError(`Transaction ${hash} was not confirmed within 30 minutes. It may still be pending in your wallet; check it there before retrying. Nothing was automatically resubmitted.`);
+    const tx = await checked(() => this.lookupTransaction(reviewed.provider, hash));
     const expected = reviewed.request;
-    if (!tx) throw new Error(`Transaction ${hash} confirmed but could not be read back from the RPC endpoints. Check it in the explorer before retrying.`);
+    if (!tx) throw new WalletStepError(`Transaction ${hash} confirmed but could not be read back from the RPC endpoints. Check it in the explorer before retrying.`);
     const sameSender = tx.nonce >= reviewed.nonceFloor && tx.chainId === BigInt(expected.chainId) && getAddress(tx.from) === expected.from;
     const verbatim = sameSender && !!tx.to && getAddress(tx.to) === expected.to && tx.data.toLowerCase() === expected.data.toLowerCase() && tx.value === BigInt(expected.value);
     // An EIP-7702 smart account (MetaMask's delegator) routes the call through its delegation
     // framework, so the outer transaction targets that framework instead of our contract.
     // Accept it when the same account sent it and the reviewed contract emitted an event in the receipt.
-    if (!verbatim && !(sameSender && await isDelegatedAccount(reviewed.provider, expected.from) && receipt.logs.some(log => getAddress(log.address) === expected.to))) {
-      throw new Error('Submitted transaction does not match the reviewed wallet request.');
+    if (!verbatim && !(sameSender && await checked(() => isDelegatedAccount(reviewed.provider, expected.from)) && receipt.logs.some(log => getAddress(log.address) === expected.to))) {
+      throw new WalletStepError('Submitted transaction does not match the reviewed wallet request.');
     }
     if (receipt.status !== 1) throw new Error('Transaction failed on-chain. Check the transaction before retrying.');
     return tx;

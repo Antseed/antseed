@@ -45,7 +45,7 @@ function Claim({ rewards, chain, onDone }: Props) {
   const transactions = epochs.length + (legacy ? 1 : 0)
 
   if (!contract) return <Alert tone="warning">The gateway did not report the usage rewards contract address.</Alert>
-  const gate = operatorGate(operator.data, address, 'claim rewards')
+  const gate = operatorGate(operator.data, address, 'claim')
   if (!gate.ok) return <OperatorGateAlert gate={gate} state={operator.data} connected={address} />
   return (
     <div className="gc-stack">
