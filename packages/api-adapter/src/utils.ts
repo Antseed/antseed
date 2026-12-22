@@ -27,6 +27,11 @@ export interface StreamingResponseAdapter {
    * Chat Completions clients still receive their normal closing frames.
    */
   outcome?(): StreamingResponseOutcome | null;
+  /**
+   * An event of the client's protocol that changes nothing in the answer, to write while the seller is
+   * silent. Null before the stream's first event, after its end, and for Chat Completions, which has none.
+   */
+  keepAlive?(): Uint8Array | null;
 }
 
 export interface ParsedSseEvent {
@@ -1015,6 +1020,39 @@ export interface ChatStreamCallbacks {
   onFinish(info: ChatStreamFinishInfo): void;
   /** The stream reported a failure before saying it finished. `failure` is the event's parsed data. */
   onError(failure: unknown): void;
+}
+
+const LEAKED_THINK_CLOSERS = ['</mm:think>', '</think>'];
+
+/**
+ * Removes a closing think tag that opens a Chat Completions answer: some sellers send the model's reasoning
+ * apart but leave the tag that ended it in `content`. Only a tag at the very start with nothing before it is
+ * removed, so an answer about these tags keeps them. `push` holds text back while it may still become the
+ * tag; `flush` gives up what it held.
+ */
+export function createLeakedThinkCloserFilter(): { push(delta: string): string; flush(): string } {
+  let held = '';
+  let settled = false;
+  return {
+    push(delta) {
+      if (settled) return delta;
+      const text = held + delta;
+      held = '';
+      const closer = LEAKED_THINK_CLOSERS.find((tag) => text.startsWith(tag));
+      if (closer === undefined && LEAKED_THINK_CLOSERS.some((tag) => tag.startsWith(text))) {
+        held = text;
+        return '';
+      }
+      settled = true;
+      return closer === undefined ? text : text.slice(closer.length);
+    },
+    flush() {
+      settled = true;
+      const text = held;
+      held = '';
+      return text;
+    },
+  };
 }
 
 export interface ChatStreamParser {

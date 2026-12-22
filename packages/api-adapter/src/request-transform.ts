@@ -7,6 +7,7 @@ import {
   renderCanonicalRequestToOpenAIChatBody,
   renderCanonicalRequestToOpenAIResponsesBody,
   type CanonicalLlmRequest,
+  type NamespacedTool,
 } from './canonical.js';
 import {
   encodeJson,
@@ -30,6 +31,11 @@ export interface ServiceApiRequestTransformResult {
    * seller wrote on its own for a client that did not ask.
    */
   includeReasoning: boolean;
+  /**
+   * The functions taken out of the request's Responses `namespace` tools, by the name the seller sees. Pass it
+   * to `createStreamingAdapter` and `transformResponse`, which then name a call to one as the client defined it.
+   */
+  namespacedTools?: ReadonlyMap<string, NamespacedTool>;
 }
 
 export interface ServiceApiRequestTransformOptions {
@@ -140,6 +146,7 @@ export function transformRequest(
     streamRequested,
     requestedModel: normalized.model,
     includeReasoning: requestsReasoningState(options.from, body),
+    namespacedTools: new Map((normalized.tools ?? []).flatMap(({ name, origin }) => (origin ? [[name, origin] as const] : []))),
   };
 }
 

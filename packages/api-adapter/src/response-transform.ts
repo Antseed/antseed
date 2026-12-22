@@ -7,6 +7,7 @@ import {
   renderCanonicalResponseToOpenAIChatBody,
   renderCanonicalResponseToOpenAIResponsesBody,
   type CanonicalLlmResponse,
+  type NamespacedTool,
 } from './canonical.js';
 import {
   encodeJson,
@@ -31,6 +32,8 @@ export interface ServiceApiResponseTransformOptions {
   fallbackModel?: string | null;
   /** The client takes the model's reasoning (see `includeReasoning` on transformRequest). */
   includeReasoning?: boolean;
+  /** See `namespacedTools` on transformRequest. */
+  namespacedTools?: ReadonlyMap<string, NamespacedTool>;
 }
 
 export interface ServiceApiResponseTransformResult {
@@ -46,7 +49,7 @@ type ResponseNormalizer = (
   body: Record<string, unknown>,
   fallbacks: { id: string; model: string; requestedModel?: string | null },
 ) => CanonicalLlmResponse;
-type ResponseRenderer = (response: CanonicalLlmResponse) => Record<string, unknown>;
+type ResponseRenderer = (response: CanonicalLlmResponse, namespacedTools?: ReadonlyMap<string, NamespacedTool>) => Record<string, unknown>;
 
 const RESPONSE_NORMALIZERS: Partial<Record<ServiceApiProtocol, ResponseNormalizer>> = {
   'anthropic-messages': normalizeAnthropicMessagesResponseBody,
@@ -93,7 +96,7 @@ export function transformResponseWithOutcome(
   });
   const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
   const canonical: CanonicalLlmResponse = options.includeReasoning === true ? normalized : withoutReasoning;
-  const body = render(canonical);
+  const body = render(canonical, options.namespacedTools);
   const noAnswer = response.statusCode < 300
     ? canonicalEndedWithoutAnswer(canonical)
     : undefined;
