@@ -65,6 +65,7 @@ import {
   parseOptionalPositiveIntegerEnv,
   resolveMinSettleDelta,
   restartSupervisor,
+  shutdownText,
   selectSellerProviderNames,
   summarizeUnreachableRpc,
 } from './start.js';
@@ -1191,3 +1192,9 @@ test('with alerts off, a TEE seller is pointed to its config file and environmen
   assert.doesNotMatch(tee, /alerts set|dashboard/);
   assert.match(alertsOffLine(false), /antseed seller alerts set/);
 });
+
+test('the shutdown text says how long it may take, and how to stop now only on a terminal', () => {
+  assert.equal(shutdownText(60_000, false), 'Shutting down: active requests get up to 60 s to finish.')
+  assert.match(shutdownText(1_500, true), /up to 1\.5 s.*Press Ctrl-C again to stop now; a payment still waiting on a top-up can then be lost\.$/)
+  assert.equal(shutdownText(0, false), 'Shutting down seeding daemon...')
+})

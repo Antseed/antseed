@@ -355,6 +355,8 @@ antseed seller start --shutdown-drain-timeout-ms 120000
 
 The SDK equivalent is `new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 120000 })`. `0` skips the wait. Requests still running at the limit are cut off and not billed.
 
+To stop without waiting, press Ctrl-C again, at least a second after the first. Active requests are cut off, a payment still waiting on a top-up can be lost, and the next start reports an unexpected exit. A second SIGTERM is ignored.
+
 Give the service manager a longer stop timeout than this limit, with time left for cleanup: Docker sends SIGKILL after 10 seconds by default and Kubernetes after 30, and a killed seller cannot drain.
 
 ### Metadata v12 rollout

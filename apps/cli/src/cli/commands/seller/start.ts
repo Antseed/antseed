@@ -1,6 +1,6 @@
 import type { Command } from 'commander'
 import chalk from 'chalk'
-import ora from 'ora'
+import ora, { type Ora } from 'ora'
 import { readFile, rename, writeFile, unlink } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -1652,6 +1652,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         log: (line) => console.log(chalk.yellow(line)),
       })
 
+      let stopSpinner: Ora | undefined
       setupShutdownHandler(async () => {
         updateWatch.stop()
         idleWatch.stop()
@@ -1669,12 +1670,12 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           // Never long: channels are finalized next, and a dashboard request must not hold that up.
           await waitAtMost((isRestarting() ? Promise.resolve() : removeDashboardLink(globalOpts.dataDir)).then(() => dashboard!.close()), 2_000)
         }
-        nodeSpinner.start('Shutting down seeding daemon...')
+        stopSpinner = startShutdownSpinner(options.shutdownDrainTimeoutMs as number)
         try {
           await node.stop()
-          nodeSpinner.succeed('Seeding daemon stopped. Channels finalized.')
+          stopSpinner.succeed('Seeding daemon stopped. Channels finalized.')
         } catch (err) {
-          nodeSpinner.fail(`Seeding daemon stopped with an error: ${err instanceof Error ? err.message : String(err)}`)
+          stopSpinner.fail(`Seeding daemon stopped with an error: ${err instanceof Error ? err.message : String(err)}`)
         } finally {
           // A clean stop, even one whose node shutdown failed: no state file, so the next start reports no crash.
           stateStopped = true
@@ -1684,8 +1685,21 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           // Only once the node is down, and never for long: alert delivery is remote and best effort.
           await waitAtMost(alerts.record({ kind: 'stopped', severity: 'info', title: 'Seller stopped' }))
         }
-      })
+      }, { onInterruptAgain: () => { (stopSpinner ?? ora()).fail('Stopped before the shutdown finished.') } })
     })
+}
+
+/** What the seller says while it stops: how long requests may still run and, on a terminal, how to stop at once. */
+export function shutdownText(drainTimeoutMs: number, isTerminal: boolean): string {
+  const text = drainTimeoutMs > 0
+    ? `Shutting down: active requests get up to ${drainTimeoutMs / 1_000} s to finish.`
+    : 'Shutting down seeding daemon...'
+  return isTerminal ? `${text} Press Ctrl-C again to stop now; a payment still waiting on a top-up can then be lost.` : text
+}
+
+/** By default a spinner takes over the terminal's input and swallows Ctrl-C; this one leaves it, so Ctrl-C again works. */
+export function startShutdownSpinner(drainTimeoutMs: number): Ora {
+  return ora({ text: shutdownText(drainTimeoutMs, process.stderr.isTTY === true), discardStdin: false }).start()
 }
 
 /**
