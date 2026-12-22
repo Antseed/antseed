@@ -2417,6 +2417,19 @@ export class SellerPaymentManager {
     }
   }
 
+  /** Idle settle, asked for by the session tracker's timer and by the stored-channel check, which passes the settled amount it just read. */
+  private async _settleIdleChannel(channelId: string, onChainSettled?: bigint): Promise<void> {
+    if (this._idleSettles.has(channelId)) return;
+    if (Date.now() - (this._idleSettleAttemptAt.get(channelId) ?? 0) < this._settlementIdleMs) return;
+    this._idleSettles.add(channelId);
+    this._idleSettleAttemptAt.set(channelId, Date.now());
+    try {
+      await this._settleLatestAuth(channelId, 'idle settle', { respectMinSettleDelta: true, onChainSettled });
+    } finally {
+      this._idleSettles.delete(channelId);
+    }
+  }
+
   /**
    * Submit the channel's pending topUp in the background, one at a time per
    * channel, and only once the authorized amount reaches the contract's
@@ -2585,7 +2598,7 @@ export class SellerPaymentManager {
         BigInt(pendingTopUp.deadline),
         pendingTopUp.reserveAuthSig,
       );
-      this._finishLandedTopUp(channelId, pendingTopUp.newMaxAmount, pendingTopUp.newMaxAmount, pendingTopUp.deadline);
+      this._finishLandedTopUp(channelId, pendingTopUp.newMaxAmount, pendingTopUp.newMaxAmount, pendingTopUp.deadline, settleAmount);
       debugLog(`[SellerPayment] Deferred topUp succeeded: channel=${channelId.slice(0, 18)}... new ceiling=${pendingTopUp.newMaxAmount}`);
       return 'succeeded';
     } catch (retryErr) {
@@ -2617,7 +2630,7 @@ export class SellerPaymentManager {
         if (landed) {
           const current = this.getReserveMax(channelId);
           const ceiling = landed.deposit > current ? landed.deposit : current;
-          this._finishLandedTopUp(channelId, pendingTopUp.newMaxAmount, ceiling, Number(landed.deadline));
+          this._finishLandedTopUp(channelId, pendingTopUp.newMaxAmount, ceiling, Number(landed.deadline), landed.settled);
           debugWarn(
             `[SellerPayment] Deferred topUp reported failed but landed on chain: channel=${channelId.slice(0, 18)}... ` +
             `new ceiling=${ceiling} error=${this._formatError(retryErr)}`,
@@ -2859,14 +2872,8 @@ export class SellerPaymentManager {
    *   for future requests. No cleanup is performed so the session can resume.
    * - onlyIfIdle: does nothing while a request is being served, which means the
    *   channel is not idle. Finishing that request re-arms the idle timers.
-   * - onChainSettled: the settled amount the caller just read, so settleOnly
-   *   does not read it again.
    */
-  async settleSession(
-    buyerPeerId: string,
-    { cleanupOnFailure = false, settleOnly = false, onlyIfIdle = false, onChainSettled }:
-    { cleanupOnFailure?: boolean; settleOnly?: boolean; onlyIfIdle?: boolean; onChainSettled?: bigint } = {},
-  ): Promise<void> {
+  async settleSession(buyerPeerId: string, { cleanupOnFailure = false, settleOnly = false, onlyIfIdle = false } = {}): Promise<void> {
     if (onlyIfIdle && this.hasInFlightRequests(buyerPeerId)) return;
     const session = this._channelStore.getActiveChannelByPeer(buyerPeerId, CHANNEL_ROLE.SELLER);
     if (!session) {
@@ -2888,16 +2895,7 @@ export class SellerPaymentManager {
     }
 
     if (settleOnly) {
-      // The session tracker's timer and the stored-channel check can both ask.
-      if (this._idleSettles.has(channelId)) return;
-      if (Date.now() - (this._idleSettleAttemptAt.get(channelId) ?? 0) < this._settlementIdleMs) return;
-      this._idleSettles.add(channelId);
-      this._idleSettleAttemptAt.set(channelId, Date.now());
-      try {
-        await this._settleLatestAuth(channelId, 'idle settle', { respectMinSettleDelta: true, onChainSettled });
-      } finally {
-        this._idleSettles.delete(channelId);
-      }
+      await this._settleIdleChannel(channelId);
       return;
     }
 
@@ -3160,8 +3158,10 @@ export class SellerPaymentManager {
    */
   private async _settleOrCloseIdleChannel(channel: StoredChannel, onChainSettled: bigint): Promise<void> {
     const { sessionId: channelId, peerId } = channel;
-    // A running top-up settles the same amount: a later pass uses its outcome.
-    if (this._idleCloses.has(channelId) || this._topUpsRunning.has(channelId)) return;
+    // Payment work running on the channel can settle or raise the signed amount (a buyer's higher auth waits for
+    // the reserve refresh): a later pass uses its outcome.
+    if (this._idleCloses.has(channelId) || this._closingChannels.has(channelId)
+      || this._topUpsRunning.has(channelId) || this._reserveRefreshes.has(channelId)) return;
     const idleMs = Date.now() - channel.updatedAt;
     if (idleMs >= (this._config.closeIdleMs ?? DEFAULT_CLOSE_IDLE_MS)) {
       if (this._getSettleParams(channelId).amount < onChainSettled) {
@@ -3172,7 +3172,7 @@ export class SellerPaymentManager {
         await this.settleSession(peerId, { cleanupOnFailure: true });
       }
     } else if (idleMs >= this._settlementIdleMs) {
-      await this.settleSession(peerId, { settleOnly: true, onChainSettled });
+      await this._settleIdleChannel(channelId, onChainSettled);
     }
   }
 
@@ -3510,9 +3510,10 @@ export class SellerPaymentManager {
     return refresh;
   }
 
-  /** A top-up to `submitted` is on chain: raise the ceiling, and forget the stored top-up up to that amount. */
-  private _finishLandedTopUp(channelId: string, submitted: bigint, ceiling: bigint, deadline: number): void {
+  /** A top-up to `submitted` is on chain with `settled`: raise the ceiling, and forget the stored top-up up to that amount. */
+  private _finishLandedTopUp(channelId: string, submitted: bigint, ceiling: bigint, deadline: number, settled: bigint): void {
     this._updateReserveCeiling(channelId, ceiling, deadline);
+    this._lastSettledCumulative.set(channelId, settled);
     this._clearPersistedTopUp(channelId, submitted);
   }
 

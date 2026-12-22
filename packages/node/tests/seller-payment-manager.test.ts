@@ -4062,7 +4062,8 @@ describe('SellerPaymentManager', () => {
         const onChain = (overrides: Record<string, unknown> = {}) =>
           makeOnChainChannel(buyerIdentity, sellerIdentity, { settled, deadline: BigInt(seeded.deadline), ...overrides });
         const mgr = makeFreshManager(config);
-        const getSession = vi.spyOn(mgr.channelsClient, 'getSession').mockResolvedValue(onChain());
+        const getSession = vi.spyOn(mgr.channelsClient, 'getSession')
+          .mockImplementation(async (id) => onChain({ buyer: store.getChannel(id)!.buyerEvmAddr }));
         const settle = vi.spyOn(mgr.channelsClient, 'settle').mockResolvedValue('0xsettle-hash');
         const close = vi.spyOn(mgr.channelsClient, 'close').mockResolvedValue('0xclose-hash');
         await mgr.validateHydratedChannels();
@@ -4174,8 +4175,17 @@ describe('SellerPaymentManager', () => {
           await mgr.checkTimeouts();
           expect(settle).not.toHaveBeenCalled();
 
+          // Nor does a check whose chain read is older than the top-up's receipt.
+          let answer!: () => void;
+          getSession.mockImplementationOnce(() => new Promise((resolve) => { answer = () => resolve(onChain()); }));
+          const check = mgr.checkTimeouts();
+          await vi.waitFor(() => expect(answer).toBeDefined());
           land('0xtopup');
           await mgr.waitForTopUp(channelId, 1_000);
+          answer();
+          await check;
+          expect(settle).not.toHaveBeenCalled();
+
           getSession.mockResolvedValue(onChain({ deposit: 4_000_000n, settled: 1_900_000n }));
           advance(12 * HOUR);
           await mgr.checkTimeouts();
@@ -4200,7 +4210,7 @@ describe('SellerPaymentManager', () => {
         expect(close.mock.calls.map((call) => call[2])).toEqual([SIGNED]);
       });
 
-      it('does not submit an idle settle beside one in flight, and retries a failed one once per settle timeout', async () => {
+      it('does not submit an idle settle beside one in flight, even after the settle timeout', async () => {
         const { mgr, settle } = await restartWithIdleChannel(makeChannelId(57), 11 * MINUTE);
         let fail!: (err: Error) => void;
         settle.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
@@ -4208,17 +4218,60 @@ describe('SellerPaymentManager', () => {
         const check = mgr.checkTimeouts();
         await vi.waitFor(() => expect(settle).toHaveBeenCalledOnce());
         // The session tracker's timer asks while the check's settle is in flight.
+        advance(10 * MINUTE);
         await mgr.settleSession(buyerIdentity.peerId, { settleOnly: true });
         expect(settle).toHaveBeenCalledOnce();
         fail(new Error('execution reverted'));
         await check;
 
-        await mgr.checkTimeouts();
-        expect(settle).toHaveBeenCalledOnce();
-
-        advance(10 * MINUTE);
+        // It failed a settle timeout ago: due again.
         await mgr.checkTimeouts();
         expect(settle).toHaveBeenCalledTimes(2);
+      });
+
+      it.each([['settle', 11 * MINUTE], ['close', 13 * HOUR]])('passes over a channel due for its idle %s while a close is pending on it', async (_, idleMs) => {
+        const [closingId, dueId] = [makeChannelId(60), makeChannelId(61)];
+        const otherBuyer = createTestIdentity();
+        seedChannel(store, dueId, otherBuyer, sellerIdentity, { updatedAt: Date.now() - 13 * HOUR });
+        const { mgr, settle, close } = await restartWithIdleChannel(closingId, idleMs);
+        let mine!: (hash: string) => void;
+        close.mockImplementation((_signer, id) => id === closingId
+          ? new Promise((resolve) => { mine = resolve; })
+          : Promise.resolve('0xclose-hash'));
+
+        const closing = mgr.settleSession(buyerIdentity.peerId);
+        await mgr.checkTimeouts();
+        expect(settle).not.toHaveBeenCalled();
+        expect(close.mock.calls.map((call) => call[1])).toEqual([closingId, dueId]);
+        expect(store.getChannel(dueId)!.status).toBe(CHANNEL_STATUS.SETTLED);
+
+        mine('0xclose-hash');
+        await closing;
+        expect(store.getChannel(closingId)!.status).toBe(CHANNEL_STATUS.SETTLED);
+      });
+
+      it('leaves the close to a returning buyer whose higher close auth waits for the deposit read', async () => {
+        const channelId = makeChannelId(62);
+        const { mgr, onChain, getSession, close } = await restartWithIdleChannel(channelId, 13 * HOUR, {
+          seed: { authMax: '500000', tokensDelivered: '600000' },
+        });
+        const reads: Array<() => void> = [];
+        getSession.mockImplementation(() => new Promise((resolve) => { reads.push(() => resolve(onChain())); }));
+
+        const check = mgr.checkTimeouts();
+        await vi.waitFor(() => expect(reads).toHaveLength(1));
+        const auth = await signAuth(channelId, 600_000n);
+        const closing = mgr.handleCloseChannelRequest(buyerIdentity.peerId, { version: 1, ...auth }, mux);
+        await vi.waitFor(() => expect(reads).toHaveLength(2));
+        reads[0]!();
+        await check;
+        expect(close).not.toHaveBeenCalled();
+
+        reads[1]!();
+        await vi.waitFor(() => expect(reads).toHaveLength(3));
+        reads[2]!();
+        expect(await closing).toMatchObject({ status: 'closed', finalAmount: '600000' });
+        expect(close.mock.calls.map((call) => call.slice(1))).toEqual([[channelId, 600_000n, auth.metadata, auth.spendingAuthSig]]);
       });
 
       it('does not repeat a failed settle of the session tracker\'s timer, but settles a higher amount after its own idle time', async () => {
