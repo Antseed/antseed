@@ -1,21 +1,19 @@
 import { describe, it, expect } from 'vitest';
-import type {
-  Provider,
-  SerializedHttpRequest,
-  SerializedHttpResponse,
-  ProviderStreamCallbacks,
-} from '@antseed/node';
+import type { Provider, SerializedHttpRequest, SerializedHttpResponse } from '@antseed/node';
+// The rule buyer and seller price a response with, so these tests fail if the loop's own reading drifts from it.
+import { parseResponseUsage } from '../../buyer-core/src/response-usage.js';
 import { AntAgentProvider } from './provider.js';
 import type { AntAgentDefinition } from './loader.js';
 
-// A request that needs two tool rounds costs three upstream model calls. The seller
-// meters from the response the provider returns, and the buyer prices the stream it
-// received, so both must carry the usage of all three calls, each counted once.
+// A request that needs two tool rounds takes three upstream model calls. A stream is
+// billed from the events the buyer receives, a JSON answer from the returned body, so
+// both must report the usage of all three calls, each counted once.
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 type Usage = Record<string, unknown>;
+type Format = 'anthropic' | 'chat' | 'responses';
 
 const agent: AntAgentDefinition = {
   name: 'usage-agent',
@@ -24,20 +22,93 @@ const agent: AntAgentDefinition = {
   knowledge: [{ name: 'facts', description: 'Facts', content: 'The answer is 42.' }],
 };
 
-function makeReq(body: Record<string, unknown>, path: string): SerializedHttpRequest {
-  return { requestId: 'req-1', method: 'POST', path, headers: {}, body: encoder.encode(JSON.stringify(body)) };
+const PATHS: Record<Format, string> = { anthropic: '/v1/messages', chat: '/v1/chat/completions', responses: '/v1/responses' };
+const ANSWER = 'The answer is 42. Größe ✓';
+
+function makeReq(format: Format): SerializedHttpRequest {
+  const messages = [{ role: 'user', content: 'What is the answer?' }];
+  const body = { model: 'test-model', ...(format === 'responses' ? { input: messages } : { messages }) };
+  return { requestId: 'req-1', method: 'POST', path: PATHS[format], headers: {}, body: encoder.encode(JSON.stringify(body)) };
 }
 
 function sse(events: [name: string | null, data: unknown][]): string {
   return events.map(([name, data]) => `${name ? `event: ${name}\n` : ''}data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`).join('');
 }
 
-/** One upstream call per entry. Streams are cut every `chunkBytes` bytes, like network chunks, or sent per SSE event. */
-function scriptedProvider(rounds: string[], chunkBytes?: number): Provider & { calls: () => number } {
+/** An Anthropic stream: `start` is the usage in message_start, `delta` the one in message_delta. */
+function anthropicSse(last: boolean, start: Usage, delta: Usage): string {
+  const [block, blockDelta] = last
+    ? [{ type: 'text', text: '' }, { type: 'text_delta', text: ANSWER }]
+    : [{ type: 'tool_use', id: 'toolu_1', name: 'antseed_load_knowledge', input: {} }, { type: 'input_json_delta', partial_json: '{"name":"facts"}' }];
+  return sse([
+    ['message_start', { type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'test-model', content: [], usage: start } }],
+    ['content_block_start', { type: 'content_block_start', index: 0, content_block: block }],
+    ['content_block_delta', { type: 'content_block_delta', index: 0, delta: blockDelta }],
+    ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+    ['message_delta', { type: 'message_delta', delta: { stop_reason: last ? 'end_turn' : 'tool_use' }, usage: delta }],
+    ['message_stop', { type: 'message_stop' }],
+  ]);
+}
+
+/** A chat stream; `early` is a usage its first chunk already carries. */
+function chatSse(last: boolean, usage: Usage, early: Usage | null = null): string {
+  const chunk = (choices: unknown[], reported: Usage | null = null) => ({ id: 'chatcmpl-1', object: 'chat.completion.chunk', model: 'test-model', choices, usage: reported });
+  const delta = last
+    ? { content: ANSWER }
+    : { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] };
+  return sse([
+    [null, chunk([{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }], early)],
+    [null, chunk([{ index: 0, delta, finish_reason: null }])],
+    [null, chunk([{ index: 0, delta: {}, finish_reason: last ? 'stop' : 'tool_calls' }])],
+    [null, chunk([], usage)],
+    [null, '[DONE]'],
+  ]);
+}
+
+function responsesSse(last: boolean, usage: Usage): string {
+  const item = last
+    ? { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: ANSWER }] }
+    : { type: 'function_call', call_id: 'call_1', name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' };
+  const response = { id: 'resp_1', object: 'response', model: 'test-model' };
+  return sse([
+    ['response.created', { type: 'response.created', response: { ...response, status: 'in_progress', output: [], usage: null } }],
+    ['response.output_item.added', { type: 'response.output_item.added', output_index: 0, item }],
+    ['response.output_item.done', { type: 'response.output_item.done', output_index: 0, item }],
+    ['response.completed', { type: 'response.completed', response: { ...response, status: 'completed', output: [item], usage } }],
+  ]);
+}
+
+function anthropicJson(last: boolean, usage: Usage): string {
+  return JSON.stringify({
+    id: 'msg_1', type: 'message', role: 'assistant', model: 'test-model',
+    content: [last ? { type: 'text', text: ANSWER } : { type: 'tool_use', id: 'toolu_1', name: 'antseed_load_knowledge', input: { name: 'facts' } }],
+    stop_reason: last ? 'end_turn' : 'tool_use',
+    usage,
+  });
+}
+
+/** Three calls that together read 6,470 input tokens, 4,000 of them cached, and write 570. */
+const CALLS = [
+  { fresh: 2100, cached: 0, output: 30 },
+  { fresh: 150, cached: 2000, output: 40 },
+  { fresh: 220, cached: 2000, output: 500 },
+];
+const TOTAL = { inputTokens: 6470, freshInputTokens: 2470, cachedInputTokens: 4000, outputTokens: 570 };
+
+const anthropicInput = ({ fresh, cached }: { fresh: number; cached: number }) => ({ input_tokens: fresh - 50, cache_creation_input_tokens: 50, cache_read_input_tokens: cached });
+const STREAMS: Record<Format, string[]> = {
+  anthropic: CALLS.map((call, i) => anthropicSse(i === 2, { ...anthropicInput(call), output_tokens: 1 }, { output_tokens: call.output })),
+  chat: CALLS.map(({ fresh, cached, output }, i) => chatSse(i === 2, { prompt_tokens: fresh + cached, completion_tokens: output, prompt_tokens_details: { cached_tokens: cached } })),
+  responses: CALLS.map(({ fresh, cached, output }, i) => responsesSse(i === 2, { input_tokens: fresh + cached, output_tokens: output, input_tokens_details: { cached_tokens: cached } })),
+};
+const JSON_ANSWERS = CALLS.map((call, i) => anthropicJson(i === 2, { ...anthropicInput(call), output_tokens: call.output }));
+
+/** Answers call N with `bodies[N]`, streamed in chunks of `chunkBytes`. */
+function scriptedProvider(bodies: string[], { chunkBytes = 1e6, failAfterStream = -1 } = {}): Provider {
   let calls = 0;
-  const respond = (req: SerializedHttpRequest, contentType: string): SerializedHttpResponse => {
-    const body = rounds[calls] ?? rounds[rounds.length - 1]!;
-    calls += 1;
+  const respond = (req: SerializedHttpRequest): SerializedHttpResponse => {
+    const body = bodies[calls++]!;
+    const contentType = body.startsWith('{') ? 'application/json' : 'text/event-stream';
     return { requestId: req.requestId, statusCode: 200, headers: { 'content-type': contentType }, body: encoder.encode(body) };
   };
   return {
@@ -46,224 +117,103 @@ function scriptedProvider(rounds: string[], chunkBytes?: number): Provider & { c
     pricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } },
     maxConcurrency: 1,
     getCapacity: () => ({ current: 0, max: 1 }),
-    handleRequest: async (req) => respond(req, 'application/json'),
+    handleRequest: async (req) => respond(req),
     handleRequestStream: async (req, callbacks) => {
-      const response = respond(req, 'text/event-stream');
+      const call = calls;
+      const response = respond(req);
       callbacks.onResponseStart({ ...response, body: new Uint8Array(0) });
-      const pieces: Uint8Array[] = [];
-      if (chunkBytes) {
-        for (let at = 0; at < response.body.length; at += chunkBytes) pieces.push(response.body.slice(at, at + chunkBytes));
-      } else {
-        for (const event of decoder.decode(response.body).split(/(?<=\n\n)/)) pieces.push(encoder.encode(event));
+      for (let at = 0; at < response.body.length; at += chunkBytes) {
+        callbacks.onResponseChunk({ requestId: req.requestId, data: response.body.slice(at, at + chunkBytes), done: false });
       }
-      for (const data of pieces) callbacks.onResponseChunk({ requestId: req.requestId, data, done: false });
+      if (call === failAfterStream) throw new Error('upstream closed the connection');
       callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
       return response;
     },
-    calls: () => calls,
   };
 }
 
-async function stream(provider: Provider, req: SerializedHttpRequest, options?: { maxIterations?: number }) {
+/** Runs one streamed request: the bytes the buyer receives and the body the provider returns. */
+async function stream(provider: Provider, format: Format, maxIterations?: number) {
   const chunks: Uint8Array[] = [];
-  const callbacks: ProviderStreamCallbacks = {
+  const returned = await new AntAgentProvider(provider, agent, { maxIterations }).handleRequestStream!(makeReq(format), {
     onResponseStart: () => {},
     onResponseChunk: (chunk) => { chunks.push(chunk.data); },
-  };
-  const returned = await new AntAgentProvider(provider, agent, options).handleRequestStream!(req, callbacks);
-  const received = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.length, 0));
-  let at = 0;
-  for (const chunk of chunks) { received.set(chunk, at); at += chunk.length; }
-  return { returned: returned.body, received };
-}
-
-function usageOf(event: Record<string, unknown>): Usage | undefined {
-  for (const holder of [event, event.response, event.message]) {
-    const usage = (holder as Record<string, unknown> | undefined)?.usage;
-    if (usage && typeof usage === 'object') return usage as Usage;
-  }
-  return undefined;
-}
-
-/**
- * What a body is billed for, read the way the seller's meter and the buyer's own
- * estimate read it (`parseResponseUsage` in @antseed/buyer-core): a JSON body's
- * usage, or for a stream the largest value each usage field takes in any event.
- */
-function billed(body: Uint8Array, fields: string[]): Record<string, number> {
-  const text = decoder.decode(body);
-  const events: Record<string, unknown>[] = [];
-  try {
-    events.push(JSON.parse(text) as Record<string, unknown>);
-  } catch {
-    for (const line of text.split('\n')) {
-      if (!line.startsWith('data:') || line.includes('[DONE]')) continue;
-      // Like the meter, skip a line that is not JSON: hiding a tool call per network chunk can cut an event (#1499).
-      try { events.push(JSON.parse(line.slice(5)) as Record<string, unknown>); } catch { /* skipped */ }
-    }
-  }
-  const read = (usage: Usage, field: string): number => {
-    const value = field.split('.').reduce<unknown>((at, key) => (at as Record<string, unknown> | undefined)?.[key], usage);
-    return typeof value === 'number' ? value : 0;
-  };
-  return Object.fromEntries(fields.map((field) => [
-    field,
-    Math.max(0, ...events.map((event) => { const usage = usageOf(event); return usage ? read(usage, field) : 0; })),
-  ]));
-}
-
-// ─── Anthropic Messages ──────────────────────────────────────────
-
-const ANTHROPIC_FIELDS = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens'];
-const ANTHROPIC_ROUNDS = [
-  { input_tokens: 100, cache_creation_input_tokens: 2000, cache_read_input_tokens: 0, output_tokens: 30 },
-  { input_tokens: 150, cache_creation_input_tokens: 0, cache_read_input_tokens: 2000, output_tokens: 40 },
-  { input_tokens: 220, cache_creation_input_tokens: 0, cache_read_input_tokens: 2000, output_tokens: 500 },
-];
-const ANTHROPIC_TOTAL = { input_tokens: 470, cache_creation_input_tokens: 2000, cache_read_input_tokens: 4000, output_tokens: 570 };
-
-function anthropicJson(round: number, last: boolean): string {
-  return JSON.stringify({
-    id: `msg_${round}`, type: 'message', role: 'assistant', model: 'test-model',
-    content: last
-      ? [{ type: 'text', text: 'The answer is 42.' }]
-      : [{ type: 'tool_use', id: `toolu_${round}`, name: 'antseed_load_knowledge', input: { name: 'facts' } }],
-    stop_reason: last ? 'end_turn' : 'tool_use',
-    usage: ANTHROPIC_ROUNDS[round],
   });
+  return { received: new Uint8Array(Buffer.concat(chunks)), returned: returned.body };
 }
 
-/** An Anthropic stream: input counts arrive in message_start, the output count in message_delta. */
-function anthropicSse(round: number, last: boolean): string {
-  const { output_tokens, ...input } = ANTHROPIC_ROUNDS[round]!;
-  const block = last
-    ? [
-      ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }],
-      ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'The answer is 42. Größe ✓' } }],
-    ] as [string, unknown][]
-    : [
-      ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: `toolu_${round}`, name: 'antseed_load_knowledge', input: {} } }],
-      ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"name":"facts"}' } }],
-    ] as [string, unknown][];
-  return sse([
-    ['message_start', { type: 'message_start', message: { id: `msg_${round}`, type: 'message', role: 'assistant', model: 'test-model', content: [], usage: { ...input, output_tokens: 1 } } }],
-    ...block,
-    ['content_block_stop', { type: 'content_block_stop', index: 0 }],
-    ['message_delta', { type: 'message_delta', delta: { stop_reason: last ? 'end_turn' : 'tool_use' }, usage: { output_tokens } }],
-    ['message_stop', { type: 'message_stop' }],
-  ]);
-}
+describe('agent loop usage', () => {
+  it('buffered loop: the returned body reports every call', async () => {
+    const response = await new AntAgentProvider(scriptedProvider(JSON_ANSWERS), agent).handleRequest(makeReq('anthropic'));
+    expect(parseResponseUsage(response.body)).toEqual(TOTAL);
+  });
 
-const anthropicReq = () => makeReq({ model: 'test-model', messages: [{ role: 'user', content: 'What is the answer?' }] }, '/v1/messages');
+  it.each(['anthropic', 'chat', 'responses'] as const)('%s stream: the buyer receives the usage of every call', async (format) => {
+    const { received, returned } = await stream(scriptedProvider(STREAMS[format]), format);
+    expect(parseResponseUsage(received)).toEqual(TOTAL);
+    expect(parseResponseUsage(returned)).toEqual(TOTAL);
+    expect(decoder.decode(received)).toContain(ANSWER);
+  });
 
-describe('agent loop usage — Anthropic Messages', () => {
-  it('buffered loop: the returned body carries the usage of every upstream call', async () => {
-    const inner = scriptedProvider([anthropicJson(0, false), anthropicJson(1, false), anthropicJson(2, true)]);
-    const res = await new AntAgentProvider(inner, agent).handleRequest(anthropicReq());
+  it.each([['LF', '\n'], ['CRLF', '\r\n'], ['CR', '\r']])('a stream with %s line endings, cut anywhere, reports every call and keeps its line endings', async (_name, eol) => {
+    const bodies = STREAMS.anthropic.map((body) => body.replaceAll('\n', eol));
+    const { received } = await stream(scriptedProvider(bodies, { chunkBytes: 37 }), 'anthropic');
+    const text = decoder.decode(received);
+    expect(text.replaceAll(eol, '')).not.toMatch(/[\r\n]/);
+    expect(parseResponseUsage(encoder.encode(text.replaceAll(eol, '\n')))).toEqual(TOTAL);
+    expect(text).toContain(ANSWER);
+  });
 
-    expect(inner.calls()).toBe(3);
-    expect(billed(res.body, ANTHROPIC_FIELDS)).toEqual(ANTHROPIC_TOTAL);
+  it('counts the call after the last allowed tool round', async () => {
+    const { received } = await stream(scriptedProvider(STREAMS.anthropic), 'anthropic', 2);
+    expect(parseResponseUsage(received)).toEqual(TOTAL);
+  });
+
+  it('JSON answers on the streaming path: the returned body reports every call', async () => {
+    const { returned } = await stream(scriptedProvider(JSON_ANSWERS), 'anthropic');
+    expect(parseResponseUsage(returned)).toEqual(TOTAL);
+  });
+
+  it('a call whose stream fails counts once, from the JSON answer that replaces it', async () => {
+    const bodies = [JSON_ANSWERS[0]!, JSON_ANSWERS[1]!, anthropicSse(true, { input_tokens: 9000 }, { output_tokens: 9000 }), JSON_ANSWERS[2]!];
+    const { returned } = await stream(scriptedProvider(bodies, { failAfterStream: 2 }), 'anthropic');
+    expect(parseResponseUsage(returned)).toEqual(TOTAL);
+  });
+
+  it('a final report replaces the early estimate of its call', async () => {
+    const estimate = { prompt_tokens: 50_000, completion_tokens: 1, estimated: true };
+    const usage = { prompt_tokens: 1000, completion_tokens: 20 };
+    const { received } = await stream(scriptedProvider([chatSse(false, usage, estimate), chatSse(true, usage, estimate)]), 'chat');
+    expect(parseResponseUsage(received)).toMatchObject({ inputTokens: 2000, outputTokens: 40 });
   });
 
   it.each([
-    ['one SSE event per chunk', undefined],
-    ['chunks that cut events and UTF-8 characters apart', 37],
-  ])('streaming loop (%s): the seller meters and the buyer receives the usage of every upstream call', async (_name, chunkBytes) => {
-    const inner = scriptedProvider([anthropicSse(0, false), anthropicSse(1, false), anthropicSse(2, true)], chunkBytes);
-    const { returned, received } = await stream(inner, anthropicReq());
-
-    expect(inner.calls()).toBe(3);
-    expect(billed(returned, ANTHROPIC_FIELDS)).toEqual(ANTHROPIC_TOTAL);
-    expect(billed(received, ANTHROPIC_FIELDS)).toEqual(ANTHROPIC_TOTAL);
-    expect(decoder.decode(received)).toContain('The answer is 42. Größe ✓');
-  });
-
-  it('streaming loop: the call after the last allowed tool round is counted too', async () => {
-    const inner = scriptedProvider([anthropicSse(0, false), anthropicSse(1, false), anthropicSse(2, true)]);
-    const { returned, received } = await stream(inner, anthropicReq(), { maxIterations: 2 });
-
-    expect(inner.calls()).toBe(3);
-    expect(billed(returned, ANTHROPIC_FIELDS)).toEqual(ANTHROPIC_TOTAL);
-    expect(billed(received, ANTHROPIC_FIELDS)).toEqual(ANTHROPIC_TOTAL);
+    ['zeros', { input_tokens: 0, cache_read_input_tokens: 0 }],
+    ['nulls', { input_tokens: null, cache_read_input_tokens: null }],
+    ['a cache split of the same input', { input_tokens: 100, cache_read_input_tokens: 900 }],
+  ])('the input of a call is counted once when message_delta repeats it as %s', async (name, repeated) => {
+    const bodies = [false, true].map((last) => anthropicSse(last, { input_tokens: 1000, output_tokens: 1 }, { ...repeated, output_tokens: 20 }));
+    const { received } = await stream(scriptedProvider(bodies), 'anthropic');
+    expect(parseResponseUsage(received)).toMatchObject({ inputTokens: 2000, outputTokens: 40, cachedInputTokens: name.startsWith('a cache') ? 1800 : 0 });
   });
 
   it('a request answered in one call is passed through byte for byte', async () => {
-    const only = anthropicSse(2, true);
-    const { returned, received } = await stream(scriptedProvider([only], 37), anthropicReq());
-
-    expect(decoder.decode(returned)).toBe(only);
-    expect(decoder.decode(received)).toBe(only);
+    const { received, returned } = await stream(scriptedProvider([STREAMS.anthropic[2]!], { chunkBytes: 37 }), 'anthropic');
+    expect(decoder.decode(received)).toBe(STREAMS.anthropic[2]);
+    expect(decoder.decode(returned)).toBe(STREAMS.anthropic[2]);
   });
-});
 
-// ─── OpenAI Chat Completions ─────────────────────────────────────
-
-const OPENAI_FIELDS = ['prompt_tokens', 'completion_tokens', 'total_tokens', 'prompt_tokens_details.cached_tokens'];
-const OPENAI_ROUNDS = [
-  { prompt_tokens: 100, completion_tokens: 30, total_tokens: 130, prompt_tokens_details: { cached_tokens: 0 } },
-  { prompt_tokens: 180, completion_tokens: 500, total_tokens: 680, prompt_tokens_details: { cached_tokens: 64 } },
-];
-const OPENAI_TOTAL = { prompt_tokens: 280, completion_tokens: 530, total_tokens: 810, 'prompt_tokens_details.cached_tokens': 64 };
-
-function openaiSse(round: number, last: boolean): string {
-  const chunk = (choices: unknown[], usage: unknown = null) => ({ id: `chatcmpl-${round}`, object: 'chat.completion.chunk', model: 'test-model', choices, usage });
-  const delta = last
-    ? { content: 'The answer is 42.' }
-    : { tool_calls: [{ index: 0, id: `call_${round}`, type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] };
-  return sse([
-    [null, chunk([{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }])],
-    [null, chunk([{ index: 0, delta, finish_reason: null }])],
-    [null, chunk([{ index: 0, delta: {}, finish_reason: last ? 'stop' : 'tool_calls' }])],
-    [null, chunk([], OPENAI_ROUNDS[round])],
-    [null, '[DONE]'],
-  ]);
-}
-
-describe('agent loop usage — OpenAI Chat Completions', () => {
-  it.each([
-    ['one SSE event per chunk', undefined],
-    ['chunks that cut events apart', 37],
-  ])('streaming loop (%s): the final usage chunk carries the usage of every upstream call', async (_name, chunkBytes) => {
-    const inner = scriptedProvider([openaiSse(0, false), openaiSse(1, true)], chunkBytes);
-    const req = makeReq({ model: 'test-model', stream: true, messages: [{ role: 'user', content: 'What is the answer?' }] }, '/v1/chat/completions');
-    const { returned, received } = await stream(inner, req);
-
-    expect(inner.calls()).toBe(2);
-    expect(billed(returned, OPENAI_FIELDS)).toEqual(OPENAI_TOTAL);
-    expect(billed(received, OPENAI_FIELDS)).toEqual(OPENAI_TOTAL);
-  });
-});
-
-// ─── OpenAI Responses ────────────────────────────────────────────
-
-const RESPONSES_FIELDS = ['input_tokens', 'output_tokens', 'total_tokens', 'input_tokens_details.cached_tokens'];
-const RESPONSES_ROUNDS = [
-  { input_tokens: 100, output_tokens: 30, total_tokens: 130, input_tokens_details: { cached_tokens: 0 } },
-  { input_tokens: 180, output_tokens: 500, total_tokens: 680, input_tokens_details: { cached_tokens: 64 } },
-];
-const RESPONSES_TOTAL = { input_tokens: 280, output_tokens: 530, total_tokens: 810, 'input_tokens_details.cached_tokens': 64 };
-
-function responsesSse(round: number, last: boolean): string {
-  const item = last
-    ? { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'The answer is 42.' }] }
-    : { type: 'function_call', call_id: `call_${round}`, name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' };
-  const response = { id: `resp_${round}`, object: 'response', model: 'test-model' };
-  return sse([
-    ['response.created', { type: 'response.created', response: { ...response, status: 'in_progress', output: [], usage: null } }],
-    ['response.output_item.added', { type: 'response.output_item.added', output_index: 0, item }],
-    ['response.output_item.done', { type: 'response.output_item.done', output_index: 0, item }],
-    ['response.completed', { type: 'response.completed', response: { ...response, status: 'completed', output: [item], usage: RESPONSES_ROUNDS[round] } }],
-  ]);
-}
-
-describe('agent loop usage — OpenAI Responses', () => {
-  it('streaming loop: response.completed carries the usage of every upstream call', async () => {
-    const inner = scriptedProvider([responsesSse(0, false), responsesSse(1, true)]);
-    const req = makeReq({ model: 'test-model', stream: true, input: 'What is the answer?' }, '/v1/responses');
-    const { returned, received } = await stream(inner, req);
-
-    expect(inner.calls()).toBe(2);
-    expect(billed(returned, RESPONSES_FIELDS)).toEqual(RESPONSES_TOTAL);
-    expect(billed(received, RESPONSES_FIELDS)).toEqual(RESPONSES_TOTAL);
+  it('a request without an agent hands the provider the caller\'s promise, so a slow buyer holds it back', async () => {
+    const pending = Promise.resolve();
+    let answered: unknown;
+    const inner: Provider = {
+      ...scriptedProvider([]),
+      handleRequestStream: async (req, callbacks) => {
+        answered = callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode('x'), done: false });
+        return { requestId: req.requestId, statusCode: 200, headers: {}, body: new Uint8Array(0) };
+      },
+    };
+    await new AntAgentProvider(inner, { 'other-model': agent }).handleRequestStream!(makeReq('chat'), { onResponseStart: () => {}, onResponseChunk: () => pending });
+    expect(answered).toBe(pending);
   });
 });

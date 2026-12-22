@@ -15,6 +15,7 @@ import { VerificationMux } from '../src/verification/verification-mux.js';
 import { BuyerRequestHandler } from '../src/buyer-request-handler.js';
 import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import { ResourceOwnershipStore } from '../src/resources/resource-ownership-store.js';
+import { AntAgentProvider } from '../../ant-agent/src/provider.js';
 import { connectionPair, wireFrames } from './helpers/framed-connection.js';
 import { fakeChannelChain, type ChainChannel } from './helpers/fake-channel-chain.js';
 import { ConnectionState } from '../src/types/connection.js';
@@ -479,6 +480,46 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     await h.buyer.handleNeedAuth(h.peer.peerId, { ...charges[1]!, requestId: 'never-sent', requiredCumulativeAmount: (3n * CHAT_DELIVERED).toString() }, mux);
     expect(mux.sendSpendingAuth).not.toHaveBeenCalled();
     expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(2n * CHAT_DELIVERED);
+  });
+
+  it('tops up and settles an agent seller\'s chats in full when each takes more model calls than the estimate before it covers', async () => {
+    // Each chat takes three upstream calls of 1,000 output tokens: $0.30, estimated at $0.10 (one call's max_tokens).
+    const chunk = (delta: unknown, usage: unknown = null) => `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: null }], usage })}\n\n`;
+    const callUsage = { prompt_tokens: 0, completion_tokens: 1000, total_tokens: 1000 };
+    const toolCall = { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] };
+    const agent = { name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge: [{ name: 'facts', description: 'Facts', content: 'Seeds.' }] };
+    const h = setup({
+      reserveEstimateOverdraftUsdc: 0n,
+      streamChat: (request, callbacks) => {
+        let calls = 0;
+        const upstream = {
+          handleRequestStream: async (call: SerializedHttpRequest, upstreamCallbacks: typeof callbacks) => {
+            calls += 1;
+            const start = { requestId: call.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' }, body: new Uint8Array(0) };
+            const body = Buffer.from(`${chunk(calls < 3 ? toolCall : { content: 'Seeds.' })}${chunk({}, callUsage)}data: [DONE]\n\n`);
+            upstreamCallbacks.onResponseStart(start);
+            upstreamCallbacks.onResponseChunk({ requestId: call.requestId, data: body, done: false });
+            upstreamCallbacks.onResponseChunk({ requestId: call.requestId, data: new Uint8Array(0), done: true });
+            return { ...start, body };
+          },
+        } as unknown as Provider;
+        return new AntAgentProvider(upstream, agent).handleRequestStream!(request, callbacks);
+      },
+    });
+    const callsPrice = 3n * CHAT_DELIVERED;
+    // The fourth chat takes the spend to $1.20, past the $1.00 reserve.
+    for (let chat = 1; chat <= 5; chat++) {
+      const response = await h.send(h.chatRequest(`chat-${chat}`), { onResponseStart() {}, onResponseChunk() {} });
+      expect(response.statusCode, `chat ${chat}`).toBe(200);
+      await h.settle();
+      expect(h.seller.getCumulativeSpend(h.sessionChannelId())).toBe(callsPrice * BigInt(chat));
+      expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(callsPrice * BigInt(chat));
+    }
+    expect(h.reserve).toHaveBeenCalledOnce();
+    expect(h.topUp).toHaveBeenCalled();
+    const channelId = h.sessionChannelId();
+    expect(await h.negotiator.requestChannelClose(h.peer.peerId, h.buyerConn)).toMatchObject({ status: 'closed', finalAmount: String(callsPrice * 5n) });
+    expect(h.chain.get(channelId)).toMatchObject({ settled: callsPrice * 5n, status: 2 });
   });
 
   it('counts a seller cost only up to what the chat response the buyer received shows', async () => {
