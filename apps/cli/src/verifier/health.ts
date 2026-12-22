@@ -243,13 +243,6 @@ export function minConfirmationDeadlineSeconds(
   return earliest
 }
 
-/** When the countdown `known` holds ran out, in Unix ms, if it had by `checkedAt`. */
-function expiredCountdownAt(known: EpochHealth | undefined, checkedAt: number): number | undefined {
-  if (known?.minConfirmationRemainingSec == null || known.confirmationCheckedAt === null) return undefined
-  const endedAt = known.confirmationCheckedAt + known.minConfirmationRemainingSec * 1_000
-  return endedAt <= checkedAt ? endedAt : undefined
-}
-
 /** Records the current epoch; what is known about its submissions and confirmations is kept within the epoch. */
 export function epochHealth(
   current: EpochHealth | undefined,
@@ -259,6 +252,8 @@ export function epochHealth(
     minConfirmationRemainingSec?: number | null
     /** Unix ms when `minConfirmationRemainingSec` was observed; defaults to `now`. */
     confirmationCheckedAt?: number
+    /** Chain time, in Unix seconds, `minConfirmationRemainingSec` counts from; it can lag the local clock. */
+    confirmationChainNow?: number
   },
   now = Date.now(),
 ): EpochHealth {
@@ -268,17 +263,22 @@ export function epochHealth(
   for (const model of next.addUnsubmittedModels ?? []) {
     if (!unsubmittedModels.some((entry) => entry.toLowerCase() === model.toLowerCase())) unsubmittedModels.push(model)
   }
-  const missedAt = next.minConfirmationRemainingSec === undefined
-    ? undefined : expiredCountdownAt(known, next.confirmationCheckedAt ?? now)
-  const confirmationMissedAt = missedAt ?? known?.confirmationMissedAt
+  const remaining = next.minConfirmationRemainingSec
+  const checkedAt = next.confirmationCheckedAt ?? now
+  const chainNow = next.confirmationChainNow ?? Math.floor(checkedAt / 1_000)
+  const confirmationEndsAt = remaining === undefined ? known?.confirmationEndsAt : remaining === null ? undefined : chainNow + remaining
+  // Both ends of the turn are chain time: local time would miss it when an RPC lagged behind.
+  const missed = remaining !== undefined && known?.confirmationEndsAt !== undefined && known.confirmationEndsAt <= chainNow
+  const confirmationMissedAt = missed ? checkedAt : known?.confirmationMissedAt
   return {
     epoch: next.epoch,
     endsAt: next.endsAt,
     unsubmittedModels,
+    ...(confirmationEndsAt === undefined ? {} : { confirmationEndsAt }),
     ...(confirmationMissedAt === undefined ? {} : { confirmationMissedAt }),
-    ...(next.minConfirmationRemainingSec === undefined
+    ...(remaining === undefined
       ? { minConfirmationRemainingSec: known?.minConfirmationRemainingSec ?? null, confirmationCheckedAt: known?.confirmationCheckedAt ?? null }
-      : { minConfirmationRemainingSec: next.minConfirmationRemainingSec, confirmationCheckedAt: next.confirmationCheckedAt ?? now }),
+      : { minConfirmationRemainingSec: remaining, confirmationCheckedAt: checkedAt }),
   }
 }
 
@@ -337,19 +337,17 @@ export function addModelAuditProblems(into: RunAuditProblems, { model, results, 
   }
 }
 
-/** The operator's problems in a run's models. A failure of one seller, or a model nobody sells, is not one. */
-export function runAuditProblems(models: ReadonlyArray<ModelAuditOutcomeLike>): RunAuditProblems {
-  const problems: RunAuditProblems = { failedModels: new Map(), depositShortfall: null }
-  for (const model of models) addModelAuditProblems(problems, model)
-  return problems
-}
-
 /**
  * Whether the run that stopped with `error` is not the data dir's run: another one, or a submit that is publishing,
  * holds it. A run can stop before it tries the lock, and its own is released by the time this is asked.
  */
 async function anotherRunActive(evidenceDir: string, error: unknown): Promise<boolean> {
   return error instanceof LockHeldError || await isPidFileLockHeld(verifierRunLockPath(evidenceDir)).catch(() => false)
+}
+
+/** The buyer's deposit covers the audits about to start. Only this ends a shortfall, not a run that never read the deposit. */
+export async function recordDepositSufficient(evidenceDir: string): Promise<void> {
+  await updateVerifierHealth(evidenceDir, ({ run }) => (run?.depositShortfall ? { run: { ...run, depositShortfall: null } } : null))
 }
 
 export async function recordRunHealth(
@@ -363,19 +361,24 @@ export async function recordRunHealth(
     : error !== undefined ? (isRpcError(error) ? 'rpc_error' : 'failed')
       : failedModels.size > 0 ? 'failed' : 'ok'
   const reasons = [...failedModels].map(([model, reason]) => `${model}: ${healthMessage(reason)}`)
-  const message = depositShortfall ?? (error !== undefined ? error : reasons.length > 0
+  const problem = depositShortfall ?? (error !== undefined ? error : reasons.length > 0
     ? `${reasons[0]}${reasons.length > 1 ? ` (and ${reasons.length - 1} more model(s))` : ''}` : null)
-  await updateVerifierHealth(evidenceDir, ({ run }) => ({
-    run: busy && run ? { ...run, at: now } : {
-      at: now,
-      ok: busy || kind === 'ok',
-      kind: busy ? 'ok' : kind,
-      consecutiveRpcErrors: kind === 'rpc_error' ? (run?.consecutiveRpcErrors ?? 0) + 1 : 0,
-      message: busy || message === null ? null : healthMessage(message),
-      failedModels: [...failedModels.keys()],
-      depositShortfall: depositShortfall ? healthMessage(depositShortfall) : null,
-    },
-  }), now)
+  await updateVerifierHealth(evidenceDir, ({ run }) => {
+    const shortfall = depositShortfall ?? run?.depositShortfall ?? null
+    const recorded = kind === 'ok' && shortfall ? 'deposit_shortfall' : kind
+    const message = problem ?? shortfall
+    return {
+      run: busy && run ? { ...run, at: now } : {
+        at: now,
+        ok: busy || recorded === 'ok',
+        kind: busy ? 'ok' : recorded,
+        consecutiveRpcErrors: kind === 'rpc_error' ? (run?.consecutiveRpcErrors ?? 0) + 1 : 0,
+        message: busy || message === null ? null : healthMessage(message),
+        failedModels: [...failedModels.keys()],
+        depositShortfall: shortfall ? healthMessage(shortfall) : null,
+      },
+    }
+  }, now)
 }
 
 /**
@@ -442,7 +445,7 @@ function isSubmitStageError(value: unknown): value is SubmitStageError {
 export interface SubmitReport {
   /** Nothing was tried (a dry run, cancellation, or another submit has the data dir): the last outcome stands. */
   skipped?: boolean
-  /** There was no run to submit, so nothing but the epoch was checked: an earlier failure still stands. */
+  /** There was nothing to send, so an earlier failure still stands. */
   idle?: boolean
   /** Confirmed on an idle tick that a previously stuck wallet has zero pending transactions left. */
   stuckCleared?: boolean
@@ -455,14 +458,18 @@ export interface SubmitReport {
   minConfirmationRemainingSec?: number | null
   /** Unix ms when `minConfirmationRemainingSec` was read, so slow sends do not stretch the deadline. */
   confirmationCheckedAt?: number
+  /** Chain time of that read, in Unix seconds. */
+  confirmationChainNow?: number
   auditorAddress?: string | null
   /** True when `submit` is signing with the buyer hot wallet rather than a separate auditor keystore. */
   auditorUsesBuyerIdentity?: boolean
   ethBalanceWei?: bigint | null
   /** Transactions still pending, so nothing (more) was sent. */
   pendingTxCount?: number
-  /** Something of this epoch reached the chain. */
+  /** A transaction went through now. */
   sent?: boolean
+  /** Nothing was sent because all of this epoch's results are on-chain already. */
+  epochOnChain?: boolean
   unsentPreviousEpoch?: SubmitHealth['unsentPreviousEpoch']
 }
 
@@ -513,7 +520,6 @@ function nextSubmitGasState(
   previous: SubmitHealth,
   report: Pick<SubmitReport, 'auditorAddress' | 'auditorUsesBuyerIdentity' | 'ethBalanceWei' | 'sent'>,
   kind: SubmitHealthKind,
-  stands: boolean,
   now: number,
 ): Pick<SubmitHealth, 'ethBalanceWei' | 'ethBalanceAt' | 'auditorAddress' | 'usesBuyerIdentity' | 'gasOut'> {
   const prevUsesBuyer = previous.usesBuyerIdentity === true
@@ -535,7 +541,7 @@ function nextSubmitGasState(
   const gasOutCleared = (kind === 'ok' && report.sent === true) || toppedUpPastGasOut
   const gasOut = kind === 'gas_out'
     ? { at: now, balanceWei: ethBalanceWei }
-    : stands || !gasOutCleared
+    : !gasOutCleared
       ? previousGasOut
       : null
   return {
@@ -559,10 +565,11 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
     const kind = worst?.kind ?? (report.pendingTxCount ? 'stuck_tx' : 'ok')
     const expired = !report.unsentPreviousEpoch && lost !== null
       && report.epoch !== undefined && lostEpochNoticeExpired(lost.epoch, report.epoch.epoch)
-    const settled = !report.unsentPreviousEpoch && lost !== null && kind === 'ok' && report.sent === true
+    const settled = !report.unsentPreviousEpoch && lost !== null && kind === 'ok' && (report.sent === true || report.epochOnChain === true)
+    const gas = nextSubmitGasState(previous, report, kind, now)
     const stands = report.idle === true && kind === 'ok' && !previous.ok && previous.kind !== 'rpc_error'
       && !(previous.kind === 'stuck_tx' && report.stuckCleared === true)
-    const gas = nextSubmitGasState(previous, report, kind, stands, now)
+      && !(previous.kind === 'gas_out' && gas.gasOut === null)
     return {
       ...(report.epoch ? {
         epoch: epochHealth(current.epoch, {
@@ -571,6 +578,7 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
           ...(report.minConfirmationRemainingSec !== undefined ? {
             minConfirmationRemainingSec: report.minConfirmationRemainingSec,
             confirmationCheckedAt: report.confirmationCheckedAt,
+            confirmationChainNow: report.confirmationChainNow,
           } : {}),
         }, now),
       } : {}),

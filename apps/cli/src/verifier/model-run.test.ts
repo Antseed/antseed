@@ -31,7 +31,7 @@ import {
 import { adaptBuyerFaultErrorResponse } from '../proxy/buyer-proxy.js'
 import { ConcurrencyLimiter } from './audit-concurrency.js'
 import { writeJsonAtomic } from './atomic-files.js'
-import { runAuditProblems } from './health.js'
+import { addModelAuditProblems, type RunAuditProblems } from './health.js'
 import { kbfAuditBatches } from './kbf-batching.js'
 import {
   classifyVerificationTarget,
@@ -612,7 +612,9 @@ test('the buyer\'s own 402 is a deposit shortfall for the health snapshot; a sel
     }, 'openai-chat-completions')
     const { result } = await runSingleTarget(new Response(Buffer.from(adapted.body), { status: adapted.statusCode }))
     assert.equal(result.status, 'UNDETERMINED')
-    return runAuditProblems([{ model: 'model-a', results: [result], failures: [] }]).depositShortfall
+    const problems: RunAuditProblems = { failedModels: new Map(), depositShortfall: null }
+    addModelAuditProblems(problems, { model: 'model-a', results: [result], failures: [] })
+    return problems.depositShortfall
   }
   const answer = { error: 'payment_required', code: 'insufficient_deposits', message: 'buyer deposits balance is zero' }
   assert.match(await shortfall(answer, 'buyer') ?? '', /buyer deposits balance is zero/)

@@ -213,8 +213,11 @@ function checkDeadlines(epoch: NonNullable<VerifierHealthV1['epoch']>, now: numb
     add({
       type: 'verifier.deadline_risk', incident, severity: 'warning', title: 'Verifier deadline is close',
       message: [
-        unsubmitted.length > 0 ? `Epoch ${epoch.epoch} ends in ${duration(untilEnd)} and ${unsubmitted.length} model(s) are not submitted: ${unsubmitted.join(', ')}.` : '',
-        confirming ? `A DIFF waits for this auditor’s confirmation, due in ${duration(confirmation)}.` : '',
+        // The snapshot does not tell finished audits from open ones, so each command says when it helps.
+        unsubmitted.length > 0 ? `Epoch ${epoch.epoch} ends in ${duration(untilEnd)} and ${unsubmitted.length} ${unsubmitted.length === 1 ? 'model is' : 'models are'} not submitted: ${unsubmitted.join(', ')}. `
+          + 'Send finished results with antseed verifier submit; if audits are still open, finish them with antseed verifier run first.' : '',
+        confirming ? `A DIFF waits for this auditor’s confirmation, due in ${duration(confirmation)}. `
+          + 'Confirm it with antseed verifier run, then send it with antseed verifier submit.' : '',
       ].filter(Boolean).join(' '),
       data: {
         epoch: epoch.epoch, epoch_ends_at: new Date(epoch.endsAt * 1_000).toISOString(), unsubmitted_models: unsubmitted,
@@ -227,9 +230,8 @@ function checkDeadlines(epoch: NonNullable<VerifierHealthV1['epoch']>, now: numb
   if (expiredWithoutClear) {
     // Clock expiry without verified completion closes the warning silently — never emit a false recovery.
     supersede(incident)
-    supersede('verifier.deadline_risk')
   } else {
-    recovered({ type: 'verifier.deadline_ok', incidents: [incident, 'verifier.deadline_risk'], missedAt: epoch.confirmationMissedAt })
+    recovered({ type: 'verifier.deadline_ok', incidents: [incident], missedAt: epoch.confirmationMissedAt })
   }
 }
 

@@ -207,6 +207,13 @@ test('deadlines: unsent models in the last 2 hours, a confirmation in its last 3
   )
   assert.deepEqual(confirms(4 * 3_600).issues.map((i) => i.incident), [])
   assert.deepEqual(confirms(4 * 3_600, 2 * HOUR).issues.map((i) => i.incident), ['verifier.deadline_risk:7'], 'counted down since it was read')
+  // Says what to do, in the message Telegram, email and webhooks all carry.
+  assert.equal(ends(1).issues[0]!.message, 'Epoch 7 ends in 1 h 0 min and 1 model is not submitted: model-a. '
+    + 'Send finished results with antseed verifier submit; if audits are still open, finish them with antseed verifier run first.')
+  assert.match(ends(1, ['model-a', 'model-b']).issues[0]!.message, /2 models are not submitted: model-a, model-b\. /)
+  assert.equal(confirms(3_600).issues[0]!.message, 'A DIFF waits for this auditor’s confirmation, due in 1 h 0 min. '
+    + 'Confirm it with antseed verifier run, then send it with antseed verifier submit.')
+
   const expiredConfirm = confirms(3_600, 2 * HOUR)
   assert.deepEqual(expiredConfirm.issues, [], 'another auditor\'s turn now')
   assert.deepEqual(expiredConfirm.recovered, [], 'expired confirmation turn never emits verifier.deadline_ok')

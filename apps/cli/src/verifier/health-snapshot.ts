@@ -30,7 +30,9 @@ export interface EpochHealth {
   minConfirmationRemainingSec: number | null
   /** Unix ms. */
   confirmationCheckedAt: number | null
-  /** Unix ms when the latest of this epoch's countdowns ran out before a scan saw its confirmation settled. */
+  /** The chain time, in Unix seconds, at which that confirmation's turn ends. */
+  confirmationEndsAt?: number
+  /** Unix ms of the latest scan that found the chain past `confirmationEndsAt` before the confirmation was seen settled. */
   confirmationMissedAt?: number
 }
 

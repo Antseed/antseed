@@ -180,6 +180,17 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         process.once('exit', () => lock.releaseSync())
       }
       const verifierClient = createVerifierClient(config, options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {})
+      const recheckStuckSubmit = async (): Promise<void> => {
+        if (report.skipped) return
+        await recheckStuckSubmitOnIdle({
+          health: await readVerifierHealth(evidenceDir),
+          report,
+          config: config.verifier,
+          dataDir: globalOptions.dataDir,
+          keystoreFlag: options.keystore,
+          checkPending: (auditor) => pendingTransactionCount(verifierClient, auditor),
+        })
+      }
       let manifest: VerifierRunManifestV1 | null
       let sourceRunIds: string[]
       // Results the merged epoch leaves out for now (a DIFF confirmation held for its re-check).
@@ -206,16 +217,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         console.log('Nothing to submit: no verifier run completed this epoch yet.')
         report.unsubmittedModels = []
         report.idle = true
-        if (!report.skipped) {
-          await recheckStuckSubmitOnIdle({
-            health: await readVerifierHealth(evidenceDir),
-            report,
-            config: config.verifier,
-            dataDir: globalOptions.dataDir,
-            keystoreFlag: options.keystore,
-            checkPending: (auditor) => pendingTransactionCount(verifierClient, auditor),
-          })
-        }
+        await recheckStuckSubmit()
         return
       }
       if (options.publishOnly && options.publishIpfs === false) throw new Error('--publish-only cannot be combined with --no-publish-ipfs')
@@ -353,6 +355,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         })
         report.minConfirmationRemainingSec = result.minConfirmationRemainingSec
         report.confirmationCheckedAt = result.confirmationCheckedAt
+        report.confirmationChainNow = nowSec
         return result.live
       }
       // A model whose started confirmations wait to be audited again is held for them (`confirmationsHoldingSubmit`):
@@ -459,6 +462,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       const modelAuditsLeft = new Map<string, bigint>()
       const creditsPerAudit = new Map<string, bigint>()
       const pending: PendingModelAudit[] = []
+      let minedNow = false
       for (const audit of audits) {
         const previous = ledger.models[audit.key] ?? null
         const onChain = submittedEvidence.get(normalized(audit.evidenceHash))
@@ -470,6 +474,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
             transactionHash: onChain.transactionHash, blockNumber: onChain.blockNumber,
           }
           await writeModelAuditLedger(ledgerPath, ledger)
+          minedNow = true
           console.log(chalk.dim(`${audit.key}: mined after an earlier submit gave up waiting; ledger updated`))
         }
         let expectsCredit = false
@@ -528,7 +533,8 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       }
       if (toSubmit.length === 0) {
         await recordSubmitOutcome(evidenceDir, manifest.epoch, sourceRunIds, [...heldBack, ...heldInEpoch])
-        report.sent = everythingOnChain(heldModels, pending.length, alreadyOnChain.length)
+        applyNothingToSend(report, { minedNow, onChain: everythingOnChain(heldModels, pending.length, alreadyOnChain.length) })
+        await recheckStuckSubmit()
         console.log(chalk.dim('Nothing to submit.'))
         return
       }
@@ -679,6 +685,13 @@ export function unsubmittedModelsFor(
   ])]
 }
 
+/** A submit with nothing to send: only a transaction found mined now says that sending works again. */
+export function applyNothingToSend(report: SubmitReport, { minedNow, onChain }: { minedNow: boolean; onChain: boolean }): void {
+  report.sent = minedNow
+  report.idle = !minedNow
+  report.epochOnChain = onChain
+}
+
 /** Copies a send loop's outcome into the health report, keeping older-tx recovery reruns as pending failures. */
 export function applySendTallyToReport(
   report: SubmitReport,
@@ -760,8 +773,8 @@ export function shouldRecordSubmitHealth(input: {
 }
 
 /**
- * When a previous submit left `stuck_tx` open and a new epoch has no completed runs yet, recheck
- * that wallet's pending nonce read-only so the incident clears as soon as the transaction mines or drops.
+ * When a previous submit left `stuck_tx` open and this one has nothing to send (no completed run yet, or only held
+ * results), recheck that wallet's pending nonce read-only so the incident clears once the transaction mines or drops.
  */
 export async function recheckStuckSubmitOnIdle(input: {
   health: VerifierHealthV1 | null
@@ -775,6 +788,7 @@ export async function recheckStuckSubmitOnIdle(input: {
 }): Promise<void> {
   const previous = input.health?.submit
   if (previous?.kind !== 'stuck_tx') return
+  input.report.idle = true
   const readKeystore = input.readKeystoreAddress ?? keystoreAddress
   const readBuyer = input.readBuyerAddress ?? buyerIdentityAddress
   const stuckAuditor = previous.auditorAddress
@@ -813,7 +827,8 @@ function withSubmitHealth(
       recordSubmitCatch(report, error)
       throw error
     } finally {
-      if (recordsHealth) await recordSubmitHealth(evidenceDir, report)
+      // A manual submit that did nothing leaves `submit.at` alone: a newer one would hide a crash of the watch's submit.
+      if (recordsHealth && (!report.skipped || isVerifierWatchChild())) await recordSubmitHealth(evidenceDir, report)
     }
   }
 }

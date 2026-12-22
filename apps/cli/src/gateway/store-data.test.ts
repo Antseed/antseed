@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { hashApiKey } from './keys.js'
 import { MIGRATIONS } from './store-migrations.js'
-import { GatewayStore, MAX_USER_GROUPS, OTHER_USERS_GROUP } from './store.js'
+import { ALERT_DELIVERIES_KEPT, GatewayStore, MAX_USER_GROUPS, OTHER_USERS_GROUP } from './store.js'
 
 const NO_LIMITS = { daily: null, weekly: null, monthly: null, total: null }
 
@@ -446,7 +446,7 @@ test('reading one request never scans the whole ledger, with or without statisti
   }
 })
 
-test('migration v21 backfills non-verifier destination status without leaking verifier timestamps or errors', () => {
+test('migration v21 copies each destination\'s last delivery, and a verifier delivery after it stays separate', () => {
   const { dir, cleanup } = tempDir()
   try {
     mkdirSync(join(dir, 'gateway'), { recursive: true })
@@ -455,34 +455,42 @@ test('migration v21 backfills non-verifier destination status without leaking ve
     db.pragma('user_version = 20')
     db.prepare(`INSERT OR IGNORE INTO workspaces (id, name, buyer_identity, is_default, created_at)
       VALUES ('ws_default', 'Default', 'default', 1, 1)`).run()
-    const insertDest = db.prepare(`INSERT INTO alert_destinations
+    db.prepare(`INSERT INTO alert_destinations
       (id, workspace_id, kind, label, target, secret, events, enabled, created_at, last_sent_at, last_error)
-      VALUES (?, 'ws_default', 'webhook', ?, 'https://hooks.example.test', NULL, ?, 1, 1, ?, ?)`)
-    insertDest.run('dest_plain', 'Plain', '["balance"]', 100, 'HTTP 500 balance')
-    insertDest.run('dest_vonly', 'Verifier Only', '["verifier"]', 200, 'HTTP 502 verifier')
-    insertDest.run('dest_mixed', 'Mixed', '["balance","verifier"]', 300, 'HTTP 503 verifier')
-    const insertDel = db.prepare(`INSERT INTO alert_deliveries
-      (workspace_id, destination_id, event_id, event_type, summary, ok, error, at)
-      VALUES ('ws_default', ?, ?, ?, 's', ?, ?, ?)`)
-    insertDel.run('dest_vonly', 'e1', 'verifier.stopped', 0, 'HTTP 502 verifier', 200)
-    insertDel.run('dest_mixed', 'e2', 'balance.low', 1, null, 150)
-    insertDel.run('dest_mixed', 'e3', 'verifier.stopped', 0, 'HTTP 503 verifier', 300)
+      VALUES ('dest_plain', 'ws_default', 'webhook', 'Plain', 'https://hooks.example.test', NULL, '["balance"]', 1, 1, 100, 'HTTP 500 balance')`).run()
     db.close()
 
     const store = new GatewayStore(dir)
     try {
+      store.markAlertDestination('dest_plain', { ok: false, error: 'HTTP 502 verifier', verifier: true })
       const plain = store.getAlertDestination('dest_plain')!
+      assert.deepEqual([plain.lastSentAt, plain.lastError], [100, 'HTTP 502 verifier'])
       assert.deepEqual([plain.nonVerifierLastSentAt, plain.nonVerifierLastError], [100, 'HTTP 500 balance'])
-      const vonly = store.getAlertDestination('dest_vonly')!
-      assert.deepEqual([vonly.lastSentAt, vonly.lastError], [200, 'HTTP 502 verifier'])
-      assert.deepEqual([vonly.nonVerifierLastSentAt, vonly.nonVerifierLastError], [null, null])
-      const mixed = store.getAlertDestination('dest_mixed')!
-      assert.deepEqual([mixed.lastSentAt, mixed.lastError], [300, 'HTTP 503 verifier'])
-      assert.deepEqual([mixed.nonVerifierLastSentAt, mixed.nonVerifierLastError], [150, null])
     } finally {
       store.close()
     }
   } finally {
+    cleanup()
+  }
+})
+
+test('verifier and ordinary alert deliveries are kept apart, so neither pushes out the other\'s history', () => {
+  const { dir, cleanup } = tempDir()
+  const store = new GatewayStore(dir)
+  try {
+    const workspaceId = store.defaultWorkspace().id
+    const record = (eventType: string, summary: string) => store.recordAlertDelivery({
+      workspaceId, destinationId: 'dest', eventId: summary, eventType, summary, ok: true, error: null,
+    })
+    record('balance.low', 'ordinary')
+    record('verifier.gas_low', 'oldest verifier')
+    for (let i = 0; i < ALERT_DELIVERIES_KEPT; i += 1) record('verifier.gas_low', `verifier ${i}`)
+    assert.deepEqual(store.listAlertDeliveries(workspaceId, { includeVerifier: false }).map((row) => row.summary), ['ordinary'])
+    const all = store.listAlertDeliveries(workspaceId, { limit: 2 * ALERT_DELIVERIES_KEPT })
+    assert.equal(all.length, ALERT_DELIVERIES_KEPT + 1)
+    assert.ok(!all.some((row) => row.summary === 'oldest verifier'))
+  } finally {
+    store.close()
     cleanup()
   }
 })

@@ -17,7 +17,7 @@ import type { RunOptions, VerifierRoundOutcome } from './run.js'
 type Fakes = Record<string, (...args: never[]) => unknown>
 const FAKE_EXPORTS: Readonly<Record<string, readonly string[]>> = {
   'cli/payment-utils.js': ['createVerifierClient'],
-  'cli/commands/verifier/auditor-identity.js': ['resolveAuditorAddress'],
+  'cli/commands/verifier/auditor-identity.js': ['resolveAuditorAddress', 'resolveAuditorSigner'],
   'verifier/auditor-set.js': ['loadAuditorSetEvents'],
   'verifier/pending-confirmations.js': ['confirmationTargetsByModel', 'loadEpochAuditEvents', 'pendingConfirmations'],
   'verifier/same-check.js': ['attachFirstFlags'],
@@ -56,7 +56,7 @@ registerHooks({
 
 const { setAuditedModelsForTesting } = await import('../../../verifier/audited-models.js')
 const { registerVerifierRunCommand, runVerifierRound, updateRetryGiveUps } = await import('./run.js')
-const { isRpcError, readVerifierHealth, recordSubmitHealth } = await import('../../../verifier/health.js')
+const { isRpcError, readVerifierHealth, recordRunHealth, recordSubmitHealth } = await import('../../../verifier/health.js')
 const { unsentEpochRuns } = await import('../../../verifier/epoch-submission-record.js')
 const { checkVerifier } = await import('../../../gateway/alerts/verifier.js')
 const { registerVerifierSubmitCommand } = await import('./submit.js')
@@ -1796,6 +1796,86 @@ test('a submit with no run to send keeps an earlier submit\'s failure and balanc
   assert.deepEqual((await readVerifierHealth(scenario.evidenceDir))!.submit, health.submit)
 }))
 
+test('a submit whose results are all held rechecks a stuck transaction before it reports it gone', async () => withScenario(async (scenario) => {
+  scenario.clientAvailable = true
+  scenario.snapshots = [snapshot([seller('aa'.repeat(20), ['model-a'])])]
+  scenario.questionSets = new Set(['model-a'])
+  scenario.firstResult = closeCallResult
+  await scenario.run()
+  assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state, 'open', 'held: its window is still open')
+
+  let pendingTransactions: number | null = 1
+  const { loadConfig } = fakeHolder.laneFakes
+  fakeHolder.laneFakes['loadConfig'] = async () => loadConfig!()
+  fakeHolder.laneFakes['resolveAuditorSigner'] = async () => ({ wallet: {}, address: AUDITOR, source: 'flag' })
+  fakeHolder.laneFakes['createVerifierClient'] = () => ({
+    provider: {
+      getBlock: async () => null,
+      getBalance: async () => 10n ** 18n,
+      getNetwork: async () => ({ chainId: 31_337n }),
+      getTransactionCount: async (_address: string, block: string) => {
+        if (pendingTransactions === null) throw new Error('RPC down')
+        return block === 'pending' ? 5 + pendingTransactions : 5
+      },
+    },
+    contractAddress: `0x${'22'.repeat(20)}`,
+    deploymentBlock: 0,
+    currentEpochWindow: async () => ({ epoch: BigInt(EPOCH), startedAt: scenario.window.startedAt, endsAt: scenario.window.endsAt }),
+    approvedAuditor: async () => true,
+    creditLimits: async () => ({ perModel: 1n, perAuditor: 1n }),
+    auditCredits: async () => ({ auditor: 0n }),
+    agentOwner: async () => AUDITOR,
+    firstBlockAtOrAfter: async () => 0,
+    queryModelAudits: async () => [],
+  })
+  fakeHolder.laneFakes['loadAuditorSetEvents'] = async () => []
+  fakeHolder.laneFakes['loadEpochAuditEvents'] = async () => []
+  const submit = async ({ locked = false } = {}) => {
+    // A submit keeps its lock until its process exits.
+    if (!locked) await rm(join(scenario.evidenceDir, '.submit.lock'), { recursive: true, force: true })
+    const program = new Command().exitOverride().option('--data-dir <path>').option('--config <path>')
+    registerVerifierSubmitCommand(program.command('verifier'))
+    await program.parseAsync(['--data-dir', scenario.dir, '--config', join(scenario.dir, 'config.json'), 'verifier', 'submit', '--yes', '--no-publish-ipfs', '--skip-version-check'], { from: 'user' })
+    const { kind, consecutiveStuckTicks } = (await readVerifierHealth(scenario.evidenceDir))!.submit!
+    return [kind, consecutiveStuckTicks]
+  }
+  await recordSubmitHealth(scenario.evidenceDir, { errors: [], auditorAddress: AUDITOR, pendingTxCount: 1 })
+  assert.deepEqual(await submit(), ['stuck_tx', 2], 'still pending')
+
+  // Beside a submit that holds the lock, a manual one does nothing, and leaves the record's time alone.
+  const { at } = (await readVerifierHealth(scenario.evidenceDir))!.submit!
+  await submit({ locked: true })
+  assert.equal((await readVerifierHealth(scenario.evidenceDir))!.submit!.at, at)
+
+  pendingTransactions = null
+  assert.deepEqual(await submit(), ['stuck_tx', 2], 'unreadable')
+  pendingTransactions = 0
+  assert.deepEqual(await submit(), ['ok', 0])
+}))
+
+test('a run that found the deposit sufficient ends an earlier shortfall', async () => withScenario(async (scenario) => {
+  scenario.assigned = true
+  scenario.snapshots = [snapshot([seller('aa'.repeat(20), ['model-a'])])]
+  scenario.questionSets = new Set(['model-a'])
+  await recordRunHealth(scenario.evidenceDir, { failedModels: new Map(), depositShortfall: '$2.00 needed' })
+  const shortfall = async () => (await readVerifierHealth(scenario.evidenceDir))!.run!.depositShortfall
+  const verdict = computeKbfVerdict({ selfHamming: 30, selfTotal: 300, minCoverage: 0.5, minDiffCoverage: 0.8, targetMatchVector: Array.from({ length: 100 }, () => 1) })
+  scenario.firstResult = (model, peerId) => ({
+    ...closeCallResult(model, peerId), status: verdict.verdict, stats: { ...verdict.stats, selfCoverage: 1 }, correctProbeCount: 100, incorrectProbeCount: 0, correctRate: 1,
+  })
+  let duringAudit: string | null | undefined
+  scenario.audit = async () => { duringAudit = await shortfall() }
+  await scenario.run({ confirm: true })
+  assert.equal(duringAudit, null, 'checked before the first audit')
+
+  // The same epoch again: every seller is finished, so no deposit is read.
+  await recordRunHealth(scenario.evidenceDir, { failedModels: new Map(), depositShortfall: '$2.00 needed' })
+  scenario.log.length = 0
+  await scenario.run({ confirm: true })
+  assert.deepEqual(scenario.log.filter((line) => line.startsWith('audit')), [], 'nothing left')
+  assert.equal(await shortfall(), '$2.00 needed')
+}))
+
 test('a run of watch --no-submit reports the previous epoch\'s unsubmitted results, once', async () => withScenario(async (scenario) => {
   scenario.assigned = true
   scenario.snapshots = [snapshot([seller('aa'.repeat(20), ['model-a'])])]
@@ -1815,7 +1895,9 @@ test('a run of watch --no-submit reports the previous epoch\'s unsubmitted resul
     await scenario.run({ confirm: true })
     assert.equal(await lost(), null, 'a watch that submits leaves it to its submit step')
     process.env['ANTSEED_VERIFIER_WATCH'] = 'no-submit'
-    await scenario.run({ confirm: true })
+    // Also when the auditor was removed since, so the run itself stops.
+    scenario.approved = async () => false
+    await assert.rejects(scenario.run({ confirm: true }))
     assert.equal((await lost())?.epoch, lostEpoch)
   } finally {
     if (previous === undefined) delete process.env['ANTSEED_VERIFIER_WATCH']

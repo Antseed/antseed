@@ -3,7 +3,10 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
-import { epochHealth, readVerifierHealth, recordSubmitHealth, updateVerifierHealth, type VerifierHealthV1 } from '../../verifier/health.js'
+import {
+  ChainUnreadableError, epochHealth, readVerifierHealth, recordDepositSufficient, recordRunHealth, recordSubmitHealth, updateVerifierHealth, type VerifierHealthV1,
+} from '../../verifier/health.js'
+import { PreRunError } from '../../verifier/pre-run-checks.js'
 import type { SpendFeedState } from '../spend-feed.js'
 import { GatewayStore, type AlertDestinationRecord, type AlertEventGroup } from '../store.js'
 import type { AlertTransport } from './channels.js'
@@ -658,4 +661,43 @@ test('verifier: a confirmation whose turn passed is no recovery, even when the s
   now += 1_800_000
   await scan(null)
   assert.deepEqual(await tick(), ['verifier.deadline_ok'])
+})
+
+test('verifier: a confirmation turn that passed on the chain is no recovery when an RPC behind the chain reported its countdown', async () => {
+  const chainNow = Math.floor(now / 1_000)
+  const window = { epoch: '7', endsAt: chainNow + 100 * 3_600 }
+  const scan = (minConfirmationRemainingSec: number | null, confirmationChainNow: number) => updateVerifierHealth(dir, (current) => ({
+    epoch: epochHealth(current.epoch, { ...window, minConfirmationRemainingSec, confirmationCheckedAt: now, confirmationChainNow }),
+  }), now)
+  alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
+  destination(['verifier'])
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return types() }
+
+  // The turn ends 600 s from now, but the block read is 10 s old, so 610 s seem left.
+  await scan(610, chainNow - 10)
+  assert.deepEqual(await tick(), ['verifier.deadline_risk'])
+  // 603 s later the chain is past the end of the turn, which belongs to another auditor now.
+  now += 603_000
+  await scan(null, chainNow + 602)
+  assert.deepEqual(await tick(), [], 'the turn passed unanswered')
+  assert.equal(store.getAlertIncident(workspaceId(), 'verifier.deadline_risk:7'), null)
+})
+
+test('verifier: a deposit shortfall ends only once a run found the deposit sufficient, not with a run that had nothing to audit', async () => {
+  const none = () => ({ failedModels: new Map<string, string>(), depositShortfall: null })
+  alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
+  destination(['verifier'])
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return types() }
+
+  await recordRunHealth(dir, { ...none(), error: new PreRunError({ problems: ['deposit: $2.00 needed'], depositShortfall: '$2.00 needed', chainUnreadable: false }) }, now)
+  assert.deepEqual(await tick(), ['verifier.deposit_shortfall'])
+  await recordRunHealth(dir, none(), now)
+  assert.deepEqual(await tick(), [], 'nothing to audit')
+  // An RPC failure in between does not make the next idle run a recovery either.
+  await recordRunHealth(dir, { ...none(), error: new ChainUnreadableError('no chain') }, now)
+  await recordRunHealth(dir, none(), now)
+  assert.deepEqual(await tick(), [])
+  await recordDepositSufficient(dir)
+  await recordRunHealth(dir, none(), now)
+  assert.deepEqual(await tick(), ['verifier.deposit_ok'])
 })

@@ -505,27 +505,6 @@ export const MIGRATIONS: readonly string[] = [
   `
   ALTER TABLE alert_destinations ADD COLUMN non_verifier_last_sent_at INTEGER;
   ALTER TABLE alert_destinations ADD COLUMN non_verifier_last_error TEXT;
-  UPDATE alert_destinations
-  SET
-    non_verifier_last_sent_at = CASE
-      WHEN EXISTS (SELECT 1 FROM alert_deliveries d WHERE d.destination_id = alert_destinations.id AND d.event_type LIKE 'verifier.%')
-        OR events LIKE '%"verifier"%'
-      THEN (
-        SELECT MAX(at) FROM alert_deliveries d
-        WHERE d.destination_id = alert_destinations.id AND d.event_type NOT LIKE 'verifier.%' AND d.ok = 1
-      )
-      ELSE last_sent_at
-    END,
-    non_verifier_last_error = CASE
-      WHEN EXISTS (SELECT 1 FROM alert_deliveries d WHERE d.destination_id = alert_destinations.id AND d.event_type LIKE 'verifier.%')
-        OR events LIKE '%"verifier"%'
-      THEN (
-        SELECT CASE WHEN d.ok = 1 THEN NULL ELSE d.error END
-        FROM alert_deliveries d
-        WHERE d.destination_id = alert_destinations.id AND d.event_type NOT LIKE 'verifier.%'
-        ORDER BY d.id DESC LIMIT 1
-      )
-      ELSE last_error
-    END;
+  UPDATE alert_destinations SET non_verifier_last_sent_at = last_sent_at, non_verifier_last_error = last_error;
   `,
 ]

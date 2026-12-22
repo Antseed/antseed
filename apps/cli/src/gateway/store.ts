@@ -2710,10 +2710,11 @@ export class GatewayStore {
       INSERT INTO alert_deliveries (workspace_id, destination_id, event_id, event_type, summary, ok, error, at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `).run(input.workspaceId, input.destinationId, input.eventId, input.eventType, input.summary, input.ok ? 1 : 0, input.error, this._now())
-    // Only the latest deliveries are kept per workspace.
+    // Only the latest deliveries are kept per workspace; the verifier's never push out those a workspace admin sees.
+    const kind = `event_type ${input.eventType.startsWith('verifier.') ? '' : 'NOT '}LIKE 'verifier.%'`
     this._stmt(`
-      DELETE FROM alert_deliveries WHERE workspace_id = ? AND id NOT IN (
-        SELECT id FROM alert_deliveries WHERE workspace_id = ? ORDER BY id DESC LIMIT ?
+      DELETE FROM alert_deliveries WHERE workspace_id = ? AND ${kind} AND id NOT IN (
+        SELECT id FROM alert_deliveries WHERE workspace_id = ? AND ${kind} ORDER BY id DESC LIMIT ?
       )
     `).run(input.workspaceId, input.workspaceId, ALERT_DELIVERIES_KEPT)
   }

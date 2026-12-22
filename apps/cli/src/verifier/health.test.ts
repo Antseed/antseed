@@ -8,8 +8,8 @@ import { acquirePidFileLock, LockHeldError } from './atomic-files.js'
 import { readVerifierStatus, writeVerifierRunManifest, writeVerifierStatus, type VerifierRunManifestV1, type VerifierStatusV1 } from './audit-artifacts.js'
 import {
   addModelAuditProblems, ChainUnreadableError, clearSubmittedModels, epochHealth, healthMessage, isAuditorCausedUndecided, isRpcError, minConfirmationDeadlineSeconds,
-  readVerifierHealth, readVerifierHealthFile, recordFailedRunStatus, recordRunHealth, recordStepExit, recordSubmitHealth, recordWatchProgress,
-  runAuditProblems, updateVerifierHealth, verifierHealthPath, verifierRunLockPath, type RunAuditProblems,
+  readVerifierHealth, readVerifierHealthFile, recordDepositSufficient, recordFailedRunStatus, recordRunHealth, recordStepExit, recordSubmitHealth, recordWatchProgress,
+  updateVerifierHealth, verifierHealthPath, verifierRunLockPath, type RunAuditProblems,
 } from './health.js'
 import { recordSubmittedRuns } from './epoch-submission-record.js'
 import { ReferenceEndpointError } from './model-reference.js'
@@ -137,6 +137,7 @@ test('runs: shortfall, repeated RPC errors, other failures and recovery', async 
   assert.deepEqual((await run()).failedModels, ['model-a', 'model-b'])
   assert.equal((await run()).message, 'model-a: no bank (and 1 more model(s))')
 
+  await recordDepositSufficient(dir)
   await recordRunHealth(dir, NONE)
   assert.deepEqual([(await run()).ok, (await run()).message], [true, null])
 })
@@ -156,11 +157,12 @@ test('only what the operator can fix fails a run: not a seller\'s own failure, n
   const failure = (agentId: string | null, code: string, reason: string, extra = {}) => ({
     agentId, reason, outcomeReason: { code, summary: reason, ...extra } as never,
   })
-  const problems = runAuditProblems([
+  const problems: RunAuditProblems = { failedModels: new Map(), depositShortfall: null }
+  for (const outcome of [
     { model: 'seller-down', results: [], failures: [failure('1', 'request_timeout', 'timed out')] },
     { model: 'unsold', results: [], failures: [failure(null, 'audit_failed', 'no peers advertise it')] },
     { model: 'ours', results: [], failures: [failure('1', 'policy_rejected', 'refused by our policy')] },
-  ])
+  ]) addModelAuditProblems(problems, outcome)
   assert.deepEqual([...problems.failedModels], [['ours', 'refused by our policy']])
   assert.equal(problems.depositShortfall, null)
 })
@@ -302,7 +304,7 @@ test('lost results are settled once this epoch\'s are sent, and kept until the e
 
 test('what is known of an epoch is kept within it and dropped with it', () => {
   const first = epochHealth(undefined, { epoch: '7', endsAt: 100, minConfirmationRemainingSec: 60 }, 1_000)
-  assert.deepEqual(first, { epoch: '7', endsAt: 100, unsubmittedModels: [], minConfirmationRemainingSec: 60, confirmationCheckedAt: 1_000 })
+  assert.deepEqual(first, { epoch: '7', endsAt: 100, unsubmittedModels: [], minConfirmationRemainingSec: 60, confirmationCheckedAt: 1_000, confirmationEndsAt: 61 })
   const submitted = epochHealth(first, { epoch: '7', endsAt: 100, unsubmittedModels: ['model-a'] }, 2_000)
   assert.deepEqual(submitted, { ...first, unsubmittedModels: ['model-a'] })
   assert.deepEqual(epochHealth(submitted, { epoch: '8', endsAt: 200 }, 3_000),

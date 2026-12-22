@@ -11,7 +11,7 @@ import type { ModelAuditedEvent } from '@antseed/node/payments'
 import { epochHealth, readVerifierHealth, recordSubmitHealth, updateVerifierHealth, type SubmitReport } from '../../../verifier/health.js'
 import { checkVerifier } from '../../../gateway/alerts/verifier.js'
 import {
-  applySendTallyToReport, earlierAttemptToCheck, everythingOnChain, ownEpochSubmissions,
+  applyNothingToSend, applySendTallyToReport, earlierAttemptToCheck, everythingOnChain, ownEpochSubmissions,
   readLiveConfirmationDeadline, readSubmitGasTelemetry, recheckStuckSubmitOnIdle, recordSubmitCatch,
   sameSellerResults, sendModelAudits, shouldRecordSubmitHealth, standingSubmissions, SubmissionCancelledError, unsubmittedModelsFor, withLedgerKey,
   type SendLoopDeps,
@@ -734,5 +734,41 @@ test('idle submit ticks recheck a known stuck transaction and clear it once the 
     )
   } finally {
     await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a submit with nothing to send ends no gas, stuck or failed alert, also when this epoch is on-chain already', async () => {
+  const auditor = '0x00000000000000000000000000000000000000Aa'
+  const enoughEth = 1_500_000_000_000_000n
+  const nothingToSend = (minedNow: boolean, ethBalanceWei = enoughEth): SubmitReport => {
+    const report: SubmitReport = { errors: [], auditorAddress: auditor, ethBalanceWei, unsubmittedModels: [] }
+    applyNothingToSend(report, { minedNow, onChain: true })
+    return report
+  }
+  const gasOut = { stage: 'transaction' as const, error: new Error('insufficient funds for gas * price + value') }
+  const cases: Array<[string, SubmitReport, string]> = [
+    ['gas_out', { errors: [gasOut] }, 'verifier.gas_ok'],
+    ['stuck_tx', { errors: [], pendingTxCount: 1 }, 'verifier.submit_ok'],
+    ['failed', { errors: [{ stage: 'publish', error: new Error('Pinata is down') }] }, 'verifier.submit_ok'],
+  ]
+  for (const [kind, before, recovery] of cases) {
+    const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-nothing-'))
+    try {
+      const after = async (report: SubmitReport) => {
+        const health = await readVerifierHealth(dir)
+        if (report.idle) await recheckStuckSubmitOnIdle({ health, report, config: undefined, dataDir: dir, checkPending: async () => 1 })
+        await recordSubmitHealth(dir, report)
+        const now = (await readVerifierHealth(dir))!
+        return [now.submit!.kind, checkVerifier({ health: now, watchAlive: true }, Date.now()).recovered.some((entry) => entry.type === recovery)]
+      }
+      await recordSubmitHealth(dir, { ...before, auditorAddress: auditor, ethBalanceWei: enoughEth })
+      assert.deepEqual(await after(nothingToSend(false)), [kind, false], `${kind} stands`)
+      assert.deepEqual(await after(nothingToSend(true)), ['ok', true], `${kind} ends once a transaction is found mined`)
+      if (kind !== 'gas_out') continue
+      await recordSubmitHealth(dir, { ...before, auditorAddress: auditor, ethBalanceWei: enoughEth })
+      assert.deepEqual(await after(nothingToSend(false, 2n * enoughEth)), ['ok', true], 'gas_out ends with a top-up')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   }
 })

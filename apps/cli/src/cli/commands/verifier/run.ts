@@ -135,7 +135,7 @@ import {
   type EpochState,
 } from '../../../verifier/epoch-plan.js'
 import {
-  addModelAuditProblems, ChainUnreadableError, createWatchProgressReporter, epochHealth, healthMessage, isAuditorCausedUndecided, isRpcError, isVerifierWatchChild, lostEpochNoticeExpired, minConfirmationDeadlineSeconds, recordFailedRunStatus, recordRunHealth, updateVerifierHealth, VERIFIER_WATCH_ENV, verifierEvidenceDir, verifierRunLockPath, warnUnsentPreviousEpoch,
+  addModelAuditProblems, ChainUnreadableError, createWatchProgressReporter, epochHealth, healthMessage, isAuditorCausedUndecided, isRpcError, isVerifierWatchChild, lostEpochNoticeExpired, minConfirmationDeadlineSeconds, recordDepositSufficient, recordFailedRunStatus, recordRunHealth, updateVerifierHealth, VERIFIER_WATCH_ENV, verifierEvidenceDir, verifierRunLockPath, warnUnsentPreviousEpoch,
   type RunAuditProblems,
 } from '../../../verifier/health.js'
 import { getGlobalOptions } from '../types.js'
@@ -945,6 +945,13 @@ export async function runVerifierRound(
         return resolved.window
       }
       const epochWindow = await resolveEpoch()
+      const evidenceDir = verifierEvidenceDir(config.verifier, globalOptions.dataDir)
+      const recordHealth = shouldRecordRunHealth({ ...options, modelValue, fromWatch: isVerifierWatchChild() })
+      // With `watch --no-submit` no submit step reports the epoch before. Before anything below can stop the run, such as
+      // the auditor's removal: the next epoch looks back at this one only.
+      if (recordHealth && epochWindow.source === 'onchain' && process.env[VERIFIER_WATCH_ENV] === 'no-submit') {
+        await warnUnsentPreviousEpoch(evidenceDir, BigInt(epochWindow.epoch), (line) => console.warn(chalk.yellow(line)))
+      }
       const clock = chainClock(config)
       let assignedModels: string[] | null = null
       let approvedAuditors: string[] | undefined
@@ -981,7 +988,6 @@ export async function runVerifierRound(
       }
       const selectedPeerId = options.peer ? normalizeVerifierPeerId(options.peer) : null
       const banksDir = config.verifier?.banksDir ?? join(globalOptions.dataDir, 'verifier', 'banks')
-      const evidenceDir = verifierEvidenceDir(config.verifier, globalOptions.dataDir)
       const requestedResumeManifest = options.resumeRun
         ? await readVerifierRunManifest(evidenceDir, options.resumeRun)
         : null
@@ -1048,7 +1054,6 @@ export async function runVerifierRound(
       // are audited here too, as the same model, on this auditor's own probes.
       const configuredModels = configuredVerifierModels(config.verifier)
       const confirmationModels = assignedModels ? configuredModels : requestedModels
-      const recordHealth = shouldRecordRunHealth({ ...options, modelValue, fromWatch: isVerifierWatchChild() })
       const scanNow = requestedResumeManifest || options.confirm === false
         ? null
         : { nowSec: await clock(), observedAt: Date.now() }
@@ -1062,20 +1067,14 @@ export async function runVerifierRound(
           models: confirmationModels,
         })
       if (recordHealth && epochWindow.source === 'onchain') {
-        // When watch runs with `--no-submit`, `submit` never runs to check rollover; report any
-        // missed previous epoch here and clear stale rollover notices once a newer epoch passes.
-        const watchNoSubmit = process.env[VERIFIER_WATCH_ENV] === 'no-submit'
-        const unsentPreviousEpoch = watchNoSubmit && /^\d+$/.test(epochWindow.epoch)
-          ? await warnUnsentPreviousEpoch(evidenceDir, BigInt(epochWindow.epoch), (line) => console.warn(chalk.yellow(line)))
-          : null
         await updateVerifierHealth(evidenceDir, (current) => {
           const lost = current.submit?.unsentPreviousEpoch
-          const clearExpiredLost = !unsentPreviousEpoch && lost != null && lostEpochNoticeExpired(lost.epoch, epochWindow.epoch)
+          const clearExpiredLost = lost != null && lostEpochNoticeExpired(lost.epoch, epochWindow.epoch)
           return {
             epoch: epochHealth(current.epoch, {
               epoch: epochWindow.epoch,
               endsAt: epochWindow.endsAt,
-              ...(options.confirm !== false ? { minConfirmationRemainingSec, confirmationCheckedAt } : {}),
+              ...(options.confirm !== false ? { minConfirmationRemainingSec, confirmationCheckedAt, confirmationChainNow: scanNow?.nowSec } : {}),
             }, confirmationCheckedAt),
             ...(clearExpiredLost && current.submit ? { submit: { ...current.submit, unsentPreviousEpoch: null } } : {}),
           }
@@ -1709,7 +1708,7 @@ export async function runVerifierRound(
           if (!options.ignorePreRunChecks) throw new PreRunError(preRun)
           console.log(chalk.yellow(`Ignoring ${preRun.problems.length} pre-run problem(s) (--ignore-pre-run-checks):`))
           for (const problem of preRun.problems) console.log(chalk.yellow(`  - ${problem}`))
-        }
+        } else if (recordHealth && preparedModels.some((entry) => entry.targets.length > 0)) await recordDepositSufficient(evidenceDir)
         status = {
           version: 1,
           kind: 'antseed-verifier-status',
