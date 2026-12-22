@@ -495,6 +495,72 @@ test('evidence for a seller comes from its newest settled check under any identi
   service.close();
 });
 
+test('a rejection overtaken by another identity\'s newer pass is checked again by its own identity', async () => {
+  for (const [rejected, passing] of [[undefined, 'team-a'], ['team-a', undefined]] as const) {
+    let now = 100;
+    let runs = 0;
+    const service = new TeeVerification(strict, () => now);
+    const recheck = (outcome: VerifyOutcome) => service.verify(peer, strict, async () => { runs += 1; return outcome; }, false, rejected);
+    await service.verify(peer, strict, failAttestation, false, rejected);
+    now += 1_000;
+    await service.verify(peer, strict, async () => ({ ...pass, channelBinding: 'a'.repeat(64) }), false, passing);
+    now += 1_000;
+    const recovered = await recheck({ ...pass, channelBinding: 'b'.repeat(64) });
+    assert.deepEqual([recovered.ok, recovered.channelBinding, runs], [true, 'b'.repeat(64), 1], 'its own proof, not the other identity\'s');
+    assert.equal((await recheck(pass)).ok, true);
+    assert.equal(runs, 1, 'and that one is reused');
+    service.close();
+  }
+});
+
+test('a seller that keeps failing one identity while it passes another keeps its backoff', async () => {
+  let now = 100;
+  let runs = 0;
+  const service = new TeeVerification(strict, () => now, () => 0.5);
+  const failing = () => service.verify(peer, strict, async () => { runs += 1; return failAttestation(); }, false, 'team-a');
+  const requestBoth = async (): Promise<void> => {
+    for (let request = 0; request < 5; request += 1) {
+      now += 1_000;
+      assert.equal((await service.verify(peer, strict, async () => pass, false, 'team-b')).ok, true);
+      now += 1_000;
+      assert.equal((await failing()).ok, false);
+    }
+  };
+  await failing();
+  await requestBoth();
+  assert.equal(runs, 2, 'one early recheck, then its backoff stands');
+  now += 2 * TEE_MAX_AGE_MS;
+  await requestBoth();
+  assert.equal(runs, 3, 'the next one only when that is over');
+  service.close();
+});
+
+test('evidence shows a peer only a named identity checked, and a busy forced recheck keeps a rejection', async () => {
+  let now = 100;
+  const service = new TeeVerification(strict, () => now);
+  const read = () => service.snapshot([peer]).evidence.map(({ sellerNodeVerified, checkedAt }) => [sellerNodeVerified, checkedAt]);
+  await service.verify(peer, strict, async () => pass, false, 'team-a');
+  assert.deepEqual(read(), [[true, 100]]);
+  now = 200;
+  await service.verifyForDisplay(peer, async () => pass);
+  now = 300;
+  await service.verify(peer, strict, failAttestation, false, 'team-b');
+  assert.deepEqual(read(), [[false, 300]]);
+
+  const finishers: Array<(outcome: VerifyOutcome) => void> = [];
+  const pending = Array.from({ length: 8 }, (_, index) => service.verify({ ...peer, peerId: String(index) }, strict,
+    () => new Promise<VerifyOutcome>((resolve) => finishers.push(resolve))));
+  await Promise.resolve();
+  for (const identity of [undefined, 'team-b']) {
+    assert.equal((await service.verify(peer, strict, async () => pass, true, identity)).code, 'busy');
+    assert.deepEqual(read(), [[false, 300]], `after a busy forced recheck of ${identity ?? 'the default identity'}`);
+    assert.equal(service.teeFailure(peer), 'Display failure');
+  }
+  finishers.forEach((finish) => finish(pass));
+  await Promise.all(pending);
+  service.close();
+});
+
 test('a forced recheck replaces a pending check, keeps the rejection, and is shared', async () => {
   let now = 100;
   const service = new TeeVerification(strict, () => now);

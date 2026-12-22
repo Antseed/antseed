@@ -5,7 +5,7 @@ import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type VerifyOutcome } from '../plugins/verifier.js'
 
 type Peer = { peerId: string; capabilities?: string[] }
-type Entry = { outcome?: Omit<VerifyOutcome, 'ok'>; checkedAt: number; failures?: number; expiresAt?: number; rejection?: Entry }
+type Entry = { outcome?: Omit<VerifyOutcome, 'ok'>; checkedAt: number; failures?: number; expiresAt?: number; rejection?: Entry; rechecked?: boolean }
 
 /** The entry's last definitive verdict: its own, or the rejection a transient result could not replace. */
 function settledEntry(entry: Entry | undefined): Entry | undefined {
@@ -75,28 +75,30 @@ export class TeeVerification {
     const allow = (outcome: Omit<VerifyOutcome, 'ok'>): VerifyOutcome => ({
       ...outcome, ok: !policy.require || (requireSellerNode ? outcome.sellerNodeVerified === true : outcome.verified),
     })
-    let entry = previous?.state.data
-    const priorFailures = entry?.failures
+    const entry = previous?.state.data
+    const isPass = (verdict: Entry | undefined): boolean =>
+      (chosen === TEE_VERIFIER_ID ? verdict?.outcome?.sellerNodeVerified : verdict?.outcome?.verified) === true
     const settled = settledEntry(entry)
-    const rejection = settled?.outcome?.sellerNodeVerified ? undefined : settled
+    const rejection = isPass(settled) ? undefined : settled
     // A forced recheck (e.g. after a reconnect) retires a prior pass at once, so a timeout or
     // busy error cannot leave stale proof in teeProvenScope/snapshot. It also replaces a pending
     // check, unless that one was forced too. A prior rejection stands until a check settles.
     if (force && previous && entry !== undefined && (!rejection || (pending && previous.meta?.forced !== true))) {
       cache.remove(previous)
       if (rejection) this.queries.setQueryData<Entry>(queryKey, entry)
-      else entry = undefined
       previous = cache.find<Entry>({ queryKey, exact: true })
       pending = false
     }
-    // A pass that a newer failure (another identity's check) has overtaken is
-    // not reused: the seller is checked again before it counts.
-    const overtaken = entry?.outcome?.verified === true
+    // A verdict that a newer opposite one (another identity's check) has overtaken is not
+    // reused: this identity checks the seller again itself. If a rejection's early recheck
+    // is rejected too, its backoff stands, so a seller that keeps failing is not checked on every request.
+    const overtaken = settled !== undefined
       && cache.findAll({ queryKey: [peer.peerId, chosen ?? '', fingerprint] }).some((other) => {
         const verdict = settledEntry(other.state.data as Entry | undefined)
-        return Boolean(verdict?.outcome && !verdict.outcome.verified && verdict.checkedAt > entry.checkedAt)
+        return verdict !== undefined && isPass(verdict) !== isPass(settled) && verdict.checkedAt > settled.checkedAt
       })
-    if (!pending && !force && !overtaken && entry?.outcome && !entry.outcome.transient && this.cacheExpiry(entry, maxAgeMs) > this.now()) return allow(entry.outcome)
+    const reusable = !overtaken || rejection?.rechecked === true
+    if (!pending && !force && reusable && entry?.outcome && !entry.outcome.transient && this.cacheExpiry(entry, maxAgeMs) > this.now()) return allow(entry.outcome)
     if (!pending && this.activeChecks >= 8) {
       return { ok: !policy.require, verified: false, transient: true, code: 'busy', reason: 'Verification busy; retry shortly' }
     }
@@ -111,14 +113,15 @@ export class TeeVerification {
         this.activeChecks += 1
         try {
           const { ok: _allowed, ...outcome } = await Promise.resolve().then(run)
-          if (outcome.transient) return { checkedAt, outcome, failures: priorFailures, rejection }
-          if (chosen !== TEE_VERIFIER_ID || outcome.verified === true) return { checkedAt, outcome }
-          const failures = (priorFailures ?? 0) + 1
+          if (outcome.transient) return { checkedAt, outcome, failures: entry?.failures, rejection }
+          const rechecked = rejection !== undefined && overtaken
+          if (chosen !== TEE_VERIFIER_ID || outcome.verified === true) return { checkedAt, outcome, rechecked }
+          const failures = (entry?.failures ?? 0) + 1
           const jitter = failures === 1 ? 1 : 1 + (this.random() - 0.5) * 0.4
           const delay = Math.round(Math.min(TEE_MAX_AGE_MS * 2 ** (failures - 1) * jitter, TEE_FAILURE_MAX_RETRY_DELAY_MS))
-          return { checkedAt, outcome, failures, expiresAt: checkedAt + delay }
+          return { checkedAt, outcome, failures, expiresAt: checkedAt + delay, rechecked }
         } catch (error: unknown) {
-          return { checkedAt, failures: priorFailures, rejection, outcome: {
+          return { checkedAt, failures: entry?.failures, rejection, outcome: {
             verified: false, transient: true, reason: error instanceof Error ? error.message : 'Verification unavailable',
           } }
         } finally {
@@ -214,13 +217,12 @@ export class TeeVerification {
       if (!parseVerifierCapabilities(peer.capabilities).supported.includes(TEE_VERIFIER_ID)) continue
       const fingerprint = verifierSupportFingerprint(peer.capabilities)
       const query = this.queries.getQueryCache().find<Entry>({ queryKey: [peer.peerId, TEE_VERIFIER_ID, fingerprint], exact: true })
-      if (!query) continue
-      const checking = query.state.fetchStatus === 'fetching'
-      const entry = checking ? { checkedAt: Number(query.meta?.checkedAt) } : query.state.data
-      if (!entry) continue
+      const checking = query?.state.fetchStatus === 'fetching'
+      const entry: Entry | undefined = checking ? { checkedAt: Number(query?.meta?.checkedAt) } : query?.state.data
       // As in teeProvenScope, a newer verdict under any buyer identity supersedes this one.
       const newest = checking ? null : this.newestSettledCheck(peer)
-      const latest: Entry = newest && newest.checkedAt > entry.checkedAt ? newest : entry
+      const latest = newest && (!entry || newest.checkedAt > entry.checkedAt) ? newest : entry
+      if (!latest) continue
       const { outcome } = latest
       evidence.push({
         peerId: peer.peerId, verifierId: TEE_VERIFIER_ID, verifierVersion: outcome?.version,
