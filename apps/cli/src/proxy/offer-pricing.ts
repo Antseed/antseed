@@ -35,13 +35,12 @@ export function hasTokenPrices<T extends Partial<ServiceTokenPricing>>(offer: T)
 /**
  * Reads the prices each offer bills a request at (the offer itself when it has no tiers), by the buyer's own
  * estimate of the input tokens in the body sent for its service: made once per service, when an offer has tiers.
- * A caller that already holds that body passes it.
  */
-export function requestPricer(routedBody: (serviceId: string) => Uint8Array) {
+export function requestPricer() {
   const estimates = new Map<string, number>()
-  return <T extends Partial<ServiceTokenPricing> & { serviceId: string }>(offer: T, body?: Uint8Array): T | ReturnType<typeof selectPricingLevel> => {
+  return <T extends Partial<ServiceTokenPricing> & { serviceId: string }>(offer: T, routedBody: Uint8Array): T | ReturnType<typeof selectPricingLevel> => {
     if (!hasTokenPrices(offer) || !offer.contextTiers) return offer
-    const inputTokens = estimates.get(offer.serviceId) ?? estimateRequestPromptTokens(body ?? routedBody(offer.serviceId))
+    const inputTokens = estimates.get(offer.serviceId) ?? estimateRequestPromptTokens(routedBody)
     estimates.set(offer.serviceId, inputTokens)
     return selectPricingLevel(offer, inputTokens)
   }

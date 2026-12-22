@@ -2188,7 +2188,7 @@ export class BuyerProxy {
       }
       return cached
     }
-    const pricesOf = requestPricer((serviceId) => routedRequestFor(serviceId).body)
+    const pricesOf = requestPricer()
     for (const peer of modelPeers) {
       const plan = modelPlans.get(peer.peerId)
         ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, preferFreeRoutes: freeOnlyPlan, requiredParameters })
@@ -2222,7 +2222,7 @@ export class BuyerProxy {
       const nativeBillingReason = freeOnlyPlan
         ? this._nativeBillingExclusion(peer, policyRequest, plan.selection?.requiresTransform === true)
         : null
-      const prices = pricesOf(offer)
+      const prices = pricesOf(offer, requestForPolicy.body)
       routeCandidates.push({
         offer,
         peer,

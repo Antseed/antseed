@@ -419,3 +419,21 @@ test('candidates are collected without keeping a copy of the request for every s
   const grownMiB = (held.at(-1)! - held[0]!) / 1024 / 1024
   assert.ok(grownMiB < 4, `holds ${grownMiB.toFixed(1)} MiB more after ${ids.length} services`)
 })
+
+test('an offer the request excludes does not mark down one it allows for having no cached price', () => {
+  const base = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+  const seller = (id: string, provider: string, prices: object) => ({
+    ...peer, peerId: id.repeat(40), providers: [provider],
+    providerPricing: { [provider]: { defaults: base, services: { 'model-a': { ...base, ...prices } } } },
+    providerServiceApiProtocols: { [provider]: { services: { 'model-a': ['openai-chat-completions'] } } },
+  }) as unknown as PeerInfo
+  const plain = seller('b', 'openai', {})
+  const discounted = seller('c', 'other', { cachedInputUsdPerMillion: 0.1 })
+  // Trust 90, or 45 for a seller without the discount another one offers.
+  const allowed = (headers: Record<string, string>, allowsPeer: (id: string) => boolean) =>
+    eligibleRouterCandidates({ ...request, headers: { ...request.headers, ...headers } }, [plain, discounted], [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, minTrustScore: 60 }, (_request, { peerId }) => allowsPeer(peerId))
+      .map((candidate) => candidate.peerId[0])
+  assert.deepEqual(allowed({}, () => true), ['c'])
+  assert.deepEqual(allowed({ 'x-antseed-provider': 'openai' }, () => true), ['b'])
+  assert.deepEqual(allowed({}, (id) => id === plain.peerId), ['b'])
+})

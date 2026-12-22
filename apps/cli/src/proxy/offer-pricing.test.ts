@@ -20,18 +20,15 @@ test('a tier that names no cached price is judged by its input price, once the o
   assert.equal(highestTokenPrices({ ...BASE, contextTiers: [tier({})] }).cachedInputUsdPerMillion, undefined)
 })
 
-test('an image counts as an image when a request\'s tier is picked, and each routed body is estimated once', () => {
+test('an image counts as an image when a request\'s tier is picked, and each service is estimated once', () => {
   const offer = { serviceId: 'a', ...BASE, contextTiers: [tier({ aboveInputTokens: 1_000 }), tier({ aboveInputTokens: 50_000, inputUsdPerMillion: 9 })] }
   for (const url of ['https://example.com/seed.png', `data:image/png;base64,${'A'.repeat(400_000)}`]) {
-    const read: string[] = []
-    const pricesOf = requestPricer((serviceId) => {
-      read.push(serviceId)
-      return new TextEncoder().encode(JSON.stringify({ model: serviceId, messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url } }] }] }))
-    })
-    assert.equal(pricesOf(offer).inputUsdPerMillion, 4)
-    assert.equal(pricesOf({ ...offer, contextTiers: undefined, serviceId: 'flat' }).inputUsdPerMillion, 3)
-    pricesOf(offer)
-    pricesOf({ ...offer, serviceId: 'b' })
-    assert.deepEqual(read, ['a', 'b'])
+    const pricesOf = requestPricer()
+    const body = new TextEncoder().encode(JSON.stringify({ model: 'a', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url } }] }] }))
+    const short = new TextEncoder().encode('{}')
+    assert.equal(pricesOf(offer, body).inputUsdPerMillion, 4)
+    assert.equal(pricesOf({ ...offer, contextTiers: undefined, serviceId: 'flat' }, body).inputUsdPerMillion, 3)
+    assert.equal(pricesOf(offer, short).inputUsdPerMillion, 4)
+    assert.equal(pricesOf({ ...offer, serviceId: 'b' }, short).inputUsdPerMillion, 3)
   }
 })

@@ -85,10 +85,8 @@ export function eligibleRouterCandidates(
       return narrowed ? [narrowed] : []
     })
     : rawOffers
-  // As in automatic routing, a missing cached-input price lowers a seller's effective reputation
-  // only when some seller of the same request does advertise one.
-  const pricesOf = requestPricer((serviceId) => overrideRoutedModelInBody(request.body, request.headers, serviceId).body)
-  const preferCachedPricing = offers.some(offer => offer.type === 'text' && pricesOf(offer).cachedInputUsdPerMillion !== undefined)
+  const pricesOf = requestPricer()
+  const allowed: Array<{ peer: PeerInfo; prices: ReturnType<typeof pricesOf>; candidate: ExecutionCandidate }> = []
   for (const offer of offers) {
     // Keep only available, priced text services compatible with the request and required parameters.
     const peer = peerById.get(offer.peerId)
@@ -108,19 +106,24 @@ export function eligibleRouterCandidates(
     const policyRequest = withProviderHeader({ ...request, body: rewritten.body, headers: rewritten.headers }, offer.provider)
     if (!allowsPeer(policyRequest, peer)) continue
     const prices = pricesOf(selectedOffer, rewritten.body)
-    const candidate = {
+    allowed.push({ peer, prices, candidate: {
       peer, peerId: peer.peerId, provider: offer.provider, serviceId: plan.serviceId,
       inputUsdPerMillion: prices.inputUsdPerMillion, outputUsdPerMillion: prices.outputUsdPerMillion,
       ...(prices.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: prices.cachedInputUsdPerMillion } : {}),
       highestPrices: highestTokenPrices(selectedOffer),
-    }
+    } })
+  }
+  // As in automatic routing, a missing cached-input price lowers a seller's effective reputation
+  // only when some seller this request may go to does advertise one.
+  const preferCachedPricing = allowed.some(({ prices }) => prices.cachedInputUsdPerMillion !== undefined)
+  for (const { peer, prices, candidate } of allowed) {
     const effectiveReputationScore = effectiveModelReputationScore(
       normalizedModelReputationScore(peer),
       prices.cachedInputUsdPerMillion !== undefined,
       preferCachedPricing,
       prices.inputUsdPerMillion === 0 && prices.outputUsdPerMillion === 0,
       // The verdict of the service the request is sent to, not of the alias that resolved to it.
-      hasLiveDiffVerdict(peer, plan.serviceId),
+      hasLiveDiffVerdict(peer, candidate.serviceId),
     )
     if (preferences && !isModelRouteEligible({ ...candidate, effectiveReputationScore }, preferences)) continue
     const key = JSON.stringify([candidate.peerId, candidate.provider, candidate.serviceId])
