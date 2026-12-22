@@ -63,7 +63,7 @@ export function verificationV2Overrides(crypto: VerificationV2Overrides | undefi
 }
 
 /**
- * The chain's V2 verification deployment, with all four addresses validated and checksummed; null,
+ * The chain's V2 verification deployment, with every address that is set validated and checksummed; null,
  * after a `warn`, when only some addresses are set or any address is malformed.
  */
 export function usableVerificationV2(
@@ -79,9 +79,11 @@ export function usableVerificationV2(
   }
   if (!raw) return null;
   const validated: Partial<VerificationV2Addresses> = {};
-  for (const key of VERIFICATION_V2_ADDRESS_KEYS) {
+  for (const key of [...VERIFICATION_V2_ADDRESS_KEYS, ...VERIFICATION_V2_MODULE_KEYS]) {
+    const address = raw[key];
+    if (address === undefined) continue; // An optional module; the four core ones are set here.
     try {
-      validated[key] = getAddress(raw[key]);
+      validated[key] = getAddress(address);
     } catch {
       warn(`V2 verification signals are off: invalid ${key}Address`);
       return null;

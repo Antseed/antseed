@@ -344,4 +344,3 @@ test('published evidence records the projected KBF V2 verdict rather than a stal
   assert.equal(preparedSame.audit!.evidence.results[0]!.verdict, 'SAME')
   assert.equal(preparedSame.audit!.evidence.results[0]!.localVerdict, 'DIFF')
 })
-
