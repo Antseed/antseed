@@ -88,7 +88,6 @@ import {
   errorEventStreamAsJson,
   extractRequestBodyFields,
   needsJsonMode,
-  selectTargetProtocolForRequest,
   type ServiceApiProtocol,
   type ServiceApiResponseTransformResult,
   type StreamingResponseOutcome,
@@ -5078,16 +5077,20 @@ export class BuyerProxy {
         routerBinding = outcome.boundTo
       }
       // The router may only recommend destinations the buyer's own policies allow.
-      const eligible = (jsonMode: boolean) => withServiceCatalogMemo(() => eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
+      const eligible = (jsonMode: boolean) => eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
         (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer, jsonMode)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
-        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), jsonMode, allowedModels: selection.allowedModels }))
+        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), jsonMode, allowedModels: selection.allowedModels })
       const requestProtocol = detectRequestServiceApiProtocol(request)
       const jsonMode = needsJsonMode(requestProtocol, request)
-      const candidates = eligible(jsonMode)
-      // Say why nothing is left, before a ranking is paid for.
-      if (jsonMode && candidates.length === 0 && eligible(false).length > 0) {
+      const { candidates, onlyMessages } = withServiceCatalogMemo(() => {
+        const candidates = eligible(jsonMode)
+        return { candidates, onlyMessages: jsonMode && candidates.length === 0 && eligible(false).length > 0 }
+      })
+      // Say why nothing is left, before a ranking is paid for. Invalid router options are the first thing to fix.
+      if (onlyMessages) {
+        await this._checkRouterOptions(selection)
         writeDispatchFailure(res, this._initialDiscoveryRunning()
           ? this._discoveryInProgressFailure(null)
           : untranslatableFailure(requestProtocol, jsonMode))
@@ -5493,12 +5496,12 @@ export class BuyerProxy {
         }
       }
       const freeOnly = isFreeOnlyPolicy(requestPolicy)
-      const selectModelPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection =>
+      const selectModelPeers = (candidateSources: PeerInfo[], skipMessages = jsonMode): CandidatePeerRouteSelection =>
         selectCandidatePeersForRouting(candidateSources, requestProtocol, requestedService, explicitProvider, {
           voice: requestedVoice,
           preferFreeRoutes: freeOnly,
           requiredParameters: routeRequiredParameters,
-          jsonMode,
+          jsonMode: skipMessages,
         })
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
@@ -5537,6 +5540,22 @@ export class BuyerProxy {
         selection = selectModelPeers(discoveredPeers)
         plan = planRoutes(selection)
       }
+      // A seller that could take JSON mode is only failing its own health check: worth a retry, so the answer below says so.
+      const jsonModeFailing = jsonMode && plan.candidates.length === 0 && planRoutes(
+        selectModelPeers(discoveredPeers.map((peer) => ({ ...peer, providerServiceHealth: undefined }))), true,
+      ).candidates.length > 0
+      if (jsonMode && plan.candidates.length === 0 && !jsonModeFailing) {
+        // Only to say why, nothing is sent: blame JSON mode when a seller could take the request
+        // without it, else answer below as for any other request.
+        selection = selectModelPeers(discoveredPeers, false)
+        plan = planRoutes(selection, true)
+        if (plan.candidates.length > 0) {
+          log(`Request rejected: ${requestedService} is available only via anthropic-messages, which has no JSON mode`)
+          return this._initialDiscoveryRunning()
+            ? this._discoveryInProgressFailure(requestedService)
+            : untranslatableFailure(requestProtocol, jsonMode)
+        }
+      }
       const { candidatePeers: modelPeers, routePlanByPeerId: modelPlans } = selection
       const { candidates, verdicts, effectivePolicy, explored, selections, firstPick } = plan
       const requireVerified = effectivePolicy?.requireVerified === true
@@ -5563,7 +5582,7 @@ export class BuyerProxy {
         // announces the route failing (the model, or the protocol this request
         // needs). Only when no healthy seller could take it either: if one
         // could and policy ruled it out, the policy answer below is the true one.
-        const healthyRouteExists = modelPeers.some((peer) => {
+        const healthyRouteExists = !jsonModeFailing && modelPeers.some((peer) => {
           const plan = modelPlans.get(peer.peerId)
             ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, {
               preferFreeRoutes: freeOnly,
@@ -5574,7 +5593,7 @@ export class BuyerProxy {
         })
         const failingRoutes = healthyRouteExists
           ? []
-          : findFailingServiceRoutes(discoveredPeers, requestProtocol, requestedService, explicitProvider, routeRequiredParameters, jsonMode)
+          : findFailingServiceRoutes(discoveredPeers, requestProtocol, requestedService, explicitProvider, routeRequiredParameters, jsonModeFailing)
         if (failingRoutes.length > 0) {
           const latest = failingRoutes.reduce((a, b) => ((b.health.checkedAt ?? 0) > (a.health.checkedAt ?? 0) ? b : a))
           const sellers = new Set(failingRoutes.map((route) => route.peerId)).size
@@ -5596,14 +5615,8 @@ export class BuyerProxy {
         // The model exists on the network but only behind an API this
         // request does not speak (e.g. a decision model asked via chat).
         // Say so instead of claiming nobody serves it.
-        const advertisedProtocols = capabilityRequired ? [] : findAdvertisedServiceProtocols(discoveredPeers, requestedService, jsonMode, jsonMode ? explicitProvider : null)
+        const advertisedProtocols = capabilityRequired ? [] : findAdvertisedServiceProtocols(discoveredPeers, requestedService)
         if (advertisedProtocols.length > 0 && (!requestProtocol || !advertisedProtocols.includes(requestProtocol))) {
-          if (jsonMode && selectTargetProtocolForRequest(requestProtocol, advertisedProtocols as ServiceApiProtocol[])?.targetProtocol === 'anthropic-messages') {
-            log(`Request rejected: ${requestedService} is served only via anthropic-messages, which has no JSON mode`)
-            return this._initialDiscoveryRunning()
-              ? this._discoveryInProgressFailure(requestedService)
-              : untranslatableFailure(requestProtocol, jsonMode)
-          }
           const hint = advertisedProtocols.includes('typesafe-systemone')
             ? ` "${requestedService}" is a decision model; call POST /v1/systemone.`
             : ''

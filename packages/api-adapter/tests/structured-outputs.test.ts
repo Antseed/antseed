@@ -105,7 +105,28 @@ describe('a Messages schema OpenAI strict mode would refuse', () => {
     'an optional property in a list item': closed({ places: { type: 'array', items: optional } }),
     'an open object': { type: 'object', properties: {} },
     'an anyOf': closed({ zip: { anyOf: [{ type: 'string' }, optional] } }),
+    'an anyOf at the root': { anyOf: [closed({ city: { type: 'string' } })] },
+    'an anyOf beside the root object': { ...closed({}), anyOf: [closed({})] },
+    'an empty anyOf': closed({ zip: { anyOf: [] } }),
     'a $ref': { ...closed({ place: { $ref: '#/$defs/place' } }), $defs: { place: optional } },
+    'a definition nothing refers to': { ...closed({}), $defs: { place: optional } },
+    'a $ref to no definition': closed({ place: { $ref: '#/$defs/place' } }),
+    'a $ref outside the schema': closed({ place: { $ref: 'https://example.com/place.json' } }),
+    'a $ref with a keyword beside it': closed({ place: { $ref: '#', description: 'A place' } }),
+    'a list at the root': { type: 'array', items: { type: 'string' } },
+    'a required name that is no property': closed({ city: { type: 'string' } }, ['city', 'zip']),
+    'an allOf': closed({ city: { type: 'string', allOf: [{ type: 'string' }] } }),
+    'a default': closed({ city: { type: 'string', default: 'Rome' } }),
+    'a format of Messages only': closed({ site: { type: 'string', format: 'uri' } }),
+  };
+  const nullable = (node: unknown) => ({ anyOf: [node, { type: 'null' }], description: 'If any' });
+  const node = closed({ value: { type: 'number', minimum: 0 }, next: nullable({ $ref: '#/$defs/node' }) });
+  const accepted = {
+    'a nested anyOf': closed({ place: nullable(closed({ city: { type: 'string', format: 'email' } })) }),
+    'a $ref to $defs': { $schema: 'http://json-schema.org/draft-07/schema#', ...closed({ places: { type: 'array', items: { $ref: '#/$defs/place' } } }), $defs: { place: closed({ city: { const: 'Rome', type: 'string' } }) } },
+    'a $ref to definitions': { ...closed({ place: { $ref: '#/definitions/place' } }), definitions: { place: closed({}) } },
+    'a definition that refers to itself': { ...closed({ list: { $ref: '#/$defs/node' } }), $defs: { node } },
+    'a root that refers to itself': closed({ children: { type: 'array', items: { $ref: '#' } } }),
   };
   const strictness = (own: unknown) => ([CHAT, RESPONSES] as const).flatMap((to) => {
     const body = translated(MESSAGES, to, {
@@ -120,6 +141,10 @@ describe('a Messages schema OpenAI strict mode would refuse', () => {
 
   it.each(Object.entries(refused))('is sent unchanged and not strict for %s', (_label, own) => {
     expect(strictness(own)).toEqual([false, false, false, false]);
+  });
+
+  it.each(Object.entries(accepted))('stays strict with %s', (_label, own) => {
+    expect(strictness(own)).toEqual([true, true, true, true]);
   });
 
   it('leaves a nested schema that fits strict', () => {

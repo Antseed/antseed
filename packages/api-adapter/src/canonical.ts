@@ -232,18 +232,40 @@ function chatFunctionCallId(id: string): string {
   return id.startsWith('fc_') ? id.slice(3) : id;
 }
 
+/** What a schema may hold in OpenAI's strict mode, from its structured outputs guide; it refuses a schema with anything else. */
+const OPENAI_STRICT_KEYWORDS = new Set([
+  'type', 'title', 'description', 'enum', 'const', 'anyOf', 'properties', 'required', 'additionalProperties', 'items', 'minItems', 'maxItems',
+  'minLength', 'maxLength', 'pattern', 'format', 'multipleOf', 'minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum',
+]);
+const OPENAI_STRICT_FORMATS = new Set(['date-time', 'time', 'date', 'duration', 'email', 'hostname', 'ipv4', 'ipv6', 'uuid']);
+
 /**
- * Whether a Messages schema already has what OpenAI's strict mode requires and Messages does not: every object
- * closed and every property required. An unclear part (`$ref`, `anyOf`, no `type`) counts as not having it.
+ * Whether OpenAI's strict mode takes a Messages schema: an object at the root, every object closed and every
+ * property required, in the definitions too. Its size limits are not checked.
  */
 function fitsOpenAIStrict(schema: unknown): boolean {
-  if (!schema || typeof schema !== 'object' || '$ref' in schema) return false;
-  const { type, properties, required, items, additionalProperties, enum: _values, ...rest } = schema as Record<string, unknown>;
-  if (!type || Object.values(rest).some((value) => value && typeof value === 'object')) return false;
-  const types = [type].flat();
-  if (types.includes('array') && !fitsOpenAIStrict(items)) return false;
-  return !types.includes('object') || (additionalProperties === false && Object.entries(properties ?? {})
-    .every(([name, property]) => Array.isArray(required) && required.includes(name) && fitsOpenAIStrict(property)));
+  const { $schema: _dialect, $defs, definitions, ...root } = (schema ?? {}) as Record<string, unknown>;
+  const defined = Object.entries({ $defs, definitions })
+    .flatMap(([key, group]) => Object.entries(group ?? {}).map(([name, node]) => [`#/${key}/${name}`, node] as const));
+  const targets = new Set<unknown>(['#', ...defined.map(([ref]) => ref)]);
+  const fits = (node: unknown): boolean => {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
+    // Not followed, so a recursive schema ends here: each definition is checked once below. It takes no keyword beside it.
+    if ('$ref' in node) return targets.has(node.$ref) && Object.keys(node).length === 1;
+    if (!Object.keys(node).every((keyword) => OPENAI_STRICT_KEYWORDS.has(keyword))) return false;
+    const { type, anyOf, format, items, properties, required = [], additionalProperties } = node as Record<string, unknown>;
+    if (format !== undefined && !OPENAI_STRICT_FORMATS.has(format as string)) return false;
+    if (anyOf !== undefined) return type === undefined && Array.isArray(anyOf) && anyOf.length > 0 && anyOf.every(fits);
+    if (!type) return false;
+    const types = [type].flat();
+    if (types.includes('array') && !fits(items)) return false;
+    if (!types.includes('object')) return true;
+    if (additionalProperties !== false || !Array.isArray(required)) return false;
+    const requiredNames = new Set(required);
+    const entries = Object.entries(properties ?? {});
+    return required.length === entries.length && entries.every(([name, property]) => requiredNames.has(name) && fits(property));
+  };
+  return root.type === 'object' && [root, ...defined.map(([, node]) => node)].every(fits);
 }
 
 /** A tool's own schema as it is, or one for no arguments, closed for a strict tool because strict mode refuses an open one. */
