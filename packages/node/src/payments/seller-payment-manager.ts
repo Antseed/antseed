@@ -409,6 +409,8 @@ export class SellerPaymentManager {
   private readonly _blockedChannels = new Set<string>();
   /** channelId -> close waiting for in-flight requests (closeSessionWhenIdle). */
   private readonly _idleCloses = new Map<string, Promise<void>>();
+  /** buyerPeerId -> its close requests being handled (handleCloseChannelRequest). */
+  private readonly _closeRequests = new Map<string, number>();
   /** Channels with an idle settle() in flight. */
   private readonly _idleSettles = new Set<string>();
   /** channelId -> last idle settle attempt: a failing one is retried once per settle timeout. */
@@ -3164,6 +3166,8 @@ export class SellerPaymentManager {
       || this._topUpsRunning.has(channelId) || this._reserveRefreshes.has(channelId)) return;
     const idleMs = Date.now() - channel.updatedAt;
     if (idleMs >= (this._config.closeIdleMs ?? DEFAULT_CLOSE_IDLE_MS)) {
+      // The buyer is back: it was asked for a higher signature, or is closing the channel itself.
+      if (this._acceptedWaiters.has(channelId) || this._closeRequests.has(peerId)) return;
       if (this._getSettleParams(channelId).amount < onChainSettled) {
         // The stored auth can't be submitted below the settled amount. One at that amount still goes along
         // (settleSession): a colony pool pays its workers from it.
@@ -3683,6 +3687,21 @@ export class SellerPaymentManager {
    * copy the buyer attaches.
    */
   async handleCloseChannelRequest(
+    buyerPeerId: string,
+    payload: CloseChannelRequestPayload,
+    paymentMux: PaymentMux,
+  ): Promise<CloseChannelResultPayload> {
+    this._closeRequests.set(buyerPeerId, (this._closeRequests.get(buyerPeerId) ?? 0) + 1);
+    try {
+      return await this._handleCloseChannelRequestInner(buyerPeerId, payload, paymentMux);
+    } finally {
+      const others = this._closeRequests.get(buyerPeerId)! - 1;
+      if (others > 0) this._closeRequests.set(buyerPeerId, others);
+      else this._closeRequests.delete(buyerPeerId);
+    }
+  }
+
+  private async _handleCloseChannelRequestInner(
     buyerPeerId: string,
     payload: CloseChannelRequestPayload,
     paymentMux: PaymentMux,
