@@ -69,6 +69,9 @@ In the same broadcast, from `VERIFICATION_OWNER`:
 | `BILLING_AUDITORS` | none | Comma-separated auditor addresses |
 | `BILLING_BOOTSTRAP_REVOCATION_NONCE` | 0 | Roles are granted only while the auditor registry's `revocationNonce` is this. The runner sets it to the value it found at the first run |
 
+A run stops before Forge starts when `packages/contracts/.env` gives one of these settings another value than the run
+uses, since Forge reads that file itself.
+
 The script checks these before it sends anything:
 
 - **Block hash store.** Base mainnet refuses a zero store unless it is allowed, because the boundaries can

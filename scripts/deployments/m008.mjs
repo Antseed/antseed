@@ -2,7 +2,7 @@ import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import { call, cast, chainId, hasCode, numberValue, sameAddress } from './runtime/chain.mjs';
 import { sourceCommit } from './runtime/exec.mjs';
-import { requireEnvironment } from './runtime/env.mjs';
+import { assertDotEnvMatches, requireEnvironment } from './runtime/env.mjs';
 import { fileExists, readJson } from './runtime/fsx.mjs';
 import { collectDeploymentReceipts, receiptPath, runForgeScript } from './runtime/foundry.mjs';
 import { buildArtifactIndex, checkDeployed } from './runtime/bytecode.mjs';
@@ -36,6 +36,11 @@ const BASE_MAINNET = 8453;
 const BILLING_SLOT = 2;
 /** `AntseedAuditorRegistry.ROLE_BILLING`. */
 const ROLE_BILLING = 1 << 2;
+
+/** Every setting the deploy script reads with a default (`vm.envOr`). */
+export const OPTIONAL_ENV = [
+  'EPOCH_BOUNDARIES_BLOCKHASH_STORE', 'EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE', 'BILLING_AUDITORS', 'BILLING_BOOTSTRAP_REVOCATION_NONCE',
+];
 
 /** Solidity contract name → ledger key, in deployment (nonce) order. */
 const CONTRACT_NAMES = {
@@ -390,6 +395,7 @@ const deployPhase = {
     };
   },
   async run(context, mode, environment, observation, wallet) {
+    await assertDotEnvMatches(OPTIONAL_ENV, environment);
     if (mode === 'broadcast') await writeCheckpoint(context, observation.deployment.checkpoint);
     const simulation = receiptFile(context, true);
     // Forge reuses the name, so an earlier dry run's file would otherwise pass for this one's.

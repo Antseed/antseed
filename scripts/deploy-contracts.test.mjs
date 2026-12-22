@@ -68,7 +68,7 @@ import {
 } from './deployments/m006.mjs';
 import {
   activationRecords as m008ActivationRecords, collectReceipts as m008CollectReceipts, DEPLOYMENTS as M008_DEPLOYMENTS, expectedConstructorArguments as m008ConstructorArguments,
-  migration as m008, parseWiring as parseM008Wiring, RELEASE as M008_RELEASE, resolveBlockhashStore,
+  migration as m008, parseWiring as parseM008Wiring, OPTIONAL_ENV as M008_OPTIONAL_ENV, RELEASE as M008_RELEASE, resolveBlockhashStore,
   wired as m008Wired,
 } from './deployments/m008.mjs';
 import { assertDotEnvMatches } from './deployments/runtime/env.mjs';
@@ -4088,11 +4088,14 @@ async function m008ObserveFixture(t) {
   ]));
   const realReadFile = fsPromises.readFile;
   const realReaddir = fsPromises.readdir;
-  t.mock.method(fsPromises, 'readFile', async (file, ...args) => (
-    [...artifactFiles.values()].includes(file)
-      ? JSON.stringify({ deployedBytecode: { object: '0x01', immutableReferences: {} } })
-      : realReadFile(file, ...args)
-  ));
+  t.mock.method(fsPromises, 'readFile', async (file, ...args) => {
+    if ([...artifactFiles.values()].includes(file)) {
+      return JSON.stringify({ deployedBytecode: { object: '0x01', immutableReferences: {} } });
+    }
+    // packages/contracts/.env is this folder's, so a developer's own file never reaches these tests.
+    if (file === path.join(CONTRACTS_ROOT, '.env')) return realReadFile(path.join(directory, '.env'), ...args);
+    return realReadFile(file, ...args);
+  });
   t.mock.method(fsPromises, 'readdir', async (dir, ...args) => {
     if (dir === artifactsRoot) return names.map((name) => ({ name: `${name}.sol`, isDirectory: () => true }));
     if (artifactFiles.has(dir)) return [path.basename(artifactFiles.get(dir))];
@@ -4172,6 +4175,65 @@ test('M008 never shows an earlier simulation in a dry run', async (t) => {
   simulates = false;
   await assert.rejects(executePhases(m008, { mode: 'dry-run', signers: {} }, {}, makeContext('dry-run')), /wrote no simulation/);
   assert.deepEqual(await planOf(), plan);
+});
+
+test('M008 checks every setting its deploy script reads with a default', async () => {
+  const script = await readFile(path.join(CONTRACTS_ROOT, 'script/migrations/M008BillingAudits/DeployBillingAudits.s.sol'), 'utf8');
+  const read = [...script.matchAll(/envOr\(\s*"([A-Z0-9_]+)"/g)].map(([, name]) => name);
+  assert.equal(read.length, script.match(/envOr\(/g).length, 'every name is a plain string');
+  assert.deepEqual(read.sort(), [...M008_OPTIONAL_ENV].sort());
+});
+
+test('M008 starts no Forge while packages/contracts/.env gives an optional setting another value than the plan', async (t) => {
+  const { directory, makeContext } = await m008ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  process.env.EPOCH_BOUNDARIES_BLOCKHASH_STORE = M008_STORE;
+  // Exported empty: the plan grants no role, and Forge would fill the list from the file.
+  process.env.BILLING_AUDITORS = '';
+  const context = makeContext('dotenv');
+  const forgeCalls = [];
+  const baseSpawn = childProcess.spawnSync;
+  t.mock.method(childProcess, 'spawnSync', (command, args, options) => {
+    if (command === 'cast' && args[0] === 'to-check-sum-address') return { status: 0, stdout: args[1], stderr: '' };
+    if (command !== 'forge') return baseSpawn(command, args, options);
+    const broadcasting = args.includes('--broadcast');
+    forgeCalls.push(broadcasting ? 'broadcast' : args[0]);
+    if (!broadcasting) {
+      const file = path.join(options.env.FOUNDRY_BROADCAST, 'DeployBillingAudits.s.sol', '8453', 'dry-run', 'run-latest.json');
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ transactions: [] }));
+    }
+    return { status: broadcasting ? 1 : 0, stdout: '', stderr: '' };
+  });
+  syncBuiltinESMExports();
+  const run = async (mode) => {
+    forgeCalls.length = 0;
+    const observation = await m008.observe(context);
+    const environment = m008.environment(context, observation, { verificationOwner: ADDRESS.ants });
+    await m008.phases[0].run(context, mode, environment, observation, { forgeArgs: [] });
+  };
+  const refusal = /packages\/contracts\/\.env .*BILLING_AUDITORS/;
+
+  writeFileSync(path.join(directory, '.env'), `BILLING_AUDITORS=${M008_AUDITORS.join(',')}\n`);
+  for (const mode of ['dry-run', 'broadcast']) {
+    await assert.rejects(run(mode), refusal);
+    assert.deepEqual(forgeCalls, [], `the ${mode} never started Forge`);
+  }
+  await assert.rejects(readFile(context.checkpointFile, 'utf8'), { code: 'ENOENT' }, 'no checkpoint was saved');
+
+  // Without the conflict both go on to Forge (which this test stops at the broadcast).
+  writeFileSync(path.join(directory, '.env'), `EPOCH_BOUNDARIES_BLOCKHASH_STORE=${M008_STORE}\n`);
+  await run('dry-run');
+  assert.deepEqual(forgeCalls, ['script']);
+  await assert.rejects(run('broadcast'), /forge exited with status 1/);
+  assert.deepEqual(forgeCalls, ['broadcast']);
+
+  // The resume keeps the first run's settings, whatever the file says since.
+  const saved = await readFile(context.checkpointFile, 'utf8');
+  writeFileSync(path.join(directory, '.env'), `BILLING_AUDITORS=${M008_AUDITORS[0]}\n`);
+  await assert.rejects(run('broadcast'), refusal);
+  assert.deepEqual(forgeCalls, [], 'the resume sent nothing');
+  assert.equal(await readFile(context.checkpointFile, 'utf8'), saved);
 });
 
 test('M008 pins its settings at the first run, resumes from them and refuses others', async (t) => {
