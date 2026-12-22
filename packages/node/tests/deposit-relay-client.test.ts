@@ -105,6 +105,7 @@ const FALLBACK_USD_E8 = 1_000_000_000_000n;
 function makeEstimatingClient(opts: {
   baseFee?: bigint;
   feed?: { answer: bigint; updatedAt: number } | 'reverts' | null;
+  balanceWei?: bigint;
 }) {
   const baseFee = opts.baseFee ?? 25_600_000n;
   const tip = MWEI;
@@ -117,6 +118,7 @@ function makeEstimatingClient(opts: {
   const provider = client.provider as JsonRpcProvider;
   vi.spyOn(provider, 'estimateGas').mockResolvedValue(165_000n);
   vi.spyOn(provider, 'getBlock').mockResolvedValue({ baseFeePerGas: baseFee, timestamp: NOW } as never);
+  vi.spyOn(provider, 'getBalance').mockResolvedValue(opts.balanceWei ?? 10n ** 15n);
   vi.spyOn(provider, '_perform').mockImplementation(async (req) => {
     if (req.method === 'getPriorityFee') return '0x' + tip.toString(16);
     throw new Error(`unexpected ${req.method}`);
@@ -192,6 +194,18 @@ describe('DepositRelayClient.estimateSweepProfit', () => {
     vi.spyOn(client.provider as JsonRpcProvider, 'getBlock').mockResolvedValue({ baseFeePerGas: null, timestamp: NOW } as never);
 
     await expect(client.estimateSweepProfit(RELAYER_WALLET, SWEEP_PARAMS)).rejects.toThrow('base fee');
+  });
+
+  it('reports the ETH the sweep reserves when sent and the wallet balance', async () => {
+    // 2.5 µETH: a relayer wallet seen on Base accepting sweeps it could not send.
+    const { client } = makeEstimatingClient({ feed: { answer: ETH_USD_E8, updatedAt: NOW }, balanceWei: 2_500_000_000_000n });
+
+    const estimate = await client.estimateSweepProfit(RELAYER_WALLET, SWEEP_PARAMS);
+
+    // Gas limit 165,000 x 1.3 = 214,500 at max fee 2 x 25.6 + 1 = 52.2 Mwei.
+    expect(estimate.upfrontGasCostWei).toBe(214_500n * 52_200_000n);
+    expect(estimate.balanceWei).toBe(2_500_000_000_000n);
+    expect(estimate.balanceWei).toBeLessThan(estimate.upfrontGasCostWei);
   });
 
   it('keeps refusing when the expected gas cost is above the fee', async () => {

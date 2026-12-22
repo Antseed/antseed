@@ -159,9 +159,13 @@ export function windowsNpmInvocation(cmdPath: string, exists: (file: string) => 
   return exists(node) ? { bin: node, leadingArgs: [cli] } : viaOwnRuntime(cli);
 }
 
-export function resolveNpmInvocation(): NpmInvocation {
-  const envNpmExecPath = process.env['npm_execpath']?.trim();
-  if (envNpmExecPath && existsSync(envNpmExecPath)) {
+export function resolveNpmInvocation(
+  npmExecPath = process.env['npm_execpath'],
+): NpmInvocation {
+  // npm_execpath names npm's own CLI only when npm started this process. Other package managers set it to themselves:
+  // pnpm 12 to its native executable (also for `pnpm exec electron` in a dev launch), which is not a Node script.
+  const envNpmExecPath = npmExecPath?.trim();
+  if (envNpmExecPath && path.basename(envNpmExecPath) === 'npm-cli.js' && existsSync(envNpmExecPath)) {
     return viaOwnRuntime(envNpmExecPath);
   }
 

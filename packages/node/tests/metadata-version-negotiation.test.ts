@@ -72,7 +72,7 @@ describe('metadata version negotiation', () => {
   it('makes the buyer resolver ask for its newest version', async () => {
     const seen: Array<number | undefined> = [];
     const port = await listen(seen);
-    await new HttpMetadataResolver({ failureCooldownMs: 0 }).resolve({ host: '127.0.0.1', port });
+    await new HttpMetadataResolver({ failureCooldownMs: 0, allowPrivateAddresses: true }).resolve({ host: '127.0.0.1', port });
     expect(seen).toEqual([METADATA_VERSION]);
   });
 });

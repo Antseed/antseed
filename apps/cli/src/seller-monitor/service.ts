@@ -3,11 +3,11 @@ import { FileIdentityStore } from '@antseed/node'
 import { ConsoleError } from '../console-error.js'
 import type {
   SellerAlertSettings, SellerEventView, SellerLogDetail, SellerLogPage, SellerLogQuery, SellerMarket, SellerNetworkMeta, SellerPromote, SellerReputation,
-  SellerRestartView, SellerRpcDiagnostics, SellerServicePricing, SellerSettings, SellerStatus, SellerUsage, TelegramChat,
+  SellerRestartView, SellerRpcDiagnostics, SellerServicePricing, SellerSettings, SellerStatus, SellerUsage, SellerWorkers, TelegramChat,
 } from '../gateway/console-api/types.js'
 import { rpcUsage } from '../proxy/rpc-sources.js'
 import { SellerAlerts } from '../seller-alerts/alerts.js'
-import { applyAlertOverrides, DEFAULT_TELEGRAM_TOKEN_ENV, findTelegramChats, readAlertOverrides, readAlertSecrets, readAlertsConfig } from '../seller-alerts/settings.js'
+import { applyAlertOverrides, DEFAULT_TELEGRAM_TOKEN_ENV, findTelegramChats, readAlertsConfig, readSavedAlertSettings } from '../seller-alerts/settings.js'
 import { BackgroundValue } from './background.js'
 import { sellerCardSvg } from './card.js'
 import { readSellerLogDetail, readSellerLogs } from './logs.js'
@@ -15,8 +15,9 @@ import { marketView, peerKey, trustOfRow, trustRank, trustSteps } from './market
 import { NETWORK_SNAPSHOT_TTL_MS, sellerOnlyNetworkLoader, type NetworkLoad, type PeerRow } from './network.js'
 import { readSellerPromote, readSellerVerifications, updateSellerVerifications, VerificationChecks } from './promote.js'
 import { hasSeller, readDaemonState, readSellerEventViews, readSellerStatus, SellerUsageReader } from './reader.js'
-import { readSellerAlertSettings, readSellerSettings, resetSellerConfigOverrides, runningSellerSendsTelegram, updateSellerAlerts, updateSellerSettings } from './settings.js'
+import { isTargetTeeSeller, readSellerAlertSettings, readSellerSettings, resetSellerConfigOverrides, runningSellerSendsTelegram, updateSellerAlerts, updateSellerSettings } from './settings.js'
 import { readSellerStanding, standingTtlMs, type StandingRead } from './standing.js'
+import { readSellerWorkers } from './workers.js'
 
 export interface SellerMonitorOptions {
   /** The seller's data directory; null when no seller runs here (the gateway resolves it per call). */
@@ -103,6 +104,13 @@ export class SellerMonitor {
     return this._usage.usage(this.seller().dataDir, days)
   }
 
+  /** The colony pool's workers, when the seller runs one; open connections stop at a stale seller's last heartbeat. */
+  async workers(): Promise<SellerWorkers> {
+    const dataDir = this.seller().dataDir
+    const updatedAt = (await readDaemonState(dataDir))?.updatedAt
+    return readSellerWorkers(dataDir, Date.now(), typeof updatedAt === 'number' && Number.isFinite(updatedAt) ? updatedAt : null)
+  }
+
   logs(query: SellerLogQuery = {}): SellerLogPage {
     return readSellerLogs(this.seller().dataDir, query)
   }
@@ -116,7 +124,9 @@ export class SellerMonitor {
 
   async settings(): Promise<SellerSettingsView> {
     const { dataDir, configPath } = this.seller()
-    return { settings: await readSellerSettings(configPath, dataDir), alerts: await readSellerAlertSettings(configPath, dataDir, this._env), restart: this.restartView() }
+    // Read once, so settings and alerts come from one view of the seller.
+    const tee = await isTargetTeeSeller(dataDir, this._env)
+    return { settings: await readSellerSettings(configPath, dataDir, this._env, tee), alerts: await readSellerAlertSettings(configPath, dataDir, this._env, tee), restart: this.restartView() }
   }
 
   restartView(): SellerRestartView {
@@ -133,6 +143,7 @@ export class SellerMonitor {
     setTimeout(option.run, 250).unref?.()
   }
 
+  /** Allowed for a TEE seller too, on purpose: there it only deletes a leftover overrides file the seller ignores. */
   async resetOverrides(): Promise<SellerSettingsView> {
     await resetSellerConfigOverrides(this.seller().dataDir)
     return this.settings()
@@ -140,36 +151,53 @@ export class SellerMonitor {
 
   async updateSettings(patch: unknown): Promise<SellerSettingsView & { changed: string[] }> {
     const { configPath, dataDir } = this.seller()
-    const { fields } = await updateSellerSettings(configPath, dataDir, patch, this._options.sellerEnv ?? null)
+    const { fields } = await updateSellerSettings(configPath, dataDir, patch, this._options.sellerEnv ?? null, this._env)
     return { ...await this.settings(), changed: fields }
   }
 
   /** Returns what changed, secrets as set/cleared only. */
   async updateAlerts(patch: unknown): Promise<SellerSettingsView & { changed: Record<string, string> }> {
-    const changed = await updateSellerAlerts(this.seller().dataDir, patch)
+    const changed = await updateSellerAlerts(this.seller().dataDir, patch, this._env)
     return { ...await this.settings(), changed }
   }
 
-  async testAlert(channel?: 'telegram' | 'webhook'): Promise<{ sent: string[]; errors: string[] }> {
+  async testAlert(channel?: 'telegram' | 'webhook'): Promise<{ sent: string[]; errors: string[]; note?: string }> {
     const { dataDir, configPath } = this.seller()
-    const alerts = new SellerAlerts({ dataDir, configPath, env: this._env, sellerName: await sellerName(configPath), ...(this._options.fetch ? { fetch: this._options.fetch } : {}) })
+    // A TEE seller ignores the channels saved in its data dir, so a test never goes to them.
+    const tee = await isTargetTeeSeller(dataDir, this._env)
+    const alerts = new SellerAlerts({ dataDir, configPath, env: this._env, teeSeller: tee, sellerName: await sellerName(configPath), ...(this._options.fetch ? { fetch: this._options.fetch } : {}) })
     const channels = alerts.channels()
     const telegramWanted = channel === 'telegram' || (!channel && channels.length === 0)
     if (telegramWanted && !channels.includes('telegram') && await runningSellerSendsTelegram(dataDir)) {
       // The running seller has the token from its own environment; this process cannot send as it.
-      throw new ConsoleError(409, 'token_in_seller_env', 'The bot token is set only in the running seller\'s environment, so a test cannot be sent from here. Run "antseed seller alerts test" where the seller runs, or save the token here.')
+      const where = 'The bot token is set only in the running seller\'s environment, so a test cannot be sent from here. Run "antseed seller alerts test" where the seller runs'
+      throw new ConsoleError(409, 'token_in_seller_env', tee ? `${where}.` : `${where}, or save the token here.`)
     }
     if (channels.length === 0 || (channel && !channels.includes(channel))) {
+      // A TEE seller's channels come from its config file and environment, never from a save here.
+      if (tee) {
+        const token = channel === 'webhook' ? '' : ` (the Telegram bot token comes from its bot-token environment variable, default ${DEFAULT_TELEGRAM_TOKEN_ENV})`
+        throw new ConsoleError(409, 'channel_not_configured', `${channel === 'webhook' ? 'No webhook is' : channel === 'telegram' ? 'Telegram is not' : 'No alert channel is'} set up for this TEE seller. ${channel === 'telegram' ? 'Configure it' : 'Name one'} in \`seller.alerts\` in the config file where the seller is deployed${token}, then restart it.`)
+      }
       throw new ConsoleError(409, 'channel_not_configured', channel === 'webhook' ? 'Save a webhook URL first' : channel === 'telegram' ? 'Save the bot token and chat id first' : 'No alert channel is set up yet')
     }
-    return alerts.send({ at: Date.now(), kind: 'test', severity: 'info', title: 'Test alert: seller alerts are working' }, channel)
+    // A running TEE seller pins the alert settings it loaded at start; label the test as checking the current config file.
+    const title = tee
+      ? 'Test alert: current config file alert settings are working (a running TEE seller applies config changes on restart)'
+      : 'Test alert: seller alerts are working'
+    const result = await alerts.send({ at: Date.now(), kind: 'test', severity: 'info', title }, channel)
+    return tee
+      ? { ...result, note: 'Tested the current config file. A running TEE seller keeps the alert settings it loaded at start; restart it to apply config file changes.' }
+      : result
   }
 
   /** Chats that messaged the bot; with no token given, the saved one (which never leaves this process). */
   async telegramChats(botToken?: string | null): Promise<TelegramChat[]> {
     const { dataDir, configPath } = this.seller()
-    const tokenEnv = applyAlertOverrides(readAlertsConfig(configPath), readAlertOverrides(dataDir)).telegram?.botTokenEnv || DEFAULT_TELEGRAM_TOKEN_ENV
-    const token = botToken?.trim() || this._env[tokenEnv]?.trim() || readAlertSecrets(dataDir).telegramBotToken
+    // A TEE seller ignores the token saved in its data dir.
+    const saved = readSavedAlertSettings(dataDir, await isTargetTeeSeller(dataDir, this._env))
+    const tokenEnv = applyAlertOverrides(readAlertsConfig(configPath), saved.overrides).telegram?.botTokenEnv || DEFAULT_TELEGRAM_TOKEN_ENV
+    const token = botToken?.trim() || this._env[tokenEnv]?.trim() || saved.secrets.telegramBotToken
     if (!token) throw new ConsoleError(400, 'invalid_request', 'Enter the bot token first')
     try {
       return await findTelegramChats(token, { env: this._env, ...(this._options.fetch ? { fetch: this._options.fetch } : {}) })
@@ -195,7 +223,7 @@ export class SellerMonitor {
     const { dataDir, configPath } = this.seller()
     const status = await readSellerStatus(dataDir, this._options.version)
     // Models turned off are not offerings: market, promotion and the seller card leave them out.
-    const services = await readSellerSettings(configPath, dataDir).then((settings) => settings.services.filter((service) => service.enabled), () => null)
+    const services = await readSellerSettings(configPath, dataDir, this._env).then((settings) => settings.services.filter((service) => service.enabled), () => null)
     const peerId = status.available ? status.peerId ?? await this._storedPeerId(dataDir) : null
     return { peerId, services, dataDir, configPath }
   }
@@ -266,14 +294,14 @@ export class SellerMonitor {
     const myRow = peerId ? rows.find((row) => peerKey(String(row['peerId'] ?? '')) === peerKey(peerId)) : undefined
     this._explorer ??= (this._options.explorerUrl ?? defaultExplorerUrl)(configPath).catch(() => null)
     return readSellerPromote({ configPath, dataDir, peerId, services: services ?? [], trustScore: trustOfRow(myRow)?.score ?? null, explorerUrl: await this._explorer, checks: this._checks, startChecks: options.startChecks ?? true, networkLoading: meta?.refreshing === true && meta.refreshedAt === null,
-      announcedProtocols: (_provider, service) => announcedProtocols(myRow, service) })
+      announcedProtocols: (_provider, service) => announcedProtocols(myRow, service), env: this._env })
   }
 
   /** Runs the verification checks now (the same ones buyers run). */
   async checkVerifications(options: { network?: boolean } = {}): Promise<SellerPromote> {
     const { peerId, configPath, dataDir } = await this._me()
     // The configured claims, not the view: a domain limited to some methods must pass one of those.
-    if (peerId) await this._checks.check(peerKey(peerId), await readSellerVerifications(configPath, dataDir))
+    if (peerId) await this._checks.check(peerKey(peerId), await readSellerVerifications(configPath, dataDir, this._env))
     return this.promote(options)
   }
 
@@ -283,7 +311,7 @@ export class SellerMonitor {
   }
 
   async saveVerifications(input: unknown, options: { network?: boolean; startChecks?: boolean } = {}): Promise<SellerPromote> {
-    await updateSellerVerifications(this.seller().configPath, this.seller().dataDir, input)
+    await updateSellerVerifications(this.seller().configPath, this.seller().dataDir, input, this._env)
     return this.promote(options)
   }
 }

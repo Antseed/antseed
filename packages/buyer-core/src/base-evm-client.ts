@@ -30,6 +30,8 @@ const JSON_RPC_REQUEST_TIMEOUT_MS = 10_000;
 const RECEIPT_POLL_MS = 2_000;
 /** Polls between checks that the tx's nonce was not taken by another tx. */
 const NONCE_CHECK_EVERY_POLLS = 5;
+/** Polls (about 4 s) after a check that found the nonce used before another may confirm the tx was dropped. */
+const DROP_CONFIRM_AFTER_POLLS = 2;
 /** A tx not mined after this long is sent again on its nonce with higher fees. */
 const SPEED_UP_AFTER_MS = 30_000;
 const MAX_SPEED_UPS = 4;
@@ -291,6 +293,11 @@ export const ERC20_ABI = [
 const GAS_BUFFER_NUMERATOR = 130n;
 const GAS_BUFFER_DENOMINATOR = 100n;
 
+/** The gas limit a write is sent with: `eth_estimateGas` plus the 30% buffer. */
+export function bufferedGasLimit(estimated: bigint): bigint {
+  return (estimated * GAS_BUFFER_NUMERATOR) / GAS_BUFFER_DENOMINATOR;
+}
+
 /** Tip used when no RPC reports one: about a normal Base tip (0.001 gwei), not ethers' 1 gwei fallback. */
 export const DEFAULT_PRIORITY_FEE_WEI = 1_000_000n;
 
@@ -414,6 +421,11 @@ export abstract class BaseEvmClient {
    * RPC timeout there is an unhandled rejection that exits the process. Here
    * read errors are retried; a revert throws CALL_EXCEPTION like `wait()`,
    * and a tx whose nonce was used by another tx throws as dropped/replaced.
+   * That takes two nonce checks in a row, DROP_CONFIRM_AFTER_POLLS apart: a
+   * load-balanced RPC can answer the nonce from a node that has the tx's block
+   * and the receipt from one that does not have it yet, and ethers can repeat
+   * the poll's empty receipt from its 250 ms read cache. The polls after the
+   * first check read the receipt anew.
    * With `speedUp`, a tx still not mined after SPEED_UP_AFTER_MS is sent
    * again on its nonce with higher fees, and whichever version mines counts.
    */
@@ -425,21 +437,31 @@ export abstract class BaseEvmClient {
     const startedAt = Date.now();
     let lastSentAt = startedAt;
     let speedUps = 0;
+    /** The poll whose nonce check found the nonce used, until a check finds it unused. */
+    let nonceUsedAtPoll: number | null = null;
     for (let poll = 1; ; poll += 1) {
       if (this._receiptWaitLimitMs !== null && poll > 1 && Date.now() - startedAt >= this._receiptWaitLimitMs) {
         throw new ReceiptWaitTimeoutError(hashes, Date.now() - startedAt);
       }
       try {
-        for (const hash of hashes) {
-          const receipt = await this._provider.getTransactionReceipt(hash);
-          if (!receipt) continue;
-          if (receipt.status === 0) throw revertError(receipt);
-          return receipt;
+        const receipt = await this._minedReceipt(hashes);
+        if (receipt) return receipt;
+        const nonceCheckDue = nonceUsedAtPoll === null
+          ? poll % NONCE_CHECK_EVERY_POLLS === 0
+          : poll >= nonceUsedAtPoll + DROP_CONFIRM_AFTER_POLLS;
+        if (nonceCheckDue) {
+          if (await this._nonceUsed(tx)) {
+            // Recheck the receipt after observing that the nonce was used.
+            const minedMeanwhile = await this._minedReceipt(hashes);
+            if (minedMeanwhile) return minedMeanwhile;
+            if (nonceUsedAtPoll !== null) throw new Error('Transaction was dropped or replaced');
+            nonceUsedAtPoll = poll;
+          } else {
+            nonceUsedAtPoll = null;
+          }
         }
-        if (poll % NONCE_CHECK_EVERY_POLLS === 0 && await this._nonceUsedElsewhere(tx, hashes)) {
-          throw new Error('Transaction was dropped or replaced');
-        }
-        if (speedUp && speedUps < MAX_SPEED_UPS && Date.now() - lastSentAt >= SPEED_UP_AFTER_MS) {
+        // A replacement can't mine on a used nonce, and sending one would hold up the next receipt read.
+        if (speedUp && nonceUsedAtPoll === null && speedUps < MAX_SPEED_UPS && Date.now() - lastSentAt >= SPEED_UP_AFTER_MS) {
           speedUps += 1;
           lastSentAt = Date.now();
           // A failed speed-up (the tx just mined, fees at the cap) leaves the versions already sent to mine.
@@ -456,15 +478,21 @@ export abstract class BaseEvmClient {
     }
   }
 
-  /** The tx's nonce is mined but none of its versions has a receipt (checked after the nonce read, to not race its mining). */
-  private async _nonceUsedElsewhere(tx: Pick<TransactionResponse, 'hash' | 'from' | 'nonce'>, hashes: string[]): Promise<boolean> {
-    if (!tx.from || typeof tx.nonce !== 'number') return false;
-    const mined = await this._provider.getTransactionCount(tx.from, 'latest');
-    if (mined <= tx.nonce) return false;
+  /** The receipt of whichever version of the tx mined, or null; a revert throws CALL_EXCEPTION. */
+  private async _minedReceipt(hashes: string[]): Promise<TransactionReceipt | null> {
     for (const hash of hashes) {
-      if (await this._provider.getTransactionReceipt(hash)) return false;
+      const receipt = await this._provider.getTransactionReceipt(hash);
+      if (!receipt) continue;
+      if (receipt.status === 0) throw revertError(receipt);
+      return receipt;
     }
-    return true;
+    return null;
+  }
+
+  /** The tx's nonce is mined, by one of its versions or by another tx. */
+  private async _nonceUsed(tx: Pick<TransactionResponse, 'from' | 'nonce'>): Promise<boolean> {
+    if (!tx.from || typeof tx.nonce !== 'number') return false;
+    return await this._provider.getTransactionCount(tx.from, 'latest') > tx.nonce;
   }
 
   /**
@@ -567,7 +595,7 @@ export abstract class BaseEvmClient {
     return this._sendWithNonce(signerAddress, async (nonce) => {
       populated.nonce = nonce;
       const estimated = await connected.estimateGas(populated);
-      populated.gasLimit = (estimated * GAS_BUFFER_NUMERATOR) / GAS_BUFFER_DENOMINATOR;
+      populated.gasLimit = bufferedGasLimit(estimated);
       if (populated.maxFeePerGas == null && populated.gasPrice == null) Object.assign(populated, await this._feeFields());
       return connected.sendTransaction(populated);
     }, owner);

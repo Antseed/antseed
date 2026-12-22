@@ -23,6 +23,7 @@ const sidebars: SidebarsConfig = {
       items: [
         'gateway/overview',
         'gateway/server',
+        'gateway/docker',
         'gateway/migrate',
         'gateway/sign-in',
         'gateway/models',
@@ -91,6 +92,20 @@ const sidebars: SidebarsConfig = {
         'provide/staking',
         'provide/monitoring',
         'provide/metrics',
+      ],
+    },
+    {
+      type: 'category',
+      label: 'Local AI',
+      className: 'sidebar-icon sidebar-icon--local-ai',
+      collapsible: true,
+      collapsed: true,
+      items: [
+        'local-ai/overview',
+        'local-ai/mac-app',
+        'local-ai/worker',
+        'local-ai/run-a-pool',
+        'local-ai/privacy',
       ],
     },
     {

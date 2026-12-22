@@ -1,6 +1,6 @@
 {
   "name": "@antseed/provider-irp-router",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Routing provider for Antseed that serves any Inference Routing Protocol (IRP) router as an irp-suggest routing service",
   "type": "module",
   "files": [

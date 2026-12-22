@@ -12,7 +12,6 @@ import {
   studioProjectExists,
 } from '../studio/store.js';
 import { studioProjectChats } from '../studio/project-chat.js';
-import { setStudioPreviewEnabled, STUDIO_PREVIEW_OFF, studioPreviewEnabled } from '../studio/preview.js';
 import { errorResult } from './results.js';
 
 export function registerStudioIpc(deps: { engine: PiChatEngine }): void {
@@ -20,21 +19,9 @@ export function registerStudioIpc(deps: { engine: PiChatEngine }): void {
   // Notes about deliveries that could not be applied, shown until the user dismisses them.
   const notices = new Map<string, string[]>();
 
-  ipcMain.handle('studio:get-enabled', () => ({ ok: true, enabled: studioPreviewEnabled() }));
-
-  ipcMain.handle('studio:set-enabled', (_event, enabled: unknown) => {
-    if (typeof enabled !== 'boolean') return { ok: false, error: 'Expected on or off.' };
-    try {
-      return { ok: true, enabled: setStudioPreviewEnabled(enabled) };
-    } catch (err) {
-      return errorResult(err);
-    }
-  });
-
-  // Every other Studio call refuses while Studio is off, and answers a failure with its error.
+  // Every Studio call answers a failure with its error.
   const handle = <T>(channel: string, run: (payload: T | undefined) => Promise<unknown>) => {
     ipcMain.handle(channel, async (_event, payload: T | undefined) => {
-      if (!studioPreviewEnabled()) return { ok: false, error: STUDIO_PREVIEW_OFF };
       try {
         return await run(payload);
       } catch (err) {

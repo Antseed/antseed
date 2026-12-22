@@ -1,6 +1,6 @@
 import { Contract, Interface, TypedDataEncoder, getBigInt } from 'ethers';
 import type { AbstractSigner, TypedDataDomain } from 'ethers';
-import { BaseEvmClient } from './base-evm-client.js';
+import { BaseEvmClient, bufferedGasLimit } from './base-evm-client.js';
 import { debugLog } from '../../utils/debug.js';
 import { formatRpcErrorForLog } from '../rpc-error-log.js';
 
@@ -36,6 +36,13 @@ export interface SweepProfitEstimate {
   profitUsdc: bigint;
   /** Highest max fee per gas at which the sweep still earns `minProfitUsdc` (the estimate's option). */
   maxFeePerGasWei: bigint;
+  /**
+   * ETH the relayer must hold for the node to accept the sweep: the buffered gas limit at the max
+   * fee per gas it is sent with. A wallet holding less is refused with "insufficient funds".
+   */
+  upfrontGasCostWei: bigint;
+  /** The relayer wallet's ETH balance when the sweep was priced. */
+  balanceWei: bigint;
 }
 
 export interface SweepEventConfirmation {
@@ -131,17 +138,23 @@ export class DepositRelayClient extends BaseEvmClient {
       params.nonce,
       params.sig3009,
     );
-    const [gasEstimate, block, feeFields, fee] = await Promise.all([
+    const signerAddress = await connected.getAddress();
+    const [gasEstimate, block, feeFields, fee, balanceWei] = await Promise.all([
       connected.estimateGas(populated),
       this._provider.getBlock('latest'),
       // The tip the sweep itself would send (see BaseEvmClient._feeFields).
       this._feeFields(),
       this.fee(),
+      this._provider.getBalance(signerAddress),
     ]);
 
     const baseFee = block?.baseFeePerGas;
     if (!block || baseFee == null) throw new Error('cannot read the base fee to price the sweep');
-    const gasPriceWei = (baseFee * BASE_FEE_MARGIN_NUM) / BASE_FEE_MARGIN_DEN + getBigInt(feeFields.maxPriorityFeePerGas ?? 0);
+    const tipWei = getBigInt(feeFields.maxPriorityFeePerGas ?? 0);
+    const gasPriceWei = (baseFee * BASE_FEE_MARGIN_NUM) / BASE_FEE_MARGIN_DEN + tipWei;
+    // What the node reserves from the wallet when the sweep is sent (see BaseEvmClient._sendBuffered).
+    const sendMaxFeePerGas = feeFields.maxFeePerGas != null ? getBigInt(feeFields.maxFeePerGas) : baseFee * 2n + tipWei;
+    const upfrontGasCostWei = bufferedGasLimit(gasEstimate) * sendMaxFeePerGas;
     const ethPriceUsdE8 = await this._ethPriceUsdE8(opts?.ethPriceUsd, block.timestamp);
     const estGasCostUsdc = (gasEstimate * gasPriceWei * ethPriceUsdE8) / WEI_USD_E8_TO_USDC;
 
@@ -158,6 +171,8 @@ export class DepositRelayClient extends BaseEvmClient {
       fee,
       profitUsdc: fee - estGasCostUsdc,
       maxFeePerGasWei,
+      upfrontGasCostWei,
+      balanceWei,
     };
   }
 

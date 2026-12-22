@@ -374,6 +374,7 @@ async function main() {
       dhtPort: 0,
       signalingPort: 0,
       bootstrapNodes: bootstrapConfig,
+      noOfficialBootstrap: true,
       allowPrivateIPs: true,
       payments: {
         enabled: true,
@@ -403,6 +404,7 @@ async function main() {
       dataDir: buyerDataDir,
       dhtPort: 0,
       bootstrapNodes: bootstrapConfig,
+      noOfficialBootstrap: true,
       allowPrivateIPs: true,
       payments: {
         enabled: true,

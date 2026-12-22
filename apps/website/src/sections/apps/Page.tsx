@@ -1,5 +1,6 @@
 import type {JSX} from 'react';
 import {SitePage} from '../../components';
+import {formatRounded, useModelCount} from '../../lib/antscan';
 import {PricingDuo} from '../../parts/PricingDuo';
 import {EndpointDuo} from '../../parts/EndpointDuo';
 import {Faq} from '../../parts/Faq';
@@ -12,16 +13,16 @@ import {QUESTIONS} from './questions';
 const TITLE = 'AI Gateway for Apps — Lower API Costs';
 const FULL_TITLE = `${TITLE} | Antseed`;
 const PAGE_URL = 'https://antseed.com/apps/';
-const DESCRIPTION =
-  'Lower AI API costs with Antseed Gateway. Access 700+ models, choose providers, manage API keys and budgets, and set routing rules from one console.';
+const describe = (models: string): string =>
+  `Antseed Gateway is an OpenAI-compatible API gateway. Reach ${models} models, set fallback across providers, and manage API keys and budgets from one console.`;
 
-const PAGE_LD = {
+const pageLd = (description: string) => ({
   '@context': 'https://schema.org',
   '@type': 'WebPage',
   '@id': `${PAGE_URL}#webpage`,
   url: PAGE_URL,
   name: FULL_TITLE,
-  description: DESCRIPTION,
+  description,
   inLanguage: 'en',
   isPartOf: {'@type': 'WebSite', name: 'Antseed', url: 'https://antseed.com/'},
   about: {
@@ -38,19 +39,20 @@ const PAGE_LD = {
       'Connect apps using OpenAI and Anthropic APIs',
     ],
   },
-};
+});
 
 /** /apps/: Antseed Gateway for apps. */
 export default function Page(): JSX.Element {
+  const description = describe(formatRounded(useModelCount()));
   return (
     <SitePage
       title={TITLE}
-      description={DESCRIPTION}
+      description={description}
       head={<>
         <meta name="twitter:title" content={FULL_TITLE} />
-        <meta name="twitter:description" content={DESCRIPTION} />
+        <meta name="twitter:description" content={description} />
         <link rel="canonical" href={PAGE_URL} />
-        <script type="application/ld+json">{JSON.stringify(PAGE_LD)}</script>
+        <script type="application/ld+json">{JSON.stringify(pageLd(description))}</script>
       </>}>
       <Top />
       <PricingDuo

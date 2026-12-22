@@ -13,8 +13,7 @@ import {
 } from '../../payment-utils.js'
 import { AntseedNode, buildReceiveAuthorization, makeUsdcDomain, peerRelaysSweeps } from '@antseed/node'
 import type { DepositRelayClient, DepositsClient, SweepRequestPayload, SweepReceiptPayload } from '@antseed/node'
-import { parseBootstrapList, toBootstrapConfig } from '@antseed/node/discovery'
-import { buildBuyerBootstrapEntries } from './start.js'
+import { standaloneBuyerNodeOptions } from '../../../config/buyer-network.js'
 import { daemonFetch } from './daemon.js'
 
 const AUTH_VALIDITY_SECS = 3600
@@ -227,7 +226,7 @@ export function registerBuyerSweepCommand(buyerCmd: Command): void {
           process.exit(1)
         }
 
-        let amount = options.amount ? parseUsdcToBaseUnits(options.amount) : usdcBalance
+        let amount = options.amount !== undefined ? parseUsdcToBaseUnits(options.amount) : usdcBalance
         if (amount === 0n) {
           console.error(chalk.red('Error: No USDC to sweep.'))
           process.exit(1)
@@ -242,7 +241,7 @@ export function registerBuyerSweepCommand(buyerCmd: Command): void {
         }
         if (amount - fee > headroom) {
           const maxSweep = headroom + fee
-          if (options.amount) {
+          if (options.amount !== undefined) {
             console.error(chalk.red(`Error: Net amount exceeds your credit-limit headroom (${formatUsdc(headroom)} USDC).`))
             console.error(chalk.dim(`Maximum sweep right now: ${formatUsdc(maxSweep)} USDC (limit ${formatUsdc(creditLimit)} USDC, deposited ${formatUsdc(depositsBalance)} USDC).`))
             process.exit(1)
@@ -327,16 +326,7 @@ export function registerBuyerSweepCommand(buyerCmd: Command): void {
         } else {
           // Fallback: no daemon — join the network with an ephemeral node.
           netSpinner.text = 'No running daemon — connecting to P2P network directly...'
-          const bootstrapNodes = toBootstrapConfig(
-            parseBootstrapList(buildBuyerBootstrapEntries(config.network?.bootstrapNodes)),
-          )
-          node = new AntseedNode({
-            role: 'buyer',
-            bootstrapNodes,
-            allowPrivateIPs: true,
-            dataDir: globalOpts.dataDir,
-            autoReconcileBuyerChannels: false,
-          })
+          node = new AntseedNode(standaloneBuyerNodeOptions(config.network, globalOpts.dataDir))
           await node.start()
 
           const peers = (await node.discoverPeers()).filter(peerRelaysSweeps)

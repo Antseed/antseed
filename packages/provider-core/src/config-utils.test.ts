@@ -13,14 +13,6 @@ describe('isSpeechModelId', () => {
   });
 });
 
-describe('isImageModelId: flux-3', () => {
-  it('matches the flux-3 image model but not the flux-3 video models', () => {
-    expect(isImageModelId('flux-3-image')).toBe(true);
-    expect(isImageModelId('flux-3-image-to-video')).toBe(false);
-    expect(isImageModelId('flux-3-text-to-video')).toBe(false);
-  });
-});
-
 describe('parseServiceCapabilitiesJson speech', () => {
   it('keeps and validates speech options', () => {
     expect(parseServiceCapabilitiesJson(JSON.stringify({ 'tts-kokoro': { speech: { voices: ['af_sky'], customVoices: false } } })))
@@ -45,6 +37,9 @@ describe('isImageModelId', () => {
     'minimax-h3-image',
     'muse-image',
     'flux-2-pro',
+    'flux-3-image',
+    'flux-3-1-image',
+    'flux-3-1-image-fast',
     'hunyuan-image-v3',
     'ideogram-v4',
     'imagineart-1.5-pro',
@@ -72,6 +67,10 @@ describe('isImageModelId', () => {
     'my-flux-2-pro-wrapper',
     'minimax-h3-image-to-video',
     'kling-v4-text-to-video',
+    'flux-3-image-to-video',
+    'flux-3-text-to-video',
+    'flux-3-1-image-to-video',
+    'flux-3-1-fast-text-to-video',
     'muse-spark-open',
   ])('does not classify text model %s as an image model', (model) => {
     expect(isImageModelId(model)).toBe(false);
@@ -126,6 +125,13 @@ describe('parseServiceUnitBillingModelsJson', () => {
 });
 
 describe('parseServiceCapabilitiesJson', () => {
+  it('preserves seller-defined effort choices and rejects malformed or contradictory values', () => {
+    const capabilities = { model: { reasoning: true, reasoningEfforts: ['adaptive', 'deep-analysis'] } };
+    expect(parseServiceCapabilitiesJson(JSON.stringify(capabilities))).toEqual(capabilities);
+    for (const caps of [{ reasoningEfforts: [''] }, { reasoningEfforts: ['high', 'high'] }, { reasoning: false, reasoningEfforts: ['high'] }]) {
+      expect(() => parseServiceCapabilitiesJson(JSON.stringify({ model: caps }))).toThrow('reasoningEfforts');
+    }
+  });
   it('returns undefined for empty input', () => {
     expect(parseServiceCapabilitiesJson(undefined)).toBeUndefined();
     expect(parseServiceCapabilitiesJson('{}')).toBeUndefined();

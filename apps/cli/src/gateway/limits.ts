@@ -58,6 +58,11 @@ export function hasSpendLimits(limits: SpendLimits | BudgetLimits): boolean {
   return cappedPeriods(limits).length > 0
 }
 
+/** Whether some period is capped at exactly $0 (set that way, not a cap that is used up). */
+export function hasZeroLimit(limits: SpendLimits | BudgetLimits): boolean {
+  return BUDGET_PERIODS.some((period) => limits[period] === 0)
+}
+
 /** Periods are calendar-aligned in UTC so every operator and key holder sees the same boundary. */
 export function periodStart(period: BudgetPeriod, now: number): number {
   if (period === 'total') return 0
