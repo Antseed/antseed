@@ -910,6 +910,8 @@ type PeerDispatchResult =
     modelNotFound?: boolean
     /** A 2xx answer with no text and no tool call, held back so another seller can be asked. */
     emptyAnswer?: boolean
+    /** This seller, or one asked before it, sent a 2xx that said it failed, and may have charged for it. */
+    mayBeCharged?: boolean
     /** Given up on after the per-attempt timeout: slow, not necessarily broken. */
     timedOut?: boolean
     /** Buyer-local fault raised before headers were sent (recorded as local_error in telemetry). */
@@ -5113,8 +5115,8 @@ export class BuyerProxy {
       if (result.done) return
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
-      // transport failure, timeout or empty 2xx (the seller may have done paid work) or a buyer-side fault.
-      if (result.errorMessage !== null || result.emptyAnswer || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
+      // transport failure, timeout or failed 2xx (the seller may have done paid work) or a buyer-side fault.
+      if (result.errorMessage !== null || result.mayBeCharged || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
       log(`Recommendation ${recommendation.peerId ? `${recommendation.peerId.slice(0, 12)}...@` : ''}${recommendation.serviceId} failed (${result.statusCode}); trying the next recommendation.`)
     }
     if (signal.aborted) return
@@ -5755,10 +5757,12 @@ export class BuyerProxy {
           // started (and been charged), and follow-ups only exist on one seller.
           if (nativeVideo) return result
           if (result === failedReply) {
+            // It names the extra seller's rank, not that of the seller whose error this is.
+            res.removeHeader(ROUTE_SELECTION_HEADER)
             countFailures(null)
             return result
           }
-          if (result.emptyAnswer && result.statusCode >= 400) failedReply = result
+          if (result.mayBeCharged) failedReply = result
           lastRetry = result
           if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
             const failure = classifyFailedAttempt(result)
@@ -5805,6 +5809,7 @@ export class BuyerProxy {
       }
 
       countFailures(null)
+      if (lastRetry && failedReply) return { ...lastRetry, mayBeCharged: true }
       return lastRetry ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
         error: {
           type: 'peer_verification_failed',
@@ -6210,7 +6215,7 @@ export class BuyerProxy {
       freeOnly?: boolean
       routingConversationKey?: string | null
       extraAttempt?: boolean
-      /** Returned as it is, with nothing sent to the client, when this seller's buffered answer is empty. */
+      /** Returned as it is, with nothing sent to the client, when this seller's buffered answer is empty for the client. */
       failedReply?: DispatchFailure | null
       /** Give up on this seller if it has not started answering by then, so the next one can be tried. */
       attemptTimeoutMs?: number | null
@@ -6311,15 +6316,15 @@ export class BuyerProxy {
         buyerFault: responseFault === 'buyer',
       })) {
         // A failed answer's model_not_found must not lift the limit of one more seller.
-        return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound: modelNotFound && !failedAnswer, emptyAnswer: retryEmptyAnswer }
+        return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound: modelNotFound && !failedAnswer, emptyAnswer: retryEmptyAnswer, mayBeCharged: failedAnswer }
+      }
+      if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
+        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
       }
       // A reply with no body is no answer for the client either; it is
       // neither retried nor counted against the seller, as before.
       const bodiless = !isVideo && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path)
-      if (failedReply && response.statusCode < 300 && (emptyAutoRoutedAnswer || bodiless)) return failedReply
-      if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
-        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
-      }
+      if (failedReply && response.statusCode < 300 && (emptyAutoRoutedAnswer || bodiless || untranslatedClientEmpty)) return failedReply
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
       if (recognizedEmptyAnswer) return { done: true, outcome: 'empty' }

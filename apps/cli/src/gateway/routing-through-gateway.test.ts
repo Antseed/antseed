@@ -68,6 +68,8 @@ async function setup(t: TestContext) {
   const rankedCandidates: string[][] = []
   // Sellers that refuse with a 503 (unpaid), so the next recommendation is tried; an empty ranking fails the router.
   const failingPeers = new Set<string>()
+  // Sellers whose 200 says it failed; every other answer is empty.
+  const failed200Peers = new Set<string>()
   const ranking = { empty: false }
   // Headers every seller adds to its answers (a dishonest one may name a router).
   const sellerHeaders: Record<string, string> = {}
@@ -87,7 +89,7 @@ async function setup(t: TestContext) {
         amountUsdc: String(peer.peerId === router.peerId ? RANKING_USDC : INFERENCE_USDC),
         inputTokens: '10', cachedInputTokens: '0', outputTokens: '5', outputImages: '0',
       })
-      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json', ...sellerHeaders }, body: Buffer.from('{"choices":[]}') }
+      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json', ...sellerHeaders }, body: Buffer.from(failed200Peers.has(peer.peerId) ? '{"error":{"message":"backend failed"}}' : '{"choices":[]}') }
     },
   }
   // The routing service: ranks the candidates it is sent, best trust first, and is paid through the buyer.
@@ -142,7 +144,7 @@ async function setup(t: TestContext) {
     try { json = JSON.parse(text) } catch { /* not json */ }
     return { status: res.status, json, text, headers: res.headers }
   }
-  return { store, feed, call, sent, rankedCandidates, failingPeers, ranking, sellerHeaders }
+  return { store, feed, call, sent, rankedCandidates, failingPeers, failed200Peers, ranking, sellerHeaders }
 }
 
 const chatBody = { model: ROUTER_MODEL, messages: [{ role: 'user', content: 'Hello' }], routing: { cost_quality_tradeoff: 7 } }
@@ -290,6 +292,19 @@ test('/v1/models?type=router through a key lists the routers that key may use', 
 
   const limited = ctx.store.createKey({ label: 'limited', limits: NO_LIMITS, expiresAt: null, routingPolicy: { allowedModels: ['gpt-5'] } })
   assert.deepEqual((await ctx.call(limited.secret, '/v1/models?type=router')).json.data, [])
+})
+
+test('the request log never pairs a failed seller\'s error with the extra seller\'s selection', async (t) => {
+  const ctx = await setup(t)
+  const { secret, key } = ctx.store.createKey({ label: 'team', limits: NO_LIMITS, expiresAt: null })
+  // Translated for the Chat sellers: the one asked first says it failed, and the extra one answers empty.
+  ctx.failed200Peers.add(second.peerId)
+  const res = await ctx.call(secret, '/v1/responses', { model: 'gpt-5', input: 'Hello' })
+  assert.equal(res.status, 502, res.text)
+  assert.deepEqual(ctx.sent.map((entry) => entry.peerId), [second.peerId, first.peerId])
+  const [row] = ctx.store.listRequests({ keyId: key.id })
+  assert.equal(row!.sellerPeerId, second.peerId)
+  assert.equal(ctx.store.getRequest(row!.tag)!.routeSelection, null)
 })
 
 test('the request log keeps why automatic routing picked the seller that served each request', async (t) => {

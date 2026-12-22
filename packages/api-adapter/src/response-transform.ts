@@ -167,7 +167,9 @@ function failedAnswerError(parsed: Record<string, unknown>, from: ServiceApiProt
   if (!failed && ![code, type, rawMessage].some(isNonEmptyString)) return null;
   const message = isNonEmptyString(rawMessage) ? rawMessage : extractErrorMessage(parsed);
   const text = [code, type, message].filter(isNonEmptyString).join('\n');
-  if (SELLER_ACCOUNT_ERROR.test(text) || mentionsUpstreamCreditExhaustion(text)) {
+  // An error that mentions an API key is taken to be about the seller's, unless it is known to be the request's.
+  const aboutKey = /api[-_ ]key/i.test(message) && !REQUEST_ERRORS.has(code) && !REQUEST_ERRORS.has(type);
+  if (aboutKey || SELLER_ACCOUNT_ERROR.test(text) || mentionsUpstreamCreditExhaustion(text)) {
     return { type: 'upstream_unavailable', code: 'upstream_unavailable', message: 'The service is unavailable on this seller right now' };
   }
   return { message, type, param, code: typeof code === 'object' ? null : code };

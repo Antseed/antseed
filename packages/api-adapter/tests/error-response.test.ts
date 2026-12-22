@@ -188,6 +188,7 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
     [{ code: 'some_new_code' }, 502],
     // Words an error about the request may use too.
     [{ type: 'invalid_request_error', message: 'Tool "lookup" made an unauthorized call: invalid api_key argument.' }, 400],
+    [{ code: 'invalid_prompt', message: 'Do not put an API key in a prompt.' }, 400],
   ])('gives the error %j the status %i', (error, status) => {
     const { response: result, errorCode } = translate('openai-responses', 'openai-chat-completions', { status: 'failed', error: { message: 'No.', ...error }, output: [] });
     expect(result.statusCode).toBe(status);
@@ -232,6 +233,8 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
     { message: 'invalid x-api-key example-key' },
     { type: 'invalid_request_error', message: 'Invalid Authentication for example-key' },
     { message: 'Unauthorized: example-key was refused' },
+    { message: 'The API key example-key was rejected for account example-org' },
+    { code: 'some_new_code', type: 'some_new_type', message: 'OPENAI_API_KEY example-key has expired' },
   ])('hides an error about the seller\'s own account: %j', (error) => {
     const message = 'The service is unavailable on this seller right now';
     const chat = translate('openai-responses', 'openai-chat-completions', { status: 'failed', error: { ...error, param: 'example-param' }, output: [] }).response;

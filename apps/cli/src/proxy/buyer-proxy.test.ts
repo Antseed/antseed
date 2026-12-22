@@ -34,6 +34,7 @@ import {
   type RequestStreamCallbacks,
   type NodeRequestOptions,
   type SellerSuccessSample,
+  type ServiceApiProtocol,
 } from '@antseed/node'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
 import { WorkerStreamEndHold } from '@antseed/node/worker-e2e/testing'
@@ -1138,6 +1139,20 @@ for (const recommended of ['seller', 'model'] as const) {
     assert.equal(calls.requests.length, 1)
   })
 }
+
+test('after a 200 that says it failed, other sellers\' refusals do not move to the next recommendation either', async () => {
+  const { proxy } = makeRankedRoutingFixture([], [{ serviceId: 'model-a' }, { serviceId: 'model-b', peerId: 'b'.repeat(40) }])
+  const models: string[] = []
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+    models.push(JSON.parse(Buffer.from(request.body).toString()).model)
+    return models.length === 1
+      ? jsonResponse(request.requestId, 200, { error: { code: 'server_error', message: 'backend failed' } })
+      : jsonResponse(request.requestId, 503, { error: { message: 'busy' } })
+  }
+  const response = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', body: { model: 'antseed', input: 'Hello' } }))
+  assert.equal(response.statusCode, 503, response.body)
+  assert.deepEqual(models, ['model-a', 'model-a', 'model-a'])
+})
 
 test('ranked routing exhausts only listed destinations and never purchases another decision', async () => {
   const { proxy, peers, calls } = makeRankedRoutingFixture([503, 503])
@@ -7279,12 +7294,12 @@ test('switching a chat route while a request is in flight is not reverted when t
 })
 
 /** Sellers of one model at trust 80: `cheap` slightly undercuts `pricier`; `extra` costs ten times as much. */
-function makeModelSellers(): { cheap: PeerInfo; pricier: PeerInfo; extra: PeerInfo } {
+function makeModelSellers(protocol: ServiceApiProtocol = 'openai-chat-completions'): { cheap: PeerInfo; pricier: PeerInfo; extra: PeerInfo } {
   const seller = (seed: string, input: number, output: number): PeerInfo => {
     const peer = makePeer(seed, ['openai'])
     peer.reputationScore = 80
     peer.providerPricing = { openai: { defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output }, services: { 'gpt-5': { inputUsdPerMillion: input, outputUsdPerMillion: output } } } }
-    peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-chat-completions'] } } }
+    peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': [protocol] } } }
     return peer
   }
   return { cheap: seller('a', 1, 2), pricier: seller('b', 1, 2.4), extra: seller('c', 10, 20) }
@@ -8240,9 +8255,7 @@ test('a buffered Chat reply with empty choices translated to Messages fails over
 test('a buffered Responses reply that failed asks one more seller when it was empty, and none when it carried output', async () => {
   const ask = async (code: string, failing: number, failedOutput: unknown[] = []) => {
     const clock = makeTestClock()
-    const { cheap, pricier, extra } = makeModelSellers()
-    const sellers = [cheap, pricier, extra]
-    for (const seller of sellers) seller.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+    const sellers = Object.values(makeModelSellers('openai-responses'))
     const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter(), clock.now, priceAndTrustPreferences)
     const missingModel = recordModelNotFound(proxy)
     let attempts = 0
@@ -8285,13 +8298,15 @@ test('a buffered Responses reply that failed asks one more seller when it was em
   }
 })
 
-for (const second of ['empty', 'bodiless', 'after an empty reply that did not fail'] as const) {
+for (const second of ['empty', 'bodiless', 'untranslatable', 'after an empty reply that did not fail'] as const) {
   test(`an extra seller's empty 200 does not replace the error of a seller that said it failed: ${second}`, async () => {
-    const { cheap, pricier, extra } = makeModelSellers()
-    const sellers = [cheap, pricier, extra]
-    for (const seller of sellers) seller.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
-    const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter(), undefined, priceAndTrustPreferences)
-    const emptyReply = { id: 'resp_2', status: 'completed', error: null, output: [] }
+    const clock = makeTestClock()
+    const sellers = Object.values(makeModelSellers('openai-responses'))
+    const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const emptyReply = {
+      id: 'resp_2', object: 'response', status: 'completed', error: null,
+      output: second === 'untranslatable' ? [{ type: 'web_search_call', id: 'ws_1', status: 'completed' }] : [],
+    }
     let attempts = 0
     ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
       attempts += 1
@@ -8304,6 +8319,9 @@ for (const second of ['empty', 'bodiless', 'after an empty reply that did not fa
     }
     const res = await invokeProxy(proxy, modelRequest())
     assert.equal(attempts, 2)
+    // The extra seller is scored as it is without an earlier error.
+    const successes = sellers.reduce((sum, seller) => sum + (sellerHealthOf(proxy, seller, clock.now())?.successes ?? 0), 0)
+    assert.equal(successes, second === 'bodiless' || second === 'untranslatable' ? 1 : 0)
     if (second === 'after an empty reply that did not fail') {
       assert.equal(res.statusCode, 200)
     } else {

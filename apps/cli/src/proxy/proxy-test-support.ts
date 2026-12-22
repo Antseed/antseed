@@ -61,6 +61,7 @@ export function makeProxyResponse(): {
   destroyed: boolean
   writeHead: (statusCode: number, headers: Record<string, string>) => unknown
   setHeader: (name: string, value: string) => unknown
+  removeHeader: (name: string) => void
   addTrailers: (headers: Record<string, string>) => unknown
   write: (chunk: string | Buffer | Uint8Array) => unknown
   end: (chunk?: string | Buffer | Uint8Array) => unknown
@@ -89,6 +90,9 @@ export function makeProxyResponse(): {
     setHeader(name: string, value: string) {
       pending[name.toLowerCase()] = value
       return this
+    },
+    removeHeader(name: string) {
+      delete pending[name.toLowerCase()]
     },
     addTrailers(headers: Record<string, string>) {
       for (const [name, value] of Object.entries(headers)) {
