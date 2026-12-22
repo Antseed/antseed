@@ -83,6 +83,10 @@ test('a seller answering with an error does not renew a buyer-side outage', () =
   assert.deepEqual(answered.rollbackPeerIds, [])
   assert.equal(tracker.snapshot(start + 55_000).suppressedUntil, suppressedUntil)
   assert.equal(tracker.isBuyerHealthy(start + 65_000), true)
+  assert.deepEqual(
+    tracker.classify({ peerId: D, reasonEscalates: true, fault: 'peer', now: start + 65_000 }).verdict,
+    { escalate: true },
+  )
 })
 
 test('two sellers answering with an error and one timing out are not a buyer-side outage', () => {
@@ -94,6 +98,10 @@ test('two sellers answering with an error and one timing out are not a buyer-sid
     tracker.classify({ peerId: C, reasonEscalates: true, now: 1_003_000 }),
     { verdict: { escalate: true }, rollbackPeerIds: [] },
   )
+
+  // Two more timeouts make it an outage, which leaves the sellers that answered alone.
+  fail(tracker, 'peer-x', 1_004_000)
+  assert.deepEqual(fail(tracker, 'peer-y', 1_005_000).rollbackPeerIds, [C, 'peer-x', 'peer-y'])
 })
 
 test('repeated failures on a single peer do not trip correlation suppression', () => {
@@ -163,6 +171,18 @@ test('a wall-clock jump reads as suspend, quarantines, and rolls back the storm'
 
   const afterWake = fail(tracker, C, wake + 100)
   assert.deepEqual(afterWake.verdict, { escalate: false, suppressedBy: 'suspend-detected' })
+})
+
+test('a seller error caused by the sleep is rolled back too', () => {
+  const tracker = new PeerAttributionTracker()
+  tracker.recordSuccess(D, 1_000_000)
+  tracker.onHeartbeat(1_000_000)
+
+  // The machine sleeps halfway through an upload. The seller answers 408 after
+  // two minutes, and that answer is read on wake, before the next heartbeat.
+  const wake = 1_000_000 + 10 * 60_000
+  tracker.classify({ peerId: A, reasonEscalates: true, fault: 'peer', now: wake })
+  assert.deepEqual(tracker.onHeartbeat(wake + 1_000), { rollbackPeerIds: [A] })
 })
 
 test('a normal heartbeat cadence is not mistaken for suspend', () => {
