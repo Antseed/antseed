@@ -412,6 +412,16 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       expect(signed()).toBe(56_000n);
     });
 
+    it.each([
+      { name: 'tokens but no image', images: 0, imagePrice: 0.04, tokenPricing: PRICING },
+      { name: 'an image and free tokens', images: 1, imagePrice: 0.000001, tokenPricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+      { name: 'tokens and a free image', images: 1, imagePrice: 0, tokenPricing: PRICING },
+    ])('an image answer billed for one part has one rounded part: $name', async ({ images, imagePrice, tokenPricing }) => {
+      await claimImage('one-part', { claim: 3n, own: 1n, reportedTokens: 1, images, imagePrice, tokenPricing });
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+      expect(sent).toHaveLength(0);
+    });
+
     it.each([[2n, 2n], [3n, 0n]])('a one-unit ranking has one rounded part: a claim of %s verifies %s', async (claim, verified) => {
       const units = { completed_requests: 1 };
       manager.trackRequestBilling('ranking', {
