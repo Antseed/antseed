@@ -3590,6 +3590,10 @@ test('a .env value Forge would use instead of the prepared one is refused by nam
   await assert.rejects(check('export CAP=5\nFLAG=true # on\n', {}), /for CAP, FLAG,/);
   // Forge takes the first of two lines, Node the last.
   await assert.rejects(check('CAP=5\nCAP=6\n', { CAP: '6' }), /for CAP,/);
+  // Forge reads a name after a byte order mark and after `export` with a tab; Node misses both.
+  await assert.rejects(check('\uFEFFCAP=5\n', {}), /for CAP,/);
+  await assert.rejects(check('OTHER=1\nexport\tCAP=5\nexport \t FLAG=true\n', {}), /for CAP, FLAG,/);
+  await check('\uFEFFexport\tCAP=5\n', { CAP: '5' });
 });
 
 test('M006 checks every setting its deploy script reads with a default', async () => {
@@ -3628,11 +3632,17 @@ test('M006 starts no Forge while packages/contracts/.env gives an optional setti
   };
   const refusal = (name) => new RegExp(`packages/contracts/\\.env .*${name}`);
 
-  writeFileSync(dotEnv, 'KBF_SLOT_MAX_SELLER_BONUS_BPS=9000\n');
-  await assert.rejects(run('dry-run'), refusal('KBF_SLOT_MAX_SELLER_BONUS_BPS'));
-  assert.deepEqual(forgeCalls, []);
-  await assert.rejects(run('broadcast'), refusal('KBF_SLOT_MAX_SELLER_BONUS_BPS'));
-  assert.deepEqual(forgeCalls, [], 'the first broadcast sent nothing');
+  // Forge also reads the name after a byte order mark, and after `export` with a tab.
+  const files = ['', '\uFEFF', 'export\t'].map((prefix) => `${prefix}KBF_SLOT_MAX_SELLER_BONUS_BPS=9000\n`);
+  const refusedInEveryFile = async (mode, message) => {
+    for (const file of files) {
+      writeFileSync(dotEnv, file);
+      await assert.rejects(run(mode), refusal('KBF_SLOT_MAX_SELLER_BONUS_BPS'), JSON.stringify(file));
+      assert.deepEqual(forgeCalls, [], message);
+    }
+  };
+  await refusedInEveryFile('dry-run', 'the dry run simulated nothing');
+  await refusedInEveryFile('broadcast', 'the first broadcast sent nothing');
   await assert.rejects(readFile(context.checkpointFile, 'utf8'), { code: 'ENOENT' }, 'no checkpoint was saved');
 
   // Without the conflict both go on to Forge (which this test stops at the broadcast).
@@ -3644,6 +3654,7 @@ test('M006 starts no Forge while packages/contracts/.env gives an optional setti
 
   // The resume keeps the first run's settings, whatever the file says since.
   const saved = await readFile(context.checkpointFile, 'utf8');
+  await refusedInEveryFile('broadcast', 'the resume sent nothing');
   writeFileSync(dotEnv, 'V2_EXPECTED_REWARDS_START_EPOCH=99\n');
   await assert.rejects(run('broadcast'), refusal('V2_EXPECTED_REWARDS_START_EPOCH'));
   assert.deepEqual(forgeCalls, [], 'the resume sent nothing');

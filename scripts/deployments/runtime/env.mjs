@@ -25,7 +25,9 @@ export async function assertDotEnvMatches(names, env, directory = CONTRACTS_ROOT
   }
   const comparable = (value) => value?.split(',').map((entry) => entry.trim().toLowerCase()).join(',');
   // Line by line: of two lines for one name Forge takes the first and Node the last. An empty value is no value to either.
-  const conflicts = new Set(text.split('\n').flatMap((line) => Object.entries(parseEnv(line)))
+  // Forge reads a name after a byte order mark, and after `export` with any space or tab; Node misses both.
+  const lines = text.replace(/^\uFEFF/, '').split('\n').map((line) => line.replace(/^\s*export[ \t]+/, ''));
+  const conflicts = new Set(lines.flatMap((line) => Object.entries(parseEnv(line)))
     .filter(([name, value]) => names.includes(name) && value !== '' && comparable(value) !== comparable(env[name]))
     .map(([name]) => name));
   if (conflicts.size) {
