@@ -10,6 +10,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Stake-backed usage policy (contracts): the commitment window is now an owner setting, `commitmentEpochs` (`setCommitmentEpochs`), instead of a fixed 10 epochs. It starts at 10, must stay below the seller pools' max lock, and a change applies to the next settlement. Migration M005 now also requires `STAKE_BACKED_COMMITMENT_EPOCHS` and sets it when it differs from 10. The policy is not deployed yet, so nothing on chain changes.
 
+### Fixed
+
+- CLI buyer and gateway: a request for a model that no known seller lists is answered at once with `404 model_not_found`, instead of `502` after a full network search. The buyer refreshes its seller list in the background, so a newly announced model is found on a later request. When the seller list is out of date, or the model is listed but not usable, the buyer still searches first and answers `502` as before.
+
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 
 ### Packages

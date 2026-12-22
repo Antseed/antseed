@@ -837,7 +837,7 @@ const MODEL_NOT_FOUND_REFRESH_THROTTLE_MS = 30_000
  * Right after start the first discovery sweep is still finding sellers, so a
  * model nobody serves yet may simply not have been found. Until the sweep ends
  * (at most this long after start) such a request waits a little for it, then
- * gets a retryable 503 `discovery_in_progress` instead of 502 `model_not_found`.
+ * gets a retryable 503 `discovery_in_progress` instead of `model_not_found`.
  */
 const INITIAL_DISCOVERY_MAX_MS = 120_000
 const INITIAL_DISCOVERY_REQUEST_WAIT_MS = 10_000
@@ -3475,7 +3475,8 @@ export class BuyerProxy {
   }
 
   /**
-   * A peer told us it does not serve the requested model. Our cached
+   * A peer told us it does not serve the requested model (or, with a null
+   * `peerId`, no cached peer lists it). Our cached
    * metadata for it is stale (the seller may have just unadvertised the
    * model after failing its own health checks), so refresh discovery
    * metadata in the background — throttled, since one broken model can
@@ -3487,14 +3488,14 @@ export class BuyerProxy {
    * stale catalog entry. The router still learns via `onResult(success:false)`
    * so scoring reflects the miss.
    */
-  private _onModelNotFound(peerId: string, requestedService: string | null): void {
+  private _onModelNotFound(peerId: string | null, requestedService: string | null): void {
     const now = this._now()
     if (now - this._lastModelNotFoundRefreshAtMs < MODEL_NOT_FOUND_REFRESH_THROTTLE_MS) {
       return
     }
     this._lastModelNotFoundRefreshAtMs = now
     log(
-      `Peer ${peerId.slice(0, 12)}... does not serve ${requestedService ?? 'the requested model'}; `
+      `${peerId ? `Peer ${peerId.slice(0, 12)}... does not serve` : 'No known peer serves'} ${requestedService ?? 'the requested model'}; `
       + 'refreshing peer metadata in background.',
     )
     void this._refreshPeersNow().catch(() => {})
@@ -5478,6 +5479,20 @@ export class BuyerProxy {
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
       const cacheAgeMs = Date.now() - this._cacheLastUpdatedAtMs
+      const modelNotFound = {
+        type: 'model_not_found',
+        code: 'model_not_found',
+        message: `No policy-allowed peer currently serves model "${requestedService}".`,
+        param: 'model',
+      }
+      // Nobody in a fresh cache lists the model at all: say so now instead of after a full sweep.
+      // A router's recommendation keeps the 502 that moves on to its next one.
+      if (selection.candidatePeers.length === 0 && cacheAgeMs <= this._peerCacheTtlMs
+        && source === 'direct' && !this._initialDiscoveryRunning()
+        && buildNetworkServiceOffers(peers, { includeFailing: true, modelKey: canonicalModelKey(requestedService) }).length === 0) {
+        this._onModelNotFound(null, requestedService)
+        return dispatchFailure(404, { 'content-type': 'application/json' }, JSON.stringify({ error: modelNotFound }))
+      }
       if ((selection.candidatePeers.length === 0 || cacheAgeMs > this._peerCacheTtlMs) && !this._initialDiscoveryRunning()) {
         discoveredPeers = await this._getPeers({ forceRefresh: true })
         selection = selectModelPeers(discoveredPeers)
@@ -5599,12 +5614,7 @@ export class BuyerProxy {
                 message: `No policy-allowed seller for model "${requestedService}" advertises required parameter(s): ${routeRequiredParameters.join(', ')}.`,
                 param: REQUIRED_PARAMETERS_HEADER,
               }
-            : {
-                type: 'model_not_found',
-                code: 'model_not_found',
-                message: `No policy-allowed peer currently serves model "${requestedService}".`,
-                param: 'model',
-              },
+            : modelNotFound,
         }))
       }
 

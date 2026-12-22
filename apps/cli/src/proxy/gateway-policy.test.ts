@@ -629,7 +629,7 @@ test('no policy, or one that changes nothing, routes like main; unknown models g
   const expected = { type: 'model_not_found', code: 'model_not_found', message: 'No policy-allowed peer currently serves model "qwen3-coder".', param: 'model' }
   for (const headers of [{}, { [GATEWAY_CONTROL_HEADER]: SECRET }, withPolicy({}), withPolicy({ sort: 'balanced', preferFreePeers: false, requireVerified: false, requireTee: false })]) {
     const res = await chat(h, headers, 'qwen3-coder')
-    assert.equal(res.status, 502)
+    assert.equal(res.status, 404)
     assert.deepEqual(((await res.json()) as any).error, expected)
   }
   for (const headers of [{}, withPolicy({ sort: 'balanced', preferFreePeers: false })]) {
@@ -705,11 +705,45 @@ test('once the first discovery ends, or after two minutes, unknown models get mo
   const h = await startHarness(t, [cheap])
   startDiscovery(h)
   ;(h.proxy as any)._initialDiscoveryPending = false
-  assert.equal((await chat(h, {}, 'qwen3-coder')).status, 502)
+  assert.equal((await chat(h, {}, 'qwen3-coder')).status, 404)
   startDiscovery(h, { startedAgoMs: 121_000 })
   const res = await chat(h, {}, 'qwen3-coder')
-  assert.equal(res.status, 502)
+  assert.equal(res.status, 404)
   assert.equal(((await res.json()) as any).error.code, 'model_not_found')
+})
+
+test('a model no known seller lists gets 404 at once, with one background refresh', async (t) => {
+  const h = await startHarness(t, [cheap])
+  delete (h.proxy as any)._getPeers
+  let started = 0
+  let finished = 0
+  ;(h.proxy as any)._refreshPeersNow = async () => {
+    started += 1
+    await new Promise((resolve) => setTimeout(resolve, 1_000))
+    finished += 1
+    return [cheap]
+  }
+  for (let i = 0; i < 2; i += 1) {
+    const res = await chat(h, {}, 'qwen3-coder')
+    assert.equal(res.status, 404)
+    assert.deepEqual(((await res.json()) as any).error, {
+      type: 'model_not_found', code: 'model_not_found', message: 'No policy-allowed peer currently serves model "qwen3-coder".', param: 'model',
+    })
+  }
+  assert.deepEqual([started, finished], [1, 0])
+})
+
+test('a stale peer cache, or a model listed only as failing, still waits for a refresh', async (t) => {
+  const services = { openai: { services: { 'qwen3-coder': ['openai-chat-completions' as const] } } }
+  const seller = { ...makePeer('e', { input: 1, output: 1, trust: 90 }), providerServiceApiProtocols: services }
+  const failing = { ...seller, providerServiceHealth: { openai: { services: { 'qwen3-coder': { status: 'failing' as const } } } } }
+  for (const [cached, updatedAtMs] of [[cheap, 1], [failing, Date.now()]] as const) {
+    const h = await startHarness(t, [cached])
+    delete (h.proxy as any)._getPeers
+    ;(h.proxy as any)._cacheLastUpdatedAtMs = updatedAtMs
+    ;(h.proxy as any)._refreshPeersNow = async () => [seller]
+    assert.equal((await chat(h, {}, 'qwen3-coder')).status, 200)
+  }
 })
 
 test('while the first discovery runs, a request starts no lookup and keeps to the wait budget with an empty cache', async (t) => {

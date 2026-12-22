@@ -790,7 +790,7 @@ openclaw gateway restart`,
         fix: 'The gateway on this computer isn\'t running. `antseed gateway service status` shows whether the service is installed and answering; `antseed gateway service install` starts it again.',
       },
       {
-        problem: 'OpenClaw lists `antseed/<id>` but every call returns `502 model_not_found`',
+        problem: 'OpenClaw lists `antseed/<id>` but every call returns `model_not_found`',
         fix:
           'No seller your routing policy allows currently advertises that model. Check `GET $ANTSEED_BASE_URL/models` with the bearer key and update `models[]`, or pick another model. If the error names a 40-character peer id instead of a model, the id was `<peerId>@<service-id>`, which OpenClaw cuts at the `@`; pin with a preset instead (see **Pick a model**).',
       },
@@ -1160,7 +1160,7 @@ ANTSEED_API_KEY=${GATEWAY_KEY}`,
           '`ANTSEED_API_KEY` in `.env` must hold a gateway key from the console. Restart with `genlayer up --reset` after changing it.',
       },
       {
-        problem: '`502 model_not_found` from a validator using e.g. `kimi-k2.6`',
+        problem: '`model_not_found` from a validator using e.g. `kimi-k2.6`',
         fix:
           'No seller your routing policy allows currently advertises that model. Check `GET /v1/models` on your gateway. Either pick a model from that list or remove that `antseed_<model>.json` file.',
       },
@@ -1282,7 +1282,7 @@ console.log(output);`,
 
 tokens: 1698 in, 215 out`,
         note:
-          'If you see `502 model_not_found`, no seller your routing policy allows currently advertises the id you passed - check `GET /v1/models`. A `401` means `ANTSEED_API_KEY` is missing or not a valid gateway key.',
+          'If you see `model_not_found`, no seller your routing policy allows currently advertises the id you passed - check `GET /v1/models`. A `401` means `ANTSEED_API_KEY` is missing or not a valid gateway key.',
       },
       {
         label: 'Check structured output',
