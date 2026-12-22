@@ -228,8 +228,7 @@ function computeAnnouncedServicesByProvider(peer: NetworkServiceCatalogPeer): Ma
   return byProvider;
 }
 
-/** The token prices a service announces, without the ones it leaves out. */
-function resolvePricing(peer: NetworkServiceCatalogPeer, provider: string, serviceId: string): Partial<ServiceTokenPricing> {
+function resolvePricing(peer: NetworkServiceCatalogPeer, provider: string, serviceId: string) {
   const providerPricing = peer.providerPricing?.[provider];
   const servicePricing = providerPricing?.services?.[serviceId];
   const defaults = providerPricing?.defaults;
@@ -248,14 +247,7 @@ function resolvePricing(peer: NetworkServiceCatalogPeer, provider: string, servi
   const cachedInputUsdPerMillion = servicePricing
     ? servicePricing.cachedInputUsdPerMillion
     : defaults?.cachedInputUsdPerMillion ?? peer.defaultCachedInputUsdPerMillion;
-  const { cacheWriteUsdPerMillion, contextTiers } = servicePricing ?? {};
-  return {
-    ...(inputUsdPerMillion !== undefined ? { inputUsdPerMillion } : {}),
-    ...(outputUsdPerMillion !== undefined ? { outputUsdPerMillion } : {}),
-    ...(cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion } : {}),
-    ...(cacheWriteUsdPerMillion !== undefined ? { cacheWriteUsdPerMillion } : {}),
-    ...(contextTiers !== undefined ? { contextTiers } : {}),
-  };
+  return { inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion, cacheWriteUsdPerMillion: servicePricing?.cacheWriteUsdPerMillion, contextTiers: servicePricing?.contextTiers };
 }
 
 function resolveImagePriceRange(peer: NetworkServiceCatalogPeer, provider: string, serviceId: string) {
@@ -304,6 +296,7 @@ export function buildNetworkServiceOffers(
         const categories = peer.providerServiceCategories?.[provider]?.services?.[serviceId];
         const protocol = resolveServiceProtocol(protocols, provider);
         const type = serviceOfferType(protocol, capabilities);
+        const pricing = resolvePricing(peer, provider, serviceId);
         const unitPriced = type === 'video' || type === 'speech';
         if (!verifierIds) {
           verifierIds = parseVerifierCapabilities(peer.capabilities).supported;
@@ -321,7 +314,12 @@ export function buildNetworkServiceOffers(
           peerId: peer.peerId,
           ...(peer.displayName ? { displayName: peer.displayName } : {}),
           ...(peer.reputationScore !== undefined ? { reputationScore: peer.reputationScore } : {}),
-          ...(unitPriced ? { unitBillingModels: billingModels } : resolvePricing(peer, provider, serviceId)),
+          ...(!unitPriced && pricing.inputUsdPerMillion !== undefined ? { inputUsdPerMillion: pricing.inputUsdPerMillion } : {}),
+          ...(!unitPriced && pricing.outputUsdPerMillion !== undefined ? { outputUsdPerMillion: pricing.outputUsdPerMillion } : {}),
+          ...(!unitPriced && pricing.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: pricing.cachedInputUsdPerMillion } : {}),
+          ...(!unitPriced && pricing.cacheWriteUsdPerMillion !== undefined ? { cacheWriteUsdPerMillion: pricing.cacheWriteUsdPerMillion } : {}),
+          ...(!unitPriced && pricing.contextTiers !== undefined ? { contextTiers: pricing.contextTiers } : {}),
+          ...(unitPriced ? { unitBillingModels: peer.providerServiceUnitBillingModels?.[provider]?.services[serviceId] } : {}),
           ...resolveImagePriceRange(peer, provider, serviceId),
           ...(health ? { health } : {}),
           ...(performance ? { performance } : {}),

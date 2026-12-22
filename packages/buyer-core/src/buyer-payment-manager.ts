@@ -2156,23 +2156,20 @@ export class BuyerPaymentManager {
       ? this.getRequestBilling(responseStats.requestId)
       : undefined;
 
-    const reportedUsage = {
-      inputTokens: responseStats.reportedInputTokens ?? 0n,
-      cachedInputTokens: responseStats.reportedCachedInputTokens ?? 0n,
-      outputTokens: responseStats.reportedOutputTokens ?? 0n,
-      cacheWriteInputTokens: responseStats.reportedCacheWriteInputTokens,
-    };
-
+    const cacheWriteInputTokens = Number(responseStats.reportedCacheWriteInputTokens ?? 0n);
     const unitBillingModel = requestBilling?.unitModel;
     if (responseStats.unitUsage && unitBillingModel && requestBilling) {
       // Hybrid image path: token cost is still computed from the token
       // counts; unit billing only validates non-token unit cost.
-      estimatedInputTokens = reportedUsage.inputTokens;
-      estimatedCachedInputTokens = reportedUsage.cachedInputTokens;
-      estimatedOutputTokens = reportedUsage.outputTokens;
+      estimatedInputTokens = responseStats.reportedInputTokens ?? 0n;
+      estimatedCachedInputTokens = responseStats.reportedCachedInputTokens ?? 0n;
+      estimatedOutputTokens = responseStats.reportedOutputTokens ?? 0n;
+      const freshInputTokens = estimatedCachedInputTokens > 0n
+        ? BigInt(Math.max(0, Number(estimatedInputTokens) - Number(estimatedCachedInputTokens)))
+        : estimatedInputTokens;
       const pricing = requestBilling.tokenPricing ?? this.getSessionPricing(sellerPeerId, responseStats.service);
       const tokenCost = pricing
-        ? computeUsageCostUsdc(reportedUsage, pricing)
+        ? computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(estimatedCachedInputTokens), cacheWriteInputTokens)
         : 0n;
       const unitCost = validateUnitNormalizedCost(unitBillingModel, requestBilling.context, responseStats.unitUsage);
       buyerEstimatedRequestCost = tokenCost + unitCost;
@@ -2180,15 +2177,22 @@ export class BuyerPaymentManager {
         `[BuyerPayment] Hybrid billing-estimated cost=${buyerEstimatedRequestCost} service=${responseStats.service ?? 'unknown'}`,
       );
     } else if (hasReportedTokens) {
-      estimatedInputTokens = reportedUsage.inputTokens;
-      estimatedCachedInputTokens = reportedUsage.cachedInputTokens;
-      estimatedOutputTokens = reportedUsage.outputTokens;
+      estimatedInputTokens = responseStats.reportedInputTokens ?? 0n;
+      estimatedOutputTokens = responseStats.reportedOutputTokens ?? 0n;
+      const cachedInputTokens = responseStats.reportedCachedInputTokens ?? 0n;
+      estimatedCachedInputTokens = cachedInputTokens;
+      // For cost estimation, reportedInputTokens is normalized to total logical
+      // input tokens (fresh + cached), so split fresh by subtracting cached.
+      const freshInputTokens = cachedInputTokens > 0n
+        ? BigInt(Math.max(0, Number(estimatedInputTokens) - Number(cachedInputTokens)))
+        : estimatedInputTokens;
       // Compute cost from reported tokens using service-specific pricing
       // (a worker's at the request's own pricing, as NeedAuth checks it).
       const pricing = (workerUsage ? requestBilling?.tokenPricing : undefined)
         ?? this.getSessionPricing(sellerPeerId, responseStats.service);
       if (pricing) {
-        buyerEstimatedRequestCost = computeUsageCostUsdc(reportedUsage, pricing);
+        const cost = computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(cachedInputTokens), cacheWriteInputTokens);
+        buyerEstimatedRequestCost = cost;
       } else if (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost > 0n) {
         // No local pricing available (e.g. after buyer restart before session pricing is restored).
         // Use seller's claimed cost for verifiedCost accumulation so _maxSignable can grow.
@@ -2198,7 +2202,7 @@ export class BuyerPaymentManager {
         buyerEstimatedRequestCost = 0n;
       }
       debugLog(
-        `[BuyerPayment] Using reported tokens: in=${estimatedInputTokens} cached=${estimatedCachedInputTokens} out=${estimatedOutputTokens} cost=${buyerEstimatedRequestCost}`,
+        `[BuyerPayment] Using reported tokens: in=${estimatedInputTokens} cached=${cachedInputTokens} out=${estimatedOutputTokens} cost=${buyerEstimatedRequestCost}`,
       );
     } else {
       // Fall back to byte-based estimation

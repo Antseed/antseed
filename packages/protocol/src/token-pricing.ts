@@ -14,8 +14,6 @@ export const MAX_EXTENDED_USD_PER_MILLION = 1_000_000;
 /** A buyer accepts a cache-write price up to this multiple of its input cap. */
 export const CACHE_WRITE_CAP_INPUT_MULTIPLE = 2;
 
-export type { PricingLevel };
-
 /** Whether a price needs a buyer that knows cache-write prices and context tiers. */
 export function hasExtendedTokenPricing(pricing: ServiceTokenPricing | null | undefined): boolean {
   return pricing?.cacheWriteUsdPerMillion !== undefined || pricing?.contextTiers !== undefined;

@@ -567,6 +567,7 @@ export class SellerRequestHandler {
         return;
       }
 
+
       const requestPricing = this.resolveProviderPricing(provider, request);
       // A buyer that can't read cache-write or context-tier prices would refuse to pay the bill. It does not
       // see the service in its metadata, but can still ask for it by name: refuse before any work or payment.
@@ -1963,8 +1964,13 @@ export class SellerRequestHandler {
     request: SerializedHttpRequest,
   ): ServiceTokenPricing {
     const requestedService = this._extractRequestedService(request);
-    const servicePricing = requestedService ? provider.pricing.services?.[requestedService] : undefined;
-    return billedServicePricing(servicePricing ?? provider.pricing.defaults);
+    if (requestedService) {
+      const servicePricing = provider.pricing.services?.[requestedService];
+      if (servicePricing) {
+        return billedServicePricing(servicePricing);
+      }
+    }
+    return provider.pricing.defaults;
   }
 
   resolveProviderUnitBillingModel(
