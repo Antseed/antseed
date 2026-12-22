@@ -524,6 +524,7 @@ export function scoreAdaptiveRoute(
   timeValueUsdPerSecond = DEFAULT_TIME_VALUE_USD_PER_SECOND,
 ): AdaptiveRouteScore {
   const probability = successProbability(stats, reportedSuccessPrior(input.reported) ?? SELLER_SUCCESS_PRIOR)
+  // A streamed media answer counts until its end; what is shown and sorted as the seller's latency stays its start.
   const ownFirstTokenMs = observedRankingMs(stats, shape)
   // The first-token time a seller reports is timed on generated text, so it says nothing of when media comes.
   const reportedFirstTokenMs = shape.media ? undefined : input.reported?.firstTokenMsP50
@@ -554,7 +555,7 @@ export function scoreAdaptiveRoute(
     unhealthy: probability < UNHEALTHY_SUCCESS_PROBABILITY,
     stale: now - lastObservedAt >= SELLER_STALE_AFTER_MS,
     stats,
-    observedFirstTokenMs: ownFirstTokenMs,
+    observedFirstTokenMs: observedFirstTokenMs(stats, shape),
     observedTokensPerSecond: ownTokensPerSecond,
   }
 }

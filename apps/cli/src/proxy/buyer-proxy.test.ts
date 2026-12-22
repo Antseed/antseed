@@ -8737,7 +8737,7 @@ test('a streamed image is timed by its first frame, and its billed tokens give t
   const health = sellerHealthOf(proxy, slow, clock.now())
   assert.equal(health.media.firstTokenMs, null)
   assert.equal(health.media.streamFirstTokenMs, SELLER_MS)
-  assert.ok(health.media.streamCompleteMs >= SELLER_MS, 'the end of the stream is timed for ranking')
+  assert.equal(health.media.streamCompleteMs, SELLER_MS + 39_000, 'the end of the stream is timed for ranking')
   assert.equal(health.streamFirstTokenMs, null)
   assert.equal(health.tokensPerSecond, null)
 })
@@ -8872,11 +8872,14 @@ test('the route preview of an image-only model ranks its sellers on their image 
   // seller reports the faster text, so only image timings can put the other first.
   slow.providerServicePerformance = { openai: { services: { 'gpt-5': { requests: 300, successRate: 1, firstTokenMsP50: 300, tokensPerSecondP50: 90 } } } }
   const recordImageTiming = (peer: PeerInfo, firstTokenMs: number, streamed = false) =>
-    proxy['_recordSellerSuccess'](peer.peerId, 'gpt-5', { firstTokenMs, streamed, media: true, outputTokens: IMAGE_USAGE.output_tokens })
+    proxy['_recordSellerSuccess'](peer.peerId, 'gpt-5', {
+      firstTokenMs, streamed, media: true, outputTokens: IMAGE_USAGE.output_tokens, ...(streamed ? { streamMs: 800 } : {}),
+    })
   for (let i = 0; i < 3; i += 1) {
     recordImageTiming(slow, 50_000)
     recordImageTiming(other, 5_000)
-    // Its streams start at once, which says nothing of how long a whole image takes: the preview ranks whole ones.
+    // Its streams start at once and end within a second, which says nothing of how long a whole image takes: the
+    // preview ranks whole ones.
     recordImageTiming(slow, 100, true)
   }
 

@@ -670,8 +670,9 @@ describe('seller health', () => {
     const shape = { inputTokens: 1_000, outputTokens: 400, streamed: true, media: true };
     const earlyStats = book.stats(early.peerId, early.serviceId, NOW);
     const doneStats = book.stats(done.peerId, done.serviceId, NOW);
-    expect(scoreAdaptiveRoute(early, earlyStats, shape, network, NOW).expectedSeconds).toBe(60);
-    expect(scoreAdaptiveRoute(done, doneStats, shape, network, NOW).expectedSeconds).toBe(5);
+    // The latency shown and sorted on is still when each starts.
+    expect(scoreAdaptiveRoute(early, earlyStats, shape, network, NOW)).toMatchObject({ expectedSeconds: 60, observedFirstTokenMs: 1_000 });
+    expect(scoreAdaptiveRoute(done, doneStats, shape, network, NOW)).toMatchObject({ expectedSeconds: 5, observedFirstTokenMs: 3_000 });
     expect(order([early, done], book, {}, shape).ordered.map((route) => route.peerId)).toEqual([done.peerId, early.peerId]);
     // The wait before trying another seller still runs from the first frame.
     expect(adaptiveFirstTokenTimeoutMs(earlyStats, 400, true, { media: true })).toBe(30_000);
