@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Stake-backed usage policy (contracts): the commitment window is now an owner setting, `commitmentEpochs` (`setCommitmentEpochs`), instead of a fixed 10 epochs. It starts at 10, must stay below the seller pools' max lock, and a change applies to the next settlement. Migration M005 now also requires `STAKE_BACKED_COMMITMENT_EPOCHS` and sets it when it differs from 10. The policy is not deployed yet, so nothing on chain changes.
+
 ### Fixed
 
 - Agent sellers (`@antseed/ant-agent`, CLI): buyers of agent services pay for every model call that completes in a completed request, as far as the upstream reports its token usage. An agent that uses its tools answers one request with several model calls, one per tool round plus the answer, and each call resends the conversation. Before, only part of that usage was billed (in most formats, just the last call), so the seller lost the rest. The token usage at the end of the answer is now the sum of the calls, with fresh input, cached input and output counted apart, and buyer and seller price the request from it. Requests that use tools therefore show more tokens and cost more. A request answered in one model call, and a request whose last call fails, cost the same as before. Sellers who raised their price to make up for the unbilled calls should lower it when they update.
