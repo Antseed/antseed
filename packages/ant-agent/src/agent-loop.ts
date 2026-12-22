@@ -290,18 +290,13 @@ export async function runAgentLoopStream(
   const usage = new LoopUsage(format);
   const sent: Uint8Array[] = [];
   let headersSent = false;
-  /** The headers of the event stream the buyer receives, once it started. */
-  let streamHeaders: Record<string, string> | undefined;
   let messageStartSent = false;
   const onResponseStart = (res: SerializedHttpResponse): void => {
     if (headersSent) return;
     headersSent = true;
-    if (!Object.entries(res.headers).some(([name, value]) => name.toLowerCase() === 'content-type' && value.includes('json'))) streamHeaders = res.headers;
     sent.push(res.body);
     callbacks.onResponseStart(res);
   };
-  const finish = (requestBody: Uint8Array, response: SerializedHttpResponse, end: AnswerEnd): SerializedHttpResponse =>
-    (streamHeaders ? { ...usage.finish(requestBody, end.deliver(response), end), headers: streamHeaders } : usage.finish(requestBody, response, end));
 
   for (let i = 0; i < maxIterations; i++) {
     debugLog(`${reqTag}: stream iteration ${i + 1}/${maxIterations}`);
@@ -341,7 +336,6 @@ export async function runAgentLoopStream(
       streamResponse = await inner.handleRequestStream!(augReq, {
         onResponseStart,
         onResponseChunk: (chunk) => {
-          end.isUsed ||= chunk.done || chunk.data.length > 0;
           // Once suppression starts, drop everything of this iteration, including the provider's done chunk.
           if (suppressingChunks) return;
           forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (c) => {
@@ -350,27 +344,26 @@ export async function runAgentLoopStream(
         },
       });
     } catch (err) {
-      end.release();
-      // Part of an answer can't be taken back, and a stream that only just started has no answer yet: the request fails.
-      if (streamHeaders && (end.isUsed || usage.calls === 0)) throw err;
       // If streaming fails, try non-streaming fallback with tool call stripping
       debugLog(`${reqTag}: stream failed, falling back to non-streaming`);
+      end.release();
       const augReqNonStream: SerializedHttpRequest = {
         ...req,
         body: encoder.encode(JSON.stringify({ ...body, stream: false })),
       };
       const response = await inner.handleRequest(augReqNonStream);
-      if (streamHeaders) return finish(augReqNonStream.body, response, end);
-      let cleanedResponse = response;
+      let responseBody: Uint8Array = response.body;
       try {
         const parsed = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
-        cleanedResponse = usage.finish(augReqNonStream.body, response, undefined, stripInternalToolCalls(parsed, format));
+        const cleaned = stripInternalToolCalls(parsed, format);
+        responseBody = encoder.encode(JSON.stringify(cleaned));
       } catch { /* non-JSON — use as-is */ }
+      const cleanedResponse = { ...response, body: responseBody };
       if (!headersSent) {
         callbacks.onResponseStart(cleanedResponse);
         headersSent = true;
       }
-      callbacks.onResponseChunk({ requestId: req.requestId, data: cleanedResponse.body, done: true });
+      callbacks.onResponseChunk({ requestId: req.requestId, data: responseBody, done: true });
       return cleanedResponse;
     }
 
@@ -380,12 +373,12 @@ export async function runAgentLoopStream(
       responseBody = parseSSEResponse(streamResponse.body, format);
     } catch {
       // Can't parse — treat as done
-      return finish(augReq.body, streamResponse, end);
+      return usage.finish(augReq.body, streamResponse, end);
     }
 
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
-      const response = finish(augReq.body, streamResponse, end);
+      const response = usage.finish(augReq.body, streamResponse, end);
       if (suppressingChunks) {
         // We suppressed chunks (detected internal tool call) but inspectResponse
         // resolved as done (e.g. mixed buyer+internal calls). Close the buyer's stream.
@@ -426,12 +419,11 @@ export async function runAgentLoopStream(
   const response = await inner.handleRequestStream!(finalReq, {
     onResponseStart,
     onResponseChunk: (chunk) => {
-      end.isUsed ||= chunk.done || chunk.data.length > 0;
       forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { end.marker(c); });
     },
   }).catch((err: unknown) => {
     end.release();
     throw err;
   });
-  return finish(finalReq.body, response, end);
+  return usage.finish(finalReq.body, response, end);
 }
