@@ -886,13 +886,39 @@ test('the balance is read again after a send: a batch that spends a top-up warns
       }
       assert.deepEqual(await gas({ errors: [], ethBalanceWei: 1n }), [['verifier.gas_low'], false, '1'])
       const report: SubmitReport = { errors: [], ethBalanceWei: before, sent: submitted > 0 }
-      const startedAt = Date.now()
       await rereadBalanceAfterSend(report, { submitted, notMined: unmined ? 1 : 0, failures: [] }, read, 20)
       assert.deepEqual(await gas(report), expect, name)
-      if (report.ethBalanceAt) assert.ok(report.ethBalanceAt >= startedAt && (await readVerifierHealth(dir))!.submit!.ethBalanceAt === report.ethBalanceAt, 'the time of the reading')
       if (!report.ethBalanceBeforeSend) continue
       assert.equal((await gas({ errors: [], idle: true }))[1], false, `${name}: nor does a later submit that reads no balance`)
       assert.equal((await gas({ errors: [], idle: true, ethBalanceWei: before }))[1], true, `${name}: the next reading does`)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+test('a gas alert ends with a balance read after the send while the submit failure stays', async () => {
+  const enough = 5_000_000_000_000_000n
+  const failures = [{ stage: 'transaction' as const, error: new Error('execution reverted') }]
+  for (const readAfterSend of [true, false]) {
+    const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-mixed-'))
+    try {
+      const recovered = async (report: SubmitReport) => {
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        await recordSubmitHealth(dir, report)
+        const health = (await readVerifierHealth(dir))!
+        assert.equal(health.submit!.kind, 'failed')
+        return checkVerifier({ health, watchAlive: true }, Date.now()).recovered.some(({ type }) => type === 'verifier.gas_ok')
+      }
+      await recordSubmitHealth(dir, { errors: [], ethBalanceWei: 1n })
+      // One model sent, another failed.
+      const report: SubmitReport = { errors: [...failures], sent: true, ethBalanceWei: enough }
+      await rereadBalanceAfterSend(report, { submitted: 1, notMined: 0, failures }, async () => {
+        if (!readAfterSend) throw new Error('RPC down')
+        return enough - 1n
+      })
+      assert.equal(await recovered(report), readAfterSend)
+      if (!readAfterSend) assert.equal(await recovered({ errors: [], idle: true, ethBalanceWei: enough }), true, 'a submit with only held work reads the balance')
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

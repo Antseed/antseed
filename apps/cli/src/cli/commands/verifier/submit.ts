@@ -964,7 +964,7 @@ export async function rereadBalanceAfterSend(
   clearTimeout(timer)
   // Unchanged after a send: the RPC node is behind.
   report.ethBalanceBeforeSend = after === null || after === report.ethBalanceWei || tally.notMined > 0
-  if (after !== null) Object.assign(report, { ethBalanceWei: after, ethBalanceAt: Date.now() })
+  if (after !== null) report.ethBalanceWei = after
 }
 
 /**
