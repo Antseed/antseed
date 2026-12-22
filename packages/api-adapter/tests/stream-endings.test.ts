@@ -529,7 +529,6 @@ describe('an answer cut at a limit, for a Responses client', () => {
     ['Chat content_filter', CHAT, chatBody('content_filter'), chatStream('content_filter'), 'content_filter'],
     ['Messages max_tokens', MESSAGES, messagesBody('max_tokens'), messagesStream('max_tokens'), 'max_output_tokens'],
     ['Messages model_context_window_exceeded', MESSAGES, messagesBody('model_context_window_exceeded'), messagesStream('model_context_window_exceeded'), 'max_output_tokens'],
-    ['Messages schema_enforcement_failed', MESSAGES, messagesBody('schema_enforcement_failed'), messagesStream('schema_enforcement_failed'), 'max_output_tokens'],
   ];
 
   it.each(CASES)('reports %s in a not-streamed answer', (_label, from, body, _frames, reason) => {
@@ -579,6 +578,19 @@ describe('an answer cut at a limit, for a Responses client', () => {
     expect(done.map((frame) => frame.item.status)).toEqual(['incomplete']);
     expect(done.map((frame) => frame.item)).toEqual(final.response.output);
     expect(events.at(-1)?.data).toBe('[DONE]');
+  });
+
+  it('reports Messages schema_enforcement_failed as incomplete without claiming a token limit, and as length to a Chat client', () => {
+    const body = response(messagesBody('schema_enforcement_failed'));
+    const frames = messagesStream('schema_enforcement_failed');
+    const buffered = (to: StreamProtocol) => JSON.parse(decoder.decode(transformResponse(body, { from: MESSAGES, to, fallbackModel: 'm' })!.body)) as Json;
+    const streamed = JSON.parse(translate(MESSAGES, RESPONSES, frames).at(-2)!.data) as Json;
+    expect(streamed.type).toBe('response.incomplete');
+    for (const answer of [buffered(RESPONSES), streamed.response]) {
+      expect([answer.status, answer.incomplete_details, answer.output[0].status, answer.output_text]).toEqual(['incomplete', undefined, 'incomplete', 'The answer is']);
+    }
+    const chatReasons = jsonFrames(translate(MESSAGES, CHAT, frames)).map((frame) => frame.choices?.[0]?.finish_reason).filter(Boolean);
+    expect([buffered(CHAT).choices[0].finish_reason, ...chatReasons]).toEqual(['length', 'length']);
   });
 
   it('marks only the cut item incomplete in a streamed answer', () => {

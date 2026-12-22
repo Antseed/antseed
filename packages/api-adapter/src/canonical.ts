@@ -195,7 +195,9 @@ function assignToolsAndToolChoice(
 function jsonOutputFormat(format: unknown): Record<string, unknown> | undefined {
   const { type, ...fields } = (format ?? {}) as Record<string, unknown>;
   if (type === 'json_object') return { type };
-  return type === 'json_schema' ? { type, json_schema: fields.json_schema ?? fields } : undefined;
+  const named = (fields.json_schema ?? fields) as Record<string, unknown>;
+  // Chat Completions allows a format without its schema, Responses does not.
+  return type === 'json_schema' && named.schema ? { type, json_schema: named } : undefined;
 }
 
 const STRICT_KEYWORDS = new Set(['type', 'title', 'description', 'enum', 'anyOf', 'items', 'properties', 'required', 'additionalProperties']);

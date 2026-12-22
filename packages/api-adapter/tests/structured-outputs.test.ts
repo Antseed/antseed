@@ -15,7 +15,7 @@ const schema = closed({ city: text });
 
 /** The body a seller that speaks `to` receives for a client request in `from` carrying `fields`. */
 function translated(from: ServiceApiProtocol, to: ServiceApiProtocol, fields: Fields): Fields {
-  const prompt = from === RESPONSES ? { input: 'Where?' } : { messages: [{ role: 'user', content: 'Where?' }] };
+  const prompt = from === RESPONSES ? { input: 'Where? Answer in JSON.' } : { messages: [{ role: 'user', content: 'Where? Answer in JSON.' }] };
   const result = transformRequest({
     requestId: 'req-structured-outputs', method: 'POST', path: '/', headers: { 'content-type': 'application/json' },
     body: encodeJson({ model: 'example-model', ...prompt, ...fields }),
@@ -76,6 +76,10 @@ describe('JSON output format of a translated request', () => {
     expect(translated(from, to, JSON_MODE[from]!)).toMatchObject(JSON_MODE[to]!);
   });
 
+  it('is left out for Responses without the schema it requires there', () => {
+    expect(translated(CHAT, RESPONSES, format(CHAT, undefined, { description: 'A city' }))).toEqual(translated(CHAT, RESPONSES, {}));
+  });
+
   it('is kept beside the effort of a Messages request', () => {
     expect(translated(CHAT, MESSAGES, { ...format(CHAT, schema), reasoning_effort: 'high' }).output_config)
       .toEqual({ effort: 'high', format: { type: 'json_schema', schema } });
@@ -119,7 +123,7 @@ describe('a request main accepts is not refused for a schema the other API would
     const strictTools = (own: unknown, count: number) => (translated(CHAT, MESSAGES, tools(CHAT, own, { strict: true }, count)).tools as Fields[]).filter((tool) => tool.strict).length;
     expect([strictTools(schema, 20), strictTools(schema, 21)]).toEqual([20, 0]);
     expect([strictTools(FITS.nested, 8), strictTools(FITS.nested, 9)]).toEqual([8, 0]);
-    const messages = [{ role: 'user', content: 'Where?' }, { role: 'assistant', content: '{' }];
+    const messages = [{ role: 'user', content: 'Where? Answer in JSON.' }, { role: 'assistant', content: '{' }];
     expect(translated(CHAT, MESSAGES, { messages, ...format(CHAT, schema) })).toEqual(translated(CHAT, MESSAGES, { messages }));
   });
 });
