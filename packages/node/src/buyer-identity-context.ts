@@ -4,6 +4,13 @@ import type { SerializedHttpRequest, SerializedHttpResponse } from "./types/http
 import { ConnectionState } from "./types/connection.js";
 import { ConnectionManager, type PeerConnection } from "./p2p/connection-manager.js";
 import { getOrOpenOutboundConnection } from "./p2p/outbound-connection.js";
+import {
+  bindPeerMux,
+  muxMatchesConnection,
+  muxOwnedByClosingConnection,
+  paymentMuxOwnedByConnection,
+  retryOnConnectionNotOpen,
+} from "./p2p/mux-binding.js";
 import { FrameDecoder, encodeFrame } from "./p2p/message-protocol.js";
 import { KeepaliveManager, buildPongPayload } from "./p2p/keepalive.js";
 import { MessageType } from "./types/protocol.js";
@@ -27,6 +34,7 @@ import {
   type RequestStreamCallbacks,
 } from "./buyer-request-handler.js";
 import { debugWarn } from "./utils/debug.js";
+import { NodeWorkerE2EClient, type NodeWorkerE2EClientOptions } from './colony-pool/client.js';
 
 /** The identity loaded from the node's own data dir. */
 export const DEFAULT_BUYER_IDENTITY = "default";
@@ -66,9 +74,13 @@ export interface BuyerIdentityContextOptions {
     requestTimeoutMs?: number;
     maxStreamBufferBytes?: number;
     maxStreamDurationMs?: number;
+    maxVideoDownloadBytes?: number;
   };
   maxUploadBodyBytes?: number;
   requireSecureTransport?: boolean;
+  allowPrivateAddresses?: boolean;
+  /** The node's colony pool trust policy, applied to this identity's requests too. */
+  workerPolicy?: NodeWorkerE2EClientOptions;
   /** Free-tier delegations header for this identity's requests, or null. */
   freeTierDelegationsHeader?: () => string | null;
   shared: BuyerIdentitySharedServices;
@@ -94,6 +106,7 @@ export class BuyerIdentityContext {
   readonly freeUsageManager: BuyerFreeUsageManager | null;
   private readonly _handler: BuyerRequestHandler;
   private readonly _muxes = new Map<PeerId, ProxyMux>();
+  private readonly _muxConnections = new WeakMap<object, PeerConnection>();
   private readonly _paymentMuxes = new Map<PeerId, PaymentMux>();
   private readonly _verificationMuxes = new Map<PeerId, VerificationMux>();
   private readonly _decoders = new Map<PeerId, FrameDecoder>();
@@ -158,12 +171,14 @@ export class BuyerIdentityContext {
       getVerificationMux: (peerId, conn) => this._getOrCreateVerificationMux(peerId, conn as PeerConnection),
       registerPaymentMux: (peerId, mux) => this._paymentMuxes.set(peerId, mux),
       ...(_options.freeTierDelegationsHeader ? { freeTierDelegationsHeader: _options.freeTierDelegationsHeader } : {}),
+      workerE2E: new NodeWorkerE2EClient(this.identity.wallet, _options.workerPolicy ?? {}),
     });
   }
 
   static async create(options: BuyerIdentityContextOptions): Promise<BuyerIdentityContext> {
     const connectionManager = await ConnectionManager.init(undefined, {
       requireSecureTransport: options.requireSecureTransport,
+      allowPrivateAddresses: options.allowPrivateAddresses,
     });
     connectionManager.setLocalIdentity(options.identity);
     connectionManager.on("error", (err: Error) => {
@@ -182,21 +197,24 @@ export class BuyerIdentityContext {
     callbacks: RequestStreamCallbacks | undefined,
     options?: RequestExecutionOptions,
   ): Promise<SerializedHttpResponse> {
-    return this._handler.sendRequest(peer, req, callbacks, options);
+    return retryOnConnectionNotOpen(() => this._handler.sendRequest(peer, req, callbacks, options));
   }
 
-  async connect(peer: PeerInfo): Promise<PeerConnection> {
-    const conn = await getOrOpenOutboundConnection(
-      this._connectionManager,
-      peer,
-      this._options.shared.peerCapabilities,
-      (opened) => this._wireConnection(opened, peer.peerId),
-    );
-    this._getOrCreateMux(peer.peerId, conn);
-    if (this.negotiator) {
-      this._paymentMuxes.set(peer.peerId, this.negotiator.getOrCreatePaymentMux(peer.peerId, conn));
-    }
-    return conn;
+  connect(peer: PeerInfo): Promise<PeerConnection> {
+    return retryOnConnectionNotOpen(async () => {
+      const conn = await getOrOpenOutboundConnection(
+        this._connectionManager,
+        peer,
+        this._options.shared.peerCapabilities,
+        (opened) => this._wireConnection(opened, peer.peerId),
+        { allowPrivateAddresses: this._options.allowPrivateAddresses },
+      );
+      this._getOrCreateMux(peer.peerId, conn);
+      if (this.negotiator) {
+        this._paymentMuxes.set(peer.peerId, this.negotiator.getOrCreatePaymentMux(peer.peerId, conn));
+      }
+      return conn;
+    });
   }
 
   /** Session hash of this identity's encrypted TCP connection to a seller, else null. */
@@ -229,21 +247,25 @@ export class BuyerIdentityContext {
   }
 
   private _getOrCreateMux(peerId: PeerId, conn: PeerConnection): ProxyMux {
-    let mux = this._muxes.get(peerId);
-    if (!mux) {
-      mux = new ProxyMux(conn, { maxUploadBodyBytes: this._options.maxUploadBodyBytes });
-      this._muxes.set(peerId, mux);
-    }
-    return mux;
+    return bindPeerMux(
+      peerId,
+      conn,
+      this._muxes,
+      this._muxConnections,
+      () => new ProxyMux(conn, { maxUploadBodyBytes: this._options.maxUploadBodyBytes }),
+      (existing) => existing.abortPendingUploads(),
+    );
   }
 
   private _getOrCreateVerificationMux(peerId: PeerId, conn: PeerConnection): VerificationMux {
-    let mux = this._verificationMuxes.get(peerId);
-    if (!mux) {
-      mux = new VerificationMux(conn);
-      this._verificationMuxes.set(peerId, mux);
-    }
-    return mux;
+    return bindPeerMux(
+      peerId,
+      conn,
+      this._verificationMuxes,
+      this._muxConnections,
+      () => new VerificationMux(conn),
+      (existing) => existing.close(),
+    );
   }
 
   /** Frame dispatch and keepalive for an outbound connection to a seller. */
@@ -264,9 +286,9 @@ export class BuyerIdentityContext {
         conn.fail(err instanceof Error ? err : new Error(message));
         return;
       }
-      const proxyMux = this._muxes.get(peerId);
-      const paymentMux = this._paymentMuxes.get(peerId);
-      const verificationMux = this._verificationMuxes.get(peerId);
+      const proxyMux = muxMatchesConnection(this._muxConnections, this._muxes.get(peerId), conn);
+      const paymentMux = paymentMuxOwnedByConnection(this._paymentMuxes.get(peerId), conn);
+      const verificationMux = muxMatchesConnection(this._muxConnections, this._verificationMuxes.get(peerId), conn);
       for (const frame of frames) {
         if (frame.type === MessageType.Ping) {
           if (isOpen()) {
@@ -290,15 +312,24 @@ export class BuyerIdentityContext {
 
     conn.on("stateChange", (state: ConnectionState) => {
       if (state !== ConnectionState.Closed && state !== ConnectionState.Failed) return;
+      const isCurrentSession = this._decoders.get(peerId) === decoder;
+      const proxyMux = this._muxes.get(peerId);
+      if (muxOwnedByClosingConnection(this._muxConnections, proxyMux, conn, isCurrentSession)) {
+        proxyMux!.abortPendingUploads();
+        this._muxes.delete(peerId);
+      }
+      if (paymentMuxOwnedByConnection(this._paymentMuxes.get(peerId), conn)) {
+        this._paymentMuxes.delete(peerId);
+      }
+      const verificationMux = this._verificationMuxes.get(peerId);
+      if (muxOwnedByClosingConnection(this._muxConnections, verificationMux, conn, isCurrentSession)) {
+        verificationMux!.close();
+        this._verificationMuxes.delete(peerId);
+      }
       // A reconnect may already have replaced this connection's session.
-      if (this._decoders.get(peerId) !== decoder) return;
+      if (!isCurrentSession) return;
       this._keepalives.get(peerId)?.stop();
       this._keepalives.delete(peerId);
-      this._muxes.get(peerId)?.abortPendingUploads();
-      this._muxes.delete(peerId);
-      this._paymentMuxes.delete(peerId);
-      this._verificationMuxes.get(peerId)?.close();
-      this._verificationMuxes.delete(peerId);
       this._decoders.delete(peerId);
       this.negotiator?.onPeerDisconnect(peerId);
       this.freeUsageManager?.onPeerDisconnect(peerId);
@@ -308,6 +339,7 @@ export class BuyerIdentityContext {
       sendPing: (payload: Uint8Array) => {
         if (isOpen()) conn.trySend(encodeFrame({ type: MessageType.Ping, messageId: 0, payload }));
       },
+      receivedBytes: () => conn.receivedBytes,
       onDead: () => {
         if (!isOpen()) return;
         debugWarn(`[Node:${this.name}] Keepalive timeout for ${peerId.slice(0, 12)}...`);

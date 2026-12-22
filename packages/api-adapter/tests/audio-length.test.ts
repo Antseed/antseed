@@ -85,6 +85,8 @@ describe('audioSourceLengthProblem', () => {
     expect(audioSourceLengthProblem(voice, 5)).toBeNull();
     expect(audioSourceLengthProblem(voice, '5')).toBeNull();
     expect(audioSourceLengthProblem(voice, '5s')).toBeNull();
+    // These helpers have always taken a decimal-form string, unlike billing's duration reader.
+    expect(audioSourceLengthProblem(voice, '5.0')).toBeNull();
     // Audio under a second is paid as 1 s.
     expect(audioSourceLengthProblem(dataUrl(mp3Frames(20)), 1)).toBeNull();
   });

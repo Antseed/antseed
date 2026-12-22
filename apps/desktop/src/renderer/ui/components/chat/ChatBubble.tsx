@@ -15,6 +15,8 @@ import { splitStudioMessage } from '../../../modules/studio/track-view';
 import {
   buildChatMetaParts,
   formatToolExecutionLabel,
+  getToolKind,
+  toolMediaAttachmentBlock,
 } from './chat-shared';
 
 type ToolRenderItem = {
@@ -29,10 +31,6 @@ type ToolRenderItem = {
   removals: number;
   previewUrl?: string;
 };
-
-function getToolKind(name: unknown): string {
-  return String(name || '').trim().toLowerCase();
-}
 
 function getToolInputString(input: unknown, keys: string[]): string {
   if (!input || typeof input !== 'object') return '';
@@ -113,7 +111,12 @@ function summarizeToolItems(items: ToolRenderItem[]): string {
   const counts: Record<VerbBucket, number> = {
     edit: 0, read: 0, bash: 0, search: 0, browse: 0, write: 0, other: 0,
   };
-  for (const item of items) counts[bucketForKind(item.kind)] += 1;
+  // A failed call counts as failed, never as a file written or a command run.
+  let failed = 0;
+  for (const item of items) {
+    if (item.status === 'error') failed += 1;
+    else counts[bucketForKind(item.kind)] += 1;
+  }
 
   const phrase = (n: number, singular: string, plural: string) =>
     `${n} ${n === 1 ? singular : plural}`;
@@ -126,6 +129,7 @@ function summarizeToolItems(items: ToolRenderItem[]): string {
   if (counts.bash > 0)   parts.push(`Executed ${phrase(counts.bash, 'command', 'commands')}`);
   if (counts.browse > 0) parts.push(`Opened ${phrase(counts.browse, 'page',    'pages')}`);
   if (counts.other > 0)  parts.push(`Used ${phrase(counts.other,    'tool',    'tools')}`);
+  if (failed > 0)        parts.push(`${phrase(failed, 'tool', 'tools')} failed`);
 
   if (parts.length === 0) return '';
   if (parts.length === 1) return parts[0];
@@ -134,11 +138,12 @@ function summarizeToolItems(items: ToolRenderItem[]): string {
 
 function buildToolRenderItem(block: ContentBlock, index: number): ToolRenderItem {
   const output = String(block.content || '');
-  const diff = extractToolDiff(block);
-  const diffStats = countDiffStats(diff);
   const status = block.status === 'running' || block.status === 'error' || block.status === 'success'
     ? block.status
     : 'success';
+  // A failed call's input is not shown as a change it made.
+  const diff = status === 'error' ? '' : extractToolDiff(block);
+  const diffStats = countDiffStats(diff);
   return {
     id: String(block.id || `tool-${index}`),
     label: formatToolExecutionLabel(block.name, block.input),
@@ -604,26 +609,6 @@ export function isRunningVideoGenerationTool(block: ContentBlock): boolean {
   if (block.type !== 'tool_use' || block.status !== 'running') return false;
   if (getToolKind(block.name) !== 'bash') return false;
   return VIDEO_GENERATION_COMMAND.test(getToolInputString(block.input, ['command', 'cmd']));
-}
-
-/** Converts a successful show_media tool result into an inline generated file block. */
-export function toolMediaAttachmentBlock(block: ContentBlock): ContentBlock | null {
-  if (block.type !== 'tool_use' || block.is_error || block.status === 'error') return null;
-  if (getToolKind(block.name) !== 'show_media') return null;
-  const media = block.details?.mediaAttachment;
-  if (!media || typeof media !== 'object') return null;
-  const { attachmentId, fileName, mimeType, size } = media as Record<string, unknown>;
-  if (typeof attachmentId !== 'string' || !attachmentId) return null;
-  if (typeof mimeType !== 'string' || !/^(video|image)\//.test(mimeType)) return null;
-  return {
-    type: 'file',
-    fileName: typeof fileName === 'string' && fileName ? fileName : 'media',
-    mimeType,
-    ...(typeof size === 'number' ? { size } : {}),
-    status: 'ready',
-    attachmentId,
-    generated: true,
-  };
 }
 
 type AssistantBlockOptions = {

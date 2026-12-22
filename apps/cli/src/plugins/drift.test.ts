@@ -6,24 +6,24 @@ import { join } from 'node:path'
 import {
   detectPluginDrift,
   ensurePluginsUpToDate,
-  getCliBundledVersion,
   getPluginPinnedCoreVersion,
   type RefreshResult,
 } from './drift.js'
+import { getCliBundledVersion } from './bundled-versions.js'
 
 /**
  * Build a fake plugins dir on disk, populated with the given plugins and
  * their `dependencies` maps. Returns the temp dir; caller is responsible
  * for cleanup via `rmSync(dir, { recursive: true, force: true })`.
  */
-function makeFakePluginsDir(plugins: Record<string, { version: string; dependencies?: Record<string, string> }>): string {
+function makeFakePluginsDir(plugins: Record<string, { version: string; dependencies?: Record<string, string>; peerDependencies?: Record<string, string> }>): string {
   const root = mkdtempSync(join(tmpdir(), 'antseed-drift-test-'))
   for (const [name, spec] of Object.entries(plugins)) {
     const pluginDir = join(root, 'node_modules', ...name.split('/'))
     mkdirSync(pluginDir, { recursive: true })
     writeFileSync(
       join(pluginDir, 'package.json'),
-      JSON.stringify({ name, version: spec.version, dependencies: spec.dependencies ?? {} }, null, 2),
+      JSON.stringify({ name, version: spec.version, dependencies: spec.dependencies ?? {}, ...(spec.peerDependencies ? { peerDependencies: spec.peerDependencies } : {}) }, null, 2),
       'utf-8',
     )
   }
@@ -176,6 +176,58 @@ test('detectPluginDrift ignores core packages the CLI does not bundle', () => {
     assert.equal(report.driftedPlugins.length, 1)
     assert.equal(report.driftedPlugins[0]!.staleCorePackages.length, 1)
     assert.equal(report.driftedPlugins[0]!.staleCorePackages[0]!.pkg, '@antseed/provider-core')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+const NODE_ONLY_BUNDLE = { '@antseed/provider-core': null, '@antseed/node': '0.2.124', '@antseed/router-core': null, '@antseed/api-adapter': null }
+
+test('detectPluginDrift flags a plugins-dir @antseed/node that differs from the CLI when a plugin peer-depends on it', () => {
+  // The open peer range lets npm install the newest node release next to an
+  // older CLI; the plugin then runs on a node the CLI never shipped with.
+  const root = makeFakePluginsDir({
+    '@antseed/router-local': {
+      version: '0.1.54',
+      dependencies: { '@antseed/router-core': '0.1.53' },
+      peerDependencies: { '@antseed/node': '>=0.1.0' },
+    },
+    '@antseed/node': { version: '0.2.186' },
+  })
+  try {
+    const report = detectPluginDrift(['@antseed/router-local'], root, NODE_ONLY_BUNDLE)
+    assert.deepEqual(report.driftedPlugins, [{
+      plugin: '@antseed/router-local',
+      staleCorePackages: [{ pkg: '@antseed/node', pluginPinnedVersion: '0.2.186', cliBundledVersion: '0.2.124' }],
+    }])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('detectPluginDrift accepts a plugins-dir @antseed/node at the CLI version', () => {
+  const root = makeFakePluginsDir({
+    '@antseed/router-local': { version: '0.1.54', peerDependencies: { '@antseed/node': '>=0.1.0' } },
+    '@antseed/node': { version: '0.2.124' },
+  })
+  try {
+    assert.deepEqual(detectPluginDrift(['@antseed/router-local'], root, NODE_ONLY_BUNDLE).driftedPlugins, [])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('detectPluginDrift flags a missing plugins-dir @antseed/node and ignores plugins without the peer', () => {
+  const root = makeFakePluginsDir({
+    '@antseed/router-local': { version: '0.1.54', peerDependencies: { '@antseed/node': '>=0.1.0' } },
+    '@antseed/provider-openai': { version: '0.2.40' },
+  })
+  try {
+    const report = detectPluginDrift(['@antseed/router-local', '@antseed/provider-openai'], root, NODE_ONLY_BUNDLE)
+    assert.deepEqual(report.driftedPlugins, [{
+      plugin: '@antseed/router-local',
+      staleCorePackages: [{ pkg: '@antseed/node', pluginPinnedVersion: 'none', cliBundledVersion: '0.2.124' }],
+    }])
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

@@ -30,6 +30,11 @@ on:
 permissions:
   contents: read
 
+# Run the pnpm that pnpm/action-setup installs. If package.json pins another version, fail instead
+# of downloading that version in a job that holds release secrets.
+env:
+  pnpm_config_pm_on_fail: error
+
 jobs:
   publish:
     name: Build, test & publish
@@ -46,9 +51,9 @@ jobs:
           # npm-publish-plan.mjs reads the history to find unbumped dependencies.
           fetch-depth: 0
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          version: 9.15.4
+          version: 12.26.0
 
       - uses: actions/setup-node@v4
         with:

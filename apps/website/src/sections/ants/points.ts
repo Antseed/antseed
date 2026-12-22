@@ -11,7 +11,8 @@ export type TokenPoint = {
   sub: string;
   features: readonly Feature[];
   actions: readonly [Link, Link];
-  painting: {day: string; night: string; label: string};
+  /** `soft`: the day painting runs to its sides, so it fades out at them. */
+  painting: {day: string; night: string; label: string; soft?: boolean};
   /** Painting on the left on wide screens. */
   flip?: boolean;
 };
@@ -27,7 +28,7 @@ export const POINTS: readonly TokenPoint[] = [
     sub: 'No minting beyond emissions and no admin mint. Emissions run in weekly epochs, and unused budget can be burned.',
     features: [
       {icon: 'sliders-horizontal', text: '5M ANTS an epoch at first, halving every 104 epochs'},
-      {icon: 'analytics', text: 'Up to 40% to stakers, 20% to usage, 10% to verification'},
+      {icon: 'analytics', text: 'Up to 40% to stakers, 20% to usage, 4% each to verification and builders, 2% to referrals'},
       {icon: 'check', text: 'Unused budget burns, up to 30% of each epoch'},
     ],
     actions: [{href: ANTS_BASESCAN_URL, label: '$ANTS on Basescan ↗'}, {href: '/docs/recognized-usage/', label: 'Learn more'}],
@@ -53,6 +54,7 @@ export const POINTS: readonly TokenPoint[] = [
       day: `${ART}/pools-day.webp`,
       night: `${ART}/pools-night.webp`,
       label: 'The provider’s stall in a birch wood: the ant in glasses serves a customer while three ants drop green coins into a clay pot, and coins fly back to them from the stall',
+      soft: true,
     },
     flip: true,
   },

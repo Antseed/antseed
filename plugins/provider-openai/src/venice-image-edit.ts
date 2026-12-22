@@ -282,6 +282,8 @@ export class VeniceImageEditProvider implements Provider {
   readonly serviceCapabilities: Provider['serviceCapabilities'];
   readonly maxConcurrency: number;
   serviceCategories?: Provider['serviceCategories'];
+  /** The delegate's own, so a host that calls it reaches the wrapped provider. */
+  readonly fillCapabilities?: () => Promise<void>;
 
   constructor(
     private readonly delegate: Provider,
@@ -296,6 +298,8 @@ export class VeniceImageEditProvider implements Provider {
     this.serviceCapabilities = delegate.serviceCapabilities;
     this.maxConcurrency = delegate.maxConcurrency;
     this.serviceCategories = delegate.serviceCategories;
+    const fill = delegate.fillCapabilities?.bind(delegate);
+    if (fill) this.fillCapabilities = fill;
   }
 
   async init(): Promise<void> {

@@ -1,3 +1,4 @@
+import { VIDEO_DOWNLOAD_MAX_BYTES } from '@antseed/node';
 import { DEFAULT_MODEL_ROUTING_PREFERENCES } from '@antseed/node/model-routing';
 import type { AntseedConfig } from './types.js';
 
@@ -5,6 +6,10 @@ export const DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS = 5 * 60_000;
 export const DEFAULT_BUYER_METADATA_FETCH_TIMEOUT_MS = 1500;
 export const DEFAULT_BUYER_REQUEST_TIMEOUT_MS = 5 * 60_000;
 export const DEFAULT_BUYER_MAX_STREAM_DURATION_MS = 30 * 60_000;
+/** Finished videos the buyer streams to clients at once, matching the seller plugins' default. */
+export const DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS = 6;
+/** Largest finished video the buyer accepts in bytes, matching the seller plugins' default (512 MiB). */
+export const DEFAULT_BUYER_MAX_VIDEO_DOWNLOAD_BYTES = VIDEO_DOWNLOAD_MAX_BYTES;
 /** Built-in level when the buyer configured nothing. "off" adds nothing. The one place to change it. */
 export const DEFAULT_BUYER_REASONING_EFFORT = 'off';
 /** Restricted jurisdictions named in the Terms of Use; sellers refuse their IPs unless they opt out. */

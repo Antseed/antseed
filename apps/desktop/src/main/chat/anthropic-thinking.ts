@@ -17,7 +17,6 @@
 
 import type { Model, SimpleStreamOptions, StreamFunction, ThinkingLevel as LibraryThinkingLevel } from '@mariozechner/pi-ai';
 import { streamSimpleAnthropic } from '@mariozechner/pi-ai/anthropic';
-import type { ModelRegistry } from '@mariozechner/pi-coding-agent';
 import { splitPinnedModel } from '../../shared/pinned-model.js';
 
 /** A request's thinking level: pi sends its level as the `reasoning` option, and none for `off`. */
@@ -210,15 +209,3 @@ export const streamGatewayAnthropic: StreamFunction<'anthropic-messages', Simple
       return (await options?.onPayload?.(shaped, payloadModel)) ?? shaped;
     },
   });
-
-/**
- * Sends every Anthropic Messages request of this registry's sessions through
- * `streamGatewayAnthropic`. A session hook would miss the requests pi makes
- * outside a turn (compaction and branch summaries call the provider directly).
- */
-export function registerGatewayAnthropic(modelRegistry: ModelRegistry, provider: string): void {
-  modelRegistry.registerProvider(provider, {
-    api: 'anthropic-messages',
-    streamSimple: (model, context, options) => streamGatewayAnthropic(model as Model<'anthropic-messages'>, context, options),
-  });
-}

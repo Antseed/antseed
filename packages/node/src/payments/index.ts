@@ -54,6 +54,11 @@ export {
   VERIFICATION_REWARDS_OFF,
   validateAuditorProfile,
 } from './evm/verifier-client.js';
+// The verifier's tokenizer pre-check: which probe text counts are compared on, and the input tokens a seller signed
+export { isSafeProbe, PROBE_GUARD_RANGES } from './evm/tokenizer-probe-guard.js';
+export { promptTokensOfBody } from './evm/tokenizer-usage.js';
+export { responseBodyInputUsage, signedResponseInputUsage } from './evm/tokenizer-signed-usage.js';
+export type { SignedInputUsage } from './evm/tokenizer-signed-usage.js';
 export {
   DEFAULT_LOG_QUERY_CHUNK_BLOCKS,
   queryInBlockChunks,
@@ -122,7 +127,9 @@ export { ANTSTokenClient } from './evm/ants-token-client.js';
 export type { ANTSTokenClientConfig } from './evm/ants-token-client.js';
 
 // Emissions
-export { EmissionsClient } from './evm/emissions-client.js';
+export { EmissionsClient, PENDING_EMISSIONS_ABI } from './evm/emissions-client.js';
+export { COLONY_POOL_ABI, ColonyPoolClient, MAX_EPOCHS_PER_CLAIM, encodeWorkerPayoutLink, epochBatches, parseWorkerPayoutLink } from './evm/colony-pool-client.js';
+export type { ColonyPoolClientConfig, PoolTailAuth, WorkerPayoutAuthorization } from './evm/colony-pool-client.js';
 export type { EmissionsClientConfig, EmissionsEpochParams } from './evm/emissions-client.js';
 export { RegistryClient } from './evm/registry-client.js';
 export type { RegistryClientConfig } from './evm/registry-client.js';
@@ -151,7 +158,7 @@ export { PointsPolicyRegistryClient } from './evm/points-policy-registry-client.
 export type { PointsPolicyRegistryClientConfig } from './evm/points-policy-registry-client.js';
 export { SellerRewardsPoolClient } from './evm/seller-rewards-pool-client.js';
 export type { SellerRewardsPoolClientConfig } from './evm/seller-rewards-pool-client.js';
-export { multicallRead, MULTICALL3_ADDRESS } from './evm/multicall.js';
+export { multicallRead, MULTICALL3_ADDRESS, MULTICALL3_AGGREGATE3 } from './evm/multicall.js';
 export type { MulticallRequest } from './evm/multicall.js';
 export {
   ContractStackMismatchError,
@@ -249,3 +256,4 @@ export type { ReadinessCheck } from './readiness.js';
 // Chain RPC reachability (background monitor with retry)
 export { RpcHealthMonitor, probeRpcEndpoint } from './rpc-health.js';
 export type { RpcHealthState, RpcHealthStatus, RpcHealthMonitorOptions } from './rpc-health.js';
+export { redactRpcUrls, replaceHttpUrls } from './rpc-error-log.js';

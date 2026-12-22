@@ -55,7 +55,7 @@ OpenAI fields are mapped to fal's:
 - `size` → `image_size`: `WxH` as `{width, height}`, or one of the model's preset names (`square_hd`, `landscape_16_9`, …). No size leaves fal's default size; `auto` is sent when the model's schema lists it as a preset, and otherwise also leaves the default.
 - `quality`, `resolution` → the same fields, when the model takes them
 - `moderation: "low"` → `enable_safety_checker: false`
-- `response_format`: `b64_json` (default; fal answers with the images inline) or `url` (fal's public media URL)
+- `response_format`: `b64_json` (default; fal answers with the images inline) or `url` (fal's public media URL). An inline answer reaches the buyer in one frame, so it is capped at about 15.9 MiB: a larger one is answered `400`, asking for fewer or smaller images or `url`.
 
 `aspect_ratio`, `background`, `enable_safety_checker`, `negative_prompt`, `output_compression`, `output_format`, `safety_tolerance` and `seed` go to fal unchanged when the model takes them. Every other field is refused, as are fal's own `image_size`, `num_images`, `max_images`, `sync_mode`, `image_url(s)` and `mask_url`, so a request can't get a larger or extra image than the one it is billed for. A priced option the model does not take (for example `quality` on a model without it) is refused rather than ignored.
 

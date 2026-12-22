@@ -149,6 +149,25 @@ function decodeSpeechOptions(reader: MetadataReader): SpeechOptions {
 }
 
 /**
+ * [count:1][len:1 + utf8]... A code-unit sort, not localeCompare: buyers verify
+ * signatures by re-encoding decoded metadata, so the order must not depend on the
+ * verifier's locale.
+ */
+function encodeSortedStrings(writer: MetadataWriter, values: readonly string[], label: string): void {
+  const sorted = [...values].sort(compareCodeUnits);
+  if (sorted.length > 255) throw new Error(`Too many ${label} (${sorted.length})`);
+  writer.u8(sorted.length);
+  for (const value of sorted) writer.utf8(value);
+}
+
+function decodeStrings(reader: MetadataReader): string[] {
+  const count = reader.u8();
+  const values: string[] = [];
+  for (let index = 0; index < count; index += 1) values.push(reader.utf8());
+  return values;
+}
+
+/**
  * [count:1|2] then [serviceLen:1][service:N][presence:1][contextWindow:4?][maxOutputTokens:4?]
  * [inputs:1?][outputs:1?][valueBits:1][parameterCount:1 + params?][videoOptions?][speechOptions? (v15+)]
  * [reasoningEffortCount:1 + efforts? (v19+)]. An empty effort list sets its value bit with a zero
@@ -193,24 +212,10 @@ export const serviceCapabilitiesField: ProviderField = {
         valueBits |= CAP_VAL_REASONING_EFFORTS;
       }
       writer.u8(valueBits);
-      if (caps.supportedParameters !== undefined) {
-        // Code-unit sort for the same reason as the entry sort above.
-        const parameters = [...caps.supportedParameters].sort(compareCodeUnits);
-        if (parameters.length > 255) {
-          throw new Error(`Too many supported parameters (${parameters.length})`);
-        }
-        writer.u8(parameters.length);
-        for (const parameter of parameters) writer.utf8(parameter);
-      }
+      if (caps.supportedParameters !== undefined) encodeSortedStrings(writer, caps.supportedParameters, "supported parameters");
       if (caps.video !== undefined) encodeVideoOptions(writer, caps.video);
       if (caps.speech !== undefined) encodeSpeechOptions(writer, caps.speech);
-      if (caps.reasoningEfforts !== undefined) {
-        // Code-unit sort for the same reason as the entry sort above.
-        const efforts = [...caps.reasoningEfforts].sort(compareCodeUnits);
-        if (efforts.length > 255) throw new Error(`Too many reasoning efforts (${efforts.length})`);
-        writer.u8(efforts.length);
-        for (const effort of efforts) writer.utf8(effort);
-      }
+      if (caps.reasoningEfforts !== undefined) encodeSortedStrings(writer, caps.reasoningEfforts, "reasoning efforts");
     }
   },
   decode(reader, provider, ctx) {
@@ -240,20 +245,10 @@ export const serviceCapabilitiesField: ProviderField = {
       if (presence & CAP_HAS_REASONING) caps.reasoning = (valueBits & CAP_VAL_REASONING) !== 0;
       if (presence & CAP_HAS_TOOL_USE) caps.toolUse = (valueBits & CAP_VAL_TOOL_USE) !== 0;
       if (presence & CAP_HAS_STRUCTURED_OUTPUT) caps.structuredOutput = (valueBits & CAP_VAL_STRUCTURED_OUTPUT) !== 0;
-      if (presence & CAP_HAS_SUPPORTED_PARAMETERS) {
-        const parameterCount = reader.u8();
-        const parameters: string[] = [];
-        for (let p = 0; p < parameterCount; p += 1) parameters.push(reader.utf8());
-        caps.supportedParameters = parameters;
-      }
+      if (presence & CAP_HAS_SUPPORTED_PARAMETERS) caps.supportedParameters = decodeStrings(reader);
       if (valueBits & CAP_VAL_VIDEO_OPTIONS) caps.video = decodeVideoOptions(reader);
       if (valueBits & CAP_VAL_SPEECH_OPTIONS) caps.speech = decodeSpeechOptions(reader);
-      if (valueBits & CAP_VAL_REASONING_EFFORTS) {
-        const effortCount = reader.u8();
-        const efforts: string[] = [];
-        for (let e = 0; e < effortCount; e += 1) efforts.push(reader.utf8());
-        caps.reasoningEfforts = efforts;
-      }
+      if (valueBits & CAP_VAL_REASONING_EFFORTS) caps.reasoningEfforts = decodeStrings(reader);
       serviceCapabilities[service] = caps;
     }
     if (Object.keys(serviceCapabilities).length > 0) provider.serviceCapabilities = serviceCapabilities;
