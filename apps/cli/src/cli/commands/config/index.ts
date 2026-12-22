@@ -461,6 +461,8 @@ export function setConfigValue(config: Record<string, unknown>, key: string, val
   setConfigPath(config, resolveConfigKeyPath(config, key), key, value);
 }
 
+const REASONING_EFFORT_LEVEL_KEY = /^buyer\.reasoningEffort\.(?:default|models\..+)$/;
+
 function setConfigPath(config: Record<string, unknown>, parts: string[], key: string, value: string): void {
   let current: Record<string, unknown> = config;
   for (let i = 0; i < parts.length - 1; i++) {
@@ -478,6 +480,12 @@ function setConfigPath(config: Record<string, unknown>, parts: string[], key: st
   }
   const lastKey = parts[parts.length - 1]!;
   const trimmed = value.trim();
+
+  // A reasoning effort label such as `3` or `false` stays a string.
+  if (REASONING_EFFORT_LEVEL_KEY.test(parts.join('.'))) {
+    current[lastKey] = trimmed;
+    return;
+  }
 
   if (
     (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
@@ -510,6 +518,7 @@ function setConfigPath(config: Record<string, unknown>, parts: string[], key: st
  */
 const DYNAMIC_KEY_PREFIXES = [
   'seller.providers.',
+  'buyer.reasoningEffort.models.',
 ];
 
 const DYNAMIC_KEYS = new Set([
@@ -532,6 +541,7 @@ const DYNAMIC_KEYS = new Set([
   'seller.gasRefuel.slippageBps',
   'network.noOfficialBootstrap',
   'network.allowPrivateIPs',
+  'buyer.reasoningEffort.models',
 ]);
 
 export function isDynamicKey(key: string): boolean {

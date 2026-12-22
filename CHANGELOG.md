@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- CLI: the buyer can add a reasoning effort to Chat Completions and Responses requests that name none. Set `buyer.reasoningEffort.default` for all models and `buyer.reasoningEffort.models` for single ones (`antseed config buyer set reasoningEffort.default medium`); the running buyer picks up a change without a restart, and the desktop and the gateway use the same setting. Without it, each seller applied its own default, so the same request could get a different amount of reasoning depending on which seller served it. A request that names an effort or another reasoning control gets nothing added. A seller gets the level only when it announces a list of efforts for the service (`capabilities.reasoningEfforts`) that has exactly that level; a seller that announces no list gets no default effort. The response header `x-antseed-default-reasoning-effort` names the level the buyer added; sent on a request, it sets the level for that request (`off` adds nothing). Requests to and from Anthropic Messages are not changed. Off by default.
+
 ## 2026-12-23 — CLI 0.1.287, Node 0.2.209
 
 ### Packages

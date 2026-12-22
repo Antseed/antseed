@@ -46,6 +46,7 @@ import { AuditNotStarted, type MethodScreen, type SellerAudit, type SellerAuditS
 import { asSuppression, needsSellerDiscovery, referenceDiscoveryStrategy, requestApiOf, requestCarries, resolveThinking, type ThinkingSetting } from './audit-thinking.js'
 import { settleAuditVerdict } from './close-call.js'
 import { parsePersistedPeers } from '../proxy/buyer-proxy.js'
+import { DEFAULT_REASONING_EFFORT_HEADER, REASONING_EFFORT_OFF } from '../proxy/default-reasoning-effort.js'
 import { auditPriceRejection, type AuditPriceCap } from './audit-price.js'
 import { kbfAuditBatches } from './kbf-batching.js'
 import {
@@ -1318,7 +1319,8 @@ async function executeProxyProbeBatch(
     try {
       const response = await fetchFn(url, {
         method: 'POST',
-        headers: { ...headers, 'x-antseed-request-id': requestId },
+        // No default effort: audits measure what the seller does with the probe as written.
+        headers: { ...headers, 'x-antseed-request-id': requestId, [DEFAULT_REASONING_EFFORT_HEADER]: REASONING_EFFORT_OFF },
         body,
         signal: controller.signal,
       })
@@ -1627,6 +1629,8 @@ async function discoverSellerThinking(
               'content-type': 'application/json',
               'x-antseed-pin-peer': target.peerId,
               'x-antseed-request-id': requestId,
+              // Audits measure what the seller does with the probe as written.
+              [DEFAULT_REASONING_EFFORT_HEADER]: REASONING_EFFORT_OFF,
               // Under the table the seller's signed request is kept, so what it was asked can be checked later.
               ...(table ? { 'x-antseed-capture-response-auth-preimages': '1' } : {}),
             },

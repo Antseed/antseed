@@ -129,6 +129,7 @@ import {
   findFailingServiceRoutes,
   findMissingRouteParameters,
   findUnannouncedRequestParameters,
+  findServiceCapabilities,
   findExactAdvertisedServiceOffer,
   findAdvertisedServiceProtocols,
   findFailingServiceOffers,
@@ -155,6 +156,11 @@ import {
   attachStreamingAntseedHeaders,
 } from './telemetry.js'
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
+import type { BuyerReasoningEffortConfig } from '../config/types.js'
+import {
+  applyDefaultReasoningEffort,
+  DEFAULT_REASONING_EFFORT_HEADER,
+} from './default-reasoning-effort.js'
 import {
   extractConversationIdentity,
   requestClientTool,
@@ -260,10 +266,12 @@ export interface BuyerProxyConfig {
   node: AntseedNode
   /** Data directory used to persist buyer.state.json (discovered peers, session peer pin). */
   dataDir: string
-  /** Config file watched for live buyer.routingPreferences updates. */
+  /** Config file watched for live buyer.routingPreferences and buyer.reasoningEffort updates. */
   configPath?: string
   /** Price + trust preferences used for model-only automatic routing. */
   routingPreferences?: ModelRoutingPreferences
+  /** `buyer.reasoningEffort`; absent adds nothing. Reloaded from `configPath` like routing preferences. */
+  reasoningEffort?: BuyerReasoningEffortConfig
   /** How often to refresh the peer list from DHT in the background (ms). Default: 300000 (5 min) */
   backgroundRefreshIntervalMs?: number
   /**
@@ -1622,6 +1630,7 @@ export class BuyerProxy {
   private _stateWatchDebounce: ReturnType<typeof setTimeout> | null = null
   private _configWatchDebounce: ReturnType<typeof setTimeout> | null = null
   private _routingPreferences: ModelRoutingPreferences | null
+  private _reasoningEffort: BuyerReasoningEffortConfig | null
 
   private _stateWriteChain: Promise<void> = Promise.resolve()
   private readonly _resourceRoutes = new ResourceRoutes()
@@ -1775,6 +1784,9 @@ export class BuyerProxy {
           allowedPeerIds: [...config.routingPreferences.allowedPeerIds],
           blockedPeerIds: [...config.routingPreferences.blockedPeerIds],
         }
+      : null
+    this._reasoningEffort = config.reasoningEffort
+      ? { default: config.reasoningEffort.default, models: { ...config.reasoningEffort.models } }
       : null
     this._now = config.now ?? (() => Date.now())
     this._referencePrices = config.referencePrices ?? createReferencePriceSource()
@@ -3096,12 +3108,15 @@ export class BuyerProxy {
         allowedPeerIds: [...next.allowedPeerIds],
         blockedPeerIds: [...next.blockedPeerIds],
       }
+      const reasoningEffort = config.buyer.reasoningEffort
+      this._reasoningEffort = { default: reasoningEffort.default, models: { ...reasoningEffort.models } }
       // `minPeerReputation` (like max pricing) is not reloaded: the router
       // plugin enforces it with the value it started with, so it applies on
       // restart only, and the proxy keeps the same value to stay in step.
       log(
         `Routing preferences reloaded: minTrust=${next.minTrustScore} maxInput=${next.maxInputUsdPerMillion} `
-        + `preferFree=${next.preferFreePeers} allow=${next.allowedPeerIds.length} block=${next.blockedPeerIds.length}`,
+        + `preferFree=${next.preferFreePeers} allow=${next.allowedPeerIds.length} block=${next.blockedPeerIds.length} `
+        + `reasoningEffort=${reasoningEffort.default} models=${Object.keys(reasoningEffort.models).length}`,
       )
     } catch (err) {
       log(`Routing preferences reload ignored: ${err instanceof Error ? err.message : String(err)}`)
@@ -6248,6 +6263,7 @@ export class BuyerProxy {
       // Legacy desktop builds (pre AntStation → VPR rename) still send this.
       'x-antstation-session-id': _antstationSession,
       'x-antseed-capture-response-auth-preimages': captureResponseAuthPreimages,
+      [DEFAULT_REASONING_EFFORT_HEADER]: defaultEffortHeader,
       ...headersForPeer
     } = serializedReq.headers
     const latencyServiceId = selectedRoutePlan.serviceId ?? requestedService
@@ -6261,6 +6277,20 @@ export class BuyerProxy {
     }
     if (selectedRoutePlan.serviceId) {
       requestForPeer = withRoutedModel(requestForPeer, selectedRoutePlan.serviceId)
+    }
+    // Added in the client's own format, before translation, so it survives into the seller's.
+    const defaultEffort = applyDefaultReasoningEffort({
+      config: this._reasoningEffort,
+      header: defaultEffortHeader,
+      model: requestedService,
+      requestProtocol,
+      targetProtocol: selectedRoutePlan.selection?.targetProtocol ?? requestProtocol,
+      capabilities: findServiceCapabilities(selectedPeer, selectedRoutePlan.provider, latencyServiceId),
+      request: requestForPeer,
+    })
+    requestForPeer = defaultEffort.request
+    if (defaultEffort.added) {
+      log(`Default reasoning effort "${defaultEffort.added}" added for peer ${selectedPeer.peerId.slice(0, 12)}...`)
     }
     const clientWantsStreaming = requestWantsStreaming(serializedReq.headers, serializedReq.body)
     let adaptResponse: ((response: SerializedHttpResponse) => ServiceApiResponseTransformResult) | null = null
@@ -6305,6 +6335,8 @@ export class BuyerProxy {
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
       }
+      // Only a seller's answer names the added effort, not the buyer's own refusal.
+      if (defaultEffort.added && responseFault !== 'buyer') responseHeaders[DEFAULT_REASONING_EFFORT_HEADER] = defaultEffort.added
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
       // A reply with no body is no answer for the client either; it is
@@ -6535,6 +6567,7 @@ export class BuyerProxy {
               requestForPeer,
               at - startTime,
             )
+            if (defaultEffort.added) streamingHeaders[DEFAULT_REASONING_EFFORT_HEADER] = defaultEffort.added
             // Ensure content-type is set for SSE — some upstream APIs (e.g. Codex)
             // omit it, which can cause the client's fetch body reader to not
             // detect end-of-stream properly.
