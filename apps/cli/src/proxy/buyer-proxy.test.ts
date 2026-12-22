@@ -8671,11 +8671,17 @@ test('an image generation slower than the seller usually is still waited for, no
     return realSetTimeout(fn, ms)
   }
   try {
+    let answered = false
     const pending = invokeProxy(proxy, makeProxyRequest({
       path: '/v1/images/generations',
       body: { model: 'venice-sd35', prompt: 'a landscape' },
-    }))
-    while (attempts.length === 0) await new Promise((resolve) => realSetTimeout(resolve, 1))
+    })).finally(() => { answered = true })
+    // Fail, rather than hang, if routing answers without ever reaching a seller.
+    for (let waited = 0; attempts.length === 0; waited += 1) {
+      if (answered) assert.fail(`the proxy answered ${(await pending).statusCode} without dispatching to a seller`)
+      if (waited >= 2_000) assert.fail('no seller was dispatched to within 2 s')
+      await new Promise((resolve) => realSetTimeout(resolve, 1))
+    }
     for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve))
     while (timers.length > 0) timers.shift()!()
     for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve))
