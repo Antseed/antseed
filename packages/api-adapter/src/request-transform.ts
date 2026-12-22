@@ -3,6 +3,7 @@ import {
   normalizeAnthropicMessagesRequestBody,
   normalizeOpenAIChatRequestBody,
   normalizeOpenAIResponsesRequestBody,
+  outputFormatOf,
   renderCanonicalRequestToAnthropicMessagesBody,
   renderCanonicalRequestToOpenAIChatBody,
   renderCanonicalRequestToOpenAIResponsesBody,
@@ -121,8 +122,7 @@ export function transformRequest(
   const render = REQUEST_RENDERERS[options.to];
   if (!render) return null;
   // Messages has no JSON mode without a schema. Sent without it, the client would parse prose as JSON.
-  const format = normalized.responseFormat;
-  if (options.to === 'anthropic-messages' && format && format.type !== 'json_schema') return null;
+  if (options.to === 'anthropic-messages' && isJsonMode(normalized.responseFormat)) return null;
   const requestForRender = streamRequested === normalized.stream
     ? normalized
     : { ...normalized, stream: streamRequested };
@@ -144,6 +144,20 @@ export function transformRequest(
     requestedModel: normalized.model,
     includeReasoning: requestsReasoningState(options.from, body),
   };
+}
+
+/**
+ * Whether an OpenAI request asks for JSON output without a schema (`json_object`), which `transformRequest`
+ * refuses toward `anthropic-messages`: that API has no such mode.
+ */
+export function needsJsonMode(from: ServiceApiProtocol | null, request: Pick<SerializedHttpRequest, 'body'>): boolean {
+  if (from !== 'openai-chat-completions' && from !== 'openai-responses') return false;
+  const body = parseJsonObject(request.body);
+  return isJsonMode(from === 'openai-responses' ? outputFormatOf(body?.text, 'format') : outputFormatOf(body, 'response_format'));
+}
+
+function isJsonMode(format: Record<string, unknown> | undefined): boolean {
+  return format !== undefined && format.type !== 'json_schema';
 }
 
 function requestsReasoningState(from: ServiceApiProtocol, body: Record<string, unknown>): boolean {

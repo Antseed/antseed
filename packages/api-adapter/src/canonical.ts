@@ -199,7 +199,7 @@ function assignToolsAndToolChoice(
 }
 
 /** The output format in `container[key]`, or undefined for plain text, the default of every protocol. */
-function outputFormatOf(container: unknown, key: string): Record<string, unknown> | undefined {
+export function outputFormatOf(container: unknown, key: string): Record<string, unknown> | undefined {
   if (!container || typeof container !== 'object') return undefined;
   const format = (container as Record<string, unknown>)[key];
   if (!format || typeof format !== 'object') return undefined;
@@ -1708,6 +1708,15 @@ function appendAnthropicContentBlocks(
   flushMessage();
 }
 
+/** A function tool of any protocol, or null without a name. Only an explicit `strict: true` counts as strict. */
+function normalizeFunctionTool(tool: Record<string, unknown>, parameters: unknown): CanonicalFunctionTool | null {
+  if (typeof tool.name !== 'string' || tool.name.length === 0) return null;
+  const entry: CanonicalFunctionTool = { name: tool.name, parameters: toolParameters(parameters, tool.strict) };
+  if (typeof tool.description === 'string' && tool.description.length > 0) entry.description = tool.description;
+  if (tool.strict === true) entry.strict = true;
+  return entry;
+}
+
 function normalizeAnthropicTools(
   toolsRaw: unknown,
 ): {
@@ -1722,13 +1731,9 @@ function normalizeAnthropicTools(
   for (const toolRaw of toolsRaw) {
     if (!toolRaw || typeof toolRaw !== 'object' || Array.isArray(toolRaw)) continue;
     const tool = toolRaw as Record<string, unknown>;
-    if (typeof tool.name !== 'string' || tool.name.length === 0) continue;
-    const entry: CanonicalFunctionTool = {
-      name: tool.name,
-      parameters: toolParameters(tool.input_schema, tool.strict),
-    };
-    if (typeof tool.description === 'string' && tool.description.length > 0) entry.description = tool.description;
-    if (tool.strict === true && fitsOpenAIStrict(entry.parameters)) entry.strict = true;
+    const entry = normalizeFunctionTool(tool, tool.input_schema);
+    if (!entry) continue;
+    if (entry.strict && !fitsOpenAIStrict(entry.parameters)) delete entry.strict;
     out.push(entry);
     const marker = anthropicCacheControlOf(tool);
     if (!marker) continue;
@@ -1750,11 +1755,8 @@ function normalizeChatTools(tools: unknown[]): CanonicalFunctionTool[] | undefin
     const tool = raw as Record<string, unknown>;
     if (tool.type !== 'function' || !tool.function || typeof tool.function !== 'object') continue;
     const fn = tool.function as Record<string, unknown>;
-    if (typeof fn.name !== 'string' || fn.name.length === 0) continue;
-    const entry: CanonicalFunctionTool = { name: fn.name, parameters: toolParameters(fn.parameters, fn.strict) };
-    if (typeof fn.description === 'string' && fn.description.length > 0) entry.description = fn.description;
-    if (fn.strict === true) entry.strict = true;
-    out.push(entry);
+    const entry = normalizeFunctionTool(fn, fn.parameters);
+    if (entry) out.push(entry);
   }
   return out.length > 0 ? out : undefined;
 }
@@ -1764,11 +1766,9 @@ function normalizeResponsesTools(tools: unknown[]): CanonicalFunctionTool[] | un
   for (const raw of tools) {
     if (!raw || typeof raw !== 'object') continue;
     const tool = raw as Record<string, unknown>;
-    if (tool.type !== 'function' || typeof tool.name !== 'string' || tool.name.length === 0) continue;
-    const entry: CanonicalFunctionTool = { name: tool.name, parameters: toolParameters(tool.parameters, tool.strict) };
-    if (typeof tool.description === 'string' && tool.description.length > 0) entry.description = tool.description;
-    if (tool.strict === true) entry.strict = true;
-    out.push(entry);
+    if (tool.type !== 'function') continue;
+    const entry = normalizeFunctionTool(tool, tool.parameters);
+    if (entry) out.push(entry);
   }
   return out.length > 0 ? out : undefined;
 }

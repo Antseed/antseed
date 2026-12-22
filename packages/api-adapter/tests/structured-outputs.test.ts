@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
-import { transformRequest, type ServiceApiProtocol } from '../src/index.js';
+import { assert, describe, expect, it } from 'vitest';
+import { needsJsonMode, transformRequest, type ServiceApiProtocol } from '../src/index.js';
+import { encodeJson, parseJsonObject } from '../src/utils.js';
 
 const MESSAGES = 'anthropic-messages';
 const CHAT = 'openai-chat-completions';
@@ -14,13 +15,23 @@ function transform(from: ServiceApiProtocol, to: ServiceApiProtocol, fields: Rec
     method: 'POST',
     path: '/',
     headers: { 'content-type': 'application/json' },
-    body: new TextEncoder().encode(JSON.stringify({ model: 'example-model', ...prompt, ...fields })),
+    body: encodeJson({ model: 'example-model', ...prompt, ...fields }),
   }, { from, to });
 }
 
 /** The body a seller that speaks `to` receives for a client request in `from` carrying `fields`. */
-function translated(from: ServiceApiProtocol, to: ServiceApiProtocol, fields: Record<string, unknown>): Record<string, any> {
-  return JSON.parse(new TextDecoder().decode(transform(from, to, fields)!.request.body));
+function translated(from: ServiceApiProtocol, to: ServiceApiProtocol, fields: Record<string, unknown>): Record<string, unknown> {
+  const result = transform(from, to, fields);
+  assert(result, 'Expected a translated request');
+  const body = parseJsonObject(result.request.body);
+  assert(body, 'Expected a JSON object');
+  return body;
+}
+
+/** The first tool definition of a translated request, wherever the protocol puts it. */
+function toolOf(body: Record<string, unknown>): Record<string, unknown> {
+  const [tool] = body.tools as Array<Record<string, unknown>>;
+  return (tool!.function ?? tool) as Record<string, unknown>;
 }
 
 /** A one-tool request in each protocol, with `extra` on the tool definition. */
@@ -62,10 +73,19 @@ describe('JSON output format of a translated request', () => {
     // Plain text, the default, is no format to refuse.
     expect(translated(CHAT, MESSAGES, { response_format: { type: 'text' } }).output_config).toBeUndefined();
   });
+
+  it('says beforehand which requests Messages would refuse for JSON mode', () => {
+    const asks = (from: ServiceApiProtocol | null, fields: unknown) => needsJsonMode(from, { body: encodeJson(fields) });
+    const format = { type: 'json_object' };
+    expect([asks(CHAT, { response_format: format }), asks(RESPONSES, { text: { format } })]).toEqual([true, true]);
+    expect([asks(CHAT, chatFormat), asks(RESPONSES, responsesFormat), asks(CHAT, { response_format: { type: 'text' } }), asks(CHAT, {}),
+      asks(RESPONSES, {}), asks(CHAT, []), asks(MESSAGES, { output_config: { format } }), asks(null, { response_format: format })])
+      .toEqual(Array(8).fill(false));
+  });
 });
 
 describe('strict tools of a translated request', () => {
-  const strictOf = (body: Record<string, any>) => (body.tools[0].function ?? body.tools[0]).strict;
+  const strictOf = (body: Record<string, unknown>) => toolOf(body).strict;
   const pairs = [[CHAT, RESPONSES], [CHAT, MESSAGES], [RESPONSES, CHAT], [RESPONSES, MESSAGES], [MESSAGES, CHAT], [MESSAGES, RESPONSES]] as const;
 
   it.each(pairs)('preserves strict: true from %s to %s, and demands it of no tool that left it out', (from, to) => {
@@ -87,13 +107,13 @@ describe('a Messages schema OpenAI strict mode would refuse', () => {
     'an anyOf': closed({ zip: { anyOf: [{ type: 'string' }, optional] } }),
     'a $ref': { ...closed({ place: { $ref: '#/$defs/place' } }), $defs: { place: optional } },
   };
-  const strictness = (own: unknown) => [CHAT, RESPONSES].flatMap((to) => {
-    const body = translated(MESSAGES, to as ServiceApiProtocol, {
+  const strictness = (own: unknown) => ([CHAT, RESPONSES] as const).flatMap((to) => {
+    const body = translated(MESSAGES, to, {
       output_config: { format: { type: 'json_schema', schema: own } },
       tools: [{ name: 'find', input_schema: own, strict: true }],
     });
-    const format = body.response_format?.json_schema ?? body.text.format;
-    const tool = body.tools[0].function ?? body.tools[0];
+    const { json_schema: format } = (body.response_format ?? { json_schema: (body.text as Record<string, unknown>).format }) as { json_schema: Record<string, unknown> };
+    const tool = toolOf(body);
     expect([format.schema, tool.parameters]).toEqual([own, own]);
     return [format.strict, tool.strict ?? false];
   });
@@ -110,7 +130,7 @@ describe('a Messages schema OpenAI strict mode would refuse', () => {
 
 describe('a tool without parameters', () => {
   const parametersOf = (extra: Record<string, unknown>) =>
-    translated(CHAT, RESPONSES, { tools: [{ type: 'function', function: { name: 'now', ...extra } }] }).tools[0].parameters;
+    toolOf(translated(CHAT, RESPONSES, { tools: [{ type: 'function', function: { name: 'now', ...extra } }] })).parameters;
 
   it('gets the closed schema strict mode requires, only when it is strict, and never in place of its own', () => {
     expect(parametersOf({ strict: true })).toEqual({ type: 'object', properties: {}, additionalProperties: false });

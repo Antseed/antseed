@@ -87,6 +87,8 @@ import {
   detectRequestServiceApiProtocol,
   errorEventStreamAsJson,
   extractRequestBodyFields,
+  needsJsonMode,
+  selectTargetProtocolForRequest,
   type ServiceApiProtocol,
   type ServiceApiResponseTransformResult,
   type StreamingResponseOutcome,
@@ -914,8 +916,6 @@ type PeerDispatchResult =
     timedOut?: boolean
     /** Buyer-local fault raised before headers were sent (recorded as local_error in telemetry). */
     buyerFault?: boolean
-    /** Refused here because the seller's API cannot express the request: the seller was never asked. */
-    untranslatable?: boolean
   }
 
 export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
@@ -935,6 +935,16 @@ function dispatchFailure(
     ...(extras?.timedOut !== undefined ? { timedOut: extras.timedOut } : {}),
     ...(extras?.buyerFault !== undefined ? { buyerFault: extras.buyerFault } : {}),
   }
+}
+
+/** Refuses a request no seller left can be sent. Its own fault, so no 5xx: OpenAI clients would send it again. */
+function untranslatableFailure(protocol: ServiceApiProtocol | null, jsonMode: boolean): DispatchFailure {
+  const message = jsonMode
+    ? 'JSON output without a schema needs a seller that speaks an OpenAI API: anthropic-messages has no such mode. For JSON output, send a json_schema format.'
+    : `This request cannot be translated from ${protocol}: its body must be a JSON object.`
+  return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({
+    error: { type: 'invalid_request_error', code: 'untranslatable_request', message },
+  }), { buyerFault: true })
 }
 
 function writeDispatchFailure(res: ServerResponse, result: DispatchFailure): void {
@@ -5068,11 +5078,21 @@ export class BuyerProxy {
         routerBinding = outcome.boundTo
       }
       // The router may only recommend destinations the buyer's own policies allow.
-      const candidates = withServiceCatalogMemo(() => eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
+      const eligible = (jsonMode: boolean) => withServiceCatalogMemo(() => eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
         (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
-          && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
+          && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer, jsonMode)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
-        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy) }))
+        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), jsonMode, allowedModels: selection.allowedModels }))
+      const requestProtocol = detectRequestServiceApiProtocol(request)
+      const jsonMode = needsJsonMode(requestProtocol, request)
+      const candidates = eligible(jsonMode)
+      // Say why nothing is left, before a ranking is paid for.
+      if (jsonMode && candidates.length === 0 && eligible(false).length > 0) {
+        writeDispatchFailure(res, this._initialDiscoveryRunning()
+          ? this._discoveryInProgressFailure(null)
+          : untranslatableFailure(requestProtocol, jsonMode))
+        return
+      }
       recommendations = await executeRouterSelection({
         node: this._node, client, request, peers, candidates,
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
@@ -5106,7 +5126,6 @@ export class BuyerProxy {
     for (const [index, recommendation] of recommendations.entries()) {
       // Never switch sellers once the user has disconnected or a response has started.
       if (signal.aborted || res.headersSent || res.writableEnded) return
-      const rankBefore = res.getHeader(ROUTER_RANK_HEADER)
       res.setHeader(ROUTER_RANK_HEADER, String(index + 1))
       // Each attempt has its own billing ID, but all attempts count as one chat turn.
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
@@ -5114,12 +5133,6 @@ export class BuyerProxy {
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, context.trackedRequestIds, { parentRequestId: request.requestId })
       const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation')
       if (result.done) return
-      // No seller was asked, so nothing is paid for twice: go on, and keep an earlier seller's own failure.
-      if (result.untranslatable) {
-        if (lastFailure && rankBefore !== undefined) res.setHeader(ROUTER_RANK_HEADER, rankBefore)
-        lastFailure ??= result
-        continue
-      }
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
       // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
@@ -5203,6 +5216,7 @@ export class BuyerProxy {
     requestPolicy: RoutingPolicy | null,
     request: SerializedHttpRequest,
     peer: PeerInfo,
+    jsonMode: boolean,
   ): boolean {
     if (!requestPolicy) return true
     const provider = getExplicitProviderOverride(request)
@@ -5211,7 +5225,7 @@ export class BuyerProxy {
     const offer = findExactAdvertisedServiceOffer(peer, provider, serviceId)
     if (!offer) return false
     const requestProtocol = detectRequestServiceApiProtocol(request)
-    const targetProtocol = resolvePeerRoutePlan(peer, requestProtocol, serviceId, provider, { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy) })?.selection?.targetProtocol ?? requestProtocol
+    const targetProtocol = resolvePeerRoutePlan(peer, requestProtocol, serviceId, provider, { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), jsonMode })?.selection?.targetProtocol ?? requestProtocol
     return this._policyAllowsOffer(requestPolicy, peer, offer, targetProtocol)
   }
 
@@ -5458,6 +5472,7 @@ export class BuyerProxy {
       return dispatchFailure(502, { 'content-type': 'text/plain' }, 'No sellers available on the network. Is a seeder running?')
     }
 
+    const jsonMode = needsJsonMode(requestProtocol, serializedReq)
     if (!explicitPeerId && requestedService) {
       // An image edit needs a seller that takes an input image, so automatic
       // routing requires `image` as if the caller had sent it in
@@ -5483,6 +5498,7 @@ export class BuyerProxy {
           voice: requestedVoice,
           preferFreeRoutes: freeOnly,
           requiredParameters: routeRequiredParameters,
+          jsonMode,
         })
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
@@ -5558,7 +5574,7 @@ export class BuyerProxy {
         })
         const failingRoutes = healthyRouteExists
           ? []
-          : findFailingServiceRoutes(discoveredPeers, requestProtocol, requestedService, explicitProvider, routeRequiredParameters)
+          : findFailingServiceRoutes(discoveredPeers, requestProtocol, requestedService, explicitProvider, routeRequiredParameters, jsonMode)
         if (failingRoutes.length > 0) {
           const latest = failingRoutes.reduce((a, b) => ((b.health.checkedAt ?? 0) > (a.health.checkedAt ?? 0) ? b : a))
           const sellers = new Set(failingRoutes.map((route) => route.peerId)).size
@@ -5580,8 +5596,14 @@ export class BuyerProxy {
         // The model exists on the network but only behind an API this
         // request does not speak (e.g. a decision model asked via chat).
         // Say so instead of claiming nobody serves it.
-        const advertisedProtocols = capabilityRequired ? [] : findAdvertisedServiceProtocols(discoveredPeers, requestedService)
+        const advertisedProtocols = capabilityRequired ? [] : findAdvertisedServiceProtocols(discoveredPeers, requestedService, jsonMode, jsonMode ? explicitProvider : null)
         if (advertisedProtocols.length > 0 && (!requestProtocol || !advertisedProtocols.includes(requestProtocol))) {
+          if (jsonMode && selectTargetProtocolForRequest(requestProtocol, advertisedProtocols as ServiceApiProtocol[])?.targetProtocol === 'anthropic-messages') {
+            log(`Request rejected: ${requestedService} is served only via anthropic-messages, which has no JSON mode`)
+            return this._initialDiscoveryRunning()
+              ? this._discoveryInProgressFailure(requestedService)
+              : untranslatableFailure(requestProtocol, jsonMode)
+          }
           const hint = advertisedProtocols.includes('typesafe-systemone')
             ? ` "${requestedService}" is a decision model; call POST /v1/systemone.`
             : ''
@@ -5618,7 +5640,6 @@ export class BuyerProxy {
       }
 
       let lastRetry: PeerDispatchResult | null = null
-      let untranslatable: PeerDispatchResult | null = null
       let lastVerificationError: string | null = null
       // Set once a seller refused for lack of deposits: every other paid
       // seller would too, so only free ones are still worth trying.
@@ -5676,7 +5697,6 @@ export class BuyerProxy {
         // Why this seller serves the request, for the gateway's request log. A
         // seller that fails is replaced by the next one's before any header goes out.
         const selection = selections.get(selected)
-        const selectionBefore = res.getHeader(ROUTE_SELECTION_HEADER)
         if (selection && !res.headersSent) {
           res.setHeader(ROUTE_SELECTION_HEADER, encodeServedSelection({
             ...selection,
@@ -5762,12 +5782,6 @@ export class BuyerProxy {
           // Never retry a video on another seller: a create may already have
           // started (and been charged), and follow-ups only exist on one seller.
           if (nativeVideo) return result
-          // This seller was never asked: go on to the next, and answer for it only if no other seller failed.
-          if (result.untranslatable) {
-            untranslatable = result
-            if (selectionBefore !== undefined) res.setHeader(ROUTE_SELECTION_HEADER, selectionBefore)
-            break
-          }
           lastRetry = result
           if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
             const failure = classifyFailedAttempt(result)
@@ -5814,7 +5828,7 @@ export class BuyerProxy {
       }
 
       countFailures(null)
-      return lastRetry ?? untranslatable ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
+      return lastRetry ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
         error: {
           type: 'peer_verification_failed',
           code: 'peer_verification_failed',
@@ -5837,13 +5851,17 @@ export class BuyerProxy {
     }
 
     const pinnedFreeOnly = isFreeOnlyPolicy(requestPolicy)
-    const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
-      narrowToPinned(candidateSources),
-      requestProtocol,
-      requestedService,
-      explicitProvider,
-      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters },
-    )
+    const selectPeers = (candidateSources: PeerInfo[], skipMessages = jsonMode): CandidatePeerRouteSelection => {
+      const selection = selectCandidatePeersForRouting(
+        narrowToPinned(candidateSources),
+        requestProtocol,
+        requestedService,
+        explicitProvider,
+        { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters, jsonMode: skipMessages },
+      )
+      // Keep a Messages route when the seller has no other: capability and policy answer first, then the adapter refuses.
+      return skipMessages && selection.candidatePeers.length === 0 ? selectPeers(candidateSources, false) : selection
+    }
 
     let hasForcedRefresh = false
     const refreshPeerSelection = async (reason: string): Promise<void> => {
@@ -5992,7 +6010,9 @@ export class BuyerProxy {
         }))
       }
     }
-    if (!peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer)) {
+    // JSON mode can rule out the provider the router would price, so price the one this route sends through.
+    const pricedRequest = jsonMode && selectedPlan ? withProviderHeader(pinnedRequest, selectedPlan.provider) : pinnedRequest
+    if (!peerAllowedByPolicy(policyRouter, pricedRequest, selectedPeer)) {
       log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy`)
       return dispatchFailure(502, { 'content-type': 'text/plain' },
         `Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is outside your buyer routing policy. `
@@ -6343,19 +6363,7 @@ export class BuyerProxy {
         streamRequested: clientWantsStreaming,
         chatCacheControl: strategy.chatCacheControl,
       })
-      if (!transformed) {
-        // The request's own fault, so no 5xx: OpenAI clients would send it again.
-        const formatRefused = strategy.to === 'anthropic-messages' && extractRequestBodyFields(requestForPeer.headers, requestForPeer.body)
-        const hint = formatRefused ? 'For JSON output, send a json_schema format: anthropic-messages has no other.' : 'Its body must be a JSON object.'
-        const refusal = dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({
-          error: {
-            type: 'invalid_request_error',
-            code: 'untranslatable_request',
-            message: `This request cannot be translated from ${strategy.from} to ${strategy.to}, which this seller speaks. ${hint}`,
-          },
-        }), { buyerFault: true })
-        return { ...refusal, untranslatable: true }
-      }
+      if (!transformed) return untranslatableFailure(strategy.from, needsJsonMode(strategy.from, requestForPeer))
       requestForPeer = {
         ...transformed.request,
         headers: {

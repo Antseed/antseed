@@ -182,7 +182,6 @@ class FakeResponse extends EventEmitter {
   constructor(private readonly completion: 'default' | 'flushed' | 'undelivered' = 'default') { super() }
   writeHead(statusCode: number) { this.statusCode = statusCode; this.headersSent = true; return this }
   setHeader() { return this }
-  getHeader() { return undefined }
   write(chunk: string | Uint8Array) { this.body += Buffer.from(chunk).toString(); return true }
   end(chunk?: string | Uint8Array) {
     if (chunk !== undefined) this.write(chunk)

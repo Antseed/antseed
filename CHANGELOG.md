@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Buyer proxy (`@antseed/api-adapter`, `@antseed/cli`): a request translated for a seller of another API keeps its JSON output format, strict tools and one-tool-call-at-a-time setting (a Messages schema OpenAI's strict mode would refuse is sent as not strict). JSON mode without a schema (`json_object`) has no Anthropic Messages equivalent, so sellers that speak only Messages are passed over for it, and the answer is a 400 error, not plain text, when no other seller can take it.
+- Buyer proxy (`@antseed/api-adapter`, `@antseed/cli`): a request translated for a seller of another API keeps its JSON output format, strict tools and one-tool-call-at-a-time setting (a Messages schema OpenAI's strict mode would refuse is sent as not strict). JSON mode without a schema (`json_object`) has no Anthropic Messages equivalent, so offers that speak only Messages are not used for it, by automatic routing, a routing service or a pinned seller, and the answer is a 400 error, not plain text, when no other offer is left.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 

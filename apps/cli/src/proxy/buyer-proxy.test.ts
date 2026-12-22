@@ -4986,18 +4986,107 @@ test('JSON mode without a schema is refused, not sent as plain text, when the se
   assert.doesNotMatch(JSON.parse(broken.body).error.message, /json_schema/)
 })
 
-test('JSON mode passes over a Messages-only seller without blaming it or hiding the others', async () => {
-  const seller = (seed: string, protocol: 'openai-chat-completions' | 'anthropic-messages', price: number) => {
-    const peer = makePeer(seed, ['p'])
-    peer.reputationScore = 90
+/** A seller of `example-model` with one provider, named after its protocol, per price. */
+function makeSellerOf(seed: string, prices: Partial<Record<'openai-chat-completions' | 'openai-responses' | 'anthropic-messages', number>>): PeerInfo {
+  const peer = makePeer(seed, Object.keys(prices))
+  peer.reputationScore = 90
+  peer.providerPricing = Object.fromEntries(Object.entries(prices).map(([protocol, price]) => {
     const pricing = { inputUsdPerMillion: price, outputUsdPerMillion: price }
-    peer.providerPricing = { p: { defaults: pricing, services: { 'example-model': pricing } } }
-    peer.providerServiceApiProtocols = { p: { services: { 'example-model': [protocol] } } }
-    return peer
+    return [protocol, { defaults: pricing, services: { 'example-model': pricing } }]
+  }))
+  peer.providerServiceApiProtocols = Object.fromEntries(Object.keys(prices).map((protocol) => [protocol, { services: { 'example-model': [protocol] } }])) as PeerInfo['providerServiceApiProtocols']
+  return peer
+}
+
+const JSON_MODE = { response_format: { type: 'json_object' } }
+
+/** Sends a chat request for `example-model` to `peers`, and says which provider and path each attempt went to. */
+async function askSellers(peers: PeerInfo[], fields: Record<string, unknown>, headers: Record<string, string> = {}, prepare: (proxy: BuyerProxy) => unknown = () => {}) {
+  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), undefined, priceAndTrustPreferences)
+  const sent: string[] = []
+  const paths: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    sent.push(`${peer.peerId[0]} ${request.headers['x-antseed-provider']}`)
+    paths.push(request.path)
+    return chatAnswer(request.requestId)
   }
-  const failing = seller('a', 'openai-chat-completions', 1)
-  const messagesOnly = seller('b', 'anthropic-messages', 2)
-  const working = seller('c', 'openai-chat-completions', 3)
+  await prepare(proxy)
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/chat/completions', headers, body: { model: 'example-model', messages: [{ role: 'user', content: 'Answer in JSON.' }], ...fields },
+  }))
+  const isJson = res.body.startsWith('{')
+  return { status: res.statusCode, body: res.body, code: isJson ? JSON.parse(res.body).error?.code : undefined, sent, paths }
+}
+
+test('JSON mode takes a dearer OpenAI offer of a seller whose cheapest offer speaks Messages', async () => {
+  const pin = { 'x-antseed-pin-peer': 'a'.repeat(40) }
+  for (const openAI of ['openai-chat-completions', 'openai-responses'] as const) {
+    const seller = makeSellerOf('a', { 'anthropic-messages': 1, [openAI]: 2 })
+    for (const headers of [{}, pin]) {
+      assert.equal((await askSellers([seller], JSON_MODE, headers)).sent[0], `a ${openAI}`)
+      // Any other request still goes to the cheapest offer.
+      assert.equal((await askSellers([seller], {}, headers)).sent[0], 'a anthropic-messages')
+    }
+  }
+  // One offer that speaks both is translated to the one that has JSON mode.
+  const both = makeSellerOf('a', { 'anthropic-messages': 1 })
+  both.providerServiceApiProtocols = { 'anthropic-messages': { services: { 'example-model': ['anthropic-messages', 'openai-responses'] } } }
+  assert.equal((await askSellers([both], JSON_MODE)).paths[0], '/v1/responses')
+})
+
+test('JSON mode does not send a pinned request through an offer above the price limit', async () => {
+  const seller = makeSellerOf('a', { 'anthropic-messages': 1, 'openai-chat-completions': 2 })
+  const { status, body, sent } = await askSellers([seller], JSON_MODE, { 'x-antseed-pin-peer': seller.peerId }, async (proxy) => {
+    (proxy as any)._node.router = await localPlugin.createRouter({
+      ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: { inputUsdPerMillion: 1.5, outputUsdPerMillion: 1.5 } }),
+    })
+  })
+  assert.deepEqual([status, sent], [502, []], body)
+  assert.match(body, /outside your buyer routing policy/)
+})
+
+test('JSON mode does not shorten a seller\'s deadline for a fallback that speaks only Messages', async () => {
+  const sellers = [makeSellerOf('a', { 'openai-chat-completions': 1 }), makeSellerOf('b', { 'anthropic-messages': 2 })]
+  const deadlines = async (fields: Record<string, unknown>) => {
+    let timed = 0
+    const { sent } = await askSellers(sellers, fields, {}, (proxy) => { (proxy as any)._attemptTimeoutMs = () => { timed += 1; return null } })
+    assert.deepEqual(sent, ['a openai-chat-completions'])
+    return timed
+  }
+  assert.equal(await deadlines(JSON_MODE), 0)
+  assert.equal(await deadlines({}), 1)
+})
+
+test('JSON mode gets a 400 when only Messages offers are left, and other refusals keep their own answer', async () => {
+  const messagesOnly = makeSellerOf('a', { 'anthropic-messages': 1 })
+  const failing = makeSellerOf('a', { 'anthropic-messages': 1 })
+  failing.providerServiceHealth = {
+    'anthropic-messages': { services: { 'example-model': { status: 'failing', checkedAt: Date.now(), reason: 'upstream_error' } } },
+  }
+  const both = makeSellerOf('a', { 'anthropic-messages': 1, 'openai-chat-completions': 2 })
+  const discovering = (proxy: BuyerProxy) => Object.assign(proxy as any, {
+    _cachedPeers: [messagesOnly], _startedAtMs: Date.now(), _initialDiscoveryPending: true, _initialDiscoveryWaitMs: 20,
+  })
+  const pin = { 'x-antseed-pin-peer': messagesOnly.peerId }
+  const required = { 'x-antseed-required-parameters': 'seed' }
+  const cases: Array<[string, Awaited<ReturnType<typeof askSellers>>, number, string]> = [
+    ['automatic', await askSellers([messagesOnly], JSON_MODE), 400, 'untranslatable_request'],
+    ['pinned', await askSellers([messagesOnly], JSON_MODE, pin), 400, 'untranslatable_request'],
+    ['failing Messages seller', await askSellers([failing], JSON_MODE), 400, 'untranslatable_request'],
+    ['named Messages provider', await askSellers([both], JSON_MODE, { 'x-antseed-provider': 'anthropic-messages' }), 400, 'untranslatable_request'],
+    ['first discovery running', await askSellers([messagesOnly], JSON_MODE, {}, discovering), 503, 'discovery_in_progress'],
+    ['unknown model', await askSellers([messagesOnly], { ...JSON_MODE, model: 'model-z' }), 502, 'model_not_found'],
+    ['pinned, required capability', await askSellers([messagesOnly], JSON_MODE, { ...pin, ...required }), 422, 'required_capability_unavailable'],
+  ]
+  for (const [name, { status, code, body, sent }, wantedStatus, wantedCode] of cases) {
+    assert.deepEqual([status, code, sent], [wantedStatus, wantedCode, []], `${name}: ${body}`)
+  }
+})
+
+test('JSON mode passes over a Messages-only seller without blaming it or hiding the others', async () => {
+  const failing = makeSellerOf('a', { 'openai-chat-completions': 1 })
+  const messagesOnly = makeSellerOf('b', { 'anthropic-messages': 2 })
+  const working = makeSellerOf('c', { 'openai-chat-completions': 3 })
   const ask = async (peers: PeerInfo[]) => {
     const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), undefined, priceAndTrustPreferences)
     const asked: string[] = []
@@ -5023,16 +5112,28 @@ test('JSON mode passes over a Messages-only seller without blaming it or hiding 
   assert.deepEqual([refused.status, refused.asked, refused.blamed], [400, [], []])
 })
 
-test('ranked routing passes over a Messages-only recommendation for JSON mode', async () => {
-  const ask = async (seeds: string[]) => {
-    const { proxy, peers, calls } = makeRankedRoutingFixture([503, 200], seeds.map(seed => ({ serviceId: 'model-a', peerId: seed.repeat(40) })))
-    peers[1]!.providerServiceApiProtocols = { openai: { services: { 'model-a': ['anthropic-messages'] } } }
-    const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [], response_format: { type: 'json_object' } } }))
-    return [res.statusCode, calls.requests.map(entry => entry.peer.peerId[0]), res.headers['x-antseed-router-rank']]
+test('ranked routing offers the router no Messages-only destination for JSON mode, and buys no ranking when none is left', async () => {
+  const ask = async (messagesSeeds: string[], fields: Record<string, unknown>, allowedModels?: Array<{ provider: string; serviceId: string }>) => {
+    const { proxy, peers, calls, client } = makeRankedRoutingFixture([503, 200], ['a', 'b', 'c'].map(seed => ({ serviceId: 'model-a', peerId: seed.repeat(40) })))
+    for (const peer of peers) {
+      const protocol = messagesSeeds.includes(peer.peerId[0]!) ? 'anthropic-messages' : 'openai-chat-completions'
+      peer.providerServiceApiProtocols = { openai: { services: { 'model-a': [protocol], 'model-b': ['openai-chat-completions'] } } }
+    }
+    if (allowedModels) setRouter(proxy, { kind: 'router', service: chatRouterSelection('a', 5).service, allowedModels })
+    let offered: string[] = []
+    const selectRoute = client.selectRoute.bind(client)
+    client.selectRoute = async (request, routePeers, context) => {
+      offered = (context.candidates ?? []).filter(candidate => candidate.serviceId === 'model-a').map(candidate => candidate.peerId[0]!)
+      return selectRoute(request, routePeers, context)
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [], ...fields } }))
+    return { status: res.statusCode, code: res.statusCode === 200 ? undefined : JSON.parse(res.body).error.code, bought: calls.routing, offered, sent: calls.requests.map(entry => entry.peer.peerId[0]) }
   }
-  assert.deepEqual(await ask(['a', 'b', 'c']), [200, ['a', 'c'], '3'])
-  assert.deepEqual(await ask(['a', 'b']), [503, ['a'], '1'])
-  assert.deepEqual(await ask(['b']), [400, [], '1'])
+  const modelA = [{ provider: 'openai', serviceId: 'model-a' }]
+  assert.deepEqual(await ask(['b'], JSON_MODE), { status: 200, code: undefined, bought: 1, offered: ['a', 'c'], sent: ['a', 'c'] })
+  assert.deepEqual((await ask(['b'], {})).offered, ['a', 'b', 'c'])
+  assert.deepEqual(await ask(['a', 'b', 'c'], JSON_MODE, modelA), { status: 400, code: 'untranslatable_request', bought: 0, offered: [], sent: [] })
+  assert.deepEqual(await ask([], JSON_MODE, [{ provider: 'openai', serviceId: 'model-z' }]), { status: 422, code: 'no_eligible_candidates', bought: 0, offered: [], sent: [] })
 })
 
 test('non-stream transformed responses requests force upstream stream without streaming to client', async () => {
