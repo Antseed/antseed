@@ -639,7 +639,7 @@ test('verifier: results lost at a rollover are still alerted when the next submi
 test('verifier: a confirmation whose turn passed is no recovery, even when the scan after it came before the gateway looked', async () => {
   const window = { epoch: '7', endsAt: Math.floor(now / 1_000) + 100 * 3_600 }
   const scan = (minConfirmationRemainingSec: number | null) => updateVerifierHealth(dir, (current) => ({
-    epoch: epochHealth(current.epoch, { ...window, minConfirmationRemainingSec, confirmationCheckedAt: now }),
+    epoch: epochHealth(current.epoch, { ...window, minConfirmationRemainingSec, confirmationCheckedAt: now }, now),
   }), now)
   alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
   destination(['verifier'])
@@ -667,7 +667,7 @@ test('verifier: a confirmation turn that passed on the chain is no recovery when
   const chainNow = Math.floor(now / 1_000)
   const window = { epoch: '7', endsAt: chainNow + 100 * 3_600 }
   const scan = (minConfirmationRemainingSec: number | null, confirmationChainNow: number) => updateVerifierHealth(dir, (current) => ({
-    epoch: epochHealth(current.epoch, { ...window, minConfirmationRemainingSec, confirmationCheckedAt: now, confirmationChainNow }),
+    epoch: epochHealth(current.epoch, { ...window, minConfirmationRemainingSec, confirmationCheckedAt: now, confirmationChainNow }, now),
   }), now)
   alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
   destination(['verifier'])
@@ -697,7 +697,66 @@ test('verifier: a deposit shortfall ends only once a run found the deposit suffi
   await recordRunHealth(dir, { ...none(), error: new ChainUnreadableError('no chain') }, now)
   await recordRunHealth(dir, none(), now)
   assert.deepEqual(await tick(), [])
+  // Another failure hides it neither in the console nor from the next alerts.
+  await recordRunHealth(dir, { ...none(), error: new Error('buyer proxy is not connected') }, now)
+  assert.deepEqual(await tick(), ['verifier.run_failed'])
+  assert.deepEqual((await alerts.verifierSummary())!.issues.map((issue) => issue.code), ['verifier.deposit_shortfall', 'verifier.run_failed'])
+  // Once a run found the deposit sufficient it is over, also when that run fails for another reason.
   await recordDepositSufficient(dir)
-  await recordRunHealth(dir, none(), now)
+  await recordRunHealth(dir, { ...none(), error: new Error('buyer proxy is not connected') }, now)
   assert.deepEqual(await tick(), ['verifier.deposit_ok'])
+})
+
+test('verifier: a gateway that starts during the scan that finds a turn passed sends no recovery', async () => {
+  const chainNow = Math.floor(now / 1_000)
+  const window = { epoch: '7', endsAt: chainNow + 100 * 3_600 }
+  const write = (scan: { minConfirmationRemainingSec: number | null; confirmationCheckedAt: number; confirmationChainNow: number }) => (
+    updateVerifierHealth(dir, (current) => ({ epoch: epochHealth(current.epoch, { ...window, ...scan }, now) }), now)
+  )
+  alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
+  destination(['verifier'])
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return types() }
+
+  await write({ minConfirmationRemainingSec: 610, confirmationCheckedAt: now, confirmationChainNow: chainNow - 10 })
+  now += 603_000
+  const scanStart = now
+  now += 1_000
+  assert.deepEqual(await tick(), ['verifier.deadline_risk'], 'opened after the scan started, on the old countdown')
+  now += 2_000
+  await write({ minConfirmationRemainingSec: null, confirmationCheckedAt: scanStart, confirmationChainNow: chainNow + 602 })
+  assert.deepEqual(await tick(), [], 'the turn passed unanswered')
+  assert.equal(store.getAlertIncident(workspaceId(), 'verifier.deadline_risk:7'), null)
+})
+
+test('verifier: a submit failure whose results are on-chain by now closes without a recovery', async () => {
+  const failed = { errors: [new Error('PINATA_JWT is required')] }
+  const idle = { errors: [], idle: true }
+  alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
+  destination(['verifier'])
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return types() }
+  const open = () => store.getAlertIncident(workspaceId(), 'verifier.submit_failed') !== null
+
+  await recordSubmitHealth(dir, failed, now)
+  assert.deepEqual(await tick(), ['verifier.submit_failed'])
+  await recordSubmitHealth(dir, idle, now)
+  assert.deepEqual([await tick(), open()], [[], true], 'results held or missing: the failure stands')
+  // Also when the gateway looks only after another submit with nothing to send.
+  await recordSubmitHealth(dir, { ...idle, epochOnChain: true }, now)
+  await recordSubmitHealth(dir, idle, now)
+  assert.deepEqual([await tick(), open()], [[], false])
+
+  // An RPC error in between is no proof that the failure or the stuck transaction before it is over.
+  for (const before of [failed, { errors: [], pendingTxCount: 1 }]) {
+    await recordSubmitHealth(dir, before, now)
+    await recordSubmitHealth(dir, before, now)
+    assert.deepEqual(await tick(), ['verifier.submit_failed'])
+    await recordSubmitHealth(dir, { errors: [new ChainUnreadableError('no chain')] }, now)
+    await recordSubmitHealth(dir, idle, now)
+    assert.deepEqual(await tick(), [])
+  }
+
+  await recordSubmitHealth(dir, failed, now)
+  assert.deepEqual(await tick(), ['verifier.submit_failed'])
+  await recordSubmitHealth(dir, { errors: [], sent: true }, now)
+  assert.deepEqual(await tick(), ['verifier.submit_ok'], 'a real send still says so')
 })

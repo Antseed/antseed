@@ -269,7 +269,7 @@ export function epochHealth(
   const confirmationEndsAt = remaining === undefined ? known?.confirmationEndsAt : remaining === null ? undefined : chainNow + remaining
   // Both ends of the turn are chain time: local time would miss it when an RPC lagged behind.
   const missed = remaining !== undefined && known?.confirmationEndsAt !== undefined && known.confirmationEndsAt <= chainNow
-  const confirmationMissedAt = missed ? checkedAt : known?.confirmationMissedAt
+  const confirmationMissedAt = missed ? now : known?.confirmationMissedAt
   return {
     epoch: next.epoch,
     endsAt: next.endsAt,
@@ -535,9 +535,7 @@ function nextSubmitGasState(
     : null
   const toppedUpPastGasOut = freshWei !== null
     && freshWei >= LOW_GAS_WEI
-    && (previousGasOut?.balanceWei != null
-      ? (/^\d+$/.test(previousGasOut.balanceWei) && freshWei > BigInt(previousGasOut.balanceWei))
-      : kind === 'ok')
+    && previousGasOut?.balanceWei != null && /^\d+$/.test(previousGasOut.balanceWei) && freshWei > BigInt(previousGasOut.balanceWei)
   const gasOutCleared = (kind === 'ok' && report.sent === true) || toppedUpPastGasOut
   const gasOut = kind === 'gas_out'
     ? { at: now, balanceWei: ethBalanceWei }
@@ -553,8 +551,9 @@ function nextSubmitGasState(
   }
 }
 
-export async function recordSubmitHealth(evidenceDir: string, report: SubmitReport, now = Date.now()): Promise<void> {
+export async function recordSubmitHealth(evidenceDir: string, report: SubmitReport, at?: number): Promise<void> {
   await updateVerifierHealth(evidenceDir, (current) => {
+    const now = at ?? Date.now()
     const previous = current.submit ?? IDLE_SUBMIT
     const lost = report.unsentPreviousEpoch ?? previous.unsentPreviousEpoch
     if (report.skipped) {
@@ -570,6 +569,10 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
     const stands = report.idle === true && kind === 'ok' && !previous.ok && previous.kind !== 'rpc_error'
       && !(previous.kind === 'stuck_tx' && report.stuckCleared === true)
       && !(previous.kind === 'gas_out' && gas.gasOut === null)
+      && !(previous.kind === 'failed' && report.epochOnChain === true)
+    // Neither a submit with nothing to send nor an RPC error proves that sending works again.
+    const endedUnproven = (kind === 'rpc_error' || (kind === 'ok' && report.idle === true && report.stuckCleared !== true))
+      && (previous.endedUnproven === true || previous.kind === 'failed' || previous.kind === 'stuck_tx')
     return {
       ...(report.epoch ? {
         epoch: epochHealth(current.epoch, {
@@ -590,13 +593,14 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
           consecutiveRpcErrors: kind === 'rpc_error' ? previous.consecutiveRpcErrors + 1 : 0,
           pendingTxCount: report.pendingTxCount ?? (kind === 'stuck_tx' ? 1 : 0),
           message: kind === 'ok' ? null : kind === 'stuck_tx' ? STUCK_MESSAGE : worst ? healthMessage(worst.error) : null,
+          ...(endedUnproven ? { endedUnproven: true as const } : {}),
         }),
         at: now,
         ...gas,
         unsentPreviousEpoch: expired ? null : settled ? { ...lost, settled: true } : lost,
       },
     }
-  }, now)
+  }, at)
 }
 
 /**

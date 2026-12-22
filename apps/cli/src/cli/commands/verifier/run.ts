@@ -1075,10 +1075,10 @@ export async function runVerifierRound(
               epoch: epochWindow.epoch,
               endsAt: epochWindow.endsAt,
               ...(options.confirm !== false ? { minConfirmationRemainingSec, confirmationCheckedAt, confirmationChainNow: scanNow?.nowSec } : {}),
-            }, confirmationCheckedAt),
+            }),
             ...(clearExpiredLost && current.submit ? { submit: { ...current.submit, unsentPreviousEpoch: null } } : {}),
           }
-        }, confirmationCheckedAt)
+        })
       }
       // Models outside this run's own models are audited only for the sellers awaiting a confirmation.
       const confirmationOnly = new Map<string, Map<string, ConfirmationTarget>>([...confirmations].filter(([model]) => (
@@ -1704,11 +1704,12 @@ export async function runVerifierRound(
           reserveUsdc: proxy.settings?.maxReserveAmountUsdc ?? null,
           sellerPeerIds: preparedModels.flatMap(({ targets }) => targets.map((target) => target.peer.peerId)),
         })
+        if (recordHealth && preRun.depositSufficient) await recordDepositSufficient(evidenceDir)
         if (preRun.problems.length > 0) {
           if (!options.ignorePreRunChecks) throw new PreRunError(preRun)
           console.log(chalk.yellow(`Ignoring ${preRun.problems.length} pre-run problem(s) (--ignore-pre-run-checks):`))
           for (const problem of preRun.problems) console.log(chalk.yellow(`  - ${problem}`))
-        } else if (recordHealth && preparedModels.some((entry) => entry.targets.length > 0)) await recordDepositSufficient(evidenceDir)
+        }
         status = {
           version: 1,
           kind: 'antseed-verifier-status',
@@ -2783,6 +2784,7 @@ async function collectRunWideProblems(input: {
 }): Promise<PreRunProblems> {
   const problems: string[] = []
   let shortfall: string | null = null
+  let depositSufficient = false
   let chainUnreadable = input.epochSource !== 'onchain'
   if (chainUnreadable) {
     problems.push('the chain can\'t be reached (on-chain epoch unavailable), so this run\'s evidence could not be submitted. '
@@ -2810,12 +2812,13 @@ async function collectRunWideProblems(input: {
         newChannelCount: sellers.filter((seller) => !open.has(seller)).length,
       })
       if (shortfall) problems.push(`deposit: ${shortfall}`)
+      else depositSufficient = balance.available >= reserveUsdc
     } catch (error) {
       problems.push(`deposit: could not read the buyer deposit (${asError(error).message}); check the chain connection`)
       chainUnreadable ||= isRpcError(error)
     }
   }
-  return { problems, depositShortfall: shortfall, chainUnreadable }
+  return { problems, depositShortfall: shortfall, depositSufficient, chainUnreadable }
 }
 
 /**

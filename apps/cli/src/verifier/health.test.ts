@@ -431,6 +431,12 @@ test('recordSubmitHealth refreshes confirmation deadlines when provided and pres
   }, 1_000)
   assert.equal((await readVerifierHealth(dir))!.epoch!.minConfirmationRemainingSec, 300)
   assert.equal((await readVerifierHealth(dir))!.epoch!.confirmationCheckedAt, 400)
+
+  // A turn found over counts as missed from when that is written: until then the gateway sees the old countdown.
+  await recordSubmitHealth(dir, {
+    errors: [], epoch: { epoch: '7', endsAt: 10_000 }, minConfirmationRemainingSec: null, confirmationCheckedAt: 400_000,
+  }, 500_000)
+  assert.equal((await readVerifierHealth(dir))!.epoch!.confirmationMissedAt, 500_000)
 })
 
 test('gas_out stays active across unrelated errors until a fresh top-up or successful send', async () => {
@@ -482,6 +488,12 @@ test('gas_out stays active across unrelated errors until a fresh top-up or succe
     sent: true,
   }, 600)
   assert.equal((await submit()).gasOut, null)
+
+  // Out of gas while the balance could not be read: a later reading alone is no proof of a top-up.
+  const outOfGas = coded('insufficient funds for gas', 'INSUFFICIENT_FUNDS')
+  await recordSubmitHealth(dir, { errors: [outOfGas], auditorAddress: '0xb' }, 700)
+  await recordSubmitHealth(dir, { errors: [], auditorAddress: '0xb', ethBalanceWei: 5_000_000_000_000_000n, idle: true }, 800)
+  assert.deepEqual([(await submit()).kind, (await submit()).gasOut], ['gas_out', { at: 700, balanceWei: null }])
 })
 
 test('minConfirmationDeadlineSeconds picks the soonest target deadline matching the configured service, or null', () => {

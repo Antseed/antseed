@@ -16,7 +16,7 @@ import type { RunOptions, VerifierRoundOutcome } from './run.js'
  */
 type Fakes = Record<string, (...args: never[]) => unknown>
 const FAKE_EXPORTS: Readonly<Record<string, readonly string[]>> = {
-  'cli/payment-utils.js': ['createVerifierClient'],
+  'cli/payment-utils.js': ['createDepositsClient', 'createVerifierClient', 'loadCryptoContext', 'openChannelStore'],
   'cli/commands/verifier/auditor-identity.js': ['resolveAuditorAddress', 'resolveAuditorSigner'],
   'verifier/auditor-set.js': ['loadAuditorSetEvents'],
   'verifier/pending-confirmations.js': ['confirmationTargetsByModel', 'loadEpochAuditEvents', 'pendingConfirmations'],
@@ -56,7 +56,7 @@ registerHooks({
 
 const { setAuditedModelsForTesting } = await import('../../../verifier/audited-models.js')
 const { registerVerifierRunCommand, runVerifierRound, updateRetryGiveUps } = await import('./run.js')
-const { isRpcError, readVerifierHealth, recordRunHealth, recordSubmitHealth } = await import('../../../verifier/health.js')
+const { isRpcError, readVerifierHealth, recordRunHealth, recordSubmitHealth, updateVerifierHealth } = await import('../../../verifier/health.js')
 const { unsentEpochRuns } = await import('../../../verifier/epoch-submission-record.js')
 const { checkVerifier } = await import('../../../gateway/alerts/verifier.js')
 const { registerVerifierSubmitCommand } = await import('./submit.js')
@@ -1853,27 +1853,64 @@ test('a submit whose results are all held rechecks a stuck transaction before it
   assert.deepEqual(await submit(), ['ok', 0])
 }))
 
-test('a run that found the deposit sufficient ends an earlier shortfall', async () => withScenario(async (scenario) => {
-  scenario.assigned = true
-  scenario.snapshots = [snapshot([seller('aa'.repeat(20), ['model-a'])])]
-  scenario.questionSets = new Set(['model-a'])
-  await recordRunHealth(scenario.evidenceDir, { failedModels: new Map(), depositShortfall: '$2.00 needed' })
-  const shortfall = async () => (await readVerifierHealth(scenario.evidenceDir))!.run!.depositShortfall
-  const verdict = computeKbfVerdict({ selfHamming: 30, selfTotal: 300, minCoverage: 0.5, minDiffCoverage: 0.8, targetMatchVector: Array.from({ length: 100 }, () => 1) })
-  scenario.firstResult = (model, peerId) => ({
-    ...closeCallResult(model, peerId), status: verdict.verdict, stats: { ...verdict.stats, selfCoverage: 1 }, correctProbeCount: 100, incorrectProbeCount: 0, correctRate: 1,
-  })
-  let duringAudit: string | null | undefined
-  scenario.audit = async () => { duringAudit = await shortfall() }
-  await scenario.run({ confirm: true })
-  assert.equal(duringAudit, null, 'checked before the first audit')
+test('only a run that read a deposit covering a new channel ends an earlier shortfall', async () => {
+  const RESERVE = 1_000_000n
+  const cases: Array<{ name: string; crypto: boolean; open: boolean; available: bigint; ends: boolean }> = [
+    { name: 'nothing left, but the seller\'s channel is open', crypto: true, open: true, available: 0n, ends: false },
+    { name: 'no chain configured, so no deposit is read', crypto: false, open: true, available: RESERVE, ends: false },
+    { name: 'covers one channel', crypto: true, open: true, available: RESERVE, ends: true },
+    { name: 'covers the new channel', crypto: true, open: false, available: RESERVE, ends: true },
+  ]
+  for (const { name, crypto, open, available, ends } of cases) await withScenario(async (scenario) => {
+    const peerId = 'aa'.repeat(20)
+    scenario.assigned = true
+    scenario.snapshots = [snapshot([seller(peerId, ['model-a'])])]
+    scenario.questionSets = new Set(['model-a'])
+    const loadConfig = fakeHolder.laneFakes['loadConfig'] as unknown as () => object
+    fakeHolder.laneFakes['loadConfig'] = async () => ({
+      ...loadConfig(), payments: { maxReserveAmountUsdc: String(RESERVE), ...(crypto ? { crypto: { chainId: 'base-local' } } : {}) },
+    })
+    fakeHolder.laneFakes['loadCryptoContext'] = async () => ({ address: AUDITOR })
+    fakeHolder.laneFakes['openChannelStore'] = () => ({ getActiveChannelsByBuyer: () => (open ? [{ peerId }] : []), close: () => undefined })
+    let deposits = 0
+    fakeHolder.laneFakes['createDepositsClient'] = () => ({ getBuyerBalance: async () => { deposits += 1; return { available } } })
+    const short = () => recordRunHealth(scenario.evidenceDir, { failedModels: new Map(), depositShortfall: '$2.00 needed' })
+    const shortfall = async () => (await readVerifierHealth(scenario.evidenceDir))!.run!.depositShortfall
+    const verdict = computeKbfVerdict({ selfHamming: 30, selfTotal: 300, minCoverage: 0.5, minDiffCoverage: 0.8, targetMatchVector: Array.from({ length: 100 }, () => 1) })
+    scenario.firstResult = (model, id) => ({
+      ...closeCallResult(model, id), status: verdict.verdict, stats: { ...verdict.stats, selfCoverage: 1 }, correctProbeCount: 100, incorrectProbeCount: 0, correctRate: 1,
+    })
+    await short()
+    let duringAudit: string | null | undefined
+    scenario.audit = async () => { duringAudit = await shortfall() }
+    await scenario.run({ confirm: true })
+    assert.equal(deposits, crypto ? 1 : 0, name)
+    assert.equal(duringAudit, ends ? null : '$2.00 needed', name)
 
-  // The same epoch again: every seller is finished, so no deposit is read.
-  await recordRunHealth(scenario.evidenceDir, { failedModels: new Map(), depositShortfall: '$2.00 needed' })
-  scenario.log.length = 0
+    // The same epoch again: every seller is finished, so no deposit is read.
+    await short()
+    scenario.log.length = 0
+    await scenario.run({ confirm: true })
+    assert.deepEqual(scenario.log.filter((line) => line.startsWith('audit')), [], 'nothing left')
+    assert.equal(await shortfall(), '$2.00 needed')
+  })
+})
+
+test('a scan that finds a confirmation turn over dates the miss when it is recorded, not when the scan began', async () => withScenario(async (scenario) => {
+  scenario.assigned = true
+  await updateVerifierHealth(scenario.evidenceDir, () => ({
+    epoch: { epoch: EPOCH, endsAt: scenario.window.endsAt, unsubmittedModels: [], minConfirmationRemainingSec: 1, confirmationCheckedAt: 1_000, confirmationEndsAt: 2 },
+  }))
+  let eventsReadAt = 0
+  fakeHolder.laneFakes['loadEpochAuditEvents'] = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    eventsReadAt = Date.now()
+    return []
+  }
   await scenario.run({ confirm: true })
-  assert.deepEqual(scenario.log.filter((line) => line.startsWith('audit')), [], 'nothing left')
-  assert.equal(await shortfall(), '$2.00 needed')
+  const { confirmationMissedAt, confirmationCheckedAt } = (await readVerifierHealth(scenario.evidenceDir))!.epoch!
+  assert.ok(eventsReadAt > 0 && confirmationMissedAt! >= eventsReadAt, `${confirmationMissedAt} before ${eventsReadAt}`)
+  assert.ok(confirmationCheckedAt! < eventsReadAt, 'the countdown still counts from the scan\'s start')
 }))
 
 test('a run of watch --no-submit reports the previous epoch\'s unsubmitted results, once', async () => withScenario(async (scenario) => {

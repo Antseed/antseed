@@ -130,12 +130,12 @@ function checkWatch(watch: WatchHealth, watchAlive: boolean, now: number, { add,
 
 function checkRun(run: NonNullable<VerifierHealthV1['run']>, { add, over }: VerifierCheckHelpers): void {
   const reason = sentence(run.message ?? 'The verifier recorded no reason')
-  if (run.kind === 'deposit_shortfall') {
+  if (run.depositShortfall) {
     add({
       type: 'verifier.deposit_shortfall', severity: 'critical', title: 'Verifier buyer needs USDC',
-      message: `Audits stopped for lack of buyer deposits: ${reason}`, data: { reason: run.message },
+      message: `Audits stopped for lack of buyer deposits: ${sentence(run.depositShortfall)}`, data: { reason: run.depositShortfall },
     })
-  } else if (run.ok) over('verifier.deposit_ok', 'verifier.deposit_shortfall')
+  } else over('verifier.deposit_ok', 'verifier.deposit_shortfall')
   if (run.kind === 'failed' || (run.kind === 'rpc_error' && run.consecutiveRpcErrors >= 2)) {
     add({
       type: 'verifier.run_failed', severity: 'critical',
@@ -181,7 +181,7 @@ function checkGas(submit: NonNullable<VerifierHealthV1['submit']>, { add, over, 
 
 function checkSubmit(submit: NonNullable<VerifierHealthV1['submit']>, helpers: VerifierCheckHelpers): void {
   checkGas(submit, helpers)
-  const { add, over } = helpers
+  const { add, over, supersede } = helpers
   const reason = sentence(submit.message ?? 'The verifier recorded no reason')
   if (submit.kind === 'failed' || (submit.kind === 'stuck_tx' && submit.consecutiveStuckTicks >= 2)
     || (submit.kind === 'rpc_error' && submit.consecutiveRpcErrors >= 2)) {
@@ -190,7 +190,8 @@ function checkSubmit(submit: NonNullable<VerifierHealthV1['submit']>, helpers: V
       title: submit.kind === 'stuck_tx' ? 'Verifier transaction is stuck' : 'Verifier submit failed',
       message: reason.charAt(0).toUpperCase() + reason.slice(1), data: { reason: submit.message, pending_tx_count: submit.pendingTxCount },
     })
-  } else if (submit.ok) over('verifier.submit_ok', 'verifier.submit_failed')
+  } else if (submit.ok && submit.endedUnproven) supersede('verifier.submit_failed')
+  else if (submit.ok) over('verifier.submit_ok', 'verifier.submit_failed')
   const lost = submit.unsentPreviousEpoch
   if (lost) {
     add({

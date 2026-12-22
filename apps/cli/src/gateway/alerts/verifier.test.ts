@@ -120,15 +120,17 @@ test('stopped: a dead process, or no tick for two intervals; a long tick gets lo
 })
 
 test('runs: a shortfall, a failure, and RPC errors only from the second in a row', () => {
-  assert.deepEqual(incidents({ run: run({ kind: 'deposit_shortfall', message: 'x' }) }), ['verifier.deposit_shortfall'])
-  assert.deepEqual(recoveries({ run: run({ kind: 'deposit_shortfall' }) }), [])
+  assert.deepEqual(incidents({ run: run({ kind: 'deposit_shortfall', message: 'x', depositShortfall: 'x' }) }), ['verifier.deposit_shortfall'])
+  assert.deepEqual(recoveries({ run: run({ kind: 'deposit_shortfall', depositShortfall: 'x' }) }), [])
   assert.deepEqual(incidents({ run: run() }), ['verifier.run_failed'])
   const rpc = (count: number) => snapshot({ run: run({ kind: 'rpc_error', consecutiveRpcErrors: count }) })
   assert.deepEqual(checkVerifier(rpc(1), NOW).issues, [])
   assert.ok(!checkVerifier(rpc(1), NOW).recovered.some((entry) => entry.type === 'verifier.run_ok'), 'one RPC error says nothing of an open failure')
-  assert.deepEqual(checkVerifier(rpc(1), NOW).recovered, [], 'nor of an open shortfall: the run stopped before it read the deposit')
+  const short = snapshot({ run: run({ kind: 'rpc_error', consecutiveRpcErrors: 1, depositShortfall: '$2.00 needed' }) })
+  assert.deepEqual(checkVerifier(short, NOW).recovered, [], 'nor of an open shortfall: the run stopped before it read the deposit')
+  assert.deepEqual(checkVerifier(short, NOW).issues.map((issue) => [issue.incident, issue.data['reason']]), [['verifier.deposit_shortfall', '$2.00 needed']])
   assert.equal(checkVerifier(rpc(2), NOW).issues.length, 1)
-  assert.deepEqual(recoveries({ run: run() }), [])
+  assert.deepEqual(recoveries({ run: run() }), ['verifier.deposit_ok'], 'a failure for another reason keeps no covered shortfall open')
   assert.deepEqual(recoveries({ run: run({ ok: true, kind: 'ok' }) }), ['verifier.deposit_ok', 'verifier.run_ok'])
 })
 

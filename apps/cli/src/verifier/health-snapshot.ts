@@ -32,7 +32,7 @@ export interface EpochHealth {
   confirmationCheckedAt: number | null
   /** The chain time, in Unix seconds, at which that confirmation's turn ends. */
   confirmationEndsAt?: number
-  /** Unix ms of the latest scan that found the chain past `confirmationEndsAt` before the confirmation was seen settled. */
+  /** Unix ms when a scan that found the chain past `confirmationEndsAt` was recorded; the confirmation was not seen settled before. */
   confirmationMissedAt?: number
 }
 
@@ -58,6 +58,8 @@ export interface SubmitHealth {
   consecutiveRpcErrors: number
   pendingTxCount: number
   message: string | null
+  /** An earlier failure is over or unknown, but nothing was sent since: its alert closes without a recovery. */
+  endedUnproven?: true
   /** The auditor's ETH on Base as a submit last read it; null when none has. */
   ethBalanceWei: string | null
   /** When `ethBalanceWei` was actually read from the chain; null before any read. */

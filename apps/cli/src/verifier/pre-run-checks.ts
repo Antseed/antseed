@@ -33,6 +33,8 @@ export function depositShortfall(input: {
 export interface PreRunProblems {
   problems: readonly string[]
   depositShortfall: string | null
+  /** The deposit was read, and it covers the new channels and at least one. */
+  depositSufficient?: boolean
   chainUnreadable: boolean
 }
 

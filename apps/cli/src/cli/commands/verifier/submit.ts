@@ -533,7 +533,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       }
       if (toSubmit.length === 0) {
         await recordSubmitOutcome(evidenceDir, manifest.epoch, sourceRunIds, [...heldBack, ...heldInEpoch])
-        applyNothingToSend(report, { minedNow, onChain: everythingOnChain(heldModels, pending.length, alreadyOnChain.length) })
+        applyNothingToSend(report, { minedNow, onChain: everythingOnChain([...heldModels, ...heldInEpoch], pending.length, alreadyOnChain.length) })
         await recheckStuckSubmit()
         console.log(chalk.dim('Nothing to submit.'))
         return
@@ -626,6 +626,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       const { submitted, recovered, rerun, failed, deferred, held, unsent } = tally
       heldForRun += tally.heldForRun
       applySendTallyToReport(report, tally, toSubmit, ledger, heldModels, submitAgain)
+      if (report.idle) await recheckStuckSubmit()
       if (deferred > 0) {
         console.warn(chalk.yellow(`${deferred} model(s) were not sent after the unmined transaction; the next submit or watch tick sends them.`))
       }
@@ -711,6 +712,8 @@ export function applySendTallyToReport(
     })
   }
   report.sent = tally.submitted + Math.max(0, tally.recovered - tally.rerun) > 0
+  // Every audit was held, so nothing was tried.
+  report.idle = !report.sent && report.errors.length === 0
   report.unsubmittedModels = unsubmittedModelsFor(toSubmit, ledger, heldModels)
 }
 
@@ -1317,7 +1320,7 @@ async function publish(
 }
 
 /** Why `publish` sent nothing: a `verifier run` holds the data dir's run lock. */
-class RunInProgressError extends Error {
+export class RunInProgressError extends Error {
   constructor(model: string) {
     super(`a \`verifier run\` is in progress, so nothing of ${model} is published now; submit again when it has finished`)
     this.name = 'RunInProgressError'

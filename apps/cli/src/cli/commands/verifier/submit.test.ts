@@ -12,7 +12,7 @@ import { epochHealth, readVerifierHealth, recordSubmitHealth, updateVerifierHeal
 import { checkVerifier } from '../../../gateway/alerts/verifier.js'
 import {
   applyNothingToSend, applySendTallyToReport, earlierAttemptToCheck, everythingOnChain, ownEpochSubmissions,
-  readLiveConfirmationDeadline, readSubmitGasTelemetry, recheckStuckSubmitOnIdle, recordSubmitCatch,
+  readLiveConfirmationDeadline, readSubmitGasTelemetry, RunInProgressError, recheckStuckSubmitOnIdle, recordSubmitCatch,
   sameSellerResults, sendModelAudits, shouldRecordSubmitHealth, standingSubmissions, SubmissionCancelledError, unsubmittedModelsFor, withLedgerKey,
   type SendLoopDeps,
 } from './submit.js'
@@ -737,7 +737,32 @@ test('idle submit ticks recheck a known stuck transaction and clear it once the 
   }
 })
 
-test('a submit with nothing to send ends no gas, stuck or failed alert, also when this epoch is on-chain already', async () => {
+test('a submit that held every audit for a run ends no earlier failure, and a stuck transaction only once none is pending', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-held-'))
+  try {
+    const { ledger, calls, deps } = sendLoop()
+    deps.publish = async (value) => { throw new RunInProgressError(value.model) }
+    const items = [{ audit: sendable('0x02'), previous: null }]
+    const held = async (pending: number) => {
+      const report: SubmitReport = { errors: [], auditorAddress: '0x00000000000000000000000000000000000000Aa' }
+      applySendTallyToReport(report, await sendModelAudits(items, ledger, deps), items, ledger, [], deps.submitAgain)
+      assert.equal(report.idle, true)
+      await recheckStuckSubmitOnIdle({ health: await readVerifierHealth(dir), report, config: undefined, dataDir: dir, checkPending: async () => pending })
+      await recordSubmitHealth(dir, report)
+      return (await readVerifierHealth(dir))!.submit!.kind
+    }
+    await recordSubmitHealth(dir, { errors: [{ stage: 'publish', error: new Error('Pinata upload failed with HTTP 401') }] })
+    assert.equal(await held(0), 'failed', 'the same credentials were not tried again')
+    await recordSubmitHealth(dir, { errors: [], pendingTxCount: 1 })
+    assert.equal(await held(1), 'stuck_tx')
+    assert.equal(await held(0), 'ok')
+    assert.equal(calls.sent.length, 0)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a submit with nothing to send reports no gas, stuck or failed alert as over, also when this epoch is on-chain already', async () => {
   const auditor = '0x00000000000000000000000000000000000000Aa'
   const enoughEth = 1_500_000_000_000_000n
   const nothingToSend = (minedNow: boolean, ethBalanceWei = enoughEth): SubmitReport => {
@@ -762,7 +787,8 @@ test('a submit with nothing to send ends no gas, stuck or failed alert, also whe
         return [now.submit!.kind, checkVerifier({ health: now, watchAlive: true }, Date.now()).recovered.some((entry) => entry.type === recovery)]
       }
       await recordSubmitHealth(dir, { ...before, auditorAddress: auditor, ethBalanceWei: enoughEth })
-      assert.deepEqual(await after(nothingToSend(false)), [kind, false], `${kind} stands`)
+      // A failure whose results are on-chain is no problem any more, but nothing proved that sending works.
+      assert.deepEqual(await after(nothingToSend(false)), [kind === 'failed' ? 'ok' : kind, false], `${kind} is not reported as over`)
       assert.deepEqual(await after(nothingToSend(true)), ['ok', true], `${kind} ends once a transaction is found mined`)
       if (kind !== 'gas_out') continue
       await recordSubmitHealth(dir, { ...before, auditorAddress: auditor, ethBalanceWei: enoughEth })
