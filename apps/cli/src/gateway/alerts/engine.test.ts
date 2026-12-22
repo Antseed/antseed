@@ -109,7 +109,8 @@ test('low credits alert once, recover once, then alert again on the next drop', 
   assert.deepEqual(types(), ['balance.low'], 'one alert while it stays low')
   const low = sent[0]!.event
   assert.equal(low.data['available_usd'], '3.200000')
-  assert.equal(low.data['suggested_topup_usd'], '46.800000', 'up to the top-up target')
+  assert.equal(low.data['funds_usd'], '4.200000', 'credits plus the wallet')
+  assert.equal(low.data['suggested_topup_usd'], '45.800000', 'up to the top-up target, counting the wallet')
   assert.equal(low.data['wallet_address'], `0x${'11'.repeat(20)}`)
   assert.equal(low.data['console_url'], 'https://gateway.example.test/console/wallet')
 
@@ -123,6 +124,47 @@ test('low credits alert once, recover once, then alert again on the next drop', 
   await alerts.tick()
   await settle()
   assert.deepEqual(types(), ['balance.low', 'balance.ok', 'balance.low'])
+})
+
+test('low credits count the USDC still waiting in the wallet', async () => {
+  destination(['balance'])
+  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: 5000 * USD, limitWarnPercent: null, repeatMinutes: 60 })
+  // Credits are capped at the credit limit, so most of a large top-up waits in the wallet to be swept in.
+  balance = { available: '60.000000', wallet: '4400.000000', stale: false }
+  await alerts.tick()
+  await settle()
+  assert.deepEqual(types(), [], 'credits under the threshold, funds far above it: nothing')
+
+  balance = { available: '60.000000', wallet: '20.000000', stale: false }
+  await alerts.tick()
+  await settle()
+  assert.deepEqual(types(), ['balance.low'])
+  const low = sent[0]!.event
+  assert.equal(low.data['funds_usd'], '80.000000')
+  assert.equal(low.data['suggested_topup_usd'], '4920.000000')
+  assert.match(low.message, /in credits, .* in the wallet\)/)
+
+  balance = { available: '500.000000', wallet: '4000.000000', stale: false }
+  await alerts.tick()
+  await settle()
+  assert.deepEqual(types(), ['balance.low', 'balance.ok'])
+})
+
+test('out of credits stays open while only the wallet holds funds, and closes once credits can pay', async () => {
+  destination(['balance'])
+  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
+  const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
+  balance = { available: '0.010000', wallet: '500.000000', stale: false }
+  alerts.outOfCredits(key)
+  await settle()
+  await alerts.tick()
+  await settle()
+  assert.deepEqual(types(), ['balance.empty'], 'requests still fail until the wallet is swept in')
+
+  balance = { available: '480.000000', wallet: '20.000000', stale: false }
+  await alerts.tick()
+  await settle()
+  assert.deepEqual(types(), ['balance.empty', 'balance.ok'])
 })
 
 test('a stale or unread balance changes nothing', async () => {

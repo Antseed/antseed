@@ -8,7 +8,7 @@ import type {
   SellerProviderConfig,
   TokenPricingUsdPerMillion,
 } from './types.js';
-import { FREE_TIER_MOVED_CONVERSATIONS_MODES, MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, validateFreeTierStakeTiers } from '@antseed/node';
+import { FREE_TIER_MOVED_CONVERSATIONS_MODES, MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, validateFreeTierStakeTiers, VIDEO_DOWNLOAD_HARD_MAX_BYTES } from '@antseed/node';
 import { validateServiceMetadata } from './service-metadata.js';
 import { parseHostPort } from './public-address.js';
 import { appendVerifierConfigErrors } from '../verifier/config-schema.js';
@@ -34,6 +34,10 @@ const MIN_BUYER_PEER_REFRESH_INTERVAL_MS = 1_000;
 export const MIN_BUYER_METADATA_FETCH_TIMEOUT_MS = 100;
 export const MIN_BUYER_MAX_STREAM_DURATION_MS = 1;
 const PEER_ID_PATTERN = /^(?:0x)?[0-9a-f]{40}$/i;
+
+export function isValidMaxVideoDownloadBytes(value: number): boolean {
+  return Number.isInteger(value) && value >= 1 && value <= VIDEO_DOWNLOAD_HARD_MAX_BYTES;
+}
 
 function validatePricingLeaf(
   path: string,
@@ -496,6 +500,13 @@ export function validateConfig(config: AntseedConfig): string[] {
 
   if (config.buyer.maxVideoDownloads !== undefined && (!Number.isInteger(config.buyer.maxVideoDownloads) || config.buyer.maxVideoDownloads < 1)) {
     errors.push('buyer.maxVideoDownloads must be an integer >= 1');
+  }
+
+  if (
+    config.buyer.maxVideoDownloadBytes !== undefined &&
+    !isValidMaxVideoDownloadBytes(config.buyer.maxVideoDownloadBytes)
+  ) {
+    errors.push(`buyer.maxVideoDownloadBytes must be an integer in range 1-${VIDEO_DOWNLOAD_HARD_MAX_BYTES}`);
   }
 
   if (typeof config.buyer.disableMetadataV2Services !== 'boolean') {

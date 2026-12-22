@@ -22,8 +22,8 @@ Published to npm. It also reads the facts billing needs from standard API bodies
 
 ## Connections
 
-- Depends on `@antseed/protocol`. Build tier 0. Pinned by buyer-core, node, `apps/cli` (buyer proxy and gateway), the media plugins and `provider-openai-responses`; a bump cascades to all of them.
-- Installed plugins pin their own copy (`apps/cli/src/plugins/drift.ts`), so a fix reaches a seller's plugins only when they refresh.
+- Depends on `@antseed/protocol`. Build tier 0. Pinned by buyer-core, node, `apps/cli` (buyer proxy and gateway) and the media plugins; a bump cascades to all of them.
+- Installed plugins pin their own copy (`apps/cli/src/plugins/drift.ts`), so a fix reaches a seller's media plugin only when its plugins refresh.
 - Kept in sync by hand: `src/types.ts` copies the protocol lists from `packages/protocol/src/service-api.ts`, same order, no test. Paths in `detect.ts` match the routes the buyer proxy serves.
 
 ## Traps

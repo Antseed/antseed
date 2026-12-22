@@ -7,7 +7,7 @@ Who earns what is decided by policy contracts set by address, never by branches 
 | Slot | Interface | Set on | Decides | Today |
 | --- | --- | --- | --- | --- |
 | Points | `IAntseedPointsPolicy` | `AntseedUsageAccounting` | seller and buyer points per settlement | `AntseedPointsPolicyRegistry` |
-| Modifiers | `IAntseedPointsModifier` | the registry (max 8, in order) | one step on the previous step's seller and buyer points | `AntseedWashTradingPointsPolicy`, then `AntseedVerificationPointsPolicy` |
+| Modifiers | `IAntseedPointsModifier` | the registry (max 8, in order) | one step on the previous step's seller and buyer points | `AntseedWashTradingPointsPolicy`, then `AntseedVerificationPointsPolicy`; `AntseedStakeBackedUsagePolicy` (AIP-7, M005) goes last once registered |
 | Pool weight | `IAntseedPoolWeightPolicy` | `AntseedUsageAccounting` | stake power to reward weight | unset (raw power) |
 | Seller claim | `IAntseedSellerClaimPolicy` | `AntseedSellerRewardsPool` | claimable share of locked rewards | `AntseedLegacySellerClaimPolicy` |
 | Seller unlock | `IAntseedSellerUnlockPolicy` | `AntseedEmissionsV2` (legacy) | claim now instead of vesting | `AntseedSellerUnlockPolicy` |
@@ -42,6 +42,7 @@ Who earns what is decided by policy contracts set by address, never by branches 
 ## Traps
 
 - `README.md` lags the code (wrong build path, Channels domain version, `withdraw` recipient, fee default). Check the `.sol` file; take addresses only from chain config.
+- `AntseedStakeBackedUsagePolicy` works only as the **last** points modifier; anywhere else it passes points through with no error. `registerPolicy` appends, so adding or replacing a modifier while it is registered means removing it and registering it again after, in one Safe batch. Recipes: `script/migrations/M005StakeBackedUsage/README.md`, *It must be the last policy*.
 - Swapping `registry.channels()` strands every lock reserved on the old Channels; pointing back recovers them (`test/ChannelsSwap.t.sol`).
 - Since M001, `registry.emissions()` is `AntseedUsageAccounting` and `registry.staking()` is `AntseedSellerRegistry`; the gate is `emissionsGate()` on the accounting contract. Calling the registry's emissions as the gate once made verification claims revert.
 - Deployed contracts are re-pointed with façade registries, not upgrades (`AntseedLegacyEmissionsEscrow`, `AntseedLegacyRewardsPoolRegistry`). `AntseedEmissionsGate` hard-codes `ANTS_TOKEN` and `GENESIS`.
