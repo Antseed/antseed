@@ -228,7 +228,29 @@ describe('the functions of a Responses namespace tool, for a seller of another p
       send(tools, [item, { type: 'function_call_output', call_id: 'call_1', output: 'ok' }]).body.messages[0].tool_calls[0].function.name;
     const b = call({ name: 'search', namespace: 'mcp__b' });
     expect(sentName([fn('search'), namespace('mcp__b', [fn('search')])], b)).toBe('mcp__b__search');
-    expect(sentName([fn('search')], b)).toBe('search');
+    expect(sentName([fn('open')], b)).toBe('search');
+  });
+
+  it.each([
+    ['its namespace is gone, a plain function has its name', { name: 'search', namespace: 'docs' }, [fn('search')], 'docs__search'],
+    ['its namespace is gone, another one has its name', { name: 'search', namespace: 'docs' }, [namespace('mcp', [fn('search')])], 'docs__search'],
+    ['its namespace is gone, plain functions have both names', { name: 'search', namespace: 'docs' }, [fn('search'), fn('docs__search')], 'docs__search_2'],
+    ['the plain function is gone, a namespace has its name', { name: 'search' }, [namespace('docs', [fn('search')])], 'search_2'],
+  ])('never share a name with an earlier call to a tool that is gone: %s', (_case, called, tools, name) => {
+    const history = [{ type: 'function_call', call_id: 'call_1', arguments: '{}', ...called }, { type: 'function_call_output', call_id: 'call_1', output: 'ok' }];
+    const active = names(send(tools).body);
+    expect(active).not.toContain(name);
+
+    const chat = send(tools, history).body;
+    expect(chat.messages[0].tool_calls[0]).toMatchObject({ id: 'call_1', function: { name } });
+    expect(chat.messages[1]).toMatchObject({ role: 'tool', tool_call_id: 'call_1', content: 'ok' });
+    expect(names(chat)).toEqual(active);
+
+    const messages = send(tools, history, MESSAGES).body;
+    const blocks = messages.messages.flatMap((message: Json) => message.content);
+    expect(blocks.find((block: Json) => block.type === 'tool_use')).toMatchObject({ id: 'call_1', name });
+    expect(blocks.find((block: Json) => block.type === 'tool_result')).toMatchObject({ tool_use_id: 'call_1' });
+    expect(names(messages)).toEqual(active);
   });
 
   it('come back with their own name and namespace, streamed and buffered', () => {

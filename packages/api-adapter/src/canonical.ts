@@ -906,7 +906,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
           type: 'function_call',
           id: typeof msg.call_id === 'string' && msg.call_id.length > 0
             ? msg.call_id : (typeof msg.id === 'string' ? msg.id : ''),
-          name: namespacedToolOf(request.tools, msg)?.name ?? (typeof msg.name === 'string' ? msg.name : ''),
+          name: calledToolName(request.tools, msg),
           arguments: typeof msg.arguments === 'string' ? msg.arguments : JSON.stringify(msg.arguments ?? {}),
           ...reasoning.take(),
         });
@@ -1707,16 +1707,31 @@ function normalizeChatTools(tools: unknown[]): CanonicalFunctionTool[] | undefin
   return out.length > 0 ? out : undefined;
 }
 
-/** The tool made from the namespaced function that a call, a tool choice or a definition names. */
-function namespacedToolOf(
+/** The tool that a call, a tool choice or a definition names: a namespaced function, or a plain one without `namespace`. */
+function toolNamed(
   tools: CanonicalFunctionTool[] | undefined,
   { namespace, name }: { namespace?: unknown; name?: unknown },
 ): CanonicalFunctionTool | undefined {
-  return tools?.find(({ origin }) => origin !== undefined && origin.namespace === namespace && origin.name === name);
+  return tools?.find((tool) => (tool.origin?.namespace ?? '') === (namespace ?? '') && (tool.origin?.name ?? tool.name) === name);
 }
 
 // The longest function name OpenAI and Anthropic take.
 const MAX_TOOL_NAME_CHARS = 64;
+
+/** The function's own name, or when that is taken `<namespace>__<name>`, with a number behind it when that is taken too. */
+function freeToolName(taken: ReadonlySet<string>, namespace: unknown, name: string): string {
+  // Cut from the front: the function's own name is at the end.
+  const full = typeof namespace === 'string' && namespace ? `${namespace}__${name}` : name;
+  let free = taken.has(name) ? full.slice(-MAX_TOOL_NAME_CHARS) : name;
+  for (let n = 2; taken.has(free); n++) free = `${full.slice(-MAX_TOOL_NAME_CHARS + `_${n}`.length)}_${n}`;
+  return free;
+}
+
+/** The name an earlier call is sent under: its tool's, or one no active tool has when its tool is gone. */
+function calledToolName(tools: CanonicalFunctionTool[] | undefined, call: Record<string, unknown>): string {
+  const name = typeof call.name === 'string' ? call.name : '';
+  return toolNamed(tools, call)?.name ?? freeToolName(new Set(tools?.map((tool) => tool.name)), call.namespace, name);
+}
 
 /**
  * The function tools of a Responses request. Codex groups some in a `namespace` tool, which no other protocol
@@ -1746,11 +1761,8 @@ function normalizeResponsesTools(tools: unknown[]): CanonicalFunctionTool[] | un
     }
     for (const tool of functions(group.tools)) {
       const origin = { namespace: group.name, name: tool.name };
-      if (namespacedToolOf(out, origin)) continue;
-      // Cut from the front: the function's own name is at the end.
-      const full = `${group.name}__${tool.name}`;
-      let name = taken.has(tool.name) ? full.slice(-MAX_TOOL_NAME_CHARS) : tool.name;
-      for (let n = 2; taken.has(name); n++) name = `${full.slice(-MAX_TOOL_NAME_CHARS + `_${n}`.length)}_${n}`;
+      if (toolNamed(out, origin)) continue;
+      const name = freeToolName(taken, group.name, tool.name);
       taken.add(name);
       push(tool, name, origin);
     }
@@ -1829,7 +1841,7 @@ function normalizeResponsesToolChoice(toolChoice: unknown, tools: CanonicalFunct
   if (!toolChoice || typeof toolChoice !== 'object' || Array.isArray(toolChoice)) return undefined;
   const choice = toolChoice as Record<string, unknown>;
   if (choice.type === 'function' && typeof choice.name === 'string') {
-    return { type: 'function', name: namespacedToolOf(tools, choice)?.name ?? choice.name };
+    return { type: 'function', name: toolNamed(tools, choice)?.name ?? choice.name };
   }
   return undefined;
 }
