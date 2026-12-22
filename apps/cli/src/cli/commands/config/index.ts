@@ -481,6 +481,12 @@ function setConfigPath(config: Record<string, unknown>, parts: string[], key: st
   const lastKey = parts[parts.length - 1]!;
   const trimmed = value.trim();
 
+  // A reasoning effort label such as `3` or `false` stays a string.
+  if (REASONING_EFFORT_LEVEL_KEY.test(parts.join('.'))) {
+    current[lastKey] = trimmed;
+    return;
+  }
+
   if (
     (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
     (trimmed.startsWith('[') && trimmed.endsWith(']'))
@@ -491,12 +497,6 @@ function setConfigPath(config: Record<string, unknown>, parts: string[], key: st
     } catch {
       throw new Error(`Invalid JSON value for ${key}`);
     }
-  }
-
-  // A reasoning effort label such as `3` or `false` stays a string.
-  if (REASONING_EFFORT_LEVEL_KEY.test(parts.join('.'))) {
-    current[lastKey] = trimmed;
-    return;
   }
 
   if (trimmed === 'true' || trimmed === 'false') {

@@ -255,11 +255,13 @@ test('config buyer set accepts reasoningEffort.default, a per-model key and a JS
     'glm-5.3': 'high',
     'example-model': 'off',
   });
-  // A label that looks like a number or a boolean stays a string.
+  // A label that looks like a number, a boolean or JSON stays a string.
   await set(path, 'buyer.reasoningEffort.default', '3');
   await set(path, 'buyer.reasoningEffort.models.kimi-k3', 'false');
   const stored = JSON.parse(readFileSync(path, 'utf-8')).buyer.reasoningEffort;
   assert.equal(stored.default, '3');
+  await set(path, 'buyer.reasoningEffort.default', '[high]');
+  assert.equal(JSON.parse(readFileSync(path, 'utf-8')).buyer.reasoningEffort.default, '[high]');
   assert.equal(stored.models['kimi-k3'], 'false');
 });
 

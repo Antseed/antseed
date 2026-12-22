@@ -432,7 +432,7 @@ export function overrideRoutedModelInBody(
   return { body: rewritten, headers: updatedHeaders, overridden: true }
 }
 
-export function encodeRewrittenJsonBody(
+function encodeRewrittenJsonBody(
   obj: Record<string, unknown>,
   headers: Record<string, string>,
 ): { body: Uint8Array; headers: Record<string, string> } {
@@ -440,7 +440,7 @@ export function encodeRewrittenJsonBody(
   return { body: rewritten, headers: withContentLength(headers, rewritten.length) }
 }
 
-function withContentLength(headers: Record<string, string>, length: number): Record<string, string> {
+export function withContentLength(headers: Record<string, string>, length: number): Record<string, string> {
   const updatedHeaders = { ...headers }
   for (const key of Object.keys(updatedHeaders)) {
     if (key.toLowerCase() === 'content-length') {

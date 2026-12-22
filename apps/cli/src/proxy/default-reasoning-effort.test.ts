@@ -56,9 +56,7 @@ function assertUntouched(value: DefaultReasoningEffortInput, label?: string): vo
 }
 
 test('returns the same request object when the setting is off', () => {
-  // Not JSON: a body that is parsed would make no difference, so identity proves it never is.
-  const value = input({ config: { default: 'off', models: {} }, request: request(null, '{not json') })
-  assertUntouched(value)
+  assertUntouched(input({ config: { default: 'off', models: {} }, capabilities: { reasoningEfforts: ['off'] } }))
 })
 
 test('adds the default effort to a chat request that names none', () => {
@@ -214,8 +212,22 @@ test('a body that is not a JSON object is returned as is', () => {
   assertUntouched(input({ request: request(null, 'not json at all') }))
 })
 
-test('a body that parses but cannot be written again is returned as is', () => {
+test("the level is inserted into the client's own bytes, which stay as sent", () => {
+  const members = ' "seed" : 9223372036854775807,  "model":"model-a","temperature":0.50, "model":"model-a", "note":"\u00e9" }'
+  for (const [protocol, member] of [
+    ['openai-chat-completions', '"reasoning_effort":"medium"'],
+    ['openai-responses', '"reasoning":{"effort":"medium"}'],
+  ] as const) {
+    const sent = applyDefaultReasoningEffort(input({ requestProtocol: protocol, request: request(null, `\n {${members}`, PATHS[protocol]) })).request
+    assert.equal(Buffer.from(sent.body).toString('utf8'), `\n {${member},${members}`)
+    assert.equal(sent.headers['content-length'], String(sent.body.length))
+    const empty = applyDefaultReasoningEffort(input({ requestProtocol: protocol, request: request(null, '{ }', PATHS[protocol]) })).request
+    assert.equal(Buffer.from(empty.body).toString('utf8'), `{${member} }`)
+  }
+})
+
+test('a responses reasoning object that cannot be written again is left as is', () => {
   const depth = 20_000
-  const raw = `{"model":"model-a","messages":[],"metadata":${'{"a":'.repeat(depth)}1${'}'.repeat(depth)}}`
-  assertUntouched({ ...input({}), request: request(null, raw) })
+  const raw = `{"model":"model-a","input":"hi","reasoning":{"summary":"auto"},"metadata":${'{"a":'.repeat(depth)}1${'}'.repeat(depth)}}`
+  assertUntouched(input({ requestProtocol: 'openai-responses', request: request(null, raw, '/v1/responses') }))
 })

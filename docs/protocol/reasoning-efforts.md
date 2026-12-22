@@ -60,7 +60,7 @@ label. A service that announces no list, or an empty one, gets none, and nothing
 substituted for a label the list lacks. The buyer's word for "add nothing" is `off` in
 any letter case, so a buyer cannot choose a label named `off`.
 
-The buyer never changes an effort the client set. The list does not change routing.
+Adding a default never changes an effort the client set. The list does not change routing.
 
 ## Filled from the upstream
 

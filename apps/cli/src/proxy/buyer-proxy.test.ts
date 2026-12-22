@@ -10376,6 +10376,17 @@ test("a client's own effort reaches the seller unchanged with a default configur
   assert.equal(response.headers['x-antseed-default-reasoning-effort'], undefined)
 })
 
+test('a 64-bit seed reaches a native seller unchanged beside an added effort', async () => {
+  const peer = makeEffortPeer('a', LISTS_EFFORTS)
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  setReasoningEffort(proxy, 'medium')
+  let sent: SerializedHttpRequest | undefined
+  captureProxyRequests(proxy, (request) => { sent = request })
+  const response = await invokeProxy(proxy, makeProxyRequest({ rawBody: '{"model":"model-a","messages":[],"seed":9223372036854775807}' }))
+  assert.equal(response.statusCode, 200, response.body)
+  assert.equal(Buffer.from(sent!.body).toString('utf8'), '{"reasoning_effort":"medium","model":"model-a","messages":[],"seed":9223372036854775807}')
+})
+
 test('the default effort survives translation from responses to chat', async () => {
   const peer = makeEffortPeer('a', LISTS_EFFORTS)
   const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
