@@ -1026,34 +1026,32 @@ const LEAKED_THINK_CLOSERS = ['</mm:think>', '</think>'];
 
 /**
  * Removes a closing think tag that opens a Chat Completions answer: some sellers send the model's reasoning
- * apart but leave the tag that ended it in `content`. `leaked` says the tag can't be the answer itself: the
- * seller sent reasoning, or the answer calls a tool. Without that the text stays. `push` holds text back while
- * it may still be the tag; `flush` gives up what it held.
+ * apart but leave the tag that ended it in `content`. A tag nothing follows is the answer itself, so `push`
+ * holds it back until more text comes, and removes it only from an answer that had reasoning or a tool call
+ * before (`leaked`). `flush` gives up what is held: without the tag beside a tool call, else as it came.
  */
 export function createLeakedThinkCloserFilter(): {
   push(delta: string, leaked: boolean): string;
-  flush(leaked: boolean): string;
+  flush(toolCalled: boolean): string;
 } {
   let held = '';
   let settled = false;
+  const closerOf = (text: string): string | undefined => LEAKED_THINK_CLOSERS.find((tag) => text.startsWith(tag));
   return {
     push(delta, leaked) {
       if (settled) return delta;
       const text = held + delta;
-      held = '';
-      const closer = leaked ? LEAKED_THINK_CLOSERS.find((tag) => text.startsWith(tag)) : undefined;
-      if (closer === undefined && LEAKED_THINK_CLOSERS.some((tag) => tag.startsWith(text))) {
-        held = text;
-        return '';
-      }
-      settled = true;
-      return text.slice(closer?.length ?? 0);
+      const closer = closerOf(text);
+      settled = closer ? text.trimEnd() !== closer : !LEAKED_THINK_CLOSERS.some((tag) => tag.startsWith(text));
+      held = settled ? '' : text;
+      if (!settled) return '';
+      return closer && leaked ? text.slice(closer.length) : text;
     },
-    flush(leaked) {
+    flush(toolCalled) {
       const text = held;
       held = '';
       if (text.length > 0) settled = true;
-      return leaked && LEAKED_THINK_CLOSERS.includes(text) ? '' : text;
+      return toolCalled && closerOf(text) ? '' : text;
     },
   };
 }

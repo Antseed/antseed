@@ -238,7 +238,7 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
       emitted.push({ type: 'tool_call_delta', index, argumentsDelta });
     },
     onFinish(info) {
-      emitText(thinkCloser.flush(sawReasoningOrTool));
+      emitText(thinkCloser.flush(info.toolCalls.length > 0));
       emitStart(info.id, info.model, info.usage);
       emitted.push({
         type: 'response_done',

@@ -975,10 +975,10 @@ export function normalizeOpenAIChatResponseBody(
   const reasoning = chatReasoningText(message);
   const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
   const thinkCloser = createLeakedThinkCloserFilter();
-  const leaked = hasReasoningText(reasoning) || toolCalls.length > 0;
   // A refusal is the model's answer: it is carried as text, as a streamed one is.
-  const text = thinkCloser.push(toStringContent(message.content), leaked) + thinkCloser.flush(leaked)
-    + (typeof message.refusal === 'string' ? message.refusal : '');
+  const content = toStringContent(message.content) + (typeof message.refusal === 'string' ? message.refusal : '');
+  const text = thinkCloser.push(content, hasReasoningText(reasoning) || toolCalls.length > 0)
+    + thinkCloser.flush(toolCalls.length > 0);
   const output: CanonicalOutputItem[] = [];
   if (text.length > 0) {
     output.push({ type: 'text', text, phase: toolCalls.length > 0 ? 'commentary' : undefined });
@@ -1740,7 +1740,7 @@ function normalizeResponsesTools(tools: unknown[]): CanonicalFunctionTool[] | un
   const taken = new Set(functions(tools).map((tool) => tool.name));
   for (const raw of tools) {
     const group = raw as Record<string, unknown> | null;
-    if (group?.type !== 'namespace' || typeof group.name !== 'string' || !Array.isArray(group.tools)) {
+    if (group?.type !== 'namespace' || typeof group.name !== 'string' || !group.name || !Array.isArray(group.tools)) {
       for (const tool of functions([raw])) push(tool, tool.name);
       continue;
     }

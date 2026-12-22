@@ -68,7 +68,7 @@ describe('a closing think tag a chat seller leaks at the start of its answer', (
 
     it(`leaves no message beside a tool call, before or after it: ${tag}`, () => {
       const call = chunk({ tool_calls: [{ index: 0, ...run }] });
-      for (const frames of [[chunk({ content: tag }), call], [call, chunk({ content: tag })]]) {
+      for (const frames of [[chunk({ content: tag }), call], [chunk({ content: tag }), chunk({ content: '\n' }), call], [call, chunk({ content: tag })]]) {
         expect(itemTypes(stream(RESPONSES, [...frames, chunk({}, 'tool_calls')]).at(-1)!.response)).toEqual(['function_call']);
       }
       expect(itemTypes(JSON.parse(buffered(RESPONSES, { role: 'assistant', content: tag, tool_calls: [run] })))).toEqual(['function_call']);
@@ -82,6 +82,17 @@ describe('a closing think tag a chat seller leaks at the start of its answer', (
       expect(streamedText(stream(MESSAGES, [...deltas.map((content) => chunk({ content })), chunk({}, 'stop')]))).toBe(text);
     }
     expect(JSON.parse(buffered(RESPONSES, { role: 'assistant', content: text })).output_text).toBe(text);
+  });
+
+  it.each(['</think>', '</mm:think>', '</think>\n', '</think> \n\n'])('is the answer when nothing follows it, whatever the seller reasoned: %j', (text) => {
+    for (const deltas of [[text], [...text]]) {
+      const frames = [thoughts, ...deltas.map((content) => chunk({ content })), chunk({}, 'stop')];
+      expect(stream(RESPONSES, frames).at(-1)).toMatchObject({ type: 'response.completed', response: { output_text: text } });
+      expect(streamedText(stream(MESSAGES, frames))).toBe(text);
+    }
+    const message = { role: 'assistant', reasoning_content: 'Hm.', content: text };
+    expect(JSON.parse(buffered(RESPONSES, message)).output_text).toBe(text);
+    expect(JSON.parse(buffered(MESSAGES, message)).content).toEqual([{ type: 'text', text }]);
   });
 
   it.each(['<', '</thi', '</thinking>Hi', 'Use </think> to close.', '<think>a</think>b', '```\n</think>\n```'])(
@@ -173,6 +184,23 @@ describe('the functions of a Responses namespace tool, for a seller of another p
     ]);
     expect(names(body)).toEqual(['search', 'docs__search', own, 'docs__search_2', `${'f'.repeat(62)}_2`]);
     expect([...namespacedTools!.values()]).toEqual([{ namespace: 'docs', name: 'search' }, { namespace: 'docs', name: own }]);
+  });
+
+  it.each([
+    ['a 64-character name in two namespaces', [namespace('mcp__a', [fn('f'.repeat(64))]), namespace('mcp__b', [fn('f'.repeat(64))])]],
+    ['two namespaces that differ only in the part cut off', [fn('search'), ...['prod_', 'staging_'].map((start) => namespace(start + 'x'.repeat(55), [fn('search')]))]],
+    ['a plain function named like the prefixed one', [fn('search'), fn('mcp__search'), namespace('mcp', [fn('search')])]],
+  ])('each keep a name of their own: %s', (_case, tools) => {
+    const { body, namespacedTools } = send(tools);
+    const sent = names(body);
+    expect(sent).toHaveLength(tools.flatMap((tool) => tool.tools ?? [tool]).length);
+    expect(new Set(sent).size).toBe(sent.length);
+    for (const name of sent) expect(name.length).toBeLessThanOrEqual(64);
+    expect([...namespacedTools!.values()]).toEqual(tools.flatMap((tool) => (tool.tools ?? []).map((inner: Json) => ({ namespace: tool.name, name: inner.name }))));
+  });
+
+  it('stay out when the namespace has no name', () => {
+    expect(names(send([fn('open'), namespace('', [fn('search')])]).body)).toEqual(['open']);
   });
 
   it('can be forced by name and namespace', () => {
