@@ -34,7 +34,9 @@ import {
   type RequestStreamCallbacks,
   type NodeRequestOptions,
   type SellerSuccessSample,
+  sellerHealthKey,
 } from '@antseed/node'
+import { policyModelKey } from '../routing-policy/policy.js'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
 import { WorkerStreamEndHold } from '@antseed/node/worker-e2e/testing'
 
@@ -8677,19 +8679,24 @@ async function invokeOnSellerDeadlineClock(t: TestContext, proxy: BuyerProxy, re
   return pending
 }
 
-/** Two image sellers on a mocked clock; the cheaper `slow` stays first while it is healthy. */
-function proxyWithImageSellers(t: TestContext) {
+/**
+ * Two image sellers on a mocked clock; the cheaper `slow` stays first while it is healthy. Seller health reads
+ * `clock`, which stands still, unless `now` gives it another clock.
+ */
+function proxyWithImageSellers(t: TestContext, now?: () => number) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
   const clock = makeTestClock()
   const { cheap: slow, pricier: other } = makeModelSellers()
   for (const peer of [slow, other]) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-images'] } } }
-  return { clock, slow, other, proxy: makeBuyerProxyWithPeers([slow, other], [slow, other], permissiveRouter(), clock.now, priceAndTrustPreferences) }
+  return { clock, slow, other, proxy: makeBuyerProxyWithPeers([slow, other], [slow, other], permissiveRouter(), now ?? clock.now, priceAndTrustPreferences) }
 }
 const imageRequest = (stream = false) => makeProxyRequest({
   path: '/v1/images/generations',
   body: { model: 'gpt-5', prompt: 'a cat', stream },
 })
 const IMAGE_USAGE = { output_tokens: 4_160 }
+const bufferedImageResponse = (requestId: string) =>
+  jsonResponse(requestId, 200, { created: 1, data: [{ b64_json: 'aW1hZ2U=' }], usage: IMAGE_USAGE })
 
 test('a seller that usually takes 40 s for an image is not given up on, whatever output tokens it bills', async (t) => {
   const { clock, slow, proxy } = proxyWithImageSellers(t)
@@ -8697,7 +8704,7 @@ test('a seller that usually takes 40 s for an image is not given up on, whatever
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
     attempts.push(peer.peerId)
     if (peer.peerId === slow.peerId) await abortableSleep(40_000, options.signal)
-    return jsonResponse(request.requestId, 200, { created: 1, data: [{ b64_json: 'aW1hZ2U=' }], usage: IMAGE_USAGE })
+    return bufferedImageResponse(request.requestId)
   }
 
   for (let i = 0; i < 3; i += 1) assert.equal((await invokeOnSellerDeadlineClock(t, proxy, imageRequest())).statusCode, 200)
@@ -8712,7 +8719,7 @@ test('an image seller does not lose to a dearer one over the text speed it repor
   const attempts: string[] = []
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
     attempts.push(peer.peerId)
-    return jsonResponse(request.requestId, 200, { created: 1, data: [{ b64_json: 'aW1hZ2U=' }], usage: IMAGE_USAGE })
+    return bufferedImageResponse(request.requestId)
   }
   await invokeProxy(proxy, imageRequest())
   assert.deepEqual(attempts, [slow.peerId])
@@ -8726,14 +8733,14 @@ test('a streamed image is timed by its first frame, and its billed tokens give t
   await invokeProxy(proxy, imageRequest(true))
 
   const health = sellerHealthOf(proxy, slow, clock.now())
-  assert.deepEqual(health.media, { firstTokenMs: SELLER_MS, streamFirstTokenMs: SELLER_MS })
+  assert.deepEqual(health.media, { firstTokenMs: null, streamFirstTokenMs: SELLER_MS })
   assert.equal(health.streamFirstTokenMs, null)
   assert.equal(health.tokensPerSecond, null)
 })
 
 /** An image answer after `ms` on the test's clock, or none if the attempt is given up on first. */
 const imageAfter = (ms: number, signal: AbortSignal, requestId: string) => abortableSleep(ms, signal)
-  .then(() => jsonResponse(requestId, 200, { created: 1, data: [{ b64_json: 'aW1hZ2U=' }], usage: IMAGE_USAGE }))
+  .then(() => bufferedImageResponse(requestId))
 
 test('a seller serving one model as slow images and fast chat: neither changes the timing of the other', async (t) => {
   const { clock, slow, proxy } = proxyWithImageSellers(t)
@@ -8763,7 +8770,7 @@ test('a buyer restoring timings saved before this fix does not give up on a heal
   const dataDir = await mkdtemp(join(tmpdir(), 'antseed-media-timing-'))
   try {
     // What earlier versions saved for a seller whose 40 s images bill 4,160 output tokens: a start of about 1 s.
-    const key = `${slow.peerId.toLowerCase()}|${(proxy as any)._healthServiceKey('gpt-5')}`
+    const key = sellerHealthKey(slow.peerId, policyModelKey('gpt-5'))
     const legacy = {
       successes: 3, failures: 0, decayedAt: clock.now(), firstTokenMs: 1_000, streamFirstTokenMs: null, tokensPerSecond: null,
       provenTokensPerSecond: 100, lastSuccessAt: clock.now(), lastFailureAt: 0, lastFailureReason: null,
@@ -8792,7 +8799,9 @@ test('a buyer restoring timings saved before this fix does not give up on a heal
 })
 
 test('an image seller that freezes after answers the buyer timed is still given up on within 2 min', async (t) => {
-  const { clock, slow, other, proxy } = proxyWithImageSellers(t)
+  // Seller health runs on the same clock as the answers, so its counts fade while the images are drawn, as they do
+  // for a real buyer: two answers 40 s apart count for just under the two it needs, three for more.
+  const { slow, other, proxy } = proxyWithImageSellers(t, () => Date.now())
   const attempts: Array<{ peerId: string; at: number }> = []
   let frozen = false
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
@@ -8800,7 +8809,8 @@ test('an image seller that freezes after answers the buyer timed is still given 
     if (peer.peerId !== slow.peerId) return imageAfter(0, options.signal, request.requestId)
     return imageAfter(frozen ? 3_600_000 : 40_000, options.signal, request.requestId)
   }
-  for (let i = 0; i < 2; i += 1) await invokeOnSellerDeadlineClock(t, proxy, imageRequest())
+  for (let i = 0; i < 3; i += 1) await invokeOnSellerDeadlineClock(t, proxy, imageRequest())
+  assert.deepEqual(attempts.map((attempt) => attempt.peerId), [slow.peerId, slow.peerId, slow.peerId])
 
   frozen = true
   attempts.length = 0
@@ -8809,7 +8819,21 @@ test('an image seller that freezes after answers the buyer timed is still given 
   assert.equal(res.statusCode, 200)
   assert.deepEqual(attempts.map((attempt) => attempt.peerId), [slow.peerId, other.peerId])
   assert.ok(attempts[1]!.at - attempts[0]!.at <= 120_000, `given up on after ${attempts[1]!.at - attempts[0]!.at} ms`)
-  assert.match(sellerHealthOf(proxy, slow, clock.now()).lastFailureReason, /no answer within \d+s/)
+  assert.match(sellerHealthOf(proxy, slow, Date.now()).lastFailureReason, /no answer within \d+s/)
+})
+
+test('the route preview of an image-only model ranks its sellers on their image timings, as image requests are routed', async (t) => {
+  const { slow, other, proxy } = proxyWithImageSellers(t)
+  for (let i = 0; i < 3; i += 1) {
+    (proxy as any)._recordSellerSuccess(slow.peerId, 'gpt-5', { firstTokenMs: 50_000, outputTokens: 4_160, streamed: false, media: true })
+    ;(proxy as any)._recordSellerSuccess(other.peerId, 'gpt-5', { firstTokenMs: 5_000, outputTokens: 4_160, streamed: false, media: true })
+  }
+
+  const preview = await (proxy as any)._routePreview('gpt-5', null)
+
+  assert.deepEqual(preview.filter((c: any) => c.eligible).map((c: any) => c.peerId), [other.peerId, slow.peerId])
+  assert.equal(preview[0].selection.firstTokenMs, 5_000)
+  assert.equal(preview[0].selection.tokensPerSecond, null)
 })
 
 for (const [name, sellerStartAfterPayment] of [

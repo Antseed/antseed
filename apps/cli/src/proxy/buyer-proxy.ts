@@ -573,8 +573,9 @@ const isMediaProtocol = (protocol: ServiceApiProtocol | null): boolean => protoc
 /**
  * Size of a request, for weighing a seller's price against its speed: input
  * from the body size (~4 bytes a token), output from the requested cap.
+ * `protocol` is the API the request came in on.
  */
-function requestShape(request: SerializedHttpRequest): RouteRequestShape {
+function requestShape(request: SerializedHttpRequest, protocol: ServiceApiProtocol | null): RouteRequestShape {
   const fields = extractRequestBodyFields(request.headers, request.body)
   const cap = [fields?.['max_tokens'], fields?.['max_completion_tokens'], fields?.['max_output_tokens']]
     .find((value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0)
@@ -582,7 +583,7 @@ function requestShape(request: SerializedHttpRequest): RouteRequestShape {
     inputTokens: Math.round(request.body.length / 4),
     outputTokens: Math.min(cap ?? 400, 2_000),
     streamed: requestWantsStreaming(request.headers, request.body, fields),
-    media: isMediaProtocol(detectRequestServiceApiProtocol(request)),
+    media: isMediaProtocol(protocol),
   }
 }
 /**
@@ -2144,7 +2145,7 @@ export class BuyerProxy {
     modelPeers: PeerInfo[]
     modelPlans: Map<string, PeerProtocolRoutePlan>
     request: SerializedHttpRequest
-    /** `requestShape(request)`, read once by the caller, which plans the same request more than once. */
+    /** `requestShape(request, requestProtocol)`, read once by the caller, which plans the same request more than once. */
     shape: RouteRequestShape
     requestProtocol: ServiceApiProtocol | null
     requestedService: string
@@ -2556,7 +2557,10 @@ export class BuyerProxy {
   /** `GET /_antseed/route-preview`: what routing would do for a model-only request, ineligible sellers included. */
   private async _routePreview(model: string, requestPolicy: RoutingPolicy | null): Promise<RoutePreviewCandidate[]> {
     const peers = await this._getPeers()
-    const plan = this._planChatModelRoutes(peers, model, requestPolicy)
+    // A model sold only for images or speech is previewed as such a request is routed: on its sellers' media timings.
+    const advertised = findAdvertisedServiceProtocols(peers, model)
+    const media = advertised.length > 0 && advertised.every((protocol) => isMediaProtocol(protocol as ServiceApiProtocol))
+    const plan = this._planChatModelRoutes(peers, model, requestPolicy, null, undefined, media)
     const effective = plan.effectivePolicy
     const modelAllowed = policyAllowsModel(effective, model)
     // Routing never considers a service its seller announces as failing, so
@@ -4613,8 +4617,9 @@ export class BuyerProxy {
    * The route plan for a model-only request: what model listing and route preview
    * mean by routable. Without a protocol it covers every kind of model (images,
    * video, speech); with one it resolves the provider a request of that kind uses.
+   * `media` ranks it as an image or speech request without a stream instead of a streamed chat one.
    */
-  private _planChatModelRoutes(peers: PeerInfo[], model: string, requestPolicy: RoutingPolicy | null, requestProtocol: ServiceApiProtocol | null = null, openChannels?: () => Set<string> | null) {
+  private _planChatModelRoutes(peers: PeerInfo[], model: string, requestPolicy: RoutingPolicy | null, requestProtocol: ServiceApiProtocol | null = null, openChannels?: () => Set<string> | null, media = false) {
     const request: SerializedHttpRequest = {
       requestId: randomUUID(),
       method: 'POST',
@@ -4630,7 +4635,8 @@ export class BuyerProxy {
       modelPeers: candidatePeers,
       modelPlans: routePlanByPeerId,
       request,
-      shape: requestShape(request),
+      // The request planned is a streamed chat one, whatever `requestProtocol` filters sellers by.
+      shape: media ? { ...requestShape(request, 'openai-images'), streamed: false } : requestShape(request, 'openai-chat-completions'),
       requestProtocol,
       requestedService: model,
       explicitProvider: null,
@@ -5497,7 +5503,7 @@ export class BuyerProxy {
       // Conversations the client identifies (session id, prompt-cache key)
       // stay on one seller so its prompt cache keeps paying off.
       const affinityKey = routingConversationKey ?? promptCacheKey(serializedReq)
-      const shape = requestShape(serializedReq)
+      const shape = requestShape(serializedReq, requestProtocol)
       const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({
         modelPeers: selection.candidatePeers,
         modelPlans: selection.routePlanByPeerId,
@@ -6693,7 +6699,7 @@ export class BuyerProxy {
               this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(interruptionReason))
             }
           } else if (streamedOk && !requestSignal.aborted) {
-            // An answer that could not be timed still gives its speed, from the first frame to the end.
+            // A text answer that could not be timed still gives its speed, from the first frame to the end.
             this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, {
               firstTokenMs: sellerClock.elapsedAt(started.at),
               streamMs: finishedAt - started.at,

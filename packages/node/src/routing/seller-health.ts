@@ -106,7 +106,10 @@ export type SellerHealthStats = {
   lastFailureReason: string | null
 }
 
-/** When a seller's image or speech answers start; see `SellerHealthStats.media`. */
+/**
+ * When a seller's image or speech answers come; see `SellerHealthStats.media`. `firstTokenMs` is the whole time of
+ * answers without a stream, `streamFirstTokenMs` the time to the first frame of streamed ones.
+ */
 export type SellerMediaTiming = { firstTokenMs: number | null; streamFirstTokenMs: number | null }
 
 export type SellerSuccessTiming = {
@@ -122,7 +125,7 @@ export type SellerSuccessTiming = {
 
 /**
  * What a success can be recorded with: its timing, where the first-token time is null when it is
- * unknown (the seller may have held the request for a payment). A stream still gives its speed.
+ * unknown (the seller may have held the request for a payment). A text stream still gives its speed.
  */
 export type SellerSuccessSample = Omit<SellerSuccessTiming, 'firstTokenMs'> & { firstTokenMs: number | null }
 
@@ -187,13 +190,13 @@ export class SellerHealthBook {
       const next = { ...stats, successes: stats.successes + 1, lastSuccessAt: now }
       if (!timing) return next
       if (timing.media) {
-        // The whole time of an answer without a stream, or the time to the first frame of one.
+        // A stream's first frame can come long before the media is done, so it never stands for the whole time
+        // of an answer without a stream: each kind of answer keeps its own figure.
         if (!finiteNonNegative(timing.firstTokenMs)) return next
         const media = stats.media ?? { firstTokenMs: null, streamFirstTokenMs: null }
-        next.media = {
-          firstTokenMs: ema(media.firstTokenMs, timing.firstTokenMs),
-          streamFirstTokenMs: timing.streamed ? ema(media.streamFirstTokenMs, timing.firstTokenMs) : media.streamFirstTokenMs,
-        }
+        next.media = timing.streamed
+          ? { ...media, streamFirstTokenMs: ema(media.streamFirstTokenMs, timing.firstTokenMs) }
+          : { ...media, firstTokenMs: ema(media.firstTokenMs, timing.firstTokenMs) }
         return next
       }
       const outputTokens = finiteNonNegative(timing.outputTokens) ? timing.outputTokens : 0
@@ -321,18 +324,19 @@ export class SellerHealthBook {
       const streamFirstTokenMs = value.streamFirstTokenMs === undefined && tokensPerSecond !== null
         ? firstTokenMs
         : finiteNonNegative(value.streamFirstTokenMs) ? value.streamFirstTokenMs : null
-      const media = value.media && typeof value.media === 'object' ? value.media : null
+      // Absent from a record saved before media was timed apart: its text figures may hold media, so none.
+      const savedMedia: Partial<SellerMediaTiming> = value.media && typeof value.media === 'object' && !Array.isArray(value.media) ? value.media : {}
+      const media: SellerMediaTiming = {
+        firstTokenMs: finiteNonNegative(savedMedia.firstTokenMs) ? savedMedia.firstTokenMs : null,
+        streamFirstTokenMs: finiteNonNegative(savedMedia.streamFirstTokenMs) ? savedMedia.streamFirstTokenMs : null,
+      }
       book._entries.set(item[0], {
         successes: finiteNonNegative(value.successes) ? Math.min(value.successes, 1e6) : 0,
         failures: finiteNonNegative(value.failures) ? Math.min(value.failures, 1e6) : 0,
         decayedAt,
         firstTokenMs,
         streamFirstTokenMs,
-        // Absent from a record saved before media was timed apart: its text figures may hold media, so none.
-        media: media && {
-          firstTokenMs: finiteNonNegative(media.firstTokenMs) ? media.firstTokenMs : null,
-          streamFirstTokenMs: finiteNonNegative(media.streamFirstTokenMs) ? media.streamFirstTokenMs : null,
-        },
+        media: media.firstTokenMs === null && media.streamFirstTokenMs === null ? null : media,
         tokensPerSecond,
         provenTokensPerSecond: positiveThroughputOrNull(value.provenTokensPerSecond),
         lastSuccessAt,
@@ -482,7 +486,9 @@ export function scoreAdaptiveRoute(
 ): AdaptiveRouteScore {
   const probability = successProbability(stats, reportedSuccessPrior(input.reported) ?? SELLER_SUCCESS_PRIOR)
   const ownFirstTokenMs = observedFirstTokenMs(stats, shape.streamed, shape.media)
-  const firstTokenMs = ownFirstTokenMs ?? input.reported?.firstTokenMsP50 ?? network.firstTokenMs
+  // The first-token time a seller reports is timed on generated text, so it says nothing of when media comes.
+  const reportedFirstTokenMs = shape.media ? undefined : input.reported?.firstTokenMsP50
+  const firstTokenMs = ownFirstTokenMs ?? reportedFirstTokenMs ?? network.firstTokenMs
   let ownTokensPerSecond: number | null = null
   let generationSeconds = 0
   if (!shape.media) {
