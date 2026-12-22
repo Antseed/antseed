@@ -76,9 +76,14 @@ function fakeStreamProvider(
  * chunks cut at arbitrary byte offsets (chunk boundaries that do not align
  * with SSE event boundaries, like a real upstream).
  */
-function streamFake(streams: string[], splits: number[][]): Provider {
+function streamFake(
+  streams: string[],
+  splits: number[][],
+  onRequest?: (req: SerializedHttpRequest) => void,
+): Provider {
   let callIndex = 0;
   return fakeStreamProvider('fake', (req, callbacks) => {
+    onRequest?.(req);
     const text = streams[callIndex] ?? '';
     const offsets = [...(splits[callIndex] ?? []), text.length].sort((a, b) => a - b);
     callIndex++;
@@ -164,6 +169,60 @@ async function runLoop(inner: Provider): Promise<{ text: string; payloads: strin
 }
 
 // ─── Tests ───────────────────────────────────────────────────────
+
+describe('runAgentLoopStream — Anthropic thinking', () => {
+  it.each([
+    { display: 'omitted', parts: [] },
+    { display: 'summarized', parts: ['Plan ', 'the answer.'] },
+  ])('replays $display thinking with its signature after a tool call', async ({ parts }) => {
+    const redacted = { type: 'redacted_thinking', data: 'opaque-redacted-block' };
+    const tool = { type: 'tool_use', id: 'toolu_1', name: 'antseed_load_knowledge' };
+    const first = [
+      sse('message_start', { type: 'message_start', message: { id: 'msg_1', model: 'claude' } }),
+      sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }),
+      ...parts.map(thinking => sse('content_block_delta', {
+        type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking },
+      })),
+      sse('content_block_delta', {
+        type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'upstream-signature' },
+      }),
+      sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
+      sse('content_block_start', { type: 'content_block_start', index: 1, content_block: redacted }),
+      sse('content_block_stop', { type: 'content_block_stop', index: 1 }),
+      sse('content_block_start', { type: 'content_block_start', index: 2, content_block: tool }),
+      sse('content_block_delta', {
+        type: 'content_block_delta', index: 2,
+        delta: { type: 'input_json_delta', partial_json: '{"name":"linkedin-posting"}' },
+      }),
+      sse('content_block_stop', { type: 'content_block_stop', index: 2 }),
+      sse('message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use' } }),
+      sse('message_stop', { type: 'message_stop' }),
+    ].join('');
+    const requests: Array<{ messages: unknown[] }> = [];
+    const provider = streamFake([first, ITER2_SSE], [[first.indexOf('upstream-signature') + 4], []], req => {
+      requests.push(JSON.parse(decoder.decode(req.body)));
+    });
+
+    const { text } = await runLoop(provider);
+
+    expect(requests).toHaveLength(2);
+    expect(requests[1].messages.slice(-2)).toEqual([
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: parts.join(''), signature: 'upstream-signature' },
+          redacted,
+          { ...tool, input: { name: 'linkedin-posting' } },
+        ],
+      },
+      {
+        role: 'user',
+        content: [expect.objectContaining({ type: 'tool_result', tool_use_id: 'toolu_1' })],
+      },
+    ]);
+    expect(text).toContain('Final answer');
+  });
+});
 
 describe('runAgentLoopStream — chunk-boundary handling', () => {
   it('forwards well-formed events when chunks align with events (no splits)', async () => {

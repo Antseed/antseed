@@ -68,6 +68,6 @@ We're using phase 1 to see how real Macs behave as workers: how they come and go
 
 ## Join
 
-Want your Mac in the colony? Join the waitlist at [antseed.com/colony](/colony/join) and follow along in the [Colony group on Telegram](https://t.me/localai_colony).
+Want your Mac in the colony? Join the waitlist at [antseed.com/colony](https://antseed.com/colony/join) and follow along in the [Colony group on Telegram](https://t.me/localai_colony).
 
-The guides are in [Local AI](/docs/local-ai), and the full protocol is in the [colony pool specification](https://github.com/Antseed/antseed/blob/main/docs/protocol/colony-pool.md).
+The guides are in [Local AI](https://antseed.com/docs/local-ai), and the full protocol is in the [colony pool specification](https://github.com/Antseed/antseed/blob/main/docs/protocol/colony-pool.md).

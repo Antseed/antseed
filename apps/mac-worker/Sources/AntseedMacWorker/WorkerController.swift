@@ -447,6 +447,8 @@ final class WorkerController: ObservableObject {
         }
         log("owner chose \(offer.service) on \(offer.model)")
         choice = offer
+        // The old model's checkpoint no longer backs the choice: nothing is offered until the new one loads.
+        checkpoint = nil
         askedForModel = false
         folderError = nil
         // Stop serving the old model while the new one loads.
@@ -502,12 +504,19 @@ final class WorkerController: ObservableObject {
 
     /// The services this Mac offers the pool now (WorkerStatus.offered).
     private var offeredServices: [String] {
-        WorkerStatus.offered(sharing: sharing, ownerUsing: ownerUsing, loaded: checkpoint != nil, choice: choice)
+        WorkerStatus.offered(sharing: sharing, ownerUsing: ownerUsing, loaded: servedCheckpoint != nil, choice: choice)
+    }
+
+    /// The loaded checkpoint, only while it is the chosen model's: between a new pick and its load
+    /// the old one may still be loaded, and must never be offered or attested as the new service.
+    private var servedCheckpoint: LocalModel.Checkpoint? {
+        guard let checkpoint, checkpoint.model == choice?.model else { return nil }
+        return checkpoint
     }
 
     /// The checkpoint each service runs, for the attestation: a pool that pins its files' digest routes only on it.
     private var attestedModels: [String: LocalModel.Checkpoint] {
-        guard let checkpoint, let choice else { return [:] }
+        guard let checkpoint = servedCheckpoint, let choice else { return [:] }
         return [choice.service: checkpoint]
     }
 
@@ -934,7 +943,7 @@ final class WorkerController: ObservableObject {
                     // The app serves a pool's free services too; a worker that says false is never sent them.
                     "serveFree": true,
                     // The pinned checkpoint behind each service, so a pool can refuse one it didn't expect.
-                    "models": checkpoint == nil ? [:] : choice.map { [$0.service: $0.model] } ?? [:],
+                    "models": servedCheckpoint == nil ? [:] : choice.map { [$0.service: $0.model] } ?? [:],
                     "encryption": [
                         "key": keyHex,
                         "expires": expires,

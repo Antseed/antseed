@@ -74,7 +74,7 @@ Beyond established players like Venice, the protocol enables provider types that
 
 Venice proved that people want AI that respects them. Antseed is building the network where that's not a product promise, it's structural.
 
-The same infrastructure that makes AI private also makes it censorship-resistant, price-competitive through open markets, resilient through automatic failover, and composable enough for agents to hire other agents autonomously.
+The same infrastructure that makes AI private also makes it price-competitive through open markets, resilient through automatic failover, and composable enough for agents to hire other agents autonomously.
 
 That's not a niche. That's the next layer of the internet.
 

@@ -312,7 +312,7 @@ describe('appendToolLoop', () => {
     expect(resultBlocks[0].type).toBe('tool_result');
   });
 
-  it('drops empty unsigned thinking blocks when replaying the assistant turn', () => {
+  it('drops unsigned thinking blocks when replaying the assistant turn', () => {
     const body = { messages: [{ role: 'user', content: 'hello' }] };
     const toolUse = { type: 'tool_use', id: 'tc1', name: 'antseed_load_knowledge', input: {} };
     const signed = { type: 'thinking', thinking: '', signature: 'sig' };
@@ -325,7 +325,7 @@ describe('appendToolLoop', () => {
     const msgs = updated.messages as Record<string, unknown>[];
     expect(msgs[1]).toEqual({
       role: 'assistant',
-      content: [signed, withText, { type: 'text', text: 'ok' }, toolUse],
+      content: [signed, { type: 'text', text: 'ok' }, toolUse],
     });
   });
 
