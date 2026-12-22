@@ -378,6 +378,26 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(uint8(_verdict()), 0);
     }
 
+    /// @dev One DIFF on each side of the epoch change, with the same check, model and service, never adds up to a quorum.
+    function test_diff_votesOnEachSideOfTheEpochChangeDoNotAddUp() public {
+        _report(auditorA, DIFF);
+        _enterEpoch(EPOCH + 1, 0);
+        pools.setPower(agentId, EPOCH + 1, 1e18);
+
+        _report(auditorB, DIFF);
+        bytes32 key = kbf.reportKey(EPOCH + 1, agentId, SERVICE_A, MODEL_A, kbf.reportRound(agentId, SERVICE_A));
+        assertEq(kbf.checkReports(key, ModelCheckCodes.CHECK_QUESTIONS), 1, "the vote before the change is gone");
+        assertEq(uint8(_verdict()), uint8(NONE), "no quorum in either epoch");
+        _assertNeutral();
+
+        // The same auditor's vote again is still one; another payout in the new epoch completes it.
+        _report(auditorB, DIFF);
+        assertEq(uint8(_verdict()), uint8(NONE));
+        _report(auditorC, DIFF);
+        assertEq(uint8(_verdict()), uint8(DIFF));
+        assertEq(_effect().sellerCapBps, 9_600, "and only now it costs points");
+    }
+
     /// @dev Two auditor keys with one payout are one reporter: together they never confirm a DIFF.
     function test_sharedPayout_isOneVote() public {
         address operator = address(0x09E7);
