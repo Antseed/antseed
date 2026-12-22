@@ -180,17 +180,21 @@ function remapAnthropicBlockIndex(
  * Join the Responses streams of all rounds into one. Each upstream response has its own
  * ID and counts its events and output items from zero, but the buyer reads one response:
  * it keeps the first ID, the numbers go on, and the final output lists every item sent.
+ *
+ * A stored response is the exception: it ends with its own ID. A follow-up continues from
+ * that ID, and upstream keeps the answer only under the ID of the last round.
  */
-function createResponsesJoiner() {
+function createResponsesJoiner(storeRequested: boolean) {
   let responseId: unknown;
   let lastSequence = -1;
+  /** One more than the highest output index the buyer has seen. */
   let itemCount = 0;
+  /** The items sent, each at its buyer-facing index. */
   const sentItems: unknown[] = [];
 
   /** Start a round. The returned function rewrites one of its events for the buyer. */
   return () => {
-    const earlierItems = [...sentItems];
-    const indexes = new Map<number, number>();
+    const roundStart = itemCount;
 
     return (event: DecodedSseEvent): string => {
       const { raw, type, payload } = event;
@@ -203,22 +207,28 @@ function createResponsesJoiner() {
         if (lastSequence !== sequence) changes.sequence_number = lastSequence;
       }
       if (typeof index === 'number') {
-        if (!indexes.has(index)) indexes.set(index, itemCount++);
-        const mapped = indexes.get(index);
+        const mapped = roundStart + index;
+        itemCount = Math.max(itemCount, mapped + 1);
         if (mapped !== index) changes.output_index = mapped;
+        // Also keep an item that has only started: the buyer already knows its index.
+        if (payload.item) sentItems[mapped] = payload.item;
       }
-      if (type === 'response.output_item.done') sentItems.push(payload.item);
 
+      const isEnd = RESPONSES_END_TYPES.has(type);
       const response = unwrapResponsesEnvelope(payload);
       const responseChanges: Record<string, unknown> = {};
       if (typeof response.id === 'string') {
         responseId ??= response.id;
-        if (response.id !== responseId) responseChanges.id = responseId;
+        const isStored = typeof response.store === 'boolean' ? response.store : storeRequested;
+        if (response.id !== responseId && !(isEnd && isStored)) responseChanges.id = responseId;
       }
-      if (RESPONSES_END_TYPES.has(type) && earlierItems.length > 0 && Array.isArray(response.output)) {
+      if (isEnd && roundStart > 0 && Array.isArray(response.output)) {
         // Some providers leave the final output empty after sending the items one by one.
-        const output = response.output.length > 0 ? response.output : sentItems.slice(earlierItems.length);
-        responseChanges.output = [...earlierItems, ...output];
+        const output = response.output.length > 0
+          ? [...sentItems.slice(0, roundStart), ...response.output]
+          : sentItems;
+        // An index whose item never came leaves a hole.
+        responseChanges.output = output.filter(item => item !== undefined);
       }
       if (Object.keys(responseChanges).length > 0) {
         if (response === payload) Object.assign(changes, responseChanges);
@@ -251,6 +261,8 @@ const ENVELOPE_START_TYPES: Record<RequestFormat, string[]> = {
   openai: [],
 };
 
+type StreamToolCall = { function?: { name?: unknown } } | null | undefined;
+
 /**
  * Check if an SSE event contains an internal (antseed_*) tool call.
  * Used during streaming to decide whether to forward events to the buyer.
@@ -260,7 +272,8 @@ function eventHasInternalToolCall({ type, payload }: DecodedSseEvent, format: Re
   if (format === 'openai') {
     const choices = payload.choices as { delta?: { tool_calls?: unknown } }[] | undefined;
     const toolCalls = choices?.[0]?.delta?.tool_calls;
-    return Array.isArray(toolCalls) && toolCalls.some(tc => isInternalToolName(tc?.function?.name));
+    if (!Array.isArray(toolCalls)) return false;
+    return toolCalls.some((call: StreamToolCall) => isInternalToolName(call?.function?.name));
   }
   if (format === 'anthropic') {
     const block = payload.content_block as { type?: string; name?: unknown } | undefined;
@@ -270,6 +283,75 @@ function eventHasInternalToolCall({ type, payload }: DecodedSseEvent, format: Re
   // Tool definitions carry the same names, and a response may echo those too.
   const { output } = unwrapResponsesEnvelope(payload);
   return isInternalFunctionCall(payload.item) || (Array.isArray(output) && output.some(isInternalFunctionCall));
+}
+
+/**
+ * Forward the streams of all rounds to the buyer as one response. The returned function
+ * starts a round: a tool round stops at its first internal tool call and drops everything
+ * after it, including the provider's done chunk.
+ */
+function createBuyerStreamForwarder(
+  format: RequestFormat,
+  requestId: string,
+  storeRequested: boolean,
+  onResponseChunk: ProviderStreamCallbacks['onResponseChunk'],
+) {
+  /** The opening events of earlier rounds. */
+  const envelopeStartsSent = new Set<string>();
+
+  // Upstream starts each round at zero. The buyer sees one message, so
+  // reserve indexes only for blocks we actually forward.
+  let nextBuyerBlockIndex = 0;
+  const allocateIndex = () => nextBuyerBlockIndex++;
+  const joinResponsesRound = createResponsesJoiner(storeRequested);
+
+  /** Rewrites the events of one round so that all rounds read as one response. */
+  const createRoundRewriter = (): ((event: DecodedSseEvent) => string) => {
+    if (format === 'openai-responses') return joinResponsesRound();
+    if (format === 'openai') return event => event.raw;
+    const indexes = new Map<number, number>();
+    return event => remapAnthropicBlockIndex(event, indexes, allocateIndex);
+  };
+
+  const emit = (event: string): void => {
+    onResponseChunk({ requestId, data: encoder.encode(event), done: false });
+  };
+
+  return (mode: 'tool-round' | 'final') => {
+    const eventBuffer = createSseEventBuffer();
+    const rewriteEvent = createRoundRewriter();
+    let suppressing = false;
+
+    const forwardEvent = (event: string): void => {
+      if (suppressing) return;
+      // Nothing is hidden or rewritten in the final Chat Completions round.
+      if (mode === 'final' && format === 'openai') {
+        emit(event);
+        return;
+      }
+      const decoded = decodeSseEvent(event);
+      if (mode === 'tool-round' && eventHasInternalToolCall(decoded, format)) {
+        suppressing = true;
+        return;
+      }
+      // Clients ignore an event without data, so only a start with a payload counts.
+      if (decoded.payload && ENVELOPE_START_TYPES[format].includes(decoded.type)) {
+        if (envelopeStartsSent.has(decoded.type)) return;
+        if (mode === 'tool-round') envelopeStartsSent.add(decoded.type);
+      }
+      emit(rewriteEvent(decoded));
+    };
+
+    return {
+      isSuppressing: () => suppressing,
+      onResponseChunk: (chunk: SerializedHttpResponseChunk): void => {
+        if (suppressing) return;
+        forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (raw) => {
+          if (!suppressing) onResponseChunk(raw);
+        });
+      },
+    };
+  };
 }
 
 /** Prepare the request body: parse, resolve agent, inject system prompt + tools. */
@@ -385,66 +467,9 @@ export async function runAgentLoopStream(
   const format = detectRequestFormat(req.path);
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
   let headersSent = false;
-  /** The opening events of earlier rounds. */
-  const envelopeStartsSent = new Set<string>();
-
-  // Upstream starts each round at zero. The buyer sees one message, so
-  // reserve indexes only for blocks we actually forward.
-  let nextBuyerBlockIndex = 0;
-  const allocateIndex = () => nextBuyerBlockIndex++;
-  const joinResponsesRound = createResponsesJoiner();
-
-  /** Rewrites the events of one round so that all rounds read as one response. */
-  const createRoundRewriter = (): ((event: DecodedSseEvent) => string) => {
-    if (format === 'openai-responses') return joinResponsesRound();
-    if (format === 'openai') return event => event.raw;
-    const indexes = new Map<number, number>();
-    return event => remapAnthropicBlockIndex(event, indexes, allocateIndex);
-  };
-
-  /**
-   * Forward one round's chunks to the buyer as whole events. A tool round stops at its
-   * first internal tool call and drops everything after it, including the provider's
-   * done chunk.
-   */
-  const createBuyerForwarder = (mode: 'tool-round' | 'final') => {
-    const eventBuffer = createSseEventBuffer();
-    const rewriteEvent = createRoundRewriter();
-    let suppressing = false;
-
-    const emit = (event: string): void => {
-      callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(event), done: false });
-    };
-    const forwardEvent = (event: string): void => {
-      if (suppressing) return;
-      // Nothing is hidden or rewritten in the final Chat Completions round.
-      if (mode === 'final' && format === 'openai') {
-        emit(event);
-        return;
-      }
-      const decoded = decodeSseEvent(event);
-      if (mode === 'tool-round' && eventHasInternalToolCall(decoded, format)) {
-        suppressing = true;
-        return;
-      }
-      // Clients ignore an event without data, so only a start with a payload counts.
-      if (decoded.payload && ENVELOPE_START_TYPES[format].includes(decoded.type)) {
-        if (envelopeStartsSent.has(decoded.type)) return;
-        if (mode === 'tool-round') envelopeStartsSent.add(decoded.type);
-      }
-      emit(rewriteEvent(decoded));
-    };
-
-    return {
-      isSuppressing: () => suppressing,
-      onResponseChunk: (chunk: SerializedHttpResponseChunk): void => {
-        if (suppressing) return;
-        forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (raw) => {
-          if (!suppressing) callbacks.onResponseChunk(raw);
-        });
-      },
-    };
-  };
+  const startRound = createBuyerStreamForwarder(
+    format, req.requestId, body.store === true, callbacks.onResponseChunk,
+  );
 
   for (let i = 0; i < maxIterations; i++) {
     debugLog(`${reqTag}: stream iteration ${i + 1}/${maxIterations}`);
@@ -460,7 +485,7 @@ export async function runAgentLoopStream(
     // message_stop on non-final iterations to maintain one continuous SSE envelope.
     // For all formats: suppress antseed_* tool call events.
     let streamResponse: SerializedHttpResponse;
-    const { onResponseChunk, isSuppressing } = createBuyerForwarder('tool-round');
+    const { onResponseChunk, isSuppressing } = startRound('tool-round');
     try {
       streamResponse = await inner.handleRequestStream!(augReq, {
         onResponseStart: (res) => {
@@ -538,6 +563,6 @@ export async function runAgentLoopStream(
         callbacks.onResponseStart(res);
       }
     },
-    onResponseChunk: createBuyerForwarder('final').onResponseChunk,
+    onResponseChunk: startRound('final').onResponseChunk,
   });
 }
