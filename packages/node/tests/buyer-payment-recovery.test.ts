@@ -54,6 +54,8 @@ interface SellerConnection {
   closeRequests(): string[];
   /** Answer close requests (default) or leave them waiting, as a seller that went down would. */
   answerCloses: boolean;
+  /** When it answers them. */
+  closesAnswered: Promise<void>;
   /**
    * A seller with nothing in flight: like the real one, it closes at the amount
    * of a close request that the deposit covers and that pays for all it
@@ -207,7 +209,7 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
             const { channelId, cumulativeAmount } = codec.decodeCloseChannelRequest(frame.payload);
             const amount = BigInt(cumulativeAmount ?? '0');
             const closes = seller.idle && amount <= deposit && amount >= seller.served;
-            queueMicrotask(() => void negotiator.getPaymentMux(SELLER)?.handleFrame({
+            void seller.closesAnswered.then(() => negotiator.getPaymentMux(SELLER)?.handleFrame({
               type: MessageType.CloseChannelResult,
               messageId: 0,
               payload: codec.encodeCloseChannelResult(closes
@@ -239,6 +241,7 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
       reserveAuths: () => auths().flatMap((auth) => auth.reserveMaxAmount != null ? [auth.reserveMaxAmount] : []),
       closeRequests: () => ofType(MessageType.CloseChannelRequest).map((frame) => codec.decodeCloseChannelRequest(frame.payload).cumulativeAmount ?? '0'),
       answerCloses: true,
+      closesAnswered: Promise.resolve(),
       idle: false,
       served: 0n,
       drop(teardown = true): void {
@@ -652,6 +655,35 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
     expect(seller.closeRequests()).toEqual(['500000']);
   });
 
+  it('shares one close between parallel 402s that both come after the settle window', async () => {
+    const seller = sellerConnection();
+    const channelId = await openChannel(seller, 500_000n);
+    const ask = () => outcomeOf(negotiator.handle402(catchUp402(channelId, 500_000n, 400_000n), PEER, seller.conn, REQUEST));
+    expect(await ask()).toBe('retry');
+    seller.idle = true;
+    seller.served = 500_000n;
+    let answer!: () => void;
+    seller.closesAnswered = new Promise((resolve) => { answer = resolve; });
+    const reservesBefore = seller.reserveAuths().length;
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10_000);
+
+    const asks = Promise.all([ask(), ask()]);
+    await vi.waitFor(() => expect(seller.closeRequests()).toHaveLength(1));
+    answer();
+
+    expect({
+      outcomes: await asks,
+      closeRequests: seller.closeRequests(),
+      closed: store.getChannel(channelId)?.status,
+      opened: seller.reserveAuths().slice(reservesBefore),
+    }).toEqual({
+      outcomes: ['retry', 'retry'],
+      closeRequests: ['500000'],
+      closed: CHANNEL_STATUS.SETTLED,
+      opened: [RESERVE.toString()],
+    });
+  });
+
   it('asks for a close while another seller\'s authorization is still being signed', async () => {
     const seller = sellerConnection();
     await openChannel(seller, 500_000n);
@@ -775,8 +807,7 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
         });
       });
 
-      it('holds a close the old connection never answered until it times out (a known limit)', async () => {
-        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      it('asks for the close again on the new connection, instead of waiting for the old one to time out', async () => {
         const before = sellerConnection();
         const channelId = await openChannel(before, 500_000n);
         expect(await outcomeOf(negotiator.handle402(catchUp402(channelId, 500_000n, 400_000n), PEER, before.conn, REQUEST))).toBe('retry');
@@ -788,22 +819,21 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
         await vi.waitFor(() => expect(before.closeRequests()).toHaveLength(1));
         before.drop(false);
         const after = sellerConnection();
+        let answer!: () => void;
+        after.closesAnswered = new Promise((resolve) => { answer = resolve; });
+        const close = () => negotiator.requestChannelClose(SELLER, after.conn).then((result) => result.status, (err: Error) => err.message);
 
-        // Nothing ends the close early, so no other close can start, while a
-        // catch-up on the new connection still resends.
-        const second = await negotiator.requestChannelClose(SELLER, after.conn).then(() => 'sent', (err: Error) => err.message);
-        const catchUp = await outcomeOf(negotiator.handle402(catchUp402(channelId, 500_000n, 400_000n), PEER, after.conn, REQUEST));
-        await vi.advanceTimersByTimeAsync(59_000);
-        const stillHeld = await negotiator.requestChannelClose(SELLER, after.conn).then(() => 'sent', (err: Error) => err.message);
-        await vi.advanceTimersByTimeAsync(1_000);
+        const second = close();
+        const first = await closing;
+        // The end of the first close leaves the second one's claim in place.
+        const third = await close();
+        answer();
 
-        expect({ second, catchUp, resent: after.spendingAuths(), stillHeld, closing: await closing, closeRequests: after.closeRequests() }).toEqual({
-          second: `A channel close request is already in flight for ${SELLER.slice(0, 12)}...`,
-          catchUp: 'retry',
-          resent: ['500000'],
-          stillHeld: `A channel close request is already in flight for ${SELLER.slice(0, 12)}...`,
-          closing: `error Connection to ${SELLER} failed during request ${REQUEST.requestId}`,
-          closeRequests: [],
+        expect({ first, second: await second, third, closeRequests: after.closeRequests() }).toEqual({
+          first: `error Connection to ${SELLER} failed during request ${REQUEST.requestId}`,
+          second: 'rejected',
+          third: `A channel close request is already in flight for ${SELLER.slice(0, 12)}...`,
+          closeRequests: ['500000'],
         });
       });
     });

@@ -235,11 +235,15 @@ export class BuyerPaymentNegotiator {
     timer: ReturnType<typeof setTimeout>;
   }>();
   /**
-   * Sellers a cooperative close is being asked of, from the call until it
-   * settles. `_pendingCloseRequests` covers only the request on the wire, not
-   * the signing before it.
+   * The cooperative close running per seller, from the call until it settles.
+   * `_pendingCloseRequests` covers only the request on the wire, not the
+   * signing before it.
    */
-  private readonly _closesInFlight = new Set<string>();
+  private readonly _closesInFlight = new Map<string, {
+    conn: BuyerConnection;
+    channelId: string | undefined;
+    result: Promise<CloseChannelResultPayload>;
+  }>();
   /** Payment calls in flight per seller peerId, counted by `_withPaymentWork`. */
   private readonly _paymentWork = new Map<string, number>();
   private _reconciling: Promise<ChannelReconcileResult> | null = null;
@@ -709,12 +713,26 @@ export class BuyerPaymentNegotiator {
   ): Promise<CloseChannelResultPayload> {
     // Claimed before the first await: callers that each passed a later check
     // would each send a request, and only the last would get the answer.
-    if (this._closesInFlight.has(peerId)) {
+    const running = this._closesInFlight.get(peerId);
+    if (running && !isConnectionDown(running.conn)) {
       return Promise.reject(new Error(`A channel close request is already in flight for ${peerId.slice(0, 12)}...`));
     }
-    this._closesInFlight.add(peerId);
-    return this._withPaymentWork(peerId, () => this._requestChannelClose(peerId, conn, options))
-      .finally(() => this._closesInFlight.delete(peerId));
+    // A close on a connection that is gone gets no answer: end it now, not at its timeout.
+    this._failPendingClose(peerId);
+    const channelId = this._bpm.getActiveSession(peerId)?.sessionId;
+    const result = this._withPaymentWork(peerId, () => this._requestChannelClose(peerId, conn, options)).finally(() => {
+      if (this._closesInFlight.get(peerId)?.result === result) this._closesInFlight.delete(peerId);
+    });
+    this._closesInFlight.set(peerId, { conn, channelId, result });
+    return result;
+  }
+
+  private _failPendingClose(peerId: string): void {
+    const pending = this._pendingCloseRequests.get(peerId);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this._pendingCloseRequests.delete(peerId);
+    pending.reject(new Error(`Peer ${peerId.slice(0, 12)}... disconnected before answering the channel close request`));
   }
 
   private async _requestChannelClose(
@@ -1468,13 +1486,7 @@ export class BuyerPaymentNegotiator {
       pendingPR.reject(new Error(`Peer ${peerId.slice(0, 12)}... disconnected during payment negotiation`));
     }
 
-    const pendingClose = this._pendingCloseRequests.get(peerId);
-    if (pendingClose) {
-      clearTimeout(pendingClose.timer);
-      this._pendingCloseRequests.delete(peerId);
-      pendingClose.reject(new Error(`Peer ${peerId.slice(0, 12)}... disconnected before answering the channel close request`));
-    }
-
+    this._failPendingClose(peerId);
     this._forgetSellerSession(peerId);
   }
 
@@ -1944,12 +1956,15 @@ export class BuyerPaymentNegotiator {
         // released before a replacement is funded; never forget a channel
         // that is still active on-chain.
         this._resentForTarget.delete(peer.peerId);
+        // A parallel request may be asking for this close already: share its answer.
+        const running = this._closesInFlight.get(peer.peerId);
+        const shared = running?.conn === conn && running.channelId === session.sessionId ? running.result : null;
         try {
-          const result = await this.requestChannelClose(
+          const result = await (shared ?? this.requestChannelClose(
             peer.peerId,
             conn,
             deposit > 0n ? { maxCumulative: deposit } : {},
-          );
+          ));
           if (result.status !== 'closed') {
             debugWarn(
               `[BuyerNegotiator] Seller ${peer.peerId.slice(0, 12)}... keeps asking for ${targetCumulative} ` +
@@ -1962,6 +1977,8 @@ export class BuyerPaymentNegotiator {
             `${err instanceof Error ? err.message : err}`,
           );
         }
+        // Closed by the request that asked: join the channel it opens instead.
+        if (shared) this._assertLiveChannel(peer.peerId, session.sessionId);
         return false;
       }
       const resend = {
