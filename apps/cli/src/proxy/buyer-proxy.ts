@@ -3781,9 +3781,8 @@ export class BuyerProxy {
             throw new Error('Seller is unknown or does not advertise TEE support')
           }
           if (!this._verifier) throw new Error('Verification is disabled by the buyer CLI')
-          const signal = AbortSignal.timeout(31_000)
           const outcome = await this._teeVerification.verifyForDisplay(peer,
-            () => this._runVerifier(peer, { require: false, prefer: [TEE_VERIFIER_ID] }, signal),
+            () => this._runVerifier(peer, { require: false, prefer: [TEE_VERIFIER_ID] }, AbortSignal.timeout(31_000)),
             options)
           if (outcome.code === 'busy') throw new Error(outcome.reason)
         }, this._isGatewayAuthenticated(req.headers))
