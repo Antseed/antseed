@@ -563,7 +563,10 @@ function conversationKeySource(
   return !sessionHeader && typeof cacheKey === 'string' && cacheKey.trim() === identity.sessionKey ? 'prompt_cache_key' : 'tool_session'
 }
 
-/** The output tokens of an image or speech answer are a billing figure and say nothing about its speed. */
+/**
+ * Image and speech answers: seller health times them apart from text, and the output tokens they bill
+ * say nothing about their speed.
+ */
 const isMediaProtocol = (protocol: ServiceApiProtocol | null): boolean => protocol === 'openai-images' || protocol === 'openai-audio-speech'
 
 /**
@@ -2102,10 +2105,10 @@ export class BuyerProxy {
 
   private _attemptTimeoutMs(
     timedLike: { peerId: string; serviceId: string },
-    shape: Pick<RouteRequestShape, 'outputTokens' | 'streamed'>,
+    shape: Pick<RouteRequestShape, 'outputTokens' | 'streamed' | 'media'>,
   ): number | null {
     const stats = this._sellerHealth.stats(timedLike.peerId, this._healthServiceKey(timedLike.serviceId), this._now())
-    return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, shape.streamed === true)
+    return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, shape.streamed === true, shape.media === true)
   }
 
   /** A seller answered: count the success and how fast the answer came. */
@@ -6304,7 +6307,7 @@ export class BuyerProxy {
         return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
-        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: media ? 0 : telemetry.usage.outputTokens, streamed: false })
+        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false, media })
       }
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
@@ -6690,8 +6693,9 @@ export class BuyerProxy {
             this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, {
               firstTokenMs: sellerClock.elapsedAt(started.at),
               streamMs: finishedAt - started.at,
-              outputTokens: media ? 0 : telemetry.usage.outputTokens,
+              outputTokens: telemetry.usage.outputTokens,
               streamed: true,
+              media,
             })
           }
           // Flush staged headers if the stream completed cleanly with an empty body.

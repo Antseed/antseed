@@ -574,6 +574,54 @@ describe('seller health', () => {
     expect(reloaded.firstTokenMs).toBeGreaterThan(20_000);
   });
 
+  it('image and speech answers are timed apart from text: neither moves the start, speed or timeout of the other', () => {
+    const book = new SellerHealthBook();
+    const a = seller('a', 0, 0);
+    const media = (durationMs: number, streamed = false): void =>
+      book.recordSuccess(a.peerId, a.serviceId, NOW, { firstTokenMs: durationMs, streamed, outputTokens: 4_160, media: true });
+    for (let i = 0; i < 3; i += 1) {
+      unstreamed(book, a, 0, 1_000);
+      media(40_000);
+    }
+    const stats = book.stats(a.peerId, a.serviceId, NOW)!;
+    expect(stats).toMatchObject({ successes: 6, firstTokenMs: 1_000, streamFirstTokenMs: null, tokensPerSecond: null, provenTokensPerSecond: null });
+    expect(stats.media).toEqual({ firstTokenMs: 40_000, streamFirstTokenMs: null });
+    expect(adaptiveFirstTokenTimeoutMs(stats, 400, false)).toBe(36_000);
+    expect(adaptiveFirstTokenTimeoutMs(stats, 400, false, true)).toBe(120_000);
+    const network = { firstTokenMs: 4_000, tokensPerSecond: 50 };
+    const shape = { inputTokens: 1_000, outputTokens: 400 };
+    expect(scoreAdaptiveRoute(a, stats, shape, network, NOW).expectedSeconds).toBeCloseTo(1 + 400 / 50);
+    expect(scoreAdaptiveRoute(a, stats, { ...shape, media: true }, network, NOW)).toMatchObject({ expectedSeconds: 40, observedFirstTokenMs: 40_000 });
+
+    // A streamed image is timed by its first frame, apart from the text streams too.
+    media(5_000, true);
+    const streamed = book.stats(a.peerId, a.serviceId, NOW)!;
+    expect(streamed.media?.streamFirstTokenMs).toBe(5_000);
+    expect(streamed.streamFirstTokenMs).toBeNull();
+    expect(adaptiveFirstTokenTimeoutMs(streamed, 400, true, true)).toBe(30_000);
+  });
+
+  it('a record saved before media was timed apart gives image and speech requests no timing, and media timings persist', () => {
+    // What earlier versions saved for a seller whose 40 s images billed 4,160 output tokens: a start of about 1 s.
+    const legacy = {
+      successes: 3, failures: 0, decayedAt: NOW, firstTokenMs: 1_000, streamFirstTokenMs: null, tokensPerSecond: null,
+      provenTokensPerSecond: 100, lastSuccessAt: NOW, lastFailureAt: 0, lastFailureReason: null,
+    };
+    const raw: Array<[string, Record<string, unknown>]> = [[`${id('a')}|model-x`, legacy]];
+    const restored = () => SellerHealthBook.parse(JSON.parse(JSON.stringify(raw)), NOW).stats(id('a'), 'model-x', NOW)!;
+    expect(restored().media).toBeNull();
+    expect(adaptiveFirstTokenTimeoutMs(restored(), 400, false, true)).toBeNull();
+    const imageShape = { inputTokens: 1_000, outputTokens: 400, media: true };
+    expect(scoreAdaptiveRoute(seller('a', 0, 0), restored(), imageShape, { firstTokenMs: 4_000, tokensPerSecond: 50 }, NOW))
+      .toMatchObject({ observedFirstTokenMs: null, expectedSeconds: 4 });
+
+    raw[0]![1]['media'] = { firstTokenMs: 40_000, streamFirstTokenMs: 'soon' };
+    expect(restored().media).toEqual({ firstTokenMs: 40_000, streamFirstTokenMs: null });
+    expect(adaptiveFirstTokenTimeoutMs(restored(), 400, false, true)).toBe(120_000);
+    raw[0]![1]['media'] = 'fast';
+    expect(restored().media).toBeNull();
+  });
+
   it('keeps each conversation on one seller while different conversations spread', () => {
     const book = new SellerHealthBook();
     const sellers = [seller('a', 0.1, 0.3), seller('b', 0.11, 0.33), seller('c', 0.105, 0.31)];

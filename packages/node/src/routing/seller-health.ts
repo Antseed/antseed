@@ -85,6 +85,12 @@ export type SellerHealthStats = {
    * not displace directly measured streaming latency.
    */
   streamFirstTokenMs?: number | null
+  /**
+   * The same two start times for image and speech answers, kept apart from the text ones above: an image can
+   * take a minute where text starts in a second, and the output tokens it bills say nothing of its speed. Null
+   * until the buyer times one, so a record saved before they were kept apart is never read for media.
+   */
+  media?: SellerMediaTiming | null
   /** Typical output speed once the answer streams. */
   tokensPerSecond: number | null
   /**
@@ -100,6 +106,9 @@ export type SellerHealthStats = {
   lastFailureReason: string | null
 }
 
+/** When a seller's image or speech answers start; see `SellerHealthStats.media`. */
+export type SellerMediaTiming = { firstTokenMs: number | null; streamFirstTokenMs: number | null }
+
 export type SellerSuccessTiming = {
   /** Time until the answer started. For a non-streamed answer, the whole request. */
   firstTokenMs: number
@@ -107,6 +116,8 @@ export type SellerSuccessTiming = {
   streamMs?: number
   outputTokens?: number
   streamed: boolean
+  /** An image or speech answer: timed apart from text, and its output tokens give no speed. */
+  media?: boolean
 }
 
 /**
@@ -122,6 +133,7 @@ function emptyStats(now: number): SellerHealthStats {
     decayedAt: now,
     firstTokenMs: null,
     streamFirstTokenMs: null,
+    media: null,
     tokensPerSecond: null,
     provenTokensPerSecond: null,
     lastSuccessAt: 0,
@@ -174,6 +186,16 @@ export class SellerHealthBook {
     this._update(peerId, serviceId, now, (stats) => {
       const next = { ...stats, successes: stats.successes + 1, lastSuccessAt: now }
       if (!timing) return next
+      if (timing.media) {
+        // The whole time of an answer without a stream, or the time to the first frame of one.
+        if (!finiteNonNegative(timing.firstTokenMs)) return next
+        const media = stats.media ?? { firstTokenMs: null, streamFirstTokenMs: null }
+        next.media = {
+          firstTokenMs: ema(media.firstTokenMs, timing.firstTokenMs),
+          streamFirstTokenMs: timing.streamed ? ema(media.streamFirstTokenMs, timing.firstTokenMs) : media.streamFirstTokenMs,
+        }
+        return next
+      }
       const outputTokens = finiteNonNegative(timing.outputTokens) ? timing.outputTokens : 0
       // Time to the first frame for a stream, or time to the full reply otherwise.
       const initialResponseMs = finiteNonNegative(timing.firstTokenMs) ? timing.firstTokenMs : null
@@ -299,12 +321,18 @@ export class SellerHealthBook {
       const streamFirstTokenMs = value.streamFirstTokenMs === undefined && tokensPerSecond !== null
         ? firstTokenMs
         : finiteNonNegative(value.streamFirstTokenMs) ? value.streamFirstTokenMs : null
+      const media = value.media && typeof value.media === 'object' ? value.media : null
       book._entries.set(item[0], {
         successes: finiteNonNegative(value.successes) ? Math.min(value.successes, 1e6) : 0,
         failures: finiteNonNegative(value.failures) ? Math.min(value.failures, 1e6) : 0,
         decayedAt,
         firstTokenMs,
         streamFirstTokenMs,
+        // Absent from a record saved before media was timed apart: its text figures may hold media, so none.
+        media: media && {
+          firstTokenMs: finiteNonNegative(media.firstTokenMs) ? media.firstTokenMs : null,
+          streamFirstTokenMs: finiteNonNegative(media.streamFirstTokenMs) ? media.streamFirstTokenMs : null,
+        },
         tokensPerSecond,
         provenTokensPerSecond: positiveThroughputOrNull(value.provenTokensPerSecond),
         lastSuccessAt,
@@ -327,7 +355,10 @@ export type RouteRequestShape = {
   inputTokens: number
   outputTokens: number
   streamed?: boolean
-  /** An image or speech request: its output tokens are a billing figure and take no time of their own. */
+  /**
+   * An image or speech request: timed on the seller's media answers alone, and its output tokens are a billing
+   * figure that takes no time of its own.
+   */
   media?: boolean
 }
 
@@ -396,9 +427,13 @@ function median(values: number[]): number | null {
   return sorted.length % 2 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2
 }
 
-/** When the buyer saw the seller's answers start: for a streamed request, on its streams when it has any. */
-function observedFirstTokenMs(stats: SellerHealthStats | null, streamed = false): number | null {
-  return (streamed ? stats?.streamFirstTokenMs : null) ?? stats?.firstTokenMs ?? null
+/**
+ * When the buyer saw the seller's answers start: for a streamed request, on its streams when it has any; for an
+ * image or speech request, on its media answers only.
+ */
+function observedFirstTokenMs(stats: SellerHealthStats | null, streamed = false, media = false): number | null {
+  const timing = media ? stats?.media : stats
+  return (streamed ? timing?.streamFirstTokenMs : null) ?? timing?.firstTokenMs ?? null
 }
 
 /**
@@ -427,10 +462,10 @@ function throughputSample(outputTokens: number, durationMs: number | null): numb
 }
 
 /** Typical speed among sellers the buyer has measured, used for sellers it has not. */
-export function networkSpeed(stats: Array<SellerHealthStats | null>, streamed = false): NetworkSpeed {
+export function networkSpeed(stats: Array<SellerHealthStats | null>, streamed = false, media = false): NetworkSpeed {
   return {
     firstTokenMs: median(stats.flatMap((entry) => {
-      const ms = observedFirstTokenMs(entry, streamed)
+      const ms = observedFirstTokenMs(entry, streamed, media)
       return ms != null ? [ms] : []
     })) ?? DEFAULT_FIRST_TOKEN_MS,
     tokensPerSecond: median(stats.flatMap((entry) => entry?.tokensPerSecond != null ? [entry.tokensPerSecond] : [])) ?? DEFAULT_TOKENS_PER_SECOND,
@@ -446,12 +481,16 @@ export function scoreAdaptiveRoute(
   timeValueUsdPerSecond = DEFAULT_TIME_VALUE_USD_PER_SECOND,
 ): AdaptiveRouteScore {
   const probability = successProbability(stats, reportedSuccessPrior(input.reported) ?? SELLER_SUCCESS_PRIOR)
-  const ownFirstTokenMs = observedFirstTokenMs(stats, shape.streamed)
+  const ownFirstTokenMs = observedFirstTokenMs(stats, shape.streamed, shape.media)
   const firstTokenMs = ownFirstTokenMs ?? input.reported?.firstTokenMsP50 ?? network.firstTokenMs
-  const fallbackSpeed = input.reported?.tokensPerSecondP50 ?? network.tokensPerSecond
-  const ownTokensPerSecond = observedTokensPerSecond(stats, shape.streamed === true, fallbackSpeed)
-  const tokensPerSecond = ownTokensPerSecond ?? fallbackSpeed
-  const expectedSeconds = firstTokenMs / 1000 + (shape.media ? 0 : shape.outputTokens / Math.max(1, tokensPerSecond))
+  let ownTokensPerSecond: number | null = null
+  let generationSeconds = 0
+  if (!shape.media) {
+    const fallbackSpeed = input.reported?.tokensPerSecondP50 ?? network.tokensPerSecond
+    ownTokensPerSecond = observedTokensPerSecond(stats, shape.streamed === true, fallbackSpeed)
+    generationSeconds = shape.outputTokens / Math.max(1, ownTokensPerSecond ?? fallbackSpeed)
+  }
+  const expectedSeconds = firstTokenMs / 1000 + generationSeconds
     + (input.channelOpen === false ? NEW_RESERVE_SECONDS : 0)
   const expectedPriceUsd = finiteNonNegative(input.requestUsd)
     ? input.requestUsd
@@ -471,7 +510,7 @@ export function scoreAdaptiveRoute(
     stale: now - lastObservedAt >= SELLER_STALE_AFTER_MS,
     stats,
     observedFirstTokenMs: ownFirstTokenMs,
-    observedTokensPerSecond: shape.media ? null : ownTokensPerSecond,
+    observedTokensPerSecond: ownTokensPerSecond,
   }
 }
 
@@ -523,7 +562,7 @@ export function orderAdaptiveRoutes<T>(
     const { peerId, serviceId } = inputs.get(candidate)!
     return [candidate, book.stats(peerId, serviceId, now)]
   }))
-  const network = networkSpeed([...stats.values()], shape.streamed)
+  const network = networkSpeed([...stats.values()], shape.streamed, shape.media)
   const scores = new Map(candidates.map((candidate) => [
     candidate,
     scoreAdaptiveRoute(inputs.get(candidate)!, stats.get(candidate)!, shape, network, now, options.timeValueUsdPerSecond),
@@ -619,18 +658,21 @@ function rendezvousPick<T>(pool: T[], weights: number[], peerId: (candidate: T) 
 /**
  * How long to wait for a seller to start answering before trying the next
  * one: four times what it usually takes, never under 30 s or over 2 min.
- * Null when the buyer has too little data on the seller to judge.
+ * Null when the buyer has too little data on the seller to judge. An image or
+ * speech request (`media`) is timed on the seller's media answers alone.
  */
-export function adaptiveFirstTokenTimeoutMs(stats: SellerHealthStats | null, expectedOutputTokens: number, streamed: boolean): number | null {
+export function adaptiveFirstTokenTimeoutMs(stats: SellerHealthStats | null, expectedOutputTokens: number, streamed: boolean, media = false): number | null {
   if (!stats || stats.successes < 2) return null
   // A streamed answer is timed on the seller's stream starts alone, once it has any: its answers without a
   // stream, fast or slow, say nothing about when a stream starts.
-  const firstTokenMs = observedFirstTokenMs(stats, streamed)
+  const firstTokenMs = observedFirstTokenMs(stats, streamed, media)
   if (firstTokenMs === null) return null
   // A timeout that is too short fails an answer that would have come, and the
   // expected tokens are a guess: count only a speed measured on streams, not
-  // the higher one the seller's answers may prove.
-  const generationMs = streamed ? 0 : estimateGenerationMs(expectedOutputTokens, stats.tokensPerSecond ?? DEFAULT_TOKENS_PER_SECOND)
+  // the higher one the seller's answers may prove. A media request counts the
+  // default speed, never the seller's text speed.
+  const tokensPerSecond = media ? DEFAULT_TOKENS_PER_SECOND : stats.tokensPerSecond ?? DEFAULT_TOKENS_PER_SECOND
+  const generationMs = streamed ? 0 : estimateGenerationMs(expectedOutputTokens, tokensPerSecond)
   return Math.round(Math.min(120_000, Math.max(30_000, 4 * (firstTokenMs + generationMs))))
 }
 
