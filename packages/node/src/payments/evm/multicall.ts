@@ -31,7 +31,7 @@ function contractRevert(error: unknown): boolean {
 export async function multicallRead(
   provider: AbstractProvider,
   requests: MulticallRequest[],
-  options: { chunkSize?: number; concurrency?: number; address?: string; blockTag?: number | string; /** Skip the `eth_getCode` probe; the caller knows whether Multicall3 is deployed. */ assumeDeployed?: boolean } = {},
+  options: { chunkSize?: number; concurrency?: number; address?: string; blockTag?: number | string; /** Skip the `eth_getCode` probe; the caller knows Multicall3 is deployed. */ assumeDeployed?: boolean } = {},
 ): Promise<Array<unknown[] | null>> {
   if (requests.length === 0) return [];
   const chunkSize = options.chunkSize ?? 80;
@@ -41,7 +41,7 @@ export async function multicallRead(
   }
   const multicall = new Contract(options.address ?? MULTICALL3_ADDRESS, MULTICALL3_ABI, provider);
   const results: Array<unknown[] | null> = new Array(requests.length).fill(null);
-  const deployed = options.assumeDeployed ?? await provider.getCode(options.address ?? MULTICALL3_ADDRESS, options.blockTag) !== '0x';
+  const code = options.assumeDeployed ? '0x1' : await provider.getCode(options.address ?? MULTICALL3_ADDRESS, options.blockTag);
   let stopped = false;
   const parallel = async (offsets: number[], read: (offset: number) => Promise<void>): Promise<void> => {
     await Promise.all(Array.from({ length: Math.min(concurrency, offsets.length) }, async () => {
@@ -55,7 +55,7 @@ export async function multicallRead(
       }
     }));
   };
-  if (!deployed) {
+  if (code === '0x') {
     await parallel(requests.map((_, index) => index), async (index) => {
       const request = requests[index]!;
       let data: string;
@@ -106,8 +106,10 @@ export async function multicallRead(
 
 /**
  * A `multicallRead` bound to `provider` that probes for Multicall3 once
- * instead of on every call (a failed probe is retried on the next read).
- * Probe and individual RPC failures reject the read.
+ * instead of on every call. A failed probe rejects the read, and the next read
+ * probes again.
+ * Without Multicall3 it reads each call on its own, and any failure, revert
+ * or RPC error, yields `null` for that call.
  */
 export function createCachedMulticallReader(
   provider: AbstractProvider,
@@ -122,6 +124,14 @@ export function createCachedMulticallReader(
         throw error;
       },
     );
-    return multicallRead(provider, requests, { assumeDeployed: await deployed });
+    if (await deployed) return multicallRead(provider, requests, { assumeDeployed: true });
+    return Promise.all(requests.map(async (request) => {
+      try {
+        const data = await provider.call({ to: request.target, data: request.iface.encodeFunctionData(request.method, request.args ?? []) });
+        return [...request.iface.decodeFunctionResult(request.method, data)];
+      } catch {
+        return null;
+      }
+    }));
   };
 }

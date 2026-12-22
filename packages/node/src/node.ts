@@ -1618,23 +1618,18 @@ export class AntseedNode extends EventEmitter {
       this._applyTrust(peers, peersWithCompleteStats);
       return;
     }
-    let signals: Map<string, TrustSignals>;
-    let unregistered: Set<string>;
+    let signals = new Map<string, TrustSignals>();
+    let unregistered = new Set<string>();
     try {
       ({ signals, unregistered } = await client.readWithMisses([...new Set(stale.map((entry) => entry.address))]));
     } catch (err) {
       debugWarn(`[Node] On-chain trust signal read failed: ${err instanceof Error ? err.message : err}`);
-      this._applyTrust(peers, peersWithCompleteStats);
-      return;
     }
     const fetchedAt = Date.now();
     this._pruneOnChainStatsCache(fetchedAt);
     for (const { peer: p, address } of stale) {
-      let read = signals.get(address);
-      const previous = this._onChainStatsCache.get(p.peerId);
+      const read = signals.get(address);
       if (read) {
-        // A signal whose own call failed is missing from `read`: keep its last known value.
-        if (previous?.signals?.agentId === read.agentId && previous.sellerContract === sellerContractOf(p)) read = { ...previous.signals, ...read };
         this._onChainStatsCache.set(p.peerId, { signals: read, fetchedAt, sellerContract: sellerContractOf(p) });
         applyTrustSignals(p, read, fetchedAt);
         peersWithCompleteStats.add(p);
@@ -1643,6 +1638,7 @@ export class AntseedNode extends EventEmitter {
       } else {
         // The read failed (e.g. a throttled call): nothing is cached, so the
         // next pass retries it, and a previous snapshot is still shown.
+        const previous = this._onChainStatsCache.get(p.peerId);
         if (previous?.signals && previous.sellerContract === sellerContractOf(p)) {
           applyTrustSignals(p, previous.signals, previous.fetchedAt);
           peersWithCompleteStats.add(p);

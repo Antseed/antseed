@@ -34,6 +34,22 @@ function trustClient(read: (sellers: string[]) => Promise<Map<string, unknown>>,
   };
 }
 
+/** A collector that finds a long-lived GitHub portfolio for `octocat`, worth identity points. */
+function githubHistoryCollector() {
+  const now = Date.now();
+  return { collect: vi.fn().mockResolvedValue({
+    version: 1,
+    identities: [{
+      kind: 'github', claim: 'octocat', identityId: 'github:42', status: 'available', fetchedAtMs: now,
+      createdAtMs: now - 10 * 365.25 * 86_400_000,
+      projects: Array.from({ length: 8 }, (_, index) => ({
+        id: index + 1, name: `project-${index}`, createdAtMs: now - 4 * 365.25 * 86_400_000,
+        stars: 100, archived: false,
+      })),
+    }],
+  }) };
+}
+
 describe('AntseedNode incremental discovery enrichment', () => {
   it('emits an enriched peer update after a partial metadata-only discovery event', async () => {
     const node = new AntseedNode({ role: 'buyer' });
@@ -225,7 +241,10 @@ describe('AntseedNode incremental discovery enrichment', () => {
     expect(peer.onChainStatsFetchedAt).toBe(previousFetchedAt);
   });
 
-  it('does not cache a failed agent-id read as "no agent id"', async () => {
+  it.each([
+    { failure: 'a failed agent-id read', fail: async () => new Map() },
+    { failure: 'a read that failed as a whole', fail: async () => { throw new Error('HTTP 429'); } },
+  ])('shows the previous snapshot after $failure and retries on the next pass', async ({ fail }) => {
     const node = new AntseedNode({ role: 'buyer' });
     const address = 'a'.repeat(40);
     const read = vi.fn(async (sellers: string[]) => new Map(sellers.map((seller) => [seller, signals()])));
@@ -233,30 +252,14 @@ describe('AntseedNode incremental discovery enrichment', () => {
     await (node as any)._enrichPeersWithOnChainStats([makePeer(address)]);
     // Expire the cached read so the next pass reads again, and fail it.
     (node as any)._onChainStatsCache.get(address).fetchedAt -= ON_CHAIN_STATS_TTL_MS;
-    const failing = vi.fn(async () => new Map());
+    const failing = vi.fn(fail);
     (node as any)._trustSignalsClient = trustClient(failing, [`0x${address}`, address]);
     const rediscovered = makePeer(address);
     await (node as any)._enrichPeersWithOnChainStats([rediscovered]);
-    // The previous snapshot is still shown, and the next pass retries at once.
     expect(rediscovered.onChainAgentId).toBe(123);
+    expect(rediscovered.onChainReputationScore).toBeGreaterThan(30);
     await (node as any)._enrichPeersWithOnChainStats([makePeer(address)]);
     expect(failing).toHaveBeenCalledTimes(2);
-  });
-
-  it.each([
-    { reads: 'the same agent', agentId: 123, usageShareBps: 1_500 },
-    { reads: 'another agent', agentId: 124, usageShareBps: undefined },
-  ])('keeps the last known value of a signal whose own call failed (now $reads)', async ({ agentId, usageShareBps }) => {
-    const node = new AntseedNode({ role: 'buyer' });
-    const address = 'a'.repeat(40);
-    (node as any)._trustSignalsClient = trustClient(async ([seller]) => new Map([[seller!, signals()]]));
-    await (node as any)._enrichPeersWithOnChainStats([makePeer(address)]);
-    (node as any)._onChainStatsCache.get(address).fetchedAt -= ON_CHAIN_STATS_TTL_MS;
-    (node as any)._trustSignalsClient = trustClient(async ([seller]) => new Map([[seller!, { agentId, poolPowerShareBps: 2_000 }]]));
-    const rediscovered = makePeer(address);
-    await (node as any)._enrichPeersWithOnChainStats([rediscovered]);
-    expect(rediscovered.onChainPoolPowerShareBps).toBe(2_000);
-    expect(rediscovered.onChainUsageShareBps).toBe(usageShareBps);
   });
 
   it('zeroes the score of a proven wash trader', async () => {
@@ -334,21 +337,10 @@ describe('AntseedNode incremental discovery enrichment', () => {
         username: 'octocat',
       }), { status: 200 });
     });
-    const now = Date.now();
 
     node.on('peers:discovered', discovered);
     const proofFetch = vi.spyOn(publicJson, 'fetchPublicProof').mockImplementation(fetchMock);
-    (node as any)._identityHistoryCollector = { collect: vi.fn().mockResolvedValue({
-      version: 1,
-      identities: [{
-        kind: 'github', claim: 'octocat', identityId: 'github:42', status: 'available', fetchedAtMs: now,
-        createdAtMs: now - 10 * 365.25 * 86_400_000,
-        projects: Array.from({ length: 8 }, (_, index) => ({
-          id: index + 1, name: `project-${index}`, createdAtMs: now - 4 * 365.25 * 86_400_000,
-          stars: 100, archived: false,
-        })),
-      }],
-    }) };
+    (node as any)._identityHistoryCollector = githubHistoryCollector();
     (node as any)._trustSignalsClient = trustClient(vi.fn(async (sellers: string[]) => new Map(sellers.map((seller) => [seller, signals()]))));
     try {
       (node as any)._started = true;
