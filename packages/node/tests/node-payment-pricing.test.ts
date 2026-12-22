@@ -8,6 +8,7 @@ import { ConnectionState } from '../src/types/connection.js';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '../src/types/http.js';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
 import { decodeHttpResponse, decodeHttpResponseChunk, encodeHttpRequest } from '../src/proxy/request-codec.js';
+import { ProxyMux } from '../src/proxy/proxy-mux.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1, MessageType, PAYMENT_CODE_CHANNEL_EXHAUSTED, type ResponseAuthPayload } from '../src/types/protocol.js';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
@@ -1515,7 +1516,7 @@ describe('response auth for a lane refusal before payment', () => {
       callbacks.onResponseStart({
         requestId: req.requestId,
         statusCode: 200,
-        headers: { 'content-type': 'text/event-stream' },
+        headers: { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' },
         body: new Uint8Array(0),
       });
       callbacks.onResponseChunk({
@@ -1536,21 +1537,16 @@ describe('response auth for a lane refusal before payment', () => {
     const { mux } = handler.handleConnection(conn, buyer, { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn));
     await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest(request) });
 
-    // Reconstruct the exact streamed response as the buyer does and verify the ResponseAuth receipt against it.
+    // Read the streamed response through the buyer's own mux and verify the ResponseAuth receipt against it.
     let startResp: SerializedHttpResponse | null = null;
     const chunks: Uint8Array[] = [];
     const buyerMux = new VerificationMux({ send: () => {} } as any);
     const authPromise = buyerMux.waitForResponseAuth(request.requestId, 100);
+    const buyerProxy = new ProxyMux({ send: () => {} } as any);
+    buyerProxy.sendProxyRequest(request, (response) => { startResp = response; }, (chunk) => { if (chunk.data.length > 0) chunks.push(chunk.data); });
     for (const frame of frames) {
       const { message } = decodeFrame(frame)!;
-      if (message.type === MessageType.HttpResponse) {
-        startResp = decodeHttpResponse(message.payload);
-      } else if (message.type === MessageType.HttpResponseChunk || message.type === MessageType.HttpResponseEnd) {
-        const chunk = decodeHttpResponseChunk(message.payload);
-        if (chunk.data.length > 0) chunks.push(chunk.data);
-      } else if (message.type === MessageType.VerificationResponseAuth) {
-        await buyerMux.handleFrame(message);
-      }
+      await (message.type === MessageType.VerificationResponseAuth ? buyerMux : buyerProxy).handleFrame(message);
     }
     const auth = await authPromise;
     // The stream ends: one end frame, after every chunk, or the buyer waits for its idle timeout.
