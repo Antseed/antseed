@@ -901,6 +901,8 @@ type BuyerDispatchContext = {
   spendAttributionTag: string | null
   /** Request IDs tracked for chat spend while this client request runs; ended when it is done. */
   trackedRequestIds: string[]
+  /** An attempt of this client request got an empty answer, or none: its seller may charge for it. */
+  mayBeCharged: boolean
 }
 
 type PeerDispatchResult =
@@ -5008,6 +5010,7 @@ export class BuyerProxy {
       routingConversationKey: activeSelection ? routingConversationKey : null,
       spendAttributionTag,
       trackedRequestIds: [],
+      mayBeCharged: false,
     }
 
     const trace = traceFor(res)
@@ -5721,7 +5724,7 @@ export class BuyerProxy {
               freeOnly,
               routingConversationKey,
               extraAttempt: !comparisonUsed && remaining.length > 0,
-              hasFallback: unfunded ? remaining.some(servesUnfunded) : remaining.length > 0,
+              hasFallback: !context.mayBeCharged && (unfunded ? remaining.some(servesUnfunded) : remaining.length > 0),
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
@@ -5763,6 +5766,7 @@ export class BuyerProxy {
           // started (and been charged), and follow-ups only exist on one seller.
           if (nativeVideo) return result
           lastRetry = result
+          if (result.emptyAnswer || result.errorMessage !== null) context.mayBeCharged = true
           if (result.streamFailed) {
             // The failed seller may still report on its stream: its own billing ID keeps that apart from the next seller's.
             serializedReq = { ...serializedReq, requestId: randomUUID() }
@@ -6219,6 +6223,7 @@ export class BuyerProxy {
       freeOnly?: boolean
       routingConversationKey?: string | null
       extraAttempt?: boolean
+      /** Another seller can be asked if this one's stream fails before any content. */
       hasFallback?: boolean
       /** Give up on this seller if it has not started answering by then, so the next one can be tried. */
       attemptTimeoutMs?: number | null

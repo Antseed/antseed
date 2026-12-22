@@ -357,6 +357,30 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     }
   });
 
+  it('a failed stream lets its seller collect no more than an error status or a timeout does, only a claim that names it is not refused', async () => {
+    const negotiator = new BuyerPaymentNegotiator({} as Identity, manager, null, null, store, {}, { emit: vi.fn() });
+    const stream = 'data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\nevent: error\ndata: upstream failed\n\n';
+    for (const [name, statusCode, body, claimed] of [
+      ['error status', 500, 'upstream failed', 0n],
+      ['timeout', null, '', 100_000n],
+      ['failed stream', 200, stream, 100_000n],
+    ] as const) {
+      send(name);
+      if (statusCode !== null) negotiator.estimateCostFromResponse({ peerId: toPeerId(sellerPeerId), providers: [] }, { requestId: name, statusCode, headers: {}, body: Buffer.from(body) }, 'm', name, Buffer.from('{"messages":[{"role":"user","content":"hi"}]}'));
+      manager.endPaidRequest(sellerPeerId, name, statusCode !== null, true);
+      await sellerSends(claim(name, 100_000n, 100_000n));
+      expect(signed(), `${name}: a claim that names the request`).toBe(claimed);
+      // The same money without naming a request, then all it can get: one overdraft window, nothing verified.
+      await sellerSends(prompt(100_000n));
+      expect(signed(), `${name}: a prompt`).toBe(100_000n);
+      await sellerSends(prompt(900_000n));
+      expect(signed(), `${name}: the most it can collect`).toBe(WINDOW);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+      manager.retireSession(sellerPeerId, CHANNEL_STATUS.SETTLED);
+      channelId = await openChannel();
+    }
+  });
+
   it('signs a claim below what the buyer priced, and nothing more for that response at close', async () => {
     send('r1');
     deliver('r1', 100_000n);

@@ -10307,6 +10307,7 @@ test('disconnect after an empty native stream start frame does not retry another
 })
 
 const OPENING_FRAME = 'data: {"id":"first","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}\n\n'
+const EMPTY_ANSWER = { choices: [{ index: 0, message: { role: 'assistant', content: '' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1000, completion_tokens: 0 } }
 const RELAY_ERROR = 'event: error\ndata: upstream failed\n\n'
 const streamReset = (): never => { throw new Error('connection reset by peer') }
 
@@ -10359,13 +10360,15 @@ test('a stream that fails before any content goes to the next seller, under its 
   })
 })
 
-// The seller tried first refuses the request, the second one's stream breaks; the last one is asked only if it can be paid.
-for (const [name, refuse, lastIsAsked] of [
+// The seller tried first does not serve the request, the second one's stream breaks; the last one is asked only if it can be paid, and the first one is not.
+for (const [name, first, lastIsAsked] of [
   ['a refused request does not stop a later broken stream from moving on', jsonResponse('r', 400, { error: { type: 'invalid_request_error', message: 'unsupported parameter' } }), true],
   ['without deposits, a free seller with only paid sellers after it is the last one and keeps its stream', { ...jsonResponse('r', 402, { error: 'payment_required', code: 'insufficient_deposits' }), headers: { 'content-type': 'application/json', [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' } }, false],
+  ['a broken stream stays with its seller after an empty answer another seller may charge for', jsonResponse('r', 200, EMPTY_ANSWER), false],
+  ['a broken stream stays with its seller after a request that got no answer, which its seller may charge for', null, false],
 ] as const) test(name, async () => {
   const { cheap, pricier, extra } = makeModelSellers()
-  if (!lastIsAsked) pricier.providerPricing = { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { 'gpt-5': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } } }
+  if (first?.statusCode === 402) pricier.providerPricing = { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { 'gpt-5': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } } }
   const peers = [cheap, pricier, extra]
   const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), undefined, priceAndTrustPreferences)
   const plan = (proxy as any)._planModelRoutes.bind(proxy)
@@ -10377,7 +10380,7 @@ for (const [name, refuse, lastIsAsked] of [
   const attempts: string[] = []
   ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
     attempts.push(peer.peerId)
-    if (peer.peerId === cheap.peerId) return refuse
+    if (peer.peerId === cheap.peerId) return first ?? streamReset()
     return streamingSellerStub(peer.peerId === pricier.peerId ? [OPENING_FRAME, RELAY_ERROR] : [textChatStream('last')])(peer, request, callbacks)
   }
   const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [], stream: true } }))
@@ -10385,6 +10388,19 @@ for (const [name, refuse, lastIsAsked] of [
   assert.equal(res.statusCode, 200)
   if (lastIsAsked) assert.match(res.body, /last/)
   else assert.equal(res.body, OPENING_FRAME + RELAY_ERROR)
+})
+
+test('a broken stream stays with its seller when a seller of an earlier recommendation may charge for an empty answer', async () => {
+  const { proxy, calls } = makeRankedRoutingFixture([], [{ serviceId: 'model-a' }, { serviceId: 'model-b' }])
+  ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+    calls.requests.push({ peer, request })
+    if (calls.requests.length === 1) return jsonResponse(request.requestId, 200, EMPTY_ANSWER)
+    if (calls.requests.length <= 3) return jsonResponse(request.requestId, 503, { error: { message: 'upstream unavailable' } })
+    return streamingSellerStub([OPENING_FRAME, RELAY_ERROR])(peer, request, callbacks)
+  }
+  const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [], stream: true } }))
+  assert.deepEqual(routedAttempts(calls.requests).map(([, model]) => model), ['model-a', 'model-a', 'model-a', 'model-b'])
+  assert.equal(res.body, OPENING_FRAME + RELAY_ERROR)
 })
 
 test('a stream stays with its seller once anything but a known opening frame came, or the request is to blame', async (t) => {
