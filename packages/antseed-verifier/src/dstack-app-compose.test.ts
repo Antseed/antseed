@@ -90,6 +90,7 @@ describe('checkAppCompose', () => {
   it('hides only secrets that cannot redirect prompts', () => {
     const env = (e: Obj) => checkCompose(withService((s) => { s['environment'] = { ...s['environment'], ...e } }))
     expect(env({ ANTSEED_BASE_RPC_URL: '${ANTSEED_BASE_RPC_URL}' })).not.toHaveProperty('error')
+    expect(env({ ANTSEED_BASE_FALLBACK_RPC_URLS: '${ANTSEED_BASE_FALLBACK_RPC_URLS}' })).not.toHaveProperty('error')
     expect(env({ ANTSEED_BASE_RPC_URL: 'https://mainnet.base.org' })).not.toHaveProperty('error')
     expect(env({ ANTSEED_ALERTS_TELEGRAM_TOKEN: '${ANTSEED_ALERTS_TELEGRAM_TOKEN}' })).not.toHaveProperty('error')
     expect(env({ ANTSEED_VERIFIER_PROVIDER_EVIDENCE_URL: 'https://provider.example/attest?nonce={nonce}' })).not.toHaveProperty('error')
@@ -184,6 +185,8 @@ describe('checkAppCompose', () => {
     expect(withConfig((c) => { c['buyer'] = {} })).toMatchObject({ error: 'buyer is not allowed in a TEE seller config' })
     expect(withConfig((c) => { c['seller']['providers']['inference']['injectJson'] = {} })).toMatchObject({ error: 'provider inference injectJson is not allowed in a TEE seller config' })
     expect(withConfig((c) => { c['seller']['maxConcurrentBuyers'] = 50; c['seller']['buyerLimits'] = {}; c['network'] = { bootstrapNodes: [] } })).not.toHaveProperty('error')
+    // A seller behind `antseed seller forward` sees every buyer from one address and raises both per-IP limits.
+    expect(withConfig((c) => { c['seller']['maxInboundConnectionsPerIp'] = 512; c['seller']['metadataRequestsPerIpPerMinute'] = 0 })).not.toHaveProperty('error')
   })
 
   it('accepts path rewrites only when they stay on the reported upstream', () => {

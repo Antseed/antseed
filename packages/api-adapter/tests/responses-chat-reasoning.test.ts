@@ -98,8 +98,9 @@ describe('chat reasoning in a translated Responses stream', () => {
   it('tags the reasoning with the requested model, or the seller\'s label when the request named none', () => {
     const streamTag = (fallbackModel: string | null, sellerModel?: string): unknown => {
       const adapter = createStreamingAdapter({ from: 'openai-chat-completions', to: 'openai-responses', fallbackModel, includeReasoning: true })!;
-      const reasoningFrame = `data: ${JSON.stringify({ ...(sellerModel ? { model: sellerModel } : {}), choices: [{ index: 0, delta: { reasoning_content: 'Hm.' }, finish_reason: 'stop' }] })}\n\n`;
-      const sse = adapter.adaptChunk({ requestId: 'r', data: encoder.encode(`${reasoningFrame}data: [DONE]\n\n`), done: true })
+      const chatFrame = (delta: Record<string, unknown>, finishReason: string | null) => `data: ${JSON.stringify({ ...(sellerModel ? { model: sellerModel } : {}), choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`;
+      const stream = chatFrame({ reasoning_content: 'Hm.' }, null) + chatFrame({ content: 'Done.' }, 'stop');
+      const sse = adapter.adaptChunk({ requestId: 'r', data: encoder.encode(`${stream}data: [DONE]\n\n`), done: true })
         .map((out) => decoder.decode(out.data)).join('');
       return JSON.parse(parseSseBuffer(sse).events.find((e) => e.event === 'response.completed')!.data).response.output[0].encrypted_content;
     };
@@ -332,6 +333,20 @@ describe('Responses reasoning sent back to a chat model', () => {
     expect(JSON.stringify(body)).not.toContain('Think about the disk.');
   });
 
+  it('counts the reasoning items it sent on, not the ones it dropped', () => {
+    const replayed = (input: unknown[], to: 'openai-chat-completions' | 'anthropic-messages' = 'openai-chat-completions') =>
+      transformRequest(responsesRequest(responsesBody(input)), { from: 'openai-responses', to })!.replayedReasoningItems;
+    const reasoning = (text: string, model = 'example-model') =>
+      ({ ...REASONING_ITEM, content: [{ type: 'reasoning_text', text }], encrypted_content: `${TAG}${model}` });
+
+    // Two items of one turn ride on one message.
+    expect(replayed([user, REASONING_ITEM, reasoning('Then the logs.'), fnCall, fnOutput, answer])).toBe(2);
+    // Another model's items are dropped, also when the kept item holds the same words.
+    expect(replayed([user, reasoning('Think', 'other-model'), reasoning('disk', 'other-model'), REASONING_ITEM, answer])).toBe(1);
+    expect(replayed([user, REASONING_ITEM, user, answer])).toBe(0);
+    expect(replayed([user, REASONING_ITEM, answer], 'anthropic-messages')).toBe(0);
+  });
+
   it('round-trips what a streamed answer returned', () => {
     const response = completedResponse(streamEvents([
       frame({ reasoning_content: 'Look first.' }),
@@ -418,7 +433,7 @@ describe('a Responses request asks for reasoning state', () => {
     expect(asks({ include: ['reasoning.encrypted_content'] }, 'openai-responses')).toBe(true);
   });
 
-  it('never for a Chat Completions client', () => {
+  it('not from `include` for a Chat Completions client', () => {
     const chat = transformRequest(
       { requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers: {}, body: encoder.encode(JSON.stringify({ model: 'm', messages: [], include: ['reasoning.encrypted_content'] })) },
       { from: 'openai-chat-completions', to: 'openai-responses' },

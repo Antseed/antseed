@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { renderRequestBodyAsOpenAIChat, transformRequest, type ServiceApiProtocol } from '../src/index.js';
+import { anthropicReasoningEffortFields, renderRequestBodyAsOpenAIChat, transformRequest, type ServiceApiProtocol } from '../src/index.js';
 
 const MESSAGES = 'anthropic-messages';
 const CHAT = 'openai-chat-completions';
@@ -72,6 +72,12 @@ describe('reasoning effort from an OpenAI client to an Anthropic Messages seller
       expect(reasoningFields(translated(from, MESSAGES, {}))).toEqual({});
     });
   }
+
+  it.each(['none', 'minimal', 'low', 'high'])('writes effort %s exactly as anthropicReasoningEffortFields gives it, which the verifier reads signed requests with', (level) => {
+    for (const { from, effort } of OPENAI_CLIENTS) {
+      expect(reasoningFields(translated(from, MESSAGES, effort(level)))).toEqual(anthropicReasoningEffortFields(level));
+    }
+  });
 
   it('carries only the effort of a Responses reasoning object, not its summary setting', () => {
     expect(reasoningFields(translated(RESPONSES, MESSAGES, { reasoning: { effort: 'high', summary: 'auto' } })))

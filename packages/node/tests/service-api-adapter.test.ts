@@ -734,7 +734,7 @@ describe('transformResponse chat to responses', () => {
         type: 'message',
         id: 'msg_chatcmpl-stream_1',
         status: 'in_progress',
-        content: [{ type: 'output_text', text: '', annotations: [] }],
+        content: [],
       },
     });
 
@@ -824,7 +824,7 @@ describe('transformResponse chat to responses', () => {
     });
   });
 
-  it('returns a JSON error even when streamRequested is true (the error came before any output)', () => {
+  it('returns a JSON error, as the standard API does, when streamRequested is true', () => {
     const errorResponse = makeOpenAIResponse({
       statusCode: 429,
       headers: { 'content-type': 'application/json' },
@@ -837,8 +837,11 @@ describe('transformResponse chat to responses', () => {
     });
     expect(result.statusCode).toBe(429);
     expect(result.headers['content-type']).toBe('application/json');
-    expect(JSON.parse(new TextDecoder().decode(result.body))).toEqual({
-      error: { message: 'Rate limit exceeded', type: 'rate_limit_error' },
+    expect(result.headers['cache-control']).toBeUndefined();
+    const body = JSON.parse(new TextDecoder().decode(result.body)) as Record<string, unknown>;
+    expect(body.error).toEqual({
+      message: 'Rate limit exceeded',
+      type: 'rate_limit_error',
     });
   });
 });

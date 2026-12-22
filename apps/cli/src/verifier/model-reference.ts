@@ -1364,6 +1364,9 @@ async function askCalibrationBatch(input: {
         __antseedReferenceCacheDomain: cacheDomain,
       }, { onUsage: (usage) => { finishReason = usage.finishReason } })
     } catch (error) {
+      // The provider's content filter refuses the batch's text again on every ask: it goes unanswered,
+      // as a seller's filtered batch does in an audit.
+      if (isContentFilterRefusal(error)) break
       // A seller's empty or timed-out reply is an unanswered batch, asked again; so is the reference's.
       if (error instanceof EmptyReferenceResponseError) finishReason = error.finishReason
       else if (!isUnansweredBatchError(error)) throw error
@@ -2646,7 +2649,8 @@ async function querySelfTestBatch(
       log?.(`skipping ${probes.length}-probe self-test batch: ${asError(error).message}`)
       return probes.map(() => null)
     }
-    if (!isTerminalEmptyReferenceError(error)) throw error
+    // A content filter refusal is split like an empty refusal, so only the filtered questions go unscored.
+    if (!isTerminalEmptyReferenceError(error) && !isContentFilterRefusal(error)) throw error
     if (probes.length === 1) {
       log?.(`skipping refused self-test probe ${probes[0]!.id}: ${asError(error).message}`)
       return [null]

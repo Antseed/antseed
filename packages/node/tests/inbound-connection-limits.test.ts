@@ -26,7 +26,7 @@ async function listen(maxInboundConnections: number, maxInboundConnectionsPerIp?
 }
 
 function connectBuyer(port: number, index: number): PeerConnection {
-  const buyer = new ConnectionManager();
+  const buyer = new ConnectionManager(undefined, { allowPrivateAddresses: true });
   managers.push(buyer);
   buyer.setLocalIdentity(buyerIdentities[index]!);
   const conn = buyer.createConnection({

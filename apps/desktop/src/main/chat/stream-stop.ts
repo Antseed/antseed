@@ -1,5 +1,6 @@
 import { ANTSEED_BUYER_FAULT_ERROR_CODE } from '@antseed/node/types';
 import { FREE_TIER_EXHAUSTED_ERROR_ID, readFreeTierLimit, type FreeTierLimit } from '@antseed/node';
+import type { UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
 
 // Note: `payment_required` is part of this union but is never produced by
 // `classifyChatStreamFailure`; `toGatewayStopReason` maps the gateway's 402s
@@ -540,18 +541,24 @@ export function toGatewayStopReason(reason: ChatStreamStopReason, rawMessage = '
   return reason;
 }
 
-export const REPLY_CUT_OFF_MESSAGE = 'The connection dropped, so this reply may be incomplete. You can ask to continue.';
-
-/**
- * Text with no output tokens counted: a stream's last chunk, which carries the
- * usage, may never have come. Only a hint, since some sellers report no usage
- * at all; the caller checks whether the stream reached its end.
- */
-export function isReplyCutOff(message: {
+/** How the agent's last reply ended: its stop reason, what it showed, and the output tokens counted. */
+export type ReplyEndMessage = {
   stopReason: string;
   content: ReadonlyArray<{ type: string; text?: string }>;
   usage: { output: number };
-}): boolean {
-  if (message.stopReason !== 'stop' || message.usage.output > 0) return false;
-  return message.content.some((block) => block.type === 'text' && (block.text ?? '').trim().length > 0);
+};
+
+/**
+ * Why a reply that is kept may not have finished, or undefined when it did:
+ * the model reached its output limit (`length`), or text came with no output
+ * tokens counted (`cut_off`), as when the stream's last chunk, which carries
+ * the usage, never came. Some sellers report no usage at all, so a cut-off is
+ * only a candidate: the caller checks whether the stream reached its end.
+ */
+export function classifyReplyEndCandidate(message: ReplyEndMessage): UnfinishedReplyReason | undefined {
+  if (message.stopReason === 'length') return 'length';
+  if (message.stopReason !== 'stop' || message.usage.output > 0) return undefined;
+  return message.content.some((block) => block.type === 'text' && (block.text ?? '').trim().length > 0) ? 'cut_off' : undefined;
 }
+
+export const REPLY_CUT_OFF_MESSAGE = 'The connection dropped, so this reply may be incomplete. You can ask to continue.';

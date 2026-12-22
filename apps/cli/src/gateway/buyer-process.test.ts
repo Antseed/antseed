@@ -4,9 +4,11 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
+import { text } from 'node:stream/consumers'
 import { test } from 'node:test'
 import type { ChildProcess } from 'node:child_process'
 import { FileIdentityStore } from '@antseed/node'
+import { TELEMETRY_HOST_ENV } from '@antseed/telemetry'
 import { BUYER_RESTART_EXIT_CODE, BUYER_SHUTDOWN_DEADLINE_MS } from '../proxy/buyer-proxy.js'
 import { BUYER_STOP_TIMEOUT_MS, GatewayBuyer, spawnCliBuyer, superviseAttachedBuyer, watchAttachedBuyer } from './buyer-process.js'
 
@@ -144,30 +146,17 @@ test('hands the wallet passphrase to the buyer on stdin, not in its environment'
   }
 })
 
-test('the buyer keeps the telemetry host of the app that runs the gateway, else is tagged gateway', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'antseed-buyer-process-'))
-  const saved = process.env['ANTSEED_TELEMETRY_HOST']
-  try {
-    // Stands in for the CLI: reports the host its telemetry would be tagged with.
-    const script = join(dir, 'buyer.mjs')
-    writeFileSync(script, 'console.log(process.env.ANTSEED_TELEMETRY_HOST ?? "")')
-    const hostSeenByBuyer = async (inherited: string | undefined): Promise<string> => {
-      if (inherited === undefined) delete process.env['ANTSEED_TELEMETRY_HOST']
-      else process.env['ANTSEED_TELEMETRY_HOST'] = inherited
-      const child = spawnCliBuyer([], [script])
-      let output = ''
-      child.stdout!.on('data', (chunk) => { output += chunk })
-      await new Promise((resolve) => child.once('exit', resolve))
-      return output.trim()
-    }
-    // The desktop runs `antseed gateway`, which runs the buyer: it is still the desktop's buyer.
-    assert.equal(await hostSeenByBuyer('desktop'), 'desktop')
-    assert.equal(await hostSeenByBuyer(undefined), 'gateway')
-    assert.equal(await hostSeenByBuyer(''), 'gateway')
-  } finally {
-    if (saved === undefined) delete process.env['ANTSEED_TELEMETRY_HOST']
-    else process.env['ANTSEED_TELEMETRY_HOST'] = saved
-    rmSync(dir, { recursive: true, force: true })
+test('the buyer keeps the desktop as its telemetry host, and is hosted by the gateway otherwise', async (t) => {
+  const before = process.env[TELEMETRY_HOST_ENV]
+  t.after(() => {
+    if (before === undefined) delete process.env[TELEMETRY_HOST_ENV]
+    else process.env[TELEMETRY_HOST_ENV] = before
+  })
+  for (const [inherited, expected] of [['desktop', 'desktop'], ['nope', 'gateway'], [undefined, 'gateway']] as const) {
+    if (inherited === undefined) delete process.env[TELEMETRY_HOST_ENV]
+    else process.env[TELEMETRY_HOST_ENV] = inherited
+    const child = spawnCliBuyer([], ['-p', `process.env.${TELEMETRY_HOST_ENV}`])
+    assert.equal((await text(child.stdout!)).trimEnd(), expected)
   }
 })
 

@@ -5,23 +5,24 @@ export {
   extractRequestBodyFields,
   inferProviderDefaultServiceApiProtocols,
   isNativeVideoProtocol,
-  isReasoningUsageProtocol,
-  reportedReasoningTokens,
   selectTargetProtocolForRequest,
   transformRequest,
   transformResponse,
+  transformResponseWithOutcome,
   withoutAdapterReasoningItems,
+  withoutAdapterThinkingBlocks,
 } from '@antseed/api-adapter'
 
 export type {
   ServiceApiRequestTransformOptions,
   ServiceApiRequestTransformResult,
   ServiceApiResponseTransformOptions,
+  ServiceApiResponseTransformResult,
   ServiceApiStreamTransformOptions,
   SerializedHttpResponse,
   SerializedHttpResponseChunk,
-  ReasoningUsageProtocol,
   ServiceApiProtocol,
   StreamingResponseAdapter,
+  StreamingResponseOutcome,
   TargetProtocolSelection,
 } from '@antseed/api-adapter'

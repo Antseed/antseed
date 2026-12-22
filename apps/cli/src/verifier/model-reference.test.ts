@@ -1486,6 +1486,85 @@ test('reference build adaptively isolates and caches a refused self-test probe',
   }
 })
 
+// As OpenRouter relays Alibaba's content filter (`data_inspection_failed`).
+const contentFilterRefusal = (): Response => Response.json(
+  { error: { message: 'Provider returned error', code: 400, metadata: { raw: '{"error":{"code":"data_inspection_failed"}}' } } },
+  { status: 400 },
+)
+
+test('reference build isolates a self-test probe the provider content filter refuses instead of failing', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-filtered-self-test-'))
+  let refusedProbeText: string | null = null
+  const refusedBatchSizes: number[] = []
+  const logs: string[] = []
+  let contrastChecked = false
+  const fetchFn: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body)) as { model: string; messages: Array<{ content: string }> }
+    const prompt = body.messages.at(-1)?.content ?? ''
+    const probeLines = prompt.split('\n').filter((line) => PROBE_LINE_LABEL.test(line))
+    if (body.model === 'contrast-test') contrastChecked = true
+    if (contrastChecked && body.model === 'upstream-test' && refusedProbeText === null) {
+      refusedProbeText = probeLines[0]?.replace(PROBE_LINE_LABEL, '') ?? null
+    }
+    if (body.model === 'upstream-test' && refusedProbeText !== null && prompt.includes(refusedProbeText)) {
+      refusedBatchSizes.push(testPromptValues(prompt).length)
+      return contentFilterRefusal()
+    }
+    return response(successfulContent(body.model, prompt))
+  }
+  try {
+    const built = await buildModelReference({
+      model: MODEL,
+      referencesDir: directory,
+      config: config({ referenceLayoutFilterPasses: 0 }), // the layout filter has its own test
+      fetchFn,
+      log: (message) => logs.push(message),
+    })
+    assert.equal(built.reference.probes.length, 100)
+    const refusedProbe = built.reference.probes.find((probe) => renderKbfProbeLine(probe) === refusedProbeText)!
+    const refusedOutcome = built.reference.selfTest.outcomes.find((outcome) => outcome.probeId === refusedProbe.id)!
+    const refusedRuns = refusedOutcome.answers.filter((answer) => answer === null).length
+    assert.ok(refusedRuns >= 1)
+    // Only the filtered question goes unscored; the rest of its batch still counts.
+    assert.equal(built.reference.selfTest.hamming, 0)
+    assert.equal(built.reference.selfTest.total, 300 - refusedRuns)
+    assert.equal(refusedBatchSizes.some((size) => size > 1), true)
+    assert.equal(refusedBatchSizes.includes(1), true)
+    assert.equal(logs.some((message) => message.includes('skipping refused self-test probe')), true)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('the layout filter drops a probe the provider content filter refuses instead of failing the build', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-filtered-layout-'))
+  let layoutPass = false
+  let refusedProbeText: string | null = null
+  const logs: string[] = []
+  const log = (message: string): void => {
+    logs.push(message)
+    if (/^generation round \d+: .* selected$/.test(message)) layoutPass = true
+    if (message.startsWith('layout filter:')) layoutPass = false
+  }
+  const fetchFn: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body)) as { model: string; messages: Array<{ content: string }> }
+    const prompt = body.messages.at(-1)?.content ?? ''
+    if (layoutPass && body.model === 'upstream-test' && !prompt.startsWith('Generate ')) {
+      refusedProbeText ??= prompt.split('\n').find((line) => PROBE_LINE_LABEL.test(line))?.replace(PROBE_LINE_LABEL, '') ?? null
+      if (refusedProbeText !== null && prompt.includes(refusedProbeText)) return contentFilterRefusal()
+    }
+    return response(successfulContent(body.model, prompt))
+  }
+  try {
+    const built = await buildModelReference({ model: MODEL, referencesDir: directory, config: config(), fetchFn, log })
+    assert.notEqual(refusedProbeText, null)
+    assert.equal(built.reference.probes.some((probe) => renderKbfProbeLine(probe) === refusedProbeText), false)
+    assert.equal(logs.some((message) => message.includes('skipping refused self-test probe')), true)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
 test('no-text length responses retry the batch with fresh requests before isolating a contrast', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-length-contrast-'))
   let lengthAttempts = 0

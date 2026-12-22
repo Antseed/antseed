@@ -1,17 +1,18 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import {seeded} from '../../lib/seeded.ts';
 import {Colony} from './colony.ts';
 import {centreX, centreY, fitGrid} from './meadow.ts';
 
 /** A phone's card: the words' glow (veil 0) fills the middle, the dots show only in a frame two cells deep. */
-function phone() {
+function phone(seed = 1) {
   const g = fitGrid(336, 368);
   const veil = new Float32Array(g.cols * g.rows);
   for (let j = 0; j < g.rows; j++) for (let i = 0; i < g.cols; i++) {
     const edge = Math.min(i, j, g.cols - 1 - i, g.rows - 1 - j);
     veil[j * g.cols + i] = edge < 2 ? 1 : 0;
   }
-  const c = new Colony();
+  const c = new Colony(seeded(seed));
   c.reset(g, veil, new Uint8Array(g.cols * g.rows).fill(1));
   return {c, g};
 }
@@ -30,13 +31,19 @@ test('a tap behind the words calls every ant to the nearest cell where they show
 });
 
 test('called ants come to the call', () => {
-  const {c} = phone();
-  c.call(20, 340, 0);
-  const goal = c.ants[0].goal!;
-  const dist = () => c.ants.reduce((s, a) => s + Math.abs(a.i - goal[0]) + Math.abs(a.j - goal[1]), 0);
-  const before = dist();
-  for (let t = 16; t < 3000; t += 16) c.tick(t);
-  assert.ok(dist() < before / 3, `${before} → ${dist()}`);
+  // Every seed scatters the ants differently. An ant in the far corner needs most of the call to cross the card,
+  // so the distance is measured while all of them are still called.
+  for (let seed = 1; seed <= 20; seed++) {
+    const {c} = phone(seed);
+    c.call(20, 340, 0);
+    const goal = c.ants[0].goal!;
+    const dist = () => c.ants.reduce((s, a) => s + Math.abs(a.i - goal[0]) + Math.abs(a.j - goal[1]), 0);
+    const before = dist();
+    const callEnds = Math.min(...c.ants.map((a) => a.until));
+    for (let t = 16; t < callEnds; t += 16) c.tick(t);
+    assert.ok(c.ants.every((a) => a.state === 'called'), `seed ${seed}: still called`);
+    assert.ok(dist() < before / 3, `seed ${seed}: ${before} → ${dist()}`);
+  }
 });
 
 test('on a touch screen, a few ants fall into a file of their own now and then', () => {

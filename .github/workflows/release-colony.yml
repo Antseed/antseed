@@ -1,0 +1,604 @@
+name: Release Antseed Colony
+
+# Builds Antseed Colony (apps/mac-worker, "Antseed Colony.app"), signs it
+# with the same Developer ID and notarizes it with the same App Store Connect
+# API key as the desktop release, and publishes a DMG on a GitHub release
+# tagged colony-v<version> (version from apps/mac-worker/VERSION). The
+# release is never marked Latest, so the desktop app's update checks and
+# download links keep pointing at the desktop release.
+#
+# Triggers:
+#   - Push of a `colony-v*` tag (must match apps/mac-worker/VERSION).
+#   - Manual dispatch from the Actions tab on main; dry_run builds and signs without publishing. A manual
+#     publish first creates the colony-v<version> tag on the commit it built, and fails if that tag already
+#     names another.
+# Branch and pull request builds are unsigned (mac-worker.yml).
+#
+# Jobs, each on its own fresh runner:
+#   - build: runs all repository and dependency code (pnpm install, the payments page, swift build,
+#     the app bundle) with no secrets and no environment, and uploads the unsigned app with a manifest.
+#   - sign (`release-signing` environment, whose deployment ref policy allows main and colony-v* tags):
+#     never runs code from the build. It checks the artifact against the manifest, checks every bundled
+#     binary that is not built from source against the pinned upstream release (TensorFold, Sparkle), then
+#     signs, notarizes and signs the update with system tools, Sparkle's pinned sign_update and
+#     scripts/sign-app.sh from a sparse checkout of this commit.
+#   - publish, latest: write the releases from the signed files, checking their hashes; they run no
+#     repository code.
+#
+# Secrets (shared with release-desktop.yml): MAC_CSC_LINK, MAC_CSC_KEY_PASSWORD,
+# APPLE_API_KEY_P8, APPLE_API_KEY_ID, APPLE_API_ISSUER.
+# Updates: SPARKLE_ED_PRIVATE_KEY (base64 ed25519 key whose public half is SPARKLE_PUBLIC_KEY in
+# apps/mac-worker/scripts/build-app.sh). Every release signs its DMG with it, verifies that signature under
+# the app's SUPublicEDKey, keeps that appcast.xml on its own release (both files go on a draft, which is
+# made public only once both are uploaded), and refreshes the `colony-latest` release to the newest complete
+# published release (its own, or a newer one's files): appcast.xml (the app's update feed) and
+# Antseed-Colony.dmg (a fixed download link for the website).
+# A published colony-v<version> DMG is never replaced: the appcast that signs it may already be live, so a
+# rerun republishes only byte-identical files (a rerun of the failed jobs reuses the run's artifacts), and a
+# rebuild of the same version fails at publish. Bump apps/mac-worker/VERSION to ship different bytes.
+# Optional: MAC_COLONY_PROVISIONING_PROFILE (base64 of a Developer ID
+# provisioning profile for com.antseed.colony), which binds the app's
+# Secure Enclave keys to the signed app.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build and sign only, do not publish a GitHub release'
+        type: boolean
+        default: true
+  push:
+    tags:
+      - 'colony-v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-colony-${{ github.ref }}
+  cancel-in-progress: false
+
+# Run the pnpm that pnpm/action-setup installs. If package.json pins another version, fail instead
+# of downloading that version.
+env:
+  pnpm_config_pm_on_fail: error
+
+jobs:
+  version:
+    name: Read version
+    if: github.ref_type == 'tag' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.version.outputs.build }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: apps/mac-worker/VERSION
+          sparse-checkout-cone-mode: false
+
+      - name: Read version
+        id: version
+        run: |
+          set -euo pipefail
+          version=$(tr -d '[:space:]' < apps/mac-worker/VERSION)
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "colony-v${version}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match apps/mac-worker/VERSION (${version})" >&2
+            exit 1
+          fi
+          if ! [[ "$version" =~ ^([0-9]+)\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+            echo "apps/mac-worker/VERSION (${version}) is not major.minor.patch" >&2
+            exit 1
+          fi
+          # The build number (CFBundleVersion, the appcast's sparkle:version) follows the version, so
+          # Sparkle orders builds as releases are ordered, whichever run built them.
+          build=$((10#${BASH_REMATCH[1]} * 1000000 + 10#${BASH_REMATCH[2]} * 1000 + 10#${BASH_REMATCH[3]}))
+          {
+            echo "version=${version}"
+            echo "build=${build}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (unsigned)
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.26.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'pnpm'
+
+      - name: Build the payments page the app bundles
+        run: |
+          pnpm install --frozen-lockfile
+          # Builds the workspace packages the page imports (@antseed/protocol's built modules), then the page.
+          pnpm --filter @antseed/payments run build:web:standalone
+
+      - name: Build the app (not signed)
+        working-directory: apps/mac-worker
+        env:
+          REQUIRE_PAY_PAGE: '1'
+          UPDATES: '1'
+          BUILD_NUMBER: ${{ needs.version.outputs.build }}
+          SIGN_LATER: '1'
+        run: scripts/build-app.sh
+
+      # The manifest: the archive's hash, then every Mach-O file in the app with its hash.
+      - name: Pack the app with its manifest
+        working-directory: apps/mac-worker/build
+        run: |
+          set -euo pipefail
+          mkdir -p unsigned
+          COPYFILE_DISABLE=1 tar --no-xattrs --no-acls --no-fflags -czf unsigned/colony-unsigned.tar.gz "Antseed Colony.app"
+          (cd unsigned && shasum -a 256 colony-unsigned.tar.gz) > unsigned/manifest.txt
+          find "Antseed Colony.app" -type f -print0 | LC_ALL=C sort -z | while IFS= read -r -d '' f; do
+            if file -b "$f" | grep -q '^Mach-O'; then shasum -a 256 "$f"; fi
+          done >> unsigned/manifest.txt
+          cat unsigned/manifest.txt
+
+      - name: Upload the unsigned app
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: colony-unsigned-${{ needs.version.outputs.version }}
+          path: |
+            apps/mac-worker/build/unsigned/colony-unsigned.tar.gz
+            apps/mac-worker/build/unsigned/manifest.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    name: Sign and notarize
+    needs: [version, build]
+    runs-on: macos-15
+    timeout-minutes: 60
+    environment: release-signing
+    outputs:
+      dmg_sha256: ${{ steps.hashes.outputs.dmg }}
+      appcast_sha256: ${{ steps.hashes.outputs.appcast }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      BUILD_NUMBER: ${{ needs.version.outputs.build }}
+      COLONY_APP: apps/mac-worker/build/Antseed Colony.app
+    steps:
+      # Only data and the signing script from this commit (the commit the environment approved): nothing
+      # the build ran, and no dependencies.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            apps/mac-worker/VERSION
+            apps/mac-worker/scripts/build-app.sh
+            apps/mac-worker/scripts/sign-app.sh
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: colony-unsigned-${{ needs.version.outputs.version }}
+          path: ${{ runner.temp }}/unsigned
+
+      # Sparkle 2.10.1's Swift Package Manager archive: the hash is the one Sparkle's Package.swift pins
+      # for the framework the build bundled. Its sign_update is handed the update signing key.
+      - name: Fetch the pinned upstream releases
+        run: |
+          set -euo pipefail
+          pin() { sed -nE "s|^$1=([A-Za-z0-9.]+)\$|\1|p" apps/mac-worker/scripts/build-app.sh; }
+          tf_version=$(pin TENSORFOLD_VERSION)
+          tf_sha=$(pin TENSORFOLD_SHA256)
+          if ! [[ "$tf_version" =~ ^[0-9.]+$ && "$tf_sha" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "No TensorFold pin in build-app.sh" >&2
+            exit 1
+          fi
+          up="$RUNNER_TEMP/upstream"
+          mkdir -p "$up/tensorfold" "$up/sparkle"
+          tf="tensorfold-${tf_version}-macos-arm64"
+          curl -fsSL --retry 3 -o "$up/$tf.tar.gz" "https://github.com/ashhart/TensorFold/releases/download/v${tf_version}/$tf.tar.gz"
+          shasum -a 256 -c <<<"${tf_sha}  $up/$tf.tar.gz"
+          tar -xzf "$up/$tf.tar.gz" -C "$up/tensorfold" --strip-components 1 "$tf/bin" "$tf/lib"
+          curl -fsSL --retry 3 -o "$up/sparkle.zip" https://github.com/sparkle-project/Sparkle/releases/download/2.10.1/Sparkle-for-Swift-Package-Manager.zip
+          shasum -a 256 -c <<<"4c2e48a3e50ebcc2c88a58a4c7264a1a99c3c31857ce754357afb9cdb323022a  $up/sparkle.zip"
+          ditto -x -k "$up/sparkle.zip" "$up/sparkle"
+
+      # The build job is untrusted: check the archive against its manifest, unpack it without paths or links
+      # that leave the folder, and accept no bundled code but the app's own executable and files identical
+      # to the pinned upstream releases.
+      - name: Check the unsigned app
+        run: |
+          set -euo pipefail
+          in="$RUNNER_TEMP/unsigned"
+          up="$RUNNER_TEMP/upstream"
+          read -r archive_sha archive_name < "$in/manifest.txt"
+          if [ "$archive_name" != "colony-unsigned.tar.gz" ]; then echo "Unexpected manifest" >&2; exit 1; fi
+          shasum -a 256 -c <<<"${archive_sha}  $in/colony-unsigned.tar.gz"
+          mkdir -p apps/mac-worker/build
+          # bsdtar refuses absolute paths, .. and writes through links unless given -P.
+          tar -xzf "$in/colony-unsigned.tar.gz" -C apps/mac-worker/build --no-same-owner --no-xattrs --no-acls --no-fflags
+          if [ "$(ls -A apps/mac-worker/build)" != "Antseed Colony.app" ]; then echo "The archive holds more than the app" >&2; exit 1; fi
+
+          # Every Mach-O file, hashed, exactly as the manifest lists them.
+          (cd apps/mac-worker/build && find "Antseed Colony.app" -type f -print0 | LC_ALL=C sort -z | while IFS= read -r -d '' f; do
+            if file -b "$f" | grep -q '^Mach-O'; then shasum -a 256 "$f"; fi
+          done) > "$RUNNER_TEMP/macho.txt"
+          diff <(tail -n +2 "$in/manifest.txt") "$RUNNER_TEMP/macho.txt"
+
+          # Files and links under a folder, with hashes and link targets.
+          listing() { (cd "$1" && find . \( -type f -o -type l \) | LC_ALL=C sort | while IFS= read -r p; do
+            if [ -L "$p" ]; then echo "link $p $(readlink "$p")"; else echo "file $p $(shasum -a 256 < "$p" | cut -d' ' -f1)"; fi
+          done); }
+          want() { if [ -z "$3" ] || [ "$2" != "$3" ]; then echo "$1 is '$2', expected '$3'" >&2; exit 1; fi; }
+          sparkle="$COLONY_APP/Contents/Frameworks/Sparkle.framework"
+          engine="$COLONY_APP/Contents/Helpers/tensorfold"
+          diff <(listing "$up/sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework") <(listing "$sparkle")
+          diff <(listing "$up/tensorfold") <(listing "$engine")
+          want Contents/Frameworks "$(ls -A "$COLONY_APP/Contents/Frameworks")" Sparkle.framework
+          want Contents/Helpers "$(ls -A "$COLONY_APP/Contents/Helpers")" tensorfold
+          # Links only inside Sparkle (checked above), nothing but files and folders, and no code besides
+          # the app's executable, Sparkle and the engine.
+          odd=$(find "$COLONY_APP" \( -type l ! -path "$sparkle/*" \) -o \( ! -type f ! -type d ! -type l \))
+          if [ -n "$odd" ]; then echo "Unexpected links or special files: $odd" >&2; exit 1; fi
+          stray=$(cut -c67- "$RUNNER_TEMP/macho.txt" | grep -v -e '^Antseed Colony.app/Contents/Frameworks/Sparkle.framework/' \
+            -e '^Antseed Colony.app/Contents/Helpers/tensorfold/' -e '^Antseed Colony.app/Contents/MacOS/AntseedMacWorker$' || true)
+          if [ -n "$stray" ]; then echo "Unexpected code: $stray" >&2; exit 1; fi
+
+          # The identity, version and update key the app ships with.
+          pin() { sed -nE "s|^$1=([A-Za-z0-9+/=:._-]+)\$|\1|p" apps/mac-worker/scripts/build-app.sh; }
+          plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$COLONY_APP/Contents/Info.plist"; }
+          want CFBundleIdentifier "$(plist CFBundleIdentifier)" com.antseed.colony
+          want CFBundleExecutable "$(plist CFBundleExecutable)" AntseedMacWorker
+          want CFBundleShortVersionString "$(plist CFBundleShortVersionString)" "$VERSION"
+          want CFBundleVersion "$(plist CFBundleVersion)" "$BUILD_NUMBER"
+          want SUPublicEDKey "$(plist SUPublicEDKey)" "$(pin SPARKLE_PUBLIC_KEY)"
+          want SUFeedURL "$(plist SUFeedURL)" "$(pin SPARKLE_FEED)"
+          echo "The unsigned app matches its manifest and the pinned upstream releases"
+
+      - name: Import signing certificate
+        env:
+          MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          PROFILE_B64: ${{ secrets.MAC_COLONY_PROVISIONING_PROFILE }}
+        run: |
+          set -euo pipefail
+          secrets_dir="$RUNNER_TEMP/signing"
+          mkdir -p "$secrets_dir"
+          keychain="$secrets_dir/signing.keychain-db"
+          keychain_password=$(uuidgen)
+          printf '%s' "$MAC_CSC_LINK" | base64 --decode > "$secrets_dir/cert.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$secrets_dir/cert.p12" -k "$keychain" -P "$MAC_CSC_KEY_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          # Keep the existing search list after ours: one path per word.
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm -f "$secrets_dir/cert.p12"
+          identity=$(security find-identity -v -p codesigning "$keychain" | sed -nE 's/.*"(Developer ID Application: .*)"/\1/p' | head -n1)
+          if [ -z "$identity" ]; then echo "No Developer ID Application identity in MAC_CSC_LINK" >&2; exit 1; fi
+          printf '%s' "$APPLE_API_KEY_P8" > "$secrets_dir/AuthKey.p8"
+          chmod 600 "$secrets_dir/AuthKey.p8"
+          {
+            echo "SIGNING_KEYCHAIN=$keychain"
+            echo "SIGN_IDENTITY=$identity"
+            echo "NOTARY_KEY=$secrets_dir/AuthKey.p8"
+          } >> "$GITHUB_ENV"
+          if [ -n "$PROFILE_B64" ]; then
+            printf '%s' "$PROFILE_B64" | base64 --decode > "$secrets_dir/colony.provisionprofile"
+            echo "PROVISIONING_PROFILE=$secrets_dir/colony.provisionprofile" >> "$GITHUB_ENV"
+          fi
+
+      - name: Sign and notarize
+        env:
+          NOTARY_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          DMG: '1'
+        run: apps/mac-worker/scripts/sign-app.sh
+
+      - name: Sign the update and write the appcast
+        if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SPARKLE_ED_PRIVATE_KEY" ]; then echo "SPARKLE_ED_PRIVATE_KEY is not set: installed apps could not update" >&2; exit 1; fi
+          key="$RUNNER_TEMP/signing/sparkle.key"
+          mkdir -p "$RUNNER_TEMP/signing"
+          printf '%s' "$SPARKLE_ED_PRIVATE_KEY" > "$key"
+          chmod 600 "$key"
+          dmg="apps/mac-worker/build/Antseed-Colony-${VERSION}.dmg"
+          attributes=$("$RUNNER_TEMP/upstream/sparkle/bin/sign_update" "$dmg" --ed-key-file "$key")
+          rm -f "$key"
+          # Installed apps check the update against the SUPublicEDKey they ship with, so verify the
+          # signature under the key in this app's Info.plist: a secret from another app or a half-done
+          # rotation would otherwise publish an update no installed app accepts.
+          signature=$(printf '%s' "$attributes" | sed -nE 's/.*sparkle:edSignature="([A-Za-z0-9+/=]+)".*/\1/p')
+          length=$(printf '%s' "$attributes" | sed -nE 's/.*length="([0-9]+)".*/\1/p')
+          if [ -z "$signature" ] || [ "$length" != "$(stat -f %z "$dmg")" ]; then echo "sign_update gave no signature or a wrong length" >&2; exit 1; fi
+          public_key=$(/usr/libexec/PlistBuddy -c "Print :SUPublicEDKey" "$COLONY_APP/Contents/Info.plist")
+          cat > "$RUNNER_TEMP/verify-update.swift" <<'SWIFT'
+          import CryptoKit
+          import Foundation
+          let args = CommandLine.arguments
+          guard args.count == 4, let key = Data(base64Encoded: args[1]), let signature = Data(base64Encoded: args[2]) else { exit(2) }
+          let file = try Data(contentsOf: URL(fileURLWithPath: args[3]), options: .alwaysMapped)
+          exit(try Curve25519.Signing.PublicKey(rawRepresentation: key).isValidSignature(signature, for: file) ? 0 : 1)
+          SWIFT
+          if ! swift "$RUNNER_TEMP/verify-update.swift" "$public_key" "$signature" "$dmg"; then
+            echo "The update's signature does not verify under the app's SUPublicEDKey: SPARKLE_ED_PRIVATE_KEY is not the key installed apps trust" >&2
+            exit 1
+          fi
+          cat > apps/mac-worker/build/appcast.xml <<XML
+          <?xml version="1.0" encoding="utf-8"?>
+          <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+            <channel>
+              <title>Antseed Colony</title>
+              <item>
+                <title>Antseed Colony ${VERSION}</title>
+                <pubDate>$(date -u '+%a, %d %b %Y %H:%M:%S +0000')</pubDate>
+                <sparkle:version>${BUILD_NUMBER}</sparkle:version>
+                <sparkle:shortVersionString>${VERSION}</sparkle:shortVersionString>
+                <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+                <sparkle:releaseNotesLink>https://github.com/Antseed/antseed/releases/tag/colony-v${VERSION}</sparkle:releaseNotesLink>
+                <enclosure url="https://github.com/Antseed/antseed/releases/download/colony-v${VERSION}/Antseed-Colony-${VERSION}.dmg" type="application/octet-stream" ${attributes}/>
+              </item>
+            </channel>
+          </rss>
+          XML
+
+      - name: Remove signing material
+        if: always()
+        run: |
+          if [ -n "${SIGNING_KEYCHAIN:-}" ]; then security delete-keychain "$SIGNING_KEYCHAIN" || true; fi
+          rm -rf "$RUNNER_TEMP/signing"
+
+      - name: Check Gatekeeper accepts it
+        run: |
+          set -euo pipefail
+          spctl --assess --type execute --verbose "$COLONY_APP"
+          spctl --assess --type open --context context:primary-signature --verbose "apps/mac-worker/build/Antseed-Colony-${VERSION}.dmg"
+
+      # The publish jobs check the files they download against these.
+      - name: Hash the signed files
+        id: hashes
+        working-directory: apps/mac-worker/build
+        run: |
+          set -euo pipefail
+          echo "dmg=$(shasum -a 256 "Antseed-Colony-${VERSION}.dmg" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          if [ -f appcast.xml ]; then echo "appcast=$(shasum -a 256 appcast.xml | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Upload the DMG as a workflow artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: antseed-colony-${{ needs.version.outputs.version }}
+          path: |
+            apps/mac-worker/build/Antseed-Colony-${{ needs.version.outputs.version }}.dmg
+            apps/mac-worker/build/appcast.xml
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: [version, sign]
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    # A manual run and a tag push run under different refs: one publish per version at a time, so the
+    # second finds the first's release instead of racing it for the same draft.
+    concurrency:
+      group: release-colony-publish-${{ needs.version.outputs.version }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: antseed-colony-${{ needs.version.outputs.version }}
+          path: build
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+          DMG_SHA256: ${{ needs.sign.outputs.dmg_sha256 }}
+          APPCAST_SHA256: ${{ needs.sign.outputs.appcast_sha256 }}
+        run: |
+          set -euo pipefail
+          tag="colony-v${VERSION}"
+          name="Antseed-Colony-${VERSION}.dmg"
+          dmg="build/$name"
+          shasum -a 256 -c <<<"${DMG_SHA256}  $dmg"
+          shasum -a 256 -c <<<"${APPCAST_SHA256}  build/appcast.xml"
+          # The commit the tag names (an annotated tag's target), or nothing when there is no such tag.
+          tag_commit() {
+            local ref type sha
+            if ! ref=$(gh api "repos/${GH_REPO}/git/ref/tags/${tag}" --jq '.object.type + " " + .object.sha' 2>"$RUNNER_TEMP/tag.err"); then
+              grep -q 'HTTP 404' "$RUNNER_TEMP/tag.err" && return 0
+              cat "$RUNNER_TEMP/tag.err" >&2
+              return 1
+            fi
+            read -r type sha <<<"$ref"
+            if [ "$type" = tag ]; then sha=$(gh api "repos/${GH_REPO}/git/tags/${sha}" --jq '.object.sha'); fi
+            echo "$sha"
+          }
+          check_tag() {
+            local commit
+            commit=$(tag_commit)
+            if [ "$commit" != "$GITHUB_SHA" ]; then
+              echo "$tag names ${commit:-nothing}, not ${GITHUB_SHA}, the commit this run built; not publishing" >&2
+              exit 1
+            fi
+          }
+          # A manual run reserves the tag on the commit it built before uploading anything: a release attaches
+          # to an existing tag whatever its target, so a tag pushed meanwhile for another commit would take
+          # these files. Creating the ref fails if the tag exists; it must then name this commit.
+          if [ "$GITHUB_REF_TYPE" != tag ]; then
+            if ! gh api -X POST "repos/${GH_REPO}/git/refs" -f ref="refs/tags/${tag}" -f sha="$GITHUB_SHA" >"$RUNNER_TEMP/ref.out" 2>&1; then
+              if ! grep -q 'Reference already exists' "$RUNNER_TEMP/ref.out"; then cat "$RUNNER_TEMP/ref.out" >&2; exit 1; fi
+            fi
+          fi
+          check_tag
+          # Whether the release's asset $1 is uploaded with the sha256 $2. Only an "uploaded" asset is served:
+          # a failed upload can leave one under its name in another state, with none or part of its bytes.
+          asset_ok() {
+            local state digest
+            read -r state digest <<<"$(gh release view "$tag" --json assets --jq ".assets[] | select(.name == \"$1\") | .state + \" \" + (.digest // \"\")")"
+            [ "${state:-}" = uploaded ] || return 1
+            if [ -n "${digest:-}" ]; then [ "$digest" = "sha256:$2" ]; return; fi
+            rm -rf build/check && gh release download "$tag" --pattern "$1" --dir build/check
+            shasum -a 256 -c <<<"$2  build/check/$1"
+          }
+          # "draft" or "published", or nothing when the tag has no release (gh finds a draft by its tag too).
+          if ! state=$(gh release view "$tag" --json isDraft --jq 'if .isDraft then "draft" else "published" end' 2>"$RUNNER_TEMP/release.err"); then
+            if ! grep -q 'release not found' "$RUNNER_TEMP/release.err"; then cat "$RUNNER_TEMP/release.err" >&2; exit 1; fi
+            state=""
+          fi
+          # A published release always has both files: it is made public only once they are uploaded. Never
+          # replace its DMG: installed apps may already hold the appcast signature of its bytes.
+          if [ "$state" = published ]; then
+            if ! asset_ok "$name" "$DMG_SHA256"; then
+              echo "$tag already has a different or incomplete $name; bump apps/mac-worker/VERSION to release new bytes" >&2
+              exit 1
+            fi
+            if ! asset_ok appcast.xml "$APPCAST_SHA256"; then
+              echo "$tag is published without this run's appcast.xml; check its release by hand" >&2
+              exit 1
+            fi
+            echo "$tag is already published with these files"
+            exit 0
+          fi
+          notes="Antseed Colony ${VERSION}: serve a colony pool's encrypted requests on a local model and earn from them. Apple silicon, macOS 14 or later. Signed with Developer ID and notarized. Guide: https://antseed.com/docs/local-ai/mac"
+          if [ -z "$state" ]; then
+            gh release create "$tag" --verify-tag --draft --title "Antseed Colony ${VERSION}" --notes "$notes" --latest=false
+          fi
+          # Nobody sees a draft, so this replaces whatever an earlier attempt left on it. The release keeps the
+          # appcast that signs its DMG, so any later refresh of colony-latest can publish this release's feed.
+          gh release upload "$tag" "$dmg" build/appcast.xml --clobber
+          if ! asset_ok "$name" "$DMG_SHA256" || ! asset_ok appcast.xml "$APPCAST_SHA256"; then
+            echo "$tag's draft did not get both files; rerun this job to upload them again" >&2
+            exit 1
+          fi
+          check_tag
+          gh release edit "$tag" --draft=false --latest=false
+
+  latest:
+    name: Refresh colony-latest
+    needs: [version, sign, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    # One run at a time across every tag. GitHub keeps at most one pending run per group, and a run queued
+    # later replaces it, so a newer release's refresh can be dropped for an older one: each run therefore
+    # publishes the newest complete release's feed, not only its own. Installed apps update from it.
+    concurrency:
+      group: release-colony-latest
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: antseed-colony-${{ needs.version.outputs.version }}
+          path: build
+
+      - name: Refresh colony-latest to the newest complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+          BUILD_NUMBER: ${{ needs.version.outputs.build }}
+          DMG_SHA256: ${{ needs.sign.outputs.dmg_sha256 }}
+          APPCAST_SHA256: ${{ needs.sign.outputs.appcast_sha256 }}
+        run: |
+          set -euo pipefail
+          shasum -a 256 -c <<<"${DMG_SHA256}  build/Antseed-Colony-${VERSION}.dmg"
+          shasum -a 256 -c <<<"${APPCAST_SHA256}  build/appcast.xml"
+          # The high-water mark: the newest complete colony-v release, one with its DMG and its appcast both
+          # uploaded (this run's is one, as publish ran first). colony-latest's own appcast can't be the only
+          # record: an interrupted --clobber upload can leave that release without one. A release missing a file
+          # (published by hand) is skipped rather than allowed to hold back the complete ones. Any failure to
+          # list the releases stops here. Only uploaded assets count: a failed upload can leave a named asset
+          # without its bytes.
+          releases=$(gh api --paginate "repos/${GH_REPO}/releases?per_page=100" \
+            --jq '.[] | select(.draft | not) | select(.tag_name | startswith("colony-v")) | .tag_name + " " + ([.assets[] | select(.state == "uploaded") | .name] | join(","))')
+          newest=0
+          newest_version=""
+          while read -r tag assets; do
+            v=${tag#colony-v}
+            if ! [[ "$v" =~ ^([0-9]+)\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then continue; fi
+            if [[ ",${assets}," != *",Antseed-Colony-${v}.dmg,"* || ",${assets}," != *",appcast.xml,"* ]]; then continue; fi
+            build=$((10#${BASH_REMATCH[1]} * 1000000 + 10#${BASH_REMATCH[2]} * 1000 + 10#${BASH_REMATCH[3]}))
+            if [ "$build" -gt "$newest" ]; then
+              newest=$build
+              newest_version=$v
+            fi
+          done <<<"$releases"
+          if [ "$newest" -lt "$BUILD_NUMBER" ]; then
+            echo "colony-v${VERSION} is not among the complete published releases yet; not refreshing colony-latest" >&2
+            exit 1
+          fi
+          # The files to publish: this run's when it is the newest release, else the newest release's own.
+          mkdir -p build/latest
+          if [ "$newest" -eq "$BUILD_NUMBER" ]; then
+            cp build/appcast.xml build/latest/appcast.xml
+            cp "build/Antseed-Colony-${VERSION}.dmg" build/latest/Antseed-Colony.dmg
+          else
+            src="colony-v${newest_version}"
+            dmg="build/newest/Antseed-Colony-${newest_version}.dmg"
+            gh release download "$src" --pattern appcast.xml --pattern "Antseed-Colony-${newest_version}.dmg" --dir build/newest
+            # Its appcast must describe that release's DMG: its build, its download link and its exact length.
+            size=$(wc -c <"$dmg" | tr -d ' ')
+            if ! grep -Fq "<sparkle:version>${newest}</sparkle:version>" build/newest/appcast.xml \
+              || ! grep -Fq "/releases/download/${src}/Antseed-Colony-${newest_version}.dmg\"" build/newest/appcast.xml \
+              || ! grep -Fq "length=\"${size}\"" build/newest/appcast.xml; then
+              echo "${src}'s appcast.xml does not describe its DMG; not refreshing colony-latest" >&2
+              exit 1
+            fi
+            cp build/newest/appcast.xml build/latest/appcast.xml
+            cp "$dmg" build/latest/Antseed-Colony.dmg
+            echo "${src} (build ${newest}) is newer than ${VERSION}; publishing its feed instead"
+          fi
+          # The live feed may name a build no release lists (one published by hand): that counts too. Only a
+          # missing colony-latest release is a first publish; any other failure to read it stops here.
+          exists=false
+          complete=false
+          live=0
+          # Its uploaded assets only: an incomplete one is replaced by the --clobber upload below.
+          if assets=$(gh api "repos/${GH_REPO}/releases/tags/colony-latest" --jq '.assets[] | select(.state == "uploaded") | .name' 2>"$RUNNER_TEMP/latest.err"); then
+            exists=true
+            if grep -Fxq appcast.xml <<<"$assets"; then
+              gh release download colony-latest --pattern appcast.xml --dir build/current
+              live=$(sed -nE 's|.*<sparkle:version>([0-9]+)</sparkle:version>.*|\1|p' build/current/appcast.xml | head -n1)
+              if [ -z "$live" ]; then echo "colony-latest's appcast.xml has no build number; not replacing it" >&2; exit 1; fi
+              if grep -Fxq Antseed-Colony.dmg <<<"$assets"; then complete=true; fi
+            else
+              echo "colony-latest has no appcast.xml (an interrupted upload?); the newest published release is build ${newest}"
+            fi
+          elif ! grep -q 'HTTP 404' "$RUNNER_TEMP/latest.err"; then
+            cat "$RUNNER_TEMP/latest.err" >&2
+            exit 1
+          fi
+          if [ "$live" -gt "$newest" ]; then
+            echo "build ${live} is already live; not replacing colony-latest with build ${newest}"
+            exit 0
+          fi
+          # The same build again is republished by its own run (which may repair an interrupted upload), or
+          # by any run when colony-latest is missing a file.
+          if [ "$live" -eq "$newest" ] && [ "$newest" -ne "$BUILD_NUMBER" ] && [ "$complete" = true ]; then
+            echo "build ${newest} is already live"
+            exit 0
+          fi
+          # The fixed links: the update feed installed apps check, and the website's download.
+          if [ "$exists" = false ]; then
+            gh release create colony-latest --target "$GITHUB_SHA" --title "Antseed Colony (latest)" --prerelease --latest=false \
+              --notes "Always the newest Antseed Colony: Antseed-Colony.dmg, and appcast.xml, the feed installed apps update from."
+          fi
+          gh release upload colony-latest build/latest/appcast.xml build/latest/Antseed-Colony.dmg --clobber

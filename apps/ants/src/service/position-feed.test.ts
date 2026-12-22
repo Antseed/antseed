@@ -212,13 +212,20 @@ describe('snapshot eligibility', () => {
     if (kind === 'stale') raw.liveSource.stale = true;
     if (kind === 'incomplete') raw.liveSource.complete = false;
     if (kind === 'epoch') raw.currentEpoch = raw.liveSource.currentEpoch = '23';
-    if (kind === 'old') raw.liveSource.fetchedAt -= 15;
+    if (kind === 'old') raw.liveSource.fetchedAt -= 30;
     if (kind === 'barrier') ctx.positionReadBarriers.set(owner, { block: 100, at: raw.liveSource.fetchedAt });
     if (kind === 'chain') raw.source.chainId = 1;
     if (kind === 'contracts') raw.source.contracts.sellerPools = other;
     if (kind === 'null-field') Object.assign(raw.positions[0]!, { nextPower: null });
     ctx.indexer = () => ({ rewardPositions: async () => fetchRewardPositions(owner, false, async () => raw) }) as never;
     await expect(liveWalletPositions(ctx, 22)).rejects.toThrow();
+  });
+  it('accepts live state served at the end of Antscan\'s cache window and read over several pages', async () => {
+    const ctx = context();
+    const raw = rewardPage();
+    raw.liveSource.fetchedAt -= 20;
+    ctx.indexer = () => ({ rewardPositions: async () => fetchRewardPositions(owner, false, async () => raw) }) as never;
+    expect((await liveWalletPositions(ctx, 22)).positions).toHaveLength(1);
   });
   it('accepts complete fresh live state', async () => {
     const ctx = context();

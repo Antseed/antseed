@@ -67,89 +67,110 @@ export async function rewards(ctx: AntsContext): Promise<RewardsView> {
   // A browser session knows its originating buyer before a signing wallet connects.
   // Read that buyer only; do not query positions or rewards for the zero address.
   const walletConnected = !sameAddress(ctx.address, ZeroAddress);
-  const agentId = walletConnected ? await agentIdOf(ctx) : 0;
+  // The sections below read independent contracts and Antscan, so they run side by side.
+  const agentIdRead = walletConnected ? agentIdOf(ctx) : Promise.resolve(0);
 
   // Indexed reward failures stay unavailable; the no-indexer path retains live previews.
-  let historySource: RewardsView['historySource'];
-  let stakerSource: RewardsView['staker']['source'];
-  let stakerPositions: Array<{ id: number; agentId: number; amount: bigint; closedAtEpoch: number }> = [];
-  let stakerAvailable = true;
-  if (walletConnected && pools && poolRewards) {
-    if (ctx.indexer()?.rewardPositions) {
-      try {
-        const snapshot = await indexedWalletRewards(ctx, stack.currentEpoch);
-        historySource = 'indexer';
-        stakerSource = { indexedBlock: snapshot.source.indexedBlock, indexedAt: snapshot.source.indexedAt };
-        stakerPositions = snapshot.positions.map(row => ({ id: row.id, agentId: row.agentId, amount: BigInt(row.rewards.pending!), closedAtEpoch: row.closedAtEpoch }));
-      } catch (error) {
-        if (error instanceof IndexerSyncingError) throw error;
-        stakerAvailable = false;
-        stakerSource = { error: error instanceof Error ? error.message : String(error) };
+  const stakerRead = (async () => {
+    let historySource: RewardsView['historySource'];
+    let source: RewardsView['staker']['source'];
+    let positions: Array<{ id: number; agentId: number; amount: bigint; closedAtEpoch: number }> = [];
+    let available = true;
+    if (walletConnected && pools && poolRewards) {
+      if (ctx.indexer()?.rewardPositions) {
+        try {
+          const snapshot = await indexedWalletRewards(ctx, stack.currentEpoch);
+          historySource = 'indexer';
+          source = { indexedBlock: snapshot.source.indexedBlock, indexedAt: snapshot.source.indexedAt };
+          positions = snapshot.positions.map(row => ({ id: row.id, agentId: row.agentId, amount: BigInt(row.rewards.pending!), closedAtEpoch: row.closedAtEpoch }));
+        } catch (error) {
+          if (error instanceof IndexerSyncingError) throw error;
+          available = false;
+          source = { error: error instanceof Error ? error.message : String(error) };
+        }
+      } else {
+        const closed = await closedPositionIds(ctx);
+        historySource = closed.source;
+        positions = await previewPoolRewards(pools, poolRewards, ctx.address, undefined, { includeIds: closed.ids });
       }
-    } else {
-      const closed = await closedPositionIds(ctx);
-      historySource = closed.source;
-      stakerPositions = await previewPoolRewards(pools, poolRewards, ctx.address, undefined, { includeIds: closed.ids });
     }
-  }
+    return { historySource, source, positions, available };
+  })();
+
+  const usageRead = (async () => {
+    const sellerEpochs: EpochAmount[] = [];
+    const buyerEpochs: EpochAmount[] = [];
+    let sellerTotal = 0n;
+    let buyerTotal = 0n;
+    if (stack.phase === 'active' && usageAccounting && epochs.recognized.length > 0) {
+      const [pending, candidates, agentId] = await Promise.all([
+        walletConnected
+          ? pendingEpochRewards(epochs.recognized, async (batch) => (await usageAccounting.pendingEmissions(ctx.address, batch)).seller)
+          : Promise.resolve(0n),
+        // Only epochs where this wallet actually earned points are checked per
+        // epoch; the indexer knows which, so the loop stays bounded.
+        usageEpochsOf(ctx, epochs.recognized, stack.currentEpoch),
+        agentIdRead,
+      ]);
+      sellerTotal = pending;
+      if (usageRewards && candidates.length <= MAX_EPOCH_BREAKDOWN) {
+        const breakdown = await Promise.all(candidates.map(async (epoch) => {
+          const [sellerClaimed, buyerClaimed] = await Promise.all([
+            agentId ? usageRewards.agentEpochClaimed(agentId, epoch) : Promise.resolve(false),
+            usageRewards.buyerEpochClaimed(ctx.buyerAddress, epoch),
+          ]);
+          const [sellerAmount, buyerAmount] = await Promise.all([
+            agentId && !sellerClaimed ? usageRewards.pendingAgentReward(agentId, epoch) : Promise.resolve(0n),
+            buyerClaimed ? Promise.resolve(0n) : usageRewards.pendingBuyerReward(ctx.buyerAddress, epoch),
+          ]);
+          return { epoch, sellerAmount, sellerClaimed, buyerAmount, buyerClaimed };
+        }));
+        for (const row of breakdown) {
+          if (row.sellerAmount > 0n || row.sellerClaimed) sellerEpochs.push({ epoch: row.epoch, amount: row.sellerAmount.toString(), claimed: row.sellerClaimed });
+          if (row.buyerAmount > 0n || row.buyerClaimed) buyerEpochs.push({ epoch: row.epoch, amount: row.buyerAmount.toString(), claimed: row.buyerClaimed });
+          buyerTotal += row.buyerAmount;
+        }
+      } else if (usageRewards) {
+        for (const epoch of candidates) {
+          if (await usageRewards.buyerEpochClaimed(ctx.buyerAddress, epoch)) continue;
+          buyerTotal += await usageRewards.pendingBuyerReward(ctx.buyerAddress, epoch);
+        }
+      }
+    }
+    return { sellerEpochs, buyerEpochs, sellerTotal, buyerTotal };
+  })();
+
+  const legacyRead = (async () => {
+    let seller = 0n;
+    let buyer = 0n;
+    if (legacy && epochs.legacy.length > 0) {
+      seller = await pendingEpochRewards(epochs.legacy, async (batch) => {
+        if (!walletConnected) {
+          buyer += (await legacy.pendingEmissions(ctx.buyerAddress, batch)).buyer;
+          return 0n;
+        }
+        const result = await legacy.pendingEmissions(ctx.address, batch);
+        buyer += sameAddress(ctx.buyerAddress, ctx.address) ? result.buyer : (await legacy.pendingEmissions(ctx.buyerAddress, batch)).buyer;
+        return result.seller;
+      });
+    }
+    const sellerPayout = seller > 0n ? await legacySellerPayout(ctx, stack.legacyEmissions) : undefined;
+    return { seller, buyer, sellerPayout };
+  })();
+
+  const [agentId, staker, usageAmounts, legacyAmounts, operator, walletAddress, lockedInfo] = await Promise.all([
+    agentIdRead,
+    stakerRead,
+    usageRead,
+    legacyRead,
+    buyerOperator(ctx),
+    ctx.signer ? ctx.signer.getAddress() : Promise.resolve(ctx.address),
+    walletConnected && locked ? locked.claimable(ctx.address) : Promise.resolve({ locked: 0n, claimable: 0n, policy: ZeroAddress }),
+  ]);
+  const { historySource, source: stakerSource, positions: stakerPositions, available: stakerAvailable } = staker;
   const stakerTotal = stakerPositions.reduce((sum, position) => sum + position.amount, 0n);
-
-  const sellerEpochs: EpochAmount[] = [];
-  let sellerTotal = 0n;
-  const buyerEpochs: EpochAmount[] = [];
-  let buyerTotal = 0n;
-  if (stack.phase === 'active' && usageAccounting && epochs.recognized.length > 0) {
-    const pending = walletConnected
-      ? await pendingEpochRewards(epochs.recognized, async (batch) => (await usageAccounting.pendingEmissions(ctx.address, batch)).seller)
-      : 0n;
-    sellerTotal = pending;
-    // Only epochs where this wallet actually earned points are checked per
-    // epoch; the indexer knows which, so the loop stays bounded.
-    const candidates = await usageEpochsOf(ctx, epochs.recognized, stack.currentEpoch);
-    if (usageRewards && candidates.length <= MAX_EPOCH_BREAKDOWN) {
-      const breakdown = await Promise.all(candidates.map(async (epoch) => {
-        const [sellerClaimed, buyerClaimed] = await Promise.all([
-          agentId ? usageRewards.agentEpochClaimed(agentId, epoch) : Promise.resolve(false),
-          usageRewards.buyerEpochClaimed(ctx.buyerAddress, epoch),
-        ]);
-        const [sellerAmount, buyerAmount] = await Promise.all([
-          agentId && !sellerClaimed ? usageRewards.pendingAgentReward(agentId, epoch) : Promise.resolve(0n),
-          buyerClaimed ? Promise.resolve(0n) : usageRewards.pendingBuyerReward(ctx.buyerAddress, epoch),
-        ]);
-        return { epoch, sellerAmount, sellerClaimed, buyerAmount, buyerClaimed };
-      }));
-      for (const row of breakdown) {
-        if (row.sellerAmount > 0n || row.sellerClaimed) sellerEpochs.push({ epoch: row.epoch, amount: row.sellerAmount.toString(), claimed: row.sellerClaimed });
-        if (row.buyerAmount > 0n || row.buyerClaimed) buyerEpochs.push({ epoch: row.epoch, amount: row.buyerAmount.toString(), claimed: row.buyerClaimed });
-        buyerTotal += row.buyerAmount;
-      }
-    } else if (usageRewards) {
-      for (const epoch of candidates) {
-        if (await usageRewards.buyerEpochClaimed(ctx.buyerAddress, epoch)) continue;
-        buyerTotal += await usageRewards.pendingBuyerReward(ctx.buyerAddress, epoch);
-      }
-    }
-  }
-  const operator = await buyerOperator(ctx);
-  const walletAddress = ctx.signer ? await ctx.signer.getAddress() : ctx.address;
-
-  let legacySeller = 0n;
-  let legacyBuyer = 0n;
-  if (legacy && epochs.legacy.length > 0) {
-    const pending = await pendingEpochRewards(epochs.legacy, async (batch) => {
-      if (!walletConnected) {
-        legacyBuyer += (await legacy.pendingEmissions(ctx.buyerAddress, batch)).buyer;
-        return 0n;
-      }
-      const result = await legacy.pendingEmissions(ctx.address, batch);
-      legacyBuyer += ctx.buyerAddress.toLowerCase() === ctx.address.toLowerCase() ? result.buyer : (await legacy.pendingEmissions(ctx.buyerAddress, batch)).buyer;
-      return result.seller;
-    });
-    legacySeller = pending;
-  }
-
-  const lockedInfo = walletConnected && locked ? await locked.claimable(ctx.address) : { locked: 0n, claimable: 0n, policy: ZeroAddress };
-  const sellerPayout = legacySeller > 0n ? await legacySellerPayout(ctx, stack.legacyEmissions) : undefined;
+  const { sellerEpochs, buyerEpochs, sellerTotal, buyerTotal } = usageAmounts;
+  const { seller: legacySeller, buyer: legacyBuyer, sellerPayout } = legacyAmounts;
 
   const total = stakerTotal + sellerTotal + buyerTotal + legacySeller + legacyBuyer + lockedInfo.claimable;
   return toJson({

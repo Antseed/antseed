@@ -121,6 +121,9 @@ export class PeerAnnouncer {
   private _latestMetadata: PeerMetadata | null = null;
   /** One signed document per served metadata version. */
   private _signedByVersion = new Map<number, PeerMetadata>();
+  /** Order in which snapshots were taken, and the one served. */
+  private _snapshotSeq = 0;
+  private _storedSeq = 0;
 
   constructor(config: AnnouncerConfig) {
     this.config = config;
@@ -146,7 +149,10 @@ export class PeerAnnouncer {
     this._storeSigned(await this._buildSignedMetadata(false));
   }
 
-  private _storeSigned(signed: Map<number, PeerMetadata>): void {
+  /** Serve `signed` unless a newer snapshot is already served: an older build never replaces it. */
+  private _storeSigned({ seq, signed }: { seq: number; signed: Map<number, PeerMetadata> }): void {
+    if (seq < this._storedSeq) return;
+    this._storedSeq = seq;
     this._signedByVersion = signed;
     this._latestMetadata = signed.get(Math.max(...signed.keys())) ?? null;
   }
@@ -281,7 +287,38 @@ export class PeerAnnouncer {
     };
   }
 
-  private async _buildSignedMetadata(includeOnChainReputation = true): Promise<Map<number, PeerMetadata>> {
+  /**
+   * The seller's on-chain channel stats, or null when they are not read this
+   * cycle (a refresh reuses the last ones). Empty when the lookup fails.
+   */
+  private async _onChainReputation(): Promise<{ channelCount?: number; ghostCount?: number } | null> {
+    if (!this.config.paymentsEnabled || !this.config.channelsClient || !this.config.stakingClient) return null;
+    try {
+      // When the peer is fronted by a seller contract (e.g. DiemStakingProxy),
+      // the on-chain seller is the proxy — stake and channel stats live under
+      // that address, not the peer's wallet.
+      const rawSellerAddress = this.config.sellerContract?.sellerContract
+        ?? this.config.identity.wallet.address;
+      const sellerAddress = getAddress(
+        rawSellerAddress.startsWith("0x") ? rawSellerAddress : "0x" + rawSellerAddress,
+      );
+      const agentId = await this.config.stakingClient.getAgentId(sellerAddress);
+      const stats = await this.config.channelsClient.getAgentStats(agentId);
+      return { channelCount: stats.channelCount, ghostCount: stats.ghostCount };
+    } catch {
+      // Channels/staking contract lookup failed — skip on-chain stats for this cycle
+      return {};
+    }
+  }
+
+  /**
+   * Sign a snapshot of the current metadata. The on-chain reads come first and
+   * the snapshot after them, with nothing awaited in between: providers that
+   * change while the reads are pending (a pool's first worker joins) are in it.
+   */
+  private async _buildSignedMetadata(includeOnChainReputation = true): Promise<{ seq: number; signed: Map<number, PeerMetadata> }> {
+    const reputation = includeOnChainReputation ? await this._onChainReputation() : null;
+    const seq = ++this._snapshotSeq;
     const providers: ProviderAnnouncement[] = this.config.providers
       .filter((provider) => provider.isAvailable?.() !== false)
       .map((p) => {
@@ -330,36 +367,18 @@ export class PeerAnnouncer {
 
     const capabilities = builtinPeerCapabilities(this.config.relaysSweeps === true);
     if (this.config.capabilities && this.config.capabilities.length > 0) {
-      capabilities.push(...this.config.capabilities);
+      // Duplicates fail metadata validation.
+      for (const capability of this.config.capabilities) {
+        if (!capabilities.includes(capability)) capabilities.push(capability);
+      }
     }
 
     const timestamp = Date.now();
-    let onChainChannelCount: number | undefined;
-    let onChainGhostCount: number | undefined;
     const verifications = this._normalizedVerifications();
-
-    if (this.config.paymentsEnabled) {
-      if (includeOnChainReputation && this.config.channelsClient && this.config.stakingClient) {
-        try {
-          // When the peer is fronted by a seller contract (e.g. DiemStakingProxy),
-          // the on-chain seller is the proxy — stake and channel stats live under
-          // that address, not the peer's wallet.
-          const rawSellerAddress = this.config.sellerContract?.sellerContract
-            ?? this.config.identity.wallet.address;
-          const sellerAddress = getAddress(
-            rawSellerAddress.startsWith("0x") ? rawSellerAddress : "0x" + rawSellerAddress,
-          );
-          const agentId = await this.config.stakingClient.getAgentId(sellerAddress);
-          const stats = await this.config.channelsClient.getAgentStats(agentId);
-          onChainChannelCount = stats.channelCount;
-          onChainGhostCount = stats.ghostCount;
-        } catch {
-          // Channels/staking contract lookup failed — skip on-chain stats for this cycle
-        }
-      } else {
-        onChainChannelCount = this._latestMetadata?.onChainChannelCount;
-        onChainGhostCount = this._latestMetadata?.onChainGhostCount;
-      }
+    let { channelCount: onChainChannelCount, ghostCount: onChainGhostCount } = reputation ?? {};
+    if (this.config.paymentsEnabled && !reputation) {
+      onChainChannelCount = this._latestMetadata?.onChainChannelCount;
+      onChainGhostCount = this._latestMetadata?.onChainGhostCount;
     }
 
     const sellerContract = this._normalizedSellerContract();
@@ -394,7 +413,7 @@ export class PeerAnnouncer {
     }
     if (signed.size === 0) throw new Error(`Invalid metadata snapshot: ${failures.join("; ")}`);
     if (failures.length > 0) debugWarn(`[Announcer] Metadata version not served: ${failures.join("; ")}`);
-    return signed;
+    return { seq, signed };
   }
 
   private _signAndValidateMetadata(metadata: PeerMetadata): PeerMetadata {

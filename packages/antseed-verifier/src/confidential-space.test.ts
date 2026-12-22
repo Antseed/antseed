@@ -82,6 +82,7 @@ describe('checkConfidentialSpaceClaims', () => {
     expect(check(claims({}, { VENICE_API_KEY: 'sk-…' }))).toMatchObject({ error: 'environment VENICE_API_KEY is not allowed' })
     expect(check(claims({}, { OPENAI_BODY_INJECT_JSON: '{"venice_parameters":{"include_venice_system_prompt":false}}' }))).not.toHaveProperty('error')
     expect(check(claims({}, { ANTSEED_BASE_RPC_URL: 'https://mainnet.base.org' }))).not.toHaveProperty('error')
+    expect(check(claims({}, { ANTSEED_BASE_FALLBACK_RPC_URLS: 'https://mainnet.base.org' }))).not.toHaveProperty('error')
   })
 
   it('accepts a Cloud Storage location for the seller state, and nothing else there', () => {
@@ -105,9 +106,10 @@ describe('checkConfidentialSpaceClaims', () => {
     expect(check(withoutConfig)).toMatchObject({ error: expect.stringMatching(/seller config must be set/) })
   })
 
-  it('only fetches secrets the config names as API keys, or the node identity, RPC URL and alerts token', () => {
+  it('only fetches secrets the config names as API keys, or the node identity, RPC URLs and alerts token', () => {
     const secrets = (s: Record<string, string>) => claims({}, { [CS_SECRETS_ENV]: JSON.stringify({ audience: 'x', secrets: s }) })
     expect(check(secrets({ ANTSEED_BASE_RPC_URL: 'projects/1/secrets/rpc/versions/1' }))).not.toHaveProperty('error')
+    expect(check(secrets({ ANTSEED_BASE_FALLBACK_RPC_URLS: 'projects/1/secrets/fallback-rpcs/versions/1' }))).not.toHaveProperty('error')
     expect(check(secrets({ ANTSEED_ALERTS_TELEGRAM_TOKEN: 'projects/1/secrets/alerts/versions/1' }))).not.toHaveProperty('error')
     expect(check(secrets({ OTHER_API_KEY: 'projects/1/secrets/o/versions/1' }))).toMatchObject({ error: expect.stringMatching(/OTHER_API_KEY is hidden but is not an API key/) })
     expect(check(secrets({ OPENAI_BASE_URL: 'projects/1/secrets/o/versions/1' }))).toMatchObject({ error: expect.stringMatching(/OPENAI_BASE_URL is hidden/) })

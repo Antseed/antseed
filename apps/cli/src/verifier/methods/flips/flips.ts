@@ -17,7 +17,7 @@ import {
   type FlipsRule,
 } from './flips-score.js'
 import { ConcurrencyLimiter } from '../../audit-concurrency.js'
-import { askedAsReference, describeSetting, isAllowedSetting, requestCarries, strategySetting, type ThinkingSetting } from '../../audit-thinking.js'
+import { askedAsReference, describeSetting, isAllowedSetting, requestApiOf, requestCarries, strategySetting, type RequestApi, type ThinkingSetting } from '../../audit-thinking.js'
 import { readAnswerText } from '../shared/output-usage.js'
 import { untilAborted } from '../../utils.js'
 import { costOfRequests, requestCountOf, type AuditCostSummaryV1, type PaidRequest } from '../../proxy-evidence.js'
@@ -524,12 +524,12 @@ export function readFlipsAnswer(
 }
 
 /** A seller slot's answer, from the bytes the seller signed; null when it has no verified reply. */
-function sellerAnswer(slot: FlipsSellerSlotV1): { reply: FlipsReplyV1; reasoning: boolean; thinkBlock: boolean; reasoningTokens: number; requestBody: unknown; responseId: string | null } | null {
+function sellerAnswer(slot: FlipsSellerSlotV1): { reply: FlipsReplyV1; reasoning: boolean; thinkBlock: boolean; reasoningTokens: number; requestBody: unknown; requestApi: RequestApi; responseId: string | null } | null {
   const exchange = signedExchange(slot.request)
   if (!exchange) return null
   const body = parseJson(exchange.response.body) as { id?: unknown } | null
   const responseId = typeof body?.id === 'string' ? body.id.slice(0, FLIPS_RESPONSE_ID_MAX_CHARS) : null
-  return { ...readFlipsAnswer(exchange.response), requestBody: parseJson(exchange.requestBody), responseId }
+  return { ...readFlipsAnswer(exchange.response), requestBody: parseJson(exchange.requestBody), requestApi: requestApiOf(exchange.requestPath), responseId }
 }
 
 /** A stored response id is cut to this length. */
@@ -559,7 +559,9 @@ export function flipsReferenceProblem(
     if (pair.replies.some((reply) => reply.thinkBlock === true)) return `${label}: a reference reply writes its reasoning into its answer`
     // Under a rule with `noSequence` an over-long reply is left out like one without a sequence (`referenceLeftOut`).
     if (!rule.noSequence && pair.replies.some((reply) => (reply.content?.length ?? 0) > FLIPS_REPLY_MAX_CHARS)) return `${label}: a reference reply is longer than ${FLIPS_REPLY_MAX_CHARS} characters`
-    if (pair.replies.some((reply) => !requestCarries(parseJson(reply.request), thinking))) return `${label}: a reference request does not carry its thinking setting`
+    // A reference reply stores only the body it was asked with, which must be the sellers' Chat Completions body
+    // (`requestShape` below), so it is read in Chat Completions' fields.
+    if (pair.replies.some((reply) => !requestCarries(parseJson(reply.request), thinking, 'openai-chat-completions'))) return `${label}: a reference request does not carry its thinking setting`
     const expected = requestShape(flipsRequestBody(reference.draw.model, reference.service, pair.words, rule, thinking))
     if (pair.replies.some((reply) => requestShape(parseJson(reply.request)) !== expected)) return `${label}: the reference was not asked the sellers' request`
   }
@@ -657,7 +659,7 @@ function judgeLook(
     if (signed.some((answer) => answer.reply.content === null)) return none(`${label}: a signed answer has no readable text`)
     if (signed.some((answer) => answer.thinkBlock)) return none(`${label}: a seller answer writes its reasoning into its text`)
     if (signed.some((answer) => answer.reply.content!.length > FLIPS_REPLY_MAX_CHARS)) return none(`${label}: a seller answer is longer than ${FLIPS_REPLY_MAX_CHARS} characters`)
-    if (signed.some((answer) => !requestCarries(answer.requestBody, thinking.seller))) return none(`${label}: a seller request does not carry its thinking setting`)
+    if (signed.some((answer) => !requestCarries(answer.requestBody, thinking.seller, answer.requestApi))) return none(`${label}: a seller request does not carry its thinking setting`)
     if (signed.some((answer) => requestShape(answer.requestBody) !== expected)) return none(`${label}: a seller request is not the reference's`)
     read.push({ pair, answers: signed })
   }

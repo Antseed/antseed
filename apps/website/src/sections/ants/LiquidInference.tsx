@@ -1,10 +1,12 @@
 import type {JSX} from 'react';
 import {Button, Duo, Eyebrow, Heading, Sub, Wash} from '../../components';
+import {STATS_LINKS, useStatsLink} from '../../lib/statsFallback';
 import styles from './PointSection.module.css';
 
 const ART = '/site/assets/home/ants/inference-pass';
 
 export function LiquidInference(): JSX.Element {
+  const freeOffers = useStatsLink(STATS_LINKS.freeOffers);
   return (
     <Duo cmp="ants/liquid-inference" id="liquid-inference" labelledBy="liquid-inference-title"
       className={styles.section} railClassName={styles.rail} textClassName={styles.text}
@@ -15,7 +17,7 @@ export function LiquidInference(): JSX.Element {
         <section className={styles.offer} data-rv="">
           <h3>Free AI</h3>
           <Sub>Stake ANTS behind a participating provider to get free AI requests. Each provider sets its own models, stake requirements and request limits.</Sub>
-          <Button href="https://antseedstats.com/staking/free" size="page">Compare free AI offers ↗</Button>
+          <Button href={freeOffers.href} size="page">Compare free AI offers ↗</Button>
         </section>
         <section className={styles.offer} data-rv="">
           <Eyebrow>Coming soon</Eyebrow>

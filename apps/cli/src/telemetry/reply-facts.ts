@@ -6,8 +6,46 @@
  * counts leave this module; the text is never kept.
  */
 
-import { isReasoningUsageProtocol, reportedReasoningTokens, type ReasoningUsageProtocol } from '../proxy/service-api-adapter.js'
-import { asObject, parseBodyObject, visitBodyEvents, type Json } from './body-events.js'
+import { isReasoningUsageProtocol, parseJsonObject, parseSseBlock, reportedReasoningTokens, SseBlockScanner, type ReasoningUsageProtocol } from '@antseed/api-adapter'
+
+type Json = Record<string, unknown>
+
+/** Longer bodies are not read. */
+const MAX_BODY_BYTES = 4 * 1024 * 1024
+
+/** `value` as a JSON object, or null for anything else (an array included). */
+function asObject(value: unknown): Json | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Json : null
+}
+
+/** Calls `visit` with each JSON object of the body, in order: an event stream's events, or one whole JSON answer. */
+function visitBodyEvents(contentType: string | undefined, body: Uint8Array, visit: (event: Json) => void): void {
+  if (body.length === 0 || body.length > MAX_BODY_BYTES) return
+  if (!(contentType ?? '').toLowerCase().includes('text/event-stream')) {
+    const answer = parseJsonObject(body)
+    if (answer) visit(answer)
+    return
+  }
+  // Lines may end in a lone CR, as SSE allows; the scanner reads LF and CRLF.
+  const scanner = new SseBlockScanner()
+  const blocks = scanner.push(Buffer.from(body).toString('utf8').replace(/\r\n?/g, '\n'))
+  const rest = scanner.flush()
+  if (rest !== null) blocks.push(rest)
+  for (const block of blocks) {
+    const data = parseSseBlock(block)?.data
+    if (!data) continue
+    const event = parseJsonObject(data)
+    if (event) {
+      visit(event)
+      continue
+    }
+    // Some sellers send one object per line with no blank line between them.
+    for (const line of data.split('\n')) {
+      const single = parseJsonObject(line)
+      if (single) visit(single)
+    }
+  }
+}
 
 export type ReplyFacts = {
   toolCalls: number
@@ -138,67 +176,10 @@ export function replyFacts(contentType: string | undefined, body: Uint8Array, pr
   return recognised ? { toolCalls: reader.toolCalls, hasText: reader.text, reasoningTokens: reader.reasoningTokens } : null
 }
 
-/**
- * The `reasoning` items a Responses client sent back in its request's `input`,
- * each as its reasoning text ('' when it has none the buyer can read, such as
- * another provider's encrypted state). Null when the body is not read: too
- * large, or not JSON. Only counts derived from it leave the process.
- */
-export function requestReasoningTexts(body: Uint8Array): string[] | null {
-  const parsed = parseBodyObject(body)
+/** How many `reasoning` items a Responses request body holds; null when it is not read (too large, or not JSON). */
+export function reasoningItemCount(body: Uint8Array): number | null {
+  const parsed = body.length > MAX_BODY_BYTES ? null : parseJsonObject(body)
   if (!parsed) return null
-  const input = parsed['input']
-  if (!Array.isArray(input)) return []
-  return input.flatMap((item) => {
-    const entry = asObject(item)
-    if (entry?.['type'] !== 'reasoning') return []
-    const content = Array.isArray(entry['content']) ? entry['content'] : []
-    return [content
-      .map((part) => asObject(part))
-      .filter((part): part is Json => part?.['type'] === 'reasoning_text' && typeof part['text'] === 'string')
-      .map((part) => part['text'] as string)
-      .join('')]
-  })
-}
-
-/**
- * How many of the client's reasoning items (`texts`) went on to the seller in
- * `body`, the request the buyer sent: Responses `reasoning` items as they are,
- * and for a chat seller each item whose text the assistant messages'
- * `reasoning_content` carries (the adapter joins a turn's items into one
- * message, so items are matched by text, not counted by message). Null when
- * the body is not read.
- */
-export function reasoningReplayed(texts: readonly string[], body: Uint8Array): number | null {
-  const parsed = parseBodyObject(body)
-  if (!parsed) return null
-  if (Array.isArray(parsed['input'])) {
-    return parsed['input'].filter((item) => asObject(item)?.['type'] === 'reasoning').length
-  }
-  const carried: string[] = []
-  let thinkingBlocks = 0
-  for (const message of Array.isArray(parsed['messages']) ? parsed['messages'] : []) {
-    const entry = asObject(message)
-    if (!entry || entry['role'] !== 'assistant') continue
-    for (const field of ['reasoning_content', 'reasoning']) {
-      if (hasText(entry[field])) carried.push(entry[field] as string)
-    }
-    if (Array.isArray(entry['content'])) {
-      thinkingBlocks += entry['content'].filter((block) => {
-        const type = asObject(block)?.['type']
-        return type === 'thinking' || type === 'redacted_thinking'
-      }).length
-    }
-  }
-  // Each match uses up the text it matched, so one copy the seller got counts
-  // once, however many items (kept or dropped) had that text.
-  let matched = 0
-  for (const text of texts) {
-    if (text.length === 0) continue
-    const at = carried.findIndex((sent) => sent.includes(text))
-    if (at === -1) continue
-    carried[at] = carried[at]!.replace(text, '')
-    matched += 1
-  }
-  return Math.min(texts.length, matched + thinkingBlocks)
+  const input = Array.isArray(parsed['input']) ? parsed['input'] : []
+  return input.filter((item) => asObject(item)?.['type'] === 'reasoning').length
 }

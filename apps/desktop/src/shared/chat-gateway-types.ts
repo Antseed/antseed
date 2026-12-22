@@ -12,7 +12,16 @@ export type ChatModel = {
   supportsImages: boolean;
   /** Sellers that take image input, for a chat pinned to one when not all of them do. */
   imageInputSellerIds?: string[];
+  /** The lowest context window the model's sellers announce; absent when none announces one. */
   contextWindow?: number;
+  /** Each seller's announced context window, by seller (lowercase, no 0x): what a chat pinned to one has. */
+  contextWindowBySeller?: Record<string, number>;
+  /** The lowest output limit (tokens in one reply) the model's sellers announce; absent when none announces one. */
+  maxOutputTokens?: number;
+  /** Each seller's announced output limit, by seller (lowercase, no 0x): what a chat pinned to one may ask for. */
+  maxOutputTokensBySeller?: Record<string, number>;
+  /** Some seller of it announces no output limit. */
+  outputLimitUnannounced?: boolean;
   /** Sellers offering it, as the gateway lists them (before routing policy). */
   sellers: number;
   /** Some seller serves it for $0 to everyone (not only to stakers). */
@@ -124,4 +133,19 @@ export type OutgoingPrivacy = {
    * newer one in the same chat.
    */
   sendId?: number;
+};
+
+/**
+ * Why a reply that is kept did not finish: `cut_off`, the connection dropped
+ * (a network error follows); `length`, the model reached its output limit.
+ */
+export type UnfinishedReplyReason = 'cut_off' | 'length';
+
+/** The `chat:ai-stream-done` event: a reply's stream has ended. */
+export type ChatAiStreamDonePayload = {
+  conversationId: string;
+  /** The send it ends (see `OutgoingPrivacy.sendId`). */
+  sendId?: number;
+  /** Set when the reply is kept but did not finish. */
+  unfinished?: UnfinishedReplyReason;
 };

@@ -1,6 +1,7 @@
 /* What moves over the still mosaic: a few dots twinkling lime or near white, the dots round the cursor warming and slowly cooling, and
    a few ants (small lime dots) walking the grid a cell at a time, the cells they cross tinted behind them. A click calls the nearest
    ants: they head for it, mill about, then wander again. Ants keep clear of the band's title. */
+import {seeded} from '../../lib/seeded';
 import {DOT_RADIUS, STEP, type Box, type Layout} from './mosaic';
 
 const ANT_RADIUS = 1.9;
@@ -17,14 +18,6 @@ const DIRS: readonly [number, number][] = [[1, 0], [0, 1], [-1, 0], [0, -1]];
 export type {Box};
 type Ant = {i: number; j: number; pi: number; pj: number; t: number; dur: number; dir: number; born: number; life: number;
   trail: [number, number][]; goal: [number, number] | null; until: number};
-
-/** A seeded generator, so the twinkling dots are the same on every build of the field. */
-function seeded(seed: number): () => number {
-  let s = (seed * 48271 + 11) % 2147483647;
-  const next = () => (s = (s * 16807) % 2147483647) / 2147483647;
-  next(); next();
-  return next;
-}
 
 export class DotField {
   private x = new Float32Array(0);

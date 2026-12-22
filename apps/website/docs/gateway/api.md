@@ -69,6 +69,7 @@ A router counts as a model in the key's policy: a key limited to certain models 
 |---|---|---|
 | `GET` | `/healthz` | Whether the gateway is up. Needs no key. |
 | `GET` | `/v1/models` | Models on the network. With a key limited to certain models, only those. Free. |
+| `GET` | `/v1/models/<id>` | One model, with its providers and prices. `404 model_not_found` for a model the network doesn't offer or the key may not use. Free. |
 | `POST` | `/v1/chat/completions` | OpenAI-compatible chat completions |
 | `POST` | `/v1/responses` | OpenAI Responses API |
 | `POST` | `/v1/messages` | Anthropic-compatible messages |

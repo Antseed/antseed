@@ -3,6 +3,8 @@ import Link from '@docusaurus/Link';
 import {CodeBlock} from '../../../../parts/CodeBlock';
 import {Code} from '../../../../parts/Ticks';
 import {LIST_MODELS_COMMAND} from '../../../../integrations/integrations';
+import StatsAnchor from '../../../../components/StatsAnchor';
+import {STATS_LINKS} from '../../../../lib/statsFallback';
 import styles from './RunFirst.module.css';
 
 /** The one-time setup every integration needs: an endpoint, the network's models, a seller if you want one, funds. */
@@ -128,7 +130,7 @@ export function SetupSteps(): JSX.Element {
             Prefer the visual version? <Code>antseed network browse</Code> (no flags)
             prints a table with prices, sessions, on-chain volume, and a{' '}
             <Code>✓</Code> for vouched peers. Or open the same view in a browser:{' '}
-            <a href="https://antseedstats.com/network" target="_blank" rel="noopener noreferrer">live network page</a>.
+            <StatsAnchor link={STATS_LINKS.livePrices}>live network page</StatsAnchor>.
           </p>
         </div>
       </li>
@@ -255,7 +257,7 @@ export function SetupSteps(): JSX.Element {
             These are the values you can pass as <Code>model</Code> in your
             tool's config (close aliases like <Code>opus-5</Code> for{' '}
             <Code>claude-opus-5</Code> also resolve). A model no seller your routing
-            policy allows serves returns <Code>502 model_not_found</Code>. A gateway
+            policy allows serves returns <Code>model_not_found</Code>. A gateway
             key limited to certain models lists only those.
           </p>
           <p className={styles.hint}>

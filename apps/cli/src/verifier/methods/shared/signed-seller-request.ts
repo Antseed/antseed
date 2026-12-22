@@ -232,16 +232,16 @@ export function signedRequestFailure(request: SignedSellerRequestV1): 'refused' 
 }
 
 /**
- * The body the seller received and the status and body it answered, decoded from the bytes its verified
+ * The path and body the seller received and the status and body it answered, decoded from the bytes its verified
  * ResponseAuth signed; null for a request without them, or bytes that do not decode.
  */
-export function signedExchange(request: SignedSellerRequestV1): { requestBody: Uint8Array; response: { statusCode: number; body: Uint8Array } } | null {
+export function signedExchange(request: SignedSellerRequestV1): { requestPath: string; requestBody: Uint8Array; response: { statusCode: number; body: Uint8Array } } | null {
   const preimages = request.responseAuth?.status === 'verified' ? request.responseAuth.signedPreimages : null
   if (!preimages) return null
   try {
     const sent = decodeHttpRequest(Buffer.from(preimages.requestBase64, 'base64'))
     const answered = decodeHttpResponse(Buffer.from(preimages.responseBase64, 'base64'))
-    return { requestBody: sent.body, response: { statusCode: answered.statusCode, body: answered.body } }
+    return { requestPath: sent.path, requestBody: sent.body, response: { statusCode: answered.statusCode, body: answered.body } }
   } catch {
     return null
   }

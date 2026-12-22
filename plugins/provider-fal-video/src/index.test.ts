@@ -231,6 +231,65 @@ it('reports a job as FAILED when fal refuses its result', async () => {
   });
 });
 
+it('keeps a job open when its result answer breaks off before its body arrives', async () => {
+  const broken = new ReadableStream<Uint8Array>({ start(controller) { controller.error(new Error('connection reset')); } });
+  vi.stubGlobal('fetch', vi.fn()
+    .mockResolvedValueOnce(Response.json({ status: 'COMPLETED' }))
+    .mockResolvedValueOnce(new Response(broken, { status: 422, headers: { 'content-type': 'application/json' } })));
+  const response = await stream(plugin.createProvider(config) as Provider);
+  expect(response.statusCode).toBe(502);
+  expect(Buffer.from(response.body).toString()).not.toContain('FAILED');
+});
+
+it('ends a completed job whose refusal is too large to read, since its status alone is final', async () => {
+  for (const [status, headers] of [[422, { 'content-length': String(2 * 1024 * 1024) }], [422, {}], [404, {}]] as const) {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json({ status: 'COMPLETED' }))
+      .mockResolvedValueOnce(new Response('x'.repeat(2 * 1024 * 1024), { status, headers })));
+    const response = await stream(plugin.createProvider(config) as Provider);
+    expect(parse(response.body)).toEqual({ status: 'FAILED', error: `fal answered HTTP ${status} with no reason` });
+  }
+});
+
+it('keeps a job open when a result too large to read has a status that says nothing final about the job', async () => {
+  // An edge's or a key's 401 or 403 is about this fetch, not the job; the next one may deliver the video.
+  for (const status of [401, 403, 409, 500, 503, 200]) {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json({ status: 'COMPLETED' }))
+      .mockResolvedValueOnce(new Response('x'.repeat(2 * 1024 * 1024), { status })));
+    const response = await stream(plugin.createProvider(config) as Provider);
+    expect(response.statusCode).toBe(502);
+    expect(Buffer.from(response.body).toString()).not.toContain('FAILED');
+  }
+});
+
+it.each([
+  ['a refused key', () => Response.json({ detail: 'Invalid key' }, { status: 401 })],
+  ['an edge\'s 403', () => new Response('<html>forbidden</html>', { status: 403 })],
+  ['a 403 carrying a job-failure marker', () => Response.json({ detail: [{ msg: 'Downstream service error', type: 'downstream_service_error' }] }, { status: 403 })],
+  ['a 502 carrying a job-failure marker', () => Response.json({ detail: [{ msg: 'Downstream service error', type: 'downstream_service_error' }] }, { status: 502 })],
+])('keeps a completed job open when its result answers %s, which is about the fetch, not the job', async (_name, answer) => {
+  vi.stubGlobal('fetch', vi.fn()
+    .mockResolvedValueOnce(Response.json({ status: 'COMPLETED' }))
+    .mockResolvedValueOnce(answer()));
+  const response = await stream(plugin.createProvider(config) as Provider);
+  expect(response.statusCode).toBe(502);
+  expect(Buffer.from(response.body).toString()).not.toContain('FAILED');
+});
+
+it.each([
+  ['a short HTML page', () => new Response('<html>conflict</html>', { status: 409, headers: { 'content-type': 'text/html' } })],
+  ['an empty answer', () => new Response('', { status: 409 })],
+  ['an empty JSON object', () => Response.json({}, { status: 409 })],
+])('keeps a completed job open when its result answers %s with a status that says nothing final', async (_name, answer) => {
+  vi.stubGlobal('fetch', vi.fn()
+    .mockResolvedValueOnce(Response.json({ status: 'COMPLETED' }))
+    .mockResolvedValueOnce(answer()));
+  const response = await stream(plugin.createProvider(config) as Provider);
+  expect(response.statusCode).toBe(502);
+  expect(Buffer.from(response.body).toString()).not.toContain('FAILED');
+});
+
 it('reports a job as FAILED without a reason when fal gives none', async () => {
   vi.stubGlobal('fetch', vi.fn()
     .mockResolvedValueOnce(Response.json({ status: 'COMPLETED' }))
@@ -295,6 +354,44 @@ it('limits concurrent video downloads to ANTSEED_MAX_VIDEO_DOWNLOADS', async () 
   for (const body of bodies.slice(0, 2)) { body.enqueue(new Uint8Array([1])); body.close(); }
   expect((await first).statusCode).toBe(200);
   expect((await second).statusCode).toBe(200);
+});
+
+it('enforces ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES and negotiates buyer x-antseed-video-max-bytes', async () => {
+  expect(plugin.configSchema?.some(field => field.key === 'ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES')).toBe(true);
+  expect(() => plugin.createProvider({ ...config, ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES: '0' })).toThrow('ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES');
+
+  const bytes = 70 * 1024 * 1024;
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url.endsWith('/status')) return Response.json({ status: 'COMPLETED' });
+    if (url.startsWith('https://queue.fal.run/')) return Response.json({ video: { url: 'https://v3.fal.media/files/out.mp4' } });
+    return new Response(new ReadableStream<Uint8Array>({}), {
+      status: 200,
+      headers: { 'content-type': 'video/mp4', 'content-length': String(bytes) },
+    });
+  }));
+  const provider = plugin.createProvider({ ...config, ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES: String(100 * 1024 * 1024) }) as Provider;
+
+  // Legacy buyer without header is capped at 64 MiB.
+  const legacy = await stream(provider, retrieve());
+  expect(legacy.statusCode).toBe(413);
+  expect(parse(legacy.body)).toMatchObject({
+    error: { code: 'video_too_large', bytes, max_bytes: 64 * 1024 * 1024, seller_max_bytes: 100 * 1024 * 1024 },
+    retryable: false,
+  });
+
+  // Seller cap lower than buyer header returns 413 with seller_max_bytes < bytes.
+  const capped = plugin.createProvider({ ...config, ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES: '100' }) as Provider;
+  const reqWithHeader = request('/fal/v1/video/retrieve', { model: MODEL, request_id: 'req-1' }, {
+    'x-antseed-service': MODEL,
+    'x-antseed-video-download': 'video-stream-v1',
+    'x-antseed-video-max-bytes': String(200 * 1024 * 1024),
+  });
+  const tooLarge = await stream(capped, reqWithHeader);
+  expect(tooLarge.statusCode).toBe(413);
+  expect(parse(tooLarge.body)).toMatchObject({
+    error: { code: 'video_too_large', bytes, max_bytes: 100, seller_max_bytes: 100 },
+    retryable: false,
+  });
 });
 
 it('refuses non-HTTPS result URLs', async () => {

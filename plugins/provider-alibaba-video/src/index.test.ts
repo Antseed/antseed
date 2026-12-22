@@ -48,6 +48,11 @@ describe('alibabaRequestProblem', () => {
     expect(alibabaRequestProblem({ prompt: 'x' })).toContain('duration is required');
     expect(alibabaRequestProblem({ prompt: 'x', duration: null })).toContain('duration is required');
     expect(alibabaRequestProblem({ prompt: 'x', duration: 5 })).toBeNull();
+    expect(alibabaRequestProblem({ prompt: 'x', duration: '5s' })).toBeNull();
+  });
+
+  it.each(['5.0', 5.5, 'five', 0])('refuses a duration of %s it would otherwise leave out of the task', (duration) => {
+    expect(alibabaRequestProblem({ prompt: 'x', duration })).toBe('duration must be a whole number of seconds');
   });
 
   it.each(['video_url', 'audio_url', 'reference_video_urls'])('refuses %s', (field) => {
@@ -208,6 +213,40 @@ describe('retrieve', () => {
     expect(parse(busy.body).error.code).toBe('video_download_busy');
     release();
     await Promise.all(downloads);
+  });
+
+  it('enforces ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES and negotiates buyer x-antseed-video-max-bytes', async () => {
+    expect(plugin.configSchema?.some(field => field.key === 'ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES')).toBe(true);
+    expect(() => provider({ ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES: '0' })).toThrow('ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES');
+
+    const bytes = 70 * 1024 * 1024;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => url.includes('/api/v1/tasks/')
+      ? task({ task_status: 'SUCCEEDED', video_url: 'https://result.example/video.mp4' })
+      : new Response(new ReadableStream<Uint8Array>({}), {
+          status: 200,
+          headers: { 'content-type': 'video/mp4', 'content-length': String(bytes) },
+        })));
+
+    const p = provider({ ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES: String(100 * 1024 * 1024) });
+    const legacy = await stream(p, retrieve());
+    expect(legacy.statusCode).toBe(413);
+    expect(parse(legacy.body)).toMatchObject({
+      error: { code: 'video_too_large', bytes, max_bytes: 64 * 1024 * 1024, seller_max_bytes: 100 * 1024 * 1024 },
+      retryable: false,
+    });
+
+    const capped = provider({ ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES: '100' });
+    const reqWithHeader = request('/fal/v1/video/retrieve', { model: SERVICE, request_id: 'task-1' }, {
+      'x-antseed-service': SERVICE,
+      'x-antseed-video-download': 'video-stream-v1',
+      'x-antseed-video-max-bytes': String(200 * 1024 * 1024),
+    });
+    const tooLarge = await stream(capped, reqWithHeader);
+    expect(tooLarge.statusCode).toBe(413);
+    expect(parse(tooLarge.body)).toMatchObject({
+      error: { code: 'video_too_large', bytes, max_bytes: 100, seller_max_bytes: 100 },
+      retryable: false,
+    });
   });
 
   it('refuses a result that is not https', async () => {

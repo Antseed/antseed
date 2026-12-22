@@ -3,7 +3,9 @@ import clsx from 'clsx';
 import {Duo, Wash} from '../../components';
 import type {Feature} from '../../parts/FeatureList';
 import {ProductCopy} from './products/ProductCopy';
+import {DownloadButton} from '../../parts/DownloadButton/DownloadButton';
 import {DesktopApp} from './desktop/DesktopApp';
+import {AllVersions} from './desktop/AllVersions';
 import {usePlayOnView} from '../../lib/usePlayOnView';
 import styles from './desktop/Desktop.module.css';
 import {PAINTINGS} from '../../lib/paintings';
@@ -36,8 +38,9 @@ export default function Desktop(): JSX.Element {
           sub="Antseed runs on your computer. Your chat, your agents and your apps all go through it."
           subWidth={404}
           features={FEATURES}
-          primary={{label: 'Get Antseed Desktop', href: 'https://github.com/Antseed/antseed/releases/latest'}}
+          primaryAction={(className) => <DownloadButton label="get" className={className} />}
           secondary={{label: 'Learn more', href: '/docs/desktop/'}}
+          note={<AllVersions />}
         />
       }
       panel={

@@ -3,7 +3,6 @@ import {
   type SerializedHttpResponse,
 } from '@antseed/protocol/http';
 import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
-import { errorEventStreamAsJson } from '@antseed/api-adapter';
 import { VIDEO_JOB_HOLD_CODES } from '@antseed/protocol/messages';
 import { describeServiceHealth, parseServiceHealth, SELLER_SELF_HEALTH_FAILING_CODE } from '@antseed/protocol/peer-metadata';
 
@@ -255,9 +254,6 @@ export function adaptPeerFaultErrorResponse(
   ) {
     return response;
   }
-  // A seller that fails before any output can send its error as an event
-  // stream: read it as JSON first, so its message and code survive below.
-  response = errorEventStreamAsJson(response, requestProtocol);
 
   const details = parsePeerError(response);
   const paymentRequired = response.statusCode === 402

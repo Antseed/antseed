@@ -11,7 +11,7 @@
  */
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
@@ -30,8 +30,8 @@ const ROUTABLE_LIST_MAX_RATIO = 15
 const modelId = (index: number): string => `model-${index}`
 
 /** `SELLERS` sellers, each offering `MODELS_PER_SELLER` of `MODELS` chat models through two providers. */
-function makeNetwork(): PeerInfo[] {
-  return Array.from({ length: SELLERS }, (_, seller) => {
+function makeNetwork(sellers = SELLERS): PeerInfo[] {
+  return Array.from({ length: sellers }, (_, seller) => {
     const services = (offset: number) => Object.fromEntries(Array.from({ length: MODELS_PER_SELLER / 2 }, (_unused, slot) => {
       const id = modelId((seller * 37 + offset + slot * 7) % MODELS)
       return [id, { inputUsdPerMillion: 1 + (seller % 5), outputUsdPerMillion: 2 + (seller % 7) }]
@@ -221,10 +221,129 @@ test('a state file another process changed is read again, and its changes are ke
   }
 })
 
+test('the first discovered peers are written at once, later updates share one throttled write; stopping saves both', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-speed-'))
+  try {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const peers = makeNetwork(3)
+    const { proxy } = makeProxy(peers, dir)
+    const stateFile = join(dir, 'buyer.state.json')
+    await mergeJsonStateFile(dir, stateFile, { state: 'connected' })
+
+    ;(proxy as any)._replacePeers(peers)
+    await (proxy as any)._stateWriteChain
+    const first = JSON.parse(await readFile(stateFile, 'utf8')) as { discoveredPeers: Array<{ peerId: string }> }
+    assert.deepEqual(first.discoveredPeers.map((peer) => peer.peerId), peers.map((peer) => peer.peerId), 'first list written at once')
+    const before = await stat(stateFile)
+
+    for (let i = 0; i < 200; i += 1) {
+      ;(proxy as any)._replacePeers(peers.slice(0, 2))
+      ;(proxy as any)._rememberSuccessfulPeer(peers[i % 2]!.peerId)
+    }
+    t.mock.timers.tick(4_999)
+    await (proxy as any)._stateWriteChain
+
+    const after = await stat(stateFile)
+    assert.deepEqual([after.ino, after.mtimeMs, after.size], [before.ino, before.mtimeMs, before.size], 'no write per discovery update')
+
+    await proxy.stop()
+    const state = JSON.parse(await readFile(stateFile, 'utf8')) as { discoveredPeers: Array<{ peerId: string }>; peerHealthUpdatedAt: number }
+    assert.equal(typeof state.peerHealthUpdatedAt, 'number')
+    assert.deepEqual(state.discoveredPeers.map((peer) => peer.peerId).sort(), peers.map((peer) => peer.peerId).sort(), 'carried-forward peers stay listed')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a failed first peer list write keeps the list pending and retries it', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-speed-'))
+  try {
+    const peers = makeNetwork(3)
+    const { proxy } = makeProxy(peers, dir)
+    const stateFile = join(dir, 'buyer.state.json')
+    // A directory where the file belongs makes the write fail.
+    await mkdir(join(stateFile, 'blocker'), { recursive: true })
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+
+    ;(proxy as any)._replacePeers(peers)
+    await (proxy as any)._stateWriteChain
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal((proxy as any)._peersPersistPending, true, 'the list is still waiting to be saved')
+
+    await rm(stateFile, { recursive: true })
+    t.mock.timers.tick(30_000)
+    await (proxy as any)._stateWriteChain
+    const state = JSON.parse(await readFile(stateFile, 'utf8')) as { discoveredPeers: Array<{ peerId: string }> }
+    assert.deepEqual(state.discoveredPeers.map((peer) => peer.peerId), peers.map((peer) => peer.peerId))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('stop() waits for a peer state write already queued when the drain ends', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-speed-'))
+  try {
+    const peers = makeNetwork(3)
+    const { proxy } = makeProxy(peers, dir)
+    const stateFile = join(dir, 'buyer.state.json')
+    await mergeJsonStateFile(dir, stateFile, { state: 'connected' })
+    const merge = (proxy as any)._mergeStateFile.bind(proxy)
+    // Peer state writes take a while to land, as on a slow disk.
+    ;(proxy as any)._mergeStateFile = (patch: Record<string, unknown>) => {
+      if (!('peerHealth' in patch)) return merge(patch)
+      const write = (proxy as any)._stateWriteChain
+        .then(() => new Promise((resolve) => setTimeout(resolve, 100)))
+        .then(() => mergeJsonStateFile(dir, stateFile, patch))
+      ;(proxy as any)._stateWriteChain = write
+      return write
+    }
+    const server = (proxy as any)._server
+    const close = server.close.bind(server)
+    server.close = (callback: () => void) => close(() => {
+      ;(proxy as any)._rememberSuccessfulPeer(peers[0]!.peerId)
+      // What the batch timer does when it fires during the drain.
+      void (proxy as any)._flushPeerState()
+      callback()
+    })
+
+    await proxy.stop()
+
+    const state = JSON.parse(await readFile(stateFile, 'utf8')) as { peerHealthUpdatedAt?: number }
+    assert.equal(typeof state.peerHealthUpdatedAt, 'number')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('changes made while stop() drains requests are on disk when it returns', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-speed-'))
+  try {
+    const peers = makeNetwork(3)
+    const { proxy } = makeProxy(peers, dir)
+    const stateFile = join(dir, 'buyer.state.json')
+    await mergeJsonStateFile(dir, stateFile, { state: 'connected' })
+    const server = (proxy as any)._server
+    const close = server.close.bind(server)
+    server.close = (callback: () => void) => close(() => {
+      // A discovery update during the drain.
+      ;(proxy as any)._replacePeers(peers)
+      callback()
+    })
+
+    await proxy.stop()
+
+    const state = JSON.parse(await readFile(stateFile, 'utf8')) as { state: string; discoveredPeers: Array<{ peerId: string }> }
+    assert.equal(state.state, 'stopped')
+    assert.deepEqual(state.discoveredPeers.map((peer) => peer.peerId), peers.map((peer) => peer.peerId))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('answered requests do not write the state file one by one; stopping saves what they changed', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-speed-'))
   try {
-    const peers = makeNetwork().slice(0, 3)
+    const peers = makeNetwork(3)
     const { proxy } = makeProxy(peers, dir)
     ;(proxy as any)._cachedPeers = peers
     const stateFile = join(dir, 'buyer.state.json')
