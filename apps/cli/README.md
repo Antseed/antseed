@@ -338,6 +338,16 @@ antseed buyer start --disable-metadata-v2-services
 
 For production sellers, prefer a dedicated Base JSON-RPC endpoint over public defaults. You can set it durably with `payments.crypto.rpcUrl`, at runtime with `ANTSEED_BASE_RPC_URL`, or for one run with `antseed seller start --base-rpc-url <url>`.
 
+### Changing token prices while the seller runs
+
+A running `antseed seller start` applies token price edits without a restart: `seller.providers.<name>.defaults` and `seller.providers.<name>.services.<id>.pricing`, edited in the config file, with `antseed seller settings set` or in the dashboard. Price flags and environment variables keep winning, as at start. If an edit can't be applied, or the new listing can't be signed, the seller keeps its current prices and logs why. A model removed or turned off keeps its price until the restart.
+
+- The seller announces new prices within seconds. For 10 minutes a request costs the cheaper of the old and the new price, on open and new payment channels alike: a cut applies at once, a raise 10 minutes later. A restart applies both at once.
+- Raises wait because buyers refresh prices every 5 minutes, so buyers that refresh normally see a raise before they pay it. A buyer that has not read the raise by then can pay about one per-request limit more than it expects on each payment channel, not on each request; more if requests run at the same time. When that is used up it opens a new channel, where the limit starts again. This affects the web SDK, which does not refresh prices by itself, and a buyer proxy that can't reach the seller's listing, which keeps the last prices for up to 2 hours.
+- A buyer that closes its channel right after an answer can pay by the price it last read instead of the cheaper one it was billed: the old price if it has not read a cut yet, the new price in the 10 minutes after a raise. The same goes for answers the cheaper price rounds to zero.
+- During those 10 minutes the cost a buyer's proxy estimates can be higher than the bill, because it uses the listed price.
+- These still need a restart: a price that makes a paid model free or a free one paid, any price of a Colony pool, prices billed by other units (images, video, speech), and every other setting. A TEE seller never applies edits while it runs.
+
 ### Metadata v12 rollout
 
 This release announces metadata v12. Buyers supporting only older metadata versions drop v12 sellers from discovery, while updated buyers continue accepting older v10/v11 sellers. Upgrade buyer CLIs and desktop apps before upgrading sellers. Removing capability or unit-billing fields does not downgrade the metadata version; rollback requires running the older seller binary.

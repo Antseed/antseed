@@ -130,7 +130,7 @@ export class PeerAnnouncer {
   }
 
   async announce(): Promise<void> {
-    this._storeSigned(await this._buildSignedMetadata(true));
+    this._storeSigned(this._buildSignedMetadata(await this._onChainReputation()));
 
     const failures = await this._announceTopics();
     if (failures > 0) {
@@ -146,7 +146,12 @@ export class PeerAnnouncer {
    * Useful for high-frequency fields like current provider load.
    */
   async refreshMetadata(): Promise<void> {
-    this._storeSigned(await this._buildSignedMetadata(false));
+    this.refreshMetadataNow();
+  }
+
+  /** `refreshMetadata` in one step. Throws, still serving the last snapshot, when the new one can't be signed. */
+  refreshMetadataNow(): void {
+    this._storeSigned(this._buildSignedMetadata(null));
   }
 
   /** Serve `signed` unless a newer snapshot is already served: an older build never replaces it. */
@@ -312,12 +317,11 @@ export class PeerAnnouncer {
   }
 
   /**
-   * Sign a snapshot of the current metadata. The on-chain reads come first and
-   * the snapshot after them, with nothing awaited in between: providers that
-   * change while the reads are pending (a pool's first worker joins) are in it.
+   * Sign a snapshot of the current metadata. The on-chain reads come before it
+   * and nothing is awaited in it: providers that change while the reads are
+   * pending (a pool's first worker joins) are in it.
    */
-  private async _buildSignedMetadata(includeOnChainReputation = true): Promise<{ seq: number; signed: Map<number, PeerMetadata> }> {
-    const reputation = includeOnChainReputation ? await this._onChainReputation() : null;
+  private _buildSignedMetadata(reputation: { channelCount?: number; ghostCount?: number } | null): { seq: number; signed: Map<number, PeerMetadata> } {
     const seq = ++this._snapshotSeq;
     const providers: ProviderAnnouncement[] = this.config.providers
       .filter((provider) => provider.isAvailable?.() !== false)

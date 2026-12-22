@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Sellers (CLI, `@antseed/node`): a running `antseed seller start` applies token price edits without a restart, whether they are made in the config file, with `antseed seller settings set` or in the dashboard. New prices are announced within seconds. For 10 minutes a request costs the cheaper of the old and the new price, so a cut applies at once and a raise 10 minutes later, on open and new payment channels alike; a restart applies both at once. Price flags and environment variables keep winning, and an edit that can't be applied keeps the current prices and logs why. Turning a paid model free or a free one paid, Colony pool prices, prices billed by other units and every other setting still need a restart, and a TEE seller never applies edits while it runs. SDK sellers can call `AntseedNode.updateProviderPricing()`.
+
 ## 2026-12-23 — CLI 0.1.287, Node 0.2.209
 
 ### Packages

@@ -12,7 +12,7 @@ import { loadOrCreateIdentity } from "./p2p/identity.js";
 import type { PeerId } from "./types/peer.js";
 import type { PeerInfo, PeerVerificationResults } from "./types/peer.js";
 import { peerIdToAddress } from "./types/peer.js";
-import { isPricedProviderService } from "./billing/priced-service.js";
+import { isChargeablePrice, isPricedProviderService } from "./billing/priced-service.js";
 import type {
   SerializedHttpRequest,
   SerializedHttpResponse,
@@ -79,6 +79,7 @@ import { DEFAULT_INBOUND_IDLE_TIMEOUT_MS, FREE_SESSION_IDLE_TIMEOUT_MS, InboundI
 import { MessageType } from "./types/protocol.js";
 import type {
   Provider,
+  ProviderPricing,
   ProviderStreamCallbacks,
 } from "./interfaces/seller-provider.js";
 import type { Router } from "./interfaces/buyer-router.js";
@@ -134,6 +135,7 @@ import { Contract as EthersContract, type AbstractProvider } from "ethers";
 import { SellerPaymentManager, type EndedChannelAuth, type SellerPaymentConfig } from "./payments/seller-payment-manager.js";
 import { IdentityClient } from "./payments/evm/identity-client.js";
 import { SellerRequestHandler, assertSameNameUpstreamsAgree, assertSingleRoutingService } from "./seller-request-handler.js";
+import { ReplacedPrices } from "./billing/replaced-prices.js";
 import { ServicePerformanceTracker } from "./health/service-performance.js";
 import { announcedProviderName, withDefaultServiceApiProtocols } from "./discovery/provider-id.js";
 import {
@@ -712,6 +714,7 @@ export class AntseedNode extends EventEmitter {
   private _buyerHandler: BuyerRequestHandler | null = null;
   /** Seller-side payment manager (initialized when seller has payment config). */
   private _sellerPaymentManager: SellerPaymentManager | null = null;
+  private readonly _replacedPrices = new ReplacedPrices();
   /** This seller's colony pool contract, once a channel of it ended without the pool's close. */
   /** Per pool contract: an ended channel's hold is in the pool it was reserved for. */
   private readonly _colonyPoolClients = new Map<string, ColonyPoolClient>();
@@ -795,6 +798,58 @@ export class AntseedNode extends EventEmitter {
    */
   async refreshSellerMetadata(): Promise<void> {
     await this._announcer?.refreshMetadata();
+  }
+
+  /**
+   * Replace the token prices of registered providers while the seller runs, and
+   * re-sign the metadata buyers read them from. For 10 minutes a request costs
+   * the cheaper of the old and the new price: a cut applies at once, a raise
+   * 10 minutes later. Providers that share a pricing object change together.
+   * Throws, changing nothing, for prices that need a restart or can't be announced.
+   */
+  updateProviderPricing(updates: ReadonlyMap<Provider, ProviderPricing>): void {
+    const next = new Map<ProviderPricing, ProviderPricing>();
+    for (const [provider, pricing] of updates) {
+      if (!this._providers.includes(provider)) throw new Error(`Provider "${provider.name}" is not registered`);
+      next.set(provider.pricing, structuredClone(pricing));
+    }
+    for (const provider of this._providers) {
+      const pricing = next.get(provider.pricing);
+      if (pricing) this._assertPricingCanChange(provider, pricing);
+    }
+    assertSameNameUpstreamsAgree(this._providers.map((provider) => ({
+      name: provider.name,
+      services: provider.services,
+      pricing: next.get(provider.pricing) ?? provider.pricing,
+      serviceApiProtocols: provider.serviceApiProtocols,
+      serviceUnitBillingModels: provider.serviceUnitBillingModels,
+      serviceCapabilities: provider.serviceCapabilities,
+    })));
+    const undo = this._replacedPrices.replace(next);
+    try {
+      this._announcer?.refreshMetadataNow();
+    } catch (err) {
+      undo();
+      throw err;
+    }
+  }
+
+  private _assertPricingCanChange(provider: Provider, pricing: ProviderPricing): void {
+    // Its workers were told the prices at start.
+    if (provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY)) throw new Error(`"${provider.name}" is a Colony pool, which takes new prices only when the seller restarts`);
+    for (const { inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion = 0 } of [pricing.defaults, ...Object.values(pricing.services ?? {})]) {
+      // Announced as float32.
+      if (![inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion].every((rate) => rate >= 0 && Number.isFinite(Math.fround(rate)))) {
+        throw new Error(`Prices of "${provider.name}" must be finite and not negative`);
+      }
+    }
+    // Decided at start: whether the seller needs payments, and which services its free tier covers.
+    const charges = ({ defaults, services }: ProviderPricing, service: string) => isChargeablePrice(services?.[service] ?? defaults);
+    for (const service of provider.services) {
+      if (charges(pricing, service) !== charges(provider.pricing, service)) {
+        throw new Error(`"${service}" changes between free and paid, which needs a seller restart`);
+      }
+    }
   }
 
   /**
@@ -2542,11 +2597,14 @@ export class AntseedNode extends EventEmitter {
           // A colony pool offers only the services its connected workers serve: with none it
           // leaves the snapshot, since its configured protocols alone would still read as offers.
           isAvailable: () => this._advertisingPausedReason === null && !(isColonyPool && p.services.length === 0),
-          pricing: {
-            // Announce every default price, the cached-input one included: a default the seller bills by but does not
-            // announce is a cost buyers cannot see. A cached-input price of 0 is signed as free from metadata v20 on.
-            defaults: { ...p.pricing.defaults },
-            ...(p.pricing.services ? { services: { ...p.pricing.services } } : {}),
+          // Read on every refresh: `updateProviderPricing` changes it while the seller runs.
+          get pricing() {
+            return {
+              // Announce every default price, the cached-input one included: a default the seller bills by but does not
+              // announce is a cost buyers cannot see. A cached-input price of 0 is signed as free from metadata v20 on.
+              defaults: { ...p.pricing.defaults },
+              ...(p.pricing.services ? { services: { ...p.pricing.services } } : {}),
+            };
           },
           };
         }),
@@ -2605,6 +2663,7 @@ export class AntseedNode extends EventEmitter {
       providers: this._providers,
       provers: this._provers,
       sellerPaymentManager: this._sellerPaymentManager,
+      replacedPrices: this._replacedPrices,
       sellerFreeUsageManager: this._sellerFreeUsageManager,
       sellerFreeTierLimiter,
       sellerBuyerLimiter,
