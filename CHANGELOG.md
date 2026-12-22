@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Node: a seller asked to close a channel cooperatively after its in-memory state for that channel was dropped now restores its stored signed SpendingAuth before comparing it with the buyer's, so a lower auth from the buyer can no longer replace the higher signed one in the store and close the channel below what the buyer signed.
+
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 
 ### Packages

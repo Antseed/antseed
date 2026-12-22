@@ -3654,6 +3654,15 @@ export class SellerPaymentManager {
       return reject('no_channel', 'channel was retired while the close request was being processed');
     }
 
+    // Our own auth is what the buyer's is compared with: if memory dropped the
+    // channel while the store kept its signed auth, bring it back first, or a
+    // lower buyer auth would replace it in the store and the close would lose
+    // the difference. An auth cleared for being below the on-chain settled
+    // amount leaves the accepted cumulative in place and stays cleared.
+    if ((this._acceptedCumulative.get(channelId) ?? 0n) === 0n) {
+      this._restorePersistedSpendingAuth(session);
+    }
+
     // Verify the buyer's optional auth before comparing it with our own.
     let buyerAuth: LatestAuth | null;
     try {
