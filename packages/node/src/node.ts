@@ -494,8 +494,11 @@ export interface NodeConfig {
   /**
    * Seller only: keep metering records (requests, receipts, sessions, each
    * naming a buyer) this many days, pruning on start and once a day. Records of
-   * a session that has not ended, or of a buyer whose payment channel is not
-   * settled or closed yet, are kept whatever their age. Unset keeps everything.
+   * a session it is serving, or of a buyer whose payment channel is not
+   * known to have ended, are kept whatever their age. Needs the local payment
+   * channel store (opened for this even when payments are off): if it cannot
+   * be opened, everything is kept and `meteringRetentionActive` is false.
+   * Unset keeps everything.
    */
   meteringRetentionDays?: number;
   /** Optional per-buyer token limits per provider, tighter for buyers new to this seller. */
@@ -676,6 +679,8 @@ export class AntseedNode extends EventEmitter {
   private _nat: NatTraversal | null = null;
   private _metering: MeteringStorage | null = null;
   private _stopMeteringRetention: (() => void) | null = null;
+  /** The channel store opened for retention alone, when payments are off. */
+  private _retentionChannelStore: ChannelStore | null = null;
   private _resourceOwnership: ResourceOwnershipStore | null = null;
   private _blockedBuyers = new Set<string>();
   /** How each service served buyers lately, announced in the seller's metadata. */
@@ -1104,6 +1109,14 @@ export class AntseedNode extends EventEmitter {
 
     this._stopMeteringRetention?.();
     this._stopMeteringRetention = null;
+    if (this._retentionChannelStore) {
+      try {
+        this._retentionChannelStore.close();
+      } catch {
+        // ignore close errors
+      }
+      this._retentionChannelStore = null;
+    }
     if (this._metering) {
       try {
         this._metering.close();
@@ -1230,26 +1243,35 @@ export class AntseedNode extends EventEmitter {
     return filtered;
   }
 
+  /** Whether metering retention (`meteringRetentionDays`) is pruning records in this run. */
+  get meteringRetentionActive(): boolean {
+    return this._stopMeteringRetention !== null;
+  }
+
   /**
    * Prune metering records past `meteringRetentionDays`. Needs the channel
-   * store: without it the node cannot tell which buyers still have an open
-   * channel, so it keeps everything.
+   * store, to tell which buyers may still have an open channel: with payments
+   * off it is opened for this alone (a free-only seller may still hold the
+   * channels of an earlier paid run). If it cannot be opened, everything is kept.
    */
-  private _startMeteringRetention(): void {
+  private _startMeteringRetention(dataDir: string): void {
     const retentionDays = this._config.meteringRetentionDays;
     if (retentionDays === undefined || !(retentionDays > 0) || !this._metering) return;
-    const channelStore = this._channelStore;
+    let channelStore = this._channelStore;
     if (!channelStore) {
-      debugWarn('[Node] Metering retention is set but the payment channel store is unavailable: keeping all metering records');
-      return;
+      try {
+        channelStore = this._retentionChannelStore = new ChannelStore(join(dataDir, "payments"));
+      } catch (err) {
+        debugWarn(`[Node] Metering retention is set but the payment channel store is unavailable (${err instanceof Error ? err.message : err}): keeping all metering records`);
+        return;
+      }
     }
-    const metering = this._metering;
+    const store = channelStore;
     this._stopMeteringRetention = startMeteringRetention({
-      metering,
+      metering: this._metering,
       retentionDays,
-      openChannelBuyers: () => Object.values(CHANNEL_KIND)
-        .flatMap((kind) => channelStore.getActiveChannels(CHANNEL_ROLE.SELLER, kind))
-        .map((channel) => channel.peerId),
+      openChannelBuyers: () => store.getUnresolvedPeerIds(CHANNEL_ROLE.SELLER),
+      liveSessionIds: () => (this._sessionTracker?.getActiveSessions() ?? []).map((session) => session.sessionId),
     });
   }
 
@@ -2470,7 +2492,7 @@ export class AntseedNode extends EventEmitter {
     this._sellerFreeTierLimiter?.setPaidServices(offered.paid);
     this._sellerFreeTierLimiter?.setFreeServices(offered.free);
     await this._initializePayments(dataDir);
-    this._startMeteringRetention();
+    this._startMeteringRetention(dataDir);
     this._warnIfFreeUsageMeteringUnavailable();
     this._initializeFreeTierStakeResolver(identity);
 

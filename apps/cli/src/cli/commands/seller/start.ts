@@ -1184,6 +1184,9 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         if (requestedVerifierIds.length > 0) {
           console.log(chalk.dim(`  Verifiers advertised: ${requestedVerifierIds.join(', ')}`))
         }
+        if (meteringRetentionDays !== undefined && !node.meteringRetentionActive) {
+          console.warn(chalk.yellow('  metering retention is set but not running: the local payment channel store could not be opened, so all metering records are kept'))
+        }
       } catch (err) {
         nodeSpinner.fail(chalk.red(`Failed to start seeding: ${(err as Error).message}`))
         process.exit(1)

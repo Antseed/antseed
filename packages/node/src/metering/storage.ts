@@ -801,34 +801,42 @@ export class MeteringStorage {
 
   /**
    * Retention pruning for a seller: delete metering events, receipts and
-   * sessions older than `timestampMs`, but never those of a session that has
-   * not ended, or of a buyer in `keepBuyerPeerIds` (buyers with a payment
-   * channel that is not settled or closed yet). Receipt verifications go with
-   * their receipts. Free-tier usage is left alone: the free-tier limiter keeps
-   * it to its own windows.
+   * sessions older than `timestampMs`, but never those of a live session (one
+   * in `liveSessionIds`), or of a buyer in `keepBuyerPeerIds` (buyers with a
+   * payment channel not known to have ended). A session left unfinished by an
+   * earlier process (no end time, not live) is pruned like an ended one once
+   * it started before the cutoff and none of its events or receipts are left.
+   * A receipt verification is deleted only if its `verified_at` is older than
+   * the cutoff and its receipt no longer exists. Free-tier usage is left
+   * alone: the free-tier limiter keeps it to its own windows.
    */
-  pruneFinishedOlderThan(timestampMs: number, keepBuyerPeerIds: Iterable<string> = []): {
+  pruneFinishedOlderThan(timestampMs: number, keepBuyerPeerIds: Iterable<string> = [], liveSessionIds: Iterable<string> = []): {
     eventsDeleted: number;
     receiptsDeleted: number;
     verificationsDeleted: number;
     sessionsDeleted: number;
   } {
     const keep = JSON.stringify([...new Set([...keepBuyerPeerIds].map((id) => id.toLowerCase()))]);
+    const live = JSON.stringify([...new Set(liveSessionIds)]);
     const kept = 'lower(buyer_peer_id) IN (SELECT value FROM json_each(@keep))';
-    const openSessions = 'SELECT session_id FROM sessions WHERE ended_at IS NULL';
+    const isLive = 'session_id IN (SELECT value FROM json_each(@live))';
+    const expiredActivity = `timestamp < @cutoff AND NOT ${kept} AND NOT ${isLive}`;
+    const abandoned = `ended_at IS NULL AND started_at < @cutoff AND NOT ${isLive}`
+      + ' AND session_id NOT IN (SELECT session_id FROM metering_events)'
+      + ' AND session_id NOT IN (SELECT session_id FROM usage_receipts)';
     const prune = this.db.transaction(() => {
       const events = this.db.prepare(
-        `DELETE FROM metering_events WHERE timestamp < @cutoff AND NOT ${kept} AND session_id NOT IN (${openSessions})`,
-      ).run({ cutoff: timestampMs, keep });
+        `DELETE FROM metering_events WHERE ${expiredActivity}`,
+      ).run({ cutoff: timestampMs, keep, live });
       const receipts = this.db.prepare(
-        `DELETE FROM usage_receipts WHERE timestamp < @cutoff AND NOT ${kept} AND session_id NOT IN (${openSessions})`,
-      ).run({ cutoff: timestampMs, keep });
+        `DELETE FROM usage_receipts WHERE ${expiredActivity}`,
+      ).run({ cutoff: timestampMs, keep, live });
       const verifications = this.db.prepare(
         'DELETE FROM receipt_verifications WHERE verified_at < @cutoff AND receipt_id NOT IN (SELECT receipt_id FROM usage_receipts)',
       ).run({ cutoff: timestampMs });
       const sessions = this.db.prepare(
-        `DELETE FROM sessions WHERE ended_at IS NOT NULL AND ended_at < @cutoff AND NOT ${kept}`,
-      ).run({ cutoff: timestampMs, keep });
+        `DELETE FROM sessions WHERE NOT ${kept} AND ((ended_at IS NOT NULL AND ended_at < @cutoff) OR (${abandoned}))`,
+      ).run({ cutoff: timestampMs, keep, live });
       return {
         eventsDeleted: events.changes,
         receiptsDeleted: receipts.changes,

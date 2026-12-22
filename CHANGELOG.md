@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
-- Node and CLI seller: `seller.meteringRetentionDays` keeps metering records (requests, receipts and sessions in `metering.db`, each naming the buyer) only this many days, pruned on start and once a day. Records of a session that has not ended, or of a buyer whose payment channel is not settled or closed yet, are kept whatever their age. Unset, nothing changes: records are kept as before. Set it with `antseed config seller set meteringRetentionDays 30`.
+- Node and CLI seller: `seller.meteringRetentionDays` keeps metering records (requests, receipts and sessions in `metering.db`, each naming the buyer) only this many days, pruned on start and once a day. Records of a session the seller is serving, or of a buyer whose payment channel is not known to have ended (a channel whose close attempts ran out counts until a settlement is recorded), are kept whatever their age; a session an earlier run left unfinished is pruned once its records are. It also runs when payments are off, reading the local channel store; if that cannot be opened, nothing is pruned and `antseed seller start` says so. Unset, nothing changes: records are kept as before. Set it with `antseed config seller set meteringRetentionDays 30`.
 
 ### Changed
 

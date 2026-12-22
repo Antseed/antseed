@@ -127,6 +127,7 @@ export class ChannelStore {
     getReceipts: Database.Statement;
     updateReceiptAck: Database.Statement;
     getActiveChannels: Database.Statement;
+    getUnresolvedPeerIds: Database.Statement;
     getActiveChannelsByBuyer: Database.Statement;
     getBuyerPaymentChannelsByStatus: Database.Statement;
     getTotalsByPeerAndBuyer: Database.Statement;
@@ -309,6 +310,9 @@ export class ChannelStore {
       getActiveChannels: this._db.prepare(
         'SELECT * FROM payment_channels WHERE role = ? AND channel_kind = ? AND status = ? ORDER BY created_at DESC',
       ),
+      getUnresolvedPeerIds: this._db.prepare(
+        'SELECT DISTINCT peer_id FROM payment_channels WHERE role = ? AND (status = ? OR (status = ? AND settled_at IS NULL))',
+      ),
       getBuyerPaymentChannelsByStatus: this._db.prepare(
         'SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? AND status = ? AND channel_kind IN (?, ?) ORDER BY created_at DESC',
       ),
@@ -480,6 +484,16 @@ export class ChannelStore {
   getActiveChannels(role: ChannelRole, channelKind: ChannelKind = CHANNEL_KIND.PAID): StoredChannel[] {
     const rows = this._stmts.getActiveChannels.all(role, channelKind, CHANNEL_STATUS.ACTIVE) as ChannelRow[];
     return rows.map(rowToChannel);
+  }
+
+  /**
+   * Peers with a channel of any kind not known to have ended: active, or
+   * timed out without a recorded settlement (its close attempts ran out, and
+   * it may still be open on-chain until a retry closes it).
+   */
+  getUnresolvedPeerIds(role: ChannelRole): string[] {
+    const rows = this._stmts.getUnresolvedPeerIds.all(role, CHANNEL_STATUS.ACTIVE, CHANNEL_STATUS.TIMEOUT) as Array<{ peer_id: string }>;
+    return rows.map((row) => row.peer_id);
   }
 
   getActiveChannelsByBuyer(role: ChannelRole, buyerEvmAddr: string, channelKind: ChannelKind = CHANNEL_KIND.PAID): StoredChannel[] {

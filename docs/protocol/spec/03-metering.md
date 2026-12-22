@@ -359,7 +359,7 @@ Indices:
 
 `pruneOlderThan(timestampMs)` deletes data from all four tables where the relevant timestamp column is older than the given value. Returns counts of deleted rows per table.
 
-`pruneFinishedOlderThan(timestampMs, keepBuyerPeerIds)` is the seller's retention pruning (`seller.meteringRetentionDays`, run on start and once a day). It deletes events, receipts and sessions older than the given value, except those of a session that has not ended (`ended_at` is null) and those of the buyers in `keepBuyerPeerIds`, the buyers with a payment channel that is not settled or closed yet. Receipt verifications are deleted with their receipts. Free-tier usage tables are not touched.
+`pruneFinishedOlderThan(timestampMs, keepBuyerPeerIds, liveSessionIds)` is the seller's retention pruning (`seller.meteringRetentionDays`, run on start and once a day). It deletes events, receipts and sessions older than the given value, except those of a live session (`liveSessionIds`, the sessions the running seller is serving) and those of the buyers in `keepBuyerPeerIds`, the buyers with a payment channel not known to have ended (active, or timed out with no settlement recorded). A session left unfinished by an earlier process (`ended_at` is null, not live) is deleted once it started before the cutoff and none of its events or receipts remain. A receipt verification is deleted only if its `verified_at` is older than the cutoff and its receipt no longer exists. Free-tier usage tables are not touched.
 
 ---
 

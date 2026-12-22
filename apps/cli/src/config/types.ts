@@ -320,8 +320,9 @@ export interface SellerCLIConfig {
   inboundIdleTimeoutMs?: number;
   /**
    * Keep metering records (requests, receipts and sessions, each naming the buyer) this many
-   * days, pruned on start and once a day. A session that has not ended, or a buyer whose payment
-   * channel is not settled or closed yet, keeps its records whatever their age. Unset: kept forever.
+   * days, pruned on start and once a day. A session the seller is serving, or a buyer whose payment
+   * channel is not known to have ended, keeps its records whatever their age. Needs the local payment
+   * channel store; if it cannot be opened, nothing is pruned and the seller says so. Unset: kept forever.
    */
   meteringRetentionDays?: number;
   /**
