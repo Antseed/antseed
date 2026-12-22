@@ -413,7 +413,7 @@ export class SellerRequestHandler {
       // Codex CLI (which appends `?client_version=…`) hit the local fast path.
       const pathOnly = request.path.split('?')[0] ?? request.path;
       if (request.method === 'GET' && (pathOnly === '/v1/models' || pathOnly.startsWith('/v1/models/'))) {
-        const modelsResponse = this._handleModelsRequest(request);
+        const modelsResponse = this._handleModelsRequest(request, conn);
         mux.sendProxyResponse(modelsResponse);
         return;
       }
@@ -1865,8 +1865,8 @@ export class SellerRequestHandler {
     }
   }
 
-  private _handleModelsRequest(request: SerializedHttpRequest): SerializedHttpResponse {
-    const allServices = this._deps.providers.flatMap((p) => p.services);
+  private _handleModelsRequest(request: SerializedHttpRequest, conn: PeerConnection): SerializedHttpResponse {
+    const allServices = this._deps.providers.flatMap((p) => p.services.filter((service) => !hasExtendedTokenPricing(p.pricing.services?.[service]) || conn.hasRemoteCapability(CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1)));
     const now = Math.floor(Date.now() / 1000);
 
     // GET /v1/models/:id — single model lookup

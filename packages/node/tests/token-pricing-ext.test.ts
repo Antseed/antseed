@@ -120,6 +120,16 @@ async function serve(p: Provider, capabilities: string[], channelId = '0x' + 'ab
   };
 }
 
+async function getModels(p: Provider, path: string, capabilities: string[]) {
+  const handler = new SellerRequestHandler({
+    identity: SELLER, providers: [p], sellerPaymentManager: null, sessionTracker: null, channelsClient: null, announcer: null, emit: () => false,
+  });
+  const conn = { send: vi.fn(), hasRemoteCapability: (capability: string) => capabilities.includes(capability) };
+  const { mux } = handler.handleConnection(conn as never, '22'.repeat(20), {} as never, new VerificationMux(conn as never));
+  await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({ requestId: 'req-1', method: 'GET', path, headers: {}, body: new Uint8Array(0) }) });
+  return decodeHttpResponse(decodeFrame(conn.send.mock.calls[0]![0])!.message.payload);
+}
+
 describe('cache-write prices and context tiers between a seller and a buyer', () => {
   let tempDir: string;
   let store: ChannelStore;
@@ -219,6 +229,15 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     });
   }
 
+  it('bills half a base unit up, and the buyer prices and signs the same', async () => {
+    // Exactly 984.5 base units, which is 984.4999999999999 after a round trip through USD.
+    const pricing: ServiceTokenPricing = { inputUsdPerMillion: 0.6, outputUsdPerMillion: 2.5, cacheWriteUsdPerMillion: 0.75 };
+    await openChannel(pricing);
+    const served = await serve(provider(pricing, anthropicStream({ input_tokens: 5, cache_creation_input_tokens: 1_302 }, 2)), [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId);
+    expect(served.spent).toBe(985n);
+    expect(await settle(pricing, served)).toEqual({ owed: 985n, verified: 985n, signed: 985n });
+  });
+
   it('keeps the counts an older buyer reads in the bill, with the cache writes beside them', async () => {
     const { needAuth } = await serve(provider(FLAT, anthropicStream({ input_tokens: 100, cache_read_input_tokens: 50, cache_creation_input_tokens: 30 }, 10)), []);
     expect(needAuth).toMatchObject({ inputTokens: '180', freshInputTokens: '130', cachedInputTokens: '50', cacheWriteInputTokens: '30', outputTokens: '10' });
@@ -278,6 +297,15 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
       expect(spent).toBe(0n);
     });
   }
+
+  it('lists a service with such prices only to a buyer that can use it', async () => {
+    for (const [capabilities, listed] of [[[], []], [[CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], [SERVICE]]] as const) {
+      const list = await getModels(provider(WRITES, []), '/v1/models', [...capabilities]);
+      expect(JSON.parse(Buffer.from(list.body).toString()).data.map((model: { id: string }) => model.id)).toEqual(listed);
+      expect((await getModels(provider(WRITES, []), `/v1/models/${SERVICE}`, [...capabilities])).statusCode).toBe(listed.length ? 200 : 404);
+    }
+    expect((await getModels(provider(FLAT, []), `/v1/models/${SERVICE}`, [])).statusCode).toBe(200);
+  });
 
   it('serves an older buyer a flat-priced service', async () => {
     const { response, spent } = await serve(provider(FLAT, anthropicStream({ input_tokens: 100 }, 10)), []);

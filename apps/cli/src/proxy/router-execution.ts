@@ -87,13 +87,7 @@ export function eligibleRouterCandidates(
     : rawOffers
   // As in automatic routing, a missing cached-input price lowers a seller's effective reputation
   // only when some seller of the same request does advertise one.
-  const routedByService = new Map<string, ReturnType<typeof overrideRoutedModelInBody>>()
-  const routedFor = (serviceId: string) => {
-    const routed = routedByService.get(serviceId) ?? overrideRoutedModelInBody(request.body, request.headers, serviceId)
-    routedByService.set(serviceId, routed)
-    return routed
-  }
-  const pricesOf = requestPricer((serviceId) => routedFor(serviceId).body)
+  const pricesOf = requestPricer((serviceId) => overrideRoutedModelInBody(request.body, request.headers, serviceId).body)
   const preferCachedPricing = offers.some(offer => offer.type === 'text' && pricesOf(offer).cachedInputUsdPerMillion !== undefined)
   for (const offer of offers) {
     // Keep only available, priced text services compatible with the request and required parameters.
@@ -109,11 +103,11 @@ export function eligibleRouterCandidates(
       ? narrowOfferToFreeProtocols(peer, selectedRaw)
       : selectedRaw
     if (!selectedOffer || !hasTokenPrices(selectedOffer)) continue
-    const rewritten = routedFor(plan.serviceId)
+    const rewritten = overrideRoutedModelInBody(request.body, request.headers, plan.serviceId)
     // Check peer policy against the model/provider we would actually send, not the automatic alias.
     const policyRequest = withProviderHeader({ ...request, body: rewritten.body, headers: rewritten.headers }, offer.provider)
     if (!allowsPeer(policyRequest, peer)) continue
-    const prices = pricesOf(selectedOffer)
+    const prices = pricesOf(selectedOffer, rewritten.body)
     const candidate = {
       peer, peerId: peer.peerId, provider: offer.provider, serviceId: plan.serviceId,
       inputUsdPerMillion: prices.inputUsdPerMillion, outputUsdPerMillion: prices.outputUsdPerMillion,

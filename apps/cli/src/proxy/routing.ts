@@ -237,7 +237,8 @@ export function findExactAdvertisedServiceOffer(
     only: (offerProvider, advertisedService) => offerProvider.toLowerCase() === wantedProvider
       && advertisedService.trim().toLowerCase() === wantedService,
   })
-  return offers[0] ?? null
+  // Two services can differ only in case: the exact one is sent and billed.
+  return offers.find((offer) => offer.serviceId === serviceId) ?? offers[0] ?? null
 }
 
 /**

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
 import { DEFAULT_MODEL_ROUTING_PREFERENCES, type PeerInfo, type SerializedHttpRequest } from '@antseed/node'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { RouterCannotRankError } from '@antseed/router-core'
@@ -394,4 +396,26 @@ test('the cached-input penalty follows the prices of the tier a request reaches'
   assert.deepEqual(allowed(long, [always, longOnly, shortOnly]), ['b', 'c'])
   // Nobody discounts cache hits at this length, so nobody is marked down.
   assert.deepEqual(allowed(long, [shortOnly, never]), ['d', 'e'])
+})
+
+test('candidates are collected without keeping a copy of the request for every service', () => {
+  setFlagsFromString('--expose-gc')
+  const collectGarbage = runInNewContext('gc') as () => void
+  const ids = Array.from({ length: 24 }, (_, i) => `model-${i}`)
+  const price = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+  const seller = {
+    ...peer,
+    providerPricing: { openai: { defaults: price, services: Object.fromEntries(ids.map((id) => [id, price])) } },
+    providerServiceApiProtocols: { openai: { services: Object.fromEntries(ids.map((id) => [id, ['openai-chat-completions']])) } },
+  } as unknown as PeerInfo
+  const large = { ...request, body: Buffer.from(JSON.stringify({ model: 'antseed', messages: [{ role: 'user', content: 'x'.repeat(1024 * 1024) }] })) }
+  const held: number[] = []
+  const found = eligibleRouterCandidates(large, [seller], [], null, () => {
+    collectGarbage()
+    held.push(process.memoryUsage().arrayBuffers)
+    return true
+  })
+  assert.equal(found.length, ids.length)
+  const grownMiB = (held.at(-1)! - held[0]!) / 1024 / 1024
+  assert.ok(grownMiB < 4, `holds ${grownMiB.toFixed(1)} MiB more after ${ids.length} services`)
 })

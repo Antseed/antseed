@@ -84,30 +84,37 @@ export function estimateTokensFromText(text: string): number {
 }
 
 /**
- * What these tokens cost in USD, before rounding to USDC base units: the one
- * place token prices are applied. Fresh and cached input are independent
- * counts (never overlapping), and cacheWriteInputTokens is the part of the
- * fresh ones the upstream wrote to its cache. All input together picks the
- * context tier, whose prices then apply to every token.
+ * What these tokens cost in USDC base units, before rounding (a price per
+ * million tokens is base units per token): the one place token prices are
+ * applied. Fresh and cached input are independent counts (never overlapping),
+ * and cacheWriteInputTokens is the part of the fresh ones the upstream wrote
+ * to its cache. All input together picks the context tier, whose prices then
+ * apply to every token.
  */
-export function computeCostUsd(
+function costBaseUnits(
   freshInputTokens: number,
   outputTokens: number,
   pricing: ServicePricing,
   cachedInputTokens = 0,
   cacheWriteInputTokens = 0,
-): number {
+): { baseUnits: number; hasWritePrice: boolean } {
   const level = selectPricingLevel(pricing, freshInputTokens + cachedInputTokens);
   const writePrice = level.cacheWriteUsdPerMillion ?? level.inputUsdPerMillion;
+  const hasWritePrice = writePrice !== level.inputUsdPerMillion;
   // At one price they are not split, which could round the sum differently.
-  const writes = writePrice === level.inputUsdPerMillion ? 0 : Math.max(0, Math.min(cacheWriteInputTokens, freshInputTokens));
+  const writes = hasWritePrice ? Math.max(0, Math.min(cacheWriteInputTokens, freshInputTokens)) : 0;
   const freshCost = (freshInputTokens - writes) * level.inputUsdPerMillion + writes * writePrice;
   const cachedCost = cachedInputTokens * (level.cachedInputUsdPerMillion ?? level.inputUsdPerMillion);
   const outputCost = outputTokens * level.outputUsdPerMillion;
-  return (freshCost + cachedCost + outputCost) / 1_000_000;
+  return { baseUnits: freshCost + cachedCost + outputCost, hasWritePrice };
 }
 
-/** computeCostUsd in USDC base units (6 decimals): what a request is billed. */
+/** What these tokens cost in USD, before rounding: for display. */
+export function computeCostUsd(...tokens: Parameters<typeof costBaseUnits>): number {
+  return costBaseUnits(...tokens).baseUnits / 1_000_000;
+}
+
+/** What a request is billed, in USDC base units (6 decimals). */
 export function computeCostUsdc(
   freshInputTokens: number,
   outputTokens: number,
@@ -115,8 +122,9 @@ export function computeCostUsdc(
   cachedInputTokens = 0,
   cacheWriteInputTokens = 0,
 ): bigint {
-  const costUsd = computeCostUsd(freshInputTokens, outputTokens, pricing, cachedInputTokens, cacheWriteInputTokens);
-  return BigInt(Math.max(0, Math.round(costUsd * 1_000_000)));
+  const { baseUnits, hasWritePrice } = costBaseUnits(freshInputTokens, outputTokens, pricing, cachedInputTokens, cacheWriteInputTokens);
+  // Without a cache-write price the sum goes through USD, as older peers bill it: that can round half a unit down.
+  return BigInt(Math.max(0, Math.round(hasWritePrice ? baseUnits : (baseUnits / 1_000_000) * 1_000_000)));
 }
 
 /** An estimated prompt can come out this many times larger once the upstream counts it. */

@@ -5959,6 +5959,8 @@ export class BuyerProxy {
       }))
     }
     const pinnedRequest = pinnedServiceId ? withRoutedModel(serializedReq, pinnedServiceId) : serializedReq
+    // Price policy against the provider this route sends through, not the router's own pick.
+    const pinnedPolicyRequest = selectedPlan ? withProviderHeader(pinnedRequest, selectedPlan.provider) : pinnedRequest
     // A hard pin cannot escape the gateway's policy: an excluded seller is
     // refused rather than silently swapped for another. Only the gateway
     // policy and the buyer's hard limits judge a pin, never the buyer's
@@ -5976,7 +5978,6 @@ export class BuyerProxy {
       })
       const reasons = pinnedPeerExclusionReasons(requestPolicy, facts, requestedService)
       if (freeOnly && selectedPlan) {
-        const pinnedPolicyRequest = withProviderHeader(pinnedRequest, selectedPlan.provider)
         const nativeBillingReason = this._nativeBillingExclusion(selectedPeer, pinnedPolicyRequest, selectedPlan.selection?.requiresTransform === true)
         if (nativeBillingReason) reasons.push(nativeBillingReason)
       }
@@ -5992,11 +5993,8 @@ export class BuyerProxy {
         }))
       }
     }
-    const pinnedCapRejection = this._maxPricingRejection(
-      selectedPlan ? withProviderHeader(pinnedRequest, selectedPlan.provider) : pinnedRequest,
-      selectedPeer,
-    )
-    if (pinnedCapRejection || !peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer)) {
+    const pinnedCapRejection = this._maxPricingRejection(pinnedPolicyRequest, selectedPeer)
+    if (pinnedCapRejection || !peerAllowedByPolicy(policyRouter, pinnedPolicyRequest, selectedPeer)) {
       log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy${pinnedCapRejection ? ` (${pinnedCapRejection})` : ''}`)
       return dispatchFailure(502, { 'content-type': 'text/plain' },
         `Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is outside your buyer routing policy. `
