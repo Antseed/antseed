@@ -1286,7 +1286,7 @@ export class AntseedNode extends EventEmitter {
       if (!this._started) {
         return;
       }
-      const enriched = peersToEnrich.filter((peer) => typeof peer.onChainStatsFetchedAt === "number");
+      const enriched = peersToEnrich.filter((peer) => typeof peer.onChainStatsFetchedAt === "number" || peer.trust);
       if (enriched.length === 0) {
         return;
       }
@@ -1401,9 +1401,9 @@ export class AntseedNode extends EventEmitter {
       });
       peer.verificationResults = results;
       // Until the chain read answers, identity points alone would score the seller too low.
-      if (!this._trustSignalsClient || peer.onChainStatsFetchedAt !== undefined || this._onChainStatsCache.get(peer.peerId)?.signals === null) {
-        applyTrust(peer);
-      }
+      const cached = this._onChainStatsCache.get(peer.peerId);
+      const unregistered = cached?.signals === null && cached.sellerContract === sellerContractOf(peer);
+      if (!this._trustSignalsClient || peer.onChainStatsFetchedAt !== undefined || unregistered) applyTrust(peer);
       return peer;
     } catch (err) {
       debugWarn(`[Node] External verification failed for ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);

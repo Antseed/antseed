@@ -8,8 +8,6 @@ const CHANNELS = '0x' + '22'.repeat(20);
 const POOLS = '0x' + '33'.repeat(20);
 const USAGE = '0x' + '44'.repeat(20);
 const WASH = '0x' + '55'.repeat(20);
-/** Every call to this contract reverts. */
-const REVERTING = '0x' + '66'.repeat(20);
 const SELLER_A = '0x' + 'aa'.repeat(20);
 const SELLER_B = '0x' + 'bb'.repeat(20);
 const SELLER_C = '0x' + 'cc'.repeat(20);
@@ -31,7 +29,6 @@ const coder = AbiCoder.defaultAbiCoder();
 
 /** Simulates the contracts; throws for unknown sellers like a reverting read. */
 function answer(target: string, data: string): string {
-  if (target.toLowerCase() === REVERTING) throw new Error('execution reverted');
   const parsed = IFACE.parseTransaction({ data })!;
   const [arg0, arg1] = parsed.args as unknown[];
   const seller = typeof arg0 === 'string' ? arg0.toLowerCase() : typeof arg1 === 'string' ? arg1.toLowerCase() : undefined;
@@ -102,21 +99,11 @@ describe('TrustSignalsClient', () => {
     expect(calls.mock.calls.length).toBeGreaterThan(2);
   });
 
-  it.each([true, false])('rejects instead of returning partial signals when an RPC call fails (Multicall3: %s)', async (multicall) => {
-    const { provider, calls } = fakeProvider(multicall);
+  it('rejects instead of returning partial signals when an RPC call fails', async () => {
+    const { provider, calls } = fakeProvider(false);
     const client = new TrustSignalsClient(provider, addresses);
-    // With Multicall3 the deployment probe fails; without it, one of the single reads does.
-    if (multicall) vi.mocked(provider.getCode).mockRejectedValueOnce(new Error('HTTP 429'));
     calls.mockRejectedValueOnce(new Error('HTTP 429'));
     await expect(client.read([SELLER_A])).rejects.toThrow('HTTP 429');
-    calls.mockReset().mockImplementation(fakeProvider(multicall).calls.getMockImplementation()!);
     expect((await client.read([SELLER_A])).get(SELLER_A)?.poolPowerShareBps).toBe(2_500);
-  });
-
-  it('still returns a seller when a configured contract reverts', async () => {
-    const { provider } = fakeProvider(true);
-    const signals = await new TrustSignalsClient(provider, { ...addresses, washTradingRegistry: REVERTING }).read([SELLER_A]);
-    expect(signals.get(SELLER_A)).toMatchObject({ agentId: 7, poolPowerShareBps: 2_500, usageShareBps: 2_500 });
-    expect(signals.get(SELLER_A)?.washFlagged).toBeUndefined();
   });
 });

@@ -41,9 +41,7 @@ export async function multicallRead(
   }
   const multicall = new Contract(options.address ?? MULTICALL3_ADDRESS, MULTICALL3_ABI, provider);
   const results: Array<unknown[] | null> = new Array(requests.length).fill(null);
-  const code = options.assumeDeployed === undefined
-    ? await provider.getCode(options.address ?? MULTICALL3_ADDRESS, options.blockTag)
-    : options.assumeDeployed ? '0x1' : '0x';
+  const deployed = options.assumeDeployed ?? await provider.getCode(options.address ?? MULTICALL3_ADDRESS, options.blockTag) !== '0x';
   let stopped = false;
   const parallel = async (offsets: number[], read: (offset: number) => Promise<void>): Promise<void> => {
     await Promise.all(Array.from({ length: Math.min(concurrency, offsets.length) }, async () => {
@@ -57,7 +55,7 @@ export async function multicallRead(
       }
     }));
   };
-  if (code === '0x') {
+  if (!deployed) {
     await parallel(requests.map((_, index) => index), async (index) => {
       const request = requests[index]!;
       let data: string;

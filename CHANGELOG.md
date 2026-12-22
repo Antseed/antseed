@@ -12,7 +12,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Node: a seller no longer gets a wrong, low trust score when chain RPC reads fail or only some of them succeed. The buyer keeps the seller's last complete score, or leaves the seller unscored, and reads again on the next refresh.
+- Node: failed chain RPC calls no longer replace a seller's trust score with one built from incomplete chain data. When chain reads are configured, a newly verified identity is scored only once the chain has answered for that seller.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 
