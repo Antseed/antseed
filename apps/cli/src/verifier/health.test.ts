@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
 import { serviceHash } from '@antseed/node/payments'
+import { checkVerifier } from '../gateway/alerts/verifier.js'
 import { acquirePidFileLock, LockHeldError } from './atomic-files.js'
 import { readVerifierStatus, writeVerifierRunManifest, writeVerifierStatus, type VerifierRunManifestV1, type VerifierStatusV1 } from './audit-artifacts.js'
 import {
@@ -369,6 +370,10 @@ test('a submit with no run to send clears only an RPC error: any other failure s
   assert.deepEqual([(await submit()).kind, (await submit()).consecutiveStuckTicks], ['stuck_tx', 1])
   await recordSubmitHealth(dir, { errors: [new ChainUnreadableError('x')] })
   await recordSubmitHealth(dir, idle)
+  assert.deepEqual([(await submit()).ok, (await submit()).pendingTxCount], [false, 1], 'also with an RPC error after it')
+  await recordSubmitHealth(dir, { errors: [], sent: true })
+  await recordSubmitHealth(dir, { errors: [new ChainUnreadableError('x')] })
+  await recordSubmitHealth(dir, idle)
   assert.deepEqual([(await submit()).ok, (await submit()).consecutiveRpcErrors], [true, 0])
 })
 
@@ -494,6 +499,14 @@ test('gas_out stays active across unrelated errors until a fresh top-up or succe
   await recordSubmitHealth(dir, { errors: [outOfGas], auditorAddress: '0xb' }, 700)
   await recordSubmitHealth(dir, { errors: [], auditorAddress: '0xb', ethBalanceWei: 5_000_000_000_000_000n, idle: true }, 800)
   assert.deepEqual([(await submit()).kind, (await submit()).gasOut], ['gas_out', { at: 700, balanceWei: null }])
+
+  // Nor is an older, lower reading of the same signer the balance at the failure.
+  await recordSubmitHealth(dir, { errors: [], auditorAddress: '0xc', ethBalanceWei: 2_000_000_000_000_000n, sent: true }, 900)
+  await recordSubmitHealth(dir, { errors: [outOfGas], auditorAddress: '0xc' }, 1_000)
+  await recordSubmitHealth(dir, { errors: [], auditorAddress: '0xc', ethBalanceWei: 5_000_000_000_000_000n, idle: true }, 1_100)
+  const { recovered } = checkVerifier({ health: (await readVerifierHealth(dir))!, watchAlive: true }, 1_100)
+  assert.ok(!recovered.some((entry) => entry.type === 'verifier.gas_ok'))
+  assert.equal((await submit()).kind, 'gas_out')
 })
 
 test('minConfirmationDeadlineSeconds picks the soonest target deadline matching the configured service, or null', () => {

@@ -776,7 +776,7 @@ export function shouldRecordSubmitHealth(input: {
 }
 
 /**
- * When a previous submit left `stuck_tx` open and this one has nothing to send (no completed run yet, or only held
+ * When a previous submit left a transaction stuck (also with an RPC error since) and this one has nothing to send (no completed run yet, or only held
  * results), recheck that wallet's pending nonce read-only so the incident clears once the transaction mines or drops.
  */
 export async function recheckStuckSubmitOnIdle(input: {
@@ -790,7 +790,7 @@ export async function recheckStuckSubmitOnIdle(input: {
   readBuyerAddress?: (dataDir: string, name: string) => Promise<string | null>
 }): Promise<void> {
   const previous = input.health?.submit
-  if (previous?.kind !== 'stuck_tx') return
+  if (!previous?.pendingTxCount || (previous.kind !== 'stuck_tx' && previous.kind !== 'rpc_error')) return
   input.report.idle = true
   const readKeystore = input.readKeystoreAddress ?? keystoreAddress
   const readBuyer = input.readBuyerAddress ?? buyerIdentityAddress

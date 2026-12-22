@@ -538,7 +538,7 @@ function nextSubmitGasState(
     && previousGasOut?.balanceWei != null && /^\d+$/.test(previousGasOut.balanceWei) && freshWei > BigInt(previousGasOut.balanceWei)
   const gasOutCleared = (kind === 'ok' && report.sent === true) || toppedUpPastGasOut
   const gasOut = kind === 'gas_out'
-    ? { at: now, balanceWei: ethBalanceWei }
+    ? { at: now, balanceWei: freshWei?.toString() ?? null }
     : !gasOutCleared
       ? previousGasOut
       : null
@@ -566,13 +566,15 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
       && report.epoch !== undefined && lostEpochNoticeExpired(lost.epoch, report.epoch.epoch)
     const settled = !report.unsentPreviousEpoch && lost !== null && kind === 'ok' && (report.sent === true || report.epochOnChain === true)
     const gas = nextSubmitGasState(previous, report, kind, now)
-    const stands = report.idle === true && kind === 'ok' && !previous.ok && previous.kind !== 'rpc_error'
-      && !(previous.kind === 'stuck_tx' && report.stuckCleared === true)
-      && !(previous.kind === 'gas_out' && gas.gasOut === null)
-      && !(previous.kind === 'failed' && report.epochOnChain === true)
+    // An RPC error hides no open failure.
+    const stands = (kind === 'rpc_error' && previous.kind === 'failed')
+      || (report.idle === true && kind === 'ok' && !previous.ok && (previous.kind !== 'rpc_error' || previous.pendingTxCount > 0)
+        && report.stuckCleared !== true
+        && !(previous.kind === 'gas_out' && gas.gasOut === null)
+        && !(previous.kind === 'failed' && report.epochOnChain === true))
     // Neither a submit with nothing to send nor an RPC error proves that sending works again.
     const endedUnproven = (kind === 'rpc_error' || (kind === 'ok' && report.idle === true && report.stuckCleared !== true))
-      && (previous.endedUnproven === true || previous.kind === 'failed' || previous.kind === 'stuck_tx')
+      && (previous.endedUnproven === true || previous.kind === 'failed')
     return {
       ...(report.epoch ? {
         epoch: epochHealth(current.epoch, {
@@ -591,7 +593,8 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
           kind,
           consecutiveStuckTicks: kind === 'stuck_tx' ? previous.consecutiveStuckTicks + 1 : 0,
           consecutiveRpcErrors: kind === 'rpc_error' ? previous.consecutiveRpcErrors + 1 : 0,
-          pendingTxCount: report.pendingTxCount ?? (kind === 'stuck_tx' ? 1 : 0),
+          // Kept across an RPC error, so the next submit with nothing to send still checks the stuck transaction.
+          pendingTxCount: report.pendingTxCount ?? (kind === 'stuck_tx' ? 1 : kind === 'rpc_error' ? previous.pendingTxCount : 0),
           message: kind === 'ok' ? null : kind === 'stuck_tx' ? STUCK_MESSAGE : worst ? healthMessage(worst.error) : null,
           ...(endedUnproven ? { endedUnproven: true as const } : {}),
         }),

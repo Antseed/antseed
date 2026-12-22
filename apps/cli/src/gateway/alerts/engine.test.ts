@@ -4,8 +4,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
 import {
-  ChainUnreadableError, epochHealth, readVerifierHealth, recordDepositSufficient, recordRunHealth, recordSubmitHealth, updateVerifierHealth, type VerifierHealthV1,
+  ChainUnreadableError, epochHealth, readVerifierHealth, recordDepositSufficient, recordRunHealth, recordSubmitHealth, updateVerifierHealth, type SubmitReport, type VerifierHealthV1,
 } from '../../verifier/health.js'
+import { recheckStuckSubmitOnIdle } from '../../cli/commands/verifier/submit.js'
 import { PreRunError } from '../../verifier/pre-run-checks.js'
 import type { SpendFeedState } from '../spend-feed.js'
 import { GatewayStore, type AlertDestinationRecord, type AlertEventGroup } from '../store.js'
@@ -728,6 +729,46 @@ test('verifier: a gateway that starts during the scan that finds a turn passed s
   assert.equal(store.getAlertIncident(workspaceId(), 'verifier.deadline_risk:7'), null)
 })
 
+test('verifier: a stuck transaction stays open across an RPC error until none is pending', async () => {
+  const stuck = { errors: [], auditorAddress: '0x00000000000000000000000000000000000000Aa', pendingTxCount: 1 }
+  alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
+  destination(['verifier'])
+  const tick = async () => {
+    sent = []; await alerts.tick(); await settle()
+    return [types(), store.getAlertIncident(workspaceId(), 'verifier.submit_failed') !== null]
+  }
+  const rpcError = () => recordSubmitHealth(dir, { errors: [new ChainUnreadableError('no chain')] }, now)
+  const idle = async (pending: number | null) => {
+    const report: SubmitReport = { errors: [], idle: true, epochOnChain: true }
+    await recheckStuckSubmitOnIdle({ health: await readVerifierHealth(dir), report, config: undefined, dataDir: dir, checkPending: async () => pending })
+    await recordSubmitHealth(dir, report, now)
+  }
+
+  // Seen stuck only once before the RPC error, it is still checked, and alerts when seen again.
+  await recordSubmitHealth(dir, stuck, now)
+  await rpcError()
+  await idle(1)
+  assert.deepEqual(await tick(), [[], false])
+  await idle(1)
+  assert.deepEqual(await tick(), [['verifier.submit_failed'], true])
+  await rpcError()
+  assert.deepEqual(await tick(), [[], true])
+  await idle(null)
+  assert.deepEqual(await tick(), [[], true], 'the nonce could not be read')
+  await idle(1)
+  assert.deepEqual(await tick(), [[], true], 'still pending')
+  await rpcError()
+  await rpcError()
+  await idle(0)
+  assert.deepEqual(await tick(), [['verifier.submit_ok'], false])
+
+  // An RPC outage right after the first sighting is alerted itself.
+  await recordSubmitHealth(dir, stuck, now)
+  await rpcError()
+  await rpcError()
+  assert.deepEqual(await tick(), [['verifier.submit_failed'], true])
+})
+
 test('verifier: a submit failure whose results are on-chain by now closes without a recovery', async () => {
   const failed = { errors: [new Error('PINATA_JWT is required')] }
   const idle = { errors: [], idle: true }
@@ -745,15 +786,18 @@ test('verifier: a submit failure whose results are on-chain by now closes withou
   await recordSubmitHealth(dir, idle, now)
   assert.deepEqual([await tick(), open()], [[], false])
 
-  // An RPC error in between is no proof that the failure or the stuck transaction before it is over.
-  for (const before of [failed, { errors: [], pendingTxCount: 1 }]) {
-    await recordSubmitHealth(dir, before, now)
-    await recordSubmitHealth(dir, before, now)
-    assert.deepEqual(await tick(), ['verifier.submit_failed'])
-    await recordSubmitHealth(dir, { errors: [new ChainUnreadableError('no chain')] }, now)
-    await recordSubmitHealth(dir, idle, now)
-    assert.deepEqual(await tick(), [])
+  // RPC errors in between neither hide the failure nor end it.
+  const rpcError = { errors: [new ChainUnreadableError('no chain')] }
+  await recordSubmitHealth(dir, failed, now)
+  assert.deepEqual(await tick(), ['verifier.submit_failed'])
+  for (const report of [rpcError, rpcError, idle]) {
+    await recordSubmitHealth(dir, report, now)
+    assert.deepEqual([await tick(), open()], [[], true])
+    assert.deepEqual((await alerts.verifierSummary())!.issues.map((issue) => issue.code), ['verifier.submit_failed'])
   }
+  // Nor does one after the quiet end, before the gateway looks, turn it into a recovery.
+  for (const report of [{ ...idle, epochOnChain: true }, rpcError, idle]) await recordSubmitHealth(dir, report, now)
+  assert.deepEqual([await tick(), open()], [[], false])
 
   await recordSubmitHealth(dir, failed, now)
   assert.deepEqual(await tick(), ['verifier.submit_failed'])
