@@ -190,7 +190,7 @@ function wireSellerConnection(conn: InstanceType<typeof ConnectionManager>['prot
 }
 
 beforeAll(async () => {
-  manager = await ConnectionManager.init();
+  manager = await ConnectionManager.init(undefined, { allowPrivateAddresses: true });
   manager.setLocalIdentity({ peerId: toPeerId(sellerPeerId), wallet: sellerWallet as any });
   manager.on('connection', (conn: any) => wireSellerConnection(conn));
   await manager.startListening({ peerId: toPeerId(sellerPeerId), port: 0, host: '127.0.0.1' });
