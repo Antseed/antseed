@@ -623,7 +623,7 @@ describe('SSRF address guard integration', () => {
     expect(eaiAgainLookup).toHaveBeenCalledTimes(1);
   });
 
-  it('reuses a live outbound connection without resolving DNS again when DNS fails transiently', async () => {
+  it('reuses a live outbound connection for an unchanged endpoint and rejects a blocked override before closing it', async () => {
     let activeConn: PeerConnection | undefined;
     const createConnection = vi.fn((config: { remotePeerId: PeerId; isInitiator: boolean }) => {
       const conn = new PeerConnection(config);
@@ -637,12 +637,6 @@ describe('SSRF address guard integration', () => {
       createConnection,
     } as unknown as ConnectionManager;
 
-    let dnsDown = false;
-    const lookupFn = vi.fn(async () => {
-      if (dnsDown) throw Object.assign(new Error('getaddrinfo ENOTFOUND seller.example.com'), { code: 'ENOTFOUND' });
-      return [{ address: '198.51.100.20', family: 4 }];
-    });
-
     const peer: PeerInfo = {
       peerId: sellerIdentity.peerId,
       lastSeen: Date.now(),
@@ -651,28 +645,31 @@ describe('SSRF address guard integration', () => {
     };
     const caps = new Map<PeerId, Set<string>>();
 
-    const first = await getOrOpenOutboundConnection(fakeManager, peer, caps, () => {}, { lookupFn });
-    expect(lookupFn).toHaveBeenCalledTimes(1);
+    const first = await getOrOpenOutboundConnection(fakeManager, peer, caps, () => {});
     expect(createConnection).toHaveBeenCalledTimes(1);
 
-    // DNS now fails transiently; reusing the unchanged open connection must not call DNS.
-    dnsDown = true;
-    const reused = await getOrOpenOutboundConnection(fakeManager, peer, caps, () => {}, { lookupFn });
+    // Reusing the unchanged open connection does not dial again.
+    const reused = await getOrOpenOutboundConnection(fakeManager, peer, caps, () => {});
     expect(reused).toBe(first);
-    expect(lookupFn).toHaveBeenCalledTimes(1);
     expect(createConnection).toHaveBeenCalledTimes(1);
 
     // Poisoned literal override is rejected before closing the healthy connection.
     await expect(
-      getOrOpenOutboundConnection(fakeManager, { ...peer, publicAddress: '127.0.0.1:8377' }, caps, () => {}, { lookupFn }),
+      getOrOpenOutboundConnection(fakeManager, { ...peer, publicAddress: '127.0.0.1:8377' }, caps, () => {}),
     ).rejects.toThrow(BlockedAddressError);
     expect(first.state).toBe(ConnectionState.Open);
+    expect(createConnection).toHaveBeenCalledTimes(1);
 
-    // Moving to a new public hostname closes the old socket and resolves DNS for the new endpoint.
-    await expect(
-      getOrOpenOutboundConnection(fakeManager, { ...peer, publicAddress: 'moved.example.com:6882' }, caps, () => {}, { lookupFn }),
-    ).rejects.toThrow(/ENOTFOUND/);
-    expect(lookupFn).toHaveBeenCalledTimes(2);
+    // Moving to a new public hostname closes the old socket and dials the new endpoint.
+    const moved = await getOrOpenOutboundConnection(
+      fakeManager,
+      { ...peer, publicAddress: 'moved.example.com:6882' },
+      caps,
+      () => {},
+    );
+    expect(first.state).toBe(ConnectionState.Closed);
+    expect(moved).not.toBe(first);
+    expect(createConnection).toHaveBeenCalledTimes(2);
   });
 
   it('falls back to the validated discoveryAddress for concurrent callers when DNS blocks an advertised hostname override', async () => {
@@ -959,30 +956,6 @@ describe('SSRF address guard integration', () => {
     );
     releaseBlockedAttempt!();
     await expect(blockedFallbackPending).rejects.toThrow(BlockedAddressError);
-
-    // Resolver stub returning a private IP for the advertised hostname also falls back cleanly for overlapping callers.
-    activeConn = undefined;
-    dialedEndpoints.length = 0;
-    onOpened.mockClear();
-    let releaseLookup: (() => void) | undefined;
-    const lookupFn = vi.fn(async (hostname: string) => {
-      if (hostname === 'split-horizon.seller.example') {
-        await new Promise<void>((resolve) => { releaseLookup = resolve; });
-        return [{ address: '10.0.0.5', family: 4 }];
-      }
-      return [{ address: '34.134.97.133', family: 4 }];
-    });
-    const stubFirst = getOrOpenOutboundConnection(fakeManager, peer, caps, onOpened, { lookupFn });
-    const stubSecond = getOrOpenOutboundConnection(fakeManager, peer, caps, onOpened, { lookupFn });
-    await Promise.resolve();
-    releaseLookup!();
-    const [viaLookupA, viaLookupB] = await Promise.all([stubFirst, stubSecond]);
-    expect(viaLookupA.state).toBe(ConnectionState.Open);
-    expect(viaLookupB).toBe(viaLookupA);
-    expect(onOpened).toHaveBeenCalledTimes(1);
-    expect(lookupFn).toHaveBeenCalledTimes(1);
-    expect(lookupFn).toHaveBeenCalledWith('split-horizon.seller.example', { all: true });
-    expect(dialedEndpoints).toEqual([{ host: '34.134.97.133', port: 6882 }]);
   });
 
   it('refuses outbound dialing to loopback IPv4 literal and DNS rebinding without opening a socket', async () => {
@@ -1001,6 +974,11 @@ describe('SSRF address guard integration', () => {
       getOrOpenOutboundConnection(buyer, literalPeer, new Map<PeerId, Set<string>>(), () => {}),
     ).rejects.toThrow(BlockedAddressError);
 
+    const rebindBuyer = new ConnectionManager(undefined, {
+      lookupFn: async () => [{ address: '169.254.169.254', family: 4 }],
+    });
+    managers.push(rebindBuyer);
+    rebindBuyer.setLocalIdentity(buyerIdentity);
     const rebindPeer: PeerInfo = {
       peerId: sellerIdentity.peerId,
       lastSeen: Date.now(),
@@ -1008,13 +986,7 @@ describe('SSRF address guard integration', () => {
       publicAddress: `rebind.attacker.example:${trap.port}`,
     };
     await expect(
-      getOrOpenOutboundConnection(
-        buyer,
-        rebindPeer,
-        new Map<PeerId, Set<string>>(),
-        () => {},
-        { lookupFn: async () => [{ address: '169.254.169.254', family: 4 }] },
-      ),
+      getOrOpenOutboundConnection(rebindBuyer, rebindPeer, new Map<PeerId, Set<string>>(), () => {}),
     ).rejects.toThrow(/169\.254\.169\.254/);
 
     expect(trap.getConnections()).toBe(0);
@@ -1698,41 +1670,25 @@ describe('SSRF address guard integration', () => {
     expect(connC).toBe(connB);
     connB.close();
 
-    // 2. A stale caller with a different publicAddress cannot clobber a fresher in-flight lookup/dial.
+    // 2. A stale caller with a different publicAddress cannot clobber a fresher in-flight dial.
     activeConn = undefined;
     dialedEndpoints.length = 0;
-    let releaseFreshLookup: (() => void) | undefined;
-    const lookupFn = vi.fn(async (host: string) => {
-      if (host === 'fresh.seller.example') {
-        await new Promise<void>((resolve) => { releaseFreshLookup = resolve; });
-        return [{ address: '34.134.97.200', family: 4 }];
-      }
-      return [{ address: '34.134.97.10', family: 4 }];
-    });
-    const freshPeer: PeerInfo = {
-      peerId: sellerIdentity.peerId,
-      lastSeen: 3_000,
-      providers: ['openai'],
-      publicAddress: 'fresh.seller.example:6882',
-    };
-    const stalePeer: PeerInfo = {
-      ...freshPeer,
-      lastSeen: 1_500,
-      publicAddress: 'stale.seller.example:6882',
-    };
-    const freshDial = getOrOpenOutboundConnection(manager, freshPeer, caps, () => {}, { lookupFn });
+    releaseOldDial = undefined;
+    const freshPeer: PeerInfo = { ...oldPeer, lastSeen: 3_000, publicAddress: 'old.seller.example:6882' };
+    const stalePeer: PeerInfo = { ...oldPeer, lastSeen: 1_500, publicAddress: 'stale.seller.example:6882' };
+    const freshDial = getOrOpenOutboundConnection(manager, freshPeer, caps, () => {});
     await vi.waitFor(() => {
-      expect(releaseFreshLookup).toBeDefined();
+      expect(releaseOldDial).toBeDefined();
     });
-    const staleDial = getOrOpenOutboundConnection(manager, stalePeer, caps, () => {}, { lookupFn });
-    releaseFreshLookup!();
+    const staleDial = getOrOpenOutboundConnection(manager, stalePeer, caps, () => {});
+    releaseOldDial!();
     const [freshConn, staleConn] = await Promise.all([freshDial, staleDial]);
     expect(freshConn.state).toBe(ConnectionState.Open);
     expect(staleConn).toBe(freshConn);
-    expect(dialedEndpoints).toEqual([{ host: 'fresh.seller.example', port: 6882 }]);
+    expect(dialedEndpoints).toEqual([{ host: 'old.seller.example', port: 6882 }]);
     freshConn.close();
 
-    // 3. Equal-lastSeen concurrent different-publicAddress dials (both mid-connect and mid-lookup)
+    // 3. Equal-lastSeen concurrent different-publicAddress dials mid-connect
     //    must converge onto the single winning replacement without ping-pong livelock.
     activeConn = undefined;
     dialedEndpoints.length = 0;
@@ -1757,36 +1713,5 @@ describe('SSRF address guard integration', () => {
       { host: 'new.seller.example', port: 6882 },
     ]);
     sameConnB.close();
-
-    // Equal-lastSeen mid-lookup displacement also converges without livelock.
-    activeConn = undefined;
-    dialedEndpoints.length = 0;
-    let releaseLookupA: (() => void) | undefined;
-    let releaseLookupB: (() => void) | undefined;
-    const asyncLookup = vi.fn(async (host: string) => {
-      if (host === 'lookup-a.seller.example') {
-        await new Promise<void>((resolve) => { releaseLookupA = resolve; });
-        return [{ address: '34.134.97.10', family: 4 }];
-      }
-      await new Promise<void>((resolve) => { releaseLookupB = resolve; });
-      return [{ address: '34.134.97.200', family: 4 }];
-    });
-    const lookupPeerA: PeerInfo = { ...oldPeer, lastSeen: 5_000, publicAddress: 'lookup-a.seller.example:6882' };
-    const lookupPeerB: PeerInfo = { ...oldPeer, lastSeen: 5_000, publicAddress: 'lookup-b.seller.example:6882' };
-    const lookupDialA = getOrOpenOutboundConnection(manager, lookupPeerA, caps, () => {}, { lookupFn: asyncLookup });
-    await vi.waitFor(() => {
-      expect(releaseLookupA).toBeDefined();
-    });
-    const lookupDialB = getOrOpenOutboundConnection(manager, lookupPeerB, caps, () => {}, { lookupFn: asyncLookup });
-    await vi.waitFor(() => {
-      expect(releaseLookupB).toBeDefined();
-    });
-    releaseLookupA!();
-    releaseLookupB!();
-    const [lookupConnA, lookupConnB] = await Promise.all([lookupDialA, lookupDialB]);
-    expect(lookupConnB.state).toBe(ConnectionState.Open);
-    expect(lookupConnA).toBe(lookupConnB);
-    expect(dialedEndpoints).toEqual([{ host: 'lookup-b.seller.example', port: 6882 }]);
-    lookupConnB.close();
   });
 });

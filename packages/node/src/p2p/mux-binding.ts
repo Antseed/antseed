@@ -81,14 +81,10 @@ export function muxOwnedByClosingConnection(
 }
 
 export function paymentMuxOwnedByConnection<
-  T extends { sendsOver?: (conn: PeerConnection) => boolean },
+  T extends { sendsOver: (conn: PeerConnection) => boolean },
 >(
   paymentMux: T | undefined,
   conn: PeerConnection,
-  fallback: boolean,
 ): T | undefined {
-  return paymentMux
-    && (typeof paymentMux.sendsOver === "function" ? paymentMux.sendsOver(conn) : fallback)
-    ? paymentMux
-    : undefined;
+  return paymentMux?.sendsOver(conn) ? paymentMux : undefined;
 }

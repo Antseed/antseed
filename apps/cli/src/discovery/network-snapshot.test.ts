@@ -27,7 +27,7 @@ test('a buyer daemon\'s peer list is used only while its peers are recent', asyn
   }
 })
 
-test('live CLI discovery honors isolated local network settings without contacting official bootstrap nodes', async () => {
+test('live CLI discovery finds a loopback seller through an isolated local bootstrap node', async () => {
   const bootstrap = new DHTNode({
     peerId: toPeerId('0'.repeat(40)),
     port: 0,

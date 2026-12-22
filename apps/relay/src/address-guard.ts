@@ -5,11 +5,8 @@
  * static sellers skip the guard so local/e2e setups keep working.
  */
 export {
-  BlockedAddressError,
   createGuardedLookup,
-  guardedLookup,
   isBlockedHost,
   isForbiddenIp,
-  selectDialLookup,
   type DialAddressLookup,
 } from '@antseed/node/discovery';

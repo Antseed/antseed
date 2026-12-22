@@ -1,9 +1,4 @@
-import {
-  assertPublicDialAddress,
-  BlockedAddressError,
-  isBlockedHost,
-  type DialAddressLookup,
-} from "../discovery/address-guard.js";
+import { BlockedAddressError, isBlockedHost } from "../discovery/address-guard.js";
 import { formatPublicAddress, parsePublicAddress, unwrapBracketedHost } from "../discovery/public-address.js";
 import type { ConnectionConfig } from "../types/connection.js";
 import { ConnectionState } from "../types/connection.js";
@@ -13,7 +8,6 @@ import type { ConnectionManager, PeerConnection, PeerEndpoint } from "./connecti
 
 export interface OutboundConnectionOptions {
   allowPrivateAddresses?: boolean;
-  lookupFn?: DialAddressLookup;
 }
 
 export function parsePeerAddress(address: string): PeerEndpoint {
@@ -315,14 +309,8 @@ export async function getOrOpenOutboundConnection(
       shouldAccept?: () => boolean,
     ): Promise<PeerConnection | null> => {
       if (target) {
-        if (!allowPrivate) {
-          if (isBlockedHost(target.host)) {
-            throw new BlockedAddressError(`Refusing to dial blocked address: ${target.host}`);
-          }
-          if (options?.lookupFn) {
-            await assertPublicDialAddress(target.host, options.lookupFn);
-            if (!isCurrentEntry() || (shouldAccept && !shouldAccept())) return null;
-          }
+        if (!allowPrivate && isBlockedHost(target.host)) {
+          throw new BlockedAddressError(`Refusing to dial blocked address: ${target.host}`);
         }
         connectionManager.registerPeerEndpoint(peer.peerId, target);
         debugLog(`[Node] Connecting to ${peer.peerId.slice(0, 12)}... at ${target.host}:${target.port}`);

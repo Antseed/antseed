@@ -76,9 +76,12 @@ function expandHextets(lower: string): number[] | null {
   return words.map((w) => parseInt(w, 16));
 }
 
+/** Characters that are never valid in a dialable host: controls, whitespace and URL delimiters. */
+export const UNSAFE_HOST_CHARS = /[\x00-\x1f\x7f\s/?#@\\%]/u;
+
 function canonicalizeHost(host: string): string | null {
   const trimmed = host.trim();
-  if (trimmed.length === 0 || /[\x00-\x1f\x7f\s/?#@\\%]/u.test(trimmed)) return null;
+  if (trimmed.length === 0 || UNSAFE_HOST_CHARS.test(trimmed)) return null;
   if (trimmed.startsWith('[') || trimmed.endsWith(']')) {
     const bracket = /^\[([^\]]+)\]$/.exec(trimmed);
     return bracket && net.isIP(bracket[1]!) === 6 ? bracket[1]!.toLowerCase() : null;

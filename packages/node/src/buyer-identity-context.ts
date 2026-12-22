@@ -287,7 +287,7 @@ export class BuyerIdentityContext {
         return;
       }
       const proxyMux = muxMatchesConnection(this._muxConnections, this._muxes.get(peerId), conn);
-      const paymentMux = paymentMuxOwnedByConnection(this._paymentMuxes.get(peerId), conn, true);
+      const paymentMux = paymentMuxOwnedByConnection(this._paymentMuxes.get(peerId), conn);
       const verificationMux = muxMatchesConnection(this._muxConnections, this._verificationMuxes.get(peerId), conn);
       for (const frame of frames) {
         if (frame.type === MessageType.Ping) {
@@ -318,7 +318,7 @@ export class BuyerIdentityContext {
         proxyMux!.abortPendingUploads();
         this._muxes.delete(peerId);
       }
-      if (paymentMuxOwnedByConnection(this._paymentMuxes.get(peerId), conn, isCurrentSession)) {
+      if (paymentMuxOwnedByConnection(this._paymentMuxes.get(peerId), conn)) {
         this._paymentMuxes.delete(peerId);
       }
       const verificationMux = this._verificationMuxes.get(peerId);

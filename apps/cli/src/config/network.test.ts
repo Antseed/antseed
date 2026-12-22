@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { AntseedNode, BlockedAddressError, toPeerId } from '@antseed/node';
 import { configFromObject } from './loader.js';
-import { allowsPrivateAddresses, networkNodeOptions } from './network.js';
+import { networkNodeOptions } from './network.js';
 
 test('an unset network section adds nothing to the node options beyond explicit dial policy', () => {
   assert.deepEqual(networkNodeOptions(undefined), { allowPrivateAddresses: false });
@@ -63,11 +63,11 @@ test('custom public bootstrap nodes alone keep the outbound private-address guar
       noOfficialBootstrap: true,
     },
   }).network;
-  assert.equal(allowsPrivateAddresses(customPublicNetwork), false);
-  assert.equal(allowsPrivateAddresses(configFromObject({}).network), false);
-  assert.equal(allowsPrivateAddresses(configFromObject({ network: { allowPrivateIPs: true } }).network), false);
+  assert.equal(networkNodeOptions(customPublicNetwork).allowPrivateAddresses, false);
+  assert.equal(networkNodeOptions(configFromObject({}).network).allowPrivateAddresses, false);
+  assert.equal(networkNodeOptions(configFromObject({ network: { allowPrivateIPs: true } }).network).allowPrivateAddresses, false);
   assert.equal(
-    allowsPrivateAddresses(configFromObject({ network: { noOfficialBootstrap: true, allowPrivateIPs: false } }).network),
+    networkNodeOptions(configFromObject({ network: { noOfficialBootstrap: true, allowPrivateIPs: false } }).network).allowPrivateAddresses,
     false,
   );
 
@@ -100,7 +100,7 @@ test('custom public bootstrap nodes alone keep the outbound private-address guar
       allowPrivateIPs: true,
     },
   }).network;
-  assert.equal(allowsPrivateAddresses(isolatedLocalNetwork), true);
+  assert.equal(networkNodeOptions(isolatedLocalNetwork).allowPrivateAddresses, true);
   const localBuyer = new AntseedNode({
     role: 'buyer',
     dataDir,

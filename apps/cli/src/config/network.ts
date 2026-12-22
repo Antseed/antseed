@@ -34,12 +34,7 @@ export function networkNodeOptions(
     ...(network?.natTraversal !== undefined ? { natTraversal: network.natTraversal } : {}),
     ...(network?.noOfficialBootstrap !== undefined ? { noOfficialBootstrap: network.noOfficialBootstrap } : {}),
     ...(network?.allowPrivateIPs !== undefined ? { allowPrivateIPs: network.allowPrivateIPs } : {}),
-    allowPrivateAddresses: allowsPrivateAddresses(network),
+    allowPrivateAddresses: isPrivateDiscoveryNetwork(network),
     ...(network?.dhtOperationTimeoutMs !== undefined ? { dhtOperationTimeoutMs: network.dhtOperationTimeoutMs } : {}),
   };
-}
-
-/** True only when the operator explicitly isolated the network and opted into private IPs in config. */
-export function allowsPrivateAddresses(network?: NetworkCLIConfig): boolean {
-  return isPrivateDiscoveryNetwork(network);
 }

@@ -5,10 +5,11 @@ import {
   assertPublicDialAddress,
   BlockedAddressError,
   isBlockedHost,
+  UNSAFE_HOST_CHARS,
   type DialAddressLookup,
 } from './address-guard.js';
 import { formatPublicAddress, unwrapBracketedHost } from './public-address.js';
-import { collectBoundedText } from './verification-utils.js';
+import { cancelBodyQuietly, collectBoundedText } from './verification-utils.js';
 import { debugLog, debugWarn } from '../utils/debug.js';
 
 export const MAX_METADATA_HTTP_RESPONSE_SIZE = 256 * 1024;
@@ -48,15 +49,6 @@ class MetadataTimeoutError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'MetadataTimeoutError';
-  }
-}
-
-function cancelQuietly(target: { cancel: () => Promise<unknown> } | null | undefined): void {
-  if (!target) return;
-  try {
-    void Promise.resolve(target.cancel()).catch(() => {});
-  } catch {
-    // Ignore synchronous cancellation errors so slot release in finally is never blocked.
   }
 }
 
@@ -136,7 +128,7 @@ export class HttpMetadataResolver implements MetadataResolver {
     };
     if (
       trimmedHost.length === 0
-      || /[\x00-\x1f\x7f\s/?#@\\%]/u.test(trimmedHost)
+      || UNSAFE_HOST_CHARS.test(trimmedHost)
       || !Number.isInteger(metadataPort)
       || metadataPort < 1
       || metadataPort > 65535
@@ -224,22 +216,22 @@ export class HttpMetadataResolver implements MetadataResolver {
         }),
         controller.signal,
         timeoutError,
-        (lateResponse) => cancelQuietly(lateResponse.body),
+        (lateResponse) => cancelBodyQuietly(lateResponse.body),
       );
       if (controller.signal.aborted) {
-        cancelQuietly(response.body);
+        cancelBodyQuietly(response.body);
         throw timeoutError;
       }
 
       if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
-        cancelQuietly(response.body);
+        cancelBodyQuietly(response.body);
         this.markEndpointFailure(endpointKey);
         debugWarn(`[MetadataResolver] Failed to resolve ${url}: HTTP ${response.status} (redirect refused)`);
         return null;
       }
 
       if (!response.ok) {
-        cancelQuietly(response.body);
+        cancelBodyQuietly(response.body);
         // 429 is a short-lived throttle, not a dead endpoint: skip it this round without a failure backoff.
         if (response.status !== 429) this.markEndpointFailure(endpointKey);
         debugWarn(`[MetadataResolver] Failed to resolve ${url}: HTTP ${response.status}`);
@@ -249,7 +241,6 @@ export class HttpMetadataResolver implements MetadataResolver {
       const body = await collectBoundedText(response, this.maxResponseBytes, {
         createLimitError: () => new RangeError(`metadata response exceeds ${this.maxResponseBytes} bytes`),
         race: (promise) => raceWithAbort(promise, controller.signal, timeoutError),
-        cancelBody: cancelQuietly,
       });
       const parsed = JSON.parse(body) as unknown;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
