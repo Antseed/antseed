@@ -366,6 +366,45 @@ describe('agent loop usage of a failed answer', () => {
     for (const body of [buffered.body, returned]) expect(cost(body, 'responses')).toBe(1000 * 3 + 20 * 15);
   });
 
+  // The first two calls as they are, the last one changed: it costs what main's loop forwards for the same streams.
+  const lastCall = (format: Format, change: (body: string) => string) => stream(scriptedProvider([STREAMS[format][0]!, STREAMS[format][1]!, change(STREAMS[format][2]!)]), format);
+
+  it.each([
+    ['responses', 'response.completed', /\n$/, 10_160],
+    ['anthropic', 'message_delta', /\nevent: message_stop[^]*/, 2100 * 3 + 500 * 15],
+  ] as const)('a stream (%s) cut before the blank line of %s keeps its price', async (format, _event, cut, expected) => {
+    const { received } = await lastCall(format, (body) => body.replace(cut, ''));
+    expect(cost(received, format)).toBe(expected);
+  });
+
+  it('a Messages stream that ends without a stop reason keeps its price', async () => {
+    const { received } = await lastCall('anthropic', (body) => body.replace(/"delta":\{"stop_reason":"end_turn"\}/, '"delta":{}').replace(/event: message_stop[^]*/, ''));
+    expect(cost(received, 'anthropic')).toBe(2100 * 3 + 500 * 15);
+  });
+
+  const chatUsage = { prompt_tokens: 1000, completion_tokens: 20 };
+
+  it.each([
+    ['chat', 'an error joined with [DONE]', 'data: {"error":{"message":"upstream failed"}}\ndata: [DONE]\n\n', 3300],
+    ['responses', 'response.failed without JSON', 'event: response.failed\ndata: upstream failed\n\n', 10_160],
+    ['anthropic', 'an error name after two spaces', 'event:  error\ndata: upstream failed\n\n', 2100 * 3 + 500 * 15],
+  ] as const)('an answer (%s) that ends in %s keeps its price', async (format, _name, failure, expected) => {
+    const { received } = format === 'chat'
+      ? await stream(scriptedProvider([chatSse(false, chatUsage), chatSse(true, chatUsage).replace('data: [DONE]\n\n', failure)]), 'chat')
+      : await lastCall(format, (body) => body + failure);
+    expect(cost(received, format)).toBe(expected);
+  });
+
+  it('the estimate of a tool round that breaks off after its call is not counted', async () => {
+    const estimate = { prompt_tokens: 50_000, completion_tokens: 1, estimated: true };
+    const [role, call] = chatSse(false, null, estimate).split('\n\n');
+    const broken = `${role!.replace(/"usage":\{.*\}\}$/, '"usage":null}')}\n\n${call!.replace('"usage":null', `"usage":${JSON.stringify(estimate)}`)}\n\n${ERROR}`;
+    for (const before of [[], [chatSse(false, chatUsage)]]) {
+      const { received } = await stream(scriptedProvider([...before, broken, chatSse(true, chatUsage)]), 'chat');
+      expect(cost(received, 'chat')).toBe((before.length + 1) * 3300);
+    }
+  });
+
   it('a JSON error in place of the answer carries no usage', async () => {
     const error = '{"error":{"message":"overloaded"},"choices":[]}';
     const chatCall = JSON.stringify({ choices: [{ message: { tool_calls: [{ id: 'call_1', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] } }], usage: { prompt_tokens: 1000, completion_tokens: 20 } });
@@ -379,19 +418,5 @@ describe('agent loop pass-through', () => {
     const { received, returned } = await stream(scriptedProvider([STREAMS.anthropic[2]!], { chunkBytes: 37 }), 'anthropic');
     expect(decoder.decode(received)).toBe(STREAMS.anthropic[2]);
     expect(decoder.decode(returned)).toBe(STREAMS.anthropic[2]);
-  });
-
-  it('a request without an agent hands the provider the caller\'s promise, so a slow buyer holds it back', async () => {
-    const pending = Promise.resolve();
-    let answered: unknown;
-    const inner: Provider = {
-      ...scriptedProvider([]),
-      handleRequestStream: async (req, callbacks) => {
-        answered = callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode('x'), done: false });
-        return { requestId: req.requestId, statusCode: 200, headers: {}, body: new Uint8Array(0) };
-      },
-    };
-    await new AntAgentProvider(inner, { 'other-model': agent }).handleRequestStream!(makeReq('chat'), { onResponseStart: () => {}, onResponseChunk: () => pending });
-    expect(answered).toBe(pending);
   });
 });

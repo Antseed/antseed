@@ -18,7 +18,7 @@ import {
   stripInternalToolCalls,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
-import { parseSSEResponse } from './sse-parser.js';
+import { parseSSEResponse, SSE_EVENT_DELIMITER } from './sse-parser.js';
 import { TOOL_PREFIX } from './tools.js';
 import { AnswerEnd, LoopUsage } from './usage.js';
 
@@ -63,13 +63,6 @@ const DEBUG_ENABLED = isDebugEnabled();
 function debugLog(...args: unknown[]): void {
   if (DEBUG_ENABLED) console.log(...args);
 }
-
-/**
- * A blank line ends an SSE event. Lines end in CRLF, LF or CR (SSE spec), so
- * match two consecutive line endings in any mix. A CR followed by LF is one
- * CRLF ending, never two.
- */
-const SSE_EVENT_DELIMITER = /(?:\r\n|\n|\r(?!\n))(?:\r\n|\n|\r(?!\n))/;
 
 /**
  * Re-frame raw network chunks into complete SSE events.
@@ -365,9 +358,10 @@ export async function runAgentLoopStream(
         const cleaned = stripInternalToolCalls(parsed, format);
         responseBody = encoder.encode(JSON.stringify(cleaned));
       } catch { /* non-JSON — use as-is */ }
+      let cleanedResponse: SerializedHttpResponse = { ...response, body: responseBody };
       // Once a stream has started, its bytes set the price, and JSON after them can't replace what they report.
-      const cleanedResponse = headersSent ? { ...response, body: responseBody } : usage.finish(augReqNonStream.body, { ...response, body: responseBody });
       if (!headersSent) {
+        cleanedResponse = usage.finish(augReqNonStream.body, cleanedResponse);
         callbacks.onResponseStart(cleanedResponse);
         headersSent = true;
       }

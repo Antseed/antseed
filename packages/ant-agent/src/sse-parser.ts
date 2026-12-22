@@ -8,6 +8,13 @@ import type { RequestFormat } from './tools.js';
 const decoder = new TextDecoder();
 
 /**
+ * A blank line ends an SSE event. Lines end in CRLF, LF or CR (SSE spec), so
+ * match two consecutive line endings in any mix. A CR followed by LF is one
+ * CRLF ending, never two.
+ */
+export const SSE_EVENT_DELIMITER = /(?:\r\n|\n|\r(?!\n))(?:\r\n|\n|\r(?!\n))/;
+
+/**
  * Parse OpenAI SSE format into a non-streaming response object.
  *
  * OpenAI SSE lines look like:
