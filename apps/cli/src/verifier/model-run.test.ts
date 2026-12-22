@@ -28,6 +28,8 @@ import {
   type PeerInfo,
   type StoredResponseAuth,
 } from '@antseed/node'
+import { requestPricer } from '../proxy/offer-pricing.js'
+import { resolvePeerRoutePlan } from '../proxy/routing.js'
 import { ConcurrencyLimiter } from './audit-concurrency.js'
 import { writeJsonAtomic } from './atomic-files.js'
 import { kbfAuditBatches } from './kbf-batching.js'
@@ -675,6 +677,26 @@ test('target eligibility skips sellers priced above the model reference price', 
     'price_above_reference')
   // The seller's price for the model counts, not its cheaper default.
   assert.equal(classifyVerificationTarget(pricedAt(16.99, 84.99), 'gpt-5.6-sol', targetPolicy).eligible, false)
+})
+
+test('an audit request is sent at a price no higher than the one its seller was judged by', () => {
+  const service = 'gpt-5.6-sol'
+  const checked = { inputUsdPerMillion: 3, outputUsdPerMillion: 3 }
+  // Over the audit cap on a long request, and dearer than the offer that is judged.
+  const tiered = { inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] }
+  const seller = peer({
+    providers: ['first', 'second'],
+    providerPricing: { first: { defaults: checked, services: { [service]: checked } }, second: { defaults: checked, services: { [service]: tiered } } },
+    providerServiceApiProtocols: Object.fromEntries(['first', 'second'].map((provider) => [provider, { services: { [service]: ['openai-chat-completions' as const] } }])),
+  })
+  assert.equal(classifyVerificationTarget(seller, service, targetPolicy).eligible, true)
+  const providerFor = (content: string) => {
+    const body = new TextEncoder().encode(JSON.stringify({ model: service, messages: [{ role: 'user', content }] }))
+    const pricesOf = requestPricer({ body, headers: { 'content-type': 'application/json' } })
+    return resolvePeerRoutePlan(seller, 'openai-chat-completions', service, null, { serviceFilterMode: 'lenient', pricesOf })?.provider
+  }
+  assert.equal(providerFor('Hi'), 'second')
+  assert.equal(providerFor('Hello there. '.repeat(2_000)), 'first')
 })
 
 test('target eligibility refuses cached input priced above input, as the buyer router does', () => {

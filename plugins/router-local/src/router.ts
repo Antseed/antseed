@@ -1,4 +1,5 @@
 import {
+  estimateTokensFromBytesSampled,
   detectRequestServiceApiProtocol,
   isNativeVideoProtocol,
   isServiceHealthFailing,
@@ -125,7 +126,7 @@ export class LocalRouter implements Router {
       peer: c.peer,
       provider: c.provider,
       providerRank: 0,
-      offer: c.offer,
+      offer: this._offerForScoring(c.offer, req),
       metrics: this._metrics.getMetrics(c.peer.peerId),
     }));
 
@@ -328,6 +329,16 @@ export class LocalRouter implements Router {
         this._isFiniteNonNegative(pricing.cachedInputUsdPerMillion)
       )
     );
+  }
+
+  /**
+   * The offer at the context tier the request is estimated to reach, with a cache-write price above the input
+   * price as its input price: how much of the prompt will be written to a cache isn't known yet.
+   */
+  private _offerForScoring(offer: ServiceTokenPricing, req: SerializedHttpRequest): TokenPricingUsdPerMillion {
+    const inputTokens = offer.contextTiers ? estimateTokensFromBytesSampled(req.body) : 0;
+    const level = offer.contextTiers?.filter((tier) => inputTokens > tier.aboveInputTokens).at(-1) ?? offer;
+    return { ...level, inputUsdPerMillion: Math.max(level.inputUsdPerMillion, level.cacheWriteUsdPerMillion ?? 0) };
   }
 
   /**

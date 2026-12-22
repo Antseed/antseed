@@ -3,18 +3,20 @@ import {
   estimateRequestPromptTokens,
   pricingLevels,
   selectPricingLevel,
+  type PricingLevel,
+  type SerializedHttpRequest,
   type ServiceTokenPricing,
   type TokenPricingUsdPerMillion,
 } from '@antseed/node'
-
-type HighestPrices = TokenPricingUsdPerMillion & { cacheWriteUsdPerMillion?: number }
+import { formatUsd } from '../format-usd.js'
+import { rewriteRoutedServiceInBody } from './request-utils.js'
 
 /**
  * The most an offer can charge for each kind of token, over its base prices and every context tier:
  * what a price cap must judge. A level that names no cached price bills cache hits at its input price,
  * so that counts once any level advertises a cached price.
  */
-export function highestTokenPrices(pricing: ServiceTokenPricing): HighestPrices {
+export function highestTokenPrices(pricing: ServiceTokenPricing): PricingLevel {
   const levels = pricingLevels(pricing)
   const writes = levels.flatMap((level) => level.cacheWriteUsdPerMillion ?? [])
   return {
@@ -28,10 +30,12 @@ export function highestTokenPrices(pricing: ServiceTokenPricing): HighestPrices 
 }
 
 /**
- * Prices as a routing service gets them. Its protocol has no cache-write price, so a seller that charges
- * more for writes is sent with that as its input price. Cache hits without a price keep the input price.
+ * Prices as sellers are compared by, here and at a routing service. Neither knows how much of a prompt an
+ * upstream will write to its cache, and the routing protocol has no cache-write price, so a seller that
+ * charges more for writes is compared with that as its input price. A lower one is not used: input that is
+ * not written costs more than it. Cache hits without a price keep the input price.
  */
-export function routerPricing({ cacheWriteUsdPerMillion = 0, ...prices }: HighestPrices): TokenPricingUsdPerMillion {
+export function comparedPricing({ cacheWriteUsdPerMillion = 0, ...prices }: PricingLevel): TokenPricingUsdPerMillion {
   if (cacheWriteUsdPerMillion <= prices.inputUsdPerMillion) return prices
   return { ...prices, inputUsdPerMillion: cacheWriteUsdPerMillion, cachedInputUsdPerMillion: prices.cachedInputUsdPerMillion ?? prices.inputUsdPerMillion }
 }
@@ -42,16 +46,21 @@ export function hasTokenPrices<T extends Partial<ServiceTokenPricing>>(offer: T)
 }
 
 /**
- * Reads the prices each offer bills a request at (the offer itself when it has no tiers), by the buyer's own
- * estimate of the input tokens in the body sent for its service: made once per service, when an offer has tiers.
+ * Reads the prices of `request` at each offer: those it is billed at and those it is compared by. Tiers go
+ * by the buyer's own estimate of the input tokens in the body sent for the offer's service, made once per
+ * service, when an offer has tiers. `routedBody` is that body, when the caller already has it.
  */
-export function requestPricer() {
+export function requestPricer(request: Pick<SerializedHttpRequest, 'body' | 'headers'>) {
   const estimates = new Map<string, number>()
-  return <T extends Partial<ServiceTokenPricing> & { serviceId: string }>(offer: T, routedBody: Uint8Array): T | ReturnType<typeof selectPricingLevel> => {
-    if (!hasTokenPrices(offer) || !offer.contextTiers) return offer
-    const inputTokens = estimates.get(offer.serviceId) ?? estimateRequestPromptTokens(routedBody)
-    estimates.set(offer.serviceId, inputTokens)
-    return selectPricingLevel(offer, inputTokens)
+  return (offer: ServiceTokenPricing & { serviceId: string }, routedBody?: Uint8Array) => {
+    let billed: PricingLevel = offer
+    if (offer.contextTiers) {
+      const inputTokens = estimates.get(offer.serviceId)
+        ?? estimateRequestPromptTokens(routedBody ?? rewriteRoutedServiceInBody(request.body, request.headers, offer.serviceId).body)
+      estimates.set(offer.serviceId, inputTokens)
+      billed = selectPricingLevel(offer, inputTokens)
+    }
+    return { billed, compared: comparedPricing(billed) }
   }
 }
 
@@ -67,10 +76,4 @@ export function maxPricingRejection(pricing: ServiceTokenPricing, max: TokenPric
     ?? over('output', highest.outputUsdPerMillion, max.outputUsdPerMillion)
     ?? over('cached input', highest.cachedInputUsdPerMillion, max.cachedInputUsdPerMillion ?? max.inputUsdPerMillion)
     ?? over('cache-write', highest.cacheWriteUsdPerMillion, CACHE_WRITE_CAP_INPUT_MULTIPLE * max.inputUsdPerMillion)
-}
-
-/** Up to 4 decimals; a sub-cent price keeps two significant digits so it never reads $0. */
-export function formatUsd(value: number): string {
-  if (value > 0 && value < 0.01) return `$${value.toLocaleString('en-US', { maximumSignificantDigits: 2 })}`
-  return `$${Math.round(value * 10_000) / 10_000}`
 }

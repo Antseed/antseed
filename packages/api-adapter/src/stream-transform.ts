@@ -2,6 +2,7 @@ import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js
 import {
   adapterThinkingSignature,
   anthropicStopReasonToCanonical,
+  anthropicUsage,
   createChatStreamParser,
   encodeSseEvents,
   extractErrorMessage,
@@ -12,6 +13,7 @@ import {
   makeStreamingStartResponse,
   mapFinishReasonToAnthropicStopReason,
   openAIChatFinishReason,
+  openAIChatUsage,
   openAIResponsesEnding,
   openAIResponsesItemStatus,
   openAIResponsesFunctionCallId,
@@ -886,10 +888,14 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
               // Cumulative usage, as Anthropic's message_delta allows. Input
               // counts are left out when the upstream reported none, so a
               // client keeps the message_start value instead of a made-up zero.
-              // When they are reported, cache reads are written even at 0, so
-              // a cache count message_start showed can't outlive the final split.
+              // When they are reported, cache counts are written even at 0, so
+              // one message_start showed can't outlive the final split.
               usage: reportsInput(event.usage)
-                ? { ...anthropicUsage(event.usage), cache_read_input_tokens: event.usage.cachedInputTokens }
+                ? {
+                    ...anthropicUsage(event.usage),
+                    cache_read_input_tokens: event.usage.cachedInputTokens,
+                    ...(event.usage.cacheWriteInputTokens !== undefined ? { cache_creation_input_tokens: event.usage.cacheWriteInputTokens } : {}),
+                  }
                 : { output_tokens: event.usage.outputTokens, ...reasoningUsageFields(event.usage, 'anthropic-messages') },
             },
           });
@@ -1341,33 +1347,16 @@ function mergeUsage(previous: ReportedUsage, next: ReportedUsage): ReportedUsage
   // event does not outlive a newer output total that came without one. A report that itemises
   // reasoning is a report on the output even when both are 0.
   const output = next.outputTokens > 0 || next.reasoningTokens !== undefined ? next : previous;
+  // A report that repeats the input without naming its cache writes leaves the known count standing, as billing reads it.
+  const repeated = next.inputTokens === previous.inputTokens && next.cachedInputTokens === previous.cachedInputTokens;
+  const cacheWrites = input.cacheWriteInputTokens ?? (repeated ? previous.cacheWriteInputTokens : undefined);
   return {
     inputTokens: input.inputTokens,
     outputTokens: output.outputTokens,
     freshInputTokens: input.freshInputTokens,
     cachedInputTokens: input.cachedInputTokens,
+    ...(cacheWrites !== undefined ? { cacheWriteInputTokens: cacheWrites } : {}),
     ...(output.reasoningTokens !== undefined ? { reasoningTokens: output.reasoningTokens } : {}),
-  };
-}
-
-function openAIChatUsage(usage: ReportedUsage): Record<string, unknown> {
-  return {
-    prompt_tokens: usage.inputTokens,
-    completion_tokens: usage.outputTokens,
-    total_tokens: usage.inputTokens + usage.outputTokens,
-    ...(usage.cachedInputTokens > 0
-      ? { prompt_tokens_details: { cached_tokens: usage.cachedInputTokens } }
-      : {}),
-    ...reasoningUsageFields(usage, 'openai-chat-completions'),
-  };
-}
-
-function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
-  return {
-    input_tokens: usage.freshInputTokens,
-    output_tokens: usage.outputTokens,
-    ...(usage.cachedInputTokens > 0 ? { cache_read_input_tokens: usage.cachedInputTokens } : {}),
-    ...reasoningUsageFields(usage, 'anthropic-messages'),
   };
 }
 

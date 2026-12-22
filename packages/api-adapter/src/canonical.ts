@@ -2,12 +2,14 @@ import {
   adapterThinkingSignature,
   adapterThinkingTextFor,
   anthropicStopReasonToCanonical,
+  anthropicUsage,
   chatReasoningText,
   extractReportedUsage,
   hasReasoningText,
   isNonEmptyString as isMarkableText,
   mapFinishReasonToAnthropicStopReason,
   openAIChatFinishReason,
+  openAIChatUsage,
   openAIResponsesEnding,
   openAIResponsesItemStatus,
   openAIResponsesFunctionCallId,
@@ -16,7 +18,6 @@ import {
   openAIResponsesStopReason,
   openAIResponsesUsage,
   parseJsonSafe,
-  reasoningUsageFields,
   responsesEndTurn,
   responsesReasoningTextFor,
   textFromResponsesContent,
@@ -1196,27 +1197,6 @@ export function renderCanonicalResponseToAnthropicMessagesBody(response: Canonic
     stop_reason: mapFinishReasonToAnthropicStopReason(response.stopReason),
     stop_sequence: null,
     usage: anthropicUsage(response.usage),
-  };
-}
-
-function openAIChatUsage(usage: ReportedUsage): Record<string, unknown> {
-  return {
-    prompt_tokens: usage.inputTokens,
-    completion_tokens: usage.outputTokens,
-    total_tokens: usage.inputTokens + usage.outputTokens,
-    ...(usage.cachedInputTokens > 0
-      ? { prompt_tokens_details: { cached_tokens: usage.cachedInputTokens } }
-      : {}),
-    ...reasoningUsageFields(usage, 'openai-chat-completions'),
-  };
-}
-
-function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
-  return {
-    input_tokens: usage.freshInputTokens,
-    output_tokens: usage.outputTokens,
-    ...(usage.cachedInputTokens > 0 ? { cache_read_input_tokens: usage.cachedInputTokens } : {}),
-    ...reasoningUsageFields(usage, 'anthropic-messages'),
   };
 }
 

@@ -1,7 +1,7 @@
 import { buildNetworkServiceOffers, evaluateUnitBilling, isRouteFreeByPrice, routingProtocolOf, routingWireProtocol, validateUnitBillingModelForProtocolV1, type AntseedNode, type PeerInfo, type RoutingProtocol, type RoutingServiceTarget, type ServiceTokenPricing } from '@antseed/node'
 import { candidatePricing, routerModelResolver, routingClientAdapter, type ModelRoutingClientApi } from '@antseed/router-core'
 import { RoutingModelsCache } from './router-execution.js'
-import { hasTokenPrices, highestTokenPrices, routerPricing } from './offer-pricing.js'
+import { comparedPricing, hasTokenPrices, highestTokenPrices } from './offer-pricing.js'
 
 type PeerProvider = NonNullable<PeerInfo['metadata']>['providers'][number]
 
@@ -95,5 +95,5 @@ export async function buildRoutingServices(
 
 /** Candidate pricing for an offer, when it has token prices; the router's price limits only apply to priced offers. */
 function offerPricing(offer: Partial<ServiceTokenPricing>) {
-  return hasTokenPrices(offer) ? candidatePricing(routerPricing(highestTokenPrices(offer))) : undefined
+  return hasTokenPrices(offer) ? candidatePricing(comparedPricing(highestTokenPrices(offer))) : undefined
 }

@@ -210,6 +210,7 @@ export {
   INPUT_IMAGE_PRICING_METADATA_VERSION,
   speechVoiceProblem,
   type ContextPricingTier,
+  type PricingLevel,
   type ServiceTokenPricing,
   type PeerMetadata,
   type PeerVerifications,

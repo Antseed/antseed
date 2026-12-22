@@ -794,15 +794,43 @@ export function anthropicStopReasonToCanonical(stopReason: unknown): string | nu
   return stopReason;
 }
 
+/** The cache hits and cache writes inside an OpenAI input count, under the details field of its API; nothing when there are none. */
+function openAICacheDetails(usage: ReportedUsage, detailsField: 'prompt_tokens_details' | 'input_tokens_details'): Record<string, unknown> {
+  const details = {
+    ...(usage.cachedInputTokens > 0 ? { cached_tokens: usage.cachedInputTokens } : {}),
+    ...(usage.cacheWriteInputTokens ? { cache_write_tokens: usage.cacheWriteInputTokens } : {}),
+  };
+  return Object.keys(details).length > 0 ? { [detailsField]: details } : {};
+}
+
 export function openAIResponsesUsage(usage: ReportedUsage): Record<string, unknown> {
   return {
     input_tokens: usage.inputTokens,
     output_tokens: usage.outputTokens,
     total_tokens: usage.inputTokens + usage.outputTokens,
-    ...(usage.cachedInputTokens > 0
-      ? { input_tokens_details: { cached_tokens: usage.cachedInputTokens } }
-      : {}),
+    ...openAICacheDetails(usage, 'input_tokens_details'),
     ...reasoningUsageFields(usage, 'openai-responses'),
+  };
+}
+
+export function openAIChatUsage(usage: ReportedUsage): Record<string, unknown> {
+  return {
+    prompt_tokens: usage.inputTokens,
+    completion_tokens: usage.outputTokens,
+    total_tokens: usage.inputTokens + usage.outputTokens,
+    ...openAICacheDetails(usage, 'prompt_tokens_details'),
+    ...reasoningUsageFields(usage, 'openai-chat-completions'),
+  };
+}
+
+/** Messages usage: `input_tokens` is what is left beside the cache hits and the cache writes. */
+export function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
+  return {
+    input_tokens: usage.freshInputTokens - (usage.cacheWriteInputTokens ?? 0),
+    output_tokens: usage.outputTokens,
+    ...(usage.cachedInputTokens > 0 ? { cache_read_input_tokens: usage.cachedInputTokens } : {}),
+    ...(usage.cacheWriteInputTokens ? { cache_creation_input_tokens: usage.cacheWriteInputTokens } : {}),
+    ...reasoningUsageFields(usage, 'anthropic-messages'),
   };
 }
 

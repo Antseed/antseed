@@ -1,11 +1,12 @@
 /** Pure mapping from the buyer's peer, health and verification views to the console's `Peer`. */
-import { VERIFICATION_STATUS_STALE_MAX_MS, isAudioSpeechProtocol, isNativeVideoProtocol, parseServiceHealth, parseServicePerformance, verificationServiceKey, verificationServiceUrl } from '@antseed/node'
+import { CACHE_WRITE_CAP_INPUT_MULTIPLE, VERIFICATION_STATUS_STALE_MAX_MS, hasExtendedTokenPricing, isAudioSpeechProtocol, isNativeVideoProtocol, parseServiceHealth, parseServicePerformance, verificationServiceKey, verificationServiceUrl, type ServiceTokenPricing } from '@antseed/node'
 import { collectPeerVerificationLinks } from '@antseed/node/discovery'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { freeTierProgramForService, isPricedService, normalizeFreeTierProgram, parseFreeTierProgram } from '@antseed/node/free-tier-program'
 import { modelTagsFor } from '@antseed/node/model-metadata'
 import { TEE_VERIFIER_ID, teeScope, teeUpstreams, type TeeClaim, type TeeScope } from '@antseed/node/tee-status'
 import type { ModelCheckView, NetworkModel, NetworkModelCapability, NetworkModelOffer, NetworkModelType, NetworkRouter, NetworkRouterOption, Peer, RoutePreview, ServiceHealthView, ServicePerformanceView, TrustBreakdownView } from '../types.js'
+import { hasTokenPrices, highestTokenPrices } from '../../../proxy/offer-pricing.js'
 import { parseRouteSelection } from '../../../proxy/route-selection.js'
 
 type Row = Record<string, unknown>
@@ -99,6 +100,17 @@ function speechVoices(capabilities: unknown): string[] {
   return strings(asRecord(asRecord(capabilities)['speech'])['voices'])
 }
 
+/** The most a service with cache-write or long-context prices can charge, as `capPrices`; none for a flat one. */
+function capPricesField(pricing: Partial<ServiceTokenPricing>): Pick<Peer['services'][number], 'capPrices'> {
+  if (!hasExtendedTokenPricing(pricing as ServiceTokenPricing) || !hasTokenPrices(pricing)) return {}
+  const highest = highestTokenPrices(pricing)
+  return { capPrices: {
+    inputUsdPerMillion: Math.max(highest.inputUsdPerMillion, (highest.cacheWriteUsdPerMillion ?? 0) / CACHE_WRITE_CAP_INPUT_MULTIPLE),
+    outputUsdPerMillion: highest.outputUsdPerMillion,
+    cachedInputUsdPerMillion: highest.cachedInputUsdPerMillion ?? null,
+  } }
+}
+
 /** One entry per advertised service, priced from the service's own entry or the provider default. */
 export function peerServices(row: Row): Peer['services'] {
   const pricing = asRecord(row['providerPricing'])
@@ -141,6 +153,7 @@ export function peerServices(row: Row): Peer['services'] {
         inputUsdPerMillion: num(price['inputUsdPerMillion']),
         outputUsdPerMillion: num(price['outputUsdPerMillion']),
         cachedInputUsdPerMillion: num(price['cachedInputUsdPerMillion']),
+        ...capPricesField(asRecord(priced[service])),
         categories: Array.isArray(tags) ? tags.filter((tag): tag is string => typeof tag === 'string') : [],
         ...(Array.isArray(apis) ? { apiProtocols: apis.filter((api): api is string => typeof api === 'string') } : {}),
         paid,

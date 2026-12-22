@@ -752,8 +752,6 @@ export interface ChatModelPeer {
   outputUsdPerMillion: number | null
   /** Null when the peer advertises no cached-input price (cached tokens then cost the input price). */
   cachedInputUsdPerMillion: number | null
-  /** Set when it also has cache-write or long-context prices, which a cost estimate can't use yet. */
-  extendedPricing?: true
   reputation: number | null
   /** The free-tier program this offer is served under; on a priced offer, its free allowance. */
   freeTier: FreeTierProgramView | null
@@ -896,6 +894,11 @@ export interface Peer {
     inputUsdPerMillion: number | null
     outputUsdPerMillion: number | null
     cachedInputUsdPerMillion: number | null
+    /**
+     * What a price cap judges, when the service also has cache-write or long-context prices: the most it can
+     * charge, with half the cache-write price as input, since that may be up to twice the input cap.
+     */
+    capPrices?: { inputUsdPerMillion: number; outputUsdPerMillion: number; cachedInputUsdPerMillion: number | null }
     categories: string[]
     /** Wire APIs the seller serves this model on, e.g. "openai-chat-completions", "anthropic-messages". */
     apiProtocols?: string[]

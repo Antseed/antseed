@@ -89,12 +89,13 @@ There are no separate usage receipts. Billing is the seller's report of each req
 Token cost uses the seller's per-service prices in USD per million tokens:
 
 ```text title="token cost"
-costUSD = (freshInputTokens × inputUsdPerMillion
+costUSD = ((freshInputTokens − cacheWriteInputTokens) × inputUsdPerMillion
+         + cacheWriteInputTokens × cacheWriteUsdPerMillion
          + cachedInputTokens × cachedInputUsdPerMillion
          + outputTokens × outputUsdPerMillion) / 1,000,000
 ```
 
-`cachedInputUsdPerMillion` defaults to `inputUsdPerMillion` when the seller does not set it. When a service sets `cacheWriteUsdPerMillion`, the fresh tokens written to the prompt cache cost that price instead of the input price. When it sets `contextTiers`, the highest tier whose `aboveInputTokens` is below the request's whole input (fresh, cached and cache writes together) replaces the prices of every token, output included. Image, video and speech services add a per-unit charge (`output_images`, `video_generations`, `video_seconds`, or `input_characters`) from the billing model in their metadata; see [Media billing](/docs/provide/media). Each paid video gets its own one-off channel bound to that request.
+`cachedInputUsdPerMillion` and `cacheWriteUsdPerMillion` default to `inputUsdPerMillion` when the seller does not set them, and `cacheWriteInputTokens` is 0 when it is not reported. When a service sets `contextTiers`, the highest tier whose `aboveInputTokens` is below fresh plus cached input replaces the prices of every token, output included. Cache writes are already a part of the fresh input. Image, video and speech services add a per-unit charge (`output_images`, `video_generations`, `video_seconds`, or `input_characters`) from the billing model in their metadata; see [Media billing](/docs/provide/media). Each paid video gets its own one-off channel bound to that request.
 
 ### SpendingAuth metadata
 

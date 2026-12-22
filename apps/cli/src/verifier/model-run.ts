@@ -618,6 +618,8 @@ export function auditableSellers(
  * The seller's price for the model, as the buyer's router reads it: a provider's offer for the
  * service (or that provider's defaults) is final, so an invalid one is refused rather than replaced
  * by a cheaper or valid fallback, which would let the audit pick a seller the buyer never routes to.
+ * Audit requests pin the seller, not this provider, so a provider that stops serving doesn't end an audit. The
+ * proxy may pick another of the seller's offers, but only one that asks no more at the context tier the request reaches.
  */
 function resolveAdvertisedOffer(
   peer: PeerInfo,

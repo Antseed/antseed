@@ -1,4 +1,4 @@
-import { billedTokenPricing, computeUsageCostUsdc, isExposedResponseHeader, selectPricingLevel, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse, type TokenPricingUsdPerMillion } from '@antseed/node'
+import { billedTokenPricing, computeUsageCostUsdc, hasExtendedTokenPricing, isExposedResponseHeader, selectPricingLevel, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse, type TokenPricingUsdPerMillion } from '@antseed/node'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
 import { extractRequestedService } from './request-utils.js'
@@ -149,8 +149,17 @@ export const ROUTER_PEER_ID_HEADER = 'x-antseed-router-peer-id'
 export const ROUTER_SERVICE_HEADER = 'x-antseed-router-service'
 export const ROUTER_RANK_HEADER = 'x-antseed-router-rank'
 
-/** Headers only the buyer sets: which router ranked a request, and why routing picked its seller. */
-const BUYER_ROUTING_HEADERS = new Set([ROUTER_PEER_ID_HEADER, ROUTER_SERVICE_HEADER, ROUTER_RANK_HEADER, ROUTE_SELECTION_HEADER])
+/** What a whole answer cost, as the buyer signs for it. */
+export const COST_HEADER = 'x-antseed-estimated-cost-usd'
+
+/**
+ * On a streamed answer of a service with cache-write or long-context prices: the price headers are its base prices,
+ * and what the answer costs can't be worked out from them. A whole answer carries its cost instead.
+ */
+export const EXTENDED_PRICING_HEADER = 'x-antseed-extended-pricing'
+
+/** Headers only the buyer sets: which router ranked a request, why routing picked its seller, and how it is priced. */
+const BUYER_ROUTING_HEADERS = new Set([EXTENDED_PRICING_HEADER, ROUTER_PEER_ID_HEADER, ROUTER_SERVICE_HEADER, ROUTER_RANK_HEADER, ROUTE_SELECTION_HEADER])
 
 /**
  * The seller's headers a buyer passes on to its client: Antseed's own and the
@@ -192,7 +201,7 @@ export function attachAntseedTelemetryHeaders(
   headers['x-antseed-output-tokens'] = String(telemetry.usage.outputTokens)
   headers['x-antseed-total-tokens'] = String(telemetry.usage.totalTokens)
   if (telemetry.estimatedCostUsd !== null && Number.isFinite(telemetry.estimatedCostUsd)) {
-    headers['x-antseed-estimated-cost-usd'] = telemetry.estimatedCostUsd.toFixed(6)
+    headers[COST_HEADER] = telemetry.estimatedCostUsd.toFixed(6)
   }
   return headers
 }
@@ -214,7 +223,9 @@ export function attachStreamingAntseedHeaders(
   const service = extractRequestedService(request)
   if (service) headers['x-antseed-service'] = service
   const provider = pickProviderForPeer(selectedPeer, request)
-  setPricingHeaders(headers, resolvedPricing(billedTokenPricing(selectedPeer, request)))
+  const advertised = billedTokenPricing(selectedPeer, request)
+  setPricingHeaders(headers, resolvedPricing(advertised))
+  if (hasExtendedTokenPricing(advertised)) headers[EXTENDED_PRICING_HEADER] = '1'
   setUnitPricedHeader(headers, selectedPeer, provider, service)
   return headers
 }

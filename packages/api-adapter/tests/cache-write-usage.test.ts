@@ -1,0 +1,113 @@
+import { describe, expect, it } from 'vitest';
+import { createStreamingAdapter, extractUsage, transformResponse, type ServiceApiProtocol } from '../src/index.js';
+
+const MESSAGES = 'anthropic-messages';
+const CHAT = 'openai-chat-completions';
+const RESPONSES = 'openai-responses';
+const PROTOCOLS: ServiceApiProtocol[] = [MESSAGES, CHAT, RESPONSES];
+const PAIRS = PROTOCOLS.flatMap((from) => PROTOCOLS.filter((to) => to !== from).map((to) => ({ from, to })));
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+/** 100 input tokens: 20 plain, 50 read from the cache and 30 written to it. */
+const SPLIT = { inputTokens: 100, outputTokens: 7, freshInputTokens: 50, cachedInputTokens: 50, cacheWriteInputTokens: 30 };
+
+const USAGE: Partial<Record<ServiceApiProtocol, Record<string, unknown>>> = {
+  [MESSAGES]: { input_tokens: 20, cache_read_input_tokens: 50, cache_creation_input_tokens: 30, output_tokens: 7 },
+  [CHAT]: { prompt_tokens: 100, completion_tokens: 7, total_tokens: 107, prompt_tokens_details: { cached_tokens: 50, cache_write_tokens: 30 } },
+  [RESPONSES]: { input_tokens: 100, output_tokens: 7, total_tokens: 107, input_tokens_details: { cached_tokens: 50, cache_write_tokens: 30 } },
+};
+
+function sellerJson(protocol: ServiceApiProtocol): Record<string, unknown> {
+  const usage = USAGE[protocol];
+  if (protocol === MESSAGES) {
+    return { id: 'msg_1', type: 'message', role: 'assistant', model: 'example-model', content: [{ type: 'text', text: 'Done.' }], stop_reason: 'end_turn', stop_sequence: null, usage };
+  }
+  if (protocol === CHAT) {
+    return { id: 'chatcmpl-1', object: 'chat.completion', model: 'example-model', choices: [{ index: 0, message: { role: 'assistant', content: 'Done.' }, finish_reason: 'stop' }], usage };
+  }
+  return {
+    id: 'resp_1', object: 'response', model: 'example-model', status: 'completed',
+    output: [{ id: 'msg_1', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Done.', annotations: [] }] }],
+    usage,
+  };
+}
+
+const event = (name: string, data: Record<string, unknown>) => `event: ${name}\ndata: ${JSON.stringify({ type: name, ...data })}\n\n`;
+
+function sellerStream(protocol: ServiceApiProtocol): string {
+  if (protocol === MESSAGES) {
+    return event('message_start', { message: { ...sellerJson(MESSAGES), content: [], stop_reason: null, usage: { ...USAGE[MESSAGES], output_tokens: 1 } } })
+      + event('content_block_start', { index: 0, content_block: { type: 'text', text: '' } })
+      + event('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'Done.' } })
+      + event('content_block_stop', { index: 0 })
+      + event('message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 7 } })
+      + event('message_stop', {});
+  }
+  if (protocol === CHAT) {
+    const chunk = (choices: unknown[], extra: Record<string, unknown> = {}) => `data: ${JSON.stringify({ id: 'chatcmpl-1', object: 'chat.completion.chunk', model: 'example-model', choices, ...extra })}\n\n`;
+    return chunk([{ index: 0, delta: { role: 'assistant', content: 'Done.' }, finish_reason: null }])
+      + chunk([{ index: 0, delta: {}, finish_reason: 'stop' }])
+      + chunk([], { usage: USAGE[CHAT] })
+      + 'data: [DONE]\n\n';
+  }
+  return event('response.created', { response: { id: 'resp_1', model: 'example-model', status: 'in_progress' } })
+    + event('response.output_text.delta', { delta: 'Done.' })
+    + event('response.completed', { response: sellerJson(RESPONSES) });
+}
+
+function translate(from: ServiceApiProtocol, to: ServiceApiProtocol, streamRequested: boolean): string {
+  const answer = transformResponse({
+    requestId: 'req-cache-write', statusCode: 200, headers: { 'content-type': 'application/json' },
+    body: encoder.encode(JSON.stringify(sellerJson(from))),
+  }, { from, to, streamRequested });
+  return decoder.decode(answer!.body);
+}
+
+function translateStream(from: ServiceApiProtocol, to: ServiceApiProtocol, stream = sellerStream(from)): string {
+  const adapter = createStreamingAdapter({ from, to })!;
+  adapter.adaptStart({ requestId: 'req-cache-write', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
+  return adapter.adaptChunk({ requestId: 'req-cache-write', data: encoder.encode(stream), done: false })
+    .concat(adapter.adaptChunk({ requestId: 'req-cache-write', data: new Uint8Array(0), done: true }))
+    .map((chunk) => decoder.decode(chunk.data)).join('');
+}
+
+/** The usage a client ends up with: every reported field, a later event's value replacing an earlier one. */
+function clientUsage(stream: string): Record<string, unknown> {
+  const merged: Record<string, unknown> = {};
+  for (const line of stream.split('\n')) {
+    if (!line.startsWith('data: {')) continue;
+    const data = JSON.parse(line.slice(6)) as Record<string, any>;
+    Object.assign(merged, data.usage ?? data.response?.usage ?? data.message?.usage ?? {});
+  }
+  return merged;
+}
+
+describe('cache counts of a translated answer', () => {
+  it.each(PAIRS)('$from to $to keeps the reads and writes of a JSON answer', ({ from, to }) => {
+    expect(extractUsage(JSON.parse(translate(from, to, false)) as Record<string, unknown>)).toEqual(SPLIT);
+  });
+
+  it.each(PAIRS)('$from to $to keeps them in a stream', ({ from, to }) => {
+    expect(extractUsage({ usage: clientUsage(translateStream(from, to)) })).toEqual(SPLIT);
+  });
+
+  it.each(PAIRS)('$from to $to keeps them in a stream rebuilt from a JSON answer', ({ from, to }) => {
+    const stream = translate(from, to, true);
+    expect(extractUsage({ usage: clientUsage(stream) })).toEqual(SPLIT);
+    if (to === MESSAGES) {
+      const start = JSON.parse(stream.split('\n').find((line) => line.startsWith('data: '))!.slice(6)) as Record<string, any>;
+      expect(start.message.usage).toEqual({ input_tokens: 20, cache_read_input_tokens: 50, cache_creation_input_tokens: 30, output_tokens: 0 });
+    }
+  });
+
+  it('keeps a write count the final report repeats the input without, and drops one it corrects to 0', () => {
+    const early = event('response.created', { response: { id: 'resp_1', model: 'example-model', usage: USAGE[RESPONSES] } });
+    const ending = (details: Record<string, unknown>) => early + event('response.output_text.delta', { delta: 'Done.' })
+      + event('response.completed', { response: { ...sellerJson(RESPONSES), usage: { ...USAGE[RESPONSES], input_tokens_details: details } } });
+    const read = (details: Record<string, unknown>) => extractUsage({ usage: clientUsage(translateStream(RESPONSES, MESSAGES, ending(details))) });
+    expect(read({ cached_tokens: 50 })).toEqual(SPLIT);
+    expect(read({ cached_tokens: 50, cache_write_tokens: 0 })).toEqual({ ...SPLIT, cacheWriteInputTokens: 0 });
+  });
+});

@@ -58,6 +58,12 @@ describe('policy matching', () => {
     expect(matchingPeers({ maxInputUsdPerMillion: 0.5 }, peers)).toHaveLength(0)
     expect(matchingPeers({ allowedPeerLists: ['own'] }, peers, [{ id: 'own', name: 'Own', description: null, peerIds: [B], createdAt: 0 }])).toEqual([peers[1]])
   })
+  it('judges a seller by the most its service can charge, as the buyer does', () => {
+    const [service] = peer(A).services
+    const tiered = peer(A, { services: [{ ...service!, capPrices: { inputUsdPerMillion: 4, outputUsdPerMillion: 6, cachedInputUsdPerMillion: null } }] })
+    expect(matchingPeers({ maxInputUsdPerMillion: 2 }, [tiered, peer(B)])).toEqual([peer(B)])
+    expect(matchingPeers({ maxInputUsdPerMillion: 4, maxOutputUsdPerMillion: 6 }, [tiered])).toHaveLength(1)
+  })
   it('narrows like the gateway: allow lists intersect, caps take the lower', () => {
     expect(combinePolicies({ allowedPeerIds: [A, B], maxInputUsdPerMillion: 3 }, { allowedPeerIds: [B], maxInputUsdPerMillion: 5 }))
       .toEqual({ allowedPeerIds: [B], maxInputUsdPerMillion: 3 })

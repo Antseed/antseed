@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
 import { addActiveMember, call, FakeConsoleAuth, memberPrincipal, startConsole, tempDataDir, testDeps } from '../console-api/test-support.js'
-import { CHAT_KEY_LABEL, chatRouteRegistrar, estimateCost, mapChatModels } from './routes.js'
+import { CHAT_KEY_LABEL, chatRouteRegistrar, estimateCost } from './routes.js'
 
 const PEER = 'ab'.repeat(20)
 
@@ -34,7 +34,9 @@ async function fakeGateway(
       onTurn()
       const last = body.messages[body.messages.length - 1]
       const toolTurn = last.role !== 'tool' && !String(JSON.stringify(last.content)).includes('second question')
-      res.writeHead(200, { 'content-type': 'text/event-stream', 'x-antseed-peer-id': PEER })
+      const asked = JSON.stringify(last.content)
+      const pricingHeaders = asked.includes('tiered stream') ? { 'x-antseed-extended-pricing': '1' } : asked.includes('tiered whole') ? { 'x-antseed-estimated-cost-usd': '0.012500' } : {}
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'x-antseed-peer-id': PEER, ...pricingHeaders })
       const send = (delta: unknown, finish: string | null = null) => res.write(`data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', created: 1, model: body.model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`)
       if (toolTurn) {
         send({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: toolCall }] })
@@ -119,6 +121,19 @@ test('POST /chat runs the agent through the gateway with the member\'s Web chat 
     assert.equal((saved.body as { messages: unknown[] }).messages.length, 4)
     assert.equal((await call(server.port, 'DELETE', `/console/api/chat/threads/chat_1?workspace=${workspace.id}`, { who: 'dana' })).status, 204)
     assert.equal((await call(server.port, 'GET', `/console/api/chat/threads/chat_1?workspace=${workspace.id}`, { who: 'dana' })).status, 404)
+
+    // The model list still shows flat prices of $2 / $10. A stream says when they aren't the whole story, so its cost
+    // is unknown rather than too low; an answer the seller sent whole carries what it cost.
+    const costOf = async (id: string, text: string) => {
+      const turn = await call(server.port, 'POST', '/console/api/chat', {
+        who: 'dana', body: { workspaceId: workspace.id, model: 'agent-model', peerId: PEER, id, messages: [{ id: 'u1', role: 'user', parts: [{ type: 'text', text: `${text} (a second question)` }] }] },
+      })
+      const events = turn.text.split('\n').filter((line) => line.startsWith('data: {')).map((line) => JSON.parse(line.slice(6)))
+      return events.find((event) => event.type === 'finish').messageMetadata.costUsd
+    }
+    assert.equal(await costOf('chat_flat', 'flat'), 0.003)
+    assert.equal(await costOf('chat_tiers', 'tiered stream'), null)
+    assert.equal(await costOf('chat_whole', 'tiered whole'), 0.0125)
   } finally {
     await server.close()
     await upstream.close()
@@ -315,11 +330,5 @@ test('estimateCost prices each token kind at the serving peer\'s advertised rate
   assert.equal(estimateCost({ inputTokens: 1000, cachedInputTokens: 400, outputTokens: 100 }, peer), (600 * 2 + 400 * 0.5 + 100 * 10) / 1_000_000)
   assert.equal(estimateCost({ inputTokens: 1000, cachedInputTokens: 400, outputTokens: 0 }, { ...peer, cachedInputUsdPerMillion: null }), 1000 * 2 / 1_000_000)
   assert.equal(estimateCost({ inputTokens: 10, cachedInputTokens: 0, outputTokens: 1 }, undefined), null)
-  // Cache-write prices and context tiers are not estimated: unknown rather than too low.
-  const row = (prices: object) => ({ data: [{ id: 'm', peers: [{ peerId: 'a'.repeat(40), inputUsdPerMillion: 1, outputUsdPerMillion: 1, ...prices }] }] })
-  const step = (prices: object) => estimateCost({ inputTokens: 2000, cachedInputTokens: 0, outputTokens: 100 }, mapChatModels(row(prices))[0]!.peers[0])
-  assert.equal(step({}), 2100 / 1_000_000)
-  assert.equal(step({ contextTiers: [{ aboveInputTokens: 1000, inputUsdPerMillion: 2, outputUsdPerMillion: 4 }] }), null)
-  assert.equal(step({ cacheWriteUsdPerMillion: 2 }), null)
   assert.equal(estimateCost({ inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 }, undefined), 0)
 })

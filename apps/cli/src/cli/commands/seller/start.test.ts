@@ -1053,11 +1053,11 @@ test('configured cache-write prices and context tiers reach the provider, whose 
   const flat = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 };
   const contextTiers = [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 22.5 }];
   const config = { plugin: 'openai', services: { extended: { pricing: { ...flat, cacheWriteUsdPerMillion: 3.75, contextTiers } }, flat: { pricing: flat }, inherited: {} } };
-  const provider = { name: 'openai', pricing: { defaults: flat, services: { extended: { ...flat }, flat: { ...flat } } } };
+  const provider = { pricing: { defaults: flat, services: { extended: { ...flat }, flat: { ...flat } } } };
   applyExtendedPricing(provider, config);
   assert.deepEqual(provider.pricing.services, { extended: { ...flat, cacheWriteUsdPerMillion: 3.75, contextTiers }, flat });
   // A plugin with no price of its own for the service would bill it flat, so the seller doesn't start.
-  assert.throws(() => applyExtendedPricing({ name: 'openai', pricing: { defaults: flat } }, config), /does not price "extended"/);
+  assert.throws(() => applyExtendedPricing({ pricing: { defaults: flat } }, config), /does not price "extended"/);
 });
 
 /** A seller whose config file names no display name; `readOnly` makes it unwritable, as when it is mounted read-only. */

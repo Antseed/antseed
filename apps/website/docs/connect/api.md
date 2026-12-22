@@ -221,7 +221,7 @@ Non-streaming responses carry telemetry headers:
 | `x-antseed-unit-priced` | `1` when the seller charges for this service per unit (an image, a second of video, a speech character), so zero token prices don't make it free; else `0` |
 | `x-antseed-route-selection` | On model-routed requests: why this seller served it, as base64url JSON. See [Which seller served a request](/docs/api/routing#which-seller-served-a-request). |
 
-Streaming responses carry only the request id, seller identity, price and route-selection headers, plus `x-antseed-first-token-ms`, because token counts are not known when headers are sent. For authoritative per-channel totals, run `antseed buyer metering`.
+Streaming responses carry only the request id, seller identity, price and route-selection headers, plus `x-antseed-first-token-ms` and, for a service with cache-write or long-context prices, `x-antseed-extended-pricing: 1`, because token counts are not known when headers are sent. For authoritative per-channel totals, run `antseed buyer metering`.
 
 ## Errors
 

@@ -14,6 +14,7 @@ import { configFromObject, loadConfig, saveConfig } from './loader.js';
 import type { SellerProviderConfig } from './types.js';
 import { createDefaultConfig } from './defaults.js';
 import { deriveDisplayNameFromPeerId, shouldDeriveDisplayName } from './identity-display-name.js';
+import { buildRouterRuntimeEnvFromBuyerConfig } from '../cli/commands/buyer/start.js';
 
 async function withTempConfig(contents: string, fn: (configPath: string) => Promise<void>): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-cli-config-'));
@@ -1794,4 +1795,15 @@ test('loadConfig keeps a service\'s cache-write price and context tiers, and ref
   await assert.rejects(load(seller({ defaults: extended })), /seller\.providers\.openai\.defaults can't have cacheWriteUsdPerMillion or contextTiers/);
   await assert.rejects(load({ buyer: { maxPricing: { defaults: extended } } }), /buyer\.maxPricing\.defaults can't have cacheWriteUsdPerMillion or contextTiers/);
   await assert.rejects(load(seller({ services: { 'example-model': { pricing: { ...extended, contextTiers: 'none' } } } })), /contextTiers must be a list of 1 to 4 tiers/);
+});
+
+test('buyer.maxPricing is one cap for every seller: a provider or service entry in it reaches neither the proxy nor the router plugin', async () => {
+  const cap = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 };
+  const dear = { inputUsdPerMillion: 30, outputUsdPerMillion: 150 };
+  const maxPricing = { defaults: cap, providers: { openai: { defaults: dear, services: { 'example-model': dear } } }, services: { 'example-model': dear } };
+  await withTempConfig(JSON.stringify({ buyer: { maxPricing } }), async (configPath) => {
+    const { buyer } = await loadConfig(configPath);
+    assert.deepEqual(buyer.maxPricing, { defaults: cap });
+    assert.deepEqual(JSON.parse(buildRouterRuntimeEnvFromBuyerConfig(buyer)['ANTSEED_MAX_PRICING_JSON']!), { defaults: cap });
+  });
 });

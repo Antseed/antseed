@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { CACHE_WRITE_CAP_INPUT_MULTIPLE, type ModelRoutingPreferences } from '@antseed/node'
-import { formatUsd } from './offer-pricing.js'
+import { formatUsd } from '../format-usd.js'
 import {
   findModelRoute,
   isFreeOnlyPolicy,

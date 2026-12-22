@@ -90,18 +90,20 @@ export interface TokenPricingUsdPerMillion {
   cachedInputUsdPerMillion?: number;
 }
 
-/** The prices of a request whose input is above `aboveInputTokens`. They replace the base prices for all its tokens. */
-export interface ContextPricingTier extends TokenPricingUsdPerMillion {
-  /** The tier applies when fresh input, cache reads and cache writes together are more than this. */
-  aboveInputTokens: number;
-  /** As `ServiceTokenPricing.cacheWriteUsdPerMillion`, falling back to the tier's own input price. */
+/** The prices one request is billed at: a service's base prices, or those of a tier. */
+export interface PricingLevel extends TokenPricingUsdPerMillion {
+  /** Price of input tokens the upstream writes to its prompt cache. Absent: this level's input price. */
   cacheWriteUsdPerMillion?: number;
 }
 
+/** The prices of a request whose input is above `aboveInputTokens`. They replace the base prices for all its tokens. */
+export interface ContextPricingTier extends PricingLevel {
+  /** The tier applies when fresh plus cached input is more than this. Cache writes are a part of the fresh input. */
+  aboveInputTokens: number;
+}
+
 /** One service's prices. Only a service carries the two extended ones (metadata v21+), never a provider's defaults. */
-export interface ServiceTokenPricing extends TokenPricingUsdPerMillion {
-  /** Price of input tokens the upstream writes to its prompt cache. Absent: the input price. */
-  cacheWriteUsdPerMillion?: number;
+export interface ServiceTokenPricing extends PricingLevel {
   /** Long-context price levels, thresholds ascending. */
   contextTiers?: readonly ContextPricingTier[];
 }

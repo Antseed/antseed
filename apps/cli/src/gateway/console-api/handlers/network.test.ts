@@ -213,6 +213,16 @@ test('peer services price each service from its own entry or the provider defaul
   ])
 })
 
+test('a service with cache-write or long-context prices carries what a price cap judges it by', () => {
+  const flat = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+  const capPrices = (prices: object) => peerServices({ ...PEERS_BODY.peers[0], providerPricing: { openai: { defaults: flat, services: { 'open-model-a': { ...flat, ...prices } } } } } as Record<string, unknown>)
+    .find(({ service }) => service === 'open-model-a')!.capPrices
+  assert.equal(capPrices({}), undefined)
+  assert.deepEqual(capPrices({ contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 4, outputUsdPerMillion: 3 }] }), { inputUsdPerMillion: 4, outputUsdPerMillion: 3, cachedInputUsdPerMillion: null })
+  // A cache-write price may be up to twice the input cap.
+  assert.deepEqual(capPrices({ cacheWriteUsdPerMillion: 5 }), { inputUsdPerMillion: 2.5, outputUsdPerMillion: 2, cachedInputUsdPerMillion: null })
+})
+
 test('peer services and model offers carry a service’s own free-tier program', () => {
   const row = {
     ...PEERS_BODY.peers[0],

@@ -39,7 +39,7 @@ import { createHmac } from 'node:crypto'
 import { join } from 'node:path'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
 import { convertToModelMessages, createIdGenerator, isToolUIPart, stepCountIs, streamText, type UIMessage } from 'ai'
-import { coveredByFreeAllowance } from '../../proxy/telemetry.js'
+import { COST_HEADER, coveredByFreeAllowance, EXTENDED_PRICING_HEADER } from '../../proxy/telemetry.js'
 import { GATEWAY_CONTROL_HEADER } from '../../routing-policy/policy.js'
 import { isOrgAdmin, requestActor, requireWorkspaceAccess } from '../console-api/access.js'
 import type { ConsoleDeps } from '../console-api/deps.js'
@@ -302,8 +302,10 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
           usage.cachedInputTokens += step.cachedInputTokens
           usage.outputTokens += step.outputTokens
           // The seller's free allowance covered this step: nothing was charged.
-          const covered = coveredByFreeAllowance(part.response.headers ?? {})
-          const stepCost = covered ? 0 : estimateCost(step, known?.peers.find((peer) => peer.peerId === peerId))
+          const headers = part.response.headers ?? {}
+          const covered = coveredByFreeAllowance(headers)
+          // An answer the seller sent whole carries its cost. A stream says when the list's prices can't give it.
+          const stepCost = covered ? 0 : headers[COST_HEADER] ? Number(headers[COST_HEADER]) : headers[EXTENDED_PRICING_HEADER] ? null : estimateCost(step, known?.peers.find((peer) => peer.peerId === peerId))
           costUsd = costUsd === null || stepCost === null ? null : costUsd + stepCost
           return metadata()
         },
@@ -395,9 +397,9 @@ function stepTokens(usage: { inputTokens?: number; outputTokens?: number; inputT
  * tokens; cached input at the input price when none is advertised). Null when
  * the peer or its prices are unknown.
  */
-export function estimateCost(tokens: StepTokens, peer: Pick<ChatModelPeer, 'inputUsdPerMillion' | 'outputUsdPerMillion' | 'cachedInputUsdPerMillion' | 'extendedPricing'> | undefined): number | null {
+export function estimateCost(tokens: StepTokens, peer: Pick<ChatModelPeer, 'inputUsdPerMillion' | 'outputUsdPerMillion' | 'cachedInputUsdPerMillion'> | undefined): number | null {
   if (tokens.inputTokens === 0 && tokens.outputTokens === 0) return 0
-  if (!peer || peer.extendedPricing || peer.inputUsdPerMillion === null || peer.outputUsdPerMillion === null) return null
+  if (!peer || peer.inputUsdPerMillion === null || peer.outputUsdPerMillion === null) return null
   const cached = Math.min(tokens.cachedInputTokens, tokens.inputTokens)
   const cachedPrice = peer.cachedInputUsdPerMillion ?? peer.inputUsdPerMillion
   return ((tokens.inputTokens - cached) * peer.inputUsdPerMillion + cached * cachedPrice + tokens.outputTokens * peer.outputUsdPerMillion) / 1_000_000
@@ -443,7 +445,6 @@ export function mapChatModels(body: unknown): ChatModel[] {
           inputUsdPerMillion: number(peer['inputUsdPerMillion']),
           outputUsdPerMillion: number(peer['outputUsdPerMillion']),
           cachedInputUsdPerMillion: number(peer['cachedInputUsdPerMillion']),
-          ...(peer['contextTiers'] !== undefined || peer['cacheWriteUsdPerMillion'] !== undefined ? { extendedPricing: true as const } : {}),
           reputation: number(peer['effectiveReputationScore'] ?? peer['reputationScore']),
           freeTier: normalizeFreeTierProgram(peer['freeTier']),
         }

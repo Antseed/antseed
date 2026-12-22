@@ -6,7 +6,7 @@ import {
   validateUnitBillingModelV1,
 } from '@antseed/protocol/billing';
 import type { ServiceTokenPricing } from '@antseed/protocol/peer-metadata';
-import { pricingLevels, selectPricingLevel } from '@antseed/protocol/token-pricing';
+import { hasExtendedTokenPricing, selectPricingLevel } from '@antseed/protocol/token-pricing';
 
 /** Token pricing for a service (USDC per million tokens). A cached-input price that is not set is the input price. */
 export type ServicePricing = ServiceTokenPricing;
@@ -133,19 +133,25 @@ const PROMPT_ESTIMATE_TIER_MARGIN = 2;
 /**
  * The most a request can cost when only its prompt estimate and its largest
  * output are known: all input at the dearest of the input, cached and
- * cache-write prices. When the prompt could reach a context tier, each level
- * is priced for the most input that falls under it, and the dearest counts.
+ * cache-write prices. With context tiers the prompt may come out larger than
+ * its estimate, each level it could reach is priced for the most input that
+ * falls under it, and the dearest counts.
  */
 export function computeMaxCostUsdc(inputTokens: number, outputTokens: number, pricing: ServicePricing): bigint {
-  const largestPrompt = inputTokens * PROMPT_ESTIMATE_TIER_MARGIN;
+  const largestPrompt = pricing.contextTiers ? inputTokens * PROMPT_ESTIMATE_TIER_MARGIN : inputTokens;
   const tiers = pricing.contextTiers?.filter((tier) => largestPrompt > tier.aboveInputTokens) ?? [];
-  const mostInput = tiers.length > 0 ? [...tiers.map((tier) => tier.aboveInputTokens), largestPrompt] : [inputTokens];
   let most = 0n;
-  for (const [i, level] of pricingLevels({ ...pricing, contextTiers: tiers }).entries()) {
-    const cost = computeCostUsdc(mostInput[i]!, outputTokens, {
+  for (const [i, level] of [pricing, ...tiers].entries()) {
+    // A level ends where the next one starts.
+    const mostInput = tiers[i]?.aboveInputTokens ?? largestPrompt;
+    const dearest = {
       inputUsdPerMillion: Math.max(level.inputUsdPerMillion, level.cachedInputUsdPerMillion ?? 0, level.cacheWriteUsdPerMillion ?? 0),
       outputUsdPerMillion: level.outputUsdPerMillion,
-    });
+    };
+    // Rounded up beside a cache-write price or tiers, so it is never below what the seller bills.
+    const cost = hasExtendedTokenPricing(pricing)
+      ? BigInt(Math.ceil(costBaseUnits(mostInput, outputTokens, dearest).baseUnits))
+      : computeCostUsdc(mostInput, outputTokens, dearest);
     if (cost > most) most = cost;
   }
   return most;

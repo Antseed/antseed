@@ -3,7 +3,7 @@
  * price tiers. Their limits, their validation, and which price level a request
  * is billed at. The cost itself is computed in `@antseed/buyer-core/pricing`.
  */
-import type { ContextPricingTier, ServiceTokenPricing } from './peer-metadata.js';
+import type { ContextPricingTier, PricingLevel, ServiceTokenPricing } from './peer-metadata.js';
 
 /** Most long-context tiers one service may announce. */
 export const MAX_CONTEXT_PRICING_TIERS = 4;
@@ -14,8 +14,7 @@ export const MAX_EXTENDED_USD_PER_MILLION = 1_000_000;
 /** A buyer accepts a cache-write price up to this multiple of its input cap. */
 export const CACHE_WRITE_CAP_INPUT_MULTIPLE = 2;
 
-/** The prices one request is billed at: the base prices, or those of a tier. */
-export type PricingLevel = Omit<ContextPricingTier, 'aboveInputTokens'>;
+export type { PricingLevel };
 
 /** Whether a price needs a buyer that knows cache-write prices and context tiers. */
 export function hasExtendedTokenPricing(pricing: ServiceTokenPricing | null | undefined): boolean {

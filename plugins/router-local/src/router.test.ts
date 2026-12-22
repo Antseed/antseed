@@ -120,6 +120,20 @@ describe('LocalRouter', () => {
     expect(reason({ cachedInputUsdPerMillion: 0.3, contextTiers: [{ ...tier, cachedInputUsdPerMillion: 0.6 }] })).toBeNull();
   });
 
+  it('scores a seller at the context tier the request reaches, and by a cache-write price above its input price', () => {
+    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 10 } } });
+    const seller = (seed: string, pricing: object) => makePeer({ peerId: seed.repeat(40) as PeerInfo['peerId'], providerPricing: {
+      anthropic: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'model-x': { inputUsdPerMillion: 1, outputUsdPerMillion: 1, ...pricing } } },
+    } });
+    const flat = seller('b', { inputUsdPerMillion: 2 });
+    const tiered = seller('c', { contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 1 }] });
+    const request = makeRequest('model-x');
+    const long = { ...request, body: new TextEncoder().encode(JSON.stringify({ model: 'model-x', messages: [{ role: 'user', content: 'Hello there. '.repeat(2_000) }] })) };
+    expect(router.selectPeer(request, [flat, tiered])).toBe(tiered);
+    expect(router.selectPeer(long, [flat, tiered])).toBe(flat);
+    expect(router.selectPeer(request, [flat, seller('d', { cacheWriteUsdPerMillion: 5 })])).toBe(flat);
+  });
+
   it('does not let a healthy chat-only provider stand in for a failing video provider', () => {
     const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 1_000, outputUsdPerMillion: 1_000 } } });
     const price = { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'video-x': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } };
