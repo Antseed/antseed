@@ -9,7 +9,6 @@ import { AUDITOR_ROLE, TEE_LEVEL, type VerificationV2Suite } from '@antseed/node
 import { TEE_VERIFIER_ID, teeControlFileName, type TeeClaim, type TeeEvidence, type TeeSnapshot } from '@antseed/node/tee-status'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { loadBuyerProxySnapshot, type BuyerProxySnapshot } from '../model-run.js'
-import { payoutOf } from '../run-chain.js'
 import { peerComparisonKey } from '../utils.js'
 import { outcome, type PublishOutcome } from './outcome.js'
 import { submitTeeAttestation, type TeeLevelVerdictLike } from './tee.js'
@@ -327,7 +326,7 @@ export async function attestTeeSellers(input: {
   if (!await suite.auditorRegistry.canActAt(self, epoch, AUDITOR_ROLE.TEE_ATTESTATION)) {
     return { standing: outcome('skipped', `${self} does not hold the TEE attestation role in epoch ${epoch}`), sellers: [] }
   }
-  const payout = await payoutOf(suite, epoch, self)
+  const payout = await suite.auditorRegistry.payoutOfAt(self, epoch)
   const snapshot = await (input.loadSnapshot ?? loadBuyerProxySnapshot)(dataDir)
   const peers = snapshot.peers.filter((peer) => parseVerifierCapabilities(peer.capabilities).supported.includes(TEE_VERIFIER_ID))
   const sellers: Array<TeeAttestOutcome & { peerId: string }> = []

@@ -4,7 +4,7 @@ import { canonicalHashBytes32, canonicalJsonStringify } from '@antseed/fingerpri
 import { VERIFIER_VERDICT, type ServiceAuditedEvent, type VerificationV2Suite, type VerifierVerdict } from '@antseed/node/payments'
 import type { SameCheckCandidate, SameCheckConfirmationV1, SameCheckDecision } from '../same-check.js'
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
-import type { ReportEvent } from '../pending-confirmations.js'
+import { VERDICT_NAMES, type ReportEvent } from '../pending-confirmations.js'
 import type { AlreadyOnChain, DeltaCandidate, SubmissionCandidate } from '../submission-delta.js'
 import { asError, normalized } from '../utils.js'
 
@@ -47,11 +47,11 @@ export function asServiceAudited(event: ServiceAuditedEvent): ReportEvent {
 }
 
 /** The same-check's candidate for one row, with the model's verdict and checks alone. */
-export function sameCheckCandidate(row: ModelAuditSellerResultV1, verdict: number, flaggedBy: SameCheckCandidate['flaggedBy'], passedBy: SameCheckCandidate['passedBy']): SameCheckCandidate {
+export function sameCheckCandidate(row: ModelAuditSellerResultV1, verdict: VerifierVerdict, flaggedBy: SameCheckCandidate['flaggedBy'], passedBy: SameCheckCandidate['passedBy']): SameCheckCandidate {
   return {
     agentId: BigInt(row.agentId),
     serviceHash: row.serviceHash,
-    verdict: verdict as VerifierVerdict,
+    verdict,
     auditedAt: row.auditedAt ?? 0,
     peerId: row.peerId,
     flaggedBy,
@@ -80,7 +80,7 @@ export interface ModuleGuards {
 export interface GuardedRow {
   agentId: bigint
   serviceHash: string
-  verdict: number
+  verdict: VerifierVerdict
   flags: number
   /** When its audit finished (`PreparedModelAudit.auditedAt`). */
   auditedAt: number
@@ -101,42 +101,52 @@ export async function guardRows<R extends GuardedRow>(
 ): Promise<{ kept: R[]; dropped: DroppedRow[] }> {
   let kept = [...rows]
   const dropped: DroppedRow[] = []
-  const drop = (row: R, reason: string, code: string, held = false) => {
-    dropped.push({ agentId: row.agentId, serviceHash: row.serviceHash, reason, code, ...(held ? { held: true as const } : {}) })
-    kept = kept.filter((entry) => entry !== row)
+  const runStage = async (fn: (checked: readonly R[], drop: (row: R, reason: string, code: string, held?: boolean) => void) => Promise<void>) => {
+    if (kept.length === 0) return
+    const removed = new Set<R>()
+    const drop = (row: R, reason: string, code: string, held = false) => {
+      dropped.push({ agentId: row.agentId, serviceHash: row.serviceHash, reason, code, ...(held ? { held: true as const } : {}) })
+      removed.add(row)
+    }
+    await fn(kept, drop)
+    if (removed.size > 0) kept = kept.filter((entry) => !removed.has(entry))
   }
-  if (guards.alreadyOnChain && kept.length > 0) {
-    const checked = kept
-    const answers = await guards.alreadyOnChain(modelHash, checked.map((row) => ({
-      agentId: row.agentId, serviceHash: row.serviceHash, verdict: row.verdict as VerifierVerdict, flags: row.flags, auditedAt: row.auditedAt,
-    })))
-    checked.forEach((row, index) => {
-      if (answers[index] === true) drop(row, 'already recorded on chain', 'already-on-chain')
-      else if (answers[index] === 'superseded') {
-        drop(row, 'held: older than your own report with another verdict or other checks, which stands; a newer audit of this seller can change it', 'superseded', true)
-      }
+  if (guards.alreadyOnChain) {
+    await runStage(async (checked, drop) => {
+      const answers = await guards.alreadyOnChain!(modelHash, checked.map((row) => ({
+        agentId: row.agentId, serviceHash: row.serviceHash, verdict: row.verdict, flags: row.flags, auditedAt: row.auditedAt,
+      })))
+      checked.forEach((row, index) => {
+        if (answers[index] === true) drop(row, 'already recorded on chain', 'already-on-chain')
+        else if (answers[index] === 'superseded') {
+          drop(row, 'held: older than your own report with another verdict or other checks, which stands; a newer audit of this seller can change it', 'superseded', true)
+        }
+      })
     })
   }
-  if (guards.diffHold && kept.length > 0) {
-    const checked = kept
-    const reasons = await guards.diffHold(modelHash, checked.map((row) => ({
-      agentId: row.agentId, serviceHash: row.serviceHash, verdict: row.verdict as VerifierVerdict, auditedAt: row.auditedAt,
-    })))
-    checked.forEach((row, index) => { if (reasons[index]) drop(row, reasons[index]!, 'diff-hold') })
+  if (guards.diffHold) {
+    await runStage(async (checked, drop) => {
+      const reasons = await guards.diffHold!(modelHash, checked.map((row) => ({
+        agentId: row.agentId, serviceHash: row.serviceHash, verdict: row.verdict, auditedAt: row.auditedAt,
+      })))
+      checked.forEach((row, index) => { if (reasons[index]) drop(row, reasons[index]!, 'diff-hold') })
+    })
   }
-  if (guards.thirdOpinion && kept.length > 0) {
-    const checked = kept
-    const reasons = await guards.thirdOpinion(modelHash, checked.map((row) => row.candidate))
-    checked.forEach((row, index) => { if (reasons[index]) drop(row, reasons[index]!, 'third-opinion') })
+  if (guards.thirdOpinion) {
+    await runStage(async (checked, drop) => {
+      const reasons = await guards.thirdOpinion!(modelHash, checked.map((row) => row.candidate))
+      checked.forEach((row, index) => { if (reasons[index]) drop(row, reasons[index]!, 'third-opinion') })
+    })
   }
-  if (guards.sameCheck && kept.length > 0) {
-    const checked = kept
-    const decisions = await guards.sameCheck(modelHash, checked.map((row) => row.candidate))
-    checked.forEach((row, index) => {
-      const decision = decisions[index]
-      if (!decision) return
-      if (decision.kind === 'send') row.confirmation = decision.confirmation
-      else drop(row, decision.reason, decision.kind === 'hold' ? 'confirmation-hold' : decision.code, decision.kind === 'hold')
+  if (guards.sameCheck) {
+    await runStage(async (checked, drop) => {
+      const decisions = await guards.sameCheck!(modelHash, checked.map((row) => row.candidate))
+      checked.forEach((row, index) => {
+        const decision = decisions[index]
+        if (!decision) return
+        if (decision.kind === 'send') row.confirmation = decision.confirmation
+        else drop(row, decision.reason, decision.kind === 'hold' ? 'confirmation-hold' : decision.code, decision.kind === 'hold')
+      })
     })
   }
   return { kept, dropped }
@@ -156,17 +166,25 @@ export function withEvidenceVariant(audit: PreparedModelAudit, evidence: Prepare
 }
 
 /**
- * The audit with only the rows that are sent (`kept`), each with the waiting DIFF it answers: a row left out keeps
- * nothing in the evidence, its references, its audit files or its audit time, so nothing of it is published, its
- * questions are not retired for it, and the evidence lists exactly the results the transaction records. The evidence is
- * hashed again: two submits that send different rows of one model are two audits.
+ * The audit with only the rows that are sent (`kept`), each with the waiting DIFF it answers and the
+ * verdict actually submitted on-chain (preserving `localVerdict` when the all-tests verdict differs):
+ * a row left out keeps nothing in the evidence, its references, its audit files or its audit time, so
+ * nothing of it is published, its questions are not retired for it, and the evidence lists exactly the
+ * results and verdicts the transaction records. The evidence is hashed again: two submits that send
+ * different rows or projected verdicts of one model are two audits.
  */
 export function pruneAuditToKept(audit: PreparedModelAudit, kept: readonly GuardedRow[]): PreparedModelAudit {
   const keptRows = new Map(kept.map((row) => [resultTimeKey(row.agentId, row.serviceHash), row]))
   const results = audit.evidence.results.flatMap(({ confirmation: _confirmation, ...row }): ModelAuditSellerResultV1[] => {
     const keptRow = keptRows.get(resultTimeKey(row.agentId, row.serviceHash))
     if (!keptRow) return []
-    return [keptRow.confirmation ? { ...row, confirmation: keptRow.confirmation } : row]
+    const submittedVerdict = VERDICT_NAMES[keptRow.verdict]
+    const rewriteVerdict = row.verdict !== undefined && submittedVerdict !== undefined && submittedVerdict !== row.verdict
+    return [{
+      ...row,
+      ...(rewriteVerdict ? { verdict: submittedVerdict, localVerdict: row.verdict } : {}),
+      ...(keptRow.confirmation ? { confirmation: keptRow.confirmation } : {}),
+    }]
   })
   const sets = results.flatMap((row) => [row.extension, row.extension2].filter((set) => set !== undefined))
   const referenceIds = new Set([...results, ...sets].map((set) => set.referenceId))
@@ -201,7 +219,7 @@ export interface RecheckInput<Result> {
   guards: () => Promise<ModuleGuards>
 }
 
-type SentRow = { agentId: bigint; serviceHash: string; verdict: number; flags: number }
+type SentRow = { agentId: bigint; serviceHash: string; verdict: VerifierVerdict; flags: number }
 
 /**
  * Prepares the audit again on what the chain says now, and says why one of its rows may no longer go out as it was

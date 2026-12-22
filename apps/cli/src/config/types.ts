@@ -5,6 +5,7 @@ import type {
   ServiceApiProtocol,
   ServiceCapabilities,
   UnitBillingModelV1,
+  VerificationV2ConfigFields,
 } from '@antseed/node';
 import type { ModelRoutingPreferences } from '@antseed/node/model-routing';
 import type { VerifierCLIConfig } from '../verifier/config-schema.js';
@@ -393,6 +394,12 @@ export interface BuyerCLIConfig {
    * `video_download_busy` with Retry-After. Default: 6.
    */
   maxVideoDownloads?: number;
+  /**
+   * Largest finished video the buyer accepts and streams to clients, in bytes.
+   * Sent to sellers in `x-antseed-video-max-bytes` on retrieve; a finished video
+   * above either peer's limit returns 413 `video_too_large`. Default: 512 MiB.
+   */
+  maxVideoDownloadBytes?: number;
   /** Disable per-service attribution in buyer-signed metadata v2. */
   disableMetadataV2Services: boolean;
   /**
@@ -477,7 +484,7 @@ export interface PaymentsCLIConfig {
     address: string;
   };
   /** Optional crypto settlement settings (Base network) */
-  crypto?: {
+  crypto?: VerificationV2ConfigFields & {
     /** Chain identifier */
     chainId: 'base-local' | 'base-sepolia' | 'base-mainnet';
     /** Base JSON-RPC URL override (e.g. http://127.0.0.1:8545 for local anvil) */
@@ -500,21 +507,6 @@ export interface PaymentsCLIConfig {
     identityRegistryAddress?: string;
     /** Deployed AntseedEmissions contract address */
     emissionsContractAddress?: string;
-    /**
-     * The V2 verification deployment. The four addresses are one deployment: setting any of them replaces the
-     * built-in set, so set all four. Without them the verifier commands that read or write the chain refuse to run.
-     */
-    auditorRegistryAddress?: string;
-    verificationRegistryAddress?: string;
-    verificationRewardsAddress?: string;
-    kbfAuditsV2Address?: string;
-    /**
-     * Optional: the TEE attestation audits module on that deployment. Without it the `verifier tee` commands refuse
-     * to run and `verifier watch` reports no TEE attestation; the model audits are unaffected.
-     */
-    teeAttestationAuditsAddress?: string;
-    /** Deployment block of the V2 verification contracts; floor for their event scans */
-    verificationV2DeployBlock?: number;
     legacyEmissionsContractAddress?: string;
     legacyStakingContractAddress?: string;
     legacyEmissionsV1ContractAddress?: string;
@@ -529,6 +521,10 @@ export interface PaymentsCLIConfig {
     legacyEmissionsEscrowAddress?: string;
     washTradingRegistryAddress?: string;
     pointsPolicyRegistryAddress?: string;
+    /** The V1 verification contracts: buyers read their verdicts until the points policy is swapped for V2. */
+    verificationContractAddress?: string;
+    verificationResultsAddress?: string;
+    verificationPointsPolicyAddress?: string;
     /** Explorer REST base for seller profiles in `antseed ants`; empty string disables the lookup. */
     explorerApiUrl?: string;
     /** Deployed AntseedDepositRelay contract address (gasless deposit sweeps) */

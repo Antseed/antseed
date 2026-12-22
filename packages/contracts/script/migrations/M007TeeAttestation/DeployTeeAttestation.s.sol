@@ -8,21 +8,21 @@ import { AntseedAuditorRegistry } from "../../../verification/AntseedAuditorRegi
 import { AntseedVerificationRegistry } from "../../../verification/AntseedVerificationRegistry.sol";
 import { AntseedTeeAttestationAudits } from "../../../verification/modules/AntseedTeeAttestationAudits.sol";
 
-/// @notice M006: adds TEE attestation audits to the V2 verification core that M005 deployed. From
+/// @notice M007: adds TEE attestation audits to the V2 verification core that M006 deployed. From
 ///         `VERIFICATION_OWNER` at `TEE_DEPLOYMENT_NONCE` (N), one create:
 ///         N   `AntseedTeeAttestationAudits(auditorRegistry, identityRegistry, owner)`
 ///         then, in the same broadcast, the module in slot 1 of the verification registry and the TEE role
-///         for the auditors in `TEE_AUDITORS`. It changes nothing else M005 set up: KBF keeps its slot,
+///         for the auditors in `TEE_AUDITORS`. It changes nothing else M006 set up: KBF keeps its slot,
 ///         and an auditor keeps the roles it has (`roles | ROLE_TEE_ATTESTATION`).
 ///         The slot is bonus-only: both cap floors are 10,000 and it never revokes bonuses, so TEE audits
 ///         never cut points. Any other value is refused.
 ///         Resumable with the ORIGINAL N: a module already at the predicted address is not deployed again,
-///         and a nonce just past an earlier M006 deployment, or a slot 1 that already holds a module, is
+///         and a nonce just past an earlier M007 deployment, or a slot 1 that already holds a module, is
 ///         refused. Only an empty slot is set. Roles are granted only while the auditor registry's `revocationNonce`
 ///         is still `TEE_BOOTSTRAP_REVOCATION_NONCE` (0 by default; the runner pins the value it found at
 ///         the first run), so a re-run never gives a revoked auditor its role back.
-contract M006DeployTeeAttestation is Script {
-    /// @notice How many nonces before N are searched for an earlier M006 deployment.
+contract M007DeployTeeAttestation is Script {
+    /// @notice How many nonces before N are searched for an earlier M007 deployment.
     uint256 public constant EARLIER_DEPLOYMENT_LOOKBACK = 64;
     uint256 public constant BPS = 10_000;
     uint8 public constant TEE_SLOT = 1;
@@ -78,7 +78,7 @@ contract M006DeployTeeAttestation is Script {
         g.maxBuyerBonusBps = DEFAULT_MAX_BONUS_BPS;
     }
 
-    /// @notice The CREATE address M006 deploys to.
+    /// @notice The CREATE address M007 deploys to.
     function predict(Config memory config) public pure returns (address) {
         return vm.computeCreateAddress(config.owner, config.deploymentNonce);
     }
@@ -92,22 +92,22 @@ contract M006DeployTeeAttestation is Script {
         bool deploy = predicted.code.length == 0;
         if (deploy) {
             _rejectEarlierDeployment(config, registry.emissionsGate());
-            require(registry.moduleSlot(TEE_SLOT).module == address(0), "M006: slot 1 already holds a module");
+            require(registry.moduleSlot(TEE_SLOT).module == address(0), "M007: slot 1 already holds a module");
         }
-        console2.log("M006 owner:", config.owner);
-        console2.log("M006 deployment nonce N:", config.deploymentNonce);
+        console2.log("M007 owner:", config.owner);
+        console2.log("M007 deployment nonce N:", config.deploymentNonce);
         console2.log(
-            string.concat("M006 N AntseedTeeAttestationAudits ", vm.toString(predicted)),
+            string.concat("M007 N AntseedTeeAttestationAudits ", vm.toString(predicted)),
             deploy ? "(to deploy)" : "(deployed)"
         );
 
         vm.startBroadcast(config.owner);
         if (deploy) {
-            require(vm.getNonce(config.owner) == config.deploymentNonce, "M006: deployment nonce changed");
+            require(vm.getNonce(config.owner) == config.deploymentNonce, "M007: deployment nonce changed");
             AntseedTeeAttestationAudits created = new AntseedTeeAttestationAudits(
                 config.auditorRegistry, config.identityRegistry, config.owner
             );
-            require(address(created) == predicted, "M006: unexpected address");
+            require(address(created) == predicted, "M007: unexpected address");
         }
         _setSlot(registry, predicted, config.teeSlot);
         _grantRoles(config, auditorRegistry);
@@ -131,7 +131,7 @@ contract M006DeployTeeAttestation is Script {
         string memory action;
         if (current == address(0)) {
             registry.setModule(TEE_SLOT, module, g);
-            require(_slotMatches(registry.moduleSlot(TEE_SLOT), module, g), "M006: slot not set");
+            require(_slotMatches(registry.moduleSlot(TEE_SLOT), module, g), "M007: slot not set");
             action = "set";
         } else if (_slotMatches(registry.moduleSlot(TEE_SLOT), module, g)) {
             action = "in place";
@@ -146,7 +146,7 @@ contract M006DeployTeeAttestation is Script {
     function _grantRoles(Config memory config, AntseedAuditorRegistry auditorRegistry) private {
         if (config.auditors.length == 0) return;
         if (auditorRegistry.revocationNonce() != config.bootstrapRevocationNonce) {
-            console2.log("M006 auditors: bootstrap grants skipped after a revocation");
+            console2.log("M007 auditors: bootstrap grants skipped after a revocation");
             return;
         }
         uint32 roleTee = auditorRegistry.ROLE_TEE_ATTESTATION();
@@ -154,11 +154,11 @@ contract M006DeployTeeAttestation is Script {
             address auditor = config.auditors[i];
             uint32 roles = auditorRegistry.roles(auditor);
             if (roles & roleTee != 0) {
-                console2.log("M006 auditor kept, roles:", auditor, uint256(roles));
+                console2.log("M007 auditor kept, roles:", auditor, uint256(roles));
                 continue;
             }
             auditorRegistry.setAuditorRoles(auditor, roles | roleTee);
-            console2.log("M006 auditor approved, roles:", auditor, uint256(roles | roleTee));
+            console2.log("M007 auditor approved, roles:", auditor, uint256(roles | roleTee));
         }
     }
 
@@ -168,16 +168,16 @@ contract M006DeployTeeAttestation is Script {
 
     function _check(Config memory config, AntseedTeeAttestationAudits tee) private view {
         AntseedVerificationRegistry registry = AntseedVerificationRegistry(config.verificationRegistry);
-        require(address(tee.auditorRegistry()) == config.auditorRegistry, "M006: wrong auditor registry");
-        require(address(tee.identityRegistry()) == config.identityRegistry, "M006: wrong module identity registry");
-        require(tee.emissionsGate() == registry.emissionsGate(), "M006: wrong gate");
-        require(tee.owner() == config.owner, "M006: wrong owner");
-        require(tee.pendingOwner() == address(0), "M006: pending ownership transfer");
+        require(address(tee.auditorRegistry()) == config.auditorRegistry, "M007: wrong auditor registry");
+        require(address(tee.identityRegistry()) == config.identityRegistry, "M007: wrong module identity registry");
+        require(tee.emissionsGate() == registry.emissionsGate(), "M007: wrong gate");
+        require(tee.owner() == config.owner, "M007: wrong owner");
+        require(tee.pendingOwner() == address(0), "M007: pending ownership transfer");
         AntseedVerificationRegistry.ModuleSlot memory s = registry.moduleSlot(TEE_SLOT);
-        require(s.module == address(tee), "M006: slot 1 holds another module");
+        require(s.module == address(tee), "M007: slot 1 holds another module");
         require(
             s.minSellerCapBps == BPS && s.minBuyerCapBps == BPS && !s.canRevokeBonuses,
-            "M006: slot 1 is no longer bonus-only"
+            "M007: slot 1 is no longer bonus-only"
         );
     }
 
@@ -191,7 +191,7 @@ contract M006DeployTeeAttestation is Script {
             && s.maxBuyerBonusBps == g.maxBuyerBonusBps && s.canRevokeBonuses == g.canRevokeBonuses;
     }
 
-    /// @dev A nonce that lands just after an earlier M006 deployment from the same owner (the operator
+    /// @dev A nonce that lands just after an earlier M007 deployment from the same owner (the operator
     ///      re-ran with the then-current nonce instead of the original N) would deploy a second module.
     function _rejectEarlierDeployment(Config memory config, address gate) private view {
         for (uint256 back = 1; back <= EARLIER_DEPLOYMENT_LOOKBACK && back <= config.deploymentNonce; ++back) {
@@ -200,7 +200,7 @@ contract M006DeployTeeAttestation is Script {
             if (_isTeeModule(candidate, gate, config.owner)) {
                 revert(
                     string.concat(
-                        "M006: an M006 deployment already exists at nonce ",
+                        "M007: an M007 deployment already exists at nonce ",
                         vm.toString(nonce),
                         "; resume it with TEE_DEPLOYMENT_NONCE=",
                         vm.toString(nonce)
@@ -222,30 +222,30 @@ contract M006DeployTeeAttestation is Script {
     }
 
     function _validate(Config memory config) private view {
-        require(block.chainid == config.chainId, "M006: wrong chain");
-        require(config.owner != address(0), "M006: missing owner");
-        require(config.registry.code.length > 0, "M006: missing registry");
-        require(config.identityRegistry.code.length > 0, "M006: missing identity registry");
+        require(block.chainid == config.chainId, "M007: wrong chain");
+        require(config.owner != address(0), "M007: missing owner");
+        require(config.registry.code.length > 0, "M007: missing registry");
+        require(config.identityRegistry.code.length > 0, "M007: missing identity registry");
         require(
             IAntseedRegistry(config.registry).identityRegistry() == config.identityRegistry,
-            "M006: wrong identity registry"
+            "M007: wrong identity registry"
         );
-        require(config.auditorRegistry.code.length > 0, "M006: missing auditor registry; run M005 first");
-        require(config.verificationRegistry.code.length > 0, "M006: missing verification registry; run M005 first");
+        require(config.auditorRegistry.code.length > 0, "M007: missing auditor registry; run M006 first");
+        require(config.verificationRegistry.code.length > 0, "M007: missing verification registry; run M006 first");
         AntseedVerificationRegistry registry = AntseedVerificationRegistry(config.verificationRegistry);
         AntseedAuditorRegistry auditorRegistry = AntseedAuditorRegistry(config.auditorRegistry);
-        require(address(auditorRegistry.emissionsGate()) == registry.emissionsGate(), "M006: auditor and verification registry gates differ");
-        require(registry.owner() == config.owner, "M006: owner does not own the verification registry");
+        require(address(auditorRegistry.emissionsGate()) == registry.emissionsGate(), "M007: auditor and verification registry gates differ");
+        require(registry.owner() == config.owner, "M007: owner does not own the verification registry");
         require(
-            config.auditors.length == 0 || auditorRegistry.owner() == config.owner, "M006: owner does not own the auditor registry"
+            config.auditors.length == 0 || auditorRegistry.owner() == config.owner, "M007: owner does not own the auditor registry"
         );
         for (uint256 i; i < config.auditors.length; ++i) {
-            require(config.auditors[i] != address(0), "M006: zero auditor");
+            require(config.auditors[i] != address(0), "M007: zero auditor");
         }
         AntseedVerificationRegistry.ModuleGuardrails memory g = config.teeSlot;
-        require(g.minSellerCapBps == BPS && g.minBuyerCapBps == BPS, "M006: the TEE slot must not cut points");
-        require(!g.canRevokeBonuses, "M006: the TEE slot must not revoke bonuses");
-        require(g.maxSellerBonusBps <= BPS && g.maxBuyerBonusBps <= BPS, "M006: slot bonus above 10000");
+        require(g.minSellerCapBps == BPS && g.minBuyerCapBps == BPS, "M007: the TEE slot must not cut points");
+        require(!g.canRevokeBonuses, "M007: the TEE slot must not revoke bonuses");
+        require(g.maxSellerBonusBps <= BPS && g.maxBuyerBonusBps <= BPS, "M007: slot bonus above 10000");
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -255,7 +255,7 @@ contract M006DeployTeeAttestation is Script {
     function _logSlot(AntseedVerificationRegistry.ModuleSlot memory s, string memory action) private pure {
         console2.log(
             string.concat(
-                "M006 slot 1 TEE: ",
+                "M007 slot 1 TEE: ",
                 action,
                 "; enabled=",
                 vm.toString(s.enabled),
@@ -279,7 +279,7 @@ contract M006DeployTeeAttestation is Script {
 
     function _envBps(string memory name, uint16 defaultValue) private view returns (uint16) {
         uint256 value = vm.envOr(name, uint256(defaultValue));
-        require(value <= BPS, string.concat("M006: ", name, " above 10000"));
+        require(value <= BPS, string.concat("M007: ", name, " above 10000"));
         return uint16(value);
     }
 }

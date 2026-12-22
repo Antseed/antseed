@@ -465,11 +465,12 @@ test('a sweep asks the buyer nothing without the role or the module, or for a se
   assert.match(noRole.standing.reason, /does not hold the TEE attestation role/)
   const noModule = await sweep({ ...fakeSuite().suite, tee: null } as unknown as VerificationV2Suite)
   assert.match(noModule.standing.reason, /no TEE attestation audits contract is configured/)
-  // An auditor without a payout address reports as itself, as on chain.
+  // What counts is the payout address's report, not this key's.
+  const payout = '0x' + '6'.repeat(40)
   const askedPayouts: string[] = []
-  const done = await sweep(fakeSuite({ reported: [7n], payout: ZeroAddress, askedPayouts }).suite)
+  const done = await sweep(fakeSuite({ reported: [7n], payout, askedPayouts }).suite)
   assert.deepEqual(done.sellers.map((seller) => seller.status), ['already'])
-  assert.deepEqual(askedPayouts, [SELF])
+  assert.deepEqual(askedPayouts, [payout])
   // A seller registered as another agent than the buyer reports: skipped, so it never fails the auditor's tick.
   const wrongAgent = await sweep(fakeSuite({ agentBySeller: { [PEER_ADDRESS]: 9n }, ownerByAgent: { '9': PEER_ADDRESS } }).suite)
   assert.deepEqual(wrongAgent.sellers.map((seller) => seller.status), ['skipped'])

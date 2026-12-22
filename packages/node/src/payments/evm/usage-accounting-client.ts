@@ -11,7 +11,7 @@ export interface UsageAccountingClientConfig {
 export interface UsagePoints { points: bigint; weightedPoints: bigint; }
 export interface UsageTotals { buyers: UsagePoints; sellers: UsagePoints; }
 
-const USAGE_ACCOUNTING_ABI = [
+export const USAGE_ACCOUNTING_ABI = [
   'function currentEpoch() external view returns (uint256)',
   'function firstRewardedEpoch() external view returns (uint256)',
   'function pendingEmissions(address account, uint256[] epochs) external view returns (uint256 seller, uint256 buyer)',

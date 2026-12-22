@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { ZeroAddress, ZeroHash, getAddress, type AbstractSigner } from 'ethers'
+import { ZeroHash, getAddress, type AbstractSigner } from 'ethers'
 import { TEE_LEVEL, type VerificationV2Suite } from '@antseed/node/payments'
 import { submitTeeAttestation, type TeeLevelVerdictLike } from './tee.js'
 
@@ -139,11 +139,12 @@ test('nothing is sent without the module, the role, an attestation to revoke, or
   }
 })
 
-test('an auditor without a payout address is its own, and the zero image digest is refused', async () => {
+test('a report counts for the auditor\'s payout address, and the zero image digest is refused', async () => {
   const node = { level: TEE_LEVEL.NODE, imageDigest: DIGEST, reason: 'node attested', inconclusive: false }
-  const unset = fakeSuite({ payout: ZeroAddress })
-  assert.equal((await submit(unset.suite, node)).status, 'sent')
-  assert.deepEqual(unset.asked, [SELF])
+  const payout = '0x' + '6'.repeat(40)
+  const paidOut = fakeSuite({ payout })
+  assert.equal((await submit(paidOut.suite, node)).status, 'sent')
+  assert.deepEqual(paidOut.asked, [payout])
   const zero = fakeSuite()
   const refused = await submit(zero.suite, { ...node, imageDigest: ZeroHash })
   assert.equal(refused.status, 'refused')

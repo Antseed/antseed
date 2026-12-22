@@ -1,4 +1,4 @@
-import { getAddress, type AbstractSigner } from 'ethers';
+import { ZeroAddress, getAddress, type AbstractSigner } from 'ethers';
 import { validateAuditorProfile, type AuditorProfile } from './common.js';
 import { VerificationContractClient, big, type VerificationContractClientConfig, type VerificationWriteResult } from './contract-client.js';
 
@@ -55,6 +55,15 @@ export const AUDITOR_ROLE = {
   BILLING: 1 << 2,
 } as const;
 
+export interface AuditorRolesSetEvent {
+  auditor: string;
+  roleMask: number;
+  revocationNonce: bigint;
+  blockNumber: number;
+  logIndex: number;
+  transactionHash: string;
+}
+
 export class AuditorRegistryClient extends VerificationContractClient {
   constructor(config: VerificationContractClientConfig) {
     super(config, AUDITOR_REGISTRY_ABI);
@@ -80,11 +89,21 @@ export class AuditorRegistryClient extends VerificationContractClient {
   async auditorAt(index: number): Promise<string> { return getAddress(await this.readOne<string>('auditorAt', index)); }
   async isListed(auditor: string): Promise<boolean> { return Boolean(await this.readOne('isListed', auditor)); }
   async revocationNonce(): Promise<bigint> { return this.readOne<bigint>('revocationNonce'); }
+  /** `revocationNonce()` at a historical block tag, used to seed partial `AuditorRolesSet` log scans. */
+  async revocationNonceAtBlock(blockTag: number | string): Promise<bigint> {
+    const data = await this._provider.call({
+      to: this._contractAddress,
+      data: this.iface.encodeFunctionData('revocationNonce', []),
+      blockTag,
+    });
+    return this.iface.decodeFunctionResult('revocationNonce', data)[0] as bigint;
+  }
   /** Where `auditor`'s credits go now. */
   async payoutOf(auditor: string): Promise<string> { return getAddress(await this.readOne<string>('payoutOf', auditor)); }
-  /** Where `auditor`'s credits for `epoch` go (a change applies from the next epoch). */
+  /** Where `auditor`'s credits for `epoch` go (a change applies from the next epoch); defaults to `auditor`. */
   async payoutOfAt(auditor: string, epoch: number | bigint): Promise<string> {
-    return getAddress(await this.readOne<string>('payoutOfAt', auditor, big(epoch)));
+    const payout = getAddress(await this.readOne<string>('payoutOfAt', auditor, big(epoch)));
+    return payout === ZeroAddress ? getAddress(auditor) : payout;
   }
   async auditorProfile(auditor: string): Promise<AuditorProfile> {
     const [profile] = await this.read('auditorProfile', auditor);
@@ -110,5 +129,21 @@ export class AuditorRegistryClient extends VerificationContractClient {
   /** Owner only: removes `auditor`'s profile. */
   clearAuditorProfile(signer: AbstractSigner, auditor: string): Promise<VerificationWriteResult> {
     return this.write(signer, 'clearAuditorProfile', auditor);
+  }
+
+  /** `AuditorRolesSet` logs in block/log order, used to distinguish role revocations from verdict changes. */
+  async queryAuditorRolesSet(
+    fromBlock?: number,
+    toBlock: number | 'latest' = 'latest',
+  ): Promise<AuditorRolesSetEvent[]> {
+    const logs = await this.queryEvents('AuditorRolesSet', [], fromBlock, toBlock);
+    return logs.map((log) => ({
+      auditor: getAddress(String(log.args[0])),
+      roleMask: Number(log.args[1]),
+      revocationNonce: BigInt(log.args[2]),
+      blockNumber: log.blockNumber,
+      logIndex: log.index,
+      transactionHash: log.transactionHash,
+    }));
   }
 }

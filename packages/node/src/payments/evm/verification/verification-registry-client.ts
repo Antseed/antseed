@@ -1,4 +1,5 @@
-import { ZeroAddress, ZeroHash, getAddress, type AbstractSigner } from 'ethers';
+import { Interface, ZeroAddress, ZeroHash, getAddress, type AbstractSigner } from 'ethers';
+import type { MulticallRequest } from '../multicall.js';
 import { VerificationContractClient, big, type VerificationContractClientConfig, type VerificationWriteResult } from './contract-client.js';
 
 /**
@@ -27,6 +28,7 @@ export const VERIFICATION_REGISTRY_ABI = [
   'function sellerPools() view returns (address)',
   'function setPolicyActive(bool active)',
   'function settlementMultipliers(uint256 agentId) view returns (uint16, uint16)',
+  'function usageAccounting() view returns (address)',
   'event MaxTotalBonusBpsSet(uint16 maxTotalBonusBps)',
   'event ModuleConfigured(uint8 indexed slotIdx, address indexed module, (address module, bool enabled, uint16 minSellerCapBps, uint16 minBuyerCapBps, uint16 maxSellerBonusBps, uint16 maxBuyerBonusBps, bool canRevokeBonuses) slot)',
   'event ModuleRemoved(uint8 indexed slotIdx, address indexed module)',
@@ -37,6 +39,13 @@ export const VERIFICATION_REGISTRY_ABI = [
   'error ModuleInOtherSlot()',
   'error OwnableUnauthorizedAccount(address account)',
 ] as const;
+
+const VERIFICATION_REGISTRY_IFACE = new Interface(VERIFICATION_REGISTRY_ABI);
+
+/** Multicall request for `AntseedVerificationRegistry.agentMultipliers(agentId)`. */
+export function agentMultipliersRequest(registry: string, agentId: number | bigint): MulticallRequest {
+  return { target: registry, iface: VERIFICATION_REGISTRY_IFACE, method: 'agentMultipliers', args: [big(agentId)] };
+}
 
 export interface ModuleSlot {
   module: string;
@@ -71,6 +80,7 @@ export class VerificationRegistryClient extends VerificationContractClient {
   async epochStartTime(epoch: number | bigint): Promise<bigint> { return this.readOne<bigint>('epochStartTime', big(epoch)); }
   async emissionsGate(): Promise<string> { return getAddress(await this.readOne<string>('emissionsGate')); }
   async sellerPools(): Promise<string> { return getAddress(await this.readOne<string>('sellerPools')); }
+  async usageAccounting(): Promise<string> { return getAddress(await this.readOne<string>('usageAccounting')); }
 
   /** Whether the multipliers apply to settlements; while false (shadow mode) points pass unchanged. */
   async policyActive(): Promise<boolean> { return Boolean(await this.readOne('policyActive')); }

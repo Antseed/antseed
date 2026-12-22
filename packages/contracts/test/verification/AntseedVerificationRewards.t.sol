@@ -195,6 +195,7 @@ contract AntseedVerificationRewardsTest is Test {
     function test_credit_currentEpochOnly() public {
         assertEq(kbf.credit(EPOCH, alice, 3), 3);
         gate.setCurrentEpoch(EPOCH + 1);
+        gate.setBudget(address(rewards), EPOCH + 1, BUDGET);
         vm.expectRevert(AntseedVerificationRewards.EpochClosed.selector);
         kbf.credit(EPOCH, alice, 2);
         assertEq(kbf.credit(EPOCH + 1, alice, 2), 2, "the new epoch takes its own credits");
@@ -202,6 +203,15 @@ contract AntseedVerificationRewardsTest is Test {
         assertEq(rewards.recipientCredits(EPOCH + 1, alice), 2);
         assertEq(rewards.epochTotalCredits(EPOCH), 3);
         assertEq(rewards.epochTotalCredits(EPOCH + 1), 2);
+    }
+
+    function test_credit_noneWhenEpochUnfunded() public {
+        gate.setCurrentEpoch(EPOCH + 1);
+        // EPOCH + 1 has rewards enabled, but the emissions gate has not funded it (budget == 0).
+        assertEq(rewards.epochBudget(EPOCH + 1), 0);
+        assertEq(kbf.credit(EPOCH + 1, alice, 3), 0, "unfunded epoch records no unclaimable credits");
+        assertEq(rewards.recipientCredits(EPOCH + 1, alice), 0);
+        assertEq(rewards.epochTotalCredits(EPOCH + 1), 0);
     }
 
     function test_credit_noneBeforeStartOrWhileOff() public {
@@ -245,7 +255,6 @@ contract AntseedVerificationRewardsTest is Test {
         assertEq(_claimAs(alice), 8_000e18);
         assertEq(_claimAs(bob), 2_000e18);
         assertEq(gate.epochMinted(EPOCH), BUDGET, "the whole budget is paid");
-        assertEq(rewards.pendingEpochRemainder(EPOCH), 0);
     }
 
     /// @dev A stopped audit grants nothing new, but what it granted stays in the pool.
@@ -518,21 +527,17 @@ contract AntseedVerificationRewardsTest is Test {
         _claimAs(alice);
     }
 
-    function test_paused_blocksClaimsAndSettlement() public {
+    function test_paused_blocksClaims() public {
         kbf.credit(EPOCH, alice, 1);
-        gate.setBudget(address(rewards), EPOCH + 1, BUDGET);
-        gate.setCurrentEpoch(EPOCH + 2);
+        _toClaimable();
         rewards.pause();
         vm.prank(alice);
         vm.expectRevert(Pausable.EnforcedPause.selector);
         rewards.claimAuditorReward(EPOCH);
         vm.expectRevert(Pausable.EnforcedPause.selector);
         rewards.claimAuditorRewardFor(EPOCH, alice);
-        vm.expectRevert(Pausable.EnforcedPause.selector);
-        rewards.settleEpochRemainder(EPOCH + 1);
         rewards.unpause();
         assertEq(_claimAs(alice), 2_000e18);
-        rewards.settleEpochRemainder(EPOCH + 1);
     }
 
     function testFuzz_claimsNeverExceedBudget(uint8 a, uint8 b, uint8 c, uint8 d, uint16 capBps) public {
@@ -548,91 +553,35 @@ contract AntseedVerificationRewardsTest is Test {
             if (rewards.recipientCredits(EPOCH, who[i]) == 0) continue;
             rewards.claimAuditorRewardFor(EPOCH, who[i]);
         }
-        if (rewards.epochTotalCredits(EPOCH) == 0) rewards.settleEpochRemainder(EPOCH);
         uint256 paid = gate.minted(alice) + gate.minted(bob) + gate.minted(carol) + gate.minted(reserve);
         assertLe(paid, BUDGET);
-        assertGe(paid, BUDGET - 3, "only rounding dust stays unminted");
+        if (rewards.epochTotalCredits(EPOCH) == 0) {
+            assertEq(paid, 0, "an uncredited epoch stays unminted");
+        } else {
+            assertGe(paid, BUDGET - 3, "only rounding dust stays unminted");
+        }
         for (uint256 i; i < 3; ++i) {
             assertLe(gate.minted(who[i]), (BUDGET * capBps) / 10_000);
         }
     }
 
-    // ── remainder ────────────────────────────────────────────────────
+    // ── rewards start & firstEpoch ───────────────────────────────────
 
-    /// @dev An epoch nobody earned credits in settles its whole budget, once, after it is claimable.
-    function test_remainder_settlesUncreditedEpoch() public {
-        assertEq(rewards.pendingEpochRemainder(EPOCH), BUDGET);
-        vm.expectRevert(AntseedVerificationRewards.EpochNotClaimable.selector);
-        rewards.settleEpochRemainder(EPOCH);
-
-        _toClaimable();
-        vm.prank(address(0xBAD));
-        vm.expectEmit(true, false, false, true, address(rewards));
-        emit IAntseedVerificationRewards.VerificationRemainderSettled(EPOCH, BUDGET, 0, BUDGET);
-        (uint256 burned, uint256 toReserve) = rewards.settleEpochRemainder(EPOCH);
-        assertEq(burned + toReserve, BUDGET);
-        assertEq(gate.remainderClaimed(EPOCH), BUDGET);
-        assertTrue(rewards.epochRemainderSettled(EPOCH));
-        assertEq(rewards.pendingEpochRemainder(EPOCH), 0);
-        vm.expectRevert(AntseedVerificationRewards.AlreadyClaimed.selector);
-        rewards.settleEpochRemainder(EPOCH);
-    }
-
-    /// @dev Credits spread the whole budget over the claimants: nothing is left to settle.
-    function test_remainder_noneWhenCredited() public {
-        quorum.credit(EPOCH, alice, 1);
-        _toClaimable();
-        assertEq(rewards.pendingEpochRemainder(EPOCH), 0);
-        vm.expectRevert(AntseedVerificationRewards.NothingToClaim.selector);
-        rewards.settleEpochRemainder(EPOCH);
-        assertFalse(rewards.epochRemainderSettled(EPOCH));
-    }
-
-    function test_remainder_forfeitingEveryCreditReleasesBudget() public {
-        kbf.credit(EPOCH, alice, 1);
-        rewards.forfeitAuditorEpochCredits(EPOCH, alice);
-        _toClaimable();
-        assertEq(rewards.pendingEpochRemainder(EPOCH), BUDGET, "nothing credited");
-        rewards.settleEpochRemainder(EPOCH);
-    }
-
-    /// @dev A budget that arrives before the rewards start is never settled away: nobody could have
-    ///      earned it.
-    function test_remainder_keptBeforeRewardsStart() public {
-        rewards.setRewardsStartEpoch(uint64(EPOCH + 1));
-        gate.setBudget(address(rewards), EPOCH + 1, BUDGET);
-        gate.setCurrentEpoch(EPOCH + 4);
-        assertTrue(rewards.isClaimable(EPOCH));
-        assertEq(rewards.pendingEpochRemainder(EPOCH), 0, "before the rewards start");
-        vm.expectRevert(AntseedVerificationRewards.NothingToClaim.selector);
-        rewards.settleEpochRemainder(EPOCH);
-        assertFalse(rewards.epochRemainderSettled(EPOCH), "kept, not marked settled");
-        assertEq(gate.epochMinted(EPOCH), 0);
-
-        assertEq(rewards.pendingEpochRemainder(EPOCH + 1), BUDGET);
-        rewards.settleEpochRemainder(EPOCH + 1);
-        assertEq(gate.remainderClaimed(EPOCH + 1), BUDGET);
-    }
-
-    /// @dev Turning rewards off keeps the budget of every uncredited epoch; a credited one still pays.
-    function test_remainder_keptWhileRewardsOff() public {
+    /// @dev Turning rewards off stops new credits; credits already earned still pay.
+    function test_rewardsOff_keepsEarnedCreditsClaimable() public {
         _capNow(10_000);
         kbf.credit(EPOCH, alice, 1);
         gate.setCurrentEpoch(EPOCH + 1);
         gate.setBudget(address(rewards), EPOCH + 1, BUDGET);
         rewards.setRewardsStartEpoch(rewards.REWARDS_OFF());
+        assertEq(kbf.credit(EPOCH + 1, alice, 1), 0, "no new credits while off");
         gate.setCurrentEpoch(EPOCH + 3);
-        assertEq(rewards.pendingEpochRemainder(EPOCH + 1), 0, "kept, not burned");
         assertEq(_claimAs(alice), BUDGET, "what was earned still pays");
     }
 
-    /// @dev Starting rewards in a past epoch would release the budget kept for it to anyone's settlement.
     function test_rewardsStart_neverInAPastEpoch() public {
         rewards.setRewardsStartEpoch(rewards.REWARDS_OFF());
         uint256 nowEpoch = EPOCH + 4;
-        for (uint256 e = EPOCH; e <= nowEpoch; ++e) {
-            gate.setBudget(address(rewards), e, BUDGET);
-        }
         gate.setCurrentEpoch(nowEpoch);
         vm.expectRevert(AntseedVerificationRewards.InvalidValue.selector);
         rewards.setRewardsStartEpoch(0);
@@ -642,14 +591,7 @@ contract AntseedVerificationRewardsTest is Test {
         }
 
         rewards.setRewardsStartEpoch(uint64(nowEpoch));
-        gate.setCurrentEpoch(nowEpoch + 1);
-        for (uint256 e = EPOCH; e < nowEpoch; ++e) {
-            assertTrue(rewards.isClaimable(e));
-            assertEq(rewards.pendingEpochRemainder(e), 0, "an unstarted epoch stays kept");
-            vm.expectRevert(AntseedVerificationRewards.NothingToClaim.selector);
-            rewards.settleEpochRemainder(e);
-        }
-        assertEq(rewards.pendingEpochRemainder(nowEpoch), BUDGET, "the started epoch settles");
+        assertEq(rewards.rewardsStartEpoch(), nowEpoch);
     }
 
     function test_rewardsStart_neverBeforeTheFirstEpoch() public {
@@ -660,8 +602,7 @@ contract AntseedVerificationRewardsTest is Test {
         assertEq(fresh.rewardsStartEpoch(), fresh.firstEpoch());
     }
 
-    /// @dev On a gate minter id that paid another controller before, the remainder of an earlier epoch is
-    ///      that controller's unpaid rewards. Nothing before `firstEpoch` is ever credited or settled here.
+    /// @dev Nothing before `firstEpoch` (the epoch after deployment) is ever credited here.
     function test_nothingBeforeFirstEpoch() public {
         gate.setCurrentEpoch(EPOCH + 4);
         AntseedVerificationRewards fresh = new AntseedVerificationRewards(address(gate), MINTER_ID, address(this));
@@ -673,23 +614,8 @@ contract AntseedVerificationRewardsTest is Test {
         audit.credit(EPOCH + 4, alice, 1);
 
         gate.setCurrentEpoch(EPOCH + 5);
-        gate.setBudget(address(fresh), EPOCH + 3, BUDGET);
-        gate.setBudget(address(fresh), EPOCH + 4, BUDGET);
         gate.setBudget(address(fresh), EPOCH + 5, BUDGET);
-        gate.setBudget(address(fresh), EPOCH + 6, BUDGET);
-
         assertEq(audit.credit(EPOCH + 5, alice, 1), 1, "its first epoch is open");
-
-        gate.setCurrentEpoch(EPOCH + 8);
-        for (uint256 e = EPOCH + 3; e <= EPOCH + 4; ++e) {
-            assertEq(fresh.pendingEpochRemainder(e), 0, "another controller's epoch, the deployment one included");
-            vm.prank(address(0xCAFE));
-            vm.expectRevert(AntseedVerificationRewards.NothingToClaim.selector);
-            fresh.settleEpochRemainder(e);
-        }
-        assertEq(fresh.pendingEpochRemainder(EPOCH + 5), 0, "credited");
-        assertEq(fresh.pendingEpochRemainder(EPOCH + 6), BUDGET, "its own uncredited epochs settle");
-        fresh.settleEpochRemainder(EPOCH + 6);
     }
 
     function test_minterIdMatches() public {

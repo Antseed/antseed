@@ -207,6 +207,7 @@ describe('pool loading', () => {
 
 describe('pool verification', () => {
   const REGISTRY = '0x00000000000000000000000000000000000000d5';
+  const POLICY_REGISTRY = '0x00000000000000000000000000000000000000d6';
   const HASH = `0x${'ab'.repeat(32)}`;
   const verifications = {
     baseUrl: 'https://scan',
@@ -220,12 +221,18 @@ describe('pool verification', () => {
   function withRegistry(multipliers: unknown[] | null = [10_800n, 10_800n, false], active = true) {
     const setupResult = setup();
     const { ctx, indexer } = setupResult;
-    Object.assign(ctx.chain, { verificationRegistryAddress: REGISTRY });
+    Object.assign(ctx.chain, { verificationRegistryAddress: REGISTRY, pointsPolicyRegistryAddress: POLICY_REGISTRY });
     Object.assign(indexer, { verifications: vi.fn(async () => verifications) });
     const base = vi.mocked(multicallRead).getMockImplementation()!;
     vi.mocked(multicallRead).mockImplementation(async (provider, requests) => {
       const results = await base(provider, requests);
-      return requests.map((r, i) => r.method === 'policyActive' ? [active] : r.method === 'agentMultipliers' ? multipliers : results[i]!);
+      return requests.map((r, i) => (
+        r.method === 'policyActive' ? [active]
+          : r.method === 'pointsPolicy' ? [POLICY_REGISTRY]
+            : r.method === 'isPolicyRegistered' ? [true]
+              : r.method === 'agentMultipliers' ? multipliers
+                : results[i]!
+      ));
     });
     return setupResult;
   }
@@ -249,12 +256,58 @@ describe('pool verification', () => {
     expect((await poolsView(ctx)).pools[0]!.verification).toMatchObject({ sameCount: 6, diffCount: 1, pointsMultiplierBps: null });
   });
 
-  it('leaves the pools view intact when Antscan verifications fail', async () => {
+  it('shows the V1 multiplier while the V1 policy is registered and V2 is in shadow mode, then V2', async () => {
+    const V1_POLICY = '0x00000000000000000000000000000000000000d7';
+    const { ctx } = withRegistry([12_000n, 12_000n, false], false);
+    Object.assign(ctx.chain, { verificationPointsPolicyAddress: V1_POLICY });
+    const shadow = vi.mocked(multicallRead).getMockImplementation()!;
+    let cutOver = false;
+    let lagging = false;
+    vi.mocked(multicallRead).mockImplementation(async (provider, requests) => {
+      // A load balancer whose nodes are a block apart: every other call answers from before the swap.
+      if (lagging && requests.some(r => r.method === 'isPolicyRegistered')) cutOver = !cutOver;
+      const swapped = cutOver;
+      const results = await shadow(provider, requests);
+      return requests.map((r, i) => (
+        r.method === 'isPolicyRegistered' ? [(r.args![0] === V1_POLICY) !== swapped]
+          : r.method === 'policyActive' ? [swapped]
+            : r.method === 'bonusBps' ? [200n]
+              : r.method === 'penaltyBps' ? [400n]
+                : results[i]!
+      ));
+    });
+    expect((await singlePool(ctx, 1)).verification).toMatchObject({ sameCount: 6, diffCount: 1, pointsMultiplierBps: 10_800 });
+    cutOver = true;
+    expect((await singlePool(ctx, 1)).verification).toMatchObject({ sameCount: 6, diffCount: 1, pointsMultiplierBps: 12_000 });
+    // One view reads V1 and V2 from the same block, so it shows either multiplier but never none.
+    lagging = true;
+    cutOver = false;
+    expect([10_800, 12_000]).toContain((await singlePool(ctx, 1)).verification!.pointsMultiplierBps);
+    expect([10_800, 12_000]).toContain((await singlePool(ctx, 1)).verification!.pointsMultiplierBps);
+  });
+
+  it('leaves the pools view intact and keeps the active on-chain multiplier when Antscan verifications fail', async () => {
     const { ctx, indexer } = withRegistry();
     Object.assign(indexer, { verifications: vi.fn(async () => { throw new Error('down'); }) });
     const list = await poolsView(ctx);
     expect(list.source).toBe('indexer');
     expect(list.pools[0]).toMatchObject({ agentId: 1, yield: { status: 'settled' } });
-    expect(list.pools[0]!.verification).toBeUndefined();
+    expect(list.pools[0]!.verification).toEqual({
+      sameCount: 0, diffCount: 0, pointsMultiplierBps: 10_800, sameServices: [], diffServices: [],
+    });
+
+    const inactive = withRegistry([10_800n, 10_800n, false], false);
+    Object.assign(inactive.indexer, { verifications: vi.fn(async () => { throw new Error('down'); }) });
+    expect((await poolsView(inactive.ctx)).pools[0]!.verification).toBeUndefined();
+  });
+
+  it('keeps pool list and detail available with indexed verdicts when the verification registry address is invalid', async () => {
+    const { ctx } = withRegistry();
+    Object.assign(ctx.chain, { verificationRegistryAddress: 'not-a-valid-address' });
+    const list = await poolsView(ctx);
+    const detail = await singlePool(ctx, 1);
+    expect(list.pools[0]).toMatchObject({ agentId: 1, yield: { status: 'settled' } });
+    expect(list.pools[0]!.verification).toMatchObject({ sameCount: 6, diffCount: 1, pointsMultiplierBps: null });
+    expect(detail.verification).toEqual(list.pools[0]!.verification);
   });
 });

@@ -10,7 +10,7 @@
           "internalType": "address"
         },
         {
-          "name": "sellerPools_",
+          "name": "usageAccounting_",
           "type": "address",
           "internalType": "address"
         },
@@ -520,6 +520,19 @@
       ],
       "outputs": [],
       "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "usageAccounting",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "address",
+          "internalType": "contract IAntseedUsageAccounting"
+        }
+      ],
+      "stateMutability": "view"
     },
     {
       "type": "event",

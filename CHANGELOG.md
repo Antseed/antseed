@@ -8,24 +8,195 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
-- Contracts: a new verification core of four contracts, with the deployment migration `M005`. `AntseedAuditorRegistry` holds the auditors, their roles, profiles and payout addresses. `AntseedVerificationRegistry` combines verification modules into one points multiplier for the seller and one for its buyers, and is itself the points modifier, off until its owner switches it on. `AntseedVerificationRewards` pays auditors from one credit pool per epoch that every approved audit module feeds, split by credits: an audit counts only in the epoch it is made in, and the epoch's rewards become claimable as soon as it ends (its owner can add a delay of up to 8 epochs). Each epoch is claimed on its own, by the auditor or by anyone for the auditor's payout address. `AntseedKbfAuditsV2` holds the model verdicts. They are not deployed on Base mainnet yet.
+- Contracts: a new verification core of four contracts, with the deployment migration `M006`. `AntseedAuditorRegistry` holds the auditors, their roles, profiles and payout addresses. `AntseedVerificationRegistry` combines verification modules into one points multiplier for the seller and one for its buyers, and is itself the points modifier, off until its owner switches it on. `AntseedVerificationRewards` pays auditors from one credit pool per epoch that every approved audit module feeds, split in proportion to credits subject to a default cap of 20% of the epoch budget per payout address (with any excess from that share minted to the emissions reserve): an audit counts only in the epoch it is made in, and the epoch's rewards become claimable as soon as it ends (its owner can add a delay of up to 8 epochs). Each epoch is claimed on its own, by the auditor or by anyone for the auditor's payout address. `AntseedKbfAuditsV2` holds the model verdicts; services of one seller that sell the same model earn one `SAME` bonus, not one each. They are not deployed on Base mainnet yet.
 - Contracts: the auditor registry's owner can send an auditor's rewards to another payout address (`setAuditorPayout`), from the next epoch on, or at once for an auditor that never held a role. Reports, quorums and credits count payout addresses, so auditors that share one are a single vote.
-- Verifier (`@antseed/cli`): `verifier v2-status` shows your auditor roles, payout address, the epoch and how the contracts are set. `verifier duties` settles the auditor budget of an epoch nobody earned credits in when it is your turn, and `verifier watch` does it each tick. `verifier rewards --settle` does it for the epochs you name.
-- Contracts: `AntseedTeeAttestationAudits`, an optional verification module with its own migration `M006`. Once two auditors with different payout addresses confirm the same level and image, Full TEE adds 25% to the points of the seller and its buyers, and Partial TEE is recorded without a bonus. A TEE result never lowers points, and a `DIFF` turns its bonus off only where KBF's slot may revoke bonuses. It is not deployed on Base mainnet yet.
+- Verifier (`@antseed/cli`): `verifier v2-status` shows your auditor roles, payout address, the epoch and how the contracts are set, and `verifier rewards --recipient <address>` lets an auditor view or claim credits earned under a previous payout address.
+- Contracts: `AntseedTeeAttestationAudits`, an optional verification module with its own migration `M007`. Once two auditors with different payout addresses confirm the same level and image, Full TEE adds 25% to the points of the seller and its buyers, and Partial TEE is recorded without a bonus. A TEE result never lowers points, and a `DIFF` turns its bonus off only where KBF's slot may revoke bonuses. It is not deployed on Base mainnet yet.
 - Verifier (`@antseed/cli`): `verifier tee attest` checks the TEE of one seller (`--peer`) or of every discovered seller that advertises one (`--all`) through your running buyer and reports the level it proves. `verifier tee submit` reports from a result file, and `verifier tee status` shows the settings and an agent's attestation. `verifier watch` runs `tee attest --all` after each submit, and `v2-status` shows the TEE contract's settings. They need an auditor with the TEE role and, for your own deployment, `teeAttestationAuditsAddress` under `payments.crypto`, which is optional and goes with the other four addresses.
 - `@antseed/node`: an optional TEE attestation client on the verification suite (`suite.tee`, `null` when the contract is not configured).
 - `@antseed/antseed-verifier`: `@antseed/antseed-verifier/tee-level` works out the TEE level and image a verification result proves.
 
+### Fixed
+
+- Node: a seller asked to close a channel cooperatively after its in-memory state for that channel was dropped now restores its stored signed SpendingAuth before comparing it with the buyer's, so a lower auth from the buyer can no longer replace the higher signed one in the store and close the channel below what the buyer signed.
+- CLI: a TEE seller (`ANTSEED_VERIFIER_NODE_TEE` set) now runs from its config file and environment alone. Settings saved in its data directory (`config.overrides.json`, `seller-alerts.json`, `secrets/seller-alerts.json`) are neither applied nor written, its dashboard stays off, its startup alert settings are kept without hot-reloading, and a derived display name is kept in memory instead of saved. A running TEE seller records `teeSeller: true` in `daemon.state.json`, so `antseed seller settings`, `antseed seller alerts`, and the gateway console from another process show its settings as read-only, refuse saves, ignore saved alert channels, and note that alert views and test alerts reflect the current config file (applied on restart). Deleting leftover overrides (`antseed seller settings reset`) stays allowed; ignored data-dir files are named at start.
 ### Changed
 
-- Verifier and buyers (`@antseed/cli`, `@antseed/node`, `@antseed/ants`): model verification now uses the new contracts only. For your own deployment, set `auditorRegistryAddress`, `verificationRegistryAddress`, `verificationRewardsAddress` and `kbfAuditsV2Address` under `payments.crypto`, all four or none, and optionally `verificationV2DeployBlock`. On a chain without them, Base mainnet included until they are deployed there, verifiers can't submit, buyers apply no verification results and `verifier check` needs `--audit <ipfs://cid>`.
-- Verifier (`@antseed/cli`): a `DIFF` needs two auditors that flag the same check; one `SAME` still replaces one that still counts. `UNDETERMINED` needs two auditors and never lifts a `DIFF`. Only the questions can make an on-chain `DIFF` for now: tokenizer pre-check and echo check flags stay in the published evidence.
-- Rewards: by the new contracts' defaults, verified services add 2% each up to +20% instead of +50%. The `DIFF` penalty is unchanged in size but now cuts the points after that bonus instead of being subtracted from it, so 6 verified services and 1 `DIFF` give about 107.5% instead of 108%.
-- Staking dashboard (`@antseed/ants`): a pool's points multiplier is read from the verification registry and shown only while the registry adjusts points.
+- Verifier (`@antseed/cli`): `verifier run`, `submit`, `check` and `rewards` use the new contracts only. On a chain without them, Base mainnet included until they are deployed there, verifiers can't submit and `verifier check` needs `--audit <ipfs://cid>`, so auditors on Base keep their current CLI until then. For your own deployment, set `auditorRegistryAddress`, `verificationRegistryAddress`, `verificationRewardsAddress` and `kbfAuditsV2Address` under `payments.crypto`, all four or none, and optionally `verificationV2DeployBlock`.
+- Buyers (`@antseed/node`, `@antseed/cli`): a buyer keeps applying the current contracts' verdicts and points multiplier while their points policy is registered on-chain, and switches to the new contracts by itself once the policy is replaced. That also holds when you set the new contracts' addresses yourself on Base.
+- Verifier (`@antseed/cli`): a `DIFF` needs two auditors that flag the same check; one `SAME` still replaces one that still counts. `UNDETERMINED` needs one auditor, replaces a `SAME`, and never lifts a `DIFF`. `verifier submit` sends every `SAME` of a seller, and the contract counts one bonus per model, however many service names it has. A model with more than 40 results is sent in several transactions, since Base limits the gas of one. Both the questions and the randomness check can make an on-chain `DIFF`: tokenizer pre-check, cap, and echo flags stay in the published evidence.
+- Rewards, with the new contracts: verified models add 2% each up to +50%, and the `DIFF` penalty is unchanged in size but now cuts the points after that bonus instead of being subtracted from it, so 6 verified models and 1 `DIFF` give about 107.5% instead of 108% (and 5 `DIFF`s always yield 0 points).
+- Staking dashboard (`@antseed/ants`): a pool's points multiplier follows the same switch, and with the new contracts it is shown even when indexed model verdicts are unavailable.
+- Website: the number of models on the homepage and the Antseed Gateway page is read live from AntSeedStats' total of models on sale, instead of a fixed figure. The hero band shows the exact count, and titles and sentences round it down to the hundred.
+- Stake-backed usage policy (contracts): the commitment window is now an owner setting, `commitmentEpochs` (`setCommitmentEpochs`), instead of a fixed 10 epochs. It starts at 10, must stay below the seller pools' max lock, and a change applies to the next settlement. Migration M005 now also requires `STAKE_BACKED_COMMITMENT_EPOCHS` and sets it when it differs from 10. The policy is not deployed yet, so nothing on chain changes.
+
+### Fixed
+
+- Telemetry: buyers started by Antseed Desktop's local gateway now report `buyer_host: desktop`, not `gateway`.
+- Sellers (`@antseed/node`, CLI): a seller settles and closes idle channels it reloaded after a restart. The idle settle (10 minutes) and idle close (12 hours) timers were kept only for buyers that had sent a request since the seller started, so a channel whose buyer never came back after a restart stayed open on-chain with the buyer's reservation locked, and work delivered shortly before the restart was never settled. The seller now also judges idleness from each stored channel's last payment activity, at startup and every minute, so the timeouts hold across restarts; a channel with nothing left to collect is closed at the amount already settled. On its first start with this version, a seller settles and closes its whole backlog of old idle channels, one transaction per channel, and pays the gas; startup doesn't wait for it. Fixes #1509.
+- Sellers and buyers (`@antseed/buyer-core`, through `@antseed/node`, the CLI and the web SDK): one stale receipt check no longer makes a mined transaction count as dropped or replaced, which could fail a seller's channel reserve or close that had landed on chain. It now takes two such checks in a row, about 4 seconds apart, so a real drop is reported about 12 seconds after sending instead of 8.
+- Buyer proxy (CLI, desktop, gateway): remembers the seller, pin and router choice of up to 10,000 chats, up from 50, so a busy buyer is less likely to move a chat to another seller between turns and miss its prompt cache. The 7-day idle limit is unchanged, and `/_antseed/conversations` still lists the 50 most recent chats.
+- CLI buyer and gateway: ordinary requests for an unknown model can now return `404 model_not_found` immediately when the seller list is fresh, instead of `502` after a network lookup. The buyer refreshes the list in the background.
 
 ### Removed
 
-- `@antseed/node` and `@antseed/cli`: the clients for the earlier verification contracts, their `payments.crypto` keys (`verificationContractAddress`, `verificationResultsAddress`, `verificationPointsPolicyAddress`, `verificationDeployBlock`) and `verifier submit --publish-only`.
+- Breaking for SDK users (`@antseed/node/payments`): `VerifierClient`, the auditor client for the earlier verification contracts, and its types `VerifierClientConfig`, `SubmitModelAuditInput`, `AuditorSetEvent`, `AuditorCredits`, `RequiredReports` and `VerifierServiceStatus`. `ServiceAuditedEvent` and `ModelAuditedEvent` now describe the new contracts' events, and `onChainVerificationStatus` on a peer has `sellerMultiplierBps` and `buyerMultiplierBps` instead of `pointsMultiplierBps`. Use `VerificationV2Suite` with the new contracts, or keep your current version for the earlier ones.
+- `@antseed/node` and `@antseed/cli`: the `payments.crypto.verificationDeployBlock` key and `verifier submit --publish-only`.
+
+## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
+
+### Packages
+
+- `@antseed/antseed-verifier@0.1.15`
+- `@antseed/api-adapter@0.1.79`
+- `@antseed/buyer-core@0.1.69`
+- `@antseed/connected-apps@0.1.21`
+- `@antseed/node@0.2.208`
+- `@antseed/protocol@0.1.27`
+- `@antseed/web-sdk@0.1.63`
+- `@antseed/provider-alibaba-video@0.1.28`
+- `@antseed/provider-colony-pool@0.1.6`
+- `@antseed/provider-fal-image@0.1.24`
+- `@antseed/provider-fal-video@0.1.40`
+- `@antseed/provider-runware-image@0.1.10`
+- `@antseed/provider-runware-video@0.1.9`
+- `@antseed/provider-venice-video@0.1.41`
+- `@antseed/ants@0.1.94`
+- `@antseed/cli@0.1.286`
+- `@antseed/payments@0.1.135`
+- `@antseed/relay@0.1.3`
+
+### Desktop
+
+- `@antseed/desktop@0.2.117`
+
+### Added
+
+- Contracts deployment: migration M005 (`pnpm contracts:deploy -- M005 --network <network> --dry-run`, then `--broadcast`) deploys the AIP-7 `AntseedStakeBackedUsagePolicy` and sets `pointsPerAnts` and `buyerBpsAboveCap` (both required). It does not register the policy: the points policy registry owner appends it as the last modifier, a manual step, and it must stay last when other modifiers are added or replaced. The M005 README gives the Safe batches.
+- Gateway Docker image: `ghcr.io/antseed/gateway` runs the gateway and its buyer in one container, for linux/amd64 and linux/arm64, tagged with the CLI version inside. `deploy/gateway` adds a Docker Compose file that serves it over HTTPS through Caddy. See [Run a gateway with Docker](https://antseed.com/docs/gateway/docker/).
+- Buyer proxy: a translated stream that fails midway ends with `x-antseed-stream-error` and `x-antseed-stream-error-message` HTTP trailers, announced in a `Trailer` header, so the gateway and other HTTP clients can tell it from a complete answer.
+- Web SDK (`@antseed/web-sdk`): browser buyers sign their WebRTC SDP offers, verify seller-signed SDP answers, and advertise `transport.signed-sdp.v1` by default.
+  - A seller whose answer was verified once must sign every later answer for the life of the client. Sellers that don't sign yet still connect, unless signed SDP is required.
+  - A seller's `transport.signed-sdp.v1` capability from discovery applies to new connections. An open or pending unsigned session is not interrupted, but a caller that requires signed SDP gets an error from it, not the unsigned session.
+  - New connection options: `requireSignedSdp`, `requireSecureTransport`, `sellerPeerId` (rejects connecting to any other seller), `sellerCapabilities`, `helloAuthVersion`, `replayGuard`, `signal`, and `setupTimeoutMs` (local offer and hello signing). `connectTimeoutMs` now applies separately to the relay WebSocket upgrade and to the WebRTC negotiation.
+
+### Changed
+
+- Connected-app configs that set a context window (Codex, OpenCode, Pi-format tools, Crush, Goose, Hermes and Zed) and the `antseed codex` and `antseed opencode` wrappers now use 200,000 tokens, down from 280,000. Desktop chat uses the same default when no seller announces a window.
+- CLI: `network.noOfficialBootstrap` and `network.allowPrivateIPs` can be set with `antseed config set`. Setting both lets buyers and sellers connect over private addresses on an isolated local network, as the local seller testing guide (`/docs/provide/test-locally`) now shows. With `network.noOfficialBootstrap`, a buyer no longer adds the local seller's DHT port as a bootstrap node.
+
+### Fixed
+
+- `@antseed/antseed-verifier`: a TEE seller config may set `seller.metadataRequestsPerIpPerMinute`, as `deploy/tee-seller/README.md` tells a forwarded seller to, instead of failing attestation with `seller.metadataRequestsPerIpPerMinute is not allowed in a TEE seller config`.
+- Desktop: preserve saved buyer `maxPricing` defaults above the initial `$5` input / `$30` output per 1M tokens across app restarts instead of resetting them on startup.
+- Buyer proxy, API adapter and buyer core (so browser buyers on the web SDK too): a seller's error before any answer (such as a 400 `context_length_exceeded` or a 404 `model_not_found`) now reaches a streaming client as a JSON error, as the OpenAI and Anthropic APIs send it (a translated Anthropic error takes the error type the Messages API gives its status), instead of as SSE frames that coding agents and the official SDKs could not parse. A seller error sent as an event stream is read the same way, so a request that is too long stays the client's to fix, a missing model still moves to the next seller (also when the client speaks Anthropic Messages) and a free-tier refusal keeps its limit.
+- Node, CLI and relay: buyers and the relay no longer connect to private, loopback or other internal addresses that a seller advertises or that its hostname resolves to. This covers peer connections, metadata fetches and relay bridges, including IPv4 addresses hidden in IPv6 forms. `@antseed/relay` now needs `@antseed/node` 0.2.208 or later.
+- Node and CLI: when a seller's advertised address is blocked, the buyer connects to the address the DHT saw the seller at instead. The relay does not, and refuses the bridge.
+- Node and CLI: concurrent requests to the same seller share one connection attempt, and request and payment messages stay on the connection they started on, so a reconnect no longer mixes them up.
+- Buyer core and buyer proxy: each streamed response is held within `maxStreamBufferBytes`, with separate limits for a sealed stream's encrypted and decrypted bytes. A translated stream that hits the limit ends with an error in the client's own protocol.
+- Buyer proxy: a native stream that fails before its first byte now returns an HTTP error instead of an empty 200.
+- Gateway: a stream that breaks off midway is recorded as a failed request and is no longer kept for resume. Accepted video jobs are kept.
+- System proxy: a stream that breaks off midway now aborts the client's transfer, and a seller's error reaches conversation clients as an error instead of a successful end.
+
+### Changed
+
+- Website: the October funding post opens with a dated update line that gives the $5.7M total from the December announcement and links to it, so readers and search answers quoting the older post see the current total.
+
+## 2026-12-19 — CLI 0.1.285, Desktop 0.2.116
+
+### Packages
+
+- `@antseed/cli@0.1.285`
+
+### Desktop
+
+- `@antseed/desktop@0.2.116`
+
+### Added
+
+- Stake-backed usage policy (contracts): `AntseedStakeBackedUsagePolicy` is an opt-in points modifier that caps the seller points each pool earns per epoch at `pointsPerAnts x` the pool's committed stake, scaled by what the modifiers before it do to the seller's points, so a verification bonus raises the cap and a penalty lowers it. Committed stake is a lower bound, from the pool's power and active stake this epoch, on the stake active now with more than 10 epochs of lock left: max lock counts in full, shorter locks count less, and stake that has not activated, a position moving in, or stake with 10 epochs or fewer left counts nothing. Usage above the cap still settles in USDC and earns no seller or staker points; buyers keep `buyerBpsAboveCap` of their points above it (0 by default). The owner sets both (`pointsPerAnts` 0 turns the policy off), and a change applies to the next settlement. It applies only while it is the last points modifier; anywhere else it passes points through unchanged until it is moved back to the end. A settlement costs about 20,000 more gas with it enabled, plus the earlier modifiers' cost. This change does not deploy or enable the policy.
+
+### Fixed
+
+- Desktop and CLI: private (TEE) inference works again. The desktop bundled `@antseed/antseed-verifier@0.1.14` while its CLI accepted only 0.1.13, so every request that required verification failed with "verifier not prepared", whichever seller was picked. The CLI now uses 0.1.14.
+
+## 2026-12-19 — CLI 0.1.284, Node 0.2.207, Desktop 0.2.115
+
+### Packages
+
+- `@antseed/api-adapter@0.1.78`
+- `@antseed/buyer-core@0.1.68`
+- `@antseed/connected-apps@0.1.20`
+- `@antseed/node@0.2.207`
+- `@antseed/protocol@0.1.26`
+- `@antseed/web-sdk@0.1.62`
+- `@antseed/provider-alibaba-video@0.1.27`
+- `@antseed/provider-colony-pool@0.1.5`
+- `@antseed/provider-fal-image@0.1.23`
+- `@antseed/provider-fal-video@0.1.39`
+- `@antseed/provider-runware-image@0.1.9`
+- `@antseed/provider-runware-video@0.1.8`
+- `@antseed/provider-venice-video@0.1.40`
+- `@antseed/ants@0.1.93`
+- `@antseed/cli@0.1.284`
+- `@antseed/gateway-console@0.1.44`
+- `@antseed/payments@0.1.134`
+
+### Desktop
+
+- `@antseed/desktop@0.2.115`
+
+### Added
+
+- Gateway console: organization admins can put their company's name and logo (and an optional dark-mode logo) in place of Antseed's, in the top bar, on the sign-in page and in the browser tab, under **Settings → General → Branding**.
+
+### Fixed
+
+- Node (`@antseed/node`): `PeerLookup` now evaluates signed metadata freshness strictly against the buyer's local clock and rejects timestamps more than `maxClientServerClockSkewMs` (5 min) in the future, so an unauthenticated HTTP `Date` header can no longer make stale replayed announcements appear fresh.
+- Node (`@antseed/node`): connection and SDP auth verification now checks the nonce replay guard read-only before signature verification and records a nonce only after its signature verifies, so forged envelopes cannot fill the replay cache or evict accepted nonces.
+- Website: on a phone, the homepage hero again offers the Telegram guide into Antseed Desktop ("Get Antseed Desktop →"); computers keep the prompt for a coding agent.
+
+## 2026-12-17 — CLI 0.1.283, Node 0.2.206
+
+### Packages
+
+- `@antseed/api-adapter@0.1.77`
+- `@antseed/buyer-core@0.1.67`
+- `@antseed/connected-apps@0.1.19`
+- `@antseed/node@0.2.206`
+- `@antseed/protocol@0.1.25`
+- `@antseed/provider-core@0.2.77`
+- `@antseed/web-sdk@0.1.61`
+- `@antseed/provider-alibaba-video@0.1.26`
+- `@antseed/provider-anthropic@0.1.71`
+- `@antseed/provider-claude-code@0.1.71`
+- `@antseed/provider-claude-oauth@0.1.77`
+- `@antseed/provider-colony-pool@0.1.4`
+- `@antseed/provider-fal-image@0.1.22`
+- `@antseed/provider-fal-video@0.1.38`
+- `@antseed/provider-local-llm@0.1.71`
+- `@antseed/provider-openai@0.2.70`
+- `@antseed/provider-openai-responses@0.1.66`
+- `@antseed/provider-runware-image@0.1.8`
+- `@antseed/provider-runware-video@0.1.7`
+- `@antseed/provider-typesafe@0.1.23`
+- `@antseed/provider-venice-video@0.1.39`
+- `@antseed/cli@0.1.283`
+- `@antseed/payments@0.1.133`
+- `@antseed/ants@0.1.92`
+
+### Added
+
+- Buyer and video sellers (`@antseed/cli`, `@antseed/node`, `@antseed/protocol`, `@antseed/buyer-core`, `@antseed/provider-core`, `@antseed/provider-venice-video`, `@antseed/provider-fal-video`, `@antseed/provider-alibaba-video`, `@antseed/provider-runware-video`): finished video downloads now negotiate their maximum size via `x-antseed-video-max-bytes` and can be configured up to `4 GiB - 1` via `buyer.maxVideoDownloadBytes` (`ANTSEED_BUYER_MAX_VIDEO_DOWNLOAD_BYTES`) on the buyer and `ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES` on video sellers. Oversized finished videos now return a distinct non-retryable HTTP `413 video_too_large` error with `bytes`, `max_bytes`, and `seller_max_bytes`.
+- Node and buyer (`@antseed/protocol`, `@antseed/buyer-core`, `@antseed/node`, `@antseed/cli`): video downloads now negotiate a sliding flow-control window (`x-antseed-download-window`, default 16 chunks, up to 32) instead of stop-and-wait, keeping multi-hundred-megabyte transfers fast over high-latency links while remaining backwards compatible with older peers.
+
+### Changed
+
+- Video downloads (`@antseed/protocol`, `@antseed/buyer-core`, `@antseed/node`, `@antseed/provider-core`, `@antseed/cli`): raised the default finished video download limit from 64 MiB to 512 MiB (falling back to 64 MiB for older buyers that omit `x-antseed-video-max-bytes`), and replaced the fixed 5-minute download timeout with a 60-second idle timeout and a 30-minute total duration ceiling.
+
+### Fixed
+
+- Buyer, gateway, and video sellers (`@antseed/node`, `@antseed/provider-core`, `@antseed/cli`): when a finished video exceeds the seller's own download size limit (`413 video_too_large` with `bytes > seller_max_bytes`), the seller now closes the one-off payment channel at its already-settled amount and the buyer durably retires the job so the gateway releases its budget hold immediately instead of holding it for 30 days.
 
 ## 2026-12-16 — CLI 0.1.282, Desktop 0.2.114
 
@@ -61,6 +232,8 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Website: the March 2026 blog post on private AI infrastructure no longer calls Antseed censorship-resistant, a claim Antseed does not make.
 - Website: the /coding hero and FAQ and the /agents lead and description say the best available price, replacing price superlatives the rules ban.
+- Website: the homepage hero's main action is a prompt to copy into a coding agent, which sets Antseed up with the `join-buyer` skill; the Antseed Desktop section below now links to every build ("All versions").
+- Skills: the `join-buyer` setup skill (antseed.com/skill.md) shows a free answer before anything else, then what the network offers, hands over the base URL and key and sets up the user's tools; the console comes in only for funding, after which the agent asks whether cost, quality or speed matters most and sets routing to match.
 
 ### Fixed
 

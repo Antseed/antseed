@@ -18,7 +18,6 @@ export const VERIFICATION_REWARDS_ABI = [
   'function DEFAULT_MAX_CREDITS_PER_AUDITOR_PER_EPOCH() view returns (uint32)',
   'function emissionsGate() view returns (address)',
   'function epochBudget(uint256 epoch) view returns (uint256)',
-  'function epochRemainderSettled(uint256 epoch) view returns (bool settled)',
   'function epochTotalCredits(uint256 epoch) view returns (uint256 credits)',
   'function firstEpoch() view returns (uint256)',
   'function highestClaimableEpochPlusOne() view returns (uint256)',
@@ -32,12 +31,10 @@ export const VERIFICATION_REWARDS_ABI = [
   'function minterIdMatches() view returns (bool)',
   'function paused() view returns (bool)',
   'function pendingAuditorReward(address recipient, uint256 epoch) view returns (uint256 reward, uint256 overflowToReserve)',
-  'function pendingEpochRemainder(uint256 epoch) view returns (uint256)',
   'function recipientCredits(uint256 epoch, address recipient) view returns (uint256 credits)',
   'function REWARDS_OFF() view returns (uint64)',
   'function rewardsStartEpoch() view returns (uint64)',
   'function setAudit(address audit, bool allowed)',
-  'function settleEpochRemainder(uint256 epoch) returns (uint256 burnedAmount, uint256 reserveAmount)',
   'event AuditorRewardClaimed(uint256 indexed epoch, address indexed recipient, uint256 credits, uint256 totalCredits, uint256 grossAmount, uint256 claimableAmount, uint256 reserveAmount)',
   'event AuditSet(address indexed audit, bool allowed)',
   'event ClaimableEpochFloorSet(uint256 highestClaimableEpochPlusOne)',
@@ -49,7 +46,6 @@ export const VERIFICATION_REWARDS_ABI = [
   'event Paused(address account)',
   'event RewardsStartEpochSet(uint64 epoch)',
   'event Unpaused(address account)',
-  'event VerificationRemainderSettled(uint256 indexed epoch, uint256 unallocatedAmount, uint256 burnedAmount, uint256 reserveAmount)',
   'error AlreadyClaimed()',
   'error CheckpointUnorderedInsertion()',
   'error EnforcedPause()',
@@ -107,8 +103,6 @@ export class VerificationRewardsClient extends VerificationContractClient {
     const [reward, overflow] = await this.read('pendingAuditorReward', recipient, big(epoch));
     return { reward: BigInt(reward), overflowToReserve: BigInt(overflow) };
   }
-  async pendingEpochRemainder(epoch: number | bigint): Promise<bigint> { return this.readOne<bigint>('pendingEpochRemainder', big(epoch)); }
-  async epochRemainderSettled(epoch: number | bigint): Promise<boolean> { return Boolean(await this.readOne('epochRemainderSettled', big(epoch))); }
 
   /** Claims the signer's own reward for `epoch`; it pays the signer. */
   claimAuditorReward(signer: AbstractSigner, epoch: number | bigint): Promise<VerificationWriteResult> {
@@ -117,10 +111,6 @@ export class VerificationRewardsClient extends VerificationContractClient {
   /** Claims `recipient`'s reward for `epoch` (anyone may send it); it pays `recipient`. */
   claimAuditorRewardFor(signer: AbstractSigner, epoch: number | bigint, recipient: string): Promise<VerificationWriteResult> {
     return this.write(signer, 'claimAuditorRewardFor', big(epoch), recipient);
-  }
-  /** Burns or reserves the budget of an epoch nobody earned credits in (permissionless, once per epoch). */
-  settleEpochRemainder(signer: AbstractSigner, epoch: number | bigint): Promise<VerificationWriteResult> {
-    return this.write(signer, 'settleEpochRemainder', big(epoch));
   }
   /** Owner only: lets an audit grant credits into the shared pool, or stops it. */
   setAudit(signer: AbstractSigner, audit: string, allowed: boolean): Promise<VerificationWriteResult> {

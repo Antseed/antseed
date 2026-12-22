@@ -257,7 +257,7 @@ export function SetupSteps(): JSX.Element {
             These are the values you can pass as <Code>model</Code> in your
             tool's config (close aliases like <Code>opus-5</Code> for{' '}
             <Code>claude-opus-5</Code> also resolve). A model no seller your routing
-            policy allows serves returns <Code>502 model_not_found</Code>. A gateway
+            policy allows serves returns <Code>model_not_found</Code>. A gateway
             key limited to certain models lists only those.
           </p>
           <p className={styles.hint}>

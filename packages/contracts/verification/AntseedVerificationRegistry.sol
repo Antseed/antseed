@@ -7,6 +7,7 @@ import { Ownable2Step } from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import { IAntseedEpochSchedule } from "../interfaces/IAntseedEpochSchedule.sol";
 import { IAntseedPointsModifier } from "../interfaces/IAntseedPointsModifier.sol";
 import { IAntseedSellerPools } from "../interfaces/IAntseedSellerPools.sol";
+import { IAntseedUsageAccounting } from "../interfaces/IAntseedUsageAccounting.sol";
 import { IAntseedVerificationRegistry } from "../interfaces/IAntseedVerificationRegistry.sol";
 import { IVerificationModule, VerificationEffects } from "../interfaces/IVerificationModule.sol";
 
@@ -75,8 +76,8 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
     IAntseedEpochSchedule private immutable _gate;
     uint256 public immutable genesis;
     uint256 public immutable epochDuration;
-    /// @notice Maps sellers to agent ids.
-    IAntseedSellerPools public immutable sellerPools;
+    /// @notice Usage accounting contract whose active `sellerPools()` maps sellers to agent ids.
+    IAntseedUsageAccounting public immutable usageAccounting;
 
     // One storage slot: every setting the settlement path reads.
     bool public override policyActive;
@@ -97,14 +98,22 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
     error InvalidSlot();
     error ModuleInOtherSlot();
 
-    constructor(address emissionsGate_, address sellerPools_, address initialOwner) Ownable(initialOwner) {
-        if (emissionsGate_.code.length == 0 || sellerPools_.code.length == 0) revert InvalidAddress();
+    constructor(address emissionsGate_, address usageAccounting_, address initialOwner) Ownable(initialOwner) {
+        if (emissionsGate_.code.length == 0 || usageAccounting_.code.length == 0) revert InvalidAddress();
+        if (address(IAntseedUsageAccounting(usageAccounting_).sellerPools()).code.length == 0) {
+            revert InvalidAddress();
+        }
         uint256 duration = IAntseedEpochSchedule(emissionsGate_).epochDuration();
         if (duration == 0) revert InvalidValue();
         _gate = IAntseedEpochSchedule(emissionsGate_);
         genesis = IAntseedEpochSchedule(emissionsGate_).genesis();
         epochDuration = duration;
-        sellerPools = IAntseedSellerPools(sellerPools_);
+        usageAccounting = IAntseedUsageAccounting(usageAccounting_);
+    }
+
+    /// @notice The active seller-pools contract from usage accounting.
+    function sellerPools() external view returns (IAntseedSellerPools) {
+        return usageAccounting.sellerPools();
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -247,10 +256,15 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
         return enabled ? _enabledSlotsMask | bit : _enabledSlotsMask & ~bit;
     }
 
-    /// @dev The seller's agent id; 0 when unknown or unreadable.
+    /// @dev The seller's agent id from usage accounting's current sellerPools; 0 when unknown or unreadable.
     function _agentId(address seller) private view returns (uint256) {
-        try sellerPools.agentIdForSeller(seller) returns (uint256 agentId) {
-            return agentId;
+        try usageAccounting.sellerPools() returns (IAntseedSellerPools pools) {
+            if (address(pools).code.length == 0) return 0;
+            try pools.agentIdForSeller(seller) returns (uint256 agentId) {
+                return agentId;
+            } catch {
+                return 0;
+            }
         } catch {
             return 0;
         }

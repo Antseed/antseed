@@ -137,7 +137,7 @@ test('loadEpochModelAudits reads from the epoch’s first block and keeps only t
         calls.push(['query', filter, fromBlock, toBlock])
         return [modelEvent('model-a', AUDITORS[0]!, '0xa', 30n), modelEvent('model-b', AUDITORS[1]!, '0xb', 29n)]
       },
-      queryServiceAudits: async (_agent, _service, fromBlock, toBlock) => {
+      queryServiceAudits: async (fromBlock, toBlock) => {
         calls.push(['services', fromBlock, toBlock])
         return [
           serviceEvent('model-a', AUDITORS[0]!, 1, VERIFIER_VERDICT.SAME, '0xa'),

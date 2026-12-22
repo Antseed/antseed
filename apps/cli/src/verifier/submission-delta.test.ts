@@ -3,7 +3,7 @@ import test from 'node:test'
 import { getAddress, ZeroHash } from 'ethers'
 import { VERIFIER_VERDICT, modelHash, serviceHash, type VerifierVerdict } from '@antseed/node/payments'
 import type { ReportEvent } from './pending-confirmations.js'
-import { alreadyOnChainFilter, ownReportFinishedAt, type AlreadyOnChain, type DeltaCandidate, type RecordedStatus } from './submission-delta.js'
+import { alreadyOnChainFilter, ownReportFinishedAt, type AlreadyOnChain, type DeltaCandidate, type RecordedStatus, type RevocationPoint } from './submission-delta.js'
 
 const A = getAddress('0x00000000000000000000000000000000000000a1')
 const B = getAddress('0x00000000000000000000000000000000000000b2')
@@ -35,10 +35,11 @@ const recorded = (verdict: VerifierVerdict, updatedAt: number, options: Partial<
 })
 
 function filterFor(events: ReportEvent[], chain: {
-  round?: number; status?: RecordedStatus; auditTimes?: Record<string, number>
+  round?: number; status?: RecordedStatus; auditTimes?: Record<string, number>; revocations?: RevocationPoint[]
 } = {}): (...candidates: DeltaCandidate[]) => Promise<AlreadyOnChain[]> {
   const filter = alreadyOnChainFilter({
     events, auditor: A, epoch: EPOCH,
+    ...(chain.revocations ? { revocations: chain.revocations } : {}),
     reader: {
       reportRound: async () => chain.round ?? 0,
       recordedStatus: async () => chain.status ?? { modelHash: ZeroHash, verdict: VERIFIER_VERDICT.NONE as VerifierVerdict, epoch: 0n, flags: 0, updatedAt: 0 },
@@ -102,9 +103,19 @@ test('a report dropped by a revocation is sent again, one the verdict changed af
   assert.deepEqual(await filter(candidate(DIFF, timeOf(13))), [false])
 })
 
-test('a KBF UNDETERMINED recorded this epoch can move the round without changing, so it is no revocation', async () => {
+test('a KBF UNDETERMINED recorded this epoch can move the round without changing, so it is no revocation unless an AuditorRolesSet revocation happened after the report', async () => {
   const status = recorded(UNDETERMINED, timeOf(5))
   assert.deepEqual(await filterFor([report(A, SAME, 10)], { round: 1, status })(candidate(SAME, timeOf(9))), [true])
+  // When an actual role revocation occurred after our report at block 10, our unchanged DIFF must be resent!
+  assert.deepEqual(
+    await filterFor([report(A, DIFF, 10)], { round: 1, status, revocations: [{ blockNumber: 11, logIndex: 0 }] })(candidate(DIFF, timeOf(9))),
+    [false],
+  )
+  // A revocation BEFORE our report does not prove our report was dropped.
+  assert.deepEqual(
+    await filterFor([report(A, DIFF, 10)], { round: 1, status, revocations: [{ blockNumber: 9, logIndex: 0 }] })(candidate(DIFF, timeOf(9))),
+    [true],
+  )
 })
 
 test('answers follow the candidates, and other sellers are independent', async () => {

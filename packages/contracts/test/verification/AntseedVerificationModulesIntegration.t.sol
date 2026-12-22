@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
+import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
+
+import { ANTSToken } from "../../core/ANTSToken.sol";
 import { AntseedRegistry } from "../../core/AntseedRegistry.sol";
+import { AntseedEmissionsGate } from "../../emissions/AntseedEmissionsGate.sol";
+import { AntseedLegacyEmissionsEscrow } from "../../emissions/AntseedLegacyEmissionsEscrow.sol";
 import { AntseedUsageAccounting } from "../../emissions/AntseedUsageAccounting.sol";
+import { AntseedEmissions } from "../../legacy/AntseedEmissions.sol";
 import { AntseedChannels } from "../../payments/AntseedChannels.sol";
 import { AntseedDeposits } from "../../payments/AntseedDeposits.sol";
 import { IAntseedUsageAccounting } from "../../interfaces/IAntseedUsageAccounting.sol";
@@ -12,11 +18,13 @@ import { AntseedWashTradingPointsPolicy } from "../../policies/AntseedWashTradin
 import { AntseedStaking } from "../../staking/AntseedStaking.sol";
 import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistry.sol";
 import { AntseedVerificationRegistry } from "../../verification/AntseedVerificationRegistry.sol";
+import { AntseedVerificationRewards } from "../../verification/AntseedVerificationRewards.sol";
 import { AntseedKbfAuditsV2 } from "../../verification/modules/AntseedKbfAuditsV2.sol";
 import { AntseedTeeAttestationAudits } from "../../verification/modules/AntseedTeeAttestationAudits.sol";
 import { MockERC8004Registry } from "../mocks/MockERC8004Registry.sol";
 import { MockUSDC } from "../mocks/MockUSDC.sol";
 import { MockVerificationModule } from "../mocks/MockVerificationModule.sol";
+import { MockVerificationSellerPools } from "../mocks/MockVerificationSellerPools.sol";
 import { ActivityTestBase } from "./modules/ActivityTestBase.sol";
 
 /// @notice A wash-trading registry that has proven nobody.
@@ -109,7 +117,9 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         // A DIFF names the questions (bit 0), as the verifier sends it.
         list[0] = AntseedKbfAuditsV2.ServiceResult(AGENT, service, verdict, verdict == DIFF ? 1 : 0);
         vm.prank(auditor);
-        kbf.submitModelAudit(NOW_EPOCH, KBF_MODEL, keccak256("evidence"), "ipfs://example", list);
+        // Each service sells its own model: a SAME bonus counts once per model.
+        bytes32 model = keccak256(abi.encode(KBF_MODEL, service));
+        kbf.submitModelAudit(NOW_EPOCH, model, keccak256("evidence"), "ipfs://example", list);
     }
 
     /// @dev Both KBF auditors report `verdict` for `service`.
@@ -119,7 +129,7 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         }
     }
 
-    /// @dev Puts a TEE module in slot 1 with the guardrails M006 gives it, and its auditors on the auditor registry.
+    /// @dev Puts a TEE module in slot 1 with the guardrails M007 gives it, and its auditors on the auditor registry.
     function _installTee() private returns (AntseedTeeAttestationAudits tee) {
         tee = new AntseedTeeAttestationAudits(address(registry), address(identity), address(this));
         AntseedVerificationRegistry.ModuleGuardrails memory g;
@@ -333,6 +343,8 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
     /// @dev Audits earn credits, the owner swaps the auditor registry, and both auditor registries' auditors are
     ///      paid by the same rewards contract once the epoch is claimable.
     function test_auditorRegistrySwapKeepsRewardsAndVerdicts() public {
+        gate.setBudget(address(rewards), NOW_EPOCH, 10_000e18);
+        gate.setEmissionsReserve(address(0x5E5E));
         _kbfReport(kbfAuditors[0], bytes32(uint256(1)), SAME);
         AntseedAuditorRegistry next = new AntseedAuditorRegistry(address(gate), address(this));
         address newAuditor = address(0xCBF2);
@@ -342,8 +354,6 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         _kbfReport(newAuditor, bytes32(uint256(2)), SAME);
         _assertSettles(10_400, "and the new auditor registry's audits count");
 
-        gate.setBudget(address(rewards), NOW_EPOCH, 10_000e18);
-        gate.setEmissionsReserve(address(0x5E5E));
         _enterEpoch(NOW_EPOCH + 1, 0);
         assertEq(rewards.claimAuditorRewardFor(NOW_EPOCH, kbfAuditors[0]), 2_000e18, "20% share cap");
         vm.prank(newAuditor);
@@ -503,6 +513,8 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
             address b = warm == 0 ? coldBuyer : warmBuyer;
             bytes memory payload = warm == 0 ? coldCall : warmCall;
             uint256 expectedPts = warm == 0 ? expectedDeltaPts : warmBasePts + expectedDeltaPts;
+            uint256 sellerPtsBefore = f.realAccounting.agentEpochUsage(NOW_EPOCH, AGENT).points;
+            uint256 expectedSellerPts = sellerPtsBefore + expectedDeltaPts;
             uint256 sellerUsdcBefore = f.usdc.balanceOf(seller);
 
             bool sawRevert;
@@ -519,7 +531,12 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
                     assertEq(
                         f.realAccounting.buyerAgentEpochUsage(NOW_EPOCH, b, AGENT).points,
                         expectedPts,
-                        "AntseedChannels.settle succeeded without the verified points"
+                        "AntseedChannels.settle succeeded without the verified buyer points"
+                    );
+                    assertEq(
+                        f.realAccounting.agentEpochUsage(NOW_EPOCH, AGENT).points,
+                        expectedSellerPts,
+                        "AntseedChannels.settle succeeded without the verified seller points"
                     );
                     assertEq(
                         f.usdc.balanceOf(seller),
@@ -545,7 +562,17 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
                     assertEq(
                         f.realAccounting.buyerAgentEpochUsage(NOW_EPOCH, b, AGENT).points,
                         expectedPts,
-                        "settle succeeded without the verified points (fine sweep)"
+                        "settle succeeded without the verified buyer points (fine sweep)"
+                    );
+                    assertEq(
+                        f.realAccounting.agentEpochUsage(NOW_EPOCH, AGENT).points,
+                        expectedSellerPts,
+                        "settle succeeded without the verified seller points (fine sweep)"
+                    );
+                    assertEq(
+                        f.usdc.balanceOf(seller),
+                        sellerUsdcBefore + expectedSellerDeltaUsdc,
+                        "seller USDC payout must match settled delta (fine sweep)"
                     );
                 }
                 vm.revertToState(snap);
@@ -572,12 +599,15 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         _sweepWarmSettle(_deploySettleFixture(), 100_000_000);
     }
 
-    /// @dev The settlement a gas sweep repeats, and the points it has to leave.
+    /// @dev The settlement a gas sweep repeats, and the points + USDC it has to leave.
     struct Sweep {
         address channels;
         AntseedUsageAccounting accounting;
+        MockUSDC usdc;
         address buyer;
-        uint256 expectedPoints;
+        uint256 expectedBuyerPoints;
+        uint256 expectedSellerPoints;
+        uint256 expectedSellerUsdc;
         bytes payload;
     }
 
@@ -587,7 +617,8 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         Sweep memory sweep;
         sweep.channels = address(f.channels);
         sweep.accounting = f.realAccounting;
-        sweep.expectedPoints = delta;
+        sweep.usdc = f.usdc;
+        sweep.expectedBuyerPoints = delta;
         bytes32 channelId;
         (sweep.buyer, channelId) = _setupBuyerChannel(f, 0xAA03, keccak256("sweep"), delta * 2);
 
@@ -596,11 +627,242 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         (bool settled,) = sweep.channels.call(first);
         assertTrue(settled);
         assertEq(sweep.accounting.buyerAgentEpochUsage(NOW_EPOCH, sweep.buyer, AGENT).points, delta / 2, "penalized");
+        assertEq(sweep.accounting.agentEpochUsage(NOW_EPOCH, AGENT).points, delta / 2, "seller penalized");
+        sweep.expectedSellerPoints = sweep.accounting.agentEpochUsage(NOW_EPOCH, AGENT).points + delta / 2;
+        uint256 expectedSellerDeltaUsdc = uint256(delta) - (uint256(delta) * f.channels.PLATFORM_FEE_BPS()) / BPS;
+        sweep.expectedSellerUsdc = f.usdc.balanceOf(seller) + expectedSellerDeltaUsdc;
 
         sweep.payload = _settleCall(f.channels, channelId, delta * 2);
         uint256 firstOk = _sweepGas(sweep, 100_000, 900_000, 2_000);
         assertGt(firstOk, 100_000, "low gas reverts and enough gas settles");
         _sweepGas(sweep, firstOk - 10_000, firstOk + 2_000, 25);
+    }
+
+    /// @notice Replacing `sellerPools` in usage accounting immediately routes settlement multipliers
+    ///         through the new pool registry so newly registered sellers cannot bypass live penalties.
+    function test_followsReplacementSellerPoolsOnSettlement() public {
+        // Wire a live AntseedUsageAccounting + AntseedChannels settlement stack to a VerificationRegistry
+        // whose usageAccounting pointer is that exact real accounting contract.
+        SettleFixture memory f = _deploySettleFixture();
+        AntseedVerificationRegistry liveRegistry =
+            new AntseedVerificationRegistry(address(gate), address(f.realAccounting), address(this));
+        AntseedVerificationRegistry.ModuleGuardrails memory g;
+        g.enabled = true;
+        g.maxSellerBonusBps = 2_000;
+        g.maxBuyerBonusBps = 2_000;
+        liveRegistry.setModule(0, address(kbf), g);
+        liveRegistry.setPolicyActive(true);
+        AntseedPointsPolicyRegistry liveChain = new AntseedPointsPolicyRegistry(address(this));
+        liveChain.registerPolicy(address(liveRegistry));
+        f.realAccounting.setPointsPolicy(address(liveChain));
+
+        // Register a replacement seller on AntseedStaking/Identity so AntseedChannels can settle for it,
+        // and map it ONLY in `replacementPools` (unknown to the original `pools`).
+        address replacementSeller = address(0x5E22);
+        vm.prank(replacementSeller);
+        uint256 replacementAgent = identity.register();
+        f.usdc.mint(replacementSeller, 10_000_000);
+        vm.startPrank(replacementSeller);
+        f.usdc.approve(address(f.staking), 10_000_000);
+        f.staking.stake(replacementAgent, 10_000_000);
+        vm.stopPrank();
+
+        // Confirm a 1-DIFF (-4%) KBF verdict on `replacementAgent`.
+        AntseedKbfAuditsV2.ServiceResult[] memory diffRes = new AntseedKbfAuditsV2.ServiceResult[](1);
+        diffRes[0] = AntseedKbfAuditsV2.ServiceResult(replacementAgent, keccak256("s1"), DIFF, 1);
+        vm.prank(kbfAuditors[0]);
+        kbf.submitModelAudit(NOW_EPOCH, keccak256("example-replacement-diff"), keccak256("ev-d0"), "ipfs://bafyd0", diffRes);
+        vm.prank(kbfAuditors[1]);
+        kbf.submitModelAudit(NOW_EPOCH, keccak256("example-replacement-diff"), keccak256("ev-d1"), "ipfs://bafyd1", diffRes);
+
+        MockVerificationSellerPools replacementPools = new MockVerificationSellerPools();
+        replacementPools.setSeller(replacementSeller, replacementAgent);
+        replacementPools.setPower(replacementAgent, NOW_EPOCH, 1e18);
+
+        // Before switching, replacementSeller is unknown to the old pools and passes through unchanged.
+        (uint256 beforeS, uint256 beforeB) = liveChain.points(bytes32(0), buyer, replacementSeller, RAW);
+        assertEq(beforeS, RAW);
+        assertEq(beforeB, RAW);
+
+        // Switch sellerPools on the real AntseedUsageAccounting used by Channels.
+        f.realAccounting.setSellerPools(address(replacementPools));
+        assertEq(address(liveRegistry.sellerPools()), address(replacementPools));
+
+        // Open a channel for `replacementSeller` and settle a signed spend through AntseedChannels.
+        uint256 buyerPk = 0xAA05;
+        address buyerAddr = vm.addr(buyerPk);
+        uint128 spend = 1_000_000;
+        f.deposits.setCreditLimitOverride(buyerAddr, type(uint256).max);
+        {
+            uint256 nonce = f.deposits.getOperatorNonce(buyerAddr);
+            bytes32 opStruct = keccak256(abi.encode(f.deposits.SET_OPERATOR_TYPEHASH(), f.buyerOperator, nonce));
+            bytes32 opDigest = keccak256(abi.encodePacked("\x19\x01", f.deposits.domainSeparator(), opStruct));
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(buyerPk, opDigest);
+            f.deposits.setOperator(buyerAddr, f.buyerOperator, nonce, abi.encodePacked(r, s, v));
+        }
+        f.usdc.mint(f.buyerOperator, spend);
+        vm.startPrank(f.buyerOperator);
+        f.usdc.approve(address(f.deposits), spend);
+        f.deposits.deposit(buyerAddr, spend);
+        vm.stopPrank();
+
+        bytes32 salt = bytes32(uint256(77));
+        bytes32 channelId = f.channels.computeChannelId(buyerAddr, replacementSeller, salt);
+        {
+            uint256 deadline = block.timestamp + 1 hours;
+            bytes32 resStruct = keccak256(abi.encode(RESERVE_AUTH_TYPEHASH, channelId, spend, deadline));
+            bytes32 resDigest = keccak256(abi.encodePacked("\x19\x01", f.channels.domainSeparator(), resStruct));
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(buyerPk, resDigest);
+            vm.prank(replacementSeller);
+            f.channels.reserve(buyerAddr, salt, spend, deadline, abi.encodePacked(r, s, v));
+        }
+        bytes memory meta = abi.encode(uint256(1), uint256(1_000), uint256(500), uint256(0));
+        bytes memory spendSig = _signSpend(f.channels, buyerPk, channelId, spend, meta);
+        vm.prank(replacementSeller);
+        f.channels.settle(channelId, spend, meta, spendSig);
+
+        // Both seller and buyer accrued points in live AntseedUsageAccounting reflect the -4% DIFF penalty.
+        uint256 expectedPenalized = (uint256(spend) * 9_600) / BPS;
+        assertEq(
+            f.realAccounting.agentEpochUsage(NOW_EPOCH, replacementAgent).points,
+            expectedPenalized,
+            "seller accrued penalized points through replacement pools"
+        );
+        assertEq(
+            f.realAccounting.buyerAgentEpochUsage(NOW_EPOCH, buyerAddr, replacementAgent).points,
+            expectedPenalized,
+            "buyer accrued penalized points through replacement pools"
+        );
+
+        // Moving KBF to the replacement sellerPools lets an audit of an agent staked only there earn credits.
+        gate.setBudget(address(rewards), NOW_EPOCH, 100e18);
+        vm.prank(sellerOwner);
+        uint256 creditAgent = identity.register();
+        replacementPools.setSeller(address(0x5E33), creditAgent);
+        replacementPools.setPower(creditAgent, NOW_EPOCH, 1e18);
+        AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](1);
+        list[0] = AntseedKbfAuditsV2.ServiceResult(creditAgent, keccak256("s-new"), SAME, 0);
+        // Before switching KBF's sellerPools, creditAgent has no stake on the old pools and earns 0 credits.
+        vm.prank(kbfAuditors[0]);
+        kbf.submitModelAudit(NOW_EPOCH, keccak256("example-replacement-before"), keccak256("ev0"), "ipfs://bafy0", list);
+        assertEq(rewards.recipientCredits(NOW_EPOCH, kbfAuditors[0]), 0);
+        // Only the owner can redirect KBF credit eligibility to a replacement sellerPools contract.
+        vm.prank(buyer);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, buyer));
+        kbf.setSellerPools(address(replacementPools));
+        assertEq(address(kbf.sellerPools()), address(pools));
+
+        // After switching KBF's sellerPools, creditAgent is recognized as staked and earns 1 credit.
+        kbf.setSellerPools(address(replacementPools));
+        assertEq(address(kbf.sellerPools()), address(replacementPools));
+        vm.prank(kbfAuditors[0]);
+        kbf.submitModelAudit(NOW_EPOCH, keccak256("example-replacement-after"), keccak256("ev1"), "ipfs://bafy1", list);
+        assertEq(rewards.recipientCredits(NOW_EPOCH, kbfAuditors[0]), 1);
+    }
+
+    /// @dev Full cutover and first V2 reward claim against the production `AntseedEmissionsGate` and
+    ///      `ANTSToken` (funded legacy escrow, V1 -> V2 minter transition, credited KBF audit in the first
+    ///      V2-funded epoch, and claim after epoch finalization asserting auditor + reserve token balances
+    ///      and the gate's `minterEpochMinted` total).
+    function test_firstV2RewardClaimAgainstRealEmissionsGate() public {
+        address knownAntsToken = 0xa87EE81b2C0Bc659307ca2D9ffdC38514DD85263;
+        address teamWallet = address(0x7EA1);
+        address reserveWallet = address(0x5E5E);
+        bytes32 v1MinterId = keccak256("antseed.emissions.verification.v1");
+        bytes32 v2MinterId = keccak256("antseed.emissions.verification.v2");
+
+        // Deploy ANTSToken at the gate's hardcoded mainnet address and wire the legacy escrow backlog.
+        deployCodeTo("ANTSToken.sol:ANTSToken", knownAntsToken);
+        ANTSToken token = ANTSToken(knownAntsToken);
+        AntseedRegistry coreRegistry = new AntseedRegistry();
+        coreRegistry.setAntsToken(knownAntsToken);
+        coreRegistry.setTeamWallet(teamWallet);
+        coreRegistry.setProtocolReserve(reserveWallet);
+        token.setRegistry(address(coreRegistry));
+        token.enableTransfers();
+
+        AntseedEmissions legacyEmissions = new AntseedEmissions(address(coreRegistry), 1_000 ether, 1 weeks);
+        coreRegistry.setEmissions(address(legacyEmissions));
+
+        // Warp to epoch 10 on the real gate clock and deploy the real gate with a V1 verification minter.
+        vm.warp(1_775_728_461 + 10 * 7 days + 1);
+        AntseedEmissionsGate realGate = new AntseedEmissionsGate(teamWallet, reserveWallet, 15_000, 15_000);
+        realGate.setMinter(v1MinterId, address(0x9999), 10_000, true);
+        realGate.setMinter(keccak256("antseed.emissions.seller-pools.v1"), address(0x5001), 40_000, true);
+        realGate.setMinter(keccak256("antseed.emissions.usage.v1"), address(0x5002), 20_000, true);
+
+        // Move into the gate's effective epoch and fund the legacy escrow so production claims can mint.
+        vm.warp(realGate.genesis() + realGate.epochDuration() * realGate.effectiveEpoch() + 1);
+        token.setRegistry(address(realGate));
+        AntseedLegacyEmissionsEscrow escrow = new AntseedLegacyEmissionsEscrow(address(coreRegistry), address(legacyEmissions));
+        token.setTransferWhitelist(address(escrow), true);
+        realGate.fundLegacyEscrow(address(escrow));
+        legacyEmissions.setRegistry(address(escrow));
+
+        // Deploy the V2 verification contracts against the real gate and cut the verification share over from V1 to V2.
+        MockVerificationSellerPools realPools = new MockVerificationSellerPools();
+        MockERC8004Registry realIdentity = new MockERC8004Registry();
+        AntseedAuditorRegistry realAuditors = new AntseedAuditorRegistry(address(realGate), address(this));
+        AntseedVerificationRewards realRewards =
+            new AntseedVerificationRewards(address(realGate), v2MinterId, address(this));
+        AntseedKbfAuditsV2 realKbf = new AntseedKbfAuditsV2(
+            address(realAuditors), address(realRewards), address(realPools), address(realIdentity), address(this)
+        );
+        realRewards.setAudit(address(realKbf), true);
+        uint256 fundedEpoch = realGate.currentEpoch() + 1;
+        realRewards.setRewardsStartEpoch(uint64(fundedEpoch));
+
+        // Minter share changes take effect from `fundedEpoch` (`currentEpoch() + 1`).
+        realGate.removeMinter(v1MinterId);
+        realGate.setMinter(v2MinterId, address(realRewards), 10_000, true);
+
+        address auditor = address(0xA0D1);
+        realAuditors.setAuditorRoles(auditor, realAuditors.ROLE_KBF());
+        vm.prank(sellerOwner);
+        uint256 stakedAgent = realIdentity.register();
+        realPools.setPower(stakedAgent, fundedEpoch, 1_000);
+
+        // Enter the first V2-funded epoch and submit a credited KBF audit.
+        vm.warp(realGate.genesis() + realGate.epochDuration() * fundedEpoch + 1);
+        assertEq(realGate.currentEpoch(), fundedEpoch);
+        uint256 epochBudget = realGate.minterEpochBudget(v2MinterId, fundedEpoch);
+        assertGt(epochBudget, 0, "V2 minter must have a live budget in the first V2-funded epoch");
+
+        AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](1);
+        list[0] = AntseedKbfAuditsV2.ServiceResult({
+            agentId: stakedAgent,
+            serviceHash: bytes32(uint256(1)),
+            verdict: SAME,
+            checks: 0
+        });
+        vm.prank(auditor);
+        realKbf.submitModelAudit(fundedEpoch, KBF_MODEL, keccak256("real-gate-ev"), "ipfs://bafyrealgate", list);
+        assertEq(realRewards.recipientCredits(fundedEpoch, auditor), 1);
+        assertEq(realRewards.epochTotalCredits(fundedEpoch), 1);
+
+        // Advance past the claim boundary and claim through the real emissions gate.
+        vm.warp(realGate.genesis() + realGate.epochDuration() * (fundedEpoch + 1) + 1);
+        assertTrue(realRewards.isClaimable(fundedEpoch));
+
+        uint256 reserveBefore = token.balanceOf(reserveWallet);
+        // Default maxAuditorShareBps is 2_000 (20%): lone auditor receives 20% and 80% routes to emissionsReserve.
+        uint256 expectedAuditorPayout = (epochBudget * 2_000) / BPS;
+        uint256 expectedReserveRemainder = epochBudget - expectedAuditorPayout;
+
+        vm.prank(auditor);
+        uint256 paid = realRewards.claimAuditorReward(fundedEpoch);
+        assertEq(paid, expectedAuditorPayout, "auditor paid 20% capped share");
+        assertEq(token.balanceOf(auditor), expectedAuditorPayout, "auditor ANTS balance matches payout");
+        assertEq(
+            token.balanceOf(reserveWallet) - reserveBefore,
+            expectedReserveRemainder,
+            "uncapped remainder routed to emissionsReserve"
+        );
+        assertEq(
+            realGate.minterEpochMinted(v2MinterId, fundedEpoch),
+            epochBudget,
+            "real emissions gate tracks full V2 minter minted total"
+        );
     }
 
     function _settleCall(AntseedChannels channels, bytes32 channelId, uint128 cumulativeAmount)
@@ -622,8 +884,18 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
             if (ok) {
                 assertEq(
                     sweep.accounting.buyerAgentEpochUsage(NOW_EPOCH, sweep.buyer, AGENT).points,
-                    sweep.expectedPoints,
-                    "settle succeeded without the penalized points"
+                    sweep.expectedBuyerPoints,
+                    "settle succeeded without the penalized buyer points"
+                );
+                assertEq(
+                    sweep.accounting.agentEpochUsage(NOW_EPOCH, AGENT).points,
+                    sweep.expectedSellerPoints,
+                    "settle succeeded without the penalized seller points"
+                );
+                assertEq(
+                    sweep.usdc.balanceOf(seller),
+                    sweep.expectedSellerUsdc,
+                    "seller USDC payout must match settled delta"
                 );
                 if (firstOk == 0) firstOk = gasLimit;
             }

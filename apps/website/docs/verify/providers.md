@@ -23,16 +23,16 @@ A service is not audited when it costs more than the model does upstream, meanin
 
 ## What a result does to you
 
-**SAME** raises your ANTS points by 2% for each verified service, up to +20%.
+**SAME** raises your ANTS points by 2% for each verified model, up to +50%. Several services that sell the same model count once.
 
 **DIFF** does two things:
 
 - That service keeps only 10% of its reputation, so buyers' automatic routing stops sending requests to it. Your overall trust score is scaled like your points (below), so you rank a little lower for your other models too.
 - Your ANTS points go down on every settlement, whatever model it was for, because rewards count all your services together. One DIFF service costs 4%, two cost 16%, three 36%, four 64%. From five on you earn no points at all.
 
-The DIFF cut applies to your points after the SAME bonus, so 6 SAME services and 1 DIFF give you 96% of 112%, about 107.5% of your usual points. Your buyers' points and your pool's staker rewards move by the same amount, so a DIFF also costs the buyers and stakers who chose you.
+The DIFF cut applies to your points after the SAME bonus, so a live SAME on 6 distinct models and 1 DIFF service give you 96% of 112%, about 107.5% of your usual points. Your buyers' points and your pool's staker rewards move by the same amount, so a DIFF also costs the buyers and stakers who chose you.
 
-**UNDETERMINED** costs no points. From one auditor it changes nothing. Once two auditors report it for a service, it replaces that service's SAME, so you lose the 2% for it, and it never lifts a DIFF. It usually means your service returned errors, timed out or sent empty answers during the audit. If your answers to the questions match, the on-chain result is SAME, whatever the other tests found ([how a verdict is formed](/docs/verify/audits#one-audit)).
+**UNDETERMINED** costs no points. It replaces that service's SAME, so you lose the 2% for it, and it never lifts a DIFF. It usually means your service returned errors, timed out or sent empty answers during the audit. If your answers to the questions match, the on-chain result is SAME, whatever the other tests found ([how a verdict is formed](/docs/verify/audits#one-audit)).
 
 **Full TEE** raises your points and your buyers' points by 25%, once two auditors have confirmed your attestation. Partial TEE is recorded without a bonus. It can only help: losing an attestation ends the bonus and costs nothing else. A DIFF cuts it like the rest of your points, and turns it off only where the contract owner lets KBF revoke bonuses. You don't need to ask for it: auditors check sellers that advertise a TEE, so [run your node in one](/docs/provide/tee) and stay reachable. An attestation counts for the epoch it was confirmed in and the next one, and auditors confirm it again after that.
 
@@ -62,6 +62,6 @@ A DIFF means two auditors, each with its own audit, found that your service answ
 - Does your model ID map to the right upstream model?
 - Does the upstream or an aggregator fall back to another model under load or on errors?
 
-Once it's fixed, run `antseed verifier check` against your endpoint to confirm. A DIFF counts for the epoch it was given in and the next one. You aren't audited again in that next epoch, and after it the DIFF has expired and the next SAME counts from one auditor. Replacing a DIFF before it expires takes SAME results from two auditors. If you can't fix it, stop offering the model under that name.
+Once it's fixed, run `antseed verifier check` against your endpoint to confirm. A DIFF counts for the epoch it was given in and the next one. By default, a single `SAME` replaces a live DIFF on-chain (the contract owner can raise that quorum), while the verifier CLI holds off re-auditing a DIFF service for one epoch (`diffHoldEpochs`) so you aren't re-audited in the next epoch; once the hold passes or the DIFF expires, the next `SAME` restores your standing. See [Protocol: Model verification](/docs/model-verification) for the exact contract rules. If you can't fix it, stop offering the model under that name.
 
 If you think the result is wrong, the evidence is public. Rerun the same audit with `antseed verifier check <model> --audit <ipfs://cid>` and raise it with the team, together with your output.

@@ -141,11 +141,15 @@ interface Scenario {
   assigned: boolean
   /** The verification contracts are configured even without confirmations. */
   clientAvailable: boolean
+  /** Simulate KBF detached from the verification registry (`moduleSlotPlusOne === 0`, `assertWiring` throws). */
+  kbfDetached?: boolean
   /** Seller agents whose service has a recorded DIFF, with the epoch it was recorded in (`serviceStatusByHash`). */
   recordedDiffs: Map<number, bigint>
   /** Whether the auditor registry lets the auditor act now (`canActAt`); counted in `approvalReads`. */
   approved: () => Promise<boolean>
   approvalReads: number
+  /** Number of times `kbf.queryServiceAudits` was called (e.g. for overview disputes). */
+  serviceAuditReads: number
   run(options?: Partial<RunOptions>): Promise<VerifierRoundOutcome>
 }
 
@@ -169,6 +173,7 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
     recordedDiffs: new Map(),
     approved: async () => true,
     approvalReads: 0,
+    serviceAuditReads: 0,
     voided: [],
     reservationLog: [],
     extensionReservations: [],
@@ -195,7 +200,15 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
     createVerificationSuite: () => ({
       provider: { getBlock: async () => null },
       addresses: { kbfAuditsV2: '0x2222222222222222222222222222222222222222' },
+      assertWiring: async () => {
+        if (scenario.kbfDetached) throw new Error('kbfAuditsV2 is in no verification registry slot')
+      },
+      assertRewardsWiring: async () => {},
       firstBlockAtOrAfter: async () => 1n,
+      registry: {
+        latestBlockNumber: async () => 20n,
+        moduleSlotPlusOne: async () => (scenario.kbfDetached ? 0 : 1),
+      },
       auditorRegistry: {
         auditorsAt: async () => [AUDITOR],
         canActAt: async () => {
@@ -208,7 +221,10 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
         requiredReports: async () => 2,
         deploymentBlock: 0,
         reportRound: async () => 0n,
-        queryServiceAudits: async () => [],
+        queryServiceAudits: async () => {
+          scenario.serviceAuditReads += 1
+          return []
+        },
         queryModelAudits: async () => [],
         // VERIFIER_VERDICT: 2 is DIFF, 0 no verdict.
         serviceStatus: async (agentId: bigint) => {
@@ -1730,4 +1746,19 @@ test('a first look still to be recovered stops holding its window once a complet
   // From then on it is no longer waited for: the next close (this run's end, or the next run's start) closes the window.
   if ((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state !== 'closed') await runAt(step + 60)
   assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state, 'closed', 'never held until the end of the epoch')
+}))
+
+test('manual audits keep running on the on-chain epoch clock after KBF is detached from the verification registry', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.clientAvailable = true
+  scenario.kbfDetached = true
+  scenario.assigned = false
+  const audited: string[] = []
+  scenario.audit = async (model, peerId) => { audited.push(`${model}:${peerId}`) }
+  await scenario.run({ all: true })
+  assert.ok(audited.length > 0, 'manual --all run audits sellers even when KBF occupies no slot')
+  assert.equal(scenario.serviceAuditReads, 0, 'detached manual overview must not query retired KBF disputes')
+
+  // Assigned mode still requires a live KBF slot and rejects a detached module.
+  scenario.assigned = true
+  await assert.rejects(scenario.run({ all: false }), /no verification registry slot/)
 }))

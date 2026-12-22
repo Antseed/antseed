@@ -24,7 +24,8 @@ abstract contract AntseedVerificationModuleBase is IVerificationModule, Ownable2
     address public immutable emissionsGate;
     IERC8004Registry public immutable identityRegistry;
     IAntseedVerificationRewards public immutable rewards;
-    IAntseedSellerPools public immutable sellerPools;
+    /// @notice Active seller-pools contract checked when deciding if an audited agent is staked.
+    IAntseedSellerPools public sellerPools;
 
     /// @dev Carries report rounds across auditor registry swaps (`_auditorRoundNonce`).
     uint256 private _auditorRegistryRoundOffset;
@@ -37,6 +38,7 @@ abstract contract AntseedVerificationModuleBase is IVerificationModule, Ownable2
         creditedAudits;
 
     event AuditorRegistrySet(address indexed auditorRegistry);
+    event SellerPoolsSet(address indexed sellerPools);
     event CreditsPerAuditSet(uint32 credits);
     /// @param credits Credits an audit of `modelHash` earns; 0 means it earns `creditsPerAudit`.
     event ModelCreditsPerAuditSet(bytes32 indexed modelHash, uint32 credits);
@@ -89,6 +91,14 @@ abstract contract AntseedVerificationModuleBase is IVerificationModule, Ownable2
         _auditorRegistryRoundOffset += auditorRegistry.revocationNonce() + 1;
         auditorRegistry = IAntseedAuditorRegistry(newRegistry);
         emit AuditorRegistrySet(newRegistry);
+    }
+
+    /// @notice Moves credit eligibility checks to a replacement seller-pools contract.
+    function setSellerPools(address newSellerPools) external onlyOwner {
+        if (address(rewards) == address(0)) revert RewardsDisabled();
+        if (newSellerPools.code.length == 0) revert InvalidAddress();
+        sellerPools = IAntseedSellerPools(newSellerPools);
+        emit SellerPoolsSet(newSellerPools);
     }
 
     /// @notice Default credits per audit when `modelCreditsPerAudit[modelHash]` is 0. Setting 0

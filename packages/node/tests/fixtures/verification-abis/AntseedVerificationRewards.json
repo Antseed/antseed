@@ -250,25 +250,6 @@
     },
     {
       "type": "function",
-      "name": "epochRemainderSettled",
-      "inputs": [
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "settled",
-          "type": "bool",
-          "internalType": "bool"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
       "name": "epochTotalCredits",
       "inputs": [
         {
@@ -490,25 +471,6 @@
     },
     {
       "type": "function",
-      "name": "pendingEpochRemainder",
-      "inputs": [
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
       "name": "pendingOwner",
       "inputs": [],
       "outputs": [
@@ -632,30 +594,6 @@
         }
       ],
       "outputs": [],
-      "stateMutability": "nonpayable"
-    },
-    {
-      "type": "function",
-      "name": "settleEpochRemainder",
-      "inputs": [
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "burnedAmount",
-          "type": "uint256",
-          "internalType": "uint256"
-        },
-        {
-          "name": "reserveAmount",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
       "stateMutability": "nonpayable"
     },
     {
@@ -939,37 +877,6 @@
           "type": "address",
           "indexed": false,
           "internalType": "address"
-        }
-      ],
-      "anonymous": false
-    },
-    {
-      "type": "event",
-      "name": "VerificationRemainderSettled",
-      "inputs": [
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "indexed": true,
-          "internalType": "uint256"
-        },
-        {
-          "name": "unallocatedAmount",
-          "type": "uint256",
-          "indexed": false,
-          "internalType": "uint256"
-        },
-        {
-          "name": "burnedAmount",
-          "type": "uint256",
-          "indexed": false,
-          "internalType": "uint256"
-        },
-        {
-          "name": "reserveAmount",
-          "type": "uint256",
-          "indexed": false,
-          "internalType": "uint256"
         }
       ],
       "anonymous": false

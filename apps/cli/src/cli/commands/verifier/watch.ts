@@ -1,4 +1,3 @@
-import { createVerificationSuite } from '../../payment-utils.js'
 import type { Command } from 'commander'
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
@@ -12,6 +11,7 @@ import { RUN_TUNING_OPTIONS, auditEpochReader, chainClock, runTuningArgs, valida
 import { describeTestTiming } from '../../../verifier/test-timing.js'
 import { resolveAuditEpochWindow } from '../../../verifier/audit-epoch.js'
 import { getGlobalOptions, type GlobalOptions } from '../types.js'
+import { createVerificationSuite } from '../../payment-utils.js'
 
 /** Besides its own options, `watch` takes `run`'s tuning options (`RUN_TUNING_OPTIONS`) for every tick's run. */
 interface WatchOptions extends Pick<RunOptions,
@@ -30,17 +30,15 @@ interface WatchOptions extends Pick<RunOptions,
 
 export const DEFAULT_WATCH_INTERVAL_MINUTES = 10
 
-export type WatchStep = 'run' | 'submit' | 'duties' | 'tee'
+export type WatchStep = 'run' | 'submit' | 'tee'
 
 /**
- * The steps of every tick: `run`, then `submit`, or only `run` with `--no-submit`. With the verification contracts
- * configured, a submitting tick starts with `duties` (reward remainders), so a long audit run never uses up its turn.
- * With the optional TEE attestation module too, it ends with `tee`: unreachable sellers never delay the model audits.
+ * The steps of every tick: `run`, then `submit`, or only `run` with `--no-submit`. With the optional TEE attestation
+ * module configured it ends with `tee`: unreachable sellers never delay the model audits.
  */
-export function watchSteps(options: Pick<WatchOptions, 'submit'>, contracts = false, tee = false): readonly WatchStep[] {
+export function watchSteps(options: Pick<WatchOptions, 'submit'>, tee = false): readonly WatchStep[] {
   if (options.submit === false) return ['run']
-  if (!contracts) return ['run', 'submit']
-  return tee ? ['duties', 'run', 'submit', 'tee'] : ['duties', 'run', 'submit']
+  return tee ? ['run', 'submit', 'tee'] : ['run', 'submit']
 }
 
 /**
@@ -64,11 +62,6 @@ export function watchStepArgs(step: WatchStep, globals: Pick<GlobalOptions, 'con
     return args
   }
   args.push('--yes')
-  if (step === 'duties') {
-    if (options.keystore) args.push('--keystore', options.keystore)
-    if (options.rpcUrl) args.push('--rpc-url', options.rpcUrl)
-    return args
-  }
   if (options.publishIpfs === false) args.push('--no-publish-ipfs')
   if (options.keystore) args.push('--keystore', options.keystore)
   if (options.rpcUrl) args.push('--rpc-url', options.rpcUrl)
@@ -332,9 +325,9 @@ export function configuredWatchSteps(
 ): readonly WatchStep[] {
   try {
     const suite = config.payments?.crypto ? createVerificationSuite(config, options.rpcUrl ? { rpcUrl: options.rpcUrl } : {}) : null
-    return watchSteps(options, suite !== null, Boolean(suite?.tee))
+    return watchSteps(options, Boolean(suite?.tee))
   } catch (error) {
-    console.warn(chalk.yellow(`verifier duties and tee are off: ${(error as Error).message}`))
+    console.warn(chalk.yellow(`verifier tee is off: ${(error as Error).message}`))
     return watchSteps(options)
   }
 }

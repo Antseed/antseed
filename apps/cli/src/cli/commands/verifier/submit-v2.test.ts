@@ -60,10 +60,12 @@ function mockV2Suite(input: {
   modelEvents?: ModelAuditedEvent[]
   status?: () => Partial<KbfV2ServiceStatus>
   round?: () => bigint
+  /** Whether the auditor holds ROLE_KBF; default true. */
+  canAct?: boolean
   /** Unix seconds of a block; default the chain's clock, 02:00. */
   blockTime?: (block: number | string) => number
 }) {
-  const calls: Array<{ evidenceHash: string; evidenceUri: string; results: Array<{ agentId: bigint; verdict: number; checks: number }> }> = []
+  const calls: Array<{ evidenceHash: string; evidenceUri: string; results: Array<{ agentId: bigint; serviceHash: string; verdict: number; checks: number }> }> = []
   const sellerOwner = getAddress('0x' + '9'.repeat(40))
   const suite = {
     addresses: { kbfAuditsV2: getAddress('0x' + '0a'.repeat(20)) },
@@ -83,9 +85,11 @@ function mockV2Suite(input: {
     registry: {
       currentEpoch: async () => input.epochNow?.() ?? input.epoch,
       epochStartTime: async (e: bigint) => BigInt(Math.floor(Date.parse('2026-10-07T00:00:00.000Z') / 1_000)) + (e - input.epoch) * 86_400n,
+      latestBlockNumber: async () => 100n,
+      moduleSlotPlusOne: async () => 1,
     },
     auditorRegistry: {
-      canActAt: async () => true,
+      canActAt: async () => input.canAct ?? true,
       payoutOfAt: async (addr: string) => input.payouts?.get(getAddress(addr)) ?? addr,
       auditorsAt: async () => input.roster ?? [],
     },
@@ -262,6 +266,16 @@ test('once the chain is in the next epoch, or its epoch is unreadable, nothing i
     assert.match(tally!.unsent[0]!, reason)
     assert.deepEqual(await readdir(directory).catch(() => []), [])
   }
+})
+
+test('a submit that loses every model to the next epoch during its preparation counts them as failed', async (t) => {
+  const fixture = await prepareFixtureRun(t, '7', { models: ['model-a', 'model-b'] })
+  const mock = mockV2Suite({ epoch: 7n, epochNow: () => 8n })
+  const window = { epoch: 7n, startedAt: Date.parse('2026-10-07T00:00:00.000Z') / 1_000, endsAt: Date.parse('2026-10-08T00:00:00.000Z') / 1_000 }
+  const submission = await v2SubmissionSource({ evidenceDir: fixture.evidenceDir, window, testTiming: null })
+  const { tally } = await submitFixture(fixture, mock.suite, { prefetched: { window, submission: submission! } })
+  assert.deepEqual([mock.calls.length, tally?.failed], [0, 2])
+  assert.match(tally!.unsent[0]!, /KBF V2 takes only the current epoch \(8\); this audit is of epoch 7/)
 })
 
 test('a DIFF names its check and goes out with its evidence published; without a publication it is not sent', async (t) => {
@@ -466,10 +480,58 @@ test('without a publication the SAMEs of a model go out and only its DIFF is hel
   await writeSignedAuditRun({ evidenceDir, banksDir, runId: 'run-1', epoch: '7', auditor, audits: [row(1, 'SAME'), row(2, 'DIFF'), row(3, 'DIFF', { tokenizerMismatch: true })] })
   const mock = mockV2Suite({ epoch: 7n })
   const fixture = { evidenceDir, banksDir, auditor, seller: sellers[0]!, config: { verifier: FIXTURE_CONFIG } as unknown as AntseedConfig }
+  // Dry-run preview must record the projected V2 verdict (`SAME`) matching what the transaction sends.
+  await submitFixture(fixture, mock.suite, { dryRun: true })
+  const preview = JSON.parse(await readFile(dryRunPreparedPath(evidenceDir, '7'), 'utf8')) as { rows: PreparedRowDecisionV1[] }
+  const seller3Preview = preview.rows.find((entry) => entry.agentId === '3')
+  assert.equal(seller3Preview?.decision, 'send')
+  assert.equal(seller3Preview?.verdict, 'SAME')
+  assert.equal(seller3Preview?.localVerdict, 'DIFF')
   const { tally, dropped } = await submitFixture(fixture, mock.suite)
   assert.deepEqual(mock.calls.map((call) => call.results.map((entry) => [entry.agentId, entry.verdict])), [[[1n, VERIFIER_VERDICT.SAME], [3n, VERIFIER_VERDICT.SAME]]])
   assert.deepEqual([tally?.submitted, tally?.held, tally?.failed], [1, 0, 0])
   assert.deepEqual(dropped.map((entry) => [entry.agentId, entry.code]), [[2n, 'unpublished-diff']])
+})
+
+test('a confirmation of a waiting DIFF goes out while another alias of the seller holds a live SAME', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'antseed-submit-v2-same-confirm-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const [seller, auditor] = Array.from({ length: 2 }, () => new Wallet(Wallet.createRandom().privateKey)) as [Wallet, Wallet]
+  const first = await publishedFirstDiff(t, seller)
+  const confirmService = WAITING_MODEL
+  const confirmHash = serviceHash(confirmService)
+  const lowerService = Array.from({ length: 50 }, (_, i) => `alias-${i}`).find((name) => serviceHash(name) < confirmHash)!
+  const lowerHash = serviceHash(lowerService)
+
+  const [evidenceDir, banksDir] = [join(root, 'evidence'), join(root, 'banks')]
+  const ref = referenceFixture(WAITING_MODEL, 20)
+  // Lower-hash service is a tokenizer-only DIFF (projects to SAME in V2, no confirmation);
+  // higher-hash service is a passing SAME confirmation of the waiting DIFF on WAITING_MODEL.
+  await writeSignedAuditRun({
+    evidenceDir, banksDir, runId: 'run-1', epoch: '7', auditor, completedAt: '2026-10-07T01:30:00.000Z',
+    audits: [
+      { agentId: '2', seller, model: WAITING_MODEL, service: lowerService, verdict: 'DIFF', tokenizerMismatch: true, reference: ref, auditSalt: 'alias' },
+      {
+        agentId: '2', seller, model: WAITING_MODEL, service: confirmService, verdict: 'SAME', reference: ref,
+        confirmsDiff: true, confirming: { checks: ['kbf'], reportedAt: atEpochTime('00:10:00') },
+      },
+    ],
+  })
+  const mock = mockV2Suite({
+    epoch: 7n, roster: [first.auditor.address, auditor.address], serviceEvents: () => [first.event],
+    modelEvents: [first.modelEvent], blockTime: first.blockTime,
+  })
+  ;(mock.suite.kbf as unknown as { serviceStatus: (_id: bigint, hash: string) => Promise<unknown> }).serviceStatus = async (_id, hash) => ({
+    modelHash: modelHash(WAITING_MODEL), verdict: hash === lowerHash ? VERIFIER_VERDICT.SAME : VERIFIER_VERDICT.NONE,
+    epoch: 6n, validUntilEpoch: 8n, updatedAt: 1n, diffChecks: 0,
+  })
+  const published = join(root, 'published')
+  const fixture = { evidenceDir, banksDir, auditor, seller, config: { verifier: FIXTURE_CONFIG } as unknown as AntseedConfig }
+  await submitFixture(fixture, mock.suite, { runId: 'run-1', testGatewayUrl: first.gatewayUrl, target: { kind: 'local-test', directory: published } })
+  assert.deepEqual(
+    mock.calls.map((call) => call.results.map((entry) => [entry.agentId, entry.serviceHash, entry.verdict])),
+    [[[2n, lowerHash, VERIFIER_VERDICT.SAME], [2n, confirmHash, VERIFIER_VERDICT.SAME]]],
+  )
 })
 
 const atEpochTime = (time: string) => Date.parse(`2026-10-07T${time}.000Z`) / 1_000
@@ -610,4 +672,64 @@ test('two submits that send different sellers of one model are two audits, each 
     ['0x' + 'a1'.repeat(32), 1, [keyOf(1n)]], ['0x' + 'b2'.repeat(32), 1, [keyOf(2n)]],
   ])
   for (const entry of [sentA, sentB]) assert.equal((JSON.parse(await readFile(entry.evidencePath, 'utf8')) as PreparedModelAudit['evidence']).results.length, 1)
+})
+
+test('live submit fails loudly without ROLE_KBF and never marks runs covered; dry-run still previews no-role', async (t) => {
+  const fixture = await prepareFixtureRun(t, '7')
+  const noRole = mockV2Suite({ epoch: 7n, canAct: false })
+  await assert.rejects(submitFixture(fixture, noRole.suite), /does not hold the KBF auditor role in epoch 7/)
+  assert.deepEqual(noRole.calls, [])
+  // Run must remain uncovered so it is not silently lost if the role is granted or restored later.
+  const unsent = await unsentEpochRuns(fixture.evidenceDir, '7')
+  assert.deepEqual(unsent?.runIds, ['run-1'])
+
+  // Dry run still succeeds and marks rows with reasonCode `no-role`.
+  await submitFixture(fixture, noRole.suite, { dryRun: true })
+  const prepared = JSON.parse(await readFile(dryRunPreparedPath(fixture.evidenceDir, '7'), 'utf8')) as { state: string; rows: PreparedRowDecisionV1[] }
+  assert.equal(prepared.state, 'complete')
+  assert.deepEqual(prepared.rows.map((row) => [row.decision, row.reasonCode]), [['excluded', 'no-role']])
+})
+
+test('a late-mined tx whose rows are now already-on-chain still reconciles its failed ledger entry without resending', async (t) => {
+  const fixture = await prepareFixtureRun(t, '7')
+  const ledgerPath = modelAuditLedgerPath(fixture.evidenceDir, 'run-1', 8453n, '0x' + '0a'.repeat(20))
+  const lateTxHash = '0x' + 'de'.repeat(32)
+
+  // First submit times out waiting for the receipt, leaving a failed entry in the ledger.
+  const first = mockV2Suite({
+    epoch: 7n,
+    kbfSubmit: async () => { throw new ReceiptWaitTimeoutError([lateTxHash], 30_000) },
+  })
+  const failedRun = await submitFixture(fixture, first.suite, { runId: 'run-1' })
+  assert.equal(failedRun.tally?.failed, 1)
+  const failedLedger = JSON.parse(await readFile(ledgerPath, 'utf8')) as ModelAuditLedgerV1
+  const entry = failedLedger.models['model-a']!
+  assert.equal(entry.status, 'failed')
+
+  // Later the timed-out tx mines: on retry, prepareKbfV2 sees the row already on-chain (`items` is empty),
+  // yet submitV2 still reconciles the failed ledger entry against the mined ModelAudited event.
+  const retry = mockV2Suite({
+    epoch: 7n,
+    modelEvents: [{
+      epoch: 7n,
+      modelHash: entry.modelHash,
+      auditor: fixture.auditor.address,
+      evidenceHash: entry.evidenceHash,
+      evidenceUri: '',
+      resultCount: 1,
+      blockNumber: 42,
+      transactionHash: lateTxHash,
+      logIndex: 0,
+    }],
+  })
+  ;(retry.suite.kbf as unknown as { reportOf: () => Promise<number> }).reportOf = async () => VERIFIER_VERDICT.SAME
+  const recovered = await submitFixture(fixture, retry.suite, { runId: 'run-1' })
+  assert.equal(retry.calls.length, 0, 'no duplicate transaction is broadcast')
+  assert.equal(recovered.tally?.recovered, 1)
+  assert.equal(recovered.tally?.failed, 0)
+  const repaired = JSON.parse(await readFile(ledgerPath, 'utf8')) as ModelAuditLedgerV1
+  assert.equal(repaired.models['model-a']?.status, 'submitted')
+  assert.equal(repaired.models['model-a']?.transactionHash, lateTxHash)
+  assert.equal(repaired.models['model-a']?.blockNumber, 42)
+  assert.equal(repaired.models['model-a']?.error, null)
 })

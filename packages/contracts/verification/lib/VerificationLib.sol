@@ -24,10 +24,37 @@ library VerificationLib {
         }
     }
 
+    /// @dev An `ipfs://<cid>` link of at most `maxBytes` where `<cid>` (ignoring trailing slashes)
+    ///      is non-empty ASCII alphanumeric, matching the confirmation reader's evidence URI check.
+    function validateIpfsCidUri(string calldata uri, uint256 maxBytes) internal pure {
+        bytes calldata b = bytes(uri);
+        uint256 length = b.length;
+        if (length <= 7 || length > maxBytes || bytes7(b[:7]) != bytes7("ipfs://")) revert InvalidUri();
+        uint256 end = length;
+        while (end > 7 && b[end - 1] == "/") {
+            --end;
+        }
+        if (end == 7) revert InvalidUri();
+        for (uint256 i = 7; i < end; ++i) {
+            bytes1 c = b[i];
+            bool alnum = (c >= "0" && c <= "9") || (c >= "A" && c <= "Z") || (c >= "a" && c <= "z");
+            if (!alnum) revert InvalidUri();
+        }
+    }
+
     /// @dev Printable ASCII other than space, quotes, angle brackets, backslash and backtick. Bytes
     ///      0x80 and above are refused, so no hidden, right-to-left or look-alike character passes.
     function isSafeChar(bytes1 c) internal pure returns (bool) {
         return c > 0x20 && c < 0x7f && c != '"' && c != "'" && c != "<" && c != ">" && c != "\\" && c != "`";
+    }
+
+    /// @dev Spaces and the characters a link may hold (`isSafeChar`): printable ASCII without quotes
+    ///      or markup characters.
+    function isPlainText(bytes memory b) internal pure returns (bool) {
+        for (uint256 i; i < b.length; ++i) {
+            if (b[i] != 0x20 && !isSafeChar(b[i])) return false;
+        }
+        return true;
     }
 
     /// @dev `known` is false for agents the identity registry cannot resolve, e.g. burned ones.

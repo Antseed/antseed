@@ -16,7 +16,6 @@ import {
   type KbfReferenceV1,
 } from '@antseed/fingerprints'
 import {
-  MAX_RESULTS_PER_MODEL_AUDIT,
   modelHash,
   serviceHash,
   sortServiceResults,
@@ -68,6 +67,8 @@ export interface ModelAuditSellerResultV1 {
   service: string
   serviceHash: string
   verdict: ModelAuditVerdict
+  /** Original all-tests local verdict when the on-chain V2 module projected `verdict` to another value. */
+  localVerdict?: ModelAuditVerdict
   verdictReason: string | null
   outcomeReason: VerificationOutcomeReasonV1 | null
   referenceId: string
@@ -174,6 +175,8 @@ export interface PreparedRowDecisionV1 {
   reportKey: string | null
   evidenceHash: string | null
   verdict: string | null
+  /** Original local audit verdict when the on-chain V2 module projected it to a different verdict. */
+  localVerdict?: string | null
   decision: 'send' | 'held' | 'superseded' | 'excluded' | 'already-on-chain'
   /** Why it is not sent, as a fixed code; null for a send. */
   reasonCode: string | null
@@ -354,6 +357,13 @@ async function questionSetRetired(
 }
 
 /**
+ * Results per transaction, far below the contract's 256: Base rejects a transaction with a gas limit above 16,777,216.
+ * Measured on an Anvil fork of Base, the costliest first-time row (a DIFF on a staked seller while one report is
+ * enough) takes 265k gas, so 47 of them fit with the 30% gas buffer.
+ */
+const RESULTS_PER_MODEL_AUDIT = 40
+
+/**
  * Builds one submission per audited model from a completed run. Every seller result counts,
  * including UNDETERMINED. Results the contract would reject (unknown agent, the auditor's own
  * agent, duplicate services, evidence that no longer matches its hash) are listed as excluded so
@@ -403,8 +413,8 @@ export async function prepareModelAudits(input: {
   sameCheck?: (modelHash: string, candidates: readonly SameCheckCandidate[]) => Promise<Array<SameCheckDecision | null>>
   /**
    * The verdict the contract this is prepared for takes from a result's tests, when it takes only some of them
-   * (`projectModel`). `sameCheck` and the one SAME per seller then go by it, and the decisions only choose each seller's
-   * row: the publisher runs its guards, the same-check among them, on the rows chosen and says what it leaves out.
+   * (`projectModel`). `sameCheck` goes by it so each seller/service keeps its best row, while the publisher runs
+   * its on-chain guards and chooses the single winning SAME per seller only after eligibility is checked.
    */
   projectCandidate?: (input: ResultReadings) => { verdict: VerifierVerdict; flaggedBy: AuditCheckId[]; passedBy: AuditCheckId[] }
   /** Set when the evidence is not published: every DIFF is left out with this reason, since no confirmer could read it. */
@@ -427,7 +437,7 @@ export async function prepareModelAudits(input: {
   heldBack: string[]
 }> {
   const auditor = getAddress(input.auditor)
-  const maxResults = input.maxResultsPerSubmission ?? MAX_RESULTS_PER_MODEL_AUDIT
+  const maxResults = input.maxResultsPerSubmission ?? RESULTS_PER_MODEL_AUDIT
   if (!/^\d+$/.test(input.manifest.epoch)) {
     throw new Error(`run ${input.manifest.runId} has non-numeric epoch ${input.manifest.epoch}; only on-chain epochs can be submitted`)
   }
@@ -674,6 +684,21 @@ export async function prepareModelAudits(input: {
         confirming: entry.evidence.confirming ? [...entry.evidence.confirming.checks] : null,
       })] as const
     }))
+    // Re-apply the auditor-failure guard after projection: a non-model flag (such as a tokenizer DIFF)
+    // can let a failed question run past the pre-projection check and project to UNDETERMINED on KBF.
+    if (input.projectCandidate) {
+      for (let index = accepted.length - 1; index >= 0; index -= 1) {
+        const entry = accepted[index]!
+        const projected = projections.get(entry)
+        const questionsReason = 'questionsOutcomeReason' in entry.result
+          ? entry.result.questionsOutcomeReason
+          : entry.result.outcomeReason
+        if (projected?.verdict === verifierVerdict('UNDETERMINED') && failureBlame(questionsReason ?? null) === 'auditor') {
+          drop(index, `UNDETERMINED caused by this auditor (${questionsReason?.summary ?? 'audit failed'}), so it is not submitted`, 'auditor-caused-undetermined')
+        }
+      }
+      if (accepted.length === 0) continue
+    }
     // The confirmation decision of every row first: the choice of one row per seller depends on it.
     if (input.sameCheck) {
       const decisions = await input.sameCheck(modelHash(referenceModel), candidatesOf().map((candidate, index) => {
@@ -723,19 +748,6 @@ export async function prepareModelAudits(input: {
           : winner && sends(winner) ? 'the result made for the report waiting now is sent in its place' : `duplicate audited service ${entry.result.service}`,
         entry.alternate ? 'other-report-row' : winner && sends(winner) ? 'report-row-sent-instead' : 'duplicate-service')
       }
-    }
-    // After the choice, so the SAME kept per seller is the same one whether or not it is already on-chain (another of
-    // its services is never sent in its place).
-    {
-      const before = accepted.length
-      const sameExcluded: typeof excluded = []
-      const keptRows = new Map(accepted.map((entry) => [entry.result.auditId, entry.result]))
-      keepOneSamePerSeller(accepted, sameExcluded, (entry) => (projections.get(entry)?.verdict ?? verifierVerdict(entry.result.status)) === verifierVerdict('SAME'))
-      for (const entry of sameExcluded) decide(model, keptRows.get(entry.auditId ?? '') ?? entry, 'excluded', 'one-same-per-seller')
-      // As before: these are listed in the published evidence too.
-      excluded.push(...sameExcluded)
-      allExcluded.push(...sameExcluded.map((entry) => ({ ...entry, model })))
-      if (accepted.length !== before && accepted.length === 0) continue
     }
     if (accepted.length === 0) continue
     if (input.alreadyOnChain) {
@@ -1082,41 +1094,6 @@ export async function sentAuditTimes(
     }
   }
   return byTransaction
-}
-
-/**
- * The seller bonus is meant to count once per verified model, but the contract counts SAME services.
- * So each seller gets at most one SAME per model on-chain: the one with the lowest service hash,
- * which every auditor picks the same way. Extra SAMEs stay in the evidence as excluded; DIFF and
- * UNDETERMINED results are always submitted.
- */
-function keepOneSamePerSeller<T extends { agentId: bigint; result: ModelAuditSummaryV1['results'][number] }>(
-  accepted: T[],
-  excluded: ExcludedSellerAuditV1[],
-  isSame: (entry: T) => boolean,
-): void {
-  const kept = new Map<string, { service: string; hash: string }>()
-  for (const entry of accepted) {
-    if (!isSame(entry)) continue
-    const { agentId, result } = entry
-    const hash = serviceHash(result.service)
-    const current = kept.get(agentId.toString())
-    if (!current || hash < current.hash) kept.set(agentId.toString(), { service: result.service, hash })
-  }
-  for (let index = accepted.length - 1; index >= 0; index -= 1) {
-    const { agentId, result } = accepted[index]!
-    if (!isSame(accepted[index]!)) continue
-    const keep = kept.get(agentId.toString())!
-    if (serviceHash(result.service) === keep.hash) continue
-    accepted.splice(index, 1)
-    excluded.push({
-      peerId: result.peerId,
-      agentId: result.agentId,
-      service: result.service,
-      auditId: result.auditId,
-      reason: `seller already verified for this model via ${keep.service}; the bonus counts once per model`,
-    })
-  }
 }
 
 export async function writeModelAuditEvidence(prepared: PreparedModelAudit): Promise<void> {

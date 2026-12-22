@@ -104,6 +104,10 @@ export interface KbfV2SubmitInput {
   results: readonly KbfV2ServiceResult[];
 }
 
+export interface AuditorRegistrySetEvent extends EventPosition {
+  auditorRegistry: string;
+}
+
 /** `serviceStatus` of one seller service. */
 export interface KbfV2ServiceStatus {
   modelHash: string;
@@ -235,6 +239,18 @@ export class KbfAuditsV2Client extends VerificationContractClient {
       evidenceHash: String(log.args[3]),
       evidenceUri: String(log.args[4]),
       resultCount: Number(log.args[5]),
+      ...positionOf(log),
+    }));
+  }
+
+  /** `AuditorRegistrySet` logs in block/log order; each swap bumps `_roundOffset` and resets open rounds. */
+  async queryAuditorRegistrySet(
+    fromBlock?: number,
+    toBlock: number | 'latest' = 'latest',
+  ): Promise<AuditorRegistrySetEvent[]> {
+    const logs = await this.queryEvents('AuditorRegistrySet', [], fromBlock, toBlock);
+    return logs.map((log) => ({
+      auditorRegistry: getAddress(String(log.args[0])),
       ...positionOf(log),
     }));
   }

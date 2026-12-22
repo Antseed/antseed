@@ -47,7 +47,7 @@ import {
   requireVerificationSuite,
 } from '../../payment-utils.js'
 import { testPublicationFor } from '../../../verifier/test-publication.js'
-import { v2CanAct, v2ReportSource, v2RevokedAuditors, v2Roster, type V2ReportSource } from '../../../verifier/run-chain.js'
+import { v2CanAct, v2ReportSource, v2Roster, type V2ReportSource } from '../../../verifier/run-chain.js'
 import type { VerificationV2Suite } from '@antseed/node/payments'
 import { describeTestTiming, testTimingFor, type TestTimingConfig } from '../../../verifier/test-timing.js'
 import type { AntseedConfig } from '../../../config/types.js'
@@ -62,7 +62,8 @@ import { acquirePidFileLock, readJsonIfExists, writeJsonAtomic } from '../../../
 import { findAdvertisedService } from '../../../verifier/service-discovery.js'
 import { configuredVerifierModels, resolveVerifierCommandModels, verifierModelServices } from '../../../verifier/model-config.js'
 import { describeAuditorSource, resolveAuditorAddress } from './auditor-identity.js'
-import { alreadyJudgedByOther, otherOpinions, type OtherOpinion } from '../../../verifier/third-opinion.js'
+import { alreadyJudgedByOther, type OtherOpinion } from '../../../verifier/third-opinion.js'
+import { loadPlannerOtherOpinions } from '../../../verifier/module-reports.js'
 import { attachFirstFlags, createPublishedFlagReader, isFreshConfirmation } from '../../../verifier/same-check.js'
 import { fetchIpfsText } from '@antseed/model-verifier'
 import { DIFF_HOLD_EPOCHS, diffHolds, type DiffHolds } from '../../../verifier/diff-hold.js'
@@ -156,7 +157,6 @@ import {
   describeTallies,
   dropSettledConfirmations,
   loadDisputedSellers,
-  loadEpochAuditEvents,
   localResultAnswersConfirmation,
   ownLatestReports,
   reportKey,
@@ -337,11 +337,12 @@ export async function loadRunHandovers(input: {
   epochWindow: AuditEpochWindow
   approvedAuditors: readonly string[]
   now: number
+  dataDir?: string
 }): Promise<AuditHandover[]> {
   if (input.epochWindow.source !== 'onchain') return []
   let client: V2ReportSource
   try {
-    client = modelReportReader(input.config, input.epochWindow)
+    client = modelReportReader(input.config, input.epochWindow, input.dataDir)
   } catch {
     return []
   }
@@ -393,15 +394,15 @@ export async function loadApprovedAuditors(config: AntseedConfig, epoch: AuditEp
 }
 
 /** The contract whose model reports this run reads: KBF V2's. */
-export function modelReportReader(config: AntseedConfig, epoch: AuditEpochWindow): V2ReportSource {
-  return v2ReportSource(requiredV2Suite(config), BigInt(epoch.epoch))
+export function modelReportReader(config: AntseedConfig, epoch: AuditEpochWindow, dataDir?: string): V2ReportSource {
+  return v2ReportSource(requiredV2Suite(config), BigInt(epoch.epoch), { dataDir: dataDir ?? null })
 }
 
 /** This epoch's disputed sellers for the overview; none when the epoch is not on-chain or no verification contracts are configured. */
-async function epochDisputes(config: AntseedConfig, epochWindow: AuditEpochWindow): Promise<Set<string>> {
+async function epochDisputes(config: AntseedConfig, epochWindow: AuditEpochWindow, dataDir?: string): Promise<Set<string>> {
   if (epochWindow.source !== 'onchain') return new Set()
   try {
-    const client = modelReportReader(config, epochWindow)
+    const client = modelReportReader(config, epochWindow, dataDir)
     return await loadDisputedSellers({ reader: client, epochStartedAt: epochWindow.startedAt, deploymentBlock: client.deploymentBlock })
   } catch {
     return new Set()
@@ -468,7 +469,7 @@ export async function loadRunConfirmations(input: {
   if (input.epochWindow.source !== 'onchain' || input.models.length === 0) return new Map()
   const suite = runV2Suite(input.config)
   if (!suite) return new Map()
-  const client = v2ReportSource(suite, BigInt(input.epochWindow.epoch))
+  const client = v2ReportSource(suite, BigInt(input.epochWindow.epoch), { dataDir: input.dataDir })
   try {
     const auditor = await resolveAuditorAddress({
       config: input.config.verifier, dataDir: input.dataDir, flag: input.auditorFlag,
@@ -870,7 +871,31 @@ export async function runVerifierRound(
       // Whether the owner has removed this auditor since the epoch started (auditor-approval.ts). Only
       // asked in assigned mode: `verifier run <model>` and `--all` are how an unapproved auditor tries an audit.
       let auditorRemoved: () => Promise<boolean> = async () => false
-      if (isAssignedMode(modelValue, options)) {
+      // Resolve and validate the live auditor registry on the shared V2 suite before on-chain reads.
+      // Assigned runs always require live KBF wiring; manual runs (`<model>`, `--all`) that fell back to UTC-day
+      // skip chain checks, and when KBF is detached from the verification registry they keep the on-chain epoch
+      // clock while skipping KBF module reads.
+      const configuredSuite = runV2Suite(config)
+      const assignedMode = isAssignedMode(modelValue, options)
+      let kbfModuleAttached = true
+      if (configuredSuite && epochWindow.source === 'onchain') {
+        if (assignedMode) {
+          await configuredSuite.assertWiring()
+        } else {
+          await configuredSuite.assertRewardsWiring()
+          const slotPlusOne = await configuredSuite.registry.moduleSlotPlusOne(configuredSuite.addresses.kbfAuditsV2)
+          if (slotPlusOne === 0) {
+            kbfModuleAttached = false
+            console.warn(chalk.yellow('KBF module is detached from the verification registry; running manual audit without on-chain KBF reads.'))
+          } else {
+            await configuredSuite.assertWiring()
+          }
+        }
+      }
+      if (assignedMode) {
+        const suite = requiredV2Suite(config)
+        await suite.assertWiring()
+        await suite.refreshAuditorRegistry?.()
         const auditor = await resolveAuditorAddress({
           config: config.verifier, dataDir: globalOptions.dataDir, flag: options.auditor,
         })
@@ -878,7 +903,6 @@ export async function runVerifierRound(
         const assignment = resolveAssignedAuditModels(config, auditor.address, epochWindow, approvedAuditors)
         // Asked again during the run: the contract refuses everything a removed auditor submits, so the run stops
         // before building questions or paying a seller.
-        const suite = requiredV2Suite(config)
         const approvalGate = createAuditorApprovalGate({
           read: () => v2CanAct(suite, auditor.address, BigInt(epochWindow.epoch)),
           warn: (message) => console.warn(chalk.yellow(message)),
@@ -892,7 +916,7 @@ export async function runVerifierRound(
         })
         // Liveness: models whose auditor is absent this epoch are audited by a stand-in from halfway on.
         const handovers = await loadRunHandovers({
-          config, auditor: auditor.address, epochWindow, approvedAuditors, now: await clock(),
+          config, auditor: auditor.address, epochWindow, approvedAuditors, now: await clock(), dataDir: globalOptions.dataDir,
         })
         for (const entry of handovers) console.log(chalk.cyan(`Stand-in: ${describeHandover(entry)}`))
         const own = new Set(assignment.models.map((model) => model.toLowerCase()))
@@ -917,11 +941,12 @@ export async function runVerifierRound(
       // Never a third opinion (third-opinion.ts): a seller another auditor has already judged this epoch
       // is not audited again, unless the planner makes it a confirmation. Read once per run.
       let othersOpinions: ReadonlyMap<string, ReadonlyMap<string, OtherOpinion>> = new Map()
-      if (epochWindow.source === 'onchain' && !requestedResumeManifest) {
+      if (epochWindow.source === 'onchain' && kbfModuleAttached && !requestedResumeManifest) {
         let client: V2ReportSource | null = null
         let me = ''
         try {
-          client = modelReportReader(config, epochWindow)
+          await requiredV2Suite(config).refreshAuditorRegistry?.()
+          client = modelReportReader(config, epochWindow, globalOptions.dataDir)
           me = (await resolveAuditorAddress({ config: config.verifier, dataDir: globalOptions.dataDir, flag: options.auditor })).address
         } catch (error) {
           // No verification contracts or auditor identity configured: nothing this run audits can be submitted.
@@ -930,11 +955,12 @@ export async function runVerifierRound(
         }
         if (client) {
           try {
-            const events = await loadEpochAuditEvents({ reader: client, epochStartedAt: epochWindow.startedAt, deploymentBlock: client.deploymentBlock })
-            // A revoked auditor's reports no longer count, so they are no opinion (see `otherOpinions`).
-            const revoked = await v2RevokedAuditors(requiredV2Suite(config), BigInt(epochWindow.epoch), events.map((event) => event.auditor))
-            // Counted per key here, not per payout address: a seller another key of this operator judged is not paid for twice.
-            othersOpinions = otherOpinions(events.map(({ reporter: _payout, ...event }) => event), me, revoked)
+            othersOpinions = await loadPlannerOtherOpinions({
+              reader: client,
+              epoch: BigInt(epochWindow.epoch),
+              epochStartedAt: epochWindow.startedAt,
+              me,
+            })
           } catch (error) {
             // Going on without them would pay sellers another auditor already judged, whose results
             // `submit` then drops. Stop the round instead: the next tick reads them again.
@@ -949,9 +975,9 @@ export async function runVerifierRound(
       // epochs is not audited, so nothing clears the DIFF before then. Read for the planned sellers only.
       const holdEpochs = config.verifier?.diffHoldEpochs ?? DIFF_HOLD_EPOCHS
       let holds: DiffHolds | null = null
-      if (epochWindow.source === 'onchain' && holdEpochs > 0) {
+      if (epochWindow.source === 'onchain' && kbfModuleAttached && holdEpochs > 0) {
         try {
-          const holdClient = modelReportReader(config, epochWindow)
+          const holdClient = modelReportReader(config, epochWindow, globalOptions.dataDir)
           holds = diffHolds({
             epoch: BigInt(epochWindow.epoch),
             holdEpochs,
@@ -965,7 +991,7 @@ export async function runVerifierRound(
       const judgedByOthers = new Map<string, number>()
       // Verdicts other auditors reported this epoch that still need more auditors: their sellers
       // are audited here too, as the same model, on this auditor's own probes.
-      const confirmations = requestedResumeManifest || options.confirm === false
+      const confirmations = requestedResumeManifest || options.confirm === false || !kbfModuleAttached
         ? new Map<string, Map<string, ConfirmationTarget>>()
         : await loadRunConfirmations({
           config, dataDir: globalOptions.dataDir, auditorFlag: options.auditor, epochWindow, now: await clock(), testTiming,
@@ -2450,7 +2476,10 @@ export async function runVerifierRound(
 
         const { completedAt, epochSummary, epochSummaryPath, manifestPath } = await recordRun(true)
         const reportPaths = await writeModelAuditReports(evidenceDir, epoch, epochSummary)
-        const overviewPath = await writeEpochOverview(evidenceDir, epoch, undefined, await epochDisputes(config, epochWindow))
+        const overviewPath = await writeEpochOverview(
+          evidenceDir, epoch, undefined,
+          kbfModuleAttached ? await epochDisputes(config, epochWindow, globalOptions.dataDir) : new Set(),
+        )
         status.state = status.failures > 0 ? 'failed' : 'completed'
         status.completedAt = completedAt
         status.currentModel = null

@@ -548,7 +548,11 @@ function providerListsService(peer: PeerInfo, provider: string, normalizedModel:
     .some((service) => service.trim().toLowerCase() === normalizedModel) ?? false
   const announcementServicePrice = Object.entries(announcement?.servicePricing ?? {})
     .some(([service]) => service.trim().toLowerCase() === normalizedModel)
-  return matrixService || announcedService || announcementServicePrice
+  const matrixProtocols = Object.entries(peer.providerServiceApiProtocols ?? {})
+    .find(([name]) => name.toLowerCase() === provider.toLowerCase())?.[1]
+  const protocolService = Object.keys(matrixProtocols?.services ?? {})
+    .some((service) => service.trim().toLowerCase() === normalizedModel)
+  return matrixService || announcedService || announcementServicePrice || protocolService
 }
 
 export function classifyVerificationTarget(

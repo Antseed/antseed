@@ -29,8 +29,8 @@ Audit requests are ordinary paid requests with no special label, and the seller 
 
 A few rules keep this fair:
 
-- One auditor can't mark a seller DIFF on its own. A DIFF is recorded only after a second auditor tests the same seller on its own material and the same check flags it again. Lifting a DIFF that still counts takes two auditors as well.
-- Results expire. A result counts for the epoch it was given in and the next one, so one to two weeks. Sellers are audited every epoch, except in the one after a DIFF, and a seller that fixes its setup recovers once the DIFF expires or two auditors clear it.
+- One auditor can't mark a seller DIFF on its own. A DIFF is recorded only after a second auditor tests the same seller on its own material and the same check flags it again. By default, a single `SAME` replaces a live DIFF on-chain (the contract owner can raise that quorum); to keep a DIFF standing while the seller fixes its setup, the verifier CLI holds off re-auditing a DIFF service for one epoch (`diffHoldEpochs`), separate from the on-chain quorum. See [Protocol: Model verification](/docs/model-verification) for the exact rules.
+- Results expire. A result counts for the epoch it was given in and the next one, so one to two weeks. Sellers are audited every epoch, except during the one-epoch CLI hold after a DIFF, and a seller that fixes its setup recovers once the DIFF expires or a new `SAME` replaces it.
 - Each result covers one service: one seller's offer of one model.
 - The evidence is public. The questions, the seller's answers and the statistics go to IPFS, and anyone can run the same check again.
 
@@ -42,7 +42,7 @@ The auditors also look at how a seller counts and bills tokens. Those findings a
 
 **ANTS rewards.** Every settlement with a seller earns points for the seller and the buyer, and those points decide how much ANTS each of them gets. A seller's results scale those points, counting all of its services together:
 
-- Each service with a SAME adds 2%, up to +20% in total.
+- Each model with a SAME adds 2%, up to +50% in total. Several services that sell the same model count once.
 - Services with a DIFF take away 4% times the number of DIFF services squared, on top of that bonus.
 
 | DIFF services | Effect on points, after the SAME bonus |
@@ -54,9 +54,9 @@ The auditors also look at how a seller counts and bills tokens. Those findings a
 | 4 | −64% |
 | 5 or more | No points at all |
 
-A seller with 6 SAME services and no DIFF earns 112% of its usual points. Its buyers earn 112% too. With 6 SAME and 1 DIFF, both get 96% of that, about 107.5%. Because staker rewards follow the points of the seller's pool, people staking in that pool see the same effect.
+A seller with a live SAME on 6 distinct models and no DIFF earns 112% of its usual points. Its buyers earn 112% too. With those 6 models and 1 DIFF service, both get 96% of that, about 107.5%. Because staker rewards follow the points of the seller's pool, people staking in that pool see the same effect.
 
-These are the contracts' default settings, and they apply once the points adjustment is switched on. The contracts are [not on Base mainnet yet](/docs/contracts#verification-contracts), and until they are, buyers there apply no results to routing. The contract owner can change the settings, and a change applies from the next settlement.
+These are the contracts' default settings, and they apply once the points adjustment is switched on. The contracts are [not on Base mainnet yet](/docs/contracts#verification-contracts), and until they replace the current ones there, buyers keep using the current results. The contract owner can change the settings, and a change applies from the next settlement.
 
 Results never touch USDC payments. A seller with a DIFF is still paid for what it served.
 

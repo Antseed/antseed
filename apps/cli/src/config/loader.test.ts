@@ -3,6 +3,7 @@ import test from 'node:test';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { VIDEO_DOWNLOAD_HARD_MAX_BYTES } from '@antseed/node';
 import {
   DEFAULT_BUYER_MAX_STREAM_DURATION_MS,
   DEFAULT_BUYER_METADATA_FETCH_TIMEOUT_MS,
@@ -346,6 +347,7 @@ test('loadConfig applies the default buyer peer refresh interval when missing', 
       assert.equal(config.buyer.requestTimeoutMs, DEFAULT_BUYER_REQUEST_TIMEOUT_MS);
       assert.equal(config.buyer.maxStreamDurationMs, DEFAULT_BUYER_MAX_STREAM_DURATION_MS);
       assert.equal(config.buyer.maxVideoDownloads, undefined);
+      assert.equal(config.buyer.maxVideoDownloadBytes, undefined);
     }
   );
 });
@@ -359,6 +361,7 @@ test('loadConfig preserves explicit buyer discovery and request timeouts', async
         requestTimeoutMs: 600_000,
         maxStreamDurationMs: 900_000,
         maxVideoDownloads: 12,
+        maxVideoDownloadBytes: 256 * 1024 * 1024,
       },
     }),
     async (configPath) => {
@@ -368,6 +371,7 @@ test('loadConfig preserves explicit buyer discovery and request timeouts', async
       assert.equal(config.buyer.requestTimeoutMs, 600_000);
       assert.equal(config.buyer.maxStreamDurationMs, 900_000);
       assert.equal(config.buyer.maxVideoDownloads, 12);
+      assert.equal(config.buyer.maxVideoDownloadBytes, 256 * 1024 * 1024);
     }
   );
 });
@@ -789,6 +793,20 @@ test('loadConfig rejects a buyer video download limit that is not a positive int
       JSON.stringify({ buyer: { maxVideoDownloads } }),
       async (configPath) => {
         await assert.rejects(async () => loadConfig(configPath), /buyer\.maxVideoDownloads must be an integer >= 1/);
+      },
+    );
+  }
+});
+
+test('loadConfig rejects a buyer video download size limit outside valid byte range', async () => {
+  for (const maxVideoDownloadBytes of [0, -1, 2.5, '536870912', VIDEO_DOWNLOAD_HARD_MAX_BYTES + 1]) {
+    await withTempConfig(
+      JSON.stringify({ buyer: { maxVideoDownloadBytes } }),
+      async (configPath) => {
+        await assert.rejects(
+          async () => loadConfig(configPath),
+          new RegExp(`buyer\\.maxVideoDownloadBytes must be an integer in range 1-${VIDEO_DOWNLOAD_HARD_MAX_BYTES}`),
+        );
       },
     );
   }

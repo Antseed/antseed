@@ -7,23 +7,24 @@ import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistr
 import { AntseedVerificationRegistry } from "../../verification/AntseedVerificationRegistry.sol";
 import { AntseedTeeAttestationAudits } from "../../verification/modules/AntseedTeeAttestationAudits.sol";
 import { DeployLocalFull } from "../../script/DeployLocalFull.s.sol";
-import { M006DeployTeeAttestation } from "../../script/migrations/M006TeeAttestation/DeployTeeAttestation.s.sol";
+import { M007DeployTeeAttestation } from "../../script/migrations/M007TeeAttestation/DeployTeeAttestation.s.sol";
 import { MockERC8004Registry } from "../mocks/MockERC8004Registry.sol";
 import { MockVerificationEmissionsGate } from "../mocks/MockVerificationEmissionsGate.sol";
 import { MockVerificationModule } from "../mocks/MockVerificationModule.sol";
 import { MockVerificationSellerPools } from "../mocks/MockVerificationSellerPools.sol";
+import { MockVerificationUsageAccounting } from "../verification/modules/ActivityTestBase.sol";
 
-/// @notice M006 on a core as M005 leaves it: an auditor registry with KBF auditors, and a registry whose slot 0 is
-///         taken (a mock stands in for KBF, which M006 never reads).
-contract M006TeeAttestationTest is Test {
+/// @notice M007 on a core as M006 leaves it: an auditor registry with KBF auditors, and a registry whose slot 0 is
+///         taken (a mock stands in for KBF, which M007 never reads).
+contract M007TeeAttestationTest is Test {
     uint256 private constant ANVIL_ACCOUNT_0_KEY = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
     uint256 private constant EPOCH = 3;
 
-    M006DeployTeeAttestation private script;
+    M007DeployTeeAttestation private script;
     AntseedRegistry private registry;
     MockERC8004Registry private identity;
     MockVerificationEmissionsGate private gate;
-    MockVerificationSellerPools private pools;
+    MockVerificationUsageAccounting private accounting;
     AntseedAuditorRegistry private auditorRegistry;
     AntseedVerificationRegistry private verificationRegistry;
     MockVerificationModule private kbf;
@@ -35,18 +36,18 @@ contract M006TeeAttestationTest is Test {
         gate = new MockVerificationEmissionsGate();
         gate.setSchedule(1_000_000, 7 days);
         gate.setCurrentEpoch(EPOCH);
-        pools = new MockVerificationSellerPools();
+        accounting = new MockVerificationUsageAccounting(address(new MockVerificationSellerPools()));
         registry = new AntseedRegistry();
         identity = new MockERC8004Registry();
         registry.setIdentityRegistry(address(identity));
-        script = new M006DeployTeeAttestation();
+        script = new M007DeployTeeAttestation();
         _deployCore();
     }
 
     function _deployCore() private {
         vm.startPrank(owner);
         auditorRegistry = new AntseedAuditorRegistry(address(gate), owner);
-        verificationRegistry = new AntseedVerificationRegistry(address(gate), address(pools), owner);
+        verificationRegistry = new AntseedVerificationRegistry(address(gate), address(accounting), owner);
         kbf = new MockVerificationModule();
         AntseedVerificationRegistry.ModuleGuardrails memory g;
         g.enabled = true;
@@ -57,7 +58,7 @@ contract M006TeeAttestationTest is Test {
         vm.stopPrank();
     }
 
-    function config() private view returns (M006DeployTeeAttestation.Config memory c) {
+    function config() private view returns (M007DeployTeeAttestation.Config memory c) {
         c.chainId = block.chainid;
         c.registry = address(registry);
         c.identityRegistry = address(identity);
@@ -68,7 +69,7 @@ contract M006TeeAttestationTest is Test {
         c.teeSlot = script.defaultGuardrails();
     }
 
-    function _withAuditors(M006DeployTeeAttestation.Config memory c) private view {
+    function _withAuditors(M007DeployTeeAttestation.Config memory c) private view {
         c.auditors = new address[](2);
         c.auditors[0] = kbfAuditor;
         c.auditors[1] = teeAuditor;
@@ -87,7 +88,7 @@ contract M006TeeAttestationTest is Test {
     }
 
     function test_deploysWiresAndRepeatsAsANoOp() public {
-        M006DeployTeeAttestation.Config memory settings = config();
+        M007DeployTeeAttestation.Config memory settings = config();
         AntseedTeeAttestationAudits tee = script.runWith(settings);
         assertEq(address(tee), vm.computeCreateAddress(owner, settings.deploymentNonce));
         assertEq(vm.getNonce(owner), settings.deploymentNonce + 2, "one create, one slot");
@@ -101,7 +102,7 @@ contract M006TeeAttestationTest is Test {
         assertEq(verificationRegistry.enabledSlotsMask(), 3, "slots 0 and 1");
         assertEq(auditorRegistry.auditorCount(), 1, "no auditors by default");
         assertEq(auditorRegistry.roles(kbfAuditor), auditorRegistry.ROLE_KBF());
-        assertFalse(verificationRegistry.policyActive(), "M006 never turns the points policy on");
+        assertFalse(verificationRegistry.policyActive(), "M007 never turns the points policy on");
 
         uint64 nonce = vm.getNonce(owner);
         vm.recordLogs();
@@ -113,7 +114,7 @@ contract M006TeeAttestationTest is Test {
     /// @dev The whole path: two bootstrapped auditors confirm FULL_STACK and the registry gives +25%,
     ///      beside a KBF cut the TEE slot neither lifts nor deepens.
     function test_deployedModuleGivesItsBonus() public {
-        M006DeployTeeAttestation.Config memory settings = config();
+        M007DeployTeeAttestation.Config memory settings = config();
         _withAuditors(settings);
         AntseedTeeAttestationAudits tee = script.runWith(settings);
         address sellerOwner = address(0x0A11);
@@ -141,9 +142,9 @@ contract M006TeeAttestationTest is Test {
     }
 
     /// @dev The optional variables, read through `withEnvOptions`. `run()` is left to the runner: the
-    ///      required names are shared with M005's test, and the environment with every test running now.
+    ///      required names are shared with M006's test, and the environment with every test running now.
     function test_environmentOptions() public {
-        M006DeployTeeAttestation.Config memory c = script.withEnvOptions(config());
+        M007DeployTeeAttestation.Config memory c = script.withEnvOptions(config());
         assertTrue(c.teeSlot.enabled);
         assertFalse(c.teeSlot.canRevokeBonuses);
         assertEq(c.teeSlot.minSellerCapBps, 10_000);
@@ -167,14 +168,14 @@ contract M006TeeAttestationTest is Test {
 
         vm.setEnv("TEE_SLOT_MIN_BUYER_CAP_BPS", "9999");
         c = script.withEnvOptions(config());
-        vm.expectRevert("M006: the TEE slot must not cut points");
+        vm.expectRevert("M007: the TEE slot must not cut points");
         script.runWith(c);
     }
 
     // ── auditors ─────────────────────────────────────────────────────
 
     function test_grantsTheRoleWithoutRemovingOthers() public {
-        M006DeployTeeAttestation.Config memory settings = config();
+        M007DeployTeeAttestation.Config memory settings = config();
         _withAuditors(settings);
         script.runWith(settings);
         uint32 roleTee = auditorRegistry.ROLE_TEE_ATTESTATION();
@@ -193,7 +194,7 @@ contract M006TeeAttestationTest is Test {
     }
 
     function test_rerunNeverReapprovesARevokedAuditor() public {
-        M006DeployTeeAttestation.Config memory settings = config();
+        M007DeployTeeAttestation.Config memory settings = config();
         _withAuditors(settings);
         script.runWith(settings);
         vm.startPrank(owner);
@@ -207,7 +208,7 @@ contract M006TeeAttestationTest is Test {
         assertEq(auditorRegistry.roles(kbfAuditor), auditorRegistry.ROLE_KBF());
     }
 
-    /// @dev An auditor registry that already revoked somebody before M006: by default no role is granted; with the
+    /// @dev An auditor registry that already revoked somebody before M007: by default no role is granted; with the
     ///      nonce found at the first run, the named auditors are, until the next revocation.
     function test_bootstrapOnAnAuditorRegistryWithEarlierRevocations() public {
         vm.startPrank(owner);
@@ -215,7 +216,7 @@ contract M006TeeAttestationTest is Test {
         auditorRegistry.setAuditorRoles(address(0xDEAD), 0);
         vm.stopPrank();
         assertEq(auditorRegistry.revocationNonce(), 1);
-        M006DeployTeeAttestation.Config memory settings = config();
+        M007DeployTeeAttestation.Config memory settings = config();
         _withAuditors(settings);
         uint256 clean = vm.snapshotState();
         script.runWith(settings);
@@ -235,7 +236,7 @@ contract M006TeeAttestationTest is Test {
 
     /// @dev Every way a broadcast can stop between its transactions resumes to the same state.
     function test_resumesBetweenSteps() public {
-        M006DeployTeeAttestation.Config memory settings = config();
+        M007DeployTeeAttestation.Config memory settings = config();
         _withAuditors(settings);
         uint32 roleTee = auditorRegistry.ROLE_TEE_ATTESTATION();
         uint256 clean = vm.snapshotState();
@@ -258,7 +259,7 @@ contract M006TeeAttestationTest is Test {
     }
 
     function test_rerunKeepsWhatTheOwnerChanged() public {
-        M006DeployTeeAttestation.Config memory settings = config();
+        M007DeployTeeAttestation.Config memory settings = config();
         AntseedTeeAttestationAudits tee = script.runWith(settings);
         AntseedVerificationRegistry.ModuleGuardrails memory g = script.defaultGuardrails();
         g.enabled = false;
@@ -275,21 +276,21 @@ contract M006TeeAttestationTest is Test {
         g.minSellerCapBps = 9_999;
         vm.prank(owner);
         verificationRegistry.setModule(1, address(tee), g);
-        vm.expectRevert("M006: slot 1 is no longer bonus-only");
+        vm.expectRevert("M007: slot 1 is no longer bonus-only");
         script.runWith(settings);
     }
 
     function test_refusesTheNonceAfterAnEarlierDeployment() public {
-        M006DeployTeeAttestation.Config memory settings = config();
+        M007DeployTeeAttestation.Config memory settings = config();
         string memory n = vm.toString(settings.deploymentNonce);
         vm.prank(owner);
         new AntseedTeeAttestationAudits(address(auditorRegistry), address(identity), owner);
         bytes memory refusal = bytes(
             string.concat(
-                "M006: an M006 deployment already exists at nonce ", n, "; resume it with TEE_DEPLOYMENT_NONCE=", n
+                "M007: an M007 deployment already exists at nonce ", n, "; resume it with TEE_DEPLOYMENT_NONCE=", n
             )
         );
-        M006DeployTeeAttestation.Config memory later = config();
+        M007DeployTeeAttestation.Config memory later = config();
         vm.expectRevert(refusal);
         script.runWith(later);
 
@@ -301,33 +302,33 @@ contract M006TeeAttestationTest is Test {
         // Past the lookback, the occupied slot refuses it.
         vm.setNonce(owner, uint64(settings.deploymentNonce + 100));
         later = config();
-        vm.expectRevert("M006: slot 1 already holds a module");
+        vm.expectRevert("M007: slot 1 already holds a module");
         script.runWith(later);
     }
 
     function test_refusesASlotTakenByAnotherModule() public {
-        M006DeployTeeAttestation.Config memory settings = config();
+        M007DeployTeeAttestation.Config memory settings = config();
         address other = address(new MockVerificationModule());
         vm.prank(owner);
         verificationRegistry.setModule(1, other, settings.teeSlot);
         settings = config();
-        vm.expectRevert("M006: slot 1 already holds a module");
+        vm.expectRevert("M007: slot 1 already holds a module");
         script.runWith(settings);
     }
 
     function test_rejectsChangedNonceRatherThanDeployingElsewhere() public {
-        M006DeployTeeAttestation.Config memory settings = config();
+        M007DeployTeeAttestation.Config memory settings = config();
         vm.setNonce(owner, uint64(settings.deploymentNonce + 1));
-        vm.expectRevert("M006: deployment nonce changed");
+        vm.expectRevert("M007: deployment nonce changed");
         script.runWith(settings);
     }
 
     function test_rejectsPendingOwnershipTransfer() public {
-        M006DeployTeeAttestation.Config memory settings = config();
+        M007DeployTeeAttestation.Config memory settings = config();
         AntseedTeeAttestationAudits tee = script.runWith(settings);
         vm.prank(owner);
         tee.transferOwnership(address(0xCAFE));
-        vm.expectRevert("M006: pending ownership transfer");
+        vm.expectRevert("M007: pending ownership transfer");
         script.runWith(settings);
     }
 
@@ -338,72 +339,72 @@ contract M006TeeAttestationTest is Test {
         sellerFloor = uint16(bound(sellerFloor, 0, 10_000));
         buyerFloor = uint16(bound(buyerFloor, 0, 10_000));
         vm.assume(sellerFloor != 10_000 || buyerFloor != 10_000 || canRevoke);
-        M006DeployTeeAttestation.Config memory settings = config();
+        M007DeployTeeAttestation.Config memory settings = config();
         settings.teeSlot.minSellerCapBps = sellerFloor;
         settings.teeSlot.minBuyerCapBps = buyerFloor;
         settings.teeSlot.canRevokeBonuses = canRevoke;
         uint64 nonce = vm.getNonce(owner);
         vm.expectRevert(
             sellerFloor != 10_000 || buyerFloor != 10_000
-                ? bytes("M006: the TEE slot must not cut points")
-                : bytes("M006: the TEE slot must not revoke bonuses")
+                ? bytes("M007: the TEE slot must not cut points")
+                : bytes("M007: the TEE slot must not revoke bonuses")
         );
         script.runWith(settings);
         assertEq(vm.getNonce(owner), nonce);
     }
 
     function test_rejectsBadConfig() public {
-        M006DeployTeeAttestation.Config memory settings = config();
+        M007DeployTeeAttestation.Config memory settings = config();
         settings.chainId++;
-        vm.expectRevert("M006: wrong chain");
+        vm.expectRevert("M007: wrong chain");
         script.runWith(settings);
 
         settings = config();
         settings.identityRegistry = address(new MockERC8004Registry());
-        vm.expectRevert("M006: wrong identity registry");
+        vm.expectRevert("M007: wrong identity registry");
         script.runWith(settings);
 
         settings = config();
         settings.auditorRegistry = address(0x1234);
-        vm.expectRevert("M006: missing auditor registry; run M005 first");
+        vm.expectRevert("M007: missing auditor registry; run M006 first");
         script.runWith(settings);
 
         settings = config();
         settings.verificationRegistry = address(0x1234);
-        vm.expectRevert("M006: missing verification registry; run M005 first");
+        vm.expectRevert("M007: missing verification registry; run M006 first");
         script.runWith(settings);
 
         settings = config();
         settings.auditorRegistry = address(new AntseedAuditorRegistry(address(new MockVerificationEmissionsGate()), owner));
-        vm.expectRevert("M006: auditor and verification registry gates differ");
+        vm.expectRevert("M007: auditor and verification registry gates differ");
         script.runWith(settings);
 
         settings = config();
         settings.teeSlot.maxBuyerBonusBps = 10_001;
-        vm.expectRevert("M006: slot bonus above 10000");
+        vm.expectRevert("M007: slot bonus above 10000");
         script.runWith(settings);
 
         settings = config();
         settings.auditors = new address[](1);
-        vm.expectRevert("M006: zero auditor");
+        vm.expectRevert("M007: zero auditor");
         script.runWith(settings);
 
         settings = config();
         settings.owner = address(0xD00D);
-        vm.expectRevert("M006: owner does not own the verification registry");
+        vm.expectRevert("M007: owner does not own the verification registry");
         script.runWith(settings);
 
         settings = config();
         _withAuditors(settings);
         AntseedAuditorRegistry foreign = new AntseedAuditorRegistry(address(gate), address(this));
         settings.auditorRegistry = address(foreign);
-        vm.expectRevert("M006: owner does not own the auditor registry");
+        vm.expectRevert("M007: owner does not own the auditor registry");
         script.runWith(settings);
     }
 
     // ── local chain ──────────────────────────────────────────────────
 
-    /// @dev `DeployLocalFull.deployTeeAttestation` adds the module with M006's own guardrails, once.
+    /// @dev `DeployLocalFull.deployTeeAttestation` adds the module with M007's own guardrails, once.
     function test_localDeployTeeAttestation() public {
         owner = vm.addr(ANVIL_ACCOUNT_0_KEY);
         _deployCore();

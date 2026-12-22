@@ -223,6 +223,13 @@ test('splits a model into ordered parts when it exceeds the per-call result limi
   }, { maxResultsPerSubmission: 2 })
 })
 
+test('splits a model before a part can reach the gas cap of one Base transaction', async () => {
+  const aliases = Array.from({ length: 41 }, (_, index) => ({ ...audit('1', sellers[0]!, 'model-a'), service: `model-a-${index}`, auditSalt: String(index) }))
+  await withRun(aliases, async ({ prepared }) => {
+    assert.deepEqual(prepared.audits.map((entry) => entry.results.length), [40, 1])
+  })
+})
+
 test('results already on-chain are left out before the evidence is built', async () => {
   const asked: Array<{ model: string; agents: bigint[] }> = []
   await withRun([
@@ -369,9 +376,8 @@ test('with projectCandidate a row is judged by its projected verdict, and only c
   })
   await withRun(rows, async ({ prepared }) => {
     assert.deepEqual(seen, [[1n, VERIFIER_VERDICT.SAME, [], ['kbf']], [1n, VERIFIER_VERDICT.SAME, [], ['kbf']], [2n, VERIFIER_VERDICT.DIFF, ['kbf'], []]])
-    // One SAME per seller by the projection; seller 2 is still there for the publisher's own same-check.
-    assert.deepEqual(prepared.audits[0]!.evidence.results.map((row) => row.agentId), ['1', '2'])
-    assert.ok(prepared.excluded.some((entry) => entry.agentId === '1' && /already verified for this model/.test(entry.reason)))
+    // Projected SAME rows stay intact for the publisher to pick the single winner AFTER its eligibility guards run.
+    assert.deepEqual(prepared.audits[0]!.evidence.results.map((row) => row.agentId), ['1', '1', '2'])
   }, { sameCheck, projectCandidate })
   // Without it, every test's verdict decides, and the decisions are applied here.
   seen.length = 0
@@ -623,7 +629,7 @@ test('a pre-check DIFF that no other seller of the model backs, or whose summary
   }, { tamper: rewritten((_evidence, result) => { result.tokenizerPrecheck.sellerTokens[0]! += 40 }) })
 })
 
-test('submits one SAME per seller and model, but every DIFF', async () => {
+test('submits every result of a seller\'s services: the contract counts one SAME bonus per model', async () => {
   const names = ['model-a', 'model-a-fast', 'model-a-alias']
   const sameHashes = names.map((name) => serviceHash(name)).sort()
   await withRun([
@@ -633,12 +639,10 @@ test('submits one SAME per seller and model, but every DIFF', async () => {
   ], async ({ prepared }) => {
     const [entry] = prepared.audits as [PreparedModelAudit]
     const seller1 = entry.results.filter((result) => result.agentId === 1n)
-    assert.deepEqual(seller1.filter((result) => result.verdict === VERIFIER_VERDICT.SAME).map((result) => result.serviceHash), [sameHashes[0]])
+    assert.deepEqual(seller1.filter((result) => result.verdict === VERIFIER_VERDICT.SAME).map((result) => result.serviceHash), sameHashes)
     assert.deepEqual(seller1.filter((result) => result.verdict === VERIFIER_VERDICT.DIFF).map((result) => result.serviceHash), [serviceHash('model-a-fake')])
     assert.equal(entry.results.filter((result) => result.agentId === 2n).length, 1)
-    assert.equal(prepared.excluded.length, 2)
-    for (const exclusion of prepared.excluded) assert.match(exclusion.reason, /bonus counts once per model/)
-    assert.equal(entry.evidence.excluded.length, 2)
+    assert.deepEqual(prepared.excluded, [])
   })
 })
 

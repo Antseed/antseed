@@ -32,7 +32,7 @@ export interface UsdcEthSwapDeployment {
   poolFee: number;
 }
 
-export interface ChainConfig {
+export interface ChainConfig extends VerificationV2ConfigFields {
   chainId: ChainId;
   evmChainId: number;
   rpcUrl: string;
@@ -68,6 +68,8 @@ export interface ChainConfig {
   legacyEmissionsEscrowAddress?: string;
   washTradingRegistryAddress?: string;
   pointsPolicyRegistryAddress?: string;
+  /** V1 AntseedVerificationPointsPolicy: V1 verification is live while the points policy registry lists it. */
+  verificationPointsPolicyAddress?: string;
   recognizedUsage?: RecognizedUsageDeployment;
   /** Block when Channels contract was deployed. Floor for event log scans. */
   channelsDeployBlock?: number;
@@ -77,19 +79,12 @@ export interface ChainConfig {
   statsDeployBlock?: number;
   /** Public REST API of the chain explorer (Antscan). Serves per-seller on-chain stats at /api/sellers. */
   explorerApiUrl?: string;
-  /**
-   * V2 verification (M005): `AntseedAuditorRegistry`, `AntseedVerificationRegistry`,
-   * `AntseedVerificationRewards` and `AntseedKbfAuditsV2`. All four or none (`verificationV2Addresses`);
-   * without them a chain has no on-chain verification.
-   */
-  auditorRegistryAddress?: string;
-  verificationRegistryAddress?: string;
-  verificationRewardsAddress?: string;
-  kbfAuditsV2Address?: string;
-  /** `AntseedTeeAttestationAudits` (M006), an optional module of the V2 verification above. */
-  teeAttestationAuditsAddress?: string;
-  /** Block the auditor registry, the first V2 contract, was deployed at. Floor for V2 event scans. */
-  verificationV2DeployBlock?: number;
+  /** V1 `AntseedKbfAudits` (M003): buyers read its verdicts until the cutover to V2. */
+  verificationContractAddress?: string;
+  /** V1 `AntseedVerificationResults` (verdicts); read from `kbf.results()` when absent. */
+  verificationResultsAddress?: string;
+  /** Block when the V1 KBF audits contract was deployed. */
+  verificationDeployBlock?: number;
   /** AntseedDepositRelay contract for gasless USDC sweeps from buyer hot wallets. */
   depositRelayAddress?: string;
   /** Where sellers swap USDC for ETH to refuel gas; absent on chains without a deep pool. */
@@ -105,16 +100,18 @@ export type VerificationV2AddressKey = (typeof VERIFICATION_V2_ADDRESS_KEYS)[num
 export const VERIFICATION_V2_MODULE_KEYS = ['teeAttestationAudits'] as const;
 export type VerificationV2ModuleKey = (typeof VERIFICATION_V2_MODULE_KEYS)[number];
 export type VerificationV2Addresses = Record<VerificationV2AddressKey, string> & Partial<Record<VerificationV2ModuleKey, string>>;
-type VerificationV2AddressFields = Partial<Record<`${VerificationV2AddressKey | VerificationV2ModuleKey}Address`, string>>;
-
-// The generated ledger still records the retired V1 verification contracts (M003); nothing reads them, so they stay out.
-const {
-  verificationContractAddress: _verificationContract,
-  verificationResultsAddress: _verificationResults,
-  verificationPointsPolicyAddress: _verificationPointsPolicy,
-  verificationDeployBlock: _verificationDeployBlock,
-  ...BASE_MAINNET_CONTRACTS
-} = DEPLOYED_CONTRACT_ADDRESSES['base-mainnet'];
+export type VerificationV2AddressFields = Partial<Record<`${VerificationV2AddressKey | VerificationV2ModuleKey}Address`, string>>;
+/**
+ * V2 verification (M006) deployment fields: `AntseedAuditorRegistry`, `AntseedVerificationRegistry`,
+ * `AntseedVerificationRewards`, `AntseedKbfAuditsV2`, and their deployment block floor. All four
+ * addresses or none (`verificationV2Addresses`); without them a chain has only V1, if anything.
+ * `teeAttestationAuditsAddress` is `AntseedTeeAttestationAudits` (M007), an optional module on that deployment:
+ * without it the `verifier tee` commands refuse to run, and the model audits are unaffected.
+ */
+export type VerificationV2ConfigFields = VerificationV2AddressFields & {
+  /** Block the auditor registry, the first V2 contract, was deployed at. Floor for V2 event scans. */
+  verificationV2DeployBlock?: number;
+};
 
 /**
  * Official contract addresses per chain.
@@ -123,7 +120,7 @@ const {
  */
 const CHAIN_CONFIGS: Record<ChainId, ChainConfig> = {
   'base-mainnet': {
-    ...BASE_MAINNET_CONTRACTS,
+    ...DEPLOYED_CONTRACT_ADDRESSES['base-mainnet'],
     chainId: 'base-mainnet',
     multicall3Address: MULTICALL3_ADDRESS,
     // Benchmarked 2026-08-10 (3-concurrent eth_call, archive-depth support):
@@ -179,8 +176,7 @@ const CHAIN_CONFIGS: Record<ChainId, ChainConfig> = {
     depositRelayAddress: '0x8A791620dd6260079BF849Dc5567aDC3F2FdC318',
     // The rest of the production stack, as the worktree testbench's `--chain local` lays it out by default
     // (e2e/testbench/lib/local-deploy.mjs: script/DeployLocalFull.s.sol, M001 Cutover.s.sol, DeployFreeUsage.s.sol,
-    // M003 Deploy.s.sol, whose V1 verification contracts no field names). After the cutover the registry's
-    // staking/emissions are SellerRegistry/UsageAccounting.
+    // M003 Deploy.s.sol). After the cutover the registry's staking/emissions are SellerRegistry/UsageAccounting.
     // ANTS sits at Base's address because AntseedEmissionsGate hardcodes it. A chain with only Deploy.s.sol on it
     // has no code at these addresses; the node then resolves the legacy stack (payments/contract-stack.ts).
     antsTokenAddress: '0xa87EE81b2C0Bc659307ca2D9ffdC38514DD85263',
@@ -195,6 +191,8 @@ const CHAIN_CONFIGS: Record<ChainId, ChainConfig> = {
     usageRewardsAddress: '0x4826533B4897376654Bb4d4AD88B7faFD0C98528',
     legacyEmissionsEscrowAddress: '0x9d4454B023096f34B160D6B654540c56A1F81688',
     freeUsageContractAddress: '0xFD471836031dc5108809D173A067e8486B9047A3',
+    verificationResultsAddress: '0x1429859428C0aBc9C2C47C8Ee9FBaf82cFA0F20f',
+    verificationContractAddress: '0xB0D4afd8879eD9F52b28595d31B441D079B2Ca07',
   },
 };
 
@@ -234,6 +232,12 @@ export function withRecognizedUsageDefaults(config: ChainConfig): ChainConfig {
   };
 }
 
+/** The contracts that tell one deployment from another: a caller that replaces one runs a stack of its own. */
+const STACK_ADDRESS_FIELDS = [
+  'depositsContractAddress', 'channelsContractAddress', 'registryContractAddress', 'identityRegistryAddress',
+  'sellerPoolsAddress', 'usageAccountingAddress', 'pointsPolicyRegistryAddress',
+] as const;
+
 /**
  * Resolve a full chain config from user overrides.
  * User config values take precedence over protocol defaults.
@@ -264,9 +268,11 @@ export function resolveChainConfig(overrides?: {
   legacyEmissionsEscrowAddress?: string;
   washTradingRegistryAddress?: string;
   pointsPolicyRegistryAddress?: string;
+  verificationContractAddress?: string;
+  verificationResultsAddress?: string;
+  verificationPointsPolicyAddress?: string;
   depositRelayAddress?: string;
-  verificationV2DeployBlock?: number;
-} & VerificationV2AddressFields): ChainConfig {
+} & VerificationV2ConfigFields): ChainConfig {
   const base = getChainConfig(overrides?.chainId);
   // If the caller overrode the primary rpcUrl without providing their own
   // fallbacks, drop the defaults — they picked a specific endpoint, respect
@@ -276,7 +282,7 @@ export function resolveChainConfig(overrides?: {
     ?? (rpcOverridden ? [] : base.fallbackRpcUrls);
   // The V2 verification addresses are one deployment: overriding any of them replaces the whole set,
   // optional modules and deploy block included, so a local deployment never inherits a contract of the default one.
-  // An optional module alone can be overridden on the default deployment.
+  // An optional module or a deploy block alone still applies on top of the chain's built-in V2 addresses.
   const v2Overridden = VERIFICATION_V2_ADDRESS_KEYS.some((key) => overrides?.[`${key}Address`]);
   const v2Overrides = v2Overridden
     ? {
@@ -284,12 +290,30 @@ export function resolveChainConfig(overrides?: {
         ...Object.fromEntries(VERIFICATION_V2_MODULE_KEYS.map((key) => [`${key}Address`, overrides?.[`${key}Address`] || undefined])),
         verificationV2DeployBlock: overrides?.verificationV2DeployBlock,
       }
-    : Object.fromEntries(VERIFICATION_V2_MODULE_KEYS.flatMap((key) => {
-        const address = overrides?.[`${key}Address`];
-        return address ? [[`${key}Address`, address]] : [];
-      }));
+    : {
+        ...Object.fromEntries(VERIFICATION_V2_MODULE_KEYS.flatMap((key) => {
+          const address = overrides?.[`${key}Address`];
+          return address ? [[`${key}Address`, address]] : [];
+        })),
+        ...(overrides?.verificationV2DeployBlock !== undefined ? { verificationV2DeployBlock: overrides.verificationV2DeployBlock } : {}),
+      };
+  // The V1 results address belongs to the KBF deployment it came with. A caller that points at another
+  // KBF contract without naming its results contract gets none, so readers discover it through
+  // `kbf.results()` instead of reading verdicts from an unrelated default deployment.
+  const kbfOverridden = !!overrides?.verificationContractAddress
+    && overrides.verificationContractAddress.toLowerCase() !== base.verificationContractAddress?.toLowerCase();
+  const { verificationResultsAddress: defaultResultsAddress, ...baseWithoutResults } = base;
+  const inheritedResults = kbfOverridden || !defaultResultsAddress ? {} : { verificationResultsAddress: defaultResultsAddress };
+  // The built-in V1 contracts stay beside V2 addresses set for the same stack: buyers read V1 until the points policy
+  // registry swaps it out. They are not the predecessor of a V2 deployment on contracts of the caller's own.
+  const ownStack = STACK_ADDRESS_FIELDS.some((field) => overrides?.[field] && overrides[field].toLowerCase() !== base[field]?.toLowerCase());
+  const withoutV1 = v2Overridden && ownStack
+    ? { verificationContractAddress: undefined, verificationResultsAddress: undefined, verificationPointsPolicyAddress: undefined }
+    : {};
   return {
-    ...base,
+    ...baseWithoutResults,
+    ...inheritedResults,
+    ...withoutV1,
     ...(overrides?.rpcUrl ? { rpcUrl: overrides.rpcUrl } : {}),
     ...(resolvedFallbacks !== undefined ? { fallbackRpcUrls: resolvedFallbacks } : {}),
     ...(overrides?.depositsContractAddress ? { depositsContractAddress: overrides.depositsContractAddress } : {}),
@@ -304,6 +328,8 @@ export function resolveChainConfig(overrides?: {
     ...(overrides?.legacyStakingContractAddress ? { legacyStakingContractAddress: overrides.legacyStakingContractAddress } : {}),
     ...(overrides?.legacyEmissionsV1ContractAddress ? { legacyEmissionsV1ContractAddress: overrides.legacyEmissionsV1ContractAddress } : {}),
     ...(overrides?.antsTokenAddress ? { antsTokenAddress: overrides.antsTokenAddress } : {}),
+    ...(overrides?.verificationContractAddress ? { verificationContractAddress: overrides.verificationContractAddress } : {}),
+    ...(overrides?.verificationResultsAddress ? { verificationResultsAddress: overrides.verificationResultsAddress } : {}),
     ...(overrides?.emissionsGateAddress ? { emissionsGateAddress: overrides.emissionsGateAddress } : {}),
     ...(overrides?.sellerPoolsAddress ? { sellerPoolsAddress: overrides.sellerPoolsAddress } : {}),
     ...(overrides?.sellerRegistryAddress ? { sellerRegistryAddress: overrides.sellerRegistryAddress } : {}),
@@ -314,6 +340,7 @@ export function resolveChainConfig(overrides?: {
     ...(overrides?.legacyEmissionsEscrowAddress ? { legacyEmissionsEscrowAddress: overrides.legacyEmissionsEscrowAddress } : {}),
     ...(overrides?.washTradingRegistryAddress ? { washTradingRegistryAddress: overrides.washTradingRegistryAddress } : {}),
     ...(overrides?.pointsPolicyRegistryAddress ? { pointsPolicyRegistryAddress: overrides.pointsPolicyRegistryAddress } : {}),
+    ...(overrides?.verificationPointsPolicyAddress ? { verificationPointsPolicyAddress: overrides.verificationPointsPolicyAddress } : {}),
     ...(overrides?.depositRelayAddress ? { depositRelayAddress: overrides.depositRelayAddress } : {}),
     ...v2Overrides,
   };

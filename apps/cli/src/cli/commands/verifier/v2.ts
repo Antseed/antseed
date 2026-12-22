@@ -2,78 +2,28 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import chalk from 'chalk'
 import type { Command } from 'commander'
-import type { AbstractSigner } from 'ethers'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
-import { AUDITOR_ROLE, TEE_LEVEL, VERIFICATION_REWARDS_OFF, VERIFIER_VERDICT, type ModuleSlot, type TeeAttestationAuditsClient, type VerificationV2Suite } from '@antseed/node/payments'
+import { resolveChainConfig } from '@antseed/node'
+import {
+  AUDITOR_ROLE, TEE_LEVEL, VERIFICATION_REWARDS_OFF, VERIFIER_VERDICT, multicallRead, readLiveVerificationPolicyState,
+  type ModuleSlot, type TeeAttestationAuditsClient, type VerificationV2Suite,
+} from '@antseed/node/payments'
 import { loadConfig } from '../../../config/loader.js'
 import { requireTeeVerificationSuite, requireVerificationSuite } from '../../payment-utils.js'
 import { resolveAuditorAddress, resolveAuditorSigner } from './auditor-identity.js'
 import { getGlobalOptions } from '../types.js'
-import { submitTeeAttestation, type TeeLevelVerdictLike } from '../../../verifier/publish/tee.js'
-import { attestTeeFromProxy, attestTeeSellers } from '../../../verifier/publish/tee-live.js'
-import { settleRewardsRemainder } from '../../../verifier/publish/rewards.js'
 import { describeModelChecks } from '../../../verifier/publish/kbf-v2.js'
-import { payoutOf } from '../../../verifier/run-chain.js'
 import type { PublishOutcome } from '../../../verifier/publish/outcome.js'
+import { attestTeeFromProxy, attestTeeSellers } from '../../../verifier/publish/tee-live.js'
+import { submitTeeAttestation, type TeeLevelVerdictLike } from '../../../verifier/publish/tee.js'
 
-/**
- * The V2 verification work beside the model audits (`verifier submit`): `verifier duties` settles unpaid reward
- * remainders and `verifier tee attest --all` reports TEE attestations, which `verifier watch` runs too, and
- * `verifier v2-status` shows how the contracts are set.
- */
+/** `verifier tee` reports and shows TEE attestations; `verifier v2-status` shows how the V2 contracts and this auditor are set. */
 
 function print(prefix: string, result: PublishOutcome): void {
   const line = `${prefix}: ${result.reason}${result.transactionHash ? ` (${result.transactionHash})` : ''}`
   if (result.status === 'sent') console.log(chalk.green(line))
   else if (result.status === 'refused') console.warn(chalk.yellow(line))
   else console.log(chalk.dim(line))
-}
-
-/** How many epochs back `verifier duties` looks for an unsettled reward remainder, past the claim delay. */
-export const REMAINDER_LOOKBACK_EPOCHS = 8n
-
-/** The epochs whose remainders a duties tick checks, oldest first: from the rewards' first epoch, at most the lookback. */
-export function remainderEpochs(input: { current: bigint; first: bigint; delay: bigint }): bigint[] {
-  const back = input.delay + REMAINDER_LOOKBACK_EPOCHS
-  const from = input.current > back && input.current - back > input.first ? input.current - back : input.first
-  const epochs: bigint[] = []
-  for (let epoch = from; epoch < input.current; epoch += 1n) epochs.push(epoch)
-  return epochs
-}
-
-/**
- * One duty, on its own: one that throws is printed and reported as refused, and the ones after it still run (a failing
- * read of one epoch must not cost the tick the others).
- */
-async function isolated(name: string, work: () => Promise<PublishOutcome>): Promise<PublishOutcome> {
-  let result: PublishOutcome
-  try {
-    result = await work()
-  } catch (error) {
-    result = { status: 'refused', reason: `failed: ${error instanceof Error ? error.message : String(error)}` }
-  }
-  if (result.status !== 'skipped') print(name, result)
-  return result
-}
-
-/** Settles every claimable epoch's unpaid reward remainder, oldest first, when it is this auditor's turn. */
-export async function runDuties(input: {
-  suite: VerificationV2Suite
-  signer: AbstractSigner
-  force?: boolean
-}): Promise<PublishOutcome[]> {
-  const { suite, signer } = input
-  const [block, current, first, delay] = await Promise.all([
-    suite.provider.getBlock('latest'), suite.registry.currentEpoch(), suite.rewards.firstEpoch(), suite.rewards.claimDelayEpochs(),
-  ])
-  if (!block) throw new Error('could not read the latest block')
-  const results: PublishOutcome[] = []
-  for (const epoch of remainderEpochs({ current, first, delay: BigInt(delay) })) {
-    results.push(await isolated(`rewards epoch ${epoch}`, () => (
-      settleRewardsRemainder({ suite, signer, epoch, now: block.timestamp, force: input.force === true })
-    )))
-  }
-  return results
 }
 
 const percent = (bps: number): string => `${bps / 100}%`
@@ -112,7 +62,7 @@ export async function teeModuleStatus(suite: VerificationV2Suite, auditor: strin
 export async function teeAgentStatus(suite: VerificationV2Suite & { tee: TeeAttestationAuditsClient }, agentId: bigint, auditor: string): Promise<string> {
   const { tee } = suite
   const epoch = await tee.currentEpoch()
-  const payout = await payoutOf(suite, epoch, auditor)
+  const payout = await suite.auditorRegistry.payoutOfAt(auditor, epoch)
   const [latest, live, round, attested, revoked] = await Promise.all([
     tee.latestAttestation(agentId), tee.isTeeVerified(agentId), tee.currentRound(agentId),
     tee.hasReported(agentId, false, payout), tee.hasReported(agentId, true, payout),
@@ -139,27 +89,52 @@ function parseAgentId(value: string): bigint {
 }
 
 /** What `verifier v2-status` prints: this auditor's standing, then each contract's settings. */
-export async function verificationStatus(suite: VerificationV2Suite, auditor: string): Promise<string[]> {
+export async function verificationStatus(
+  suite: VerificationV2Suite,
+  auditor: string,
+  options?: { pointsPolicyRegistry?: string; usageAccounting?: string },
+): Promise<string[]> {
   const audit = suite.addresses.kbfAuditsV2
   const epoch = await suite.registry.currentEpoch()
+  const readLivePolicy = async () => {
+    try {
+      return await readLiveVerificationPolicyState(
+        {
+          verificationRegistry: suite.addresses.verificationRegistry,
+          ...(options?.usageAccounting ? { usageAccounting: options.usageAccounting } : {}),
+          ...(options?.pointsPolicyRegistry ? { pointsPolicyRegistry: options.pointsPolicyRegistry } : {}),
+        },
+        (requests) => multicallRead(suite.provider, requests),
+      )
+    } catch {
+      return null
+    }
+  }
   const [
     roles, payout, listed, kbfAuditors, nonce,
-    policyActive, { slotPlusOne, slot },
+    policyActive, livePolicy, { slotPlusOne, slot },
     claimDelay, firstEpoch, rewardsStart, kbfIsAudit, shareCap, maxCredits,
     same, diff, undetermined, replacement, validity,
   ] = await Promise.all([
-    suite.auditorRegistry.roles(auditor), payoutOf(suite, epoch, auditor), suite.auditorRegistry.auditorCount(),
+    suite.auditorRegistry.roles(auditor), suite.auditorRegistry.payoutOfAt(auditor, epoch), suite.auditorRegistry.auditorCount(),
     suite.auditorRegistry.auditorsAt(epoch, AUDITOR_ROLE.KBF), suite.auditorRegistry.revocationNonce(),
-    suite.registry.policyActive(), readSlot(suite, audit),
+    suite.registry.policyActive(), readLivePolicy(), readSlot(suite, audit),
     suite.rewards.claimDelayEpochs(), suite.rewards.firstEpoch(), suite.rewards.rewardsStartEpoch(), suite.rewards.isAudit(audit),
     suite.rewards.maxAuditorShareBpsAt(epoch), suite.rewards.maxCreditsPerAuditorPerEpoch(),
     suite.kbf.requiredReports(VERIFIER_VERDICT.SAME), suite.kbf.requiredReports(VERIFIER_VERDICT.DIFF),
     suite.kbf.requiredReports(VERIFIER_VERDICT.UNDETERMINED), suite.kbf.diffReplacementReports(), suite.kbf.validityEpochs(),
   ])
+  const multiplierState = !policyActive
+    ? 'not applied (policy inactive)'
+    : livePolicy?.policyRegistered === false
+      ? 'not applied (detached from settlement points policy)'
+      : livePolicy?.state === 'active'
+        ? 'active'
+        : 'registration unknown (policy active on registry, settlement registration could not be verified)'
   return [
     `Auditor: ${auditor} (${(roles & AUDITOR_ROLE.KBF) !== 0 ? 'holds' : 'does not hold'} the KBF role; payout ${payout})`,
-    `Auditor registry ${suite.addresses.auditorRegistry}: ${listed} auditor(s), ${kbfAuditors.length} with the KBF role; revocation nonce ${nonce}`,
-    `Registry ${suite.addresses.verificationRegistry}: epoch ${epoch}; multipliers ${policyActive ? 'active' : 'not applied (policy inactive)'}`,
+    `Auditor registry ${suite.auditorRegistry.contractAddress}: ${listed} auditor(s), ${kbfAuditors.length} with the KBF role; revocation nonce ${nonce}`,
+    `Registry ${suite.addresses.verificationRegistry}: epoch ${epoch}; multipliers ${multiplierState}`,
     slotLine('KBF', slotPlusOne, slot),
     `Rewards ${suite.addresses.verificationRewards}: one pool per epoch shared by every audit's credits; claimable ${claimDelay} epoch(s) after an epoch ends; `
       + `first epoch ${firstEpoch}; ${rewardsStart === VERIFICATION_REWARDS_OFF ? 'rewards off' : `paid from epoch ${rewardsStart}`}; `
@@ -171,25 +146,6 @@ export async function verificationStatus(suite: VerificationV2Suite, auditor: st
 }
 
 export function registerVerifierV2Commands(verifier: Command): void {
-  verifier
-    .command('duties')
-    .description('Settle the unpaid reward remainders of claimable epochs, when it is this auditor\'s turn')
-    .option('--force', 'act without waiting for this auditor\'s turn')
-    .option('--keystore <path>', 'sign with this encrypted JSON keystore')
-    .option('--rpc-url <url>', 'Base JSON-RPC URL override')
-    .option('--yes', 'accepted for `verifier watch`; duties never prompt')
-    .option('--skip-version-check', 'accepted for `verifier watch`; the duties follow the contracts, not the audit rules, so there is no release check')
-    .action(async (options: { force?: boolean; keystore?: string; rpcUrl?: string }, command: Command) => {
-      const globals = getGlobalOptions(command)
-      const config = await loadConfig(globals.config)
-      const suite = requireVerificationSuite(config, options.rpcUrl ? { rpcUrl: options.rpcUrl } : {})
-      await suite.assertWiring()
-      const { wallet } = await resolveAuditorSigner({ config: config.verifier, dataDir: globals.dataDir, ...(options.keystore ? { keystoreFlag: options.keystore } : {}) })
-      const results = await runDuties({ suite, signer: wallet, force: options.force === true })
-      if (results.every((entry) => entry.status === 'skipped' || entry.status === 'already')) console.log(chalk.dim('No reward remainder to settle.'))
-      if (results.some((entry) => entry.status === 'refused')) process.exitCode = 1
-    })
-
   registerTeeCommands(verifier)
 
   verifier
@@ -201,9 +157,13 @@ export function registerVerifierV2Commands(verifier: Command): void {
       const globals = getGlobalOptions(command)
       const config = await loadConfig(globals.config)
       const suite = requireVerificationSuite(config, options.rpcUrl ? { rpcUrl: options.rpcUrl } : {})
-      await suite.assertWiring()
+      await suite.assertRewardsWiring()
       const { address } = await resolveAuditorAddress({ config: config.verifier, dataDir: globals.dataDir, ...(options.auditor ? { flag: options.auditor } : {}) })
-      for (const line of await verificationStatus(suite, address)) console.log(line)
+      const chain = config.payments?.crypto ? resolveChainConfig(config.payments.crypto) : null
+      for (const line of await verificationStatus(suite, address, {
+        ...(chain?.usageAccountingAddress ? { usageAccounting: chain.usageAccountingAddress } : {}),
+        ...(chain?.pointsPolicyRegistryAddress ? { pointsPolicyRegistry: chain.pointsPolicyRegistryAddress } : {}),
+      })) console.log(line)
     })
 }
 

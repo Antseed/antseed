@@ -167,7 +167,7 @@ export PINATA_JWT=…
 antseed-verifier verifier watch
 ```
 
-It asks for your auditor key's password once when it starts; under systemd or pm2, set `ANTSEED_KEYSTORE_PASSWORD` instead. Every 10 minutes it settles unpaid reward remainders when it is [your turn](/docs/verify/audits#keeping-a-verifier-running), audits your models, confirms the `DIFF`s other auditors need you to confirm, and submits what isn't on-chain yet. A new epoch starts on the next tick. If you stop it, your confirmations go to the next auditor after 12 hours, and results you haven't submitted when the epoch ends are lost. See [Keeping a verifier running](/docs/verify/audits#keeping-a-verifier-running).
+It asks for your auditor key's password once when it starts; under systemd or pm2, set `ANTSEED_KEYSTORE_PASSWORD` instead. Every 10 minutes it audits your models, confirms the `DIFF`s other auditors need you to confirm, and submits what isn't on-chain yet. A new epoch starts on the next tick. If you stop it, your confirmations go to the next auditor after 12 hours, and results you haven't submitted when the epoch ends are lost. See [Keeping a verifier running](/docs/verify/audits#keeping-a-verifier-running).
 
 ## Logs
 

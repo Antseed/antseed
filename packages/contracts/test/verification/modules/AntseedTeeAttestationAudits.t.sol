@@ -53,7 +53,7 @@ contract MockCustomTeeRoleAuditorRegistry {
 }
 
 contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
-    /// @dev The slot and guardrails M006 gives the module.
+    /// @dev The slot and guardrails M007 gives the module.
     uint8 private constant SLOT = 2;
     uint8 private constant SHADOW_SLOT = 5;
     uint256 private constant EPOCH = 5;
@@ -87,7 +87,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         _enterEpoch(EPOCH, 1_000);
     }
 
-    /// @dev As M006 sets them: never a cut, at most +25% on each side, no bonus revocation.
+    /// @dev As M007 sets them: never a cut, at most +25% on each side, no bonus revocation.
     function _teeGuardrails() private pure returns (AntseedVerificationRegistry.ModuleGuardrails memory g) {
         g.enabled = true;
         g.minSellerCapBps = 10_000;
@@ -1061,10 +1061,11 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
     }
 
     function test_storageLayoutIsPacked() public {
-        // Slot 7, after the base's two owners, auditor registry, round offset, credit caps and two credit mappings:
+        // Slot 8, after the base's two owners, auditor registry, seller pools, round offset, credit caps and two
+        // credit mappings:
         // bonuses (2 + 2), validity, quorum, quorumRound (6).
         tee.setParams(1_234, 4_321, 7, 3);
-        uint256 word = uint256(vm.load(address(tee), bytes32(uint256(7))));
+        uint256 word = uint256(vm.load(address(tee), bytes32(uint256(8))));
         assertEq(uint16(word), 1_234);
         assertEq(uint16(word >> 16), 4_321);
         assertEq(uint8(word >> 32), 7);
@@ -1087,6 +1088,8 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         tee.setModelCreditsPerAudit(IMAGE, 1);
         vm.expectRevert(AntseedVerificationModuleBase.RewardsDisabled.selector);
         tee.setMaxCreditsPerModelPerEpoch(1);
+        vm.expectRevert(AntseedVerificationModuleBase.RewardsDisabled.selector);
+        tee.setSellerPools(address(gate));
     }
 
     function test_setAuditorRegistryChecksAndDynamicRole() public {

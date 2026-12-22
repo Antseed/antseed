@@ -119,7 +119,7 @@ recorded by the contract. Four things make that hold:
   a missed epoch is bridged by the previous verdict rather than by anyone's say-so.
 
 What is still trusted: the contract owner grants and removes auditor roles, and sets the
-report counts (one for SAME, two for DIFF and UNDETERMINED, one SAME to replace a live DIFF),
+report counts (one for SAME and UNDETERMINED, two for DIFF, one SAME to replace a live DIFF),
 the bonus and the penalty. Those settings are public on-chain, and changing them is visible to
 everyone.
 
@@ -161,9 +161,9 @@ first, and TEE attestations are the second. The registry has 16 slots for module
 method takes a free slot without replacing the others.
 
 :::note Not on Base mainnet yet
-The built-in configuration lists no Base mainnet addresses for these contracts yet. On a chain
-without them, buyers apply no verification results. The rates on this page are the defaults
-the contracts are deployed with. See [Contract addresses](/docs/contracts#verification-contracts).
+The built-in configuration lists no Base mainnet addresses for these contracts yet. Until
+they replace the current ones there, buyers keep using the current contracts' results. The rates on
+this page are the defaults the new contracts are deployed with. See [Contract addresses](/docs/contracts#verification-contracts).
 :::
 
 ### Model audits
@@ -173,8 +173,8 @@ the contracts are deployed with. See [Contract addresses](/docs/contracts#verifi
 - **Two checks.** A DIFF names the check that flagged the seller: the questions, the
   [randomness check](/docs/verify/audits#randomness-check-flips), or both. The auditors' CLI only
   records the randomness check for now, so it decides no verdict.
-- **Reports.** A SAME needs one report. A DIFF needs two that flag the **same check**, and an
-  UNDETERMINED needs two. Only reports from the current epoch count.
+- **Reports.** A SAME or UNDETERMINED needs one report. A DIFF needs two that flag the **same check**.
+  Only reports from the current epoch count.
 - **One vote per payout address.** Auditors that share a payout address count as one, and the
   later report of any of them replaces the earlier one.
 - **Only a SAME replaces a DIFF.** While a DIFF counts, a SAME report replaces it
@@ -217,7 +217,7 @@ own buyer and reports the level it proves:
 - **No self-reports, no credits.** Auditors can't report on sellers that they or their payout address
   own, and TEE reports earn no auditor credits.
 
-The contract has its own migration, `M006`, and needs the other four. A deployment without it works
+The contract has its own migration, `M007`, and needs the other four. A deployment without it works
 the same, without this bonus.
 
 ### Epochs
@@ -251,12 +251,10 @@ credits.
 - By default an epoch is claimable as soon as it ends, so epoch 40 from the start of epoch 41,
   and each epoch is claimed on its own. The owner can set a delay of up to 8 epochs, in which it
   can take back credits for misconduct; until an epoch is claimable, the owner can do so.
-- Once an epoch is claimable, anyone can settle the budget of an epoch in which nobody earned
-  credits (`settleEpochRemainder`). It follows the same [burn and reserve rule](/docs/recognized-usage#unallocated-emissions-and-burns)
-  as other unallocated emissions. An epoch before the rewards start is not settled.
+- Budget of an epoch in which nobody earned credits simply stays unminted.
 - Rewards stay off until the owner sets a first epoch for them, which can't be in the past.
 
-Auditors claim with `antseed verifier rewards --claim`.
+Auditors claim with `antseed verifier rewards --epochs <list> --claim` (see the [audits guide](/docs/verify/audits) for examples).
 
 ## How buyers use results
 
@@ -279,19 +277,20 @@ Until then it runs in shadow mode: points pass through unchanged, and `agentMult
 already shows what would apply.
 
 Where a DIFF in reputation is about one service, the multiplier is about the whole seller. It
-counts the seller's live SAME and DIFF services:
+counts the distinct models with a live SAME and the services with a live DIFF:
 
-- Each SAME service adds **2%**, up to **+20%** in total.
+- Each distinct model with a live SAME adds **2%**, up to **+50%** in total. Several services of one seller that
+  sell the same model count once.
 - DIFF services cost **4% × (DIFF count)²** of the points after that bonus: −4% for one, −16%
   for two, −36% for three, −64% for four, and all points from five on.
 - UNDETERMINED services count for neither.
 - A confirmed Full TEE adds **25%**, on top of the SAME bonus.
 
-So a seller with 6 SAME services and no DIFF earns 112% of its points, and one with 6 SAME
-and 1 DIFF earns 96% of that, about 107.5%. With Full TEE as well, the first earns 137% and the
-second 96% of that, about 131.5%. If the owner lets KBF's slot revoke bonuses (`canRevokeBonuses`,
-off by default), a DIFF turns off every module's bonus instead, the TEE bonus too, and that seller
-earns 96%. Its buyers' points get the same multiplier. A verdict applies from the next
+So a seller with a live SAME on 6 distinct models and no DIFF earns 112% of its points, and one
+with those 6 models and 1 DIFF service earns 96% of that, about 107.5%. With Full TEE as well, the
+first earns 137% and the second 96% of that, about 131.5%. If the owner lets KBF's slot revoke
+bonuses (`canRevokeBonuses`, off by default), a DIFF turns off every module's bonus instead, the TEE
+bonus too, and that seller earns 96%. Its buyers' points get the same multiplier. A verdict applies from the next
 settlement after it is recorded and until it expires or is replaced. Points already recorded do
 not change. See [Reward policies](/docs/reward-policies#verification-policy) for how this policy
 fits with the others.

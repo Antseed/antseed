@@ -200,12 +200,12 @@ export const contractFields = {
   sellerPoolsRewards: 'sellerPoolsRewardsAddress',
   legacyEmissionsEscrow: 'legacyEmissionsEscrowAddress',
   verificationPointsPolicy: 'verificationPointsPolicyAddress',
-  // V2 verification (M005); absent until a network's deployment record names them.
+  // V2 verification (M006); absent until a network's deployment record names them.
   auditorRegistry: 'auditorRegistryAddress',
   verificationRegistry: 'verificationRegistryAddress',
   verificationRewards: 'verificationRewardsAddress',
   kbfAuditsV2: 'kbfAuditsV2Address',
-  // TEE attestation audits (M006), on top of M005.
+  // TEE attestation audits (M007), on top of M006.
   teeAttestationAudits: 'teeAttestationAuditsAddress',
 };
 

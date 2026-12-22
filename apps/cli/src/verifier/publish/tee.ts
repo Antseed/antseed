@@ -1,6 +1,5 @@
 import { ZeroHash, getAddress, type AbstractSigner } from 'ethers'
 import { AUDITOR_ROLE, TEE_LEVEL, type TeeLevelValue, type VerificationV2Suite } from '@antseed/node/payments'
-import { payoutOf } from '../run-chain.js'
 import { outcome, revertReason, type PublishOutcome } from './outcome.js'
 
 /**
@@ -90,7 +89,7 @@ export async function submitTeeAttestation(input: {
     const [round, currentOwner, payout, canAct, latest] = await Promise.all([
       tee.currentRound(agentId),
       suite.agentOwner(agentId),
-      payoutOf(suite, epoch, self),
+      suite.auditorRegistry.payoutOfAt(self, epoch),
       suite.auditorRegistry.canActAt(self, epoch, AUDITOR_ROLE.TEE_ATTESTATION),
       tee.latestAttestation(agentId),
     ])

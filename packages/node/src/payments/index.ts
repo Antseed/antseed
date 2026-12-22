@@ -111,7 +111,7 @@ export type { ColonyPoolClientConfig, PoolTailAuth, WorkerPayoutAuthorization } 
 export type { EmissionsClientConfig, EmissionsEpochParams } from './evm/emissions-client.js';
 export { RegistryClient } from './evm/registry-client.js';
 export type { RegistryClientConfig } from './evm/registry-client.js';
-export { UsageAccountingClient } from './evm/usage-accounting-client.js';
+export { UsageAccountingClient, USAGE_ACCOUNTING_ABI } from './evm/usage-accounting-client.js';
 export type { UsageAccountingClientConfig, UsagePoints, UsageTotals } from './evm/usage-accounting-client.js';
 export { UsageRewardsClient } from './evm/usage-rewards-client.js';
 export type { UsageRewardsClientConfig, DynamicUsageConfig } from './evm/usage-rewards-client.js';
@@ -132,7 +132,7 @@ export type {
   WashTradingRegistryClientConfig, WashTradingSellerStatus, WashTradingProofStatus, WashTradingRegistryConfig,
   BlockReference, BlockAuthenticationChunk, SellerProofArtifact, SellerProofSubmissionStep,
 } from './evm/wash-trading-registry-client.js';
-export { PointsPolicyRegistryClient } from './evm/points-policy-registry-client.js';
+export { PointsPolicyRegistryClient, POINTS_POLICY_REGISTRY_ABI, isPolicyRegisteredRequest } from './evm/points-policy-registry-client.js';
 export type { PointsPolicyRegistryClientConfig } from './evm/points-policy-registry-client.js';
 export { SellerRewardsPoolClient } from './evm/seller-rewards-pool-client.js';
 export type { SellerRewardsPoolClientConfig } from './evm/seller-rewards-pool-client.js';

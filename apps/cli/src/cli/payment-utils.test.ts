@@ -54,10 +54,10 @@ test('the TEE module is optional: only a command that needs it refuses to run wi
   assert.equal(requireCryptoConfig(configured).teeAttestationAuditsAddress, teeAttestationAuditsAddress);
   assert.equal(requireTeeVerificationSuite(configured).tee.contractAddress.toLowerCase(), teeAttestationAuditsAddress);
   assert.throws(() => createVerificationSuite(configWith({ teeAttestationAuditsAddress })), /partly configured; missing auditorRegistryAddress/);
-  assert.equal(
-    buildPaymentsConfig({ chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1', ...v2Addresses, teeAttestationAuditsAddress })
-      ?.verificationV2?.teeAttestationAudits,
-    teeAttestationAuditsAddress,
+  assert.deepEqual(
+    buildPaymentsConfig({ chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1', ...v2Addresses, teeAttestationAuditsAddress })?.verificationV2,
+    buildPaymentsConfig({ chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1', ...v2Addresses })?.verificationV2,
+    'a buyer reads the four core contracts only',
   );
 });
 
@@ -77,4 +77,7 @@ test('a short-lived buyer node reads the configured verification contracts; a pa
     console.warn = warn;
   }
   assert.match(warnings.join('\n'), /V2 verification signals are off: .*partly configured/);
+  const customPolicyRegistry = `0x${'ab'.repeat(20)}`;
+  assert.equal(build({ ...v2Addresses, pointsPolicyRegistryAddress: customPolicyRegistry })?.pointsPolicyRegistryAddress, customPolicyRegistry);
+  assert.ok(buildPaymentsConfig({ chainId: 'base-mainnet', rpcUrl: 'http://127.0.0.1:1' })?.pointsPolicyRegistryAddress);
 });

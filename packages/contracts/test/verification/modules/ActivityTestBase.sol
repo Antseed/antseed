@@ -9,6 +9,19 @@ import { AntseedVerificationRewards } from "../../../verification/AntseedVerific
 import { MockVerificationEmissionsGate } from "../../mocks/MockVerificationEmissionsGate.sol";
 import { MockVerificationSellerPools } from "../../mocks/MockVerificationSellerPools.sol";
 
+/// @notice Minimal usage-accounting stand-in exposing a mutable `sellerPools()` pointer.
+contract MockVerificationUsageAccounting {
+    address public sellerPools;
+
+    constructor(address sellerPools_) {
+        sellerPools = sellerPools_;
+    }
+
+    function setSellerPools(address sellerPools_) external {
+        sellerPools = sellerPools_;
+    }
+}
+
 /// @notice Shared wiring for verification tests: a mock gate on a fixed schedule, mock seller pools, the
 ///         real auditor registry, verification registry (which is also the points modifier) and rewards, and
 ///         helpers to move through epochs.
@@ -19,6 +32,7 @@ abstract contract ActivityTestBase is Test {
 
     MockVerificationEmissionsGate internal gate;
     MockVerificationSellerPools internal pools;
+    MockVerificationUsageAccounting internal accounting;
     AntseedVerificationRegistry internal verificationRegistry;
     /// @dev The auditor registry every module asks.
     AntseedAuditorRegistry internal registry;
@@ -30,8 +44,9 @@ abstract contract ActivityTestBase is Test {
         gate = new MockVerificationEmissionsGate();
         gate.setSchedule(GENESIS, EPOCH_DURATION);
         pools = new MockVerificationSellerPools();
+        accounting = new MockVerificationUsageAccounting(address(pools));
         registry = new AntseedAuditorRegistry(address(gate), address(this));
-        verificationRegistry = new AntseedVerificationRegistry(address(gate), address(pools), address(this));
+        verificationRegistry = new AntseedVerificationRegistry(address(gate), address(accounting), address(this));
         rewards = new AntseedVerificationRewards(address(gate), MINTER_ID, address(this));
     }
 
