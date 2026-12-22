@@ -532,6 +532,7 @@ export class SellerPaymentManager {
       if (storedReserveMax > 0n) {
         this._reserveMax.set(channel.sessionId, storedReserveMax);
       }
+      if (BigInt(channel.tokensDelivered) > storedReserveMax) this._restartAsks.set(channel.sessionId, 0);
       // Hydrate latest auth sigs so close() works after restart
       if (channel.latestSpendingAuthSig) {
         this._latestAuth.set(channel.sessionId, {
@@ -2274,8 +2275,6 @@ export class SellerPaymentManager {
   private _restorePendingTopUp(channel: StoredChannel, onChainDeposit: bigint, onChainDeadline: number): void {
     const channelId = channel.sessionId;
     this._syncReserveWithChain(channelId, onChainDeposit, onChainDeadline);
-    // Judged without the stored top-up: an earlier restart may have forgotten it already.
-    if (this.getCumulativeSpend(channelId) > this.getReserveMax(channelId)) this._restartAsks.set(channelId, 0);
     if (!channel.latestReserveAuthSig) return;
     const newMaxAmount = BigInt(channel.reserveMaxAmount ?? '0');
     const deadline = channel.latestReserveDeadline ?? 0;
@@ -2580,6 +2579,11 @@ export class SellerPaymentManager {
     if (!this._restartAsks.has(channelId) || this._restartWindowPassed(channelId)) return false;
     if (!this._restartAsks.get(channelId)) this._restartAsks.set(channelId, Date.now());
     return true;
+  }
+
+  /** The buyer asked to close on chain, so no top-up can land: the channel is due for close until one succeeds. */
+  private _endRestartAsk(channelId: string): void {
+    if (this._restartAsks.has(channelId)) this._restartAsks.set(channelId, -Infinity);
   }
 
   private _restartWindowPassed(channelId: string): boolean {
@@ -3144,7 +3148,7 @@ export class SellerPaymentManager {
         if (this._topUpRestoreDeferred.delete(channel.sessionId)) {
           this._restorePendingTopUp(channel, onChainState.channel.deposit, Number(onChainState.channel.deadline));
         }
-        if (this._mustStopServingForPendingClose(onChainState.channel)) this._restartAsks.delete(channel.sessionId);
+        if (this._mustStopServingForPendingClose(onChainState.channel)) this._endRestartAsk(channel.sessionId);
 
         const buyerDisconnected = !this._activeBuyers.has(channel.peerId);
         const hydratedZeroAuthExpired = accepted === 0n
@@ -3215,7 +3219,8 @@ export class SellerPaymentManager {
     if (this._idleCloses.has(channelId) || this._closingChannels.has(channelId)
       || this._topUpsRunning.has(channelId) || this._reserveRefreshes.has(channelId)) return;
     const idleMs = Date.now() - channel.updatedAt;
-    if (idleMs >= (this._config.closeIdleMs ?? DEFAULT_CLOSE_IDLE_MS)) {
+    // A buyer asked after a restart may still answer: only the close waits for that.
+    if (!this._restartAsks.get(channelId) && idleMs >= (this._config.closeIdleMs ?? DEFAULT_CLOSE_IDLE_MS)) {
       if (this._getSettleParams(channelId).amount < onChainSettled) {
         // The stored auth can't be submitted below the settled amount. One at that amount still goes along
         // (settleSession): a colony pool pays its workers from it.
@@ -3611,7 +3616,7 @@ export class SellerPaymentManager {
       const state = classifyOnChainChannel(await this._channelsClient.getSession(channelId));
       const current = this._reserveMax.get(channelId) ?? 0n;
       if (state.exists && state.status === 'active') {
-        if (this._mustStopServingForPendingClose(state.channel)) this._restartAsks.delete(channelId);
+        if (this._mustStopServingForPendingClose(state.channel)) this._endRestartAsk(channelId);
         const ceilingRaised = this._syncReserveWithChain(channelId, state.channel.deposit, Number(state.channel.deadline));
         if (ceilingRaised) {
           debugLog(`[SellerPayment] Reserve ceiling ${current} behind on-chain deposit ${state.channel.deposit}: channel=${channelId.slice(0, 18)}...`);
@@ -4007,6 +4012,7 @@ export class SellerPaymentManager {
    * on-chain to claim earnings before the grace period expires.
    */
   async handleCloseRequested(channelId: string): Promise<void> {
+    this._endRestartAsk(channelId);
     // A one-off create still with the provider decides what its channel earns:
     // once accepted, the held threshold auth (topUp() then reverts and the
     // channel closes with it, inside the grace period); refused, nothing.

@@ -539,6 +539,8 @@ describe('a seller restarted around a top-up', () => {
 
     await restartSeller();
     expect(seller.store.getChannel(channelId)?.latestReserveAuthSig).toBeNull();
+    // The second start cannot read the channel at first.
+    vi.mocked(ChannelsClient.prototype.getSession).mockRejectedValueOnce(new Error('rpc timeout'));
     await restartSeller();
     await serveClients(16);
 
