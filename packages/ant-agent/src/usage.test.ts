@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { createStreamingAdapter, transformResponse } from '@antseed/api-adapter';
 import { usageForBilling, type Provider, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node';
 import { AntAgentProvider } from './provider.js';
 import type { AntAgentDefinition } from './loader.js';
@@ -407,6 +408,64 @@ describe('agent loop usage of a complete answer', () => {
     expect(cost(received, 'responses')).toBe(CHAT_COST);
     // A single call is hidden as before, and so is its returned body.
     expect(decoder.decode((await stream(scriptedProvider([echoed(true)]), 'responses')).returned)).toBe('');
+  });
+
+  const PROTOCOLS = { chat: 'openai-chat-completions', responses: 'openai-responses', anthropic: 'anthropic-messages' } as const;
+  const translated = (body: Uint8Array, from: Format, to: Format) => {
+    const adapter = createStreamingAdapter({ from: PROTOCOLS[from], to: PROTOCOLS[to] })!;
+    adapter.adaptStart({ requestId: 'r', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
+    return [{ data: body, done: false }, { data: new Uint8Array(0), done: true }]
+      .flatMap((chunk) => adapter.adaptChunk({ requestId: 'r', ...chunk })).map(({ data }) => decoder.decode(data)).join('');
+  };
+
+  // The usage comes in an earlier event, and the event that ends the answer has none.
+  it.each(['nested', 'flat', 'hidden'])('a Responses answer that ends without usage gets the total in that end, and no second one (%s)', async (shape) => {
+    const output = shape === 'hidden' ? mixedItems : [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: ANSWER }] }];
+    const response = { id: 'resp_1', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output, usage: null };
+    const answer = sse([
+      ['response.in_progress', { type: 'response.in_progress', response: { id: 'resp_1', status: 'in_progress', output: [], usage: USAGE } }],
+      ['response.incomplete', { type: 'response.incomplete', ...(shape === 'flat' ? response : { response }) }],
+    ]);
+    const { received, text, returned } = await stream(scriptedProvider([responsesSse(false, USAGE), answer]), 'responses');
+    expect(cost(received, 'responses')).toBe(CHAT_COST);
+    expect(text.match(/^event: response\.(completed|incomplete)$/gm)).toEqual(['event: response.incomplete']);
+    const end = JSON.parse(text.split('\n\n').at(-2)!.split('\ndata: ')[1]!);
+    expect(end.response ?? end).toMatchObject({ ...response, output: output.slice(0, 1), usage: { input_tokens: 2000, output_tokens: 40, total_tokens: 2040 } });
+    expect(decoder.decode(returned)).toBe(text);
+    // The adapter reads the end of a nested event only.
+    if (shape === 'nested') expect(translated(received, 'responses', 'anthropic')).toContain('"stop_reason":"max_tokens"');
+  });
+
+  const REASONING = { chat: ['completion_tokens_details', 'reasoning_tokens'], responses: ['output_tokens_details', 'reasoning_tokens'], anthropic: ['output_tokens_details', 'thinking_tokens'] } as const;
+  const reasoningCalls = (format: Format, counts: (number | undefined)[]) => counts.map((count, i) => {
+    const [details, field] = REASONING[format];
+    const output = { ...(format === 'chat' ? { completion_tokens: 20 } : { output_tokens: 20 }), ...(count === undefined ? {} : { [details]: { [field]: count } }) };
+    const last = i === counts.length - 1;
+    if (format === 'anthropic') return anthropicSse(last, { input_tokens: 1000, output_tokens: 1 }, output);
+    return format === 'chat' ? chatSse(last, { ...CHAT, ...output }) : responsesSse(last, { ...USAGE, ...output });
+  });
+  const lastUsage = (text: string): Usage => text.split('\n').filter((line) => /^data: \{/.test(line)).map((line) => JSON.parse(line.slice(6))).map((data) => (data.response ?? data).usage).filter(Boolean).at(-1);
+
+  it.each(['chat', 'responses', 'anthropic'] as const)('reasoning counts are added up when every call reports one, at the same price (%s)', async (format) => {
+    const [details, field] = REASONING[format];
+    for (const [counts, total] of [[[12, 8], 20], [[0, 8], 8], [[0, 0], 0], [[undefined, 8], undefined], [[12, undefined], undefined]] as const) {
+      const { received, text } = await stream(scriptedProvider(reasoningCalls(format, [...counts])), format);
+      expect((lastUsage(text)[details] as Usage | undefined)?.[field]).toBe(total);
+      expect(cost(received, format)).toBe(CHAT_COST);
+      // A client of another API gets the same count from the translated answer.
+      for (const other of ['chat', 'responses', 'anthropic'] as const) {
+        if (other !== format) expect((lastUsage(translated(received, format, other))[REASONING[other][0]] as Usage | undefined)?.[REASONING[other][1]]).toBe(total);
+      }
+    }
+  });
+
+  it('a JSON answer reports the reasoning of every call', async () => {
+    const calls = [12, 8].map((count, i) => anthropicJson(i === 1, { ...USAGE, output_tokens_details: { thinking_tokens: count } }));
+    const { body } = await new AntAgentProvider(scriptedProvider(calls), agent).handleRequest(makeReq('anthropic'));
+    expect(JSON.parse(decoder.decode(body)).usage).toMatchObject({ output_tokens: 40, output_tokens_details: { thinking_tokens: 20 } });
+    expect(cost(body, 'anthropic')).toBe(CHAT_COST);
+    const chat = transformResponse({ requestId: 'r', statusCode: 200, headers: {}, body }, { from: PROTOCOLS.anthropic, to: PROTOCOLS.chat })!;
+    expect(JSON.parse(decoder.decode(chat.body)).usage).toMatchObject({ completion_tokens: 40, completion_tokens_details: { reasoning_tokens: 20 } });
   });
 
   it('a Responses completion typed by its event name alone is totalled', async () => {

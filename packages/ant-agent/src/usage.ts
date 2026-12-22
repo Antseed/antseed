@@ -5,8 +5,15 @@ import { stripInternalToolCalls, type RequestFormat } from './tools.js';
 
 type Json = Record<string, unknown>;
 
-/** Tokens the way a request is priced: fresh input, cached input and output, counted apart. `written` is the part of `fresh` written to a cache. */
-interface Tokens { fresh: number; written: number; cached: number; output: number }
+/** Tokens the way a request is priced: fresh input, cached input and output, counted apart. `written` is the part of `fresh` written to a cache, `reasoning` the part of `output` spent on it: NaN if a call did not say. */
+interface Tokens { fresh: number; written: number; cached: number; output: number; reasoning: number }
+
+/** Where each format itemises reasoning in its usage. */
+const REASONING: Record<RequestFormat, [details: string, count: string]> = {
+  anthropic: ['output_tokens_details', 'thinking_tokens'],
+  openai: ['completion_tokens_details', 'reasoning_tokens'],
+  'openai-responses': ['output_tokens_details', 'reasoning_tokens'],
+};
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -44,8 +51,7 @@ function isEnd(payload: Json | undefined, format: RequestFormat): boolean {
 }
 
 /** The payloads of a call that completed: it reports no failure, and a stream has an end signal and no data after its last blank line. */
-function completedCall({ statusCode, body }: SerializedHttpResponse, format: RequestFormat): Json[] | undefined {
-  const text = decoder.decode(body);
+function completedCall(statusCode: number, text: string, format: RequestFormat): Json[] | undefined {
   const json = parseObject(text);
   if (statusCode >= 400 || isFailure(json)) return undefined;
   if (json) return format !== 'openai-responses' || isFinal(json) ? [json] : undefined;
@@ -68,16 +74,20 @@ function completedCall({ statusCode, body }: SerializedHttpResponse, format: Req
   return ended && fields(events.at(-1)!, 'data').length === 0 ? payloads : undefined;
 }
 
+const responseOf = (payload: Json): Json => (isObject(payload.response) ? payload.response : payload);
+
 /** The part of a payload that reports usage: the payload itself, its `response` or its `message`. */
 const usageHolder = (payload: Json | undefined): (Json & { usage: Json }) | undefined =>
   [payload, payload?.response, payload?.message].filter(isObject).find((part): part is Json & { usage: Json } => isObject(part.usage));
 
 /** `total` as the format's own usage. What else `reported` said stays, except token counts at any depth, which cover one call only. */
-function usageOf({ fresh, written, cached, output }: Tokens, format: RequestFormat, reported: Json = {}): Json {
-  const kept = JSON.parse(JSON.stringify({ ...reported, estimated: undefined }, (key, value: unknown) => (/_tokens$|^cache_creation$/.test(key) ? undefined : value))) as Record<string, Json | undefined>;
+function usageOf({ fresh, written, cached, output, reasoning }: Tokens, format: RequestFormat, reported?: unknown): Json {
+  const kept = JSON.parse(JSON.stringify({ ...(reported as Json | undefined), estimated: undefined }, (key, value: unknown) => (/_tokens$|^cache_creation$/.test(key) ? undefined : value))) as Record<string, Json | undefined>;
   const input = fresh + cached;
+  const [details, count] = REASONING[format];
   return {
     ...kept,
+    ...(Number.isNaN(reasoning) ? {} : { [details]: { ...kept[details], [count]: reasoning } }),
     ...(format === 'anthropic' ? { input_tokens: fresh - written, cache_creation_input_tokens: written, cache_read_input_tokens: cached, output_tokens: output }
       : format === 'openai' ? { prompt_tokens: input, completion_tokens: output, total_tokens: input + output, prompt_tokens_details: { ...kept.prompt_tokens_details, cached_tokens: cached } }
         : { input_tokens: input, output_tokens: output, total_tokens: input + output, input_tokens_details: { ...kept.input_tokens_details, cached_tokens: cached } }),
@@ -87,11 +97,11 @@ function usageOf({ fresh, written, cached, output }: Tokens, format: RequestForm
 /** An event with `total` for a call whose last `report` was already sent or hidden. A hidden one can repeat the agent's prompt and tools, so only named fields are taken. */
 function usageEvent(total: Tokens, format: RequestFormat, report: Json): string {
   const usage = usageOf(total, format);
-  const { id, object, created, created_at, model, status, output } = stripInternalToolCalls(isObject(report.response) ? report.response : report, format);
+  const { id, object, created, created_at, model, status, incomplete_details, output } = stripInternalToolCalls(responseOf(report), format);
   if (format === 'openai') return `data: ${JSON.stringify({ id, object, created, model, choices: [], usage })}\n\n`;
   const [type, rest] = format === 'anthropic'
     ? ['message_delta', { delta: { stop_reason: isObject(report.delta) ? report.delta.stop_reason : null, stop_sequence: null }, usage }]
-    : [`response.${status === 'incomplete' ? status : 'completed'}`, { response: { id, object, created_at, model, status, output, usage } }];
+    : [report.type, { response: { id, object, created_at, model, status, incomplete_details, output, usage } }];
   return `event: ${type}\ndata: ${JSON.stringify({ type, ...rest })}\n\n`;
 }
 
@@ -101,34 +111,37 @@ function usageEvent(total: Tokens, format: RequestFormat, report: Json): string 
  * usage switches the sum off: the answer then stays as the upstream sent it.
  */
 export class LoopUsage {
-  private _sum: Tokens | undefined = { fresh: 0, written: 0, cached: 0, output: 0 };
-  private _report: Json | undefined;
+  private _sum: Tokens | undefined = { fresh: 0, written: 0, cached: 0, output: 0, reasoning: 0 };
   calls = 0;
 
   constructor(private readonly _format: RequestFormat) {}
 
-  add(requestBody: Uint8Array, response: SerializedHttpResponse): void {
+  /** Count a call. Returns the payload with its last usage report, or for Responses the one that ends the call. */
+  add(requestBody: Uint8Array, response: SerializedHttpResponse): Json | undefined {
     this.calls += 1;
     const sum = this._sum;
     this._sum = undefined;
-    const payloads = sum && completedCall(response, this._format);
-    if (!payloads) return;
-    const { usage, estimated } = usageForBilling(requestBody, { ...response, body: encoder.encode(inLf(decoder.decode(response.body))) });
-    if (estimated || (usage.inputTokens <= 0 && usage.outputTokens <= 0)) return;
-    // Messages itemises cache writes, billed as fresh input. Their count is in the report that the billed input comes from.
-    const report = (this._format === 'anthropic' ? payloads : []).map((payload) => usageHolder(payload)?.usage).filter(isObject)
-      .filter((each) => extractUsage({ usage: each }).inputTokens === usage.inputTokens).pop();
-    const written = Math.min(usage.freshInputTokens, Math.max(0, Number.parseInt(String(report?.cache_creation_input_tokens), 10) || 0));
-    this._sum = { fresh: sum.fresh + usage.freshInputTokens, written: sum.written + written, cached: sum.cached + usage.cachedInputTokens, output: sum.output + usage.outputTokens };
-    this._report = payloads.filter(usageHolder).pop();
+    const text = decoder.decode(response.body);
+    const payloads = sum && completedCall(response.statusCode, text, this._format);
+    if (!payloads) return undefined;
+    const { usage, estimated } = usageForBilling(requestBody, { ...response, body: encoder.encode(inLf(text)) });
+    if (estimated || (usage.inputTokens <= 0 && usage.outputTokens <= 0)) return undefined;
+    // The parts of a billed count are in the report it comes from. Messages itemises cache writes, billed as fresh input.
+    const reportOf = (count: 'inputTokens' | 'outputTokens'): Json | undefined => payloads.map((payload) => usageHolder(payload)?.usage).filter(isObject)
+      .filter((each) => extractUsage({ usage: each })[count] === usage[count]).pop();
+    const written = Math.min(usage.freshInputTokens, Math.max(0, Number.parseInt(String(reportOf('inputTokens')?.cache_creation_input_tokens), 10) || 0));
+    const [details, count] = REASONING[this._format];
+    const spent = (reportOf('outputTokens')?.[details] as Json | undefined)?.[count];
+    const reasoning = typeof spent === 'number' && spent >= 0 ? Math.floor(spent) : NaN;
+    this._sum = { fresh: sum.fresh + usage.freshInputTokens, written: sum.written + written, cached: sum.cached + usage.cachedInputTokens, output: sum.output + usage.outputTokens, reasoning: sum.reasoning + reasoning };
+    return payloads.filter((payload) => (this._format === 'openai-responses' ? isEnd(payload, this._format) : usageHolder(payload))).pop();
   }
 
   /** Count the call that ends a loop, and put the sum in the end of its stream or in the JSON answer, `cleaned` if given. A stream returns what was forwarded. */
   finish(requestBody: Uint8Array, response: SerializedHttpResponse, end?: AnswerEnd, cleaned?: Json): SerializedHttpResponse {
-    if (this.calls > 0) this.add(requestBody, response);
-    else this._sum = undefined;
+    const report = this.calls > 0 ? this.add(requestBody, response) : (this._sum = undefined);
     const json = cleaned ?? parseObject(response.body);
-    end?.release(json ? undefined : this._sum, this._report);
+    end?.release(json ? undefined : this._sum, report);
     if (!json) return end?.sent.length ? { ...response, body: Buffer.concat(end.sent) } : response;
     const holder = usageHolder(json);
     if (this._sum && holder) holder.usage = usageOf(this._sum, this._format, holder.usage);
@@ -186,15 +199,16 @@ export class AnswerEnd {
     this._send({ requestId: this._requestId, data: encoder.encode(gap + inLf(event)), done: false });
   }
 
-  /** Send what is held, with `total` in its last usage report or else in an event of its own, unless held data can't be read. */
+  /** Send what is held, with `total` in its last usage report, else in the end of a Responses answer, else in an event of its own, unless held data can't be read. */
   release(total?: Tokens, report?: Json): void {
     const held = this._held.splice(0);
     const adds = total && report && held.every(({ isReadable }) => isReadable);
-    const last = adds ? held.filter(({ payload }) => usageHolder(payload)).pop() : undefined;
+    const lastOf = (holds: (payload?: Json) => unknown) => (adds ? held.filter(({ payload }) => holds(payload)).pop() : undefined);
+    const last = lastOf(usageHolder) ?? lastOf((payload) => this._format === 'openai-responses' && isEnd(payload, this._format));
     if (adds && !last) this._sendTotal(usageEvent(total, this._format, report));
     for (const each of held) {
-      const holder = each === last ? usageHolder(each.payload) : undefined;
-      if (total && holder) {
+      if (total && each === last && each.payload) {
+        const holder: Json = usageHolder(each.payload) ?? responseOf(each.payload);
         holder.usage = usageOf(total, this._format, holder.usage);
         // One data line takes the place of the event's data lines. Its other lines stay.
         const event = decoder.decode(each.chunk.data);
