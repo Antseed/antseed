@@ -4222,7 +4222,7 @@ test('M007 broadcasts only what the reviewed dry-run plan holds, and resumes onl
   let commit = 'c'.repeat(40);
   let onDisk = '0xdead';
   let builds = '0x02';
-  let simulates = false;
+  let simulates = true;
   const forgeCalls = [];
   const fixtureReadFile = fsPromises.readFile;
   t.mock.method(fsPromises, 'readFile', async (file, ...args) => (String(file).endsWith('AntseedTeeAttestationAudits.json')
@@ -4230,8 +4230,14 @@ test('M007 broadcasts only what the reviewed dry-run plan holds, and resumes onl
     : fixtureReadFile(file, ...args)));
   // A live dry run's simulation belongs in the repo's own broadcast directory, which stays untouched.
   const simulation = receiptPath(context, 'DeployTeeAttestation.s.sol', true);
+  let simulated = false;
   const realStat = fsPromises.stat;
-  t.mock.method(fsPromises, 'stat', async (file, ...args) => (file === simulation && simulates ? {} : realStat(file, ...args)));
+  t.mock.method(fsPromises, 'stat', async (file, ...args) => (file === simulation && simulated ? {} : realStat(file, ...args)));
+  const realRm = fsPromises.rm;
+  t.mock.method(fsPromises, 'rm', async (file, ...args) => {
+    if (file !== simulation) return realRm(file, ...args);
+    simulated = false;
+  });
   const baseSpawn = childProcess.spawnSync;
   t.mock.method(childProcess, 'spawnSync', (command, args, options) => {
     if (command === 'git') return { status: 0, stdout: commit, stderr: '' };
@@ -4244,7 +4250,10 @@ test('M007 broadcasts only what the reviewed dry-run plan holds, and resumes onl
     const broadcasting = args.includes('--broadcast');
     forgeCalls.push(broadcasting ? 'broadcast' : args[0]);
     if (args[0] === 'build') onDisk = builds;
-    else if (!broadcasting) onDisk = '0x01';
+    else if (!broadcasting) {
+      onDisk = '0x01';
+      simulated ||= simulates;
+    }
     return { status: broadcasting ? 1 : 0, stdout: '', stderr: '' };
   });
   syncBuiltinESMExports();
@@ -4259,6 +4268,9 @@ test('M007 broadcasts only what the reviewed dry-run plan holds, and resumes onl
   const unsaved = () => assert.rejects(readFile(context.checkpointFile, 'utf8'), { code: 'ENOENT' }, 'no checkpoint was saved');
 
   await assert.rejects(run('broadcast'), /requires a reviewed --dry-run plan/);
+  await run('dry-run');
+  // A dry run that writes no simulation never passes the earlier one's file off as its own.
+  simulates = false;
   await assert.rejects(run('dry-run'), /wrote no simulation/);
   simulates = true;
   const inputs = await run('dry-run');
