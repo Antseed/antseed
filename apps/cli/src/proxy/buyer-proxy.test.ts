@@ -8768,9 +8768,13 @@ test('a buyer restoring timings saved before this fix does not give up on a heal
       successes: 3, failures: 0, decayedAt: clock.now(), firstTokenMs: 1_000, streamFirstTokenMs: null, tokensPerSecond: null,
       provenTokensPerSecond: 100, lastSuccessAt: clock.now(), lastFailureAt: 0, lastFailureReason: null,
     }
+    // Restore from a state file of that version, then save where the other tests do, so no later save writes into
+    // the folder being removed.
+    const stateFile = (proxy as any)._stateFile
     ;(proxy as any)._stateFile = join(dataDir, 'buyer.state.json')
     await writeFile((proxy as any)._stateFile, JSON.stringify({ sellerHealth: [[key, legacy]] }))
     await (proxy as any)._hydratePeersFromStateFile()
+    ;(proxy as any)._stateFile = stateFile
     assert.equal(sellerHealthOf(proxy, slow, clock.now()).firstTokenMs, 1_000)
     const attempts: string[] = []
     ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
