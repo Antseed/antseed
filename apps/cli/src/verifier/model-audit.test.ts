@@ -224,9 +224,9 @@ test('splits a model into ordered parts when it exceeds the per-call result limi
 })
 
 test('splits a model before a part can reach the gas cap of one Base transaction', async () => {
-  const aliases = Array.from({ length: 49 }, (_, index) => ({ ...audit('1', sellers[0]!, 'model-a'), service: `model-a-${index}`, auditSalt: String(index) }))
+  const aliases = Array.from({ length: 41 }, (_, index) => ({ ...audit('1', sellers[0]!, 'model-a'), service: `model-a-${index}`, auditSalt: String(index) }))
   await withRun(aliases, async ({ prepared }) => {
-    assert.deepEqual(prepared.audits.map((entry) => entry.results.length), [48, 1])
+    assert.deepEqual(prepared.audits.map((entry) => entry.results.length), [40, 1])
   })
 })
 
