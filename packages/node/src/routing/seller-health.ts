@@ -210,6 +210,11 @@ export class SellerHealthBook {
       if (!timing) return next
       // Time to the first frame for a stream, or time to the full reply otherwise.
       const initialResponseMs = finiteNonNegative(timing.firstTokenMs) ? timing.firstTokenMs : null
+      const streamMs = finiteNonNegative(timing.streamMs) ? timing.streamMs : null
+      // The whole time of the answer: to the end of its stream, or of the reply without one.
+      const wholeMs = timing.streamed
+        ? (initialResponseMs !== null && streamMs !== null ? initialResponseMs + streamMs : null)
+        : initialResponseMs
       if (timing.media) {
         // A stream's first frame can come long before the media is done, so it never stands for the whole time
         // of an answer without a stream: each kind of answer keeps its own figure.
@@ -219,21 +224,16 @@ export class SellerHealthBook {
           next.media = { ...media, firstTokenMs: ema(media.firstTokenMs, initialResponseMs) }
           return next
         }
-        const mediaStreamMs = finiteNonNegative(timing.streamMs) ? timing.streamMs : null
         next.media = {
           ...media,
           streamFirstTokenMs: ema(media.streamFirstTokenMs, initialResponseMs),
-          streamCompleteMs: mediaStreamMs === null ? media.streamCompleteMs : ema(media.streamCompleteMs, initialResponseMs + mediaStreamMs),
+          streamCompleteMs: wholeMs === null ? media.streamCompleteMs : ema(media.streamCompleteMs, wholeMs),
         }
         return next
       }
       const outputTokens = finiteNonNegative(timing.outputTokens) ? timing.outputTokens : 0
-      const streamMs = finiteNonNegative(timing.streamMs) ? timing.streamMs : null
       // The answer's tokens over its whole time are a speed the seller at
       // least reached, since part of that time was the wait for the start.
-      const wholeMs = timing.streamed
-        ? (initialResponseMs !== null && streamMs !== null ? initialResponseMs + streamMs : null)
-        : initialResponseMs
       const provenSample = throughputSample(outputTokens, wholeMs)
       if (provenSample !== null) {
         const most = MAX_PROVEN_SPEED_STEP * wholeAnswerTokensPerSecond(stats)
@@ -437,8 +437,9 @@ export type AdaptiveRouteScore = {
   stale: boolean
   stats: SellerHealthStats | null
   /**
-   * The buyer's own figures that `expectedSeconds` counts for this request. Null where it counts the seller's
-   * reported figure or the network's typical one instead.
+   * The buyer's own figures for this request: when the seller's answers start (what latency sorting and the console
+   * show; `expectedSeconds` counts a streamed image or speech answer until its end instead), and its speed. Null
+   * where the buyer has none of its own.
    */
   observedFirstTokenMs: number | null
   observedTokensPerSecond: number | null
@@ -467,9 +468,9 @@ function observedFirstTokenMs(stats: SellerHealthStats | null, { streamed = fals
 type TimingMode = Pick<RouteRequestShape, 'streamed' | 'media'>
 
 /**
- * When the answer is expected to start, for ranking. A streamed image or speech answer counts until its end, as
- * the time of a whole one would: a seller whose preview frame comes first can finish last. Everything else counts
- * its start, as `observedFirstTokenMs`; text adds its generation time from the seller's speed.
+ * The observed time ranking counts before the answer's generation: for a streamed image or speech answer, until its
+ * end, as the time of a whole one would (a seller whose preview frame comes first can finish last). Everything else
+ * counts its start, as `observedFirstTokenMs`; text then adds its generation time from the seller's speed.
  */
 function observedRankingMs(stats: SellerHealthStats | null, mode: TimingMode = {}): number | null {
   if (mode.media && mode.streamed) return stats?.media?.streamCompleteMs ?? stats?.media?.firstTokenMs ?? null
@@ -525,10 +526,10 @@ export function scoreAdaptiveRoute(
 ): AdaptiveRouteScore {
   const probability = successProbability(stats, reportedSuccessPrior(input.reported) ?? SELLER_SUCCESS_PRIOR)
   // A streamed media answer counts until its end; what is shown and sorted as the seller's latency stays its start.
-  const ownFirstTokenMs = observedRankingMs(stats, shape)
+  const ownRankingMs = observedRankingMs(stats, shape)
   // The first-token time a seller reports is timed on generated text, so it says nothing of when media comes.
   const reportedFirstTokenMs = shape.media ? undefined : input.reported?.firstTokenMsP50
-  const firstTokenMs = ownFirstTokenMs ?? reportedFirstTokenMs ?? network.firstTokenMs
+  const rankingMs = ownRankingMs ?? reportedFirstTokenMs ?? network.firstTokenMs
   let ownTokensPerSecond: number | null = null
   let generationSeconds = 0
   if (!shape.media) {
@@ -536,7 +537,7 @@ export function scoreAdaptiveRoute(
     ownTokensPerSecond = observedTokensPerSecond(stats, shape.streamed === true, fallbackSpeed)
     generationSeconds = shape.outputTokens / Math.max(1, ownTokensPerSecond ?? fallbackSpeed)
   }
-  const expectedSeconds = firstTokenMs / 1000 + generationSeconds
+  const expectedSeconds = rankingMs / 1000 + generationSeconds
     + (input.channelOpen === false ? NEW_RESERVE_SECONDS : 0)
   const expectedPriceUsd = finiteNonNegative(input.requestUsd)
     ? input.requestUsd
