@@ -6,6 +6,13 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Web SDK (`@antseed/web-sdk`): browser buyers sign their WebRTC SDP offers, verify seller-signed SDP answers, and advertise `transport.signed-sdp.v1` by default.
+  - A seller whose answer was verified once must sign every later answer for the life of the client. Sellers that don't sign yet still connect, unless signed SDP is required.
+  - A seller's `transport.signed-sdp.v1` capability from discovery applies to new connections. An open or pending unsigned session is not interrupted, but a caller that requires signed SDP gets an error from it, not the unsigned session.
+  - New connection options: `requireSignedSdp`, `requireSecureTransport`, `sellerPeerId` (rejects connecting to any other seller), `sellerCapabilities`, `helloAuthVersion`, `replayGuard`, `signal`, and `setupTimeoutMs` (local offer and hello signing). `connectTimeoutMs` now applies separately to the relay WebSocket upgrade and to the WebRTC negotiation.
+
 ### Changed
 
 - Connected-app configs that set a context window (Codex, OpenCode, Pi-format tools, Crush, Goose, Hermes and Zed) and the `antseed codex` and `antseed opencode` wrappers now use 200,000 tokens, down from 280,000. Desktop chat uses the same default when no seller announces a window.
@@ -14,7 +21,6 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Desktop: preserve saved buyer `maxPricing` defaults above the initial `$5` input / `$30` output per 1M tokens across app restarts instead of resetting them on startup.
 - Buyer proxy, API adapter and buyer core (so browser buyers on the web SDK too): a seller's error before any answer (such as a 400 `context_length_exceeded` or a 404 `model_not_found`) now reaches a streaming client as a JSON error, as the OpenAI and Anthropic APIs send it (a translated Anthropic error takes the error type the Messages API gives its status), instead of as SSE frames that coding agents and the official SDKs could not parse. A seller error sent as an event stream is read the same way, so a request that is too long stays the client's to fix, a missing model still moves to the next seller (also when the client speaks Anthropic Messages) and a free-tier refusal keeps its limit.
-- Web SDK (`@antseed/web-sdk`, `@antseed/protocol`, `@antseed/node`): sign browser WebRTC SDP offers, verify seller-signed SDP answers with verify-first `NonceReplayGuard` replay protection, honor configured `connection.sellerPeerId` pins, keep `connectTimeoutMs` scoped to the WebRTC phase with a separate `setupTimeoutMs` and pre-send offer and hello freshness checks, apply signed-SDP discovery hints to new connections without interrupting open or pending legacy sessions, pin signed-SDP enforcement only after buyer-side verification, cancel pending handshakes on close/disconnect, and harden signaling abort/error lifecycles.
 
 ## 2026-12-19 — CLI 0.1.285, Desktop 0.2.116
 
