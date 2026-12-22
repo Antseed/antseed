@@ -3628,9 +3628,6 @@ export class BuyerProxy {
     return peers
   }
 
-  /** Sellers the last refresh found (after an empty scan: all known ones), without those only carried forward. */
-  private _lastScanPeerIds = new Set<string>()
-
   private async _refreshPeersNow(): Promise<PeerInfo[]> {
     if (this._peerRefreshPromise) {
       return this._peerRefreshPromise
@@ -3642,10 +3639,10 @@ export class BuyerProxy {
       const peers = await this._discoverPeersFromNetwork()
       if (peers.length > 0) {
         this._consecutiveEmptyDiscoveries = 0
-        this._lastScanPeerIds = new Set(peers.map((peer) => peer.peerId))
         this._replacePeers(peers)
-        // The merged list: it keeps the scores and penalties this scan's peers may lack.
-        return this._cachedPeers
+        // The sellers this scan found, as merged: they keep scores and penalties the scan may lack.
+        const found = new Set(peers.map((peer) => peer.peerId))
+        return this._cachedPeers.filter((peer) => found.has(peer.peerId))
       }
       this._consecutiveEmptyDiscoveries += 1
 
@@ -3655,7 +3652,6 @@ export class BuyerProxy {
       if (fallbackPeers.length > 0) {
         // Preserve stale cache as fallback when discovery transiently fails.
         log('Discovery returned 0 peers; preserving most-recent cached peers as fallback.')
-        this._lastScanPeerIds = new Set(fallbackPeers.map((peer) => peer.peerId))
         this._replacePeers(fallbackPeers)
         return this._cachedPeers
       }
@@ -5893,13 +5889,13 @@ export class BuyerProxy {
       await refreshPeerSelection('pinned-peer routing preflight')
       pinnedDiscovered = isPinnedDiscovered()
     }
-    const missedByRefresh = hasForcedRefresh && !this._lastScanPeerIds.has(pinnedPeerId)
-    if ((!pinnedDiscovered || missedByRefresh) && typeof this._node.findPeer === 'function') {
+    if (!pinnedDiscovered && typeof this._node.findPeer === 'function') {
       // The network refresh only walks a few DHT shards; ask the pinned peer's
       // own topic, which also picks up a seller that moved to a new address.
       const found = await this._node.findPeer(pinnedPeerId).catch(() => null)
-      if (found) {
-        this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)])
+      if (found) this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)])
+      // Not found: a seller known from before is still tried at its last known address.
+      if (this._cachedPeers.some((peer) => peer.peerId === pinnedPeerId)) {
         discoveredPeers = this._cachedPeers
         ;({ candidatePeers: routingPeers, routePlanByPeerId: routingPlans } = selectPeers(discoveredPeers))
         pinnedDiscovered = true

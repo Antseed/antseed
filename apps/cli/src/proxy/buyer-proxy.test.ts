@@ -6167,6 +6167,44 @@ test('after a restart, a seller without an agent id is scored on its saved ident
   }
 })
 
+for (const kind of ['chat', 'video'] as const) {
+  test(`a forced refresh routes a ${kind} request to a seller it found, not to a cached one with more trust that it missed`, async () => {
+    const [protocol, path, body] = kind === 'video'
+      ? ['venice-video', '/api/v1/video/queue', { model: 'some-model', prompt: 'cat', duration: '5s' }] as const
+      : ['openai-chat-completions', '/v1/chat/completions', { model: 'some-model', messages: [] }] as const
+    const seller = (seed: string, onChainReputationScore?: number): PeerInfo => ({ ...makePeer(seed, ['openai']),
+      ...(onChainReputationScore === undefined ? {} : { onChainReputationScore }),
+      providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } },
+      providerServiceApiProtocols: { openai: { services: { 'some-model': [protocol] } } } })
+    const offline = seller('a', 95)
+    const live = seller('b', 70)
+    const attempts: string[] = []
+    const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: '/tmp/antseed-test',
+      routingPreferences: priceAndTrustPreferences,
+      node: {
+        router: permissiveRouter(),
+        // The scan finds only the live seller, and its trust read failed.
+        discoverPeers: async () => [seller('b')],
+        sendRequest: async (peer: PeerInfo, request: { requestId: string }) => {
+          attempts.push(peer.peerId)
+          if (peer.peerId === offline.peerId) throw new Error('connect ECONNREFUSED')
+          return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"queue_id":"job"}') }
+        },
+      } as any }) as any
+    proxy._mergeStateFile = async () => true
+    proxy._persistResourceRoutes = async () => {}
+    // Both are known, but the cache is stale, so the request refreshes first.
+    proxy._cachedPeers = [offline, live]
+
+    const res = await invokeProxy(proxy, makeProxyRequest({ path, body }))
+
+    assert.deepEqual(attempts, [live.peerId])
+    assert.equal(res.statusCode, 200)
+    // The missed seller stays known for later requests.
+    assert.ok(proxy._cachedPeers.some((peer: PeerInfo) => peer.peerId === offline.peerId))
+  })
+}
+
 for (const pinned of [false, true]) {
   const path = pinned ? 'a pinned lookup' : 'a forced refresh'
   const saved = { sellerContract: 'c'.repeat(40), onChainReputationScore: 72 }
