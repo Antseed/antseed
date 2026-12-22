@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { AntAgentProvider } from '../../ant-agent/src/provider.js';
 import { WORKER_E2E_CAPABILITY } from '../src/colony-pool/worker-crypto.js';
 import type { FreeRouteLimiter } from '../src/free-route-limiter.js';
 import { SellerBuyerLimiter } from '../src/payments/seller-buyer-limiter.js';
@@ -6,7 +7,7 @@ import { SellerFreeTierLimiter } from '../src/payments/seller-free-tier-limiter.
 import { SellerRequestHandler, assertSingleRoutingService } from '../src/seller-request-handler.js';
 import type { SerializedHttpRequest } from '../src/types/http.js';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
-import { decodeHttpResponse, encodeHttpRequest } from '../src/proxy/request-codec.js';
+import { decodeHttpResponse, decodeHttpResponseChunk, encodeHttpRequest } from '../src/proxy/request-codec.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { MessageType, PAYMENT_CODE_CHANNEL_EXHAUSTED } from '../src/types/protocol.js';
 import { ANTSEED_ATTEST_PATH, type Prover, type SellerRequest } from '../src/interfaces/plugin.js';
@@ -455,6 +456,65 @@ function makeSellerRequestHandler(
     ...deps,
   });
 }
+
+describe('the price a stream shows after an early estimate', () => {
+  const sse = (events: unknown[]) => events.map((data) => `data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`).join('');
+  const ESTIMATE = { input_tokens: 50_000, output_tokens: 1, estimated: true };
+  const REAL = { input_tokens: 1000, output_tokens: 20 };
+  const chat = (delta: unknown, finish: string) => {
+    const chunk = (choices: unknown[], usage: unknown = null) => ({ id: 'c', object: 'chat.completion.chunk', choices, usage });
+    return sse([
+      chunk([{ index: 0, delta: { role: 'assistant' }, finish_reason: null }], { prompt_tokens: 50_000, completion_tokens: 1, estimated: true }),
+      chunk([{ index: 0, delta, finish_reason: null }]), chunk([{ index: 0, delta: {}, finish_reason: finish }]),
+      chunk([], { prompt_tokens: 1000, completion_tokens: 20 }), '[DONE]',
+    ]);
+  };
+  const chatAnswer = chat({ content: 'ok' }, 'stop');
+  const toolRound = chat({ tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] }, 'tool_calls');
+  const messages = sse([
+    { type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [], usage: ESTIMATE } },
+    { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: REAL }, { type: 'message_stop' },
+  ]);
+  const responses = sse([
+    { type: 'response.created', response: { id: 'r', status: 'in_progress', output: [], usage: ESTIMATE } },
+    { type: 'response.completed', response: { id: 'r', status: 'completed', output: [], usage: REAL } },
+  ]);
+
+  it.each([
+    ['a chat answer', '/v1/chat/completions', [chatAnswer], 3300],
+    ['a Messages answer', '/v1/messages', [messages], 3300],
+    ['a Responses answer', '/v1/responses', [responses], 3300],
+    ['an agent answer of two calls', '/v1/chat/completions', [toolRound, chatAnswer], 6600],
+  ] as const)('is what the seller bills: %s', async (_name, path, bodies, billed) => {
+    let call = 0;
+    const upstream = makeProvider(3, 15, { name: 'upstream', services: ['m'] });
+    upstream.handleRequestStream = async (request, callbacks) => {
+      const response = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(Buffer.from(bodies[call++]!)) };
+      callbacks.onResponseStart({ ...response, body: new Uint8Array(0) });
+      for (let at = 0; at < response.body.length; at += 37) callbacks.onResponseChunk({ requestId: request.requestId, data: response.body.slice(at, at + 37), done: false });
+      callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
+      return response;
+    };
+    const provider = bodies.length === 1 ? upstream
+      : new AntAgentProvider(upstream, { name: 'a', persona: 'p', guardrails: [], knowledge: [{ name: 'facts', description: 'Facts', content: '42' }] });
+    const recordSpend = vi.fn();
+    const handler = makeSellerRequestHandler({ providers: [provider], sellerPaymentManager: makeSpmMock({ recordSpend, getReserveMax: () => 1_000_000n }), channelsClient: {} as any, sessionTracker: null, announcer: null, emit: () => false });
+    const frames: Uint8Array[] = [];
+    const { mux } = handler.handleConnection(makeConn(frames), 'b'.repeat(40), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any);
+    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({
+      requestId: 'r1', method: 'POST', path, headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({ model: 'm', stream: true, messages: [{ role: 'user', content: 'q' }], input: 'q' })),
+    }) });
+    const text = Buffer.concat(frames.map((frame) => decodeFrame(frame)!.message)
+      .filter(({ type }) => type === MessageType.HttpResponseChunk || type === MessageType.HttpResponseEnd)
+      .map(({ payload }) => decodeHttpResponseChunk(payload).data)).toString();
+    const shown = [...text.matchAll(/"estimated_cost":([\d.e-]+)/g)].map((match) => Number(match[1]));
+    expect(recordSpend.mock.calls).toEqual([['session-1', BigInt(billed)]]);
+    expect(shown.at(-1)).toBe(billed / 1e6);
+    // While only the estimate was there, the price is the estimate's.
+    expect(shown[0]).toBe((50_000 * 3 + 15) / 1e6);
+  });
+});
 
 it('does not charge a native video on acceptance or JSON status, preserves buyer ownership, and serves follow-ups without budget', async () => {
   const provider = makeProvider(0, 0, {

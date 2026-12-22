@@ -1,4 +1,5 @@
 import { extractUsage, type TokenUsage } from '@antseed/api-adapter';
+import { UsageTally } from '@antseed/buyer-core/response-usage';
 
 /**
  * A response body's cost is the seller's own: whatever an upstream API says
@@ -99,6 +100,9 @@ export class ExposedSseStream {
   // leaves partial bytes in the decoder until the next chunk.
   private readonly _decoder = new TextDecoder();
   private readonly _totals: TokenUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
+  /** The usage as the seller bills it, which prices the events once one was an upstream's estimate: a real report replaces it. */
+  private readonly _billed = new UsageTally();
+  private _hasEstimate = false;
 
   constructor(private readonly _cost?: SellerCost) {}
 
@@ -170,13 +174,16 @@ export class ExposedSseStream {
   }
 
   private _rewrite(parsed: unknown): boolean {
-    if (parsed && typeof parsed === 'object' && usageObjects(parsed as Record<string, unknown>).length > 0) {
+    const reports = parsed && typeof parsed === 'object' ? usageObjects(parsed as Record<string, unknown>) : [];
+    if (reports.length > 0) {
+      this._billed.add(parsed);
+      this._hasEstimate ||= reports.some((report) => report['estimated'] === true);
       const usage = extractUsage(parsed as Record<string, unknown>);
       for (const key of Object.keys(this._totals) as (keyof TokenUsage)[]) {
         this._totals[key] = Math.max(this._totals[key], usage[key]);
       }
     }
-    return rewrite(parsed, this._cost, { ...this._totals });
+    return rewrite(parsed, this._cost, this._hasEstimate ? this._billed.usage : { ...this._totals });
   }
 }
 

@@ -29,9 +29,12 @@ const inLf = (text: string): string => text.replace(/\r(?!\n)/g, '\n');
 const fields = (event: string, name: 'data' | 'event'): string[] =>
   [...event.matchAll(/^(data|event):([^\r\n]*)/gm)].filter((line) => line[1] === name).map((line) => line[2]!.trim());
 
-/** An SSE event's payload. One that names no type has the type its event is named. */
+/** A line of an event's data, other than a `[DONE]`. */
+const DATA_LINE = /^data:(?! *\[DONE\])[^\r\n]*(\r\n|\r|\n)/gm;
+
+/** An SSE event's payload, without a `[DONE]` next to it. One that names no type has the type its event is named. */
 const payloadOf = (event: string): Json | undefined => {
-  const payload = parseObject(fields(event, 'data').join('\n'));
+  const payload = parseObject(fields(event, 'data').filter((line) => line !== '[DONE]').join('\n'));
   return payload && { type: fields(event, 'event').pop(), ...payload };
 };
 
@@ -74,8 +77,8 @@ function completedCall(statusCode: number, text: string, format: RequestFormat):
   for (const event of events) {
     const lines = fields(event, 'data');
     const payload = payloadOf(event);
-    // A failure or a usage report also counts in a single line or next to a `[DONE]`, as the shared usage reader reads them.
-    const parts = payload ? [payload] : [lines.filter((line) => line !== '[DONE]').join('\n'), ...lines].map(parseObject);
+    // A failure or a usage report also counts in a single line, as the shared usage reader reads them.
+    const parts = payload ? [payload] : lines.map(parseObject);
     if (parts.some(isFailure) || fields(event, 'event').some((type) => isFailure({ type }))) return undefined;
     if (payload) payloads.push(payload);
     isMetered ||= parts.some(reportsTokens);
@@ -222,8 +225,8 @@ export class AnswerEnd {
         holder.usage = usageOf(total, this._format, holder.usage);
         // One data line takes the place of the event's data lines. Its other lines stay.
         const event = decoder.decode(each.chunk.data);
-        const first = event.search(/^data:/m);
-        this._sendTotal(event.replace(/^data:[^\r\n]*(\r\n|\r|\n)/gm, (_line, eol: string, at: number) => (at === first ? `data: ${JSON.stringify(each.payload)}${eol}` : '')));
+        const first = event.search(DATA_LINE);
+        this._sendTotal(event.replace(DATA_LINE, (_line, eol: string, at: number) => (at === first ? `data: ${JSON.stringify(each.payload)}${eol}` : '')));
       } else this._send(each.chunk);
     }
   }

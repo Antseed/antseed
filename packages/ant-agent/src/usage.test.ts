@@ -343,6 +343,15 @@ describe('agent loop usage of a complete answer', () => {
     expect(ends).toBe(1);
   });
 
+  it('a last usage report that shares its event with [DONE] gets the total, and [DONE] stays', async () => {
+    for (const [from, to] of [['}\n\ndata: [DONE]', '}\ndata: [DONE]'], [/(data: [^\n]*)\n\ndata: \[DONE\]/, 'data: [DONE]\n$1']] as const) {
+      const { received, text, ends } = await stream(scriptedProvider([chatSse(false, CHAT), chatSse(true, CHAT).replace(from, to)]), 'chat');
+      expect(cost(received, 'chat')).toBe(CHAT_COST);
+      expect(text.split('\n\n').at(-2)!.split('\n').filter((line) => line === 'data: [DONE]')).toHaveLength(1);
+      expect(ends).toBe(1);
+    }
+  });
+
   // The model calls one of the buyer's tools and one of the agent's in its last turn. The loop ends there, and hides
   // the stream from the agent's tool call on, so the end of the answer has to be told apart from it.
   const USAGE = { input_tokens: 1000, output_tokens: 20 };
