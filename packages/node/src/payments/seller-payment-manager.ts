@@ -2872,7 +2872,7 @@ export class SellerPaymentManager {
    * - settleOnly=false (default): calls close() — charges buyer, credits seller, ends channel.
    * - settleOnly=true: calls settle() — charges buyer, credits seller, keeps channel open
    *   for future requests. No cleanup is performed so the session can resume.
-   * - onlyIfIdle: does nothing while a request is being served or the buyer is
+   * - onlyIfIdle: does not close while a request is being served or the buyer is
    *   settling up (_closeMustWait), which means the channel is not idle.
    *   Finishing that request re-arms the idle timers, and the periodic check
    *   closes a channel its buyer left after all.
@@ -2886,7 +2886,6 @@ export class SellerPaymentManager {
     }
 
     const channelId = session.sessionId;
-    if (onlyIfIdle && this._closeMustWait(buyerPeerId, channelId)) return;
     const accepted = this._acceptedCumulative.get(channelId) ?? 0n;
     const { amount, metadata, sig } = this._getSettleParams(channelId);
 
@@ -2903,6 +2902,7 @@ export class SellerPaymentManager {
       await this._settleIdleChannel(channelId);
       return;
     }
+    if (onlyIfIdle && this._closeMustWait(buyerPeerId, channelId)) return;
 
     const retries = this._closeRetryCount.get(channelId) ?? 0;
     if (retries >= SellerPaymentManager.MAX_CLOSE_RETRIES) {

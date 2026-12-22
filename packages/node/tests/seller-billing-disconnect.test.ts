@@ -524,11 +524,16 @@ describe.each<AnswerKind>(['buffered', 'streamed'])('seller billing across a dis
     expect(h.close().mock.calls[0]![2]).toBe(COST);
   });
 
-  it('does not let the idle timer close while a closing buyer is asked for its signature, and closes at a later check', async () => {
+  it.each([
+    ['the signed amount', COST],
+    ['zero when nothing was signed', 0n],
+  ])('does not let the idle timer close while a closing buyer is asked for its signature, and closes at a later check at %s', async (_, signed) => {
     const h = await setup(kind);
     await h.openChannel(CHANNEL_A);
-    await h.serve('paid');
-    await h.sign(CHANNEL_A, COST);
+    if (signed > 0n) {
+      await h.serve('paid');
+      await h.sign(CHANNEL_A, signed);
+    }
     await h.serve('unsigned');
     h.needAuths.mockClear();
 
@@ -544,7 +549,7 @@ describe.each<AnswerKind>(['buffered', 'streamed'])('seller billing across a dis
       // The timer is spent: the periodic check closes the channel.
       vi.setSystemTime(Date.now() + 12 * 3_600_000);
       await h.manager.checkTimeouts();
-      expect(h.close().mock.calls.map((call) => call[2])).toEqual([COST]);
+      expect(h.close().mock.calls.map((call) => call[2])).toEqual([signed]);
     } finally {
       vi.useRealTimers();
     }
