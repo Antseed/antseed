@@ -6,7 +6,7 @@ import { afterEach, describe, it } from 'node:test'
 import { Wallet } from 'ethers'
 import { exportJWK, generateKeyPair, SignJWT, createLocalJWKSet, type JWK } from 'jose'
 import { GatewayStore } from '../store.js'
-import { sha256Hex } from './db.js'
+import { AuthDb, sha256Hex } from './db.js'
 import { SoftwarePasskey, startHarness, type Harness } from './test-helpers.js'
 
 let harness: Harness | null = null
@@ -73,9 +73,7 @@ describe('console auth against the real GatewayStore', () => {
     cli.close()
     // A sign-up from the old link whose ticket was written just after the replacement (the request checked the
     // old invite first): it stays bound to the old invite, so it cannot use the new one.
-    const late = 'late-sign-up-ticket'
-    store.database.prepare('INSERT INTO auth_enrollments (token_hash, member_id, invite_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?)')
-      .run(sha256Hex(late), first.invite.memberId, sha256Hex(first.token), harness.clock.now, harness.clock.now + 600_000)
+    const late = new AuthDb(store.database, () => harness!.clock.now).createEnrollment(first.invite.memberId, sha256Hex(first.token))
 
     const wallet = Wallet.createRandom()
     const signUp = async (enrollment: string) => {
@@ -97,6 +95,37 @@ describe('console auth against the real GatewayStore', () => {
     const joined = store.getMember(first.invite.memberId)!
     assert.equal(joined.status, 'active')
     assert.notEqual(joined.joinedAt, null)
+  })
+
+  it('a ticket from an invite adds no sign-in method once that invite is used or cancelled', async () => {
+    harness = await startHarness({ makeStore: realStore() })
+    const store = harness.store as unknown as GatewayStore
+    const browser = harness.browser()
+    const signUp = async (enrollment: string) => {
+      const wallet = Wallet.createRandom()
+      const message = (await browser.request('POST', '/auth/wallet/nonce', { address: wallet.address })).body.message
+      return browser.request('POST', '/auth/wallet/verify', { message, signature: await wallet.signMessage(message), enrollment })
+    }
+    const credentials = (memberId: string) => store.database.prepare('SELECT COUNT(*) AS n FROM auth_credentials WHERE member_id = ?').get(memberId) as { n: number }
+
+    // Two tickets from one link: the first uses the invite, the second then finds it used.
+    const used = store.createInvite({ label: 'Ola', email: null, orgRole: 'member', workspaces: [], expiresAt: harness.clock.now + 3_600_000, createdBy: null })
+    const first = (await browser.request('POST', '/auth/invite', { token: used.token })).body.enrollment
+    const second = (await browser.request('POST', '/auth/invite', { token: used.token })).body.enrollment
+    assert.equal((await signUp(first)).status, 200)
+    const late = await signUp(second)
+    assert.equal(late.status, 400, JSON.stringify(late.body))
+    assert.equal(late.body.error.code, 'invite_expired')
+    assert.equal(credentials(used.invite.memberId).n, 1)
+
+    // Disabled, then the invite cancelled: the member stays, and the ticket adds nothing.
+    const cancelled = store.createInvite({ label: 'Pia', email: null, orgRole: 'member', workspaces: [], expiresAt: harness.clock.now + 3_600_000, createdBy: null })
+    const ticket = (await browser.request('POST', '/auth/invite', { token: cancelled.token })).body.enrollment
+    store.setMemberStatus(cancelled.invite.memberId, 'disabled')
+    store.deleteInvite(cancelled.invite.id)
+    const refused = await signUp(ticket)
+    assert.equal(refused.status, 400, JSON.stringify(refused.body))
+    assert.equal(credentials(cancelled.invite.memberId).n, 0)
   })
 
   it('says why an invite or API key did not work', async () => {

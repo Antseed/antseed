@@ -294,7 +294,8 @@ export function createConsoleAuth(deps: AuthDeps, options: ConsoleAuthOptions = 
       const member = store.getMember(enrolled.memberId)
       if (!member) return { error: 'invalid_enrollment' }
       if (member.status === 'disabled') return { error: 'disabled' }
-      if (member.status === 'invited') {
+      // A ticket from an invite link counts only while that invite is live, whatever the member's status.
+      if (enrolled.inviteHash !== null || member.status === 'invited') {
         const activated = activateWithInvite(member.id, req, enrolled.inviteHash)
         return activated ? bind(activated) : { error: 'not_invited' }
       }
@@ -329,9 +330,9 @@ export function createConsoleAuth(deps: AuthDeps, options: ConsoleAuthOptions = 
   function activateWithInvite(memberId: string, req: http.IncomingMessage | null, inviteHash: string | null = null): AuthMember | null {
     const now = deps.now()
     const hash = inviteHash ?? store.liveInviteHash(memberId, now)
-    const found = hash ? store.consumeInvite(hash, now) : null
-    const member = found?.id === memberId ? found : null
-    if (member && req) recordAudit(req, { kind: 'member', id: member.id, label: member.label }, 'auth.invite_accept')
+    const member = hash ? store.consumeInvite(hash, now) : null
+    if (member?.id !== memberId) return null
+    if (req) recordAudit(req, { kind: 'member', id: member.id, label: member.label }, 'auth.invite_accept')
     return member
   }
 
@@ -485,18 +486,20 @@ export function createConsoleAuth(deps: AuthDeps, options: ConsoleAuthOptions = 
 
   /**
    * Registers a sign-in method through an enrollment and uses the enrollment
-   * up. An invited member's invite is consumed in the same transaction, so a
-   * sign-up that fails before this point leaves the invite link usable.
+   * up. A ticket from an invite link consumes that invite in the same
+   * transaction, so a sign-up that fails before this point leaves the link
+   * usable, and one whose invite is used, replaced or cancelled adds nothing.
    */
   function enrollCredential(req: http.IncomingMessage, enrollment: string, credential: NewCredential): { member: AuthMember; credential: CredentialRow } {
     return db.transaction(() => {
+      const expired = () => new ConsoleError(400, 'invalid_enrollment', 'This sign-up link has expired. Ask for a new one.')
       const enrolled = db.consumeEnrollment(enrollment)
-      let member = enrolled ? store.getMember(enrolled.memberId) : null
-      if (!enrolled || !member) throw new ConsoleError(400, 'invalid_enrollment', 'This sign-up link has expired. Ask for a new one.')
-      if (member.status === 'invited') {
-        member = activateWithInvite(member.id, req, enrolled.inviteHash)
-        if (!member) throw new ConsoleError(400, 'invite_expired', 'This invite link has expired. Ask for a new one.')
-      }
+      if (!enrolled) throw expired()
+      const current = store.getMember(enrolled.memberId)
+      if (!current) throw expired()
+      const fromInvite = enrolled.inviteHash !== null || current.status === 'invited'
+      const member = fromInvite ? activateWithInvite(current.id, req, enrolled.inviteHash) : current
+      if (!member) throw new ConsoleError(400, 'invite_expired', 'This invite link has expired. Ask for a new one.')
       return { member, credential: addCredential(req, member, credential, 'enrollment') }
     })
   }
