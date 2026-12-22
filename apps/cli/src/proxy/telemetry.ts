@@ -1,4 +1,5 @@
-import { computeCostUsdc, isExposedResponseHeader, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
+import { computeUsageCostUsdc, isExposedResponseHeader, selectPricingLevel, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse, type TokenPricingUsdPerMillion } from '@antseed/node'
+import { advertisedTokenPricing } from './offer-pricing.js'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
 import { extractRequestedService } from './request-utils.js'
@@ -18,6 +19,8 @@ export type TokenUsageSummary = {
   freshInputTokens: number
   /** Input tokens served from the provider's prompt cache. */
   cachedInputTokens: number
+  /** The part of `freshInputTokens` written to the provider's prompt cache; absent when none was. */
+  cacheWriteInputTokens?: number
   outputTokens: number
   totalTokens: number
   source: 'usage' | 'estimated'
@@ -86,28 +89,12 @@ function setUnitPricedHeader(headers: Record<string, string>, peer: PeerInfo, pr
   headers['x-antseed-unit-priced'] = priced ? '1' : '0'
 }
 
-function resolvePeerPricing(peer: PeerInfo, provider: string, service: string | null): ResolvedPricing {
-  const providerPricing = peer.providerPricing?.[provider]
-  if (providerPricing) {
-    const servicePricing = service ? providerPricing.services?.[service] : undefined
-    if (servicePricing) {
-      return {
-        inputUsdPerMillion: toFiniteNumberOrNull(servicePricing.inputUsdPerMillion),
-        outputUsdPerMillion: toFiniteNumberOrNull(servicePricing.outputUsdPerMillion),
-        cachedInputUsdPerMillion: toFiniteNumberOrNull(servicePricing.cachedInputUsdPerMillion),
-      }
-    }
-    return {
-      inputUsdPerMillion: toFiniteNumberOrNull(providerPricing.defaults.inputUsdPerMillion),
-      outputUsdPerMillion: toFiniteNumberOrNull(providerPricing.defaults.outputUsdPerMillion),
-      cachedInputUsdPerMillion: toFiniteNumberOrNull(providerPricing.defaults.cachedInputUsdPerMillion),
-    }
-  }
-
+/** Price headers: the given prices, or null for what the seller advertises no usable value of. */
+function resolvedPricing(pricing: TokenPricingUsdPerMillion | null): ResolvedPricing {
   return {
-    inputUsdPerMillion: toFiniteNumberOrNull(peer.defaultInputUsdPerMillion),
-    outputUsdPerMillion: toFiniteNumberOrNull(peer.defaultOutputUsdPerMillion),
-    cachedInputUsdPerMillion: toFiniteNumberOrNull(peer.defaultCachedInputUsdPerMillion),
+    inputUsdPerMillion: toFiniteNumberOrNull(pricing?.inputUsdPerMillion),
+    outputUsdPerMillion: toFiniteNumberOrNull(pricing?.outputUsdPerMillion),
+    cachedInputUsdPerMillion: toFiniteNumberOrNull(pricing?.cachedInputUsdPerMillion),
   }
 }
 
@@ -122,30 +109,22 @@ export function computeResponseTelemetry(
 ): ResponseTelemetry {
   const provider = pickProviderForPeer(selectedPeer, request)
   const service = extractRequestedService(request)
-  const pricing = resolvePeerPricing(selectedPeer, provider, service)
+  const advertised = advertisedTokenPricing(selectedPeer, provider, service)
   // The seller bills the same figure from the same bytes.
   const { usage: billed, estimated } = usageForBilling(request.body, response)
   const totalTokens = billed.inputTokens + billed.outputTokens
+  // The prices this request is billed at: those of its context tier, when it reaches one.
+  const pricing = resolvedPricing(advertised && selectPricingLevel(advertised, billed.inputTokens))
   const usage: TokenUsageSummary = { ...billed, totalTokens, source: estimated || totalTokens === 0 ? 'estimated' : 'usage' }
 
   let estimatedCostUsd: number | null = null
   if (response.statusCode >= 400 || coveredByFreeAllowance(response.headers)) {
     // Nothing is signed for an error reply, nor charged for one the seller's free allowance covered.
     estimatedCostUsd = 0
-  } else if (
-    pricing.inputUsdPerMillion !== null &&
-    pricing.outputUsdPerMillion !== null &&
-    Number.isFinite(pricing.inputUsdPerMillion) &&
-    Number.isFinite(pricing.outputUsdPerMillion)
-  ) {
+  } else if (advertised && pricing.inputUsdPerMillion !== null && pricing.outputUsdPerMillion !== null) {
     // Priced and rounded to base units as the buyer signs: a seller that advertises
     // no cached rate charges cache hits as fresh input.
-    const prices = {
-      inputUsdPerMillion: pricing.inputUsdPerMillion,
-      outputUsdPerMillion: pricing.outputUsdPerMillion,
-      ...(pricing.cachedInputUsdPerMillion !== null ? { cachedInputUsdPerMillion: pricing.cachedInputUsdPerMillion } : {}),
-    }
-    estimatedCostUsd = Number(computeCostUsdc(usage.freshInputTokens, usage.outputTokens, prices, usage.cachedInputTokens)) / 1_000_000
+    estimatedCostUsd = Number(computeUsageCostUsdc(billed, advertised)) / 1_000_000
   }
 
   return {
@@ -236,7 +215,7 @@ export function attachStreamingAntseedHeaders(
   const service = extractRequestedService(request)
   if (service) headers['x-antseed-service'] = service
   const provider = pickProviderForPeer(selectedPeer, request)
-  setPricingHeaders(headers, resolvePeerPricing(selectedPeer, provider, service))
+  setPricingHeaders(headers, resolvedPricing(advertisedTokenPricing(selectedPeer, provider, service)))
   setUnitPricedHeader(headers, selectedPeer, provider, service)
   return headers
 }

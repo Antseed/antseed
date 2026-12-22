@@ -237,3 +237,17 @@ test('local network opt-in keys can be set and reset via config set', async () =
   }
 });
 
+test('config seller set can price a service\'s cache writes and context tiers, and refuses them on provider defaults', async () => {
+  const path = writeSellerConfig();
+  const pricing = 'seller.providers.inference.services.kimi-k2.6.pricing';
+  const contextTiers = [{ aboveInputTokens: 200000, inputUsdPerMillion: 1.2, outputUsdPerMillion: 5 }];
+  await set(path, `${pricing}.cacheWriteUsdPerMillion`, '0.75');
+  await set(path, `${pricing}.contextTiers`, JSON.stringify(contextTiers));
+  // A later price edit keeps them.
+  await set(path, `${pricing}.outputUsdPerMillion`, '3');
+  const expected = { inputUsdPerMillion: 0.6, outputUsdPerMillion: 3, cacheWriteUsdPerMillion: 0.75, contextTiers };
+  assert.deepEqual(readServices(path)['kimi-k2.6']!['pricing'], expected);
+  await assert.rejects(set(path, `${pricing}.contextTiers`, JSON.stringify([...contextTiers, ...contextTiers])), /contextTiers\[1\]\.aboveInputTokens must be a whole number above 200000/);
+  await assert.rejects(set(path, 'seller.providers.inference.defaults.cacheWriteUsdPerMillion', '1'), /"cacheWriteUsdPerMillion" is not a field/);
+  assert.deepEqual(readServices(path)['kimi-k2.6']!['pricing'], expected);
+});

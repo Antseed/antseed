@@ -1779,3 +1779,19 @@ test('an edit is refused when it leaves a service of a unit-priced plugin withou
     if (previous !== undefined) process.env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'] = previous;
   }
 });
+
+test('loadConfig keeps a service\'s cache-write price and context tiers, and refuses them where only flat prices belong', async () => {
+  const flat = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 };
+  const extended = { ...flat, cacheWriteUsdPerMillion: 3.75, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 22.5 }] };
+  const load = async (config: object) => {
+    let loaded: Awaited<ReturnType<typeof loadConfig>> | undefined;
+    await withTempConfig(JSON.stringify(config), async (configPath) => { loaded = await loadConfig(configPath); });
+    return loaded!;
+  };
+  const seller = (provider: object) => ({ seller: { providers: { openai: { plugin: 'openai', services: {}, ...provider } } } });
+  const loaded = await load(seller({ services: { 'example-model': { pricing: extended } } }));
+  assert.deepEqual(loaded.seller.providers['openai']!.services['example-model']!.pricing, extended);
+  await assert.rejects(load(seller({ defaults: extended })), /seller\.providers\.openai\.defaults can't have cacheWriteUsdPerMillion or contextTiers/);
+  await assert.rejects(load({ buyer: { maxPricing: { defaults: extended } } }), /buyer\.maxPricing\.defaults can't have cacheWriteUsdPerMillion or contextTiers/);
+  await assert.rejects(load(seller({ services: { 'example-model': { pricing: { ...extended, contextTiers: 'none' } } } })), /contextTiers must be a list of 1 to 4 tiers/);
+});

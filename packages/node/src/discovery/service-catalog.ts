@@ -1,7 +1,7 @@
 import { CODING_ONLY_SUFFIX_RE, canonicalModelKey } from '../model-identity.js';
 import { parseVerifierCapabilities } from './verifier-capabilities.js';
 import { AUDIO_SPEECH_PROTOCOLS, NATIVE_VIDEO_PROTOCOLS, isAudioSpeechProtocol, isNativeVideoProtocol, isRoutingProtocol, type AudioSpeechProtocol, type NativeVideoProtocol } from '@antseed/protocol/service-api';
-import { isServiceHealthFailing, providerServiceHealthFor, providerServicePerformanceFor, type ServiceCapabilities, type ServiceHealth, type ServicePerformance } from '@antseed/protocol/peer-metadata';
+import { isServiceHealthFailing, providerServiceHealthFor, providerServicePerformanceFor, type ServiceCapabilities, type ServiceHealth, type ServicePerformance, type ServiceTokenPricing } from '@antseed/protocol/peer-metadata';
 import type { ProviderServiceHealthMatrixEntry, ProviderServicePerformanceMatrixEntry } from '@antseed/protocol/peer-pricing';
 import { componentMatchesAttributes } from '@antseed/protocol/billing';
 
@@ -44,10 +44,7 @@ export type NetworkServiceCatalogPeer = {
       input?: number;
       output?: number;
     };
-    services?: Record<string, {
-      inputUsdPerMillion?: number;
-      outputUsdPerMillion?: number;
-      cachedInputUsdPerMillion?: number;
+    services?: Record<string, Partial<ServiceTokenPricing> & {
       input?: number;
       output?: number;
     }>;
@@ -82,6 +79,10 @@ export type NetworkServiceOffer = {
   inputUsdPerMillion?: number;
   outputUsdPerMillion?: number;
   cachedInputUsdPerMillion?: number;
+  /** Price of input written to the upstream's prompt cache; absent when it bills as input. */
+  cacheWriteUsdPerMillion?: number;
+  /** Prices of long requests: the highest tier the input is above prices every token. */
+  contextTiers?: ServiceTokenPricing['contextTiers'];
   minImageUsdPerImage?: number;
   maxImageUsdPerImage?: number;
   /** The seller's self health check result for this service, when announced. */
@@ -246,7 +247,13 @@ function resolvePricing(peer: NetworkServiceCatalogPeer, provider: string, servi
   const cachedInputUsdPerMillion = servicePricing
     ? servicePricing.cachedInputUsdPerMillion
     : defaults?.cachedInputUsdPerMillion ?? peer.defaultCachedInputUsdPerMillion;
-  return { inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion };
+  return {
+    inputUsdPerMillion,
+    outputUsdPerMillion,
+    cachedInputUsdPerMillion,
+    cacheWriteUsdPerMillion: servicePricing?.cacheWriteUsdPerMillion,
+    contextTiers: servicePricing?.contextTiers,
+  };
 }
 
 function resolveImagePriceRange(peer: NetworkServiceCatalogPeer, provider: string, serviceId: string) {
@@ -316,6 +323,8 @@ export function buildNetworkServiceOffers(
           ...(!unitPriced && pricing.inputUsdPerMillion !== undefined ? { inputUsdPerMillion: pricing.inputUsdPerMillion } : {}),
           ...(!unitPriced && pricing.outputUsdPerMillion !== undefined ? { outputUsdPerMillion: pricing.outputUsdPerMillion } : {}),
           ...(!unitPriced && pricing.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: pricing.cachedInputUsdPerMillion } : {}),
+          ...(!unitPriced && pricing.cacheWriteUsdPerMillion !== undefined ? { cacheWriteUsdPerMillion: pricing.cacheWriteUsdPerMillion } : {}),
+          ...(!unitPriced && pricing.contextTiers !== undefined ? { contextTiers: pricing.contextTiers } : {}),
           ...(unitPriced ? { unitBillingModels: peer.providerServiceUnitBillingModels?.[provider]?.services[serviceId] } : {}),
           ...resolveImagePriceRange(peer, provider, serviceId),
           ...(health ? { health } : {}),

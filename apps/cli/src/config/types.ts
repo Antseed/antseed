@@ -4,6 +4,7 @@ import type {
   SellerFreeTierProgramConfig,
   ServiceApiProtocol,
   ServiceCapabilities,
+  ServiceTokenPricing,
   UnitBillingModelV1,
 } from '@antseed/node';
 import type { ModelRoutingPreferences } from '@antseed/node/model-routing';
@@ -56,9 +57,10 @@ export interface SellerServiceConfig {
   categories?: string[];
   /**
    * Pricing override for this specific service. If absent, the provider's
-   * defaults are used.
+   * defaults are used. Only here can a price have `cacheWriteUsdPerMillion`
+   * and `contextTiers`: provider defaults and buyer caps refuse them.
    */
-  pricing?: TokenPricingUsdPerMillion;
+  pricing?: ServiceTokenPricing;
   /** Model capability hints announced to buyers for this service. */
   capabilities?: ServiceCapabilities;
   /** Per-protocol non-token billing models for this service. */

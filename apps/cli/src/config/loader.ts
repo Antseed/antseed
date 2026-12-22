@@ -5,6 +5,7 @@ import {
   DEFAULT_MODEL_ROUTING_PREFERENCES,
   type ModelRoutingPreferences,
 } from '@antseed/node/model-routing';
+import type { ServiceTokenPricing } from '@antseed/node';
 import type {
   HierarchicalPricingConfig,
   AntseedConfig,
@@ -46,12 +47,21 @@ function clonePricing(pricing: TokenPricingUsdPerMillion): TokenPricingUsdPerMil
   };
 }
 
-function normalizeTokenPricing(value: unknown): TokenPricingUsdPerMillion | null {
+/** The cache-write price and context tiers as written, for validateConfig to check or refuse where they don't belong. */
+function extendedPrices(value: Record<string, unknown>): Pick<ServiceTokenPricing, 'cacheWriteUsdPerMillion' | 'contextTiers'> {
+  return {
+    ...(value['cacheWriteUsdPerMillion'] != null ? { cacheWriteUsdPerMillion: value['cacheWriteUsdPerMillion'] as number } : {}),
+    ...(value['contextTiers'] != null ? { contextTiers: value['contextTiers'] as ServiceTokenPricing['contextTiers'] } : {}),
+  };
+}
+
+function normalizeTokenPricing(value: unknown): ServiceTokenPricing | null {
   if (!isRecord(value)) return null;
   return {
     inputUsdPerMillion: toFiniteOrNaN(value['inputUsdPerMillion']),
     outputUsdPerMillion: toFiniteOrNaN(value['outputUsdPerMillion']),
     ...(value['cachedInputUsdPerMillion'] != null ? { cachedInputUsdPerMillion: toFiniteOrNaN(value['cachedInputUsdPerMillion']) } : {}),
+    ...extendedPrices(value),
   };
 }
 
@@ -74,6 +84,7 @@ function mergeTokenPricing(
       : defaults.cachedInputUsdPerMillion != null
         ? { cachedInputUsdPerMillion: defaults.cachedInputUsdPerMillion }
         : {}),
+    ...extendedPrices(value),
   };
 }
 

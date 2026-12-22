@@ -83,6 +83,7 @@ describe('extractUsage', () => {
       outputTokens: 75,
       freshInputTokens: 200,
       cachedInputTokens: 600,
+      cacheWriteInputTokens: 50,
     });
   });
 
@@ -377,5 +378,20 @@ describe('image/provider fact extraction', () => {
       ],
     });
     expect(facts.outputImages).toBe(2);
+  });
+});
+
+describe('extractUsage and cache writes', () => {
+  const split = { inputTokens: 180, outputTokens: 7, freshInputTokens: 130, cachedInputTokens: 50, cacheWriteInputTokens: 30 };
+
+  it('reads them from every API standard, as part of the fresh input', () => {
+    expect(extractUsage({ usage: { input_tokens: 100, cache_read_input_tokens: 50, cache_creation_input_tokens: 30, output_tokens: 7 } })).toEqual(split);
+    expect(extractUsage({ usage: { prompt_tokens: 180, completion_tokens: 7, prompt_tokens_details: { cached_tokens: 50, cache_write_tokens: 30 } } })).toEqual(split);
+    expect(extractUsage({ usage: { input_tokens: 180, output_tokens: 7, input_tokens_details: { cached_tokens: 50, cache_write_tokens: 30 } } })).toEqual(split);
+  });
+
+  it('never counts more of them than fresh input', () => {
+    const usage = extractUsage({ usage: { prompt_tokens: 100, completion_tokens: 0, prompt_tokens_details: { cached_tokens: 80, cache_write_tokens: 500 } } });
+    expect(usage).toMatchObject({ freshInputTokens: 20, cacheWriteInputTokens: 20 });
   });
 });

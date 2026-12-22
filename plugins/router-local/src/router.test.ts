@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import type { PeerInfo, SerializedHttpRequest } from '@antseed/node';
-import { LocalRouter } from './router.js';
+import { CACHE_WRITE_CAP_INPUT_MULTIPLE as NODE_CACHE_WRITE_CAP_INPUT_MULTIPLE } from '@antseed/node';
+import { CACHE_WRITE_CAP_INPUT_MULTIPLE, LocalRouter } from './router.js';
 
 function makePeer(overrides?: Partial<PeerInfo>): PeerInfo {
   return {
@@ -100,6 +101,23 @@ describe('LocalRouter', () => {
     expect(router.allowsPeerForPolicy(makeRequest('model-x'), peer)).toBe(false);
     expect(router.allowsPeerForPolicy(named('c'), peer)).toBe(true);
     expect(router.allowsPeerForPolicy(named('B'), peer)).toBe(false);
+  });
+
+  it('caps the prices of every context tier, and cache writes at a multiple of the input cap', () => {
+    expect(CACHE_WRITE_CAP_INPUT_MULTIPLE).toBe(NODE_CACHE_WRITE_CAP_INPUT_MULTIPLE);
+    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 20, cachedInputUsdPerMillion: 1 } } });
+    const base = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 };
+    const tier = { aboveInputTokens: 200_000, inputUsdPerMillion: 4, outputUsdPerMillion: 18 };
+    const reason = (pricing: object) => router.explainPolicyRejection(makeRequest('model-x'), makePeer({
+      providerPricing: { anthropic: { defaults: base, services: { 'model-x': { ...base, ...pricing } } } },
+    }));
+    expect(reason({ cacheWriteUsdPerMillion: 10, contextTiers: [tier] })).toBeNull();
+    expect(reason({ cacheWriteUsdPerMillion: 10.5 })).toBe('cache-write price $10.5 over buyer cap $10 (2x the input cap)');
+    expect(reason({ contextTiers: [{ ...tier, inputUsdPerMillion: 6 }] })).toBe('input price $6 over buyer cap $5');
+    expect(reason({ contextTiers: [{ ...tier, outputUsdPerMillion: 25 }] })).toBe('output price $25 over buyer cap $20');
+    // The tier names no cached price, so its cache hits cost its input price.
+    expect(reason({ cachedInputUsdPerMillion: 0.3, contextTiers: [tier] })).toBe('cached input price $4 over buyer cap $1');
+    expect(reason({ cachedInputUsdPerMillion: 0.3, contextTiers: [{ ...tier, cachedInputUsdPerMillion: 0.6 }] })).toBeNull();
   });
 
   it('does not let a healthy chat-only provider stand in for a failing video provider', () => {

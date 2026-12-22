@@ -401,3 +401,43 @@ describe('parseStaticSellers', () => {
 });
 
 const sellerSockets: net.Socket[] = [];
+
+describe('RelayServer /sellers and extended token prices', () => {
+  const MIXED = '11'.repeat(20);
+  const EXTENDED_ONLY = '12'.repeat(20);
+  const FLAT_ONLY = '13'.repeat(20);
+  const flat = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
+  const extended = { inputUsdPerMillion: 3, outputUsdPerMillion: 15, cacheWriteUsdPerMillion: 3.75, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 22.5 }] };
+  const signature = 'ab'.repeat(65);
+  let relay: RelayServer;
+
+  beforeAll(async () => {
+    const cache = new SellerCache({ dht: false, pollIntervalMs: 60_000, staticSellers: [] });
+    for (const [peerId, servicePricing] of [[MIXED, { flat, long: extended }], [EXTENDED_ONLY, { long: extended }], [FLAT_ONLY, { flat }]] as const) {
+      (cache as unknown as { discovered: Map<string, unknown> }).discovered.set(peerId, {
+        peerId, version: 21, region: 'us', timestamp: Date.now(), signature,
+        providers: [{ provider: 'openai', services: Object.keys(servicePricing), defaultPricing: flat, servicePricing, maxConcurrency: 1, currentLoad: 0 }],
+      });
+    }
+    relay = new RelayServer(cache, { port: 0 });
+    await relay.start();
+  });
+
+  afterAll(async () => {
+    await relay.stop();
+  });
+
+  const sellers = async (query: string) => {
+    const response = await fetch(`http://127.0.0.1:${relay.address().port}/sellers${query}`);
+    const { peers } = await response.json() as { peers: Array<{ peerId: string; signature: string; providers: Array<{ services: string[]; servicePricing: Record<string, unknown> }> }> };
+    return peers.map((peer) => [peer.peerId, peer.providers[0]!.servicePricing, peer.signature]);
+  };
+
+  it('leaves such services out for a browser buyer that does not ask for them, without the signature that covered them', async () => {
+    expect(await sellers('')).toEqual([[MIXED, { flat }, ''], [FLAT_ONLY, { flat }, signature]]);
+  });
+
+  it('lists them for one that does', async () => {
+    expect(await sellers('?tokenPricingExt=1')).toEqual([[MIXED, { flat, long: extended }, signature], [EXTENDED_ONLY, { long: extended }, signature], [FLAT_ONLY, { flat }, signature]]);
+  });
+});

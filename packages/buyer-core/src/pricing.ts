@@ -5,14 +5,11 @@ import {
   isFreeUnitBillingModel,
   validateUnitBillingModelV1,
 } from '@antseed/protocol/billing';
+import type { ServiceTokenPricing } from '@antseed/protocol/peer-metadata';
+import { pricingLevels, selectPricingLevel } from '@antseed/protocol/token-pricing';
 
-/** Token pricing for a service (USDC per million tokens). */
-export interface ServicePricing {
-  inputUsdPerMillion: number;
-  outputUsdPerMillion: number;
-  /** Price per million cached input tokens. Defaults to inputUsdPerMillion (no discount) if not set. */
-  cachedInputUsdPerMillion?: number;
-}
+/** Token pricing for a service (USDC per million tokens). A cached-input price that is not set is the input price. */
+export type ServicePricing = ServiceTokenPricing;
 
 export {
   isFreeUnitBillingModel,
@@ -38,13 +35,18 @@ export function announcedPrice(price: number): number {
   return single;
 }
 
-/** `pricing` at its announced prices (announcedPrice). An unset cached-input price stays unset, an explicit zero stays zero. */
+/**
+ * `pricing` at its announced prices (announcedPrice), every context tier included. An unset cached-input or
+ * cache-write price stays unset, an explicit zero stays zero.
+ */
 export function announcedServicePricing<T extends ServicePricing>(pricing: T): T {
   return {
     ...pricing,
     inputUsdPerMillion: announcedPrice(pricing.inputUsdPerMillion),
     outputUsdPerMillion: announcedPrice(pricing.outputUsdPerMillion),
     ...(pricing.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: announcedPrice(pricing.cachedInputUsdPerMillion) } : {}),
+    ...(pricing.cacheWriteUsdPerMillion !== undefined ? { cacheWriteUsdPerMillion: announcedPrice(pricing.cacheWriteUsdPerMillion) } : {}),
+    ...(pricing.contextTiers !== undefined ? { contextTiers: pricing.contextTiers.map((tier) => announcedServicePricing(tier)) } : {}),
   };
 }
 
@@ -82,24 +84,61 @@ export function estimateTokensFromText(text: string): number {
 }
 
 /**
- * Compute USDC cost in base units (6 decimals) from token counts and pricing.
- * freshInputTokens and cachedInputTokens are independent counts (never overlapping),
- * so they are additive — no subtraction needed. This handles both OpenAI (where the
- * extraction layer splits prompt_tokens) and Anthropic (where input_tokens is fresh-only).
+ * What these tokens cost in USD, before rounding to USDC base units: the one
+ * place token prices are applied. Fresh and cached input are independent
+ * counts (never overlapping), and cacheWriteInputTokens is the part of the
+ * fresh ones the upstream wrote to its cache. All input together picks the
+ * context tier, whose prices then apply to every token.
  */
+export function computeCostUsd(
+  freshInputTokens: number,
+  outputTokens: number,
+  pricing: ServicePricing,
+  cachedInputTokens = 0,
+  cacheWriteInputTokens = 0,
+): number {
+  const level = selectPricingLevel(pricing, freshInputTokens + cachedInputTokens);
+  let freshCost = freshInputTokens * level.inputUsdPerMillion;
+  if (level.cacheWriteUsdPerMillion !== undefined && cacheWriteInputTokens > 0) {
+    const writes = Math.min(cacheWriteInputTokens, freshInputTokens);
+    freshCost = (freshInputTokens - writes) * level.inputUsdPerMillion + writes * level.cacheWriteUsdPerMillion;
+  }
+  const cachedCost = cachedInputTokens * (level.cachedInputUsdPerMillion ?? level.inputUsdPerMillion);
+  const outputCost = outputTokens * level.outputUsdPerMillion;
+  return (freshCost + cachedCost + outputCost) / 1_000_000;
+}
+
+/** computeCostUsd in USDC base units (6 decimals): what a request is billed. */
 export function computeCostUsdc(
   freshInputTokens: number,
   outputTokens: number,
   pricing: ServicePricing,
   cachedInputTokens = 0,
+  cacheWriteInputTokens = 0,
 ): bigint {
-  const cachedPrice = pricing.cachedInputUsdPerMillion ?? pricing.inputUsdPerMillion;
-  const freshCost = freshInputTokens * pricing.inputUsdPerMillion;
-  const cachedCost = cachedInputTokens * cachedPrice;
-  const outputCost = outputTokens * pricing.outputUsdPerMillion;
-  const costUsd = (freshCost + cachedCost + outputCost) / 1_000_000;
-  const costBaseUnits = Math.max(0, Math.round(costUsd * 1_000_000));
-  return BigInt(costBaseUnits);
+  const costUsd = computeCostUsd(freshInputTokens, outputTokens, pricing, cachedInputTokens, cacheWriteInputTokens);
+  return BigInt(Math.max(0, Math.round(costUsd * 1_000_000)));
+}
+
+/** An estimated prompt can come out this many times larger once the upstream counts it. */
+const PROMPT_ESTIMATE_TIER_MARGIN = 2;
+
+/**
+ * The most a request can cost when only its prompt estimate and its largest
+ * output are known: all input at the dearest of the input, cached and
+ * cache-write prices, at the dearest level that much input could reach.
+ */
+export function computeMaxCostUsdc(inputTokens: number, outputTokens: number, pricing: ServicePricing): bigint {
+  const tiers = pricing.contextTiers?.filter((tier) => inputTokens * PROMPT_ESTIMATE_TIER_MARGIN > tier.aboveInputTokens);
+  let most = 0n;
+  for (const level of pricingLevels({ ...pricing, contextTiers: tiers })) {
+    const cost = computeCostUsdc(inputTokens, outputTokens, {
+      inputUsdPerMillion: Math.max(level.inputUsdPerMillion, level.cachedInputUsdPerMillion ?? 0, level.cacheWriteUsdPerMillion ?? 0),
+      outputUsdPerMillion: level.outputUsdPerMillion,
+    });
+    if (cost > most) most = cost;
+  }
+  return most;
 }
 
 /** Token counts as `parseResponseUsage` reads them: the input count includes its cached tokens. */
@@ -109,11 +148,13 @@ export interface UsageCounts {
   outputTokens: bigint | number;
   /** The input beyond the cache hits; when absent, the input count less the cached one. */
   freshInputTokens?: bigint | number;
+  /** The part of the fresh input written to the upstream's cache; absent when none was reported. */
+  cacheWriteInputTokens?: bigint | number;
 }
 
 /**
- * USDC cost of token usage as `parseResponseUsage` (`UsageTally`) reads it, cached input at the
- * service's cached price: what a seller bills, what a buyer verifies and attributes, and what a colony
+ * USDC cost of token usage as `parseResponseUsage` (`UsageTally`) reads it, cached input and
+ * cache writes at the service's prices for them: what a seller bills, what a buyer verifies and attributes, and what a colony
  * worker records as owed, so all of them agree on what an answer costs. Those counts always have
  * fresh = input − cached, so a worker's counts, which carry no fresh figure, price the same.
  */
@@ -121,7 +162,7 @@ export function computeUsageCostUsdc(usage: UsageCounts, pricing: ServicePricing
   const input = BigInt(usage.inputTokens);
   const cached = BigInt(usage.cachedInputTokens);
   const fresh = usage.freshInputTokens !== undefined ? BigInt(usage.freshInputTokens) : input > cached ? input - cached : 0n;
-  return computeCostUsdc(Number(fresh), Number(usage.outputTokens), pricing, Number(cached));
+  return computeCostUsdc(Number(fresh), Number(usage.outputTokens), pricing, Number(cached), Number(usage.cacheWriteInputTokens ?? 0));
 }
 
 /**

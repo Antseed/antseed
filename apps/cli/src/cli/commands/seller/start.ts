@@ -25,6 +25,7 @@ import {
   DEFAULT_MIN_GAS_BALANCE_WEI,
   SellerFreeTierLimiter,
   formatEther,
+  hasExtendedTokenPricing,
   isPricedProviderService,
   type Provider,
   type Prover,
@@ -587,6 +588,24 @@ export function getImageEditUnitBillingWarning(
   return `Provider "${providerName}" has imageEditModel configured for service(s): ${unpricedEditServices.join(', ')} without openai-images unit billing. Configure a shared output_images price for generation and edits.`
 }
 
+/**
+ * Puts the configured cache-write prices and context tiers on the provider: the plugin builds its
+ * prices from the environment, and the parser it ships with keeps only the three flat prices.
+ */
+export function applyExtendedPricing(provider: Pick<Provider, 'name' | 'pricing'>, providerConfig: SellerProviderConfig): void {
+  for (const [serviceId, { pricing }] of Object.entries(providerConfig.services)) {
+    if (!hasExtendedTokenPricing(pricing)) continue
+    const service = provider.pricing.services?.[serviceId]
+    if (!service) throw new Error(`Its plugin does not price "${serviceId}" on its own, so it can't bill the configured cache-write price or context tiers`)
+    const { cacheWriteUsdPerMillion, contextTiers } = pricing!
+    provider.pricing.services![serviceId] = {
+      ...service,
+      ...(cacheWriteUsdPerMillion !== undefined ? { cacheWriteUsdPerMillion } : {}),
+      ...(contextTiers !== undefined ? { contextTiers } : {}),
+    }
+  }
+}
+
 export function mergeSellerRuntimeEnv(
   baseConfig: Record<string, string>,
   runtimeEnv: Record<string, string>,
@@ -738,6 +757,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
             ANTSEED_DATA_DIR: globalOpts.dataDir,
           }
           const provider = await plugin.createProvider(pluginConfig)
+          applyExtendedPricing(provider, providerCfg)
           let ready = true
           if (provider.init) {
             spinner.text = `Validating credentials for "${providerName}"...`

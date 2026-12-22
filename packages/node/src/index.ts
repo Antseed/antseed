@@ -209,6 +209,8 @@ export {
   REFERENCE_VIDEO_PRICING_METADATA_VERSION,
   INPUT_IMAGE_PRICING_METADATA_VERSION,
   speechVoiceProblem,
+  type ContextPricingTier,
+  type ServiceTokenPricing,
   type PeerMetadata,
   type PeerVerifications,
   type ProviderAnnouncement,
@@ -285,11 +287,19 @@ export {
   announcedPrice,
   announcedServicePricing,
   computeCostUsdc,
+  computeUsageCostUsdc,
   estimateTokensFromBytes,
   estimateTokensFromBytesSampled,
   estimateTokensFromText,
   type ServicePricing,
 } from './payments/pricing.js';
+export {
+  CACHE_WRITE_CAP_INPUT_MULTIPLE,
+  extendedTokenPricingProblems,
+  hasExtendedTokenPricing,
+  pricingLevels,
+  selectPricingLevel,
+} from '@antseed/protocol/token-pricing';
 export { DepositsClient, type DepositsClientConfig, type BuyerBalanceInfo } from './payments/evm/deposits-client.js';
 export {
   DepositRelayClient,

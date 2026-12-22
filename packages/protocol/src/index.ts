@@ -15,6 +15,7 @@ export * from './billing.js';
 export * from './capability.js';
 export * from './peer-metadata.js';
 export * from './peer-pricing.js';
+export * from './token-pricing.js';
 export * from './connection-state.js';
 export * from './worker-attribution.js';
 export * from './colony-pool.js';

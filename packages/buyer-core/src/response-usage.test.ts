@@ -57,3 +57,19 @@ describe('parseResponseUsage on a stream that reports usage more than once', () 
     expect(parseResponseUsage(body)).toEqual({ inputTokens: 2_000, freshInputTokens: 2_000, cachedInputTokens: 0, outputTokens: 9 });
   });
 });
+
+describe('parseResponseUsage and cache writes', () => {
+  const encode = (events: unknown[]) => new TextEncoder().encode(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''));
+  const start = { type: 'message_start', message: { usage: { input_tokens: 100, cache_read_input_tokens: 50, cache_creation_input_tokens: 30, output_tokens: 1 } } };
+
+  it('reads a streamed cache write as part of the fresh input', () => {
+    expect(parseResponseUsage(encode([start, { type: 'message_delta', usage: { output_tokens: 10 } }])))
+      .toEqual({ inputTokens: 180, freshInputTokens: 130, cachedInputTokens: 50, cacheWriteInputTokens: 30, outputTokens: 10 });
+  });
+
+  it('takes it from the report the input comes from', () => {
+    const larger = { type: 'message_delta', usage: { input_tokens: 10, cache_read_input_tokens: 200, output_tokens: 10 } };
+    expect(parseResponseUsage(encode([start, larger])))
+      .toEqual({ inputTokens: 210, freshInputTokens: 10, cachedInputTokens: 200, outputTokens: 10 });
+  });
+});

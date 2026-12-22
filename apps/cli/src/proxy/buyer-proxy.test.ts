@@ -2038,7 +2038,7 @@ function makeBuyerProxyWithPeers(
   now?: () => number,
   routingPreferences?: ModelRoutingPreferences,
   modelRoutingClient?: ModelRoutingClientApi,
-  options: Pick<BuyerProxyConfig, 'referencePrices' | 'maxVideoDownloadBytes' | 'telemetry'> = {},
+  options: Pick<BuyerProxyConfig, 'referencePrices' | 'maxVideoDownloadBytes' | 'telemetry' | 'maxPricing'> = {},
 ): BuyerProxy {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
@@ -10303,4 +10303,37 @@ test('disconnect after an empty native stream start frame does not retry another
   assert.equal(attempts.length, 1)
   assert.equal(attempts[0]!['outcome'], 'failed')
   assert.equal(attempts[0]!['failure_reason'], 'seller_dropped_before_output')
+})
+
+test('the proxy enforces buyer.maxPricing on context tiers and cache writes itself, under a router that knows only base prices', async () => {
+  const base = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+  const dearTier = { ...base, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 900, outputUsdPerMillion: 900 }] }
+  const seller = (id: string, provider: string, services: Record<string, object>): PeerInfo => {
+    const peer = makePeer(id, [provider])
+    peer.reputationScore = 90
+    peer.providerPricing = { [provider]: { defaults: base, services } } as PeerInfo['providerPricing']
+    peer.providerServiceApiProtocols = { [provider]: { services: Object.fromEntries(Object.keys(services).map((service) => [service, ['openai-chat-completions']])) } } as PeerInfo['providerServiceApiProtocols']
+    return peer
+  }
+  const tier = seller('a', 'openai', { 'kimi-k3': dearTier })
+  const write = seller('b', 'openai', { 'kimi-k3': { ...base, cacheWriteUsdPerMillion: 10.5 } })
+  const mixedCase = seller('c', 'OpenAI', { 'kimi-k3': dearTier })
+  // Within the caps, beside another service of the same seller that is not.
+  const within = seller('d', 'openai', { 'kimi-k3': { ...base, cacheWriteUsdPerMillion: 10 }, 'glm-5.3': dearTier })
+  const peers = [tier, write, mixedCase, within]
+  const baseOnlyRouter = { allowsPeerForPricing: () => true, onResult: () => {} }
+  const proxy = makeBuyerProxyWithPeers(peers, peers, baseOnlyRouter, undefined, undefined, undefined, { maxPricing: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 } })
+  const reached: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    reached.push(peer.peerId)
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ ok: true })) }
+  }
+  const send = (headers: Record<string, string> = {}) => invokeProxy(proxy, makeProxyRequest({ body: { model: 'kimi-k3', messages: [] }, headers }))
+
+  for (let i = 0; i < 4; i += 1) assert.equal((await send()).statusCode, 200)
+  assert.deepEqual([...new Set(reached)], [within.peerId])
+  reached.length = 0
+  for (const peer of [tier, write, mixedCase]) assert.equal((await send({ 'x-antseed-pin-peer': peer.peerId })).statusCode, 502)
+  assert.deepEqual(reached, [])
+  assert.equal((await send({ 'x-antseed-pin-peer': within.peerId })).statusCode, 200)
 })

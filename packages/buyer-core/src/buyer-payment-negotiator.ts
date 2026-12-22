@@ -37,8 +37,8 @@ import { debugLog, debugWarn } from './debug.js';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
 import { parseResponseUsage } from './response-usage.js';
-import { usageForBilling } from './estimated-usage.js';
-import { computeCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
+import { estimatePromptTokensForChecks, usageForBilling } from './estimated-usage.js';
+import { computeMaxCostUsdc, computeUsageCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
 import { nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
@@ -115,6 +115,7 @@ interface LastResponseCost {
   inputTokens: bigint;
   outputTokens: bigint;
   cachedInputTokens: bigint;
+  cacheWriteInputTokens: bigint;
   unitUsage?: UnitBillingUsage;
   cumulativeCost: bigint;
   inputContent: Uint8Array;
@@ -133,6 +134,13 @@ export interface SelectedBillingRoute {
   tokenPricing?: ServicePricing;
   /** The service's announced video options, for pricing an omitted aspect ratio or audio setting. */
   videoOptions?: VideoOptions;
+}
+
+/** The most tokens a request's prompt is likely to count as: by its bytes, or with a flat allowance for each image when that is more (an image sent as a link is few bytes). */
+function largestPromptTokens(body: Uint8Array): number {
+  const parsed = tryParseJsonObject(body);
+  const byBytes = estimateTokensFromBytesSampled(body);
+  return parsed ? Math.max(byBytes, estimatePromptTokensForChecks(parsed, body)) : byBytes;
 }
 
 /** The output limit a chat, messages or responses request sets for itself, or 0. */
@@ -654,13 +662,14 @@ export class BuyerPaymentNegotiator {
     const reportedInputTokens = lastCost?.inputTokens;
     const reportedOutputTokens = lastCost?.outputTokens;
     const reportedCachedInputTokens = lastCost?.cachedInputTokens;
+    const reportedCacheWriteInputTokens = lastCost?.cacheWriteInputTokens;
     const unitUsage = lastCost?.unitUsage;
     const service = lastCost?.service;
     const requestId = lastCost?.requestId;
     try {
       const { payload, topUpNeeded } = await this._bpm.signPerRequestAuth(
         peer.peerId,
-        { inputBytes, outputBytes, sellerClaimedCost, reportedInputTokens, reportedOutputTokens, reportedCachedInputTokens, unitUsage, service, requestId },
+        { inputBytes, outputBytes, sellerClaimedCost, reportedInputTokens, reportedOutputTokens, reportedCachedInputTokens, reportedCacheWriteInputTokens, unitUsage, service, requestId },
       );
       pmux.sendSpendingAuth(payload);
       // Release held content to free memory — no longer needed after signing
@@ -1148,8 +1157,8 @@ export class BuyerPaymentNegotiator {
   /**
    * The caller aborted a paid attempt after it was sent. The seller is not
    * told, so it may finish the generation and bill it. Record the most it can
-   * honestly bill: the prompt plus the output the request allows or, without
-   * an output limit, what had arrived. Unit-billed and video requests are
+   * honestly bill: the prompt at the dearest price it could fall under plus the
+   * output the request allows or, without an output limit, what had arrived. Unit-billed and video requests are
    * priced only on delivery.
    */
   estimateCostFromPartialResponse(
@@ -1164,7 +1173,7 @@ export class BuyerPaymentNegotiator {
         ?? this._peerDefaultPricing(peer);
     if (partial.statusCode >= 400 || !pricing || billingEntry?.unitModel || billingEntry?.requestFacts?.kind === 'video') return;
     const outputTokens = Math.max(estimateTokensFromBytesSampled(partial.body), requestedMaxOutputTokens(request.body));
-    const costUsdc = computeCostUsdc(estimateTokensFromBytesSampled(request.body), outputTokens, pricing);
+    const costUsdc = computeMaxCostUsdc(largestPromptTokens(request.body), outputTokens, pricing);
     debugLog(
       `[BuyerNegotiator] ${peer.peerId.slice(0, 12)}... may bill up to ${costUsdc} for ${request.requestId.slice(0, 8)}, ` +
       `cut off after ${partial.body.length}b`,
@@ -1181,7 +1190,7 @@ export class BuyerPaymentNegotiator {
     requestBody?: Uint8Array,
   ): void {
     // Post-response cost estimation feeds the next SpendingAuth. Token pricing
-    // stays on computeCostUsdc; image unit billing is an optional surcharge.
+    // stays on computeUsageCostUsdc; image unit billing is an optional surcharge.
     const billingEntry = requestId ? this._bpm.getRequestBilling(requestId) : undefined;
     const requestFacts = billingEntry?.requestFacts;
     // Prefer session pricing (from PaymentRequired negotiation, includes service-specific rates)
@@ -1241,7 +1250,7 @@ export class BuyerPaymentNegotiator {
       ?? this._bpm.getSessionPricing(peer.peerId, service)
         ?? this._peerDefaultPricing(peer);
     const tokenCostUsdc = pricing
-      ? computeCostUsdc(usage.freshInputTokens, usage.outputTokens, pricing, usage.cachedInputTokens)
+      ? computeUsageCostUsdc(usage, pricing)
       : 0n;
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;
@@ -1265,6 +1274,7 @@ export class BuyerPaymentNegotiator {
       inputTokens: BigInt(usage.inputTokens),
       outputTokens: BigInt(usage.outputTokens),
       cachedInputTokens: BigInt(usage.cachedInputTokens),
+      cacheWriteInputTokens: BigInt(usage.cacheWriteInputTokens ?? 0),
       ...(unitBilling ? { unitUsage: unitBilling.usage } : {}),
       cumulativeCost: 0n,
       inputContent: new Uint8Array(0),
@@ -1577,18 +1587,8 @@ export class BuyerPaymentNegotiator {
     }
 
     const services: Record<string, ServicePricing> = {};
-    if (peer.providerPricing) {
-      for (const entry of Object.values(peer.providerPricing)) {
-        if (entry.services) {
-          for (const [serviceName, sp] of Object.entries(entry.services)) {
-            services[serviceName] = {
-              inputUsdPerMillion: sp.inputUsdPerMillion,
-              outputUsdPerMillion: sp.outputUsdPerMillion,
-              cachedInputUsdPerMillion: sp.cachedInputUsdPerMillion,
-            };
-          }
-        }
-      }
+    for (const entry of Object.values(peer.providerPricing ?? {})) {
+      Object.assign(services, entry.services);
     }
 
     return { defaults, services };

@@ -28,6 +28,7 @@ import {
 } from '@antseed/buyer-core';
 import {
   CONNECTION_CAPABILITY_SIGNED_SDP_V1,
+  CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1,
   MessageType,
   mergeProviderAnnouncements,
   toPeerId,
@@ -38,6 +39,7 @@ import {
   type SerializedHttpResponse,
 } from '@antseed/protocol';
 import {
+  DEFAULT_CAPABILITIES,
   SellerConnection,
   mergeSellerCapabilities,
   requiresSignedSdp,
@@ -337,7 +339,10 @@ export class AntseedWebClient {
   }
 
   async sellers(): Promise<SellerSummary[]> {
-    const res = await fetch(`${this.options.relayUrl.replace(/\/$/, '')}/sellers`);
+    // Services with cache-write or long-context prices, only when sellers will serve this client them.
+    const capabilities = this.options.connection?.capabilities ?? DEFAULT_CAPABILITIES;
+    const query = capabilities.includes(CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1) ? '?tokenPricingExt=1' : '';
+    const res = await fetch(`${this.options.relayUrl.replace(/\/$/, '')}/sellers${query}`);
     if (!res.ok) throw new Error(`relay /sellers failed: ${res.status}`);
     const body = (await res.json()) as {
       peers: PeerMetadata[];

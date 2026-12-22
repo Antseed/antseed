@@ -1,7 +1,7 @@
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '../types/http.js';
 import type { ServiceApiProtocol } from '../types/service-api.js';
 import type { ServiceUnitBillingModelsV1 } from '../types/billing.js';
-import type { ServiceCapabilities, ServiceHealth } from '../discovery/peer-metadata.js';
+import type { ServiceCapabilities, ServiceHealth, ServiceTokenPricing } from '../discovery/peer-metadata.js';
 
 /**
  * Set to `1` on a health probe's answer when the provider could not run the
@@ -19,7 +19,8 @@ export interface ProviderTokenPricingUsdPerMillion {
 
 export interface ProviderPricing {
   defaults: ProviderTokenPricingUsdPerMillion;
-  services?: Record<string, ProviderTokenPricingUsdPerMillion>;
+  /** Only a service may have a cache-write price or context tiers. */
+  services?: Record<string, ServiceTokenPricing>;
 }
 
 /**

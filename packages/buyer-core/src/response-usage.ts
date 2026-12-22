@@ -28,8 +28,8 @@ function isEstimatedUsage(value: Record<string, unknown>): boolean {
 }
 
 /**
- * The token usage of a stream's events. The input, its fresh part and its cache hits come together
- * from one report, the one with the most input tokens: an Anthropic `message_start` beats a
+ * The token usage of a stream's events. The input, its fresh part, its cache hits and its cache
+ * writes come together from one report, the one with the most input tokens: an Anthropic `message_start` beats a
  * `message_delta` that repeats less. Output is the largest count any event reports. A report marked
  * `estimated` counts only when the stream reports nothing else.
  */
@@ -67,6 +67,8 @@ export class UsageTally {
       total.inputTokens = usage.inputTokens;
       total.freshInputTokens = usage.freshInputTokens;
       total.cachedInputTokens = usage.cachedInputTokens;
+      delete total.cacheWriteInputTokens;
+      if (usage.cacheWriteInputTokens) total.cacheWriteInputTokens = usage.cacheWriteInputTokens;
     }
     total.outputTokens = Math.max(total.outputTokens, usage.outputTokens);
   }

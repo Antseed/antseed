@@ -1,4 +1,5 @@
-import type { TokenPricingUsdPerMillion } from '@antseed/node'
+import { CACHE_WRITE_CAP_INPUT_MULTIPLE, type ServiceTokenPricing, type TokenPricingUsdPerMillion } from '@antseed/node'
+import { highestTokenPrices } from '../proxy/offer-pricing.js'
 import type { VerifierCLIConfig, VerifierModelPricingConfig } from '../config/types.js'
 import { findVerifierModel, withAntseedUpstreamRoute } from './model-config.js'
 import type { VerifierModelCatalog } from './openrouter-catalog.js'
@@ -49,7 +50,9 @@ export function resolveAuditPriceCap(
 }
 
 /** Why a seller's advertised price is above the audit cap, or null when it may be audited. */
-export function auditPriceRejection(offer: TokenPricingUsdPerMillion, cap: AuditPriceCap): string | null {
+export function auditPriceRejection(advertised: ServiceTokenPricing, cap: AuditPriceCap): string | null {
+  // The most it can charge: the local buyer caps every context tier and the cache-write price too.
+  const offer = highestTokenPrices(advertised)
   const maxInput = cap.reference.inputUsdPerMillion * cap.ratio
   const maxOutput = cap.reference.outputUsdPerMillion * cap.ratio
   const reference = `the ${cap.model} reference ${formatUsd(cap.reference.inputUsdPerMillion)}/${formatUsd(cap.reference.outputUsdPerMillion)}`
@@ -59,6 +62,9 @@ export function auditPriceRejection(offer: TokenPricingUsdPerMillion, cap: Audit
   }
   if (offer.cachedInputUsdPerMillion != null && offer.cachedInputUsdPerMillion > maxInput) {
     return `cached input priced ${formatUsd(offer.cachedInputUsdPerMillion)} per 1M, above ${reference} input price · not audited`
+  }
+  if ((offer.cacheWriteUsdPerMillion ?? 0) > CACHE_WRITE_CAP_INPUT_MULTIPLE * maxInput) {
+    return `cache writes priced ${formatUsd(offer.cacheWriteUsdPerMillion!)} per 1M, above ${CACHE_WRITE_CAP_INPUT_MULTIPLE}x ${reference} input price · not audited`
   }
   return null
 }

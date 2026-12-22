@@ -1,10 +1,10 @@
 import type { ServiceUnitBillingModelsV1 } from './billing.js';
-import type { ServiceCapabilities, ServiceHealth, ServicePerformance, TokenPricingUsdPerMillion } from './peer-metadata.js';
+import type { ServiceCapabilities, ServiceHealth, ServicePerformance, ServiceTokenPricing, TokenPricingUsdPerMillion } from './peer-metadata.js';
 import type { ServiceApiProtocol } from './service-api.js';
 
 export interface ProviderPricingMatrixEntry {
   defaults: TokenPricingUsdPerMillion;
-  services?: Record<string, TokenPricingUsdPerMillion>;
+  services?: Record<string, ServiceTokenPricing>;
 }
 
 export interface ProviderServiceCategoryMatrixEntry {
