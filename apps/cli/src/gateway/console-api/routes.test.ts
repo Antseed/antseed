@@ -93,6 +93,70 @@ test('members and invites: who may see, invite, change and disable', async () =>
   }
 })
 
+test('members who never joined: disabled ones can be removed and their email invited again, or sent a new link', async () => {
+  const h = await harness()
+  const { org, as } = h
+  try {
+    const first = await as('admin', 'POST', '/invites', { label: 'Sam', email: 'sam@example.test', orgRole: 'member', workspaces: [{ workspaceId: org.wsA.id, role: 'member' }] })
+    assert.equal(first.status, 201)
+    const memberId = h.store.findMemberByEmail('sam@example.test')!.id
+    const firstToken = (first.body as { url: string }).url.split('#')[1]!
+
+    // Disabled before joining: the email stays taken and enabling would mark them active without a sign-in.
+    await expectStatuses(as, 'POST', `/members/${memberId}/disable`, { admin: 200 })
+    await expectStatuses(as, 'POST', '/invites', { admin: 409 }, { label: 'Sam', email: 'sam@example.test', orgRole: 'member', workspaces: [] })
+    await expectStatuses(as, 'POST', `/members/${memberId}/enable`, { admin: 409 })
+    // Revoking their invite keeps the disabled member: they still count as never joined.
+    await expectStatuses(as, 'DELETE', `/invites/${(first.body as { id: string }).id}`, { admin: 204 })
+    assert.ok(h.store.getMember(memberId))
+    const listed = (await as('admin', 'GET', '/members')).body as Array<{ id: string; neverJoined?: boolean }>
+    assert.equal(listed.find((m) => m.id === memberId)?.neverJoined, true)
+    assert.equal(listed.find((m) => m.id === org.memberA.id)?.neverJoined, false)
+
+    // A new link replaces the old one and puts them back to invited, in the same workspace.
+    await expectStatuses(as, 'POST', `/members/${memberId}/invite`, { wsAdmin: 403, memberA: 403 })
+    const resent = await as('admin', 'POST', `/members/${memberId}/invite`)
+    assert.equal(resent.status, 201, JSON.stringify(resent.body))
+    const newToken = (resent.body as { url: string }).url.split('#')[1]!
+    assert.equal(h.store.peekInvite(hashApiKey(firstToken), Date.now()), null, 'the old link stops working')
+    assert.equal(h.store.peekInvite(hashApiKey(newToken), Date.now())?.member.id, memberId)
+    assert.equal(h.store.getMember(memberId)!.status, 'invited')
+    assert.equal(h.store.memberWorkspaceRoles(memberId).get(org.wsA.id), 'member')
+
+    // Removing them frees the email for a fresh invite.
+    await expectStatuses(as, 'DELETE', `/members/${memberId}`, { wsAdmin: 403, memberA: 403, reader: 403, admin: 204 })
+    assert.equal(h.store.getMember(memberId), null)
+    assert.equal(h.store.listInvites().filter((invite) => invite.memberId === memberId).length, 0)
+    assert.equal(h.store.peekInvite(hashApiKey(newToken), Date.now()), null)
+    await expectStatuses(as, 'POST', '/invites', { admin: 201 }, { label: 'Sam', email: 'sam@example.test', orgRole: 'member', workspaces: [] })
+
+    // Anyone who joined can only be disabled.
+    await expectStatuses(as, 'DELETE', `/members/${org.memberB.id}`, { admin: 409 })
+    await expectStatuses(as, 'POST', `/members/${org.memberB.id}/invite`, { admin: 409 })
+    await expectStatuses(as, 'DELETE', `/members/${org.owner.id}`, { admin: 403, owner: 409 })
+    assert.ok(h.store.getMember(org.memberB.id))
+  } finally {
+    await h.close()
+  }
+})
+
+test('members who never joined but own a key cannot be removed', async () => {
+  const h = await harness()
+  const { org, as } = h
+  try {
+    const invite = await as('admin', 'POST', '/invites', { label: 'Kim', orgRole: 'member', workspaces: [{ workspaceId: org.wsA.id, role: 'member' }] })
+    assert.equal(invite.status, 201)
+    const memberId = h.store.getInvite((invite.body as { id: string }).id)!.memberId
+    h.store.createKey({ label: 'Kim key', workspaceId: org.wsA.id, ownerMemberId: memberId, limits: NO_LIMITS, expiresAt: null })
+    const removed = await as('admin', 'DELETE', `/members/${memberId}`)
+    assert.equal(removed.status, 409)
+    assert.match(JSON.stringify(removed.body), /member_has_history/)
+    assert.ok(h.store.getMember(memberId))
+  } finally {
+    await h.close()
+  }
+})
+
 test('workspaces: visibility, creation with a new wallet, budgets and membership', async () => {
   const h = await harness()
   const { org, as } = h
