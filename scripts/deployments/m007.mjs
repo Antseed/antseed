@@ -3,7 +3,7 @@ import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import { call, cast, chainId, firstValue, hasCode, numberValue, sameAddress } from './runtime/chain.mjs';
 import { sourceCommit } from './runtime/exec.mjs';
-import { requireEnvironment } from './runtime/env.mjs';
+import { assertDotEnvMatches, requireEnvironment } from './runtime/env.mjs';
 import { fileExists, readJson } from './runtime/fsx.mjs';
 import { buildForgeContracts, collectDeploymentReceipts, receiptPath, runForgeScript } from './runtime/foundry.mjs';
 import { buildArtifactIndex, checkDeployed, findArtifact } from './runtime/bytecode.mjs';
@@ -46,6 +46,8 @@ const SETTINGS_ENV = [
   ['TEE_SLOT_CAN_REVOKE_BONUSES', 'teeSlotCanRevokeBonuses'],
   ['TEE_AUDITORS', 'auditors'],
 ];
+/** Every setting the deploy script reads with a default (`vm.envOr`). */
+export const OPTIONAL_ENV = [...SETTINGS_ENV.map(([name]) => name), 'TEE_BOOTSTRAP_REVOCATION_NONCE'];
 const BASELINE = ['registry', 'identityRegistry', 'auditorRegistry', 'verificationRegistry', 'emissionsGate'];
 
 function receiptFile(context, simulated = false) {
@@ -369,6 +371,7 @@ const deployPhase = {
     const { checkpoint } = observation.deployment;
     // `out` is the directory the hash is read from, whatever FOUNDRY_OUT says.
     const env = { ...environment, FOUNDRY_OUT: 'out' };
+    await assertDotEnvMatches(OPTIONAL_ENV, env);
     if (mode === 'broadcast') {
       // Files already in `out` say nothing about what `forge script` would compile, so build first, then compare.
       buildForgeContracts({ env, replaceEnv: true });

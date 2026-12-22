@@ -64,6 +64,9 @@ In the same broadcast, from `VERIFICATION_OWNER`:
 | `TEE_AUDITORS` | none | Comma-separated auditor addresses |
 | `TEE_BOOTSTRAP_REVOCATION_NONCE` | 0 | Roles are granted only while the auditor registry's `revocationNonce` is this. The runner sets it to the value it found at the first run |
 
+A run stops before Forge starts when `packages/contracts/.env` gives one of these settings another value than the run
+uses, since Forge reads that file itself.
+
 ## Re-runs
 
 A re-run resumes with the original N: a module that is already deployed is not deployed again, a slot the

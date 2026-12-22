@@ -68,7 +68,7 @@ import {
 } from './deployments/m006.mjs';
 import {
   activationRecords as m007ActivationRecords, expectedConstructorArguments as m007ConstructorArguments, migration as m007,
-  parseSettings as parseM007Settings, RELEASE as M007_RELEASE, wired as m007Wired,
+  OPTIONAL_ENV as M007_OPTIONAL_ENV, parseSettings as parseM007Settings, RELEASE as M007_RELEASE, wired as m007Wired,
 } from './deployments/m007.mjs';
 import { assertDotEnvMatches } from './deployments/runtime/env.mjs';
 import { activationRecords, DEPLOYMENTS, migration as m003, parseBonusBps, rejectAuditorList, RELEASE as M003_RELEASE, verificationOwner } from './deployments/m003.mjs';
@@ -4029,9 +4029,12 @@ async function m007ObserveFixture(t) {
   const artifactFile = path.join(artifactDirectory, 'AntseedTeeAttestationAudits.json');
   const realReadFile = fsPromises.readFile;
   const realReaddir = fsPromises.readdir;
-  t.mock.method(fsPromises, 'readFile', async (file, ...args) => (file === artifactFile
-    ? JSON.stringify({ deployedBytecode: { object: '0x01', immutableReferences: {} } })
-    : realReadFile(file, ...args)));
+  t.mock.method(fsPromises, 'readFile', async (file, ...args) => {
+    if (file === artifactFile) return JSON.stringify({ bytecode: { object: '0x01' }, deployedBytecode: { object: '0x01', immutableReferences: {} } });
+    // packages/contracts/.env is this folder's, so a developer's own file never reaches these tests.
+    if (file === path.join(CONTRACTS_ROOT, '.env')) return realReadFile(path.join(directory, '.env'), ...args);
+    return realReadFile(file, ...args);
+  });
   t.mock.method(fsPromises, 'readdir', async (dir, ...args) => {
     if (dir === artifactsRoot) return [{ name: path.basename(artifactDirectory), isDirectory: () => true }];
     if (dir === artifactDirectory) return [path.basename(artifactFile)];
@@ -4298,6 +4301,64 @@ test('M007 takes only its own create and the owner\'s wiring from its own broadc
   process.env.VERIFICATION_OWNER = ADDRESS.ants;
   state.deployed = false;
   await assert.rejects(m007.observe(fresh), /M007 prior broadcast exists/);
+});
+
+test('M007 checks every setting its deploy script reads with a default', async () => {
+  const script = await readFile(path.join(CONTRACTS_ROOT, 'script/migrations/M007TeeAttestation/DeployTeeAttestation.s.sol'), 'utf8');
+  const read = [...script.matchAll(/(?:envOr|_envBps)\(\s*"([A-Z0-9_]+)"/g)].map(([, name]) => name);
+  assert.deepEqual(read.sort(), [...M007_OPTIONAL_ENV].sort());
+});
+
+test('M007 starts no Forge while packages/contracts/.env gives an optional setting another value than the plan', async (t) => {
+  const { directory, makeContext } = await m007ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  // Exported empty: the plan takes the default, and Forge would fill the setting from the file.
+  Object.assign(process.env, { TEE_SLOT_ENABLED: '', TEE_AUDITORS: '' });
+  const context = makeContext('dotenv');
+  const dotEnv = path.join(directory, '.env');
+  const forgeCalls = [];
+  const baseSpawn = childProcess.spawnSync;
+  t.mock.method(childProcess, 'spawnSync', (command, args, options) => {
+    if (command !== 'forge') return baseSpawn(command, args, options);
+    const broadcasting = args.includes('--broadcast');
+    forgeCalls.push(broadcasting ? 'broadcast' : args[0]);
+    if (args[0] === 'script' && !broadcasting) {
+      const file = path.join(options.env.FOUNDRY_BROADCAST, 'DeployTeeAttestation.s.sol', '8453', 'dry-run', 'run-latest.json');
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ transactions: [] }));
+    }
+    return { status: broadcasting ? 1 : 0, stdout: '', stderr: '' };
+  });
+  syncBuiltinESMExports();
+  const run = async (mode) => {
+    forgeCalls.length = 0;
+    const observation = await m007.observe(context);
+    const environment = m007.environment(context, observation, { verificationOwner: ADDRESS.ants });
+    await m007.phases[0].run(context, mode, environment, observation, { forgeArgs: [] });
+  };
+
+  for (const [name, value] of [['TEE_SLOT_ENABLED', 'false'], ['TEE_AUDITORS', M007_AUDITORS[0]]]) {
+    writeFileSync(dotEnv, `${name}=${value}\n`);
+    for (const mode of ['dry-run', 'broadcast']) {
+      await assert.rejects(run(mode), new RegExp(`packages/contracts/\\.env .*${name}`));
+      assert.deepEqual(forgeCalls, [], mode);
+    }
+  }
+  await assert.rejects(readFile(context.checkpointFile, 'utf8'), { code: 'ENOENT' }, 'no checkpoint was saved');
+
+  // Without the conflict both go on to Forge (which this test stops at the broadcast).
+  writeFileSync(dotEnv, '');
+  await run('dry-run');
+  assert.deepEqual(forgeCalls, ['script']);
+  await assert.rejects(run('broadcast'), /forge exited with status 1/);
+  assert.deepEqual(forgeCalls, ['build', 'broadcast']);
+
+  // The resume keeps the first run's settings, whatever the file says since.
+  const saved = await readFile(context.checkpointFile, 'utf8');
+  writeFileSync(dotEnv, 'TEE_SLOT_ENABLED=false\n');
+  await assert.rejects(run('broadcast'), /packages\/contracts\/\.env .*TEE_SLOT_ENABLED/);
+  assert.deepEqual(forgeCalls, [], 'the resume sent nothing');
+  assert.equal(await readFile(context.checkpointFile, 'utf8'), saved);
 });
 
 test('M007 broadcasts only what the reviewed dry-run plan holds, and resumes only from the commit and build it started with', async (t) => {
