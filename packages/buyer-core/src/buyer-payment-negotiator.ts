@@ -1096,23 +1096,29 @@ export class BuyerPaymentNegotiator {
         // channel. One of them found it closed and retired it while this one
         // read the chain: join that request's replacement instead of failing.
         debugLog(`[BuyerNegotiator] ${err.message} by a parallel request — joining its replacement`);
-        if (this._bpm.getActiveSession(peer.peerId)) {
-          await this._negotiationLocks.get(peer.peerId)?.catch(() => undefined);
-          return { action: 'retry' };
-        }
         recovered = false;
       }
       if (recovered) {
         return { action: 'retry' };
       }
 
+      // Another channel, no older than the one recovered here, is a parallel
+      // request's replacement: never retired below, and joined.
+      const isReplaced = () => {
+        const live = this._bpm.getActiveSession(peer.peerId);
+        return live != null && live.sessionId !== session?.sessionId && live.createdAt >= (session?.createdAt ?? 0);
+      };
       // Older stored sessions for this seller (e.g. from a reserve that never
       // locked) would each block a fresh reserve; check every one on-chain.
-      await this._retireSessionsClosedOnChain(peer.peerId);
+      if (!isReplaced()) await this._retireSessionsClosedOnChain(peer.peerId);
 
       const stale = this._bpm.getActiveSession(peer.peerId);
-      if (stale && await this._canRetireStaleSessionWithoutOnChainProof() && this._isLiveChannel(peer.peerId, stale.sessionId)) {
+      if (stale && !isReplaced() && await this._canRetireStaleSessionWithoutOnChainProof() && this._isLiveChannel(peer.peerId, stale.sessionId)) {
         this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
+      }
+      if (isReplaced()) {
+        await this._negotiationLocks.get(peer.peerId)?.catch(() => undefined);
+        return { action: 'retry' };
       }
 
       if (this._bpm.getActiveSession(peer.peerId)) {
@@ -1876,11 +1882,11 @@ export class BuyerPaymentNegotiator {
         const cannotCover = await this._depositsCannotCover(this._bpm.replayReserveAmount(peer.peerId));
         // A parallel request may have replaced the channel during the read.
         this._assertLiveChannel(peer.peerId, session.sessionId);
+        const pmux = this._ownPaymentMux(peer.peerId, conn, requestId);
         if (cannotCover) {
           this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
           return false;
         }
-        const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
         await this._bpm.resendReserveAuth(peer.peerId, pmux);
         await this._waitForLockConfirmation(peer.peerId, {
           minBudgetPerRequest: minBudgetPerRequest ?? undefined,
@@ -1897,9 +1903,7 @@ export class BuyerPaymentNegotiator {
       return false;
     }
 
-    const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
-    // This connection dropped and another took over: its 402 says nothing about that one.
-    if (!pmux.sendsOver(conn)) throw new Error(`Connection to ${peer.peerId} ${conn.state.toLowerCase()} during request ${requestId ?? 'recovery'}`);
+    const pmux = this._ownPaymentMux(peer.peerId, conn, requestId);
     await this._bpm.reconcileReserveAmount(peer.peerId, onChain.channel.deposit);
     this._assertLiveChannel(peer.peerId, session.sessionId);
     const hasPendingReserve = this._bpm.hasPendingReserveAuth(peer.peerId);
@@ -1938,8 +1942,11 @@ export class BuyerPaymentNegotiator {
         || signedCumulative <= this._bpm.getReserveCeiling(peer.peerId);
       // A resend over another connection (one that has since dropped) says
       // nothing about this one.
-      const lastResend = this._resentForTarget.get(peer.peerId);
-      const resent = lastResend?.target === targetCumulative && lastResend.pmux === pmux ? lastResend : null;
+      const lastResend = () => {
+        const last = this._resentForTarget.get(peer.peerId);
+        return last?.target === targetCumulative && last.pmux === pmux ? last : null;
+      };
+      const resent = lastResend();
       // Parallel requests parked on the same spend get the same target at
       // once and share one resend. It may still be queued behind other
       // signing: wait for it, then retry instead of reading their 402s as
@@ -1950,13 +1957,14 @@ export class BuyerPaymentNegotiator {
         this._assertLiveChannel(peer.peerId, session.sessionId);
       }
       // A parallel request may be closing the channel: nothing sent or retried
-      // on it helps now, so share that close's answer. Checked after the wait
+      // on it helps now, so wait for that close's answer. Checked after the wait
       // above, and with no await from here on unless one is running, so
       // parallel requests can't both start a resend or a close.
       const running = this._closesInFlight.get(peer.peerId);
       const closing = running?.conn === conn && running.channelId === session.sessionId ? running.result : null;
+      let declined = false;
       if (closing) {
-        await closing.catch(() => undefined);
+        declined = await closing.then((result) => result.status !== 'closed', () => false);
         this._assertLiveChannel(peer.peerId, session.sessionId);
       }
       if (accepted()) {
@@ -1965,9 +1973,18 @@ export class BuyerPaymentNegotiator {
         // with more signed than the deposit (a top-up on its way).
         return true;
       }
-      if (closing) return false;
-      if (resentAt != null && receivedAt - resentAt < RESEND_SETTLE_MS) return true;
-      if (!resendable || resent) {
+      if (closing) {
+        if (!declined || !resendable) return false;
+        // The channel goes on: the first request that waited resends below and
+        // the others share it. None asks for another close.
+        const again = lastResend();
+        if (again) {
+          await again.completedAt;
+          return true;
+        }
+      } else if (resentAt != null && receivedAt - resentAt < RESEND_SETTLE_MS) {
+        return true;
+      } else if (!resendable || resent) {
         // The resend did not reach the seller either (or could not be
         // accepted). Close the channel cooperatively so its reserve is
         // released before a replacement is funded; never forget a channel
@@ -1991,9 +2008,6 @@ export class BuyerPaymentNegotiator {
             `${err instanceof Error ? err.message : err}`,
           );
         }
-        // A parallel request replaced the channel before the answer came: join the replacement.
-        const live = this._bpm.getActiveSession(peer.peerId);
-        if (live && live.createdAt > session.createdAt) this._assertLiveChannel(peer.peerId, session.sessionId);
         return false;
       }
       const resend = {
@@ -2060,6 +2074,13 @@ export class BuyerPaymentNegotiator {
     });
     this._lockedPeers.add(peer.peerId);
     return true;
+  }
+
+  /** The payment mux of `conn`. Fails once `conn` dropped and another connection took over: its 402 says nothing about that one. */
+  private _ownPaymentMux(peerId: PeerId, conn: BuyerConnection, requestId = 'recovery'): PaymentMux {
+    const pmux = this.getOrCreatePaymentMux(peerId, conn);
+    if (!pmux.sendsOver(conn)) throw new Error(`Connection to ${peerId} ${conn.state.toLowerCase()} during request ${requestId}`);
+    return pmux;
   }
 
   /**

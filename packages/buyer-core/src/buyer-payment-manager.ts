@@ -986,7 +986,15 @@ export class BuyerPaymentManager {
   private async _commitLive(channel: StoredChannel, metadata: SpendingAuthMetadata): Promise<CommitOutcome> {
     if (!this._isLive(channel)) return 'retired';
     if (BigInt(channel.authMax) < this.getHighestSignedAmount(channel)) return 'superseded';
-    await this._commitAuthorization(channel, metadata);
+    // The reserve fields are the reserve writers': a top-up stored while this was signed stays.
+    const {
+      deadline, reserveSalt, initialReserveAmount, reserveMaxAmount, latestReserveAuthSig,
+      latestReserveDeadline, reserveAuthPending, confirmedReserveAmount,
+    } = this._channelStore.getChannel(channel.sessionId) ?? channel;
+    await this._commitAuthorization({
+      ...channel, deadline, reserveSalt, initialReserveAmount, reserveMaxAmount, latestReserveAuthSig,
+      latestReserveDeadline, reserveAuthPending, confirmedReserveAmount,
+    }, metadata);
     return this._isLive(channel) ? 'committed' : 'retired';
   }
 

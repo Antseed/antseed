@@ -811,6 +811,55 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
     expect(replacement).not.toBe(channelId);
   });
 
+  it('keeps the channel a parallel 402 opened while this one checked the old channel again', async () => {
+    const seller = sellerConnection();
+    const channelId = await openChannel(seller, 500_000n);
+    seller.idle = true;
+    const reservesBefore = seller.reserveAuths().length;
+    const ask = () => outcomeOf(negotiator.handle402(catchUp402(channelId, 500_000n, 400_000n), PEER, seller.conn, REQUEST));
+    // The old channel's reserve is released, and the replacement's is not on-chain yet.
+    getBuyerBalance.mockResolvedValue({ available: 10n ** 12n, reserved: 0n, lastActivityAt: 0n });
+    channels.getSession.mockRejectedValueOnce(new Error('RPC timed out'));
+    const fallback = holdNextRead();
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10_000);
+    const late = ask();
+    await fallback.started;
+    channels.getSession.mockImplementation(async (id: string) => id === channelId ? { ...chainInfo(RESERVE), status: 2 } : { ...chainInfo(0n), buyer: ZeroAddress, seller: ZeroAddress, status: 0 });
+    expect(await ask()).toBe('retry');
+    const replacement = manager.getActiveSession(SELLER)!.sessionId;
+    fallback.release();
+
+    expect({ late: await late, live: manager.getActiveSession(SELLER)?.sessionId, opened: seller.reserveAuths().slice(reservesBefore) }).toEqual({
+      late: 'retry',
+      live: replacement,
+      opened: [RESERVE.toString()],
+    });
+    expect(replacement).not.toBe(channelId);
+  });
+
+  it('resends once for the requests that waited for a close the seller declined, and asks for no other', async () => {
+    const seller = sellerConnection();
+    const channelId = await openChannel(seller, 500_000n);
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    const ask = () => outcomeOf(negotiator.handle402(catchUp402(channelId, 500_000n, 400_000n), PEER, seller.conn, REQUEST));
+    expect(await ask()).toBe('retry');
+    const sentBefore = seller.spendingAuths().length;
+    clock.mockReturnValue(start + 10_000);
+
+    // The seller is still serving another request, so it declines the close.
+    const outcomes = await Promise.all([ask(), ask(), ask()]);
+    clock.mockReturnValue(start + 16_000);
+    const next = await ask();
+
+    expect({ outcomes, next, resent: seller.spendingAuths().slice(sentBefore), closeRequests: seller.closeRequests() }).toEqual({
+      outcomes: ['return existing_channel_still_active', 'retry', 'retry'],
+      next: 'retry',
+      resent: ['500000'],
+      closeRequests: ['500000'],
+    });
+  });
+
   it('asks for a close while another seller\'s authorization is still being signed', async () => {
     const seller = sellerConnection();
     await openChannel(seller, 500_000n);
@@ -894,6 +943,27 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
       expect({ late: await late, resent: after.spendingAuths() }).toEqual({
         late: `error Connection to ${SELLER} failed during request ${REQUEST.requestId}`,
         resent: [],
+      });
+    });
+
+    it.each(['channel', 'balance'])('replays no opening reserve over a new connection when the %s read ends after the drop', async (held) => {
+      const before = sellerConnection();
+      const channelId = await openChannel(before, 500_000n);
+      channels.getSession.mockResolvedValue({ ...chainInfo(0n), buyer: ZeroAddress, seller: ZeroAddress, status: 0 });
+      let release!: () => void;
+      const read = held === 'channel' ? channels.getSession : getBuyerBalance;
+      const answer = await read();
+      read.mockClear().mockImplementationOnce(() => new Promise((resolve) => { release = () => resolve(answer); }));
+      const late = outcomeOf(negotiator.handle402(catchUp402(channelId, 500_000n, 400_000n), PEER, before.conn, REQUEST));
+      await vi.waitFor(() => expect(read).toHaveBeenCalled());
+      before.drop();
+      const after = sellerConnection();
+      negotiator.getOrCreatePaymentMux(SELLER, after.conn);
+      release();
+
+      expect({ late: await late, reserves: after.reserveAuths() }).toEqual({
+        late: `error Connection to ${SELLER} failed during request ${REQUEST.requestId}`,
+        reserves: [],
       });
     });
 

@@ -668,6 +668,24 @@ describe('a payment write that awaited while the seller channel moved on', () =>
       });
     });
 
+    it('a SpendingAuth held at the signer keeps a top-up stored meanwhile, for a buyer that restarts', async () => {
+      const channelId = await openChannel();
+      await spend(channelId, 10_000n);
+      const held = heldSignature();
+      const write = manager.resendCurrentSpendingAuth(SELLER, mux);
+      await held.arrived;
+      await manager.topUpReserve(SELLER, mux);
+      const topUp = mux.sent.at(-1);
+      held.release();
+      await write;
+
+      setup();
+      await manager.resendPendingReserveAuth(SELLER, mux);
+
+      expect(mux.sent).toEqual([topUp]);
+      expect(topUp?.reserveMaxAmount).toBe((2n * RESERVE).toString());
+    });
+
     it('a SpendingAuth held at the signer keeps the deposit a read confirmed meanwhile', async () => {
       const channelId = await openChannel();
       await spend(channelId, 10_000n);

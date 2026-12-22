@@ -918,7 +918,7 @@ describe('BuyerPaymentNegotiator', () => {
 
     it('retires every stored session whose channel is closed on-chain before renegotiating', async () => {
       const newer = { ...makeActiveSession(peer.peerId), sessionId: '0x' + 'a1'.repeat(32) };
-      const older = { ...makeActiveSession(peer.peerId), sessionId: '0x' + 'a2'.repeat(32) };
+      const older = { ...newer, sessionId: '0x' + 'a2'.repeat(32), createdAt: newer.createdAt - 1 };
       const stored = [newer, older];
       (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockImplementation(() => stored[0] ?? null);
       (bpm.retireSession as ReturnType<typeof vi.fn>).mockImplementation(() => { stored.shift(); });
