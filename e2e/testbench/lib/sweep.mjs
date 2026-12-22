@@ -70,11 +70,16 @@ export function readRunOutput(seed, code, output) {
   return {
     seed,
     result: RESULT_BY_CODE[code] ?? `exit ${code}`,
-    report: find(/(\/\S+report\.json)/),
+    report: find(/^\[testbench\] [A-Z]+: (\/.+report\.json)$/),
     rerun: find(/^\[testbench\] rerun: (.+)$/),
     failed: lines.filter((line) => /^\[testbench\] FAIL /.test(line)).map((line) => line.replace(/^\[testbench\] FAIL /, '').slice(0, 300)),
     plan: find(/^\[(?:chaos|failpoint)\] plan: (.+)$/),
   };
+}
+
+/** A seed's result: a clean exit counts as a pass only when the run's report could be read and says so too. */
+export function sweepRunResult(run, report) {
+  return run.result === 'passed' ? report?.result ?? 'no readable report' : run.result;
 }
 
 /** The sweep's closing lines: one per seed, then every failure with its rerun line. */

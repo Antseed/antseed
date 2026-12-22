@@ -54,8 +54,8 @@ export async function run(tb) {
   // fails below and says why.
   if (crash) {
     const close = await closeWhenReachable(tb, { timeoutMs: CLOSE_AFTER_RESTART_MS });
-    tb.metric('closeAttemptsAfterRestart', close.attempts + (close.closed ? 0 : 1));
-    if (close.attempts > 1 || !close.closed) await tb.event('close-after-restart-retried', { attempts: close.attempts - (close.closed ? 1 : 0), lastError: close.lastError });
+    tb.metric('closeAttemptsAfterRestart', close.attempts);
+    if (close.attempts > 1 || !close.closed) await tb.event('close-after-restart-retried', { attempts: close.attempts, lastError: close.lastError });
   }
 
   await runAll([

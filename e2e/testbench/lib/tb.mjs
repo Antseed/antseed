@@ -641,6 +641,8 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
         run = await runLoad({ proxyUrl: manifest.proxyUrl, model: pin(chosen), imageModel: pin(imageModel), load: { ...shape, restart: restartSpec, ...(watch ? { hold: watch.hold } : {}) }, random: loadRandom });
       } finally {
         loadDone = true;
+        // A load that threw never gets to the stop below, and its watch would go on asking.
+        if (!run) await watch?.stop();
         topUpHeld?.catch(() => {});
         // Disarm a hold that caught nothing (or a topUp() held after the load, which no restart will drop).
         if (onTopUp) await control.dropHeldTopUp(restartSellerId);

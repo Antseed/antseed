@@ -43,10 +43,10 @@ describe('mock slow fault', () => {
       assert.equal((await post(`${mock.url}/v1/chat/completions`, chat('a'))).status, 200);
       assert.ok(Date.now() - started >= 140);
       // Untagged traffic (warm-ups, probes) is never slowed.
-      const untagged = Date.now();
       await post(`${mock.url}/v1/chat/completions`, { model: 'm', messages: [{ role: 'user', content: 'hi' }] });
-      assert.ok(Date.now() - untagged < 140);
       const ledger = mock.deliveries();
+      const [untagged] = Object.entries(ledger.byTag).filter(([tag]) => tag.startsWith('untagged-')).map(([, entry]) => entry);
+      assert.deepEqual([untagged.status, untagged.slow, untagged.latencyMs], ['ok', undefined, 0]);
       assert.deepEqual([ledger.slow, ledger.byTag.a.slow, ledger.byTag.a.latencyMs, ledger.byTag.a.status], [1, true, 150, 'ok']);
     } finally {
       await mock.stop();

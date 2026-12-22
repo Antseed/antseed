@@ -18,11 +18,11 @@ import {
   FAILPOINT_HANDLER_KEY, failpointCrashOfExit, FailpointError, failpointFileName, failpointJournalPath, FAILPOINTS_FILE_ENV, failpointSharedStatePath, graceFor, MAX_RARE_POINT_P,
   normalizeFailpointSpec, parseJournal, POINT_CATALOG, pointsOfNode, restartDelayFor, restartFromCrash, triggeredInJournal,
 } from '../lib/failpoints.mjs';
-import { closePhaseSpec, CRASHES_AND_DELAYS_LOAD, crashesAndDelaysPlan, crashesEvidence, crashesFiredLine, crashesPlanLine, drawClosePhasePlan, failpointCoverage } from '../lib/crashes-and-delays.mjs';
+import { closePhaseSpec, CRASHES_AND_DELAYS_LOAD, crashesAndDelays, crashesAndDelaysPlan, crashesEvidence, crashesFiredLine, crashesPlanLine, drawClosePhasePlan, failpointCoverage } from '../lib/crashes-and-delays.mjs';
 import { createPrng, derive } from '../lib/prng.mjs';
 import { clientSummary, closeWhenReachable, CRASHES_GATE_SLACK, crashesDuringLoad, crashesGate, gateProblems, GATES, runLoad, stressRun, stressTopology } from '../lib/stress.mjs';
 import { scenarioFiles, failpointPlanText } from '../lib/scenarios.mjs';
-import { coverageSummary, readRunOutput, sweepCoverage, sweepRunProblem, sweepSlotArgs, sweepSlotProblem, sweepSummary } from '../lib/sweep.mjs';
+import { coverageSummary, readRunOutput, sweepCoverage, sweepRunProblem, sweepRunResult, sweepSlotArgs, sweepSlotProblem, sweepSummary } from '../lib/sweep.mjs';
 import { cliFailpointOutcome, createCliRunner } from '../lib/cli-run.mjs';
 import { parseArgs } from '../lib/options.mjs';
 import { RunTimeoutError, runWithTimeout } from '../lib/report.mjs';
@@ -670,10 +670,11 @@ describe('fail point plans', () => {
     assert.equal(CRASHES_AND_DELAYS_LOAD.concurrency, 16);
   });
 
-  it('closeWhenReachable repeats the close until the buyer reaches the seller, and reports when it never does', async () => {
+  it('closeWhenReachable repeats the close until the reserve is released, and reports when it never is', async () => {
     let calls = 0;
-    const tb = (failures) => ({
-      closeAll: async () => { calls += 1; if (calls <= failures) throw new Error(`close ${calls}: seller-offline`); return {}; },
+    const closedAll = { results: { seller: 'closed' }, buyer: { reservedMicroUsdc: '0' } };
+    const tb = (failures, answer = () => { throw new Error(`close ${calls}: no answer`); }) => ({
+      closeAll: async () => { calls += 1; return calls <= failures ? answer() : closedAll; },
       waitFor: async (predicate, label, { timeoutMs, intervalMs }) => {
         for (let waited = 0; waited < timeoutMs; waited += intervalMs) { const value = await predicate(); if (value) return value; }
         throw new Error(`Timed out waiting for ${label}`);
@@ -681,9 +682,50 @@ describe('fail point plans', () => {
     });
     assert.deepEqual(await closeWhenReachable(tb(0)), { closed: true, attempts: 1, lastError: null });
     calls = 0;
-    assert.deepEqual(await closeWhenReachable(tb(2)), { closed: true, attempts: 3, lastError: 'close 2: seller-offline' });
+    assert.deepEqual(await closeWhenReachable(tb(2)), { closed: true, attempts: 3, lastError: 'close 2: no answer' });
     calls = 0;
-    assert.deepEqual(await closeWhenReachable(tb(99), { timeoutMs: 15_000, intervalMs: 5000 }), { closed: false, attempts: 3, lastError: 'close 3: seller-offline' });
+    assert.deepEqual(await closeWhenReachable(tb(99), { timeoutMs: 15_000, intervalMs: 5000 }), { closed: false, attempts: 3, lastError: 'close 3: no answer' });
+    // A close that answers without closing is not one: the seller was offline, or a reserve is still locked.
+    for (const answer of [{ results: { seller: 'seller-offline' }, buyer: { reservedMicroUsdc: '0' } }, { results: { seller: 'closed' }, buyer: { reservedMicroUsdc: '250000' } }]) {
+      calls = 0;
+      assert.deepEqual(await closeWhenReachable(tb(1, () => answer)), { closed: true, attempts: 2, lastError: `not closed: ${JSON.stringify(answer)}` });
+    }
+  });
+
+  it('crashes and delays fails when no close released the reserve while the points were armed', async (t) => {
+    t.mock.method(globalThis, 'setTimeout', (fn) => setImmediate(fn));
+    t.mock.method(console, 'log', () => {});
+    const runWith = async (closeAnswer) => {
+      const checks = [];
+      const metrics = {};
+      const crash = { who: 'seller:seller', point: 'store.after-write', hit: 1, spec: 'load', at: '2026-01-01T00:00:10.000Z', restartedAt: '2026-01-01T00:00:15.000Z' };
+      let armings = 0;
+      let armed = false;
+      const closesArmed = [];
+      const tb = {
+        seed: 1, prng: () => createPrng(1), event: async () => {}, timings: () => {}, metric: (name, value) => { metrics[name] = value; },
+        check: (name, ok, detail) => checks.push({ name, ok, detail }), checkGate: () => {}, assertNoCrashes: async () => {}, assertDeliveredWorkPaid: async () => {},
+        paymentSnapshot: async () => ({}), chat: async () => true, deliveries: async () => ({ byTag: {} }), summary: () => ({ metrics }),
+        load: async () => ({ results: [], startedAt: 0, loadMs: 60_000, restart: null, client: { streamed: { ttfb: {} }, nonStreamed: {} } }),
+        withFailpointRestart: (run) => run,
+        waitFor: async (predicate) => { for (let look = 0; look < 3; look += 1) { const value = await predicate(); if (value) return value; } throw new Error('Timed out'); },
+        closeAll: async () => { closesArmed.push(armed); return closeAnswer; },
+        faults: {
+          failpoints: async () => { armed = true; armings += 1; return { id: armings === 1 ? 'load' : 'close' }; },
+          clearFailpoints: async () => { armed = false; },
+          waitForFailpointRestarts: async ({ specIds }) => (specIds.includes('load') ? [crash] : []),
+          failpointCrashes: async () => [crash],
+          failpointJournal: async () => [{ pid: 1, point: crash.point, hit: 1, action: 'crash', spec: 'load' }],
+        },
+      };
+      await crashesAndDelays(tb);
+      return { failed: checks.filter((check) => !check.ok).map((check) => check.detail.error), closesArmed, attempts: metrics.crashesAndDelays.closeAttempts };
+    };
+    const closed = await runWith({ results: { seller: 'closed' }, buyer: { reservedMicroUsdc: '0' } });
+    assert.deepEqual(closed, { failed: [], closesArmed: [true], attempts: 1 });
+    const offline = await runWith({ results: { seller: 'seller-offline' }, buyer: { reservedMicroUsdc: '250000' } });
+    assert.deepEqual([offline.attempts, offline.closesArmed], [3, [true, true, true]]);
+    assert.match(offline.failed.join(), /^the close did not release the reserve while the fail points were armed: not closed: .*seller-offline/);
   });
 
   it('a crash record becomes the load\'s restart window', () => {
@@ -970,7 +1012,7 @@ describe('fail point preload', () => {
         const started = Date.now();
         for (let i = 0; i < 5; i += 1) await h.hit('chain.top-up.after-send');
         console.log('delayed');
-        for (;;) { h.hitSync('store.before-write'); process.stderr.write('alive ' + (Date.now() - started) + '\\n'); await new Promise((resolve) => setTimeout(resolve, 20)); }`;
+        while (Date.now() - started < 20_000) { h.hitSync('store.before-write'); process.stderr.write('alive ' + (Date.now() - started) + '\\n'); await new Promise((resolve) => setTimeout(resolve, 20)); }`;
       const lives = [];
       for (let life = 0; life < 2; life += 1) lives.push(await runWithPreload(script, { [FAILPOINTS_FILE_ENV]: specPath, STATE: failpointSharedStatePath(specPath) }));
       for (const life of lives) assert.deepEqual([life.signal, life.stdout], ['SIGKILL', 'delayed\n'], life.stderr);
@@ -1007,7 +1049,7 @@ describe('fail point preload', () => {
         const h = ${HANDLER};
         const started = Date.now();
         setTimeout(() => writeFileSync(process.env.STATE, JSON.stringify({ down: {}, graceUntil: new Date(Date.now() + 300).toISOString() })), 600);
-        for (;;) { h.hitSync('store.before-write'); console.log(Date.now() - started); await new Promise((resolve) => setTimeout(resolve, 20)); }`;
+        while (Date.now() - started < 20_000) { h.hitSync('store.before-write'); console.log(Date.now() - started); await new Promise((resolve) => setTimeout(resolve, 20)); }`;
       const result = await runWithPreload(script, { [FAILPOINTS_FILE_ENV]: specPath, STATE: failpointSharedStatePath(specPath) });
       assert.equal(result.signal, 'SIGKILL', result.stderr);
       const survivedUntil = Number(result.stdout.trim().split('\n').at(-1));
@@ -1073,6 +1115,16 @@ describe('fail point plumbing', () => {
     const run = readRunOutput(4, 1, '[failpoint] plan: crash the seller at seller.top-up.after-verify hit 4\n[testbench] FAIL load gate\n[testbench] rerun: pnpm testbench run stress-failpoint-close --seed 4\n');
     assert.equal(run.plan, 'crash the seller at seller.top-up.after-verify hit 4');
     assert.ok(sweepSummary('stress-failpoint-close', [run]).some((line) => line.includes('seed 4: failed  [crash the seller at seller.top-up.after-verify hit 4]')));
+  });
+
+  it('a seed passed only when its report can be read and says so', () => {
+    const run = readRunOutput(4, 0, '[testbench] PASSED: /Users/a b/reports/x/report.json\n');
+    assert.equal(run.report, '/Users/a b/reports/x/report.json');
+    assert.equal(sweepRunResult(run, { result: 'passed' }), 'passed');
+    assert.equal(sweepRunResult(run, { result: 'failed' }), 'failed');
+    assert.equal(sweepRunResult(run, null), 'no readable report');
+    assert.equal(sweepRunResult({ ...run, result: 'timeout' }, { result: 'timeout' }), 'timeout');
+    assert.equal(sweepRunResult({ ...run, result: 'error' }, null), 'error');
   });
 
   it('a cli node gets the preload and its spec file only when it is handed one', async () => {
@@ -1298,6 +1350,16 @@ describe('fail points in the scenario API', () => {
       assert.deepEqual((await tb.faults.waitForFailpointRestarts({ specIds: ['now'], who: 'seller:seller' })).map((record) => record.pid), [8]);
       second.restartError = 'buyer start timeout';
       await assert.rejects(tb.faults.waitForFailpointRestarts({ specIds: ['now'] }), /buyer did not come back after fail point store.after-write: buyer start timeout/);
+    });
+  });
+
+  it('a load that fails stops watching for crashes', async () => {
+    let looks = 0;
+    await withTb({ control: { health: async () => { looks += 1; return CLEAN_HEALTH; } } }, async (tb) => {
+      await assert.rejects(tb.load({ requests: 1, imageRatio: 1, failpointCrash: { who: 'seller:seller' } }), /imageRatio needs an imageModel/);
+      const before = looks;
+      await new Promise((resolveWait) => setTimeout(resolveWait, 1200));
+      assert.equal(looks, before);
     });
   });
 

@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { coverageSummary, parseSweepArgs, readRunOutput, sweepCoverage, sweepRunProblem, sweepSlotArgs, sweepSlotProblem, sweepSummary } from './lib/sweep.mjs';
+import { coverageSummary, parseSweepArgs, readRunOutput, sweepCoverage, sweepRunProblem, sweepRunResult, sweepSlotArgs, sweepSlotProblem, sweepSummary } from './lib/sweep.mjs';
 
 const cli = join(dirname(fileURLToPath(import.meta.url)), 'cli.mjs');
 
@@ -37,7 +37,7 @@ async function main() {
     const report = run.report ? await readFile(run.report, 'utf8').then(JSON.parse).catch(() => null) : null;
     taken = sweepRunProblem(report, seed);
     if (taken) break;
-    runs.push(run);
+    runs.push({ ...run, result: sweepRunResult(run, report) });
     coverages.push(report?.metrics?.failpointCoverage ?? null);
   }
   const coverage = sweepCoverage(coverages);

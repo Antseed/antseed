@@ -555,15 +555,25 @@ export async function warmUp(tb, model = STRESS_MODEL, label = 'warm-up') {
 }
 
 /**
- * Closes every channel, repeated until the buyer reaches the seller: after a seller restart no request reconnects the
- * two, the buyer does not look up a seller it just failed to reach for about 30 s, and a cooperative close needs the
- * seller found. Resolves with `{ closed, attempts, lastError }`; `closed` false when it never could within `timeoutMs`
- * (the oracle's own close then fails and says why).
+ * Closes every channel, repeated until the buyer reaches the seller and its reserve is released: after a seller
+ * restart no request reconnects the two, the buyer does not look up a seller it just failed to reach for about 30 s,
+ * and a cooperative close needs the seller found. A close that finds the seller offline answers without closing, so it
+ * does not count. Resolves with `{ closed, attempts, lastError }`; `closed` false when none did within `timeoutMs`.
  */
 export async function closeWhenReachable(tb, { timeoutMs = 120_000, intervalMs = 5000 } = {}) {
-  const errors = [];
-  const closed = await tb.waitFor(() => tb.closeAll().then(() => true, (error) => { errors.push(error.message); return false; }), 'the buyer to reach the restarted seller and close the channel', { timeoutMs, intervalMs }).catch(() => false);
-  return { closed, attempts: errors.length + (closed ? 1 : 0), lastError: errors.at(-1) ?? null };
+  let attempts = 0;
+  let lastError = null;
+  const close = async () => {
+    attempts += 1;
+    try {
+      const answer = await tb.closeAll();
+      if (answer.buyer.reservedMicroUsdc === '0' && !Object.values(answer.results).some((result) => result.endsWith('-offline'))) return true;
+      lastError = `not closed: ${JSON.stringify(answer)}`;
+    } catch (error) { lastError = error.message; }
+    return false;
+  };
+  const closed = await tb.waitFor(close, 'the buyer to reach the restarted seller and close the channel', { timeoutMs, intervalMs }).catch(() => false);
+  return { closed, attempts, lastError };
 }
 
 /** What one load measured, flat, for tb.timings and drift. */

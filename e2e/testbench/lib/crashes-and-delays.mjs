@@ -138,14 +138,16 @@ export async function crashesAndDelays(tb) {
           crashes = await settled();
           closeId = (await tb.faults.failpoints(who, closeSpec)).id;
           await sleep(IDLE_SETTLE_MS);
+          let close = null;
           for (let round = 0, seen = -1; round < MAX_CLOSE_ROUNDS; round += 1) {
             closeCrashes = await settled([closeId]);
             if (closeCrashes.length === seen) break;
             seen = closeCrashes.length;
-            const close = await closeWhenReachable(tb);
-            closeAttempts += close.attempts + (close.closed ? 0 : 1);
+            close = await closeWhenReachable(tb);
+            closeAttempts += close.attempts;
             await sleep(1000);
           }
+          if (!close.closed) throw new Error(`the close did not release the reserve while the fail points were armed: ${close.lastError}`);
         } catch (caught) {
           error = caught;
         }
