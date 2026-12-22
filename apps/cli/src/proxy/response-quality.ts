@@ -454,6 +454,11 @@ export class SseStreamTracker {
     if (text.length > 0) this.feedText(text)
   }
 
+  /** Whether an error event has been read by now. */
+  get failed(): boolean {
+    return this.hasError
+  }
+
   /** Ends the stream and says what it amounted to; later calls return the same summary. */
   finish(): SseStreamSummary {
     if (this.summary) return this.summary

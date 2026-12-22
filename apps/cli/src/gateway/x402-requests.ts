@@ -75,6 +75,8 @@ export interface RequestPayment {
   model: string
   signature: string
   requirements: PaymentRequirements<CantonExtra>
+  /** Whether the client is still owed an answer: the buyer does not have its request yet, or it failed. */
+  owed: boolean
 }
 
 /**
@@ -118,7 +120,7 @@ export class X402Requests {
       maxTimeoutSeconds: 60,
       extra: { assetTransferMethod: 'transfer-factory', paymentFlow: 'upfront', feePayer, synchronizerId, instrumentId: token, executeBeforeSeconds: 120 },
     }
-    return { id: createHash('sha256').update(`${requirements.amount} ${signature}`).digest('hex'), model, signature, requirements }
+    return { id: createHash('sha256').update(`${requirements.amount} ${signature}`).digest('hex'), model, signature, requirements, owed: true }
   }
 
   /** What is wrong with a payment, or null. It is not settled yet. */

@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
+import { STREAM_ERROR_CODE_TRAILER, STREAM_ERROR_TRAILER_HEADER } from '../http/stream-interruption.js'
 import { GatewayAccounting } from './accounting.js'
 import { tempDataDir } from './console-api/test-support.js'
 import { GatewayServer } from './server.js'
@@ -31,6 +32,16 @@ type Answer = (res: http.ServerResponse, req: http.IncomingMessage, body: string
 
 function json(res: http.ServerResponse, status: number, body: object): void {
   res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body))
+}
+
+const event = (delta: object, finish_reason: string | null = null) => `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`
+
+async function waitFor(check: () => boolean): Promise<void> {
+  const deadline = Date.now() + 3_000
+  while (!check()) {
+    assert.ok(Date.now() < deadline, 'timed out')
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
 }
 
 /** A gateway that sells `FILE`, in front of a buyer and a facilitator whose answers a test can replace. */
@@ -207,8 +218,44 @@ test('a payment whose request failed buys one more try at the same price, also a
   assert.equal(settled.length, 2)
 })
 
+test('an answer that breaks off, or is an error, does not use its payment', async (t) => {
+  const { store, answers, settled, open, ask } = await sell(t)
+  const stream = async (start: string, finish: (res: http.ServerResponse) => unknown) => {
+    answers.buyer = (res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream', trailer: STREAM_ERROR_TRAILER_HEADER }).write(start)
+      setTimeout(() => finish(res), 20)
+    }
+    const [res] = await once(open('tx-1', { stream: true }), 'response') as [http.IncomingMessage]
+    await new Promise((resolve) => res.on('error', () => {}).on('close', resolve).resume())
+    return res.statusCode
+  }
+  const hel = event({ content: 'Hel' })
+  for (const [start, fail] of [
+    [hel, (res) => res.destroy()],
+    [hel, (res) => {
+      res.addTrailers({ [STREAM_ERROR_CODE_TRAILER]: 'seller_failed' })
+      res.end()
+    }],
+    // The buyer ends a stream that it did not translate as if it were whole.
+    [hel, (res) => res.end()],
+    [hel, (res) => res.end('event: error\ndata: {"error":{"message":"The provider failed"}}\n\ndata: [DONE]\n\n')],
+    [': waiting\n\n', (res) => res.end()],
+  ] as Array<[string, (res: http.ServerResponse) => unknown]>) assert.equal(await stream(start, fail), 200)
+  // A provider can fail with status 200, also when a part of its answer is there.
+  const error = { message: 'The provider failed' }
+  const choice = { message: { role: 'assistant', content: 'Hel' }, finish_reason: 'stop' }
+  for (const failure of [{ error }, { choices: [] }, { error, choices: [choice] }, { choices: [{ ...choice, error }] }, { choices: [{ ...choice, finish_reason: 'error' }] }]) {
+    answers.buyer = (res) => json(res, 200, failure)
+    assert.equal((await ask('tx-1')).status, 200)
+  }
+  assert.equal(await stream(hel, (res) => res.end(event({ content: 'lo' }) + event({}, 'stop'))), 200)
+  assert.equal((await ask('tx-1')).status, 402)
+  assert.equal(settled.length, 1)
+  assert.equal(store.listRequests({ status: 'ok' }).length, 1)
+})
+
 test('a client that leaves before its request is sent keeps its payment, one that leaves later has used it', async (t) => {
-  const { answers, served, settled, restart, open, ask } = await sell(t)
+  const { answers, buyerServer, logged, served, settled, restart, open, ask } = await sell(t)
   const { buyer, settle } = answers
   const leave = async (req: http.ClientRequest) => {
     req.on('error', () => {})
@@ -224,13 +271,21 @@ test('a client that leaves before its request is sent keeps its payment, one tha
   answers.settle = settle
   await ask(null)
   assert.equal(served.length, 0)
+
+  // Once it is paid, it waits for a buyer that is restarting.
+  const { port } = buyerServer.address() as AddressInfo
+  await new Promise((resolve) => buyerServer.close(resolve))
+  const waiting = open('tx-1')
+  await waitFor(() => logged.some((message) => message.includes('until the buyer is back')))
+  await leave(waiting)
+  await once(buyerServer.listen(port, '127.0.0.1'), 'listening')
   assert.equal((await ask('tx-1')).status, 200)
   assert.equal(settled.length, 1)
 
-  const stream = async (payment: string) => {
+  const stream = async (payment: string, status = 200) => {
     const streaming = new Promise<http.IncomingMessage>((resolve) => {
       answers.buyer = (res, req) => {
-        res.writeHead(200, { 'content-type': 'text/event-stream' }).write('data: {}\n\n')
+        res.writeHead(status, { 'content-type': 'text/event-stream' }).write(event({ content: 'Hel' }))
         resolve(req)
       }
     })
@@ -240,14 +295,29 @@ test('a client that leaves before its request is sent keeps its payment, one tha
     answers.buyer = buyer
     return { late, upstream }
   }
-  const { late, upstream } = await stream('tx-2')
-  await Promise.all([once(upstream.socket, 'close'), leave(late)])
-  assert.equal((await ask('tx-2', { stream: true })).status, 402)
+  for (const [payment, status, next] of [['tx-2', 200, 402], ['tx-3', 503, 200]] as const) {
+    const { late, upstream } = await stream(payment, status)
+    await Promise.all([once(upstream.socket, 'close'), leave(late)])
+    assert.equal((await ask(payment, { stream: true })).status, next)
+  }
+  // The gateway reads a 402 of the buyer to its end before it answers.
+  const failing = new Promise<http.IncomingMessage>((resolve) => {
+    answers.buyer = (res, req) => {
+      res.writeHead(402, { 'content-type': 'application/json' }).write('{')
+      resolve(req)
+    }
+  })
+  const unanswered = open('tx-7')
+  const upstream = await failing
+  await ask(null)
+  answers.buyer = buyer
+  await Promise.all([once(upstream.socket, 'close'), leave(unanswered)])
+  assert.equal((await ask('tx-7')).status, 200)
 
   // When the gateway stops first, the payment still buys the request.
-  await stream('tx-3')
+  await stream('tx-4')
   await restart()
-  assert.equal((await ask('tx-3', { stream: true })).status, 200)
+  assert.equal((await ask('tx-4', { stream: true })).status, 200)
 })
 
 test('a payment with an unknown outcome is answered 503, never 402', async (t) => {

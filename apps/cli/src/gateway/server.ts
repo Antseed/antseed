@@ -43,6 +43,7 @@ import type { Quote, RequestPayment, X402Requests } from './x402-requests.js'
 import type { ApiKeyRecord, GatewayStore, PresetRecord, RequestError, RequestRouter } from './store.js'
 import { GATEWAY_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
+import { SseStreamTracker } from '../proxy/response-quality.js'
 import { streamFingerprint, type ResumableStream, type StreamResumeStore } from './stream-resume.js'
 import type { RetailPriceMap } from '@antseed/node/retail-prices'
 
@@ -87,6 +88,8 @@ const MAX_BODY_BYTES = 64 * 1024 * 1024
 const CHAT_COMPLETIONS_PATH = '/v1/chat/completions'
 /** A payment on Canton is a header of up to 16 KiB, which is Node's default limit for all headers together. */
 const MAX_SOLD_HEADER_BYTES = 32 * 1024
+/** A longer response is no answer to a sold request, whose output is limited. */
+const MAX_SOLD_ANSWER_BYTES = 4 * 1024 * 1024
 /** How much of a failed response is read for its error code and message. */
 const MAX_ERROR_BODY_BYTES = 16 * 1024
 const MAX_ERROR_MESSAGE_CHARS = 500
@@ -188,8 +191,8 @@ interface ForwardedRequest {
   buyerAgent?: http.Agent
   /** Identifies a retry of this request (`streamFingerprint`); null when its stream is not kept for one. */
   resumeKey: string | null
-  /** Bought with x402 by a client without an API key. */
-  sold: boolean
+  /** What a client without an API key bought it with; null for a request with a key. */
+  payment: RequestPayment | null
 }
 
 /** A buyer wallet's deposits, as decimal USDC strings. */
@@ -589,7 +592,7 @@ export class GatewayServer {
         remainingUsdc: admission.remainingUsdc,
         ...(buyerAgent ? { buyerAgent } : {}),
         resumeKey,
-        sold: Boolean(sales),
+        payment,
       }
       try {
         this._options.store.startRequest({
@@ -899,13 +902,13 @@ export class GatewayServer {
   }
 
   /** The buyer's out-of-credits 402 rewritten for the key's workspace, or null to pass it on unchanged. */
-  private async _workspaceOutOfCredits({ key, sold }: ForwardedRequest, body: Buffer): Promise<Buffer | null> {
+  private async _workspaceOutOfCredits({ key, payment }: ForwardedRequest, body: Buffer): Promise<Buffer | null> {
     // Any other 402 (a seller's own, say) passes through without a store read or an address lookup.
     const parsed = parseBuyerOutOfCredits(body)
     if (!parsed) return null
     this._options.alerts?.outOfCredits(key)
     // Whoever bought this request has no part in the workspace or its wallet.
-    if (sold) return null
+    if (payment) return null
     try {
       const workspace = this._options.store.getWorkspace(key.workspaceId)
       if (!workspace) return null
@@ -976,6 +979,7 @@ export class GatewayServer {
       finish = (status: number, buyerRequestId: string | null, acceptanceStatus: number = status): void => {
         if (finished) return
         finished = true
+        if (request.payment && status >= 400) request.payment.owed = true
         const finishedAt = Date.now()
         const latencyMs = reportedLatency ?? finishedAt - startedAt
         const responseContent = observability.logContent ? truncateContent(Buffer.concat(responseChunks)) : null
@@ -1054,6 +1058,7 @@ export class GatewayServer {
       const send = (): void => {
         retryTimer = null
         onUpstreamResponseError = null
+        if (request.payment) request.payment.owed = false
         upstream = http.request({
           hostname: '127.0.0.1',
           port: buyerPort,
@@ -1064,7 +1069,8 @@ export class GatewayServer {
         }, (upstreamRes) => {
           const upstreamStatus = upstreamRes.statusCode ?? 502
           // A sold request is paid for: a 402 here is about the gateway's credits, not its client's.
-          const status = request.sold && upstreamStatus === 402 ? 503 : upstreamStatus
+          const status = request.payment && upstreamStatus === 402 ? 503 : upstreamStatus
+          if (request.payment && status >= 400) request.payment.owed = true
           const buyerRequestId = firstHeader(upstreamRes.headers['x-antseed-request-id']) || null
           sellerPeerId = firstHeader(upstreamRes.headers['x-antseed-peer-id']).slice(0, 200) || null
           servedModel = firstHeader(upstreamRes.headers['x-antseed-service']).slice(0, 200) || null
@@ -1209,8 +1215,10 @@ export class GatewayServer {
             return
           }
           res.writeHead(status, responseHeaders)
+          const isAnswer = request.payment && status < 400 ? readSoldAnswer(upstreamRes, request.payment) : null
           const finishCompleteStream = (): boolean => {
             const streamError = readStreamErrorTrailer(upstreamRes)
+              ?? (isAnswer?.() === false ? { code: 'upstream_stream_interrupted', message: 'The seller sent no whole answer' } : null)
             if (streamError) {
               gatewayError = streamError
               finish!(status >= 400 ? status : 502, buyerRequestId, status)
@@ -1259,6 +1267,7 @@ export class GatewayServer {
             // A capped video create or a request bound to a verified buyer socket is not held across a
             // buyer restart: the replacement buyer may predate the required price-enforcement capability.
             if (!request.buyerAgent && !(request.video?.action === 'create' && request.remainingUsdc !== null) && this._holdForBuyer(refusedSince)) {
+              if (request.payment) request.payment.owed = true
               retryTimer = setTimeout(send, BUYER_RETRY_INTERVAL_MS)
               return
             }
@@ -1357,9 +1366,9 @@ export class GatewayServer {
         return false
       }
       res.once('close', () => {
-        // A client that leaves before its answer ends has used its payment: a seller may have been paid.
-        // When this gateway stops first, the payment still buys the request.
-        const answered = res.writableFinished ? res.statusCode < 400 : this._server !== null
+        // A client that leaves once the buyer has its request has used its payment: a seller may have been paid.
+        // When the request failed or this gateway stopped first, the payment buys another try.
+        const answered = !payment.owed && (res.writableFinished || this._server !== null)
         try {
           sales.finish(payment, answered)
         } catch (error) {
@@ -1779,6 +1788,33 @@ function collectPrefix(stream: http.IncomingMessage, maxBytes: number): Buffer[]
     bytes += chunk.length
   })
   return chunks
+}
+
+/**
+ * Reads a sold request's response as it passes: the function returned says, once it has ended, whether it is a
+ * whole answer. A provider can fail with status 200, and a stream that the buyer did not translate has no error
+ * trailer. An empty answer counts: a seller was paid for it, and any prompt can ask for one.
+ */
+function readSoldAnswer(response: http.IncomingMessage, payment: RequestPayment): () => boolean {
+  const contentType = firstHeader(response.headers['content-type']).toLowerCase()
+  if (contentType.startsWith('text/event-stream')) {
+    const events = new SseStreamTracker(contentType)
+    response.on('data', (chunk: Buffer) => {
+      events.feed(chunk)
+      // A client can leave as soon as it has read the error.
+      if (events.failed) payment.owed = true
+    })
+    return () => {
+      const { hasError, streamState } = events.finish()
+      return !hasError && streamState !== 'unfinished' && streamState !== 'no_events'
+    }
+  }
+  const body = collectPrefix(response, MAX_SOLD_ANSWER_BYTES)
+  return () => {
+    const answer = parseJsonBody(Buffer.concat(body), undefined)
+    const choice = Array.isArray(answer?.['choices']) ? jsonObject(answer['choices'][0]) : null
+    return choice !== null && !answer?.['error'] && !choice['error'] && choice['finish_reason'] !== 'error'
+  }
 }
 
 /** Feeds a successful model response to a usage reader as it streams; a reader error only stops reading. */
