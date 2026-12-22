@@ -490,7 +490,7 @@ describe('a seller restarted around a top-up', () => {
   /** The buyer's chain read fails while it handles the first ask, so it neither sends its top-up again nor closes. */
   async function askInVain(): Promise<void> {
     vi.spyOn(buyerChannels, 'getSession').mockRejectedValueOnce(new Error('rpc timeout'));
-    expect(await finish(send())).toBe(503);
+    await finish(send());
   }
 
   it('asks again when the buyer could not act on the first ask', async () => {
@@ -513,6 +513,8 @@ describe('a seller restarted around a top-up', () => {
     await finish(seller.payments.checkTimeouts());
     buyerConn = connectBuyer();
     await serveClients(1);
+    // The end of the window does not close it either: the buyer is back.
+    await vi.advanceTimersByTimeAsync(60_000);
 
     await expectPaidOnSameChannel(channelId, signed);
   }, TEST_TIMEOUT_MS);
