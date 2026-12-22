@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { decodeMetadata, encodeMetadata, encodeMetadataForSigning, getMetadataCodec, SERVED_METADATA_VERSIONS } from '../src/discovery/metadata-codec.js';
 import { validateMetadata } from '../src/discovery/metadata-validator.js';
-import type { PeerMetadata } from '../src/discovery/peer-metadata.js';
+import { METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metadata.js';
 
 // Every field each version knows. The v10-v12 hashes are of the bytes the
 // codec signed before it was split into per-version files, v13's of the bytes
@@ -131,6 +131,8 @@ describe('metadata signing bytes', () => {
       expect(validateMetadata(latest)).toEqual([]);
       const document = getMetadataCodec(version).fromLatest(latest);
       expect(document.version).toBe(version);
+      // The newest version drops nothing, so its layout must build on every earlier one.
+      if (version === METADATA_VERSION) expect(document).toEqual(latest);
       expect(validateMetadata(document)).toEqual([]);
       const decoded = decodeMetadata(encodeMetadata(document));
       expect(decoded.version).toBe(version);
