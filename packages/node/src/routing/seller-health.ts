@@ -471,7 +471,7 @@ export function scoreAdaptiveRoute(
     stale: now - lastObservedAt >= SELLER_STALE_AFTER_MS,
     stats,
     observedFirstTokenMs: ownFirstTokenMs,
-    observedTokensPerSecond: ownTokensPerSecond,
+    observedTokensPerSecond: shape.media ? null : ownTokensPerSecond,
   }
 }
 

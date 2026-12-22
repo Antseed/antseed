@@ -2102,10 +2102,10 @@ export class BuyerProxy {
 
   private _attemptTimeoutMs(
     timedLike: { peerId: string; serviceId: string },
-    shape: Pick<RouteRequestShape, 'outputTokens' | 'streamed' | 'media'>,
+    shape: Pick<RouteRequestShape, 'outputTokens' | 'streamed'>,
   ): number | null {
     const stats = this._sellerHealth.stats(timedLike.peerId, this._healthServiceKey(timedLike.serviceId), this._now())
-    return adaptiveFirstTokenTimeoutMs(stats, shape.media ? 0 : shape.outputTokens, shape.streamed === true)
+    return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, shape.streamed === true)
   }
 
   /** A seller answered: count the success and how fast the answer came. */
@@ -6265,7 +6265,7 @@ export class BuyerProxy {
     const clientWantsStreaming = requestWantsStreaming(serializedReq.headers, serializedReq.body)
     let adaptResponse: ((response: SerializedHttpResponse) => ServiceApiResponseTransformResult) | null = null
     let streamResponseAdapter: ReturnType<typeof createStreamingAdapter> = null
-    const timedOutputTokens = (usage: { outputTokens: number }): number => isMediaProtocol(requestProtocol) ? 0 : usage.outputTokens
+    const media = isMediaProtocol(requestProtocol)
     // The end of a reply that was not streamed, on either path: whether to ask
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
@@ -6304,7 +6304,7 @@ export class BuyerProxy {
         return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
-        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: timedOutputTokens(telemetry.usage), streamed: false })
+        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: media ? 0 : telemetry.usage.outputTokens, streamed: false })
       }
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
@@ -6690,7 +6690,7 @@ export class BuyerProxy {
             this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, {
               firstTokenMs: sellerClock.elapsedAt(started.at),
               streamMs: finishedAt - started.at,
-              outputTokens: timedOutputTokens(telemetry.usage),
+              outputTokens: media ? 0 : telemetry.usage.outputTokens,
               streamed: true,
             })
           }
