@@ -632,6 +632,15 @@ test('true-low and non-caching sellers are clean (never DIFF) and measured low, 
   assert.ok(codesOf('S9').has('TOKEN_SIZED_READ'))
   assert.ok(codesOf('X3').has('AUDIT_BELOW_CHAIN'))
   assert.ok(codesOf('X1').has('LOW_RECOGNITION'))
+  // Warm calls that write the prefix and read some of it, below a hit: read, only not enough of it.
+  const partly = runCanary(seller('S4'), { seed: 7 })
+  for (const { usage } of partly.sessions.flatMap((session) => session.calls)) {
+    if (usage && usage.cacheWrite > 0) usage.cachedRead = Math.floor(usage.totalInput * 0.3)
+  }
+  const partial = judgeCacheRecognition(partly)
+  assert.equal(partial.hits, 0)
+  const reasons = new Set(partial.findings.map((finding) => finding.code))
+  assert.deepEqual([reasons.has('WRITES_NEVER_READ'), reasons.has('TOKEN_SIZED_READ')], [false, true])
 })
 
 test('cache recognition never makes the check flag: an honest cache judged clean whatever its h', () => {

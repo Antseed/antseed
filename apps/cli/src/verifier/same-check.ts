@@ -10,7 +10,7 @@ import {
   type AuditCheckId, type ConfirmationOnlyCheckId, type ConfirmationOnlyFinding, type ScopedConfirmation,
 } from './audit-checks.js'
 import { adjudicateQuestions } from './model-audit.js'
-import { modelCheckFlag } from './publish/projection.js'
+import { describeBits, modelCheckFlag } from './publish/projection.js'
 import { assertQuestionsFromSignedBytes } from './signed-questions.js'
 import { proxyAuditEvidenceHash, type ProxyAuditEvidenceV1 } from './proxy-evidence.js'
 import type { SubmissionCandidate } from './submission-delta.js'
@@ -107,6 +107,13 @@ export type SameCheckCandidate = SubmissionCandidate & {
    * decided for alone (`scopeConfirmation`); absent on a first look, and on a confirmation of another contract's report.
    */
   confirming?: ScopedConfirmation
+  /**
+   * For a contract whose tests can stand for several check bits (billing): the bits this result's DIFF raises, and the
+   * bits it could not judge. The contract counts each bit by itself, so a DIFF confirms only a report that names one of
+   * its bits, and a SAME clears none it could not judge.
+   */
+  faultFlags?: number
+  unjudgedFlags?: number
 }
 
 export interface PublishedFlagReader {
@@ -160,6 +167,8 @@ export interface FirstFlag {
   evidenceHash: string
   reportedAt: number
   checks: AuditCheckId[]
+  /** The contract's check bits its report names (`ReportEvent.checkFlags`); 0 or absent when it names none. */
+  checkFlags?: number
 }
 
 /**
@@ -275,9 +284,21 @@ export function decide(
           + 'a confirmation needs fresh material, so it is not sent',
       }
     }
-    const sameCheck = AUDIT_CHECK_IDS.find((check) => first.checks.includes(check) && answeringOwn.includes(check)) ?? null
+    const waitingFlags = first.checkFlags ?? 0
+    const sameBits = waitingFlags === 0 || candidate.faultFlags === undefined || (waitingFlags & candidate.faultFlags) !== 0
+    const sameCheck = sameBits ? AUDIT_CHECK_IDS.find((check) => first.checks.includes(check) && answeringOwn.includes(check)) ?? null : null
     const passedCheck = AUDIT_CHECK_IDS.find((check) => first.checks.includes(check) && clearing.includes(check))
     const between = first.checks.filter((check) => answeringBetween.includes(check))
+    // Never cleared by an audit that could not judge what the report accuses (output beside hidden reasoning, say).
+    const unjudged = waitingFlags & (candidate.unjudgedFlags ?? 0)
+    if (candidate.verdict === VERIFIER_VERDICT.SAME && unjudged !== 0) {
+      return {
+        kind: 'exclude',
+        code: 'repeated-test-open',
+        confirmation: record(null),
+        reason: `this audit could not judge what the waiting report accuses (${describeBits(unjudged)}), so it does not clear it and is not sent`,
+      }
+    }
     // A confirmation always sends its result (Alex, 25 November), as its audit decided it (`verdictOf`): DIFF only when
     // the same test flagged again, SAME when the repeated test passed or the questions say SAME with nothing that counts
     // flagging, otherwise UNDETERMINED, its last attempt's. The report is answered either way.
@@ -287,7 +308,7 @@ export function decide(
           ? { kind: 'send', confirmation: record(sameCheck) }
           // Never from `verdictOf`, which makes a confirmation DIFF only on the same test: another test's DIFF would be
           // counted with the waiting one by the contract.
-          : { kind: 'exclude', code: 'other-test-only', confirmation: record(null), reason: `the waiting DIFF was flagged by ${describeChecks(first.checks)} and this audit by ${describeChecks(ownChecks)}; a DIFF is confirmed only by the same check, so it is not sent` }
+          : { kind: 'exclude', code: 'other-test-only', confirmation: record(null), reason: `the waiting DIFF was flagged by ${describeChecks(first.checks)} and this audit by ${describeChecks(ownChecks)}; a DIFF is confirmed only by the same check${sameBits ? '' : ` and check bit (${describeBits(waitingFlags)} waits)`}, so it is not sent` }
       }
       if (candidate.verdict === VERIFIER_VERDICT.SAME) return { kind: 'send', confirmation: record(null, passedCheck, between) }
       return { kind: 'send', confirmation: record(null) }
@@ -399,6 +420,7 @@ export function firstFlagReader(reader: PublishedFlagReader): (report: ReportEve
           evidenceHash: published.evidenceHash,
           reportedAt: await reader.blockTimestamp(report.blockNumber),
           checks,
+          ...(named === 0 ? {} : { checkFlags: named }),
         }
       })()
       flags.set(flagKey, flag)

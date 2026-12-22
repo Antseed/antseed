@@ -813,8 +813,8 @@ export interface AuditVerdict {
  * 2. every repeated test passed (or, for FLIPS, scored between its bars where that clears): SAME, which clears the
  *    waiting DIFF, whatever another test found here (its flag is asked again at the seller's next audit, where it goes
  *    the usual two-auditor way);
- * 3. the questions say SAME and no counting test flagged (except when an `input-overhead` confirmation is still open,
- *    which clears only on a corroborated `input-overhead` pass);
+ * 3. the questions say SAME and no counting test flagged (except when an `input-overhead` or `billing` confirmation is
+ *    still open, which clears only on that test's own pass);
  * 4. otherwise (another counting test flagged while the repeat did not pass, or nothing decided): UNDETERMINED. It is
  *    an undecided confirmation (`undecidedConfirmation`): asked again within its attempts, and its last attempt is
  *    sent, so the waiting DIFF is answered. Another test's flag is never sent as a DIFF that answers this report: the

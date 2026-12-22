@@ -50,6 +50,8 @@ const BILLING_AUDITS = getAddress('0x' + '0b'.repeat(20))
 interface MockBilling {
   submit?: (submit: BillingSubmitInput) => Promise<{ hash: string; blockNumber: number; logs: [] }>
   canAct?: () => boolean
+  /** In a verification registry slot; default true. */
+  attached?: () => boolean
   /** Read on every call, so a test can change the chain between the preparation and a send. */
   serviceEvents?: () => ServiceBillingAuditedEvent[]
   modelEvents?: ModelAuditedEvent[]
@@ -57,6 +59,8 @@ interface MockBilling {
 
 function mockV2Suite(input: {
   billing?: MockBilling
+  /** KBF V2's report reads fail, as with its RPC down. */
+  kbfReadFails?: () => boolean
   epoch: bigint
   pendingNonce?: number
   latestNonce?: number
@@ -92,6 +96,7 @@ function mockV2Suite(input: {
       },
     },
     assertWiring: async () => {},
+    billingAttached: async () => billing?.attached?.() ?? true,
     firstBlockAtOrAfter: async () => 10n,
     agentOwner: async () => sellerOwner,
     agentOwners: async (ids: readonly bigint[]) => ids.map(() => sellerOwner),
@@ -114,7 +119,7 @@ function mockV2Suite(input: {
       reportKey: async () => '0x' + '00'.repeat(32),
       reportOf: async () => VERIFIER_VERDICT.NONE,
       reportChecksOf: async () => 0,
-      queryServiceAudits: async () => input.serviceEvents?.() ?? [],
+      queryServiceAudits: async () => { if (input.kbfReadFails?.()) throw new Error('kbf rpc down'); return input.serviceEvents?.() ?? [] },
       queryModelAudits: async () => input.modelEvents ?? [],
       simulateSubmit: async () => {},
       errorName: () => null,
@@ -741,6 +746,25 @@ test('a missing billing role or a failing billing read never stops KBF V2', asyn
   assert.match((await unsentEpochRuns(broken.evidenceDir, '7'))!.outstanding!.items[0]!, /billing audits of epoch 7 could not be prepared \(rpc down\)/)
 })
 
+test('KBF V2 audits that cannot be prepared never stop the billing audits, and the submit still fails', async (t) => {
+  const fixture = await billingRuns(t, [{ epoch: '7' }])
+  const down = mockV2Suite({ epoch: 7n, billing: {}, kbfReadFails: () => true })
+  await assert.rejects(submitFixture(fixture, down.suite), /kbf rpc down/)
+  assert.deepEqual([down.calls.length, down.billingCalls.length], [0, 1])
+  assert.match((await unsentEpochRuns(fixture.evidenceDir, '7'))!.outstanding!.items[0]!, /KBF V2 audits of epoch 7 could not be prepared \(kbf rpc down\)/)
+
+  const alone = await prepareFixtureRun(t, '7')
+  await assert.rejects(submitFixture(alone, mockV2Suite({ epoch: 7n, kbfReadFails: () => true }).suite), /kbf rpc down/)
+})
+
+test('billing audits the owner took out of the registry are not sent, and KBF V2 is', async (t) => {
+  const fixture = await billingRuns(t, [{ epoch: '7' }])
+  const detached = mockV2Suite({ epoch: 7n, billing: { attached: () => false } })
+  const { lines } = await captured(() => submitFixture(fixture, detached.suite))
+  assert.deepEqual([detached.calls.length, detached.billingCalls.length], [1, 0])
+  assert.ok(lines.some((line) => /in no verification registry slot/.test(line)))
+})
+
 test('without a publication a billing FAULT is held and the model\'s SAME still goes out', async (t) => {
   const fixture = await billingRuns(t, [{ epoch: '7', overbills: true }])
   const mock = mockV2Suite({ epoch: 7n, billing: {} })
@@ -807,10 +831,10 @@ async function waitingBillingFault(t: test.TestContext) {
   t.after(() => new Promise((done) => server.close(done)))
   const testGatewayUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`
 
-  const submit = async (audits: FixtureAudit[]) => {
+  const submit = async (audits: FixtureAudit[], now = '02:00:00') => {
     await writeSignedAuditRun({ ...dirs('second'), runId: 'run-1', epoch: '7', auditor, completedAt: '2026-10-07T01:30:00.000Z', audits })
     const mock = mockV2Suite({
-      epoch: 7n, roster: [first.address, auditor.address], blockTime: (block) => atEpochTime(block === 15 ? '00:10:00' : '02:00:00'),
+      epoch: 7n, roster: [first.address, auditor.address], blockTime: (block) => atEpochTime(block === 15 ? '00:10:00' : now),
       billing: {
         serviceEvents: () => [billingEvent(first.address, { agentId: 2n, modelHash: modelHash(WAITING_MODEL), serviceHash: serviceHash(WAITING_MODEL), transactionHash: FIRST_TX })],
         modelEvents: [{
@@ -844,9 +868,12 @@ test('a billing confirmation offered beside the seller\'s latest result answers 
 test('an offered result no billing test ran for never takes the place of the seller\'s latest billing result', async (t) => {
   const { base, overbilled, confirming, submit } = await waitingBillingFault(t)
   // The latest result is a first look that flags the same check; an older attempt at the report never reached the billing test.
+  // That attempt is asked again and holds the model until the epoch is nearly over.
   const { mock, dropped } = await submit([
-    await overbilled(), { ...base, auditSalt: 'report', offeredAsAlternate: true, ...confirming },
-  ])
+    await overbilled(),
+    // Its questions say SAME, but a confirmation of a billing report is decided by the billing test alone.
+    { ...base, verdict: 'UNDETERMINED', questionsVerdict: 'SAME', auditSalt: 'report', offeredAsAlternate: true, ...confirming },
+  ], '23:50:00')
   assert.deepEqual(billingRows(mock.billingCalls), [[7n, [[2n, BILLING_VERDICT.FAULT, INPUT_OVERBILL]]]])
   assert.deepEqual(dropped.filter((row) => row.audit === 'billing'), [])
 })

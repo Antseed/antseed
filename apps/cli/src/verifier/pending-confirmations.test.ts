@@ -24,6 +24,7 @@ import {
   pendingConfirmations,
   verdictTallies,
   waitingReportBlocks,
+  auditableConfirmation,
   mergeConfirmationTargets,
   type ConfirmationTarget,
   type ReportEvent,
@@ -736,6 +737,12 @@ test('a seller both contracts wait for is confirmed once for both; on two servic
 
   const [model, billing] = [target('model-a', ['kbf'], 1_000), target('model-a-fast', ['tokens'], 2_000)]
   assert.deepEqual(merged(model, billing), { ...model, next: billing })
+  // The second goes first when only its service can be audited now, and the first waits behind it.
+  const pair = merged(model, billing)
+  const with_ = (...services: string[]) => auditableConfirmation(pair, (service) => services.includes(service))
+  assert.deepEqual(with_('model-a-fast'), { ...billing, next: model })
+  assert.deepEqual([with_('model-a', 'model-a-fast'), with_('model-a'), with_()], [pair, pair, pair])
+  assert.deepEqual(auditableConfirmation(model, () => false), model)
 
   // A seller only one contract waits for stays as it is.
   assert.deepEqual(mergeConfirmationTargets([new Map(), of(billing)]).get('model-a')!.get('5'), billing)

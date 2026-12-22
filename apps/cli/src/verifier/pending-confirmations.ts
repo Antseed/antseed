@@ -567,6 +567,16 @@ function mergeTargets(first: ConfirmationTarget, second: ConfirmationTarget): Co
 }
 
 /**
+ * The confirmation a run audits a seller for: the first, or its `next` when only that one's service can be audited now,
+ * so a contract waiting on a service the seller no longer offers never keeps the other's report waiting. The first stays
+ * behind it.
+ */
+export function auditableConfirmation(target: ConfirmationTarget, canAudit: (service: string) => boolean): ConfirmationTarget {
+  const { next, ...first } = target
+  return next && !canAudit(first.service) && canAudit(next.service) ? { ...next, next: first } : target
+}
+
+/**
  * Whether a result this auditor already has for the seller answers its waiting confirmation once
  * submitted: it is for the reported service and newer than this auditor's last report on it. An
  * older result was already submitted, in a round the contract no longer counts, and a result for

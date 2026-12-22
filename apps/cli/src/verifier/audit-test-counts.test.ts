@@ -48,11 +48,11 @@ test('the table holds every test with a record: the cap check and FLIPS do not c
     'output-offset': { counts: true, blocksSame: false },
     flips: { counts: false, blocksSame: false },
     'input-overhead': { counts: true, blocksSame: false, clearsOnlyByOwnPass: true },
-    billing: { counts: true, blocksSame: false },
+    billing: { counts: true, blocksSame: false, clearsOnlyByOwnPass: true },
   })
   for (const id of findings) assert.equal(testBlocksSame(id), false, id)
-  assert.equal(testClearsOnlyByOwnPass('input-overhead'), true)
-  for (const id of findings.filter((entry) => entry !== 'input-overhead')) assert.equal(testClearsOnlyByOwnPass(id), false, id)
+  const ownPass = ['input-overhead', 'billing']
+  for (const id of findings) assert.equal(testClearsOnlyByOwnPass(id), ownPass.includes(id), id)
   assert.equal(testClearsOnlyByOwnPass('kbf'), false)
   assert.equal(testBlocksSame('kbf'), true, 'the questions decide a SAME themselves')
   assert.ok(AUDIT_CHECK_IDS.includes('kbf'))

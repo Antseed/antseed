@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { VERIFIER_VERDICT, modelHash, serviceHash } from '@antseed/node/payments'
 import type { ReportEvent } from './pending-confirmations.js'
-import { alreadyJudgedByOther, opinionKey, otherOpinions, thirdOpinionFilter, thirdOpinionReason } from './third-opinion.js'
+import { alreadyJudgedByOther, alreadyJudgedOnEveryContract, opinionKey, otherOpinions, thirdOpinionFilter, thirdOpinionReason } from './third-opinion.js'
 
 const ME = '0x1000000000000000000000000000000000000001'
 const A = '0x2000000000000000000000000000000000000002'
@@ -131,6 +131,15 @@ test('the planner asks per seller with every service name the model is audited u
   assert.notEqual(alreadyJudgedByOther(opinions, 7n, [SERVICE, 'alias-a'], MODEL), null)
   assert.equal(alreadyJudgedByOther(opinions, 7n, [SERVICE], MODEL), null)
   assert.equal(alreadyJudgedByOther(opinions, 9n, [SERVICE, 'alias-a'], MODEL), null)
+})
+
+test('a KBF opinion alone never keeps a seller from its billing audit', () => {
+  const judged = otherOpinions([event({ auditor: A, verdict: VERIFIER_VERDICT.SAME, reports: 1, required: 1 })], ME)
+  assert.equal(alreadyJudgedOnEveryContract([judged, new Map()], 7n, [SERVICE], MODEL), null)
+  assert.notEqual(alreadyJudgedOnEveryContract([judged, judged], 7n, [SERVICE], MODEL), null)
+  // An auditor that can report to KBF V2 alone skips it as before.
+  assert.notEqual(alreadyJudgedOnEveryContract([judged], 7n, [SERVICE], MODEL), null)
+  assert.equal(alreadyJudgedOnEveryContract([], 7n, [SERVICE], MODEL), null)
 })
 
 test('two keys with one payout gave one opinion, and a sibling key\'s report is this auditor\'s own', () => {

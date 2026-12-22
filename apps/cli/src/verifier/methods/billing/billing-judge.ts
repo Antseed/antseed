@@ -1104,9 +1104,9 @@ export function judgeCacheRecognition(
   if (input.breakpointsDropped) add('BREAKPOINTS_DROPPED', [], 'the probe\'s cache breakpoints were dropped on the way')
   if (warmCalls > 0 && hits === 0) {
     add('NO_WARM_HITS', [], `no warm call of ${warmCalls} read half the previous prompt`)
-    if (warmWrites === warmCalls) add('WRITES_NEVER_READ', [], 'every warm call writes the prefix to the cache and none reads it')
+    if (warmWrites === warmCalls && !warmReadAny) add('WRITES_NEVER_READ', [], 'every warm call writes the prefix to the cache and none reads it')
     else if (!anyCacheFields) add('NO_CACHE_FIELDS', [], 'the usage never carries a cache member')
-    else if (warmReadAny) add('TOKEN_SIZED_READ', [], 'warm calls read only a sliver of the previous prompt')
+    else if (warmReadAny) add('TOKEN_SIZED_READ', [], 'warm calls read less than half of the previous prompt')
   }
   if (steadyMissP < rule.alpha) {
     add('STEADY_MISSES', missesSteady, `${missesSteady.length} of ${steadyCalls} calls after the warm-up missed (p = ${steadyMissP.toExponential(1)} for an honest cache missing ${rule.honestMissRate * 100}%)`)

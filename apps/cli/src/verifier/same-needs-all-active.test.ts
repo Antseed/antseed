@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { KbfReferenceV1 } from '@antseed/fingerprints'
 import { VERIFIER_VERDICT } from '@antseed/node/payments'
+import { projectModel } from './publish/projection.js'
 import { auditVerdictReason, inactiveChecks, readingsOfEvidence, verdictOf, type ActiveTestsInput, type AuditCheckId } from './audit-checks.js'
 import { FLIPS_RULE } from './methods/flips/flips-score.js'
 import { OUTPUT_CAP_RULE, type OutputCapScreen, type OutputCapV1 } from './methods/output-cap/output-cap.js'
@@ -150,6 +151,13 @@ test('a confirmation whose repeated test passed while another test did not decid
     [{ auditor: '0x00', peerId: '00'.repeat(20), evidenceUri: 'ipfs://x', evidenceHash: '0x00', reportedAt: 100, checks: ['tokens'] }],
   )
   assert.deepEqual([decision.kind, decision.kind === 'send' ? decision.confirmation.passedCheck : null], ['send', 'tokens'])
+})
+
+test('a billing confirmation the billing test did not decide stays undecided, though the questions pass, and KBF keeps its own SAME', () => {
+  const readings = [{ check: 'billing' as const, subject: 'billing' as const, outcome: 'inconclusive' as const }, { check: 'kbf' as const, subject: 'model' as const, outcome: 'pass' as const }]
+  const open = verdictOf(readings, 'SAME', ['billing'])
+  assert.deepEqual([open.verdict, open.undecidedConfirmation], ['UNDETERMINED', ['billing']])
+  assert.equal(projectModel({ readings, questions: 'SAME', confirming: ['billing'] }).verdict, 'SAME')
 })
 
 test('verifier submit refuses a result whose verdict does not follow from its tests, or whose active tests are not its evidence\'s', async () => {

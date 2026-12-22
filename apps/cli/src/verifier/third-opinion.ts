@@ -139,6 +139,20 @@ export function thirdOpinionFilter(input: {
 }
 
 /**
+ * `alreadyJudgedByOther` over every contract this auditor can report to: a reason only when each has another auditor's
+ * opinion on the seller, so a KBF verdict alone never keeps the seller's billing from a first look.
+ */
+export function alreadyJudgedOnEveryContract(
+  contracts: ReadonlyArray<ReadonlyMap<string, ReadonlyMap<string, OtherOpinion>>>,
+  agentId: bigint | number | string,
+  services: readonly string[],
+  model: string,
+): string | null {
+  const reasons = contracts.map((opinions) => alreadyJudgedByOther(opinions, agentId, services, model))
+  return reasons.length > 0 && reasons.every((reason) => reason !== null) ? reasons[0]! : null
+}
+
+/**
  * For `verifier run`'s planner: whether another auditor has already given a SAME or DIFF on the
  * seller's service under `model` this epoch (any of `services`), so the seller is not audited again
  * unless the planner made it a confirmation. Returns the reason, or null.

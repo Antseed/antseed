@@ -73,6 +73,22 @@ export function assignAuditModelsRoundRobin(input: RoundRobinAssignmentInput): A
   }))
 }
 
+/**
+ * The first looks of every audit contract, joined per auditor: each contract's round robin runs over the auditors that
+ * can report to it (`rosters`), so no model's only first look on a contract goes to an auditor it refuses. An auditor that
+ * owns a model on both audits it once. Equal rosters give `assignAuditModelsRoundRobin` over them.
+ */
+export function assignFirstLooks(input: Omit<RoundRobinAssignmentInput, 'auditors'> & { rosters: ReadonlyArray<readonly string[]> }): AuditAssignment[] {
+  const { rosters, ...rest } = input
+  const auditors = uniqueAuditors(rosters.flat())
+  if (auditors.length === 0) throw new Error('round-robin assignment requires at least one approved auditor')
+  return auditors.map((auditor) => {
+    const own = rosters.filter((roster) => uniqueAuditors(roster).includes(auditor))
+      .map((roster) => roundRobinAssignmentFor(auditor, { ...rest, auditors: roster }))
+    return { ...own[0]!, models: uniqueModels(own.flatMap((entry) => entry.models)) }
+  })
+}
+
 /** One auditor's round-robin models. Throws if the auditor is not in the rotation. */
 export function roundRobinAssignmentFor(auditor: string, input: RoundRobinAssignmentInput): AuditAssignment {
   const address = getAddress(auditor.trim())

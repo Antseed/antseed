@@ -1236,7 +1236,17 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
         // The pause is the check's own wait, so it is off the audit's total time too.
         if (lastEnded !== null) await runOffClock(input.clock, () => pause(gapMs(), stop))
         if (stop?.aborted) break
-        const gapS = lastEnded === null ? null : Math.max(0, Math.round((now() - lastEnded) / 100) / 10)
+        // Measured as each try leaves for the seller: a wait for a slot of the limiter ages the cache too.
+        const previousEnded = lastEnded
+        const gapS = (): number | null => (previousEnded === null ? null : Math.max(0, Math.round((now() - previousEnded) / 100) / 10))
+        const send = async (variant: BillingProbeVariant, thinking: OutputRequestThinking | null): Promise<BillingCallV1> => {
+          let sentGapS = gapS()
+          const call = newCall(plannedCall, variant, sentGapS)
+          session.calls[plannedCall.call - 1] = call
+          const answered = await sendPlannedCall(sellerInput, session, plannedCall, call, thinking, () => { sentGapS = gapS() })
+          answered.gapS = sentGapS
+          return answered
+        }
         const first = planned.id === 'g1' && plannedCall.call === 1
         if (first && input.onFirstCallStart) {
           let resolve: (first: BillingFirstCall) => void = () => {}
@@ -1244,9 +1254,7 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
           firstVote = { resolve }
           input.onFirstCallStart(pending)
         }
-        let call = newCall(plannedCall, session.variant, gapS)
-        session.calls.push(call)
-        call = await sendPlannedCall(sellerInput, session, plannedCall, call, activeThinking)
+        let call = await send(session.variant, activeThinking)
         // A seller that refuses the breakpoints with HTTP 400 is asked without them, once, and so on from then on. With a
         // thinking setting sent too, the breakpoints go first: an HTTP 400 does not say which member was refused, and
         // dropping the setting first would end output judging for a seller that refuses only the breakpoints, while
@@ -1258,9 +1266,7 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
           session.breakpointsDropped = true
           sessionVariant = fallback
           dropped = true
-          call = newCall(plannedCall, fallback, gapS)
-          session.calls[0] = call
-          call = await sendPlannedCall(sellerInput, session, plannedCall, call, activeThinking)
+          call = await send(fallback, activeThinking)
         }
         // A Chat seller that refuses its thinking setting with HTTP 400 on the first call is asked without it, once, and
         // every call after it too: its reasoning is then not suppressed, so output that itemises none is not judged.
@@ -1269,9 +1275,7 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
           activeThinking = null
           record.thinking = null
           record.reasoningUnsuppressed = true
-          call = newCall(plannedCall, session.variant, gapS)
-          session.calls[0] = call
-          call = await sendPlannedCall(sellerInput, session, plannedCall, call, null)
+          call = await send(session.variant, null)
         }
         lastEnded = now()
         call.refPrompt = prompts.get(`${planned.id}#${plannedCall.call}`) ?? null
@@ -1280,7 +1284,8 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
         }
         call.prices = billingCallPrices(call, pricing)
         if (first && firstVote) {
-          firstVote.resolve({ call: call.usage ? call : null, nonce, requestIdSalt, thinking: activeThinking })
+          // A copy: other sellers' audits store and hash this vote, and this audit still writes to its own call.
+          firstVote.resolve({ call: call.usage ? structuredClone(call) : null, nonce, requestIdSalt, thinking: activeThinking })
           firstVote = null
         }
         if (call.usage) {
@@ -1294,6 +1299,8 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
   } finally {
     firstVote?.resolve({ call: null, nonce: '', requestIdSalt: '', thinking: null })
   }
+  // Stopped before any call left for the seller: nothing was asked, so a resume asks it (`keepsCarriedBillingRecord`).
+  if (stop?.aborted && paidDispatchedRequests(billingSellerRequests(record)).length === 0) record.sessions = []
   // The verdict first: everything it rests on is read before the report-only spend.
   let judgement = judgeBillingCanary(billingCanaryInput(record), rule)
   // Output suspects: the reference counts each delivered answer when enough suspects exist to flag.
@@ -1738,6 +1745,17 @@ export interface BillingSummary {
 }
 
 const rounded = (value: number | null): number | null => (value === null ? null : Math.round(value * 10_000) / 10_000)
+
+/**
+ * Whether the check could not judge the seller's output: fewer paid calls whose visible output can be bounded
+ * (`outputScreen`) than an output finding needs. Reasoning that is on and not itemised does this, whatever the check's
+ * outcome, so such a check never clears another auditor's output finding.
+ */
+export function billingOutputUnjudged(record: Pick<BillingV1, 'judgement' | 'rule' | 'sessions'>): boolean {
+  if (!record.judgement) return true
+  const judged = record.judgement.output.calls.filter((call) => call.eligible && callById(record, call.id)?.freeAllowance !== true)
+  return judged.length < record.rule.outputMinFlagCalls
+}
 
 export function summarizeBilling(record: BillingV1): BillingSummary {
   const protocol = record.sessions[record.sessions.length - 1]?.variant ?? record.variant

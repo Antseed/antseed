@@ -7,7 +7,7 @@ import {
   type BillingCheckConfig, type BillingServiceResult, type VerificationV2Suite,
 } from '@antseed/node/payments'
 import type { AuditCheckId, CheckReading } from '../audit-checks.js'
-import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
+import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit, type ResultReadings } from '../model-audit.js'
 import { describeChecks, prepareBilling, recheckBilling, sendBilling, splitBillingAudit } from './billing.js'
 import { PINATA_MAX_MULTIPART_FILES } from '../ipfs-publication.js'
 import { decide, type FirstFlag } from '../same-check.js'
@@ -61,7 +61,7 @@ function fakeSuite(input: FakeInput = {}) {
   return { suite, submitted, asked }
 }
 
-interface Row { agentId: string; readings: CheckReading[]; confirming?: { checks: AuditCheckId[]; reportedAt: number }; extra?: Partial<ModelAuditSellerResultV1> }
+interface Row { agentId: string; readings: CheckReading[]; confirming?: { checks: AuditCheckId[]; reportedAt: number }; extra?: Partial<ModelAuditSellerResultV1>; billing?: ResultReadings['billing'] }
 const billed = (check: CheckReading['check'], outcome: CheckReading['outcome']): CheckReading => ({ check, subject: 'billing', outcome })
 const clean = (agentId: string, extra: Partial<Row> = {}): Row => ({ agentId, readings: [billed('billing', 'pass'), billed('input-overhead', 'pass')], ...extra })
 const fault = (agentId: string, extra: Partial<Row> = {}): Row => ({ agentId, readings: [billed('billing', 'pass'), billed('input-overhead', 'flag')], ...extra })
@@ -89,7 +89,7 @@ function auditOf(rows: Row[]): PreparedModelAudit {
     readings: Object.fromEntries(rows.map((row, index) => [
       keys[index]!, {
         readings: row.readings, questions: 'SAME' as const, confirming: row.confirming?.checks ?? null,
-        billing: { diffFindings: row.readings.some((entry) => entry.check === 'billing' && entry.outcome === 'flag') ? ['INFLATED_INPUT'] : [], findings: [] },
+        billing: row.billing ?? { diffFindings: row.readings.some((entry) => entry.check === 'billing' && entry.outcome === 'flag') ? ['INFLATED_INPUT'] : [], findings: [] },
       },
     ])),
   }
@@ -245,6 +245,28 @@ test('confirming a tokenizer FAULT, another billing flag neither stands for it n
   // Made to confirm a KBF V2 report only, the same audit is a first look: its FAULT is the billing test's.
   const look = await prepare([{ agentId: '7', readings: readings('pass'), confirming: { checks: ['kbf'], reportedAt: REPORTED_AT }, extra }])
   assert.deepEqual(sent(look.results), [[7n, BILLING_VERDICT.FAULT, INPUT]])
+})
+
+test('a repeat of the billing test answers a waiting FAULT only on the bit it names', async () => {
+  const REPORTED_AT = 1_000
+  const OUTPUT = billingFlag(BILLING_CHECK.OUTPUT_OVERBILL)
+  const confirming = { checks: ['billing' as const], reportedAt: REPORTED_AT }
+  const extra = { auditedAt: REPORTED_AT + 7_200 }
+  const guard = (checkFlags: number): ModuleGuards['sameCheck'] => async (_model, rows) => rows.map((row) => decide(row, [{
+    auditor: PAYOUT, peerId: '0x' + '2'.repeat(40), evidenceUri: 'ipfs://example', evidenceHash: '0x00', reportedAt: REPORTED_AT, checks: ['billing'], checkFlags,
+  }]))
+  const repeat = (outcome: CheckReading['outcome'], billing: Row['billing'], waiting: number) => prepare(
+    [{ agentId: '7', readings: [billed('billing', outcome), billed('input-overhead', 'pass')], billing, confirming, extra }], {}, { sameCheck: guard(waiting) },
+  )
+  const inflatedOutput = { diffFindings: ['OUTPUT_INFLATED'], findings: ['OUTPUT_INFLATED'] }
+  assert.deepEqual(sent((await repeat('flag', inflatedOutput, OUTPUT)).results), [[7n, BILLING_VERDICT.FAULT, OUTPUT]])
+  // Input overbilling waits: an output fault is another fault, which the contract counts by itself.
+  assert.deepEqual(codes(await repeat('flag', inflatedOutput, INPUT)), [[7n, 'other-test-only']])
+  // A pass whose output could not be judged clears an input fault, never an output fault.
+  const hidden = { diffFindings: [], findings: [], outputUnjudged: true as const }
+  assert.deepEqual(sent((await repeat('pass', hidden, INPUT)).results), [[7n, BILLING_VERDICT.CLEAN, 0]])
+  assert.deepEqual(codes(await repeat('pass', hidden, OUTPUT)), [[7n, 'repeated-test-open']])
+  assert.deepEqual(sent((await repeat('pass', { diffFindings: [], findings: [] }, OUTPUT)).results), [[7n, BILLING_VERDICT.CLEAN, 0]])
 })
 
 test('sendBilling names the epoch it expects and sends the prepared rows with their flags', async () => {

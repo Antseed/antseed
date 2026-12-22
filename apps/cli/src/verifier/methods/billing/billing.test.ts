@@ -38,6 +38,8 @@ import {
   isBillingRecord,
   measureBillingReference,
   runBilling,
+  billingOutputUnjudged,
+  STOPPED_BEFORE_BILLING,
   STOPPED_DURING_BILLING,
   summarizeBilling,
   thinkingLeavesReasoningOn,
@@ -48,7 +50,7 @@ import {
   type BillingV1,
 } from './billing.js'
 import { REFERENCE_ROUTE_AMBIGUOUS } from '../tokens/tokenizer-precheck.js'
-import { BILLING_CHECK } from './method.js'
+import { BILLING_CHECK, keepsCarriedBillingRecord } from './method.js'
 import type { OutputRequestThinking } from '../shared/output-usage.js'
 import { SIGNED_REQUEST_TRIES, sendSignedRequest, signedExchange, signedRequestFailure, waitUnlessStopped, type SignedSellerRequestV1 } from '../shared/signed-seller-request.js'
 import { MOCK_PRICES, answerBody, densityTokenizer, mockBuyerProxy, mockPromptOf, mockReferenceAsk, mockSeller, sellerWallet, signExchange, type MockSellerBehaviour, type MockTokenizer } from './billing.test-support.js'
@@ -454,6 +456,41 @@ test('runBilling stops cleanly with the audit and decides nothing it did not fin
   validateAudited(stored(record), { auditedPeerId: wallet.peerId })
 })
 
+test('a check stopped while its first call waits for a slot asked the seller nothing, so a resume asks it', async () => {
+  const wallet = sellerWallet()
+  const proxy = mockBuyerProxy(new Map([[wallet.peerId, { behaviour: MESSAGES, wallet, service: SERVICE }]]))
+  const stop = new AbortController()
+  const record = await runBilling({
+    ...NO_WAIT,
+    proxyBaseUrl: 'http://127.0.0.1:8390', peerId: wallet.peerId, service: SERVICE, responseAuthReader: proxy.responseAuthReader,
+    limiter: { run: async (execute) => { stop.abort(); return execute() } },
+    fetchFn: proxy.fetchFn, signal: stop.signal, protocols: MESSAGES.protocols,
+    reference: async () => measureBillingReference({ ask: mockReferenceAsk() }),
+  })
+  assert.equal(proxy.requests.length, 0)
+  assert.deepEqual([record.outcome, record.reason, record.sessions], ['inconclusive', STOPPED_BEFORE_BILLING, []])
+  assert.equal(keepsCarriedBillingRecord(record), false)
+  validateAudited(stored(record), { auditedPeerId: wallet.peerId })
+})
+
+test('the gap before a call runs until it leaves for the seller, the wait for a slot included', async () => {
+  const wallet = sellerWallet()
+  const proxy = mockBuyerProxy(new Map([[wallet.peerId, { behaviour: MESSAGES, wallet, service: SERVICE }]]))
+  let ms = 0
+  const record = await runBilling({
+    ...NO_WAIT,
+    now: () => ms,
+    proxyBaseUrl: 'http://127.0.0.1:8390', peerId: wallet.peerId, service: SERVICE, responseAuthReader: proxy.responseAuthReader,
+    limiter: { run: async (execute) => { ms += 400_000; return execute() } },
+    fetchFn: proxy.fetchFn, protocols: MESSAGES.protocols,
+    reference: async () => measureBillingReference({ ask: mockReferenceAsk() }),
+  })
+  const [first, ...rest] = record.sessions[0]!.calls
+  assert.equal(first!.gapS, null)
+  assert.ok(rest.length > 0 && rest.every((call) => call.gapS === 400), JSON.stringify(rest.map((call) => call.gapS)))
+  validateAudited(stored(record), { auditedPeerId: wallet.peerId })
+})
+
 /**
  * A buyer spend feed that signed `pay(fair)` for every answered request: the fair cost is the usage the seller signed
  * at the prices the proxy billed (`MOCK_PRICES`), read back from the signed bytes of the request, as the buyer's own
@@ -588,6 +625,15 @@ const SHAPES: ReadonlyArray<{ name: string; seller: Seller; limit: string; reaso
   { name: 'responses+key', seller: { behaviour: RESPONSES, service: GPT }, limit: 'max_output_tokens', reasoning: ['reasoning', { effort: 'high' }] },
   { name: 'chat+cc', seller: { behaviour: CHAT_CLAUDE }, limit: 'max_tokens', reasoning: ['reasoning_effort', 'high'] },
 ]
+
+test('billingOutputUnjudged: a clean check whose output could not be bounded says so, one that judged it does not', async () => {
+  // Messages calls leave reasoning on, and this seller itemises none; a Chat seller asked with reasoning off is judged.
+  const hidden = await audit({ behaviour: MESSAGES })
+  assert.deepEqual([hidden.record.outcome, billingOutputUnjudged(hidden.record)], ['clean', true])
+  const judged = await audit({ behaviour: CHAT_CLAUDE }, { thinking: SUPPRESSED })
+  assert.deepEqual([judged.record.outcome, billingOutputUnjudged(judged.record)], ['clean', false])
+  assert.equal(billingOutputUnjudged({ ...judged.record, judgement: null }), true)
+})
 
 test('validateBilling refuses a signed request that carries tools, another reply limit or a reasoning setting the record does not name, in each API', async () => {
   for (const shape of SHAPES) {
@@ -986,12 +1032,16 @@ function bankAskedWith(overrides: Record<string, unknown>, assistantPrefill?: st
   return bank
 }
 
-test('the billing reference is asked with the bank\'s thinking fields and a reply limit of 64, never with the bank\'s prefill', async () => {
-  const banks: ReadonlyArray<[string, KbfReferenceV1, Record<string, unknown>]> = [
+test('the billing reference is asked with the bank\'s thinking fields and a reply limit of 64 or the bank\'s own floor, never with the bank\'s prefill', async () => {
+  // A model that always thinks is measured with a higher reply limit: cut off at 64 it may report no usage at all.
+  const thinks = bankAskedWith({ reasoning: { effort: 'low' } })
+  thinks.queryProfile = { ...thinks.queryProfile, maxTokensPerRequest: 8_000 }
+  const banks: ReadonlyArray<[string, KbfReferenceV1, Record<string, unknown>, number?]> = [
+    ['a reply floor', thinks, { reasoning: { effort: 'low' } }, 8_000],
     ['a reasoning level', bankAskedWith({ reasoning: { effort: 'minimal' } }), { reasoning: { effort: 'minimal' } }],
     ['a reasoning level and a prefill', bankAskedWith({ reasoning: { effort: 'none' } }, KBF_THINKING_PREFILL), { reasoning: { effort: 'none' } }],
   ]
-  for (const [what, bank, fields] of banks) {
+  for (const [what, bank, fields, maxTokens = 64] of banks) {
     const sent: Array<Record<string, unknown>> = []
     const reference = {
       replies: async (_bank: KbfReferenceV1, asks: { bodies: readonly Record<string, unknown>[] }) => {
@@ -1025,7 +1075,7 @@ test('the billing reference is asked with the bank\'s thinking fields and a repl
     assert.equal(sent.length, plan.asks.length, what)
     for (const [index, body] of sent.entries()) {
       // The bank's fields first, then the ask's own (fresh-prefix batch first, then the rest): no prefill turn.
-      assert.deepEqual(body, { ...fields, messages: expectedOrder[index]!.messages, max_tokens: 64, stream: false }, what)
+      assert.deepEqual(body, { ...fields, messages: expectedOrder[index]!.messages, max_tokens: maxTokens, stream: false }, what)
     }
   }
 })
@@ -1756,7 +1806,11 @@ test('two crowds that need a seller\'s vote while its own first call is still ou
   assert.equal(toC.length, 23)
   for (const record of [a, b]) {
     assert.ok(record.crowd, 'the crowd was asked')
-    assert.ok([...record.crowd!.backers, ...record.crowd!.others].some((voter) => voter.peerId === peers[0]), 'C\'s own first call is its vote')
+    const vote = [...record.crowd!.backers, ...record.crowd!.others].find((voter) => voter.peerId === peers[0])
+    assert.ok(vote, 'C\'s own first call is its vote')
+    // A copy: C's audit writes the payment to its own call later, and the crowd's evidence is hashed meanwhile.
+    assert.equal(vote.request.responseAuth?.requestId, c.sessions[0]!.calls[0]!.responseAuth?.requestId)
+    assert.notEqual(vote.request, c.sessions[0]!.calls[0]!)
   }
 })
 

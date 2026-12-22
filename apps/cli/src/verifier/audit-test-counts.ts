@@ -42,7 +42,7 @@ export const AUDIT_TEST_COUNTS: Readonly<Record<CountedTestId, Readonly<AuditTes
   'output-offset': Object.freeze({ counts: true, blocksSame: false }),
   flips: Object.freeze({ counts: false, blocksSame: false }),
   'input-overhead': Object.freeze({ counts: true, blocksSame: false, clearsOnlyByOwnPass: true }),
-  billing: Object.freeze({ counts: true, blocksSame: false }),
+  billing: Object.freeze({ counts: true, blocksSame: false, clearsOnlyByOwnPass: true }),
 })
 
 const ruleOf = (id: string): Readonly<AuditTestRule> | null => (id in AUDIT_TEST_COUNTS ? AUDIT_TEST_COUNTS[id as CountedTestId] : null)

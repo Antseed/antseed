@@ -3,7 +3,7 @@ import test from 'node:test'
 import { getAddress } from 'ethers'
 import { AUDITOR_ROLE, BILLING_CHECK, BILLING_VERDICT, VERIFIER_VERDICT, billingFlag, modelHash, serviceHash, type VerificationV2Suite, type VerifierVerdict } from '@antseed/node/payments'
 import { readModuleReports } from './module-reports.js'
-import { v2BillingSource, v2CanAct, v2Payouts, v2ReportSource, v2ReportSources, v2RevokedAuditors, v2Roster } from './run-chain.js'
+import { v2BillingSource, v2CanAct, v2Payouts, v2ReportSource, v2ReportSources, v2RevokedAuditors, v2Rosters } from './run-chain.js'
 
 const A = getAddress('0x' + '3'.repeat(40))
 const B = getAddress('0x' + '1'.repeat(40))
@@ -45,7 +45,7 @@ function fakeSuite(input: {
 
 test('the roster is the auditors holding the KBF role, sorted; one that reported and lost it is revoked', async () => {
   const suite = fakeSuite({ roster: [A, B] })
-  assert.deepEqual(await v2Roster(suite, 4n), [B, A])
+  assert.deepEqual(await v2Rosters(suite, 4n), [[B, A]])
   assert.deepEqual([...await v2RevokedAuditors(suite, 4n, [C, A, C])], [C])
   assert.deepEqual([await v2CanAct(suite, A, 4n), await v2CanAct(suite, C, 4n)], [true, false])
   assert.deepEqual([...await v2Payouts(fakeSuite({ payouts: new Map([[A, PAYOUT]]) }), 4n, [A, B])], [[A, PAYOUT], [B, B]])
@@ -64,6 +64,9 @@ test('KBF V2\'s is the one report source without the billing audits, and its eve
 test('with no block since the epoch began, the scan starts past the head', async () => {
   assert.equal(await v2ReportSource(fakeSuite(), 9n).firstBlockAtOrAfter(0), 5)
   assert.equal(await v2ReportSource(fakeSuite({ firstBlock: null }), 9n).firstBlockAtOrAfter(0), 21)
+  // A boundaries contract that cannot be read costs a search, not the run.
+  const unread = { ...fakeSuite(), boundaries: { epochStartBlock: async () => { throw new Error('rpc down') } } } as unknown as VerificationV2Suite
+  assert.equal(await v2ReportSource(unread, 9n).firstBlockAtOrAfter(0), 5)
 })
 
 test('a waiting DIFF is confirmed by the next operator, never the reporter\'s other key', async () => {
@@ -148,9 +151,9 @@ test('a waiting billing FAULT asks a holder of the billing role with another pay
   assert.deepEqual(await pendingFor(shared, C), [[null, false]])
 })
 
-test('the run\'s roster and gate take either paid role; a source\'s revoked auditors lost its own', async () => {
+test('each contract\'s roster holds its own role, and the run\'s gate takes either; a source\'s revoked auditors lost its own', async () => {
   const suite = billingSuite([])
-  assert.deepEqual(await v2Roster(suite, 9n), [B, C, A])
+  assert.deepEqual(await v2Rosters(suite, 9n), [[B, A], [C, A]])
   assert.deepEqual([await v2CanAct(suite, B, 9n), await v2CanAct(suite, C, 9n), await v2CanAct(suite, PAYOUT, 9n)], [true, true, false])
   assert.deepEqual([...await v2ReportSource(suite, 9n).revokedAuditors([A, B, C])], [C])
   assert.deepEqual([...await v2BillingSource(suite, 9n)!.revokedAuditors([A, B, C])], [B])

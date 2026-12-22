@@ -119,6 +119,14 @@ test('CLEAN needs both the billing and the input-overhead test passed, and no ve
   assert.equal(verdict([reading('kbf', 'pass'), billed('billing', 'not-run')]), null)
 })
 
+test('the only seller of a model passes input-overhead without a crowd on a first look, never on a confirmation', () => {
+  const readings = [billed('billing', 'pass'), billed('input-overhead', 'inconclusive')]
+  const lone = { ...found(), loneInputClean: true as const }
+  assert.equal(projectBilling({ readings, billing: lone, checks: DEFAULT }).verdict, BILLING_VERDICT.CLEAN)
+  assert.equal(projectBilling({ readings, billing: found(), checks: DEFAULT }).verdict, BILLING_VERDICT.UNDETERMINED)
+  assert.equal(projectBilling({ readings, billing: lone, checks: DEFAULT, confirming: ['input-overhead'] }).verdict, BILLING_VERDICT.UNDETERMINED)
+})
+
 test('a confirmation of a billing report is decided by the tests it repeats alone', () => {
   const confirm = (confirming: CheckReading['check'][] | null, readings: CheckReading[], checks = DEFAULT, billing = found('INFLATED_INPUT')) => {
     const { verdict, flags, flaggedBy, passedBy } = projectBilling({ readings, billing, checks, confirming })

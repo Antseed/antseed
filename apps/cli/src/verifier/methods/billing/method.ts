@@ -1,6 +1,7 @@
 import type { KbfReferenceV1 } from '@antseed/fingerprints'
 import { outcome, stored, storedCrowdRequests, type RecordCheck } from '../../audit-method.js'
 import { asSuppression, bankSetting, settingLevel, type ThinkingSetting } from '../../audit-thinking.js'
+import { recordedReplyFloor } from '../../model-reference.js'
 import { verifierSpendTag } from '../../spend-reader.js'
 import { debugFailureDetail } from '../shared/stored-failure.js'
 import { screenSettingsKey } from '../shared/audited-model.js'
@@ -111,7 +112,12 @@ export const BILLING_CHECK: RecordCheck<'billing'> = {
       // Never its prefill: an assistant turn is input the reference would count.
       const { overrides } = bankSetting(bank)
       return async (bodies, signal) => {
-        const sent = Object.keys(overrides).length > 0 ? bodies.map((body) => ({ ...overrides, ...body })) : bodies
+        // The bank's own reply floor too, as the pre-check's and the input overhead check's asks have it: a model that
+        // always thinks may report no usage at all when it is cut off inside its reasoning.
+        const floor = recordedReplyFloor(bank)
+        const sent = bodies.map((body) => ({
+          ...overrides, ...body, ...(floor !== undefined ? { max_tokens: Math.max(floor, Number(body['max_tokens'] ?? 0)) } : {}),
+        }))
         const replied = await reference.replies(bank, { bodies: sent }, { ...(signal ? { signal } : {}), limiter: limiters.reference })
         return {
           upstream: replied.upstream,

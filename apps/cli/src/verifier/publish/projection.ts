@@ -88,6 +88,8 @@ export interface BillingProjection {
   raised: number
   /** The raised bits whose check has a penalty: the ones that make the FAULT. */
   fault: number
+  /** Bits the tests could not judge, so a CLEAN of this seller clears no waiting report that names one. */
+  unjudged: number
   /** Raised bits dropped because their check is disabled on chain. */
   disabled: number
   /** The active billing tests that flagged, and that passed. */
@@ -116,9 +118,10 @@ export function raisedBillingBits(input: Pick<ResultReadings, 'readings' | 'bill
  * The billing verdict under the contract's current check configs (`checkConfigs()`, indexed by bit):
  * - a disabled bit is dropped (the contract refuses it);
  * - FAULT when a raised bit's check has a penalty, with every enabled raised bit;
- * - otherwise CLEAN when the billing and input-overhead tests both ran and passed and no billing test flagged, with
- *   any observe-only bits (penalty 0) riding on it; else UNDETERMINED with them. So an observe-only finding never
- *   sends a FAULT and a batch never reverts `InvalidResults`;
+ * - otherwise CLEAN when the billing and input-overhead tests both ran and passed and no billing test flagged (the only
+ *   seller of a model passes input-overhead without a crowd: `loneInputClean`), with any observe-only bits (penalty 0)
+ *   riding on it; else UNDETERMINED with them. So an observe-only finding never sends a FAULT and a batch never reverts
+ *   `InvalidResults`;
  * - no verdict when no billing test ran: nothing is sent for the seller.
  *
  * A confirmation of a waiting billing FAULT (`confirming`, in the billing audits' checks alone) is decided by the tests it
@@ -147,7 +150,10 @@ export function projectBilling(
     else if (mode !== 'disabled') fault |= flag
   })
   const disabled = raised & ~(fault | observe)
-  const found = { raised, fault, disabled, flaggedBy, passedBy }
+  // Only the billing test's own pass can hide that its output was never judged; the echo tests judge output themselves.
+  const unjudged = input.billing?.outputUnjudged && !OUTPUT_TESTS.some((check) => passedBy.includes(check))
+    ? billingFlag(BILLING_CHECK.OUTPUT_OVERBILL) : 0
+  const found = { raised, fault, unjudged, disabled, flaggedBy, passedBy }
   if (ran.length === 0) return { ...found, verdict: null, flags: 0, reason: 'no billing test ran for this seller' }
   if (fault !== 0) return { ...found, verdict: BILLING_VERDICT.FAULT, flags: fault | observe, reason: `raised ${describeBits(fault)}` }
   const note = `${observe !== 0 ? `, observed ${describeBits(observe)}` : ''}${disabled !== 0 ? `, ${describeBits(disabled)} disabled on chain` : ''}`
@@ -158,7 +164,7 @@ export function projectBilling(
       reason: `the confirmed ${confirmed.join(', ')} ${cleared ? 'passed' : 'neither flagged with a penalty nor passed'}${note}`,
     }
   }
-  if (flaggedBy.length === 0 && passedBy.includes('billing') && passedBy.includes('input-overhead')) {
+  if (flaggedBy.length === 0 && passedBy.includes('billing') && (passedBy.includes('input-overhead') || input.billing?.loneInputClean)) {
     return { ...found, verdict: BILLING_VERDICT.CLEAN, flags: observe, reason: `billing and input overhead passed${note}` }
   }
   return {

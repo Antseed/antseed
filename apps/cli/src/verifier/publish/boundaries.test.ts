@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { getAddress, type AbstractSigner } from 'ethers'
 import type { VerificationV2Suite } from '@antseed/node/payments'
+import { BOUNDARY_WINDOW_SECONDS } from './duty.js'
 import { recordEpochBoundary } from './boundaries.js'
 
 const SELF = getAddress('0x' + '1'.repeat(40))
@@ -35,6 +36,16 @@ test('an epoch whose first block is the chain head waits for the next block: blo
   const recorded = await recordEpochBoundary({ suite: mined.suite, signer, now: 3_000, force: true })
   assert.equal(recorded.status, 'sent')
   assert.deepEqual(mined.sent, ['simulate', 'record'])
+})
+
+test('a turn that ended while the proof was built sends nothing', async (t) => {
+  const { suite, sent } = fakeSuite({ firstBlock: 120, head: 121 })
+  let elapsedMs = 0
+  t.mock.method(performance, 'now', () => elapsedMs)
+  const build = suite.boundaries!.buildBoundaryProof.bind(suite.boundaries)
+  suite.boundaries!.buildBoundaryProof = async (...args) => { elapsedMs = 10_000; return build(...args) }
+  const outcome = await recordEpochBoundary({ suite, signer, now: 3_000 + BOUNDARY_WINDOW_SECONDS - 5 })
+  assert.deepEqual([outcome.status, sent], ['not-on-duty', []])
 })
 
 test('without the boundaries contract there is nothing to record, whoever asks', async () => {

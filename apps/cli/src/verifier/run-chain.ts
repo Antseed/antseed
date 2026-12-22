@@ -5,7 +5,7 @@ import {
 } from '@antseed/node/payments'
 import type { AuditCheckId } from './audit-checks.js'
 import type { ReportEvent } from './pending-confirmations.js'
-import { canActInPaidRole, readPaidRoster, sortRoster, type AuditorRegistrySuite } from './publish/duty.js'
+import { canActInPaidRole, paidRoles, sortRoster, type AuditorRegistrySuite } from './publish/duty.js'
 import { billingCheckFlags, modelCheckFlag } from './publish/projection.js'
 import { asServiceAudited, billingReportEvent } from './publish/v2-common.js'
 import type { RecordedStatus } from './submission-delta.js'
@@ -49,7 +49,8 @@ export interface V2ReportSource {
 
 /** The first block of `epoch`, which starts at `timestamp`: as the boundaries contract recorded it, else by a search. */
 async function firstBlock(suite: VerificationV2Suite, epoch: bigint, timestamp: number, floor = 0): Promise<number> {
-  const recorded = suite.boundaries ? await suite.boundaries.epochStartBlock(epoch) : 0n
+  // A boundary that cannot be read is searched like one that was never recorded.
+  const recorded = suite.boundaries ? await suite.boundaries.epochStartBlock(epoch).catch(() => 0n) : 0n
   if (recorded > 0n) return Number(recorded)
   const first = await suite.firstBlockAtOrAfter(BigInt(timestamp), floor)
   // No block at or after it yet: nothing was reported since, so the scan starts past the head.
@@ -198,9 +199,9 @@ export function v2ReportSources(suite: VerificationV2Suite, epoch: bigint): V2Re
   return [v2ReportSource(suite, epoch), ...(billing ? [billing] : [])]
 }
 
-/** The paid auditors, sorted: the model rotation's roster and the duties'. */
-export async function v2Roster(suite: VerificationV2Suite, epoch: bigint): Promise<string[]> {
-  return readPaidRoster(suite, epoch)
+/** The auditors that can report to each configured audit contract, in `v2ReportSources` order: whose first looks it takes. */
+export async function v2Rosters(suite: VerificationV2Suite, epoch: bigint): Promise<string[][]> {
+  return Promise.all(paidRoles(suite).map((role) => v2RoleRoster(suite, epoch, role)))
 }
 
 /** Those of `auditors` (the keys that reported this epoch) that no longer hold `role`: no work is given to them. */

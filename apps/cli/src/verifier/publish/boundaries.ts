@@ -26,7 +26,11 @@ export async function recordEpochBoundary(input: {
   const done = async () => (await boundaries.epochStartBlock(epoch)) !== 0n
   if (await done()) return { epoch, ...outcome('already', `epoch ${epoch}'s first block is already recorded`) }
   const [window, { roster, active }] = await Promise.all([boundaryWindow(suite, epoch), readDutyRoster(suite, epoch)])
-  const turn = dutyTurn({ epoch, roster, self, window, now: input.now, active, force: input.force === true })
+  const startedAt = performance.now()
+  const turnNow = () => dutyTurn({
+    epoch, roster, self, window, now: input.now + (performance.now() - startedAt) / 1_000, active, force: input.force === true,
+  })
+  const turn = turnNow()
   if (!turn.onDuty) return { epoch, ...outcome('not-on-duty', turn.reason) }
   const proof = await boundaries.buildBoundaryProof(epoch)
   if (!proof) return { epoch, ...outcome('skipped', `no block of epoch ${epoch} exists yet`) }
@@ -38,6 +42,9 @@ export async function recordEpochBoundary(input: {
   }
   // The last reads before sending: another auditor may have recorded it meanwhile.
   if (await done()) return { epoch, ...outcome('already', `epoch ${epoch}'s first block was recorded meanwhile`) }
+  // Building the proof takes many reads: the turn may have passed to the next auditor.
+  const still = turnNow()
+  if (!still.onDuty) return { epoch, ...outcome('not-on-duty', still.reason) }
   try {
     await boundaries.simulate(self, 'recordEpochStartBlock', proof.epoch, proof.firstHeader, proof.previousHeader)
   } catch (error) {

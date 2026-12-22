@@ -32,7 +32,7 @@ import {
   type VerifierStatusV1,
 } from '../../../verifier/audit-artifacts.js'
 import { resolveAuditEpochWindow, type AuditEpochWindow, type OnchainEpochReader } from '../../../verifier/audit-epoch.js'
-import { auditModelListHash, confirmationAssignments, roundRobinAssignmentFor, type AuditAssignment } from '../../../verifier/audit-assignment.js'
+import { assignFirstLooks, auditModelListHash, confirmationAssignments, type AuditAssignment } from '../../../verifier/audit-assignment.js'
 import { chainNow } from '../../../verifier/chain-clock.js'
 import {
   describeHandover, handoverModelsFor, loadEpochModelAudits, type AuditHandover,
@@ -47,7 +47,7 @@ import {
   requireVerificationSuite,
 } from '../../payment-utils.js'
 import { testPublicationFor } from '../../../verifier/test-publication.js'
-import { v2CanAct, v2ReportSource, v2ReportSources, v2RevokedAuditors, v2Roster, type V2ReportSource } from '../../../verifier/run-chain.js'
+import { v2CanAct, v2ReportSource, v2ReportSources, v2Rosters, type V2ReportSource } from '../../../verifier/run-chain.js'
 import type { VerificationV2Suite } from '@antseed/node/payments'
 import { describeTestTiming, testTimingFor, type TestTimingConfig } from '../../../verifier/test-timing.js'
 import type { AntseedConfig } from '../../../config/types.js'
@@ -62,7 +62,7 @@ import { acquirePidFileLock, readJsonIfExists, writeJsonAtomic } from '../../../
 import { findAdvertisedService } from '../../../verifier/service-discovery.js'
 import { configuredVerifierModels, resolveVerifierCommandModels, verifierModelServices } from '../../../verifier/model-config.js'
 import { describeAuditorSource, resolveAuditorAddress } from './auditor-identity.js'
-import { alreadyJudgedByOther, otherOpinions, type OtherOpinion } from '../../../verifier/third-opinion.js'
+import { alreadyJudgedOnEveryContract, otherOpinions, type OtherOpinion } from '../../../verifier/third-opinion.js'
 import { attachFirstFlags, createPublishedFlagReader, isFreshConfirmation } from '../../../verifier/same-check.js'
 import { fetchIpfsText } from '@antseed/model-verifier'
 import { DIFF_HOLD_EPOCHS, diffHolds, type DiffHolds } from '../../../verifier/diff-hold.js'
@@ -165,6 +165,7 @@ import {
   loadDisputedSellers,
   loadEpochAuditEvents,
   localResultAnswersConfirmation,
+  auditableConfirmation,
   mergeConfirmationTargets,
   ownLatestReports,
   reportKey,
@@ -304,7 +305,8 @@ export function resolveAssignedAuditModels(
   config: AntseedConfig,
   auditor: string,
   epoch: AuditEpochWindow,
-  approvedAuditors: readonly string[],
+  /** The auditors that can report to each audit contract (`v2Rosters`). */
+  rosters: ReadonlyArray<readonly string[]>,
 ): AuditAssignment {
   if (epoch.source !== 'onchain') {
     // Usually a short RPC outage. Auditing a model by hand would not help: without the on-chain epoch
@@ -313,13 +315,13 @@ export function resolveAssignedAuditModels(
   }
   const availableModels = configuredVerifierModels(config.verifier)
   if (availableModels.length === 0) throw new Error('no audited models are built into this CLI')
-  if (!approvedAuditors.some((address) => address.toLowerCase() === auditor.toLowerCase())) {
+  if (!rosters.flat().some((address) => address.toLowerCase() === auditor.toLowerCase())) {
     throw new Error(
       `${auditor} is not an approved auditor (it holds no KBF or billing role on the auditor registry), so it has no assigned models. `
       + 'Ask to be approved (see How audits run), or run `verifier run <model>` or `--all` to audit without submitting.',
     )
   }
-  return roundRobinAssignmentFor(auditor, { auditors: approvedAuditors, epoch: epoch.epoch, availableModels })
+  return assignFirstLooks({ rosters, epoch: epoch.epoch, availableModels }).find((entry) => entry.auditor === getAddress(auditor))!
 }
 
 /**
@@ -343,36 +345,40 @@ export async function loadRunHandovers(input: {
   config: AntseedConfig
   auditor: string
   epochWindow: AuditEpochWindow
-  approvedAuditors: readonly string[]
+  /** The auditors that can report to each audit contract (`v2Rosters`), in the order of its reports. */
+  rosters: ReadonlyArray<readonly string[]>
   now: number
 }): Promise<AuditHandover[]> {
   if (input.epochWindow.source !== 'onchain') return []
-  let client: V2ReportSource
+  let sources: V2ReportSource[]
   try {
-    client = modelReportReader(input.config, input.epochWindow)
+    sources = v2ReportSources(requiredV2Suite(input.config), BigInt(input.epochWindow.epoch))
   } catch {
     return []
   }
-  try {
-    const audits = await loadEpochModelAudits({
-      reader: client,
-      epoch: input.epochWindow.epoch,
-      epochStartedAt: input.epochWindow.startedAt,
-      deploymentBlock: client.deploymentBlock,
-    })
-    return handoverModelsFor(input.auditor, {
-      auditors: input.approvedAuditors,
-      epoch: input.epochWindow.epoch,
-      availableModels: configuredVerifierModels(input.config.verifier),
-      audits,
-      epochStartedAt: input.epochWindow.startedAt,
-      epochEndsAt: input.epochWindow.endsAt,
-      now: input.now,
-    })
-  } catch (error) {
-    console.warn(chalk.yellow(`Could not read this epoch's model audits for the auditor handover: ${asError(error).message}`))
-    return []
+  const handovers = new Map<string, AuditHandover>()
+  for (const [index, client] of sources.entries()) {
+    try {
+      const audits = await loadEpochModelAudits({
+        reader: client,
+        epoch: input.epochWindow.epoch,
+        epochStartedAt: input.epochWindow.startedAt,
+        deploymentBlock: client.deploymentBlock,
+      })
+      for (const entry of handoverModelsFor(input.auditor, {
+        auditors: input.rosters[index] ?? [],
+        epoch: input.epochWindow.epoch,
+        availableModels: configuredVerifierModels(input.config.verifier),
+        audits,
+        epochStartedAt: input.epochWindow.startedAt,
+        epochEndsAt: input.epochWindow.endsAt,
+        now: input.now,
+      })) if (!handovers.has(entry.model)) handovers.set(entry.model, entry)
+    } catch (error) {
+      console.warn(chalk.yellow(`Could not read this epoch's ${client.label} audits for the auditor handover: ${asError(error).message}`))
+    }
   }
+  return [...handovers.values()].sort((left, right) => left.model.localeCompare(right.model))
 }
 
 const runSuites = new WeakMap<AntseedConfig, VerificationV2Suite | null>()
@@ -395,14 +401,52 @@ function requiredV2Suite(config: AntseedConfig): VerificationV2Suite {
   return runV2Suite(config) ?? requireVerificationSuite(config)
 }
 
-/** The auditors the models rotate over: the ones that hold a paid role now (the auditor registry keeps no past epochs). */
-export async function loadApprovedAuditors(config: AntseedConfig, epoch: AuditEpochWindow): Promise<string[]> {
-  return v2Roster(requiredV2Suite(config), BigInt(epoch.epoch))
+/**
+ * The auditors the models rotate over, per audit contract (`v2Rosters`): the ones that hold its role now (the auditor
+ * registry keeps no past epochs).
+ */
+export async function loadApprovedAuditors(config: AntseedConfig, epoch: AuditEpochWindow): Promise<string[][]> {
+  return v2Rosters(requiredV2Suite(config), BigInt(epoch.epoch))
 }
 
 /** The contract whose model reports this run reads: KBF V2's. */
 export function modelReportReader(config: AntseedConfig, epoch: AuditEpochWindow): V2ReportSource {
   return v2ReportSource(requiredV2Suite(config), BigInt(epoch.epoch))
+}
+
+/**
+ * Other auditors' opinions this epoch on each contract `auditor` can report to, KBF V2's first; KBF V2's alone when it can
+ * report to none (`verifier run <model>` without a role). A contract it cannot report to never makes it audit a seller.
+ * Billing reports that cannot be read are left out while KBF V2's are there: the sellers wait for the next tick's read.
+ */
+export async function loadOthersOpinions(
+  sources: readonly V2ReportSource[], auditor: string, epochStartedAt: number,
+): Promise<Array<ReadonlyMap<string, ReadonlyMap<string, OtherOpinion>>>> {
+  // Asked only when there is a choice, and a role that cannot be read never stops a run: KBF V2's opinions stand then.
+  const able = sources.length === 1 ? [true] : await Promise.all(sources.map((source, index) => (
+    source.revokedAuditors([auditor]).then((revoked) => revoked.size === 0, () => index === 0)
+  )))
+  const mine = sources.filter((_, index) => able[index])
+  const read = await Promise.all((mine.length > 0 ? mine : sources.slice(0, 1)).map(async (source, index) => {
+    try {
+      return await opinionsOn(source, auditor, epochStartedAt)
+    } catch (error) {
+      if (index === 0) throw error
+      console.warn(chalk.yellow(`Could not read this epoch's ${source.label} reports of other auditors: ${asError(error).message}`))
+      return null
+    }
+  }))
+  return read.filter((opinions) => opinions !== null)
+}
+
+async function opinionsOn(
+  source: V2ReportSource, auditor: string, epochStartedAt: number,
+): Promise<ReadonlyMap<string, ReadonlyMap<string, OtherOpinion>>> {
+  const events = await loadEpochAuditEvents({ reader: source, epochStartedAt, deploymentBlock: source.deploymentBlock })
+  // A revoked auditor's reports no longer count, so they are no opinion (see `otherOpinions`).
+  const revoked = await source.revokedAuditors(events.map((event) => event.auditor))
+  // Counted per key here, not per payout address: a seller another key of this operator judged is not paid for twice.
+  return otherOpinions(events.map(({ reporter: _payout, ...event }) => event), auditor, revoked)
 }
 
 /** This epoch's disputed sellers for the overview; none when the epoch is not on-chain or no verification contracts are configured. */
@@ -610,16 +654,17 @@ async function writeTestReference(directory: string, model: string, check: strin
 
 export function printAuditAssignment(
   assignment: AuditAssignment,
-  context: { auditorSource?: string; approvedAuditors: readonly string[]; availableModels: readonly string[] },
+  context: { auditorSource?: string; rosters: ReadonlyArray<readonly string[]>; availableModels: readonly string[] },
 ): void {
   const from = context.auditorSource ? ` (from ${context.auditorSource})` : ''
   console.log(`Assigned models for ${assignment.auditor}${from}, epoch ${assignment.epoch}: ${assignment.models.join(', ') || 'none'}`)
-  const confirms = confirmationAssignments({
-    auditors: context.approvedAuditors, epoch: assignment.epoch, availableModels: context.availableModels,
-  }).get(assignment.auditor) ?? []
+  const confirms = [...new Set(context.rosters.flatMap((auditors) => confirmationAssignments({
+    auditors, epoch: assignment.epoch, availableModels: context.availableModels,
+  }).get(assignment.auditor) ?? []))]
+  const approved = new Set(context.rosters.flat().map((auditor) => auditor.toLowerCase())).size
   console.log(`Confirms DIFFs on: ${confirms.join(', ') || 'none'} (audits sellers whose DIFF on these models waits for a second auditor)`)
   console.log(chalk.dim(
-    `  round robin: every model is audited every epoch, split across ${context.approvedAuditors.length} approved auditor(s); `
+    `  round robin: every model is audited every epoch, split across ${approved} approved auditor(s); `
     + `${context.availableModels.length} model(s), model list ${auditModelListHash(context.availableModels).slice(0, 10)}. `
     + 'See every auditor\'s model with `antseed verifier assignment`.',
   ))
@@ -883,7 +928,6 @@ export async function runVerifierRound(
       const epochWindow = await resolveEpoch()
       const clock = chainClock(config)
       let assignedModels: string[] | null = null
-      let approvedAuditors: string[] | undefined
       // Whether the owner has removed this auditor since the epoch started (auditor-approval.ts). Only
       // asked in assigned mode: `verifier run <model>` and `--all` are how an unapproved auditor tries an audit.
       let auditorRemoved: () => Promise<boolean> = async () => false
@@ -891,8 +935,8 @@ export async function runVerifierRound(
         const auditor = await resolveAuditorAddress({
           config: config.verifier, dataDir: globalOptions.dataDir, flag: options.auditor,
         })
-        approvedAuditors = await loadApprovedAuditors(config, epochWindow)
-        const assignment = resolveAssignedAuditModels(config, auditor.address, epochWindow, approvedAuditors)
+        const rosters = await loadApprovedAuditors(config, epochWindow)
+        const assignment = resolveAssignedAuditModels(config, auditor.address, epochWindow, rosters)
         // Asked again during the run: the contract refuses everything a removed auditor submits, so the run stops
         // before building questions or paying a seller.
         const suite = requiredV2Suite(config)
@@ -904,12 +948,12 @@ export async function runVerifierRound(
         if (await auditorRemoved()) throw new Error(auditorRemovedMessage(auditor.address, epochWindow.epoch))
         printAuditAssignment(assignment, {
           auditorSource: describeAuditorSource(auditor.source),
-          approvedAuditors,
+          rosters,
           availableModels: configuredVerifierModels(config.verifier),
         })
         // Liveness: models whose auditor is absent this epoch are audited by a stand-in from halfway on.
         const handovers = await loadRunHandovers({
-          config, auditor: auditor.address, epochWindow, approvedAuditors, now: await clock(),
+          config, auditor: auditor.address, epochWindow, rosters, now: await clock(),
         })
         for (const entry of handovers) console.log(chalk.cyan(`Stand-in: ${describeHandover(entry)}`))
         const own = new Set(assignment.models.map((model) => model.toLowerCase()))
@@ -933,7 +977,7 @@ export async function runVerifierRound(
       }
       // Never a third opinion (third-opinion.ts): a seller another auditor has already judged this epoch
       // is not audited again, unless the planner makes it a confirmation. Read once per run.
-      let othersOpinions: ReadonlyMap<string, ReadonlyMap<string, OtherOpinion>> = new Map()
+      let othersOpinions: ReadonlyArray<ReadonlyMap<string, ReadonlyMap<string, OtherOpinion>>> = []
       if (epochWindow.source === 'onchain' && !requestedResumeManifest) {
         let client: V2ReportSource | null = null
         let me = ''
@@ -947,12 +991,7 @@ export async function runVerifierRound(
         }
         if (client) {
           try {
-            // KBF V2's reports: a billing report alone judges no model.
-            const events = await loadEpochAuditEvents({ reader: client, epochStartedAt: epochWindow.startedAt, deploymentBlock: client.deploymentBlock })
-            // A revoked auditor's reports no longer count, so they are no opinion (see `otherOpinions`).
-            const revoked = await v2RevokedAuditors(requiredV2Suite(config), BigInt(epochWindow.epoch), events.map((event) => event.auditor))
-            // Counted per key here, not per payout address: a seller another key of this operator judged is not paid for twice.
-            othersOpinions = otherOpinions(events.map(({ reporter: _payout, ...event }) => event), me, revoked)
+            othersOpinions = await loadOthersOpinions(v2ReportSources(requiredV2Suite(config), BigInt(epochWindow.epoch)), me, epochWindow.startedAt)
           } catch (error) {
             // Going on without them would pay sellers another auditor already judged, whose results
             // `submit` then drops. Stop the round instead: the next tick reads them again.
@@ -1344,9 +1383,15 @@ export async function runVerifierRound(
         }
         // A seller both contracts wait for on two services is audited on the second once the first has its answer, so a
         // confirmation this auditor already made, held or not, never keeps the other contract's waiting all epoch.
-        const takeNextConfirmation = (model: string, peer: PeerInfo): void => {
-          const next = confirmationFor(model, peer)?.next
-          if (next && openConfirmationFor(model, peer) === undefined) confirmations.get(model)!.set(String(peer.onChainAgentId), next)
+        const takeNextConfirmation = (model: string, peer: PeerInfo, peers: readonly PeerInfo[], snapshot: typeof proxy): void => {
+          const confirmation = confirmationFor(model, peer)
+          if (!confirmation?.next) return
+          const agentId = String(peer.onChainAgentId)
+          confirmations.get(model)!.set(agentId, openConfirmationFor(model, peer) === undefined
+            ? confirmation.next
+            : auditableConfirmation(confirmation, (service) => peers.some((other) => (
+              String(other.onChainAgentId) === agentId && classifyRunTarget(model, other, () => [service], snapshot).eligible
+            ))))
         }
         // When a confirmation's UNDETERMINED held for another audit may be audited again, or null when
         // the seller has none: attempts are spaced, so one seller outage does not use them all up.
@@ -1512,7 +1557,7 @@ export async function runVerifierRound(
           const skipped: ModelVerificationSkip[] = []
           const targets = peers.flatMap((peer) => {
             if (!auditsPeer(model, peer)) return []
-            takeNextConfirmation(model, peer)
+            takeNextConfirmation(model, peer, peers, snapshot)
             const confirmationKey = confirmationFor(model, peer) ? confirmationPlanKey(model, String(peer.onChainAgentId)) : null
             const notAudited = (reason: string): void => {
               if (confirmationKey) confirmationSkipReasons.set(confirmationKey, [...confirmationSkipReasons.get(confirmationKey) ?? [], reason])
@@ -1530,7 +1575,7 @@ export async function runVerifierRound(
               : undefined
             const carriedTests = materialFor(carriedTestsByKey, model, peer)
             if (!confirmationKey && peer.onChainAgentId != null) {
-              const judged = alreadyJudgedByOther(othersOpinions, peer.onChainAgentId, targetServicesFor(model, peer, resumeCandidate?.service), model)
+              const judged = alreadyJudgedOnEveryContract(othersOpinions, peer.onChainAgentId, targetServicesFor(model, peer, resumeCandidate?.service), model)
               if (judged) {
                 doneCount += 1
                 judgedByOthers.set(model, (judgedByOthers.get(model) ?? 0) + 1)

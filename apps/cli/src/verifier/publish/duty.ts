@@ -6,8 +6,9 @@ import { AUDITOR_ROLE, type VerificationV2Suite } from '@antseed/node/payments'
  * rule every auditor pays for the same transaction. The rule is deterministic from public inputs, so every auditor
  * computes the same order without talking:
  *
- * - The roster is every auditor holding ROLE_KBF or, where the billing audits are configured, ROLE_BILLING, sorted by
- *   address. The primary for epoch `e` is `roster[e mod A]`; the others follow in rotation order.
+ * - The roster is every auditor holding ROLE_KBF, sorted by address, whichever contracts an auditor's own CLI has
+ *   configured: a roster that depended on them would give two auditors the same turn. The primary for epoch `e` is
+ *   `roster[e mod A]`; the others follow in rotation order.
  * - A duty has a window, split into turns, and each turn belongs to exactly one auditor: by default the primary's is the
  *   first half of the window, the next auditor's the third quarter, the third's the last. The epoch boundary uses minutes
  *   instead (0-13, 13-20, 20-27), since its block hash is provable for free for only 27 minutes. One holder at a time
@@ -118,23 +119,15 @@ export function paidRoles(suite: AuditorRegistrySuite): number[] {
   return suite.billing ? [AUDITOR_ROLE.KBF, AUDITOR_ROLE.BILLING] : [AUDITOR_ROLE.KBF]
 }
 
-/**
- * The auditors that hold a paid role, sorted: the model rotation's roster and the duties'. `auditorsAt` returns the
- * auditors holding every bit of its mask, so each role is read by itself and the two are joined.
- */
-export async function readPaidRoster(suite: AuditorRegistrySuite, epoch: bigint): Promise<string[]> {
-  return sortRoster((await Promise.all(paidRoles(suite).map((role) => suite.auditorRegistry.auditorsAt(epoch, role)))).flat())
-}
-
 /** Whether `auditor` can act at `epoch` in any paid role. */
 export async function canActInPaidRole(suite: AuditorRegistrySuite, auditor: string, epoch: bigint): Promise<boolean> {
   return (await Promise.all(paidRoles(suite).map((role) => suite.auditorRegistry.canActAt(auditor, epoch, role)))).includes(true)
 }
 
 /** The duty roster and who can act now, read from the auditor registry. */
-export async function readDutyRoster(suite: AuditorRegistrySuite, epoch: bigint): Promise<{ roster: string[]; active: (auditor: string) => boolean }> {
-  const roster = await readPaidRoster(suite, epoch)
-  const canAct = await Promise.all(roster.map((auditor) => canActInPaidRole(suite, auditor, epoch)))
+export async function readDutyRoster(suite: Pick<VerificationV2Suite, 'auditorRegistry'>, epoch: bigint): Promise<{ roster: string[]; active: (auditor: string) => boolean }> {
+  const roster = sortRoster(await suite.auditorRegistry.auditorsAt(epoch, AUDITOR_ROLE.KBF))
+  const canAct = await Promise.all(roster.map((auditor) => suite.auditorRegistry.canActAt(auditor, epoch, AUDITOR_ROLE.KBF)))
   const able = new Set(roster.filter((_, index) => canAct[index]).map((auditor) => auditor.toLowerCase()))
   return { roster, active: (auditor) => able.has(auditor.toLowerCase()) }
 }

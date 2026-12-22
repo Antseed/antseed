@@ -82,7 +82,10 @@ export async function prepareBilling(input: {
     reasons[resultTimeKey(agentId, row.serviceHash)] = projection.reason
     ready.push({
       agentId, serviceHash: row.serviceHash, verdict: projection.verdict, flags: projection.flags, auditedAt: rowAuditedAt(audit, row),
-      candidate: sameCheckCandidate(row, projection.verdict, projection, billingCheckFlags),
+      candidate: {
+        ...sameCheckCandidate(row, projection.verdict, projection, billingCheckFlags),
+        faultFlags: projection.fault, unjudgedFlags: projection.unjudged,
+      },
       // Without a same-check to decide it again, the row keeps the confirmation its preparation stored.
       ...(!input.sameCheck && row.confirmation ? { confirmation: row.confirmation } : {}),
     })

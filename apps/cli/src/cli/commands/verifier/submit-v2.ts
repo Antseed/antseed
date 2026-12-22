@@ -244,7 +244,7 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
 
   // What this submit leaves unsent of the epoch (`recordSubmitOutcome`).
   const unsent: string[] = [...current.held]
-  const { batches, kbfReports: reports } = await prepareEpoch(input, { submission: current, window, leaveUnsent: (lines) => unsent.push(...lines), result })
+  const { batches, kbfReports: reports, kbfError } = await prepareEpoch(input, { submission: current, window, leaveUnsent: (lines) => unsent.push(...lines), result })
 
   if (input.dryRun) {
     for (const { label, items } of batches) {
@@ -282,11 +282,13 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
   }
 
   try {
-    const path = await writeEpochOverview(evidenceDir, current.manifest.epoch, undefined, disputedSellers(reports.reports))
+    const path = await writeEpochOverview(evidenceDir, current.manifest.epoch, undefined, reports ? disputedSellers(reports.reports) : new Set())
     if (path) console.log(chalk.cyan(`Epoch overview (all runs this epoch): ${path}`))
   } catch (error) {
     console.warn(chalk.yellow(`Could not write the epoch overview: ${asError(error).message}`))
   }
+  // The billing audits went out without KBF V2's: the submit still ends as the failure it is.
+  if (kbfError !== undefined) throw kbfError
   if (input.dryRun) console.log(chalk.dim('Dry run complete; nothing was published or sent.'))
   return result
 }
@@ -305,7 +307,7 @@ async function prepareEpoch(input: SubmitV2Input, of: {
   window: EpochWindow
   leaveUnsent: Batch['leaveUnsent']
   result: SubmitV2Result
-}): Promise<{ batches: Batch[]; kbfReports: ModuleReports }> {
+}): Promise<{ batches: Batch[]; kbfReports: ModuleReports | null; kbfError?: unknown }> {
   const { suite, evidenceDir, banksDir, address } = input
   const { submission, window, leaveUnsent, result } = of
   const { manifest, runIds } = submission
@@ -438,15 +440,27 @@ async function prepareEpoch(input: SubmitV2Input, of: {
   }
 
   const batches: Batch[] = []
+  let kbfError: unknown
   for (const source of sources) {
     if (source.label !== 'billing') {
-      batches.push(await prepareBatch(source))
+      try {
+        batches.push(await prepareBatch(source))
+      } catch (error) {
+        // The billing audits have a ledger and evidence of their own: they still go out, and the error is thrown after them.
+        if (!billingSource || input.dryRun) throw error
+        kbfError = error
+        leaveUnsent([`the KBF V2 audits of epoch ${epoch} could not be prepared (${asError(error).message}); the next submit tries again`])
+      }
       continue
     }
     // Whatever goes wrong here leaves the KBF V2 audits as they are.
     try {
       if (!await suite.auditorRegistry.canActAt(address, epoch, AUDITOR_ROLE.BILLING)) {
         console.log(chalk.dim(`billing: ${address} has no billing role in epoch ${epoch}; no billing audit is sent for it`))
+        continue
+      }
+      if (!await suite.billingAttached()) {
+        console.log(chalk.yellow('billing: the billing audits are in no verification registry slot now; no billing audit is sent'))
         continue
       }
       batches.push(await prepareBatch(source))
@@ -457,6 +471,7 @@ async function prepareEpoch(input: SubmitV2Input, of: {
       result.billing.push({ ...deferredTally([], ''), failed: 1, unsent: [reason] })
     }
   }
+  if (kbfError !== undefined) return { batches, kbfReports: await reportsOnce(kbfSource).catch(() => null), kbfError }
   return { batches, kbfReports: await reportsOnce(kbfSource) }
 }
 

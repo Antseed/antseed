@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { getAddress } from 'ethers'
 import { AUDITOR_ROLE } from '@antseed/node/payments'
-import { boundaryWindow, dutyOrder, dutyTurn, readDutyRoster, readPaidRoster, remainderWindow, turnOffset } from './duty.js'
+import { boundaryWindow, dutyOrder, canActInPaidRole, dutyTurn, readDutyRoster, remainderWindow, turnOffset } from './duty.js'
 
 const A = getAddress('0x' + '1'.repeat(40))
 const B = getAddress('0x' + '2'.repeat(40))
@@ -67,10 +67,9 @@ test('the duty roster is the auditors with the KBF role, sorted, and says who ca
       auditorsAt: async (_epoch: bigint, role: number) => { asked.push(role); return [C, A, B] },
       canActAt: async (auditor: string) => auditor !== B,
     },
-  } as unknown as Parameters<typeof readPaidRoster>[0]
-  assert.deepEqual(await readPaidRoster(suite, 5n), [A, B, C])
-  assert.deepEqual(asked, [AUDITOR_ROLE.KBF])
+  } as unknown as Parameters<typeof readDutyRoster>[0]
   const { roster, active } = await readDutyRoster(suite, 5n)
+  assert.deepEqual([roster, asked], [[A, B, C], [AUDITOR_ROLE.KBF]])
   assert.deepEqual(roster.map(active), [true, false, true])
 })
 
@@ -85,7 +84,7 @@ test('the remainder duty is open for the whole current epoch', async () => {
   assert.deepEqual(await remainderWindow(suite, 5n), { start: 10_000 + 5 * 3_600, end: 10_000 + 6 * 3_600 })
 })
 
-test('with the billing audits configured, a holder of either paid role is on the roster and can act', async () => {
+test('with the billing audits configured either paid role can act, and the duty roster is the same as without them', async () => {
   const D = getAddress('0x' + '4'.repeat(40))
   // A holds both roles, B billing alone, C KBF alone; D's billing role is listed but can no longer act.
   const holders = new Map([[AUDITOR_ROLE.KBF, [C, A]], [AUDITOR_ROLE.BILLING, [D, B, A]]])
@@ -93,12 +92,12 @@ test('with the billing audits configured, a holder of either paid role is on the
     auditorsAt: async (_epoch: bigint, role: number) => holders.get(role as 1) ?? [],
     canActAt: async (auditor: string, _epoch: bigint, role: number) => auditor !== D && (holders.get(role as 1) ?? []).includes(auditor),
   }
-  const suite = { auditorRegistry, billing: {} } as unknown as Parameters<typeof readPaidRoster>[0]
-  assert.deepEqual(await readPaidRoster(suite, 5n), [A, B, C, D])
-  const duty = await readDutyRoster(suite, 5n)
-  assert.deepEqual(duty.roster.map(duty.active), [true, true, true, false])
-  // Without the billing audits its role pays nothing, so its holders have no duty.
-  assert.deepEqual(await readPaidRoster({ auditorRegistry } as unknown as Parameters<typeof readPaidRoster>[0], 5n), [A, C])
+  const suite = { auditorRegistry, billing: {} } as unknown as Parameters<typeof canActInPaidRole>[0]
+  const canAct = (on: typeof suite) => Promise.all([A, B, C, D].map((auditor) => canActInPaidRole(on, auditor, 5n)))
+  assert.deepEqual(await canAct(suite), [true, true, true, false])
+  assert.deepEqual(await canAct({ auditorRegistry: suite.auditorRegistry }), [true, false, true, false])
+  // Two auditors that configured different contracts still agree on whose turn it is.
+  assert.deepEqual((await readDutyRoster(suite, 5n)).roster, [A, C])
 })
 
 test('the boundary duty is the epoch\'s first 27 minutes, with the turns at 0, 13 and 20 minutes', async () => {

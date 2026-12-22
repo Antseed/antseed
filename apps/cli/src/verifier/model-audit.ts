@@ -30,6 +30,7 @@ import { readJsonIfExists, writeJsonAtomic } from './atomic-files.js'
 import { failureBlame } from './failure-blame.js'
 import { EXTRA_QUESTIONS_PUBLISHED, isExtraQuestionsPublished, sanitizeOutcomeSummary, type VerificationOutcomeReasonV1 } from './outcome-reason.js'
 import type { ReferenceUpstreamProvenanceV1 } from './model-reference.js'
+import { billingOutputUnjudged } from './methods/billing/billing.js'
 import { windowIncludesSeller, type AuditWindowV1 } from './audit-window.js'
 import {
   EPOCH_QUESTION_SET_METHOD,
@@ -272,8 +273,13 @@ export interface ResultReadings {
   questions: AuditVerdictValue
   /** The tests a confirmation repeats; null on a first look. */
   confirming: AuditCheckId[] | null
-  /** The billing check's accusations (`judgement.diffFindings`) and every finding code it recorded; null when it judged nothing. */
-  billing: { diffFindings: string[]; findings: string[] } | null
+  /**
+   * The billing check's accusations (`judgement.diffFindings`) and every finding code it recorded; null when it judged
+   * nothing. `outputUnjudged`: it could not judge the output it was billed for (`billingOutputUnjudged`).
+   * `loneInputClean`: the input overhead check came out clean with no other seller of the model to back it, which a
+   * first look takes as passed and a confirmation does not.
+   */
+  billing: { diffFindings: string[]; findings: string[]; outputUnjudged?: true; loneInputClean?: true } | null
 }
 
 /** The tests of one result, read from its evidence. */
@@ -283,7 +289,12 @@ function resultReadingsOf(evidence: ProxyAuditEvidenceV1, questions: AuditVerdic
     readings: readingsOfEvidence(evidence, questions),
     questions,
     confirming: evidence.confirming ? [...evidence.confirming.checks] : null,
-    billing: judgement ? { diffFindings: [...judgement.diffFindings], findings: judgement.findings.map((finding) => finding.code) } : null,
+    billing: judgement ? {
+      diffFindings: [...judgement.diffFindings],
+      findings: judgement.findings.map((finding) => finding.code),
+      ...(billingOutputUnjudged(evidence.billing!) ? { outputUnjudged: true as const } : {}),
+      ...(evidence.inputOverhead?.outcome === 'clean' && !evidence.inputOverhead.crowd ? { loneInputClean: true as const } : {}),
+    } : null,
   }
 }
 
