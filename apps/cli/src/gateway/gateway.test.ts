@@ -306,12 +306,11 @@ test('GET /v1/key reports the balance of the wallet that pays for the key', asyn
   const { store, cleanup } = tempDataDir()
   const buyer = await fakeBuyer()
   const team = store.createKey({ label: 'Team', buyerIdentity: 'team-a', limits: NO_LIMITS, expiresAt: null })
-  let pendingStale = false
   const asked: string[] = []
   const gateway = await startGateway(store, buyer.port, 300_000, null, 50, TEST_IDENTITY_ADDRESS, {
     identityBalance: async (name) => {
       asked.push(name)
-      return { available: '12.500000', reserved: '0.250000', pending: '0.100000', wallet: '2.000000', creditLimit: '100.000000', operator: null, stale: false, pendingStale }
+      return { available: '12.500000', reserved: '0.250000', pending: '0.100000', wallet: '2.000000', creditLimit: '100.000000', operator: null, stale: false }
     },
   })
   try {
@@ -321,9 +320,6 @@ test('GET /v1/key reports the balance of the wallet that pays for the key', asyn
       wallet_usd: '2.000000', credit_limit_usd: '100.000000', operator: null, stale: false,
     })
     assert.deepEqual(asked, ['team-a'])
-    // An app reading this subtracts the pending spend, so an unconfirmed one makes its balance unconfirmed.
-    pendingStale = true
-    assert.equal(JSON.parse((await request(gateway.port, '/v1/key', { key: team.secret })).body).data.balance.stale, true)
   } finally {
     await gateway.stop()
     await buyer.close()

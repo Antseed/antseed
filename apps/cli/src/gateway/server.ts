@@ -199,8 +199,6 @@ export interface KeyWalletBalance {
   operator: string | null
   /** The buyer couldn't reach the chain; these are its last known values. */
   stale: boolean
-  /** No current chain read confirms `pending`; the other figures do not depend on it. */
-  pendingStale: boolean
 }
 
 /** Buyer ANTS rewards for a key's paying wallet, on the gateway's chain. */
@@ -1491,7 +1489,7 @@ export class GatewayServer {
             wallet_usd: balance.wallet,
             credit_limit_usd: balance.creditLimit,
             operator: balance.operator,
-            stale: balance.stale || balance.pendingStale,
+            stale: balance.stale,
           }
         : null,
       usage: {
