@@ -8761,7 +8761,8 @@ test('a seller serving one model as slow images and fast chat: neither changes t
   assert.ok(health.firstTokenMs > 900 && health.firstTokenMs <= 1_000, `the images slowed the start counted for chat to ${health.firstTokenMs} ms`)
   assert.equal(health.media.firstTokenMs, 40_000, 'the chat answers do not speed up the start counted for images')
   const deadline = (media: boolean) => (proxy as any)._attemptTimeoutMs({ peerId: slow.peerId, serviceId: 'gpt-5' }, { outputTokens: 400, streamed: false, media })
-  assert.ok(deadline(false) <= 36_000, `chat waits ${deadline(false)} ms`)
+  const chatDeadline: number | null = deadline(false)
+  assert.ok(chatDeadline !== null && chatDeadline >= 30_000 && chatDeadline <= 36_000, `chat waits ${chatDeadline} ms`)
   assert.equal(deadline(true), 120_000)
 })
 
