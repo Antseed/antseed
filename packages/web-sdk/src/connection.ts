@@ -21,7 +21,7 @@ import {
   type PeerId,
 } from '@antseed/protocol';
 import {
-  SdpNonceReplayGuard,
+  createSdpReplayGuard,
   buildHelloEnvelope,
   buildSdpAuthEnvelope,
   verifySdpAuthEnvelope,
@@ -45,7 +45,10 @@ export interface ConnectionPathInfo {
 }
 
 export interface ConnectionOptions {
-  /** Timeout for the WebRTC signaling and DataChannel open phase (ms). Defaults to 30_000. */
+  /**
+   * Per-phase timeout (ms): applied once to the relay WebSocket upgrade and again to the WebRTC
+   * signaling and DataChannel open. Defaults to 30_000.
+   */
   connectTimeoutMs?: number;
   /** Timeout for local SDP offer creation and async offer/hello signing (ms). Defaults to 30_000. */
   setupTimeoutMs?: number;
@@ -264,13 +267,13 @@ export class SellerConnection {
       throw abortSignalError(callerSignal);
     }
     if (!Number.isFinite(setupTimeoutMs) || setupTimeoutMs <= 0) {
-      throw new Error(`connection setup timeout after ${setupTimeoutMs}ms`);
+      throw new Error(`setupTimeoutMs must be a positive number, got ${setupTimeoutMs}`);
     }
     if (!Number.isFinite(connectTimeoutMs) || connectTimeoutMs <= 0) {
       throw new Error(`connection timeout after ${connectTimeoutMs}ms`);
     }
 
-    const replayGuard = options.replayGuard ?? new SdpNonceReplayGuard();
+    const replayGuard = options.replayGuard ?? createSdpReplayGuard();
     const capabilities = options.capabilities ? [...options.capabilities] : [...DEFAULT_CAPABILITIES];
     const useV2Hello = options.helloAuthVersion === 2;
 
@@ -300,6 +303,12 @@ export class SellerConnection {
     };
     let setupTimer: ReturnType<typeof setTimeout> | null = null;
     let connectTimer: ReturnType<typeof setTimeout> | null = null;
+    const restartConnectTimer = (): void => {
+      if (connectTimer !== null) clearTimeout(connectTimer);
+      connectTimer = setTimeout(() => {
+        connectController.abort(new Error(`connection timeout after ${connectTimeoutMs}ms`));
+      }, connectTimeoutMs);
+    };
 
     try {
       callerSignal?.addEventListener('abort', forwardCallerAbort, { once: true });
@@ -357,7 +366,6 @@ export class SellerConnection {
       const offerSdp = offer.sdp ?? '';
       const offerAuth = await raceWithAbort(buildSdpAuthEnvelope(signer, 'offer', offerSdp), signal);
       if (signal.aborted) throw abortSignalError(signal);
-      assertAuthEnvelopeFresh(offerAuth, 'SDP offer');
       // Hello version is negotiated independently from signed-SDP enforcement so v1-hello
       // sellers that already advertise `transport.signed-sdp.v1` and sign answers interoperate.
       const hello = await raceWithAbort(
@@ -367,18 +375,17 @@ export class SellerConnection {
         signal,
       );
       if (signal.aborted) throw abortSignalError(signal);
-      assertAuthEnvelopeFresh(hello, 'hello');
-      assertAuthEnvelopeFresh(offerAuth, 'SDP offer');
       await raceWithAbort(activePc.setLocalDescription(offer), signal);
       if (signal.aborted) throw abortSignalError(signal);
+      // Don't open a relay bridge for envelopes that already expired during local setup.
       assertAuthEnvelopeFresh(hello, 'hello');
       assertAuthEnvelopeFresh(offerAuth, 'SDP offer');
 
       clearTimeout(setupTimer);
       setupTimer = null;
-      connectTimer = setTimeout(() => {
-        connectController.abort(new Error(`connection timeout after ${connectTimeoutMs}ms`));
-      }, connectTimeoutMs);
+      // connectTimeoutMs is a per-phase budget: one window for the relay WebSocket upgrade,
+      // then a fresh window for WebRTC negotiation. Local setup has its own setupTimeoutMs.
+      restartConnectTimer();
 
       const activeSignaling = await SignalingSocket.connect(relayBridgeUrl, env.WebSocket, signal);
       signaling = activeSignaling;
@@ -389,12 +396,10 @@ export class SellerConnection {
       if (activeSignaling.isClosed) {
         throw new Error(`signaling closed: ${activeSignaling.closeReason ?? ''}`.trim());
       }
+      // Check again right before sending: the relay upgrade can outlast the envelope window.
       assertAuthEnvelopeFresh(hello, 'hello');
       assertAuthEnvelopeFresh(offerAuth, 'SDP offer');
-      clearTimeout(connectTimer);
-      connectTimer = setTimeout(() => {
-        connectController.abort(new Error(`connection timeout after ${connectTimeoutMs}ms`));
-      }, connectTimeoutMs);
+      restartConnectTimer();
 
       const activeConn = new SellerConnection(activePc, activeDc, activeSignaling);
       conn = activeConn;
@@ -402,7 +407,7 @@ export class SellerConnection {
       let earlyError: Error | null = null;
       let dataChannelOpen = false;
       let finalAnswerApplied = false;
-      let hadUnauthenticatedSdp = false;
+      let allRemoteSdpVerified = true;
       let connectCompleted = false;
       let resolveConnect: (() => void) | null = null;
       let rejectConnect: ((err: Error) => void) | null = null;
@@ -488,18 +493,15 @@ export class SellerConnection {
           return;
         }
         if (signal.aborted || isSignalingDone()) return;
-        if (!verifiedForThisSdp) {
-          hadUnauthenticatedSdp = true;
-          activeConn._authenticatedSdp = false;
-        }
         await activePc.setRemoteDescription({
           type: msg.descriptionType,
           sdp: msg.sdp,
         });
         if (signal.aborted || isSignalingDone()) return;
+        allRemoteSdpVerified = allRemoteSdpVerified && verifiedForThisSdp;
         if (msg.descriptionType === 'answer') {
-          // Only mark authenticated if every applied SDP (including any pranswer) was verified.
-          activeConn._authenticatedSdp = verifiedForThisSdp && !hadUnauthenticatedSdp;
+          // Authenticated only if every applied SDP (including any pranswer) was verified.
+          activeConn._authenticatedSdp = allRemoteSdpVerified;
           finalAnswerApplied = true;
           tryCompleteConnect();
         }
