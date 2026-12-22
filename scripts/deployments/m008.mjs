@@ -1,17 +1,18 @@
+import { createHash } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import { call, cast, chainId, hasCode, numberValue, sameAddress } from './runtime/chain.mjs';
 import { sourceCommit } from './runtime/exec.mjs';
 import { assertDotEnvMatches, requireEnvironment } from './runtime/env.mjs';
 import { fileExists, readJson } from './runtime/fsx.mjs';
-import { collectDeploymentReceipts, receiptPath, runForgeScript } from './runtime/foundry.mjs';
-import { buildArtifactIndex, checkDeployed } from './runtime/bytecode.mjs';
+import { buildForgeContracts, collectDeploymentReceipts, receiptPath, runForgeScript } from './runtime/foundry.mjs';
+import { buildArtifactIndex, checkDeployed, findArtifact } from './runtime/bytecode.mjs';
 import {
   applyContractAliases, buildReleaseRecord, historyFile, historyRecordExists, readCheckpoint,
   writeActivationRecords, writeCheckpoint,
 } from './runtime/ledger.mjs';
 import { runMigration } from './runtime/runner.mjs';
-import { clearPlan } from './runtime/plan.mjs';
+import { clearPlan, readPlan } from './runtime/plan.mjs';
 import { CONTRACTS_ROOT } from './runtime/paths.mjs';
 import { verificationOwner } from './m003.mjs';
 
@@ -197,6 +198,31 @@ export function wiringReads(checkpoint, { recorded = false } = {}) {
   };
 }
 
+/** Each contract's local build, creation and runtime code: a plan names them, and a broadcast must compile the same ones. */
+async function builtArtifactHashes() {
+  const index = await buildArtifactIndex();
+  const hashes = {};
+  for (const [key] of DEPLOYMENTS) {
+    const found = await findArtifact(index, key);
+    if (!found) throw new Error(`M008 missing ${key} artifact; run forge build`);
+    const { bytecode, deployedBytecode } = found.artifact;
+    hashes[key] = createHash('sha256').update(`${bytecode?.object ?? ''}:${deployedBytecode?.object ?? ''}`).digest('hex');
+  }
+  return hashes;
+}
+
+/** What the dry-run plan records and a first broadcast must still find. */
+function deploymentInputs(checkpoint) {
+  return Object.fromEntries([
+    'owner', 'deploymentNonce', ...DEPLOYMENTS.map(([, field]) => field), ...BASELINE,
+    'blockhashStore', 'allowNoBlockhashStore', 'auditors', 'bootstrapRevocationNonce',
+  ].map((key) => [key, checkpoint[key] ?? null]));
+}
+
+function sameValue(left, right) {
+  return String(left ?? '').toLowerCase() === String(right ?? '').toLowerCase();
+}
+
 /** The module in a registry slot, from `moduleSlot(uint8)`'s tuple; null when it can't be read. */
 function slotModule(output) {
   return String(output).trim().match(/^\(\s*(0x[0-9a-fA-F]{40})\s*,/)?.[1] ?? null;
@@ -342,7 +368,7 @@ function plannedRoles({ checkpoint, grantsSkipped }) {
 }
 
 export function activationRecords(context, checkpoint) {
-  const { sourceCommit: commit, contracts, transactions, ...configuration } = checkpoint;
+  const { sourceCommit: commit, contracts, transactions, artifactHashes: _artifactHashes, ...configuration } = checkpoint;
   const verificationConfiguration = { ...context.canonical.verificationConfiguration, verificationBilling: configuration };
   const record = buildReleaseRecord(context, {
     release: RELEASE, status: 'active', sourceCommit: commit, contracts, transactions, verificationConfiguration, notes: POLICY_NOTE,
@@ -376,10 +402,30 @@ const deployPhase = {
   id: 'deploy',
   guard: (observation) => observation.state === 'ready',
   signers: () => ['verificationOwner'],
+  /** A first broadcast sends only what the reviewed dry-run plan holds; a resumed one, what the first run saved. */
+  async preflight(context, observation, mode) {
+    if (mode !== 'broadcast' || context.forkTest) return;
+    const { checkpoint } = observation.deployment;
+    const commit = sourceCommit();
+    if (await fileExists(context.checkpointFile)) {
+      if (checkpoint.sourceCommit !== commit) {
+        throw new Error(`M008 started at commit ${checkpoint.sourceCommit}, not ${commit}; check that commit out to finish the interrupted deployment`);
+      }
+      return;
+    }
+    const reviewed = await readPlan(context, RELEASE);
+    if (!reviewed?.inputs) throw new Error('M008 requires a reviewed --dry-run plan before broadcasting; run with --dry-run first');
+    const inputs = deploymentInputs(checkpoint);
+    const drift = reviewed.sourceCommit !== commit ? 'sourceCommit' : Object.keys(inputs).find((key) => !sameValue(reviewed.inputs[key], inputs[key]));
+    if (drift) {
+      throw new Error(`M008 differs from the reviewed dry-run plan (${drift}); re-run --dry-run and review the updated plan before broadcasting`);
+    }
+  },
   plan: (context, observation) => {
     const { checkpoint } = observation.deployment;
     return {
       release: RELEASE, phaseId: 'deploy', simulationFile: receiptFile(context, true),
+      inputs: { ...deploymentInputs(checkpoint), artifactHashes: checkpoint.artifactHashes },
       pointerChanges: {
         ...Object.fromEntries(DEPLOYMENTS.map(([key, field]) => [`current.contracts.${key}`, {
           before: context.canonical.contracts[key]?.address ?? 'not deployed',
@@ -395,8 +441,26 @@ const deployPhase = {
     };
   },
   async run(context, mode, environment, observation, wallet) {
+    const { checkpoint } = observation.deployment;
     await assertDotEnvMatches(OPTIONAL_ENV, environment);
-    if (mode === 'broadcast') await writeCheckpoint(context, observation.deployment.checkpoint);
+    if (mode === 'broadcast') {
+      // Files already in `out` say nothing about what `forge script` would compile, so build first, then compare.
+      buildForgeContracts({ env: environment, replaceEnv: true });
+      const artifactHashes = await builtArtifactHashes();
+      const resumed = await fileExists(context.checkpointFile);
+      const expected = resumed ? checkpoint.artifactHashes
+        : context.forkTest ? artifactHashes : (await readPlan(context, RELEASE))?.inputs?.artifactHashes;
+      const changed = DEPLOYMENTS.find(([key]) => expected?.[key] !== artifactHashes[key])?.[0];
+      if (changed) {
+        throw new Error(`M008 ${changed} bytecode differs from ${resumed
+          ? 'the build this deployment started with; restore the Foundry version and settings of the first broadcast, then rebuild out/ from the repo root: (cd packages/contracts && FOUNDRY_OUT=out forge build --via-ir)'
+          : 'the reviewed dry-run build; re-run --dry-run and review before broadcasting'}`);
+      }
+      if (!resumed) {
+        checkpoint.artifactHashes = artifactHashes;
+        await writeCheckpoint(context, checkpoint);
+      }
+    }
     const simulation = receiptFile(context, true);
     // Forge reuses the name, so an earlier dry run's file would otherwise pass for this one's.
     if (mode === 'dry-run') await rm(simulation, { force: true });
@@ -406,10 +470,12 @@ const deployPhase = {
         etherscanApiKey: environment.BASESCAN_API_KEY, env: environment, replaceEnv: true, walletArgs: wallet.forgeArgs,
       });
     } finally {
-      if (mode === 'broadcast') await collectReceipts(context, observation.deployment.checkpoint);
+      if (mode === 'broadcast') await collectReceipts(context, checkpoint);
     }
-    if (mode === 'dry-run' && !(await fileExists(simulation))) {
-      throw new Error(`M008 dry run wrote no simulation at ${simulation}; there is no plan to review`);
+    if (mode === 'dry-run') {
+      if (!(await fileExists(simulation))) throw new Error(`M008 dry run wrote no simulation at ${simulation}; there is no plan to review`);
+      // The plan names the build this simulation just compiled.
+      checkpoint.artifactHashes = await builtArtifactHashes();
     }
     if (mode === 'broadcast') {
       const after = await observe(context);

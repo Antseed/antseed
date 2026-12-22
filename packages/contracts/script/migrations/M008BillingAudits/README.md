@@ -43,7 +43,9 @@ pnpm contracts:deploy -- M008 --network base-mainnet --broadcast --signer verifi
 The runner (`scripts/deployments/m008.mjs`) broadcasts only from a clean tree and after a typed
 confirmation. At its first run it pins N, the owner, the M006 addresses, the block hash store, the
 auditors below and the auditor registry's `revocationNonce` in a checkpoint, and every later run passes those to the script. A later run that asks for
-other values is refused. It compares each deployed contract's code with the local build and checks its
+other values is refused. A first broadcast needs the reviewed dry-run plan: the same commit, inputs and bytecode
+of both contracts, or it stops before it saves or sends anything. A resumed broadcast needs the commit and the build
+the deployment started with. The runner compares each deployed contract's code with the local build and checks its
 constructor wiring and owner. The deployment counts as active only once billing holds slot 2 and every auditor asked for holds the billing role.
 The runner then writes the history record `008-billing-audits`, adds the two contracts to `current.json`
 and regenerates the node's contract addresses. Once the record exists it checks only what can never

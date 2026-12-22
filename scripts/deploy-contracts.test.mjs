@@ -4198,7 +4198,7 @@ test('M008 starts no Forge while packages/contracts/.env gives an optional setti
     if (command !== 'forge') return baseSpawn(command, args, options);
     const broadcasting = args.includes('--broadcast');
     forgeCalls.push(broadcasting ? 'broadcast' : args[0]);
-    if (!broadcasting) {
+    if (args[0] === 'script' && !broadcasting) {
       const file = path.join(options.env.FOUNDRY_BROADCAST, 'DeployBillingAudits.s.sol', '8453', 'dry-run', 'run-latest.json');
       mkdirSync(path.dirname(file), { recursive: true });
       writeFileSync(file, JSON.stringify({ transactions: [] }));
@@ -4226,7 +4226,7 @@ test('M008 starts no Forge while packages/contracts/.env gives an optional setti
   await run('dry-run');
   assert.deepEqual(forgeCalls, ['script']);
   await assert.rejects(run('broadcast'), /forge exited with status 1/);
-  assert.deepEqual(forgeCalls, ['broadcast']);
+  assert.deepEqual(forgeCalls, ['build', 'broadcast']);
 
   // The resume keeps the first run's settings, whatever the file says since.
   const saved = await readFile(context.checkpointFile, 'utf8');
@@ -4234,6 +4234,118 @@ test('M008 starts no Forge while packages/contracts/.env gives an optional setti
   await assert.rejects(run('broadcast'), refusal);
   assert.deepEqual(forgeCalls, [], 'the resume sent nothing');
   assert.equal(await readFile(context.checkpointFile, 'utf8'), saved);
+});
+
+test('M008 broadcasts only what the reviewed dry-run plan holds, and resumes only from the commit and build it started with', async (t) => {
+  const { makeContext, state } = await m008ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  process.env.EPOCH_BOUNDARIES_BLOCKHASH_STORE = M008_STORE;
+  process.env.BILLING_AUDITORS = M008_AUDITORS.join(',');
+  const context = makeContext('reviewed');
+  context.forkTest = false;
+  const [phase] = m008.phases;
+  let commit = 'c'.repeat(40);
+  /** Creation code by contract: what `out` holds, and what `forge build` compiles. */
+  const original = { AntseedEpochBoundaries: '0x01', AntseedBillingAudits: '0x02' };
+  let onDisk = { AntseedEpochBoundaries: '0xdead', AntseedBillingAudits: '0xdead' };
+  let builds = { ...original, AntseedBillingAudits: '0x03' };
+  let simulates = true;
+  const forgeCalls = [];
+  const fixtureReadFile = fsPromises.readFile;
+  t.mock.method(fsPromises, 'readFile', async (file, ...args) => {
+    const name = Object.keys(original).find((contract) => file === path.join(CONTRACTS_ROOT, 'out', `${contract}.sol`, `${contract}.json`));
+    return name
+      ? JSON.stringify({ bytecode: { object: onDisk[name] }, deployedBytecode: { object: '0x01', immutableReferences: {} } })
+      : fixtureReadFile(file, ...args);
+  });
+  // A live dry run's simulation belongs in the repo's own broadcast directory, which stays untouched.
+  const simulation = receiptPath(context, 'DeployBillingAudits.s.sol', true);
+  let simulated = false;
+  const realStat = fsPromises.stat;
+  t.mock.method(fsPromises, 'stat', async (file, ...args) => (file === simulation && simulated ? {} : realStat(file, ...args)));
+  const realRm = fsPromises.rm;
+  t.mock.method(fsPromises, 'rm', async (file, ...args) => {
+    if (file !== simulation) return realRm(file, ...args);
+    simulated = false;
+  });
+  const baseSpawn = childProcess.spawnSync;
+  t.mock.method(childProcess, 'spawnSync', (command, args, options) => {
+    if (command === 'git') return { status: 0, stdout: commit, stderr: '' };
+    if (command !== 'forge') return baseSpawn(command, args, options);
+    if (args.includes('--help')) return { status: 0, stdout: '', stderr: '' };
+    assert.equal(options.env.FOUNDRY_OUT, 'out');
+    assert.equal(options.env.FOUNDRY_BROADCAST, path.join(CONTRACTS_ROOT, 'broadcast'));
+    const broadcasting = args.includes('--broadcast');
+    forgeCalls.push(broadcasting ? 'broadcast' : args[0]);
+    if (args[0] === 'build') onDisk = builds;
+    else if (!broadcasting) {
+      onDisk = original;
+      simulated ||= simulates;
+    }
+    return { status: broadcasting ? 1 : 0, stdout: '', stderr: '' };
+  });
+  syncBuiltinESMExports();
+  const run = async (mode) => {
+    forgeCalls.length = 0;
+    const observation = await m008.observe(context);
+    await phase.preflight(context, observation, mode);
+    const environment = { ...m008.environment(context, observation, { verificationOwner: ADDRESS.ants }), BASESCAN_API_KEY: 'key' };
+    await phase.run(context, mode, environment, observation, { forgeArgs: [] });
+    return phase.plan(context, observation).inputs;
+  };
+
+  await assert.rejects(run('broadcast'), /requires a reviewed --dry-run plan/);
+  await run('dry-run');
+  // A dry run that writes no simulation never passes the earlier one's file off as its own.
+  simulates = false;
+  await assert.rejects(run('dry-run'), /wrote no simulation/);
+  simulates = true;
+  const inputs = await run('dry-run');
+  assert.deepEqual(Object.keys(inputs.artifactHashes), ['epochBoundaries', 'billingAudits']);
+  await writeJsonAtomic(path.join(context.outputRoot, context.network, 'pending', `${M008_RELEASE}.plan.json`), {
+    migration: 'M008', release: M008_RELEASE, phase: 'deploy', sourceCommit: commit, inputs,
+  });
+
+  // Anything the plan names that changed since the review.
+  commit = 'd'.repeat(40);
+  await assert.rejects(run('broadcast'), /reviewed dry-run plan \(sourceCommit\)/);
+  commit = 'c'.repeat(40);
+  process.env.BILLING_AUDITORS = M008_AUDITORS[0];
+  await assert.rejects(run('broadcast'), /reviewed dry-run plan \(auditors\)/);
+  process.env.BILLING_AUDITORS = M008_AUDITORS.join(',');
+  process.env.EPOCH_BOUNDARIES_BLOCKHASH_STORE = ADDRESS.registry;
+  await assert.rejects(run('broadcast'), /reviewed dry-run plan \(blockhashStore\)/);
+  process.env.EPOCH_BOUNDARIES_BLOCKHASH_STORE = M008_STORE;
+  state.revocationNonce = 1;
+  await assert.rejects(run('broadcast'), /reviewed dry-run plan \(bootstrapRevocationNonce\)/);
+  state.revocationNonce = 0;
+  assert.deepEqual(forgeCalls, []);
+
+  // The same commit, one contract compiled to other bytecode on the broadcasting machine.
+  await assert.rejects(run('broadcast'), /billingAudits bytecode differs from the reviewed dry-run build/);
+  assert.deepEqual(forgeCalls, ['build'], 'nothing was sent');
+  await assert.rejects(readFile(context.checkpointFile, 'utf8'), { code: 'ENOENT' }, 'no checkpoint was saved');
+  builds = original;
+  await assert.rejects(run('broadcast'), /forge exited with status 1/);
+  assert.deepEqual(forgeCalls, ['build', 'broadcast']);
+  const saved = await readFile(context.checkpointFile, 'utf8');
+  assert.deepEqual(JSON.parse(saved).artifactHashes, inputs.artifactHashes);
+
+  // The interrupted broadcast resumes from its checkpoint, with the same commit and build only.
+  commit = 'd'.repeat(40);
+  await assert.rejects(run('broadcast'), /started at commit c{40}, not d{40}/);
+  commit = 'c'.repeat(40);
+  builds = { ...original, AntseedEpochBoundaries: '0x03' };
+  await assert.rejects(run('broadcast'), /epochBoundaries bytecode differs from the build this deployment started with/);
+  assert.deepEqual(forgeCalls, ['build'], 'the resume sent nothing');
+  assert.equal(await readFile(context.checkpointFile, 'utf8'), saved);
+  builds = original;
+  await assert.rejects(run('broadcast'), /forge exited with status 1/);
+  assert.deepEqual(forgeCalls, ['build', 'broadcast'], 'the original build resumes');
+
+  // The history record keeps the deployment, not the local build.
+  const record = m008ActivationRecords(context, m008Checkpoint({ artifactHashes: inputs.artifactHashes })).record;
+  assert.equal(Object.hasOwn(record.verificationConfiguration.verificationBilling, 'artifactHashes'), false);
 });
 
 test('M008 pins its settings at the first run, resumes from them and refuses others', async (t) => {
