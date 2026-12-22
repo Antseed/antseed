@@ -10,6 +10,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Stake-backed usage policy (contracts): the commitment window is now an owner setting, `commitmentEpochs` (`setCommitmentEpochs`), instead of a fixed 10 epochs. It starts at 10, must stay below the seller pools' max lock, and a change applies to the next settlement. Migration M005 now also requires `STAKE_BACKED_COMMITMENT_EPOCHS` and sets it when it differs from 10. The policy is not deployed yet, so nothing on chain changes.
 
+### Fixed
+
+- Buyer proxy (CLI, desktop, gateway): a chat keeps its seller, pin and router choice until 10,000 more recent chats or 7 idle days have passed, not 50 chats, so a busy buyer no longer moves a chat to another seller between turns and loses its prompt cache. `/_antseed/conversations` still lists the 50 most recent chats.
+
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 
 ### Packages

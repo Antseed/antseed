@@ -119,16 +119,21 @@ test('remove deletes the record; a later touch recreates it fresh', () => {
   assert.equal(recreated.pinnedModel, null)
 })
 
-test('prunes beyond the LRU cap, keeping the most recently active', () => {
+test('keeps up to 10,000 chats with their routes and lists only the 50 most recent', () => {
   const store = new ConversationStore()
-  for (let i = 0; i < 60; i += 1) {
-    store.touch({ tool: 'codex', sessionKey: `s${i}` })
-  }
+  const route = 'a'.repeat(40) + '@gpt-5.4'
+  store.touch({ tool: 'codex', sessionKey: 's0', lastModel: route })
+  for (let i = 1; i < 10_000; i += 1) store.touch({ tool: 'codex', sessionKey: `s${i}` })
+  assert.equal(store.getPinnedModel('codex', 's0'), route)
   const listed = store.list()
   assert.equal(listed.length, 50)
-  // The earliest-touched sessions are the ones evicted.
+  assert.equal(listed[0]?.sessionKey, 's9999')
+  assert.equal(listed[49]?.sessionKey, 's9950')
+
+  // One chat over the cap evicts the least recently active one.
+  store.touch({ tool: 'codex', sessionKey: 's10000' })
   assert.equal(store.get('codex:s0'), null)
-  assert.equal(store.get('codex:s59') !== null, true)
+  assert.notEqual(store.get('codex:s1'), null)
 })
 
 test('list returns newest activity first', (t) => {
