@@ -52,7 +52,7 @@ function responsesField(body: Fields): string | null {
     return (item.type !== 'message' && item.type !== 'function_call_output' && typeof item.role !== 'string')
       || records(item.content ?? item.output).some((part) => !isText(part) && typeof part.image_url !== 'string');
   });
-  return lost ? 'input' : toolField(body, normalizeResponsesTools(records(body.tools)), normalizeResponsesToolChoice(body.tool_choice));
+  return lost ? 'input' : toolField(body, normalizeResponsesToolChoice(body.tool_choice), normalizeResponsesTools);
 }
 
 function chatField(body: Fields): string | null {
@@ -68,7 +68,7 @@ function chatField(body: Fields): string | null {
     || firstSet(message, ['function_call', 'refusal', 'audio']) !== null
     || records(message.tool_calls).some((call) => !call.function)
     || records(message.content).some((part) => !isText(part) && (message.role === 'tool' || !part.image_url)));
-  return lost ? 'messages' : toolField(body, normalizeChatTools(records(body.tools)), normalizeChatToolChoice(body.tool_choice));
+  return lost ? 'messages' : toolField(body, normalizeChatToolChoice(body.tool_choice), normalizeChatTools);
 }
 
 function messagesField(body: Fields): string | null {
@@ -86,14 +86,19 @@ function messagesField(body: Fields): string | null {
     if (block.type === 'image') return record(block.source).type === 'file';
     return !isText(block) && block.type !== 'tool_use' && block.type !== 'thinking' && block.type !== 'redacted_thinking';
   }));
-  return lost ? 'messages' : toolField(body, normalizeAnthropicTools(body.tools).tools, normalizeAnthropicToolChoice(body.tool_choice));
+  return lost ? 'messages' : toolField(body, normalizeAnthropicToolChoice(body.tool_choice), (tools) => normalizeAnthropicTools(tools).tools);
 }
 
 /** Compares the tools and the choice the client sent with what the hub keeps of them. */
-function toolField(body: Fields, kept: CanonicalFunctionTool[] = [], toolChoice?: CanonicalToolChoice): string | null {
+function toolField(
+  body: Fields,
+  toolChoice: CanonicalToolChoice | undefined,
+  normalizeTools: (tools: Fields[]) => CanonicalFunctionTool[] | undefined,
+): string | null {
   if (toolChoice === 'none') return null;
   if (body.tool_choice != null && toolChoice === undefined) return 'tool_choice';
   const sent = records(body.tools);
+  const kept = normalizeTools(sent) ?? [];
   if (kept.length >= sent.length) return null;
   if (toolChoice === 'required') return 'tool_choice';
   if (typeof toolChoice === 'object' && !kept.some((tool) => tool.name === toolChoice.name)) return 'tool_choice';

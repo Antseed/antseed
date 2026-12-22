@@ -180,20 +180,19 @@ function isRequestedServiceMatch(advertisedService: string, requestedService: st
 }
 
 function findAdvertisedServiceOffers(
-  peer: PeerInfo,
-  provider: string,
+  peers: PeerInfo[],
   requestedService: string,
-  includeFailing = false,
+  { provider, includeFailing = false }: { provider?: string; includeFailing?: boolean } = {},
 ): NetworkServiceOffer[] {
   const requestedKey = canonicalModelKey(requestedService)
   if (!requestedKey) return []
-  const wantedProvider = provider.toLowerCase()
+  const wantedProvider = provider?.toLowerCase()
   // Only the matching services are built: a seller announces hundreds, and
   // route planning asks for one of them per seller, per model.
-  return buildNetworkServiceOffers([peer], {
+  return buildNetworkServiceOffers(peers, {
     includeFailing,
     modelKey: requestedKey,
-    only: (offerProvider, serviceId) => offerProvider.toLowerCase() === wantedProvider
+    only: (offerProvider, serviceId) => (wantedProvider === undefined || offerProvider.toLowerCase() === wantedProvider)
       && isRequestedServiceMatch(serviceId, requestedService),
   })
 }
@@ -215,7 +214,7 @@ export function findAdvertisedServiceOffer(
   /** Also match services the seller's own health check announces as failing (pinned requests). */
   includeFailing = false,
 ): NetworkServiceOffer | null {
-  const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
+  const offers = findAdvertisedServiceOffers([peer], requestedService, { provider, includeFailing })
   return pickAdvertisedServiceOffer(requestedService, offers)
 }
 
@@ -248,15 +247,8 @@ export function findExactAdvertisedServiceOffer(
  * this model" apart from "it is served, but not on this API".
  */
 export function findAdvertisedServiceProtocols(peers: PeerInfo[], requestedService: string, includeFailing = false): string[] {
-  const requestedKey = canonicalModelKey(requestedService)
-  if (!requestedKey) return []
   const protocols = new Set<string>()
-  const offers = buildNetworkServiceOffers(peers, {
-    includeFailing,
-    modelKey: requestedKey,
-    only: (_provider, serviceId) => isRequestedServiceMatch(serviceId, requestedService),
-  })
-  for (const offer of offers) {
+  for (const offer of findAdvertisedServiceOffers(peers, requestedService, { includeFailing })) {
     for (const protocol of offer.protocols) protocols.add(protocol)
     if (offer.protocol) protocols.add(offer.protocol)
   }
@@ -438,15 +430,13 @@ function selectAdvertisedServiceByProtocol(
   candidates: string[],
   requestProtocol: ServiceApiProtocol,
   requestedService: string,
-  includeFailing: boolean,
-  voice: unknown,
-  preferFreeRoutes: boolean,
-  requiredParameters: readonly string[],
-  nativeOnly: boolean,
+  { includeFailing, voice, preferFreeRoutes, requiredParameters, nativeOnly }: Pick<RoutePlanOptions, 'voice'>
+    & Required<Pick<RoutePlanOptions, 'preferFreeRoutes' | 'requiredParameters' | 'nativeOnly'>>
+    & { includeFailing: boolean },
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
-    const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
+    const offers = findAdvertisedServiceOffers([peer], requestedService, { provider, includeFailing })
     for (const offer of offers) {
       let supportedProtocols: ServiceApiProtocol[] = []
       if (offer.protocols.length > 0) {
@@ -537,7 +527,7 @@ export function resolvePeerRoutePlan(
         let fallback: PeerProtocolRoutePlan | null = null
         let capableFallback: PeerProtocolRoutePlan | null = null
         for (const provider of candidates) {
-          const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
+          const offers = findAdvertisedServiceOffers([peer], requestedService, { provider, includeFailing })
           if (offers.length === 0) continue
           const capable = requiredParameters.length > 0
             ? offers.filter((offer) => findMissingRequiredParameters(peer, provider, offer.serviceId, requiredParameters, true).length === 0)
@@ -569,11 +559,7 @@ export function resolvePeerRoutePlan(
         candidates,
         requestProtocol,
         requestedService,
-        includeFailing,
-        voice,
-        preferFreeRoutes,
-        requiredParameters,
-        nativeOnly,
+        { includeFailing, voice, preferFreeRoutes, requiredParameters, nativeOnly },
       )
       if (exactPlan) return exactPlan
     }

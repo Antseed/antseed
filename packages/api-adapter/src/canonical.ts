@@ -918,8 +918,9 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
       // Non-message items (reasoning, web_search_call, ...) carry no renderable
       // text — dropping them avoids injecting empty user messages mid-history.
       // A user turn holding only an image is a message too.
-      if (type !== 'message' && textFromCanonicalContent(content).length === 0
-        && !(role === 'user' && content.some(carriesContent))) continue;
+      if (type !== 'message' && !content.some((part) => part.type === 'text'
+        ? part.text.length > 0
+        : role === 'user' && carriesContent(part))) continue;
       const phase = role === 'assistant' ? normalizeResponseMessagePhase(msg.phase) : undefined;
       const turnReasoning = reasoning.take();
       request.input.push({ type: 'message', role, content, ...(phase ? { phase } : {}), ...(role === 'assistant' ? turnReasoning : {}) });

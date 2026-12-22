@@ -3897,6 +3897,36 @@ test('native-only request: a router ranks only native sellers, and no ranking is
   assert.deepEqual(calls.requests.map(({ peer, request }) => [peer.peerId, request.path]), [[peers[0]!.peerId, '/v1/responses']])
 })
 
+test('native-only request: a router blames the field only for models it can rank', async () => {
+  const cases = [
+    { name: 'translated models it does not list', listed: ['model-z'], native: false, status: 422, code: 'no_eligible_candidates' },
+    { name: 'lists the translated model, not the native one', listed: ['model-b'], native: true, status: 400, code: 'native_protocol_required' },
+  ]
+  for (const { name, listed, native, status, code } of cases) {
+    const { proxy, peers, calls, client } = makeRankedRoutingFixture([200])
+    client.listModels = listModelsWith(listed)
+    if (native) peers[0]!.providerServiceApiProtocols!.openai!.services['model-a'] = ['openai-responses']
+    const res = await invokeProxy(proxy, continuedRequest({}, 'antseed'))
+    assert.equal(res.statusCode, status, `${name}: ${res.body}`)
+    assert.equal(JSON.parse(res.body).error.code, code, name)
+    assert.deepEqual([calls.routing, calls.requests.length], [0, 0], name)
+  }
+})
+
+test('native-only request: an outage is reported from the native provider, not another one of the seller', async () => {
+  const seller = makeProtocolSeller('a', 'openai-chat-completions', 'openai-responses')
+  const failing = (reason: 'rate_limited' | 'upstream_error', checkedAt: number) => ({ services: { 'gpt-5': { status: 'failing' as const, checkedAt, reason } } })
+  seller.providerServiceHealth = {
+    'openai-chat-completions': failing('rate_limited', Date.now()),
+    'openai-responses': failing('upstream_error', Date.now() - 1_000),
+  }
+  const { proxy, sent } = makeProtocolProxy([seller])
+  const res = await invokeProxy(proxy, continuedRequest())
+  assert.equal(res.statusCode, 503, res.body)
+  assert.equal(JSON.parse(res.body).error.service_health.reason, 'upstream_error')
+  assert.deepEqual(sent, [])
+})
+
 test('native-only request: an invalid router option is reported before the missing native seller', async () => {
   const { proxy, calls, model } = makePinnedRouterFixture()
   const res = await invokeProxy(proxy, makeProxyRequest({

@@ -64,6 +64,8 @@ import {
   type RouteRequestShape,
   type PeerInfo,
   buildNetworkServiceOffers,
+  isServiceHealthFailing,
+  providerServiceHealthFor,
   withServiceCatalogMemo,
   type NetworkServiceOffer,
   type PeerMetadata,
@@ -167,7 +169,7 @@ import {
   type ConversationIdentity,
 } from './conversation-identity.js'
 import { ConversationStore, conversationId, removeLegacyConversationFiles, type ConversationRouterSelection, type StoredConversation } from './conversation-store.js'
-import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
+import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, OnlyTranslatedCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
 import { recordRouterUsage } from './routing-usage.js'
 import { ATTRIBUTED_SPEND_PATH, CAPABILITIES_ONLY_PARAM, SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag, type SpendPurpose } from './spend-attribution.js'
 import { DEPOSIT_WATCH_ACTIVE_TTL_MS, supersedesSweepReceipt, type AttributedSweepReceipt, type DepositWatcher } from './deposit-watcher.js'
@@ -5063,6 +5065,8 @@ export class BuyerProxy {
       res.setHeader(ROUTER_PEER_ID_HEADER, selection.service.peerId.toLowerCase())
       res.setHeader(ROUTER_SERVICE_HEADER, selection.service.serviceId)
     }
+    const requestProtocol = detectRequestServiceApiProtocol(request)
+    const lostField = untranslatableField(requestProtocol, request)
     let recommendations: RouteRecommendation[]
     try {
       const client = this._modelRoutingClient
@@ -5078,27 +5082,14 @@ export class BuyerProxy {
         routerBinding = outcome.boundTo
       }
       // The router may only recommend destinations the buyer's own policies allow.
-      const eligible = (nativeOnly: boolean) => eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
+      const eligible = (nativeOnly: boolean) => withServiceCatalogMemo(() => eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
         (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
-        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), nativeOnly, allowedModels: selection.allowedModels })
-      const requestProtocol = detectRequestServiceApiProtocol(request)
-      const lostField = untranslatableField(requestProtocol, request)
-      const { candidates, onlyTranslated } = withServiceCatalogMemo(() => {
-        const candidates = eligible(lostField !== null)
-        return { candidates, onlyTranslated: lostField !== null && candidates.length === 0 && eligible(false).length > 0 }
-      })
-      // Say why nothing is left, before a ranking is paid for. Invalid router options are the first thing to fix.
-      if (lostField && onlyTranslated) {
-        await this._checkRouterOptions(selection)
-        writeDispatchFailure(res, this._initialDiscoveryRunning()
-          ? this._discoveryInProgressFailure(null)
-          : nativeOnlyFailure(requestProtocol, lostField))
-        return
-      }
+        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), nativeOnly }))
       recommendations = await executeRouterSelection({
-        node: this._node, client, request, peers, candidates,
+        node: this._node, client, request, peers, candidates: eligible(lostField !== null),
+        ...(lostField ? { translatedCandidates: () => eligible(false) } : {}),
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
         freeOnly: isFreeOnlyPolicy(requestPolicy),
         ...(request.headers[BUYER_IDENTITY_HEADER] ? { buyerIdentity: request.headers[BUYER_IDENTITY_HEADER] } : {}),
@@ -5114,6 +5105,12 @@ export class BuyerProxy {
       const message = error instanceof Error ? error.message : String(error)
       if (error instanceof InvalidRouterOptionsError) {
         sendJson(res, 400, { error: { type: 'invalid_request_error', code: 'invalid_routing', message, param: 'routing' } })
+        return
+      }
+      if (lostField && error instanceof OnlyTranslatedCandidatesError) {
+        writeDispatchFailure(res, this._initialDiscoveryRunning()
+          ? this._discoveryInProgressFailure(null)
+          : nativeOnlyFailure(requestProtocol, lostField))
         return
       }
       writeDispatchFailure(res, error instanceof NoEligibleCandidatesError
@@ -5540,33 +5537,37 @@ export class BuyerProxy {
         selection = selectModelPeers(discoveredPeers)
         plan = planRoutes(selection)
       }
-      // Native sellers this request could use if their own health check did not report the model failing.
-      let failingNativePeers: PeerInfo[] = []
-      if (lostField && plan.candidates.length === 0) {
-        // Only to say why, nothing is sent. A failing native seller may recover, so that is answered below.
-        const asHealthy = discoveredPeers.map((peer) => ({ ...peer, providerServiceHealth: undefined }))
-        const usable = new Set(planRoutes(selectModelPeers(asHealthy), true).candidates.map(({ peerId }) => peerId))
-        failingNativePeers = discoveredPeers.filter(({ peerId }) => usable.has(peerId))
-        if (failingNativePeers.length === 0) {
-          // Blame the field when a seller could take the request translated, else answer below as for any other request.
-          selection = selectModelPeers(discoveredPeers, false)
-          plan = planRoutes(selection, true)
-          if (plan.candidates.length > 0) {
-            log(`Request rejected: ${requestedService} is available only through translation, which would lose ${lostField}`)
-            return this._initialDiscoveryRunning()
-              ? this._discoveryInProgressFailure(requestedService)
-              : nativeOnlyFailure(requestProtocol, lostField)
-          }
-        }
-      }
-      const { candidatePeers: modelPeers, routePlanByPeerId: modelPlans } = selection
+      const { routePlanByPeerId: modelPlans } = selection
       const { candidates, verdicts, effectivePolicy, explored, selections, firstPick } = plan
       const requireVerified = effectivePolicy?.requireVerified === true
       const requireTee = effectivePolicy?.requireTee === true
       if (candidates.length === 0) {
+        // What explains the refusal; nothing below is sent.
+        let diagnosticSelection = selection
+        let diagnosticPlan = plan
+        // Native routes this request could use if the seller's own health check did not report them failing: they may recover.
+        let failingNative: ReturnType<typeof findFailingServiceRoutes> = []
+        if (lostField) {
+          const asHealthy = discoveredPeers.map((peer) => ({ ...peer, providerServiceHealth: undefined }))
+          failingNative = planRoutes(selectModelPeers(asHealthy), true).candidates.flatMap(({ peerId, serviceId, offer }) => {
+            const health = providerServiceHealthFor(discoveredPeers.find((peer) => peer.peerId === peerId)?.providerServiceHealth, offer.provider, serviceId)
+            return isServiceHealthFailing(health) ? [{ peerId, serviceId, health }] : []
+          })
+          if (failingNative.length === 0) {
+            // Blame the field when a seller could take the request translated, else answer as for any other request.
+            diagnosticSelection = selectModelPeers(discoveredPeers, false)
+            diagnosticPlan = planRoutes(diagnosticSelection, true)
+            if (diagnosticPlan.candidates.length > 0) {
+              log(`Request rejected: ${requestedService} is available only through translation, which would lose ${lostField}`)
+              return this._initialDiscoveryRunning()
+                ? this._discoveryInProgressFailure(requestedService)
+                : nativeOnlyFailure(requestProtocol, lostField)
+            }
+          }
+        }
         // Every seller of the model was left out only for not offering the voice asked for.
-        const voiceVerdicts = verdicts.filter((verdict) => verdict.reasons.includes(UNSUPPORTED_VOICE_REASON))
-        if (voiceVerdicts.length > 0 && voiceVerdicts.length === verdicts.length) {
+        const voiceVerdicts = diagnosticPlan.verdicts.filter((verdict) => verdict.reasons.includes(UNSUPPORTED_VOICE_REASON))
+        if (voiceVerdicts.length > 0 && voiceVerdicts.length === diagnosticPlan.verdicts.length) {
           const voices = [...new Set(voiceVerdicts.flatMap((verdict) => verdict.offer.capabilities?.speech?.voices ?? []))].sort()
           const voice = extractRequestBodyFields(serializedReq.headers, serializedReq.body)?.['voice']
           log(`Request rejected: no seller of ${requestedService} offers voice ${JSON.stringify(voice)}`)
@@ -5585,9 +5586,8 @@ export class BuyerProxy {
         // announces the route failing (the model, or the protocol this request
         // needs). Only when no healthy seller could take it either: if one
         // could and policy ruled it out, the policy answer below is the true one.
-        const nativeFailing = failingNativePeers.length > 0
-        const healthyRouteExists = !nativeFailing && modelPeers.some((peer) => {
-          const plan = modelPlans.get(peer.peerId)
+        const healthyRouteExists = diagnosticSelection.candidatePeers.some((peer) => {
+          const plan = diagnosticSelection.routePlanByPeerId.get(peer.peerId)
             ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, {
               preferFreeRoutes: freeOnly,
               requiredParameters: routeRequiredParameters,
@@ -5595,9 +5595,9 @@ export class BuyerProxy {
           return plan?.serviceId != null
             && findMissingRouteParameters(peer, plan, requestedService, routeRequiredParameters).length === 0
         })
-        const failingRoutes = healthyRouteExists
-          ? []
-          : findFailingServiceRoutes(nativeFailing ? failingNativePeers : discoveredPeers, requestProtocol, requestedService, explicitProvider, routeRequiredParameters)
+        const failingRoutes = failingNative.length > 0 || healthyRouteExists
+          ? failingNative
+          : findFailingServiceRoutes(discoveredPeers, requestProtocol, requestedService, explicitProvider, routeRequiredParameters)
         if (failingRoutes.length > 0) {
           const latest = failingRoutes.reduce((a, b) => ((b.health.checkedAt ?? 0) > (a.health.checkedAt ?? 0) ? b : a))
           const sellers = new Set(failingRoutes.map((route) => route.peerId)).size
@@ -5607,7 +5607,7 @@ export class BuyerProxy {
               type: SELLER_SELF_HEALTH_FAILING_CODE,
               code: SELLER_SELF_HEALTH_FAILING_CODE,
               message: [
-                `${sellers === 1 ? 'The only seller' : `All ${sellers} sellers`} serving "${requestedService}"${nativeFailing ? ` over ${requestProtocol}` : ''} ${sellers === 1 ? 'reports' : 'report'} it failing.`,
+                `${sellers === 1 ? 'The only seller' : `All ${sellers} sellers`} serving "${requestedService}"${failingNative.length > 0 ? ` over ${requestProtocol}` : ''} ${sellers === 1 ? 'reports' : 'report'} it failing.`,
                 describeServiceHealth(latest.serviceId, latest.health),
                 'Try again later or pick another model.',
               ].join('\n'),
