@@ -902,13 +902,11 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
       }
 
       if (type === 'function_call') {
-        const tool = request.tools?.find(({ origin }) => origin !== undefined
-          && origin.namespace === msg.namespace && origin.name === msg.name);
         request.input.push({
           type: 'function_call',
           id: typeof msg.call_id === 'string' && msg.call_id.length > 0
             ? msg.call_id : (typeof msg.id === 'string' ? msg.id : ''),
-          name: tool?.name ?? (typeof msg.name === 'string' ? msg.name : ''),
+          name: namespacedToolOf(request.tools, msg)?.name ?? (typeof msg.name === 'string' ? msg.name : ''),
           arguments: typeof msg.arguments === 'string' ? msg.arguments : JSON.stringify(msg.arguments ?? {}),
           ...reasoning.take(),
         });
@@ -948,7 +946,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
   if (typeof body.temperature === 'number') request.temperature = body.temperature;
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (typeof body.stop === 'string' || Array.isArray(body.stop)) request.stop = body.stop as string | string[];
-  const toolChoice = normalizeResponsesToolChoice(body.tool_choice);
+  const toolChoice = normalizeResponsesToolChoice(body.tool_choice, request.tools);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
   if (body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)) {
     request.metadata = body.metadata as Record<string, unknown>;
@@ -974,12 +972,13 @@ export function normalizeOpenAIChatResponseBody(
     ? firstChoice.message as Record<string, unknown>
     : {};
 
-  // A refusal is the model's answer: it is carried as text, as a streamed one is.
-  const thinkCloser = createLeakedThinkCloserFilter();
-  const text = thinkCloser.push(toStringContent(message.content)) + thinkCloser.flush()
-    + (typeof message.refusal === 'string' ? message.refusal : '');
   const reasoning = chatReasoningText(message);
   const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+  const thinkCloser = createLeakedThinkCloserFilter();
+  const leaked = hasReasoningText(reasoning) || toolCalls.length > 0;
+  // A refusal is the model's answer: it is carried as text, as a streamed one is.
+  const text = thinkCloser.push(toStringContent(message.content), leaked) + thinkCloser.flush(leaked)
+    + (typeof message.refusal === 'string' ? message.refusal : '');
   const output: CanonicalOutputItem[] = [];
   if (text.length > 0) {
     output.push({ type: 'text', text, phase: toolCalls.length > 0 ? 'commentary' : undefined });
@@ -1708,13 +1707,22 @@ function normalizeChatTools(tools: unknown[]): CanonicalFunctionTool[] | undefin
   return out.length > 0 ? out : undefined;
 }
 
+/** The tool made from the namespaced function that a call, a tool choice or a definition names. */
+function namespacedToolOf(
+  tools: CanonicalFunctionTool[] | undefined,
+  { namespace, name }: { namespace?: unknown; name?: unknown },
+): CanonicalFunctionTool | undefined {
+  return tools?.find(({ origin }) => origin !== undefined && origin.namespace === namespace && origin.name === name);
+}
+
 // The longest function name OpenAI and Anthropic take.
 const MAX_TOOL_NAME_CHARS = 64;
 
 /**
  * The function tools of a Responses request. Codex groups some in a `namespace` tool, which no other protocol
  * has: each becomes a function of its own, named `<namespace>__<name>` when another tool has its name (plain
- * functions keep theirs). Tools the provider itself runs (`web_search`) have no counterpart and are left out.
+ * functions keep theirs), with a number behind it when that is taken too. Tools the provider itself runs
+ * (`web_search`) have no counterpart and are left out.
  */
 function normalizeResponsesTools(tools: unknown[]): CanonicalFunctionTool[] | undefined {
   const out: CanonicalFunctionTool[] = [];
@@ -1737,12 +1745,14 @@ function normalizeResponsesTools(tools: unknown[]): CanonicalFunctionTool[] | un
       continue;
     }
     for (const tool of functions(group.tools)) {
+      const origin = { namespace: group.name, name: tool.name };
+      if (namespacedToolOf(out, origin)) continue;
       // Cut from the front: the function's own name is at the end.
-      const name = taken.has(tool.name) ? `${group.name}__${tool.name}`.slice(-MAX_TOOL_NAME_CHARS) : tool.name;
-      // A seller refuses the whole request over one name given twice.
-      if (taken.has(name)) continue;
+      const full = `${group.name}__${tool.name}`;
+      let name = taken.has(tool.name) ? full.slice(-MAX_TOOL_NAME_CHARS) : tool.name;
+      for (let n = 2; taken.has(name); n++) name = `${full.slice(-MAX_TOOL_NAME_CHARS + `_${n}`.length)}_${n}`;
       taken.add(name);
-      push(tool, name, { namespace: group.name, name: tool.name });
+      push(tool, name, origin);
     }
   }
   return out.length > 0 ? out : undefined;
@@ -1811,7 +1821,7 @@ function normalizeChatToolChoice(toolChoice: unknown): CanonicalToolChoice | und
   return undefined;
 }
 
-function normalizeResponsesToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
+function normalizeResponsesToolChoice(toolChoice: unknown, tools: CanonicalFunctionTool[] | undefined): CanonicalToolChoice | undefined {
   if (typeof toolChoice === 'string') {
     if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
     return undefined;
@@ -1819,7 +1829,7 @@ function normalizeResponsesToolChoice(toolChoice: unknown): CanonicalToolChoice 
   if (!toolChoice || typeof toolChoice !== 'object' || Array.isArray(toolChoice)) return undefined;
   const choice = toolChoice as Record<string, unknown>;
   if (choice.type === 'function' && typeof choice.name === 'string') {
-    return { type: 'function', name: choice.name };
+    return { type: 'function', name: namespacedToolOf(tools, choice)?.name ?? choice.name };
   }
   return undefined;
 }

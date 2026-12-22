@@ -212,6 +212,7 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
   };
 
   const thinkCloser = createLeakedThinkCloserFilter();
+  let sawReasoningOrTool = false;
   const emitText = (delta: string): void => {
     if (delta.length === 0) return;
     emitStart(parser.getId(), parser.getModel());
@@ -220,14 +221,16 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
 
   const parser = createChatStreamParser({
     onText(delta) {
-      emitText(thinkCloser.push(delta));
+      emitText(thinkCloser.push(delta, sawReasoningOrTool));
     },
     onReasoning(delta) {
+      if (hasReasoningText(delta)) sawReasoningOrTool = true;
       emitStart(parser.getId(), parser.getModel());
       emitted.push({ type: 'reasoning_delta', delta });
     },
     onToolCallStart(index, id, name) {
-      emitText(thinkCloser.flush());
+      sawReasoningOrTool = true;
+      emitText(thinkCloser.flush(true));
       emitStart(parser.getId(), parser.getModel());
       emitted.push({ type: 'tool_call_start', index, id, name });
     },
@@ -235,12 +238,12 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
       emitted.push({ type: 'tool_call_delta', index, argumentsDelta });
     },
     onFinish(info) {
-      emitText(thinkCloser.flush());
+      emitText(thinkCloser.flush(sawReasoningOrTool));
       emitStart(info.id, info.model, info.usage);
       emitted.push({
         type: 'response_done',
         id: info.id,
-        model: info.model,
+        model: info.model || options.fallbackModel || 'unknown',
         finishReason: info.finishReason,
         endTurn: responsesEndTurn(info.toolCalls.length),
         usage: info.usage,
@@ -252,7 +255,8 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
     },
   }, {
     id: '',
-    model: options.fallbackModel ?? 'unknown',
+    // Empty until the seller names one: `emitStart` falls back to the requested model.
+    model: '',
   });
 
   return {
@@ -260,8 +264,9 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
       emitted.length = 0;
       parser.feed(chunk.data, chunk.done);
       // A first frame with only the role starts the stream too: a seller may then be silent until a whole
-      // tool call is ready, and only a started stream can be kept alive.
-      if (emitted.length === 0 && parser.getId().length > 0) emitStart(parser.getId(), parser.getModel());
+      // tool call is ready, and only a started stream can be kept alive. Not before the seller named its model,
+      // which the start event tells the client.
+      if (emitted.length === 0 && parser.getId() && parser.getModel()) emitStart(parser.getId(), parser.getModel());
       return [...emitted];
     },
   };

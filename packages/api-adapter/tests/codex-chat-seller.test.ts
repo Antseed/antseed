@@ -48,41 +48,51 @@ const streamedText = (out: Json[]): string =>
   out.map((event) => (event.type === 'response.output_text.delta' ? event.delta : event.delta?.text) ?? '').join('');
 
 describe('a closing think tag a chat seller leaks at the start of its answer', () => {
+  const thoughts = chunk({ role: 'assistant', reasoning_content: 'I should rerun them.' });
+  const run = { id: 'call_1', type: 'function', function: { name: 'run', arguments: '{}' } };
+  const itemTypes = (response: Json): string[] => response.output.map((item: Json) => item.type);
+
   for (const tag of ['</mm:think>', '</think>']) {
-    it(`is removed from a streamed answer however the deltas cut it: ${tag}`, () => {
+    it(`is removed when the seller sent the reasoning apart, however the deltas cut it: ${tag}`, () => {
       const text = `${tag}Now let me rerun the tests.`;
       for (const to of [RESPONSES, MESSAGES]) {
         for (let cut = 0; cut <= text.length; cut++) {
           const frames = [text.slice(0, cut), text.slice(cut)].map((content) => chunk({ content }));
-          expect(streamedText(stream(to, [...frames, chunk({}, 'stop')]))).toBe('Now let me rerun the tests.');
+          expect(streamedText(stream(to, [thoughts, ...frames, chunk({}, 'stop')]))).toBe('Now let me rerun the tests.');
         }
       }
-    });
-
-    it(`is removed from a buffered answer: ${tag}`, () => {
-      const message = { role: 'assistant', content: `${tag}Done.` };
+      const message = { role: 'assistant', reasoning_content: 'Hm.', content: `${tag}Done.` };
       expect(JSON.parse(buffered(RESPONSES, message)).output_text).toBe('Done.');
       expect(JSON.parse(buffered(MESSAGES, message)).content).toEqual([{ type: 'text', text: 'Done.' }]);
     });
 
-    it(`leaves no message before a tool call when it is all the text: ${tag}`, () => {
-      const out = stream(RESPONSES, [chunk({ content: tag }), chunk(toolStart('run', '{}')), chunk({}, 'tool_calls')]);
-      expect(out.at(-1)!.response.output.map((item: Json) => item.type)).toEqual(['function_call']);
-      const message = { role: 'assistant', content: tag, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'run', arguments: '{}' } }] };
-      expect(JSON.parse(buffered(RESPONSES, message)).output.map((item: Json) => item.type)).toEqual(['function_call']);
+    it(`leaves no message beside a tool call, before or after it: ${tag}`, () => {
+      const call = chunk({ tool_calls: [{ index: 0, ...run }] });
+      for (const frames of [[chunk({ content: tag }), call], [call, chunk({ content: tag })]]) {
+        expect(itemTypes(stream(RESPONSES, [...frames, chunk({}, 'tool_calls')]).at(-1)!.response)).toEqual(['function_call']);
+      }
+      expect(itemTypes(JSON.parse(buffered(RESPONSES, { role: 'assistant', content: tag, tool_calls: [run] })))).toEqual(['function_call']);
     });
   }
 
-  it.each(['<', '</thi', '</thinking>Hi', 'Use </think> to close.', '<think>a</think>b', '```\n</think>\n```', '</think></think>'])(
+  it.each(['</think>', '</mm:think>', '</think> closes a block.'])('is the answer when the seller sent no reasoning and no tool call: %j', (text) => {
+    for (const deltas of [[text], [...text]]) {
+      const out = stream(RESPONSES, [...deltas.map((content) => chunk({ content })), chunk({}, 'stop')]);
+      expect(out.at(-1)).toMatchObject({ type: 'response.completed', response: { output_text: text } });
+      expect(streamedText(stream(MESSAGES, [...deltas.map((content) => chunk({ content })), chunk({}, 'stop')]))).toBe(text);
+    }
+    expect(JSON.parse(buffered(RESPONSES, { role: 'assistant', content: text })).output_text).toBe(text);
+  });
+
+  it.each(['<', '</thi', '</thinking>Hi', 'Use </think> to close.', '<think>a</think>b', '```\n</think>\n```'])(
     'any other text stays: %j', (text) => {
-      const expected = text === '</think></think>' ? '</think>' : text;
-      expect(streamedText(stream(RESPONSES, [...[...text].map((content) => chunk({ content })), chunk({}, 'stop')]))).toBe(expected);
-      expect(JSON.parse(buffered(RESPONSES, { role: 'assistant', content: text })).output_text).toBe(expected);
+      expect(streamedText(stream(RESPONSES, [thoughts, ...[...text].map((content) => chunk({ content })), chunk({}, 'stop')]))).toBe(text);
+      expect(JSON.parse(buffered(RESPONSES, { role: 'assistant', reasoning_content: 'Hm.', content: text })).output_text).toBe(text);
     });
 
   it('text held as a possible tag comes out before the tool call that follows it', () => {
     const out = stream(RESPONSES, [chunk({ content: '<' }), chunk(toolStart('run', '{}')), chunk({}, 'tool_calls')]);
-    expect(out.at(-1)!.response.output.map((item: Json) => item.type)).toEqual(['message', 'function_call']);
+    expect(itemTypes(out.at(-1)!.response)).toEqual(['message', 'function_call']);
   });
 });
 
@@ -102,6 +112,17 @@ describe('the keep-alive of a translated stream', () => {
     expect(adapter.keepAlive()).toBeNull();
   });
 
+  it('never makes the stream start under the requested alias when the role frame names no model', () => {
+    const roleOnly = `data: ${JSON.stringify({ id: 'chatcmpl-1', choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`;
+    const responses = stream(RESPONSES, [roleOnly, chunk({ content: 'Hi' }), chunk({}, 'stop')], { fallbackModel: 'alias' });
+    for (const event of [responses[0]!, responses.at(-1)!]) expect(event.response).toMatchObject({ id: 'chatcmpl-1', model: 'm' });
+    const messages = stream(MESSAGES, [roleOnly, chunk({ content: 'Hi' }), chunk({}, 'stop')], { fallbackModel: 'alias' });
+    expect(messages[0]!.message).toMatchObject({ id: 'chatcmpl-1', model: 'm' });
+    // A seller that never names one: the requested model stands in.
+    const unnamed = stream(RESPONSES, [chunk({ content: 'Hi' }).replace('"model":"m",', ''), chunk({}, 'stop').replace('"model":"m",', '')], { fallbackModel: 'alias' });
+    expect(unnamed.at(-1)!.response.model).toBe('alias');
+  });
+
   it('is a ping for a Messages client, and nothing for a Chat Completions client', () => {
     const messages = open({ to: MESSAGES });
     expect(messages.adapter.keepAlive()).toBeNull();
@@ -118,10 +139,10 @@ describe('the functions of a Responses namespace tool, for a seller of another p
   const fn = (name: string, description = `Does ${name}.`): Json => ({ type: 'function', name, description, parameters: { type: 'object', properties: {} } });
   const namespace = (name: string, tools: Json[]): Json => ({ type: 'namespace', name, description: 'A group.', tools });
 
-  function send(tools: Json[], input: unknown = 'hi', to: ServiceApiProtocol = CHAT) {
+  function send(tools: Json[], input: unknown = 'hi', to: ServiceApiProtocol = CHAT, toolChoice?: Json) {
     const result = transformRequest({
       requestId: 'r', method: 'POST', path: '/v1/responses', headers: { 'content-type': 'application/json' },
-      body: encoder.encode(JSON.stringify({ model: 'm', stream: true, input, tools })),
+      body: encoder.encode(JSON.stringify({ model: 'm', stream: true, input, tools, tool_choice: toolChoice })),
     }, { from: RESPONSES, to })!;
     return { ...result, body: JSON.parse(decoder.decode(result.request.body)) as Json };
   }
@@ -143,6 +164,26 @@ describe('the functions of a Responses namespace tool, for a seller of another p
     expect(sent.slice(3)).toEqual(['search']);
     expect(namespacedTools!.get('mcp__b__search')).toEqual({ namespace: 'mcp__b', name: 'search' });
     expect(namespacedTools!.has('search')).toBe(false);
+  });
+
+  it('all reach it when their names collide twice', () => {
+    const own = 'f'.repeat(64);
+    const { body, namespacedTools } = send([
+      fn('search'), fn('docs__search'), fn(own), namespace('docs', [fn('search'), fn('search'), fn(own)]),
+    ]);
+    expect(names(body)).toEqual(['search', 'docs__search', own, 'docs__search_2', `${'f'.repeat(62)}_2`]);
+    expect([...namespacedTools!.values()]).toEqual([{ namespace: 'docs', name: 'search' }, { namespace: 'docs', name: own }]);
+  });
+
+  it('can be forced by name and namespace', () => {
+    const tools = [fn('search'), namespace('docs', [fn('search'), fn('open')])];
+    const forced = (choice: Json, to: ServiceApiProtocol) => send(tools, 'hi', to, { type: 'function', ...choice }).body.tool_choice;
+    for (const [choice, name] of [
+      [{ namespace: 'docs', name: 'search' }, 'docs__search'], [{ namespace: 'docs', name: 'open' }, 'open'], [{ name: 'search' }, 'search'],
+    ] as Array<[Json, string]>) {
+      expect(forced(choice, CHAT)).toEqual({ type: 'function', function: { name } });
+      expect(forced(choice, MESSAGES)).toEqual({ type: 'tool', name });
+    }
   });
 
   it('have earlier calls sent under the name the tool has now', () => {

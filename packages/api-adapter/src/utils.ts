@@ -1026,31 +1026,34 @@ const LEAKED_THINK_CLOSERS = ['</mm:think>', '</think>'];
 
 /**
  * Removes a closing think tag that opens a Chat Completions answer: some sellers send the model's reasoning
- * apart but leave the tag that ended it in `content`. Only a tag at the very start with nothing before it is
- * removed, so an answer about these tags keeps them. `push` holds text back while it may still become the
- * tag; `flush` gives up what it held.
+ * apart but leave the tag that ended it in `content`. `leaked` says the tag can't be the answer itself: the
+ * seller sent reasoning, or the answer calls a tool. Without that the text stays. `push` holds text back while
+ * it may still be the tag; `flush` gives up what it held.
  */
-export function createLeakedThinkCloserFilter(): { push(delta: string): string; flush(): string } {
+export function createLeakedThinkCloserFilter(): {
+  push(delta: string, leaked: boolean): string;
+  flush(leaked: boolean): string;
+} {
   let held = '';
   let settled = false;
   return {
-    push(delta) {
+    push(delta, leaked) {
       if (settled) return delta;
       const text = held + delta;
       held = '';
-      const closer = LEAKED_THINK_CLOSERS.find((tag) => text.startsWith(tag));
+      const closer = leaked ? LEAKED_THINK_CLOSERS.find((tag) => text.startsWith(tag)) : undefined;
       if (closer === undefined && LEAKED_THINK_CLOSERS.some((tag) => tag.startsWith(text))) {
         held = text;
         return '';
       }
       settled = true;
-      return closer === undefined ? text : text.slice(closer.length);
+      return text.slice(closer?.length ?? 0);
     },
-    flush() {
-      settled = true;
+    flush(leaked) {
       const text = held;
       held = '';
-      return text;
+      if (text.length > 0) settled = true;
+      return leaked && LEAKED_THINK_CLOSERS.includes(text) ? '' : text;
     },
   };
 }
