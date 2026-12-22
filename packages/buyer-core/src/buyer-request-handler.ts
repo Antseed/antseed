@@ -1201,17 +1201,20 @@ function selectProviderForService(
   const named = requestedProvider
     ? providers.find((candidate) => candidate.toLowerCase() === requestedProvider)
     : undefined;
-  if (named) {
-    return providerOffersService(peer, named, service) ? named : null;
+  const videoRoute = nativeVideoRoute(request);
+  const offers = (provider: string): boolean => providerOffersService(peer, provider, service);
+  // A video job and a pool's prompt stay with the provider they name.
+  if (named && (offers(named) || videoRoute || isWorkerE2EProvider(peer, named) || !providers.some(offers))) {
+    return offers(named) ? named : null;
   }
-  // No provider named, or one the peer does not announce (a pin from before
-  // sellers announced provider IDs, or a plugin name): choose one.
+  // No provider named, one the peer does not announce (a pin from before sellers
+  // announced provider IDs, or a plugin name), or one without the service, which the
+  // seller then serves through another: choose one, so its price is the one checked.
 
   // Mirrors the seller's matchProvider: a native video request needs a
   // provider serving its protocol, and takes the first one, so a job's
   // retrieves reach the provider that accepted it whatever its health is now.
   // Other requests prefer a provider whose self health check is not failing.
-  const videoRoute = nativeVideoRoute(request);
   const eligible = providers.filter((provider) =>
     providerOffersService(peer, provider, service)
     && (!videoRoute || Boolean(peer.providerServiceApiProtocols?.[provider]?.services[service]?.includes(videoRoute.protocol))),

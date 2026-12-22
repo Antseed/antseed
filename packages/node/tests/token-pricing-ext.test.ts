@@ -15,6 +15,8 @@ import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
 import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
 import { ChannelStore } from '../src/payments/channel-store.js';
 import { computeUsageCostUsdc } from '../src/payments/pricing.js';
+import { billedTokenPricing, selectBillingRoute } from '@antseed/buyer-core';
+import type { PeerInfo } from '../src/types/peer.js';
 import { WORKER_E2E_CAPABILITY } from '../src/colony-pool/worker-crypto.js';
 import { decodeHttpResponse, decodeHttpResponseChunk, encodeHttpRequest } from '../src/proxy/request-codec.js';
 import { SellerRequestHandler, assertColonyPoolsPricedFlat } from '../src/seller-request-handler.js';
@@ -81,7 +83,7 @@ async function priceBuyersRead(p: Provider, version = 21): Promise<ServiceTokenP
 }
 
 /** Serves one streamed request through the real seller handler to a buyer with these capabilities. */
-async function serve(p: Provider, capabilities: string[], channelId = '0x' + 'ab'.repeat(32)) {
+async function serve(p: Provider | Provider[], capabilities: string[], channelId = '0x' + 'ab'.repeat(32), headers: Record<string, string> = {}) {
   let spent = 0n;
   const paymentSteps = vi.fn();
   const manager = {
@@ -98,7 +100,7 @@ async function serve(p: Provider, capabilities: string[], channelId = '0x' + 'ab
     recordSpend: (_channel: string, amount: bigint) => { spent += amount; },
   };
   const handler = new SellerRequestHandler({
-    identity: SELLER, providers: [p], sellerPaymentManager: manager as never, sessionTracker: null, channelsClient: {} as never, announcer: null, emit: () => false,
+    identity: SELLER, providers: [p].flat(), sellerPaymentManager: manager as never, sessionTracker: null, channelsClient: {} as never, announcer: null, emit: () => false,
   });
   const conn = { send: vi.fn(), hasRemoteCapability: (capability: string) => capabilities.includes(capability) };
   const sendNeedAuth = vi.fn();
@@ -106,7 +108,7 @@ async function serve(p: Provider, capabilities: string[], channelId = '0x' + 'ab
   await mux.handleFrame({
     type: MessageType.HttpRequest,
     messageId: 1,
-    payload: encodeHttpRequest({ requestId: 'req-1', method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json' }, body: REQUEST_BODY }),
+    payload: encodeHttpRequest({ requestId: 'req-1', method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json', ...headers }, body: REQUEST_BODY }),
   });
   const frames = conn.send.mock.calls.map(([raw]) => decodeFrame(raw)!.message);
   const response = decodeHttpResponse(frames.find((message) => message.type === MessageType.HttpResponse)!.payload);
@@ -236,6 +238,28 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     const served = await serve(provider(pricing, anthropicStream({ input_tokens: 5, cache_creation_input_tokens: 1_302 }, 2)), [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId);
     expect(served.spent).toBe(985n);
     expect(await settle(pricing, served)).toEqual({ owed: 985n, verified: 985n, signed: 985n });
+  });
+
+  it('bills a request that names a provider without the model at the price the buyer checks, of the provider that serves it', async () => {
+    const tiered: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] };
+    const events = anthropicStream({ input_tokens: 2_000 }, 100);
+    const providers: Provider[] = [
+      { ...provider(FLAT, events), name: 'a', services: ['other-model'], pricing: { defaults: FLAT } },
+      { ...provider(tiered, events), name: 'b' },
+      { ...provider(FLAT, events), name: 'c' },
+    ];
+    const peer = { peerId: SELLER.peerId, providers: ['a', 'b', 'c'], providerPricing: Object.fromEntries(providers.map((p) => [p.name, p.pricing])) } as unknown as PeerInfo;
+    const request: SerializedHttpRequest = { requestId: 'req-1', method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json', 'x-antseed-provider': 'a' }, body: REQUEST_BODY };
+    const checked = billedTokenPricing(peer, request)!;
+    expect(checked).toEqual(tiered);
+    await openChannel(checked);
+    const named = selectBillingRoute(peer, request, SERVICE)!.provider;
+    // Named by the buyer or, as an older buyer sends it, chosen by the seller.
+    for (const header of ['a', named]) {
+      expect((await serve(providers, [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId, { 'x-antseed-provider': header })).spent).toBe(18_900n);
+    }
+    const served = await serve(providers, [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId, { 'x-antseed-provider': named });
+    expect(await settle(checked, served)).toEqual({ owed: 18_900n, verified: 18_900n, signed: 18_900n });
   });
 
   it('keeps the counts an older buyer reads in the bill, with the cache writes beside them', async () => {

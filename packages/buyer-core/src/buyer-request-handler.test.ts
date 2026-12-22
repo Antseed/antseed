@@ -499,8 +499,11 @@ describe('billedTokenPricing', () => {
     expect(price('m-1')).toBe(2);
   });
 
+  it('is that of the provider the seller serves it through when the named one lacks the service', () => {
+    expect(price('m', { 'x-antseed-provider': 'b' })).toBe(90);
+  });
+
   it('is what the session is priced by when no provider can be billed for the service', () => {
-    expect(price('m', { 'x-antseed-provider': 'b' })).toBe(3);
     expect(price('unknown', { 'x-antseed-provider': 'b' })).toBe(7);
   });
 });
