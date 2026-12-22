@@ -50,8 +50,9 @@ export interface ServiceApiRequestTransformOptions {
    */
   chatCacheControl?: boolean;
   /**
-   * Off by default: a translated request keeps only the text of tool results. Set it for a target known to take
-   * images: one it rejects would fail this request and every later one that repeats the history.
+   * Off by default: a translated request keeps only the text of tool results. Set it for an `openai-responses` or
+   * `anthropic-messages` target known to take images: one it rejects would fail this request and every later one
+   * that repeats the history. Chat Completions tool messages take text only, so there it changes nothing.
    */
   toolResultImages?: boolean;
 }
@@ -169,8 +170,7 @@ function requestsThinking(body: Record<string, unknown>): boolean {
 /**
  * Render a Chat Completions, Anthropic Messages or Responses request body as a plain
  * OpenAI Chat Completions body, using the same normalizers and message grouping as
- * `transformRequest`, without the images of tool results (a router ranks on it and never
- * answers it). Returns null for unsupported protocols.
+ * `transformRequest`. Returns null for unsupported protocols.
  */
 export function renderRequestBodyAsOpenAIChat(
   from: ServiceApiProtocol,
@@ -179,7 +179,7 @@ export function renderRequestBodyAsOpenAIChat(
   if (from === 'openai-chat-completions') return structuredClone(body);
   const normalize = REQUEST_NORMALIZERS[from];
   if (!normalize) return null;
-  return renderCanonicalRequestToOpenAIChatBody(withoutToolResultImages(normalize(body)), {
+  return renderCanonicalRequestToOpenAIChatBody(normalize(body), {
     groupAssistantToolCallsWithPreviousMessage: groupsAssistantToolCalls(from),
   });
 }

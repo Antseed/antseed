@@ -78,30 +78,33 @@ describe('images in translated requests', () => {
     ]);
   });
 
-  it('sends tool-result images to Chat in one user message after all adjacent tool replies', () => {
+  it('sends Chat and ranking only the text of tool results, even when the caller asks for the images', () => {
     expect(translate(MESSAGES, CHAT, { messages: messagesTools }, { toolResultImages: true }).slice(1)).toEqual([
       { role: 'tool', tool_call_id: 'c1', content: 'first' },
       { role: 'tool', tool_call_id: 'c2', content: '' },
-      user([text('Images from tool result 1:'), chatImage(url), text('Images from tool result 2:'), chatImage(png)]),
       user('Compare.'),
     ]);
-    expect(translate(RESPONSES, CHAT, { input: responsesTools }, { toolResultImages: true }).slice(1)).toEqual([
-      { role: 'tool', tool_call_id: 'c1', content: 'one\ntwo' },
-      { role: 'tool', tool_call_id: 'c2', content: 'second' },
-      user([text('Images from tool result 2:'), chatImage(png, 'high')]),
-      user('Compare.'),
-    ]);
-  });
-
-  it('keeps only the text of tool results for ranking and unless the caller asks for the images', () => {
     const textOnly = [
       { role: 'tool', tool_call_id: 'c1', content: 'one\ntwo' },
       { role: 'tool', tool_call_id: 'c2', content: 'second' },
       user('Compare.'),
     ];
+    expect(translate(RESPONSES, CHAT, { input: responsesTools }, { toolResultImages: true }).slice(1)).toEqual(textOnly);
     const ranked = renderRequestBodyAsOpenAIChat(RESPONSES, { input: responsesTools })!.messages as unknown[];
     expect(ranked.slice(1)).toEqual(textOnly);
-    expect(translate(RESPONSES, CHAT, { input: responsesTools }).slice(1)).toEqual(textOnly);
-    expect(translate(RESPONSES, CHAT, { input: responsesTools }, { toolResultImages: false }).slice(1)).toEqual(textOnly);
+  });
+
+  it('keeps only the text of tool results unless the caller asks for the images', () => {
+    for (const options of [{}, { toolResultImages: false }]) {
+      expect(translate(RESPONSES, MESSAGES, { input: responsesTools }, options).at(-1)).toEqual(user([
+        { type: 'tool_result', tool_use_id: 'c1', content: 'one\ntwo' },
+        { type: 'tool_result', tool_use_id: 'c2', content: 'second' },
+        text('Compare.'),
+      ]));
+      expect(translate(MESSAGES, RESPONSES, { messages: messagesTools }, options).slice(2, 4)).toEqual([
+        { type: 'function_call_output', call_id: 'fc_c1', output: 'first' },
+        { type: 'function_call_output', call_id: 'fc_c2', output: '' },
+      ]);
+    }
   });
 });

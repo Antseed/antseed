@@ -9910,9 +9910,9 @@ const TOOL_IMAGE_BODY = JSON.stringify({
 
 test('a translated tool-result image follows the routed service, not one whose id differs only by case', async () => {
   for (const [routed, other] of [[['text', 'image'], ['text']], [undefined, ['text', 'image']]] as const) {
-    const peer = chatOnlySeller('c')
+    const peer = makePeer('c', ['openai'])
     peer.providerServiceApiProtocols = {
-      openai: { services: { 'Example-Model': ['openai-images'], 'example-model': ['openai-chat-completions'] } },
+      openai: { services: { 'Example-Model': ['openai-images'], 'example-model': ['openai-responses'] } },
     }
     peer.providerServiceCapabilities = { openai: { services: {
       'Example-Model': { inputs: [...other] },
@@ -9926,8 +9926,8 @@ test('a translated tool-result image follows the routed service, not one whose i
 test('a translated tool-result image follows the routed service under provider names that differ only by case', async () => {
   const peer = makePeer('c', ['OpenAI', 'openai'])
   peer.providerServiceApiProtocols = {
-    OpenAI: { services: { 'other-model': ['openai-chat-completions'] } },
-    openai: { services: { 'example-model': ['openai-chat-completions'] } },
+    OpenAI: { services: { 'other-model': ['openai-responses'] } },
+    openai: { services: { 'example-model': ['openai-responses'] } },
   }
   peer.providerServiceCapabilities = {
     OpenAI: { services: { 'other-model': { inputs: ['text'] } } },
@@ -9939,7 +9939,8 @@ test('a translated tool-result image follows the routed service under provider n
 test('a translated tool-result image reaches only a seller that announces image input', async () => {
   // The last one is what a malformed peer cache can hold.
   for (const [inputs, imageSent] of [[['text', 'image'], true], [['text'], false], [undefined, false], [{ image: true }, false]] as const) {
-    const peer = chatOnlySeller('c')
+    const peer = makePeer('c', ['openai'])
+    peer.providerServiceApiProtocols = { openai: { services: { 'example-model': ['openai-responses'] } } }
     if (inputs) peer.providerServiceCapabilities = { openai: { services: { 'example-model': { inputs: inputs as unknown as 'image'[] } } } }
     const sent = await bytesSentToPeer(peer, TOOL_IMAGE_BODY, '/v1/messages')
     assert.ok(sent.includes('Captured.'), sent)

@@ -325,20 +325,10 @@ export function renderCanonicalRequestToOpenAIChatBody(
       // No marker here: this message's content is '' or null, and an empty text part is invalid.
       continue;
     }
+    // A Chat Completions tool message takes text only.
     const toolMessage: Record<string, unknown> = { role: 'tool', tool_call_id: item.callId, content: textFromCanonicalContent(item.output) };
     messages.push(toolMessage);
     markIfBreakpoint(toolMessage, index);
-    // A Chat Completions tool message takes text only, so the images of a run of tool results follow the
-    // whole run in one user message, each named by its result's position in the run.
-    if (request.input[index + 1]?.type === 'function_call_output') continue;
-    let start = index;
-    while (request.input[start - 1]?.type === 'function_call_output') start -= 1;
-    const images = request.input.slice(start, index + 1).flatMap((result, position): CanonicalContentPart[] => (
-      result.type === 'function_call_output' && typeof result.output !== 'string'
-        ? [{ type: 'text', text: `Images from tool result ${position + 1}:` }, ...result.output.filter((part) => part.type === 'image')]
-        : []
-    ));
-    if (images.length > 0) messages.push({ role: 'user', content: renderCanonicalContentToOpenAIChat(images) });
   }
 
   const body: Record<string, unknown> = {
