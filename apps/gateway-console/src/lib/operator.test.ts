@@ -4,7 +4,7 @@ import { seed } from '../mock/data'
 import { mockOperatorState, OPERATOR_SCENARIOS, scenarioOperator, UNKNOWN_OPERATOR } from '../mock/operator'
 import { DEPOSITS_OPERATOR_ABI } from '../wallet/operator-abi'
 import {
-  authorizeBlocker, authorizeNeedsSignInWallet, checkAuthorization, eligibleWallets, OperatorPreflightError, operatorGate, operatorTxError, operatorView, relationFor, revertErrorName, selfOperatorNotConnected, selfWithdrawSweepNotice, SWEEP_RESTART_GRACE_MS,
+  authorizeBlocker, authorizeNeedsSignInWallet, checkAuthorization, acceptedChannels, eligibleWallets, OperatorPreflightError, operatorGate, operatorTxError, operatorView, relationFor, revertErrorName, selfOperatorNotConnected, selfWithdrawSweepNotice, SWEEP_RESTART_GRACE_MS,
   type OperatorState,
 } from './operator'
 
@@ -197,5 +197,28 @@ describe('mock operator states', () => {
     expect(relationFor(MINE, BUYER, 'm1', wallets).relation).toBe('yours')
     expect(relationFor(MINE, BUYER, 'm2', wallets)).toEqual({ relation: 'member', memberLabel: 'One' })
     expect(relationFor(OTHER, BUYER, 'm1', wallets).relation).toBe('unknown')
+  })
+})
+
+describe('acceptedChannels', () => {
+  const [A, B, DEPOSITS, REGISTRY] = ['a1', 'b1', 'd1', 'e1'].map((byte) => `0x${byte.repeat(20)}` as const) as [`0x${string}`, `0x${string}`, `0x${string}`, `0x${string}`]
+  const ZERO = `0x${'00'.repeat(20)}` as const
+  /** A chain with these answers; anything else reverts. */
+  const chain = (answers: Record<string, `0x${string}`>) => async (address: string, getter: string) => {
+    const answer = answers[`${address} ${getter}`]
+    if (!answer) throw new Error('execution reverted')
+    return answer
+  }
+  const registered = (channels: `0x${string}`) => chain({ [`${DEPOSITS} registry`]: REGISTRY, [`${REGISTRY} channels`]: channels })
+
+  it('names the contract an exit goes to, or stops it', async () => {
+    // What the deposits contract accepts now, also after the registry has switched.
+    expect(await acceptedChannels(DEPOSITS, registered(A))).toBe(A)
+    expect(await acceptedChannels(DEPOSITS, registered(B))).toBe(B)
+    // The first deployments have no registry.
+    expect(await acceptedChannels(DEPOSITS, chain({ [`${DEPOSITS} channelsContract`]: A }))).toBe(A)
+    for (const [deposits, read] of [[DEPOSITS, chain({ [`${DEPOSITS} registry`]: REGISTRY })], [DEPOSITS, registered(ZERO)], [DEPOSITS, chain({})], [null, registered(A)]] as const) {
+      await expect(acceptedChannels(deposits, read)).rejects.toBeInstanceOf(OperatorPreflightError)
+    }
   })
 })

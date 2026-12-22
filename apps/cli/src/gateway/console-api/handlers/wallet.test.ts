@@ -410,10 +410,10 @@ test('applyChannelChainState maps close requests and ignores unknown channels', 
   assert.equal(closing.closeRequestedAt, 1_000_000)
   assert.equal(closing.canCooperativeClose, false)
   assert.equal(applyChannelChainState(base, { status: 1, deposit: 1_000_000n, settled: 0n, closeRequestedAt: 1000n }, 1000 + 900).status, 'withdrawable')
-  // No on-chain record: kept while the reserve can still land, expired an hour after its deadline.
+  // No on-chain record: kept while the reserve can still land, expired five minutes after its deadline. No contract holds it.
   const none = { status: 0, deposit: 0n, settled: 0n, closeRequestedAt: 0n }
-  assert.equal(applyChannelChainState(base, none, 4600, 1000), base)
-  const expired = applyChannelChainState(base, none, 4601, 1000)
+  assert.equal(applyChannelChainState(base, { ...none, contract: OPERATOR }, 1300, 1000), base)
+  const expired = applyChannelChainState(base, none, 1301, 1000)
   assert.equal(expired.status, 'expired')
   assert.equal(expired.reserved, '0.000000')
   assert.equal(expired.canCooperativeClose, false)

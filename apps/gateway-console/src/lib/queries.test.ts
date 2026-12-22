@@ -17,14 +17,14 @@ function shown(channels: Channel[], reserved?: string): [string, number | false]
 }
 
 it('shows spend as exact only while the channels add up to what the wallet has reserved', () => {
-  expect(shown([channel({}), channel({ spent: '0.700000', settled: '0.700000' })], '1.300000')).toEqual(['$1.00', false])
+  expect(shown([channel({}), channel({ spent: '0.700000', settled: '0.700000' })], '1.300000')).toEqual(['$1.00', 30_000])
   // The seller settled: the deposits say so before the list does, or the other way round.
   expect(shown([channel({})], '0.000000')).toEqual(['About $1.00', 30_000])
   expect(shown([channel({ settled: '1.000000' })], '1.000000')).toEqual(['About $0.00', 30_000])
   // Something is reserved that no listed channel holds.
   expect(shown([], '1.000000')).toEqual(['About $0.00', 30_000])
   // What a seller's own contract holds is not in these deposits.
-  expect(shown([channel({ spent: '0.000000', contract: undefined })], '0.000000')).toEqual(['$0.00', false])
-  // The table does not compare.
+  expect(shown([channel({ spent: '0.000000', contract: undefined })], '0.000000')).toEqual(['$0.00', 30_000])
+  // A closed and an equal new channel leave the same total, so the list is read again beside any wallet. The table compares nothing.
   expect(shown([channel({})])).toEqual(['$1.00', false])
 })

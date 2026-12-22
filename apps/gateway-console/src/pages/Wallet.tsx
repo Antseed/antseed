@@ -17,7 +17,7 @@ import { isOrgAdmin, isWorkspaceAdmin } from '../lib/nav'
 import { useLocation } from '../lib/router'
 import { channelsQuery, qk, useChain, useWallet } from '../lib/queries'
 import { useOperator } from '../lib/operator'
-import { useVisiblePolling } from '../lib/chain-polling'
+import { CHAIN_POLL_MS, useVisiblePolling } from '../lib/chain-polling'
 import { useNow } from '../lib/use-now'
 import {
   canExitOnChain, channelAction, channelStatusLabel, channelStatusTone, cooperativeCloseError, formatFromChannels, formatReturns, isDepositPending, isEntireBalanceLocked, isOpenChannel, pendingSpend, unspent, walletUsdcMessage, withdrawableAt, withdrawableSummary,
@@ -134,7 +134,7 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
             {close.error ? (
               <>
                 <Button variant="outline" disabled={close.isPending} onClick={() => close.mutate(dialog.channel)}>Try again</Button>
-                <Button onClick={() => { close.reset(); setDialog({ channel: dialog.channel, mode: 'request' }) }}>Close on chain instead</Button>
+                {canExitOnChain(dialog.channel) && <Button onClick={() => { close.reset(); setDialog({ channel: dialog.channel, mode: 'request' }) }}>Close on chain instead</Button>}
               </>
             ) : (
               <Button disabled={close.isPending} onClick={() => close.mutate(dialog.channel)}>{close.isPending ? 'Asking the seller…' : 'Close channel'}</Button>
@@ -145,7 +145,7 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
           <p className="gc-muted">The seller settles what was spent and the rest returns to your available balance at once. A new channel opens if this seller is used again.</p>
           {close.isPending && <p className="gc-fineprint">Waiting for the seller (up to a minute)…</p>}
           {close.error ? (
-            <Alert tone="danger" title="The seller did not close it">{cooperativeCloseError(errorMessage(close.error))}</Alert>
+            <Alert tone="danger" title="The seller did not close it">{cooperativeCloseError(errorMessage(close.error), !dialog || canExitOnChain(dialog.channel))}</Alert>
           ) : null}
         </div>
       </Modal>
@@ -159,6 +159,7 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
               <Suspense fallback={<LoadingRows rows={2} />}>
                 <ChannelClose workspaceId={workspaceId} channel={rows.find((row) => row.channelId === dialog.channel.channelId) ?? dialog.channel} chain={info} step={dialog.mode as 'request' | 'withdraw'}
                   onAuthorize={() => { setDialog(null); onAuthorize() }}
+                  onStale={() => void reload().catch(() => undefined)}
                   onDone={(step) => {
                     void reload().catch(() => undefined)
                     if (step === 'request') toast('Close requested. Withdraw in 15 minutes.')
@@ -176,8 +177,8 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
 
 function BalancePanel({ wallet, workspaceId, onWithdraw }: { wallet: WalletInfo; workspaceId: string; onWithdraw: () => void }) {
   const channels = useOpenChannels(workspaceId, true, wallet.reserved)
-  // Either side can be the older one.
-  useVisiblePolling(qk.wallet(workspaceId))
+  // When the two do not match, the wallet can be the older one.
+  useVisiblePolling(qk.wallet(workspaceId), channels.data?.landing ? CHAIN_POLL_MS : null)
   // Takes you to the channels and to the action: one open channel opens its menu (Close channel), several focus the first.
   // Scrolling alone looked like nothing happened when the table was already on screen.
   const showChannels = () => {

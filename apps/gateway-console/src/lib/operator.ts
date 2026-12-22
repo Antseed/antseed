@@ -316,6 +316,16 @@ export class OperatorPreflightError extends Error {
 }
 
 /**
+ * The channels contract the deposits contract accepts now: only an exit there returns the reserve. Asked right before
+ * signing, whatever the gateway knows. `read` asks a contract for an address.
+ */
+export async function acceptedChannels(deposits: `0x${string}` | null, read: (address: `0x${string}`, getter: 'registry' | 'channels' | 'channelsContract') => Promise<`0x${string}`>): Promise<`0x${string}`> {
+  const accepted = deposits && await read(deposits, 'registry').then((registry) => read(registry, 'channels'), () => read(deposits, 'channelsContract')).catch(() => null)
+  if (!accepted || !isSetAddress(accepted)) throw new OperatorPreflightError('Could not read which contract holds this channel, so nothing was sent. Try again.', false)
+  return accepted
+}
+
+/**
  * Checks a signed authorization against the chain just before submitting:
  * still no operator, same nonce, same contract and chain. A changed nonce
  * means a fresh authorization is needed (`retryAuth`).

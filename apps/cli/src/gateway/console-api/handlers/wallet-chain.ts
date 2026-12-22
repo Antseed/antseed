@@ -108,7 +108,9 @@ export async function channelsContract(chain: ChannelsChain, provider: AbstractP
     if (address === ZeroAddress) throw new Error(`The deposits contract names no channels contract (${method} is not set).`)
     return address
   }
-  const address = await ask(await ask(chain.depositsContractAddress ?? '', 'registry'), 'channels')
+  const deposits = chain.depositsContractAddress ?? ''
+  // The first deposits contracts have no registry and name the channels contract themselves.
+  const address = await ask(deposits, 'registry').then((registry) => ask(registry, 'channels'), () => ask(deposits, 'channelsContract'))
   channelsContracts.set(key, { address, until: Date.now() + CHANNELS_CONTRACT_TTL_MS })
   return address
 }

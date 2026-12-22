@@ -136,8 +136,8 @@ export interface ChannelChainState {
   contract?: string
 }
 
-/** How long after its deadline a reserve may still show up here: the block read can be older than this clock (as in buyer-core's channel-reconcile). */
-export const RESERVE_LANDING_GRACE_SECS = 60 * 60
+/** How long after its deadline a reserve may still show up here: the block read can be older than this clock. */
+export const RESERVE_LANDING_GRACE_SECS = 5 * 60
 
 /** A channel with one of these holds funds, and a buyer row with one is still in use. */
 export const OPEN_STATUSES: ReadonlySet<string> = new Set(['active', 'open', 'closing', 'withdrawable'])
@@ -148,13 +148,12 @@ export const OPEN_STATUSES: ReadonlySet<string> = new Set(['active', 'open', 'cl
  * configured per-channel maximum for a channel it has not touched since it
  * started. Where the chain answered, its status and locked deposit win.
  * Status 0 (no record yet, e.g. a reserve still landing) keeps the local row
- * until an hour after its reserve deadline: the reserve can no longer land then, so
+ * until five minutes after its reserve deadline: the reserve can no longer land then, so
  * the row is 'expired' and holds nothing. A row the buyer retired is listed as
  * open while the chain holds its reserve.
  */
 export function applyChannelChainState(channel: Channel, state: ChannelChainState | undefined, nowSeconds: number, deadline: number | null = null): Channel {
   if (!state) return channel
-  if (state.contract) channel = { ...channel, contract: state.contract }
   const retired = !OPEN_STATUSES.has(channel.status)
   if (state.status === 0) {
     return !retired && deadline !== null && deadline > 0 && nowSeconds > deadline + RESERVE_LANDING_GRACE_SECS
@@ -169,6 +168,7 @@ export function applyChannelChainState(channel: Channel, state: ChannelChainStat
   const open = state.status === 1
   return {
     ...channel,
+    ...(state.contract ? { contract: state.contract } : {}),
     status,
     reserved: open ? baseUnitsToUsdc(state.deposit) : '0.000000',
     canCooperativeClose: channel.canCooperativeClose && open && state.closeRequestedAt === 0n,

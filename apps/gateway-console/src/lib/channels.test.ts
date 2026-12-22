@@ -92,5 +92,7 @@ describe('cooperativeCloseError', () => {
     expect(cooperativeCloseError('A channel close request is already in flight for 2060d7466034...')).toMatch(/Close on chain instead/)
     expect(cooperativeCloseError('Seller x did not answer the channel close request within 60000ms.')).toMatch(/does not need the seller/)
     expect(cooperativeCloseError('Something odd')).toMatch(/^Something odd .*close on chain/)
+    // No on-chain step to point to.
+    expect(cooperativeCloseError('Something odd', false)).toMatch(/an on-chain close cannot return the reserve/)
   })
 })

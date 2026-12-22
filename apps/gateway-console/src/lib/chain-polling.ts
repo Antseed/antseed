@@ -49,12 +49,12 @@ export function startVisiblePolling(
   }
 }
 
-/** Re-fetches a query every `intervalMs` (30 s or slower unless `minIntervalMs` says otherwise) while the tab is visible. */
-export function useVisiblePolling(queryKey: QueryKey, intervalMs: number = CHAIN_POLL_MS, minIntervalMs: number = CHAIN_POLL_MS): void {
+/** Re-fetches a query every `intervalMs` (30 s or slower unless `minIntervalMs` says otherwise; never for null) while the tab is visible. */
+export function useVisiblePolling(queryKey: QueryKey, intervalMs: number | null = CHAIN_POLL_MS, minIntervalMs: number = CHAIN_POLL_MS): void {
   const queryClient = useQueryClient()
   const key = JSON.stringify(queryKey)
   useEffect(
-    () => startVisiblePolling(() => void queryClient.invalidateQueries({ queryKey: JSON.parse(key) as QueryKey }), intervalMs, { minIntervalMs }),
+    () => intervalMs === null ? undefined : startVisiblePolling(() => void queryClient.invalidateQueries({ queryKey: JSON.parse(key) as QueryKey }), intervalMs, { minIntervalMs }),
     [key, intervalMs, minIntervalMs, queryClient],
   )
 }

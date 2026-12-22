@@ -156,9 +156,10 @@ export function walletUsdcMessage(wallet: { available: Usdc; reserved: Usdc; wal
 
 /**
  * Copy for a failed cooperative close. Every failure leaves the channel
- * unchanged, and the on-chain close is always the way forward.
+ * unchanged, and the on-chain close is the way forward unless it cannot return the reserve.
  */
-export function cooperativeCloseError(message: string): string {
+export function cooperativeCloseError(message: string, canExit = true): string {
+  if (!canExit) return 'The channel is unchanged; try again shortly. It is on the seller\'s own contract, so an on-chain close cannot return the reserve.'
   const text = message.toLowerCase()
   if (text.includes('already in flight')) return 'A close request to this seller is still waiting for an answer (it gives up after a minute). Close on chain instead, or try again shortly.'
   if (text.includes('busy') || text.includes('still processing')) return 'The seller is still processing a request. Try again shortly, or close on chain.'

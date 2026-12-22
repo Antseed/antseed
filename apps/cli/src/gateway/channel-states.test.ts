@@ -222,15 +222,15 @@ test('a retired row is not looked up on its seller\'s own contract, and an answe
   assert.deepEqual([states.get('c1')?.status, confirmed, asked], [0, true, [['c1'], [], []]])
 })
 
-test('says when the reserve of a channel with no record can still show up: until a read an hour past its deadline', async () => {
+test('says when the reserve of a channel with no record can still show up: until a read five minutes past its deadline', async () => {
   let now = NOW
   let status = 0
   const reader = new ChannelStateReader(async (_chain, ids) => new Map(ids.map((id) => [id, { ...OPEN, status }])), () => now)
   const landing = async (row: string, deadline = NOW / 1000) => (await reader.read({ channels: [{ channelId: row, status: row, deadline }] }, CHAIN)).landing
   assert.deepEqual([await landing('ghost'), await landing('active'), await landing('settled', 0)], [true, true, false])
-  now = NOW + 3_600_000 - 1
+  now = NOW + 300_000 - 1
   assert.deepEqual([await landing('ghost'), await landing('active')], [true, true])
-  // Past the hour, but what is known was read before it.
+  // Past the five minutes, but what is known was read before it.
   now += 2
   assert.equal(await landing('ghost'), true)
   now += 30_000
