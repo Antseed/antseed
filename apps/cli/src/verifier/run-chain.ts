@@ -287,7 +287,7 @@ export async function v2Roster(suite: Pick<VerificationV2Suite, 'auditorRegistry
 }
 
 /** What the auditor registry readers need of the suite: without `billing`, only the KBF role reports. */
-type AuditorRegistrySuite = Pick<VerificationV2Suite, 'auditorRegistry'> & Partial<Pick<VerificationV2Suite, 'refreshAuditorRegistry'>> 
+type AuditorRegistrySuite = Pick<VerificationV2Suite, 'auditorRegistry'> & Partial<Pick<VerificationV2Suite, 'refreshAuditorRegistry'>>
   & Partial<Pick<VerificationV2Suite, 'billingAttached'>> & { billing?: unknown }
 
 /** The auditors that can report to each audit contract that takes part now, in `v2ReportSources` order: whose first looks it takes. */
