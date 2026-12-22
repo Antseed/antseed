@@ -10440,6 +10440,7 @@ test('a stream that fails before any content goes to the router\'s next recommen
   const cases: Array<[string, RouteRecommendation[], Answer[], number, string, ('session' | 'header')?]> = [
     ['an exact recommendation', exact, [broken, second], 2, second.join('')],
     ['the last seller of a model-only recommendation', [{ serviceId: 'model-a' }, exact[1]!], [unavailable, unavailable, broken, second], 4, second.join('')],
+    ['a model-only recommendation, after a clear refusal', [{ serviceId: 'model-a' }, exact[1]!], [unavailable, unavailable, unavailable, second], 4, second.join('')],
     ['the last recommendation keeps its stream', exact, [broken, broken], 2, broken.join('')],
     ['usage was reported', exact, [[OPENING_FRAME, usage, RELAY_ERROR], second], 1, OPENING_FRAME + usage + RELAY_ERROR],
     ['usage only billing reads', exact, [[OPENING_FRAME, ` ${usage}`, RELAY_ERROR], second], 1, `${OPENING_FRAME} ${usage}${RELAY_ERROR}`],
@@ -10477,6 +10478,8 @@ test('a stream that fails before any content goes to the router\'s next recommen
     const [last, previous] = calls.requests.slice(-2).reverse()
     if (body === second.join('')) {
       assert.deepEqual([last!.peer.peerId, res.headers['x-antseed-router-rank']], [b, '2'])
+      // Why the failed seller was picked, and its price, says nothing about this one.
+      assert.equal(res.headers['x-antseed-route-selection'], undefined)
       assert.notEqual(last!.request.requestId, previous!.request.requestId)
       assert.equal(sellerHealthOf(proxy, previous!.peer, now(), 'model-a').failures, 1)
     }

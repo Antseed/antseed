@@ -5112,6 +5112,8 @@ export class BuyerProxy {
       // Never switch sellers once the user has disconnected or a response has started.
       if (signal.aborted || res.headersSent || res.writableEnded) return
       res.setHeader(ROUTER_RANK_HEADER, String(index + 1))
+      // An earlier recommendation's failed seller may have left its own selection here.
+      res.removeHeader(ROUTE_SELECTION_HEADER)
       // Each attempt has its own billing ID, but all attempts count as one chat turn.
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
