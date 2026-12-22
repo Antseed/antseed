@@ -6329,6 +6329,9 @@ export class BuyerProxy {
         to: strategy.to,
         streamRequested: clientWantsStreaming,
         chatCacheControl: strategy.chatCacheControl,
+        // Only for a seller that says so: most announce nothing, and their upstream may well take a format.
+        omitOutputFormat: latencyServiceId !== null
+          && findExactAdvertisedServiceOffer(selectedPeer, selectedRoutePlan.provider, latencyServiceId, true)?.capabilities?.structuredOutput === false,
       })
       if (!transformed) {
         res.writeHead(502, { 'content-type': 'text/plain' })

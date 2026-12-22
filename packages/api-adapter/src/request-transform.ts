@@ -48,6 +48,8 @@ export interface ServiceApiRequestTransformOptions {
    * retry without them.
    */
   chatCacheControl?: boolean;
+  /** Leaves the client's JSON output format out, for a target known not to take one. */
+  omitOutputFormat?: boolean;
 }
 
 const CLIENT_STREAM_REQUESTED_HEADER = 'x-antseed-client-stream-requested';
@@ -120,6 +122,7 @@ export function transformRequest(
 
   const render = REQUEST_RENDERERS[options.to];
   if (!render) return null;
+  if (options.omitOutputFormat) delete normalized.responseFormat;
   const requestForRender = streamRequested === normalized.stream
     ? normalized
     : { ...normalized, stream: streamRequested };

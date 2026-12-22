@@ -14,12 +14,12 @@ const text = { type: 'string' };
 const schema = closed({ city: text });
 
 /** The body a seller that speaks `to` receives for a client request in `from` carrying `fields`. */
-function translated(from: ServiceApiProtocol, to: ServiceApiProtocol, fields: Fields): Fields {
+function translated(from: ServiceApiProtocol, to: ServiceApiProtocol, fields: Fields, omitOutputFormat?: boolean): Fields {
   const prompt = from === RESPONSES ? { input: 'Where? Answer in JSON.' } : { messages: [{ role: 'user', content: 'Where? Answer in JSON.' }] };
   const result = transformRequest({
     requestId: 'req-structured-outputs', method: 'POST', path: '/', headers: { 'content-type': 'application/json' },
     body: encodeJson({ model: 'example-model', ...prompt, ...fields }),
-  }, { from, to });
+  }, { from, to, omitOutputFormat });
   const body = result && parseJsonObject(result.request.body);
   assert(body, `Expected a request translated from ${from} to ${to}`);
   return body;
@@ -45,12 +45,15 @@ const JSON_MODE: Partial<Record<ServiceApiProtocol, Fields>> = { [CHAT]: { respo
 const nullable = (node: unknown) => ({ anyOf: [node, { type: 'null' }], description: 'If any' });
 const FITS = {
   'flat': schema,
-  'nested': closed({ places: { type: 'array', items: closed({ tag: { type: ['string', 'null'], enum: ['a', null], title: 'Tag' } }) }, home: nullable(schema) }),
-  'without properties': closed({}),
+  'nested': closed({ places: { type: 'array', items: closed({ tag: { type: ['string', 'null'], title: 'Tag' }, kind: { ...text, enum: ['a', 'b'] } }) }, home: nullable(schema) }),
+  'empty properties': closed({}),
 };
 const UNFIT = {
   'open object': { type: 'object', properties: { city: text }, required: ['city'] },
   'map': closed({ tags: { type: 'object', additionalProperties: text } }),
+  'object without properties': { type: 'object', additionalProperties: false },
+  'nested object without properties': closed({ place: { type: 'object', additionalProperties: false } }),
+  'list of types beside an enum': closed({ tag: { type: ['string', 'null'], enum: ['a', null] } }),
   'optional property': closed({ city: text, zip: text }, { required: ['city'] }),
   'nested optional property': closed({ places: { type: 'array', items: closed({ zip: text }, { required: [] }) } }),
   'required name that is no property': closed({ city: text }, { required: ['zip'] }),
@@ -78,6 +81,13 @@ describe('JSON output format of a translated request', () => {
 
   it('is left out for Responses without the schema it requires there', () => {
     expect(translated(CHAT, RESPONSES, format(CHAT, undefined, { description: 'A city' }))).toEqual(translated(CHAT, RESPONSES, {}));
+  });
+
+  it.each(PAIRS)('is left out from %s to %s when asked, and nothing else is', (from, to) => {
+    const rest = tools(from, schema, { strict: true });
+    for (const own of [format(from, schema, { strict: true }), JSON_MODE[from] ?? {}]) {
+      expect(translated(from, to, { ...rest, ...own }, true)).toEqual(translated(from, to, rest));
+    }
   });
 
   it('is kept beside the effort of a Messages request', () => {

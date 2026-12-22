@@ -216,10 +216,12 @@ function fitsStrict(schema: unknown): boolean {
     if (anyOf !== undefined) return type === undefined && Object.keys(rest).length === 0 && Array.isArray(anyOf) && anyOf.length > 0 && anyOf.every((option) => fits(option, depth + 1));
     const types = [type].flat();
     if (!types.every((name) => STRICT_TYPES.has(name))) return false;
-    if (rest.enum !== undefined && !(Array.isArray(rest.enum) && rest.enum.every((value) => value === null || typeof value !== 'object'))) return false;
+    // Anthropic asks for `anyOf` in place of a list of types beside `enum`.
+    if (rest.enum !== undefined && !(Array.isArray(rest.enum) && !Array.isArray(type) && rest.enum.every((value) => value === null || typeof value !== 'object'))) return false;
     if (types.includes('array') && !fits(rest.items, depth + 1)) return false;
     if (!types.includes('object')) return true;
-    const properties = Object.entries(rest.properties ?? {});
+    if (!rest.properties || typeof rest.properties !== 'object' || Array.isArray(rest.properties)) return false;
+    const properties = Object.entries(rest.properties);
     const required = Array.isArray(rest.required) ? rest.required : [];
     return rest.additionalProperties === false && required.length === properties.length
       && properties.every(([name, property]) => required.includes(name) && fits(property, depth + 1));

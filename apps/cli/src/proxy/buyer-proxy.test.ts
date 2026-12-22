@@ -4838,6 +4838,30 @@ test('a Responses request to a chat seller returns reasoning only to the model t
   assert.deepEqual(reasoningOf(await bodySentToPeer(peer, 'model-b', REASONING_TURN)), [])
 })
 
+test('a translated request keeps its output format unless the routed service announces structuredOutput: false', async () => {
+  const format = { type: 'json_object' }
+  const strictTool = { type: 'function', name: 'run', parameters: { type: 'object', properties: {}, required: [], additionalProperties: false }, strict: true }
+  const sent = async (services: Record<string, { structuredOutput?: boolean }>, health: Partial<PeerInfo> = {}) => {
+    const peer: PeerInfo = {
+      ...makePeer('a', ['openai']), ...health,
+      providerServiceApiProtocols: { openai: { services: { 'model-a': ['openai-chat-completions'], 'model-b': ['openai-chat-completions'] } } },
+      providerServiceCapabilities: { openai: { services } },
+    }
+    const body = JSON.parse(await bytesSentToPeer(peer, JSON.stringify({ model: 'model-a', input: 'Answer in JSON.', text: { format }, tools: [strictTool] })))
+    assert.equal(body.tools[0].function.strict, true)
+    return body.response_format
+  }
+  const failing: Partial<PeerInfo> = { providerServiceHealth: { openai: { services: { 'model-a': { status: 'failing', checkedAt: Date.now(), reason: 'upstream_error' } } } } }
+
+  assert.equal(await sent({ 'model-a': { structuredOutput: false } }), undefined)
+  assert.equal(await sent({ 'model-a': { structuredOutput: false } }, failing), undefined)
+  assert.deepEqual(await sent({ 'model-a': { structuredOutput: true } }), format)
+  assert.deepEqual(await sent({ 'model-a': {} }), format)
+  assert.deepEqual(await sent({}), format)
+  // Another service of the same seller says nothing about this one.
+  assert.deepEqual(await sent({ 'model-b': { structuredOutput: false } }), format)
+})
+
 test('a chat model\'s reasoning reaches a Responses client only when it asks for reasoning state', async () => {
   const peer = makePeer('a', ['openai'])
   peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }
