@@ -234,6 +234,7 @@ export class X402Facilitator {
   /** What the facilitator adds to `exact` payment requirements on `network`. */
   async supportedExtra(network: string): Promise<Record<string, unknown>> {
     const response = await this._request('supported')
+    if (!response.ok) throw new Error(`Facilitator /supported answered ${response.status}`)
     const { kinds } = await response.json() as { kinds?: Array<{ scheme: string; network: string; extra?: Record<string, unknown> }> }
     const kind = kinds?.find((entry) => entry.scheme === 'exact' && entry.network === network)
     if (!kind) throw new Error(`Facilitator does not settle exact payments on ${network}`)

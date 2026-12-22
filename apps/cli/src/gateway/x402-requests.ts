@@ -90,7 +90,10 @@ export class X402Requests {
   private readonly _pending = { check: 0, settle: 0 }
   private readonly _facilitator: X402Facilitator
   private readonly _request: ReturnType<typeof soldRequest>
-  private _facilitatorExtra: Record<string, unknown> | null = null
+  private _extra?: Promise<FacilitatorExtra>
+  private _extraUntil = 0
+  /** The facilitator's last good answer. */
+  private _lastExtra?: FacilitatorExtra
 
   constructor(readonly config: X402RequestsConfig, private readonly _store: GatewayStore) {
     this._facilitator = new X402Facilitator({ url: config.facilitator })
@@ -109,8 +112,8 @@ export class X402Requests {
 
   async payment({ model, priceUsdc }: Quote, signature: string): Promise<RequestPayment> {
     const { network, payTo, token } = this.config
-    this._facilitatorExtra ??= await this._facilitator.supportedExtra(network)
-    const { feePayer, synchronizerId } = this._facilitatorExtra as FacilitatorExtra
+    if (!this._extra || Date.now() >= this._extraUntil) this._extra = this._lookUpExtra()
+    const { feePayer, synchronizerId } = await this._extra
     const requirements: PaymentRequirements<CantonExtra> = {
       scheme: 'exact',
       network,
@@ -176,6 +179,23 @@ export class X402Requests {
     }
     this._store.deleteRequestPayment(id)
     return answer.success ? { ...answer, ...DUPLICATE } : answer
+  }
+
+  /** One lookup for all requests, repeated after ten minutes, or a second after it failed. */
+  private async _lookUpExtra(): Promise<FacilitatorExtra> {
+    this._extraUntil = Infinity
+    let keepMs = 1_000
+    try {
+      const { feePayer, synchronizerId } = await this._facilitator.supportedExtra(this.config.network)
+      if (typeof feePayer !== 'string' || typeof synchronizerId !== 'string') throw new Error('Facilitator /supported names no feePayer or synchronizerId')
+      keepMs = 600_000
+      return (this._lastExtra = { feePayer, synchronizerId })
+    } catch (error) {
+      if (this._lastExtra) return this._lastExtra
+      throw error
+    } finally {
+      this._extraUntil = Date.now() + keepMs
+    }
   }
 
   private async _limited<T>(step: 'check' | 'settle', call: () => Promise<T>): Promise<T> {

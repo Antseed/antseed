@@ -438,6 +438,35 @@ test('the number of payments with the facilitator is limited', async (t) => {
   }
 })
 
+test('requests share one lookup of the facilitator, repeated after ten minutes, or a second after it failed', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const { answers, ask } = await sell(t)
+  let lookups = 0
+  const askAtOnce = async (status: number, extra: object) => {
+    answers.supported = (res) => {
+      lookups += 1
+      setTimeout(() => json(res, status, { kinds: [{ scheme: 'exact', network: 'canton:mainnet', extra }] }), 50)
+    }
+    const asked = await Promise.all(Array.from({ length: 8 }, () => ask(null)))
+    // Once more, now that the lookup is done.
+    return new Set([...asked, await ask(null)].map(({ status, required }) => required?.accepts[0]!.extra['feePayer'] ?? status))
+  }
+  assert.deepEqual(await askAtOnce(502, FEE), new Set([503]))
+  t.mock.timers.tick(1_000)
+  assert.deepEqual(await askAtOnce(200, { feePayer: FEE.feePayer }), new Set([503]))
+  t.mock.timers.tick(1_000)
+  assert.deepEqual(await askAtOnce(200, FEE), new Set([FEE.feePayer]))
+  t.mock.timers.tick(599_000)
+  assert.equal((await ask(null)).status, 402)
+  assert.equal(lookups, 3)
+  // Its last answer holds while it cannot be asked.
+  t.mock.timers.tick(1_000)
+  assert.deepEqual(await askAtOnce(502, FEE), new Set([FEE.feePayer]))
+  t.mock.timers.tick(1_000)
+  assert.deepEqual(await askAtOnce(200, { ...FEE, feePayer: 'facilitator-2::1220cc' }), new Set(['facilitator-2::1220cc']))
+  assert.equal(lookups, 5)
+})
+
 test('a request that can cost more than its price is refused before it is paid', async (t) => {
   const { settled, ask } = await sell(t)
   for (const [body, headers] of [
