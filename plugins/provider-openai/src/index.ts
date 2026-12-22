@@ -315,6 +315,7 @@ const plugin: AntseedProviderPlugin = {
       .filter((protocol) => flavor !== 'venice' || protocol === 'openai-chat-completions');
     const primaryOnlyServices = allowedServices.filter((service) => !fallbackUpstreams?.some((fallback) => fallbackServesService(fallback, service)));
     const reasoningServices = primaryOnlyServices.filter((service) => (serviceApiProtocols?.[service] ?? []).every((protocol) => described.includes(protocol)));
+    // Quantization belongs to the weights, so any format qualifies unless another model or deployment may serve it.
     const listingPath = Object.hasOwn(bodyInject, 'model') ? null : modelsListingPath(pathRewrite);
     const quantizationServices = listingPath === null
       ? []
@@ -341,10 +342,10 @@ const plugin: AntseedProviderPlugin = {
           // The headers a chat request carries, in the relay's order (extra headers after the key), filtered as the relay filters them.
           stripRelayRequestHeaders({ authorization: `Bearer ${apiKey}`, ...extraHeaders }, { stripHeaderPrefixes: effectiveStripHeaderPrefixes }),
           reasoningServices,
+          quantizationServices,
           serviceApiProtocols,
           serviceCapabilities,
           modelOf,
-          { quantizationServices },
         )
       : undefined;
 

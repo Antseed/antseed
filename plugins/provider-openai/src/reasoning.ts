@@ -97,6 +97,7 @@ function injectsThinkingOff(bodyInject: Record<string, unknown>): boolean {
     || kwargs?.thinking === false;
 }
 
+/** Whether the relay sends Responses to the path next to the listing (`/v3/models` with `/v3/responses`), so the same deployment answers both. */
 export function responsesNextToListing(listing: string, pathRewrite: Record<string, string> | undefined): boolean {
   const rewrittenResponses: unknown = pathRewrite?.['/v1/responses'];
   const responses = typeof rewrittenResponses === 'string' ? rewrittenResponses : '/v1/responses';
@@ -130,12 +131,6 @@ export function describedProtocols(pathRewrite: Record<string, string> | undefin
 /** The fixed label the log names for the listing, whatever path it was read from. */
 const LISTING_LABEL = 'the model listing';
 
-export interface AnnounceUpstreamCapabilitiesOptions {
-  /** Services eligible for quantization fill; defaults to `services`. */
-  quantizationServices?: string[];
-  fetchImpl?: typeof fetch;
-}
-
 /**
  * Announce the reasoning efforts and quantization of chat services that the
  * seller did not set itself, from the upstream's own model listing, read once
@@ -148,14 +143,14 @@ export async function announceUpstreamReasoning(
   baseUrl: string,
   pathRewrite: Record<string, string> | undefined,
   headers: Record<string, string>,
-  services: string[],
+  reasoningServices: string[],
+  quantizationServices: string[],
   serviceApiProtocols: Record<string, ServiceApiProtocol[]> | undefined,
   serviceCapabilities: Record<string, ServiceCapabilities>,
   upstreamModelOf: (service: string) => string,
-  options: AnnounceUpstreamCapabilitiesOptions = {},
+  fetchImpl: typeof fetch = fetch,
 ): Promise<void> {
-  const { quantizationServices = services, fetchImpl = fetch } = options;
-  const pendingReasoning = servicesAwaitingReasoning(services, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
+  const pendingReasoning = servicesAwaitingReasoning(reasoningServices, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
   const pendingQuantization = servicesAwaitingQuantization(quantizationServices, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
   if (pendingReasoning.length === 0 && pendingQuantization.length === 0) return;
   const warnSubject = pendingReasoning.length > 0 ? 'reasoning efforts' : 'quantization';

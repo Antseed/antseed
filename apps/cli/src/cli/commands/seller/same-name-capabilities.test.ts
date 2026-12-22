@@ -178,7 +178,7 @@ describe('same-name providers whose upstreams fill capabilities differently', ()
     assert.deepEqual(oneB.serviceCapabilities?.m, filled)
   })
 
-  it('preserves an explicit empty prior entry and falls back when a fill leaves explicit undefined keys', async () => {
+  it('preserves an explicit empty prior entry, and an agreed fill next to an explicit undefined key', async () => {
     const emptyA = makeProvider('openai', { m: {} }, (caps) => { caps.m = { quantization: 'fp8' } })
     const emptyB = makeProvider('openai', { m: {} }, () => {})
     assert.equal((await startProviders([emptyA, emptyB])).warnings.length, 1)
@@ -187,11 +187,13 @@ describe('same-name providers whose upstreams fill capabilities differently', ()
     assert.doesNotThrow(() => assertSameNameUpstreamsAgree([emptyA, emptyB]))
 
     const undefA = makeProvider('openai', { m: { contextWindow: 64000 } }, (caps) => {
-      caps.m = { contextWindow: 64000, quantization: undefined }
+      caps.m = { contextWindow: 64000, quantization: 'fp8', reasoning: undefined }
     })
-    const undefB = makeProvider('openai', { m: { contextWindow: 64000 } }, () => {})
+    const undefB = makeProvider('openai', { m: { contextWindow: 64000 } }, (caps) => {
+      caps.m = { contextWindow: 64000, quantization: 'fp8' }
+    })
     assert.equal((await startProviders([undefA, undefB])).warnings.length, 1)
-    assert.deepEqual(undefA.serviceCapabilities?.m, { contextWindow: 64000 })
+    assert.deepEqual(undefA.serviceCapabilities?.m, { contextWindow: 64000, quantization: 'fp8' })
     assert.doesNotThrow(() => assertSameNameUpstreamsAgree([undefA, undefB]))
   })
 })
