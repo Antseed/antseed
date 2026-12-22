@@ -67,6 +67,33 @@ function detachSlice(text: string, start: number, end: number): string {
   return text.length >= 1024 && len * 4 < text.length ? Buffer.from(slice).toString() : slice
 }
 
+/** Error codes and types that say the seller failed. Any other may be the request's own fault. */
+const SELLER_ERROR_IDS = new Set<unknown>([
+  429, 500, 502, 503, 504, 529, 'api_error', 'internal_error', 'internal_server_error', 'overloaded_error',
+  'rate_limit_error', 'rate_limit_exceeded', 'server_error', 'service_unavailable', 'upstream_error',
+])
+
+const isBlank = (value: unknown): boolean => value === undefined || value === null || value === ''
+
+/** Reads one frame of a stream that has had no content: anything not known to carry none counts as content. */
+function preContentFrame(event: Json): 'opening' | 'failed' | 'content' {
+  const response = asObject(event['response'])
+  if (!isBlank(event['usage']) || !isBlank(response?.['usage']) || asObject(event['message']) || hasItems(response?.['output'])) return 'content'
+  const choices = event['choices']
+  if (isStreamError(event)) {
+    const error = asObject(event['error']) ?? asObject(response?.['error']) ?? event
+    const ids = [error['code'], error['type']].filter((id) => !isBlank(id) && id !== 'error')
+    return choices === undefined && ids.length > 0 && ids.every((id) => SELLER_ERROR_IDS.has(id)) ? 'failed' : 'content'
+  }
+  if (event['type'] === 'response.created' || event['type'] === 'response.in_progress') return 'opening'
+  // A chat chunk that only names the role.
+  return Array.isArray(choices) && choices.length > 0 && choices.every((choice) => Object.entries(asObject(choice) ?? { choice }).every(([key, value]) =>
+    key === 'index' || isBlank(value)
+    || (key === 'delta' && Object.entries(asObject(value) ?? { value }).every(([field, part]) => field === 'role' || isBlank(part)))))
+    ? 'opening'
+    : 'content'
+}
+
 /** Accumulates what an answer contained, from a full JSON body or from stream events. */
 class AnswerContent {
   recognised = false
@@ -423,6 +450,8 @@ export class SseStreamTracker {
   /** What arrived outside a complete event: in lines read on their own, and in a last event with no blank line after it. */
   private readonly loose = new AnswerContent()
   private summary: SseStreamSummary | null = null
+  /** Whether content came yet, and if not, what did: nothing, opening frames, or a seller's error event. */
+  preContent: 'none' | 'opening' | 'failed' | 'content' = 'none'
   private sawEvent = false
   private anthropicStream = false
   private ended = false
@@ -446,6 +475,7 @@ export class SseStreamTracker {
 
   constructor(contentType: string | undefined) {
     this.sse = isSseContentType(contentType)
+    if (!this.sse) this.preContent = 'content'
   }
 
   feed(chunk: Uint8Array): void {
@@ -603,6 +633,7 @@ export class SseStreamTracker {
    */
   private consumePendingEvent(name: string, closed: boolean): void {
     const pending = this.readPendingData()
+    if (this.preContent !== 'content') this.readPreContent(pending, name, closed)
     if (pending?.kind === 'json') {
       if (isStreamError(pending.event)) this.hasError = true
       if (closed) {
@@ -632,6 +663,16 @@ export class SseStreamTracker {
       if (closed) this.dispatchOverflow(name)
       else this.loose.answered = true
     }
+  }
+
+  private readPreContent(pending: PendingData, name: string, closed: boolean): void {
+    if (this.dataLineCount === 0 && name === '' && this.fieldName === '') return // A comment, or nothing.
+    if (this.preContent === 'failed' && closed && pending?.kind === 'done') return
+    let frame: 'opening' | 'failed' | 'content' = 'content'
+    if (closed && pending?.kind === 'json') frame = preContentFrame(typedEvent(pending.event, name))
+    // The plain-text error frame a seller sends when its provider throws.
+    else if (closed && pending === null && name === 'error' && this.dataLineCount === 1 && !this.data.text.startsWith('{')) frame = 'failed'
+    this.preContent = this.preContent === 'failed' && frame === 'opening' ? 'content' : frame
   }
 
   /**
