@@ -4,6 +4,7 @@ import { call, cast, chainId, firstValue, hasCode, numberValue, sameAddress } fr
 import { sourceCommit } from './runtime/exec.mjs';
 import { requireEnvironment } from './runtime/env.mjs';
 import { fileExists, readJson } from './runtime/fsx.mjs';
+import { CONTRACTS_ROOT } from './runtime/paths.mjs';
 import { buildForgeContracts, collectDeploymentReceipts, receiptPath, runForgeScript } from './runtime/foundry.mjs';
 import { buildArtifactIndex, checkDeployed, findArtifact } from './runtime/bytecode.mjs';
 import {
@@ -410,11 +411,11 @@ async function observe(context) {
     const owner = verificationOwner();
     // N is fixed here, once: every later run resumes from this checkpoint with the same N.
     const deploymentNonce = numberValue(cast(rpcUrl, ['nonce', owner, '--block', 'pending']));
-    const artifactHashes = await computeArtifactHashes();
+    // No artifact hashes yet: a fresh checkout has no build. The dry run and the broadcast add those of their own.
     checkpoint = {
       ...expected, owner, deploymentNonce, ...predictAddresses(rpcUrl, owner, deploymentNonce),
       ...parseOptionalWiring(),
-      sourceCommit: sourceCommit(), artifactHashes, contracts: {}, transactions: [],
+      sourceCommit: sourceCommit(), contracts: {}, transactions: [],
     };
   } else {
     const checkedBaseline = recorded ? IMMUTABLE_BASELINE : BASELINE;
@@ -600,8 +601,12 @@ const deployPhase = {
     } finally {
       if (mode === 'broadcast') await collectReceipts(context, observation.deployment.checkpoint);
     }
-    // The plan names the build this simulation just compiled, for the broadcast to compare with its own.
-    if (mode === 'dry-run') observation.deployment.checkpoint.artifactHashes = await computeArtifactHashes();
+    if (mode === 'dry-run') {
+      const simulation = receiptFile(context, true);
+      if (!(await fileExists(simulation))) throw new Error(`M006 dry run wrote no simulation at ${simulation}; there is no plan to review`);
+      // The plan names the build this simulation just compiled, for the broadcast to compare with its own.
+      observation.deployment.checkpoint.artifactHashes = await computeArtifactHashes();
+    }
     if (mode === 'broadcast') {
       const after = await observe(context);
       if (after.state !== 'active') throw new Error('M006 deployment did not complete');
@@ -639,7 +644,8 @@ export const migration = {
       POINTS_POLICY_REGISTRY: checkpoint.pointsPolicyRegistry,
       VERIFICATION_OWNER: signers.verificationOwner,
       VERIFICATION_V2_DEPLOYMENT_NONCE: String(checkpoint.deploymentNonce),
-      ...(context.forkTest ? { FOUNDRY_BROADCAST: path.join(context.receiptDirectory, 'broadcast') } : {}),
+      // Where `receiptFile` reads, whatever FOUNDRY_BROADCAST says: receipts written elsewhere would look like none.
+      FOUNDRY_BROADCAST: path.join(context.forkTest ? context.receiptDirectory : CONTRACTS_ROOT, 'broadcast'),
     };
     delete env.V2_EXPECTED_REWARDS_START_EPOCH;
     if (observation.deployment?.effectiveRewardsStartEpoch !== undefined) {

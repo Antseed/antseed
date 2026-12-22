@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import fsPromises, { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -3454,6 +3456,10 @@ test('M006 sends nothing and saves nothing when the broadcast build differs from
       ? JSON.stringify({ deployedBytecode: { object: rewardsBytecode, immutableReferences: {} } })
       : realReadFile(file, ...args)
   ));
+  // The dry run below is a live one: its simulation belongs in the repo's own broadcast directory, which stays untouched.
+  const simulation = receiptPath(context, 'DeployVerificationModules.s.sol', true);
+  const realStat = fsPromises.stat;
+  t.mock.method(fsPromises, 'stat', async (file, ...args) => (file === simulation ? {} : realStat(file, ...args)));
   const forgeCalls = [];
   const baseSpawn = childProcess.spawnSync;
   t.mock.method(childProcess, 'spawnSync', (command, args, ...rest) => {
@@ -3510,6 +3516,73 @@ test('M006 sends nothing and saves nothing when the broadcast build differs from
   rewardsBytecode = builtBytecode; // What that rebuild leaves in out/.
   await assert.rejects(broadcast(), /forge exited with status 1/);
   assert.equal(forgeCalls.includes('broadcast'), true, 'the original build resumes');
+});
+
+test('M006 runs its first dry run and rehearsal on a checkout without an artifact directory', async (t) => {
+  const { makeContext } = await m006ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  const artifactsRoot = path.join(CONTRACTS_ROOT, 'out');
+  let built = false;
+  const fixtureReaddir = fsPromises.readdir;
+  t.mock.method(fsPromises, 'readdir', async (dir, ...args) => {
+    if (String(dir).startsWith(artifactsRoot) && !built) throw Object.assign(new Error(`ENOENT: ${dir}`), { code: 'ENOENT' });
+    return fixtureReaddir(dir, ...args);
+  });
+  let context;
+  let simulates = true;
+  const forgeCalls = [];
+  const baseSpawn = childProcess.spawnSync;
+  t.mock.method(childProcess, 'spawnSync', (command, args, options) => {
+    if (command === 'cast' && args[0] === 'to-check-sum-address') return { status: 0, stdout: args[1], stderr: '' };
+    if (command !== 'forge') return baseSpawn(command, args, options);
+    const broadcasting = args.includes('--broadcast');
+    forgeCalls.push(broadcasting ? 'broadcast' : args[0]);
+    built = true;
+    if (args[0] === 'script' && !broadcasting && simulates) {
+      const file = path.join(options.env.FOUNDRY_BROADCAST, 'DeployVerificationModules.s.sol', '8453', 'dry-run', 'run-latest.json');
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ transactions: [{ transactionType: 'CREATE', contractName: 'AntseedAuditorRegistry' }] }));
+    }
+    return { status: broadcasting ? 1 : 0, stdout: '', stderr: '' };
+  });
+  syncBuiltinESMExports();
+  const planOf = async () => JSON.parse(await readFile(path.join(context.outputRoot, context.network, 'pending', `${M006_RELEASE}.plan.json`), 'utf8'));
+
+  context = makeContext(8453, 'fresh-dry-run');
+  await executePhases(m006, { mode: 'dry-run', signers: {} }, {}, context);
+  const plan = await planOf();
+  assert.equal(plan.transactions.length, 1);
+  assert.deepEqual(Object.keys(plan.inputs.artifactHashes), M006_DEPLOYMENTS.map(([key]) => key), 'the plan names the build of its simulation');
+  assert.deepEqual(forgeCalls, ['script']);
+
+  // The rehearsal broadcasts at once: it builds before it reads an artifact.
+  built = false;
+  forgeCalls.length = 0;
+  context = makeContext(8453, 'fresh-rehearsal');
+  await assert.rejects(executePhases(m006, { mode: 'broadcast', signers: { verificationOwner: `unlocked:${ADDRESS.ants}` } }, {}, context), /forge exited with status 1/);
+  assert.deepEqual(forgeCalls, ['build', 'broadcast']);
+  assert.ok(JSON.parse(await readFile(context.checkpointFile, 'utf8')).artifactHashes.verificationRewards, 'the saved checkpoint pins the build');
+
+  // Without a simulation file there is nothing to review, so the reviewed plan stays as it was.
+  simulates = false;
+  context = makeContext(8453, 'no-simulation');
+  await assert.rejects(executePhases(m006, { mode: 'dry-run', signers: {} }, {}, context), /wrote no simulation/);
+  assert.deepEqual(await planOf(), plan);
+});
+
+test('M006 sends Foundry\'s receipts where it reads them, whatever FOUNDRY_BROADCAST says', async (t) => {
+  const { makeContext } = await m006ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  const before = process.env.FOUNDRY_BROADCAST;
+  process.env.FOUNDRY_BROADCAST = '/elsewhere';
+  t.after(() => { if (before === undefined) delete process.env.FOUNDRY_BROADCAST; else process.env.FOUNDRY_BROADCAST = before; });
+  const context = makeContext(8453, 'receipts');
+  const observation = await m006.observe(context);
+  for (const forkTest of [false, true]) {
+    const run = { ...context, forkTest };
+    const directory = m006.environment(run, observation, { verificationOwner: ADDRESS.ants }).FOUNDRY_BROADCAST;
+    assert.equal(path.join(directory, 'DeployVerificationModules.s.sol', '8453', 'run-latest.json'), receiptPath(run, 'DeployVerificationModules.s.sol'));
+  }
 });
 
 test('M006 never saves an owner it could not read, so an interrupted broadcast stays resumable', async (t) => {
@@ -3644,12 +3717,14 @@ test('M006 rejects resuming an interrupted deployment when sourceCommit or an un
   process.env.VERIFICATION_OWNER = ADDRESS.ants;
   const context = makeContext(8453, 'resume-provenance');
   const first = await m006.observe(context);
-  assert.ok(first.deployment.checkpoint.artifactHashes?.verificationRewards, 'fresh checkpoint pins all four contract artifact hashes');
+  assert.equal(first.deployment.checkpoint.artifactHashes, undefined, 'nothing is built yet at a fresh observation');
+  // What the interrupted broadcast's own build saved: every fixture artifact has the runtime code 0x01 and no creation code.
+  const built = createHash('sha256').update(':0x01').digest('hex');
 
   // Simulate an interrupted broadcast: first two contracts deployed, verificationRewards and kbfAuditsV2 undeployed.
   const partialCheckpoint = {
     ...m006Checkpoint(),
-    artifactHashes: first.deployment.checkpoint.artifactHashes,
+    artifactHashes: Object.fromEntries(M006_DEPLOYMENTS.map(([key]) => [key, built])),
   };
   delete partialCheckpoint.contracts.verificationRewards;
   delete partialCheckpoint.contracts.kbfAuditsV2;
