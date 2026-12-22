@@ -659,6 +659,32 @@ test('GET chain lists contracts, the channels one behind a configured facade, an
   assert.equal(chain.contracts['explorerApiUrl'], undefined)
 })
 
+test('GET chain leaves out the channels contract while its lookup is slow or fails, says so, and has it once it answers', async (context) => {
+  const underlying = `0x${'c2'.repeat(20)}`
+  let failing = false
+  // The lookup takes four seconds; later the endpoint is down.
+  const rpc = createServer((req, res) => {
+    void req.toArray().then((chunks) => {
+      if (failing) { res.writeHead(503).end(); return }
+      const { id } = JSON.parse(Buffer.concat(chunks).toString()) as { id: number }
+      setTimeout(() => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result: `0x${underlying.slice(2).padStart(64, '0')}` })), 4_000)
+    })
+  })
+  await new Promise<void>((resolve) => rpc.listen(0, '127.0.0.1', resolve))
+  context.after(() => { rpc.close(); rpc.closeAllConnections() })
+  const chainWith = (channelsContractAddress: string) => setup({ resolveChain: async () => ({ ...CHAIN, channelsContractAddress, rpcUrl: `http://127.0.0.1:${(rpc.address() as AddressInfo).port}` }) })
+  const slow = chainWith(`0x${'f3'.repeat(20)}`)
+  const seen = async (router: ConsoleRouter) => {
+    const chain = await call(router, 'GET', '/chain', member) as ChainInfo
+    return [chain.contracts['channels']?.toLowerCase(), chain.channelsPending, chain.contracts['deposits']]
+  }
+  assert.deepEqual(await seen(slow), [undefined, true, CHAIN.depositsContractAddress])
+  await new Promise((resolve) => setTimeout(resolve, 1_500))
+  assert.deepEqual(await seen(slow), [underlying, undefined, CHAIN.depositsContractAddress])
+  failing = true
+  assert.deepEqual(await seen(chainWith(`0x${'f4'.repeat(20)}`)), [undefined, true, CHAIN.depositsContractAddress])
+})
+
 test('GET chain never passes on a configured RPC URL for an unknown chain', () => {
   const custom = { chainId: 'custom-chain', evmChainId: 999_999, rpcUrl: 'https://rpc.example.test/v2/SECRET', fallbackRpcUrls: ['https://public-rpc.example.test'] }
   assert.equal(chainInfo(custom as AntsChainConfig).rpcUrl, null)

@@ -95,15 +95,17 @@ const channelsClients = new Map<string, ChannelsClient>()
 
 /**
  * `chain` with the contract that holds the channels, for a buyer's reads and exits: the configured one can be a
- * seller's facade, which names it. While that cannot be looked up it stays the configured one, and the next call asks again.
+ * seller's facade, which names it. While that cannot be looked up it stays the configured one with `channelsPending`,
+ * and the next call asks again.
  */
-export async function withChannelsContract<T extends ChannelsChain>(chain: T, provider: AbstractProvider = gatewayChainProvider(chain)): Promise<T> {
+export async function withChannelsContract<T extends ChannelsChain>(chain: T, provider: AbstractProvider = gatewayChainProvider(chain)): Promise<T & { channelsPending?: true }> {
   const contractAddress = chain.channelsContractAddress
   if (!contractAddress) return chain
   const key = `${chain.evmChainId}:${contractAddress}`
   const client = (channelsClients.get(key) ?? new ChannelsClient({ rpcUrl: chain.rpcUrl, contractAddress, evmChainId: chain.evmChainId })).withProvider(provider)
   channelsClients.set(key, client)
-  return { ...chain, channelsContractAddress: await client.readAddress }
+  const channelsContractAddress = await client.readAddress
+  return { ...chain, channelsContractAddress, ...(client.confirmedReadAddress ? {} : { channelsPending: true }) }
 }
 
 /**

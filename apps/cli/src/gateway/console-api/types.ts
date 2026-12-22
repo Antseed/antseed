@@ -623,6 +623,8 @@ export interface ChainInfo {
   rpcUrl: string | null
   explorerUrl: string | null
   contracts: Record<string, string>
+  /** The channels contract is not confirmed yet, so `contracts` leaves it out: ask again. */
+  channelsPending?: true
 }
 
 // ── Alerts ──────────────────────────────────────────────────────────────

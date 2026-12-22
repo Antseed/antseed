@@ -476,7 +476,8 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
 
   router.add('GET', '/chain', async (): Promise<ChainInfo> => {
     const chain = await resolveChain()
-    // The browser sends channel exits there. A slow lookup does not hold up the page.
-    return chainInfo(await withDeadlineFallback(() => withChannelsContract(chain), 3_000, chain))
+    // The browser sends channel exits to the channels contract, so it gets none until that is confirmed, and asks again. The rest does not wait.
+    const { channelsPending, ...info } = await withDeadlineFallback(() => withChannelsContract(chain), 3_000, { ...chain, channelsPending: true as const })
+    return channelsPending ? { ...chainInfo({ ...info, channelsContractAddress: undefined }), channelsPending } : chainInfo(info)
   })
 }
