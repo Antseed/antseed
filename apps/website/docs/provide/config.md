@@ -130,8 +130,8 @@ Capabilities tell buyers what a service can do. They are hints, not enforced lim
 
 | Field | Type | Meaning |
 |---|---|---|
-| `contextWindow` | number | Total context window in tokens. The `openai` (not on OpenRouter), `local-llm` and `anthropic` plugins fill it at seller start from the upstream model metadata they read, when it states one, unless you set it |
-| `maxOutputTokens` | number | Maximum output tokens per response. Filled the same way, when the upstream states it and it fits the window |
+| `contextWindow` | number | Total context window in tokens. The `openai`, `anthropic` and `local-llm` plugins fill it from the upstream at start when it states one, unless you set it |
+| `maxOutputTokens` | number | Maximum output tokens per response. Filled the same way |
 | `inputs` | string[] | Accepted input modalities: `text`, `image`, `audio`, `video`, `pdf` |
 | `outputs` | string[] | Produced output modalities, same values |
 | `reasoning` | boolean | Supports reasoning effort or extended thinking |

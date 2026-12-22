@@ -229,9 +229,7 @@ function computeAnnouncedServicesByProvider(peer: NetworkServiceCatalogPeer): Ma
 
 function resolvePricing(peer: NetworkServiceCatalogPeer, provider: string, serviceId: string) {
   const providerPricing = peer.providerPricing?.[provider];
-  const services = providerPricing?.services;
-  // Own entries only, as the seller prices: an unpriced `constructor` service has the defaults.
-  const servicePricing = services && Object.hasOwn(services, serviceId) ? services[serviceId] : undefined;
+  const servicePricing = providerPricing?.services?.[serviceId];
   const defaults = providerPricing?.defaults;
   const inputUsdPerMillion = servicePricing?.inputUsdPerMillion
     ?? servicePricing?.input

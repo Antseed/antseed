@@ -37,7 +37,6 @@ import {
   type WorkerStats,
 } from './protocol.js';
 import { parseModelPins } from './model-pins.js';
-import { ownServiceEntry } from './service-price.js';
 
 const MAX_BACKOFF_MS = 60_000;
 const CERTIFICATE_LIFETIME_S = 24 * 60 * 60;
@@ -564,7 +563,7 @@ export class PoolWorker {
    * input, output and cached input. A model it declared no price for is not.
    */
   private isFree(model: string): boolean {
-    const price = ownServiceEntry(this.welcome?.prices, model);
+    const price = this.welcome?.prices?.[model];
     return price !== undefined && !isChargeablePrice(price);
   }
 
@@ -873,18 +872,18 @@ export class PoolWorker {
         : 'Buyer requests must be signed by the buyer and bound to a payment channel');
     }
     if (free) {
-      if (!ownServiceEntry(this.opts.services, inspected.model) || this.paused) throw new Error(`Not serving ${inspected.model}`);
+      if (!this.opts.services[inspected.model] || this.paused) throw new Error(`Not serving ${inspected.model}`);
       if (this.opts.serveFree === false) throw new Error('This worker does not serve free requests');
     }
     // The channel and price this request's answer is owed on, once admitted.
     let owed: { channel: string; price: ServicePrice } | null = null;
     if (bound) {
-      if (!ownServiceEntry(this.opts.services, inspected.model) || this.paused) throw new Error(`Not serving ${inspected.model}`);
+      if (!this.opts.services[inspected.model] || this.paused) throw new Error(`Not serving ${inspected.model}`);
       const verdict = await abortable(this.channelVerdict(bound.channel.toLowerCase(), bound.buyer), signal);
       if (verdict === UNVERIFIABLE) throw new Error('This worker has no channel verifier, so it refuses buyer requests; start it with an RPC endpoint');
       if (verdict === false) throw new Error('Request channel does not belong to a buyer of this pool');
       if (verdict === null) throw new Error('Request channel is not on-chain yet; retry shortly');
-      const price = ownServiceEntry(this.welcome?.prices, inspected.model);
+      const price = this.welcome?.prices?.[inspected.model];
       if (!isChargeablePrice(price)) throw new Error(`The pool declared no price for ${inspected.model}, so this worker can't check it is paid`);
       const channel = bound.channel.toLowerCase();
       // Paid before served: the buyer's signed payments must cover this worker's earlier answers on the channel.
@@ -1040,7 +1039,7 @@ export class PoolWorker {
     } catch {
       throw new Error('Request could not be decrypted for this worker');
     }
-    const localModel = ownServiceEntry(this.opts.services, opened.model);
+    const localModel = this.opts.services[opened.model];
     if (!localModel || this.paused) throw new Error(`Not serving ${opened.model}`);
 
     if (!bound) {

@@ -1,5 +1,4 @@
 import { VIDEO_DOWNLOAD_HARD_MAX_BYTES } from '@antseed/node';
-import { setOwnEntry } from '@antseed/provider-core';
 import type { BuyerCLIConfig, AntseedConfig, SellerCLIConfig, SellerFreeTierCLIConfig } from './types.js';
 import {
   isValidMaxVideoDownloadBytes,
@@ -142,8 +141,7 @@ export function resolveSellerFreeTier(
   const services: Record<string, SellerFreeTierCLIConfig> = {};
   for (const name of providerNames) {
     for (const [serviceId, service] of Object.entries(seller.providers[name]?.services ?? {})) {
-      // An own entry, so a service named `__proto__` keeps its program instead of becoming the map's prototype.
-      if (service.freeTier) setOwnEntry(services, serviceId, service.freeTier);
+      if (service.freeTier) services[serviceId] = service.freeTier;
     }
   }
   if (!seller.freeTier && Object.keys(services).length === 0) return undefined;
@@ -308,9 +306,7 @@ export function dropDisabledServices(seller: SellerCLIConfig, providerNames: rea
       // A model id has one free-tier program across providers: one written only here still applies where the model stays on.
       if (service.freeTier) {
         for (const other of providerNames) {
-          // The other provider's own entry only: `__proto__` or `constructor` must never reach a shared prototype.
-          const others = seller.providers[other]?.services
-          const kept = others && Object.hasOwn(others, serviceId) ? others[serviceId] : undefined
+          const kept = seller.providers[other]?.services?.[serviceId]
           if (kept && kept !== service && kept.enabled !== false && !kept.freeTier) kept.freeTier = structuredClone(service.freeTier)
         }
       }

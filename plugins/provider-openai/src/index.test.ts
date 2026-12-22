@@ -98,38 +98,6 @@ describe('provider-openai plugin', () => {
     expect(provider.maxConcurrency).toBe(5);
   });
 
-  it('keeps the configured price of a service named __proto__, apart from the defaults', async () => {
-    const provider = await plugin.createProvider({
-      OPENAI_API_KEY: 'sk-test-key',
-      ANTSEED_ALLOWED_SERVICES: '__proto__,constructor',
-      ANTSEED_INPUT_USD_PER_MILLION: '3',
-      ANTSEED_OUTPUT_USD_PER_MILLION: '15',
-      ANTSEED_SERVICE_PRICING_JSON: '{"__proto__":{"inputUsdPerMillion":0.5,"outputUsdPerMillion":0.7}}',
-    });
-    const services = provider.pricing.services ?? {};
-    expect(Object.hasOwn(services, '__proto__')).toBe(true);
-    expect(services['__proto__']).toEqual({ inputUsdPerMillion: 0.5, outputUsdPerMillion: 0.7 });
-    expect(Object.hasOwn(services, 'constructor')).toBe(false);
-    expect(provider.pricing.defaults).toEqual({ inputUsdPerMillion: 3, outputUsdPerMillion: 15 });
-  });
-
-  it('keeps the image unit price of a service named __proto__, alone or beside another', async () => {
-    const image = JSON.parse('{"openai-images":{"version":1,"components":[{"unit":"output_images","priceUsd":0.04}]}}');
-    for (const services of [['__proto__'], ['__proto__', 'cover-art']]) {
-      const map = (value: unknown) => JSON.stringify(Object.fromEntries(services.map((service) => [service, value])));
-      const provider = await plugin.createProvider({
-        OPENAI_API_KEY: 'sk-test-key',
-        ANTSEED_ALLOWED_SERVICES: services.join(','),
-        ANTSEED_SERVICE_ALIAS_MAP_JSON: map('gpt-image-1'),
-        ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: map(image),
-      });
-      const unitBilling = provider.serviceUnitBillingModels ?? {};
-      expect(Object.keys(unitBilling), services.join()).toEqual(services);
-      expect(Object.hasOwn(unitBilling, '__proto__') && unitBilling['__proto__'], services.join()).toEqual(image);
-      expect(Object.hasOwn(provider.serviceApiProtocols ?? {}, '__proto__') && provider.serviceApiProtocols?.['__proto__'], services.join()).toEqual(['openai-images']);
-    }
-  });
-
   it('advertises and rewrites aliased image services correctly', async () => {
     const originalFetch = globalThis.fetch;
     const fetchMock = vi.fn().mockResolvedValue(

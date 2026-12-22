@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { decodeHttpResponse, encodeHttpRequest } from '../src/proxy/request-codec.js';
-import { SellerRequestHandler, assertSameNameUpstreamsAgree, assertSingleRoutingService, sameNameCapabilitiesKey } from '../src/seller-request-handler.js';
+import { SellerRequestHandler, assertSameNameUpstreamsAgree, sameNameCapabilitiesKey } from '../src/seller-request-handler.js';
 import { describeUpstreamError } from '../src/health/self-health-error.js';
 import { MessageType } from '../src/types/protocol.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
@@ -24,12 +24,12 @@ function makeProvider(name: string, statusCode: number): Provider {
   };
 }
 
-async function serve(providers: Provider[], emit: (event: string, ...args: unknown[]) => boolean = () => false, headers: Record<string, string> = {}, model = 'test-model') {
-  return (await serveWithFrames(providers, emit, headers, model)).response;
+async function serve(providers: Provider[], emit: (event: string, ...args: unknown[]) => boolean = () => false, headers: Record<string, string> = {}) {
+  return (await serveWithFrames(providers, emit, headers)).response;
 }
 
 /** Serves one request and also returns everything sent to the buyer, decoded as text. */
-async function serveWithFrames(providers: Provider[], emit: (event: string, ...args: unknown[]) => boolean = () => false, headers: Record<string, string> = {}, model = 'test-model') {
+async function serveWithFrames(providers: Provider[], emit: (event: string, ...args: unknown[]) => boolean = () => false, headers: Record<string, string> = {}) {
   const handler = new SellerRequestHandler({
     identity: identityFromPrivateKeyHex('11'.repeat(32)),
     providers,
@@ -47,7 +47,7 @@ async function serveWithFrames(providers: Provider[], emit: (event: string, ...a
     payload: encodeHttpRequest({
       requestId: 'req-1', method: 'POST', path: '/v1/chat/completions',
       headers: { 'content-type': 'application/json', ...headers },
-      body: new TextEncoder().encode(JSON.stringify({ model })),
+      body: new TextEncoder().encode(JSON.stringify({ model: 'test-model' })),
     }),
   });
   const messages = conn.send.mock.calls.map(([raw]) => decodeFrame(raw)!.message);
@@ -252,39 +252,6 @@ describe('upstreams sharing a provider name', () => {
       body: new TextEncoder().encode(JSON.stringify({ model: 'video-model', queue_id: 'job' })),
     };
     expect(handler.matchProvider(retrieve)).toBe(first);
-  });
-
-  it('compares the price of an unpriced constructor or __proto__ service by the defaults it is billed at', () => {
-    // Parsed, as a plugin's pricing JSON is, so a `__proto__` key would be the map's own entry.
-    const sameOverride = () => JSON.parse('{"other":{"inputUsdPerMillion":1,"outputUsdPerMillion":2}}');
-    const upstream = (service: string, input: number) => ({
-      ...makeProvider('openai', 200),
-      services: ['other', service],
-      pricing: { defaults: { inputUsdPerMillion: input, outputUsdPerMillion: 10 }, services: sameOverride() },
-    });
-    for (const service of ['constructor', '__proto__']) {
-      expect(() => assertSameNameUpstreamsAgree([upstream(service, 3), upstream(service, 5)]), service)
-        .toThrow(`offer "${service}" with different pricing`);
-      expect(() => assertSameNameUpstreamsAgree([upstream(service, 3), upstream(service, 3)]), service).not.toThrow();
-    }
-  });
-
-  it('reads only a service\'s own capabilities and protocols, so __proto__ and constructor left without one agree', async () => {
-    for (const service of ['__proto__', 'constructor']) {
-      // Rolled back to an empty map, beside a provider with no capabilities map at all.
-      const rolledBack = { ...makeProvider('openai', 200), services: [service], serviceCapabilities: {}, serviceApiProtocols: {}, serviceUnitBillingModels: {} };
-      const bare = { ...makeProvider('openai', 200), services: [service] };
-      expect(() => assertSingleRoutingService([rolledBack, bare]), service).not.toThrow();
-      expect(() => assertSameNameUpstreamsAgree([rolledBack, bare]), service).not.toThrow();
-      // A request for it is billed and served as a chat request, not refused over an inherited protocol list.
-      const response = await serve([rolledBack], undefined, {}, service);
-      expect(response.statusCode, service).toBe(200);
-      expect(rolledBack.handleRequest, service).toHaveBeenCalledTimes(1);
-      expect(() => assertSameNameUpstreamsAgree([bare, rolledBack]), service).not.toThrow();
-      // An own entry still counts.
-      const own = { ...rolledBack, serviceCapabilities: JSON.parse(`{"${service}":{"contextWindow":8192}}`) };
-      expect(() => assertSameNameUpstreamsAgree([own, bare]), service).toThrow(`offer "${service}" with different`);
-    }
   });
 
   it('may share a name when they offer a service on the same terms', () => {

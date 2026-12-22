@@ -32,7 +32,6 @@ test('media runtime configuration maps each seller endpoint to its credentials a
 import { DEFAULT_MIN_SETTLE_DELTA_STR } from '@antseed/node/payments';
 import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from '@antseed/node/worker-e2e';
 import { createDefaultConfig } from '../../../config/defaults.js';
-import { configFromObject } from '../../../config/loader.js';
 import { configOverridesPath, loadSellerConfig } from '../../../config/overrides.js';
 import { SellerAlerts } from '../../../seller-alerts/alerts.js';
 import { alertOverridesPath, alertSecretsPath, writeAlertOverrides, writeAlertSecrets } from '../../../seller-alerts/settings.js';
@@ -93,58 +92,6 @@ test('seller runtime passes extraProtocols per service without changing the defa
   });
   delete config.seller.providers.inference?.services.model?.extraProtocols;
   assert.equal(buildSellerPluginRuntimeEnv(config.seller, 'inference')['ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON'], undefined);
-});
-
-test('seller runtime keeps services named __proto__ and constructor as entries, from config load to the plugin env', () => {
-  // Parsed, as the config file is: a `__proto__` key is then the object's own entry.
-  const config = configFromObject(JSON.parse(`{"seller":{"providers":{"inference":{"plugin":"openai","services":{
-    "__proto__":{"upstreamModel":"model-p","capabilities":{"contextWindow":4096},"pricing":{"inputUsdPerMillion":1,"outputUsdPerMillion":2}},
-    "constructor":{"upstreamModel":"model-c","capabilities":{"maxOutputTokens":512}}
-  }}}}}`));
-  const services = config.seller.providers['inference']!.services;
-  assert.ok(Object.hasOwn(services, '__proto__'));
-  assert.equal(Object.getPrototypeOf(services), Object.prototype);
-  const env = buildSellerPluginRuntimeEnv(config.seller, 'inference');
-  assert.equal(env['ANTSEED_ALLOWED_SERVICES'], '__proto__,constructor');
-  const json = (key: string) => {
-    const value = JSON.parse(env[key] ?? '{}') as Record<string, unknown>;
-    assert.ok(Object.hasOwn(value, '__proto__'), key);
-    return value;
-  };
-  assert.deepEqual(Object.entries(json('ANTSEED_SERVICE_ALIAS_MAP_JSON')), [['__proto__', 'model-p'], ['constructor', 'model-c']]);
-  assert.deepEqual(Object.entries(json('ANTSEED_SERVICE_CAPABILITIES_JSON')), [['__proto__', { contextWindow: 4096 }], ['constructor', { maxOutputTokens: 512 }]]);
-  assert.deepEqual(Object.keys(json('ANTSEED_SERVICE_PRICING_JSON')), ['__proto__']);
-});
-
-test('seller runtime keeps a fallback service named __proto__, alone or beside another', () => {
-  for (const fallbackServices of ['{"__proto__":{}}', '{"__proto__":{"upstreamModel":"backup-p"},"other":{}}']) {
-    const config = configFromObject(JSON.parse(`{"seller":{"providers":{"inference":{"plugin":"openai","services":{"__proto__":{},"other":{},"primary":{}},
-      "fallbackUpstreams":[{"baseUrl":"https://backup.example","services":${fallbackServices}}]}}}}`));
-    const fallback = config.seller.providers['inference']!.fallbackUpstreams![0]!;
-    assert.ok(Object.hasOwn(fallback.services ?? {}, '__proto__'), fallbackServices);
-    const env = buildSellerPluginRuntimeEnv(config.seller, 'inference');
-    const [written] = JSON.parse(env['ANTSEED_FALLBACK_UPSTREAMS_JSON'] ?? '[]') as Array<{ services?: string[]; serviceAliasMap?: Record<string, string> }>;
-    assert.deepEqual(written?.services, Object.keys(JSON.parse(fallbackServices)), fallbackServices);
-    if (written?.serviceAliasMap) assert.deepEqual(Object.entries(written.serviceAliasMap), [['__proto__', 'backup-p']]);
-  }
-  // A fallback service the provider does not configure is refused, even one named like an inherited property.
-  assert.throws(() => configFromObject(JSON.parse(`{"seller":{"providers":{"inference":{"plugin":"openai","services":{"other":{}},
-    "fallbackUpstreams":[{"baseUrl":"https://backup.example","services":{"constructor":{}}}]}}}}`)), /services\.constructor is not a service of this provider/);
-});
-
-test('seller runtime keeps the image unit price of a service named __proto__, alone or beside another', () => {
-  const image = '{"openai-images":{"version":1,"components":[{"unit":"output_images","priceUsd":0.04}]}}';
-  for (const services of [
-    `{"__proto__":{"upstreamModel":"gpt-image-1","unitBillingModels":${image}}}`,
-    `{"__proto__":{"upstreamModel":"gpt-image-1","unitBillingModels":${image}},"cover-art":{"upstreamModel":"gpt-image-1","unitBillingModels":${image}}}`,
-  ]) {
-    const config = configFromObject(JSON.parse(`{"seller":{"providers":{"inference":{"plugin":"openai","services":${services}}}}}`));
-    const env = buildSellerPluginRuntimeEnv(config.seller, 'inference');
-    const unitBilling = JSON.parse(env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'] ?? '{}') as Record<string, unknown>;
-    assert.ok(Object.hasOwn(unitBilling, '__proto__'), services);
-    assert.deepEqual(unitBilling['__proto__'], JSON.parse(image), services);
-    assert.deepEqual(Object.keys(unitBilling), Object.keys(JSON.parse(services)), services);
-  }
 });
 
 test('seller start runtime overrides are runtime-only and win over env/config', () => {

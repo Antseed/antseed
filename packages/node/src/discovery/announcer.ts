@@ -44,15 +44,6 @@ export interface SellerContractConfig {
   sellerContract: string;
 }
 
-/**
- * The token limits (`contextWindow`, `maxOutputTokens`) of each service that
- * the host read from the provider's upstream at start, not from the seller's
- * config. They are optional hints: a metadata version too large (or otherwise
- * invalid) with them is signed again without them, so they never cost the
- * seller its announcement.
- */
-export type InferredTokenLimits = Record<string, ReadonlyArray<"contextWindow" | "maxOutputTokens">>;
-
 export interface AnnouncerConfig {
   identity: Identity;
   dht: DHTNode;
@@ -72,8 +63,6 @@ export interface AnnouncerConfig {
     isAvailable?: () => boolean;
     /** Per-instance pricing. Takes precedence over the shared pricing Map. */
     pricing?: ProviderPricingMatrixEntry;
-    /** Token limits in `serviceCapabilities` read from the upstream, dropped first when a version does not fit. */
-    inferredTokenLimits?: InferredTokenLimits;
   }>;
   displayName?: string;
   publicAddress?: string;
@@ -330,8 +319,8 @@ export class PeerAnnouncer {
   private async _buildSignedMetadata(includeOnChainReputation = true): Promise<{ seq: number; signed: Map<number, PeerMetadata> }> {
     const reputation = includeOnChainReputation ? await this._onChainReputation() : null;
     const seq = ++this._snapshotSeq;
-    const available = this.config.providers.filter((provider) => provider.isAvailable?.() !== false);
-    const providers: ProviderAnnouncement[] = available
+    const providers: ProviderAnnouncement[] = this.config.providers
+      .filter((provider) => provider.isAvailable?.() !== false)
       .map((p) => {
         const pricing = p.pricing ?? this.config.pricing.get(p.provider) ?? {
           defaults: {
@@ -415,33 +404,14 @@ export class PeerAnnouncer {
     // newest one grows past the size limit) leaves the others served.
     const signed = new Map<number, PeerMetadata>();
     const failures: string[] = [];
-    // Versions signed without the token limits read from upstreams, with what failed with them.
-    const withoutInferred: string[] = [];
-    // Built on the first version that fails: null when no provider has inferred limits to drop.
-    let trimmed: PeerMetadata | null | undefined;
     for (const version of SERVED_METADATA_VERSIONS) {
-      const sign = (metadata: PeerMetadata) => this._signAndValidateMetadata(getMetadataCodec(version).fromLatest(metadata));
       try {
-        signed.set(version, sign(latest));
+        signed.set(version, this._signAndValidateMetadata(getMetadataCodec(version).fromLatest(latest)));
       } catch (err) {
-        if (trimmed === undefined) trimmed = withoutInferredTokenLimits(latest, available.map((provider) => provider.inferredTokenLimits));
-        if (trimmed) {
-          try {
-            signed.set(version, sign(trimmed));
-            withoutInferred.push(`v${version}: ${errorMessage(err)}`);
-            continue;
-          } catch (retryErr) {
-            failures.push(`v${version}: ${errorMessage(retryErr)}`);
-            continue;
-          }
-        }
-        failures.push(`v${version}: ${errorMessage(err)}`);
+        failures.push(`v${version}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
     if (signed.size === 0) throw new Error(`Invalid metadata snapshot: ${failures.join("; ")}`);
-    if (withoutInferred.length > 0) {
-      debugWarn(`[Announcer] Metadata announced without the token limits read from upstreams, to stay within its limits: ${withoutInferred.join("; ")}`);
-    }
     if (failures.length > 0) debugWarn(`[Announcer] Metadata version not served: ${failures.join("; ")}`);
     return { seq, signed };
   }
@@ -644,42 +614,4 @@ export class PeerAnnouncer {
 
     return Object.keys(normalized).length > 0 ? normalized : undefined;
   }
-}
-
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
-/** The only capability fields {@link withoutInferredTokenLimits} may drop. */
-const TOKEN_LIMIT_FIELDS: ReadonlySet<string> = new Set(['contextWindow', 'maxOutputTokens']);
-
-/**
- * `latest` without the token limits each provider read from its upstream
- * (`inferred`, by position in `latest.providers`): every configured capability
- * and every reasoning field stays, and a service whose capabilities were only
- * those limits loses its entry. Null when there is nothing to drop.
- */
-function withoutInferredTokenLimits(
-  latest: PeerMetadata,
-  inferred: ReadonlyArray<InferredTokenLimits | undefined>,
-): PeerMetadata | null {
-  let dropped = false;
-  const providers = latest.providers.map((announcement, index) => {
-    const limits = inferred[index];
-    const capabilities = announcement.serviceCapabilities;
-    if (!limits || !capabilities) return announcement;
-    // Without a prototype, so a service named `__proto__` stays an own entry.
-    const kept: Record<string, ServiceCapabilities> = serviceMap();
-    for (const [service, caps] of Object.entries(capabilities)) {
-      const named: ReadonlyArray<string> = Object.hasOwn(limits, service) ? limits[service] ?? [] : [];
-      // Only token limits, whatever an untyped caller names.
-      const fields = named.filter((field) => TOKEN_LIMIT_FIELDS.has(field));
-      const rest = Object.fromEntries(Object.entries(caps).filter(([field]) => !fields.includes(field))) as ServiceCapabilities;
-      if (Object.keys(rest).length !== Object.keys(caps).length) dropped = true;
-      if (Object.keys(rest).length > 0) kept[service] = rest;
-    }
-    const { serviceCapabilities: _dropped, ...others } = announcement;
-    return Object.keys(kept).length > 0 ? { ...others, serviceCapabilities: kept } : others;
-  });
-  return dropped ? { ...latest, providers } : null;
 }

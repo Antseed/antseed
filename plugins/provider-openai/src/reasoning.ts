@@ -4,11 +4,10 @@ import {
   fetchUpstreamJson,
   fillReasoningCapabilities,
   fillTokenLimitCapabilities,
+  firstTokenCount,
   indexOpenAiModels,
   namesReasoningLevel,
   OPENAI_LISTING_PROTOCOLS,
-  servicesAwaitingReasoning,
-  servicesAwaitingTokenLimits,
   TOKEN_LIMIT_PROTOCOLS,
   type UpstreamReasoning,
   type UpstreamTokenLimits,
@@ -42,21 +41,14 @@ export function modelEntryReasoning(entry: unknown): UpstreamReasoning | null {
 
 /**
  * Token limits of one entry of Venice's `/models` listing: the window from
- * `model_spec.availableContextTokens`, else the top-level `context_length` that
- * mirrors it, and the output cap from `model_spec.maxCompletionTokens` (the upper
- * bound Venice documents for `max_completion_tokens`). Venice lists that one cap
- * for the model, so it holds for every text format a service offers. Null for an
- * entry that is not an object.
+ * `model_spec.availableContextTokens`, else the top-level `context_length`, and the
+ * output cap from `model_spec.maxCompletionTokens`. Null for an entry that is not an object.
  */
 export function veniceModelTokenLimits(entry: unknown): UpstreamTokenLimits | null {
   const model = asJsonObject(entry);
   if (!model) return null;
   const spec = asJsonObject(model.model_spec);
-  const available = spec?.availableContextTokens;
-  return {
-    contextWindow: available !== undefined && available !== null ? available : model.context_length,
-    maxOutputTokens: spec?.maxCompletionTokens,
-  };
+  return { contextWindow: firstTokenCount(spec?.availableContextTokens, model.context_length), maxOutputTokens: spec?.maxCompletionTokens };
 }
 
 /**
@@ -128,59 +120,36 @@ export function describedProtocols(pathRewrite: Record<string, string> | undefin
     : !Object.hasOwn(bodyInject, 'reasoning_effort') && !disablesVeniceThinking));
 }
 
-/** The request path each text format is sent to before any rewrite, and its last segments, which sit next to `/models`. */
+/** Each text format's request path before any rewrite, and its last segments, which sit next to `/models`. */
 const TEXT_ENDPOINTS: Partial<Record<ServiceApiProtocol, { path: string; suffix: string }>> = {
   'openai-chat-completions': { path: '/v1/chat/completions', suffix: '/chat/completions' },
   'openai-responses': { path: '/v1/responses', suffix: '/responses' },
   'anthropic-messages': { path: '/v1/messages', suffix: '/messages' },
 };
 
-/**
- * Whether the relay sends `protocol`'s requests next to `listing`, so to the
- * deployment the listing describes: its path (rewritten, or as the buyer sent it)
- * is the listing's prefix plus the format's endpoint (`/v3/models` with
- * `/v3/chat/completions` or `/v3/responses`), and no rewrite is keyed on the path
- * with a query. A rewrite that is not a string is ignored, as
- * {@link modelsListingPath} ignores it.
- */
+/** Whether the relay sends `protocol` next to `listing` (`/v3/responses` with `/v3/models`), so to the deployment it describes. */
 function servedNextToListing(pathRewrite: Record<string, string> | undefined, listing: string, protocol: ServiceApiProtocol): boolean {
   const endpoint = TEXT_ENDPOINTS[protocol];
   if (!endpoint || !listing.endsWith('/models')) return false;
-  // The relay matches a rewrite on the path with its query, so requests to the endpoint with that query may go elsewhere.
-  if (Object.keys(pathRewrite ?? {}).some((key) => key.startsWith(`${endpoint.path}?`))) return false;
   const rewritten: unknown = pathRewrite?.[endpoint.path];
   const path = typeof rewritten === 'string' ? rewritten : endpoint.path;
   return path === `${listing.slice(0, -'/models'.length)}${endpoint.suffix}`;
 }
 
 /**
- * The text formats whose token limits the listing describes: those the relay
- * sends to the deployment the listing describes ({@link servedNextToListing}).
- * One listing speaks for a service only when every format it offers is among
- * these: an endpoint rewritten to another prefix (Chat Completions at
- * `/v3/chat/completions`, Responses at `/beta/responses`) may be another
- * deployment, with a smaller window or output cap. None without a listing.
+ * The text formats whose token limits the listing describes. A format rewritten to
+ * another prefix may reach another deployment, with a smaller window. None without
+ * a listing, or when the body injection replaces the model.
  */
-export function tokenLimitProtocols(pathRewrite: Record<string, string> | undefined): ServiceApiProtocol[] {
+export function tokenLimitProtocols(pathRewrite: Record<string, string> | undefined, bodyInject: Record<string, unknown>): ServiceApiProtocol[] {
   const listing = modelsListingPath(pathRewrite);
-  if (listing === null) return [];
+  if (listing === null || Object.hasOwn(bodyInject, 'model')) return [];
   return TOKEN_LIMIT_PROTOCOLS.filter((protocol) => servedNextToListing(pathRewrite, listing, protocol));
 }
 
-/** The request fields each format caps its answer with, which the relay's body injection would overwrite. */
-const OUTPUT_CAP_FIELDS: Partial<Record<ServiceApiProtocol, readonly string[]>> = {
-  'openai-chat-completions': ['max_completion_tokens', 'max_tokens'],
-  'openai-responses': ['max_output_tokens'],
-  'anthropic-messages': ['max_tokens'],
-};
-
-/**
- * Whether the body injection sets the output cap of any format the service offers.
- * The relay then overwrites the buyer's cap with the seller's, so the model's own
- * output cap is not what the service's requests get, and is not announced.
- */
-export function injectsOutputCap(protocols: readonly ServiceApiProtocol[] | undefined, bodyInject: Record<string, unknown>): boolean {
-  return (protocols ?? []).some((protocol) => (OUTPUT_CAP_FIELDS[protocol] ?? []).some((field) => Object.hasOwn(bodyInject, field)));
+/** Whether the body injection sets an output cap, which replaces the buyer's, so the model's own is not announced. */
+export function injectsOutputCap(bodyInject: Record<string, unknown>): boolean {
+  return ['max_completion_tokens', 'max_tokens', 'max_output_tokens'].some((field) => Object.hasOwn(bodyInject, field));
 }
 
 /** The fixed label the log names for the listing, whatever path it was read from. */
@@ -196,11 +165,8 @@ export interface UpstreamListingFill {
   reasoningServices: string[];
   /** Services whose token limits the listing may fill. */
   tokenLimitServices: string[];
-  /** How this upstream's listing states a model's token limits, for a service offering `protocols`. */
-  tokenLimitsOf: (entry: unknown, protocols: readonly ServiceApiProtocol[]) => UpstreamTokenLimits | null;
-  /** Whether the service's requests get an output cap the seller injects, so only its window is filled. */
-  injectsOutputCap: (service: string) => boolean;
-  serviceApiProtocols: Record<string, ServiceApiProtocol[]> | undefined;
+  /** How this upstream's listing states a model's token limits. */
+  tokenLimitsOf: (entry: unknown) => UpstreamTokenLimits | null;
   serviceCapabilities: Record<string, ServiceCapabilities>;
   upstreamModelOf: (service: string) => string;
 }
@@ -213,12 +179,9 @@ export interface UpstreamListingFill {
  * and makes no request when the listing's path would leave the base URL's origin.
  */
 export async function announceUpstreamCapabilities(fill: UpstreamListingFill, fetchImpl: typeof fetch = fetch): Promise<void> {
-  const { baseUrl, pathRewrite, serviceApiProtocols, serviceCapabilities, upstreamModelOf } = fill;
-  const awaitingReasoning = servicesAwaitingReasoning(fill.reasoningServices, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
-  const awaitingLimits = servicesAwaitingTokenLimits(fill.tokenLimitServices, serviceApiProtocols, serviceCapabilities, tokenLimitProtocols(pathRewrite));
-  if (awaitingReasoning.length === 0 && awaitingLimits.length === 0) return;
-  // Without a listing the plugin offers no service to fill, so it sets no fill.
-  const path = modelsListingPath(pathRewrite);
+  const { baseUrl, serviceCapabilities, upstreamModelOf } = fill;
+  // Without a listing neither effort lists nor limits are described, so the plugin sets no fill.
+  const path = modelsListingPath(fill.pathRewrite);
   if (path === null) return;
   const url = modelsListingUrl(baseUrl, path);
   if (url === null) {
@@ -231,13 +194,10 @@ export async function announceUpstreamCapabilities(fill: UpstreamListingFill, fe
     return;
   }
   const byId = indexOpenAiModels(listing);
-  for (const service of awaitingReasoning) {
+  for (const service of fill.reasoningServices) {
     fillReasoningCapabilities(serviceCapabilities, service, modelEntryReasoning(byId.get(upstreamModelOf(service))));
   }
-  for (const service of awaitingLimits) {
-    // Every service awaiting limits has its own protocol list (`servicesAwaitingTokenLimits`).
-    const protocols = serviceApiProtocols && Object.hasOwn(serviceApiProtocols, service) ? serviceApiProtocols[service] ?? [] : [];
-    const limits = fill.tokenLimitsOf(byId.get(upstreamModelOf(service)), protocols);
-    fillTokenLimitCapabilities(serviceCapabilities, service, limits && fill.injectsOutputCap(service) ? { contextWindow: limits.contextWindow } : limits);
+  for (const service of fill.tokenLimitServices) {
+    fillTokenLimitCapabilities(serviceCapabilities, service, fill.tokenLimitsOf(byId.get(upstreamModelOf(service))));
   }
 }

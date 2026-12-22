@@ -20,40 +20,6 @@ describe('colony pool configuration', () => {
       .toThrow('COLONY_POOL_ALLOW_FREE must be true or false (or 1 or 0), not "yes"');
   });
 
-  it('prices an unpriced constructor service at the paid defaults, beside a priced service', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'colony-constructor-'));
-    try {
-      // No COLONY_POOL_ALLOW_FREE: constructor is paid by the defaults, so the pool starts.
-      const provider = plugin.createProvider({
-        ...base,
-        ANTSEED_ALLOWED_SERVICES: 'constructor,llama',
-        ANTSEED_DATA_DIR: dir,
-        ANTSEED_INPUT_USD_PER_MILLION: '3',
-        ANTSEED_OUTPUT_USD_PER_MILLION: '15',
-        ANTSEED_SERVICE_PRICING_JSON: JSON.stringify({ llama: { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1 } }),
-      });
-      const welcomePrices = (provider as unknown as { pool: { opts: { prices: Record<string, unknown> } } }).pool.opts.prices;
-      expect(Object.entries(welcomePrices)).toEqual([
-        ['constructor', { inputUsdPerMillion: 3, outputUsdPerMillion: 15 }],
-        ['llama', { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1 }],
-      ]);
-      // A zero-channel (free) request for it is refused as a paid service's.
-      const envelope = (channel: string) => ({ recipients: [{ worker: `0x${'bb'.repeat(20)}` }], buyer: `0x${'cc'.repeat(20)}`, sig: '0x00', channel });
-      const request = (channel: string) => ({
-        requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' },
-        body: new TextEncoder().encode(JSON.stringify({ model: 'constructor', antseed_e2e: envelope(channel) })),
-      });
-      const free = await provider.handleRequest(request(`0x${'00'.repeat(32)}`));
-      expect(free.statusCode).toBe(428);
-      expect(JSON.parse(new TextDecoder().decode(free.body)).error.message).toMatch(/bound to its payment channel/);
-      // A channel-bound request passes the binding check (and fails later, with no worker to serve it).
-      const paid = await provider.handleRequest(request(`0x${'11'.repeat(32)}`));
-      expect(JSON.parse(new TextDecoder().decode(paid.body)).error?.code).not.toBe('channel_binding_required');
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   it('serves free services, alone or next to paid ones, with COLONY_POOL_ALLOW_FREE', () => {
     const dir = mkdtempSync(join(tmpdir(), 'colony-free-'));
     try {

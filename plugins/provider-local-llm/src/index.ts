@@ -1,5 +1,5 @@
 import type { AntseedProviderPlugin, Provider, ServiceApiProtocol } from '@antseed/node';
-import { BaseProvider, OPENAI_LISTING_PROTOCOLS, StaticTokenProvider, isOpenRouterUrl, parseServiceAliasMap, parseServiceCapabilitiesJson, parseServicePricingJson, servicesAwaitingReasoning, servicesAwaitingTokenLimits, upstreamModelOf } from '@antseed/provider-core';
+import { BaseProvider, OPENAI_LISTING_PROTOCOLS, StaticTokenProvider, parseServiceAliasMap, parseServiceCapabilitiesJson, parseServicePricingJson, servicesAwaitingReasoning, servicesAwaitingTokenLimits, upstreamModelOf } from '@antseed/provider-core';
 import { announceLocalReasoning } from './reasoning.js';
 
 function parseNonNegativeNumber(raw: string | undefined, key: string, fallback: number): number {
@@ -62,9 +62,8 @@ const plugin: AntseedProviderPlugin = {
     const serviceApiProtocols = buildServiceApiProtocols(allowedServices, 'openai-chat-completions');
     const serviceRewriteMap = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
-    // Nothing is read from an OpenRouter base URL (see `announceLocalReasoning`).
-    const fills = !isOpenRouterUrl(baseUrl) && (servicesAwaitingReasoning(allowedServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS).length > 0
-      || servicesAwaitingTokenLimits(allowedServices, serviceApiProtocols, configuredCapabilities).length > 0);
+    const fills = servicesAwaitingReasoning(allowedServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS).length > 0
+      || servicesAwaitingTokenLimits(allowedServices, serviceApiProtocols, configuredCapabilities).length > 0;
     // Filled in place by `fillCapabilities`, so the provider holds the object even when the seller configured none.
     const serviceCapabilities = configuredCapabilities ?? (fills ? {} : undefined);
 

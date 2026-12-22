@@ -1,7 +1,6 @@
 import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import { validateServiceCapabilityFields } from '@antseed/node';
 import { readBounded } from './bounded-read.js';
-import { setOwnEntry } from './service-alias.js';
 
 /**
  * The API formats whose request carries a reasoning effort the list describes:
@@ -74,8 +73,8 @@ export function fillReasoningCapabilities(
   if (configured.reasoning === undefined && upstream.reasons === true) next.reasoning = true;
   // The announce path's own rule (label pattern, count, duplicates), so a filled list always announces.
   if (validateServiceCapabilityFields(next).length > 0) return false;
-  // An own entry, so a service named `__proto__` is an entry and not the map's prototype.
-  setOwnEntry(serviceCapabilities, service, next);
+  // Defined, not assigned, so a service named `__proto__` is an entry and not the map's prototype.
+  Object.defineProperty(serviceCapabilities, service, { value: next, writable: true, enumerable: true, configurable: true });
   return true;
 }
 

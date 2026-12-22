@@ -58,13 +58,13 @@ import { dropDisabledServices, pricedSellerServices, resolveEffectiveSellerConfi
 import { ensureDerivedIdentityDisplayName } from '../../../config/identity-display-name.js'
 import { sellerCachedPriceProblems } from '../../../config/validation.js'
 import { ALIAS_MAP_KEY, inlineServiceAliases, inlineUnitPricing } from '../../../config/seller-start.js'
-import { setOwnEntry, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core'
+import { UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core'
 import { AntAgentProvider, loadAntAgent, type AntAgentDefinition } from '@antseed/ant-agent'
 import { WORKER_E2E_CAPABILITY } from '@antseed/node/worker-e2e'
 import { resolvePluginPackage } from '../../../plugins/registry.js'
 import { startupReachabilityWarning } from './reachability.js'
 import { fillProviders, initializeProvider } from './provider-init.js'
-import { inferredTokenLimits, restoreDivergedCapabilities } from './same-name-capabilities.js'
+import { restoreDivergedCapabilities } from './same-name-capabilities.js'
 import { redact, redactUrlsIn, sharedChainProvider } from '../../../proxy/chain-rpc.js'
 import { rpcUsage, withRpcSource } from '../../../proxy/rpc-sources.js'
 import { DEFAULT_LOW_BALANCE_USD, SellerAlerts, type SellerAlertsOptions } from '../../../seller-alerts/alerts.js'
@@ -464,19 +464,18 @@ export function buildSellerPluginRuntimeEnv(
   const serviceCapabilities: Record<string, unknown> = {}
   const serviceUnitBillingModels = inlineUnitPricing(providerCfg.services)
   const serviceExtraProtocols: Record<string, unknown> = {}
-  // Own entries, so a service named `__proto__` reaches the plugin instead of becoming a map's prototype.
   for (const [serviceId, serviceCfg] of Object.entries(providerCfg.services)) {
     if (serviceCfg.pricing) {
-      setOwnEntry(servicePricing, serviceId, serviceCfg.pricing)
+      servicePricing[serviceId] = serviceCfg.pricing
     }
     if (serviceCfg.imageEditModel) {
-      setOwnEntry(serviceImageEditModelMap, serviceId, serviceCfg.imageEditModel)
+      serviceImageEditModelMap[serviceId] = serviceCfg.imageEditModel
     }
     if (serviceCfg.capabilities) {
-      setOwnEntry(serviceCapabilities, serviceId, serviceCfg.capabilities)
+      serviceCapabilities[serviceId] = serviceCfg.capabilities
     }
     if (serviceCfg.extraProtocols !== undefined) {
-      setOwnEntry(serviceExtraProtocols, serviceId, serviceCfg.extraProtocols)
+      serviceExtraProtocols[serviceId] = serviceCfg.extraProtocols
     }
   }
   if (Object.keys(servicePricing).length > 0) {
@@ -819,8 +818,6 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       // Same-name providers whose upstreams filled a shared service differently announce what the config sets.
       for (const warning of restoreDivergedCapabilities(filled)) console.log(chalk.yellow(`  ${warning}`))
       const providers = filled.map(({ provider }) => provider)
-      // The token limits read from upstreams, which the node leaves out of a metadata version too large with them.
-      const providerInferredTokenLimits = filled.map(inferredTokenLimits)
 
       const bootstrapNodes = config.network.bootstrapNodes.length > 0
         ? toBootstrapConfig(parseBootstrapList(config.network.bootstrapNodes))
@@ -931,7 +928,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           const categoriesByService: Record<string, string[]> = {}
           for (const [serviceId, svc] of Object.entries(configProviderCfg.services)) {
             if (svc.categories && svc.categories.length > 0) {
-              setOwnEntry(categoriesByService, serviceId, [...svc.categories])
+              categoriesByService[serviceId] = [...svc.categories]
             }
           }
           if (Object.keys(categoriesByService).length > 0) {
@@ -1198,7 +1195,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
             const agentMap: Record<string, AntAgentDefinition> = {}
             for (const [service, dir] of Object.entries(effectiveSellerConfig.agentDir)) {
               const agentDef = await loadAntAgent(resolvePath(dir))
-              setOwnEntry(agentMap, service, agentDef)
+              agentMap[service] = agentDef
               const k = agentDef.knowledge.length
               const label = service === '*' ? '(default)' : service
               console.log(chalk.dim(`  ant agent: "${agentDef.name}" → ${label} (${k} knowledge module${k !== 1 ? 's' : ''})`))
@@ -1214,8 +1211,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       for (const [index, provider] of registeredProviders.entries()) {
         // Preserve initial unavailability across optional agent wrappers.
         if (providers[index]?.healthCheckAvailable === false) provider.healthCheckAvailable = false
-        const inferred = providerInferredTokenLimits[index]
-        node.registerProvider(provider, inferred ? { inferredTokenLimits: inferred } : {})
+        node.registerProvider(provider)
       }
 
       for (const prover of loadedProvers) {

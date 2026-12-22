@@ -73,7 +73,6 @@ import { isServiceHealthFailing, preferHealthyUpstream, serviceHealthOf } from '
 import { hasJsonContentType, tryParseJsonObject } from './utils/json-codec.js';
 import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUsage, UnitBillingUsageReportV1 } from './types/billing.js';
 import { captureUnitBillingContext, computeFinalUnitBilling, estimateUnitRequestCost, isFreeUnitBillingModel, type BillingRequestFacts } from './billing/unit.js';
-import { servicePricingOf } from './billing/priced-service.js';
 import { nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestService, type NativeVideoRoute } from '@antseed/api-adapter';
 import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/resource-ownership-store.js';
 import type { ServiceApiProtocol } from './types/service-api.js';
@@ -102,7 +101,7 @@ type ProviderTokenPricing = import('./interfaces/seller-provider.js').ProviderTo
 /** A seller's services of one routing protocol. */
 function routingServices(providers: readonly Provider[], protocol: RoutingProtocol): Array<{ provider: Provider; service: string }> {
   return providers.flatMap(provider => provider.services
-    .filter(service => routingProtocolOf(ownServiceEntry(provider.serviceApiProtocols, service)) === protocol)
+    .filter(service => routingProtocolOf(provider.serviceApiProtocols?.[service]) === protocol)
     .map(service => ({ provider, service })));
 }
 
@@ -125,11 +124,6 @@ export function sameNameServiceKey(providerName: string, service: string): strin
   return `${providerName.toLowerCase()}\u0000${service}`;
 }
 
-/** A service's own entry in a per-service map, never a property every object inherits (`constructor`, `__proto__`). */
-function ownServiceEntry<T>(map: Record<string, T> | undefined, service: string): T | undefined {
-  return map && Object.hasOwn(map, service) ? map[service] : undefined;
-}
-
 /**
  * Upstreams sharing a provider name must announce a service they both list
  * with the same terms: price, API protocols, unit billing models and
@@ -142,15 +136,12 @@ export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): vo
   const terms = new Map<string, { provider: Provider; terms: string }>();
   for (const provider of providers) {
     for (const service of provider.services) {
-      // Own entries only, as in the CLI's same-name reconciliation: a service named `__proto__` or `constructor`
-      // left without an entry reads as nothing, never as a property every object inherits.
-      const protocols = ownServiceEntry(provider.serviceApiProtocols, service);
-      const video = protocols?.some(isNativeVideoProtocol) ?? false;
+      const video = provider.serviceApiProtocols?.[service]?.some(isNativeVideoProtocol) ?? false;
       const announced = canonicalJson({
-        pricing: servicePricingOf(provider.pricing, service),
-        protocols: [...(protocols ?? [])].sort(),
-        unitBilling: ownServiceEntry(provider.serviceUnitBillingModels, service) ?? null,
-        capabilities: comparableCapabilities(ownServiceEntry(provider.serviceCapabilities, service)),
+        pricing: provider.pricing.services?.[service] ?? provider.pricing.defaults,
+        protocols: [...(provider.serviceApiProtocols?.[service] ?? [])].sort(),
+        unitBilling: provider.serviceUnitBillingModels?.[service] ?? null,
+        capabilities: comparableCapabilities(provider.serviceCapabilities?.[service]),
       });
       const key = sameNameServiceKey(provider.name, service);
       const first = terms.get(key);
@@ -185,16 +176,11 @@ function comparableCapabilities(capabilities: ServiceCapabilities | undefined): 
   return efforts ? { ...capabilities, reasoningEfforts: [...efforts].sort() } : capabilities ?? null;
 }
 
-/**
- * JSON with object keys sorted, so equal values compare equal. A field set to `undefined` is left out,
- * as the announcement leaves it out: `{ contextWindow: undefined }` announces the same as `{}`.
- */
+/** JSON with object keys sorted, so equal values compare equal. */
 function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
   if (value && typeof value === 'object') {
-    const record = value as Record<string, unknown>;
-    const keys = Object.keys(record).filter((key) => record[key] !== undefined).sort();
-    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`).join(',')}}`;
   }
   return JSON.stringify(value) ?? 'null';
 }
@@ -583,7 +569,7 @@ export class SellerRequestHandler {
       const speechFacts = requestBilling?.requestFacts.kind === 'speech' ? requestBilling.requestFacts.speech : null;
       if (requestBilling && speechFacts) {
         // A buyer that asked for a voice gets that voice or an error, never another voice.
-        const refused = speechVoiceProblem(ownServiceEntry(provider.serviceCapabilities, requestBilling.context.service)?.speech, speechFacts.voice);
+        const refused = speechVoiceProblem(provider.serviceCapabilities?.[requestBilling.context.service]?.speech, speechFacts.voice);
         if (refused) {
           this._sendJsonError(mux, request.requestId, 400, 'unsupported_voice', refused);
           return;
@@ -1909,7 +1895,7 @@ export class SellerRequestHandler {
     const videoRoute = nativeVideoRoute(request);
     const providers = this._deps.providers;
     const matchesService = (provider: Provider): boolean =>
-      provider.services.includes(requestedService) && (!videoRoute || Boolean(ownServiceEntry(provider.serviceApiProtocols, requestedService)?.includes(videoRoute.protocol)));
+      provider.services.includes(requestedService) && (!videoRoute || Boolean(provider.serviceApiProtocols?.[requestedService]?.includes(videoRoute.protocol)));
 
     // Several upstreams can share a provider name (with the same terms, see
     // assertSameNameUpstreamsAgree); buyers merge their announcements with the
@@ -1935,14 +1921,20 @@ export class SellerRequestHandler {
     request: SerializedHttpRequest,
   ): ProviderTokenPricing {
     const requestedService = this._extractRequestedService(request);
-    return requestedService ? servicePricingOf(provider.pricing, requestedService) : provider.pricing.defaults;
+    if (requestedService) {
+      const servicePricing = provider.pricing.services?.[requestedService];
+      if (servicePricing) {
+        return servicePricing;
+      }
+    }
+    return provider.pricing.defaults;
   }
 
   resolveProviderUnitBillingModel(
     provider: Provider,
     context: UnitBillingContext,
   ): UnitBillingModelV1 | undefined {
-    return ownServiceEntry(provider.serviceUnitBillingModels, context.service)?.[context.serviceApiProtocol];
+    return provider.serviceUnitBillingModels?.[context.service]?.[context.serviceApiProtocol];
   }
 
   /** The name buyers see for a provider: its ID with `announceProviderIds`, else the provider's own name. */
@@ -2034,14 +2026,13 @@ export class SellerRequestHandler {
   private _captureSellerBillingContext(provider: Provider, request: SerializedHttpRequest): SellerBillingContext | null {
     const service = this._extractRequestedService(request);
     if (!service) return null;
-    const videoOptions = ownServiceEntry(provider.serviceCapabilities, service)?.video;
     return captureUnitBillingContext({
       sellerPeerId: this._deps.identity.peerId,
       provider: provider.name,
       service,
       serviceApiProtocol: this._selectSellerProtocolForService(provider, service, request),
       request,
-      ...(videoOptions ? { videoOptions } : {}),
+      ...(provider.serviceCapabilities?.[service]?.video ? { videoOptions: provider.serviceCapabilities[service]!.video } : {}),
     });
   }
 
@@ -2050,8 +2041,8 @@ export class SellerRequestHandler {
     service: string,
     request: SerializedHttpRequest,
   ): ServiceApiProtocol {
-    const protocols = ownServiceEntry(provider.serviceApiProtocols, service);
-    const billingProtocols = Object.keys(ownServiceEntry(provider.serviceUnitBillingModels, service) ?? {}) as ServiceApiProtocol[];
+    const protocols = provider.serviceApiProtocols?.[service];
+    const billingProtocols = Object.keys(provider.serviceUnitBillingModels?.[service] ?? {}) as ServiceApiProtocol[];
     const candidates = protocols ?? billingProtocols;
     const requestProtocol = detectRequestServiceApiProtocol(request);
     const selected = selectTargetProtocolForRequest(requestProtocol, candidates);

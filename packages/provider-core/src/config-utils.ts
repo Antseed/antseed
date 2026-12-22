@@ -1,6 +1,5 @@
 import type { ConfigField, Provider, ServiceApiProtocol, ServiceCapabilities, ServiceUnitBillingModelsV1, UnitBillingComponentV1, UnitBillingModelV1 } from '@antseed/node';
 import { MAX_SERVICES_PER_PROVIDER, MAX_SERVICE_NAME_LENGTH, isKnownServiceApiProtocol, validateServiceCapabilityFields, validateUnitBillingModelForProtocolV1 } from '@antseed/node';
-import { setOwnEntry } from './service-alias.js';
 
 export function parseNonNegativeNumber(raw: string | undefined, key: string, fallback: number): number {
   const parsed = raw === undefined ? fallback : Number.parseFloat(raw);
@@ -41,12 +40,11 @@ export function parseServicePricingJson(raw: string | undefined): Provider['pric
     if (cached != null && (typeof cached !== 'number' || !Number.isFinite(cached) || cached < 0)) {
       throw new Error(`Service pricing for "${service}" cachedInputUsdPerMillion must be a non-negative number`);
     }
-    // An own entry, so a service named `__proto__` keeps its price instead of becoming the map's prototype.
-    setOwnEntry(out, service, {
+    out[service] = {
       inputUsdPerMillion: input,
       outputUsdPerMillion: output,
       ...(typeof cached === 'number' ? { cachedInputUsdPerMillion: cached } : {}),
-    });
+    };
   }
 
   return Object.keys(out).length > 0 ? out : undefined;
@@ -71,7 +69,6 @@ export function parseServiceUnitBillingModelsJson(raw: string | undefined, key =
     if (!protocols || typeof protocols !== 'object' || Array.isArray(protocols)) {
       throw new Error(`${key}.${service} must be an object map of protocol -> unit billing model`);
     }
-    const byProtocol: ServiceUnitBillingModelsV1[string] = {};
     for (const [protocol, model] of Object.entries(protocols as Record<string, unknown>)) {
       if (!isKnownServiceApiProtocol(protocol)) {
         throw new Error(`${key}.${service}.${protocol} must be a known service API protocol`);
@@ -84,10 +81,11 @@ export function parseServiceUnitBillingModelsJson(raw: string | undefined, key =
       if (errors.length > 0) {
         throw new Error(`${key}.${service}.${protocol}: ${errors.join('; ')}`);
       }
-      byProtocol[protocol] = normalized;
+      out[service] = {
+        ...(out[service] ?? {}),
+        [protocol]: normalized,
+      } as ServiceUnitBillingModelsV1[string];
     }
-    // One own entry per service, so a service named `__proto__` keeps its models instead of becoming the map's prototype.
-    if (Object.keys(byProtocol).length > 0) setOwnEntry(out, service, byProtocol);
   }
 
   return Object.keys(out).length > 0 ? out : undefined;
@@ -224,7 +222,7 @@ export function parseServiceCapabilitiesJson(raw: string | undefined, key = 'ANT
       throw new Error(`${key}.${service}: ${fieldErrors.join('; ')}`);
     }
     if (Object.keys(normalized).length > 0) {
-      setOwnEntry(out, service, normalized);
+      out[service] = normalized;
     }
   }
 

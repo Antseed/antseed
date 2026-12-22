@@ -51,7 +51,7 @@ When `antseed seller start` starts the provider, it reads Anthropic's Models API
 
 ### Token limits
 
-The same read fills each service's `capabilities.contextWindow` from its model entry's `max_input_tokens` and `capabilities.maxOutputTokens` from `max_tokens`, also for a service with `reasoning: false` or a configured list. A limit the service config sets is kept, so a configured `contextWindow` can cap a model below its full window. Only positive whole numbers up to 1,000,000,000 are announced, and the two limits must fit each other: an output cap larger than the model's window or the service's (configured or read) is left out, and so is a window smaller than a configured `maxOutputTokens`.
+The same read fills each service's `capabilities.contextWindow` from its model entry's `max_input_tokens` and `capabilities.maxOutputTokens` from `max_tokens`, unless the service config sets them. An output cap larger than the model's window or the service's is left out, and so is a window smaller than a configured `maxOutputTokens`.
 
 ## How It Works
 

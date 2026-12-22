@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Provider } from '@antseed/node';
 import plugin from './index.js';
-import { injectsOutputCap, modelEntryReasoning, modelsListingPath, modelsListingUrl, tokenLimitProtocols, veniceModelTokenLimits } from './reasoning.js';
+import { modelEntryReasoning, modelsListingPath, modelsListingUrl, veniceModelTokenLimits } from './reasoning.js';
 import { VeniceImageEditProvider } from './venice-image-edit.js';
 
 // The node's own start check, which refuses same-name providers that disagree on a shared service.
@@ -590,42 +590,15 @@ describe('token limits from the upstream model listing', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('treats a format with a query-keyed rewrite as sent elsewhere, since the relay matches the path with its query', async () => {
-    const messagesWithQuery = {
-      '/v1/chat/completions': '/v3/chat/completions',
-      '/v1/messages': '/v3/messages',
-      '/v1/messages?beta=true': '/legacy/messages?beta=true',
-    };
-    expect(tokenLimitProtocols(messagesWithQuery)).toEqual(['openai-chat-completions']);
-    const chatWithQuery = { '/v1/chat/completions?api-version=1': '/v4/chat/completions?api-version=2' };
-    expect(tokenLimitProtocols(chatWithQuery)).not.toContain('openai-chat-completions');
-
-    // A service offering Chat Completions and Messages gets no limit: `?beta=true` Messages requests go to another deployment.
+  it('keeps levels and limits when a rewrite only strips a query', async () => {
     mockFetch(() => json(limitsListing));
     const provider = await startedProvider({
       ...generic,
-      ANTSEED_ALLOWED_SERVICES: 'chat,mixed',
-      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"chat":"groq-style","mixed":"groq-style"}',
-      ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"mixed":["anthropic-messages"]}',
-      OPENAI_PATH_REWRITE_JSON: JSON.stringify(messagesWithQuery),
+      ANTSEED_ALLOWED_SERVICES: 'reasoner-c',
+      ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"reasoner-c":["openai-responses"]}',
+      OPENAI_PATH_REWRITE_JSON: '{"/v1/responses?compat=1":"/v1/responses"}',
     });
-    expect(provider.serviceCapabilities).toEqual({ chat: { contextWindow: 131072, maxOutputTokens: 32768 } });
-  });
-
-  it('gives a service offering Chat Completions and Responses the smaller of the output caps the listing gives each', async () => {
-    mockFetch(() => json({ data: [{ id: 'two-caps', context_length: 131072, max_completion_tokens: 16384, max_output_tokens: 4096 }] }));
-    const provider = await startedProvider({
-      ...generic,
-      ANTSEED_ALLOWED_SERVICES: 'chat,both,configured',
-      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"chat":"two-caps","both":"two-caps","configured":"two-caps"}',
-      ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"both":["openai-responses"],"configured":["openai-responses"]}',
-      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"configured":{"maxOutputTokens":8192}}',
-    });
-    expect(provider.serviceCapabilities).toEqual({
-      chat: { contextWindow: 131072, maxOutputTokens: 16384 },
-      both: { contextWindow: 131072, maxOutputTokens: 4096 },
-      configured: { contextWindow: 131072, maxOutputTokens: 8192 },
-    });
+    expect(provider.serviceCapabilities?.['reasoner-c']).toEqual({ reasoning: true, reasoningEfforts: ['low', 'high'], contextWindow: 200000, maxOutputTokens: 64000 });
   });
 
   it('does not read the OpenRouter catalogue, whose window is the largest across its hosts', async () => {
@@ -638,97 +611,21 @@ describe('token limits from the upstream model listing', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('fills only the window of a service whose format gets an injected output cap', async () => {
+  it('fills only the window when the body injection sets an output cap', async () => {
     mockFetch(() => json(limitsListing));
-    const start = (inject: Record<string, unknown>) => startedProvider({
-      ...generic,
-      ANTSEED_ALLOWED_SERVICES: 'chat,mixed,own',
-      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"chat":"reasoner-c","mixed":"reasoner-c","own":"reasoner-c"}',
-      ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"mixed":["openai-responses"],"own":["openai-responses"]}',
-      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"chat":{"reasoning":false},"mixed":{"reasoning":false},"own":{"reasoning":false,"maxOutputTokens":512}}',
-      OPENAI_BODY_INJECT_JSON: JSON.stringify(inject),
-    });
-    const both = { reasoning: false, contextWindow: 200000, maxOutputTokens: 64000 };
-    const windowOnly = { reasoning: false, contextWindow: 200000 };
-    const own = { reasoning: false, maxOutputTokens: 512, contextWindow: 200000 };
-    // Responses' cap: only the service that also offers Responses loses the model's own output cap.
-    expect((await start({ max_output_tokens: 512 })).serviceCapabilities).toEqual({ chat: both, mixed: windowOnly, own });
-    // Chat Completions' caps reach both services, since both offer Chat Completions.
-    for (const inject of [{ max_completion_tokens: 512 }, { max_tokens: 512 }]) {
-      expect((await start(inject)).serviceCapabilities, JSON.stringify(inject)).toEqual({ chat: windowOnly, mixed: windowOnly, own });
-    }
-    expect(injectsOutputCap(['anthropic-messages'], { max_tokens: 1 })).toBe(true);
-    expect(injectsOutputCap(['anthropic-messages'], { max_completion_tokens: 1 })).toBe(false);
-    expect(injectsOutputCap(['openai-chat-completions'], { max_output_tokens: 1 })).toBe(false);
-    expect(injectsOutputCap(undefined, { max_tokens: 1 })).toBe(false);
-  });
-
-  it('reads nothing for a service whose only missing limit is an output cap the injection sets', async () => {
-    const fetchMock = mockFetch(() => json(limitsListing));
-    const provider = await startedProvider({
-      ...generic,
-      ANTSEED_ALLOWED_SERVICES: 'reasoner-c',
-      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"reasoner-c":{"contextWindow":100000,"reasoning":false}}',
-      OPENAI_BODY_INJECT_JSON: '{"max_tokens":512}',
-    });
-    expect(provider.fillCapabilities).toBeUndefined();
-    expect(fetchMock).not.toHaveBeenCalled();
-    expect(provider.serviceCapabilities?.['reasoner-c']).toEqual({ contextWindow: 100000, reasoning: false });
-  });
-
-  it('fills no limit for a fallback service named __proto__, alone or beside another', async () => {
-    mockFetch(() => json({ data: [{ id: '__proto__', context_length: 8192 }, { id: 'other', context_length: 8192 }, { id: 'primary', context_length: 8192 }] }));
-    for (const services of [['__proto__'], ['__proto__', 'other']]) {
+    for (const field of ['max_completion_tokens', 'max_tokens', 'max_output_tokens']) {
       const provider = await startedProvider({
         ...generic,
-        ANTSEED_ALLOWED_SERVICES: '__proto__,other,primary',
-        ANTSEED_FALLBACK_UPSTREAMS_JSON: JSON.stringify([{ baseUrl: 'https://backup.example', services }]),
+        ANTSEED_ALLOWED_SERVICES: 'model,own',
+        ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"model":"reasoner-c","own":"reasoner-c"}',
+        ANTSEED_SERVICE_CAPABILITIES_JSON: '{"model":{"reasoning":false},"own":{"reasoning":false,"maxOutputTokens":512}}',
+        OPENAI_BODY_INJECT_JSON: JSON.stringify({ [field]: 512 }),
       });
-      const caps = provider.serviceCapabilities ?? {};
-      expect(Object.hasOwn(caps, '__proto__'), services.join()).toBe(false);
-      expect(caps.primary, services.join()).toEqual({ contextWindow: 8192 });
-      expect(Object.hasOwn(caps, 'other'), services.join()).toBe(services.length === 1);
+      expect(provider.serviceCapabilities, field).toEqual({
+        model: { reasoning: false, contextWindow: 200000 },
+        own: { reasoning: false, maxOutputTokens: 512, contextWindow: 200000 },
+      });
     }
-  });
-
-  it('reads nothing at all on an OpenRouter base URL with Venice flavor, for text and speech services', async () => {
-    const fetchMock = mockFetch(() => json(limitsListing));
-    const provider = await plugin.createProvider({
-      OPENAI_API_KEY: 'sk-test-key',
-      OPENAI_BASE_URL: 'https://openrouter.ai/api',
-      OPENAI_PROVIDER_FLAVOR: 'venice',
-      ANTSEED_ALLOWED_SERVICES: 'groq-style,tts-1',
-    });
-    expect(provider.serviceApiProtocols?.['tts-1']).toEqual(['openai-audio-speech']);
-    await provider.init?.();
-    await provider.fillCapabilities?.();
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it('reads no catalogue on an OpenRouter base URL, whatever the flavor', async () => {
-    const fetchMock = mockFetch(() => json(limitsListing));
-    for (const flavor of ['venice', 'generic']) {
-      const provider = await startedProvider({ OPENAI_BASE_URL: 'https://openrouter.ai/api', OPENAI_PROVIDER_FLAVOR: flavor, ANTSEED_ALLOWED_SERVICES: 'groq-style' });
-      expect(provider.fillCapabilities, flavor).toBeUndefined();
-      expect(provider.serviceCapabilities, flavor).toBeUndefined();
-    }
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it('classifies and fills services named __proto__ and constructor by their own entries', async () => {
-    mockFetch(() => json({ data: [{ id: 'model-p', context_length: 8192 }, { id: 'constructor', context_length: 4096 }] }));
-    const provider = await startedProvider({
-      ...generic,
-      ANTSEED_ALLOWED_SERVICES: '__proto__,constructor,other',
-      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"__proto__":"model-p","other":"model-o"}',
-      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"__proto__":{"maxOutputTokens":1024}}',
-    });
-    expect(Object.hasOwn(provider.serviceApiProtocols ?? {}, '__proto__')).toBe(true);
-    expect(provider.serviceApiProtocols?.constructor).toEqual(['openai-chat-completions']);
-    const caps = provider.serviceCapabilities!;
-    expect(Object.getPrototypeOf(caps)).toBe(Object.prototype);
-    expect(Object.hasOwn(caps, '__proto__') && caps['__proto__']).toEqual({ maxOutputTokens: 1024, contextWindow: 8192 });
-    expect(caps.constructor).toEqual({ contextWindow: 4096 });
   });
 
   it('fills no limit for image or speech services', async () => {

@@ -4,7 +4,7 @@
  * (`validation.ts`) answers only whether the config itself is valid.
  */
 import { MAX_SERVICE_NAME_LENGTH, type ServiceUnitBillingModelsV1 } from '@antseed/node';
-import { isSecureVideoBaseUrl, normalizeServiceModelMap, parseServiceAliasMap, parseServiceUnitBillingModelsJson, serviceAliasGroups, serviceAliasKey, setOwnEntry, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core';
+import { isSecureVideoBaseUrl, normalizeServiceModelMap, parseServiceAliasMap, parseServiceUnitBillingModelsJson, serviceAliasGroups, serviceAliasKey, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core';
 import { knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl, upstreamModelFormat, videoProviderName } from '../plugins/registry.js';
 import type { SellerProviderConfig, SellerServiceConfig } from './types.js';
 
@@ -58,9 +58,7 @@ export function unpricedServices(providers: Record<string, SellerProviderConfig>
     const pricing = startingUnitPricing(enabled, envPricing);
     if (!pricing) continue;
     for (const service of Object.keys(enabled)) {
-      // The service's own entry only, so `constructor` is never priced by a property every object inherits.
-      const own = Object.hasOwn(pricing, service) ? pricing[service] : undefined;
-      if (!own?.[protocol]) unpriced.push({ provider, service, protocol });
+      if (!pricing[service]?.[protocol]) unpriced.push({ provider, service, protocol });
     }
   }
   return unpriced;
@@ -70,8 +68,7 @@ export function unpricedServices(providers: Record<string, SellerProviderConfig>
 export function inlineUnitPricing(services: Record<string, SellerServiceConfig> | undefined): Record<string, NonNullable<SellerServiceConfig['unitBillingModels']>> {
   const pricing: Record<string, NonNullable<SellerServiceConfig['unitBillingModels']>> = {};
   for (const [serviceId, service] of Object.entries(services ?? {})) {
-    // An own entry, so a service named `__proto__` keeps its unit price instead of becoming the map's prototype.
-    if (service.unitBillingModels) setOwnEntry(pricing, serviceId, service.unitBillingModels);
+    if (service.unitBillingModels) pricing[serviceId] = service.unitBillingModels;
   }
   return pricing;
 }
@@ -97,7 +94,7 @@ export function inlineServiceAliases(services: Record<string, SellerServiceConfi
   const aliases: Record<string, string> = {};
   for (const [serviceId, service] of Object.entries(services ?? {})) {
     const model = service.upstreamModel?.trim();
-    if (model && model !== serviceId) setOwnEntry(aliases, serviceId, model);
+    if (model && model !== serviceId) aliases[serviceId] = model;
   }
   return aliases;
 }

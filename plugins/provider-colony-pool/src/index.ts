@@ -10,7 +10,6 @@ import {
   parseServicePricingJson,
 } from '@antseed/provider-core';
 import { isChargeablePrice } from '@antseed/node/worker-e2e';
-import { servicePriceOf } from './service-price.js';
 import { WorkerLedger } from './ledger.js';
 import { NanoMdmAttestor, parseDeviceBindings } from './mdm.js';
 import { parseModelPins } from './model-pins.js';
@@ -120,7 +119,7 @@ const plugin: AntseedProviderPlugin = {
     };
     // Workers are paid from what buyers pay: a free service pays them nothing, so it is the operator's explicit choice.
     const allowFree = parseBooleanSetting(config['COLONY_POOL_ALLOW_FREE'], 'COLONY_POOL_ALLOW_FREE', false);
-    const free = catalog.filter((service) => !isChargeablePrice(servicePriceOf(pricing, service)));
+    const free = catalog.filter((service) => !isChargeablePrice(pricing.services?.[service] ?? pricing.defaults));
     if (free.length > 0 && !allowFree) {
       throw new Error(`A colony pool sells ${free.join(', ')} for free only with COLONY_POOL_ALLOW_FREE=true; otherwise set ANTSEED_INPUT_USD_PER_MILLION and ANTSEED_OUTPUT_USD_PER_MILLION, or ANTSEED_SERVICE_PRICING_JSON`);
     }
@@ -185,7 +184,7 @@ const plugin: AntseedProviderPlugin = {
       seller: seller.toLowerCase(),
       catalog,
       prices: Object.fromEntries(catalog.map((service) => {
-        const { inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion } = servicePriceOf(pricing, service);
+        const { inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion } = pricing.services?.[service] ?? pricing.defaults;
         return [service, { inputUsdPerMillion, outputUsdPerMillion, ...(cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion } : {}) }];
       })),
       workerShareBps,

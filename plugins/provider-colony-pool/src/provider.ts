@@ -24,7 +24,6 @@ import type { WorkerLedger } from './ledger.js';
 import { NoWorkerAvailableError, RequestTooLargeError, WorkerBusyError, WorkerReassignError, WorkerUnavailableError, type AssignPolicy, type ColonyPool, type DeliveryDecision } from './pool.js';
 import { MAX_BUFFERED_RESPONSE_BYTES } from './protocol.js';
 import { DEFAULT_PROTOCOL_FEE_BPS } from './share.js';
-import { servicePriceOf } from './service-price.js';
 
 export { MAX_BUFFERED_RESPONSE_BYTES };
 
@@ -319,7 +318,7 @@ export class ColonyPoolProvider implements Provider {
     // Workers serve only a buyer's signed request (an unbound one would be a check of the pool's own): bound to
     // its channel for a paid service, to the zero channel for a free one, which pays its workers nothing.
     const binding = bindingOf(body);
-    const free = !isChargeablePrice(servicePriceOf(this.pricing, service));
+    const free = !isChargeablePrice(this.pricing.services?.[service] ?? this.pricing.defaults);
     if (binding !== (free ? 'free' : 'paid')) {
       return Promise.resolve(errorResponse(
         req.requestId,

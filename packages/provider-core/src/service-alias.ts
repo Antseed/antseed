@@ -35,18 +35,10 @@ export function normalizeServiceModelMap(
     if (typeof modelRaw !== 'string' || !modelRaw.trim()) {
       throw new Error(`${key} entry "${serviceRaw}" must map to a non-empty string`);
     }
-    setOwnEntry(out, service, modelRaw.trim());
+    out[service] = modelRaw.trim();
   }
 
   return Object.keys(out).length > 0 ? out : undefined;
-}
-
-/**
- * Set `map[key]` as the map's own entry. Assigning would make a key such as
- * `__proto__` the map's prototype instead, and lose it.
- */
-export function setOwnEntry<T>(map: Record<string, T>, key: string, value: T): void {
-  Object.defineProperty(map, key, { value, writable: true, enumerable: true, configurable: true });
 }
 
 /** A service's key in an alias map, as `normalizeServiceModelMap` writes it. */

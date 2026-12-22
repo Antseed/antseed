@@ -12,7 +12,7 @@ import { loadOrCreateIdentity } from "./p2p/identity.js";
 import type { PeerId } from "./types/peer.js";
 import type { PeerInfo, PeerVerificationResults } from "./types/peer.js";
 import { peerIdToAddress } from "./types/peer.js";
-import { isPricedProviderService, servicePricingOf } from "./billing/priced-service.js";
+import { isPricedProviderService } from "./billing/priced-service.js";
 import type {
   SerializedHttpRequest,
   SerializedHttpResponse,
@@ -40,7 +40,6 @@ import {
   PeerAnnouncer,
   builtinPeerCapabilities,
   type AnnouncerConfig,
-  type InferredTokenLimits,
   type SellerContractConfig,
 } from "./discovery/announcer.js";
 import type { PeerVerifications, ServiceHealth } from "./discovery/peer-metadata.js";
@@ -650,8 +649,6 @@ export class AntseedNode extends EventEmitter {
   private _dht: DHTNode | null = null;
   private _connectionManager: ConnectionManager | null = null;
   private _providers: Provider[] = [];
-  /** Per provider, the token limits the host read from its upstream (`registerProvider`). */
-  private readonly _inferredTokenLimits = new Map<Provider, InferredTokenLimits>();
   /** stop() stopped the registered providers: what their init() opened is released, and only their host can init them again. */
   private _providersStopped = false;
   private _provers: Prover[] = [];
@@ -786,15 +783,8 @@ export class AntseedNode extends EventEmitter {
     return this._identity;
   }
 
-  /**
-   * Serve `provider`. `inferredTokenLimits` names the token limits in its
-   * `serviceCapabilities` that the host read from the upstream rather than the
-   * seller's config; they are left out of a metadata version that does not fit
-   * its limits with them, instead of that version not being announced.
-   */
-  registerProvider(provider: Provider, options: { inferredTokenLimits?: InferredTokenLimits } = {}): void {
+  registerProvider(provider: Provider): void {
     this._providers.push(provider);
-    if (options.inferredTokenLimits) this._inferredTokenLimits.set(provider, options.inferredTokenLimits);
   }
 
   /**
@@ -2545,7 +2535,6 @@ export class AntseedNode extends EventEmitter {
           ...(serviceApiProtocols ? { serviceApiProtocols: { ...serviceApiProtocols } } : {}),
           ...(p.serviceUnitBillingModels ? { serviceUnitBillingModels: { ...p.serviceUnitBillingModels } } : {}),
           ...(p.serviceCapabilities ? { serviceCapabilities: { ...p.serviceCapabilities } } : {}),
-          ...(this._inferredTokenLimits.has(p) ? { inferredTokenLimits: this._inferredTokenLimits.get(p)! } : {}),
           // Read live: the model health checker updates it between refreshes.
           serviceHealth: () => announcedServiceHealth(p),
           servicePerformance: () => this._servicePerformance.snapshot(p.name, p.services),
@@ -3560,7 +3549,8 @@ export class AntseedNode extends EventEmitter {
     for (const provider of this._providers) {
       if (provider.services.length === 0 && this._isZeroPricing(provider.pricing.defaults)) return true;
       for (const service of provider.services) {
-        if (this._isZeroPricing(servicePricingOf(provider.pricing, service))) return true;
+        const servicePricing = provider.pricing.services?.[service] ?? provider.pricing.defaults;
+        if (this._isZeroPricing(servicePricing)) return true;
       }
     }
     return false;

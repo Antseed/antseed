@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { MAX_SERVICES_PER_PROVIDER } from '@antseed/node';
-import { isImageModelId, isSpeechModelId, parseFallbackUpstreamsJson, parseServiceCapabilitiesJson, parseServicePricingJson, parseServiceUnitBillingModelsJson, parseRequiredUnitPricing } from './config-utils.js';
+import { isImageModelId, isSpeechModelId, parseFallbackUpstreamsJson, parseServiceCapabilitiesJson, parseServiceUnitBillingModelsJson, parseRequiredUnitPricing } from './config-utils.js';
 
 describe('isSpeechModelId', () => {
   it('matches OpenAI and Venice text-to-speech models only', () => {
@@ -273,33 +273,5 @@ describe('parseRequiredUnitPricing', () => {
     expect(() => parseRequiredUnitPricing(priced, ['a', 'b'], 'fal-video')).toThrow('Missing fal-video unit pricing for b');
     expect(() => parseRequiredUnitPricing(priced, ['a'], 'venice-video')).toThrow('Missing venice-video unit pricing for a');
     expect(() => parseRequiredUnitPricing({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: undefined }, ['a'], 'fal-video')).toThrow('Missing fal-video unit pricing for a');
-  });
-});
-
-describe('parseServiceCapabilitiesJson own entries', () => {
-  it('keeps a service named __proto__ as an entry, never as the prototype', () => {
-    const parsed = parseServiceCapabilitiesJson('{"__proto__":{"contextWindow":4096},"constructor":{"maxOutputTokens":512}}');
-    expect(parsed && Object.hasOwn(parsed, '__proto__')).toBe(true);
-    expect(parsed && Object.getPrototypeOf(parsed)).toBe(Object.prototype);
-    expect(parsed?.['__proto__']).toEqual({ contextWindow: 4096 });
-    expect(parsed?.constructor).toEqual({ maxOutputTokens: 512 });
-  });
-});
-
-describe('pricing parsers own entries', () => {
-  it('keeps the price of a service named __proto__, alone or beside another', () => {
-    const alone = parseServicePricingJson('{"__proto__":{"inputUsdPerMillion":0.5,"outputUsdPerMillion":0.7}}');
-    expect(alone && Object.hasOwn(alone, '__proto__')).toBe(true);
-    expect(alone && Object.getPrototypeOf(alone)).toBe(Object.prototype);
-    expect(alone?.['__proto__']).toEqual({ inputUsdPerMillion: 0.5, outputUsdPerMillion: 0.7 });
-    const beside = parseServicePricingJson('{"__proto__":{"inputUsdPerMillion":0.5,"outputUsdPerMillion":0.7},"other":{"inputUsdPerMillion":1,"outputUsdPerMillion":2}}');
-    expect(Object.keys(beside ?? {})).toEqual(['__proto__', 'other']);
-  });
-
-  it('keeps the unit billing of a service named __proto__, across its protocols', () => {
-    const component = { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.001 }] };
-    const parsed = parseServiceUnitBillingModelsJson(JSON.stringify(JSON.parse(`{"__proto__":{"irp-suggest":${JSON.stringify(component)}}}`)));
-    expect(parsed && Object.hasOwn(parsed, '__proto__')).toBe(true);
-    expect(parsed?.['__proto__']).toEqual({ 'irp-suggest': component });
   });
 });

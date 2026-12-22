@@ -50,13 +50,13 @@ When `antseed seller start` starts the provider, it asks the local server which 
 
 ### Token limits
 
-The same answers fill each service's `capabilities.contextWindow`, unless the service config sets one, also for a service with `reasoning: false`:
+The same answers fill each service's `capabilities.contextWindow`, unless the service config sets one:
 
 - **llama.cpp server:** `default_generation_settings.n_ctx` from `/props`, the context of the slot a request runs in.
-- **Ollama:** only a `num_ctx` the model's parameters set (`PARAMETER num_ctx` in its Modelfile; the last one wins). Without one, Ollama runs the model with its own default context, so nothing is filled, whatever length the model was trained for. Ollama runs a `num_ctx` larger than the trained length at the trained length, so the window is the smaller of `num_ctx` and the trained length in `/api/show`'s `model_info` (`<arch>.context_length`; the smallest when it lists several), or `num_ctx` as written when `model_info` gives none.
-- **vLLM, SGLang:** these publish neither endpoint above, so for them, and only when both answer 404 or 405 for a model whose limits are unset, the provider makes one extra request at start: `GET /v1/models`, once for the whole server, within the same 30 seconds. Each such model's `context_length`, `context_window` or `max_model_len` fills the window, and `max_completion_tokens` or `max_output_tokens` the output cap; when the listing gives both and they differ, a service gets the one of its format (`max_completion_tokens` for Chat Completions, `max_output_tokens` for Responses), or the smaller when it offers both. The listing never fills a model whose `/props` or `/api/show` failed instead, and it is never read on an OpenRouter base URL, whose catalogue gives each model's largest window across its hosts. A missing listing (404 or 405) is not logged; one that fails otherwise is logged as `/v1/models (read for token limits, …)`.
+- **Ollama:** only a `num_ctx` the model's parameters set (`PARAMETER num_ctx` in its Modelfile), or the length the model was trained for when that is smaller, as Ollama runs it. Nothing is filled without a `num_ctx`, since Ollama then runs its own default context, or when `/api/show` does not give the trained length.
+- **vLLM, SGLang:** they have neither endpoint above, so the provider reads `GET /v1/models` once at start. `context_length`, `context_window` or `max_model_len` fills the window, and the smaller of `max_completion_tokens` and `max_output_tokens` fills `capabilities.maxOutputTokens`.
 
-Only positive whole numbers up to 1,000,000,000 are announced, and the two limits must fit each other: an output cap larger than the model's window or the service's is left out, and so is a window smaller than a configured `maxOutputTokens`. Set `contextWindow` yourself when the server runs with a context it does not publish.
+An output cap larger than the model's window or the service's is left out, and so is a window smaller than a configured `maxOutputTokens`. Set `contextWindow` yourself when the server runs with a context it does not publish.
 
 ## How It Works
 

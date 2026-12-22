@@ -3,13 +3,12 @@ import { randomBytes } from 'node:crypto';
 import { Wallet } from 'ethers';
 import { PeerAnnouncer, type AnnouncerConfig } from '../src/discovery/announcer.js';
 import {
-  MAX_METADATA_SIZE,
   MAX_SERVICE_API_PROTOCOLS_PER_SERVICE,
   MAX_SERVICES_PER_PROVIDER,
   validateMetadata,
 } from '../src/discovery/metadata-validator.js';
 import { bytesToHex, hexToBytes, verifySignature } from '../src/p2p/identity.js';
-import { decodeMetadata, encodeMetadata, encodeMetadataForSigning, SERVED_METADATA_VERSIONS } from '../src/discovery/metadata-codec.js';
+import { encodeMetadataForSigning } from '../src/discovery/metadata-codec.js';
 import { METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metadata.js';
 import { toPeerId } from '../src/types/peer.js';
 import {
@@ -292,107 +291,6 @@ describe('PeerAnnouncer metadata versions', () => {
 
     expect(Object.keys(announcer.getMetadataForVersion(13)!.providers[0]!.serviceHealth ?? {})).toEqual(['__proto__']);
     expect(announcer.getMetadataForVersion(undefined)!.providers[0]!.services).toEqual(['model-b']);
-  });
-});
-
-describe('PeerAnnouncer service capabilities', () => {
-  it('keeps the capabilities of a service named __proto__ in every served version, through the codec', async () => {
-    const config = makeBaseConfig();
-    config.providers = [{
-      provider: 'openai',
-      services: ['__proto__', 'model-b'],
-      serviceApiProtocols: JSON.parse('{"__proto__": ["openai-chat-completions"], "model-b": ["openai-chat-completions"]}'),
-      serviceCapabilities: JSON.parse('{"__proto__": {"contextWindow": 131072, "maxOutputTokens": 8192}, "model-b": {"contextWindow": 32768}}'),
-      maxConcurrency: 5,
-    }];
-    const announcer = new PeerAnnouncer(config);
-    await announcer.announce();
-
-    for (const version of SERVED_METADATA_VERSIONS) {
-      const served = announcer.getMetadataForVersion(version)!;
-      expect(served.version, `v${version}`).toBe(version);
-      for (const document of [served, decodeMetadata(encodeMetadata(served))]) {
-        const capabilities = document.providers[0]!.serviceCapabilities ?? {};
-        expect(Object.keys(capabilities), `v${version}`).toEqual(['__proto__', 'model-b']);
-        expect(Object.hasOwn(capabilities, '__proto__'), `v${version}`).toBe(true);
-        expect(capabilities['__proto__'], `v${version}`).toEqual({ contextWindow: 131072, maxOutputTokens: 8192 });
-      }
-      expect(await verifiesAsBuyer(served), `v${version}`).toBe(true);
-    }
-  });
-});
-
-describe('PeerAnnouncer token limits read from upstreams', () => {
-  // A full catalog of long service names: it fits the metadata size cap with what the seller configured,
-  // and grows past it once every service also carries the window and output cap read from its upstream.
-  const services = Array.from({ length: MAX_SERVICES_PER_PROVIDER }, (_, index) => `service-${String(index).padStart(4, '0')}-`.padEnd(64, 'x'));
-  const limits = { contextWindow: 131072, maxOutputTokens: 32768 };
-  function largeCatalog(withInferred: boolean): AnnouncerConfig {
-    const config = makeBaseConfig();
-    const serviceCapabilities = Object.fromEntries(services.map((service) => [service, { ...limits }]));
-    // Configured by the seller: reasoning fields, and one service's own window.
-    serviceCapabilities[services[0]!] = { ...limits, reasoning: true, reasoningEfforts: ['low', 'high'], toolUse: true };
-    serviceCapabilities[services[1]!] = { contextWindow: 64000, maxOutputTokens: 32768 };
-    const inferredTokenLimits = Object.fromEntries(services.map((service) => [service, ['contextWindow', 'maxOutputTokens'] as const]));
-    inferredTokenLimits[services[1]!] = ['maxOutputTokens'];
-    config.providers = [{
-      provider: 'openai',
-      services,
-      serviceApiProtocols: Object.fromEntries(services.map((service) => [service, ['openai-chat-completions']])),
-      serviceCategories: Object.fromEntries(services.map((service, index) => [service, [`c${index}`.padEnd(8, 'y')]])),
-      serviceCapabilities,
-      ...(withInferred ? { inferredTokenLimits } : {}),
-      maxConcurrency: 5,
-    }];
-    return config;
-  }
-
-  it('cannot announce the catalog when the same limits are configured', async () => {
-    await expect(new PeerAnnouncer(largeCatalog(false)).announce()).rejects.toThrow(/Encoded size \d+ exceeds max 131072/);
-  });
-
-  it('announces the catalog without the inferred limits, keeping every service and configured capability', async () => {
-    const announcer = new PeerAnnouncer(largeCatalog(true));
-    await expect(announcer.announce()).resolves.toBeUndefined();
-
-    for (const version of SERVED_METADATA_VERSIONS) {
-      const served = announcer.getMetadataForVersion(version)!;
-      expect(served.version, `v${version}`).toBe(version);
-      expect(encodeMetadata(served).length, `v${version}`).toBeLessThanOrEqual(MAX_METADATA_SIZE);
-      const provider = served.providers[0]!;
-      expect(provider.services, `v${version}`).toEqual(services);
-      // Versions before v19 do not carry reasoning efforts; every version keeps the rest of what the seller configured.
-      expect(provider.serviceCapabilities, `v${version}`).toEqual({
-        [services[0]!]: { reasoning: true, toolUse: true, ...(version >= 19 ? { reasoningEfforts: ['low', 'high'] } : {}) },
-        [services[1]!]: { contextWindow: 64000 },
-      });
-      expect(await verifiesAsBuyer(served), `v${version}`).toBe(true);
-    }
-  });
-
-  it('drops only token limits, even when an untyped caller names other fields as inferred', async () => {
-    const config = largeCatalog(true);
-    const provider = config.providers[0]!;
-    // A JavaScript caller is not held to the type: these names must never drop what the seller configured.
-    (provider.inferredTokenLimits as Record<string, readonly string[]>)[services[0]!] = ['contextWindow', 'maxOutputTokens', 'reasoning', 'reasoningEfforts', 'toolUse'];
-    const announcer = new PeerAnnouncer(config);
-    await expect(announcer.announce()).resolves.toBeUndefined();
-    const served = announcer.getMetadataForVersion(Math.max(...SERVED_METADATA_VERSIONS))!;
-    expect(served.providers[0]!.serviceCapabilities![services[0]!]).toEqual({ reasoning: true, reasoningEfforts: ['low', 'high'], toolUse: true });
-  });
-
-  it('keeps the inferred limits when the metadata fits with them', async () => {
-    const config = makeBaseConfig();
-    config.providers = [{
-      provider: 'openai',
-      services: ['model-a'],
-      serviceCapabilities: { 'model-a': { ...limits } },
-      inferredTokenLimits: { 'model-a': ['contextWindow', 'maxOutputTokens'] },
-      maxConcurrency: 5,
-    }];
-    const announcer = new PeerAnnouncer(config);
-    await announcer.announce();
-    expect(announcer.getLatestMetadata()!.providers[0]!.serviceCapabilities).toEqual({ 'model-a': limits });
   });
 });
 

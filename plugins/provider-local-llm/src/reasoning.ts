@@ -5,7 +5,6 @@ import {
   fillReasoningCapabilities,
   fillTokenLimitCapabilities,
   indexOpenAiModels,
-  isOpenRouterUrl,
   namesReasoningLevel,
   OPENAI_LISTING_PROTOCOLS,
   openAiModelEntryTokenLimits,
@@ -51,50 +50,23 @@ export function llamaCppTokenLimits(props: unknown): UpstreamTokenLimits | null 
   return settings ? { contextWindow: settings.n_ctx } : null;
 }
 
-/** A `num_ctx` line of Ollama's `parameters` text (`num_ctx   8192`), or of a Modelfile (`PARAMETER num_ctx 8192`). */
-const NUM_CTX_LINE = /^\s*(?:parameter\s+)?num_ctx\s+(\d+)\s*$/i;
+/** The last `num_ctx` line of Ollama's `parameters` text (`num_ctx   8192`), the one Ollama applies. */
+const NUM_CTX = /^\s*num_ctx\s+(\d+)\s*$/gm;
 
 /**
- * The context length the model was trained for, from an Ollama `/api/show`
- * answer's `model_info` (`<arch>.context_length`, or a bare `context_length`):
- * the smallest such value that is a positive safe integer, so a stray key never
- * raises it. Undefined when `model_info` names none.
- */
-function trainedContextLength(modelInfo: unknown): number | undefined {
-  const info = asJsonObject(modelInfo);
-  if (!info) return undefined;
-  let trained: number | undefined;
-  for (const [key, value] of Object.entries(info)) {
-    if (key !== 'context_length' && !key.endsWith('.context_length')) continue;
-    if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) trained = Math.min(trained ?? value, value);
-  }
-  return trained;
-}
-
-/**
- * Token limits of an Ollama `/api/show` answer: the window only. It needs the
- * `num_ctx` the model's parameters set (the last such line, as Ollama applies
- * it): without one, Ollama runs the model with its own default context, far below
- * the length it was trained for, so nothing is announced. Ollama runs a larger
- * `num_ctx` than the model was trained for at the trained length, so the window
- * is the smaller of `num_ctx` and the trained length in `model_info`
- * ({@link trainedContextLength}), or `num_ctx` as written when `model_info` names
- * none. The shared validator refuses one out of range.
+ * Token limits of an Ollama `/api/show` answer: the window only, and only for a
+ * model whose parameters set `num_ctx`. Without one, Ollama runs its own default
+ * context, far below the trained length. Ollama lowers a `num_ctx` above the length
+ * the model was trained for (`<arch>.context_length` in `model_info`) to that length,
+ * so the window is the smaller of the two, and unknown when the trained length is.
  */
 export function ollamaTokenLimits(show: unknown): UpstreamTokenLimits | null {
   const answer = asJsonObject(show);
-  if (!answer || typeof answer.parameters !== 'string') return null;
-  let numCtx: number | undefined;
-  for (const line of answer.parameters.split(/\r?\n/)) {
-    const match = NUM_CTX_LINE.exec(line);
-    if (match) numCtx = Number(match[1]);
-  }
-  if (numCtx === undefined) return null;
-  // A num_ctx that is not a positive integer goes on as written, so the shared rule
-  // refuses it instead of the trained length hiding it.
-  if (!Number.isSafeInteger(numCtx) || numCtx <= 0) return { contextWindow: numCtx };
-  const trained = trainedContextLength(answer.model_info);
-  return { contextWindow: trained === undefined ? numCtx : Math.min(numCtx, trained) };
+  const info = asJsonObject(answer?.model_info);
+  const trained = info?.[`${String(info['general.architecture'])}.context_length`];
+  const numCtx = typeof answer?.parameters === 'string' ? [...answer.parameters.matchAll(NUM_CTX)].at(-1)?.[1] : undefined;
+  if (numCtx === undefined || typeof trained !== 'number') return null;
+  return { contextWindow: Math.min(Number(numCtx), trained) };
 }
 
 /** Statuses that say a server has no such endpoint, rather than that it failed. */
@@ -188,9 +160,7 @@ export async function announceLocalReasoning(
 ): Promise<void> {
   const awaitingReasoning = servicesAwaitingReasoning(services, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
   const awaitingLimits = servicesAwaitingTokenLimits(services, serviceApiProtocols, serviceCapabilities);
-  // OpenRouter publishes no levels a request can rely on, and its catalogue gives each model's largest window
-  // across its hosts: nothing it answers is read, so nothing is asked.
-  if ((awaitingReasoning.length === 0 && awaitingLimits.length === 0) || isOpenRouterUrl(baseUrl)) return;
+  if (awaitingReasoning.length === 0 && awaitingLimits.length === 0) return;
   const base = baseUrl.replace(/\/+$/, '');
   const signal = AbortSignal.timeout(deadlineMs);
   const models = [...new Set([...awaitingReasoning, ...awaitingLimits].map(upstreamModelOf))];
@@ -220,15 +190,10 @@ export async function announceLocalReasoning(
     const info = probed.get(model);
     // The listing speaks only for a model whose server has neither endpoint, never for one whose probe failed.
     const limits = typeof info === 'object' ? info.tokenLimits
-      : info === 'missing' && listed ? openAiModelEntryTokenLimits(listed.get(model), ownProtocols(serviceApiProtocols, service))
+      : info === 'missing' && listed ? openAiModelEntryTokenLimits(listed.get(model))
         : undefined;
     fillTokenLimitCapabilities(serviceCapabilities, service, limits);
   }
   // One line for the server, however many models it could not answer for.
   if (unread.size > 0) warnUnreadListing(base, [...unread].join(' and '));
-}
-
-/** A service's own protocol list, so a service named `constructor` never reads the map's prototype. */
-function ownProtocols(serviceApiProtocols: Record<string, ServiceApiProtocol[]> | undefined, service: string): ServiceApiProtocol[] {
-  return (serviceApiProtocols && Object.hasOwn(serviceApiProtocols, service) ? serviceApiProtocols[service] : undefined) ?? [];
 }

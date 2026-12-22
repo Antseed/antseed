@@ -3,7 +3,6 @@ import {
   BaseProvider,
   StaticTokenProvider,
   fallbackServesService,
-  isOpenRouterUrl,
   isImageModelId,
   isSpeechModelId,
   normalizeServiceModelMap,
@@ -15,11 +14,9 @@ import {
   parseServiceUnitBillingModelsJson,
   parseServiceAliasMap,
   parseServicePricingJson,
-  OPENAI_LISTING_PROTOCOLS,
   openAiModelEntryTokenLimits,
   servicesAwaitingReasoning,
   servicesAwaitingTokenLimits,
-  setOwnEntry,
   stripRelayRequestHeaders,
   upstreamModelOf,
 } from '@antseed/provider-core';
@@ -109,7 +106,6 @@ function buildOpenAiServiceApiProtocols(
   serviceRewriteMap?: Record<string, string>,
 ): Record<string, ServiceApiProtocol[]> | undefined {
   if (services.length === 0) return undefined;
-  const modelOf = upstreamModelOf(serviceRewriteMap);
   const entries = services.flatMap((service) => {
       // Buyers route on the advertised protocol before HttpRelay rewrites the
       // public service ID to the upstream model. Classify from the rewritten
@@ -117,8 +113,8 @@ function buildOpenAiServiceApiProtocols(
       // as images instead of being filtered out as chat-only. OpenRouter image
       // models are skipped here until we add a real Images API adapter for its
       // chat/responses-based upstream shape.
-      // The map's own entry only: a service named `constructor` has no alias.
-      const protocol = getAdvertisedServiceProtocol(modelOf(service), flavor);
+      const upstreamService = serviceRewriteMap?.[service.trim().toLowerCase()] ?? service;
+      const protocol = getAdvertisedServiceProtocol(upstreamService, flavor);
       return protocol ? [[service, [protocol]]] : [];
     });
   return entries.length > 0 ? Object.fromEntries(entries) : undefined;
@@ -150,7 +146,7 @@ function withExtraServiceApiProtocols(
       }
       return protocol;
     });
-    setOwnEntry(merged, service, [...new Set([...protocols, ...validated])]);
+    merged[service] = [...new Set([...protocols, ...validated])];
   }
   return merged;
 }
@@ -172,14 +168,13 @@ function withImageServiceCapabilityDefaults(
   if (imageServices.length === 0) return serviceCapabilities;
   const merged: Record<string, ServiceCapabilities> = { ...serviceCapabilities };
   for (const service of imageServices) {
-    const configured = Object.hasOwn(merged, service) ? merged[service] : undefined;
-    const editKey = service.trim().toLowerCase();
-    const hasVeniceEditModel = Boolean(imageEditModelMap && Object.hasOwn(imageEditModelMap, editKey) && imageEditModelMap[editKey]);
+    const configured = merged[service];
+    const hasVeniceEditModel = Boolean(imageEditModelMap?.[service.trim().toLowerCase()]);
     const supportedParameters = hasVeniceEditModel
       // `image` is what buyers require of an edit route (see buyer routing).
       ? Array.from(new Set([...(configured?.supportedParameters ?? []), 'image', 'moderation'])).sort()
       : configured?.supportedParameters;
-    setOwnEntry(merged, service, {
+    merged[service] = {
       outputs: ['image'],
       ...configured,
       ...(flavor === 'venice'
@@ -188,7 +183,7 @@ function withImageServiceCapabilityDefaults(
             ...(supportedParameters ? { supportedParameters } : {}),
           }
         : {}),
-    });
+    };
   }
   return merged;
 }
@@ -318,38 +313,23 @@ const plugin: AntseedProviderPlugin = {
     // Venice publishes its levels for `reasoning_effort`, so on Venice they describe Chat Completions only.
     const described = describedProtocols(pathRewrite, bodyInject)
       .filter((protocol) => flavor !== 'venice' || protocol === 'openai-chat-completions');
-    // A service's own protocols, so a service named `constructor` never reads the map's prototype.
-    const protocolsOf = (service: string) => (serviceApiProtocols && Object.hasOwn(serviceApiProtocols, service) ? serviceApiProtocols[service] : undefined);
-    // Services only the primary upstream serves: the listing says nothing about a fallback upstream's model.
-    const primaryOnlyServices = fallbackUpstreams
-      ? allowedServices.filter((service) => !fallbackUpstreams.some((fallback) => fallbackServesService(fallback, service)))
-      : allowedServices;
-    const reasoningServices = primaryOnlyServices.filter((service) => (protocolsOf(service) ?? []).every((protocol) => described.includes(protocol)));
-    // Venice lists them in `model_spec.capabilities`. OpenRouter lists levels per model but not per host,
-    // so its catalogue is not read, whatever flavor the seller set for an OpenRouter base URL.
-    const onOpenRouter = isOpenRouterUrl(baseUrl);
-    const fillsReasoning = (flavor === 'generic' || flavor === 'venice') && !onOpenRouter
-      && servicesAwaitingReasoning(reasoningServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS).length > 0;
-    // A model's window and output cap hold whatever the effort or thinking switch, so token limits are read for
-    // every text service unless there is no listing, the injection replaces the model, a fallback upstream (which
-    // may have a smaller window) may serve the service, or one of its formats is sent to another deployment than
-    // the one the listing describes (`tokenLimitProtocols`). OpenRouter's catalogue gives each model's largest
-    // window across its hosts, and the host a request is routed to can enforce a smaller one, so it is not read,
-    // whatever flavor the seller set.
-    const tokenLimitsOf = onOpenRouter ? undefined
-      : flavor === 'venice' ? veniceModelTokenLimits : flavor === 'generic' ? openAiModelEntryTokenLimits : undefined;
-    const tokenLimitServices = tokenLimitsOf && !Object.hasOwn(bodyInject, 'model')
-      ? servicesAwaitingTokenLimits(primaryOnlyServices, serviceApiProtocols, configuredCapabilities, tokenLimitProtocols(pathRewrite))
-        // A service whose window is configured awaits only its output cap, which an injected cap leaves unfilled:
-        // nothing to read for it.
-        .filter((service) => !(injectsOutputCap(protocolsOf(service), bodyInject)
-          && configuredCapabilities && Object.hasOwn(configuredCapabilities, service) && configuredCapabilities[service]?.contextWindow !== undefined))
+    const primaryOnly = allowedServices.filter((service) => !fallbackUpstreams?.some((fallback) => fallbackServesService(fallback, service)));
+    // Venice lists them in `model_spec.capabilities`. OpenRouter lists levels and windows per model but not per
+    // host, and the host that serves a request may accept others or less, so its catalogue is not read.
+    const readsListing = flavor === 'generic' || flavor === 'venice';
+    const reasoningServices = readsListing
+      ? servicesAwaitingReasoning(primaryOnly, serviceApiProtocols, configuredCapabilities, described)
       : [];
-    const fills = fillsReasoning || tokenLimitServices.length > 0;
+    // A model's window and output cap hold whatever the effort or thinking switch, and for every text format.
+    const tokenLimitServices = readsListing
+      ? servicesAwaitingTokenLimits(primaryOnly, serviceApiProtocols, configuredCapabilities, tokenLimitProtocols(pathRewrite, bodyInject))
+      : [];
+    const fills = reasoningServices.length > 0 || tokenLimitServices.length > 0;
     // Filled in place by `fillCapabilities`, so the provider holds the object even when the seller configured none.
     const serviceCapabilities = configuredCapabilities ?? (fills ? {} : undefined);
 
     const modelOf = upstreamModelOf(serviceRewriteMap);
+    const listedLimits = flavor === 'venice' ? veniceModelTokenLimits : openAiModelEntryTokenLimits;
     // Upstreams that list each model's reasoning levels or token limits (by response shape) fill what the seller left unset.
     const fillFromListing = fills && serviceCapabilities
       ? () => announceUpstreamCapabilities({
@@ -357,12 +337,12 @@ const plugin: AntseedProviderPlugin = {
           pathRewrite,
           // The headers a chat request carries, in the relay's order (extra headers after the key), filtered as the relay filters them.
           headers: stripRelayRequestHeaders({ authorization: `Bearer ${apiKey}`, ...extraHeaders }, { stripHeaderPrefixes: effectiveStripHeaderPrefixes }),
-          reasoningServices: fillsReasoning ? reasoningServices : [],
+          reasoningServices,
           tokenLimitServices,
-          tokenLimitsOf: tokenLimitsOf ?? (() => null),
-          // An output cap the injection sets replaces the buyer's, so the model's own is not announced.
-          injectsOutputCap: (service) => injectsOutputCap(protocolsOf(service), bodyInject),
-          serviceApiProtocols,
+          tokenLimitsOf: (entry) => {
+            const limits = listedLimits(entry);
+            return limits && injectsOutputCap(bodyInject) ? { contextWindow: limits.contextWindow } : limits;
+          },
           serviceCapabilities,
           upstreamModelOf: modelOf,
         })
@@ -394,8 +374,7 @@ const plugin: AntseedProviderPlugin = {
     });
     if (flavor !== 'venice') return baseProvider;
     // Venice lists each speech model's voices; announce them unless the seller listed its own.
-    // Nothing is read from an OpenRouter base URL, whatever flavor the seller set.
-    const announceSpeechVoices = serviceCapabilities && !onOpenRouter
+    const announceSpeechVoices = serviceCapabilities
       ? () => announceVeniceSpeechVoices(
           baseUrl,
           allowedServices,
