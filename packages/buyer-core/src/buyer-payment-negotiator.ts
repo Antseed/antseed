@@ -1156,10 +1156,12 @@ export class BuyerPaymentNegotiator {
       try {
         const buyerAddr = this._identity.wallet.address;
         const balance = await this._depositsClient.getBuyerBalance(buyerAddr);
-        if (balance.available <= 0n) {
+        // A parallel request is opening the channel, or has: join it below, whatever this read says.
+        const opening = this._negotiationLocks.has(peer.peerId) || this._lockedPeers.has(peer.peerId);
+        if (!opening && balance.available <= 0n) {
           return returnPaymentRequired('insufficient_deposits', 'buyer deposits balance is zero');
         }
-        if (requestedReserveAmount != null && balance.available < requestedReserveAmount) {
+        if (!opening && requestedReserveAmount != null && balance.available < requestedReserveAmount) {
           return returnPaymentRequired(
             'insufficient_deposits',
             `buyer available deposits ${balance.available} are below requested reserve ${requestedReserveAmount}`,
@@ -1860,10 +1862,10 @@ export class BuyerPaymentNegotiator {
     }
 
     const onChain = await this._getOnChainSessionState(session.sessionId);
+    this._assertLiveChannel(peer.peerId, session.sessionId);
     if (onChain === null) {
       return false;
     }
-    this._assertLiveChannel(peer.peerId, session.sessionId);
 
     if (!onChain.exists) {
       if (this._bpm.canReplayReserveAuth(peer.peerId)) {
@@ -1896,6 +1898,8 @@ export class BuyerPaymentNegotiator {
     }
 
     const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
+    // This connection dropped and another took over: its 402 says nothing about that one.
+    if (!pmux.sendsOver(conn)) throw new Error(`Connection to ${peer.peerId} ${conn.state.toLowerCase()} during request ${requestId ?? 'recovery'}`);
     await this._bpm.reconcileReserveAmount(peer.peerId, onChain.channel.deposit);
     this._assertLiveChannel(peer.peerId, session.sessionId);
     const hasPendingReserve = this._bpm.hasPendingReserveAuth(peer.peerId);

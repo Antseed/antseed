@@ -143,6 +143,7 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
   let channels: { getSession: ReturnType<typeof vi.fn> };
   /** The channel's deposit on-chain right now. */
   let deposit: bigint;
+  let getBuyerBalance: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), 'buyer-payment-recovery-'));
@@ -181,10 +182,9 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
       dataDir: tempDir,
     }, store);
     vi.spyOn(manager, 'getBalance').mockResolvedValue({ available: 10n ** 12n, reserved: 0n });
-    const deposits = {
-      // The channel's reserve is still locked.
-      getBuyerBalance: vi.fn(async () => ({ available: 10n ** 12n, reserved: deposit, lastActivityAt: 0n })),
-    };
+    // The channel's reserve is still locked.
+    getBuyerBalance = vi.fn(async () => ({ available: 10n ** 12n, reserved: deposit, lastActivityAt: 0n }));
+    const deposits = { getBuyerBalance };
     negotiator = new BuyerPaymentNegotiator(
       identity,
       manager,
@@ -753,6 +753,64 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
     });
   });
 
+  it.each([
+    { opened: true, late: 'retry' },
+    { opened: false, late: 'return 402' },
+  ])('answers a low balance read after a shared close with $late (replacement opened: $opened)', async ({ opened, late }) => {
+    const seller = sellerConnection();
+    const channelId = await openChannel(seller, 500_000n);
+    const ask = () => outcomeOf(negotiator.handle402(catchUp402(channelId, 500_000n, 400_000n), PEER, seller.conn, REQUEST));
+    expect(await ask()).toBe('retry');
+    seller.idle = true;
+    seller.served = 500_000n;
+    const reservesBefore = seller.reserveAuths().length;
+    // The second read comes from a node a block behind: the closed channel's reserve is not back yet.
+    const low = { available: 500_000n, reserved: RESERVE, lastActivityAt: 0n };
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    if (!opened) getBuyerBalance.mockResolvedValueOnce(low);
+    else getBuyerBalance.mockResolvedValueOnce({ ...low, available: RESERVE });
+    getBuyerBalance.mockImplementationOnce(async () => { await held; return low; });
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10_000);
+
+    const [first, second] = [ask(), ask()];
+    const firstOutcome = await first;
+    release();
+
+    expect({ first: firstOutcome, second: await second, opened: seller.reserveAuths().slice(reservesBefore) }).toEqual({
+      first: late,
+      second: late,
+      opened: opened ? [RESERVE.toString()] : [],
+    });
+  });
+
+  it('keeps the channel a parallel 402 opened when this one\'s read of the old channel fails', async () => {
+    const seller = sellerConnection();
+    const channelId = await openChannel(seller, 500_000n);
+    const ask = () => outcomeOf(negotiator.handle402(catchUp402(channelId, 500_000n, 400_000n), PEER, seller.conn, REQUEST));
+    expect(await ask()).toBe('retry');
+    seller.idle = true;
+    seller.served = 500_000n;
+    const reservesBefore = seller.reserveAuths().length;
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10_000);
+
+    let fail!: () => void;
+    channels.getSession.mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error('RPC timed out')); }));
+    const late = ask();
+    expect(await ask()).toBe('retry');
+    const replacement = manager.getActiveSession(SELLER)!.sessionId;
+    // The replacement's reserve is not on-chain yet for this buyer's RPC.
+    channels.getSession.mockResolvedValue({ ...chainInfo(0n), buyer: ZeroAddress, seller: ZeroAddress, status: 0 });
+    fail();
+
+    expect({ late: await late, live: manager.getActiveSession(SELLER)?.sessionId, opened: seller.reserveAuths().slice(reservesBefore) }).toEqual({
+      late: 'retry',
+      live: replacement,
+      opened: [RESERVE.toString()],
+    });
+    expect(replacement).not.toBe(channelId);
+  });
+
   it('asks for a close while another seller\'s authorization is still being signed', async () => {
     const seller = sellerConnection();
     await openChannel(seller, 500_000n);
@@ -818,6 +876,25 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
 
       expect(await closing).toBe(`error Connection to ${SELLER} failed during request ${REQUEST.requestId}`);
       expect(store.getChannel(channelId)?.status).toBe(CHANNEL_STATUS.ACTIVE);
+    });
+
+    it('sends no authorization over a new connection for a 402 from the dropped one', async () => {
+      const before = sellerConnection();
+      const channelId = await openChannel(before, 500_000n);
+      const read = holdNextRead();
+      const late = outcomeOf(negotiator.handle402(catchUp402(channelId, 500_000n, 400_000n), PEER, before.conn, REQUEST));
+      await read.started;
+      before.drop();
+      const after = sellerConnection();
+      after.answerCloses = false;
+      void negotiator.requestChannelClose(SELLER, after.conn).catch(() => undefined);
+      await vi.waitFor(() => expect(after.closeRequests()).toHaveLength(1));
+      read.release();
+
+      expect({ late: await late, resent: after.spendingAuths() }).toEqual({
+        late: `error Connection to ${SELLER} failed during request ${REQUEST.requestId}`,
+        resent: [],
+      });
     });
 
     it('sends no close over a new connection for a close asked on the dropped one', async () => {
