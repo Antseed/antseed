@@ -3,12 +3,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
-import { Wallet } from 'ethers';
 import { BuyerPaymentManager, type BuyerPaymentConfig } from '../src/payments/buyer-payment-manager.js';
 import { ChannelStore } from '../src/payments/channel-store.js';
 import type { PaymentMux } from '../src/p2p/payment-mux.js';
-import type { Identity } from '../src/p2p/identity.js';
-import { bytesToHex } from '../src/utils/hex.js';
+import { identityFromPrivateKeyHex, type Identity } from '../src/p2p/identity.js';
 import { toPeerId } from '../src/types/peer.js';
 import { announcedPrice, announcedServicePricing, captureUnitBillingContext, computeCostUsdc, usageForBilling } from '@antseed/buyer-core';
 import { usdToMicroUsdc } from '@antseed/protocol/billing';
@@ -53,9 +51,7 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
   let identity: Identity;
 
   const newManager = async (overrides: Partial<BuyerPaymentConfig> = {}): Promise<void> => {
-    const privateKey = randomBytes(32);
-    const wallet = new Wallet('0x' + bytesToHex(privateKey));
-    identity = { peerId: toPeerId(wallet.address.slice(2).toLowerCase()), privateKey, wallet };
+    identity = identityFromPrivateKeyHex(randomBytes(32).toString('hex'));
     manager = new BuyerPaymentManager(identity, {
       rpcUrl: 'http://127.0.0.1:8545',
       depositsContractAddress: '0x' + 'dd'.repeat(20),
@@ -269,8 +265,8 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
   });
 
   describe('unit-billed claims', () => {
-    it('refuses a video claim above its advertised price, even with a configured tolerance of 1.4', async () => {
-      await newManager({ costToleranceMultiplier: 1.4 });
+    /** An 8-second video at $0.10 a second: $0.80. */
+    const videoBillingEntry = (requestId: string) => {
       const unitModel = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.1 }] };
       const captured = captureUnitBillingContext({
         sellerPeerId,
@@ -278,19 +274,19 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
         service: 'example-video',
         serviceApiProtocol: 'venice-video',
         request: {
-          requestId: 'video',
+          requestId,
           method: 'POST',
           path: '/api/v1/video/queue',
           headers: { 'content-type': 'application/json' },
           body: new TextEncoder().encode(JSON.stringify({ model: 'example-video', prompt: 'An ant', duration: '8s' })),
         },
       });
-      manager.trackRequestBilling('video', {
-        context: captured.context,
-        requestFacts: captured.requestFacts,
-        estimatedCostUsdc: 800_000n,
-        unitModel,
-      });
+      return { context: captured.context, requestFacts: captured.requestFacts, estimatedCostUsdc: 800_000n, unitModel };
+    };
+
+    it('refuses a video claim above its advertised price, even with a configured tolerance of 1.4', async () => {
+      await newManager({ costToleranceMultiplier: 1.4 });
+      manager.trackRequestBilling('video', videoBillingEntry('video'));
       manager.recordObservedUnitUsage('video', { units: { video_seconds: 8 } });
       manager.recordDeliveredResponse(sellerPeerId, 'video', { costUsdc: 800_000n });
       await manager.handleNeedAuth(sellerPeerId, {
@@ -429,21 +425,7 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
     });
 
     it('refuses a one-off video NeedAuth whose reported seconds price below the video\'s price, and signs the honest report', async () => {
-      const unitModel = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.1 }] };
-      const captured = captureUnitBillingContext({
-        sellerPeerId,
-        provider: 'venice',
-        service: 'example-video',
-        serviceApiProtocol: 'venice-video',
-        request: {
-          requestId: 'video-create',
-          method: 'POST',
-          path: '/api/v1/video/queue',
-          headers: { 'content-type': 'application/json' },
-          body: new TextEncoder().encode(JSON.stringify({ model: 'example-video', prompt: 'An ant', duration: '8s' })),
-        },
-      });
-      const entry = { context: captured.context, requestFacts: captured.requestFacts, estimatedCostUsdc: 800_000n, unitModel };
+      const entry = videoBillingEntry('video-create');
       manager.trackRequestBilling('video-create', entry);
       const oneOff = await manager.openOneOffChannel(sellerPeerId, 'video-create', computeOneOffChannelPlan(800_000n, RESERVE, 6_500n), mux);
       await manager.handleAuthAck(sellerPeerId, { channelId: oneOff });

@@ -2257,30 +2257,21 @@ export class BuyerPaymentManager {
       }
     }
 
-    // Determine the accepted cost for this request:
-    // A claim within rounding (and the tolerance) of the buyer's own estimate is
-    // accepted as it is, so the buyer never underpays by a rounding difference.
-    // Only a claim above that is capped.
-    let acceptedCost: bigint;
-    if (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost > 0n) {
-      if (buyerEstimatedRequestCost > 0n) {
-        const tolerance = this._costToleranceFor(requestBilling, byteEstimatedTokens);
-        const maxAcceptable = maxAcceptableClaim(buyerEstimatedRequestCost, tolerance);
-        if (responseStats.sellerClaimedCost > maxAcceptable) {
-          debugWarn(
-            `[BuyerPayment] Seller claimed ${responseStats.sellerClaimedCost} exceeds ${tolerance}x buyer estimate ${buyerEstimatedRequestCost} (max ${maxAcceptable}) — capping at ${maxAcceptable}`,
-          );
-          acceptedCost = maxAcceptable;
-        } else {
-          // Within rounding and tolerance of the buyer's estimate: accept it as-is
-          acceptedCost = responseStats.sellerClaimedCost;
-        }
-      } else {
-        // No buyer estimate available — accept seller's claim
-        acceptedCost = responseStats.sellerClaimedCost;
+    // The cost of this response: the seller's claim, or the buyer's estimate
+    // when there is no claim. A claim within rounding (and the tolerance) of the
+    // estimate is taken as it is, so the buyer never underpays by a rounding
+    // difference; one above that is capped. Without an estimate it is not capped.
+    const claim = responseStats.sellerClaimedCost ?? 0n;
+    let responseCost = claim > 0n ? claim : buyerEstimatedRequestCost;
+    if (claim > 0n && buyerEstimatedRequestCost > 0n) {
+      const tolerance = this._costToleranceFor(requestBilling, byteEstimatedTokens);
+      const maxAcceptable = maxAcceptableClaim(buyerEstimatedRequestCost, tolerance);
+      if (claim > maxAcceptable) {
+        debugWarn(
+          `[BuyerPayment] Seller claimed ${claim} exceeds ${tolerance}x buyer estimate ${buyerEstimatedRequestCost} (max ${maxAcceptable}) — capping at ${maxAcceptable}`,
+        );
+        responseCost = maxAcceptable;
       }
-    } else {
-      acceptedCost = buyerEstimatedRequestCost;
     }
     // If cost is 0, the cumulative amount stays the same — no spending auth needed
     // but we still sign one to keep the seller's session alive.
@@ -2294,8 +2285,8 @@ export class BuyerPaymentManager {
     const ledger = this._requestLedgers.get(sellerPeerId);
     const counted = [...ledger ?? []].filter(([requestId, record]) => this._ledgerRecordPayable(sellerPeerId, requestId, record));
     const alreadyCounted = responseStats.requestId != null && !counted.some(([requestId]) => requestId === responseStats.requestId);
-    const reportedCost = responseStats.requestId != null ? 0n : acceptedCost;
-    acceptedCost = reportedCost;
+    const reportedCost = responseStats.requestId != null ? 0n : responseCost;
+    let acceptedCost = reportedCost;
     for (const [, record] of counted) acceptedCost += record.costUsdc;
 
     // Sign up to the verified cost once these are counted. A cost a NeedAuth
@@ -2570,7 +2561,6 @@ export class BuyerPaymentManager {
       );
       return false;
     }
-    let acceptedServiceCost = 0n;
     let acceptedOutputImages = 0n;
     let acceptedVideoGenerations = 0n;
     let acceptedVideoSeconds = 0n;
@@ -2647,8 +2637,7 @@ export class BuyerPaymentManager {
         if (sellerTotalCost > maxAcceptable) {
           throw new Error(`Seller total cost ${sellerTotalCost} exceeds buyer estimate ${buyerEstimate}`);
         }
-        acceptedServiceCost = sellerTotalCost;
-        verifiedCostDelta += acceptedServiceCost;
+        verifiedCostDelta = sellerTotalCost;
         debugLog(
           `[BuyerPayment] NeedAuth hybrid billing: token=${tokenEstimate} unit=${acceptedUnitCost} sellerTotal=${sellerTotalCost} — validated`,
         );
@@ -2667,7 +2656,7 @@ export class BuyerPaymentManager {
       const sellerIn = reportedInputTokens;
       const sellerOut = reportedOutputTokens;
       const sellerCached = reportedCachedInputTokens;
-      acceptedServiceCost = sellerCost;
+      verifiedCostDelta = sellerCost;
       // Prefer seller-supplied freshInputTokens to avoid OpenAI-vs-Anthropic
       // cached-semantics ambiguity (OpenAI: prompt_tokens includes cached;
       // Anthropic: input_tokens excludes cached). Fall back to OpenAI-style
@@ -2697,7 +2686,7 @@ export class BuyerPaymentManager {
           // the part its tokens price to counts as verified; the rest is
           // signed only while it fits the overdraft window, like any prompt.
           tokenPricedCost = buyerEstimate;
-          acceptedServiceCost = maxAcceptable;
+          verifiedCostDelta = maxAcceptable;
         } else {
           debugLog(
             `[BuyerPayment] NeedAuth: seller cost=${sellerCost} buyer estimate=${buyerEstimate} (in=${sellerIn} cached=${sellerCached} out=${sellerOut}) — validated`,
@@ -2708,9 +2697,6 @@ export class BuyerPaymentManager {
           `[BuyerPayment] NeedAuth: seller cost=${sellerCost} (no local pricing, accepting)`,
         );
       }
-
-      // Accumulate verified cost from the seller's report
-      verifiedCostDelta += acceptedServiceCost;
     }
 
     // The most of the claim that counts as verified: the buyer's own cost of
@@ -2726,10 +2712,7 @@ export class BuyerPaymentManager {
       ? maxAcceptableClaim(record.costUsdc, costTolerance)
       : 0n;
     const recordCapped = verifiedCostDelta > verifiableCost;
-    if (recordCapped) {
-      verifiedCostDelta = verifiableCost;
-      if (acceptedServiceCost > verifiableCost) acceptedServiceCost = verifiableCost;
-    }
+    if (recordCapped) verifiedCostDelta = verifiableCost;
     if (recordCapped || tokenPricedCost !== null) {
       debugWarn(
         `[BuyerPayment] NeedAuth from ${sellerPeerId.slice(0, 12)}... claims ${payload.lastRequestCost} for request ${payload.requestId ?? '(none)'}` +
@@ -2875,8 +2858,8 @@ export class BuyerPaymentManager {
     // channel authorization, but must not increment request or token usage.
     const deliveredResponse = payload.lastRequestCost != null || payload.billingUsage != null;
     const signedDelta = effectiveAmount - currentCumulative;
-    const serviceAmountDelta = acceptedServiceCost > 0n
-      ? (acceptedServiceCost < signedDelta ? acceptedServiceCost : signedDelta)
+    const serviceAmountDelta = verifiedCostDelta > 0n
+      ? (verifiedCostDelta < signedDelta ? verifiedCostDelta : signedDelta)
       : 0n;
     // Attribution only — never cost; mirrors signPerRequestAuth.
     let attributedInputTokens = reportedInputTokens;
