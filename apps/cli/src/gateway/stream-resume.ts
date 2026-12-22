@@ -235,11 +235,21 @@ export class ResumableStream {
     this._deliver(chunk)
   }
 
-  /** The buyer's answer is complete. */
-  end(): void {
+  /** The buyer's answer is complete. Pass `keepForRetry: false` when it ended with an error trailer so retries start fresh. */
+  end(options?: { keepForRetry?: boolean }): void {
     if (this._disposed || this._ended) return
     this._ended = true
-    if (this._recording) this._seal()
+    if (options?.keepForRetry === false) {
+      this._recording = false
+      this._store.remove(this)
+      if (this._target === null) {
+        this.dispose()
+        return
+      }
+      if (!this._replaying) this._dropRecording()
+    } else if (this._recording) {
+      this._seal()
+    }
     if (this._target && !this._replaying) this._target.end()
   }
 
@@ -284,7 +294,6 @@ export class ResumableStream {
     res.once('close', () => { if (!res.writableFinished) this.detach(res) })
     res.once('finish', () => this._onDelivered(res))
     res.writeHead(this._status, this._headers)
-    res.flushHeaders?.()
     // What was recorded up to now; chunks arriving during the replay queue behind it.
     const memoryFrames = [...this._frames]
     const pending = [...this._pending]

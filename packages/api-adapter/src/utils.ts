@@ -17,11 +17,10 @@ export interface StreamingResponseAdapter {
   adaptStart(response: SerializedHttpResponse): SerializedHttpResponse;
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
   /**
-   * An event to send while the seller is silent, so the client's stream reader sees activity: one the client's
-   * protocol defines and that changes nothing in the answer. Null before 2xx SSE headers or the answer started,
-   * after it ended, and for a protocol that defines none (Chat Completions).
+   * Ends an unfinished translated stream with an explicit protocol-native error event carrying
+   * `message` (and optional `code`). Returns `[]` if the stream already reached a terminal state.
    */
-  keepAlive?(): Uint8Array | null;
+  failStream?(requestId: string, message: string, code?: string | null): SerializedHttpResponseChunk[];
   /**
    * Canonical terminal verdict of the translated stream, or `null` until the stream has ended.
    * For a Responses client `'no_answer'` ends the stream as `response.failed`; Messages and
@@ -266,10 +265,9 @@ export function reasoningUsageFields(
 /**
  * `end_turn` for a chat answer translated to Responses: the turn ends exactly when the answer
  * makes no tool call. Whether text is a finished answer is the model's to say, not the adapter's.
- * An answer cut off by the output cap or a content filter did not end its turn.
  */
-export function responsesEndTurn(toolCallCount: number, finishReason: string | null): boolean {
-  return toolCallCount === 0 && openAIResponsesEnding(finishReason).status === 'completed';
+export function responsesEndTurn(toolCallCount: number): boolean {
+  return toolCallCount === 0;
 }
 
 /** Plain API-shape facts parsed from image generation requests. */
@@ -643,7 +641,8 @@ export function isDeliveredImageOutput(value: unknown): boolean {
   return isNonEmptyString(item.b64_json) || isNonEmptyString(item.url);
 }
 
-function isNonEmptyString(value: unknown): boolean {
+/** Whether a value is a string that holds more than whitespace. */
+export function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
@@ -696,13 +695,8 @@ export function isEncryptedReasoning(message: Record<string, unknown>, field: un
 
 /** How many characters at the end of `text` could be the start of the encrypted-reasoning marker. */
 function possibleMarkerStartLength(text: string): number {
-  return partialSuffixLength(text, ENCRYPTED_REASONING_PREFIX);
-}
-
-/** How many characters at the end of `text` could be the start of `marker`: what a stream holds back. */
-export function partialSuffixLength(text: string, marker: string): number {
-  for (let length = Math.min(text.length, marker.length - 1); length > 0; length--) {
-    if (marker.startsWith(text.slice(text.length - length))) return length;
+  for (let length = Math.min(text.length, ENCRYPTED_REASONING_PREFIX.length - 1); length > 0; length--) {
+    if (ENCRYPTED_REASONING_PREFIX.startsWith(text.slice(text.length - length))) return length;
   }
   return 0;
 }
@@ -766,24 +760,8 @@ export function openAIResponsesItemStatus(
   return writtenLast || !toolArgumentsWhole(toolArguments, toolClosed) ? 'incomplete' : 'completed';
 }
 
-/**
- * Whether an answer that used the full requested output cap was cut inside a tool call even though the seller
- * called it finished (`tool_calls`, `stop`, or omitted): any call whose arguments were omitted or stop mid-value
- * (unless explicitly closed as an empty Anthropic `tool_use` block) indicates truncation.
- */
-export function isToolCallCutAtCap(
-  finishReason: string | null,
-  calls: readonly { arguments: unknown; closed?: boolean; missingArguments?: boolean }[],
-  outputTokens: number,
-  maxOutputTokens: number | null | undefined,
-): boolean {
-  if (finishReason !== 'tool_calls' && finishReason !== 'stop' && finishReason !== null) return false;
-  if (typeof maxOutputTokens !== 'number' || maxOutputTokens <= 0 || outputTokens < maxOutputTokens) return false;
-  return calls.some((call) => call.missingArguments === true || !toolArgumentsWhole(call.arguments, call.closed === true));
-}
-
 /** Whether a tool call's arguments end where they should: a structured object, a closed no-arg block, or one whole JSON value. */
-export function toolArgumentsWhole(args: unknown, allowEmpty = false): boolean {
+function toolArgumentsWhole(args: unknown, allowEmpty = false): boolean {
   if (typeof args !== 'string') return true;
   if (args.trim() === '') return allowEmpty;
   try {
@@ -1029,8 +1007,6 @@ export interface ChatStreamFinishInfo {
 }
 
 export interface ChatStreamCallbacks {
-  /** A frame of the answer arrived (one with a choice), even one with nothing in it yet, such as the opening role. */
-  onChoice?(): void;
   onText(delta: string): void;
   onReasoning?(delta: string): void;
   onToolCallStart(index: number, id: string, name: string): void;
@@ -1055,22 +1031,10 @@ export function createChatStreamParser(
   const streamDecoder = new TextDecoder();
   let id = fallbacks?.id ?? '';
   let model = fallbacks?.model ?? 'unknown';
-  let seenId = false;
-  let seenModel = false;
   let usage: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
   let finishReason: string | null = null;
   let sawDoneMarker = false;
-  const toolCalls = new Map<number, { id: string; name: string; arguments: string; started: boolean }>();
-  const flushPendingToolCalls = (
-    sortedCalls: Array<[number, { id: string; name: string; arguments: string; started: boolean }]>,
-  ) => {
-    for (const [idx, tc] of sortedCalls) {
-      if (tc.started) continue;
-      tc.started = true;
-      callbacks.onToolCallStart(idx, tc.id, tc.name);
-      if (tc.arguments.length > 0) callbacks.onToolCallDelta(idx, tc.id, tc.arguments);
-    }
-  };
+  const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
   // Upstream `index` -> our tool call slot. Some OpenAI-compatible upstreams
   // send parallel calls under one index (or none) and tell them apart only by
   // `id`: an id seen before resumes its call, a new one starts a new call
@@ -1129,14 +1093,8 @@ export function createChatStreamParser(
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
         const p = parsed as Record<string, unknown>;
 
-        if (typeof p.id === 'string' && p.id.length > 0) {
-          id = p.id;
-          seenId = true;
-        }
-        if (typeof p.model === 'string' && p.model.length > 0) {
-          model = p.model;
-          seenModel = true;
-        }
+        if (typeof p.id === 'string' && p.id.length > 0) id = p.id;
+        if (typeof p.model === 'string' && p.model.length > 0) model = p.model;
 
         if (p.usage && typeof p.usage === 'object') {
           usage = extractReportedUsage(p, 'openai-chat-completions');
@@ -1148,7 +1106,6 @@ export function createChatStreamParser(
         const choices = Array.isArray(p.choices) ? p.choices : [];
         const firstChoice = choices[0] && typeof choices[0] === 'object'
           ? choices[0] as Record<string, unknown> : null;
-        if (firstChoice && seenId && seenModel) callbacks.onChoice?.();
         const delta = firstChoice?.delta && typeof firstChoice.delta === 'object'
           ? firstChoice.delta as Record<string, unknown> : null;
 
@@ -1194,22 +1151,18 @@ export function createChatStreamParser(
           const tcName = typeof fn.name === 'string' && fn.name.length > 0
             ? fn.name : (existing?.name ?? '');
           const argsDelta = typeof fn.arguments === 'string' ? fn.arguments : '';
-          const nextArgs = (existing?.arguments ?? '') + argsDelta;
-          const wasStarted = existing?.started === true;
-          // Defer onToolCallStart until a name arrives so namespace lookups see the flattened name.
-          const started = wasStarted || tcName.length > 0;
+
+          if (!existing) {
+            callbacks.onToolCallStart(idx, tcId, tcName);
+          }
 
           toolCalls.set(idx, {
             id: tcId,
             name: tcName,
-            arguments: nextArgs,
-            started,
+            arguments: (existing?.arguments ?? '') + argsDelta,
           });
 
-          if (!wasStarted && started) {
-            callbacks.onToolCallStart(idx, tcId, tcName);
-            if (nextArgs.length > 0) callbacks.onToolCallDelta(idx, tcId, nextArgs);
-          } else if (wasStarted && argsDelta.length > 0) {
+          if (argsDelta.length > 0) {
             callbacks.onToolCallDelta(idx, tcId, argsDelta);
           }
         }
@@ -1218,10 +1171,9 @@ export function createChatStreamParser(
       if (done) {
         flushHeldReasoning();
         if (finishReason !== null || sawDoneMarker) {
-          const sortedCalls = [...toolCalls.entries()].sort((a, b) => a[0] - b[0]);
-          flushPendingToolCalls(sortedCalls);
-          const sorted = sortedCalls
-            .map(([index, { id: callId, name, arguments: args }]) => ({ index, id: callId, name, arguments: args }));
+          const sorted = [...toolCalls.entries()]
+            .sort((a, b) => a[0] - b[0])
+            .map(([index, tc]) => ({ index, ...tc }));
           callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted });
         }
       }

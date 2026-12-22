@@ -6,9 +6,7 @@ import {
   renderCanonicalRequestToAnthropicMessagesBody,
   renderCanonicalRequestToOpenAIChatBody,
   renderCanonicalRequestToOpenAIResponsesBody,
-  namespacedToolNames,
   type CanonicalLlmRequest,
-  type NamespacedToolNames,
 } from './canonical.js';
 import {
   encodeJson,
@@ -32,24 +30,24 @@ export interface ServiceApiRequestTransformResult {
    * seller wrote on its own for a client that did not ask.
    */
   includeReasoning: boolean;
-  /**
-   * The functions flattened out of the request's `namespace` tools, by the name the seller sees. Pass it to
-   * `createStreamingAdapter` and `transformResponse`, which then return a call to one of them to a Responses
-   * client with the tool's own name and its `namespace`, as the client defined it.
-   */
-  namespacedTools: NamespacedToolNames;
-  /**
-   * The output cap the request set, or null. Pass it to `createStreamingAdapter` and `transformResponse`:
-   * if the reply reaches the cap and any tool call's arguments are incomplete, the response adapters can
-   * infer a length stop when the seller reports `tool_calls`, `stop`, or no finish reason.
-   */
-  maxOutputTokens: number | null;
 }
 
 export interface ServiceApiRequestTransformOptions {
   from: ServiceApiProtocol;
   to: ServiceApiProtocol;
   streamRequested?: boolean;
+  /**
+   * Off by default. For `openai-chat-completions` targets that accept Anthropic-style `cache_control`,
+   * preserve client-declared breakpoints (including request-level `cache_control` and validated
+   * `ttl: '5m' | '1h'`; other `ttl` values are omitted) without synthesizing new ones. Each marker
+   * stays on the exact system block, tool definition, tool result, or content part the client marked
+   * (splitting multi-block text around breakpoints); a marked tool call closes the prefix on preceding
+   * assistant text when present and is omitted when no text precedes it, while images, blank text, and
+   * discarded blocks or tools are never marked. Strict upstreams may reject `cache_control` or
+   * content-part arrays on text-only `system`, `assistant`, or `tool` messages; the adapter does not
+   * retry without them.
+   */
+  chatCacheControl?: boolean;
 }
 
 const CLIENT_STREAM_REQUESTED_HEADER = 'x-antseed-client-stream-requested';
@@ -77,6 +75,7 @@ const REQUEST_RENDERERS: Partial<Record<ServiceApiProtocol, RequestRenderer>> = 
       // A model's own earlier reasoning, which a Responses or Messages client returns, goes back to it
       // (see normalizeOpenAIResponsesRequestBody, adapterThinkingTextFor); a plain rendering leaves it out.
       reasoningContent: true,
+      cacheControl: options.chatCacheControl === true,
     },
   ),
   'openai-responses': (request, options) => renderCanonicalRequestToOpenAIResponsesBody(
@@ -107,20 +106,15 @@ export function transformRequest(
 
   const normalized = normalize(body);
   const streamRequested = options.streamRequested ?? normalized.stream;
-  const responseContext = {
-    streamRequested,
-    requestedModel: normalized.model,
-    includeReasoning: requestsReasoningState(options.from, body),
-    maxOutputTokens: normalized.maxOutputTokens ?? null,
-  };
   if (options.from === options.to) {
     const repairedBody = options.from === 'openai-responses'
       ? repairLegacyResponsesItemIds(body)
       : null;
     return {
       request: repairedBody ? { ...request, body: encodeJson(repairedBody) } : request,
-      ...responseContext,
-      namespacedTools: {},
+      streamRequested,
+      requestedModel: normalized.model,
+      includeReasoning: requestsReasoningState(options.from, body),
     };
   }
 
@@ -143,8 +137,9 @@ export function transformRequest(
       headers: transformedHeaders,
       body: encodeJson(transformedBody),
     },
-    ...responseContext,
-    namespacedTools: namespacedToolNames(normalized),
+    streamRequested,
+    requestedModel: normalized.model,
+    includeReasoning: requestsReasoningState(options.from, body),
   };
 }
 

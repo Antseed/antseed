@@ -41,6 +41,7 @@ import {
 } from './x402.js'
 import type { ApiKeyRecord, GatewayStore, PresetRecord, RequestError, RequestRouter } from './store.js'
 import { GATEWAY_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
+import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
 import { streamFingerprint, type ResumableStream, type StreamResumeStore } from './stream-resume.js'
 import type { RetailPriceMap } from '@antseed/node/retail-prices'
 
@@ -68,6 +69,7 @@ const HOP_BY_HOP = new Set([
   'proxy-authenticate',
   'proxy-authorization',
   'te',
+  'trailer',
   'trailers',
   'transfer-encoding',
   'upgrade',
@@ -907,7 +909,7 @@ export class GatewayServer {
   private _forward(req: http.IncomingMessage, res: http.ServerResponse, request: ForwardedRequest): void {
     const { tag, key, method, startedAt, endUser, body } = request
     const buyerPort = this._options.buyerPort
-    let finish: ((status: number, buyerRequestId: string | null) => void) | null = null
+    let finish: ((status: number, buyerRequestId: string | null, acceptanceStatus?: number) => void) | null = null
     let sentToBuyer = false
     try {
       this._log(`gateway request: key=${key.id} identity=${key.buyerIdentity} ${method} ${request.path} -> ${request.buyerPath}`)
@@ -940,10 +942,11 @@ export class GatewayServer {
       let usageReader: ResponseUsageReader | null = null
 
       let clientClosed = false
+      let upstreamInterrupted = false
       let finished = false
       // The answer, when it is kept for a retry of this request (see stream-resume.ts).
       let resumable: ResumableStream | null = null
-      finish =(status: number, buyerRequestId: string | null): void => {
+      finish = (status: number, buyerRequestId: string | null, acceptanceStatus: number = status): void => {
         if (finished) return
         finished = true
         const finishedAt = Date.now()
@@ -954,7 +957,7 @@ export class GatewayServer {
         let videoJobId: string | null = null
         try {
           videoJobId = videoCreateChunks && request.video
-            ? nativeVideoAcceptance(request.video.protocol, { requestId: tag, statusCode: status, headers: {}, body: Buffer.concat(videoCreateChunks) })
+            ? nativeVideoAcceptance(request.video.protocol, { requestId: tag, statusCode: acceptanceStatus, headers: {}, body: Buffer.concat(videoCreateChunks) })
             : null
         } catch (error) {
           this._log(`gateway could not read video acceptance for ${tag}: ${errorMessage(error)}`)
@@ -1017,11 +1020,13 @@ export class GatewayServer {
       }
 
       let upstream: http.ClientRequest
+      let onUpstreamResponseError: ((detail?: string) => void) | null = null
       // Set while the request waits for a restarting buyer.
       let retryTimer: ReturnType<typeof setTimeout> | null = null
       let refusedSince: number | null = null
       const send = (): void => {
         retryTimer = null
+        onUpstreamResponseError = null
         upstream = http.request({
           hostname: '127.0.0.1',
           port: buyerPort,
@@ -1075,12 +1080,31 @@ export class GatewayServer {
               upstream.destroy()
             }) ?? null
           }
-          upstreamRes.once('error', () => {
-            finish!(status, buyerRequestId)
-            // The buyer's answer broke off: end the client's too, rather than leave it waiting.
+          const abortUpstreamStream = (detail?: string): void => {
+            if (finished || upstreamInterrupted || clientClosed || upstreamRes.complete) return
+            upstreamInterrupted = true
+            const message = detail
+              ? `Upstream response stream interrupted: ${detail}`
+              : 'Upstream response stream ended before completing'
+            this._log(`gateway upstream stream interrupted: key=${key.id} tag=${tag} (${message})`)
+            if (!gatewayError) {
+              gatewayError = { code: 'upstream_stream_interrupted', message }
+            }
+            const recordedStatus = !res.headersSent ? 502 : (status >= 400 ? status : 502)
+            finish!(recordedStatus, buyerRequestId, status)
+            // The buyer's answer broke off: abort the client's transfer too, rather than leave it waiting.
             if (resumable) resumable.fail()
-            else res.destroy()
-          })
+            else if (!res.headersSent) {
+              if (!res.destroyed && !res.writableEnded) {
+                sendError(res, 502, 'api_error', 'upstream_stream_interrupted', message)
+              }
+            } else if (!res.destroyed && !res.writableEnded) {
+              upstreamRes.unpipe(res)
+              res.destroy()
+            }
+          }
+          onUpstreamResponseError = abortUpstreamStream
+          observeResponseInterruption(upstreamRes, abortUpstreamStream)
           // A client that dropped while its answer is kept is not finished yet: the answer is still being generated.
           res.once('close', () => { if (!resumable?.waitingForRetry) finish!(status, buyerRequestId) })
           const modelListPolicy = request.modelListPolicy
@@ -1088,6 +1112,7 @@ export class GatewayServer {
             const chunks: Buffer[] = []
             upstreamRes.on('data', (chunk: Buffer) => chunks.push(chunk))
             upstreamRes.once('end', () => {
+              if (upstreamInterrupted) return
               const answer = filterModelAnswer(Buffer.concat(chunks), modelListPolicy, request.hideVideoModels)
               res.writeHead(answer.status, { ...responseHeaders, 'content-length': String(answer.body.length) })
               res.end(answer.body)
@@ -1113,6 +1138,7 @@ export class GatewayServer {
             }
             upstreamRes.on('data', collect)
             upstreamRes.once('end', async () => {
+              if (upstreamInterrupted) return
               if (passThrough) {
                 finish!(status, buyerRequestId)
                 return
@@ -1143,6 +1169,7 @@ export class GatewayServer {
             }
             upstreamRes.on('data', collect)
             upstreamRes.once('end', () => {
+              if (upstreamInterrupted) return
               const answer = passThrough ? null : this._ownVideoJobHold(key, Buffer.concat(chunks))
               const body = answer ?? Buffer.from(JSON.stringify({ error: { code: 'video_jobs_held', message: VIDEO_JOBS_HELD_MESSAGE, jobs: [] } }))
               delete responseHeaders['transfer-encoding']
@@ -1153,34 +1180,44 @@ export class GatewayServer {
             return
           }
           res.writeHead(status, responseHeaders)
-          if (contentType.startsWith('text/event-stream')) res.flushHeaders?.()
+          const finishCompleteStream = (): boolean => {
+            const streamError = readStreamErrorTrailer(upstreamRes)
+            if (streamError) {
+              gatewayError = streamError
+              finish!(status >= 400 ? status : 502, buyerRequestId, status)
+              return true
+            }
+            // An interrupted download is not charged: the job stays committed until it is downloaded in full.
+            videoDelivered = videoStream
+            finish!(status, buyerRequestId)
+            return false
+          }
           if (resumable) {
             const kept = resumable
             kept.attach(res)
             upstreamRes.on('data', (chunk: Buffer) => kept.append(chunk))
             upstreamRes.once('end', () => {
-              finish!(status, buyerRequestId)
-              kept.end()
-            })
-            upstreamRes.once('close', () => {
-              if (upstreamRes.complete) return
-              finish!(status, buyerRequestId)
-              kept.fail()
+              if (upstreamInterrupted) return
+              const failed = finishCompleteStream()
+              kept.end({ keepForRetry: !failed })
             })
             return
           }
-          upstreamRes.pipe(res)
           upstreamRes.once('end', () => {
-            // An interrupted download is not charged: the job stays committed until it is downloaded in full.
-            videoDelivered = videoStream
-            finish!(status, buyerRequestId)
+            if (upstreamInterrupted) return
+            finishCompleteStream()
           })
+          upstreamRes.pipe(res)
         })
 
         upstream.on('error', (error) => {
           // Destroying the buyer request for a client that left fails it too; that is the client's cancel, not a buyer outage.
           if (clientClosed) {
             closedByClient()
+            return
+          }
+          if (onUpstreamResponseError) {
+            onUpstreamResponseError(error.message)
             return
           }
           // Refused: the buyer never saw the request and is restarting, so it is safe to send again.
@@ -1224,7 +1261,7 @@ export class GatewayServer {
       }
       // A client that disconnects mid-stream should stop the paid request too, unless its answer is kept for its retry.
       res.once('close', () => {
-        if (res.writableFinished) return
+        if (res.writableFinished || upstreamInterrupted) return
         if (resumable?.detach(res)) {
           this._log(`gateway client dropped a stream, kept for its retry: key=${key.id} tag=${tag}`)
           return
