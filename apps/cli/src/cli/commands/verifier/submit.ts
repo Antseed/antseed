@@ -620,6 +620,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       const { submitted, recovered, rerun, failed, deferred, held, unsent } = tally
       heldForRun += tally.heldForRun
       applySendTallyToReport(report, tally, toSubmit, ledger, heldModels)
+      if (!report.skipped) await rereadBalanceAfterSend(report, tally, () => verifierClient.provider.getBalance(address))
       if (report.idle) await recheckStuckSubmit()
       if (deferred > 0) {
         console.warn(chalk.yellow(`${deferred} model(s) were not sent after the unmined transaction; the next submit or watch tick sends them.`))
@@ -945,6 +946,25 @@ export async function readSubmitGasTelemetry(input: {
     auditorUsesBuyerIdentity: input.source === 'data-dir',
     ethBalanceWei: await input.getBalance(input.address).catch(() => null),
   }
+}
+
+/**
+ * Reads the balance once more after a batch that may have broadcast something, since its gas came out of the first
+ * reading. A reading that fails, takes too long or cannot include the batch yet ends no gas alert.
+ */
+export async function rereadBalanceAfterSend(
+  report: SubmitReport, tally: Pick<SendLoopTally, 'submitted' | 'notMined' | 'failures'>, getBalance: () => Promise<bigint>, timeoutMs = 5_000,
+): Promise<void> {
+  if (tally.submitted === 0 && !tally.failures.some((failure) => failure.stage === 'transaction')) return
+  let timer: NodeJS.Timeout | undefined
+  const after = await Promise.race([
+    getBalance().catch(() => null),
+    new Promise<null>((resolve) => { timer = setTimeout(resolve, timeoutMs, null) }),
+  ])
+  clearTimeout(timer)
+  // Unchanged after a send: the RPC node is behind.
+  report.ethBalanceBeforeSend = after === null || after === report.ethBalanceWei || tally.notMined > 0
+  if (after !== null) Object.assign(report, { ethBalanceWei: after, ethBalanceAt: Date.now() })
 }
 
 /**

@@ -70,6 +70,8 @@ export interface SubmitHealth {
   ethBalanceWei: string | null
   /** When `ethBalanceWei` was actually read from the chain; null before any read. */
   ethBalanceAt?: number | null
+  /** Transactions sent since may have lowered `ethBalanceWei`, so it ends no gas alert. */
+  ethBalanceBeforeSend?: true
   /** The wallet the last submit signed with. Local only: no alert, webhook or console response carries it. */
   auditorAddress: string | null
   /** True when `submit` fell back to the buyer signing identity instead of a separate auditor keystore. */

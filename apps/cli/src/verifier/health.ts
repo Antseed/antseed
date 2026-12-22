@@ -470,6 +470,10 @@ export interface SubmitReport {
   /** True when `submit` is signing with the buyer hot wallet rather than a separate auditor keystore. */
   auditorUsesBuyerIdentity?: boolean
   ethBalanceWei?: bigint | null
+  /** Unix ms when `ethBalanceWei` was read, when not at the end. */
+  ethBalanceAt?: number
+  /** As `SubmitHealth.ethBalanceBeforeSend`; unset when nothing was sent. */
+  ethBalanceBeforeSend?: boolean
   /** Transactions still pending, so nothing (more) was sent. */
   pendingTxCount?: number
   /** A transaction went through now. */
@@ -524,17 +528,18 @@ export function lostEpochNoticeExpired(lostEpoch: string, currentEpoch: string):
 
 function nextSubmitGasState(
   previous: SubmitHealth,
-  report: Pick<SubmitReport, 'auditorAddress' | 'auditorUsesBuyerIdentity' | 'ethBalanceWei' | 'sent'>,
+  report: SubmitReport,
   kind: SubmitHealthKind,
   now: number,
-): Pick<SubmitHealth, 'ethBalanceWei' | 'ethBalanceAt' | 'auditorAddress' | 'usesBuyerIdentity' | 'gasOut'> {
+): Pick<SubmitHealth, 'ethBalanceWei' | 'ethBalanceAt' | 'ethBalanceBeforeSend' | 'auditorAddress' | 'usesBuyerIdentity' | 'gasOut'> {
   const auditorAddress = report.auditorAddress ?? previous.auditorAddress
   const usesBuyerIdentity = report.auditorAddress ? report.auditorUsesBuyerIdentity : previous.usesBuyerIdentity
   // A snapshot without an address may be of the same wallet, so its gas failure stands until a top-up or a send.
   const sameAuditor = previous.auditorAddress === null || auditorAddress === previous.auditorAddress
   const freshWei = report.ethBalanceWei ?? null
   const ethBalanceWei = freshWei !== null ? freshWei.toString() : (sameAuditor ? previous.ethBalanceWei : null)
-  const ethBalanceAt = freshWei !== null ? now : (sameAuditor ? (previous.ethBalanceAt ?? null) : null)
+  const ethBalanceAt = freshWei !== null ? (report.ethBalanceAt ?? now) : (sameAuditor ? (previous.ethBalanceAt ?? null) : null)
+  const ethBalanceBeforeSend = report.ethBalanceBeforeSend ?? (freshWei === null && previous.ethBalanceBeforeSend)
   const previousGasOut = sameAuditor
     ? (previous.gasOut ?? (previous.kind === 'gas_out' ? { at: previous.at, balanceWei: previous.ethBalanceWei } : null))
     : null
@@ -550,6 +555,7 @@ function nextSubmitGasState(
   return {
     ethBalanceWei,
     ethBalanceAt,
+    ...(ethBalanceBeforeSend ? { ethBalanceBeforeSend: true as const } : {}),
     auditorAddress,
     ...(usesBuyerIdentity ? { usesBuyerIdentity: true } : {}),
     gasOut,

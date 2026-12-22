@@ -170,7 +170,7 @@ function checkGas(submit: NonNullable<VerifierHealthV1['submit']>, { add, over, 
       data: gasData,
     })
     supersede('verifier.gas_out')
-  } else if (balance !== null && (freshBalance || submit.ok)) {
+  } else if (balance !== null && !submit.ethBalanceBeforeSend && (freshBalance || submit.ok)) {
     over('verifier.gas_ok', 'verifier.gas_low', 'verifier.gas_out')
   }
 }

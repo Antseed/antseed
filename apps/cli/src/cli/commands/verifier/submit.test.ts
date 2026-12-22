@@ -16,7 +16,7 @@ import { verifierIssueEvent } from '../../../gateway/alerts/events.js'
 import { checkVerifier, verifierSummary } from '../../../gateway/alerts/verifier.js'
 import {
   applyNothingToSend, applySendTallyToReport, earlierAttemptToCheck, everythingOnChain, ownEpochSubmissions,
-  readLiveConfirmationDeadline, readSubmitGasTelemetry, recheckAuditBeforeSend, RunInProgressError, recheckStuckSubmitOnIdle, recordSubmitCatch,
+  readLiveConfirmationDeadline, readSubmitGasTelemetry, recheckAuditBeforeSend, RunInProgressError, recheckStuckSubmitOnIdle, recordSubmitCatch, rereadBalanceAfterSend,
   sameSellerResults, sendModelAudits, shouldRecordSubmitHealth, standingSubmissions, SubmissionCancelledError, unsubmittedModelsFor, withLedgerKey,
   type SendLoopDeps,
 } from './submit.js'
@@ -861,6 +861,41 @@ test('a submit that held every audit for a run ends no earlier failure, and a st
     assert.equal(calls.sent.length, 0)
   } finally {
     await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('the balance is read again after a send: a batch that spends a top-up warns, and a failed second reading ends no gas alert', async () => {
+  const before = 1_100_000_000_000_000n
+  const cases: Array<{ name: string; read: () => Promise<bigint>; submitted?: number; unmined?: boolean; expect: [string[], boolean, string] }> = [
+    { name: 'spent below the level', read: async () => 900_000_000_000_000n, expect: [['verifier.gas_low'], false, '900000000000000'] },
+    { name: 'still enough', read: async () => 1_050_000_000_000_000n, expect: [[], true, '1050000000000000'] },
+    { name: 'the second reading fails', read: async () => { throw new Error('RPC down') }, expect: [[], false, String(before)] },
+    { name: 'the second reading hangs', read: () => new Promise(() => undefined), expect: [[], false, String(before)] },
+    { name: 'the RPC node is behind', read: async () => before, expect: [[], false, String(before)] },
+    { name: 'a transaction is not mined yet', read: async () => before - 1n, unmined: true, expect: [[], false, String(before - 1n)] },
+    { name: 'nothing was sent', read: async () => { throw new Error('not read again') }, submitted: 0, expect: [[], true, String(before)] },
+  ]
+  for (const { name, read, submitted = 1, unmined, expect } of cases) {
+    const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-balance-'))
+    try {
+      const gas = async (report: SubmitReport) => {
+        await recordSubmitHealth(dir, report)
+        const health = (await readVerifierHealth(dir))!
+        const { issues, recovered } = checkVerifier({ health, watchAlive: true }, Date.now())
+        return [issues.map(({ type }) => type).filter((type) => type.startsWith('verifier.gas')), recovered.some(({ type }) => type === 'verifier.gas_ok'), health.submit!.ethBalanceWei]
+      }
+      assert.deepEqual(await gas({ errors: [], ethBalanceWei: 1n }), [['verifier.gas_low'], false, '1'])
+      const report: SubmitReport = { errors: [], ethBalanceWei: before, sent: submitted > 0 }
+      const startedAt = Date.now()
+      await rereadBalanceAfterSend(report, { submitted, notMined: unmined ? 1 : 0, failures: [] }, read, 20)
+      assert.deepEqual(await gas(report), expect, name)
+      if (report.ethBalanceAt) assert.ok(report.ethBalanceAt >= startedAt && (await readVerifierHealth(dir))!.submit!.ethBalanceAt === report.ethBalanceAt, 'the time of the reading')
+      if (!report.ethBalanceBeforeSend) continue
+      assert.equal((await gas({ errors: [], idle: true }))[1], false, `${name}: nor does a later submit that reads no balance`)
+      assert.equal((await gas({ errors: [], idle: true, ethBalanceWei: before }))[1], true, `${name}: the next reading does`)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   }
 })
 
