@@ -6,7 +6,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
-## 2026-12-22 — CLI 0.1.286, Node 0.2.208
+## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 
 ### Packages
 
@@ -28,6 +28,10 @@ This project uses selective package publishing. Each release entry lists the pub
 - `@antseed/cli@0.1.286`
 - `@antseed/payments@0.1.135`
 - `@antseed/relay@0.1.3`
+
+### Desktop
+
+- `@antseed/desktop@0.2.117`
 
 ### Added
 
