@@ -55,24 +55,35 @@ interface WebCheckout {
   completed: () => boolean
 }
 
+interface DepositPaths {
+  dataDir: string
+  configPath: string
+}
+
+/** The pay page's server, on the chain and contracts this command uses: `--config` can name a file outside the data directory. */
+export async function createWebCheckoutServer(config: AntseedConfig, { dataDir, configPath }: DepositPaths, onPaymentCompleted: () => void) {
+  const { createServer } = await import('@antseed/payments')
+  const rawHex = process.env['ANTSEED_IDENTITY_HEX'] || undefined
+  return createServer({
+    port: PAYMENTS_PORT,
+    dataDir,
+    configPath,
+    chainOverrides: { ...requireCryptoConfig(config) },
+    identityHex: rawHex ? rawHex.replace(/^0x/i, '') : undefined,
+    onPaymentCompleted,
+  })
+}
+
 /**
  * Serve the connected-wallet deposit page for the duration of the watch, for
  * users who prefer funding from a browser-extension wallet over sending to
  * the hot wallet. Returns null when the port is taken (e.g. the desktop app's
  * portal is running) — the QR/address flow works regardless.
  */
-async function startWebCheckout(dataDir: string, amountUsdc: string | null): Promise<WebCheckout | null> {
+async function startWebCheckout(config: AntseedConfig, paths: DepositPaths, amountUsdc: string | null): Promise<WebCheckout | null> {
   try {
-    const { createServer } = await import('@antseed/payments')
     let done = false
-    const rawHex = process.env['ANTSEED_IDENTITY_HEX'] || undefined
-    const identityHex = rawHex ? rawHex.replace(/^0x/i, '') : undefined
-    const server = await createServer({
-      port: PAYMENTS_PORT,
-      dataDir,
-      identityHex,
-      onPaymentCompleted: () => { done = true },
-    })
+    const server = await createWebCheckoutServer(config, paths, () => { done = true })
     await server.listen({ port: PAYMENTS_PORT, host: '127.0.0.1' })
     const token = (server as unknown as { bearerToken?: string }).bearerToken ?? ''
     const params = new URLSearchParams()
@@ -146,7 +157,7 @@ interface WatchContext {
   initialTotal: bigint | null
 }
 
-async function makeWatchContext(config: AntseedConfig, dataDir: string, address: string, amountUsdc: string | null): Promise<WatchContext> {
+async function makeWatchContext(config: AntseedConfig, paths: DepositPaths, address: string, amountUsdc: string | null): Promise<WatchContext> {
   const depositsClient = createDepositsClient(config)
   const depositsTotal = async (): Promise<bigint | null> => {
     try {
@@ -156,7 +167,7 @@ async function makeWatchContext(config: AntseedConfig, dataDir: string, address:
       return null
     }
   }
-  const web = await startWebCheckout(dataDir, amountUsdc)
+  const web = await startWebCheckout(config, paths, amountUsdc)
   return { config, address, web, depositsTotal, initialTotal: await depositsTotal() }
 }
 
@@ -371,6 +382,7 @@ async function depositOnchain(config: AntseedConfig, dataDir: string, amount: st
 export async function runDepositAction(cmd: Command, options: DepositCommandOptions): Promise<void> {
   const globalOpts = getGlobalOptions(cmd)
   const config = await loadConfig(globalOpts.config)
+  const paths = { dataDir: globalOpts.dataDir, configPath: globalOpts.config }
 
   try {
     if (options.onchain) {
@@ -383,10 +395,15 @@ export async function runDepositAction(cmd: Command, options: DepositCommandOpti
     if (crypto.depositRelayAddress && await createDepositRelayClient(config).refusesPlainSignature(wallet, crypto.usdcContractAddress)) {
       console.log('')
       console.log(chalk.yellow(`${UNSUPPORTED_WALLET_MESSAGE} Pay from a connected wallet instead.`))
-      const stuck = await createDepositsClient(config).getUSDCBalance(address).catch(() => 0n)
-      if (stuck > 0n) console.log(chalk.dim(stuckUsdcHint(stuck)))
+      const depositsClient = createDepositsClient(config)
+      const hint = await Promise.all([
+        depositsClient.getUSDCBalance(address),
+        depositsClient.getBuyerBalance(address),
+        depositsClient.getBuyerCreditLimit(address),
+      ]).then(([usdc, deposits, limit]) => stuckUsdcHint(usdc, limit - deposits.available - deposits.reserved), () => null)
+      if (hint) console.log(chalk.dim(hint))
       console.log('')
-      if (options.watch) await depositFromConnectedWallet(await makeWatchContext(config, globalOpts.dataDir, address, options.amount ?? null))
+      if (options.watch) await depositFromConnectedWallet(await makeWatchContext(config, paths, address, options.amount ?? null))
       return
     }
     const amountBaseUnits = options.amount ? parseUsdcToBaseUnits(options.amount) : null
@@ -415,7 +432,7 @@ export async function runDepositAction(cmd: Command, options: DepositCommandOpti
       return
     }
 
-    const ctx = await makeWatchContext(config, globalOpts.dataDir, address, options.amount ?? null)
+    const ctx = await makeWatchContext(config, paths, address, options.amount ?? null)
     printWebCheckoutHint(ctx.web)
 
     const proxyPort = config.buyer.proxyPort

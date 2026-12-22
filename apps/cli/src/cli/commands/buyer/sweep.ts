@@ -219,16 +219,16 @@ export function registerBuyerSweepCommand(buyerCmd: Command): void {
         ])
         balanceSpinner.succeed(`Hot wallet holds ${formatUsdc(usdcBalance)} USDC — relay fee is fixed at ${formatUsdc(fee)} USDC`)
 
-        if (unsupported) {
-          console.error(chalk.red(`Error: ${UNSUPPORTED_WALLET_MESSAGE}`))
-          if (usdcBalance > 0n) console.error(chalk.dim(stuckUsdcHint(usdcBalance)))
-          process.exit(1)
-        }
-
         // Deposits caps the credited balance at the buyer's credit limit;
         // the sweep would revert whole if the net pushed past it.
         const depositsBalance = initialDeposits.available + initialDeposits.reserved
         const headroom = creditLimit > depositsBalance ? creditLimit - depositsBalance : 0n
+        if (unsupported) {
+          console.error(chalk.red(`Error: ${UNSUPPORTED_WALLET_MESSAGE}`))
+          const hint = stuckUsdcHint(usdcBalance, headroom)
+          if (hint) console.error(chalk.dim(hint))
+          process.exit(1)
+        }
         if (headroom === 0n) {
           console.error(chalk.red(`Error: Your deposits balance is at its credit limit (${formatUsdc(creditLimit)} USDC).`))
           console.error(chalk.dim('Spend or withdraw before sweeping more.'))

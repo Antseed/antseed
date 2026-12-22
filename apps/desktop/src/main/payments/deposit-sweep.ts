@@ -63,6 +63,9 @@ function sendDepositWatchStatus(status: DepositWatchStatus): void {
   if (status.phase === 'received' || status.phase === 'credited') {
     if (closeCheckoutWindows()) focusMainWindow();
   }
+  // A checkout opened before the wallet check answered would deliver to a
+  // wallet the sweep can't empty: close it, the deposit view says why.
+  if (status.reason === 'unsupported-wallet' && closeCheckoutWindows()) focusMainWindow();
   getMainWindow()?.webContents.send('deposits:watch-status', status);
 }
 
