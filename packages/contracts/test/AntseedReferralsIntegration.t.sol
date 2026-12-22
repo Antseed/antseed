@@ -507,6 +507,32 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
         referrals.claimRefereeRewards(buyer, 6);
     }
 
+    /// @notice A paid sale by the referrer that earns no points adds nothing to any reward,
+    ///         so the epoch still counts, with only the points from other sellers.
+    function test_referrerSaleWithoutPointsKeepsTheEpoch() public {
+        _warpEpoch(5);
+        _createSeller(REFERRER_PK);
+        _fund(buyer, 60e6);
+        _bindPre(BUYER_PK);
+        _setOperator(BUYER_PK, operator);
+        _spend(BUYER_PK, SELLER1_PK, keccak256("z1"), 6e6);
+
+        _warpEpoch(6);
+        _spend(BUYER_PK, SELLER1_PK, keccak256("z2"), 6e6);
+        accounting.setMinimumAccountedPoolPower(type(uint256).max); // every pool is too small now
+        _spend(BUYER_PK, REFERRER_PK, keccak256("z3"), 7e6);
+        assertEq(deposits.uniqueSellersCharged(buyer), 2); // the sale was paid
+        assertEq(accounting.sellerAgentIdByEpoch(6, referrer), 0);
+        assertEq(accounting.totalBuyerPointsByEpoch(6), 9e6);
+
+        _warpEpoch(8);
+        assertEq(referrals.qualifyingPoints(buyer, 6), 9e6);
+        uint256 half = referrals.pendingRefereeReward(buyer, 5);
+        assertGt(half, 0);
+        vm.prank(operator);
+        assertEq(referrals.claimRefereeRewards(buyer, 6), half); // the same as epoch 5, without the sale
+    }
+
     /// @notice A Safe or Coinbase Smart Wallet operator signs BindOperator
     ///         through ERC-1271, and is then paid as the buyer's operator.
     function test_endToEnd_bindWithSignaturesErc1271Operator() public {

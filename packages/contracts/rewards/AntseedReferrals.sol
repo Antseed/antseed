@@ -39,9 +39,12 @@ import { AntseedRewardPayout } from "./AntseedRewardPayout.sol";
  *         starving a later claim.
  *
  *         Qualifying points. Usage counts only inside the window that starts
- *         at the bind epoch. An epoch in which the referrer itself sold, under
- *         any agent and to anyone, counts for nothing: neither side is paid, so
- *         a referrer cannot fund its own sales through the buyer's half either.
+ *         at the bind epoch. An epoch in which a sale by the referrer earned
+ *         usage points, under any agent and to anyone, counts for nothing:
+ *         neither side is paid, so a referrer cannot fund its own sales through
+ *         the buyer's half either. A sale that earned no points (such as one
+ *         from a pool below accounting's minimum) adds nothing to any reward,
+ *         so it does not cost the epoch.
  *         A finalized epoch never changes: selling later takes nothing back.
  *         Nothing pays until the buyer has earned `activationMinSpend` points
  *         over at least `activationMinWeeks` counted epochs of the window; then
@@ -88,11 +91,12 @@ import { AntseedRewardPayout } from "./AntseedRewardPayout.sol";
  *           - allocatedMax is sized over every buyer's points in the epoch,
  *             bound or not, while only bound, qualifying buyers can claim. The
  *             part of allocatedMax no qualifying claim reaches (unbound
- *             buyers, spend past the cap or window, epochs the referrer sold in,
- *             disqualified or never-activated bindings) and referrer halves
- *             past the cap that nobody submits are never minted: they stay
- *             unminted in AntseedEmissionsGate, outside settleEpochRemainder,
- *             which releases only maxBudget - allocatedMax.
+ *             buyers, spend past the cap or window, epochs dropped for a sale
+ *             by the referrer, disqualified or never-activated bindings) and
+ *             referrer halves past the cap that nobody submits are never
+ *             minted: they stay unminted in AntseedEmissionsGate, outside
+ *             settleEpochRemainder, which releases only
+ *             maxBudget - allocatedMax.
  *
  *         Known limits.
  *           - The seller rule and the referrer cap are per address: a referrer
@@ -103,6 +107,10 @@ import { AntseedRewardPayout } from "./AntseedRewardPayout.sol";
  *             removing the old id from the gate leaves this contract able to pay
  *             its past epochs, while a replacement under the same id strands
  *             what is still unclaimed in them.
+ *           - A replacement starts with its constructor config and cannot set
+ *             one for past epochs. If this contract's config was ever changed,
+ *             the replacement must carry over its history to keep the rules of
+ *             buyers already bound.
  */
 contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, ReentrancyGuard {
     // ─── Constants ───────────────────────────────────────────────────
@@ -483,7 +491,7 @@ contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, Reentran
         uint256 prior;
         uint256 atEpoch;
         for (uint256 e = boundAt; e <= scanEnd; ++e) {
-            // Accounting records a seller in the call that books its sale's points.
+            // Accounting records a seller only when, and always when, its sale earns points.
             if (usageAccounting.sellerAgentIdByEpoch(e, binding.referrer) != 0) continue;
             uint256 points = usageAccounting.buyerPointsByEpoch(e, buyer);
             if (points == 0) continue;
