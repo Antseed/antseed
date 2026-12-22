@@ -674,6 +674,8 @@ function rendezvousPick<T>(pool: T[], weights: number[], peerId: (candidate: T) 
  * one: four times what it usually takes, never under 30 s or over 2 min.
  * Null when the buyer has too little data on the seller to judge. An image or
  * speech request (`media`) is timed on the seller's media answers alone.
+ * Pass the buyer's own record of the seller on this model (`SellerHealthBook.hasRecord`): counts `stats()` borrows
+ * from its other models carry no timings, and would give a media request the 2 min a known seller gets.
  */
 export function adaptiveFirstTokenTimeoutMs(
   stats: SellerHealthStats | null,
