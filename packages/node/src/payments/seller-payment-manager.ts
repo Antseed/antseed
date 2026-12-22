@@ -2259,8 +2259,9 @@ export class SellerPaymentManager {
   private _restorePendingTopUp(channel: StoredChannel, onChainDeposit: bigint, onChainDeadline: number): void {
     const channelId = channel.sessionId;
     this._syncReserveWithChain(channelId, onChainDeposit, onChainDeadline);
-    if (!channel.latestReserveAuthSig) return;
+    // Judged without the stored top-up: an earlier restart may have forgotten it already.
     if (this.getCumulativeSpend(channelId) > this.getReserveMax(channelId)) this._restartAsks.set(channelId, 0);
+    if (!channel.latestReserveAuthSig) return;
     const newMaxAmount = BigInt(channel.reserveMaxAmount ?? '0');
     const deadline = channel.latestReserveDeadline ?? 0;
     if (newMaxAmount <= onChainDeposit || deadline <= Math.floor(Date.now() / 1000)) {
@@ -3036,6 +3037,19 @@ export class SellerPaymentManager {
     const session = this._channelStore.getActiveChannelByPeer(buyerPeerId, CHANNEL_ROLE.SELLER);
     if (!session) return;
     this._buyerDisconnectMarkers.set(buyerPeerId, {});
+
+    const askedAt = this._restartAsks.get(session.sessionId);
+    if (askedAt && !this._restartWindowPassed(session.sessionId)) {
+      // The buyer can come back and still send what a restart lost: the channel stays as it is until the window ends.
+      setTimeout(() => {
+        try {
+          if (!this._paymentMuxFor?.(buyerPeerId)) this.onBuyerDisconnect(buyerPeerId);
+        } catch (err) {
+          debugWarn(`[SellerPayment] Failed to handle a disconnect after the restart window: ${this._formatError(err)}`);
+        }
+      }, askedAt + RESTART_CATCH_UP_WINDOW_MS - Date.now()).unref();
+      return;
+    }
 
     const settleOnDisconnect = this._config.settleOnDisconnect ?? true;
 

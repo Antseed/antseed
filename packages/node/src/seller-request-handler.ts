@@ -1006,7 +1006,8 @@ export class SellerRequestHandler {
             // for work the seller has not delivered. The preflight reserve
             // check also returns target=spent: it is a hard stop before routing
             // work that cannot fit inside the currently locked reserve.
-            // A restarted seller asks before it closes (askAfterRestart).
+            // A restarted seller asks before it closes (askAfterRestart). The target is capped at the
+            // deposit: the buyer treats a higher one as exhausted even without the code.
             const askAgain = !isBlocked && spm.askAfterRestart(session.sessionId);
             const target = askAgain ? reserveMax : spent;
             const isAlreadyExhausted = reserveMax > 0n && (accepted >= reserveMax || target > reserveMax);

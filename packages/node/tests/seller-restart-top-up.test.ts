@@ -11,8 +11,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { keccak256, verifyTypedData, Wallet, type AbstractSigner } from 'ethers';
-import { computeChannelId } from '@antseed/protocol';
+import { keccak256, verifyTypedData, type AbstractSigner } from 'ethers';
+import { computeChannelId, DEFAULT_TOP_UP_SETTLED_THRESHOLD_BPS } from '@antseed/protocol';
 import { BuyerRequestHandler } from '../src/buyer-request-handler.js';
 import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
 import { BuyerPaymentNegotiator, type NegotiationEmitter } from '../src/payments/buyer-payment-negotiator.js';
@@ -21,18 +21,15 @@ import { ChannelsClient, type ChannelInfo } from '../src/payments/evm/channels-c
 import { makeChannelsDomain, RESERVE_AUTH_TYPES, SPENDING_AUTH_TYPES } from '../src/payments/evm/signatures.js';
 import { SellerPaymentManager } from '../src/payments/seller-payment-manager.js';
 import { PaymentMux } from '../src/p2p/payment-mux.js';
-import type { Identity } from '../src/p2p/identity.js';
+import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { ProxyMux } from '../src/proxy/proxy-mux.js';
 import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import { ConnectionState } from '../src/types/connection.js';
-import { bytesToHex } from '../src/utils/hex.js';
-import { toPeerId } from '../src/types/peer.js';
 
 const CHAIN_ID = 31337;
 const CHANNELS_ADDRESS = '0x' + 'cc'.repeat(20);
-const THRESHOLD_BPS = 8_500n;
 const OPENING_RESERVE = 250_000n;
 const MIN_BUDGET = 10_000n;
 /** Lifetime of the buyer's top-up authorizations: expired within a downtime too short for an idle settle. */
@@ -131,7 +128,7 @@ class FakeChain {
       this._verifySpending(channel, channelId, amount, metadata, sig);
       settled = amount;
     }
-    if (settled < (channel.deposit * THRESHOLD_BPS) / 10_000n) throw new Error('execution reverted: TopUpThresholdNotMet');
+    if (settled < (channel.deposit * DEFAULT_TOP_UP_SETTLED_THRESHOLD_BPS) / 10_000n) throw new Error('execution reverted: TopUpThresholdNotMet');
     const reserveSigner = verifyTypedData(DOMAIN, RESERVE_AUTH_TYPES, { channelId, maxAmount: newMax, deadline }, reserveSig);
     if (reserveSigner.toLowerCase() !== channel.buyer.toLowerCase()) throw new Error('execution reverted: InvalidSignature');
     this._lock(newMax - channel.deposit);
@@ -151,12 +148,6 @@ class FakeChain {
     channel.status = CLOSED;
     return '0xclose';
   }
-}
-
-function createIdentity(): Identity {
-  const privateKey = randomBytes(32);
-  const wallet = new Wallet('0x' + bytesToHex(privateKey));
-  return { peerId: toPeerId(wallet.address.slice(2).toLowerCase()), privateKey, wallet };
 }
 
 /** A paid model whose answers report no usage, so requests served after the restart add no spend. */
@@ -209,8 +200,8 @@ function overTheNetwork(deliver: () => Promise<unknown>): void {
 }
 
 describe('a seller restarted around a top-up', () => {
-  const sellerIdentity = createIdentity();
-  const buyerIdentity = createIdentity();
+  const sellerIdentity = identityFromPrivateKeyHex(randomBytes(32).toString('hex'));
+  const buyerIdentity = identityFromPrivateKeyHex(randomBytes(32).toString('hex'));
   const sellerPeer = sellerIdentity.peerId;
   const buyerPeer = buyerIdentity.peerId;
   const peer = { peerId: sellerPeer };
@@ -242,7 +233,7 @@ describe('a seller restarted around a top-up', () => {
       chainId: CHAIN_ID,
       dataDir,
       minBudgetPerRequest: MIN_BUDGET.toString(),
-    }, store, () => (process.alive ? process.paymentMux : undefined));
+    }, store, () => (process.alive && buyerConn.state === ConnectionState.Open ? process.paymentMux : undefined));
     const handler = new SellerRequestHandler({
       identity: sellerIdentity,
       providers: [createProvider()],
@@ -320,6 +311,13 @@ describe('a seller restarted around a top-up', () => {
     await finish(seller.payments.checkTimeouts());
   }
 
+  /** The connection drops between two requests; the seller keeps running. */
+  function dropConnection(): void {
+    buyerConn.state = ConnectionState.Closed;
+    negotiator.onPeerDisconnect(sellerPeer);
+    seller.payments.onBuyerDisconnect(buyerPeer);
+  }
+
   async function openChannel(): Promise<string> {
     const channelId = await finish(buyer.authorizeSpending(sellerPeer, negotiator.getOrCreatePaymentMux(sellerPeer, buyerConn), MIN_BUDGET, OPENING_RESERVE));
     await flush();
@@ -390,7 +388,7 @@ describe('a seller restarted around a top-up', () => {
       return call(this, () => rpc(() => chain.session(id)));
     });
     vi.spyOn(client, 'getTopUpSettledThresholdBps').mockImplementation(function (this: ChannelsClient) {
-      return call(this, () => rpc(() => THRESHOLD_BPS));
+      return call(this, () => rpc(() => DEFAULT_TOP_UP_SETTLED_THRESHOLD_BPS));
     });
     vi.spyOn(client, 'reserve').mockImplementation(function (this: ChannelsClient, signer, buyerAddr, salt, max, deadline, sig) {
       return call(this, () => chain.reserve(signer, buyerAddr, salt, max, deadline, sig));
@@ -462,7 +460,7 @@ describe('a seller restarted around a top-up', () => {
     const { deposit } = chain.read(channelId);
     expect(signed).toBeGreaterThan(deposit);
     // Too little is accepted for the next top-up to pass the threshold.
-    expect(seller.payments.getAcceptedCumulative(channelId) * 10_000n).toBeLessThan(deposit * THRESHOLD_BPS);
+    expect(seller.payments.getAcceptedCumulative(channelId) * 10_000n).toBeLessThan(deposit * DEFAULT_TOP_UP_SETTLED_THRESHOLD_BPS);
     const stored = BigInt(seller.store.getChannel(channelId)?.reserveMaxAmount ?? '0');
     expect(stored > deposit ? 'next' : stored === deposit ? 'mined' : 'none').toBe(onlyMined ? 'mined' : 'next');
     return { channelId, signed };
@@ -489,13 +487,58 @@ describe('a seller restarted around a top-up', () => {
     await expectPaidOnSameChannel(channelId, signed);
   }, TEST_TIMEOUT_MS);
 
+  /** The buyer's chain read fails while it handles the first ask, so it neither sends its top-up again nor closes. */
+  async function askInVain(): Promise<void> {
+    vi.spyOn(buyerChannels, 'getSession').mockRejectedValueOnce(new Error('rpc timeout'));
+    expect(await finish(send())).toBe(503);
+  }
+
   it('asks again when the buyer could not act on the first ask', async () => {
     const { channelId, signed } = await servePastUnseenTopUp();
 
     await restartSeller();
-    // The buyer's chain read fails while it handles the first ask, so it neither sends its top-up again nor closes.
-    vi.spyOn(buyerChannels, 'getSession').mockRejectedValueOnce(new Error('rpc timeout'));
+    await askInVain();
     await serveClients(1);
+
+    await expectPaidOnSameChannel(channelId, signed);
+  }, TEST_TIMEOUT_MS);
+
+  it('collects what the buyer signed when the connection drops after the ask and comes back', async () => {
+    const { channelId, signed } = await servePastUnseenTopUp();
+
+    await restartSeller();
+    await askInVain();
+    dropConnection();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await finish(seller.payments.checkTimeouts());
+    buyerConn = connectBuyer();
+    await serveClients(1);
+
+    await expectPaidOnSameChannel(channelId, signed);
+  }, TEST_TIMEOUT_MS);
+
+  it.each([
+    ['at once when the buyer was not asked yet', false, MINING_MS],
+    ['when the window ends after the ask', true, 60_000 + MINING_MS],
+  ])('closes the channel of a buyer that disconnects for good %s', async (_, asked, closedWithinMs) => {
+    const { channelId } = await servePastUnseenTopUp();
+
+    await restartSeller();
+    if (asked) await askInVain();
+    const accepted = seller.payments.getAcceptedCumulative(channelId);
+    dropConnection();
+    await vi.advanceTimersByTimeAsync(closedWithinMs);
+
+    expect(chain.read(channelId)).toMatchObject({ status: CLOSED, settled: accepted });
+  }, TEST_TIMEOUT_MS);
+
+  it('collects what the buyer signed when the seller restarts twice before the buyer retries', async () => {
+    const { channelId, signed } = await servePastUnseenTopUp(true);
+
+    await restartSeller();
+    expect(seller.store.getChannel(channelId)?.latestReserveAuthSig).toBeNull();
+    await restartSeller();
+    await serveClients(16);
 
     await expectPaidOnSameChannel(channelId, signed);
   }, TEST_TIMEOUT_MS);
