@@ -38,7 +38,7 @@ test('a run whose last auditor-registry read fails stops before it pays anyone, 
   }
   const answers: Record<string, unknown> = {
     emissionsGate: GATE, rewards: CONTRACTS.verificationRewardsAddress, auditorRegistry: CONTRACTS.auditorRegistryAddress,
-    moduleSlotPlusOne: 1, currentEpoch: 7, epochDuration: EPOCH_SECONDS, genesis: now - 7 * EPOCH_SECONDS - 3_600,
+    requiredRole: 1, moduleSlotPlusOne: 1, currentEpoch: 7, epochDuration: EPOCH_SECONDS, genesis: now - 7 * EPOCH_SECONDS - 3_600,
   }
   // The two wiring checks read the auditor registry first; only the read after them fails, and the chain answers again.
   let registryReads = 0
