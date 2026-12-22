@@ -5,7 +5,6 @@ import {
   extractConversationIdentity,
   isCompletionRequestPath,
   isTitleGenerationRequest,
-  trackedSessionKey,
   withUpstreamSessionHeader,
 } from './conversation-identity.js'
 
@@ -339,13 +338,4 @@ test('a request carries earlier turns when it has an answered assistant message,
   assert.equal(hasEarlierTurns({ messages: [{ role: 'user', content: 'list three colors' }, { role: 'assistant', content: '1.' }] }), false)
   assert.equal(hasEarlierTurns({ input: [{ role: 'user', content: 'list three colors' }, { role: 'assistant', content: '1.' }] }), false)
   assert.equal(hasEarlierTurns({ input: [{ role: 'user', content: 'and?' }], previous_response_id: 'resp_1' }), true)
-})
-
-test('an oversized session key is tracked by a short stable key of its own', () => {
-  const tracked = (sessionKey: string) =>
-    trackedSessionKey({ tool: 'codex', sessionKey, parentSessionKey: null, isUserThread: true })
-  assert.equal(tracked('k'.repeat(256)), 'k'.repeat(256))
-  assert.equal(tracked('k'.repeat(257)).length, 64)
-  assert.equal(tracked('k'.repeat(257)), tracked('k'.repeat(257)))
-  assert.notEqual(tracked('k'.repeat(257)), tracked('k'.repeat(258)))
 })

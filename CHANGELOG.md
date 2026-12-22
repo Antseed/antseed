@@ -12,7 +12,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Buyer proxy (CLI, desktop, gateway): a chat keeps its seller, pin and router choice until 10,000 more recent chats or 7 idle days have passed, not 50 chats, so a busy buyer no longer moves a chat to another seller between turns and loses its prompt cache. `/_antseed/conversations` still lists the 50 most recent chats.
+- Buyer proxy (CLI, desktop, gateway): remembers the seller, pin and router choice of up to 10,000 chats, up from 50, so a busy buyer is less likely to move a chat to another seller between turns and miss its prompt cache. The 7-day idle limit is unchanged, and `/_antseed/conversations` still lists the 50 most recent chats.
 
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 

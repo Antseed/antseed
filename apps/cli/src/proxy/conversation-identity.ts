@@ -407,9 +407,7 @@ export function isTitleGenerationRequest(
 
 /** The session a request's chat is tracked under: a subagent's requests roll up into the parent chat. */
 export function trackedSessionKey(identity: ConversationIdentity): string {
-  const key = identity.parentSessionKey ?? identity.sessionKey
-  // Clients choose the key, and the buyer keeps it for up to 10,000 chats: hash an oversized one.
-  return key.length > 256 ? createHash('sha256').update(key).digest('hex') : key
+  return identity.parentSessionKey ?? identity.sessionKey
 }
 
 /**
