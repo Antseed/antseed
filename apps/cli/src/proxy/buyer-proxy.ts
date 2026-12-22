@@ -30,6 +30,7 @@ import {
   SELLER_SELF_HEALTH_FAILING_CODE,
   isFreeTierExhaustedResponse,
   isRequestFreeByPrice,
+  VERIFICATION_POINTS_BPS,
   computeTrustScore,
   decodeSweepRequest,
   faultAttributionOf,
@@ -1380,7 +1381,8 @@ export function parsePersistedPeers(
     // Re-score from the persisted signals rather than trusting the stored
     // number: identity evidence expires, so a cached score can go stale. When
     // nothing scoreable was persisted, keep whatever score the row carried.
-    const trust = computeTrustScore(peer, nowMs)
+    // An explicit null was saved before the chain had answered: still unknown.
+    const trust = entry.onChainReputationScore === null ? null : computeTrustScore(peer, nowMs)
     if (trust) {
       peer.trust = trust
       peer.onChainReputationScore = trust.score
@@ -3221,8 +3223,10 @@ export class BuyerProxy {
     const merged: PeerInfo[] = incoming.map((peer) => {
       const prev = prevById.get(peer.peerId)
       if (!prev) return peer
-      const metadata = peer.metadata || prev.metadata
-        ? { ...(prev.metadata ?? {}), ...(peer.metadata ?? {}) } as PeerMetadata
+      // A late, older announcement (a slow identity check reports the peer it started with) changes no metadata.
+      const announced = peer.metadata && prev.metadata && peer.metadata.timestamp < prev.metadata.timestamp ? undefined : peer.metadata
+      const metadata = announced || prev.metadata
+        ? { ...(prev.metadata ?? {}), ...(announced ?? {}) } as PeerMetadata
         : undefined
       const mergedPeer: PeerInfo = {
         ...prev,
@@ -3237,9 +3241,26 @@ export class BuyerProxy {
       }
       // Fresh observations are authoritative for discoveryAddress so a retired fallback endpoint is cleared.
       if (peer.discoveryAddress === undefined) delete mergedPeer.discoveryAddress
+      // A new announcement without a seller contract retires the old one: payments must not go through it.
+      if (announced && !announced.sellerContract) delete mergedPeer.metadata?.sellerContract
+      // The same for identity claims, with the check results that went with them.
+      if (announced && !announced.verifications) {
+        delete mergedPeer.metadata?.verifications
+        delete mergedPeer.verificationResults
+      }
       if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) {
         mergedPeer.lastReachedAt = prev.lastReachedAt
       }
+      // Giving up its agent id does not lift a seller's DIFF penalty: it runs until its read expires.
+      const status = peer.onChainAgentId === undefined && !peer.onChainVerificationStatus ? prev.onChainVerificationStatus : undefined
+      const penalized = status !== undefined && (status.pointsMultiplierBps ?? VERIFICATION_POINTS_BPS) < VERIFICATION_POINTS_BPS
+      if (penalized) mergedPeer.onChainVerificationStatus = status
+      // A confirmed "no agent id" clears the score. After a restart the node may not have checked the seller's
+      // identity again yet: the saved evidence still counts, as long as the seller still announces its claims.
+      const cleared = 'onChainReputationScore' in peer && peer.onChainReputationScore === undefined
+        && mergedPeer.metadata?.verifications !== undefined
+      const trust = cleared || (penalized && peer.trust) ? computeTrustScore(mergedPeer, now) : null
+      if (trust) Object.assign(mergedPeer, { trust, onChainReputationScore: trust.score })
       return mergedPeer
     })
 
@@ -3619,7 +3640,9 @@ export class BuyerProxy {
       if (peers.length > 0) {
         this._consecutiveEmptyDiscoveries = 0
         this._replacePeers(peers)
-        return peers
+        // The sellers this scan found, as merged: they keep scores and penalties the scan may lack.
+        const found = new Set(peers.map((peer) => peer.peerId))
+        return this._cachedPeers.filter((peer) => found.has(peer.peerId))
       }
       this._consecutiveEmptyDiscoveries += 1
 
@@ -3630,7 +3653,7 @@ export class BuyerProxy {
         // Preserve stale cache as fallback when discovery transiently fails.
         log('Discovery returned 0 peers; preserving most-recent cached peers as fallback.')
         this._replacePeers(fallbackPeers)
-        return fallbackPeers
+        return this._cachedPeers
       }
       return peers
     })().finally(() => {
@@ -5870,9 +5893,11 @@ export class BuyerProxy {
       // The network refresh only walks a few DHT shards; ask the pinned peer's
       // own topic, which also picks up a seller that moved to a new address.
       const found = await this._node.findPeer(pinnedPeerId).catch(() => null)
-      if (found) {
-        this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)])
-        discoveredPeers = [found, ...discoveredPeers.filter((peer) => peer.peerId !== found.peerId)]
+      if (found) this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)])
+      // Not found: a seller the user picked is still tried at its last known address, if known. A router's
+      // pick is not: a connection error there would keep the request from its next recommendation.
+      if (found || (source === 'direct' && this._cachedPeers.some((peer) => peer.peerId === pinnedPeerId))) {
+        discoveredPeers = this._cachedPeers
         ;({ candidatePeers: routingPeers, routePlanByPeerId: routingPlans } = selectPeers(discoveredPeers))
         pinnedDiscovered = true
       }

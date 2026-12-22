@@ -108,18 +108,22 @@ export async function multicallRead(
  * A `multicallRead` bound to `provider` that probes for Multicall3 once
  * instead of on every call (a failed probe is retried on the next read).
  * Without Multicall3 it reads each call on its own, and any failure, revert
- * or RPC error, yields `null` for that call.
+ * or RPC error, yields `null` for that call. A failed probe does the same,
+ * unless `rejectFailedProbe`: then the read rejects, so a caller that caches
+ * whole reads never caches a partial one.
  */
 export function createCachedMulticallReader(
   provider: AbstractProvider,
+  options: { rejectFailedProbe?: boolean } = {},
 ): (requests: MulticallRequest[]) => Promise<Array<unknown[] | null>> {
   let deployed: Promise<boolean> | undefined;
   return async (requests) => {
     if (requests.length === 0) return [];
     deployed ??= provider.getCode(MULTICALL3_ADDRESS).then(
       (code) => code !== '0x',
-      () => {
+      (error) => {
         deployed = undefined;
+        if (options.rejectFailedProbe) throw error;
         return false;
       },
     );

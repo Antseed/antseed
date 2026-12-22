@@ -201,7 +201,7 @@ function sellerContractOf(p: PeerInfo): string | null {
 
 /** Copy one batched trust read onto a peer. */
 function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): void {
-  p.onChainAgentId = read.agentId;
+  p.onChainAgentId = read.agentId || undefined;
   if (read.channelCount !== undefined) p.onChainChannelCount = read.channelCount;
   if (read.ghostCount !== undefined) p.onChainGhostCount = read.ghostCount;
   if (read.totalVolumeUsdcMicros !== undefined) p.onChainTotalVolumeUsdcMicros = read.totalVolumeUsdcMicros;
@@ -216,6 +216,26 @@ function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): 
   if (read.washFlagged !== undefined) p.onChainWashFlagged = read.washFlagged;
   if (read.washShareBps !== undefined) p.onChainWashShareBps = read.washShareBps;
   p.onChainStatsFetchedAt = fetchedAt;
+}
+
+/**
+ * The chain confirmed the peer has no agent id: score it without chain signals. The fields are
+ * set to `undefined`, not deleted, so a caller that merges this peer over an older copy drops them.
+ * The service verdicts and their read time stay: a live DIFF penalty runs until it expires. The buyer
+ * proxy keeps a live seller-wide penalty the same way, since only it may still know the old status.
+ */
+function applyNoAgentId(p: PeerInfo): void {
+  Object.assign(p, {
+    onChainAgentId: undefined, onChainChannelCount: undefined, onChainGhostCount: undefined,
+    onChainTotalVolumeUsdcMicros: undefined, onChainLastSettledAtSec: undefined,
+    onChainUsageEpoch: undefined, onChainUsageShareBps: undefined, onChainUsageLastEpochUsdcMicros: undefined,
+    onChainPoolStakeAnts: undefined, onChainPoolPowerShareBps: undefined,
+    onChainWashFlagged: undefined, onChainWashShareBps: undefined, onChainStatsFetchedAt: undefined,
+    onChainVerificationStatus: undefined,
+    onChainSybilRisk: undefined, onChainSybilFlags: undefined,
+    onChainReputationScore: undefined, trust: undefined,
+  } satisfies Partial<Record<keyof PeerInfo, undefined>>);
+  applyTrust(p);
 }
 
 export type { Provider, ProviderStreamCallbacks };
@@ -1286,7 +1306,7 @@ export class AntseedNode extends EventEmitter {
       if (!this._started) {
         return;
       }
-      const enriched = peersToEnrich.filter((peer) => typeof peer.onChainStatsFetchedAt === "number");
+      const enriched = peersToEnrich.filter((peer) => typeof peer.onChainStatsFetchedAt === "number" || "onChainReputationScore" in peer);
       if (enriched.length === 0) {
         return;
       }
@@ -1400,7 +1420,8 @@ export class AntseedNode extends EventEmitter {
         results,
       });
       peer.verificationResults = results;
-      applyTrust(peer);
+      // Until the chain has answered for this peer, identity points alone would score it too low.
+      if (!this._trustSignalsClient || peer.onChainStatsFetchedAt !== undefined || this._freshOnChainStats(peer)?.signals === null) applyTrust(peer);
       return peer;
     } catch (err) {
       debugWarn(`[Node] External verification failed for ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
@@ -1589,13 +1610,13 @@ export class AntseedNode extends EventEmitter {
         peersWithCompleteStats.add(p);
         continue;
       }
-      const cached = this._onChainStatsCache.get(p.peerId);
-      // A changed seller contract resolves to another address: read again.
-      const cacheTtlMs = cached?.signals ? ON_CHAIN_STATS_TTL_MS : ON_CHAIN_STATS_MISS_TTL_MS;
-      if (cached && cached.sellerContract === sellerContractOf(p) && nowMs - cached.fetchedAt < cacheTtlMs) {
+      const cached = this._freshOnChainStats(p);
+      if (cached) {
         if (cached.signals) {
           applyTrustSignals(p, cached.signals, cached.fetchedAt);
           peersWithCompleteStats.add(p);
+        } else {
+          applyNoAgentId(p);
         }
         continue;
       }
@@ -1618,25 +1639,25 @@ export class AntseedNode extends EventEmitter {
       this._applyTrust(peers, peersWithCompleteStats);
       return;
     }
-    let signals: Map<string, TrustSignals>;
-    let unregistered: Set<string>;
+    let signals = new Map<string, TrustSignals>();
+    let unregistered = new Set<string>();
     try {
       ({ signals, unregistered } = await client.readWithMisses([...new Set(stale.map((entry) => entry.address))]));
     } catch (err) {
       debugWarn(`[Node] On-chain trust signal read failed: ${err instanceof Error ? err.message : err}`);
-      this._applyTrust(peers, peersWithCompleteStats);
-      return;
     }
     const fetchedAt = Date.now();
-    this._pruneOnChainStatsCache(fetchedAt);
     for (const { peer: p, address } of stale) {
       const read = signals.get(address);
+      // A new read moves to the end of the map: pruning drops the oldest insertions first.
+      if (read || unregistered.has(address)) this._onChainStatsCache.delete(p.peerId);
       if (read) {
         this._onChainStatsCache.set(p.peerId, { signals: read, fetchedAt, sellerContract: sellerContractOf(p) });
         applyTrustSignals(p, read, fetchedAt);
         peersWithCompleteStats.add(p);
       } else if (unregistered.has(address)) {
         this._onChainStatsCache.set(p.peerId, { signals: null, fetchedAt, sellerContract: sellerContractOf(p) });
+        applyNoAgentId(p);
       } else {
         // The read failed (e.g. a throttled call): nothing is cached, so the
         // next pass retries it, and a previous snapshot is still shown.
@@ -1647,7 +1668,18 @@ export class AntseedNode extends EventEmitter {
         }
       }
     }
+    // Only now: a failed read above still needs its previous snapshot.
+    this._pruneOnChainStatsCache(fetchedAt);
     this._applyTrust(peers, peersWithCompleteStats);
+  }
+
+  /** The peer's cached chain read (`signals: null` = no agent id) while it is still valid. */
+  private _freshOnChainStats(p: PeerInfo): { signals: TrustSignals | null; fetchedAt: number } | undefined {
+    const cached = this._onChainStatsCache.get(p.peerId);
+    // A changed seller contract resolves to another address: read again.
+    if (!cached || cached.sellerContract !== sellerContractOf(p)) return undefined;
+    const ttlMs = cached.signals ? ON_CHAIN_STATS_TTL_MS : ON_CHAIN_STATS_MISS_TTL_MS;
+    return Date.now() - cached.fetchedAt < ttlMs ? cached : undefined;
   }
 
   private _pruneOnChainStatsCache(nowMs: number): void {
