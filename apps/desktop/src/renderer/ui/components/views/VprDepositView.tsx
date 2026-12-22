@@ -411,6 +411,8 @@ function LocalDepositView({ onSelectView }: Props) {
   const [watchInfo, setWatchInfo] = useState<DepositWatchInfo | null>(null);
   const [watchError, setWatchError] = useState<string | null>(null);
   const [watchStatus, setWatchStatus] = useState<DepositWatchStatus | null>(null);
+  // The wallet's own code refuses the sweep: USDC sent to it would stay there.
+  const [walletUnsupported, setWalletUnsupported] = useState(false);
   const [copied, setCopied] = useState(false);
   const [cardNotice, setCardNotice] = useState<string | null>(null);
   // "More options" expander on the chooser — the Fun CTA leads, everything
@@ -462,6 +464,8 @@ function LocalDepositView({ onSelectView }: Props) {
     });
     const unsubscribe = bridge?.onDepositsWatchStatus?.((status) => {
       setWatchStatus(status);
+      if (status.reason === 'unsupported-wallet') setWalletUnsupported(true);
+      else if (status.phase === 'sweeping') setWalletUnsupported(false);
       // Any wallet movement changes what the funding status should say.
       if (status.phase !== 'sweeping') actions.refreshCredits();
     });
@@ -620,6 +624,7 @@ function LocalDepositView({ onSelectView }: Props) {
   const amountNeeded = sweepAmountNeeded(usdcToBaseUnits(snap.minFirstDeposit), feeBaseUnits, walletBaseUnits);
   const amountBelowMinimum = amount !== '' && amountBaseUnits < amountNeeded;
   const amountHint = (() => {
+    if (walletUnsupported) return '1 credit = 1 USDC';
     if (walletBaseUnits > 0n && amountNeeded > 0n) return `You've sent ${formatUsd(walletBaseUnits)} · ${formatUsd(amountNeeded, 'up')} more to go`;
     return `1 credit = 1 USDC · ${isFirstDeposit ? 'first deposit' : 'each deposit'} ${formatUsd(firstDepositNeeds)} minimum, incl. ${formatUsd(feeBaseUnits)} network fee`;
   })();
@@ -656,7 +661,36 @@ function LocalDepositView({ onSelectView }: Props) {
     </VprCard>
   );
 
+  // Every other method delivers to the wallet; a connected wallet pays straight into the credits.
+  const unsupportedWalletPage = (
+    <VprPage title="Add funds" backFallback="home" subtitle="Add to your balance from a connected wallet.">
+      <div className={`${styles.stack} ${styles.chooseStack}`}>
+        <BalanceSummaryCard values={balanceValues} />
+        <VprCard className={styles.unsupportedWallet}>
+          <strong>This wallet can't use automatic deposits</strong>
+          <span>
+            {walletBaseUnits > 0n && watchInfo
+              ? `Your ${formatUsd(walletBaseUnits)} is safe in the wallet. To add it, connect this same wallet (${shortAddress(watchInfo.address)}) on the payment page. It needs a little ETH on Base for gas.`
+              : 'Pay from a connected wallet instead.'}
+          </span>
+        </VprCard>
+        {amountForm}
+        <button type="button" className={styles.funCta} onClick={openBrowserWallet}>
+          <span className={styles.funCtaText}>
+            <span className={styles.funCtaTitle}>Pay from a connected wallet</span>
+            <span className={styles.funCtaCaption}>MetaMask, Coinbase Wallet, Rabby and more</span>
+          </span>
+          <span className={styles.methodArrow} aria-hidden="true">
+            <HugeiconsIcon icon={ArrowUpRight01Icon} size={16} strokeWidth={2} />
+          </span>
+        </button>
+        {payPageNotice && <div className={styles.cardNotice} role="alert">{payPageNotice}</div>}
+      </div>
+    </VprPage>
+  );
+
   function renderStage(current: Stage): JSX.Element {
+    if (walletUnsupported) return unsupportedWalletPage;
     if (current === 'choose') {
       return (
         <VprPage title="Add funds" backFallback="home" subtitle="Add to your balance with a card, a payment app or USDC.">

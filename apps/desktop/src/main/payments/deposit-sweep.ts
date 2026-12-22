@@ -22,8 +22,8 @@ type DepositWatchStatus = {
   amountBaseUnits?: string;
   txHash?: string;
   error?: string;
-  /** Why a 'deferred' sweep is waiting (absent from older daemons). */
-  reason?: 'below-minimum' | 'credit-limit';
+  /** Why a 'deferred' sweep is waiting (absent from older daemons), or an 'error' no retry can fix. */
+  reason?: 'below-minimum' | 'credit-limit' | 'unsupported-wallet';
   /** below-minimum: the wallet balance a sweep needs, relay fee included. */
   minRequiredBaseUnits?: string;
 };
@@ -146,7 +146,8 @@ async function pollDaemonWatch(): Promise<void> {
     // Anonymous funnel telemetry: only coarse buckets leave the device —
     // never the exact amount, wallet address, or tx hash.
     void getTelemetryService()?.recordDepositCredited(event.amountBaseUnits ?? '0');
-  } else if (event.phase === 'error') {
+  } else if (event.phase === 'error' && (event.reason !== 'unsupported-wallet' || event.amountBaseUnits)) {
+    // An unsupported wallet without USDC is a warning before paying, not a failed deposit.
     void getTelemetryService()?.recordDepositFailed(classifyDepositFailure(event.error ?? ''));
   }
   sendDepositWatchStatus({

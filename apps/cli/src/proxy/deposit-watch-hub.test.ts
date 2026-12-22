@@ -27,6 +27,7 @@ const relay: DepositWatcherRelayReader = {
   verifyUsdcDomain: async () => true,
   getSweepConfirmation: async () => null,
   isAuthorizationUsed: async () => false,
+  refusesPlainSignature: async () => false,
 }
 
 async function identity(t: test.TestContext): Promise<Identity> {

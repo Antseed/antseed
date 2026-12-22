@@ -25,6 +25,7 @@ interface FakeChain {
   depositsReserved: bigint
   creditLimit: bigint
   authorizationUsed: boolean
+  refusesPlainSignature?: boolean
 }
 
 function makeDepositsReader(chain: FakeChain): DepositWatcherDepositsReader {
@@ -41,6 +42,7 @@ function makeRelayReader(chain: FakeChain): DepositWatcherRelayReader {
     verifyUsdcDomain: async () => true,
     getSweepConfirmation: async () => null,
     isAuthorizationUsed: async () => chain.authorizationUsed,
+    refusesPlainSignature: async () => chain.refusesPlainSignature === true,
   }
 }
 
@@ -422,4 +424,60 @@ test('a gateway heartbeat and a desktop hold keep each other\'s active watch ali
   // ...which lapses once its heartbeats stop.
   t.mock.timers.tick(DEPOSIT_WATCH_ACTIVE_TTL_MS)
   assert.equal(watcher.status().mode, 'background')
+})
+
+test('deposit watcher warns once, before any USDC is sent, that the wallet refuses sweeps', async (t) => {
+  const chain: FakeChain = {
+    walletBalance: 0n, depositsAvailable: 0n, depositsReserved: 0n, creditLimit: 100_000_000n, authorizationUsed: false,
+    refusesPlainSignature: true,
+  }
+  const { watcher, events, dispatched, cleanup } = await makeWatcher(chain)
+  t.after(async () => { watcher.stop(); await cleanup() })
+
+  watcher.promote()
+  await waitFor(() => events.length > 0)
+  assert.deepEqual(events.map(({ phase, reason, error, amountBaseUnits }) => ({ phase, reason, error, amountBaseUnits })), [{
+    phase: 'error',
+    reason: 'unsupported-wallet',
+    error: "This wallet can't use automatic deposits. Pay from a connected wallet instead.",
+    amountBaseUnits: undefined,
+  }])
+
+  // USDC arrives anyway: nothing is signed or offered, and the retry does not repeat the error.
+  chain.walletBalance = 5_000_000n
+  watcher.applyBalance(5_000_000n)
+  await waitFor(() => events.length === 3)
+  await watcher.sweepNow()
+  assert.deepEqual(events.map((e) => e.phase), ['error', 'received', 'error'])
+  assert.equal(events[2]!.error, "This wallet can't use automatic deposits. Your USDC is safe in the wallet.")
+  assert.equal(events[2]!.amountBaseUnits, '5000000')
+  assert.equal(dispatched.length, 0)
+
+  // The wallet's code is removed: the next sweep goes through.
+  chain.refusesPlainSignature = false
+  await watcher.sweepNow()
+  assert.equal(dispatched.length, 1)
+  assert.equal(events.at(-1)!.phase, 'credited')
+})
+
+test('deposit watcher tells a reopened deposit flow again, but not every heartbeat', async (t) => {
+  const chain: FakeChain = {
+    walletBalance: 0n, depositsAvailable: 0n, depositsReserved: 0n, creditLimit: 100_000_000n, authorizationUsed: false,
+    refusesPlainSignature: true,
+  }
+  const { watcher, events, cleanup } = await makeWatcher(chain)
+  t.after(async () => { watcher.stop(); await cleanup() })
+
+  watcher.promote(60_000)
+  await waitFor(() => events.length === 1)
+  watcher.promote(60_000)
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.equal(events.length, 1)
+
+  watcher.promote()
+  await waitFor(() => events.length === 2)
+
+  chain.refusesPlainSignature = false
+  watcher.promote()
+  await waitFor(() => watcher.status().lastEvent === null)
 })

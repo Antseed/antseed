@@ -144,6 +144,11 @@ export function formatUsdc(baseUnits: bigint): string {
   return `${whole}.${fracStr}`;
 }
 
+/** What to do with USDC already in a wallet that can't use automatic deposits. */
+export function stuckUsdcHint(balance: bigint): string {
+  return `The wallet holds ${formatUsdc(balance)} USDC, and it is safe there. To deposit it, add a little ETH on Base for gas and run \`antseed buyer deposit --onchain ${formatUsdc(balance)}\`.`;
+}
+
 export function shortId(value: string, len = 10): string {
   return value.length > len ? `${value.slice(0, len)}...` : value;
 }

@@ -12,11 +12,13 @@ import {
   requireCryptoConfig,
   formatUsdc,
   parseUsdcToBaseUnits,
+  stuckUsdcHint,
 } from '../../payment-utils.js'
 import { AntseedNode, peerRelaysSweeps } from '@antseed/node'
 import { standaloneBuyerNodeOptions } from '../../../config/buyer-network.js'
 import {
   DepositWatcher,
+  UNSUPPORTED_WALLET_MESSAGE,
   reserveBaseUnits,
   supersedesSweepReceipt,
   type AttributedSweepReceipt,
@@ -107,7 +109,9 @@ function renderEvent(spinner: Ora, event: DepositWatchEvent): boolean {
       }
       return false
     case 'error':
-      spinner.text = `${event.error ?? 'Sweep attempt failed'} (retrying automatically)`
+      spinner.text = event.reason === 'unsupported-wallet'
+        ? event.error ?? UNSUPPORTED_WALLET_MESSAGE
+        : `${event.error ?? 'Sweep attempt failed'} (retrying automatically)`
       return false
     case 'credited':
       spinner.succeed(chalk.green(
@@ -172,6 +176,35 @@ async function checkExternalCompletion(ctx: WatchContext, sweeping: boolean): Pr
     return `Deposits balance increased by ${formatUsdc(total - ctx.initialTotal)} USDC.`
   }
   return null
+}
+
+/**
+ * The wallet can't use automatic deposits, so its address and QR code are not
+ * shown: USDC sent there would stay there. A connected wallet pays straight
+ * into the credits.
+ */
+async function depositFromConnectedWallet(ctx: WatchContext): Promise<void> {
+  if (!ctx.web) {
+    console.log(chalk.dim(`The payment page could not start: port ${PAYMENTS_PORT} is in use. Close the Antseed app or the other command using it, then retry.`))
+    process.exit(1)
+  }
+  console.log(`  Open: ${chalk.bold(ctx.web.url)}`)
+  console.log(chalk.dim('  (connect MetaMask / Coinbase Wallet / Rabby there — funds go straight into your deposits)'))
+  console.log('')
+  const spinner = ora({ text: 'Waiting for your payment (Ctrl+C to stop)...', discardStdin: false }).start()
+  process.on('SIGINT', () => {
+    spinner.info('Stopped waiting.')
+    process.exit(0)
+  })
+  for (;;) {
+    const message = await checkExternalCompletion(ctx, false)
+    if (message) {
+      spinner.succeed(chalk.green(message))
+      await printFinalBalance(ctx.config, ctx.address)
+      process.exit(0)
+    }
+    await sleep(BALANCE_CHECK_INTERVAL_MS)
+  }
 }
 
 /** Watch through the running buyer daemon's watcher (the normal path). */
@@ -346,7 +379,16 @@ export async function runDepositAction(cmd: Command, options: DepositCommandOpti
     }
 
     const crypto = requireCryptoConfig(config)
-    const { address } = await loadCryptoContext(globalOpts.dataDir)
+    const { wallet, address } = await loadCryptoContext(globalOpts.dataDir)
+    if (crypto.depositRelayAddress && await createDepositRelayClient(config).refusesPlainSignature(wallet, crypto.usdcContractAddress)) {
+      console.log('')
+      console.log(chalk.yellow(`${UNSUPPORTED_WALLET_MESSAGE} Pay from a connected wallet instead.`))
+      const stuck = await createDepositsClient(config).getUSDCBalance(address).catch(() => 0n)
+      if (stuck > 0n) console.log(chalk.dim(stuckUsdcHint(stuck)))
+      console.log('')
+      if (options.watch) await depositFromConnectedWallet(await makeWatchContext(config, globalOpts.dataDir, address, options.amount ?? null))
+      return
+    }
     const amountBaseUnits = options.amount ? parseUsdcToBaseUnits(options.amount) : null
     const uri = buildPaymentUri(crypto.usdcContractAddress, crypto.evmChainId, address, amountBaseUnits)
 

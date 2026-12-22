@@ -4,7 +4,7 @@ vi.mock('../src/utils/debug.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../src/utils/debug.js')>(),
   debugLog: debug.log,
 }));
-import { Interface, JsonRpcProvider, Wallet } from 'ethers';
+import { Interface, JsonRpcProvider, Wallet, id, recoverAddress } from 'ethers';
 import { DepositRelayClient } from '../src/payments/evm/deposit-relay-client.js';
 
 const RELAY = '0x8A791620dd6260079BF849Dc5567aDC3F2FdC318';
@@ -215,5 +215,43 @@ describe('DepositRelayClient.estimateSweepProfit', () => {
     const estimate = await client.estimateSweepProfit(RELAYER_WALLET, SWEEP_PARAMS);
 
     expect(estimate.profitUsdc).toBeLessThan(0n);
+  });
+});
+
+describe('DepositRelayClient.refusesPlainSignature', () => {
+  const IFACE = new Interface(['function isValidSignature(bytes32 hash, bytes signature) view returns (bytes4)']);
+  const callError = (extra: object) => Object.assign(new Error('call failed'), { code: 'CALL_EXCEPTION', data: null, ...extra });
+  const probe = (call: () => Promise<string>, code: () => Promise<string> = async () => '0x') => {
+    const client = new DepositRelayClient({ rpcUrl: 'http://127.0.0.1:1', contractAddress: RELAY, evmChainId: 31337 });
+    const spy = vi.spyOn(client.provider, 'call').mockImplementation(call as never);
+    vi.spyOn(client.provider, 'getCode').mockImplementation(code as never);
+    return { spy, result: client.refusesPlainSignature(RELAYER_WALLET, RELAY) };
+  };
+
+  it.each([
+    ['a wallet without code', async () => '0x', false],
+    ['the magic value', async () => '0x1626ba7e' + '0'.repeat(56), false],
+    ['another value', async () => '0xffffffff' + '0'.repeat(56), true],
+    ['a revert with data', async () => { throw callError({ data: '0x' }); }, true],
+    ['a revert reported without data', async () => { throw callError({ info: { error: { code: -32000, message: 'execution reverted' } } }); }, true],
+    ['an RPC that refuses the request', async () => { throw callError({ info: { error: { code: -32005, message: 'rate limit exceeded' } } }); }, false],
+    ['an RPC that does not answer', async () => { throw new Error('timeout'); }, false],
+  ])('%s', async (_name, call, expected) => {
+    expect(await probe(call as () => Promise<string>).result).toBe(expected);
+  });
+
+  it('refuses for a wallet whose code answers nothing, unless the code cannot be read', async () => {
+    expect(await probe(async () => '0x', async () => '0xef0100' + '61'.repeat(20)).result).toBe(true);
+    expect(await probe(async () => '0x', async () => { throw new Error('timeout'); }).result).toBe(false);
+  });
+
+  it('asks as USDC does, about a signature by the wallet that is not a USDC authorization', async () => {
+    const { spy, result } = probe(async () => '0x');
+    await result;
+    const tx = spy.mock.calls[0]![0] as { from: string; to: string; data: string };
+    expect([tx.from, tx.to]).toEqual([RELAY, RELAYER_WALLET.address]);
+    const [digest, signature] = IFACE.decodeFunctionData('isValidSignature', tx.data);
+    expect(digest).toBe(id('antseed:eip1271-probe:v1'));
+    expect(recoverAddress(digest, signature)).toBe(RELAYER_WALLET.address);
   });
 });

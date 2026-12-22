@@ -10,10 +10,12 @@ import {
   requireCryptoConfig,
   formatUsdc,
   parseUsdcToBaseUnits,
+  stuckUsdcHint,
 } from '../../payment-utils.js'
 import { AntseedNode, buildReceiveAuthorization, makeUsdcDomain, peerRelaysSweeps } from '@antseed/node'
 import type { DepositRelayClient, DepositsClient, SweepRequestPayload, SweepReceiptPayload } from '@antseed/node'
 import { standaloneBuyerNodeOptions } from '../../../config/buyer-network.js'
+import { UNSUPPORTED_WALLET_MESSAGE } from '../../../proxy/deposit-watcher.js'
 import { daemonFetch } from './daemon.js'
 
 const AUTH_VALIDITY_SECS = 3600
@@ -208,13 +210,20 @@ export function registerBuyerSweepCommand(buyerCmd: Command): void {
         console.log(chalk.dim(`Wallet: ${address}`))
 
         const balanceSpinner = ora('Checking hot-wallet USDC balance...').start()
-        const [usdcBalance, initialDeposits, creditLimit, fee] = await Promise.all([
+        const [usdcBalance, initialDeposits, creditLimit, fee, unsupported] = await Promise.all([
           depositsClient.getUSDCBalance(address),
           depositsClient.getBuyerBalance(address),
           depositsClient.getBuyerCreditLimit(address),
           relayClient.fee(),
+          relayClient.refusesPlainSignature(wallet, crypto.usdcContractAddress),
         ])
         balanceSpinner.succeed(`Hot wallet holds ${formatUsdc(usdcBalance)} USDC — relay fee is fixed at ${formatUsdc(fee)} USDC`)
+
+        if (unsupported) {
+          console.error(chalk.red(`Error: ${UNSUPPORTED_WALLET_MESSAGE}`))
+          if (usdcBalance > 0n) console.error(chalk.dim(stuckUsdcHint(usdcBalance)))
+          process.exit(1)
+        }
 
         // Deposits caps the credited balance at the buyer's credit limit;
         // the sweep would revert whole if the net pushed past it.

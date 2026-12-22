@@ -52,6 +52,8 @@ export function DepositProgressBanner({ onAddFunds, onDepositView = false }: {
         setStatus((current) => current?.phase === 'credited' ? current : null);
         return;
       }
+      // Nothing was sent yet: only the Add funds screen needs to know.
+      if (data.reason === 'unsupported-wallet' && !data.amountBaseUnits) return;
       if (data.phase !== 'sweeping') actions.refreshCredits();
       setStatus(data);
       if (data.phase === 'credited') {
@@ -66,7 +68,7 @@ export function DepositProgressBanner({ onAddFunds, onDepositView = false }: {
 
   // The network alert owns the slot.
   if (networkAlert !== 'none' || !status) return null;
-  if (onDepositView && status.phase === 'deferred') return null;
+  if (onDepositView && (status.phase === 'deferred' || status.reason === 'unsupported-wallet')) return null;
 
   const { phase } = status;
   const amount = baseUnitsToUsd(status.amountBaseUnits);
@@ -98,7 +100,7 @@ export function DepositProgressBanner({ onAddFunds, onDepositView = false }: {
   // sits at z-index 2147483646 while a deposit is in flight.
   return createPortal(
     <BottomNotice
-      actions={belowMinimum && onAddFunds ? [{
+      actions={(belowMinimum || status.reason === 'unsupported-wallet') && onAddFunds ? [{
         label: 'Add funds',
         onClick: onAddFunds,
       }] : phase === 'credited' && status.txHash ? [{

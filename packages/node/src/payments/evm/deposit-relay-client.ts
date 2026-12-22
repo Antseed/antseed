@@ -1,5 +1,5 @@
-import { Contract, Interface, TypedDataEncoder, getBigInt } from 'ethers';
-import type { AbstractSigner, TypedDataDomain } from 'ethers';
+import { Contract, Interface, TypedDataEncoder, getBigInt, id } from 'ethers';
+import type { AbstractSigner, TypedDataDomain, Wallet } from 'ethers';
 import { BaseEvmClient, bufferedGasLimit } from './base-evm-client.js';
 import { debugLog } from '../../utils/debug.js';
 import { formatRpcErrorForLog } from '../rpc-error-log.js';
@@ -53,6 +53,17 @@ export interface SweepEventConfirmation {
   deposited: bigint;
   fee: bigint;
   authNonce: string;
+}
+
+/** A digest no contract accepts for anything, so the signature over it cannot be spent. */
+const EIP1271_PROBE_DIGEST = id('antseed:eip1271-probe:v1');
+const EIP1271_INTERFACE = new Interface(['function isValidSignature(bytes32 hash, bytes signature) view returns (bytes4)']);
+const EIP1271_MAGIC_VALUE = '0x1626ba7e';
+
+/** A revert, not a failed RPC request: ethers throws CALL_EXCEPTION for both, with the node's own error in `info`. */
+function isEvmRevert(err: unknown): boolean {
+  const { data, info } = err as { data?: unknown; info?: { error?: { code?: unknown; message?: unknown } } };
+  return typeof data === 'string' || info?.error?.code === 3 || /\bexecution reverted\b/i.test(String(info?.error?.message));
 }
 
 const USD_E8 = 10n ** 8n;
@@ -282,5 +293,31 @@ export class DepositRelayClient extends BaseEvmClient {
     );
     const onChain = await usdc.getFunction('DOMAIN_SEPARATOR')() as string;
     return onChain.toLowerCase() === TypedDataEncoder.hashDomain(domain).toLowerCase();
+  }
+
+  /**
+   * True when this wallet's own code refuses its plain signature, so no sweep
+   * from it can land. USDC asks a wallet that has code (such as an EIP-7702
+   * delegation) whether a signature is valid, and some accept only their own
+   * format. This asks the same question about a signature that cannot be spent.
+   * False for a wallet without code and whenever the RPC gives no clear answer:
+   * relayers still simulate before they submit.
+   */
+  async refusesPlainSignature(wallet: Pick<Wallet, 'address' | 'signingKey'>, usdcAddress: string): Promise<boolean> {
+    try {
+      const answer = await this._provider.call({
+        from: usdcAddress,
+        to: wallet.address,
+        data: EIP1271_INTERFACE.encodeFunctionData('isValidSignature', [
+          EIP1271_PROBE_DIGEST,
+          wallet.signingKey.sign(EIP1271_PROBE_DIGEST).serialized,
+        ]),
+      });
+      // No answer: a wallet without code, or one whose code doesn't know the question, which USDC takes as a refusal.
+      if (answer === '0x') return await this._provider.getCode(wallet.address) !== '0x';
+      return !answer.toLowerCase().startsWith(EIP1271_MAGIC_VALUE);
+    } catch (err) {
+      return isEvmRevert(err);
+    }
   }
 }

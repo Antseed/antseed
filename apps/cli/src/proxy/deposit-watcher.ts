@@ -27,6 +27,9 @@ export type DepositWatchPhase = 'deferred' | 'received' | 'sweeping' | 'credited
  */
 export type DepositDeferReason = 'below-minimum' | 'credit-limit'
 
+/** The wallet's own code (such as an EIP-7702 delegation) refuses the signature a sweep needs. */
+export const UNSUPPORTED_WALLET_MESSAGE = "This wallet can't use automatic deposits."
+
 export interface DepositWatchEvent {
   /** Monotonic per-watcher counter so pollers can forward each event exactly once. */
   seq: number
@@ -34,8 +37,8 @@ export interface DepositWatchEvent {
   amountBaseUnits?: string
   txHash?: string
   error?: string
-  /** Set on 'deferred' events. */
-  reason?: DepositDeferReason
+  /** Set on 'deferred' events, and 'unsupported-wallet' on the 'error' a retry cannot fix. */
+  reason?: DepositDeferReason | 'unsupported-wallet'
   /** below-minimum only: the wallet balance a sweep needs (fee included). */
   minRequiredBaseUnits?: string
   at: number
@@ -80,6 +83,8 @@ export interface DepositWatcherRelayReader {
     expected: { buyer: string; deposited: bigint; fee: bigint; authNonce: string },
   ): Promise<{ deposited: bigint; txHash: string } | null>
   isAuthorizationUsed(usdcAddress: string, authorizer: string, nonce: string): Promise<boolean>
+  /** True when the wallet's own code refuses the signature a sweep needs. */
+  refusesPlainSignature(wallet: Identity['wallet'], usdcAddress: string): Promise<boolean>
 }
 
 export interface DepositWatcherDeps {
@@ -225,6 +230,8 @@ export class DepositWatcher {
    */
   promote(ttlMs: number | null = null): void {
     if (this._stopped) return
+    // Someone is about to pay: say so before any USDC is sent. Not on every heartbeat.
+    if (ttlMs === null || this._mode !== 'active') void this._warnIfUnsupported()
     this._setMode('active', DEPOSIT_WATCH_ACTIVE_INTERVAL_MS, { pollNow: true })
     if (ttlMs === null) {
       this._heldUntilDemoted = true
@@ -366,13 +373,18 @@ export class DepositWatcher {
   private async _sweepOnce(): Promise<void> {
     const { depositsClient, relayClient, address, wallet } = this._deps
 
-    const [usdcBalance, deposits, creditLimit, fee, minFirstDeposit] = await Promise.all([
+    const [unsupported, usdcBalance, deposits, creditLimit, fee, minFirstDeposit] = await Promise.all([
+      relayClient.refusesPlainSignature(wallet, this._deps.usdcAddress),
       depositsClient.getUSDCBalance(address),
       depositsClient.getBuyerBalance(address),
       depositsClient.getBuyerCreditLimit(address),
       relayClient.fee(),
       this._readMinFirstDeposit(),
     ])
+    if (unsupported) {
+      this._emitUnsupported(usdcBalance)
+      return
+    }
 
     const depositsBalance = deposits.available + deposits.reserved
     // Below the sweepable minimum (fee, plus the contract's deposit floor —
@@ -483,6 +495,23 @@ export class DepositWatcher {
         this._emit({ phase: 'credited', amountBaseUnits: result.credited.toString(), txHash })
       })
     }
+  }
+
+  private async _warnIfUnsupported(): Promise<void> {
+    // Forget an earlier warning, so a new deposit flow is told again, or no longer.
+    if (this._lastEvent?.reason === 'unsupported-wallet') this._lastEvent = null
+    const { relayClient, wallet, usdcAddress } = this._deps
+    if (await relayClient.refusesPlainSignature(wallet, usdcAddress) && !this._stopped) this._emitUnsupported(this._lastBalance)
+  }
+
+  /** Emit once per state: the 60s retry (the wallet's code can be removed) would otherwise repeat it forever. */
+  private _emitUnsupported(balance: bigint): void {
+    const event = balance > 0n
+      ? { amountBaseUnits: balance.toString(), error: `${UNSUPPORTED_WALLET_MESSAGE} Your USDC is safe in the wallet.` }
+      : { error: `${UNSUPPORTED_WALLET_MESSAGE} Pay from a connected wallet instead.` }
+    const last = this._lastEvent
+    if (last?.reason === 'unsupported-wallet' && last.amountBaseUnits === event.amountBaseUnits) return
+    this._emit({ phase: 'error', reason: 'unsupported-wallet', ...event })
   }
 
   /** Emit a deferral once — the 60s retry would otherwise repeat it forever. */
