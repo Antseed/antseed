@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
-- Sellers: the `openai`, `anthropic` and `local-llm` plugins fill a text service's `contextWindow` and `maxOutputTokens` from the upstream's model metadata at start, unless the seller set them, so buyers see each model's limits. Nothing is filled on OpenRouter, for a service a fallback upstream may serve, or for an Ollama model without an explicit `num_ctx`. `local-llm` also reads `/v1/models` once on servers such as vLLM and SGLang.
+- Sellers: the `openai`, `anthropic` and `local-llm` plugins fill a text service's `contextWindow` and `maxOutputTokens` from the upstream's model metadata at start, unless the seller set them, so buyers see each model's limits. Nothing is filled on OpenRouter, for a service a fallback upstream may serve or whose requests path rewrites send to different endpoints, or for an Ollama model without an explicit `num_ctx`. `local-llm` also reads `/v1/models` once on servers such as vLLM and SGLang.
 
 ### Fixed
 

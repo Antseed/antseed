@@ -50,8 +50,8 @@ export function llamaCppTokenLimits(props: unknown): UpstreamTokenLimits | null 
   return settings ? { contextWindow: settings.n_ctx } : null;
 }
 
-/** The last `num_ctx` line of Ollama's `parameters` text (`num_ctx   8192`), the one Ollama applies. */
-const NUM_CTX = /^\s*num_ctx\s+(\d+)\s*$/gm;
+/** A `num_ctx` line of Ollama's `parameters` text (`num_ctx   8192`); the last one applies. */
+const NUM_CTX_LINE = /^[ \t]*num_ctx[ \t]+(\d+)[ \t]*$/;
 
 /**
  * Token limits of an Ollama `/api/show` answer: the window only, and only for a
@@ -64,7 +64,8 @@ export function ollamaTokenLimits(show: unknown): UpstreamTokenLimits | null {
   const answer = asJsonObject(show);
   const info = asJsonObject(answer?.model_info);
   const trained = info?.[`${String(info['general.architecture'])}.context_length`];
-  const numCtx = typeof answer?.parameters === 'string' ? [...answer.parameters.matchAll(NUM_CTX)].at(-1)?.[1] : undefined;
+  let numCtx: string | undefined;
+  for (const line of typeof answer?.parameters === 'string' ? answer.parameters.split(/\r?\n/) : []) numCtx = NUM_CTX_LINE.exec(line)?.[1] ?? numCtx;
   if (numCtx === undefined || typeof trained !== 'number') return null;
   return { contextWindow: Math.min(Number(numCtx), trained) };
 }

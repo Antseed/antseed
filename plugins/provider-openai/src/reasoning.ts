@@ -4,10 +4,10 @@ import {
   fetchUpstreamJson,
   fillReasoningCapabilities,
   fillTokenLimitCapabilities,
-  firstTokenCount,
   indexOpenAiModels,
   namesReasoningLevel,
   OPENAI_LISTING_PROTOCOLS,
+  smallestTokenCount,
   TOKEN_LIMIT_PROTOCOLS,
   type UpstreamReasoning,
   type UpstreamTokenLimits,
@@ -41,14 +41,14 @@ export function modelEntryReasoning(entry: unknown): UpstreamReasoning | null {
 
 /**
  * Token limits of one entry of Venice's `/models` listing: the window from
- * `model_spec.availableContextTokens`, else the top-level `context_length`, and the
+ * `model_spec.availableContextTokens` and the top-level `context_length`, and the
  * output cap from `model_spec.maxCompletionTokens`. Null for an entry that is not an object.
  */
 export function veniceModelTokenLimits(entry: unknown): UpstreamTokenLimits | null {
   const model = asJsonObject(entry);
   if (!model) return null;
   const spec = asJsonObject(model.model_spec);
-  return { contextWindow: firstTokenCount(spec?.availableContextTokens, model.context_length), maxOutputTokens: spec?.maxCompletionTokens };
+  return { contextWindow: smallestTokenCount(spec?.availableContextTokens, model.context_length), maxOutputTokens: spec?.maxCompletionTokens };
 }
 
 /**
@@ -112,39 +112,41 @@ function injectsThinkingOff(bodyInject: Record<string, unknown>): boolean {
 export function describedProtocols(pathRewrite: Record<string, string> | undefined, bodyInject: Record<string, unknown>): ServiceApiProtocol[] {
   const listing = modelsListingPath(pathRewrite);
   if (listing === null || Object.hasOwn(bodyInject, 'model') || injectsThinkingOff(bodyInject)) return [];
+  const rewrittenResponses: unknown = pathRewrite?.['/v1/responses'];
+  const responses = typeof rewrittenResponses === 'string' ? rewrittenResponses : '/v1/responses';
   const reasoning = asJsonObject(bodyInject.reasoning);
   const injectsResponsesEffort = Object.hasOwn(bodyInject, 'reasoning') && (!reasoning || Object.hasOwn(reasoning, 'effort'));
   const disablesVeniceThinking = asJsonObject(bodyInject.venice_parameters)?.disable_thinking === true;
+  const responsesNextToListing = listing.endsWith('/models')
+    && responses === `${listing.slice(0, -'/models'.length)}/responses`;
   return OPENAI_LISTING_PROTOCOLS.filter((protocol) => (protocol === 'openai-responses'
-    ? servedNextToListing(pathRewrite, listing, protocol) && !injectsResponsesEffort
+    ? responsesNextToListing && !injectsResponsesEffort
     : !Object.hasOwn(bodyInject, 'reasoning_effort') && !disablesVeniceThinking));
 }
 
-/** Each text format's request path before any rewrite, and its last segments, which sit next to `/models`. */
-const TEXT_ENDPOINTS: Partial<Record<ServiceApiProtocol, { path: string; suffix: string }>> = {
-  'openai-chat-completions': { path: '/v1/chat/completions', suffix: '/chat/completions' },
-  'openai-responses': { path: '/v1/responses', suffix: '/responses' },
-  'anthropic-messages': { path: '/v1/messages', suffix: '/messages' },
+/** Each text format's request path. */
+const TEXT_PATHS: Partial<Record<ServiceApiProtocol, string>> = {
+  'openai-chat-completions': '/v1/chat/completions',
+  'openai-responses': '/v1/responses',
+  'anthropic-messages': '/v1/messages',
 };
 
-/** Whether the relay sends `protocol` next to `listing` (`/v3/responses` with `/v3/models`), so to the deployment it describes. */
-function servedNextToListing(pathRewrite: Record<string, string> | undefined, listing: string, protocol: ServiceApiProtocol): boolean {
-  const endpoint = TEXT_ENDPOINTS[protocol];
-  if (!endpoint || !listing.endsWith('/models')) return false;
-  const rewritten: unknown = pathRewrite?.[endpoint.path];
-  const path = typeof rewritten === 'string' ? rewritten : endpoint.path;
-  return path === `${listing.slice(0, -'/models'.length)}${endpoint.suffix}`;
-}
-
 /**
- * The text formats whose token limits the listing describes. A format rewritten to
- * another prefix may reach another deployment, with a smaller window. None without
- * a listing, or when the body injection replaces the model.
+ * The text formats whose token limits the listing describes: those sent to the endpoint
+ * next to it (`/v3/responses` with `/v3/models`), also by every rewrite of the format's
+ * path with a query. Another endpoint may be another deployment, with a smaller window.
+ * None without a listing, or when the body injection replaces the model.
  */
 export function tokenLimitProtocols(pathRewrite: Record<string, string> | undefined, bodyInject: Record<string, unknown>): ServiceApiProtocol[] {
   const listing = modelsListingPath(pathRewrite);
-  if (listing === null || Object.hasOwn(bodyInject, 'model')) return [];
-  return TOKEN_LIMIT_PROTOCOLS.filter((protocol) => servedNextToListing(pathRewrite, listing, protocol));
+  if (!listing?.endsWith('/models') || Object.hasOwn(bodyInject, 'model')) return [];
+  return TOKEN_LIMIT_PROTOCOLS.filter((protocol) => {
+    const path = TEXT_PATHS[protocol];
+    if (!path) return false;
+    const endpoint = `${listing.slice(0, -'/models'.length)}${path.slice('/v1'.length)}`;
+    return (pathRewrite?.[path] ?? path) === endpoint
+      && Object.entries(pathRewrite ?? {}).every(([from, to]) => !from.startsWith(`${path}?`) || to === endpoint);
+  });
 }
 
 /** Whether the body injection sets an output cap, which replaces the buyer's, so the model's own is not announced. */

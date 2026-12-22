@@ -180,6 +180,27 @@ describe('same-name providers whose upstreams fill capabilities differently', ()
     assert.doesNotThrow(() => assertSameNameUpstreamsAgree([a, b]))
   })
 
+  it('still starts a pair where one configures the efforts the other fills, when their upstreams state different windows', async () => {
+    const efforts = { reasoning: true, reasoningEfforts: ['high'] }
+    for (const windowOfB of [32768, undefined]) {
+      const a = makeProvider('openai', { m: { ...efforts } }, (caps) => { caps.m = { ...caps.m, contextWindow: 131072 } })
+      const b = makeProvider('openai', undefined, (caps) => { caps.m = { ...efforts, ...(windowOfB ? { contextWindow: windowOfB } : {}) } })
+      const { warnings } = await startProviders([a, b])
+      assert.equal(warnings.length, 1)
+      for (const provider of [a, b]) assert.deepEqual(provider.serviceCapabilities, { m: efforts })
+      assert.doesNotThrow(() => assertSameNameUpstreamsAgree([a, b]))
+    }
+  })
+
+  it('leaves windows the seller configured differently, so the start is still refused', async () => {
+    const a = makeProvider('openai', { m: { contextWindow: 64000 } }, () => {})
+    const b = makeProvider('openai', { m: { contextWindow: 32000 } }, () => {})
+    const { warnings } = await startProviders([a, b])
+    assert.deepEqual(warnings, [])
+    assert.deepEqual([a, b].map((provider) => provider.serviceCapabilities), [{ m: { contextWindow: 64000 } }, { m: { contextWindow: 32000 } }])
+    assert.throws(() => assertSameNameUpstreamsAgree([a, b]), /sharing the name "openai" offer "m"/)
+  })
+
   it('keeps token limits both upstreams agree on when only their reasoning efforts differ', async () => {
     const configured = { m: { toolUse: true } }
     const limits = { contextWindow: 131072, maxOutputTokens: 32768 }

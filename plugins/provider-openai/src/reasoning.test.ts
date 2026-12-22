@@ -546,48 +546,40 @@ describe('token limits from the upstream model listing', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('fills a shared limit only when every format of the service is sent next to the listing', async () => {
+  it('fills limits only for a service whose every format, and every rewritten query, is sent next to the listing', async () => {
     const fetchMock = mockFetch(() => json(limitsListing));
-    const services = {
+    const limits = { contextWindow: 131072, maxOutputTokens: 32768 };
+    const start = async (rewrite: Record<string, string>) => (await startedProvider({
+      ...generic,
       ANTSEED_ALLOWED_SERVICES: 'chat,mixed,configured',
       ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"chat":"groq-style","mixed":"groq-style","configured":"groq-style"}',
       ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"mixed":["openai-responses"],"configured":["openai-responses"]}',
       ANTSEED_SERVICE_CAPABILITIES_JSON: '{"configured":{"contextWindow":64000}}',
-    };
-    const limits = { contextWindow: 131072, maxOutputTokens: 32768 };
-    // Chat Completions and Responses rewritten to different prefixes: /v3/models describes the Chat deployment only,
-    // so a service that also offers Responses gets no limit from it, and keeps the one the seller set.
-    const split = await startedProvider({
-      ...generic,
-      ...services,
-      OPENAI_PATH_REWRITE_JSON: '{"/v1/chat/completions":"/v3/chat/completions","/v1/responses":"/beta/responses"}',
-    });
-    expect(split.serviceCapabilities).toEqual({ chat: limits, configured: { contextWindow: 64000 } });
-    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual(['https://upstream.example/v3/models']);
+      OPENAI_PATH_REWRITE_JSON: JSON.stringify(rewrite),
+    })).serviceCapabilities;
+    const configured = { contextWindow: 64000 };
 
-    // The same prefix, or no rewrite at all: the listing describes both formats.
-    for (const rewrite of ['{"/v1/chat/completions":"/v3/chat/completions","/v1/responses":"/v3/responses"}', undefined]) {
-      const provider = await startedProvider({ ...generic, ...services, ...(rewrite ? { OPENAI_PATH_REWRITE_JSON: rewrite } : {}) });
-      expect(provider.serviceCapabilities, rewrite).toEqual({ chat: limits, mixed: limits, configured: { contextWindow: 64000, maxOutputTokens: 32768 } });
+    // Every format rewritten to one prefix, whose listing is read: all fill.
+    const both = { '/v1/chat/completions': '/v3/chat/completions', '/v1/responses': '/v3/responses' };
+    for (const rewrite of [both, { ...both, '/v1/responses?compat=1': '/v3/responses' }]) {
+      expect(await start(rewrite), JSON.stringify(rewrite)).toEqual({ chat: limits, mixed: limits, configured: { ...configured, maxOutputTokens: 32768 } });
+      expect(String(fetchMock.mock.lastCall![0])).toBe('https://upstream.example/v3/models');
     }
 
-    // An explicit listing describes only the formats sent next to it: here Chat Completions, not the unrewritten Responses.
-    const explicit = await startedProvider({
-      ...generic,
-      ...services,
-      OPENAI_PATH_REWRITE_JSON: '{"/v1/models":"/catalog/models","/v1/chat/completions":"/catalog/chat/completions"}',
-    });
-    expect(explicit.serviceCapabilities).toEqual({ chat: limits, configured: { contextWindow: 64000 } });
-    // Nor Chat Completions when the explicit listing sits elsewhere: a service awaiting only limits reads nothing.
-    fetchMock.mockClear();
-    const elsewhere = await startedProvider({
-      ...generic,
-      ANTSEED_ALLOWED_SERVICES: 'groq-style',
-      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"groq-style":{"reasoning":false}}',
-      OPENAI_PATH_REWRITE_JSON: '{"/v1/models":"/catalog/models"}',
-    });
-    expect(elsewhere.fillCapabilities).toBeUndefined();
-    expect(fetchMock).not.toHaveBeenCalled();
+    // Responses goes elsewhere, for every request or for one query: only Chat Completions alone fills.
+    for (const rewrite of [
+      { '/v1/responses': '/beta/responses' },
+      { '/v1/chat/completions': '/v3/chat/completions' },
+      { '/v1/responses?preview=1': '/beta/responses' },
+      { '/v1/responses?preview=1': '/v1/responses?deployment=preview' },
+      { ...both, '/v1/responses?preview=1': '/v1/responses' },
+    ]) expect(await start(rewrite), JSON.stringify(rewrite)).toEqual({ chat: limits, configured });
+
+    // Chat Completions goes elsewhere for one query, or the listing is another endpoint's: nothing fills.
+    for (const rewrite of [
+      { '/v1/chat/completions?api-version=1': '/v4/chat/completions' },
+      { '/v1/models': '/catalog/models' },
+    ]) expect(await start(rewrite), JSON.stringify(rewrite)).toEqual({ configured });
   });
 
   it('keeps levels and limits when a rewrite only strips a query', async () => {
@@ -628,6 +620,18 @@ describe('token limits from the upstream model listing', () => {
     }
   });
 
+  it('reads nothing when only an output cap is unset and the injection sets one', async () => {
+    const fetchMock = mockFetch(() => json(limitsListing));
+    const provider = await startedProvider({
+      ...generic,
+      ANTSEED_ALLOWED_SERVICES: 'reasoner-c',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"reasoner-c":{"contextWindow":100000,"reasoning":false}}',
+      OPENAI_BODY_INJECT_JSON: '{"max_tokens":512}',
+    });
+    expect(provider.fillCapabilities).toBeUndefined();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('fills no limit for image or speech services', async () => {
     const fetchMock = mockFetch(() => json({ data: [{ id: 'gpt-image-1', context_length: 32000 }, { id: 'tts-1', context_length: 4096 }] }));
     const provider = await startedProvider({ ...generic, ANTSEED_ALLOWED_SERVICES: 'gpt-image-1,tts-1' });
@@ -636,11 +640,11 @@ describe('token limits from the upstream model listing', () => {
     expect(provider.serviceCapabilities?.['tts-1']).toEqual({ inputs: ['text'], outputs: ['audio'] });
   });
 
-  it('reads Venice\'s model_spec.availableContextTokens and maxCompletionTokens, else its top-level context_length', async () => {
+  it('reads Venice\'s model_spec.availableContextTokens and maxCompletionTokens, or its top-level context_length', async () => {
     const fetchMock = mockFetch(() => json({
       object: 'list',
       data: [
-        { id: 'spec', type: 'text', context_length: 1, model_spec: { availableContextTokens: 262144, maxCompletionTokens: 65536, capabilities: { supportsReasoning: false } } },
+        { id: 'spec', type: 'text', context_length: 262144, model_spec: { availableContextTokens: 262144, maxCompletionTokens: 65536, capabilities: { supportsReasoning: false } } },
         { id: 'top-level', type: 'text', context_length: 131072, model_spec: { capabilities: {} } },
         // Venice's field, not the generic ones: a generic name on a Venice entry is not read.
         { id: 'generic-names', type: 'text', max_completion_tokens: 4096, model_spec: { capabilities: {} } },

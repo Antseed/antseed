@@ -43,10 +43,10 @@ function partOf(capabilities: ServiceCapabilities | undefined, limits: boolean):
  * same capabilities, or the node refuses to start. A plugin can fill
  * capabilities from its upstream at start (`fillCapabilities()`), and two upstreams
  * can answer differently (one publishes a list, the other fails or publishes none).
- * For each shared service whose capabilities agreed before the fill and differ after it,
- * this puts back what every provider involved had before, in place: the token limits
- * when those differ, the rest of the entry when that differs, so upstreams that state
- * different windows still announce the reasoning efforts they agree on. It never
+ * For each shared service this compares the token limits and the rest of the entry
+ * separately, and where only the fill made a part differ, puts back in that part what
+ * every provider involved had before, in place. So upstreams that state different
+ * windows still announce the reasoning efforts they agree on. It never
  * throws: an entry that can't be written (a map the plugin froze) is left as filled
  * and named in the warning, and the node's own check refuses the start if they
  * still differ.
@@ -67,23 +67,24 @@ export function restoreDivergedCapabilities(entries: readonly InitializedProvide
   const restored = new Map<string, { name: string; services: string[]; failed: string[] }>()
   for (const { name, service, members } of shared.values()) {
     if (members.length < 2) continue
-    const before = new Set(members.map((member) => sameNameCapabilitiesKey(ownCapabilities(member.before, service))))
-    const after = new Set(members.map((member) => sameNameCapabilitiesKey(ownCapabilities(member.provider.serviceCapabilities, service))))
-    if (before.size !== 1 || after.size === 1) continue
+    const agree = (of: (member: InitializedProvider) => CapabilityMap | undefined, limits: boolean) =>
+      new Set(members.map((member) => sameNameCapabilitiesKey(partOf(ownCapabilities(of(member), service), limits)))).size === 1
+    const diverged = [true, false].filter((limits) => !agree((member) => member.provider.serviceCapabilities, limits))
+    // A part that already differed before the fill can't be put right here: the node refuses that start.
+    if (diverged.length === 0 || diverged.some((limits) => !agree((member) => member.before, limits))) continue
     const key = name.toLowerCase()
     const entry = restored.get(key) ?? { name, services: [], failed: [] }
     restored.set(key, entry)
-    const agree = (limits: boolean) => new Set(members.map((member) => sameNameCapabilitiesKey(partOf(ownCapabilities(member.provider.serviceCapabilities, service), limits)))).size === 1
-    const [limitsAgree, restAgrees] = [agree(true), agree(false)]
     for (const member of members) {
       const capabilities = member.provider.serviceCapabilities
-      // Only a member whose fill changed the entry is written, so one that did not fill is left untouched.
-      if (!capabilities || sameNameCapabilitiesKey(ownCapabilities(capabilities, service)) === sameNameCapabilitiesKey(ownCapabilities(member.before, service))) continue
+      const current = ownCapabilities(capabilities, service)
+      const prior = ownCapabilities(member.before, service)
+      const merged = Object.assign({}, ...[true, false].map((limits) => partOf(diverged.includes(limits) ? prior : current, limits))) as ServiceCapabilities
+      const next = prior === undefined && Object.keys(merged).length === 0 ? undefined : merged
+      // Only a member whose entry changes is written, so one that did not fill is left untouched.
+      if (!capabilities || sameNameCapabilitiesKey(current) === sameNameCapabilitiesKey(next)) continue
       try {
-        const current = ownCapabilities(capabilities, service)
-        const prior = ownCapabilities(member.before, service)
-        const next = { ...partOf(restAgrees ? current : prior, false), ...partOf(limitsAgree ? current : prior, true) }
-        writeService(capabilities, service, prior === undefined && Object.keys(next).length === 0 ? undefined : next)
+        writeService(capabilities, service, next)
       } catch (err) {
         // A map the plugin made read-only stays as filled; the node's start check then refuses the disagreement.
         entry.failed.push(`${service} (${err instanceof Error ? err.message : String(err)})`)

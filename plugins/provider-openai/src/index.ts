@@ -323,6 +323,8 @@ const plugin: AntseedProviderPlugin = {
     // A model's window and output cap hold whatever the effort or thinking switch, and for every text format.
     const tokenLimitServices = readsListing
       ? servicesAwaitingTokenLimits(primaryOnly, serviceApiProtocols, configuredCapabilities, tokenLimitProtocols(pathRewrite, bodyInject))
+        // With an injected output cap only a window is filled.
+        .filter((service) => !injectsOutputCap(bodyInject) || configuredCapabilities?.[service]?.contextWindow === undefined)
       : [];
     const fills = reasoningServices.length > 0 || tokenLimitServices.length > 0;
     // Filled in place by `fillCapabilities`, so the provider holds the object even when the seller configured none.

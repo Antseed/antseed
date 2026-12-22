@@ -63,7 +63,7 @@ export async function announceAnthropicReasoning(
   fetchImpl: typeof fetch = fetch,
   deadlineMs = ANTHROPIC_PROBE_DEADLINE_MS,
 ): Promise<void> {
-  await announceFromModelsApi(baseUrl, headers, services, serviceApiProtocols, serviceCapabilities, upstreamModelOf, fetchImpl, deadlineMs, false);
+  await announceAnthropicCapabilities(baseUrl, headers, services, serviceApiProtocols, serviceCapabilities, upstreamModelOf, fetchImpl, deadlineMs, false);
 }
 
 /**
@@ -86,20 +86,7 @@ export async function announceAnthropicCapabilities(
   upstreamModelOf: (service: string) => string,
   fetchImpl: typeof fetch = fetch,
   deadlineMs = ANTHROPIC_PROBE_DEADLINE_MS,
-): Promise<void> {
-  await announceFromModelsApi(baseUrl, headers, services, serviceApiProtocols, serviceCapabilities, upstreamModelOf, fetchImpl, deadlineMs, true);
-}
-
-async function announceFromModelsApi(
-  baseUrl: string,
-  headers: Record<string, string>,
-  services: string[],
-  serviceApiProtocols: Record<string, ServiceApiProtocol[]> | undefined,
-  serviceCapabilities: Record<string, ServiceCapabilities>,
-  upstreamModelOf: (service: string) => string,
-  fetchImpl: typeof fetch,
-  deadlineMs: number,
-  withTokenLimits: boolean,
+  withTokenLimits = true,
 ): Promise<void> {
   const awaitingReasoning = servicesAwaitingReasoning(services, serviceApiProtocols, serviceCapabilities, ANTHROPIC_LISTING_PROTOCOLS);
   const awaitingLimits = withTokenLimits

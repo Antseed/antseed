@@ -63,7 +63,7 @@ describe('fillTokenLimitCapabilities', () => {
   it('fills only a positive integer within the announce cap', () => {
     for (const bad of [0, -1, 1.5, '128000', Number.NaN, Number.POSITIVE_INFINITY, MAX_CAPABILITY_TOKEN_COUNT + 1, 2 ** 53, null, true, [128000], { value: 128000 }]) {
       const caps: Record<string, ServiceCapabilities> = {};
-      fillTokenLimitCapabilities(caps, 'm', { contextWindow: bad, maxOutputTokens: bad }), String(bad);
+      fillTokenLimitCapabilities(caps, 'm', { contextWindow: bad, maxOutputTokens: bad });
       expect(caps, String(bad)).toEqual({});
     }
     const caps: Record<string, ServiceCapabilities> = {};
@@ -152,9 +152,10 @@ describe('fillTokenLimitCapabilities', () => {
 });
 
 describe('openAiModelEntryTokenLimits', () => {
-  it('reads the window from context_length, then context_window, then max_model_len', () => {
-    expect(openAiModelEntryTokenLimits({ id: 'm', context_length: 131072, context_window: 1, max_model_len: 2 })).toEqual({ contextWindow: 131072, maxOutputTokens: undefined });
-    expect(openAiModelEntryTokenLimits({ id: 'm', context_length: null, context_window: 65536, max_model_len: 2 })?.contextWindow).toBe(65536);
+  it('reads the smallest window the listing states', () => {
+    // A model's own length beside the smaller one this server runs it with.
+    expect(openAiModelEntryTokenLimits({ id: 'm', context_length: 131072, max_model_len: 8192 })).toEqual({ contextWindow: 8192, maxOutputTokens: undefined });
+    expect(openAiModelEntryTokenLimits({ id: 'm', context_length: null, context_window: 65536, max_model_len: 131072 })?.contextWindow).toBe(65536);
     expect(openAiModelEntryTokenLimits({ id: 'm', max_model_len: 32768 })?.contextWindow).toBe(32768);
   });
 

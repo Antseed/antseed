@@ -113,11 +113,11 @@ When `antseed seller start` starts the provider, it reads the upstream's model l
 
 The same read fills each text service's `capabilities.contextWindow` and `capabilities.maxOutputTokens`, unless the service config sets them:
 
-- **generic:** the window from `context_length`, else `context_window`, else `max_model_len`. The output cap is the smaller of `max_completion_tokens` and `max_output_tokens`. A bare `max_tokens` is never read, since some servers use it for the whole window.
-- **Venice:** the window from `model_spec.availableContextTokens`, else `context_length`, and the output cap from `model_spec.maxCompletionTokens`.
+- **generic:** the window is the smallest of `context_length`, `context_window` and `max_model_len`, and the output cap the smaller of `max_completion_tokens` and `max_output_tokens`. A bare `max_tokens` is never read, since some servers use it for the whole window.
+- **Venice:** the window is the smaller of `model_spec.availableContextTokens` and `context_length`, and the output cap comes from `model_spec.maxCompletionTokens`.
 - **OpenRouter:** nothing. Its catalogue gives each model's largest window across its hosts, and the host that serves a request can enforce a smaller one.
 
-Nothing is filled for a service a fallback upstream may serve, when `OPENAI_BODY_INJECT_JSON` sets `model`, or for a service with a format `OPENAI_PATH_REWRITE_JSON` sends to another prefix than the listing's (`/beta/responses` with `/v3/models`), since each may reach smaller limits. When the injection sets an output cap (`max_completion_tokens`, `max_tokens` or `max_output_tokens`), only the window is filled. An output cap larger than the model's window or the service's is left out, and so is a window smaller than a configured `maxOutputTokens`.
+Nothing is filled for a service a fallback upstream may serve, when `OPENAI_BODY_INJECT_JSON` sets `model`, or for a service with a format `OPENAI_PATH_REWRITE_JSON` sends, always or for one query, to another endpoint than the one next to the listing (`/beta/responses` with `/v3/models`), since each may reach smaller limits. A query no rewrite names keeps its `/v1` path: if your upstream serves both `/v1` and the rewritten prefix with different limits, set them yourself. When the injection sets an output cap (`max_completion_tokens`, `max_tokens` or `max_output_tokens`), only the window is filled. An output cap larger than the model's window or the service's is left out, and so is a window smaller than a configured `maxOutputTokens`.
 
 ## How It Works
 

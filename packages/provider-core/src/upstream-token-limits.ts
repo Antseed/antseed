@@ -37,9 +37,10 @@ function tokenCount(value: unknown): number | undefined {
   return typeof value === 'number' && validateServiceCapabilityFields({ contextWindow: value }).length === 0 ? value : undefined;
 }
 
-/** The first value that is a valid token count, so an unusable field (such as `0`) never hides a usable one. */
-export function firstTokenCount(...values: unknown[]): number | undefined {
-  return values.map(tokenCount).find((count) => count !== undefined);
+/** The smallest value that is a valid token count: a listing can state a model's own length beside the shorter one it is served with. */
+export function smallestTokenCount(...values: unknown[]): number | undefined {
+  const counts = values.map(tokenCount).filter((count) => count !== undefined);
+  return counts.length > 0 ? Math.min(...counts) : undefined;
 }
 
 /**
@@ -71,19 +72,16 @@ export function fillTokenLimitCapabilities(
 }
 
 /**
- * Token limits of one entry of an OpenAI-compatible `/models` listing, read only
- * from fields that name them without doubt: the window from `context_length`,
- * `context_window` or `max_model_len` (vLLM, SGLang), the output cap from
- * `max_completion_tokens` and `max_output_tokens` (the smaller when both are set).
- * A bare `max_tokens` is never read: some servers use it for the whole window.
+ * Token limits of one entry of an OpenAI-compatible `/models` listing, the
+ * smallest of the fields that name each without doubt (`max_model_len` is vLLM's
+ * and SGLang's). A bare `max_tokens` is never read: some servers use it for the
+ * whole window.
  */
 export function openAiModelEntryTokenLimits(entry: unknown): UpstreamTokenLimits | null {
   const model = asJsonObject(entry);
-  if (!model) return null;
-  const outputCaps = [model.max_completion_tokens, model.max_output_tokens].map(tokenCount).filter((cap) => cap !== undefined);
-  return {
-    contextWindow: firstTokenCount(model.context_length, model.context_window, model.max_model_len),
-    maxOutputTokens: outputCaps.length > 0 ? Math.min(...outputCaps) : undefined,
+  return model && {
+    contextWindow: smallestTokenCount(model.context_length, model.context_window, model.max_model_len),
+    maxOutputTokens: smallestTokenCount(model.max_completion_tokens, model.max_output_tokens),
   };
 }
 

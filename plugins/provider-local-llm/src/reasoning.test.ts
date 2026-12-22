@@ -334,6 +334,15 @@ describe('token limits from a local server', () => {
     expect(llamaCppTokenLimits({ chat_template_caps: {} })).toBeNull();
   });
 
+  it('reads num_ctx one line at a time, in linear time', () => {
+    expect(ollamaTokenLimits(ollamaShowWith('num_ctx\n8192'))).toBeNull();
+    expect(ollamaTokenLimits(ollamaShowWith('num_ctx \t 8192 \r\nstop "x"\r\n'))).toEqual({ contextWindow: 8192 });
+    // A pattern that crosses lines rescans the blank ones: over a second here, a few ms line by line.
+    const start = performance.now();
+    expect(ollamaTokenLimits(ollamaShowWith(`${'\n'.repeat(100_000)}temperature 1`))).toBeNull();
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+
   it('fills from the listing only a model whose endpoints are both missing, never one whose probe failed', async () => {
     const fetchMock = vi.fn().mockImplementation(async (input: string, init?: RequestInit) => {
       const url = new URL(input);
