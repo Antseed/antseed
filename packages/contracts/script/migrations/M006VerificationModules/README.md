@@ -104,7 +104,8 @@ In the same broadcast, from `VERIFICATION_OWNER`:
 | `V2_AUDITORS` | none | Comma-separated auditor addresses |
 | `V2_AUDITOR_ROLE_MASK` | `ROLE_KBF` (1) | Role mask for every address in `V2_AUDITORS` |
 
-The script checks every range above before it sends anything.
+The script checks every range above before it sends anything. A run stops before Forge starts when `packages/contracts/.env`
+gives one of these settings another value than the run uses, since Forge reads that file itself.
 
 ## Manual owner steps after the broadcast
 
