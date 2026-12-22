@@ -220,8 +220,9 @@ export class TeeVerification {
       const checking = query?.state.fetchStatus === 'fetching'
       const entry: Entry | undefined = checking ? { checkedAt: Number(query?.meta?.checkedAt) } : query?.state.data
       // As in teeProvenScope, a newer verdict under any buyer identity supersedes this one.
+      // An unfinished retry of a rejection counts from the rejection, not from the retry.
       const newest = checking ? null : this.newestSettledCheck(peer)
-      const latest = newest && (!entry || newest.checkedAt > entry.checkedAt) ? newest : entry
+      const latest = newest && (!entry || newest.checkedAt > (settledEntry(entry) ?? entry).checkedAt) ? newest : entry
       if (!latest) continue
       const { outcome } = latest
       evidence.push({

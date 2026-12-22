@@ -503,7 +503,15 @@ test('a rejection overtaken by another identity\'s newer pass is checked again b
     const recheck = (outcome: VerifyOutcome) => service.verify(peer, strict, async () => { runs += 1; return outcome; }, false, rejected);
     await service.verify(peer, strict, failAttestation, false, rejected);
     now += 1_000;
-    await service.verify(peer, strict, async () => ({ ...pass, channelBinding: 'a'.repeat(64) }), false, passing);
+    const sellerConfig: AttestedSellerConfig = { platform: 'dstack', configJson: '{}' };
+    await service.verify(peer, strict, async () => ({ ...pass, sellerConfig, channelBinding: 'a'.repeat(64) }), false, passing);
+    const passedAt = now;
+    now += 1_000;
+    assert.equal((await recheck({ ok: false, verified: false, transient: true, reason: 'Request aborted' })).ok, false, 'a cancelled recheck proves nothing');
+    const shown = service.snapshot([peer], { peerId: peer.peerId }).evidence[0]!;
+    assert.deepEqual([shown.sellerNodeVerified, shown.checkedAt, shown.unavailable, shown.sellerConfig], [true, passedAt, false, sellerConfig], 'the newer pass stays shown');
+    assert.equal(service.teeProvenScope(peer), 'seller-node');
+    runs = 0;
     now += 1_000;
     const recovered = await recheck({ ...pass, channelBinding: 'b'.repeat(64) });
     assert.deepEqual([recovered.ok, recovered.channelBinding, runs], [true, 'b'.repeat(64), 1], 'its own proof, not the other identity\'s');
