@@ -135,6 +135,9 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
   });
   const stringify = (value) => (typeof value === 'bigint' ? String(value) : value);
   let delegations = 0;
+  /** The latest arming of this run per node (the control call, maybe still on its way), until the run clears it. */
+  const armings = new Map();
+  let disposed = false;
   const event = async (type, data = {}) => {
     await appendFile(eventsPath, `${JSON.stringify({ at: new Date().toISOString(), type, ...data })}\n`);
   };
@@ -505,7 +508,11 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
        * the spec: it re-reads its spec file at most every 200 ms.
        */
       async failpoints(who, spec) {
-        const armed = (await control.setFailpoints(who, armedSpec(seed, who, spec))).spec;
+        // A scenario that timed out runs on until the process exits: it must not arm a node nobody disarms again.
+        if (disposed) throw new Error(`The run is over: fail points on ${who} were not armed`);
+        const arming = control.setFailpoints(who, armedSpec(seed, who, spec));
+        armings.set(who, arming);
+        const armed = (await arming).spec;
         await event('fault-failpoints', { who, ...armed });
         await sleep(FAILPOINT_ARM_MS);
         return armed;
@@ -513,6 +520,7 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
       /** Disarms a node's fail points; its journal keeps what already happened. */
       async clearFailpoints(who) {
         await control.clearFailpoints(who);
+        armings.delete(who);
         await event('fault-failpoints-clear', { who });
         await sleep(FAILPOINT_ARM_MS);
       },
@@ -929,9 +937,22 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
       const latencies = requests.filter((entry) => entry.status === 200).map((entry) => entry.latencyMs);
       return { checks, knownIssues, metrics: { ...metrics, requests: requests.length, latencyP50Ms: percentile(latencies, 50), latencyP95Ms: percentile(latencies, 95) }, requests };
     },
+    /**
+     * Ends the run: clears the fail points it still has armed (a scenario that timed out never got to its own cleanup,
+     * and a kept or reused testbench would crash under the next run), but not a spec another run armed since.
+     */
     async dispose() {
+      disposed = true;
+      const cleared = await Promise.allSettled([...armings].map(async ([who, arming]) => {
+        const armed = await arming.catch(() => null);
+        if (!armed || (await control.failpoints(who)).spec?.id !== armed.spec.id) return;
+        await control.clearFailpoints(who);
+        await event('fault-failpoints-clear', { who });
+      }));
       for (const ui of desktops.splice(0)) await ui.close();
       reader.close();
+      const failed = cleared.find((result) => result.status === 'rejected');
+      if (failed) throw failed.reason;
     },
   };
   return tb;

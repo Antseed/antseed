@@ -310,8 +310,8 @@ function nodeExited(who, pid, { code, signal }) {
   const armed = readFailpointSpec(failpointsFile(who));
   const restartDelayMs = restartDelayFor(armed, { who, crashNumber, specId: crash.spec, fallbackMs: FAILPOINT_RESTART_DELAY_MS });
   const graceMs = graceFor(armed, { who, crashNumber, specId: crash.spec });
-  // The handlers read the shared state before a crash, but two nodes can decide in the same instant (or a spec can
-  // ask for it): a crash while another node is down is recorded as such, never hidden.
+  // The handlers read the shared state before a crash, but two nodes can decide in the same instant:
+  // a crash while another node is down is recorded as such, never hidden.
   const alsoDown = Object.keys(crashState.down).filter((other) => other !== who);
   const record = {
     who, point: crash.point, hit: crash.hit, at: crash.at, pid, ...(crash.spec !== undefined ? { spec: crash.spec } : {}),

@@ -286,6 +286,20 @@ describe('a slot another session takes', () => {
     await untouched(other);
   });
 
+  it('run --no-reuse signals nobody when a supervisor that just started wrote the manifest after the lock was read', async (t) => {
+    // What such a run reads: the slot's lock from before, and the manifest the winner has written since.
+    const winner = spawn(process.execPath, ['-e', "setInterval(() => {}, 1000); console.log('ready')"], { stdio: ['ignore', 'pipe', 'inherit'] });
+    t.after(() => winner.kill('SIGKILL'));
+    await once(winner.stdout, 'data');
+    const { home, paths } = await fakeTestbench({ lock: { pid: 2 ** 22 + 1, startedAt: 'gone' }, running: false, starting: true, starter: ownProcessEntry(), supervisor: ownProcessEntry(winner.pid) });
+    const manifest = await readFile(paths.manifest, 'utf8');
+    const run = await runAsync('cli.mjs', home, 'run', 'chat-basic', '--chain', 'local', '--no-reuse');
+    assert.equal(run.code, 2, run.output);
+    assert.match((await lastReport(paths)).error, /--no-reuse only runs on a testbench this run starts; left it alone/);
+    assert.deepEqual([winner.exitCode, winner.signalCode], [null, null]);
+    assert.equal(await readFile(paths.manifest, 'utf8'), manifest);
+  });
+
   it('a plain run reuses a testbench that took the slot between its two looks, and does not stop it', async (t) => {
     const other = await takenBetweenLooks(t);
     const run = await runAsync('cli.mjs', other.home, 'run', 'chat-basic', '--chain', 'local');

@@ -149,6 +149,8 @@ async function up(options, ctx, topologyOverride) {
     state: await slotState(options, ctx),
     readState: () => runningState(paths),
     cleanup: async (manifest) => {
+      // The lock is read before the manifest: a supervisor that took the slot in between is alive, not stale.
+      if (options.noReuse && isOwnedProcessAlive(manifest?.supervisor)) throw slotTaken(ctx);
       for (const problem of await stopAttachedDesktops(paths.dir, { say })) say(`Warning: ${problem}`);
       return cleanupStale(paths, manifest);
     },

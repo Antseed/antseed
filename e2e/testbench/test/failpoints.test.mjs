@@ -25,6 +25,7 @@ import { scenarioFiles, failpointPlanText } from '../lib/scenarios.mjs';
 import { coverageSummary, readRunOutput, sweepCoverage, sweepRunProblem, sweepSlotArgs, sweepSlotProblem, sweepSummary } from '../lib/sweep.mjs';
 import { cliFailpointOutcome, createCliRunner } from '../lib/cli-run.mjs';
 import { parseArgs } from '../lib/options.mjs';
+import { RunTimeoutError, runWithTimeout } from '../lib/report.mjs';
 import { createTestbenchApi } from '../lib/tb.mjs';
 import { assertScenarioSupported, normalizeTopology, topologyFingerprint, validateScenarioModule } from '../lib/topology.mjs';
 
@@ -724,7 +725,7 @@ describe('fail point plans are fixed by the seed', () => {
 
   it('a printed spec is the one a run arms: tb.faults.failpoints() adds the same seed, and what a spec then decides replays', async () => {
     const seen = [];
-    const control = { setFailpoints: async (who, spec) => { seen.push([who, spec]); return { spec: { ...spec, id: '1' } }; } };
+    const control = { setFailpoints: async (who, spec) => { seen.push([who, spec]); return { spec: { ...spec, id: '1' } }; }, failpoints: async () => ({ spec: null, journal: [] }) };
     await withTb({ control, seed: 7 }, async (tb) => {
       assert.equal(tb.seed, 7);
       const { specs, closeSpec } = crashesAndDelaysPlan(tb.seed);
@@ -1220,6 +1221,58 @@ describe('fail points in the scenario API', () => {
       await assert.rejects(tb.faults.waitForFailpointRestart('seller:seller', { timeoutMs: 1000 }), /did not come back after fail point store.before-write: seller start timeout/);
       const events = (await readFile(join(dir, 'events.jsonl'), 'utf8')).split('\n').filter(Boolean).map((line) => JSON.parse(line).type);
       assert.deepEqual([...new Set(events)], ['fault-failpoints', 'fault-failpoints-clear', 'failpoint-restart']);
+    });
+  });
+
+  it('a run that times out clears what it armed on dispose, also an arming still on its way, and arms nothing after it', async () => {
+    const specs = {};
+    const calls = [];
+    let answerBuyer;
+    const buyerAnswered = new Promise((resolveAnswer) => { answerBuyer = resolveAnswer; });
+    const control = {
+      setFailpoints: async (who, spec) => { if (who === 'buyer') await buyerAnswered; specs[who] = { ...spec, id: `${who}-1` }; return { spec: specs[who] }; },
+      clearFailpoints: async (who) => { calls.push(`clear ${who}`); specs[who] = { points: {} }; return {}; },
+      failpoints: async (who) => ({ spec: specs[who], journal: [] }),
+    };
+    const points = { 'store.before-write': { action: 'crash' } };
+    await withTb({ control }, async (tb) => {
+      const scenario = async () => { await tb.faults.failpoints('seller:seller', { points }); await tb.faults.failpoints('buyer', { points }); await new Promise(() => {}); };
+      await assert.rejects(runWithTimeout(scenario, 0.6), RunTimeoutError);
+      const disposed = tb.dispose();
+      await assert.rejects(tb.faults.failpoints('seller:seller', { points }), /The run is over/);
+      answerBuyer();
+      await disposed;
+      assert.deepEqual(calls.sort(), ['clear buyer', 'clear seller:seller']);
+      assert.deepEqual(specs, { 'seller:seller': { points: {} }, buyer: { points: {} } });
+    });
+  });
+
+  it('dispose leaves an arming alone that the run cleared or another one replaced, and tries every node', async () => {
+    const calls = [];
+    const specs = {};
+    let failing = null;
+    const control = {
+      setFailpoints: async (who, spec) => ({ spec: (specs[who] = { ...spec, id: `${who}-1` }) }),
+      clearFailpoints: async (who) => { calls.push(who); if (who === failing) throw new Error('no answer'); delete specs[who]; return {}; },
+      failpoints: async (who) => ({ spec: specs[who] ?? null, journal: [] }),
+    };
+    const arm = (tb, who) => tb.faults.failpoints(who, { points: { 'store.before-write': { action: 'crash' } } });
+    await withTb({ control }, async (tb) => {
+      await arm(tb, 'buyer');
+      await tb.faults.clearFailpoints('buyer');
+      await arm(tb, 'seller:seller');
+      specs['seller:seller'] = { id: 'of another run', points: {} };
+      await tb.dispose();
+      assert.deepEqual(calls, ['buyer']);
+    });
+    calls.length = 0;
+    await withTb({ control }, async (tb) => {
+      await arm(tb, 'seller:seller');
+      await arm(tb, 'buyer');
+      failing = 'seller:seller';
+      await assert.rejects(tb.dispose(), /no answer/);
+      assert.deepEqual(calls.sort(), ['buyer', 'seller:seller']);
+      failing = null;
     });
   });
 
