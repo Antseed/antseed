@@ -50,35 +50,45 @@ function isEnd(payload: Json | undefined, format: RequestFormat): boolean {
   return Array.isArray(payload?.choices) && payload.choices.some((choice) => isObject(choice) && isReason(choice.finish_reason));
 }
 
-/** The payloads of a call that completed: it reports no failure, and a stream has an end signal and no data after its last blank line. */
+/** The part of a payload that reports usage: the payload itself, its `response` or its `message`. */
+const usageHolder = (payload: Json | undefined): (Json & { usage: Json }) | undefined =>
+  [payload, payload?.response, payload?.message].filter(isObject).find((part): part is Json & { usage: Json } => isObject(part.usage));
+
+/** Whether a payload reports tokens, not just the upstream's own estimate of them. */
+function reportsTokens(payload: Json | undefined): boolean {
+  const usage = usageHolder(payload)?.usage;
+  if (!usage || usage.estimated === true) return false;
+  const { inputTokens, outputTokens } = extractUsage({ usage });
+  return inputTokens > 0 || outputTokens > 0;
+}
+
+/** The payloads of a call that completed: it reports tokens and no failure, and a stream has an end signal and no data after its last blank line. */
 function completedCall(statusCode: number, text: string, format: RequestFormat): Json[] | undefined {
   const json = parseObject(text);
   if (statusCode >= 400 || isFailure(json)) return undefined;
-  if (json) return format !== 'openai-responses' || isFinal(json) ? [json] : undefined;
+  if (json) return reportsTokens(json) && (format !== 'openai-responses' || isFinal(json)) ? [json] : undefined;
   const events = text.split(SSE_EVENT_DELIMITER);
   const payloads: Json[] = [];
   let isDone = false;
+  let isMetered = false;
   for (const event of events) {
     const lines = fields(event, 'data');
     const payload = payloadOf(event);
-    // A failure also counts in a single line or next to a `[DONE]`, as the shared usage reader reads them.
+    // A failure or a usage report also counts in a single line or next to a `[DONE]`, as the shared usage reader reads them.
     const parts = payload ? [payload] : [lines.filter((line) => line !== '[DONE]').join('\n'), ...lines].map(parseObject);
     if (parts.some(isFailure) || fields(event, 'event').some((type) => isFailure({ type }))) return undefined;
     if (payload) payloads.push(payload);
+    isMetered ||= parts.some(reportsTokens);
     isDone ||= format === 'openai' && lines.join('\n') === '[DONE]';
   }
   // Without a `[DONE]`, every chat choice has to finish.
   const choices = payloads.flatMap((payload) => (Array.isArray(payload.choices) ? payload.choices.filter(isObject) : []));
   const finished = new Set(choices.filter((choice) => isReason(choice.finish_reason)).map((choice) => choice.index));
   const ended = isDone || (payloads.some((payload) => isEnd(payload, format)) && choices.every((choice) => finished.has(choice.index)));
-  return ended && fields(events.at(-1)!, 'data').length === 0 ? payloads : undefined;
+  return ended && isMetered && fields(events.at(-1)!, 'data').length === 0 ? payloads : undefined;
 }
 
 const responseOf = (payload: Json): Json => (isObject(payload.response) ? payload.response : payload);
-
-/** The part of a payload that reports usage: the payload itself, its `response` or its `message`. */
-const usageHolder = (payload: Json | undefined): (Json & { usage: Json }) | undefined =>
-  [payload, payload?.response, payload?.message].filter(isObject).find((part): part is Json & { usage: Json } => isObject(part.usage));
 
 /** `total` as the format's own usage. What else `reported` said stays, except token counts at any depth, which cover one call only. */
 function usageOf({ fresh, written, cached, output, reasoning }: Tokens, format: RequestFormat, reported?: unknown): Json {
@@ -125,17 +135,13 @@ export class LoopUsage {
     const text = decoder.decode(response.body);
     const payloads = sum && completedCall(response.statusCode, text, this._format);
     if (!payloads) return undefined;
-    const { usage, estimated } = usageForBilling(requestBody, { ...response, body: encoder.encode(inLf(text)) });
-    if (estimated || (usage.inputTokens <= 0 && usage.outputTokens <= 0)) return undefined;
+    const { usage } = usageForBilling(requestBody, { ...response, body: encoder.encode(inLf(text)) });
     // The parts of a billed count are in the report it comes from. Messages itemises cache writes, billed as fresh input.
     const reportsOf = (count: 'inputTokens' | 'outputTokens'): Json[] => payloads.map((payload) => usageHolder(payload)?.usage).filter(isObject)
       .filter((each) => each.estimated !== true && extractUsage({ usage: each })[count] === usage[count]);
-    const [inputs, outputs] = [reportsOf('inputTokens'), reportsOf('outputTokens')];
-    // Billing falls back to the upstream's own estimates. They are no usage to add up.
-    if (inputs.length === 0 || outputs.length === 0) return undefined;
-    const written = Math.min(usage.freshInputTokens, Math.max(0, Number.parseInt(String(inputs.pop()?.cache_creation_input_tokens), 10) || 0));
+    const written = Math.min(usage.freshInputTokens, Math.max(0, Number.parseInt(String(reportsOf('inputTokens').pop()?.cache_creation_input_tokens), 10) || 0));
     const [details, count] = REASONING[this._format];
-    const reasoning = Math.floor(outputs.map((each) => (each[details] as Json | undefined)?.[count])
+    const reasoning = Math.floor(reportsOf('outputTokens').map((each) => (each[details] as Json | undefined)?.[count])
       .filter((each): each is number => typeof each === 'number' && each >= 0).pop() ?? NaN);
     this._sum = { fresh: sum.fresh + usage.freshInputTokens, written: sum.written + written, cached: sum.cached + usage.cachedInputTokens, output: sum.output + usage.outputTokens, reasoning: sum.reasoning + reasoning };
     return payloads.filter((payload) => (this._format === 'openai-responses' ? isEnd(payload, this._format) : usageHolder(payload))).pop();

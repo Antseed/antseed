@@ -211,6 +211,12 @@ describe('agent loop usage of a complete answer', () => {
     expect(cost(received, 'chat')).toBe(CHAT_COST);
   });
 
+  it.each([['real', CHAT, CHAT_COST], ['only estimated', { ...CHAT, estimated: true }, CHAT_COST / 2]])('usage next to another event, without a blank line between them, counts if it is real (%s)', async (_name, usage, expected) => {
+    const round = chatSse(false, usage).replace(/\n\n(data: [^\n]*"choices":\[\],)/, '\n$1');
+    const { received } = await stream(scriptedProvider([round, chatSse(true, CHAT)]), 'chat');
+    expect(cost(received, 'chat')).toBe(expected);
+  });
+
   const withoutFinish = (body: string) => body.replace(/data: [^\n]*"finish_reason":"stop"[^\n]*\n\n/, '');
 
   it.each([
