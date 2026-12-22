@@ -152,6 +152,36 @@ function eventHasMessageStart(event: string): boolean {
   return event.includes('event: message_start') || event.includes('"type":"message_start"') || event.includes('"type": "message_start"');
 }
 
+function remapAnthropicBlockIndex(
+  event: string,
+  indexes: Map<number, number>,
+  allocateIndex: () => number,
+): string {
+  return event.replace(/^data: ?([^\r\n]*)/m, (line, json: string) => {
+    let payload: { type?: string; index?: number } | null;
+    try {
+      payload = JSON.parse(json);
+    } catch {
+      return line;
+    }
+    if (!payload || typeof payload.index !== 'number') return line;
+
+    const { type, index } = payload;
+    if (type !== 'content_block_start' && type !== 'content_block_delta' && type !== 'content_block_stop') {
+      return line;
+    }
+
+    let mapped = indexes.get(index);
+    if (mapped === undefined && type === 'content_block_start') {
+      mapped = allocateIndex();
+      indexes.set(index, mapped);
+    }
+    return mapped === undefined || mapped === index
+      ? line
+      : `data: ${JSON.stringify({ ...payload, index: mapped })}`;
+  });
+}
+
 /** Check if an SSE event is a Responses API response.created event. */
 function eventHasResponseCreated(event: string): boolean {
   return event.includes('event: response.created');
@@ -296,6 +326,18 @@ export async function runAgentLoopStream(
   let headersSent = false;
   let messageStartSent = false;
 
+  // Upstream starts each round at zero. The buyer sees one message, so
+  // reserve indexes only for blocks we actually forward.
+  let nextBuyerBlockIndex = 0;
+  const allocateIndex = () => nextBuyerBlockIndex++;
+  const createBuyerEventForwarder = () => {
+    const indexes = format === 'anthropic' ? new Map<number, number>() : undefined;
+    return (event: string) => {
+      const buyerEvent = indexes ? remapAnthropicBlockIndex(event, indexes, allocateIndex) : event;
+      callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(buyerEvent), done: false });
+    };
+  };
+
   for (let i = 0; i < maxIterations; i++) {
     debugLog(`${reqTag}: stream iteration ${i + 1}/${maxIterations}`);
 
@@ -312,6 +354,7 @@ export async function runAgentLoopStream(
     let streamResponse: SerializedHttpResponse;
     let suppressingChunks = false;
     const eventBuffer = createSseEventBuffer();
+    const forwardBuyerEvent = createBuyerEventForwarder();
     const forwardEvent = (event: string): void => {
       if (suppressingChunks) return;
       if (eventHasInternalToolCall(event, format)) {
@@ -327,7 +370,7 @@ export async function runAgentLoopStream(
         if (messageStartSent) return;
         messageStartSent = true;
       }
-      callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(event), done: false });
+      forwardBuyerEvent(event);
     };
     try {
       streamResponse = await inner.handleRequestStream!(augReq, {
@@ -407,11 +450,12 @@ export async function runAgentLoopStream(
     body: encoder.encode(JSON.stringify({ ...body, stream: true })),
   };
   const finalEventBuffer = createSseEventBuffer();
+  const forwardFinalBuyerEvent = createBuyerEventForwarder();
   const forwardFinalEvent = (event: string): void => {
     if (format === 'anthropic' && messageStartSent && eventHasMessageStart(event)) return;
     // Responses API: suppress response.created if we already sent one
     if (format === 'openai-responses' && messageStartSent && eventHasResponseCreated(event)) return;
-    callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(event), done: false });
+    forwardFinalBuyerEvent(event);
   };
   return inner.handleRequestStream!(finalReq, {
     onResponseStart: (res) => {

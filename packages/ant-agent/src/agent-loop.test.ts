@@ -100,15 +100,27 @@ function streamFake(
   });
 }
 
+const KNOWLEDGE_CALL = { type: 'tool_use', id: 'toolu_1', name: 'antseed_load_knowledge' };
+const KNOWLEDGE_INPUT = { name: 'linkedin-posting' };
+
+function knowledgeCallSse(index: number): string[] {
+  return [
+    sse('content_block_start', { type: 'content_block_start', index, content_block: KNOWLEDGE_CALL }),
+    sse('content_block_delta', {
+      type: 'content_block_delta', index,
+      delta: { type: 'input_json_delta', partial_json: JSON.stringify(KNOWLEDGE_INPUT) },
+    }),
+    sse('content_block_stop', { type: 'content_block_stop', index }),
+  ];
+}
+
 // Iteration 1: buyer text block, then an internal antseed_* tool call block.
 const ITER1_SSE = [
   sse('message_start', { type: 'message_start', message: { id: 'msg_1', model: 'claude' } }),
   sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
   sse('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Hello buyer' } }),
   sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
-  sse('content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_1', name: 'antseed_load_knowledge' } }),
-  sse('content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"name": "linkedin-posting"}' } }),
-  sse('content_block_stop', { type: 'content_block_stop', index: 1 }),
+  ...knowledgeCallSse(1),
   sse('message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use' } }),
   sse('message_stop', { type: 'message_stop' }),
 ].join('');
@@ -157,13 +169,14 @@ function expectWellFormedSse(text: string): string[] {
   return events;
 }
 
-async function runLoop(inner: Provider): Promise<{ text: string; payloads: string[]; doneCount: number }> {
+async function runLoop(inner: Provider, maxIterations?: number): Promise<{ text: string; payloads: string[]; doneCount: number }> {
   const buyer = collectBuyerStream();
   await runAgentLoopStream(
     inner,
     makeReq(),
     () => ({ definition: AGENT, tools: [knowledgeTool(KNOWLEDGE)] }),
     buyer.callbacks,
+    { maxIterations },
   );
   return { text: buyer.text(), payloads: buyer.payloads(), doneCount: buyer.doneCount() };
 }
@@ -172,11 +185,11 @@ async function runLoop(inner: Provider): Promise<{ text: string; payloads: strin
 
 describe('runAgentLoopStream — Anthropic thinking', () => {
   it.each([
-    { display: 'omitted', parts: [] },
-    { display: 'summarized', parts: ['Plan ', 'the answer.'] },
-  ])('replays $display thinking with its signature after a tool call', async ({ parts }) => {
+    { display: 'omitted', parts: [''], maxIterations: 2 },
+    { display: 'summarized', parts: ['Plan ', 'the answer.'], maxIterations: 2 },
+    { display: 'summarized', parts: ['Plan ', 'the answer.'], maxIterations: 1 },
+  ])('replays $display thinking and assembles the answer with a $maxIterations-round limit', async ({ parts, maxIterations }) => {
     const redacted = { type: 'redacted_thinking', data: 'opaque-redacted-block' };
-    const tool = { type: 'tool_use', id: 'toolu_1', name: 'antseed_load_knowledge' };
     const first = [
       sse('message_start', { type: 'message_start', message: { id: 'msg_1', model: 'claude' } }),
       sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }),
@@ -189,12 +202,7 @@ describe('runAgentLoopStream — Anthropic thinking', () => {
       sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
       sse('content_block_start', { type: 'content_block_start', index: 1, content_block: redacted }),
       sse('content_block_stop', { type: 'content_block_stop', index: 1 }),
-      sse('content_block_start', { type: 'content_block_start', index: 2, content_block: tool }),
-      sse('content_block_delta', {
-        type: 'content_block_delta', index: 2,
-        delta: { type: 'input_json_delta', partial_json: '{"name":"linkedin-posting"}' },
-      }),
-      sse('content_block_stop', { type: 'content_block_stop', index: 2 }),
+      ...knowledgeCallSse(2),
       sse('message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use' } }),
       sse('message_stop', { type: 'message_stop' }),
     ].join('');
@@ -203,7 +211,7 @@ describe('runAgentLoopStream — Anthropic thinking', () => {
       requests.push(JSON.parse(decoder.decode(req.body)));
     });
 
-    const { text } = await runLoop(provider);
+    const { text, doneCount } = await runLoop(provider, maxIterations);
 
     expect(requests).toHaveLength(2);
     expect(requests[1].messages.slice(-2)).toEqual([
@@ -212,7 +220,7 @@ describe('runAgentLoopStream — Anthropic thinking', () => {
         content: [
           { type: 'thinking', thinking: parts.join(''), signature: 'upstream-signature' },
           redacted,
-          { ...tool, input: { name: 'linkedin-posting' } },
+          { ...KNOWLEDGE_CALL, input: KNOWLEDGE_INPUT },
         ],
       },
       {
@@ -220,7 +228,34 @@ describe('runAgentLoopStream — Anthropic thinking', () => {
         content: [expect.objectContaining({ type: 'tool_result', tool_use_id: 'toolu_1' })],
       },
     ]);
-    expect(text).toContain('Final answer');
+    const events = expectWellFormedSse(text);
+    const blocks: Array<{ type: string; text?: string }> = [];
+    const open = new Set<number>();
+    for (const event of events) {
+      const data = event.split('\n').find(line => line.startsWith('data: '));
+      if (!data) continue;
+      const payload = JSON.parse(data.slice(6));
+      const { index } = payload;
+      if (payload.type === 'content_block_start') {
+        expect(index).toBe(blocks.length);
+        blocks.push(payload.content_block);
+        open.add(index);
+      } else if (payload.type === 'content_block_delta') {
+        expect(open.has(index)).toBe(true);
+        if (payload.delta.type === 'text_delta') {
+          expect(blocks[index].type).toBe('text');
+          blocks[index].text += payload.delta.text;
+        }
+      } else if (payload.type === 'content_block_stop') {
+        expect(open.delete(index)).toBe(true);
+      }
+    }
+    expect(open.size).toBe(0);
+    expect(blocks.map(block => block.type)).toEqual(['thinking', 'redacted_thinking', 'text']);
+    expect(blocks[2].text).toBe('Final answer');
+    expect(events.filter(event => event.startsWith('event: message_start'))).toHaveLength(1);
+    expect(events.filter(event => event.startsWith('event: message_stop'))).toHaveLength(1);
+    expect(doneCount).toBe(1);
   });
 });
 

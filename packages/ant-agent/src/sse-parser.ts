@@ -141,12 +141,14 @@ function parseAnthropicSSE(sseText: string): Record<string, unknown> {
       if (delta && builder) {
         if (delta.type === 'text_delta' && typeof delta.text === 'string') {
           builder.text = ((builder.text as string) ?? '') + delta.text;
-        } else if (builder.type === 'thinking' && delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
-          builder.thinking = ((builder.thinking as string) ?? '') + delta.thinking;
-        } else if (builder.type === 'thinking' && delta.type === 'signature_delta' && typeof delta.signature === 'string') {
-          builder.signature = ((builder.signature as string) ?? '') + delta.signature;
         } else if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
           builder.input_json = ((builder.input_json as string) ?? '') + delta.partial_json;
+        } else if (builder.type === 'thinking') {
+          if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
+            builder.thinking = ((builder.thinking as string) ?? '') + delta.thinking;
+          } else if (delta.type === 'signature_delta' && typeof delta.signature === 'string') {
+            builder.signature = ((builder.signature as string) ?? '') + delta.signature;
+          }
         }
       }
     } else if (event === 'content_block_stop') {
