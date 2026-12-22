@@ -784,6 +784,12 @@ li + li > .gc-choice { border-top: 1px solid var(--as-border); }
 /* One status line in a row's meta (service health, model check); `--attention` leads with the amber dot. */
 .gc-status-line { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.375rem; }
 .gc-status-line--attention, .gc-status-line--ok { color: var(--as-text-primary); .gc-attention { transform: translateY(-1px); } }
+/* The verifier's state under the Alerts header, and what its operator has to do. */
+.gc-verifier-status { margin-top: -0.75rem; }
+.gc-verifier-status__text {
+  color: var(--as-text-secondary); font-size: 0.8125rem; line-height: 1.45; overflow-wrap: anywhere;
+  strong { color: var(--as-text-primary); font-weight: 550; }
+}
 /* An alert at the top of a panel, above its figures. */
 .gc-panel-alert { margin-bottom: 1.25rem; }
 /* A section someone was just sent to: a brief ring so the jump is visible even without scrolling. */

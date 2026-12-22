@@ -25,19 +25,19 @@ function VerifierStatus({ verifier }: { verifier: VerifierAlertSummary }) {
   const hasIssues = verifier.issues.length > 0
   const dotClass = hasIssues ? 'gc-attention' : (verifier.notStarted || verifier.idle) ? 'gc-attention gc-attention--idle' : 'gc-attention gc-attention--ok'
   return (
-    <div className="gc-stack gc-stack--tight" role="status">
+    <div className="gc-stack gc-stack--tight gc-verifier-status" role="status">
       <span className={`gc-status-line gc-status-line--${hasIssues ? 'attention' : 'ok'}`}>
         <span className={dotClass} aria-hidden="true" />
         {status}
         {details && <span className="gc-fineprint">{details}</span>}
       </span>
       {!hasIssues && verifier.notStarted && (
-        <span className="gc-fineprint">Run antseed verifier watch to start auditing and submitting.</span>
+        <span className="gc-verifier-status__text">Run antseed verifier watch to start auditing and submitting.</span>
       )}
       {hasIssues && (
         <ul className="gc-list">
           {verifier.issues.map((issue) => (
-            <li key={`${issue.code}:${issue.title}`} className="gc-fineprint">{issue.title === status ? null : <strong>{issue.title}. </strong>}{issue.message}</li>
+            <li key={`${issue.code}:${issue.title}`} className="gc-verifier-status__text">{issue.title === status ? null : <strong>{issue.title}. </strong>}{issue.message}</li>
           ))}
         </ul>
       )}
@@ -300,12 +300,14 @@ export default function Alerts() {
         {(data) => {
           const liveCanManageVerifier = canManageVerifier && data.canManageVerifier !== false
           return (
-            <div className="gc-stack">
+            <>
               {liveCanManageVerifier && data.verifierAvailable && data.verifier && <VerifierStatus verifier={data.verifier} />}
-              <Destinations workspaceId={workspace.id} config={data} canManageVerifier={liveCanManageVerifier} />
-              <Thresholds workspaceId={workspace.id} settings={data.settings} />
-              <Deliveries workspaceId={workspace.id} destinations={data.destinations} canManageVerifier={liveCanManageVerifier} />
-            </div>
+              <div className="gc-stack">
+                <Destinations workspaceId={workspace.id} config={data} canManageVerifier={liveCanManageVerifier} />
+                <Thresholds workspaceId={workspace.id} settings={data.settings} />
+                <Deliveries workspaceId={workspace.id} destinations={data.destinations} canManageVerifier={liveCanManageVerifier} />
+              </div>
+            </>
           )
         }}
       </QueryView>
