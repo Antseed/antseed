@@ -8851,6 +8851,8 @@ test('the route preview of an image-only model ranks its sellers on their image 
   for (let i = 0; i < 3; i += 1) {
     (proxy as any)._recordSellerSuccess(slow.peerId, 'gpt-5', { firstTokenMs: 50_000, outputTokens: 4_160, streamed: false, media: true })
     ;(proxy as any)._recordSellerSuccess(other.peerId, 'gpt-5', { firstTokenMs: 5_000, outputTokens: 4_160, streamed: false, media: true })
+    // Its streams start at once, which says nothing of how long a whole image takes: the preview ranks whole ones.
+    ;(proxy as any)._recordSellerSuccess(slow.peerId, 'gpt-5', { firstTokenMs: 100, outputTokens: 4_160, streamed: true, media: true })
   }
 
   const preview = await proxy['_routePreview']('gpt-5', null)
