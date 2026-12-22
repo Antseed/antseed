@@ -224,7 +224,7 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
           }
           if (frame.type === MessageType.SpendingAuth && seller.idle) {
             const { channelId, reserveMaxAmount } = codec.decodeSpendingAuth(frame.payload);
-            if (reserveMaxAmount != null) queueMicrotask(() => void manager.handleAuthAck(SELLER, { version: 1, channelId } as never));
+            if (reserveMaxAmount != null) queueMicrotask(() => void manager.handleAuthAck(SELLER, { channelId }));
           }
         }
       },
@@ -253,7 +253,7 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
   async function openChannel(seller: SellerConnection, signed: bigint): Promise<string> {
     const pmux = negotiator.getOrCreatePaymentMux(SELLER, seller.conn);
     const channelId = await manager.authorizeSpending(SELLER, pmux, 10_000n, PRICING);
-    await manager.handleAuthAck(SELLER, { version: 1, channelId } as never);
+    await manager.handleAuthAck(SELLER, { channelId });
     deposit = RESERVE;
     if (signed > 0n) await sign(signed, seller);
     return channelId;

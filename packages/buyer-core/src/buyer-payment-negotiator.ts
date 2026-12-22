@@ -201,8 +201,8 @@ export class BuyerPaymentNegotiator {
 
   /** Tracks which seller peers the buyer has already negotiated payment for. */
   private readonly _lockedPeers = new Set<string>();
-  /** Per seller: the cumulative target the buyer last resent its authorization for, over which mux, and when it was sent. */
-  private readonly _resentForTarget = new Map<string, { target: bigint; pmux: PaymentMux; sentAt: Promise<number> }>();
+  /** Per seller: the cumulative target the buyer last resent its authorization for, over which mux, and when that finished. */
+  private readonly _resentForTarget = new Map<string, { target: bigint; pmux: PaymentMux; completedAt: Promise<number> }>();
   /** Pending PaymentRequired payloads from sellers, keyed by peerId. */
   private readonly _pendingPaymentRequired = new Map<string, {
     resolve: (payload: PaymentRequiredPayload) => void;
@@ -1545,10 +1545,13 @@ export class BuyerPaymentNegotiator {
   /** Wait for in-flight NeedAuth handlers to complete (settlement safety): one seller's, or all. */
   async drainPendingNeedAuth(sellerPeerId?: string): Promise<void> {
     // Handlers can enqueue more work while an earlier snapshot is settling.
-    // Keep draining until the tracker is empty; the caller can then synchronously
-    // close transports before another WebRTC message task is dispatched.
+    // Keep draining until no matching work is left; at shutdown the caller can then
+    // synchronously close transports before another WebRTC message task is dispatched.
     while (true) {
-      const pending = [...this._pendingNeedAuth].flatMap(([p, peerId]) => sellerPeerId == null || peerId === sellerPeerId ? [p] : []);
+      const pending: Promise<void>[] = [];
+      for (const [work, peerId] of this._pendingNeedAuth) {
+        if (sellerPeerId == null || peerId === sellerPeerId) pending.push(work);
+      }
       if (pending.length === 0) return;
       await Promise.allSettled(pending);
     }
@@ -1931,9 +1934,9 @@ export class BuyerPaymentNegotiator {
         // once and share one resend. It may still be queued behind other
         // signing: wait for it, then retry instead of reading their 402s as
         // the seller refusing it. If it fails, so do they.
-        const sentAt = await resent.sentAt;
+        const completedAt = await resent.completedAt;
         this._assertLiveChannel(peer.peerId, session.sessionId);
-        if (receivedAt - sentAt < RESEND_SETTLE_MS) return true;
+        if (receivedAt - completedAt < RESEND_SETTLE_MS) return true;
       }
       if (!resendable || resent) {
         // The resend did not reach the seller either (or could not be
@@ -1964,11 +1967,11 @@ export class BuyerPaymentNegotiator {
       const resend = {
         target: targetCumulative,
         pmux,
-        sentAt: this._bpm.resendCurrentSpendingAuth(peer.peerId, pmux).then(() => Date.now()),
+        completedAt: this._bpm.resendCurrentSpendingAuth(peer.peerId, pmux).then(() => Date.now()),
       };
       this._resentForTarget.set(peer.peerId, resend);
       try {
-        await resend.sentAt;
+        await resend.completedAt;
       } catch (err) {
         // Nothing was resent: the seller asking again is not a refusal.
         if (this._resentForTarget.get(peer.peerId) === resend) this._resentForTarget.delete(peer.peerId);
