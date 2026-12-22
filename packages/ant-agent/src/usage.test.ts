@@ -419,8 +419,9 @@ describe('agent loop usage of a complete answer', () => {
   };
 
   // The usage comes in an earlier event, and the event that ends the answer has none.
-  it.each(['nested', 'flat', 'hidden'])('a Responses answer that ends without usage gets the total in that end, and no second one (%s)', async (shape) => {
-    const output = shape === 'hidden' ? mixedItems : [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: ANSWER }] }];
+  it.each(['nested', 'flat', 'hidden', 'hidden, agent tool only'])('a Responses answer that ends without usage gets the total in that end, and no second one (%s)', async (shape) => {
+    const message = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: ANSWER }] };
+    const [output, shown] = shape === 'hidden' ? [mixedItems, mixedItems.slice(0, 1)] : shape === 'hidden, agent tool only' ? [mixedItems.slice(1), []] : [[message], [message]];
     const response = { id: 'resp_1', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output, usage: null };
     const answer = sse([
       ['response.in_progress', { type: 'response.in_progress', response: { id: 'resp_1', status: 'in_progress', output: [], usage: USAGE } }],
@@ -430,7 +431,7 @@ describe('agent loop usage of a complete answer', () => {
     expect(cost(received, 'responses')).toBe(CHAT_COST);
     expect(text.match(/^event: response\.(completed|incomplete)$/gm)).toEqual(['event: response.incomplete']);
     const end = JSON.parse(text.split('\n\n').at(-2)!.split('\ndata: ')[1]!);
-    expect(end.response ?? end).toMatchObject({ ...response, output: output.slice(0, 1), usage: { input_tokens: 2000, output_tokens: 40, total_tokens: 2040 } });
+    expect(end.response ?? end).toMatchObject({ ...response, output: shown, usage: { input_tokens: 2000, output_tokens: 40, total_tokens: 2040 } });
     expect(decoder.decode(returned)).toBe(text);
     // The adapter reads the end of a nested event only.
     if (shape === 'nested') expect(translated(received, 'responses', 'anthropic')).toContain('"stop_reason":"max_tokens"');
@@ -457,6 +458,14 @@ describe('agent loop usage of a complete answer', () => {
         if (other !== format) expect((lastUsage(translated(received, format, other))[REASONING[other][0]] as Usage | undefined)?.[REASONING[other][1]]).toBe(total);
       }
     }
+  });
+
+  it.each([['a real report', {}, 20], ['an estimate', { estimated: true }, undefined]])('reasoning that only %s itemises, before a last report with the same output', async (_name, mark, total) => {
+    const early = { ...USAGE, output_tokens_details: { reasoning_tokens: 8 }, ...mark };
+    const answer = sse([['response.in_progress', { type: 'response.in_progress', response: { id: 'resp_1', status: 'in_progress', output: [], usage: early } }]]) + responsesSse(true, USAGE);
+    const { received, text } = await stream(scriptedProvider([reasoningCalls('responses', [12, 0])[0]!, answer]), 'responses');
+    expect((lastUsage(text).output_tokens_details as Usage | undefined)?.reasoning_tokens).toBe(total);
+    expect(cost(received, 'responses')).toBe(CHAT_COST);
   });
 
   it('a JSON answer reports the reasoning of every call', async () => {

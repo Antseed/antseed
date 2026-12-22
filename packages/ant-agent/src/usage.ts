@@ -97,7 +97,8 @@ function usageOf({ fresh, written, cached, output, reasoning }: Tokens, format: 
 /** An event with `total` for a call whose last `report` was already sent or hidden. A hidden one can repeat the agent's prompt and tools, so only named fields are taken. */
 function usageEvent(total: Tokens, format: RequestFormat, report: Json): string {
   const usage = usageOf(total, format);
-  const { id, object, created, created_at, model, status, incomplete_details, output } = stripInternalToolCalls(responseOf(report), format);
+  const { id, object, created, created_at, model, status, incomplete_details } = responseOf(report);
+  const { output } = stripInternalToolCalls(responseOf(report), format);
   if (format === 'openai') return `data: ${JSON.stringify({ id, object, created, model, choices: [], usage })}\n\n`;
   const [type, rest] = format === 'anthropic'
     ? ['message_delta', { delta: { stop_reason: isObject(report.delta) ? report.delta.stop_reason : null, stop_sequence: null }, usage }]
@@ -127,12 +128,15 @@ export class LoopUsage {
     const { usage, estimated } = usageForBilling(requestBody, { ...response, body: encoder.encode(inLf(text)) });
     if (estimated || (usage.inputTokens <= 0 && usage.outputTokens <= 0)) return undefined;
     // The parts of a billed count are in the report it comes from. Messages itemises cache writes, billed as fresh input.
-    const reportOf = (count: 'inputTokens' | 'outputTokens'): Json | undefined => payloads.map((payload) => usageHolder(payload)?.usage).filter(isObject)
-      .filter((each) => extractUsage({ usage: each })[count] === usage[count]).pop();
-    const written = Math.min(usage.freshInputTokens, Math.max(0, Number.parseInt(String(reportOf('inputTokens')?.cache_creation_input_tokens), 10) || 0));
+    const reportsOf = (count: 'inputTokens' | 'outputTokens'): Json[] => payloads.map((payload) => usageHolder(payload)?.usage).filter(isObject)
+      .filter((each) => extractUsage({ usage: each })[count] === usage[count]);
+    const written = Math.min(usage.freshInputTokens, Math.max(0, Number.parseInt(String(reportsOf('inputTokens').pop()?.cache_creation_input_tokens), 10) || 0));
     const [details, count] = REASONING[this._format];
-    const spent = (reportOf('outputTokens')?.[details] as Json | undefined)?.[count];
-    const reasoning = typeof spent === 'number' && spent >= 0 ? Math.floor(spent) : NaN;
+    // As in billing, an estimate counts only when nothing else is reported.
+    const outputs = reportsOf('outputTokens');
+    const real = outputs.filter((each) => each.estimated !== true);
+    const reasoning = Math.floor((real.length > 0 ? real : outputs).map((each) => (each[details] as Json | undefined)?.[count])
+      .filter((each): each is number => typeof each === 'number' && each >= 0).pop() ?? NaN);
     this._sum = { fresh: sum.fresh + usage.freshInputTokens, written: sum.written + written, cached: sum.cached + usage.cachedInputTokens, output: sum.output + usage.outputTokens, reasoning: sum.reasoning + reasoning };
     return payloads.filter((payload) => (this._format === 'openai-responses' ? isEnd(payload, this._format) : usageHolder(payload))).pop();
   }
