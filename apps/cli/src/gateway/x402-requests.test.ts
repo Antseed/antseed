@@ -193,6 +193,23 @@ test('a request without an API key is answered once its payment on Canton settle
   assert.equal(settled.length, 1)
 })
 
+test('a seller gets only what was checked, and the client nothing about the seller', async (t) => {
+  const { answers, served, ask } = await sell(t)
+  const { buyer } = answers
+  answers.buyer = (res, ...rest) => {
+    res.setHeader('x-antseed-estimated-cost-usd', '0.000100')
+    buyer(res, ...rest)
+  }
+  const twice = '{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"Hello"}],"max_tokens":100000,"max_tokens":5}'
+  const { status, headers } = await ask('tx-1', twice, { 'content-type': 'text/json', 'content-encoding': 'gzip', accept: 'text/event-stream' })
+  assert.equal(status, 200)
+  assert.deepEqual(Object.keys(headers).filter((name) => name.startsWith('x-antseed-')), ['x-antseed-gateway-tag'])
+  assert.equal(served[0]!.path, '/v1/chat/completions')
+  assert.equal(served[0]!.body, twice.replace('"max_tokens":100000,', ''))
+  assert.equal(served[0]!.headers['content-type'], 'application/json')
+  for (const name of ['content-encoding', 'accept', 'payment-signature']) assert.equal(served[0]!.headers[name], undefined)
+})
+
 test('a payment whose request failed buys one more try at the same price, also after a restart', async (t) => {
   const { store, key, answers, alerted, settled, restart, ask, holdBack } = await sell(t)
   const { buyer } = answers
@@ -469,7 +486,7 @@ test('requests share one lookup of the facilitator, repeated after ten minutes, 
   assert.equal(lookups, 5)
 })
 
-test('a request that can cost more than its price is refused before it is paid', async (t) => {
+test('a request that can cost more than its price, or that no seller would answer, is refused before it is paid', async (t) => {
   const { settled, ask } = await sell(t)
   for (const [body, headers] of [
     [{ model: 'kimi-k2.6' }],
@@ -478,6 +495,12 @@ test('a request that can cost more than its price is refused before it is paid',
     [{ max_tokens: 501 }],
     [{ max_tokens: undefined }],
     [{ messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/large.png' } }] }] }],
+    // 2,000 bytes that are not UTF-8 would reach a seller as 6,000.
+    [Buffer.from(JSON.stringify({ model: 'deepseek-v4-flash', messages: [{ role: 'user', content: '\xff'.repeat(2000) }], max_tokens: 5 }), 'latin1')],
+    [{ messages: [] }],
+    [{ messages: [{ role: 'tool', content: 'Hello' }] }],
+    [{ temperature: -1 }],
+    [{ top_p: 2 }],
     [{}, { 'x-antseed-pin-peer': 'a'.repeat(40) }],
   ] as Array<[object, http.OutgoingHttpHeaders?]>) {
     const { status, error } = await ask('tx-1', body, headers)

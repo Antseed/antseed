@@ -45,18 +45,19 @@ function soldRequest({ prices, maxOutputTokens }: X402RequestsConfig) {
   const text = z.union([z.string(), z.array(z.strictObject({ type: z.literal('text'), text: z.string() }))])
   return z.strictObject({
     model: z.enum(Object.keys(prices)),
-    messages: z.array(z.strictObject({ role: z.string(), content: text })),
+    messages: z.array(z.strictObject({ role: z.enum(['system', 'developer', 'user', 'assistant']), content: text })).min(1),
     max_tokens: z.int().positive().max(maxOutputTokens),
-    temperature: z.number().optional(),
-    top_p: z.number().optional(),
+    temperature: z.number().min(0).max(2).optional(),
+    top_p: z.number().min(0).max(1).optional(),
     stream: z.boolean().optional(),
   })
 }
 
-/** What a request costs. */
+/** What a request costs, and its body as a seller gets it. */
 export interface Quote {
   model: string
   priceUsdc: number
+  body: Buffer
 }
 
 /** Set by the facilitator: who relays the payment, and where it settles. */
@@ -107,7 +108,11 @@ export class X402Requests {
     if (header) return { refused: `${header} needs an API key` }
     const { data, error } = this._request.safeParse(body)
     if (error) return { refused: error.issues.map(({ path, message }) => [...path, message].join(': ')).join('; ') }
-    return { model: data.model, priceUsdc: this.config.prices[data.model]! }
+    // A seller gets what was checked, not the client's bytes: parsers disagree about a field that is there twice.
+    const sold = Buffer.from(JSON.stringify(data))
+    // Bytes that are not UTF-8 have become longer.
+    if (sold.length > this.config.maxInputBytes) return { refused: `The request is longer than ${this.config.maxInputBytes} bytes in UTF-8` }
+    return { model: data.model, priceUsdc: this.config.prices[data.model]!, body: sold }
   }
 
   async payment({ model, priceUsdc }: Quote, signature: string): Promise<RequestPayment> {

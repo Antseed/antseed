@@ -493,6 +493,7 @@ export class GatewayServer {
       sendError(res, 400, 'invalid_request_error', 'request_not_sold', `Not sold without an API key: ${quote.refused}`)
       return
     }
+    if (quote) body = quote.body
     // What the buyer routes by (`service ?? model`), so the allow list and
     // the request log see the model that is actually bought.
     let model = quote?.model ?? effectiveRequestModel(parsed, body, contentType)
@@ -581,7 +582,7 @@ export class GatewayServer {
         key,
         method,
         path,
-        buyerPath: route.path,
+        buyerPath: payment ? route.prefix : route.path,
         requestPath: route.prefix,
         model: model ? model.slice(0, 200) : null,
         endUser: extractEndUser(parsed, firstHeader(req.headers[END_USER_HEADER]) || undefined),
@@ -1047,7 +1048,8 @@ export class GatewayServer {
         })
       }
 
-      const headers: http.OutgoingHttpHeaders = { ...forwardedHeaders(req.headers), ...request.policyHeaders }
+      // Of a sold request only the body is checked, so its client's headers stay here.
+      const headers: http.OutgoingHttpHeaders = { ...(request.payment ? { 'content-type': 'application/json' } : forwardedHeaders(req.headers)), ...request.policyHeaders }
       headers.host = `127.0.0.1:${buyerPort}`
       headers.connection = 'close'
       headers['content-length'] = String(body.length)
@@ -1120,6 +1122,8 @@ export class GatewayServer {
           else if (request.model !== null && !contentType.startsWith('video/') && !contentType.startsWith('audio/')) usageReader = readUsage(upstreamRes, (message) => this._log(message))
           const responseHeaders: http.OutgoingHttpHeaders = {}
           for (const [name, value] of Object.entries(upstreamRes.headers)) {
+            // Which seller answered, and at what cost, is not the business of a client without an API key.
+            if (request.payment && name.startsWith('x-antseed-')) continue
             if (!HOP_BY_HOP.has(name.toLowerCase()) && value !== undefined) responseHeaders[name] = value
           }
           responseHeaders.connection = 'close'
