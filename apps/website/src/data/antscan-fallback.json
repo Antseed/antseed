@@ -425,5 +425,6 @@
     "epoch": 31,
     "epochEndsAt": 1795082061,
     "epochSeconds": 604800
-  }
+  },
+  "modelCount": 1329
 }
