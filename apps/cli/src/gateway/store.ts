@@ -157,7 +157,7 @@ export function memberHasNotJoined(member: Pick<MemberRecord, 'status' | 'joined
  * expired counts too; a member who joined and later lost every sign-in
  * method does not. The console's `neverJoined` flag comes from here.
  */
-export function memberNeverJoined(member: Pick<MemberRecord, 'status' | 'joinedAt'>, credentials: readonly unknown[]): boolean {
+export function hasNeverJoined(member: Pick<MemberRecord, 'status' | 'joinedAt'>, credentials: readonly unknown[]): boolean {
   return memberHasNotJoined(member) && credentials.length === 0
 }
 

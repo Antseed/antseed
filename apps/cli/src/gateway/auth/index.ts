@@ -294,12 +294,8 @@ export function createConsoleAuth(deps: AuthDeps, options: ConsoleAuthOptions = 
       const member = store.getMember(enrolled.memberId)
       if (!member) return { error: 'invalid_enrollment' }
       if (member.status === 'disabled') return { error: 'disabled' }
-      // A ticket from an invite link counts only while that invite is live, whatever the member's status.
-      if (enrolled.inviteHash !== null || member.status === 'invited') {
-        const activated = activateWithInvite(member.id, req, enrolled.inviteHash)
-        return activated ? bind(activated) : { error: 'not_invited' }
-      }
-      return bind(member)
+      const activated = memberForTicket(member, enrolled, req)
+      return activated ? bind(activated) : { error: 'not_invited' }
     }
     const byEmail = store.findMemberByEmail(identity.email)
     if (byEmail) {
@@ -334,6 +330,17 @@ export function createConsoleAuth(deps: AuthDeps, options: ConsoleAuthOptions = 
     if (member?.id !== memberId) return null
     if (req) recordAudit(req, { kind: 'member', id: member.id, label: member.label }, 'auth.invite_accept')
     return member
+  }
+
+  /**
+   * The member a sign-up ticket signs up. A ticket from an invite link counts
+   * only while that invite is live, whatever the member's status, and uses it
+   * up; so does any ticket of a member still invited. Null when that invite
+   * is used, expired, replaced or cancelled.
+   */
+  function memberForTicket(member: AuthMember, enrolled: Enrolled, req: http.IncomingMessage | null): AuthMember | null {
+    const fromInvite = enrolled.inviteHash !== null || member.status === 'invited'
+    return fromInvite ? activateWithInvite(member.id, req, enrolled.inviteHash) : member
   }
 
   /** New active member in the Default workspace as role member. */
@@ -497,8 +504,7 @@ export function createConsoleAuth(deps: AuthDeps, options: ConsoleAuthOptions = 
       if (!enrolled) throw expired()
       const current = store.getMember(enrolled.memberId)
       if (!current) throw expired()
-      const fromInvite = enrolled.inviteHash !== null || current.status === 'invited'
-      const member = fromInvite ? activateWithInvite(current.id, req, enrolled.inviteHash) : current
+      const member = memberForTicket(current, enrolled, req)
       if (!member) throw new ConsoleError(400, 'invite_expired', 'This invite link has expired. Ask for a new one.')
       return { member, credential: addCredential(req, member, credential, 'enrollment') }
     })

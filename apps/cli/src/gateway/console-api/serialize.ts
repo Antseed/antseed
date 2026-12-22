@@ -1,7 +1,7 @@
 import { isRoutingPolicy, normalizePolicy, type RoutingPolicy } from '../../routing-policy/policy.js'
 import { BUDGET_PERIODS, periodStart, type BudgetLimits } from '../limits.js'
 import { optionalUsdcToDecimalString, parseUsdToUsdc, usdcToDecimalString } from '../money.js'
-import { memberNeverJoined, type ApiKeyRecord, type GatewayStore, type KeyUsageSummary, type MemberRecord, type WorkspaceRecord } from '../store.js'
+import { hasNeverJoined, type ApiKeyRecord, type GatewayStore, type KeyUsageSummary, type MemberRecord, type WorkspaceRecord } from '../store.js'
 import type { ConsoleDeps } from './deps.js'
 import { ConsoleError } from './router.js'
 import type { ApiKey, Member, MemberSummary, SpendLimits, Workspace, WorkspaceSummary } from './types.js'
@@ -138,7 +138,7 @@ export function memberDto(deps: ConsoleDeps, member: MemberRecord): Member {
     routingPolicy: member.routingPolicy,
     maxKeys: member.maxKeys,
     createdAt: member.createdAt,
-    neverJoined: memberNeverJoined(member, credentials),
+    neverJoined: hasNeverJoined(member, credentials),
   }
 }
 

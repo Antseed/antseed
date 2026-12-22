@@ -4,7 +4,7 @@ import { badRequest, notFound } from '../console-api/serialize.js'
 import type { Member } from '../console-api/types.js'
 import type { BudgetLimits } from '../limits.js'
 import { checkPolicyInput, policyInputProblem } from '../policy-resolver.js'
-import { memberNeverJoined, type InviteRecord, type MemberRecord, type OrgRole, type WorkspaceRole } from '../store.js'
+import { hasNeverJoined, type InviteRecord, type MemberRecord, type OrgRole, type WorkspaceRole } from '../store.js'
 import { changedFields, recordAudit, requiredText, throwIfProblem, type Actor, type PolicyConfirmations, type ServiceContext } from './context.js'
 
 export const ORG_ROLES: readonly OrgRole[] = ['owner', 'admin', 'member']
@@ -90,7 +90,7 @@ export function cancelInvite(ctx: ServiceContext, actor: Actor, id: string): Inv
 export type CredentialsFor = (memberId: string) => Member['credentials']
 
 function neverJoinedWith(member: MemberRecord, credentialsFor?: CredentialsFor): boolean {
-  return memberNeverJoined(member, credentialsFor?.(member.id) ?? [])
+  return hasNeverJoined(member, credentialsFor?.(member.id) ?? [])
 }
 
 function memberJoined(member: MemberRecord): ConsoleError {
