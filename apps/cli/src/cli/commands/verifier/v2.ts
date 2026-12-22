@@ -212,7 +212,7 @@ function registerTeeCommands(verifier: Command): void {
     .command('submit')
     .description('Report an agent\'s TEE level from a verification result file')
     .requiredOption('--agent <id>', 'the agent id')
-    .requiredOption('--result <file>', 'JSON with level (0 NONE, 1 NODE, 2 FULL_STACK), imageDigest, reason and inconclusive, optionally agentId, owner and epoch; its canonical hash is the evidence hash')
+    .requiredOption('--result <file>', 'JSON with level (0 NONE, 1 NODE, 2 FULL_STACK), imageDigest, reason, inconclusive, and the agentId, owner, epoch and round it was observed for; its canonical hash is the evidence hash')
     .option('--keystore <path>', 'sign with this encrypted JSON keystore')
     .option('--rpc-url <url>', 'Base JSON-RPC URL override')
     .action(async (options: TeeOptions & { agent: string; result: string }, command: Command) => {

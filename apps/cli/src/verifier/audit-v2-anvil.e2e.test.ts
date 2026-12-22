@@ -413,10 +413,12 @@ const TEE_RESULTS = {
   unreachable: { level: TEE_LEVEL.NONE, imageDigest: null, reason: 'attestation request failed: connect ECONNREFUSED', inconclusive: true },
 }
 
-/** `verifier tee submit` of one result by `auditor`; returns what it printed. */
+/** `verifier tee submit` of one result, observed for the agent's owner, epoch and round now, by `auditor`; returns what it printed. */
 async function reportTee(world: World, auditor: Auditor, agentId: bigint, result: keyof typeof TEE_RESULTS): Promise<string> {
   const path = join(auditor.dataDir, `tee-${result}.json`)
-  await writeFile(path, JSON.stringify(TEE_RESULTS[result]))
+  const { suite } = world
+  const [owner, epoch, round] = await Promise.all([suite.agentOwner(agentId), suite.tee!.currentEpoch(), suite.tee!.currentRound(agentId)])
+  await writeFile(path, JSON.stringify({ ...TEE_RESULTS[result], agentId: String(agentId), owner, epoch: String(epoch), round: String(round) }))
   const { status, output } = runCli(world, auditor, ['tee', 'submit', '--agent', String(agentId), '--result', path])
   assert.equal(status, 0, output)
   return output

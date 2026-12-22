@@ -31,6 +31,7 @@ export interface TeeCheckRecordV1 extends TeeLevelVerdictLike {
   agentId: string
   owner: string
   epoch: string
+  round: string
   inconclusive: boolean
   claims: TeeClaim[]
   /** The proxy's check the level rests on. */
@@ -118,8 +119,8 @@ export async function checkTeeThroughProxy(input: {
 }
 
 /**
- * The record a report rests on: the proxy's evidence through `teeLevelFromVerify`, with the agent, its owner and the
- * epoch it is observed for. Inconclusive when the check did not run, is still running, is another verifier's, or dates
+ * The record a report rests on: the proxy's evidence through `teeLevelFromVerify`, with the agent, its owner, the epoch
+ * and the agent's round it is observed for. Inconclusive when the check did not run, is still running, is another verifier's, or dates
  * from before `minCheckedAtMs` (a buyer from an older release answers with its cached verdict).
  */
 export function teeCheckRecord(input: {
@@ -127,6 +128,7 @@ export function teeCheckRecord(input: {
   agentId: bigint
   owner: string
   epoch: bigint
+  round: bigint
   minCheckedAtMs: number
   evidence: TeeEvidence
 }): TeeCheckRecordV1 {
@@ -141,7 +143,7 @@ export function teeCheckRecord(input: {
   const claims = (evidence.claims ?? []).map((claim) => ({ claim: claim.claim, ok: claim.ok, ...(claim.detail !== undefined ? { detail: claim.detail } : {}) }))
   const base = {
     version: 1 as const, kind: TEE_CHECK_RECORD_KIND, peerId: input.peerId, agentId: input.agentId.toString(),
-    owner: getAddress(input.owner), epoch: input.epoch.toString(), check,
+    owner: getAddress(input.owner), epoch: input.epoch.toString(), round: input.round.toString(), check,
   }
   const inconclusive = (reason: string): TeeCheckRecordV1 => ({ ...base, level: 0, imageDigest: null, reason, inconclusive: true, claims })
   if (evidence.verifierId !== TEE_VERIFIER_ID) return inconclusive(`the proxy's check ran ${evidence.verifierId}, not ${TEE_VERIFIER_ID}`)
@@ -278,7 +280,8 @@ async function checkAndReport(input: {
   sleep?: (ms: number) => Promise<void>
 }): Promise<TeeAttestOutcome> {
   const { snapshot, peer, agentId, owner, epoch } = input
-  // The epoch was read before this, so a verdict from now on was reached in it.
+  // The epoch and round are read before the check, so a clear or revocation during it leaves this evidence in the old round.
+  const round = await input.tee.currentRound(agentId)
   const minCheckedAtMs = Date.now()
   const evidence = await checkTeeThroughProxy({
     dataDir: input.dataDir,
@@ -288,7 +291,7 @@ async function checkAndReport(input: {
     ...(input.post ? { post: input.post } : {}),
     ...(input.sleep ? { sleep: input.sleep } : {}),
   })
-  const record = teeCheckRecord({ peerId: peer.peerId, agentId, owner, epoch, minCheckedAtMs, evidence })
+  const record = teeCheckRecord({ peerId: peer.peerId, agentId, owner, epoch, round, minCheckedAtMs, evidence })
   const recordPath = teeCheckRecordPath(input.evidenceDir, record)
   await mkdir(join(input.evidenceDir, 'tee'), { recursive: true })
   await writeFile(recordPath, `${JSON.stringify(record, null, 2)}\n`)

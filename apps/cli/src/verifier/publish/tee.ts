@@ -3,8 +3,9 @@ import { AUDITOR_ROLE, TEE_LEVEL, type TeeLevelValue, type VerificationV2Suite }
 import { outcome, revertReason, type PublishOutcome } from './outcome.js'
 
 /**
- * What `teeLevelFromVerify` of `@antseed/antseed-verifier` returns for one verify result: the level the claims
- * support and the approved image digest they name. The mapping lives in that package; the CLI only publishes it.
+ * What `teeLevelFromVerify` of `@antseed/antseed-verifier` returns for one verify result (the level the claims
+ * support and the approved image digest they name), and what it was observed for. The mapping lives in that package;
+ * the CLI only publishes it.
  */
 export interface TeeLevelVerdictLike {
   level: number
@@ -17,10 +18,15 @@ export interface TeeLevelVerdictLike {
   inconclusive?: boolean
   /** A NODE whose seller sent no provider or GPU evidence: it has none, or could not fetch it for this check. */
   upstreamAbsent?: boolean
-  /** The agent, its owner and the epoch the result was observed for, when recorded: each must match the target. */
-  agentId?: string | number
-  owner?: string
-  epoch?: string | number
+  /**
+   * What the result was observed for: the agent, its owner (for a NONE, the owner its attestation was confirmed for),
+   * and the epoch and the agent's round as read before the evidence was asked for. Each must match the target, so
+   * evidence from before a clear or a revocation never counts after it.
+   */
+  agentId: string | number
+  owner: string
+  epoch: string | number
+  round: string | number
 }
 
 /** What `eth_getCode` answers for a wallet: nothing, or an EIP-7702 delegation (`0xef0100` and the address it runs). */
@@ -35,7 +41,7 @@ const BYTES32 = /^0x[0-9a-f]{64}$/
  * (attest or revoke) in the round; or the verdict is NONE for an agent with no unexpired attestation (a seller that
  * never claimed a TEE is not audited: a NONE only revokes). A level above NONE needs an image digest. An inconclusive
  * verdict is never sent, and a NONE only when the result says it judged a quote (`inconclusive: false`). A result that
- * names another agent, owner or epoch than the target's is refused. A NODE only because the seller sent no upstream
+ * leaves out its agent, owner, epoch or round, or names others than the target's, is refused. A NODE only because the seller sent no upstream
  * evidence waits while the owner's FULL_STACK is unexpired: each payout has one vote per round, and the seller may have
  * failed to fetch the evidence just now. If it stays away, the FULL_STACK expires on its own.
  *
@@ -71,7 +77,7 @@ export async function submitTeeAttestation(input: {
   }
   const observed = observedOf(input.verdict)
   if (observed instanceof Error) return { level, ...outcome('refused', observed.message) }
-  if (observed.agentId !== undefined && observed.agentId !== agentId) {
+  if (observed.agentId !== agentId) {
     return { level, ...outcome('refused', `the result is for agent ${observed.agentId}, not agent ${agentId}`) }
   }
   if (!BYTES32.test(input.evidenceHash.toLowerCase()) || input.evidenceHash === ZeroHash) {
@@ -102,14 +108,17 @@ export async function submitTeeAttestation(input: {
     }
   }
   const state = await read()
-  if (observed.owner !== undefined && observed.owner !== state.owner) {
+  if (observed.owner !== state.owner) {
     if (observed.owner === state.currentOwner) {
       return { level, ...outcome('skipped', `the result is for ${observed.owner}, but agent ${agentId}'s unexpired attestation is its previous owner's (${state.owner})`) }
     }
     return { level, ...outcome('refused', `the result was observed for owner ${observed.owner}; agent ${agentId} is owned by ${state.currentOwner} now`) }
   }
-  if (observed.epoch !== undefined && observed.epoch !== state.epoch) {
+  if (observed.epoch !== state.epoch) {
     return { level, ...outcome('refused', `the result was observed in epoch ${observed.epoch}; the current epoch is ${state.epoch}`) }
+  }
+  if (observed.round !== state.round) {
+    return { level, ...outcome('refused', `the result was observed in round ${observed.round}; agent ${agentId} is in round ${state.round} now, so check it again`) }
   }
   if (!state.canAct) return { level, ...outcome('skipped', `${self} does not hold the TEE attestation role in epoch ${state.epoch}`) }
   if ([state.owner, state.currentOwner].some((owner) => owner === self || owner === state.payout)) {
@@ -145,15 +154,18 @@ export async function submitTeeAttestation(input: {
   return { level, ...outcome('sent', `reported level ${level} for agent ${agentId} (round ${state.round})`, sent.hash) }
 }
 
-/** The result's recorded agent, owner and epoch, parsed; an Error when one is malformed. */
-function observedOf(verdict: TeeLevelVerdictLike): { agentId?: bigint; owner?: string; epoch?: bigint } | Error {
+/** What the result was observed for, parsed; an Error when a field is missing or malformed. */
+function observedOf(verdict: TeeLevelVerdictLike): { agentId: bigint; owner: string; epoch: bigint; round: bigint } | Error {
+  // A result file is unchecked JSON, so any of them can be missing.
+  const missing = (['agentId', 'owner', 'epoch', 'round'] as const).filter((field) => verdict[field] === undefined || verdict[field] === null)
+  if (missing.length > 0) return new Error(`the result does not say which ${missing.join(', ')} it was observed for`)
+  const uint = (value: string | number): bigint => {
+    if (!/^\d+$/.test(String(value))) throw new Error(`${JSON.stringify(value)} is not a whole number`)
+    return BigInt(value)
+  }
   try {
-    return {
-      ...(verdict.agentId !== undefined ? { agentId: BigInt(verdict.agentId) } : {}),
-      ...(verdict.owner !== undefined ? { owner: getAddress(verdict.owner) } : {}),
-      ...(verdict.epoch !== undefined ? { epoch: BigInt(verdict.epoch) } : {}),
-    }
+    return { agentId: uint(verdict.agentId), owner: getAddress(verdict.owner), epoch: uint(verdict.epoch), round: uint(verdict.round) }
   } catch (error) {
-    return new Error(`the result's agentId, owner or epoch is malformed: ${(error as Error).message}`)
+    return new Error(`the result's agentId, owner, epoch or round is malformed: ${(error as Error).message}`)
   }
 }

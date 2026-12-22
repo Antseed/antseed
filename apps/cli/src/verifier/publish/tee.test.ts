@@ -10,7 +10,7 @@ const EVIDENCE = '0x' + 'ee'.repeat(32)
 const DIGEST = '0x' + 'ab'.repeat(32)
 
 /** A TEE contract whose agents hold an unexpired attestation of `attested`; it counts what is simulated and sent. */
-function fakeSuite(options: { attested?: string; attestedLevel?: number; validUntilEpoch?: bigint; canAct?: boolean; reported?: boolean; payout?: string; getCode?: (address: string) => Promise<string> } = {}) {
+function fakeSuite(options: { attested?: string; attestedLevel?: number; validUntilEpoch?: bigint; canAct?: boolean; reported?: boolean; payout?: string; getCode?: (address: string) => Promise<string>; round?: () => bigint } = {}) {
   const asked: string[] = []
   const calls: { simulated: number; sent: number; owner?: string } = { simulated: 0, sent: 0 }
   const suite = {
@@ -19,7 +19,7 @@ function fakeSuite(options: { attested?: string; attestedLevel?: number; validUn
     auditorRegistry: { payoutOfAt: async () => options.payout ?? SELF, canActAt: async () => options.canAct ?? true },
     tee: {
       currentEpoch: async () => 9n,
-      currentRound: async () => 2n,
+      currentRound: async () => options.round?.() ?? 2n,
       latestAttestation: async () => ({
         owner: options.attested ?? OWNER, level: options.attestedLevel ?? TEE_LEVEL.NODE, auditedEpoch: 8n, validUntilEpoch: options.validUntilEpoch ?? 10n,
       }),
@@ -33,7 +33,11 @@ function fakeSuite(options: { attested?: string; attestedLevel?: number; validUn
 }
 
 const signer = { getAddress: async () => SELF } as unknown as AbstractSigner
-const submit = (suite: VerificationV2Suite, verdict: TeeLevelVerdictLike) => submitTeeAttestation({ suite, signer, agentId: 7n, verdict, evidenceHash: EVIDENCE })
+/** What a result was observed for: the fake chain's agent, owner, epoch and round. */
+const OBSERVED = { agentId: '7', owner: OWNER, epoch: '9', round: '2' }
+type Result = Omit<TeeLevelVerdictLike, keyof typeof OBSERVED> & Partial<typeof OBSERVED>
+const submitAsIs = (suite: VerificationV2Suite, verdict: unknown) => submitTeeAttestation({ suite, signer, agentId: 7n, verdict: verdict as TeeLevelVerdictLike, evidenceHash: EVIDENCE })
+const submit = (suite: VerificationV2Suite, verdict: Result) => submitAsIs(suite, { ...OBSERVED, ...verdict })
 
 test('an inconclusive TEE check (the seller unreachable) submits nothing, never a NONE revocation vote', async () => {
   const { suite, calls } = fakeSuite()
@@ -51,7 +55,7 @@ test('an inconclusive TEE check (the seller unreachable) submits nothing, never 
 })
 
 test('a NODE only because the seller sent no upstream evidence waits while its FULL_STACK is unexpired', async () => {
-  const absent: TeeLevelVerdictLike = { level: TEE_LEVEL.NODE, imageDigest: DIGEST, reason: 'node attested; provider TDX not attested', inconclusive: false, upstreamAbsent: true }
+  const absent: Result = { level: TEE_LEVEL.NODE, imageDigest: DIGEST, reason: 'node attested; provider TDX not attested', inconclusive: false, upstreamAbsent: true }
   const live = fakeSuite({ attestedLevel: TEE_LEVEL.FULL_STACK })
   const waits = await submit(live.suite, absent)
   assert.equal(waits.status, 'skipped')
@@ -69,17 +73,17 @@ test('a NODE only because the seller sent no upstream evidence waits while its F
 
 test('a result whose inconclusive is not a boolean is refused, at any level', async () => {
   const { suite, calls } = fakeSuite()
-  const malformed = { level: TEE_LEVEL.FULL_STACK, imageDigest: DIGEST, reason: 'attested', inconclusive: 'true' } as unknown as TeeLevelVerdictLike
-  assert.equal((await submit(suite, malformed)).status, 'refused')
+  const malformed = { level: TEE_LEVEL.FULL_STACK, imageDigest: DIGEST, reason: 'attested', inconclusive: 'true' }
+  assert.equal((await submitAsIs(suite, malformed)).status, 'refused')
   assert.deepEqual(calls, { simulated: 0, sent: 0 })
 })
 
-const revocation: TeeLevelVerdictLike = { level: TEE_LEVEL.NONE, imageDigest: null, reason: 'TCB status not acceptable', inconclusive: false }
+const revocation: Result = { level: TEE_LEVEL.NONE, imageDigest: null, reason: 'TCB status not acceptable', inconclusive: false }
 
 test('a level is never reported for an agent a contract owns, but its attestation can still be revoked', async () => {
   const asked: string[] = []
   const answering = (code: string) => async (address: string) => { asked.push(address); return code }
-  const node: TeeLevelVerdictLike = { level: TEE_LEVEL.NODE, imageDigest: DIGEST, reason: 'node attested', inconclusive: false }
+  const node: Result = { level: TEE_LEVEL.NODE, imageDigest: DIGEST, reason: 'node attested', inconclusive: false }
   const delegation = `0xef0100${'5'.repeat(40)}`
   for (const code of ['0x6080604052', `${delegation}00`, delegation.slice(0, -2), `0xef0101${'5'.repeat(40)}`]) {
     for (const verdict of [node, { ...node, level: TEE_LEVEL.FULL_STACK }]) {
@@ -107,7 +111,7 @@ test('an owner whose code cannot be read is an error, never a skip, and does not
 test('a revocation targets the owner the unexpired attestation was confirmed for, after the agent moved wallets too', async () => {
   const PREVIOUS = getAddress('0x' + '6'.repeat(40))
   const moved = fakeSuite({ attested: PREVIOUS })
-  assert.equal((await submit(moved.suite, revocation)).status, 'sent')
+  assert.equal((await submit(moved.suite, { ...revocation, owner: PREVIOUS })).status, 'sent')
   assert.equal(moved.calls.owner, PREVIOUS)
   // A check of the new owner's node says nothing about the previous owner's attestation.
   const unrelated = fakeSuite({ attested: PREVIOUS })
@@ -128,7 +132,7 @@ test('nothing is sent without the module, the role, an attestation to revoke, or
   for (const [options, verdict, status, why] of [
     [{ canAct: false }, node, 'skipped', /does not hold the TEE attestation role in epoch 9/],
     [{ validUntilEpoch: 9n }, revocation, 'skipped', /no unexpired attestation to revoke/],
-    [{ attested: SELF }, revocation, 'skipped', /owned by this auditor or its payout/],
+    [{ attested: SELF }, { ...revocation, owner: SELF }, 'skipped', /owned by this auditor or its payout/],
     [{ reported: true }, node, 'already', /already reported agent 7 in round 2/],
   ] as const) {
     const { suite, calls } = fakeSuite(options)
@@ -152,21 +156,44 @@ test('a report counts for the auditor\'s payout address, and the zero image dige
   assert.deepEqual(zero.calls, { simulated: 0, sent: 0 })
 })
 
-test('a result recorded for another agent, owner or epoch is refused before anything is sent', async () => {
+test('a result recorded for another agent, owner, epoch or round is refused before anything is sent', async () => {
   const { suite, calls } = fakeSuite()
   const node = { level: TEE_LEVEL.NODE, imageDigest: DIGEST, reason: 'node attested', inconclusive: false }
-  for (const [stale, why] of [
-    [{ agentId: '8' }, /for agent 8, not agent 7/],
-    [{ owner: '0x' + '5'.repeat(40) }, /owned by/],
-    [{ epoch: 8 }, /observed in epoch 8; the current epoch is 9/],
-    [{ owner: 'not-an-address' }, /malformed/],
-  ] as const) {
-    const result = await submit(suite, { ...node, ...stale })
-    assert.equal(result.status, 'refused')
-    assert.match(result.reason, why)
+  for (const verdict of [node, revocation]) {
+    for (const [stale, why] of [
+      [{ agentId: '8' }, /for agent 8, not agent 7/],
+      [{ owner: '0x' + '5'.repeat(40) }, /owned by/],
+      [{ epoch: 8 }, /observed in epoch 8; the current epoch is 9/],
+      [{ round: 1 }, /observed in round 1; agent 7 is in round 2/],
+      [{ owner: 'not-an-address' }, /malformed/],
+      [{ round: '' }, /malformed/],
+      [{ round: 1.5 }, /malformed/],
+    ] as const) {
+      const result = await submitAsIs(suite, { ...OBSERVED, ...verdict, ...stale })
+      assert.equal(result.status, 'refused')
+      assert.match(result.reason, why)
+    }
   }
   assert.deepEqual(calls, { simulated: 0, sent: 0 })
-  // Matching metadata goes through.
-  const matching = await submit(suite, { ...node, agentId: '7', owner: OWNER.toLowerCase(), epoch: '9' })
-  assert.equal(matching.status, 'sent')
+  // Matching metadata goes through, as numbers too.
+  assert.equal((await submitAsIs(suite, { ...node, agentId: 7, owner: OWNER.toLowerCase(), epoch: 9, round: 2 })).status, 'sent')
+})
+
+test('a result that does not say what it was observed for is refused, and a complete NONE still revokes', async () => {
+  const node = { level: TEE_LEVEL.NODE, imageDigest: DIGEST, reason: 'node attested', inconclusive: false }
+  const { suite, calls } = fakeSuite()
+  for (const verdict of [node, revocation]) {
+    for (const field of ['agentId', 'owner', 'epoch', 'round'] as const) {
+      for (const missing of [undefined, null]) {
+        const result = await submitAsIs(suite, { ...OBSERVED, ...verdict, [field]: missing })
+        assert.equal(result.status, 'refused')
+        assert.match(result.reason, new RegExp(`does not say which ${field} `))
+      }
+    }
+    const none = await submitAsIs(suite, verdict)
+    assert.match(none.reason, /does not say which agentId, owner, epoch, round /)
+  }
+  assert.deepEqual(calls, { simulated: 0, sent: 0 })
+  assert.equal((await submit(suite, revocation)).status, 'sent')
+  assert.deepEqual(calls, { simulated: 1, sent: 1, owner: OWNER })
 })

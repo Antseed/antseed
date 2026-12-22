@@ -12,6 +12,7 @@ import { TEE_LEVEL, type VerificationV2Suite } from '@antseed/node/payments'
 import { teeControlFileName, type TeeEvidence } from '@antseed/node/tee-status'
 import { TeeControl } from '../../proxy/tee-control.js'
 import { TeeVerification } from '../../proxy/tee-verification.js'
+import { submitTeeAttestation } from './tee.js'
 import { attestTeeFromProxy, attestTeeSellers, type TeeCheckRecordV1 } from './tee-live.js'
 
 const SELF = getAddress('0x' + '1'.repeat(40))
@@ -46,6 +47,8 @@ function fakeSuite(options: {
   payout?: string
   /** The payout address each `hasReported` asked about. */
   askedPayouts?: string[]
+  /** The agent's current round; a clear moves it on. */
+  round?: () => bigint
 } = {}) {
   const agentBySeller = new Map(
     Object.entries(options.agentBySeller ?? { [PEER_ADDRESS]: 7n }).map(([seller, id]) => [getAddress(seller), id]),
@@ -73,7 +76,7 @@ function fakeSuite(options: {
     kbf: { sellerPools: async () => POOLS },
     tee: {
       currentEpoch: async () => 9n,
-      currentRound: async () => 2n,
+      currentRound: async () => options.round?.() ?? 2n,
       latestAttestation: async (agentId: bigint) => (ownerByAgent.has(agentId.toString())
         ? { owner: options.attested ?? ownerByAgent.get(agentId.toString()), level: TEE_LEVEL.NODE, auditedEpoch: 8n, validUntilEpoch: options.validUntilEpoch ?? 10n }
         : { owner: ZeroAddress, level: TEE_LEVEL.NONE, auditedEpoch: 0n, validUntilEpoch: 0n }),
@@ -147,6 +150,7 @@ test('a live proxy check that attests the seller node goes through teeLevelFromV
   assert.equal(calls.sent[0]!.evidenceHash, canonicalHashBytes32(saved))
   assert.equal(saved.agentId, '7')
   assert.equal(saved.epoch, '9')
+  assert.equal(saved.round, '2')
   assert.equal(saved.owner, PEER_ADDRESS)
   assert.equal(saved.inconclusive, false)
   assert.equal(saved.reason, 'node attested; provider TDX and GPU confidential computing not attested')
@@ -188,6 +192,30 @@ test('a live proxy check that could not reach the seller is inconclusive and sen
     assert.equal(result.record?.inconclusive, true)
     assert.equal(calls.simulated, 0)
     assert.equal(calls.sent.length, 0)
+  }
+})
+
+test('evidence from before a clear never counts after it: neither a check in flight nor its saved record sends anything', async (t) => {
+  const failing: Partial<TeeEvidence> = {
+    claims: [{ claim: 'antseed-verifier:seller-node-tee-genuine', ok: false, detail: 'TCB status not acceptable: OutOfDate' }],
+  }
+  for (const evidence of [passing(), failing]) {
+    let round = 2n
+    // The owner clears the attestation while the proxy checks the seller.
+    const proxy = await fakeProxy(t, () => { round = 3n; return snapshotOf(evidence) })
+    const { suite, calls } = fakeSuite({ round: () => round })
+    const result = await attestTeeFromProxy({ suite, signer, dataDir: proxy.dataDir, evidenceDir: join(proxy.dataDir, 'evidence'), peerId: PEER, loadSnapshot: proxy.loadSnapshot })
+    assert.equal(proxy.requests.length, 1)
+    assert.equal(result.status, 'refused', result.reason)
+    assert.match(result.reason, /observed in round 2; agent 7 is in round 3/)
+    // `tee submit` of the record it saved.
+    const saved = JSON.parse(await readFile(result.recordPath!, 'utf8')) as TeeCheckRecordV1
+    const retried = await submitTeeAttestation({ suite, signer, agentId: 7n, verdict: saved, evidenceHash: canonicalHashBytes32(saved) })
+    assert.equal(retried.status, 'refused', retried.reason)
+    assert.equal(calls.simulated + calls.sent.length, 0)
+    // Without the clear, the same record is a valid retry.
+    round = 2n
+    assert.equal((await submitTeeAttestation({ suite, signer, agentId: 7n, verdict: saved, evidenceHash: canonicalHashBytes32(saved) })).status, 'sent')
   }
 })
 

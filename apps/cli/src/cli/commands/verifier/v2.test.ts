@@ -219,7 +219,7 @@ test('the tee commands refuse bad options, and a chain without the module, befor
     auditorRegistryAddress: address('1'), verificationRegistryAddress: address('2'), verificationRewardsAddress: address('3'), kbfAuditsV2Address: KBF,
   } } }))
   const result = join(directory, 'result.json')
-  await writeFile(result, JSON.stringify({ level: TEE_LEVEL.NODE, imageDigest: `0x${'ab'.repeat(32)}`, reason: 'node attested', inconclusive: false }))
+  await writeFile(result, JSON.stringify({ level: TEE_LEVEL.NODE, imageDigest: `0x${'ab'.repeat(32)}`, reason: 'node attested', inconclusive: false, agentId: '7', owner: address('4'), epoch: '9', round: '2' }))
   t.mock.method(console, 'log', () => undefined)
   const run = async (...args: string[]) => {
     const program = new Command('antseed').exitOverride().option('--config <path>').option('--data-dir <path>').option('--verbose')

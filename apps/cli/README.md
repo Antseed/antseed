@@ -861,6 +861,22 @@ already attested in the current round, and `verifier watch` runs it at the end o
 that submits when the contract is configured. You can't report on a seller that you or your
 payout address owns.
 
+`tee submit` takes a JSON file with these fields:
+
+| Field | Value |
+| --- | --- |
+| `level` | `0` (NONE, a vote to revoke), `1` (NODE) or `2` (FULL_STACK) |
+| `imageDigest` | the approved image as `0x` and 64 hex digits; `null` for a NONE |
+| `reason` | what the check found |
+| `inconclusive` | `false` when the check judged the seller's TEE; required for a NONE |
+| `agentId`, `owner` | the agent and the wallet that owns it; for a NONE, the owner its attestation is for |
+| `epoch`, `round` | the epoch and the agent's round from before you asked the seller for evidence |
+
+`tee status --agent <id>` prints the epoch, the round and the attestation's owner. A file
+without `agentId`, `owner`, `epoch` or `round`, or with values that no longer match the chain,
+is refused, so evidence from before an attestation was cleared or revoked can't restore it.
+The records `tee attest` saves have all of them.
+
 ## Checking Other Endpoints
 
 `verifier check` reuses the latest published audit for a model to check any
