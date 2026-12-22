@@ -256,7 +256,8 @@ credits one shared pool per epoch, and `AntseedVerificationRewards` splits the w
 budget of the epoch by those credits.
 
 - An audit earns one credit by default, when at least one seller in it has a staked pool. A
-  payout address is credited once per model and epoch. The owner can set another amount, for all
+  payout address is credited once per model and epoch by each verification method, so a model audit
+  and a billing audit of the same model earn one credit each. The owner can set another amount, for all
   models or for one. A payout address collects at most 100 credits per epoch across all methods.
 - One payout address gets at most 20% of an epoch's budget. The part above goes to the
   emissions reserve in the same claim.
