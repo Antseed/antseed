@@ -10,8 +10,8 @@ import { GPU_CAP_ID, NODE_TEE_CAP_ID, PROVIDER_TEE_CAP_ID, SELLER_BOUND_CAP_ID, 
  *   the quote's report data binds this round and this connection (`seller-node-tee-genuine`), and
  *   the seller's identity key signed the bundle for this peer (`seller-bound`).
  * - FULL_STACK (2): NODE, and the upstream that serves the prompts is attested too: its own
- *   TDX quote (`seller-provider-tee-genuine`) and its GPUs in confidential-computing mode
- *   (`seller-provider-gpu-cc`) both passed.
+ *   TDX quote (`seller-provider-tee-genuine`), bound to this round, and its GPUs in
+ *   confidential-computing mode (`seller-provider-gpu-cc`) both passed.
  * - NONE (0): the node claim failed. Reported only against an agent with a live attestation, as
  *   a revocation; a seller that never claimed a TEE is not audited.
  *
@@ -35,9 +35,11 @@ export interface TeeLevelVerdict {
   reason: string
   /** The round could not judge the seller's TEE: report nothing (only ever true with level NONE). */
   inconclusive: boolean
+  /** A NODE whose seller sent no provider or no GPU evidence, and none that was judged and failed. */
+  upstreamAbsent?: boolean
 }
 
-const DIGEST = /sha256:([0-9a-f]{64})/i
+const DIGEST = /sha256:([0-9a-f]{64})(?![0-9a-f])/i
 
 /** A network failure (fetch says "terminated" for a response cut short). Never a bare "network": a URL's host can contain it. */
 const NETWORK_ERROR = String.raw`fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|socket hang up|timed? ?out|network (?:error|timeout)|\bterminated$`
@@ -48,6 +50,8 @@ const KEY_SET_ERROR = String.raw`Expected 200 OK from the JSON Web Key Set|Faile
 const UNREACHABLE_COLLATERAL: readonly RegExp[] = [
   // @phala/dcap-qvl's HTTP errors, by status: a 404 is the PCCS's answer about the platform the quote names.
   /^quote verification failed: Failed to fetch (?:PCK CRL|TCB info|QE identity|PCK certificate from \S+|https?:\/\/\S+): (?:429|5\d\d)$/i,
+  // A 200 from the PCCS without the issuer chain its answer needs.
+  /^quote verification failed: Missing (?:SGX-)?[\w-]+-Issuer-Chain$/i,
   new RegExp(`^quote verification failed: (?!Failed to fetch ).*(?:${NETWORK_ERROR})`, 'i'),
   // "Extension Header Parameter" errors quote a name the seller put in its token, so they never count, whatever it says.
   new RegExp(`^Confidential Space token verification failed: (?!Extension Header Parameter )(?:${KEY_SET_ERROR})`, 'i'),
@@ -81,6 +85,11 @@ const INCONCLUSIVE_GPU_DETAILS: readonly RegExp[] = [
   new RegExp(`^EAR signature verification failed: (?!Extension Header Parameter )(?:${KEY_SET_ERROR})`, 'i'),
 ]
 
+/** How the provider claim's detail ends when its quote answers this round's nonce; without it the quote may be an old or borrowed one. */
+const BOUND_PROVIDER = /; bound to this round \([\w-]+\)$/
+/** The caps' details for evidence the seller did not send. */
+const NO_EVIDENCE = /^seller returned no (?:TDX quote|GPU CC evidence)$/
+
 const matchesAny = (patterns: readonly RegExp[], detail: string | undefined): boolean =>
   detail !== undefined && patterns.some((pattern) => pattern.test(detail))
 
@@ -108,8 +117,8 @@ export function imageDigestBytes32(digest: string): string {
  * `seller-bound` claim is missing or failed, or whose detail names no image digest, drops to an
  * inconclusive NONE (never a revocation and never a positive vote). A failed node claim is an
  * affirmative NONE only when the round judged a quote. A provider or GPU claim that failed on an
- * outage is inconclusive too, so a live FULL_STACK is not reported as NODE; one that is absent or
- * was judged and failed leaves NODE.
+ * outage is inconclusive too, so a live FULL_STACK is not reported as NODE; one that is absent, was
+ * judged and failed, or (the provider's) is not bound to this round leaves NODE.
  */
 export function teeLevelFromVerify(result: VerifyResult): TeeLevelVerdict {
   const node = claimOf(result, NODE_TEE_CAP_ID)
@@ -137,7 +146,8 @@ export function teeLevelFromVerify(result: VerifyResult): TeeLevelVerdict {
   const imageDigest = `0x${digest[1]!.toLowerCase()}`
   const provider = claimOf(result, PROVIDER_TEE_CAP_ID)
   const gpu = claimOf(result, GPU_CAP_ID)
-  if (provider?.ok && gpu?.ok) {
+  const providerBound = provider?.ok === true && BOUND_PROVIDER.test(provider.detail ?? '')
+  if (providerBound && gpu?.ok) {
     return { level: TEE_LEVEL.FULL_STACK, imageDigest, claims: [node, bound, provider, gpu], reason: 'node, provider TDX and GPU confidential computing attested', inconclusive: false }
   }
   // Only an outage counts for the provider: a host that requires its claim gets a failed one from a NODE-only seller too.
@@ -153,6 +163,9 @@ export function teeLevelFromVerify(result: VerifyResult): TeeLevelVerdict {
       inconclusive: true,
     }
   }
-  const missing = [provider?.ok ? null : 'provider TDX', gpu?.ok ? null : 'GPU confidential computing'].filter(Boolean).join(' and ')
-  return { level: TEE_LEVEL.NODE, imageDigest, claims: [node, bound], reason: `node attested; ${missing} not attested`, inconclusive: false }
+  const missing = [providerBound ? null : provider?.ok ? 'provider TDX (its quote is not bound to this round)' : 'provider TDX', gpu?.ok ? null : 'GPU confidential computing']
+    .filter(Boolean).join(' and ')
+  const absent = (claim: ClaimResult | undefined) => !claim || (!claim.ok && NO_EVIDENCE.test(claim.detail ?? ''))
+  const upstreamAbsent = (absent(provider) || providerBound) && (absent(gpu) || gpu?.ok === true)
+  return { level: TEE_LEVEL.NODE, imageDigest, claims: [node, bound], reason: `node attested; ${missing} not attested`, inconclusive: false, upstreamAbsent }
 }

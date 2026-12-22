@@ -89,9 +89,9 @@ export function makeNrasGpuVerify(opts: NrasOptions = {}): GpuVerifyFn {
       response = await (opts.submit ?? defaultNrasSubmit)(nrasUrl, request)
     } catch (err) {
       const detail = msg(err)
-      // HTTP 4xx other than 429 (e.g. 400 malformed/invalid GPU evidence) is deterministic, not an outage.
-      const clientRejection = /^NRAS returned HTTP 4\d\d\b/.test(detail) && !/^NRAS returned HTTP 429\b/.test(detail)
-      return { ok: false, ...(clientRejection ? {} : { transient: true }), detail: `NRAS request failed: ${detail}` }
+      // Only a 400 or 422 judges the GPU evidence. Any other status (408, 429, a 401 from a configured endpoint, 5xx) does not.
+      const evidenceRejected = /^NRAS returned HTTP (?:400|422)\b/.test(detail)
+      return { ok: false, ...(evidenceRejected ? {} : { transient: true }), detail: `NRAS request failed: ${detail}` }
     }
 
     let getKey = opts.getKey

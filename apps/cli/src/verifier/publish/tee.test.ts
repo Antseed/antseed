@@ -10,7 +10,7 @@ const EVIDENCE = '0x' + 'ee'.repeat(32)
 const DIGEST = '0x' + 'ab'.repeat(32)
 
 /** A TEE contract whose agents hold an unexpired attestation of `attested`; it counts what is simulated and sent. */
-function fakeSuite(options: { attested?: string; validUntilEpoch?: bigint; canAct?: boolean; reported?: boolean; payout?: string } = {}) {
+function fakeSuite(options: { attested?: string; attestedLevel?: number; validUntilEpoch?: bigint; canAct?: boolean; reported?: boolean; payout?: string } = {}) {
   const asked: string[] = []
   const calls: { simulated: number; sent: number; owner?: string } = { simulated: 0, sent: 0 }
   const suite = {
@@ -20,7 +20,7 @@ function fakeSuite(options: { attested?: string; validUntilEpoch?: bigint; canAc
       currentEpoch: async () => 9n,
       currentRound: async () => 2n,
       latestAttestation: async () => ({
-        owner: options.attested ?? OWNER, level: TEE_LEVEL.NODE, auditedEpoch: 8n, validUntilEpoch: options.validUntilEpoch ?? 10n,
+        owner: options.attested ?? OWNER, level: options.attestedLevel ?? TEE_LEVEL.NODE, auditedEpoch: 8n, validUntilEpoch: options.validUntilEpoch ?? 10n,
       }),
       hasReported: async (_agentId: bigint, _revoke: boolean, reporter: string) => { asked.push(reporter); return options.reported ?? false },
       simulateAttestation: async () => { calls.simulated += 1 },
@@ -47,6 +47,30 @@ test('an inconclusive TEE check (the seller unreachable) submits nothing, never 
   const failed = await submit(suite, { level: TEE_LEVEL.NONE, imageDigest: null, reason: 'TCB status not acceptable', inconclusive: false })
   assert.equal(failed.status, 'sent')
   assert.deepEqual(calls, { simulated: 1, sent: 1, owner: OWNER })
+})
+
+test('a NODE only because the seller sent no upstream evidence waits while its FULL_STACK is unexpired', async () => {
+  const absent: TeeLevelVerdictLike = { level: TEE_LEVEL.NODE, imageDigest: DIGEST, reason: 'node attested; provider TDX not attested', inconclusive: false, upstreamAbsent: true }
+  const live = fakeSuite({ attestedLevel: TEE_LEVEL.FULL_STACK })
+  const waits = await submit(live.suite, absent)
+  assert.equal(waits.status, 'skipped')
+  assert.match(waits.reason, /nothing is reported yet/)
+  assert.equal(live.calls.sent, 0)
+  // Upstream evidence that was judged and failed is a NODE vote at once.
+  assert.equal((await submit(live.suite, { ...absent, upstreamAbsent: false })).status, 'sent')
+  // So is a missing one once no FULL_STACK of this owner is live.
+  for (const options of [
+    { attestedLevel: TEE_LEVEL.NODE },
+    { attestedLevel: TEE_LEVEL.FULL_STACK, validUntilEpoch: 9n },
+    { attestedLevel: TEE_LEVEL.FULL_STACK, attested: getAddress('0x' + '6'.repeat(40)) },
+  ]) assert.equal((await submit(fakeSuite(options).suite, absent)).status, 'sent')
+})
+
+test('a result whose inconclusive is not a boolean is refused, at any level', async () => {
+  const { suite, calls } = fakeSuite()
+  const malformed = { level: TEE_LEVEL.FULL_STACK, imageDigest: DIGEST, reason: 'attested', inconclusive: 'true' } as unknown as TeeLevelVerdictLike
+  assert.equal((await submit(suite, malformed)).status, 'refused')
+  assert.deepEqual(calls, { simulated: 0, sent: 0 })
 })
 
 const revocation: TeeLevelVerdictLike = { level: TEE_LEVEL.NONE, imageDigest: null, reason: 'TCB status not acceptable', inconclusive: false }

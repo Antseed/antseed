@@ -94,9 +94,9 @@ export class VerificationV2Suite {
   /**
    * Checks that the four contracts are one deployment: all on one emissions gate, the KBF module naming this
    * auditor registry and rewards contract, and sitting in a registry slot. Whether the rewards
-   * contract still allows KBF is not checked: the owner may stop it, and what it granted stays claimable. A configured
-   * TEE module must sit in a slot of the same verification registry and share the gate, the auditor registry and KBF's
-   * identity registry. Read once; a failure is not cached.
+   * contract still allows KBF is not checked: the owner may stop it, and what it granted stays claimable. Nor is a
+   * configured TEE module (`assertTeeWiring`): the owner may detach or replace it, and the other four keep working.
+   * Read once; a failure is not cached.
    */
   assertWiring(): Promise<void> {
     if (!this._wired) {
@@ -108,33 +108,45 @@ export class VerificationV2Suite {
   }
 
   private async _assertWiring(): Promise<void> {
-    const { auditorRegistry, verificationRewards, kbfAuditsV2, teeAttestationAudits } = this.addresses;
-    const [gate, kbfIdentity] = await Promise.all([this.registry.emissionsGate(), this.kbf.identityRegistry()]);
-    const links: Array<[label: string, actual: Promise<string>, expected: string]> = [
+    const { auditorRegistry, verificationRewards, kbfAuditsV2 } = this.addresses;
+    const gate = await this.registry.emissionsGate();
+    await this._assertLinks([
       ['auditorRegistry.emissionsGate()', this.auditorRegistry.emissionsGate(), gate],
       ['rewards.emissionsGate()', this.rewards.emissionsGate(), gate],
       ['kbf.emissionsGate()', this.kbf.emissionsGate(), gate],
       ['kbf.auditorRegistry()', this.kbf.auditorRegistry(), auditorRegistry],
       ['kbf.rewards()', this.kbf.rewards(), verificationRewards],
-    ];
-    if (this.tee) {
-      links.push(
-        ['tee.emissionsGate()', this.tee.emissionsGate(), gate],
-        ['tee.auditorRegistry()', this.tee.auditorRegistry(), auditorRegistry],
-        ['tee.identityRegistry()', this.tee.identityRegistry(), kbfIdentity],
-      );
-    }
-    const [values, slotPlusOne, teeSlotPlusOne] = await Promise.all([
+    ], 'kbfAuditsV2', kbfAuditsV2);
+  }
+
+  /**
+   * `assertWiring()`, and that the TEE module sits in a slot of the same verification registry and shares the gate, the
+   * auditor registry and KBF's identity registry. For the commands that use the module; not cached.
+   */
+  async assertTeeWiring(): Promise<void> {
+    await this.assertWiring();
+    if (!this.tee) throw new VerificationV2WiringError(['teeAttestationAudits is not configured']);
+    const [gate, kbfIdentity] = await Promise.all([this.registry.emissionsGate(), this.kbf.identityRegistry()]);
+    await this._assertLinks([
+      ['tee.emissionsGate()', this.tee.emissionsGate(), gate],
+      ['tee.auditorRegistry()', this.tee.auditorRegistry(), this.addresses.auditorRegistry],
+      ['tee.identityRegistry()', this.tee.identityRegistry(), kbfIdentity],
+    ], 'teeAttestationAudits', this.tee.contractAddress);
+  }
+
+  /** Throws unless every link reads its expected address and `module` (named `name`) sits in a registry slot. */
+  private async _assertLinks(
+    links: Array<[label: string, actual: Promise<string>, expected: string]>, name: string, module: string,
+  ): Promise<void> {
+    const [values, slotPlusOne] = await Promise.all([
       Promise.all(links.map(([, actual]) => actual)),
-      this.registry.moduleSlotPlusOne(kbfAuditsV2),
-      teeAttestationAudits ? this.registry.moduleSlotPlusOne(teeAttestationAudits) : null,
+      this.registry.moduleSlotPlusOne(module),
     ]);
     const mismatches = links.flatMap(([label, , expected], index) => {
       const value = values[index]!;
       return value.toLowerCase() === expected.toLowerCase() ? [] : [`${label} is ${value}, expected ${expected}`];
     });
-    if (slotPlusOne === 0) mismatches.push('kbfAuditsV2 is in no verification registry slot');
-    if (teeSlotPlusOne === 0) mismatches.push('teeAttestationAudits is in no verification registry slot');
+    if (slotPlusOne === 0) mismatches.push(`${name} is in no verification registry slot`);
     if (mismatches.length > 0) throw new VerificationV2WiringError(mismatches);
   }
 }

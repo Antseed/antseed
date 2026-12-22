@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { QueryClient } from '@tanstack/query-core'
+import { QueryClient, type Query } from '@tanstack/query-core'
 import { TEE_BADGE_MAX_AGE_MS, TEE_MAX_AGE_MS, TEE_VERIFIER_ID, teeScope, type TeeEvidence, type TeeScope, type TeeSnapshot } from '@antseed/node/tee-status'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type VerifyOutcome } from '../plugins/verifier.js'
@@ -8,6 +8,12 @@ type Peer = { peerId: string; capabilities?: string[] }
 type Entry = { outcome?: Omit<VerifyOutcome, 'ok'>; checkedAt: number; failures?: number; expiresAt?: number }
 
 const TEE_FAILURE_MAX_RETRY_DELAY_MS = 60 * 60 * 1_000
+
+/** Resolves once the query's fetch is over and its result is stored; `promise` alone resolves just before that. */
+async function settled(query: Query<Entry>): Promise<void> {
+  await query.promise?.catch(() => {})
+  await new Promise((resolve) => setImmediate(resolve))
+}
 
 export class TeeVerification {
   readonly sessionId = randomUUID()
@@ -52,7 +58,7 @@ export class TeeVerification {
       /** Pass only on a seller-node TEE attestation (the display badge), not any verifier's verdict. */
       requireSellerNode?: boolean
       buyerIdentity?: string
-      /** Refresh cached evidence older than this timestamp (ms), e.g. a live TEE audit for the current epoch. */
+      /** Refresh evidence older than this timestamp (ms), cached or still being checked: a live TEE audit. */
       minCheckedAtMs?: number
     },
   ): Promise<VerifyOutcome> {
@@ -69,6 +75,11 @@ export class TeeVerification {
     const allow = (outcome: Omit<VerifyOutcome, 'ok'>): VerifyOutcome => ({
       ...outcome, ok: !policy.require || (requireSellerNode ? outcome.sellerNodeVerified === true : outcome.verified),
     })
+    if (pending && minCheckedAtMs !== undefined && Number(previous.meta?.checkedAt) < minCheckedAtMs) {
+      // The check under way began too early for this caller: let it settle, then check again.
+      await settled(previous)
+      return this.verifyCached(peer, policy, run, { maxAgeMs, force, requireSellerNode, minCheckedAtMs, ...(buyerIdentity ? { buyerIdentity } : {}) })
+    }
     const entry = previous?.state.data
     // A pass that a newer failure (another identity's check) has overtaken is
     // not reused: the seller is checked again before it counts.

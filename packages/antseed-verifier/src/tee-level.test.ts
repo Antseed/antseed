@@ -11,7 +11,8 @@ const DIGEST = 'ab'.repeat(32)
 const node = (ok: boolean, detail = `genuine Intel TDX quote (TCB UpToDate); Antseed TEE seller image 0.0.0-test (sha256:${DIGEST}) on dstack test, bound to this connection; bound to this round (antseed-rd-v1)`) =>
   ({ claim: claimId(NODE_TEE_CAP_ID), ok, detail })
 const bound = (ok: boolean, detail?: string) => ({ claim: claimId(sellerBoundCapability.id), ok, ...(detail ? { detail } : {}) })
-const provider = (ok: boolean, detail?: string) => ({ claim: claimId(PROVIDER_TEE_CAP_ID), ok, ...(detail ? { detail } : {}) })
+const BOUND_QUOTE = 'genuine Intel TDX quote (TCB UpToDate); MRTD 0011223344556677…; bound to this round (nonce-pubkey-sha256-v1)'
+const provider = (ok: boolean, detail = ok ? BOUND_QUOTE : undefined) => ({ claim: claimId(PROVIDER_TEE_CAP_ID), ok, ...(detail ? { detail } : {}) })
 const gpu = (ok: boolean, detail?: string) => ({ claim: claimId(GPU_CAP_ID), ok, ...(detail ? { detail } : {}) })
 const PCK_URL = 'https://pccs.phala.network/sgx/certification/v4/pckcert?encrypted_ppid=deadbeef'
 
@@ -25,6 +26,23 @@ describe('teeLevelFromVerify', () => {
     expect(teeLevelFromVerify({ ok: true, claims: [node(true), bound(true), provider(true), gpu(true)] }).level).toBe(TEE_LEVEL.FULL_STACK)
     expect(teeLevelFromVerify({ ok: true, claims: [node(true), bound(true), provider(true), gpu(false)] }).level).toBe(TEE_LEVEL.NODE)
     expect(teeLevelFromVerify({ ok: true, claims: [node(true), bound(true), gpu(true)] }).level).toBe(TEE_LEVEL.NODE)
+  })
+
+  it('NODE, not FULL_STACK, when the provider quote is not bound to this round: it may be old or borrowed', () => {
+    const unbound = 'genuine Intel TDX quote (TCB UpToDate); MRTD 0011223344556677…; freshness/instance binding NOT verified (no report_data scheme declared)'
+    const verdict = teeLevelFromVerify({ ok: true, claims: [node(true), bound(true), provider(true, unbound), gpu(true)] })
+    expect(verdict).toMatchObject({ level: TEE_LEVEL.NODE, inconclusive: false, upstreamAbsent: false })
+    expect(verdict.reason).toMatch(/not bound to this round/)
+  })
+
+  it('says when a NODE rests on upstream evidence the seller did not send, not on evidence that failed', () => {
+    const absent = (claims: Array<ReturnType<typeof node>>) => teeLevelFromVerify({ ok: true, claims: [node(true), bound(true), ...claims] }).upstreamAbsent
+    expect(absent([])).toBe(true)
+    expect(absent([provider(true)])).toBe(true)
+    expect(absent([gpu(true)])).toBe(true)
+    expect(absent([provider(false, 'seller returned no TDX quote'), gpu(false, 'seller returned no GPU CC evidence')])).toBe(true)
+    expect(absent([provider(true), gpu(false, 'NRAS overall attestation result was not success')])).toBe(false)
+    expect(absent([provider(false, 'TCB status not acceptable: OutOfDate')])).toBe(false)
   })
 
   it('inconclusive NONE when the node quote passes but seller-bound is missing or failed', () => {
@@ -73,6 +91,8 @@ describe('teeLevelFromVerify', () => {
       'Failed to fetch QE identity: 429',
       `Failed to fetch PCK certificate from ${PCK_URL}: 503`,
       'Failed to fetch https://certificates.example/root.crl: 500',
+      'Missing SGX-PCK-CRL-Issuer-Chain',
+      'Missing TCB-Info-Issuer-Chain',
       'connect EHOSTUNREACH 10.0.0.1:443',
       'connect ENETUNREACH 10.0.0.1:443',
       'network error',
@@ -239,6 +259,7 @@ describe('imageDigestBytes32', () => {
   it('turns a sha256 image digest into bytes32 hex', () => {
     expect(imageDigestBytes32(`sha256:${DIGEST}`)).toBe(`0x${DIGEST}`)
     expect(() => imageDigestBytes32('sha256:12')).toThrow(/not a sha256 image digest/)
+    expect(() => imageDigestBytes32(`sha256:${DIGEST}a`)).toThrow(/not a sha256 image digest/)
   })
 })
 

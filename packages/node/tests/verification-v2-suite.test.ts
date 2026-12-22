@@ -93,7 +93,8 @@ function stubbedSuite(answers: Answers, addresses: VerificationV2Addresses = ADD
 }
 
 async function wiringMismatches(answers: Answers, addresses?: VerificationV2Addresses): Promise<string[]> {
-  const error = await stubbedSuite(answers, addresses).suite.assertWiring().catch((caught: unknown) => caught);
+  const { suite } = stubbedSuite(answers, addresses);
+  const error = await (suite.tee ? suite.assertTeeWiring() : suite.assertWiring()).catch((caught: unknown) => caught);
   expect(error).toBeInstanceOf(VerificationV2WiringError);
   return (error as VerificationV2WiringError).mismatches;
 }
@@ -141,7 +142,15 @@ describe('VerificationV2Suite', () => {
     expect(suite.tee).toBeInstanceOf(TeeAttestationAuditsClient);
     expect(suite.tee!.contractAddress).toBe(TEE);
     expect(suite.tee!.provider).toBe(suite.provider);
+    await expect(suite.assertTeeWiring()).resolves.toBeUndefined();
+  });
+
+  it('keeps the core commands working when the owner detached the TEE module', async () => {
+    const answers = wiredWithTee();
+    answers.verificationRegistry.moduleSlotPlusOne = (module) => [module === TEE ? 0 : 1];
+    const { suite } = stubbedSuite(answers, WITH_TEE);
     await expect(suite.assertWiring()).resolves.toBeUndefined();
+    await expect(suite.assertTeeWiring()).rejects.toThrow(/teeAttestationAudits is in no verification registry slot/);
   });
 
   it.each<[string, (answers: Answers) => void, RegExp]>([

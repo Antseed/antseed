@@ -215,7 +215,7 @@ function registerTeeCommands(verifier: Command): void {
     const globals = getGlobalOptions(command)
     const config = await loadConfig(globals.config)
     const suite = requireTeeVerificationSuite(config, options.rpcUrl ? { rpcUrl: options.rpcUrl } : {})
-    await suite.assertWiring()
+    await suite.assertTeeWiring()
     const { wallet } = await resolveAuditorSigner({ config: config.verifier, dataDir: globals.dataDir, ...(options.keystore ? { keystoreFlag: options.keystore } : {}) })
     return { suite, wallet, dataDir: globals.dataDir, evidenceDir: config.verifier?.evidenceDir ?? join(globals.dataDir, 'verifier', 'evidence') }
   }
@@ -275,7 +275,7 @@ function registerTeeCommands(verifier: Command): void {
       const globals = getGlobalOptions(command)
       const config = await loadConfig(globals.config)
       const suite = requireTeeVerificationSuite(config, options.rpcUrl ? { rpcUrl: options.rpcUrl } : {})
-      await suite.assertWiring()
+      await suite.assertTeeWiring()
       const { address } = await resolveAuditorAddress({ config: config.verifier, dataDir: globals.dataDir, ...(options.auditor ? { flag: options.auditor } : {}) })
       for (const line of await teeModuleStatus(suite, address)) console.log(line)
       for (const agentId of agentIds) console.log(await teeAgentStatus(suite, agentId, address))

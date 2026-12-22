@@ -21,9 +21,6 @@ const DIGEST = 'ab'.repeat(32)
 const PEER = 'a'.repeat(40)
 const PEER_ADDRESS = getAddress(`0x${PEER}`)
 const TOKEN = 'f'.repeat(64)
-/** The current epoch began at this second; the checks below are made after it unless they say otherwise. */
-const EPOCH_START_SEC = 1_000n
-const EPOCH_START_MS = Number(EPOCH_START_SEC) * 1_000
 
 const POOLS_IFACE = new Interface(['function agentIdForSeller(address seller) view returns (uint256)'])
 const SELLER_CONTRACT_IFACE = new Interface(['function isOperator(address operator) view returns (bool)'])
@@ -83,7 +80,6 @@ function fakeSuite(options: {
     },
     auditorRegistry: { payoutOfAt: async () => options.payout ?? SELF, canActAt: async () => options.canAct ?? true },
     kbf: { sellerPools: async () => POOLS },
-    registry: { epochStartTime: async () => EPOCH_START_SEC },
     tee: {
       currentEpoch: async () => 9n,
       currentRound: async () => 2n,
@@ -144,10 +140,13 @@ test('a live proxy check that attests the seller node goes through teeLevelFromV
   const proxy = await fakeProxy(t, () => snapshotOf(passing()))
   const { suite, calls } = fakeSuite()
   const evidenceDir = join(proxy.dataDir, 'evidence')
+  const askedAt = Date.now()
   const result = await attestTeeFromProxy({ suite, signer, dataDir: proxy.dataDir, evidenceDir, peerId: `0x${PEER.toUpperCase()}`, loadSnapshot: proxy.loadSnapshot })
   assert.equal(result.status, 'sent', result.reason)
   assert.equal(result.agentId, 7n)
-  assert.deepEqual(proxy.requests.map((request) => [request.path, request.body]), [['/_antseed/verification/check', { peerId: PEER, minCheckedAtMs: EPOCH_START_MS }]])
+  const { minCheckedAtMs, ...body } = proxy.requests[0]!.body as { minCheckedAtMs: number }
+  assert.deepEqual([proxy.requests.length, proxy.requests[0]!.path, body], [1, '/_antseed/verification/check', { peerId: PEER }])
+  assert.ok(minCheckedAtMs >= askedAt, 'the check asks for evidence from now on, never a cached pass')
   assert.equal(calls.sent.length, 1)
   assert.equal(calls.sent[0]!.level, TEE_LEVEL.NODE)
   assert.equal(calls.sent[0]!.imageDigest, `0x${DIGEST}`)
@@ -201,12 +200,12 @@ test('a live proxy check that could not reach the seller is inconclusive and sen
   }
 })
 
-test("a proxy verdict from before the current epoch began is inconclusive: the proxy keeps a pass for a day", async (t) => {
-  const proxy = await fakeProxy(t, () => snapshotOf({ ...passing(), checkedAt: Number(EPOCH_START_SEC) * 1_000 - 1 }))
+test('a cached verdict is inconclusive: a buyer from an older release does not check again', async (t) => {
+  const proxy = await fakeProxy(t, () => snapshotOf({ ...passing(), checkedAt: Date.now() - 60_000 }))
   const { suite, calls } = fakeSuite()
   const result = await attestTeeFromProxy({ suite, signer, dataDir: proxy.dataDir, evidenceDir: join(proxy.dataDir, 'evidence'), peerId: PEER, loadSnapshot: proxy.loadSnapshot })
   assert.equal(result.status, 'skipped')
-  assert.match(result.reason, /before epoch 9 began/)
+  assert.match(result.reason, /before this check was asked for/)
   assert.equal(calls.sent.length, 0)
 })
 
@@ -374,14 +373,14 @@ test('proxy-contract sellers verify operator authorization on chain before resol
   assert.equal(authorized.calls.sent.length, 1)
 })
 
-test('a pre-epoch cached pass on the proxy is refreshed for a live TEE audit while ordinary checks keep the 24h cache', async (t) => {
-  let now = EPOCH_START_MS - 60_000
+test('a pass the proxy cached earlier in the epoch never counts for a report: the seller is checked again', async (t) => {
+  let offset = -60_000
   let verifierRuns = 0
-  const verification = new TeeVerification({ require: false, prefer: ['antseed-verifier'] }, () => now)
+  const verification = new TeeVerification({ require: false, prefer: ['antseed-verifier'] }, () => Date.now() + offset)
   const control = new TeeControl(verification.sessionId)
   const peer: PeerInfo = {
     peerId: PEER as PeerInfo['peerId'],
-    lastSeen: now,
+    lastSeen: Date.now(),
     providers: ['example'],
     capabilities: ['verifier.antseed-verifier'],
     onChainAgentId: 7,
@@ -396,15 +395,12 @@ test('a pre-epoch cached pass on the proxy is refreshed for a live TEE audit whi
       claims: passing().claims!,
     }
   }
-  // Seed a pre-epoch cached display pass.
+  // The buyer checked the seller a minute ago, before its attestation was revoked.
   await verification.verifyForDisplay(peer, runVerifier)
   assert.equal(verifierRuns, 1)
-  assert.equal(verification.snapshot([peer]).evidence[0]?.checkedAt, EPOCH_START_MS - 60_000)
+  offset = 0
 
-  // Move into the new epoch (still well within the 24h display cache TTL).
-  now = EPOCH_START_MS + 10_000
-
-  // Ordinary display check without minCheckedAtMs reuses the pre-epoch 24h cache.
+  // An ordinary display check reuses that pass for 24h.
   await verification.verifyForDisplay(peer, runVerifier)
   assert.equal(verifierRuns, 1)
 
@@ -429,11 +425,12 @@ test('a pre-epoch cached pass on the proxy is refreshed for a live TEE audit whi
   })
 
   const { suite, calls } = fakeSuite()
+  const askedAt = Date.now()
   const loadSnapshot = async () => ({ baseUrl: `http://127.0.0.1:${port}`, statePath: join(dataDir, 'buyer.state.json'), pid: process.pid, peers: [peer] })
   const result = await attestTeeFromProxy({ suite, signer, dataDir, evidenceDir: join(dataDir, 'evidence'), peerId: PEER, loadSnapshot })
   assert.equal(result.status, 'sent', result.reason)
-  assert.equal(verifierRuns, 2, 'live TEE audit refreshed the pre-epoch cached pass')
-  assert.equal(result.record?.check.checkedAt, EPOCH_START_MS + 10_000)
+  assert.equal(verifierRuns, 2, 'the report rests on a new check')
+  assert.ok(result.record!.check.checkedAt >= askedAt)
   assert.equal(calls.sent.length, 1)
   assert.equal(calls.sent[0]!.level, TEE_LEVEL.NODE)
 })
@@ -461,10 +458,24 @@ test('a sweep checks every seller that advertises a TEE, and only those', async 
   const { sellers } = await attestTeeSellers({
     suite, signer, dataDir: proxy.dataDir, evidenceDir: join(proxy.dataDir, 'evidence'), loadSnapshot, onResult: (peerId) => seen.push(peerId),
   })
-  assert.deepEqual(seen, [OTHER_PEER, PEER])
-  assert.deepEqual(sellers.map((seller) => seller.status), ['refused', 'sent'], 'one failed check does not stop the next')
-  assert.match(sellers[0]!.reason, /^failed: the buyer proxy recorded no TEE check/)
+  assert.deepEqual(seen, ['d'.repeat(40), OTHER_PEER, PEER])
+  assert.deepEqual(sellers.map((seller) => seller.status), ['skipped', 'refused', 'sent'], 'one failed check does not stop the next')
+  assert.match(sellers[1]!.reason, /^failed: the buyer proxy recorded no TEE check/)
   assert.equal(calls.sent.length, 1)
+})
+
+test('a sweep finds the agent on chain when the buyer does not know it, and a failed chain read is never a quiet skip', async (t) => {
+  const proxy = await fakeProxy(t, () => snapshotOf(passing()))
+  const base = await proxy.loadSnapshot()
+  const sweep = (suite: VerificationV2Suite) => attestTeeSellers({
+    suite, signer, dataDir: proxy.dataDir, evidenceDir: join(proxy.dataDir, 'evidence'),
+    loadSnapshot: async () => ({ ...base, peers: [teeSeller(PEER, undefined)] }),
+  })
+  assert.deepEqual((await sweep(fakeSuite().suite)).sellers.map((seller) => seller.status), ['sent'])
+  const { suite } = fakeSuite()
+  const throttled = { ...suite, kbf: { sellerPools: async () => { throw new Error('429 Too Many Requests') } } } as unknown as VerificationV2Suite
+  const { sellers } = await sweep(throttled)
+  assert.deepEqual(sellers.map((seller) => [seller.status, seller.reason]), [['refused', 'failed: 429 Too Many Requests']])
 })
 
 test('a sweep asks the buyer nothing without the role or the module, or for a seller this payout already attested', async (t) => {

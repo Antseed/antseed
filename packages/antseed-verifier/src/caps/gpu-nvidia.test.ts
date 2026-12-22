@@ -171,9 +171,9 @@ describe('makeNrasGpuVerify (injected submit + getKey)', () => {
     expect(submitted!.evidence_list).toEqual(evidence.evidence_list)
   })
 
-  it('marks a NRAS submit failure as transient, except deterministic 4xx client rejections', async () => {
+  it('marks a NRAS submit failure as transient, except when NRAS judged the evidence (400, 422)', async () => {
     const evidence = new TextEncoder().encode(JSON.stringify({ arch: 'HOPPER', evidence_list: [{ evidence: 'e', certificate: 'c' }] }))
-    for (const err of ['ECONNREFUSED', 'NRAS returned HTTP 503', 'NRAS returned HTTP 429']) {
+    for (const err of ['ECONNREFUSED', 'NRAS returned HTTP 503', 'NRAS returned HTTP 429', 'NRAS returned HTTP 408', 'NRAS returned HTTP 401', 'NRAS returned HTTP 403']) {
       const r = await makeNrasGpuVerify({ submit: async () => { throw new Error(err) }, getKey })(evidence, NONCE)
       expect(r.ok).toBe(false)
       expect(r.transient).toBe(true)

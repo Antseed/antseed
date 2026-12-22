@@ -402,6 +402,23 @@ test('a seller counts as proven TEE only once its own attestation passed, while 
   assert.equal(sealed.teeProvenScope(peer), 'end-to-end');
 });
 
+test('minCheckedAtMs waits out a check that began before it, then runs a fresh one', async () => {
+  let now = 1_000;
+  const service = new TeeVerification(strict, () => now);
+  let finish!: (outcome: VerifyOutcome) => void;
+  const display = service.verifyForDisplay(peer, () => new Promise<VerifyOutcome>((resolve) => { finish = resolve; }));
+  await Promise.resolve();
+  now = 2_000;
+  let runs = 0;
+  const audit = service.verifyForDisplay(peer, async () => { runs += 1; return { ok: false, verified: false }; }, { minCheckedAtMs: 1_500 });
+  finish(pass);
+  assert.ok((await display).sellerNodeVerified);
+  assert.equal((await audit).ok, false);
+  assert.equal(runs, 1);
+  assert.equal(service.snapshot([peer]).evidence[0]?.checkedAt, 2_000);
+  service.close();
+});
+
 test('minCheckedAtMs refreshes a pre-epoch cached display pass while ordinary display checks still use the 24h cache', async () => {
   let now = 1_000_000;
   let runs = 0;
