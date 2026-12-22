@@ -247,7 +247,7 @@ describe('VerificationV2Suite with the optional modules', () => {
     }
   });
 
-  it('names the module that has no slot', async () => {
+  it('goes on without a billing module the owner took out of the registry, and says so', async () => {
     const { suite, call } = stubbedSuite(wired(), ALL_ADDRESSES);
     const answer = call.getMockImplementation()!;
     call.mockImplementation(async (tx) => {
@@ -256,9 +256,10 @@ describe('VerificationV2Suite with the optional modules', () => {
       if (!parsed?.args.toArray().includes(MODULES.billingAudits)) return answer(tx);
       return IFACES.verificationRegistry.encodeFunctionResult(parsed.fragment, [0]);
     });
-    const error = await suite.assertWiring().catch((caught: unknown) => caught);
-    expect(error).toBeInstanceOf(VerificationV2WiringError);
-    expect((error as VerificationV2WiringError).mismatches).toEqual(['billingAudits is in no verification registry slot']);
+    await expect(suite.assertWiring()).resolves.toBeUndefined();
+    await expect(suite.billingAttached()).resolves.toBe(false);
+    await expect(stubbedSuite(wired(), ALL_ADDRESSES).suite.billingAttached()).resolves.toBe(true);
+    await expect(stubbedSuite(wired()).suite.billingAttached()).resolves.toBe(false);
   });
 });
 

@@ -112,16 +112,19 @@ function canSend(provider: unknown): provider is RawRpcSender {
 
 /**
  * A raw JSON-RPC request. A `JsonRpcProvider` sends it itself; a `FallbackProvider` (several RPC URLs) has
- * no `send`, so its backends are asked in priority order, and a backend that fails or does not have the
- * answer yet (null, a lagging node) passes the request to the next one.
+ * no `send`, so its backends are asked in priority order, and a backend that fails, is on another chain or
+ * does not have the answer yet (null, a lagging node) passes the request to the next one.
  */
 export async function sendRawRpc(provider: AbstractProvider | RawRpcSender, method: string, params: unknown[]): Promise<unknown> {
   if (canSend(provider)) return provider.send(method, params);
   if (!(provider instanceof FallbackProvider)) throw new Error(`the RPC provider cannot send ${method}`);
   const backends = [...provider.providerConfigs].sort((left, right) => left.priority - right.priority);
+  const { chainId } = await provider.getNetwork();
   let firstError: unknown;
   for (const { provider: backend } of backends) {
     try {
+      const answers = BigInt(await sendRawRpc(backend, 'eth_chainId', []) as string);
+      if (answers !== chainId) throw new Error(`an RPC backend is on chain ${answers}, not ${chainId}`);
       const result = await sendRawRpc(backend, method, params);
       if (result !== null && result !== undefined) return result;
     } catch (error) {

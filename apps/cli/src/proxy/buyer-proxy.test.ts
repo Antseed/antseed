@@ -5856,6 +5856,24 @@ test("a peer's signed metadata survives buyer.state.json, so a verifier run read
   assert.ok(signatureHolds(restored.metadata!))
 })
 
+test('a peer signed in the other accepted service order is saved with the bytes its signature covers', () => {
+  const identity = identityFromPrivateKeyHex('11'.repeat(32))
+  const pricing = { inputUsdPerMillion: 2, outputUsdPerMillion: 20 }
+  const live = signedPeer()
+  const unsigned: PeerMetadata = {
+    ...live.metadata!,
+    // `a` sorts before `B` in a locale and after it by code unit.
+    providers: [{ ...live.metadata!.providers[0]!, services: ['a-model', 'B-model'], servicePricing: { 'a-model': pricing, 'B-model': pricing } }],
+    signature: '',
+  }
+  const body = encodeMetadataForSigning(unsigned, { serviceOrder: 'code-unit' })
+  assert.notEqual(bytesToHex(body), bytesToHex(encodeMetadataForSigning(unsigned)))
+  const signature = bytesToHex(signData(identity.wallet, body))
+  assert.equal(signedMetadataHex({ ...unsigned, signature }), bytesToHex(body) + signature)
+  const own = bytesToHex(signData(identity.wallet, encodeMetadataForSigning(unsigned)))
+  assert.equal(signedMetadataHex({ ...unsigned, signature: own }), bytesToHex(encodeMetadataForSigning(unsigned)) + own)
+})
+
 test('parsePersistedPeers falls back to partial metadata when the signed metadata is absent, junk or another peer\'s', () => {
   const [row] = buildPersistedPeers([signedPeer()])
   for (const entry of [

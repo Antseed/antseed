@@ -78,7 +78,7 @@ function chain(): Array<RpcBlockHeader & { transactions: string[] }> {
 }
 
 /** A JSON-RPC endpoint on chain 31337 that knows `blocks`, or one that fails every request. */
-async function rpcServer(blocks: ReturnType<typeof chain> | 'down'): Promise<{ url: string; server: Server; methods: string[] }> {
+async function rpcServer(blocks: ReturnType<typeof chain> | 'down', chainId = '0x7a69'): Promise<{ url: string; server: Server; methods: string[] }> {
   const methods: string[] = [];
   const server = createServer((request, response) => {
     let body = '';
@@ -90,7 +90,7 @@ async function rpcServer(blocks: ReturnType<typeof chain> | 'down'): Promise<{ u
         response.writeHead(503).end('unavailable');
         return;
       }
-      const result = method === 'eth_chainId' ? '0x7a69'
+      const result = method === 'eth_chainId' ? chainId
         : method === 'eth_blockNumber' ? `0x${(blocks.length - 1).toString(16)}`
         : method === 'eth_getBlockByNumber' ? blocks[Number(BigInt(params[0] as string))] ?? null
         : undefined;
@@ -132,9 +132,22 @@ describe('EpochBoundariesClient.buildBoundaryProof', () => {
     expect(proof).toMatchObject({ epoch: 7n, blockNumber: 2n, blockHash: blocks[2]!.hash });
     expect(keccak256(proof!.firstHeader)).toBe(blocks[2]!.hash);
     expect(keccak256(proof!.previousHeader)).toBe(blocks[1]!.hash);
-    // The headers came from the backend that answers, after the one that is down refused.
-    expect(down.methods).toContain('eth_getBlockByNumber');
+    // The headers came from the backend that answers, after the one that is down failed its chain check.
+    expect(down.methods).toContain('eth_chainId');
     expect(up.methods).toContain('eth_getBlockByNumber');
+  });
+
+  it('takes no header from a fallback backend on another chain', async () => {
+    const blocks = chain();
+    const elsewhere = await rpcServer(chain().map((block) => ({ ...block, miner: '0x' + 'ff'.repeat(20) })), '0x1');
+    const right = await rpcServer(blocks);
+    servers.push(elsewhere.server, right.server);
+    const client = new EpochBoundariesClient({
+      rpcUrl: elsewhere.url, fallbackRpcUrls: [right.url], contractAddress: '0x' + '0a'.repeat(20), evmChainId: 31337,
+    });
+    vi.spyOn(client, 'epochStartTime').mockResolvedValue(103n);
+    await expect(client.buildBoundaryProof(7n)).resolves.toMatchObject({ blockHash: blocks[2]!.hash });
+    expect(elsewhere.methods).not.toContain('eth_getBlockByNumber');
   });
 
   it.each<[string, (blocks: ReturnType<typeof chain>) => Array<RpcBlockHeader>, RegExp]>([

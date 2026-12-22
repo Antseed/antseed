@@ -111,8 +111,9 @@ export class VerificationV2Suite {
    * Checks that the four contracts are one deployment: all on one emissions gate, the KBF module naming this
    * auditor registry and rewards contract, and sitting in a registry slot. Configured epoch
    * boundaries must be on the same gate, and a configured billing module must meet what KBF does and share KBF's seller
-   * pools and identity registry. KBF and billing hold the same links, so each module is first asked what only it
-   * answers: addresses given for one another are refused. Whether the rewards contract still allows a module is not
+   * pools and identity registry. A billing module in no registry slot is no mismatch: the owner may take it out, and KBF
+   * V2 goes on without it (`billingAttached`). KBF and billing hold the same links, so each module is first asked what
+   * only it answers: addresses given for one another are refused. Whether the rewards contract still allows a module is not
    * checked: the owner may stop it, and what it granted stays claimable.
    * Read once; a failure is not cached.
    */
@@ -123,6 +124,12 @@ export class VerificationV2Suite {
       wired.catch(() => { if (this._wired === wired) this._wired = null; });
     }
     return this._wired;
+  }
+
+  /** Whether the billing module is configured and in a verification registry slot now; its verdicts have no effect without one. */
+  async billingAttached(): Promise<boolean> {
+    const { billingAudits } = this.addresses;
+    return billingAudits !== undefined && await this.registry.moduleSlotPlusOne(billingAudits) !== 0;
   }
 
   /** Checks that KBF, billing and the boundaries are each the contract they are configured as. */
@@ -140,7 +147,7 @@ export class VerificationV2Suite {
   }
 
   private async _assertWiring(): Promise<void> {
-    const { auditorRegistry, verificationRewards, kbfAuditsV2, billingAudits } = this.addresses;
+    const { auditorRegistry, verificationRewards, kbfAuditsV2 } = this.addresses;
     await this._assertModuleIdentities();
     // Read before the links below start: a failed read among those must not go unhandled while these are pending.
     const [gate, sellerPools, identityRegistry] = await Promise.all([
@@ -165,19 +172,15 @@ export class VerificationV2Suite {
         ['billing.identityRegistry()', this.billing.identityRegistry(), identityRegistry],
       );
     }
-    const modules: Array<[key: string, address: string]> = [['kbfAuditsV2', kbfAuditsV2]];
-    if (billingAudits) modules.push(['billingAudits', billingAudits]);
-    const [values, placements] = await Promise.all([
+    const [values, kbfSlotPlusOne] = await Promise.all([
       Promise.all(links.map(([, actual]) => actual)),
-      Promise.all(modules.map(async ([key, address]) => ({ key, slotPlusOne: await this.registry.moduleSlotPlusOne(address) }))),
+      this.registry.moduleSlotPlusOne(kbfAuditsV2),
     ]);
     const mismatches = links.flatMap(([label, , expected], index) => {
       const value = values[index]!;
       return value.toLowerCase() === expected.toLowerCase() ? [] : [`${label} is ${value}, expected ${expected}`];
     });
-    for (const { key, slotPlusOne } of placements) {
-      if (slotPlusOne === 0) mismatches.push(`${key} is in no verification registry slot`);
-    }
+    if (kbfSlotPlusOne === 0) mismatches.push('kbfAuditsV2 is in no verification registry slot');
     if (mismatches.length > 0) throw new VerificationV2WiringError(mismatches);
   }
 }
