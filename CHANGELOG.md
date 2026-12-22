@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Node and CLI seller: `seller.meteringRetentionDays` keeps metering records (requests, receipts and sessions in `metering.db`, each naming the buyer) only this many days, pruned on start and once a day. Records of a session that has not ended, or of a buyer whose payment channel is not settled or closed yet, are kept whatever their age. Unset, nothing changes: records are kept as before. Set it with `antseed config seller set meteringRetentionDays 30`.
+
 ### Changed
 
 - Stake-backed usage policy (contracts): the commitment window is now an owner setting, `commitmentEpochs` (`setCommitmentEpochs`), instead of a fixed 10 epochs. It starts at 10, must stay below the seller pools' max lock, and a change applies to the next settlement. Migration M005 now also requires `STAKE_BACKED_COMMITMENT_EPOCHS` and sets it when it differs from 10. The policy is not deployed yet, so nothing on chain changes.

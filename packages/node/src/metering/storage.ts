@@ -800,6 +800,46 @@ export class MeteringStorage {
   }
 
   /**
+   * Retention pruning for a seller: delete metering events, receipts and
+   * sessions older than `timestampMs`, but never those of a session that has
+   * not ended, or of a buyer in `keepBuyerPeerIds` (buyers with a payment
+   * channel that is not settled or closed yet). Receipt verifications go with
+   * their receipts. Free-tier usage is left alone: the free-tier limiter keeps
+   * it to its own windows.
+   */
+  pruneFinishedOlderThan(timestampMs: number, keepBuyerPeerIds: Iterable<string> = []): {
+    eventsDeleted: number;
+    receiptsDeleted: number;
+    verificationsDeleted: number;
+    sessionsDeleted: number;
+  } {
+    const keep = JSON.stringify([...new Set([...keepBuyerPeerIds].map((id) => id.toLowerCase()))]);
+    const kept = 'lower(buyer_peer_id) IN (SELECT value FROM json_each(@keep))';
+    const openSessions = 'SELECT session_id FROM sessions WHERE ended_at IS NULL';
+    const prune = this.db.transaction(() => {
+      const events = this.db.prepare(
+        `DELETE FROM metering_events WHERE timestamp < @cutoff AND NOT ${kept} AND session_id NOT IN (${openSessions})`,
+      ).run({ cutoff: timestampMs, keep });
+      const receipts = this.db.prepare(
+        `DELETE FROM usage_receipts WHERE timestamp < @cutoff AND NOT ${kept} AND session_id NOT IN (${openSessions})`,
+      ).run({ cutoff: timestampMs, keep });
+      const verifications = this.db.prepare(
+        'DELETE FROM receipt_verifications WHERE verified_at < @cutoff AND receipt_id NOT IN (SELECT receipt_id FROM usage_receipts)',
+      ).run({ cutoff: timestampMs });
+      const sessions = this.db.prepare(
+        `DELETE FROM sessions WHERE ended_at IS NOT NULL AND ended_at < @cutoff AND NOT ${kept}`,
+      ).run({ cutoff: timestampMs, keep });
+      return {
+        eventsDeleted: events.changes,
+        receiptsDeleted: receipts.changes,
+        verificationsDeleted: verifications.changes,
+        sessionsDeleted: sessions.changes,
+      };
+    });
+    return prune();
+  }
+
+  /**
    * Close the database connection.
    */
   close(): void {

@@ -523,6 +523,7 @@ function mergeSellerConfig(
       ...metadataLimit,
       ...(typeof defaults.announceProviderIds === 'boolean' ? { announceProviderIds: defaults.announceProviderIds } : {}),
       ...(typeof defaults.inboundIdleTimeoutMs === 'number' ? { inboundIdleTimeoutMs: defaults.inboundIdleTimeoutMs } : {}),
+      ...(typeof defaults.meteringRetentionDays === 'number' ? { meteringRetentionDays: defaults.meteringRetentionDays } : {}),
       ...(defaults.agentDir ? { agentDir: defaults.agentDir } : {}),
       ...(normalizeVerifications(undefined, defaults.verifications)),
       ...(normalizeSellerHealthCheck(undefined, defaults.healthCheck)),
@@ -576,6 +577,12 @@ function mergeSellerConfig(
       ? { announceProviderIds: value['announceProviderIds'] }
       : typeof defaults.announceProviderIds === 'boolean'
         ? { announceProviderIds: defaults.announceProviderIds }
+        : {}),
+    // Kept as given when supplied so validation reports a malformed value instead of dropping it.
+    ...(value['meteringRetentionDays'] !== undefined
+      ? { meteringRetentionDays: value['meteringRetentionDays'] as number }
+      : typeof defaults.meteringRetentionDays === 'number'
+        ? { meteringRetentionDays: defaults.meteringRetentionDays }
         : {}),
     ...(typeof value['inboundIdleTimeoutMs'] === 'number'
       ? { inboundIdleTimeoutMs: value['inboundIdleTimeoutMs'] }

@@ -1006,6 +1006,10 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       }
       const inboundIdleTimeoutMs = parseOptionalNonNegativeIntegerEnv(process.env['ANTSEED_INBOUND_IDLE_TIMEOUT_MS'])
         ?? effectiveSellerConfig.inboundIdleTimeoutMs
+      const meteringRetentionDays = effectiveSellerConfig.meteringRetentionDays
+      if (meteringRetentionDays !== undefined) {
+        console.log(chalk.dim(`  metering records: kept ${meteringRetentionDays} day(s), except open sessions and channels`))
+      }
       if (inboundIdleTimeoutMs !== undefined) {
         console.log(chalk.dim(`  idle buyer connections: ${inboundIdleTimeoutMs === 0 ? 'kept' : `closed after ${Math.round(inboundIdleTimeoutMs / 60_000)} min`}`))
       }
@@ -1079,6 +1083,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         ...(metadataRequestsPerIpPerMinute !== undefined ? { metadataRequestsPerIpPerMinute } : {}),
         ...(announceProviderIds ? { announceProviderIds } : {}),
         ...(inboundIdleTimeoutMs !== undefined ? { inboundIdleTimeoutMs } : {}),
+        ...(meteringRetentionDays !== undefined ? { meteringRetentionDays } : {}),
         ...(sellerFreeTier ? { freeTier: sellerFreeTier } : {}),
         ...(effectiveSellerConfig.freeUsage ? { freeUsage: effectiveSellerConfig.freeUsage } : {}),
         ...(effectiveSellerConfig.buyerLimits ? { buyerLimits: effectiveSellerConfig.buyerLimits } : {}),
