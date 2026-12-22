@@ -6130,6 +6130,47 @@ for (const pinned of [false, true]) {
   })
 }
 
+/** Background discovery reports announcements of one seller in the order given; after each, a request goes to the seller. */
+async function contractsAfterAnnouncements(announcements: Array<{ timestamp: number; sellerContract?: string }>) {
+  let discovered: (peers: PeerInfo[]) => void = () => {}
+  const contracts: Array<{ sent: string | null; saved: string | null }> = []
+  let sent: PeerInfo | undefined
+  const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: '/tmp/antseed-test', node: {
+    router: permissiveRouter(),
+    on: (event: string, listener: typeof discovered) => { if (event === 'peers:discovered') discovered = listener },
+    sendRequest: async (peer: PeerInfo, request: { requestId: string }) => {
+      sent = peer
+      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
+    },
+  } as any }) as any
+  proxy._mergeStateFile = async () => true
+  for (const announcement of announcements) {
+    const seller = makePeer('a', ['openai'])
+    discovered([{ ...seller, providerServiceApiProtocols: { openai: { services: { 'gpt-4o': ['openai-chat-completions'] } } },
+      metadata: { peerId: seller.peerId, version: 19, providers: [], region: 'unknown', signature: '', ...announcement } }])
+    sent = undefined
+    await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': seller.peerId }, body: { model: 'gpt-4o', messages: [] } }))
+    assert.ok(sent)
+    contracts.push({ sent: (sent as PeerInfo).metadata?.sellerContract ?? null, saved: proxy._peersStatePatch().discoveredPeers[0].sellerContract })
+  }
+  return contracts
+}
+
+test('a late older announcement does not drop the seller contract a newer one named', async () => {
+  const contract = 'c'.repeat(40)
+  const kept = { sent: contract, saved: contract }
+  // The second late one checks that the first did not turn the known time back.
+  assert.deepEqual(await contractsAfterAnnouncements([{ timestamp: 3_000, sellerContract: contract }, { timestamp: 1_000 }, { timestamp: 2_000 }, { timestamp: 4_000 }]),
+    [kept, kept, kept, { sent: null, saved: null }])
+})
+
+test('a late older announcement does not bring a retired seller contract back', async () => {
+  const none = { sent: null, saved: null }
+  const contract = 'c'.repeat(40)
+  assert.deepEqual(await contractsAfterAnnouncements([{ timestamp: 3_000 }, { timestamp: 1_000, sellerContract: contract }, { timestamp: 2_000, sellerContract: contract }, { timestamp: 4_000, sellerContract: contract }]),
+    [none, none, none, { sent: contract, saved: contract }])
+})
+
 test('parsePersistedPeers leaves metadata undefined when sellerContract is absent', () => {
   const [peer] = parsePersistedPeers(
     {

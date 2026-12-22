@@ -3223,8 +3223,10 @@ export class BuyerProxy {
     const merged: PeerInfo[] = incoming.map((peer) => {
       const prev = prevById.get(peer.peerId)
       if (!prev) return peer
-      const metadata = peer.metadata || prev.metadata
-        ? { ...(prev.metadata ?? {}), ...(peer.metadata ?? {}) } as PeerMetadata
+      // A late, older announcement (a slow identity check reports the peer it started with) changes no metadata.
+      const announced = peer.metadata && prev.metadata && peer.metadata.timestamp < prev.metadata.timestamp ? undefined : peer.metadata
+      const metadata = announced || prev.metadata
+        ? { ...(prev.metadata ?? {}), ...(announced ?? {}) } as PeerMetadata
         : undefined
       const mergedPeer: PeerInfo = {
         ...prev,
@@ -3240,7 +3242,7 @@ export class BuyerProxy {
       // Fresh observations are authoritative for discoveryAddress so a retired fallback endpoint is cleared.
       if (peer.discoveryAddress === undefined) delete mergedPeer.discoveryAddress
       // A new announcement without a seller contract retires the old one: payments must not go through it.
-      if (peer.metadata && !peer.metadata.sellerContract) delete mergedPeer.metadata?.sellerContract
+      if (announced && !announced.sellerContract) delete mergedPeer.metadata?.sellerContract
       if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) {
         mergedPeer.lastReachedAt = prev.lastReachedAt
       }
