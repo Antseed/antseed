@@ -2,12 +2,11 @@ import type { Command } from 'commander'
 import chalk from 'chalk'
 import Table from 'cli-table3'
 import { createConsoleAuth } from '../../../gateway/auth/index.js'
-import { consoleBaseUrl } from '../../../gateway/console.js'
+import { consoleBaseUrl, type ConsoleLocation } from '../../../gateway/console.js'
 import { formatUsdc } from '../../../gateway/money.js'
 import { resolvePolicy } from '../../../gateway/policy-resolver.js'
 import {
   DEFAULT_INVITE_HOURS,
-  MAX_INVITE_HOURS,
   ORG_ROLES,
   cancelInvite,
   disableMember,
@@ -21,7 +20,7 @@ import {
   type CredentialStore,
   type UpdateMemberInput,
 } from '../../../gateway/services/members.js'
-import { DEFAULT_WORKSPACE_ID, type GatewayStore, type MemberRecord, type OrgRole, type WorkspaceRole } from '../../../gateway/store.js'
+import { DEFAULT_WORKSPACE_ID, type GatewayStore, type InviteRecord, type MemberRecord, type OrgRole, type WorkspaceRole } from '../../../gateway/store.js'
 import { parsePositiveInteger } from '../parse-positive-integer.js'
 import { addConsoleLocationOptions, resolveConsoleLocation, type ConsoleLocationOptions } from './console-link.js'
 import { printResolved } from './key.js'
@@ -70,6 +69,19 @@ function memberJson(store: GatewayStore, credentials: CredentialStore, member: M
   }
 }
 
+/** Prints a new invite's single-use link, as JSON or with `headline`. */
+function printInviteLink({ invite, token }: { invite: InviteRecord; token: string }, location: ConsoleLocation, json: boolean, headline: string): void {
+  const url = `${consoleBaseUrl(location)}/console/invite#${token}`
+  if (json) {
+    const { id, memberId, label, email, orgRole, workspaces } = invite
+    printJson({ id, memberId, label, email, orgRole, workspaces, url, expiresAt: isoOrNull(invite.expiresAt) })
+    return
+  }
+  console.log(chalk.green(`${headline} (member ${invite.memberId}).`))
+  console.log(`${chalk.bold('Invite link:')} ${url}`)
+  console.log(chalk.dim(`Single use; expires ${new Date(invite.expiresAt).toISOString()}. Send it to them privately.`))
+}
+
 function statusLabel(status: MemberRecord['status']): string {
   if (status === 'active') return chalk.green('active')
   if (status === 'invited') return chalk.yellow('invited')
@@ -102,21 +114,12 @@ export function registerGatewayMemberCommands(gateway: Command): void {
       const email = options.email?.trim().toLowerCase() || null
       if (email && !/^[^\s@]+@[^\s@]+$/.test(email)) throw new Error(`"${options.email}" is not an email address.`)
       if (email && store.findMemberByEmail(email)) throw new Error(`A member with email ${email} already exists.`)
-      const hours = options.expiresInHours ?? DEFAULT_INVITE_HOURS
-      if (hours > MAX_INVITE_HOURS) throw new Error(`--expires-in-hours can be at most ${MAX_INVITE_HOURS}.`)
       const grants = (options.workspace ?? []).map((spec) => parseWorkspaceGrant(store, spec))
       // Org owners and admins see every workspace; a plain member needs one.
       const workspaces = grants.length > 0 || orgRole !== 'member' ? grants : [{ workspaceId: DEFAULT_WORKSPACE_ID, role: 'member' as const }]
       const location = resolveConsoleLocation(store, options)
-      const { invite, token } = inviteMember(ctx, actor, { label, email, orgRole, workspaces, expiresInHours: hours, createdBy: null })
-      const url = `${consoleBaseUrl(location)}/console/invite#${token}`
-      if (options.json) {
-        printJson({ id: invite.id, memberId: invite.memberId, label, email, orgRole, workspaces, url, expiresAt: isoOrNull(invite.expiresAt) })
-        return
-      }
-      console.log(chalk.green(`Invited ${label} as ${orgRole} (member ${invite.memberId}).`))
-      console.log(`${chalk.bold('Invite link:')} ${url}`)
-      console.log(chalk.dim(`Single use; expires ${new Date(invite.expiresAt).toISOString()}. Send it to them privately.`))
+      const created = inviteMember(ctx, actor, { label, email, orgRole, workspaces, expiresInHours: options.expiresInHours, createdBy: null })
+      printInviteLink(created, location, options.json, `Invited ${label} as ${orgRole}`)
     }))
 
   member.command('invites')
@@ -158,15 +161,8 @@ export function registerGatewayMemberCommands(gateway: Command): void {
     .action((idOrEmail: string, options: ConsoleLocationOptions & { expiresInHours?: number; json: boolean }, cmd: Command) => withGateway(cmd, ({ store, ctx, actor }) => {
       const target = requireMember(store, idOrEmail)
       const location = resolveConsoleLocation(store, options)
-      const { invite, token } = resendInvite(ctx, actor, target.id, { expiresInHours: options.expiresInHours, createdBy: null }, credentialStore(store))
-      const url = `${consoleBaseUrl(location)}/console/invite#${token}`
-      if (options.json) {
-        printJson({ id: invite.id, memberId: invite.memberId, label: invite.label, email: invite.email, orgRole: invite.orgRole, url, expiresAt: isoOrNull(invite.expiresAt) })
-        return
-      }
-      console.log(chalk.green(`New invite for ${invite.label} (member ${invite.memberId}).`))
-      console.log(`${chalk.bold('Invite link:')} ${url}`)
-      console.log(chalk.dim(`Single use; expires ${new Date(invite.expiresAt).toISOString()}. Send it to them privately.`))
+      const created = resendInvite(ctx, actor, target.id, { expiresInHours: options.expiresInHours, createdBy: null }, credentialStore(store))
+      printInviteLink(created, location, options.json, `New invite for ${created.invite.label}`)
     }))
 
   member.command('remove')

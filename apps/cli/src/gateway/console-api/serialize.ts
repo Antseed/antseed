@@ -139,7 +139,7 @@ export function memberDto(deps: ConsoleDeps, member: MemberRecord): Member {
     routingPolicy: member.routingPolicy,
     maxKeys: member.maxKeys,
     createdAt: member.createdAt,
-    neverJoined: memberNeverJoined(deps, member.id, { credentialsFor: () => credentials }),
+    neverJoined: memberNeverJoined(member, credentials),
   }
 }
 

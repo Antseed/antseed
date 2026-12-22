@@ -16,7 +16,7 @@ import { useConsoleMutation } from '../lib/mutations'
 import { isOrgAdmin, ROLE_LABELS } from '../lib/nav'
 import { describePolicy } from '../lib/policy'
 import { qk, useInvites, useMembers, useWorkspaceMembers } from '../lib/queries'
-import { duplicateInviteWarnings, isNeverJoined } from '../lib/members'
+import { duplicateInviteWarnings, memberActions } from '../lib/members'
 
 /** Everything a member, invite or workspace-membership change can affect. */
 const MEMBER_GROUPS = [qk.group('members'), qk.group('workspaces'), qk.group('keys')]
@@ -157,8 +157,7 @@ function MemberForm({ member, onDone, onInvite }: { member: Member; onDone: () =
   })
   const self = member.id === me.member.id
   const disabled = member.status === 'disabled'
-  // Someone who never joined gets a new invite or is removed, never enabled.
-  const neverJoined = isNeverJoined(member)
+  const actions = memberActions(member)
   // Only an owner may change an owner (profile, status, sign-in methods).
   const canManage = orgAdmin && (member.orgRole !== 'owner' || me.member.orgRole === 'owner')
   // Your own last sign-in method cannot be removed (409 last_credential).
@@ -204,17 +203,20 @@ function MemberForm({ member, onDone, onInvite }: { member: Member; onDone: () =
       {save.error ? <ErrorAlert error={save.error} title="Could not save" /> : null}
       {resend.error ? <ErrorAlert error={resend.error} title="Could not create a new invite" /> : null}
       <div className="gc-actions gc-actions--split">
-        {canManage && !self && neverJoined ? (
+        {canManage && !self ? (
           <div className="gc-actions">
-            <Button variant="danger" size="sm" onClick={() => setDeleting(true)}>Remove</Button>
-            <Button variant="outline" size="sm" disabled={resend.isPending} onClick={() => resend.mutate()}>
-              {resend.isPending ? 'Creating…' : 'Resend invite'}
-            </Button>
+            {actions.includes('remove') && <Button variant="danger" size="sm" onClick={() => setDeleting(true)}>Remove</Button>}
+            {(actions.includes('disable') || actions.includes('enable')) && (
+              <Button variant={disabled ? 'outline' : 'danger'} size="sm" onClick={() => setToggling(true)}>
+                {disabled ? 'Enable member' : 'Disable member'}
+              </Button>
+            )}
+            {actions.includes('resend') && (
+              <Button variant="outline" size="sm" disabled={resend.isPending} onClick={() => resend.mutate()}>
+                {resend.isPending ? 'Creating…' : 'Resend invite'}
+              </Button>
+            )}
           </div>
-        ) : canManage && !self ? (
-          <Button variant={disabled ? 'outline' : 'danger'} size="sm" onClick={() => setToggling(true)}>
-            {disabled ? 'Enable member' : 'Disable member'}
-          </Button>
         ) : <span />}
         <div className="gc-actions">
           <Button variant="ghost" onClick={onDone}>Cancel</Button>
@@ -226,7 +228,9 @@ function MemberForm({ member, onDone, onInvite }: { member: Member; onDone: () =
         title={disabled ? 'Enable this member?' : 'Disable this member?'}
         tone={disabled ? 'primary' : 'danger'}
         confirmLabel={disabled ? 'Enable' : 'Disable'}
-        body={disabled ? `${member.label} can sign in again. Their revoked keys stay revoked.` : `${member.label} is signed out and all of their keys are revoked.`} />
+        body={disabled ? `${member.label} can sign in again. Their revoked keys stay revoked.`
+          : member.status === 'invited' ? `${member.label}'s invite link stops working. Their settings stay, and a new invite brings them back.`
+          : `${member.label} is signed out and all of their keys are revoked.`} />
       <ConfirmDialog isOpen={deleting} busy={remove.isPending} error={remove.error} onClose={() => setDeleting(false)} onConfirm={() => remove.mutate()}
         title="Remove this member?" tone="danger" confirmLabel="Remove"
         body={`${member.label} never joined. Their invite links stop working${member.email ? ` and ${member.email} can be invited again` : ''}.`} />

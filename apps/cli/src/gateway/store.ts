@@ -146,6 +146,11 @@ export interface MemberRecord {
   joinedAt: number | null
 }
 
+/** Not active and never joined, by the store's record alone; the console also requires that they have no sign-in method. */
+export function memberHasNotJoined(member: Pick<MemberRecord, 'status' | 'joinedAt'>): boolean {
+  return member.status !== 'active' && member.joinedAt === null
+}
+
 export interface InviteRecord {
   id: string
   memberId: string
@@ -977,14 +982,15 @@ export class GatewayStore {
     })()
   }
 
-  /** True when the member is not active and never joined; console auth also checks their sign-in methods. */
+  /** True when the member is not active and never joined (`memberHasNotJoined`); console auth also checks their sign-in methods. */
   memberNeverJoined(memberId: string): boolean {
-    return this._stmt("SELECT 1 FROM members WHERE id = ? AND status != 'active' AND joined_at IS NULL").get(memberId) !== undefined
+    const member = this.getMember(memberId)
+    return member !== null && memberHasNotJoined(member)
   }
 
-  /** Records that a member joined, if not already (a sign-in method was added). */
-  markMemberJoined(memberId: string): void {
-    this._stmt('UPDATE members SET joined_at = ? WHERE id = ? AND joined_at IS NULL').run(this._now(), memberId)
+  /** Records that a member joined at `at` (default now), if not already: they used an invite or added a sign-in method. */
+  markMemberJoined(memberId: string, at = this._now()): void {
+    this._stmt('UPDATE members SET joined_at = ? WHERE id = ? AND joined_at IS NULL').run(at, memberId)
   }
 
   /** True when any key, request or ledger entry names the member, so deleting them would orphan history. */
@@ -1067,7 +1073,7 @@ export class GatewayStore {
       const found = this.peekInvite(tokenHash, now)
       if (!found) return null
       this._stmt('UPDATE invites SET used_at = ? WHERE id = ?').run(now, found.invite.id)
-      this._stmt('UPDATE members SET joined_at = COALESCE(joined_at, ?) WHERE id = ?').run(now, found.member.id)
+      this.markMemberJoined(found.member.id, now)
       return this.setMemberStatus(found.member.id, 'active')
     })()
   }

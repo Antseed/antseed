@@ -110,7 +110,11 @@ export interface Member {
   /** How many keys this member may create on their own; null means no limit. */
   maxKeys: number | null
   createdAt: number
-  /** True for someone invited who never joined (invited, or disabled before joining): they can get a new invite or be removed. Older gateways omit it. */
+  /**
+   * True for someone invited who never joined (invited, or disabled before joining): they can get a new
+   * invite, and can be removed unless a key, request or ledger entry names them (409 member_has_history).
+   * Older gateways omit it.
+   */
   neverJoined?: boolean
 }
 

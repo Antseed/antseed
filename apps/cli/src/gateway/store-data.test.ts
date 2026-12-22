@@ -285,7 +285,7 @@ test('a report by end user keeps the largest users and folds the rest into one r
   }
 })
 
-test('upgrading records when existing members joined: used invites and the first owner did, invitees did not', () => {
+test('upgrading records when existing members joined: used invites, audited sign-ins and the first owner did, invitees did not', () => {
   const { dir, cleanup } = tempDir()
   try {
     mkdirSync(join(dir, 'gateway'), { recursive: true })
@@ -302,6 +302,13 @@ test('upgrading records when existing members joined: used invites and the first
     // Disabled before joining, its invite since revoked: only the audit log says an invite made it.
     member.run('mem_revoked', 'Revoked', 'member', 'disabled', 4)
     db.prepare("INSERT INTO audit_log (id, at, actor_kind, action, target_kind, target_id) VALUES ('aud_1', 4, 'cli', 'invite.create', 'member', 'mem_revoked')").run()
+    // Enabled before joining, signed in with a recovery link, then lost every sign-in method and was disabled:
+    // the invite is still unused, but the audit log shows they signed in.
+    member.run('mem_recovered', 'Recovered', 'member', 'disabled', 5)
+    invite.run('inv_unused', 'h3', 'mem_recovered', null)
+    db.prepare("INSERT INTO audit_log (id, at, actor_kind, action, target_kind, target_id) VALUES ('aud_2', 5, 'cli', 'invite.create', 'member', 'mem_recovered')").run()
+    db.prepare("INSERT INTO audit_log (id, at, actor_kind, actor_id, action, target_kind, target_id) VALUES ('aud_3', 30, 'member', 'mem_recovered', 'auth.credential_add', 'member', 'mem_recovered')").run()
+    db.prepare("INSERT INTO audit_log (id, at, actor_kind, actor_id, action, target_kind, target_id) VALUES ('aud_4', 31, 'member', 'mem_recovered', 'auth.sign_in', NULL, NULL)").run()
     db.close()
     const store = new GatewayStore(dir)
     try {
@@ -309,8 +316,10 @@ test('upgrading records when existing members joined: used invites and the first
       assert.equal(store.getMember('mem_joined')!.joinedAt, 40)
       assert.equal(store.getMember('mem_pending')!.joinedAt, null)
       assert.equal(store.getMember('mem_revoked')!.joinedAt, null)
+      assert.equal(store.getMember('mem_recovered')!.joinedAt, 30, 'their first sign-in method, from the audit log')
       assert.equal(store.memberNeverJoined('mem_owner'), false)
       assert.equal(store.memberNeverJoined('mem_revoked'), true)
+      assert.equal(store.memberNeverJoined('mem_recovered'), false)
     } finally {
       store.close()
     }

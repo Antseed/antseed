@@ -1,12 +1,11 @@
 import {
-  DEFAULT_INVITE_HOURS,
-  MAX_INVITE_HOURS,
   ORG_ROLES,
   WORKSPACE_ROLES,
   cancelInvite,
   disableMember,
   enableMember,
   inviteMember,
+  parseInviteHours,
   removeUnjoinedMember,
   requireMemberRecord,
   requireOpenInvite,
@@ -101,8 +100,7 @@ export function registerOrgRoutes(router: ConsoleRouter, deps: ConsoleDeps): voi
       if (!store.getWorkspace(workspaceId)) throw notFound(`Workspace ${workspaceId}`)
       return { workspaceId, role }
     })
-    const hours = input['expiresInHours'] ?? DEFAULT_INVITE_HOURS
-    if (typeof hours !== 'number' || !(hours > 0) || hours > MAX_INVITE_HOURS) throw badRequest(`expiresInHours must be between 1 and ${MAX_INVITE_HOURS}`)
+    const hours = parseInviteHours(input['expiresInHours'])
 
     if (isOrgAdmin(store, principal)) {
       if (orgRole === 'owner' && !callerIsOwner(deps, principal)) throw new ConsoleError(403, 'forbidden', 'Only an owner can invite an owner')
@@ -180,7 +178,7 @@ export function registerOrgRoutes(router: ConsoleRouter, deps: ConsoleDeps): voi
     assertMayManage(deps, principal, target)
     const input = asObject(body)
     const { invite, token } = resendInvite(deps, requestActor(deps, request), target.id, {
-      expiresInHours: input['expiresInHours'] as number | undefined,
+      expiresInHours: parseInviteHours(input['expiresInHours']),
       createdBy: principal?.kind === 'member' ? principal.memberId : null,
     }, memberCredentials(deps))
     return respond(201, inviteDto(invite, consoleUrl(deps, headers.host, `/invite#${token}`)))

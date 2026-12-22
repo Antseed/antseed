@@ -584,22 +584,35 @@ function requireNeverJoined(id: string): Member {
   return target
 }
 
+/**
+ * Stores an invite for `member`, replacing their open ones like the gateway, and
+ * returns it as the API does: with a link, without the mock-only memberId and createdBy.
+ */
+function issueInvite(member: Member, createdBy: string, hours: number = 72) {
+  const invite = { id: newId('inv'), label: member.label, email: member.email, orgRole: member.orgRole, expiresAt: Date.now() + hours * 3600_000, createdAt: Date.now() }
+  db.invites = [...db.invites.filter((entry) => entry.memberId !== member.id), { ...invite, memberId: member.id, createdBy }]
+  return { ...invite, url: `${window.location.origin}/console/invite#${secret('inv_')}` }
+}
+
 function resendInvite(id: string) {
   const target = requireNeverJoined(id)
   target.status = 'invited'
-  const invite = { id: newId('inv'), label: target.label, email: target.email, orgRole: target.orgRole, expiresAt: Date.now() + 72 * 3600_000, createdAt: Date.now() }
-  // Like the gateway: the new invite replaces the member's open ones.
-  db.invites = [...db.invites.filter((entry) => entry.memberId !== target.id), { ...invite, memberId: target.id, createdBy: currentMember().id }]
+  const invite = issueInvite(target, currentMember().id)
   audit('invite.resend', { kind: 'member', id: target.id, label: target.label })
-  return { ...invite, url: `${window.location.origin}/console/invite#${secret('inv_')}` }
+  return invite
+}
+
+/** Deletes a member with their invites and workspace places. */
+function dropMember(id: string): void {
+  db.members = db.members.filter((m) => m.id !== id)
+  db.invites = db.invites.filter((entry) => entry.memberId !== id)
+  for (const roles of Object.values(db.workspaceMembers)) delete roles[id]
 }
 
 function removeMember(id: string): null {
   const target = requireNeverJoined(id)
   if (db.keys.some((k) => k.ownerMemberId === target.id)) throw new MockError(409, 'member_has_history', `Keys or requests belong to ${target.label}; disable them instead`)
-  db.members = db.members.filter((m) => m.id !== target.id)
-  db.invites = db.invites.filter((entry) => entry.memberId !== target.id)
-  for (const roles of Object.values(db.workspaceMembers)) delete roles[target.id]
+  dropMember(target.id)
   audit('member.delete', { kind: 'member', id: target.id, label: target.label })
   return null
 }
@@ -617,11 +630,16 @@ function createInvite(body: any) {
   if (body.email && db.members.some((member) => member.email?.toLowerCase() === String(body.email).toLowerCase())) {
     throw new MockError(409, 'member_exists', 'A member with this email already exists')
   }
-  const invite = { id: newId('inv'), label: body.label, email: body.email ?? null, orgRole: body.orgRole, expiresAt: Date.now() + (body.expiresInHours ?? 72) * 3600_000, createdAt: Date.now(), createdBy: caller.id }
-  db.invites.push(invite)
-  audit('invite.create', { kind: 'invite', id: invite.id, label: invite.label })
-  const { createdBy: _createdBy, ...dto } = invite
-  return { ...dto, url: `${window.location.origin}/console/invite#${secret('inv_')}` }
+  // Like the gateway: the invite creates a pending member, already in their workspaces.
+  const member: Member = {
+    id: newId('mem'), label: body.label, email: body.email ?? null, orgRole: body.orgRole, status: 'invited', credentials: [],
+    limits: { daily: null, weekly: null, monthly: null, total: null }, routingPolicy: null, maxKeys: null, createdAt: Date.now(), neverJoined: true,
+  }
+  db.members.push(member)
+  for (const entry of workspaces) (db.workspaceMembers[entry.workspaceId] ??= {})[member.id] = entry.role
+  const invite = issueInvite(member, caller.id, body.expiresInHours)
+  audit('invite.create', { kind: 'member', id: member.id, label: member.label })
+  return invite
 }
 
 function createKey(body: any) {
@@ -852,6 +870,9 @@ const routes: Array<[string, string, Handler]> = [
     if (!invite) throw notFound('Invite')
     if (!isOrgAdmin(caller) && invite.createdBy !== caller.id) throw forbidden()
     db.invites = db.invites.filter((x) => x.id !== params['id'])
+    // Like the gateway: the pending member the invite created goes too, unless keys name them.
+    const member = db.members.find((m) => m.id === invite.memberId)
+    if (member?.status === 'invited' && isNeverJoined(member) && !db.keys.some((k) => k.ownerMemberId === member.id)) dropMember(member.id)
   }],
 
   ['GET', '/workspaces', () => { const member = currentMember(); return db.workspaces.filter((ws) => workspaceRole(member, ws.id)).map(withCounts) }],

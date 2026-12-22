@@ -22,3 +22,16 @@ export function duplicateInviteWarnings(input: { label: string; email: string },
 export function isNeverJoined(member: Pick<Member, 'status' | 'neverJoined'>): boolean {
   return member.neverJoined ?? member.status === 'invited'
 }
+
+export type MemberAction = 'remove' | 'resend' | 'disable' | 'enable'
+
+/**
+ * Status actions an admin may take on another member. Someone who never joined
+ * can be removed or sent a new invite, and while their invite is open also
+ * disabled (which keeps their settings and stops the link). Once disabled
+ * before joining, a new invite brings them back, never Enable.
+ */
+export function memberActions(member: Pick<Member, 'status' | 'neverJoined'>): MemberAction[] {
+  if (isNeverJoined(member)) return member.status === 'invited' ? ['remove', 'resend', 'disable'] : ['remove', 'resend']
+  return [member.status === 'disabled' ? 'enable' : 'disable']
+}
