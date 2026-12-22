@@ -17,3 +17,8 @@ export function duplicateInviteWarnings(input: { label: string; email: string },
   }
   return [...new Set(out)]
 }
+
+/** Invited and never joined (also when disabled before joining). Older gateways send no flag, so 'invited' alone counts. */
+export function isNeverJoined(member: Pick<Member, 'status' | 'neverJoined'>): boolean {
+  return member.neverJoined ?? member.status === 'invited'
+}

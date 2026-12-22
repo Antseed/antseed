@@ -967,6 +967,61 @@ export class GatewayStore {
     })()
   }
 
+  /**
+   * True when the member is not active and never used an invite: invited, or
+   * disabled before joining, also after their invite was revoked or expired.
+   * Sign-in methods live in the auth store, so callers check those too.
+   */
+  memberNeverJoined(memberId: string): boolean {
+    return this._stmt(`
+      SELECT 1 FROM members m WHERE m.id = ? AND m.status != 'active'
+        AND NOT EXISTS (SELECT 1 FROM invites i WHERE i.member_id = m.id AND i.used_at IS NOT NULL)
+    `).get(memberId) !== undefined
+  }
+
+  /** True when any key, request or ledger entry names the member, so deleting them would orphan history. */
+  memberHasHistory(memberId: string): boolean {
+    return this._stmt(`
+      SELECT 1 WHERE EXISTS (SELECT 1 FROM api_keys WHERE owner_member_id = ?)
+        OR EXISTS (SELECT 1 FROM gateway_requests WHERE member_id = ?)
+        OR EXISTS (SELECT 1 FROM ledger_entries WHERE member_id = ?)
+    `).get(memberId, memberId, memberId) !== undefined
+  }
+
+  /** Deletes a member who never joined, with their invites and workspace places. False when they joined or are unknown. */
+  deleteUnjoinedMember(memberId: string): boolean {
+    return this._db.transaction(() => {
+      if (!this.getMember(memberId) || !this.memberNeverJoined(memberId)) return false
+      this._stmt('DELETE FROM invites WHERE member_id = ?').run(memberId)
+      this._stmt('DELETE FROM console_recovery_tokens WHERE member_id = ?').run(memberId)
+      this._stmt('DELETE FROM workspace_members WHERE member_id = ?').run(memberId)
+      this._stmt('DELETE FROM members WHERE id = ?').run(memberId)
+      return true
+    })()
+  }
+
+  /**
+   * A new invite link for a member who never joined: their open invites are
+   * replaced and their status goes back to 'invited'. Null when they joined.
+   */
+  reissueInvite(memberId: string, input: { expiresAt: number; createdBy: string | null }): { invite: InviteRecord; token: string } | null {
+    const token = randomBytes(32).toString('base64url')
+    const invite = this._db.transaction(() => {
+      const member = this.getMember(memberId)
+      if (!member || !this.memberNeverJoined(memberId)) return null
+      const workspaces = [...this.memberWorkspaceRoles(memberId)].map(([workspaceId, role]) => ({ workspaceId, role }))
+      this._stmt('DELETE FROM invites WHERE member_id = ? AND used_at IS NULL').run(memberId)
+      this.setMemberStatus(memberId, 'invited')
+      const id = newId('inv')
+      this._stmt(`
+        INSERT INTO invites (id, token_hash, member_id, label, email, org_role, workspace_roles, created_by, expires_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, hashApiKey(token), member.id, member.label, member.email, member.orgRole, JSON.stringify(workspaces), input.createdBy, input.expiresAt, this._now())
+      return this.getInvite(id)!
+    })()
+    return invite ? { invite, token } : null
+  }
+
   /** The invite behind a token hash while it is usable, without consuming it. */
   peekInvite(tokenHash: string, now: number): { invite: InviteRecord; member: MemberRecord } | null {
     const row = this._stmt('SELECT * FROM invites WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?').get(tokenHash, now) as InviteRow | undefined

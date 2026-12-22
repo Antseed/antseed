@@ -7,9 +7,12 @@ import {
   disableMember,
   enableMember,
   inviteMember,
+  removeUnjoinedMember,
   requireMemberRecord,
   requireOpenInvite,
+  resendInvite,
   updateMember,
+  type MemberCredentials,
 } from '../../services/members.js'
 import type { MemberRecord } from '../../store.js'
 import { activeMember, isOrgAdmin, requestActor, requireOrgAdmin, workspaceRole } from '../access.js'
@@ -30,6 +33,10 @@ import {
 } from '../serialize.js'
 import type { Invite, OrgRole, WorkspaceRole } from '../types.js'
 import { registerAuditRoutes } from './audit.js'
+
+function memberCredentials(deps: ConsoleDeps): MemberCredentials | undefined {
+  return deps.memberCredentials ? { credentialsFor: deps.memberCredentials } : undefined
+}
 
 function callerIsOwner(deps: ConsoleDeps, p: Principal | null): boolean {
   return p?.kind === 'member' && deps.store.getMember(p.memberId)?.orgRole === 'owner'
@@ -167,11 +174,34 @@ export function registerOrgRoutes(router: ConsoleRouter, deps: ConsoleDeps): voi
     return memberDto(deps, updated)
   })
 
+  router.add('POST', '/members/:id/invite', async (request) => {
+    const { principal, params, body, headers } = request
+    const target = requireMemberRecord(deps, params['id']!)
+    assertMayManage(deps, principal, target)
+    const input = asObject(body)
+    const hours = input['expiresInHours'] ?? DEFAULT_INVITE_HOURS
+    if (typeof hours !== 'number') throw badRequest(`expiresInHours must be between 1 and ${MAX_INVITE_HOURS}`)
+    const { invite, token } = resendInvite(deps, requestActor(deps, request), target.id, {
+      expiresInHours: hours,
+      createdBy: principal?.kind === 'member' ? principal.memberId : null,
+    }, memberCredentials(deps))
+    return respond(201, inviteDto(invite, consoleUrl(deps, headers.host, `/invite#${token}`)))
+  })
+
+  router.add('DELETE', '/members/:id', async (request) => {
+    const { principal, params } = request
+    const target = requireMemberRecord(deps, params['id']!)
+    assertMayManage(deps, principal, target)
+    if (principal?.kind === 'member' && principal.memberId === target.id) throw new ConsoleError(409, 'cannot_remove_self', 'You cannot remove yourself')
+    removeUnjoinedMember(deps, requestActor(deps, request), target.id, memberCredentials(deps))
+    return respond(204)
+  })
+
   router.add('POST', '/members/:id/enable', async (request) => {
     const { principal, params } = request
     const target = requireMemberRecord(deps, params['id']!)
     assertMayManage(deps, principal, target)
-    const updated = enableMember(deps, requestActor(deps, request), target.id)
+    const updated = enableMember(deps, requestActor(deps, request), target.id, memberCredentials(deps))
     return memberDto(deps, updated)
   })
 }

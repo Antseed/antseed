@@ -75,6 +75,65 @@ export function cancelInvite(ctx: ServiceContext, actor: Actor, id: string): Inv
   return invite
 }
 
+/**
+ * Invited and never joined: not active, no used invite and no sign-in
+ * method. A disabled member whose invite was revoked or expired counts too.
+ */
+export function memberNeverJoined(ctx: Pick<ServiceContext, 'store'>, memberId: string, credentials?: MemberCredentials): boolean {
+  return ctx.store.memberNeverJoined(memberId) && (credentials?.credentialsFor(memberId).length ?? 0) === 0
+}
+
+/** Reads a member's sign-in methods; absent where auth is not wired (the methods are then unknown, so none). */
+export type MemberCredentials = Pick<CredentialStore, 'credentialsFor'>
+
+function requireNeverJoined(ctx: Pick<ServiceContext, 'store'>, member: MemberRecord, credentials?: MemberCredentials): void {
+  if (!memberNeverJoined(ctx, member.id, credentials)) {
+    throw new ConsoleError(409, 'member_joined', `${member.label} has joined the console; disable them instead`)
+  }
+}
+
+/**
+ * A new invite link for a member who never joined (invited or disabled),
+ * replacing their open invites. Their workspaces and role carry over.
+ */
+export function resendInvite(
+  ctx: ServiceContext,
+  actor: Actor,
+  memberId: string,
+  input: { expiresInHours?: number; createdBy: string | null },
+  credentials?: MemberCredentials,
+): { invite: InviteRecord; token: string } {
+  const target = requireMemberRecord(ctx, memberId)
+  requireNeverJoined(ctx, target, credentials)
+  const hours = input.expiresInHours ?? DEFAULT_INVITE_HOURS
+  if (typeof hours !== 'number' || !(hours > 0) || hours > MAX_INVITE_HOURS) throw badRequest(`expiresInHours must be between 1 and ${MAX_INVITE_HOURS}`)
+  const result = ctx.store.reissueInvite(target.id, { expiresAt: ctx.now() + hours * HOUR_MS, createdBy: input.createdBy })
+  if (!result) throw new ConsoleError(409, 'member_joined', `${target.label} has joined the console; disable them instead`)
+  ctx.log(`console: invite ${result.invite.id} re-sent to member ${target.id}`)
+  recordAudit(ctx, actor, 'invite.resend', { kind: 'member', id: target.id, label: target.label }, {
+    inviteId: result.invite.id, expiresAt: result.invite.expiresAt,
+  })
+  return result
+}
+
+/**
+ * Deletes a member who never joined, with their invites, so their email can
+ * be invited again. Anyone who joined, or whom a key or request names, can
+ * only be disabled: their history stays attributed.
+ */
+export function removeUnjoinedMember(ctx: ServiceContext, actor: Actor, memberId: string, credentials?: MemberCredentials): MemberRecord {
+  const { store } = ctx
+  const target = requireMemberRecord(ctx, memberId)
+  requireNeverJoined(ctx, target, credentials)
+  if (store.memberHasHistory(target.id)) {
+    throw new ConsoleError(409, 'member_has_history', `Keys or requests belong to ${target.label}; disable them instead`)
+  }
+  if (!store.deleteUnjoinedMember(target.id)) throw new ConsoleError(409, 'member_joined', `${target.label} has joined the console; disable them instead`)
+  ctx.log(`console: member ${target.id} removed (never joined)`)
+  recordAudit(ctx, actor, 'member.delete', { kind: 'member', id: target.id, label: target.label }, { email: target.email })
+  return target
+}
+
 export interface UpdateMemberInput extends PolicyConfirmations {
   label?: string
   email?: string | null
@@ -145,9 +204,11 @@ export function disableMember(ctx: ServiceContext, actor: Actor, id: string): { 
 }
 
 /** Re-enables a disabled member; their revoked keys stay revoked. */
-export function enableMember(ctx: ServiceContext, actor: Actor, id: string): MemberRecord {
+export function enableMember(ctx: ServiceContext, actor: Actor, id: string, credentials?: MemberCredentials): MemberRecord {
   const target = requireMemberRecord(ctx, id)
-  if (target.status === 'invited') throw new ConsoleError(409, 'invite_pending', 'This member has not accepted their invite yet')
+  if (target.status === 'invited' || memberNeverJoined(ctx, target.id, credentials)) {
+    throw new ConsoleError(409, 'invite_pending', 'This member has not accepted their invite yet; send them a new invite instead')
+  }
   const member = ctx.store.setMemberStatus(target.id, 'active')
   recordAudit(ctx, actor, 'member.enable', { kind: 'member', id: target.id, label: target.label })
   return member

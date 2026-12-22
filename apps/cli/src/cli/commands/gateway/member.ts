@@ -13,8 +13,11 @@ import {
   disableMember,
   enableMember,
   inviteMember,
+  memberNeverJoined,
   removeCredential,
+  removeUnjoinedMember,
   requireOpenInvite,
+  resendInvite,
   updateMember,
   type CredentialStore,
   type UpdateMemberInput,
@@ -144,6 +147,36 @@ export function registerGatewayMemberCommands(gateway: Command): void {
       requireOpenInvite(ctx, id)
       const invite = cancelInvite(ctx, actor, id)
       console.log(`Cancelled the invite for ${invite.label} (${invite.id}).`)
+    }))
+
+  addConsoleLocationOptions(
+    member.command('reinvite')
+      .description('Send a new invite link to someone who never joined (invited or disabled); their old links stop working')
+      .argument('<member>', 'member id or email')
+      .option('--expires-in-hours <hours>', `how long the link works (default: ${DEFAULT_INVITE_HOURS})`, parsePositiveInteger),
+  )
+    .option('--json', 'print machine-readable JSON', false)
+    .action((idOrEmail: string, options: ConsoleLocationOptions & { expiresInHours?: number; json: boolean }, cmd: Command) => withGateway(cmd, ({ store, ctx, actor }) => {
+      const target = requireMember(store, idOrEmail)
+      const location = resolveConsoleLocation(store, options)
+      const { invite, token } = resendInvite(ctx, actor, target.id, { expiresInHours: options.expiresInHours ?? DEFAULT_INVITE_HOURS, createdBy: null }, credentialStore(store))
+      const url = `${consoleBaseUrl(location)}/console/invite#${token}`
+      if (options.json) {
+        printJson({ id: invite.id, memberId: invite.memberId, label: invite.label, email: invite.email, orgRole: invite.orgRole, url, expiresAt: isoOrNull(invite.expiresAt) })
+        return
+      }
+      console.log(chalk.green(`New invite for ${invite.label} (member ${invite.memberId}).`))
+      console.log(`${chalk.bold('Invite link:')} ${url}`)
+      console.log(chalk.dim(`Single use; expires ${new Date(invite.expiresAt).toISOString()}. Send it to them privately.`))
+    }))
+
+  member.command('remove')
+    .description('Remove someone who never joined, with their invites, so their email can be invited again (anyone who joined can only be disabled)')
+    .argument('<member>', 'member id or email')
+    .action((idOrEmail: string, _options: unknown, cmd: Command) => withGateway(cmd, ({ store, ctx, actor }) => {
+      const target = requireMember(store, idOrEmail)
+      removeUnjoinedMember(ctx, actor, target.id, credentialStore(store))
+      console.log(`Removed ${target.label} (${target.id}).`)
     }))
 
   member.command('list')
@@ -292,8 +325,10 @@ export function registerGatewayMemberCommands(gateway: Command): void {
     .argument('<member>', 'member id or email')
     .action((idOrEmail: string, _options: unknown, cmd: Command) => withGateway(cmd, ({ store, ctx, actor }) => {
       const target = requireMember(store, idOrEmail)
-      if (target.status === 'invited') throw new Error('This member has not accepted their invite yet.')
-      enableMember(ctx, actor, target.id)
+      if (target.status === 'invited' || memberNeverJoined(ctx, target.id, credentialStore(store))) {
+        throw new Error('This member has not accepted their invite yet; send a new one with `antseed gateway member reinvite`.')
+      }
+      enableMember(ctx, actor, target.id, credentialStore(store))
       console.log(`Enabled ${target.label} (${target.id}).`)
     }))
 

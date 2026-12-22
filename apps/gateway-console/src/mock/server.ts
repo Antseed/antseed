@@ -568,11 +568,36 @@ function setMemberStatus(id: string, status: 'active' | 'disabled'): Member {
   const target = findMember(id)
   if (target.orgRole === 'owner' && caller.orgRole !== 'owner') throw forbidden('Only an owner can change an owner')
   if (status === 'disabled' && target.id === caller.id) throw new MockError(409, 'cannot_disable_self', 'You cannot disable yourself')
-  if (status === 'active' && target.status === 'invited') throw new MockError(409, 'invite_pending', 'This member has not accepted their invite yet')
+  if (status === 'active' && (target.status === 'invited' || target.neverJoined)) throw new MockError(409, 'invite_pending', 'This member has not accepted their invite yet')
   target.status = status
   if (status === 'disabled') db.keys.filter((k) => k.ownerMemberId === target.id).forEach((k) => { k.status = 'revoked' })
   audit(status === 'disabled' ? 'member.disable' : 'member.enable', { kind: 'member', id: target.id, label: target.label })
   return target
+}
+
+function requireNeverJoined(id: string): Member {
+  const caller = requireOrgAdmin()
+  const target = findMember(id)
+  if (target.orgRole === 'owner' && caller.orgRole !== 'owner') throw forbidden('Only an owner can change an owner')
+  if (!(target.neverJoined ?? target.status === 'invited')) throw new MockError(409, 'member_joined', `${target.label} has joined the console; disable them instead`)
+  return target
+}
+
+function resendInvite(id: string) {
+  const target = requireNeverJoined(id)
+  target.status = 'invited'
+  const invite = { id: newId('inv'), label: target.label, email: target.email, orgRole: target.orgRole, expiresAt: Date.now() + 72 * 3600_000, createdAt: Date.now() }
+  audit('invite.resend', { kind: 'member', id: target.id, label: target.label })
+  return { ...invite, url: `${window.location.origin}/console/invite#${secret('inv_')}` }
+}
+
+function removeMember(id: string): null {
+  const target = requireNeverJoined(id)
+  if (db.keys.some((k) => k.ownerMemberId === target.id)) throw new MockError(409, 'member_has_history', `Keys or requests belong to ${target.label}; disable them instead`)
+  db.members = db.members.filter((m) => m.id !== target.id)
+  for (const roles of Object.values(db.workspaceMembers)) delete roles[target.id]
+  audit('member.delete', { kind: 'member', id: target.id, label: target.label })
+  return null
 }
 
 function createInvite(body: any) {
@@ -797,6 +822,8 @@ const routes: Array<[string, string, Handler]> = [
   ['PATCH', '/members/:id', ({ params, body }) => patchMember(params['id']!, body)],
   ['POST', '/members/:id/disable', ({ params }) => setMemberStatus(params['id']!, 'disabled')],
   ['POST', '/members/:id/enable', ({ params }) => setMemberStatus(params['id']!, 'active')],
+  ['POST', '/members/:id/invite', ({ params }) => resendInvite(params['id']!)],
+  ['DELETE', '/members/:id', ({ params }) => removeMember(params['id']!)],
   ['DELETE', '/members/:id/credentials/:cred', ({ params }) => {
     const caller = currentMember()
     const m = findMember(params['id'])

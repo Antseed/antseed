@@ -120,6 +120,30 @@ test('setup, invites and members', () => {
     const second = store.createInvite({ label: 'Gone', email: null, orgRole: 'member', workspaces: [], expiresAt: 9_000, createdBy: null })
     assert.equal(store.deleteInvite(second.invite.id), true)
     assert.equal(store.getMember(second.invite.memberId), null)
+
+    // Who never joined: the first owner and a joined member did; a disabled invitee did not.
+    assert.equal(store.memberNeverJoined(owner.id), false)
+    assert.equal(store.memberNeverJoined(joined.id), false)
+    const third = store.createInvite({ label: 'Lee', email: 'lee@example.test', orgRole: 'member', workspaces: [{ workspaceId: DEFAULT_WORKSPACE_ID, role: 'admin' }], expiresAt: 9_000, createdBy: null })
+    store.setMemberStatus(third.invite.memberId, 'disabled')
+    assert.equal(store.memberNeverJoined(third.invite.memberId), true)
+    assert.equal(store.deleteInvite(third.invite.id), true)
+    assert.ok(store.getMember(third.invite.memberId), 'revoking the invite of a disabled invitee keeps them')
+
+    // A new invite for them: back to invited, same workspaces, a usable link.
+    assert.equal(store.reissueInvite(joined.id, { expiresAt: 9_000, createdBy: null }), null)
+    const again = store.reissueInvite(third.invite.memberId, { expiresAt: 9_000, createdBy: owner.id })!
+    assert.equal(again.invite.email, 'lee@example.test')
+    assert.deepEqual(again.invite.workspaces, [{ workspaceId: DEFAULT_WORKSPACE_ID, role: 'admin' }])
+    assert.equal(store.getMember(third.invite.memberId)!.status, 'invited')
+    assert.equal(store.peekInvite(hashApiKey(again.token), now)?.member.id, third.invite.memberId)
+
+    // Deleting frees the email; a joined member is never deleted.
+    assert.equal(store.memberHasHistory(third.invite.memberId), false)
+    assert.equal(store.deleteUnjoinedMember(joined.id), false)
+    assert.equal(store.deleteUnjoinedMember(third.invite.memberId), true)
+    assert.equal(store.findMemberByEmail('lee@example.test'), null)
+    assert.equal(store.peekInvite(hashApiKey(again.token), now), null)
   } finally {
     store.close()
     cleanup()

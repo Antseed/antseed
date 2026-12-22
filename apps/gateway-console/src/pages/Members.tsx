@@ -16,7 +16,7 @@ import { useConsoleMutation } from '../lib/mutations'
 import { isOrgAdmin, ROLE_LABELS } from '../lib/nav'
 import { describePolicy } from '../lib/policy'
 import { qk, useInvites, useMembers, useWorkspaceMembers } from '../lib/queries'
-import { duplicateInviteWarnings } from '../lib/members'
+import { duplicateInviteWarnings, isNeverJoined } from '../lib/members'
 
 /** Everything a member, invite or workspace-membership change can affect. */
 const MEMBER_GROUPS = [qk.group('members'), qk.group('workspaces'), qk.group('keys')]
@@ -106,7 +106,7 @@ function InviteForm({ onCreated, onCancel }: { onCreated: (invite: Invite) => vo
   )
 }
 
-function MemberForm({ member, onDone }: { member: Member; onDone: () => void }) {
+function MemberForm({ member, onDone, onInvite }: { member: Member; onDone: () => void; onInvite: (invite: Invite) => void }) {
   const { me, viewer } = useConsole()
   const orgAdmin = isOrgAdmin(viewer)
   const [label, setLabel] = useState(member.label)
@@ -117,6 +117,7 @@ function MemberForm({ member, onDone }: { member: Member; onDone: () => void }) 
   const policy = usePolicyDraft(member.routingPolicy)
   const [removing, setRemoving] = useState<Member['credentials'][number] | null>(null)
   const [toggling, setToggling] = useState(false)
+  const [deleting, setDeleting] = useState(false)
 
   const guard = usePolicySaveGuard()
   const save = useConsoleMutation({
@@ -138,6 +139,17 @@ function MemberForm({ member, onDone }: { member: Member; onDone: () => void }) 
     onSuccess: () => { setToggling(false); onDone() },
     invalidate: MEMBER_GROUPS,
   })
+  const resend = useConsoleMutation({
+    mutationFn: () => api.members.resendInvite(member.id),
+    onSuccess: (invite) => { onDone(); onInvite(invite) },
+    invalidate: INVITE_GROUPS,
+  })
+  const remove = useConsoleMutation({
+    mutationFn: () => api.members.remove(member.id),
+    onSuccess: () => { setDeleting(false); onDone() },
+    invalidate: INVITE_GROUPS,
+    toast: `${member.label} removed`,
+  })
   const removeCredential = useConsoleMutation({
     mutationFn: (credentialId: string) => api.members.removeCredential(member.id, credentialId),
     onSuccess: () => { setRemoving(null); onDone() },
@@ -145,6 +157,8 @@ function MemberForm({ member, onDone }: { member: Member; onDone: () => void }) 
   })
   const self = member.id === me.member.id
   const disabled = member.status === 'disabled'
+  // Someone who never joined gets a new invite or is removed, never enabled.
+  const neverJoined = isNeverJoined(member)
   // Only an owner may change an owner (profile, status, sign-in methods).
   const canManage = orgAdmin && (member.orgRole !== 'owner' || me.member.orgRole === 'owner')
   // Your own last sign-in method cannot be removed (409 last_credential).
@@ -188,8 +202,16 @@ function MemberForm({ member, onDone }: { member: Member; onDone: () => void }) 
 
       {!canManage && <Alert tone="info">Only an owner can change an owner's profile, status or sign-in methods.</Alert>}
       {save.error ? <ErrorAlert error={save.error} title="Could not save" /> : null}
+      {resend.error ? <ErrorAlert error={resend.error} title="Could not create a new invite" /> : null}
       <div className="gc-actions gc-actions--split">
-        {canManage && !self ? (
+        {canManage && !self && neverJoined ? (
+          <div className="gc-actions">
+            <Button variant="danger" size="sm" onClick={() => setDeleting(true)}>Remove</Button>
+            <Button variant="outline" size="sm" disabled={resend.isPending} onClick={() => resend.mutate()}>
+              {resend.isPending ? 'Creating…' : 'Resend invite'}
+            </Button>
+          </div>
+        ) : canManage && !self ? (
           <Button variant={disabled ? 'outline' : 'danger'} size="sm" onClick={() => setToggling(true)}>
             {disabled ? 'Enable member' : 'Disable member'}
           </Button>
@@ -205,6 +227,9 @@ function MemberForm({ member, onDone }: { member: Member; onDone: () => void }) 
         tone={disabled ? 'primary' : 'danger'}
         confirmLabel={disabled ? 'Enable' : 'Disable'}
         body={disabled ? `${member.label} can sign in again. Their revoked keys stay revoked.` : `${member.label} is signed out and all of their keys are revoked.`} />
+      <ConfirmDialog isOpen={deleting} busy={remove.isPending} error={remove.error} onClose={() => setDeleting(false)} onConfirm={() => remove.mutate()}
+        title="Remove this member?" tone="danger" confirmLabel="Remove"
+        body={`${member.label} never joined. Their invite links stop working${member.email ? ` and ${member.email} can be invited again` : ''}.`} />
       <ConfirmDialog isOpen={removing !== null} busy={removeCredential.isPending} error={removeCredential.error}
         onClose={() => setRemoving(null)} onConfirm={() => removing && removeCredential.mutate(removing.id)}
         title="Remove this sign-in method?" confirmLabel="Remove"
@@ -378,7 +403,7 @@ export default function Members() {
       </Modal>
       <InviteLinkModal invite={created} onClose={() => setCreated(null)} />
       <Modal isOpen={editing !== null} onClose={() => setEditing(null)} size="lg" title={editing?.label ?? ''} eyebrow="Member">
-        {editing && <MemberForm key={editing.id} member={editing} onDone={() => setEditing(null)} />}
+        {editing && <MemberForm key={editing.id} member={editing} onDone={() => setEditing(null)} onInvite={setCreated} />}
       </Modal>
       <ConfirmDialog isOpen={removing !== null} busy={removeFromWorkspace.isPending} error={removeFromWorkspace.error}
         onClose={() => setRemoving(null)} onConfirm={() => removing && removeFromWorkspace.mutate(removing)}

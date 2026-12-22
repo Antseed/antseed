@@ -126,17 +126,19 @@ export function workspaceDto(store: GatewayStore, workspace: WorkspaceRecord): W
 }
 
 export function memberDto(deps: ConsoleDeps, member: MemberRecord): Member {
+  const credentials = deps.memberCredentials?.(member.id) ?? []
   return {
     id: member.id,
     label: member.label,
     email: member.email,
     orgRole: member.orgRole,
     status: member.status,
-    credentials: deps.memberCredentials?.(member.id) ?? [],
+    credentials,
     limits: limitsToWire(member.limits),
     routingPolicy: member.routingPolicy,
     maxKeys: member.maxKeys,
     createdAt: member.createdAt,
+    neverJoined: deps.store.memberNeverJoined(member.id) && credentials.length === 0,
   }
 }
 

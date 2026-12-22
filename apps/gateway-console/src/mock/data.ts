@@ -60,7 +60,7 @@ export function seed() {
     { id: 'mem_ali', label: 'Ali Admin', email: 'ali@example.com', orgRole: 'admin', status: 'active', credentials: [{ id: 'cred_2', kind: 'wallet', label: fakeAddress(9), createdAt: now - 20 * DAY, lastUsedAt: now - DAY }], limits: limits('500.000000'), routingPolicy: null, maxKeys: 10, createdAt: now - 20 * DAY },
     { id: 'mem_sam', label: 'Sam Member', email: 'sam@example.com', orgRole: 'member', status: 'active', credentials: [], limits: limits('50.000000', '5.000000'), routingPolicy: { requireVerified: true }, maxKeys: 3, createdAt: now - 7 * DAY },
     { id: 'mem_wade', label: 'Wade Workspace-Admin', email: 'wade@example.com', orgRole: 'member', status: 'active', credentials: [], limits: limits(), routingPolicy: null, maxKeys: 5, createdAt: now - 6 * DAY },
-    { id: 'mem_robin', label: 'Robin Contractor', email: null, orgRole: 'member', status: 'invited', credentials: [], limits: limits(), routingPolicy: null, maxKeys: 2, createdAt: now - DAY },
+    { id: 'mem_robin', label: 'Robin Contractor', email: null, orgRole: 'member', status: 'invited', credentials: [], limits: limits(), routingPolicy: null, maxKeys: 2, createdAt: now - DAY, neverJoined: true },
   ]
   const workspaces: Workspace[] = [
     { id: 'ws_default', name: 'Default', isDefault: true, buyerIdentity: 'default', walletAddress: fakeAddress(1), limits: limits('1000.000000', '80.000000'), routingPolicy: null, orgRoutingPolicy: { blockedPeerIds: [fakePeerId(5)] }, memberCount: 3, keyCount: 3, createdAt: now - 40 * DAY },
