@@ -1378,7 +1378,8 @@ export class BuyerPaymentManager {
       if (pending.confirmedAmount === 0n) this._confirmedPeers.add(sellerPeerId);
     } else if (pending && pending.confirmedAmount > 0n && deposit > pending.confirmedAmount) {
       // A top-up stacked on one that has since landed: replaying it must not
-      // store the deposit from before.
+      // store the deposit from before. (0 marks an opening reserve the seller
+      // has not acknowledged, and stays.)
       this._pendingReserveAuth.set(sellerPeerId, { ...pending, confirmedAmount: deposit });
     }
 

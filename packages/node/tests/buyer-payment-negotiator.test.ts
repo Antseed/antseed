@@ -71,7 +71,6 @@ function createMockBpm(): BuyerPaymentManager & Record<string, unknown> {
   let reserveCeiling: bigint | undefined;
   bpm.reconcileReserveAmount = vi.fn(async (_peerId: string, onChainAmount: bigint) => {
     if (reserveCeiling === undefined || onChainAmount > reserveCeiling) reserveCeiling = onChainAmount;
-    return reserveCeiling;
   });
   bpm.getReserveCeiling = vi.fn(() => reserveCeiling ?? bpm.maxReserveAmountUsdc);
   // Like the manager: the higher of the in-memory and the stored cumulative.

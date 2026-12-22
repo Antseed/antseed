@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Buyer payments (`@antseed/buyer-core`; CLI, gateway, desktop and web SDK buyers): paid requests no longer fail with `503 existing_channel_still_active`, and the buyer no longer asks the seller to close a working channel, when a seller asks the buyer to catch up while a reserve top-up is mining or a chain read lags it, when parallel requests get the same catch-up `402`, or when the connection to the seller dropped. The buyer first resends an authorization its reserve covers, including a top-up on its way, and asks for a close only when the seller asks for the same amount again 7 seconds or more after a resend on the same connection. Parallel requests send one close request, and a request whose connection drops fails as a dropped connection, not as a stuck channel.
+
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 
 ### Packages
