@@ -113,7 +113,9 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         // A DIFF names the questions (bit 0), as the verifier sends it.
         list[0] = AntseedKbfAuditsV2.ServiceResult(AGENT, service, verdict, verdict == DIFF ? 1 : 0);
         vm.prank(auditor);
-        kbf.submitModelAudit(NOW_EPOCH, KBF_MODEL, keccak256("evidence"), "ipfs://example", list);
+        // Each service sells its own model: a SAME bonus counts once per model.
+        bytes32 model = keccak256(abi.encode(KBF_MODEL, service));
+        kbf.submitModelAudit(NOW_EPOCH, model, keccak256("evidence"), "ipfs://example", list);
     }
 
     /// @dev Both KBF auditors report `verdict` for `service`.
