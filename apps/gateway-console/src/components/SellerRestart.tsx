@@ -71,7 +71,7 @@ export function SellerRestart({ restart, pending, idleHidden = false, onRestarte
   }
   if (idleHidden) return null
   if (!restart.available) {
-    return pending ? <p className="gc-seller-notice" role="status"><span className="gc-attention" aria-hidden="true" />Saved. Token prices apply within seconds. {restart.reason}</p> : null
+    return pending ? <p className="gc-seller-notice" role="status"><span className="gc-attention" aria-hidden="true" />Saved. Price cuts apply within seconds, raises after 10 minutes. {restart.reason}</p> : null
   }
   return (
     <>
@@ -97,7 +97,7 @@ export function SellerOverrides({ settings }: { settings: SellerSettings }) {
     onSuccess: (data) => {
       queryClient.setQueryData(qk.sellerSettings, data)
       setConfirming(false)
-      toast('Removed. config.json applies alone: its token prices within seconds, the rest after a restart.')
+      toast('Removed. config.json applies alone: its token prices without a restart, the rest after one.')
     },
   })
   if (settings.savesTo !== 'overrides' && settings.overridden.length === 0) return null
@@ -112,7 +112,7 @@ export function SellerOverrides({ settings }: { settings: SellerSettings }) {
       </p>
       <ConfirmDialog isOpen={confirming} busy={reset.isPending} error={reset.error} onClose={() => { setConfirming(false); reset.reset() }}
         onConfirm={() => reset.mutate()} title="Remove the saved settings?" confirmLabel="Remove" busyLabel="Removing…"
-        body={`The ${count === 1 ? 'setting' : `${count} settings`} saved here are removed and ${settings.configPath} applies alone: its token prices within seconds, the rest from the seller's next restart.`} />
+        body={`The ${count === 1 ? 'setting' : `${count} settings`} saved here are removed and ${settings.configPath} applies alone: its token prices without a restart, the rest from the seller's next one.`} />
     </>
   )
 }

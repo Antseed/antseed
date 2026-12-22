@@ -321,7 +321,7 @@ export function patchOf(base: Draft, draft: Draft): SellerSettingsPatch {
   return patch
 }
 
-/** The seller's config.json fields an operator commonly changes. Token prices apply within seconds, the rest when the seller restarts. */
+/** The seller's config.json fields an operator commonly changes. Token prices apply without a restart, the rest with one. */
 export function SellerSettingsEditor({ settings, restart }: { settings: SellerSettings; restart: SellerRestartView }) {
   const queryClient = useQueryClient()
   const toast = useToast()
@@ -529,7 +529,7 @@ export function SellerSettingsEditor({ settings, restart }: { settings: SellerSe
       {save.error ? <ErrorAlert error={save.error} title="Could not save" /> : null}
       {!readOnly && (
         <div className="gc-actions">
-          <span className="gc-fineprint gc-actions__note">{changed ? 'Token prices apply within seconds, the rest when the seller restarts.' : 'No changes.'}</span>
+          <span className="gc-fineprint gc-actions__note">{changed ? 'Token price cuts apply within seconds, raises after 10 minutes, the rest when the seller restarts.' : 'No changes.'}</span>
           <Button variant="ghost" disabled={!changed || save.isPending} onClick={() => setDraft(base)}>Reset</Button>
           <Button disabled={!changed || Object.keys(errors).length > 0 || save.isPending} onClick={() => save.mutate({ patch, draft })}>{save.isPending ? 'Saving…' : 'Save'}</Button>
         </div>

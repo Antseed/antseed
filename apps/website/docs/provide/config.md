@@ -126,9 +126,14 @@ The cached-input price must be at most the input price. Buyers skip an offer who
 
 ### Changing token prices
 
-A running seller applies edits to `defaults` and `pricing` within seconds, without a restart, wherever you make them: in `config.json`, with `antseed seller settings set` or in the dashboard. If an edit can't be applied, the seller keeps its current prices and logs why.
+A running seller applies edits to `defaults` and `pricing` without a restart, wherever you make them: in `config.json`, with `antseed seller settings set` or in the dashboard. If an edit can't be applied, the seller keeps its current prices and logs why.
 
-New payment channels pay the new prices. An open channel pays the lowest price since it opened: a price cut applies to it at once, a raise never does. Buyers refresh prices every 5 minutes, so channels opened in the 10 minutes after a raise still pay the old price. After a restart, every channel pays the configured prices.
+New prices are announced within seconds. For 10 minutes a request costs the cheaper of the old and the new price, on open and new payment channels alike: a cut applies at once, a raise 10 minutes later. A restart applies both at once.
+
+Buyers refresh prices every 5 minutes, so buyers that refresh normally see a raise before they pay it. What a buyer pays can still differ from what you expect in two cases:
+
+- **A raise the buyer has not read.** Once you bill it, the buyer can pay up to its per-request limit above the price it expects, for each request. This affects the web SDK, which does not refresh prices by itself, and a buyer proxy that can't reach your listing, which keeps the last prices for up to 2 hours.
+- **A channel closed right after an answer.** The buyer can pay by the price it last read instead of the cheaper one you billed: the old price if it has not read a cut yet, the new price in the 10 minutes after a raise. The same goes for answers the cheaper price rounds to zero.
 
 A restart is still needed to make a paid model free or a free one paid, to change the prices of a Colony pool, and to change `unitBillingModels`. A TEE seller never applies edits while it runs.
 

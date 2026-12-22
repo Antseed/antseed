@@ -1,6 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
-import { isChargeablePrice, type ConfigField, type Provider } from '@antseed/node'
-import { WORKER_E2E_CAPABILITY } from '@antseed/node/worker-e2e'
+import type { ConfigField, Provider } from '@antseed/node'
 import { parseNonNegativeNumber, parseServicePricingJson } from '@antseed/provider-core'
 import { resolveConfigPath } from '../../../config/loader.js'
 import { configOverridesPath, loadSellerConfig } from '../../../config/overrides.js'
@@ -56,26 +55,24 @@ function configuredPricing(env: Record<string, string>, target: PriceReloadProvi
   }
 }
 
-const priceOf = (pricing: ProviderPricing, service: string) => pricing.services?.[service] ?? pricing.defaults
-
 /**
  * Applies token price edits to a running seller: the config file and the
  * dashboard's overrides, read the way `seller start` reads them. Every other
- * setting still waits for a restart, and so does a price that turns a paid
- * service free or a free one paid, which decides at start whether the seller
- * needs payments. An edit that can't be applied keeps every current price.
+ * setting still waits for a restart. An edit that can't be applied (see
+ * `AntseedNode.updateProviderPricing`) keeps every current price.
  */
 export class SellerPriceReload {
   private readonly _targets: readonly { target: PriceReloadProvider; atStart: ProviderPricing; reloadable: boolean }[]
   private _timer: ReturnType<typeof setInterval> | null = null
   private _stamp = ''
   private _checking = false
+  private _stopped = false
 
   constructor(private readonly _options: PriceReloadOptions) {
     this._targets = _options.providers.map((target) => {
       const atStart = configuredPricing(_options.pluginConfig(_options.started, target), target)
-      // Not for a plugin that sets prices of its own, nor a colony pool, which gave its workers the prices it started with.
-      const reloadable = isDeepStrictEqual(atStart, target.provider.pricing) && !target.provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY)
+      // Not for a plugin that sets prices of its own.
+      const reloadable = isDeepStrictEqual(atStart, target.provider.pricing)
       return { target, atStart, reloadable }
     })
   }
@@ -87,13 +84,13 @@ export class SellerPriceReload {
   }
 
   stop(): void {
+    this._stopped = true
     if (this._timer) clearInterval(this._timer)
-    this._timer = null
   }
 
   async check(): Promise<void> {
     const { configPath, dataDir, runtimeOverrides, apply, log, warn } = this._options
-    if (this._checking) return
+    if (this._checking || this._stopped) return
     const stamp = `${fileStamp(resolveConfigPath(configPath))}|${fileStamp(configOverridesPath(dataDir))}`
     if (stamp === this._stamp) return
     this._stamp = stamp
@@ -101,9 +98,9 @@ export class SellerPriceReload {
     try {
       const { config } = await loadSellerConfig(configPath, dataDir)
       const updates = this._changedPrices(resolveEffectiveSellerConfig({ config, sellerOverrides: runtimeOverrides }))
-      if (updates.size === 0) return
+      if (updates.size === 0 || this._stopped) return
       apply(new Map([...updates].map(([target, pricing]) => [target.provider, pricing])))
-      log(`New prices applied for ${[...updates.keys()].map((target) => target.name).join(', ')}. Open payment channels never pay more than before.`)
+      log(`New prices applied for ${[...updates.keys()].map((target) => target.name).join(', ')}. Cuts apply now, raises in 10 minutes.`)
     } catch (error) {
       warn(`Keeping the current prices: ${(error as Error).message}`)
     } finally {
@@ -134,11 +131,6 @@ export class SellerPriceReload {
       if (!reloadable) {
         if (isDeepStrictEqual(pricing, atStart)) continue
         throw new Error(`"${name}" takes new prices only when the seller restarts`)
-      }
-      for (const service of new Set([...offered, ...provider.services])) {
-        if (isChargeablePrice(priceOf(pricing, service)) !== isChargeablePrice(priceOf(provider.pricing, service))) {
-          throw new Error(`"${service}" changes between free and paid, which needs a seller restart`)
-        }
       }
       updates.set(target, pricing)
     }

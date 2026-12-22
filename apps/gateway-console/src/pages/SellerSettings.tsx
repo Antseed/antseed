@@ -25,7 +25,7 @@ export default function SellerSettings() {
           <Panel title="Alerts" description="A message when a model fails its health checks, gas runs out, the seller restarts unexpectedly or goes quiet.">
             <Loaded query={settings}>{(data) => <SellerAlertsEditor alerts={data.alerts} state={seller.alerts} />}</Loaded>
           </Panel>
-          <Panel title="Settings" description="Prices, free tiers, limits and checks from the seller's config. Token prices apply within seconds, the rest when the seller restarts.">
+          <Panel title="Settings" description="Prices, free tiers, limits and checks from the seller's config. Token price cuts apply within seconds, raises after 10 minutes, the rest when the seller restarts.">
             <Loaded query={settings}>{(data) => <SellerSettingsEditor settings={data.settings} restart={data.restart} />}</Loaded>
           </Panel>
         </>

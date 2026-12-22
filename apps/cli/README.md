@@ -340,10 +340,11 @@ For production sellers, prefer a dedicated Base JSON-RPC endpoint over public de
 
 ### Changing token prices while the seller runs
 
-A running `antseed seller start` applies token price edits within seconds, without a restart: `seller.providers.<name>.defaults` and `seller.providers.<name>.services.<id>.pricing`, edited in the config file, with `antseed seller settings set` or in the dashboard. Price flags and environment variables keep winning, as at start. If an edit can't be applied, the seller keeps its current prices and logs why.
+A running `antseed seller start` applies token price edits without a restart: `seller.providers.<name>.defaults` and `seller.providers.<name>.services.<id>.pricing`, edited in the config file, with `antseed seller settings set` or in the dashboard. Price flags and environment variables keep winning, as at start. If an edit can't be applied, the seller keeps its current prices and logs why.
 
-- A new payment channel pays the new prices. An open channel pays the lowest price since it opened, so a price cut applies to it at once and a raise never does. Channels opened in the 10 minutes after a raise still pay the old price, because buyers refresh prices every 5 minutes.
-- The seller keeps replaced prices in memory only: after a restart, every channel pays the configured prices.
+- The seller announces new prices within seconds. For 10 minutes a request costs the cheaper of the old and the new price, on open and new payment channels alike: a cut applies at once, a raise 10 minutes later. A restart applies both at once.
+- Raises wait because buyers refresh prices every 5 minutes, so buyers that refresh normally see a raise before they pay it. A buyer that has not read the raise by then can be billed up to its per-request limit above the price it expects, for each request. This affects the web SDK, which does not refresh prices by itself, and a buyer proxy that can't reach the seller's listing, which keeps the last prices for up to 2 hours.
+- A buyer that closes its channel right after an answer can pay by the price it last read instead of the cheaper one it was billed: the old price if it has not read a cut yet, the new price in the 10 minutes after a raise. The same goes for answers the cheaper price rounds to zero.
 - These still need a restart: a price that makes a paid model free or a free one paid, any price of a Colony pool, prices billed by other units (images, video, speech), and every other setting. A TEE seller never applies edits while it runs.
 
 ### Metadata v12 rollout

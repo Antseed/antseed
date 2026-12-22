@@ -802,12 +802,13 @@ export class AntseedNode extends EventEmitter {
 
   /**
    * Replace the token prices of registered providers while the seller runs, and
-   * re-sign the metadata buyers read them from. New channels pay the new
-   * prices; an open channel pays the lowest price since it opened (see
-   * `ReplacedPrices`). Throws, changing nothing, when upstreams that share a
-   * provider name would no longer agree on a service's price.
+   * re-sign the metadata buyers read them from. For 10 minutes a request costs
+   * the cheaper of the old and the new price: a cut applies at once, a raise
+   * 10 minutes later. Throws, changing nothing, for prices that
+   * need a restart or can't be announced.
    */
   updateProviderPricing(updates: ReadonlyMap<Provider, ProviderPricing>): void {
+    for (const [provider, pricing] of updates) this._assertPricingCanChange(provider, pricing);
     assertSameNameUpstreamsAgree(this._providers.map((provider) => ({
       name: provider.name,
       services: provider.services,
@@ -816,10 +817,26 @@ export class AntseedNode extends EventEmitter {
       serviceUnitBillingModels: provider.serviceUnitBillingModels,
       serviceCapabilities: provider.serviceCapabilities,
     })));
-    const openedAt = (this._channelStore?.getActiveChannels(CHANNEL_ROLE.SELLER) ?? []).map((channel) => channel.reservedAt);
-    this._replacedPrices.prune(openedAt.reduce((oldest, at) => Math.min(oldest, at), Infinity));
     for (const [provider, pricing] of updates) this._replacedPrices.replace(provider, pricing);
     void this.refreshSellerMetadata().catch((err) => debugWarn(`[Node] Metadata refresh after a price change failed: ${err instanceof Error ? err.message : err}`));
+  }
+
+  private _assertPricingCanChange(provider: Provider, pricing: ProviderPricing): void {
+    if (!this._providers.includes(provider)) throw new Error(`Provider "${provider.name}" is not registered`);
+    // Its workers were told the prices at start.
+    if (provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY)) throw new Error(`"${provider.name}" is a Colony pool, which takes new prices only when the seller restarts`);
+    for (const { inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion = 0 } of [pricing.defaults, ...Object.values(pricing.services ?? {})]) {
+      // Announced as float32.
+      if (![inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion].every((rate) => rate >= 0 && Number.isFinite(Math.fround(rate)))) {
+        throw new Error(`Prices of "${provider.name}" must be finite and not negative`);
+      }
+    }
+    // Decided at start: whether the seller needs payments, and which services its free tier covers.
+    for (const service of provider.services) {
+      if (isPricedProviderService({ pricing, serviceUnitBillingModels: provider.serviceUnitBillingModels }, service) !== isPricedProviderService(provider, service)) {
+        throw new Error(`"${service}" changes between free and paid, which needs a seller restart`);
+      }
+    }
   }
 
   /**
