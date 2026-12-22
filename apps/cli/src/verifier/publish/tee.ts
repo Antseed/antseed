@@ -18,7 +18,7 @@ export interface TeeLevelVerdictLike {
   inconclusive?: boolean
   /**
    * A NODE whose seller sent no provider or GPU evidence, or no provider quote to check its GPU evidence with: it has
-   * none, or could not fetch it for this check.
+   * none, or could not fetch it for this check. Required for a NODE while the owner's FULL_STACK is unexpired.
    */
   upstreamAbsent?: boolean
   /**
@@ -43,7 +43,7 @@ const BYTES32 = /^0x[0-9a-f]{64}$/
  * lacks the TEE role; the agent is owned by the auditor or its payout; this payout already reported the same kind
  * (attest or revoke) in the round; or the verdict is NONE for an agent with no unexpired attestation (a seller that
  * never claimed a TEE is not audited: a NONE only revokes). An invalid result is refused, such as a level above NONE
- * without an image digest. An inconclusive
+ * without an image digest, or a NONE with one. An inconclusive
  * verdict is never sent, and a NONE only when the result says it judged a quote (`inconclusive: false`). A result that
  * leaves out its agent, owner, epoch or round, or names others than the target's, is refused. A NODE only because the seller sent no upstream
  * evidence waits while the owner's FULL_STACK is unexpired: each payout has one vote per round, and the seller may have
@@ -75,6 +75,9 @@ export async function submitTeeAttestation(input: {
   }
   if (input.verdict.inconclusive === true) {
     return { level, ...outcome('skipped', `the check was inconclusive, so nothing is reported: ${input.verdict.reason}`) }
+  }
+  if (level === TEE_LEVEL.NONE && (input.verdict.imageDigest ?? null) !== null) {
+    return { level, ...outcome('refused', 'a NONE names no image, so its imageDigest must be null') }
   }
   if (level === TEE_LEVEL.NONE && input.verdict.inconclusive !== false) {
     return { level, ...outcome('skipped', 'a NONE is a revocation vote only from a result that judged a quote (inconclusive: false)') }
@@ -134,8 +137,13 @@ export async function submitTeeAttestation(input: {
   if (revoke && !state.unexpired) {
     return { level, ...outcome('skipped', `agent ${agentId} has no unexpired attestation to revoke: ${input.verdict.reason}`) }
   }
-  if (level === TEE_LEVEL.NODE && input.verdict.upstreamAbsent === true && state.liveFullStack) {
-    return { level, ...outcome('skipped', `agent ${agentId} is attested FULL_STACK and sent no upstream evidence this time, so nothing is reported yet: ${input.verdict.reason}`) }
+  if (level === TEE_LEVEL.NODE && state.liveFullStack) {
+    if (typeof input.verdict.upstreamAbsent !== 'boolean') {
+      return { level, ...outcome('refused', `agent ${agentId} is attested FULL_STACK, so a NODE result must say with upstreamAbsent (true or false) whether its upstream evidence was missing`) }
+    }
+    if (input.verdict.upstreamAbsent) {
+      return { level, ...outcome('skipped', `agent ${agentId} is attested FULL_STACK and sent no upstream evidence this time, so nothing is reported yet: ${input.verdict.reason}`) }
+    }
   }
   if (await tee.hasReported(agentId, revoke, state.payout)) {
     return { level, ...outcome('already', `this payout already reported agent ${agentId} in round ${state.round}`) }

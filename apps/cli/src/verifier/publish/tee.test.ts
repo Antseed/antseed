@@ -71,6 +71,32 @@ test('a NODE only because the seller sent no upstream evidence waits while its F
   ]) assert.equal((await submit(fakeSuite(options).suite, absent)).status, 'sent')
 })
 
+test('a NODE while FULL_STACK is unexpired must say whether upstream evidence was absent; any other NODE need not', async () => {
+  const node = { ...OBSERVED, level: TEE_LEVEL.NODE, imageDigest: DIGEST, reason: 'node attested', inconclusive: false }
+  const live = fakeSuite({ attestedLevel: TEE_LEVEL.FULL_STACK })
+  for (const field of [{}, { upstreamAbsent: null }, { upstreamAbsent: 'true' }, { upstreamAbsent: 0 }]) {
+    const result = await submitAsIs(live.suite, { ...node, ...field })
+    assert.equal(result.status, 'refused', JSON.stringify(field))
+    assert.match(result.reason, /upstreamAbsent/)
+  }
+  assert.deepEqual(live.calls, { simulated: 0, sent: 0 })
+  for (const options of [{ attestedLevel: TEE_LEVEL.NODE }, { attestedLevel: TEE_LEVEL.FULL_STACK, validUntilEpoch: 9n }]) {
+    assert.equal((await submitAsIs(fakeSuite(options).suite, node)).status, 'sent')
+  }
+})
+
+test('a NONE that names an image digest is refused, never sent as a revocation', async () => {
+  const { suite, calls } = fakeSuite()
+  const none = { level: TEE_LEVEL.NONE, reason: 'TCB status not acceptable', inconclusive: false }
+  for (const imageDigest of [DIGEST, ZeroHash, '']) {
+    const result = await submit(suite, { ...none, imageDigest })
+    assert.equal(result.status, 'refused', imageDigest)
+    assert.match(result.reason, /NONE .*imageDigest/)
+  }
+  assert.deepEqual(calls, { simulated: 0, sent: 0 })
+  assert.equal((await submit(suite, { ...none, imageDigest: null })).status, 'sent')
+})
+
 test('a result whose inconclusive is not a boolean is refused, at any level', async () => {
   const { suite, calls } = fakeSuite()
   const malformed = { level: TEE_LEVEL.FULL_STACK, imageDigest: DIGEST, reason: 'attested', inconclusive: 'true' }

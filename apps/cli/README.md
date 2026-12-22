@@ -869,13 +869,14 @@ payout address owns.
 | `imageDigest` | the approved image as `0x` and 64 hex digits; `null` for a NONE |
 | `reason` | what the check found |
 | `inconclusive` | `false` when the check judged the seller's TEE; required for a NONE |
+| `upstreamAbsent` | required for a NODE while the seller's FULL_STACK is live: `true` when the seller sent no usable evidence for its model provider, so nothing is reported yet; `false` when that evidence was checked and failed |
 | `agentId`, `owner` | the agent and the wallet that owns it; for a NONE, the owner its attestation is for |
 | `epoch`, `round` | the epoch and the agent's round from before you asked the seller for evidence |
 
 `tee status --agent <id>` prints the epoch, the round and the attestation's owner. A file
 without `agentId`, `owner`, `epoch` or `round`, or with values that no longer match the chain,
 is refused, so evidence from before an attestation was cleared or revoked can't restore it.
-The records `tee attest` saves have all of them.
+The records `tee attest` saves have every field they need.
 
 ## Checking Other Endpoints
 

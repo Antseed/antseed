@@ -153,7 +153,7 @@ export function teeCheckRecord(input: {
     return inconclusive(`the proxy's verdict dates from ${new Date(evidence.checkedAt).toISOString()}, before this check was asked for; update the running buyer`)
   }
   const verdict = teeLevelFromVerify({ ok: check.sellerNodeVerified, claims })
-  return { ...base, level: verdict.level, imageDigest: verdict.imageDigest, reason: verdict.reason, inconclusive: verdict.inconclusive, ...(verdict.upstreamAbsent ? { upstreamAbsent: true } : {}), claims }
+  return { ...base, level: verdict.level, imageDigest: verdict.imageDigest, reason: verdict.reason, inconclusive: verdict.inconclusive, ...(verdict.upstreamAbsent !== undefined ? { upstreamAbsent: verdict.upstreamAbsent } : {}), claims }
 }
 
 /** Where a TEE check record is saved: one file per agent, epoch and check. */

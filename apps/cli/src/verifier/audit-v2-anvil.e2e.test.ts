@@ -410,17 +410,18 @@ const TEE_RESULTS = {
   node: { level: TEE_LEVEL.NODE, imageDigest: IMAGE_DIGEST, reason: 'node attested', inconclusive: false },
   full: { level: TEE_LEVEL.FULL_STACK, imageDigest: IMAGE_DIGEST, reason: 'node, provider TDX and GPU confidential computing attested', inconclusive: false },
   failed: { level: TEE_LEVEL.NONE, imageDigest: null, reason: 'TCB status not acceptable: OutOfDate', inconclusive: false },
+  contradictory: { level: TEE_LEVEL.NONE, imageDigest: IMAGE_DIGEST, reason: 'an unmapped level', inconclusive: false },
   unreachable: { level: TEE_LEVEL.NONE, imageDigest: null, reason: 'attestation request failed: connect ECONNREFUSED', inconclusive: true },
 }
 
 /** `verifier tee submit` of one result, observed for the agent's owner, epoch and round now, by `auditor`; returns what it printed. */
-async function reportTee(world: World, auditor: Auditor, agentId: bigint, result: keyof typeof TEE_RESULTS): Promise<string> {
+async function reportTee(world: World, auditor: Auditor, agentId: bigint, result: keyof typeof TEE_RESULTS, exitCode = 0): Promise<string> {
   const path = join(auditor.dataDir, `tee-${result}.json`)
   const { suite } = world
   const [owner, epoch, round] = await Promise.all([suite.agentOwner(agentId), suite.tee!.currentEpoch(), suite.tee!.currentRound(agentId)])
   await writeFile(path, JSON.stringify({ ...TEE_RESULTS[result], agentId: String(agentId), owner, epoch: String(epoch), round: String(round) }))
   const { status, output } = runCli(world, auditor, ['tee', 'submit', '--agent', String(agentId), '--result', path])
-  assert.equal(status, 0, output)
+  assert.equal(status, exitCode, output)
   return output
 }
 
@@ -463,6 +464,8 @@ async function teeScenario(world: World): Promise<void> {
   // An unreachable seller is no vote, and neither is a NONE for an agent that was never attested.
   assert.match(await reportTee(world, first, full.agentId, 'unreachable'), /inconclusive/)
   assert.match(await reportTee(world, first, untouched.agentId, 'failed'), /no unexpired attestation to revoke/)
+  assert.match(await reportTee(world, first, full.agentId, 'contradictory', 1), /imageDigest/)
+  assert.equal((await teeEvents(world, TEE_SUBMITTED)).length, 4, 'none of these was sent')
   await reportTee(world, first, full.agentId, 'failed')
   assert.equal(await tee.isTeeVerified(full.agentId), true, 'one NONE is below the quorum')
   await reportTee(world, third, full.agentId, 'failed')

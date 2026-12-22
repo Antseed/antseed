@@ -201,8 +201,8 @@ test('a live proxy check that could not reach the seller is inconclusive and sen
 })
 
 test('a renewal waits when the provider quote is missing and the GPU check fails for want of its nonce; a first attestation does not', async (t) => {
-  const attest = async (attestedLevel: number, detail: string) => {
-    const claims = [...passing().claims!, { claim: 'antseed-verifier:seller-provider-gpu-cc', ok: false, detail }]
+  const attest = async (attestedLevel: number, detail: string, upstream: NonNullable<TeeEvidence['claims']> = []) => {
+    const claims = [...passing().claims!, ...upstream, { claim: 'antseed-verifier:seller-provider-gpu-cc', ok: false, detail }]
     const proxy = await fakeProxy(t, () => snapshotOf({ sellerNodeVerified: true, claims }))
     const { suite, calls } = fakeSuite({ attestedLevel })
     const result = await attestTeeFromProxy({ suite, signer, dataDir: proxy.dataDir, evidenceDir: join(proxy.dataDir, 'evidence'), peerId: PEER, loadSnapshot: proxy.loadSnapshot })
@@ -214,6 +214,16 @@ test('a renewal waits when the provider quote is missing and the GPU check fails
   assert.match(renewal.result.reason, /nothing is reported yet/)
   assert.deepEqual(renewal.sent, [])
   assert.deepEqual((await attest(TEE_LEVEL.NONE, mismatch)).sent, [TEE_LEVEL.NODE])
+  // With the quote the same failure is a real verdict. Its record says so, and works as a `tee submit` file.
+  const quote = { claim: 'antseed-verifier:seller-provider-tee-genuine', ok: true, detail: 'genuine Intel TDX quote (TCB UpToDate); bound to this round (nonce-pubkey-sha256-v1)' }
+  const judged = await attest(TEE_LEVEL.FULL_STACK, mismatch, [quote])
+  assert.deepEqual(judged.sent, [TEE_LEVEL.NODE])
+  for (const [result, upstreamAbsent, status] of [[judged.result, false, 'sent'], [renewal.result, true, 'skipped']] as const) {
+    const saved = JSON.parse(await readFile(result.recordPath!, 'utf8')) as TeeCheckRecordV1
+    assert.equal(saved.upstreamAbsent, upstreamAbsent)
+    const { suite } = fakeSuite({ attestedLevel: TEE_LEVEL.FULL_STACK })
+    assert.equal((await submitTeeAttestation({ suite, signer, agentId: 7n, verdict: saved, evidenceHash: canonicalHashBytes32(saved) })).status, status)
+  }
   // A GPU without confidential computing is a real verdict, so the renewal is a NODE at once.
   assert.deepEqual((await attest(TEE_LEVEL.FULL_STACK, 'a GPU reported confidential-compute mode disabled')).sent, [TEE_LEVEL.NODE])
 })
