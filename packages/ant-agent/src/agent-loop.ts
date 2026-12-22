@@ -18,7 +18,7 @@ import {
   stripInternalToolCalls,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
-import { parseSSEResponse } from './sse-parser.js';
+import { decodeSseEvent, parseSSEResponse, SSE_LINE_ENDING, type DecodedSseEvent } from './sse-parser.js';
 import { TOOL_PREFIX } from './tools.js';
 
 const encoder = new TextEncoder();
@@ -147,39 +147,24 @@ function forwardChunkAsEvents(
   }
 }
 
-/** Check if an SSE event is an Anthropic message_start event. */
-function eventHasMessageStart(event: string): boolean {
-  return event.includes('event: message_start') || event.includes('"type":"message_start"') || event.includes('"type": "message_start"');
-}
-
 /**
  * Rewrite a content block event's upstream index to its buyer-facing index.
  *
- * An event's payload is all of its `data` lines joined with newlines (SSE
- * spec), so its JSON may span several lines. When the index changes, one
- * rewritten `data` line replaces them all and every other line stays as it was.
+ * A rewritten event is serialized anew: its other fields, one `data` line and a
+ * blank line, all with the same line ending. Reusing the received endings could
+ * join a CR and an LF from different lines into one CRLF and lose the blank line.
  */
 function remapAnthropicBlockIndex(
   event: string,
+  { type, payload, otherLines }: DecodedSseEvent,
   indexes: Map<number, number>,
   allocateIndex: () => number,
 ): string {
-  // Each line keeps its own ending: CRLF, LF or CR.
-  const lines = event.match(/[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+$/g) ?? [];
-  const isData = (line: string) => line.startsWith('data:');
-
-  let payload: { type?: string; index?: number } | null;
-  try {
-    payload = JSON.parse(lines.filter(isData).map(line => line.slice('data:'.length)).join(''));
-  } catch {
-    return event;
-  }
-  if (!payload || typeof payload.index !== 'number') return event;
-
-  const { type, index } = payload;
   if (type !== 'content_block_start' && type !== 'content_block_delta' && type !== 'content_block_stop') {
     return event;
   }
+  const index = payload?.index;
+  if (typeof index !== 'number') return event;
 
   let mapped = indexes.get(index);
   if (mapped === undefined && type === 'content_block_start') {
@@ -188,39 +173,28 @@ function remapAnthropicBlockIndex(
   }
   if (mapped === undefined || mapped === index) return event;
 
-  const first = lines.findIndex(isData);
-  const ending = /[\r\n]*$/.exec(lines[first]!)![0];
-  lines[first] = `data: ${JSON.stringify({ ...payload, index: mapped })}${ending}`;
-  return lines.filter((line, i) => i === first || !isData(line)).join('');
+  const ending = SSE_LINE_ENDING.exec(event)?.[0] ?? '\n';
+  return [...otherLines, `data: ${JSON.stringify({ ...payload, index: mapped })}`, '', ''].join(ending);
 }
-
-/** Check if an SSE event is a Responses API response.created event. */
-function eventHasResponseCreated(event: string): boolean {
-  return event.includes('event: response.created');
-}
-
 
 /**
  * Check if an SSE event contains an internal (antseed_*) tool call.
  * Used during streaming to decide whether to forward events to the buyer.
  */
-function eventHasInternalToolCall(event: string, format: RequestFormat): boolean {
+function eventHasInternalToolCall({ type, payload }: DecodedSseEvent, format: RequestFormat): boolean {
+  if (!payload) return false;
   if (format === 'openai') {
-    // OpenAI: look for "name":"antseed_" in tool_calls deltas
-    for (const line of event.split(/\r\n|\r|\n/)) {
-      if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
-      try {
-        const chunk = JSON.parse(line.slice(6).trimEnd()) as Record<string, unknown>;
-        const choices = chunk.choices as { delta?: { tool_calls?: { function?: { name?: string } }[] } }[] | undefined;
-        const toolCalls = choices?.[0]?.delta?.tool_calls;
-        if (toolCalls?.some(tc => tc.function?.name?.startsWith(TOOL_PREFIX))) return true;
-      } catch { /* ignore */ }
-    }
-  } else {
-    // Anthropic & Responses API: look for antseed_ name in content blocks or output items
-    if (event.includes(`"name":"${TOOL_PREFIX}`) || event.includes(`"name": "${TOOL_PREFIX}`)) return true;
+    const choices = payload.choices as { delta?: { tool_calls?: { function?: { name?: string } }[] } }[] | undefined;
+    const toolCalls = choices?.[0]?.delta?.tool_calls;
+    return toolCalls?.some(tc => tc.function?.name?.startsWith(TOOL_PREFIX)) ?? false;
   }
-  return false;
+  if (format === 'anthropic') {
+    const block = payload.content_block as { type?: string; name?: string } | undefined;
+    return type === 'content_block_start' && block?.type === 'tool_use' && (block.name?.startsWith(TOOL_PREFIX) ?? false);
+  }
+  // Responses API: the name can sit in an output item or in a whole response.
+  // Serializing the payload gives one spelling, however the provider spaced it.
+  return JSON.stringify(payload).includes(`"name":"${TOOL_PREFIX}`);
 }
 
 /** Prepare the request body: parse, resolve agent, inject system prompt + tools. */
@@ -344,8 +318,8 @@ export async function runAgentLoopStream(
   const allocateIndex = () => nextBuyerBlockIndex++;
   const createBuyerEventForwarder = () => {
     const indexes = format === 'anthropic' ? new Map<number, number>() : undefined;
-    return (event: string) => {
-      const buyerEvent = indexes ? remapAnthropicBlockIndex(event, indexes, allocateIndex) : event;
+    return (event: string, decoded: DecodedSseEvent) => {
+      const buyerEvent = indexes ? remapAnthropicBlockIndex(event, decoded, indexes, allocateIndex) : event;
       callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(buyerEvent), done: false });
     };
   };
@@ -369,20 +343,21 @@ export async function runAgentLoopStream(
     const forwardBuyerEvent = createBuyerEventForwarder();
     const forwardEvent = (event: string): void => {
       if (suppressingChunks) return;
-      if (eventHasInternalToolCall(event, format)) {
+      const decoded = decodeSseEvent(event);
+      if (eventHasInternalToolCall(decoded, format)) {
         suppressingChunks = true;
         return;
       }
-      if (format === 'anthropic' && eventHasMessageStart(event)) {
+      if (format === 'anthropic' && decoded.type === 'message_start') {
         // Suppress message_start if we already sent one (one continuous envelope)
         if (messageStartSent) return;
         messageStartSent = true;
       }
-      if (format === 'openai-responses' && eventHasResponseCreated(event)) {
+      if (format === 'openai-responses' && decoded.type === 'response.created') {
         if (messageStartSent) return;
         messageStartSent = true;
       }
-      forwardBuyerEvent(event);
+      forwardBuyerEvent(event, decoded);
     };
     try {
       streamResponse = await inner.handleRequestStream!(augReq, {
@@ -464,10 +439,11 @@ export async function runAgentLoopStream(
   const finalEventBuffer = createSseEventBuffer();
   const forwardFinalBuyerEvent = createBuyerEventForwarder();
   const forwardFinalEvent = (event: string): void => {
-    if (format === 'anthropic' && messageStartSent && eventHasMessageStart(event)) return;
+    const decoded = decodeSseEvent(event);
+    if (format === 'anthropic' && messageStartSent && decoded.type === 'message_start') return;
     // Responses API: suppress response.created if we already sent one
-    if (format === 'openai-responses' && messageStartSent && eventHasResponseCreated(event)) return;
-    forwardFinalBuyerEvent(event);
+    if (format === 'openai-responses' && messageStartSent && decoded.type === 'response.created') return;
+    forwardFinalBuyerEvent(event, decoded);
   };
   return inner.handleRequestStream!(finalReq, {
     onResponseStart: (res) => {

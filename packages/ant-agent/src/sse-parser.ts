@@ -7,6 +7,49 @@ import type { RequestFormat } from './tools.js';
 
 const decoder = new TextDecoder();
 
+/** An SSE line may end in CRLF, LF or CR. */
+export const SSE_LINE_ENDING = /\r\n|\n|\r/;
+
+export interface DecodedSseEvent {
+  /** The `event` field, or the payload's own `type` when the event has none. */
+  type: string;
+  /** The JSON object in the event's data, if it holds one. */
+  payload: Record<string, unknown> | undefined;
+  /** Every nonempty line that carries no data, as received. */
+  otherLines: string[];
+}
+
+/**
+ * Decode one whole SSE event. Streaming checks, index remapping and the buffered
+ * replay all read events through this function, so they agree on what an event says.
+ *
+ * As the SSE spec says, one space after a field's colon is optional, and the
+ * payload is all of the event's `data` lines joined with newlines.
+ */
+export function decodeSseEvent(event: string): DecodedSseEvent {
+  let type = '';
+  const dataLines: string[] = [];
+  const otherLines: string[] = [];
+  for (const line of event.split(SSE_LINE_ENDING)) {
+    if (line === '') continue;
+    if (line.startsWith('data:')) {
+      dataLines.push(line.slice('data:'.length).replace(/^ /, ''));
+      continue;
+    }
+    otherLines.push(line);
+    if (line.startsWith('event:')) type = line.slice('event:'.length).trim();
+  }
+
+  let payload: DecodedSseEvent['payload'];
+  try {
+    const parsed: unknown = JSON.parse(dataLines.join('\n'));
+    if (typeof parsed === 'object' && parsed !== null) payload = parsed as Record<string, unknown>;
+  } catch { /* no data, or not JSON (such as [DONE]) */ }
+
+  if (!type && typeof payload?.type === 'string') type = payload.type;
+  return { type, payload, otherLines };
+}
+
 /**
  * Parse OpenAI SSE format into a non-streaming response object.
  *
@@ -14,7 +57,7 @@ const decoder = new TextDecoder();
  *   data: {"id":"...","choices":[{"delta":{"content":"Hi"}}]}
  *   data: [DONE]
  */
-function parseOpenAISSE(sseText: string): Record<string, unknown> {
+function parseOpenAISSE(events: DecodedSseEvent[]): Record<string, unknown> {
   let id = '';
   let model = '';
   let content = '';
@@ -25,14 +68,8 @@ function parseOpenAISSE(sseText: string): Record<string, unknown> {
     function: { name: string; arguments: string };
   }[] = [];
 
-  for (const line of sseText.split('\n')) {
-    if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
-    let chunk: Record<string, unknown>;
-    try {
-      chunk = JSON.parse(line.slice(6).trimEnd()) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
+  for (const { payload: chunk } of events) {
+    if (!chunk) continue;
 
     if (chunk.id) id = chunk.id as string;
     if (chunk.model) model = chunk.model as string;
@@ -101,7 +138,7 @@ function appendFragment(builder: Record<string, unknown>, field: string, fragmen
  *   event: content_block_start / content_block_delta / content_block_stop
  *   event: message_delta / message_stop
  */
-function parseAnthropicSSE(sseText: string): Record<string, unknown> {
+function parseAnthropicSSE(events: DecodedSseEvent[]): Record<string, unknown> {
   let id = '';
   let model = '';
   let stopReason = '';
@@ -110,33 +147,8 @@ function parseAnthropicSSE(sseText: string): Record<string, unknown> {
   // Track in-progress blocks by index
   const blockBuilders: Map<number, Record<string, unknown>> = new Map();
 
-  const lines = sseText.split('\n');
-  let currentEvent = '';
-  let pendingData = '';
-
-  for (const line of lines) {
-    if (line.startsWith('event: ')) {
-      currentEvent = line.slice(7).trim();
-      continue;
-    }
-    if (line.trimEnd() === '') {
-      currentEvent = '';
-      pendingData = '';
-      continue;
-    }
-    if (!line.startsWith('data: ')) continue;
-
-    // The payload may span several `data` lines, so keep adding until it parses.
-    pendingData += line.slice(6);
-    let data: Record<string, unknown>;
-    try {
-      data = JSON.parse(pendingData) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-    const event = currentEvent;
-    currentEvent = '';
-    pendingData = '';
+  for (const { type: event, payload: data } of events) {
+    if (!data) continue;
 
     if (event === 'message_start') {
       const msg = data.message as Record<string, unknown> | undefined;
@@ -210,7 +222,7 @@ function parseAnthropicSSE(sseText: string): Record<string, unknown> {
  *          response.output_text.delta / response.function_call_arguments.delta /
  *          response.output_item.done / response.completed
  */
-function parseOpenAIResponsesSSE(sseText: string): Record<string, unknown> {
+function parseOpenAIResponsesSSE(events: DecodedSseEvent[]): Record<string, unknown> {
   let id = '';
   let model = '';
   let status = 'completed';
@@ -219,24 +231,8 @@ function parseOpenAIResponsesSSE(sseText: string): Record<string, unknown> {
   // Track in-progress output items by index
   const builders: Map<number, Record<string, unknown>> = new Map();
 
-  const lines = sseText.split('\n');
-  let currentEvent = '';
-
-  for (const line of lines) {
-    if (line.startsWith('event: ')) {
-      currentEvent = line.slice(7).trim();
-      continue;
-    }
-    if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
-
-    let data: Record<string, unknown>;
-    const event = currentEvent;
-    currentEvent = '';
-    try {
-      data = JSON.parse(line.slice(6).trimEnd()) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
+  for (const { type: event, payload: data } of events) {
+    if (!data) continue;
 
     if (event === 'response.created' || event === 'response.completed') {
       if (data.id) id = data.id as string;
@@ -274,9 +270,7 @@ function parseOpenAIResponsesSSE(sseText: string): Record<string, unknown> {
     } else if (event === 'response.function_call_arguments.delta') {
       const idx = data.output_index as number;
       const builder = builders.get(idx);
-      if (builder && typeof data.delta === 'string') {
-        builder.arguments = ((builder.arguments as string) ?? '') + data.delta;
-      }
+      if (builder) appendFragment(builder, 'arguments', data.delta);
     } else if (event === 'response.output_item.done') {
       const idx = data.output_index as number;
       const item = data.item as Record<string, unknown>;
@@ -308,13 +302,13 @@ export function parseSSEResponse(
   sseBytes: Uint8Array,
   format: RequestFormat,
 ): Record<string, unknown> {
-  // SSE lines may end in CRLF, LF or CR; normalize so the parsers can split on LF.
+  // SSE lines may end in CRLF, LF or CR; normalize so a blank line is always two LFs.
   const text = decoder.decode(sseBytes).replace(/\r\n?/g, '\n');
 
   // If the body looks like plain JSON (no SSE markers), parse it directly.
   // This handles cases where the provider returns a non-streaming response
   // from a streaming endpoint (e.g. error responses, or testing mocks).
-  if (!text.split('\n').some(l => l.startsWith('data: ') || l.startsWith('event: '))) {
+  if (!text.split('\n').some(l => l.startsWith('data:') || l.startsWith('event:'))) {
     try {
       return JSON.parse(text) as Record<string, unknown>;
     } catch {
@@ -322,7 +316,8 @@ export function parseSSEResponse(
     }
   }
 
-  if (format === 'openai-responses') return parseOpenAIResponsesSSE(text);
-  return format === 'openai' ? parseOpenAISSE(text) : parseAnthropicSSE(text);
+  const events = text.split(/\n{2,}/).map(decodeSseEvent);
+  if (format === 'openai-responses') return parseOpenAIResponsesSSE(events);
+  return format === 'openai' ? parseOpenAISSE(events) : parseAnthropicSSE(events);
 }
 

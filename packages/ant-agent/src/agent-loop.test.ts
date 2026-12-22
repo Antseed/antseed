@@ -351,6 +351,68 @@ describe('runAgentLoopStream — multiline SSE payloads', () => {
     });
     expect(text).toContain('Final answer');
   });
+
+  it('hides an internal tool call whose name key and value are on separate data lines', async () => {
+    const splitName = sse('content_block_start', { type: 'content_block_start', index: 1, content_block: KNOWLEDGE_CALL })
+      .replace('"name":', '"name":\ndata: ');
+    const first = ITER1_SSE.replace(knowledgeCallSse(1)[0], splitName);
+    expect(first).toContain('"name":\ndata: "antseed_load_knowledge"');
+    let calls = 0;
+
+    const { text } = await runLoop(streamFake([first, ITER2_SSE], [[], []], () => { calls++; }));
+
+    expect(calls).toBe(2);
+    const { payloads } = expectWellFormedSse(text);
+    expect(text).not.toContain('antseed_');
+    expect(payloads.filter(p => p.type === 'message_start')).toHaveLength(1);
+    expect(payloads.filter(p => p.type === 'message_stop')).toHaveLength(1);
+    expect(payloads.at(-1)!.type).toBe('message_stop');
+    expect(assembleBlocks(payloads).map(block => block.text)).toEqual(['Hello buyer', 'Final answer']);
+  });
+
+  it('replays a signature whose data lines come with and without a space after the colon', async () => {
+    const signature = sse('content_block_delta', {
+      type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'upstream signature' },
+    });
+    const spaced = signature.replace('"delta":', '\ndata:"delta":');
+    const unspaced = signature.replace('data: ', 'data:').replace('"delta":', '\ndata: "delta":');
+    const first = [
+      messageStart,
+      sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: 'Plan', signature: '' } }),
+      spaced,
+      unspaced,
+      sse('content_block_stop', stop(0)),
+      ...knowledgeCallSse(1),
+      messageStop,
+    ].join('');
+    const requests: Array<{ messages: Array<{ content: unknown[] }> }> = [];
+
+    await runLoop(streamFake([first, ITER2_SSE], [[], []], req => {
+      requests.push(JSON.parse(decoder.decode(req.body)));
+    }));
+
+    expect(requests).toHaveLength(2);
+    expect(requests[1].messages.at(-2)!.content[0]).toEqual({
+      type: 'thinking', thinking: 'Plan', signature: 'upstream signatureupstream signature',
+    });
+  });
+
+  it('keeps the blank line after a remapped event that mixes line endings', async () => {
+    const [head, tail] = JSON.stringify(delta(0, 'Final answer')).split('"delta":');
+    const second = [
+      messageStart,
+      sse('content_block_start', start(0)),
+      `event: content_block_delta\ndata: ${head}\rdata: "delta":${tail}\n\n`,
+      sse('content_block_stop', stop(0)),
+      messageStop,
+    ].join('');
+
+    const { text } = await runLoop(streamFake([ITER1_SSE, second], [[], []]));
+
+    // Read the stream as a client does: a CR followed by an LF is one line ending.
+    const { payloads } = expectWellFormedSse(text.replace(/\r\n?/g, '\n'));
+    expect(assembleBlocks(payloads).map(block => block.text)).toEqual(['Hello buyer', 'Final answer']);
+  });
 });
 
 describe('runAgentLoopStream — chunk-boundary handling', () => {
