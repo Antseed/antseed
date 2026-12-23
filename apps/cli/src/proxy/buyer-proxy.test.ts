@@ -1825,6 +1825,48 @@ test('a pinned JSON request sent as text/plain goes through the provider with it
     await invokeProxy(proxy, makeProxyRequest({ headers: { 'content-type': 'text/plain', 'x-antseed-pin-peer': both.peerId }, body: { model, messages: [] } }))
     assert.equal(sent!.headers['x-antseed-provider'], 'openai', model)
   }
+
+  // Each provider spells the model its own way: the buyer reads the exact one.
+  const spelled: PeerInfo = {
+    ...seller, providers: ['other', 'openai'],
+    providerPricing: { other: { defaults: flat(1), services: { 'glm-5': flat(1) } }, openai: { defaults: flat(1), services: { 'GLM-5': flat(4) } } },
+    providerServiceApiProtocols: { other: { services: { 'glm-5': chat } }, openai: { services: { 'GLM-5': chat } } },
+  }
+  const spelledProxy = makeBuyerProxyWithPeers([spelled], [spelled], permissiveRouter())
+  captureProxyRequests(spelledProxy, (request) => { sent = request })
+  await invokeProxy(spelledProxy, makeProxyRequest({ headers: { 'content-type': 'text/plain', 'x-antseed-pin-peer': spelled.peerId }, body: { model: 'GLM-5', messages: [] } }))
+  assert.equal(sent!.headers['x-antseed-provider'], undefined)
+})
+
+test('the local router does not refuse a pin for a default price or a second spelling that is not billed, and the cap still judges the billed price', async () => {
+  const flat = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
+  const form = '--b\r\nContent-Disposition: form-data; name="model"\r\n\r\nm\r\n--b\r\nContent-Disposition: form-data; name="image"; filename="a.png"\r\nContent-Type: image/png\r\n\r\nPNG\r\n--b--\r\n'
+  const text = { protocol: 'openai-chat-completions', headers: { 'content-type': 'text/plain;charset=UTF-8' }, body: { model: 'm', messages: [] } }
+  const image = { protocol: 'openai-images', path: '/v1/images/edits', headers: { 'content-type': 'multipart/form-data; boundary=b' }, rawBody: form }
+  const json = { ...text, headers: { 'content-type': 'application/json' } }
+  const maxPricing = flat(3)
+  const router = await localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: maxPricing }) })
+  const send = async ({ protocol, ...request }: typeof text | typeof image, [first, second]: [string, string], price: number, named?: string): Promise<number> => {
+    const seller = makePeer('a', [first, second])
+    seller.reputationScore = 90
+    seller.providerPricing = { [first]: { defaults: flat(1), services: {} }, [second]: { defaults: flat(9), services: { m: flat(price) } } }
+    seller.providerServiceApiProtocols = { [first]: { services: { other: ['anthropic-messages'] } }, [second]: { services: { m: [protocol] } } } as PeerInfo['providerServiceApiProtocols']
+    const proxy = makeBuyerProxyWithPeers([seller], [seller], router, undefined, undefined, undefined, { maxPricing })
+    let sent = 0
+    captureProxyRequests(proxy, () => { sent += 1 })
+    const headers = { ...request.headers, 'x-antseed-pin-peer': seller.peerId, ...(named ? { 'x-antseed-provider': named } : {}) }
+    const { statusCode } = await invokeProxy(proxy, makeProxyRequest({ ...request, headers }))
+    assert.equal(sent, statusCode === 200 ? 1 : 0)
+    return statusCode
+  }
+  for (const [name, request] of Object.entries({ text, image, json })) {
+    assert.equal(await send(request, ['a', 'b'], 2), 200, name)
+    assert.equal(await send(request, ['a', 'b'], 4), 502, name)
+  }
+  // Two names that differ only in case, and one the request names itself: judged by its default, as before.
+  assert.equal(await send(json, ['B', 'b'], 2), 200)
+  assert.equal(await send(json, ['B', 'b'], 4), 502)
+  assert.equal(await send(text, ['a', 'b'], 2, 'b'), 502)
 })
 
 test('a multipart request reaches the seller naming the routed service', async () => {

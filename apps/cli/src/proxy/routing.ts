@@ -274,7 +274,7 @@ export function findExactAdvertisedServiceOffer(
  */
 export function withPlanProvider(request: SerializedHttpRequest, peer: PeerInfo, provider: string, service: string | null): SerializedHttpRequest {
   const model = service ? null : requestBodyService(request)
-  const has = (candidate: string): boolean => findExactAdvertisedServiceOffer(peer, candidate, model!, true) !== null
+  const has = (candidate: string): boolean => findExactAdvertisedServiceOffer(peer, candidate, model!, true)?.serviceId === model
   return model && !has(provider) && peer.providers.some(has) ? request : withProviderHeader(request, provider)
 }
 

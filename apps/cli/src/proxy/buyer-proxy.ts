@@ -6028,7 +6028,8 @@ export class BuyerProxy {
       }
     }
     const pinnedCapRejection = this._maxPricingRejection(pinnedPolicyRequest, selectedPeer)
-    if (pinnedCapRejection || !peerAllowedByPolicy(policyRouter, pinnedPolicyRequest, selectedPeer)) {
+    // A router may read another provider's price for the pin, or only the default of the one it is sent through: either view will do.
+    if (pinnedCapRejection || ![pinnedRequest, pinnedPolicyRequest].some((view) => peerAllowedByPolicy(policyRouter, view, selectedPeer))) {
       log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy${pinnedCapRejection ? ` (${pinnedCapRejection})` : ''}`)
       return dispatchFailure(502, { 'content-type': 'text/plain' },
         `Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is outside your buyer routing policy. `
