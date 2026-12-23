@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { loadConfig } from '../../../config/loader.js'
-import { createWebCheckoutServer } from './deposit.js'
+import type { Ora } from 'ora'
+import type { DepositWatchEvent } from '../../../proxy/deposit-watcher.js'
+import { createWebCheckoutServer, renderEvent } from './deposit.js'
 
 test('the pay page deposits into the contract of the selected config, not the data directory config', async (t) => {
   const dataDir = await mkdtemp(join(tmpdir(), 'antseed-deposit-'))
@@ -22,7 +24,32 @@ test('the pay page deposits into the contract of the selected config, not the da
 
   const server = await createWebCheckoutServer(await loadConfig(configPath), { dataDir, configPath }, () => {})
   t.after(() => server.close())
-  const body = (await server.inject({ method: 'GET', url: '/api/config' })).body.toLowerCase()
-  assert.ok(body.includes(selected), body)
-  assert.ok(!body.includes(other), body)
+  const response = await server.inject({ method: 'GET', url: '/api/config' })
+  assert.equal(response.json<{ depositsContractAddress: string }>().depositsContractAddress.toLowerCase(), selected)
+})
+
+test('a refusal the watcher finds is said once before USDC arrives, and small amounts name the first-deposit minimum', () => {
+  const said: string[] = []
+  const spinner = { text: '', warn: (text: string) => { said.push(text) }, start: (text: string) => { spinner.text = text } }
+  const ctx = { unsupported: false, initialTotal: 0n }
+  const render = (event: Partial<DepositWatchEvent>) => renderEvent(spinner as unknown as Ora, { seq: 1, at: 1, phase: 'deferred', ...event }, ctx)
+  const refusal = { reason: 'unsupported-wallet', error: 'Add it yourself.' } as const
+
+  render(refusal)
+  render(refusal)
+  assert.equal(said.length, 1)
+  assert.match(said[0]!, /Add it yourself\./)
+  assert.equal(ctx.unsupported, true)
+
+  render({ ...refusal, amountBaseUnits: '500000' })
+  assert.match(said[1]!, /holds 0\.5 USDC\. A first deposit is at least 1\.0 USDC/)
+  render({ ...refusal, amountBaseUnits: '1000000' })
+  ctx.initialTotal = 1n
+  render({ ...refusal, amountBaseUnits: '500000' })
+  assert.doesNotMatch(said.slice(2).join(), /at least/)
+
+  // The wallet works again.
+  render({})
+  assert.equal(ctx.unsupported, false)
+  assert.match(spinner.text, /^Waiting for USDC/)
 })

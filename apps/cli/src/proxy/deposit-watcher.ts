@@ -137,7 +137,7 @@ const SWEEP_POLL_INTERVAL_MS = 1_000
 const SWEEP_RETRY_COOLDOWN_MS = 60_000
 // AntseedDeposits enforces a minimum first deposit (net of the fee). Read
 // from the contract; this is the fallback when the read fails.
-const MIN_FIRST_DEPOSIT_BASE_UNITS = 1_000_000n
+export const MIN_FIRST_DEPOSIT_BASE_UNITS = 1_000_000n
 // Minimum top-up when the sweep is clamped by the credit-limit headroom:
 // at least this much, and at least TOPUP_LIMIT_DIVISOR-th of the credit
 // limit. Without it, a wallet holding more than the remaining headroom
@@ -388,6 +388,7 @@ export class DepositWatcher {
       relayClient.fee(),
       this._readMinFirstDeposit(),
     ])
+
     const depositsBalance = deposits.available + deposits.reserved
     // Below the sweepable minimum (fee, plus the contract's deposit floor —
     // applied to every sweep, not only the first, so dust never pays a relay
@@ -505,7 +506,8 @@ export class DepositWatcher {
     const refuses = await relayClient.refusesPlainSignature(wallet, usdcAddress)
     if (this._stopped) return
     if (refuses) this._emitUnsupported(repeat)
-    else if (this._lastEvent?.reason === 'unsupported-wallet') this._lastEvent = null
+    // It works again: an event, so that whoever shows the refusal drops it.
+    else if (this._lastEvent?.reason === 'unsupported-wallet') this._emit({ phase: 'deferred' })
   }
 
   /**

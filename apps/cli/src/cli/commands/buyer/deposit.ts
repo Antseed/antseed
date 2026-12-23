@@ -17,6 +17,7 @@ import { AntseedNode, peerRelaysSweeps, type DepositRelayClient } from '@antseed
 import { standaloneBuyerNodeOptions } from '../../../config/buyer-network.js'
 import {
   DepositWatcher,
+  MIN_FIRST_DEPOSIT_BASE_UNITS,
   UNSUPPORTED_WALLET_MESSAGE,
   reserveBaseUnits,
   supersedesSweepReceipt,
@@ -100,12 +101,18 @@ async function startWebCheckout(config: AntseedConfig, paths: DepositPaths, amou
 // ─── Watch rendering ───
 
 /** Render a watcher event onto the spinner; returns true when the flow is done. */
-function renderEvent(spinner: Ora, event: DepositWatchEvent): boolean {
+export function renderEvent(spinner: Ora, event: DepositWatchEvent, ctx: Pick<WatchContext, 'unsupported' | 'initialTotal'>): boolean {
   if (event.reason === 'unsupported-wallet') {
     // Printed for good: the spinner line is too short for what the user has to do.
     if (event.amountBaseUnits) {
-      spinner.warn(chalk.yellow(`The wallet holds ${formatUsdc(BigInt(event.amountBaseUnits))} USDC. ${event.error} Or run \`antseed buyer deposit --onchain <usdc>\`.`))
+      const amount = BigInt(event.amountBaseUnits)
+      const minimum = ctx.initialTotal === 0n && amount < MIN_FIRST_DEPOSIT_BASE_UNITS
+        ? ` A first deposit is at least ${formatUsdc(MIN_FIRST_DEPOSIT_BASE_UNITS)} USDC, so send more first.` : ''
+      spinner.warn(chalk.yellow(`The wallet holds ${formatUsdc(amount)} USDC.${minimum} ${event.error} Or run \`antseed buyer deposit --onchain <usdc>\`.`))
+    } else if (!ctx.unsupported) {
+      spinner.warn(chalk.yellow(event.error))
     }
+    ctx.unsupported = true
     spinner.start('Waiting for USDC to arrive (Ctrl+C to stop watching)...')
     return false
   }
@@ -122,6 +129,10 @@ function renderEvent(spinner: Ora, event: DepositWatchEvent): boolean {
         const need = BigInt(event.minRequiredBaseUnits ?? '0')
         const shortfall = need > have ? need - have : 0n
         spinner.text = `Waiting for more USDC: the wallet holds ${formatUsdc(have)} USDC but a deposit needs ${formatUsdc(need)} USDC (minimum plus relay fee). Send ${formatUsdc(shortfall)} USDC more.`
+      } else if (!event.reason) {
+        // The wallet no longer refuses sweeps.
+        ctx.unsupported = false
+        spinner.text = 'Waiting for USDC to arrive (Ctrl+C to stop watching)...'
       } else {
         spinner.text = 'Deposit deferred: your deposits balance is at its credit limit. Funds stay in the wallet and sweep when headroom frees up.'
       }
@@ -242,7 +253,7 @@ async function watchViaDaemon(ctx: WatchContext, port: number): Promise<void> {
     const event = current.status?.lastEvent
     if (event && event.seq > lastSeq) {
       lastSeq = event.seq
-      if (renderEvent(spinner, event)) await finish()
+      if (renderEvent(spinner, event, ctx)) await finish()
     }
     const sweeping = current.status?.sweepInFlight === true || event?.phase === 'sweeping'
     if (Date.now() - lastBalanceCheckAt > BALANCE_CHECK_INTERVAL_MS) {
@@ -297,7 +308,7 @@ async function watchStandalone(
     getReceipt: async (authNonce) =>
       latestReceipt && latestReceipt.payload.authNonce === authNonce ? latestReceipt.payload : null,
     onEvent: (event) => {
-      if (renderEvent(spinner, event)) credited = true
+      if (renderEvent(spinner, event, ctx)) credited = true
     },
     idleIntervalMs: null,
   })

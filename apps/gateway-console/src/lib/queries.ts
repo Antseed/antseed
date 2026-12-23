@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, type ApiClient, type UsageFilter } from '../api'
 import type { Workspace } from '../api/types'
 import { isDepositPending } from './channels'
+import { usdcToNumber } from './format'
 
 /**
  * Query keys. One key holds one shape: the first segment groups a resource
@@ -168,7 +169,7 @@ export function useWallet(workspaceId: string, enabled = true) {
     enabled,
     // While a payment is moving into the credits, check again until it lands, so nobody has to reload.
     // Also for a wallet that refuses automatic deposits: the user adds that USDC, and more can arrive.
-    refetchInterval: (query) => (query.state.data && isDepositPending({ ...query.state.data, deposit: undefined }) ? 5_000 : false),
+    refetchInterval: ({ state: { data } }) => (data && (isDepositPending(data) || (data.deposit.event?.reason === 'unsupported-wallet' && usdcToNumber(data.walletUsdc) > 0)) ? 5_000 : false),
   })
 }
 

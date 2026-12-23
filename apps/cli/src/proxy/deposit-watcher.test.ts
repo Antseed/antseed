@@ -528,5 +528,8 @@ test('deposit watcher tells a reopened deposit flow again, but not every heartbe
   chain.walletBalance = 0n
   watcher.applyBalance(0n)
   watcher.promote()
-  await waitFor(() => watcher.status().lastEvent === null)
+  // Said as an event of its own, so a desktop that shows the refusal drops it.
+  await waitFor(() => events.at(-1)!.reason === undefined)
+  assert.equal(events.at(-1)!.phase, 'deferred')
+  assert.equal(watcher.status().lastEvent, events.at(-1))
 })

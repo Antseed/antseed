@@ -697,7 +697,9 @@ function LocalDepositView({ onSelectView }: Props) {
             {/* Primary path — always the antseed-pay Crossmint card checkout,
                 regardless of region (the pay page shows its own dead-end
                 screen where it can't serve). Delivers to the hot wallet the
-                deposit watcher sweeps. */}
+                deposit watcher sweeps. Open on purpose before the wallet check
+                answers, as is the QR code: USDC in a wallet that refuses the
+                sweep is safe, and stuckUsdcCard says how to add it. */}
             <button
               type="button"
               className={styles.funCta}
@@ -889,6 +891,7 @@ function LocalDepositView({ onSelectView }: Props) {
           {amountForm}
 
           <VprCard className={styles.payCard}>
+            {/* Not held back by the wallet check either: see the card checkout. */}
             {watchInfo ? (
               <StyledQr text={buildUsdcPaymentUri(watchInfo, amount)} label="Scan to send USDC on Base" />
             ) : (
