@@ -1,6 +1,6 @@
 /**
- * A seller killed around a top-up, then started again over the same store,
- * against a live buyer. Everything is real except the chain: the seller and
+ * A seller killed or stopped around a top-up, then started again over the same
+ * store, against a live buyer. Everything is real except the chain: the seller and
  * buyer managers, the negotiator, both request handlers, the channel stores
  * and the frames. The fake chain applies AntseedChannels' rules for the calls a
  * seller makes (amounts, the top-up threshold, signatures, deposit locks), each
@@ -25,6 +25,7 @@ import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { ProxyMux } from '../src/proxy/proxy-mux.js';
 import { SellerRequestHandler } from '../src/seller-request-handler.js';
+import { AntseedNode } from '../src/node.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import { ConnectionState } from '../src/types/connection.js';
 
@@ -244,7 +245,7 @@ describe('a seller restarted around a top-up', () => {
       emit: () => false,
     });
     const process = {
-      dataDir, store, payments, alive: true,
+      dataDir, store, payments, handler, alive: true,
       /** Later top-ups of the buyer never reach this process. */
       missesTopUps: false,
       paymentMux: undefined as unknown as PaymentMux,
@@ -309,6 +310,28 @@ describe('a seller restarted around a top-up', () => {
     buyerConn = connectBuyer();
     await finish(seller.payments.validateHydratedChannels());
     await finish(seller.payments.checkTimeouts());
+  }
+
+  /** The node's own stop() over this seller process: returns how long it took and what the buyer had signed by its end. */
+  async function stopSeller(channelId: string): Promise<{ tookMs: number; signed: bigint }> {
+    const conn = { get state() { return buyerConn.state; }, drainOutgoing: async () => true };
+    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 60_000 });
+    Object.assign(node, {
+      _started: true, _sellerHandler: seller.handler, _sellerPaymentManager: seller.payments, _channelStore: seller.store,
+      _connectionManager: {
+        connections: new Map([[buyerPeer, conn]]), getConnection: () => conn,
+        closeAll: () => { buyerConn.state = ConnectionState.Closed; negotiator.onPeerDisconnect(sellerPeer); },
+      },
+    });
+    const startedAt = Date.now();
+    await finish(node.stop());
+    const tookMs = Date.now() - startedAt;
+    const stored = new ChannelStore(seller.dataDir);
+    try {
+      return { tookMs, signed: BigInt(stored.getChannel(channelId)!.authMax) };
+    } finally {
+      stored.close();
+    }
   }
 
   /** The connection drops between two requests; the seller keeps running. */
@@ -560,6 +583,56 @@ describe('a seller restarted around a top-up', () => {
     await restartSeller();
     expect(seller.store.getChannel(channelId)?.latestReserveAuthSig).toBeNull();
     await serveClients(16);
+
+    await expectPaidOnSameChannel(channelId, signed);
+  }, TEST_TIMEOUT_MS);
+
+  it('has the work past the deposit signed for when stopped while the top-up is being mined', async () => {
+    const channelId = await openChannel();
+    while (!seller.payments.isTopUpRunning(channelId)) await serve(channelId, 23_201n);
+    const spent = OPENING_RESERVE + 40_000n;
+    const last = spent - seller.payments.getCumulativeSpend(channelId);
+    seller.payments.recordSpend(channelId, last);
+    buyer.recordDeliveredResponse(sellerPeer, 'last', { costUsdc: last });
+    const asked = vi.spyOn(seller.paymentMux, 'sendNeedAuth');
+
+    expect((await stopSeller(channelId)).signed).toBe(spent);
+    // The buyer is told the raised deposit, not the one before the top-up.
+    expect(asked).toHaveBeenCalledOnce();
+    expect(asked.mock.calls[0]![0].deposit).toBe(chain.read(channelId).deposit.toString());
+    await restartSeller();
+    await serveClients(2);
+
+    await expectPaidOnSameChannel(channelId, spent);
+  }, TEST_TIMEOUT_MS);
+
+  it('collects what the buyer signed when stopped, not killed, before it hears that its top-up was mined', async () => {
+    const { channelId, signed } = await servePastUnseenTopUp();
+
+    const stop = await stopSeller(channelId);
+    // Nothing can be signed for in time: the stop does not wait longer than its 5 seconds, and the restart collects.
+    expect(stop.signed).toBeLessThan(signed);
+    expect(stop.tookMs).toBeLessThan(6_000);
+    await restartSeller();
+    await serveClients(16);
+
+    await expectPaidOnSameChannel(channelId, signed);
+  }, TEST_TIMEOUT_MS);
+
+  it('collects what the buyer signed when stopped again right after the ask of a restart', async () => {
+    const { channelId, signed } = await servePastUnseenTopUp();
+
+    await restartSeller();
+    const asked = vi.spyOn(seller.paymentMux, 'sendPaymentRequired');
+    const client = send();
+    while (asked.mock.calls.length === 0) {
+      await drain();
+      await vi.advanceTimersByTimeAsync(LATENCY_MS);
+    }
+    expect((await stopSeller(channelId)).signed).toBe(signed);
+    await finish(client);
+    await restartSeller();
+    await serveClients(4);
 
     await expectPaidOnSameChannel(channelId, signed);
   }, TEST_TIMEOUT_MS);
