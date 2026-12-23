@@ -45,7 +45,8 @@ library BillingCodes {
 ///         Verdicts and submission rules: any auditor holding `ROLE_BILLING` may submit one model's
 ///         sorted `(agent, service)` results about the current epoch only, named as `expectedEpoch` so a
 ///         submission that lands after the epoch moved on reverts (`EpochChanged`). Unknown agents and
-///         agents owned by the auditor or by its payout address are skipped without reverting the batch.
+///         the auditor's own are skipped without reverting the batch. Its own are those owned by the
+///         auditor, by its payout address or by another address with the same payout address in that epoch.
 ///         A `CLEAN` or `UNDETERMINED`
 ///         verdict records once `requiredCleanReports` or `requiredUndeterminedReports` reporters
 ///         report it (default 1). A check bit, observe-only or not, confirms once
