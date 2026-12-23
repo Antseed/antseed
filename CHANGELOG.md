@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Ant agents (`@antseed/ant-agent`, CLI) now preserve buyer-provided request fields in OpenAI Responses answers and streamed events, and deliver streams with echoed tool definitions correctly.
+
 ## 2026-12-27 — CLI 0.1.291, Node 0.2.213, Desktop 0.2.121
 
 ### Packages

@@ -19,6 +19,7 @@ import {
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
 import { parseSSEResponse } from './sse-parser.js';
+import { answeredRequest, createEventRestorer, restoreJson, startsWholeBody, type AnsweredRequest } from './buyer-request.js';
 import { TOOL_PREFIX } from './tools.js';
 
 const encoder = new TextEncoder();
@@ -68,7 +69,7 @@ function debugLog(...args: unknown[]): void {
  * match two consecutive line endings in any mix. A CR followed by LF is one
  * CRLF ending, never two.
  */
-const SSE_EVENT_DELIMITER = /(?:\r\n|\n|\r(?!\n))(?:\r\n|\n|\r(?!\n))/;
+const SSE_EVENT_DELIMITER = /(?:\r\n|\n|\r(?!\n))(?:\r\n|\n|\r(?!\n))/g;
 
 /**
  * Re-frame raw network chunks into complete SSE events.
@@ -78,14 +79,24 @@ const SSE_EVENT_DELIMITER = /(?:\r\n|\n|\r(?!\n))(?:\r\n|\n|\r(?!\n))/;
  * must only ever see (and forward) whole events: buffering partial events
  * across chunks prevents a truncated event from reaching the buyer and a
  * legitimate event tail from being glued to (or dropped with) the next chunk.
+ *
+ * With `wholeBody`, a body that starts as JSON or a page of markup is one event:
+ * a blank line inside it ends nothing.
  */
-function createSseEventBuffer(): { push: (data: Uint8Array) => string[]; flush: () => string[] } {
+function createSseEventBuffer(wholeBody = false): { push: (data: Uint8Array) => string[]; flush: () => string[] } {
   const streamDecoder = new TextDecoder();
   let buffer = '';
+  let endsInCr = false;
+  let scanned = 0; // where the next search for a delimiter starts
+  let isWhole = wholeBody ? undefined : false; // undefined until the body's start tells
 
   function drain(final: boolean): string[] {
+    isWhole ??= startsWholeBody(buffer);
+    if (isWhole !== false && !final) return [];
+
     const events: string[] = [];
-    for (;;) {
+    while (!isWhole) {
+      SSE_EVENT_DELIMITER.lastIndex = scanned;
       const match = SSE_EVENT_DELIMITER.exec(buffer);
       if (!match) break;
       const end = match.index + match[0].length;
@@ -94,7 +105,10 @@ function createSseEventBuffer(): { push: (data: Uint8Array) => string[]; flush: 
       if (!final && end === buffer.length && buffer.endsWith('\r')) break;
       events.push(buffer.slice(0, end));
       buffer = buffer.slice(end);
+      scanned = 0;
     }
+    // A delimiter is at most four characters, so three of them may have arrived.
+    scanned = Math.max(0, buffer.length - 3);
     if (final && buffer.length > 0) {
       events.push(buffer);
       buffer = '';
@@ -104,8 +118,12 @@ function createSseEventBuffer(): { push: (data: Uint8Array) => string[]; flush: 
 
   return {
     push: (data: Uint8Array): string[] => {
-      buffer += streamDecoder.decode(data, { stream: true });
-      return drain(false);
+      const text = streamDecoder.decode(data, { stream: true });
+      buffer += text;
+      // Text without a line end completes no event, unless it follows a CR that waited for its LF.
+      const canEnd = endsInCr || /[\r\n]/.test(text);
+      if (text !== '') endsInCr = text.endsWith('\r');
+      return canEnd || isWhole === undefined ? drain(false) : [];
     },
     flush: (): string[] => {
       buffer += streamDecoder.decode();
@@ -185,7 +203,7 @@ function eventHasInternalToolCall(event: string, format: RequestFormat): boolean
 function prepareBody(
   req: SerializedHttpRequest,
   resolve: AgentResolver,
-): { body: Record<string, unknown>; agent: ResolvedAgent; reqTag: string } | null {
+): { body: Record<string, unknown>; buyerInstructions: unknown; agent: ResolvedAgent; reqTag: string } | null {
   let body: Record<string, unknown>;
   try {
     body = JSON.parse(decoder.decode(req.body)) as Record<string, unknown>;
@@ -196,6 +214,7 @@ function prepareBody(
   const agent = resolve(body);
   if (!agent) return null;
 
+  const buyerInstructions = body.instructions;
   const { definition, tools } = agent;
   const willInjectTools = tools.length > 0 && !isToolChoiceForced(body);
   const reqTag = `[AntAgent] ${req.method} ${req.path} (reqId=${req.requestId.slice(0, 8)})`;
@@ -205,14 +224,102 @@ function prepareBody(
   body = injectSystemPrompt(body, systemPrompt, detectRequestFormat(req.path));
   body = injectTools(body, tools, detectRequestFormat(req.path));
 
-  return { body, agent, reqTag };
+  return { body, buyerInstructions, agent, reqTag };
+}
+
+type RequestHandlers = Pick<Provider, 'handleRequest' | 'handleRequestStream'>;
+
+/**
+ * Wrap the inner provider so every Responses answer it gives, whole or
+ * streamed, echoes the buyer's own request fields. The loop only ever sees the
+ * restored answer, so no way out of it needs its own handling. Other formats
+ * echo no request fields and use the provider as it is.
+ */
+function withBuyerFields(inner: RequestHandlers, format: RequestFormat, buyerInstructions: unknown): RequestHandlers {
+  if (format !== 'openai-responses') return inner;
+
+  /** Restore a body that is one JSON object or list; null for any other body. */
+  const restoreJsonBody = (response: SerializedHttpResponse, request: AnsweredRequest): SerializedHttpResponse | null => {
+    const restored = restoreJson(decoder.decode(response.body), request);
+    return restored === null ? null : { ...response, body: encoder.encode(restored) };
+  };
+
+  const restoreBody = (response: SerializedHttpResponse, request: AnsweredRequest): SerializedHttpResponse => {
+    if (!response.body?.length) return response;
+    const whole = restoreJsonBody(response, request);
+    if (whole) return whole;
+    const eventBuffer = createSseEventBuffer(true);
+    const events = [...eventBuffer.push(response.body), ...eventBuffer.flush()];
+    const restored = events.map(createEventRestorer(request)).filter(event => event !== null);
+    return { ...response, body: encoder.encode(restored.join('')) };
+  };
+
+  const answered = (req: SerializedHttpRequest): AnsweredRequest => answeredRequest(buyerInstructions, () => decoder.decode(req.body));
+
+  let hasStarted = false; // A round's start reached the loop, which passes on only the first one.
+
+  return {
+    handleRequest: async (req) => restoreBody(await inner.handleRequest(req), answered(req)),
+    handleRequestStream: async (req, callbacks) => {
+      const eventBuffer = createSseEventBuffer(true);
+      const request = answered(req);
+      const restoreEvent = createEventRestorer(request);
+      const forwardEvent = (event: string): void => {
+        const restored = restoreEvent(event);
+        if (restored === null) return;
+        callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(restored), done: false });
+      };
+      const forward = (data: Uint8Array, done: boolean): void => {
+        callbacks.onResponseChunk({ requestId: req.requestId, data, done });
+      };
+      // A later round's whole JSON body that came with its start. Sent as a chunk, unless the chunks repeat it.
+      let startBody: Uint8Array | null = null;
+      const forwardStartBody = (): void => {
+        if (startBody) forward(startBody, false);
+        startBody = null;
+      };
+      const isFirst = !hasStarted;
+      let isStreamed = false;
+      let isDone = false;
+      const response = restoreBody(await inner.handleRequestStream!(req, {
+        ...callbacks,
+        onResponseStart: (res) => {
+          isStreamed = true;
+          hasStarted = true;
+          const whole = res.body?.length ? restoreJsonBody(res, request) : res;
+          if (whole && isFirst) return callbacks.onResponseStart(whole);
+          // The stream's first bytes go out as chunks, which the loop passes on in every round.
+          callbacks.onResponseStart({ ...res, body: new Uint8Array(0) });
+          if (whole) startBody = whole.body?.length ? whole.body : null;
+          else for (const event of eventBuffer.push(res.body)) forwardEvent(event);
+        },
+        onResponseChunk: (chunk) => {
+          isStreamed = true;
+          isDone ||= chunk.done;
+          if (startBody && decoder.decode(chunk.data).trim() !== '') startBody = null;
+          if (chunk.done) forwardStartBody();
+          forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (c) => { callbacks.onResponseChunk(c); });
+        },
+      }), request);
+      if (isStreamed && !isDone) {
+        // The provider ended its stream without a last chunk.
+        forwardStartBody();
+        for (const event of eventBuffer.flush()) forwardEvent(event);
+        forward(new Uint8Array(0), true);
+      } else if (!isStreamed && !isFirst) {
+        // The buyer already gets a stream, so an answer that did not come as one has to join it.
+        forward(response.body ?? new Uint8Array(0), true);
+      }
+      return response;
+    },
+  };
 }
 
 /**
  * Non-streaming agent loop. Runs tool iterations buffered, returns final response.
  */
 export async function runAgentLoop(
-  inner: Provider,
+  inner: RequestHandlers,
   req: SerializedHttpRequest,
   resolve: AgentResolver,
   options?: AgentLoopOptions,
@@ -223,6 +330,7 @@ export async function runAgentLoop(
   const { agent, reqTag } = prepared;
   let { body } = prepared;
   const format = detectRequestFormat(req.path);
+  inner = withBuyerFields(inner, format, prepared.buyerInstructions);
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
 
   // Force non-streaming for the buffered loop
@@ -280,7 +388,7 @@ export async function runAgentLoop(
  * throughout the entire conversation.
  */
 export async function runAgentLoopStream(
-  inner: Provider,
+  inner: RequestHandlers,
   req: SerializedHttpRequest,
   resolve: AgentResolver,
   callbacks: ProviderStreamCallbacks,
@@ -292,6 +400,7 @@ export async function runAgentLoopStream(
   const { agent, reqTag } = prepared;
   let { body } = prepared;
   const format = detectRequestFormat(req.path);
+  inner = withBuyerFields(inner, format, prepared.buyerInstructions);
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
   let headersSent = false;
   let messageStartSent = false;
