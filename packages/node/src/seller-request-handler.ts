@@ -294,10 +294,12 @@ interface BuyerUsageHold {
   tokens: number;
   /** The provider's slot, from its grant until the request ends. */
   slot: ProviderSlot | null;
+  /** The answer was a stream that reported an error of its own. */
+  streamFailed: boolean;
 }
 
-/** Why a request got no slot: a full queue, a buyer that left, or a payment that changed while it waited. */
-type SlotRefusal = 'warm_full' | 'cold_full' | 'cancelled' | 'unpaid';
+/** Why a request got no slot: a full queue, a buyer that left, a payment that changed while it waited, or a provider that threw. */
+type SlotRefusal = 'warm_full' | 'cold_full' | 'cancelled' | 'unpaid' | 'failed';
 
 /** Whether a request's channel can pay for it now. */
 type ChannelState = 'pays' | 'unsigned' | 'refused';
@@ -1203,26 +1205,35 @@ export class SellerRequestHandler {
         });
         return;
       }
+      const start = (): boolean => {
+        // Another request took the last free one: a retry pays, or learns that it is used up.
+        if (countFreeTier && !countFreeTier()) return false;
+        if (isBillable) spm!.beginBillableRequest(buyerPeerId);
+        return true;
+      };
       // Every wait for payment is over, so a queue place never goes to a request that cannot pay.
       if (queuesRequests) {
         const signal = requestSignal(request.requestId);
-        let refused = await this._takeSlot(provider, request, usageHold, signal, () => {
+        const refused = await this._takeSlot(provider, request, usageHold, signal, () => {
           if (signal?.aborted || spm?.connectionsClosed) return 'refused';
           if (oneOffChannelId) return spm!.oneOffCreateAcceptable(oneOffChannelId) ? 'pays' : 'refused';
           return billedChannelId ? this._channelState(billedChannelId, buyerPeerId, estimatedRequestCost) : 'pays';
-        }, (timeoutMs) => spm!.awaitAcceptedAtLeast(billedChannelId!, spm!.getCumulativeSpend(billedChannelId!), timeoutMs));
-        // Another request took the last free one: a retry pays, or learns that it is used up.
-        if (!refused && countFreeTier && !countFreeTier()) refused = 'unpaid';
+        }, (timeoutMs) => spm!.awaitAcceptedAtLeast(billedChannelId!, spm!.getCumulativeSpend(billedChannelId!), timeoutMs), start).catch((err): SlotRefusal => {
+          debugWarn(`[SellerHandler] Provider "${provider.name}" failed to give a slot: ${err instanceof Error ? err.message : err}`);
+          return 'failed';
+        });
         if (refused) {
+          // First: the channel this request claimed is closed even if its answer cannot be sent.
+          this._closeOneOffBestEffort(oneOffChannelId, 'seller busy');
           this._sendSellerBusy(mux, conn, verificationMux, responseAuthRequest, {
             buyerPeerId, providerName: provider.name, service: requestedModel, requestHash: wireRequestHash,
             channelId: oneOffChannelId ?? spm?.getChannelByPeer(buyerPeerId)?.sessionId ?? null, lane: refused,
           });
-          this._closeOneOffBestEffort(oneOffChannelId, 'seller busy');
           return;
         }
+      } else {
+        start();
       }
-      if (isBillable) spm!.beginBillableRequest(buyerPeerId);
       this.adjustProviderLoad(provider.name, 1);
       try {
         // A colony pool's worker serves on the payment the request carries: the
@@ -1552,6 +1563,7 @@ export class SellerRequestHandler {
         if (isBillable) spm!.endBillableRequest(buyerPeerId);
         const reportedUsage = responseUsage.freshInputTokens + responseUsage.outputTokens;
         // A served answer with no usage figure, reported or estimated, counts as what was reserved for it.
+        usageHold.streamFailed = streamOutcome.failed;
         usageHold.tokens = statusCode < 400 && reportedUsage + responseUsage.cachedInputTokens === 0 ? usageHold.estimate : reportedUsage;
       }
     };
@@ -1565,11 +1577,11 @@ export class SellerRequestHandler {
         );
         return;
       }
-      const usageHold: BuyerUsageHold = { reservation: null, estimate: 0, tokens: 0, slot: null };
+      const usageHold: BuyerUsageHold = { reservation: null, estimate: 0, tokens: 0, slot: null, streamFailed: false };
       try {
         await handleProxyRequest(request, usageHold);
       } finally {
-        usageHold.slot?.release();
+        usageHold.slot?.release(usageHold.streamFailed);
         usageHold.reservation?.finish(usageHold.tokens);
         this._inFlightRequestBytes.release(bodyBytes);
       }
@@ -1783,6 +1795,9 @@ export class SellerRequestHandler {
    * that only misses the buyer's signature for earlier work gives its slot back, waits for the signature without one
    * and queues again: a buyer's next request often gets its slot before the last one's signature is back. All of it
    * shares the one waiting time the provider gave the request at first.
+   *
+   * `start` counts the request as running, in the same turn as the last look at its payment: no close, spend or
+   * buyer that leaves can come between the two.
    */
   private async _takeSlot(
     provider: Provider,
@@ -1791,6 +1806,7 @@ export class SellerRequestHandler {
     signal: AbortSignal | undefined,
     paymentState: () => ChannelState,
     awaitSignature: (timeoutMs: number) => Promise<boolean>,
+    start: () => boolean,
   ): Promise<SlotRefusal | null> {
     let waitMs: number | undefined;
     while (true) {
@@ -1801,11 +1817,12 @@ export class SellerRequestHandler {
       let state = paymentState();
       if (state === 'pays') {
         answer.slot.bind(request);
-        return null;
+        return start() ? null : 'unpaid';
       }
       hold.slot = null;
       answer.slot.release();
-      while (state === 'unsigned' && await awaitSignature(Math.max(0, deadline - performance.now()))) state = paymentState();
+      const left = new Promise<boolean>((resolve) => { signal?.addEventListener('abort', () => resolve(false), { once: true }); });
+      while (state === 'unsigned' && await Promise.race([awaitSignature(Math.max(0, deadline - performance.now())), left])) state = paymentState();
       waitMs = deadline - performance.now();
       if (state !== 'pays' || waitMs <= 0) return 'unpaid';
     }

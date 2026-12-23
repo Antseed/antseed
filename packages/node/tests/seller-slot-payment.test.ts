@@ -124,6 +124,8 @@ function makeSeller(acquireSlot: Provider['acquireSlot'], options: { video?: boo
 
 const slot = (release: () => void, waitLeftMs = 3_000) => ({ waitLeftMs, bind: () => {}, release });
 
+const unbound = vi.fn();
+
 /** A slot granted by hand, so a test decides what happens while the request waits. */
 function makeQueue() {
   const release = vi.fn();
@@ -345,6 +347,78 @@ describe('payment around a provider slot', () => {
       expect(seen.waits.slice(0, 5)).toEqual([150, 150, 150, 150, 150]);
       expect(seen.waits.slice(5).every((waitMs) => waitMs <= 70)).toBe(true);
     });
+  });
+
+  describe('what lands in the same turn as the slot', () => {
+    /** Runs `event` after so many further turns of the promise queue; between them these cover every gap of the grant. */
+    const TURNS = Array.from({ length: 12 }, (_, i) => i);
+    const after = async (turns: number, event: () => void) => { for (let i = 0; i < turns; i += 1) await null; event(); };
+
+    it.each(TURNS)('never lets the channel close under a request that runs (%i turns later)', async (turns) => {
+      const queue = makeQueue();
+      const seller = makeSeller(queue.acquireSlot);
+      let running = 0;
+      seller.spm.beginBillableRequest.mockImplementation(() => { running += 1; });
+      const sent = seller.send();
+      await vi.waitFor(() => expect(queue.acquireSlot).toHaveBeenCalledOnce());
+      queue.grant();
+      // As the payment manager's: once its chain read is back, it closes unless a request is running.
+      await after(turns, () => { seller.channel.closing = running === 0; });
+      const { closing } = seller.channel;
+      await sent;
+      expect(seller.provider.handleRequest).toHaveBeenCalledTimes(closing ? 0 : 1);
+      expect(seller.spm.beginBillableRequest).toHaveBeenCalledTimes(closing ? 0 : 1);
+      expect(queue.release).toHaveBeenCalledOnce();
+    });
+
+    it.each(TURNS)('counts no free request for a buyer that has left (%i turns later)', async (turns) => {
+      const freeTier = new SellerFreeTierLimiter({ maxRequestsPerAddress: 1 });
+      const queue = makeQueue();
+      const seller = makeSeller(queue.acquireSlot, { price: 0, freeTier });
+      let left = false;
+      const countedAfterLeaving: boolean[] = [];
+      const consume = freeTier.consume.bind(freeTier);
+      vi.spyOn(freeTier, 'consume').mockImplementation((input) => { countedAfterLeaving.push(left); return consume(input); });
+      const sent = seller.send();
+      await vi.waitFor(() => expect(queue.acquireSlot).toHaveBeenCalledOnce());
+      queue.grant();
+      await after(turns, () => { left = true; seller.mux.abortRequests(); });
+      await sent;
+      expect(countedAfterLeaving).not.toContain(true);
+      expect(seller.provider.handleRequest).toHaveBeenCalledTimes(countedAfterLeaving.length);
+    });
+  });
+
+  it('waits no longer for the signature of a buyer that left', async () => {
+    const queue = makeQueue();
+    const seller = makeSeller(queue.acquireSlot);
+    seller.spm.awaitAcceptedAtLeast.mockReturnValue(new Promise(() => {}));
+    const sent = seller.send();
+    await vi.waitFor(() => expect(queue.acquireSlot).toHaveBeenCalledOnce());
+    seller.channel.spent = 5n;
+    queue.grant();
+    await vi.waitFor(() => expect(seller.spm.awaitAcceptedAtLeast).toHaveBeenCalledOnce());
+    expect(queue.release).toHaveBeenCalledOnce();
+    seller.mux.abortRequests();
+    await sent;
+    expect(seller.provider.handleRequest).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, () => Promise<ProviderSlotAnswer>, number]>([
+    ['throws', async () => { throw new Error('no slot today'); }, 0],
+    ['gives a slot that cannot be bound', async () => ({ slot: { ...slot(unbound), bind: () => { throw new Error('frozen'); } } }), 1],
+  ])('answers busy when the provider %s, and closes the channel of a video create once', async (_name, acquireSlot, releases) => {
+    unbound.mockClear();
+    const chat = makeSeller(acquireSlot);
+    await chat.send();
+    expect(chat.answers()).toMatchObject([{ status: 429, code: 'seller_busy' }]);
+    expect(chat.spm.beginBillableRequest).not.toHaveBeenCalled();
+    expect(unbound).toHaveBeenCalledTimes(releases);
+    const video = makeSeller(acquireSlot, { video: true });
+    await video.send('video-1');
+    expect(video.answers()).toMatchObject([{ status: 429, code: 'seller_busy' }]);
+    expect(video.spm.closeOneOffChannel.mock.calls).toEqual([['one-off-video-1', 'seller busy']]);
+    expect(video.provider.handleRequest).not.toHaveBeenCalled();
   });
 
   it('refuses a full provider\'s request with 429 and charges nothing', async () => {

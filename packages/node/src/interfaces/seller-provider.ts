@@ -31,8 +31,11 @@ export interface ProviderSlot {
    * process: a copy made with a spread keeps it, and it is never sent or logged.
    */
   bind(req: SerializedHttpRequest): void;
-  /** Frees the slot. Calling it again does nothing. */
-  release(): void;
+  /**
+   * Frees the slot for good. `failed` when the answer was a stream that
+   * reported an error of its own. Calling it again does nothing.
+   */
+  release(failed?: boolean): void;
 }
 
 /** What `Provider.acquireSlot` answers: the slot, or why there is none. */
