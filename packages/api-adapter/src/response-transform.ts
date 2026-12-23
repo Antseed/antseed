@@ -127,13 +127,19 @@ export function transformResponseWithOutcome(
 const FAILED_ANSWER_ERROR = { error: { type: 'api_error', message: 'The seller could not complete this request' } };
 
 /** Whether the JSON body of a 2xx, in the protocol `from`, says that the request failed. */
-export function saysItFailed(parsed: Record<string, unknown>, from: string): boolean {
+export function saysItFailed(parsed: Record<string, unknown>, from: ServiceApiProtocol): boolean {
   if (from === 'openai-responses' && (parsed.status === 'failed' || parsed.status === 'cancelled')) return true;
   // A bare `{"code":...,"message":...}` sent in place of an answer.
   const flat = isNonEmptyString(parsed.code) && isNonEmptyString(parsed.message)
     && !['choices', 'output', 'content'].some((field) => field in parsed);
   const { code, type, message } = frameErrorOf(parsed, null) ?? (flat ? parsed : {});
   return [code, type, message].some(isNonEmptyString);
+}
+
+/** Whether an answer in the protocol `from` holds a tool call or text other than whitespace. */
+export function holdsAnswer(parsed: Record<string, unknown>, from: ServiceApiProtocol): boolean {
+  const { output } = RESPONSE_NORMALIZERS[from]?.(parsed, { id: '', model: '', requestedModel: null }) ?? { output: [] };
+  return output.some((item) => item.type === 'function_call' || item.text.trim().length > 0);
 }
 
 function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {
