@@ -30,7 +30,7 @@ export const MAX_ATTESTED_BODY_INJECT_LENGTH = 8_192
 /** Neutral seller config facts attested from a TEE deployment's measured config and literal env. */
 export interface AttestedSellerConfig {
   platform: 'dstack' | 'confidential-space'
-  /** The attested seller config, returned without the seller's alert settings (`seller.alerts`). */
+  /** The attested seller config, returned without the seller's alert settings and blockchain API addresses. */
   configJson: string
   bodyInject?: string
   bodyInjectOmitted?: boolean

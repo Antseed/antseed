@@ -404,6 +404,13 @@ describe('runVerify — attested sellerConfig metadata', () => {
     },
   })
 
+  /** Every copy handed out must be one the buyer's parser accepts unchanged. */
+  function acceptedByParser(res: Awaited<ReturnType<typeof runVerify>>) {
+    const copy = res.metadata?.['sellerConfig']
+    if (copy !== undefined) expect(parseAttestedSellerConfig(copy)).toStrictEqual(copy)
+    return res
+  }
+
   async function runDstackWith(configJson: string, bodyInject?: string) {
     const compose = withSellerConfigContent(referenceCompose(), configJson)
     if (bodyInject !== undefined) {
@@ -424,7 +431,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
       }
       return ok200(encodeAttestResponse({ ...bundle, 'seller-bound': await signBundle(nonce, bundle) }))
     })
-    return runVerify(ctx, verify)
+    return acceptedByParser(await runVerify(ctx, verify))
   }
 
   async function runConfidentialSpaceWith(configJson: string, bodyInject?: string) {
@@ -464,7 +471,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
       }
       return ok200(encodeAttestResponse({ ...bundle, 'seller-bound': await signBundle(nonce, bundle) }))
     })
-    return runVerify(ctx, okVerify, verifyToken)
+    return acceptedByParser(await runVerify(ctx, okVerify, verifyToken))
   }
 
   it.each([
@@ -497,28 +504,41 @@ describe('runVerify — attested sellerConfig metadata', () => {
   it.each([
     { platform: 'dstack', run: runDstackWith },
     { platform: 'confidential-space', run: runConfidentialSpaceWith },
-  ])("returns the $platform config without the seller's alert settings and changes nothing else", async ({ platform, run }) => {
+  ])("returns the $platform config without the seller's alert settings and blockchain API addresses and changes nothing else", async ({ platform, run }) => {
     const alerts = {
       telegram: { botTokenEnv: 'ANTSEED_ALERTS_TELEGRAM_TOKEN', chatId: '-100200300' },
       webhook: { url: 'https://hooks.example.com/example-path' },
       idleMinutes: 30,
     }
+    const chainUrls = {
+      rpcUrl: 'https://rpc.example.com/v2/example-key',
+      fallbackRpcUrls: ['https://rpc-fallback.example.com/v2/example-key'],
+      explorerApiUrl: 'https://explorer.example.com/api/example-key',
+    }
+    const leftOut = /-100200300|hooks\.example\.com|rpc\.example\.com|rpc-fallback\.example\.com|explorer\.example\.com/
     const { seller } = JSON.parse(sampleConfig)
-    const rest = { identity: { displayName: 'Example Seller' }, seller: { maxConcurrentBuyers: 5, ...seller }, payments: { preferredMethod: 'crypto' } }
-    const withAlerts = { ...rest, seller: { alerts, ...rest.seller } }
+    const rest = { identity: { displayName: 'Example Seller' }, seller: { maxConcurrentBuyers: 5, ...seller }, payments: { preferredMethod: 'crypto', crypto: { chainId: 'base-mainnet' } } }
+    const complete = {
+      ...rest,
+      seller: { alerts, ...rest.seller },
+      payments: { ...rest.payments, crypto: { ...chainUrls, ...rest.payments.crypto } },
+    }
 
-    const res = await run(JSON.stringify(withAlerts, null, 2), '{"custom_flag":true}')
+    const res = await run(JSON.stringify(complete, null, 2), '{"custom_flag":true}')
     expect(res.ok).toBe(true)
     expect(res.metadata).toStrictEqual({
       sellerConfig: { platform, configJson: JSON.stringify(rest), bodyInject: '{"custom_flag":true}' },
     })
-    expect(JSON.stringify(res)).not.toMatch(/-100200300|hooks\.example\.com/)
+    expect(JSON.stringify(res)).not.toMatch(leftOut)
 
-    // A repeated key: the last one counts, and the earlier one is not returned either.
-    const repeated = await run(`{"seller":${JSON.stringify(withAlerts.seller)},${JSON.stringify(rest).slice(1)}`)
+    // Repeated keys: the last one counts, and the earlier one is not returned either.
+    const repeated = await run(`{"seller":${JSON.stringify(complete.seller)},"payments":${JSON.stringify(complete.payments)},${JSON.stringify(rest).slice(1)}`)
     expect(repeated.ok).toBe(true)
     expect(JSON.parse((repeated.metadata?.['sellerConfig'] as { configJson: string }).configJson)).toStrictEqual(rest)
-    expect(JSON.stringify(repeated)).not.toMatch(/-100200300|hooks\.example\.com/)
+    expect(JSON.stringify(repeated)).not.toMatch(leftOut)
+
+    // The payment settings are not checked, so an empty one must not fail the attestation.
+    expect((await run(JSON.stringify({ ...rest, payments: { crypto: null } }))).ok).toBe(true)
 
     // The alert settings are still checked: a config that breaks a rule there is refused.
     const badToken = { ...alerts, telegram: { ...alerts.telegram, botTokenEnv: 'OPENAI_API_KEY' } }
@@ -586,6 +606,19 @@ describe('runVerify — attested sellerConfig metadata', () => {
     expect(findClaim(overLimitRes, NODE)?.ok).toBe(true)
     expect(findClaim(overLimitRes, claimId('seller-node-upstreams'))?.ok).toBe(true)
     expect(overLimitRes.metadata).toBeUndefined()
+  })
+
+  it.each([
+    { label: 'cannot be written out (very deep nesting)', extra: `${'['.repeat(100_000)}${']'.repeat(100_000)}` },
+    { label: 'grows over the size cap when written out', extra: `[${Array(20_000).fill('1e19').join(',')}]` },
+  ])('still passes the seller, without metadata, when the returned copy $label', async ({ extra }) => {
+    const config = `${sampleConfig.slice(0, -1)},"telemetry":{"extra":${extra}}}`
+    expect(config.length).toBeLessThan(MAX_ATTESTED_CONFIG_JSON_LENGTH)
+    const res = await runConfidentialSpaceWith(config)
+    expect(findClaim(res, NODE)).toMatchObject({ ok: true })
+    expect(findClaim(res, claimId('seller-node-upstreams'))).toMatchObject({ ok: true, detail: 'https://api.example.com' })
+    expect(res.ok).toBe(true)
+    expect(res.metadata).toBeUndefined()
   })
 
   it('omits metadata on Confidential Space token failure and unapproved dstack app compose', async () => {

@@ -24,6 +24,8 @@ import {
   MAX_ATTESTED_CONFIG_JSON_LENGTH,
   type AttestedSellerConfig,
   type CheckedSellerConfig,
+  type Obj,
+  isObj,
 } from '../seller-config-rules.js'
 import { composeImageDigest, imageBuildRecord, tokenImageDigest, verifyImageBuild } from '../image-provenance.js'
 
@@ -383,13 +385,28 @@ function approvedBuild(
 }
 
 /**
- * A checked seller config without the seller's alert settings (`seller.alerts`). Always written
- * out again from the parsed config, so a repeated key cannot leave them in the text.
+ * The copy of a checked seller config that is returned: without the seller's alert settings
+ * (`seller.alerts`) and blockchain API addresses (the URLs in `payments.crypto`). This is the one
+ * place that decides what it contains. Always written out again from the parsed config, so a
+ * repeated key cannot leave them in the text. Undefined when the config or its copy is over the
+ * size cap or the copy cannot be written; that never changes whether the seller passes.
  */
-function withoutAlerts(configJson: string): string {
-  const config = JSON.parse(configJson) as { seller: Record<string, unknown> }
-  delete config.seller['alerts']
-  return JSON.stringify(config)
+function returnedConfigJson(configJson: string): string | undefined {
+  if (configJson.length > MAX_ATTESTED_CONFIG_JSON_LENGTH) return undefined
+  try {
+    const config = JSON.parse(configJson) as { seller: Obj; payments?: unknown }
+    delete config.seller['alerts']
+    const crypto = isObj(config.payments) ? config.payments['crypto'] : undefined
+    if (isObj(crypto)) {
+      delete crypto['rpcUrl']
+      delete crypto['fallbackRpcUrls']
+      delete crypto['explorerApiUrl']
+    }
+    const copy = JSON.stringify(config)
+    return copy.length <= MAX_ATTESTED_CONFIG_JSON_LENGTH ? copy : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /** Record a verified seller node for the caps verified after it; returns its upstream origins. */
@@ -401,7 +418,8 @@ function recordSellerNode(
   const upstreams = [...new Set(checked.upstreams.map((u) => u.origin))].sort()
   if (input.round) {
     let sellerConfig: AttestedSellerConfig | undefined
-    if (checked.configJson.length <= MAX_ATTESTED_CONFIG_JSON_LENGTH) {
+    const configJson = returnedConfigJson(checked.configJson)
+    if (configJson !== undefined) {
       const bodyInject = checked.bodyInject
       const bodyInjectFields = bodyInject === undefined
         ? {}
@@ -410,7 +428,7 @@ function recordSellerNode(
           : { bodyInject }
       sellerConfig = {
         platform,
-        configJson: withoutAlerts(checked.configJson),
+        configJson,
         ...bodyInjectFields,
       }
     }
