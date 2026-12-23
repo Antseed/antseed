@@ -190,6 +190,9 @@ function isConnectionDown(conn: BuyerConnection): boolean {
 /** The session a payment call started on was retired or replaced while it awaited. */
 class SessionReplacedError extends AntseedRequestError {}
 
+/** Whether a channel is ready. 'unacknowledged': by the chain alone, so the seller may not have it active on this connection yet. */
+type RecoveryResult = boolean | 'unacknowledged';
+
 export class BuyerPaymentNegotiator {
   private readonly _bpm: BuyerPaymentManager;
   private readonly _depositsClient: DepositsClient | null;
@@ -215,7 +218,7 @@ export class BuyerPaymentNegotiator {
   /** Buffered PaymentRequired that arrived before negotiation registered its listener. */
   private readonly _bufferedPaymentRequired = new Map<string, PaymentRequiredPayload>();
   /** Per seller: the running opening of a channel, or recovery of one whose opening reserve is unconfirmed (see `_openOnce`). */
-  private readonly _negotiationLocks = new Map<string, { conn: BuyerConnection; result: Promise<boolean> }>();
+  private readonly _negotiationLocks = new Map<string, { conn: BuyerConnection; result: Promise<RecoveryResult> }>();
   /** Cached AntseedChannels TOP_UP_SETTLED_THRESHOLD_BPS. */
   private _topUpThresholdBps: bigint | null = null;
   /** Cached AntseedChannels FIRST_SIGN_CAP. */
@@ -630,8 +633,6 @@ export class BuyerPaymentNegotiator {
     peer: BuyerPeerView,
     conn: BuyerConnection,
   ): Promise<void> {
-    // Never recover a channel a parallel request is still opening: a chain read can miss its reserve.
-    await this._openOnce(peer.peerId, conn, false);
     if (!this._bpm.hasPendingReserveAuth(peer.peerId)) return;
     if (!this._channelsClient) {
       throw buyerFault(
@@ -640,7 +641,9 @@ export class BuyerPaymentNegotiator {
       );
     }
 
-    const recovered = await this._withPaymentWork(peer.peerId, () => this._recoverExistingSession(peer, conn, this._bpm.getActiveSession(peer.peerId)));
+    const recovered = await this._withPaymentWork(peer.peerId, () => this._recoverOnce(peer.peerId, conn, false, async () => (
+      this._bpm.hasPendingReserveAuth(peer.peerId) ? this._recoverExistingSession(peer, conn, this._bpm.getActiveSession(peer.peerId)) : 'unacknowledged'
+    )));
     if (!recovered && this._bpm.hasPendingReserveAuth(peer.peerId)) {
       throw buyerFault(
         `Unable to reconcile pending reserve for ${peer.peerId.slice(0, 12)}...`,
@@ -1114,7 +1117,7 @@ export class BuyerPaymentNegotiator {
       this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
       this._forgetSellerSession(peer.peerId);
     } else if (hasActiveSession) {
-      let recovered: boolean;
+      let recovered: RecoveryResult;
       try {
         recovered = await this._recoverOnce(peer.peerId, conn, liveTarget == null, () => this._recoverExistingSession(
           peer,
@@ -1148,7 +1151,7 @@ export class BuyerPaymentNegotiator {
       // A connection that dropped meanwhile says nothing about the channel:
       // this attempt fails like any other request on that connection.
       this._ownPaymentMux(peer.peerId, conn, req.requestId);
-      if (canRetire && this._isLiveChannel(peer.peerId, stale.sessionId) && !this._isReserveJustConfirmed(peer.peerId)) {
+      if (canRetire && this._isLiveChannel(peer.peerId, stale.sessionId) && !this._mayReadMissReserve(peer.peerId)) {
         this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
       }
       if (isReplaced()) {
@@ -1669,14 +1672,14 @@ export class BuyerPaymentNegotiator {
   /**
    * One request at a time opens a channel with a seller, or recovers one whose
    * opening reserve is unconfirmed. The others on that connection share a
-   * failure, and with `needsAck` a success. Otherwise, or when the channel was
-   * replaced, the next one runs its own `open`, if any.
+   * failure, and with `needsAck` a success the seller acknowledged. Otherwise,
+   * or when the channel was replaced, the next one runs its own `open`, if any.
    */
-  private async _openOnce(peerId: PeerId, conn: BuyerConnection, needsAck: boolean, open?: () => Promise<boolean>): Promise<boolean> {
+  private async _openOnce(peerId: PeerId, conn: BuyerConnection, needsAck: boolean, open?: () => Promise<RecoveryResult>): Promise<RecoveryResult> {
     for (let running; (running = this._negotiationLocks.get(peerId)) != null;) {
       try {
         const opened = await running.result;
-        if (running.conn === conn && !isConnectionDown(conn) && (!opened || needsAck)) return opened;
+        if (running.conn === conn && !isConnectionDown(conn) && (!opened || (needsAck && opened === true))) return opened;
       } catch (err) {
         if (running.conn === conn && !(err instanceof SessionReplacedError)) throw err;
       }
@@ -1692,7 +1695,7 @@ export class BuyerPaymentNegotiator {
   }
 
   /** Recover the live channel: one request at a time while its opening reserve is unconfirmed, since each could replay that reserve or give the channel up. */
-  private _recoverOnce(peerId: PeerId, conn: BuyerConnection, needsAck: boolean, recover: () => Promise<boolean>): Promise<boolean> {
+  private _recoverOnce(peerId: PeerId, conn: BuyerConnection, needsAck: boolean, recover: () => Promise<RecoveryResult>): Promise<RecoveryResult> {
     return this._bpm.isOpeningReservePending(peerId) ? this._openOnce(peerId, conn, needsAck, recover) : recover();
   }
 
@@ -1891,7 +1894,7 @@ export class BuyerPaymentNegotiator {
     requestId?: string,
     inFlightRequests = 1,
     receivedAt = Date.now(),
-  ): Promise<boolean> {
+  ): Promise<RecoveryResult> {
     if (!session) {
       return false;
     }
@@ -2117,7 +2120,7 @@ export class BuyerPaymentNegotiator {
       minBudgetPerRequest: minBudgetPerRequest ?? undefined,
     });
     this._lockedPeers.add(peer.peerId);
-    return true;
+    return requireFreshAck || targetCumulative != null || 'unacknowledged';
   }
 
   /** The payment mux of `conn`. Fails once `conn` dropped: what it can't send says nothing about the channel, nor about a connection that took over. */
@@ -2168,7 +2171,7 @@ export class BuyerPaymentNegotiator {
    * longer open, recording how it ended. Returns whether it was retired.
    */
   private _retireIfNotOpenOnChain(peerId: string, onChain: OnChainChannelState): boolean {
-    if (onChain.status === CHANNEL_STATUS.ACTIVE || (!onChain.exists && this._isReserveJustConfirmed(peerId))) {
+    if (onChain.status === CHANNEL_STATUS.ACTIVE || (!onChain.exists && this._mayReadMissReserve(peerId))) {
       return false;
     }
     const closure = closedOnChain(onChain);
@@ -2221,6 +2224,11 @@ export class BuyerPaymentNegotiator {
     const live = this._bpm.getActiveSession(peerId);
     return live != null && BigInt(live.confirmedReserveAmount ?? '0') > 0n && Date.now() - live.updatedAt < CONFIRMED_RESERVE_LAG_MS
       && this._bpm.isOwnReserveAuth(live.sessionId, live.reserveMaxAmount ?? '', live.latestReserveDeadline ?? 0, live.latestReserveAuthSig ?? '');
+  }
+
+  /** Whether a read outside the lock can miss the live channel's reserve: also one still unconfirmed, which another request may be replaying. */
+  private _mayReadMissReserve(peerId: string): boolean {
+    return this._bpm.isOpeningReservePending(peerId) || this._isReserveJustConfirmed(peerId);
   }
 
   private async _getOnChainSessionState(channelId: string): Promise<

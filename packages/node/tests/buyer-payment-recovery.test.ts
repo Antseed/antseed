@@ -820,7 +820,7 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
     await vi.waitFor(() => expect(seller.reserveAuths()).toHaveLength(1));
     const opened = manager.getActiveSession(SELLER)!.sessionId;
     sendTerms(opened, 0n, 0n);
-    await new Promise((resolve) => setImmediate(resolve));
+    expect(await Promise.race([waiting, new Promise((resolve) => setImmediate(() => resolve('still waiting')))])).toBe('still waiting');
     await manager.handleAuthAck(SELLER, { channelId: opened });
 
     expect({ outcomes: await Promise.all([opener, waiting]), reserves: seller.reserveAuths().length }).toEqual({ outcomes: ['retry', 'retry'], reserves: 1 });
@@ -1294,6 +1294,64 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
       });
     });
 
+    describe('and another request replays the opening reserve', () => {
+      const missing = { ...chainInfo(0n), buyer: ZeroAddress, seller: ZeroAddress, status: 0 };
+      const recoverers = [
+        { by: 'a 402', recover: (conn: SellerConnection['conn']) => outcomeOf(negotiator.handle402(missingSession402(), PEER, conn, REQUEST)) },
+        { by: 'the check before a request', recover: (conn: SellerConnection['conn']) => negotiator.recoverPendingReserveBeforeRequest(PEER, conn).then(() => 'retry') },
+      ];
+
+      /** A channel whose opening reserve was sent on a connection that dropped, and the connection after it. */
+      async function unconfirmed(): Promise<{ after: SellerConnection; opened: string }> {
+        const [before, after] = [sellerConnection(), sellerConnection()];
+        channels.getSession.mockResolvedValue(missing);
+        const opener = outcomeOf(negotiator.handle402(missingSession402(), PEER, before.conn, REQUEST));
+        await vi.waitFor(() => expect(before.reserveAuths()).toHaveLength(1));
+        before.drop();
+        await opener;
+        return { after, opened: manager.getActiveSession(SELLER)!.sessionId };
+      }
+
+      it.each(recoverers.flatMap((row) => ['channel', 'balance'].map((held) => ({ ...row, held }))))('keeps the channel $by replays while a request whose recovery failed waits for its $held read', async ({ recover, held }) => {
+        const { after, opened } = await unconfirmed();
+        let release!: () => void;
+        const old = <T,>(value: T) => () => new Promise<T>((resolve) => { release = () => resolve(value); });
+        channels.getSession.mockRejectedValueOnce(new Error('RPC timed out'));
+        if (held === 'channel') channels.getSession.mockImplementationOnce(old(missing));
+        else {
+          channels.getSession.mockRejectedValueOnce(new Error('RPC timed out'));
+          getBuyerBalance.mockImplementationOnce(old({ available: 10n ** 12n, reserved: 0n, lastActivityAt: 0n }));
+        }
+        const failed = outcomeOf(negotiator.handle402(missingSession402(), PEER, after.conn, REQUEST));
+        await vi.waitFor(() => expect(release).toBeDefined());
+        const replaying = recover(after.conn);
+        await vi.waitFor(() => expect(after.reserveAuths()).toHaveLength(1));
+        release();
+
+        const outcome = await Promise.race([failed, new Promise((resolve) => setTimeout(() => resolve('opening another channel'), 300))]);
+        expect({ outcome, live: manager.getActiveSession(SELLER)?.sessionId }).toEqual({ outcome: 'return existing_channel_still_active', live: opened });
+        await manager.handleAuthAck(SELLER, { channelId: opened });
+        expect(await replaying).toBe('retry');
+      });
+
+      it.each(recoverers)('replays it once, and keeps the channel, when $by starts during the balance read of the check before a request', async ({ recover }) => {
+        const { after, opened } = await unconfirmed();
+        let release!: () => void;
+        // A reserve another request replayed meanwhile would be what this balance misses.
+        getBuyerBalance.mockImplementationOnce(() => new Promise((resolve) => { release = () => resolve({ available: after.reserveAuths().length > 0 ? 0n : RESERVE, reserved: 0n, lastActivityAt: 0n }); }));
+        const first = recoverers[1]!.recover(after.conn);
+        await vi.waitFor(() => expect(release).toBeDefined());
+        const second = recover(after.conn);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        release();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+
+        expect({ live: manager.getActiveSession(SELLER)?.sessionId, sent: after.reserveAuths().length }).toEqual({ live: opened, sent: 1 });
+        await manager.handleAuthAck(SELLER, { channelId: opened });
+        expect(await Promise.all([first, second])).toEqual(['retry', 'retry']);
+      });
+    });
+
     it('replays an opening reserve once for parallel requests, and keeps it confirmed', async () => {
       const before = sellerConnection();
       channels.getSession.mockResolvedValue({ ...chainInfo(0n), buyer: ZeroAddress, seller: ZeroAddress, status: 0 });
@@ -1389,11 +1447,26 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
         const missing = outcomeOf(negotiator.handle402(missingSession402(), PEER, after.conn, REQUEST)).finally(() => { done = true; });
         await new Promise((resolve) => setImmediate(resolve));
         release();
+        await first;
         await vi.waitFor(() => expect(after.spendingAuths().length).toBeGreaterThan(1));
-        await new Promise((resolve) => setTimeout(resolve, 300));
         expect(done).toBe(false);
         await manager.handleAuthAck(SELLER, { channelId: opened });
-        await first;
+
+        expect(await missing).toBe('retry');
+      });
+
+      it('waits for that acknowledgement also behind a second request that found nothing left to confirm', async () => {
+        const { after, opened, release } = await landedUnconfirmed();
+        const before = [1, 2].map(() => negotiator.recoverPendingReserveBeforeRequest(PEER, after.conn));
+        let done = false;
+        await new Promise((resolve) => setImmediate(resolve));
+        const missing = outcomeOf(negotiator.handle402(missingSession402(), PEER, after.conn, REQUEST)).finally(() => { done = true; });
+        await new Promise((resolve) => setImmediate(resolve));
+        release();
+        await Promise.all(before);
+        await vi.waitFor(() => expect(after.spendingAuths().length).toBeGreaterThan(1));
+        expect(done).toBe(false);
+        await manager.handleAuthAck(SELLER, { channelId: opened });
 
         expect(await missing).toBe('retry');
       });
