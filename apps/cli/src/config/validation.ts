@@ -568,6 +568,13 @@ export function validateConfig(config: AntseedConfig): string[] {
     errors.push('seller.metadataRequestsPerIpPerMinute must be an integer >= 0');
   }
 
+  if (
+    config.seller.meteringRetentionDays !== undefined &&
+    (!Number.isInteger(config.seller.meteringRetentionDays) || config.seller.meteringRetentionDays < 1)
+  ) {
+    errors.push('seller.meteringRetentionDays must be an integer >= 1');
+  }
+
   if (config.seller.announceProviderIds !== undefined && typeof config.seller.announceProviderIds !== 'boolean') {
     errors.push('seller.announceProviderIds must be a boolean');
   }
