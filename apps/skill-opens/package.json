@@ -1,0 +1,19 @@
+{
+  "name": "@antseed/skill-opens",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cloudflare Worker in front of antseed.com/skill.md that counts opens of the setup skill by ad code",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250101.0",
+    "typescript": "catalog:",
+    "vitest": "^2.0.0",
+    "wrangler": "^4.0.0"
+  }
+}
