@@ -11,14 +11,14 @@
  *     Run in the bump PR, after the version bumps.
  *     It moves the release's entries from `## Unreleased` and changelog.d/ into
  *     a dated section, and deletes the files it emptied. A `- Desktop: ...`
- *     entry ships only in the desktop app, so --desktop moves those and an npm
- *     cut moves all the others. An npm release without the CLI, such as one
- *     plugin, moves only the entries whose label names one of its packages.
- *     What a cut leaves waits for a later release.
- *     npm: always a new section, naming the packages whose version is neither
- *     listed in the changelog nor on npm.
- *     --desktop: the newest section when it is from the same day and has no
- *     desktop version yet, otherwise a new one.
+ *     entry ships only in the desktop app, so --desktop moves those. An npm cut
+ *     moves the entries whose label names a package it releases, and one with
+ *     the CLI also those that name no package. What a cut leaves waits for a
+ *     later release.
+ *     npm: always a new section, naming the packages whose version is not on
+ *     npm yet.
+ *     --desktop: the newest section when it is from the same day and has the
+ *     CLI but no desktop version yet, otherwise a new one.
  *
  * A cut that finds a problem in the entries changes nothing.
  */
@@ -152,14 +152,27 @@ function addBlocks(target, added) {
   }
 }
 
-/** Which entries a release moves, by their first line. */
-function takenBy(release) {
-  if (release.desktop) return (line) => DESKTOP_ONLY.test(line);
-  const names = release.packages.map(({ name }) => name.replace('@antseed/', ''));
-  if (names.includes('cli')) return (line) => !DESKTOP_ONLY.test(line);
-  // Package names can start with another one's: provider-openai, provider-openai-responses.
-  const named = new RegExp(`(?<![\\w-])(?:${names.join('|')})(?![\\w-])`);
-  return (line) => named.test(line.split(':')[0]);
+const isBulletStart = (line) => line.startsWith('- ');
+
+/** Whether an entry's label (the text before its first colon) names one of these packages. */
+function namesAny(packages) {
+  const spellings = packages.flatMap(({ name }) => {
+    const short = name.replace('@antseed/', '');
+    // A single word, like payments, is too common to count without the scope.
+    return [name, ...(short.includes('-') ? [short] : []), ...(name in LEAD ? [LEAD[name]] : [])];
+  });
+  // The lookarounds tell provider-openai from provider-openai-responses.
+  const pattern = new RegExp(`(?<![\\w-])(?:${spellings.join('|')})(?![\\w-])`);
+  return (line) => spellings.length > 0 && pattern.test(line.split(':')[0]);
+}
+
+/** Which entries a release takes, by their first line. */
+function takenBy({ desktop, packages, skipped }) {
+  if (desktop) return (line) => DESKTOP_ONLY.test(line);
+  const namesReleased = namesAny(packages);
+  const namesSkipped = namesAny(skipped);
+  const withCli = packages.some(({ name }) => name === '@antseed/cli');
+  return (line) => !DESKTOP_ONLY.test(line) && (namesReleased(line) || (withCli && !namesSkipped(line)));
 }
 
 /** Split blocks into the entries a release takes and those it leaves for a later one. */
@@ -171,7 +184,7 @@ function partition(blocks, takes, where) {
     const kept = [];
     let part = null;
     for (const line of lines) {
-      if (line.startsWith('- ')) part = takes(line) ? moved : kept;
+      if (isBulletStart(line)) part = takes(line) ? moved : kept;
       else if (!part || /^\S/.test(line)) throw new ChangelogError(`${where}: not part of a "- " bullet: ${line.slice(0, 80)}`);
       part.push(line);
     }
@@ -181,7 +194,7 @@ function partition(blocks, takes, where) {
   return { move, keep };
 }
 
-const bulletStarts = (blocks) => blocks.flatMap(({ lines }) => lines.filter((line) => line.startsWith('- ')));
+const bulletStarts = (blocks) => blocks.flatMap(({ lines }) => lines.filter(isBulletStart));
 const renderBlocks = (blocks) => blocks.flatMap(({ heading, lines }) => [`### ${heading}`, '', ...lines, '']);
 
 /** Every line with text, sorted, to compare what went into a cut with what came out. */
@@ -193,14 +206,15 @@ function nextSection(lines, from) {
   return index === -1 ? lines.length : index;
 }
 
-/** Where a desktop release goes: into the newest section, `lines` from `end`, or into one of its own. */
+/** Where a desktop release goes: into the section of the CLI released the same day, if it is the newest, or into its own. */
 function desktopSection(lines, end, version, date) {
   const versions = { heading: 'Desktop', lines: [versionLine({ name: '@antseed/desktop', version })] };
   const newest = lines[end] ?? '';
   if (newest.startsWith(`## ${date} — `)) {
     const rest = nextSection(lines, end + 1);
     const blocks = parseBlocks(lines.slice(end + 1, rest), `CHANGELOG.md, "${newest}"`);
-    if (!blocks.some((block) => block.heading === 'Desktop')) return { title: `${newest}, Desktop ${version}`, versions, blocks, rest };
+    const hasCli = blocks.some((block) => block.heading === 'Packages' && block.lines.some((line) => line.startsWith('- `@antseed/cli@')));
+    if (hasCli && !blocks.some((block) => block.heading === 'Desktop')) return { title: `${newest}, Desktop ${version}`, versions, blocks, rest };
   }
   return { title: `## ${date} — Desktop ${version}`, versions, blocks: [], rest: end };
 }
@@ -216,8 +230,8 @@ function npmSection(end, packages, date) {
 }
 
 /**
- * Cut a release. `release` is { packages: [{ name, version }] } for npm or { desktop: version }, `entries` what
- * readEntries returned. Returns { changelog, files, waiting }: the new changelog, each entry file with the text that
+ * Cut a release. `release` is { desktop: version }, or for npm { packages, skipped }: the packages it publishes
+ * and the publishable ones it doesn't, each { name, version }. `entries` is what readEntries returned. Returns { changelog, files, waiting }: the new changelog, each entry file with the text that
  * stays in it (null when all of it moved), and the first line of every entry that waits for a later release.
  */
 export function cutChangelog(changelog, entries, release, date) {
@@ -255,15 +269,20 @@ export function cutChangelog(changelog, entries, release, date) {
   return { changelog: result.join('\n'), files, waiting };
 }
 
-/** The packages this release publishes: their version is not in the changelog yet, nor on npm. */
-export async function releasedPackages(changelog, packages, isOnNpm = onNpm) {
+/**
+ * Sort the publishable packages into those this npm release publishes, because npm doesn't have their version, and those
+ * it skips. A version that a release already lists but npm doesn't have is an earlier publish that did not finish.
+ */
+export async function planPackages(changelog, publishable, isOnNpm = onNpm) {
   const listed = listedVersions(changelog);
-  const released = [];
-  for (const { name, version } of packages) {
-    if (listed.has(versionLine({ name, version })) || (await isOnNpm(name, version))) continue;
-    released.push({ name, version });
+  const onRegistry = await Promise.all(publishable.map(({ name, version }) => isOnNpm(name, version)));
+  const packages = publishable.filter((_, i) => !onRegistry[i]);
+  const unfinished = packages.map(versionLine).filter((line) => listed.has(line));
+  if (unfinished.length > 0) {
+    throw new ChangelogError(`CHANGELOG.md already lists versions that npm does not have. Finish that publish first:\n${unfinished.join('\n')}`);
   }
-  return released;
+  if (packages.length === 0) throw new ChangelogError('every package version is already on npm; bump the versions first');
+  return { packages, skipped: publishable.filter((_, i) => onRegistry[i]) };
 }
 
 const localDate = (now = new Date()) =>
@@ -282,9 +301,7 @@ async function cut({ desktop, date = localDate() }) {
     }
     release = { desktop: version };
   } else {
-    const packages = await releasedPackages(changelog, publishablePackages());
-    if (packages.length === 0) throw new ChangelogError('every package version is already in CHANGELOG.md or on npm; bump the versions first');
-    release = { packages };
+    release = await planPackages(changelog, publishablePackages());
   }
 
   const result = cutChangelog(changelog, entries, release, date);

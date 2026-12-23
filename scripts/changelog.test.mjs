@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { cutChangelog, entryProblems, readEntries, releasedPackages } from './changelog.mjs';
+import { cutChangelog, entryProblems, readEntries, planPackages } from './changelog.mjs';
 
 const HISTORY = `## 2026-01-01 — CLI 0.1.1
 
@@ -23,7 +23,7 @@ const cutAllEntries = (...args) => {
   return text;
 };
 const entry = (name, text) => ({ name: `changelog.d/${name}.md`, text });
-const NPM = { packages: [{ name: '@antseed/payments', version: '0.1.6' }, { name: '@antseed/ants', version: '0.1.5' }, { name: '@antseed/node', version: '0.2.2' }, { name: '@antseed/cli', version: '0.1.2' }] };
+const NPM = { packages: [{ name: '@antseed/payments', version: '0.1.6' }, { name: '@antseed/ants', version: '0.1.5' }, { name: '@antseed/node', version: '0.2.2' }, { name: '@antseed/cli', version: '0.1.2' }], skipped: [] };
 
 /** A repository folder with these files in changelog.d/. */
 function repoWith(t, files) {
@@ -73,26 +73,60 @@ test('an npm cut moves the Unreleased entries and the files into a new section, 
 });
 
 test('a second npm release the same day gets its own section above the first', () => {
-  const first = cutAllEntries(changelog(''), [entry('a', '### Fixed\n\n- CLI: one.\n')], { packages: [{ name: '@antseed/cli', version: '0.1.2' }] }, '2026-01-02');
-  const second = cutAllEntries(first, [entry('b', '### Fixed\n\n- CLI: two.\n')], { packages: [{ name: '@antseed/cli', version: '0.1.3' }] }, '2026-01-02');
+  const first = cutAllEntries(changelog(''), [entry('a', '### Fixed\n\n- CLI: one.\n')], { packages: [{ name: '@antseed/cli', version: '0.1.2' }], skipped: [] }, '2026-01-02');
+  const second = cutAllEntries(first, [entry('b', '### Fixed\n\n- CLI: two.\n')], { packages: [{ name: '@antseed/cli', version: '0.1.3' }], skipped: [] }, '2026-01-02');
   assert.deepEqual(second.match(/^## .*/gm), ['## Unreleased', '## 2026-01-02 — CLI 0.1.3', '## 2026-01-02 — CLI 0.1.2', '## 2026-01-01 — CLI 0.1.1']);
   assert.ok(second.indexOf('- CLI: two.') < second.indexOf('## 2026-01-02 — CLI 0.1.2'));
 });
 
-test('a release without the CLI takes only the entries whose label names its packages', () => {
-  const before = changelog('### Fixed\n\n- Buyer proxy (`@antseed/cli`): waits.\n- Desktop: waits.\n\n');
+test('an entry that names a package goes into the release that publishes it', () => {
+  const cli = { name: '@antseed/cli', version: '0.1.2' };
+  const plugin = { name: '@antseed/provider-openai', version: '0.1.1' };
+  const longer = { name: '@antseed/provider-openai-responses', version: '0.1.5' };
+  const payments = { name: '@antseed/payments', version: '0.1.6' };
   const entries = [
-    entry('a', '### Fixed\n\n- Sellers (`@antseed/provider-openai`): ships.\n  - Nested.\n- `provider-openai-responses`: waits.\n- CLI: waits, and mentions provider-openai.\n'),
+    entry('a', '### Fixed\n\n- Sellers (`@antseed/provider-openai`): plugin.\n  - Nested.\n- provider-openai-responses: other plugin.\n- Buyer payments: mentions provider-openai.\n- provider-openai-responses and CLI: both.\n'),
   ];
-  const release = { packages: [{ name: '@antseed/provider-openai', version: '0.1.1' }] };
-  const { changelog: text, files, waiting } = cutChangelog(before, entries, release, '2026-01-02');
-  assert.match(text, /^## 2026-01-02 — provider-openai 0\.1\.1\n\n### Packages\n\n- `@antseed\/provider-openai@0\.1\.1`\n\n### Fixed\n\n- Sellers \(`@antseed\/provider-openai`\): ships\.\n  - Nested\.\n\n## 2026-01-01/m);
-  assert.equal(files[0].text, '### Fixed\n\n- `provider-openai-responses`: waits.\n- CLI: waits, and mentions provider-openai.\n');
-  assert.equal(waiting.length, 4);
+  const pluginSection = `## 2026-01-02 — provider-openai 0.1.1
+
+### Packages
+
+- \`@antseed/provider-openai@0.1.1\`
+
+### Fixed
+
+- Sellers (\`@antseed/provider-openai\`): plugin.
+  - Nested.
+
+`;
+  const cliSection = `## 2026-01-02 — CLI 0.1.2
+
+### Packages
+
+- \`@antseed/cli@0.1.2\`
+
+### Fixed
+
+- Buyer payments: mentions provider-openai.
+- provider-openai-responses and CLI: both.
+
+`;
+  const pluginRelease = { packages: [plugin], skipped: [cli, longer, payments] };
+  const cliRelease = { packages: [cli], skipped: [plugin, longer, payments] };
+
+  const pluginFirst = cutChangelog(changelog(''), entries, pluginRelease, '2026-01-02');
+  assert.equal(pluginFirst.changelog, changelog(pluginSection));
+  assert.deepEqual(pluginFirst.waiting, ['- provider-openai-responses: other plugin.', '- Buyer payments: mentions provider-openai.', '- provider-openai-responses and CLI: both.']);
+  assert.equal(cutChangelog(pluginFirst.changelog, pluginFirst.files, cliRelease, '2026-01-02').changelog, changelog(cliSection + pluginSection));
+
+  const cliFirst = cutChangelog(changelog(''), entries, cliRelease, '2026-01-02');
+  assert.equal(cliFirst.changelog, changelog(cliSection));
+  assert.deepEqual(cliFirst.waiting, ['- Sellers (`@antseed/provider-openai`): plugin.', '- provider-openai-responses: other plugin.']);
+  assert.equal(cutChangelog(cliFirst.changelog, cliFirst.files, pluginRelease, '2026-01-02').changelog, changelog(pluginSection + cliSection));
 });
 
 test('a release without the CLI and Node is named after its packages', () => {
-  const text = cutAllEntries(changelog(''), [], { packages: [{ name: '@antseed/provider-example', version: '0.1.1' }] }, '2026-01-02');
+  const text = cutAllEntries(changelog(''), [], { packages: [{ name: '@antseed/provider-example', version: '0.1.1' }], skipped: [] }, '2026-01-02');
   assert.match(text, /^## 2026-01-02 — provider-example 0\.1\.1\n\n### Packages\n\n- `@antseed\/provider-example@0\.1\.1`\n\n## 2026-01-01/m);
 });
 
@@ -162,7 +196,7 @@ test('each kind of release takes its own entries and leaves the others, whicheve
 - Node/CLI/Desktop: all three.
 
 `;
-  const npmRelease = { packages: [{ name: '@antseed/cli', version: '0.1.2' }] };
+  const npmRelease = { packages: [{ name: '@antseed/cli', version: '0.1.2' }], skipped: [] };
   const left = (files) => files.filter(({ text }) => text !== null);
 
   const desktop = cutChangelog(before, entries, { desktop: '0.3.1' }, '2026-01-03');
@@ -179,8 +213,10 @@ test('each kind of release takes its own entries and leaves the others, whicheve
   assert.equal(cutAllEntries(npm.changelog, left(npm.files), { desktop: '0.3.1' }, '2026-01-03'), changelog(desktopSection + npmSection));
 });
 
-test('a desktop cut opens its own section on another day, or when the newest one has a desktop version', () => {
+test('a desktop cut opens its own section on another day, or when the newest one has a desktop version or no CLI', () => {
   const first = cutAllEntries(changelog(''), [], { desktop: '0.3.1' }, '2026-01-02');
+  const plugin = changelog('', HISTORY.replaceAll('CLI', 'provider-example').replaceAll('@antseed/cli', '@antseed/provider-example'));
+  assert.match(cutAllEntries(plugin, [], { desktop: '0.3.1' }, '2026-01-01'), /^## 2026-01-01 — Desktop 0\.3\.1$/m);
   const second = cutAllEntries(first, [], { desktop: '0.3.2' }, '2026-01-02');
   assert.deepEqual(second.match(/^## .*/gm), ['## Unreleased', '## 2026-01-02 — Desktop 0.3.2', '## 2026-01-02 — Desktop 0.3.1', '## 2026-01-01 — CLI 0.1.1']);
 });
@@ -221,10 +257,12 @@ test('refuses a file that is not UTF-8', (t) => {
   assert.throws(() => readEntries(repo), /changelog\.d\/a\.md: not valid UTF-8/);
 });
 
-test('a release publishes the versions neither the changelog nor npm has', async () => {
-  const packages = [{ name: '@antseed/cli', version: '0.1.1' }, { name: '@antseed/telemetry', version: '0.1.3' }, { name: '@antseed/node', version: '0.2.2' }];
-  const asked = [];
-  const isOnNpm = async (name) => { asked.push(name); return name === '@antseed/telemetry'; };
-  assert.deepEqual(await releasedPackages(changelog('### Fixed\n\n- `@antseed/node@0.2.2`\n\n### Packages\n\n- `@antseed/node@0.2.2`\n\n'), packages, isOnNpm), [{ name: '@antseed/node', version: '0.2.2' }]);
-  assert.deepEqual(asked, ['@antseed/telemetry', '@antseed/node']);
+test('an npm release publishes the versions npm does not have, unless an earlier publish did not finish', async () => {
+  const cli = { name: '@antseed/cli', version: '0.1.1' };
+  const node = { name: '@antseed/node', version: '0.2.2' };
+  const text = changelog('### Fixed\n\n- `@antseed/node@0.2.2`\n\n### Packages\n\n- `@antseed/node@0.2.2`\n\n');
+  const onNpm = (...names) => async (name) => names.includes(name);
+  assert.deepEqual(await planPackages(text, [cli, node], onNpm('@antseed/cli')), { packages: [node], skipped: [cli] });
+  await assert.rejects(planPackages(text, [cli, node], onNpm()), /Finish that publish first:\n- `@antseed\/cli@0\.1\.1`$/);
+  await assert.rejects(planPackages(text, [cli], onNpm('@antseed/cli')), /bump the versions first/);
 });

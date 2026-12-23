@@ -12,11 +12,13 @@ export const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const GROUP_DIRS = ['packages', 'plugins'];
 const EXTRA_DIRS = ['apps/cli', 'apps/payments', 'apps/ants', 'apps/gateway-console', 'apps/relay'];
 
+const readManifest = (path) => JSON.parse(readFileSync(path, 'utf8'));
+
 /** The package in `dir` (relative to the repo root), or null when it has no manifest or is private. */
 export function readPackage(dir) {
   const manifestPath = join(root, dir, 'package.json');
   if (!existsSync(manifestPath)) return null;
-  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  const manifest = readManifest(manifestPath);
   if (manifest.private) return null;
   return { dir, name: manifest.name, version: manifest.version, dependencies: manifest.dependencies ?? {} };
 }
@@ -25,7 +27,7 @@ export const DESKTOP_MANIFEST = 'apps/desktop/package.json';
 
 /** The desktop app's version. The app is private, so readPackage skips it. */
 export function readDesktopVersion() {
-  return JSON.parse(readFileSync(join(root, DESKTOP_MANIFEST), 'utf8')).version;
+  return readManifest(join(root, DESKTOP_MANIFEST)).version;
 }
 
 /** Every publishable package: { dir, name, version, dependencies }. */
