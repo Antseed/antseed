@@ -15,6 +15,7 @@ This project uses selective package publishing. Each release entry lists the pub
 - `@antseed/ant-agent`: Responses API answers no longer echo the agent's prompt and tool definitions to the buyer, and every streamed item is announced before its text.
 - `@antseed/ant-agent`: the agent's own tool calls no longer reach the buyer in plain JSON answers or after the round limit, and a tool no longer runs when its call was malformed or its stream broke off.
 - `@antseed/ant-agent`: when a provider answers a later tool round with plain JSON or an error, the buyer's open stream now goes on with proper events, or ends with an error event, instead of a bare JSON body.
+- CLI buyer: an image generation or edit (`/v1/images/*`) is no longer abandoned by the adaptive attempt timeout when another seller is available. It waits for the normal request timeout, as video generation already did, so a slow image is not generated a second time by the next seller while the first seller still pays its upstream for it.
 
 ## 2026-12-23 — CLI 0.1.287, Node 0.2.209, Desktop 0.2.118
 
