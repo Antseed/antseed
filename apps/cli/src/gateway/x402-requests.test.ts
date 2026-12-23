@@ -48,7 +48,8 @@ async function sell(t: TestContext, daily: number | null = null) {
     preview: (res) => json(res, 200, { candidates: [{ eligible: false }, { eligible: true }] }),
     buyer: (res) => json(res, 200, { choices: [{ message: { role: 'assistant', content: 'Hello' }, finish_reason: 'stop' }] }),
     supported: (res) => json(res, 200, { kinds: [{ x402Version: 2, scheme: 'exact', network: 'canton:mainnet', extra: { ...FEE, carriages: ['inline'] } }] }),
-    verify: (res) => json(res, 200, { isValid: true }),
+    // Everyone pays once, unless a test says who pays.
+    verify: (res, _req, body) => json(res, 200, { isValid: true, payer: `payer-of-${JSON.parse(body).paymentPayload.payload.hash}` }),
     // Like the Canton ledger, it settles a payment once.
     settle: (res, _req, body) => {
       const { hash } = JSON.parse(body).paymentPayload.payload
@@ -459,15 +460,20 @@ test('a request behind another one on its connection is not paid before it can b
 })
 
 test('a payment with an unknown outcome is answered 503, never 402', async (t) => {
-  const { paid, answers, served, restart, ask } = await sell(t)
+  const { paid, answers, served, settled, logged, restart, ask } = await sell(t)
   const { verify, settle } = answers
   const unknown = async (payment: string) => {
     const { status, error } = await ask(payment)
     assert.equal(status, 503)
     assert.equal(error.code, 'payment_unavailable')
   }
-  answers.verify = (res) => json(res, 429, { error: 'rate limited' })
-  await unknown('tx-0')
+  // One payer could take the room of all others if the facilitator did not say who pays.
+  for (const [status, answer] of [[429, { error: 'rate limited' }], [200, { isValid: true }]] as const) {
+    answers.verify = (res) => json(res, status, answer)
+    await unknown('tx-0')
+  }
+  assert.match(logged.at(-1)!, /names no payer$/)
+  assert.equal(settled.length, 0)
   answers.verify = verify
 
   const refusal = { success: false, errorReason: 'invalid_exact_canton_insufficient_funds' }
@@ -694,8 +700,8 @@ test('room that is being paid for is not sold again, and one payer can only take
   // Room for six.
   const { answers, ask } = await sell(t, 1_800_000)
   const { settle } = answers
-  // Copies of a used payment pass this check too. A facilitator need not name the payer.
-  answers.verify = (res, _req, body) => json(res, 200, { isValid: true, payer: JSON.parse(body).paymentPayload.payload.hash.startsWith('a') ? 'a' : null })
+  // Copies of a used payment pass this check too.
+  answers.verify = (res, _req, body) => json(res, 200, { isValid: true, payer: JSON.parse(body).paymentPayload.payload.hash[0] })
   // These were sent before, with an unknown outcome, and are not checked again.
   answers.settle = (res) => json(res, 429, {})
   for (const payment of ['a-1', 'a-5']) assert.equal((await ask(payment)).status, 503)

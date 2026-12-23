@@ -77,7 +77,7 @@ type CantonExtra = FacilitatorExtra & {
 /** The payment a request came with, if any, and what it has to pay. */
 export interface RequestPayment extends Quote {
   id: string
-  /** Who signed it, once it is checked; its own id when the facilitator does not say. */
+  /** Who signed it, once it is checked. */
   payer: string
   signature: string
   /** Whether the client is still owed an answer: the buyer does not have its request yet, or it failed. */
@@ -121,7 +121,7 @@ export class X402Requests {
 
   payment(quote: Quote, signature: string): RequestPayment {
     const id = createHash('sha256').update(`${quote.priceUsdc} ${signature}`).digest('hex')
-    return { ...quote, id, payer: id, signature, owed: true }
+    return { ...quote, id, payer: '', signature, owed: true }
   }
 
   /** What has to be paid for a request. */
@@ -154,7 +154,9 @@ export class X402Requests {
     const requirements = await this.requirements(payment)
     const { isValid, invalidReason, payer } = await this._limited('check', () => this._facilitator.verifyOrThrow(payload, requirements))
     if (!isValid) return invalidReason ?? 'invalid_payload'
-    if (payer) payment.payer = payer
+    // Without it, one payer could hold the room of everyone else.
+    if (!payer) throw new Error('Facilitator /verify names no payer')
+    payment.payer = payer
     return null
   }
 
