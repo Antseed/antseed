@@ -23,7 +23,7 @@ const cutChangelog = (...args) => {
   return text;
 };
 const entry = (name, text) => ({ name: `changelog.d/${name}.md`, text });
-const NPM = { packages: [{ name: '@antseed/ants', version: '0.1.5' }, { name: '@antseed/node', version: '0.2.2' }, { name: '@antseed/cli', version: '0.1.2' }] };
+const NPM = { packages: [{ name: '@antseed/payments', version: '0.1.6' }, { name: '@antseed/ants', version: '0.1.5' }, { name: '@antseed/node', version: '0.2.2' }, { name: '@antseed/cli', version: '0.1.2' }] };
 
 /** A repository folder with these files in changelog.d/. */
 function repoWith(t, files) {
@@ -47,6 +47,7 @@ test('an npm cut moves the Unreleased entries and the files into a new section, 
 - \`@antseed/cli@0.1.2\`
 - \`@antseed/node@0.2.2\`
 - \`@antseed/ants@0.1.5\`
+- \`@antseed/payments@0.1.6\`
 
 ### Added
 
@@ -106,20 +107,14 @@ test("a desktop cut joins the day's section, and leaves the older ones alone", (
 `, ''));
 });
 
-test('a desktop cut leaves what also ships on npm for the next npm release', () => {
+test('each kind of release takes its own entries and leaves the others, whichever comes first', () => {
   const before = changelog('### Fixed\n\n- Gateway console: a fix.\n  - Nested.\n- Desktop: from Unreleased.\n\n');
   const entries = [
-    entry('mixed', '### Added\n\n- Desktop chat: new.\n  - Nested.\n\n### Fixed\n\n- Desktop and CLI: both.\n- `@antseed/desktop`: a fix.\n- CLI: desktop is only mentioned.\n'),
+    entry('mixed', '### Added\n\n-  Desktop: new.\n  - Nested.\n\n### Fixed\n\n- Desktop and CLI: both.\n- Desktop: a fix.\n- CLI: desktop is only mentioned.\n'),
     entry('npm', '### Fixed\n- Node/CLI/Desktop: all three.\n'),
-    entry('desktop', '### Changed\n\n- Desktop on Windows: a change.\n'),
+    entry('desktop', '### Changed\n\n- Desktop: a change.\n'),
   ];
-  const { changelog: text, files } = cut(before, entries, { desktop: '0.3.1' }, '2026-01-02');
-  assert.equal(text, changelog(`### Fixed
-
-- Gateway console: a fix.
-  - Nested.
-
-## 2026-01-02 — Desktop 0.3.1
+  const desktopSection = `## 2026-01-03 — Desktop 0.3.1
 
 ### Desktop
 
@@ -127,24 +122,49 @@ test('a desktop cut leaves what also ships on npm for the next npm release', () 
 
 ### Added
 
-- Desktop chat: new.
+-  Desktop: new.
   - Nested.
 
 ### Changed
 
-- Desktop on Windows: a change.
+- Desktop: a change.
 
 ### Fixed
 
 - Desktop: from Unreleased.
-- \`@antseed/desktop\`: a fix.
+- Desktop: a fix.
 
-`));
-  assert.deepEqual(files, [
+`;
+  const npmSection = `## 2026-01-02 — CLI 0.1.2
+
+### Packages
+
+- \`@antseed/cli@0.1.2\`
+
+### Fixed
+
+- Gateway console: a fix.
+  - Nested.
+- Desktop and CLI: both.
+- CLI: desktop is only mentioned.
+- Node/CLI/Desktop: all three.
+
+`;
+  const npmRelease = { packages: [{ name: '@antseed/cli', version: '0.1.2' }] };
+  const left = (files) => files.filter(({ text }) => text !== null);
+
+  const desktop = cut(before, entries, { desktop: '0.3.1' }, '2026-01-03');
+  assert.equal(desktop.changelog, changelog(`### Fixed\n\n- Gateway console: a fix.\n  - Nested.\n\n${desktopSection}`));
+  assert.deepEqual(left(desktop.files), [
     { name: 'changelog.d/mixed.md', text: '### Fixed\n\n- Desktop and CLI: both.\n- CLI: desktop is only mentioned.\n' },
     { name: 'changelog.d/npm.md', text: entries[1].text },
-    { name: 'changelog.d/desktop.md', text: null },
   ]);
+  assert.deepEqual(desktop.waiting, ['- Gateway console: a fix.', '- Desktop and CLI: both.', '- CLI: desktop is only mentioned.', '- Node/CLI/Desktop: all three.']);
+  assert.equal(cutChangelog(desktop.changelog, left(desktop.files), npmRelease, '2026-01-02'), changelog(npmSection + desktopSection));
+
+  const npm = cut(before, entries, npmRelease, '2026-01-02');
+  assert.deepEqual(npm.waiting, ['- Desktop: from Unreleased.', '-  Desktop: new.', '- Desktop: a fix.', '- Desktop: a change.']);
+  assert.equal(cutChangelog(npm.changelog, left(npm.files), { desktop: '0.3.1' }, '2026-01-03'), changelog(desktopSection + npmSection));
 });
 
 test('a desktop cut opens its own section on another day, or when the newest one has a desktop version', () => {
@@ -158,8 +178,9 @@ test('keeps an Unreleased subsection the entry files may not use, after the know
   assert.match(text, /### Fixed\n\n- Node: fixed\.\n\n### Security\n\n- Node: hardened\.\n\n## 2026-01-01/);
 });
 
-test('refuses Unreleased text without a subsection, and a changelog without Unreleased', () => {
+test('refuses Unreleased text without a subsection, a stray line in it, and a changelog without Unreleased', () => {
   assert.throws(() => cutChangelog(changelog('- CLI: no heading.\n\n'), [], NPM, '2026-01-02'), /text before the first "### " heading: - CLI: no heading\./);
+  assert.throws(() => cutChangelog(changelog('### Fixed\n\n- Desktop: one.\n* CLI: two.\n\n'), [], NPM, '2026-01-02'), /not part of a "- " bullet: \* CLI: two\./);
   assert.throws(() => cutChangelog(HISTORY, [], NPM, '2026-01-02'), /no "## Unreleased" heading/);
 });
 
@@ -183,10 +204,15 @@ test('reads the files by name, without the README, and stops at any it would oth
   assert.throws(() => readEntries(repo), (error) => ['changelog.d/a.txt: only .md', 'changelog.d/bad.md:1:', 'changelog.d/fix: only .md'].every((part) => error.message.includes(part)));
 });
 
+test('refuses a file that is not UTF-8', (t) => {
+  const repo = repoWith(t, { 'a.md': Buffer.from('### Fixed\n\n- CLI: caf\xe9.\n', 'latin1') });
+  assert.throws(() => readEntries(repo), /changelog\.d\/a\.md: not valid UTF-8/);
+});
+
 test('a release publishes the versions neither the changelog nor npm has', async () => {
   const packages = [{ name: '@antseed/cli', version: '0.1.1' }, { name: '@antseed/telemetry', version: '0.1.3' }, { name: '@antseed/node', version: '0.2.2' }];
   const asked = [];
   const isOnNpm = async (name) => { asked.push(name); return name === '@antseed/telemetry'; };
-  assert.deepEqual(await releasedPackages(changelog('### Fixed\n\n- `@antseed/node@0.2.2`\n\n'), packages, isOnNpm), [{ name: '@antseed/node', version: '0.2.2' }]);
+  assert.deepEqual(await releasedPackages(changelog('### Fixed\n\n- `@antseed/node@0.2.2`\n\n### Packages\n\n- `@antseed/node@0.2.2`\n\n'), packages, isOnNpm), [{ name: '@antseed/node', version: '0.2.2' }]);
   assert.deepEqual(asked, ['@antseed/telemetry', '@antseed/node']);
 });

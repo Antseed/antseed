@@ -77,33 +77,29 @@ The PUBLISH rows must exactly match the intended set, exit code 0. The CI workfl
 
 ### 5. Cut the changelog section
 
-Merged PRs leave their entries as files in `changelog.d/` (PRs from before that folder: under `## Unreleased` in `CHANGELOG.md`). Every release moves both into its own section, in the bump PR itself, so only what is not released yet stays there. Never open a bump PR without this step.
+Merged PRs leave their entries as files in `changelog.d/` (PRs from before that folder: under `## Unreleased` in `CHANGELOG.md`). Every release moves its own into a dated section, in the bump PR itself. Never open a bump PR without this step.
 
 ```bash
-node scripts/changelog.mjs cut
+node scripts/changelog.mjs cut            # npm release
+node scripts/changelog.mjs cut --desktop  # desktop release, after bumping apps/desktop/package.json
 ```
 
-It adds `## <YYYY-MM-DD> — CLI <version>, Node <version>` above the older sections, lists under `### Packages` every package whose version is neither in the changelog nor on npm, moves every entry in with its text unchanged, and deletes the files. A second npm release the same day gets a section of its own above the first. A cut that finds a problem, such as a file not in the format, says what and changes nothing.
+- **npm** takes every entry except those that start with `- Desktop:`. It adds `## <YYYY-MM-DD> — CLI <version>, Node <version>` above the older sections, with every package whose version is neither in the changelog nor on npm under `### Packages`. A second npm release the same day gets a section of its own above the first.
+- **Desktop** takes the `- Desktop:` entries. They join that day's section (which gets `### Desktop`, and `, Desktop <version>` in its heading), or a `## <YYYY-MM-DD> — Desktop <version>` section of their own when the newest one is from another day or already has a desktop version.
+
+The text of the entries stays unchanged, files with nothing left are deleted, and the output lists what waits for the other kind of release. A problem in an entry stops the cut before it changes anything.
 
 Read the diff: `### Packages` must match the PUBLISH rows of step 4. To cut again, first undo it with `git checkout origin/main -- CHANGELOG.md changelog.d`.
-
-A desktop release does the same in its bump PR, after bumping `apps/desktop/package.json`:
-
-```bash
-node scripts/changelog.mjs cut --desktop
-```
-
-It adds `### Desktop` to that day's section (and `, Desktop <version>` to its heading), or opens a `## <YYYY-MM-DD> — Desktop <version>` section when the newest one is from another day or already has a desktop version. It moves only the entries about the desktop alone (`- Desktop: ...`). An entry that names anything else (`- Desktop and CLI: ...`) also ships on npm, so it waits for the next npm release.
 
 A PR that merges while the bump PR is open belongs to the next release: after merging main into the bump branch, don't cut again. Its file stays in `changelog.d/`. If it still used `## Unreleased`, check that its bullet is there: git can put it into the new section, so move it back.
 
 ### 6. Open the bump PR
 
-Never commit to main. Branch, commit the changed `package.json` files, `CHANGELOG.md` and the files deleted from `changelog.d/`, push, open a PR:
+Never commit to main. Branch, commit the changed `package.json` files, `CHANGELOG.md` and what the cut changed in `changelog.d/`, push, open a PR:
 
 ```bash
 git checkout -b release/npm-bump-<YYYY-MM-DD> origin/main
-git add <changed package.json files> CHANGELOG.md changelog.d   # changelog.d: stages the deletions
+git add <changed package.json files> CHANGELOG.md changelog.d   # changelog.d: stages the deletions too
 git commit -m "chore: bump versions for npm release"
 git push -u origin release/npm-bump-<YYYY-MM-DD>
 ```
