@@ -8,6 +8,7 @@ import type { PeerInfo } from '@antseed/node'
 import { AUDITOR_ROLE, TEE_LEVEL, type VerificationV2Suite } from '@antseed/node/payments'
 import { TEE_VERIFIER_ID, teeControlFileName, type TeeClaim, type TeeEvidence, type TeeSnapshot } from '@antseed/node/tee-status'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
+import { TEE_CHECK_LIMIT_MS } from '../../proxy/tee-control.js'
 import { loadBuyerProxySnapshot, type BuyerProxySnapshot } from '../model-run.js'
 import { peerComparisonKey } from '../utils.js'
 import { outcome, type PublishOutcome } from './outcome.js'
@@ -42,8 +43,8 @@ export interface TeeCheckRecordV1 extends TeeLevelVerdictLike {
 export type ProxyPost = (url: string, token: string, body: unknown) => Promise<{ status: number; body: unknown }>
 
 const CHECK_PATH = '/_antseed/verification/check'
-/** The proxy's own limit is 31 s per check; the call allows for it. */
-const CHECK_TIMEOUT_MS = 45_000
+/** A fresh check first waits out an older one still running, so the call allows for two, and some time to answer. */
+const CHECK_TIMEOUT_MS = 2 * TEE_CHECK_LIMIT_MS + 13_000
 const SELLER_POOLS_ABI = ['function agentIdForSeller(address seller) view returns (uint256)'] as const
 
 /** POSTs JSON to the local buyer with no Origin header, which the verification routes refuse. */

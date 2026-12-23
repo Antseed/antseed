@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { createServer, type IncomingMessage } from 'node:http'
+import http, { createServer, type IncomingMessage } from 'node:http'
+import { syncBuiltinESMExports } from 'node:module'
 import type { AddressInfo } from 'node:net'
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -10,7 +11,7 @@ import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import type { PeerInfo } from '@antseed/node'
 import { TEE_LEVEL, type VerificationV2Suite } from '@antseed/node/payments'
 import { teeControlFileName, type TeeEvidence } from '@antseed/node/tee-status'
-import { TeeControl } from '../../proxy/tee-control.js'
+import { TEE_CHECK_LIMIT_MS, TeeControl } from '../../proxy/tee-control.js'
 import { TeeVerification } from '../../proxy/tee-verification.js'
 import { submitTeeAttestation } from './tee.js'
 import { attestTeeFromProxy, attestTeeSellers, type TeeCheckRecordV1 } from './tee-live.js'
@@ -336,6 +337,19 @@ test('the check waits out a busy proxy, and the agent must be the seller\'s', as
   const unknown = await attestTeeFromProxy({ ...options, peerId: 'b'.repeat(40) })
   assert.equal(unknown.status, 'refused')
   assert.match(unknown.reason, /has not discovered/)
+})
+
+test('the call to the buyer outlasts an older check still running and the fresh one after it', async (t) => {
+  const proxy = await fakeProxy(t, () => snapshotOf(passing()))
+  const request = t.mock.method(http, 'request')
+  syncBuiltinESMExports()
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  const { suite } = fakeSuite()
+  const result = await attestTeeFromProxy({ suite, signer, dataDir: proxy.dataDir, evidenceDir: join(proxy.dataDir, 'evidence'), peerId: PEER, loadSnapshot: proxy.loadSnapshot })
+  assert.equal(result.status, 'sent', result.reason)
+  assert.equal(request.mock.callCount(), 1)
+  const { timeout } = (request.mock.calls[0]!.arguments as unknown[])[1] as { timeout: number }
+  assert.ok(timeout > 2 * TEE_CHECK_LIMIT_MS, `${timeout} ms`)
 })
 
 test("a proxy that refuses the check (verification off) is an error, never a report", async (t) => {

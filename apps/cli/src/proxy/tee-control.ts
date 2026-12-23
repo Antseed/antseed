@@ -4,6 +4,9 @@ import { join } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { teeControlFileName, type TeeSnapshot } from '@antseed/node/tee-status'
 
+/** How long the buyer lets one check of a seller's TEE run. */
+export const TEE_CHECK_LIMIT_MS = 31_000
+
 export interface TeeCheckOptions {
   minCheckedAtMs?: number
 }
