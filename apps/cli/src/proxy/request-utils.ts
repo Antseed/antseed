@@ -43,10 +43,6 @@ export function parsePeerPinnedService(value: string): { peerId: string; service
 
 export function extractRequestedService(request: SerializedHttpRequest): string | null {
   if (nativeVideoRoute(request)) return requestService(request) ?? null
-  const contentType = getHeader(request.headers, 'content-type').toLowerCase()
-  if (!contentType.includes('application/json') && !contentType.startsWith('multipart/form-data')) {
-    return null
-  }
   const parsed = extractRequestBodyFields(request.headers, request.body)
   if (!parsed) return null
 
@@ -384,9 +380,6 @@ export function rewriteRoutedServiceInBody(
     const rewritten = rewriteMultipartServiceField(body, contentType, serviceId)
     if (!rewritten) return { body, headers, overridden: false }
     return { body: rewritten, headers: withContentLength(headers, rewritten.length), overridden: true }
-  }
-  if (contentType.trim() !== '' && !contentType.toLowerCase().includes('application/json')) {
-    return { body, headers, overridden: false }
   }
   const obj = parseJsonObject(body)
   if (!obj) return { body, headers, overridden: false }

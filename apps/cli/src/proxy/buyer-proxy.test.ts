@@ -1752,18 +1752,20 @@ for (const [label, fields] of [
   })
 }
 
-// The proxy reads a model only from a body labelled JSON or multipart, so such a request needs a pinned peer.
-// The seller reads a body as JSON under any content type but multipart/form-data, as it did before it checked for one service.
+// The proxy, the billing and the seller all read a body as JSON under any content type but multipart/form-data, as it did before it checked for one service.
 for (const contentType of ['text/plain;charset=UTF-8', 'application/x-www-form-urlencoded']) {
   test(`a JSON request sent as ${contentType} to a pinned peer reaches the seller naming the routed service`, async () => {
     const peer = makePeer('a', ['openai'])
-    peer.providerServiceApiProtocols = { openai: { services: { 'glm-5': ['openai-chat-completions'] } } }
+    peer.providers = ['other', 'openai']
+    peer.providerServiceApiProtocols = { other: { services: { 'glm-4': ['openai-chat-completions'] } }, openai: { services: { 'glm-5': ['openai-chat-completions'] } } }
     const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
     let sent: SerializedHttpRequest | undefined
     captureProxyRequests(proxy, (request) => { sent = request })
-    const response = await invokeProxy(proxy, makeProxyRequest({ headers: { 'content-type': contentType, 'x-antseed-pin-peer': peer.peerId }, body: { model: 'glm-5', messages: [] } }))
+    // Another spelling of the model, so its name is rewritten too.
+    const response = await invokeProxy(proxy, makeProxyRequest({ headers: { 'content-type': contentType, 'x-antseed-pin-peer': peer.peerId }, body: { model: 'GLM-5', messages: [] } }))
     assert.equal(response.statusCode, 200, response.body)
     assert.equal(sent!.headers['content-type'], contentType)
+    assert.equal(sent!.headers['x-antseed-provider'], 'openai')
     assert.equal(requestBodyService(sent!), 'glm-5')
   })
 }
@@ -8839,6 +8841,44 @@ test(`the seller's own deadline stops while the buyer negotiates its 402`, async
   assert.equal(res.statusCode, 200)
   assert.deepEqual(attempts, [cheap.peerId], 'the seller was given up on during the payment negotiation')
   assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 0)
+})
+
+test('a seller list saved by a buyer that can\'t read long-context prices is not restored, so a cap sees them', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'antseed-upgrade-'))
+  try {
+    const flat = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
+    const chat = ['openai-chat-completions']
+    const seller = (services: Record<string, object>): PeerInfo => ({
+      ...makePeer('a', ['p']), lastSeen: Date.now(), reputationScore: 90,
+      providerPricing: { p: { defaults: flat, services } },
+      providerServiceApiProtocols: { p: { services: Object.fromEntries(Object.keys(services).map((id) => [id, chat])) } },
+    } as unknown as PeerInfo)
+    const other = { other: flat }
+    const now = seller({ ...other, m: { ...flat, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 1.25, outputUsdPerMillion: 1.25 }] } })
+    const writer = new BuyerProxy({ port: 0, dataDir, node: { router: null } as any })
+    ;(writer as any)._cachedPeers = [seller(other)]
+    const saved = (writer as any)._peersStatePatch()
+    // An older release writes the same entries without the mark, over a file a newer one wrote before.
+    const older = { ...saved, discoveredPeers: saved.discoveredPeers.map(({ metadataVersion: _mark, ...entry }: Record<string, unknown>) => entry) }
+    for (const [file, restored] of [[saved, 1], [older, 0]] as const) {
+      await writeFile(join(dataDir, 'buyer.state.json'), JSON.stringify(file))
+      const sent: string[] = []
+      const proxy = new BuyerProxy({
+        port: 0, dataDir, maxPricing: flat,
+        node: { router: permissiveRouter(), discoverPeers: async () => [now], sendRequest: async (_peer: PeerInfo, request: SerializedHttpRequest) => { sent.push(request.requestId); return jsonResponse(request.requestId, 200, {}) } } as any,
+      })
+      await (proxy as any)._hydratePeersFromStateFile()
+      assert.equal((proxy as any)._cachedPeers.length, restored)
+      if (restored) continue
+      const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'm', messages: [] }, headers: { 'x-antseed-pin-peer': now.peerId } }))
+      assert.equal(response.statusCode, 502)
+      assert.match(response.body, /outside your buyer routing policy/)
+      assert.deepEqual(sent, [])
+      await (proxy as any)._flushPeerState()
+    }
+  } finally {
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 3 })
+  }
 })
 
 test('seller health survives a restart', async () => {

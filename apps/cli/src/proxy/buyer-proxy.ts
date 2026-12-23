@@ -64,6 +64,8 @@ import {
   type RouteRequestShape,
   type PeerInfo,
   billedTokenPricing,
+  EXTENDED_TOKEN_PRICING_METADATA_VERSION,
+  METADATA_VERSION,
   buildNetworkServiceOffers,
   withServiceCatalogMemo,
   type NetworkServiceOffer,
@@ -2939,7 +2941,9 @@ export class BuyerProxy {
       // escalate until a success re-establishes that the buyer is healthy.
       this._peerHealth = parsePersistedPeerHealth(parsed, this._now())
       this._sellerHealth = SellerHealthBook.parse((parsed as { sellerHealth?: unknown }).sellerHealth, this._now())
-      const peers = parsePersistedPeers(parsed)
+      // An older release saved the list without the services that have cache-write or long-context prices: discover instead.
+      const [first] = (parsed as { discoveredPeers: Array<{ metadataVersion?: number }> }).discoveredPeers
+      const peers = (first?.metadataVersion ?? 0) >= EXTENDED_TOKEN_PRICING_METADATA_VERSION ? parsePersistedPeers(parsed) : []
       if (peers.length === 0) {
         return
       }
@@ -3316,6 +3320,8 @@ export class BuyerProxy {
         discoveryAddress: p.discoveryAddress ?? null,
         providers: p.providers,
         capabilities: p.capabilities ?? p.metadata?.capabilities ?? [],
+        // The newest version this buyer reads, on every entry: an older release replaces the entries but keeps other fields of the file.
+        metadataVersion: METADATA_VERSION,
         services,
         providerPricing: p.providerPricing ?? null,
         providerServiceCategories: p.providerServiceCategories ?? null,

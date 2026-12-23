@@ -14,11 +14,13 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Changed
 
 - Buyer proxy: `buyer.maxPricing` is also enforced by the proxy itself, for every price a service can charge: its long-context tiers count, and its cache-write price may be up to twice the input cap. An installed router plugin that knows only the base prices can't let a dearer seller through.
-- Buyer: a paid request pinned to a seller that names a provider without the model, while another provider of that seller has it, is refused before it is sent, with an error that names both. Before, the seller served it through another provider, whose price could differ from the one the buyer checked. Leave out the `x-antseed-provider` header to let the buyer pick the provider.
+- Buyer: a request pinned to a seller that names a provider without the model, while another provider of that seller has it, is refused before it is sent, with an error that names both. Before, the seller served it through another provider, whose price could differ from the one the buyer checked. Leave out the `x-antseed-provider` header to let the buyer pick the provider.
+- Buyer proxy: the first start after this update doesn't use the seller list an older version saved, which lacks services with the new prices. It discovers sellers first, so the first requests can take a few seconds longer.
 
 ### Fixed
 
 - Buyer proxy: responses show the price and cost of a seller whose provider name isn't all lowercase.
+- Buyer proxy: the model of a JSON request is read whatever its content type, so a request sent as `text/plain` is routed and checked by its model, like any other.
 - Routing: a seller without a cached-input price is marked down only when another seller this request may go to has one, not because of one that a price cap, the block list, a gateway policy, a strict model route or the routing service refuses.
 - Local router plugin: sellers are scored at the context tier a request reaches, and by a cache-write price above the input price. An image counts as an image, not by the size of its base64 or of its link.
 - Buyer proxy: when one seller offers a model at several prices, an offer over the price caps, or over a routing service's price limit, no longer hides one within them, and a routing service's pick is sent under exactly the provider and name it picked.

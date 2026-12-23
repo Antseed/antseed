@@ -303,7 +303,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     ['its own offer is missing from a list saved before the upgrade', 20, [['a', { ...other, [SERVICE]: dearTier }], ['b', { [SERVICE]: FLAT }]]],
   ];
   for (const [name, version, upstreams] of placements) {
-    it(`sends no paid request that names a provider without the model: ${name}`, async () => {
+    it(`sends no request that names a provider without the model: ${name}`, async () => {
       const events = anthropicStream({ input_tokens: 2_000 }, 100);
       const providers = upstreams.map(([id, services]): Provider => ({ ...provider(FLAT, events), name: id, services: Object.keys(services), pricing: { defaults: FLAT, services } }));
       const { metadata, ...saved } = await readByBuyers(providers, version);

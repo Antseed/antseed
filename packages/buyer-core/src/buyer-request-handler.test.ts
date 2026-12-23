@@ -63,7 +63,7 @@ const ACCEPTED = response(200, { queue_id: 'new-job' });
 
 type ProxyAnswer = Parameters<ProxyMux['sendProxyRequest']>[1];
 
-function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHeader?: () => string | null, channelBinding: string | null = null, readsExtendedPricing?: boolean) {
+function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHeader?: () => string | null, channelBinding: string | null = null) {
   const queue = [...responses];
   const sendProxyRequest = vi.fn((_request: SerializedHttpRequest, onResponse: ProxyAnswer) => {
     onResponse(queue.shift() ?? responses.at(-1)!, { streamingStart: false });
@@ -90,7 +90,6 @@ function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHea
     getVerificationMux: () => ({ waitForResponseAuth: vi.fn(() => new Promise(() => {})) } as never),
     registerPaymentMux: vi.fn(),
     ...(freeTierDelegationsHeader ? { freeTierDelegationsHeader } : {}),
-    readsExtendedPricing,
   });
   return { handler, handle402, sendProxyRequest, negotiator, connection };
 }
@@ -224,7 +223,7 @@ describe('BuyerRequestHandler payment negotiation', () => {
     expect(recordDeliveredResponse.mock.calls[0]![2]).toEqual({ costUsdc: BigInt(estimateTokensFromBytesSampled(body)), cutOff: true });
   });
 
-  it('refuses a paid request that names a provider without the model while another provider of the seller has it', async () => {
+  it('refuses a request that names a provider without the model while another provider of the seller has it', async () => {
     const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
     const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
     const seller = (services: Record<string, Record<string, object>>, extra: object = {}) => ({
@@ -233,10 +232,12 @@ describe('BuyerRequestHandler payment negotiation', () => {
     } as unknown as BuyerPeerView);
     const send = async (peer: BuyerPeerView, provider?: string, request = chatRequest()) => {
       const { handler, sendProxyRequest, negotiator } = makeHandler([ACCEPTED]);
-      const refused = await handler.sendRequest(peer, provider ? { ...request, headers: { ...request.headers, 'x-antseed-provider': provider } } : request)
+      const refused = await handler.sendRequest(peer, { ...request, headers: { ...request.headers, 'x-antseed-spending-auth': 'client-signed', ...(provider ? { 'x-antseed-provider': provider } : {}) } })
         .then(() => null, (error: Error) => error.message);
       const sent = (sendProxyRequest.mock.calls[0] as unknown as [SerializedHttpRequest] | undefined)?.[0].headers['x-antseed-provider'];
+      // An authorization the client signed itself makes the seller reserve on-chain, so a refusal comes first.
       if (refused) expect([sent, negotiator.trackRequestBillingContext.mock.calls.length]).toEqual([undefined, 0]);
+      expect(negotiator.applyExternalSpendingAuth).toHaveBeenCalledTimes(refused ? 0 : 1);
       return refused ?? sent;
     };
     const other = { other: pricing };
@@ -248,12 +249,14 @@ describe('BuyerRequestHandler payment negotiation', () => {
     const perImage = { version: 1, components: [{ quantityType: 'output_images', unitSize: 1, priceUsd: 0.05 }] };
     expect(await send(seller({ A: other, b: { k3: free } }, { providerServiceUnitBillingModels: { b: { services: { k3: { 'openai-images': perImage } } } } }), 'a', image)).toMatch(refusal);
 
-    // Served: a name written another way that has the model, no name, a name the seller doesn't announce, a model nobody lists, and a free one.
+    // Free as listed, but the seller can fall back to a provider that isn't.
+    expect(await send(seller({ A: other, b: { k3: free } }), 'a')).toMatch(refusal);
+
+    // Served: a name written another way that has the model, no name, a name the seller doesn't announce, and a model nobody lists.
     expect(await send(seller({ A: other, b: { k3: pricing }, a: { k3: pricing } }), 'A')).toBe('A');
     expect(await send(paid)).toBe('b');
     expect(await send(paid, 'gone')).toBe('b');
     expect(await send(seller({ A: other, b: other }), 'a')).toBe('a');
-    expect(await send(seller({ A: other, b: { k3: free } }), 'a')).toBe('a');
     // Video has its own check, for a retrieve too.
     const retrieve = { ...makeRequest({ 'x-antseed-service': 'video-model' }), path: '/api/v1/video/retrieve', body: Buffer.from(JSON.stringify({ model: 'video-model', queue_id: 'job' })) };
     expect(await send({ ...makePeer(), providers: ['a', 'venice'] }, 'a', retrieve)).toMatch(/advertised unit pricing/);

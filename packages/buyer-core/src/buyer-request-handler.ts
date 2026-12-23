@@ -253,11 +253,6 @@ export class BuyerRequestHandler {
       req = { ...req, headers: cleanHeaders };
     }
 
-    if (externalSpendingAuth && negotiator) {
-      debugLog(`[BuyerRequest] Applying external spending auth for ${peer.peerId.slice(0, 12)}...`);
-      await negotiator.applyExternalSpendingAuth(peer, conn, externalSpendingAuth);
-    }
-
     // Only this node's own delegations reach the seller, never a client's copy.
     const headersWithoutDelegations = Object.fromEntries(
       Object.entries(req.headers).filter(([name]) => name.toLowerCase() !== FREE_TIER_DELEGATIONS_HEADER),
@@ -321,7 +316,7 @@ export class BuyerRequestHandler {
     }
     // The seller would serve it through another provider, at a price this buyer has not checked.
     // A pool stays as named, since it gains models as workers join, and video has its own check below.
-    if (!billingRoute && routedService && !freeByPrice && !videoRoute && !(explicitProvider && isWorkerE2EProvider(peer, explicitProvider))
+    if (!billingRoute && routedService && !videoRoute && !(explicitProvider && isWorkerE2EProvider(peer, explicitProvider))
       && peer.providers?.some((provider) => providerOffersService(peer, provider, routedService))) {
       throw buyerFault(
         `Provider "${explicitProvider}" of ${peer.peerId.slice(0, 12)}... does not offer "${routedService}", but another provider of this seller does. `
@@ -338,6 +333,11 @@ export class BuyerRequestHandler {
     // Decide free vs paid from the resolved route (provider + protocol), mirroring
     // the seller's per-request gate so both sides classify the request the same way.
     if (videoRoute && !billingRoute?.unitModel) throw new Error('Video requests require advertised unit pricing');
+    // Only now: the seller may reserve funds on-chain for it, and a refused request must not cost that.
+    if (externalSpendingAuth && negotiator) {
+      debugLog(`[BuyerRequest] Applying external spending auth for ${peer.peerId.slice(0, 12)}...`);
+      await negotiator.applyExternalSpendingAuth(peer, conn, externalSpendingAuth);
+    }
     // Free by its announced price. A video retrieve is also free to send, but its job is paid.
     const isFreeByPrice = freeByPrice;
     const isFreeService = videoRoute?.action === 'retrieve' || isFreeByPrice;
