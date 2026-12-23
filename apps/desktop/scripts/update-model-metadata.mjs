@@ -98,11 +98,11 @@ const OPENROUTER_ID_BY_VENICE_ID = {
 };
 
 /** Names so generic that a seller's own service could match them and be reported as the public model. */
-const GENERIC_IDS = new Set(['extract', 'glimpse', 'pareto', 'step-5', 'summarize']);
+const GENERIC_KEYS = new Set(['extract', 'glimpse', 'pareto', 'step-5', 'summarize'].map(canonicalModelKey));
 
 function mergeModel(byCanonicalKey, id, source, sourceId, tags) {
   const key = canonicalModelKey(id);
-  if (!key || GENERIC_IDS.has(id)) return;
+  if (!key || GENERIC_KEYS.has(key)) return;
   const entry = byCanonicalKey.get(key) ?? { id, tags: new Set(), sources: {} };
   for (const tag of tags) entry.tags.add(tag);
   const sourceIds = entry.sources[source] ?? new Set();

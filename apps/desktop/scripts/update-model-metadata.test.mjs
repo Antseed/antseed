@@ -6,7 +6,7 @@ const openRouterRow = (id, architecture = {}) => ({ id, name: id, architecture }
 const veniceRow = (id) => ({ id, model_spec: { name: id } });
 
 test('the generator leaves out generic names and model routers, from either catalog', () => {
-  const generic = ['extract', 'glimpse', 'pareto', 'step-5', 'summarize'];
+  const generic = ['extract', 'glimpse', 'glimpse-latest', 'pareto', 'Pareto', 'step-5', 'step5', 'summarize'];
   const models = buildModels(
     [
       openRouterRow('z-ai/glm-5.3'),
