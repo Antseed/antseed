@@ -49,11 +49,14 @@ const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8'
 const previousBump = (packageJson) => git('log', '-2', '--format=%H', '-G"version": ', '--', packageJson).split('\n')[1];
 const BUMP_TITLE = /^chore(\(desktop\))?: Bump /i;
 
-/** Pull requests merged into this branch since `since`, newest first, without version bumps. */
+/** Pull requests merged into main since `since`, newest first, without version bumps. */
 function mergedPulls(since) {
   const pulls = [];
   if (!since) return pulls;
-  for (const line of git('log', '--merges', '--first-parent', '--format=%H%x09%s%x09%b', `${since}..HEAD`).split('\n')) {
+  // A release is built from its bump branch. If main was merged into it, main's history is that merge's second parent.
+  const mainMerge = git('log', '-1', '--first-parent', '-E', "--grep=^Merge (remote-tracking )?branch '(origin/)?main'", '--format=%H', `${since}..HEAD`);
+  const tip = mainMerge ? `${mainMerge}^2` : 'HEAD';
+  for (const line of git('log', '--merges', '--first-parent', '--format=%H%x09%s%x09%b', `${since}..${tip}`).split('\n')) {
     const [commit, subject, title] = line.split('\t');
     const match = /^Merge pull request #(\d+) from /.exec(subject ?? '');
     if (match && title && !BUMP_TITLE.test(title)) pulls.push({ number: Number(match[1]), title: title.trim(), commit });
