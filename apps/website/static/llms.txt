@@ -37,7 +37,7 @@ antseed gateway service install
 - [Introduction](https://antseed.com/docs/): What Antseed is and which way to use it: the Gateway Console, the desktop app or the CLI.
 - [Quickstart](https://antseed.com/docs/quickstart/): Run a gateway, claim its console, add funds, create an API key and send your first request.
 - [Install](https://antseed.com/docs/install/): Install the gateway, the desktop app or the CLI.
-- [How do I avoid LLM vendor lock-in?](https://antseed.com/docs/no-vendor-lock-in/): One OpenAI-compatible API in front of every model, independent providers behind it, and routing policies that keep you free to move.
+- [How do I avoid LLM vendor lock-in?](https://antseed.com/docs/no-vendor-lock-in/): One OpenAI- and Anthropic-compatible API for the models on the network, independent providers competing for each request, routing policies, and the setup skill.
 
 ## Gateway Console
 
