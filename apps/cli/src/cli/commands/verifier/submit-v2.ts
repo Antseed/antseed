@@ -38,7 +38,7 @@ import {
  * What `verifier submit` does: it sends the model verdicts of the current epoch's runs to the KBF V2 audits, which take
  * no other epoch. With `runId`, only that run is submitted.
  *
- * Every transaction is prepared first; with `confirm`, it is asked once with their number before any is sent. The rows go
+ * Every transaction is prepared first; with `confirm`, it lists them and asks once before any is sent. The rows go
  * through the guards (`moduleGuards`) when they are prepared, and again on reports read right before each send. What a
  * submit leaves unsent is recorded, so the next epoch's first submit says it.
  */
@@ -60,7 +60,7 @@ export interface SubmitV2Input {
   runId?: string
   /** Pre-resolved epoch window and submission source (when `submit.ts` checked for completed runs before unlocking credentials). */
   prefetched?: { window: EpochWindow; submission: V2SubmissionSource }
-  /** Asked once with the number of transactions before any is sent; it throws to cancel. */
+  /** Asked once with the number of transactions, right after they are listed and before any is sent; it throws to cancel. */
   confirm?: (count: number) => Promise<void>
   /** Delay between the two pending-nonce reads (`pendingTransactionCount`); tests override to 0. */
   pendingTxSettleMs?: number
@@ -370,9 +370,7 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
   }
 
   if (input.dryRun) {
-    for (const { audit, results } of items) {
-      console.log(`${audit.key}: ${results.length} result(s): ${results.map((row) => `${row.agentId}=${row.verdict}/${row.checks}`).join(' ')}`)
-    }
+    printPrepared(items)
     try {
       await writeDryRunPrepared(evidenceDir, manifest.epoch, { runIds, ...decisionsAfterGuards(decisions, outcomes) })
     } catch (error) {
@@ -381,7 +379,10 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
   } else if (refused.length > 0 && items.length === 0) {
     result.tally = deferredTally(refused)
   } else if (items.length > 0) {
-    await input.confirm?.(items.length)
+    if (input.confirm) {
+      printPrepared(items)
+      await input.confirm(items.length)
+    }
     const halted = await pendingTransactionReason(suite, await signer!.getAddress(), input.pendingTxSettleMs)
     const itemOf = new Map(items.map((item) => [item.audit.key, item]))
     result.tally = halted ? deferredTally([...itemOf.keys()].map((key) => `${key}: ${halted}`)) : await sendModelAudits(
@@ -422,6 +423,17 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
   }
   if (input.dryRun) console.log(chalk.dim('Dry run complete; nothing was published or sent.'))
   return result
+}
+
+/** What each transaction would send: its results per verdict, then each seller agent with its verdict and check bits. */
+function printPrepared(items: ReadonlyArray<{ audit: PreparedModelAudit; results: Awaited<ReturnType<typeof prepareKbfV2>>['results'] }>): void {
+  for (const { audit, results } of items) {
+    const counts = Object.entries(VERDICT_NAMES).flatMap(([verdict, name]) => {
+      const count = results.filter((row) => row.verdict === Number(verdict)).length
+      return count > 0 ? [`${count} ${name}`] : []
+    })
+    console.log(`${audit.key}: ${results.length} result(s), ${counts.join(', ')}: ${results.map((row) => `${row.agentId}=${row.verdict}/${row.checks}`).join(' ')}`)
+  }
 }
 
 async function pendingTransactionReason(suite: VerificationV2Suite, sender: string, settleMs?: number): Promise<string | null> {
