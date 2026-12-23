@@ -2,6 +2,7 @@ import {useEffect, useRef, useState, type JSX, type ReactNode, type RefObject} f
 import Link from '@docusaurus/Link';
 import {AGENT_PROMPT, ASSETS} from '../data';
 import {UI_ATTR} from '../seed/hand';
+import {track} from '../../../../lib/analytics';
 import {useCopy} from '../../../../lib/useCopy';
 import {GET_STARTED} from '../../../../lib/getStarted';
 import {useShare, type ShareDestination} from '../../../../lib/useShare';
@@ -38,16 +39,20 @@ function PhoneFace({destination, runsOn, computer}: {
 
 /** The prompt for the agent with its copy button. `focus`: the copy button takes the focus when it appears, in place of the button
  *  that revealed it, so a keyboard or screen reader keeps its place. Where the browser blocks copying, the whole prompt shows under
- *  the row, selected to copy by hand, since a narrow row cuts it short. */
-function PromptRow({focus = false}: {focus?: boolean}): JSX.Element {
+ *  the row, selected to copy by hand, since a narrow row cuts it short. Each copy that succeeds, by the button or by hand, is counted
+ *  as `copy_prompt`; `section` says which face of the panel it was on. */
+function PromptRow({section, focus = false}: {section: 'hero-wide' | 'hero-phone'; focus?: boolean}): JSX.Element {
   const {copied, copy} = useCopy();
   const [manual, setManual] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
   useEffect(() => { if (focus) button.current?.focus(); }, [focus]);
+  const onCopied = () => track('copy_prompt', {link_text: 'Copy', link_section: section, page_path: window.location.pathname});
   // cleared first, so a second failed try shows the field again, focused and selected
   const onCopy = async () => {
     setManual(false);
-    setManual(!(await copy(AGENT_PROMPT)));
+    const ok = await copy(AGENT_PROMPT);
+    setManual(!ok);
+    if (ok) onCopied();
   };
   return (
     <>
@@ -58,7 +63,7 @@ function PromptRow({focus = false}: {focus?: boolean}): JSX.Element {
           <span>{copied ? 'Copied' : 'Copy'}</span>
         </button>
       </div>
-      {manual && <CopyField value={AGENT_PROMPT} label="Prompt to copy" />}
+      {manual && <CopyField value={AGENT_PROMPT} label="Prompt to copy" onCopy={onCopied} />}
     </>
   );
 }
@@ -72,7 +77,7 @@ export function InstallPanel({rootRef}: {rootRef?: RefObject<HTMLDivElement | nu
         <span className={styles.onWide}>Copy to your agent</span><span className={styles.onPhone}>Get started</span>
       </p>
       <div className={styles.wide} aria-labelledby="hero-start" role="group">
-        <PromptRow />
+        <PromptRow section="hero-wide" />
         <p className={styles.foot}>
           Paste it into Claude Code, Codex or any agent. It starts you on free models.{' '}
           <a href={SKILL_HREF} target="_blank" rel="noopener">Read the skill →</a>
@@ -82,7 +87,7 @@ export function InstallPanel({rootRef}: {rootRef?: RefObject<HTMLDivElement | nu
         destination={GET_STARTED}
         runsOn="Runs on your computer."
         computer={prompt
-          ? <PromptRow focus />
+          ? <PromptRow section="hero-phone" focus />
           : <p className={styles.foot}>On a computer?{' '}<button type="button" onClick={() => setPrompt(true)}>Show the prompt →</button></p>}
       />
     </div>
