@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Channel } from '../api/types'
 import {
-  CHANNEL_CLOSE_GRACE_MS, channelAction, channelStatusLabel, cooperativeCloseError, exitCommand, formatCountdown, formatFromChannels, formatReturns, isEntireBalanceLocked, pendingSpend,
+  CHANNEL_CLOSE_GRACE_MS, channelAction, channelStatusLabel, channelStatusTone, cooperativeCloseError, exitCommand, formatCountdown, formatFromChannels, formatReturns, isEntireBalanceLocked, pendingSpend,
   walletUsdcMessage, withdrawableSummary,
 } from './channels'
 
@@ -44,6 +44,14 @@ describe('status and countdown', () => {
     expect(channelStatusLabel(closing, NOW + CHANNEL_CLOSE_GRACE_MS - 30_000)).toBe('closing · 30 s left')
     expect(channelStatusLabel(channel({ status: 'withdrawable' }))).toBe('ready to withdraw')
     expect(formatCountdown(NOW - 1, NOW)).toBe('0 s')
+  })
+  it('announces no withdrawal from a contract that only the seller names', () => {
+    const sellers = channel({ status: 'withdrawable', closeRequestedAt: NOW, contract: null })
+    expect([channelStatusLabel(sellers, NOW), channelStatusTone(sellers)]).toEqual(['closing', 'info'])
+    expect(channelStatusLabel({ ...sellers, status: 'closing' }, NOW)).toBe('closing')
+    // An older gateway does not name the contract.
+    const unknown = { ...sellers, contract: undefined }
+    expect([channelStatusLabel(unknown, NOW), channelStatusTone(unknown)]).toEqual(['ready to withdraw', 'warning'])
   })
 })
 

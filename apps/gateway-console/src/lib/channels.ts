@@ -57,21 +57,21 @@ export function exitCommand(step: 'request' | 'withdraw', channelId: string, buy
 
 /** What a row's status badge says, e.g. "closing · 12 min left". */
 export function channelStatusLabel(channel: Channel, now = Date.now()): string {
-  if (channel.status === 'closing') {
-    const at = withdrawableAt(channel)
+  if (channel.status === 'withdrawable' && canExitOnChain(channel)) return 'ready to withdraw'
+  if (channel.status === 'closing' || channel.status === 'withdrawable') {
+    const at = canExitOnChain(channel) ? withdrawableAt(channel) : null
     return at === null ? 'closing' : `closing · ${formatCountdown(at, now)} left`
   }
-  if (channel.status === 'withdrawable') return 'ready to withdraw'
   if (channel.status === 'timedout') return 'withdrawn'
   return channel.status
 }
 
 export type BadgeTone = 'success' | 'warning' | 'info' | 'neutral'
 
-export function channelStatusTone(channel: Pick<Channel, 'status'>): BadgeTone {
+export function channelStatusTone(channel: Pick<Channel, 'status' | 'contract'>): BadgeTone {
   if (channel.status === 'active' || channel.status === 'open') return 'success'
-  if (channel.status === 'withdrawable') return 'warning'
-  if (channel.status === 'closing') return 'info'
+  if (channel.status === 'withdrawable' && canExitOnChain(channel)) return 'warning'
+  if (channel.status === 'closing' || channel.status === 'withdrawable') return 'info'
   return 'neutral'
 }
 

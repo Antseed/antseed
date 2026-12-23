@@ -142,7 +142,7 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
           </div>
         )}>
         <div className="gc-stack">
-          <p className="gc-muted">The seller settles what was spent{!dialog || canExitOnChain(dialog.channel) ? ' and the rest returns to your available balance at once' : '. The channel is on the seller\'s own contract, which cannot return the rest to your balance'}. A new channel opens if this seller is used again.</p>
+          <p className="gc-muted">{!dialog || canExitOnChain(dialog.channel) ? 'The seller settles what was spent and the rest returns to your available balance at once.' : 'You can ask the seller to close this channel. Its contract cannot return funds to this balance.'} A new channel opens if this seller is used again.</p>
           {close.isPending && <p className="gc-fineprint">Waiting for the seller (up to a minute)…</p>}
           {close.error ? (
             <Alert tone="danger" title="The seller did not close it">{cooperativeCloseError(errorMessage(close.error), !dialog || canExitOnChain(dialog.channel))}</Alert>
