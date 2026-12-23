@@ -14,10 +14,11 @@ import {
   inspectResponse,
   executeTools,
   appendToolLoop,
-  stripInternalToolCalls,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
-import { createBuyerStreamForwarder, removeInternalCalls, type BuyerStreamRound } from './buyer-stream.js';
+import {
+  createBuyerStreamForwarder, hideAgentData, toBuyerResponse, type BuyerRequest, type BuyerStreamRound,
+} from './buyer-stream.js';
 import { parseSSEResponse, type ParsedResponse } from './sse-parser.js';
 
 const encoder = new TextEncoder();
@@ -66,7 +67,7 @@ function debugLog(...args: unknown[]): void {
 function prepareBody(
   req: SerializedHttpRequest,
   resolve: AgentResolver,
-): { body: Record<string, unknown>; agent: ResolvedAgent; reqTag: string } | null {
+): { body: Record<string, unknown>; buyerRequest: BuyerRequest; agent: ResolvedAgent; reqTag: string } | null {
   let body: Record<string, unknown>;
   try {
     body = JSON.parse(decoder.decode(req.body)) as Record<string, unknown>;
@@ -82,11 +83,13 @@ function prepareBody(
   const reqTag = `[AntAgent] ${req.method} ${req.path} (reqId=${req.requestId.slice(0, 8)})`;
   debugLog(`${reqTag}: resolved agent "${definition.name}" with ${tools.length} tool(s): ${tools.map(t => t.name).join(', ') || 'none'}${willInjectTools ? '' : ' (tools skipped)'}`);
 
+  const format = detectRequestFormat(req.path);
+  const buyerRequest = { format, requestId: req.requestId, body };
   const systemPrompt = buildSystemPrompt(definition, willInjectTools);
-  body = injectSystemPrompt(body, systemPrompt, detectRequestFormat(req.path));
-  body = injectTools(body, tools, detectRequestFormat(req.path));
+  body = injectSystemPrompt(body, systemPrompt, format);
+  body = injectTools(body, tools, format);
 
-  return { body, agent, reqTag };
+  return { body, buyerRequest, agent, reqTag };
 }
 
 /**
@@ -101,9 +104,9 @@ export async function runAgentLoop(
   const prepared = prepareBody(req, resolve);
   if (!prepared) return inner.handleRequest(req);
 
-  const { agent, reqTag } = prepared;
+  const { buyerRequest, agent, reqTag } = prepared;
   let { body } = prepared;
-  const format = detectRequestFormat(req.path);
+  const { format } = buyerRequest;
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
 
   // Force non-streaming for the buffered loop
@@ -128,7 +131,7 @@ export async function runAgentLoop(
 
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
-      const cleaned = stripInternalToolCalls(responseBody, format);
+      const cleaned = toBuyerResponse(responseBody, buyerRequest);
       return { ...response, body: encoder.encode(JSON.stringify(cleaned)) };
     }
 
@@ -147,7 +150,7 @@ export async function runAgentLoop(
   const response = await inner.handleRequest(finalReq);
   try {
     const responseBody = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
-    const cleaned = stripInternalToolCalls(responseBody, format);
+    const cleaned = toBuyerResponse(responseBody, buyerRequest);
     return { ...response, body: encoder.encode(JSON.stringify(cleaned)) };
   } catch {
     return response;
@@ -176,16 +179,16 @@ export async function runAgentLoopStream(
   const prepared = prepareBody(req, resolve);
   if (!prepared) return inner.handleRequestStream!(req, callbacks);
 
-  const { agent, reqTag } = prepared;
+  const { buyerRequest, agent, reqTag } = prepared;
   let { body } = prepared;
-  const format = detectRequestFormat(req.path);
+  const { format } = buyerRequest;
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
   let isStreaming = false;
   /** Whether the provider announced a plain response, which goes to the buyer in one piece. */
   let answersWhole = false;
   /** What earlier rounds had for the buyer before a provider opened the stream. */
   const waitingChunks: SerializedHttpResponseChunk[] = [];
-  const startRound = createBuyerStreamForwarder(format, req.requestId, body.store === true, (chunk) => {
+  const startRound = createBuyerStreamForwarder(buyerRequest, (chunk) => {
     if (isStreaming) callbacks.onResponseChunk(chunk);
     else waitingChunks.push(chunk);
   });
@@ -214,11 +217,11 @@ export async function runAgentLoopStream(
 
   /**
    * End the buyer's answer with this round. The returned response is this round's alone: the
-   * node sends it to a buyer who got no stream, so it must not hold internal calls either.
+   * node sends it to a buyer who got no stream, so it must not hold the agent's data either.
    */
   const finish = (round: BuyerStreamRound, response: SerializedHttpResponse): SerializedHttpResponse => {
     round.finish();
-    const visible = round.hasInternalCall() ? { ...response, body: removeInternalCalls(response.body, format) } : response;
+    const visible = round.hidesData() ? { ...response, body: hideAgentData(response.body, buyerRequest) } : response;
     if (!isStreaming && answersWhole) {
       callbacks.onResponseStart({ ...visible, body: new Uint8Array(0) });
       callbacks.onResponseChunk({ requestId: req.requestId, data: visible.body, done: true });

@@ -6,7 +6,7 @@ import type {
   ProviderStreamCallbacks,
 } from '@antseed/node';
 import { createStreamingAdapter } from '../../api-adapter/src/index.js';
-import { runAgentLoopStream } from './agent-loop.js';
+import { runAgentLoop, runAgentLoopStream } from './agent-loop.js';
 import { knowledgeTool, type AntAgentTool } from './tools.js';
 import type { AntAgentDefinition, KnowledgeModule } from './loader.js';
 
@@ -250,6 +250,22 @@ function assembleBlocks(payloads: BlockEvent[]): Array<{ type: string; text?: st
   return blocks;
 }
 
+/** Check a Responses stream as a client reads it: text only goes to an open part of an open item, and all of them close. */
+function expectAnnouncedItems(payloads: { type: string; output_index?: number; content_index?: number }[]): void {
+  const open = new Set<string>();
+  for (const { type, output_index, content_index } of payloads) {
+    const [, kind, step] = type.split('.');
+    if (output_index === undefined || !step) continue;
+    const item = `${output_index}`;
+    const key = kind === 'output_item' ? item : `${item}/${content_index}`;
+    if (kind !== 'output_item') expect(open, `${type} for an item that was not announced`).toContain(item);
+    if (step === 'added') open.add(key);
+    else if (content_index !== undefined || kind === 'output_item') expect(open, `${type} for ${key}`).toContain(key);
+    if (step === 'done' && (kind === 'output_item' || kind === 'content_part')) open.delete(key);
+  }
+  expect([...open]).toEqual([]);
+}
+
 async function runLoop(
   inner: Provider,
   { maxIterations, path, body, tools = [knowledgeTool(KNOWLEDGE)] }: {
@@ -470,22 +486,56 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
   });
 
   describe('with a Responses API stream', () => {
-    const tools = [{ type: 'function', name: 'antseed_load_knowledge', parameters: {} }];
-    const answer = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Final answer' }] };
+    const buyerTool = { type: 'function', name: 'get_weather', parameters: {}, strict: true };
+    const tools = [buyerTool, { type: 'function', name: 'antseed_load_knowledge', description: 'Private catalog', parameters: {} }];
+    const answer = { id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Final answer' }] };
     const call = {
       type: 'function_call', call_id: 'call_1', name: 'antseed_load_knowledge', arguments: JSON.stringify(KNOWLEDGE_INPUT),
     };
-    const answerStream = [
-      sse({ type: 'response.created', response: { id: 'resp_1', output: [], tools } }),
-      sse({ type: 'response.output_text.delta', output_index: 0, delta: 'Final answer' }),
+    const place = { item_id: 'msg_1', output_index: 0, content_index: 0 };
+    /** An answer whose envelopes hold what upstream echoes of the request. */
+    const streamAnswer = (echo: object) => [
+      sse({ type: 'response.created', response: { id: 'resp_1', output: [], ...echo } }),
+      sse({ type: 'response.in_progress', response: { id: 'resp_1', output: [], ...echo } }),
+      sse({ type: 'response.output_item.added', output_index: 0, item: { ...answer, content: [] } }),
+      sse({ type: 'response.content_part.added', ...place, part: { type: 'output_text', text: '' } }),
+      sse({ type: 'response.output_text.delta', ...place, delta: 'Final answer' }),
+      sse({ type: 'response.output_text.done', ...place, text: 'Final answer' }),
+      sse({ type: 'response.content_part.done', ...place, part: answer.content[0] }),
       sse({ type: 'response.output_item.done', output_index: 0, item: answer }),
-      sse({ type: 'response.completed', response: { id: 'resp_1', output: [answer], tools } }),
+      sse({ type: 'response.completed', response: { id: 'resp_1', output: [answer], ...echo } }),
     ].join('');
+    const answerStream = streamAnswer({ tools });
 
-    it('forwards a plain answer whose events echo an internal tool definition', async () => {
-      const { text, doneCount } = await runLoop(streamFake([answerStream], [[]]), { path: '/v1/responses' });
+    it.each([
+      { name: 'the buyer sent none', body: {}, instructions: null },
+      { name: 'the buyer sent their own', body: { instructions: 'Be brief.' }, instructions: 'Be brief.' },
+    ])('takes the agent\'s prompt and tools out of the echoed request when $name', async ({ body, instructions }) => {
+      const echo = { instructions: `${AGENT.persona} Be brief.`, tools };
+      const own = { instructions, tools: [buyerTool] };
+      const options = { path: '/v1/responses', body };
 
-      expect(text).toBe(answerStream);
+      const streamed = await runLoop(streamFake([streamAnswer(echo)], [[]]), options);
+      expect(streamed.text).toBe(streamAnswer(own));
+      expect(streamed.returned).toBe(streamAnswer(own));
+
+      const whole = encoder.encode(JSON.stringify({ id: 'resp_1', output: [answer], ...echo }));
+      const provider: Provider = {
+        ...streamFake([], []),
+        handleRequest: async ({ requestId }) => ({ requestId, statusCode: 200, headers: {}, body: whole }),
+      };
+      const buffered = await runAgentLoop(
+        provider, makeReq(options.path, body), () => ({ definition: AGENT, tools: [knowledgeTool(KNOWLEDGE)] }),
+      );
+      expect(JSON.parse(decoder.decode(buffered.body))).toEqual({ id: 'resp_1', output: [answer], ...own });
+    });
+
+    it('forwards an answer that echoes nothing of the agent\'s as it came', async () => {
+      const stream = streamAnswer({ instructions: null, tools: [buyerTool] });
+
+      const { text, doneCount } = await runLoop(streamFake([stream], [[]]), { path: '/v1/responses' });
+
+      expect(text).toBe(stream);
       expect(doneCount).toBe(1);
     });
 
@@ -565,6 +615,7 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
         const provider = streamFake(streams, streams.map(() => []), onRequest);
         const { text, doneCount } = await runLoop(provider, { path: '/v1/responses', ...options });
         const { payloads } = expectWellFormedSse<ResponsesEvent>(text);
+        expectAnnouncedItems(payloads);
         return { text, payloads, final: payloads.at(-1)!, doneCount, requests };
       };
 
@@ -626,6 +677,58 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
 
         expect(payloads).toEqual(joinItems(...visible, second));
         expect(readThroughAdapter(text, '/v1/responses')).toEqual({ answer: 'Let me check.Final answer', outcome: 'completed' });
+      });
+
+      it.each([
+        { name: 'in a round that goes on', rounds: 2, late: [] },
+        { name: 'in the only round', rounds: 1, late: [] },
+        { name: 'and announced after it', rounds: 1, late: itemEvents(first, 0).slice(0, 2) },
+      ])('announces an item once when upstream sent its text first $name', async ({ rounds, late }) => {
+        const place = { item_id: first.id, output_index: 0, content_index: 0 };
+        const output = rounds === 2 ? [first, call] : [first];
+        const early = events([
+          { type: 'response.created', response: { id: 'resp_1', output: [] } },
+          { type: 'response.output_text.delta', ...place, delta: 'Let me ' },
+          ...late,
+          { type: 'response.output_text.delta', ...place, delta: 'check.' },
+          { type: 'response.completed', response: { id: 'resp_1', output } },
+        ]);
+
+        const { payloads } = await runResponses([early, round('resp_2', [second])].slice(0, rounds));
+
+        const part = { type: 'output_text', text: '' };
+        expect(payloads.slice(1, 8)).toEqual([
+          { type: 'response.output_item.added', output_index: 0, item: { ...first, status: 'in_progress', content: [] } },
+          { type: 'response.content_part.added', ...place, part },
+          { type: 'response.output_text.delta', ...place, delta: 'Let me ' },
+          { type: 'response.output_text.delta', ...place, delta: 'check.' },
+          ...itemEvents(first, 0).slice(-3),
+        ]);
+      });
+
+      it('sends a call that upstream announced too late only once it knows whose it is', async () => {
+        const items = [{ ...call, id: 'fc_1' }, { ...buyerCall, id: 'fc_2' }];
+        const { text, payloads } = await runResponses([events([
+          { type: 'response.created', response: { id: 'resp_1', output: [] } },
+          ...items.map((item, output_index) => (
+            { type: 'response.function_call_arguments.delta', item_id: item.id, output_index, delta: item.arguments })),
+          { type: 'response.completed', response: { id: 'resp_1', output: items } },
+        ])]);
+
+        expect(text).not.toContain('linkedin');
+        expect(payloads.slice(1, -1)).toEqual(itemEvents(items[1], 0));
+      });
+
+      it('keeps an item that takes the place of a streamed one missing from the whole response', async () => {
+        const { payloads, final } = await runResponses([events([
+          { type: 'response.created', response: { id: 'resp_1', output: [] } },
+          ...itemEvents(first, 0),
+          ...itemEvents(call, 1),
+          { type: 'response.completed', response: { id: 'resp_1', output: [reasoning, call] } },
+        ]), round('resp_2', [second])]);
+
+        expect(payloads.filter(event => event.type === 'response.output_item.done').map(event => event.item)).toEqual([first, reasoning, second]);
+        expect(final.response.output).toEqual([first, reasoning, second]);
       });
 
       it('streams a message that only the whole response of the last round holds', async () => {
@@ -964,7 +1067,8 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
     it.each(cases)('streams a $path answer that comes $way', async ({ path, first, answer, way }) => {
       const { text, doneCount } = await runLoop(plainAfterStream(first, JSON.stringify(answer), way), { path });
 
-      expectWellFormedSse(text);
+      const { payloads } = expectWellFormedSse(text);
+      if (path === '/v1/responses') expectAnnouncedItems(payloads);
       expect(text).not.toContain('antseed_');
       expect(readThroughAdapter(text, path)).toEqual({ answer: 'Hello buyerFinal answer', outcome: 'completed' });
       expect(doneCount).toBe(1);
@@ -1163,6 +1267,10 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
       path: '/v1/responses', why: 'only announces the call',
       stream: responsesRound(JSON.stringify(KNOWLEDGE_INPUT), 'completed').replaceAll('output_item.done', 'output_item.added').split('event: response.completed')[0],
     }, {
+      path: '/v1/responses', why: 'finishes with an empty output but leaves the call open',
+      stream: responsesRound(JSON.stringify(KNOWLEDGE_INPUT), 'completed').replaceAll('output_item.done', 'output_item.added').split('event: response.completed')[0]
+        + sse({ type: 'response.completed', response: { id: 'resp_1', status: 'completed', output: [] } }),
+    }, {
       path: '/v1/messages', why: 'finishes but leaves the call open',
       stream: anthropicRound(JSON.stringify(KNOWLEDGE_INPUT), 'tool_use').replace(sse({ type: 'content_block_stop', index: 1 }), ''),
     }))('does not run a whole call when the $path stream $why', async ({ path, stream }) => {
@@ -1273,6 +1381,7 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
 
   it.each([
     { place: 'before the known fields of the first event', stream: `x-trace: 1\n${ITER2_SSE}` },
+    { place: 'and looks like markup, before the known fields of the first event', stream: `<trace>: 1\n${ITER2_SSE}` },
     { place: 'in a first event of its own', stream: `x-trace: 1\n\n${ITER2_SSE}` },
     { place: 'at the start of an only event that breaks off', stream: 'x-trace: 1\nevent: message_start\ndata: {"type"' },
   ])('forwards the whole stream when an unknown field comes $place', async ({ stream }) => {

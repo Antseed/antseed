@@ -3,12 +3,19 @@
  * object matching the non-streaming format. Handles both OpenAI and Anthropic SSE.
  */
 
-import { parseToolArguments, type RequestFormat } from './tools.js';
+import { isResponsesCall, parseToolArguments, type RequestFormat } from './tools.js';
 
 const decoder = new TextDecoder();
 
 /** An SSE line may end in CRLF, LF or CR. */
 const SSE_LINE_ENDING = /\r\n|\n|\r/;
+
+/**
+ * A blank line ends an SSE event. Lines end in CRLF, LF or CR (SSE spec), so
+ * match two consecutive line endings in any mix. A CR followed by LF is one
+ * CRLF ending, never two.
+ */
+export const SSE_EVENT_DELIMITER = /(?:\r\n|\n|\r(?!\n))(?:\r\n|\n|\r(?!\n))/;
 
 export interface DecodedSseEvent {
   /** The whole event, as received. */
@@ -214,7 +221,7 @@ function setToolInput(builder: Record<string, unknown>): void {
 /** What a stream says about its own end. */
 interface StreamEnd {
   ending?: ReturnType<typeof readEnding>;
-  /** Whether an Anthropic tool call never got its stop event, even if the message did. */
+  /** Whether a tool call was started but never finished, even if the response was. */
   hasOpenCall?: boolean;
 }
 
@@ -308,7 +315,7 @@ function parseAnthropicSSE(events: Iterable<DecodedSseEvent>, stream: StreamEnd)
  *          response.output_text.delta / response.function_call_arguments.delta /
  *          response.output_item.done / response.completed, incomplete or failed
  */
-function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>): Record<string, unknown> {
+function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>, stream: StreamEnd): Record<string, unknown> {
   let id = '';
   let model = '';
   let status = '';
@@ -372,7 +379,9 @@ function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>): Record<stri
 
   // Fill in any remaining builders that didn't get a done event
   for (const [idx, builder] of builders) {
-    if (!outputItems[idx]) outputItems[idx] = builder;
+    if (outputItems[idx]) continue;
+    outputItems[idx] = builder;
+    if (isResponsesCall(builder)) stream.hasOpenCall = true;
   }
 
   return {
@@ -411,7 +420,7 @@ export function parseSSEResponse(sseBytes: Uint8Array, format: RequestFormat): P
 
   const stream: StreamEnd = {};
   function* readEvents(): IterableIterator<DecodedSseEvent> {
-    for (const raw of text.split(/\n{2,}/)) {
+    for (const raw of text.split(SSE_EVENT_DELIMITER)) {
       const event = decodeSseEvent(raw, format);
       stream.ending ??= readEnding(event, format);
       yield event;

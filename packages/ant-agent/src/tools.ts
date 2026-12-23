@@ -123,9 +123,13 @@ export function isInternalToolName(name: unknown): name is string {
 }
 
 /** The Responses output items that wait for a result from whoever sent the request. */
-const RESPONSES_CALL_TYPES = new Set([
+const RESPONSES_CALL_TYPES = new Set<unknown>([
   'function_call', 'custom_tool_call', 'computer_call', 'local_shell_call', 'shell_call', 'apply_patch_call',
 ]);
+
+export function isResponsesCall(item: { type?: unknown } | null | undefined): boolean {
+  return RESPONSES_CALL_TYPES.has(item?.type);
+}
 
 /** A tool call as upstream sent it, whichever tool it is for. */
 interface ToolCall {
@@ -145,7 +149,7 @@ function listToolCalls(body: Record<string, unknown>, format: RequestFormat): To
   if (format === 'openai-responses') {
     if (!Array.isArray(body.output)) return [];
     return (body.output as { type: string; call_id?: string; name?: unknown; arguments?: unknown }[])
-      .filter(item => RESPONSES_CALL_TYPES.has(item?.type))
+      .filter(isResponsesCall)
       .map(item => ({ id: item.call_id, name: item.name, arguments: item.arguments }));
   }
   if (!Array.isArray(body.content)) return [];
@@ -363,11 +367,28 @@ export function stripInternalToolCalls(
   const blocks = responseBody[listField];
   if (!Array.isArray(blocks)) return responseBody;
   const callType = format === 'anthropic' ? 'tool_use' : 'function_call';
-  const stripped = {
-    ...responseBody,
-    [listField]: (blocks as ({ type?: unknown; name?: unknown } | null)[])
-      .filter(block => !(block?.type === callType && isInternalToolName(block.name))),
-  };
-  if (listToolCalls(stripped, format).length > 0) return stripped;
+  const remaining = (blocks as ({ type?: unknown; name?: unknown } | null)[])
+    .filter(block => !(block?.type === callType && isInternalToolName(block.name)));
+  const stripped = { ...responseBody, [listField]: remaining };
+  if (remaining.some(block => block?.type === callType || isResponsesCall(block))) return stripped;
   return { ...stripped, [reasonField]: reasonWithoutCalls(responseBody[reasonField]) };
+}
+
+/**
+ * Give a Responses API response the buyer's own `instructions` and tools. Upstream echoes those
+ * of the request it got, which hold the agent's prompt and its tools. Returns the same object
+ * when it echoes nothing of the agent's.
+ */
+export function restoreBuyerRequest(
+  response: Record<string, unknown>,
+  buyerBody: Record<string, unknown>,
+): Record<string, unknown> {
+  const changes: Record<string, unknown> = {};
+  const instructions = buyerBody.instructions ?? null;
+  if (response.instructions != null && response.instructions !== instructions) changes.instructions = instructions;
+  if (Array.isArray(response.tools)) {
+    const tools = (response.tools as ({ name?: unknown } | null)[]).filter(tool => !isInternalToolName(tool?.name));
+    if (tools.length < response.tools.length) changes.tools = tools;
+  }
+  return Object.keys(changes).length > 0 ? { ...response, ...changes } : response;
 }
