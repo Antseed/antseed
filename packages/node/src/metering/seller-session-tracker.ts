@@ -99,6 +99,11 @@ export class SellerSessionTracker {
     return snapshots;
   }
 
+  /** Ids of the sessions in memory, settling ones included. */
+  getActiveSessionIds(): string[] {
+    return Array.from(this._sessions.values(), (session) => session.sessionId);
+  }
+
   getActiveChannelCount(): number {
     let count = 0;
     for (const session of this._sessions.values()) {
