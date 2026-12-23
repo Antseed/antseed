@@ -24,6 +24,13 @@ export interface ProviderPricing {
 
 /** A provider's slot held for one request. The seller releases it once, when the request ends. */
 export interface ProviderSlot {
+  /** What is left of the time the request may wait in all, in ms, when it got the slot. */
+  readonly waitLeftMs: number;
+  /**
+   * Marks the request as running on this slot. The mark is local to this
+   * process: a copy made with a spread keeps it, and it is never sent or logged.
+   */
+  bind(req: SerializedHttpRequest): void;
   /** Frees the slot. Calling it again does nothing. */
   release(): void;
 }
@@ -110,9 +117,10 @@ export interface Provider {
    * Optional: wait for a slot before the request runs, for a provider that
    * queues requests while it is full. The seller calls it once the request is
    * settled for payment, runs the request on the slot and releases it. Absent
-   * when the provider queues nothing. `signal` aborts when the buyer leaves.
+   * when the provider queues nothing. `signal` aborts when the buyer leaves;
+   * `waitMs` is what an earlier slot of the same request left it to wait.
    */
-  acquireSlot?(req: SerializedHttpRequest, signal?: AbortSignal): Promise<ProviderSlotAnswer>;
+  acquireSlot?(req: SerializedHttpRequest, options?: { signal?: AbortSignal; waitMs?: number }): Promise<ProviderSlotAnswer>;
 
   /**
    * Optional streaming request handler. Implementations should call

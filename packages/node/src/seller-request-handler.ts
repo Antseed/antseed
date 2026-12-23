@@ -294,6 +294,9 @@ interface BuyerUsageHold {
   slot: ProviderSlot | null;
 }
 
+/** Whether a request's channel can pay for it now. */
+type ChannelState = 'pays' | 'unsigned' | 'refused';
+
 /** Output reserved against buyer limits for a running request that sets no output maximum. */
 const DEFAULT_OUTPUT_RESERVATION_TOKENS = 8_192;
 /** On a 429 from a full provider that queues requests: which of its queues was full. */
@@ -1183,18 +1186,17 @@ export class SellerRequestHandler {
       // Every wait for payment is over, so a queue place never goes to a request that cannot pay.
       if (provider.acquireSlot) {
         const signal = requestSignal(request.requestId);
-        const answer = await provider.acquireSlot(request, signal);
-        if ('slot' in answer) usageHold.slot = answer.slot;
-        const payable = !signal?.aborted && !spm?.connectionsClosed
-          && (!billedChannelId || this._channelStillPays(billedChannelId, buyerPeerId, estimatedRequestCost))
-          && (!oneOffChannelId || spm!.oneOffCreateAcceptable(oneOffChannelId));
-        if ('refused' in answer || !payable) {
+        const refused = await this._takeSlot(provider, request, usageHold, signal, () => {
+          if (signal?.aborted || spm?.connectionsClosed) return 'refused';
+          if (oneOffChannelId) return spm!.oneOffCreateAcceptable(oneOffChannelId) ? 'pays' : 'refused';
+          return billedChannelId ? this._channelState(billedChannelId, buyerPeerId, estimatedRequestCost) : 'pays';
+        }, (timeoutMs) => spm!.awaitAcceptedAtLeast(billedChannelId!, spm!.getCumulativeSpend(billedChannelId!), timeoutMs));
+        if (refused) {
           this._closeOneOffBestEffort(oneOffChannelId, 'seller busy');
-          if ('refused' in answer && answer.refused !== 'cancelled') {
-            this._sendJsonError(mux, request.requestId, 429, 'seller_busy', 'Max concurrency reached', { [LANE_REFUSAL_HEADER]: answer.refused });
-          } else {
-            this._sendJsonError(mux, request.requestId, 503, 'payment_pending', 'Payment changed while the request waited; retry shortly', { 'retry-after': '1' });
-          }
+          this._sendJsonError(
+            mux, request.requestId, 429, 'seller_busy', 'Max concurrency reached',
+            refused === 'warm_full' || refused === 'cold_full' ? { [LANE_REFUSAL_HEADER]: refused } : {},
+          );
           return;
         }
       }
@@ -1720,21 +1722,55 @@ export class SellerRequestHandler {
   }
 
   /**
-   * Whether the channel a request was admitted on can still pay for it, by the same rules as the budget
-   * check before routing but without waiting: a request that queued for a slot must not hold it for a payment.
+   * Takes a slot of a provider that queues requests and leaves it in `hold`, or returns why there is none. A request
+   * that only misses the buyer's signature for earlier work gives its slot back, waits for the signature without one
+   * and queues again: a buyer's next request often gets its slot before the last one's signature is back. All of it
+   * shares the one waiting time the provider gave the request at first.
    */
-  private _channelStillPays(channelId: string, buyerPeerId: string, estimatedCost: bigint): boolean {
+  private async _takeSlot(
+    provider: Provider,
+    request: SerializedHttpRequest,
+    hold: BuyerUsageHold,
+    signal: AbortSignal | undefined,
+    paymentState: () => ChannelState,
+    awaitSignature: (timeoutMs: number) => Promise<boolean>,
+  ): Promise<'warm_full' | 'cold_full' | 'cancelled' | 'unpaid' | null> {
+    let waitMs: number | undefined;
+    while (true) {
+      const answer = await provider.acquireSlot!(request, { signal, waitMs });
+      if ('refused' in answer) return answer.refused;
+      hold.slot = answer.slot;
+      const deadline = performance.now() + answer.slot.waitLeftMs;
+      let state = paymentState();
+      if (state === 'pays') {
+        answer.slot.bind(request);
+        return null;
+      }
+      hold.slot = null;
+      answer.slot.release();
+      while (state === 'unsigned' && await awaitSignature(Math.max(0, deadline - performance.now()))) state = paymentState();
+      waitMs = deadline - performance.now();
+      if (state !== 'pays' || waitMs <= 0) return 'unpaid';
+    }
+  }
+
+  /**
+   * Whether the channel a request was admitted on can still pay for it, by the same rules as the budget check before
+   * routing but without waiting. `unsigned` when all it misses is the buyer's signature for work already served.
+   */
+  private _channelState(channelId: string, buyerPeerId: string, estimatedCost: bigint): ChannelState {
     const spm = this._deps.sellerPaymentManager!;
-    if (!spm.hasSession(buyerPeerId) || spm.getChannelByPeer(buyerPeerId)?.sessionId !== channelId) return false;
-    if (spm.hasClosingChannel(buyerPeerId) || spm.isChannelBlocked(channelId)) return false;
+    if (!spm.hasSession(buyerPeerId) || spm.getChannelByPeer(buyerPeerId)?.sessionId !== channelId) return 'refused';
+    if (spm.hasClosingChannel(buyerPeerId) || spm.isChannelBlocked(channelId)) return 'refused';
     const accepted = spm.getAcceptedCumulative(channelId);
     const spent = spm.getCumulativeSpend(channelId);
     const reserveMax = spm.getEffectiveReserveMax(channelId);
-    if (spent > accepted) return false;
-    if (reserveMax <= 0n) return true;
-    if (spent > 0n && spent === accepted && accepted >= reserveMax) return false;
-    const overdraft = this._deps.reserveEstimateOverdraftUsdc;
-    return overdraft == null || estimatedCost <= (reserveMax > spent ? reserveMax - spent : 0n) + overdraft;
+    if (reserveMax > 0n) {
+      if (spent > 0n && spent >= accepted && spent >= reserveMax) return 'refused';
+      const overdraft = this._deps.reserveEstimateOverdraftUsdc;
+      if (overdraft != null && estimatedCost > (reserveMax > spent ? reserveMax - spent : 0n) + overdraft) return 'refused';
+    }
+    return spent > accepted ? 'unsigned' : 'pays';
   }
 
   private _closeOneOffBestEffort(channelId: string | null, reason: string): void {

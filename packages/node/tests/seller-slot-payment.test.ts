@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -97,22 +97,20 @@ function makeSeller(acquireSlot: Provider['acquireSlot'], options: { video?: boo
   return { channel, spm, provider, mux, log, send, answers };
 }
 
+const slot = (release: () => void, waitLeftMs = 3_000) => ({ waitLeftMs, bind: () => {}, release });
+
 /** A slot granted by hand, so a test decides what happens while the request waits. */
 function makeQueue() {
   const release = vi.fn();
   const waiting: Array<(answer: ProviderSlotAnswer) => void> = [];
-  const signals: Array<AbortSignal | undefined> = [];
-  const acquireSlot = vi.fn((_req: unknown, signal?: AbortSignal) => {
-    signals.push(signal);
-    return new Promise<ProviderSlotAnswer>((resolve) => { waiting.push(resolve); });
-  });
-  return { acquireSlot, release, signals, grant: () => waiting.shift()!({ slot: { release } }), refuse: () => waiting.shift()!({ refused: 'cold_full' }) };
+  const acquireSlot = vi.fn(() => new Promise<ProviderSlotAnswer>((resolve) => { waiting.push(resolve); }));
+  return { acquireSlot, release, grant: () => waiting.shift()!({ slot: slot(release) }), refuse: () => waiting.shift()!({ refused: 'cold_full' }) };
 }
 
 describe('payment around a provider slot', () => {
   it('finishes every payment wait before it asks for a slot, and holds the slot until the request is billed', async () => {
     const release = vi.fn(() => { seller.log.push('released'); });
-    const seller = makeSeller(async () => { seller.log.push('slot'); return { slot: { release } }; });
+    const seller = makeSeller(async () => { seller.log.push('slot'); return { slot: slot(release) }; });
     seller.channel.spent = 5n;
     await seller.send();
     expect(seller.log).toEqual(['need-auth', 'waited for a signature', 'slot', 'billable', 'ran', 'need-auth', 'billed', 'released']);
@@ -135,7 +133,7 @@ describe('payment around a provider slot', () => {
   });
 
   it.each<[string, (seller: ReturnType<typeof makeSeller>) => void]>([
-    ['another request spent more than is signed', ({ channel }) => { channel.spent = 10n; }],
+    ['another request spent more than the reserve', ({ channel }) => { channel.spent = channel.reserveMax + 1n; }],
     ['the reserve was used up', ({ channel }) => { channel.spent = channel.accepted = channel.reserveMax; }],
     ['the channel was blocked', ({ channel }) => { channel.blocked = true; }],
     ['the channel started closing', ({ channel }) => { channel.closing = true; }],
@@ -143,7 +141,7 @@ describe('payment around a provider slot', () => {
     ['a new channel replaced it', ({ channel }) => { channel.id = 'session-2'; }],
     ['the seller stopped', ({ channel }) => { channel.stopped = true; }],
     ['the buyer left', ({ mux }) => { mux.abortRequests(); }],
-  ])('gives the slot back with a retryable answer when %s during the wait', async (_name, change) => {
+  ])('gives the slot back and says it is busy when %s during the wait', async (_name, change) => {
     const queue = makeQueue();
     const seller = makeSeller(queue.acquireSlot);
     const sent = seller.send();
@@ -151,7 +149,7 @@ describe('payment around a provider slot', () => {
     change(seller);
     queue.grant();
     await sent;
-    expect(seller.answers()).toMatchObject([{ status: 503, code: 'payment_pending', headers: { 'retry-after': '1' } }]);
+    expect(seller.answers()).toEqual([{ requestId: 'req-1', status: 429, code: 'seller_busy', headers: { 'content-type': 'application/json' } }]);
     expect(queue.release).toHaveBeenCalledOnce();
     expect(seller.provider.handleRequest).not.toHaveBeenCalled();
     expect(seller.spm.beginBillableRequest).not.toHaveBeenCalled();
@@ -171,7 +169,8 @@ describe('payment around a provider slot', () => {
       Object.assign(before.channel, state);
       await before.send();
       // The same state, reached only while the request held no slot yet.
-      const during = makeSeller(async () => { Object.assign(during.channel, state); return { slot: { release: () => {} } }; }, { overdraft });
+      const during = makeSeller(async () => { Object.assign(during.channel, state); return { slot: slot(() => {}) }; }, { overdraft });
+      during.spm.awaitAcceptedAtLeast.mockResolvedValue(false);
       await during.send();
       const [first, second] = [before, during].map((seller) => seller.answers()[0]!.status === 200);
       expect({ ...state, overdraft, served: second }).toEqual({ ...state, overdraft, served: first });
@@ -179,6 +178,83 @@ describe('payment around a provider slot', () => {
     }
     expect(outcomes.served).toBeGreaterThan(20);
     expect(outcomes.refused).toBeGreaterThan(20);
+  });
+
+  describe('several requests of one buyer on one slot', () => {
+    afterEach(() => { vi.useRealTimers(); });
+
+    /** Five requests at once. An answer takes 30 ms; the buyer signs for it `signAfterMs` later, or never. */
+    async function fiveRequests(signAfterMs: number | null, budgetMs: number) {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
+      const startedAt = performance.now();
+      const queue: Array<() => void> = [];
+      const seen = { held: 0, heldMs: 0, waits: [] as number[], endedAt: 0 };
+      const acquireSlot: Provider['acquireSlot'] = async (_req, options) => {
+        const waitMs = options?.waitMs ?? budgetMs;
+        seen.waits.push(waitMs);
+        const askedAt = performance.now();
+        if (seen.held > 0) {
+          const granted = await new Promise<boolean>((resolve) => {
+            const timer = setTimeout(() => { queue.splice(queue.indexOf(take), 1); resolve(false); }, waitMs);
+            const take = () => { clearTimeout(timer); resolve(true); };
+            queue.push(take);
+          });
+          if (!granted) return { refused: 'cold_full' };
+        }
+        seen.held = 1;
+        const grantedAt = performance.now();
+        return { slot: slot(() => { seen.held = 0; seen.heldMs += performance.now() - grantedAt; const next = queue.shift(); if (next) { seen.held = 1; next(); } }, waitMs - (performance.now() - askedAt)) };
+      };
+      const seller = makeSeller(acquireSlot);
+      vi.mocked(seller.provider.handleRequest).mockImplementation(async (req) => {
+        await new Promise((resolve) => { setTimeout(resolve, 30); });
+        return { requestId: req.requestId, statusCode: 200, headers: {}, body: Buffer.from(JSON.stringify({ choices: [], usage: { prompt_tokens: 500, completion_tokens: 500 } })) };
+      });
+      const waiters: Array<{ target: bigint; resolve: (signed: boolean) => void }> = [];
+      seller.spm.recordSpend.mockImplementation((_id: string, cost: bigint) => {
+        seller.channel.spent += cost;
+        const signed = seller.channel.spent;
+        if (signAfterMs !== null) setTimeout(() => { seller.channel.accepted = signed; for (const w of waiters) if (w.target <= signed) w.resolve(true); }, signAfterMs);
+      });
+      // As the payment manager's: true once signed, false when the time is up.
+      seller.spm.awaitAcceptedAtLeast.mockImplementation((_id: string, target: bigint, timeoutMs: number) => new Promise((resolve) => {
+        waiters.push({ target, resolve });
+        setTimeout(() => resolve(false), timeoutMs);
+      }));
+      const sent = Promise.all([1, 2, 3, 4, 5].map((i) => seller.send(`req-${i}`))).then(() => { seen.endedAt = performance.now() - startedAt; });
+      await vi.advanceTimersByTimeAsync(20_000);
+      await sent;
+      return { seller, seen };
+    }
+
+    it('serves all five to a buyer that signs 50 ms after each answer', async () => {
+      const { seller, seen } = await fiveRequests(50, 3_000);
+      expect(seller.answers().map((answer) => answer.status)).toEqual([200, 200, 200, 200, 200]);
+      expect(seller.spm.recordSpend).toHaveBeenCalledTimes(5);
+      expect(seen.heldMs).toBe(150);
+    });
+
+    it('serves one and refuses the rest, holding no slot for them, to a buyer that never signs', async () => {
+      const { seller, seen } = await fiveRequests(null, 3_000);
+      expect(seller.answers().map((answer) => answer.status)).toEqual([200, 429, 429, 429, 429]);
+      expect(seller.answers().slice(1).every((answer) => answer.code === 'seller_busy')).toBe(true);
+      expect(seller.provider.handleRequest).toHaveBeenCalledOnce();
+      // Only the one answer held the slot: nobody waited for a signature on it.
+      expect(seen.heldMs).toBe(30);
+      expect(seen.held).toBe(0);
+      expect(seen.endedAt).toBeLessThanOrEqual(3_001);
+      expect(seller.spm.closeSessionWhenIdle).not.toHaveBeenCalled();
+    });
+
+    it('never renews the time a request may wait, however often it queues again', async () => {
+      const { seller, seen } = await fiveRequests(50, 150);
+      const statuses = seller.answers().map((answer) => answer.status);
+      expect(statuses.filter((status) => status === 200)).toEqual([200, 200]);
+      expect(statuses.filter((status) => status === 429)).toHaveLength(3);
+      // The first five asks have the whole time, every later one only what is left of it.
+      expect(seen.waits.slice(0, 5)).toEqual([150, 150, 150, 150, 150]);
+      expect(seen.waits.slice(5).every((waitMs) => waitMs <= 70)).toBe(true);
+    });
   });
 
   it('refuses a full provider\'s request with 429 and charges nothing', async () => {
@@ -217,7 +293,7 @@ describe('payment around a provider slot', () => {
     if (how === 'refused') queue.refuse();
     else { seller.channel.oneOffClosing = true; queue.grant(); }
     await first;
-    expect(seller.answers()[1]!.status).toBe(how === 'refused' ? 429 : 503);
+    expect(seller.answers()[1]).toMatchObject({ status: 429, code: 'seller_busy' });
     expect(seller.spm.closeOneOffChannel.mock.calls).toEqual([['one-off-video-1', 'seller busy']]);
     expect(seller.provider.handleRequest).not.toHaveBeenCalled();
   });
