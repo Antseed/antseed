@@ -3,6 +3,8 @@ import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, write
 import { join } from 'node:path';
 import { withFileLock } from '@antseed/node';
 import { normalizeSellerAlerts } from '../config/seller-alerts.js';
+import { isTeeSeller, TEE_SELLER_READ_ONLY } from '../config/tee-seller.js';
+import { ConsoleError } from '../console-error.js';
 import type { SellerAlertsCLIConfig as SellerAlertsConfig } from '../config/types.js';
 
 export const DEFAULT_TELEGRAM_TOKEN_ENV = 'ANTSEED_ALERTS_TELEGRAM_TOKEN';
@@ -38,7 +40,7 @@ export interface AlertOverrides {
 
 export const alertOverridesPath = (dataDir: string) => join(dataDir, ALERT_OVERRIDES_FILE);
 
-export function readAlertOverrides(dataDir: string): AlertOverrides {
+function readAlertOverrides(dataDir: string): AlertOverrides {
   try {
     const parsed = JSON.parse(readFileSync(alertOverridesPath(dataDir), 'utf-8')) as unknown;
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as AlertOverrides : {};
@@ -48,11 +50,24 @@ export function readAlertOverrides(dataDir: string): AlertOverrides {
 }
 
 /**
+ * Refuses a save for a TEE seller (409), which takes its alert settings from its config file and environment alone.
+ */
+function refuseForTeeSeller(teeSeller: boolean): void {
+  if (teeSeller) throw new ConsoleError(409, 'data_dir_read_only', TEE_SELLER_READ_ONLY);
+}
+
+/** The alert settings saved in the data dir; none for a TEE seller. */
+export function readSavedAlertSettings(dataDir: string, teeSeller: boolean): { overrides: AlertOverrides; secrets: AlertSecrets } {
+  return teeSeller ? { overrides: {}, secrets: {} } : { overrides: readAlertOverrides(dataDir), secrets: readAlertSecrets(dataDir) };
+}
+
+/**
  * Merges `patch` into the overrides file (undefined keeps a key), written
  * atomically with mode 0600 under the cross-process file lock, so a dashboard
  * and a CLI saving at once both keep their fields.
  */
-export async function writeAlertOverrides(dataDir: string, patch: AlertOverrides): Promise<void> {
+export async function writeAlertOverrides(dataDir: string, patch: AlertOverrides, teeSeller: boolean = isTeeSeller()): Promise<void> {
+  refuseForTeeSeller(teeSeller);
   mkdirSync(dataDir, { recursive: true });
   await withFileLock(alertOverridesPath(dataDir), async () => {
     const next: Record<string, unknown> = { ...readAlertOverrides(dataDir) };
@@ -88,7 +103,7 @@ function writeJsonAtomic(path: string, value: unknown): void {
   }
 }
 
-export function readAlertSecrets(dataDir: string): AlertSecrets {
+function readAlertSecrets(dataDir: string): AlertSecrets {
   try {
     const parsed = JSON.parse(readFileSync(alertSecretsPath(dataDir), 'utf-8')) as Record<string, unknown>;
     return {
@@ -105,7 +120,8 @@ export function readAlertSecrets(dataDir: string): AlertSecrets {
  * directory is 0700 and the file 0600, replaced atomically under the
  * cross-process file lock.
  */
-export async function writeAlertSecrets(dataDir: string, patch: { telegramBotToken?: string | null; webhookUrl?: string | null }): Promise<void> {
+export async function writeAlertSecrets(dataDir: string, patch: { telegramBotToken?: string | null; webhookUrl?: string | null }, teeSeller: boolean = isTeeSeller()): Promise<void> {
+  refuseForTeeSeller(teeSeller);
   const dir = join(dataDir, 'secrets');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
@@ -184,29 +200,37 @@ const fileStamp = (path: string): string => {
  * The alert settings a running seller uses, re-read when config.json, the
  * dashboard's overrides file or the secrets file change (checked at most every 2 s, by mtime, size and inode, so
  * a Kubernetes ConfigMap swap counts too). With `config` instead of
- * `configPath`, the config part is fixed (tests, one-shot commands).
+ * `configPath`, the config part is fixed (tests, one-shot commands). A TEE
+ * seller (`teeSeller`, else `isTeeSeller` from `env`) leaves the two data dir files out.
  */
 export class AlertSettingsSource {
   private _resolved: ResolvedAlerts | null = null;
   private _stamp = '';
   private _checkedAt = 0;
 
-  constructor(private readonly _options: { dataDir: string; configPath?: string; config?: SellerAlertsConfig; env?: NodeJS.ProcessEnv; now?: () => number }) {}
+  constructor(private readonly _options: { dataDir: string; configPath?: string; config?: SellerAlertsConfig; env?: NodeJS.ProcessEnv; teeSeller?: boolean; now?: () => number }) {}
 
   current(): ResolvedAlerts {
     const now = (this._options.now ?? Date.now)();
     if (this._resolved && now - this._checkedAt < RELOAD_CHECK_MS) return this._resolved;
     this._checkedAt = now;
     const { configPath, dataDir } = this._options;
-    const stamp = `${configPath ? fileStamp(configPath) : 'static'}|${fileStamp(alertSecretsPath(dataDir))}|${fileStamp(alertOverridesPath(dataDir))}`;
+    const env = this._options.env ?? process.env;
+    const teeSeller = this._options.teeSeller ?? isTeeSeller(env);
+    const configStamp = configPath ? fileStamp(configPath) : 'static';
+    const savedStamp = teeSeller
+      ? 'config-only'
+      : `${fileStamp(alertSecretsPath(dataDir))}|${fileStamp(alertOverridesPath(dataDir))}`;
+    const stamp = `${configStamp}|${savedStamp}`;
     if (!this._resolved || stamp !== this._stamp) {
       this._stamp = stamp;
       try {
-        const config = applyAlertOverrides(configPath ? readAlertsConfigStrict(configPath) : this._options.config, readAlertOverrides(dataDir));
-        this._resolved = resolveAlerts(config, readAlertSecrets(dataDir), this._options.env ?? process.env);
+        const saved = readSavedAlertSettings(dataDir, teeSeller);
+        const config = applyAlertOverrides(configPath ? readAlertsConfigStrict(configPath) : this._options.config, saved.overrides);
+        this._resolved = resolveAlerts(config, saved.secrets, env);
       } catch (error) {
         // An edit that cannot be applied keeps the last good settings; the timers that ask must never throw.
-        if (!this._resolved) this._resolved = resolveAlerts(undefined, {}, this._options.env ?? process.env);
+        if (!this._resolved) this._resolved = resolveAlerts(undefined, {}, env);
         console.error(`[alerts] Keeping the previous alert settings: ${(error as Error).message}`);
       }
     }
