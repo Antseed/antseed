@@ -339,8 +339,9 @@ function runCommand(root: string, command: string): Promise<{ exitCode: number |
     let stdout = ''
     let stderr = ''
     let timedOut = false
-    child.stdout.on('data', (chunk: Buffer) => { if (stdout.length < MAX_COMMAND_OUTPUT) stdout += chunk.toString('utf8') })
-    child.stderr.on('data', (chunk: Buffer) => { if (stderr.length < MAX_COMMAND_OUTPUT) stderr += chunk.toString('utf8') })
+    // Decoded by the stream, so a character split between two chunks stays whole.
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => { if (stdout.length < MAX_COMMAND_OUTPUT) stdout += chunk })
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => { if (stderr.length < MAX_COMMAND_OUTPUT) stderr += chunk })
     const timer = setTimeout(() => {
       timedOut = true
       try { process.kill(-child.pid!, 'SIGKILL') } catch { child.kill('SIGKILL') }
@@ -355,5 +356,8 @@ function runCommand(root: string, command: string): Promise<{ exitCode: number |
 }
 
 function truncate(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max)}\n… [truncated ${text.length - max} characters]` : text
+  if (text.length <= max) return text
+  // Step back when the cut would fall between the two halves of an emoji.
+  const end = /^[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(text.slice(max - 1, max + 1)) ? max - 1 : max
+  return `${text.slice(0, end)}\n… [truncated ${text.length - end} characters]`
 }
