@@ -518,6 +518,16 @@ export const MIGRATIONS: readonly string[] = [
     END
   );
   `,
+  // A member an admin enabled before migration 21 counts as joined from then: while active they could sign in
+  // through Cloudflare Access by email, which leaves no credential or sign-in record of its own. Enabling
+  // someone who never joined is refused since, so only older enables count.
+  `
+  UPDATE members SET joined_at = (
+    SELECT MIN(a.at) FROM audit_log a WHERE a.action = 'member.enable' AND a.target_kind = 'member' AND a.target_id = members.id
+  )
+  WHERE joined_at IS NULL
+    AND EXISTS (SELECT 1 FROM audit_log a WHERE a.action = 'member.enable' AND a.target_kind = 'member' AND a.target_id = members.id);
+  `,
   // Separate non-verifier delivery status on alert destinations so callers without verifier access
   // never see verifier send timestamps or transport errors even after delivery history is pruned.
   `

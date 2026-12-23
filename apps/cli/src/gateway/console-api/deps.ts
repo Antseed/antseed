@@ -1,8 +1,9 @@
+import type { CredentialsFor } from '../services/members.js'
 import type { BuyerAddressBook } from '../services/wallet-address.js'
 import type { HostFacts } from '../exposure.js'
 import type { AlertDestinationRecord, GatewayStore } from '../store.js'
 import type { GatewayUpdates } from '../updates.js'
-import type { AlertTestResult, AuthConfig, Member, VerifierAlertSummary } from './types.js'
+import type { AlertTestResult, AuthConfig, VerifierAlertSummary } from './types.js'
 
 /** What every console route module gets. */
 export interface ConsoleDeps {
@@ -28,7 +29,7 @@ export interface ConsoleDeps {
    */
   sessions?: { revokeMemberSessions(memberId: string): void; revokeKeySessions(keyId: string): void }
   /** A member's sign-in credentials (auth owns that table); empty when not wired. */
-  memberCredentials?: (memberId: string) => Member['credentials']
+  memberCredentials?: CredentialsFor
   /** Auth configuration for `GET /settings`; a conservative default when not wired. */
   authConfig?: () => Promise<AuthConfig> | AuthConfig
   /** Spend feed state of the running gateway, for `GET /status`. */
