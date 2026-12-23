@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import * as http from 'node:http'
-import type { AddressInfo } from 'node:net'
+import * as net from 'node:net'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
@@ -68,7 +68,7 @@ async function sell(t: TestContext, daily: number | null = null) {
     await once(server.listen(0, '127.0.0.1'), 'listening')
     return server
   }
-  const portOf = (server: http.Server): number => (server.address() as AddressInfo).port
+  const portOf = (server: http.Server): number => (server.address() as net.AddressInfo).port
   const buyer = await listen((res, req, body) => {
     if (req.method === 'POST') served.push({ path: req.url!, headers: req.headers, body })
     answers.buyer(res, req, body)
@@ -140,7 +140,8 @@ async function sell(t: TestContext, daily: number | null = null) {
       resolve(() => answer(...args))
     }
   })
-  return { store, key, secret, paid, capabilities, answers, buyerServer: buyer, alerted, logged, served, settled, spendFeed, restart, open, ask, holdBack }
+  const connect = () => net.connect(port, '127.0.0.1')
+  return { store, key, secret, paid, capabilities, answers, buyerServer: buyer, alerted, logged, served, settled, spendFeed, restart, connect, open, ask, holdBack }
 }
 
 test('a request without an API key is answered once its payment on Canton settles', async (t) => {
@@ -372,7 +373,7 @@ test('a client that leaves before its request is sent keeps its payment, one tha
   await waitFor(() => logged.some((message) => message.includes('update-of-tx-2')))
   await leave(unsent)
   spendFeed.state = 'reporting'
-  const { port } = buyerServer.address() as AddressInfo
+  const { port } = buyerServer.address() as net.AddressInfo
   await new Promise((resolve) => buyerServer.close(resolve))
   const refused = open('tx-1')
   await waitFor(() => logged.some((message) => message.includes('until the buyer is back')))
@@ -421,6 +422,28 @@ test('a client that leaves before its request is sent keeps its payment, one tha
   await restart()
   assert.equal((await ask('tx-5', { stream: true })).status, 200)
   assert.deepEqual(settled.map(({ paymentPayload }) => paymentPayload.payload.hash), ['tx-1', 'tx-2', 'tx-3', 'tx-4', 'tx-6', 'tx-5'])
+})
+
+test('a request behind another one on its connection is not paid before it can be answered', async (t) => {
+  const { settled, connect, ask, holdBack } = await sell(t)
+  const body = JSON.stringify({ model: 'glm-5', messages: [{ role: 'user', content: 'Hello' }], max_tokens: 5 })
+  const request = (payment: string) => ['POST /v1/chat/completions HTTP/1.1', 'host: localhost', 'content-type: application/json', `content-length: ${body.length}`,
+    `payment-signature: ${encodeHeaderJson({ x402Version: 2, payload: { hash: payment } })}`, '', body].join('\r\n')
+  // The gateway closes a connection after the answer of a seller.
+  const closing = connect().resume()
+  const reached = holdBack('buyer')
+  closing.write(request('tx-1') + request('tx-2'))
+  const answer = await reached
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  answer()
+  await once(closing, 'close')
+  assert.equal(settled.length, 1)
+  assert.equal((await ask('tx-2', { model: 'glm-5' })).status, 200)
+  // It goes on after a refusal.
+  const waiting = connect().resume()
+  waiting.write(request('tx-1') + request('tx-3'))
+  await once(waiting, 'close')
+  assert.equal(settled.length, 3)
 })
 
 test('a payment with an unknown outcome is answered 503, never 402', async (t) => {

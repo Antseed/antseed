@@ -1,4 +1,5 @@
 import { timingSafeEqual } from 'node:crypto'
+import { once } from 'node:events'
 import * as http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { isStreamError, nativeVideoAcceptance, nativeVideoRoute, type NativeVideoRoute } from '@antseed/api-adapter'
@@ -1396,6 +1397,8 @@ export class GatewayServer {
   /** Sells a chat completion to a client without an API key: once it is paid, it is served under the key of the sales. */
   private async _sell(req: http.IncomingMessage, res: http.ServerResponse, route: CanonicalRoute, sales: X402Requests): Promise<void> {
     const { keyId, maxInputBytes } = sales.config
+    // Its connection can close after the answer to a request before it, and nobody pays for what cannot be answered.
+    if (!res.socket) await once(res, 'socket')
     const authenticated = this._authenticate(res, `${req.method} ${req.url}`, this._options.store.getKey(keyId), true)
     if (!authenticated) return
     const { key, context } = authenticated
