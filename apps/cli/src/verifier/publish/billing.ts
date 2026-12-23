@@ -69,6 +69,15 @@ export async function prepareBilling(input: {
     if (!readings) { drop(row, 'no readings for this result', 'no-readings'); continue }
     const projection = projectBilling({ readings: readings.readings, billing: readings.billing, confirming: readings.confirming, checks })
     if (projection.verdict === null) { drop(row, projection.reason, 'no-billing-test'); continue }
+    if (projection.verdict === BILLING_VERDICT.CLEAN) {
+      // The contract clears a live FAULT of an earlier round with every check it names, whatever these tests judged.
+      const live = await billing.serviceStatus(agentId, row.serviceHash)
+      const open = live.verdict === BILLING_VERDICT.FAULT && epoch < live.validUntilEpoch ? live.faultFlags & projection.unjudged : 0
+      if (open !== 0) {
+        drop(row, `this audit could not judge what the live FAULT is about (${describeBits(open)}), so its CLEAN is not sent and the FAULT stands`, 'live-fault-unjudged')
+        continue
+      }
+    }
     const round = await billing.reportRound(agentId, row.serviceHash)
     const key = await billing.reportKey(epoch, agentId, row.serviceHash, audit.modelHash, round)
     // The contract keeps one report per payout address, whichever of the operator's keys sent it.

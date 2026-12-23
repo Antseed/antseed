@@ -49,8 +49,10 @@ import {
   BILLING_RULE,
   billingJudgeFingerprint,
   billingRuleById,
+  cacheJudged,
   judgeBillingCanary,
   outputSuspects,
+  skippedOutputSuspect,
   withinLine,
   type BillingCallPrices,
   type BillingCanaryCall,
@@ -1747,13 +1749,22 @@ const rounded = (value: number | null): number | null => (value === null ? null 
 
 /**
  * Whether the check could not judge the seller's output: fewer paid calls whose visible output can be bounded
- * (`outputScreen`) than an output finding needs. Reasoning that is on and not itemised does this, whatever the check's
- * outcome, so such a check never clears another auditor's output finding.
+ * (`outputScreen`) than an output finding needs, or enough others that could be inflated to make one (`skippedOutputSuspect`,
+ * and suspects the reference did not count). Reasoning that is on and not itemised does this, whatever the check's outcome,
+ * so such a check never clears another auditor's output finding.
  */
 export function billingOutputUnjudged(record: Pick<BillingV1, 'judgement' | 'rule' | 'sessions'>): boolean {
   if (!record.judgement) return true
-  const judged = record.judgement.output.calls.filter((call) => call.eligible && callById(record, call.id)?.freeAllowance !== true)
-  return judged.length < record.rule.outputMinFlagCalls
+  const paid = record.judgement.output.calls.filter((call) => callById(record, call.id)?.freeAllowance !== true)
+  const open = paid.filter((call) => call.flagged || (call.eligible
+    ? call.suspect && call.refAnswer === null
+    : skippedOutputSuspect(callById(record, call.id)?.usage ?? null, record.rule)))
+  return paid.filter((call) => call.eligible).length < record.rule.outputMinFlagCalls || open.length >= record.rule.outputMinFlagCalls
+}
+
+/** Whether the check could not judge the seller's cache reads (`cacheJudged`), so it never clears another auditor's cache finding. */
+export function billingCacheUnjudged(record: BillingV1): boolean {
+  return !record.judgement || !cacheJudged(billingCanaryInput(record), record.rule)
 }
 
 export function summarizeBilling(record: BillingV1): BillingSummary {

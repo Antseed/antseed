@@ -898,6 +898,26 @@ export function outputSuspects(input: BillingCanaryInput, rule: BillingRule = BI
 }
 
 /**
+ * Whether a reply `outputScreen` skipped could still be an inflated one: billed above the free bound of the text it
+ * delivered, with none of the reasoning it hides taken off. One within the bound is clean whatever it hides.
+ */
+export function skippedOutputSuspect(usage: BillingCallUsage | null, rule: BillingRule = BILLING_RULE): boolean {
+  return usage !== null && outputScreen({ ...usage, finished: true, visibleText: usage.visibleText ?? '', reasoningMarker: false }, false, rule).suspect
+}
+
+/**
+ * Whether enough calls could have shown each impossible read for a clean check to speak against one: for a first call, a
+ * warm call and an edit, at least the `impossibleMinCalls` a finding needs. A retried call accuses nobody, nor does an edit
+ * whose bound is not exact (no reference count, or a seller whose totals leave input out).
+ */
+export function cacheJudged(input: BillingCanaryInput, rule: BillingRule = BILLING_RULE): boolean {
+  const fresh = answeredCalls(input).filter((entry) => entry.call.retried !== true)
+  const edits = judgePrefixEdits(input, 0, rule).bounds.filter((bound) => bound.exact && bound.kept < 1 && fresh.some((entry) => entry.id === bound.id))
+  return [fresh.filter((entry) => entry.call.call === 1), fresh.filter((entry) => entry.call.kind === 'warm'), edits]
+    .every((calls) => calls.length >= rule.impossibleMinCalls)
+}
+
+/**
  * Output billed beyond the delivered answer. A suspect whose answer the reference counted is inflated when its visible
  * billed output is above `outputAllowance(refAnswer)`; OUTPUT_INFLATED needs `outputMinFlagCalls` inflated calls.
  * Honest reasoning is never judged: a positive itemised reasoning count is taken off the billed output first, and a

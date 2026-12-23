@@ -38,6 +38,7 @@ import {
   isBillingRecord,
   measureBillingReference,
   runBilling,
+  billingCacheUnjudged,
   billingOutputUnjudged,
   STOPPED_BEFORE_BILLING,
   STOPPED_DURING_BILLING,
@@ -633,6 +634,55 @@ test('billingOutputUnjudged: a clean check whose output could not be bounded say
   const judged = await audit({ behaviour: CHAT_CLAUDE }, { thinking: SUPPRESSED })
   assert.deepEqual([judged.record.outcome, billingOutputUnjudged(judged.record)], ['clean', false])
   assert.equal(billingOutputUnjudged({ ...judged.record, judgement: null }), true)
+})
+
+test('billingOutputUnjudged: two judged replies say nothing for padded ones beside them that hide their reasoning', async () => {
+  const { record } = await audit({ behaviour: CHAT_CLAUDE }, { thinking: SUPPRESSED })
+  /** The first two calls itemise their reasoning; `hidden` of the others show some without a count, billed `output` tokens. */
+  const unjudged = (hidden: number, output: number, free = false): boolean => {
+    const changed = stored(record)
+    changed.sessions.flatMap((session) => session.calls).forEach((call, index) => {
+      const usage = call.usage!
+      if (index < 2 || index >= 2 + hidden) call.usage = { ...usage, reasoningTokens: 5, outputTokens: usage.outputTokens + 5 }
+      else {
+        call.usage = { ...usage, reasoningMarker: true, reasoningTokens: null, outputTokens: output }
+        if (free) call.freeAllowance = true
+      }
+    })
+    changed.judgement = judgeBillingCanary(billingCanaryInput(changed), changed.rule)
+    assert.ok(changed.judgement.output.calls.filter((call) => call.eligible).length >= 2)
+    assert.equal(changed.judgement.outcome, 'clean', changed.judgement.reason ?? '')
+    return billingOutputUnjudged(changed)
+  }
+  assert.equal(unjudged(21, 900), true)
+  assert.equal(unjudged(2, 900), true, 'as many as an output finding needs')
+  assert.equal(unjudged(1, 900), false, 'one reply can never make an output finding')
+  // Billed within what the text they delivered explains, so nothing can hide in them; the buyer pays nothing for free ones.
+  assert.equal(unjudged(21, 20), false)
+  assert.equal(unjudged(2, 900, true), false)
+})
+
+test('billingCacheUnjudged: a clean check says so when too few calls could have shown an impossible read', async () => {
+  const { record } = await audit({ behaviour: MESSAGES })
+  assert.deepEqual([record.outcome, billingCacheUnjudged(record)], ['clean', false])
+  // A session stored without its request ID secret counts as answered on retries alone (`signedRetry`).
+  const retriedIn = (...sessions: string[]): BillingV1 => {
+    const changed = stored(record)
+    for (const session of changed.sessions) if (sessions.includes(session.id)) delete (session as Partial<typeof session>).requestIdSalt
+    changed.judgement = judgeBillingCanary(billingCanaryInput(changed), changed.rule)
+    assert.equal(changed.judgement.outcome, 'clean', changed.judgement.reason ?? '')
+    return changed
+  }
+  assert.equal(billingCacheUnjudged(retriedIn('x1')), true, 'no edit is an observation')
+  assert.equal(billingCacheUnjudged(retriedIn('g1', 'g2')), true, 'one first call is, fewer than a finding needs')
+  assert.equal(billingCacheUnjudged(retriedIn('g1')), false)
+  // One call billed under its prompt, and no read is held against an earlier prompt (`leavesInputOut`).
+  const under = stored(record)
+  const call = under.sessions[0]!.calls[4]!
+  call.usage = { ...call.usage!, totalInput: Math.floor(call.refPrompt! * 0.9), cachedRead: 0 }
+  under.judgement = judgeBillingCanary(billingCanaryInput(under), under.rule)
+  assert.deepEqual([under.judgement.outcome, billingCacheUnjudged(under)], ['clean', true])
+  assert.equal(billingCacheUnjudged({ ...record, judgement: null }), true)
 })
 
 test('validateBilling refuses a signed request that carries tools, another reply limit or a reasoning setting the record does not name, in each API', async () => {

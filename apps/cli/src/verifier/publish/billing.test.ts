@@ -33,6 +33,8 @@ interface FakeInput {
   canAct?: boolean
   /** The chain's current epoch; default 12, the audited one. */
   epoch?: bigint
+  /** The service's recorded FAULT, counting until (not in) `validUntilEpoch`; none by default. */
+  recordedFault?: { faultFlags: number; validUntilEpoch: bigint }
 }
 
 function fakeSuite(input: FakeInput = {}) {
@@ -51,6 +53,7 @@ function fakeSuite(input: FakeInput = {}) {
       checkConfigs: async () => input.checks ?? DEFAULT,
       reportRound: async () => 0n,
       reportKey: async () => '0x' + '00'.repeat(32),
+      serviceStatus: async () => ({ verdict: BILLING_VERDICT.NONE, faultFlags: 0, validUntilEpoch: 0n, ...(input.recordedFault ? { verdict: BILLING_VERDICT.FAULT, ...input.recordedFault } : {}) }),
       reportOf: async (_key: string, reporter: string) => ({ verdict: reportFor(reporter)?.verdict ?? BILLING_VERDICT.NONE, faultFlags: reportFor(reporter)?.flags ?? 0 }),
       simulateSubmit: async (_from: string, submit: unknown) => { submitted.push(submit) },
       submitBillingAudit: async () => ({ hash: '0x' + '0'.repeat(64), blockNumber: 1 }),
@@ -223,6 +226,33 @@ test('a repeat of the billing test answers a waiting FAULT only on the bit it na
   assert.deepEqual(sent((await repeat('pass', hidden, INPUT)).results), [[7n, BILLING_VERDICT.CLEAN, 0]])
   assert.deepEqual(codes(await repeat('pass', hidden, OUTPUT)), [[7n, 'repeated-test-open']])
   assert.deepEqual(sent((await repeat('pass', { diffFindings: [], findings: [] }, OUTPUT)).results), [[7n, BILLING_VERDICT.CLEAN, 0]])
+  // Nor a cache fault, when the calls that could show one were answered only on a retry.
+  const CACHE = billingFlag(BILLING_CHECK.IMPOSSIBLE_CACHE)
+  assert.deepEqual(codes(await repeat('pass', { diffFindings: [], findings: [], cacheUnjudged: true }, CACHE)), [[7n, 'repeated-test-open']])
+  assert.deepEqual(sent((await repeat('pass', { diffFindings: [], findings: [] }, CACHE)).results), [[7n, BILLING_VERDICT.CLEAN, 0]])
+})
+
+test('a CLEAN never counts against a live FAULT on a check this audit could not judge', async () => {
+  const [OUTPUT, CACHE, TOKENIZER] = [BILLING_CHECK.OUTPUT_OVERBILL, BILLING_CHECK.IMPOSSIBLE_CACHE, BILLING_CHECK.TOKENIZER].map((bit) => billingFlag(bit)) as [number, number, number]
+  const live = (faultFlags: number): FakeInput => ({ recordedFault: { faultFlags, validUntilEpoch: 13n } })
+  const hidden = clean('7', { billing: { diffFindings: [], findings: [], outputUnjudged: true } })
+  const retried = clean('7', { billing: { diffFindings: [], findings: [], cacheUnjudged: true } })
+  const left = async (row: Row, fake: FakeInput) => { const prepared = await prepare([row], fake); return [sent(prepared.results), codes(prepared)] }
+  const SENT = [[[7n, BILLING_VERDICT.CLEAN, 0]], []]
+  const LEFT_OUT = [[], [[7n, 'live-fault-unjudged']]]
+  assert.deepEqual(await left(hidden, live(OUTPUT)), LEFT_OUT)
+  assert.deepEqual(await left(hidden, live(INPUT | OUTPUT)), LEFT_OUT, 'clearing takes every check of the fault')
+  assert.deepEqual(await left(retried, live(CACHE)), LEFT_OUT)
+  assert.deepEqual(await left(clean('7'), live(TOKENIZER)), LEFT_OUT, 'the token count did not pass here')
+  assert.match((await prepare([hidden], live(OUTPUT))).dropped[0]!.reason, /could not judge what the live FAULT is about \(OUTPUT_OVERBILL\)/)
+  // What it did judge, it helps to clear; an expired fault and a seller without one hold nothing.
+  assert.deepEqual(await left(hidden, live(INPUT)), SENT)
+  assert.deepEqual(await left(clean('7'), live(INPUT | OUTPUT | CACHE)), SENT)
+  const counted = clean('7')
+  counted.readings.push(billed('tokens', 'pass'))
+  assert.deepEqual(await left(counted, live(TOKENIZER)), SENT)
+  assert.deepEqual(await left(hidden, { recordedFault: { faultFlags: OUTPUT, validUntilEpoch: 12n } }), SENT)
+  assert.deepEqual(await left(hidden, {}), SENT)
 })
 
 test('sendBilling names the epoch it expects and sends the prepared rows with their flags', async () => {
@@ -244,6 +274,8 @@ test('the last read before a send stops it once the epoch, the role or the rows 
   assert.notEqual(await again({ reported: { verdict: BILLING_VERDICT.FAULT, flags: INPUT } }), null, 'a sibling key reported it meanwhile')
   assert.notEqual(await again({ checks: [OBSERVE, ...DEFAULT.slice(1)] }), null, 'the check lost its penalty')
   assert.notEqual(await again({}, false), null, 'its FAULT is not published')
+  const tokenizerFault = { faultFlags: billingFlag(BILLING_CHECK.TOKENIZER), validUntilEpoch: 13n }
+  assert.match((await again({ recordedFault: tokenizerFault }))!, /could not judge what the live FAULT is about/, 'a FAULT was recorded meanwhile')
 })
 
 test('v2-status names what raises each check bit, 0 to 4', async () => {

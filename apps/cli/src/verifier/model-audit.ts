@@ -29,7 +29,7 @@ import { readJsonIfExists, writeJsonAtomic } from './atomic-files.js'
 import { failureBlame } from './failure-blame.js'
 import { EXTRA_QUESTIONS_PUBLISHED, isExtraQuestionsPublished, sanitizeOutcomeSummary, type VerificationOutcomeReasonV1 } from './outcome-reason.js'
 import type { ReferenceUpstreamProvenanceV1 } from './model-reference.js'
-import { billingOutputUnjudged } from './methods/billing/billing.js'
+import { billingCacheUnjudged, billingOutputUnjudged } from './methods/billing/billing.js'
 import { windowIncludesSeller, type AuditWindowV1 } from './audit-window.js'
 import {
   EPOCH_QUESTION_SET_METHOD,
@@ -273,11 +273,12 @@ export interface ResultReadings {
   confirming: AuditCheckId[] | null
   /**
    * The billing check's accusations (`judgement.diffFindings`) and every finding code it recorded; null when it judged
-   * nothing. `outputUnjudged`: it could not judge the output it was billed for (`billingOutputUnjudged`).
+   * nothing. `outputUnjudged`: it could not judge the output it was billed for (`billingOutputUnjudged`);
+   * `cacheUnjudged`: nor its cache reads (`billingCacheUnjudged`).
    * `loneInputClean`: the input overhead check came out clean with no other seller of the model to back it, which a
    * first look takes as passed and a confirmation does not.
    */
-  billing: { diffFindings: string[]; findings: string[]; outputUnjudged?: true; loneInputClean?: true } | null
+  billing: { diffFindings: string[]; findings: string[]; outputUnjudged?: true; cacheUnjudged?: true; loneInputClean?: true } | null
 }
 
 /** The tests of one result, read from its evidence. */
@@ -291,6 +292,7 @@ function resultReadingsOf(evidence: ProxyAuditEvidenceV1, questions: AuditVerdic
       diffFindings: [...judgement.diffFindings],
       findings: judgement.findings.map((finding) => finding.code),
       ...(billingOutputUnjudged(evidence.billing!) ? { outputUnjudged: true as const } : {}),
+      ...(billingCacheUnjudged(evidence.billing!) ? { cacheUnjudged: true as const } : {}),
       ...(evidence.inputOverhead?.outcome === 'clean' && !evidence.inputOverhead.crowd ? { loneInputClean: true as const } : {}),
     } : null,
   }

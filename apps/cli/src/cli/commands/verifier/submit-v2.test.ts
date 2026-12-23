@@ -7,7 +7,7 @@ import test from 'node:test'
 import { Wallet, getAddress } from 'ethers'
 import {
   AUDITOR_ROLE, BILLING_CHECK, BILLING_VERDICT, ReceiptWaitTimeoutError, VERIFIER_VERDICT, billingFlag, modelHash, serviceHash,
-  type BillingSubmitInput, type KbfV2ServiceStatus, type ModelAuditedEvent, type ServiceAuditedEvent, type ServiceBillingAuditedEvent, type VerificationV2Suite,
+  type BillingCheckBit, type BillingServiceStatus, type BillingSubmitInput, type KbfV2ServiceStatus, type ModelAuditedEvent, type ServiceAuditedEvent, type ServiceBillingAuditedEvent, type VerificationV2Suite,
 } from '@antseed/node/payments'
 import { writeVerifierRunManifest, type VerifierRunManifestV1 } from '../../../verifier/audit-artifacts.js'
 import { FIXTURE_CONFIG, freshReferenceFixture, peerIdOf, referenceFixture, signedBilling, signedInputOverhead, writeSignedAuditRun, type FixtureAudit } from '../../../verifier/model-audit-fixtures.test-support.js'
@@ -55,6 +55,8 @@ interface MockBilling {
   attached?: () => boolean
   /** Read on every call, so a test can change the chain between the preparation and a send. */
   serviceEvents?: () => ServiceBillingAuditedEvent[]
+  /** The service's recorded billing status; none by default. */
+  status?: () => Partial<BillingServiceStatus>
   modelEvents?: ModelAuditedEvent[]
   /** The penalty of each check bit in basis points, 0 for observe-only. */
   penalties?: number[]
@@ -145,6 +147,7 @@ function mockV2Suite(input: {
       reportRound: async () => 0n,
       serviceStatus: async () => ({
         modelHash: '0x' + '00'.repeat(32), verdict: BILLING_VERDICT.NONE, penaltyBps: 0, faultFlags: 0, observedFlags: 0, epoch: 0n, validUntilEpoch: 0n, updatedAt: 0n,
+        ...billing.status?.(),
       }),
       reportKey: async () => '0x' + '00'.repeat(32),
       reportOf: async () => ({ verdict: BILLING_VERDICT.NONE, faultFlags: 0 }),
@@ -747,12 +750,12 @@ test('two submits that send different sellers of one model are two audits, each 
 })
 
 /** A run per epoch that audited one seller of `model`, whose billing records show it bills honestly or overbills its input. */
-async function billingRuns(t: test.TestContext, runs: Array<{ epoch: string; overbills?: boolean; completedAt?: string }>, model = 'model-a') {
+async function billingRuns(t: test.TestContext, runs: Array<{ epoch: string; overbills?: boolean; inputClean?: boolean; completedAt?: string }>, model = 'model-a') {
   const root = await mkdtemp(join(tmpdir(), 'antseed-submit-v2-billing-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const [evidenceDir, banksDir] = [join(root, 'evidence'), join(root, 'banks')]
   const [auditor, seller] = Array.from({ length: 2 }, () => new Wallet(Wallet.createRandom().privateKey)) as [Wallet, Wallet]
-  for (const { epoch, overbills, completedAt } of runs) {
+  for (const { epoch, overbills, inputClean, completedAt } of runs) {
     const audit: FixtureAudit = {
       agentId: '1', seller, model, service: model, reference: referenceFixture(model, 20),
       // A billing flag is a DIFF of the audit beside questions that match.
@@ -761,6 +764,7 @@ async function billingRuns(t: test.TestContext, runs: Array<{ epoch: string; ove
     audit.billing = await signedBilling({
       audit, behaviour: { protocols: ['anthropic-messages'], cache: 'exact', ...(overbills ? { inflateInput: 1_500, inflateFrom: 2 } : {}) },
     })
+    if (inputClean) audit.inputOverhead = await signedInputOverhead({ audit, auditor, overhead: 0 })
     await writeSignedAuditRun({ evidenceDir, banksDir, runId: `run-${epoch}`, epoch, auditor, audits: [audit], ...(completedAt ? { completedAt } : {}) })
   }
   return { evidenceDir, banksDir, auditor, seller, config: { verifier: FIXTURE_CONFIG } as unknown as AntseedConfig }
@@ -812,6 +816,19 @@ function billingEvent(auditor: string, overrides: Partial<ServiceBillingAuditedE
     faultFlags: INPUT_OVERBILL, round: 0n, reports: 1, required: 2, blockNumber: 15, logIndex: 1, transactionHash: '0x' + 'a1'.repeat(32), ...overrides,
   }
 }
+
+test('a CLEAN whose audit could not judge what a live FAULT is about stays here, while KBF V2 goes out', async (t) => {
+  // This Messages seller itemises no reasoning: its output is not judged, its input and cache reads are.
+  const fixture = await billingRuns(t, [{ epoch: '7', inputClean: true }])
+  const submitBeside = async (check: BillingCheckBit, validUntilEpoch: bigint) => {
+    const mock = mockV2Suite({ epoch: 7n, billing: { status: () => ({ verdict: BILLING_VERDICT.FAULT, faultFlags: billingFlag(check), epoch: 6n, validUntilEpoch }) } })
+    const { dropped } = await submitFixture(fixture, mock.suite, { runId: 'run-7', target: { kind: 'local-test' as const, directory: join(fixture.evidenceDir, '..', `published-${check}-${validUntilEpoch}`) } })
+    return [mock.calls.length, billingRows(mock.billingCalls), dropped.map((row) => row.code)]
+  }
+  const CLEAN = [[7n, [[1n, BILLING_VERDICT.CLEAN, 0]]]]
+  assert.deepEqual(await submitBeside(BILLING_CHECK.OUTPUT_OVERBILL, 8n), [1, [], ['live-fault-unjudged']])
+  assert.deepEqual((await submitBeside(BILLING_CHECK.IMPOSSIBLE_CACHE, 8n))[1], CLEAN)
+})
 
 test('--run-id of the epoch before is an error, for the billing audits too', async (t) => {
   const fixture = await billingRuns(t, [{ epoch: '6' }, { epoch: '7' }])

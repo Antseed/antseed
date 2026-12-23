@@ -96,7 +96,7 @@ export interface BillingProjection {
   raised: number
   /** The raised bits whose check has a penalty: the ones that make the FAULT. */
   fault: number
-  /** Bits the tests could not judge, so a CLEAN of this seller clears no waiting report that names one. */
+  /** Bits no test here judged (one this CLI does not know too), so a CLEAN never counts against a report or live FAULT that names one. */
   unjudged: number
   /** Raised bits dropped because their check is disabled on chain. */
   disabled: number
@@ -159,9 +159,13 @@ export function projectBilling(
     else if (mode !== 'disabled') fault |= flag
   })
   const disabled = raised & ~(fault | observe)
-  // Only the billing test's own pass can hide that its output was never judged; the echo tests judge output themselves.
-  const unjudged = input.billing?.outputUnjudged && !OUTPUT_TESTS.some((check) => passedBy.includes(check))
-    ? billingFlag(BILLING_CHECK.OUTPUT_OVERBILL) : 0
+  // Only the billing test's own pass can hide that its output or cache was never judged; the echo tests judge output themselves.
+  const passed = (check: AuditCheckId) => ran.some((reading) => reading.check === check && reading.outcome === 'pass')
+  const judged = (passed('billing') || passed('input-overhead') ? billingFlag(BILLING_CHECK.INPUT_OVERBILL) : 0)
+    | ((passed('billing') && !input.billing?.outputUnjudged) || OUTPUT_TESTS.some((check) => passedBy.includes(check)) ? billingFlag(BILLING_CHECK.OUTPUT_OVERBILL) : 0)
+    | (passed('billing') && !input.billing?.cacheUnjudged ? billingFlag(BILLING_CHECK.IMPOSSIBLE_CACHE) : 0)
+    | (passed('tokens') ? billingFlag(BILLING_CHECK.TOKENIZER) : 0)
+  const unjudged = 0xffff & ~judged
   const found = { raised, fault, unjudged, disabled, flaggedBy, passedBy }
   if (ran.length === 0) return { ...found, verdict: null, flags: 0, reason: 'no billing test ran for this seller' }
   if (confirmed.length > 0 && confirmed.every((check) => input.readings.some((reading) => reading.check === check && reading.inactive?.cause === 'run'))) {
