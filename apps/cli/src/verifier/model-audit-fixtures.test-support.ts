@@ -594,12 +594,13 @@ async function closeCallResult(input: {
       ...(written.evidence.confirming
         ? { confirming: [...written.evidence.confirming.checks], confirmingReportedAt: written.evidence.confirming.reportedAt } : {}),
       ...(audit.confirming ? { firstRequestAt: earliestAuditorTime([written.evidence]) } : {}),
+      ...(written.evidence.tokenizerPrecheck ? { tokenizerPrecheck: summarizeTokenizerPrecheck(written.evidence.tokenizerPrecheck) } : {}),
       ...(written.evidence.billing ? { billing: summarizeBilling(written.evidence.billing) } : {}),
       inactive: inactiveChecks(written.evidence),
     }
   }
   // An extra set asks the questions only: the first set holds the tests and the report the audit answers.
-  const { billing: _billing, confirming: _confirming, ...questionsOnly } = audit
+  const { billing: _billing, confirming: _confirming, tokenizerMatch: _tokenizerMatch, ...questionsOnly } = audit
   const common = {
     audit, auditor: input.auditor, completedAt: input.completedAt, displayName: input.displayName, peerId,
     verdictWanted: 'SAME' as const,
@@ -794,6 +795,8 @@ export async function signedBilling(input: {
    * only on calls that carry one, so an output-inflating fixture passes `{ reasoning_effort: 'none' }`.
    */
   thinking?: Parameters<ReturnType<typeof createBillingScreen<null>>['check']>[2]
+  /** The auditor's reference answers nothing: no seller is asked. */
+  referenceFails?: boolean
 }): Promise<BillingV1> {
   const { audit } = input
   const service = audit.routedService ?? audit.service
@@ -805,12 +808,12 @@ export async function signedBilling(input: {
     sellers.set(peerIdOf(backerSigner), { behaviour: { protocols: ['openai-chat-completions'], cache: 'exact' }, wallet: { signer: backerSigner, peerId: peerIdOf(backerSigner) }, service })
   }
   const proxy = mockBuyerProxy(sellers)
-  const ask = mockReferenceAsk()
+  const ask = mockReferenceAsk({ fail: input.referenceFails === true })
   const screen = createBillingScreen<null>({
     gapMs: () => 0,
     pause: async () => {},
     sellers: [...sellers.keys()].map((id) => ({ peerId: id, service })),
-    reference: async (_settings, sanitizeProvider) => measureBillingReference({ ask, sanitizeProvider }),
+    reference: async (_settings, sanitizeProvider) => measureBillingReference({ ask, sanitizeProvider, retryDelayMs: 0 }),
     askAnswers: () => ask,
     proxyBaseUrl: 'http://127.0.0.1:8377',
     responseAuthReader: proxy.responseAuthReader,

@@ -650,7 +650,7 @@ export interface FixedPrefixObservation {
  * count, not what the host cached.
  *
  * A known limit, kept on purpose: a seller can fake first-call reads up to its shortest prompt. They only lower its own
- * bill (a cached price above the input price is never audited, `isValidOffer`, nor routed by the buyer), and reads past an
+ * bill (an offer with a cached price above its input price is not audited, `isValidOffer`), and reads past an
  * edit, above the earlier prompt or above the call's input are still judged.
  */
 export function evaluateFixedPrefixExoneration(

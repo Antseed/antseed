@@ -151,6 +151,11 @@ test('a confirmation of a billing report is decided by the tests it repeats alon
   assert.deepEqual(confirm(['kbf'], [...alsoOverbills, billed('tokens', 'pass')]), firstLook)
   assert.equal(firstLook[0], FAULT)
   assert.equal(confirm(['kbf', 'tokens'], [...alsoOverbills, billed('tokens', 'pass')])[0], CLEAN)
+  // The auditor had no reference for the only repeated test: no verdict, whatever else ran. One it could judge keeps it.
+  const noReference = (check: CheckReading['check']): CheckReading => ({ ...billed(check, 'inconclusive'), inactive: { cause: 'run', reason: 'no reference' } })
+  assert.equal(confirm(['billing'], [noReference('billing'), billed('tokens', 'pass')])[0], null)
+  assert.equal(confirm(['billing', 'input-overhead'], [noReference('billing'), billed('input-overhead', 'inconclusive')])[0], UNDETERMINED)
+  assert.equal(confirm(['billing'], [billed('billing', 'inconclusive'), billed('tokens', 'pass')])[0], UNDETERMINED, 'the seller gave no answer')
   // Nothing about billing ran: still no verdict.
   assert.equal(confirm(['tokens'], [reading('kbf', 'pass')])[0], null)
 })

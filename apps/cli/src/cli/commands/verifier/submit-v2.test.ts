@@ -1079,13 +1079,19 @@ for (const [name, decided, open, sent] of [
   })
 }
 
-test('a confirmation for both contracts whose questions an extra set decided is final when only the billing test failed: no second audit, and its DIFF is sent', async (t) => {
+for (const [name, failure, sent] of [
+  ['the seller did not answer the billing test', { unavailable: true }, [BILLING_VERDICT.UNDETERMINED]],
+  // This auditor's own failure says nothing about the seller, also when another billing test passed.
+  ['this auditor had no reference for the billing test', { referenceFails: true }, []],
+] as const) test(`a confirmation for both contracts whose questions an extra set decided is final when ${name}: no second audit, and its DIFF is sent`, async (t) => {
   const { base, submit, evidenceDir } = await waitingBillingFault(t, { kbfToo: true })
   const audit: FixtureAudit = {
-    ...base, verdict: 'DIFF', closeCall: { rule: 'kbf-extension-v2', firstWrong: 7, extensionWrong: 4 },
+    ...base, verdict: 'DIFF', tokenizerMatch: true, closeCall: { rule: 'kbf-extension-v2', firstWrong: 7, extensionWrong: 4 },
     confirmsDiff: true, confirming: { checks: ['kbf', 'billing'], reportedAt: atEpochTime('00:10:00') },
   }
-  audit.billing = await signedBilling({ audit, behaviour: { protocols: ['anthropic-messages'], cache: 'exact', unavailable: true } })
+  audit.billing = await signedBilling({
+    audit, behaviour: { protocols: ['anthropic-messages'], cache: 'exact', unavailable: 'unavailable' in failure }, referenceFails: 'referenceFails' in failure,
+  })
   const { mock } = await submit([audit], '01:35:00', { runId: 'run-1', completedAt: '01:30:00', merged: true })
   const state = await loadEpochState(evidenceDir, '7')
   const [cell] = [...state.reportCells!.values()]
@@ -1093,7 +1099,7 @@ test('a confirmation for both contracts whose questions an extra set decided is 
   assert.deepEqual([...(await loadEpochCarriedTests(state, [WAITING_MODEL])).values()], [])
   // Sent on the first attempt: nothing holds the model for another one.
   assert.deepEqual(mock.calls.flatMap((call) => call.results.map((row) => row.verdict)), [VERIFIER_VERDICT.DIFF])
-  assert.deepEqual(mock.billingCalls.flatMap((call) => call.results.map((row) => row.verdict)), [BILLING_VERDICT.UNDETERMINED])
+  assert.deepEqual(mock.billingCalls.flatMap((call) => call.results.map((row) => row.verdict)), sent)
 })
 
 test('a confirmation for both contracts whose questions the auditor itself could not ask still sends its billing part', async (t) => {

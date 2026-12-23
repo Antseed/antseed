@@ -134,7 +134,8 @@ export function raisedBillingBits(input: Pick<ResultReadings, 'readings' | 'bill
  *
  * A confirmation of a waiting billing FAULT (`confirming`, in the billing audits' checks alone) is decided by the tests it
  * repeats: FAULT when one raised a bit with a penalty, CLEAN when each passed, else UNDETERMINED. Another billing test's
- * flag neither confirms nor keeps the report it answers; that test is judged by a first look of its own.
+ * flag neither confirms nor keeps the report it answers; that test is judged by a first look of its own. No verdict when
+ * this auditor had no reference for any test it repeats: its own failure says nothing about the seller.
  */
 export function projectBilling(
   input: Pick<ResultReadings, 'readings' | 'billing'> & { checks: readonly BillingCheckConfig[]; confirming?: readonly AuditCheckId[] | null },
@@ -163,6 +164,9 @@ export function projectBilling(
     ? billingFlag(BILLING_CHECK.OUTPUT_OVERBILL) : 0
   const found = { raised, fault, unjudged, disabled, flaggedBy, passedBy }
   if (ran.length === 0) return { ...found, verdict: null, flags: 0, reason: 'no billing test ran for this seller' }
+  if (confirmed.length > 0 && confirmed.every((check) => input.readings.some((reading) => reading.check === check && reading.inactive?.cause === 'run'))) {
+    return { ...found, verdict: null, flags: 0, reason: `this auditor had no reference for the confirmed ${confirmed.join(', ')}` }
+  }
   if (fault !== 0) return { ...found, verdict: BILLING_VERDICT.FAULT, flags: fault | observe, reason: `raised ${describeBits(fault)}` }
   const note = `${observe !== 0 ? `, observed ${describeBits(observe)}` : ''}${disabled !== 0 ? `, ${describeBits(disabled)} disabled on chain` : ''}`
   if (confirmed.length > 0) {
