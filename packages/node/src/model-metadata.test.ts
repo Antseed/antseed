@@ -19,11 +19,18 @@ test('a model the catalogs name differently has one registry id', () => {
   for (const [openRouterId, veniceId, id] of [
     ['meta/muse-glimmer-1.5', 'muse-glimmer-1-5', 'muse-glimmer-1.5'],
     ['amazon/ergo-1.0', 'amazon-ergo-1-0', 'ergo-1.0'],
+    ['google/gemini-nano-banana-2.1', 'nano-banana-2-1', 'gemini-nano-banana-2.1'],
     ['google/gemini-nano-banana-3', 'nano-banana-3', 'gemini-nano-banana-3'],
+    ['nvidia/nemotron-3.5-super-vl', 'nvidia-nemotron-3-5-super-vl-120b-a12b', 'nemotron-3.5-super-vl'],
+    ['xiaomi/mimo-v2.6-flash', 'xiaomi-mimo-v2-6-flash', 'mimo-v2.6-flash'],
   ] as const) {
     assert.equal(registeredModelIdFor(openRouterId), id);
     assert.equal(registeredModelIdFor(veniceId), id);
   }
+});
+
+test('generic names and model routers are not registered as public models', () => {
+  for (const id of ['extract', 'summarize', 'switchyard', 'jev-router']) assert.equal(registeredModelIdFor(id), null);
 });
 
 test('available tags are deduplicated, sorted, and limited to supported UI capabilities', () => {

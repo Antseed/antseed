@@ -32,7 +32,7 @@ async function fetchCatalog(url) {
 function explicitlyOpenWeights(description) {
   return typeof description === 'string'
     && !/\bproprietary\b/i.test(description)
-    && /\b(open[- ]source(?:d)?|open[- ]weights?|open[- ]weight(?:ed)?)\b/i.test(description);
+    && /(?<!\bbased on )\b(open[- ]source(?:d)?|open[- ]weights?|open[- ]weight(?:ed)?)\b/i.test(description);
 }
 
 function tagsFromOpenRouter(model) {
@@ -82,15 +82,24 @@ function isCanonicalOpenRouterModel(model) {
   return typeof model.id === 'string'
     && !model.id.startsWith('openrouter/')
     && !model.id.startsWith('~')
-    && !model.id.includes(':');
+    && !model.id.includes(':')
+    // A router picks a model for each request; it is not one.
+    && model.architecture?.tokenizer !== 'Router'
+    && !GENERIC_IDS.has(preferredOpenRouterId(model.id));
 }
 
 /** Venice ids of models OpenRouter lists under a name the canonical key does not match. */
 const OPENROUTER_ID_BY_VENICE_ID = {
   'amazon-ergo-1-0': 'ergo-1.0',
   'muse-glimmer-1-5': 'muse-glimmer-1.5',
+  'nano-banana-2-1': 'gemini-nano-banana-2.1',
   'nano-banana-3': 'gemini-nano-banana-3',
+  'nvidia-nemotron-3-5-super-vl-120b-a12b': 'nemotron-3.5-super-vl',
+  'xiaomi-mimo-v2-6-flash': 'mimo-v2.6-flash',
 };
+
+/** Names so generic that a seller's own service could match them and be reported as the public model. */
+const GENERIC_IDS = new Set(['extract', 'summarize']);
 
 function mergeModel(byCanonicalKey, id, source, sourceId, tags) {
   const key = canonicalModelKey(id);

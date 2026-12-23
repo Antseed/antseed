@@ -148,6 +148,17 @@
         ]
       }
     },
+    "beam-1.0-501b-a23b": {
+      "tags": [
+        "Reasoning",
+        "Open weights"
+      ],
+      "sources": {
+        "openrouter": [
+          "reflection/beam-1.0-501b-a23b"
+        ]
+      }
+    },
     "bria-bg-remover": {
       "tags": [],
       "sources": {
@@ -244,6 +255,39 @@
         ],
         "venice": [
           "claude-haiku-5-5"
+        ]
+      }
+    },
+    "claude-mythos-5": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "anthropic/claude-mythos-5"
+        ]
+      }
+    },
+    "claude-mythos-5.1": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "anthropic/claude-mythos-5.1"
+        ]
+      }
+    },
+    "claude-mythos-5.2": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "anthropic/claude-mythos-5.2"
         ]
       }
     },
@@ -517,6 +561,14 @@
         ]
       }
     },
+    "clef-api": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "clef-api"
+        ]
+      }
+    },
     "codestral-2508": {
       "tags": [
         "Coding"
@@ -542,6 +594,17 @@
       "sources": {
         "openrouter": [
           "cohere/command-a"
+        ]
+      }
+    },
+    "command-a-plus": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "cohere/command-a-plus"
         ]
       }
     },
@@ -574,6 +637,18 @@
       "sources": {
         "openrouter": [
           "thedrummer/cydonia-24b-v4.1"
+        ]
+      }
+    },
+    "daisyrose-27b": {
+      "tags": [
+        "Reasoning",
+        "Vision",
+        "Open weights"
+      ],
+      "sources": {
+        "openrouter": [
+          "radixark/daisyrose-27b"
         ]
       }
     },
@@ -632,6 +707,16 @@
       "sources": {
         "openrouter": [
           "deepseek/deepseek-r1-distill-llama-70b"
+        ]
+      }
+    },
+    "deepseek-r1t2-chimera": {
+      "tags": [
+        "Reasoning"
+      ],
+      "sources": {
+        "openrouter": [
+          "tngtech/deepseek-r1t2-chimera"
         ]
       }
     },
@@ -765,6 +850,18 @@
         ]
       }
     },
+    "deepseek-v4-flash-vision-exp": {
+      "tags": [
+        "Reasoning",
+        "Vision",
+        "Fast"
+      ],
+      "sources": {
+        "openrouter": [
+          "deepseek/deepseek-v4-flash-vision-exp"
+        ]
+      }
+    },
     "deepseek-v4-pro": {
       "tags": [
         "Coding",
@@ -841,11 +938,44 @@
         ]
       }
     },
+    "depth-anything-video": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "depth-anything-video"
+        ]
+      }
+    },
     "dolphin-mistral-24b-venice-edition": {
       "tags": [],
       "sources": {
         "openrouter": [
           "cognitivecomputations/dolphin-mistral-24b-venice-edition"
+        ]
+      }
+    },
+    "e2ee-deepseek-v4-1-flash-1017": {
+      "tags": [
+        "Coding",
+        "Reasoning",
+        "Fast"
+      ],
+      "sources": {
+        "venice": [
+          "e2ee-deepseek-v4-1-flash-1017"
+        ]
+      }
+    },
+    "e2ee-deepseek-v4-1-flash-1017-abliterated": {
+      "tags": [
+        "Uncensored",
+        "Coding",
+        "Reasoning",
+        "Fast"
+      ],
+      "sources": {
+        "venice": [
+          "e2ee-deepseek-v4-1-flash-1017-abliterated"
         ]
       }
     },
@@ -913,6 +1043,30 @@
         ]
       }
     },
+    "e2ee-glm-5-3-flash": {
+      "tags": [
+        "Coding",
+        "Reasoning",
+        "Vision",
+        "Fast"
+      ],
+      "sources": {
+        "venice": [
+          "e2ee-glm-5-3-flash"
+        ]
+      }
+    },
+    "e2ee-glm-5-3-p": {
+      "tags": [
+        "Coding",
+        "Reasoning"
+      ],
+      "sources": {
+        "venice": [
+          "e2ee-glm-5-3-p"
+        ]
+      }
+    },
     "e2ee-gpt-oss-120b-p": {
       "tags": [
         "Reasoning",
@@ -932,6 +1086,18 @@
       "sources": {
         "venice": [
           "e2ee-gpt-oss-20b-p"
+        ]
+      }
+    },
+    "e2ee-kimi-k3-1-pro-p": {
+      "tags": [
+        "Coding",
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "venice": [
+          "e2ee-kimi-k3-1-pro-p"
         ]
       }
     },
@@ -978,6 +1144,18 @@
         ]
       }
     },
+    "e2ee-qwen3-8-27b": {
+      "tags": [
+        "Coding",
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "venice": [
+          "e2ee-qwen3-8-27b"
+        ]
+      }
+    },
     "e2ee-qwen3-vl-30b-a3b-p": {
       "tags": [
         "Vision"
@@ -995,6 +1173,22 @@
       "sources": {
         "venice": [
           "elevenlabs-music"
+        ]
+      }
+    },
+    "elevenlabs-music-v2": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "elevenlabs-music-v2"
+        ]
+      }
+    },
+    "elevenlabs-music-v2-5": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "elevenlabs-music-v2-5"
         ]
       }
     },
@@ -1022,11 +1216,48 @@
         ]
       }
     },
+    "elevenlabs-tts-v4": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "elevenlabs-tts-v4"
+        ]
+      }
+    },
+    "elevenlabs-tts-v4-turbo": {
+      "tags": [
+        "Fast"
+      ],
+      "sources": {
+        "venice": [
+          "elevenlabs-tts-v4-turbo"
+        ]
+      }
+    },
+    "elevenlabs-voice-changer": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "elevenlabs-voice-changer"
+        ]
+      }
+    },
     "elevenlabs/scribe-v2": {
       "tags": [],
       "sources": {
         "venice": [
           "elevenlabs/scribe-v2"
+        ]
+      }
+    },
+    "ember-1": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "fireworks/ember-1"
         ]
       }
     },
@@ -1056,6 +1287,27 @@
       "sources": {
         "openrouter": [
           "baidu/ernie-4.5-vl-424b-a47b"
+        ]
+      }
+    },
+    "ernie-5.5-flash-preview": {
+      "tags": [
+        "Reasoning",
+        "Fast"
+      ],
+      "sources": {
+        "openrouter": [
+          "baidu/ernie-5.5-flash-preview"
+        ]
+      }
+    },
+    "ernie-light-dt-1.0-intl": {
+      "tags": [
+        "Reasoning"
+      ],
+      "sources": {
+        "openrouter": [
+          "baidu/ernie-light-dt-1.0-intl"
         ]
       }
     },
@@ -1189,6 +1441,14 @@
         ]
       }
     },
+    "flux-3-extend-video": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "flux-3-extend-video"
+        ]
+      }
+    },
     "flux-3-first-last-frame-to-video": {
       "tags": [],
       "sources": {
@@ -1202,6 +1462,14 @@
       "sources": {
         "venice": [
           "flux-3-image"
+        ]
+      }
+    },
+    "flux-3-image-edit": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "flux-3-image-edit"
         ]
       }
     },
@@ -1237,6 +1505,17 @@
         ]
       }
     },
+    "fugu-max": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "sakana/fugu-max"
+        ]
+      }
+    },
     "fugu-ultra": {
       "tags": [
         "Reasoning",
@@ -1245,6 +1524,17 @@
       "sources": {
         "openrouter": [
           "sakana/fugu-ultra"
+        ]
+      }
+    },
+    "fugu-ultra-v2": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "sakana/fugu-ultra-v2"
         ]
       }
     },
@@ -1615,6 +1905,23 @@
         ]
       }
     },
+    "gemini-nano-banana-2.1": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "aliases": [
+        "nano-banana-2-1"
+      ],
+      "sources": {
+        "openrouter": [
+          "google/gemini-nano-banana-2.1"
+        ],
+        "venice": [
+          "nano-banana-2-1"
+        ]
+      }
+    },
     "gemini-nano-banana-3": {
       "tags": [
         "Reasoning",
@@ -1632,6 +1939,30 @@
         ]
       }
     },
+    "gemini-omni-1.1-flash": {
+      "tags": [
+        "Reasoning",
+        "Vision",
+        "Fast"
+      ],
+      "sources": {
+        "openrouter": [
+          "google/gemini-omni-1.1-flash"
+        ]
+      }
+    },
+    "gemini-omni-1.2-flash": {
+      "tags": [
+        "Reasoning",
+        "Vision",
+        "Fast"
+      ],
+      "sources": {
+        "openrouter": [
+          "google/gemini-omni-1.2-flash"
+        ]
+      }
+    },
     "gemini-omni-flash-1-1-image-to-video": {
       "tags": [
         "Fast"
@@ -1642,6 +1973,16 @@
         ]
       }
     },
+    "gemini-omni-flash-1-1-reference-to-video": {
+      "tags": [
+        "Fast"
+      ],
+      "sources": {
+        "venice": [
+          "gemini-omni-flash-1-1-reference-to-video"
+        ]
+      }
+    },
     "gemini-omni-flash-1-1-text-to-video": {
       "tags": [
         "Fast"
@@ -1649,6 +1990,16 @@
       "sources": {
         "venice": [
           "gemini-omni-flash-1-1-text-to-video"
+        ]
+      }
+    },
+    "gemini-omni-flash-1-1-video-to-video": {
+      "tags": [
+        "Fast"
+      ],
+      "sources": {
+        "venice": [
+          "gemini-omni-flash-1-1-video-to-video"
         ]
       }
     },
@@ -1770,6 +2121,17 @@
       "sources": {
         "venice": [
           "gemma-4-uncensored"
+        ]
+      }
+    },
+    "glimpse": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "elorian/glimpse"
         ]
       }
     },
@@ -1954,6 +2316,38 @@
         ],
         "venice": [
           "z-ai-glm-5-3-flash"
+        ]
+      }
+    },
+    "glm-5.3-flashx": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "z-ai/glm-5.3-flashx"
+        ]
+      }
+    },
+    "glm-5.3-flashx-legal": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "z-ai/glm-5.3-flashx-legal"
+        ]
+      }
+    },
+    "glm-5.3-prime": {
+      "tags": [
+        "Reasoning"
+      ],
+      "sources": {
+        "openrouter": [
+          "z-ai/glm-5.3-prime"
         ]
       }
     },
@@ -2383,6 +2777,17 @@
         ]
       }
     },
+    "gpt-5.6-cyber": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "openai/gpt-5.6-cyber"
+        ]
+      }
+    },
     "gpt-5.6-luna": {
       "tags": [
         "Reasoning",
@@ -2509,6 +2914,17 @@
         ]
       }
     },
+    "gpt-6-luna-pro": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "openai/gpt-6-luna-pro"
+        ]
+      }
+    },
     "gpt-6-sol": {
       "tags": [
         "Reasoning",
@@ -2520,6 +2936,17 @@
         ],
         "venice": [
           "openai-gpt-6-sol"
+        ]
+      }
+    },
+    "gpt-6-sol-pro": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "openai/gpt-6-sol-pro"
         ]
       }
     },
@@ -2537,6 +2964,17 @@
         ]
       }
     },
+    "gpt-6.1-sol-pro": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "openai/gpt-6.1-sol-pro"
+        ]
+      }
+    },
     "gpt-6.1-terra": {
       "tags": [
         "Reasoning",
@@ -2548,6 +2986,17 @@
         ],
         "venice": [
           "openai-gpt-61-terra"
+        ]
+      }
+    },
+    "gpt-6.1-terra-pro": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "openai/gpt-6.1-terra-pro"
         ]
       }
     },
@@ -2689,11 +3138,27 @@
         ]
       }
     },
+    "gpt-image-2-5-flare-edit": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "gpt-image-2-5-flare-edit"
+        ]
+      }
+    },
     "gpt-image-2-5-sunburst": {
       "tags": [],
       "sources": {
         "venice": [
           "gpt-image-2-5-sunburst"
+        ]
+      }
+    },
+    "gpt-image-2-5-sunburst-edit": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "gpt-image-2-5-sunburst-edit"
         ]
       }
     },
@@ -2705,11 +3170,27 @@
         ]
       }
     },
+    "gpt-image-2-6-flare-edit": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "gpt-image-2-6-flare-edit"
+        ]
+      }
+    },
     "gpt-image-2-6-sunburst": {
       "tags": [],
       "sources": {
         "venice": [
           "gpt-image-2-6-sunburst"
+        ]
+      }
+    },
+    "gpt-image-2-6-sunburst-edit": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "gpt-image-2-6-sunburst-edit"
         ]
       }
     },
@@ -2770,6 +3251,16 @@
       "sources": {
         "openrouter": [
           "ibm-granite/granite-4.1-8b"
+        ]
+      }
+    },
+    "granite-4.2-8b": {
+      "tags": [
+        "Reasoning"
+      ],
+      "sources": {
+        "openrouter": [
+          "ibm-granite/granite-4.2-8b"
         ]
       }
     },
@@ -3188,6 +3679,30 @@
         ]
       }
     },
+    "hy-mt2-1.8b": {
+      "tags": [],
+      "sources": {
+        "openrouter": [
+          "tencent/hy-mt2-1.8b"
+        ]
+      }
+    },
+    "hy-mt2-30b-a3b": {
+      "tags": [],
+      "sources": {
+        "openrouter": [
+          "tencent/hy-mt2-30b-a3b"
+        ]
+      }
+    },
+    "hy-mt2-7b": {
+      "tags": [],
+      "sources": {
+        "openrouter": [
+          "tencent/hy-mt2-7b"
+        ]
+      }
+    },
     "hy3": {
       "tags": [
         "Reasoning"
@@ -3223,6 +3738,18 @@
         ]
       }
     },
+    "hy4-flash": {
+      "tags": [
+        "Reasoning",
+        "Vision",
+        "Fast"
+      ],
+      "sources": {
+        "openrouter": [
+          "tencent/hy4-flash"
+        ]
+      }
+    },
     "hy4-preview": {
       "tags": [
         "Coding",
@@ -3253,11 +3780,27 @@
         ]
       }
     },
+    "ideogram-v4-5-edit": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "ideogram-v4-5-edit"
+        ]
+      }
+    },
     "ideogram-v4-6": {
       "tags": [],
       "sources": {
         "venice": [
           "ideogram-v4-6"
+        ]
+      }
+    },
+    "ideogram-v4-6-edit": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "ideogram-v4-6-edit"
         ]
       }
     },
@@ -3299,6 +3842,18 @@
         ],
         "venice": [
           "inkling-2-mini"
+        ]
+      }
+    },
+    "inkling-2-small": {
+      "tags": [
+        "Reasoning",
+        "Vision",
+        "Open weights"
+      ],
+      "sources": {
+        "openrouter": [
+          "thinkingmachines/inkling-2-small"
         ]
       }
     },
@@ -3747,6 +4302,26 @@
         ]
       }
     },
+    "kling-v4-flash-image-to-video": {
+      "tags": [
+        "Fast"
+      ],
+      "sources": {
+        "venice": [
+          "kling-v4-flash-image-to-video"
+        ]
+      }
+    },
+    "kling-v4-flash-reference-to-video": {
+      "tags": [
+        "Fast"
+      ],
+      "sources": {
+        "venice": [
+          "kling-v4-flash-reference-to-video"
+        ]
+      }
+    },
     "kling-v4-flash-text-to-video": {
       "tags": [
         "Fast"
@@ -3767,6 +4342,14 @@
         ]
       }
     },
+    "kling-v4-image-edit": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "kling-v4-image-edit"
+        ]
+      }
+    },
     "kling-v4-image-to-video": {
       "tags": [],
       "sources": {
@@ -3783,11 +4366,27 @@
         ]
       }
     },
+    "kling-v4-text-to-image": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "kling-v4-text-to-image"
+        ]
+      }
+    },
     "kling-v4-text-to-video": {
       "tags": [],
       "sources": {
         "venice": [
           "kling-v4-text-to-video"
+        ]
+      }
+    },
+    "kling-v4-video-to-video": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "kling-v4-video-to-video"
         ]
       }
     },
@@ -3807,6 +4406,14 @@
       "sources": {
         "venice": [
           "krea-3"
+        ]
+      }
+    },
+    "krea-3-edit": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "krea-3-edit"
         ]
       }
     },
@@ -3870,6 +4477,26 @@
         ]
       }
     },
+    "lfm-2.5-24b-a2b": {
+      "tags": [
+        "Reasoning"
+      ],
+      "sources": {
+        "openrouter": [
+          "liquid/lfm-2.5-24b-a2b"
+        ]
+      }
+    },
+    "lfm-3-1.7b": {
+      "tags": [
+        "Reasoning"
+      ],
+      "sources": {
+        "openrouter": [
+          "liquid/lfm-3-1.7b"
+        ]
+      }
+    },
     "ling-2.6-1t": {
       "tags": [],
       "sources": {
@@ -3896,6 +4523,52 @@
       "sources": {
         "openrouter": [
           "inclusionai/ling-3.0-flash"
+        ]
+      }
+    },
+    "ling-3.1-flash": {
+      "tags": [
+        "Reasoning",
+        "Fast"
+      ],
+      "sources": {
+        "openrouter": [
+          "inclusionai/ling-3.1-flash"
+        ]
+      }
+    },
+    "ling-3.2-air": {
+      "tags": [
+        "Reasoning",
+        "Vision",
+        "Open weights"
+      ],
+      "sources": {
+        "openrouter": [
+          "inclusionai/ling-3.2-air"
+        ]
+      }
+    },
+    "ling-3.2-flash": {
+      "tags": [
+        "Reasoning",
+        "Vision",
+        "Fast"
+      ],
+      "sources": {
+        "openrouter": [
+          "inclusionai/ling-3.2-flash"
+        ]
+      }
+    },
+    "lingsante-3.1-air-vl": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "inclusionai/lingsante-3.1-air-vl"
         ]
       }
     },
@@ -4237,6 +4910,42 @@
         ]
       }
     },
+    "mai-image-2-7": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "mai-image-2-7"
+        ]
+      }
+    },
+    "mai-image-2-7-edit": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "mai-image-2-7-edit"
+        ]
+      }
+    },
+    "mai-image-2-7-flash": {
+      "tags": [
+        "Fast"
+      ],
+      "sources": {
+        "venice": [
+          "mai-image-2-7-flash"
+        ]
+      }
+    },
+    "mai-image-2-7-flash-edit": {
+      "tags": [
+        "Fast"
+      ],
+      "sources": {
+        "venice": [
+          "mai-image-2-7-flash-edit"
+        ]
+      }
+    },
     "mercury-2": {
       "tags": [
         "Reasoning"
@@ -4247,6 +4956,16 @@
         ],
         "venice": [
           "mercury-2"
+        ]
+      }
+    },
+    "midm-k-3.0-pro": {
+      "tags": [
+        "Reasoning"
+      ],
+      "sources": {
+        "openrouter": [
+          "kt/midm-k-3.0-pro"
         ]
       }
     },
@@ -4273,14 +4992,57 @@
     },
     "mimo-v2.6-flash": {
       "tags": [
+        "Coding",
         "Reasoning",
         "Vision",
+        "Audio input",
+        "Video input",
         "Fast",
         "Open weights"
+      ],
+      "aliases": [
+        "xiaomi-mimo-v2-6-flash"
       ],
       "sources": {
         "openrouter": [
           "xiaomi/mimo-v2.6-flash"
+        ],
+        "venice": [
+          "xiaomi-mimo-v2-6-flash"
+        ]
+      }
+    },
+    "mimo-v2.6-flash-mopd": {
+      "tags": [
+        "Reasoning",
+        "Vision",
+        "Fast"
+      ],
+      "sources": {
+        "openrouter": [
+          "xiaomi/mimo-v2.6-flash-mopd"
+        ]
+      }
+    },
+    "mimo-v2.6-pro": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "xiaomi/mimo-v2.6-pro"
+        ]
+      }
+    },
+    "mimo-v2.6-pro-ultraspeed": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "xiaomi/mimo-v2.6-pro-ultraspeed"
         ]
       }
     },
@@ -4291,6 +5053,36 @@
       "sources": {
         "openrouter": [
           "minimax/minimax-01"
+        ]
+      }
+    },
+    "minimax-h3-chili-image-to-video": {
+      "tags": [
+        "Uncensored"
+      ],
+      "sources": {
+        "venice": [
+          "minimax-h3-chili-image-to-video"
+        ]
+      }
+    },
+    "minimax-h3-chili-reference-to-video": {
+      "tags": [
+        "Uncensored"
+      ],
+      "sources": {
+        "venice": [
+          "minimax-h3-chili-reference-to-video"
+        ]
+      }
+    },
+    "minimax-h3-chili-text-to-video": {
+      "tags": [
+        "Uncensored"
+      ],
+      "sources": {
+        "venice": [
+          "minimax-h3-chili-text-to-video"
         ]
       }
     },
@@ -4314,11 +5106,49 @@
         ]
       }
     },
+    "minimax-h3-hyper-image-to-video": {
+      "tags": [
+        "Uncensored"
+      ],
+      "sources": {
+        "venice": [
+          "minimax-h3-hyper-image-to-video"
+        ]
+      }
+    },
+    "minimax-h3-hyper-reference-to-video": {
+      "tags": [
+        "Uncensored"
+      ],
+      "sources": {
+        "venice": [
+          "minimax-h3-hyper-reference-to-video"
+        ]
+      }
+    },
+    "minimax-h3-hyper-text-to-video": {
+      "tags": [
+        "Uncensored"
+      ],
+      "sources": {
+        "venice": [
+          "minimax-h3-hyper-text-to-video"
+        ]
+      }
+    },
     "minimax-h3-image": {
       "tags": [],
       "sources": {
         "venice": [
           "minimax-h3-image"
+        ]
+      }
+    },
+    "minimax-h3-image-edit": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "minimax-h3-image-edit"
         ]
       }
     },
@@ -4342,6 +5172,16 @@
         ]
       }
     },
+    "minimax-h3-max-multi-angle": {
+      "tags": [
+        "Uncensored"
+      ],
+      "sources": {
+        "venice": [
+          "minimax-h3-max-multi-angle"
+        ]
+      }
+    },
     "minimax-h3-max-recast": {
       "tags": [
         "Uncensored"
@@ -4352,6 +5192,16 @@
         ]
       }
     },
+    "minimax-h3-max-reference-to-video": {
+      "tags": [
+        "Uncensored"
+      ],
+      "sources": {
+        "venice": [
+          "minimax-h3-max-reference-to-video"
+        ]
+      }
+    },
     "minimax-h3-max-text-to-video": {
       "tags": [
         "Uncensored"
@@ -4359,6 +5209,28 @@
       "sources": {
         "venice": [
           "minimax-h3-max-text-to-video"
+        ]
+      }
+    },
+    "minimax-h3-max-turbo-image-to-video": {
+      "tags": [
+        "Uncensored",
+        "Fast"
+      ],
+      "sources": {
+        "venice": [
+          "minimax-h3-max-turbo-image-to-video"
+        ]
+      }
+    },
+    "minimax-h3-max-turbo-text-to-video": {
+      "tags": [
+        "Uncensored",
+        "Fast"
+      ],
+      "sources": {
+        "venice": [
+          "minimax-h3-max-turbo-text-to-video"
         ]
       }
     },
@@ -4616,6 +5488,17 @@
         ]
       }
     },
+    "mistral-large-4-0": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "mistralai/mistral-large-4-0"
+        ]
+      }
+    },
     "mistral-medium-3": {
       "tags": [
         "Vision"
@@ -4743,6 +5626,27 @@
         ]
       }
     },
+    "motif-3": {
+      "tags": [
+        "Reasoning"
+      ],
+      "sources": {
+        "openrouter": [
+          "motif-technologies/motif-3"
+        ]
+      }
+    },
+    "muse-ember": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "meta/muse-ember"
+        ]
+      }
+    },
     "muse-ember-1.1": {
       "tags": [
         "Reasoning",
@@ -4810,6 +5714,14 @@
         ]
       }
     },
+    "muse-image-edit": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "muse-image-edit"
+        ]
+      }
+    },
     "muse-spark-1.1": {
       "tags": [
         "Reasoning",
@@ -4831,6 +5743,18 @@
       "sources": {
         "openrouter": [
           "meta/muse-spark-1.2"
+        ]
+      }
+    },
+    "muse-spark-1.3": {
+      "tags": [
+        "Reasoning",
+        "Vision",
+        "Fast"
+      ],
+      "sources": {
+        "openrouter": [
+          "meta/muse-spark-1.3"
         ]
       }
     },
@@ -4924,11 +5848,11 @@
         ]
       }
     },
-    "nano-banana-2-1": {
+    "nano-banana-2-1-edit": {
       "tags": [],
       "sources": {
         "venice": [
-          "nano-banana-2-1"
+          "nano-banana-2-1-edit"
         ]
       }
     },
@@ -5018,6 +5942,25 @@
       "sources": {
         "openrouter": [
           "nvidia/nemotron-3.5-lightning"
+        ]
+      }
+    },
+    "nemotron-3.5-super-vl": {
+      "tags": [
+        "Coding",
+        "Reasoning",
+        "Vision",
+        "Video input"
+      ],
+      "aliases": [
+        "nvidia-nemotron-3-5-super-vl-120b-a12b"
+      ],
+      "sources": {
+        "openrouter": [
+          "nvidia/nemotron-3.5-super-vl"
+        ],
+        "venice": [
+          "nvidia-nemotron-3-5-super-vl-120b-a12b"
         ]
       }
     },
@@ -5113,19 +6056,6 @@
       "sources": {
         "venice": [
           "nvidia-nemotron-3-5-lightning-30b-a3b"
-        ]
-      }
-    },
-    "nvidia-nemotron-3-5-super-vl-120b-a12b": {
-      "tags": [
-        "Coding",
-        "Reasoning",
-        "Vision",
-        "Video input"
-      ],
-      "sources": {
-        "venice": [
-          "nvidia-nemotron-3-5-super-vl-120b-a12b"
         ]
       }
     },
@@ -5326,6 +6256,17 @@
         ]
       }
     },
+    "particle-1": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "particle-ai/particle-1"
+        ]
+      }
+    },
     "perceptron-mk1": {
       "tags": [
         "Reasoning",
@@ -5337,11 +6278,32 @@
         ]
       }
     },
+    "perceptron-mk1.5": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "perceptron/perceptron-mk1.5"
+        ]
+      }
+    },
     "phi-4": {
       "tags": [],
       "sources": {
         "openrouter": [
           "microsoft/phi-4"
+        ]
+      }
+    },
+    "pixtral-large-2502": {
+      "tags": [
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "mistralai/pixtral-large-2502"
         ]
       }
     },
@@ -5487,6 +6449,16 @@
         ]
       }
     },
+    "qwen-image-2-1-pro-edit": {
+      "tags": [
+        "Uncensored"
+      ],
+      "sources": {
+        "venice": [
+          "qwen-image-2-1-pro-edit"
+        ]
+      }
+    },
     "qwen-image-2-1-turbo": {
       "tags": [
         "Uncensored",
@@ -5496,6 +6468,17 @@
       "sources": {
         "venice": [
           "qwen-image-2-1-turbo"
+        ]
+      }
+    },
+    "qwen-image-2-1-turbo-edit": {
+      "tags": [
+        "Uncensored",
+        "Fast"
+      ],
+      "sources": {
+        "venice": [
+          "qwen-image-2-1-turbo-edit"
         ]
       }
     },
@@ -6156,6 +7139,40 @@
         ]
       }
     },
+    "qwen3.8-max-0902": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "qwen/qwen3.8-max-0902"
+        ]
+      }
+    },
+    "qwen3.8-max-prime": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "qwen/qwen3.8-max-prime"
+        ]
+      }
+    },
+    "qwen3.8-omni-flash": {
+      "tags": [
+        "Reasoning",
+        "Vision",
+        "Fast"
+      ],
+      "sources": {
+        "openrouter": [
+          "qwen/qwen3.8-omni-flash"
+        ]
+      }
+    },
     "qwen4-35b-a3b": {
       "tags": [
         "Coding",
@@ -6260,6 +7277,16 @@
         ]
       }
     },
+    "ripple-65b-preview": {
+      "tags": [
+        "Reasoning"
+      ],
+      "sources": {
+        "openrouter": [
+          "ricursiveai/ripple-65b-preview"
+        ]
+      }
+    },
     "rocinante-12b": {
       "tags": [],
       "sources": {
@@ -6302,6 +7329,24 @@
       "sources": {
         "openrouter": [
           "sakana/sakana-namazu"
+        ]
+      }
+    },
+    "schematron-v2-small": {
+      "tags": [],
+      "sources": {
+        "openrouter": [
+          "inference-net/schematron-v2-small"
+        ]
+      }
+    },
+    "schematron-v2-turbo": {
+      "tags": [
+        "Fast"
+      ],
+      "sources": {
+        "openrouter": [
+          "inference-net/schematron-v2-turbo"
         ]
       }
     },
@@ -6484,6 +7529,24 @@
         ]
       }
     },
+    "seedance-2-5-edit-video-basic": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "seedance-2-5-edit-video-basic"
+        ]
+      }
+    },
+    "seedance-2-5-flash-edit-video-basic": {
+      "tags": [
+        "Fast"
+      ],
+      "sources": {
+        "venice": [
+          "seedance-2-5-flash-edit-video-basic"
+        ]
+      }
+    },
     "seedance-2-5-flash-image-to-video-basic": {
       "tags": [
         "Fast"
@@ -6652,6 +7715,16 @@
         ]
       }
     },
+    "seedream-v5-5-edit": {
+      "tags": [
+        "Uncensored"
+      ],
+      "sources": {
+        "venice": [
+          "seedream-v5-5-edit"
+        ]
+      }
+    },
     "seedream-v5-lite": {
       "tags": [
         "Uncensored"
@@ -6700,6 +7773,16 @@
         ]
       }
     },
+    "solar-mini-4-5": {
+      "tags": [
+        "Reasoning"
+      ],
+      "sources": {
+        "openrouter": [
+          "upstage/solar-mini-4-5"
+        ]
+      }
+    },
     "solar-pro-3": {
       "tags": [
         "Reasoning"
@@ -6707,6 +7790,16 @@
       "sources": {
         "openrouter": [
           "upstage/solar-pro-3"
+        ]
+      }
+    },
+    "solar-pro-4-contributor": {
+      "tags": [
+        "Reasoning"
+      ],
+      "sources": {
+        "openrouter": [
+          "upstage/solar-pro-4-contributor"
         ]
       }
     },
@@ -6887,6 +7980,29 @@
         ]
       }
     },
+    "ternary-bonsai-2-27b": {
+      "tags": [
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "openrouter": [
+          "prism-ml/ternary-bonsai-2-27b"
+        ]
+      }
+    },
+    "ternary-bonsai-2-9b": {
+      "tags": [
+        "Reasoning",
+        "Vision",
+        "Open weights"
+      ],
+      "sources": {
+        "openrouter": [
+          "prism-ml/ternary-bonsai-2-9b"
+        ]
+      }
+    },
     "text-embedding-3-large": {
       "tags": [],
       "sources": {
@@ -6948,6 +8064,80 @@
       "sources": {
         "venice": [
           "text-embedding-qwen3-8b"
+        ]
+      }
+    },
+    "topaz-video-astra": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "topaz-video-astra"
+        ]
+      }
+    },
+    "topaz-video-colorize": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "topaz-video-colorize"
+        ]
+      }
+    },
+    "topaz-video-deblur": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "topaz-video-deblur"
+        ]
+      }
+    },
+    "topaz-video-denoise": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "topaz-video-denoise"
+        ]
+      }
+    },
+    "topaz-video-hyperion": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "topaz-video-hyperion"
+        ]
+      }
+    },
+    "topaz-video-interpolate": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "topaz-video-interpolate"
+        ]
+      }
+    },
+    "topaz-video-precision": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "topaz-video-precision"
+        ]
+      }
+    },
+    "topaz-video-starlight": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "topaz-video-starlight"
+        ]
+      }
+    },
+    "topaz-video-starlight-fast": {
+      "tags": [
+        "Fast"
+      ],
+      "sources": {
+        "venice": [
+          "topaz-video-starlight-fast"
         ]
       }
     },
@@ -7016,11 +8206,27 @@
         ]
       }
     },
+    "tts-gradium-v1-studio": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "tts-gradium-v1-studio"
+        ]
+      }
+    },
     "tts-inworld-1-5-max": {
       "tags": [],
       "sources": {
         "venice": [
           "tts-inworld-1-5-max"
+        ]
+      }
+    },
+    "tts-inworld-1-5-max-studio": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "tts-inworld-1-5-max-studio"
         ]
       }
     },
@@ -7040,11 +8246,29 @@
         ]
       }
     },
+    "tts-minimax-speech-02-hd-studio": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "tts-minimax-speech-02-hd-studio"
+        ]
+      }
+    },
     "tts-orpheus": {
       "tags": [],
       "sources": {
         "venice": [
           "tts-orpheus"
+        ]
+      }
+    },
+    "tts-orpheus-studio": {
+      "tags": [
+        "Open weights"
+      ],
+      "sources": {
+        "venice": [
+          "tts-orpheus-studio"
         ]
       }
     },
@@ -7069,6 +8293,14 @@
       "sources": {
         "venice": [
           "tts-xai-v1"
+        ]
+      }
+    },
+    "tts-xai-v1-studio": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "tts-xai-v1-studio"
         ]
       }
     },
@@ -7442,6 +8674,16 @@
         ]
       }
     },
+    "wan-3-0-prime-pro-reference-to-video": {
+      "tags": [
+        "Uncensored"
+      ],
+      "sources": {
+        "venice": [
+          "wan-3-0-prime-pro-reference-to-video"
+        ]
+      }
+    },
     "wan-3-0-prime-pro-text-to-video": {
       "tags": [
         "Uncensored"
@@ -7449,6 +8691,16 @@
       "sources": {
         "venice": [
           "wan-3-0-prime-pro-text-to-video"
+        ]
+      }
+    },
+    "wan-3-0-prime-reference-to-video": {
+      "tags": [
+        "Uncensored"
+      ],
+      "sources": {
+        "venice": [
+          "wan-3-0-prime-reference-to-video"
         ]
       }
     },
@@ -7472,6 +8724,16 @@
         ]
       }
     },
+    "wan-3-0-pro-reference-to-video": {
+      "tags": [
+        "Uncensored"
+      ],
+      "sources": {
+        "venice": [
+          "wan-3-0-pro-reference-to-video"
+        ]
+      }
+    },
     "wan-3-0-pro-text-to-video": {
       "tags": [
         "Uncensored"
@@ -7479,6 +8741,16 @@
       "sources": {
         "venice": [
           "wan-3-0-pro-text-to-video"
+        ]
+      }
+    },
+    "wan-3-0-reference-to-video": {
+      "tags": [
+        "Uncensored"
+      ],
+      "sources": {
+        "venice": [
+          "wan-3-0-reference-to-video"
         ]
       }
     },
