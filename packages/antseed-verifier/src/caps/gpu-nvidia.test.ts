@@ -188,6 +188,21 @@ describe('makeNrasGpuVerify (injected submit + getKey)', () => {
     expect(rejected.detail).toMatch(/NRAS request failed: NRAS returned HTTP 400/)
   })
 
+  it('an NRAS answer that cannot be read is transient, never a judged GPU failure', async () => {
+    const evidence = new TextEncoder().encode(JSON.stringify({ arch: 'HOPPER', evidence_list: [{ evidence: 'e', certificate: 'c' }] }))
+    for (const answer of [{ message: 'maintenance' }, null, 42]) {
+      const cap = makeGpuNvidiaCap(makeNrasGpuVerify({ submit: async () => answer, getKey }))
+      const gpu = await cap.verify({ nonce: NONCE, peerId: 'a'.repeat(40), evidence }) as ClaimResult
+      expect(gpu).toMatchObject({ claim: CLAIM, ok: false })
+      expect(gpu.detail).toMatch(/^\[transient\] NRAS answer could not be read: unrecognized NRAS response shape/)
+      expect(teeLevelFromVerify({ ok: true, claims: [
+        { claim: claimId(NODE_TEE_CAP_ID), ok: true, detail: `Antseed TEE seller image (sha256:${'ab'.repeat(32)})` },
+        { claim: claimId(SELLER_BOUND_CAP_ID), ok: true },
+        gpu,
+      ] })).toMatchObject({ level: TEE_LEVEL.NONE, inconclusive: true })
+    }
+  })
+
   it('valid GPU evidence that fails only because the provider quote with its nonce is missing leaves a NODE without upstream evidence', async () => {
     const pubkey = Buffer.from(randomBytes(32)).toString('base64')
     const signed = Buffer.from(noncePubkeySha256V1.gpuNonce(NONCE, { e2ePubkey: pubkey })).toString('hex')

@@ -69,7 +69,7 @@ export interface NrasOptions {
 
 /**
  * Build a NRAS-backed GpuVerifyFn. It submits the provider evidence and nonce to NRAS and
- * verifies the EAR. Network or service errors are marked transient (retryable). Anything else
+ * verifies the EAR. Network or service errors and an unreadable answer are marked transient (retryable). Anything else
  * (malformed evidence, bad signature, failed claim, nonce mismatch) fails closed as a real
  * verdict. jose is imported lazily (only here) so the seller half and CPU-only buyers never load it.
  */
@@ -101,8 +101,13 @@ export function makeNrasGpuVerify(opts: NrasOptions = {}): GpuVerifyFn {
       getKey = jose.createRemoteJWKSet(new URL(jwksUrl))
     }
 
-    const r = await verifyEar(response, nonce, getKey)
-    return { ok: r.ok, detail: r.reason }
+    try {
+      const r = await verifyEar(response, nonce, getKey)
+      return { ok: r.ok, detail: r.reason }
+    } catch (err) {
+      // It returns every verdict and throws only for an answer it can't read, which says nothing about the GPUs.
+      return { ok: false, transient: true, detail: `NRAS answer could not be read: ${msg(err)}` }
+    }
   }
 }
 
