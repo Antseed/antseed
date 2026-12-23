@@ -14,7 +14,7 @@ import { loadControlClient } from './lib/control.mjs';
 import { BUYER_KEY_ENV, isolatedEnv, parseEnvFile, resolveBuyerKey, resolveForkUrl, resolveLiveKeys, writeBuyerKey } from './lib/env.mjs';
 import { assertAttachOnlyPlatform, attachOnlyEnv, electronRootArgs, FFMPEG_INSTALL, playwrightFfmpeg, startTestbenchGateway } from './lib/desktop.mjs';
 import { inspectLock, isOwnedProcessAlive, killOwned, ownProcessEntry } from './lib/lock.mjs';
-import { scenarioFile, scenarioFiles, SCENARIOS_DIR } from './lib/scenarios.mjs';
+import { failpointPlanText, scenarioFile, scenarioFiles, SCENARIOS_DIR } from './lib/scenarios.mjs';
 import { cleanupStale, settleSlot } from './lib/stale.mjs';
 import { forgetAttachedDesktop, recordAttachedDesktop, stopAttachedDesktop, stopAttachedDesktops } from './lib/attached-desktop.mjs';
 import { lifecycleState, readJson, saveJson, shutdownProblems, validateManifest } from './lib/manifest.mjs';
@@ -75,6 +75,16 @@ async function retireOrphan(ctx, state) {
   return runningState(ctx.paths);
 }
 
+const slotTaken = (ctx) => new Error(`Testbench ${ctx.name} is running, starting or stopping, and --no-reuse only runs on a testbench this run starts; left it alone. Use a slot of its own (--slot NAME)`);
+
+/** The slot as a command finds it, after retireOrphan. With --no-reuse a held slot is refused instead, whoever holds it. */
+async function slotState(options, ctx) {
+  const state = await runningState(ctx.paths);
+  if (!options.noReuse) return retireOrphan(ctx, state);
+  if (state.lock.state === 'held') throw slotTaken(ctx);
+  return state;
+}
+
 /** From here on nobody drives the testbench: it stays up, under the idle budget. */
 async function releaseStarter(ctx) {
   await (await loadControlClient(ctx.paths.control)).releaseStarter(ownProcessEntry());
@@ -131,13 +141,16 @@ function warnSeedIgnored(options, manifest) {
   if (options.seedGiven && manifest.seed !== options.seed) say(`Ignoring --seed ${options.seed}: this testbench started with seed ${manifest.seed ?? 'unknown'}; run pnpm testbench down first to use another`);
 }
 
+/** Starts the slot's testbench, or reattaches to the one running there: `{ manifest, startedHere }`. */
 async function up(options, ctx, topologyOverride) {
   const { paths } = ctx;
   const target = options.chain ?? 'fork';
   const settled = await settleSlot({
-    state: await retireOrphan(ctx, await runningState(paths)),
+    state: await slotState(options, ctx),
     readState: () => runningState(paths),
     cleanup: async (manifest) => {
+      // The lock is read before the manifest: a supervisor that took the slot in between is alive, not stale.
+      if (options.noReuse && isOwnedProcessAlive(manifest?.supervisor)) throw slotTaken(ctx);
       for (const problem of await stopAttachedDesktops(paths.dir, { say })) say(`Warning: ${problem}`);
       return cleanupStale(paths, manifest);
     },
@@ -145,6 +158,7 @@ async function up(options, ctx, topologyOverride) {
   });
   const current = settled.state;
   if (settled.action === 'reattach') {
+    if (options.noReuse) throw slotTaken(ctx);
     if (options.chain && (current.manifest.target ?? 'fork') !== options.chain) {
       throw new Error(`Testbench ${ctx.name} is running on chain ${current.manifest.target ?? 'fork'}; run pnpm testbench down first or use --slot`);
     }
@@ -161,7 +175,7 @@ async function up(options, ctx, topologyOverride) {
     }
     say(`Testbench ${ctx.name} is already running; reattaching`);
     warnSeedIgnored(options, current.manifest);
-    return current.manifest;
+    return { manifest: current.manifest, startedHere: false };
   }
   if (settled.action === 'wait') {
     throw new Error(`Testbench ${ctx.name} is starting or stopping (${settled.reason ?? `pid ${current.lock.holder?.pid ?? 'unknown'}`}); wait for it (a start fails by itself after its --timeout, and stops once the command that started it is gone), or stop it now with pnpm testbench down --force`);
@@ -255,7 +269,7 @@ async function up(options, ctx, topologyOverride) {
         await down({}, ctx).catch(() => {});
         throw new Error(`Testbench buyer pays from ${manifest.buyer?.address}, not ${expectedBuyer} from ${BUYER_KEY_ENV}; stopped it`);
       }
-      return manifest;
+      return { manifest, startedHere: true };
     }
     if (child.exitCode !== null || (manifest?.startError && manifest.supervisor?.pid === child.pid)) {
       // The failed supervisor stops what it started and frees the slot; report once it has, so the next command can start.
@@ -369,7 +383,7 @@ async function prepareRun(options, ctx, report) {
   report.description = scenario.description;
   report.target = options.chain ?? scenario.targets[0];
   if (options.chain === 'mainnet' || (!options.chain && scenario.targets[0] === 'mainnet')) return { scenario, mainnet: await prepareMainnetRun(options, ctx, scenario) };
-  const before = await retireOrphan(ctx, await runningState(ctx.paths));
+  let before = await slotState(options, ctx);
   const target = chooseTarget(scenario, { requested: options.chain, running: before.running ? (before.manifest.target ?? 'fork') : null });
   const mode = chooseMode(scenario, { requested: options.mode, running: before.running ? (before.manifest.mode ?? 'sdk') : null });
   report.target = target;
@@ -388,8 +402,10 @@ async function prepareRun(options, ctx, report) {
   if (before.running) assertUpstreamReusable(before.manifest.upstream, upstream, `Testbench ${ctx.name}`);
   if (!before.running) {
     const upStarted = Date.now();
-    const manifest = await up({ ...options, chain: target, mode, scenario: scenario.name }, ctx);
-    return { scenario, target, mode, manifest, startedHere: true, upMs: Date.now() - upStarted };
+    const { manifest, startedHere } = await up({ ...options, chain: target, mode, scenario: scenario.name }, ctx);
+    if (startedHere) return { scenario, target, mode, manifest, startedHere, upMs: Date.now() - upStarted };
+    // Another command started one since the look above: it is reused like any running testbench, topology check included.
+    before = { ...before, running: true, manifest };
   }
   const source = await loadSourceConfig(resolveConfigSource({ explicit: options.config, worktree: ctx.worktree }));
   // Same overrides as `up`; a fork block the run does not pin is whatever the running testbench forked at.
@@ -442,6 +458,8 @@ async function runScenario(options, ctx) {
     prepared = await prepareRun(options, ctx, report);
   } catch (error) {
     Object.assign(report, { result: 'blocked', phase: 'up', error: error.message });
+    // For a sweep: whoever holds the slot now, it is not a testbench of this run.
+    if (options.noReuse && (await runningState(ctx.paths)).lock.state === 'held') report.slotTaken = true;
     await saveReport(report, reportDir);
     await saveHtmlReport(report, reportDir);
   }
@@ -490,6 +508,8 @@ async function runTestbenchScenario(options, ctx, { scenario, target, manifest, 
   await saveHtmlReport(report, reportDir);
   if (startedHere && !options.keep) {
     try {
+      const { lock } = await runningState(ctx.paths);
+      if (lock.state === 'held' && lock.holder.pid !== manifest.supervisor.pid) throw new Error('the testbench this run started is gone and another one holds its slot; left that one alone');
       await down({}, ctx);
     } catch (error) {
       say(`Teardown failed: ${error.message}`);
@@ -811,7 +831,7 @@ export async function listScenarios() {
 
 async function scenariosCommand(options) {
   const scenarios = await listScenarios();
-  if (options.json) { console.log(JSON.stringify(scenarios.map(({ run, topology, ...rest }) => rest), null, 2)); return; }
+  if (options.json) { console.log(JSON.stringify(scenarios.map(({ run, topology, failpointPlan, ...rest }) => rest), null, 2)); return; }
   const groups = [...new Set(scenarios.map((scenario) => scenario.group))].sort((a, b) => (a === null ? -1 : b === null ? 1 : a.localeCompare(b)));
   for (const group of groups) {
     console.log(group === null ? 'scenarios/' : `\nscenarios/${group}/`);
@@ -844,7 +864,7 @@ async function main() {
   await warnLegacyNames(ctx);
   switch (options.command) {
     case 'up': {
-      const manifest = await up(options, ctx);
+      const { manifest } = await up(options, ctx);
       await releaseStarter(ctx);
       say(`Ready: proxy ${manifest.proxyUrl}, rpc ${manifest.rpcUrl}`);
       console.log(`\n${envExports(manifest)}\n`);
@@ -858,6 +878,7 @@ async function main() {
     case 'logs': await logs(options, ctx); break;
     case 'list': await list(ctx); break;
     case 'scenarios': await scenariosCommand(options); break;
+    case 'plan': console.log(failpointPlanText(await scenarioModule(options.scenario), options.seed)); break;
     case 'report': await reportCommand(options, ctx); break;
     case 'share': await share(options, ctx); break;
     case 'mainnet': await mainnet(options, ctx); break;

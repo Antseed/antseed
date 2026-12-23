@@ -21,6 +21,7 @@ import {
   ZERO_METADATA_HASHES,
 } from './evm/signatures.js';
 import { debugLog, debugWarn } from '../utils/debug.js';
+import { hitFailpointSync } from '@antseed/buyer-core/failpoints';
 import { formatRpcErrorForLog } from './rpc-error-log.js';
 import { peerIdToAddress } from '../types/peer.js';
 import { ChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type EndedChannelNotice, type StoredChannel } from './channel-store.js';
@@ -1172,6 +1173,7 @@ export class SellerPaymentManager {
         // topUp() takes seconds, and every auth and request for this buyer
         // waits on the lock. Until it lands, serving uses the current ceiling.
         debugLog(`[SellerPayment] Top-up verified: channel=${channelId.slice(0, 18)}... ceiling ${currentReserveMax} → ${newMaxAmount}`);
+        hitFailpointSync('seller.top-up.after-verify');
         // A replay of the top-up being submitted right now adds nothing.
         if (newMaxAmount <= (this._topUpInFlight.get(channelId) ?? 0n)) return 'accepted';
         this._storePendingTopUp(channelId, {
@@ -1280,11 +1282,13 @@ export class SellerPaymentManager {
           return 'rejected';
         }
 
+        hitFailpointSync('seller.spending-auth.after-verify');
         // Update tracking
         this._acceptedCumulative.set(channelId, cumulativeAmount);
         this._retainAuth(channelId, cumulativeAmount, payload);
         this._notifyAcceptedUpdate(channelId, cumulativeAmount);
 
+        hitFailpointSync('seller.spending-auth.after-store');
         debugLog(`[SellerPayment] Budget updated: channel=${channelId.slice(0, 18)}... cumulative=${cumulativeAmount}`);
 
         // A deferred topUp may be accepted now that more is authorized.

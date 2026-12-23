@@ -211,4 +211,4 @@ When a change touches a feature no scenario covers, say so in the PR: the unit t
 - No scenario covers the gateway and its console, or the seller, network and `ants` CLI commands. Capture those transcripts by hand (see [Drive](#drive)).
 - Routing services and other routing beyond the buyer's own are not covered.
 - `pnpm testbench share` has run on a Linux server, but not through a real Tailscale route.
-- Network simulation and failpoints are not part of the testbench yet.
+- Network simulation is not part of the testbench yet. Crashes and delays at fail points in the payment path are (`e2e/testbench/README.md`, Fail points).

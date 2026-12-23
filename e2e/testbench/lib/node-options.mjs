@@ -88,12 +88,13 @@ export function cliSellerConfig({ id, providers, chain, bootstrapNodes, payments
 export const TESTBENCH_PEER_REFRESH_INTERVAL_MS = 60_000;
 
 /** config.json of `antseed buyer start`: the settings the in-process buyer gets, spelled as CLI config. */
-export function cliBuyerConfig({ proxyPort, routingPreferences, maxPricing, chain, bootstrapNodes, payments, peerRefreshIntervalMs = TESTBENCH_PEER_REFRESH_INTERVAL_MS, maxVideoDownloadBytes, maxVideoDownloads }) {
+export function cliBuyerConfig({ proxyPort, routingPreferences, maxPricing, requestTimeoutMs, chain, bootstrapNodes, payments, peerRefreshIntervalMs = TESTBENCH_PEER_REFRESH_INTERVAL_MS, maxVideoDownloadBytes, maxVideoDownloads }) {
   return {
     identity: { displayName: 'testbench-buyer' },
     buyer: {
       proxyPort, minPeerReputation: 0, routingPreferences, peerRefreshIntervalMs, autoSweep: false,
       ...(maxPricing ? { maxPricing } : {}),
+      ...(requestTimeoutMs ? { requestTimeoutMs } : {}),
       ...(maxVideoDownloadBytes !== undefined ? { maxVideoDownloadBytes } : {}),
       ...(maxVideoDownloads !== undefined ? { maxVideoDownloads } : {}),
     },
