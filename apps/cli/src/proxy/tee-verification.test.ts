@@ -601,6 +601,57 @@ test('a forced recheck replaces a pending check, keeps the rejection, and is sha
   service.close();
 });
 
+test('an older pass of another identity does not show again while a reconnect recheck has no verdict', async () => {
+  const config = (name: string): AttestedSellerConfig => ({ platform: 'dstack', configJson: JSON.stringify({ name }) });
+  const noVerdict: Record<string, () => Promise<VerifyOutcome>> = {
+    pending: () => new Promise(() => {}),
+    busy: async () => { assert.fail('a busy check does not run'); },
+    'timed out': async () => ({ ok: false, verified: false, transient: true, reason: 'verification timed out' }),
+    throwing: async () => { throw new Error('connection closed'); },
+  };
+  for (const [name, recheck] of Object.entries(noVerdict)) {
+    let now = 1_000;
+    const service = new TeeVerification(strict, () => now);
+    const read = () => service.snapshot([peer], { peerId: peer.peerId }).evidence[0];
+    const assertHidden = (when: string): void => {
+      assert.notEqual(read()?.sellerNodeVerified, true, `${name}: status ${when}`);
+      assert.equal(read()?.sellerConfig, undefined, `${name}: config ${when}`);
+      assert.equal(service.snapshot([peer]).evidence.some((entry) => entry.sellerNodeVerified), false, `${name}: list ${when}`);
+      assert.equal(service.teeProvenScope(peer), null, `${name}: scope ${when}`);
+      assert.equal(service.teeFailure(peer), null, `${name}: no verdict blocks nothing`);
+    };
+    await service.verifyForDisplay(peer, async () => ({ ...pass, sellerConfig: config('A') }));
+    now = 2_000;
+    await service.verify(peer, strict, async () => ({ ...pass, sellerConfig: config('B') }), false, 'team-a');
+    assert.deepEqual(read()?.sellerConfig, config('B'));
+
+    now = 3_000;
+    const finishers: Array<(outcome: VerifyOutcome) => void> = [];
+    const others = name !== 'busy' ? [] : Array.from({ length: 8 }, (_, index) => service.verify({ ...peer, peerId: String(index) }, strict,
+      () => new Promise<VerifyOutcome>((resolve) => finishers.push(resolve))));
+    await Promise.resolve();
+    const forced = service.verify(peer, strict, recheck, true, 'team-a');
+    assertHidden('during the recheck');
+    if (name !== 'pending') {
+      const outcome = await forced;
+      assert.deepEqual([outcome.ok, outcome.code], [false, name === 'busy' ? 'busy' : undefined]);
+      assertHidden('after the recheck');
+    }
+    finishers.forEach((finish) => finish(pass));
+    await Promise.all(others);
+
+    // The default identity's own proof still serves its own requests, without showing again.
+    assert.equal((await service.verify(peer, strict, async () => { assert.fail('its proof is in date'); })).ok, true);
+    assertHidden('after a request of the default identity');
+
+    now = 4_000;
+    await service.verifyForDisplay(peer, async () => ({ ...pass, sellerConfig: config('C') }));
+    assert.deepEqual([read()?.sellerNodeVerified, read()?.checkedAt, read()?.sellerConfig], [true, 4_000, config('C')], `${name}: a new pass shows`);
+    assert.equal(service.teeProvenScope(peer), 'seller-node');
+    service.close();
+  }
+});
+
 test('a rejection outlives retries that could not finish, until a check passes', async () => {
   const sellerConfig: AttestedSellerConfig = { platform: 'dstack', configJson: '{}' };
   const reject = async (): Promise<VerifyOutcome> => ({ ok: false, verified: false, sellerNodeVerified: false, reason: 'not an approved TEE seller build' });

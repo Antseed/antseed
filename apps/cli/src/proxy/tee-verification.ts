@@ -32,6 +32,8 @@ export class TeeVerification {
   })
   private closed = false
   private activeChecks = 0
+  /** Per seller, when the newest pass a forced recheck retired was checked: no pass up to then is shown again. */
+  private readonly retired = new Map<string, { fingerprint: string; checkedAt: number }>()
 
   constructor(readonly policy: VerifierPolicy | undefined, private readonly now = Date.now, private readonly random = Math.random) {}
 
@@ -48,6 +50,11 @@ export class TeeVerification {
   private cacheExpiry(entry: Entry, maxAgeMs: number): number {
     const age = entry.outcome?.sellerNodeVerified && !entry.outcome.transient ? maxAgeMs : TEE_MAX_AGE_MS
     return entry.expiresAt ?? entry.checkedAt + age
+  }
+
+  private isRetired(peerId: string, fingerprint: string, entry: Entry | undefined): boolean {
+    const retired = this.retired.get(peerId)
+    return entry?.outcome?.sellerNodeVerified === true && retired?.fingerprint === fingerprint && entry.checkedAt <= retired.checkedAt
   }
 
   private async verifyCached(
@@ -85,6 +92,9 @@ export class TeeVerification {
     // check, unless that one was forced too. A prior rejection stands until a check settles.
     if (force && previous && entry !== undefined && (!rejection || (pending && previous.meta?.forced !== true))) {
       cache.remove(previous)
+      if (chosen === TEE_VERIFIER_ID && settled && !rejection && !this.isRetired(peer.peerId, fingerprint, settled)) {
+        this.retired.set(peer.peerId, { fingerprint, checkedAt: settled.checkedAt })
+      }
       if (rejection) this.queries.setQueryData<Entry>(queryKey, entry)
       previous = cache.find<Entry>({ queryKey, exact: true })
       pending = false
@@ -97,7 +107,9 @@ export class TeeVerification {
         const verdict = settledEntry(other.state.data as Entry | undefined)
         return verdict !== undefined && isPass(verdict) !== isPass(settled) && verdict.checkedAt > settled.checkedAt
       })
-    const reusable = !overtaken || rejection?.rechecked === true
+    // A display check does not reuse a pass that is no longer shown; a request may, for its own identity.
+    const reusable = (!overtaken || rejection?.rechecked === true)
+      && !(requireSellerNode && this.isRetired(peer.peerId, fingerprint, entry))
     if (!pending && !force && reusable && entry?.outcome && !entry.outcome.transient && this.cacheExpiry(entry, maxAgeMs) > this.now()) return allow(entry.outcome)
     if (!pending && this.activeChecks >= 8) {
       return { ok: !policy.require, verified: false, transient: true, code: 'busy', reason: 'Verification busy; retry shortly' }
@@ -180,13 +192,15 @@ export class TeeVerification {
 
   /**
    * The newest settled verdict across buyer identities for the seller's current
-   * capabilities. A newer failure supersedes an earlier pass even after expiry.
+   * capabilities. A newer failure supersedes an earlier pass even after expiry,
+   * and so does a newer pass that a forced recheck retired.
    */
   private newestSettledCheck(peer: Peer): Entry | null {
+    const fingerprint = verifierSupportFingerprint(peer.capabilities)
     let newest: Entry | null = null
     for (const query of this.teeQueries(peer)) {
       const entry = settledEntry(query.state.data as Entry | undefined)
-      if (!entry?.outcome) continue
+      if (!entry?.outcome || this.isRetired(peer.peerId, fingerprint, entry)) continue
       if (!newest || entry.checkedAt > newest.checkedAt) newest = entry
     }
     return newest
@@ -203,6 +217,9 @@ export class TeeVerification {
     for (const query of this.queries.getQueryCache().getAll()) {
       if (fingerprints.get(String(query.queryKey[0])) !== query.queryKey[2]) this.queries.getQueryCache().remove(query)
     }
+    for (const [peerId, { fingerprint }] of this.retired) {
+      if (fingerprints.get(peerId) !== fingerprint) this.retired.delete(peerId)
+    }
   }
 
   snapshot(peers: readonly Peer[], options?: TeeSnapshotOptions): TeeSnapshot {
@@ -218,7 +235,8 @@ export class TeeVerification {
       const fingerprint = verifierSupportFingerprint(peer.capabilities)
       const query = this.queries.getQueryCache().find<Entry>({ queryKey: [peer.peerId, TEE_VERIFIER_ID, fingerprint], exact: true })
       const checking = query?.state.fetchStatus === 'fetching'
-      const entry: Entry | undefined = checking ? { checkedAt: Number(query?.meta?.checkedAt) } : query?.state.data
+      const cached = this.isRetired(peer.peerId, fingerprint, query?.state.data) ? undefined : query?.state.data
+      const entry: Entry | undefined = checking ? { checkedAt: Number(query?.meta?.checkedAt) } : cached
       // As in teeProvenScope, a newer verdict under any buyer identity supersedes this one.
       // An unfinished retry of a rejection counts from the rejection, not from the retry.
       const newest = checking ? null : this.newestSettledCheck(peer)
@@ -247,5 +265,6 @@ export class TeeVerification {
   close(): void {
     this.closed = true
     this.queries.clear()
+    this.retired.clear()
   }
 }
