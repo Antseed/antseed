@@ -523,6 +523,20 @@ async function sharedPayoutTeeScenario(world: World): Promise<void> {
   assert.deepEqual((await teeEvents(world, TEE_SUBMITTED)).map((event) => [event.args['reporter'], event.args['reports']]),
     [[first.wallet.address, 1n], [other.wallet.address, 2n]])
 
+  // A seller whose owner has that payout address is the operator's own: no key of it reports on the seller, also past the CLI.
+  const own = sellers[1]!
+  await owned(world, 'auditorRegistry', 'setAuditorPayout', own.wallet.address, first.wallet.address)
+  assert.match(await reportTee(world, sibling, own.agentId, 'full'), /owned by this auditor, its payout address or another key with that payout address/)
+  await assert.rejects(
+    tee.simulateAttestation(siblingWallet.address, {
+      expectedEpoch: epoch, expectedRound: await tee.currentRound(own.agentId), agentId: own.agentId, expectedOwner: own.wallet.address,
+      level: TEE_LEVEL.FULL_STACK, imageDigest: IMAGE_DIGEST, evidenceHash: keccak256(toUtf8Bytes('own seller')),
+    }),
+    (error: unknown) => tee.errorName(error) === 'SelfAudit',
+  )
+  assert.equal((await teeEvents(world, TEE_SUBMITTED)).length, 2, 'nothing was sent')
+  await reportTee(world, other, own.agentId, 'full')
+
   // An auditor without the role checks nobody: `tee attest --all`, as watch runs it, needs no running buyer then.
   await send((contracts.auditorRegistry).getFunction('setAuditorRoles')(other.wallet.address, AUDITOR_ROLE.KBF), provider)
   const sweep = runCli(world, other, ['tee', 'attest', '--all'])

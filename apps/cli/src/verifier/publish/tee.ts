@@ -1,5 +1,6 @@
 import { ZeroHash, getAddress, type AbstractSigner } from 'ethers'
 import { AUDITOR_ROLE, TEE_LEVEL, type TeeLevelValue, type VerificationV2Suite } from '@antseed/node/payments'
+import { isOwnAgent } from '../own-agents.js'
 import { outcome, revertReason, type PublishOutcome } from './outcome.js'
 
 /**
@@ -38,9 +39,23 @@ const WALLET_CODE = /^0x(?:ef0100[0-9a-f]{40})?$/i
 const BYTES32 = /^0x[0-9a-f]{64}$/
 
 /**
+ * Why the contract would refuse the auditor's report on `agentId` as its own (`SelfAudit`), or null: one of `owners`, the
+ * agent's owner now and the one the report is bound to, is its operator's (`isOwnAgent`). A failed read throws.
+ */
+export async function ownAgentRefusal(
+  suite: Pick<VerificationV2Suite, 'auditorRegistry'>, epoch: bigint, agentId: bigint, owners: readonly string[], auditor: string, payout: string,
+): Promise<string | null> {
+  const operators = await Promise.all([...new Set(owners.map((owner) => getAddress(owner)))]
+    .map(async (owner) => ({ owner, payout: getAddress(await suite.auditorRegistry.payoutOfAt(owner, epoch)) })))
+  return operators.some((operator) => isOwnAgent(operator, auditor, payout))
+    ? `agent ${agentId} is owned by this auditor, its payout address or another key with that payout address`
+    : null
+}
+
+/**
  * Publishes one TEE attestation report (`submitTeeAttestation`). The epoch, the agent's round and its owner are
  * compare-and-set guards on chain, read right before sending. Skipped when: the module is not configured; this auditor
- * lacks the TEE role; the agent is owned by the auditor or its payout; this payout already reported the same kind
+ * lacks the TEE role; the agent is the auditor's own (`ownAgentRefusal`); this payout already reported the same kind
  * (attest or revoke) in the round; or the verdict is NONE for an agent with no unexpired attestation (a seller that
  * never claimed a TEE is not audited: a NONE only revokes). An invalid result is refused, such as a level above NONE
  * without an image digest, or a NONE with one. An inconclusive
@@ -128,9 +143,8 @@ export async function submitTeeAttestation(input: {
     return { level, ...outcome('refused', `the result was observed in round ${observed.round}; agent ${agentId} is in round ${state.round} now, so check it again`) }
   }
   if (!state.canAct) return { level, ...outcome('skipped', `${self} does not hold the TEE attestation role in epoch ${state.epoch}`) }
-  if ([state.owner, state.currentOwner].some((owner) => owner === self || owner === state.payout)) {
-    return { level, ...outcome('skipped', `agent ${agentId} is owned by this auditor or its payout`) }
-  }
+  const own = await ownAgentRefusal(suite, state.epoch, agentId, [state.currentOwner, state.owner], self, state.payout)
+  if (own) return { level, ...outcome('skipped', own) }
   if (!revoke && !WALLET_CODE.test(await suite.provider.getCode(state.owner))) {
     return { level, ...outcome('refused', `agent ${agentId} is owned by a contract (${state.owner}); only sellers that use their own wallet can be attested for now`) }
   }

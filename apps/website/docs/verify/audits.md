@@ -301,7 +301,7 @@ Submitting needs an **approved auditor address**: one with the KBF role on `Ants
 
 - By default this is the data-dir identity (`antseed buyer status` shows it). To sign with a keystore instead, set `verifier.keystore`.
 - It needs a little ETH on Base for the transactions.
-- It can't audit sellers that it or its payout address owns.
+- It can't audit sellers owned by it, by its payout address or by another address with the same payout address.
 - Rewards go to the auditor address unless the auditor registry's owner sets another payout address for it (`setAuditorPayout`). Ask the owner to set one. The change applies from the next epoch, or at once if set before your first role. The CLI has no command for it; see [Auditors and payouts](/docs/model-verification#auditors-and-payouts).
 
 ### Adding and removing auditors
@@ -379,7 +379,7 @@ If the seller moved its agent to another wallet, add `--agent <id>` to that comm
 
 For now, only sellers that sell directly with their own wallet can be attested, not those behind a seller contract. This can change once there is a design for attestations per peer.
 
-You can't report on a seller that you or your payout address owns, and TEE reports earn no credits. What an attestation does to points is in [Model verification](/docs/model-verification#tee-attestations).
+You can't report on a seller owned by you, by your payout address or by another address with the same payout address, neither to attest nor to revoke, and `tee attest` doesn't check it. With exactly two operators, a revocation can lack a second reporter when the seller later becomes one operator's own; the attestation then ends when the contract owner clears it (`clearAttestation`) or when it expires, at the latest after two epochs by default. TEE reports earn no credits. What an attestation does to points is in [Model verification](/docs/model-verification#tee-attestations).
 
 ## Keeping a verifier running
 

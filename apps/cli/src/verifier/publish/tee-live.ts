@@ -1,18 +1,18 @@
 import { request } from 'node:http'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { Contract, getAddress, isError, type AbstractSigner } from 'ethers'
+import { Contract, getAddress, type AbstractSigner } from 'ethers'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import { teeLevelFromVerify } from '@antseed/antseed-verifier/tee-level'
 import type { PeerInfo } from '@antseed/node'
-import { AUDITOR_ROLE, TEE_LEVEL, type VerificationV2Suite } from '@antseed/node/payments'
+import { AUDITOR_ROLE, TEE_LEVEL, contractRevert, type VerificationV2Suite } from '@antseed/node/payments'
 import { TEE_VERIFIER_ID, teeControlFileName, type TeeClaim, type TeeEvidence, type TeeSnapshot } from '@antseed/node/tee-status'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { TEE_CHECK_LIMIT_MS } from '../../proxy/tee-control.js'
 import { loadBuyerProxySnapshot, type BuyerProxySnapshot } from '../model-run.js'
 import { peerComparisonKey } from '../utils.js'
 import { outcome, type PublishOutcome } from './outcome.js'
-import { submitTeeAttestation, type TeeLevelVerdictLike } from './tee.js'
+import { ownAgentRefusal, submitTeeAttestation, type TeeLevelVerdictLike } from './tee.js'
 
 /**
  * `verifier tee attest`: TEE attestations from the running buyer's own check of one seller (`--peer`) or of every seller
@@ -189,7 +189,7 @@ async function resolveSellerAgent(
   try {
     owner = getAddress(await suite.agentOwner(resolved))
   } catch (error) {
-    if (!isError(error, 'CALL_EXCEPTION')) throw error
+    if (!contractRevert(error)) throw error
     return { refused: `could not verify owner of agent ${resolved} for ${peer.peerId}: ${(error as Error).message}` }
   }
   if (owner !== sellerAddress) {
@@ -248,7 +248,17 @@ export async function attestTeeFromProxy(input: {
   const revokeOnly = input.agentId !== undefined
     && ('refused' in resolved || resolved.agentId !== input.agentId)
     && await holdsMovedAttestation(input.suite, tee, input.agentId, sellerAddress, epoch)
-  if (revokeOnly) return checkAndReport({ ...input, tee, snapshot, peer, agentId: input.agentId!, owner: sellerAddress, epoch, revokeOnly })
+  /** The contract refuses a report on the operator's own seller, so it is not checked either. */
+  const ownRefusal = async (agentId: bigint, owners: readonly string[]) => {
+    const self = getAddress(await input.signer.getAddress())
+    return ownAgentRefusal(input.suite, epoch, agentId, owners, self, await input.suite.auditorRegistry.payoutOfAt(self, epoch))
+  }
+  if (revokeOnly) {
+    const agentId = input.agentId!
+    const own = await ownRefusal(agentId, [sellerAddress, await input.suite.agentOwner(agentId)])
+    if (own) return { ...outcome('skipped', own), agentId }
+    return checkAndReport({ ...input, tee, snapshot, peer, agentId, owner: sellerAddress, epoch, revokeOnly })
+  }
   if ('refused' in resolved) return outcome('refused', resolved.refused)
   const known = typeof peer.onChainAgentId === 'number' && Number.isSafeInteger(peer.onChainAgentId) && peer.onChainAgentId > 0
     ? BigInt(peer.onChainAgentId)
@@ -259,6 +269,8 @@ export async function attestTeeFromProxy(input: {
   if (input.agentId !== undefined && input.agentId !== resolved.agentId) {
     return outcome('refused', `${peer.peerId} is agent ${resolved.agentId}, not agent ${input.agentId}`)
   }
+  const own = await ownRefusal(resolved.agentId, [resolved.owner])
+  if (own) return { ...outcome('skipped', own), agentId: resolved.agentId }
   if (input.unlessReportedBy !== undefined && await tee.hasReported(resolved.agentId, false, input.unlessReportedBy)) {
     return { ...outcome('already', `this payout already attested agent ${resolved.agentId} in this round`), agentId: resolved.agentId }
   }
@@ -310,8 +322,9 @@ async function checkAndReport(input: {
 /**
  * The whole `--all` flow: every seller the running buyer knows that advertises a TEE, one at a time. Asks the buyer for
  * nothing unless this auditor holds the TEE role in the current epoch, and checks no seller this payout already attested
- * in the agent's current round. A seller with no on-chain agent of its own, or behind a seller contract, is skipped; one
- * whose chain reads, check or report fail is refused, and the sellers after it are still checked.
+ * in the agent's current round. The auditor's own operator's sellers (`ownAgentRefusal`), those with no on-chain agent of
+ * their own and those behind a seller contract are skipped; one whose chain reads, check or report fail is refused, and
+ * the sellers after it are still checked.
  */
 export async function attestTeeSellers(input: {
   suite: VerificationV2Suite

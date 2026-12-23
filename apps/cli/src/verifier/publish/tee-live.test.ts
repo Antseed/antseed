@@ -13,6 +13,7 @@ import { TEE_LEVEL, type VerificationV2Suite } from '@antseed/node/payments'
 import { teeControlFileName, type TeeEvidence } from '@antseed/node/tee-status'
 import { TEE_CHECK_LIMIT_MS, TeeControl } from '../../proxy/tee-control.js'
 import { TeeVerification } from '../../proxy/tee-verification.js'
+import { NODE_ERROR, UNKNOWN_AGENT } from '../own-agents.test-support.js'
 import { submitTeeAttestation } from './tee.js'
 import { attestTeeFromProxy, attestTeeSellers, type TeeCheckRecordV1 } from './tee-live.js'
 
@@ -46,6 +47,10 @@ function fakeSuite(options: {
   attested?: string
   validUntilEpoch?: bigint
   payout?: string
+  /** The payout address of any other address that has one. */
+  payouts?: Record<string, string>
+  /** Why an agent's owner cannot be read. */
+  ownerErrors?: Record<string, Error>
   /** The payout address each `hasReported` asked about. */
   askedPayouts?: string[]
   kbfPools?: string
@@ -72,11 +77,13 @@ function fakeSuite(options: {
   const suite = {
     provider,
     agentOwner: async (agentId: bigint) => {
+      const failure = options.ownerErrors?.[agentId.toString()]
+      if (failure) throw failure
       const owner = ownerByAgent.get(agentId.toString())
       if (!owner) throw new Error(`unknown agent ${agentId}`)
       return owner
     },
-    auditorRegistry: { payoutOfAt: async () => options.payout ?? SELF, canActAt: async () => options.canAct ?? true },
+    auditorRegistry: { payoutOfAt: async (address: string) => options.payouts?.[address] ?? (address === SELF ? options.payout ?? SELF : address), canActAt: async () => options.canAct ?? true },
     registry: { sellerPools: async () => POOLS },
     // KBF V2's own setting, which can name other pools than the ones settlements use.
     kbf: { sellerPools: async () => options.kbfPools ?? POOLS },
@@ -535,6 +542,62 @@ test('a sweep finds the agent on chain when the buyer does not know it, and a fa
   const throttled = { ...suite, registry: { sellerPools: async () => { throw new Error('429 Too Many Requests') } } } as unknown as VerificationV2Suite
   const { sellers } = await sweep(throttled)
   assert.deepEqual(sellers.map((seller) => [seller.status, seller.reason]), [['refused', 'failed: 429 Too Many Requests']])
+})
+
+test('a seller of the auditor\'s own operator is never checked: --peer and --all skip it, and the sweep goes on', async (t) => {
+  const payout = getAddress('0x' + '6'.repeat(40))
+  const proxy = await fakeProxy(t, () => snapshotOf(passing()))
+  const evidenceDir = join(proxy.dataDir, 'evidence')
+  const base = await proxy.loadSnapshot()
+  const attest = (chain: Parameters<typeof fakeSuite>[0]) => attestTeeFromProxy({
+    suite: fakeSuite(chain).suite, signer, dataDir: proxy.dataDir, evidenceDir, peerId: PEER, agentId: 7n, loadSnapshot: proxy.loadSnapshot,
+  })
+  const newOwner = getAddress(`0x${OTHER_PEER}`)
+  const moved = { ownerByAgent: { '7': newOwner }, attested: PEER_ADDRESS, payout }
+  for (const chain of [
+    { payout: PEER_ADDRESS },
+    { payout, payouts: { [PEER_ADDRESS]: payout } },
+    // Only a revocation is left for a moved agent: its previous owner or its new one is the operator's.
+    { ...moved, payouts: { [PEER_ADDRESS]: payout } },
+    { ...moved, payouts: { [newOwner]: payout } },
+  ]) {
+    const result = await attest(chain)
+    assert.equal(result.status, 'skipped', result.reason)
+    assert.match(result.reason, /agent 7 is owned by this auditor, its payout address or another key with that payout address/)
+  }
+  const { suite, calls } = fakeSuite({ ...twoAgents, payout, payouts: { [PEER_ADDRESS]: payout } })
+  const other = { ...base, peers: [teeSeller(PEER, 7), teeSeller(OTHER_PEER, 8)] }
+  const { sellers } = await attestTeeSellers({
+    suite, signer, dataDir: proxy.dataDir, evidenceDir, loadSnapshot: async () => other,
+    post: async (_url, _token, body) => {
+      assert.equal((body as { peerId: string }).peerId, OTHER_PEER)
+      const answer = snapshotOf(passing())
+      return { ...answer, body: { ...answer.body, evidence: answer.body.evidence.map((entry) => ({ ...entry, peerId: OTHER_PEER })) } }
+    },
+  })
+  assert.deepEqual(sellers.map((seller) => seller.status), ['skipped', 'sent'])
+  assert.equal(calls.sent.length, 1)
+  assert.equal(proxy.requests.length, 0)
+})
+
+test('an owner read the node fails is an error before any check, never a seller without an agent; an unknown agent is refused', async (t) => {
+  const proxy = await fakeProxy(t, () => snapshotOf(passing()))
+  const evidenceDir = join(proxy.dataDir, 'evidence')
+  const base = await proxy.loadSnapshot()
+  const attest = (failure: Error) => attestTeeFromProxy({
+    suite: fakeSuite({ ownerErrors: { '7': failure } }).suite, signer, dataDir: proxy.dataDir, evidenceDir, peerId: PEER, loadSnapshot: proxy.loadSnapshot,
+  })
+  await assert.rejects(attest(NODE_ERROR), /missing revert data/)
+  const unknown = await attest(UNKNOWN_AGENT)
+  assert.equal(unknown.status, 'refused')
+  assert.match(unknown.reason, /could not verify owner of agent 7/)
+  const { sellers } = await attestTeeSellers({
+    suite: fakeSuite({ ownerErrors: { '7': NODE_ERROR } }).suite, signer, dataDir: proxy.dataDir, evidenceDir,
+    loadSnapshot: async () => ({ ...base, peers: [teeSeller(PEER, 7)] }),
+  })
+  assert.deepEqual(sellers.map((seller) => seller.status), ['refused'], 'not a quiet skip')
+  assert.match(sellers[0]!.reason, /^failed: missing revert data/)
+  assert.equal(proxy.requests.length, 0)
 })
 
 test('a sweep asks the buyer nothing without the role or the module, or for a seller this payout already attested', async (t) => {

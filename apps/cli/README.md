@@ -859,8 +859,8 @@ antseed verifier tee status --agent <id>                 # settings, and an agen
 check is saved in `<evidenceDir>/tee`, and its hash goes on-chain with the report. A check
 that could not judge the seller reports nothing. `--all` skips sellers your payout address
 already attested in the current round, and `verifier watch` runs it at the end of every tick
-that submits when the contract is configured. You can't report on a seller that you or your
-payout address owns.
+that submits when the contract is configured. You can't report on a seller owned by you, by your
+payout address or by another key with that payout address; `tee attest` doesn't check such a seller.
 
 `tee submit` takes a JSON file with these fields:
 

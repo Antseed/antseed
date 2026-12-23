@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { ZeroHash, getAddress, type AbstractSigner } from 'ethers'
 import { TEE_LEVEL, type VerificationV2Suite } from '@antseed/node/payments'
+import { NODE_ERROR } from '../own-agents.test-support.js'
 import { submitTeeAttestation, type TeeLevelVerdictLike } from './tee.js'
 
 const SELF = getAddress('0x' + '1'.repeat(40))
@@ -10,15 +11,15 @@ const EVIDENCE = '0x' + 'ee'.repeat(32)
 const DIGEST = '0x' + 'ab'.repeat(32)
 
 /** A TEE contract whose agents hold an unexpired attestation of `attested`; it counts what is simulated and sent. */
-function fakeSuite(options: { attested?: string; attestedLevel?: number; validUntilEpoch?: bigint; canAct?: boolean; reported?: boolean; payout?: string; getCode?: (address: string) => Promise<string>; round?: () => bigint } = {}) {
+function fakeSuite(options: { attested?: string; attestedLevel?: number; validUntilEpoch?: bigint; canAct?: boolean; reported?: boolean; payout?: string; payoutOf?: (address: string, epoch: bigint) => string | undefined; epoch?: bigint; agentOwner?: () => Promise<string>; getCode?: (address: string) => Promise<string>; round?: () => bigint } = {}) {
   const asked: string[] = []
   const calls: { simulated: number; sent: number; owner?: string } = { simulated: 0, sent: 0 }
   const suite = {
     provider: { getCode: options.getCode ?? (async () => '0x') },
-    agentOwner: async () => OWNER,
-    auditorRegistry: { payoutOfAt: async () => options.payout ?? SELF, canActAt: async () => options.canAct ?? true },
+    agentOwner: options.agentOwner ?? (async () => OWNER),
+    auditorRegistry: { payoutOfAt: async (address: string, epoch: bigint) => options.payoutOf?.(address, epoch) ?? (address === SELF ? options.payout ?? SELF : address), canActAt: async () => options.canAct ?? true },
     tee: {
-      currentEpoch: async () => 9n,
+      currentEpoch: async () => options.epoch ?? 9n,
       currentRound: async () => options.round?.() ?? 2n,
       latestAttestation: async () => ({
         owner: options.attested ?? OWNER, level: options.attestedLevel ?? TEE_LEVEL.NODE, auditedEpoch: 8n, validUntilEpoch: options.validUntilEpoch ?? 10n,
@@ -175,7 +176,7 @@ test('nothing is sent without the module, the role, an attestation to revoke, or
   for (const [options, verdict, status, why] of [
     [{ canAct: false }, node, 'skipped', /does not hold the TEE attestation role in epoch 9/],
     [{ validUntilEpoch: 9n }, revocation, 'skipped', /no unexpired attestation to revoke/],
-    [{ attested: SELF }, { ...revocation, owner: SELF }, 'skipped', /owned by this auditor or its payout/],
+    [{ attested: SELF }, { ...revocation, owner: SELF }, 'skipped', /owned by this auditor, its payout address or another key/],
     [{ reported: true }, node, 'already', /already reported agent 7 in round 2/],
   ] as const) {
     const { suite, calls } = fakeSuite(options)
@@ -183,6 +184,47 @@ test('nothing is sent without the module, the role, an attestation to revoke, or
     assert.equal(result.status, status, result.reason)
     assert.match(result.reason, why)
     assert.equal(calls.simulated, 0)
+  }
+})
+
+test('a seller of another key with the auditor\'s payout address is its own: neither a level nor a revocation is sent', async () => {
+  const PAYOUT = getAddress('0x' + '6'.repeat(40))
+  const STRANGER = getAddress('0x' + '5'.repeat(40))
+  const node: Result = { level: TEE_LEVEL.NODE, imageDigest: DIGEST, reason: 'node attested', inconclusive: false }
+  const samePayout = (owner: string) => (address: string) => ([SELF, owner].includes(address) ? PAYOUT : undefined)
+  for (const [options, verdict] of [
+    [{ payoutOf: samePayout(OWNER) }, node],
+    [{ payoutOf: samePayout(OWNER) }, revocation],
+    // The attestation's owner is the operator's and the agent's owner is not, and the other way round.
+    [{ payoutOf: samePayout(STRANGER), attested: STRANGER }, { ...revocation, owner: STRANGER }],
+    [{ payoutOf: samePayout(OWNER), attested: STRANGER }, { ...revocation, owner: STRANGER }],
+  ] as const) {
+    const { suite, calls } = fakeSuite(options)
+    const result = await submit(suite, verdict)
+    assert.equal(result.status, 'skipped', result.reason)
+    assert.match(result.reason, /agent 7 is owned by this auditor, its payout address or another key with that payout address/)
+    assert.deepEqual(calls, { simulated: 0, sent: 0 })
+  }
+
+  // A payout address set in epoch 9 counts from epoch 10.
+  const payoutOf = (address: string, epoch: bigint) => (epoch >= 10n && [SELF, OWNER].includes(address) ? PAYOUT : undefined)
+  for (const verdict of [node, revocation]) {
+    assert.equal((await submit(fakeSuite({ payoutOf, validUntilEpoch: 11n }).suite, verdict)).status, 'sent')
+    assert.equal((await submit(fakeSuite({ payoutOf, validUntilEpoch: 11n, epoch: 10n }).suite, { ...verdict, epoch: '10' })).status, 'skipped')
+  }
+})
+
+test('an owner or its payout address that cannot be read is an error, never another operator\'s seller', async () => {
+  const node: Result = { level: TEE_LEVEL.NODE, imageDigest: DIGEST, reason: 'node attested', inconclusive: false }
+  for (const verdict of [node, revocation]) {
+    for (const options of [
+      { agentOwner: async () => { throw NODE_ERROR } },
+      { payoutOf: (address: string) => { if (address === OWNER) throw NODE_ERROR; return undefined } },
+    ]) {
+      const { suite, calls } = fakeSuite(options)
+      await assert.rejects(submit(suite, verdict), /missing revert data/)
+      assert.deepEqual(calls, { simulated: 0, sent: 0 })
+    }
   }
 })
 
