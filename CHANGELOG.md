@@ -10,7 +10,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Gateway console sign-up: a sign-up started from an invite link can only finish with that invite. Once the link is used, replaced or cancelled, a sign-up already under way from it is refused and adds no sign-in method. Single sign-on uses up its sign-up ticket in the same step that activates the member. A member an admin enabled before upgrading to CLI 0.1.287 now counts as joined (a new migration), so they can be enabled again instead of being treated as an invitee.
 - CLI buyer: an image generation or edit (`/v1/images/*`) is no longer abandoned by the adaptive attempt timeout when another seller is available. It waits for the normal request timeout, as video generation already did, so a slow image is not generated a second time by the next seller while the first seller still pays its upstream for it.
-- Model registry (`@antseed/node`, CLI, gateway, desktop): 284 more public models (for example `kimi-k3.1-pro` and `glm-5.3`) are listed, so opt-in telemetry names them instead of `custom_or_unknown`. The gateway console shows tags for 193 of them; the public catalogs give nothing to tag the other 91 with.
+- Model registry (`@antseed/node`, CLI, gateway, desktop): 281 more public models (for example `kimi-k3.1-pro` and `glm-5.3`) are listed, so opt-in telemetry names them instead of `custom_or_unknown`. The gateway console shows tags for 190 of them; the public catalogs give nothing to tag the other 91 with.
 
 ## 2026-12-23 — CLI 0.1.287, Node 0.2.209, Desktop 0.2.118
 

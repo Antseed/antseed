@@ -84,8 +84,7 @@ function isCanonicalOpenRouterModel(model) {
     && !model.id.startsWith('~')
     && !model.id.includes(':')
     // A router picks a model for each request; it is not one.
-    && model.architecture?.tokenizer !== 'Router'
-    && !GENERIC_IDS.has(preferredOpenRouterId(model.id));
+    && model.architecture?.tokenizer !== 'Router';
 }
 
 /** Venice ids of models OpenRouter lists under a name the canonical key does not match. */
@@ -99,11 +98,11 @@ const OPENROUTER_ID_BY_VENICE_ID = {
 };
 
 /** Names so generic that a seller's own service could match them and be reported as the public model. */
-const GENERIC_IDS = new Set(['extract', 'summarize']);
+const GENERIC_IDS = new Set(['extract', 'glimpse', 'pareto', 'step-5', 'summarize']);
 
 function mergeModel(byCanonicalKey, id, source, sourceId, tags) {
   const key = canonicalModelKey(id);
-  if (!key) return;
+  if (!key || GENERIC_IDS.has(id)) return;
   const entry = byCanonicalKey.get(key) ?? { id, tags: new Set(), sources: {} };
   for (const tag of tags) entry.tags.add(tag);
   const sourceIds = entry.sources[source] ?? new Set();
@@ -112,11 +111,8 @@ function mergeModel(byCanonicalKey, id, source, sourceId, tags) {
   byCanonicalKey.set(key, entry);
 }
 
-async function main() {
-  const [openRouter, venice] = await Promise.all([
-    fetchCatalog(OPENROUTER_URL),
-    fetchCatalog(VENICE_URL),
-  ]);
+/** The registry's `models`, from the rows of both catalogs. */
+export function buildModels(openRouter, venice) {
   const byCanonicalKey = new Map();
 
   // Prefer OpenRouter's unqualified slug as the registry key when both
@@ -153,6 +149,15 @@ async function main() {
       sources,
     };
   }
+  return models;
+}
+
+async function main() {
+  const [openRouter, venice] = await Promise.all([
+    fetchCatalog(OPENROUTER_URL),
+    fetchCatalog(VENICE_URL),
+  ]);
+  const models = buildModels(openRouter, venice);
 
   const registry = {
     version: 2,
@@ -182,4 +187,4 @@ async function main() {
   console.log(`Updated ${fileURLToPath(OUTPUT_URL)} with ${Object.keys(models).length} models (${taggedCount} tagged).`);
 }
 
-await main();
+if (import.meta.main) await main();

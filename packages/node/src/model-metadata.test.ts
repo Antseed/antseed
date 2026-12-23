@@ -30,7 +30,7 @@ test('a model the catalogs name differently has one registry id', () => {
 });
 
 test('generic names and model routers are not registered as public models', () => {
-  for (const id of ['extract', 'summarize', 'switchyard', 'jev-router']) assert.equal(registeredModelIdFor(id), null);
+  for (const id of ['extract', 'glimpse', 'pareto', 'pipeline/step-5', 'step-5', 'summarize', 'switchyard', 'jev-router']) assert.equal(registeredModelIdFor(id), null);
 });
 
 test('available tags are deduplicated, sorted, and limited to supported UI capabilities', () => {

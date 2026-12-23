@@ -2124,17 +2124,6 @@
         ]
       }
     },
-    "glimpse": {
-      "tags": [
-        "Reasoning",
-        "Vision"
-      ],
-      "sources": {
-        "openrouter": [
-          "elorian/glimpse"
-        ]
-      }
-    },
     "glm-4.5": {
       "tags": [
         "Reasoning"
@@ -6246,16 +6235,6 @@
         ]
       }
     },
-    "pareto": {
-      "tags": [
-        "Vision"
-      ],
-      "sources": {
-        "venice": [
-          "pareto"
-        ]
-      }
-    },
     "particle-1": {
       "tags": [
         "Reasoning",
@@ -7947,17 +7926,6 @@
       "sources": {
         "openrouter": [
           "stepfun/step-3.7-flash"
-        ]
-      }
-    },
-    "step-5": {
-      "tags": [
-        "Reasoning",
-        "Vision"
-      ],
-      "sources": {
-        "openrouter": [
-          "stepfun/step-5"
         ]
       }
     },
