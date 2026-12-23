@@ -143,6 +143,71 @@ describe('payment around a provider slot', () => {
     expect(release).toHaveBeenCalledOnce();
   });
 
+  it('waits out a top-up that starts late, with the signature parked behind it, before it asks for a slot', async () => {
+    const queue = makeQueue();
+    const seller = makeSeller(queue.acquireSlot);
+    Object.assign(seller.channel, { spent: 1_000_000n, accepted: 1_000_000n, reserveMax: 1_000_000n });
+    let topUpLands!: () => void;
+    let pending = true;
+    Object.assign(seller.spm, {
+      isTopUpPendingFor: () => pending,
+      waitForTopUp: vi.fn(() => new Promise<boolean>((resolve) => { topUpLands = () => { pending = false; seller.channel.reserveMax = 2_000_000n; resolve(true); }; })),
+    });
+    const sent = seller.send();
+    await vi.waitFor(() => expect(topUpLands).toBeDefined());
+    expect(queue.acquireSlot).not.toHaveBeenCalled();
+    topUpLands();
+    await vi.waitFor(() => expect(queue.acquireSlot).toHaveBeenCalledOnce());
+    queue.grant();
+    await sent;
+    expect(seller.answers()[0]!.status).toBe(200);
+    expect(seller.spm.closeSessionWhenIdle).not.toHaveBeenCalled();
+  });
+
+  it('runs and counts nothing for a buyer that left during its stake lookup or the check of its deposits', async () => {
+    const freeTier = new SellerFreeTierLimiter({ maxRequestsPerAddress: 1 });
+    let standing!: () => void;
+    vi.spyOn(freeTier, 'resolveStanding').mockImplementation(() => new Promise((resolve) => { standing = () => resolve(null); }));
+    const consume = vi.spyOn(freeTier, 'consume');
+    // As a provider that queues: a buyer that left gets no slot.
+    const acquireSlot: Provider['acquireSlot'] = async (_req, options) => (options?.signal?.aborted ? { refused: 'cancelled' } : { slot: slot(() => {}) });
+    const free = makeSeller(acquireSlot, { price: 0, freeTier });
+    const lookedUp = free.send();
+    await vi.waitFor(() => expect(standing).toBeDefined());
+    free.mux.abortRequests();
+    standing();
+    await lookedUp;
+    expect(consume).not.toHaveBeenCalled();
+    expect(free.provider.handleRequest).not.toHaveBeenCalled();
+
+    const video = makeSeller(acquireSlot, { video: true });
+    let funded!: () => void;
+    video.spm.fundOneOffCreate = () => new Promise((resolve) => { funded = () => resolve(true); });
+    const created = video.send('video-1');
+    await vi.waitFor(() => expect(funded).toBeDefined());
+    video.mux.abortRequests();
+    funded();
+    await created;
+    expect(video.provider.handleRequest).not.toHaveBeenCalled();
+    expect(video.spm.closeOneOffChannel).toHaveBeenCalledOnce();
+  });
+
+  it('frees the slot and bills nothing for an answer that comes after the seller stopped', async () => {
+    const queue = makeQueue();
+    const seller = makeSeller(queue.acquireSlot);
+    vi.mocked(seller.provider.handleRequest).mockImplementation(async (req) => {
+      seller.channel.stopped = true;
+      return { requestId: req.requestId, statusCode: 200, headers: {}, body: Buffer.from(JSON.stringify({ choices: [], usage: { prompt_tokens: 5, completion_tokens: 5 } })) };
+    });
+    const sent = seller.send();
+    await vi.waitFor(() => expect(queue.acquireSlot).toHaveBeenCalledOnce());
+    queue.grant();
+    await sent;
+    expect(seller.spm.recordSpend).not.toHaveBeenCalled();
+    expect(queue.release).toHaveBeenCalledOnce();
+    expect(seller.spm.endBillableRequest).toHaveBeenCalledOnce();
+  });
+
   it.each([
     ['no channel', (c: ReturnType<typeof makeChannel>) => { c.open = false; }, 402, 0],
     ['a used-up channel', (c: ReturnType<typeof makeChannel>) => { c.spent = c.accepted = c.reserveMax; }, 402, 1],

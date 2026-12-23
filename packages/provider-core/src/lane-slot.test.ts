@@ -3,6 +3,10 @@ import type { ProviderSlot, SerializedHttpRequest, SerializedHttpResponse } from
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { PROVIDER_BUSY_HEADER } from '../../node/src/interfaces/seller-provider.js';
+import { SellerRequestHandler } from '../../node/src/seller-request-handler.js';
+import { decodeHttpResponse, encodeHttpRequest } from '../../node/src/proxy/request-codec.js';
+import { decodeFrame } from '../../node/src/p2p/message-protocol.js';
+import { MessageType } from '../../node/src/types/protocol.js';
 import { AntAgentProvider } from '../../ant-agent/src/provider.js';
 import { BaseProvider } from './base-provider.js';
 import { SLOT_IDLE_MS } from './lane-slot.js';
@@ -417,4 +421,75 @@ describe('an agent on a slot', () => {
     expect(lanes.active).toBe(1);
     other.release();
   });
+});
+
+it('gives back every slot, byte and billable hold, whatever ends the requests of several buyers', async () => {
+  // A seller with lanes behind the node's own request handler, under more requests than it has slots.
+  const { provider, lanes } = seller({ maxConcurrency: 3 });
+  let seed = 7;
+  const random = () => { seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648; return seed / 2_147_483_648; };
+  fetchMock.mockImplementation(async () => {
+    await new Promise((resolve) => { setTimeout(resolve, 20 + random() * 400); });
+    const kind = random();
+    if (kind < 0.1) throw new Error('connection reset');
+    if (kind < 0.2) return cutStream();
+    if (kind < 0.25) return json(429);
+    return new Response(JSON.stringify({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 100 } }), { status: 200, headers: { 'content-type': 'application/json' } });
+  });
+  const spent = new Map<string, bigint>();
+  const accepted = new Map<string, bigint>();
+  const waiters = new Set<() => void>();
+  const billable = new Map<string, number>();
+  const hold = (buyer: string, by: number) => billable.set(buyer, (billable.get(buyer) ?? 0) + by);
+  const spm = {
+    connectionsClosed: false, hasSession: () => true, getChannelByPeer: (buyer: string) => ({ sessionId: buyer, authMax: '1000000' }),
+    getAcceptedCumulative: (id: string) => accepted.get(id) ?? 0n, getCumulativeSpend: (id: string) => spent.get(id) ?? 0n,
+    getEffectiveReserveMax: () => 1_000_000_000n, isChannelBlocked: () => false, hasClosingChannel: () => false,
+    waitForPendingAuths: async () => {}, isTopUpRunning: () => false, isTopUpPendingFor: () => false,
+    awaitAcceptedAtLeast: (id: string, target: bigint, timeoutMs: number) => new Promise<boolean>((resolve) => {
+      const check = () => { if ((accepted.get(id) ?? 0n) >= target) { waiters.delete(check); resolve(true); } };
+      waiters.add(check);
+      setTimeout(() => { waiters.delete(check); resolve(false); }, timeoutMs);
+      check();
+    }),
+    beginBillableRequest: (buyer: string) => hold(buyer, 1), endBillableRequest: (buyer: string) => hold(buyer, -1),
+    recordSpend: (id: string, cost: bigint) => {
+      const total = (spent.get(id) ?? 0n) + cost;
+      spent.set(id, total);
+      setTimeout(() => { accepted.set(id, total); for (const check of [...waiters]) check(); }, 60);
+    },
+    getPaymentRequirements: () => ({ minBudgetPerRequest: '1', suggestedAmount: '1' }), isOneOffChannel: () => false,
+  };
+  const handler = new SellerRequestHandler({
+    identity: { peerId: 's'.repeat(40), privateKey: new Uint8Array(32).fill(7) } as never, providers: [provider as never], sellerPaymentManager: spm as never,
+    sessionTracker: null, channelsClient: {} as never, announcer: null, emit: () => false,
+  });
+  const statuses = new Map<string, number[]>();
+  const sent: Array<Promise<void>> = [];
+  for (const buyer of ['a', 'b', 'c', 'd'].map((name) => name.repeat(40))) {
+    const conn = { on: () => {}, hasRemoteCapability: () => false, remoteAddress: '203.0.113.7', send: (frame: Uint8Array) => {
+      const { message } = decodeFrame(frame)!;
+      if (message.type !== MessageType.HttpResponse) return;
+      const { requestId, statusCode } = decodeHttpResponse(message.payload);
+      statuses.set(requestId, [...(statuses.get(requestId) ?? []), statusCode]);
+    } };
+    const { mux } = handler.handleConnection(conn as never, buyer, { sendNeedAuth: () => {}, sendPaymentRequired: () => {} } as never);
+    for (let i = 0; i < 40; i += 1) {
+      const request = chat(`${buyer[0]}${i}`, buyer, 1 + (i % 3));
+      const later = i * 90 + random() * 90;
+      setTimeout(() => { sent.push(mux.handleFrame({ type: MessageType.HttpRequest, messageId: i, payload: encodeHttpRequest(request) } as never) as Promise<void>); }, later);
+      if (random() < 0.05) setTimeout(() => mux.abortRequests(), later + 50);
+    }
+  }
+  await vi.advanceTimersByTimeAsync(60_000);
+  await Promise.all(sent);
+  expect(sent).toHaveLength(160);
+  // One answer each, and every kind of end seen.
+  expect([...statuses.values()].every((answers) => answers.length === 1)).toBe(true);
+  expect(statuses.size).toBe(160);
+  expect(new Set([...statuses.values()].flat())).toEqual(new Set([200, 429, 502]));
+  expect(lanes.stats.warmQueueAdmitted).toBeGreaterThan(0);
+  expect({ active: lanes.active, queued: lanes.queued, billable: [...billable.values()] }).toEqual({ active: 0, queued: 0, billable: [0, 0, 0, 0] });
+  expect((handler as unknown as { _inFlightRequestBytes: { used?: number } })._inFlightRequestBytes).toMatchObject({ _used: 0 });
+  expect(vi.getTimerCount()).toBe(0);
 });
