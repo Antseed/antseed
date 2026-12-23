@@ -11,7 +11,7 @@ import { buyerJson, defaultBuyerClient, withIdentity, type BuyerClient } from '.
 import { errorMessage } from './errors.js'
 import { decimalToUsdc, parseUsdToUsdc } from './money.js'
 import { END_USER_HEADER } from './request-shaping.js'
-import { CHAT_COMPLETIONS_PATH, GATEWAY_INTERNAL_KEY_HEADER, GATEWAY_SALE_HEADER, firstHeader, parseErrorBody, parseJsonBody, readBody, sendError, sendPaymentRequired, type GatewayServerOptions } from './server.js'
+import { CHAT_COMPLETIONS_PATH, GATEWAY_INTERNAL_KEY_HEADER, GATEWAY_SALE_HEADER, firstHeader, jsonObject, parseErrorBody, parseJsonBody, readBody, sendError, sendPaymentRequired, type GatewayServerOptions } from './server.js'
 import type { ApiKeyRecord, GatewayStore, RequestPaymentRecord } from './store.js'
 import { PAYMENT_RESPONSE_HEADER, PAYMENT_SIGNATURE_HEADER, X402Facilitator, decodeHeaderJson, encodeHeaderJson, type PaymentPayload, type PaymentRequirements, type SettlementResponse } from './x402.js'
 
@@ -172,7 +172,7 @@ export class X402Requests {
       const answer = await this._askGateway(sale, gateway, left.signal)
       const { status, headers } = answer
       // Recorded before it is sent: nobody who has an answer can get another one.
-      if (status === 200) this._store.setRequestPaymentTries(sale.paymentId, 0)
+      if (status === 200 && isChatAnswer(answer.body)) this._store.setRequestPaymentTries(sale.paymentId, 0)
       // What a seller says is wrong with the request is for its client to change; other failures are the operator's to know.
       else if (![400, 413, 422].includes(status) || headers[ANTSEED_FAULT_ATTRIBUTION_HEADER] !== 'peer') throw failureOf(answer)
       res.writeHead(status, { 'content-type': headers['content-type'] ?? 'application/json' }).end(answer.body)
@@ -367,5 +367,17 @@ export class X402Requests {
 
 /** Why a sold request has no answer that its client could use. */
 function failureOf({ status, body }: GatewayAnswer): Error {
-  return new Error(parseErrorBody(body, status).message ?? `the answer is HTTP ${status}`)
+  return new Error(parseErrorBody(body, status).message ?? `the answer (HTTP ${status}) is no chat completion`)
+}
+
+/** Whether a body is a chat completion with a message, which may be empty: a provider can fail with status 200. */
+function isChatAnswer(body: Buffer): boolean {
+  const answer = parseJsonBody(body, undefined)
+  const choices: unknown = answer?.['choices']
+  const choice = jsonObject(Array.isArray(choices) ? choices[0] : null)
+  const message = jsonObject(choice?.['message'])
+  if (!answer || !choice || !message || answer['error'] || choice['error']) return false
+  const finishReason = choice['finish_reason']
+  // Some providers leave out the content of a message when the model used all of its tokens to reason.
+  return finishReason !== 'error' && ('content' in message || finishReason === 'length')
 }

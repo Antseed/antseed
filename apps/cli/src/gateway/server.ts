@@ -1680,7 +1680,7 @@ export function workspaceOutOfCreditsBody(body: Buffer, workspace: { name: strin
   return parsed ? renderWorkspaceOutOfCredits(parsed, workspace) : null
 }
 
-function jsonObject(value: unknown): Record<string, unknown> | null {
+export function jsonObject(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null
 }
 

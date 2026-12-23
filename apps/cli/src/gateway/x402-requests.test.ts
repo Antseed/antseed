@@ -422,7 +422,7 @@ test('a payment buys five tries at most, also across restarts', async (t) => {
   assert.equal(settled.length, 1)
 })
 
-test('only a whole answer uses a payment', async (t) => {
+test('only a whole chat message uses a payment', async (t) => {
   const { store, answers, logged, settled, ask } = await sell(t)
   const { buyer } = answers
   let payments = 0
@@ -437,16 +437,35 @@ test('only a whole answer uses a payment', async (t) => {
   // The buyer goes away before it answers, or in the middle of its answer.
   await failsWith((res) => res.destroy())
   await failsWith((res) => res.writeHead(200, { 'content-type': 'application/json' }).write('{', () => res.destroy()))
-  // Longer than anything that is sold.
-  await failsWith((res) => json(res, 200, { choices: [{ message: { content: 'x'.repeat(5_000_000) } }] }))
+  // A provider can fail with status 200, also when a part of its answer is there.
+  const error = { message: 'The provider failed' }
+  const choice = { message: { role: 'assistant', content: 'Hel' }, finish_reason: 'stop' }
+  for (const answer of [
+    { error },
+    { error, choices: [choice] },
+    { choices: [] },
+    { choices: [{}] },
+    { choices: [{ ...choice, error }] },
+    { choices: [{ ...choice, finish_reason: 'error' }] },
+    { choices: [{ ...choice, message: {} }] },
+    { choices: [{ text: 'Hel', finish_reason: 'stop' }] },
+    // Longer than anything that is sold.
+    { choices: [{ ...choice, message: { content: 'x'.repeat(5_000_000) } }] },
+  ]) await failsWith((res) => json(res, 200, answer))
   assert.ok(logged.some((message) => message.endsWith('longer than 4194304 bytes')))
-  await failsWith((res) => json(res, 500, { choices: [{ message: { content: 'Hel' } }] }))
+  await failsWith((res) => json(res, 500, { choices: [choice] }))
   // Nor does a client get an answer when the gateway cannot record that its payment is used.
   store.database.exec("CREATE TRIGGER full BEFORE UPDATE ON request_payments WHEN NEW.tries_left = 0 BEGIN SELECT RAISE(ABORT, 'disk full'); END")
   assert.equal((await ask('tx-new')).status, 503)
   assert.match(logged.at(-1)!, /disk full$/)
   store.database.exec('DROP TRIGGER full')
   assert.deepEqual([(await ask('tx-new')).status, (await ask('tx-new')).status], [200, 402])
+  // A message can be empty. Some providers leave out its content when the model used all of its tokens to reason.
+  for (const [content, finish_reason] of [['', 'stop'], [null, 'stop'], [undefined, 'length']]) {
+    payments += 1
+    answers.buyer = (res) => json(res, 200, { choices: [{ message: { role: 'assistant', content }, finish_reason }] })
+    assert.deepEqual([(await ask(`tx-${payments}`)).status, (await ask(`tx-${payments}`)).status], [200, 402])
+  }
   assert.equal(settled.length, payments + 1)
 })
 
