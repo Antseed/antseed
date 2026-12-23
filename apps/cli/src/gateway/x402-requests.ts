@@ -141,10 +141,10 @@ export class X402Requests {
   async check(payment: RequestPayment): Promise<string | null> {
     if (!payment.signature) return 'PAYMENT-SIGNATURE header is required'
     // It passed before it was sent to be settled, and by now it may have settled or expired.
-    const known = this._store.requestPayment(payment.id)
+    const known = this._store.requestPaymentState(payment.id)
     if (known) {
       payment.payer = known.payer
-      return null
+      return known.state === 'used' ? DUPLICATE.errorReason : null
     }
     const payload = decodeHeaderJson<PaymentPayload<unknown>>(payment.signature)
     if (!payload) return 'invalid_payload'

@@ -442,7 +442,7 @@ test('a payment with an unknown outcome is answered 503, never 402', async (t) =
 })
 
 test('one ledger transaction buys one request, whatever header it comes in', async (t) => {
-  const { paid, answers, served, ask } = await sell(t)
+  const { paid, answers, served, ask, holdBack } = await sell(t)
   const { settle } = answers
   const askWith = (payment: object) => ask(null, {}, { 'payment-signature': encodeHeaderJson({ payload: { hash: 'tx-1' }, ...payment }) })
   assert.equal((await ask('tx-1')).status, 200)
@@ -458,6 +458,14 @@ test('one ledger transaction buys one request, whatever header it comes in', asy
   paid.add('tx-2')
   for (let tries = 0; tries < 2; tries += 1) assert.equal((await ask('tx-2')).status, 402)
   assert.equal(served.length, 1)
+  // Nor one that another request uses while it is checked.
+  const checked = holdBack('verify')
+  const late = ask('tx-3')
+  const pass = await checked
+  assert.equal((await ask('tx-3')).status, 200)
+  pass()
+  assert.equal((await late).required!.error, 'duplicate_settlement')
+  assert.equal(served.length, 2)
 })
 
 test('the number of payments with the facilitator is limited', async (t) => {

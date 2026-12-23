@@ -247,10 +247,7 @@ export interface LedgerEntryInput {
 }
 
 /** An x402 payment for a sold request: sent to the facilitator, settled, or used once the request was answered. */
-export type RequestPaymentRecord = { payer: string } & (
-  | { state: 'sent'; receipt: null }
-  | { state: 'settled' | 'used'; receipt: SettlementResponse }
-)
+export type RequestPaymentRecord = { state: 'sent'; receipt: null } | { state: 'settled' | 'used'; receipt: SettlementResponse }
 
 export interface VideoCommitmentRecord {
   job: string
@@ -730,8 +727,14 @@ export class GatewayStore {
   // ── Payments for sold requests ──────────────────────────────────────────
 
   requestPayment(id: string): RequestPaymentRecord | null {
-    const row = this._stmt('SELECT state, payer, receipt FROM request_payments WHERE id = ?').get(id) as { state: string; payer: string; receipt: string | null } | undefined
+    const row = this._stmt('SELECT state, receipt FROM request_payments WHERE id = ?').get(id) as { state: string; receipt: string | null } | undefined
     return row ? { ...row, receipt: row.receipt && JSON.parse(row.receipt) } as RequestPaymentRecord : null
+  }
+
+  /** Its payer and state, without the receipt. */
+  requestPaymentState(id: string): { payer: string; state: RequestPaymentRecord['state'] } | null {
+    const row = this._stmt('SELECT payer, state FROM request_payments WHERE id = ?').get(id)
+    return (row as { payer: string; state: RequestPaymentRecord['state'] } | undefined) ?? null
   }
 
   addRequestPayment(id: string, payer: string): void {
