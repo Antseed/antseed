@@ -62,6 +62,20 @@ describe('decodeResponseText', () => {
     expect(read(`${markup}<meta charset="shift_jis">`, JAPANESE)).toBe('日本語');
   });
 
+  it('reads a meta charset only in text/html', () => {
+    const meta = '<meta charset="windows-1252">';
+    for (const contentType of ['application/vnd.example.html+json', 'text/x-html', 'text/plain']) {
+      expect(read(meta, Buffer.from('café'), contentType)).toBe('café');
+    }
+    for (const contentType of ['TEXT/HTML ;x=y', 'text/html, text/html; charset=utf-8']) {
+      expect(read(meta, FRENCH, contentType)).toBe('café');
+    }
+  });
+
+  it('finds no declaration after <plaintext>', () => {
+    expect(read('<plaintext></plaintext><meta charset=windows-1252>', Buffer.from('café'))).toBe('café');
+  });
+
   it('finds no declaration in markup that never ends', () => {
     for (const open of ['<!-- ', '<script>', '<body title="']) {
       expect(read(`${open}<meta charset="shift_jis">`, Buffer.from('café'))).toBe('café');
