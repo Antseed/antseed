@@ -477,6 +477,23 @@ describe('SellerPaymentManager.handleCloseChannelRequest', () => {
     expect(mux.sentNeedAuths).toHaveLength(1);
   });
 
+  it('does not close again when the seller closed the channel during the last chain read', async () => {
+    await manager.handleSpendingAuth(buyer.peerId, await buildSpendingAuth(buyer, 400_000n), mux);
+    manager.recordSpend(CHANNEL_ID, 400_000n);
+    let finishRead!: () => void;
+    vi.mocked(manager.channelsClient.getSession).mockImplementationOnce(() => new Promise((resolve) => {
+      finishRead = () => resolve(onChainChannel(buyer, seller, 0n));
+    }));
+
+    const result = manager.handleCloseChannelRequest(buyer.peerId, { version: 1, channelId: CHANNEL_ID }, mux);
+    await vi.waitFor(() => expect(finishRead).toBeDefined());
+    await manager.closeSessionWhenIdle(buyer.peerId);
+    finishRead();
+
+    expect(await result).toMatchObject({ status: 'rejected', code: 'no_channel' });
+    expect(manager.channelsClient.close).toHaveBeenCalledOnce();
+  });
+
   it('accepts a buyer signature that covers the outstanding spend', async () => {
     await manager.handleSpendingAuth(buyer.peerId, await buildSpendingAuth(buyer, 400_000n), mux);
     manager.recordSpend(CHANNEL_ID, 750_000n);
