@@ -1089,13 +1089,14 @@ export class SellerPaymentManager {
         }
 
         const reserveSalt = payload.reserveSalt ?? channelId;
-        await this._reserveWithBackpressureRetry(buyerPeerId, channelId, () => this._channelsClient.reserve(
+        await this._reserveWithBackpressureRetry(buyerPeerId, channelId, (beforeSend) => this._channelsClient.reserve(
           this._signer,
           buyerEvmAddr,
           reserveSalt,
           reserveMaxAmount,
           BigInt(reserveDeadline),
           payload.spendingAuthSig,
+          beforeSend,
         ));
 
         // Store new session (sessionId field stores channelId for backward compat)
@@ -1774,13 +1775,14 @@ export class SellerPaymentManager {
 
     // Counted before the reserve goes out, so a parallel create sees it.
     this._unacceptedOneOffs.set(channelId, buyerPeerId);
-    await this._reserveWithBackpressureRetry(buyerPeerId, channelId, () => this._channelsClient.reserve(
+    await this._reserveWithBackpressureRetry(buyerPeerId, channelId, (beforeSend) => this._channelsClient.reserve(
       this._signer,
       buyerEvmAddr,
       payload.reserveSalt!,
       openingReserve,
       BigInt(reserveDeadline),
       payload.spendingAuthSig,
+      beforeSend,
     ));
     const now = Date.now();
     const { seller: sellerEvmAddr, channels: channelsAddress } = await this._resolvedAddresses;
@@ -2175,18 +2177,22 @@ export class SellerPaymentManager {
   private async _reserveWithBackpressureRetry(
     buyerPeerId: string,
     channelId: string,
-    submit: () => Promise<string>,
+    submit: (beforeSend: () => void) => Promise<string>,
   ): Promise<string> {
+    // The guards at the top of the auth handlers can be long past by now: a close or a retry delay came
+    // between, and then the reads (nonce, gas, fees) before the transaction is sent.
+    const shuttingDown = new Error('the seller is shutting down');
+    const refuseIfDraining = (): void => { if (this._draining) throw shuttingDown; };
     for (let attempt = 0; ; attempt += 1) {
-      // The guards at the top of the auth handlers can be long past by now: a close or a retry delay came between.
-      if (this._draining) throw new Error('the seller is shutting down');
+      refuseIfDraining();
       try {
         debugLog(
           `[SellerPayment] Reserving channel ${channelId.slice(0, 18)}... on-chain` +
           `${attempt > 0 ? ` (retry ${attempt}/${RESERVE_BACKPRESSURE_RETRY_DELAYS_MS.length})` : ''}`,
         );
-        return await submit();
+        return await submit(refuseIfDraining);
       } catch (err) {
+        if (err === shuttingDown) throw err;
         const delayMs = RESERVE_BACKPRESSURE_RETRY_DELAYS_MS[attempt];
         if (!this._isRetryableTxSubmissionFailure(err) || delayMs === undefined) {
           this._config.onReserveFailed?.({ buyerPeerId, channelId, error: this._formatError(err) });

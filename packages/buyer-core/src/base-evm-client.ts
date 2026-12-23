@@ -368,11 +368,27 @@ export abstract class BaseEvmClient {
     method: string,
     ...args: unknown[]
   ): Promise<string> {
+    return this._execWriteChecked(signer, maxFeePerGasWei, undefined, abi, method, ...args);
+  }
+
+  /**
+   * `_execWriteWithin` that calls `beforeSend` right before the first broadcast, once the nonce, gas
+   * and fees are read: when it throws, nothing is sent and the nonce stays free. Speed-ups of a tx
+   * already sent don't call it.
+   */
+  protected async _execWriteChecked(
+    signer: AbstractSigner,
+    maxFeePerGasWei: bigint | null,
+    beforeSend: (() => void) | undefined,
+    abi: InterfaceAbi,
+    method: string,
+    ...args: unknown[]
+  ): Promise<string> {
     const connected = this._ensureConnected(signer);
     const signerAddress = await connected.getAddress();
     const contract = new Contract(this._contractAddress, abi, connected);
     const populated = await contract.getFunction(method).populateTransaction(...args);
-    const receipt = await this._sendAndWait(connected, signerAddress, populated, maxFeePerGasWei);
+    const receipt = await this._sendAndWait(connected, signerAddress, populated, maxFeePerGasWei, beforeSend);
     return receipt.hash;
   }
 
@@ -405,9 +421,10 @@ export abstract class BaseEvmClient {
     signerAddress: string,
     populated: TransactionRequest,
     maxFeePerGasWei: bigint | null = null,
+    beforeSend?: () => void,
   ): Promise<TransactionReceipt> {
     const owner = {};
-    const tx = await this._sendBuffered(connected, signerAddress, populated, owner);
+    const tx = await this._sendBuffered(connected, signerAddress, populated, owner, beforeSend);
     const replaceable = !(connected instanceof NonceManager) && typeof tx.nonce === 'number' && tx.nonce === populated.nonce;
     return this._waitForReceipt(
       tx,
@@ -591,12 +608,14 @@ export abstract class BaseEvmClient {
     signerAddress: string,
     populated: TransactionRequest,
     owner?: object,
+    beforeSend?: () => void,
   ): Promise<TransactionResponse> {
     return this._sendWithNonce(signerAddress, async (nonce) => {
       populated.nonce = nonce;
       const estimated = await connected.estimateGas(populated);
       populated.gasLimit = bufferedGasLimit(estimated);
       if (populated.maxFeePerGas == null && populated.gasPrice == null) Object.assign(populated, await this._feeFields());
+      beforeSend?.();
       return connected.sendTransaction(populated);
     }, owner);
   }
