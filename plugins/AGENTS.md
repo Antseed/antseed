@@ -39,7 +39,7 @@ Every plugin is a published npm package (`@antseed/<dir>`), Node only, ES module
 3. List every key the plugin reads in `configSchema`, including the unit-billing and fallback-upstream keys when supported.
 4. Register it in `TRUSTED_PROVIDER_PLUGINS` (`registry.ts`), with `unitBillingProtocol` when it requires unit pricing `knownModels` (its `KNOWN_UPSTREAM_MODELS`) when it refuses to start on an upstream model it doesn't know, and `httpsOnly` when it refuses a base URL that isn't https. Add its env prefix to `PROVIDER_ENV_PREFIXES` (`seller/start.ts`), a hint to `getSellerSetupCredentialHint` (`seller/setup.ts`), and a one-service plugin to `SINGLE_SERVICE_PLUGINS` (`apps/cli/src/seller-monitor/settings.ts`).
 5. Add it to the root `package.json` `clean` and `clean:all` scripts.
-6. Docs: its `README.md`, the plugin table in `apps/website/docs/provide/config.md` (and `media.md` for media), the plugin lists in the root `README.md`, `docs/protocol/README.md` and `.agents/skills/publish/SKILL.md`, and a `CHANGELOG.md` entry.
+6. Docs: its `README.md`, the plugin table in `apps/website/docs/provide/config.md` (and `media.md` for media), the plugin lists in the root `README.md`, `docs/protocol/README.md` and `.agents/skills/publish/SKILL.md`, and a `changelog.d/` file.
 7. Say in the PR description that the plugin is new, so the release publishes it. Until then `antseed plugin add` cannot install it.
 
 ## Connections

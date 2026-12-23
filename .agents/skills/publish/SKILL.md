@@ -77,37 +77,33 @@ The PUBLISH rows must exactly match the intended set, exit code 0. The CI workfl
 
 ### 5. Cut the changelog section
 
-Every release moves what it ships out of `## Unreleased` in `CHANGELOG.md`, in the bump PR itself, so `## Unreleased` only ever holds what is not released yet. Never open a bump PR without this step.
+Merged PRs leave their entries as files in `changelog.d/` (PRs from before that folder: under `## Unreleased` in `CHANGELOG.md`). Every release moves both into its own section, in the bump PR itself, so only what is not released yet stays there. Never open a bump PR without this step.
 
-1. Under `## Unreleased`, add a section for the release, newest first, in the format the file already uses:
+```bash
+node scripts/changelog.mjs cut
+```
 
-   ```markdown
-   ## Unreleased
+It adds `## <YYYY-MM-DD> — CLI <version>, Node <version>` above the older sections, lists under `### Packages` every package whose version is neither in the changelog nor on npm, moves every entry in with its text unchanged, and deletes the files. A second npm release the same day gets a section of its own above the first. A cut that finds a problem, such as a file not in the format, says what and changes nothing.
 
-   ## <YYYY-MM-DD> — CLI <cli version>, Node <node version>
+Read the diff: `### Packages` must match the PUBLISH rows of step 4. To cut again, first undo it with `git checkout origin/main -- CHANGELOG.md changelog.d`.
 
-   ### Packages
+A desktop release does the same in its bump PR, after bumping `apps/desktop/package.json`:
 
-   - `@antseed/cli@<version>`
-   - `@antseed/node@<version>`
+```bash
+node scripts/changelog.mjs cut --desktop
+```
 
-   ### Added
-   ...
-   ```
+It adds `### Desktop` and the entries to that day's section (and `, Desktop <version>` to its heading), or opens a `## <YYYY-MM-DD> — Desktop <version>` section when the newest one is from another day or already has a desktop version. When a change that only the npm packages ship merged after the day's npm release, leave its file for the next one with `--keep changelog.d/<file>.md`.
 
-   Name only the versions this release publishes (leave Node out when it isn't bumped). A second npm release the same day goes into a new section of its own above the first.
-2. Move every entry from `## Unreleased` into it, keeping its subsection (`### Added`, `### Changed`, `### Fixed`, ...) and its text unchanged. Everything merged to main is in this release, so `## Unreleased` ends up empty; keep the heading.
-3. Check that nothing was lost: the sorted bullet lines of the file are the same before and after, apart from the `### Packages` lines you added (`bullets() { grep '^ *- ' | grep -v '^- `@antseed/[a-z-]*@[0-9.]*`$' | sort; }; diff <(git show origin/main:CHANGELOG.md | bullets) <(bullets < CHANGELOG.md)` prints nothing).
-
-A desktop release does the same in its bump PR (`apps/desktop/package.json`): add `### Desktop` with `` - `@antseed/desktop@<version>` `` to that day's section (adding `, Desktop <version>` to its heading), or open a `## <YYYY-MM-DD> — Desktop <version>` section when no npm release went out that day, and move any desktop entries still under `## Unreleased` into it.
+A PR that merges while the bump PR is open belongs to the next release: after merging main into the bump branch, don't cut again. Its file stays in `changelog.d/`. If it still used `## Unreleased`, check that its bullet is there: git can put it into the new section, so move it back.
 
 ### 6. Open the bump PR
 
-Never commit to main. Branch, commit the changed `package.json` files and `CHANGELOG.md`, push, open a PR:
+Never commit to main. Branch, commit the changed `package.json` files, `CHANGELOG.md` and the files deleted from `changelog.d/`, push, open a PR:
 
 ```bash
 git checkout -b release/npm-bump-<YYYY-MM-DD> origin/main
-git add <changed package.json files> CHANGELOG.md
+git add <changed package.json files> CHANGELOG.md changelog.d   # changelog.d: stages the deletions
 git commit -m "chore: bump versions for npm release"
 git push -u origin release/npm-bump-<YYYY-MM-DD>
 ```
@@ -173,7 +169,7 @@ The desktop bundles the CLI from the repository and runs it only as a buyer: its
 
 Not sure? Read the diff of each runtime commit and ask whether the desktop calls the changed code; if it does, release. When you skip it, say so in the bump PR ("No desktop release: seller-side changes only"), and the next release that changes the desktop ships these commits with it.
 
-1. Bump `apps/desktop/package.json` (patch) on a `chore/desktop-<version>` branch from the merged main, and cut the changelog as in step 5: add `### Desktop` with `` - `@antseed/desktop@<version>` `` to the day's section and `, Desktop <version>` to its heading. Open `chore(desktop): Bump to <version>` (body: the CLI it bundles and the main PRs) and merge it once CI passes, like the npm bump PR.
+1. Bump `apps/desktop/package.json` (patch) on a `chore/desktop-<version>` branch from the merged main, and cut the changelog as in step 5 (`node scripts/changelog.mjs cut --desktop`). Commit `CHANGELOG.md` and `changelog.d` with it. Open `chore(desktop): Bump to <version>` (body: the CLI it bundles and the main PRs) and merge it once CI passes, like the npm bump PR.
 2. Confirm the merge landed: `git show origin/main:apps/desktop/package.json` must show the new version. The workflow builds whatever main says, so a run started before the merge rebuilds and overwrites the previous release's files.
 3. Run `gh workflow run release-desktop.yml --ref main -f platforms=all`. It creates the draft `v<version>` with notes from `scripts/github-release-notes.mjs --desktop` (pull requests since the previous desktop bump, and Thanks for outside authors of desktop changes), builds and signs every platform, and publishes the release as latest once all of them uploaded.
 4. Check the published release: not a draft, marked latest, notes present, and the assets for macOS (dmg, zip, `desktop-mac.yml` and the bridge `latest-mac.yml`), Windows (exe, `latest.yml`) and Linux (AppImage, deb, `latest-linux*.yml`). A failed platform leaves the draft unpublished: rerun the failed job, and the release publishes when it passes.
