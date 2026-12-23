@@ -52,7 +52,7 @@ async function fakeGoogle() {
 }
 
 /** The launcher as the image runs it on Confidential Space, with its fixed paths and Google moved to this machine. */
-async function launch(dir, args) {
+async function launch(dir, args, renewMs) {
   const google = await fakeGoogle()
   const socket = join(dir, 'cs.sock')
   const launcherTokens = createServer((_req, res) => res.end('attestation'))
@@ -79,7 +79,7 @@ async function launch(dir, args) {
     ["'/var/lib/antseed'", JSON.stringify(join(dir, 'data'))],
     ["'/run/container_launcher/teeserver.sock'", JSON.stringify(socket)],
   ])
-  install('state.mjs', [['renewMs = 20_000', 'renewMs = 100']])
+  install('state.mjs', [['renewMs = 20_000', `renewMs = ${renewMs}`]])
   writeFileSync(join(dir, 'google.mjs'), `const real = fetch
 globalThis.fetch = (url, init) => real(String(url).replace(/^https:\\/\\/[^/]+/, ${JSON.stringify(google.origin)}), init)\n`)
 
@@ -122,16 +122,16 @@ describe('the TEE seller launcher, while a stream is running', () => {
   before(() => { dir = mkdtempSync(join(tmpdir(), 'tee-')) })
   after(() => rmSync(dir, { recursive: true, force: true }))
 
-  const start = async (t, name, args = ['--no-dashboard']) => {
+  const start = async (t, name, args = ['--no-dashboard'], renewMs = 20_000) => {
     mkdirSync(join(dir, name))
-    const launcher = await launch(join(dir, name), args)
+    const launcher = await launch(join(dir, name), args, renewMs)
     t.after(() => launcher.close())
     await launcher.until('the stream', () => launcher.output().includes('chunk'))
     return launcher
   }
 
   it('cuts the stream off and saves nothing when another instance takes the lease, whatever drain time the operator set', async (t) => {
-    const { put, objects, until, output, child, exited } = await start(t, 'lost', [DRAIN_FLAG, '60000'])
+    const { put, objects, until, output, child, exited } = await start(t, 'lost', [DRAIN_FLAG, '60000'], 100)
     put('tee/lease', Buffer.from(JSON.stringify({ holder: 'another instance', expiresAt: Date.now() + 120_000 })))
     await until('the stop', () => child.exitCode !== null)
     assert.equal(await exited, 1)
