@@ -73,6 +73,15 @@ export function tempDataDir(): { dir: string; store: GatewayStore; cleanup: () =
   return { dir, store, cleanup: () => { store.close(); rmSync(dir, { recursive: true, force: true }) } }
 }
 
+/** Resolves once `check` holds; fails after `timeoutMs`. */
+export async function waitFor(check: () => boolean, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('condition not met in time')
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
 export function testDeps(store: GatewayStore, dir: string, overrides: Partial<ConsoleDeps> = {}): ConsoleDeps {
   return {
     store,

@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { STREAM_ERROR_CODE_TRAILER, STREAM_ERROR_TRAILER_HEADER } from '../http/stream-interruption.js'
 import { GatewayAccounting } from './accounting.js'
-import { tempDataDir } from './console-api/test-support.js'
+import { tempDataDir, waitFor } from './console-api/test-support.js'
 import { GatewayServer } from './server.js'
 import type { SpendFeedState } from './spend-feed.js'
 import { GatewayStore } from './store.js'
@@ -35,14 +35,6 @@ function json(res: http.ServerResponse, status: number, body: object): void {
 }
 
 const event = (delta: object, finish_reason: string | null = null) => `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`
-
-async function waitFor(check: () => boolean): Promise<void> {
-  const deadline = Date.now() + 3_000
-  while (!check()) {
-    assert.ok(Date.now() < deadline, 'timed out')
-    await new Promise((resolve) => setTimeout(resolve, 5))
-  }
-}
 
 /** A gateway that sells `FILE`, in front of a buyer and a facilitator whose answers a test can replace. */
 async function sell(t: TestContext, daily: number | null = null) {
@@ -474,9 +466,9 @@ test('the number of payments with the facilitator is limited', async (t) => {
   answers.settle = (res) => res.destroy()
   assert.equal((await ask('tx-checked')).status, 503)
   answers.settle = settle
-  for (const [step, refusal] of [
-    ['verify', { isValid: false, invalidReason: 'invalid_exact_canton_signature' }],
-    ['settle', { success: false, errorReason: 'invalid_exact_canton_insufficient_funds' }],
+  for (const { step, refusal, expectedReason } of [
+    { step: 'verify', refusal: { isValid: false, invalidReason: 'invalid_exact_canton_signature' }, expectedReason: 'invalid_exact_canton_signature' },
+    { step: 'settle', refusal: { success: false, errorReason: 'invalid_exact_canton_insufficient_funds' }, expectedReason: 'invalid_exact_canton_insufficient_funds' },
   ] as const) {
     const working = answers[step]
     const waiting: http.ServerResponse[] = []
@@ -491,7 +483,7 @@ test('the number of payments with the facilitator is limited', async (t) => {
     answers[step] = (res) => json(res, 200, refusal)
     for (const res of waiting) json(res, 200, refusal)
     // The one that found no place was not sent, so its refusal is final too.
-    for (const { required } of [...await Promise.all(refused), await ask('tx-32')]) assert.equal(required!.error, Object.values(refusal)[1])
+    for (const { required } of [...await Promise.all(refused), await ask('tx-32')]) assert.equal(required!.error, expectedReason)
     answers[step] = working
   }
 })
