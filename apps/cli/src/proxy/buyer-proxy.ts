@@ -135,6 +135,7 @@ import {
   getExplicitProviderOverride,
   getExplicitPeerIdOverride,
   isOfferFreeByPrice,
+  isRequestedServiceMatch,
   narrowOfferToFreeProtocols,
   parseRequiredParametersHeader,
   REQUIRED_PARAMETERS_HEADER,
@@ -837,7 +838,7 @@ const MODEL_NOT_FOUND_REFRESH_THROTTLE_MS = 30_000
  * Right after start the first discovery sweep is still finding sellers, so a
  * model nobody serves yet may simply not have been found. Until the sweep ends
  * (at most this long after start) such a request waits a little for it, then
- * gets a retryable 503 `discovery_in_progress` instead of 502 `model_not_found`.
+ * gets a retryable 503 `discovery_in_progress` instead of `model_not_found`.
  */
 const INITIAL_DISCOVERY_MAX_MS = 120_000
 const INITIAL_DISCOVERY_REQUEST_WAIT_MS = 10_000
@@ -3480,11 +3481,8 @@ export class BuyerProxy {
   }
 
   /**
-   * A peer told us it does not serve the requested model. Our cached
-   * metadata for it is stale (the seller may have just unadvertised the
-   * model after failing its own health checks), so refresh discovery
-   * metadata in the background — throttled, since one broken model can
-   * produce a burst of these.
+   * Refresh discovery after a seller rejects a model, or no cached seller
+   * lists it (null `peerId`). Throttled across all models and sellers.
    *
    * Deliberately does NOT touch peer health: the response itself is proof of
    * life (`_recordPeerResponseHealth` treats any sub-500 answer as such), and
@@ -3492,14 +3490,14 @@ export class BuyerProxy {
    * stale catalog entry. The router still learns via `onResult(success:false)`
    * so scoring reflects the miss.
    */
-  private _onModelNotFound(peerId: string, requestedService: string | null): void {
+  private _onModelNotFound(peerId: string | null, requestedService: string | null): void {
     const now = this._now()
     if (now - this._lastModelNotFoundRefreshAtMs < MODEL_NOT_FOUND_REFRESH_THROTTLE_MS) {
       return
     }
     this._lastModelNotFoundRefreshAtMs = now
     log(
-      `Peer ${peerId.slice(0, 12)}... does not serve ${requestedService ?? 'the requested model'}; `
+      `${peerId ? `Peer ${peerId.slice(0, 12)}... does not serve` : 'No known peer serves'} ${requestedService ?? 'the requested model'}; `
       + 'refreshing peer metadata in background.',
     )
     void this._refreshPeersNow().catch(() => {})
@@ -5483,7 +5481,13 @@ export class BuyerProxy {
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
       const cacheAgeMs = Date.now() - this._cacheLastUpdatedAtMs
-      if ((selection.candidatePeers.length === 0 || cacheAgeMs > this._peerCacheTtlMs) && !this._initialDiscoveryRunning()) {
+      // A router's recommendation keeps the 502 that moves on to its next one.
+      const fastMiss = source === 'direct' && selection.candidatePeers.length === 0 && routeRequiredParameters.length === 0
+        && cacheAgeMs <= this._peerCacheTtlMs && !this._initialDiscoveryRunning() && !this._peerRefreshPromise
+        && buildNetworkServiceOffers(peers, { includeFailing: true, only: (_provider, serviceId) => isRequestedServiceMatch(serviceId, requestedService) }).length === 0
+      if (fastMiss) {
+        this._onModelNotFound(null, requestedService)
+      } else if ((selection.candidatePeers.length === 0 || cacheAgeMs > this._peerCacheTtlMs) && !this._initialDiscoveryRunning()) {
         discoveredPeers = await this._getPeers({ forceRefresh: true })
         selection = selectModelPeers(discoveredPeers)
       }
@@ -5596,7 +5600,7 @@ export class BuyerProxy {
           log(`Request rejected: no seller of ${requestedService} usable yet; discovery still running`)
           return this._discoveryInProgressFailure(requestedService)
         }
-        return dispatchFailure(capabilityRequired ? 422 : 502, { 'content-type': 'application/json' }, JSON.stringify({
+        return dispatchFailure(capabilityRequired ? 422 : fastMiss ? 404 : 502, { 'content-type': 'application/json' }, JSON.stringify({
           error: capabilityRequired
             ? {
                 type: 'required_capability_unavailable',
