@@ -573,6 +573,18 @@ describe('agent loop usage of an irregular loop', () => {
     for (const body of [buffered.body, returned]) expect(cost(body, 'responses')).toBe(1000 * 3 + 20 * 15);
   });
 
+  it.each([
+    ['a flat error', { code: 'rate_limit_exceeded', message: 'Slow down.' }, 330],
+    ['an error in its response', { response: { error: { message: 'Slow down.' } } }, 330],
+    ['a failed response', { type: 'response.failed', response: { status: 'failed' } }, 330],
+    ['an answer with an empty error', { ...JSON.parse(responsesJson('completed', [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: ANSWER }] }], null)), error: {} }, 3630],
+  ])('a Responses JSON answer that is %s costs every call only if it did not fail', async (_name, answer, expected) => {
+    const bodies = [responsesJson('completed', [toolItem], usage), JSON.stringify({ ...answer, usage: { input_tokens: 100, output_tokens: 2 } })];
+    const buffered = await new AntAgentProvider(scriptedProvider(bodies), agent).handleRequest(makeReq('responses'));
+    const { returned } = await stream(scriptedProvider(bodies), 'responses');
+    for (const body of [buffered.body, returned]) expect(cost(body, 'responses')).toBe(expected);
+  });
+
   // The first two calls as they are, the last one changed: it costs what main's loop forwards for the same streams.
   const lastCall = (format: Format, change: (body: string) => string) => stream(scriptedProvider([STREAMS[format][0]!, STREAMS[format][1]!, change(STREAMS[format][2]!)]), format);
 

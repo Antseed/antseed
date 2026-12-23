@@ -1,4 +1,4 @@
-import { extractUsage, parseJsonObject } from '@antseed/api-adapter';
+import { extractUsage, parseJsonObject, saysItFailed } from '@antseed/api-adapter';
 import { usageForBilling, type ProviderStreamCallbacks, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
 import { SSE_EVENT_DELIMITER } from './sse-parser.js';
 import { stripInternalToolCalls, type RequestFormat } from './tools.js';
@@ -38,7 +38,7 @@ const payloadOf = (event: string): Json | undefined => {
   return payload && { type: fields(event, 'event').pop(), ...payload };
 };
 
-/** Whether a payload, or an event name given as its type, reports a failure. */
+/** Whether a stream event's payload, or an event name given as its type, reports a failure. */
 const isFailure = (payload: Json | undefined): boolean => Boolean(payload?.error) || /^(error|response\.(failed|cancelled))$/.test(String(payload?.type));
 
 /** Whether a Responses result is final. One that names no status counts as final. */
@@ -68,8 +68,8 @@ function reportsTokens(payload: Json | undefined): boolean {
 /** The payloads of a call that completed: it reports tokens and no failure, and a stream has an end signal and no data after its last blank line. */
 function completedCall(statusCode: number, text: string, format: RequestFormat): Json[] | undefined {
   const json = parseObject(text);
-  if (statusCode >= 400 || isFailure(json)) return undefined;
-  if (json) return reportsTokens(json) && (format !== 'openai-responses' || isFinal(json)) ? [json] : undefined;
+  if (statusCode >= 400) return undefined;
+  if (json) return !saysItFailed(json, format) && reportsTokens(json) && (format !== 'openai-responses' || isFinal(responseOf(json))) ? [json] : undefined;
   const events = text.split(SSE_EVENT_DELIMITER);
   const payloads: Json[] = [];
   let isDone = false;
