@@ -1195,19 +1195,12 @@ export class GatewayServer {
             })
             return
           }
-          if (request.payment && status >= 400) {
-            const { model } = request.payment
-            upstreamRes.once('end', () => {
-              if (upstreamInterrupted) return
-              const error = Buffer.concat(errorChunks)
-              if (parseBuyerOutOfCredits(error)) {
-                this._options.alerts?.outOfCredits(key)
-                // A client can make the first seller refuse its request, and the next request may still be served by that one.
-                if (routeSelection?.attempt === 0) this._outOfCreditsUntil.set(model, Date.now() + OUT_OF_CREDITS_PAUSE_MS)
-              }
-              finish!(status, buyerRequestId)
-              sendJson(res, status, soldRequestError(upstreamRes, error))
+          if (request.payment) {
+            const end = this._forwardSoldResponse(upstreamRes, res, key, request.payment, status, responseHeaders, (error) => {
+              gatewayError = error
+              finish!(error ? 502 : status, buyerRequestId, status)
             })
+            upstreamRes.once('end', () => { if (!upstreamInterrupted) end() })
             return
           }
           // The buyer's out-of-credits answer names the desktop app and the CLI; here the funds are the workspace's.
@@ -1266,32 +1259,6 @@ export class GatewayServer {
               res.writeHead(status, { ...responseHeaders, 'content-length': String(body.length) })
               res.end(body)
               finish!(status, buyerRequestId)
-            })
-            return
-          }
-          // The gateway ends a sold answer itself, once it is whole: its client must not take a part of one, or an error
-          // with status 200, for what it paid for.
-          if (request.payment && status < 400) {
-            const answer = readSoldAnswer(upstreamRes, request.payment)
-            if (answer.streamed) {
-              delete responseHeaders['content-length']
-              res.writeHead(status, responseHeaders)
-              upstreamRes.pipe(res, { end: false })
-            }
-            upstreamRes.once('end', () => {
-              if (upstreamInterrupted) return
-              const rest = answer.rest()
-              gatewayError = readStreamErrorTrailer(upstreamRes) ?? (rest ? null : { code: 'upstream_stream_interrupted', message: 'The seller sent no whole answer' })
-              finish!(gatewayError ? 502 : status, buyerRequestId, status)
-              if (rest && !gatewayError) {
-                if (!answer.streamed) res.writeHead(status, { ...responseHeaders, 'content-length': String(rest.length) })
-                res.end(rest)
-              } else if (answer.streamed) {
-                // An SDK reads the event. To others, the transfer has failed.
-                res.write(`\n\ndata: ${JSON.stringify(REQUEST_FAILED)}\n\n`, () => res.destroy())
-              } else {
-                sendJson(res, 502, REQUEST_FAILED)
-              }
             })
             return
           }
@@ -1413,6 +1380,66 @@ export class GatewayServer {
       if (!sentToBuyer) this._options.accounting.release(tag)
       if (!res.headersSent) sendError(res, 500, 'api_error', 'internal_error', 'Gateway error')
       else res.destroy()
+    }
+  }
+
+  /**
+   * Answers a sold request with the buyer's response. Its client must not take a part of an answer, or an error with
+   * status 200, for what it paid for. So the gateway ends the answer itself, with the function that this returns, once
+   * the response has ended. `finish` records the outcome.
+   */
+  private _forwardSoldResponse(
+    response: http.IncomingMessage,
+    res: http.ServerResponse,
+    key: ApiKeyRecord,
+    payment: RequestPayment,
+    status: number,
+    headers: http.OutgoingHttpHeaders,
+    finish: (error: RequestError | null) => void,
+  ): () => void {
+    if (status >= 400) {
+      const chunks = collectPrefix(response, MAX_ERROR_BODY_BYTES)
+      return () => {
+        const body = Buffer.concat(chunks)
+        if (parseBuyerOutOfCredits(body)) {
+          this._options.alerts?.outOfCredits(key)
+          // A client can make the first seller refuse its request, and the next request may still be served by that one.
+          if (decodeServedSelection(response.headers[ROUTE_SELECTION_HEADER])?.attempt === 0) this._outOfCreditsUntil.set(payment.model, Date.now() + OUT_OF_CREDITS_PAUSE_MS)
+        }
+        finish(null)
+        sendJson(res, status, soldRequestError(response, body))
+      }
+    }
+    const contentType = firstHeader(response.headers['content-type']).toLowerCase()
+    if (contentType.startsWith('text/event-stream')) {
+      const events = new SseStreamTracker(contentType, isFailedAnswer)
+      response.on('data', (chunk: Buffer) => {
+        events.feed(chunk)
+        // A client can leave as soon as it has read the error.
+        if (events.failed) payment.owed = true
+      })
+      delete headers['content-length']
+      res.writeHead(status, headers)
+      response.pipe(res, { end: false })
+      return () => {
+        const error = soldAnswerError(response, isWholeStream(events))
+        finish(error)
+        if (error) {
+          // An SDK reads the event. To others, the transfer has failed.
+          res.write(`\n\ndata: ${JSON.stringify(REQUEST_FAILED)}\n\n`, () => res.destroy())
+          return
+        }
+        res.end()
+      }
+    }
+    const chunks = collectPrefix(response, MAX_SOLD_ANSWER_BYTES)
+    return () => {
+      const body = Buffer.concat(chunks)
+      const error = soldAnswerError(response, isWholeAnswer(body))
+      finish(error)
+      if (error) return sendJson(res, 502, REQUEST_FAILED)
+      res.writeHead(status, { ...headers, 'content-length': String(body.length) })
+      res.end(body)
     }
   }
 
@@ -1917,35 +1944,22 @@ function soldRequestError(response: http.IncomingMessage, body: Buffer): object 
   return reason ? { error: { message: reason, type: 'invalid_request_error', code } } : REQUEST_FAILED
 }
 
-/**
- * Reads a sold request's response. `rest` gives what is left to send once it has ended (all of it, unless it is
- * streamed), or null when it is no whole answer: a provider can fail with status 200, and a stream that the buyer did
- * not translate has no error trailer. An empty answer counts: a seller was paid for it, and any prompt can ask for one.
- */
-function readSoldAnswer(response: http.IncomingMessage, payment: RequestPayment): { streamed: boolean; rest: () => Buffer | null } {
-  const contentType = firstHeader(response.headers['content-type']).toLowerCase()
-  if (contentType.startsWith('text/event-stream')) {
-    const events = new SseStreamTracker(contentType, isFailedAnswer)
-    response.on('data', (chunk: Buffer) => {
-      events.feed(chunk)
-      // A client can leave as soon as it has read the error.
-      if (events.failed) payment.owed = true
-    })
-    const rest = (): Buffer | null => {
-      const { hasError, streamState, hasAnswer, finishReason } = events.finish()
-      // If it does not say why it ended, it has to hold an answer: it could be an error in a format that is not known.
-      const ended = finishReason === 'unknown' ? streamState === 'answered' && hasAnswer : streamState !== 'unfinished'
-      return ended && !hasError ? Buffer.alloc(0) : null
-    }
-    return { streamed: true, rest }
-  }
-  const chunks = collectPrefix(response, MAX_SOLD_ANSWER_BYTES)
-  const rest = (): Buffer | null => {
-    const body = Buffer.concat(chunks)
-    const answer = parseJsonBody(body, undefined)
-    return answer && choicesOf(answer).length > 0 && !isFailedAnswer(answer) ? body : null
-  }
-  return { streamed: false, rest }
+/** What is wrong with the answer to a sold request, if anything: a stream that the buyer did not translate has no error trailer. */
+function soldAnswerError(response: http.IncomingMessage, whole: boolean): RequestError | null {
+  return readStreamErrorTrailer(response) ?? (whole ? null : { code: 'upstream_stream_interrupted', message: 'The seller sent no whole answer' })
+}
+
+/** An empty answer is whole, here and below: a seller was paid for it, and any prompt can ask for one. */
+function isWholeStream(events: SseStreamTracker): boolean {
+  const { hasError, streamState, hasAnswer, finishReason } = events.finish()
+  // If it does not say why it ended, it has to hold an answer: it could be an error in a format that is not known.
+  return !hasError && (finishReason === 'unknown' ? streamState === 'answered' && hasAnswer : streamState !== 'unfinished')
+}
+
+/** A provider can fail with status 200. */
+function isWholeAnswer(body: Buffer): boolean {
+  const answer = parseJsonBody(body, undefined)
+  return answer !== null && choicesOf(answer).length > 0 && !isFailedAnswer(answer)
 }
 
 function choicesOf(answer: Record<string, unknown>): Array<Record<string, unknown>> {
