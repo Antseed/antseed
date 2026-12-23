@@ -93,7 +93,9 @@ function parseEntries(lines, file, first = 1) {
     }
   });
   for (const { heading, at, entries: count } of headings) {
-    if (count === 0) problems.push(`${at}: no bullet under "### ${heading}"`);
+    // Such as an entry that lost its line break: a heading can end up in two releases, so its text must not be an entry.
+    if (!/^[A-Za-z]+( [A-Za-z]+)*$/.test(heading)) problems.push(`${at}: a heading has only words, not "### ${heading}"`);
+    else if (count === 0) problems.push(`${at}: no bullet under "### ${heading}"`);
   }
   for (const item of entries) item.lines = trimBlank(item.lines);
   return { entries, headings, problems };
@@ -165,8 +167,8 @@ function blocksOf(release) {
   return blocks.map(({ heading, lines }) => ({ heading, lines: trimBlank(lines) }));
 }
 
-/** What ends the paragraph an entry opens with: a blank line, a list item, a quote or a code fence. */
-const PARAGRAPH_END = /^\s*(?:$|[-*+]\s|\d+[.)]\s|>|`{3}|~{3})/;
+/** What ends the paragraph an entry opens with: a blank line, a heading, a list item, a quote or a code fence. */
+const PARAGRAPH_END = /^\s*(?:$|#{1,6}\s|[-*+]\s|\d+[.)]\s|>|`{3}|~{3})/;
 
 /** The text before an entry's first colon, in the paragraph it opens with; null when it has none. */
 function labelOf(entry) {
@@ -178,7 +180,7 @@ function labelOf(entry) {
 /** Whether a label names a package: by its full name, its short name, or CLI and Node. */
 function names(label, { name }) {
   const short = name.replace('@antseed/', '');
-  const parts = label.replace(/@antseed\/[\w/-]+/g, '').split(/,|\/|\band\b/);
+  const parts = label.replace(/@antseed\/[\w-]+/g, '').split(/,|\/|\band\b/);
   if (parts.some((part) => part.trim().toLowerCase() === short)) return true;
   // Inside other words a short name like payments is too common to count without the scope.
   const spellings = [name, ...(short.includes('-') ? [short] : []), ...(name in LEAD ? [LEAD[name]] : [])];

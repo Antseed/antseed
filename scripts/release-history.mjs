@@ -1,8 +1,12 @@
 /** What a release contains, read from the git history. `git` runs a git command and returns its output, trimmed. */
 
-const BUMP_TITLE = /^chore(\(desktop\))?: Bump /i;
+const BUMP_TITLE = /^chore(\((desktop|release)\))?: Bump /i;
 
-/** The commit that set the version before this one in a package.json: what changed after it is what the release ships. */
+/**
+ * The commit that set the version before this one in a package.json: what changed after it is what the release ships. A
+ * bump that merged main after setting its version, as some did before the publish skill had them start over, already
+ * shipped a few of those changes.
+ */
 export const previousBump = (git, packageJson) => git('log', '-2', '--format=%H', '-G"version": ', '--', packageJson).split('\n')[1];
 
 /** The newest commit of main in this build. A release is built from its bump branch, so HEAD need not be on main. */

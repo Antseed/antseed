@@ -239,7 +239,9 @@ test('refuses a changelog in which an entry could get lost or go to the wrong re
   refused(changelog('### Fixed\n\n- Desktop: one.\n* CLI: two.\n\n'), /^CHANGELOG\.md:10: not part of a bullet/);
   refused(changelog('### Fixed\n\n- Desktop: one.\n - CLI: one space.\n\n'), /^CHANGELOG\.md:10: not part of a bullet/);
   refused(changelog('### Fixed\n\n- CLI: one.\n\n## Changed\n\n- Desktop: two.\n\n'), 'CHANGELOG.md:11: not a dated release: "## Changed"');
-  refused(changelog('### Fixed\n\n- CLI: one.\n\n### Fixed - Desktop: two.\n\n'), 'CHANGELOG.md:11: no bullet under "### Fixed - Desktop: two."');
+  refused(changelog('### Fixed\n\n- CLI: one.\n\n### Fixed - Desktop: two.\n\n'), 'CHANGELOG.md:11: a heading has only words, not "### Fixed - Desktop: two."');
+  refused(changelog('### Fixed - Desktop: one.\n\n- CLI: two.\n- Desktop: three.\n\n'), 'CHANGELOG.md:7: a heading has only words, not "### Fixed - Desktop: one."');
+  refused(changelog('### Added\n\n### Fixed\n\n- CLI: one.\n\n'), 'CHANGELOG.md:7: no bullet under "### Added"');
   refused(changelog('### Packages\n\n- `@antseed/cli@0.1.2`\n\n'), /^CHANGELOG\.md:7: "### Packages" lists a release's versions/);
   refused(HISTORY, 'CHANGELOG.md: the first section must be "## Unreleased"');
 });
@@ -247,8 +249,8 @@ test('refuses a changelog in which an entry could get lost or go to the wrong re
 test('reads a label as the text before the first colon, in any spelling of the package', () => {
   const relay = { name: '@antseed/relay', version: '0.1.1' };
   const plugin = { name: '@antseed/provider-openai', version: '0.1.1' };
-  const own = ['- relay: short.', '- Relay: capital.', '- payments and relay: a list.', '- @antseed/relay: full.', '- Sellers (\n  `@antseed/provider-openai`): on two lines.'];
-  const others = ['- Fixed provider-openai, without a label.', '- Sellers, on\n  two lines.\n  - provider-openai: nested.', '- Relay docs: a word in a longer label.', '- An ordered list.\n  1. relay: nested.', '- A code block.\n  ```json\n  {"relay": 1}\n  ```'];
+  const own = ['- relay: short.', '- Relay: capital.', '- payments and relay: a list.', '- `@antseed/cli`/`relay`: another.', '- `relay`/`@antseed/cli`: the other way round.', '- @antseed/relay: full.', '- Sellers (\n  `@antseed/provider-openai`): on two lines.'];
+  const others = ['- Fixed provider-openai, without a label.', '- Sellers, on\n  two lines.\n  - provider-openai: nested.', '- Relay docs: a word in a longer label.', '- An ordered list.\n  1. relay: nested.', '- A heading.\n  ### relay: nested', '- A code block.\n  ```json\n  {"relay": 1}\n  ```'];
   const entries = [entry('a', `### Fixed\n\n${[...own, ...others].join('\n')}\n`)];
   const result = cutChangelog(changelog(''), entries, { packages: [relay, plugin], skipped: [{ name: '@antseed/cli', version: '0.1.1' }] }, '2026-01-02');
   assert.ok(result.changelog.includes(`### Fixed\n\n${own.join('\n')}\n\n## 2026-01-01`));

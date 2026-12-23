@@ -63,6 +63,7 @@ test('each release lists the pull requests it has, once, when some merge while i
   bump('0.1.2');
   pull(6);
   merge('bump-2', 7, 'chore: Bump versions');
+  assert.deepEqual(pulls(), [6, 5, 3]);
   git('checkout', '-q', 'bump-2');
   assert.deepEqual(pulls(), [5, 3]);
 });
@@ -80,6 +81,6 @@ test('a build from main lists everything merged since the previous bump, whateve
   pull(3);
   git('checkout', '-q', '-b', 'bump-2', 'main');
   bump('0.1.2');
-  merge('bump-2', 4, 'chore: Bump versions');
+  merge('bump-2', 4, 'chore(release): Bump npm package versions');
   assert.deepEqual(pulls(), [3, 2]);
 });
