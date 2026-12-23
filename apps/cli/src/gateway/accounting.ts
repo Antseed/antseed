@@ -216,6 +216,13 @@ export class GatewayAccounting {
     return heldTotal(this._held((hold) => hold.workspaceId === workspaceId, excludeVideoJob, withoutVideoCreates))
   }
 
+  /** Requests of a key that are in flight or finished less than the grace period ago. */
+  openRequests(keyId: string): number {
+    let count = 0
+    for (const hold of this._holds.values()) if (hold.keyId === keyId) count += 1
+    return count
+  }
+
   private _held(match: (hold: Omit<Hold, 'finished' | 'timer'>) => boolean, excludeVideoJob?: string, withoutVideoCreates = false): HeldBreakdown {
     const held: HeldBreakdown = { requestsUsdc: 0, videoUsdc: 0 }
     for (const hold of this._holds.values()) {

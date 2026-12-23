@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import * as http from 'node:http'
-import { ANTSEED_FAULT_ATTRIBUTION_HEADER, modelRouteTotalPrice } from '@antseed/node'
+import { ANTSEED_FAULT_ATTRIBUTION_HEADER, DEFAULT_BUYER_IDENTITY, modelRouteTotalPrice } from '@antseed/node'
 import { z } from 'zod'
 import type { BuyerBalances, RoutePreviewResponse } from '../proxy/buyer-proxy.js'
 import { ChainReadCache } from '../proxy/chain-read-cache.js'
@@ -183,15 +183,17 @@ export class X402Requests {
     return sale
   }
 
-  /** Sets the buyer's credits for a request aside before it is paid for, and answers `sell`: 204, or why it can't be served. */
-  async reserve(res: http.ServerResponse, sale: Sale, key: ApiKeyRecord, policy: RoutingPolicy, { buyerPort, controlSecret }: GatewayServerOptions): Promise<void> {
+  /** Answers `sell` whether the buyer has the credits for a request, before it is paid for: 204, or why it can't be served. */
+  async reserve(res: http.ServerResponse, sale: Sale, key: ApiKeyRecord, policy: RoutingPolicy, { accounting, buyerPort, controlSecret }: GatewayServerOptions): Promise<void> {
     try {
       const payable = await this._payableRequests(sale.model, key, policy, defaultBuyerClient({ buyerPort, controlSecret: controlSecret ?? '' }))
-      // Counted and set aside in one step, so no two requests rely on the same credits.
-      if (payable <= this._count(({ reserved }) => reserved)) throw new Error('the buyer has too few credits')
+      // This request counts too, and so does one that has just ended: the balance that the buyer tells can be from before its channel.
+      if (accounting.openRequests(key.id) > payable) throw new Error('the buyer has too few credits')
       sale.reserved = true
       res.writeHead(204).end()
     } catch (error) {
+      // At once: another request may be waiting to learn whether there are credits for it.
+      accounting.release(sale.tag)
       sendError(res, 503, 'api_error', 'request_not_sold', errorMessage(error))
     }
   }
@@ -332,6 +334,10 @@ export class X402Requests {
     await buyerJson(buyer, withIdentity('/_antseed/channels', key.buyerIdentity))
     // After a seller that it can't pay, the buyer goes on to free ones. The total leaves out cached input, which a seller can charge for alone.
     if (sellers.some((seller) => modelRouteTotalPrice(seller) === 0 && !seller.cachedInputUsdPerMillion)) return Infinity
+    // Other requests could take the credits while a client pays. Those of the default wallet may not even pass the gateway.
+    const sharesWallet = key.buyerIdentity === DEFAULT_BUYER_IDENTITY
+      || this._store.listKeys().some(({ id, status, buyerIdentity }) => id !== key.id && status === 'active' && buyerIdentity === key.buyerIdentity)
+    if (sharesWallet) throw new Error('its key needs a wallet of its own: create the key with --new-identity')
     const { available, stale } = await buyerJson(buyer, withIdentity('/_antseed/balances?fresh=1', key.buyerIdentity)) as Partial<BuyerBalances>
     if (stale) throw new Error('the buyer could not read its credits')
     return Math.floor((decimalToUsdc(available ?? null) ?? 0) / channelUsdc)

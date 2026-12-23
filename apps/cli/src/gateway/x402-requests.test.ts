@@ -126,6 +126,8 @@ async function sell(t: TestContext, daily: number | null = null, shutdownDrainMs
     stop = await start()
   }
   t.after(async () => {
+    // While a test has them mocked, the gateway would never stop, and a failing test would hang.
+    t.mock.timers.reset()
     await stop()
     for (const server of [buyer, facilitator]) server.closeAllConnections()
     await Promise.all([buyer, facilitator].map((server) => new Promise((resolve) => server.close(resolve))))
@@ -788,6 +790,32 @@ test('nobody pays while the buyer has too few credits for one of the sellers tha
   assert.equal(settled.length, payments)
 })
 
+test('nobody pays while other requests can use the credits that a paid seller needs', async (t) => {
+  const { store, key, answers, wallet, logged, settled, ask } = await sell(t)
+  const { preview } = answers
+  const refused = async () => {
+    assert.deepEqual([(await ask('tx-new')).status, settled.length], [503, 0])
+    assert.match(logged.at(-1)!, /needs a wallet of its own/)
+  }
+  const other = store.createKey({ label: 'Other', buyerIdentity: key.buyerIdentity, limits: key.limits, expiresAt: null }).key
+  await refused()
+  store.revokeKey(other.id)
+  const pays = store.database.prepare('UPDATE api_keys SET buyer_identity = ? WHERE id = ?')
+  pays.run('default', key.id)
+  await refused()
+  // A free seller needs none.
+  answers.preview = (res) => json(res, 200, { ...PREVIEW, candidates: [FREE_SELLER] })
+  assert.equal((await ask('tx-1')).status, 200)
+  answers.preview = preview
+  pays.run(key.buyerIdentity, key.id)
+  assert.equal((await ask('tx-2')).status, 200)
+  // Both still count, but not a request that another wallet pays for.
+  const { secret } = store.createKey({ label: 'Its own wallet', buyerIdentity: 'team-b', limits: key.limits, expiresAt: null })
+  assert.equal((await ask(null, {}, { authorization: `Bearer ${secret}` })).status, 200)
+  wallet.balance = { available: '3.000000' }
+  assert.equal((await ask('tx-3')).status, 200)
+})
+
 test('no two requests count on the same credits', async (t) => {
   const { answers, wallet, settled, ask, holdBack } = await sell(t)
   const { settle } = answers
@@ -798,8 +826,14 @@ test('no two requests count on the same credits', async (t) => {
   wallet.balance = new Promise((resolve) => { tell = resolve })
   const both = [ask('tx-1'), ask('tx-2')]
   await waitFor(() => wallet.reads === 2)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   tell({ available: '1.000000' })
   assert.deepEqual((await Promise.all(both)).map(({ status }) => status).sort(), [200, 503])
+  // A channel for the first may have taken them, and the buyer still tell the balance from before it.
+  await refused()
+  t.mock.timers.tick(59_999)
+  await refused()
+  t.mock.timers.tick(1)
   // They are also taken while a request is paid for, and while it is answered.
   const settling = holdBack('settle')
   const third = ask('tx-3')
@@ -812,6 +846,7 @@ test('no two requests count on the same credits', async (t) => {
   await refused()
   answerBuyer()
   assert.equal((await third).status, 200)
+  t.mock.timers.tick(60_000)
   // A request that the buyer does not get takes none.
   answers.settle = (res) => json(res, 200, { success: false, errorReason: 'invalid_exact_canton_insufficient_funds' })
   assert.equal((await ask('tx-4')).status, 402)
