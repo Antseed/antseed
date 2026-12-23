@@ -133,7 +133,8 @@ export function imageDigestBytes32(digest: string): string {
  * inconclusive NONE (never a revocation and never a positive vote). A failed node claim is an
  * affirmative NONE only when the round judged a quote. A provider or GPU claim that failed on an
  * outage is inconclusive too, so a live FULL_STACK is not reported as NODE; one that is absent, was
- * judged and failed, or (the provider's) is not bound to this round leaves NODE.
+ * judged and failed, or (the provider's) is not bound to this round leaves NODE. A GPU outage does not
+ * hide a provider quote that was judged and failed: that is NODE.
  */
 export function teeLevelFromVerify(result: VerifyResult): TeeLevelVerdict {
   const node = claimOf(result, NODE_TEE_CAP_ID)
@@ -165,9 +166,11 @@ export function teeLevelFromVerify(result: VerifyResult): TeeLevelVerdict {
   if (providerBound && gpu?.ok) {
     return { level: TEE_LEVEL.FULL_STACK, imageDigest, claims: [node, bound, provider, gpu], reason: 'node, provider TDX and GPU confidential computing attested', inconclusive: false }
   }
+  // A provider quote that was judged and failed rules out FULL_STACK, whatever the GPU check would have said.
+  const providerFailed = provider?.ok === false && !matchesAny(INCONCLUSIVE_DETAILS, provider.detail)
   // Only an outage counts for the provider: a host that requires its claim gets a failed one from a NODE-only seller too.
   const undecided = provider && !provider.ok && matchesAny(UNREACHABLE_COLLATERAL, provider.detail) ? provider
-    : gpu && !gpu.ok && matchesAny(INCONCLUSIVE_GPU_DETAILS, gpu.detail) ? gpu
+    : gpu && !gpu.ok && !providerFailed && matchesAny(INCONCLUSIVE_GPU_DETAILS, gpu.detail) ? gpu
     : undefined
   if (undecided) {
     return {

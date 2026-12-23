@@ -204,6 +204,31 @@ describe('teeLevelFromVerify', () => {
     }
   })
 
+  it('NODE when the provider quote was judged and failed, whatever kept the GPU check from a verdict', () => {
+    for (const outage of [
+      '[transient] offline GPU verification not yet implemented (ANTSEED_VERIFIER_GPU_MODE=local)',
+      '[transient] NRAS answer could not be read: NRAS response contained no EAR token',
+      '[transient] NRAS request failed: NRAS returned HTTP 503',
+      'EAR signature verification failed: request timed out',
+    ]) {
+      const verdictOf = (claims: Array<ReturnType<typeof node>>) => teeLevelFromVerify({ ok: true, claims: [node(true), bound(true), ...claims, gpu(false, outage)] })
+      for (const failed of ['TCB status not acceptable: OutOfDate', `quote verification failed: Failed to fetch PCK certificate from ${PCK_URL}: 404`]) {
+        expect(verdictOf([provider(false, failed)]), `${failed} / ${outage}`)
+          .toMatchObject({ level: TEE_LEVEL.NODE, imageDigest: `0x${DIGEST}`, inconclusive: false, upstreamAbsent: false })
+      }
+      // FULL_STACK is still possible: the provider passed, sent no quote, or could not be judged either.
+      for (const claims of [
+        [provider(true)],
+        [],
+        [provider(false, 'seller returned no TDX quote')],
+        [provider(false, 'TDX quote was not verified')],
+        [provider(false, 'quote verification failed: fetch failed')],
+      ]) {
+        expect(verdictOf(claims), `${JSON.stringify(claims)} / ${outage}`).toMatchObject({ level: TEE_LEVEL.NONE, inconclusive: true })
+      }
+    }
+  })
+
   it('NODE when the provider and GPU claims are absent, or were judged and failed', () => {
     for (const claims of [
       [],
