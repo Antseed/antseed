@@ -8663,6 +8663,64 @@ test('a seller far slower than usual is given up on so the next seller can answe
   }
 })
 
+test('an image generation slower than the seller usually is still waited for, not generated again by the next seller', async () => {
+  const clock = makeTestClock()
+  const imageSeller = (seed: string, input: number, output: number): PeerInfo => {
+    const peer = makePeer(seed, ['openai'])
+    peer.reputationScore = 80
+    peer.providerPricing = { openai: { defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output }, services: { 'venice-sd35': { inputUsdPerMillion: input, outputUsdPerMillion: output } } } }
+    peer.providerServiceApiProtocols = { openai: { services: { 'venice-sd35': ['openai-images'] } } }
+    peer.providerServiceCapabilities = { openai: { services: { 'venice-sd35': { outputs: ['image'] } } } }
+    return peer
+  }
+  const cheap = imageSeller('a', 1, 2)
+  const pricier = imageSeller('b', 1, 2.4)
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  // Enough history to arm the adaptive timer for the first seller.
+  for (let i = 0; i < 3; i += 1) (proxy as any)._recordSellerSuccess(cheap.peerId, 'venice-sd35', { firstTokenMs: 100, outputTokens: 0, streamed: false })
+  const attempts: string[] = []
+  let finishImage!: () => void
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: { signal: AbortSignal }) => {
+    attempts.push(peer.peerId)
+    if (peer.peerId !== cheap.peerId) return jsonResponse(request.requestId, 200, { data: [{ b64_json: 'second' }] })
+    return new Promise((resolve, reject) => {
+      options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true })
+      finishImage = () => resolve(jsonResponse(request.requestId, 200, { data: [{ b64_json: 'first' }] }))
+    })
+  }
+  const timers: Array<() => void> = []
+  const realSetTimeout = globalThis.setTimeout
+  ;(globalThis as any).setTimeout = (fn: () => void, ms: number) => {
+    // Timers from 30 s up to the two-minute adaptive cap: let them all fire, as if the
+    // generation took longer than they allow but stayed within the seller's request budget.
+    if (ms >= 30_000 && ms <= 120_000) { timers.push(fn); return { unref() {} } as any }
+    return realSetTimeout(fn, ms)
+  }
+  try {
+    let answered = false
+    const pending = invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/images/generations',
+      body: { model: 'venice-sd35', prompt: 'a landscape' },
+    })).finally(() => { answered = true })
+    // Fail, rather than hang, if routing answers without ever reaching a seller.
+    for (let waited = 0; attempts.length === 0; waited += 1) {
+      if (answered) assert.fail(`the proxy answered ${(await pending).statusCode} without dispatching to a seller`)
+      if (waited >= 2_000) assert.fail('no seller was dispatched to within 2 s')
+      await new Promise((resolve) => realSetTimeout(resolve, 1))
+    }
+    for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve))
+    while (timers.length > 0) timers.shift()!()
+    for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve))
+    finishImage()
+    const res = await pending
+    assert.equal(res.statusCode, 200)
+    assert.deepEqual(attempts, [cheap.peerId])
+    assert.equal(JSON.parse(res.body).data[0].b64_json, 'first')
+  } finally {
+    ;(globalThis as any).setTimeout = realSetTimeout
+  }
+})
+
 type DeadlineSendOptions = NodeRequestOptions & { signal: AbortSignal }
 
 /** Waits `ms` on the test's clock, or rejects as soon as the attempt is given up on. */
