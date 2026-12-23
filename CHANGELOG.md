@@ -18,6 +18,7 @@ This project uses selective package publishing. Each release entry lists the pub
 - Gateway (CLI): the console chat's command tool no longer garbles accented, Cyrillic, Chinese, Japanese or emoji text in a command's output when a character falls between two reads or at the output limit.
 - CLI buyer: an image generation or edit (`/v1/images/*`) is no longer abandoned by the adaptive attempt timeout when another seller is available. It waits for the normal request timeout, as video generation already did, so a slow image is not generated a second time by the next seller while the first seller still pays its upstream for it.
 - Model registry (`@antseed/node`, CLI, gateway, desktop): 281 more public models (for example `kimi-k3.1-pro` and `glm-5.3`) are listed, so opt-in telemetry names them instead of `custom_or_unknown`. The gateway console shows tags for 190 of them; the public catalogs give nothing to tag the other 91 with.
+- Buyer proxy (CLI, desktop, gateway): three sellers answering with a server error within a minute are no longer read as the buyer being offline, which cleared their cooldowns and stopped counting seller failures for a minute. When the buyer really is offline, a seller keeps the cooldown its own errors earned before that.
 
 ## 2026-12-23 — CLI 0.1.287, Node 0.2.209, Desktop 0.2.118
 
