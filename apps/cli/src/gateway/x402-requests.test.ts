@@ -706,10 +706,12 @@ test('nobody pays while requests cannot be served, and only the operator learns 
   }
   await refused(/no seller/)
   assert.deepEqual(asked, ['/_antseed/route-preview?model=deepseek-v4-flash&protocol=openai-chat-completions', { allowedPeerIds }])
-  // An older buyer has no preview, or one that ignores the protocol.
+  // The buyer has another seller pinned. An older one has no preview, or one that ignores the protocol.
+  const candidates = [{ peerId: 'a'.repeat(40), eligible: true }]
   for (const [status, preview, reason] of [
+    [200, { protocol: 'openai-chat-completions', pinnedPeerId: 'b'.repeat(40), candidates }, /no seller/],
     [404, {}, /HTTP 404/],
-    [200, { candidates: [{ eligible: true }] }, /too old.*update it$/],
+    [200, { candidates }, /too old.*update it$/],
   ] as const) {
     answers.preview = (res) => json(res, status, preview)
     await refused(reason)

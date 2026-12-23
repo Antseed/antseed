@@ -332,10 +332,15 @@ export class X402Requests {
   /** The sellers that the buyer could send a chat completion for `model` to now. */
   private async _sellersFor(model: string, policy: RoutingPolicy, buyer: BuyerClient): Promise<RoutePreviewCandidate[]> {
     const query = new URLSearchParams({ model, protocol: 'openai-chat-completions' })
-    const { protocol, candidates } = await buyerJson(buyer, `/_antseed/route-preview?${query}`, { policy }) as { protocol?: string | null; candidates: RoutePreviewCandidate[] }
+    const { protocol, pinnedPeerId, candidates } = await buyerJson(buyer, `/_antseed/route-preview?${query}`, { policy }) as {
+      protocol?: string | null
+      pinnedPeerId?: string | null
+      candidates: RoutePreviewCandidate[]
+    }
     // An older buyer ignores the protocol: its candidates may only answer requests of other APIs.
     if (protocol !== query.get('protocol')) throw new Error('the buyer is too old to say who answers chat completions: update it')
-    return candidates.filter(({ eligible }) => eligible)
+    // A buyer with a pinned seller asks no other.
+    return candidates.filter(({ eligible, peerId }) => eligible && (!pinnedPeerId || peerId.toLowerCase() === pinnedPeerId))
   }
 
   /**

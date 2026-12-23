@@ -282,6 +282,12 @@ test('route-preview shares routing logic and explains ineligible sellers', async
   assert.equal(bad.status, 400)
 })
 
+test('route-preview names the pinned seller, which gets every request', async (t) => {
+  const h = await startHarness(t, [cheap, pricey], { pinnedPeerId: pricey.peerId })
+  const preview = await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: withPolicy({}) })
+  assert.equal((await preview.json() as { pinnedPeerId: string }).pinnedPeerId, pricey.peerId)
+})
+
 test('route-preview for one API judges a seller by the provider that a request of that API uses', async (t) => {
   const twoProviders = (first: number, second: number, protocol: string): PeerInfo => ({
     ...makePeer('d', { input: first, output: first, trust: 90 }),
