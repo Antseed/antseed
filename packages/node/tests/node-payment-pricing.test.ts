@@ -2312,10 +2312,11 @@ describe('SellerRequestHandler payment pricing selection', () => {
       headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'k3' })),
     }) });
     await vi.waitFor(() => expect(resolveStanding).toHaveBeenCalledOnce());
-    const draining = handler.drain(1_000);
-    release(null);
-    expect(await draining).toBe(true);
+    // The lookup stays open: the drain does not wait for it.
+    expect(await handler.drain(1_000)).toBe(true);
     await served;
+    release(null);
+    await new Promise((resolve) => setImmediate(resolve));
 
     expect(screen).not.toHaveBeenCalled();
     expect(consume).not.toHaveBeenCalled();

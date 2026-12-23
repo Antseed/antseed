@@ -389,7 +389,7 @@ export class PeerConnection extends EventEmitter {
     while (this.bufferedBytes > 0) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) return false;
-      await new Promise<void>((resolve) => setTimeout(resolve, Math.min(10, remaining)));
+      await new Promise<void>((resolve) => setTimeout(resolve, Math.min(FLUSH_POLL_MS, remaining)));
     }
     return true;
   }

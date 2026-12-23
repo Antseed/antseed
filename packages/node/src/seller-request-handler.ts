@@ -1885,7 +1885,7 @@ export class SellerRequestHandler {
   ): Promise<FreeTierOutcome> {
     const { buyerPeerId, service } = input;
     // No header means the buyer has no codes any more: '' forgets the remembered ones.
-    const standing = await limiter.resolveStanding(buyerPeerId, input.delegationsHeader ?? '');
+    const standing = await this._unlessDraining(limiter.resolveStanding(buyerPeerId, input.delegationsHeader ?? ''));
     // Refused before it is counted: a request that is not served uses up no allowance.
     if (this._draining) return { kind: 'shutting-down' };
     // Token estimation and parsing happen only when a check needs them.
