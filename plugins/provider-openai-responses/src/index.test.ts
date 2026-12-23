@@ -4,6 +4,11 @@ import { dirname, join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { identityFromPrivateKeyHex } from '../../../packages/node/src/p2p/identity.js';
+import { decodeFrame } from '../../../packages/node/src/p2p/message-protocol.js';
+import { decodeHttpResponse, encodeHttpRequest } from '../../../packages/node/src/proxy/request-codec.js';
+import { SellerRequestHandler } from '../../../packages/node/src/seller-request-handler.js';
+import { MessageType } from '../../../packages/node/src/types/protocol.js';
 import plugin, {
   decodeJwtPayload,
   getJwtExpiration,
@@ -1662,7 +1667,7 @@ describe('reasoning efforts from the Codex model list', () => {
 
 describe('seller lanes', () => {
   /** A one-slot provider with lanes, and one request served on its slot: whether it was warm. */
-  const withLanes = async (run: (serve: (turns: number, session: { header?: string; key?: string }) => Promise<boolean>, provider: Provider) => Promise<void>) => {
+  const withLanes = async (run: (serve: (turns: number, session: { header?: string; key?: string }, buyer?: string) => Promise<boolean>, provider: Provider) => Promise<void>) => {
     const authFile = writeAuthFile({ tokens: { access_token: makeJwt({}), account_id: 'acct-file' } });
     const sse = 'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","output":[]}}\n\n';
     globalThis.fetch = vi.fn(async () => new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } })) as unknown as typeof fetch;
@@ -1671,10 +1676,10 @@ describe('seller lanes', () => {
     try {
       const provider = plugin.createProvider({ OPENAI_RESPONSES_AUTH_FILE: authFile, ANTSEED_ALLOWED_SERVICES: 'gpt-5.5', ANTSEED_MAX_CONCURRENCY: '1' }) as Provider;
       let id = 0;
-      await run(async (turns, { header, key }) => {
+      await run(async (turns, { header, key }, buyer = 'a') => {
         const request = {
           requestId: `r${id += 1}`, method: 'POST', path: '/v1/responses',
-          headers: { 'content-type': 'application/json', 'x-antseed-buyer-peer-id': 'a', 'x-antseed-service': 'gpt-5.5', ...(header ? { 'session-id': header } : {}) },
+          headers: { 'content-type': 'application/json', 'x-antseed-buyer-peer-id': buyer, 'x-antseed-service': 'gpt-5.5', ...(header ? { 'session-id': header } : {}) },
           body: new TextEncoder().encode(JSON.stringify({
             model: 'gpt-5.5', instructions: 'Be brief.', ...(key ? { prompt_cache_key: key } : {}),
             input: Array.from({ length: turns }, (_, i) => ({ role: 'user', content: `${i} ${'u'.repeat(12_000)}` })),
@@ -1694,6 +1699,46 @@ describe('seller lanes', () => {
       rmSync(dirname(authFile), { recursive: true, force: true });
     }
   };
+
+  it('learn nothing from a failed stream that a non-streaming caller gets as a 502', async () => {
+    await withLanes(async (serve, provider) => {
+      const { lanes } = (provider as unknown as { inner: { _relay: { lanes: { mu: number; active: number } } } }).inner._relay;
+      const answer = globalThis.fetch;
+      globalThis.fetch = vi.fn(async () => new Response(
+        'event: response.failed\ndata: {"type":"response.failed","response":{"id":"resp_1","status":"failed","error":{"type":"server_error","message":"backend failed"}}}\n\n',
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      )) as unknown as typeof fetch;
+      const buyer = 'a'.repeat(40);
+      const statuses: number[] = [];
+      // The node's own request handler, for a buyer whose channel always pays.
+      const { mux } = new SellerRequestHandler({
+        identity: identityFromPrivateKeyHex('11'.repeat(32)), providers: [provider as never], sessionTracker: null, channelsClient: {} as never, announcer: null, emit: () => false,
+        sellerPaymentManager: {
+          connectionsClosed: false, hasSession: () => true, getChannelByPeer: () => ({ sessionId: 's', authMax: '1' }), getAcceptedCumulative: () => 0n, getCumulativeSpend: () => 0n,
+          getEffectiveReserveMax: () => 1_000_000_000n, isChannelBlocked: () => false, hasClosingChannel: () => false, waitForPendingAuths: async () => {}, isTopUpRunning: () => false,
+          isTopUpPendingFor: () => false, beginBillableRequest: () => {}, endBillableRequest: () => {}, recordSpend: () => {}, isOneOffChannel: () => false,
+          getPaymentRequirements: () => ({ minBudgetPerRequest: '1', suggestedAmount: '1' }),
+        } as never,
+      }).handleConnection({
+        on: () => {}, hasRemoteCapability: () => false, remoteAddress: '203.0.113.7',
+        send: (frame: Uint8Array) => {
+          const { message } = decodeFrame(frame)!;
+          if (message.type === MessageType.HttpResponse) statuses.push(decodeHttpResponse(message.payload).statusCode);
+        },
+      } as never, buyer, { sendNeedAuth: () => {}, sendPaymentRequired: () => {} } as never);
+      await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({
+        requestId: 'failed', method: 'POST', path: '/v1/responses', headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({
+          model: 'gpt-5.5', instructions: 'Be brief.', prompt_cache_key: 'conv-1', input: [{ role: 'user', content: `0 ${'u'.repeat(12_000)}` }],
+        })),
+      }) } as never);
+      expect(statuses).toEqual([502]);
+      expect(lanes).toMatchObject({ mu: 2000, active: 0 });
+      globalThis.fetch = answer;
+      expect(await serve(2, { key: 'conv-1' }, buyer)).toBe(false);
+      expect(await serve(3, { key: 'conv-1' }, buyer)).toBe(true);
+    });
+  });
 
   it('serve a request on the slot taken for it', async () => {
     await withLanes(async (serve, provider) => {

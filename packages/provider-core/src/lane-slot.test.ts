@@ -180,17 +180,18 @@ describe('a slot held for one request', () => {
     expect(await serve(chat('r2', 'a', 2))).toMatchObject({ warm: false });
   });
 
-  it('counts no service time when one of an agent\'s calls was cut, and keeps the prompt that was answered', async () => {
+  it('learns nothing from an agent whose later call was cut', async () => {
     const { provider, lanes, take, serve } = seller();
     const request = chat('r1', 'a');
     const slot = await take(request);
     await provider.handleRequest(request);
     fetchMock.mockResolvedValueOnce(cutStream());
     await provider.handleRequestStream({ ...request }, { onResponseStart: () => {}, onResponseChunk: () => {} });
-    slot.release();
+    slot.release(true);
     expect(lanes.mu).toBe(2000);
-    expect(await serve(chat('r2', 'a', 2))).toMatchObject({ warm: true });
+    expect(await serve(chat('r2', 'a', 2))).toMatchObject({ warm: false });
     expect(lanes.mu).toBeLessThan(2000);
+    expect(await serve(chat('r3', 'a', 3))).toMatchObject({ warm: true });
   });
 });
 
@@ -474,6 +475,41 @@ describe('an agent on a slot', () => {
     expect(plain.receipts).toHaveLength(1);
     expect(await streamedAnswer(true, 1000)).toEqual(plain);
     expect(await streamedAnswer(true, SLOT_IDLE_MS + 5000)).toEqual(plain);
+  });
+
+  it.each([1000, SLOT_IDLE_MS])('starts no new call for a tool that returns after the provider stopped (%i ms in)', async (toolMs) => {
+    const { provider, lanes } = seller();
+    fetchMock.mockResolvedValueOnce(toolCall());
+    let finishTool: ((result: string) => void) | undefined;
+    const node = sellerNode(agentOver(provider, () => new Promise((resolve) => { finishTool = resolve; })));
+    const sent = node.send(chat('r1', BUYER));
+    await vi.waitFor(() => expect(finishTool).toBeDefined());
+    await vi.advanceTimersByTimeAsync(toolMs);
+    const held = toolMs < SLOT_IDLE_MS ? 1 : 0;
+    expect(lanes.active).toBe(held);
+    await provider.stop!();
+    const { admittedCold } = lanes.stats;
+    finishTool!('late');
+    await sent;
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(lanes.stats.admittedCold).toBe(admittedCold);
+    expect(lanes.active).toBe(0);
+    expect(node.billed).toEqual([0n]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('lets a call that runs when the provider stops finish', async () => {
+    const { provider, lanes, take } = seller();
+    let finish!: (response: Response) => void;
+    fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve; }));
+    const request = chat('r1', 'a');
+    const slot = await take(request);
+    const running = provider.handleRequest(request);
+    await provider.stop!();
+    finish(json(200));
+    expect((await running).statusCode).toBe(200);
+    slot.release();
+    expect(lanes.active).toBe(0);
   });
 
   it('holds no slot for a tool that never returns', async () => {

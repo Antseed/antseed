@@ -543,6 +543,21 @@ describe('payment around a provider slot', () => {
     });
   });
 
+  it.each<[string, boolean, Provider['handleRequestStream']]>([
+    ['an answer', false, async (req) => ({ requestId: req.requestId, statusCode: 200, headers: {}, body: Buffer.from('{"choices":[]}') })],
+    ['an error answer', true, async (req) => ({ requestId: req.requestId, statusCode: 502, headers: {}, body: Buffer.from('{"error":{}}') })],
+    ['a provider that throws after its stream started', true, async (req, callbacks) => {
+      callbacks.onResponseStart({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
+      throw new Error('upstream down');
+    }],
+  ])('tells the slot whether the request failed: %s', async (_name, failed, handleRequestStream) => {
+    const release = vi.fn();
+    const seller = makeSeller(async () => ({ slot: slot(release) }));
+    seller.provider.handleRequestStream = handleRequestStream;
+    await seller.send('req-1', { body: Buffer.from(JSON.stringify({ model: 'test-model', stream: true, messages: [{ role: 'user', content: 'hi' }] })) });
+    expect(release.mock.calls).toEqual([[failed]]);
+  });
+
   it('frees the slot when the provider fails', async () => {
     const queue = makeQueue();
     const seller = makeSeller(queue.acquireSlot);

@@ -32,8 +32,9 @@ export interface ProviderSlot {
    */
   bind(req: SerializedHttpRequest): void;
   /**
-   * Frees the slot for good. `failed` when the answer was a stream that
-   * reported an error of its own. Calling it again does nothing.
+   * Frees the slot for good. `failed` when the request ended in an error,
+   * also one inside a stream that started with 200. Calling it again does
+   * nothing.
    */
   release(failed?: boolean): void;
 }

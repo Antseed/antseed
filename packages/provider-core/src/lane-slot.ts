@@ -43,10 +43,13 @@ export class LaneSlot implements ProviderSlot {
     this._startIdle();
   }
 
-  /** The slot `request` runs on, or null: none, one already released, or one given to another buyer or service. */
+  /**
+   * The slot `request` runs on, or null: none, one already released, one given to another buyer or service, or any
+   * once the lanes are closed, so a tool that returns after the provider stopped starts no new call.
+   */
   static of(request: SerializedHttpRequest, lanes: SellerLanes, buyer: string, service: string): LaneSlot | null {
     const slot = (request as MarkedRequest)[SLOT];
-    return slot && !slot._released && slot._lanes === lanes && slot._request.buyer === buyer && slot._request.service === service ? slot : null;
+    return slot && !slot._released && !lanes.closed && slot._lanes === lanes && slot._request.buyer === buyer && slot._request.service === service ? slot : null;
   }
 
   bind(request: SerializedHttpRequest): void {
@@ -60,8 +63,6 @@ export class LaneSlot implements ProviderSlot {
       this._held = true;
       this._admission = this._lanes.resume({ ...this._request, warm: this._admission.warm, matchedTokens: 0 });
     }
-    // The first answer was a good one: the agent goes on from it.
-    this._remember();
     this._succeeded ??= true;
   }
 
@@ -76,14 +77,10 @@ export class LaneSlot implements ProviderSlot {
     if (this._released) return;
     this._released = true;
     this._stopIdle();
-    if (failed) this._succeeded = false;
-    else this._remember();
+    if (failed) this._succeeded &&= false;
+    // That upstream now caches the buyer's prompt.
+    else if (this._answeredBy !== null) this._lanes.recordCompleted(this._request.warmKey(this._answeredBy), this._request.prompt);
     this._giveBack();
-  }
-
-  /** That upstream now caches the buyer's prompt. Recording it again only renews it. */
-  private _remember(): void {
-    if (this._answeredBy !== null) this._lanes.recordCompleted(this._request.warmKey(this._answeredBy), this._request.prompt);
   }
 
   private _giveBack(): void {

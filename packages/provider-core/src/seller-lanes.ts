@@ -226,6 +226,8 @@ export class SellerLanes {
     this.stats.ceffMin = this._ceff;
   }
 
+  /** Whether it was closed: nothing new starts. */
+  get closed(): boolean { return this._closed; }
   get active(): number { return this._slots.size; }
   get queued(): number { return this._warmQueue.length + this._coldQueue.length; }
   /** The effective limit (`C_eff`). */

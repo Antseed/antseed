@@ -294,8 +294,8 @@ interface BuyerUsageHold {
   tokens: number;
   /** The provider's slot, from its grant until the request ends. */
   slot: ProviderSlot | null;
-  /** The answer was a stream that reported an error of its own. */
-  streamFailed: boolean;
+  /** The request ended in an error, also one inside a stream that started with 200. */
+  failed: boolean;
 }
 
 /** Why a request got no slot: a full queue, a buyer that left, a payment that changed while it waited, or a provider that threw. */
@@ -1563,7 +1563,7 @@ export class SellerRequestHandler {
         if (isBillable) spm!.endBillableRequest(buyerPeerId);
         const reportedUsage = responseUsage.freshInputTokens + responseUsage.outputTokens;
         // A served answer with no usage figure, reported or estimated, counts as what was reserved for it.
-        usageHold.streamFailed = streamOutcome.failed;
+        usageHold.failed = failureMessage !== null || streamOutcome.failed || statusCode >= 400;
         usageHold.tokens = statusCode < 400 && reportedUsage + responseUsage.cachedInputTokens === 0 ? usageHold.estimate : reportedUsage;
       }
     };
@@ -1577,11 +1577,11 @@ export class SellerRequestHandler {
         );
         return;
       }
-      const usageHold: BuyerUsageHold = { reservation: null, estimate: 0, tokens: 0, slot: null, streamFailed: false };
+      const usageHold: BuyerUsageHold = { reservation: null, estimate: 0, tokens: 0, slot: null, failed: false };
       try {
         await handleProxyRequest(request, usageHold);
       } finally {
-        usageHold.slot?.release(usageHold.streamFailed);
+        usageHold.slot?.release(usageHold.failed);
         usageHold.reservation?.finish(usageHold.tokens);
         this._inFlightRequestBytes.release(bodyBytes);
       }
