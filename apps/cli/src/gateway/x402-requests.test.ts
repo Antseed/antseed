@@ -750,6 +750,28 @@ test('of five requests at once a payer gets four, and more once they are answere
   assert.equal((await ask('tx-10')).status, 200)
 })
 
+test('a payer gets no more than four requests at once from free sellers either', async (t) => {
+  const { answers, logged, settled, ask } = await sell(t, 0)
+  const { settle, verify } = answers
+  answers.verify = (res) => json(res, 200, { isValid: true, payer: 'a' })
+  const settling: Array<() => unknown> = []
+  answers.settle = (...args) => settling.push(() => settle(...args))
+  const paying = [1, 2, 3, 4].map((payment) => ask(`tx-${payment}`))
+  await waitFor(() => settling.length === paying.length)
+  answers.settle = settle
+  assert.equal((await ask('tx-5')).error?.code, 'sold_out')
+  assert.match(logged.at(-1)!, /^gateway cannot sell a request: a has 4 other requests/)
+  assert.equal(settled.length, 4)
+  for (const answer of settling) answer()
+  assert.deepEqual((await Promise.all(paying)).map(({ status }) => status), [200, 200, 200, 200])
+  assert.equal((await ask('tx-5')).status, 200)
+  // Others are served meanwhile, and a failed request counts for a while.
+  answers.buyer = (res) => json(res, 502, {})
+  for (const code of [...Array(4).fill('request_failed'), 'sold_out']) assert.equal((await ask('tx-6')).error.code, code)
+  answers.verify = verify
+  assert.equal((await ask('tx-7')).error.code, 'request_failed')
+})
+
 test('a failed request holds its room for a while too, and a payer can only have four of them', async (t) => {
   // Room for six.
   const { answers, served, ask } = await sell(t, 1_800_000)

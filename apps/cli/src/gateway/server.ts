@@ -769,9 +769,10 @@ export class GatewayServer {
 
   /** The request's tag; a request needing budget admission runs preflight and checks its caps first (when one is spent, 402 is answered here, or 503 to a client that pays per request). */
   private async _admit(res: http.ServerResponse, needsBudgetAdmission: boolean, key: ApiKeyRecord, context: KeyContext, options: AdmitOptions): Promise<{ tag: string; remainingUsdc: number | null } | null> {
-    if (!needsBudgetAdmission) return { tag: options.payment?.tag ?? newRequestTag(), remainingUsdc: null }
     const sold = Boolean(options.payment)
-    const capped = this._options.accounting.hasBudgets(key, context)
+    // A sold request always holds something: that is how the requests of its payer are counted.
+    if (!needsBudgetAdmission && !sold) return { tag: newRequestTag(), remainingUsdc: null }
+    const capped = needsBudgetAdmission && this._options.accounting.hasBudgets(key, context)
     // Caps are only as good as the spend that reaches the ledger, so a key
     // with caps fails closed while its buyer is not reporting spend.
     if (capped) {
@@ -787,7 +788,7 @@ export class GatewayServer {
         return null
       }
     }
-    const admission = this._options.accounting.admit(key, context, options)
+    const admission = this._options.accounting.admit(key, context, { ...options, free: !needsBudgetAdmission })
     if (admission.ok) return { tag: admission.tag, remainingUsdc: admission.remainingUsdc }
     if (admission.breach === null) {
       if (admission.reason === 'video_pricing') {

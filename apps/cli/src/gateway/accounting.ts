@@ -151,6 +151,8 @@ export interface AdmitOptions {
   videoJob?: string
   /** What buys a request without an API key: it is admitted before it is paid, and again once it is, in the room that it holds. */
   payment?: RequestPayment | null
+  /** Only free sellers may serve it, so it needs no room. */
+  free?: boolean
 }
 
 export type Admission =
@@ -502,7 +504,7 @@ export class GatewayAccounting {
    * admitted without its own commitment (`videoJob`), which they would
    * otherwise count twice.
    */
-  admit(key: ApiKeyRecord, context: KeyContext = this._context(key), { videoCreate = false, videoJob, payment }: AdmitOptions = {}): Admission {
+  admit(key: ApiKeyRecord, context: KeyContext = this._context(key), { videoCreate = false, videoJob, payment, free = false }: AdmitOptions = {}): Admission {
     const now = this._now()
     // Nobody pays for a request that may cost more than is left. One that is paid has its room already, and a request
     // with a key that came after it may have gone over the cap since.
@@ -513,9 +515,9 @@ export class GatewayAccounting {
     // or already charged: the buyer charges a job once) has none to come: its own polls and download are
     // admitted even when other spend has filled the caps since, so the job can always finish (or be retired).
     const own = videoJob ? this._videoCommitments.get(videoJob) : undefined
-    if (own && own.keyId === key.id && own.expiresAt > now) {
-      const tag = newRequestTag()
-      this._holds.set(tag, { keyId: key.id, memberId: key.ownerMemberId, workspaceId: key.workspaceId, amountUsdc: 0, finished: false, timer: null, videoJob })
+    if (free || (own && own.keyId === key.id && own.expiresAt > now)) {
+      const tag = payment?.tag ?? newRequestTag()
+      this._holds.set(tag, { keyId: key.id, memberId: key.ownerMemberId, workspaceId: key.workspaceId, amountUsdc: 0, finished: false, timer: null, videoJob, payment })
       return { ok: true, tag, remainingUsdc: null }
     }
     let remainingUsdc: number | null = null
