@@ -9,7 +9,7 @@
  * A stream is read once, as it arrives, by `SseStreamTracker`, in memory that
  * does not grow with the stream: every check of a stream reads its summary.
  */
-import { isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter'
+import { extractUsage, isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter'
 import type { FinishReason } from '../telemetry/buyer.js'
 
 type Json = Record<string, unknown>
@@ -65,6 +65,47 @@ function detachSlice(text: string, start: number, end: number): string {
   if (len === 0) return ''
   const slice = start === 0 && end === text.length ? text : text.slice(start, end)
   return text.length >= 1024 && len * 4 < text.length ? Buffer.from(slice).toString() : slice
+}
+
+/** Error codes and types that say the seller failed. Any other may be the request's own fault. */
+const SELLER_ERROR_IDS = new Set<unknown>([
+  429, 500, 502, 503, 504, 529, 'api_error', 'internal_error', 'internal_server_error', 'overloaded_error',
+  'rate_limit_error', 'rate_limit_exceeded', 'server_error', 'service_unavailable', 'upstream_error',
+])
+
+const isBlank = (value: unknown): boolean => value === undefined || value === null || value === ''
+
+/** An Anthropic `message_start` that only names the message: no content, no stop reason, and no usage as billing reads it. */
+function isBareMessageStart(event: Json): boolean {
+  const message = asObject(event['message'])
+  const content = message?.['content']
+  return event['type'] === 'message_start' && message !== null && Array.isArray(content) && content.length === 0
+    && Object.entries(event).every(([key, value]) => key === 'type' || key === 'message' || isBlank(value))
+    && Object.entries(message).every(([key, value]) => isBlank(value) || key === 'content'
+      || (key === 'usage' ? asObject(value) !== null : ['id', 'type', 'role', 'model'].includes(key) && typeof value === 'string'))
+    && Object.values(extractUsage(event)).every((tokens) => tokens === 0)
+}
+
+/** Reads one frame of a stream that has had no content: anything not known to carry none counts as content. */
+function preContentFrame(event: Json, name: string): 'opening' | 'failed' | 'content' {
+  if (isBareMessageStart(event)) return name === 'error' ? 'content' : 'opening'
+  const response = asObject(event['response'])
+  if (!isBlank(event['usage']) || !isBlank(response?.['usage']) || asObject(event['message']) || hasItems(response?.['output'])) return 'content'
+  const choices = event['choices']
+  if (isStreamError(event) || name === 'error') {
+    const errors = [event['error'], response?.['error']].map(asObject)
+    const ids = [event['code'], isStreamErrorType(event['type']) ? null : event['type'], ...errors.flatMap((error) => [error?.['code'], error?.['type']])]
+      .filter((id) => !isBlank(id))
+    return choices === undefined && ids.length > 0 && ids.every((id) => SELLER_ERROR_IDS.has(id)) ? 'failed' : 'content'
+  }
+  if (event['type'] === 'response.created' || event['type'] === 'response.in_progress') return 'opening'
+  return Array.isArray(choices) && choices.length > 0 && choices.every((raw) => {
+    const choice = asObject(raw)
+    const delta = asObject(choice?.['delta'])
+    return choice !== null && delta !== null && hasText(delta['role'])
+      && Object.entries(choice).every(([key, value]) => key === 'index' || key === 'delta' || isBlank(value))
+      && Object.entries(delta).every(([key, value]) => key === 'role' || isBlank(value))
+  }) ? 'opening' : 'content'
 }
 
 /** Accumulates what an answer contained, from a full JSON body or from stream events. */
@@ -423,6 +464,8 @@ export class SseStreamTracker {
   /** What arrived outside a complete event: in lines read on their own, and in a last event with no blank line after it. */
   private readonly loose = new AnswerContent()
   private summary: SseStreamSummary | null = null
+  /** Whether content came yet, and if not, whether a seller's error event did. */
+  preContent: 'opening' | 'failed' | 'content' = 'opening'
   private sawEvent = false
   private anthropicStream = false
   private ended = false
@@ -446,6 +489,7 @@ export class SseStreamTracker {
 
   constructor(contentType: string | undefined) {
     this.sse = isSseContentType(contentType)
+    if (!this.sse) this.preContent = 'content'
   }
 
   feed(chunk: Uint8Array): void {
@@ -603,6 +647,7 @@ export class SseStreamTracker {
    */
   private consumePendingEvent(name: string, closed: boolean): void {
     const pending = this.readPendingData()
+    if (this.preContent !== 'content') this.readPreContent(pending, name, closed)
     if (pending?.kind === 'json') {
       if (isStreamError(pending.event)) this.hasError = true
       if (closed) {
@@ -632,6 +677,14 @@ export class SseStreamTracker {
       if (closed) this.dispatchOverflow(name)
       else this.loose.answered = true
     }
+  }
+
+  private readPreContent(pending: PendingData, name: string, closed: boolean): void {
+    if (this.dataLineCount === 0 && name === '' && this.fieldName === '') return // A comment, or nothing.
+    if (closed && pending?.kind === 'json') this.preContent = preContentFrame(typedEvent(pending.event, name), name)
+    // The plain-text error frame a seller sends when its provider throws.
+    else if (closed && pending === null && name === 'error' && this.dataLineCount === 1 && !this.data.text.startsWith('{')) this.preContent = 'failed'
+    else if (this.preContent !== 'failed' || pending?.kind !== 'done') this.preContent = 'content'
   }
 
   /**

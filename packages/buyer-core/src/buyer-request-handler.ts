@@ -908,7 +908,7 @@ export class BuyerRequestHandler {
           // for it is the next frame, travels on another mux, and is judged
           // against this. A 402 the buyer retries leaves nothing to charge.
           if (negotiator && !isFreeService && !startsPaymentNegotiation(answer)) {
-            this._estimatePaidCost(negotiator, peer, plainReq, answer, requestedService);
+            this._estimatePaidCost(negotiator, peer, plainReq, answer, requestedService, session ? undefined : (wireResponse ?? answer).body);
           }
         } finally {
           // Only after it is priced: a NeedAuth waiting on the verification must find what is owed for it.
@@ -1039,6 +1039,7 @@ export class BuyerRequestHandler {
     request: SerializedHttpRequest,
     response: SerializedHttpResponse,
     service: string | undefined,
+    sentBody: Uint8Array | undefined,
   ): void {
     const { requestId } = request;
     if (isCoveredByFreeAllowance(response)) {
@@ -1046,7 +1047,7 @@ export class BuyerRequestHandler {
       negotiator.bpm.markRequestCovered(peer.peerId, requestId);
       return;
     }
-    negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body);
+    negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body, sentBody);
   }
 
   private _prepareDirectFreeUsageOpen(peer: BuyerPeerView, conn: BuyerConnection, freeTierDelegations: string | null): void {

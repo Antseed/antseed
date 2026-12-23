@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
+import { failedStreamOwesNothing, usageForBilling } from '@antseed/buyer-core';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
-import { estimateTokensFromBytes, estimateTokensFromBytesSampled, estimateTokensFromText } from '../src/payments/pricing.js';
+import { computeCostUsdc, estimateTokensFromBytes, estimateTokensFromBytesSampled, estimateTokensFromText } from '../src/payments/pricing.js';
 import { decodeHttpResponse, decodeHttpResponseChunk, encodeHttpRequest } from '../src/proxy/request-codec.js';
 import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import { MessageType } from '../src/types/protocol.js';
@@ -23,7 +24,7 @@ const textDelta = (content: string): string => chunk({ choices: [{ index: 0, del
 const DONE = 'data: [DONE]\n\n';
 
 /** A provider that streams `events`, as a relay does. */
-function streamingProvider(events: string[], pricing = PRICE): Provider {
+function streamingProvider(events: string[], pricing = PRICE, firstFrame = ''): Provider {
   return {
     name: 'p',
     services: ['test-model'],
@@ -32,7 +33,7 @@ function streamingProvider(events: string[], pricing = PRICE): Provider {
     handleRequest: vi.fn(),
     handleRequestStream: vi.fn(async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {
       const headers = { 'content-type': 'text/event-stream' };
-      callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array(0) });
+      callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: encoder.encode(firstFrame) });
       for (const event of events) callbacks.onResponseChunk({ requestId: request.requestId, data: encoder.encode(event), done: false });
       callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
       return { requestId: request.requestId, statusCode: 200, headers, body: encoder.encode(events.join('')) };
@@ -282,6 +283,33 @@ describe('seller billing of an answer without a usage report', () => {
     const { spent, needAuth } = await serve(streamingProvider([textDelta('Seeds store'), 'event: error\ndata: upstream dropped\n\n']));
     expect(needAuth?.lastRequestCost).toBe('0');
     expect(spent).toBe(0n);
+  });
+
+  it('charges nothing for every stream the buyer refuses to be charged for', async () => {
+    const usage = chunk({ choices: [], usage: { prompt_tokens: 3, completion_tokens: 2 } });
+    const errors = ['event: error\ndata: upstream dropped\n\n', 'data: {"error":{"message":"busy"}}\n\n', 'data: {"type":"error","error":{"type":"overloaded_error"}}\n\n', 'data: {"type":"response.failed","response":{"error":{"code":"server_error"}}}\n\n', 'event: error\rdata: upstream dropped\r\r'];
+    const refused: string[] = [];
+    for (const before of [[], [chunk({ choices: [{ index: 0, delta: { role: 'assistant' } }] })], [chunk({ type: 'message_start', message: { type: 'message', content: [], usage: { input_tokens: 0, output_tokens: 0 } } })], [textDelta('Seeds')], [usage], [textDelta('Seeds'), usage]]) {
+      for (const ending of [[], ...errors.map((error) => [error]), ...errors.map((error) => [error, usage]), [DONE]]) {
+        const events = [...before, ...ending];
+        if (!failedStreamOwesNothing(encoder.encode(events.join('')))) continue;
+        refused.push(events.join(''));
+        expect((await serve(streamingProvider(events))).spent, events.join('')).toBe(0n);
+      }
+    }
+    // Four readable errors, after nothing, an opening frame of either API or text; never with a usage report.
+    expect(refused).toHaveLength(16);
+  });
+
+  it('bills a stream by its first frame too, as the buyer prices it', async () => {
+    const usage = chunk({ choices: [], usage: { prompt_tokens: 1000, completion_tokens: 20 } });
+    for (const [firstFrame, tokens] of [[usage, 1020], ['event: error\ndata: upstream dropped\n\n', 0]] as const) {
+      const { response, chunks, spent } = await serve(streamingProvider([textDelta('Seeds')], PRICE, firstFrame));
+      const sent = Buffer.concat([response.body, Buffer.from(chunks.join(''))]);
+      const priced = usageForBilling(REQUEST_BODY, { statusCode: 200, body: sent }).usage;
+      expect(priced.inputTokens + priced.outputTokens).toBe(tokens);
+      expect(spent).toBe(computeCostUsdc(priced.freshInputTokens, priced.outputTokens, PRICE, priced.cachedInputTokens));
+    }
   });
 
   it('ends a stream the provider fails mid-line or mid-event with an error event of its own, and charges nothing by estimate', async () => {

@@ -1256,6 +1256,17 @@ describe('BuyerPaymentNegotiator', () => {
       expect(vi.mocked(bpm.recordAndPersistTokens).mock.calls).toEqual(answers.map(() => [peer.peerId, 0, 0]));
     });
 
+    it('still records an image stream that failed, which is priced by its images', () => {
+      (bpm.getRequestBilling as ReturnType<typeof vi.fn>).mockReturnValue({
+        context: { sellerPeerId: SELLER_PEER_ID, provider: 'openai', service: 'm', serviceApiProtocol: 'openai-images' },
+        requestFacts: { kind: 'image', image: { model: 'm', size: 'auto', quality: 'auto', requestedImages: 1 } },
+        unitModel: { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] },
+      });
+      const body = enc.encode('event: error\ndata: upstream dropped\n\n');
+      negotiator.estimateCostFromResponse(peer, { requestId: 'r', statusCode: 200, headers: {}, body }, 'm', 'r', undefined, body);
+      expect(bpm.recordDeliveredResponse).toHaveBeenCalledOnce();
+    });
+
     it('prices a stream written with no blank lines between its events by the same estimate', () => {
       const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Tell me about seeds.' }], stream: true }));
       const body = 'data: {"choices":[{"index":0,"delta":{"content":"Seeds "}}]}\ndata: {"choices":[{"index":0,"delta":{"content":"grow."}}]}\ndata: [DONE]\n';

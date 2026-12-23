@@ -37,7 +37,7 @@ import { debugLog, debugWarn } from './debug.js';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
 import { parseResponseUsage } from './response-usage.js';
-import { usageForBilling } from './estimated-usage.js';
+import { failedStreamOwesNothing, streamReportedFailure, usageForBilling } from './estimated-usage.js';
 import { computeCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
@@ -1179,6 +1179,8 @@ export class BuyerPaymentNegotiator {
     requestId?: string,
     /** The body the request was sent with: a chat answer with no usage figure is priced by the same estimate the seller bills. */
     requestBody?: Uint8Array,
+    /** All the seller sent, a live stream's first frame included; not for an answer sealed to a worker, which its own usage judges. */
+    sentBody?: Uint8Array,
   ): void {
     // Post-response cost estimation feeds the next SpendingAuth. Token pricing
     // stays on computeCostUsdc; image unit billing is an optional surcharge.
@@ -1235,8 +1237,12 @@ export class BuyerPaymentNegotiator {
     if (unitBilling && requestId) {
       this._bpm.recordObservedUnitUsage(requestId, unitBilling.usage);
     }
+    // A live stream's first frame, which `response` lacks, adds to the price only if the stream did not fail.
+    const tokenBody = unitBilling ? undefined : sentBody;
+    const owesNothing = tokenBody !== undefined && failedStreamOwesNothing(tokenBody);
+    const sent = tokenBody && (owesNothing || !streamReportedFailure(tokenBody)) ? { ...response, body: tokenBody } : response;
     const usage = unitBilling?.tokenUsage
-      ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
+      ?? (requestBody ? usageForBilling(requestBody, sent).usage : parseResponseUsage(sent.body));
     const pricing = billingEntry?.tokenPricing
       ?? this._bpm.getSessionPricing(peer.peerId, service)
         ?? this._peerDefaultPricing(peer);
@@ -1248,9 +1254,10 @@ export class BuyerPaymentNegotiator {
     if (costUsdc <= 0n && !pricing && !unitBilling) return;
 
     // What the seller may charge for this response, with its NeedAuth or
-    // through the buyer's own signing before a close. An error answer is not a
-    // delivered response: nothing is owed for it, either way.
-    if (requestId && response.statusCode < 400) this._bpm.recordDeliveredResponse(peer.peerId, requestId, {
+    // through the buyer's own signing before a close. An error answer, or a stream that
+    // failed with no usage, is not a delivered response: nothing is owed for it, either way.
+    const delivered = response.statusCode < 400 && !owesNothing;
+    if (requestId && delivered) this._bpm.recordDeliveredResponse(peer.peerId, requestId, {
       costUsdc,
       service,
       usage: {
@@ -1260,7 +1267,7 @@ export class BuyerPaymentNegotiator {
         ...(unitBilling ? { unitUsage: unitBilling.usage } : {}),
       },
     });
-    if (response.statusCode < 400) this._lastResponseCost.set(peer.peerId, {
+    if (delivered) this._lastResponseCost.set(peer.peerId, {
       costUsdc,
       inputTokens: BigInt(usage.inputTokens),
       outputTokens: BigInt(usage.outputTokens),

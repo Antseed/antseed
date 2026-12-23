@@ -948,6 +948,7 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
     verificationStorage?: { insertResponseAuth: (record: StoredResponseAuth, context?: ResponseAuthContext) => void } | null;
     waitForResponseAuth?: () => Promise<StoredResponseAuth>;
     workerE2E?: WorkerE2EClient | null;
+    negotiator?: unknown;
   }) {
     let onResponse: ProxyAnswer | null = null;
     let onChunk: ((chunk: SerializedHttpResponseChunk) => void | Promise<void>) | null = null;
@@ -969,7 +970,7 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
       { maxStreamBufferBytes: options.maxStreamBufferBytes, maxStreamDurationMs: 60_000 },
       {
         localPeerId: toPeerId('4'.repeat(40)),
-        negotiator: null,
+        negotiator: (options.negotiator ?? null) as never,
         verificationStorage: options.verificationStorage ?? null,
         verificationSampler: null,
         getConnection: async () => connection as never,
@@ -1165,6 +1166,20 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
     expect(seenChunks).toEqual([chunkBody]);
     expect(res.body).toEqual(chunkBody);
     expect(cancelProxyRequest).not.toHaveBeenCalled();
+  });
+
+  it('prices a live stream with all the seller sent, its first frame included', async () => {
+    const { negotiator } = makeHandler([]);
+    const { handler, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({ negotiator });
+    const req = chatRequest('live-priced');
+    const pending = handler.sendRequest(chatPeer(), req, { onResponseStart: () => {}, onResponseChunk: () => {} });
+    await waitUntilRegistered();
+    emitStart(req.requestId, 200, { 'content-type': 'text/event-stream' }, encoder.encode('event: error\ndata: x\n\n'));
+    await emitChunk({ requestId: req.requestId, data: encoder.encode(': end\n\n'), done: true });
+    await pending;
+    const [, priced, , , , sent] = negotiator.estimateCostFromResponse.mock.calls[0]! as unknown as [unknown, SerializedHttpResponse, unknown, unknown, unknown, Uint8Array];
+    expect(new TextDecoder().decode(priced.body)).toBe(': end\n\n');
+    expect(new TextDecoder().decode(sent)).toBe('event: error\ndata: x\n\n: end\n\n');
   });
 
   const makeSealedWorkerPeer = (): BuyerPeerView => {
