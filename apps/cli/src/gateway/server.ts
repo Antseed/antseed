@@ -564,7 +564,7 @@ export class GatewayServer {
       }
       const tag = sale?.tag ?? admission.tag
       if (sales && sale && !sale.reserved) {
-        await sales.reserve(res, sale, policy.policy, this._options)
+        await sales.reserve(res, sale, key, policy.policy, this._options)
         return
       }
 

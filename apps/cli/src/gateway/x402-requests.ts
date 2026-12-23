@@ -1,18 +1,18 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import * as http from 'node:http'
-import { ANTSEED_FAULT_ATTRIBUTION_HEADER } from '@antseed/node'
+import { ANTSEED_FAULT_ATTRIBUTION_HEADER, modelRouteTotalPrice, type BuyerChannelSummary } from '@antseed/node'
 import { z } from 'zod'
 import type { RoutePreviewCandidate } from '../proxy/buyer-proxy.js'
 import { ChainReadCache } from '../proxy/chain-read-cache.js'
 import { GATEWAY_CONTROL_HEADER, type RoutingPolicy } from '../routing-policy/policy.js'
 import { newRequestTag } from './accounting.js'
-import { buyerJson, defaultBuyerClient, type BuyerClient } from './console-api/handlers/network-buyer.js'
+import { buyerJson, defaultBuyerClient, withIdentity, type BuyerClient } from './console-api/handlers/network-buyer.js'
 import { errorMessage } from './errors.js'
-import { parseUsdToUsdc } from './money.js'
+import { decimalToUsdc, parseUsdToUsdc } from './money.js'
 import { END_USER_HEADER } from './request-shaping.js'
 import { CHAT_COMPLETIONS_PATH, GATEWAY_INTERNAL_KEY_HEADER, GATEWAY_SALE_HEADER, firstHeader, parseErrorBody, parseJsonBody, readBody, sendError, sendPaymentRequired, type GatewayServerOptions } from './server.js'
-import type { GatewayStore, RequestPaymentRecord } from './store.js'
+import type { ApiKeyRecord, GatewayStore, RequestPaymentRecord } from './store.js'
 import { PAYMENT_RESPONSE_HEADER, PAYMENT_SIGNATURE_HEADER, X402Facilitator, decodeHeaderJson, encodeHeaderJson, type PaymentPayload, type PaymentRequirements, type SettlementResponse } from './x402.js'
 
 /** Canton tokens have 10 decimals, USD amounts here 6. */
@@ -47,6 +47,14 @@ const ConfigSchema = z.strictObject({
   maxOutputTokens: z.int().positive(),
 })
 export type X402RequestsConfig = z.infer<typeof ConfigSchema>
+
+/** What the buyer may need to pay a seller, in USDC base units. */
+interface BuyerCosts {
+  /** Room in a payment channel, for one request: `payments.maxPerRequestUsdc`. */
+  requestUsdc: number
+  /** Credits, for a new channel: `payments.maxReserveAmountUsdc`. */
+  channelUsdc: number
+}
 
 /** Reads the file given to `--x402-requests`. */
 export function readX402Requests(file: string): X402RequestsConfig {
@@ -97,7 +105,7 @@ interface Sale extends Quote {
   payer: string
   /** What the store knew of the payment when the request came; null for a new one. */
   stored: RequestPaymentRecord | null
-  /** Whether the gateway would serve the request: it has its room, and the buyer knows a seller for it. */
+  /** Whether the gateway would serve the request: it has its room, and the buyer the credits for it. */
   reserved: boolean
   /** Whether the request goes to the buyer: a seller can be paid for it from then on. */
   sent: boolean
@@ -125,7 +133,7 @@ export class X402Requests {
   private readonly _request: ReturnType<typeof soldRequest>
   private readonly _extras = new ChainReadCache()
 
-  constructor(private readonly _config: X402RequestsConfig, private readonly _store: GatewayStore) {
+  constructor(private readonly _config: X402RequestsConfig, private readonly _store: GatewayStore, private readonly _costs: BuyerCosts) {
     this._facilitator = new X402Facilitator({ url: _config.facilitator })
     this._request = soldRequest(_config)
   }
@@ -183,12 +191,15 @@ export class X402Requests {
     return sale
   }
 
-  /** Answers `sell` for a request that has its room: 204, or why it can't be served. */
-  async reserve(res: http.ServerResponse, sale: Sale, policy: RoutingPolicy, gateway: GatewayServerOptions): Promise<void> {
+  /** Sets the buyer's credits for a request aside before it is paid for, and answers `sell`: 204, or why it can't be served. */
+  async reserve(res: http.ServerResponse, sale: Sale, key: ApiKeyRecord, policy: RoutingPolicy, gateway: GatewayServerOptions): Promise<void> {
     try {
       const buyer = defaultBuyerClient({ buyerPort: gateway.buyerPort, controlSecret: gateway.controlSecret ?? '' })
       const sellers = await this._sellersFor(sale.model, policy, buyer)
       if (sellers.length === 0) throw new Error(`the buyer knows no seller for ${sale.model} that the key allows`)
+      const payable = await this._payableRequests(key, sellers, buyer, gateway)
+      // Counted and set aside in one step, so no two requests rely on the same credits.
+      if (payable <= this._count(({ reserved }) => reserved)) throw new Error('the buyer has too few credits')
       sale.reserved = true
       res.writeHead(204).end()
     } catch (error) {
@@ -325,6 +336,27 @@ export class X402Requests {
     // An older buyer ignores the protocol: its candidates may only answer requests of other APIs.
     if (protocol !== query.get('protocol')) throw new Error('the buyer is too old to say who answers chat completions: update it')
     return candidates.filter(({ eligible }) => eligible)
+  }
+
+  /**
+   * The least number of requests that the buyer can pay for at once, whichever of `sellers` it picks. After a seller
+   * that it can't pay, it only goes on to free ones, and to free allowances, which can be used up.
+   */
+  private async _payableRequests(key: ApiKeyRecord, sellers: RoutePreviewCandidate[], buyer: BuyerClient, gateway: GatewayServerOptions): Promise<number> {
+    const { requestUsdc, channelUsdc } = this._costs
+    // Asked even if a seller is free: a buyer that can't load the key's wallet fails here, and would refuse the request.
+    const { channels } = await buyerJson(buyer, withIdentity('/_antseed/channels', key.buyerIdentity)) as { channels: BuyerChannelSummary[] }
+    // The total leaves out cached input, which a seller can charge for alone.
+    if (sellers.some((seller) => modelRouteTotalPrice(seller) === 0 && !seller.cachedInputUsdPerMillion)) return Infinity
+    const roomWith = (seller: RoutePreviewCandidate) => Math.max(0, ...channels
+      .filter(({ live, peerId }) => live && peerId.toLowerCase() === seller.peerId.toLowerCase())
+      .map(({ reserveCeiling, cumulativeSigned }) => Number(reserveCeiling) - Number(cumulativeSigned)))
+    const inChannels = Math.floor(Math.min(...sellers.map(roomWith)) / requestUsdc)
+    if (inChannels > this._count(({ reserved }) => reserved)) return inChannels
+    // A seller without enough room needs a new channel.
+    const balance = await gateway.identityBalance?.(key.buyerIdentity, { fresh: true })
+    if (!balance || balance.stale) throw new Error('the buyer could not read its credits')
+    return Math.floor((decimalToUsdc(balance.available) ?? 0) / channelUsdc)
   }
 }
 

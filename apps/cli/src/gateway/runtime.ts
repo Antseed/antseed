@@ -10,6 +10,7 @@ import { fetchComparableRetailPrices } from '../retail-prices.js'
 import { BuyerPolicyProbe } from './buyer-policy-probe.js'
 import { parseBaseUnits, parseUsdToUsdc } from './money.js'
 import { GatewayServer, type GatewayServerOptions, type GatewayTopupOptions } from './server.js'
+import { DEFAULT_MAX_RESERVE_USDC } from './services/settings.js'
 import { SpendFeedPoller } from './spend-feed.js'
 import { GatewayStore, gatewayDir } from './store.js'
 import { StreamResumeStore } from './stream-resume.js'
@@ -242,7 +243,10 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
     controlSecret,
     buyerPolicyUnsupported: () => policyProbe.policyUnsupported(),
     topup,
-    x402Requests: options.x402Requests ? new X402Requests(options.x402Requests, store) : null,
+    x402Requests: options.x402Requests ? new X402Requests(options.x402Requests, store, {
+      requestUsdc: parseBaseUnits(config.payments?.maxPerRequestUsdc ?? DEFAULT_MAX_PER_REQUEST_USDC),
+      channelUsdc: parseBaseUnits(config.payments?.maxReserveAmountUsdc ?? DEFAULT_MAX_RESERVE_USDC),
+    }) : null,
     store,
     accounting,
     buyerPort,
