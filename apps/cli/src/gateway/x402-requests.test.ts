@@ -251,7 +251,7 @@ test('a client learns what to change in a request that failed, and only the oper
 
 test('a payment whose request failed buys one more try at the same price, also after a restart', async (t) => {
   const { store, key, answers, alerted, settled, restart, ask, holdBack } = await sell(t)
-  const { buyer } = answers
+  const { buyer, supported } = answers
   // A seller wants more than the gateway pays: that is not for the client to pay.
   answers.buyer = (res) => json(res, 402, { error: 'payment_required', peerId: 'a'.repeat(40) })
   const failed = await ask('tx-1')
@@ -267,10 +267,11 @@ test('a payment whose request failed buys one more try at the same price, also a
   assert.equal((await ask('tx-1')).error.code, 'sold_out')
   assert.deepEqual(alerted, [key.id])
 
-  // The payment outlives the request log, and a restart.
+  // The payment outlives the request log, and a restart, and it needs no facilitator any more.
   assert.equal(await store.pruneRequests(Date.now() + 1), 2)
   await restart()
   answers.buyer = buyer
+  answers.supported = (res) => res.destroy()
   const forwarded = holdBack('buyer')
   const again = ask('tx-1')
   const answer = await forwarded
@@ -279,6 +280,7 @@ test('a payment whose request failed buys one more try at the same price, also a
   const { status, receipt } = await again
   assert.equal(status, 200)
   assert.deepEqual(receipt, receiptOf('tx-1'))
+  answers.supported = supported
   await restart()
   assert.equal((await ask('tx-1')).status, 402)
   assert.equal(settled.length, 2)

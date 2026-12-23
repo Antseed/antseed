@@ -80,7 +80,6 @@ export interface RequestPayment extends Quote {
   /** Who signed it, once it is checked; its own id when the facilitator does not say. */
   payer: string
   signature: string
-  requirements: PaymentRequirements<CantonExtra>
   /** Whether the client is still owed an answer: the buyer does not have its request yet, or it failed. */
   owed: boolean
 }
@@ -120,21 +119,25 @@ export class X402Requests {
     return { tag: newRequestTag(), model: data.model, priceUsdc: this.config.prices[data.model]!, body: sold }
   }
 
-  async payment(quote: Quote, signature: string): Promise<RequestPayment> {
+  payment(quote: Quote, signature: string): RequestPayment {
+    const id = createHash('sha256').update(`${quote.priceUsdc} ${signature}`).digest('hex')
+    return { ...quote, id, payer: id, signature, owed: true }
+  }
+
+  /** What has to be paid for a request. */
+  async requirements({ priceUsdc }: Quote): Promise<PaymentRequirements<CantonExtra>> {
     const { network, payTo, token } = this.config
     if (!this._extra || Date.now() >= this._extraUntil) this._extra = this._lookUpExtra()
     const { feePayer, synchronizerId } = await this._extra
-    const requirements: PaymentRequirements<CantonExtra> = {
+    return {
       scheme: 'exact',
       network,
-      amount: String(quote.priceUsdc * CANTON_UNITS_PER_USDC_UNIT),
+      amount: String(priceUsdc * CANTON_UNITS_PER_USDC_UNIT),
       asset: token.id,
       payTo,
       maxTimeoutSeconds: 60,
       extra: { assetTransferMethod: 'transfer-factory', paymentFlow: 'upfront', feePayer, synchronizerId, instrumentId: token, executeBeforeSeconds: 120 },
     }
-    const id = createHash('sha256').update(`${requirements.amount} ${signature}`).digest('hex')
-    return { ...quote, id, payer: id, signature, requirements, owed: true }
   }
 
   /** What is wrong with a payment, or null when it can be settled; its payer is known then. */
@@ -148,7 +151,8 @@ export class X402Requests {
     }
     const payload = decodeHeaderJson<PaymentPayload<unknown>>(payment.signature)
     if (!payload) return 'invalid_payload'
-    const { isValid, invalidReason, payer } = await this._limited('check', () => this._facilitator.verifyOrThrow(payload, payment.requirements))
+    const requirements = await this.requirements(payment)
+    const { isValid, invalidReason, payer } = await this._limited('check', () => this._facilitator.verifyOrThrow(payload, requirements))
     if (!isValid) return invalidReason ?? 'invalid_payload'
     if (payer) payment.payer = payer
     return null
@@ -177,10 +181,12 @@ export class X402Requests {
     this._inUse.delete(id)
   }
 
-  private async _settle({ id, payer, signature, requirements }: RequestPayment): Promise<SettlementResponse> {
+  private async _settle(payment: RequestPayment): Promise<SettlementResponse> {
+    const { id, payer, signature } = payment
     const known = this._store.requestPayment(id)
     if (known?.state === 'settled') return known.receipt
     if (known?.state === 'used') return { ...known.receipt, ...DUPLICATE }
+    const requirements = await this.requirements(payment)
     const answer = await this._limited('settle', () => {
       if (!known) this._store.addRequestPayment(id, payer)
       return this._facilitator.settleOrThrow(decodeHeaderJson<PaymentPayload<unknown>>(signature)!, requirements)

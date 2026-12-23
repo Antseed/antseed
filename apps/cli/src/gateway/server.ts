@@ -1449,14 +1449,14 @@ export class GatewayServer {
     // An SDK that tries again by itself would pay again: x402 libraries sign a new payment for every call.
     if (signature) res.setHeader('x-should-retry', 'false')
     try {
-      const payment = await sales.payment(quote, signature)
-      const refuse = (reason: string): null => {
+      const payment = sales.payment(quote, signature)
+      const refuse = async (reason: string): Promise<null> => {
         if (signature) this._log(`gateway refused an x402 payment: model=${quote.model} reason=${reason}`)
-        sendPaymentRequired(req, res, CHAT_COMPLETIONS_PATH, `One ${quote.model} request`, payment.requirements, reason)
+        sendPaymentRequired(req, res, CHAT_COMPLETIONS_PATH, `One ${quote.model} request`, await sales.requirements(quote), reason)
         return null
       }
       const refusal = await sales.check(payment)
-      if (refusal !== null) return refuse(refusal)
+      if (refusal !== null) return await refuse(refusal)
       // Nobody pays while the buyer is away, or cannot serve the request.
       if (!await this._spendFeedReporting(res, true)) return null
       if (freeOnly && !await this._buyerSupports(FREE_ONLY_ROUTING_CAPABILITY)) {
@@ -1473,7 +1473,7 @@ export class GatewayServer {
       if (res.destroyed) return null
       const settlement = await sales.settle(payment)
       res.setHeader(PAYMENT_RESPONSE_HEADER, encodeHeaderJson(settlement))
-      if (!settlement.success) return refuse(settlement.errorReason ?? 'unexpected_settle_error')
+      if (!settlement.success) return await refuse(settlement.errorReason ?? 'unexpected_settle_error')
       this._log(`gateway sold a request: model=${payment.model} payer=${settlement.payer} tx=${settlement.transaction}`)
       if (res.destroyed) {
         sales.finish(payment, false)
