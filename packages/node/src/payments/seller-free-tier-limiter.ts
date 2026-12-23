@@ -481,6 +481,13 @@ export class SellerFreeTierLimiter {
     return this._evaluate(policy, input, input.service);
   }
 
+  /** What `consume` would answer now, without counting the request. */
+  peek(input: FreeTierConsumeInput): FreeTierDecision {
+    const policy = this._policyFor(input.service, input.paid === true);
+    if (!policy) throw new Error(`no free-tier program applies to ${input.service}`);
+    return this._evaluate(policy, input, null);
+  }
+
   /**
    * Screen a free request before `consume` counts it. A buyer staked into a
    * tier is never screened. Otherwise a request over `newBuyerMaxInputTokens`

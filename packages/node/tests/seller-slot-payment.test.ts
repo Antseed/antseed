@@ -7,9 +7,14 @@ import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import { ResourceOwnershipStore } from '../src/resources/resource-ownership-store.js';
 import { decodeHttpResponse, encodeHttpRequest } from '../src/proxy/request-codec.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
-import { MessageType } from '../src/types/protocol.js';
+import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1, MessageType, type ResponseAuthPayload } from '../src/types/protocol.js';
+import { SellerFreeTierLimiter } from '../src/payments/seller-free-tier-limiter.js';
+import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
+import { VerificationMux } from '../src/verification/index.js';
+import { verifyResponseAuth } from '../src/verification/response-auth.js';
 
 const BUYER = 'b'.repeat(40);
+const SELLER = identityFromPrivateKeyHex('11'.repeat(32));
 const COST = 1_000n;
 
 /** A buyer's payment channel, whose state a test changes while a request waits for a slot. */
@@ -17,7 +22,7 @@ function makeChannel() {
   return { id: 'session-1', open: true, spent: 0n, accepted: 0n, reserveMax: 1_000_000n, blocked: false, closing: false, stopped: false, oneOffClosing: false };
 }
 
-function makeSeller(acquireSlot: Provider['acquireSlot'], options: { video?: boolean; overdraft?: bigint } = {}) {
+function makeSeller(acquireSlot: Provider['acquireSlot'], options: { video?: boolean; overdraft?: bigint; price?: number; freeTier?: SellerFreeTierLimiter; refusesNewBuyer?: Provider['refusesNewBuyer'] } = {}) {
   const channel = makeChannel();
   const log: string[] = [];
   const claimed = new Set<string>();
@@ -58,7 +63,7 @@ function makeSeller(acquireSlot: Provider['acquireSlot'], options: { video?: boo
   };
   const provider: Provider = {
     name: 'p', services: ['test-model'], maxConcurrency: 1,
-    pricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } },
+    pricing: { defaults: { inputUsdPerMillion: options.price ?? 1, outputUsdPerMillion: options.price ?? 1 } },
     ...(options.video ? {
       serviceApiProtocols: { 'test-model': ['venice-video'] },
       serviceUnitBillingModels: { 'test-model': { 'venice-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.1 }] } } },
@@ -72,21 +77,41 @@ function makeSeller(acquireSlot: Provider['acquireSlot'], options: { video?: boo
       };
     }),
     ...(acquireSlot ? { acquireSlot } : {}),
+    ...(options.refusesNewBuyer ? { refusesNewBuyer: options.refusesNewBuyer } : {}),
   };
   const handler = new SellerRequestHandler({
-    identity: { peerId: 's'.repeat(40), privateKey: new Uint8Array(32).fill(7) } as any,
+    identity: SELLER,
     providers: [provider], sellerPaymentManager: spm as any, sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false,
+    ...(options.freeTier ? { sellerFreeTierLimiter: options.freeTier } : {}),
     ...(options.overdraft !== undefined ? { reserveEstimateOverdraftUsdc: options.overdraft } : {}),
     ...(options.video ? { resourceOwnershipStore: new ResourceOwnershipStore(join(mkdtempSync(join(tmpdir(), 'antseed-slot-')), 'metering.db')) } : {}),
   });
   const frames: Uint8Array[] = [];
-  const conn = { send: (frame: Uint8Array) => { frames.push(frame); }, on: () => {}, hasRemoteCapability: () => false, remoteAddress: '203.0.113.7' };
+  const conn = { send: (frame: Uint8Array) => { frames.push(frame); }, on: () => {}, hasRemoteCapability: (name: string) => name === CONNECTION_CAPABILITY_RESPONSE_AUTH_V1, remoteAddress: '203.0.113.7' };
   const sendNeedAuth = vi.fn(() => { log.push('need-auth'); });
-  const { mux } = handler.handleConnection(conn as any, BUYER, { sendNeedAuth, sendPaymentRequired: vi.fn() } as any);
-  const send = (requestId = 'req-1') => mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({
+  const { mux } = handler.handleConnection(conn as any, BUYER, { sendNeedAuth, sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn as any));
+  const requestOf = (requestId: string) => ({
     requestId, method: 'POST', path: options.video ? '/api/v1/video/queue' : '/v1/chat/completions', headers: { 'content-type': 'application/json' },
     body: Buffer.from(JSON.stringify(options.video ? { model: 'test-model', prompt: 'a cat', duration: '5s' } : { model: 'test-model', messages: [{ role: 'user', content: 'hi' }] })),
-  }) });
+  });
+  const send = (requestId = 'req-1') => mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest(requestOf(requestId)) });
+  /** Each answer paired with the ResponseAuth of its request id, as the buyer pairs them: 'valid', or what is wrong. */
+  const signatures = async (channelId: string | null) => {
+    const buyerMux = new VerificationMux({ send: () => {} } as any);
+    const checks: Array<Promise<string>> = [];
+    for (const { message } of frames.map((frame) => decodeFrame(frame)!)) {
+      if (message.type === MessageType.VerificationResponseAuth) await buyerMux.handleFrame(message);
+      if (message.type !== MessageType.HttpResponse) continue;
+      const response = decodeHttpResponse(message.payload);
+      checks.push(buyerMux.waitForResponseAuth(response.requestId, 50).then((auth: ResponseAuthPayload) => {
+        const result = verifyResponseAuth(auth, {
+          request: requestOf(response.requestId), response, buyerPeerId: BUYER, sellerPeerId: SELLER.peerId, advertisedService: 'test-model', channelId,
+        });
+        return result.valid ? 'valid' : String(result.reason);
+      }, () => 'missing'));
+    }
+    return Promise.all(checks);
+  };
   const answers = () => frames.map((frame) => decodeFrame(frame)!.message)
     .filter((message) => message.type === MessageType.HttpResponse)
     .map((message) => {
@@ -94,7 +119,7 @@ function makeSeller(acquireSlot: Provider['acquireSlot'], options: { video?: boo
       const parsed = JSON.parse(new TextDecoder().decode(body)) as { error?: string | { code: string } };
       return { requestId, status: statusCode, code: typeof parsed.error === 'object' ? parsed.error.code : parsed.error, headers };
     });
-  return { channel, spm, provider, mux, log, send, answers };
+  return { channel, spm, provider, mux, log, send, answers, signatures };
 }
 
 const slot = (release: () => void, waitLeftMs = 3_000) => ({ waitLeftMs, bind: () => {}, release });
@@ -267,6 +292,92 @@ describe('payment around a provider slot', () => {
     expect(seller.answers()).toMatchObject([{ status: 429, code: 'seller_busy', headers: { 'x-antseed-lane-refusal': 'cold_full' } }]);
     expect(seller.spm.recordSpend).not.toHaveBeenCalled();
     expect(seller.provider.handleRequest).not.toHaveBeenCalled();
+  });
+
+  it('signs a busy answer, so a retry under the same id is checked on its own', async () => {
+    const answers: ProviderSlotAnswer[] = [{ refused: 'cold_full' }, { slot: slot(() => {}) }];
+    const seller = makeSeller(async () => answers.shift()!);
+    await seller.send();
+    await seller.send();
+    expect(seller.answers().map((answer) => answer.status)).toEqual([429, 200]);
+    expect(await seller.signatures('session-1')).toEqual(['valid', 'valid']);
+  });
+
+  it('signs a refused video create with its one-off channel', async () => {
+    const seller = makeSeller(async () => ({ refused: 'cold_full' }), { video: true });
+    await seller.send('video-1');
+    expect(await seller.signatures('one-off-video-1')).toEqual(['valid']);
+  });
+
+  it('tells a buyer without a channel that it is full before it asks for one', async () => {
+    const queue = makeQueue();
+    let full = true;
+    const refusesNewBuyer = vi.fn(() => full);
+    const seller = makeSeller(queue.acquireSlot, { refusesNewBuyer });
+    seller.channel.open = false;
+    await seller.send();
+    expect(refusesNewBuyer).toHaveBeenCalledWith(BUYER, 'test-model');
+    expect(seller.answers()).toMatchObject([{ status: 429, code: 'seller_busy', headers: { 'x-antseed-lane-refusal': 'cold_full' } }]);
+    expect(await seller.signatures(null)).toEqual(['valid']);
+    full = false;
+    await seller.send();
+    expect(seller.answers()[1]!.status).toBe(402);
+    expect(queue.acquireSlot).not.toHaveBeenCalled();
+    // A buyer with a channel queues instead: only its prompt tells whether it is new here.
+    full = true;
+    seller.channel.open = true;
+    const sent = seller.send();
+    await vi.waitFor(() => expect(queue.acquireSlot).toHaveBeenCalledOnce());
+    queue.grant();
+    await sent;
+    expect(seller.answers()[2]!.status).toBe(200);
+  });
+
+  describe('free requests', () => {
+    const oneFree = () => new SellerFreeTierLimiter({ maxRequestsPerAddress: 1 });
+    const onePaidFree = () => new SellerFreeTierLimiter({ services: { 'test-model': { maxRequestsPerAddress: 1 } } });
+
+    it('uses up no free request for one refused in the queue', async () => {
+      const answers: ProviderSlotAnswer[] = [{ refused: 'cold_full' }, { slot: slot(() => {}) }];
+      const seller = makeSeller(async () => answers.shift()!, { price: 0, freeTier: oneFree() });
+      for (const id of ['r1', 'r2', 'r3']) await seller.send(id);
+      expect(seller.answers()).toMatchObject([{ status: 429, code: 'seller_busy' }, { status: 200 }, { status: 429, code: 'free_tier_exhausted' }]);
+      expect(answers).toEqual([]);
+    });
+
+    it('gives the last free place to one of two waiting requests, and the slot of the other back', async () => {
+      const queue = makeQueue();
+      const seller = makeSeller(queue.acquireSlot, { freeTier: onePaidFree() });
+      seller.channel.open = false;
+      const sent = [seller.send('r1'), seller.send('r2')];
+      await vi.waitFor(() => expect(queue.acquireSlot).toHaveBeenCalledTimes(2));
+      queue.grant();
+      queue.grant();
+      await Promise.all(sent);
+      expect(seller.answers().map((answer) => answer.status).sort()).toEqual([200, 429]);
+      expect(seller.provider.handleRequest).toHaveBeenCalledOnce();
+      expect(queue.release).toHaveBeenCalledTimes(2);
+      expect(seller.spm.recordSpend).not.toHaveBeenCalled();
+      // The retry finds it used up and is asked to pay, without a slot.
+      await seller.send('r2');
+      expect(seller.answers().at(-1)!.status).toBe(402);
+      expect(queue.acquireSlot).toHaveBeenCalledTimes(2);
+    });
+
+    it('checks payment before the slot for a request no free place covers', async () => {
+      const queue = makeQueue();
+      const seller = makeSeller(queue.acquireSlot, { freeTier: onePaidFree() });
+      seller.channel.open = false;
+      const first = seller.send('r1');
+      await vi.waitFor(() => expect(queue.acquireSlot).toHaveBeenCalledOnce());
+      queue.grant();
+      await first;
+      seller.channel.open = true;
+      seller.channel.spent = seller.channel.accepted = seller.channel.reserveMax;
+      await seller.send('r2');
+      expect(seller.answers()[1]!.status).toBe(402);
+      expect(queue.acquireSlot).toHaveBeenCalledOnce();
+    });
   });
 
   it('frees the slot when the provider fails', async () => {

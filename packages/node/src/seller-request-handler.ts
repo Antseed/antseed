@@ -14,6 +14,7 @@ import type { Identity } from './p2p/identity.js';
 import type { ChannelsClient } from './payments/evm/channels-client.js';
 import type { SellerPaymentManager, VideoJobHold } from './payments/seller-payment-manager.js';
 import type { SellerFreeUsageManager } from './payments/seller-free-usage-manager.js';
+import type { FreeTierStakeStanding } from './payments/free-tier-stake-resolver.js';
 import type { FreeTierDecision, FreeTierScreenRefusal, SellerFreeTierLimiter } from './payments/seller-free-tier-limiter.js';
 import type { BuyerUsageReservation, SellerBuyerLimiter } from './payments/seller-buyer-limiter.js';
 import { FREE_TIER_SERVED_COVERED, FREE_TIER_SERVED_HEADER, powerToAntsEpochs } from './payments/free-tier-program.js';
@@ -22,7 +23,8 @@ import { FREE_TIER_DELEGATIONS_HEADER } from './payments/free-tier-delegation.js
 /** A free request screening refused, or one the free tier counted. */
 type FreeTierOutcome =
   | { kind: 'refused'; refusal: FreeTierScreenRefusal }
-  | { kind: 'counted'; decision: FreeTierDecision };
+  /** `count` is set while the request is not counted yet: it does so, and tells whether it is still covered. */
+  | { kind: 'counted'; decision: FreeTierDecision; count?: () => boolean };
 
 function describeFreeTierScreenRefusal(refusal: FreeTierScreenRefusal): string {
   return refusal.reason === 'new_buyer_context'
@@ -293,6 +295,9 @@ interface BuyerUsageHold {
   /** The provider's slot, from its grant until the request ends. */
   slot: ProviderSlot | null;
 }
+
+/** Why a request got no slot: a full queue, a buyer that left, or a payment that changed while it waited. */
+type SlotRefusal = 'warm_full' | 'cold_full' | 'cancelled' | 'unpaid';
 
 /** Whether a request's channel can pay for it now. */
 type ChannelState = 'pays' | 'unsigned' | 'refused';
@@ -618,6 +623,9 @@ export class SellerRequestHandler {
       }
 
       const freeTierService = requestedService ?? 'unknown';
+      // A request that may queue is counted when it runs, so one refused in the queue uses up no free request.
+      const queuesRequests = provider.acquireSlot !== undefined;
+      let countFreeTier: (() => boolean) | undefined;
       const freeTierLimiter = this._deps.sellerFreeTierLimiter;
       // A priced service with its own program serves the requests that program
       // covers for free; the rest are paid as usual, never refused. Videos are
@@ -630,7 +638,7 @@ export class SellerRequestHandler {
       if (!isFreeService && !videoRoute && !colonyPoolRoute && freeTierLimiter?.appliesTo(freeTierService, { paid: true })) {
         try {
           const outcome = await this._screenAndConsumeFreeTier(freeTierLimiter, {
-            buyerPeerId, service: freeTierService, delegationsHeader, body: request.body, remoteAddress: conn.remoteAddress, paid: true,
+            buyerPeerId, service: freeTierService, delegationsHeader, body: request.body, remoteAddress: conn.remoteAddress, paid: true, later: queuesRequests,
           });
           if (outcome.kind === 'refused') {
             // A request screening refuses is paid as usual and leaves the allowance untouched.
@@ -638,6 +646,7 @@ export class SellerRequestHandler {
           } else {
             const { decision } = outcome;
             coveredByAllowance = decision.allowed;
+            countFreeTier = outcome.count;
             debugLog(
               `[SellerHandler] Free allowance ${coveredByAllowance ? 'covers' : `does not cover (limitedBy=${decision.limitedBy})`} ` +
               `${freeTierService} for ${decision.buyerAddress}`,
@@ -653,7 +662,7 @@ export class SellerRequestHandler {
         let outcome: FreeTierOutcome;
         try {
           outcome = await this._screenAndConsumeFreeTier(freeTierLimiter, {
-            buyerPeerId, service: freeTierService, delegationsHeader, body: request.body, remoteAddress: conn.remoteAddress, paid: false,
+            buyerPeerId, service: freeTierService, delegationsHeader, body: request.body, remoteAddress: conn.remoteAddress, paid: false, later: queuesRequests,
           });
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
@@ -689,6 +698,7 @@ export class SellerRequestHandler {
           return;
         }
         const { decision } = outcome;
+        countFreeTier = outcome.count;
         if (!decision.allowed) {
           const limitedBy = decision.limitedBy ?? 'address';
           const program = decision.program;
@@ -738,6 +748,15 @@ export class SellerRequestHandler {
       }
 
       const spm = this._deps.sellerPaymentManager;
+      // A full provider tells a buyer without a channel so before it asks for one.
+      if (spm && this._deps.channelsClient && !isServedFree && billed.service !== null
+        && !(videoRoute ? spm.getOneOffChannelForRequest(buyerPeerId, request.requestId) : spm.hasSession(buyerPeerId))
+        && provider.refusesNewBuyer?.(buyerPeerId, billed.service)) {
+        this._sendSellerBusy(mux, conn, verificationMux, { ...request, headers: wireHeaders, body: wireBody }, {
+          buyerPeerId, providerName: provider.name, service: billed.service, channelId: spm.getChannelByPeer(buyerPeerId)?.sessionId ?? null, lane: 'cold_full',
+        });
+        return;
+      }
       // A paid video create is paid from its own one-off channel, bound to this
       // requestId, never from the buyer's session channel. Without one, offer
       // the channel terms in a 402; the buyer opens it and resends the request.
@@ -1184,19 +1203,21 @@ export class SellerRequestHandler {
         return;
       }
       // Every wait for payment is over, so a queue place never goes to a request that cannot pay.
-      if (provider.acquireSlot) {
+      if (queuesRequests) {
         const signal = requestSignal(request.requestId);
-        const refused = await this._takeSlot(provider, request, usageHold, signal, () => {
+        let refused = await this._takeSlot(provider, request, usageHold, signal, () => {
           if (signal?.aborted || spm?.connectionsClosed) return 'refused';
           if (oneOffChannelId) return spm!.oneOffCreateAcceptable(oneOffChannelId) ? 'pays' : 'refused';
           return billedChannelId ? this._channelState(billedChannelId, buyerPeerId, estimatedRequestCost) : 'pays';
         }, (timeoutMs) => spm!.awaitAcceptedAtLeast(billedChannelId!, spm!.getCumulativeSpend(billedChannelId!), timeoutMs));
+        // Another request took the last free one: a retry pays, or learns that it is used up.
+        if (!refused && countFreeTier && !countFreeTier()) refused = 'unpaid';
         if (refused) {
+          this._sendSellerBusy(mux, conn, verificationMux, responseAuthRequest, {
+            buyerPeerId, providerName: provider.name, service: requestedModel, requestHash: wireRequestHash,
+            channelId: oneOffChannelId ?? spm?.getChannelByPeer(buyerPeerId)?.sessionId ?? null, lane: refused,
+          });
           this._closeOneOffBestEffort(oneOffChannelId, 'seller busy');
-          this._sendJsonError(
-            mux, request.requestId, 429, 'seller_busy', 'Max concurrency reached',
-            refused === 'warm_full' || refused === 'cold_full' ? { [LANE_REFUSAL_HEADER]: refused } : {},
-          );
           return;
         }
       }
@@ -1722,6 +1743,41 @@ export class SellerRequestHandler {
   }
 
   /**
+   * Tells the buyer that the seller is busy. Every buyer reads a 429 as a full seller and never as a failing one.
+   * It is signed like an answer: the buyer retries under the same request id, and pairs each answer with that id's
+   * ResponseAuth.
+   */
+  private _sendSellerBusy(
+    mux: ProxyMux,
+    conn: PeerConnection,
+    verificationMux: VerificationMux,
+    request: SerializedHttpRequest,
+    context: { buyerPeerId: string; providerName: string; service: string; channelId: string | null; requestHash?: string; lane: SlotRefusal },
+  ): void {
+    const now = Date.now();
+    const response: SerializedHttpResponse = {
+      requestId: request.requestId,
+      statusCode: 429,
+      headers: {
+        'content-type': 'application/json',
+        ...(context.lane === 'warm_full' || context.lane === 'cold_full' ? { [LANE_REFUSAL_HEADER]: context.lane } : {}),
+      },
+      body: new TextEncoder().encode(JSON.stringify({ error: { type: 'seller_busy', code: 'seller_busy', message: 'Max concurrency reached' } })),
+    };
+    mux.sendProxyResponse(response);
+    if (!conn.hasRemoteCapability(CONNECTION_CAPABILITY_RESPONSE_AUTH_V1)) return;
+    this._sendResponseAuthBestEffort(verificationMux, request, response, {
+      buyerPeerId: context.buyerPeerId,
+      providerName: this.announcedProviderName(context.providerName),
+      advertisedService: context.service,
+      responseStartedAt: now,
+      responseCompletedAt: now,
+      channelId: context.channelId,
+      requestHash: context.requestHash,
+    });
+  }
+
+  /**
    * Takes a slot of a provider that queues requests and leaves it in `hold`, or returns why there is none. A request
    * that only misses the buyer's signature for earlier work gives its slot back, waits for the signature without one
    * and queues again: a buyer's next request often gets its slot before the last one's signature is back. All of it
@@ -1734,7 +1790,7 @@ export class SellerRequestHandler {
     signal: AbortSignal | undefined,
     paymentState: () => ChannelState,
     awaitSignature: (timeoutMs: number) => Promise<boolean>,
-  ): Promise<'warm_full' | 'cold_full' | 'cancelled' | 'unpaid' | null> {
+  ): Promise<SlotRefusal | null> {
     let waitMs: number | undefined;
     while (true) {
       const answer = await provider.acquireSlot!(request, { signal, waitMs });
@@ -1847,11 +1903,37 @@ export class SellerRequestHandler {
       body: Uint8Array;
       remoteAddress: string | null | undefined;
       paid: boolean;
+      /** Only tell whether the request is covered now, and count it when the outcome's `count` is called. */
+      later: boolean;
     },
   ): Promise<FreeTierOutcome> {
-    const { buyerPeerId, service } = input;
+    const { buyerPeerId } = input;
     // No header means the buyer has no codes any more: '' forgets the remembered ones.
     const standing = await limiter.resolveStanding(buyerPeerId, input.delegationsHeader ?? '');
+    const outcome = this._screenFreeTier(limiter, input, standing, !input.later);
+    if (!input.later || outcome.kind === 'refused' || !outcome.decision.allowed) return outcome;
+    return {
+      ...outcome,
+      count: () => {
+        try {
+          const counted = this._screenFreeTier(limiter, input, standing, true);
+          return counted.kind === 'counted' && counted.decision.allowed;
+        } catch (err) {
+          debugWarn(`[SellerHandler] Free-tier accounting failed for ${buyerPeerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
+          return false;
+        }
+      },
+    };
+  }
+
+  /** Screens a request against the buyer's standing, and counts it (`count`) or only looks. */
+  private _screenFreeTier(
+    limiter: SellerFreeTierLimiter,
+    input: { buyerPeerId: string; service: string; body: Uint8Array; remoteAddress: string | null | undefined; paid: boolean },
+    standing: FreeTierStakeStanding | null,
+    count: boolean,
+  ): FreeTierOutcome {
+    const { buyerPeerId, service } = input;
     // Token estimation and parsing happen only when a check needs them.
     const screen = limiter.screen({
       buyerPeerId,
@@ -1868,14 +1950,14 @@ export class SellerRequestHandler {
       debugLog(`[SellerHandler] Free tier would refuse ${service} for ${buyerPeerId.slice(0, 12)}... ip=${ip} (log only): ${describeFreeTierScreenRefusal(screen.wouldRefuse)}`);
     }
     if (screen.refusal) return { kind: 'refused', refusal: screen.refusal };
-    const decision = limiter.consume({
+    const decision = limiter[count ? 'consume' : 'peek']({
       buyerPeerId,
       service,
       remoteIp: input.remoteAddress ?? null,
       standing,
       ...(input.paid ? { paid: true } : {}),
     });
-    if (decision.allowed) screen.served();
+    if (count && decision.allowed) screen.served();
     return { kind: 'counted', decision };
   }
 
