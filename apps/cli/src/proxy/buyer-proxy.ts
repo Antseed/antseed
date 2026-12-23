@@ -177,6 +177,7 @@ import {
   clearPeerHealthEntry,
   markPeerAnswered,
   resetPeerFailureStreak,
+  forgiveOutageFailures,
   isCoolingDown,
   parsePersistedPeerHealth,
   prunePeerHealth,
@@ -3378,11 +3379,11 @@ export class BuyerProxy {
     })
 
     const previous = this._peerHealth.get(peerId)
-    const entry = recordPeerFailureEntry(previous, reason, now, verdict.escalate)
+    const entry = recordPeerFailureEntry(previous, reason, now, verdict.escalate, fault === 'peer')
     this._peerHealth.set(peerId, entry)
 
     if (rollbackPeerIds.length > 0) {
-      this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected')
+      this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected', forgiveOutageFailures)
     }
 
     if (verdict.escalate && isCoolingDown(entry, now)) {
@@ -3455,22 +3456,25 @@ export class BuyerProxy {
   }
 
   /**
-   * Undo cooldowns that turned out to be our fault.
+   * Undo failures that turned out not to be the sellers' fault.
    *
-   * When the attribution gates conclude the buyer itself was down — a suspend,
-   * a dropped network — the failures recorded during that window blamed the
-   * wrong party, so the streaks they created are wound back to zero.
+   * After a suspend or a manual clear, `rollback` winds the streaks back to
+   * zero. After a buyer-side outage, a seller keeps what its own failures earned.
    */
-  private _rollbackPeerHealth(peerIds: readonly string[], why: string): void {
+  private _rollbackPeerHealth(
+    peerIds: readonly string[],
+    why: string,
+    rollback: (entry: PeerHealthEntry) => PeerHealthEntry = resetPeerFailureStreak,
+  ): void {
     let changed = false
     for (const peerId of peerIds) {
       const entry = this._peerHealth.get(peerId)
       if (!entry || (entry.failureStreak === 0 && entry.cooldownUntil === 0)) continue
-      this._peerHealth.set(peerId, resetPeerFailureStreak(entry))
+      this._peerHealth.set(peerId, rollback(entry))
       changed = true
     }
     if (changed) {
-      log(`Cleared peer cooldowns for ${peerIds.length} peer(s): ${why}.`)
+      log(`Rolled back failures of ${peerIds.length} peer(s): ${why}.`)
       this._schedulePeerStatePersist()
     }
   }
