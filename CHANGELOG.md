@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Node and CLI seller: `seller.meteringRetentionDays` keeps metering records (requests, receipts and sessions in `metering.db`, each naming the buyer) only this many days. Finished sessions older than that are deleted whole, in the background shortly after start and once a day. A session the seller is serving, those of a buyer whose payment channel is not known to have ended (a channel whose close attempts ran out counts until a settlement is recorded), and those from before the local payment channel store are kept whatever their age. `antseed seller start` warns when records are left for a reason the seller should know: that store cannot be opened or is newer than they are, or a run failed. The all-time totals of `antseed metrics serve` keep counting deleted records; the seller dashboard's daily usage does not. Unset, nothing changes: records are kept as before. Set it with `antseed config seller set meteringRetentionDays 30`.
+
 ### Fixed
 
 - Gateway console sign-up: a sign-up started from an invite link can only finish with that invite. Once the link is used, replaced or cancelled, a sign-up already under way from it is refused and adds no sign-in method. Single sign-on uses up its sign-up ticket in the same step that activates the member. A member an admin enabled before upgrading to CLI 0.1.287 now counts as joined (a new migration), so they can be enabled again instead of being treated as an invitee.
