@@ -105,7 +105,7 @@ FLIPS checks whether the seller's model is random the way the genuine model is. 
 
 ### Following a run
 
-`antseed verifier status` shows a running audit from another terminal. When a run finishes it prints its run ID, an HTML report per model and the epoch overview.
+`antseed verifier status` shows a running audit from another terminal, and also records why a run stopped before auditing (such as a deposit shortfall, low buyer cap, or outdated CLI). When a run finishes it prints its run ID, an HTML report per model and the epoch overview.
 
 ### The epoch overview
 
@@ -374,6 +374,7 @@ Every tick runs `verifier run` (your models, plus the confirmations you're respo
 - `watch` takes `run`'s tuning options and passes them to every tick's run: `--max-rounds <n>`, `--max-enrollment-requests <n>`, `--no-enroll`, `--ignore-pre-run-checks` and `--no-confirm`. Without them, each tick uses `run`'s defaults (3 rounds, 2,000 requests per build and round). A build that keeps failing continues on the next tick until its total (`verifier.referenceMaxRequestsPerBuild`, default 3 times the per-round limit), so watch the reference spend.
 - Only one `watch` runs per data dir. Run it under systemd, pm2 or tmux to keep it up.
 - If the chain can't be read when a tick starts (a short RPC outage), the tick audits nothing, says so, and the next tick tries again. Nothing is lost. If it keeps happening, check `payments.crypto.rpcUrl` and add `payments.crypto.fallbackRpcUrls`.
+- `watch`, `run` and `submit` write a small status snapshot to `<evidenceDir>/health.json`. If a gateway runs on the same host (in the same data directory, or with `ANTSEED_VERIFIER_DATA_DIR`), its **Alerts** page reads that file to show verifier status and send webhook, Telegram or email alerts when `watch` stops, deposits or ETH run short, runs or submits fail, or a deadline is close. See [Verifier alerts](/docs/gateway/alerts#verifier-alerts).
 
 ## Running again in the same epoch
 

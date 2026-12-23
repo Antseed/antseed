@@ -28,8 +28,10 @@ import {
   type PeerInfo,
   type StoredResponseAuth,
 } from '@antseed/node'
+import { adaptBuyerFaultErrorResponse } from '../proxy/buyer-proxy.js'
 import { ConcurrencyLimiter } from './audit-concurrency.js'
 import { writeJsonAtomic } from './atomic-files.js'
+import { addModelAuditProblems, type RunAuditProblems } from './health.js'
 import { kbfAuditBatches } from './kbf-batching.js'
 import {
   classifyVerificationTarget,
@@ -40,6 +42,7 @@ import {
   verifyModelTarget,
   type ModelVerificationResumeInput,
   type ModelVerificationSkip,
+  type ModelVerificationTargetResult,
 } from './model-run.js'
 import type { ProxyAuditEvidenceV1, ProxyAuditSkipEvidenceV1 } from './proxy-evidence.js'
 import { createResponseAuthReader, type ResponseAuthReader } from './response-auth-reader.js'
@@ -545,9 +548,9 @@ for (const status of [400, 422]) {
   }
 }
 
-async function runSkippedTarget(response: Response): Promise<{
-  result: ModelVerificationSkip
-  evidence: ProxyAuditSkipEvidenceV1
+async function runSingleTarget(response: Response): Promise<{
+  result: ModelVerificationTargetResult | ModelVerificationSkip
+  evidence: ProxyAuditEvidenceV1 | ProxyAuditSkipEvidenceV1
   requestCount: number
 }> {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-skip-'))
@@ -582,14 +585,42 @@ async function runSkippedTarget(response: Response): Promise<{
       reference: reference(100),
       auditId: `0x${'77'.repeat(32)}`,
     })
-    assert.equal(result.status, 'SKIPPED')
-    const evidence = JSON.parse(await readFile(result.evidencePath!, 'utf8')) as ProxyAuditSkipEvidenceV1
+    assert.ok(result.evidencePath, 'evidencePath must be recorded')
+    const evidence = JSON.parse(await readFile(result.evidencePath, 'utf8')) as ProxyAuditEvidenceV1 | ProxyAuditSkipEvidenceV1
     assert.equal(evidence.buyerProxy.statePath, 'buyer.state.json', 'published evidence must not show the machine\'s file paths')
     return { result, evidence, requestCount }
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
 }
+
+async function runSkippedTarget(response: Response): Promise<{
+  result: ModelVerificationSkip
+  evidence: ProxyAuditSkipEvidenceV1
+  requestCount: number
+}> {
+  const run = await runSingleTarget(response)
+  assert.equal(run.result.status, 'SKIPPED')
+  return { result: run.result, evidence: run.evidence as ProxyAuditSkipEvidenceV1, requestCount: run.requestCount }
+}
+
+test('the buyer\'s own 402 is a deposit shortfall for the health snapshot; a seller\'s copy of it is not', async () => {
+  const shortfall = async (body: unknown, attribution: 'buyer' | 'peer') => {
+    const adapted = adaptBuyerFaultErrorResponse({
+      requestId: 'r1', statusCode: 402, headers: { 'content-type': 'application/json', 'x-antseed-fault-attribution': attribution },
+      body: Buffer.from(JSON.stringify(body)),
+    }, 'openai-chat-completions')
+    const { result } = await runSingleTarget(new Response(Buffer.from(adapted.body), { status: adapted.statusCode }))
+    assert.equal(result.status, 'UNDETERMINED')
+    const problems: RunAuditProblems = { failedModels: new Map(), depositShortfall: null }
+    addModelAuditProblems(problems, { model: 'model-a', results: [result], failures: [] })
+    return problems.depositShortfall
+  }
+  const answer = { error: 'payment_required', code: 'insufficient_deposits', message: 'buyer deposits balance is zero' }
+  assert.match(await shortfall(answer, 'buyer') ?? '', /buyer deposits balance is zero/)
+  assert.equal(await shortfall({ error: answer }, 'peer'), null)
+  assert.equal(await shortfall({ error: { code: 'antseed_buyer_fault', param: 'insufficient_deposits', message: 'x' } }, 'peer'), null)
+})
 
 test('target eligibility requires ResponseAuth and preserves advertised model spelling', () => {
   assert.deepEqual(classifyVerificationTarget(peer({ capabilities: [] }), 'gpt-5.6-sol', targetPolicy), {

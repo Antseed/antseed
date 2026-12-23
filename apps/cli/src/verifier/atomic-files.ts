@@ -94,6 +94,11 @@ export async function acquirePidFileLock(path: string, options: { heldMessage?: 
   }
 }
 
+/** Whether the stale-lock check treats the lock at `path` as held, also when its owner cannot be told. */
+export async function isPidFileLockHeld(path: string): Promise<boolean> {
+  return await readStaleLock(path) === null
+}
+
 async function writeExclusive(path: string, text: string): Promise<void> {
   const handle = await open(path, 'wx')
   try {

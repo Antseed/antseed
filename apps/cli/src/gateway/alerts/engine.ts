@@ -2,7 +2,8 @@
  * The gateway's alerts. Each condition is an incident, kept in the store:
  * alerted once when it opens (and again every `repeatMinutes` while it stays
  * open, when set), with a recovery alert when it closes after one was sent.
- * Conditions are found by a poll (credits, spend limits, spend tracking) and
+ * Conditions are found by a poll (credits, spend limits, spend tracking, the
+ * verifier on this host) and
  * by the request path (a cap refusing a request, the buyer out of credits).
  * A failed delivery is retried a few times, unless its incident has closed,
  * opened again or been alerted again since, or its destination no longer takes
@@ -12,14 +13,16 @@ import { effectiveKeyLimits } from '../accounting.js'
 import { errorMessage } from '../errors.js'
 import { cappedPeriods, periodResetsAt, periodStart, type BudgetLevel, type BudgetLimits, type BudgetPeriod, type LimitBreach } from '../limits.js'
 import { decimalToUsdc } from '../money.js'
+import type { VerifierAlertSummary } from '../console-api/types.js'
 import type { SpendFeedState } from '../spend-feed.js'
 import type { AlertDestinationRecord, AlertEventGroup, AlertIncidentRecord, AlertSettingsRecord, ApiKeyRecord, BudgetScope, GatewayStore, WorkspaceRecord } from '../store.js'
 import type { AlertTransport } from './channels.js'
 import {
   balanceEmptyEvent, balanceLowEvent, balanceOkEvent, fundsUsdc, limitNearEvent, limitReachedEvent,
-  spendTrackingDownEvent, spendTrackingOkEvent, testEvent,
+  spendTrackingDownEvent, spendTrackingOkEvent, testEvent, verifierIssueEvent, verifierRecoveryEvent,
   type AlertEvent, type BalanceFacts, type LimitFacts,
 } from './events.js'
+import { checkVerifier, verifierSummary, VERIFIER_DEADLINE_RISK, VERIFIER_EPOCH_UNSENT, type VerifierCheck, type VerifierSnapshot } from './verifier.js'
 
 /** What the engine reads about a workspace wallet; USD amounts as the buyer's decimal strings. */
 export interface AlertWalletBalance {
@@ -40,6 +43,8 @@ export interface GatewayAlertsOptions {
   consoleUrl?: () => string | null
   /** Credits that close an out-of-credits incident in a workspace without a low-balance threshold (one request's hold). */
   emptyRecoveryUsdc: number
+  /** Reads the verifier on this host; null without one. */
+  verifier?: () => Promise<VerifierSnapshot | null>
   now?: () => number
   log?: (line: string) => void
   /** How often limits and spend tracking are checked. */
@@ -178,17 +183,51 @@ export class GatewayAlerts {
     return this._deliver(destination, testEvent(workspace, this._now()))
   }
 
+  /** The verifier on this host for the console, or null without one. */
+  async verifierSummary(): Promise<VerifierAlertSummary | null> {
+    try {
+      const snapshot = await this._options.verifier?.()
+      return snapshot ? verifierSummary(snapshot, this._now()) : null
+    } catch (error) {
+      this._log(`gateway alerts: could not read the verifier: ${errorMessage(error)}`)
+      return {
+        running: false,
+        readError: 'The gateway cannot read the verifier health snapshot. Check file permissions or ANTSEED_VERIFIER_DATA_DIR and gateway logs.',
+        lastTickAt: null,
+        epoch: null,
+        issues: [{
+          code: 'verifier.unreadable',
+          severity: 'warning',
+          title: 'Verifier monitoring unavailable',
+          message: 'The gateway cannot read the verifier health snapshot, so verifier alerts are paused. Check file permissions or ANTSEED_VERIFIER_DATA_DIR and gateway logs.',
+        }],
+      }
+    }
+  }
+
   private async _tick(): Promise<void> {
     const workspaces = this._store.listWorkspaces()
     await this._checkSpendTracking(workspaces)
     for (const workspace of workspaces) {
       if (this._stopped) return
+      // Host-wide verifier alerts belong only to the default workspace; clear any stale incidents elsewhere.
+      if (!workspace.isDefault) this._closeVerifier(workspace.id)
       const destinations = this._destinations(workspace.id)
-      if (destinations.length === 0) continue
+      // Also without a destination: an open incident that ends meanwhile closes, so the next one alerts again.
+      const verifierOpen = workspace.isDefault && this._store.listAlertIncidents(workspace.id).some(({ incident }) => incident.startsWith('verifier.'))
+      if (destinations.length === 0 && !verifierOpen) continue
       const settings = this._store.getAlertSettings(workspace.id)
       const groups = new Set(destinations.flatMap((destination) => destination.events))
       if (groups.has('limits')) await this._safely(() => this._checkLimits(workspace, settings))
       if (groups.has('balance')) await this._safely(() => this._checkBalance(workspace, settings))
+      if (workspace.isDefault && (groups.has('verifier') || verifierOpen) && this._options.verifier) {
+        const read = this._options.verifier
+        await this._safely(async () => {
+          const snapshot = await read()
+          if (snapshot) await this._checkVerifier(workspace, checkVerifier(snapshot, this._now()))
+          else this._closeVerifier(workspace.id)
+        })
+      }
     }
   }
 
@@ -278,6 +317,40 @@ export class GatewayAlerts {
     await this._resolve(workspace, emptyOver ? [BALANCE_LOW, BALANCE_EMPTY] : [BALANCE_LOW], () => balanceOkEvent(workspace, facts, this._now()))
   }
 
+  /** The host no longer has a verifier: whatever was open about it is over, and nothing recovered. */
+  private _closeVerifier(workspaceId: string): void {
+    for (const { incident } of this._store.listAlertIncidents(workspaceId)) {
+      if (incident.startsWith('verifier.')) this._close(workspaceId, incident)
+    }
+  }
+
+  private async _checkVerifier(workspace: WorkspaceRecord, { issues, superseded, recovered }: VerifierCheck): Promise<void> {
+    const consoleUrl = this._link('/alerts')
+    for (const issue of issues) {
+      // Lost results cannot be recovered, so they are never repeated.
+      await this._raise(workspace, issue.incident, verifierIssueEvent(workspace, issue, consoleUrl, this._now()), {
+        repeat: !issue.incident.startsWith(VERIFIER_EPOCH_UNSENT),
+      })
+    }
+    for (const incident of superseded) this._close(workspace.id, incident)
+    for (const { type, incidents, missedAt } of recovered) {
+      for (const incident of missedAt === undefined ? [] : incidents) {
+        const open = this._store.getAlertIncident(workspace.id, incident)
+        if (open && open.openedAt <= missedAt!) this._close(workspace.id, incident)
+      }
+      await this._resolve(workspace, incidents, () => verifierRecoveryEvent(workspace, type, consoleUrl, this._now()))
+    }
+    // Expired-epoch notices and earlier-epoch deadline warnings close quietly once no longer active.
+    const open = new Set(issues.map((issue) => issue.incident))
+    const recoveredIncidents = new Set(recovered.flatMap((entry) => entry.incidents))
+    for (const { incident } of this._store.listAlertIncidents(workspace.id)) {
+      if (incident.startsWith(VERIFIER_EPOCH_UNSENT) && !open.has(incident)) this._close(workspace.id, incident)
+      if (incident.startsWith(VERIFIER_DEADLINE_RISK) && !open.has(incident) && !recoveredIncidents.has(incident)) {
+        this._close(workspace.id, incident)
+      }
+    }
+  }
+
   /** The wallet as the buyer reports it now; null when it is unread or stale. */
   private async _balanceFacts(workspace: WorkspaceRecord, settings: AlertSettingsRecord): Promise<BalanceFacts | null> {
     const balance = await this._options.balance(workspace.buyerIdentity).catch(() => null)
@@ -304,14 +377,20 @@ export class GatewayAlerts {
   }
 
   /**
-   * Opens `incident` and alerts it, or, while it stays open, alerts it again
-   * once `repeatMinutes` have passed. Nothing opens without a destination for
-   * it, so one added later still hears of a condition that is still there.
+   * Opens `incident` and alerts it, or, while it stays open and `repeat` is true, alerts it again
+   * once `repeatMinutes` have passed. Nothing opens without a destination for it, so one added
+   * later still hears of a condition that is still there.
    */
-  private async _raise(workspace: WorkspaceRecord, incident: string, event: AlertEvent): Promise<void> {
+  private async _raise(
+    workspace: WorkspaceRecord,
+    incident: string,
+    event: AlertEvent,
+    options: { repeat?: boolean } = {},
+  ): Promise<void> {
     const destinations = this._destinations(workspace.id, event.group ?? undefined)
     if (destinations.length === 0) return
     if (!this._store.openAlertIncident(workspace.id, incident)) {
+      if (options.repeat === false) return
       const open = this._store.getAlertIncident(workspace.id, incident)
       if (!open || !this._reminderDue(workspace.id, open.lastSentAt)) return
     }
@@ -403,7 +482,11 @@ export class GatewayAlerts {
         workspaceId: destination.workspaceId, destinationId: destination.id, eventId: event.id,
         eventType: event.type, summary: event.title, ok: error === null, error,
       })
-      this._store.markAlertDestination(destination.id, { ok: error === null, error })
+      this._store.markAlertDestination(destination.id, {
+        ok: error === null,
+        error,
+        verifier: event.group === 'verifier',
+      })
     } catch (failure) {
       this._log(`gateway alerts: could not log a delivery: ${errorMessage(failure)}`)
     }

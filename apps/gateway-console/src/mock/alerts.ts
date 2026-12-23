@@ -32,7 +32,7 @@ function seed(workspaceId: string): void {
 
 export function mockAlerts(workspaceId: string): AlertsConfig {
   seed(workspaceId)
-  return { settings: settings.get(workspaceId)!, destinations: destinations.get(workspaceId)!, emailAvailable: true }
+  return { settings: settings.get(workspaceId)!, destinations: destinations.get(workspaceId)!, emailAvailable: true, verifierAvailable: false, verifier: null }
 }
 
 export function mockSaveAlertSettings(workspaceId: string, body: Record<string, unknown>): AlertSettings {

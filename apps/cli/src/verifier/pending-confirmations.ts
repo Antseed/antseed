@@ -209,14 +209,14 @@ export function waitingReportBlocks(reports: ReadonlyMap<string, EpochReport>): 
   return [...blocks]
 }
 
-/** Unix seconds of each block; a block the node cannot return is an error, so no two auditors work out different turns. */
+/** Unix seconds of each block; a block the node cannot return is an RPC error, so no two auditors work out different turns. */
 export async function loadBlockTimestamps(
   reader: { getBlock(block: number): Promise<{ timestamp: number } | null> },
   blocks: readonly number[],
 ): Promise<Map<number, number>> {
   const timestamps = await mapConcurrently(blocks, SETTLED_READ_CONCURRENCY, async (block) => {
     const header = await reader.getBlock(block)
-    if (!header) throw new Error(`block ${block} of an earlier report is unavailable`)
+    if (!header) throw Object.assign(new Error(`block ${block} of an earlier report is unavailable`), { code: 'RPC_UNAVAILABLE' })
     return [block, header.timestamp] as const
   })
   return new Map(timestamps)
@@ -246,6 +246,8 @@ export interface PendingConfirmation {
   confirmer: string | null
   /** True when `auditor` is to audit this seller now. */
   mine: boolean
+  /** Unix seconds when the confirmer's turn passes to another auditor; null when it does not. */
+  turnEndsAt: number | null
 }
 
 /**
@@ -295,12 +297,13 @@ export function pendingConfirmations(input: {
       })
       rotations.set(model, rotation)
     }
-    const confirmer = disputed || twoOpinions ? null : confirmerOnTurn(
+    const turn = disputed || twoOpinions ? null : confirmerOnTurn(
       rotation.filter((auditor) => !reported.has(auditor) && !input.revoked?.has(auditor)),
       input.blockTimestamps?.get(waitingSinceBlock(report)),
       input.now,
       input.timing?.confirmationWindowSeconds ?? CONFIRMATION_WINDOW_SECONDS,
     )
+    const confirmer = turn?.confirmer ?? null
     pending.push({
       model,
       modelHash: report.modelHash,
@@ -312,6 +315,7 @@ export function pendingConfirmations(input: {
       disputed,
       confirmer,
       mine: confirmer === me,
+      turnEndsAt: turn?.endsAt ?? null,
     })
   }
   return pending.sort((left, right) => (
@@ -321,11 +325,20 @@ export function pendingConfirmations(input: {
   ))
 }
 
-/** Whose turn it is, counted from the first report in chain time; the turns start over after the last candidate. */
-function confirmerOnTurn(candidates: readonly string[], reportedAt: number | undefined, now: number, windowSeconds: number): string | null {
+/**
+ * Whose turn it is and when it ends (never with one candidate), counted from the first report in chain time; the turns
+ * start over after the last candidate.
+ */
+function confirmerOnTurn(
+  candidates: readonly string[], reportedAt: number | undefined, now: number, windowSeconds: number,
+): { confirmer: string; endsAt: number | null } | null {
   if (candidates.length === 0) return null
   const elapsed = reportedAt === undefined ? 0 : Math.max(0, now - reportedAt)
-  return candidates[Math.floor(elapsed / windowSeconds) % candidates.length]!
+  const turn = Math.floor(elapsed / windowSeconds)
+  return {
+    confirmer: candidates[turn % candidates.length]!,
+    endsAt: reportedAt === undefined || candidates.length === 1 ? null : reportedAt + (turn + 1) * windowSeconds,
+  }
 }
 
 /** The on-chain reads `dropSettledConfirmations` needs. */

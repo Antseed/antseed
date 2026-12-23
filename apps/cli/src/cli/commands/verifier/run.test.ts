@@ -549,3 +549,49 @@ test('a FLIPS probe value that cannot be read is no probe, with the reason, and 
   assert.deepEqual(parseFlipsProbe('{"stage":"confirm","followUpFirstFlags":true}'), { probe: { stage: 'confirm', followUpFirstFlags: true }, problem: null })
   assert.deepEqual(parseFlipsProbe('{"pairs":[["amber","basin"],["dune","ember"]]}').probe, { pairs: [['amber', 'basin'], ['dune', 'ember']] })
 })
+
+test('only standard unscoped runs or watch child runs record shared verifier health', async () => {
+  const { shouldRecordRunHealth } = await import('./run.js')
+
+  assert.equal(shouldRecordRunHealth({}), true)
+  assert.equal(shouldRecordRunHealth({ fromWatch: true, auditor: '0x1', confirm: false }), true)
+  assert.equal(shouldRecordRunHealth({ modelValue: 'model-a' }), false)
+  assert.equal(shouldRecordRunHealth({ all: true }), false)
+  assert.equal(shouldRecordRunHealth({ peer: '0xpeer' }), false)
+  assert.equal(shouldRecordRunHealth({ resumeRun: '0xrun' }), false)
+  assert.equal(shouldRecordRunHealth({ resumeRun: '0xrun', fromWatch: true }), false)
+  assert.equal(shouldRecordRunHealth({ auditor: '0x1' }), false)
+  assert.equal(shouldRecordRunHealth({ confirm: false }), false)
+})
+
+test('loadRunConfirmations anchors confirmationCheckedAt to pre-scan observedAt so slow scans do not delay warnings', async () => {
+  const { loadRunConfirmations } = await import('./run.js')
+  const { epochHealth } = await import('../../../verifier/health.js')
+  const { checkVerifier } = await import('../../../gateway/alerts/verifier.js')
+
+  const T0 = Date.UTC(2026, 10, 10, 12, 0, 0)
+  const SLOW_SCAN_MS = 15 * 60_000
+  const result = await loadRunConfirmations({
+    config: {} as never,
+    dataDir: '/tmp/unused',
+    epochWindow: { epoch: '7', startedAt: T0 / 1_000 - 3_600, endsAt: T0 / 1_000 + 24 * 3_600, source: 'onchain' },
+    models: [],
+    now: Math.floor(T0 / 1_000),
+    observedAt: T0,
+  })
+  assert.equal(result.confirmationCheckedAt, T0)
+
+  // At T0 the confirmation had 3h 10m left (outside the 3h warning window). When a slow scan finishes
+  // 15 minutes later (T0 + 15m, only 2h 55m left), anchoring to T0 fires verifier.deadline_risk immediately.
+  const anchored = epochHealth(undefined, {
+    epoch: '7',
+    endsAt: T0 / 1_000 + 24 * 3_600,
+    minConfirmationRemainingSec: 3 * 3_600 + 10 * 60,
+    confirmationCheckedAt: result.confirmationCheckedAt,
+  }, T0 + SLOW_SCAN_MS)
+  assert.equal(anchored.confirmationCheckedAt, T0)
+  assert.deepEqual(
+    checkVerifier({ health: { version: 1, updatedAt: T0 + SLOW_SCAN_MS, epoch: anchored }, watchAlive: true }, T0 + SLOW_SCAN_MS).issues.map((i) => i.type),
+    ['verifier.deadline_risk'],
+  )
+})

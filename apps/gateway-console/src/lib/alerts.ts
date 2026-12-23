@@ -1,11 +1,49 @@
-import type { AlertDestinationInput, AlertDestinationKind, AlertEventGroup, AlertSettings, AlertSettingsInput } from '../api/types'
+import type { AlertDestinationInput, AlertDestinationKind, AlertEventGroup, AlertsConfig, AlertSettings, AlertSettingsInput, VerifierAlertSummary } from '../api/types'
 import { usdcForInput } from './format'
+import { isTerminalAlertsError } from './queries'
 
 export const ALERT_GROUPS: Array<{ id: AlertEventGroup; label: string; description: string }> = [
   { id: 'balance', label: 'Credits', description: 'Credits below the threshold, requests refused for lack of credits, and topped up again.' },
   { id: 'limits', label: 'Spend limits', description: 'A key, member or workspace spend limit near its warning percent or reached.' },
   { id: 'gateway', label: 'Spend tracking', description: 'The gateway cannot read spend from its buyer, so capped keys are refused.' },
+  { id: 'verifier', label: 'Verifier', description: 'Watch stopped, deposit or gas issues, run or submit failures, and epoch deadlines.' },
 ]
+
+/** The kinds of alert a destination can take: the verifier's only with one on the gateway's host, or while already chosen. */
+export function alertGroupsFor(
+  verifierAvailable: boolean,
+  saved: readonly AlertEventGroup[],
+  selected: readonly AlertEventGroup[] = [],
+): typeof ALERT_GROUPS {
+  return ALERT_GROUPS.filter((group) => (
+    group.id !== 'verifier' || verifierAvailable || saved.includes('verifier') || selected.includes('verifier')
+  ))
+}
+
+function issueCount(count: number): string {
+  return `${count} issue${count === 1 ? '' : 's'}`
+}
+
+/** The verifier in one line. */
+export function verifierStatusText(verifier: VerifierAlertSummary): string {
+  if (verifier.readError) return 'Verifier monitoring unavailable'
+  const { notStarted, idle, running, issues } = verifier
+  if (!notStarted && !idle && !running) return 'Verifier stopped'
+  if (issues.length > 0) return `Verifier: ${issueCount(issues.length)}`
+  if (notStarted) return 'Verifier not started yet'
+  if (idle) return 'Verifier idle'
+  return 'Verifier running'
+}
+
+/** Why the Alerts nav item has a dot, or null. Older gateways report no verifier, and revoked/terminal access clears stale status. */
+export function verifierAttention(
+  config: Pick<AlertsConfig, 'canManageVerifier' | 'verifierAvailable' | 'verifier'> | undefined,
+  error?: unknown,
+): string | null {
+  if (isTerminalAlertsError(error) || config?.canManageVerifier === false) return null
+  const issues = config?.verifierAvailable ? config.verifier?.issues ?? [] : []
+  return issues.length > 1 ? `Verifier: ${issueCount(issues.length)}` : issues[0]?.title ?? null
+}
 
 export const KIND_LABELS: Record<AlertDestinationKind, string> = { webhook: 'Webhook', telegram: 'Telegram', email: 'Email' }
 

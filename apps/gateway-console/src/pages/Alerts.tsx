@@ -1,18 +1,49 @@
 import { useEffect, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQueryClient } from '@tanstack/react-query'
 import { Button, DataTable, Modal, TextField, useToast } from '@antseed/ui'
-import { api } from '../api'
-import type { AlertDelivery, AlertDestination, AlertsConfig, AlertSettings } from '../api/types'
+import { api, errorMessage } from '../api'
+import type { AlertDelivery, AlertDestination, AlertsConfig, AlertSettings, VerifierAlertSummary } from '../api/types'
 import { useConsole } from '../app/context'
 import { Icon } from '../components/icons'
 import { Badge, CodeBlock, ConfirmDialog, EmptyState, ErrorAlert, Mono, PageHeader, Panel, QueryView, SecretReveal, Segmented, SelectField, Switch } from '../components/ui'
 import {
-  ALERT_GROUPS, alertSettingsDraft, alertSettingsErrors, alertSettingsInput, destinationChanges, destinationReady, EMPTY_DESTINATION, KIND_LABELS,
-  newDestinationInput, REPEAT_OPTIONS, TARGET_FIELD, WEBHOOK_VERIFY_SNIPPET, type AlertSettingsDraft, type DestinationDraft,
+  ALERT_GROUPS, alertGroupsFor, alertSettingsDraft, alertSettingsErrors, alertSettingsInput, destinationChanges, destinationReady, EMPTY_DESTINATION, KIND_LABELS,
+  newDestinationInput, REPEAT_OPTIONS, TARGET_FIELD, verifierStatusText, WEBHOOK_VERIFY_SNIPPET, type AlertSettingsDraft, type DestinationDraft,
 } from '../lib/alerts'
 import { formatDateTime, formatRelative } from '../lib/format'
 import { useConsoleMutation } from '../lib/mutations'
-import { qk } from '../lib/queries'
+import { canManageVerifierAlerts } from '../lib/nav'
+import { isTerminalAlertsError, qk, useAlertDeliveries, useAlertsConfig } from '../lib/queries'
+
+/** The verifier on the gateway's host: one line, then what needs its operator. */
+function VerifierStatus({ verifier }: { verifier: VerifierAlertSummary }) {
+  const status = verifierStatusText(verifier)
+  const details = [
+    verifier.epoch === null ? null : `epoch ${verifier.epoch}`,
+    verifier.lastTickAt === null ? null : `last tick ${formatRelative(verifier.lastTickAt)}`,
+  ].filter(Boolean).join(' · ')
+  const hasIssues = verifier.issues.length > 0
+  const dotClass = hasIssues ? 'gc-attention' : (verifier.notStarted || verifier.idle) ? 'gc-attention gc-attention--idle' : 'gc-attention gc-attention--ok'
+  return (
+    <div className="gc-stack gc-stack--tight gc-verifier-status" role="status">
+      <span className={`gc-status-line gc-status-line--${hasIssues ? 'attention' : 'ok'}`}>
+        <span className={dotClass} aria-hidden="true" />
+        {status}
+        {details && <span className="gc-fineprint">{details}</span>}
+      </span>
+      {!hasIssues && verifier.notStarted && (
+        <span className="gc-verifier-status__text">Run antseed verifier watch to start auditing and submitting.</span>
+      )}
+      {hasIssues && (
+        <ul className="gc-list">
+          {verifier.issues.map((issue) => (
+            <li key={`${issue.code}:${issue.title}`} className="gc-verifier-status__text">{issue.title === status ? null : <strong>{issue.title}. </strong>}{issue.message}</li>
+          ))}
+        </ul>
+      )}
+    </div>
+  )
+}
 
 function Thresholds({ workspaceId, settings }: { workspaceId: string; settings: AlertSettings }) {
   const [draft, setDraft] = useState<AlertSettingsDraft>(() => alertSettingsDraft(settings))
@@ -21,7 +52,7 @@ function Thresholds({ workspaceId, settings }: { workspaceId: string; settings: 
   const dirty = JSON.stringify(draft) !== JSON.stringify(alertSettingsDraft(settings))
   const save = useConsoleMutation({
     mutationFn: () => api.alerts.saveSettings(workspaceId, alertSettingsInput(draft)),
-    invalidate: [qk.alerts(workspaceId)],
+    invalidate: [qk.alertsScope(workspaceId)],
     toast: 'Alert settings saved',
   })
   const set = (field: keyof AlertSettingsDraft) => (value: string) => setDraft((current) => ({ ...current, [field]: value }))
@@ -50,9 +81,10 @@ function Thresholds({ workspaceId, settings }: { workspaceId: string; settings: 
   )
 }
 
-function DestinationDialog({ workspaceId, emailAvailable, editing, onClose, onSecret }: {
+function DestinationDialog({ workspaceId, emailAvailable, verifierAvailable, editing, onClose, onSecret }: {
   workspaceId: string
   emailAvailable: boolean
+  verifierAvailable: boolean
   editing: AlertDestination | null
   onClose: () => void
   onSecret: (secret: string) => void
@@ -74,7 +106,7 @@ function DestinationDialog({ workspaceId, emailAvailable, editing, onClose, onSe
       onClose()
       if (secret) onSecret(secret)
     },
-    invalidate: [qk.alerts(workspaceId)],
+    invalidate: [qk.alertsScope(workspaceId)],
     toast: editing ? 'Destination saved' : 'Destination added',
   })
   const toggle = (group: DestinationDraft['events'][number], on: boolean) =>
@@ -104,7 +136,7 @@ function DestinationDialog({ workspaceId, emailAvailable, editing, onClose, onSe
             onChange={(event) => setDraft((current) => ({ ...current, botToken: event.target.value }))} />
         )}
         <div className="gc-stack gc-stack--tight">
-          {ALERT_GROUPS.map((group) => (
+          {alertGroupsFor(verifierAvailable, editing?.events ?? [], draft.events).map((group) => (
             <Switch key={group.id} label={group.label} description={group.description} checked={draft.events.includes(group.id)}
               onChange={(on) => toggle(group.id, on)} />
           ))}
@@ -126,20 +158,27 @@ function lastDelivery(destination: AlertDestination) {
   return <span className="gc-fineprint">Nothing sent yet</span>
 }
 
-function Destinations({ workspaceId, config }: { workspaceId: string; config: AlertsConfig }) {
+function Destinations({ workspaceId, config, canManageVerifier }: { workspaceId: string; config: AlertsConfig; canManageVerifier: boolean }) {
   const toast = useToast()
+  const queryClient = useQueryClient()
   const [dialog, setDialog] = useState<{ editing: AlertDestination | null } | null>(null)
   const [secret, setSecret] = useState<string | null>(null)
   const [deleting, setDeleting] = useState<AlertDestination | null>(null)
   const [rotating, setRotating] = useState<AlertDestination | null>(null)
-  const invalidate = [qk.alerts(workspaceId)]
+  const invalidate = [qk.alertsScope(workspaceId)]
+  const onWriteError = (error: Error) => {
+    toast(errorMessage(error), 'danger')
+    void queryClient.invalidateQueries({ queryKey: qk.alertsScope(workspaceId) })
+  }
   const test = useConsoleMutation({
     mutationFn: (destination: AlertDestination) => api.alerts.test(workspaceId, destination.id),
     onSuccess: (result, destination) => toast(result.ok ? `Test alert sent to ${destination.label}` : `Test to ${destination.label} failed: ${result.error}`, result.ok ? 'success' : 'danger'),
+    onError: onWriteError,
     invalidate,
   })
   const enable = useConsoleMutation({
     mutationFn: (destination: AlertDestination) => api.alerts.updateDestination(workspaceId, destination.id, { enabled: !destination.enabled }),
+    onError: onWriteError,
     invalidate,
   })
   const rotate = useConsoleMutation({
@@ -158,13 +197,16 @@ function Destinations({ workspaceId, config }: { workspaceId: string; config: Al
       actions={<Button size="sm" variant="brand" leadingIcon={<Icon.plus size={14} />} onClick={() => setDialog({ editing: null })}>Add destination</Button>}>
       <DataTable<AlertDestination> label="Alert destinations" rows={config.destinations} rowKey={(row) => row.id} rowLabel={(row) => row.label}
         empty={<EmptyState icon={<Icon.alerts size={18} />} title="No destinations yet" body="Add a webhook, a Telegram chat or an email address to start getting alerts." />}
-        actions={(row) => [
-          { label: 'Send a test alert', onSelect: () => test.mutate(row), disabled: test.isPending || !row.enabled },
-          { label: 'Edit', onSelect: () => setDialog({ editing: row }) },
-          row.kind === 'webhook' && { label: 'New signing secret', onSelect: () => setRotating(row) },
-          { label: row.enabled ? 'Pause' : 'Resume', onSelect: () => enable.mutate(row) },
-          { label: 'Remove', tone: 'danger' as const, onSelect: () => setDeleting(row) },
-        ]}
+        actions={(row) => {
+          const verifierLocked = !canManageVerifier && row.events.includes('verifier')
+          return [
+            { label: 'Send a test alert', onSelect: () => test.mutate(row), disabled: verifierLocked || test.isPending || !row.enabled },
+            { label: 'Edit', onSelect: () => setDialog({ editing: row }), disabled: verifierLocked },
+            row.kind === 'webhook' && { label: 'New signing secret', onSelect: () => setRotating(row), disabled: verifierLocked },
+            { label: row.enabled ? 'Pause' : 'Resume', onSelect: () => enable.mutate(row), disabled: verifierLocked },
+            { label: 'Remove', tone: 'danger' as const, onSelect: () => setDeleting(row), disabled: verifierLocked },
+          ]
+        }}
         columns={[
           { key: 'label', header: 'Name', render: (row) => <span>{row.label} <Badge>{KIND_LABELS[row.kind]}</Badge></span> },
           { key: 'target', header: 'Sends to', secondary: true, render: (row) => <Mono>{row.target}</Mono> },
@@ -172,7 +214,8 @@ function Destinations({ workspaceId, config }: { workspaceId: string; config: Al
           { key: 'status', header: 'Last delivery', render: lastDelivery },
         ]} />
       {dialog && (
-        <DestinationDialog workspaceId={workspaceId} emailAvailable={config.emailAvailable} editing={dialog.editing}
+        <DestinationDialog workspaceId={workspaceId} emailAvailable={config.emailAvailable}
+          verifierAvailable={canManageVerifier && config.verifierAvailable === true} editing={dialog.editing}
           onClose={() => setDialog(null)} onSecret={setSecret} />
       )}
       <Modal isOpen={secret !== null} onClose={() => setSecret(null)} title="Webhook signing secret">
@@ -205,11 +248,28 @@ const EVENT_LABELS: Record<string, string> = {
   'limit.reached': 'Spend limit reached',
   'spend_tracking.down': 'Spend tracking down',
   'spend_tracking.ok': 'Spend tracking recovered',
+  'verifier.stopped': 'Verifier stopped',
+  'verifier.running': 'Verifier running again',
+  'verifier.deposit_shortfall': 'Verifier deposit too low',
+  'verifier.deposit_ok': 'Verifier deposit recovered',
+  'verifier.gas_low': 'Auditor ETH low',
+  'verifier.gas_out': 'Auditor out of ETH',
+  'verifier.gas_ok': 'Auditor ETH topped up',
+  'verifier.run_failed': 'Verifier run failed',
+  'verifier.run_ok': 'Verifier runs recovered',
+  'verifier.submit_failed': 'Verifier submit failed',
+  'verifier.submit_ok': 'Verifier submits recovered',
+  'verifier.deadline_risk': 'Verifier deadline close',
+  'verifier.deadline_ok': 'Verifier deadline risk over',
   test: 'Test',
 }
 
-function Deliveries({ workspaceId, destinations }: { workspaceId: string; destinations: AlertDestination[] }) {
-  const deliveries = useQuery({ queryKey: qk.alertDeliveries(workspaceId), queryFn: () => api.alerts.deliveries(workspaceId), refetchInterval: 30_000 })
+function Deliveries({ workspaceId, destinations, canManageVerifier }: {
+  workspaceId: string
+  destinations: AlertDestination[]
+  canManageVerifier: boolean
+}) {
+  const deliveries = useAlertDeliveries(workspaceId, canManageVerifier)
   const names = new Map(destinations.map((destination) => [destination.id, destination.label]))
   return (
     <Panel flush title="Recent deliveries" description="The latest alerts sent from this workspace, with each retry.">
@@ -230,19 +290,26 @@ function Deliveries({ workspaceId, destinations }: { workspaceId: string; destin
 }
 
 export default function Alerts() {
-  const { workspace } = useConsole()
-  const config = useQuery({ queryKey: qk.alerts(workspace.id), queryFn: () => api.alerts.get(workspace.id) })
+  const { workspace, viewer } = useConsole()
+  const canManageVerifier = canManageVerifierAlerts(viewer, workspace)
+  const config = useAlertsConfig(workspace.id, canManageVerifier)
   return (
     <div className="gc-page">
       <PageHeader title="Alerts" description={`Hear about low credits and spend limits in ${workspace.name} before requests start failing.`} />
-      <QueryView query={config}>
-        {(data) => (
-          <div className="gc-stack">
-            <Destinations workspaceId={workspace.id} config={data} />
-            <Thresholds workspaceId={workspace.id} settings={data.settings} />
-            <Deliveries workspaceId={workspace.id} destinations={data.destinations} />
-          </div>
-        )}
+      <QueryView query={config} keepDataOnError={!isTerminalAlertsError(config.error)} refreshErrorTitle="Could not refresh alerts">
+        {(data) => {
+          const liveCanManageVerifier = canManageVerifier && data.canManageVerifier !== false
+          return (
+            <>
+              {liveCanManageVerifier && data.verifierAvailable && data.verifier && <VerifierStatus verifier={data.verifier} />}
+              <div className="gc-stack">
+                <Destinations workspaceId={workspace.id} config={data} canManageVerifier={liveCanManageVerifier} />
+                <Thresholds workspaceId={workspace.id} settings={data.settings} />
+                <Deliveries workspaceId={workspace.id} destinations={data.destinations} canManageVerifier={liveCanManageVerifier} />
+              </div>
+            </>
+          )
+        }}
       </QueryView>
     </div>
   )

@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { hashApiKey } from './keys.js'
 import { MIGRATIONS } from './store-migrations.js'
-import { GatewayStore, MAX_USER_GROUPS, OTHER_USERS_GROUP } from './store.js'
+import { ALERT_DELIVERIES_KEPT, GatewayStore, MAX_USER_GROUPS, OTHER_USERS_GROUP } from './store.js'
 
 const NO_LIMITS = { daily: null, weekly: null, monthly: null, total: null }
 
@@ -66,7 +66,7 @@ test('eighteen processes opening a v2 database at once migrate it exactly once',
     const store = new GatewayStore(dir)
     try {
       assert.equal(store.database.pragma('user_version', { simple: true }), MIGRATIONS.length)
-      assert.equal(MIGRATIONS.length, 22, 'the console schema, chat history, free-seller requests, deposits, pinned-model splitting, response speed, video jobs, video commitments, routed requests, favorite models, route selections, transfer deposits, purchase statements, billing notes, video prices, the hourly usage rollup, alerts, the monthly statement rollup, member join times and joins of enabled members are twenty migrations on top of the two that shipped')
+      assert.equal(MIGRATIONS.length, 23, 'the console schema, chat history, free-seller requests, deposits, pinned-model splitting, response speed, video jobs, video commitments, routed requests, favorite models, route selections, transfer deposits, purchase statements, billing notes, video prices, the hourly usage rollup, alerts, the monthly statement rollup, member join times, joins of enabled members and non-verifier destination status are twenty-one migrations on top of the two that shipped')
       assert.equal(store.spendByPeriod({ keyId: 'key_team' }).total, 250_000, 'rollups were backfilled once')
       assert.deepEqual(store.listWorkspaces().map((ws) => ws.buyerIdentity), ['default', 'team-a'])
       assert.equal((store.database.prepare('SELECT COUNT(*) AS n FROM auth_schema_version').get() as { n: number }).n, 1)
@@ -518,6 +518,59 @@ test('reading one request never scans the whole ledger, with or without statisti
     assert.deepEqual(scansLedger(plan()), [], `no step walks every ledger entry: ${plan().join(' | ')}`)
     database.exec('ANALYZE')
     assert.deepEqual(scansLedger(plan()), [], `nor does it after ANALYZE: ${plan().join(' | ')}`)
+  } finally {
+    store.close()
+    cleanup()
+  }
+})
+
+for (const from of [20, 21, 22]) test(`migration v23 from v${from} copies each destination's last delivery, and a verifier delivery after it stays separate`, () => {
+  const { dir, cleanup } = tempDir()
+  try {
+    mkdirSync(join(dir, 'gateway'), { recursive: true })
+    const db = new Database(join(dir, 'gateway', 'gateway.db'))
+    for (const sql of MIGRATIONS.slice(0, from)) db.exec(sql)
+    db.pragma(`user_version = ${from}`)
+    db.prepare("INSERT INTO members (id, label, email, org_role, status, created_at) VALUES ('mem_owner', 'Owner', NULL, 'owner', 'active', 1)").run()
+    if (from >= 21) db.prepare('UPDATE members SET joined_at = 7').run()
+    db.prepare(`INSERT OR IGNORE INTO workspaces (id, name, buyer_identity, is_default, created_at)
+      VALUES ('ws_default', 'Default', 'default', 1, 1)`).run()
+    db.prepare(`INSERT INTO alert_destinations
+      (id, workspace_id, kind, label, target, secret, events, enabled, created_at, last_sent_at, last_error)
+      VALUES ('dest_plain', 'ws_default', 'webhook', 'Plain', 'https://hooks.example.test', NULL, '["balance"]', 1, 1, 100, 'HTTP 500 balance')`).run()
+    db.close()
+
+    const store = new GatewayStore(dir)
+    try {
+      assert.equal(store.database.pragma('user_version', { simple: true }), 23)
+      assert.equal(store.getMember('mem_owner')!.joinedAt, from >= 21 ? 7 : 1, 'the join times of v21 are filled in once')
+      store.markAlertDestination('dest_plain', { ok: false, error: 'HTTP 502 verifier', verifier: true })
+      const plain = store.getAlertDestination('dest_plain')!
+      assert.deepEqual([plain.lastSentAt, plain.lastError], [100, 'HTTP 502 verifier'])
+      assert.deepEqual([plain.nonVerifierLastSentAt, plain.nonVerifierLastError], [100, 'HTTP 500 balance'])
+    } finally {
+      store.close()
+    }
+  } finally {
+    cleanup()
+  }
+})
+
+test('verifier and ordinary alert deliveries are kept apart, so neither pushes out the other\'s history', () => {
+  const { dir, cleanup } = tempDir()
+  const store = new GatewayStore(dir)
+  try {
+    const workspaceId = store.defaultWorkspace().id
+    const record = (eventType: string, summary: string) => store.recordAlertDelivery({
+      workspaceId, destinationId: 'dest', eventId: summary, eventType, summary, ok: true, error: null,
+    })
+    record('balance.low', 'ordinary')
+    record('verifier.gas_low', 'oldest verifier')
+    for (let i = 0; i < ALERT_DELIVERIES_KEPT; i += 1) record('verifier.gas_low', `verifier ${i}`)
+    assert.deepEqual(store.listAlertDeliveries(workspaceId, { includeVerifier: false }).map((row) => row.summary), ['ordinary'])
+    const all = store.listAlertDeliveries(workspaceId, { limit: 2 * ALERT_DELIVERIES_KEPT })
+    assert.equal(all.length, ALERT_DELIVERIES_KEPT + 1)
+    assert.ok(!all.some((row) => row.summary === 'oldest verifier'))
   } finally {
     store.close()
     cleanup()

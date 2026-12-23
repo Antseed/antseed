@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Verifier alerts (`@antseed/cli`, `@antseed/gateway-console`): a gateway configured for a verifier or running on the same host as `antseed verifier watch` can now alert by webhook, Telegram or email when the watch stops, the buyer's deposit or the auditor wallet's ETH runs short, a run or submit fails, or results or a confirmation are close to a deadline. The console's **Alerts** page shows the verifier's status (including before `watch` starts). Gateways without a verifier are unchanged. A verifier with its own data directory is found through `ANTSEED_VERIFIER_DATA_DIR`.
+
 ### Fixed
 
 - Gateway console sign-up: a sign-up started from an invite link can only finish with that invite. Once the link is used, replaced or cancelled, a sign-up already under way from it is refused and adds no sign-in method. Single sign-on uses up its sign-up ticket in the same step that activates the member. A member an admin enabled before upgrading to CLI 0.1.287 now counts as joined (a new migration), so they can be enabled again instead of being treated as an invitee.

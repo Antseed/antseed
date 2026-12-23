@@ -528,4 +528,11 @@ export const MIGRATIONS: readonly string[] = [
   WHERE joined_at IS NULL
     AND EXISTS (SELECT 1 FROM audit_log a WHERE a.action = 'member.enable' AND a.target_kind = 'member' AND a.target_id = members.id);
   `,
+  // Separate non-verifier delivery status on alert destinations so callers without verifier access
+  // never see verifier send timestamps or transport errors even after delivery history is pruned.
+  `
+  ALTER TABLE alert_destinations ADD COLUMN non_verifier_last_sent_at INTEGER;
+  ALTER TABLE alert_destinations ADD COLUMN non_verifier_last_error TEXT;
+  UPDATE alert_destinations SET non_verifier_last_sent_at = last_sent_at, non_verifier_last_error = last_error;
+  `,
 ]

@@ -8,7 +8,7 @@ import { useTheme, type ThemeChoice } from '../app/theme'
 import { brandLogos } from '../lib/branding'
 import { isOrgAdmin, ROLE_LABELS, visibleNav, type PageId } from '../lib/nav'
 import { href, linkHandler, navigate, useLocation } from '../lib/router'
-import { useWalletAttention } from '../lib/attention'
+import { useVerifierAttention, useWalletAttention } from '../lib/attention'
 import { useBranding, useSellerStatus, useStatus } from '../lib/queries'
 import { startTour, tourSeen } from '../lib/tour'
 import { AccountModal } from './AccountModal'
@@ -89,7 +89,8 @@ function WorkspaceSwitcher() {
 }
 
 /** Why a nav item has a dot, or null. */
-function navAttention(id: PageId, attention: ReturnType<typeof useWalletAttention>): string | null {
+function navAttention(id: PageId, attention: ReturnType<typeof useWalletAttention>, verifier: string | null): string | null {
+  if (id === 'alerts') return verifier
   if (id !== 'wallet') return null
   if (attention.currentMissingOperator) return NO_OPERATOR
   if (attention.withdrawable.count > 0) return `${attention.withdrawable.count} channel${attention.withdrawable.count === 1 ? '' : 's'} ready to withdraw`
@@ -99,6 +100,7 @@ function navAttention(id: PageId, attention: ReturnType<typeof useWalletAttentio
 function Nav({ current, onNavigate }: { current: PageId | null; onNavigate?: () => void }) {
   const { viewer } = useConsole()
   const attention = useWalletAttention()
+  const verifier = useVerifierAttention()
   const seller = useSellerStatus(isOrgAdmin(viewer))
   const items = visibleNav(viewer, { hasSeller: seller.data?.available === true })
   const groups = [...new Set(items.map((item) => item.group))]
@@ -116,7 +118,7 @@ function Nav({ current, onNavigate }: { current: PageId | null; onNavigate?: () 
                 <IconFor size={16} />
                 <span>{item.label}</span>
                 {(() => {
-                  const reason = navAttention(item.id, attention)
+                  const reason = navAttention(item.id, attention, verifier)
                   return reason && <span className="gc-attention gc-nav__attention" role="img" aria-label={reason} title={reason} />
                 })()}
               </a>
