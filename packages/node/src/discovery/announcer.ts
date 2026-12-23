@@ -126,6 +126,8 @@ export class PeerAnnouncer {
   private _signedByVersion = new Map<number, PeerMetadata>();
   /** Order in which snapshots were taken, and the one served. */
   private _snapshotSeq = 0;
+  /** The versions that could not be served, as last warned about: a snapshot is built many times a minute. */
+  private _warnedFailures = "";
   private _storedSeq = 0;
 
   constructor(config: AnnouncerConfig) {
@@ -425,7 +427,9 @@ export class PeerAnnouncer {
       }
     }
     if (signed.size === 0) throw new Error(`Invalid metadata snapshot: ${failures.join("; ")}`);
-    if (failures.length > 0) console.warn(`[Announcer] Metadata version not served, so buyers miss the services and prices only it can carry: ${failures.join("; ")}`);
+    const unserved = failures.join("; ");
+    if (unserved && unserved !== this._warnedFailures) console.warn(`[Announcer] Metadata version not served, so buyers miss the services and prices only it can carry: ${unserved}`);
+    this._warnedFailures = unserved;
     return { seq, signed };
   }
 

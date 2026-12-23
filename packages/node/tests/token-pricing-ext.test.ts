@@ -15,6 +15,7 @@ import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
 import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
 import { ChannelStore } from '../src/payments/channel-store.js';
 import { computeUsageCostUsdc } from '../src/payments/pricing.js';
+import { createStreamingAdapter } from '@antseed/api-adapter';
 import { billedTokenPricing, selectBillingRoute } from '@antseed/buyer-core';
 import type { PeerInfo } from '../src/types/peer.js';
 import { WORKER_E2E_CAPABILITY } from '../src/colony-pool/worker-crypto.js';
@@ -41,13 +42,13 @@ const TIERED: ServiceTokenPricing = {
 };
 const FLAT: ServiceTokenPricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
 
-/** An Anthropic stream: the input is reported when it starts, the output when it ends. */
-function anthropicStream(input: Record<string, number>, outputTokens: number): string[] {
+/** An Anthropic stream: the input is reported when it starts, the output when it ends, with any input counts named only then. */
+function anthropicStream(input: Record<string, number>, outputTokens: number, lateInput: Record<string, number> = {}): string[] {
   const event = (data: Record<string, unknown>) => `event: ${String(data['type'])}\ndata: ${JSON.stringify(data)}\n\n`;
   return [
     event({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: SERVICE, content: [], usage: { ...input, output_tokens: Math.min(1, outputTokens) } } }),
     event({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Hello.' } }),
-    event({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: outputTokens } }),
+    event({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { ...lateInput, output_tokens: outputTokens } }),
     event({ type: 'message_stop' }),
   ];
 }
@@ -217,6 +218,29 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
       expect(await settle(pricing, served)).toEqual({ owed: cost, verified: cost, signed: cost });
     });
   }
+
+  it('counts a split Messages stream whole at its context tier, in the bill, the buyer\'s check and the translation, and a flat price as every buyer reads it', async () => {
+    // 100 + 50 when it starts and 30 writes when it ends: only the whole 180 reach the tier.
+    const events = anthropicStream({ input_tokens: 100, cache_read_input_tokens: 50 }, 10, { cache_creation_input_tokens: 30 });
+    const tiered: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 160, inputUsdPerMillion: 2, outputUsdPerMillion: 4, cacheWriteUsdPerMillion: 3 }] };
+    await openChannel(tiered);
+    const served = await serve(provider(tiered, events), [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId);
+    // (100 fresh + 50 hits) × $2 + 30 writes × $3 + 10 out × $4.
+    expect(served.spent).toBe(430n);
+    expect(await settle(tiered, served)).toEqual({ owed: 430n, verified: 430n, signed: 430n });
+    expect([...served.response.body.toString().matchAll(/"estimated_cost":([^,}]+)/g)].at(-1)![1]).toBe('0.00043');
+
+    const adapter = createStreamingAdapter({ from: 'anthropic-messages', to: 'openai-chat-completions' })!;
+    adapter.adaptStart({ ...served.response, body: new Uint8Array(0) });
+    const translated = Buffer.concat(adapter.adaptChunk({ requestId: 'req-1', data: served.response.body, done: true }).map((chunk) => chunk.data)).toString();
+    expect(JSON.parse(translated.split('\n').filter((line) => line.includes('"usage":{')).at(-1)!.slice(6)).usage)
+      .toMatchObject({ prompt_tokens: 180, prompt_tokens_details: { cached_tokens: 50, cache_write_tokens: 30 } });
+
+    // At a flat price an older buyer counts 150, so that stays the bill.
+    for (const capabilities of [[], [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1]]) {
+      expect((await serve(provider(FLAT, events), capabilities)).spent).toBe(160n);
+    }
+  });
 
   for (const [name, url] of [['as a link', 'https://example.com/seed.png'], ['inline', `data:image/png;base64,${'A'.repeat(400_000)}`]] as const) {
     it(`counts an image sent ${name} as an image when it bounds what a cancelled request may still be billed`, async () => {

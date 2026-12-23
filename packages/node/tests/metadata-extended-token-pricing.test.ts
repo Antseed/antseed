@@ -120,6 +120,9 @@ describe('metadata v21: cache-write prices and context tiers', () => {
     expect(served.version).toBe(20);
     expect(served.providers[0]!.services).toEqual(['flat']);
     expect(warn.mock.calls.flat().join()).toMatch(/v21: .*JSON/);
+    // A busy seller builds a new document several times a second: it is warned once.
+    await announcer.refreshMetadata();
+    expect(warn).toHaveBeenCalledTimes(1);
     warn.mockRestore();
   });
 });

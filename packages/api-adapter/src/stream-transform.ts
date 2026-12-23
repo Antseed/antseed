@@ -256,7 +256,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
   const sseBlocks = new SseBlockScanner();
   let responseId = '';
   let responseModel = options.fallbackModel ?? 'unknown';
-  const tally = new UsageTally();
+  const tally = new UsageTally(true);
   let usage: ReportedUsage = ZERO_USAGE;
   // Raw Messages usage fields seen so far. message_delta may repeat some fields and omit others,
   // so fields it leaves out keep their message_start values instead of reading as zero.

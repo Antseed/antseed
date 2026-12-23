@@ -368,13 +368,10 @@ export function extractUsage(parsed: Record<string, unknown>): TokenUsage {
 
 const isObject = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
-/**
- * Whether an event's usage is marked as the upstream's own early estimate (`estimated: true`), read
- * from the usage object `extractUsage` counts: `usage`, else `response.usage`, else `message.usage`.
- */
-function isEstimatedUsage(value: Record<string, unknown>): boolean {
+/** The usage object `extractUsage` counts in an event: `usage`, else `response.usage`, else `message.usage`. */
+function usageObject(value: Record<string, unknown>): Record<string, unknown> {
   const envelope = isObject(value.usage) ? value : isObject(value.response) ? value.response : isObject(value.message) ? value.message : undefined;
-  return isObject(envelope?.usage) && envelope.usage.estimated === true;
+  return isObject(envelope?.usage) ? envelope.usage : {};
 }
 
 const emptyUsage = (): TokenUsage => ({ inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 });
@@ -383,23 +380,36 @@ const emptyUsage = (): TokenUsage => ({ inputTokens: 0, outputTokens: 0, freshIn
  * Folds an answer's usage reports, one at a time, into the usage `streamUsage` reads from them: how a
  * seller bills a response. A colony worker's sealed answer, the clear copy its seller meters and the
  * buyer's check of the two are all read through this, so each counts the same tokens.
+ *
+ * A Messages stream may split its input over events, each naming some of the counts. With `mergeSplit` the
+ * last value named for each count stands, 0 included, unless that leaves no input at all. Without it each
+ * event is read alone: how flat prices are billed, since every released buyer checks them that way.
  */
 export class UsageTally {
   private readonly final = emptyUsage();
   private readonly estimated = emptyUsage();
   private finalReported = false;
   private reportedAny = false;
+  private readonly finalFields: Record<string, unknown> = {};
+  private readonly estimatedFields: Record<string, unknown> = {};
+
+  constructor(private readonly mergeSplit = false) {}
 
   /** Count one parsed event (or a buffered body): its usage, if it reports any tokens. */
   add(value: unknown): void {
     if (!isObject(value)) return;
-    const usage = extractUsage(value);
+    const reported = usageObject(value);
+    // Marked by the upstream as its own early estimate.
+    const estimated = reported.estimated === true;
+    const merge = this.mergeSplit && !isObject(value.response) && !('prompt_tokens' in reported);
+    const fields = estimated ? this.estimatedFields : this.finalFields;
+    if (merge) for (const [name, count] of Object.entries(reported)) if (count != null) fields[name] = count;
+    const usage = extractUsage(merge ? { usage: fields } : value);
     if (usage.inputTokens <= 0 && usage.outputTokens <= 0) return;
-    const estimated = isEstimatedUsage(value);
     const total = estimated ? this.estimated : this.final;
     this.reportedAny = true;
     if (!estimated) this.finalReported = true;
-    if (usage.inputTokens > 0 && usage.inputTokens >= total.inputTokens) {
+    if (usage.inputTokens > 0 && (merge || usage.inputTokens >= total.inputTokens)) {
       // A report that repeats the input without naming its cache writes leaves the known count standing.
       const repeated = usage.inputTokens === total.inputTokens && usage.cachedInputTokens === total.cachedInputTokens;
       const cacheWrites = usage.cacheWriteInputTokens ?? (repeated ? total.cacheWriteInputTokens : undefined);
@@ -423,8 +433,8 @@ export class UsageTally {
 }
 
 /**
- * `usage`, as a stream reported it last, with the input counts the answer is billed by (`UsageTally`), so a
- * translated answer names the input, cache hits and cache writes the seller's bill is worked out from.
+ * `usage`, as a stream reported it last, with the input counts the tally read, so a translated answer names
+ * the input, cache hits and cache writes that cache-write and tier prices are billed by.
  */
 export function withBilledInput(usage: ReportedUsage, tally: UsageTally): ReportedUsage {
   const { outputTokens: _last, ...input } = tally.usage;

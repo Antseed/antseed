@@ -294,7 +294,8 @@ export class BuyerRequestHandler {
     // Name the provider the request is billed under, so the seller serves it
     // through the same upstream instead of choosing one by itself. This also
     // replaces a provider the peer does not announce (see selectProviderForService).
-    if (billingRoute && extractRequestedProvider(req) !== billingRoute.provider.toLowerCase()) {
+    // One it announces without the service stays: the seller may hide that offer from this buyer, and then refuses it.
+    if (billingRoute && !peer.providers?.some((provider) => provider.toLowerCase() === extractRequestedProvider(req))) {
       const headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => name.toLowerCase() !== "x-antseed-provider"));
       req = { ...req, headers: { ...headers, "x-antseed-provider": billingRoute.provider } };
     }

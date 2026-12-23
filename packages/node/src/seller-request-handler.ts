@@ -88,7 +88,7 @@ import {
   detectRequestServiceApiProtocol,
   selectTargetProtocolForRequest,
 } from '@antseed/api-adapter';
-import { parseResponseUsage } from './utils/response-usage.js';
+import { parseResponseUsage, type TokenUsage } from './utils/response-usage.js';
 import { exposedResponseHeaders } from './utils/response-headers.js';
 import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/response-body.js';
 import { usageForBilling } from '@antseed/buyer-core';
@@ -1217,7 +1217,10 @@ export class SellerRequestHandler {
           // charge (images, video) is settled on delivery, so no estimate is shown for those. A request
           // served free (a free service or the free allowance) costs the buyer nothing, and says so.
           const sellerCost: SellerCost | undefined = unitBillingModel ? undefined
-            : isServedFree ? () => 0 : (usage) => computeCostUsd(usage.freshInputTokens, usage.outputTokens, requestPricing, usage.cachedInputTokens, usage.cacheWriteInputTokens);
+            : isServedFree ? () => 0 : Object.assign(
+              (usage: TokenUsage) => computeCostUsd(usage.freshInputTokens, usage.outputTokens, requestPricing, usage.cachedInputTokens, usage.cacheWriteInputTokens),
+              { mergeSplit: hasExtendedTokenPricing(requestPricing) },
+            );
           let response = await this._executeRequest(provider, request, sellerCost, {
             // A worker's slot is held only while its buyer can still take the answer.
             signal: isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? requestSignal(request.requestId) : undefined,
@@ -1314,7 +1317,7 @@ export class SellerRequestHandler {
           } else {
             // An answer delivered without a usage figure is still paid for: it is billed by
             // estimate, the same one the buyer makes from the same bytes.
-            const billed = isServedFree ? { usage: parseResponseUsage(response.body), estimated: false } : usageForBilling(request.body, response);
+            const billed = isServedFree ? { usage: parseResponseUsage(response.body), estimated: false } : usageForBilling(request.body, response, requestPricing);
             responseUsage = billed.usage;
             if (billed.estimated) {
               debugWarn(`[SellerHandler] No usage figure from provider="${provider.name}" model="${requestedModel}": billing an estimate (in=${responseUsage.inputTokens} out=${responseUsage.outputTokens})`);

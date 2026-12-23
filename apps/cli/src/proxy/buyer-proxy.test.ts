@@ -10509,6 +10509,10 @@ test('a cached price does not mark down another seller when the gateway policy o
   assert.deepEqual(await eligible(priceAndTrustPreferences, { maxInputUsdPerMillion: 5 }), ['a'])
   assert.deepEqual(await eligible({ ...priceAndTrustPreferences, blockedPeerIds: ['b'.repeat(40)] }, null), ['a'])
   assert.deepEqual(await eligible({ ...priceAndTrustPreferences, blockedPeerIds: ['b'.repeat(40)] }, {}), ['a'])
+  // Nor when a strict route for the model leaves that seller out.
+  const route = (strict: boolean) => ({ modelRoutes: { 'kimi-k3': { peerIds: ['a'.repeat(40)], strict } } })
+  assert.deepEqual(await eligible(priceAndTrustPreferences, route(true)), ['a'])
+  assert.deepEqual(await eligible(priceAndTrustPreferences, route(false)), ['b'])
 })
 
 test('a provider over the price cap does not hide the seller\'s other one in a route preview', async () => {
@@ -10549,5 +10553,19 @@ test('a router\'s pick is sent under the name it picked, not the seller\'s cheap
     assert.deepEqual(models(), [])
     services['glm-5.3'] = price
     protocols['glm-5.3'] = protocol
+    // Nor is the pick sent to its other provider once the one it named is no longer announced, or has lost the model.
+    const { providers, providerPricing, providerServiceApiProtocols } = seller
+    for (const announced of [['other'], ['openai', 'other']]) {
+      client.selectRoute = async (...args) => {
+        const routes = await pick(...args)
+        seller.providers = announced
+        seller.providerPricing = { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } }, other: providerPricing!.openai! }
+        seller.providerServiceApiProtocols = { other: providerServiceApiProtocols!.openai! }
+        return routes
+      }
+      assert.equal((await ask()).statusCode, 502)
+      assert.deepEqual(models(), [])
+      Object.assign(seller, { providers, providerPricing, providerServiceApiProtocols })
+    }
   }
 })

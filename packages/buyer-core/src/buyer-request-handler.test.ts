@@ -223,6 +223,18 @@ describe('BuyerRequestHandler payment negotiation', () => {
     expect(recordDeliveredResponse.mock.calls[0]![2]).toEqual({ costUsdc: BigInt(estimateTokensFromBytesSampled(body)), cutOff: true });
   });
 
+  it('sends a request under the provider it names when the seller announces that one, even without the model', async () => {
+    const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+    // The seller may keep its own offer of the model under "a" from this buyer: it must see that "a" was asked for.
+    const peer = { ...makePeer(), providers: ['A', 'b'], providerPricing: { A: { defaults: pricing, services: { other: pricing } }, b: { defaults: pricing, services: { k3: pricing } } } } as BuyerPeerView;
+    for (const [named, sent] of [['a', 'a'], [undefined, 'b'], ['gone', 'b']]) {
+      const { handler, sendProxyRequest } = makeHandler([ACCEPTED]);
+      const request = chatRequest();
+      await handler.sendRequest(peer, named ? { ...request, headers: { ...request.headers, 'x-antseed-provider': named } } : request);
+      expect((sendProxyRequest.mock.calls[0] as unknown as [SerializedHttpRequest])[0].headers['x-antseed-provider']).toBe(sent);
+    }
+  });
+
   it('bounds nothing for an attempt the caller gave up before it was sent', async () => {
     const { negotiator } = makeHandler([]);
     const estimateCostFromPartialResponse = vi.fn();

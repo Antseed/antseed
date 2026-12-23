@@ -2296,8 +2296,10 @@ export class BuyerProxy {
       return reasons
     }
     // A missing cached-input price lowers a seller's trust only when one this request may go to advertises it.
+    const route = findModelRoute(effectivePolicy, requestedService)
+    const strictPeerIds = route?.strict ? route.peerIds.map(normalizePolicyPeerId) : null
     const preferCachedPricing = planned.some((candidate) =>
-      candidate.hasCachedInputPricing && exclusionReasons(withReputation(candidate, true)).length === 0)
+      candidate.hasCachedInputPricing && strictPeerIds?.includes(normalizePolicyPeerId(candidate.peerId)) !== false && exclusionReasons(withReputation(candidate, true)).length === 0)
     const ranked = planned.map((candidate) => withReputation(candidate, preferCachedPricing))
     const allowed = ranked.filter((candidate) => {
       const reasons = exclusionReasons(candidate)
@@ -5469,7 +5471,7 @@ export class BuyerProxy {
       return dispatchFailure(502, { 'content-type': 'text/plain' }, 'No sellers available on the network. Is a seeder running?')
     }
 
-    // A router picked this name of the model within its own price limits, which a seller's other names may not fit.
+    // A router picked this provider and name of the model within its own price limits, which a seller's others may not fit.
     const exactService = source === 'recommendation'
     if (!explicitPeerId && requestedService) {
       // An image edit needs a seller that takes an input image, so automatic
@@ -5854,7 +5856,7 @@ export class BuyerProxy {
 
     const pinnedFreeOnly = isFreeOnlyPolicy(requestPolicy)
     const pinnedPlanOptions: RoutePlanOptions = {
-      serviceFilterMode: 'lenient',
+      serviceFilterMode: exactService ? 'strict' : 'lenient',
       voice: requestedVoice,
       preferFreeRoutes: pinnedFreeOnly,
       requiredParameters,

@@ -110,7 +110,7 @@ export function computeResponseTelemetry(
   const service = extractRequestedService(request)
   const advertised = billedTokenPricing(selectedPeer, request)
   // The seller bills the same figure from the same bytes.
-  const { usage: billed, estimated } = usageForBilling(request.body, response)
+  const { usage: billed, estimated } = usageForBilling(request.body, response, advertised)
   const totalTokens = billed.inputTokens + billed.outputTokens
   // The prices this request is billed at: those of its context tier, when it reaches one.
   const pricing = resolvedPricing(advertised && selectPricingLevel(advertised, billed.inputTokens))

@@ -129,15 +129,21 @@ describe('cache counts of a translated answer', () => {
   const reports: Array<[string, ServiceApiProtocol, string, [input: number, cached: number, writes: number]]> = [
     ['Chat that repeats the input without its writes', CHAT, chatStream({ ...plain, prompt_tokens_details: reads }, plain), [100, 10, 30]],
     ['Chat whose first report is an estimate', CHAT, chatStream({ prompt_tokens: 2_000, completion_tokens: 1, estimated: true }, plain), [100, 10, 0]],
-    ['Messages whose last report has more input and no writes', MESSAGES, messagesStream(start, { input_tokens: 10, cache_read_input_tokens: 200, output_tokens: 7 }), [210, 200, 0]],
-    ['Messages whose last report has less input', MESSAGES, messagesStream(start, { input_tokens: 10, output_tokens: 7 }), [180, 50, 30]],
+    // Each count a Messages stream names last stands, as it is cumulative.
+    ['Messages that names its writes only at the end', MESSAGES, messagesStream({ input_tokens: 100, cache_read_input_tokens: 50 }, { cache_creation_input_tokens: 30, output_tokens: 7 }), [180, 50, 30]],
+    ['Messages that names its reads only at the end', MESSAGES, messagesStream({ input_tokens: 100 }, { cache_read_input_tokens: 200, output_tokens: 7 }), [300, 200, 0]],
+    ['Messages that corrects its writes to 0', MESSAGES, messagesStream(start, { cache_creation_input_tokens: 0, output_tokens: 7 }), [150, 50, 0]],
+    ['Messages that ends in placeholder zeros', MESSAGES, messagesStream(start, { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 7 }), [180, 50, 30]],
+    ['Messages whose last report has more reads and no writes', MESSAGES, messagesStream(start, { input_tokens: 10, cache_read_input_tokens: 200, output_tokens: 7 }), [240, 200, 30]],
+    ['Messages whose last report has less input', MESSAGES, messagesStream(start, { input_tokens: 10, output_tokens: 7 }), [90, 50, 30]],
+    ['Messages whose estimated start is followed by part of the final counts', MESSAGES, messagesStream({ ...start, estimated: true }, { input_tokens: 90, output_tokens: 7 }), [90, 0, 0]],
     ['Messages whose estimated start is followed by an output count only', MESSAGES, messagesStream({ ...start, estimated: true }, { output_tokens: 7 }), [0, 0, 0]],
     ['Responses whose estimated start is followed by an output count only', RESPONSES, responsesStream({ ...USAGE[RESPONSES], estimated: true }, { output_tokens: 7 }), [0, 0, 0]],
     ['Responses whose last report has more input and no writes', RESPONSES, responsesStream(USAGE[RESPONSES]!, { input_tokens: 210, output_tokens: 7, input_tokens_details: { cached_tokens: 200 } }), [210, 200, 0]],
   ];
   it.each(reports.flatMap(([name, from, stream, counts]) => PROTOCOLS.filter((to) => to !== from).map((to) => ({ name, from, to, stream, counts }))))(
-    'names the input a stream is billed by: $name, to $to', ({ from, to, stream, counts }) => {
-      const billed = new UsageTally();
+    'names the input a stream is billed by at cache-write and tier prices: $name, to $to', ({ from, to, stream, counts }) => {
+      const billed = new UsageTally(true);
       for (const line of stream.split('\n')) if (line.startsWith('data: {')) billed.add(JSON.parse(line.slice(6)));
       for (const usage of [billed.usage, extractUsage({ usage: clientUsage(translateStream(from, to, stream)) })]) {
         expect([usage.inputTokens, usage.cachedInputTokens, usage.cacheWriteInputTokens ?? 0]).toEqual(counts);

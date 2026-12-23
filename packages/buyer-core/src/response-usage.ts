@@ -6,14 +6,14 @@ export type ResponseUsage = TokenUsage;
 /**
  * Parse actual token usage from an LLM provider response body.
  * Handles both JSON and SSE (streaming) responses. Returns zeros
- * if usage data is not found.
+ * if usage data is not found. `mergeSplit` is `UsageTally`'s.
  */
-export function parseResponseUsage(body: Uint8Array): ResponseUsage {
+export function parseResponseUsage(body: Uint8Array, mergeSplit = false): ResponseUsage {
   const parsed = parseJsonObject(body);
   if (parsed) {
     return extractUsage(parsed);
   }
-  return streamUsage(readStreamEvents(new TextDecoder().decode(body)));
+  return streamUsage(readStreamEvents(new TextDecoder().decode(body)), mergeSplit);
 }
 
 /**
@@ -22,8 +22,8 @@ export function parseResponseUsage(body: Uint8Array): ResponseUsage {
  * `message_delta` that repeats less. Output is the largest count any event reports. A report marked
  * `estimated` counts only when the stream reports nothing else.
  */
-export function streamUsage(events: Iterable<StreamEvent>): ResponseUsage {
-  const tally = new UsageTally();
+export function streamUsage(events: Iterable<StreamEvent>, mergeSplit = false): ResponseUsage {
+  const tally = new UsageTally(mergeSplit);
   for (const event of events) {
     for (const value of event.values) tally.add(value);
   }

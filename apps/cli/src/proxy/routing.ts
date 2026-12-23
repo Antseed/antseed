@@ -584,7 +584,7 @@ export function resolvePeerRoutePlan(
     const hasAdvertisedCanonicalOffer = candidates.some(
       (provider) => findAdvertisedServiceOffer(peer, provider, requestedService, true) !== null,
     )
-    if (hasAdvertisedCanonicalOffer) return null
+    if (hasAdvertisedCanonicalOffer || options.exactService) return null
   }
 
   return selectProviderByProtocol(
