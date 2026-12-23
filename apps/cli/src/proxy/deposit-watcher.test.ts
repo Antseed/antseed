@@ -466,7 +466,10 @@ test('deposit watcher tells a reopened deposit flow again, but not every heartbe
     walletBalance: 0n, depositsAvailable: 0n, depositsReserved: 0n, creditLimit: 100_000_000n, authorizationUsed: false,
     refusesPlainSignature: true,
   }
-  const { watcher, events, cleanup } = await makeWatcher(chain)
+  const { watcher, events, cleanup } = await makeWatcher(chain, {
+    // A failed read that such a wallet does not need must not replace what it is told.
+    depositsClient: { ...makeDepositsReader(chain), getBuyerCreditLimit: async () => { throw new Error('timeout') } },
+  })
   t.after(async () => { watcher.stop(); await cleanup() })
 
   watcher.promote(60_000)
@@ -485,6 +488,19 @@ test('deposit watcher tells a reopened deposit flow again, but not every heartbe
   watcher.promote()
   await waitFor(() => events.length === 5)
   assert.deepEqual(events.slice(3).map(({ phase, amountBaseUnits }) => [phase, amountBaseUnits]), [['error', '5000000'], ['deferred', '5000000']])
+
+  // The user adds part of it: what is left is reported at once, and the retry does not report it as an arrival.
+  chain.walletBalance = 2_000_000n
+  watcher.applyBalance(2_000_000n)
+  await watcher.sweepNow()
+  assert.deepEqual(events.slice(5).map(({ phase, amountBaseUnits }) => [phase, amountBaseUnits]), [['deferred', '2000000']])
+
+  // Reopened while a retry is running: still a reminder.
+  const retry = watcher.sweepNow()
+  watcher.promote()
+  await retry
+  await waitFor(() => events.length === 7)
+  assert.equal(events[6]!.phase, 'deferred')
 
   chain.refusesPlainSignature = false
   chain.walletBalance = 0n

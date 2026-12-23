@@ -245,6 +245,25 @@ describe('DepositRelayClient.refusesPlainSignature', () => {
     expect(await probe(async () => '0x', async () => { throw new Error('timeout'); }).result).toBe(false);
   });
 
+  it('keeps a clear refusal through failed checks until the wallet clearly accepts', async () => {
+    const client = new DepositRelayClient({ rpcUrl: 'http://127.0.0.1:1', contractAddress: RELAY, evmChainId: 31337 });
+    const call = vi.spyOn(client.provider, 'call');
+    const getCode = vi.spyOn(client.provider, 'getCode').mockRejectedValue(new Error('timeout'));
+    const refuses = () => client.refusesPlainSignature(RELAYER_WALLET, RELAY);
+
+    call.mockResolvedValue('0xffffffff' + '0'.repeat(56));
+    expect(await refuses()).toBe(true);
+    call.mockRejectedValue(new Error('timeout'));
+    expect(await refuses()).toBe(true);
+    call.mockResolvedValue('0x');
+    expect(await refuses()).toBe(true);
+    getCode.mockResolvedValue('0x');
+    expect(await refuses()).toBe(false);
+    expect(getCode).toHaveBeenLastCalledWith(RELAYER_WALLET.address, 'pending');
+    call.mockRejectedValue(new Error('timeout'));
+    expect(await refuses()).toBe(false);
+  });
+
   it('asks as USDC does, about a signature by the wallet that is not a USDC authorization', async () => {
     const { spy, result } = probe(async () => '0x');
     await result;

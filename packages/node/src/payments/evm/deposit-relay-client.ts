@@ -98,6 +98,8 @@ const DEPOSIT_RELAY_INTERFACE = new Interface(DEPOSIT_RELAY_ABI);
 
 export class DepositRelayClient extends BaseEvmClient {
   private readonly _ethUsdPriceFeedAddress: string | null;
+  /** Wallets whose last clear answer to `refusesPlainSignature` was a refusal. */
+  private readonly _refusing = new Set<string>();
 
   constructor(config: DepositRelayClientConfig) {
     super(config.rpcUrl, config.contractAddress, config.fallbackRpcUrls, config.evmChainId);
@@ -300,10 +302,12 @@ export class DepositRelayClient extends BaseEvmClient {
    * from it can land. USDC asks a wallet that has code (such as an EIP-7702
    * delegation) whether a signature is valid, and some accept only their own
    * format. This asks the same question about a signature that cannot be spent.
-   * False for a wallet without code and whenever the RPC gives no clear answer:
-   * relayers still simulate before they submit.
+   * False for a wallet without code. When the RPC gives no clear answer the last
+   * clear one counts, and false before there is one: relayers still simulate
+   * before they submit.
    */
   async refusesPlainSignature(wallet: Pick<Wallet, 'address' | 'signingKey'>, usdcAddress: string): Promise<boolean> {
+    let refuses: boolean;
     try {
       const answer = await this._provider.call({
         from: usdcAddress,
@@ -314,10 +318,16 @@ export class DepositRelayClient extends BaseEvmClient {
         ]),
       });
       // No answer: a wallet without code, or one whose code doesn't know the question, which USDC takes as a refusal.
-      if (answer === '0x') return await this._provider.getCode(wallet.address) !== '0x';
-      return !answer.toLowerCase().startsWith(EIP1271_MAGIC_VALUE);
+      refuses = answer === '0x'
+        // 'pending': a provider may cache the 'latest' code, and a wallet's code can be removed.
+        ? await this._provider.getCode(wallet.address, 'pending') !== '0x'
+        : !answer.toLowerCase().startsWith(EIP1271_MAGIC_VALUE);
     } catch (err) {
-      return isEvmRevert(err);
+      if (!isEvmRevert(err)) return this._refusing.has(wallet.address);
+      refuses = true;
     }
+    if (refuses) this._refusing.add(wallet.address);
+    else this._refusing.delete(wallet.address);
+    return refuses;
   }
 }

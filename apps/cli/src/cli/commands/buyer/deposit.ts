@@ -104,7 +104,7 @@ function renderEvent(spinner: Ora, event: DepositWatchEvent): boolean {
   if (event.reason === 'unsupported-wallet') {
     // Printed for good: the spinner line is too short for what the user has to do.
     if (event.amountBaseUnits) {
-      spinner.warn(chalk.yellow(`Received ${formatUsdc(BigInt(event.amountBaseUnits))} USDC. ${event.error} Or run \`antseed buyer deposit --onchain <usdc>\`.`))
+      spinner.warn(chalk.yellow(`The wallet holds ${formatUsdc(BigInt(event.amountBaseUnits))} USDC. ${event.error} Or run \`antseed buyer deposit --onchain <usdc>\`.`))
     }
     spinner.start('Waiting for USDC to arrive (Ctrl+C to stop watching)...')
     return false
@@ -412,7 +412,7 @@ export async function runDepositAction(cmd: Command, options: DepositCommandOpti
       // predates deposit watching). An ephemeral node here would collide
       // with the daemon's peerId, so hand off to the manual command.
       console.log(chalk.yellow('The running buyer connection cannot watch deposits (payments disabled or older version).'))
-      console.log(chalk.dim('Once the funds arrive, run `antseed buyer sweep` to deposit them.'))
+      console.log(chalk.dim(`Once the funds arrive, run \`antseed buyer ${unsupported ? 'deposit --onchain <usdc>' : 'sweep'}\` to deposit them.`))
     } else {
       await watchStandalone(ctx, globalOpts.dataDir, { ...crypto, depositRelayAddress: crypto.depositRelayAddress })
     }

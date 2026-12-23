@@ -46,8 +46,10 @@ function statusLine(deposit: DepositWatch, baseline: number): StatusLine {
   if (deposit.mode === 'off') {
     return { tone: 'error', text: deposit.status === 'buyer-unreachable' ? 'The buyer is not reachable, so deposits are not watched right now.' : 'This wallet is not watched for deposits right now; USDC sent to it is credited once the buyer watches it again.' }
   }
-  const event = deposit.event && deposit.event.seq > baseline ? deposit.event : null
-  if (!event || event.phase === 'deferred') return { tone: 'idle', text: event?.error ?? 'Waiting for USDC on Base…' }
+  // Still true when the dialog is opened again, unlike an old "credited".
+  const unsupported = deposit.event?.reason === 'unsupported-wallet'
+  const event = deposit.event && (unsupported || deposit.event.seq > baseline) ? deposit.event : null
+  if (!event || unsupported || event.phase === 'deferred') return { tone: 'idle', text: event?.error ?? 'Waiting for USDC on Base…' }
   const amount = event.amount ? formatUsd(event.amount) : 'USDC'
   if (event.phase === 'received') return { tone: 'busy', text: `Received ${amount}, preparing the deposit…` }
   if (event.phase === 'sweeping') return { tone: 'busy', text: `Depositing ${amount} to the credits…` }
@@ -128,6 +130,11 @@ export function AddFunds({ wallet, chain, workspaceId }: { wallet: WalletInfo; c
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [credited?.seq])
 
+  // USDC the user has to add from the wallet: the status line says how, so it must not stay behind the checkout.
+  const unsupported = event?.reason === 'unsupported-wallet'
+  const arrived = unsupported && event.phase === 'error' && event.seq > baseline.current ? event.seq : null
+  useEffect(() => { if (arrived !== null) setCheckout(null) }, [arrived])
+
   const value = Number(amount)
   const amountOk = Number.isFinite(value) && value >= 1
   const total = usdcToNumber(wallet.available) + usdcToNumber(wallet.reserved)
@@ -202,7 +209,7 @@ export function AddFunds({ wallet, chain, workspaceId }: { wallet: WalletInfo; c
             <CopyButton iconOnly value={wallet.address} label="Copy address" />
           </div>
           <WatchStatus line={line} />
-          <span className="gc-fineprint">Credits update automatically · a small fixed relay fee is deducted</span>
+          {!unsupported && <span className="gc-fineprint">Credits update automatically · a small fixed relay fee is deducted</span>}
           {creditedUrl && <a className="gc-link gc-fineprint" href={creditedUrl} target="_blank" rel="noopener noreferrer">View transaction</a>}
           <div className="gc-fund-pay__warn">Only send USDC on <strong>{chain?.name ?? 'Base'}</strong>. Other tokens or networks are not deposited.</div>
         </div>
@@ -242,7 +249,7 @@ export function AddFunds({ wallet, chain, workspaceId }: { wallet: WalletInfo; c
       <div className="gc-fund-group">
         <MethodRow icon={<BaseMark size={22} />} title="Quick deposit" caption={`USDC on ${chain?.name ?? 'Base'}`} arrow onClick={() => setStage('crypto')}
           badges={<><UsdcMark /><span className="gc-fund-chip"><Icon.qr size={12} /></span></>} />
-        <span className="gc-fineprint">* Deposited to the credits by the Antseed relayer network</span>
+        {!unsupported && <span className="gc-fineprint">* Deposited to the credits by the Antseed relayer network</span>}
       </div>
       {notice && <Alert tone="danger">{notice}</Alert>}
       <button type="button" className="gc-fund-more" aria-expanded={moreOpen} onClick={() => setMoreOpen((open) => !open)}>
@@ -257,6 +264,7 @@ export function AddFunds({ wallet, chain, workspaceId }: { wallet: WalletInfo; c
         </div>
       )}
       <WatchStatus line={line} />
+      {unsupported && event.amount && <Button variant="link" size="sm" trailingIcon={<Icon.right size={14} />} onClick={() => setStage('wallet')}>Connect wallet to add it</Button>}
       <div className="gc-fund-trust">
         <span><Icon.lock size={12} /> Encrypted &amp; secure · Non-custodial escrow on {chain?.name ?? 'Base'}</span>
         <span><Icon.check size={12} /> Pay per request · No subscriptions, no lock-in</span>

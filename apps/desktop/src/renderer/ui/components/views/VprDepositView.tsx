@@ -551,14 +551,15 @@ function LocalDepositView({ onSelectView }: Props) {
     });
   }, [amount, chooseMethod, noteCheckoutOpened]);
 
-  const feeBaseUnits = usdcToBaseUnits(snap.depositFee);
+  // The wallet's own code refuses the automatic deposit: USDC sent to it stays there until the user adds it.
+  const walletUnsupported = watchStatus?.reason === 'unsupported-wallet';
+  const feeBaseUnits = walletUnsupported ? 0n : usdcToBaseUnits(snap.depositFee);
   const firstDepositNeeds = usdcToBaseUnits(snap.minFirstDeposit) + feeBaseUnits;
   const isFirstDeposit = usdcToBaseUnits(snap.total) === 0n;
 
-  // The wallet's own code refuses the automatic deposit: USDC sent to it stays there until the user adds it.
-  const walletUnsupported = watchStatus?.reason === 'unsupported-wallet';
   const walletBaseUnits = usdcToBaseUnits(snap.wallet);
-  const stuckUsdc = walletUnsupported && walletBaseUnits > 0n;
+  // From the event: the balance read can lag behind it.
+  const stuckUsdc = walletUnsupported ? BigInt(watchStatus?.amountBaseUnits ?? '0') : 0n;
 
   const statusLine = (() => {
     if (watchError) return { tone: 'error' as const, text: watchError };
@@ -627,7 +628,7 @@ function LocalDepositView({ onSelectView }: Props) {
   const amountNeeded = sweepAmountNeeded(usdcToBaseUnits(snap.minFirstDeposit), feeBaseUnits, walletBaseUnits);
   const amountBelowMinimum = amount !== '' && amountBaseUnits < amountNeeded;
   const amountHint = (() => {
-    if (stuckUsdc) return '1 credit = 1 USDC';
+    if (walletUnsupported) return `1 credit = 1 USDC${amountNeeded > 0n ? ` · ${formatUsd(firstDepositNeeds)} minimum` : ''}`;
     if (walletBaseUnits > 0n && amountNeeded > 0n) return `You've sent ${formatUsd(walletBaseUnits)} · ${formatUsd(amountNeeded, 'up')} more to go`;
     return `1 credit = 1 USDC · ${isFirstDeposit ? 'first deposit' : 'each deposit'} ${formatUsd(firstDepositNeeds)} minimum, incl. ${formatUsd(feeBaseUnits)} network fee`;
   })();
@@ -665,15 +666,15 @@ function LocalDepositView({ onSelectView }: Props) {
   );
 
   // USDC arrived in a wallet the sweep can't empty: the user adds it from the wallet itself.
-  const stuckUsdcCard = stuckUsdc && watchInfo && (
+  const stuckUsdcCard = stuckUsdc > 0n && watchInfo && (
     <VprCard className={styles.stuckUsdc}>
-      <strong>{formatUsd(walletBaseUnits)} is safe in your wallet</strong>
+      <strong>{formatUsd(stuckUsdc)} is safe in your wallet</strong>
       <span>
         This wallet can't add it to your credits automatically. Connect this same wallet ({shortAddress(watchInfo.address)}) on
         the payment page to add it. You need a little ETH on Base for gas.
       </span>
       <div>
-        <Button variant="primary" onClick={() => openBrowserWallet(snap.wallet)}>Connect wallet to add it</Button>
+        <Button variant="primary" onClick={() => openBrowserWallet(`${stuckUsdc / 1_000_000n}.${(stuckUsdc % 1_000_000n).toString().padStart(6, '0')}`)}>Connect wallet to add it</Button>
       </div>
     </VprCard>
   );
@@ -688,7 +689,7 @@ function LocalDepositView({ onSelectView }: Props) {
         <div className={`${styles.stack} ${styles.chooseStack}`}>
           <BalanceSummaryCard
             values={balanceValues}
-            notice={stuckUsdc ? undefined : <FundingStatusNotice status={funding} onManageSessions={() => { void window.antseedDesktop?.gatewayOpenConsole?.('/wallet'); }} />}
+            notice={walletUnsupported ? undefined : <FundingStatusNotice status={funding} onManageSessions={() => { void window.antseedDesktop?.gatewayOpenConsole?.('/wallet'); }} />}
           />
           {stuckUsdcCard}
 

@@ -6,7 +6,7 @@ import { useUiSelector } from '../hooks/useUiSelector';
 import { useActions } from '../hooks/useActions';
 import type { DepositWatchStatus } from '../../types/bridge';
 import { BottomNotice } from './BottomNotice';
-import { formatUsd, shortfallBaseUnits, usdcToBaseUnits } from './views/funding-status';
+import { formatUsd, shortfallBaseUnits } from './views/funding-status';
 import styles from './DepositProgressBanner.module.scss';
 
 const CREDITED_AUTO_HIDE_MS = 10_000;
@@ -34,7 +34,6 @@ export function DepositProgressBanner({ onAddFunds, onDepositView = false }: {
   onDepositView?: boolean;
 } = {}) {
   const networkAlert = useUiSelector((state) => state.networkAlert);
-  const walletEmpty = useUiSelector((state) => usdcToBaseUnits(state.creditsWalletUsdc) === 0n);
   const actions = useActions();
   const [status, setStatus] = useState<DepositWatchStatus | null>(null);
   const hideTimer = useRef<number | null>(null);
@@ -71,8 +70,6 @@ export function DepositProgressBanner({ onAddFunds, onDepositView = false }: {
   if (networkAlert !== 'none' || !status) return null;
   const stuckUsdc = status.reason === 'unsupported-wallet';
   if (onDepositView && (status.phase === 'deferred' || stuckUsdc)) return null;
-  // The user added it from the wallet: nothing is left to do.
-  if (stuckUsdc && walletEmpty) return null;
 
   const { phase } = status;
   const amount = baseUnitsToUsd(status.amountBaseUnits);

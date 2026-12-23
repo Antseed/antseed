@@ -568,8 +568,9 @@ export interface DepositWatch {
    * The watcher's latest event, for a live status line: received → sweeping →
    * credited (or deferred / error). `seq` grows with every event, so a client
    * can tell a new one from the last it showed. Null before the first event.
+   * `reason` says why a deposit waits, such as 'unsupported-wallet'.
    */
-  event: { seq: number; phase: 'received' | 'sweeping' | 'credited' | 'deferred' | 'error'; amount: Usdc | null; txHash: string | null; error: string | null; at: number } | null
+  event: { reason?: string; seq: number; phase: 'received' | 'sweeping' | 'credited' | 'deferred' | 'error'; amount: Usdc | null; txHash: string | null; error: string | null; at: number } | null
 }
 
 export interface Channel {

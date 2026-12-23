@@ -350,6 +350,8 @@ export class DepositWatcher {
       void this.sweepNow()
     } else if (balance < this._lastBalance) {
       this._lastBalance = balance
+      // The user added some of it: say what is left.
+      if (this._lastEvent?.reason === 'unsupported-wallet') this._emitUnsupported()
     } else if (balance > 0n && !this._sweepInFlight && Date.now() - this._lastSweepAttemptAt > SWEEP_RETRY_COOLDOWN_MS) {
       // Funds from an earlier failed/partial sweep are still sitting in the
       // wallet — retry once the cooldown passes.
@@ -374,19 +376,18 @@ export class DepositWatcher {
   private async _sweepOnce(): Promise<void> {
     const { depositsClient, relayClient, address, wallet } = this._deps
 
-    const [unsupported, usdcBalance, deposits, creditLimit, fee, minFirstDeposit] = await Promise.all([
-      relayClient.refusesPlainSignature(wallet, this._deps.usdcAddress),
+    if (await relayClient.refusesPlainSignature(wallet, this._deps.usdcAddress)) {
+      this._emitUnsupported()
+      return
+    }
+
+    const [usdcBalance, deposits, creditLimit, fee, minFirstDeposit] = await Promise.all([
       depositsClient.getUSDCBalance(address),
       depositsClient.getBuyerBalance(address),
       depositsClient.getBuyerCreditLimit(address),
       relayClient.fee(),
       this._readMinFirstDeposit(),
     ])
-    if (unsupported) {
-      this._emitUnsupported('error', usdcBalance)
-      return
-    }
-
     const depositsBalance = deposits.available + deposits.reserved
     // Below the sweepable minimum (fee, plus the contract's deposit floor —
     // applied to every sweep, not only the first, so dust never pays a relay
@@ -502,17 +503,21 @@ export class DepositWatcher {
     // Forget an earlier warning, so a new deposit flow is told again, or no longer.
     if (this._lastEvent?.reason === 'unsupported-wallet') this._lastEvent = null
     const { relayClient, wallet, usdcAddress } = this._deps
-    if (await relayClient.refusesPlainSignature(wallet, usdcAddress) && !this._stopped) this._emitUnsupported('deferred', this._lastBalance)
+    if (await relayClient.refusesPlainSignature(wallet, usdcAddress) && !this._stopped) this._emitUnsupported()
   }
 
-  /** Emit once per state: the 60s retry (the wallet's code can be removed) would otherwise repeat it forever. */
-  private _emitUnsupported(phase: 'deferred' | 'error', balance: bigint): void {
+  /**
+   * Emit once per state: the 60s retry (the wallet's code can be removed) would otherwise repeat it forever.
+   * 'error' only right after USDC arrived: the desktop and the console close an open checkout on it.
+   */
+  private _emitUnsupported(): void {
+    const balance = this._lastBalance
     const event = balance > 0n
       ? { amountBaseUnits: balance.toString(), error: `${UNSUPPORTED_WALLET_MESSAGE} Your USDC is safe in the wallet. To add it, connect this same wallet on the payment page, with a little ETH on Base for gas.` }
       : { error: `${UNSUPPORTED_WALLET_MESSAGE} USDC arrives in the wallet first. You then add it from there, with a little ETH on Base for gas.` }
     const last = this._lastEvent
     if (last?.reason === 'unsupported-wallet' && last.amountBaseUnits === event.amountBaseUnits) return
-    this._emit({ phase, reason: 'unsupported-wallet', ...event })
+    this._emit({ phase: balance > 0n && last?.phase === 'received' ? 'error' : 'deferred', reason: 'unsupported-wallet', ...event })
   }
 
   /** Emit a deferral once — the 60s retry would otherwise repeat it forever. */
