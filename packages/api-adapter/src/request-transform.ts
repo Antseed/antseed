@@ -6,6 +6,7 @@ import {
   renderCanonicalRequestToAnthropicMessagesBody,
   renderCanonicalRequestToOpenAIChatBody,
   renderCanonicalRequestToOpenAIResponsesBody,
+  withoutToolResultImages,
   type CanonicalLlmRequest,
 } from './canonical.js';
 import {
@@ -48,6 +49,12 @@ export interface ServiceApiRequestTransformOptions {
    * retry without them.
    */
   chatCacheControl?: boolean;
+  /**
+   * Off by default: a translated request keeps only the text of tool results. Set it for an `openai-responses` or
+   * `anthropic-messages` target known to take images: one it rejects would fail this request and every later one
+   * that repeats the history. Chat Completions tool messages take text only, so there it changes nothing.
+   */
+  toolResultImages?: boolean;
 }
 
 const CLIENT_STREAM_REQUESTED_HEADER = 'x-antseed-client-stream-requested';
@@ -123,7 +130,10 @@ export function transformRequest(
   const requestForRender = streamRequested === normalized.stream
     ? normalized
     : { ...normalized, stream: streamRequested };
-  const transformedBody = render(requestForRender, options);
+  const transformedBody = render(
+    options.toolResultImages === true ? requestForRender : withoutToolResultImages(requestForRender),
+    options,
+  );
   const transformedHeaders = headersForTargetProtocol(request.headers, options.to);
   if (options.to === 'openai-responses') {
     transformedBody.stream = true;
