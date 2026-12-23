@@ -164,9 +164,12 @@ export class SellerFreeUsageManager {
     while (Date.now() < deadline && unsigned()) await new Promise((resolve) => setTimeout(resolve, 10));
   }
 
-  /** For shutdown: records the latest signatures, waits at most `timeoutMs` for them to be mined, and starts none after that. */
-  async flushAllPendingRecords(timeoutMs: number): Promise<void> {
-    this._flushDeadline = Date.now() + timeoutMs;
+  /**
+   * Records the latest signatures and waits until they are mined. With `timeoutMs`, for shutdown only, it waits at
+   * most that long, and this manager starts no record or close after that.
+   */
+  async flushAllPendingRecords(timeoutMs?: number): Promise<void> {
+    if (timeoutMs !== undefined) this._flushDeadline = Date.now() + timeoutMs;
     const sessions = [...this._sessions.entries()];
     const flushed = Promise.all(
       sessions.map(async ([buyerPeerId, session]) => {
@@ -176,6 +179,10 @@ export class SellerFreeUsageManager {
         return this._flushPendingRecord(buyerPeerId, session);
       }),
     );
+    if (timeoutMs === undefined) {
+      await flushed;
+      return;
+    }
     await withTimeout(flushed, timeoutMs, 'not in time').catch(() => {
       const open = sessions.flatMap(([, { channelId, pendingRecord }]) => pendingRecord ? [`${channelId.slice(0, 18)}... sequence=${pendingRecord.sequence}`] : []);
       debugWarn(`[SellerFreeUsage] Stopping with free usage not recorded, or not seen mined yet: ${open.join(', ')}`);

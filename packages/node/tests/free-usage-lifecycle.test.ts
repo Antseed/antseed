@@ -1089,6 +1089,31 @@ describe('free usage while the seller stops', () => {
     }
   });
 
+  it('a flush without a time limit, on a seller that keeps running, waits for its record and leaves later ones alone', async () => {
+    const { sellerManager, sellerMux, recorded, closed, mine } = await stoppingWhileRecording();
+    let flushed = false;
+    const flushing = sellerManager.flushAllPendingRecords().then(() => { flushed = true; });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(flushed).toBe(false);
+    mine(16n);
+    await vi.waitFor(() => expect(recorded()).toEqual([16n, 17n]));
+    expect(flushed).toBe(false);
+    mine(17n);
+    await flushing;
+
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 31_000 });
+    try {
+      for (let i = 0; i < 17; i += 1) sellerManager.reportUsageRequest(buyer.peerId, sellerMux, { inputTokens: 12, outputTokens: 7 });
+      await vi.waitFor(() => expect([...(sellerManager as any)._sessions.values()][0].acceptedSequence).toBe(34n));
+      expect(recorded()).toEqual([16n, 17n, 33n]);
+      sellerManager.onPeerDisconnect(buyer.peerId);
+      mine(33n);
+      await vi.waitFor(() => expect(closed()).toEqual([34n]));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('closes at the latest signature when the buyer leaves while an earlier one is being recorded', async () => {
     const { node, sellerManager, recorded, closed, mine } = await stoppingWhileRecording();
     const stopping = node.stop();
