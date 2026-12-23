@@ -1272,6 +1272,28 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
       expect({ next: await next, active: active() }).toEqual({ next: 'retry', active: [opened] });
     });
 
+    it('recovers the channel for a request that waited behind one that opened none', async () => {
+      const [before, after] = [sellerConnection(), sellerConnection()];
+      after.idle = true;
+      channels.getSession.mockResolvedValue({ ...chainInfo(0n), buyer: ZeroAddress, seller: ZeroAddress, status: 0 });
+      const opener = outcomeOf(negotiator.handle402(missingSession402(), PEER, before.conn, REQUEST));
+      const late = outcomeOf(negotiator.handle402(missingSession402(), PEER, after.conn, REQUEST));
+      await vi.waitFor(() => expect(before.reserveAuths()).toHaveLength(1));
+      const opened = manager.getActiveSession(SELLER)!.sessionId;
+      // The reserve landed, so the seller's 402 names the channel, but the buyer's reads don't show it yet.
+      const third = outcomeOf(negotiator.handle402(catchUp402(opened, 0n, 0n), PEER, after.conn, REQUEST));
+      await new Promise((resolve) => setImmediate(resolve));
+      before.drop();
+      await opener;
+
+      expect({ late: await late, third: await third, active: store.getActiveChannelsByBuyer(CHANNEL_ROLE.BUYER, identity.wallet.address).map((channel) => channel.sessionId), sent: after.reserveAuths().length }).toEqual({
+        late: 'return existing_channel_still_active',
+        third: 'retry',
+        active: [opened],
+        sent: 1,
+      });
+    });
+
     it('replays an opening reserve once for parallel requests, and keeps it confirmed', async () => {
       const before = sellerConnection();
       channels.getSession.mockResolvedValue({ ...chainInfo(0n), buyer: ZeroAddress, seller: ZeroAddress, status: 0 });

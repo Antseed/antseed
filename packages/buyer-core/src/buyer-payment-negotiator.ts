@@ -1208,14 +1208,17 @@ export class BuyerPaymentNegotiator {
     this._ownPaymentMux(peer.peerId, conn, req.requestId);
     debugLog(`[BuyerNegotiator] Got 402 from ${peer.peerId.slice(0, 12)}... — auto-negotiating payment`);
     try {
-      // Another connection's opening may have stored a channel during the wait for its turn.
-      const opened = await this._openOnce(peer.peerId, conn, true, async () => (
-        isReplaced() ? this._lockedPeers.has(peer.peerId) : this._doNegotiatePayment(peer, conn, paymentRequirements)
-      ));
+      const opened = await this._openOnce(peer.peerId, conn, true, async () => {
+        // Another connection's opening may have stored a channel during the wait for this turn.
+        // Thrown, not returned: a request waiting behind this one then goes on by itself.
+        if (isReplaced()) throw new SessionReplacedError(`[BuyerNegotiator] A parallel request opened a channel with ${peer.peerId.slice(0, 12)}...`, 'buyer-session-state', 'buyer');
+        return this._doNegotiatePayment(peer, conn, paymentRequirements);
+      });
       if (!opened) return returnStillActive();
       debugLog(`[BuyerNegotiator] Payment negotiated with ${peer.peerId.slice(0, 12)}...`);
       return { action: 'retry' };
     } catch (err) {
+      if (err instanceof SessionReplacedError) return this._lockedPeers.has(peer.peerId) ? { action: 'retry' } : returnStillActive();
       if (!isReplaced()) this._lockedPeers.delete(peer.peerId);
       throw err;
     }
