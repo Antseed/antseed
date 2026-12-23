@@ -16,7 +16,7 @@ import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator
 import { ChannelStore } from '../src/payments/channel-store.js';
 import { computeUsageCostUsdc } from '../src/payments/pricing.js';
 import { createStreamingAdapter } from '@antseed/api-adapter';
-import { billedTokenPricing, selectBillingRoute } from '@antseed/buyer-core';
+import { billedTokenPricing } from '@antseed/buyer-core';
 import type { PeerInfo } from '../src/types/peer.js';
 import { WORKER_E2E_CAPABILITY } from '../src/colony-pool/worker-crypto.js';
 import { decodeHttpResponse, decodeHttpResponseChunk, encodeHttpRequest } from '../src/proxy/request-codec.js';
@@ -295,52 +295,23 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     expect(await settle(pricing, served)).toEqual({ owed: 985n, verified: 985n, signed: 985n });
   });
 
-  it('bills a request that names a provider without the model at the price the buyer checks, of the provider that serves it', async () => {
-    const tiered: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] };
-    const events = anthropicStream({ input_tokens: 2_000 }, 100);
-    const providers: Provider[] = [
-      { ...provider(FLAT, events), name: 'a', services: ['other-model'], pricing: { defaults: FLAT } },
-      { ...provider(tiered, events), name: 'b' },
-      { ...provider(FLAT, events), name: 'c' },
-    ];
-    const peer = { peerId: SELLER.peerId, providers: ['a', 'b', 'c'], providerPricing: Object.fromEntries(providers.map((p) => [p.name, p.pricing])) } as unknown as PeerInfo;
-    const request: SerializedHttpRequest = { requestId: 'req-1', method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json', 'x-antseed-provider': 'a' }, body: REQUEST_BODY };
-    const checked = billedTokenPricing(peer, request)!;
-    expect(checked).toEqual(tiered);
-    await openChannel(checked);
-    const named = selectBillingRoute(peer, request, SERVICE)!.provider;
-    // Named by the buyer or, as an older buyer sends it, chosen by the seller.
-    for (const header of ['a', named]) {
-      expect((await serve(providers, [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId, { 'x-antseed-provider': header })).spent).toBe(18_900n);
-    }
-    const served = await serve(providers, [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId, { 'x-antseed-provider': named });
-    expect(await settle(checked, served)).toEqual({ owed: 18_900n, verified: 18_900n, signed: 18_900n });
-  });
-
   const other = { other: FLAT };
   const dearTier: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] };
-  // The seller's upstreams in its order, as [name, prices]; the buyer names "a" and checks "b".
+  // The seller's upstreams in its order, as [name, prices]; the buyer names "a" and sees "b" at the flat price.
   const placements: Array<[string, number, Array<[string, Record<string, ServiceTokenPricing>]>]> = [
-    ['another provider recovers after discovery', 21, [['a', other], ['c', { [SERVICE]: dearTier }], ['b', { [SERVICE]: FLAT }]]],
-    ['the buyer still has the list of an older release, without that provider\'s own offer', 20, [['a', { ...other, [SERVICE]: dearTier }], ['b', { [SERVICE]: FLAT }]]],
-    ['another provider stands between two upstreams of one name', 21, [['a', other], ['b', other], ['c', { [SERVICE]: dearTier }], ['b', { [SERVICE]: FLAT }]]],
+    ['the seller would fall back to a dearer one', 21, [['a', other], ['c', { [SERVICE]: dearTier }], ['b', { [SERVICE]: FLAT }]]],
+    ['its own offer is missing from a list saved before the upgrade', 20, [['a', { ...other, [SERVICE]: dearTier }], ['b', { [SERVICE]: FLAT }]]],
   ];
   for (const [name, version, upstreams] of placements) {
-    it(`bills a request that names a provider without the model by the provider whose price was checked: ${name}`, async () => {
+    it(`sends no paid request that names a provider without the model: ${name}`, async () => {
       const events = anthropicStream({ input_tokens: 2_000 }, 100);
       const providers = upstreams.map(([id, services]): Provider => ({ ...provider(FLAT, events), name: id, services: Object.keys(services), pricing: { defaults: FLAT, services } }));
-      const peer = await readByBuyers(providers, version);
-      // "c" was failing when the buyer discovered the seller, and serves again when the request comes in.
-      const failing = { [SERVICE]: { status: 'failing' as const, checkedAt: Date.now() } };
-      peer.providerServiceHealth = { c: { services: failing } } as PeerInfo['providerServiceHealth'];
-      for (const upstream of peer.metadata!.providers) if (upstream.provider === 'c') upstream.serviceHealth = failing as typeof upstream.serviceHealth;
-      const request: SerializedHttpRequest = { requestId: 'req-1', method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json', 'x-antseed-provider': 'a' }, body: REQUEST_BODY };
-      const checked = billedTokenPricing(peer, request)!;
-      expect(checked).toEqual(FLAT);
-      await openChannel(checked);
-      const served = await serve(providers, [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId, await headersSent(peer, request));
+      const { metadata, ...saved } = await readByBuyers(providers, version);
+      const send = (peer: object, named: string) => headersSent(peer as PeerInfo, { requestId: 'req-1', method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json', 'x-antseed-provider': named }, body: REQUEST_BODY });
+      // As discovery shows the seller, and as a proxy restores it after a restart.
+      for (const peer of [{ ...saved, metadata }, saved]) await expect(send(peer, 'a')).rejects.toThrow(`Provider "a" of ${SELLER.peerId.slice(0, 12)}... does not offer "${SERVICE}"`);
+      const served = await serve(providers, [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], undefined, await send(saved, 'b'));
       expect(served.spent).toBe(2_100n);
-      expect(await settle(checked, served)).toEqual({ owed: 2_100n, verified: 2_100n, signed: 2_100n });
     });
   }
 

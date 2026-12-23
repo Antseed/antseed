@@ -224,30 +224,39 @@ describe('BuyerRequestHandler payment negotiation', () => {
     expect(recordDeliveredResponse.mock.calls[0]![2]).toEqual({ costUsdc: BigInt(estimateTokensFromBytesSampled(body)), cutOff: true });
   });
 
-  it('sends a request under the provider whose price it checks, and a buyer that offers are hidden from under the one it names', async () => {
+  it('refuses a paid request that names a provider without the model while another provider of the seller has it', async () => {
     const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
-    const peer = { ...makePeer(), providers: ['A', 'b'], providerPricing: { A: { defaults: pricing, services: { other: pricing } }, b: { defaults: pricing, services: { k3: pricing } } } } as BuyerPeerView;
-    // "a" has no k3, as far as the buyer knows. One that can't read extended prices must let the seller see that it asked for "a", to be refused.
-    for (const [readsExtendedPricing, named, sent] of [[undefined, 'a', 'b'], [false, 'a', 'a'], [false, undefined, 'b'], [false, 'gone', 'b']] as const) {
-      const { handler, sendProxyRequest, negotiator } = makeHandler([ACCEPTED], undefined, null, readsExtendedPricing);
-      const request = chatRequest();
-      await handler.sendRequest(peer, named ? { ...request, headers: { ...request.headers, 'x-antseed-provider': named } } : request);
-      expect((sendProxyRequest.mock.calls[0] as unknown as [SerializedHttpRequest])[0].headers['x-antseed-provider']).toBe(sent);
-      expect(negotiator.trackRequestBillingContext).toHaveBeenCalledWith(expect.anything(), 'k3', expect.objectContaining({ provider: 'b' }), undefined);
-    }
-    // For a name that stays, the price is that of the first of the seller's upstreams with the model, which it falls back to: here c, not b.
-    const upstreams = [['A', 'other'], ['b', 'other'], ['c', 'k3'], ['b', 'k3']].map(([provider, service]) => ({ provider, services: [service] }));
-    const interleaved = {
-      ...peer, providers: ['A', 'b', 'c'], metadata: { providers: upstreams },
-      providerPricing: { ...peer.providerPricing, c: { defaults: pricing, services: { k3: { inputUsdPerMillion: 2, outputUsdPerMillion: 2 } } } },
-    } as unknown as BuyerPeerView;
-    const { handler, negotiator } = makeHandler([ACCEPTED], undefined, null, false);
-    await handler.sendRequest(interleaved, { ...chatRequest(), headers: { 'content-type': 'application/json', 'x-antseed-provider': 'a' } });
-    expect(negotiator.trackRequestBillingContext).toHaveBeenCalledWith(expect.anything(), 'k3', expect.objectContaining({ provider: 'c' }), undefined);
-    // A seller restored after a proxy restart has only part of its metadata until discovery finds it again.
-    const restored = makeHandler([ACCEPTED]);
-    await restored.handler.sendRequest({ ...peer, metadata: { capabilities: ['response-auth-v1'] } } as unknown as BuyerPeerView, { ...chatRequest(), headers: { 'x-antseed-provider': 'a' } });
-    expect(restored.negotiator.trackRequestBillingContext).toHaveBeenCalledWith(expect.anything(), 'k3', expect.objectContaining({ provider: 'b' }), undefined);
+    const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+    const seller = (services: Record<string, Record<string, object>>, extra: object = {}) => ({
+      ...makePeer(), providers: Object.keys(services), providerServiceApiProtocols: {}, providerServiceUnitBillingModels: {},
+      providerPricing: Object.fromEntries(Object.entries(services).map(([name, prices]) => [name, { defaults: pricing, services: prices }])), ...extra,
+    } as unknown as BuyerPeerView);
+    const send = async (peer: BuyerPeerView, provider?: string, request = chatRequest()) => {
+      const { handler, sendProxyRequest, negotiator } = makeHandler([ACCEPTED]);
+      const refused = await handler.sendRequest(peer, provider ? { ...request, headers: { ...request.headers, 'x-antseed-provider': provider } } : request)
+        .then(() => null, (error: Error) => error.message);
+      const sent = (sendProxyRequest.mock.calls[0] as unknown as [SerializedHttpRequest] | undefined)?.[0].headers['x-antseed-provider'];
+      if (refused) expect([sent, negotiator.trackRequestBillingContext.mock.calls.length]).toEqual([undefined, 0]);
+      return refused ?? sent;
+    };
+    const other = { other: pricing };
+    const paid = seller({ A: other, b: { k3: pricing } });
+    const refusal = /Provider "a" of .* does not offer "k3".*x-antseed-provider header.*refresh/;
+    expect(await send(paid, 'a')).toMatch(refusal);
+    // A paid image costs nothing per token.
+    const image = { ...chatRequest(), path: '/v1/images/generations', body: Buffer.from(JSON.stringify({ model: 'k3', prompt: 'a cat' })) };
+    const perImage = { version: 1, components: [{ quantityType: 'output_images', unitSize: 1, priceUsd: 0.05 }] };
+    expect(await send(seller({ A: other, b: { k3: free } }, { providerServiceUnitBillingModels: { b: { services: { k3: { 'openai-images': perImage } } } } }), 'a', image)).toMatch(refusal);
+
+    // Served: a name written another way that has the model, no name, a name the seller doesn't announce, a model nobody lists, and a free one.
+    expect(await send(seller({ A: other, b: { k3: pricing }, a: { k3: pricing } }), 'A')).toBe('A');
+    expect(await send(paid)).toBe('b');
+    expect(await send(paid, 'gone')).toBe('b');
+    expect(await send(seller({ A: other, b: other }), 'a')).toBe('a');
+    expect(await send(seller({ A: other, b: { k3: free } }), 'a')).toBe('a');
+    // Video has its own check, for a retrieve too.
+    const retrieve = { ...makeRequest({ 'x-antseed-service': 'video-model' }), path: '/api/v1/video/retrieve', body: Buffer.from(JSON.stringify({ model: 'video-model', queue_id: 'job' })) };
+    expect(await send({ ...makePeer(), providers: ['a', 'venice'] }, 'a', retrieve)).toMatch(/advertised unit pricing/);
   });
 
   it('bounds nothing for an attempt the caller gave up before it was sent', async () => {
@@ -552,8 +561,9 @@ describe('billedTokenPricing', () => {
     expect(price('m-1')).toBe(2);
   });
 
-  it('is that of the provider the seller serves it through when the named one lacks the service', () => {
-    expect(price('m', { 'x-antseed-provider': 'b' })).toBe(90);
+  it('is that of the spelling of a named provider that has the service', () => {
+    const variants = { ...peer, providers: ['B', 'openai', 'b'], providerPricing: { ...peer.providerPricing, B: { defaults: flat(1) }, b: { defaults: flat(1), services: { m: flat(4) } } } } as BuyerPeerView;
+    expect(billedTokenPricing(variants, { requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers: { 'x-antseed-provider': 'b' }, body: new TextEncoder().encode('{"model":"m"}') })?.inputUsdPerMillion).toBe(4);
   });
 
   it('is what the session is priced by when no provider can be billed for the service', () => {

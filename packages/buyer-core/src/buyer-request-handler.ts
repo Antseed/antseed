@@ -26,7 +26,7 @@ import { verifyResponseAuth, createStreamingResponseHash } from './response-auth
 import { BoundedChunkBuffer } from './stream-buffer.js';
 import { encodeHttpRequest, encodeHttpResponse } from '@antseed/protocol/request-codec';
 import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
-import { isServiceHealthFailing, preferHealthyUpstream, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
+import { isServiceHealthFailing, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
 import { findRoutingService, routingProtocolForPath, routingWireProtocol } from '@antseed/protocol/routing';
 import { isUnitBilledProtocol } from './unit-billing.js';
 import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
@@ -185,8 +185,6 @@ export interface BuyerRequestHandlerDeps {
   freeTierDelegationsHeader?: () => string | null;
   /** Encrypts requests routed to a colony-pool provider to the pool's workers (see peerServiceUsesWorkerE2E). */
   workerE2E?: WorkerE2EClient | null;
-  /** False for a buyer that can't read cache-write and context-tier prices, so sellers hide services with them from it. */
-  readsExtendedPricing?: boolean;
 }
 
 export const FREE_TIER_DELEGATIONS_HEADER = 'x-antseed-free-tier-delegations';
@@ -295,10 +293,8 @@ export class BuyerRequestHandler {
     const explicitProvider = extractRequestedProvider(req);
     // Name the provider the request is billed under, so the seller serves it
     // through the same upstream instead of choosing one by itself. This also
-    // replaces a provider the peer does not announce (see selectProviderForService),
-    // or one it announces without the service. That one stays for a buyer the seller may hide its offer from, to be refused.
-    const keepsProvider = this._deps.readsExtendedPricing === false && peer.providers?.some((provider) => provider.toLowerCase() === explicitProvider);
-    if (billingRoute && !keepsProvider && explicitProvider !== billingRoute.provider.toLowerCase()) {
+    // replaces a provider the peer does not announce (see selectProviderForService).
+    if (billingRoute && extractRequestedProvider(req) !== billingRoute.provider.toLowerCase()) {
       const headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => name.toLowerCase() !== "x-antseed-provider"));
       req = { ...req, headers: { ...headers, "x-antseed-provider": billingRoute.provider } };
     }
@@ -320,6 +316,16 @@ export class BuyerRequestHandler {
     if (needsWorkerE2E && !this._deps.workerE2E) {
       throw buyerFault(
         `Service "${workerService}" on ${peer.peerId.slice(0, 12)}... is served by a colony pool, which needs worker encryption this client does not support`,
+        'invalid-request',
+      );
+    }
+    // The seller would serve it through another provider, at a price this buyer has not checked.
+    // A pool stays as named, since it gains models as workers join, and video has its own check below.
+    if (!billingRoute && routedService && !freeByPrice && !videoRoute && !(explicitProvider && isWorkerE2EProvider(peer, explicitProvider))
+      && peer.providers?.some((provider) => providerOffersService(peer, provider, routedService))) {
+      throw buyerFault(
+        `Provider "${explicitProvider}" of ${peer.peerId.slice(0, 12)}... does not offer "${routedService}", but another provider of this seller does. `
+        + 'Leave out the x-antseed-provider header, or refresh the seller list if the model was only just added',
         'invalid-request',
       );
     }
@@ -1202,21 +1208,10 @@ function selectProviderForService(
   request: SerializedHttpRequest,
 ): string | null {
   const providers = peer.providers ?? [];
-  const named = requestedProvider
-    ? providers.find((candidate) => candidate.toLowerCase() === requestedProvider)
-    : undefined;
-  const videoRoute = nativeVideoRoute(request);
-  const offers = (provider: string): boolean => providerOffersService(peer, provider, service);
-  // A video job and a pool's prompt stay with the provider they name.
-  if (named && (offers(named) || videoRoute || isWorkerE2EProvider(peer, named) || !providers.some(offers))) {
-    return offers(named) ? named : null;
-  }
-  if (named) {
-    // Without the service: where the name is sent as it is, the seller serves the first of its upstreams with it.
-    // `providers` can't say which, as several upstreams can share a name.
-    const serving = peer.metadata?.providers?.filter((upstream) => upstream.services.includes(service)) ?? [];
-    const upstream = preferHealthyUpstream(serving, service);
-    if (upstream) return upstream.provider;
+  // Two names can differ only in case, with different services: take the one that has it.
+  const named = providers.filter((candidate) => candidate.toLowerCase() === requestedProvider);
+  if (named.length > 0) {
+    return named.find((candidate) => providerOffersService(peer, candidate, service)) ?? null;
   }
   // No provider named, or one the peer does not announce (a pin from before
   // sellers announced provider IDs, or a plugin name): choose one.
@@ -1225,6 +1220,7 @@ function selectProviderForService(
   // provider serving its protocol, and takes the first one, so a job's
   // retrieves reach the provider that accepted it whatever its health is now.
   // Other requests prefer a provider whose self health check is not failing.
+  const videoRoute = nativeVideoRoute(request);
   const eligible = providers.filter((provider) =>
     providerOffersService(peer, provider, service)
     && (!videoRoute || Boolean(peer.providerServiceApiProtocols?.[provider]?.services[service]?.includes(videoRoute.protocol))),

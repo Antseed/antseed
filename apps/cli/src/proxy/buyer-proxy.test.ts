@@ -10486,28 +10486,6 @@ for (const [name, first, second, served] of [
   })
 }
 
-test('a pin that names a provider without the model is judged by the price of the provider that serves it', async () => {
-  const flat = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
-  const seller = makePeer('a', ['a', 'b', 'c'])
-  seller.reputationScore = 90
-  seller.providerPricing = {
-    a: { defaults: flat, services: { 'other-model': flat } },
-    b: { defaults: flat, services: { 'kimi-k3': { ...flat, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] } } },
-    c: { defaults: flat, services: { 'kimi-k3': flat } },
-  }
-  const chat = ['openai-chat-completions']
-  seller.providerServiceApiProtocols = { a: { services: { 'other-model': chat } }, b: { services: { 'kimi-k3': chat } }, c: { services: { 'kimi-k3': chat } } } as PeerInfo['providerServiceApiProtocols']
-  for (const [cap, status] of [[3, 502], [9, 200]] as const) {
-    const maxPricing = { inputUsdPerMillion: cap, outputUsdPerMillion: cap }
-    const router = await localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: maxPricing }) })
-    const proxy = makeBuyerProxyWithPeers([seller], [seller], router, undefined, undefined, undefined, { maxPricing })
-    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) =>
-      ({ requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') })
-    const headers = { 'x-antseed-pin-peer': seller.peerId, 'x-antseed-provider': 'a' }
-    assert.equal((await invokeProxy(proxy, makeProxyRequest({ body: { model: 'kimi-k3', messages: [] }, headers }))).statusCode, status, `cap ${cap}`)
-  }
-})
-
 /** A buyer with one seller per id, each announcing `kimi-k3` at the prices given per provider, that records where requests go. */
 function sellersOfKimi(sellers: Record<string, Record<string, object>>, preferences?: ModelRoutingPreferences, client?: ModelRoutingClientApi) {
   const flat = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }

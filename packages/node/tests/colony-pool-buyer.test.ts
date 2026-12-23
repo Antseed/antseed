@@ -946,13 +946,9 @@ describe('buyer requests to colony pools', () => {
     expect(pool.wire.map((req) => req.path)).toEqual(['/v1/chat/completions']);
     expect(dec(pool.wire[0]!.body)).toContain(PROMPT);
 
-    // The named provider does not offer qwen, so the seller would serve it through another provider, possibly its pool.
-    const fallback = fakePool();
-    await fallback.handler.sendRequest(mixedPeer, naming('y2', 'openai', 'qwen'));
-    expect(fallback.wire.some((req) => dec(req.body).includes(PROMPT))).toBe(false);
-    // The assignment is asked of the pool that has it, never of the ordinary provider.
-    expect(fallback.wire[0]!.path).toBe(WORKER_ASSIGN_PATH);
-    expect(fallback.wire[0]!.headers['x-antseed-provider']).toBe('colony-pool');
+    // The named provider does not offer qwen, so the seller would serve it through another provider: refused, and nothing is sent.
+    await expect(pool.handler.sendRequest(mixedPeer, naming('y2', 'openai', 'qwen'))).rejects.toThrow('Provider "openai"');
+    expect(pool.wire).toHaveLength(1);
     const noHook = fakePool({ noHook: true });
     await expect(noHook.handler.sendRequest(mixedPeer, naming('y3', 'openai', 'qwen'))).rejects.toThrow(/needs worker encryption/);
     // A pin the seller does not announce is replaced by the ordinary provider offering the model, so that route decides.

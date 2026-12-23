@@ -283,7 +283,6 @@ export class AntseedWebClient {
           return wiring.verificationMux;
         },
         registerPaymentMux: () => {},
-        readsExtendedPricing: false,
       },
     );
   }

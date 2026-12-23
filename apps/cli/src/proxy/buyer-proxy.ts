@@ -64,7 +64,6 @@ import {
   type RouteRequestShape,
   type PeerInfo,
   billedTokenPricing,
-  selectBillingRoute,
   buildNetworkServiceOffers,
   withServiceCatalogMemo,
   type NetworkServiceOffer,
@@ -5994,9 +5993,8 @@ export class BuyerProxy {
     // routing preferences (they are automatic-routing defaults, as without
     // a gateway).
     const pinnedPolicy = this._effectivePolicy(requestPolicy)
-    // The offer it is billed at: a provider named without the model is not the one that serves it.
     const pinnedOffer = (requestPolicy || trace) && selectedPlan && pinnedServiceId
-      ? findExactAdvertisedServiceOffer(selectedPeer, selectBillingRoute(selectedPeer, pinnedPolicyRequest, pinnedServiceId)?.provider ?? selectedPlan.provider, pinnedServiceId, true)
+      ? findExactAdvertisedServiceOffer(selectedPeer, selectedPlan.provider, pinnedServiceId, true)
       : null
     if (requestPolicy) {
       const freeOnly = isFreeOnlyPolicy(requestPolicy)
