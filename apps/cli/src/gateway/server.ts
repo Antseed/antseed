@@ -1197,10 +1197,11 @@ export class GatewayServer {
             return
           }
           if (request.payment) {
-            const end = this._forwardSoldResponse(upstreamRes, res, key, request.payment, status, responseHeaders, (error) => {
+            const finishSold = (error: RequestError | null): void => {
               gatewayError = error
               finish!(error ? 502 : status, buyerRequestId, status)
-            })
+            }
+            const end = this._forwardSoldResponse(upstreamRes, res, { key, payment: request.payment, status, headers: responseHeaders, errorChunks, routeSelection, finish: finishSold })
             upstreamRes.once('end', () => { if (!upstreamInterrupted) end() })
             return
           }
@@ -1387,25 +1388,26 @@ export class GatewayServer {
   /**
    * Answers a sold request with the buyer's response. Its client must not take a part of an answer, or an error with
    * status 200, for what it paid for. So the gateway ends the answer itself, with the function that this returns, once
-   * the response has ended. `finish` records the outcome.
+   * the response has ended.
    */
-  private _forwardSoldResponse(
-    response: http.IncomingMessage,
-    res: http.ServerResponse,
-    key: ApiKeyRecord,
-    payment: RequestPayment,
-    status: number,
-    headers: http.OutgoingHttpHeaders,
-    finish: (error: RequestError | null) => void,
-  ): () => void {
+  private _forwardSoldResponse(response: http.IncomingMessage, res: http.ServerResponse, { key, payment, status, headers, errorChunks, routeSelection, finish }: {
+    key: ApiKeyRecord
+    payment: RequestPayment
+    status: number
+    headers: http.OutgoingHttpHeaders
+    /** The body of an error, once the response has ended. */
+    errorChunks: Buffer[]
+    routeSelection: ServedSelection | null
+    /** Records the outcome. */
+    finish: (error: RequestError | null) => void
+  }): () => void {
     if (status >= 400) {
-      const chunks = collectPrefix(response, MAX_ERROR_BODY_BYTES)
       return () => {
-        const body = Buffer.concat(chunks)
+        const body = Buffer.concat(errorChunks)
         if (parseBuyerOutOfCredits(body)) {
           this._options.alerts?.outOfCredits(key)
           // A client can make the first seller refuse its request, and the next request may still be served by that one.
-          if (decodeServedSelection(response.headers[ROUTE_SELECTION_HEADER])?.attempt === 0) {
+          if (routeSelection?.attempt === 0) {
             this._outOfCreditsUntil.set(payment.model, Date.now() + OUT_OF_CREDITS_PAUSE_MS)
             payment.state = 'untried'
           }
