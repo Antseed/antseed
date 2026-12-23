@@ -1,5 +1,5 @@
 /**
- * The verification points multiplier, exactly as `AntseedVerificationPointsPolicy.points`
+ * The V1 verification points multiplier, exactly as `AntseedVerificationPointsPolicy.points`
  * computes it from a seller agent's live verdicts:
  * max(0, BPS + min(same × bonus, MAX_BONUS_BPS) − diff² × penalty), in basis points.
  */

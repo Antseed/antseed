@@ -448,9 +448,12 @@ export { SellerPaymentManager } from './payments/seller-payment-manager.js';
 export type { SellerPaymentConfig, ReserveFailure } from './payments/seller-payment-manager.js';
 export { ChannelStore } from './payments/channel-store.js';
 export type { StoredChannel, StoredReceipt } from './payments/channel-store.js';
-export { getChainConfig, resolveChainConfig, DEFAULT_CHAIN_ID, CHAIN_CONFIGS } from './payments/chain-config.js';
+export { getChainConfig, resolveChainConfig, DEFAULT_CHAIN_ID, CHAIN_CONFIGS, VERIFICATION_V2_ADDRESS_KEYS, verificationV2Addresses } from './payments/chain-config.js';
 export { COLONY_POOL_RUNTIME_CODE_HASHES } from './payments/generated-contract-addresses.js';
-export type { ChainConfig, RecognizedUsageDeployment, UsdcEthSwapDeployment } from './payments/chain-config.js';
+export type {
+  ChainConfig, RecognizedUsageDeployment, UsdcEthSwapDeployment,
+  VerificationV2AddressFields, VerificationV2AddressKey, VerificationV2Addresses, VerificationV2ConfigFields,
+} from './payments/chain-config.js';
 export { formatUsdc, parseUsdc } from './payments/usdc-utils.js';
 export { ProxyMux } from './proxy/proxy-mux.js';
 export { encodeHttpRequest, encodeHttpResponse, decodeHttpRequest, decodeHttpResponse } from './proxy/request-codec.js';

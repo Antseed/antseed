@@ -5,7 +5,6 @@ import {
   VERIFIER_VERDICT,
   modelHash,
   serviceHash,
-  type ServiceAuditedEvent,
   type VerifierVerdict,
 } from '@antseed/node/payments'
 import { auditorRotationForModel, confirmationAssignments } from './audit-assignment.js'
@@ -25,6 +24,7 @@ import {
   pendingConfirmations,
   verdictTallies,
   waitingReportBlocks,
+  type ReportEvent,
 } from './pending-confirmations.js'
 import { localConfirmationDecision } from './audit-checks.js'
 
@@ -52,9 +52,15 @@ function audited(input: {
   required?: number
   round?: number
   block?: number
-}): ServiceAuditedEvent {
+  /** KBF V2 check bits a DIFF names. */
+  checks?: number
+  /** The payout address the report counts for, when it is not the sending key. */
+  reporter?: string
+}): ReportEvent {
   logIndex += 1
   return {
+    ...(input.checks !== undefined ? { checkFlags: input.checks } : {}),
+    ...(input.reporter !== undefined ? { reporter: input.reporter } : {}),
     agentId: input.agentId ?? 1n,
     serviceHash: serviceHash(input.service ?? input.model ?? 'model-a'),
     auditor: input.auditor,
@@ -69,7 +75,9 @@ function audited(input: {
   }
 }
 
-function pendingFor(auditor: string, events: ServiceAuditedEvent[], options: { epoch?: number; now?: number; auditors?: string[] } = {}) {
+function pendingFor(auditor: string, events: ReportEvent[], options: {
+  epoch?: number; now?: number; auditors?: string[]; payoutByAuditor?: Map<string, string>
+} = {}) {
   return pendingConfirmations({
     reports: epochReports(events),
     epoch: options.epoch ?? 7,
@@ -77,6 +85,7 @@ function pendingFor(auditor: string, events: ServiceAuditedEvent[], options: { e
     now: options.now ?? EARLY,
     auditor,
     auditors: options.auditors ?? [A, B],
+    ...(options.payoutByAuditor ? { payoutByAuditor: options.payoutByAuditor } : {}),
     auditedModels: MODELS,
   })
 }
@@ -230,15 +239,15 @@ test('epoch reports are read from the epoch\'s first block, never before the dep
         calls.push(['first', timestamp, floor])
         return 42
       },
-      async queryServiceAudits(agentId, service, fromBlock, toBlock) {
-        calls.push(['query', agentId, service, fromBlock, toBlock])
+      async queryServiceAudits(fromBlock, toBlock) {
+        calls.push(['query', fromBlock, toBlock])
         return [audited({ auditor: B, verdict: VERIFIER_VERDICT.DIFF })]
       },
     },
     epochStartedAt: STARTED,
     deploymentBlock: 7,
   })
-  assert.deepEqual(calls, [['first', STARTED, 7], ['query', null, null, 42, 'latest']])
+  assert.deepEqual(calls, [['first', STARTED, 7], ['query', 42, 'latest']])
   assert.equal(reports.size, 1)
 })
 
@@ -560,4 +569,176 @@ test('a dry run\'s verifier.testTiming shortens a confirmer\'s turn and the fres
   assert.equal(localResultAnswersConfirmation(target, local), false, 'two minutes after the report is not fresh by the rules')
   assert.equal(localResultAnswersConfirmation(target, local, { confirmationMinDelaySeconds: 120 }), true)
   assert.equal(localResultAnswersConfirmation(target, local, { confirmationWindowSeconds: 120 }), false, 'only the delay it sets is shortened')
+})
+
+const KBF_QUESTIONS = 1 << 0
+const KBF_RANDOMNESS = 1 << 1
+
+test('V2 KBF disjoint DIFF check masks keep scheduling a confirmer until a bit reaches quorum', () => {
+  const auditors = [A, B, C]
+  // A flags QUESTIONS (bit 0) and B flags RANDOMNESS (bit 1): neither bit has 2/2 on-chain, so C is asked next.
+  const disjoint = [
+    audited({ auditor: A, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS }),
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_RANDOMNESS }),
+  ]
+  const [entry] = pendingFor(C, disjoint, { auditors })
+  assert.ok(entry, 'disjoint DIFF masks still wait for quorum')
+  assert.deepEqual(entry.waiting, [{ verdict: 'DIFF', reports: 1, required: 2 }])
+  assert.equal(entry.waitingChecks, KBF_QUESTIONS | KBF_RANDOMNESS)
+  assert.equal(entry.disputed, false)
+  assert.equal(entry.confirmer, C)
+  assert.equal(entry.mine, true)
+  // Once two auditors flag the same check bit, quorum is reached and nothing waits.
+  const matched = [
+    audited({ auditor: A, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS }),
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS }),
+  ]
+  assert.deepEqual(pendingFor(C, matched, { auditors }), [])
+  // Reports without check masks still stop at two DIFFs without scheduling C.
+  const legacy = [
+    audited({ auditor: A, verdict: VERIFIER_VERDICT.DIFF }),
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.DIFF }),
+  ]
+  assert.deepEqual(pendingFor(C, legacy, { auditors }), [])
+})
+
+test('an auditor that changes the checks of its DIFF moves their support, and a later SAME withdraws them', () => {
+  const auditors = [A, B, C]
+  const disjoint = [
+    audited({ auditor: A, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS }),
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_RANDOMNESS }),
+  ]
+  const replaced = [...disjoint, audited({ auditor: B, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS })]
+  assert.deepEqual(pendingFor(C, replaced, { auditors }), [], 'both name the questions now')
+  const withdrawn = [...disjoint, audited({ auditor: B, verdict: VERIFIER_VERDICT.SAME, checks: 0 })]
+  assert.equal(pendingFor(C, withdrawn, { auditors })[0]!.waitingChecks, KBF_QUESTIONS)
+})
+
+test('a check nobody names any more starts its wait again when it is next reported', () => {
+  const events = [
+    audited({ auditor: A, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS, block: 1 }),
+    audited({ auditor: A, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_RANDOMNESS, block: 2 }),
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_RANDOMNESS, block: 3 }),
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS, block: 4 }),
+  ]
+  const [report] = epochReports(events).values()
+  // By check bit: randomness (1) since A's change, the questions (0) only since B named them again.
+  assert.deepEqual([...report!.firstCheckBlock!], [[1, 2], [0, 4]])
+})
+
+test('a waiting check the recorded DIFF does not have is still confirmed, and is settled once it does', async () => {
+  // Round 0 recorded the questions from two auditors and moved the round; in round 1 C flags randomness.
+  const events = [
+    audited({ auditor: A, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS }),
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS }),
+    audited({ auditor: C, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_RANDOMNESS, round: 1 }),
+  ]
+  const pending = pendingFor(D, events, { auditors: [A, B, C, D] })
+  assert.deepEqual(pending.map((entry) => [entry.mine, entry.waitingChecks]), [[true, KBF_RANDOMNESS]])
+  const kept = (flags: number | undefined, model = 'model-a') => dropSettledConfirmations(pending, {
+    reportRound: async () => 1,
+    serviceStatusByHash: async () => ({ verdict: VERIFIER_VERDICT.DIFF, epoch: 7n, flags, modelHash: modelHash(model) }),
+  }, 7n)
+  assert.equal((await kept(KBF_QUESTIONS)).length, 1, 'randomness can still merge into the recorded DIFF')
+  assert.equal((await kept(KBF_QUESTIONS | KBF_RANDOMNESS)).length, 0, 'randomness is recorded too')
+  assert.equal((await kept(KBF_QUESTIONS | KBF_RANDOMNESS, 'model-b')).length, 1, 'another model\'s DIFF settles nothing here')
+  assert.equal((await kept(undefined)).length, 1, 'recorded checks that are not known settle no check')
+})
+
+const PAYOUT = getAddress('0x00000000000000000000000000000000000000f6')
+/** A and B are one operator's hot keys with one payout address; C has its own. */
+const SHARED = new Map([[A, PAYOUT], [B, PAYOUT], [C, C]])
+
+test('two keys that share a payout are one voter: their DIFFs on the same check stay 1 of 2', () => {
+  const events = [
+    audited({ auditor: A, reporter: PAYOUT, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS }),
+    audited({ auditor: B, reporter: PAYOUT, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS }),
+  ]
+  const report = [...epochReports(events).values()][0]!
+  assert.deepEqual([...report.byAuditor], [[PAYOUT, VERIFIER_VERDICT.DIFF]])
+  assert.deepEqual(verdictTallies(report), [{ verdict: 'DIFF', reports: 1, required: 2 }])
+  const [waiting] = pendingFor(C, events, { auditors: [A, B, C], payoutByAuditor: SHARED })
+  assert.deepEqual([waiting!.reporters, waiting!.confirmer, waiting!.mine], [[PAYOUT], C, true])
+  // The other operator's DIFF on the same check is the second vote.
+  const confirmed = [...events, audited({ auditor: C, reporter: C, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS })]
+  assert.deepEqual(verdictTallies([...epochReports(confirmed).values()][0]!), [{ verdict: 'DIFF', reports: 2, required: 2 }])
+  // The same two events without payouts, as reports were counted before, are two voters.
+  const separate = events.map(({ reporter: _reporter, ...event }) => event)
+  assert.deepEqual(verdictTallies([...epochReports(separate).values()][0]!), [{ verdict: 'DIFF', reports: 2, required: 2 }])
+})
+
+test('a sibling key\'s later report replaces the operator\'s verdict, it does not dispute it', () => {
+  const events = [
+    audited({ auditor: A, reporter: PAYOUT, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS }),
+    audited({ auditor: B, reporter: PAYOUT, verdict: VERIFIER_VERDICT.SAME, checks: 0 }),
+  ]
+  const reports = epochReports(events)
+  assert.deepEqual([...[...reports.values()][0]!.byAuditor], [[PAYOUT, VERIFIER_VERDICT.SAME]])
+  assert.equal(disputedSellers(reports).size, 0, 'one operator cannot disagree with itself')
+  assert.deepEqual(pendingFor(C, events, { auditors: [A, B, C], payoutByAuditor: SHARED }), [])
+})
+
+test('an operator\'s other key is never asked to confirm its DIFF, however late', () => {
+  for (const reporter of [A, B]) {
+    const events = [audited({ auditor: reporter, reporter: PAYOUT, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS })]
+    for (const now of [EARLY, LATE, LATE + CONFIRMATION_WINDOW_SECONDS]) {
+      const turn = (auditor: string) => pendingFor(auditor, events, { auditors: [A, B, C], payoutByAuditor: SHARED, now })[0]!
+      assert.deepEqual([A, B, C].map((auditor) => turn(auditor).mine), [false, false, true])
+      // With the operator's two keys alone there is nobody to confirm it.
+      assert.equal(pendingFor(A, events, { payoutByAuditor: SHARED, now })[0]!.confirmer, null)
+    }
+  }
+})
+
+test('own results are looked up by payout, so either key finds what the other one sent', () => {
+  const events = [audited({ auditor: A, reporter: PAYOUT, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS, block: 9 })]
+  assert.deepEqual([...ownLatestReports(events, PAYOUT).values()].map((own) => [own.verdict, own.blockNumber, own.flags]), [[VERIFIER_VERDICT.DIFF, 9, KBF_QUESTIONS]])
+  assert.equal(ownLatestReports(events, B).size, 0, 'the key itself reported nothing')
+  assert.deepEqual(
+    ownResultTallies({ reports: epochReports(events), auditor: PAYOUT, modelHash: modelHash('model-a') }).map(({ tally }) => tally),
+    [{ verdict: 'DIFF', reports: 1, required: 2 }],
+  )
+})
+
+test('a revoked key\'s opinion does not count under its payout address either', () => {
+  const auditors = [A, B, C, D, E]
+  const [removed, first, second] = auditorRotationForModel('model-a', { auditors, epoch: 7, availableModels: MODELS }) as [string, string, string]
+  const cold = getAddress('0x00000000000000000000000000000000000000f1')
+  const payoutByAuditor = new Map([[removed, cold]])
+  const opinion = { auditor: removed, reporter: cold, verdict: VERIFIER_VERDICT.SAME, round: 0 }
+  const waiting = audited({ auditor: first, verdict: VERIFIER_VERDICT.DIFF, round: 1 })
+  const entry = (events: ReportEvent[], revoked: string[]) => pendingConfirmations({
+    reports: epochReports(events), epoch: 7, blockTimestamps: new Map([[REPORT_BLOCK, REPORTED_AT]]),
+    revoked: new Set(revoked), now: EARLY, auditor: second, auditors, payoutByAuditor, auditedModels: MODELS,
+  })[0]!
+  const before = entry([audited(opinion), waiting], [])
+  assert.deepEqual([before.disputed, before.confirmer], [true, null], 'while it may act, the two disagree')
+  const after = entry([audited(opinion), waiting], [removed])
+  assert.deepEqual([after.disputed, after.confirmer, after.mine], [false, second, true])
+  // An opinion another key of the operator gave too still counts.
+  const sibling = entry([audited(opinion), audited({ ...opinion, auditor: E }), waiting], [removed])
+  assert.deepEqual([sibling.disputed, sibling.confirmer], [true, null])
+})
+
+test('an operator with two keys gets one confirmation turn per cycle, rotating to its sibling if the first misses', () => {
+  const auditors = [A, B, C, D]
+  const [reporter, hot, sibling, independent] = auditorRotationForModel('model-a', { auditors, epoch: 7, availableModels: MODELS }) as [string, string, string, string]
+  const payoutByAuditor = new Map([[hot, PAYOUT], [sibling, PAYOUT]])
+  const events = [audited({ auditor: reporter, reporter, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS })]
+  const confirmerAt = (now: number, payouts?: Map<string, string>) => pendingFor(independent, events, { auditors, now, ...(payouts ? { payoutByAuditor: payouts } : {}) })[0]!.confirmer
+  assert.equal(confirmerAt(EARLY, payoutByAuditor), hot)
+  assert.equal(confirmerAt(LATE, payoutByAuditor), independent, 'never the same operator twice in a row')
+  assert.equal(confirmerAt(LATE + CONFIRMATION_WINDOW_SECONDS, payoutByAuditor), sibling, 'next cycle rotates to the operator\'s active sibling key')
+  assert.equal(confirmerAt(LATE + 2 * CONFIRMATION_WINDOW_SECONDS, payoutByAuditor), independent)
+  assert.equal(confirmerAt(LATE + 3 * CONFIRMATION_WINDOW_SECONDS, payoutByAuditor), hot, 'after every sibling key had a turn, cycles wrap around')
+  // Keys without a shared payout are operators of their own.
+  assert.equal(confirmerAt(LATE), sibling)
+  // When the shared-payout operator is the only eligible confirmer, its sibling key takes over on the next window.
+  const soleEvents = [audited({ auditor: C, reporter: C, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS })]
+  const [firstKey, secondKey] = auditorRotationForModel('model-a', { auditors: [A, B, C], epoch: 7, availableModels: MODELS })
+    .filter((key) => key !== C) as [string, string]
+  const turn0 = pendingFor(firstKey, soleEvents, { auditors: [A, B, C], payoutByAuditor: SHARED, now: EARLY })[0]!
+  const turn1 = pendingFor(secondKey, soleEvents, { auditors: [A, B, C], payoutByAuditor: SHARED, now: LATE })[0]!
+  assert.deepEqual([turn0.confirmer, turn0.mine], [firstKey, true])
+  assert.deepEqual([turn1.confirmer, turn1.mine], [secondKey, true])
 })

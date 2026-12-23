@@ -203,13 +203,13 @@ export interface PoolEpochPoint {
 export interface VerificationServiceLink { service: string; url: string; }
 
 /**
- * The seller's live model-verification verdicts. The verification points policy scales the
- * seller's (and its buyers') points by one multiplier from them, which moves this pool's rewards.
+ * The seller's live model-verification verdicts, and the points multiplier the verification registry
+ * combines from its modules (model verification is the first), which moves this pool's rewards.
  */
 export interface PoolVerification {
   sameCount: number;
   diffCount: number;
-  /** Points multiplier in bps (10,000 = unchanged); null when the policy rates could not be read. */
+  /** Seller points multiplier in bps (10,000 = unchanged); null when the registry does not adjust points yet or could not be read. */
   pointsMultiplierBps: number | null;
   sameServices: VerificationServiceLink[];
   diffServices: VerificationServiceLink[];

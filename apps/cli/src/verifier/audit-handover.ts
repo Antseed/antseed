@@ -1,6 +1,7 @@
 import { getAddress } from 'ethers'
-import { VERIFIER_VERDICT, modelHash, type ModelAuditedEvent, type ServiceAuditedEvent } from '@antseed/node/payments'
+import { VERIFIER_VERDICT, modelHash, type ModelAuditedEvent } from '@antseed/node/payments'
 import { auditorRotationForModel, type RoundRobinAssignmentInput } from './audit-assignment.js'
+import type { ReportEvent } from './pending-confirmations.js'
 import { normalized } from './utils.js'
 
 /**
@@ -95,7 +96,7 @@ export function handoverModelsFor(auditor: string, input: HandoverInput): AuditH
   return auditHandovers(input).filter((entry) => entry.standIn === me)
 }
 
-/** The reads `loadEpochModelAudits` needs from the KBF audits contract. */
+/** The reads `loadEpochModelAudits` needs from the KBF V2 audits (`v2ReportSource`). */
 export interface EpochModelAuditReader {
   queryModelAudits(
     filter: { model?: string | null; auditor?: string | null },
@@ -103,8 +104,8 @@ export interface EpochModelAuditReader {
     toBlock?: number | 'latest',
   ): Promise<ModelAuditedEvent[]>
   queryServiceAudits(
-    agentId: null, service: null, fromBlock?: number, toBlock?: number | 'latest',
-  ): Promise<ServiceAuditedEvent[]>
+    fromBlock?: number, toBlock?: number | 'latest',
+  ): Promise<ReportEvent[]>
   firstBlockAtOrAfter(timestamp: number, floor?: number): Promise<number>
 }
 
@@ -115,16 +116,16 @@ export interface EpochModelAuditReader {
  */
 export function countingModelAudits(
   modelAudits: readonly ModelAuditedEvent[],
-  serviceAudits: readonly ServiceAuditedEvent[],
+  serviceAudits: readonly ReportEvent[],
 ): ModelAuditRecord[] {
   const transactions = new Set(modelAudits.map((event) => event.transactionHash))
   const ordered = serviceAudits
     .filter((event) => transactions.has(event.transactionHash))
     .sort((left, right) => left.blockNumber - right.blockNumber || left.logIndex - right.logIndex)
-  const latest = new Map<string, Map<string, ServiceAuditedEvent['verdict']>>()
+  const latest = new Map<string, Map<string, ReportEvent['verdict']>>()
   for (const event of ordered) {
     const key = auditKey(event)
-    const sellers = latest.get(key) ?? new Map<string, ServiceAuditedEvent['verdict']>()
+    const sellers = latest.get(key) ?? new Map<string, ReportEvent['verdict']>()
     sellers.set(`${event.agentId}:${normalized(event.serviceHash)}`, event.verdict)
     latest.set(key, sellers)
   }
@@ -154,7 +155,7 @@ export async function loadEpochModelAudits(input: {
   const fromBlock = await input.reader.firstBlockAtOrAfter(input.epochStartedAt, input.deploymentBlock ?? 0)
   const [modelAudits, serviceAudits] = await Promise.all([
     input.reader.queryModelAudits({}, fromBlock, 'latest'),
-    input.reader.queryServiceAudits(null, null, fromBlock, 'latest'),
+    input.reader.queryServiceAudits(fromBlock, 'latest'),
   ])
   return countingModelAudits(modelAudits.filter((event) => event.epoch === epoch), serviceAudits)
 }

@@ -62,6 +62,7 @@ export async function buildPlan({
   simulationFile,
   observation,
   pointerChanges,
+  inputs,
   beforeTransactions = [],
   afterTransactions = [],
 }) {
@@ -76,6 +77,7 @@ export async function buildPlan({
     generatedAt: new Date().toISOString(),
     observedState: observation.state,
     simulated: true,
+    ...(inputs !== undefined ? { inputs } : {}),
     pointerChanges: pointerChanges ?? {},
     transactions: [
       ...beforeTransactions.map(describeOperationalCall),
@@ -161,6 +163,11 @@ ${renderTransactions(plan.transactions)}
 - [ ] No unexpected ownership, pause, or minting call is present.
 - [ ] The source commit matches the branch under review.
 `;
+}
+
+export async function readPlan(context, release) {
+  const file = planFile(context, release);
+  return (await fileExists(file)) ? readJson(file) : null;
 }
 
 export async function writePlan(plan, context, release) {

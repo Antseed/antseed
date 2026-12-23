@@ -3,229 +3,163 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { serviceHash, type ModelAuditedEvent, type ServiceAuditedEvent } from '@antseed/node/payments'
-import { REORG_BLOCKS, VerifierEventCache, eventCachePath, type RawEventSource } from './event-cache.js'
+import { getAddress } from 'ethers'
+import { VERIFIER_VERDICT, modelHash, serviceHash, type AuditorRolesSetEvent, type ModelAuditedEvent } from '@antseed/node/payments'
+import { REORG_BLOCKS, VerifierEventCache, eventCachePath, type RawV2EventSource } from './event-cache.js'
+import { extractRevocationPoints } from './module-reports.js'
+import type { ReportEvent } from './pending-confirmations.js'
 
-const CONTRACT = '0x' + '86'.repeat(20)
-const A = '0x' + '1'.repeat(40)
-const B = '0x' + '2'.repeat(40)
+const CONTRACT = getAddress('0x' + '0a'.repeat(20))
+const REGISTRY_1 = getAddress('0x' + '0b'.repeat(20))
+const REGISTRY_2 = getAddress('0x' + '0c'.repeat(20))
+const AUDITOR = getAddress('0x' + '11'.repeat(20))
+const MODEL = modelHash('example-model')
+const SERVICE = serviceHash('example-model')
 
-function service(blockNumber: number, agentId: number, auditor = A, name = 'model-a'): ServiceAuditedEvent {
+function serviceEvent(blockNumber: number, logIndex = 0): ReportEvent {
   return {
-    agentId: BigInt(agentId), serviceHash: serviceHash(name), auditor, modelHash: '0x' + 'aa'.repeat(32),
-    verdict: 1, round: 0, reports: 1, required: 1, blockNumber, logIndex: 0, transactionHash: `0x${blockNumber.toString(16)}`,
-  } as ServiceAuditedEvent
-}
-
-function model(blockNumber: number, auditor = A, hash = '0x' + 'aa'.repeat(32)): ModelAuditedEvent {
-  return {
-    modelHash: hash, auditor, epoch: 7n, evidenceHash: '0x' + 'ee'.repeat(32), evidenceUri: '',
-    resultCount: 1, blockNumber, logIndex: 0, transactionHash: `0x${blockNumber.toString(16)}`,
+    agentId: 7n,
+    serviceHash: SERVICE,
+    auditor: AUDITOR,
+    reporter: AUDITOR,
+    modelHash: MODEL,
+    verdict: VERIFIER_VERDICT.DIFF,
+    checkFlags: 1,
+    round: 0,
+    reports: 1,
+    required: 2,
+    blockNumber,
+    logIndex,
+    transactionHash: '0x' + blockNumber.toString(16).padStart(64, '0'),
   }
 }
 
-/** A chain whose events and head the test moves; records every ranged read. */
-function chain(deploymentBlock = 1_000) {
-  const state = {
-    head: 50_000,
-    services: [] as ServiceAuditedEvent[],
-    models: [] as ModelAuditedEvent[],
-    reads: [] as Array<[string, number, number]>,
-    timestamps: (block: number) => block * 10,
-    /** Changes every block's hash, as another chain (a fork of the same contract) would. */
-    chainId: 'base',
+function roleEvent(blockNumber: number, revocationNonce: bigint, roleMask = 0, logIndex = 0): AuditorRolesSetEvent {
+  return {
+    auditor: AUDITOR,
+    roleMask,
+    revocationNonce,
+    blockNumber,
+    logIndex,
+    transactionHash: '0x' + blockNumber.toString(16).padStart(64, '0'),
   }
-  const raw: RawEventSource = {
+}
+
+function mockRaw(input: {
+  head?: number
+  blockHashPrefix?: string
+  auditorRegistryAddress?: string
+  serviceEvents?: ReportEvent[]
+  modelEvents?: ModelAuditedEvent[]
+  roleEvents?: AuditorRolesSetEvent[]
+} = {}) {
+  let head = input.head ?? 2_000
+  const prefix = input.blockHashPrefix ?? '0xaa'
+  const serviceCalls: Array<[number, number]> = []
+  const roleCalls: Array<[number, number]> = []
+  const raw: RawV2EventSource = {
     contractAddress: CONTRACT,
-    deploymentBlock,
-    async queryServiceAudits(_agent, _service, from = deploymentBlock, to = 'latest') {
-      const end = to === 'latest' ? state.head : to
-      state.reads.push(['service', from, end])
-      return state.services.filter((event) => event.blockNumber >= from && event.blockNumber <= end)
-    },
-    async queryModelAudits(_filter, from = deploymentBlock, to = 'latest') {
-      const end = to === 'latest' ? state.head : to
-      state.reads.push(['model', from, end])
-      return state.models.filter((event) => event.blockNumber >= from && event.blockNumber <= end)
-    },
-    async firstBlockAtOrAfter(timestamp) {
-      state.reads.push(['first', timestamp, 0])
-      return Math.min(Math.ceil(timestamp / 10), state.head)
-    },
-    async latestBlockNumber() { return state.head },
+    auditorRegistryAddress: input.auditorRegistryAddress ?? REGISTRY_1,
+    deploymentBlock: 10,
     provider: {
-      getBlock: async (block: number) => (block <= state.head
-        ? { timestamp: state.timestamps(block), hash: `0x${state.chainId}${block.toString(16)}` }
-        : null),
+      getBlock: async (block: number) => ({
+        timestamp: block * 2,
+        hash: prefix + block.toString(16).padStart(62, '0'),
+      }),
+    },
+    latestBlockNumber: async () => head,
+    firstBlockAtOrAfter: async () => 10,
+    queryServiceAudits: async (from = 0, to = head) => {
+      const end = to === 'latest' ? head : to
+      serviceCalls.push([from, end])
+      return (input.serviceEvents ?? []).filter((e) => e.blockNumber >= from && e.blockNumber <= end)
+    },
+    queryModelAudits: async (_filter, from = 0, to = head) => {
+      const end = to === 'latest' ? head : to
+      return (input.modelEvents ?? []).filter((e) => e.blockNumber >= from && e.blockNumber <= end)
+    },
+    queryAuditorRolesSet: async (from = 0, to = head) => {
+      const end = to === 'latest' ? head : to
+      roleCalls.push([from, end])
+      return (input.roleEvents ?? []).filter((e) => e.blockNumber >= from && e.blockNumber <= end)
     },
   }
-  return { state, raw }
-}
-
-async function withDir(body: (dir: string) => Promise<void>): Promise<void> {
-  const dir = await mkdtemp(join(tmpdir(), 'antseed-event-cache-'))
-  try {
-    await body(dir)
-  } finally {
-    await rm(dir, { recursive: true, force: true })
+  return {
+    raw,
+    serviceCalls,
+    roleCalls,
+    setHead: (next: number) => { head = next },
   }
 }
 
-test('a second read only scans the blocks after the first one, plus the reorg margin', async () => {
-  const { state, raw } = chain()
-  state.services = [service(20_000, 1), service(40_000, 2)]
-  const cache = new VerifierEventCache(raw, null)
-
-  assert.deepEqual((await cache.serviceAudits(null, null, 10_000)).map((event) => event.blockNumber), [20_000, 40_000])
-  assert.deepEqual(state.reads, [['service', 10_000, 50_000]])
-
-  state.head = 60_000
-  state.services.push(service(55_000, 3))
-  state.reads.length = 0
-  assert.deepEqual((await cache.serviceAudits(null, null, 10_000)).map((event) => event.blockNumber), [20_000, 40_000, 55_000])
-  assert.deepEqual(state.reads, [['service', 50_000 - REORG_BLOCKS + 1, 60_000]])
-
-  state.reads.length = 0
-  await cache.serviceAudits(null, null, 30_000)
-  assert.deepEqual(state.reads, [['service', 60_000 - REORG_BLOCKS + 1, 60_000]], 'a head that did not move: only its tail is read again')
-  state.reads.length = 0
-  await cache.serviceAudits(null, null, 10_000, 40_000)
-  assert.deepEqual(state.reads, [], 'a read up to an older block is served from the cache')
-})
-
-test('the tail is read again when the head stays at the same height or moves back', async () => {
-  const { state, raw } = chain()
-  state.services = [service(49_990, 1, A)]
-  const cache = new VerifierEventCache(raw, null)
-  assert.equal((await cache.serviceAudits(null, null, 10_000))[0]!.auditor, A)
-
-  // A reorg replaced the event without the height moving on.
-  state.services = [service(49_995, 1, B)]
-  assert.deepEqual((await cache.serviceAudits(null, null, 10_000)).map((event) => [event.blockNumber, event.auditor]), [[49_995, B]])
-
-  // The RPC answers from a node two blocks behind: the newer event drops out until it is read again.
-  state.head = 49_993
-  assert.deepEqual(await cache.serviceAudits(null, null, 10_000), [])
-  state.head = 50_010
-  assert.deepEqual((await cache.serviceAudits(null, null, 10_000)).map((event) => event.blockNumber), [49_995])
-})
-
-test('an event replaced by a short reorg is corrected on the next read', async () => {
-  const { state, raw } = chain()
-  state.services = [service(49_900, 1, A)]
-  const cache = new VerifierEventCache(raw, null)
-  assert.equal((await cache.serviceAudits(null, null, 10_000))[0]!.auditor, A)
-
-  state.services = [service(49_950, 1, B)]
-  state.head = 50_100
-  const events = await cache.serviceAudits(null, null, 10_000)
-  assert.deepEqual(events.map((event) => [event.blockNumber, event.auditor]), [[49_950, B]])
-})
-
-test('a read from an earlier block fills in only the missing part', async () => {
-  const { state, raw } = chain()
-  state.models = [model(5_000), model(30_000)]
-  const cache = new VerifierEventCache(raw, null)
-  assert.equal((await cache.modelAudits({}, 20_000)).length, 1)
-  state.reads.length = 0
-  assert.equal((await cache.modelAudits({})).length, 2)
-  assert.deepEqual(state.reads, [['model', 1_000, 19_999], ['model', 50_000 - REORG_BLOCKS + 1, 50_000]], 'the missing older part, and the tail as on every read up to the head')
-})
-
-test('filters match what the contract filters would return', async () => {
-  const { state, raw } = chain()
-  state.services = [service(20_000, 1, A, 'model-a'), service(21_000, 2, B, 'model-b'), service(22_000, 1, B, 'model-b')]
-  state.models = [model(20_000, A, '0x' + 'aa'.repeat(32)), model(21_000, B, '0x' + 'bb'.repeat(32))]
-  const cache = new VerifierEventCache(raw, null)
-  assert.deepEqual((await cache.serviceAudits(1n, null, 10_000)).map((event) => event.blockNumber), [20_000, 22_000])
-  assert.deepEqual((await cache.serviceAudits(null, 'MODEL-B ', 10_000)).map((event) => event.blockNumber), [21_000, 22_000])
-  assert.deepEqual((await cache.serviceAudits(null, null, 10_000, 21_000)).map((event) => event.blockNumber), [20_000, 21_000])
-  assert.deepEqual((await cache.modelAudits({ auditor: B.toUpperCase().replace('0X', '0x') })).map((event) => event.blockNumber), [21_000])
-  assert.deepEqual((await cache.modelAudits({ model: '0x' + 'AA'.repeat(32) })).map((event) => event.blockNumber), [20_000])
-})
-
-test('the cache outlives the process: a new one reads the file and only scans new blocks', () => withDir(async (dir) => {
-  const { state, raw } = chain()
-  state.services = [service(20_000, 1)]
-  state.models = [model(21_000)]
+test('VerifierEventCache scans incrementally and persists across restarts on the same chain', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-event-cache-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
   const path = eventCachePath(dir, CONTRACT)
-  await new VerifierEventCache(raw, path).serviceAudits(null, null, 10_000)
-  await new VerifierEventCache(raw, path).modelAudits({})
 
-  state.head = 50_500
-  state.reads.length = 0
-  const next = new VerifierEventCache(raw, path)
-  const services = await next.serviceAudits(null, null, 10_000)
-  const models = await next.modelAudits({})
-  assert.equal(services[0]!.agentId, 1n, 'bigints survive the file')
-  assert.equal(models[0]!.epoch, 7n)
-  assert.deepEqual(state.reads, [['service', 50_000 - REORG_BLOCKS + 1, 50_500], ['model', 50_000 - REORG_BLOCKS + 1, 50_500]])
-}))
+  const events = [serviceEvent(50), serviceEvent(1_950), serviceEvent(2_020)]
+  const first = mockRaw({ head: 2_000, serviceEvents: events })
+  const cache1 = new VerifierEventCache(first.raw, path)
+  const res1 = await cache1.serviceAudits(10, 'latest')
+  assert.deepEqual(res1.map((e) => e.blockNumber), [50, 1_950])
+  assert.deepEqual(first.serviceCalls, [[10, 2_000]])
 
-test('an epoch\'s first block is searched once, but not remembered before it is mined', () => withDir(async (dir) => {
-  const { state, raw } = chain()
-  const path = eventCachePath(dir, CONTRACT)
-  const cache = new VerifierEventCache(raw, path)
-  assert.equal(await cache.firstBlockAtOrAfter(300_000), 30_000)
-  assert.equal(await new VerifierEventCache(raw, path).firstBlockAtOrAfter(300_000), 30_000)
-  assert.equal(state.reads.filter(([kind]) => kind === 'first').length, 1)
-
-  // An epoch that has not started: the search answers the head, which is not its first block.
-  assert.equal(await cache.firstBlockAtOrAfter(900_000), 50_000)
-  state.head = 95_000
-  assert.equal(await cache.firstBlockAtOrAfter(900_000), 90_000)
-}))
-
-test('a failed read leaves the cache as it was, and the next read tries again', async () => {
-  const { state, raw } = chain()
-  state.services = [service(20_000, 1)]
-  const cache = new VerifierEventCache(raw, null)
-  await cache.serviceAudits(null, null, 10_000)
-  const query = raw.queryServiceAudits
-  raw.queryServiceAudits = async () => { throw new Error('rpc down') }
-  state.head = 70_000
-  await assert.rejects(cache.serviceAudits(null, null, 10_000), /rpc down/)
-  raw.queryServiceAudits = query
-  state.services.push(service(65_000, 2))
-  assert.equal((await cache.serviceAudits(null, null, 10_000)).length, 2)
+  // Reload from disk in a fresh cache instance with head advanced: only the reorg tail + new blocks are fetched.
+  const second = mockRaw({ head: 2_050, serviceEvents: events })
+  const cache2 = new VerifierEventCache(second.raw, path)
+  const res2 = await cache2.serviceAudits(10, 'latest')
+  assert.deepEqual(res2.map((e) => e.blockNumber), [50, 1_950, 2_020])
+  assert.deepEqual(second.serviceCalls, [[2_000 - REORG_BLOCKS + 1, 2_050]])
 })
 
-test('an epoch\'s first block is remembered only when the block before it is earlier', () => withDir(async (dir) => {
-  const { state, raw } = chain()
+test('VerifierEventCache discards disk cache when the chain block hash changes (reorg/fork reset)', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-event-cache-fork-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
   const path = eventCachePath(dir, CONTRACT)
-  // A wrong answer (the head, or any block past the true first one) is used once but never kept.
-  raw.firstBlockAtOrAfter = async () => 40_000
-  const cache = new VerifierEventCache(raw, path)
-  assert.equal(await cache.firstBlockAtOrAfter(300_000), 40_000)
-  raw.firstBlockAtOrAfter = async () => 30_000
-  assert.equal(await new VerifierEventCache(raw, path).firstBlockAtOrAfter(300_000), 30_000)
-  assert.equal(state.head, 50_000)
-}))
 
-test('a cache read from another chain, or from a fork restarted at an older block, is read again', () => withDir(async (dir) => {
-  const { state, raw } = chain()
-  state.services = [service(20_000, 1)]
+  const first = mockRaw({ head: 2_000, blockHashPrefix: '0xaa', serviceEvents: [serviceEvent(50)] })
+  const cache1 = new VerifierEventCache(first.raw, path)
+  assert.equal((await cache1.serviceAudits(10, 'latest')).length, 1)
+
+  const logs: string[] = []
+  const forked = mockRaw({ head: 2_050, blockHashPrefix: '0xbb', serviceEvents: [serviceEvent(60)] })
+  const cache2 = new VerifierEventCache(forked.raw, path, (msg) => logs.push(msg))
+  const res = await cache2.serviceAudits(10, 'latest')
+  assert.deepEqual(res.map((e) => e.blockNumber), [60])
+  assert.deepEqual(forked.serviceCalls, [[10, 2_050]], 'full rescan after chain mismatch')
+  assert.ok(logs.some((line) => /another chain or an older fork/.test(line)))
+})
+
+test('VerifierEventCache invalidates cached AuditorRolesSet events when auditorRegistry swaps', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-event-cache-roles-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
   const path = eventCachePath(dir, CONTRACT)
-  await new VerifierEventCache(raw, path).serviceAudits(null, null, 10_000)
 
-  // The same contract address on another chain: every block hash differs.
-  state.chainId = 'fork'
-  state.services = []
-  state.reads.length = 0
-  assert.deepEqual(await new VerifierEventCache(raw, path).serviceAudits(null, null, 10_000), [])
-  assert.deepEqual(state.reads, [['service', 10_000, 50_000]], 'read from the start again, not trusted')
+  const first = mockRaw({ head: 2_000, auditorRegistryAddress: REGISTRY_1, roleEvents: [roleEvent(50, 1n)] })
+  const cache1 = new VerifierEventCache(first.raw, path)
+  assert.deepEqual((await cache1.auditorRolesSet(10, 'latest')).map((e) => e.blockNumber), [50])
+  assert.deepEqual(first.roleCalls, [[10, 2_000]])
 
-  // A fork restarted below the cached block: the block is gone and the head is far behind it.
-  state.head = 30_000
-  state.reads.length = 0
-  await new VerifierEventCache(raw, path).serviceAudits(null, null, 10_000)
-  assert.deepEqual(state.reads, [['service', 10_000, 30_000]])
+  const swapped = mockRaw({ head: 2_050, auditorRegistryAddress: REGISTRY_2, roleEvents: [roleEvent(70, 1n)] })
+  const cache2 = new VerifierEventCache(swapped.raw, path)
+  assert.deepEqual((await cache2.auditorRolesSet(10, 'latest')).map((e) => e.blockNumber), [70])
+  assert.deepEqual(swapped.roleCalls, [[10, 2_050]], 'rescans roles when auditorRegistry address changes')
+})
 
-  // A node a few blocks behind is no reason to read everything again.
-  state.head = 30_500
-  await new VerifierEventCache(raw, path).serviceAudits(null, null, 10_000)
-  state.head = 30_499
-  state.reads.length = 0
-  await new VerifierEventCache(raw, path).serviceAudits(null, null, 10_000)
-  assert.deepEqual(state.reads, [['service', 30_499 - REORG_BLOCKS + 1, 30_499]])
-}))
+test('extractRevocationPoints records only nonce bumps and handles partial windows', () => {
+  const events = [
+    roleEvent(10, 0n, 1), // grant (no nonce bump)
+    roleEvent(20, 1n, 0), // revoke (nonce 0 -> 1)
+    roleEvent(30, 1n, 1), // re-grant (nonce stays 1)
+    roleEvent(40, 2n, 1), // partial revoke of another role bit (nonce 1 -> 2)
+  ]
+  assert.deepEqual(extractRevocationPoints(events, true), [
+    { blockNumber: 20, logIndex: 0 },
+    { blockNumber: 40, logIndex: 0 },
+  ])
+  // Partial window starting at the first revocation (roleMask=0, nonce=1): detects both revocations.
+  assert.deepEqual(extractRevocationPoints(events.slice(1), false), [
+    { blockNumber: 20, logIndex: 0 },
+    { blockNumber: 40, logIndex: 0 },
+  ])
+})

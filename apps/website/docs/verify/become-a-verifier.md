@@ -79,7 +79,7 @@ Then open `$ANTSEED_VERIFIER_DIR/config.json` and add the chain and the referenc
 }
 ```
 
-- You don't set the verification contract: the CLI knows its address and deploy block on Base. Only for your own deployment (for example a local test chain), set `payments.crypto.verificationContractAddress` together with `verificationDeployBlock`, the block it was deployed in. Without the block, the CLI searches the whole chain history for the approved auditors.
+- The verification contracts come from the CLI's built-in chain configuration, which lists none on Base mainnet yet (see [Contract addresses](/docs/contracts#verification-contracts)). For your own deployment, such as a local test chain, set all four under `payments.crypto`: `auditorRegistryAddress`, `verificationRegistryAddress`, `verificationRewardsAddress` and `kbfAuditsV2Address`. They are one deployment, so setting only some of them doesn't work. Set `verificationV2DeployBlock` too, the block the first of them was deployed in, as the floor for event searches.
 - `referenceEndpoint` is where the genuine answers come from. The example uses OpenRouter, which serves every audited model with one key. To use other providers, see [Reference upstreams](/docs/verify/audits#reference-upstreams).
 - Leave `buyer.maxPricing` at the `config init` default. If you start from an existing config, such as your desktop app's, check its cap first: a lower one stops the audit.
 
@@ -99,7 +99,7 @@ A verifier uses two keys:
 | Key | Where it's kept | What it does |
 |---|---|---|
 | **Buyer wallet** | `identity.key` in the data dir, created by `buyer status` (step 2) | Pays sellers for the audit requests, from the USDC you deposit for it |
-| **Auditor key** | An encrypted JSON keystore you create, named in `verifier.keystore` | Signs `verifier submit` and `verifier rewards --claim`. It's the address that gets approved, it holds a little ETH on Base for gas, and it claims your ANTS rewards |
+| **Auditor key** | An encrypted JSON keystore you create, named in `verifier.keystore` | Signs `verifier submit` and `verifier rewards --claim`. It's the address that gets approved, and it holds a little ETH on Base for gas. Your ANTS rewards go to it unless the registry owner sets [another payout address](/docs/model-verification#auditors-and-payouts) |
 
 Without `verifier.keystore`, the buyer wallet signs as the auditor too: then it's the address that gets approved and needs the ETH. A separate auditor key keeps your approval, your gas and your rewards off the key that pays sellers.
 
@@ -159,9 +159,10 @@ Follow it from a second terminal with `antseed-verifier verifier status`. The fi
 
 ## 4. Keep it running
 
-Once you're approved (see [Getting approved](/docs/verify/audits#getting-approved)), start `watch` and leave it running, under systemd, pm2 or tmux:
+Once you're approved (see [Getting approved](/docs/verify/audits#getting-approved)), check your role, then start `watch` and leave it running, under systemd, pm2 or tmux:
 
 ```bash
+antseed-verifier verifier v2-status    # your roles, payout address, the epoch and the contracts' settings
 export PINATA_JWT=…
 antseed-verifier verifier watch
 ```

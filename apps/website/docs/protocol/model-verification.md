@@ -64,8 +64,8 @@ model apart from the look-alikes it was tested against.
 
 ## Who checks
 
-**Auditors** are addresses approved by the verification contract's owner. An auditor
-buys from sellers like any other buyer, through the normal network and payments,
+**Auditors** are addresses with the KBF role on `AntseedAuditorRegistry`, granted by its owner.
+An auditor buys from sellers like any other buyer, through the normal network and payments,
 with no special label on its requests.
 
 The audited models are built into the CLI. Each epoch they are split across the
@@ -76,9 +76,11 @@ checks every seller that advertises them. See
 
 A **DIFF** from one auditor is only a report. The contract records it once a second
 approved auditor, the model's confirmer this epoch (the next auditor in the rotation),
-audits the same seller with its own questions and also finds DIFF. A SAME is recorded
-from one auditor, and so is the SAME or UNDETERMINED that clears a recorded DIFF on Base
-mainnet (see below). So a seller is only marked DIFF when two independent auditors agree.
+audits the same seller with its own questions and finds DIFF with the same check. A SAME is
+recorded from one auditor, and one SAME also replaces a DIFF that still counts, so the auditors'
+CLI holds a recorded DIFF: the seller isn't audited again in the next epoch, and no third auditor
+reports on it in the epoch it was recorded. So a seller is only marked DIFF when two independent
+auditors agree.
 
 To run an auditor yourself, see [Become a verifier](/docs/verify). [How audits run](/docs/verify/audits)
 covers each step, including where the genuine model's answers come from.
@@ -90,17 +92,18 @@ auditors are independent, and what they agree on is worked out from public data 
 recorded by the contract. Four things make that hold:
 
 - **Nothing to coordinate.** Which auditor audits which model, and which auditor confirms
-  which model's DIFFs, follows from the approved auditors (the contract's `AuditorSet`
-  events), the epoch number and the model list built into the CLI, sorted and rotated
+  which model's DIFFs, follows from the approved auditors (`auditorsAt` on
+  `AntseedAuditorRegistry`), the epoch number and the model list built into the CLI, sorted and rotated
   round robin. Anyone can recompute the split, and `antseed verifier assignment` does.
 - **Nobody is trusted alone.** One auditor's SAME verifies a seller, which only helps the
   seller. A DIFF, which costs the seller its verified status, is only a report until a
   second approved auditor audits the same seller with its own questions and also finds
-  DIFF. The second auditor is the model's confirmer, the next in the rotation, so the
-  confirmer changes every epoch and no two auditors can pair up for long. Reports count
-  only in the epoch they were made in and only since the service's last change into or
-  out of DIFF, an auditor's repeated report adds nothing, and a revoked auditor's waiting
-  reports stop counting. Every audit's evidence is on IPFS, so anyone can check what an
+  DIFF. The contract counts payout addresses, not auditor keys, so one operator with
+  several keys paid to one address is a single vote. The second auditor is the model's
+  confirmer, the next in the rotation, so the confirmer changes every epoch and no two
+  auditors can pair up for long. Reports count only in the epoch they were made in and only
+  since the service's last change into or out of DIFF or UNDETERMINED, a repeated report adds
+  nothing, and when an auditor loses a role every waiting report starts over. Every audit's evidence is on IPFS, so anyone can check what an
   auditor asked and what the seller answered.
 - **Nobody is waited for.** The contract takes any approved auditor's audit of any model,
   so the assignment can't block anything. A seller gets at most two opinions per model
@@ -115,9 +118,10 @@ recorded by the contract. Four things make that hold:
   and the next one, so a seller stays verified only while auditors keep finding it so, and
   a missed epoch is bridged by the previous verdict rather than by anyone's say-so.
 
-What is still trusted: the contract owner approves and revokes auditors and sets the
-report counts (one for SAME and UNDETERMINED, two for DIFF, and the floor for replacing a
-live DIFF). Those settings are public on-chain, and changing them is visible to everyone.
+What is still trusted: the contract owner grants and removes auditor roles, and sets the
+report counts (one for SAME and UNDETERMINED, two for DIFF, one SAME to replace a live DIFF),
+the bonus and the penalty. Those settings are public on-chain, and changing them is visible to
+everyone.
 
 ## Public evidence
 
@@ -131,93 +135,135 @@ its approval.
 ## What goes on-chain
 
 ```
-seller audit ──► evidence on IPFS ──► AntseedKbfAudits ◄── second auditor's audit (for a DIFF)
-                                            │ once enough auditors agree
-                                            ▼
-                               AntseedVerificationResults ──► buyers, points policy
+seller audit ──► evidence on IPFS ──► AntseedKbfAuditsV2 ◄── second auditor's audit (for a DIFF)
+                                         │            │
+                          live verdicts  │            │  credits
+                                         ▼            ▼
+      buyers, points ◄── AntseedVerificationRegistry  AntseedVerificationRewards ──► auditors
 ```
 
-Two contracts share the work:
+Four contracts share the work:
 
-- **`AntseedKbfAudits`** takes the auditors' KBF submissions, counts the reports for each
-  seller service and records a verdict once enough auditors agree (one for a SAME, two for
-  a DIFF). The owner approves and revokes auditors on it with `setAuditor`. It earns each
-  auditor credits per audited model: one by default, and the owner can set another default
-  or a per-model amount (`creditsPerAudit`, `setModelCreditsPerAudit`). It also decides how
-  long its verdicts count (`validityEpochs`, 2 by default, at most 4).
-- **`AntseedVerificationResults`** holds the recorded verdicts, whatever verification
-  method produced them, and pays verifiers from the verification emissions bucket. A
-  verification method is an *audit* contract the owner approves on it. KBF is the first
-  audit writing to it; each later method is its own contract next to `AntseedKbfAudits`,
-  with its own share of the bucket.
+| Contract | What it does |
+|---|---|
+| `AntseedAuditorRegistry` | Who may audit, in which role, and where each auditor's rewards go |
+| `AntseedVerificationRegistry` | Combines the verification methods into one multiplier for the seller's points and one for its buyers', and applies them |
+| `AntseedVerificationRewards` | Pays auditors from the verification share of ANTS emissions |
+| `AntseedKbfAuditsV2` | Takes the KBF audits, counts the reports and holds the verdicts |
 
-Auditor rewards come from KBF's share of the verification bucket. After an epoch ends, each
-auditor's share follows its credits, capped at 20% of KBF's share per auditor; the part above the
-cap goes to the emissions reserve in the same claim, as with the other ANTS reward contracts.
-Rewards are claimed one epoch at a time (`claimAuditorReward`), and budget nobody claims (for
-example in an epoch without credits) stays unminted. Rewards stay off until the owner turns
-them on. Auditors claim with `antseed verifier rewards --claim` and can publish a display name,
-icon and link with `antseed verifier profile`.
+A verification method is a *module*: its own contract, which holds its own verdicts. KBF is the
+first. The registry has 16 slots for modules, so a later method takes a free slot without
+replacing the others.
 
-These replace the single `AntseedKbfVerification` contract (migration M003) with the same
-KBF rules. On Base mainnet the current contracts are `AntseedVerificationResults`
-`0x139ab1722a62a23371f491220902c460E9fAeAb2` and `AntseedKbfAudits`
-`0x86B92DC48EF7c5a12de6e44409E83C8EF36657Ff` (release `003-verification-audits`), which the
-CLI and SDK default to. The points policy that reads them is `AntseedVerificationPointsPolicy`
-`0xD58393a752b3b7bdBea6231E0e24C11403e9f32f` (release `003-verification-policy`). They replaced the earlier `0xF2C8482aD2A348854698E93f41FE3cc32307687c`
-and `0xe57aB03423A3835571F7d68AC1E23CF8a2763343` pair, which they are not compatible with.
-The old contracts stay on-chain but are no longer read.
+:::note Not on Base mainnet yet
+The built-in configuration lists no Base mainnet addresses for these contracts yet. Until
+they replace the current ones there, buyers keep using the current contracts' results. The rates on
+this page are the defaults the new contracts are deployed with. See [Contract addresses](/docs/contracts#verification-contracts).
+:::
 
-`AntseedVerificationResults` keeps one result per seller service (one model offer of one
-seller):
+### Model audits
 
-- **The latest result wins**, whichever approved auditor submitted it. A new SAME replaces
-  an old DIFF and the other way round; an UNDETERMINED clears the earlier verdict.
-- **Results expire on their own.** Each verdict is recorded with the epoch it stops
-  counting in, chosen by the audit that recorded it. A KBF verdict counts for the epoch it
-  was given in and the next one (about two weeks; the KBF owner can set up to four), so
-  sellers must keep being checked. A seller that fixes its model recovers at the next audit,
-  but after a DIFF that audit is two epochs later: see the next point.
-- **For reputation, a DIFF only affects that one service.** A seller's other verified
-  models keep their reputation. Rewards work per seller instead: see
+`AntseedKbfAuditsV2` keeps one result per seller service (one model offer of one seller):
+
+- **Two checks.** A DIFF names the check that flagged the seller: the questions, the
+  [randomness check](/docs/verify/audits#randomness-check-flips), or both. The auditors' CLI only
+  records the randomness check for now, so it decides no verdict.
+- **Reports.** A SAME or UNDETERMINED needs one report. A DIFF needs two that flag the **same check**.
+  Only reports from the current epoch count.
+- **One vote per payout address.** Auditors that share a payout address count as one, and the
+  later report of any of them replaces the earlier one.
+- **Only a SAME replaces a DIFF.** While a DIFF counts, a SAME report replaces it
+  (`diffReplacementReports`, 1 by default, as in the first KBF contract). An UNDETERMINED never
+  clears it, whatever the count. The
+  auditors' CLI adds a hold the contract doesn't enforce: a seller isn't audited in the epoch
+  after its DIFF was recorded, so the DIFF stands through that epoch. See
+  [After a DIFF](/docs/verify/audits#after-a-diff).
+- **UNDETERMINED replaces a SAME.** The service then earns no bonus, and no penalty either.
+- **Results expire on their own.** A verdict counts for the epoch it was given in and the next
+  one, about two weeks (`validityEpochs`, 2 by default, at most 4), so sellers must keep being
+  checked.
+- **For reputation, a DIFF only affects that one service.** A seller's other services keep
+  their reputation. Rewards work per seller instead: see
   [How results affect rewards](#how-results-affect-rewards).
-- **Replacing a DIFF takes one auditor by default.** Within KBF, a SAME or UNDETERMINED
-  replaces a live DIFF once it has its own required reports (one each) and at least
-  `diffReplacementReports` of them. That floor is 1 by default (and on Base mainnet); the owner
-  can raise it, e.g. to 2 so one auditor alone cannot lift a DIFF. If the owner clears a wrong
-  result, reports made before the clear stop counting. The auditors' CLI adds a hold the
-  contract doesn't enforce: a seller isn't audited in the epoch after its DIFF was recorded,
-  so the DIFF stands through that epoch. See [After a DIFF](/docs/verify/audits#after-a-diff).
-- Auditors cannot audit sellers they own.
+- **No self-audits.** An audit skips sellers owned by the auditor's own address, by its payout
+  address, or by any other address with the same payout address in that epoch. So several keys of
+  one operator can't audit each other's sellers, and `antseed verifier run` doesn't pay for such an
+  audit.
+
+The owner can clear a wrong result. Reports made before the clear stop counting.
+
+### Epochs
+
+Every audit counts in the epoch it is made in. An epoch closes as soon as the next one starts:
+no module records anything about it after that, and KBF audits are only taken during the epoch
+itself.
+
+### Auditors and payouts
+
+The owner of `AntseedAuditorRegistry` grants and removes roles. A change applies at once. Rewards go
+to the auditor's own address unless the owner names another payout address with `setAuditorPayout`.
+Only the owner can, so a stolen auditor key can't redirect the rewards.
+
+Rewards follow the change from the next epoch. For an auditor that never held a role on the auditor
+registry, the payout applies at once, so the owner sets the payouts before granting the first roles.
+
+Auditors can publish a display name, icon and link on the auditor registry with `antseed verifier profile`.
+
+### Auditor rewards
+
+Auditors earn credits for their audits. Every verification method credits one shared pool per
+epoch, and `AntseedVerificationRewards` splits the whole verification budget of the epoch by those
+credits.
+
+- An audit earns one credit by default, when at least one seller in it has a staked pool. A
+  payout address is credited once per model and epoch. The owner can set another amount, for all
+  models or for one. A payout address collects at most 100 credits per epoch across all methods.
+- One payout address gets at most 20% of an epoch's budget. The part above goes to the
+  emissions reserve in the same claim.
+- By default an epoch is claimable as soon as it ends, so epoch 40 from the start of epoch 41,
+  and each epoch is claimed on its own. The owner can set a delay of up to 8 epochs, in which it
+  can take back credits for misconduct; until an epoch is claimable, the owner can do so.
+- Budget of an epoch in which nobody earned credits simply stays unminted.
+- Rewards stay off until the owner sets a first epoch for them, which can't be in the past.
+
+Auditors claim with `antseed verifier rewards --epochs <list> --claim` (see the [audits guide](/docs/verify/audits) for examples).
 
 ## How buyers use results
 
-Buyers read each seller service's recorded result from `AntseedVerificationResults`. A
-service with a live **DIFF** keeps 10% of its effective reputation, so automatic routing
-skips it under the default minimum trust score. Only a recorded DIFF counts: a DIFF from one auditor
-that is still waiting for the second changes nothing, and the service keeps its earlier
-result until then. SAME, UNDETERMINED, expired and missing results change nothing. The
-penalty lifts on its own when the DIFF expires or a later result replaces it (one auditor's
-SAME or UNDETERMINED under the default `diffReplacementReports` of 1). See [Routing](/docs/api/routing).
+Buyers read each seller service's live result from `AntseedKbfAuditsV2`. A service with a
+live **DIFF** keeps 10% of its effective reputation, so automatic routing skips it under the
+default minimum trust score. The seller's other services keep theirs. Only a recorded DIFF
+counts: a DIFF from one auditor that is still waiting for the second changes nothing, and the
+service keeps its earlier result until then. SAME, UNDETERMINED, expired and missing results
+don't change a service's reputation. The penalty lifts on its own when the DIFF expires or is
+replaced. See [Routing](/docs/api/routing).
+
+While the registry adjusts points (below), the seller's points multiplier also scales its whole
+[trust score](/docs/reputation).
 
 ## How results affect rewards
 
-Verdicts also change ANTS rewards, through `AntseedVerificationPointsPolicy`, a points
-policy registered on Base mainnet. Where reputation looks at one service at a time, the
-points policy looks at the whole seller agent: it counts the agent's live SAME and DIFF
-services and gives every settlement with that seller one multiplier, for the seller's
-points and the buyer's points alike.
+`AntseedVerificationRegistry` is also a points policy: it scales the points of every settlement
+with a seller, whichever model the request used. Its owner switches that on (`policyActive`).
+Until then it runs in shadow mode: points pass through unchanged, and `agentMultipliers(agentId)`
+already shows what would apply.
 
-- Each SAME service adds **2%**, up to +50% in total.
-- DIFF services cost **4% × (DIFF count)²**: −4% for one, −16% for two, −36% for three,
-  −64% for four, and all points from five on.
+Where a DIFF in reputation is about one service, the multiplier is about the whole seller. It
+counts the distinct models with a live SAME and the services with a live DIFF:
 
-So a seller with 6 SAME services and no DIFF earns 112% of its points, and one with 6 SAME
-and 1 DIFF earns 108%. As with reputation, only recorded, live verdicts count, and the
-effect follows the verdicts: it applies from the next settlement after a verdict is
-recorded and ends when the verdict expires or is replaced. Points already recorded do not
-change. See [Reward policies](/docs/reward-policies#verification-policy) for how this
-policy fits with the others.
+- Each distinct model with a live SAME adds **2%**, up to **+50%** in total. Several services of one seller that
+  sell the same model count once.
+- DIFF services cost **4% × (DIFF count)²** of the points after that bonus: −4% for one, −16%
+  for two, −36% for three, −64% for four, and all points from five on.
+- UNDETERMINED services count for neither.
+
+So a seller with a live SAME on 6 distinct models and no DIFF earns 112% of its points, and one
+with those 6 models and 1 DIFF service earns 96% of that, about 107.5%. If the owner lets KBF's slot revoke bonuses
+(`canRevokeBonuses`, off by default), a DIFF turns off every module's bonus instead, and that
+seller earns 96%. Its buyers' points get the same multiplier. A verdict applies from the next
+settlement after it is recorded and until it expires or is replaced. Points already recorded do
+not change. See [Reward policies](/docs/reward-policies#verification-policy) for how this policy
+fits with the others.
 
 ## Check a model yourself
 

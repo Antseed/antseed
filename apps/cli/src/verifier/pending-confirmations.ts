@@ -8,17 +8,36 @@ import {
   type VerifierVerdictName,
 } from '@antseed/node/payments'
 import { auditorRotationForModel } from './audit-assignment.js'
+import { isOwnAgent, type AgentOperator } from './own-agents.js'
 import { normalized } from './utils.js'
 import { mapConcurrently } from './audit-concurrency.js'
 import type { AuditCheckId } from './audit-checks.js'
 import { isFreshConfirmation } from './same-check.js'
 import type { TestTimingConfig } from './test-timing.js'
 
+/**
+ * One report as the confirmation helpers read it.
+ * - `auditor`: the key that sent it; `reporter`: the payout address it counts for, absent when that is the key itself.
+ *   The contract counts distinct payouts, so keys that share one are one voter (`voterOf`).
+ * - `checkFlags`: the check bits a DIFF names (KBF V2 `checks`), 0 on any other verdict; absent on reports without
+ *   per-check masks.
+ */
+export type ReportEvent = Omit<ServiceAuditedEvent, 'round' | 'reporter' | 'checks'> & {
+  round: number
+  reporter?: string
+  checkFlags?: number
+}
+
+/** Who a report counts for, checksummed: its payout address, or the key that sent it when it names none. */
+export function voterOf(event: Pick<ReportEvent, 'auditor' | 'reporter'>): string {
+  return getAddress(event.reporter ?? event.auditor)
+}
+
 /** The reads the confirmation helpers need from the KBF audits and results contracts. */
 export interface EpochReportReader {
   queryServiceAudits(
-    agentId: null, service: null, fromBlock?: number, toBlock?: number | 'latest',
-  ): Promise<ServiceAuditedEvent[]>
+    fromBlock?: number, toBlock?: number | 'latest',
+  ): Promise<ReportEvent[]>
   firstBlockAtOrAfter(timestamp: number, floor?: number): Promise<number>
 }
 
@@ -32,14 +51,22 @@ export interface EpochReport {
   serviceHash: string
   modelHash: string
   round: number
-  /** Checksummed auditor address to its latest verdict this epoch. */
+  /** Voter (`voterOf`) to its latest verdict this epoch. */
   byAuditor: Map<string, VerifierVerdict>
   /** Reports each verdict needed at its latest report (the contract raises SAME and UNDETERMINED while a DIFF is live). */
   required: Map<VerifierVerdict, number>
   /** Block of each verdict's first report in this round: a confirmer's turn counts from there. */
   firstReportBlock: Map<VerifierVerdict, number>
-  /** Checksummed auditor address to its latest SAME or DIFF this epoch, in any round. UNDETERMINED is no opinion. */
+  /** Voter to its latest SAME or DIFF this epoch, in any round. UNDETERMINED is no opinion. */
   opinions: Map<string, VerifierVerdict>
+  /** Voter to the keys that sent its opinions: a voter's opinion counts while one of them is not revoked. */
+  opinionAuditors?: Map<string, Set<string>>
+  /** True when the reports carry per-check masks (KBF V2); absent without masks. */
+  perCheck?: boolean
+  /** Voter to the check mask of its latest report in this round, when it is a DIFF. */
+  checkFlags?: Map<string, number>
+  /** Earliest block in this round where each check bit appeared. */
+  firstCheckBlock?: Map<number, number>
 }
 
 export interface VerdictTally {
@@ -48,7 +75,7 @@ export interface VerdictTally {
   required: number
 }
 
-const VERDICT_NAMES: Record<number, VerifierVerdictName> = {
+export const VERDICT_NAMES: Record<number, VerifierVerdictName> = {
   [VERIFIER_VERDICT.SAME]: 'SAME',
   [VERIFIER_VERDICT.DIFF]: 'DIFF',
   [VERIFIER_VERDICT.UNDETERMINED]: 'UNDETERMINED',
@@ -66,9 +93,9 @@ export async function loadEpochAuditEvents(input: {
   epochStartedAt: number
   /** Lower bound for the block search, e.g. the contract's deployment block. */
   deploymentBlock?: number
-}): Promise<ServiceAuditedEvent[]> {
+}): Promise<ReportEvent[]> {
   const fromBlock = await input.reader.firstBlockAtOrAfter(input.epochStartedAt, input.deploymentBlock ?? 0)
-  return input.reader.queryServiceAudits(null, null, fromBlock, 'latest')
+  return input.reader.queryServiceAudits(fromBlock, 'latest')
 }
 
 /** This epoch's reports, as `epochReports` replays them from `loadEpochAuditEvents`. */
@@ -85,7 +112,7 @@ export async function loadDisputedSellers(input: Parameters<typeof loadEpochAudi
   }
 }
 
-/** One auditor's latest report on a service and model this epoch, in whatever round it was made. */
+/** One voter's latest report on a service and model this epoch, in whatever round it was made. */
 export interface OwnReport {
   verdict: VerifierVerdict
   round: number
@@ -93,19 +120,27 @@ export interface OwnReport {
   logIndex: number
   /** The transaction it was sent in: the ledger finds the audit behind it by this. */
   transactionHash?: string
+  /** The check bits the report named (`ReportEvent.checkFlags`); absent on events without masks. */
+  flags?: number
 }
 
-/** `auditor`'s latest report this epoch on each service and model, in any report round, keyed by `reportKey`. */
-export function ownLatestReports(events: readonly ServiceAuditedEvent[], auditor: string): Map<string, OwnReport> {
+/**
+ * The latest report this epoch that counts for `auditor` (its payout address, `voterOf`) on each service and model, in
+ * any report round, keyed by `reportKey`. A report of another key with the same payout is its own.
+ */
+export function ownLatestReports(events: readonly ReportEvent[], auditor: string): Map<string, OwnReport> {
   const me = getAddress(auditor)
   const reports = new Map<string, OwnReport>()
   for (const event of events) {
-    if (getAddress(event.auditor) !== me) continue
+    if (voterOf(event) !== me) continue
     const key = reportKey(event.agentId, event.serviceHash, event.modelHash)
     const current = reports.get(key)
     if (current && (current.blockNumber > event.blockNumber
       || (current.blockNumber === event.blockNumber && current.logIndex > event.logIndex))) continue
-    reports.set(key, { verdict: event.verdict, round: event.round, blockNumber: event.blockNumber, logIndex: event.logIndex, transactionHash: event.transactionHash })
+    reports.set(key, {
+      verdict: event.verdict, round: event.round, blockNumber: event.blockNumber, logIndex: event.logIndex, transactionHash: event.transactionHash,
+      ...(event.checkFlags !== undefined ? { flags: event.checkFlags } : {}),
+    })
   }
   return reports
 }
@@ -115,24 +150,33 @@ export function reportKey(agentId: bigint, service: string, model: string): stri
 }
 
 /**
- * Replays `ServiceAudited` events, in block order, into each auditor's latest report per service and
- * model, keeping only each service's latest report round (what the contract still counts).
+ * Replays `ServiceAudited` events, in block order, into each voter's latest report per service and
+ * model, keeping only each service's latest report round (what the contract still counts). Reports sent by a key in
+ * `revoked` no longer count and are left out, but still tell the round.
  */
-export function epochReports(events: readonly ServiceAuditedEvent[]): Map<string, EpochReport> {
+export function epochReports(
+  events: readonly ReportEvent[],
+  options: { revoked?: ReadonlySet<string> } = {},
+): Map<string, EpochReport> {
+  const counts = (event: ReportEvent) => !options.revoked?.has(getAddress(event.auditor))
   const latestRound = new Map<string, number>()
   const opinions = new Map<string, Map<string, VerifierVerdict>>()
+  const opinionAuditors = new Map<string, Map<string, Set<string>>>()
   for (const event of events) {
     const service = serviceKey(event.agentId, event.serviceHash)
     latestRound.set(service, Math.max(latestRound.get(service) ?? 0, event.round))
-    if (event.verdict !== VERIFIER_VERDICT.SAME && event.verdict !== VERIFIER_VERDICT.DIFF) continue
+    if (!counts(event) || (event.verdict !== VERIFIER_VERDICT.SAME && event.verdict !== VERIFIER_VERDICT.DIFF)) continue
     const key = reportKey(event.agentId, event.serviceHash, event.modelHash)
     const byAuditor = opinions.get(key) ?? new Map<string, VerifierVerdict>()
-    byAuditor.set(getAddress(event.auditor), event.verdict)
+    byAuditor.set(voterOf(event), event.verdict)
     opinions.set(key, byAuditor)
+    const senders = opinionAuditors.get(key) ?? new Map<string, Set<string>>()
+    senders.set(voterOf(event), (senders.get(voterOf(event)) ?? new Set()).add(getAddress(event.auditor)))
+    opinionAuditors.set(key, senders)
   }
   const reports = new Map<string, EpochReport>()
   for (const event of events) {
-    if (event.round !== latestRound.get(serviceKey(event.agentId, event.serviceHash))) continue
+    if (!counts(event) || event.round !== latestRound.get(serviceKey(event.agentId, event.serviceHash))) continue
     const key = reportKey(event.agentId, event.serviceHash, event.modelHash)
     let report = reports.get(key)
     if (!report) {
@@ -145,23 +189,64 @@ export function epochReports(events: readonly ServiceAuditedEvent[]): Map<string
         required: new Map(),
         firstReportBlock: new Map(),
         opinions: opinions.get(key) ?? new Map(),
+        opinionAuditors: opinionAuditors.get(key) ?? new Map(),
       }
       reports.set(key, report)
     }
-    report.byAuditor.set(getAddress(event.auditor), event.verdict)
+    const voter = voterOf(event)
+    report.byAuditor.set(voter, event.verdict)
+    // A later report replaces the voter's earlier one on chain, its check bits included.
+    if (event.checkFlags !== undefined) {
+      report.perCheck = true
+      report.checkFlags ??= new Map()
+      report.firstCheckBlock ??= new Map()
+      if (event.checkFlags !== 0) {
+        report.checkFlags.set(voter, event.checkFlags)
+        recordFirstBitBlocks(report.firstCheckBlock, event.checkFlags, event.blockNumber)
+      } else {
+        report.checkFlags.delete(voter)
+      }
+      // A check whose last support was withdrawn waits anew once it is reported again.
+      for (const bit of report.firstCheckBlock.keys()) if (!checkCounts(report).has(bit)) report.firstCheckBlock.delete(bit)
+    }
     report.required.set(event.verdict, event.required)
     if (!report.firstReportBlock.has(event.verdict)) report.firstReportBlock.set(event.verdict, event.blockNumber)
   }
   return reports
 }
 
-/** Each verdict reported on the service this epoch: distinct auditors reporting it now, and reports it needs. */
+function recordFirstBitBlocks(byBit: Map<number, number>, flags: number, blockNumber: number): void {
+  for (const bit of bitsOf(flags)) if (!byBit.has(bit)) byBit.set(bit, blockNumber)
+}
+
+function bitsOf(flags: number): number[] {
+  return Array.from({ length: 16 }, (_, bit) => bit).filter((bit) => (flags & (1 << bit)) !== 0)
+}
+
+/** How many voters' DIFFs name each check bit. */
+function checkCounts(report: EpochReport): Map<number, number> {
+  const counts = new Map<number, number>()
+  for (const flags of report.checkFlags?.values() ?? []) {
+    for (const bit of bitsOf(flags)) counts.set(bit, (counts.get(bit) ?? 0) + 1)
+  }
+  return counts
+}
+
+/** Each verdict reported on the service this epoch: distinct voters reporting it now, and reports it needs. */
 export function verdictTallies(report: EpochReport): VerdictTally[] {
   const tallies: VerdictTally[] = []
   for (const [verdict, required] of report.required) {
     const name = VERDICT_NAMES[verdict]
     if (!name) continue
-    const reports = [...report.byAuditor.values()].filter((entry) => entry === verdict).length
+    let reports: number
+    if (report.perCheck && verdict === VERIFIER_VERDICT.DIFF) {
+      // The contract counts each check bit of a DIFF by itself against `required`.
+      const counts = [...checkCounts(report).values()]
+      const awaiting = counts.filter((count) => count < required)
+      reports = awaiting.length > 0 ? Math.max(...awaiting) : counts.length > 0 ? Math.max(...counts) : 0
+    } else {
+      reports = [...report.byAuditor.values()].filter((entry) => entry === verdict).length
+    }
     tallies.push({ verdict: name, reports, required })
   }
   return tallies.sort((left, right) => left.verdict.localeCompare(right.verdict))
@@ -169,6 +254,18 @@ export function verdictTallies(report: EpochReport): VerdictTally[] {
 
 function waitingTallies(report: EpochReport): VerdictTally[] {
   return verdictTallies(report).filter((tally) => tally.reports > 0 && tally.reports < tally.required)
+}
+
+/** The check bits of a DIFF with at least one voter and fewer than they need; 0 without per-check masks. */
+export function waitingCheckFlags(report: EpochReport): number {
+  const required = report.required.get(VERIFIER_VERDICT.DIFF) ?? 0
+  let waiting = 0
+  for (const [bit, count] of checkCounts(report)) if (count < required) waiting |= 1 << bit
+  return waiting
+}
+
+function isWaiting(report: EpochReport): boolean {
+  return waitingTallies(report).length > 0
 }
 
 /** Whether two auditors gave opposite opinions on this service and model this epoch, in any round. */
@@ -190,13 +287,23 @@ export function disputedSellers(reports: ReadonlyMap<string, EpochReport>): Set<
   return disputed
 }
 
-/** The block the report's waiting started in: the earliest first report of a verdict that still waits. */
+/** The block the report's waiting started in: the earliest first report of a verdict (for a DIFF, of a check) that still waits. */
 function waitingSinceBlock(report: EpochReport): number {
   const waiting = new Set(waitingTallies(report).map((tally) => tally.verdict))
-  const blocks = [...report.firstReportBlock]
-    .filter(([verdict]) => waiting.has(VERDICT_NAMES[verdict]!))
-    .map(([, block]) => block)
+  const blocks: number[] = []
+  for (const [verdict, block] of report.firstReportBlock) {
+    if (!waiting.has(VERDICT_NAMES[verdict]!)) continue
+    const ofChecks = verdict === VERIFIER_VERDICT.DIFF
+      ? bitsOf(waitingCheckFlags(report)).flatMap((bit) => report.firstCheckBlock?.get(bit) ?? [])
+      : []
+    blocks.push(...(ofChecks.length > 0 ? ofChecks : [block]))
+  }
   return Math.min(...blocks)
+}
+
+/** The agents whose operators `pendingConfirmations` needs. */
+export function waitingReportAgents(reports: ReadonlyMap<string, EpochReport>): bigint[] {
+  return [...new Set([...reports.values()].filter(isWaiting).map((report) => report.agentId))]
 }
 
 /** The blocks whose timestamps `pendingConfirmations` needs. */
@@ -204,7 +311,7 @@ export function waitingReportBlocks(reports: ReadonlyMap<string, EpochReport>): 
   const blocks = new Set<number>()
   for (const report of reports.values()) {
     // Disputed reports too: an opinion of a revoked auditor does not count, so one may not be disputed after all.
-    if (waitingTallies(report).length > 0) blocks.add(waitingSinceBlock(report))
+    if (isWaiting(report)) blocks.add(waitingSinceBlock(report))
   }
   return [...blocks]
 }
@@ -238,11 +345,13 @@ export interface PendingConfirmation {
   round: number
   /** Verdicts with at least one report and fewer than they need. */
   waiting: VerdictTally[]
-  /** Auditors that reported on this service and model this epoch. */
+  /** The check bits still waiting for another auditor (`waitingCheckFlags`); 0 without per-check masks. */
+  waitingChecks: number
+  /** Voters that reported on this service and model this epoch. */
   reporters: string[]
   /** Two auditors gave opposite opinions this epoch, so nobody else is asked. */
   disputed: boolean
-  /** The auditor whose turn it is; null when the report is disputed or every approved auditor has reported. */
+  /** The auditor whose turn it is; null when the report is disputed or every other approved auditor has reported or owns the seller. */
   confirmer: string | null
   /** True when `auditor` is to audit this seller now. */
   mine: boolean
@@ -252,6 +361,12 @@ export interface PendingConfirmation {
  * Reports waiting for a confirmation this epoch, for the models this CLI audits. `auditors` are the
  * auditors approved at the epoch's start, and `auditedModels` every audited model, as for the
  * round-robin assignment.
+ *
+ * With `payoutByAuditor` (each auditor's payout address at the epoch), an auditor whose payout already reported is never
+ * asked: the contract counts payouts, so its report would replace that one instead of confirming it. Auditors with one
+ * payout share one slot per cycle; if its first key misses a turn, later cycles rotate to its next active sibling key.
+ * With `agentOperators`, an auditor is never asked about its own operator's seller (`isOwnAgent`): the contract would
+ * leave its result out.
  */
 export function pendingConfirmations(input: {
   reports: ReadonlyMap<string, EpochReport>
@@ -264,6 +379,10 @@ export function pendingConfirmations(input: {
   now: number
   auditor: string
   auditors: readonly string[]
+  /** Checksummed auditor address to its payout address at the epoch; an auditor not in it is its own. */
+  payoutByAuditor?: ReadonlyMap<string, string>
+  /** Who runs the agents of the waiting reports (`waitingReportAgents`); an agent not in it is nobody's own. */
+  agentOperators?: ReadonlyMap<bigint, AgentOperator>
   auditedModels: readonly string[]
   /** Models whose reports are considered; default `auditedModels`. */
   models?: readonly string[]
@@ -271,6 +390,7 @@ export function pendingConfirmations(input: {
   timing?: TestTimingConfig | null
 }): PendingConfirmation[] {
   const me = getAddress(input.auditor)
+  const payoutOf = (auditor: string) => input.payoutByAuditor?.get(getAddress(auditor)) ?? getAddress(auditor)
   const modelsByHash = new Map((input.models ?? input.auditedModels).map((model) => [normalized(modelHash(model)), model]))
   const pending: PendingConfirmation[] = []
   const rotations = new Map<string, string[]>()
@@ -279,14 +399,17 @@ export function pendingConfirmations(input: {
     if (!model) continue
     const waiting = waitingTallies(report)
     if (waiting.length === 0) continue
+    const waitingChecks = waitingCheckFlags(report)
     const reporters = [...report.byAuditor.keys()]
     const reported = new Set([...reporters, ...report.opinions.keys()])
     // A revoked auditor's opinion does not count toward the two a seller gets: after a revocation the
     // waiting report gets one more confirmer, instead of every remaining auditor being asked in turn
     // for a result `submit` would then drop as a third opinion.
-    const counted = [...report.opinions].filter(([auditor]) => !input.revoked?.has(auditor)).map(([, verdict]) => verdict)
+    const counted = [...report.opinions].filter(([voter]) => !opinionRevoked(report, voter, input.revoked)).map(([, verdict]) => verdict)
     const disputed = new Set(counted).size > 1
-    const twoOpinions = counted.length >= 2
+    // A seller gets at most two opinions. The contract counts each check by itself, so two DIFFs that name different
+    // checks confirm neither: the next auditor is asked until one check has its reports.
+    const twoOpinions = counted.length >= 2 && waitingChecks === 0
     // The rotation depends only on the model and the epoch's inputs, so it is computed once per model.
     let rotation = rotations.get(model)
     if (rotation === undefined) {
@@ -296,7 +419,10 @@ export function pendingConfirmations(input: {
       rotations.set(model, rotation)
     }
     const confirmer = disputed || twoOpinions ? null : confirmerOnTurn(
-      rotation.filter((auditor) => !reported.has(auditor) && !input.revoked?.has(auditor)),
+      keysByPayout(rotation.filter((auditor) => (
+        !reported.has(payoutOf(auditor)) && !input.revoked?.has(auditor)
+        && !isOwnAgent(input.agentOperators?.get(report.agentId), auditor, payoutOf(auditor))
+      )), payoutOf),
       input.blockTimestamps?.get(waitingSinceBlock(report)),
       input.now,
       input.timing?.confirmationWindowSeconds ?? CONFIRMATION_WINDOW_SECONDS,
@@ -308,6 +434,7 @@ export function pendingConfirmations(input: {
       serviceHash: report.serviceHash,
       round: report.round,
       waiting,
+      waitingChecks,
       reporters,
       disputed,
       confirmer,
@@ -321,25 +448,54 @@ export function pendingConfirmations(input: {
   ))
 }
 
-/** Whose turn it is, counted from the first report in chain time; the turns start over after the last candidate. */
-function confirmerOnTurn(candidates: readonly string[], reportedAt: number | undefined, now: number, windowSeconds: number): string | null {
-  if (candidates.length === 0) return null
+/** Whether every key that sent `voter`'s opinions is revoked. Without the keys (`opinionAuditors`) the voter is its own key. */
+function opinionRevoked(report: EpochReport, voter: string, revoked: ReadonlySet<string> | undefined): boolean {
+  if (!revoked || revoked.size === 0) return false
+  const senders = report.opinionAuditors?.get(voter)
+  return senders ? [...senders].every((auditor) => revoked.has(auditor)) : revoked.has(voter)
+}
+
+/**
+ * Groups eligible `auditors` by payout address in rotation order: each operator gets one slot per cycle,
+ * and if its first key misses a turn, the next cycle rotates to its next active sibling key.
+ */
+function keysByPayout(auditors: readonly string[], payoutOf: (auditor: string) => string): string[][] {
+  const groups = new Map<string, string[]>()
+  for (const auditor of auditors) {
+    const payout = payoutOf(auditor)
+    const list = groups.get(payout)
+    if (list) list.push(auditor)
+    else groups.set(payout, [auditor])
+  }
+  return [...groups.values()]
+}
+
+/** Whose turn it is, counted from the first report in chain time; later cycles advance to sibling keys of each payout. */
+function confirmerOnTurn(groups: readonly (readonly string[])[], reportedAt: number | undefined, now: number, windowSeconds: number): string | null {
+  if (groups.length === 0) return null
   const elapsed = reportedAt === undefined ? 0 : Math.max(0, now - reportedAt)
-  return candidates[Math.floor(elapsed / windowSeconds) % candidates.length]!
+  const turn = Math.floor(elapsed / windowSeconds)
+  const keys = groups[turn % groups.length]!
+  const cycle = Math.floor(turn / groups.length)
+  return keys[cycle % keys.length]!
 }
 
 /** The on-chain reads `dropSettledConfirmations` needs. */
 export interface SettledConfirmationReader {
   reportRound(agentId: bigint, serviceHash: string): Promise<number>
-  serviceStatusByHash(agentId: bigint, serviceHash: string): Promise<{ verdict: VerifierVerdict; epoch: bigint }>
+  /** `flags`: the check bits recorded with a DIFF; `modelHash`: the model it was recorded under. */
+  serviceStatusByHash(agentId: bigint, serviceHash: string): Promise<{
+    verdict: VerifierVerdict; epoch: bigint; flags?: number; modelHash?: string
+  }>
 }
 
 /**
  * Drops waiting reports there is nothing left to confirm for, read from the contract:
  * - the service's report round moved past them (a DIFF was given or cleared, or an auditor was
  *   revoked, after they were made), so the contract no longer counts them;
- * - every waiting verdict is already the service's verdict recorded this epoch, e.g. an auditor
- *   resubmitting its DIFF after another auditor confirmed it.
+ * - every waiting verdict is already the service's verdict recorded this epoch for the model, e.g. an auditor
+ *   resubmitting its DIFF after another auditor confirmed it, with every waiting check bit among the recorded ones
+ *   (each bit is confirmed by itself, and a newly confirmed one merges into the recorded DIFF).
  * Only the entries this auditor would act on are read.
  */
 export async function dropSettledConfirmations(
@@ -355,7 +511,10 @@ export async function dropSettledConfirmations(
     ])
     if (round > entry.round) return null
     const recorded = VERDICT_NAMES[status.verdict]
-    if (status.epoch === epoch && entry.waiting.every((tally) => tally.verdict === recorded)) return null
+    const sameModel = status.modelHash === undefined || normalized(status.modelHash) === normalized(entry.modelHash)
+    if (status.epoch === epoch && sameModel
+      && (entry.waitingChecks & ~(status.flags ?? 0)) === 0
+      && entry.waiting.every((tally) => tally.verdict === recorded)) return null
     return entry
   })
   return checked.filter((entry): entry is PendingConfirmation => entry !== null)
@@ -450,8 +609,8 @@ export function describeTallies(tallies: readonly VerdictTally[]): string {
 }
 
 /**
- * After a submission: for each of `auditor`'s results under `modelHash` this epoch, how many
- * auditors report its verdict and how many it needs.
+ * After a submission: for each result under `modelHash` this epoch that counts for `auditor` (its payout address,
+ * `voterOf`), how many voters report its verdict and how many it needs.
  */
 export function ownResultTallies(input: {
   reports: ReadonlyMap<string, EpochReport>

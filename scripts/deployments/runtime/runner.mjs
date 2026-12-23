@@ -50,7 +50,7 @@ export async function executePhases(migration, options, overrides, context) {
   const announcement = phase.announce?.(observation, options.mode);
   if (announcement) console.log(announcement);
 
-  await phase.preflight?.(context, observation);
+  await phase.preflight?.(context, observation, options.mode);
 
   // Signers are resolved to addresses here and only ever reach the Solidity
   // scripts as addresses; Foundry pairs them with the wallets in `forgeArgs`.

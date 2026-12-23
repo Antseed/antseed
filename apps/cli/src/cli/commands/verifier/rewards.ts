@@ -3,9 +3,11 @@ import chalk from 'chalk'
 import Table from 'cli-table3'
 import type { Command } from 'commander'
 import { formatUnits, getAddress } from 'ethers'
-import { VERIFICATION_REWARDS_OFF } from '@antseed/node/payments'
 import { loadConfig } from '../../../config/loader.js'
-import { createVerifierClient } from '../../payment-utils.js'
+import { requireVerificationSuite } from '../../payment-utils.js'
+import type { AntseedConfig } from '../../../config/types.js'
+import type { VerificationV2Suite } from '@antseed/node/payments'
+import { auditorRewards, claimAuditorRewards, isClaimableRewardRow } from '../../../verifier/publish/rewards.js'
 import { resolveAuditorAddress, resolveAuditorSigner } from './auditor-identity.js'
 import { getGlobalOptions } from '../types.js'
 
@@ -14,7 +16,9 @@ interface RewardsOptions {
   claim?: boolean
   yes?: boolean
   auditor?: string
+  recipient?: string
   rpcUrl?: string
+  keystore?: string
 }
 
 /** Emission rewards are ANTS, an 18-decimal ERC-20. */
@@ -41,80 +45,22 @@ export function parseEpochList(value: string): bigint[] {
 export function registerVerifierRewardsCommand(verifierCmd: Command): void {
   verifierCmd
     .command('rewards')
-    .description('Show KBF auditor rewards (paid in proportion to audit credits) and optionally claim them from the verification results contract')
+    .description('Show auditor rewards (paid in proportion to audit credits, to the auditor\'s payout address) and optionally claim them from the verification rewards contract')
     .requiredOption('--epochs <list>', 'comma-separated epochs or ranges, e.g. 12,14-16')
     .option('--claim', 'claim the pending rewards for the listed epochs')
     .option('--yes', 'claim without an interactive confirmation prompt')
     .option('--auditor <address>', 'show rewards for this auditor address instead of verifier.auditor (read-only)')
+    .option('--recipient <address>', 'show or claim rewards directly for this payout address (e.g. after an auditor registry swap)')
     .option('--rpc-url <url>', 'Base JSON-RPC URL override')
+    .option('--keystore <path>', 'sign with this encrypted JSON keystore')
     .action(async (options: RewardsOptions, command: Command) => {
       const globalOptions = getGlobalOptions(command)
       const config = await loadConfig(globalOptions.config)
       const epochs = parseEpochList(options.epochs)
-      const verifierClient = createVerifierClient(config, options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {})
-      if (options.claim && options.auditor) throw new Error('--claim signs as your own auditor; drop --auditor')
-      const signer = options.claim
-        ? await resolveAuditorSigner({ config: config.verifier, dataDir: globalOptions.dataDir })
-        : null
-      const auditor = signer?.address ?? (await resolveAuditorAddress({
-        config: config.verifier, dataDir: globalOptions.dataDir, flag: options.auditor,
-      })).address
-
-      const resultsAddress = await verifierClient.resultsAddress()
-      const kbf = getAddress(verifierClient.contractAddress)
-      const settings = await verifierClient.rewardSettings()
-      const pending = await Promise.all(epochs.map(async (epoch) => {
-        const [amount, credits] = await Promise.all([
-          verifierClient.pendingAuditorReward(auditor, epoch),
-          verifierClient.auditCredits(auditor, epoch),
-        ])
-        return { epoch, amount, credits }
-      }))
-      const table = new Table({ head: ['Epoch', 'Credits', 'Share of credits', 'Pending ANTS'] })
-      for (const entry of pending) {
-        table.push([
-          entry.epoch.toString(),
-          `${entry.credits.auditor} / ${entry.credits.total}`,
-          formatShare(entry.credits.auditor, entry.credits.total),
-          formatUnits(entry.amount, ANTS_DECIMALS),
-        ])
-      }
-      const total = pending.reduce((sum, entry) => sum + entry.amount, 0n)
-      console.log(table.toString())
-      console.log(`Auditor: ${auditor}`)
-      console.log(`Audit: KBF audits ${kbf}`)
-      console.log(`Verification results: ${resultsAddress}`)
-      console.log(`Total pending: ${formatUnits(total, ANTS_DECIMALS)} ANTS`)
-      console.log(describeRewardSettings(settings))
-      if (!options.claim) return
-
-      const claimable = pending.filter((entry) => entry.amount > 0n).map((entry) => entry.epoch)
-      if (claimable.length === 0) {
-        console.log(chalk.dim('Nothing to claim.'))
-        return
-      }
-      if (!options.yes) await confirmClaim(claimable.length, formatUnits(total, ANTS_DECIMALS))
-      // The results contract claims one epoch per transaction.
-      const transactionHashes = await verifierClient.claimAuditorRewards(signer!.wallet, claimable)
-      console.log(chalk.green(
-        `Claimed KBF auditor rewards for epoch(s) ${claimable.join(', ')} from ${resultsAddress} `
-        + `(audit ${kbf}) (${transactionHashes.join(', ')})`,
-      ))
+      const suite = requireVerificationSuite(config, options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {})
+      await suite.assertRewardsWiring()
+      await showRewards({ suite, config, dataDir: globalOptions.dataDir, epochs, options })
     })
-}
-
-/** One line on KBF's reward settings: whether audits earn credits yet, its share, and the per-auditor cap. */
-export function describeRewardSettings(settings: { rewardsStartEpoch: bigint; shareBps: number; maxAuditorShareBps: number }): string {
-  const start = settings.rewardsStartEpoch === VERIFICATION_REWARDS_OFF
-    ? 'KBF rewards are off: audits earn no credits yet'
-    : `audits earn credits from epoch ${settings.rewardsStartEpoch}`
-  return `Rewards: ${start}; KBF share ${settings.shareBps / 100}% of the verification bucket (latest setting), `
-    + `at most ${settings.maxAuditorShareBps / 100}% of it per auditor and epoch; anything above goes to the emissions reserve.`
-}
-
-function formatShare(part: bigint, total: bigint): string {
-  if (total === 0n) return '-'
-  return `${(Number((part * 10_000n) / total) / 100).toFixed(2)}%`
 }
 
 async function confirmClaim(epochCount: number, total: string): Promise<void> {
@@ -127,5 +73,41 @@ async function confirmClaim(epochCount: number, total: string): Promise<void> {
     if (!['y', 'yes'].includes(answer.trim().toLowerCase())) throw new Error('claim cancelled')
   } finally {
     prompt.close()
+  }
+}
+
+/** Verification credits per epoch from the shared pool, paid to the payout address. */
+export async function showRewards(input: { suite: VerificationV2Suite; config: AntseedConfig; dataDir: string; epochs: bigint[]; options: RewardsOptions }): Promise<void> {
+  const { suite, options } = input
+  if (options.claim && options.auditor) throw new Error('--claim signs as your own auditor; drop --auditor')
+  const fixedRecipient = options.recipient ? getAddress(options.recipient) : undefined
+  const signer = options.claim ? await resolveAuditorSigner({
+    config: input.config.verifier, dataDir: input.dataDir, ...(options.keystore ? { keystoreFlag: options.keystore } : {}),
+  }) : null
+  const auditor = signer?.address ?? (
+    fixedRecipient && !options.auditor
+      ? null
+      : (await resolveAuditorAddress({ config: input.config.verifier, dataDir: input.dataDir, flag: options.auditor })).address
+  )
+  const rows = await auditorRewards({
+    suite, auditor: auditor ?? fixedRecipient!, epochs: input.epochs,
+    ...(fixedRecipient ? { recipient: fixedRecipient } : {}),
+  })
+  const table = new Table({ head: ['Epoch', 'Credits', 'Pending ANTS', 'Claimable', 'Claimed', 'Paid to'] })
+  for (const row of rows) {
+    table.push([row.epoch.toString(), `${row.credits} / ${row.totalCredits}`, formatUnits(row.reward, ANTS_DECIMALS),
+      row.claimable ? 'yes' : 'no', row.claimed ? 'yes' : 'no', row.recipient])
+  }
+  console.log(table.toString())
+  if (auditor) console.log(`Auditor: ${auditor}`)
+  else if (fixedRecipient) console.log(`Recipient: ${fixedRecipient}`)
+  console.log(`Verification rewards: ${getAddress(suite.addresses.verificationRewards)}`)
+  if (options.claim) {
+    const due = rows.filter(isClaimableRewardRow)
+    if (due.length > 0 && !options.yes) await confirmClaim(due.length, formatUnits(due.reduce((sum, row) => sum + row.reward, 0n), ANTS_DECIMALS))
+    for (const result of await claimAuditorRewards({ suite, signer: signer!.wallet, rows })) {
+      console.log(result.status === 'sent' ? chalk.green(`${result.reason} (${result.transactionHash})`) : chalk.dim(result.reason))
+      if (result.status === 'refused') process.exitCode = 1
+    }
   }
 }

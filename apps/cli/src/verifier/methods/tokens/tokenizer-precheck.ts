@@ -863,6 +863,9 @@ async function askSeller(
       delete request.cache
     },
     inspect: (request) => {
+      if (!signedRequestMatches(request, content)) {
+        return 'the request the seller signed is not the call\'s request'
+      }
       const usage = signedUsage(request)
       request.signedInputTokens = usage.inputTokens
       request.cachedInput = usage.cachedInput
@@ -1020,10 +1023,9 @@ export function validateTokenizerPrecheck(record: TokenizerPrecheckV1, auditedPe
     if (round.seller.length > rule.sellerAsks) throw new Error(`${where}: the seller was asked more often than the rule allows`)
     for (const ask of round.seller) {
       for (const [request, content] of askedTexts(ask, round)) {
-        // The signed response read once, for both checks.
-        const usage = signedUsage(request)
-        if (!signedAsStored(request, usage)) throw new Error(`${where}: the seller's input tokens are not the ones in its signed responses`)
-        if (!signedFor(request, content, usage)) throw new Error(`${where}: the seller's signed request is not the round's text`)
+        const problem = checkSignedInput(request, content)
+        if (problem === 'usage') throw new Error(`${where}: the seller's input tokens are not the ones in its signed responses`)
+        if (problem === 'mismatch') throw new Error(`${where}: the seller's signed request is not the round's text`)
       }
       if (sellerDelta(ask.base, ask.probed) !== ask.delta) throw new Error(`${where}: the seller's difference does not follow from its signed responses`)
     }
@@ -1081,15 +1083,29 @@ function askedTexts(ask: Pick<TokenizerSellerAskV1, 'base' | 'probed'>, probe: T
   return [[ask.base, probe.a], ...(ask.probed ? [[ask.probed, probe.a + probe.b] as [TokenizerSellerRequestV1, string]] : [])]
 }
 
-/**
- * Whether a request whose signed response gives a count or a cache was sent `content`, read from the request bytes the
- * seller signed with that response: so a count is the one the seller signed for the text the record compares, never one
- * it signed for another prompt. A request whose signed response gives neither measures nothing.
- */
-function signedFor(request: TokenizerSellerRequestV1, content: string, usage: ReturnType<typeof signedUsage>): boolean {
-  if (usage.inputTokens === null && !usage.cachedInput) return true
+const EMPTY_SIGNED_USAGE: ReturnType<typeof signedUsage> = { inputTokens: null, cachedInput: false, cache: {} }
+
+/** Whether a request's verified signed bytes carry only `content` (`requestAsksOnly`). */
+function signedRequestMatches(request: TokenizerSellerRequestV1, content: string): boolean {
   const exchange = signedExchange(request)
   return exchange !== null && requestAsksOnly(exchange.requestBody, content)
+}
+
+/**
+ * Checks a stored request against its verified signed exchange for `content`: returns `'mismatch'` when stored
+ * usage was taken from a signed request that does not match `content`, `'usage'` when the stored count/cache does not
+ * match the signed response, or `null` when it holds. A verified exchange whose signed request does not match `content`
+ * (for example, an encrypted or rewritten request) carries no usable count and is valid only when stored unmeasured.
+ */
+function checkSignedInput(request: TokenizerSellerRequestV1, content: string): 'usage' | 'mismatch' | null {
+  const matches = signedRequestMatches(request, content)
+  const usage = matches ? signedUsage(request) : EMPTY_SIGNED_USAGE
+  if (signedAsStored(request, usage)) return null
+  const hasVerifiedPreimages = request.responseAuth?.status === 'verified' && request.responseAuth.signedPreimages != null
+  if (!matches && hasVerifiedPreimages && (request.signedInputTokens !== null || request.cachedInput || request.cache !== undefined)) {
+    return 'mismatch'
+  }
+  return 'usage'
 }
 
 /** Whether a stored request's count and cache flag are the ones its kept signed response gives. */
@@ -1129,9 +1145,9 @@ function validateTokenizerBackers(
     if (!ask?.probed) throw new Error(`${where} has no signed pair`)
     if (cacheBlocks(ask, rule)) throw new Error(`${where}: its response reports cached input`)
     for (const [request, content] of askedTexts(ask, probe)) {
-      const usage = signedUsage(request)
-      if (!signedAsStored(request, usage)) throw new Error(`${where}: its input tokens are not the ones in its signed responses`)
-      if (!signedFor(request, content, usage)) throw new Error(`${where}: its signed request is not the first round's text`)
+      const problem = checkSignedInput(request, content)
+      if (problem === 'usage') throw new Error(`${where}: its input tokens are not the ones in its signed responses`)
+      if (problem === 'mismatch') throw new Error(`${where}: its signed request is not the first round's text`)
       const signer = request.responseAuth?.record?.sellerPeerId
       if (typeof signer !== 'string' || peerKey(signer) !== peerKey(backer.peerId)) throw new Error(`${where}: its responses are not signed by it`)
       for (const id of request.requestIds) {

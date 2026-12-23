@@ -9,10 +9,11 @@ import { getGlobalOptions } from '../types.js'
 import pkg from '../../../../package.json' with { type: 'json' }
 import { watchForUpdates } from '../../../update/watch.js'
 import { loadConfig } from '../../../config/loader.js'
+import { resolveBuyerChainConfig, verificationAddresses } from '../network/chain-config-helper.js'
 import { buildBuyerBootstrapNodes } from '../../../config/buyer-network.js'
 import { networkNodeOptions } from '../../../config/network.js'
 import { DEFAULT_BUYER_MAX_VIDEO_DOWNLOAD_BYTES, DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS } from '../../../config/defaults.js'
-import { AntseedNode, DepositRelayClient, DepositsClient, getInstance, peerRelaysSweeps, resolveChainConfig } from '@antseed/node'
+import { AntseedNode, DepositRelayClient, DepositsClient, getInstance, peerRelaysSweeps } from '@antseed/node'
 import type { Identity, NodePaymentsConfig } from '@antseed/node'
 import { setupShutdownHandler } from '../../shutdown.js'
 import { walletPassphraseForStart } from '../../wallet-passphrase.js'
@@ -317,17 +318,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
       let paymentsConfig: NodePaymentsConfig | undefined
       const settlementEnv = parseOptionalBoolEnv(process.env['ANTSEED_ENABLE_SETTLEMENT'])
       const cryptoOverrides = config.payments?.crypto
-      const chainConfig = resolveChainConfig({
-        chainId: cryptoOverrides?.chainId,
-        rpcUrl: resolveBaseRpcUrlOverride() ?? cryptoOverrides?.rpcUrl,
-        depositsContractAddress: cryptoOverrides?.depositsContractAddress,
-        channelsContractAddress: cryptoOverrides?.channelsContractAddress,
-        freeUsageContractAddress: cryptoOverrides?.freeUsageContractAddress,
-        usdcContractAddress: cryptoOverrides?.usdcContractAddress,
-        verificationContractAddress: cryptoOverrides?.verificationContractAddress,
-        verificationResultsAddress: cryptoOverrides?.verificationResultsAddress,
-        verificationPointsPolicyAddress: cryptoOverrides?.verificationPointsPolicyAddress,
-      })
+      const chainConfig = resolveBuyerChainConfig(cryptoOverrides, resolveBaseRpcUrlOverride())
       const settlementEnabled = settlementEnv ?? true
 
       // Advisory only: a transient RPC failure at launch must not disable
@@ -365,12 +356,9 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
           ...(chainConfig.sellerPoolsAddress ? { sellerPoolsAddress: chainConfig.sellerPoolsAddress } : {}),
           ...(chainConfig.usageAccountingAddress ? { usageAccountingAddress: chainConfig.usageAccountingAddress } : {}),
           ...(chainConfig.washTradingRegistryAddress ? { washTradingRegistryAddress: chainConfig.washTradingRegistryAddress } : {}),
-          // Live DIFF verdicts on AntseedVerificationResults (found through the
-          // KBF audits contract) cut a service's effective reputation to 10%.
-          ...(chainConfig.verificationContractAddress ? { verificationContractAddress: chainConfig.verificationContractAddress } : {}),
-          ...(chainConfig.verificationResultsAddress ? { verificationResultsAddress: chainConfig.verificationResultsAddress } : {}),
-          // The seller's verification points multiplier, when below 100%, cuts its trust score.
-          ...(chainConfig.verificationPointsPolicyAddress ? { verificationPointsPolicyAddress: chainConfig.verificationPointsPolicyAddress } : {}),
+          ...(chainConfig.pointsPolicyRegistryAddress ? { pointsPolicyRegistryAddress: chainConfig.pointsPolicyRegistryAddress } : {}),
+          // Live model DIFFs cut a service's reputation, and the registry's multiplier the seller's trust score.
+          ...verificationAddresses(chainConfig, (message) => console.warn(chalk.yellow(message))),
           chainId: chainConfig.evmChainId,
           defaultDepositAmountUSDC: cryptoOverrides?.defaultLockAmountUSDC
             ? String(Math.round(parseFloat(cryptoOverrides.defaultLockAmountUSDC) * 1_000_000))

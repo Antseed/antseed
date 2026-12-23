@@ -741,11 +741,15 @@ function previewTrust(modelTrust: { trust: number | null; raw: number | null; cu
 /** A persisted `onChainVerificationStatus`, validated; null when absent or malformed. */
 function parseVerificationStatus(value: unknown): PeerInfo['onChainVerificationStatus'] | null {
   if (!value || typeof value !== 'object') return null
-  const { sameCount, diffCount, pointsMultiplierBps } = value as Record<string, unknown>
+  // Releases before V2 stored the V1 policy's one multiplier, for the seller and its buyers alike.
+  const { pointsMultiplierBps: v1Bps } = value as Record<string, unknown>
+  const { sameCount, diffCount, sellerMultiplierBps, buyerMultiplierBps, anyFault, policyActive } = (typeof v1Bps === 'number'
+    ? { ...value, sellerMultiplierBps: v1Bps, buyerMultiplierBps: v1Bps, anyFault: false, policyActive: true }
+    : value) as Record<string, unknown>
   const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
-  if (!count(sameCount) || !count(diffCount)) return null
-  if (pointsMultiplierBps !== null && !count(pointsMultiplierBps)) return null
-  return { sameCount, diffCount, pointsMultiplierBps: pointsMultiplierBps as number | null }
+  if (!count(sameCount) || !count(diffCount) || !count(sellerMultiplierBps) || !count(buyerMultiplierBps)) return null
+  if (typeof anyFault !== 'boolean' || typeof policyActive !== 'boolean') return null
+  return { sameCount, diffCount, sellerMultiplierBps, buyerMultiplierBps, anyFault, policyActive }
 }
 
 function trustPenalty(candidate: {
@@ -1356,6 +1360,9 @@ export function parsePersistedPeers(
     }
     const status = parseVerificationStatus(entry.onChainVerificationStatus)
     if (status) peer.onChainVerificationStatus = status
+    if (typeof entry.onChainVerificationAgentFetchedAt === 'number' && Number.isFinite(entry.onChainVerificationAgentFetchedAt)) {
+      peer.onChainVerificationAgentFetchedAt = entry.onChainVerificationAgentFetchedAt
+    }
     if (typeof entry.onChainVerificationFetchedAt === 'number' && Number.isFinite(entry.onChainVerificationFetchedAt)) {
       peer.onChainVerificationFetchedAt = entry.onChainVerificationFetchedAt
     }
@@ -3215,12 +3222,27 @@ export class BuyerProxy {
     const prevById = new Map(this._cachedPeers.map((p) => [p.peerId, p]))
     const now = Date.now()
 
+    const batchPolicyInactive = incoming.some((peer) => peer.onChainVerificationPolicyInactive === true)
+    const clearAgentVerification = (target: PeerInfo): void => {
+      delete target.onChainVerificationStatus
+      delete target.onChainVerificationAgentFetchedAt
+      const trust = computeTrustScore(target, now)
+      if (trust) {
+        target.trust = trust
+        target.onChainReputationScore = trust.score
+      }
+    }
     // For peers re-observed in this scan, preserve `lastReachedAt` from the
     // previous cache entry — the DHT announcement doesn't carry that field,
     // and losing it on each refresh would defeat the carry-forward tracking.
     const merged: PeerInfo[] = incoming.map((peer) => {
       const prev = prevById.get(peer.peerId)
-      if (!prev) return peer
+      if (!prev) {
+        if (!peer.onChainVerificationPolicyInactive) return peer
+        const cleaned = { ...peer }
+        delete cleaned.onChainVerificationPolicyInactive
+        return cleaned
+      }
       const metadata = peer.metadata || prev.metadata
         ? { ...(prev.metadata ?? {}), ...(peer.metadata ?? {}) } as PeerMetadata
         : undefined
@@ -3235,6 +3257,13 @@ export class BuyerProxy {
       for (const field of PEER_CATALOG_FIELDS) {
         if (peer[field] === undefined) delete mergedPeer[field]
       }
+      const clearVerificationStatus = batchPolicyInactive
+        || peer.onChainVerificationPolicyInactive === true
+        || (peer.onChainVerificationFetchedAt !== undefined && peer.onChainVerificationStatus === undefined)
+      if (clearVerificationStatus && (!peer.onChainVerificationStatus || mergedPeer.onChainVerificationStatus?.policyActive)) {
+        clearAgentVerification(mergedPeer)
+      }
+      delete mergedPeer.onChainVerificationPolicyInactive
       // Fresh observations are authoritative for discoveryAddress so a retired fallback endpoint is cleared.
       if (peer.discoveryAddress === undefined) delete mergedPeer.discoveryAddress
       if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) {
@@ -3252,7 +3281,12 @@ export class BuyerProxy {
       if (incomingById.has(prev.peerId)) continue
       const freshnessAnchor = Math.max(prev.lastSeen, prev.lastReachedAt ?? 0)
       if (freshnessAnchor > 0 && now - freshnessAnchor < CARRY_FORWARD_TTL_MS) {
-        merged.push({ ...prev })
+        const carried = { ...prev }
+        if (batchPolicyInactive && carried.onChainVerificationStatus?.policyActive) {
+          clearAgentVerification(carried)
+        }
+        delete carried.onChainVerificationPolicyInactive
+        merged.push(carried)
       }
     }
 
@@ -3328,11 +3362,12 @@ export class BuyerProxy {
         onChainSybilRisk: p.onChainSybilRisk ?? null,
         onChainSybilFlags: p.onChainSybilFlags ?? null,
         onChainStatsFetchedAt: p.onChainStatsFetchedAt ?? null,
-        // Services with a live DIFF verdict on AntseedVerificationResults; their
+        // Services with a live DIFF verdict on AntseedKbfAuditsV2; their
         // effective reputation keeps 10%.
         onChainDiffServices: p.onChainDiffServices ?? null,
         onChainSameServices: p.onChainSameServices ?? null,
         onChainVerificationStatus: p.onChainVerificationStatus ?? null,
+        onChainVerificationAgentFetchedAt: p.onChainVerificationAgentFetchedAt ?? null,
         onChainVerificationFetchedAt: p.onChainVerificationFetchedAt ?? null,
         // Persisted so cold-started buyers can still resolve the facade address
         // for channelId derivation. See parsePersistedPeers for the round-trip.
@@ -3825,6 +3860,7 @@ export class BuyerProxy {
         onChainDiffServices: p.onChainDiffServices ?? null,
         onChainSameServices: p.onChainSameServices ?? null,
         onChainVerificationStatus: p.onChainVerificationStatus ?? null,
+        onChainVerificationAgentFetchedAt: p.onChainVerificationAgentFetchedAt ?? null,
         onChainVerificationFetchedAt: p.onChainVerificationFetchedAt ?? null,
         maxConcurrency: p.maxConcurrency ?? null,
         currentLoad: p.currentLoad ?? null,

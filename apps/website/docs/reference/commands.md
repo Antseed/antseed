@@ -384,9 +384,11 @@ Run KBF audits of sellers' model claims (one of the first of many [verification 
 | `antseed verifier status` | Progress of the latest run | `--json` |
 | `antseed verifier logs` | List this auditor's automatic daily logs (kept 14 days), or pack them, with secrets removed, into one `.log.gz` file to share | `--bundle`, `--days <n>` (7, newest daily logs to bundle), `--out <path>` |
 | `antseed verifier overview` | Write the seller × model overview page of an epoch from all its runs, with the reason for every inconclusive or skipped result | `--epoch <n>`, `--run <ids...>` |
-| `antseed verifier submit` | Publish evidence and submit one audit per model for the whole current epoch (approved auditors); only results not already on-chain are sent, and a model with nothing new is skipped | `--run-id <id>` (one run only), `--dry-run`, `--no-publish-ipfs`, `--publish-only`, `--auditor <address>`, `--keystore <path>`, `--yes`, `--rpc-url`, `--skip-version-check` |
-| `antseed verifier rewards` | Credits and pending ANTS per epoch; claim finished epochs | `--epochs <list>`, `--claim`, `--yes`, `--auditor <address>`, `--rpc-url` |
-| `antseed verifier check <model>` | Re-run the latest published audit against any endpoint. Exit code 0 `SAME`, 2 `DIFF`, 3 `UNDETERMINED` | `--base-url <url>`, `--target-model <id>`, `--protocol openai\|anthropic`, `--api-key-env` (`VERIFY_API_KEY`), `--audit <ipfs://cid>`, `--ipfs-gateway`, `--out <file>`, `--json` |
+| `antseed verifier submit` | Publish evidence and submit one audit per model for the whole current epoch (approved auditors); only results not already on-chain are sent, and a model with nothing new is skipped | `--run-id <id>` (one run only), `--dry-run`, `--auditor <address>` (with `--dry-run`), `--no-publish-ipfs`, `--keystore <path>`, `--yes`, `--rpc-url`, `--skip-version-check` |
+| `antseed verifier rewards` | Credits and pending ANTS per epoch; claim claimable epochs to your payout address | `--epochs <list>`, `--claim`, `--yes`, `--auditor <address>`, `--recipient <address>`, `--keystore <path>`, `--rpc-url` |
+| `antseed verifier v2-status` | Your auditor roles, payout address, the epoch and the contracts' settings | `--auditor <address>`, `--rpc-url` |
+| `antseed verifier profile` | Show or set your public auditor profile | `--name <name>`, `--icon <uri>`, `--url <uri>`, `--auditor <address>`, `--json`, `--rpc-url` |
+| `antseed verifier check <model>` | Re-run the latest published audit against any endpoint. Exit code 0 `SAME`, 2 `DIFF`, 3 `UNDETERMINED` | `--base-url <url>`, `--target-model <id>`, `--protocol openai\|anthropic`, `--api-key-env` (`VERIFY_API_KEY`), `--audit <ipfs://cid>`, `--ipfs-gateway`, `--rpc-url`, `--from-block <number>`, `--out <file>`, `--json` |
 
 </CommandTable>
 

@@ -40,20 +40,8 @@ export type { StakingClientConfig } from './evm/staking-client.js';
 export { UsdcEthSwapClient, usdcEthSwapDeployment } from './evm/usdc-eth-swap-client.js';
 export type { UsdcEthSwapClientConfig } from './evm/usdc-eth-swap-client.js';
 
-// Verifier network client
-export {
-  VerifierClient,
-  serviceHash,
-  modelHash,
-  sortServiceResults,
-  verifierVerdict,
-  VERIFIER_VERDICT,
-  MAX_RESULTS_PER_MODEL_AUDIT,
-  MAX_AUDITOR_PROFILE_NAME_BYTES,
-  MAX_AUDITOR_PROFILE_URI_BYTES,
-  VERIFICATION_REWARDS_OFF,
-  validateAuditorProfile,
-} from './evm/verifier-client.js';
+// Verification contracts (V2): auditor registry, registry, rewards and KBF audits
+export * from './evm/verification/index.js';
 // The verifier's tokenizer pre-check: which probe text counts are compared on, and the input tokens a seller signed
 export { isSafeProbe, PROBE_GUARD_RANGES } from './evm/tokenizer-probe-guard.js';
 export { promptTokensOfBody } from './evm/tokenizer-usage.js';
@@ -61,24 +49,14 @@ export { responseBodyInputUsage, signedResponseInputUsage } from './evm/tokenize
 export type { SignedInputUsage } from './evm/tokenizer-signed-usage.js';
 export {
   DEFAULT_LOG_QUERY_CHUNK_BLOCKS,
+  forEachBlockChunk,
+  isLogRangeLimitError,
+  isLogRateLimitError,
+  logRangeLimitHint,
   queryInBlockChunks,
   resolveScanFromBlock,
 } from './evm/block-range.js';
 export type { BlockRangeOptions } from './evm/block-range.js';
-export type {
-  VerifierClientConfig,
-  ServiceResultInput,
-  SubmitModelAuditInput,
-  ServiceAuditedEvent,
-  ModelAuditedEvent,
-  AuditorSetEvent,
-  AuditorCredits,
-  AuditorProfile,
-  RequiredReports,
-  VerifierServiceStatus,
-  VerifierVerdict,
-  VerifierVerdictName,
-} from './evm/verifier-client.js';
 
 export {
   signSpendingAuth,
@@ -133,7 +111,7 @@ export type { ColonyPoolClientConfig, PoolTailAuth, WorkerPayoutAuthorization } 
 export type { EmissionsClientConfig, EmissionsEpochParams } from './evm/emissions-client.js';
 export { RegistryClient } from './evm/registry-client.js';
 export type { RegistryClientConfig } from './evm/registry-client.js';
-export { UsageAccountingClient } from './evm/usage-accounting-client.js';
+export { UsageAccountingClient, USAGE_ACCOUNTING_ABI } from './evm/usage-accounting-client.js';
 export type { UsageAccountingClientConfig, UsagePoints, UsageTotals } from './evm/usage-accounting-client.js';
 export { UsageRewardsClient } from './evm/usage-rewards-client.js';
 export type { UsageRewardsClientConfig, DynamicUsageConfig } from './evm/usage-rewards-client.js';
@@ -154,11 +132,11 @@ export type {
   WashTradingRegistryClientConfig, WashTradingSellerStatus, WashTradingProofStatus, WashTradingRegistryConfig,
   BlockReference, BlockAuthenticationChunk, SellerProofArtifact, SellerProofSubmissionStep,
 } from './evm/wash-trading-registry-client.js';
-export { PointsPolicyRegistryClient } from './evm/points-policy-registry-client.js';
+export { PointsPolicyRegistryClient, POINTS_POLICY_REGISTRY_ABI, isPolicyRegisteredRequest } from './evm/points-policy-registry-client.js';
 export type { PointsPolicyRegistryClientConfig } from './evm/points-policy-registry-client.js';
 export { SellerRewardsPoolClient } from './evm/seller-rewards-pool-client.js';
 export type { SellerRewardsPoolClientConfig } from './evm/seller-rewards-pool-client.js';
-export { multicallRead, MULTICALL3_ADDRESS, MULTICALL3_AGGREGATE3 } from './evm/multicall.js';
+export { contractRevert, multicallRead, MULTICALL3_ADDRESS, MULTICALL3_AGGREGATE3 } from './evm/multicall.js';
 export type { MulticallRequest } from './evm/multicall.js';
 export {
   ContractStackMismatchError,

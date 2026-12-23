@@ -1,146 +1,159 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { getAddress, ZeroHash } from 'ethers'
-import {
-  VERIFIER_VERDICT,
-  modelHash,
-  serviceHash,
-  type AuditorSetEvent,
-  type ServiceAuditedEvent,
-  type VerifierVerdict,
-} from '@antseed/node/payments'
-import { alreadyOnChainFilter, revocationPositions, type SubmissionCandidate } from './submission-delta.js'
+import { VERIFIER_VERDICT, modelHash, serviceHash, type VerifierVerdict } from '@antseed/node/payments'
+import type { ReportEvent } from './pending-confirmations.js'
+import { alreadyOnChainFilter, ownReportFinishedAt, type AlreadyOnChain, type DeltaCandidate, type RecordedStatus, type RevocationPoint } from './submission-delta.js'
 
 const A = getAddress('0x00000000000000000000000000000000000000a1')
 const B = getAddress('0x00000000000000000000000000000000000000b2')
-const C = getAddress('0x00000000000000000000000000000000000000c3')
 const EPOCH = 7n
 const MODEL = modelHash('model-a')
 const SERVICE = serviceHash('model-a')
+const { SAME, DIFF, UNDETERMINED } = VERIFIER_VERDICT
+const QUESTIONS = 1
+const RANDOMNESS = 2
 /** Block timestamps are the block number times 100. */
 const timeOf = (block: number): number => block * 100
 
 let logIndex = 0
-function report(auditor: string, verdict: VerifierVerdict, block: number, round = 0, agentId = 1n): ServiceAuditedEvent {
+function report(auditor: string, verdict: VerifierVerdict, block: number, options: { round?: number; flags?: number; agentId?: bigint } = {}): ReportEvent {
   logIndex += 1
   return {
-    agentId, serviceHash: SERVICE, auditor, modelHash: MODEL, verdict, round, reports: 1,
-    required: verdict === VERIFIER_VERDICT.DIFF ? 2 : 1, blockNumber: block, logIndex, transactionHash: '0x',
+    agentId: options.agentId ?? 1n, serviceHash: SERVICE, auditor, modelHash: MODEL, verdict, round: options.round ?? 0, reports: 1,
+    required: verdict === SAME ? 1 : 2, blockNumber: block, logIndex, transactionHash: `0x${block}`,
+    checkFlags: options.flags ?? (verdict === DIFF ? QUESTIONS : 0),
   }
 }
 
-const candidate = (verdict: VerifierVerdict, auditedAt = 0, agentId = 1n): SubmissionCandidate => ({
-  agentId, serviceHash: SERVICE, verdict, auditedAt,
+const candidate = (verdict: VerifierVerdict, auditedAt: number, options: Partial<DeltaCandidate> = {}): DeltaCandidate => ({
+  agentId: 1n, serviceHash: SERVICE, verdict, auditedAt, flags: verdict === DIFF ? QUESTIONS : 0, ...options,
 })
 
-interface Chain {
-  round?: number
-  status?: { modelHash: string; verdict: VerifierVerdict; epoch: bigint }
-  auditorSet?: AuditorSetEvent[]
-}
+const recorded = (verdict: VerifierVerdict, updatedAt: number, options: Partial<RecordedStatus> = {}): RecordedStatus => ({
+  modelHash: MODEL, verdict, epoch: EPOCH, flags: verdict === DIFF ? QUESTIONS : 0, updatedAt, ...options,
+})
 
-function filterFor(events: ServiceAuditedEvent[], chain: Chain = {}) {
-  const reads: string[] = []
+function filterFor(events: ReportEvent[], chain: {
+  round?: number; status?: RecordedStatus; auditTimes?: Record<string, number>; revocations?: RevocationPoint[]
+} = {}): (...candidates: DeltaCandidate[]) => Promise<AlreadyOnChain[]> {
   const filter = alreadyOnChainFilter({
-    events,
-    auditor: A,
-    epoch: EPOCH,
+    events, auditor: A, epoch: EPOCH,
+    ...(chain.revocations ? { revocations: chain.revocations } : {}),
     reader: {
-      reportRound: async () => { reads.push('round'); return chain.round ?? 0 },
-      serviceStatusByHash: async () => {
-        reads.push('status')
-        return chain.status ?? { modelHash: ZeroHash, verdict: VERIFIER_VERDICT.NONE as VerifierVerdict, epoch: 0n }
-      },
+      reportRound: async () => chain.round ?? 0,
+      recordedStatus: async () => chain.status ?? { modelHash: ZeroHash, verdict: VERIFIER_VERDICT.NONE as VerifierVerdict, epoch: 0n, flags: 0, updatedAt: 0 },
       blockTimestamp: async (block) => timeOf(block),
     },
-    auditorSetEvents: async () => { reads.push('auditorSet'); return chain.auditorSet ?? [] },
+    reportedAuditTime: async (own) => chain.auditTimes?.[own.transactionHash!] ?? null,
   })
-  return { filter: (candidates: SubmissionCandidate[]) => filter(MODEL, candidates), reads }
+  return (...candidates) => filter(MODEL, candidates)
 }
 
-const auditorSet = (auditor: string, approved: boolean, block: number): AuditorSetEvent => ({
-  auditor, approved, blockNumber: block, logIndex: 0, timestamp: timeOf(block), transactionHash: '0x',
-})
-
 test('a result this auditor already reported in the current round is left out', async () => {
-  const { filter } = filterFor([report(A, VERIFIER_VERDICT.DIFF, 10)])
-  assert.deepEqual(await filter([candidate(VERIFIER_VERDICT.DIFF)]), [true], 'a waiting DIFF 1/2 is not re-sent')
+  assert.deepEqual(await filterFor([report(A, DIFF, 10)])(candidate(DIFF, timeOf(99))), [true], 'a waiting DIFF 1/2 is not sent again')
 })
 
-test('a changed verdict is sent when its audit is newer than this auditor\'s own report, and never in place of a newer one', async () => {
-  const { filter, reads } = filterFor([report(A, VERIFIER_VERDICT.DIFF, 10)])
-  assert.deepEqual(await filter([candidate(VERIFIER_VERDICT.SAME, timeOf(10) + 1)]), [false])
-  assert.deepEqual(reads, [], 'nothing but the report\'s time is read for a result that is new anyway')
-  // An older audit (an earlier run submitted by hand) never replaces this auditor's newer DIFF with a SAME.
-  assert.deepEqual(await filter([candidate(VERIFIER_VERDICT.SAME, timeOf(10) - 1)]), ['superseded'], 'held as older, never counted as on chain')
+test('another verdict is sent only from an audit newer than this auditor\'s own report', async () => {
+  const filter = filterFor([report(A, DIFF, 10)])
+  assert.deepEqual(await filter(candidate(SAME, timeOf(10) + 1)), [false])
+  assert.deepEqual(await filter(candidate(SAME, timeOf(10))), ['superseded'])
+  assert.deepEqual(await filter(candidate(SAME, timeOf(10) - 1)), ['superseded'], 'an older audit never replaces a newer DIFF with a SAME')
+  // Other checks are another report too.
+  assert.deepEqual(await filter(candidate(DIFF, timeOf(10) - 1, { flags: RANDOMNESS })), ['superseded'])
+  assert.deepEqual(await filter(candidate(DIFF, timeOf(10) + 1, { flags: QUESTIONS | RANDOMNESS })), [false])
 })
 
-test('the latest report decides: a verdict changed back is sent again', async () => {
-  const { filter } = filterFor([report(A, VERIFIER_VERDICT.DIFF, 10), report(A, VERIFIER_VERDICT.SAME, 11)])
-  assert.deepEqual(await filter([candidate(VERIFIER_VERDICT.DIFF, timeOf(11) + 1)]), [false])
+test('the ledger\'s finish time orders an audit made between the reported one and its block', async () => {
+  const filter = filterFor([report(A, DIFF, 10)], { auditTimes: { '0x10': 500 } })
+  assert.deepEqual(await filter(candidate(SAME, 600)), [false])
+  assert.deepEqual(await filter(candidate(SAME, 500)), ['superseded'])
 })
 
-test('a confirmation of another auditor\'s DIFF is sent', async () => {
-  const { filter } = filterFor([report(B, VERIFIER_VERDICT.DIFF, 10)])
-  assert.deepEqual(await filter([candidate(VERIFIER_VERDICT.DIFF)]), [false])
+test('a verdict the service already records this epoch is not reported again by an auditor that has no report', async () => {
+  for (const verdict of [SAME, DIFF, UNDETERMINED]) {
+    const status = recorded(verdict, 1_000)
+    const filter = filterFor([report(B, verdict, 10)], { round: 1, status })
+    assert.deepEqual(await filter(candidate(verdict, 900)), [true], `verdict ${verdict}`)
+    assert.deepEqual(await filter(candidate(verdict, 1_000)), [true])
+    assert.deepEqual(await filter(candidate(verdict, 1_001)), [false], 'a strictly newer audit goes out')
+  }
+  // Not the same record: another model, an earlier epoch, another verdict, or a check the record does not have.
+  const others: RecordedStatus[] = [
+    recorded(DIFF, 1_000, { modelHash: modelHash('model-b') }), recorded(DIFF, 1_000, { epoch: 6n }), recorded(SAME, 1_000), recorded(DIFF, 1_000, { flags: RANDOMNESS }),
+  ]
+  for (const status of others) assert.deepEqual(await filterFor([], { status })(candidate(DIFF, 900)), [false])
 })
 
-test('after a confirmed DIFF starts a new round, neither auditor re-sends its DIFF', async () => {
-  const events = [report(A, VERIFIER_VERDICT.DIFF, 10), report(B, VERIFIER_VERDICT.DIFF, 12)]
-  const chain = { round: 1, status: { modelHash: MODEL, verdict: VERIFIER_VERDICT.DIFF as VerifierVerdict, epoch: EPOCH } }
-  const { filter } = filterFor(events, chain)
-  assert.deepEqual(await filter([candidate(VERIFIER_VERDICT.DIFF, timeOf(20))]), [true], 'even a newer audit adds nothing')
-  const asB = alreadyOnChainFilter({
-    events, auditor: B, epoch: EPOCH,
-    reader: { reportRound: async () => 1, serviceStatusByHash: async () => chain.status, blockTimestamp: async (block) => timeOf(block) },
-    auditorSetEvents: async () => [],
-  })
-  assert.deepEqual(await asB(MODEL, [candidate(VERIFIER_VERDICT.DIFF)]), [true])
+test('after a confirmed DIFF moved the round, the same DIFF is sent only from an audit newer than the record', async () => {
+  const filter = filterFor([report(A, DIFF, 10), report(B, DIFF, 11)], { round: 1, status: recorded(DIFF, timeOf(11)) })
+  assert.deepEqual(await filter(candidate(DIFF, timeOf(9))), [true])
+  assert.deepEqual(await filter(candidate(DIFF, timeOf(10) + 1)), [true], 'newer than the report, not than the record')
+  assert.deepEqual(await filter(candidate(DIFF, timeOf(11) + 1)), [false])
 })
 
-test('a result recorded in an earlier epoch is reported again this epoch', async () => {
-  const { filter } = filterFor([], {
-    round: 1, status: { modelHash: MODEL, verdict: VERIFIER_VERDICT.SAME, epoch: EPOCH - 1n },
-  })
-  assert.deepEqual(await filter([candidate(VERIFIER_VERDICT.SAME)]), [false])
+test('a report dropped by a revocation is sent again, one the verdict changed after is not', async () => {
+  // The round moved and nothing was recorded since the report: it was dropped, not outvoted.
+  const status = recorded(SAME, timeOf(5), { epoch: 6n })
+  assert.deepEqual(await filterFor([report(A, DIFF, 10)], { round: 1, status })(candidate(DIFF, timeOf(9))), [false])
+  // The verdict changed after the report: the old support is not carried over.
+  const cleared = recorded(VERIFIER_VERDICT.NONE as VerifierVerdict, timeOf(12), { epoch: 0n })
+  const filter = filterFor([report(A, DIFF, 10)], { round: 1, status: cleared })
+  assert.deepEqual(await filter(candidate(DIFF, timeOf(9))), [true])
+  assert.deepEqual(await filter(candidate(DIFF, timeOf(13))), [false])
 })
 
-test('an audit made before a DIFF change is not re-sent to count in the new round', async () => {
-  // A said SAME; B and C then recorded a DIFF, which starts round 1. A's old SAME no longer counts and
-  // must not be carried over: only a fresh audit can support clearing the DIFF.
-  const events = [report(A, VERIFIER_VERDICT.SAME, 10), report(B, VERIFIER_VERDICT.DIFF, 12), report(C, VERIFIER_VERDICT.DIFF, 13)]
-  const { filter } = filterFor(events, {
-    round: 1, status: { modelHash: MODEL, verdict: VERIFIER_VERDICT.DIFF, epoch: EPOCH },
-  })
-  assert.deepEqual(await filter([candidate(VERIFIER_VERDICT.SAME, timeOf(9))]), [true], 'the audit already submitted')
-  assert.deepEqual(await filter([candidate(VERIFIER_VERDICT.SAME, timeOf(20))]), [false], 'a re-audit after the DIFF, e.g. a confirmation')
+test('a KBF UNDETERMINED recorded this epoch can move the round without changing, so it is no revocation unless an AuditorRolesSet revocation happened after the report', async () => {
+  const status = recorded(UNDETERMINED, timeOf(5))
+  assert.deepEqual(await filterFor([report(A, SAME, 10)], { round: 1, status })(candidate(SAME, timeOf(9))), [true])
+  // When an actual role revocation occurred after our report at block 10, our unchanged DIFF must be resent!
+  assert.deepEqual(
+    await filterFor([report(A, DIFF, 10)], { round: 1, status, revocations: [{ blockNumber: 11, logIndex: 0 }] })(candidate(DIFF, timeOf(9))),
+    [false],
+  )
+  // A revocation BEFORE our report does not prove our report was dropped.
+  assert.deepEqual(
+    await filterFor([report(A, DIFF, 10)], { round: 1, status, revocations: [{ blockNumber: 9, logIndex: 0 }] })(candidate(DIFF, timeOf(9))),
+    [true],
+  )
 })
 
-test('a report dropped by an auditor revocation is sent again', async () => {
-  const events = [report(A, VERIFIER_VERDICT.DIFF, 10)]
-  const revoked = [auditorSet(A, true, 1), auditorSet(B, true, 1), auditorSet(C, true, 1), auditorSet(C, false, 11)]
-  const { filter, reads } = filterFor(events, { round: 1, auditorSet: revoked })
-  assert.deepEqual(await filter([candidate(VERIFIER_VERDICT.DIFF, timeOf(9))]), [false])
-  assert.ok(reads.includes('auditorSet'))
-  const before = filterFor(events, { round: 1, auditorSet: [auditorSet(C, true, 1), auditorSet(C, false, 9)] })
-  assert.deepEqual(await before.filter([candidate(VERIFIER_VERDICT.DIFF, timeOf(9))]), [true], 'a revocation before the report does not explain the new round')
+test('answers follow the candidates, and other sellers are independent', async () => {
+  const filter = filterFor([report(A, DIFF, 10), report(A, SAME, 10, { agentId: 3n })])
+  assert.deepEqual(await filter(candidate(DIFF, 1), candidate(DIFF, 1, { agentId: 2n }), candidate(SAME, 1, { agentId: 3n })), [true, false, true])
 })
 
-test('only an approved auditor set to unapproved counts as a revocation', () => {
-  assert.deepEqual(revocationPositions([
-    auditorSet(B, false, 1),
-    auditorSet(C, true, 2),
-    auditorSet(C, false, 3),
-    auditorSet(C, false, 4),
-  ]), [{ blockNumber: 3, logIndex: 0 }])
+test('an unknown ledger time never orders a report: the block time stands in', async () => {
+  const own = { verdict: DIFF, round: 0, blockNumber: 10, logIndex: 0 }
+  for (const time of [null, 0, Number.NaN]) assert.equal(await ownReportFinishedAt(own, async () => time, { blockTimestamp: async () => 1_000 }), 1_000)
+  assert.equal(await ownReportFinishedAt(own, async () => 900, { blockTimestamp: async () => 1_000 }), 900)
 })
 
-test('flags follow the candidates and other sellers are independent', async () => {
-  const { filter } = filterFor([report(A, VERIFIER_VERDICT.SAME, 10, 0, 1n), report(A, VERIFIER_VERDICT.SAME, 10, 0, 2n)])
-  assert.deepEqual(await filter([
-    candidate(VERIFIER_VERDICT.SAME, 0, 1n),
-    // A changed verdict from an audit newer than this auditor's own report.
-    candidate(VERIFIER_VERDICT.DIFF, timeOf(10) + 1, 2n),
-    candidate(VERIFIER_VERDICT.SAME, 0, 3n),
-  ]), [true, false, false])
+test('a DIFF whose check the live DIFF never took in is sent again once the round moved', async () => {
+  // The questions are recorded since block 5. This auditor flagged randomness at block 10, then the round moved: on a
+  // revocation, or on another check merged into the live DIFF, which leaves `updatedAt` as it was.
+  const own = [report(A, DIFF, 10, { round: 1, flags: RANDOMNESS })]
+  const row = candidate(DIFF, timeOf(9), { flags: RANDOMNESS })
+  const OTHER_CHECK = 1 << 2
+  const after = (round: number, status: RecordedStatus) => filterFor(own, { round, status })(row)
+  assert.deepEqual(await after(2, recorded(DIFF, timeOf(5))), [false], 'a revocation')
+  assert.deepEqual(await after(2, recorded(DIFF, timeOf(5), { flags: QUESTIONS | OTHER_CHECK })), [false], 'another check merged')
+  assert.deepEqual(await after(1, recorded(DIFF, timeOf(5))), [true], 'still counted in its round')
+  assert.deepEqual(await after(2, recorded(DIFF, timeOf(5), { flags: QUESTIONS | RANDOMNESS })), [true], 'recorded with it')
+  // Cleared after the report, and a new DIFF since: the old support is not carried over.
+  assert.deepEqual(await after(4, recorded(DIFF, timeOf(12))), [true])
+  assert.deepEqual(await after(3, recorded(SAME, timeOf(12))), [true])
+})
+
+test('an operator with two keys on one payout: the sibling key\'s standing report is its own, found on chain and never sent again', async () => {
+  const sibling = getAddress('0x00000000000000000000000000000000000000a9')
+  // A is the payout address; the report was sent by its other hot key.
+  const sent = { ...report(sibling, DIFF, 10), reporter: A }
+  assert.deepEqual(await filterFor([sent])(candidate(DIFF, timeOf(99))), [true], 'the waiting DIFF 1/2 is the operator\'s own')
+  assert.deepEqual(await filterFor([sent])(candidate(SAME, timeOf(10) - 1)), ['superseded'], 'an older audit never replaces it')
+  assert.deepEqual(await filterFor([sent])(candidate(SAME, timeOf(10) + 1)), [false], 'a newer one does')
+  // Another operator's key with its own payout is another voter.
+  assert.deepEqual(await filterFor([{ ...sent, reporter: B }])(candidate(DIFF, timeOf(99))), [false])
+  // Without the field (compat 5 evidence and events) the sending key is the voter.
+  assert.deepEqual(await filterFor([report(sibling, DIFF, 10)])(candidate(DIFF, timeOf(99))), [false])
 })

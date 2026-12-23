@@ -40,6 +40,17 @@ Settlement, fees, and channel mechanics are described in [Payments](/docs/paymen
 
 The protocol reserve that receives USDC protocol fees is read from `AntseedRegistry.protocolReserve()` (currently `0xBF348D3eEDA2012c60375ebFe4Eb46511859f70F`).
 
+### Verification contracts
+
+These contracts will replace `AntseedVerificationPointsPolicy`, `AntseedVerificationResults` and `AntseedKbfAudits`. The built-in configuration lists no Base mainnet addresses for them yet. [Model verification](/docs/model-verification#what-goes-on-chain) explains how they work together.
+
+| Contract | Role |
+|---|---|
+| AntseedAuditorRegistry | Auditors, their roles, payout addresses and public profiles |
+| AntseedVerificationRegistry | Verification modules, the epoch clock they share, and the multipliers applied to usage points |
+| AntseedVerificationRewards | Auditor credits from every verification method in one pool per epoch, and the rewards paid from it |
+| AntseedKbfAuditsV2 | Model audits: `SAME`, `DIFF` and `UNDETERMINED` |
+
 ### Legacy contracts
 
 The pre-epoch-22 USDC staking and emissions contracts are used only for historical claims. Their addresses are listed on [Legacy emissions](/docs/legacy-emissions#legacy-contract-addresses).

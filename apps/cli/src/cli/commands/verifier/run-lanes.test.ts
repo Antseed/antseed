@@ -8,6 +8,7 @@ import { Command } from 'commander'
 import { computeKbfVerdict, createReferenceQueryProfile, queryProfileHash } from '@antseed/fingerprints'
 import type { PeerInfo } from '@antseed/node'
 import type { AuditEpochWindow } from '../../../verifier/audit-epoch.js'
+import { NODE_ERROR, UNKNOWN_AGENT } from '../../../verifier/own-agents.test-support.js'
 import type { RunOptions, VerifierRoundOutcome } from './run.js'
 
 /**
@@ -16,9 +17,8 @@ import type { RunOptions, VerifierRoundOutcome } from './run.js'
  */
 type Fakes = Record<string, (...args: never[]) => unknown>
 const FAKE_EXPORTS: Readonly<Record<string, readonly string[]>> = {
-  'cli/payment-utils.js': ['createVerifierClient'],
+  'cli/payment-utils.js': ['createDepositsClient', 'createVerificationSuite', 'loadCryptoContext', 'openChannelStore'],
   'cli/commands/verifier/auditor-identity.js': ['resolveAuditorAddress'],
-  'verifier/auditor-set.js': ['loadAuditorSetEvents'],
   'verifier/pending-confirmations.js': ['confirmationTargetsByModel', 'loadEpochAuditEvents', 'pendingConfirmations'],
   'verifier/same-check.js': ['attachFirstFlags'],
   'config/loader.js': ['loadConfig'],
@@ -138,15 +138,23 @@ interface Scenario {
   firstReportedAt?: number
   /** The tests the waiting report names; the questions when unset. */
   firstChecks?: string[]
-  /** Run the auditor's assigned models (no `--all`); the auditor is approved before the epoch starts. */
+  /** Run the auditor's assigned models (no `--all`); the auditor is the only one on the auditor registry. */
   assigned: boolean
-  /** A KBF audits contract is configured even without confirmations. */
+  /** The verification contracts are configured even without confirmations. */
   clientAvailable: boolean
+  /** Simulate KBF detached from the verification registry (`moduleSlotPlusOne === 0`, `assertWiring` throws). */
+  kbfDetached?: boolean
   /** Seller agents whose service has a recorded DIFF, with the epoch it was recorded in (`serviceStatusByHash`). */
   recordedDiffs: Map<number, bigint>
-  /** `approvedAuditor` on the contract; counted in `approvalReads`. */
+  /** Owner of each seller agent, or why its read failed; any other agent is unknown. */
+  agentOwners: Map<number, string | Error>
+  /** Payout address of an address, when it is not the address itself. */
+  payouts: Map<string, string>
+  /** Whether the auditor registry lets the auditor act now (`canActAt`); counted in `approvalReads`. */
   approved: () => Promise<boolean>
   approvalReads: number
+  /** Number of times `kbf.queryServiceAudits` was called (e.g. for overview disputes). */
+  serviceAuditReads: number
   run(options?: Partial<RunOptions>): Promise<VerifierRoundOutcome>
 }
 
@@ -168,8 +176,11 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
     assigned: false,
     clientAvailable: false,
     recordedDiffs: new Map(),
+    agentOwners: new Map(),
+    payouts: new Map(),
     approved: async () => true,
     approvalReads: 0,
+    serviceAuditReads: 0,
     voided: [],
     reservationLog: [],
     extensionReservations: [],
@@ -189,27 +200,48 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
   let reservationsMade = 0
   const realNow = Date.now
   fakeHolder.laneFakes = {
-    createVerifierClient: () => {
-      if (scenario.confirmations.length === 0 && !scenario.assigned && !scenario.clientAvailable) throw new Error('no KBF audits contract configured')
-      return {
-        provider: { getBlock: async () => null },
-        requiredReports: async () => ({ DIFF: 2 }),
-        deploymentBlock: 0,
-        approvedAuditor: async () => {
+    // The deposit check before a run: no open channels and a deposit that covers new ones.
+    loadCryptoContext: async () => ({ address: AUDITOR }),
+    openChannelStore: () => ({ getActiveChannelsByBuyer: () => [], close: () => undefined }),
+    createDepositsClient: () => ({ getBuyerBalance: async () => ({ available: 10n ** 12n }) }),
+    createVerificationSuite: () => ({
+      provider: { getBlock: async () => null },
+      addresses: { kbfAuditsV2: '0x2222222222222222222222222222222222222222' },
+      assertWiring: async () => {
+        if (scenario.kbfDetached) throw new Error('kbfAuditsV2 is in no verification registry slot')
+      },
+      assertRewardsWiring: async () => {},
+      firstBlockAtOrAfter: async () => 1n,
+      registry: {
+        latestBlockNumber: async () => 20n,
+        moduleSlotPlusOne: async () => (scenario.kbfDetached ? 0 : 1),
+      },
+      auditorRegistry: {
+        auditorsAt: async () => [AUDITOR],
+        canActAt: async () => {
           scenario.approvalReads += 1
           return scenario.approved()
         },
-        // VERIFIER_VERDICT: 2 is DIFF, 0 no verdict.
-        serviceStatusByHash: async (agentId: bigint) => {
-          const epoch = scenario.recordedDiffs.get(Number(agentId))
-          return epoch === undefined ? { verdict: 0, epoch: 0n } : { verdict: 2, epoch }
+        payoutOfAt: async (auditor: string) => scenario.payouts.get(auditor) ?? auditor,
+      },
+      agentOwners: async (ids: readonly bigint[]) => ids.map((id) => scenario.agentOwners.get(Number(id)) ?? UNKNOWN_AGENT),
+      kbf: {
+        requiredReports: async () => 2,
+        deploymentBlock: 0,
+        reportRound: async () => 0n,
+        queryServiceAudits: async () => {
+          scenario.serviceAuditReads += 1
+          return []
         },
-      }
-    },
+        queryModelAudits: async () => [],
+        // VERIFIER_VERDICT: 2 is DIFF, 0 no verdict.
+        serviceStatus: async (agentId: bigint) => {
+          const epoch = scenario.recordedDiffs.get(Number(agentId))
+          return { modelHash: '0x', diffChecks: 0, updatedAt: 0n, ...(epoch === undefined ? { verdict: 0, epoch: 0n } : { verdict: 2, epoch }) }
+        },
+      },
+    }),
     resolveAuditorAddress: () => ({ address: AUDITOR, source: 'flag' }),
-    loadAuditorSetEvents: () => (scenario.assigned
-      ? [{ auditor: AUDITOR, approved: true, blockNumber: 1, logIndex: 0, timestamp: scenario.window.startedAt - 100, transactionHash: '0x01' }]
-      : []),
     loadEpochAuditEvents: () => [],
     pendingConfirmations: () => [],
     // The first auditor's DIFF was flagged by its questions, long enough ago to be confirmed.
@@ -232,6 +264,7 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
     },
     loadConfig: () => ({
       buyer: { proxyPort: 1 },
+      ...(scenario.confirmations.length > 0 || scenario.assigned || scenario.clientAvailable ? { payments: { crypto: {} } } : {}),
       verifier: {
         evidenceDir, banksDir: join(dir, 'banks'), referencesDir: join(dir, 'references'),
         auditMaxConcurrentModels: scenario.maxConcurrentModels,
@@ -1277,6 +1310,76 @@ test('a held seller is still audited to confirm another auditor\'s repeat DIFF; 
   assert.ok(!scenario.log.some((line) => line.endsWith('model-a bb')), scenario.log.join('\n'))
 }))
 
+/** Sellers aa to dd: agents 5 and 6 are this auditor's (its key's, its sibling key's), 7 another operator's, 8 has no known owner. */
+function withOwnSellers(scenario: Scenario): void {
+  const [payout, sibling, other] = ['8', '4', '9'].map((digit) => '0x' + digit.repeat(40)) as [string, string, string]
+  scenario.clientAvailable = true
+  scenario.payouts = new Map([[AUDITOR, payout], [sibling, payout]])
+  scenario.agentOwners = new Map([[5, AUDITOR], [6, sibling], [7, other]])
+  scenario.snapshots = [snapshot(['aa', 'bb', 'cc', 'dd'].map((byte, index) => (
+    { ...seller(byte.repeat(20), ['model-a']), onChainAgentId: 5 + index } as PeerInfo
+  )))]
+}
+
+test('a seller of this auditor\'s own operator is not audited or paid: the contract would leave its result out', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  withOwnSellers(scenario)
+  await scenario.run()
+  assert.deepEqual(scenario.log.filter((line) => line.startsWith('audited')).sort(), ['audited model-a cc', 'audited model-a dd'])
+  const window = await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a')
+  assert.deepEqual([...window!.sellers].sort(), ['cc'.repeat(20), 'dd'.repeat(20)], 'the window does not wait for them')
+}))
+
+test('a run whose only seller is the operator\'s own builds no questions, pays nobody and is no failure', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  withOwnSellers(scenario)
+  const outcome = await scenario.run({ peer: 'bb'.repeat(20) })
+  assert.deepEqual([scenario.log, outcome.left, outcome.failed ?? false], [[], 0, false])
+}))
+
+test('a confirmation on the operator\'s own seller is not audited either', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  withOwnSellers(scenario)
+  scenario.confirmations = [{ model: 'model-a', agentId: '6' }]
+  scenario.confirmationsWaitOnDiff = true
+  await scenario.run({ confirm: true })
+  assert.ok(!scenario.log.some((line) => line.endsWith('model-a bb')), scenario.log.join('\n'))
+}))
+
+test('one owner read that fails stops its model alone: nobody of it is paid, and the next try reads again', LANE_TIMEOUT, async () => {
+  for (const failure of [new Error('request timeout'), NODE_ERROR]) {
+    await withScenario(async (scenario) => {
+      withOwnSellers(scenario)
+      const sibling = scenario.agentOwners.get(6)!
+      scenario.agentOwners.set(6, failure)
+      scenario.snapshots = [{ ...scenario.snapshots[0]!, peers: [
+        ...scenario.snapshots[0]!.peers, { ...seller('ee'.repeat(20), ['model-b']), onChainAgentId: 7 } as PeerInfo,
+      ] }]
+      const outcome = await scenario.run()
+      assert.deepEqual(scenario.log.filter((line) => line.startsWith('audited')), ['audited model-b ee'], scenario.log.join('\n'))
+      assert.deepEqual([outcome.left, [...outcome.enrollmentFailures!.keys()], outcome.failed], [1, ['model-a'], false])
+      assert.match(outcome.enrollmentFailures!.get('model-a')!, /could not read whether model-a's sellers are this auditor's own \(could not read who owns agent 6: /)
+      // model-b is finished now, and that is not reported as nothing left.
+      const again = await scenario.run()
+      assert.deepEqual([again.left, [...again.enrollmentFailures!.keys()]], [1, ['model-a']])
+      scenario.log.length = 0
+      scenario.agentOwners.set(6, sibling)
+      await scenario.run()
+      assert.deepEqual(scenario.log.filter((line) => line.startsWith('audited')).sort(), ['audited model-a cc', 'audited model-a dd'])
+    })
+  }
+})
+
+test('when the payouts cannot be read, no seller is audited', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  withOwnSellers(scenario)
+  scenario.payouts.get = () => { throw new Error('rpc down') }
+  const unread = /could not read whether model-a's sellers are this auditor's own \(rpc down\), so they were not audited/
+  const outcome = await scenario.run()
+  assert.match(outcome.enrollmentFailures?.get('model-a') ?? '', unread)
+  assert.ok(!scenario.log.some((line) => line.includes('model-a')), scenario.log.join('\n'))
+  // With no other model there is nothing to run at all.
+  scenario.log.length = 0
+  await assert.rejects(scenario.run({ peer: 'aa'.repeat(20) }), unread)
+  assert.deepEqual(scenario.log, [])
+}))
+
 test('a seller is audited again two epochs after its DIFF, once the hold is over', LANE_TIMEOUT, () => withScenario(async (scenario) => {
   scenario.clientAvailable = true
   scenario.snapshots = [snapshot([{ ...seller('aa'.repeat(20), ['model-a']), onChainAgentId: 5 } as PeerInfo])]
@@ -1721,4 +1824,19 @@ test('a first look still to be recovered stops holding its window once a complet
   // From then on it is no longer waited for: the next close (this run's end, or the next run's start) closes the window.
   if ((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state !== 'closed') await runAt(step + 60)
   assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state, 'closed', 'never held until the end of the epoch')
+}))
+
+test('manual audits keep running on the on-chain epoch clock after KBF is detached from the verification registry', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.clientAvailable = true
+  scenario.kbfDetached = true
+  scenario.assigned = false
+  const audited: string[] = []
+  scenario.audit = async (model, peerId) => { audited.push(`${model}:${peerId}`) }
+  await scenario.run({ all: true })
+  assert.ok(audited.length > 0, 'manual --all run audits sellers even when KBF occupies no slot')
+  assert.equal(scenario.serviceAuditReads, 0, 'detached manual overview must not query retired KBF disputes')
+
+  // Assigned mode still requires a live KBF slot and rejects a detached module.
+  scenario.assigned = true
+  await assert.rejects(scenario.run({ all: false }), /no verification registry slot/)
 }))

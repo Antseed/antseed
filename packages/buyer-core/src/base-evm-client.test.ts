@@ -1,9 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
-import { FallbackProvider, JsonRpcProvider, Network, type AbstractProvider } from 'ethers';
+import { FallbackProvider, JsonRpcProvider, Network, type AbstractProvider, type AbstractSigner, type InterfaceAbi, type TransactionReceipt, type TransactionRequest, type TransactionResponse } from 'ethers';
 import { BaseEvmClient, DEFAULT_PRIORITY_FEE_WEI } from './base-evm-client.js';
 
 class TestClient extends BaseEvmClient {
   feeFields() { return this._feeFields(); }
+  execWrite(signer: AbstractSigner, abi: InterfaceAbi, method: string, ...args: unknown[]) {
+    return this._execWrite(signer, abi, method, ...args);
+  }
+  execWriteReceipt(signer: AbstractSigner, abi: InterfaceAbi, method: string, ...args: unknown[]) {
+    return this._execWriteReceipt(signer, abi, method, ...args);
+  }
 }
 
 const baseFee = 5_000_000n; // 0.005 gwei, a quiet Base block
@@ -103,5 +109,36 @@ describe('BaseEvmClient fee fields', () => {
   it('leaves pricing to the signer on chains without a base fee', async () => {
     const client = newClient().withProvider(fakeProvider(async () => '0x1', { baseFeePerGas: null }));
     expect(await client.feeFields()).toEqual({});
+  });
+});
+
+describe('BaseEvmClient._execWriteReceipt', () => {
+  const ABI = ['function ping(uint256 value) external'] as const;
+
+  it('returns the mined receipt directly while _execWrite still returns its hash', async () => {
+    const receipt = { hash: '0x' + '22'.repeat(32), status: 1, blockNumber: 77, logs: [] } as unknown as TransactionReceipt;
+    const getTransactionReceipt = vi.fn(async () => receipt);
+    const provider = {
+      getBlock: async () => null,
+      getTransactionCount: async () => 0,
+      getTransactionReceipt,
+    } as unknown as AbstractProvider;
+    const client = newClient().withProvider(provider);
+    const signer = {
+      provider,
+      getAddress: async () => '0x' + '33'.repeat(20),
+      connect() { return signer; },
+      estimateGas: async (_tx: TransactionRequest) => 50_000n,
+      sendTransaction: async (tx: TransactionRequest): Promise<TransactionResponse> => ({
+        hash: receipt.hash,
+        from: '0x' + '33'.repeat(20),
+        nonce: tx.nonce,
+      }) as unknown as TransactionResponse,
+    } as unknown as AbstractSigner;
+
+    expect(await client.execWriteReceipt(signer, ABI, 'ping', 1n)).toBe(receipt);
+    expect(getTransactionReceipt).toHaveBeenCalledTimes(1);
+    expect(await client.execWrite(signer, ABI, 'ping', 2n)).toBe(receipt.hash);
+    expect(getTransactionReceipt).toHaveBeenCalledTimes(2);
   });
 });

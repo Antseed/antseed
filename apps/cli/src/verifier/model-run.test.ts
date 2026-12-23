@@ -28,6 +28,7 @@ import {
   type PeerInfo,
   type StoredResponseAuth,
 } from '@antseed/node'
+import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from '@antseed/node/worker-e2e'
 import { ConcurrencyLimiter } from './audit-concurrency.js'
 import { writeJsonAtomic } from './atomic-files.js'
 import { kbfAuditBatches } from './kbf-batching.js'
@@ -607,6 +608,91 @@ test('target eligibility requires ResponseAuth and preserves advertised model sp
     code: 'model_not_advertised',
     service: null,
     reason: 'model not advertised',
+  })
+})
+
+test('target eligibility skips colony pool worker-encrypted routes while keeping plaintext services auditable', () => {
+  const offer = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
+  const colonyPool = peer({
+    peerId: '22'.repeat(20) as PeerId,
+    providers: ['colony-pool'],
+    capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1, WORKER_E2E_CAPABILITY, workerE2EProviderCapability('colony-pool')],
+    providerPricing: { 'colony-pool': { defaults: offer, services: { 'GPT-5.6-SOL': offer } } },
+  })
+  assert.deepEqual(classifyVerificationTarget(colonyPool, 'gpt-5.6-sol', targetPolicy), {
+    eligible: false,
+    code: 'policy_rejected',
+    service: 'GPT-5.6-SOL',
+    reason: 'colony pool worker encryption is not audited',
+  })
+  assert.deepEqual(auditableSellers([colonyPool], ['gpt-5.6-sol'], targetPolicy), [])
+
+  // Mixed peer: its colony-pool service is skipped, while its ordinary plaintext service stays auditable.
+  const mixed = peer({
+    peerId: '33'.repeat(20) as PeerId,
+    providers: ['openai', 'colony-pool'],
+    capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1, WORKER_E2E_CAPABILITY, workerE2EProviderCapability('colony-pool')],
+    providerPricing: {
+      openai: { defaults: offer, services: { 'plain-model': offer } },
+      'colony-pool': { defaults: offer, services: { 'GPT-5.6-SOL': offer } },
+    },
+  })
+  assert.deepEqual(classifyVerificationTarget(mixed, 'gpt-5.6-sol', targetPolicy), {
+    eligible: false,
+    code: 'policy_rejected',
+    service: 'GPT-5.6-SOL',
+    reason: 'colony pool worker encryption is not audited',
+  })
+  assert.deepEqual(classifyVerificationTarget(mixed, 'plain-model', targetPolicy), {
+    eligible: true,
+    service: 'plain-model',
+  })
+  assert.deepEqual(auditableSellers([mixed], ['gpt-5.6-sol'], targetPolicy), [])
+  assert.deepEqual(auditableSellers([mixed], ['plain-model'], targetPolicy), [{ peerId: mixed.peerId, service: 'plain-model' }])
+
+  // The ordinary provider may list the service only in the protocol matrix, at its default price: the buyer sends plaintext.
+  const matrixOnly = {
+    ...mixed,
+    providers: ['openai', 'colony-pool'],
+    providerPricing: { ...mixed.providerPricing, openai: { defaults: offer, services: {} } },
+    providerServiceApiProtocols: { openai: { services: { 'gpt-5.6-sol': ['openai-chat-completions' as const] } } },
+  }
+  assert.equal(classifyVerificationTarget(matrixOnly, 'gpt-5.6-sol', targetPolicy).eligible, true)
+
+  // Announcing WORKER_E2E_CAPABILITY without the provider-scoped cap on an ordinary provider still takes plaintext traffic, so it stays audited.
+  const spoofedPlaintext = peer({
+    peerId: '44'.repeat(20) as PeerId,
+    providers: ['openai'],
+    capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1, WORKER_E2E_CAPABILITY],
+    providerPricing: { openai: { defaults: offer, services: { 'GPT-5.6-SOL': offer } } },
+  })
+  assert.deepEqual(classifyVerificationTarget(spoofedPlaintext, 'gpt-5.6-sol', targetPolicy), {
+    eligible: true,
+    service: 'GPT-5.6-SOL',
+  })
+
+  // Unattributed colony-pool listing (routed provider does not explicitly list the service): the buyer encrypts it, so it is skipped.
+  const unattributedPool = peer({
+    peerId: '55'.repeat(20) as PeerId,
+    providers: ['colony-pool'],
+    capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1, WORKER_E2E_CAPABILITY],
+    providerPricing: {},
+    defaultInputUsdPerMillion: 1,
+    defaultOutputUsdPerMillion: 1,
+    metadata: {
+      peerId: '55'.repeat(20) as PeerId,
+      version: 1,
+      providers: [{ provider: 'other', services: ['GPT-5.6-SOL'], maxConcurrency: 1 }],
+      region: 'us',
+      timestamp: Date.now(),
+      signature: '00',
+    } as unknown as PeerInfo['metadata'],
+  })
+  assert.deepEqual(classifyVerificationTarget(unattributedPool, 'gpt-5.6-sol', targetPolicy), {
+    eligible: false,
+    code: 'policy_rejected',
+    service: 'GPT-5.6-SOL',
+    reason: 'colony pool worker encryption is not audited',
   })
 })
 

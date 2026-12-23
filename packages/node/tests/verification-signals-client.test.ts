@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AbiCoder, Interface, type AbstractProvider } from 'ethers';
-import { VerificationSignalsClient } from '../src/payments/evm/verification-signals-client.js';
-import { KBF_AUDITS_ABI, VERIFICATION_RESULTS_ABI, serviceHash } from '../src/payments/evm/verifier-client.js';
+import { KBF_AUDITS_ABI, VERIFICATION_RESULTS_ABI, VerificationSignalsClient } from '../src/payments/evm/verification-signals-client.js';
+import { serviceHash } from '../src/payments/evm/verification/common.js';
 import { MULTICALL3_ADDRESS } from '../src/payments/evm/multicall.js';
 
 const VERIFICATION = '0x' + '11'.repeat(20);
@@ -104,7 +104,7 @@ describe('VerificationSignalsClient', () => {
     const result = await client.readServiceVerdicts([
       { agentId: 7, services: ['gpt-6.1-sol', 'Claude-Opus-5.5', 'kimi-k3', 'grok-4.7'] },
     ]);
-    expect(result.get(7)).toEqual({ diff: ['gpt-6.1-sol'], same: ['claude-opus-5.5'], agent: { sameCount: 0, diffCount: 0, pointsMultiplierBps: null } });
+    expect(result.get(7)).toEqual({ diff: ['gpt-6.1-sol'], same: ['claude-opus-5.5'] });
     const calls = call.mock.calls.length;
     await client.readDiffServices([{ agentId: 7, services: ['gpt-6.1-sol'] }]);
     // readDiffServices is the same read: one status multicall and one epoch read, no extra calls.
@@ -116,7 +116,9 @@ describe('VerificationSignalsClient', () => {
     const { provider, call } = fakeProvider({ [`7:${hash('a')}`]: { verdict: 2, epoch: 27 } }, { agentStatus: { 7: [2, 4] } });
     const client = new VerificationSignalsClient(provider, VERIFICATION, RESULTS, POLICY, () => now);
     const first = await client.readServiceVerdicts([{ agentId: 7, services: ['a'] }]);
-    expect(first.get(7)?.agent).toEqual({ sameCount: 2, diffCount: 4, pointsMultiplierBps: 4_000 });
+    expect(first.get(7)?.agent).toEqual({
+      sameCount: 2, diffCount: 4, sellerMultiplierBps: 4_000, buyerMultiplierBps: 4_000, anyFault: false, policyActive: true,
+    });
     const policyCalls = () => call.mock.calls.filter(([tx]) => JSON.stringify(tx).toLowerCase().includes('44'.repeat(20))).length;
     const readsBefore = policyCalls();
     now += 60_000;
@@ -130,11 +132,11 @@ describe('VerificationSignalsClient', () => {
     expect((await client.readServiceVerdicts([{ agentId: 7, services: ['a'] }])).has(7)).toBe(false);
   });
 
-  it('leaves the multiplier null without a policy address', async () => {
+  it('leaves the agent status out without a policy address', async () => {
     const { provider } = fakeProvider({}, { agentStatus: { 7: [1, 0] } });
     const client = new VerificationSignalsClient(provider, VERIFICATION, RESULTS);
-    expect((await client.readServiceVerdicts([{ agentId: 7, services: ['a'] }])).get(7)?.agent)
-      .toEqual({ sameCount: 1, diffCount: 0, pointsMultiplierBps: null });
+    expect((await client.readServiceVerdicts([{ agentId: 7, services: ['a'] }])).get(7))
+      .toEqual({ diff: [], same: [] });
   });
 
   it('reads a configured results address without asking the KBF contract', async () => {

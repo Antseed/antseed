@@ -1,6 +1,5 @@
 import { join } from 'node:path';
 import { isIPv4 } from 'node:net';
-import { withEventCache } from '../verifier/event-cache.js';
 import chalk from 'chalk';
 import {
   DepositsClient,
@@ -12,6 +11,8 @@ import {
   resolveChainConfig,
   resolveContractStack,
   resolveLegacyContractAddresses,
+  VERIFICATION_V2_ADDRESS_KEYS,
+  verificationV2Addresses,
   type ChainConfig,
   type ContractStackResolution,
   type LivePaymentSessions,
@@ -26,11 +27,11 @@ import {
   ChannelStore,
   CHANNEL_KIND,
   CHANNEL_ROLE,
-  VerifierClient,
   ANTSTokenClient,
   SellerPoolsClient,
   SellerPoolsRewardsClient,
   SellerRegistryClient,
+  VerificationV2Suite,
 } from '@antseed/node/payments';
 import { parseCsv } from '@antseed/provider-core';
 import type { Identity } from '@antseed/node';
@@ -173,9 +174,6 @@ type ResolvedCryptoConfig = NonNullable<AntseedConfig['payments']['crypto']> & {
   stakingContractAddress?: string;
   identityRegistryAddress?: string;
   emissionsContractAddress?: string;
-  verificationContractAddress?: string;
-  verificationResultsAddress?: string;
-  verificationDeployBlock?: number;
   legacyEmissionsContractAddress?: string;
   legacyStakingContractAddress?: string;
   legacyEmissionsV1ContractAddress?: string;
@@ -256,16 +254,12 @@ export function requireCryptoConfig(
     washTradingRegistryAddress: crypto.washTradingRegistryAddress || resolved.washTradingRegistryAddress,
     pointsPolicyRegistryAddress: crypto.pointsPolicyRegistryAddress || resolved.pointsPolicyRegistryAddress,
     verificationPointsPolicyAddress: crypto.verificationPointsPolicyAddress || resolved.verificationPointsPolicyAddress,
+    auditorRegistryAddress: resolved.auditorRegistryAddress,
+    verificationRegistryAddress: resolved.verificationRegistryAddress,
+    verificationRewardsAddress: resolved.verificationRewardsAddress,
+    kbfAuditsV2Address: resolved.kbfAuditsV2Address,
+    verificationV2DeployBlock: resolved.verificationV2DeployBlock,
     identityRegistryAddress: crypto.identityRegistryAddress || resolved.identityRegistryAddress,
-    verificationContractAddress: crypto.verificationContractAddress || resolved.verificationContractAddress,
-    // The results address belongs to the KBF contract it was deployed with: a custom KBF address
-    // discovers its own unless it is set too.
-    verificationResultsAddress: crypto.verificationResultsAddress
-      || (crypto.verificationContractAddress ? undefined : resolved.verificationResultsAddress),
-    // The built-in deploy block only describes the built-in address; a custom
-    // address must bring its own block (or scans need an explicit fromBlock).
-    verificationDeployBlock: crypto.verificationDeployBlock
-      ?? (crypto.verificationContractAddress ? undefined : resolved.verificationDeployBlock),
     depositRelayAddress: crypto.depositRelayAddress || resolved.depositRelayAddress,
     evmChainId: resolved.evmChainId,
     explorerApiUrl: crypto.explorerApiUrl ?? resolved.explorerApiUrl,
@@ -443,38 +437,32 @@ export function createLegacyStakingClient(config: AntseedConfig): StakingClient 
 /** Blocks per `eth_getLogs` request unless `verifier.logQueryChunkBlocks` says otherwise: every public Base RPC accepts 1,000. */
 export const VERIFIER_LOG_QUERY_CHUNK_BLOCKS = 1_000
 
-let verifierEventCacheDataDir: string | null = null
-
 /**
- * Keeps the KBF audits contract's events of every verifier client this process creates in
- * `<dataDir>/verifier/chain-cache/`, so scans only read new blocks (`verifier/event-cache.ts`).
- * Called by the verifier commands before they create a client; without it the cache is per process.
+ * The V2 verification contracts as one suite, or null when this chain has none configured (built in or in
+ * `payments.crypto`). Throws when only some of the four addresses are set.
  */
-export function useVerifierEventCache(dataDir: string): void {
-  verifierEventCacheDataDir = dataDir;
-}
-
-/**
- * Create a VerifierClient from the CLI config. Its `ServiceAudited` and `ModelAudited` queries are
- * served from the process's event cache (`withEventCache`).
- */
-export function createVerifierClient(config: AntseedConfig, overrides?: CryptoConfigOverrides): VerifierClient {
+export function createVerificationSuite(config: AntseedConfig, overrides?: CryptoConfigOverrides): VerificationV2Suite | null {
   const crypto = requireCryptoConfig(config, overrides);
-  if (!crypto.verificationContractAddress) {
-    throw new Error('No KBF audits contract address configured. Set payments.crypto.verificationContractAddress in your config file.');
-  }
-  const client = new VerifierClient({
+  const addresses = verificationV2Addresses(crypto);
+  if (!addresses) return null;
+  return new VerificationV2Suite({
+    addresses,
     rpcUrl: crypto.rpcUrl,
     ...fallbackClientOpts(crypto),
-    contractAddress: crypto.verificationContractAddress,
-    ...(crypto.verificationResultsAddress ? { resultsAddress: crypto.verificationResultsAddress } : {}),
     evmChainId: crypto.evmChainId,
     logQueryChunkBlocks: config.verifier?.logQueryChunkBlocks ?? VERIFIER_LOG_QUERY_CHUNK_BLOCKS,
     receiptWaitLimitMs: VERIFIER_RECEIPT_WAIT_LIMIT_MS,
-    ...(crypto.verificationDeployBlock !== undefined ? { deploymentBlock: crypto.verificationDeployBlock } : {}),
+    ...(crypto.verificationV2DeployBlock !== undefined ? { deploymentBlock: crypto.verificationV2DeployBlock } : {}),
   });
-  // stderr: commands such as `verifier check --json` print their result on stdout.
-  return withEventCache(client, verifierEventCacheDataDir, (message) => console.error(chalk.dim(message)));
+}
+
+/** As `createVerificationSuite`, for a command that cannot run without the verification contracts. */
+export function requireVerificationSuite(config: AntseedConfig, overrides?: CryptoConfigOverrides): VerificationV2Suite {
+  const suite = createVerificationSuite(config, overrides);
+  if (!suite) {
+    throw new Error(`The verification contracts are not configured for chain \`${config.payments!.crypto!.chainId}\`. Set their four addresses in payments.crypto (${VERIFICATION_V2_ADDRESS_KEYS.map((key) => `${key}Address`).join(', ')}).`);
+  }
+  return suite;
 }
 
 /**

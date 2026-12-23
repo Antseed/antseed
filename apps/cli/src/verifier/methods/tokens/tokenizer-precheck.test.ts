@@ -1504,3 +1504,64 @@ test('a pre-check that decides nothing leaves the seller to its questions, which
   assert.deepEqual(result.tokenizerPrecheck, { rule: TOKENIZER_PRECHECK_RULE.id, outcome: 'inconclusive' })
   assert.match(evidence.tokenizerPrecheck!.reason!, /could not be read/)
 })
+
+test('an encrypted signed request (antseed_e2e) with plaintext usage is left unmeasured and validates cleanly', async () => {
+  const reference = await measuredReference()
+  const encryptedEnvelope = new TextEncoder().encode(JSON.stringify({
+    model: SERVICE,
+    stream: false,
+    max_tokens: 64,
+    antseed_e2e: { v: 3, recipients: [], ct: 'opaque-ciphertext' },
+  }))
+  const fetchFn: typeof fetch = async (_url, init) => {
+    const requestId = new Headers(init?.headers).get('x-antseed-request-id')!
+    return Response.json({ usage: { prompt_tokens: 140 } }, { headers: { 'x-antseed-request-id': requestId } })
+  }
+  const responseAuthReader: ResponseAuthReader = {
+    async waitForVerified(input) {
+      return {
+        requestId: input.requestId,
+        status: 'verified',
+        responseAuth: signedRecord(input),
+        signedPreimages: {
+          encoding: 'antseed-http-codec-v1',
+          signatureEncoding: 'antseed-response-auth-signing-v1',
+          requestBase64: signedRequestBase64(input.requestId, encryptedEnvelope),
+          responseBase64: Buffer.from(encodeHttpResponse({
+            requestId: input.requestId,
+            statusCode: 200,
+            headers: {},
+            body: new TextEncoder().encode(JSON.stringify({ usage: { prompt_tokens: 140 } })),
+          })).toString('base64'),
+          responseAuthSigningBase64: 'AA==',
+          requestHash: `0x${'44'.repeat(32)}`,
+          responseHash: `0x${'55'.repeat(32)}`,
+        },
+        failureReason: null,
+      }
+    },
+    close() {},
+  }
+  const record = await runTokenizerPrecheck({
+    proxyBaseUrl: 'http://127.0.0.1:8390/',
+    peerId: PEER_ID,
+    service: SERVICE,
+    reference,
+    responseAuthReader,
+    limiter: new ConcurrencyLimiter(2),
+    fetchFn,
+  })
+  assert.equal(record.outcome, 'inconclusive')
+  assert.equal(record.rounds[0]!.seller[0]!.base.signedInputTokens, null)
+  assert.equal(record.rounds[0]!.seller[0]!.base.cachedInput, false)
+  assert.equal(record.rounds[0]!.seller[0]!.base.failureReason, 'the request the seller signed is not the call\'s request')
+  assert.doesNotThrow(() => validateTokenizerPrecheck(record, PEER_ID))
+
+  // Tampering the unmeasured record to claim the encrypted response's count still fails validation.
+  const tampered = structuredClone(record)
+  tampered.rounds[0]!.seller[0]!.base.signedInputTokens = 140
+  assert.throws(
+    () => validateTokenizerPrecheck(tampered, PEER_ID),
+    /round 1: the seller's signed request is not the round's text/,
+  )
+})

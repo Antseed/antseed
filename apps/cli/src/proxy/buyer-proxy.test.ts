@@ -2383,6 +2383,109 @@ test('peer refresh drops services a seller stopped advertising', () => {
   assert.equal(cached[0]!.lastReachedAt, advertised.lastReachedAt)
 })
 
+test('peer refresh clears persisted active verification status on a partial read confirming policy inactivity', () => {
+  const persisted = parsePersistedPeers({
+    discoveredPeers: [{
+      peerId: validPeerId,
+      providers: ['openai'],
+      lastSeen: Date.now(),
+      onChainUsageEpoch: 22,
+      onChainUsageShareBps: 500,
+      onChainPoolPowerShareBps: 500,
+      onChainWashFlagged: false,
+      onChainDiffServices: ['model-a'],
+      onChainVerificationStatus: { sameCount: 0, diffCount: 1, sellerMultiplierBps: 4_000, buyerMultiplierBps: 4_000, anyFault: true, policyActive: true },
+      onChainVerificationAgentFetchedAt: Date.now() - 60_000,
+      onChainVerificationFetchedAt: Date.now() - 60_000,
+    }],
+  }, Date.now())[0]!
+  const scoreWithPenalty = persisted.onChainReputationScore!
+  assert.ok(scoreWithPenalty > 0, 'persisted peer has a non-zero trust score')
+  const persistedFetchedAt = persisted.onChainVerificationFetchedAt
+  const proxy = makeBuyerProxyWithPeers([])
+  ;(proxy as any)._replacePeers([persisted])
+  // Simulate cold-restart partial refresh: policy inactivity confirmed, but service verdicts failed (no fetchedAt).
+  const partialRefresh: PeerInfo = {
+    peerId: persisted.peerId,
+    providers: ['openai'],
+    lastSeen: Date.now(),
+    onChainUsageEpoch: 22,
+    onChainUsageShareBps: 500,
+    onChainPoolPowerShareBps: 500,
+    onChainWashFlagged: false,
+    onChainVerificationPolicyInactive: true,
+  }
+  ;(proxy as any)._replacePeers([partialRefresh])
+  const cached = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
+  assert.equal(cached.onChainVerificationStatus, undefined)
+  assert.equal(cached.onChainVerificationAgentFetchedAt, undefined)
+  assert.equal(cached.onChainVerificationPolicyInactive, undefined)
+  assert.deepEqual(cached.onChainDiffServices, ['model-a'])
+  assert.equal(cached.onChainVerificationFetchedAt, persistedFetchedAt)
+  assert.ok(cached.onChainReputationScore! > scoreWithPenalty)
+})
+
+test('complete inactive-policy status read clears carry-forward peers while preserving refreshed peer inactive status', () => {
+  const now = Date.now()
+  const carriedPeerId = 'b'.repeat(40)
+  const [refreshedSeed, carriedSeed] = parsePersistedPeers({
+    discoveredPeers: [
+      {
+        peerId: validPeerId,
+        providers: ['openai'],
+        lastSeen: now,
+        onChainUsageEpoch: 22,
+        onChainUsageShareBps: 500,
+        onChainPoolPowerShareBps: 500,
+        onChainWashFlagged: false,
+        onChainVerificationStatus: { sameCount: 0, diffCount: 1, sellerMultiplierBps: 4_000, buyerMultiplierBps: 4_000, anyFault: true, policyActive: true },
+        onChainVerificationAgentFetchedAt: now - 60_000,
+        onChainVerificationFetchedAt: now - 60_000,
+      },
+      {
+        peerId: carriedPeerId,
+        providers: ['openai'],
+        lastSeen: now,
+        onChainUsageEpoch: 22,
+        onChainUsageShareBps: 500,
+        onChainPoolPowerShareBps: 500,
+        onChainWashFlagged: false,
+        onChainVerificationStatus: { sameCount: 0, diffCount: 1, sellerMultiplierBps: 4_000, buyerMultiplierBps: 4_000, anyFault: true, policyActive: true },
+        onChainVerificationAgentFetchedAt: now - 60_000,
+        onChainVerificationFetchedAt: now - 60_000,
+      },
+    ],
+  }, now)
+  const carriedScoreWithPenalty = carriedSeed!.onChainReputationScore!
+  const proxy = makeBuyerProxyWithPeers([])
+  ;(proxy as any)._replacePeers([refreshedSeed!, carriedSeed!])
+
+  // Complete successful read for validPeerId confirms policyActive: false (and carries batch policy-inactive marker),
+  // while carriedPeerId is absent from this scan and carried forward.
+  const completeInactiveRefresh: PeerInfo = {
+    peerId: refreshedSeed!.peerId,
+    providers: ['openai'],
+    lastSeen: now,
+    onChainUsageEpoch: 22,
+    onChainUsageShareBps: 500,
+    onChainPoolPowerShareBps: 500,
+    onChainWashFlagged: false,
+    onChainVerificationStatus: { sameCount: 0, diffCount: 1, sellerMultiplierBps: 4_000, buyerMultiplierBps: 4_000, anyFault: true, policyActive: false },
+    onChainVerificationAgentFetchedAt: now,
+    onChainVerificationFetchedAt: now,
+    onChainVerificationPolicyInactive: true,
+  }
+  ;(proxy as any)._replacePeers([completeInactiveRefresh])
+  const peers = (proxy as any)._cachedPeers as PeerInfo[]
+  const refreshed = peers.find((p) => p.peerId === validPeerId)!
+  const carried = peers.find((p) => p.peerId === carriedPeerId)!
+  assert.equal(refreshed.onChainVerificationStatus?.policyActive, false)
+  assert.equal(refreshed.onChainVerificationPolicyInactive, undefined)
+  assert.equal(carried.onChainVerificationStatus, undefined)
+  assert.equal(carried.onChainVerificationAgentFetchedAt, undefined)
+  assert.ok(carried.onChainReputationScore! > carriedScoreWithPenalty)
+})
+
 test('peer refresh control endpoint triggers immediate refresh', async () => {
   const refreshedPeer = makePeer('a', ['anthropic'])
   const proxy = makeBuyerProxyWithPeers([], [refreshedPeer])
@@ -5431,16 +5534,24 @@ test('parsePersistedPeers keeps a fresh verification penalty on the restored tru
     onChainTotalVolumeUsdcMicros: 100_000_000,
     onChainWashFlagged: false,
     onChainSameServices: ['Claude-Opus-5.5'],
-    onChainVerificationStatus: { sameCount: 2, diffCount: 4, pointsMultiplierBps: 4_000 },
+    onChainVerificationStatus: { sameCount: 2, diffCount: 4, sellerMultiplierBps: 4_000, buyerMultiplierBps: 4_000, anyFault: true, policyActive: true },
     onChainVerificationFetchedAt: NOW - 60_000,
   }
   const [fresh] = parsePersistedPeers({ discoveredPeers: [entry] }, NOW)
   const [raw] = parsePersistedPeers({ discoveredPeers: [{ ...entry, onChainVerificationStatus: undefined }] }, NOW)
   assert.deepEqual(fresh?.onChainSameServices, ['claude-opus-5.5'])
-  assert.deepEqual(fresh?.onChainVerificationStatus, { sameCount: 2, diffCount: 4, pointsMultiplierBps: 4_000 })
+  assert.deepEqual(fresh?.onChainVerificationStatus, { sameCount: 2, diffCount: 4, sellerMultiplierBps: 4_000, buyerMultiplierBps: 4_000, anyFault: true, policyActive: true })
   assert.ok(Math.abs(fresh!.onChainReputationScore! - raw!.onChainReputationScore! * 0.4) < 1e-9)
   const [stale] = parsePersistedPeers({ discoveredPeers: [{ ...entry, onChainVerificationFetchedAt: NOW - 16 * 60_000 }] }, NOW)
   assert.equal(stale?.onChainReputationScore, raw?.onChainReputationScore)
+  const [staleAgent] = parsePersistedPeers({ discoveredPeers: [{ ...entry, onChainVerificationAgentFetchedAt: NOW - 16 * 60_000 }] }, NOW)
+  assert.equal(staleAgent?.onChainReputationScore, raw?.onChainReputationScore)
+  assert.equal(staleAgent?.onChainVerificationAgentFetchedAt, NOW - 16 * 60_000)
+  // A buyer upgraded from a release that knew only V1: its state holds one multiplier for the seller and its buyers.
+  const v1 = (pointsMultiplierBps: unknown) => parsePersistedPeers({ discoveredPeers: [{ ...entry, onChainVerificationStatus: { sameCount: 2, diffCount: 4, pointsMultiplierBps } }] }, NOW)[0]
+  assert.deepEqual(v1(4_000)?.onChainVerificationStatus, { sameCount: 2, diffCount: 4, sellerMultiplierBps: 4_000, buyerMultiplierBps: 4_000, anyFault: false, policyActive: true })
+  assert.equal(v1(4_000)?.onChainReputationScore, fresh?.onChainReputationScore)
+  for (const unusable of [null, -1, '4000']) assert.equal(v1(unusable)?.onChainVerificationStatus, undefined)
   const [junk] = parsePersistedPeers({ discoveredPeers: [{ ...entry, onChainVerificationStatus: { sameCount: -1, diffCount: 'x' } }] }, NOW)
   assert.equal(junk?.onChainVerificationStatus, undefined)
 })
