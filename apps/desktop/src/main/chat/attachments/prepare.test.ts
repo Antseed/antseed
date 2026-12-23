@@ -112,6 +112,34 @@ test('text, JSON, and CSV attachments preserve content and filenames', async () 
   assert.match(prompt, /a,b/);
 });
 
+/** `text` as Windows tools save it: UTF-16, little-endian unless `bigEndian`, after a byte order mark. */
+function utf16(text: string, { bigEndian = false } = {}): Buffer {
+  const encoded = Buffer.from(`\uFEFF${text}`, 'utf16le');
+  return bigEndian ? encoded.swap16() : encoded;
+}
+
+test('UTF-16 text files are read in their own encoding', async () => {
+  const prepared = await prepareChatAttachments([
+    rawAttachment('output.log', 'text/plain', utf16('Début: 3 erreurs 🚫')),
+    rawAttachment('sales.csv', 'text/csv', utf16('Città\tTotale\nForlì\t12', { bigEndian: true })),
+    rawAttachment('bundle.zip', 'application/zip', Buffer.from(zipSync({ 'notes/übersicht.txt': utf16('Größe: 5 m²') }))),
+  ]);
+
+  const bodies = prepared.map((attachment) => attachment.text ?? '');
+  assert.ok(bodies[0]!.endsWith('>\nDébut: 3 erreurs 🚫\n</file>'), bodies[0]);
+  assert.ok(bodies[1]!.endsWith('>\nCittà\tTotale\nForlì\t12\n</file>'), bodies[1]);
+  assert.ok(bodies[2]!.includes('>\nGröße: 5 m²\n<'), bodies[2]);
+});
+
+test('UTF-8 text files keep their characters, with or without a byte order mark', async () => {
+  const prepared = await prepareChatAttachments([
+    rawAttachment('plain.txt', 'text/plain', 'Größe 🚫'),
+    rawAttachment('marked.txt', 'text/plain', '\uFEFFGröße 🚫'),
+  ]);
+
+  for (const attachment of prepared) assert.ok(attachment.text!.endsWith('>\nGröße 🚫\n</file>'), attachment.text);
+});
+
 test('size limits and extracted text limits are enforced', async () => {
   const limits: AttachmentPreparationLimits = {
     maxAttachments: 5,
