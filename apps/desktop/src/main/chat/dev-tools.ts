@@ -2,6 +2,7 @@ import { type Static, Type } from '@sinclair/typebox';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { createConnection } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 import { LOCALHOST } from '../constants.js';
 import type { ToolDefinition } from '@mariozechner/pi-coding-agent';
 
@@ -69,8 +70,8 @@ const StartDevServerParams = Type.Object({
   ),
 });
 
-/** Track running dev servers so we can kill them on new starts. */
-const runningDevServers = new Map<string, { pid: number; kill: () => void }>();
+/** Process id of the dev server running in each folder, so a new start there replaces it. */
+const runningDevServers = new Map<string, number>();
 
 function getDevServerShell(command: string): { file: string; args: string[] } {
   if (process.platform === 'win32') {
@@ -88,7 +89,7 @@ function getDevServerShell(command: string): { file: string; args: string[] } {
   };
 }
 
-function killDetachedDevServer(pid: number): void {
+function killDetachedDevServer(pid: number, signal: 'SIGTERM' | 'SIGKILL'): void {
   if (process.platform === 'win32') {
     const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
       stdio: 'ignore',
@@ -98,7 +99,31 @@ function killDetachedDevServer(pid: number): void {
     return;
   }
 
-  process.kill(-pid, 'SIGTERM');
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    // Nothing is left of it.
+  }
+}
+
+/** Whether the server, or anything its command started, is still there (on Windows, the command alone). */
+function isDevServerAlive(pid: number): boolean {
+  try {
+    process.kill(process.platform === 'win32' ? pid : -pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Stops a dev server and waits until it is gone, so its port is free again. */
+async function stopDevServer(pid: number): Promise<void> {
+  for (const [signal, timeoutMs] of [['SIGTERM', 5_000], ['SIGKILL', 1_000]] as const) {
+    killDetachedDevServer(pid, signal);
+    const deadline = Date.now() + timeoutMs;
+    while (isDevServerAlive(pid) && Date.now() < deadline) await delay(50);
+    if (!isDevServerAlive(pid)) return;
+  }
 }
 
 function waitForPort(port: number, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
@@ -142,10 +167,11 @@ export function createStartDevServerTool(sendToRenderer?: SendToRenderer): ToolD
         };
       }
 
-      const prev = runningDevServers.get(cwd);
-      if (prev) {
-        try { prev.kill(); } catch { /* ignore */ }
+      // Checked again after each wait: a second call for this folder may have
+      // started its own server meanwhile.
+      for (let previous = runningDevServers.get(cwd); previous !== undefined; previous = runningDevServers.get(cwd)) {
         runningDevServers.delete(cwd);
+        await stopDevServer(previous);
       }
 
       let output = '';
@@ -171,7 +197,8 @@ export function createStartDevServerTool(sendToRenderer?: SendToRenderer): ToolD
       child.unref();
 
       child.on('exit', () => {
-        runningDevServers.delete(cwd);
+        // A newer server may have taken this folder's place already.
+        if (runningDevServers.get(cwd) === child.pid) runningDevServers.delete(cwd);
       });
 
       const collectOutput = (chunk: Buffer) => {
@@ -193,11 +220,7 @@ export function createStartDevServerTool(sendToRenderer?: SendToRenderer): ToolD
         exitCode = code;
       });
 
-      const killFn = () => {
-        try { killDetachedDevServer(child.pid!); } catch { /* ignore */ }
-      };
-
-      runningDevServers.set(cwd, { pid: child.pid, kill: killFn });
+      runningDevServers.set(cwd, child.pid);
 
       // Wait for the server to become ready
       const startTime = Date.now();
