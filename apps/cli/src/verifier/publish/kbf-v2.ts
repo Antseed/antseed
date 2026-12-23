@@ -4,10 +4,11 @@ import { checkLabel, type AuditCheckId } from '../audit-checks.js'
 import { mapConcurrently } from '../audit-concurrency.js'
 import { failureBlame } from '../failure-blame.js'
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
+import { ownAgents } from '../own-agents.js'
 import { MODEL_CHECK_BITS, modelCheckFlag, projectModel, type ModelProjection } from './projection.js'
 import { revertReason } from './outcome.js'
 import {
-  guardRows, pruneAuditToKept, recheckRows, rowAuditedAt, sameCheckCandidate, selfOwnedAgents, sortRows,
+  guardRows, pruneAuditToKept, recheckRows, rowAuditedAt, sameCheckCandidate, sortRows,
   type DroppedRow, type GuardedRow, type ModuleGuards, type RecheckInput,
 } from './v2-common.js'
 
@@ -16,7 +17,7 @@ const ROW_READ_CONCURRENCY = 8
 /**
  * The KBF V2 audit of one prepared model audit: each seller's model verdict alone (`projectModel`), for the current
  * epoch only. A DIFF names the checks of the model tests that flagged it. Rows go out only when this auditor holds the
- * KBF role now, the agent is not its own or its payout's, the report of its payout address this round (verdict or checks)
+ * KBF role now, the agent is not its own (`isOwnAgent`), the report of its payout address this round (verdict or checks)
  * differs and the guards (`guardRows`) let it through; a DIFF also needs its evidence published (`allowDiff`). Every SAME
  * of a seller goes out: the contract counts one bonus per model across its services. The evidence holds exactly the rows
  * sent, and a row that answers a waiting DIFF names it there (`pruneAuditToKept`).
@@ -51,7 +52,7 @@ export async function prepareKbfV2(input: {
   }
   const payout = await suite.auditorRegistry.payoutOfAt(self, epoch)
   const rows = audit.evidence.results
-  const own = await selfOwnedAgents(suite, rows.map((row) => BigInt(row.agentId)), self, payout)
+  const own = await ownAgents(suite, epoch, rows.map((row) => BigInt(row.agentId)), self, payout)
   const dropped: DroppedRow[] = []
   const drop = (row: ModelAuditSellerResultV1, reason: string, code: string, held = false) => dropped.push({
     agentId: BigInt(row.agentId), serviceHash: row.serviceHash, reason, code, ...(held ? { held: true as const } : {}),
@@ -59,7 +60,7 @@ export async function prepareKbfV2(input: {
   const projected: Array<{ row: ModelAuditSellerResultV1; agentId: bigint; model: ModelProjection }> = []
   for (const row of rows) {
     const agentId = BigInt(row.agentId)
-    if (own.has(agentId)) { drop(row, 'the agent is owned by this auditor or its payout address', 'self-audit'); continue }
+    if (own.has(agentId)) { drop(row, 'the agent is owned by this auditor, its payout address or another key with that payout address', 'self-audit'); continue }
     const readings = audit.readings?.[resultTimeKey(agentId, row.serviceHash)]
     if (!readings) { drop(row, 'no readings for this result', 'no-readings'); continue }
     const model = projectModel(readings)

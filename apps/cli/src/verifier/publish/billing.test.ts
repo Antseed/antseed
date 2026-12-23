@@ -8,12 +8,15 @@ import {
 } from '@antseed/node/payments'
 import type { AuditCheckId, CheckReading } from '../audit-checks.js'
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit, type ResultReadings } from '../model-audit.js'
+import { NODE_ERROR, UNKNOWN_AGENT } from '../own-agents.test-support.js'
 import { describeChecks, prepareBilling, recheckBilling, sendBilling } from './billing.js'
 import { decide, type FirstFlag } from '../same-check.js'
 import type { ModuleGuards } from './v2-common.js'
 
 const SELF = getAddress('0x' + '1'.repeat(40))
 const PAYOUT = getAddress('0x' + '5'.repeat(40))
+/** Another key of this auditor's operator: the same payout address in epoch 12, its own in any other. */
+const SIBLING = getAddress('0x' + '4'.repeat(40))
 const SELLER_OWNER = getAddress('0x' + '9'.repeat(40))
 const MODEL = 'example-model'
 const SERVICE_HASH = '0x' + 'ab'.repeat(32)
@@ -29,7 +32,8 @@ interface FakeInput {
   reported?: { verdict: number; flags: number }
   reportedBy?: string
   payout?: string
-  owner?: string
+  /** Who owns the sellers' agents, or why the read failed. */
+  owner?: string | Error
   canAct?: boolean
   /** The chain's current epoch; default 12, the audited one. */
   epoch?: bigint
@@ -46,7 +50,7 @@ function fakeSuite(input: FakeInput = {}) {
     registry: { currentEpoch: async () => input.epoch ?? 12n },
     auditorRegistry: {
       canActAt: async (...args: unknown[]) => { asked.push(args); return input.canAct ?? true },
-      payoutOfAt: async () => payout,
+      payoutOfAt: async (address: string, epoch: bigint) => (address === SELF || (address === SIBLING && epoch === 12n) ? payout : address),
     },
     agentOwners: async (ids: readonly bigint[]) => ids.map(() => input.owner ?? SELLER_OWNER),
     billing: {
@@ -143,11 +147,19 @@ test('the same verdict with other check bits goes out again', async () => {
   assert.deepEqual(sent((await prepare([fault('7')], { reported: other })).results), [[7n, BILLING_VERDICT.FAULT, INPUT]])
 })
 
-test('a seller owned by the key or by its payout address is left out', async () => {
-  for (const owner of [SELF, PAYOUT]) {
-    assert.deepEqual(codes(await prepare([clean('7')], { payout: PAYOUT, owner })), [[7n, 'self-audit']], owner)
+test('two keys with one payout: a seller owned by the key, its payout address or the other key is left out', async () => {
+  for (const owner of [SELF, PAYOUT, SIBLING]) {
+    const prepared = await prepare([clean('7')], { payout: PAYOUT, owner })
+    assert.deepEqual([prepared.audit, codes(prepared)], [null, [[7n, 'self-audit']]], owner)
   }
   assert.deepEqual(codes(await prepare([clean('7')], { payout: PAYOUT })), [])
+})
+
+test('an owner that cannot be read stops the billing audit; an agent the registry does not know is nobody\'s own', async () => {
+  for (const owner of [new Error('request timeout'), NODE_ERROR]) {
+    await assert.rejects(prepare([clean('7')], { payout: PAYOUT, owner }), /could not read who owns agent 7: /)
+  }
+  assert.deepEqual(codes(await prepare([clean('7')], { payout: PAYOUT, owner: UNKNOWN_AGENT })), [])
 })
 
 test('a row left out keeps nothing in the evidence, its references, its audit files, its rules or its audit time', async () => {

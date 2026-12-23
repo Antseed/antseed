@@ -832,7 +832,8 @@ A DIFF is submitted as found: it is one auditor's report, and the contract
 records it only once a second auditor confirms it with the same check (`antseed
 verifier assignment` shows each model's confirmer). The contract counts payout
 addresses, not keys: auditors that share a payout address are one auditor, so they
-never confirm each other, and a result one of them already reported is not sent again.
+never confirm each other or audit each other's sellers, and a result one of them already
+reported is not sent again.
 After a submit the CLI lists the results still waiting for another auditor (`agent 1234: DIFF 1/2`). Auditors don't recheck their own DIFFs; the
 confirmer's independent audit is the second check.
 

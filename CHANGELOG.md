@@ -9,7 +9,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Added
 
 - Contracts: a new verification core of four contracts, with the deployment migration `M006`. `AntseedAuditorRegistry` holds the auditors, their roles, profiles and payout addresses. `AntseedVerificationRegistry` combines verification modules into one points multiplier for the seller and one for its buyers, and is itself the points modifier, off until its owner switches it on. `AntseedVerificationRewards` pays auditors from one credit pool per epoch that every approved audit module feeds, split in proportion to credits subject to a default cap of 20% of the epoch budget per payout address (with any excess from that share minted to the emissions reserve): an audit counts only in the epoch it is made in, and the epoch's rewards become claimable as soon as it ends (its owner can add a delay of up to 8 epochs). Each epoch is claimed on its own, by the auditor or by anyone for the auditor's payout address. `AntseedKbfAuditsV2` holds the model verdicts; services of one seller that sell the same model earn one `SAME` bonus, not one each. They are not deployed on Base mainnet yet.
-- Contracts: the auditor registry's owner can send an auditor's rewards to another payout address (`setAuditorPayout`), from the next epoch on, or at once for an auditor that never held a role. Reports, quorums and credits count payout addresses, so auditors that share one are a single vote.
+- Contracts: the auditor registry's owner can send an auditor's rewards to another payout address (`setAuditorPayout`), from the next epoch on, or at once for an auditor that never held a role. Reports, quorums and credits count payout addresses, so auditors that share one are a single vote, and they can't audit each other's sellers. `verifier run` leaves an auditor's own sellers out, so it doesn't pay for an audit the contract skips. When it can't check a model's sellers on-chain, it skips that model until the next try and still audits the others.
 - Verifier (`@antseed/cli`): `verifier v2-status` shows your auditor roles, payout address, the epoch and how the contracts are set, and `verifier rewards --recipient <address>` lets an auditor view or claim credits earned under a previous payout address.
 - Contracts: two optional modules of the verification core, with the deployment migration `M008`. `AntseedBillingAudits` holds a `CLEAN`, `FAULT` or `UNDETERMINED` billing result per seller service, under five checks: input overbilling (a 10% points cut), output overbilling, impossible cache use and tokenizer mismatch (50% each), and charges above the signed usage (observed only). A `FAULT` needs auditors with two different payout addresses that flag the same check, and replacing one that still counts takes a `CLEAN` from two of them. While it counts, it cuts the points of the seller and its buyers and turns the seller's bonuses off. Billing audits, like model audits, count only in the epoch they are made in and credit the same shared rewards pool. `AntseedEpochBoundaries` records each epoch's first block, proven from the block headers, and anyone can do it. They are not deployed on Base mainnet yet.
 - Verifier (`@antseed/cli`): each first audit of a seller now also runs an input overhead check (one long text, whose signed input total is compared with the model's count) and a billing check (an agent conversation of 23 short calls in the seller's own API, whose signed input, output and cache use are compared with what was sent and delivered). They cost extra seller and reference requests per audit.
@@ -34,7 +34,11 @@ This project uses selective package publishing. Each release entry lists the pub
 - Breaking for SDK users (`@antseed/node/payments`): `VerifierClient`, the auditor client for the earlier verification contracts, and its types `VerifierClientConfig`, `SubmitModelAuditInput`, `AuditorSetEvent`, `AuditorCredits`, `RequiredReports` and `VerifierServiceStatus`. `ServiceAuditedEvent` and `ModelAuditedEvent` now describe the new contracts' events, and `onChainVerificationStatus` on a peer has `sellerMultiplierBps` and `buyerMultiplierBps` instead of `pointsMultiplierBps`. Use `VerificationV2Suite` with the new contracts, or keep your current version for the earlier ones.
 - `@antseed/node` and `@antseed/cli`: the `payments.crypto.verificationDeployBlock` key and `verifier submit --publish-only`.
 
-## 2026-12-23 — CLI 0.1.287, Node 0.2.209
+### Fixed
+
+- Gateway console sign-up: a sign-up started from an invite link can only finish with that invite. Once the link is used, replaced or cancelled, a sign-up already under way from it is refused and adds no sign-in method. Single sign-on uses up its sign-up ticket in the same step that activates the member. A member an admin enabled before upgrading to CLI 0.1.287 now counts as joined (a new migration), so they can be enabled again instead of being treated as an invitee.
+
+## 2026-12-23 — CLI 0.1.287, Node 0.2.209, Desktop 0.2.118
 
 ### Packages
 
@@ -45,6 +49,10 @@ This project uses selective package publishing. Each release entry lists the pub
 - `@antseed/web-sdk@0.1.64`
 - `@antseed/payments@0.1.136`
 - `@antseed/ants@0.1.95`
+
+### Desktop
+
+- `@antseed/desktop@0.2.118`
 
 ### Changed
 

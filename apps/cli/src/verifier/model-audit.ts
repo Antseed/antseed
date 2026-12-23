@@ -385,7 +385,7 @@ async function questionSetRetired(
 /**
  * Results per transaction, far below the contract's 256: Base rejects a transaction with a gas limit above 16,777,216.
  * Measured on an Anvil fork of Base, the costliest first-time row (a DIFF on a staked seller while one report is
- * enough) takes 265k gas, so 47 of them fit with the 30% gas buffer.
+ * enough) takes 269k gas, so 47 of them fit with the 30% gas buffer.
  */
 const RESULTS_PER_MODEL_AUDIT = 40
 

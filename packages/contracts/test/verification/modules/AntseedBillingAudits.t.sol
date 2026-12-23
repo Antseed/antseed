@@ -343,6 +343,29 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(_credits(sellerOwner), 1, "honest staked agent in batch still credited");
     }
 
+    function test_selfAudit_anotherKeyWithTheSamePayout() public {
+        address operator = address(0xC01D);
+        _payoutNow(auditorA, operator);
+        _payoutNow(auditorB, operator);
+        vm.prank(auditorA);
+        uint256 ofA = identity.register();
+        pools.setPower(ofA, EPOCH, 1e18);
+
+        vm.expectEmit(true, true, false, false, address(billing));
+        emit AntseedVerificationModuleBase.SelfAuditSkipped(ofA, MODEL_A);
+        _submitAt(auditorB, EPOCH, MODEL_A, _list(_res(ofA, SERVICE_A, CLEAN, 0)));
+        _submitAt(auditorB, EPOCH, MODEL_A, _list(_res(ofA, SERVICE_B, FAULT, INPUT)));
+        assertEq(uint8(billing.liveBillingVerdict(ofA, SERVICE_A)), uint8(NONE), "no verdict");
+        bytes32 key = billing.reportKey(EPOCH, ofA, SERVICE_B, MODEL_A, billing.reportRound(ofA, SERVICE_B));
+        (AntseedBillingAudits.BillingVerdict verdict,) = billing.reportOf(key, operator);
+        assertEq(uint8(verdict), uint8(NONE), "no vote");
+        assertEq(_credits(operator), 0, "no credit");
+
+        // Another operator audits it.
+        _submitAt(auditorC, EPOCH, MODEL_A, _list(_res(ofA, SERVICE_A, CLEAN, 0)));
+        assertEq(uint8(billing.liveBillingVerdict(ofA, SERVICE_A)), uint8(CLEAN));
+    }
+
     function test_validation_resultsAndFlags() public {
         vm.startPrank(auditorA);
         vm.expectRevert(VerificationLib.InvalidUri.selector);

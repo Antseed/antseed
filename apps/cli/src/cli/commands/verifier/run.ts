@@ -173,6 +173,7 @@ import {
   type ConfirmationTarget,
 } from '../../../verifier/pending-confirmations.js'
 import { readModuleReports } from '../../../verifier/module-reports.js'
+import { ownAgents } from '../../../verifier/own-agents.js'
 import { auditFinishedAt, resultTimeKey, sentAuditTimes } from '../../../verifier/model-audit.js'
 import { closeFinishedWindowsRecovering, recoveringFirstLooks } from '../../../verifier/first-look-recovery.js'
 import { ownReportFinishedAt } from '../../../verifier/submission-delta.js'
@@ -554,7 +555,7 @@ async function confirmationsFrom(client: V2ReportSource, input: Parameters<typeo
       for (const entry of pending) {
         const who = entry.mine ? 'for this auditor'
           : entry.disputed ? 'two auditors disagree, nobody else is asked'
-            : entry.confirmer ? `confirmer ${entry.confirmer}` : 'every approved auditor has reported'
+            : entry.confirmer ? `confirmer ${entry.confirmer}` : 'every other approved auditor has reported or owns the seller'
         console.log(chalk.cyan(`  ${entry.model}: agent ${entry.agentId} ${describeTallies(entry.waiting)} (${who})`))
       }
     }
@@ -1036,6 +1037,25 @@ export async function runVerifierRound(
         } catch (error) {
           // No verification contracts configured: nothing this run audits can be submitted, so nothing can clear a DIFF.
           console.warn(chalk.yellow(`Could not read recent DIFFs: ${asError(error).message}`))
+        }
+      }
+      // A seller of this auditor's own operator is not audited: the contract leaves its result out (`isOwnAgent`), so it
+      // would be paid for nothing. Without an auditor identity nothing this run audits can be submitted anyway.
+      let ownSellersOf: ((agentIds: readonly bigint[]) => Promise<Set<bigint>>) | null = null
+      if (configuredSuite && epochWindow.source === 'onchain' && kbfModuleAttached) {
+        const me = await (async () => resolveAuditorAddress({ config: config.verifier, dataDir: globalOptions.dataDir, flag: options.auditor }))()
+          .then((auditor) => auditor.address, () => null)
+        const known = new Map<bigint, boolean>()
+        const epoch = BigInt(epochWindow.epoch)
+        if (me !== null) {
+          ownSellersOf = async (agentIds) => {
+            const unread = agentIds.filter((agentId) => !known.has(agentId))
+            if (unread.length > 0) {
+              const own = await ownAgents(configuredSuite, epoch, unread, me, await configuredSuite.auditorRegistry.payoutOfAt(me, epoch))
+              for (const agentId of unread) known.set(agentId, own.has(agentId))
+            }
+            return new Set(agentIds.filter((agentId) => known.get(agentId)))
+          }
         }
       }
       const judgedByOthers = new Map<string, number>()
@@ -1689,9 +1709,33 @@ export async function runVerifierRound(
           // A closed audit window audits nobody new (`auditsPeer`), so no seller is counted above: without a
           // confirmation to audit, the model is finished for the epoch, not a model nobody advertises.
           const windowClosed = auditWindows.get(model)?.state === 'closed'
-          return { model, skipped, targets, doneCount, windowClosed, held: [] as HeldSeller[] }
+          return { model, skipped, targets, doneCount, windowClosed, held: [] as HeldSeller[], own: [] as HeldSeller[] }
         }
         type PlannedModel = ReturnType<typeof planModel>
+        // Takes the operator's own sellers out of a model's plan. A failed read fails the plan, like the DIFF hold's.
+        const leaveOutOwnSellers = async (planned: PlannedModel): Promise<PlannedModel> => {
+          const agentOf = (target: PlannedModel['targets'][number]) => (target.peer.onChainAgentId == null ? null : BigInt(target.peer.onChainAgentId))
+          const agentIds = planned.targets.flatMap((target) => agentOf(target) ?? [])
+          if (!ownSellersOf || agentIds.length === 0) return planned
+          let ownIds: Set<bigint>
+          try {
+            ownIds = await ownSellersOf(agentIds)
+          } catch (error) {
+            throw new Error(
+              `could not read whether ${planned.model}'s sellers are this auditor's own (${asError(error).message}), so they were not audited: `
+              + 'the contract leaves out a result on an own seller. `verifier watch` tries again at its next tick.',
+            )
+          }
+          const isOwn = (target: PlannedModel['targets'][number]) => { const agentId = agentOf(target); return agentId !== null && ownIds.has(agentId) }
+          const own = planned.targets.filter(isOwn).map((target): HeldSeller => {
+            const agentId = String(target.peer.onChainAgentId)
+            const reason = 'the seller belongs to this auditor\'s own operator, and the contract leaves such a result out'
+            const key = confirmationPlanKey(planned.model, agentId)
+            if (auditedConfirmations.delete(key)) confirmationSkipReasons.set(key, [reason])
+            return { peerId: target.peer.peerId, agentId, service: target.service, reason }
+          })
+          return { ...planned, targets: planned.targets.filter((target) => !isOwn(target)), own }
+        }
         // Takes the sellers the DIFF hold covers out of a model's plan. A held confirmation stays waiting,
         // with the hold as its reason. A failed read fails the plan: auditing the seller could clear its DIFF.
         const applyDiffHolds = async (planned: PlannedModel): Promise<PlannedModel> => {
@@ -1722,9 +1766,26 @@ export async function runVerifierRound(
           }
           return { ...planned, targets, held }
         }
+        const planAudits = async (model: string, peers: readonly PeerInfo[], snapshot: typeof proxy = proxy): Promise<PlannedModel> => (
+          applyDiffHolds(await leaveOutOwnSellers(planModel(model, peers, snapshot)))
+        )
         const plannedModels: PlannedModel[] = []
-        for (const model of runModels) plannedModels.push(await applyDiffHolds(planModel(model, selectedPeers)))
-        for (const { model, held } of plannedModels) {
+        for (const model of runModels) {
+          try {
+            plannedModels.push(await planAudits(model, selectedPeers))
+          } catch (error) {
+            // Nothing of this model is audited now; the others are, and the next round or tick plans it again.
+            const reason = asError(error).message
+            console.warn(chalk.yellow(`FAILED ${model}: ${reason}`))
+            enrollmentFailures.set(model, reason)
+            for (const agentId of confirmations.get(model)?.keys() ?? []) auditedConfirmations.delete(confirmationPlanKey(model, agentId))
+          }
+        }
+        if (plannedModels.length === 0 && enrollmentFailures.size > 0) throw new Error([...enrollmentFailures.values()][0])
+        for (const { model, held, own } of plannedModels) {
+          for (const entry of own) {
+            console.log(chalk.yellow(`${model}: agent ${entry.agentId} (${entry.service}, peer ${entry.peerId.slice(0, 12)}…) not audited: ${entry.reason}`))
+          }
           for (const entry of held) {
             console.log(chalk.yellow(`${model}: agent ${entry.agentId} (${entry.service}, peer ${entry.peerId.slice(0, 12)}…) held: ${entry.reason}`))
           }
@@ -1748,7 +1809,7 @@ export async function runVerifierRound(
             : confirmations
           const unaudited = unauditedConfirmations({
             confirmations: relevant,
-            plannedModels: runModels,
+            plannedModels: plannedModels.map(({ model }) => model),
             audited: auditedConfirmations,
             reasons: confirmationSkipReasons,
           })
@@ -1766,9 +1827,9 @@ export async function runVerifierRound(
           }
         }
         // A model whose sellers are all finished this epoch, or whose audit window is closed, has nothing left to run.
-        // Held sellers count as finished: a model whose sellers are all held builds no questions.
-        const hasWorkLeft = (entry: { targets: unknown[]; skipped: unknown[]; doneCount: number; windowClosed: boolean; held: unknown[] }): boolean => (
-          entry.targets.length + entry.skipped.length > 0 || (entry.doneCount + entry.held.length === 0 && !entry.windowClosed)
+        // Held and own sellers count as finished: a model that has no others builds no questions.
+        const hasWorkLeft = (entry: { targets: unknown[]; skipped: unknown[]; doneCount: number; windowClosed: boolean; held: unknown[]; own: unknown[] }): boolean => (
+          entry.targets.length + entry.skipped.length > 0 || (entry.doneCount + entry.held.length + entry.own.length === 0 && !entry.windowClosed)
         )
         const preparedModels = plannedModels
           .filter(hasWorkLeft)
@@ -1780,13 +1841,15 @@ export async function runVerifierRound(
         if (preparedModels.every((entry) => entry.targets.length === 0)) {
           if (epochState && epochState.manifests.length > 0) {
             printEpochTable(epoch, await loadEpochState(evidenceDir, epoch, testTiming), runModels.length > 0 ? runModels : models)
-            console.log(chalk.green(`Epoch ${epoch}: nothing left to audit (sellers still skipped are listed above).`))
+            console.log(enrollmentFailures.size > 0
+              ? chalk.yellow(`Epoch ${epoch}: ${enrollmentFailures.size} model(s) were not audited; the others have nothing left to audit.`)
+              : chalk.green(`Epoch ${epoch}: nothing left to audit (sellers still skipped are listed above).`))
             console.log(`Next: antseed verifier submit`)
-            return { left: 0, secondsLeftInEpoch: epochWindow.endsAt - await clock() }
+            return { left: enrollmentFailures.size, secondsLeftInEpoch: epochWindow.endsAt - await clock(), enrollmentFailures }
           }
         }
-        const heldCount = plannedModels.reduce((total, entry) => total + entry.held.length, 0)
-        if (selectedPeerId && heldCount === 0 && preparedModels.every((entry) => entry.targets.length + entry.skipped.length === 0)) {
+        const leftOutCount = plannedModels.reduce((total, entry) => total + entry.held.length + entry.own.length, 0)
+        if (selectedPeerId && enrollmentFailures.size === 0 && leftOutCount === 0 && preparedModels.every((entry) => entry.targets.length + entry.skipped.length === 0)) {
           throw new Error(`peer ${selectedPeerId} does not currently advertise any selected verifier model`)
         }
         // Problems on the auditor's side stop the run here, before any request is paid for.
@@ -2464,7 +2527,7 @@ export async function runVerifierRound(
         }
         const planLane = async (model: string, before: StatusPlan, laneProxy: typeof proxy) => {
           const peers = selectedPeerId ? [selectVerifierPeer(laneProxy.peers, selectedPeerId)] : laneProxy.peers
-          const planned = await applyDiffHolds(planModel(model, peers, laneProxy))
+          const planned = await planAudits(model, peers, laneProxy)
           await replaceStatusPlan(before, planned)
           runProgress!.updatePlan(model, planned.targets.length + planned.skipped.length, planned.skipped.length)
           return planned

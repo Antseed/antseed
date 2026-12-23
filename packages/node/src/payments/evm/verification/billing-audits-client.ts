@@ -14,8 +14,8 @@ import { VerificationContractClient, big, type VerificationContractClientConfig,
  * epoch only: it names it (`expectedEpoch`) and reverts with `EpochChanged` once the epoch has moved on.
  *
  * A reporter is an auditor's payout address in the epoch, not its key: reports, quorums and credit caps
- * count payouts, so auditors that share one are one reporter. A result for an agent owned by the auditor or by
- * its payout is skipped (`SelfAuditSkipped`) without reverting the batch.
+ * count payouts, so auditors that share one are one reporter. A result for an agent owned by the auditor, by its payout
+ * or by another address with the same payout is skipped (`SelfAuditSkipped`) without reverting the batch.
  *
  * Rules a batch must meet or it reverts whole (`InvalidResults`): a FAULT carries a non-zero mask of
  * enabled bits; a CLEAN or UNDETERMINED carries only observe-only bits; results strictly

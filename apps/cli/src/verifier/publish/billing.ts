@@ -4,19 +4,20 @@ import {
   type BillingAuditsClient, type BillingServiceResult, type VerificationV2Suite,
 } from '@antseed/node/payments'
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
+import { ownAgents } from '../own-agents.js'
 import { revertReason } from './outcome.js'
 import { BILLING_BIT_SOURCES, billingCheckFlags, describeBits, projectBilling } from './projection.js'
 import {
-  guardRows, pruneAuditToKept, recheckRows, rowAuditedAt, sameCheckCandidate, selfOwnedAgents, sortRows,
+  guardRows, pruneAuditToKept, recheckRows, rowAuditedAt, sameCheckCandidate, sortRows,
   type DroppedRow, type GuardedRow, type ModuleGuards, type RecheckInput,
 } from './v2-common.js'
 
 /**
  * The billing audit of one prepared model audit: each seller's billing flags alone (`projectBilling`), for the current
- * epoch only, as for KBF V2. Rows go out only when this auditor holds the billing role now, the agent is not its own or its
- * payout's, the report of its payout address this round (verdict or flags) differs, and the guards (`guardRows`) let it
- * through. A FAULT goes out only when its evidence is published (`allowFault`). The evidence holds exactly the rows sent
- * (`pruneAuditToKept`).
+ * epoch only, as for KBF V2. Rows go out only when this auditor holds the billing role now, the agent is not its own
+ * (`isOwnAgent`), the report of its payout address this round (verdict or flags) differs, and the guards (`guardRows`) let
+ * it through. A FAULT goes out only when its evidence is published (`allowFault`). The evidence holds exactly the rows
+ * sent (`pruneAuditToKept`).
  */
 export interface BillingPrepared {
   /** The audit with billing verdicts, or null when nothing of it can go out. */
@@ -54,7 +55,7 @@ export async function prepareBilling(input: {
   if (!await auditorRegistry.canActAt(self, epoch, AUDITOR_ROLE.BILLING)) return none(`${self} has no billing role in epoch ${epoch}`)
   const [payout, checks] = await Promise.all([auditorRegistry.payoutOfAt(self, epoch), billing.checkConfigs()])
   const rows = audit.evidence.results
-  const own = await selfOwnedAgents(suite, rows.map((row) => BigInt(row.agentId)), self, payout)
+  const own = await ownAgents(suite, epoch, rows.map((row) => BigInt(row.agentId)), self, payout)
 
   const dropped: DroppedRow[] = []
   const drop = (row: ModelAuditSellerResultV1, reason: string, code: string) => dropped.push({
@@ -64,7 +65,7 @@ export async function prepareBilling(input: {
   const ready: GuardedRow[] = []
   for (const row of rows) {
     const agentId = BigInt(row.agentId)
-    if (own.has(agentId)) { drop(row, 'the agent is owned by this auditor or its payout address', 'self-audit'); continue }
+    if (own.has(agentId)) { drop(row, 'the agent is owned by this auditor, its payout address or another key with that payout address', 'self-audit'); continue }
     const readings = audit.readings?.[resultTimeKey(agentId, row.serviceHash)]
     if (!readings) { drop(row, 'no readings for this result', 'no-readings'); continue }
     const projection = projectBilling({ readings: readings.readings, billing: readings.billing, confirming: readings.confirming, checks })

@@ -10,6 +10,7 @@ import {
 } from '@antseed/node/payments'
 import { eventCachePath, sharedEventCache, type RawV2EventSource } from './event-cache.js'
 import type { AuditCheckId } from './audit-checks.js'
+import { agentOperators, type AgentOperator } from './own-agents.js'
 import type { ReportEvent } from './pending-confirmations.js'
 import { billingCheckFlags, modelCheckFlag, raisedBillingFlags } from './publish/projection.js'
 import { asServiceAudited, asServiceBillingAudited, billingReportEvent } from './publish/v2-common.js'
@@ -62,6 +63,8 @@ export interface V2ReportSource {
   confirmationRoster(): Promise<{ auditors: string[]; payoutByAuditor: Map<string, string> }>
   /** Who `auditor`'s reports of the epoch count for. */
   payoutOf(auditor: string): Promise<string>
+  /** Who runs each seller agent at the epoch, so no auditor is asked about its own; an agent with no readable owner is left out. */
+  agentOperators(agentIds: readonly bigint[]): Promise<Map<bigint, AgentOperator>>
   /** Those of `auditors` that can no longer act: their reports no longer count. */
   revokedAuditors(auditors: readonly string[]): Promise<Set<string>>
 }
@@ -139,6 +142,7 @@ function cachedReports(
           }
         : {}),
       payoutOf: (auditor: string) => suite.auditorRegistry.payoutOfAt(auditor, epoch),
+      agentOperators: (agentIds: readonly bigint[]) => agentOperators(suite, epoch, agentIds),
     },
   }
 }
