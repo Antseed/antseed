@@ -3,18 +3,19 @@
  * tool calls.
  */
 
-import { isDeepStrictEqual } from 'node:util';
 import type { ProviderStreamCallbacks } from '@antseed/node';
 import {
   RESPONSES_END_STATUS,
   SSE_EVENT_DELIMITER,
   decodeSseEvent,
   encodeSseEvent,
+  haveSameContent,
   plainBodyToSseEvents,
   readEnding,
   rewriteSseData,
   unwrapResponsesEnvelope,
   type DecodedSseEvent,
+  type OutputItem,
 } from './sse-parser.js';
 import {
   isInternalToolName,
@@ -28,6 +29,11 @@ import {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+/** A line that says something: neither blank nor a comment. */
+const CONTENT_LINE = /^[ \t]*[^:\s]/m;
+const SSE_FIELD = /^(?:data|event|id|retry)(?=[:\r\n])/m;
+const HTML_START = /^\s*<(?:!doctype|html)\b/i;
+
 /**
  * Re-frame raw network chunks into complete SSE events.
  *
@@ -36,10 +42,16 @@ const decoder = new TextDecoder();
  * must only ever see (and forward) whole events: buffering partial events
  * across chunks prevents a truncated event from reaching the buyer and a
  * legitimate event tail from being glued to (or dropped with) the next chunk.
+ *
+ * An answer may also be a plain body, which can hold blank lines and must not be split. A
+ * stream may start with fields that SSE does not know, which clients skip. So the text from
+ * the first line that says something waits for a known field. If none comes, it is plain.
  */
-function createSseEventBuffer(): { push: (data: Uint8Array) => string[]; flush: () => string[] } {
+function createSseEventBuffer(): { push: (data: Uint8Array) => string[]; flush: () => string[]; isPlainBody: () => boolean } {
   const streamDecoder = new TextDecoder();
   let buffer = '';
+  let isStream = false;
+  let isPlainBody = false;
 
   function drain(final: boolean): string[] {
     const events: string[] = [];
@@ -50,10 +62,13 @@ function createSseEventBuffer(): { push: (data: Uint8Array) => string[]; flush: 
       // A trailing CR may be the first half of a CRLF split across chunks;
       // wait for the next chunk so its LF stays with this event.
       if (!final && end === buffer.length && buffer.endsWith('\r')) break;
+      isStream ||= SSE_FIELD.test(buffer) && !HTML_START.test(buffer);
+      if (!isStream && CONTENT_LINE.test(buffer.slice(0, end))) break;
       events.push(buffer.slice(0, end));
       buffer = buffer.slice(end);
     }
     if (final && buffer.length > 0) {
+      isPlainBody = !isStream && CONTENT_LINE.test(buffer) && (HTML_START.test(buffer) || !SSE_FIELD.test(buffer));
       events.push(buffer);
       buffer = '';
     }
@@ -69,28 +84,12 @@ function createSseEventBuffer(): { push: (data: Uint8Array) => string[]; flush: 
       buffer += streamDecoder.decode();
       return drain(true);
     },
+    isPlainBody: () => isPlainBody,
   };
 }
 
 /** The events that open a response, each sent to the buyer once however many rounds run. */
 const START_TYPES = new Set(['message_start', 'response.created', 'response.queued', 'response.in_progress']);
-
-/** A line that says something: neither blank nor a comment. */
-const CONTENT_LINE = /^[ \t]*[^:\s]/m;
-const SSE_FIELD = /^(?:data|event|id|retry)(?=:|$)/m;
-/** Not the name of an unknown field, such as `<trace>: 1`. */
-const JSON_OR_HTML_START = /^\s*[{[<](?![^\s"]*[>}\]]:)/;
-
-/**
- * Whether an answer is a plain body rather than an SSE stream, or undefined while its events
- * do not tell. An event may hold fields that SSE does not know, which clients skip. So other
- * text counts as a plain body only if no blank line ends it.
- */
-function detectPlainBody(raw: string): boolean | undefined {
-  if (SSE_FIELD.test(raw)) return false;
-  if (JSON_OR_HTML_START.test(raw)) return true;
-  return CONTENT_LINE.test(raw) && !SSE_EVENT_DELIMITER.test(raw) ? true : undefined;
-}
 
 /** The field that holds the text of a Responses content part, by the part's type. */
 const PART_TEXT_FIELD = new Map<unknown, 'text' | 'refusal'>([
@@ -99,14 +98,9 @@ const PART_TEXT_FIELD = new Map<unknown, 'text' | 'refusal'>([
   ['reasoning_text', 'text'],
 ]);
 
-/** An item of a Responses API output, of which any field may be missing. */
-interface OutputItem extends Record<string, unknown> {
-  content?: unknown;
-}
-
-/** Whether two finished items with different IDs hold the same. Some providers give an item a new ID at the end. */
-function haveSameContent(a: OutputItem, b: OutputItem): boolean {
-  return isDeepStrictEqual({ ...a, id: undefined, status: undefined }, { ...b, id: undefined, status: undefined });
+/** Whether two items differ in a field that both have. */
+function isOtherValue(a: unknown, b: unknown): boolean {
+  return a !== undefined && b !== undefined && a !== b;
 }
 
 /** The type of the content part that a Responses event is about, if it is about one. */
@@ -162,7 +156,7 @@ export function createBuyerStreamForwarder(
   let firstResponseId: string | undefined;
   let lastSequence = -1;
   /** The finished visible Responses items of all rounds, by buyer-facing index. */
-  const doneItems: unknown[] = [];
+  const doneItems: OutputItem[] = [];
 
   return () => {
     const isFirstRound = roundCount++ === 0;
@@ -179,7 +173,6 @@ export function createBuyerStreamForwarder(
     /** The events from the round's end on, if it has an internal call. */
     const heldEvents: DecodedSseEvent[] = [];
     let hasData = false;
-    let isPlainBody: boolean | undefined;
     /** The Chat Completions choices, or 0 in other formats, that made an internal call and one of the buyer's. */
     const internalCallers = new Set<number>();
     const buyerCallers = new Set<number>();
@@ -235,6 +228,7 @@ export function createBuyerStreamForwarder(
         if (streamedIndex !== undefined) return [[streamedIndex, item]];
         const streamed = streamedItems.get(position);
         const isOtherItem = streamedIndexes.has(position) || (streamed !== undefined && (streamed.item.type !== item.type
+          || isOtherValue(streamed.item.name, item.name) || isOtherValue(streamed.item.call_id, item.call_id)
           || (streamed.isDone && !!item.id && !!streamed.item.id && !haveSameContent(streamed.item, item))));
         return [[isOtherItem ? item : position, item]];
       });
@@ -264,7 +258,7 @@ export function createBuyerStreamForwarder(
       (internalCallers.has(choice) && !buyerCallers.has(choice) ? reasonWithoutCalls(reason) : reason);
 
     /** Whether the buyer's last event lists other items than upstream's, so each must have been streamed. */
-    const rewritesOutput = (): boolean => internalCallers.size > 0 || !isFirstRound || !!isPlainBody;
+    const rewritesOutput = (): boolean => internalCallers.size > 0 || !isFirstRound || eventBuffer.isPlainBody();
 
     // Each of these gives what the buyer may see of an event, or undefined when nothing is left.
 
@@ -273,12 +267,12 @@ export function createBuyerStreamForwarder(
       let changed = false;
       const visibleChoices = choices.flatMap(({ index: choiceIndex, choice, toolCalls }) => {
         const finishReason = keepsEnd ? visibleReason(choice.finish_reason, choiceIndex) : null;
+        let keepsCalls = true;
         const visibleCalls = toolCalls.flatMap((call) => {
           const index = buyerIndex(callKey(choiceIndex, call.index), choiceIndex);
+          if (index !== call.index) keepsCalls = false;
           return index === undefined ? [] : [{ ...call, index }];
         });
-        const keepsCalls = visibleCalls.length === toolCalls.length
-          && visibleCalls.every(({ index }, position) => index === toolCalls[position]!.index);
         if (keepsCalls && finishReason === choice.finish_reason) return [choice];
 
         changed = true;
@@ -317,18 +311,12 @@ export function createBuyerStreamForwarder(
         if (index === undefined) return undefined;
         if (index !== payload.output_index) changes.output_index = index;
         if (type === 'response.output_item.added') announced.add(upstreamIndex);
-        else if (type === 'response.output_item.done') doneItems[index] = item;
+        else if (type === 'response.output_item.done') doneItems[index] = item as OutputItem;
         else if (readPartType(event)) {
           const key = partKey(index, payload);
           partEvents.set(key, (partEvents.get(key) ?? new Set()).add(type));
         }
       }
-      // Once upstream numbers its events, those of our own get a number too.
-      if (typeof sequence === 'number' || lastSequence >= 0) {
-        lastSequence = Math.max(typeof sequence === 'number' ? sequence : 0, lastSequence + 1);
-        if (lastSequence !== sequence) changes.sequence_number = lastSequence;
-      }
-
       const isEnd = RESPONSES_END_STATUS.has(type);
       if (isEnd || START_TYPES.has(type)) {
         const upstream = unwrapResponsesEnvelope(payload);
@@ -345,6 +333,12 @@ export function createBuyerStreamForwarder(
         if (restored !== response) hasAgentRequest = true;
         response = restored;
         if (response !== upstream) Object.assign(changes, upstream === payload ? response : { response });
+      }
+      // Once upstream numbers its events, those of our own get a number too. A response sent flat
+      // brings the number of its event along, so this comes last.
+      if (typeof sequence === 'number' || lastSequence >= 0) {
+        lastSequence = Math.max(typeof sequence === 'number' ? sequence : 0, lastSequence + 1);
+        if (lastSequence !== sequence) changes.sequence_number = lastSequence;
       }
       return Object.keys(changes).length > 0 ? rewriteSseData(raw, { ...payload, ...changes }) : raw;
     };
@@ -439,14 +433,20 @@ export function createBuyerStreamForwarder(
       }
     };
 
-    /** Finish the items that upstream sent only in its last event, or never finished before it. */
+    /**
+     * Finish the items that upstream sent only in its last event, or never finished before it.
+     * That event may also add to an item that was finished, such as the encrypted reasoning.
+     */
     const sendMissingItems = (payload: Record<string, unknown>): void => {
       // Events that name no item cannot be told apart, so any of these may have been sent.
       if (indexes.has(undefined)) return;
       for (const [index, item] of listOutput(payload)) {
         const sentIndex = indexes.get(index);
-        const isOpen = sentIndex !== undefined && !doneItems[sentIndex];
-        if (isOpen || !indexes.has(index)) sendNew({ type: 'response.output_item.done', output_index: index, item });
+        if (indexes.has(index) && sentIndex === undefined) continue;
+        const sent = sentIndex === undefined ? undefined : doneItems[sentIndex];
+        // The buyer knows the item by its first ID.
+        if (sent) doneItems[sentIndex!] = { ...sent, ...item, id: sent.id ?? item.id };
+        else sendNew({ type: 'response.output_item.done', output_index: index, item });
       }
     };
 
@@ -457,11 +457,9 @@ export function createBuyerStreamForwarder(
       else sendEvent(event);
     };
 
-    /** Forward one event, or the whole of a plain body, which has no blank lines if it is JSON. */
+    /** Forward one event, or the whole of a plain body. */
     const forward = (raw: string): void => {
-      if (isPlainBody) return;
-      isPlainBody ??= detectPlainBody(raw);
-      if (isPlainBody) plainBodyToSseEvents(raw, format).forEach(forwardEvent);
+      if (eventBuffer.isPlainBody()) plainBodyToSseEvents(raw, format).forEach(forwardEvent);
       else forwardEvent(raw);
     };
 

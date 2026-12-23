@@ -706,6 +706,58 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
         ]);
       });
 
+      it.each([
+        { name: 'only the message', output: [first] },
+        { name: 'the message under another ID', output: [{ ...first, id: 'msg_1b' }] },
+      ])('runs a finished internal call when the whole response lists $name', async ({ output }) => {
+        const { payloads, requests } = await runResponses([
+          round('resp_1', [first, { ...call, id: 'fc_1' }], { output }), round('resp_2', [second]),
+        ]);
+
+        expect(requests).toHaveLength(2);
+        expect(requests[1].input).toEqual([
+          { role: 'user', content: 'hi' },
+          ...output,
+          { ...call, id: 'fc_1' },
+          expect.objectContaining({ type: 'function_call_output', call_id: call.call_id }),
+        ]);
+        expect(payloads.at(-1)!.response.output).toEqual([first, second]);
+      });
+
+      it('goes on counting events when the last response comes flat', async () => {
+        const { payloads } = await runResponses([round('resp_1', [first, call]), events([
+          { type: 'response.created', id: 'resp_2', output: [] },
+          ...itemEvents(second, 0),
+          { type: 'response.completed', id: 'resp_2', output: [second] },
+        ].map((event, sequence_number) => ({ ...event, sequence_number })))]);
+
+        const sequence = payloads.map(event => event.sequence_number!);
+        expect(sequence).toEqual([...new Set(sequence)].sort((a, b) => a - b));
+      });
+
+      it('ends with what the whole response adds to a streamed item', async () => {
+        const encrypted = { ...reasoning, encrypted_content: 'opaque' };
+        const { payloads, final } = await runResponses([
+          round('resp_1', [reasoning, call], { output: [encrypted, call] }),
+          round('resp_2', [{ ...reasoning, id: 'rs_2' }, second], { output: [{ ...encrypted, id: 'rs_2' }, second] }),
+        ]);
+
+        expect(final.response.output).toEqual([encrypted, { ...encrypted, id: 'rs_2' }, second]);
+        expect(payloads.filter(event => event.type === 'response.output_item.done')).toHaveLength(3);
+      });
+
+      it('delivers a buyer call that takes the place of an unfinished internal one', async () => {
+        const { text, payloads, final } = await runResponses([events([
+          { type: 'response.created', response: { id: 'resp_1', output: [] } },
+          { type: 'response.output_item.added', output_index: 0, item: { ...call, id: 'fc_1', arguments: '' } },
+          { type: 'response.completed', response: { id: 'resp_1', output: [{ ...buyerCall, id: 'fc_2' }] } },
+        ])]);
+
+        expect(text).not.toContain('antseed_');
+        expect(payloads.slice(1, -1)).toEqual(itemEvents({ ...buyerCall, id: 'fc_2' }, 0));
+        expect(final.response.output).toEqual([{ ...buyerCall, id: 'fc_2' }]);
+      });
+
       it('sends a call that upstream announced too late only once it knows whose it is', async () => {
         const items = [{ ...call, id: 'fc_1' }, { ...buyerCall, id: 'fc_2' }];
         const { text, payloads } = await runResponses([events([
@@ -1132,6 +1184,45 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
       expect(doneCount).toBe(1);
     });
 
+    it('sends a text answer whole when the first stream fails before it opens', async () => {
+      const response = { statusCode: 502, headers: { 'content-type': 'text/plain' }, body: encoder.encode('Bad gateway') };
+      const provider: Provider = {
+        ...streamFake([], []),
+        handleRequestStream: async () => { throw new Error('connection reset'); },
+        handleRequest: async ({ requestId }) => ({ requestId, ...response }),
+      };
+      const buyer = collectBuyerStream();
+      const starts: SerializedHttpResponse[] = [];
+
+      await runAgentLoopStream(provider, makeReq(), () => ({ definition: AGENT, tools: [knowledgeTool(KNOWLEDGE)] }), {
+        ...buyer.callbacks, onResponseStart: (start) => { starts.push(start); },
+      });
+
+      // Without the streaming marker, a buyer reads nothing after the start.
+      expect(starts).toEqual([expect.objectContaining(response)]);
+      expect(buyer.text()).toBe('');
+      expect(buyer.doneCount()).toBe(1);
+    });
+
+    it.each([
+      { name: 'one piece', cut: 0 },
+      { name: 'pieces cut at its blank lines', cut: 3 },
+    ])('reads a JSON answer with blank lines that comes in $name', async ({ cut }) => {
+      const { path, first, answer } = formats[1];
+      const body = JSON.stringify(answer, null, 1).replace(/\n/g, '\n\n');
+
+      const { text } = await runLoop(streamFake([first, body], [[], cut ? [cut, body.lastIndexOf('\n\n') + 2] : []]), { path });
+
+      expect(readThroughAdapter(text, path)).toEqual({ answer: 'Hello buyerFinal answer', outcome: 'completed' });
+    });
+
+    it('does not take an unknown field in front of a stream for a plain body', async () => {
+      const { text } = await runLoop(streamFake([ITER1_SSE, `<trace: 1\n\n${ITER2_SSE}`], [[], [11]]));
+
+      expect(text).not.toContain('event: error');
+      expect(readThroughAdapter(text, '/v1/messages')).toEqual({ answer: 'Hello buyerFinal answer', outcome: 'completed' });
+    });
+
     it('does not answer again when a stream fails after it sent data', async () => {
       const cut = ITER2_SSE.indexOf('Final answer');
       const provider = streamFake([ITER1_SSE, ITER2_SSE.slice(0, cut)], [[], []]);
@@ -1229,7 +1320,7 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
       });
 
       expect(starts.map(({ headers }) => headers['content-type'])).toEqual([type]);
-      if (expected) expect(buyer.text()).toBe(expected);
+      if (expected) expect([decoder.decode(starts[0].body), buyer.text()]).toEqual([expected, '']);
       else expect(assembleBlocks(expectWellFormedSse(buyer.text()).payloads)).toEqual([text]);
       expect(buyer.doneCount()).toBe(1);
     });

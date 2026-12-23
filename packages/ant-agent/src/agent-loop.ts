@@ -223,8 +223,9 @@ export async function runAgentLoopStream(
     round.finish();
     const visible = round.hidesData() ? { ...response, body: hideAgentData(response.body, buyerRequest) } : response;
     if (!isStreaming && answersWhole) {
-      callbacks.onResponseStart({ ...visible, body: new Uint8Array(0) });
-      callbacks.onResponseChunk({ requestId: req.requestId, data: visible.body, done: true });
+      // A buyer takes a start without the streaming marker for the whole response, so it holds the body.
+      callbacks.onResponseStart(visible);
+      callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
     }
     return visible;
   };

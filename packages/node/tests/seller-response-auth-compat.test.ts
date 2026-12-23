@@ -1,12 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
+import { ProxyMux } from '../src/proxy/proxy-mux.js';
 import { encodeHttpRequest } from '../src/proxy/request-codec.js';
 import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import {
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
   MessageType,
+  type FramedMessage,
 } from '../src/types/protocol.js';
+import { ANTSEED_STREAMING_RESPONSE_HEADER, type SerializedHttpResponse } from '../src/types/http.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import { VerificationMux } from '../src/verification/index.js';
 import { decodeResponseAuth } from '../src/verification/codec.js';
@@ -57,7 +60,7 @@ const REQUEST = {
 async function serveRequest(conn: {
   send: ReturnType<typeof vi.fn>;
   hasRemoteCapability: (capability: string) => boolean;
-}, request = REQUEST, provider = makeProvider()): Promise<number[]> {
+}, request = REQUEST, provider = makeProvider()): Promise<FramedMessage[]> {
   const handler = makeHandler(provider);
   const paymentMux = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any;
   const verificationMux = new VerificationMux(conn as any);
@@ -69,7 +72,30 @@ async function serveRequest(conn: {
     payload: encodeHttpRequest(request),
   });
 
-  return conn.send.mock.calls.map(([frame]) => decodeFrame(frame)!.message.type);
+  return conn.send.mock.calls.map(([frame]) => decodeFrame(frame)!.message);
+}
+
+function readResponseAuth(messages: FramedMessage[]) {
+  return decodeResponseAuth(messages.find(({ type }) => type === MessageType.VerificationResponseAuth)!.payload);
+}
+
+/** The response that a buyer puts together from the frames of a seller. */
+async function assembleResponse(messages: FramedMessage[]): Promise<SerializedHttpResponse> {
+  const buyer = new ProxyMux({ send: vi.fn() } as any);
+  let response: SerializedHttpResponse | undefined;
+  let isDone = false;
+  buyer.sendProxyRequest(REQUEST, (start, { streamingStart }) => {
+    response = start;
+    isDone = !streamingStart;
+  }, ({ data, done }) => {
+    response = { ...response!, body: Buffer.concat([response!.body, data]) };
+    isDone = done;
+  });
+  for (const message of messages) {
+    if (message.type !== MessageType.VerificationResponseAuth) await buyer.handleFrame(message);
+  }
+  expect(isDone).toBe(true);
+  return response!;
 }
 
 describe('Seller response auth compatibility', () => {
@@ -79,7 +105,7 @@ describe('Seller response auth compatibility', () => {
       hasRemoteCapability: vi.fn(() => false),
     };
 
-    const frameTypes = await serveRequest(conn);
+    const frameTypes = (await serveRequest(conn)).map(({ type }) => type);
 
     expect(frameTypes).toContain(MessageType.HttpResponse);
     expect(frameTypes).not.toContain(MessageType.VerificationResponseAuth);
@@ -91,7 +117,7 @@ describe('Seller response auth compatibility', () => {
       hasRemoteCapability: vi.fn((capability: string) => capability === CONNECTION_CAPABILITY_RESPONSE_AUTH_V1),
     };
 
-    const frameTypes = await serveRequest(conn);
+    const frameTypes = (await serveRequest(conn)).map(({ type }) => type);
 
     expect(frameTypes).toContain(MessageType.HttpResponse);
     expect(frameTypes).toContain(MessageType.VerificationResponseAuth);
@@ -104,12 +130,9 @@ describe('Seller response auth compatibility', () => {
     };
     const request = { ...REQUEST, headers: { ...REQUEST.headers, 'x-antseed-free-tier-delegations': 'delegations' } };
 
-    await serveRequest(conn, request);
+    const messages = await serveRequest(conn, request);
 
-    const authFrame = conn.send.mock.calls
-      .map(([frame]) => decodeFrame(frame)!.message)
-      .find((message) => message.type === MessageType.VerificationResponseAuth)!;
-    expect(decodeResponseAuth(authFrame.payload).requestHash).toBe(hashRequest(request));
+    expect(readResponseAuth(messages).requestHash).toBe(hashRequest(request));
   });
 
   it('signs the body as the buyer sent it, not the body the seller wrote for its provider', async () => {
@@ -119,12 +142,9 @@ describe('Seller response auth compatibility', () => {
     };
     const request = { ...REQUEST, headers: { 'content-type': 'text/plain' }, body: new TextEncoder().encode(' { "model" : "test-model", "model": "test-model" } ') };
 
-    await serveRequest(conn, { ...request, headers: { ...request.headers } });
+    const messages = await serveRequest(conn, { ...request, headers: { ...request.headers } });
 
-    const authFrame = conn.send.mock.calls
-      .map(([frame]) => decodeFrame(frame)!.message)
-      .find((message) => message.type === MessageType.VerificationResponseAuth)!;
-    expect(decodeResponseAuth(authFrame.payload).requestHash).toBe(hashRequest(request));
+    expect(readResponseAuth(messages).requestHash).toBe(hashRequest(request));
   });
 
   it('signs the status and headers that opened the stream when the provider returns others', async () => {
@@ -132,7 +152,8 @@ describe('Seller response auth compatibility', () => {
       send: vi.fn(),
       hasRemoteCapability: vi.fn((capability: string) => capability === CONNECTION_CAPABILITY_RESPONSE_AUTH_V1),
     };
-    const start = { requestId: REQUEST.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) };
+    const headers = { 'content-type': 'text/event-stream', [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' };
+    const start = { requestId: REQUEST.requestId, statusCode: 200, headers, body: new Uint8Array(0) };
     const body = new TextEncoder().encode('event: ping\ndata: {"type":"ping"}\n\n');
     const provider: Provider = {
       ...makeProvider(),
@@ -144,11 +165,11 @@ describe('Seller response auth compatibility', () => {
       },
     };
 
-    await serveRequest(conn, REQUEST, provider);
+    const messages = await serveRequest(conn, REQUEST, provider);
 
-    const authFrame = conn.send.mock.calls
-      .map(([frame]) => decodeFrame(frame)!.message)
-      .find((message) => message.type === MessageType.VerificationResponseAuth)!;
-    expect(decodeResponseAuth(authFrame.payload).responseHash).toBe(hashResponse({ ...start, body }));
+    const received = await assembleResponse(messages);
+    expect(received).toMatchObject({ statusCode: 200, headers: { 'content-type': 'text/event-stream' } });
+    expect(new TextDecoder().decode(received.body)).toBe(new TextDecoder().decode(body));
+    expect(readResponseAuth(messages).responseHash).toBe(hashResponse(received));
   });
 });

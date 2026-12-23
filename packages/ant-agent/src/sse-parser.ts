@@ -3,6 +3,7 @@
  * object matching the non-streaming format. Handles both OpenAI and Anthropic SSE.
  */
 
+import { isDeepStrictEqual } from 'node:util';
 import { isResponsesCall, parseToolArguments, type RequestFormat } from './tools.js';
 
 const decoder = new TextDecoder();
@@ -111,6 +112,44 @@ export const RESPONSES_END_STATUS = new Map([
 /** The response a Responses API event carries. The API nests it; some providers send it flat. */
 export function unwrapResponsesEnvelope(payload: Record<string, unknown>): Record<string, unknown> {
   return (payload.response ?? payload) as Record<string, unknown>;
+}
+
+/** An item of a Responses API output, of which any field may be missing. */
+export interface OutputItem extends Record<string, unknown> {
+  content?: unknown;
+}
+
+/** Whether two finished items with different IDs hold the same. Some providers give an item a new ID at the end. */
+export function haveSameContent(a: OutputItem, b: OutputItem): boolean {
+  return isDeepStrictEqual({ ...a, id: undefined, status: undefined }, { ...b, id: undefined, status: undefined });
+}
+
+/** Whether an item in a whole response is one that was streamed. */
+function isSameItem(streamed: OutputItem, item: OutputItem | null): boolean {
+  if (!item) return false;
+  return (!!item.id && item.id === streamed.id) || (!!item.call_id && item.call_id === streamed.call_id)
+    || haveSameContent(streamed, item);
+}
+
+/**
+ * The output of a whole response with the finished items that were only streamed. Upstream may
+ * leave some out at the end, and a tool call among them would be lost. Of an item in both, the
+ * version in the whole response counts.
+ */
+function mergeOutput(streamed: OutputItem[], output: OutputItem[]): OutputItem[] {
+  const merged: OutputItem[] = [];
+  let next = 0;
+  for (const item of streamed) {
+    if (!item) continue;
+    const position = output.findIndex(other => isSameItem(item, other));
+    if (position < 0) {
+      merged.push(item);
+    } else {
+      merged.push(...output.slice(next, position + 1));
+      next = Math.max(next, position + 1);
+    }
+  }
+  return [...merged, ...output.slice(next)];
 }
 
 /**
@@ -321,14 +360,13 @@ function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>, stream: Stre
       if (response.id) id = response.id as string;
       if (response.model) model = response.model as string;
       status = (response.status as string | undefined) ?? endStatus ?? status;
-      // If the end event has output, use it directly. Some providers leave
+      // If the end event has output, go by it. Some providers leave
       // it empty after sending the items one by one.
       if (endStatus && Array.isArray(response.output) && response.output.length > 0) {
-        const items = response.output as (Record<string, unknown> | null)[];
-        const isListed = (call: Record<string, unknown>): boolean => items.some(item =>
-          (!!item?.id && item.id === call.id) || (!!item?.call_id && item.call_id === call.call_id));
-        stream.hasOpenCall = [...builders.values()].some(item => isResponsesCall(item) && !isListed(item));
-        return { ...response, status };
+        const output = response.output as OutputItem[];
+        stream.hasOpenCall = [...builders.values()].some(call =>
+          isResponsesCall(call) && !output.some(item => isSameItem(call, item)));
+        return { ...response, status, output: mergeOutput(outputItems, output) };
       }
     } else if (event === 'response.output_item.added') {
       const idx = data.output_index as number;
