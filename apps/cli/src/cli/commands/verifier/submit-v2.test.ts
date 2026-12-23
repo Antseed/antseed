@@ -750,20 +750,20 @@ test('two submits that send different sellers of one model are two audits, each 
 })
 
 /** A run per epoch that audited one seller of `model`, whose billing records show it bills honestly or overbills its input. */
-async function billingRuns(t: test.TestContext, runs: Array<{ epoch: string; overbills?: boolean; inputClean?: boolean; tokenizerInputPrice?: number; completedAt?: string; freeReplies?: number | boolean; overheadAt?: number; cache?: 'blind' }>, model = 'model-a') {
+async function billingRuns(t: test.TestContext, runs: Array<{ epoch: string; overbills?: boolean; inputClean?: boolean; tokenizerInputPrice?: number; completedAt?: string; freeReplies?: number | boolean; overheadAt?: number; cache?: 'blind'; overread?: number }>, model = 'model-a') {
   const root = await mkdtemp(join(tmpdir(), 'antseed-submit-v2-billing-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const [evidenceDir, banksDir] = [join(root, 'evidence'), join(root, 'banks')]
   const [auditor, seller] = Array.from({ length: 2 }, () => new Wallet(Wallet.createRandom().privateKey)) as [Wallet, Wallet]
-  for (const { epoch, overbills, inputClean, tokenizerInputPrice, completedAt, freeReplies, overheadAt, cache = 'exact' } of runs) {
+  for (const { epoch, overbills, inputClean, tokenizerInputPrice, completedAt, freeReplies, overheadAt, cache = 'exact', overread } of runs) {
     const audit: FixtureAudit = {
       agentId: '1', seller, model, service: model, reference: referenceFixture(model, 20),
       // A billing flag is a DIFF of the audit beside questions that match.
-      ...(overbills || overheadAt !== undefined || cache === 'blind' ? { verdict: 'DIFF', questionsVerdict: 'SAME' } : { verdict: 'SAME' }),
+      ...(overbills || overheadAt !== undefined || cache === 'blind' || overread ? { verdict: 'DIFF', questionsVerdict: 'SAME' } : { verdict: 'SAME' }),
       ...(tokenizerInputPrice !== undefined ? { tokenizerMatch: true, tokenizerInputPrice } : {}),
     }
     audit.billing = await signedBilling({
-      audit, behaviour: { protocols: ['anthropic-messages'], cache, ...(overbills ? { inflateInput: 1_500, inflateFrom: 2 } : {}), freeAllowance: freeReplies },
+      audit, behaviour: { protocols: [overread ? 'openai-chat-completions' : 'anthropic-messages'], cache, overread, ...(overbills ? { inflateInput: 1_500, inflateFrom: 2 } : {}), freeAllowance: freeReplies },
     })
     // A prompt of its own on the long text, billed at this input price.
     if (overheadAt !== undefined) audit.inputOverhead = await signedInputOverhead({ audit, auditor, overhead: 6_501, inputPrice: overheadAt })
@@ -836,17 +836,19 @@ test('a CLEAN whose audit could not judge what a live FAULT is about stays here,
 })
 
 test('a first look raises no billing FAULT on replies the buyer paid nothing for, and does on the paid ones after a free allowance', async (t) => {
-  const sent = async (run: { overbills?: boolean; freeReplies?: number | boolean; overheadAt?: number; cache?: 'blind' }) => {
+  const sent = async (run: { overbills?: boolean; freeReplies?: number | boolean; overheadAt?: number; cache?: 'blind'; overread?: number }) => {
     const fixture = await billingRuns(t, [{ epoch: '7', ...run }])
     const mock = mockV2Suite({ epoch: 7n, billing: {} })
     await submitFixture(fixture, mock.suite, { runId: 'run-7', target: { kind: 'local-test' as const, directory: join(fixture.evidenceDir, '..', 'published') } })
     return billingRows(mock.billingCalls)
   }
-  const [free, freeCache, paid, paidCache, allowance] = await Promise.all([
+  const [free, freeCache, paid, paidCache, allowance, overread] = await Promise.all([
     sent({ overheadAt: 0 }), sent({ cache: 'blind', freeReplies: true }), sent({ overheadAt: 1 }), sent({ cache: 'blind' }), sent({ overbills: true, freeReplies: 10 }),
+    sent({ overread: 1.5, freeReplies: 10 }),
   ])
   for (const rows of [free, freeCache]) assert.deepEqual(rows, [[7n, [[1n, BILLING_VERDICT.UNDETERMINED, 0]]]])
-  assert.deepEqual(paidCache, [[7n, [[1n, BILLING_VERDICT.FAULT, billingFlag(BILLING_CHECK.IMPOSSIBLE_CACHE)]]]])
+  // More tokens reported as cached than were sent, on each paid reply too, which the input finding does not see.
+  for (const rows of [paidCache, overread]) assert.deepEqual(rows, [[7n, [[1n, BILLING_VERDICT.FAULT, billingFlag(BILLING_CHECK.IMPOSSIBLE_CACHE)]]]])
   assert.deepEqual(paid, [[7n, [[1n, BILLING_VERDICT.FAULT, INPUT_OVERBILL]]]])
   assert.deepEqual(allowance, [[7n, [[1n, BILLING_VERDICT.FAULT, INPUT_OVERBILL]]]], 'the first ten replies were free')
 })

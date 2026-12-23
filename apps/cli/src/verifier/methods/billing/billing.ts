@@ -1777,21 +1777,22 @@ export function billingCacheUnjudged(record: BillingV1): boolean {
 }
 
 /**
- * The check's accusations that hold on the replies the buyer paid for alone, each with as many calls as the judge asks for.
- * The others stay in the record and raise no billing bit (`projectBilling`): nobody was charged for what they show.
+ * The check's accusations that hold on the replies the buyer paid for. The others stay in the record and raise no billing bit
+ * (`projectBilling`): nobody was charged for what they show. Input and output need as many paid calls as the judge asks for.
+ * A read above everything sent on its own call stands on one paid call. The other cache findings rest on other calls too (a
+ * prefix every conversation shares, an earlier prompt), so one unpaid call among all the cache findings name leaves them undecided.
  */
 export function billingPaidFindings(record: BillingV1): BillingFindingCode[] {
   const { judgement, rule } = record
   if (!judgement) return []
-  const paidCalls = (code: BillingFindingCode, price: Parameters<typeof paidFor>[1] = 'inputUsdPerMillion') => (
-    (judgement.findings.find((finding) => finding.code === code)?.calls ?? []).filter((id) => paidFor(callById(record, id), price))
-  )
-  const reads = judgement.diffFindings.filter((code) => IMPOSSIBLE_CACHE_CODES.has(code) && code !== 'CACHED_ABOVE_INPUT')
-  const paidReads = new Set(reads.flatMap((code) => paidCalls(code))).size
-  const impossible = paidReads >= rule.impossibleMinCalls || (paidReads > 0 && judgement.referenceBacked && judgement.bill.inputOverbilled)
+  const paid = (id: string) => paidFor(callById(record, id), 'inputUsdPerMillion')
+  const callsOf = (code: BillingFindingCode) => judgement.findings.find((finding) => finding.code === code)?.calls ?? []
+  const readsPaid = judgement.findings.filter((finding) => IMPOSSIBLE_CACHE_CODES.has(finding.code)).every((finding) => finding.calls.every(paid))
   return judgement.diffFindings.filter((code) => {
-    if (code === 'OUTPUT_INFLATED') return paidCalls(code, 'outputUsdPerMillion').length >= rule.outputMinFlagCalls
-    return reads.includes(code) ? impossible : paidCalls(code).length > 0
+    if (code === 'OUTPUT_INFLATED') {
+      return callsOf(code).filter((id) => paidFor(callById(record, id), 'outputUsdPerMillion')).length >= rule.outputMinFlagCalls
+    }
+    return IMPOSSIBLE_CACHE_CODES.has(code) && code !== 'CACHED_ABOVE_INPUT' ? readsPaid : callsOf(code).some(paid)
   })
 }
 

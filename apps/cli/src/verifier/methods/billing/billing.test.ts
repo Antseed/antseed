@@ -711,6 +711,7 @@ test('billingInputUnjudged and billingOutputUnjudged: replies the buyer paid not
   const { record } = await audit({ behaviour: CHAT_CLAUDE }, { thinking: SUPPRESSED })
   const judged = (record: BillingV1) => [billingInputUnjudged(record), billingOutputUnjudged(record)]
   assert.deepEqual([record.outcome, ...judged(record)], ['clean', false, false])
+  const freeInput = { inputUsdPerMillion: 0, cachedInputUsdPerMillion: 0 }
   /** Each reply's prices changed by its place in the audit. */
   const priced = (change: (index: number) => Partial<NonNullable<BillingCallV1['prices']>>): BillingV1 => {
     const changed = stored(record)
@@ -719,12 +720,12 @@ test('billingInputUnjudged and billingOutputUnjudged: replies the buyer paid not
     assert.equal(changed.judgement.outcome, 'clean', changed.judgement.reason ?? '')
     return changed
   }
-  assert.deepEqual(judged(priced(() => ({ inputUsdPerMillion: 0 }))), [true, false])
+  assert.deepEqual(judged(priced(() => ({ ...freeInput }))), [true, false])
   assert.deepEqual(judged(priced(() => ({ outputUsdPerMillion: 0 }))), [false, true])
-  assert.deepEqual(judged(priced((index) => (index === 3 ? {} : { inputUsdPerMillion: 0 }))), [false, false], 'one paid reply is enough for an input finding')
+  assert.deepEqual(judged(priced((index) => (index === 3 ? {} : { ...freeInput }))), [false, false], 'one paid reply is enough for an input finding')
   assert.equal(billingInputUnjudged({ ...record, judgement: null }), true)
   // The cache too: this seller could report its reads honestly while its input was free.
-  assert.deepEqual([record, priced(() => ({ inputUsdPerMillion: 0 })), priced(() => ({ outputUsdPerMillion: 0 }))].map(billingCacheUnjudged), [false, true, false])
+  assert.deepEqual([record, priced(() => ({ ...freeInput })), priced(() => ({ outputUsdPerMillion: 0 }))].map(billingCacheUnjudged), [false, true, false])
 })
 
 test('billingPaidFindings keeps an accusation only when the replies the buyer paid for make it', async () => {
@@ -741,7 +742,7 @@ test('billingPaidFindings keeps an accusation only when the replies the buyer pa
   assert.deepEqual(billingPaidFindings(allowance), allowance.judgement!.diffFindings)
   assert.ok(billingPaidFindings(allowance).includes('INFLATED_INPUT'))
 
-  // Impossible reads: the judge flags them on free replies too, and the finding needs as many paid ones.
+  // Impossible reads: the judge flags them on free replies too, and one free reply among them leaves them undecided.
   const paid = await flagged(blind)
   assert.deepEqual([paid.outcome, billingPaidFindings(paid)], ['flag', paid.judgement!.diffFindings])
   const free = await flagged({ ...blind, freeAllowance: true })
@@ -753,10 +754,10 @@ test('billingPaidFindings keeps an accusation only when the replies the buyer pa
       const [session, call] = id.split('#')
       delete changed.sessions.find((entry) => entry.id === session)!.calls.find((entry) => entry.call === Number(call))!.freeAllowance
     }
-    changed.judgement = { ...changed.judgement!, bill: { ...changed.judgement!.bill, inputOverbilled: false } }
-    return billingPaidFindings(changed).length > 0
+    return billingPaidFindings(changed)
   }
-  assert.deepEqual([paidReads(1), paidReads(2)], [false, true])
+  assert.ok(reads.length > 2)
+  assert.deepEqual([paidReads(reads.length - 1), paidReads(reads.length)], [[], free.judgement!.diffFindings])
 
   // Output: one paid reply beside others priced at 0 is fewer than an output finding needs.
   const padded = (await audit({ behaviour: { ...CHAT_CLAUDE, inflateOutputTo: 900 } }, { others: [HONEST_BACKER], thinking: SUPPRESSED })).record
@@ -773,6 +774,60 @@ test('billingPaidFindings keeps an accusation only when the replies the buyer pa
   }
   assert.deepEqual([pricedReplies(1), pricedReplies(2)], [[], ['OUTPUT_INFLATED']])
   assert.deepEqual(billingPaidFindings({ ...padded, judgement: null }), [])
+})
+
+/** An honest Chat seller's record judged again after `change` of each reply, by its ID and place in the audit. */
+async function rejudgedChat() {
+  const { record } = await audit({ behaviour: CHAT_CLAUDE }, { others: [HONEST_BACKER] })
+  return (change: (call: BillingCallV1, id: string, index: number) => void): BillingV1 => {
+    const changed = stored(record)
+    let index = 0
+    for (const session of changed.sessions) for (const call of session.calls) change(call, `${session.id}#${call.call}`, index++)
+    changed.judgement = judgeBillingCanary(billingCanaryInput(changed), changed.rule)
+    return changed
+  }
+}
+const reads = (call: BillingCallV1, cachedRead: number) => { call.usage = { ...call.usage!, cachedRead: Math.round(cachedRead) } }
+const priced = (call: BillingCallV1, cachedInputUsdPerMillion?: number) => {
+  call.prices = { inputUsdPerMillion: 2, outputUsdPerMillion: 0, ...(cachedInputUsdPerMillion === undefined ? {} : { cachedInputUsdPerMillion }) }
+}
+
+test('a reply whose whole input was read from the cache at a cached rate of 0 cost nothing: it neither accuses nor clears', async () => {
+  const rejudged = await rejudgedChat()
+  // One reply reads more than was sent, so all of its input is billed at the cached rate: at 0 it cost nothing.
+  const wholeRead = (cachedRate?: number) => rejudged((call, id) => { priced(call, cachedRate); if (id === 'g1#4') reads(call, call.usage!.totalInput * 1.1) })
+  for (const [cachedRate, kept] of [[0, []], [0.2, ['CACHED_ABOVE_INPUT']], [undefined, ['CACHED_ABOVE_INPUT']]] as const) {
+    const changed = wholeRead(cachedRate)
+    assert.ok(changed.judgement!.diffFindings.includes('CACHED_ABOVE_INPUT'))
+    assert.deepEqual(billingPaidFindings(changed).filter((code) => code === 'CACHED_ABOVE_INPUT'), kept, `cached rate ${cachedRate}`)
+  }
+  assert.deepEqual(billingPaidFindings(wholeRead(0)), [])
+  // The same reading clears: input read whole from a free cache was not paid for, any other input was.
+  const cleared = (share: number) => rejudged((call) => { priced(call, 0); reads(call, call.usage!.totalInput * share) })
+  assert.deepEqual([billingInputUnjudged(cleared(1)), billingInputUnjudged(cleared(0.5))], [true, false])
+  assert.deepEqual([billingCacheUnjudged(cleared(1)), billingCacheUnjudged(cleared(0.5))], [true, false])
+})
+
+test('billingPaidFindings: a free reply that moves the shared prefix blames no paid partial hit, and paid replies that overcharge cached tokens still accuse', async () => {
+  const rejudged = await rejudgedChat()
+  // Two paid openers hit a host prefix, one of them in part, which is allowed. A free opener that reads more than it sent moves that prefix.
+  const partial = (outlier: 'none' | 'free' | 'paid') => rejudged((call, id) => {
+    if (id === 'g2#1') reads(call, 1_536)
+    if (id === 'x1#1') reads(call, 3_072)
+    if (id !== 'g1#1' || outlier === 'none') return
+    reads(call, call.usage!.totalInput * 1.1)
+    if (outlier === 'free') call.freeAllowance = true
+  })
+  assert.equal(partial('none').judgement!.outcome, 'clean', partial('none').judgement!.reason ?? '')
+  const [free, paid] = [partial('free'), partial('paid')]
+  assert.deepEqual(free.judgement!.findings.find((finding) => finding.code === 'FIRST_CALL_READ')?.calls, ['g1#1', 'g2#1', 'x1#1'])
+  assert.deepEqual([billingPaidFindings(free), billingPaidFindings(paid)], [[], paid.judgement!.diffFindings])
+
+  // Honest totals beside 1.5 times as many cached tokens, the first ten replies free: the input finding does not see what the
+  // paid replies overcharge, and each of them still stands on its own.
+  const overread = rejudged((call, _id, index) => { priced(call); reads(call, call.usage!.totalInput * 1.5); if (index < 10) call.freeAllowance = true })
+  assert.ok(overread.judgement!.bill.inputOverbilled && !overread.judgement!.diffFindings.includes('INFLATED_INPUT'))
+  assert.deepEqual(billingPaidFindings(overread), ['CACHED_ABOVE_INPUT'])
 })
 
 test('validateBilling refuses a signed request that carries tools, another reply limit or a reasoning setting the record does not name, in each API', async () => {

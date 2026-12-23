@@ -1973,9 +1973,9 @@ test('input-overhead witness whose configured alias appears before its built-in 
 
 test('inputOverheadPaid: only an ask billed at a price above 0 and outside the free allowance was paid for', () => {
   type Ask = InputOverheadV1['seller'][number]
-  const ask = (inputUsdPerMillion: number | null, headers: Record<string, string> = {}, signedInputTokens = 5_000): Ask => ({
+  const ask = (inputUsdPerMillion: number | null, headers: Record<string, string> = {}, signedInputTokens = 5_000, cached: { cachedInputTokens?: number; cachedInputUsdPerMillion?: number } = {}): Ask => ({
     signedInputTokens,
-    attemptCosts: inputUsdPerMillion === null ? [] : [{ inputUsdPerMillion }],
+    attemptCosts: inputUsdPerMillion === null ? [] : [{ inputTokens: signedInputTokens, inputUsdPerMillion, ...cached }],
     responseAuth: {
       status: 'verified',
       signedPreimages: { responseBase64: Buffer.from(encodeHttpResponse({ requestId: 'r', statusCode: 200, headers, body: new Uint8Array() })).toString('base64') },
@@ -1991,6 +1991,9 @@ test('inputOverheadPaid: only an ask billed at a price above 0 and outside the f
   const flagged = (...seller: Ask[]) => inputOverheadPaid({ ...record, outcome: 'inflated', seller })
   const over = (price: number) => ask(price, {}, 9_000)
   assert.deepEqual([flagged(over(1), over(1)), flagged(over(1), covered), flagged(over(0), over(1))], [true, true, true])
+  // Input read whole from the cache costs what the cached rate says, the input rate when there is none.
+  const cached = (rate?: number, share = 1) => paid(ask(1, {}, 5_000, { cachedInputTokens: 5_000 * share, ...(rate === undefined ? {} : { cachedInputUsdPerMillion: rate }) }))
+  assert.deepEqual([cached(0), cached(0, 0.5), cached(0.1), cached()], [false, true, true, true])
   assert.deepEqual([flagged(over(0), over(0)), flagged(over(0), ask(1, {}, 3_000))], [false, false])
 })
 

@@ -1,6 +1,6 @@
 // The exact token line the input overhead and billing checks hold a signed count against: a reference's count plus
-// `percent` percent of it plus `tokens` tokens. Integer arithmetic, so the line is exact. Pure, with no imports: the
-// billing judge's purity rests on it.
+// `percent` percent of it plus `tokens` tokens. Integer arithmetic, so the line is exact. And whether a reply's input
+// tokens cost the buyer anything (`inputCharged`). Pure, with no imports: the billing judge's purity rests on it.
 
 /** A tolerance of `percent` percent of a token count plus `tokens` tokens. */
 export interface TokenTolerance {
@@ -113,4 +113,19 @@ export function tallyCrowdVotes(input: {
     couldBeOutvoted,
     backed: corroborated && !outvoted && !couldBeOutvoted,
   }
+}
+
+/** The input prices a reply was billed at, in USD per million tokens; no cached price means cached input costs the input price. */
+export interface InputPrices {
+  inputUsdPerMillion: number
+  cachedInputUsdPerMillion?: number | null
+}
+
+/**
+ * Whether the buyer is charged for this input: the cached tokens at the cached rate, the rest of the total (never below 0)
+ * at the input rate, before any rounding. The free allowance is the caller's to check.
+ */
+export function inputCharged(totalInput: number, cachedRead: number, prices: InputPrices): boolean {
+  const cachedPrice = prices.cachedInputUsdPerMillion ?? prices.inputUsdPerMillion
+  return Math.max(0, totalInput - cachedRead) * prices.inputUsdPerMillion + cachedRead * cachedPrice > 0
 }

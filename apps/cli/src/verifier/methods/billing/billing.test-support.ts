@@ -52,6 +52,8 @@ export interface MockSellerBehaviour {
   /** Input tokens billed on top of the prompt, from call `inflateFrom` of a conversation on (1: every call). */
   inflateInput?: number
   inflateFrom?: number
+  /** Cached tokens reported on every call: this many times the prompt it bills. */
+  overread?: number
   /** Output tokens billed instead of the answer's count. */
   inflateOutputTo?: number
   /** A fixed prompt of the upstream's own, before the buyer's text, billed and always cached (the reference has it too). */
@@ -181,7 +183,7 @@ export function mockSeller(behaviour: MockSellerBehaviour): { serve: (path: stri
     const answer = answerOf(prompt.pieces)
     const output = behaviour.inflateOutputTo ?? tokensOf(answer) + 1
     const write = behaviour.cache === 'none' ? 0 : Math.max(0, total - read)
-    const answered = answerBody(path, answer, { total: billedTotal, read, write, output })
+    const answered = answerBody(path, answer, { total: billedTotal, read: behaviour.overread ? Math.round(billedTotal * behaviour.overread) : read, write, output })
     if (behaviour.hideReasoning && path === '/v1/responses') delete (answered['usage'] as Record<string, unknown>)['output_tokens_details']
     return { statusCode: 200, body: answered }
   }

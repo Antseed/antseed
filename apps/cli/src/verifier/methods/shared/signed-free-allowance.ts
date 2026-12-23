@@ -1,6 +1,7 @@
 import { decodeHttpResponse } from '@antseed/node'
 import { coveredByFreeAllowance } from '../../../proxy/telemetry.js'
 import type { SignedSellerRequestV1 } from './signed-seller-request.js'
+import { inputCharged } from './token-tolerance.js'
 
 /**
  * Whether the seller's verified signed response preimage carries the free-allowance coverage header
@@ -19,11 +20,13 @@ export function signedFreeAllowance(request: Pick<SignedSellerRequestV1, 'respon
 }
 
 /**
- * Whether the buyer paid for a request's input or output: not under the seller's free allowance, and billed at a price
- * above 0. A request without a recorded price does not count as paid.
+ * Whether the buyer paid for a request's input or output: not under the seller's free allowance, and its input cost
+ * more than 0 (`inputCharged`), or its output price was. A request without a recorded price does not count as paid.
  */
 export function paidRequest(
   request: Pick<SignedSellerRequestV1, 'attemptCosts' | 'responseAuth'>, price: 'inputUsdPerMillion' | 'outputUsdPerMillion',
 ): boolean {
-  return !signedFreeAllowance(request) && (request.attemptCosts.at(-1)?.[price] ?? 0) > 0
+  const cost = request.attemptCosts.at(-1)
+  if (!cost || signedFreeAllowance(request)) return false
+  return price === 'outputUsdPerMillion' ? cost.outputUsdPerMillion > 0 : inputCharged(cost.inputTokens, cost.cachedInputTokens ?? 0, cost)
 }

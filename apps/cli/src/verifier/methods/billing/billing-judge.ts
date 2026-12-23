@@ -33,7 +33,7 @@
 
 import { computeCostUsdc } from '@antseed/node'
 import { median } from '../../../statistics.js'
-import { overTokenLine, tallyCrowdVotes, withinTokenLine, type TokenTolerance } from '../shared/token-tolerance.js'
+import { inputCharged, overTokenLine, tallyCrowdVotes, withinTokenLine, type TokenTolerance } from '../shared/token-tolerance.js'
 
 // ── rule ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -924,9 +924,14 @@ function readsAfterPrompt(input: Pick<BillingCanaryInput, 'sessions'>, rule: Bil
   })
 }
 
-/** Whether the buyer paid for a call's input or output: one under the seller's free allowance, or priced at 0, can't show overbilling. */
-export const paidFor = (call: Pick<BillingCanaryCall, 'freeAllowance' | 'prices'> | undefined, price: 'inputUsdPerMillion' | 'outputUsdPerMillion'): boolean =>
-  call?.freeAllowance !== true && (call?.prices?.[price] ?? 0) > 0
+/**
+ * Whether the buyer paid for a call's input or output: not under the seller's free allowance, and its input cost more than 0
+ * (`inputCharged`), or its output price was. Any other call can't show overbilling.
+ */
+export function paidFor(call: Pick<BillingCanaryCall, 'freeAllowance' | 'prices' | 'usage'> | undefined, price: 'inputUsdPerMillion' | 'outputUsdPerMillion'): boolean {
+  if (!call?.usage || !call.prices || call.freeAllowance === true) return false
+  return price === 'outputUsdPerMillion' ? call.prices.outputUsdPerMillion > 0 : inputCharged(call.usage.totalInput, call.usage.cachedRead, call.prices)
+}
 
 /**
  * Whether enough calls could have shown each impossible read for a clean check to speak against one: for a first call, a
