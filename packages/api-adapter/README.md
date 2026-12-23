@@ -192,7 +192,7 @@ transformResponse(response, { from, to, streamRequested, fallbackModel }): Seria
 transformResponseWithOutcome(response, { from, to, streamRequested, fallbackModel }): ServiceApiResponseTransformResult | null
 ```
 
-`from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`. When `streamRequested` is true, a successful non-stream provider response is rendered as target-protocol SSE. `transformResponseWithOutcome` returns `{ response, noAnswer? }`, where `noAnswer` reports the adapter's canonical no-answer verdict for any translated 2xx JSON answer.
+`from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`. When `streamRequested` is true, a successful non-stream provider response is rendered as target-protocol SSE. `transformResponseWithOutcome` returns `{ response, noAnswer? }`, where `noAnswer` reports the adapter's canonical no-answer verdict for any translated 2xx JSON answer. A 2xx JSON body that says it failed (a Responses `status` of `failed` or `cancelled`, an `error` that names a message, code or type, or a flat `code` and `message` in place of an answer) is returned as one fixed JSON error with status 424 instead, because clients repeat a 5xx by themselves and the seller may charge for each 2xx. Its `noAnswer` still says whether the seller's 2xx carried an answer. Nothing the seller wrote is in the error, since it can hold the seller's key or name its account.
 
 ### Streaming
 

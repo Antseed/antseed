@@ -522,6 +522,7 @@ const DYNAMIC_KEYS = new Set([
   'seller.freeUsage.recordBatchSize',
   'seller.freeUsage.recordFlushIntervalMs',
   'seller.restrictedCountries',
+  'seller.meteringRetentionDays',
   'seller.gasCheck.enabled',
   'seller.gasCheck.intervalMs',
   'seller.gasCheck.minBalanceEth',
