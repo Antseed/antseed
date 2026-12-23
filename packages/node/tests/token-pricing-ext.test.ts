@@ -85,7 +85,7 @@ async function readByBuyers(providers: Provider[], version: number): Promise<Pee
   const announcer = await announce(providers);
   const metadata = JSON.parse(JSON.stringify(announcer.getMetadataForVersion(version))) as PeerMetadata;
   expect(verifySignature(metadata.peerId, hexToBytes(metadata.signature), encodeMetadataForSigning(metadata))).toBe(true);
-  return { peerId: metadata.peerId, metadata, providers: [...new Set(metadata.providers.map((p) => p.provider))], ...mergeProviderAnnouncements(metadata.providers) } as unknown as PeerInfo;
+  return { peerId: metadata.peerId, metadata, providers: metadata.providers.map((p) => p.provider), ...mergeProviderAnnouncements(metadata.providers) } as unknown as PeerInfo;
 }
 
 /** The price a buyer reads for the service. */

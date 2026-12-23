@@ -1211,7 +1211,7 @@ function selectProviderForService(
   if (named) {
     // Without the service: the name is sent as it is, and the seller serves the first of its upstreams with it.
     // `providers` can't say which, as several upstreams can share a name.
-    const serving = peer.metadata?.providers.filter((upstream) => upstream.services.includes(service)) ?? [];
+    const serving = peer.metadata?.providers?.filter((upstream) => upstream.services.includes(service)) ?? [];
     const upstream = preferHealthyUpstream(serving, service);
     if (upstream) return upstream.provider;
   }

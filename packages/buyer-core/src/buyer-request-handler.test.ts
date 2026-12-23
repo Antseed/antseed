@@ -233,6 +233,10 @@ describe('BuyerRequestHandler payment negotiation', () => {
       await handler.sendRequest(peer, named ? { ...request, headers: { ...request.headers, 'x-antseed-provider': named } } : request);
       expect((sendProxyRequest.mock.calls[0] as unknown as [SerializedHttpRequest])[0].headers['x-antseed-provider']).toBe(sent);
     }
+    // A seller restored after a proxy restart has only part of its metadata until discovery finds it again.
+    const restored = makeHandler([ACCEPTED]);
+    await restored.handler.sendRequest({ ...peer, metadata: { capabilities: ['response-auth-v1'] } } as unknown as BuyerPeerView, { ...chatRequest(), headers: { 'x-antseed-provider': 'a' } });
+    expect(restored.negotiator.trackRequestBillingContext).toHaveBeenCalledWith(expect.anything(), 'k3', expect.objectContaining({ provider: 'b' }), undefined);
     // It is priced by the first of the seller's upstreams with the model, which the seller falls back to: here c, not b.
     const upstreams = [['A', 'other'], ['b', 'other'], ['c', 'k3'], ['b', 'k3']].map(([provider, service]) => ({ provider, services: [service] }));
     const interleaved = {
