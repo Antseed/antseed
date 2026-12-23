@@ -64,8 +64,9 @@ model apart from the look-alikes it was tested against.
 
 ## Who checks
 
-**Auditors** are addresses with the KBF role on `AntseedAuditorRegistry`, granted by its owner.
-Submitting billing results takes the billing role as well.
+**Auditors** are addresses with a role on `AntseedAuditorRegistry`, granted by its owner: the KBF
+role to submit model results, the billing role to submit billing results. An auditor can hold one
+of them or both.
 An auditor buys from sellers like any other buyer, through the normal network and payments,
 with no special label on its requests.
 

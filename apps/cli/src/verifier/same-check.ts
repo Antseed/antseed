@@ -9,7 +9,7 @@ import {
   validateStoredChecks,
   type AuditCheckId, type ConfirmationOnlyCheckId, type ConfirmationOnlyFinding, type ScopedConfirmation,
 } from './audit-checks.js'
-import { adjudicateQuestions } from './model-audit.js'
+import { adjudicateQuestions, resultReadingsOf } from './model-audit.js'
 import { describeBits, modelCheckFlag } from './publish/projection.js'
 import { assertQuestionsFromSignedBytes } from './signed-questions.js'
 import { proxyAuditEvidenceHash, type ProxyAuditEvidenceV1 } from './proxy-evidence.js'
@@ -521,8 +521,8 @@ export function firstFlagReader(reader: PublishedFlagReader): (report: ReportEve
           audits.set(auditKey, audit)
         }
         const published = await audit
-        const { checks: flagged, billingFindings, peerId } = await published.checksOf(agentId, serviceHash)
-        const checks = named === 0 ? flagged : flagged.filter((check) => (raisedOf(check, billingFindings) & named) !== 0)
+        const { checks: flagged, unpaid, billingFindings, peerId } = await published.checksOf(agentId, serviceHash)
+        const checks = named === 0 ? flagged : flagged.filter((check) => !unpaid.includes(check) && (raisedOf(check, billingFindings) & named) !== 0)
         if (checks.length === 0) throw new Error(`its evidence for agent ${agentId} shows no flag of a check its report names`)
         const supportedMask = checks.reduce((mask, check) => mask | raisedOf(check, billingFindings), 0)
         if (named !== 0 && (supportedMask & named) !== named) {
@@ -616,10 +616,10 @@ interface PublishedModelAudit {
   evidenceUri: string
   evidenceHash: string
   /**
-   * The checks that flagged the seller, the billing test's accusations (`judgement.diffFindings`), and the seller address
-   * the evidence is about (`target.peerId`).
+   * The checks that flagged the seller, those of them on replies the buyer paid nothing for (`CheckReading.unpaid`), the
+   * billing test's accusations (`billingPaidFindings`), and the seller address the evidence is about (`target.peerId`).
    */
-  checksOf(agentId: bigint, serviceHash: string): Promise<{ checks: AuditCheckId[]; billingFindings: readonly string[]; peerId: string }>
+  checksOf(agentId: bigint, serviceHash: string): Promise<{ checks: AuditCheckId[]; unpaid: AuditCheckId[]; billingFindings: readonly string[]; peerId: string }>
 }
 
 function matchModelAuditEvent(events: readonly ModelAuditedEvent[], report: ReportEvent): ModelAuditedEvent {
@@ -730,16 +730,21 @@ async function loadPublishedModelAudit(
       // Every flag is recomputed from the stored records, as `verifier submit` checks its own.
       if (first.tests !== ALL_TESTS_FORMAT) throw new Error('its evidence does not name the all-tests format')
       validateStoredChecks(first, 'confirmer', { epoch: event.epoch.toString(), auditor: getAddress(event.auditor) })
-      const checks = flaggingChecks(first, await questionsVerdict(result, first, async (audit, referenceId) => {
+      const questions = await questionsVerdict(result, first, async (audit, referenceId) => {
         // An extra set is about the seller address the first set is about, or it is another seller's answers.
         const extra = await sellerEvidence(audit, agentId, serviceHash, referenceId)
         if (normalized(extra.target.peerId) !== normalized(first.target.peerId)) {
           throw new Error(`its extra question set for agent ${agentId} is about another seller address than its first set`)
         }
         return extra
-      }))
+      })
+      const checks = flaggingChecks(first, questions)
       if (checks.length === 0) throw new Error(`its evidence for agent ${agentId} shows no check that flagged`)
-      return { checks, billingFindings: first.billing?.judgement?.diffFindings ?? [], peerId: first.target.peerId }
+      const { readings, billing } = resultReadingsOf(first, questions ?? 'UNDETERMINED')
+      return {
+        checks, unpaid: checks.filter((check) => readings.some((reading) => reading.check === check && reading.unpaid)),
+        billingFindings: billing?.diffFindings ?? [], peerId: first.target.peerId,
+      }
     },
   }
 }

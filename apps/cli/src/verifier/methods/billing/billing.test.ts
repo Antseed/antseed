@@ -40,6 +40,7 @@ import {
   runBilling,
   billingCacheUnjudged,
   billingInputUnjudged,
+  billingPaidFindings,
   billingOutputUnjudged,
   STOPPED_BEFORE_BILLING,
   STOPPED_DURING_BILLING,
@@ -724,6 +725,54 @@ test('billingInputUnjudged and billingOutputUnjudged: replies the buyer paid not
   assert.equal(billingInputUnjudged({ ...record, judgement: null }), true)
   // The cache too: this seller could report its reads honestly while its input was free.
   assert.deepEqual([record, priced(() => ({ inputUsdPerMillion: 0 })), priced(() => ({ outputUsdPerMillion: 0 }))].map(billingCacheUnjudged), [false, true, false])
+})
+
+test('billingPaidFindings keeps an accusation only when the replies the buyer paid for make it', async () => {
+  const inflating = { ...MESSAGES, inflateInput: 1_500 }
+  const blind: MockSellerBehaviour = { ...MESSAGES, cache: 'blind' }
+  const flagged = async (behaviour: MockSellerBehaviour) => {
+    const { record, peerId } = await audit({ behaviour }, { others: [HONEST_BACKER] })
+    validateAudited(stored(record), { auditedPeerId: peerId })
+    return record
+  }
+  // A seller that gives every new buyer its first ten replies free is caught on the ones after them.
+  const allowance = await flagged({ ...inflating, freeAllowance: 10 })
+  assert.deepEqual([allowance.outcome, allowance.sessions.flatMap((session) => session.calls).filter((call) => call.freeAllowance === true).length], ['flag', 10])
+  assert.deepEqual(billingPaidFindings(allowance), allowance.judgement!.diffFindings)
+  assert.ok(billingPaidFindings(allowance).includes('INFLATED_INPUT'))
+
+  // Impossible reads: the judge flags them on free replies too, and the finding needs as many paid ones.
+  const paid = await flagged(blind)
+  assert.deepEqual([paid.outcome, billingPaidFindings(paid)], ['flag', paid.judgement!.diffFindings])
+  const free = await flagged({ ...blind, freeAllowance: true })
+  assert.deepEqual([free.outcome, billingPaidFindings(free)], ['flag', []])
+  const reads = [...new Set(free.judgement!.findings.filter((finding) => free.judgement!.diffFindings.includes(finding.code)).flatMap((finding) => finding.calls))]
+  const paidReads = (count: number) => {
+    const changed = stored(free)
+    for (const id of reads.slice(0, count)) {
+      const [session, call] = id.split('#')
+      delete changed.sessions.find((entry) => entry.id === session)!.calls.find((entry) => entry.call === Number(call))!.freeAllowance
+    }
+    changed.judgement = { ...changed.judgement!, bill: { ...changed.judgement!.bill, inputOverbilled: false } }
+    return billingPaidFindings(changed).length > 0
+  }
+  assert.deepEqual([paidReads(1), paidReads(2)], [false, true])
+
+  // Output: one paid reply beside others priced at 0 is fewer than an output finding needs.
+  const padded = (await audit({ behaviour: { ...CHAT_CLAUDE, inflateOutputTo: 900 } }, { others: [HONEST_BACKER], thinking: SUPPRESSED })).record
+  assert.deepEqual(billingPaidFindings(padded), ['OUTPUT_INFLATED'])
+  const pricedReplies = (count: number) => {
+    const changed = stored(padded)
+    const suspects = changed.judgement!.output.flagged
+    for (const session of changed.sessions) {
+      for (const call of session.calls) if (!suspects.slice(0, count).includes(`${session.id}#${call.call}`)) call.prices = { ...call.prices!, outputUsdPerMillion: 0 }
+    }
+    changed.judgement = judgeBillingCanary(billingCanaryInput(changed), changed.rule)
+    assert.deepEqual(changed.judgement.diffFindings, ['OUTPUT_INFLATED'])
+    return billingPaidFindings(changed)
+  }
+  assert.deepEqual([pricedReplies(1), pricedReplies(2)], [[], ['OUTPUT_INFLATED']])
+  assert.deepEqual(billingPaidFindings({ ...padded, judgement: null }), [])
 })
 
 test('validateBilling refuses a signed request that carries tools, another reply limit or a reasoning setting the record does not name, in each API', async () => {

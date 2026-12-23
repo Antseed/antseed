@@ -1239,6 +1239,30 @@ test('a billing report is read by the billing bits it names, also from a row tha
   }
 })
 
+test('a billing report whose evidence flagged only replies the buyer paid nothing for names no flag to confirm', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-same-check-'))
+  try {
+    const reference = referenceFixture(MODEL, 20)
+    const kindAt = async (inputPrice: number) => {
+      const inputOverhead = await signedInputOverhead({ audit: fixture('2', 'SAME'), auditor: first, overhead: 6_501, inputPrice })
+      assert.equal(inputOverhead.outcome, 'inflated')
+      const run = await prepare(directory, first, `first-${inputPrice}`, [{ ...fixture('2', 'DIFF'), reference, inputOverhead }])
+      const audit = run.prepared.audits[0]!
+      currentModelHash = audit.modelHash
+      const sent = pruneAuditToKept(audit, audit.results.map((row) => ({ ...row, verdict: BILLING_VERDICT.FAULT }) as GuardedRow), 'billing')
+      const filter = sameCheckFilter({
+        events: [{ ...report(2n, VERIFIER_VERDICT.DIFF), checkFlags: billingFlag(BILLING_CHECK.INPUT_OVERBILL) }], auditor: second.address,
+        reader: { ...reader(await publish(run.evidenceDir, sent), sent.evidenceHash), checkFlags: billingCheckFlags, raisedFlags: raisedBillingFlags },
+      })
+      const [decision] = await filter(audit.modelHash, [candidate(2n, VERIFIER_VERDICT.DIFF, ['input-overhead'])])
+      return [decision?.kind, decision?.kind === 'hold' && /no flag of a check its report names/.test(decision.reason)]
+    }
+    assert.deepEqual([await kindAt(1), await kindAt(0)], [['send', false], ['hold', true]])
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
 test('waitingDiffs narrows mixed-check DIFF masks to only the check bits still below quorum', () => {
   currentModelHash = `0x${'11'.repeat(32)}`
   const third = randomWallet()

@@ -58,8 +58,8 @@ export interface CheckReading {
    */
   flagOnly?: true
   /**
-   * Set when the buyer paid nothing for the answers of this test: its pass never clears another auditor's billing
-   * finding (`projectBilling`). The audit's own verdict is the same.
+   * Set when the buyer paid nothing for the answers of this test: its flag raises no billing bit, and its pass never clears
+   * another auditor's billing finding (`projectBilling`). The audit's own verdict is the same.
    */
   unpaid?: true
 }

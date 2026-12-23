@@ -118,6 +118,28 @@ test('a pass the buyer paid nothing for clears no bit, and leaves the verdict as
   assert.deepEqual(judged(...tests.map(free)), [BILLING_VERDICT.CLEAN, 0])
 })
 
+test('a flag on replies the buyer paid nothing for raises no bit, on a first look and on a confirmation', () => {
+  const tests = [['input-overhead', 0], ['output-echo', 1], ['output-offset', 1], ['tokens', 4]] as const
+  const free = (check: CheckReading['check']): CheckReading => ({ ...billed(check, 'flag'), unpaid: true })
+  const passedBeside = (flag: CheckReading) => [...PASSED.filter((entry) => entry.check !== flag.check), flag]
+  for (const [check, bit] of tests) {
+    for (const confirming of [null, [check]]) {
+      const of = (flag: CheckReading) => projectBilling({ readings: passedBeside(flag), billing: found(), checks: DEFAULT, confirming })
+      const paid = of(billed(check, 'flag'))
+      assert.deepEqual([paid.verdict, paid.flags], [BILLING_VERDICT.FAULT, 1 << bit], check)
+      const unpaid = of(free(check))
+      // As if the test had decided nothing: a first look still rests on the billing and input overhead tests.
+      const undecided = of(billed(check, 'inconclusive'))
+      assert.deepEqual(unpaid, undecided, check)
+      assert.deepEqual([unpaid.raised, unpaid.fault, unpaid.flags, unpaid.flaggedBy], [0, 0, 0, []], check)
+      assert.equal(unpaid.verdict, confirming || check === 'input-overhead' ? BILLING_VERDICT.UNDETERMINED : BILLING_VERDICT.CLEAN, check)
+    }
+  }
+  // A paid finding beside a free one still makes the FAULT, with its own bit alone.
+  const beside = projectBilling({ readings: [billed('billing', 'flag'), free('tokens')], billing: found('INFLATED_INPUT'), checks: DEFAULT })
+  assert.deepEqual([beside.verdict, beside.flags], [BILLING_VERDICT.FAULT, 1 << 0])
+})
+
 test('a flag whose only bit is disabled leaves UNDETERMINED with no flags', () => {
   const result = projectBilling({ readings: [billed('input-overhead', 'flag'), billed('billing', 'pass')], billing: found(), checks: [OFF, ...DEFAULT.slice(1)] })
   assert.deepEqual([result.verdict, result.flags, result.disabled], [BILLING_VERDICT.UNDETERMINED, 0, 1 << 0])

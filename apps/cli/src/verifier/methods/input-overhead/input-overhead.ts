@@ -410,10 +410,15 @@ export function inputOverheadCrowdObjection(
   return crowd.agree >= rule.corroboratingSellers ? null : 'the stored crowd does not back the reference'
 }
 
-/** Whether the buyer paid for the input of the ask that cleared the seller: the last one, which ends the seller's asks. */
-export function inputOverheadPaid(record: Pick<InputOverheadV1, 'seller'>): boolean {
-  const ask = record.seller.at(-1)
-  return ask !== undefined && paidRequest(ask, 'inputUsdPerMillion')
+/**
+ * Whether the buyer paid for the input the outcome rests on: for a flag an ask over the line, else the ask that cleared the
+ * seller, the last one, which ends the seller's asks.
+ */
+export function inputOverheadPaid(record: Pick<InputOverheadV1, 'seller' | 'outcome' | 'reference' | 'rule'>): boolean {
+  const asks = record.outcome === 'inflated'
+    ? record.seller.filter((ask) => ask.signedInputTokens !== null && overLine(ask.signedInputTokens, record.reference.count!, record.rule))
+    : record.seller.slice(-1)
+  return asks.some((ask) => paidRequest(ask, 'inputUsdPerMillion'))
 }
 
 /**

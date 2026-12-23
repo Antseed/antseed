@@ -47,6 +47,7 @@ import {
 import { peerComparisonKey, untilAbortedOr } from '../../utils.js'
 import {
   BILLING_RULE,
+  IMPOSSIBLE_CACHE_CODES,
   billingJudgeFingerprint,
   billingRuleById,
   cacheJudged,
@@ -1773,6 +1774,25 @@ export function billingInputUnjudged(record: Pick<BillingV1, 'judgement' | 'sess
 /** Whether the check could not judge the seller's cache reads (`cacheJudged`), so it never clears another auditor's cache finding. */
 export function billingCacheUnjudged(record: BillingV1): boolean {
   return !record.judgement || !cacheJudged(billingCanaryInput(record), record.rule)
+}
+
+/**
+ * The check's accusations that hold on the replies the buyer paid for alone, each with as many calls as the judge asks for.
+ * The others stay in the record and raise no billing bit (`projectBilling`): nobody was charged for what they show.
+ */
+export function billingPaidFindings(record: BillingV1): BillingFindingCode[] {
+  const { judgement, rule } = record
+  if (!judgement) return []
+  const paidCalls = (code: BillingFindingCode, price: Parameters<typeof paidFor>[1] = 'inputUsdPerMillion') => (
+    (judgement.findings.find((finding) => finding.code === code)?.calls ?? []).filter((id) => paidFor(callById(record, id), price))
+  )
+  const reads = judgement.diffFindings.filter((code) => IMPOSSIBLE_CACHE_CODES.has(code) && code !== 'CACHED_ABOVE_INPUT')
+  const paidReads = new Set(reads.flatMap((code) => paidCalls(code))).size
+  const impossible = paidReads >= rule.impossibleMinCalls || (paidReads > 0 && judgement.referenceBacked && judgement.bill.inputOverbilled)
+  return judgement.diffFindings.filter((code) => {
+    if (code === 'OUTPUT_INFLATED') return paidCalls(code, 'outputUsdPerMillion').length >= rule.outputMinFlagCalls
+    return reads.includes(code) ? impossible : paidCalls(code).length > 0
+  })
 }
 
 export function summarizeBilling(record: BillingV1): BillingSummary {

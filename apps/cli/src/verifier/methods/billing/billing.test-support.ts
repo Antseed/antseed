@@ -60,8 +60,8 @@ export interface MockSellerBehaviour {
   hideReasoning?: boolean
   /** Counts each message's text (`tokensOf` by default). */
   tokenizer?: MockTokenizer
-  /** Seller serves responses from its free allowance (`x-antseed-free-tier: covered`). */
-  freeAllowance?: boolean
+  /** Seller serves responses from its free allowance (`x-antseed-free-tier: covered`): all of them, or its first this many. */
+  freeAllowance?: boolean | number
 }
 
 /** One conversation as the seller reads it from a request: its texts in order. */
@@ -310,6 +310,7 @@ export function mockBuyerProxy(sellers: ReadonlyMap<string, { behaviour: MockSel
 } {
   const buyer = new Wallet(Wallet.createRandom().privateKey)
   const live = new Map([...sellers].map(([peerId, entry]) => [peerId, { ...entry, mock: mockSeller(entry.behaviour) }]))
+  const served = new Map<string, number>()
   const exchanges = new Map<string, { peerId: string; request: SerializedHttpRequest; response: SerializedHttpResponse }>()
   const requests: Array<{ peerId: string; path: string; headers: Record<string, string>; body: Record<string, unknown> }> = []
   const fetchFn = (async (url: string | URL | Request, init?: RequestInit) => {
@@ -325,10 +326,14 @@ export function mockBuyerProxy(sellers: ReadonlyMap<string, { behaviour: MockSel
     const seller = live.get(peerId)
     if (!seller) return Response.json({ error: { message: 'unknown peer' } }, { status: 502 })
     const answer = seller.mock.serve(path, body)
+    const { freeAllowance = 0 } = seller.behaviour
+    const before = served.get(peerId) ?? 0
+    served.set(peerId, before + 1)
+    const covered = typeof freeAllowance === 'number' ? before < freeAllowance : freeAllowance
     const responseBytes = new TextEncoder().encode(JSON.stringify(answer.body))
     const sellerHeaders: Record<string, string> = {
       'content-type': 'application/json',
-      ...(seller.behaviour.freeAllowance ? { 'x-antseed-free-tier': 'covered' } : {}),
+      ...(covered ? { 'x-antseed-free-tier': 'covered' } : {}),
     }
     const forwarded: Record<string, string> = {}
     for (const [name, value] of Object.entries(headers)) if (name === 'anthropic-version') forwarded[name] = value
@@ -355,7 +360,7 @@ export function mockBuyerProxy(sellers: ReadonlyMap<string, { behaviour: MockSel
         'x-antseed-token-source': 'usage',
         'x-antseed-provider': 'mock',
         'x-antseed-service': seller.service,
-        ...(seller.behaviour.freeAllowance ? { 'x-antseed-free-tier': 'covered' } : {}),
+        ...(covered ? { 'x-antseed-free-tier': 'covered' } : {}),
       },
     })
   }) as typeof fetch

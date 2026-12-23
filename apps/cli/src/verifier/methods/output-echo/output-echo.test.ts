@@ -353,7 +353,7 @@ test('an echo record of every outcome, written to its evidence file, passes the 
   const records = {
     pass: await run(honestBilling),
     growth: await run((text) => Math.round(tokens(text) * 1.25)),
-    offset: await run((text) => tokens(text) + 30),
+    offset: await run((text) => tokens(text) + 30, true, 0),
     inconclusive: await run((text) => Math.round(tokens(text) * 1.25), false),
   }
   // A check stopped before it decided is stored inconclusive in every finding, and rechecks as such.
@@ -381,10 +381,10 @@ test('an echo record of every outcome, written to its evidence file, passes the 
     })
     assert.deepEqual(prepared.excluded, [])
     assert.deepEqual(prepared.audits[0]?.evidence.results.map((result) => result.flaggedBy), [[], ['output-echo'], ['output-offset'], [], []])
-    // The last seller's price was 0: its passes stand, marked as ones the buyer paid nothing for.
+    // The third and the last seller's price was 0: their flag and passes stand, marked as ones the buyer paid nothing for.
     const unpaid = prepared.audits[0]!.evidence.results.map((result) => (
       prepared.audits[0]!.readings![resultTimeKey(BigInt(result.agentId), result.serviceHash)]!.readings.filter((reading) => reading.unpaid && reading.check !== 'input-overhead').map((reading) => reading.check)))
-    assert.deepEqual(unpaid, [[], [], [], [], ['output-echo', 'output-offset']])
+    assert.deepEqual(unpaid, [[], [], ['output-echo', 'output-offset'], [], ['output-echo', 'output-offset']])
     assert.ok(records.offset.rounds.every((round) => round.repeats !== undefined), 'the fixed-amount record with its repeats went through the file')
     assert.deepEqual(prepared.audits[0]?.evidence.results.map((result) => result.passedBy?.filter((check) => check.startsWith('output'))), [['output-echo', 'output-offset'], [], ['output-echo'], [], ['output-echo', 'output-offset']])
   } finally {

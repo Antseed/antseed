@@ -136,13 +136,15 @@ export function raisedBillingBits(input: Pick<ResultReadings, 'readings' | 'bill
  * repeats: FAULT when one raised a bit with a penalty, CLEAN when each passed, else UNDETERMINED. Another billing test's
  * flag neither confirms nor keeps the report it answers; that test is judged by a first look of its own. No verdict when
  * this auditor had no reference for any test it repeats: its own failure says nothing about the seller.
+ *
+ * A flag on replies the buyer paid nothing for counts as undecided everywhere here: nobody was charged for what it shows.
  */
 export function projectBilling(
   input: Pick<ResultReadings, 'readings' | 'billing'> & { checks: readonly BillingCheckConfig[]; confirming?: readonly AuditCheckId[] | null },
 ): BillingProjection {
   const ran = input.readings.filter((reading): reading is CheckReading => (
     reading.subject === 'billing' && reading.inactive === undefined && reading.outcome !== 'not-run'
-  ))
+  )).map((reading) => (reading.unpaid && reading.outcome === 'flag' ? { ...reading, outcome: 'inconclusive' as const } : reading))
   const confirmed = (input.confirming ?? []).filter((check) => billingCheckFlags(check) !== 0)
   const tests = confirmed.length === 0 ? ran : ran.filter((reading) => confirmed.includes(reading.check))
   const testsWith = (outcome: CheckReading['outcome']) => tests.filter((reading) => reading.outcome === outcome).map((reading) => reading.check)
@@ -185,7 +187,7 @@ export function projectBilling(
   }
   return {
     ...found, verdict: BILLING_VERDICT.UNDETERMINED, flags: observe,
-    reason: `${flaggedBy.length > 0 ? 'a billing test flagged on a check without a penalty' : 'the billing tests did not both pass'}${note}`,
+    reason: `${flaggedBy.length > 0 ? 'a billing test flagged, on no check with a penalty that the buyer paid for' : 'the billing tests did not both pass'}${note}`,
   }
 }
 

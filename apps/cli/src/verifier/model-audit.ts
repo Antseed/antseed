@@ -29,7 +29,7 @@ import { readJsonIfExists, writeJsonAtomic } from './atomic-files.js'
 import { failureBlame } from './failure-blame.js'
 import { EXTRA_QUESTIONS_PUBLISHED, isExtraQuestionsPublished, sanitizeOutcomeSummary, type VerificationOutcomeReasonV1 } from './outcome-reason.js'
 import type { ReferenceUpstreamProvenanceV1 } from './model-reference.js'
-import { billingCacheUnjudged, billingInputUnjudged, billingOutputUnjudged } from './methods/billing/billing.js'
+import { billingCacheUnjudged, billingInputUnjudged, billingOutputUnjudged, billingPaidFindings } from './methods/billing/billing.js'
 import { inputOverheadPaid } from './methods/input-overhead/input-overhead.js'
 import { outputEchoPaid } from './methods/output-echo/output-echo.js'
 import { tokenizerPrecheckPaid } from './methods/tokens/tokenizer-precheck.js'
@@ -275,10 +275,10 @@ export interface ResultReadings {
   /** The tests a confirmation repeats; null on a first look. */
   confirming: AuditCheckId[] | null
   /**
-   * The billing check's accusations (`judgement.diffFindings`) and every finding code it recorded; null when it judged
-   * nothing. `inputUnjudged`: no input was paid for that it could judge (`billingInputUnjudged`); `outputUnjudged`: it
-   * could not judge the output it was billed for (`billingOutputUnjudged`); `cacheUnjudged`: nor its cache reads
-   * (`billingCacheUnjudged`).
+   * The billing check's accusations on replies the buyer paid for (`billingPaidFindings`) and every finding code it
+   * recorded; null when it judged nothing. `inputUnjudged`: no input was paid for that it could judge
+   * (`billingInputUnjudged`); `outputUnjudged`: it could not judge the output it was billed for (`billingOutputUnjudged`);
+   * `cacheUnjudged`: nor its cache reads (`billingCacheUnjudged`).
    * `loneInputClean`: the input overhead check came out clean with no other seller of the model to back it, which a
    * first look takes as passed and a confirmation does not.
    */
@@ -286,7 +286,7 @@ export interface ResultReadings {
 }
 
 /** The tests of one result, read from its evidence. */
-function resultReadingsOf(evidence: ProxyAuditEvidenceV1, questions: AuditVerdictValue): ResultReadings {
+export function resultReadingsOf(evidence: ProxyAuditEvidenceV1, questions: AuditVerdictValue): ResultReadings {
   const judgement = evidence.billing?.judgement ?? null
   const { tokenizerPrecheck, inputOverhead, outputEcho } = evidence
   const unpaid = new Set<AuditCheckId>([
@@ -299,7 +299,7 @@ function resultReadingsOf(evidence: ProxyAuditEvidenceV1, questions: AuditVerdic
     questions,
     confirming: evidence.confirming ? [...evidence.confirming.checks] : null,
     billing: judgement ? {
-      diffFindings: [...judgement.diffFindings],
+      diffFindings: billingPaidFindings(evidence.billing!),
       findings: judgement.findings.map((finding) => finding.code),
       ...(billingInputUnjudged(evidence.billing!) ? { inputUnjudged: true as const } : {}),
       ...(billingOutputUnjudged(evidence.billing!) ? { outputUnjudged: true as const } : {}),

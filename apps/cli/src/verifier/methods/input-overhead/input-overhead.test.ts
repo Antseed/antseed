@@ -1973,7 +1973,8 @@ test('input-overhead witness whose configured alias appears before its built-in 
 
 test('inputOverheadPaid: only an ask billed at a price above 0 and outside the free allowance was paid for', () => {
   type Ask = InputOverheadV1['seller'][number]
-  const ask = (inputUsdPerMillion: number | null, headers: Record<string, string> = {}): Ask => ({
+  const ask = (inputUsdPerMillion: number | null, headers: Record<string, string> = {}, signedInputTokens = 5_000): Ask => ({
+    signedInputTokens,
     attemptCosts: inputUsdPerMillion === null ? [] : [{ inputUsdPerMillion }],
     responseAuth: {
       status: 'verified',
@@ -1981,10 +1982,16 @@ test('inputOverheadPaid: only an ask billed at a price above 0 and outside the f
     },
   }) as unknown as Ask
   const covered = ask(1, { 'x-antseed-free-tier': 'covered' })
-  const paid = (...seller: Ask[]) => inputOverheadPaid({ seller })
+  const record = { rule: INPUT_OVERHEAD_RULE, reference: { count: 5_000 } as InputOverheadReferenceV1 }
+  const paid = (...seller: Ask[]) => inputOverheadPaid({ ...record, outcome: 'clean', seller })
   assert.deepEqual([paid(ask(1)), paid(ask(0)), paid(ask(null)), paid(covered), paid()], [true, false, false, false, false])
   // The last ask is the one that cleared the seller.
   assert.deepEqual([paid(covered, ask(1)), paid(ask(1), ask(0))], [true, false])
+  // A flag stands on the asks over the line, in any place: one the buyer paid for is enough, and a paid one under the line is none.
+  const flagged = (...seller: Ask[]) => inputOverheadPaid({ ...record, outcome: 'inflated', seller })
+  const over = (price: number) => ask(price, {}, 9_000)
+  assert.deepEqual([flagged(over(1), over(1)), flagged(over(1), covered), flagged(over(0), over(1))], [true, true, true])
+  assert.deepEqual([flagged(over(0), over(0)), flagged(over(0), ask(1, {}, 3_000))], [false, false])
 })
 
 test('input-overhead excludes signed free-allowance responses from paid verdicts in live judging and replay while keeping covered counts for witness comparisons', async () => {
