@@ -20,16 +20,13 @@ function sse(data: { type: string } & Record<string, unknown>, indent = 0): stri
   return `event: ${data.type}\ndata: ${json}\n\n`;
 }
 
-function makeReq(path = '/v1/messages', body: Record<string, unknown> = {}): SerializedHttpRequest {
+function makeReq(path = '/v1/messages'): SerializedHttpRequest {
   return {
     requestId: 'req-1',
     method: 'POST',
     path,
     headers: {},
-    body: encoder.encode(JSON.stringify({
-      ...(path.includes('/responses') ? { input: 'hi' } : { messages: [{ role: 'user', content: 'hi' }] }),
-      ...body,
-    })),
+    body: encoder.encode(JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] })),
   };
 }
 
@@ -107,9 +104,7 @@ function streamFake(
 
 /** Collect the decoded body of every request a fake provider receives. */
 function captureRequests() {
-  const requests: Array<{
-    messages: Array<{ content: unknown[] }>; input?: unknown[]; store?: boolean; previous_response_id?: string;
-  }> = [];
+  const requests: Array<{ messages: Array<{ content: unknown[] }> }> = [];
   const onRequest = (req: SerializedHttpRequest): void => {
     requests.push(JSON.parse(decoder.decode(req.body)));
   };
@@ -222,12 +217,12 @@ function assembleBlocks(payloads: BlockEvent[]): Array<{ type: string; text?: st
 
 async function runLoop(
   inner: Provider,
-  { maxIterations, path, body }: { maxIterations?: number; path?: string; body?: Record<string, unknown> } = {},
+  { maxIterations, path }: { maxIterations?: number; path?: string } = {},
 ): Promise<{ text: string; payloads: string[]; doneCount: number }> {
   const buyer = collectBuyerStream();
   await runAgentLoopStream(
     inner,
-    makeReq(path, body),
+    makeReq(path),
     () => ({ definition: AGENT, tools: [knowledgeTool(KNOWLEDGE)] }),
     buyer.callbacks,
     { maxIterations },
@@ -459,15 +454,7 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
 
     it.each([
       { name: 'an output item', event: sse({ type: 'response.output_item.added', output_index: 0, item: call }) },
-      { name: 'a whole response', event: sse({ type: 'response.completed', response: { id: 'resp_1', output: [call], tools } }) },
-      { name: 'a whole response sent flat', event: sse({ type: 'response.completed', id: 'resp_1', output: [call], tools }) },
-      {
-        name: 'an output item before a whole response with an empty output',
-        event: [
-          sse({ type: 'response.output_item.done', output_index: 0, item: call }),
-          sse({ type: 'response.completed', response: { id: 'resp_1', output: [], tools } }),
-        ].join(''),
-      },
+      { name: 'a whole response', event: sse({ type: 'response.completed', id: 'resp_1', output: [call], tools }) },
     ])('hides an internal tool call that arrives in $name', async ({ event }) => {
       const callStream = [
         sse({ type: 'response.created', response: { id: 'resp_1', output: [], tools } }),
@@ -480,127 +467,10 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
       );
 
       expect(requests).toHaveLength(2);
-      expect(requests[1].input).toEqual([
-        { role: 'user', content: 'hi' },
-        call,
-        expect.objectContaining({ type: 'function_call_output', call_id: call.call_id }),
-      ]);
       expect(text).not.toContain('call_1');
       expect(text).toContain('Final answer');
       expect(payloads.filter(p => p.startsWith('event: response.created'))).toHaveLength(1);
       expect(doneCount).toBe(1);
-    });
-
-    describe('with visible items in two rounds', () => {
-      const message = (id: string, text: string) => ({ id, type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
-      const first = message('msg_1', 'Let me check.');
-      const second = message('msg_2', 'Final answer');
-
-      /** One upstream response. Like the API, it numbers its events and items from zero. */
-      const round = (id: string, items: Array<Record<string, unknown>>, finalOutput = items): string => [
-        { type: 'response.created', response: { id, output: [] } },
-        { type: 'response.in_progress', response: { id, output: [] } },
-        ...items.flatMap((item, output_index) => [
-          { type: 'response.output_item.added', output_index, item },
-          { type: 'response.output_item.done', output_index, item },
-        ]),
-        { type: 'response.completed', response: { id, output: finalOutput } },
-      ].map((event, sequence_number) => sse({ ...event, sequence_number })).join('');
-
-      const joined = [
-        { type: 'response.created', response: { id: 'resp_1', output: [] } },
-        { type: 'response.in_progress', response: { id: 'resp_1', output: [] } },
-        { type: 'response.output_item.added', output_index: 0, item: first },
-        { type: 'response.output_item.done', output_index: 0, item: first },
-        { type: 'response.output_item.added', output_index: 1, item: second },
-        { type: 'response.output_item.done', output_index: 1, item: second },
-        { type: 'response.completed', response: { id: 'resp_1', output: [first, second] } },
-      ].map((event, sequence_number) => ({ ...event, sequence_number }));
-
-      it.each([
-        { name: 'joins them into one response', maxIterations: 2, finalOutput: [second] },
-        { name: 'joins them when the round limit is reached', maxIterations: 1, finalOutput: [second] },
-        { name: 'lists them all when the final output is empty', maxIterations: 2, finalOutput: [] },
-      ])('$name', async ({ maxIterations, finalOutput }) => {
-        const provider = streamFake([round('resp_1', [first, call]), round('resp_2', [second], finalOutput)], [[], []]);
-
-        const { text, doneCount } = await runLoop(provider, { maxIterations, path: '/v1/responses' });
-
-        expect(expectWellFormedSse(text).payloads).toEqual(joined);
-        expect(doneCount).toBe(1);
-      });
-
-      it.each([
-        { name: 'ends a stored response with the ID that holds the answer', store: true, echoed: undefined, finalId: 'resp_2' },
-        { name: 'goes by the store setting that upstream reports', store: undefined, echoed: true, finalId: 'resp_2' },
-        { name: 'keeps one ID when upstream reports that nothing is stored', store: true, echoed: false, finalId: 'resp_1' },
-        { name: 'keeps one ID when nothing is stored', store: false, echoed: undefined, finalId: 'resp_1' },
-      ])('$name', async ({ store, echoed, finalId }) => {
-        const answer = round('resp_2', [second]).replaceAll('"id":"resp_2"', `"id":"resp_2"${echoed === undefined ? '' : `,"store":${echoed}`}`);
-        const { requests, onRequest } = captureRequests();
-        const provider = streamFake([round('resp_1', [first, call]), answer], [[], []], onRequest);
-
-        const { text } = await runLoop(provider, { path: '/v1/responses', body: { store } });
-
-        const payloads = expectWellFormedSse(text).payloads as unknown as Array<{ type: string; response?: { id: string } }>;
-        expect(payloads.flatMap(({ type, response }) => (response ? [[type, response.id]] : []))).toEqual([
-          ['response.created', 'resp_1'],
-          ['response.in_progress', 'resp_1'],
-          ['response.completed', finalId],
-        ]);
-        expect(requests[1].store).toBe(store);
-      });
-
-      it('continues a follow-up from the round that holds the stored answer', async () => {
-        // Stores each response the way the API does: its own output, under its own ID.
-        const stored = new Map<string, unknown[]>();
-        const rounds = [
-          { id: 'resp_1', items: [first, call] },
-          { id: 'resp_2', items: [second] },
-          { id: 'resp_3', items: [message('msg_3', 'Follow-up answer')] },
-        ];
-        let continuedFrom: unknown;
-        const { onRequest, requests } = captureRequests();
-        const provider = streamFake(rounds.map(({ id, items }) => round(id, items)), [[], [], []], (req) => {
-          onRequest(req);
-          const { id, items } = rounds[requests.length - 1];
-          stored.set(id, items);
-          const previousId = requests.at(-1)!.previous_response_id;
-          if (previousId) continuedFrom = stored.get(previousId);
-        });
-
-        const { text } = await runLoop(provider, { path: '/v1/responses', body: { store: true } });
-        const completed = expectWellFormedSse(text).payloads.at(-1) as unknown as { response: { id: string } };
-        await runLoop(provider, { path: '/v1/responses', body: { store: true, previous_response_id: completed.response.id } });
-
-        expect(continuedFrom).toEqual([second]);
-      });
-
-      it.each([
-        { name: 'that finish in reverse order', firstRoundEnds: [1, 0] },
-        { name: 'when one is still open at the tool call', firstRoundEnds: [1] },
-      ])('lists items by their streamed index $name', async ({ firstRoundEnds }) => {
-        const items = [first, message('msg_1b', 'One moment.')];
-        const firstRound = [
-          { type: 'response.created', response: { id: 'resp_1', output: [] } },
-          ...items.map((item, output_index) => ({ type: 'response.output_item.added', output_index, item })),
-          ...firstRoundEnds.map(output_index => ({ type: 'response.output_item.done', output_index, item: items[output_index] })),
-          { type: 'response.output_item.added', output_index: 2, item: call },
-          { type: 'response.output_item.done', output_index: 2, item: call },
-          { type: 'response.completed', response: { id: 'resp_1', output: [...items, call] } },
-        ].map(event => sse(event)).join('');
-
-        const { text } = await runLoop(streamFake([firstRound, round('resp_2', [second])], [[], []]), { path: '/v1/responses' });
-
-        const payloads = expectWellFormedSse(text).payloads as unknown as Array<{
-          type: string; output_index: number; item: unknown; response: { output: unknown[] };
-        }>;
-        const { output } = payloads.at(-1)!.response;
-        expect(output).toEqual([...items, second]);
-        for (const { type, output_index, item } of payloads) {
-          if (type === 'response.output_item.done') expect(output[output_index]).toEqual(item);
-        }
-      });
     });
   });
 

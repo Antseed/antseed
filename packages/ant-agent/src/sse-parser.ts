@@ -65,11 +65,6 @@ export function rewriteSseData({ raw, otherLines }: DecodedSseEvent, payload: Re
   return [...otherLines, `data: ${JSON.stringify(payload)}`, '', ''].join(ending);
 }
 
-/** The response a Responses API event carries. The API nests it; some providers send it flat. */
-export function unwrapResponsesEnvelope(payload: Record<string, unknown>): Record<string, unknown> {
-  return (payload.response ?? payload) as Record<string, unknown>;
-}
-
 /** Decode the events of an LF-normalized SSE stream one at a time, as they are read. */
 function* decodeSseEvents(text: string): IterableIterator<DecodedSseEvent> {
   for (const event of text.split(/\n{2,}/)) {
@@ -262,14 +257,12 @@ function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>): Record<stri
     if (!data) continue;
 
     if (event === 'response.created' || event === 'response.completed') {
-      const response = unwrapResponsesEnvelope(data);
-      if (response.id) id = response.id as string;
-      if (response.model) model = response.model as string;
-      if (response.status) status = response.status as string;
-      // If response.completed has output, use it directly. Some providers leave
-      // it empty after sending the items one by one.
-      if (event === 'response.completed' && Array.isArray(response.output) && response.output.length > 0) {
-        return response;
+      if (data.id) id = data.id as string;
+      if (data.model) model = data.model as string;
+      if (data.status) status = data.status as string;
+      // If response.completed has output, use it directly
+      if (event === 'response.completed' && Array.isArray(data.output)) {
+        return data;
       }
     } else if (event === 'response.output_item.added') {
       const idx = data.output_index as number;

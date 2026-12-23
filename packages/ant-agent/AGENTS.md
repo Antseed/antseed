@@ -6,7 +6,7 @@
 
 - `src/provider.ts` — the wrapper; picks an agent per request (exact service or model, then `'*'`).
 - `src/loader.ts` — `loadAntAgent(dir)` reads `agent.json`, persona, knowledge and manifest tools.
-- `src/system-prompt.ts`, `src/tools.ts`, `src/agent-loop.ts`, `src/sse-parser.ts` — prompt injection, tool handling, the buffered and streaming loops, SSE reassembly.
+- `src/system-prompt.ts`, `src/tools.ts`, `src/agent-loop.ts`, `src/buyer-stream.ts`, `src/sse-parser.ts` — prompt injection, tool handling, the buffered and streaming loops, the stream the buyer sees, SSE reassembly.
 - A new built-in tool is an `AntAgentTool` in `tools.ts`, added in `resolveTools` (`provider.ts`). Name it without the prefix; `antseed_` is added on injection and stripped on execution.
 
 | Rule | Enforced by |
@@ -35,6 +35,6 @@
 - In OpenAI format the system `content` is assumed to be a string; a content-parts array becomes `[object Object]`.
 - Manifest tools run seller-supplied code in the seller process via `import()`.
 
-**Ask first:** the order or wrapping of the injected prompt (it changes every agent's answers); the `antseed_` prefix or the injection marker; a new request format, which touches `tools.ts`, `system-prompt.ts`, `agent-loop.ts` and `sse-parser.ts`; the `agent.json` manifest shape.
+**Ask first:** the order or wrapping of the injected prompt (it changes every agent's answers); the `antseed_` prefix or the injection marker; a new request format, which touches `tools.ts`, `system-prompt.ts`, `agent-loop.ts`, `buyer-stream.ts` and `sse-parser.ts`; the `agent.json` manifest shape.
 
 **Prove it:** `pnpm --filter @antseed/ant-agent test` and `typecheck`. The streaming tests mock JSON bodies and `antseed agent dev` uses the buffered loop, so neither proves a streaming change. Add a test that feeds real SSE chunks through `runAgentLoopStream`. A change to wrapping or `agentDir` also runs the CLI's `src/config/loader.test.ts`.
