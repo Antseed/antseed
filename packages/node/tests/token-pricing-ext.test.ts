@@ -16,7 +16,7 @@ import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator
 import { ChannelStore } from '../src/payments/channel-store.js';
 import { computeUsageCostUsdc } from '../src/payments/pricing.js';
 import { createStreamingAdapter } from '@antseed/api-adapter';
-import { billedTokenPricing } from '@antseed/buyer-core';
+import { billedTokenPricing, parseResponseUsage } from '@antseed/buyer-core';
 import type { PeerInfo } from '../src/types/peer.js';
 import { WORKER_E2E_CAPABILITY } from '../src/colony-pool/worker-crypto.js';
 import { decodeHttpResponse, decodeHttpResponseChunk, encodeHttpRequest } from '../src/proxy/request-codec.js';
@@ -294,14 +294,14 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
 
   type Answer = (attempt: number, respond: (response: object, metadata: object) => void, chunk: (chunk: object) => unknown) => unknown;
   /** The real buyer handler and negotiator over this test's manager, each attempt answered by `answer`. */
-  function buying(answer: Answer, services?: Record<string, ServiceTokenPricing>) {
+  function buying(answer: Answer, session = FLAT) {
     const negotiator = Object.create(BuyerPaymentNegotiator.prototype) as BuyerPaymentNegotiator;
     Object.assign(negotiator as object, {
       _bpm: buyer, _lastResponseCost: new Map(), _lockedPeers: new Set([SELLER.peerId]), _paymentWork: new Map(), getOrCreatePaymentMux: () => mux,
       // The seller's 402 names only the base prices.
       handle402: async () => {
         buyer.retireSession(SELLER.peerId, 'ghost');
-        await openChannel(FLAT, services);
+        await openChannel(session);
         return { action: 'retry' };
       },
     });
@@ -322,14 +322,15 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
   /** Sends one paid request, lets the buyer judge the seller's bill for it, and signs what it still owes, as before a close. */
   async function buy(pricing: ServiceTokenPricing, served: Awaited<ReturnType<typeof serve>>, answer: Answer, live = false): Promise<bigint[]> {
     const prices = { defaults: FLAT, services: { [SERVICE]: pricing } };
-    const { handler, negotiator } = buying(answer, prices.services);
+    const { handler, negotiator } = buying(answer);
     const peer = { peerId: SELLER.peerId, providers: ['p'], providerPricing: { p: prices } } as unknown as PeerInfo;
     const response = await handler.sendRequest(peer, messagesRequest, live ? { onResponseStart: () => {}, onResponseChunk: () => {} } : undefined);
     expect(response.statusCode).toBe(200);
     startOthers(1);
     await buyer.handleNeedAuth(SELLER.peerId, { ...served.needAuth!, channelId, requestId: 'req-1' }, mux);
+    const verified = buyer.getVerifiedCost(SELLER.peerId);
     await negotiator.sendPostResponseAuthTo(SELLER.peerId, {} as never);
-    return [served.spent, buyer.getVerifiedCost(SELLER.peerId), BigInt(sent.at(-1)!.cumulativeAmount)];
+    return [served.spent, verified, BigInt(sent.at(-1)!.cumulativeAmount)];
   }
 
   const losses: Array<[string, (respond: (response: object, metadata: object) => void, attempt: number) => boolean]> = [
@@ -344,7 +345,8 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
   ];
   for (const [name, lose] of losses) {
     it(`checks a bill at the price its request was sent for, though ${name}`, async () => {
-      await openChannel(FLAT, { [SERVICE]: TIERED });
+      // The session knows only the seller's default price.
+      await openChannel(FLAT);
       const served = await serve(provider(TIERED, anthropicStream({ input_tokens: 210_000 }, 1_000)), [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId);
       // 210,000 × $2 + 1,000 × $4, where the seller's default prices give 211,000.
       expect(await buy(TIERED, served, (attempt, respond) => { if (!lose(respond, attempt)) respond(served.response, { streamingStart: false }); })).toEqual([424_000n, 424_000n, 424_000n]);
@@ -395,6 +397,29 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     }, true)).toEqual([110n, 110n, 110n]);
   });
 
+  it.each([true, false])('owes all the usage of an answer that ends in its upstream\'s error, opening frame included (live: %s)', async (live) => {
+    const events = [...anthropicStream({ input_tokens: 100, cache_read_input_tokens: 50 }, 10, { cache_creation_input_tokens: 30 }).slice(0, 3), 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error"}}\n\n'];
+    const tiered: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 160, inputUsdPerMillion: 2, outputUsdPerMillion: 4, cacheWriteUsdPerMillion: 3 }] };
+    await openChannel(tiered);
+    const served = await serve(provider(tiered, events), [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId);
+    expect(await buy(tiered, served, async (_attempt, respond, chunk) => {
+      respond({ requestId: 'req-1', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: encoder.encode(events[0]) }, { streamingStart: true });
+      await chunk({ requestId: 'req-1', data: encoder.encode(events.slice(1).join('')), done: true });
+    }, live)).toEqual([430n, 430n, 430n]);
+  });
+
+  it("checks a seller's bill at its own price when another seller failed the request first", async () => {
+    const dear: ServiceTokenPricing = { inputUsdPerMillion: 4, outputUsdPerMillion: 4 };
+    await openChannel(dear);
+    const served = await serve(provider(dear, anthropicStream({ input_tokens: 100_000 }, 0)), [], channelId);
+    const { handler } = buying((attempt, respond) => respond(attempt === 1 ? served.response : { requestId: 'req-1', statusCode: 503, headers: {}, body: new Uint8Array(0) }, { streamingStart: false }));
+    const cheap = { peerId: '33'.repeat(20), providers: ['p'], providerPricing: { p: { defaults: FLAT, services: { [SERVICE]: FLAT } } } } as unknown as PeerInfo;
+    expect((await handler.sendRequest(cheap, messagesRequest)).statusCode).toBe(503);
+    await handler.sendRequest({ peerId: SELLER.peerId, providers: [], providerPricing: { p: { defaults: dear } } } as unknown as PeerInfo, messagesRequest);
+    await buyer.handleNeedAuth(SELLER.peerId, { ...served.needAuth!, channelId, requestId: 'req-1' }, mux);
+    expect([served.spent, buyer.getVerifiedCost(SELLER.peerId), BigInt(sent.at(-1)!.cumulativeAmount)]).toEqual([400_000n, 400_000n, 400_000n]);
+  });
+
   it("doesn't check a seller's bill at the price of another seller whose free allowance covered a cancelled attempt", async () => {
     const dear: ServiceTokenPricing = { inputUsdPerMillion: 4, outputUsdPerMillion: 4 };
     await openChannel(dear);
@@ -411,6 +436,20 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     await handler.sendRequest({ peerId: SELLER.peerId, providers: [], providerPricing: { p: { defaults: dear } } } as unknown as PeerInfo, messagesRequest);
     await buyer.handleNeedAuth(SELLER.peerId, { ...served.needAuth!, channelId, requestId: 'req-1' }, mux);
     expect([served.spent, buyer.getVerifiedCost(SELLER.peerId), BigInt(sent.at(-1)!.cumulativeAmount)]).toEqual([400_000n, 400_000n, 400_000n]);
+  });
+
+  const openaiReports: Array<[string, (usage: Record<string, unknown>) => string]> = [
+    ['Responses', (usage) => `event: response.in_progress\ndata: ${JSON.stringify({ type: 'response.in_progress', response: { usage } })}\n\n`],
+    ['Chat', ({ input_tokens, output_tokens, input_tokens_details }) => `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: input_tokens, completion_tokens: output_tokens, prompt_tokens_details: input_tokens_details } })}\n\n`],
+  ];
+  it.each(openaiReports)('bills the input a %s stream corrects its count to at the new prices, and the largest at flat ones', async (_name, report) => {
+    const corrected = (first: number, last: number) => report({ input_tokens: first, output_tokens: 1 })
+      + report({ input_tokens: last, output_tokens: 10, input_tokens_details: { cache_write_tokens: 30 } });
+    // 70 × $1 + 30 × $2 + 10 × $1; flat, 120 + 10, as every released peer counts.
+    for (const [pricing, first, last, cost] of [[WRITES, 120, 100, 140n], [FLAT, 120, 100, 130n], [TIERED, 210_000, 190_000, 190_010n]] as const) {
+      const usage = parseResponseUsage(encoder.encode(corrected(first, last)), pricing);
+      expect(computeUsageCostUsdc(usage, pricing)).toBe(cost);
+    }
   });
 
   it('sells an extended service only once its signed metadata carries the prices', async () => {

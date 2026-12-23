@@ -29,7 +29,7 @@ import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
 import { isServiceHealthFailing, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
 import { findRoutingService, routingProtocolForPath, routingWireProtocol } from '@antseed/protocol/routing';
 import { isUnitBilledProtocol } from './unit-billing.js';
-import { streamFailed } from './estimated-usage.js';
+import { brokenOffBySeller } from './estimated-usage.js';
 import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
   detectRequestServiceApiProtocol,
@@ -916,8 +916,8 @@ export class BuyerRequestHandler {
           // against this. A 402 the buyer retries leaves nothing to charge.
           if (negotiator && !isFreeService && !startsPaymentNegotiation(answer)) {
             keepBilling(answer);
-            // A live answer lacks its opening frame, billed too unless the stream failed. A worker's is priced as opened.
-            const whole = !session && wireResponse && !streamFailed(wireResponse.body) ? wireResponse : answer;
+            // A live answer lacks its opening frame, billed too unless the seller broke off. A worker's is priced as opened.
+            const whole = !session && wireResponse && !brokenOffBySeller(wireResponse.body) ? wireResponse : answer;
             this._estimatePaidCost(negotiator, peer, plainReq, whole, requestedService);
           }
         } finally {

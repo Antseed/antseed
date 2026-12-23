@@ -377,8 +377,9 @@ const emptyUsage = (): TokenUsage => ({ inputTokens: 0, outputTokens: 0, freshIn
  *
  * A Messages stream may split its input over events, each naming some of the counts. With `mergeSplit` the
  * last value named for each count stands, 0 included, unless that leaves no input at all. Without it each
- * event is read alone: how flat prices are billed, since every released buyer checks them that way. The report with
- * the most input counts then or, with `lastInput`, the last one: what a client of a translated answer is shown.
+ * event is read alone, and the report with the most input counts: how flat prices are billed, since every released
+ * buyer checks them that way. The last input report counts instead with `mergeSplit`, in every API's stream, and with
+ * `lastInput`: what a client of a translated answer is shown.
  */
 export class UsageTally {
   private readonly final = emptyUsage();
@@ -407,7 +408,7 @@ export class UsageTally {
     if (merge && hasInput) for (const [name, count] of named) fields[name] = count;
     this.reportedAny = true;
     if (!estimated) this.finalReported = true;
-    if (hasInput && (merge || this.lastInput || usage.inputTokens >= total.inputTokens)) {
+    if (hasInput && (this.mergeSplit || this.lastInput || usage.inputTokens >= total.inputTokens)) {
       // A report that repeats the input without naming its cache writes leaves the known count standing.
       const repeated = usage.inputTokens === total.inputTokens && usage.cachedInputTokens === total.cachedInputTokens;
       const cacheWrites = usage.cacheWriteInputTokens ?? (repeated ? total.cacheWriteInputTokens : undefined);

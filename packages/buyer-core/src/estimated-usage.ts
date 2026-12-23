@@ -43,20 +43,25 @@ function choicesText(event: Record<string, unknown>): string | null {
   return event.choices.map((choice: Record<string, unknown> | null) => generatedText(choice?.delta ?? choice?.message ?? choice?.text)).join('');
 }
 
-/** Whether an answer's stream says that it failed. */
-export function streamFailed(body: Uint8Array): boolean {
-  return [...readStreamEvents(decoder.decode(body))].some(({ names, values }) => names.includes('error') || values.some((value) => isRecord(value) && isStreamError(value)));
+/**
+ * Whether the seller broke this stream off itself, which it bills nothing for: it ends in the seller's own error event,
+ * plain text. An upstream's error event is JSON, and the seller bills the usage of the answer it ends.
+ */
+export function brokenOffBySeller(body: Uint8Array): boolean {
+  const last = [...readStreamEvents(decoder.decode(body))].at(-1);
+  return Boolean(last?.names.includes('error')) && last!.values.length === 0;
 }
 
 /** The text of a chat answer, sent whole or as an event stream; null for any other body or a stream that failed. */
 function chatAnswerText(body: Uint8Array): string | null {
   const whole = parseJsonObject(body);
   if (whole) return choicesText(whole);
-  if (streamFailed(body)) return null;
   let answer: string | null = null;
   for (const event of readStreamEvents(decoder.decode(body))) {
+    if (event.names.includes('error')) return null;
     for (const value of event.values) {
       if (!isRecord(value)) continue;
+      if (isStreamError(value)) return null;
       const text = choicesText(value);
       if (text !== null) answer = (answer ?? '') + text;
     }
