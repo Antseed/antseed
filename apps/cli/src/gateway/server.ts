@@ -2,7 +2,7 @@ import { timingSafeEqual } from 'node:crypto'
 import * as http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { isStreamError, nativeVideoAcceptance, nativeVideoRoute, type NativeVideoRoute } from '@antseed/api-adapter'
-import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SPENDING_AUTH_HEADER, DEFAULT_BUYER_IDENTITY, VIDEO_JOB_HOLD_CODES, VIDEO_JOB_RETIRED_HEADER, VIDEO_PRICE_HEADER } from '@antseed/node'
+import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_FAULT_ATTRIBUTION_HEADER, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SPENDING_AUTH_HEADER, DEFAULT_BUYER_IDENTITY, VIDEO_JOB_HOLD_CODES, VIDEO_JOB_RETIRED_HEADER, VIDEO_PRICE_HEADER } from '@antseed/node'
 import { FREE_ONLY_ROUTING_CAPABILITY, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type ServedSelection } from '../proxy/route-selection.js'
 import { coveredByFreeAllowance, ROUTER_PEER_ID_HEADER, ROUTER_RANK_HEADER, ROUTER_SERVICE_HEADER } from '../proxy/telemetry.js'
@@ -94,8 +94,8 @@ const MAX_SOLD_ANSWER_BYTES = 4 * 1024 * 1024
 const MAX_UNANSWERED_PER_PAYER = 4
 /** Told to a client without an API key when its request cannot be served: the reason is not its business. */
 const SOLD_OUT = { error: { message: 'Sold out for now. Send the request again later, with the same PAYMENT-SIGNATURE.', type: 'api_error', code: 'sold_out' } }
-/** Sent instead of, or after, an answer to a sold request that is not whole. */
-const NO_WHOLE_ANSWER = { error: { message: 'The seller sent no whole answer. Send the request again, with the same PAYMENT-SIGNATURE.', type: 'api_error', code: 'upstream_stream_interrupted' } }
+/** Told to it when its request failed or has no whole answer, also at the end of a stream. */
+const REQUEST_FAILED = { error: { message: 'The request failed. Send it again, with the same PAYMENT-SIGNATURE.', type: 'api_error', code: 'request_failed' } }
 /** How much of a failed response is read for its error code and message. */
 const MAX_ERROR_BODY_BYTES = 16 * 1024
 const MAX_ERROR_MESSAGE_CHARS = 500
@@ -918,12 +918,11 @@ export class GatewayServer {
   }
 
   /** The buyer's out-of-credits 402 rewritten for the key's workspace, or null to pass it on unchanged. */
-  private async _workspaceOutOfCredits({ key, payment }: ForwardedRequest, body: Buffer): Promise<Buffer | null> {
-    const parsed = parseBuyerOutOfCredits(body)
-    if (parsed) this._options.alerts?.outOfCredits(key)
-    if (payment) return Buffer.from(JSON.stringify(SOLD_OUT))
+  private async _workspaceOutOfCredits(key: ApiKeyRecord, body: Buffer): Promise<Buffer | null> {
     // Any other 402 (a seller's own, say) passes through without a store read or an address lookup.
+    const parsed = parseBuyerOutOfCredits(body)
     if (!parsed) return null
+    this._options.alerts?.outOfCredits(key)
     try {
       const workspace = this._options.store.getWorkspace(key.workspaceId)
       if (!workspace) return null
@@ -1049,6 +1048,8 @@ export class GatewayServer {
         })
       }
 
+      // Without an API key a client is told less than the log, which has it under this tag.
+      if (request.payment) res.setHeader('x-antseed-gateway-tag', tag)
       // Of a sold request only the body is checked, so its client's headers stay here.
       const headers: http.OutgoingHttpHeaders = { ...(request.payment ? { 'content-type': 'application/json' } : forwardedHeaders(req.headers)), ...request.policyHeaders }
       headers.host = `127.0.0.1:${buyerPort}`
@@ -1151,7 +1152,8 @@ export class GatewayServer {
             if (resumable) resumable.fail()
             else if (!res.headersSent) {
               if (!res.destroyed && !res.writableEnded) {
-                sendError(res, 502, 'api_error', 'upstream_stream_interrupted', message)
+                if (request.payment) sendJson(res, 502, REQUEST_FAILED)
+                else sendError(res, 502, 'api_error', 'upstream_stream_interrupted', message)
               }
             } else if (!res.destroyed && !res.writableEnded) {
               upstreamRes.unpipe(res)
@@ -1175,9 +1177,19 @@ export class GatewayServer {
             })
             return
           }
+          if (request.payment && status >= 400) {
+            upstreamRes.once('end', () => {
+              if (upstreamInterrupted) return
+              const error = Buffer.concat(errorChunks)
+              if (parseBuyerOutOfCredits(error)) this._options.alerts?.outOfCredits(key)
+              finish!(status, buyerRequestId)
+              sendJson(res, status, soldRequestError(upstreamRes, error))
+            })
+            return
+          }
           // The buyer's out-of-credits answer names the desktop app and the CLI; here the funds are the workspace's.
           // Only a small body can be that answer; a larger one streams through unchanged, with backpressure.
-          if (upstreamStatus === 402 && contentType.startsWith('application/json')) {
+          if (status === 402 && contentType.startsWith('application/json')) {
             const chunks: Buffer[] = []
             let buffered = 0
             let passThrough = false
@@ -1199,7 +1211,7 @@ export class GatewayServer {
                 return
               }
               const original = Buffer.concat(chunks)
-              const answer = await this._workspaceOutOfCredits(request, original) ?? original
+              const answer = await this._workspaceOutOfCredits(key, original) ?? original
               delete responseHeaders['transfer-encoding']
               res.writeHead(status, { ...responseHeaders, 'content-length': String(answer.length) })
               res.end(answer)
@@ -1246,16 +1258,16 @@ export class GatewayServer {
             upstreamRes.once('end', () => {
               if (upstreamInterrupted) return
               const rest = answer.rest()
-              gatewayError = readStreamErrorTrailer(upstreamRes) ?? (rest ? null : NO_WHOLE_ANSWER.error)
+              gatewayError = readStreamErrorTrailer(upstreamRes) ?? (rest ? null : { code: 'upstream_stream_interrupted', message: 'The seller sent no whole answer' })
               finish!(gatewayError ? 502 : status, buyerRequestId, status)
               if (rest && !gatewayError) {
                 if (!answer.streamed) res.writeHead(status, { ...responseHeaders, 'content-length': String(rest.length) })
                 res.end(rest)
               } else if (answer.streamed) {
                 // An SDK reads the event. To others, the transfer has failed.
-                res.write(`\n\ndata: ${JSON.stringify(NO_WHOLE_ANSWER)}\n\n`, () => res.destroy())
+                res.write(`\n\ndata: ${JSON.stringify(REQUEST_FAILED)}\n\n`, () => res.destroy())
               } else {
-                sendJson(res, 502, NO_WHOLE_ANSWER)
+                sendJson(res, 502, REQUEST_FAILED)
               }
             })
             return
@@ -1322,7 +1334,8 @@ export class GatewayServer {
           // Never accepted, so never signed for: no spend can follow.
           if (refused) this._options.accounting.release(tag)
           if (!res.headersSent) {
-            sendError(res, 502, 'api_error', 'buyer_unavailable', 'Antseed buyer proxy is unavailable')
+            if (request.payment) sendJson(res, 502, REQUEST_FAILED)
+            else sendError(res, 502, 'api_error', 'buyer_unavailable', 'Antseed buyer proxy is unavailable')
           } else {
             res.destroy()
           }
@@ -1858,6 +1871,21 @@ function collectPrefix(stream: http.IncomingMessage, maxBytes: number): Buffer[]
     bytes += chunk.length
   })
   return chunks
+}
+
+/**
+ * What the client of a failed sold request is told. It can change what a seller says is wrong with the request. Which
+ * seller failed, or what the gateway pays at most, is for the log.
+ */
+function soldRequestError(response: http.IncomingMessage, body: Buffer): object {
+  const status = response.statusCode ?? 502
+  if (status === 402) return SOLD_OUT
+  if (![400, 413, 422].includes(status) || response.headers[ANTSEED_FAULT_ATTRIBUTION_HEADER] !== 'peer') return REQUEST_FAILED
+  const { code, message } = parseErrorBody(body, status)
+  // The buyer words some errors anew, for whoever picks its sellers.
+  const original = jsonObject(parseJsonBody(body, undefined)?.['error'])?.['peer_message']
+  const reason = typeof original === 'string' ? original.slice(0, MAX_ERROR_MESSAGE_CHARS) : message
+  return reason ? { error: { message: reason, type: 'invalid_request_error', code } } : REQUEST_FAILED
 }
 
 /**

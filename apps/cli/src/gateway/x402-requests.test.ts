@@ -202,6 +202,45 @@ test('a seller gets only what was checked, and the client nothing about the sell
   for (const name of ['content-encoding', 'accept', 'payment-signature']) assert.equal(served[0]!.headers[name], undefined)
 })
 
+test('a client learns what to change in a request that failed, and only the operator the rest', async (t) => {
+  const { store, answers, ask } = await sell(t)
+  let payments = 0
+  /** Lets a request fail: what its client is told, and what the request log says. */
+  const fail = async (answer: Answer) => {
+    answers.buyer = answer
+    payments += 1
+    const { status, headers, error } = await ask(`tx-${payments}`)
+    const { errorCode, errorMessage } = store.getRequest(String(headers['x-antseed-gateway-tag']))!
+    return { status, error, logged: { code: errorCode, message: errorMessage ?? '' } }
+  }
+  const requestFailed = { code: 'request_failed', message: 'The request failed. Send it again, with the same PAYMENT-SIGNATURE.', type: 'api_error' }
+  for (const [status, fault, sent, told] of [
+    [400, 'peer', { code: 'context_length_exceeded', message: 'Send at most 8192 tokens' }, { code: 'context_length_exceeded', message: 'Send at most 8192 tokens' }],
+    // The buyer words what it does not know anew, for whoever picks its sellers.
+    [422, 'peer', { code: 'bad_sampling', message: 'Try another peer', peer_message: 'Send no top_p' }, { code: 'bad_sampling', message: 'Send no top_p' }],
+    [422, 'peer', { code: 'bad_sampling', message: 'Try another peer', peer_message: 'x'.repeat(1000) }, { code: 'bad_sampling', message: 'x'.repeat(500) }],
+    [422, 'peer', { code: 'bad_sampling', message: 'Send no top_p', peer_message: { text: 'x' } }, { code: 'bad_sampling', message: 'Send no top_p' }],
+    [413, 'peer', { code: 'request_too_large', message: '' }, null],
+    [422, 'buyer', { code: 'antseed_buyer_fault', message: 'Seller aaaa needs more than maxPerRequestUsdc=300000' }, null],
+    [400, null, { code: 'unknown_buyer_identity', message: 'No identity team-a' }, null],
+    [429, 'peer', { code: 'free_tier_exhausted', message: 'Stake in the pool of this seller' }, null],
+  ] as const) {
+    const failed = await fail((res) => {
+      if (fault) res.setHeader('x-antseed-fault-attribution', fault)
+      json(res, status, { error: sent })
+    })
+    assert.deepEqual(failed, { status, error: told ? { ...told, type: 'invalid_request_error' } : requestFailed, logged: { code: sent.code, message: sent.message } })
+  }
+  // The buyer goes away before it answers, or in the middle of its answer.
+  for (const [answer, code] of [
+    [(res) => res.destroy(), 'buyer_unavailable'],
+    [(res) => res.writeHead(200, { 'content-type': 'application/json' }).write('{', () => res.destroy()), 'upstream_stream_interrupted'],
+  ] as Array<[Answer, string]>) {
+    const { status, error, logged } = await fail(answer)
+    assert.deepEqual([status, error, logged.code], [502, requestFailed, code])
+  }
+})
+
 test('a payment whose request failed buys one more try at the same price, also after a restart', async (t) => {
   const { store, key, answers, alerted, settled, restart, ask, holdBack } = await sell(t)
   const { buyer } = answers
@@ -279,8 +318,8 @@ test('an answer that breaks off, or is an error, never looks whole, and does not
     payments += 1
     const { complete, text } = await stream(start, fail, headers)
     assert.equal(complete, false)
-    // Unless the buyer drops it, which is the first one, the client is told why.
-    assert.equal(/\n\ndata: {"error":{.*"code":"upstream_stream_interrupted"}}\n\n$/.test(text), payments > 1)
+    // Unless the buyer drops it, which is the first one, its client is told.
+    assert.equal(/\n\ndata: {"error":{.*"code":"request_failed"}}\n\n$/.test(text), payments > 1)
     await sendAgain()
   }
   // A provider can fail with status 200, also when a part of its answer is there.
@@ -290,7 +329,7 @@ test('an answer that breaks off, or is an error, never looks whole, and does not
     answers.buyer = (res) => json(res, 200, failure)
     payments += 1
     const { status, error } = await ask(`tx-${payments}`)
-    assert.deepEqual([status, error.code], [502, 'upstream_stream_interrupted'])
+    assert.deepEqual([status, error.code], [502, 'request_failed'])
     await sendAgain()
   }
   // An answer that is whole can be empty, end without a reason, or have no blank lines between its events.
@@ -341,10 +380,10 @@ test('a client that leaves before its request is sent keeps its payment, one tha
   assert.equal(served.length, 0)
   for (const payment of ['tx-1', 'tx-2']) assert.equal((await ask(payment)).status, 200)
 
-  const stream = async (payment: string, status = 200, last = '') => {
+  const stream = async (payment: string, last = '') => {
     const streaming = new Promise<http.IncomingMessage>((resolve) => {
       answers.buyer = (res, req) => {
-        res.writeHead(status, { 'content-type': 'text/event-stream' }).write(event({ content: 'Hel' }) + last)
+        res.writeHead(200, { 'content-type': 'text/event-stream' }).write(event({ content: 'Hel' }) + last)
         resolve(req)
       }
     })
@@ -357,30 +396,30 @@ test('a client that leaves before its request is sent keeps its payment, one tha
   }
   // An SDK closes the connection when it reads an error.
   const failure = 'event: error\ndata: {"error":{"message":"The provider failed"}}\n\n'
-  for (const [payment, status, last, next] of [['tx-3', 200, '', 402], ['tx-4', 503, '', 200], ['tx-6', 200, failure, 200]] as const) {
-    const { late, upstream } = await stream(payment, status, last)
+  for (const [payment, last, next] of [['tx-3', '', 402], ['tx-4', failure, 200]] as const) {
+    const { late, upstream } = await stream(payment, last)
     await Promise.all([once(upstream.socket, 'close'), leave(late)])
     assert.equal((await ask(payment, { stream: true })).status, next)
   }
-  // The gateway reads a 402 of the buyer to its end before it answers.
+  // The gateway reads an error of the buyer to its end before it answers.
   const failing = new Promise<http.IncomingMessage>((resolve) => {
     answers.buyer = (res, req) => {
-      res.writeHead(402, { 'content-type': 'application/json' }).write('{')
+      res.writeHead(503, { 'content-type': 'application/json' }).write('{')
       resolve(req)
     }
   })
-  const unanswered = open('tx-7')
+  const unanswered = open('tx-6')
   const upstream = await failing
   await ask(null)
   answers.buyer = buyer
   await Promise.all([once(upstream.socket, 'close'), leave(unanswered)])
-  assert.equal((await ask('tx-7')).status, 200)
+  assert.equal((await ask('tx-6')).status, 200)
 
   // When the gateway stops first, the payment still buys the request.
   await stream('tx-5')
   await restart()
   assert.equal((await ask('tx-5', { stream: true })).status, 200)
-  assert.deepEqual(settled.map(({ paymentPayload }) => paymentPayload.payload.hash), ['tx-1', 'tx-2', 'tx-3', 'tx-4', 'tx-6', 'tx-7', 'tx-5'])
+  assert.deepEqual(settled.map(({ paymentPayload }) => paymentPayload.payload.hash), ['tx-1', 'tx-2', 'tx-3', 'tx-4', 'tx-6', 'tx-5'])
 })
 
 test('a payment with an unknown outcome is answered 503, never 402', async (t) => {
