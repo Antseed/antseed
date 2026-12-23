@@ -380,7 +380,7 @@ export class HttpRelay {
     const scope = this._config.laneWarmScope ? this._config.laneWarmScope(request, jsonBody.read) : '';
     const prompt = buyer && scope !== null && LANE_PROMPT_PATH.test(request.path.split('?')[0]!) ? promptOf(jsonBody) : null;
     // Each upstream has a prompt cache of its own, and one tried first now can differ from the last one that answered.
-    const warmKey = (upstream: number): string => `${buyer} ${upstream} ${scope}`;
+    const warmKey = (upstream: number): string => `${buyer}\0${upstream}\0${scope}`;
     const first = this._candidateUpstreams(this._upstreams.length > 1 ? serviceOfRequest(request, jsonBody) : '')[0]?.index ?? 0;
     const { warm, matchedTokens } = lanes.classify(warmKey(first), prompt);
     jsonBody.release();
