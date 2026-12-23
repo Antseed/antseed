@@ -22,6 +22,17 @@ export interface ProviderPricing {
   services?: Record<string, ProviderTokenPricingUsdPerMillion>;
 }
 
+/** A provider's slot held for one request. The seller releases it once, when the request ends. */
+export interface ProviderSlot {
+  /** Frees the slot. Calling it again does nothing. */
+  release(): void;
+}
+
+/** What `Provider.acquireSlot` answers: the slot, or why there is none. */
+export type ProviderSlotAnswer =
+  | { slot: ProviderSlot }
+  | { refused: 'warm_full' | 'cold_full' | 'cancelled' };
+
 /**
  * Interface that seller nodes implement to provide inference.
  *
@@ -94,6 +105,14 @@ export interface Provider {
    * buyer nothing. Returns null to serve the request.
    */
   checkRequest?(req: SerializedHttpRequest): ProviderRequestRefusal | null;
+
+  /**
+   * Optional: wait for a slot before the request runs, for a provider that
+   * queues requests while it is full. The seller calls it once the request is
+   * settled for payment, runs the request on the slot and releases it. Absent
+   * when the provider queues nothing. `signal` aborts when the buyer leaves.
+   */
+  acquireSlot?(req: SerializedHttpRequest, signal?: AbortSignal): Promise<ProviderSlotAnswer>;
 
   /**
    * Optional streaming request handler. Implementations should call

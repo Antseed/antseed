@@ -4,6 +4,7 @@ import { envelopePayment, sealedResponseWorker } from './colony-pool/worker-paym
 import type {
   Provider,
   ProviderRequestRefusal,
+  ProviderSlot,
   ProviderStreamCallbacks,
 } from './interfaces/seller-provider.js';
 import { ANTSEED_ATTEST_PATH, ANTSEED_CHANNEL_BINDING_HEADER, ANTSEED_PROVIDER_CONTROL_PATH, type Prover } from './interfaces/plugin.js';
@@ -289,10 +290,14 @@ interface BuyerUsageHold {
   reservation: BuyerUsageReservation | null;
   estimate: number;
   tokens: number;
+  /** The provider's slot, from its grant until the request ends. */
+  slot: ProviderSlot | null;
 }
 
 /** Output reserved against buyer limits for a running request that sets no output maximum. */
 const DEFAULT_OUTPUT_RESERVATION_TOKENS = 8_192;
+/** On a 429 from a full provider that queues requests: which of its queues was full. */
+const LANE_REFUSAL_HEADER = 'x-antseed-lane-refusal';
 /** Per-buyer limit a minute for the free attestation route (its remote address gets ten buyers' worth). */
 const ATTEST_RATE_MAX_PER_WINDOW = 10;
 /** Per-buyer limit a minute for free provider control routes (its remote address gets ten buyers' worth). */
@@ -1175,6 +1180,24 @@ export class SellerRequestHandler {
         });
         return;
       }
+      // Every wait for payment is over, so a queue place never goes to a request that cannot pay.
+      if (provider.acquireSlot) {
+        const signal = requestSignal(request.requestId);
+        const answer = await provider.acquireSlot(request, signal);
+        if ('slot' in answer) usageHold.slot = answer.slot;
+        const payable = !signal?.aborted && !spm?.connectionsClosed
+          && (!billedChannelId || this._channelStillPays(billedChannelId, buyerPeerId, estimatedRequestCost))
+          && (!oneOffChannelId || spm!.oneOffCreateAcceptable(oneOffChannelId));
+        if ('refused' in answer || !payable) {
+          this._closeOneOffBestEffort(oneOffChannelId, 'seller busy');
+          if ('refused' in answer && answer.refused !== 'cancelled') {
+            this._sendJsonError(mux, request.requestId, 429, 'seller_busy', 'Max concurrency reached', { [LANE_REFUSAL_HEADER]: answer.refused });
+          } else {
+            this._sendJsonError(mux, request.requestId, 503, 'payment_pending', 'Payment changed while the request waited; retry shortly', { 'retry-after': '1' });
+          }
+          return;
+        }
+      }
       if (isBillable) spm!.beginBillableRequest(buyerPeerId);
       this.adjustProviderLoad(provider.name, 1);
       try {
@@ -1518,10 +1541,11 @@ export class SellerRequestHandler {
         );
         return;
       }
-      const usageHold: BuyerUsageHold = { reservation: null, estimate: 0, tokens: 0 };
+      const usageHold: BuyerUsageHold = { reservation: null, estimate: 0, tokens: 0, slot: null };
       try {
         await handleProxyRequest(request, usageHold);
       } finally {
+        usageHold.slot?.release();
         usageHold.reservation?.finish(usageHold.tokens);
         this._inFlightRequestBytes.release(bodyBytes);
       }
@@ -1693,6 +1717,24 @@ export class SellerRequestHandler {
     } catch (err) {
       debugWarn(`[SellerHandler] Failed to look up failed video job ${route.resourceId}: ${err instanceof Error ? err.message : err}`);
     }
+  }
+
+  /**
+   * Whether the channel a request was admitted on can still pay for it, by the same rules as the budget
+   * check before routing but without waiting: a request that queued for a slot must not hold it for a payment.
+   */
+  private _channelStillPays(channelId: string, buyerPeerId: string, estimatedCost: bigint): boolean {
+    const spm = this._deps.sellerPaymentManager!;
+    if (!spm.hasSession(buyerPeerId) || spm.getChannelByPeer(buyerPeerId)?.sessionId !== channelId) return false;
+    if (spm.hasClosingChannel(buyerPeerId) || spm.isChannelBlocked(channelId)) return false;
+    const accepted = spm.getAcceptedCumulative(channelId);
+    const spent = spm.getCumulativeSpend(channelId);
+    const reserveMax = spm.getEffectiveReserveMax(channelId);
+    if (spent > accepted) return false;
+    if (reserveMax <= 0n) return true;
+    if (spent > 0n && spent === accepted && accepted >= reserveMax) return false;
+    const overdraft = this._deps.reserveEstimateOverdraftUsdc;
+    return overdraft == null || estimatedCost <= (reserveMax > spent ? reserveMax - spent : 0n) + overdraft;
   }
 
   private _closeOneOffBestEffort(channelId: string | null, reason: string): void {
