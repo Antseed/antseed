@@ -20,7 +20,7 @@ import {
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
 import { parseSSEResponse, SSE_EVENT_DELIMITER } from './sse-parser.js';
 import { TOOL_PREFIX } from './tools.js';
-import { AnswerEnd, LoopUsage } from './usage.js';
+import { AnswerEnd, isStart, LoopUsage } from './usage.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -140,17 +140,6 @@ function forwardChunkAsEvents(
     forwardRaw({ ...chunk, data: new Uint8Array(0) });
   }
 }
-
-/** Check if an SSE event is an Anthropic message_start event. */
-function eventHasMessageStart(event: string): boolean {
-  return event.includes('event: message_start') || event.includes('"type":"message_start"') || event.includes('"type": "message_start"');
-}
-
-/** Check if an SSE event is a Responses API response.created event. */
-function eventHasResponseCreated(event: string): boolean {
-  return event.includes('event: response.created');
-}
-
 
 /**
  * Check if an SSE event contains an internal (antseed_*) tool call.
@@ -321,12 +310,8 @@ export async function runAgentLoopStream(
         suppressingChunks = true;
         return;
       }
-      if (format === 'anthropic' && eventHasMessageStart(event)) {
-        // Suppress message_start if we already sent one (one continuous envelope)
-        if (messageStartSent) return;
-        messageStartSent = true;
-      }
-      if (format === 'openai-responses' && eventHasResponseCreated(event)) {
+      if (isStart(event)) {
+        // Suppress message_start or response.created if we already sent one (one continuous envelope)
         if (messageStartSent) return;
         messageStartSent = true;
       }
@@ -411,9 +396,7 @@ export async function runAgentLoopStream(
   const finalEventBuffer = createSseEventBuffer();
   const end = new AnswerEnd(req.requestId, callbacks, format, usage.calls > 0, sent);
   const forwardFinalEvent = (event: string): void => {
-    if (format === 'anthropic' && messageStartSent && eventHasMessageStart(event)) return;
-    // Responses API: suppress response.created if we already sent one
-    if (format === 'openai-responses' && messageStartSent && eventHasResponseCreated(event)) return;
+    if (messageStartSent && isStart(event)) return;
     end.event(event);
   };
   const response = await inner.handleRequestStream!(finalReq, {

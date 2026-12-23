@@ -1,7 +1,7 @@
 import { extractUsage, holdsAnswer, parseJsonObject, saysItFailed, type ServiceApiProtocol } from '@antseed/api-adapter';
 import { usageForBilling, type ProviderStreamCallbacks, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
 import { parseSSEResponse, SSE_EVENT_DELIMITER } from './sse-parser.js';
-import { stripInternalToolCalls, type RequestFormat } from './tools.js';
+import { inspectResponse, stripInternalToolCalls, type RequestFormat } from './tools.js';
 
 type Json = Record<string, unknown>;
 
@@ -37,6 +37,9 @@ const payloadOf = (event: string): Json | undefined => {
   return payload && { type: fields(event, 'event').pop(), ...payload };
 };
 
+/** Whether an SSE event opens an answer, by its own name or type: its text can quote either. */
+export const isStart = (event: string): boolean => [fields(event, 'event').pop(), payloadOf(event)?.type].some((type) => type === 'message_start' || type === 'response.created');
+
 /** Whether a payload's type, or an event's name, is that of a failure. */
 const isFailureType = (type: unknown): boolean => /^(error|response\.(failed|cancelled))$/.test(String(type));
 
@@ -44,14 +47,14 @@ const isFailureType = (type: unknown): boolean => /^(error|response\.(failed|can
 const isFailure = (payload: Json | undefined): boolean => Boolean(payload?.error) || isFailureType(payload?.type);
 
 /** Whether a Responses result is final. One that names no status counts as final. */
-const isFinal = (result: unknown): boolean => !isObject(result) || /^(completed|incomplete)$/.test(String(result.status ?? 'completed'));
+const isFinal = (result: Json): boolean => /^(completed|incomplete)$/.test(String(result.status ?? 'completed'));
 
 const isReason = (reason: unknown): boolean => typeof reason === 'string' && reason !== '';
 
 /** Whether an event's payload says that the answer reached its end. */
 function isEnd(payload: Json | undefined, format: RequestFormat): boolean {
   if (format === 'anthropic') return payload?.type === 'message_stop';
-  if (format === 'openai-responses') return (payload?.type === 'response.completed' || payload?.type === 'response.incomplete') && isFinal(payload.response);
+  if (format === 'openai-responses') return (payload?.type === 'response.completed' || payload?.type === 'response.incomplete') && isObject(payload.response) && isFinal(payload.response);
   return Array.isArray(payload?.choices) && payload.choices.some((choice) => isObject(choice) && isReason(choice.finish_reason));
 }
 
@@ -71,7 +74,7 @@ function reportsTokens(payload: Json | undefined): boolean {
 function completedCall(statusCode: number, text: string, format: RequestFormat): Json[] | undefined {
   const json = parseObject(text);
   if (statusCode >= 400 || /\r(?!\n)/.test(text)) return undefined;
-  if (json) return !isFailureType(json.type) && !saysItFailed(json, PROTOCOLS[format]) && reportsTokens(json) && (format !== 'openai-responses' || isFinal(responseOf(json))) ? [json] : undefined;
+  if (json) return !isFailureType(json.type) && !saysItFailed(json, PROTOCOLS[format]) && reportsTokens(json) && (format !== 'openai-responses' || isFinal(json)) ? [json] : undefined;
   const events = text.split(SSE_EVENT_DELIMITER);
   const payloads: Json[] = [];
   let isDone = false;
@@ -93,16 +96,15 @@ function completedCall(statusCode: number, text: string, format: RequestFormat):
   return ended && isMetered && fields(events.at(-1)!, 'data').length === 0 ? payloads : undefined;
 }
 
-/** Whether the buyer can use an answer: without the agent's tool calls, it holds text or a tool call. One that can't be read does not. */
+/** Whether the buyer can use an answer: it doesn't ask for another tool round and, without the agent's tool calls, holds text or a tool call. One that can't be read does not. */
 function isUsable(body: Uint8Array, format: RequestFormat): boolean {
   try {
-    return holdsAnswer(stripInternalToolCalls(parseSSEResponse(body, format), format), PROTOCOLS[format]);
+    const parsed = parseSSEResponse(body, format);
+    return inspectResponse(parsed, format).type === 'done' && holdsAnswer(stripInternalToolCalls(parsed, format), PROTOCOLS[format]);
   } catch {
     return false;
   }
 }
-
-const responseOf = (payload: Json): Json => (isObject(payload.response) ? payload.response : payload);
 
 /** `total` as the format's own usage. What else `reported` said stays, except token counts at any depth, which cover one call only. */
 function usageOf({ fresh, written, cached, output, reasoning }: Tokens, format: RequestFormat, reported?: unknown): Json {
@@ -213,7 +215,7 @@ export class AnswerEnd {
     if (adds && !last && this._format === 'openai') this._send({ requestId: this._requestId, data: encoder.encode(`data: ${JSON.stringify({ ...report, choices: [], usage: usageOf(total, this._format, report.usage) })}\n\n`), done: false });
     for (const each of held) {
       if (total && each === last && each.payload) {
-        const holder: Json = usageHolder(each.payload) ?? responseOf(each.payload);
+        const holder: Json = usageHolder(each.payload) ?? (each.payload.response as Json | undefined) ?? each.payload;
         holder.usage = usageOf(total, this._format, holder.usage);
         // One data line takes the place of the event's data lines. Its other lines stay.
         const event = decoder.decode(each.chunk.data);

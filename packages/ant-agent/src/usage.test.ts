@@ -207,6 +207,14 @@ describe('agent loop usage of a complete answer', () => {
     expect(text).toContain(ANSWER);
   });
 
+  it.each(['anthropic', 'responses'] as const)('an answer (%s) whose text quotes the name of a start event arrives and costs every call', async (format) => {
+    const quote = 'It opens with event: message_start or event: response.created';
+    for (const maxIterations of [5, 2]) {
+      const { received } = await stream(scriptedProvider(STREAMS[format].map((body) => body.replaceAll(ANSWER, quote))), format, maxIterations);
+      expectPaid(received, format, TOTAL_COST, quote);
+    }
+  });
+
   it('counts the call after the last allowed tool round', async () => {
     const { received } = await stream(scriptedProvider(STREAMS.anthropic), 'anthropic', 2);
     expectPaid(received, 'anthropic', TOTAL_COST);
@@ -391,7 +399,6 @@ describe('agent loop usage of a complete answer', () => {
     ...mixedItems.map((item, output_index): [string, unknown] => ['response.output_item.done', { type: 'response.output_item.done', output_index, item }]),
     ['response.completed', { type: 'response.completed', response: { id: 'resp_1', status: 'completed', output: mixedItems, usage: USAGE } }],
   ]);
-  const flatResponses = sse([['response.completed', { type: 'response.completed', id: 'resp_1', status: 'completed', output: mixedItems, usage: USAGE }]]);
 
   // An upstream can repeat the request in its events, and with it the agent's own prompt and tools.
   const ECHO = '"instructions":"SECRET persona","tools":[{"type":"function","name":"antseed_load_knowledge","description":"SECRET catalog"}],';
@@ -408,9 +415,7 @@ describe('agent loop usage of a complete answer', () => {
     ['chat, usage at the end', 'chat', chatSse(false, CHAT), mixedChat(false, 'end'), null],
     ['messages', 'anthropic', anthropicSse(false, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 }), mixedMessages, 1000 * 3 + 1 * 15],
     ['responses', 'responses', responsesSse(false, USAGE), mixedResponses, null],
-    ['responses, output at the top level', 'responses', responsesSse(false, USAGE), flatResponses, null],
     ['responses that repeat the agent\'s prompt and tools', 'responses', echoed(false), echoed(true), 0],
-    ['responses that repeat them, flat', 'responses', ...[false, true].map((last) => echoed(last).replace(/"response":\{(.*)\}\}/g, '$1}')) as [string, string], 0],
     ['responses that repeat them in an end without output', 'responses', responsesSse(false, USAGE), early + hiddenEnd([], USAGE), CHAT_COST / 2],
     ['responses that end with the agent\'s tool call only', 'responses', responsesSse(false, USAGE), early + hiddenEnd(mixedItems.slice(1), null), CHAT_COST / 2],
   ])('an answer that is hidden from the agent\'s tool name on costs what it did before, and ends once (%s)', async (_name, format, first, last, price) => {
@@ -426,7 +431,7 @@ describe('agent loop usage of a complete answer', () => {
     ['chat', (name, id) => ({ id, type: 'function', function: { name, arguments: '{}' } }), (tool_calls) => ({ choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls }, finish_reason: 'tool_calls' }], usage: CHAT })],
     ['responses', (name, id) => ({ type: 'function_call', call_id: id, name, arguments: '{}' }), (output) => ({ object: 'response', status: 'completed', output, usage: USAGE })],
     ['anthropic', (name, id) => ({ type: 'tool_use', id, name, input: {} }), (content) => ({ type: 'message', role: 'assistant', content, stop_reason: 'tool_use', usage: USAGE })],
-  ])('a JSON answer (%s) that mixes a buyer tool with an agent tool costs every call; one without text or a buyer tool costs its own', async (format, call, answer) => {
+  ])('a JSON answer (%s) that mixes a buyer tool with an agent tool costs every call; one that still calls the agent\'s tool, or has nothing, costs its own', async (format, call, answer) => {
     const [round, mixed] = [['antseed_load_knowledge'], ['buyer_tool', 'antseed_load_knowledge']].map((names) => JSON.stringify(answer(names.map((name, i) => call(name, `call_${i}`)))));
     for (const maxIterations of [5, 1]) {
       const { body } = await new AntAgentProvider(scriptedProvider([round!, mixed!]), agent, { maxIterations }).handleRequest(makeReq(format));
@@ -434,19 +439,23 @@ describe('agent loop usage of a complete answer', () => {
       expect(decoder.decode(body)).not.toContain('antseed_');
       expectPaid((await stream(scriptedProvider([round!, mixed!]), format, maxIterations)).returned, format, CHAT_COST, 'buyer_tool');
     }
-    for (const last of [round!, round!.replace('"{}"', '"{"'), JSON.stringify(answer([]))]) {
+    const withText = round!.replace('"content":null', '"content":"Let me check."').replace('"output":[', '$&{"type":"message","content":[{"type":"output_text","text":"Let me check."}]},').replace('"content":[{"type":"tool_use"', '"content":[{"type":"text","text":"Let me check."},{"type":"tool_use"');
+    expect(withText).toContain('Let me check.');
+    for (const last of [round!, withText, round!.replace('"{}"', '"{"'), JSON.stringify(answer([]))]) {
       const { body } = await new AntAgentProvider(scriptedProvider([round!, last]), agent, { maxIterations: 1 }).handleRequest(makeReq(format));
       for (const each of [body, (await stream(scriptedProvider([round!, last]), format, 1)).returned]) expect(cost(each, format)).toBe(CHAT_COST / 2);
     }
   });
 
-  it.each(['anthropic', 'chat', 'responses'] as const)('a stream (%s) whose last call has no text and only calls the agent\'s tool, or nothing, costs what it did before', async (format) => {
+  it.each(['anthropic', 'chat', 'responses'] as const)('a stream (%s) whose last call still calls the agent\'s tool, or has nothing, costs what it did before', async (format) => {
     const [first, second, answer] = STREAMS[format] as [string, string, string];
     const blank = answer.replaceAll(ANSWER, ' ');
     const cut = blank.replace('"end_turn"', '"max_tokens"').replace('"finish_reason":"stop"', '"finish_reason":"length"').replaceAll('response.completed', 'response.incomplete').replace('"completed"', '"incomplete"');
-    for (const last of [second, second.replaceAll('{\\"name\\":\\"facts\\"}', '{\\"name\\":'), blank, cut]) {
-      const { text, ends } = await stream(scriptedProvider([first, last]), format, 1);
-      expect(text).toBe(untotalled([first]) + last.split(/(?<=\n\n)/).filter((event) => !/message_start|response\.created/.test(event)).join(''));
+    const [start, ...tool] = (format === 'chat' ? second : second.replace(/("(?:output_)?index"):0/g, '$1:1')).split(/(?<=\n\n)/);
+    const text = answer.split(/(?<=\n\n)/).slice(1, { anthropic: 4, chat: 2, responses: 3 }[format]);
+    for (const last of [second, [start, ...text, ...tool].join(''), second.replaceAll('{\\"name\\":\\"facts\\"}', '{\\"name\\":'), blank, cut]) {
+      const { text: received, ends } = await stream(scriptedProvider([first, last]), format, 1);
+      expect(received).toBe(untotalled([first]) + last.split(/(?<=\n\n)/).filter((event) => !/message_start|response\.created/.test(event)).join(''));
       expect(ends).toBe(1);
     }
   });
@@ -459,22 +468,21 @@ describe('agent loop usage of a complete answer', () => {
   });
 
   // The usage comes in an earlier event, and the event that ends the answer has none.
-  it.each(['nested', 'flat'])('a Responses answer that ends without usage gets the total in that end, and no second one (%s)', async (shape) => {
+  it('a Responses answer that ends without usage gets the total in that end, and no second one', async () => {
     const message = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: ANSWER }] };
     const response = { id: 'resp_1', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [message], usage: null };
     const answer = early + sse([
       ['response.output_text.delta', { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: ANSWER }],
       ['response.output_item.done', { type: 'response.output_item.done', output_index: 0, item: message }],
-      ['response.incomplete', { type: 'response.incomplete', ...(shape === 'flat' ? response : { response }) }],
+      ['response.incomplete', { type: 'response.incomplete', response }],
     ]);
     const { received, text, returned } = await stream(scriptedProvider([responsesSse(false, USAGE), answer]), 'responses');
     expectPaid(received, 'responses', CHAT_COST);
     expect(text.match(/^event: response\.(completed|incomplete)$/gm)).toEqual(['event: response.incomplete']);
     const end = JSON.parse(text.split('\n\n').at(-2)!.split('\ndata: ')[1]!);
-    expect(end.response ?? end).toMatchObject({ ...response, usage: { input_tokens: 2000, output_tokens: 40, total_tokens: 2040 } });
+    expect(end.response).toMatchObject({ ...response, usage: { input_tokens: 2000, output_tokens: 40, total_tokens: 2040 } });
     expect(decoder.decode(returned)).toBe(text);
-    // The adapter reads the end of a nested event only.
-    if (shape === 'nested') expect(translated(received, 'responses', 'anthropic')).toContain('"stop_reason":"max_tokens"');
+    expect(translated(received, 'responses', 'anthropic')).toContain('"stop_reason":"max_tokens"');
   });
 
   it.each([['nothing', []], ['only the agent\'s tool call', mixedItems.slice(1)]])('a hidden Responses end that lists %s, in a stream without output, adds no charge', async (_name, output) => {
@@ -688,6 +696,7 @@ describe('agent loop usage of an irregular loop', () => {
     ['an event after the last readable usage report is not valid JSON', 'chat', [chatCall, chatAnswer.replace('"finish_reason":"stop"}],"usage":null', `"finish_reason":"stop"}],${oneUsage}`).replace('"choices":[],"usage":{', '"choices":[],"usage":\ndata: garbage{')], 3300],
     ['the answer reports no usage (chat)', 'chat', [chatCall, chatSse(true, null)], null],
     ['the answer reports empty usage (responses)', 'responses', [responsesCall, responsesSse(true, {})], 0],
+    ['the answer ends in a flat event, without a response object', 'responses', [responsesCall, responsesSse(true, usage).replace(/(event: response\.completed\ndata: \{"type":"response\.completed"),"response":\{(.*)\}\}/, '$1,$2}')], 3300],
     ['a tool round reports no usage (responses)', 'responses', [responsesCall, responsesSse(false, {}), responsesSse(true, usage)], 3300],
     ['a tool round reports no usage (messages)', 'anthropic', [messagesCall, anthropicSse(false, {}, {}), messagesAnswer], 3300],
     ['a tool round only estimates', 'chat', [chatSse(false, estimate), chatAnswer], 3300],
