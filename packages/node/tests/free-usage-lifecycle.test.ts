@@ -994,9 +994,9 @@ describe('FreeUsage P2P lifecycle', () => {
 
 describe('free usage while the seller stops', () => {
   /** A seller whose buyer signs `signAfterMs` after it is asked (null: never), and whose last free answers end during the drain. */
-  async function stoppingSeller(options: { signAfterMs: number | null; answers?: number; recordBatchSize?: number; connected?: () => boolean }) {
+  async function stoppingSeller(options: { signAfterMs: number | null; answers?: number; connected?: () => boolean }) {
     const buyerManager = new BuyerFreeUsageManager(buyer, freeUsageConfig());
-    const sellerManager = new SellerFreeUsageManager(seller, sellerConfig({ recordBatchSize: options.recordBatchSize ?? 16 }));
+    const sellerManager = new SellerFreeUsageManager(seller, sellerConfig());
     const client = installMockClient(sellerManager);
     const buyerMux = new PaymentMux({ send: (frame: Uint8Array) => {
       const auth = decodeFreeUsageAuth(decodeSentFrame(frame).payload);
@@ -1029,8 +1029,19 @@ describe('free usage while the seller stops', () => {
         closeAll: () => {},
       },
     });
-    const recorded = () => client.record.mock.calls.map((call) => (call as unknown[])[2]);
-    return { node, client, recorded };
+    const sequences = (write: { mock: { calls: unknown[][] } }) => write.mock.calls.map((call) => call[2]);
+    return { node, client, sellerManager, sellerMux, recorded: () => sequences(client.record), closed: () => sequences(client.close) };
+  }
+
+  /** The same, with 17 answers signed before the stop: the first 16 fill a batch, so record 16 is being mined while 17 waits. */
+  async function stoppingWhileRecording() {
+    const state = await stoppingSeller({ signAfterMs: 0, answers: 0 });
+    const mined = new Map<bigint, () => void>();
+    state.client.record.mockImplementation(((...args: unknown[]) => new Promise<string>((resolve) => { mined.set(args[2] as bigint, () => resolve('0xrecord')); })) as any);
+    for (let i = 0; i < 17; i += 1) state.sellerManager.reportUsageRequest(buyer.peerId, state.sellerMux, { inputTokens: 12, outputTokens: 7 });
+    await vi.waitFor(() => expect([...(state.sellerManager as any)._sessions.values()][0].acceptedSequence).toBe(17n));
+    expect(state.recorded()).toEqual([16n]);
+    return { ...state, mine: (sequence: bigint) => mined.get(sequence)!() };
   }
 
   it('records a free answer that ended during the stop, once its signature is back', async () => {
@@ -1039,11 +1050,55 @@ describe('free usage while the seller stops', () => {
     expect(recorded()).toEqual([1n]);
   });
 
-  it('records a signature that arrives while an earlier one is still being recorded', async () => {
-    const { node, client, recorded } = await stoppingSeller({ signAfterMs: 20, answers: 2, recordBatchSize: 1 });
-    client.record.mockImplementation(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); return '0xrecord'; });
+  it('records a signature that arrives while an earlier one is still being recorded, and waits for it', async () => {
+    const { node, client, recorded } = await stoppingSeller({ signAfterMs: 20, answers: 17 });
+    let mined = 0;
+    client.record.mockImplementation(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); mined += 1; return '0xrecord'; });
     await node.stop();
-    expect(recorded()).toEqual([1n, 2n]);
+    expect(recorded()).toEqual([16n, 17n]);
+    expect(mined).toBe(2);
+  });
+
+  it.each([
+    ['60 s', undefined, true],
+    ['no', 0, true],
+    ['60 s, and the running record is mined only after the stop', undefined, false],
+  ])('stops in time when a record is never mined, and starts none after that (%s drain)', async (_what, shutdownDrainTimeoutMs, minedInTime) => {
+    const { node, client, recorded, mine } = await stoppingWhileRecording();
+    (node as any)._config.shutdownDrainTimeoutMs = shutdownDrainTimeoutMs;
+    debug.warn.mockClear();
+    vi.useFakeTimers();
+    try {
+      let stopped = false;
+      const stopping = node.stop().then(() => { stopped = true; });
+      await vi.advanceTimersByTimeAsync(1_000);
+      if (minedInTime) mine(16n);
+      await vi.advanceTimersByTimeAsync(28_000);
+      expect(stopped).toBe(false);
+      expect(recorded()).toEqual(minedInTime ? [16n, 17n] : [16n]);
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(stopped).toBe(true);
+      await stopping;
+      expect(debug.warn.mock.calls.filter(([line]) => /not recorded.*sequence=17/.test(String(line)))).toHaveLength(1);
+      if (!minedInTime) mine(16n);
+      await vi.advanceTimersByTimeAsync(20 * 60_000);
+      expect(recorded()).toEqual(minedInTime ? [16n, 17n] : [16n]);
+      expect(client.close).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('closes at the latest signature when the buyer leaves while an earlier one is being recorded', async () => {
+    const { node, sellerManager, recorded, closed, mine } = await stoppingWhileRecording();
+    const stopping = node.stop();
+    await flushAsync();
+    sellerManager.onPeerDisconnect(buyer.peerId);
+    mine(16n);
+    await stopping;
+    expect(recorded()).toEqual([16n]);
+    expect(closed()).toEqual([17n]);
+    expect((sellerManager as any)._sessions.size).toBe(0);
   });
 
   it('waits at most 5 s for a buyer that never signs, in the same time as the final paid signatures', async () => {

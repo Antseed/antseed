@@ -606,6 +606,11 @@ const BUYER_CHANNEL_RECONCILE_INTERVAL_MS = 5 * 60_000;
  */
 const SELLER_STOP_TOP_UP_WAIT_MS = 5_000;
 /**
+ * How long a stop waits for the last free usage records. They are sent one
+ * after another, about two a second, so this covers some 60 buyers.
+ */
+const SELLER_STOP_FREE_USAGE_WAIT_MS = 30_000;
+/**
  * How long a stop waits for channel-ended calls still running. One that
  * outlasts it keeps its stored notice and is made again on the next start.
  */
@@ -1066,7 +1071,7 @@ export class AntseedNode extends EventEmitter {
       this._rpcHealth = null;
     }
     if (this._sellerFreeUsageManager) {
-      await this._sellerFreeUsageManager.flushAllPendingRecords();
+      await this._sellerFreeUsageManager.flushAllPendingRecords(SELLER_STOP_FREE_USAGE_WAIT_MS);
     }
 
     if (this._sessionTracker) {

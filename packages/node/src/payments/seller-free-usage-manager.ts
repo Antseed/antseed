@@ -8,6 +8,7 @@ import type {
 } from '../types/protocol.js';
 import { peerIdToAddress } from '../types/peer.js';
 import { debugLog, debugWarn } from '../utils/debug.js';
+import { withTimeout } from '../discovery/verification-utils.js';
 import { formatRpcErrorForLog } from './rpc-error-log.js';
 import { FreeUsageClient } from './evm/free-usage-client.js';
 import type { SellerFreeTierLimiter } from './seller-free-tier-limiter.js';
@@ -86,6 +87,8 @@ export class SellerFreeUsageManager {
   private readonly _recordFlushIntervalMs: number;
   private readonly _sessions = new Map<string, SellerFreeUsageSession>();
   private readonly _buyerLocks = new Map<string, Promise<void>>();
+  /** Set by the shutdown flush: no record or close starts from then on. One already handed to the wallet can still go out. */
+  private _flushDeadline = Infinity;
 
   constructor(
     identity: Identity,
@@ -161,15 +164,22 @@ export class SellerFreeUsageManager {
     while (Date.now() < deadline && unsigned()) await new Promise((resolve) => setTimeout(resolve, 10));
   }
 
-  async flushAllPendingRecords(): Promise<void> {
-    await Promise.all(
-      [...this._sessions.entries()].map(async ([buyerPeerId, session]) => {
+  /** For shutdown: records the latest signatures, waits at most `timeoutMs` for them to be mined, and starts none after that. */
+  async flushAllPendingRecords(timeoutMs: number): Promise<void> {
+    this._flushDeadline = Date.now() + timeoutMs;
+    const sessions = [...this._sessions.entries()];
+    const flushed = Promise.all(
+      sessions.map(async ([buyerPeerId, session]) => {
         // One already running can predate the latest signature.
         await session.flushPromise;
         this._clearFlushTimer(session);
         return this._flushPendingRecord(buyerPeerId, session);
       }),
     );
+    await withTimeout(flushed, timeoutMs, 'not in time').catch(() => {
+      const open = sessions.flatMap(([, { channelId, pendingRecord }]) => pendingRecord ? [`${channelId.slice(0, 18)}... sequence=${pendingRecord.sequence}`] : []);
+      debugWarn(`[SellerFreeUsage] Stopping with free usage not recorded, or not seen mined yet: ${open.join(', ')}`);
+    });
   }
 
   reportUsageRequest(
@@ -432,6 +442,7 @@ export class SellerFreeUsageManager {
   private _flushPendingRecord(buyerPeerId: string, session: SellerFreeUsageSession): Promise<void> {
     if (!session.pendingRecord) return Promise.resolve();
     if (session.flushPromise) return session.flushPromise;
+    if (Date.now() >= this._flushDeadline) return Promise.resolve();
 
     let promise!: Promise<void>;
     promise = (async () => {
@@ -451,7 +462,7 @@ export class SellerFreeUsageManager {
     buyerPeerId: string,
     session: SellerFreeUsageSession,
   ): Promise<boolean> {
-    const record = session.pendingRecord;
+    let record = session.pendingRecord;
     if (!record) return true;
 
     this._clearFlushTimer(session);
@@ -477,7 +488,9 @@ export class SellerFreeUsageManager {
           record.usageSig,
         );
       }
-      if (!closeRequested && session.closeRequested) {
+      if (!closeRequested && session.closeRequested && Date.now() < this._flushDeadline) {
+        // The buyer can have signed again while the record was mined, and nothing is recorded after a close.
+        record = session.pendingRecord ?? record;
         await this._client.close(
           this._signer,
           session.channelId,
