@@ -10569,3 +10569,45 @@ test('a router\'s pick is sent under the name it picked, not the seller\'s cheap
     }
   }
 })
+
+test('a request of no known protocol goes to the provider that passed the price cap, automatic and pinned', async () => {
+  const cheap = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
+  const dear = { inputUsdPerMillion: 9, outputUsdPerMillion: 9 }
+  for (const first of [dear, { ...cheap, contextTiers: [{ aboveInputTokens: 1_000, ...dear }] }]) {
+    const { proxy, peers, sent } = sellersOfKimi({ a: { first, second: cheap } })
+    ;(proxy as any)._maxPricing = { inputUsdPerMillion: 5, outputUsdPerMillion: 5 }
+    for (const headers of [{}, { 'x-antseed-pin-peer': peers[0]!.peerId }] as Array<Record<string, string>>) {
+      sent.length = 0
+      const response = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/models/custom-operation', body: { model: 'kimi-k3', input: 'Hi' }, headers }))
+      assert.equal(response.statusCode, 200, response.body)
+      assert.deepEqual(sent, ['a/second/kimi-k3'])
+    }
+  }
+})
+
+test('a router\'s pick is not sent to a seller over the router\'s own price limit, also when its price rises after the ranking', async () => {
+  const dear = { inputUsdPerMillion: 9, outputUsdPerMillion: 9 }
+  for (const over of [dear, { inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 200_000, ...dear }] }]) {
+    const { proxy, peers, calls, client } = makeRankedRoutingFixture([])
+    client.listModels = async () => [{ id: 'model-a', maxPricing: { inputUsdPerMillion: 5, cachedInputUsdPerMillion: 5, outputUsdPerMillion: 5 } }]
+    const [preferred, other, third] = peers as [PeerInfo, PeerInfo, PeerInfo]
+    preferred.reputationScore = 100
+    const raise = (peer: PeerInfo) => { peer.providerPricing!.openai!.services!['model-a'] = over }
+    raise(preferred)
+    raise(third)
+    const ask = async (named: boolean, before = () => {}) => {
+      client.selectRoute = async (_request, _peers, { candidates }) => {
+        before()
+        return candidates.map(({ serviceId, peerId, provider }) => (named ? { serviceId, peerId, provider } : { serviceId }))
+      }
+      const { statusCode } = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [{ role: 'user', content: 'Hi' }] } }))
+      return [statusCode, ...calls.requests.splice(0).map(({ peer }) => peer.peerId[0])]
+    }
+    for (const named of [false, true]) assert.deepEqual(await ask(named), [200, 'b'])
+    const price = other.providerPricing!.openai!.services!['model-a']!
+    for (const named of [false, true]) {
+      assert.deepEqual(await ask(named, () => raise(other)), [502])
+      other.providerPricing!.openai!.services!['model-a'] = price
+    }
+  }
+})

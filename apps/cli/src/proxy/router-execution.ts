@@ -2,7 +2,7 @@ import { QueryClient } from '@tanstack/query-core'
 import { buildNetworkServiceOffers, canonicalModelKey, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest, type ServiceApiProtocol, type ServiceTokenPricing, type TokenPricingUsdPerMillion } from '@antseed/node'
 import { comparedPricing, hasTokenPrices, highestTokenPrices, requestPricer } from './offer-pricing.js'
 import { detectRequestServiceApiProtocol } from './service-api-adapter.js'
-import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan, type RoutePlanOptions } from './routing.js'
+import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan, type RoutePlanOptions, type RouterTakes } from './routing.js'
 import { overrideRoutedModelInBody, withProviderHeader } from './request-utils.js'
 import type { RoutingSelection, RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, InvalidRouterOptionsError, RouterCannotRankError, routerModelResolver, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
@@ -57,9 +57,6 @@ type AllowedModels = Extract<RoutingSelection, { kind: 'router' }>['allowedModel
 const isAllowedModel = (allowed: AllowedModels, { provider, serviceId }: Pick<RouteCandidate, 'provider' | 'serviceId'>): boolean =>
   allowed === undefined || allowed.some((model) => model.provider === provider && model.serviceId === serviceId)
 
-/** Whether the router lists a service, at the most it can charge. */
-type RouterTakes = (serviceId: string, highestPrices: TokenPricingUsdPerMillion) => boolean
-
 /** `highestPrices` is what the router's price limits judge; the candidate's own prices are those of this request. */
 type ExecutionCandidate = RouteCandidate & { peer: PeerInfo; highestPrices: TokenPricingUsdPerMillion }
 
@@ -76,7 +73,7 @@ export function eligibleRouterCandidates(
   requiredParameters: readonly string[],
   preferences: ModelRoutingPreferences | null,
   allowsPeer: (request: SerializedHttpRequest, peer: PeerInfo, targetProtocol: ServiceApiProtocol | null) => boolean,
-  options: Pick<RoutePlanOptions, 'preferFreeRoutes' | 'withinCaps'> & { allowedModels?: AllowedModels; routerTakes?: RouterTakes } = {},
+  options: Pick<RoutePlanOptions, 'preferFreeRoutes' | 'withinCaps' | 'routerTakes'> & { allowedModels?: AllowedModels } = {},
 ): ExecutionCandidate[] {
   const protocol = detectRequestServiceApiProtocol(request)
   const explicitProvider = getExplicitProviderOverride(request)

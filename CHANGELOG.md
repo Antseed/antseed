@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
-- Sellers can price cache writes and long requests. A service's own `pricing` takes `cacheWriteUsdPerMillion`, the price of input written to the upstream's prompt cache, and up to 4 `contextTiers`, whose prices apply to every token of a request with more input than `aboveInputTokens`. Provider defaults and colony pools can't have them. The prices of such a service are announced and billed at the precision the signed metadata carries (float32, at least 6 significant digits); flat prices don't change. See [Cache-write and long-context prices](https://antseed.com/docs/provide/config/#cache-write-and-long-context-prices).
+- Sellers can price cache writes and long requests. A service's own `pricing` takes `cacheWriteUsdPerMillion`, the price of input written to the upstream's prompt cache, and up to 4 `contextTiers`, whose prices apply to every token of a request with more input than `aboveInputTokens`. Provider defaults and colony pools can't have them. The prices of such a service are announced and billed at the precision the signed metadata carries (float32); flat prices don't change. See [Cache-write and long-context prices](https://antseed.com/docs/provide/config/#cache-write-and-long-context-prices).
 - Discovery metadata version 21 carries these prices. Buyers on older releases and browser buyers (the web SDK, which can't price them yet) don't see such a service, and a seller answers one that asks for it by name with `pricing_upgrade_required`, before any work or payment. A seller with too many such prices to announce warns in its log and answers every buyer that way.
 
 ### Changed

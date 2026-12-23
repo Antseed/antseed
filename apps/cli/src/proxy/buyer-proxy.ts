@@ -145,6 +145,7 @@ import {
   selectCandidatePeersForRouting,
   type CandidatePeerRouteSelection,
   type PeerProtocolRoutePlan,
+  type RouterTakes,
 } from './routing.js'
 import {
   computeResponseTelemetry,
@@ -2237,6 +2238,7 @@ export class BuyerProxy {
         : null
       const prices = hasTokenPrices(offer) ? pricesOf(offer, requestForPolicy.body) : null
       routeCandidates.push({
+        plan,
         offer,
         peer,
         peerId: peer.peerId,
@@ -5075,6 +5077,7 @@ export class BuyerProxy {
       res.setHeader(ROUTER_SERVICE_HEADER, selection.service.serviceId)
     }
     let recommendations: RouteRecommendation[]
+    let routerTakes: RouterTakes | undefined
     try {
       const client = this._modelRoutingClient
       if (!selection.service) throw new Error('Select an exact routing-service target')
@@ -5089,12 +5092,12 @@ export class BuyerProxy {
         routerBinding = outcome.boundTo
       }
       // The router may only recommend destinations the buyer's own policies allow.
-      const candidates: Parameters<typeof executeRouterSelection>[0]['candidates'] = (routerTakes) => withServiceCatalogMemo(() => eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
+      const candidates: Parameters<typeof executeRouterSelection>[0]['candidates'] = (takes) => withServiceCatalogMemo(() => eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
         (policyRequest, peer, targetProtocol) => this._maxPricingRejection(policyRequest, peer) === null
           && peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer, targetProtocol)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
-        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), withinCaps: this._withinCaps(requestPolicy), allowedModels: selection.allowedModels, routerTakes }))
+        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), withinCaps: this._withinCaps(requestPolicy), allowedModels: selection.allowedModels, routerTakes: routerTakes = takes }))
       recommendations = await executeRouterSelection({
         node: this._node, client, request, peers, candidates,
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
@@ -5133,7 +5136,7 @@ export class BuyerProxy {
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, context.trackedRequestIds, { parentRequestId: request.requestId })
-      const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation')
+      const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation', routerTakes)
       if (result.done) return
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
@@ -5375,6 +5378,8 @@ export class BuyerProxy {
     trackedConversationId: string | null,
     /** `recommendation`: a routing service's pick, whose seller, if it names one, is pinned, but not by the user. */
     source: 'direct' | 'recommendation',
+    /** For a recommendation: the service must keep the name picked and the price limits of the router that picked it. */
+    routerTakes?: RouterTakes,
   ): Promise<PeerDispatchResult> {
     // A chat switched while this request is in flight must keep the new route.
     const conversationPinAtRouting = trackedConversationId
@@ -5471,8 +5476,6 @@ export class BuyerProxy {
       return dispatchFailure(502, { 'content-type': 'text/plain' }, 'No sellers available on the network. Is a seeder running?')
     }
 
-    // A router picked this provider and name of the model within its own price limits, which a seller's others may not fit.
-    const exactService = source === 'recommendation'
     if (!explicitPeerId && requestedService) {
       // An image edit needs a seller that takes an input image, so automatic
       // routing requires `image` as if the caller had sent it in
@@ -5501,7 +5504,7 @@ export class BuyerProxy {
           requiredParameters: routeRequiredParameters,
           withinCaps: this._withinCaps(requestPolicy),
           pricesOf,
-          exactService,
+          routerTakes,
         })
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
@@ -5734,10 +5737,9 @@ export class BuyerProxy {
             res,
             serializedReq,
             selected.peer,
-            modelPlans,
+            selected.plan,
             requestProtocol,
             selected.serviceId,
-            explicitProvider,
             router,
             false,
             signal,
@@ -5856,13 +5858,13 @@ export class BuyerProxy {
 
     const pinnedFreeOnly = isFreeOnlyPolicy(requestPolicy)
     const pinnedPlanOptions: RoutePlanOptions = {
-      serviceFilterMode: exactService ? 'strict' : 'lenient',
+      serviceFilterMode: routerTakes ? 'strict' : 'lenient',
       voice: requestedVoice,
       preferFreeRoutes: pinnedFreeOnly,
       requiredParameters,
       withinCaps: this._withinCaps(requestPolicy),
       pricesOf: requestPricer(serializedReq),
-      exactService,
+      routerTakes,
     }
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
       narrowToPinned(candidateSources),
@@ -6062,10 +6064,9 @@ export class BuyerProxy {
       res,
       pinnedRequest,
       selectedPeer,
-      routingPlans,
+      selectedPlan,
       requestProtocol,
       requestedService,
-      explicitProvider,
       router,
       true,
       signal,
@@ -6223,10 +6224,10 @@ export class BuyerProxy {
     res: ServerResponse,
     serializedReq: SerializedHttpRequest,
     selectedPeer: PeerInfo,
-    routePlanByPeerId: Map<string, PeerProtocolRoutePlan>,
+    /** The plan whose prices and policy were checked. */
+    selectedRoutePlan: PeerProtocolRoutePlan | null,
     requestProtocol: ServiceApiProtocol | null,
     requestedService: string | null,
-    explicitProvider: string | null,
     router: Router | null,
     pinned: boolean,
     requestSignal: AbortSignal,
@@ -6250,9 +6251,6 @@ export class BuyerProxy {
   ): Promise<PeerDispatchResult> {
     traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
     const gatewayAutoRoute = gatewayRouted && !pinned
-    const selectedRoutePlan = routePlanByPeerId.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode: 'lenient' })
-
     if (!selectedRoutePlan) {
       return { done: false, statusCode: 502, responseBody: Buffer.from('No compatible provider route'), responseHeaders: { 'content-type': 'text/plain' }, errorMessage: null }
     }
