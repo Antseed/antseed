@@ -573,7 +573,9 @@ Point your AI tools (Claude Code, Codex, etc.) at `http://localhost:8377` as the
 
 `antseed buyer deposit` prints your node's funding address and a QR code (an EIP-681 payment request any mobile wallet can scan). Send USDC on Base to that address from anywhere — an exchange withdrawal, another wallet, a card on-ramp. Incoming funds are swept into your deposits balance gaslessly: your node signs an EIP-3009 authorization and a permissionless relayer submits the transaction for a fixed ~$0.05 USDC fee, so the hot wallet never needs ETH. While watching, the command also serves the connected-wallet checkout page and prints its link (`http://127.0.0.1:3118?token=…`) for depositing from a browser-extension wallet instead.
 
-While `antseed buyer start` is running, this sweeping happens automatically in the background (disable with `buyer.autoSweep: false` in your config). `antseed buyer sweep` triggers the same gasless sweep manually, and `antseed buyer deposit --onchain <usdc>` remains for direct on-chain deposits from a hot wallet that holds ETH. (The `antseed payments` web portal is retired.)
+While `antseed buyer start` is running, this sweeping happens automatically in the background (disable with `buyer.autoSweep: false` in your config). `antseed buyer sweep` triggers the same gasless sweep manually, and `antseed buyer deposit --onchain <usdc>` remains for direct on-chain deposits from a hot wallet that holds ETH.
+
+Some wallets can't use automatic deposits: when the buyer key is also used in a wallet app, that app can attach smart-account code (EIP-7702) that refuses the signature a sweep needs. USDC you send, or buy by card, then arrives in the wallet and stays safe there until you add it: connect that same wallet on the checkout page, or run `antseed buyer deposit --onchain <usdc>`. Both need a little ETH on Base for gas. `antseed buyer deposit` tells you when this applies, and `antseed buyer sweep` stops before signing. (The `antseed payments` web portal is retired.)
 
 ### Set an authorized wallet
 

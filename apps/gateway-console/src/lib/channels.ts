@@ -7,7 +7,7 @@
  *      (AntseedChannels.withdraw), which returns to the workspace balance.
  * Both transactions must come from the workspace's authorized wallet.
  */
-import type { Channel, Usdc } from '../api/types'
+import type { Channel, Usdc, Wallet } from '../api/types'
 import { usdcToNumber } from './format'
 
 /** AntseedChannels' grace period between a close request and the withdrawal (mirrors the gateway's CHANNEL_CLOSE_GRACE_MS). */
@@ -90,6 +90,8 @@ export function isEntireBalanceLocked(wallet: { available: Usdc; reserved: Usdc;
   return usdcToNumber(wallet.reserved) > 0 && usdcToNumber(wallet.available) <= 0 && usdcToNumber(wallet.walletUsdc) <= 0
 }
 
+type WalletFunds = Pick<Wallet, 'available' | 'reserved' | 'walletUsdc' | 'creditLimit'> & Partial<Pick<Wallet, 'deposit'>>
+
 /**
  * What the USDC waiting in the workspace wallet is doing. Near the credit
  * limit it stays there and tops the credits up as they are spent.
@@ -98,15 +100,17 @@ export function isEntireBalanceLocked(wallet: { available: Usdc; reserved: Usdc;
  * USDC that arrived in the workspace wallet and is on its way into the credits (a card payment or a
  * transfer the buyer has not deposited yet). Not USDC held back because the credits are at their limit.
  */
-export function isDepositPending(wallet: { available: Usdc; reserved: Usdc; walletUsdc: Usdc; creditLimit: Usdc | null }): boolean {
+export function isDepositPending(wallet: WalletFunds): boolean {
   const inWallet = usdcToNumber(wallet.walletUsdc)
-  if (inWallet <= 0) return false
+  if (inWallet <= 0 || wallet.deposit?.event?.reason === 'unsupported-wallet') return false
   const limit = wallet.creditLimit === null ? 0 : usdcToNumber(wallet.creditLimit)
   const headroom = Math.max(0, limit - usdcToNumber(wallet.available) - usdcToNumber(wallet.reserved))
   return !(limit > 0 && inWallet > headroom)
 }
 
-export function walletUsdcMessage(wallet: { available: Usdc; reserved: Usdc; walletUsdc: Usdc; creditLimit: Usdc | null }): string {
+export function walletUsdcMessage(wallet: WalletFunds): string {
+  const event = wallet.deposit?.event
+  if (event?.reason === 'unsupported-wallet' && event.error) return event.error
   const inWallet = usdcToNumber(wallet.walletUsdc)
   const limit = wallet.creditLimit === null ? 0 : usdcToNumber(wallet.creditLimit)
   const headroom = Math.max(0, limit - usdcToNumber(wallet.available) - usdcToNumber(wallet.reserved))

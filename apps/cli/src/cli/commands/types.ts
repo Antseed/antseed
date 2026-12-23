@@ -35,6 +35,13 @@ function isTruthyEnv(value: string | undefined): boolean {
   return normalized === '1' || normalized === 'true' || normalized === 'yes' || normalized === 'on';
 }
 
+/** Added to a printed follow-up command: on its own it would use the default paths. */
+export function samePathsHint(program: Command): string {
+  const opts = program.optsWithGlobals();
+  const flags = [opts['config'] && '--config', opts['dataDir'] && '--data-dir'].filter(Boolean).join(' and ');
+  return flags && ` Use the same ${flags} as for this command.`;
+}
+
 /**
  * Extract global options from the Commander program instance.
  */

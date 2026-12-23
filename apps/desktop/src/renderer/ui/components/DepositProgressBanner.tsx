@@ -46,9 +46,11 @@ export function DepositProgressBanner({ onAddFunds, onDepositView = false }: {
         window.clearTimeout(hideTimer.current);
         hideTimer.current = null;
       }
-      // A wallet short of the deposit minimum needs the user to act — keep
-      // it on screen. Other deferrals (credit limit) resolve on their own.
-      if (data.phase === 'deferred' && data.reason !== 'below-minimum') {
+      // USDC short of the deposit minimum, or in a wallet that can't add it,
+      // needs the user to act — keep it on screen. Other deferrals (credit
+      // limit) resolve on their own.
+      const stuck = data.reason === 'unsupported-wallet' && data.amountBaseUnits;
+      if (data.phase === 'deferred' && data.reason !== 'below-minimum' && !stuck) {
         setStatus((current) => current?.phase === 'credited' ? current : null);
         return;
       }
@@ -66,7 +68,8 @@ export function DepositProgressBanner({ onAddFunds, onDepositView = false }: {
 
   // The network alert owns the slot.
   if (networkAlert !== 'none' || !status) return null;
-  if (onDepositView && status.phase === 'deferred') return null;
+  const stuckUsdc = status.reason === 'unsupported-wallet';
+  if (onDepositView && (status.phase === 'deferred' || stuckUsdc)) return null;
 
   const { phase } = status;
   const amount = baseUnitsToUsd(status.amountBaseUnits);
@@ -75,16 +78,19 @@ export function DepositProgressBanner({ onAddFunds, onDepositView = false }: {
   const short = shortfallBaseUnits(need, BigInt(status.amountBaseUnits ?? '0'));
 
   let tone: 'danger' | 'success' | 'neutral' = 'success';
-  if (phase === 'error') tone = 'danger';
-  else if (belowMinimum) tone = 'neutral';
+  if (belowMinimum || stuckUsdc) tone = 'neutral';
+  else if (phase === 'error') tone = 'danger';
 
   let body: string | undefined;
   if (belowMinimum) body = `A first deposit is at least ${formatUsd(need)}, including the network fee. Your USDC is safe meanwhile.`;
+  else if (stuckUsdc) body = "This wallet can't add it to your credits automatically. Connect this same wallet to add it.";
   else if (phase === 'received') body = 'Preparing the deposit…';
   else if (phase === 'error') body = status.error;
 
   const title = belowMinimum
     ? `Received $${amount} · send ${formatUsd(short, 'up')} more to finish your deposit`
+    : stuckUsdc
+    ? `$${amount} is safe in your wallet`
     : phase === 'received'
     ? `Received $${amount}`
     : phase === 'sweeping'
@@ -98,7 +104,7 @@ export function DepositProgressBanner({ onAddFunds, onDepositView = false }: {
   // sits at z-index 2147483646 while a deposit is in flight.
   return createPortal(
     <BottomNotice
-      actions={belowMinimum && onAddFunds ? [{
+      actions={(belowMinimum || stuckUsdc) && onAddFunds ? [{
         label: 'Add funds',
         onClick: onAddFunds,
       }] : phase === 'credited' && status.txHash ? [{
@@ -114,7 +120,7 @@ export function DepositProgressBanner({ onAddFunds, onDepositView = false }: {
       dismissLabel="Dismiss deposit status"
       icon={phase === 'credited' ? (
         <HugeiconsIcon icon={Tick02Icon} size={18} strokeWidth={2.5} />
-      ) : phase === 'error' ? (
+      ) : phase === 'error' && !stuckUsdc ? (
         <HugeiconsIcon icon={Alert02Icon} size={18} strokeWidth={1.8} />
       ) : (
         <span
@@ -124,7 +130,7 @@ export function DepositProgressBanner({ onAddFunds, onDepositView = false }: {
       )}
       onDismiss={() => setStatus(null)}
       priority="overlay"
-      role={phase === 'error' ? 'alert' : 'status'}
+      role={phase === 'error' && !stuckUsdc ? 'alert' : 'status'}
       title={title}
       tone={tone}
     />,

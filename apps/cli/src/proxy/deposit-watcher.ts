@@ -24,8 +24,12 @@ export type DepositWatchPhase = 'deferred' | 'received' | 'sweeping' | 'credited
  *   must arrive before anything moves.
  * credit-limit — the deposits balance is at (or near) the buyer's credit
  *   limit; the wallet tops up automatically once spending frees half of it.
+ * unsupported-wallet — the wallet's own code (such as an EIP-7702 delegation)
+ *   refuses the signature a sweep needs. The user adds the USDC themselves.
  */
-export type DepositDeferReason = 'below-minimum' | 'credit-limit'
+export type DepositDeferReason = 'below-minimum' | 'credit-limit' | 'unsupported-wallet'
+
+export const UNSUPPORTED_WALLET_MESSAGE = "This wallet can't use automatic deposits."
 
 export interface DepositWatchEvent {
   /** Monotonic per-watcher counter so pollers can forward each event exactly once. */
@@ -34,7 +38,7 @@ export interface DepositWatchEvent {
   amountBaseUnits?: string
   txHash?: string
   error?: string
-  /** Set on 'deferred' events. */
+  /** Set on 'deferred' events, and on the 'error' when USDC arrives in an unsupported wallet. */
   reason?: DepositDeferReason
   /** below-minimum only: the wallet balance a sweep needs (fee included). */
   minRequiredBaseUnits?: string
@@ -80,6 +84,8 @@ export interface DepositWatcherRelayReader {
     expected: { buyer: string; deposited: bigint; fee: bigint; authNonce: string },
   ): Promise<{ deposited: bigint; txHash: string } | null>
   isAuthorizationUsed(usdcAddress: string, authorizer: string, nonce: string): Promise<boolean>
+  /** True when the wallet's own code refuses the signature a sweep needs. */
+  refusesPlainSignature(wallet: Identity['wallet'], usdcAddress: string): Promise<boolean>
 }
 
 export interface DepositWatcherDeps {
@@ -194,6 +200,8 @@ export class DepositWatcher {
   private _seq = 0
   private _stopped = false
   private _minFirstDeposit: bigint | null = null
+  /** The last answer to `refusesPlainSignature`, whoever asked. */
+  private _refuses = false
 
   constructor(deps: DepositWatcherDeps) {
     this._deps = deps
@@ -225,6 +233,8 @@ export class DepositWatcher {
    */
   promote(ttlMs: number | null = null): void {
     if (this._stopped) return
+    // Someone is about to pay: say so before any USDC is sent. Not on every heartbeat.
+    if (ttlMs === null || this._mode !== 'active') void this._warnIfUnsupported(ttlMs === null)
     this._setMode('active', DEPOSIT_WATCH_ACTIVE_INTERVAL_MS, { pollNow: true })
     if (ttlMs === null) {
       this._heldUntilDemoted = true
@@ -342,6 +352,8 @@ export class DepositWatcher {
       void this.sweepNow()
     } else if (balance < this._lastBalance) {
       this._lastBalance = balance
+      // The user added some of it: say what is left.
+      if (this._lastEvent?.reason === 'unsupported-wallet') this._emitUnsupported()
     } else if (balance > 0n && !this._sweepInFlight && Date.now() - this._lastSweepAttemptAt > SWEEP_RETRY_COOLDOWN_MS) {
       // Funds from an earlier failed/partial sweep are still sitting in the
       // wallet — retry once the cooldown passes.
@@ -365,6 +377,12 @@ export class DepositWatcher {
 
   private async _sweepOnce(): Promise<void> {
     const { depositsClient, relayClient, address, wallet } = this._deps
+
+    this._refuses = await relayClient.refusesPlainSignature(wallet, this._deps.usdcAddress)
+    if (this._refuses) {
+      this._emitUnsupported()
+      return
+    }
 
     const [usdcBalance, deposits, creditLimit, fee, minFirstDeposit] = await Promise.all([
       depositsClient.getUSDCBalance(address),
@@ -417,6 +435,12 @@ export class DepositWatcher {
     const domainOk = await relayClient.verifyUsdcDomain(this._deps.usdcAddress, usdcDomain)
     if (!domainOk) {
       throw new Error('USDC EIP-712 domain mismatch — refusing to sign the sweep authorization.')
+    }
+
+    // An opened deposit flow can have found a refusal meanwhile.
+    if (this._refuses) {
+      this._emitUnsupported()
+      return
     }
 
     // The single EIP-3009 signature, addressed to the relay contract, is the
@@ -483,6 +507,30 @@ export class DepositWatcher {
         this._emit({ phase: 'credited', amountBaseUnits: result.credited.toString(), txHash })
       })
     }
+  }
+
+  /** `repeat`: tell a new deposit flow again. The gateway console shows the last event, so it needs no repeat. */
+  private async _warnIfUnsupported(repeat: boolean): Promise<void> {
+    const { relayClient, wallet, usdcAddress } = this._deps
+    this._refuses = await relayClient.refusesPlainSignature(wallet, usdcAddress)
+    if (this._stopped) return
+    if (this._refuses) this._emitUnsupported(repeat)
+    // It works again: an event, so that whoever shows the refusal drops it.
+    else if (this._lastEvent?.reason === 'unsupported-wallet') this._emit({ phase: 'deferred' })
+  }
+
+  /**
+   * Emit once per state: the 60s retry (the wallet's code can be removed) would otherwise repeat it forever.
+   * 'error' only right after USDC arrived: the desktop and the console close an open checkout on it.
+   */
+  private _emitUnsupported(repeat = false): void {
+    const balance = this._lastBalance
+    const event = balance > 0n
+      ? { amountBaseUnits: balance.toString(), error: `${UNSUPPORTED_WALLET_MESSAGE} Your USDC is safe in the wallet. To add it, connect this same wallet on the payment page, with a little ETH on Base for gas.` }
+      : { error: `${UNSUPPORTED_WALLET_MESSAGE} USDC arrives in the wallet first. You then add it from there, with a little ETH on Base for gas.` }
+    const last = this._lastEvent
+    if (!repeat && last?.reason === 'unsupported-wallet' && last.amountBaseUnits === event.amountBaseUnits) return
+    this._emit({ phase: balance > 0n && last?.phase === 'received' ? 'error' : 'deferred', reason: 'unsupported-wallet', ...event })
   }
 
   /** Emit a deferral once — the 60s retry would otherwise repeat it forever. */

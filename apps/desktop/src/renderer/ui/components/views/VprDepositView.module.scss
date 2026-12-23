@@ -540,6 +540,25 @@
   text-align: center;
 }
 
+.walletNote {
+  color: var(--text-secondary);
+}
+
+.stuckUsdc {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--text-secondary);
+}
+
+.stuckUsdc strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
 /* ---------- Trust footer ---------- */
 
 /* Compact trust strip: short reassurance lines (the payment marks now sit

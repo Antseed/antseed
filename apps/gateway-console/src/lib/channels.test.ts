@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { Channel } from '../api/types'
 import {
   CHANNEL_CLOSE_GRACE_MS, channelAction, channelStatusLabel, cooperativeCloseError, formatCountdown, isEntireBalanceLocked, pendingSpend,
-  walletUsdcMessage, withdrawableSummary,
+  isDepositPending, walletUsdcMessage, withdrawableSummary,
 } from './channels'
 
 const NOW = 1_700_000_000_000
@@ -51,6 +51,13 @@ describe('balances', () => {
   it('explains wallet USDC held back by the credit limit', () => {
     expect(walletUsdcMessage({ available: '9.000000', reserved: '1.000000', walletUsdc: '5.000000', creditLimit: '10.000000' })).toMatch(/credit limit/)
     expect(walletUsdcMessage({ available: '1.000000', reserved: '0.000000', walletUsdc: '5.000000', creditLimit: null })).toMatch(/automatically/)
+  })
+  it('does not promise an automatic deposit for a wallet that refuses it', () => {
+    const wallet = { available: '1.000000', reserved: '0.000000', walletUsdc: '5.000000', creditLimit: null }
+    const event = { reason: 'unsupported-wallet', seq: 1, phase: 'deferred' as const, amount: '5.000000', txHash: null, error: 'Add it yourself.', at: 1 }
+    const refusing = { ...wallet, deposit: { mode: 'active' as const, status: 'deferred', lastTxHash: null, event } }
+    expect([isDepositPending(wallet), isDepositPending(refusing)]).toEqual([true, false])
+    expect(walletUsdcMessage(refusing)).toBe('Add it yourself.')
   })
 })
 

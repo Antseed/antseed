@@ -53,6 +53,8 @@ function enteredAmountUsdc(amount: string): number | undefined {
   return Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
+const UNSUPPORTED_WALLET_NOTE = 'Money arrives in your wallet first. You then add it from there, with a little ETH on Base for gas.';
+
 type Props = { onSelectView?: (view: import('../../types').ViewName) => void };
 type Stage = 'choose' | 'crypto' | 'peer';
 
@@ -515,11 +517,11 @@ function LocalDepositView({ onSelectView }: Props) {
     recordDepositStep({ step: 'checkout_opened', method, ...(amountUsdc !== undefined ? { amountUsdc } : {}) });
   }, [amount]);
 
-  const openBrowserWallet = useCallback(() => {
+  const openBrowserWallet = useCallback((amountUsdc: string) => {
     recordUserAction('deposit_start', 'deposit');
     chooseMethod('crypto_wallet');
     setPayPageNotice(null);
-    const call = window.antseedDesktop?.paymentsOpenPayPage?.({ kind: 'deposit', amountUsdc: amount });
+    const call = window.antseedDesktop?.paymentsOpenPayPage?.({ kind: 'deposit', amountUsdc });
     if (!call) {
       setPayPageNotice('Payment page unavailable in this build.');
       return;
@@ -530,7 +532,7 @@ function LocalDepositView({ onSelectView }: Props) {
     }).catch((err: unknown) => {
       setPayPageNotice(err instanceof Error ? err.message : String(err));
     });
-  }, [amount, chooseMethod, noteCheckoutOpened]);
+  }, [chooseMethod, noteCheckoutOpened]);
 
   const openCardProvider = useCallback((providerId: string) => {
     recordUserAction('deposit_start', 'deposit');
@@ -549,12 +551,19 @@ function LocalDepositView({ onSelectView }: Props) {
     });
   }, [amount, chooseMethod, noteCheckoutOpened]);
 
-  const feeBaseUnits = usdcToBaseUnits(snap.depositFee);
+  // The wallet's own code refuses the automatic deposit: USDC sent to it stays there until the user adds it.
+  const walletUnsupported = watchStatus?.reason === 'unsupported-wallet';
+  const feeBaseUnits = walletUnsupported ? 0n : usdcToBaseUnits(snap.depositFee);
   const firstDepositNeeds = usdcToBaseUnits(snap.minFirstDeposit) + feeBaseUnits;
   const isFirstDeposit = usdcToBaseUnits(snap.total) === 0n;
 
+  const walletBaseUnits = usdcToBaseUnits(snap.wallet);
+  // From the event: the balance read can lag behind it.
+  const stuckUsdc = walletUnsupported ? BigInt(watchStatus?.amountBaseUnits ?? '0') : 0n;
+
   const statusLine = (() => {
     if (watchError) return { tone: 'error' as const, text: watchError };
+    if (walletUnsupported) return { tone: 'idle' as const, text: stuckUsdc ? 'Waiting for more USDC on Base…' : UNSUPPORTED_WALLET_NOTE };
     // Too little in the wallet to deposit: the sweep waits silently, so ask
     // for the exact shortfall instead of spinning on "preparing".
     const receivedShort = (have: bigint, short: bigint) => ({
@@ -616,10 +625,10 @@ function LocalDepositView({ onSelectView }: Props) {
   // network fee), net of what already sits in the wallet. Top-ups too: the
   // watcher leaves a smaller amount in the wallet.
   const amountBaseUnits = usdcToBaseUnits(amount);
-  const walletBaseUnits = usdcToBaseUnits(snap.wallet);
   const amountNeeded = sweepAmountNeeded(usdcToBaseUnits(snap.minFirstDeposit), feeBaseUnits, walletBaseUnits);
   const amountBelowMinimum = amount !== '' && amountBaseUnits < amountNeeded;
   const amountHint = (() => {
+    if (walletUnsupported) return `1 credit = 1 USDC${amountNeeded > 0n ? ` · ${formatUsd(firstDepositNeeds)} minimum` : ''}`;
     if (walletBaseUnits > 0n && amountNeeded > 0n) return `You've sent ${formatUsd(walletBaseUnits)} · ${formatUsd(amountNeeded, 'up')} more to go`;
     return `1 credit = 1 USDC · ${isFirstDeposit ? 'first deposit' : 'each deposit'} ${formatUsd(firstDepositNeeds)} minimum, incl. ${formatUsd(feeBaseUnits)} network fee`;
   })();
@@ -656,6 +665,23 @@ function LocalDepositView({ onSelectView }: Props) {
     </VprCard>
   );
 
+  // USDC arrived in a wallet the sweep can't empty: the user adds it from the wallet itself.
+  const stuckUsdcCard = stuckUsdc > 0n && watchInfo && (
+    <VprCard className={styles.stuckUsdc}>
+      <strong>{formatUsd(stuckUsdc)} is safe in your wallet</strong>
+      <span>
+        This wallet can't add it to your credits automatically. Connect this same wallet ({shortAddress(watchInfo.address)}) on
+        the payment page to add it. You need a little ETH on Base for gas.
+      </span>
+      <div>
+        <Button variant="primary" onClick={() => openBrowserWallet(`${stuckUsdc / 1_000_000n}.${(stuckUsdc % 1_000_000n).toString().padStart(6, '0')}`)}>Connect wallet to add it</Button>
+      </div>
+    </VprCard>
+  );
+  const deliveryNote = stuckUsdc ? null : walletUnsupported
+    ? <span className={`${styles.methodFootnote} ${styles.walletNote}`}>{UNSUPPORTED_WALLET_NOTE}</span>
+    : <span className={styles.methodFootnote}>* Deposited to your credits by the Antseed relayer network</span>;
+
   function renderStage(current: Stage): JSX.Element {
     if (current === 'choose') {
       return (
@@ -663,14 +689,17 @@ function LocalDepositView({ onSelectView }: Props) {
         <div className={`${styles.stack} ${styles.chooseStack}`}>
           <BalanceSummaryCard
             values={balanceValues}
-            notice={<FundingStatusNotice status={funding} onManageSessions={() => { void window.antseedDesktop?.gatewayOpenConsole?.('/wallet'); }} />}
+            notice={walletUnsupported ? undefined : <FundingStatusNotice status={funding} onManageSessions={() => { void window.antseedDesktop?.gatewayOpenConsole?.('/wallet'); }} />}
           />
+          {stuckUsdcCard}
 
           <div className={styles.primaryMethods}>
             {/* Primary path — always the antseed-pay Crossmint card checkout,
                 regardless of region (the pay page shows its own dead-end
                 screen where it can't serve). Delivers to the hot wallet the
-                deposit watcher sweeps. */}
+                deposit watcher sweeps. Open on purpose before the wallet check
+                answers, as is the QR code: USDC in a wallet that refuses the
+                sweep is safe, and stuckUsdcCard says how to add it. */}
             <button
               type="button"
               className={styles.funCta}
@@ -750,7 +779,7 @@ function LocalDepositView({ onSelectView }: Props) {
                   <HugeiconsIcon icon={ArrowRight01Icon} size={16} strokeWidth={2} />
                 </span>
               </button>
-              <span className={styles.methodFootnote}>* Deposited to your credits by the Antseed relayer network</span>
+              {deliveryNote}
             </div>
             {cardNotice && <div className={styles.cardNotice} role="alert">{cardNotice}</div>}
           </div>
@@ -829,6 +858,7 @@ function LocalDepositView({ onSelectView }: Props) {
         <VprPage title="Deposit using Peer" subtitle="Add to your balance from a bank or payment app." onBack={() => goToStage('choose')}>
           <div className={styles.stack}>
 
+            {stuckUsdcCard}
             {amountForm}
 
             <button
@@ -845,21 +875,23 @@ function LocalDepositView({ onSelectView }: Props) {
                 <HugeiconsIcon icon={ArrowUpRight01Icon} size={16} strokeWidth={2} />
               </span>
             </button>
-            {cardNotice && <div className={styles.cardNotice} role="alert">{cardNotice}</div>}
+            {(cardNotice || payPageNotice) && <div className={styles.cardNotice} role="alert">{cardNotice || payPageNotice}</div>}
 
-            <span className={styles.methodFootnote}>* Deposited to your credits by the Antseed relayer network</span>
+            {deliveryNote}
           </div>
         </VprPage>
       );
     }
 
     return (
-      <VprPage title="Pay with USDC on Base" subtitle="Scan the code or copy the address. Credits update automatically." onBack={() => goToStage('choose')}>
+      <VprPage title="Pay with USDC on Base" subtitle={`Scan the code or copy the address.${walletUnsupported ? '' : ' Credits update automatically.'}`} onBack={() => goToStage('choose')}>
         <div className={styles.stack}>
 
+          {stuckUsdcCard}
           {amountForm}
 
           <VprCard className={styles.payCard}>
+            {/* Not held back by the wallet check either: see the card checkout. */}
             {watchInfo ? (
               <StyledQr text={buildUsdcPaymentUri(watchInfo, amount)} label="Scan to send USDC on Base" />
             ) : (
@@ -873,11 +905,13 @@ function LocalDepositView({ onSelectView }: Props) {
               </button>
             )}
             {watchStatusRow}
-            <div className={styles.qrMeta}>
-              <span>Credits update automatically</span>
-              <span aria-hidden="true">·</span>
-              <span>{formatUsd(feeBaseUnits)} network fee</span>
-            </div>
+            {!walletUnsupported && (
+              <div className={styles.qrMeta}>
+                <span>Credits update automatically</span>
+                <span aria-hidden="true">·</span>
+                <span>{formatUsd(feeBaseUnits)} network fee</span>
+              </div>
+            )}
             {creditedTxUrl && (
               <button
                 type="button"
@@ -889,12 +923,11 @@ function LocalDepositView({ onSelectView }: Props) {
               </button>
             )}
             <div className={styles.networkWarn}>
-              Only send USDC on <strong>Base</strong> — other networks won't
-              auto-deposit.
+              Only send USDC on <strong>Base</strong> — other networks won't {walletUnsupported ? 'arrive' : 'auto-deposit'}.
             </div>
           </VprCard>
 
-          <button type="button" className={styles.browserWalletLink} onClick={openBrowserWallet}>
+          <button type="button" className={styles.browserWalletLink} onClick={() => openBrowserWallet(amount)}>
             <span>No wallet on your phone? Pay from a connected wallet instead</span>
             <HugeiconsIcon icon={ArrowUpRight01Icon} size={14} strokeWidth={2} />
           </button>

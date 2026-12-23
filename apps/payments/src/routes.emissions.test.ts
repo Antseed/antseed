@@ -40,6 +40,17 @@ describe('GET /api/config', () => {
     await app.close();
   });
 
+  it('returns only a plain local RPC URL, the one the page uses', async () => {
+    const urls = ['http://localhost:8545', 'http://127.0.0.1:8545/', 'https://rpc.example.com/key', 'http://user:key@localhost:8545', 'http://localhost:8545/key'];
+    const returned = await Promise.all(urls.map(async (rpcUrl) => {
+      const app = Fastify();
+      const ctx = mockCtx();
+      registerRoutes(app, { ...ctx, cryptoConfig: { ...ctx.cryptoConfig, rpcUrl } });
+      return (await app.inject('/api/config')).json().rpcUrl;
+    }));
+    expect(returned).toEqual([urls[0], urls[1], '', '', '']);
+  });
+
   it('exposes separate legacy and recognized-usage claim contracts after activation', async () => {
     const app = Fastify();
     registerRoutes(app, mockCtx({

@@ -92,7 +92,9 @@ function mapDepositEvent(raw: Record<string, unknown>): DepositWatch['event'] {
   const phase = text(raw['phase'])
   if (!phase || !DEPOSIT_PHASES.has(phase)) return null
   const amount = text(raw['amountBaseUnits'])
+  const reason = text(raw['reason'])
   return {
+    ...(reason ? { reason } : {}),
     seq: count(raw['seq']) ?? 0,
     phase: phase as NonNullable<DepositWatch['event']>['phase'],
     amount: amount === null ? null : baseUnitsToUsdc(amount),

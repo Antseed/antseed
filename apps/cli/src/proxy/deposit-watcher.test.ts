@@ -25,6 +25,7 @@ interface FakeChain {
   depositsReserved: bigint
   creditLimit: bigint
   authorizationUsed: boolean
+  refusesPlainSignature?: boolean
 }
 
 function makeDepositsReader(chain: FakeChain): DepositWatcherDepositsReader {
@@ -41,6 +42,7 @@ function makeRelayReader(chain: FakeChain): DepositWatcherRelayReader {
     verifyUsdcDomain: async () => true,
     getSweepConfirmation: async () => null,
     isAuthorizationUsed: async () => chain.authorizationUsed,
+    refusesPlainSignature: async () => chain.refusesPlainSignature === true,
   }
 }
 
@@ -422,4 +424,133 @@ test('a gateway heartbeat and a desktop hold keep each other\'s active watch ali
   // ...which lapses once its heartbeats stop.
   t.mock.timers.tick(DEPOSIT_WATCH_ACTIVE_TTL_MS)
   assert.equal(watcher.status().mode, 'background')
+})
+
+test('deposit watcher warns once, before any USDC is sent, that the wallet refuses sweeps', async (t) => {
+  const chain: FakeChain = {
+    walletBalance: 0n, depositsAvailable: 0n, depositsReserved: 0n, creditLimit: 100_000_000n, authorizationUsed: false,
+    refusesPlainSignature: true,
+  }
+  const { watcher, events, dispatched, cleanup } = await makeWatcher(chain)
+  t.after(async () => { watcher.stop(); await cleanup() })
+
+  watcher.promote()
+  await waitFor(() => events.length > 0)
+  assert.deepEqual(events.map(({ phase, reason, error, amountBaseUnits }) => ({ phase, reason, error, amountBaseUnits })), [{
+    phase: 'deferred',
+    reason: 'unsupported-wallet',
+    error: "This wallet can't use automatic deposits. USDC arrives in the wallet first. You then add it from there, with a little ETH on Base for gas.",
+    amountBaseUnits: undefined,
+  }])
+
+  // USDC arrives (a card payment, say): nothing is signed or offered, and the retry does not repeat the error.
+  chain.walletBalance = 5_000_000n
+  watcher.applyBalance(5_000_000n)
+  await waitFor(() => events.length === 3)
+  await watcher.sweepNow()
+  assert.deepEqual(events.map((e) => e.phase), ['deferred', 'received', 'error'])
+  assert.equal(events[2]!.reason, 'unsupported-wallet')
+  assert.match(events[2]!.error!, /Your USDC is safe in the wallet\. To add it, connect this same wallet/)
+  assert.equal(events[2]!.amountBaseUnits, '5000000')
+  assert.equal(dispatched.length, 0)
+
+  // The wallet's code is removed: the next sweep goes through.
+  chain.refusesPlainSignature = false
+  await watcher.sweepNow()
+  assert.equal(dispatched.length, 1)
+  assert.equal(events.at(-1)!.phase, 'credited')
+})
+
+test('deposit watcher keeps the arrival for a gateway console that was away past its hold', async (t) => {
+  const chain: FakeChain = {
+    walletBalance: 0n, depositsAvailable: 0n, depositsReserved: 0n, creditLimit: 100_000_000n, authorizationUsed: false,
+    refusesPlainSignature: true,
+  }
+  const { watcher, events, cleanup } = await makeWatcher(chain)
+  t.after(async () => { watcher.stop(); await cleanup() })
+
+  watcher.promote(20)
+  await waitFor(() => watcher.mode === 'background' && events.length === 1)
+  chain.walletBalance = 5_000_000n
+  watcher.applyBalance(5_000_000n)
+  await waitFor(() => events.at(-1)?.phase === 'error')
+
+  // The console closes its checkout on this event, so coming back must neither clear nor replace it.
+  const arrival = watcher.status().lastEvent
+  watcher.promote(60_000)
+  assert.equal(watcher.status().lastEvent, arrival)
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.equal(watcher.status().lastEvent, arrival)
+})
+
+test('deposit watcher signs nothing when a refusal is found while the sweep is prepared', async (t) => {
+  const chain: FakeChain = { walletBalance: 5_000_000n, depositsAvailable: 0n, depositsReserved: 0n, creditLimit: 100_000_000n, authorizationUsed: false }
+  // The opened flow's check is slow, the sweep's own gets no clear answer.
+  let answer!: (refuses: boolean) => void
+  const checks = [new Promise<boolean>((resolve) => { answer = resolve }), Promise.resolve(false)]
+  const { watcher, events, dispatched, cleanup } = await makeWatcher(chain, {
+    relayClient: {
+      ...makeRelayReader(chain),
+      refusesPlainSignature: async () => checks.shift() ?? true,
+      verifyUsdcDomain: async () => { answer(true); await new Promise((resolve) => setTimeout(resolve, 20)); return true },
+    },
+  })
+  t.after(async () => { watcher.stop(); await cleanup() })
+
+  watcher.promote()
+  await waitFor(() => events.some((e) => e.phase === 'credited' || e.reason === 'unsupported-wallet'))
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.equal(dispatched.length, 0)
+  assert.equal(events.at(-1)!.reason, 'unsupported-wallet')
+})
+
+test('deposit watcher tells a reopened deposit flow again, but not every heartbeat', async (t) => {
+  const chain: FakeChain = {
+    walletBalance: 0n, depositsAvailable: 0n, depositsReserved: 0n, creditLimit: 100_000_000n, authorizationUsed: false,
+    refusesPlainSignature: true,
+  }
+  const { watcher, events, cleanup } = await makeWatcher(chain, {
+    // A failed read that such a wallet does not need must not replace what it is told.
+    depositsClient: { ...makeDepositsReader(chain), getBuyerCreditLimit: async () => { throw new Error('timeout') } },
+  })
+  t.after(async () => { watcher.stop(); await cleanup() })
+
+  watcher.promote(60_000)
+  await waitFor(() => events.length === 1)
+  watcher.promote(60_000)
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.equal(events.length, 1)
+
+  watcher.promote()
+  await waitFor(() => events.length === 2)
+
+  // Reopened with USDC still in the wallet: a reminder, not another arrival (the desktop closes checkouts on those).
+  chain.walletBalance = 5_000_000n
+  watcher.applyBalance(5_000_000n)
+  await waitFor(() => events.length === 4)
+  watcher.promote()
+  await waitFor(() => events.length === 5)
+  assert.deepEqual(events.slice(3).map(({ phase, amountBaseUnits }) => [phase, amountBaseUnits]), [['error', '5000000'], ['deferred', '5000000']])
+
+  // The user adds part of it: what is left is reported at once, and the retry does not report it as an arrival.
+  chain.walletBalance = 2_000_000n
+  watcher.applyBalance(2_000_000n)
+  await watcher.sweepNow()
+  assert.deepEqual(events.slice(5).map(({ phase, amountBaseUnits }) => [phase, amountBaseUnits]), [['deferred', '2000000']])
+
+  // Reopened while a retry is running: still a reminder.
+  const retry = watcher.sweepNow()
+  watcher.promote()
+  await retry
+  await waitFor(() => events.length === 7)
+  assert.equal(events[6]!.phase, 'deferred')
+
+  chain.refusesPlainSignature = false
+  chain.walletBalance = 0n
+  watcher.applyBalance(0n)
+  watcher.promote()
+  // Said as an event of its own, so a desktop that shows the refusal drops it.
+  await waitFor(() => events.at(-1)!.reason === undefined)
+  assert.equal(events.at(-1)!.phase, 'deferred')
+  assert.equal(watcher.status().lastEvent, events.at(-1))
 })

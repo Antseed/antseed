@@ -36,6 +36,7 @@ interface RouteContext {
 // Use shared utilities from @antseed/node
 const formatUsdc6 = formatUsdc;
 const RPC_READ_ATTEMPTS = 2;
+const LOCAL_RPC_URL = /^http:\/\/(127\.0\.0\.1|localhost):[0-9]+\/?$/;
 
 // Retry helper for on-chain view calls. Base RPC occasionally returns an
 // unparseable response (ethers surfaces it as CALL_EXCEPTION with null
@@ -187,7 +188,8 @@ export function registerRoutes(fastify: FastifyInstance, ctx: RouteContext): voi
     return {
       chainId: ctx.chainConfig.chainId,
       evmChainId: ctx.chainConfig.evmChainId,
-      rpcUrl: ctx.cryptoConfig.rpcUrl,
+      // The page only uses a local chain's URL (see paymentWalletConfig in web/src/wagmi-config.ts).
+      rpcUrl: LOCAL_RPC_URL.test(ctx.cryptoConfig.rpcUrl) ? ctx.cryptoConfig.rpcUrl : '',
       depositsContractAddress: ctx.cryptoConfig.depositsContractAddress,
       channelsContractAddress: ctx.cryptoConfig.channelsContractAddress,
       usdcContractAddress: ctx.cryptoConfig.usdcContractAddress,

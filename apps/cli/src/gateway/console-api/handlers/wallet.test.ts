@@ -220,6 +220,8 @@ test('deposit watch mapping', () => {
   const active = { watcher: true, status: { mode: 'active', address: DEFAULT_WALLET.address, sweepInFlight: true, lastEvent: null } }
   assert.deepEqual(mapDepositWatch(active, DEFAULT_WALLET.address.toLowerCase()), { mode: 'active', status: 'sweeping', lastTxHash: null, event: null })
   const received = { watcher: true, status: { mode: 'active', address: DEFAULT_WALLET.address, sweepInFlight: false, lastEvent: { seq: 4, phase: 'received', amountBaseUnits: '25000000', at: 9 } } }
+  const unsupported = { ...received, status: { ...received.status, lastEvent: { phase: 'deferred', seq: 5, at: 9, reason: 'unsupported-wallet' } } }
+  assert.equal(mapDepositWatch(unsupported, DEFAULT_WALLET.address).event?.reason, 'unsupported-wallet')
   assert.deepEqual(mapDepositWatch(received, DEFAULT_WALLET.address).event, { seq: 4, phase: 'received', amount: '25.000000', txHash: null, error: null, at: 9 })
   assert.equal(mapDepositWatch(active, TEAM_WALLET.address).status, 'not-watched')
 })
