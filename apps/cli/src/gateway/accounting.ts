@@ -5,7 +5,6 @@ import { parseBaseUnits } from './money.js'
 import { isVideoReservationKey, videoReservationKey } from './video-jobs.js'
 export { videoJobKey } from './video-jobs.js'
 import type { ApiKeyRecord, BudgetScope, GatewayStore, MemberRecord, VideoCommitmentRecord, WorkspaceRecord } from './store.js'
-import type { RequestPayment } from './x402-requests.js'
 
 /**
  * The member and workspace a key's request is accounted to, when the caller
@@ -119,6 +118,9 @@ type BudgetCheck = {
   held: (withoutVideoCreates?: boolean) => HeldBreakdown
 }
 
+/** The payment for a request without an API key. The hold sees `owed` change. */
+type PaymentHold = { readonly tag: string; readonly payer: string; readonly owed: boolean }
+
 type Hold = {
   keyId: string
   memberId: string | null
@@ -133,7 +135,7 @@ type Hold = {
   /** A committed job's own poll or download, which may still deliver (and so charge) the job. */
   videoJob?: string
   /** What buys a request without an API key (see `unansweredBefore`). */
-  payment?: RequestPayment | null
+  payment?: PaymentHold | null
 }
 
 /** The price of an accepted video job, owed once its file is delivered. Stored, so it survives a restart. */
@@ -150,7 +152,7 @@ export interface AdmitOptions {
   /** A video job's own poll or download, admitted without that job's commitment. */
   videoJob?: string
   /** What buys a request without an API key: it is admitted before it is paid, and again once it is, in the room that it holds. */
-  payment?: RequestPayment | null
+  payment?: PaymentHold | null
   /** Only free sellers may serve it, so it needs no room. */
   free?: boolean
 }
@@ -458,7 +460,7 @@ export class GatewayAccounting {
 
 
   /** How many older requests of the same payer hold room without an answer: they are being paid for, or failed a moment ago. */
-  unansweredBefore({ tag, payer }: RequestPayment): number {
+  unansweredBefore({ tag, payer }: Pick<PaymentHold, 'tag' | 'payer'>): number {
     let count = 0
     for (const [other, { payment }] of this._holds) {
       if (other === tag) break
