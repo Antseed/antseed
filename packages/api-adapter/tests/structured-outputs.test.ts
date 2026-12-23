@@ -13,13 +13,13 @@ const closed = (properties: Fields, extra: Fields = {}) => ({ type: 'object', pr
 const text = { type: 'string' };
 const schema = closed({ city: text });
 
-/** The body a seller that speaks `to` receives for a client request in `from` carrying `fields`. */
-function translated(from: ServiceApiProtocol, to: ServiceApiProtocol, fields: Fields, omitOutputFormat?: boolean): Fields {
+/** The body a seller that speaks `to`, and announces structured output unless said otherwise, receives for a client request in `from` carrying `fields`. */
+function translated(from: ServiceApiProtocol, to: ServiceApiProtocol, fields: Fields, announced: { structuredOutput?: boolean } = { structuredOutput: true }): Fields {
   const prompt = from === RESPONSES ? { input: 'Where? Answer in JSON.' } : { messages: [{ role: 'user', content: 'Where? Answer in JSON.' }] };
   const result = transformRequest({
     requestId: 'req-structured-outputs', method: 'POST', path: '/', headers: { 'content-type': 'application/json' },
     body: encodeJson({ model: 'example-model', ...prompt, ...fields }),
-  }, { from, to, omitOutputFormat });
+  }, { from, to, ...announced });
   const body = result && parseJsonObject(result.request.body);
   assert(body, `Expected a request translated from ${from} to ${to}`);
   return body;
@@ -43,16 +43,23 @@ function tools(protocol: ServiceApiProtocol, own: unknown, extra: Fields = {}, c
 const JSON_MODE: Partial<Record<ServiceApiProtocol, Fields>> = { [CHAT]: { response_format: { type: 'json_object' } }, [RESPONSES]: { text: { format: { type: 'json_object' } } } };
 
 const nullable = (node: unknown) => ({ anyOf: [node, { type: 'null' }], description: 'If any' });
+/** Two fields with `count` enum values together, which is `count + 5` commas in all. */
+const enums = (count: number) => closed(Object.fromEntries([497, count - 497].map((size, field) => [`field${field}`, { ...text, enum: Array.from({ length: size }, (_, i) => `v${i}`) }])));
 const FITS = {
   'flat': schema,
   'nested': closed({ places: { type: 'array', items: closed({ tag: { type: ['string', 'null'], title: 'Tag' }, kind: { ...text, enum: ['a', 'b'] } }) }, home: nullable(schema) }),
   'empty properties': closed({}),
+  'almost 1,000 enum values in two fields': enums(994),
 };
 const UNFIT = {
   'open object': { type: 'object', properties: { city: text }, required: ['city'] },
   'map': closed({ tags: { type: 'object', additionalProperties: text } }),
   'object without properties': { type: 'object', additionalProperties: false },
   'nested object without properties': closed({ place: { type: 'object', additionalProperties: false } }),
+  'nested object without required': closed({ place: { type: 'object', properties: {}, additionalProperties: false } }),
+  'more enum values than that': enums(995),
+  '400 enum values of 40 characters': closed({ sku: { ...text, enum: Array.from({ length: 400 }, (_, i) => `${i}`.padStart(40, '0')) } }),
+  'empty list of types': closed({ city: { type: [] } }),
   'list of types beside an enum': closed({ tag: { type: ['string', 'null'], enum: ['a', null] } }),
   'optional property': closed({ city: text, zip: text }, { required: ['city'] }),
   'nested optional property': closed({ places: { type: 'array', items: closed({ zip: text }, { required: [] }) } }),
@@ -83,11 +90,18 @@ describe('JSON output format of a translated request', () => {
     expect(translated(CHAT, RESPONSES, format(CHAT, undefined, { description: 'A city' }))).toEqual(translated(CHAT, RESPONSES, {}));
   });
 
-  it.each(PAIRS)('is left out from %s to %s when asked, and nothing else is', (from, to) => {
-    const rest = tools(from, schema, { strict: true });
+  it.each(PAIRS)('is left out from %s to %s, as strict on tools is, unless the seller announces structured output', (from, to) => {
+    const strictTools = tools(from, schema, { strict: true });
     for (const own of [format(from, schema, { strict: true }), JSON_MODE[from] ?? {}]) {
-      expect(translated(from, to, { ...rest, ...own }, true)).toEqual(translated(from, to, rest));
+      for (const announced of [{ structuredOutput: false }, {}]) {
+        expect(translated(from, to, { ...strictTools, ...own }, announced)).toEqual(translated(from, to, tools(from, schema)));
+      }
     }
+  });
+
+  it.each([CHAT, RESPONSES] as const)('is left out for Messages when a %s client says it need not be enforced', (from) => {
+    expect(translated(from, MESSAGES, format(from, schema, { strict: false }))).toEqual(translated(from, MESSAGES, {}));
+    expect(translated(from, MESSAGES, format(from, schema))).toMatchObject(format(MESSAGES, schema));
   });
 
   it('is kept beside the effort of a Messages request', () => {
@@ -104,7 +118,7 @@ describe('strict tools of a translated request', () => {
   });
 
   it('get the closed schema strict mode requires when they have none', () => {
-    expect(translated(CHAT, RESPONSES, tools(CHAT, undefined, { strict: true })).tools).toEqual(tools(RESPONSES, closed({}, { required: undefined }), { strict: true }).tools);
+    expect(translated(CHAT, RESPONSES, tools(CHAT, undefined, { strict: true })).tools).toEqual(tools(RESPONSES, closed({}), { strict: true }).tools);
   });
 });
 
@@ -129,9 +143,28 @@ describe('a request main accepts is not refused for a schema the other API would
     }
   });
 
+  it('JSON mode when translation drops the only place that says JSON, which OpenAI requires', () => {
+    const toolResult = (output: unknown) => ({ input: [
+      { type: 'message', role: 'user', content: 'Where?' },
+      { type: 'function_call', call_id: 'call_1', name: 'rules', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_1', output },
+    ] });
+    const listed = toolResult([{ type: 'input_text', text: 'Return JSON.' }]);
+    expect(translated(RESPONSES, CHAT, { ...listed, ...JSON_MODE[RESPONSES] })).toEqual(translated(RESPONSES, CHAT, listed));
+    expect(translated(RESPONSES, CHAT, { ...toolResult('Return Json.'), ...JSON_MODE[RESPONSES] })).toMatchObject(JSON_MODE[CHAT]!);
+    expect(translated(RESPONSES, CHAT, { ...listed, ...format(RESPONSES, schema) })).toMatchObject(format(CHAT, schema));
+
+    const messages = [{ role: 'user', content: 'Where?' }, { role: 'function', name: 'rules', content: 'Return JSON.' }];
+    expect(translated(CHAT, RESPONSES, { messages, ...JSON_MODE[CHAT] })).toEqual(translated(CHAT, RESPONSES, { messages }));
+    expect(translated(CHAT, RESPONSES, { messages, ...format(CHAT, schema) })).toMatchObject(format(RESPONSES, schema));
+  });
+
   it('more strict tools or unions than Messages takes, or a prefilled answer', () => {
     const strictTools = (own: unknown, count: number) => (translated(CHAT, MESSAGES, tools(CHAT, own, { strict: true }, count)).tools as Fields[]).filter((tool) => tool.strict).length;
     expect([strictTools(schema, 20), strictTools(schema, 21)]).toEqual([20, 0]);
+    // The output format is not one of the 20.
+    const full = { ...tools(CHAT, schema, { strict: true }, 20), ...format(CHAT, schema) };
+    expect(translated(CHAT, MESSAGES, full)).toMatchObject({ ...format(MESSAGES, schema), ...tools(MESSAGES, schema, { strict: true }, 20) });
     expect([strictTools(FITS.nested, 8), strictTools(FITS.nested, 9)]).toEqual([8, 0]);
     const messages = [{ role: 'user', content: 'Where? Answer in JSON.' }, { role: 'assistant', content: '{' }];
     expect(translated(CHAT, MESSAGES, { messages, ...format(CHAT, schema) })).toEqual(translated(CHAT, MESSAGES, { messages }));

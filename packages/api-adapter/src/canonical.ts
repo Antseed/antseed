@@ -215,18 +215,19 @@ function fitsStrict(schema: unknown): boolean {
     // Messages takes only annotations beside `anyOf`.
     if (anyOf !== undefined) return type === undefined && Object.keys(rest).length === 0 && Array.isArray(anyOf) && anyOf.length > 0 && anyOf.every((option) => fits(option, depth + 1));
     const types = [type].flat();
-    if (!types.every((name) => STRICT_TYPES.has(name))) return false;
+    if (types.length === 0 || !types.every((name) => STRICT_TYPES.has(name))) return false;
     // Anthropic asks for `anyOf` in place of a list of types beside `enum`.
     if (rest.enum !== undefined && !(Array.isArray(rest.enum) && !Array.isArray(type) && rest.enum.every((value) => value === null || typeof value !== 'object'))) return false;
     if (types.includes('array') && !fits(rest.items, depth + 1)) return false;
     if (!types.includes('object')) return true;
-    if (!rest.properties || typeof rest.properties !== 'object' || Array.isArray(rest.properties)) return false;
-    const properties = Object.entries(rest.properties);
-    const required = Array.isArray(rest.required) ? rest.required : [];
-    return rest.additionalProperties === false && required.length === properties.length
-      && properties.every(([name, property]) => required.includes(name) && fits(property, depth + 1));
+    const { properties, required } = rest;
+    if (!properties || typeof properties !== 'object' || Array.isArray(properties) || !Array.isArray(required)) return false;
+    return rest.additionalProperties === false && required.length === Object.keys(properties).length
+      && Object.entries(properties).every(([name, property]) => required.includes(name) && fits(property, depth + 1));
   };
-  return (schema as Record<string, unknown> | undefined)?.type === 'object' && fits(schema, 1);
+  // OpenAI takes at most 1,000 enum values in all (each brings a comma), and 15,000 characters in an enum of over 250.
+  const json = JSON.stringify(schema);
+  return (schema as Record<string, unknown> | undefined)?.type === 'object' && json.length <= 15_000 && json.split(',').length <= 1000 && fits(schema, 1);
 }
 
 export type CanonicalOutputItem =
@@ -258,7 +259,7 @@ function chatFunctionCallId(id: string): string {
 function toolParameters(parameters: unknown, strict: unknown): Record<string, unknown> {
   return parameters && typeof parameters === 'object' && !Array.isArray(parameters)
     ? parameters as Record<string, unknown>
-    : { type: 'object', properties: {}, ...(strict === true && { additionalProperties: false }) };
+    : { type: 'object', properties: {}, ...(strict === true && { required: [], additionalProperties: false }) };
 }
 
 export function renderCanonicalRequestToOpenAIChatBody(
@@ -384,7 +385,8 @@ export function renderCanonicalRequestToOpenAIChatBody(
   }
   const toolChoice = renderCanonicalToolChoiceToOpenAIChat(request.toolChoice);
   assignToolsAndToolChoice(body, tools, toolChoice, request.parallelToolCalls);
-  if (request.responseFormat) body.response_format = request.responseFormat;
+  // OpenAI refuses JSON mode when no message says JSON, and the one that did may not survive translation.
+  if (request.responseFormat && (request.responseFormat.json_schema || /json/i.test(JSON.stringify(messages)))) body.response_format = request.responseFormat;
   if (request.metadata) body.metadata = request.metadata;
   if (request.user) body.user = request.user;
   // Routes the request to the cache that holds this conversation's prefix.
@@ -455,7 +457,7 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
   const tools = renderCanonicalToolsToOpenAIResponses(request.tools);
   const toolChoice = renderCanonicalToolChoiceToOpenAIResponses(request.toolChoice);
   assignToolsAndToolChoice(body, tools, toolChoice, request.parallelToolCalls);
-  if (request.responseFormat) body.text = { format: { type: request.responseFormat.type, ...(request.responseFormat.json_schema as object | undefined) } };
+  if (request.responseFormat && (request.responseFormat.json_schema || /json/i.test(JSON.stringify(input)))) body.text = { format: { type: request.responseFormat.type, ...(request.responseFormat.json_schema as object | undefined) } };
   if (options.includeMetadata !== false && request.metadata) body.metadata = request.metadata;
   if (options.includeUser !== false && request.user) body.user = request.user;
   if (request.promptCacheKey) body.prompt_cache_key = request.promptCacheKey;
@@ -738,10 +740,12 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
     ? request.maxOutputTokens
     : DEFAULT_ANTHROPIC_MAX_TOKENS;
   if (request.reasoningEffort !== undefined) Object.assign(body, anthropicReasoningEffortFields(request.reasoningEffort));
-  const schema = (request.responseFormat?.json_schema as Record<string, unknown> | undefined)?.schema;
+  const format = request.responseFormat?.json_schema as Record<string, unknown> | undefined;
+  // Messages always enforces its format, which a client that says `strict: false` did not ask for.
+  const schema = format?.strict === false ? undefined : format?.schema;
   const strictSchemas = [schema, ...(request.tools ?? []).filter((tool) => tool.strict).map((tool) => tool.parameters)].filter(fitsStrict);
-  // Messages refuses a request with more than 20 strict tools, or 16 unions in all its strict schemas.
-  const enforce = strictSchemas.length <= 20 && (JSON.stringify(strictSchemas).match(/"anyOf":|"type":\[/g) ?? []).length <= 16;
+  // Messages refuses a request with more than 20 strict tools (its output format is not one), or 16 unions in all its strict schemas.
+  const enforce = strictSchemas.length <= (fitsStrict(schema) ? 21 : 20) && (JSON.stringify(strictSchemas).match(/"anyOf":|"type":\[/g) ?? []).length <= 16;
   // It has no JSON mode without a schema, and takes no output format after a prefilled answer.
   if (enforce && fitsStrict(schema) && messages.at(-1)?.role !== 'assistant') {
     body.output_config = { ...(body.output_config as object | undefined), format: { type: 'json_schema', schema } };

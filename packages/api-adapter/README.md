@@ -168,12 +168,12 @@ selectTargetProtocolForRequest(requestProtocol, supportedProtocols): TargetProto
 ### Requests
 
 ```ts
-transformRequest(request, { from, to, streamRequested, chatCacheControl, omitOutputFormat }): ServiceApiRequestTransformResult | null
+transformRequest(request, { from, to, streamRequested, chatCacheControl, structuredOutput }): ServiceApiRequestTransformResult | null
 ```
 
 `from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`.
 
-JSON output formats, `strict` tools and the choice of one tool call at a time are kept where the target can take them. Between Messages and the OpenAI protocols a schema is enforced only when both sides can: every object closed, every property required, and only basic keywords. Otherwise the tool is sent without `strict`, a Messages format is sent to OpenAI as not strict, and an OpenAI format (`json_object` too) is left out for Messages. Set `omitOutputFormat` for a target that takes no output format at all: it is then always left out.
+The choice of one tool call at a time is always kept. A JSON output format and `strict` on tools are kept only with `structuredOutput: true`, for a target known to take them: a model without structured outputs refuses both. Between Messages and the OpenAI protocols the schema must also be one both sides enforce: every object closed, with all its properties in `required` (`[]` for none), only basic keywords, and at most 15,000 characters and about 1,000 enum values in all. Otherwise the tool is sent without `strict`, a Messages format is sent to OpenAI as not strict, and an OpenAI format (`json_object` too, or one with `strict: false`) is left out for Messages. `json_object` is also left out when no translated message contains the word JSON, which OpenAI requires.
 
 `chatCacheControl` is off by default. When set to `true` for an `openai-chat-completions` target, it keeps the Anthropic-style `cache_control: { type: 'ephemeral' }` breakpoints the client declared (including request-level `cache_control` and validated `ttl` of `'5m'` or `'1h'`; any other `ttl` value is omitted) on the exact system blocks, message content parts, tool results, and tool definitions without synthesizing new ones. A marked tool call with no text beside it is not carried (Chat Completions has no place for it). Strict OpenAI-compatible upstreams may reject `cache_control` or content-part arrays on text-only `system`, `assistant`, or `tool` messages, and the adapter does not retry without them.
 

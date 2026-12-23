@@ -48,8 +48,11 @@ export interface ServiceApiRequestTransformOptions {
    * retry without them.
    */
   chatCacheControl?: boolean;
-  /** Leaves the client's JSON output format out, for a target known not to take one. */
-  omitOutputFormat?: boolean;
+  /**
+   * Whether the target is known to take structured output. Unless `true`, the client's JSON output format and
+   * `strict` on its tools are left out: a model without structured outputs refuses both.
+   */
+  structuredOutput?: boolean;
 }
 
 const CLIENT_STREAM_REQUESTED_HEADER = 'x-antseed-client-stream-requested';
@@ -122,7 +125,10 @@ export function transformRequest(
 
   const render = REQUEST_RENDERERS[options.to];
   if (!render) return null;
-  if (options.omitOutputFormat) delete normalized.responseFormat;
+  if (options.structuredOutput !== true) {
+    delete normalized.responseFormat;
+    for (const tool of normalized.tools ?? []) delete tool.strict;
+  }
   const requestForRender = streamRequested === normalized.stream
     ? normalized
     : { ...normalized, stream: streamRequested };
