@@ -562,7 +562,7 @@ export class GatewayServer {
         this._sendFreeOnlyUpgradeRequired(res)
         return
       }
-      const tag = sale?.tag ?? admission.tag
+      const { tag } = admission
       if (sales && sale && !sale.reserved) {
         await sales.reserve(res, sale, key, policy.policy, this._options)
         return
@@ -744,8 +744,8 @@ export class GatewayServer {
   }
 
   /** The request's tag; a request needing budget admission runs preflight and checks its caps first (402 answered here when one is spent). */
-  private async _admit(res: http.ServerResponse, needsBudgetAdmission: boolean, key: ApiKeyRecord, context: KeyContext, video: AdmitOptions): Promise<{ tag: string; remainingUsdc: number | null } | null> {
-    if (!needsBudgetAdmission) return { tag: newRequestTag(), remainingUsdc: null }
+  private async _admit(res: http.ServerResponse, needsBudgetAdmission: boolean, key: ApiKeyRecord, context: KeyContext, options: AdmitOptions): Promise<{ tag: string; remainingUsdc: number | null } | null> {
+    if (!needsBudgetAdmission) return { tag: options.saleTag ?? newRequestTag(), remainingUsdc: null }
     const capped = this._options.accounting.hasBudgets(key, context)
     // Caps are only as good as the spend that reaches the ledger, so a key
     // with caps fails closed while its buyer is not reporting spend.
@@ -757,12 +757,12 @@ export class GatewayServer {
         return null
       }
       // Read from the buyer now, not from the last poll: a buyer just replaced by an older one must not start the job.
-      if (video.videoCreate && !await this._buyerSupports(VIDEO_BUDGET_CAPABILITY)) {
+      if (options.videoCreate && !await this._buyerSupports(VIDEO_BUDGET_CAPABILITY)) {
         sendError(res, 503, 'api_error', 'buyer_upgrade_required', 'Videos cannot be started on a key with spend limits until the Antseed buyer is updated: this buyer cannot check a video\'s price against the limit before it starts.')
         return null
       }
     }
-    const admission = this._options.accounting.admit(key, context, video)
+    const admission = this._options.accounting.admit(key, context, options)
     if (admission.ok) return { tag: admission.tag, remainingUsdc: admission.remainingUsdc }
     if (admission.breach === null) {
       if (admission.reason === 'video_pricing') {
