@@ -41,7 +41,7 @@ const NRAS_JWKS_ENV = 'ANTSEED_VERIFIER_NRAS_JWKS_URL'
 export interface GpuVerification {
   ok: boolean
   detail: string
-  /** Set on network or service errors (NRAS unreachable). These are retryable, not a real verdict. */
+  /** Set when nothing was judged: a network or service error (NRAS unreachable), or a mode that can't check. Not a real verdict. */
   transient?: boolean
 }
 
@@ -116,20 +116,22 @@ export const nrasGpuVerify: GpuVerifyFn = makeNrasGpuVerify()
 
 /**
  * Offline GPU verifier — reserved for the nvtrust-style local path (report + device cert chain
- * + RIM, no external service). Not implemented: it returns a clear, non-transient error so an
- * operator who sets ANTSEED_VERIFIER_GPU_MODE=local gets an explicit "not implemented", not silence.
+ * + RIM, no external service). Not implemented: it returns a clear error so an operator who sets
+ * ANTSEED_VERIFIER_GPU_MODE=local gets an explicit "not implemented", not silence. Marked transient:
+ * the buyer's own setting says nothing about the seller's GPUs.
  */
 export const localGpuVerify: GpuVerifyFn = async () => ({
   ok: false,
+  transient: true,
   detail: 'offline GPU verification not yet implemented (ANTSEED_VERIFIER_GPU_MODE=local)',
 })
 
-/** Dispatch on ANTSEED_VERIFIER_GPU_MODE: 'nras' or 'local'. An unknown mode fails closed. */
+/** Dispatch on ANTSEED_VERIFIER_GPU_MODE: 'nras' or 'local'. An unknown mode fails closed, without a verdict on the GPUs. */
 export const defaultGpuVerify: GpuVerifyFn = (evidence, nonce) => {
   const mode = (process.env[GPU_MODE_ENV]?.trim() || 'nras').toLowerCase()
   if (mode === 'local') return localGpuVerify(evidence, nonce)
   if (mode === 'nras') return nrasGpuVerify(evidence, nonce)
-  return Promise.resolve({ ok: false, detail: `unknown ${GPU_MODE_ENV} "${mode}" (expected "nras" or "local")` })
+  return Promise.resolve({ ok: false, transient: true, detail: `unknown ${GPU_MODE_ENV} "${mode}" (expected "nras" or "local")` })
 }
 
 /** Config-key convention for this cap's collector settings (mirrors tee-tdx's tdxConfigKey). */

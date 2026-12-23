@@ -111,6 +111,29 @@ describe('gpu mode dispatch', () => {
   })
 })
 
+describe('a GPU mode that cannot check anything', () => {
+  afterEach(() => vi.unstubAllEnvs())
+
+  it("casts no lower vote: the buyer's own setting says nothing about the seller, and the error names it", async () => {
+    for (const [mode, error] of [
+      ['local', 'offline GPU verification not yet implemented (ANTSEED_VERIFIER_GPU_MODE=local)'],
+      ['nrsa', 'unknown ANTSEED_VERIFIER_GPU_MODE "nrsa" (expected "nras" or "local")'],
+    ] as const) {
+      vi.stubEnv('ANTSEED_VERIFIER_GPU_MODE', mode)
+      const gpu = await makeGpuNvidiaCap().verify({ nonce: NONCE, peerId: 'a'.repeat(40), evidence: EVIDENCE }) as ClaimResult
+      expect(gpu.ok).toBe(false)
+      const verdict = teeLevelFromVerify({ ok: true, claims: [
+        { claim: claimId(NODE_TEE_CAP_ID), ok: true, detail: `Antseed TEE seller image (sha256:${'ab'.repeat(32)})` },
+        { claim: claimId(SELLER_BOUND_CAP_ID), ok: true },
+        { claim: claimId(PROVIDER_TEE_CAP_ID), ok: true, detail: 'genuine Intel TDX quote; bound to this round (antseed-rd-v1)' },
+        gpu,
+      ] })
+      expect(verdict, mode).toMatchObject({ level: TEE_LEVEL.NONE, inconclusive: true })
+      expect(verdict.reason).toContain(error)
+    }
+  })
+})
+
 describe('collect (evidence off the provider route)', () => {
   afterEach(() => vi.unstubAllGlobals())
 
@@ -190,11 +213,14 @@ describe('makeNrasGpuVerify (injected submit + getKey)', () => {
 
   it('an NRAS answer that cannot be read is transient, never a judged GPU failure', async () => {
     const evidence = new TextEncoder().encode(JSON.stringify({ arch: 'HOPPER', evidence_list: [{ evidence: 'e', certificate: 'c' }] }))
-    for (const answer of [{ message: 'maintenance' }, null, 42]) {
+    for (const [answer, why] of [
+      [{ message: 'maintenance' }, 'unrecognized NRAS response shape'], [null, 'unrecognized NRAS response shape'], [42, 'unrecognized NRAS response shape'],
+      [[], 'NRAS response contained no EAR token'], [[{}], 'NRAS response contained no EAR token'],
+    ] as const) {
       const cap = makeGpuNvidiaCap(makeNrasGpuVerify({ submit: async () => answer, getKey }))
       const gpu = await cap.verify({ nonce: NONCE, peerId: 'a'.repeat(40), evidence }) as ClaimResult
       expect(gpu).toMatchObject({ claim: CLAIM, ok: false })
-      expect(gpu.detail).toMatch(/^\[transient\] NRAS answer could not be read: unrecognized NRAS response shape/)
+      expect(gpu.detail).toContain(`[transient] NRAS answer could not be read: ${why}`)
       expect(teeLevelFromVerify({ ok: true, claims: [
         { claim: claimId(NODE_TEE_CAP_ID), ok: true, detail: `Antseed TEE seller image (sha256:${'ab'.repeat(32)})` },
         { claim: claimId(SELLER_BOUND_CAP_ID), ok: true },

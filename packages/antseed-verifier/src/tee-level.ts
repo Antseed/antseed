@@ -81,8 +81,9 @@ const INCONCLUSIVE_DETAILS: readonly RegExp[] = [
 ]
 
 /**
- * GPU-claim details of a check that reached no verdict: the cap's `[transient]` mark (NVIDIA's service failed), or
- * NVIDIA's signing keys out of reach. `invalid GPU evidence` quotes the seller's bytes, so it never counts.
+ * GPU-claim details of a check that reached no verdict: the cap's `[transient]` mark (NVIDIA's service failed, or the
+ * buyer's GPU mode can't check), or NVIDIA's signing keys out of reach. `invalid GPU evidence` quotes the seller's bytes,
+ * so it never counts.
  */
 const INCONCLUSIVE_GPU_DETAILS: readonly RegExp[] = [
   /^\[transient\] /,
