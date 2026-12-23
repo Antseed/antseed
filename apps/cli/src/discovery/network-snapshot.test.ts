@@ -4,24 +4,25 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { AntseedNode, DHTNode, identityFromPrivateKeyHex, toPeerId } from '@antseed/node'
+import { AntseedNode, DHTNode, METADATA_VERSION, identityFromPrivateKeyHex, toPeerId } from '@antseed/node'
 import { configFromObject } from '../config/loader.js'
 import { BUYER_SNAPSHOT_MAX_AGE_MS, discoverNetwork, loadBuyerSnapshot } from './network-snapshot.js'
 
-function buyerState(dirs: string[], lastSeen: number): string {
+function buyerState(dirs: string[], lastSeen: number, metadataVersion?: number): string {
   const dir = mkdtempSync(join(tmpdir(), 'buyer-snapshot-'))
   dirs.push(dir)
-  const peer = { peerId: 'd'.repeat(40), providers: ['alpha'], capabilities: ['transport.webrtc.v1'], lastSeen }
+  const peer = { peerId: 'd'.repeat(40), providers: ['alpha'], capabilities: ['transport.webrtc.v1'], lastSeen, metadataVersion }
   writeFileSync(join(dir, 'buyer.state.json'), JSON.stringify({ state: 'connected', pid: process.pid, discoveredPeers: [peer] }))
   return dir
 }
 
-test('a buyer daemon\'s peer list is used only while its peers are recent', async () => {
+test('a buyer daemon\'s peer list is used only while its peers are recent, and not from a release that can\'t read long-context prices', async () => {
   const dirs: string[] = []
   try {
-    assert.equal((await loadBuyerSnapshot(buyerState(dirs, Date.now())))?.peers.length, 1)
+    assert.equal((await loadBuyerSnapshot(buyerState(dirs, Date.now(), METADATA_VERSION)))?.peers.length, 1)
+    assert.equal(await loadBuyerSnapshot(buyerState(dirs, Date.now())), null)
     // A recycled PID or an idle daemon's old file never serves an old network.
-    assert.equal(await loadBuyerSnapshot(buyerState(dirs, Date.now() - BUYER_SNAPSHOT_MAX_AGE_MS - 1_000)), null)
+    assert.equal(await loadBuyerSnapshot(buyerState(dirs, Date.now() - BUYER_SNAPSHOT_MAX_AGE_MS - 1_000, METADATA_VERSION)), null)
   } finally {
     await Promise.all(dirs.map((dir) => rm(dir, { recursive: true, force: true })))
   }

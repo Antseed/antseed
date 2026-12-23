@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { computeCostUsdc } from './pricing.js';
+import { computeCostUsdc, computeUsageCostUsdc } from './pricing.js';
 import { parseResponseUsage } from './response-usage.js';
 
 const encoder = new TextEncoder();
@@ -55,5 +55,38 @@ describe('parseResponseUsage on a stream that reports usage more than once', () 
   it('bills an estimate marked as one when the stream reports nothing else', () => {
     const body = stream(chunk({ prompt_tokens: 2_000, completion_tokens: 9, total_tokens: 2_009, estimated: true }, 'Blue.'));
     expect(parseResponseUsage(body)).toEqual({ inputTokens: 2_000, freshInputTokens: 2_000, cachedInputTokens: 0, outputTokens: 9 });
+  });
+});
+
+describe('parseResponseUsage and cache writes', () => {
+  const encode = (events: unknown[]) => new TextEncoder().encode(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''));
+  const start = { type: 'message_start', message: { usage: { input_tokens: 100, cache_read_input_tokens: 50, cache_creation_input_tokens: 30, output_tokens: 1 } } };
+
+  it('reads a streamed cache write as part of the fresh input', () => {
+    expect(parseResponseUsage(encode([start, { type: 'message_delta', usage: { output_tokens: 10 } }])))
+      .toEqual({ inputTokens: 180, freshInputTokens: 130, cachedInputTokens: 50, cacheWriteInputTokens: 30, outputTokens: 10 });
+  });
+
+  it('bills a flat price the same whether or not a write count comes along, buffered and streamed', () => {
+    const usage = { input_tokens: 100, cache_read_input_tokens: 50, output_tokens: 0, input_tokens_details: { cache_write_tokens: 30 } };
+    for (const body of [new TextEncoder().encode(JSON.stringify({ usage })), encode([{ type: 'response.completed', response: { usage } }])]) {
+      const read = parseResponseUsage(body);
+      expect(read).toEqual({ inputTokens: 150, freshInputTokens: 100, cachedInputTokens: 50, cacheWriteInputTokens: 30, outputTokens: 0 });
+      expect(computeUsageCostUsdc(read, { inputUsdPerMillion: 1, outputUsdPerMillion: 0 })).toBe(150n);
+    }
+  });
+
+  it('keeps a write count that a later report of the same input leaves out, but not one it reports as 0 or for other input', () => {
+    const first = chunk({ prompt_tokens: 100, completion_tokens: 1, prompt_tokens_details: { cached_tokens: 10, cache_write_tokens: 30 } }, 'Blue');
+    const writesAfter = (details: Record<string, unknown>) => parseResponseUsage(stream(first, chunk({ prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: details }))).cacheWriteInputTokens;
+    expect(writesAfter({ cached_tokens: 10 })).toBe(30);
+    expect(writesAfter({ cached_tokens: 10, cache_write_tokens: 0 })).toBeFalsy();
+    expect(writesAfter({ cached_tokens: 20 })).toBeUndefined();
+  });
+
+  it('takes it from the report the input comes from', () => {
+    const larger = { type: 'message_delta', usage: { input_tokens: 10, cache_read_input_tokens: 200, output_tokens: 10 } };
+    expect(parseResponseUsage(encode([start, larger])))
+      .toEqual({ inputTokens: 210, freshInputTokens: 10, cachedInputTokens: 200, outputTokens: 10 });
   });
 });

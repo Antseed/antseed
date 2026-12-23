@@ -19,6 +19,7 @@ import {
   type KbfReferenceV1,
 } from '@antseed/fingerprints'
 import {
+  METADATA_VERSION,
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
   createResponseAuthPayload,
   encodeHttpRequest,
@@ -28,6 +29,8 @@ import {
   type PeerInfo,
   type StoredResponseAuth,
 } from '@antseed/node'
+import { requestPricer } from '../proxy/offer-pricing.js'
+import { resolvePeerRoutePlan } from '../proxy/routing.js'
 import { ConcurrencyLimiter } from './audit-concurrency.js'
 import { writeJsonAtomic } from './atomic-files.js'
 import { kbfAuditBatches } from './kbf-batching.js'
@@ -677,6 +680,43 @@ test('target eligibility skips sellers priced above the model reference price', 
   assert.equal(classifyVerificationTarget(pricedAt(16.99, 84.99), 'gpt-5.6-sol', targetPolicy).eligible, false)
 })
 
+test('a seller with a long-context or cache-write offer is audited only if every offer an audit request can reach fits the cap', () => {
+  const service = 'gpt-5.6-sol'
+  const flat = { inputUsdPerMillion: 3, outputUsdPerMillion: 20 }
+  const tiered = (input: number) => ({ inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: input, outputUsdPerMillion: 1 }] })
+  const seller = (...offers: Array<[name: string, price: object]>) => {
+    const providers = offers.map((_, index) => `provider-${index}`)
+    return peer({
+      providers,
+      providerPricing: Object.fromEntries(offers.map(([name, price], index) => [providers[index]!, { defaults: flat, services: { [name]: price } }])) as PeerInfo['providerPricing'],
+      providerServiceApiProtocols: Object.fromEntries(offers.map(([name], index) => [providers[index]!, { services: { [name]: ['openai-chat-completions' as const] } }])),
+    })
+  }
+  const judged = (...offers: Array<[string, object]>) => {
+    const target = classifyVerificationTarget(seller(...offers), service, targetPolicy)
+    return target.eligible || target.code
+  }
+  // The proxy sends a long request to the tiered offer: $9 + $1 is less than $3 + $20, but $9 is over the $5 input cap.
+  const dear: [string, object] = [service, tiered(9)]
+  const long = new TextEncoder().encode(JSON.stringify({ model: service, messages: [{ role: 'user', content: 'Hello there. '.repeat(2_000) }] }))
+  const pricesOf = requestPricer({ body: long, headers: { 'content-type': 'application/json' } })
+  assert.equal(resolvePeerRoutePlan(seller([service, flat], dear), 'openai-chat-completions', service, null, { serviceFilterMode: 'lenient', pricesOf })?.provider, 'provider-1')
+  assert.equal(judged([service, flat], dear), 'price_above_reference')
+  assert.equal(judged(dear, [service, flat]), 'price_above_reference')
+  assert.equal(judged([service, flat], ['GPT-5-6-SOL', tiered(9)]), 'price_above_reference')
+  assert.equal(judged([service, flat], [service, { ...flat, cacheWriteUsdPerMillion: 11 }]), 'price_above_reference')
+  assert.equal(judged([service, flat], [service, tiered(5)]), true)
+  // A tier within the cap can still send a long request to a flat offer over it: $9 + $1 is less than $3 + $20.
+  const within: [string, object] = [service, { inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 1_000, ...flat }] }]
+  const dearFlat: [string, object] = [service, { inputUsdPerMillion: 9, outputUsdPerMillion: 1 }]
+  assert.equal(resolvePeerRoutePlan(seller(within, dearFlat), 'openai-chat-completions', service, null, { serviceFilterMode: 'lenient', pricesOf })?.provider, 'provider-1')
+  assert.equal(judged(within, dearFlat), 'price_above_reference')
+  assert.equal(judged(dearFlat, within), 'price_above_reference')
+  // Another model's price does not count, and a seller with only flat offers is judged by the first, as before.
+  assert.equal(judged([service, flat], ['other-model', tiered(9)]), true)
+  assert.equal(judged([service, flat], dearFlat), true)
+})
+
 test('target eligibility refuses cached input priced above input, as the buyer router does', () => {
   // The buyer would refuse this offer, so auditing it could only end UNDETERMINED.
   assert.deepEqual(classifyVerificationTarget(pricedAt(4, 30, 4.5), 'gpt-5.6-sol', targetPolicy), {
@@ -839,7 +879,7 @@ test('buyer proxy snapshot requires a connected live daemon and parses peers', a
       state: 'connected',
       pid: process.pid,
       port: 8377,
-      discoveredPeers: [peer()],
+      discoveredPeers: [{ ...peer(), metadataVersion: METADATA_VERSION }],
     }))
     const snapshot = await loadBuyerProxySnapshot(directory)
     assert.equal(snapshot.baseUrl, 'http://127.0.0.1:8377')
@@ -850,7 +890,7 @@ test('buyer proxy snapshot requires a connected live daemon and parses peers', a
       state: 'connected',
       pid: process.pid,
       port: 8377,
-      discoveredPeers: [peer()],
+      discoveredPeers: [{ ...peer(), metadataVersion: METADATA_VERSION }],
       settings: {
         minPeerReputation: 5,
         maxPricing: { inputUsdPerMillion: 10, outputUsdPerMillion: 50 },
@@ -861,6 +901,9 @@ test('buyer proxy snapshot requires a connected live daemon and parses peers', a
       maxPricing: { inputUsdPerMillion: 10, outputUsdPerMillion: 50 },
       maxReserveAmountUsdc: null,
     })
+    // A buyer of an older release: its list may lack prices, and the audit can't discover by itself.
+    await writeFile(join(directory, 'buyer.state.json'), JSON.stringify({ state: 'connected', pid: process.pid, port: 8377, discoveredPeers: [peer()] }))
+    await assert.rejects(loadBuyerProxySnapshot(directory), /older version.*restart/)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }

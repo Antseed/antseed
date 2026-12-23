@@ -6,8 +6,26 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Sellers can price cache writes and long requests. A service's own `pricing` takes `cacheWriteUsdPerMillion`, the price of input written to the upstream's prompt cache, and up to 4 `contextTiers`, whose prices apply to every token of a request with more input than `aboveInputTokens`. Provider defaults and colony pools can't have them. The prices of such a service are announced and billed at the precision the signed metadata carries (float32); flat prices don't change. See [Cache-write and long-context prices](https://antseed.com/docs/provide/config/#cache-write-and-long-context-prices).
+- Discovery metadata version 21 carries these prices. Buyers on older releases and browser buyers (the web SDK, which can't price them yet) don't see such a service, and a seller answers one that asks for it by name with `pricing_upgrade_required`, before any work or payment. A seller with too many such prices to announce warns in its log and answers every buyer that way.
+
+### Changed
+
+- Buyer proxy: `buyer.maxPricing` is also enforced by the proxy itself, for every price a service can charge: its long-context tiers count, and its cache-write price may be up to twice the input cap. If such a service names no cached-input price, the cached-input cap judges its input price, which is what cache hits cost. An installed router plugin that knows only the base prices can't let a dearer seller through.
+- Buyer: a request pinned to a seller that names a provider without the model, while another provider of that seller has it, is refused before it is sent, with an error that names both. Before, the seller served it through another provider, whose price could differ from the one the buyer checked. Leave out the `x-antseed-provider` header to let the buyer pick the provider.
+- Buyer proxy: the first start after this update doesn't use the seller list an older version saved, which lacks services with the new prices. It discovers sellers first, so the first requests can take a few seconds longer. `antseed verifier run` asks you to restart a buyer that still runs an older version.
+
 ### Fixed
 
+- Buyer proxy: responses show the price and cost of a seller whose provider name isn't all lowercase.
+- Routing: a seller without a cached-input price is marked down only when another seller this request may go to has one, not because of one that a price cap, the block list, a gateway policy, a strict model route or the routing service refuses.
+- Local router plugin: sellers are scored at the context tier a request reaches, and by a cache-write price above the input price. An image counts as an image, not by the size of its base64 or of its link.
+- Buyer proxy: when one seller offers a model at several prices, an offer over the price caps, or over a routing service's price limit, no longer hides one within them, and a routing service's pick is sent under exactly the provider and name it picked.
+- Buyer proxy: an answer translated to another API, and an Anthropic stream rebuilt from a whole answer, keep their cache-read and cache-write token counts, also when a stream reports them in parts.
+- Buyer: a seller's bill is checked at the price the request was sent for, also when its payment channel was replaced before a retry or its answer took over five minutes. Before, the buyer could check it at the seller's default price and refuse to pay.
+- Buyer: what a cancelled request may still be billed counts an image as an image, not by the size of its base64 or of its link.
 - Gateway console sign-up: a sign-up started from an invite link can only finish with that invite. Once the link is used, replaced or cancelled, a sign-up already under way from it is refused and adds no sign-in method. Single sign-on uses up its sign-up ticket in the same step that activates the member. A member an admin enabled before upgrading to CLI 0.1.287 now counts as joined (a new migration), so they can be enabled again instead of being treated as an invitee.
 - Desktop: a Telegram reply whose code block runs past one message keeps its formatting. The rest of the block was sent as plain text without its first line's indentation, and the text after it as code; each message now shows its part of the block as code. A split also no longer cuts an emoji in half.
 - Gateway (CLI): the console chat's command tool no longer garbles accented, Cyrillic, Chinese, Japanese or emoji text in a command's output when a character falls between two reads or at the output limit.

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 
 import type { Identity } from '../p2p/identity.js';
-import type { ProviderTokenPricingUsdPerMillion } from '../interfaces/seller-provider.js';
+import type { ServiceTokenPricing } from '../discovery/peer-metadata.js';
 import type { SerializedHttpRequest } from '../types/http.js';
 import type { MeteringEvent, SessionMetrics, TokenCount } from '../types/metering.js';
 import type { MeteringStorage } from './storage.js';
@@ -150,7 +150,7 @@ export class SellerSessionTracker {
   async recordMetering(input: {
     buyerPeerId: string;
     providerName: string;
-    pricing: ProviderTokenPricingUsdPerMillion;
+    pricing: ServiceTokenPricing;
     request: SerializedHttpRequest;
     statusCode: number;
     latencyMs: number;
@@ -158,7 +158,7 @@ export class SellerSessionTracker {
     outputBytes: number;
     responseBody: Uint8Array;
     /** Pre-computed usage from parseResponseUsage — avoids re-parsing the same body. */
-    providerUsage?: { inputTokens: number; outputTokens: number; freshInputTokens?: number; cachedInputTokens?: number };
+    providerUsage?: { inputTokens: number; outputTokens: number; freshInputTokens?: number; cachedInputTokens?: number; cacheWriteInputTokens?: number };
     /** Service (model id) the buyer asked for, recorded for the seller's request log. */
     service?: string;
     /** Why the request failed, when the status code does not carry it (the provider call threw). */
@@ -168,7 +168,7 @@ export class SellerSessionTracker {
     const sellerPeerId = this._identity.peerId;
     const isSSE = request.headers['accept']?.includes('text/event-stream') ?? false;
 
-    const providerUsage = input.providerUsage ?? parseResponseUsage(responseBody);
+    const providerUsage = input.providerUsage ?? parseResponseUsage(responseBody, providerPricingUsdPerMillion);
     let tokens: TokenCount;
     if (providerUsage.inputTokens > 0 || providerUsage.outputTokens > 0) {
       const totalTokens = providerUsage.inputTokens + providerUsage.outputTokens;
@@ -231,13 +231,14 @@ export class SellerSessionTracker {
     }
 
     if (this._receiptGenerator) {
-      // Price cached input at the cached rate, as the channel charge does.
+      // Priced as the channel charge is, cache hits, cache writes and context tier included.
       const cachedInputTokens = tokens.method === 'provider-usage' ? providerUsage.cachedInputTokens ?? 0 : 0;
+      const cacheWriteInputTokens = tokens.method === 'provider-usage' ? providerUsage.cacheWriteInputTokens ?? 0 : 0;
       const freshInputTokens = tokens.method === 'provider-usage'
         ? providerUsage.freshInputTokens ?? Math.max(0, tokens.inputTokens - cachedInputTokens)
         : tokens.inputTokens;
       const estimatedCostUsd =
-        Number(computeCostUsdc(freshInputTokens, tokens.outputTokens, providerPricingUsdPerMillion, cachedInputTokens)) / 1_000_000;
+        Number(computeCostUsdc(freshInputTokens, tokens.outputTokens, providerPricingUsdPerMillion, cachedInputTokens, cacheWriteInputTokens)) / 1_000_000;
       const effectiveUsdPerThousandTokens =
         tokens.totalTokens > 0 ? (estimatedCostUsd / tokens.totalTokens) * 1000 : 0;
       const unitPriceCentsPerThousandTokens = Math.max(0, effectiveUsdPerThousandTokens * 100);

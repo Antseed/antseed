@@ -17,7 +17,7 @@ import {
 } from './service-api.js';
 
 /** Newest metadata version this build signs and understands. */
-export const METADATA_VERSION = 20;
+export const METADATA_VERSION = 21;
 /** Oldest announced metadata version buyers still accept from sellers. */
 export const MIN_SUPPORTED_METADATA_VERSION = 10;
 /**
@@ -67,6 +67,12 @@ export const REASONING_EFFORTS_METADATA_VERSION = 19;
  * announced. Older documents sign both as 0, which buyers read as the input price.
  */
 export const FREE_CACHED_INPUT_METADATA_VERSION = 20;
+/**
+ * First version that may price a service's cache writes and long-context
+ * tiers. Older documents leave such services out: their buyers would price the
+ * answer lower than the seller bills it.
+ */
+export const EXTENDED_TOKEN_PRICING_METADATA_VERSION = 21;
 export const WELL_KNOWN_SERVICE_CATEGORIES = [
   "privacy",
   "legal",
@@ -82,6 +88,24 @@ export interface TokenPricingUsdPerMillion {
   inputUsdPerMillion: number;
   outputUsdPerMillion: number;
   cachedInputUsdPerMillion?: number;
+}
+
+/** The prices one request is billed at: a service's base prices, or those of a tier. */
+export interface PricingLevel extends TokenPricingUsdPerMillion {
+  /** Price of input tokens the upstream writes to its prompt cache. Absent: this level's input price. */
+  cacheWriteUsdPerMillion?: number;
+}
+
+/** The prices of a request whose input is above `aboveInputTokens`. They replace the base prices for all its tokens. */
+export interface ContextPricingTier extends PricingLevel {
+  /** The tier applies when fresh plus cached input is more than this. Cache writes are a part of the fresh input. */
+  aboveInputTokens: number;
+}
+
+/** One service's prices. Only a service carries the two extended ones (metadata v21+), never a provider's defaults. */
+export interface ServiceTokenPricing extends PricingLevel {
+  /** Long-context price levels, thresholds ascending. */
+  contextTiers?: readonly ContextPricingTier[];
 }
 
 export const SERVICE_CAPABILITY_MODALITIES = ["text", "image", "audio", "video", "pdf"] as const;
@@ -512,7 +536,7 @@ export interface ProviderAnnouncement {
   provider: string;
   services: string[];
   defaultPricing: TokenPricingUsdPerMillion;
-  servicePricing?: Record<string, TokenPricingUsdPerMillion>;
+  servicePricing?: Record<string, ServiceTokenPricing>;
   serviceCategories?: Record<string, string[]>;
   serviceApiProtocols?: Record<string, ServiceApiProtocol[]>;
   serviceUnitBillingModels?: ServiceUnitBillingModelsV1;

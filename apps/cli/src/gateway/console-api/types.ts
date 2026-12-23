@@ -902,6 +902,11 @@ export interface Peer {
     inputUsdPerMillion: number | null
     outputUsdPerMillion: number | null
     cachedInputUsdPerMillion: number | null
+    /**
+     * What a price cap judges, when the service also has cache-write or long-context prices: the most it can
+     * charge, with half the cache-write price as input, since that may be up to twice the input cap.
+     */
+    capPrices?: { inputUsdPerMillion: number; outputUsdPerMillion: number; cachedInputUsdPerMillion: number | null }
     categories: string[]
     /** Wire APIs the seller serves this model on, e.g. "openai-chat-completions", "anthropic-messages". */
     apiProtocols?: string[]

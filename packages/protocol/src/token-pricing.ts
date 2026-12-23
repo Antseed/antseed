@@ -1,0 +1,94 @@
+/**
+ * A service's extended token prices: a cache-write price and long-context
+ * price tiers. Their limits, their validation, and which price level a request
+ * is billed at. The cost itself is computed in `@antseed/buyer-core/pricing`.
+ */
+import type { ContextPricingTier, PricingLevel, ServiceTokenPricing } from './peer-metadata.js';
+
+/** Most long-context tiers one service may announce. */
+export const MAX_CONTEXT_PRICING_TIERS = 4;
+/** Largest tier threshold, in input tokens. */
+export const MAX_CONTEXT_TIER_THRESHOLD = 10_000_000;
+/** Largest cache-write or tier price, in USD per million tokens. */
+export const MAX_EXTENDED_USD_PER_MILLION = 1_000_000;
+/** A buyer accepts a cache-write price up to this multiple of its input cap. */
+export const CACHE_WRITE_CAP_INPUT_MULTIPLE = 2;
+
+/** Whether a price needs a buyer that knows cache-write prices and context tiers. */
+export function hasExtendedTokenPricing(pricing: ServiceTokenPricing | null | undefined): boolean {
+  return pricing?.cacheWriteUsdPerMillion !== undefined || pricing?.contextTiers !== undefined;
+}
+
+/**
+ * The level that prices every token of a request with this much input (fresh,
+ * cache reads and cache writes together): the highest tier the input is above,
+ * else the base prices.
+ */
+export function selectPricingLevel(pricing: ServiceTokenPricing, inputTokens: number): PricingLevel {
+  let level: PricingLevel = pricing;
+  for (const tier of pricing.contextTiers ?? []) {
+    if (inputTokens > tier.aboveInputTokens) level = tier;
+  }
+  return level;
+}
+
+/** Every level a request can be billed at, the base first. For caps that must hold whatever the input. */
+export function pricingLevels(pricing: ServiceTokenPricing): PricingLevel[] {
+  return [pricing, ...(pricing.contextTiers ?? [])];
+}
+
+/**
+ * Problems with a price's extended part (`path` names it in messages); none
+ * for a price without one. Base prices are the caller's to check. The values
+ * may come from a config file or a peer, so nothing about their types is assumed.
+ */
+export function extendedTokenPricingProblems(pricing: ServiceTokenPricing, path: string): string[] {
+  if (!hasExtendedTokenPricing(pricing)) return [];
+  const problems: string[] = [];
+  const checkPrice = (value: unknown, field: string): void => {
+    if (typeof value !== 'number' || !(value >= 0 && value <= MAX_EXTENDED_USD_PER_MILLION)) {
+      problems.push(`${path}.${field} must be a number from 0 to ${MAX_EXTENDED_USD_PER_MILLION}`);
+    }
+  };
+  // As float32, which is how prices are signed and billed: a price too small for it is free.
+  const isPaid = (level: Partial<PricingLevel>): boolean => [level.inputUsdPerMillion, level.outputUsdPerMillion]
+    // A price of another type has its own message, and may not convert to a number.
+    .some((price) => typeof price !== 'number' || Math.fround(price) > 0);
+  if (!isPaid(pricing)) {
+    problems.push(`${path} has a cache-write price or context tiers on a free base price`);
+  }
+  if (pricing.cacheWriteUsdPerMillion !== undefined) checkPrice(pricing.cacheWriteUsdPerMillion, 'cacheWriteUsdPerMillion');
+  if (pricing.contextTiers === undefined) return problems;
+  const tiers: unknown = pricing.contextTiers;
+  if (!Array.isArray(tiers) || tiers.length < 1 || tiers.length > MAX_CONTEXT_PRICING_TIERS) {
+    return [...problems, `${path}.contextTiers must be a list of 1 to ${MAX_CONTEXT_PRICING_TIERS} tiers`];
+  }
+  let previous = 0;
+  // By index: forEach skips the holes of a sparse array.
+  for (let i = 0; i < tiers.length; i += 1) {
+    const field = `contextTiers[${i}]`;
+    const tier = tiers[i] as Partial<ContextPricingTier> | null | undefined;
+    if (!tier || typeof tier !== 'object') {
+      problems.push(`${path}.${field} must be an object`);
+      continue;
+    }
+    const above = tier.aboveInputTokens as number;
+    if (!Number.isSafeInteger(above) || above <= previous || above > MAX_CONTEXT_TIER_THRESHOLD) {
+      problems.push(`${path}.${field}.aboveInputTokens must be a whole number above ${previous} and at most ${MAX_CONTEXT_TIER_THRESHOLD}`);
+    } else {
+      previous = above;
+    }
+    checkPrice(tier.inputUsdPerMillion, `${field}.inputUsdPerMillion`);
+    checkPrice(tier.outputUsdPerMillion, `${field}.outputUsdPerMillion`);
+    // The service is paid, and a level without either price would look free wherever a request's own prices are read.
+    if (!isPaid(tier)) problems.push(`${path}.${field} must have an input or output price above 0`);
+    if (tier.cacheWriteUsdPerMillion !== undefined) checkPrice(tier.cacheWriteUsdPerMillion, `${field}.cacheWriteUsdPerMillion`);
+    if (tier.cachedInputUsdPerMillion !== undefined) {
+      checkPrice(tier.cachedInputUsdPerMillion, `${field}.cachedInputUsdPerMillion`);
+      if (typeof tier.cachedInputUsdPerMillion === 'number' && typeof tier.inputUsdPerMillion === 'number' && tier.cachedInputUsdPerMillion > tier.inputUsdPerMillion) {
+        problems.push(`${path}.${field}.cachedInputUsdPerMillion must not be above its input price`);
+      }
+    }
+  }
+  return problems;
+}

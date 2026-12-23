@@ -106,6 +106,25 @@ so is empty on the buyer's own outbound connection. A buyer that has no
 capability data for a peer at all SHOULD attempt the close anyway — absence of
 data is not evidence of non-support.
 
+### Token cost
+
+**Source:** `packages/buyer-core/src/pricing.ts` (`computeCostUsdc`), `packages/protocol/src/token-pricing.ts`
+
+The seller's charge, its `NeedAuth` claim, the buyer's check of it and the receipt all price token usage the same way:
+
+```
+input = fresh + cached                  // cache writes are a part of fresh
+level = the highest contextTiers entry with aboveInputTokens < input, else the base prices
+cost  = (fresh - cacheWrite) * level.input + cacheWrite * (level.cacheWrite ?? level.input)
+      + cached * (level.cachedInput ?? level.input) + output * level.output
+```
+
+Prices are USD per million tokens as a buyer reads them from the metadata. A seller announces and bills a service with a cache-write price or context tiers at the shortest decimals with the same float32 (`announcedPrice`), which is what its signature covers. The sum is computed in double precision and rounded once, to the nearest USDC base unit, so an amount of exactly half a unit can go either way, the same for buyer and seller. When the prices that apply name no cache-write price, or one equal to the input price, `fresh` is priced as one amount and the sum is first divided by 1,000,000 and multiplied back, as older peers do.
+
+An Anthropic Messages stream may name some of its input counts in `message_start` and others in `message_delta`. For a service with a cache-write price or context tiers, the last value named for each count stands, 0 included, unless that leaves no input at all. In an OpenAI stream of such a service the last report with input counts, also when it is lower than an earlier one. A flat-priced service is billed by the one event with the most input, because every released buyer checks it that way. Usage marked `estimated: true` counts only when the stream reports nothing else.
+
+`NeedAuth.cacheWriteInputTokens` is optional and at most `freshInputTokens`, which still includes it. A buyer that does not know the field prices those tokens as fresh input, which is right for every service it can see: a buyer prices cache writes and context tiers only if it announces the connection capability `payments.token-pricing-ext.v1`, and a seller answers one without it that asks for such a service with HTTP 400 `pricing_upgrade_required`, before any work or payment. It answers every buyer that way while it can't serve metadata version 21, which carries these prices, because they make the document too large. The seller doesn't refuse a request that names no provider when one of its providers has the service at flat prices: that one serves it. The web SDK does not announce it, so browser buyers can't use such a service yet.
+
 ## 2. EIP-712 Signed Messages
 
 EIP-712 domain for both message types:

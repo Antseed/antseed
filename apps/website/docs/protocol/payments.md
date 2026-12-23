@@ -82,19 +82,20 @@ The contract verifies the buyer's signature over all three fields, so the usage 
 
 There are no separate usage receipts. Billing is the seller's report of each request plus the buyer's signed running total.
 
-1. **The seller reports usage.** After a request, the seller sends a NeedAuth message with the request's cost and the usage the upstream provider reported: input, cached input, fresh input, and output tokens, the service name, and, for image and video services, the delivered units.
+1. **The seller reports usage.** After a request, the seller sends a NeedAuth message with the request's cost and the usage the upstream provider reported: input, cached input, fresh input, cache writes (`cacheWriteInputTokens`, a part of the fresh input, when there are any), and output tokens, the service name, and, for image and video services, the delivered units.
 2. **The buyer verifies.** The buyer parses the usage from the response it received and recomputes the cost from the seller's published prices. It signs only when the seller's claim is within its tolerance of that estimate, and refuses to sign a positive unit count that matches no published price.
 3. **The buyer signs.** The new SpendingAuth covers the cumulative amount and the cumulative usage metadata.
 
 Token cost uses the seller's per-service prices in USD per million tokens:
 
 ```text title="token cost"
-costUSD = (freshInputTokens × inputUsdPerMillion
+costUSD = ((freshInputTokens − cacheWriteInputTokens) × inputUsdPerMillion
+         + cacheWriteInputTokens × cacheWriteUsdPerMillion
          + cachedInputTokens × cachedInputUsdPerMillion
          + outputTokens × outputUsdPerMillion) / 1,000,000
 ```
 
-`cachedInputUsdPerMillion` defaults to `inputUsdPerMillion` when the seller does not set it. Image, video and speech services add a per-unit charge (`output_images`, `video_generations`, `video_seconds`, or `input_characters`) from the billing model in their metadata; see [Media billing](/docs/provide/media). Each paid video gets its own one-off channel bound to that request.
+`cachedInputUsdPerMillion` and `cacheWriteUsdPerMillion` default to `inputUsdPerMillion` when the seller does not set them, and `cacheWriteInputTokens` is 0 when it is not reported. When a service sets `contextTiers`, the highest tier whose `aboveInputTokens` is below fresh plus cached input replaces the prices of every token, output included. Cache writes are already a part of the fresh input. Image, video and speech services add a per-unit charge (`output_images`, `video_generations`, `video_seconds`, or `input_characters`) from the billing model in their metadata; see [Media billing](/docs/provide/media). Each paid video gets its own one-off channel bound to that request.
 
 ### SpendingAuth metadata
 

@@ -8,7 +8,7 @@ import type {
   SellerProviderConfig,
   TokenPricingUsdPerMillion,
 } from './types.js';
-import { FREE_TIER_MOVED_CONVERSATIONS_MODES, MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, validateFreeTierStakeTiers, VIDEO_DOWNLOAD_HARD_MAX_BYTES } from '@antseed/node';
+import { FREE_TIER_MOVED_CONVERSATIONS_MODES, MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, extendedTokenPricingProblems, hasExtendedTokenPricing, validateFreeTierStakeTiers, VIDEO_DOWNLOAD_HARD_MAX_BYTES } from '@antseed/node';
 import { validateServiceMetadata } from './service-metadata.js';
 import { parseHostPort } from './public-address.js';
 import { appendVerifierConfigErrors } from '../verifier/config-schema.js';
@@ -52,6 +52,13 @@ function validatePricingLeaf(
   }
   if (value.cachedInputUsdPerMillion != null && (!Number.isFinite(value.cachedInputUsdPerMillion) || value.cachedInputUsdPerMillion < 0)) {
     errors.push(`${path}.cachedInputUsdPerMillion must be a non-negative finite number`);
+  }
+}
+
+/** Refuses a cache-write price or context tiers where only flat prices belong, instead of dropping them unseen. */
+function refuseExtendedPricing(path: string, value: TokenPricingUsdPerMillion, errors: string[]): void {
+  if (hasExtendedTokenPricing(value)) {
+    errors.push(`${path} can't have cacheWriteUsdPerMillion or contextTiers; set them in the pricing of a seller service`);
   }
 }
 
@@ -143,6 +150,7 @@ function validateHierarchicalPricing(
   errors: string[]
 ): void {
   validatePricingLeaf(`${path}.defaults`, pricing.defaults, errors);
+  refuseExtendedPricing(`${path}.defaults`, pricing.defaults, errors);
 }
 
 function validateCategoryList(
@@ -232,6 +240,7 @@ function validateSellerProviders(
     }
     if (providerCfg.defaults) {
       validatePricingLeaf(`${providerPath}.defaults`, providerCfg.defaults, errors);
+      refuseExtendedPricing(`${providerPath}.defaults`, providerCfg.defaults, errors);
     }
     if (providerCfg.baseUrl !== undefined) {
       try {
@@ -257,6 +266,7 @@ function validateSellerProviders(
       }
       if (serviceCfg.pricing) {
         validatePricingLeaf(`${servicePath}.pricing`, serviceCfg.pricing, errors);
+        errors.push(...extendedTokenPricingProblems(serviceCfg.pricing, `${servicePath}.pricing`));
       }
       validateCategoryList(`${servicePath}.categories`, serviceCfg.categories, errors);
       errors.push(...validateServiceMetadata(servicePath, serviceCfg));

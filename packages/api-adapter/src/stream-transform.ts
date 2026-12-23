@@ -2,6 +2,7 @@ import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js
 import {
   adapterThinkingSignature,
   anthropicStopReasonToCanonical,
+  anthropicUsage,
   createChatStreamParser,
   encodeSseEvents,
   extractErrorMessage,
@@ -12,6 +13,7 @@ import {
   makeStreamingStartResponse,
   mapFinishReasonToAnthropicStopReason,
   openAIChatFinishReason,
+  openAIChatUsage,
   openAIResponsesEnding,
   openAIResponsesItemStatus,
   openAIResponsesFunctionCallId,
@@ -29,6 +31,8 @@ import {
   responsesEndTurn,
   textFromResponsesContent,
   type ReportedUsage,
+  UsageTally,
+  withBilledInput,
 } from './utils.js';
 
 export interface ServiceApiStreamTransformOptions {
@@ -252,6 +256,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
   const sseBlocks = new SseBlockScanner();
   let responseId = '';
   let responseModel = options.fallbackModel ?? 'unknown';
+  const tally = new UsageTally(true);
   let usage: ReportedUsage = ZERO_USAGE;
   // Raw Messages usage fields seen so far. message_delta may repeat some fields and omit others,
   // so fields it leaves out keep their message_start values instead of reading as zero.
@@ -318,7 +323,8 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           if (typeof message.id === 'string') responseId = message.id;
           if (typeof message.model === 'string') responseModel = message.model;
           rawUsage = usageFields(message.usage);
-          usage = extractReportedUsage({ usage: rawUsage }, 'anthropic-messages');
+          tally.add(data);
+          usage = withBilledInput(extractReportedUsage({ usage: rawUsage }, 'anthropic-messages'), tally);
           emitStart(emitted);
           continue;
         }
@@ -396,7 +402,8 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           rawUsage = { ...rawUsage, ...reported };
           // The reasoning breakdown belongs to the report that gives the output total: one from an earlier report does not outlive a newer total.
           if ('output_tokens' in reported && !('output_tokens_details' in reported)) delete rawUsage.output_tokens_details;
-          usage = extractReportedUsage({ usage: rawUsage }, 'anthropic-messages');
+          tally.add(data);
+          usage = withBilledInput(extractReportedUsage({ usage: rawUsage }, 'anthropic-messages'), tally);
           continue;
         }
 
@@ -422,6 +429,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   const sseBlocks = new SseBlockScanner();
   let responseId = '';
   let responseModel = options.fallbackModel ?? 'unknown';
+  const tally = new UsageTally(false, true);
   let usage: ReportedUsage = ZERO_USAGE;
   let responseStarted = false;
   let streamedText = false;
@@ -469,6 +477,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
         }
         const data = parsed as Record<string, unknown>;
         const type = typeof data.type === 'string' ? data.type : event.event;
+        tally.add(data);
 
         if (type === 'response.created') {
           const response = objectValue(data.response);
@@ -536,7 +545,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           const response = objectValue(data.response);
           if (typeof response.id === 'string') responseId = response.id;
           if (typeof response.model === 'string') responseModel = response.model;
-          usage = mergeUsage(usage, extractReportedUsage({ usage: response.usage }, 'openai-responses'));
+          usage = withBilledInput(mergeUsage(usage, extractReportedUsage({ usage: response.usage }, 'openai-responses')), tally);
           const terminalOutput = Array.isArray(response.output) && response.output.length > 0
             ? response.output
             : [...doneItems.entries()].sort((a, b) => a[0] - b[0]).map(([, item]) => item);
@@ -662,6 +671,7 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
 
 function createAnthropicStreamRenderer(options: StreamTransformInternals): ProtocolStreamRenderer {
   let messageStarted = false;
+  let startUsage: ReportedUsage = ZERO_USAGE;
   // Each block takes the next index when it first appears, whatever the order: thinking, text, each
   // tool call, and text again after a call.
   let nextBlockIndex = 0;
@@ -711,6 +721,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
     }
     if (messageStarted) return;
     messageStarted = true;
+    startUsage = event?.usage ?? ZERO_USAGE;
     emitted.push({
       event: 'message_start',
       data: {
@@ -723,7 +734,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
           content: [],
           stop_reason: null,
           stop_sequence: null,
-          usage: anthropicUsage(event?.usage ?? ZERO_USAGE),
+          usage: anthropicUsage(startUsage),
         },
       },
     });
@@ -886,10 +897,14 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
               // Cumulative usage, as Anthropic's message_delta allows. Input
               // counts are left out when the upstream reported none, so a
               // client keeps the message_start value instead of a made-up zero.
-              // When they are reported, cache reads are written even at 0, so
-              // a cache count message_start showed can't outlive the final split.
-              usage: reportsInput(event.usage)
-                ? { ...anthropicUsage(event.usage), cache_read_input_tokens: event.usage.cachedInputTokens }
+              // When they are reported, cache counts are written even at 0, so
+              // one message_start showed can't outlive the final split.
+              usage: reportsInput(event.usage) || reportsInput(startUsage)
+                ? {
+                    ...anthropicUsage(event.usage),
+                    cache_read_input_tokens: event.usage.cachedInputTokens,
+                    ...(startUsage.cacheWriteInputTokens ? { cache_creation_input_tokens: event.usage.cacheWriteInputTokens ?? 0 } : {}),
+                  }
                 : { output_tokens: event.usage.outputTokens, ...reasoningUsageFields(event.usage, 'anthropic-messages') },
             },
           });
@@ -1347,27 +1362,6 @@ function mergeUsage(previous: ReportedUsage, next: ReportedUsage): ReportedUsage
     freshInputTokens: input.freshInputTokens,
     cachedInputTokens: input.cachedInputTokens,
     ...(output.reasoningTokens !== undefined ? { reasoningTokens: output.reasoningTokens } : {}),
-  };
-}
-
-function openAIChatUsage(usage: ReportedUsage): Record<string, unknown> {
-  return {
-    prompt_tokens: usage.inputTokens,
-    completion_tokens: usage.outputTokens,
-    total_tokens: usage.inputTokens + usage.outputTokens,
-    ...(usage.cachedInputTokens > 0
-      ? { prompt_tokens_details: { cached_tokens: usage.cachedInputTokens } }
-      : {}),
-    ...reasoningUsageFields(usage, 'openai-chat-completions'),
-  };
-}
-
-function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
-  return {
-    input_tokens: usage.freshInputTokens,
-    output_tokens: usage.outputTokens,
-    ...(usage.cachedInputTokens > 0 ? { cache_read_input_tokens: usage.cachedInputTokens } : {}),
-    ...reasoningUsageFields(usage, 'anthropic-messages'),
   };
 }
 

@@ -1,4 +1,5 @@
 import type { PeerMetadata, ProviderAnnouncement, ServiceCapabilities } from "../peer-metadata.js";
+import { hasExtendedTokenPricing } from "@antseed/protocol/token-pricing";
 import { pruneServiceMaps } from "./versions/prune-service-maps.js";
 
 /**
@@ -18,6 +19,8 @@ export interface MetadataVocabulary {
   readonly matchKeys: ReadonlySet<string>;
   /** Most components one unit billing model may carry. */
   readonly maxBillingComponents: number;
+  /** Whether a service price may have a cache-write price or context tiers. */
+  readonly extendedTokenPricing: boolean;
 }
 
 /** Vocabulary entries that are name sets. */
@@ -29,6 +32,7 @@ export interface MetadataVocabularyAdditions {
   capabilityOptions?: readonly (keyof ServiceCapabilities)[];
   matchKeys?: readonly string[];
   maxBillingComponents?: number;
+  extendedTokenPricing?: boolean;
 }
 
 /** What v10-v14 know: everything defined before speech. */
@@ -58,6 +62,7 @@ export const BASE_METADATA_VOCABULARY: MetadataVocabulary = {
   ]),
   matchKeys: new Set(["model", "size", "quality", "resolution"]),
   maxBillingComponents: 8,
+  extendedTokenPricing: false,
 };
 
 /** `base` plus the names a newer version adds. */
@@ -68,6 +73,7 @@ export function extendVocabulary(base: MetadataVocabulary, added: MetadataVocabu
     capabilityOptions: new Set([...base.capabilityOptions, ...(added.capabilityOptions ?? [])]),
     matchKeys: new Set([...base.matchKeys, ...(added.matchKeys ?? [])]),
     maxBillingComponents: added.maxBillingComponents ?? base.maxBillingComponents,
+    extendedTokenPricing: added.extendedTokenPricing ?? base.extendedTokenPricing,
   };
 }
 
@@ -83,10 +89,11 @@ const PER_SERVICE_KEYS = [
 ] as const satisfies ReadonlyArray<keyof ProviderAnnouncement>;
 
 /**
- * Whether `service` needs a protocol, billing unit or match key outside
- * `vocabulary`, or more billing components than it allows.
+ * Whether `service` needs a protocol, billing unit, match key or extended
+ * token price outside `vocabulary`, or more billing components than it allows.
  */
 function needsUnknownName(provider: ProviderAnnouncement, service: string, vocabulary: MetadataVocabulary): boolean {
+  if (!vocabulary.extendedTokenPricing && hasExtendedTokenPricing(provider.servicePricing?.[service])) return true;
   if (provider.serviceApiProtocols?.[service]?.some((protocol) => !vocabulary.protocols.has(protocol))) return true;
   for (const [protocol, model] of Object.entries(provider.serviceUnitBillingModels?.[service] ?? {})) {
     if (!vocabulary.protocols.has(protocol)) return true;
@@ -122,8 +129,8 @@ function withinCapabilityOptions(
 }
 
 /**
- * `latest` restricted to what `vocabulary` can say. A service whose protocol
- * or billing unit the version does not know is left out, with every
+ * `latest` restricted to what `vocabulary` can say. A service whose protocol,
+ * billing unit or token price the version does not know is left out, with every
  * per-service entry for it, and capability options the version does not know
  * are dropped; the rest of the seller stays visible. A provider whose listed
  * services are all left out is dropped, because an empty service list means

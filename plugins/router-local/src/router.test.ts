@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import type { PeerInfo, SerializedHttpRequest } from '@antseed/node';
-import { LocalRouter } from './router.js';
+import { CACHE_WRITE_CAP_INPUT_MULTIPLE as NODE_CACHE_WRITE_CAP_INPUT_MULTIPLE } from '@antseed/node';
+import { CACHE_WRITE_CAP_INPUT_MULTIPLE, LocalRouter } from './router.js';
 
 function makePeer(overrides?: Partial<PeerInfo>): PeerInfo {
   return {
@@ -100,6 +101,44 @@ describe('LocalRouter', () => {
     expect(router.allowsPeerForPolicy(makeRequest('model-x'), peer)).toBe(false);
     expect(router.allowsPeerForPolicy(named('c'), peer)).toBe(true);
     expect(router.allowsPeerForPolicy(named('B'), peer)).toBe(false);
+  });
+
+  it('caps the prices of every context tier, and cache writes at a multiple of the input cap', () => {
+    expect(CACHE_WRITE_CAP_INPUT_MULTIPLE).toBe(NODE_CACHE_WRITE_CAP_INPUT_MULTIPLE);
+    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 20, cachedInputUsdPerMillion: 1 } } });
+    const base = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 };
+    const tier = { aboveInputTokens: 200_000, inputUsdPerMillion: 4, outputUsdPerMillion: 18 };
+    const reason = (pricing: object) => router.explainPolicyRejection(makeRequest('model-x'), makePeer({
+      providerPricing: { anthropic: { defaults: base, services: { 'model-x': { ...base, ...pricing } } } },
+    }));
+    const cached = { cachedInputUsdPerMillion: 0.3 };
+    expect(reason({ ...cached, cacheWriteUsdPerMillion: 10, contextTiers: [{ ...tier, ...cached }] })).toBeNull();
+    expect(reason({ ...cached, cacheWriteUsdPerMillion: 10.5 })).toBe('cache-write price $10.5 over buyer cap $10 (2x the input cap)');
+    expect(reason({ ...cached, contextTiers: [{ ...tier, inputUsdPerMillion: 6 }] })).toBe('input price $6 over buyer cap $5');
+    expect(reason({ ...cached, contextTiers: [{ ...tier, outputUsdPerMillion: 25 }] })).toBe('output price $25 over buyer cap $20');
+    // A level that names no cached price bills cache hits at its input price; flat prices are judged as before.
+    expect(reason({ ...cached, contextTiers: [tier] })).toBe('cached input price $4 over buyer cap $1');
+    expect(reason({ contextTiers: [tier] })).toBe('cached input price $3 over buyer cap $1');
+    expect(reason({ cacheWriteUsdPerMillion: 4 })).toBe('cached input price $3 over buyer cap $1');
+    expect(reason({})).toBeNull();
+    expect(reason({ cachedInputUsdPerMillion: 0.3, contextTiers: [{ ...tier, cachedInputUsdPerMillion: 0.6 }] })).toBeNull();
+  });
+
+  it('scores a seller at the context tier the request reaches, and by a cache-write price above its input price', () => {
+    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 10 } } });
+    const seller = (seed: string, pricing: object) => makePeer({ peerId: seed.repeat(40) as PeerInfo['peerId'], providerPricing: {
+      anthropic: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'model-x': { inputUsdPerMillion: 1, outputUsdPerMillion: 1, ...pricing } } },
+    } });
+    const flat = seller('b', { inputUsdPerMillion: 2 });
+    const tiered = seller('c', { contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 1 }] });
+    const request = makeRequest('model-x');
+    const long = { ...request, body: new TextEncoder().encode(JSON.stringify({ model: 'model-x', messages: [{ role: 'user', content: 'Hello there. '.repeat(2_000) }] })) };
+    expect(router.selectPeer(request, [flat, tiered])).toBe(tiered);
+    expect(router.selectPeer(long, [flat, tiered])).toBe(flat);
+    // An image counts as an image, whether its link is short or it is sent inline.
+    const image = { ...request, body: new TextEncoder().encode(JSON.stringify({ model: 'model-x', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png' } }] }] })) };
+    expect(router.selectPeer(image, [flat, tiered])).toBe(flat);
+    expect(router.selectPeer(request, [flat, seller('d', { cacheWriteUsdPerMillion: 5 })])).toBe(flat);
   });
 
   it('does not let a healthy chat-only provider stand in for a failing video provider', () => {

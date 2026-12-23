@@ -47,6 +47,11 @@ export interface SellerCacheConfig {
 const DHT_WARMUP_MS = 15_000;
 const PEER_STALE_MS = 2 * 60 * 60_000;
 const DEFAULT_SIGNALING_PORT = 6882;
+/**
+ * The newest document without cache-write or long-context prices, which browser
+ * buyers can't pay yet: sellers sign it without the services that have them.
+ */
+const BROWSER_METADATA_VERSION = 20;
 
 /**
  * Parses `host[:port]`, `[v6]:port`, or a bare IPv6 address (no port).
@@ -159,7 +164,7 @@ export class SellerCache {
       await dht.start();
       const peerLookup = new PeerLookup({
         dht,
-        metadataResolver: new HttpMetadataResolver(),
+        metadataResolver: new HttpMetadataResolver({ metadataVersion: BROWSER_METADATA_VERSION }),
         requireValidSignature: DEFAULT_LOOKUP_CONFIG.requireValidSignature,
         allowStaleMetadata: DEFAULT_LOOKUP_CONFIG.allowStaleMetadata,
         maxAnnouncementAgeMs: DEFAULT_LOOKUP_CONFIG.maxAnnouncementAgeMs,
@@ -169,6 +174,7 @@ export class SellerCache {
       const results = await peerLookup.findAllExhaustive();
       const next = new Map<string, PeerMetadata>();
       for (const result of results) {
+        if (result.metadata.version > BROWSER_METADATA_VERSION) continue;
         next.set(result.metadata.peerId.toLowerCase(), result.metadata);
       }
       this.discovered = next;

@@ -83,6 +83,7 @@ describe('extractUsage', () => {
       outputTokens: 75,
       freshInputTokens: 200,
       cachedInputTokens: 600,
+      cacheWriteInputTokens: 50,
     });
   });
 
@@ -193,6 +194,7 @@ describe('extractUsage', () => {
       outputTokens: 1,
       freshInputTokens: 23,
       cachedInputTokens: 15000,
+      cacheWriteInputTokens: 0,
     });
   });
 
@@ -377,5 +379,33 @@ describe('image/provider fact extraction', () => {
       ],
     });
     expect(facts.outputImages).toBe(2);
+  });
+});
+
+describe('extractUsage and cache writes', () => {
+  const split = { inputTokens: 180, outputTokens: 7, freshInputTokens: 130, cachedInputTokens: 50, cacheWriteInputTokens: 30 };
+
+  it('reads them from every API standard, as part of the fresh input', () => {
+    expect(extractUsage({ usage: { input_tokens: 100, cache_read_input_tokens: 50, cache_creation_input_tokens: 30, output_tokens: 7 } })).toEqual(split);
+    expect(extractUsage({ usage: { prompt_tokens: 180, completion_tokens: 7, prompt_tokens_details: { cached_tokens: 50, cache_write_tokens: 30 } } })).toEqual(split);
+    expect(extractUsage({ usage: { input_tokens: 180, output_tokens: 7, input_tokens_details: { cached_tokens: 50, cache_write_tokens: 30 } } })).toEqual(split);
+  });
+
+  it('reads them from a Responses answer that reports no cache hits', () => {
+    expect(extractUsage({ usage: { input_tokens: 100, output_tokens: 0, input_tokens_details: { cache_write_tokens: 30 } } }))
+      .toEqual({ inputTokens: 100, freshInputTokens: 100, cachedInputTokens: 0, outputTokens: 0, cacheWriteInputTokens: 30 });
+  });
+
+  it('leaves the fresh and cached counts as they are without the write count, whatever fields come with it', () => {
+    // The hits are named the Anthropic way, so the input is fresh only.
+    const mixed = { input_tokens: 100, cache_read_input_tokens: 50, output_tokens: 0 };
+    const counts = { inputTokens: 150, freshInputTokens: 100, cachedInputTokens: 50, outputTokens: 0 };
+    expect(extractUsage({ usage: mixed })).toEqual(counts);
+    expect(extractUsage({ usage: { ...mixed, input_tokens_details: { cache_write_tokens: 30 } } })).toEqual({ ...counts, cacheWriteInputTokens: 30 });
+  });
+
+  it('never counts more of them than fresh input', () => {
+    const usage = extractUsage({ usage: { prompt_tokens: 100, completion_tokens: 0, prompt_tokens_details: { cached_tokens: 80, cache_write_tokens: 500 } } });
+    expect(usage).toMatchObject({ freshInputTokens: 20, cacheWriteInputTokens: 20 });
   });
 });

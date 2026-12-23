@@ -16,7 +16,7 @@ import type { BuyerConnection } from './interfaces.js';
 import type { ProxyMux } from './proxy-mux.js';
 import { PaymentMux } from './payment-mux.js';
 import { ConnectionState } from '@antseed/protocol/connection-state';
-import type { BuyerPaymentNegotiator, SelectedBillingRoute } from './buyer-payment-negotiator.js';
+import { mergedServicePricing, type BuyerPaymentNegotiator, type SelectedBillingRoute } from './buyer-payment-negotiator.js';
 import { debugLog, debugWarn } from './debug.js';
 import type { VerificationMux } from './verification-mux.js';
 import type { ResponseAuthSink } from './interfaces.js';
@@ -253,11 +253,6 @@ export class BuyerRequestHandler {
       req = { ...req, headers: cleanHeaders };
     }
 
-    if (externalSpendingAuth && negotiator) {
-      debugLog(`[BuyerRequest] Applying external spending auth for ${peer.peerId.slice(0, 12)}...`);
-      await negotiator.applyExternalSpendingAuth(peer, conn, externalSpendingAuth);
-    }
-
     // Only this node's own delegations reach the seller, never a client's copy.
     const headersWithoutDelegations = Object.fromEntries(
       Object.entries(req.headers).filter(([name]) => name.toLowerCase() !== FREE_TIER_DELEGATIONS_HEADER),
@@ -319,6 +314,16 @@ export class BuyerRequestHandler {
         'invalid-request',
       );
     }
+    // The seller would serve it through another provider, at a price this buyer has not checked.
+    // A pool stays as named, since it gains models as workers join, and video has its own check below.
+    if (!billingRoute && routedService && !videoRoute && !(explicitProvider && isWorkerE2EProvider(peer, explicitProvider))
+      && peer.providers?.some((provider) => providerOffersService(peer, provider, routedService))) {
+      throw buyerFault(
+        `Provider "${explicitProvider}" of ${peer.peerId.slice(0, 12)}... does not offer "${routedService}", but another provider of this seller does. `
+        + 'Leave out the x-antseed-provider header, or refresh the seller list if the model was only just added',
+        'invalid-request',
+      );
+    }
     // Any other request to a pool seller: its payment claims must name it. Also once the seller
     // stops announcing its pool: the buyer still pays it only for requests it can name.
     const poolBpm = this._deps.negotiator?.bpm;
@@ -328,6 +333,11 @@ export class BuyerRequestHandler {
     // Decide free vs paid from the resolved route (provider + protocol), mirroring
     // the seller's per-request gate so both sides classify the request the same way.
     if (videoRoute && !billingRoute?.unitModel) throw new Error('Video requests require advertised unit pricing');
+    // Only now: the seller may reserve funds on-chain for it, and a refused request must not cost that.
+    if (externalSpendingAuth && negotiator) {
+      debugLog(`[BuyerRequest] Applying external spending auth for ${peer.peerId.slice(0, 12)}...`);
+      await negotiator.applyExternalSpendingAuth(peer, conn, externalSpendingAuth);
+    }
     // Free by its announced price. A video retrieve is also free to send, but its job is paid.
     const isFreeByPrice = freeByPrice;
     const isFreeService = videoRoute?.action === 'retrieve' || isFreeByPrice;
@@ -446,8 +456,16 @@ export class BuyerRequestHandler {
     let attemptSent = false;
     // Paid work in flight sizes the buyer's reserve top-ups (see beginPaidRequest) and flags unconfirmed opening reserves.
     const bpm = isFreeService ? undefined : this._deps.negotiator?.bpm;
+    // The answer is billed at the route the request was priced on, not at the session's pricing, which may hold
+    // another rate: also after its channel was replaced for a retry, and however long it runs.
+    const billing = billingRoute && !videoRoute ? bpm?.getRequestBilling(req.requestId) : undefined;
+    // An answer that owes nothing leaves no price behind for a retry with another seller.
+    const keepBilling = (answer?: SerializedHttpResponse): void => {
+      if (billing && (!answer || (answer.statusCode < 400 && !isCoveredByFreeAllowance(answer)))) bpm?.keepRequestBilling(req.requestId, billing);
+    };
 
     const executeRequest = (): Promise<SerializedHttpResponse> => new Promise<SerializedHttpResponse>((resolve, reject) => {
+      keepBilling();
       const session = sealed;
       const timeoutMs = this._config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
       const configuredMaxBuffer = this._config.maxStreamBufferBytes;
@@ -523,6 +541,7 @@ export class BuyerRequestHandler {
               ? stream.buffer.takeUint8Array(stream.start.statusCode < 400 && !stream.sealed ? stream.start.body : undefined)
               : new Uint8Array(0),
           };
+          keepBilling(partial);
           if (!isCoveredByFreeAllowance(partial)) negotiator.estimateCostFromPartialResponse(peer, req, partial, requestedService);
         }
         releaseBuffers();
@@ -868,20 +887,7 @@ export class BuyerRequestHandler {
           const channelId = bpm?.getActiveSession(peer.peerId)?.sessionId;
           if (!channelId || !bpm?.workerSlotsFull(peer.peerId)) throw error;
           debugLog(`[BuyerRequest] channel ${channelId.slice(0, 18)}... credits the most workers it can; closing it for a new one`);
-          // Retiring the channel drops its requests' billing, this one's too: the retry is metered at the
-          // route it was priced on, not the new session's pricing, which may hold another provider's rate.
-          const billing = bpm.getRequestBilling(plainReq.requestId);
           await negotiator.requestChannelClose(peer.peerId, conn, { channelId });
-          if (billing && !bpm.getRequestBilling(plainReq.requestId)) {
-            const { context, requestFacts, unitModel, tokenPricing, estimatedCostUsdc } = billing;
-            bpm.trackRequestBilling(plainReq.requestId, {
-              context,
-              ...(requestFacts ? { requestFacts } : {}),
-              ...(unitModel ? { unitModel } : {}),
-              ...(tokenPricing ? { tokenPricing } : {}),
-              ...(estimatedCostUsdc !== undefined ? { estimatedCostUsdc } : {}),
-            });
-          }
           first = await attempt();
         }
         let { answer, session } = first;
@@ -908,6 +914,7 @@ export class BuyerRequestHandler {
           // for it is the next frame, travels on another mux, and is judged
           // against this. A 402 the buyer retries leaves nothing to charge.
           if (negotiator && !isFreeService && !startsPaymentNegotiation(answer)) {
+            keepBilling(answer);
             this._estimatePaidCost(negotiator, peer, plainReq, answer, requestedService);
           }
         } finally {
@@ -1198,11 +1205,10 @@ function selectProviderForService(
   request: SerializedHttpRequest,
 ): string | null {
   const providers = peer.providers ?? [];
-  const named = requestedProvider
-    ? providers.find((candidate) => candidate.toLowerCase() === requestedProvider)
-    : undefined;
-  if (named) {
-    return providerOffersService(peer, named, service) ? named : null;
+  // Two names can differ only in case, with different services: take the one that has it.
+  const named = providers.filter((candidate) => candidate.toLowerCase() === requestedProvider);
+  if (named.length > 0) {
+    return named.find((candidate) => providerOffersService(peer, candidate, service)) ?? null;
   }
   // No provider named, or one the peer does not announce (a pin from before
   // sellers announced provider IDs, or a plugin name): choose one.
@@ -1500,6 +1506,12 @@ function resolveRequestBilling(
   const videoRoute = nativeVideoRoute(request);
   const freeByPrice = requestedService ? isResolvedServiceFree(peer, requestedService, billingRoute) : false;
   return { requestedService, routedService, billingRoute, videoRoute, freeByPrice };
+}
+
+/** The token prices `request` is billed at when it is sent to `peer`. */
+export function billedTokenPricing(peer: BuyerPeerView, request: SerializedHttpRequest): SelectedBillingRoute["tokenPricing"] {
+  const { requestedService = '', billingRoute } = resolveRequestBilling(peer, request);
+  return billingRoute?.tokenPricing ?? mergedServicePricing(peer)[requestedService] ?? peerDefaultPricing(peer);
 }
 
 /**

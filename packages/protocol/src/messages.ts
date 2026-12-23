@@ -65,6 +65,8 @@ export const CONNECTION_CAPABILITY_SIGNED_SDP_V1 = 'transport.signed-sdp.v1' as 
 export const CONNECTION_CAPABILITY_TCP_ENC_V1 = 'transport.tcp-enc.v1' as const;
 /** Peer has a working WebRTC stack and accepts `hello` signaling. */
 export const CONNECTION_CAPABILITY_WEBRTC_V1 = 'transport.webrtc.v1' as const;
+/** Buyer prices cache writes and long-context tiers, so a seller may serve it a service that has them. */
+export const CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1 = 'payments.token-pricing-ext.v1' as const;
 
 export function peerRelaysSweeps(peer: { capabilities?: string[]; metadata?: { capabilities?: string[] } }): boolean {
   return peer.capabilities?.includes(CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1) === true
@@ -326,6 +328,12 @@ export interface NeedAuthPayload {
    * convention) for backward compat with older sellers.
    */
   freshInputTokens?: string;
+  /**
+   * How many of the fresh input tokens were written to the upstream's prompt
+   * cache. Sent only when there were any: a buyer that knows the service's
+   * cache-write price needs it, any other prices them as fresh input.
+   */
+  cacheWriteInputTokens?: string;
   /** Service/model name for service-specific pricing validation. */
   service?: string;
   /** Compact v1 unit billing evidence for cost validation. */

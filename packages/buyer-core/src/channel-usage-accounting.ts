@@ -19,6 +19,7 @@ export class RequestServiceTracker {
   constructor(private readonly _limit = DEFAULT_REQUEST_TRACKER_LIMIT) {}
 
   track(requestId: string, service: string): void {
+    this._services.delete(requestId);
     trimOldestMapEntry(this._services, this._limit);
     this._services.set(requestId, service);
   }

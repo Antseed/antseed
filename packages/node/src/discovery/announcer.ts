@@ -5,7 +5,10 @@ import { capabilityTopic, sellerTopics, topicToInfoHash } from "./dht-node.js";
 import type { PeerOffering } from "../types/capability.js";
 import type { DomainVerificationClaim, DomainVerificationMethod, GithubVerificationClaim, PeerMetadata, PeerVerifications, ProviderAnnouncement, ServiceCapabilities, ServiceHealth, ServicePerformance } from "./peer-metadata.js";
 import type { ProviderPricingMatrixEntry } from "@antseed/protocol/peer-pricing";
-import { METADATA_VERSION } from "./peer-metadata.js";
+import { billedServicePricing } from "@antseed/buyer-core/pricing";
+import { EXTENDED_TOKEN_PRICING_METADATA_VERSION, METADATA_VERSION } from "./peer-metadata.js";
+import { hasExtendedTokenPricing } from "@antseed/protocol/token-pricing";
+import { MAX_METADATA_HTTP_RESPONSE_SIZE } from "./http-metadata-resolver.js";
 import {
   MAX_DOMAIN_LENGTH,
   MAX_DOMAIN_VERIFICATION_CLAIMS,
@@ -123,6 +126,8 @@ export class PeerAnnouncer {
   private _signedByVersion = new Map<number, PeerMetadata>();
   /** Order in which snapshots were taken, and the one served. */
   private _snapshotSeq = 0;
+  /** The versions that could not be served, as last warned about: a snapshot is built many times a minute. */
+  private _warnedFailures = "";
   private _storedSeq = 0;
 
   constructor(config: AnnouncerConfig) {
@@ -336,7 +341,12 @@ export class PeerAnnouncer {
           currentLoad: this.loadMap.get(p.provider) ?? 0,
         };
         if (pricing.services) {
-          providerAnnouncement.servicePricing = pricing.services;
+          providerAnnouncement.servicePricing = Object.fromEntries(
+            Object.entries(pricing.services)
+              // A price may be kept for a service that is not on offer now; an extended one would fail the whole document.
+              .filter(([service, price]) => p.services.includes(service) || !hasExtendedTokenPricing(price))
+              .map(([service, price]) => [service, billedServicePricing(price)]),
+          );
         }
         const normalizedServiceCategories = this._normalizeServiceCategories(p.serviceCategories, p.services);
         if (normalizedServiceCategories) {
@@ -406,13 +416,20 @@ export class PeerAnnouncer {
     const failures: string[] = [];
     for (const version of SERVED_METADATA_VERSIONS) {
       try {
-        signed.set(version, this._signAndValidateMetadata(getMetadataCodec(version).fromLatest(latest)));
+        const metadata = this._signAndValidateMetadata(getMetadataCodec(version).fromLatest(latest));
+        // Context tiers take far more room as JSON than signed, and a buyer refuses an answer this large.
+        if (version >= EXTENDED_TOKEN_PRICING_METADATA_VERSION && Buffer.byteLength(JSON.stringify(metadata)) > MAX_METADATA_HTTP_RESPONSE_SIZE) {
+          throw new Error(`its JSON exceeds ${MAX_METADATA_HTTP_RESPONSE_SIZE} bytes`);
+        }
+        signed.set(version, metadata);
       } catch (err) {
         failures.push(`v${version}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
     if (signed.size === 0) throw new Error(`Invalid metadata snapshot: ${failures.join("; ")}`);
-    if (failures.length > 0) debugWarn(`[Announcer] Metadata version not served: ${failures.join("; ")}`);
+    const unserved = failures.join("; ");
+    if (unserved && unserved !== this._warnedFailures) console.warn(`[Announcer] Metadata version not served, so buyers miss the services and prices only it can carry: ${unserved}`);
+    this._warnedFailures = unserved;
     return { seq, signed };
   }
 

@@ -65,6 +65,13 @@ describe('HttpMetadataResolver', () => {
     );
   });
 
+  it('asks for an older version when told to', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(buildMetadata({ version: 20 })), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await new HttpMetadataResolver({ metadataVersion: 20 }).resolve({ host: '1.1.1.1', port: 6882 });
+    expect(fetchMock.mock.calls[0]![1].headers).toEqual({ [METADATA_VERSION_HEADER]: '20' });
+  });
+
   it('limits concurrent metadata fetches', async () => {
     let active = 0;
     let peak = 0;

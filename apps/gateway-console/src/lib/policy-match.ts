@@ -75,9 +75,11 @@ export function combinePolicies(...levels: Array<RoutingPolicy | null | undefine
 function serviceFits(policy: RoutingPolicy, service: Peer['services'][number]): boolean {
   if (policy.allowedModels && !policy.allowedModels.some((model) => model.toLowerCase() === service.service.toLowerCase())) return false
   const over = (price: number | null, cap: number | undefined) => cap !== undefined && price !== null && price > cap
-  if (over(service.inputUsdPerMillion, policy.maxInputUsdPerMillion)) return false
-  if (over(service.outputUsdPerMillion, policy.maxOutputUsdPerMillion)) return false
-  if (over(service.cachedInputUsdPerMillion, policy.maxCachedInputUsdPerMillion ?? policy.maxInputUsdPerMillion)) return false
+  // Older gateways send no cap prices.
+  const prices = service.capPrices ?? service
+  if (over(prices.inputUsdPerMillion, policy.maxInputUsdPerMillion)) return false
+  if (over(prices.outputUsdPerMillion, policy.maxOutputUsdPerMillion)) return false
+  if (over(prices.cachedInputUsdPerMillion, policy.maxCachedInputUsdPerMillion ?? policy.maxInputUsdPerMillion)) return false
   return true
 }
 

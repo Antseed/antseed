@@ -1,84 +1,37 @@
-import { parseJsonObject, extractUsage, type TokenUsage } from '@antseed/api-adapter';
+import { parseJsonObject, extractUsage, UsageTally, type TokenUsage } from '@antseed/api-adapter';
+import type { ServiceTokenPricing } from '@antseed/protocol/peer-metadata';
+import { hasExtendedTokenPricing } from '@antseed/protocol/token-pricing';
 
-export type { TokenUsage };
+export { UsageTally, type TokenUsage };
 export type ResponseUsage = TokenUsage;
 
 /**
  * Parse actual token usage from an LLM provider response body.
  * Handles both JSON and SSE (streaming) responses. Returns zeros
- * if usage data is not found.
+ * if usage data is not found. A split Messages stream is counted whole only for
+ * cache-write or tier `pricing`: older peers, which read each event alone, never
+ * trade at those.
  */
-export function parseResponseUsage(body: Uint8Array): ResponseUsage {
+export function parseResponseUsage(body: Uint8Array, pricing?: ServiceTokenPricing | null): ResponseUsage {
   const parsed = parseJsonObject(body);
   if (parsed) {
     return extractUsage(parsed);
   }
-  return streamUsage(readStreamEvents(new TextDecoder().decode(body)));
-}
-
-const isObject = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-
-/**
- * Whether an event's usage is marked as the upstream's own early estimate (`estimated: true`), read
- * from the usage object `extractUsage` counts: `usage`, else `response.usage`, else `message.usage`.
- */
-function isEstimatedUsage(value: Record<string, unknown>): boolean {
-  const envelope = isObject(value.usage) ? value : isObject(value.response) ? value.response : isObject(value.message) ? value.message : undefined;
-  return isObject(envelope?.usage) && envelope.usage.estimated === true;
+  return streamUsage(readStreamEvents(new TextDecoder().decode(body)), hasExtendedTokenPricing(pricing));
 }
 
 /**
- * The token usage of a stream's events. The input, its fresh part and its cache hits come together
- * from one report, the one with the most input tokens: an Anthropic `message_start` beats a
+ * The token usage of a stream's events. The input, its fresh part, its cache hits and its cache
+ * writes come together from one report, the one with the most input tokens: an Anthropic `message_start` beats a
  * `message_delta` that repeats less. Output is the largest count any event reports. A report marked
  * `estimated` counts only when the stream reports nothing else.
  */
-export function streamUsage(events: Iterable<StreamEvent>): ResponseUsage {
-  const tally = new UsageTally();
+export function streamUsage(events: Iterable<StreamEvent>, mergeSplit = false): ResponseUsage {
+  const tally = new UsageTally(mergeSplit);
   for (const event of events) {
     for (const value of event.values) tally.add(value);
   }
   return tally.usage;
-}
-
-const emptyUsage = (): ResponseUsage => ({ inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 });
-
-/**
- * Folds an answer's usage reports, one at a time, into the usage `streamUsage` reads from them: how a
- * seller bills a response. A colony worker's sealed answer, the clear copy its seller meters and the
- * buyer's check of the two are all read through this, so each counts the same tokens.
- */
-export class UsageTally {
-  private readonly final = emptyUsage();
-  private readonly estimated = emptyUsage();
-  private finalReported = false;
-  private reportedAny = false;
-
-  /** Count one parsed event (or a buffered body): its usage, if it reports any tokens. */
-  add(value: unknown): void {
-    if (!isObject(value)) return;
-    const usage = extractUsage(value);
-    if (usage.inputTokens <= 0 && usage.outputTokens <= 0) return;
-    const estimated = isEstimatedUsage(value);
-    const total = estimated ? this.estimated : this.final;
-    this.reportedAny = true;
-    if (!estimated) this.finalReported = true;
-    if (usage.inputTokens > 0 && usage.inputTokens >= total.inputTokens) {
-      total.inputTokens = usage.inputTokens;
-      total.freshInputTokens = usage.freshInputTokens;
-      total.cachedInputTokens = usage.cachedInputTokens;
-    }
-    total.outputTokens = Math.max(total.outputTokens, usage.outputTokens);
-  }
-
-  /** Whether any report counted tokens. */
-  get reported(): boolean {
-    return this.reportedAny;
-  }
-
-  get usage(): ResponseUsage {
-    return { ...(this.finalReported ? this.final : this.estimated) };
-  }
 }
 
 /** One event of a server-sent event stream: the names its `event:` lines give and the JSON values its data carries. */

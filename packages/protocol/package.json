@@ -85,6 +85,10 @@
       "import": "./dist/peer-pricing.js",
       "types": "./dist/peer-pricing.d.ts"
     },
+    "./token-pricing": {
+      "import": "./dist/token-pricing.js",
+      "types": "./dist/token-pricing.d.ts"
+    },
     "./connection-state": {
       "import": "./dist/connection-state.js",
       "types": "./dist/connection-state.d.ts"

@@ -75,6 +75,14 @@ describe('channel usage accounting', () => {
     expect(tracker.get('req-3')).toBe('model-c');
   });
 
+  it('drops no other request when it tracks one again', () => {
+    const tracker = new RequestServiceTracker(2);
+    tracker.track('req-1', 'model-a');
+    tracker.track('req-2', 'model-b');
+    tracker.track('req-2', 'model-b');
+    expect([tracker.get('req-1'), tracker.get('req-2')]).toEqual(['model-a', 'model-b']);
+  });
+
   it('dedupes counted requests with bounded memory', () => {
     const tracker = new CountedRequestTracker(2);
     tracker.mark('req-1');

@@ -1,7 +1,8 @@
 import net from 'node:net';
 import { once } from 'node:events';
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { WebSocket } from 'ws';
+import { DHTNode, HttpMetadataResolver, METADATA_VERSION_HEADER, PeerLookup } from '@antseed/node/discovery';
 import { isForbiddenIp } from './address-guard.js';
 import { RelayServer } from './server.js';
 import { SellerCache, parseHostPort, parseStaticSellers } from './seller-cache.js';
@@ -401,3 +402,26 @@ describe('parseStaticSellers', () => {
 });
 
 const sellerSockets: net.Socket[] = [];
+
+describe('SellerCache discovery', () => {
+  it('asks sellers for the document they sign without prices a browser buyer can\'t pay', async () => {
+    vi.spyOn(DHTNode.prototype, 'start').mockResolvedValue();
+    vi.spyOn(DHTNode.prototype, 'stop').mockResolvedValue();
+    vi.spyOn(PeerLookup.prototype, 'findAllExhaustive').mockImplementation(async function (this: unknown) {
+      await (this as { config: { metadataResolver: HttpMetadataResolver } }).config.metadataResolver.resolve({ host: '1.1.1.1', port: 6882 });
+      return [20, 21].map((version) => ({ metadata: { peerId: String(version).repeat(20), version } })) as never;
+    });
+    const fetchMock = vi.fn().mockRejectedValue(new Error('offline'));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const cache = new SellerCache({ dht: true, pollIntervalMs: 60_000, staticSellers: [] });
+      await cache.poll();
+      expect(fetchMock.mock.calls[0]![1].headers).toEqual({ [METADATA_VERSION_HEADER]: '20' });
+      // A newer document than asked for is left out.
+      expect([...(cache as unknown as { discovered: Map<string, unknown> }).discovered.keys()]).toEqual(['20'.repeat(20)]);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
+  });
+});

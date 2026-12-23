@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BuyerRequestHandler, isRequestFreeByPrice, isRouteFreeByPrice, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
+import { BuyerRequestHandler, billedTokenPricing, isRequestFreeByPrice, isRouteFreeByPrice, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
 import { ANTSEED_STREAMING_RESPONSE_HEADER, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, VIDEO_TOO_LARGE_CODE } from '@antseed/protocol/http';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
 import { createResponseAuthPayload, hashRequest } from './response-auth.js';
+import { BuyerPaymentNegotiator } from './buyer-payment-negotiator.js';
+import { estimateTokensFromBytesSampled } from './pricing.js';
 import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability, type WorkerE2EClient } from './worker-e2e.js';
 import { Wallet } from 'ethers';
 import { createStreamingAdapter } from '@antseed/api-adapter';
@@ -73,7 +75,7 @@ function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHea
     trackFreeUsageRequestService: vi.fn(),
     prepareFreeUsageOpen: vi.fn(async () => {}),
     estimateCostFromResponse: vi.fn(),
-    bpm: { clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false) },
+    bpm: { getRequestBilling: vi.fn(), keepRequestBilling: vi.fn(), clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false) },
     handle402,
     applyExternalSpendingAuth: vi.fn(async () => {}),
   };
@@ -195,6 +197,69 @@ describe('BuyerRequestHandler payment negotiation', () => {
       // Sent, then ended with no answer.
       expect(negotiator.bpm.endPaidRequest, ending).toHaveBeenCalledWith(makePeer().peerId, request.requestId, false, true);
     }
+  });
+
+  it('ends a cancelled image request whose body is too deeply nested to write again, and bounds it by its bytes', async () => {
+    const { negotiator } = makeHandler([]);
+    const recordDeliveredResponse = vi.fn();
+    const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+    const real = Object.assign(Object.create(BuyerPaymentNegotiator.prototype) as BuyerPaymentNegotiator, { _bpm: { getRequestBilling: () => ({ tokenPricing: pricing }), recordDeliveredResponse } });
+    const handler = new BuyerRequestHandler({}, {
+      localPeerId: toPeerId('4'.repeat(40)),
+      negotiator: { ...negotiator, estimateCostFromPartialResponse: real.estimateCostFromPartialResponse.bind(real) } as never,
+      verificationStorage: null,
+      verificationSampler: null,
+      getConnection: async () => ({ state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn(), channelBinding: null }) as never,
+      getMux: () => ({ sendProxyRequest: vi.fn(), cancelProxyRequest: vi.fn(), activeRequestCount: () => 1 } as never),
+      getVerificationMux: () => ({}) as never,
+      registerPaymentMux: vi.fn(),
+    });
+    const image = '{"type":"image_url","image_url":{"url":"https://example.com/seed.png"}}';
+    const body = Buffer.from(`{"model":"k3","messages":[{"role":"user","content":[${image}]}],"metadata":${'['.repeat(20_000)}${']'.repeat(20_000)}}`);
+    const abort = new AbortController();
+    const pending = handler.sendRequest(chatPeer(), { ...chatRequest(), body }, undefined, { signal: abort.signal });
+    setTimeout(() => abort.abort(), 5);
+    await expect(pending).rejects.toThrow(/aborted/);
+    expect(recordDeliveredResponse.mock.calls[0]![2]).toEqual({ costUsdc: BigInt(estimateTokensFromBytesSampled(body)), cutOff: true });
+  });
+
+  it('refuses a request that names a provider without the model while another provider of the seller has it', async () => {
+    const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+    const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+    const seller = (services: Record<string, Record<string, object>>, extra: object = {}) => ({
+      ...makePeer(), providers: Object.keys(services), providerServiceApiProtocols: {}, providerServiceUnitBillingModels: {},
+      providerPricing: Object.fromEntries(Object.entries(services).map(([name, prices]) => [name, { defaults: pricing, services: prices }])), ...extra,
+    } as unknown as BuyerPeerView);
+    const send = async (peer: BuyerPeerView, provider?: string, request = chatRequest()) => {
+      const { handler, sendProxyRequest, negotiator } = makeHandler([ACCEPTED]);
+      const refused = await handler.sendRequest(peer, { ...request, headers: { ...request.headers, 'x-antseed-spending-auth': 'client-signed', ...(provider ? { 'x-antseed-provider': provider } : {}) } })
+        .then(() => null, (error: Error) => error.message);
+      const sent = (sendProxyRequest.mock.calls[0] as unknown as [SerializedHttpRequest] | undefined)?.[0].headers['x-antseed-provider'];
+      // An authorization the client signed itself makes the seller reserve on-chain, so a refusal comes first.
+      if (refused) expect([sent, negotiator.trackRequestBillingContext.mock.calls.length]).toEqual([undefined, 0]);
+      expect(negotiator.applyExternalSpendingAuth).toHaveBeenCalledTimes(refused ? 0 : 1);
+      return refused ?? sent;
+    };
+    const other = { other: pricing };
+    const paid = seller({ A: other, b: { k3: pricing } });
+    const refusal = /Provider "a" of .* does not offer "k3".*x-antseed-provider header.*refresh/;
+    expect(await send(paid, 'a')).toMatch(refusal);
+    // A paid image costs nothing per token.
+    const image = { ...chatRequest(), path: '/v1/images/generations', body: Buffer.from(JSON.stringify({ model: 'k3', prompt: 'a cat' })) };
+    const perImage = { version: 1, components: [{ quantityType: 'output_images', unitSize: 1, priceUsd: 0.05 }] };
+    expect(await send(seller({ A: other, b: { k3: free } }, { providerServiceUnitBillingModels: { b: { services: { k3: { 'openai-images': perImage } } } } }), 'a', image)).toMatch(refusal);
+
+    // Free as listed, but the seller can fall back to a provider that isn't.
+    expect(await send(seller({ A: other, b: { k3: free } }), 'a')).toMatch(refusal);
+
+    // Served: a name written another way that has the model, no name, a name the seller doesn't announce, and a model nobody lists.
+    expect(await send(seller({ A: other, b: { k3: pricing }, a: { k3: pricing } }), 'A')).toBe('A');
+    expect(await send(paid)).toBe('b');
+    expect(await send(paid, 'gone')).toBe('b');
+    expect(await send(seller({ A: other, b: other }), 'a')).toBe('a');
+    // Video has its own check, for a retrieve too.
+    const retrieve = { ...makeRequest({ 'x-antseed-service': 'video-model' }), path: '/api/v1/video/retrieve', body: Buffer.from(JSON.stringify({ model: 'video-model', queue_id: 'job' })) };
+    expect(await send({ ...makePeer(), providers: ['a', 'venice'] }, 'a', retrieve)).toMatch(/advertised unit pricing/);
   });
 
   it('bounds nothing for an attempt the caller gave up before it was sent', async () => {
@@ -406,6 +471,19 @@ describe('BuyerRequestHandler free-tier delegations', () => {
 });
 
 describe('BuyerRequestHandler provider binding', () => {
+  it("keeps a request's billing only where this seller's own route prices it, not what another seller left under its id", async () => {
+    // No route: no model named, or a seller whose providers aren't known yet.
+    const unnamed = { ...chatRequest(), body: Buffer.from('{"messages":[]}') };
+    for (const [peer, request, kept] of [
+      [chatPeer(), chatRequest(), true], [chatPeer(), unnamed, false], [{ ...chatPeer(), providers: [] }, chatRequest(), false],
+    ] as const) {
+      const { handler, negotiator, sendProxyRequest } = makeHandler([response(200, {})]);
+      negotiator.bpm.getRequestBilling.mockReturnValue({ context: { sellerPeerId: 'another seller' } });
+      await handler.sendRequest(peer, request);
+      expect([sendProxyRequest.mock.calls.length, negotiator.bpm.keepRequestBilling.mock.calls.length > 0]).toEqual([1, kept]);
+    }
+  });
+
   it('names the provider it bills the request under', async () => {
     const { handler, sendProxyRequest } = makeHandler([ACCEPTED]);
     await handler.sendRequest(makePeer(), makeRequest());
@@ -476,6 +554,36 @@ describe('stripPeerControlledResponseHeaders', () => {
       body: new Uint8Array(),
     };
     expect(stripPeerControlledResponseHeaders(response).headers).toEqual({ 'content-type': 'application/json' });
+  });
+});
+
+describe('billedTokenPricing', () => {
+  const flat = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd });
+  const peer = {
+    ...makePeer(), providers: ['OpenAI', 'openai', 'b'], defaultInputUsdPerMillion: 7, defaultOutputUsdPerMillion: 7,
+    providerPricing: {
+      OpenAI: { defaults: flat(1), services: { m: flat(90), 'm-1': flat(2) } },
+      openai: { defaults: flat(1), services: { m: flat(3) } },
+      b: { defaults: flat(1) },
+    },
+  } as BuyerPeerView;
+  const price = (model: string, headers: Record<string, string> = {}) => billedTokenPricing(peer, {
+    requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers, body: new TextEncoder().encode(JSON.stringify({ model })),
+  })?.inputUsdPerMillion;
+
+  it('is that of the provider and exact service the buyer is billed under, with or without a content type', () => {
+    expect(price('m')).toBe(90);
+    expect(price('m', { 'content-type': 'application/json', 'x-antseed-provider': 'openai' })).toBe(90);
+    expect(price('m-1')).toBe(2);
+  });
+
+  it('is that of the spelling of a named provider that has the service', () => {
+    const variants = { ...peer, providers: ['B', 'openai', 'b'], providerPricing: { ...peer.providerPricing, B: { defaults: flat(1) }, b: { defaults: flat(1), services: { m: flat(4) } } } } as BuyerPeerView;
+    expect(billedTokenPricing(variants, { requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers: { 'x-antseed-provider': 'b' }, body: new TextEncoder().encode('{"model":"m"}') })?.inputUsdPerMillion).toBe(4);
+  });
+
+  it('is what the session is priced by when no provider can be billed for the service', () => {
+    expect(price('unknown', { 'x-antseed-provider': 'b' })).toBe(7);
   });
 });
 

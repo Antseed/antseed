@@ -25,6 +25,8 @@ import {
   buyerFault,
   computeTrustScore,
   requestBodyService,
+  METADATA_VERSION,
+  billedTokenPricing,
   type ModelRoutingPreferences,
   type RouteSelectionContext,
   type RouteRecommendation,
@@ -54,7 +56,7 @@ import {
   makeVerifierReach,
   mergeJsonStateFile,
   parsePeerPinnedService,
-  parsePersistedPeers,
+  parsePersistedPeers as parseSavedPeers,
   rewritePeerPinnedServiceInBody,
   sanitizePeerBuyerFaultMarker,
   selectCandidatePeersForRouting,
@@ -71,6 +73,14 @@ import {
 /** The proxy's conversation store, typed, without widening the proxy's API. */
 function conversationStoreForTest(proxy: BuyerProxy): ConversationStore {
   return proxy['_conversations']
+}
+
+/** Reads a saved list as this release writes it: with the mark on every entry. */
+const parsePersistedPeers: typeof parseSavedPeers = (parsed, ...limits) => {
+  const saved = (parsed as { discoveredPeers?: unknown } | null)?.discoveredPeers
+  return parseSavedPeers(Array.isArray(saved)
+    ? { discoveredPeers: saved.map((entry) => ({ ...entry, metadataVersion: METADATA_VERSION })) }
+    : parsed, ...limits)
 }
 
 /** Peer ids in the discovered peer list a buyer saved to `dir`. */
@@ -1768,6 +1778,142 @@ for (const contentType of ['text/plain;charset=UTF-8', 'application/x-www-form-u
   })
 }
 
+test('a pinned JSON request sent as text/plain goes through the provider with its model, priced as that one, and stays a stream', async () => {
+  const flat = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
+  const chat = ['openai-chat-completions' as const]
+  const seller: PeerInfo = {
+    ...makePeer('a', ['other', 'openai']),
+    providerPricing: { other: { defaults: flat(1), services: { 'glm-4': flat(1) } }, openai: { defaults: flat(1), services: { 'glm-5': flat(4) } } },
+    providerServiceApiProtocols: { other: { services: { 'glm-4': chat } }, openai: { services: { 'glm-5': chat } } },
+  }
+  const events = 'data: {"choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\ndata: [DONE]\n\n'
+  for (const [cap, stream, named] of [[4, false], [4, true], [3, true], [4, false, 'other']] as Array<[number, boolean, string?]>) {
+    const proxy = makeBuyerProxyWithPeers([seller], [seller], permissiveRouter(), undefined, undefined, undefined, { maxPricing: flat(cap) })
+    const sent: SerializedHttpRequest[] = []
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+      sent.push(request)
+      return stream
+        ? { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(events) }
+        : jsonResponse(request.requestId, 200, { ok: true })
+    }
+    const body = { model: 'glm-5', messages: [], stream }
+    const response = await invokeProxy(proxy, makeProxyRequest({ headers: { 'content-type': 'text/plain;charset=UTF-8', 'x-antseed-pin-peer': seller.peerId, ...(named ? { 'x-antseed-provider': named } : {}) }, body }))
+    if (cap < 4) {
+      assert.equal(response.statusCode, 502, response.body)
+      assert.deepEqual(sent, [])
+      continue
+    }
+    assert.equal(response.statusCode, 200, response.body)
+    if (stream) assert.equal(response.body, events)
+    // The proxy reads no model, so it names no provider of its own: the buyer picks and names the one it bills.
+    assert.equal(sent[0]!.headers['x-antseed-provider'], named)
+    assert.deepEqual(JSON.parse(Buffer.from(sent[0]!.body).toString()), body)
+    if (!named) assert.equal(billedTokenPricing(seller, sent[0]!)?.inputUsdPerMillion, 4)
+  }
+
+  // Two providers have it: the one that speaks the request's protocol is named, not the first.
+  const both: PeerInfo = {
+    ...seller, providers: ['claude', 'openai'],
+    providerPricing: { claude: { defaults: flat(1), services: { 'glm-5': flat(1) } }, openai: seller.providerPricing!['openai']! },
+    providerServiceApiProtocols: { claude: { services: { 'glm-5': ['anthropic-messages'] } }, openai: { services: { 'glm-5': chat } } },
+  }
+  const proxy = makeBuyerProxyWithPeers([both], [both], permissiveRouter())
+  let sent: SerializedHttpRequest | undefined
+  captureProxyRequests(proxy, (request) => { sent = request })
+  // As for a model nobody lists.
+  for (const model of ['glm-5', 'unlisted']) {
+    await invokeProxy(proxy, makeProxyRequest({ headers: { 'content-type': 'text/plain', 'x-antseed-pin-peer': both.peerId }, body: { model, messages: [] } }))
+    assert.equal(sent!.headers['x-antseed-provider'], 'openai', model)
+  }
+
+  // Each provider spells the model its own way: the buyer reads the exact one.
+  const spelled: PeerInfo = {
+    ...seller, providers: ['other', 'openai'],
+    providerPricing: { other: { defaults: flat(1), services: { 'glm-5': flat(1) } }, openai: { defaults: flat(1), services: { 'GLM-5': flat(4) } } },
+    providerServiceApiProtocols: { other: { services: { 'glm-5': chat } }, openai: { services: { 'GLM-5': chat } } },
+  }
+  const spelledProxy = makeBuyerProxyWithPeers([spelled], [spelled], permissiveRouter())
+  captureProxyRequests(spelledProxy, (request) => { sent = request })
+  await invokeProxy(spelledProxy, makeProxyRequest({ headers: { 'content-type': 'text/plain', 'x-antseed-pin-peer': spelled.peerId }, body: { model: 'GLM-5', messages: [] } }))
+  assert.equal(sent!.headers['x-antseed-provider'], undefined)
+})
+
+test('the local router does not refuse a pin for a default price or a second spelling that is not billed, and the cap still judges the billed price', async () => {
+  const flat = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
+  const form = '--b\r\nContent-Disposition: form-data; name="model"\r\n\r\nm\r\n--b\r\nContent-Disposition: form-data; name="image"; filename="a.png"\r\nContent-Type: image/png\r\n\r\nPNG\r\n--b--\r\n'
+  const text = { protocol: 'openai-chat-completions', headers: { 'content-type': 'text/plain;charset=UTF-8' }, body: { model: 'm', messages: [] } }
+  const image = { protocol: 'openai-images', path: '/v1/images/edits', headers: { 'content-type': 'multipart/form-data; boundary=b' }, rawBody: form }
+  const json = { ...text, headers: { 'content-type': 'application/json' } }
+  const maxPricing = flat(3)
+  const router = await localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: maxPricing }) })
+  const send = async ({ protocol, ...request }: typeof text | typeof image, [first, second]: [string, string], price: number, named?: string): Promise<number> => {
+    const seller = makePeer('a', [first, second])
+    seller.reputationScore = 90
+    seller.providerPricing = { [first]: { defaults: flat(1), services: {} }, [second]: { defaults: flat(9), services: { m: flat(price) } } }
+    seller.providerServiceApiProtocols = { [first]: { services: { other: ['anthropic-messages'] } }, [second]: { services: { m: [protocol] } } } as PeerInfo['providerServiceApiProtocols']
+    const proxy = makeBuyerProxyWithPeers([seller], [seller], router, undefined, undefined, undefined, { maxPricing })
+    let sent = 0
+    captureProxyRequests(proxy, () => { sent += 1 })
+    const headers = { ...request.headers, 'x-antseed-pin-peer': seller.peerId, ...(named ? { 'x-antseed-provider': named } : {}) }
+    const { statusCode } = await invokeProxy(proxy, makeProxyRequest({ ...request, headers }))
+    assert.equal(sent, statusCode === 200 ? 1 : 0)
+    return statusCode
+  }
+  for (const [name, request] of Object.entries({ text, image, json })) {
+    assert.equal(await send(request, ['a', 'b'], 2), 200, name)
+    assert.equal(await send(request, ['a', 'b'], 4), 502, name)
+  }
+  // Two names that differ only in case, and one the request names itself: judged by its default, as before.
+  assert.equal(await send(json, ['B', 'b'], 2), 200)
+  assert.equal(await send(json, ['B', 'b'], 4), 502)
+  assert.equal(await send(text, ['a', 'b'], 2, 'b'), 502)
+})
+
+test('a pin is asked of the router once and without a provider, and again with it only for a seller with cache-write or long-context prices', async () => {
+  const flat = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
+  const local = async (cap: number) => localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: flat(cap) }) })
+  const send = async (router: any, cap: number, prices: Record<string, Record<string, object>>, protocols: Record<string, Record<string, string[]>>, request: object = {}) => {
+    const seller = makePeer('a', Object.keys(prices))
+    seller.reputationScore = 90
+    seller.providerPricing = Object.fromEntries(Object.entries(prices).map(([name, { defaults, ...services }]) => [name, { defaults, services }])) as unknown as PeerInfo['providerPricing']
+    seller.providerServiceApiProtocols = Object.fromEntries(Object.entries(protocols).map(([name, services]) => [name, { services }])) as PeerInfo['providerServiceApiProtocols']
+    const proxy = makeBuyerProxyWithPeers([seller], [seller], router, undefined, undefined, undefined, { maxPricing: flat(cap) })
+    let sent: string | undefined
+    captureProxyRequests(proxy, (forwarded) => { sent = forwarded.headers['x-antseed-provider'] })
+    const { headers, ...rest } = { headers: {}, body: { model: 'm', messages: [] }, ...request }
+    const { statusCode } = await invokeProxy(proxy, makeProxyRequest({ ...rest, headers: { ...headers, 'x-antseed-pin-peer': seller.peerId } }))
+    return [statusCode, sent]
+  }
+  const chat = { m: ['openai-chat-completions'] }
+
+  // The first provider is over the cap, the second one is billed. A flat price is refused as before there were others.
+  for (const [first, expected] of [
+    [flat(9), [502, undefined]],
+    [{ ...flat(2), contextTiers: [{ aboveInputTokens: 1_000, ...flat(9) }] }, [200, 'second']],
+    [{ ...flat(2), cacheWriteUsdPerMillion: 20 }, [200, 'second']],
+  ] as const) {
+    assert.deepEqual(await send(await local(5), 5, { first: { defaults: flat(1), m: first }, second: { defaults: flat(1), m: flat(1) } }, { first: chat, second: chat }), expected)
+  }
+
+  // The router reads no model from a form, so it judges the first provider's default. That one has only a service with the new prices.
+  const form = '--b\r\nContent-Disposition: form-data; name="model"\r\n\r\nm\r\n--b\r\nContent-Disposition: form-data; name="image"; filename="a.png"\r\nContent-Type: image/png\r\n\r\nPNG\r\n--b--\r\n'
+  assert.deepEqual(await send(await local(5), 5,
+    { first: { defaults: flat(15), other: { ...flat(3), cacheWriteUsdPerMillion: 5 } }, second: { defaults: flat(0), m: flat(0) } },
+    { first: { other: ['anthropic-messages'] }, second: { m: ['openai-images'] } },
+    { path: '/v1/images/edits', headers: { 'content-type': 'multipart/form-data; boundary=b' }, body: undefined, rawBody: form }), [200, 'second'])
+
+  // Without a model the proxy can't show a gateway policy the price per image, so the provider that has it is no way around a refusal.
+  assert.deepEqual(await send(await local(3), 3, { a: { defaults: flat(9), chat: flat(9) }, b: { defaults: flat(0), m: flat(0) } },
+    { a: { chat: chat.m }, b: { m: ['openai-images'] } },
+    { path: '/v1/images/generations', headers: { 'content-type': 'text/plain' }, body: { model: 'm', prompt: 'a tree' } }), [502, undefined])
+
+  // A router may take a named provider for the client's own choice.
+  const asked: Array<string | undefined> = []
+  const other = { allowsPeerForPolicy: (request: SerializedHttpRequest) => { asked.push(request.headers['x-antseed-provider']); return asked.at(-1) !== undefined }, onResult: () => {} }
+  assert.deepEqual(await send(other, 3, { b: { defaults: flat(1), m: flat(1) } }, { b: chat }), [502, undefined])
+  assert.deepEqual(asked, [undefined])
+})
+
 test('a multipart request reaches the seller naming the routed service', async () => {
   const boundary = 'form-boundary'
   const peer = makePeer('a', ['openai'])
@@ -2038,7 +2184,7 @@ function makeBuyerProxyWithPeers(
   now?: () => number,
   routingPreferences?: ModelRoutingPreferences,
   modelRoutingClient?: ModelRoutingClientApi,
-  options: Pick<BuyerProxyConfig, 'referencePrices' | 'maxVideoDownloadBytes' | 'telemetry'> = {},
+  options: Pick<BuyerProxyConfig, 'referencePrices' | 'maxVideoDownloadBytes' | 'telemetry' | 'maxPricing'> = {},
 ): BuyerProxy {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
@@ -3019,6 +3165,32 @@ test('model-only request applies a cached-input pricing reputation penalty', asy
 
   assert.equal(res.statusCode, 200)
   assert.equal(selectedPeerId, priced.peerId)
+})
+
+test('the cached-input penalty follows the prices of the tier a request reaches', async () => {
+  const seller = (id: string, reputation: number, pricing: object): PeerInfo => {
+    const peer = makePeer(id, ['openai'])
+    peer.reputationScore = reputation
+    peer.providerPricing = { openai: { defaults: BASE, services: { 'cache-model': { ...BASE, ...pricing } } } } as PeerInfo['providerPricing']
+    peer.providerServiceApiProtocols = { openai: { services: { 'cache-model': ['openai-chat-completions'] } } }
+    return peer
+  }
+  const BASE = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+  const tier = (cached: object) => ({ contextTiers: [{ aboveInputTokens: 1_000, ...BASE, ...cached }] })
+  const cached = { cachedInputUsdPerMillion: 0.1 }
+  const strong = seller('a', 90, tier(cached))
+  const steady = seller('b', 75, { ...cached, ...tier(cached) })
+  const proxy = makeBuyerProxyWithPeers([strong, steady], [strong, steady], permissiveRouter())
+  let selected = ''
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    selected = peer.peerId
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ ok: true })) }
+  }
+  const send = (content: string) => invokeProxy(proxy, makeProxyRequest({ body: { model: 'cache-model', messages: [{ role: 'user', content }] } }))
+  await send('Hi')
+  assert.equal(selected, steady.peerId)
+  await send('Hello there. '.repeat(2_000))
+  assert.equal(selected, strong.peerId)
 })
 
 test('model-only routing cuts a live DIFF service to 10% and excludes it under the trust minimum', async () => {
@@ -8815,6 +8987,44 @@ test(`the seller's own deadline stops while the buyer negotiates its 402`, async
   assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 0)
 })
 
+test('a seller list saved by a buyer that can\'t read long-context prices is not restored, so a cap sees them', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'antseed-upgrade-'))
+  try {
+    const flat = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
+    const chat = ['openai-chat-completions']
+    const seller = (services: Record<string, object>): PeerInfo => ({
+      ...makePeer('a', ['p']), lastSeen: Date.now(), reputationScore: 90,
+      providerPricing: { p: { defaults: flat, services } },
+      providerServiceApiProtocols: { p: { services: Object.fromEntries(Object.keys(services).map((id) => [id, chat])) } },
+    } as unknown as PeerInfo)
+    const other = { other: flat }
+    const now = seller({ ...other, m: { ...flat, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 1.25, outputUsdPerMillion: 1.25 }] } })
+    const writer = new BuyerProxy({ port: 0, dataDir, node: { router: null } as any })
+    ;(writer as any)._cachedPeers = [seller(other)]
+    const saved = (writer as any)._peersStatePatch()
+    // An older release writes the same entries without the mark, over a file a newer one wrote before.
+    const older = { ...saved, discoveredPeers: saved.discoveredPeers.map(({ metadataVersion: _mark, ...entry }: Record<string, unknown>) => entry) }
+    for (const [file, restored] of [[saved, 1], [older, 0]] as const) {
+      await writeFile(join(dataDir, 'buyer.state.json'), JSON.stringify(file))
+      const sent: string[] = []
+      const proxy = new BuyerProxy({
+        port: 0, dataDir, maxPricing: flat,
+        node: { router: permissiveRouter(), discoverPeers: async () => [now], sendRequest: async (_peer: PeerInfo, request: SerializedHttpRequest) => { sent.push(request.requestId); return jsonResponse(request.requestId, 200, {}) } } as any,
+      })
+      await (proxy as any)._hydratePeersFromStateFile()
+      assert.equal((proxy as any)._cachedPeers.length, restored)
+      if (restored) continue
+      const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'm', messages: [] }, headers: { 'x-antseed-pin-peer': now.peerId } }))
+      assert.equal(response.statusCode, 502)
+      assert.match(response.body, /outside your buyer routing policy/)
+      assert.deepEqual(sent, [])
+      await (proxy as any)._flushPeerState()
+    }
+  } finally {
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 3 })
+  }
+})
+
 test('seller health survives a restart', async () => {
   const dataDir = await mkdtemp(join(tmpdir(), 'antseed-health-'))
   try {
@@ -10361,4 +10571,279 @@ test('disconnect after an empty native stream start frame does not retry another
   assert.equal(attempts.length, 1)
   assert.equal(attempts[0]!['outcome'], 'failed')
   assert.equal(attempts[0]!['failure_reason'], 'seller_dropped_before_output')
+})
+
+test('the proxy enforces buyer.maxPricing on context tiers and cache writes itself, under a router that knows only base prices', async () => {
+  const base = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+  const dearTier = { ...base, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 900, outputUsdPerMillion: 900 }] }
+  const seller = (id: string, provider: string, services: Record<string, object>): PeerInfo => {
+    const peer = makePeer(id, [provider])
+    peer.reputationScore = 90
+    peer.providerPricing = { [provider]: { defaults: base, services } } as PeerInfo['providerPricing']
+    peer.providerServiceApiProtocols = { [provider]: { services: Object.fromEntries(Object.keys(services).map((service) => [service, ['openai-chat-completions']])) } } as PeerInfo['providerServiceApiProtocols']
+    return peer
+  }
+  const tier = seller('a', 'openai', { 'kimi-k3': dearTier })
+  const write = seller('b', 'openai', { 'kimi-k3': { ...base, cacheWriteUsdPerMillion: 10.5 } })
+  const mixedCase = seller('c', 'OpenAI', { 'kimi-k3': dearTier })
+  // Two providers whose names differ only in case: the buyer is billed by the first.
+  const twoCases = seller('e', 'openai', { 'kimi-k3': base })
+  twoCases.providers = ['OpenAI', 'openai']
+  twoCases.providerPricing = { ...mixedCase.providerPricing, ...twoCases.providerPricing }
+  twoCases.providerServiceApiProtocols = { ...mixedCase.providerServiceApiProtocols, ...twoCases.providerServiceApiProtocols }
+  // Within the caps, beside another service of the same seller that is not.
+  const within = seller('d', 'openai', { 'kimi-k3': { ...base, cacheWriteUsdPerMillion: 10 }, 'glm-5.3': dearTier })
+  const peers = [tier, write, mixedCase, twoCases, within]
+  const baseOnlyRouter = { allowsPeerForPricing: () => true, onResult: () => {} }
+  const proxy = makeBuyerProxyWithPeers(peers, peers, baseOnlyRouter, undefined, undefined, undefined, { maxPricing: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 } })
+  const reached: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    reached.push(peer.peerId)
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ ok: true })) }
+  }
+  const send = (headers: Record<string, string> = {}) => invokeProxy(proxy, makeProxyRequest({ body: { model: 'kimi-k3', messages: [] }, headers }))
+
+  for (let i = 0; i < 4; i += 1) assert.equal((await send()).statusCode, 200)
+  assert.deepEqual([...new Set(reached)], [within.peerId])
+  reached.length = 0
+  // Billing reads the model from the JSON whether or not the request names its content type.
+  for (const peer of [tier, write, mixedCase, twoCases]) {
+    for (const contentType of ['application/json', '']) assert.equal((await send({ 'x-antseed-pin-peer': peer.peerId, 'content-type': contentType })).statusCode, 502)
+  }
+  assert.deepEqual(reached, [])
+  assert.equal((await send({ 'x-antseed-pin-peer': within.peerId })).statusCode, 200)
+})
+
+test('a pin through a seller\'s affordable provider is not refused for the price of its other one', async () => {
+  const base = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
+  const seller = makePeer('a', ['first', 'second'])
+  seller.reputationScore = 90
+  seller.providerPricing = {
+    first: { defaults: base, services: { 'kimi-k3': { inputUsdPerMillion: 2, outputUsdPerMillion: 2, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] } } },
+    second: { defaults: base, services: { 'kimi-k3': base } },
+  }
+  const chat = { services: { 'kimi-k3': ['openai-chat-completions'] } }
+  seller.providerServiceApiProtocols = { first: chat, second: chat } as PeerInfo['providerServiceApiProtocols']
+  const maxPricing = { inputUsdPerMillion: 5, outputUsdPerMillion: 5 }
+  const router = await localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: maxPricing }) })
+  const proxy = makeBuyerProxyWithPeers([seller], [seller], router, undefined, undefined, undefined, { maxPricing })
+  const providers: Array<string | undefined> = []
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+    providers.push(request.headers['x-antseed-provider'])
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ ok: true })) }
+  }
+  const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'kimi-k3', messages: [] }, headers: { 'x-antseed-pin-peer': seller.peerId } }))
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(providers, ['second'])
+})
+
+for (const [name, first, second, served] of [
+  ['a long-context offer over the cap does not hide a flat one within it',
+    { inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 10, outputUsdPerMillion: 1 }] },
+    { inputUsdPerMillion: 2, outputUsdPerMillion: 1 }, 'second'],
+  ['a flat offer over the cap does not hide a long-context one within it',
+    { inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 3, outputUsdPerMillion: 5 }] },
+    { inputUsdPerMillion: 4, outputUsdPerMillion: 1 }, 'first'],
+  ['the cheapest base price wins among offers within the cap',
+    { inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 3, outputUsdPerMillion: 5 }] },
+    { inputUsdPerMillion: 2, outputUsdPerMillion: 1 }, 'first'],
+] as const) {
+  test(`one seller, two prices for a model: ${name}`, async () => {
+    const seller = makePeer('a', ['first', 'second'])
+    seller.reputationScore = 90
+    seller.providerPricing = Object.fromEntries(Object.entries({ first, second }).map(([provider, price]) =>
+      [provider, { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'kimi-k3': price } }])) as unknown as PeerInfo['providerPricing']
+    const chat = { services: { 'kimi-k3': ['openai-chat-completions'] } }
+    seller.providerServiceApiProtocols = { first: chat, second: chat } as PeerInfo['providerServiceApiProtocols']
+    const maxPricing = { inputUsdPerMillion: 3, outputUsdPerMillion: 5 }
+    const router = await localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: maxPricing }) })
+    const proxy = makeBuyerProxyWithPeers([seller], [seller], router, undefined, undefined, undefined, { maxPricing })
+    const providers: Array<string | undefined> = []
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+      providers.push(request.headers['x-antseed-provider'])
+      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ ok: true })) }
+    }
+    for (const headers of [{}, { 'x-antseed-pin-peer': seller.peerId }] as Array<Record<string, string>>) {
+      assert.equal((await invokeProxy(proxy, makeProxyRequest({ body: { model: 'kimi-k3', messages: [] }, headers }))).statusCode, 200)
+    }
+    assert.deepEqual(providers, [served, served])
+  })
+}
+
+/** A buyer with one seller per id, each announcing `kimi-k3` at the prices given per provider, that records where requests go. */
+function sellersOfKimi(sellers: Record<string, Record<string, object>>, preferences?: ModelRoutingPreferences, client?: ModelRoutingClientApi) {
+  const flat = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
+  const peers = Object.entries(sellers).map(([id, providers]) => {
+    const peer = makePeer(id, Object.keys(providers))
+    peer.reputationScore = 90
+    const each = <T>(value: (provider: string) => T) => Object.fromEntries(Object.keys(providers).map((provider) => [provider, value(provider)]))
+    peer.providerPricing = each((provider) => ({ defaults: flat, services: { 'kimi-k3': providers[provider] } })) as unknown as PeerInfo['providerPricing']
+    peer.providerServiceApiProtocols = each(() => ({ services: { 'kimi-k3': ['openai-chat-completions'] } })) as unknown as PeerInfo['providerServiceApiProtocols']
+    return peer
+  })
+  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), undefined, preferences, client)
+  const sent: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    sent.push(`${peer.peerId[0]}/${request.headers['x-antseed-provider']}/${JSON.parse(Buffer.from(request.body).toString()).model}`)
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
+  }
+  const chat = async (content: string, headers: Record<string, string> = {}) => {
+    sent.length = 0
+    const { statusCode } = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'kimi-k3', messages: [{ role: 'user', content }] }, headers }))
+    assert.equal(statusCode, 200)
+    return sent[0]
+  }
+  return { proxy, peers, chat, sent }
+}
+
+test('a seller\'s offers for a model are compared at the context tier the request reaches, automatic and pinned', async () => {
+  const { chat, peers } = sellersOfKimi({ a: {
+    tiered: { inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 8, outputUsdPerMillion: 8 }] },
+    flat: { inputUsdPerMillion: 3, outputUsdPerMillion: 3 },
+  } })
+  for (const headers of [{}, { 'x-antseed-pin-peer': peers[0]!.peerId }] as Array<Record<string, string>>) {
+    assert.equal(await chat('Hi', headers), 'a/tiered/kimi-k3')
+    assert.equal(await chat('Hello there. '.repeat(2_000), headers), 'a/flat/kimi-k3')
+  }
+})
+
+test('automatic routing compares a seller whose cache writes cost more than input by the cache-write price, between and within sellers', async () => {
+  const surcharge = { inputUsdPerMillion: 1, outputUsdPerMillion: 1, cacheWriteUsdPerMillion: 5 }
+  const flat = { inputUsdPerMillion: 2, outputUsdPerMillion: 1 }
+  assert.equal(await sellersOfKimi({ a: { openai: surcharge }, b: { openai: flat } }, priceAndTrustPreferences).chat('Hi'), 'b/openai/kimi-k3')
+  assert.equal(await sellersOfKimi({ a: { first: surcharge, second: flat } }).chat('Hi'), 'a/second/kimi-k3')
+  // A cache-write price below the input price is not used: input that is not written costs more than it.
+  assert.equal(await sellersOfKimi({ a: { openai: { ...flat, inputUsdPerMillion: 3, cacheWriteUsdPerMillion: 1 } }, b: { openai: flat } }, priceAndTrustPreferences).chat('Hi'), 'b/openai/kimi-k3')
+})
+
+test('a cached price does not mark down another seller when the gateway policy or the buyer refuses the one that has it', async () => {
+  const base = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
+  const discounted = { ...base, cachedInputUsdPerMillion: 0.1, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9, cachedInputUsdPerMillion: 0.9 }] }
+  // Trust 90, or 45 for a seller without the discount another one offers; the buyer's minimum is 60.
+  const eligible = async (preferences: ModelRoutingPreferences, policy: object | null) => {
+    const { proxy } = sellersOfKimi({ a: { openai: base }, b: { openai: discounted } }, preferences)
+    const candidates = await (proxy as any)._routePreview('kimi-k3', policy) as Array<{ peerId: string; eligible: boolean; reasons: string[] }>
+    return candidates.filter((candidate) => candidate.eligible).map((candidate) => candidate.peerId[0])
+  }
+  assert.deepEqual(await eligible(priceAndTrustPreferences, null), ['b'])
+  assert.deepEqual(await eligible(priceAndTrustPreferences, { maxInputUsdPerMillion: 5 }), ['a'])
+  assert.deepEqual(await eligible({ ...priceAndTrustPreferences, blockedPeerIds: ['b'.repeat(40)] }, null), ['a'])
+  assert.deepEqual(await eligible({ ...priceAndTrustPreferences, blockedPeerIds: ['b'.repeat(40)] }, {}), ['a'])
+  // Nor when a strict route for the model leaves that seller out.
+  const route = (strict: boolean) => ({ modelRoutes: { 'kimi-k3': { peerIds: ['a'.repeat(40)], strict } } })
+  assert.deepEqual(await eligible(priceAndTrustPreferences, route(true)), ['a'])
+  assert.deepEqual(await eligible(priceAndTrustPreferences, route(false)), ['b'])
+})
+
+test('a provider over the price cap does not hide the seller\'s other one in a route preview', async () => {
+  const { proxy } = sellersOfKimi({ a: { first: { inputUsdPerMillion: 9, outputUsdPerMillion: 1 }, second: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } })
+  const [candidate] = await (proxy as any)._routePreview('kimi-k3', { maxInputUsdPerMillion: 5 }) as Array<{ eligible: boolean; inputUsdPerMillion: number }>
+  assert.deepEqual([candidate!.eligible, candidate!.inputUsdPerMillion], [true, 1])
+})
+
+test('a router\'s pick is sent under the name it picked, not the seller\'s cheaper name over the router\'s price limit', async () => {
+  const { proxy, peers, calls, client } = makeRankedRoutingFixture([])
+  const seller = peers[0]!
+  seller.providerPricing = { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: {
+    'glm-5.3': { inputUsdPerMillion: 3, outputUsdPerMillion: 3 },
+    'glm-5-3': { inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 8, outputUsdPerMillion: 8 }] },
+  } } } as unknown as PeerInfo['providerPricing']
+  seller.providerServiceApiProtocols = { openai: { services: { 'glm-5.3': ['openai-chat-completions'], 'glm-5-3': ['openai-chat-completions'] } } }
+  client.listModels = async () => [{ id: 'glm-5.3', maxPricing: { inputUsdPerMillion: 5, cachedInputUsdPerMillion: 5, outputUsdPerMillion: 5 } }]
+  const ask = () => invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [{ role: 'user', content: 'Hi' }] } }))
+  const models = () => calls.requests.splice(0).map(({ request }) => JSON.parse(Buffer.from(request.body).toString()).model)
+  // The router names the seller, or only the model.
+  for (const named of [true, false]) {
+    client.selectRoute = async (_request, _peers, { candidates }) => candidates.map(({ serviceId, peerId, provider }) => (named ? { serviceId, peerId, provider } : { serviceId }))
+    const response = await ask()
+    assert.equal(response.statusCode, 200, response.body)
+    assert.deepEqual(models(), ['glm-5.3'])
+    // A seller that stops listing the name before the request is sent is not asked for its other one.
+    const services = seller.providerPricing!.openai!.services!
+    const protocols = seller.providerServiceApiProtocols!.openai!.services
+    const [price, protocol] = [services['glm-5.3']!, protocols['glm-5.3']!]
+    const pick = client.selectRoute
+    client.selectRoute = async (...args) => {
+      const routes = await pick(...args)
+      delete services['glm-5.3']
+      delete protocols['glm-5.3']
+      return routes
+    }
+    assert.equal((await ask()).statusCode, 502)
+    assert.deepEqual(models(), [])
+    services['glm-5.3'] = price
+    protocols['glm-5.3'] = protocol
+    // Nor is the pick sent to its other provider once the one it named is no longer announced, or has lost the model.
+    const { providers, providerPricing, providerServiceApiProtocols } = seller
+    for (const announced of [['other'], ['openai', 'other']]) {
+      client.selectRoute = async (...args) => {
+        const routes = await pick(...args)
+        seller.providers = announced
+        seller.providerPricing = { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } }, other: providerPricing!.openai! }
+        seller.providerServiceApiProtocols = { other: providerServiceApiProtocols!.openai! }
+        return routes
+      }
+      assert.equal((await ask()).statusCode, 502)
+      assert.deepEqual(models(), [])
+      Object.assign(seller, { providers, providerPricing, providerServiceApiProtocols })
+    }
+  }
+})
+
+test('a request of no known protocol goes to the provider that passed the price cap, automatic and pinned', async () => {
+  const cheap = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
+  const dear = { inputUsdPerMillion: 9, outputUsdPerMillion: 9 }
+  for (const first of [dear, { ...cheap, contextTiers: [{ aboveInputTokens: 1_000, ...dear }] }]) {
+    const { proxy, peers, sent } = sellersOfKimi({ a: { first, second: cheap } })
+    ;(proxy as any)._maxPricing = { inputUsdPerMillion: 5, outputUsdPerMillion: 5 }
+    for (const headers of [{}, { 'x-antseed-pin-peer': peers[0]!.peerId }] as Array<Record<string, string>>) {
+      sent.length = 0
+      const response = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/models/custom-operation', body: { model: 'kimi-k3', input: 'Hi' }, headers }))
+      assert.equal(response.statusCode, 200, response.body)
+      assert.deepEqual(sent, ['a/second/kimi-k3'])
+    }
+  }
+})
+
+test('a router\'s pick is not sent to a seller over the router\'s own price limit, also when its price rises after the ranking', async () => {
+  const dear = { inputUsdPerMillion: 9, outputUsdPerMillion: 9 }
+  for (const over of [dear, { inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 200_000, ...dear }] }]) {
+    const { proxy, peers, calls, client } = makeRankedRoutingFixture([])
+    client.listModels = async () => [{ id: 'model-a', maxPricing: { inputUsdPerMillion: 5, cachedInputUsdPerMillion: 5, outputUsdPerMillion: 5 } }]
+    const [preferred, other, third] = peers as [PeerInfo, PeerInfo, PeerInfo]
+    preferred.reputationScore = 100
+    // Listed by its speech protocol, this one shows no token price to judge.
+    third.reputationScore = 100
+    third.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-audio-speech', 'openai-chat-completions'] } } }
+    const raise = (peer: PeerInfo) => { peer.providerPricing!.openai!.services!['model-a'] = over }
+    raise(preferred)
+    raise(third)
+    const ask = async (named: boolean, before = () => {}) => {
+      client.selectRoute = async (_request, _peers, { candidates }) => {
+        before()
+        return candidates.map(({ serviceId, peerId, provider }) => (named ? { serviceId, peerId, provider } : { serviceId }))
+      }
+      const { statusCode } = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [{ role: 'user', content: 'Hi' }] } }))
+      return [statusCode, ...calls.requests.splice(0).map(({ peer }) => peer.peerId[0])]
+    }
+    for (const named of [false, true]) assert.deepEqual(await ask(named), [200, 'b'])
+    const price = other.providerPricing!.openai!.services!['model-a']!
+    for (const named of [false, true]) {
+      assert.deepEqual(await ask(named, () => raise(other)), [502])
+      other.providerPricing!.openai!.services!['model-a'] = price
+    }
+  }
+})
+
+test('a router\'s pick is not sent to a seller whose free chat stands beside paid speech', async () => {
+  const { proxy, peers, calls } = makeRankedRoutingFixture([], [{ serviceId: 'model-a' }])
+  const mixed = peers[0]!
+  mixed.reputationScore = 100
+  mixed.providerPricing = { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } }
+  mixed.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-audio-speech', 'openai-chat-completions'] } } }
+  mixed.providerServiceUnitBillingModels = { openai: { services: { 'model-a': { 'openai-audio-speech': { version: 1, components: [{ unit: 'input_characters', priceUsd: 0.05 }] } } } } }
+  // Of no known protocol, so it is billed by the first one the seller lists: speech.
+  const response = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/models/custom-operation', body: { model: 'antseed', input: 'Hi' } }))
+  assert.equal(response.statusCode, 200, response.body)
+  assert.notEqual(calls.requests[0]!.peer.peerId, mixed.peerId)
 })

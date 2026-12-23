@@ -1,0 +1,36 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { highestTokenPrices, maxPricingRejection, requestPricer } from './offer-pricing.js'
+
+const CAP = { inputUsdPerMillion: 5, outputUsdPerMillion: 20, cachedInputUsdPerMillion: 1 }
+const BASE = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 }
+const tier = (prices: Record<string, number>) => ({ aboveInputTokens: 200_000, inputUsdPerMillion: 4, outputUsdPerMillion: 18, ...prices })
+
+test('a cap judges the dearest price an offer can bill, in every context tier', () => {
+  assert.equal(maxPricingRejection({ ...BASE, cachedInputUsdPerMillion: 0.3, cacheWriteUsdPerMillion: 10, contextTiers: [tier({ cachedInputUsdPerMillion: 0.6, cacheWriteUsdPerMillion: 10 })] }, CAP), null)
+  assert.equal(maxPricingRejection({ ...BASE, contextTiers: [tier({ inputUsdPerMillion: 6 })] }, CAP), 'input price $6 over buyer cap $5')
+  assert.equal(maxPricingRejection({ ...BASE, contextTiers: [tier({ outputUsdPerMillion: 25 })] }, CAP), 'output price $25 over buyer cap $20')
+  assert.equal(maxPricingRejection({ ...BASE, cachedInputUsdPerMillion: 0.3, contextTiers: [tier({ cachedInputUsdPerMillion: 0.6, cacheWriteUsdPerMillion: 11 })] }, CAP), 'cache-write price $11 over buyer cap $10')
+})
+
+test('a level that names no cached price is judged by its input price, but not in an offer with flat prices', () => {
+  assert.equal(maxPricingRejection({ ...BASE, cachedInputUsdPerMillion: 0.3, contextTiers: [tier({ cachedInputUsdPerMillion: 0.6 })] }, CAP), null)
+  assert.equal(maxPricingRejection({ ...BASE, cachedInputUsdPerMillion: 0.3, contextTiers: [tier({})] }, CAP), 'cached input price $4 over buyer cap $1')
+  assert.equal(maxPricingRejection({ ...BASE, contextTiers: [tier({})] }, CAP), 'cached input price $4 over buyer cap $1')
+  assert.equal(maxPricingRejection({ ...BASE, cacheWriteUsdPerMillion: 4 }, CAP), 'cached input price $3 over buyer cap $1')
+  assert.equal(maxPricingRejection({ ...BASE, contextTiers: [tier({})] }, { ...CAP, cachedInputUsdPerMillion: undefined }), null)
+  assert.equal(highestTokenPrices(BASE).cachedInputUsdPerMillion, undefined)
+})
+
+test('an image counts as an image when a request\'s tier is picked, and each service is estimated once', () => {
+  const offer = { serviceId: 'a', ...BASE, contextTiers: [tier({ aboveInputTokens: 1_000 }), tier({ aboveInputTokens: 50_000, inputUsdPerMillion: 9 })] }
+  for (const url of ['https://example.com/seed.png', `data:image/png;base64,${'A'.repeat(400_000)}`]) {
+    const body = new TextEncoder().encode(JSON.stringify({ model: 'a', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url } }] }] }))
+    const pricesOf = requestPricer({ headers: { 'content-type': 'application/json' }, body })
+    const short = new TextEncoder().encode('{}')
+    assert.equal(pricesOf(offer).billed.inputUsdPerMillion, 4)
+    assert.equal(pricesOf({ ...offer, contextTiers: undefined, serviceId: 'flat' }).billed.inputUsdPerMillion, 3)
+    assert.equal(pricesOf(offer, short).billed.inputUsdPerMillion, 4)
+    assert.equal(pricesOf({ ...offer, serviceId: 'b' }, short).billed.inputUsdPerMillion, 3)
+  }
+})
