@@ -385,24 +385,38 @@ function approvedBuild(
 }
 
 /**
- * The copy of a checked seller config that is returned: without the seller's alert settings
- * (`seller.alerts`) and blockchain API addresses (the URLs in `payments.crypto`). This is the one
- * place that decides what it contains. Always written out again from the parsed config, so a
- * repeated key cannot leave them in the text. Undefined when the config or its copy is over the
- * size cap or the copy cannot be written; that never changes whether the seller passes.
+ * The copy of a checked seller config that is returned: only the fields listed here, which say
+ * where prompts go and as which model. Everything else is left out at every level, and so is a
+ * listed field of another type. Addresses are cut to their origin. Undefined when the config or
+ * its copy is over the size cap; that never changes whether the seller passes.
  */
 function returnedConfigJson(configJson: string): string | undefined {
   if (configJson.length > MAX_ATTESTED_CONFIG_JSON_LENGTH) return undefined
+  // An undefined field is not written.
+  const text = (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim() : undefined)
+  const origin = (url: unknown) => (typeof url === 'string' ? new URL(url).origin : undefined)
+  const each = (map: unknown, copy: (item: Obj) => Obj) => (isObj(map)
+    ? Object.fromEntries(Object.entries(map).flatMap(([name, item]) => (isObj(item) ? [[name, copy(item)]] : [])))
+    : undefined)
   try {
-    const config = JSON.parse(configJson) as { seller: Obj; payments?: unknown }
-    delete config.seller['alerts']
-    const crypto = isObj(config.payments) ? config.payments['crypto'] : undefined
-    if (isObj(crypto)) {
-      delete crypto['rpcUrl']
-      delete crypto['fallbackRpcUrls']
-      delete crypto['explorerApiUrl']
-    }
-    const copy = JSON.stringify(config)
+    const { seller } = JSON.parse(configJson) as { seller: Obj }
+    const providers = each(seller['providers'], (provider) => ({
+      plugin: provider['plugin'],
+      baseUrl: origin(provider['baseUrl']),
+      fallbackUpstreams: (provider['fallbackUpstreams'] as Obj[] | undefined)?.map((fallback) => ({
+        baseUrl: origin(fallback['baseUrl']),
+        services: each(fallback['services'], (service) => ({ upstreamModel: text(service['upstreamModel']) })),
+      })),
+      services: each(provider['services'], (service) => ({
+        upstreamModel: text(service['upstreamModel']),
+        imageEditModel: text(service['imageEditModel']),
+        extraProtocols: Array.isArray(service['extraProtocols'])
+          ? service['extraProtocols'].filter((protocol) => protocol === 'openai-responses' || protocol === 'anthropic-messages')
+          : undefined,
+        enabled: typeof service['enabled'] === 'boolean' ? service['enabled'] : undefined,
+      })),
+    }))
+    const copy = JSON.stringify({ seller: { providers } })
     return copy.length <= MAX_ATTESTED_CONFIG_JSON_LENGTH ? copy : undefined
   } catch {
     return undefined

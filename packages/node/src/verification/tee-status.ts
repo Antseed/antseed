@@ -15,7 +15,11 @@ export const MAX_ATTESTED_BODY_INJECT_LENGTH = 8_192
 
 export interface AttestedSellerConfig {
   platform: 'dstack' | 'confidential-space'
-  /** The attested seller config, returned without the seller's alert settings and blockchain API addresses. */
+  /**
+   * A fixed list of fields of the attested seller config, as JSON: per provider in `seller.providers`
+   * its `plugin`, `baseUrl` (origin only), `fallbackUpstreams` (`baseUrl` as origin, `upstreamModel`
+   * per service) and `services` (`upstreamModel`, `imageEditModel`, `extraProtocols`, `enabled`).
+   */
   configJson: string
   bodyInject?: string
   bodyInjectOmitted?: boolean

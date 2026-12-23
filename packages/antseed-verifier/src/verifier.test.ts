@@ -404,6 +404,11 @@ describe('runVerify — attested sellerConfig metadata', () => {
     },
   })
 
+  /** What is returned for sampleConfig: the fixed list of fields, and addresses as their origin only. */
+  const returnedConfig = (upstreamModel = 'vendor/model-a') => JSON.stringify({
+    seller: { providers: { primary: { plugin: 'openai', baseUrl: 'https://api.example.com', services: { 'model-a': { upstreamModel } } } } },
+  })
+
   /** Every copy handed out must be one the buyer's parser accepts unchanged. */
   function acceptedByParser(res: Awaited<ReturnType<typeof runVerify>>) {
     const copy = res.metadata?.['sellerConfig']
@@ -483,7 +488,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
     expect(dstackRes.metadata).toStrictEqual({
       sellerConfig: {
         platform: 'dstack',
-        configJson: sampleConfig,
+        configJson: returnedConfig(),
         ...(bodyInject !== undefined ? { bodyInject } : {}),
       },
     })
@@ -494,7 +499,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
     expect(csRes.metadata).toStrictEqual({
       sellerConfig: {
         platform: 'confidential-space',
-        configJson: sampleConfig,
+        configJson: returnedConfig(),
         ...(bodyInject !== undefined ? { bodyInject } : {}),
       },
     })
@@ -504,45 +509,91 @@ describe('runVerify — attested sellerConfig metadata', () => {
   it.each([
     { platform: 'dstack', run: runDstackWith },
     { platform: 'confidential-space', run: runConfidentialSpaceWith },
-  ])("returns the $platform config without the seller's alert settings and blockchain API addresses and changes nothing else", async ({ platform, run }) => {
+  ])('returns only a fixed list of fields of the $platform config', async ({ platform, run }) => {
+    const hidden = { unknownField: 'example-secret' }
     const alerts = {
-      telegram: { botTokenEnv: 'ANTSEED_ALERTS_TELEGRAM_TOKEN', chatId: '-100200300' },
-      webhook: { url: 'https://hooks.example.com/example-path' },
-      idleMinutes: 30,
+      telegram: { botTokenEnv: 'ANTSEED_ALERTS_TELEGRAM_TOKEN', chatId: 'example-secret' },
+      webhook: { url: 'https://hooks.example.com/example-secret' },
     }
-    const chainUrls = {
-      rpcUrl: 'https://rpc.example.com/v2/example-key',
-      fallbackRpcUrls: ['https://rpc-fallback.example.com/v2/example-key'],
-      explorerApiUrl: 'https://explorer.example.com/api/example-key',
-    }
-    const leftOut = /-100200300|hooks\.example\.com|rpc\.example\.com|rpc-fallback\.example\.com|explorer\.example\.com/
-    const { seller } = JSON.parse(sampleConfig)
-    const rest = { identity: { displayName: 'Example Seller' }, seller: { maxConcurrentBuyers: 5, ...seller }, payments: { preferredMethod: 'crypto', crypto: { chainId: 'base-mainnet' } } }
     const complete = {
-      ...rest,
-      seller: { alerts, ...rest.seller },
-      payments: { ...rest.payments, crypto: { ...chainUrls, ...rest.payments.crypto } },
+      identity: { displayName: 'example-secret', ...hidden },
+      network: hidden,
+      telemetry: hidden,
+      payments: { ...hidden, crypto: { chainId: 'base-mainnet', rpcUrl: 'https://rpc.example.com/example-secret', ...hidden } },
+      seller: {
+        alerts,
+        maxConcurrentBuyers: 5,
+        healthCheck: hidden,
+        providers: {
+          primary: {
+            plugin: '@antseed/provider-openai',
+            baseUrl: 'https://api.example.com/example-secret/v1?key=example-secret#example-secret',
+            apiKeyEnv: 'OPENAI_API_KEY',
+            pathRewrite: { '/v1/chat/completions': '/example-secret' },
+            defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2, ...hidden },
+            fallbackUpstreams: [
+              {
+                baseUrl: 'https://fallback.example.com:8443/example-secret?key=example-secret',
+                apiKeyEnv: 'OPENAI_API_KEY',
+                pathRewrite: { '/v1/chat/completions': '/example-secret' },
+                services: { 'model-a': { upstreamModel: 'fallback/model-a', ...hidden }, 'model-b': {} },
+              },
+              { baseUrl: 'https://all.example.com' },
+            ],
+            services: {
+              'model-a': {
+                upstreamModel: 'vendor/model-a',
+                imageEditModel: 'vendor/model-a-edit',
+                extraProtocols: ['openai-responses', 'example-secret', hidden, 'anthropic-messages'],
+                enabled: false,
+                pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+                capabilities: hidden,
+                ...hidden,
+              },
+              'model-b': { upstreamModel: hidden, imageEditModel: ['example-secret'], extraProtocols: 'example-secret', enabled: 'example-secret' },
+              'model-c': 'example-secret',
+            },
+          },
+          claude: { plugin: 'anthropic' },
+        },
+      },
+    }
+    const returned = { seller: { providers: {
+      primary: {
+        plugin: '@antseed/provider-openai',
+        baseUrl: 'https://api.example.com',
+        fallbackUpstreams: [
+          { baseUrl: 'https://fallback.example.com:8443', services: { 'model-a': { upstreamModel: 'fallback/model-a' }, 'model-b': {} } },
+          { baseUrl: 'https://all.example.com' },
+        ],
+        services: {
+          'model-a': {
+            upstreamModel: 'vendor/model-a',
+            imageEditModel: 'vendor/model-a-edit',
+            extraProtocols: ['openai-responses', 'anthropic-messages'],
+            enabled: false,
+          },
+          'model-b': {},
+        },
+      },
+      claude: { plugin: 'anthropic' },
+    } } }
+
+    // Also with repeated keys: the last one counts, and the earlier one is not returned either.
+    const repeated = `{"seller":${JSON.stringify({ alerts, providers: hidden })},${JSON.stringify(complete).slice(1)}`
+    for (const config of [JSON.stringify(complete, null, 2), repeated]) {
+      const res = await run(config, '{"custom_flag":true}')
+      expect(findClaim(res, NODE)).toMatchObject({ ok: true })
+      expect(res.ok).toBe(true)
+      const { configJson, ...others } = res.metadata?.['sellerConfig'] as { configJson: string }
+      expect(JSON.parse(configJson)).toStrictEqual(returned)
+      expect(others).toStrictEqual({ platform, bodyInject: '{"custom_flag":true}' })
+      expect(JSON.stringify(res)).not.toMatch(/example-secret|OPENAI_API_KEY|ALERTS_TELEGRAM/)
     }
 
-    const res = await run(JSON.stringify(complete, null, 2), '{"custom_flag":true}')
-    expect(res.ok).toBe(true)
-    expect(res.metadata).toStrictEqual({
-      sellerConfig: { platform, configJson: JSON.stringify(rest), bodyInject: '{"custom_flag":true}' },
-    })
-    expect(JSON.stringify(res)).not.toMatch(leftOut)
-
-    // Repeated keys: the last one counts, and the earlier one is not returned either.
-    const repeated = await run(`{"seller":${JSON.stringify(complete.seller)},"payments":${JSON.stringify(complete.payments)},${JSON.stringify(rest).slice(1)}`)
-    expect(repeated.ok).toBe(true)
-    expect(JSON.parse((repeated.metadata?.['sellerConfig'] as { configJson: string }).configJson)).toStrictEqual(rest)
-    expect(JSON.stringify(repeated)).not.toMatch(leftOut)
-
-    // The payment settings are not checked, so an empty one must not fail the attestation.
-    expect((await run(JSON.stringify({ ...rest, payments: { crypto: null } }))).ok).toBe(true)
-
-    // The alert settings are still checked: a config that breaks a rule there is refused.
+    // The settings that are not returned are still checked: a config that breaks a rule there is refused.
     const badToken = { ...alerts, telegram: { ...alerts.telegram, botTokenEnv: 'OPENAI_API_KEY' } }
-    const refused = await run(JSON.stringify({ ...rest, seller: { ...rest.seller, alerts: badToken } }))
+    const refused = await run(JSON.stringify({ ...complete, seller: { ...complete.seller, alerts: badToken } }))
     expect(refused.ok).toBe(false)
     expect(findClaim(refused, NODE)?.detail).toMatch(/seller\.alerts\.telegram\.botTokenEnv must be/)
     expect(refused.metadata).toBeUndefined()
@@ -563,7 +614,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
     expect(atLimitRes.metadata).toStrictEqual({
       sellerConfig: {
         platform: 'dstack',
-        configJson: sampleConfig,
+        configJson: returnedConfig(),
         bodyInject: atLimit,
       },
     })
@@ -575,7 +626,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
     expect(overLimitRes.metadata).toStrictEqual({
       sellerConfig: {
         platform: 'dstack',
-        configJson: sampleConfig,
+        configJson: returnedConfig(),
         bodyInjectOmitted: true,
       },
     })
@@ -595,7 +646,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
     expect(atLimitRes.metadata).toStrictEqual({
       sellerConfig: {
         platform: 'dstack',
-        configJson: atLimit,
+        configJson: returnedConfig(JSON.parse(atLimit).seller.providers.primary.services['model-a'].upstreamModel),
       },
     })
     expect(parseAttestedSellerConfig(atLimitRes.metadata?.['sellerConfig'])).toStrictEqual(atLimitRes.metadata?.['sellerConfig'])
@@ -608,17 +659,20 @@ describe('runVerify — attested sellerConfig metadata', () => {
     expect(overLimitRes.metadata).toBeUndefined()
   })
 
-  it.each([
-    { label: 'cannot be written out (very deep nesting)', extra: `${'['.repeat(100_000)}${']'.repeat(100_000)}` },
-    { label: 'grows over the size cap when written out', extra: `[${Array(20_000).fill('1e19').join(',')}]` },
-  ])('still passes the seller, without metadata, when the returned copy $label', async ({ extra }) => {
-    const config = `${sampleConfig.slice(0, -1)},"telemetry":{"extra":${extra}}}`
+  it('passes the seller whatever happens to the returned copy', async () => {
+    const nested = await runConfidentialSpaceWith(`${sampleConfig.slice(0, -1)},"telemetry":{"extra":${'['.repeat(100_000)}${']'.repeat(100_000)}}}`)
+    expect(nested.ok).toBe(true)
+    expect(nested.metadata).toStrictEqual({ sellerConfig: { platform: 'confidential-space', configJson: returnedConfig() } })
+
+    // An address with an international name gets longer as an origin: here the copy grows over the cap.
+    const { seller } = JSON.parse(sampleConfig)
+    const fallbackUpstreams = Array(9_000).fill({ baseUrl: 'https://\u00fc.io' })
+    const config = JSON.stringify({ seller: { providers: { primary: { ...seller.providers.primary, fallbackUpstreams } } } })
     expect(config.length).toBeLessThan(MAX_ATTESTED_CONFIG_JSON_LENGTH)
-    const res = await runConfidentialSpaceWith(config)
-    expect(findClaim(res, NODE)).toMatchObject({ ok: true })
-    expect(findClaim(res, claimId('seller-node-upstreams'))).toMatchObject({ ok: true, detail: 'https://api.example.com' })
-    expect(res.ok).toBe(true)
-    expect(res.metadata).toBeUndefined()
+    const grown = await runConfidentialSpaceWith(config)
+    expect(findClaim(grown, claimId('seller-node-upstreams'))).toMatchObject({ ok: true, detail: 'https://api.example.com, https://xn--tda.io' })
+    expect(grown.ok).toBe(true)
+    expect(grown.metadata).toBeUndefined()
   })
 
   it('omits metadata on Confidential Space token failure and unapproved dstack app compose', async () => {
