@@ -624,7 +624,8 @@ export class SellerRequestHandler {
 
       const freeTierService = requestedService ?? 'unknown';
       // A request that may queue is counted when it runs, so one refused in the queue uses up no free request.
-      const queuesRequests = provider.acquireSlot !== undefined;
+      // Polls and downloads of a video never queue: they are not new work for the upstream.
+      const queuesRequests = provider.acquireSlot !== undefined && !isVideoRetrieve;
       let countFreeTier: (() => boolean) | undefined;
       const freeTierLimiter = this._deps.sellerFreeTierLimiter;
       // A priced service with its own program serves the requests that program

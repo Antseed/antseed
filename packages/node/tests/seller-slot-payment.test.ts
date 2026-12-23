@@ -94,7 +94,7 @@ function makeSeller(acquireSlot: Provider['acquireSlot'], options: { video?: boo
     requestId, method: 'POST', path: options.video ? '/api/v1/video/queue' : '/v1/chat/completions', headers: { 'content-type': 'application/json' },
     body: Buffer.from(JSON.stringify(options.video ? { model: 'test-model', prompt: 'a cat', duration: '5s' } : { model: 'test-model', messages: [{ role: 'user', content: 'hi' }] })),
   });
-  const send = (requestId = 'req-1') => mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest(requestOf(requestId)) });
+  const send = (requestId = 'req-1', change: Partial<ReturnType<typeof requestOf>> = {}) => mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({ ...requestOf(requestId), ...change }) });
   /** Each answer paired with the ResponseAuth of its request id, as the buyer pairs them: 'valid', or what is wrong. */
   const signatures = async (channelId: string | null) => {
     const buyerMux = new VerificationMux({ send: () => {} } as any);
@@ -372,6 +372,30 @@ describe('payment around a provider slot', () => {
     const seller = makeSeller(async () => ({ refused: 'cold_full' }), { video: true });
     await seller.send('video-1');
     expect(await seller.signatures('one-off-video-1')).toEqual(['valid']);
+  });
+
+  it('polls a video without a slot, also while the seller is full', async () => {
+    const answers: ProviderSlotAnswer[] = [{ slot: slot(() => {}) }];
+    const acquireSlot = vi.fn(async () => answers.shift() ?? { refused: 'cold_full' as const });
+    const seller = makeSeller(acquireSlot, { video: true, refusesNewBuyer: () => answers.length === 0 });
+    await seller.send('video-1');
+    await seller.send('poll-1', {
+      path: '/api/v1/video/retrieve', headers: { 'content-type': 'application/json', 'x-antseed-service': 'test-model' },
+      body: Buffer.from(JSON.stringify({ model: 'test-model', queue_id: 'job' })),
+    });
+    expect(seller.answers().map((answer) => answer.status)).toEqual([200, 200]);
+    expect(acquireSlot).toHaveBeenCalledOnce();
+  });
+
+  it('closes the channel of a refused video create once, also when the buyer resends it', async () => {
+    const acquireSlot = vi.fn(async () => ({ refused: 'cold_full' as const }));
+    const seller = makeSeller(acquireSlot, { video: true });
+    await seller.send('video-1');
+    await seller.send('video-1');
+    expect(seller.answers()).toMatchObject([{ status: 429, code: 'seller_busy' }, { status: 409, code: 'one_off_channel_used' }]);
+    expect(seller.spm.closeOneOffChannel).toHaveBeenCalledOnce();
+    expect(acquireSlot).toHaveBeenCalledOnce();
+    expect(seller.provider.handleRequest).not.toHaveBeenCalled();
   });
 
   it('tells a buyer without a channel that it is full before it asks for one', async () => {
