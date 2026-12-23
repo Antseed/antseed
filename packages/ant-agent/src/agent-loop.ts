@@ -16,7 +16,7 @@ import {
   stripInternalToolCalls,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
-import { createBuyerStreamForwarder } from './buyer-stream.js';
+import { createBuyerStreamForwarder, removeInternalCalls, type BuyerStreamRound } from './buyer-stream.js';
 import { parseSSEResponse } from './sse-parser.js';
 
 const encoder = new TextEncoder();
@@ -174,35 +174,46 @@ export async function runAgentLoopStream(
   const format = detectRequestFormat(req.path);
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
   let headersSent = false;
-  const startRound = createBuyerStreamForwarder(
-    format, req.requestId, (chunk) => callbacks.onResponseChunk(chunk),
-  );
+  const startRound = createBuyerStreamForwarder(format, req.requestId, body.store === true, (chunk) => {
+    // Without a start, the buyer reads the returned response instead of a stream.
+    if (headersSent) callbacks.onResponseChunk(chunk);
+  });
 
-  for (let i = 0; i < maxIterations; i++) {
-    debugLog(`${reqTag}: stream iteration ${i + 1}/${maxIterations}`);
-
-    const isLastAllowedIteration = i === maxIterations - 1;
-    const augReq: SerializedHttpRequest = {
-      ...req,
-      body: encoder.encode(JSON.stringify({ ...body, stream: true })),
-    };
-
-    // Stream the call, forwarding whole SSE events to the buyer.
-    // For Anthropic format: suppress message_start on non-first iterations and
-    // message_stop on non-final iterations to maintain one continuous SSE envelope.
-    // For all formats: suppress antseed_* tool call events.
-    let streamResponse: SerializedHttpResponse;
-    const { onResponseChunk, endStream } = startRound('tool-round');
-    try {
-      streamResponse = await inner.handleRequestStream!(augReq, {
+  /** Stream one LLM call, forwarding to the buyer what they may see of it. */
+  const streamRound = async (round: BuyerStreamRound): Promise<SerializedHttpResponse> => {
+    const response = await inner.handleRequestStream!(
+      { ...req, body: encoder.encode(JSON.stringify({ ...body, stream: true })) },
+      {
         onResponseStart: (res) => {
           if (!headersSent) {
             callbacks.onResponseStart(res);
             headersSent = true;
           }
         },
-        onResponseChunk,
-      });
+        onResponseChunk: round.onResponseChunk,
+      },
+    );
+    // A provider may resolve with a plain response and never call back.
+    if (!round.hasData()) round.onResponseChunk({ requestId: req.requestId, data: response.body, done: true });
+    return response;
+  };
+
+  /**
+   * End the buyer's stream with this round. The returned response is this round's alone: the
+   * node sends it to a buyer who got no stream, so it must not hold internal calls either.
+   */
+  const finish = (round: BuyerStreamRound, response: SerializedHttpResponse): SerializedHttpResponse => {
+    round.finish();
+    return round.hasInternalCall() ? { ...response, body: removeInternalCalls(response.body, format) } : response;
+  };
+
+  for (let i = 0; i < maxIterations; i++) {
+    debugLog(`${reqTag}: stream iteration ${i + 1}/${maxIterations}`);
+
+    let streamResponse: SerializedHttpResponse;
+    const round = startRound();
+    try {
+      streamResponse = await streamRound(round);
     } catch (err) {
       // If streaming fails, try non-streaming fallback with tool call stripping
       debugLog(`${reqTag}: stream failed, falling back to non-streaming`);
@@ -232,16 +243,14 @@ export async function runAgentLoopStream(
       responseBody = parseSSEResponse(streamResponse.body, format);
     } catch {
       // Can't parse — treat as done
-      endStream();
-      return streamResponse;
+      return finish(round, streamResponse);
     }
 
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
       // A round that also calls the buyer's own tools ends here, without running ours.
-      endStream();
       debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls to run)`);
-      return streamResponse;
+      return finish(round, streamResponse);
     }
 
     // Internal tool calls found — execute them
@@ -249,25 +258,11 @@ export async function runAgentLoopStream(
     const results = await executeTools(action.internalCalls, agent.tools);
     debugLog(`${reqTag}: stream iteration ${i + 1} — tool results: ${results.map(r => `${r.id}:${r.isError ? 'error' : 'ok'}`).join(', ')}`);
     body = appendToolLoop(body, responseBody, results, format);
-
-    // If this was the last allowed iteration, break to make a final streaming call
-    if (isLastAllowedIteration) {
-      debugLog(`${reqTag}: max iterations (${maxIterations}) reached, making final streaming call`);
-      break;
-    }
+    round.join(responseBody);
   }
 
-  // Final streaming call after max iterations (or maxIterations=0)
-  const finalReq: SerializedHttpRequest = {
-    ...req,
-    body: encoder.encode(JSON.stringify({ ...body, stream: true })),
-  };
-  return inner.handleRequestStream!(finalReq, {
-    onResponseStart: (res) => {
-      if (!headersSent) {
-        callbacks.onResponseStart(res);
-      }
-    },
-    onResponseChunk: startRound('final').onResponseChunk,
-  });
+  // Max iterations — one final call, whose tool calls are not run
+  debugLog(`${reqTag}: max iterations (${maxIterations}) reached, making final streaming call`);
+  const finalRound = startRound();
+  return finish(finalRound, await streamRound(finalRound));
 }

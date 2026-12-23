@@ -240,6 +240,52 @@ describe('inspectResponse', () => {
   });
 });
 
+describe('inspectResponse — arguments', () => {
+  const name = 'antseed_load_knowledge';
+  const chat = (args: unknown, finish_reason?: string) =>
+    ({ choices: [{ message: { tool_calls: [{ id: 'tc1', function: { name, arguments: args } }] }, finish_reason }] });
+  const responses = (args: unknown, status?: string) =>
+    ({ output: [{ type: 'function_call', call_id: 'tc1', name, arguments: args }], status });
+  const anthropic = (input: unknown, stop_reason?: string) =>
+    ({ content: [{ type: 'tool_use', id: 'tc1', name, input }], stop_reason });
+
+  it.each([
+    { format: 'openai' as const, body: chat('', 'tool_calls') },
+    { format: 'openai' as const, body: chat(undefined, 'stop') },
+    { format: 'openai-responses' as const, body: responses('', 'completed') },
+    { format: 'anthropic' as const, body: anthropic({}, 'tool_use') },
+  ])('takes empty arguments of a finished $format call as none', ({ format, body }) => {
+    expect(inspectResponse(body, format)).toEqual({ type: 'continue', internalCalls: [{ id: 'tc1', name, arguments: {} }] });
+  });
+
+  it.each([
+    { format: 'openai' as const, why: 'malformed', body: chat('{"name":', 'tool_calls') },
+    { format: 'openai' as const, why: 'not an object', body: chat('null', 'tool_calls') },
+    { format: 'openai' as const, why: 'empty at the length limit', body: chat('', 'length') },
+    { format: 'openai' as const, why: 'whole in a round at the length limit', body: chat('{}', 'length') },
+    { format: 'openai' as const, why: 'empty in a stream that broke off', body: chat('', '') },
+    { format: 'openai-responses' as const, why: 'malformed', body: responses('{"name":', 'completed') },
+    { format: 'openai-responses' as const, why: 'empty in an incomplete response', body: responses('', 'incomplete') },
+    { format: 'openai-responses' as const, why: 'empty in a stream that broke off', body: responses('', 'in_progress') },
+    { format: 'anthropic' as const, why: 'malformed', body: anthropic('{"name":', 'tool_use') },
+    { format: 'anthropic' as const, why: 'empty at the token limit', body: anthropic({}, 'max_tokens') },
+  ])('does not run a $format call whose arguments are $why', ({ format, body }) => {
+    expect(inspectResponse(body, format).type).toBe('done');
+  });
+
+  it('runs no call when one of them cannot be run', () => {
+    const body = chat('{"name":"faq"}', 'tool_calls');
+    body.choices[0].message.tool_calls.push({ id: 'tc2', function: { name, arguments: '{"na' } });
+    expect(inspectResponse(body, 'openai').type).toBe('done');
+  });
+
+  it('leaves the round to the buyer when their custom tool is called too (Responses)', () => {
+    const body = responses('{}', 'completed');
+    const output = [...body.output, { type: 'custom_tool_call', call_id: 'tc2', name: 'run_code', input: 'x' }];
+    expect(inspectResponse({ ...body, output }, 'openai-responses').type).toBe('done');
+  });
+});
+
 describe('executeTools', () => {
   it('returns module content for valid knowledge load', async () => {
     const calls = [{ id: 'tc1', name: 'antseed_load_knowledge', arguments: { name: 'pricing' } }];
@@ -360,6 +406,36 @@ describe('appendToolLoop', () => {
     expect(input[1]).toEqual(assistantResponse.output[0]);
     expect(input[2]).toEqual({ type: 'function_call_output', call_id: 'call-1', output: 'Price is $10/mo' });
   });
+
+  describe('with a Responses turn that reasons, speaks and calls a tool', () => {
+    const plain = { type: 'reasoning', id: 'rs_1', summary: [] };
+    const encrypted = { ...plain, encrypted_content: 'opaque' };
+    const message = { type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text: 'Let me check.' }] };
+    const call = { type: 'function_call', id: 'fc_1', call_id: 'call-1', name: 'antseed_load_knowledge', arguments: '{}' };
+    const withoutId = ({ id: _id, ...item }: { id: string }) => item;
+
+    it.each([
+      { name: 'sends the whole turn back when it is stored', body: { store: true }, reasoning: plain, replayed: [plain, message, call] },
+      { name: 'sends encrypted reasoning back', body: {}, reasoning: encrypted, replayed: [encrypted, message, call] },
+      {
+        name: 'leaves out reasoning that upstream cannot look up, and the IDs that refer to it',
+        body: {}, reasoning: plain, replayed: [withoutId(message), withoutId(call)],
+      },
+    ])('$name', ({ body, reasoning, replayed }) => {
+      const updated = appendToolLoop(
+        { ...body, input: 'hi' },
+        { output: [reasoning, message, call] },
+        [{ id: 'call-1', content: 'tips', isError: false }],
+        'openai-responses',
+      );
+
+      expect(updated.input).toEqual([
+        { role: 'user', content: 'hi' },
+        ...replayed,
+        { type: 'function_call_output', call_id: 'call-1', output: 'tips' },
+      ]);
+    });
+  });
 });
 
 describe('stripInternalToolCalls', () => {
@@ -421,6 +497,17 @@ describe('stripInternalToolCalls', () => {
     const choices = stripped.choices as { message: Record<string, unknown>; finish_reason: string }[];
     expect(choices[0].message.tool_calls).toBeUndefined();
     expect(choices[0].finish_reason).toBe('stop');
+  });
+
+  it('keeps the reason of a response that was cut short', () => {
+    const chat = {
+      choices: [{ message: { tool_calls: [{ function: { name: 'antseed_load_knowledge' } }] }, finish_reason: 'length' }],
+    };
+    expect(stripInternalToolCalls(chat, 'openai')).toEqual({ choices: [{ message: {}, finish_reason: 'length' }] });
+    const responses = { output: [{ type: 'function_call', name: 'antseed_load_knowledge' }], status: 'incomplete' };
+    expect(stripInternalToolCalls(responses, 'openai-responses')).toEqual({ output: [], status: 'incomplete' });
+    const anthropic = { content: [{ type: 'tool_use', name: 'antseed_load_knowledge' }], stop_reason: 'max_tokens' };
+    expect(stripInternalToolCalls(anthropic, 'anthropic')).toEqual({ content: [], stop_reason: 'max_tokens' });
   });
 
   it('sets stop_reason to end_turn when all tool_use removed (Anthropic)', () => {

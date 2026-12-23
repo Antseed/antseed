@@ -12,13 +12,15 @@
 | Rule | Enforced by |
 | --- | --- |
 | The agent's prompt comes first. The buyer's system prompt follows, wrapped as client context. | `src/system-prompt.test.ts` |
-| A response mixing internal and buyer tool calls ends the loop and the internal call is not run, because a re-prompt would leave the buyer's call without a result. | `src/provider.test.ts`, `src/tools.test.ts` |
+| A response mixing internal and buyer tool calls ends the loop and the internal call is not run, because a re-prompt would leave the buyer's call without a result. | `src/provider.test.ts`, `src/tools.test.ts`, `src/agent-loop.test.ts` |
+| A round that was cut short, or that has a call with malformed arguments, also ends the loop and runs no tool. Empty arguments count as `{}` only when the response finished. | `src/tools.test.ts`, `src/agent-loop.test.ts` |
+| The buyer reads all streamed rounds as one response: indexes go on, a Responses stream keeps one ID and ends with the output of every round, and a stored one ends with the ID of the last round. | `src/agent-loop.test.ts` |
 | Discovery metadata is forwarded one field at a time, so a new `Provider` field needs its own line in `provider.ts`. | `src/provider.test.ts` |
 | Sellers run `runAgentLoopStream`, not the buffered loop: the node passes stream callbacks on every request, and each round sets `stream: true`. | review only |
 | Any path other than chat completions or responses is handled as Anthropic format. | review only |
 | The `<!-- antseed-ant-agent -->` marker makes injection idempotent. A forced `tool_choice` skips tool injection. | `src/system-prompt.test.ts`, `src/tools.test.ts` |
 | A non-JSON body or no matching agent passes through unchanged; a throwing or unknown tool becomes an error tool result, never a failed request. | `src/provider.test.ts`, `src/tools.test.ts` |
-| The buffered loop strips `antseed_*` calls from the final response, even after max iterations. Anthropic array system prompts keep the last buyer `cache_control`. | `src/provider.test.ts`, `src/system-prompt.test.ts` |
+| Both loops strip `antseed_*` calls from the final response, even after max iterations. The streaming loop strips them from the returned body too, which the node sends when no stream was started. Anthropic array system prompts keep the last buyer `cache_control`. | `src/provider.test.ts`, `src/agent-loop.test.ts`, `src/system-prompt.test.ts` |
 
 ## Connections
 
@@ -29,8 +31,8 @@
 ## Traps
 
 - Discovery fields were dropped twice (`serviceCapabilities`, `serviceUnitBillingModels`), so agent sellers announced no capabilities or unit billing. Forward every new `Provider` field.
-- After `maxIterations` the streaming loop makes one more call with the `antseed_*` tools still in the body and forwards every chunk unfiltered.
-- If `handleRequestStream` throws, the stream falls back to `inner.handleRequest` and sends the JSON body as one chunk, possibly after SSE went out.
+- After `maxIterations` both loops make one more call with the `antseed_*` tools still in the body. Calls in it are hidden and not run, so the answer can be empty.
+- If `handleRequestStream` throws, the stream falls back to `inner.handleRequest` and sends the JSON body as one chunk, possibly after SSE went out. A round that answers with plain JSON after an SSE round does the same.
 - In OpenAI format the system `content` is assumed to be a string; a content-parts array becomes `[object Object]`.
 - Manifest tools run seller-supplied code in the seller process via `import()`.
 

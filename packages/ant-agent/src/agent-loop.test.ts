@@ -6,7 +6,7 @@ import type {
   ProviderStreamCallbacks,
 } from '@antseed/node';
 import { runAgentLoopStream } from './agent-loop.js';
-import { knowledgeTool } from './tools.js';
+import { knowledgeTool, type AntAgentTool } from './tools.js';
 import type { AntAgentDefinition, KnowledgeModule } from './loader.js';
 
 // ─── Helpers ─────────────────────────────────────────────────────
@@ -20,13 +20,23 @@ function sse(data: { type: string } & Record<string, unknown>, indent = 0): stri
   return `event: ${data.type}\ndata: ${json}\n\n`;
 }
 
-function makeReq(path = '/v1/messages'): SerializedHttpRequest {
+/** Format one Chat Completions chunk as an SSE event. */
+function chatCompletionChunk(delta: unknown, finishReason: string | null = null): string {
+  return `data: ${JSON.stringify({ id: 'c1', choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`;
+}
+
+const CHAT_DONE = 'data: [DONE]\n\n';
+
+function makeReq(path = '/v1/messages', body: Record<string, unknown> = {}): SerializedHttpRequest {
   return {
     requestId: 'req-1',
     method: 'POST',
     path,
     headers: {},
-    body: encoder.encode(JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] })),
+    body: encoder.encode(JSON.stringify({
+      ...(path.includes('/responses') ? { input: 'hi' } : { messages: [{ role: 'user', content: 'hi' }] }),
+      ...body,
+    })),
   };
 }
 
@@ -62,13 +72,14 @@ function fakeStreamProvider(
       req: SerializedHttpRequest,
       callbacks: ProviderStreamCallbacks,
     ): Promise<SerializedHttpResponse> => {
-      const body = emit(req, callbacks);
-      return {
+      const start = {
         requestId: req.requestId,
         statusCode: 200,
         headers: { 'content-type': 'text/event-stream' },
-        body: encoder.encode(body),
+        body: new Uint8Array(0),
       };
+      callbacks.onResponseStart(start);
+      return { ...start, body: encoder.encode(emit(req, callbacks)) };
     },
   };
 }
@@ -104,7 +115,7 @@ function streamFake(
 
 /** Collect the decoded body of every request a fake provider receives. */
 function captureRequests() {
-  const requests: Array<{ messages: Array<{ content: unknown[] }>; input: unknown[] }> = [];
+  const requests: Array<{ messages: Array<{ content: unknown[] }>; input: unknown[]; store?: boolean }> = [];
   const onRequest = (req: SerializedHttpRequest): void => {
     requests.push(JSON.parse(decoder.decode(req.body)));
   };
@@ -174,14 +185,14 @@ interface BlockEvent {
  * Every non-empty line of a forwarded SSE stream must be a complete SSE line.
  * Returns the events and their parsed payloads.
  */
-function expectWellFormedSse(text: string): { events: string[]; payloads: BlockEvent[] } {
+function expectWellFormedSse<T = BlockEvent>(text: string): { events: string[]; payloads: T[] } {
   const lines = text.split('\n').filter(l => l.length > 0);
   for (const line of lines) {
     expect(line.startsWith('event: ') || line.startsWith('data: ') || line.startsWith('id:') || line.startsWith(':'),
       `malformed SSE line: ${JSON.stringify(line)}`).toBe(true);
   }
   const events = text.split('\n\n').filter(e => e.length > 0);
-  const payloads: BlockEvent[] = [];
+  const payloads: T[] = [];
   for (const event of events) {
     const dataLines = event.split('\n').filter(l => l.startsWith('data: '));
     if (dataLines.length === 0) continue;
@@ -217,17 +228,21 @@ function assembleBlocks(payloads: BlockEvent[]): Array<{ type: string; text?: st
 
 async function runLoop(
   inner: Provider,
-  { maxIterations, path }: { maxIterations?: number; path?: string } = {},
-): Promise<{ text: string; payloads: string[]; doneCount: number }> {
+  { maxIterations, path, body, tools = [knowledgeTool(KNOWLEDGE)] }: {
+    maxIterations?: number; path?: string; body?: Record<string, unknown>; tools?: AntAgentTool[];
+  } = {},
+): Promise<{ text: string; payloads: string[]; doneCount: number; returned: string }> {
   const buyer = collectBuyerStream();
-  await runAgentLoopStream(
+  const response = await runAgentLoopStream(
     inner,
-    makeReq(path),
-    () => ({ definition: AGENT, tools: [knowledgeTool(KNOWLEDGE)] }),
+    makeReq(path, body),
+    () => ({ definition: AGENT, tools }),
     buyer.callbacks,
     { maxIterations },
   );
-  return { text: buyer.text(), payloads: buyer.payloads(), doneCount: buyer.doneCount() };
+  return {
+    text: buyer.text(), payloads: buyer.payloads(), doneCount: buyer.doneCount(), returned: decoder.decode(response.body),
+  };
 }
 
 // ─── Tests ───────────────────────────────────────────────────────
@@ -422,9 +437,7 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
     { name: 'is not a list', toolCalls: {} },
     { name: 'holds an entry without a usable name', toolCalls: [null, { function: { name: 7 } }] },
   ])('forwards the rest of an OpenAI chunk when tool_calls $name', async ({ toolCalls }) => {
-    const chunk = (delta: unknown, finishReason: string | null) =>
-      `data: ${JSON.stringify({ id: 'c1', choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`;
-    const stream = [chunk({ tool_calls: toolCalls }, null), chunk({}, 'stop'), 'data: [DONE]\n\n'].join('');
+    const stream = [chatCompletionChunk({ tool_calls: toolCalls }), chatCompletionChunk({}, 'stop'), CHAT_DONE].join('');
 
     const { text, doneCount } = await runLoop(streamFake([stream], [[]]), { path: '/v1/chat/completions' });
 
@@ -456,6 +469,13 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
       { name: 'an output item', event: sse({ type: 'response.output_item.added', output_index: 0, item: call }) },
       { name: 'a whole response', event: sse({ type: 'response.completed', response: { id: 'resp_1', output: [call], tools } }) },
       { name: 'a whole response sent flat', event: sse({ type: 'response.completed', id: 'resp_1', output: [call], tools }) },
+      {
+        name: 'an output item before a whole response with an empty output',
+        event: [
+          sse({ type: 'response.output_item.done', output_index: 0, item: call }),
+          sse({ type: 'response.completed', response: { id: 'resp_1', output: [], tools } }),
+        ].join(''),
+      },
     ])('hides an internal tool call that arrives in $name', async ({ event }) => {
       const callStream = [
         sse({ type: 'response.created', response: { id: 'resp_1', output: [], tools } }),
@@ -469,6 +489,7 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
 
       expect(requests).toHaveLength(2);
       expect(requests[1].input).toEqual([
+        { role: 'user', content: 'hi' },
         call,
         expect.objectContaining({ type: 'function_call_output', call_id: 'call_1' }),
       ]);
@@ -477,6 +498,172 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
       expect(payloads.filter(p => p.startsWith('event: response.completed'))).toHaveLength(1);
       expect(payloads.filter(p => p.startsWith('event: response.created'))).toHaveLength(1);
       expect(doneCount).toBe(1);
+    });
+
+    describe('with visible items', () => {
+      interface ResponsesEvent {
+        type: string;
+        sequence_number?: number;
+        output_index: number;
+        item: unknown;
+        response: { id: string; status?: string; output: unknown[] };
+      }
+      const message = (id: string, text: string) => ({ id, type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
+      const first = message('msg_1', 'Let me check.');
+      const second = message('msg_2', 'Final answer');
+      const buyerCall = { type: 'function_call', call_id: 'call_2', name: 'get_weather', arguments: '{}' };
+
+      const events = (list: object[]): string => list.map(event => sse(event as { type: string })).join('');
+      const itemEvents = (item: unknown, output_index: number) => [
+        { type: 'response.output_item.added', output_index, item },
+        { type: 'response.output_item.done', output_index, item },
+      ];
+
+      /** One upstream response. Like the API, it numbers its events and items from zero. */
+      const round = (id: string, items: unknown[], { output = items, store }: { output?: unknown[]; store?: boolean } = {}): string =>
+        events([
+          { type: 'response.created', response: { id, store, output: [] } },
+          { type: 'response.in_progress', response: { id, store, output: [] } },
+          ...items.flatMap(itemEvents),
+          { type: 'response.completed', response: { id, store, output } },
+        ].map((event, sequence_number) => ({ ...event, sequence_number })));
+
+      const runResponses = async (streams: string[], options: { maxIterations?: number; body?: Record<string, unknown> } = {}) => {
+        const { requests, onRequest } = captureRequests();
+        const provider = streamFake(streams, streams.map(() => []), onRequest);
+        const { text, doneCount } = await runLoop(provider, { path: '/v1/responses', ...options });
+        const { payloads } = expectWellFormedSse<ResponsesEvent>(text);
+        return { text, payloads, final: payloads.at(-1)!, doneCount, requests };
+      };
+
+      const joined = [
+        { type: 'response.created', response: { id: 'resp_1', output: [] } },
+        { type: 'response.in_progress', response: { id: 'resp_1', output: [] } },
+        ...itemEvents(first, 0),
+        ...itemEvents(second, 1),
+        { type: 'response.completed', response: { id: 'resp_1', output: [first, second] } },
+      ];
+
+      it.each([
+        { name: 'joins two rounds into one response', maxIterations: 2, output: [second] },
+        { name: 'joins them when the round limit is reached', maxIterations: 1, output: [second] },
+        { name: 'lists every item when the final output is empty', maxIterations: 2, output: [] },
+      ])('$name', async ({ maxIterations, output }) => {
+        const { payloads, doneCount } = await runResponses(
+          [round('resp_1', [first, call]), round('resp_2', [second], { output })], { maxIterations },
+        );
+
+        expect(payloads).toEqual(joined.map(event => expect.objectContaining(
+          'response' in event ? { ...event, response: expect.objectContaining(event.response) } : event,
+        )));
+        const sequence = payloads.map(event => event.sequence_number!);
+        expect(sequence).toEqual([...new Set(sequence)].sort((a, b) => a - b));
+        expect(doneCount).toBe(1);
+      });
+
+      it('counts an item that only the whole response of a round holds', async () => {
+        const firstRound = events([
+          { type: 'response.created', response: { id: 'resp_1', output: [] } },
+          { type: 'response.completed', response: { id: 'resp_1', output: [first, call] } },
+        ]);
+
+        const { payloads, final } = await runResponses([firstRound, round('resp_2', [second])]);
+
+        expect(final.response.output).toEqual([first, second]);
+        expect(payloads.filter(event => event.item).map(event => event.output_index)).toEqual([1, 1]);
+      });
+
+      it.each([
+        { name: 'ends a stored response with the ID that holds the answer', store: true, echoed: undefined, finalId: 'resp_2' },
+        { name: 'goes by the store setting that upstream reports', store: undefined, echoed: true, finalId: 'resp_2' },
+        { name: 'keeps one ID when upstream reports that nothing is stored', store: true, echoed: false, finalId: 'resp_1' },
+        { name: 'keeps one ID when nothing is stored', store: false, echoed: undefined, finalId: 'resp_1' },
+      ])('$name', async ({ store, echoed, finalId }) => {
+        const { payloads, requests } = await runResponses(
+          [round('resp_1', [first, call]), round('resp_2', [second], { store: echoed })], { body: { store } },
+        );
+
+        expect(payloads.flatMap(({ type, response }) => (response ? [[type, response.id]] : []))).toEqual([
+          ['response.created', 'resp_1'],
+          ['response.in_progress', 'resp_1'],
+          ['response.completed', finalId],
+        ]);
+        expect(requests[1].store).toBe(store);
+      });
+
+      it('stores everything the buyer was told under the ID a follow-up continues from', async () => {
+        const { final, requests } = await runResponses(
+          [round('resp_1', [first, call]), round('resp_2', [second])], { body: { store: true } },
+        );
+
+        // Upstream keeps a response as the input of its request and its own output.
+        expect(final.response.id).toBe('resp_2');
+        expect([...requests[1].input!, second]).toEqual([
+          { role: 'user', content: 'hi' },
+          first,
+          call,
+          expect.objectContaining({ type: 'function_call_output', call_id: call.call_id }),
+          second,
+        ]);
+      });
+
+      it.each([
+        { name: 'finish in reverse order', finish: [1, 0] },
+        { name: 'finish after the internal call starts', finish: [2, 1, 0] },
+      ])('lists items by their streamed index when they $name', async ({ finish }) => {
+        const items = [first, message('msg_1b', 'One moment.'), call];
+        const started = (item: object) => ('content' in item ? { ...item, content: [] } : { ...item, arguments: '' });
+        const firstRound = events([
+          { type: 'response.created', response: { id: 'resp_1', output: [] } },
+          ...items.map((item, output_index) => ({ type: 'response.output_item.added', output_index, item: started(item) })),
+          { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'Let me check.' },
+          { type: 'response.function_call_arguments.delta', output_index: 2, delta: call.arguments },
+          ...finish.map(output_index => ({ type: 'response.output_item.done', output_index, item: items[output_index] })),
+          { type: 'response.completed', response: { id: 'resp_1', output: items } },
+        ]);
+
+        const { text, payloads, final } = await runResponses([firstRound, round('resp_2', [second])]);
+
+        expect(text).not.toContain('call_1');
+        expect(text).not.toContain('function_call_arguments');
+        expect(final.response.output).toEqual([first, items[1], second]);
+        const done = payloads.filter(event => event.type === 'response.output_item.done');
+        expect(done).toHaveLength(3);
+        for (const { output_index, item } of done) expect(final.response.output[output_index]).toEqual(item);
+      });
+
+      it.each([
+        { name: 'comes after the internal one', stream: round('resp_1', [call, buyerCall]), streamed: true },
+        { name: 'comes before the internal one', stream: round('resp_1', [buyerCall, call]), streamed: true },
+        {
+          name: 'arrives only in the whole response',
+          stream: events([
+            { type: 'response.created', response: { id: 'resp_1', output: [] } },
+            { type: 'response.completed', response: { id: 'resp_1', output: [call, buyerCall] } },
+          ]),
+          streamed: false,
+        },
+      ])('delivers a buyer tool call that $name', async ({ stream, streamed }) => {
+        const { text, payloads, final, requests, doneCount } = await runResponses([stream]);
+
+        expect(requests).toHaveLength(1);
+        expect(text).not.toContain('antseed_');
+        expect(payloads.filter(event => event.item)).toEqual(
+          streamed ? itemEvents(buyerCall, 0).map(event => expect.objectContaining(event)) : [],
+        );
+        expect(final).toMatchObject({ type: 'response.completed', response: { id: 'resp_1', output: [buyerCall] } });
+        expect(doneCount).toBe(1);
+      });
+
+      it('hides an internal tool call that the final round still makes', async () => {
+        const { text, final, doneCount } = await runResponses(
+          [round('resp_1', [first, call]), round('resp_2', [second, call])], { maxIterations: 1 },
+        );
+
+        expect(text).not.toContain('antseed_');
+        expect(final).toMatchObject({ type: 'response.completed', response: { output: [first, second] } });
+        expect(doneCount).toBe(1);
+      });
     });
   });
 
@@ -553,19 +740,17 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
       { layout: 'chunks of their own', together: false },
       { layout: 'one chunk', together: true },
     ])('sends the buyer\'s Chat Completions call when both arrive in $layout', async ({ together }) => {
-      const chunk = (delta: unknown, finishReason: string | null = null) =>
-        `data: ${JSON.stringify({ id: 'c1', choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`;
       const starts = [
         { index: 0, id: 'internal_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '' } },
         { index: 1, id: 'buyer_1', type: 'function', function: { name: 'get_weather', arguments: '' } },
       ];
       const text = await runMixedRound([
-        chunk({ role: 'assistant', content: null }),
-        ...(together ? [chunk({ tool_calls: starts })] : starts.map(call => chunk({ tool_calls: [call] }))),
-        chunk({ tool_calls: [{ index: 0, function: { arguments: '{"name":"x"}' } }] }),
-        chunk({ tool_calls: [{ index: 1, function: { arguments: '{"city":"Pune"}' } }] }),
-        chunk({}, 'tool_calls'),
-        'data: [DONE]\n\n',
+        chatCompletionChunk({ role: 'assistant', content: null }),
+        ...(together ? [chatCompletionChunk({ tool_calls: starts })] : starts.map(call => chatCompletionChunk({ tool_calls: [call] }))),
+        chatCompletionChunk({ tool_calls: [{ index: 0, function: { arguments: '{"name":"x"}' } }] }),
+        chatCompletionChunk({ tool_calls: [{ index: 1, function: { arguments: '{"city":"Pune"}' } }] }),
+        chatCompletionChunk({}, 'tool_calls'),
+        CHAT_DONE,
       ].join(''), '/v1/chat/completions');
 
       expect(parse(text).map(({ choices: [{ delta, finish_reason }] }) => ({ delta, finish_reason }))).toEqual([
@@ -574,15 +759,13 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
         { delta: { tool_calls: [{ index: 0, function: { arguments: '{"city":"Pune"}' } }] }, finish_reason: null },
         { delta: {}, finish_reason: 'tool_calls' },
       ]);
-      expect(text.endsWith('data: [DONE]\n\n')).toBe(true);
+      expect(text.endsWith(CHAT_DONE)).toBe(true);
     });
   });
 
   describe('with a Chat Completions tool call', () => {
-    const chunk = (delta: unknown, finishReason: string | null = null) =>
-      `data: ${JSON.stringify({ id: 'c1', choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`;
     const start = (id: string, name: string, index?: number) => ({ index, id, type: 'function', function: { name, arguments: '' } });
-    const answer = [chunk({ content: 'Final answer' }), chunk({}, 'stop'), 'data: [DONE]\n\n'].join('');
+    const answer = [chatCompletionChunk({ content: 'Final answer' }), chatCompletionChunk({}, 'stop'), CHAT_DONE].join('');
     const path = '/v1/chat/completions';
 
     it.each([
@@ -592,7 +775,7 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
         deltas: [start('internal_1', 'antseed_load_knowledge'), { function: { arguments: '{"name":"linkedin-posting"}' } }],
       },
     ])('runs an internal call that $name', async ({ deltas }) => {
-      const first = [...deltas.map(call => chunk({ tool_calls: [call] })), chunk({}, 'tool_calls'), 'data: [DONE]\n\n'].join('');
+      const first = [...deltas.map(call => chatCompletionChunk({ tool_calls: [call] })), chatCompletionChunk({}, 'tool_calls'), CHAT_DONE].join('');
       const { requests, onRequest } = captureRequests();
 
       const { text, doneCount } = await runLoop(streamFake([first, answer], [[], []], onRequest), { path });
@@ -606,15 +789,15 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
     it('leaves a buyer call with empty arguments to the buyer', async () => {
       const buyerCall = start('buyer_1', 'get_time', 1);
       const stream = [
-        chunk({ tool_calls: [start('internal_1', 'antseed_load_knowledge', 0)] }),
-        chunk({ tool_calls: [buyerCall] }),
-        chunk({}, 'tool_calls'),
-        'data: [DONE]\n\n',
+        chatCompletionChunk({ tool_calls: [start('internal_1', 'antseed_load_knowledge', 0)] }),
+        chatCompletionChunk({ tool_calls: [buyerCall] }),
+        chatCompletionChunk({}, 'tool_calls'),
+        CHAT_DONE,
       ].join('');
 
       const { text, doneCount } = await runLoop(streamFake([stream, answer], [[], []]), { path });
 
-      expect(text).toBe([chunk({ tool_calls: [{ ...buyerCall, index: 0 }] }), chunk({}, 'tool_calls'), 'data: [DONE]\n\n'].join(''));
+      expect(text).toBe([chatCompletionChunk({ tool_calls: [{ ...buyerCall, index: 0 }] }), chatCompletionChunk({}, 'tool_calls'), CHAT_DONE].join(''));
       expect(doneCount).toBe(1);
     });
   });
@@ -640,6 +823,178 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
       expect(JSON.parse(text)).toEqual({ ...body, content: [buyers] });
       expect(doneCount).toBe(1);
     });
+  });
+
+  describe('when the provider resolves with a plain response and never calls back', () => {
+    const internal = { ...KNOWLEDGE_CALL, input: KNOWLEDGE_INPUT };
+    const buyers = { type: 'tool_use', id: 'buyer_1', name: 'get_weather', input: {} };
+    const text = { type: 'text', text: 'Final answer' };
+    const message = (...content: unknown[]) => ({ id: 'msg_1', content, stop_reason: 'tool_use' });
+
+    /** Answer each request with the next body: SSE text through the callbacks, an object as plain JSON without them. */
+    function plainProvider(bodies: Array<string | object>): Provider {
+      let calls = 0;
+      const streamed = fakeStreamProvider('fake-plain', (req, callbacks) => {
+        const body = bodies[calls - 1] as string;
+        callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(body), done: true });
+        return body;
+      });
+      return {
+        ...streamed,
+        handleRequestStream: async (req, callbacks) => {
+          const body = bodies[calls++];
+          if (typeof body === 'string') return streamed.handleRequestStream!(req, callbacks);
+          return {
+            requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
+            body: encoder.encode(JSON.stringify(body)),
+          };
+        },
+      };
+    }
+
+    it.each([
+      { name: 'the answer after a tool round', bodies: [message(internal), message(text)], maxIterations: 2, expected: message(text) },
+      { name: 'the buyer\'s part of a mixed round', bodies: [message(internal, buyers)], maxIterations: 2, expected: message(buyers) },
+      {
+        name: 'the final round without its internal call',
+        bodies: [message(internal), message(text, internal)], maxIterations: 1,
+        expected: { ...message(text), stop_reason: 'end_turn' },
+      },
+    ])('returns $name', async ({ bodies, maxIterations, expected }) => {
+      const { payloads, doneCount, returned } = await runLoop(plainProvider(bodies), { maxIterations });
+
+      expect(JSON.parse(returned)).toEqual(expected);
+      expect(payloads).toEqual([]);
+      expect(doneCount).toBe(0);
+    });
+
+    it('ends a stream that an earlier round opened', async () => {
+      const { payloads, doneCount } = await runLoop(plainProvider([ITER1_SSE, message(internal, text), message(text)]));
+
+      expect(payloads.at(-1)).toBe(JSON.stringify(message(text)));
+      expect(payloads.join('')).not.toContain('antseed_');
+      expect(doneCount).toBe(1);
+    });
+  });
+
+  describe('when a round has an internal call that is not run', () => {
+    const functionCall = (args: string) => ({ id: 'internal_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: args } });
+    const chatRound = (args: string, finishReason: string) => [
+      chatCompletionChunk({ content: 'Hello buyer' }),
+      chatCompletionChunk({ tool_calls: [{ index: 0, ...functionCall(args) }] }),
+      chatCompletionChunk({}, finishReason),
+      CHAT_DONE,
+    ].join('');
+    const anthropicRound = (args: string, stopReason: string) => [
+      ITER1_SSE.slice(0, ITER1_SSE.indexOf(knowledgeCallSse(1)[0])),
+      sse({ type: 'content_block_start', index: 1, content_block: { ...KNOWLEDGE_CALL, input: {} } }),
+      sse({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: args } }),
+      sse({ type: 'content_block_stop', index: 1 }),
+      sse({ type: 'message_delta', delta: { stop_reason: stopReason } }),
+      sse({ type: 'message_stop' }),
+    ].join('');
+    const responsesRound = (args: string, status: string) => {
+      const output = [
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Hello buyer' }] },
+        { type: 'function_call', call_id: 'internal_1', name: 'antseed_load_knowledge', arguments: args },
+      ];
+      return [
+        sse({ type: 'response.created', response: { id: 'resp_1', status: 'in_progress', output: [] } }),
+        ...output.map((item, output_index) => sse({ type: 'response.output_item.done', output_index, item })),
+        sse({ type: `response.${status}`, response: { id: 'resp_1', status, output } }),
+      ].join('');
+    };
+    const formats = [
+      { path: '/v1/chat/completions', round: chatRound, cut: 'length', finished: 'tool_calls', withoutCalls: '"finish_reason":"stop"' },
+      { path: '/v1/messages', round: anthropicRound, cut: 'max_tokens', finished: 'tool_use', withoutCalls: '"stop_reason":"end_turn"' },
+      { path: '/v1/responses', round: responsesRound, cut: 'incomplete', finished: 'completed', withoutCalls: '"status":"completed"' },
+    ];
+
+    /** Run the loop with a tool that counts its calls. */
+    async function runCounted(streams: string[], path: string, maxIterations?: number) {
+      let toolCalls = 0;
+      const tool: AntAgentTool = {
+        name: 'load_knowledge', description: '', parameters: {}, execute: () => { toolCalls++; return 'tips'; },
+      };
+      const { requests, onRequest } = captureRequests();
+      const result = await runLoop(streamFake(streams, streams.map(() => []), onRequest), { path, maxIterations, tools: [tool] });
+      return { ...result, toolCalls, requestCount: requests.length };
+    }
+
+    it.each(formats.flatMap(({ path, round, cut, finished, withoutCalls }) => [
+      { path, why: 'cut off at the limit', stream: round('{"name":"linked', cut), reason: `"${cut}"` },
+      { path, why: 'cut off before its arguments', stream: round('', cut), reason: `"${cut}"` },
+      { path, why: 'malformed', stream: round('{"name":"linked', finished), reason: withoutCalls },
+    ]))('does not run a $path call that is $why', async ({ path, stream, reason }) => {
+      const { text, returned, doneCount, toolCalls, requestCount } = await runCounted([stream], path);
+
+      expect(toolCalls).toBe(0);
+      expect(requestCount).toBe(1);
+      for (const seen of [text, returned]) {
+        expect(seen).toContain('Hello buyer');
+        expect(seen).toContain(reason);
+        expect(seen).not.toContain('antseed_');
+        expect(seen).not.toContain('linked');
+      }
+      expect(doneCount).toBe(1);
+    });
+
+    it.each(formats)('hides a $path call that the forced final round still makes', async ({ path, round, finished, withoutCalls }) => {
+      const stream = round(JSON.stringify(KNOWLEDGE_INPUT), finished);
+
+      const { text, returned, doneCount, toolCalls } = await runCounted([stream, stream], path, 1);
+
+      expect(toolCalls).toBe(1);
+      for (const seen of [text, returned]) {
+        expect(seen).toContain(withoutCalls);
+        expect(seen).not.toContain('antseed_');
+        expect(seen).not.toContain('linkedin');
+      }
+      expect(doneCount).toBe(1);
+    });
+
+    it('leaves the round to the buyer when their Anthropic call was cut off', async () => {
+      const stream = [
+        sse({ type: 'message_start', message: { id: 'msg_1' } }),
+        ...knowledgeCallSse(0),
+        sse({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'buyer_1', name: 'get_weather', input: {} } }),
+      ].join('');
+
+      const { text, toolCalls, doneCount } = await runCounted([stream, ITER2_SSE], '/v1/messages');
+
+      expect(toolCalls).toBe(0);
+      expect(text).toContain('buyer_1');
+      expect(text).not.toContain('Final answer');
+      expect(doneCount).toBe(1);
+    });
+  });
+
+  it('sends the text of a Chat Completions chunk that also holds an internal call and the end of its round', async () => {
+    const call = { index: 0, id: 'internal_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: JSON.stringify(KNOWLEDGE_INPUT) } };
+    const first = [chatCompletionChunk({ content: 'Let me check. ', tool_calls: [call] }, 'tool_calls'), CHAT_DONE].join('');
+    const answer = [chatCompletionChunk({ content: 'Final answer' }, 'stop'), CHAT_DONE].join('');
+
+    const { text, doneCount } = await runLoop(streamFake([first, answer], [[], []]), { path: '/v1/chat/completions' });
+
+    expect(text).toBe([chatCompletionChunk({ content: 'Let me check. ' }), answer].join(''));
+    expect(doneCount).toBe(1);
+  });
+
+  it.each([
+    { path: '/v1/messages', first: ITER1_SSE.replaceAll('"index":1,', ''), answer: ITER2_SSE },
+    {
+      path: '/v1/responses',
+      first: [
+        sse({ type: 'response.output_item.added', item: { type: 'function_call', id: 'fc_1', call_id: 'toolu_1', name: 'antseed_load_knowledge', arguments: '' } }),
+        sse({ type: 'response.function_call_arguments.delta', item_id: 'fc_1', delta: '{"name":"linkedin-posting"}' }),
+      ].join(''),
+      answer: sse({ type: 'response.completed', response: { id: 'resp_2', output: [] } }),
+    },
+  ])('hides an internal call whose $path events carry no index', async ({ path, first, answer }) => {
+    const { text } = await runLoop(streamFake([first, answer], [[], []]), { path });
+
+    expect(text).not.toContain('antseed_');
+    expect(text).not.toContain('linkedin');
   });
 
   it('ends the stream when upstream leaves a gap in the block indexes', async () => {

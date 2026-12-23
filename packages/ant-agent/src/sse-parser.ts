@@ -62,10 +62,41 @@ export function rewriteSseData({ raw, type }: DecodedSseEvent, payload: Record<s
   return { raw: [...fields, `data: ${JSON.stringify(payload)}`, '', ''].join(ending), type, payload };
 }
 
-/** The position of a streamed Chat Completions tool call. Some providers leave it out for a single call. */
-export function toolCallIndex(call: { index?: unknown } | null | undefined): number {
-  return typeof call?.index === 'number' ? call.index : 0;
+interface ChatToolDelta {
+  index: number;
+  id?: string;
+  type?: string;
+  function?: { name?: string; arguments?: string };
 }
+
+interface ChatChoiceDelta {
+  delta?: Record<string, unknown>;
+  finish_reason?: string | null;
+}
+
+/**
+ * Read the first choice of a Chat Completions chunk and the tool calls in its delta. A call
+ * that comes without an index, as some providers send them, gets its place in the list.
+ */
+export function readChatToolDelta(payload: Record<string, unknown>): {
+  choice: ChatChoiceDelta | undefined;
+  toolCalls: ChatToolDelta[];
+} {
+  const choice = (Array.isArray(payload.choices) ? payload.choices[0] : undefined) as ChatChoiceDelta | undefined;
+  const calls = choice?.delta?.tool_calls;
+  if (!Array.isArray(calls)) return { choice, toolCalls: [] };
+  const toolCalls = (calls as (Partial<ChatToolDelta> | null)[]).map((call, position) => ({
+    ...call, index: typeof call?.index === 'number' ? call.index : position,
+  }));
+  return { choice, toolCalls };
+}
+
+/** The events that end a Responses stream with the whole response, and the status each stands for. */
+export const RESPONSES_END_STATUS = new Map([
+  ['response.completed', 'completed'],
+  ['response.incomplete', 'incomplete'],
+  ['response.failed', 'failed'],
+]);
 
 /** The response a Responses API event carries. The API nests it; some providers send it flat. */
 export function unwrapResponsesEnvelope(payload: Record<string, unknown>): Record<string, unknown> {
@@ -103,8 +134,7 @@ function parseOpenAISSE(events: Iterable<DecodedSseEvent>): Record<string, unkno
     if (chunk.id) id = chunk.id as string;
     if (chunk.model) model = chunk.model as string;
 
-    const choices = chunk.choices as { delta?: Record<string, unknown>; finish_reason?: string }[] | undefined;
-    const choice = choices?.[0];
+    const { choice, toolCalls: deltaCalls } = readChatToolDelta(chunk);
     if (!choice) continue;
 
     if (choice.finish_reason) finishReason = choice.finish_reason;
@@ -113,28 +143,18 @@ function parseOpenAISSE(events: Iterable<DecodedSseEvent>): Record<string, unkno
 
     if (typeof delta.content === 'string') content += delta.content;
 
-    const deltaCalls = delta.tool_calls as {
-      index?: number;
-      id?: string;
-      type?: string;
-      function?: { name?: string; arguments?: string };
-    }[] | undefined;
-
-    if (deltaCalls) {
-      for (const tc of deltaCalls) {
-        const index = toolCallIndex(tc);
-        if (tc.id) {
-          toolCalls[index] = {
-            id: tc.id,
-            type: tc.type ?? 'function',
-            function: {
-              name: tc.function?.name ?? '',
-              arguments: tc.function?.arguments ?? '',
-            },
-          };
-        } else if (tc.function?.arguments && toolCalls[index] != null) {
-          toolCalls[index]!.function.arguments += tc.function.arguments;
-        }
+    for (const tc of deltaCalls) {
+      if (tc.id) {
+        toolCalls[tc.index] = {
+          id: tc.id,
+          type: tc.type ?? 'function',
+          function: {
+            name: tc.function?.name ?? '',
+            arguments: tc.function?.arguments ?? '',
+          },
+        };
+      } else if (tc.function?.arguments && toolCalls[tc.index] != null) {
+        toolCalls[tc.index]!.function.arguments += tc.function.arguments;
       }
     }
   }
@@ -142,7 +162,7 @@ function parseOpenAISSE(events: Iterable<DecodedSseEvent>): Record<string, unkno
   const message: Record<string, unknown> = { role: 'assistant' };
   if (toolCalls.length > 0) {
     message.content = content || null;
-    message.tool_calls = toolCalls;
+    message.tool_calls = toolCalls.filter(Boolean);
   } else {
     message.content = content;
   }
@@ -154,11 +174,42 @@ function parseOpenAISSE(events: Iterable<DecodedSseEvent>): Record<string, unkno
   };
 }
 
+/**
+ * Read a tool call's arguments, sent as JSON text or as an object. Returns undefined when
+ * they are malformed or cut off. Models send an empty text for a tool without parameters,
+ * but so does a call that stopped before its arguments, so `isFinished` tells them apart.
+ */
+export function parseToolArguments(args: unknown, isFinished: boolean): Record<string, unknown> | undefined {
+  let value: unknown = args ?? '';
+  if (typeof value === 'string') {
+    if (value.trim() === '') return isFinished ? {} : undefined;
+    try {
+      value = JSON.parse(value) as unknown;
+    } catch {
+      return undefined;
+    }
+  }
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
 /** Append a streamed string fragment to a block field, ignoring non-string values. */
 function appendFragment(builder: Record<string, unknown>, field: string, fragment: unknown): void {
   if (typeof fragment === 'string') {
     builder[field] = ((builder[field] as string) ?? '') + fragment;
   }
+}
+
+/**
+ * Give a streamed tool_use block its input. Text that does not parse stays as it came,
+ * so that nobody takes the block for a call without arguments.
+ */
+function setToolInput(builder: Record<string, unknown>, isFinished: boolean): void {
+  if (builder.type !== 'tool_use') return;
+  const { input_json: json = isFinished ? undefined : '' } = builder;
+  if (json !== undefined) builder.input = parseToolArguments(json, isFinished) ?? json;
+  delete builder.input_json;
 }
 
 /**
@@ -216,15 +267,7 @@ function parseAnthropicSSE(events: Iterable<DecodedSseEvent>): Record<string, un
       const idx = data.index as number;
       const builder = blockBuilders.get(idx);
       if (builder) {
-        // For tool_use blocks, parse the accumulated input JSON
-        if (builder.type === 'tool_use' && typeof builder.input_json === 'string') {
-          try {
-            builder.input = JSON.parse(builder.input_json);
-          } catch {
-            builder.input = {};
-          }
-          delete builder.input_json;
-        }
+        setToolInput(builder, true);
         contentBlocks[idx] = builder;
         blockBuilders.delete(idx);
       }
@@ -232,6 +275,12 @@ function parseAnthropicSSE(events: Iterable<DecodedSseEvent>): Record<string, un
       const delta = data.delta as Record<string, unknown> | undefined;
       if (delta?.stop_reason) stopReason = delta.stop_reason as string;
     }
+  }
+
+  // Keep the blocks that never got their stop event: one may be a call for the buyer.
+  for (const [idx, builder] of blockBuilders) {
+    setToolInput(builder, stopReason !== '');
+    contentBlocks[idx] = builder;
   }
 
   return {
@@ -250,12 +299,12 @@ function parseAnthropicSSE(events: Iterable<DecodedSseEvent>): Record<string, un
  * Responses SSE uses named events:
  *   event: response.created / response.output_item.added /
  *          response.output_text.delta / response.function_call_arguments.delta /
- *          response.output_item.done / response.completed
+ *          response.output_item.done / response.completed, incomplete or failed
  */
 function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>): Record<string, unknown> {
   let id = '';
   let model = '';
-  let status = 'completed';
+  let status = '';
   const outputItems: Record<string, unknown>[] = [];
 
   // Track in-progress output items by index
@@ -264,15 +313,16 @@ function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>): Record<stri
   for (const { type: event, payload: data } of events) {
     if (!data) continue;
 
-    if (event === 'response.created' || event === 'response.completed') {
+    const endStatus = RESPONSES_END_STATUS.get(event);
+    if (event === 'response.created' || endStatus) {
       const response = unwrapResponsesEnvelope(data);
       if (response.id) id = response.id as string;
       if (response.model) model = response.model as string;
-      if (response.status) status = response.status as string;
-      // If response.completed has output, use it directly. Some providers leave
+      status = (response.status as string | undefined) ?? endStatus ?? status;
+      // If the end event has output, use it directly. Some providers leave
       // it empty after sending the items one by one.
-      if (event === 'response.completed' && Array.isArray(response.output) && response.output.length > 0) {
-        return response;
+      if (endStatus && Array.isArray(response.output) && response.output.length > 0) {
+        return { ...response, status };
       }
     } else if (event === 'response.output_item.added') {
       const idx = data.output_index as number;
