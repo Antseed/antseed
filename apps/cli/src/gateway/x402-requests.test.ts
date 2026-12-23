@@ -3,8 +3,10 @@ import { once } from 'node:events'
 import * as http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { writeFileSync } from 'node:fs'
+import { networkInterfaces } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
+import { x402RequestsConfig } from '../cli/commands/gateway/shared.js'
 import { GATEWAY_CONTROL_HEADER, decodePolicyHeader } from '../routing-policy/policy.js'
 import { GatewayAccounting } from './accounting.js'
 import { tempDataDir, waitFor } from './console-api/test-support.js'
@@ -37,7 +39,7 @@ function json(res: http.ServerResponse, status: number, body: object): void {
 }
 
 /** A gateway that sells `FILE`, in front of a buyer and a facilitator whose answers a test can replace. */
-async function sell(t: TestContext, daily: number | null = null, shutdownDrainMs = 50) {
+async function sell(t: TestContext, daily: number | null = null, shutdownDrainMs = 50, listenHost = '127.0.0.1') {
   const { dir, store, cleanup } = tempDataDir()
   const { key, secret } = store.createKey({ label: 'Sold requests', buyerIdentity: 'team-a', limits: { daily, monthly: null, total: null }, expiresAt: null })
   const paid = new Set<string>()
@@ -101,6 +103,7 @@ async function sell(t: TestContext, daily: number | null = null, shutdownDrainMs
     const gateway = new GatewayServer({
       store,
       accounting,
+      listenHost,
       buyerPort: portOf(buyer),
       identityAddress: async () => null,
       controlSecret: 'secret',
@@ -136,7 +139,7 @@ async function sell(t: TestContext, daily: number | null = null, shutdownDrainMs
   /** Sends a request without a key. `payment` names the transaction that its PAYMENT-SIGNATURE of over 16 KiB carries. */
   const open = (payment: string | null, body: object | string | Buffer = {}, headers: http.OutgoingHttpHeaders = {}, path = '/v1/chat/completions?beta=true'): http.ClientRequest => {
     const signature = payment && encodeHeaderJson({ x402Version: 2, payload: { hash: payment, transaction: 'x'.repeat(12 * 1024) } })
-    const req = http.request({ port, path, method: 'POST', headers: { 'content-type': 'application/json', ...(signature ? { 'payment-signature': signature } : {}), ...headers } })
+    const req = http.request({ host: listenHost, port, path, method: 'POST', headers: { 'content-type': 'application/json', ...(signature ? { 'payment-signature': signature } : {}), ...headers } })
     req.end(typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify({ model: 'deepseek-v4-flash', messages: [{ role: 'user', content: 'Hello' }], max_tokens: 500, ...body }))
     return req
   }
@@ -901,7 +904,14 @@ test('a key that may not spend sells the answers of free sellers', async (t) => 
   assert.ok(logged.includes(`gateway sold a request: tag=${tag} payer=payer-of-tx-1 tx=update-of-tx-1`))
 })
 
-test('readX402Requests names what is wrong with its file', () => {
+test('a gateway that listens on an IPv6 address sells too', { skip: !Object.values(networkInterfaces()).flat().some((entry) => entry?.address === '::1') }, async (t) => {
+  for (const host of ['::1', '::']) {
+    const { ask } = await sell(t, null, 50, host)
+    assert.equal((await ask('tx-1')).status, 200, host)
+  }
+})
+
+test('a gateway does not start to sell with a wrong file, or on an address where it could not reach itself', () => {
   const { dir, cleanup } = tempDataDir()
   const file = join(dir, 'x402-requests.json')
   const read = (change: object) => {
@@ -921,6 +931,10 @@ test('readX402Requests names what is wrong with its file', () => {
       [{ prices: { 'glm-5': '0' } }, /prices/],
       ...['', ' ', ' glm-5', 'glm-5@seller'].map((name) => [{ prices: { [name]: '0.01' } }, /prices/]),
     ] as Array<[object, RegExp]>) assert.throws(() => read(change), reason)
+    read({})
+    for (const host of [undefined, '127.0.0.1', '::1', '0.0.0.0', '::']) assert.ok(x402RequestsConfig({ x402Requests: file, host }))
+    for (const host of ['localhost', '192.168.1.5']) assert.throws(() => x402RequestsConfig({ x402Requests: file, host }), /needs --host 127\.0\.0\.1/)
+    assert.equal(x402RequestsConfig({ host: '192.168.1.5' }), undefined)
   } finally {
     cleanup()
   }

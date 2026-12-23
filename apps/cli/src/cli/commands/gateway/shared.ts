@@ -245,9 +245,12 @@ export function topupConfig(options: { x402Facilitator?: string; topupMinUsd?: s
 }
 
 /** What is sold to clients without an API key: the contents of a file, named by flag or ANTSEED_X402_REQUESTS. */
-export function x402RequestsConfig(options: { x402Requests?: string } = {}): X402RequestsConfig | undefined {
+export function x402RequestsConfig(options: { x402Requests?: string; host?: string } = {}): X402RequestsConfig | undefined {
   const file = options.x402Requests ?? process.env['ANTSEED_X402_REQUESTS']
-  return file ? readX402Requests(file) : undefined
+  if (!file) return undefined
+  // The gateway sends each sold request to itself, and takes it only over loopback.
+  if (options.host && !['127.0.0.1', '::1', '0.0.0.0', '::'].includes(options.host)) throw new Error(`Selling requests needs --host 127.0.0.1, ::1, 0.0.0.0 or ::, not ${options.host}.`)
+  return readX402Requests(file)
 }
 
 export function slugifyIdentityName(label: string): string {

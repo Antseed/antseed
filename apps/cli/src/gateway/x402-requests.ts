@@ -301,7 +301,7 @@ export class X402Requests {
   }
 
   /** Sends a sold request to the gateway itself, as the key of the sales. */
-  private async _askGateway({ tag, payer, body }: Sale, { port, controlSecret }: Gateway, signal?: AbortSignal): Promise<GatewayAnswer> {
+  private async _askGateway({ tag, payer, body }: Sale, { port, listenHost, controlSecret }: Gateway, signal?: AbortSignal): Promise<GatewayAnswer> {
     // Without a port, this would go to port 80, with the control secret.
     if (!port) throw new Error('the gateway is stopping')
     const headers = {
@@ -313,7 +313,7 @@ export class X402Requests {
     }
     const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
       // A new connection: the gateway could just be closing one that was kept open.
-      http.request({ host: '127.0.0.1', port, agent: false, method: 'POST', path: CHAT_COMPLETIONS_PATH, headers, signal }, resolve).on('error', reject).end(body)
+      http.request({ host: listenHost?.startsWith('::') ? '::1' : '127.0.0.1', port, agent: false, method: 'POST', path: CHAT_COMPLETIONS_PATH, headers, signal }, resolve).on('error', reject).end(body)
     })
     const answer = await readBody(response, MAX_ANSWER_BYTES)
     if (!answer) throw new Error(`the answer is longer than ${MAX_ANSWER_BYTES} bytes`)
