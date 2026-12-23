@@ -16,6 +16,7 @@ This project uses selective package publishing. Each release entry lists the pub
 - Desktop: a Telegram reply whose code block runs past one message keeps its formatting. The rest of the block was sent as plain text without its first line's indentation, and the text after it as code; each message now shows its part of the block as code. A split also no longer cuts an emoji in half.
 - Gateway (CLI): the console chat's command tool no longer garbles accented, Cyrillic, Chinese, Japanese or emoji text in a command's output when a character falls between two reads or at the output limit.
 - CLI buyer: an image generation or edit (`/v1/images/*`) is no longer abandoned by the adaptive attempt timeout when another seller is available. It waits for the normal request timeout, as video generation already did, so a slow image is not generated a second time by the next seller while the first seller still pays its upstream for it.
+- Model registry (`@antseed/node`, CLI, gateway, desktop): 281 more public models (for example `kimi-k3.1-pro` and `glm-5.3`) are listed, so opt-in telemetry names them instead of `custom_or_unknown`. The gateway console shows tags for 190 of them; the public catalogs give nothing to tag the other 91 with.
 
 ## 2026-12-23 — CLI 0.1.287, Node 0.2.209, Desktop 0.2.118
 
