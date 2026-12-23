@@ -233,6 +233,16 @@ describe('BuyerRequestHandler payment negotiation', () => {
       await handler.sendRequest(peer, named ? { ...request, headers: { ...request.headers, 'x-antseed-provider': named } } : request);
       expect((sendProxyRequest.mock.calls[0] as unknown as [SerializedHttpRequest])[0].headers['x-antseed-provider']).toBe(sent);
     }
+    // It is priced by the first of the seller's upstreams with the model, which the seller falls back to: here c, not b.
+    const upstreams = [['A', 'other'], ['b', 'other'], ['c', 'k3'], ['b', 'k3']].map(([provider, service]) => ({ provider, services: [service] }));
+    const interleaved = {
+      ...peer, providers: ['A', 'b', 'c'], metadata: { providers: upstreams },
+      providerPricing: { ...peer.providerPricing, c: { defaults: pricing, services: { k3: { inputUsdPerMillion: 2, outputUsdPerMillion: 2 } } } },
+    } as unknown as BuyerPeerView;
+    const { handler, negotiator, sendProxyRequest } = makeHandler([ACCEPTED]);
+    await handler.sendRequest(interleaved, { ...chatRequest(), headers: { 'content-type': 'application/json', 'x-antseed-provider': 'a' } });
+    expect((sendProxyRequest.mock.calls[0] as unknown as [SerializedHttpRequest])[0].headers['x-antseed-provider']).toBe('a');
+    expect(negotiator.trackRequestBillingContext).toHaveBeenCalledWith(expect.anything(), 'k3', expect.objectContaining({ provider: 'c', tokenPricing: { inputUsdPerMillion: 2, outputUsdPerMillion: 2 } }), undefined);
   });
 
   it('bounds nothing for an attempt the caller gave up before it was sent', async () => {

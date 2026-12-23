@@ -368,12 +368,6 @@ export function extractUsage(parsed: Record<string, unknown>): TokenUsage {
 
 const isObject = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
-/** The usage object `extractUsage` counts in an event: `usage`, else `response.usage`, else `message.usage`. */
-function usageObject(value: Record<string, unknown>): Record<string, unknown> {
-  const envelope = isObject(value.usage) ? value : isObject(value.response) ? value.response : isObject(value.message) ? value.message : undefined;
-  return isObject(envelope?.usage) ? envelope.usage : {};
-}
-
 const emptyUsage = (): TokenUsage => ({ inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 });
 
 /**
@@ -398,7 +392,7 @@ export class UsageTally {
   /** Count one parsed event (or a buffered body): its usage, if it reports any tokens. */
   add(value: unknown): void {
     if (!isObject(value)) return;
-    const reported = usageObject(value);
+    const reported = usageObjectOf(value);
     // Marked by the upstream as its own early estimate.
     const estimated = reported.estimated === true;
     const merge = this.mergeSplit && !isObject(value.response) && !('prompt_tokens' in reported);

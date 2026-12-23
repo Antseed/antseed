@@ -85,7 +85,7 @@ async function readByBuyers(providers: Provider[], version: number): Promise<Pee
   const announcer = await announce(providers);
   const metadata = JSON.parse(JSON.stringify(announcer.getMetadataForVersion(version))) as PeerMetadata;
   expect(verifySignature(metadata.peerId, hexToBytes(metadata.signature), encodeMetadataForSigning(metadata))).toBe(true);
-  return { peerId: metadata.peerId, providers: metadata.providers.map((p) => p.provider), ...mergeProviderAnnouncements(metadata.providers) } as unknown as PeerInfo;
+  return { peerId: metadata.peerId, metadata, providers: [...new Set(metadata.providers.map((p) => p.provider))], ...mergeProviderAnnouncements(metadata.providers) } as unknown as PeerInfo;
 }
 
 /** The price a buyer reads for the service. */
@@ -295,6 +295,27 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     const served = await serve(providers, [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId, { 'x-antseed-provider': named });
     expect(await settle(checked, served)).toEqual({ owed: 18_900n, verified: 18_900n, signed: 18_900n });
   });
+
+  for (const [name, dearer] of [['flat', { inputUsdPerMillion: 2, outputUsdPerMillion: 2 }], ['with a context tier', TIERED]] as Array<[string, ServiceTokenPricing]>) {
+    it(`checks the price of the upstream the seller falls back to when another provider's upstreams surround it: ${name}`, async () => {
+      const events = anthropicStream({ input_tokens: 250_000 }, 100);
+      const upstream = (id: string, service: string): Provider => ({
+        ...provider(FLAT, events), name: id, services: [service],
+        pricing: { defaults: FLAT, services: id === 'c' ? { [SERVICE]: dearer } : { other: FLAT, [SERVICE]: FLAT } },
+      });
+      // Buyers read "b" as one provider, listed before "c"; the seller comes to "c" first for this model.
+      const providers = [upstream('a', 'other'), upstream('b', 'other'), upstream('c', SERVICE), upstream('b', SERVICE)];
+      const peer = await readByBuyers(providers, 21);
+      const headers = { 'content-type': 'application/json', 'x-antseed-provider': 'a' };
+      const checked = billedTokenPricing(peer, { requestId: 'req-1', method: 'POST', path: '/v1/messages', headers, body: REQUEST_BODY })!;
+      expect(checked).toEqual(dearer);
+      await openChannel(checked);
+      const served = await serve(providers, [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId, headers);
+      const cost = computeUsageCostUsdc({ inputTokens: 250_000, cachedInputTokens: 0, outputTokens: 100 }, dearer);
+      expect(served.spent).toBe(cost);
+      expect(await settle(checked, served)).toEqual({ owed: cost, verified: cost, signed: cost });
+    });
+  }
 
   it('keeps the counts an older buyer reads in the bill, with the cache writes beside them', async () => {
     const { needAuth } = await serve(provider(FLAT, anthropicStream({ input_tokens: 100, cache_read_input_tokens: 50, cache_creation_input_tokens: 30 }, 10)), []);

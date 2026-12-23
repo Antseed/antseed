@@ -26,7 +26,7 @@ import { verifyResponseAuth, createStreamingResponseHash } from './response-auth
 import { BoundedChunkBuffer } from './stream-buffer.js';
 import { encodeHttpRequest, encodeHttpResponse } from '@antseed/protocol/request-codec';
 import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
-import { isServiceHealthFailing, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
+import { isServiceHealthFailing, preferHealthyUpstream, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
 import { findRoutingService, routingProtocolForPath, routingWireProtocol } from '@antseed/protocol/routing';
 import { isUnitBilledProtocol } from './unit-billing.js';
 import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
@@ -295,7 +295,7 @@ export class BuyerRequestHandler {
     // through the same upstream instead of choosing one by itself. This also
     // replaces a provider the peer does not announce (see selectProviderForService).
     // One it announces without the service stays: the seller may hide that offer from this buyer, and then refuses it.
-    if (billingRoute && !peer.providers?.some((provider) => provider.toLowerCase() === extractRequestedProvider(req))) {
+    if (billingRoute && !peer.providers?.some((provider) => provider.toLowerCase() === explicitProvider)) {
       const headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => name.toLowerCase() !== "x-antseed-provider"));
       req = { ...req, headers: { ...headers, "x-antseed-provider": billingRoute.provider } };
     }
@@ -1208,9 +1208,15 @@ function selectProviderForService(
   if (named && (offers(named) || videoRoute || isWorkerE2EProvider(peer, named) || !providers.some(offers))) {
     return offers(named) ? named : null;
   }
-  // No provider named, one the peer does not announce (a pin from before sellers
-  // announced provider IDs, or a plugin name), or one without the service, which the
-  // seller then serves through another: choose one, so its price is the one checked.
+  if (named) {
+    // Without the service: the name is sent as it is, and the seller serves the first of its upstreams with it.
+    // `providers` can't say which, as several upstreams can share a name.
+    const serving = peer.metadata?.providers.filter((upstream) => upstream.services.includes(service)) ?? [];
+    const upstream = preferHealthyUpstream(serving, service);
+    if (upstream) return upstream.provider;
+  }
+  // No provider named, or one the peer does not announce (a pin from before
+  // sellers announced provider IDs, or a plugin name): choose one.
 
   // Mirrors the seller's matchProvider: a native video request needs a
   // provider serving its protocol, and takes the first one, so a job's
