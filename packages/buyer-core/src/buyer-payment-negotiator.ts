@@ -76,6 +76,8 @@ export interface BuyerNegotiatorConfig {
  * within this time is the same burst, not a refusal.
  */
 const RESEND_SETTLE_MS = 7_000;
+/** A read that misses a confirmed reserve lags the chain, if the channel was used this recently. After longer, the channels contract may have been replaced: the reserve is then replayed on the new one. */
+const CONFIRMED_RESERVE_LAG_MS = 10 * 60_000;
 /** How long to wait for a seller's CloseChannelResult before giving up. */
 const CLOSE_REQUEST_TIMEOUT_MS = 60_000;
 /** How long to wait for the seller's AuthAck between chain reads while a one-off channel opens. */
@@ -641,7 +643,7 @@ export class BuyerPaymentNegotiator {
     }
 
     const recovered = await this._withPaymentWork(peer.peerId, () => this._recoverOnce(peer.peerId, conn, false, async () => (
-      !this._bpm.hasPendingReserveAuth(peer.peerId) || this._recoverExistingSession(peer, conn, this._bpm.getActiveSession(peer.peerId))
+      this._bpm.hasPendingReserveAuth(peer.peerId) ? this._recoverExistingSession(peer, conn, this._bpm.getActiveSession(peer.peerId)) : 'unacknowledged'
     )));
     if (!recovered && this._bpm.hasPendingReserveAuth(peer.peerId)) {
       throw buyerFault(
@@ -1147,7 +1149,7 @@ export class BuyerPaymentNegotiator {
       // A connection that dropped meanwhile says nothing about the channel:
       // this attempt fails like any other request on that connection.
       this._ownPaymentMux(peer.peerId, conn, req.requestId);
-      if (canRetire && this._isLiveChannel(peer.peerId, stale.sessionId)) {
+      if (canRetire && this._isLiveChannel(peer.peerId, stale.sessionId) && !this._isReserveJustConfirmed(peer.peerId)) {
         this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
       }
       if (isReplaced()) return followParallelOpening();
@@ -1913,11 +1915,12 @@ export class BuyerPaymentNegotiator {
       // request would wait out the lock timeout instead of answering 402.
       cannotCover = await this._depositsCannotCover(this._bpm.replayReserveAmount(peer.peerId));
       // Or the channel's own reserve landed since the read above, and is what the deposits miss.
-      if (cannotCover) onChain = await this._getOnChainSessionState(session.sessionId);
+      if (cannotCover || this._isReserveJustConfirmed(peer.peerId)) onChain = await this._getOnChainSessionState(session.sessionId);
       // A parallel request may have replaced the channel during the reads.
       this._assertLiveChannel(peer.peerId, session.sessionId);
     }
-    if (onChain === null) {
+    // A read that lags the chain proves as little as a failed one: nothing is replayed or retired on it.
+    if (onChain === null || (!onChain.exists && this._isReserveJustConfirmed(peer.peerId))) {
       return false;
     }
 
@@ -2170,7 +2173,7 @@ export class BuyerPaymentNegotiator {
    * longer open, recording how it ended. Returns whether it was retired.
    */
   private _retireIfNotOpenOnChain(peerId: string, onChain: OnChainChannelState): boolean {
-    if (onChain.status === CHANNEL_STATUS.ACTIVE) {
+    if (onChain.status === CHANNEL_STATUS.ACTIVE || (!onChain.exists && this._isReserveJustConfirmed(peerId))) {
       return false;
     }
     const closure = closedOnChain(onChain);
@@ -2216,6 +2219,12 @@ export class BuyerPaymentNegotiator {
       );
       return false;
     }
+  }
+
+  /** Whether the seller's live channel has a confirmed reserve and was used too recently for a read to miss it. */
+  private _isReserveJustConfirmed(peerId: string): boolean {
+    const live = this._bpm.getActiveSession(peerId);
+    return live != null && BigInt(live.confirmedReserveAmount ?? '0') > 0n && Date.now() - live.updatedAt < CONFIRMED_RESERVE_LAG_MS;
   }
 
   private async _getOnChainSessionState(channelId: string): Promise<
