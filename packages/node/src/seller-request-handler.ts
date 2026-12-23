@@ -884,7 +884,7 @@ export class SellerRequestHandler {
                 channelId: session.sessionId,
                 requiredCumulativeAmount: spent.toString(),
                 currentAcceptedCumulative: accepted.toString(),
-                deposit: session.authMax ?? '0',
+                deposit: spm.getReserveMax(session.sessionId).toString(),
               }, buyerPeerId, 'catch-up-before-wait');
             }
             // Other requests can finish while this one is parked: re-read the
@@ -1071,7 +1071,7 @@ export class SellerRequestHandler {
                 channelId: session.sessionId,
                 requiredCumulativeAmount: target.toString(),
                 currentAcceptedCumulative: accepted.toString(),
-                deposit: session.authMax ?? '0',
+                deposit: spm.getReserveMax(session.sessionId).toString(),
                 requestId: request.requestId,
               }, buyerPeerId, 'budget-catch-up');
             }
@@ -1456,7 +1456,7 @@ export class SellerRequestHandler {
               channelId: session.sessionId,
               requiredCumulativeAmount: requiredAmount.toString(),
               currentAcceptedCumulative: accepted.toString(),
-              deposit: session.authMax ?? '0',
+              deposit: spm.getReserveMax(session.sessionId).toString(),
               requestId: request.requestId,
               lastRequestCost: costUsdc.toString(),
               inputTokens: String(usage.inputTokens),
