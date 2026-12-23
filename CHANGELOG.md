@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Website: a pay-as-you-go FAQ at `/docs/pay-as-you-go/` answering "Is there a pay-as-you-go AI API with no subscription?", covering free and paid models, funding by card or USDC, spend caps, and setting up the gateway from a coding agent or by hand.
+
 ### Changed
 
 - Connected-app configs that set a context window (Codex, OpenCode, Pi-format tools, Crush, Goose, Hermes and Zed) and the `antseed codex` and `antseed opencode` wrappers now use 200,000 tokens, down from 280,000. Desktop chat uses the same default when no seller announces a window.
