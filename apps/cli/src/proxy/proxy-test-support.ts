@@ -61,6 +61,7 @@ export function makeProxyResponse(): {
   destroyed: boolean
   writeHead: (statusCode: number, headers: Record<string, string>) => unknown
   setHeader: (name: string, value: string) => unknown
+  removeHeader: (name: string) => void
   addTrailers: (headers: Record<string, string>) => unknown
   write: (chunk: string | Buffer | Uint8Array) => unknown
   end: (chunk?: string | Buffer | Uint8Array) => unknown
@@ -89,6 +90,9 @@ export function makeProxyResponse(): {
     setHeader(name: string, value: string) {
       pending[name.toLowerCase()] = value
       return this
+    },
+    removeHeader(name: string) {
+      delete pending[name.toLowerCase()]
     },
     addTrailers(headers: Record<string, string>) {
       for (const [name, value] of Object.entries(headers)) {
@@ -220,7 +224,7 @@ export function collectStreamingHttpOutcome(
 
 export function postStreamingChat(
   port: number,
-  { onData, timeoutMs }: { onData?: (chunk: string) => void; timeoutMs?: number } = {},
+  { onData, timeoutMs, model = 'example-model' }: { onData?: (chunk: string) => void; timeoutMs?: number; model?: string } = {},
 ): Promise<StreamingHttpOutcome> {
   return collectStreamingHttpOutcome(
     (onResponse) => httpRequest(
@@ -234,7 +238,7 @@ export function postStreamingChat(
       onResponse,
     ),
     {
-      body: JSON.stringify({ model: 'example-model', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+      body: JSON.stringify({ model, stream: true, messages: [{ role: 'user', content: 'hi' }] }),
       onData,
       timeoutMs,
     },

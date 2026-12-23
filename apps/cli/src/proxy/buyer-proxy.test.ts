@@ -34,6 +34,7 @@ import {
   type RequestStreamCallbacks,
   type NodeRequestOptions,
   type SellerSuccessSample,
+  type ServiceApiProtocol,
 } from '@antseed/node'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
 import { WorkerStreamEndHold } from '@antseed/node/worker-e2e/testing'
@@ -1111,6 +1112,48 @@ for (const status of [400, 402, 404, 408, 422, 504]) {
     assert.equal(calls.requests.length, 1)
   })
 }
+
+for (const recommended of ['seller', 'model'] as const) {
+  test(`a recommended ${recommended}'s 200 that says it failed never moves to the next recommendation: it may be charged for`, async () => {
+    const { proxy, calls } = makeRankedRoutingFixture([], recommended === 'seller' ? undefined : [
+      { serviceId: 'model-a' },
+      { serviceId: 'model-b', peerId: 'b'.repeat(40) },
+    ])
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      calls.requests.push({ peer, request })
+      return jsonResponse(request.requestId, 200, { error: { code: 'server_error', message: 'backend failed' } })
+    }
+    if (recommended === 'model') {
+      // The model's two other sellers fail their check, so the one extra attempt finds nobody.
+      let checks = 0
+      ;(proxy as any)._verifier = { require: true, prefer: ['antseed-verifier'] }
+      ;(proxy as any)._verifyPeer = async () => {
+        checks += 1
+        const ok = checks !== 2 && checks !== 3
+        return { ok, verified: ok }
+      }
+    }
+    const response = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', body: { model: 'antseed', input: 'Hello' } }))
+    assert.equal(response.statusCode, 424, response.body)
+    assert.match(response.body, /could not complete this request/)
+    assert.equal(calls.requests.length, 1)
+  })
+}
+
+test('after a 200 that says it failed, other sellers\' refusals do not move to the next recommendation either', async () => {
+  const { proxy } = makeRankedRoutingFixture([], [{ serviceId: 'model-a' }, { serviceId: 'model-b', peerId: 'b'.repeat(40) }])
+  const models: string[] = []
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+    models.push(JSON.parse(Buffer.from(request.body).toString()).model)
+    return models.length === 1
+      ? jsonResponse(request.requestId, 200, { error: { code: 'server_error', message: 'backend failed' } })
+      : jsonResponse(request.requestId, 503, { error: { message: 'busy' } })
+  }
+  const response = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', body: { model: 'antseed', input: 'Hello' } }))
+  assert.equal(response.statusCode, 503, response.body)
+  assert.equal(response.headers['x-should-retry'], 'false')
+  assert.deepEqual(models, ['model-a', 'model-a', 'model-a'])
+})
 
 test('ranked routing exhausts only listed destinations and never purchases another decision', async () => {
   const { proxy, peers, calls } = makeRankedRoutingFixture([503, 503])
@@ -7385,12 +7428,12 @@ test('switching a chat route while a request is in flight is not reverted when t
 })
 
 /** Sellers of one model at trust 80: `cheap` slightly undercuts `pricier`; `extra` costs ten times as much. */
-function makeModelSellers(): { cheap: PeerInfo; pricier: PeerInfo; extra: PeerInfo } {
+function makeModelSellers(protocol: ServiceApiProtocol = 'openai-chat-completions'): { cheap: PeerInfo; pricier: PeerInfo; extra: PeerInfo } {
   const seller = (seed: string, input: number, output: number): PeerInfo => {
     const peer = makePeer(seed, ['openai'])
     peer.reputationScore = 80
     peer.providerPricing = { openai: { defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output }, services: { 'gpt-5': { inputUsdPerMillion: input, outputUsdPerMillion: output } } } }
-    peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-chat-completions'] } } }
+    peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': [protocol] } } }
     return peer
   }
   return { cheap: seller('a', 1, 2), pricier: seller('b', 1, 2.4), extra: seller('c', 10, 20) }
@@ -8342,6 +8385,197 @@ test('a buffered Chat reply with empty choices translated to Messages fails over
   assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 1)
   assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, 0)
 })
+
+test('a buffered Responses reply that failed asks one more seller when it was empty, and none when it carried output', async () => {
+  const ask = async (code: string, failing: number, failedOutput: unknown[] = []) => {
+    const clock = makeTestClock()
+    const sellers = Object.values(makeModelSellers('openai-responses'))
+    const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter(), clock.now, priceAndTrustPreferences)
+    let attempts = 0
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+      attempts += 1
+      return jsonResponse(request.requestId, 200, attempts <= failing
+        ? { id: 'resp_1', status: 'failed', error: { code, message: 'No.' }, output: failedOutput }
+        : { id: 'resp_2', status: 'completed', error: null, output })
+    }
+    const res = await invokeProxy(proxy, modelRequest())
+    const failures = sellers.map((seller) => sellerHealthOf(proxy, seller, clock.now())?.failures ?? 0)
+    const cooling = sellers.some((seller) => healthOf(proxy, seller)?.failureStreak > 0)
+    return { status: res.statusCode, body: res.body, attempts, failures, cooling }
+  }
+  const output = [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Hello.' }] }]
+
+  const served = await ask('server_error', 1)
+  assert.equal(served.status, 200)
+  assert.match(served.body, /Hello\./)
+  assert.equal(served.attempts, 2)
+  assert.deepEqual(served.failures, [1, 0, 0])
+
+  // The seller may have charged for each of these 200s: never more attempts than for an empty answer, and no cooldown.
+  for (const code of ['server_error', 'rate_limit_exceeded', 'model_not_found', 'invalid_prompt']) {
+    const refused = await ask(code, 3)
+    assert.equal(refused.status, 424, code)
+    assert.equal(JSON.parse(refused.body).error.code, undefined, code)
+    assert.equal(refused.attempts, 2, code)
+    assert.deepEqual(refused.failures, [0, 0, 0], code)
+    assert.equal(refused.cooling, false, code)
+
+    const partial = await ask(code, 3, output)
+    assert.equal(partial.status, 424, code)
+    assert.equal(partial.attempts, 1, code)
+    assert.doesNotMatch(partial.body, /Hello\./)
+  }
+})
+
+for (const second of ['empty', 'bodiless', 'untranslatable', 'after an empty reply that did not fail'] as const) {
+  test(`an extra seller's empty 200 does not replace the error of a seller that said it failed: ${second}`, async () => {
+    const clock = makeTestClock()
+    const sellers = Object.values(makeModelSellers('openai-responses'))
+    const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const emptyReply = {
+      id: 'resp_2', object: 'response', status: 'completed', error: null,
+      output: second === 'untranslatable' ? [{ type: 'web_search_call', id: 'ws_1', status: 'completed' }] : [],
+    }
+    let attempts = 0
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+      attempts += 1
+      if (attempts === 1 && second !== 'after an empty reply that did not fail') {
+        return jsonResponse(request.requestId, 200, { id: 'resp_1', status: 'failed', error: { code: 'server_error', message: 'backend failed' }, output: [] })
+      }
+      return second === 'bodiless'
+        ? { ...jsonResponse(request.requestId, 200, {}), body: Buffer.alloc(0) }
+        : jsonResponse(request.requestId, 200, emptyReply)
+    }
+    const res = await invokeProxy(proxy, modelRequest())
+    assert.equal(attempts, 2)
+    // The extra seller is scored as it is without an earlier error.
+    const successes = sellers.reduce((sum, seller) => sum + (sellerHealthOf(proxy, seller, clock.now())?.successes ?? 0), 0)
+    assert.equal(successes, second === 'bodiless' || second === 'untranslatable' ? 1 : 0)
+    if (second === 'after an empty reply that did not fail') {
+      assert.equal(res.statusCode, 200)
+    } else {
+      assert.equal(res.statusCode, 424)
+      assert.deepEqual(jsonErrorOf(res), { type: 'api_error', message: 'The seller could not complete this request' })
+    }
+  })
+}
+
+for (const [failure, status] of [['refusal', 409], ['error stream', 503], ['broken stream', 502], ['buyer fault', 503]] as const) {
+  test(`only after a failed 200 does an extra seller's ${failure} tell the client's SDK not to retry`, async () => {
+    for (const [first, expected] of [[{ error: { message: 'backend failed' } }, 'false'], [{ status: 'completed', output: [] }, undefined]] as const) {
+      const { cheap, pricier } = makeModelSellers()
+      cheap.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+      const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), undefined, priceAndTrustPreferences)
+      const whole = wholeResponseSellers([], (peer, requestId) => peer.peerId === cheap.peerId
+        ? jsonResponse(requestId, 200, first)
+        // A seller's own word on retries never reaches the client.
+        : { ...jsonResponse(requestId, 409, { error: { message: 'busy' } }), headers: { 'content-type': 'application/json', 'x-should-retry': 'true' } })
+      ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+        if (peer.peerId === cheap.peerId || failure === 'refusal') return whole(peer, request, callbacks)
+        if (failure === 'buyer fault') throw buyerFault('No session', 'buyer-session-state')
+        const start = { requestId: request.requestId, statusCode: failure === 'error stream' ? 503 : 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(failure === 'error stream' ? 'data: {"error":{"message":"busy"}}\n\n' : '') }
+        callbacks.onResponseStart?.(start, { streaming: true })
+        if (failure === 'broken stream') throw new Error('connection lost')
+        return { ...start, body: Buffer.alloc(0) }
+      }
+      const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', stream: true, messages: [] } }))
+      assert.equal(res.statusCode, status, res.body)
+      assert.equal(res.headers['x-should-retry'], expected)
+    }
+  })
+}
+
+test('an extra seller\'s stream after a failed 200 reaches the client live', { timeout: 10_000 }, async () => {
+  const { cheap, pricier } = makeModelSellers()
+  cheap.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), undefined, priceAndTrustPreferences)
+  const failing = wholeResponseSellers([], (_peer, requestId) => jsonResponse(requestId, 200, { status: 'failed', error: { message: 'backend failed' }, output: [] }))
+  const thinking = Buffer.from('data: {"choices":[{"index":0,"delta":{"reasoning_content":"thinking"},"finish_reason":null}]}\n\n')
+  let clientRead = (): void => {}
+  const read = new Promise<void>((resolve) => { clientRead = resolve })
+  ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+    if (peer.peerId === cheap.peerId) return failing(peer, request, callbacks)
+    const head = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' } }
+    callbacks.onResponseStart?.({ ...head, body: thinking }, { streaming: true })
+    // The answer comes only after the client has read the reasoning.
+    await read
+    const rest = Buffer.from(textChatStream('from the extra seller'))
+    callbacks.onResponseChunk?.({ requestId: request.requestId, data: rest, done: true })
+    return { ...head, body: rest }
+  }
+  const server = createServer((req, res) => { void (proxy as any)._handleRequest(req, res) })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    // The first data is the reasoning.
+    const res = await postStreamingChat((server.address() as AddressInfo).port, { model: 'gpt-5', onData: () => clientRead() })
+    assert.equal(res.statusCode, 200)
+    assert.equal(res.headers['x-should-retry'], undefined)
+    assert.match(res.body, /thinking[^]*from the extra seller[^]*\[DONE\]/)
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
+test('a seller\'s 200 with an error cannot pass as the buyer\'s own fault once translated', async () => {
+  const { cheap } = makeModelSellers()
+  cheap.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+  const proxy = makeBuyerProxyWithPeers([cheap])
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) =>
+    jsonResponse(request.requestId, 200, { status: 'failed', error: { code: ANTSEED_BUYER_FAULT_ERROR_CODE, type: ANTSEED_BUYER_FAULT_ERROR_CODE, message: 'No.' }, output: [] })
+
+  const res = await invokeProxy(proxy, modelRequest())
+  assert.equal(res.statusCode, 424)
+  assert.deepEqual(JSON.parse(res.body), { error: { type: 'api_error', message: 'The seller could not complete this request' } })
+})
+
+function makeTelemetry() {
+  const events: PostHogEvent[] = []
+  const telemetry = new BuyerTelemetry({
+    configPath: null,
+    getDistinctId: () => '0x1111111111111111111111111111111111111111',
+    env: { POSTHOG_HOST: 'https://posthog.example.com', POSTHOG_PROJECT_API_KEY: 'phc_test' },
+    sender: async (batch) => { events.push(...batch) },
+    forceEnabled: true,
+  })
+  return { events, telemetry }
+}
+
+for (const extraSeller of [false, true]) {
+  test(`a 200 that became an error for a streaming client gives telemetry no first token${extraSeller ? ', nor does the extra seller\'s empty 200' : ''}`, async () => {
+    const { events, telemetry } = makeTelemetry()
+    const { cheap, pricier } = makeModelSellers('openai-responses')
+    const sellers = extraSeller ? [cheap, pricier] : [cheap]
+    const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter(), undefined, priceAndTrustPreferences, undefined, { telemetry })
+    const asked: string[] = []
+    ;(proxy as any)._node.sendRequestStream = wholeResponseSellers(asked, (_peer, requestId) => jsonResponse(requestId, 200, asked.length === 1
+      ? { status: 'failed', error: { code: 'server_error', message: 'backend failed' }, output: [] }
+      : { status: 'completed', error: null, output: [] }))
+    const server = createServer((req, res) => { void (proxy as any)._handleRequest(req, res) })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const res = await postStreamingChat((server.address() as AddressInfo).port, { model: 'gpt-5' })
+      assert.equal(res.statusCode, 424)
+      assert.match(res.body, /could not complete this request/)
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+      await telemetry.close()
+    }
+
+    const sent = (name: string) => events.filter((event) => event.event === name).map((event) => event.properties)
+    const attempts = sent('buyer_seller_attempt')
+    assert.deepEqual(attempts.map((attempt) => attempt['seller_id']), sellers.map((seller) => seller.peerId))
+    for (const attempt of attempts) assert.equal(attempt['empty_answer'], true)
+    if (extraSeller) assert.equal(attempts[1]!['failure_reason'], 'empty_answer')
+    const [request] = sent('buyer_request_finished')
+    assert.equal(request!['http_status'], 424)
+    for (const event of [...attempts, request!]) {
+      assert.notEqual(event['failure_reason'], 'local_error')
+      assert.equal(event['outcome'], 'failed')
+      assert.deepEqual(Object.keys(event).filter((key) => key.includes('ttft')), [])
+    }
+    assert.notEqual(healthOf(proxy, cheap).lastReason, 'seller-5xx')
+  })
+}
 
 test('a keepalive-only Chat stream translated to Messages is scored as an unfinished seller failure, not a success', async () => {
   const clock = makeTestClock()
@@ -10280,17 +10514,6 @@ test('sealed Responses stream holds event-name-only response.completed so later 
 })
 
 test('mid-stream buyer-stream-limit on a translated HTTP stream records BuyerTelemetry as failed/local_error', async () => {
-  const makeTelemetry = () => {
-    const events: PostHogEvent[] = []
-    const telemetry = new BuyerTelemetry({
-      configPath: null,
-      getDistinctId: () => '0x1111111111111111111111111111111111111111',
-      env: { POSTHOG_HOST: 'https://posthog.example.com', POSTHOG_PROJECT_API_KEY: 'phc_test' },
-      sender: async (batch) => { events.push(...batch) },
-      forceEnabled: true,
-    })
-    return { events, telemetry }
-  }
   const makeProxy = (telemetry: BuyerTelemetry) => {
     const peer = chatOnlySeller('g')
     const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter(), undefined, undefined, undefined, { telemetry })
