@@ -13,6 +13,7 @@ import {
 import type { ResponseAuthReader } from '../../response-auth-reader.js'
 import { runOffClock, type SellerClock } from '../shared/seller-clock.js'
 import { SIGNED_REQUEST_TRIES, sellerAskInput, type SignedSellerRequestInput, type SignedSellerRequestV1 } from '../shared/signed-seller-request.js'
+import { paidRequest } from '../shared/signed-free-allowance.js'
 import { createCrowdDeadline, createCrowdVoteCache } from '../shared/crowd-votes.js'
 import { tallyCrowdVotes } from '../shared/token-tolerance.js'
 import { asError, peerComparisonKey, untilAbortedOr } from '../../utils.js'
@@ -841,6 +842,11 @@ function roundDeltas(round: TokenizerPrecheckRoundV1, rule: TokenizerPrecheckRul
 /** Every request the pre-check sent to the seller, tried or answered. */
 function sellerRequests(record: TokenizerPrecheckV1): TokenizerSellerRequestV1[] {
   return record.rounds.flatMap((round) => round.seller.flatMap((ask) => [ask.base, ...(ask.probed ? [ask.probed] : [])]))
+}
+
+/** Whether the buyer paid for the input of every answer of the seller that gave a count. */
+export function tokenizerPrecheckPaid(record: TokenizerPrecheckV1): boolean {
+  return sellerRequests(record).filter((request) => request.signedInputTokens !== null).every((request) => paidRequest(request, 'inputUsdPerMillion'))
 }
 
 /** The requests the pre-check sent, counting retries: to the seller, and to the model's other sellers for the crowd. */

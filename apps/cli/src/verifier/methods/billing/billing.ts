@@ -50,6 +50,7 @@ import {
   billingJudgeFingerprint,
   billingRuleById,
   cacheJudged,
+  paidFor,
   judgeBillingCanary,
   outputSuspects,
   skippedOutputSuspect,
@@ -1761,10 +1762,6 @@ export function billingOutputUnjudged(record: Pick<BillingV1, 'judgement' | 'rul
     : skippedOutputSuspect(callById(record, call.id)?.usage ?? null, record.rule)))
   return paid.filter((call) => call.eligible).length < record.rule.outputMinFlagCalls || open.length >= record.rule.outputMinFlagCalls
 }
-
-/** Whether the buyer paid for a call's input or output: one under the seller's free allowance, or priced at 0, can't show overbilling. */
-const paidFor = (call: BillingCallV1 | undefined, price: 'inputUsdPerMillion' | 'outputUsdPerMillion'): boolean =>
-  call?.freeAllowance !== true && (call?.prices?.[price] ?? 0) > 0
 
 /** Whether no reply the buyer paid input for could be compared with the reference, so the check never clears an input finding. */
 export function billingInputUnjudged(record: Pick<BillingV1, 'judgement' | 'sessions'>): boolean {

@@ -722,6 +722,8 @@ test('billingInputUnjudged and billingOutputUnjudged: replies the buyer paid not
   assert.deepEqual(judged(priced(() => ({ outputUsdPerMillion: 0 }))), [false, true])
   assert.deepEqual(judged(priced((index) => (index === 3 ? {} : { inputUsdPerMillion: 0 }))), [false, false], 'one paid reply is enough for an input finding')
   assert.equal(billingInputUnjudged({ ...record, judgement: null }), true)
+  // The cache too: this seller could report its reads honestly while its input was free.
+  assert.deepEqual([record, priced(() => ({ inputUsdPerMillion: 0 })), priced(() => ({ outputUsdPerMillion: 0 }))].map(billingCacheUnjudged), [false, true, false])
 })
 
 test('validateBilling refuses a signed request that carries tools, another reply limit or a reasoning setting the record does not name, in each API', async () => {

@@ -116,6 +116,8 @@ export interface FixtureAudit {
   tokenizerMismatch?: boolean
   /** The tokenizer pre-check ran and matched: the seller counts input like the model. The audit asks its questions. */
   tokenizerMatch?: boolean
+  /** The price per million input tokens the pre-check that matched was billed at (default 1). */
+  tokenizerInputPrice?: number
   /**
    * A cap check record (`output-cap.ts`) written into the evidence. A `flag` makes the audit a DIFF with no
    * question asked, as in a real run; any other outcome is stored beside the questions.
@@ -716,7 +718,7 @@ async function signedTokenizerMatch(input: {
       results: contents.map((content) => ({ inputTokens: modelTokens(content), cachedInput: false, provider: 'Provider-A', failure: null })),
     }),
   })
-  const target = signedTokenizerSeller({ ...input, signer: input.audit.signer ?? input.audit.seller, count: (text) => 40 + modelTokens(text) })
+  const target = signedTokenizerSeller({ ...input, signer: input.audit.signer ?? input.audit.seller, count: (text) => 40 + modelTokens(text), inputPrice: input.audit.tokenizerInputPrice })
   const record = await runTokenizerPrecheck({ ...target, reference })
   if (record.outcome !== 'match') throw new Error(`fixture pre-check gave ${record.outcome}, expected match`)
   return record

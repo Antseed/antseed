@@ -750,16 +750,17 @@ test('two submits that send different sellers of one model are two audits, each 
 })
 
 /** A run per epoch that audited one seller of `model`, whose billing records show it bills honestly or overbills its input. */
-async function billingRuns(t: test.TestContext, runs: Array<{ epoch: string; overbills?: boolean; inputClean?: boolean; completedAt?: string }>, model = 'model-a') {
+async function billingRuns(t: test.TestContext, runs: Array<{ epoch: string; overbills?: boolean; inputClean?: boolean; tokenizerInputPrice?: number; completedAt?: string }>, model = 'model-a') {
   const root = await mkdtemp(join(tmpdir(), 'antseed-submit-v2-billing-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const [evidenceDir, banksDir] = [join(root, 'evidence'), join(root, 'banks')]
   const [auditor, seller] = Array.from({ length: 2 }, () => new Wallet(Wallet.createRandom().privateKey)) as [Wallet, Wallet]
-  for (const { epoch, overbills, inputClean, completedAt } of runs) {
+  for (const { epoch, overbills, inputClean, tokenizerInputPrice, completedAt } of runs) {
     const audit: FixtureAudit = {
       agentId: '1', seller, model, service: model, reference: referenceFixture(model, 20),
       // A billing flag is a DIFF of the audit beside questions that match.
       ...(overbills ? { verdict: 'DIFF', questionsVerdict: 'SAME' } : { verdict: 'SAME' }),
+      ...(tokenizerInputPrice !== undefined ? { tokenizerMatch: true, tokenizerInputPrice } : {}),
     }
     audit.billing = await signedBilling({
       audit, behaviour: { protocols: ['anthropic-messages'], cache: 'exact', ...(overbills ? { inflateInput: 1_500, inflateFrom: 2 } : {}) },
@@ -819,15 +820,17 @@ function billingEvent(auditor: string, overrides: Partial<ServiceBillingAuditedE
 
 test('a CLEAN whose audit could not judge what a live FAULT is about stays here, while KBF V2 goes out', async (t) => {
   // This Messages seller itemises no reasoning: its output is not judged, its input and cache reads are.
-  const fixture = await billingRuns(t, [{ epoch: '7', inputClean: true }])
-  const submitBeside = async (check: BillingCheckBit, validUntilEpoch: bigint) => {
+  const [fixture, freeCount] = await Promise.all([1, 0].map((tokenizerInputPrice) => billingRuns(t, [{ epoch: '7', inputClean: true, tokenizerInputPrice }])))
+  const submitBeside = async (check: BillingCheckBit, validUntilEpoch: bigint, of = fixture!) => {
     const mock = mockV2Suite({ epoch: 7n, billing: { status: () => ({ verdict: BILLING_VERDICT.FAULT, faultFlags: billingFlag(check), epoch: 6n, validUntilEpoch }) } })
-    const { dropped } = await submitFixture(fixture, mock.suite, { runId: 'run-7', target: { kind: 'local-test' as const, directory: join(fixture.evidenceDir, '..', `published-${check}-${validUntilEpoch}`) } })
+    const { dropped } = await submitFixture(of, mock.suite, { runId: 'run-7', target: { kind: 'local-test' as const, directory: join(of.evidenceDir, '..', `published-${check}-${validUntilEpoch}`) } })
     return [mock.calls.length, billingRows(mock.billingCalls), dropped.map((row) => row.code)]
   }
   const CLEAN = [[7n, [[1n, BILLING_VERDICT.CLEAN, 0]]]]
   assert.deepEqual(await submitBeside(BILLING_CHECK.OUTPUT_OVERBILL, 8n), [1, [], ['live-fault-unjudged']])
   assert.deepEqual((await submitBeside(BILLING_CHECK.IMPOSSIBLE_CACHE, 8n))[1], CLEAN)
+  assert.deepEqual((await submitBeside(BILLING_CHECK.TOKENIZER, 8n))[1], CLEAN)
+  assert.deepEqual(await submitBeside(BILLING_CHECK.TOKENIZER, 8n, freeCount), [1, [], ['live-fault-unjudged']], 'the buyer paid nothing for the count that matched')
 })
 
 test('--run-id of the epoch before is an error, for the billing audits too', async (t) => {

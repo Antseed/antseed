@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Wallet } from 'ethers'
-import { prepareModelAudits } from '../../model-audit.js'
+import { prepareModelAudits, resultTimeKey } from '../../model-audit.js'
 import { FIXTURE_CONFIG, peerIdOf, writeSignedAuditRun, type FixtureAudit } from '../../model-audit-fixtures.test-support.js'
 import type { AuditTaskLimiter } from '../../audit-concurrency.js'
 import { echoReference, echoScreenFor as screenFor, fakeEchoNetwork as fakeNetwork } from '../shared/output-checks.test-support.js'
@@ -345,9 +345,9 @@ test('an echo record of every outcome, written to its evidence file, passes the 
   const crowdPeers = PEERS.slice(1)
   const honest = Object.fromEntries(crowdPeers.map((peer) => [peer, honestBilling]))
   let next = 0
-  const run = async (billing: (text: string) => number, precheckMatch = true) => {
+  const run = async (billing: (text: string) => number, precheckMatch = true, outputPrice = 1) => {
     const peer = peerIdOf(wallets[next++]!)
-    return (await screenFor(fakeNetwork({ ...honest, [peer]: billing }), echoReference, [peer, ...crowdPeers])
+    return (await screenFor(fakeNetwork({ ...honest, [peer]: billing }, outputPrice), echoReference, [peer, ...crowdPeers])
       .check({ peerId: peer, service: SERVICE }, null, { thinking: null, crowdThinking: null, precheckMatch }))!
   }
   const records = {
@@ -358,7 +358,7 @@ test('an echo record of every outcome, written to its evidence file, passes the 
   }
   // A check stopped before it decided is stored inconclusive in every finding, and rechecks as such.
   // A check whose audit stopped after its growth was decided: the growth stands, the rest is stored as stopped.
-  const base = await run(honestBilling)
+  const base = await run(honestBilling, true, 0)
   const stopped = { ...base, ...stoppedEcho(base, base, 'plain') }
   assert.deepEqual([stopped.outcome, stopped.growth.outcome, stopped.reason], ['pass', 'pass', 'the seller bills the model\'s growth; the rest was stopped with the audit'])
   assert.deepEqual(Object.values(records).map((record) => [record.outcome, record.flag]), [['pass', null], ['flag', 'growth'], ['flag', 'offset'], ['inconclusive', null]])
@@ -381,6 +381,10 @@ test('an echo record of every outcome, written to its evidence file, passes the 
     })
     assert.deepEqual(prepared.excluded, [])
     assert.deepEqual(prepared.audits[0]?.evidence.results.map((result) => result.flaggedBy), [[], ['output-echo'], ['output-offset'], [], []])
+    // The last seller's price was 0: its passes stand, marked as ones the buyer paid nothing for.
+    const unpaid = prepared.audits[0]!.evidence.results.map((result) => (
+      prepared.audits[0]!.readings![resultTimeKey(BigInt(result.agentId), result.serviceHash)]!.readings.filter((reading) => reading.unpaid && reading.check !== 'input-overhead').map((reading) => reading.check)))
+    assert.deepEqual(unpaid, [[], [], [], [], ['output-echo', 'output-offset']])
     assert.ok(records.offset.rounds.every((round) => round.repeats !== undefined), 'the fixed-amount record with its repeats went through the file')
     assert.deepEqual(prepared.audits[0]?.evidence.results.map((result) => result.passedBy?.filter((check) => check.startsWith('output'))), [['output-echo', 'output-offset'], [], ['output-echo'], [], ['output-echo', 'output-offset']])
   } finally {

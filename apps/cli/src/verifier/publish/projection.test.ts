@@ -106,6 +106,18 @@ test('an observe-only finding never makes a FAULT', () => {
   assert.deepEqual([observed.verdict, observed.flags], [BILLING_VERDICT.UNDETERMINED, 1 << 4])
 })
 
+test('a pass the buyer paid nothing for clears no bit, and leaves the verdict as it is', () => {
+  const free = (check: CheckReading['check']) => ({ ...billed(check, 'pass'), unpaid: true as const })
+  const hidden = { ...found(), inputUnjudged: true as const, outputUnjudged: true as const, cacheUnjudged: true as const }
+  const judged = (...readings: CheckReading[]) => {
+    const { verdict, unjudged } = projectBilling({ readings: [billed('billing', 'pass'), ...readings], billing: hidden, checks: DEFAULT })
+    return [verdict, 0xffff & ~unjudged]
+  }
+  const tests = ['input-overhead', 'output-echo', 'output-offset', 'tokens'] as const
+  assert.deepEqual(judged(...tests.map((check) => billed(check, 'pass'))), [BILLING_VERDICT.CLEAN, 0b10011])
+  assert.deepEqual(judged(...tests.map(free)), [BILLING_VERDICT.CLEAN, 0])
+})
+
 test('a flag whose only bit is disabled leaves UNDETERMINED with no flags', () => {
   const result = projectBilling({ readings: [billed('input-overhead', 'flag'), billed('billing', 'pass')], billing: found(), checks: [OFF, ...DEFAULT.slice(1)] })
   assert.deepEqual([result.verdict, result.flags, result.disabled], [BILLING_VERDICT.UNDETERMINED, 0, 1 << 0])

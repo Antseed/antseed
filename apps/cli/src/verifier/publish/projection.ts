@@ -162,7 +162,7 @@ export function projectBilling(
   // A pass the buyer paid nothing for judges nothing: a seller can bill honestly while it is free.
   const passed = (check: AuditCheckId) => ran.some((reading) => reading.check === check && reading.outcome === 'pass' && !reading.unpaid)
   const judged = ((passed('billing') && !input.billing?.inputUnjudged) || passed('input-overhead') ? billingFlag(BILLING_CHECK.INPUT_OVERBILL) : 0)
-    | ((passed('billing') && !input.billing?.outputUnjudged) || OUTPUT_TESTS.some((check) => passedBy.includes(check)) ? billingFlag(BILLING_CHECK.OUTPUT_OVERBILL) : 0)
+    | ((passed('billing') && !input.billing?.outputUnjudged) || OUTPUT_TESTS.some((check) => passedBy.includes(check) && passed(check)) ? billingFlag(BILLING_CHECK.OUTPUT_OVERBILL) : 0)
     | (passed('billing') && !input.billing?.cacheUnjudged ? billingFlag(BILLING_CHECK.IMPOSSIBLE_CACHE) : 0)
     | (passed('tokens') ? billingFlag(BILLING_CHECK.TOKENIZER) : 0)
   const unjudged = 0xffff & ~judged

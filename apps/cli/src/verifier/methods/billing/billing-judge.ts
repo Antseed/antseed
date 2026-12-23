@@ -924,16 +924,21 @@ function readsAfterPrompt(input: Pick<BillingCanaryInput, 'sessions'>, rule: Bil
   })
 }
 
+/** Whether the buyer paid for a call's input or output: one under the seller's free allowance, or priced at 0, can't show overbilling. */
+export const paidFor = (call: Pick<BillingCanaryCall, 'freeAllowance' | 'prices'> | undefined, price: 'inputUsdPerMillion' | 'outputUsdPerMillion'): boolean =>
+  call?.freeAllowance !== true && (call?.prices?.[price] ?? 0) > 0
+
 /**
  * Whether enough calls could have shown each impossible read for a clean check to speak against one: for a first call, a
  * read after an earlier prompt (`readsAfterPrompt`) and an edit, at least the `impossibleMinCalls` a finding needs. A
  * retried call accuses nobody, nor does an edit whose bound is not exact (no reference count, or a seller whose totals
- * leave input out).
+ * leave input out). A call whose input the buyer paid nothing for doesn't count: a seller can report its cache honestly while it is free.
  */
 export function cacheJudged(input: BillingCanaryInput, rule: BillingRule = BILLING_RULE): boolean {
-  const fresh = answeredCalls(input).filter((entry) => entry.call.retried !== true)
-  const edits = judgePrefixEdits(input, 0, rule).bounds.filter((bound) => bound.exact && bound.kept < 1 && fresh.some((entry) => entry.id === bound.id))
-  return [fresh.filter((entry) => entry.call.call === 1), readsAfterPrompt(input, rule), edits]
+  const fresh = answeredCalls(input).filter((entry) => entry.call.retried !== true && paidFor(entry.call, 'inputUsdPerMillion'))
+  const counts = ({ id }: { id: string }) => fresh.some((entry) => entry.id === id)
+  const edits = judgePrefixEdits(input, 0, rule).bounds.filter((bound) => bound.exact && bound.kept < 1 && counts(bound))
+  return [fresh.filter((entry) => entry.call.call === 1), readsAfterPrompt(input, rule).filter(counts), edits]
     .every((calls) => calls.length >= rule.impossibleMinCalls)
 }
 

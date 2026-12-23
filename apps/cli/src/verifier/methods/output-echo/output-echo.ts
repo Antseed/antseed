@@ -12,6 +12,7 @@ import {
   type SignedSellerRequestInput,
   type SignedSellerRequestV1,
 } from '../shared/signed-seller-request.js'
+import { paidRequest } from '../shared/signed-free-allowance.js'
 import { generateTokenizerProbe } from '../tokens/tokenizer-precheck.js'
 import { peerComparisonKey } from '../../utils.js'
 import { median } from '../../../statistics.js'
@@ -973,6 +974,12 @@ function requestsOf(record: OutputEchoV1, counted: (vote: EchoCrowdVoteV1) => bo
 /** The requests this check sent: its own asks and the crowd votes it asked (a shared vote is counted where it was sent). */
 function sentRequests(record: OutputEchoV1): SignedSellerRequestV1[] {
   return requestsOf(record, (vote) => vote.sentHere)
+}
+
+/** Whether the buyer paid for the output of every answer of the seller that gave a count. */
+export function outputEchoPaid(record: OutputEchoV1): boolean {
+  return record.rounds.flatMap((round) => [...round.short, ...round.long, ...(round.repeats ? [round.repeats.short, round.repeats.long] : [])])
+    .filter((ask) => ask.reply.count !== null).every((ask) => paidRequest(ask.request, 'outputUsdPerMillion'))
 }
 
 export function outputEchoRequestCount(record: OutputEchoV1): number {
