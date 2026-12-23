@@ -1586,7 +1586,18 @@ export async function runVerifierRound(
           applyDiffHolds(await leaveOutOwnSellers(planModel(model, peers)))
         )
         const plannedModels: PlannedModel[] = []
-        for (const model of runModels) plannedModels.push(await planAudits(model, selectedPeers))
+        for (const model of runModels) {
+          try {
+            plannedModels.push(await planAudits(model, selectedPeers))
+          } catch (error) {
+            // Nothing of this model is audited now; the others are, and the next round or tick plans it again.
+            const reason = asError(error).message
+            console.warn(chalk.yellow(`FAILED ${model}: ${reason}`))
+            enrollmentFailures.set(model, reason)
+            for (const agentId of confirmations.get(model)?.keys() ?? []) auditedConfirmations.delete(confirmationPlanKey(model, agentId))
+          }
+        }
+        if (plannedModels.length === 0 && enrollmentFailures.size > 0) throw new Error([...enrollmentFailures.values()][0])
         for (const { model, held, own } of plannedModels) {
           for (const entry of own) {
             console.log(chalk.yellow(`${model}: agent ${entry.agentId} (${entry.service}, peer ${entry.peerId.slice(0, 12)}…) not audited: ${entry.reason}`))
@@ -1614,7 +1625,7 @@ export async function runVerifierRound(
             : confirmations
           const unaudited = unauditedConfirmations({
             confirmations: relevant,
-            plannedModels: runModels,
+            plannedModels: plannedModels.map(({ model }) => model),
             audited: auditedConfirmations,
             reasons: confirmationSkipReasons,
           })
@@ -1646,13 +1657,15 @@ export async function runVerifierRound(
         if (preparedModels.every((entry) => entry.targets.length === 0)) {
           if (epochState && epochState.manifests.length > 0) {
             printEpochTable(epoch, await loadEpochState(evidenceDir, epoch, testTiming), runModels.length > 0 ? runModels : models)
-            console.log(chalk.green(`Epoch ${epoch}: nothing left to audit (sellers still skipped are listed above).`))
+            console.log(enrollmentFailures.size > 0
+              ? chalk.yellow(`Epoch ${epoch}: ${enrollmentFailures.size} model(s) were not audited; the others have nothing left to audit.`)
+              : chalk.green(`Epoch ${epoch}: nothing left to audit (sellers still skipped are listed above).`))
             console.log(`Next: antseed verifier submit`)
-            return { left: 0, secondsLeftInEpoch: epochWindow.endsAt - await clock() }
+            return { left: enrollmentFailures.size, secondsLeftInEpoch: epochWindow.endsAt - await clock(), enrollmentFailures }
           }
         }
         const leftOutCount = plannedModels.reduce((total, entry) => total + entry.held.length + entry.own.length, 0)
-        if (selectedPeerId && leftOutCount === 0 && preparedModels.every((entry) => entry.targets.length + entry.skipped.length === 0)) {
+        if (selectedPeerId && enrollmentFailures.size === 0 && leftOutCount === 0 && preparedModels.every((entry) => entry.targets.length + entry.skipped.length === 0)) {
           throw new Error(`peer ${selectedPeerId} does not currently advertise any selected verifier model`)
         }
         // Problems on the auditor's side stop the run here, before any request is paid for.

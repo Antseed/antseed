@@ -7,6 +7,7 @@ import { auditorRotationForModel } from '../audit-assignment.js'
 import type { CheckReading } from '../audit-checks.js'
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
 import { loadPlannerOtherOpinions, readModuleReports } from '../module-reports.js'
+import { NODE_ERROR, UNKNOWN_AGENT } from '../own-agents.test-support.js'
 import { v2ReportSource } from '../run-chain.js'
 import type { SameCheckConfirmationV1 } from '../same-check.js'
 import { alreadyJudgedByOther } from '../third-opinion.js'
@@ -31,8 +32,8 @@ interface Chain {
   removed: Set<string>
   /** Payout address of a key, when it is not the key itself. */
   payouts: Map<string, string>
-  /** Who owns the seller's agent. */
-  owner: string
+  /** Who owns the seller's agent, or why its read failed. */
+  owner: string | Error
   /** The contract's report round of every service now. */
   round: bigint
   /** Optional `AuditorRegistrySet` swap positions emitted by KBF V2. */
@@ -186,6 +187,27 @@ test('a waiting DIFF on an operator\'s own seller is never given to one of its k
   }
   assert.deepEqual(await confirmerFor(SELLER_OWNER), [[SECOND, true]])
   for (const owner of [SECOND, PAYOUT, sibling]) assert.deepEqual(await confirmerFor(owner), [[THIRD, false]], `owned by ${owner}`)
+})
+
+test('an owner read that fails between planning and submit gives the turn to nobody else; an unknown agent keeps the rotation', async () => {
+  // SECOND is next in the rotation, but the seller is its operator's: the plan gives the confirmation to THIRD.
+  const { chain, suite } = chainOf({ events: [report(FIRST, VERIFIER_VERDICT.DIFF)], payouts: new Map([[SECOND, PAYOUT]]), owner: PAYOUT })
+  const turnsFor = async (auditor: string) => (
+    (await readModuleReports(v2ReportSource(suite, EPOCH), { epoch: EPOCH, epochStartedAt: 0, now: NOW, auditor, auditedModels: [MODEL] }))
+      .pending.map((entry) => [entry.confirmer, entry.mine])
+  )
+  const submitted = async () => (await prepareKbfV2({ suite, self: THIRD, audit: audit({ kbf: 'flag' }), ...await guardsOf(suite, THIRD) })).dropped.map((row) => row.code)
+  assert.deepEqual(await turnsFor(THIRD), [[THIRD, true]])
+  for (const failure of [new Error('request timeout'), NODE_ERROR]) {
+    chain.owner = failure
+    await assert.rejects(submitted(), /could not read who owns agent 7: /)
+    await assert.rejects(turnsFor(SECOND), /could not read who owns agent 7: /)
+  }
+  chain.owner = PAYOUT
+  assert.deepEqual(await submitted(), ['confirmation-hold'], 'the next submit reads again: still THIRD\'s turn, up to the same-check')
+  // The registry answered that the agent does not exist: it is nobody's own, so the rotation stays as it is.
+  chain.owner = UNKNOWN_AGENT
+  assert.deepEqual(await turnsFor(SECOND), [[SECOND, true]])
 })
 
 test('two keys with one payout that both reported a DIFF still leave it waiting at 1 of 2', async () => {

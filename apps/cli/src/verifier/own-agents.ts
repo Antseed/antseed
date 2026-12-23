@@ -1,5 +1,5 @@
 import { getAddress } from 'ethers'
-import type { VerificationV2Suite } from '@antseed/node/payments'
+import { contractRevert, type VerificationV2Suite } from '@antseed/node/payments'
 
 /** Who runs a seller agent: its owner, and the owner's payout address at the epoch (the owner itself unless one is set). */
 export interface AgentOperator {
@@ -9,11 +9,18 @@ export interface AgentOperator {
 
 type OwnerSuite = Pick<VerificationV2Suite, 'agentOwners' | 'auditorRegistry'>
 
-/** Each agent's operator at `epoch`. An agent whose owner cannot be read is left out: the contract skips unknown agents itself. */
+/**
+ * Each agent's operator at `epoch`. An agent the identity registry does not know (`ownerOf` reverts) is left out: the
+ * contract skips it itself. Any other failed read throws: the agent could be the auditor's own.
+ */
 export async function agentOperators(suite: OwnerSuite, epoch: bigint, agentIds: readonly bigint[]): Promise<Map<bigint, AgentOperator>> {
   const ids = [...new Set(agentIds)]
   // The identity registry is read once for the batch; an owner that cannot be read is an Error here.
-  const owners = (await suite.agentOwners(ids)).map((owner) => (typeof owner === 'string' ? getAddress(owner) : null))
+  const owners = (await suite.agentOwners(ids)).map((owner, index) => {
+    if (typeof owner === 'string') return getAddress(owner)
+    if (contractRevert(owner)) return null
+    throw new Error(`could not read who owns agent ${ids[index]}: ${owner.message}`)
+  })
   const payouts = new Map(await Promise.all([...new Set(owners)].flatMap((owner) => (
     owner === null ? [] : [suite.auditorRegistry.payoutOfAt(owner, epoch).then((payout) => [owner, getAddress(payout)] as const)]
   ))))
