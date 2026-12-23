@@ -127,7 +127,7 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
       )}
 
       <Modal isOpen={dialog?.mode === 'cooperative'} onClose={() => { setDialog(null); close.reset() }} size="md" title="Close this channel?"
-        subtitle={dialog ? `With ${seller(dialog.channel)}. About ${formatUsd(unspent(dialog.channel))} returns to the balance.` : undefined}
+        subtitle={dialog ? `With ${seller(dialog.channel)}.${canExitOnChain(dialog.channel) ? ` About ${formatUsd(unspent(dialog.channel))} returns to the balance.` : ''}` : undefined}
         footer={dialog && (
           <div className="gc-actions">
             <Button variant="ghost" onClick={() => { setDialog(null); close.reset() }}>Cancel</Button>
@@ -142,7 +142,7 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
           </div>
         )}>
         <div className="gc-stack">
-          <p className="gc-muted">The seller settles what was spent and the rest returns to your available balance at once. A new channel opens if this seller is used again.</p>
+          <p className="gc-muted">The seller settles what was spent{!dialog || canExitOnChain(dialog.channel) ? ' and the rest returns to your available balance at once' : '. The channel is on the seller\'s own contract, which cannot return the rest to your balance'}. A new channel opens if this seller is used again.</p>
           {close.isPending && <p className="gc-fineprint">Waiting for the seller (up to a minute)…</p>}
           {close.error ? (
             <Alert tone="danger" title="The seller did not close it">{cooperativeCloseError(errorMessage(close.error), !dialog || canExitOnChain(dialog.channel))}</Alert>

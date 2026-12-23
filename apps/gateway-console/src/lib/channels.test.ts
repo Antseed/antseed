@@ -79,6 +79,10 @@ describe('balances', () => {
     // Not read from the chain: what the buyer knows.
     expect(formatReturns(channel({ settled: null }))).toBe('$1.50')
   })
+  it('promises no return from a contract that only the seller names, and keeps the amount where the contract is not known', () => {
+    expect(formatReturns(channel({ contract: null }))).toBe('—')
+    expect(formatReturns(channel({ contract: undefined }))).toBe('$1.50–$1.80')
+  })
   it('flags a balance that sits entirely in channels', () => {
     expect(isEntireBalanceLocked({ available: '0.000000', reserved: '3.000000', walletUsdc: '0.000000' })).toBe(true)
     expect(isEntireBalanceLocked({ available: '0.000000', reserved: '3.000000', walletUsdc: '1.000000' })).toBe(false)

@@ -85,8 +85,9 @@ export function heldOnChain(channel: Pick<Channel, 'reserved' | 'spent' | 'settl
   return channel.settled === null ? unspent(channel) : Math.max(0, usdcToNumber(channel.reserved) - usdcToNumber(channel.settled))
 }
 
-/** What a close returns: "$0.70", "$0.70–$1.00", or "up to $1.00" when all of it is signed but not settled. */
-export function formatReturns(channel: Pick<Channel, 'reserved' | 'spent' | 'settled'>): string {
+/** What a close returns: "$0.70", "$0.70–$1.00", or "up to $1.00" when all of it is signed but not settled. "—" on a contract that cannot return it. */
+export function formatReturns(channel: Pick<Channel, 'reserved' | 'spent' | 'settled' | 'contract'>): string {
+  if (!canExitOnChain(channel)) return '—'
   const most = formatUsd(heldOnChain(channel))
   // The seller can have settled more than the buyer's row knew of.
   const least = formatUsd(Math.min(unspent(channel), heldOnChain(channel)))
