@@ -6029,8 +6029,8 @@ export class BuyerProxy {
       }
     }
     const pinnedCapRejection = this._maxPricingRejection(pinnedPolicyRequest, selectedPeer)
-    // The router may judge the pin by another provider's cache-write or long-context price, which older buyers never see: then ask again for the one it is sent through.
-    const askAgain = pinnedServiceId && Object.values(selectedPeer.providerPricing ?? {}).some(({ services }) => hasExtendedTokenPricing(services?.[pinnedServiceId]))
+    // The router may judge the pin by another provider, one that older buyers don't see because of its cache-write or long-context prices: then ask again for the one it is sent through.
+    const askAgain = pinnedServiceId && Object.values(selectedPeer.providerPricing ?? {}).some(({ services }) => Object.values(services ?? {}).some(hasExtendedTokenPricing))
     const allowed = peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer) || (askAgain && peerAllowedByPolicy(policyRouter, pinnedPolicyRequest, selectedPeer))
     if (pinnedCapRejection || !allowed) {
       log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy${pinnedCapRejection ? ` (${pinnedCapRejection})` : ''}`)

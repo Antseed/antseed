@@ -1869,7 +1869,7 @@ test('the local router does not refuse a pin for a default price or a second spe
   assert.equal(await send(text, ['a', 'b'], 2, 'b'), 502)
 })
 
-test('a pin is asked of the router once and without a provider, and again with it only for a seller with cache-write or long-context prices on the model', async () => {
+test('a pin is asked of the router once and without a provider, and again with it only for a seller with cache-write or long-context prices', async () => {
   const flat = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
   const local = async (cap: number) => localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: flat(cap) }) })
   const send = async (router: any, cap: number, prices: Record<string, Record<string, object>>, protocols: Record<string, Record<string, string[]>>, request: object = {}) => {
@@ -1894,6 +1894,13 @@ test('a pin is asked of the router once and without a provider, and again with i
   ] as const) {
     assert.deepEqual(await send(await local(5), 5, { first: { defaults: flat(1), m: first }, second: { defaults: flat(1), m: flat(1) } }, { first: chat, second: chat }), expected)
   }
+
+  // The router reads no model from a form, so it judges the first provider's default. That one has only a service with the new prices.
+  const form = '--b\r\nContent-Disposition: form-data; name="model"\r\n\r\nm\r\n--b\r\nContent-Disposition: form-data; name="image"; filename="a.png"\r\nContent-Type: image/png\r\n\r\nPNG\r\n--b--\r\n'
+  assert.deepEqual(await send(await local(5), 5,
+    { first: { defaults: flat(15), other: { ...flat(3), cacheWriteUsdPerMillion: 5 } }, second: { defaults: flat(0), m: flat(0) } },
+    { first: { other: ['anthropic-messages'] }, second: { m: ['openai-images'] } },
+    { path: '/v1/images/edits', headers: { 'content-type': 'multipart/form-data; boundary=b' }, body: undefined, rawBody: form }), [200, 'second'])
 
   // Without a model the proxy can't show a gateway policy the price per image, so the provider that has it is no way around a refusal.
   assert.deepEqual(await send(await local(3), 3, { a: { defaults: flat(9), chat: flat(9) }, b: { defaults: flat(0), m: flat(0) } },
