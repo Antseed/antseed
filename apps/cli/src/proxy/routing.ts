@@ -206,9 +206,12 @@ function findAdvertisedServiceOffers(
     only: (offerProvider, serviceId) => offerProvider.toLowerCase() === wantedProvider
       && (routerTakes ? serviceId === requestedService : isRequestedServiceMatch(serviceId, requestedService)),
   })
-  return routerTakes
-    ? offers.filter((offer) => hasTokenPrices(offer) && routerTakes(offer.serviceId, comparedPricing(highestTokenPrices(offer))))
-    : offers
+  if (!routerTakes) return offers
+  return offers.filter((offer) => {
+    // One listed by its paid speech or video shows no token prices: as in the ranking, only its free protocols count.
+    const priced = hasTokenPrices(offer) ? offer : narrowOfferToFreeProtocols(peer, offer)
+    return priced !== null && hasTokenPrices(priced) && routerTakes(offer.serviceId, comparedPricing(highestTokenPrices(priced)))
+  })
 }
 
 /** The offer that asks the least, for the request `pricesOf` prices when there is one. */

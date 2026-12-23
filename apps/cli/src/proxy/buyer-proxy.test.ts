@@ -10650,6 +10650,9 @@ test('a router\'s pick is not sent to a seller over the router\'s own price limi
     client.listModels = async () => [{ id: 'model-a', maxPricing: { inputUsdPerMillion: 5, cachedInputUsdPerMillion: 5, outputUsdPerMillion: 5 } }]
     const [preferred, other, third] = peers as [PeerInfo, PeerInfo, PeerInfo]
     preferred.reputationScore = 100
+    // Listed by its speech protocol, this one shows no token price to judge.
+    third.reputationScore = 100
+    third.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-audio-speech', 'openai-chat-completions'] } } }
     const raise = (peer: PeerInfo) => { peer.providerPricing!.openai!.services!['model-a'] = over }
     raise(preferred)
     raise(third)
