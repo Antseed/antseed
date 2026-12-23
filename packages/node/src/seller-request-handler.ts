@@ -91,7 +91,7 @@ import { usageForBilling } from '@antseed/buyer-core';
 import { isCanonicalRequestPath } from './proxy/request-path.js';
 import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type BilledRequestBody } from './requested-service.js';
 import { FreeRouteLimiter } from './free-route-limiter.js';
-import { buildSelfHealthErrorResponse, buildSellerBusyResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, laneRefusalOf, sellerLaneRefusalErrorOf, upstreamBotBlock, type LaneRefusal } from './health/self-health-error.js';
+import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, upstreamBotBlock } from './health/self-health-error.js';
 import type { ServicePerformanceTracker } from './health/service-performance.js';
 import { StreamOutcome } from './health/stream-outcome.js';
 import { routingProtocolForPath, routingProtocolOf, routingRequestOf, routingWireProtocol, ROUTING_PROTOCOLS, type RoutingProtocol } from '@antseed/protocol/routing';
@@ -370,8 +370,7 @@ export class SellerRequestHandler {
       maxUploadBodyBytes: this._deps.maxUploadBodyBytes,
       sharedUploadBudget: this._inFlightRequestBytes,
     });
-    // Aborts when the buyer cancels the request or its connection ends: a colony pool then drops it, waiting or running,
-    // and a relay drops one still waiting in its lanes.
+    // Aborts when the buyer cancels the request or its connection ends: a colony pool then drops it, waiting or running.
     let watchingConnection = false;
     const isEnded = (state: ConnectionState): boolean => state === ConnectionState.Closed || state === ConnectionState.Failed;
     const requestSignal = (requestId: string): AbortSignal | undefined => {
@@ -537,11 +536,6 @@ export class SellerRequestHandler {
         }
       }
 
-      // Tell the provider who the buyer really is (from the authenticated connection), before its request check:
-      // a provider's lanes judge a request by its buyer. Video jobs belong to one buyer too: a provider that checks
-      // job ownership by this header must not see a buyer-sent copy with different casing.
-      setTrustedHeader(request.headers, 'x-antseed-buyer-peer-id', buyerPeerId);
-
       // A request the provider refuses anyway is answered before any payment step.
       let refusal: ProviderRequestRefusal | null;
       try {
@@ -552,42 +546,7 @@ export class SellerRequestHandler {
         return;
       }
       if (refusal) {
-        // A full lane is answered as after payment; any other refusal carries no header of the provider's.
-        const lane = laneRefusalOf(refusal);
-        if (!lane) {
-          this._sendJsonError(mux, request.requestId, refusal.statusCode, refusal.code, refusal.message);
-          return;
-        }
-        const spm = this._deps.sellerPaymentManager;
-        const oneOff = spm?.getOneOffChannelForRequest(buyerPeerId, request.requestId) ?? null;
-        const busyResponse = buildSellerBusyResponse(request.requestId, lane);
-        const refusedAt = Date.now();
-        mux.sendProxyResponse(busyResponse);
-        // The buyer retries a busy answer with the same request id, and pairs each answer with the
-        // ResponseAuth of that id: without one here, the retry's answer would be checked against this one.
-        if (conn.hasRemoteCapability(CONNECTION_CAPABILITY_RESPONSE_AUTH_V1)) {
-          this._sendResponseAuthBestEffort(
-            verificationMux,
-            { ...request, headers: wireHeaders, body: wireBody },
-            busyResponse,
-            {
-              buyerPeerId,
-              providerName: this.announcedProviderName(provider.name),
-              advertisedService: this._extractRequestedService(request) ?? 'unknown',
-              responseStartedAt: refusedAt,
-              responseCompletedAt: refusedAt,
-              // The channel the buyer expects: a video create's own one-off channel once it is open, else its session.
-              channelId: oneOff?.sessionId
-                ?? spm?.getChannelByPeer(buyerPeerId)?.sessionId
-                ?? null,
-            },
-          );
-        }
-        // If this retry already opened a one-off channel for a video create, retire and close it at zero
-        // without touching a channel another attempt already claimed, so the buyer's reserve unlocks at once.
-        if (oneOff && nativeVideoRoute(request)?.action === 'create' && spm?.claimOneOffChannel?.(oneOff.sessionId)) {
-          this._closeOneOffBestEffort(oneOff.sessionId, 'video create refused: seller busy');
-        }
+        this._sendJsonError(mux, request.requestId, refusal.statusCode, refusal.code, refusal.message);
         return;
       }
 
@@ -1146,6 +1105,11 @@ export class SellerRequestHandler {
       // Track active seller session at request start
       this._deps.sessionTracker?.getOrCreateSession(buyerPeerId, provider.name);
 
+      // Tell the provider who the buyer really is (from the authenticated connection).
+      // Needed now that video jobs belong to one buyer: a provider that checks job
+      // ownership by this header must not see a buyer-sent copy with different casing.
+      setTrustedHeader(request.headers, 'x-antseed-buyer-peer-id', buyerPeerId);
+
       const requestedModel = this._extractRequestedService(request) ?? 'unknown';
       debugLog(`[SellerHandler] Routing to provider "${provider.name}" model="${requestedModel}"`);
       const startTime = Date.now();
@@ -1157,8 +1121,6 @@ export class SellerRequestHandler {
       const isDownload = videoRoute?.action === 'retrieve' && request.headers[VIDEO_DOWNLOAD_STREAM_HEADER] === VIDEO_DOWNLOAD_STREAM_VERSION;
       let downloadHash: ReturnType<typeof createStreamingResponseHash> | undefined;
       let heldDoneChunkData: Uint8Array | null = null;
-      /** Exposed bytes already sent on a non-download stream, so a mid-stream failure signs the full wire body. */
-      const sentStreamChunks: Uint8Array[] = [];
       /** The last two bytes streamed to the buyer (LF is 10): whether a cut stream left a line or an event open. */
       let streamTail: number[] = [10, 10];
       let responseStartedAt = startTime;
@@ -1170,8 +1132,6 @@ export class SellerRequestHandler {
       let responseUsage: import('./utils/response-usage.js').ResponseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
       let billingUsageReport: UnitBillingUsageReportV1 | null = null;
       let unitCostUsdc = 0n;
-      // The provider's own lanes refused the request without calling the upstream.
-      let laneRefusal: LaneRefusal | null = null;
       // The provider returned an answer: it is told once whether the answer's end reached the buyer's connection.
       let providerAnswered = false;
       let deliveryReported = false;
@@ -1217,9 +1177,6 @@ export class SellerRequestHandler {
       }
       if (isBillable) spm!.beginBillableRequest(buyerPeerId);
       this.adjustProviderLoad(provider.name, 1);
-      const queuesRequest = provider.queuesRequests === true && !isVideoRetrieve;
-      const signal = isDownload ? mux.downloadSignal(request.requestId)
-        : colonyPoolRoute || queuesRequest ? requestSignal(request.requestId) : undefined;
       try {
         // A colony pool's worker serves on the payment the request carries: the
         // auth this seller settles must pay that worker at least as much.
@@ -1237,8 +1194,8 @@ export class SellerRequestHandler {
           const sellerCost: SellerCost | undefined = unitBillingModel ? undefined
             : isServedFree ? () => 0 : (usage) => tokenCostUsd(usage, requestPricing);
           let response = await this._executeRequest(provider, request, sellerCost, {
-            // A colony worker's slot is held, and a queued request waits, only while its buyer can still take the answer.
-            signal,
+            // A worker's slot is held only while its buyer can still take the answer.
+            signal: isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? requestSignal(request.requestId) : undefined,
             onResponseStart: (streamResponseStart) => {
               markFreeAllowance(streamResponseStart.headers, coveredByAllowance);
               if (isDownload) downloadHash = createStreamingResponseHash(streamResponseStart, VIDEO_DOWNLOAD_HARD_MAX_BYTES);
@@ -1247,10 +1204,6 @@ export class SellerRequestHandler {
               statusCode = streamResponseStart.statusCode;
               streamAuthStatusCode = streamResponseStart.statusCode;
               streamAuthHeaders = { ...streamResponseStart.headers };
-              if (!isDownload && streamResponseStart.body?.byteLength) {
-                sentStreamChunks.push(streamResponseStart.body);
-                streamTail = [...streamTail, ...streamResponseStart.body.subarray(-2)].slice(-2);
-              }
               mux.sendProxyResponse(streamResponseStart);
             },
             onResponseChunk: (chunk) => {
@@ -1266,10 +1219,7 @@ export class SellerRequestHandler {
                 // A download's end waits until the buyer acknowledged every chunk it was sent.
                 return isDownload ? mux.drainDownload(request.requestId) : undefined;
               }
-              if (chunk.data.byteLength > 0) {
-                sentStreamChunks.push(chunk.data);
-                streamTail = [...streamTail, ...chunk.data.subarray(-2)].slice(-2);
-              }
+              if (chunk.data.byteLength > 0) streamTail = [...streamTail, ...chunk.data.subarray(-2)].slice(-2);
               mux.sendProxyChunk(chunk);
               // A provider that awaits this stops reading its upstream while the buyer is behind.
               return mux.whenWritable();
@@ -1294,18 +1244,10 @@ export class SellerRequestHandler {
           // Polling or downloading a video already paid for says nothing about the account's credit.
           const upstreamBody = response.body ?? new Uint8Array(0);
           const upstreamError = statusCode >= 400 ? new TextDecoder().decode(upstreamBody.slice(0, 2_000)) : '';
-          // The provider's own lanes refused it without calling the upstream: it says nothing about the upstream's
-          // health, and the buyer is told the seller is busy, with no retry-after. A 429 whose header names no
-          // known lane is the upstream's.
-          laneRefusal = !streamedResponseStarted ? laneRefusalOf(response) : null;
-          if (!laneRefusal) {
-            this._deps.emit('provider:response', { provider, service: requestedModel, statusCode, body: upstreamError, billable: videoRoute?.action !== 'retrieve' });
-          }
+          this._deps.emit('provider:response', { provider, service: requestedModel, statusCode, body: upstreamError, billable: videoRoute?.action !== 'retrieve' });
           const upstreamStatusCode = statusCode;
           let maskedAs: 'account' | 'blocked' | 'self-health' | null = null;
-          if (laneRefusal) {
-            response = buildSellerBusyResponse(request.requestId, laneRefusal);
-          } else if (!streamedResponseStarted && isUpstreamAccountError(statusCode, upstreamError)) {
+          if (!streamedResponseStarted && isUpstreamAccountError(statusCode, upstreamError)) {
             // A Cloudflare block is masked too: it refused the seller's request, and its page names the upstream.
             maskedAs = upstreamBotBlock(statusCode, upstreamError) ? 'blocked' : 'account';
             response = buildUpstreamUnavailableResponse(request.requestId, requestedModel);
@@ -1314,7 +1256,7 @@ export class SellerRequestHandler {
             response = buildUpstreamRateLimitedResponse(request.requestId, requestedModel, takeHeader({ ...response.headers }, 'retry-after'));
           }
           const health = serviceHealthOf(provider.serviceHealth, requestedModel);
-          if (!laneRefusal && !streamedResponseStarted && isServiceHealthFailing(health) && isUpstreamFailureStatus(statusCode)) {
+          if (!streamedResponseStarted && isServiceHealthFailing(health) && isUpstreamFailureStatus(statusCode)) {
             response = buildSelfHealthErrorResponse(request.requestId, requestedModel, health, response);
             statusCode = response.statusCode;
             maskedAs ??= 'self-health';
@@ -1369,18 +1311,10 @@ export class SellerRequestHandler {
             }));
           }
         } catch (err) {
-          if (queuesRequest && signal?.aborted && err instanceof Error && err.name === 'AbortError') {
-            debugLog(`[SellerHandler] Request cancelled after buyer disconnected (reqId=${request.requestId.slice(0, 8)})`);
-            if (videoRoute?.action === 'create') this._closeOneOffBestEffort(oneOffChannelId, 'buyer disconnected before upstream');
-            return;
-          }
           const message = err instanceof Error ? err.message : "Internal error";
           // An exception can quote the upstream's answer; content-free mode keeps only that it failed.
           failureMessage = isContentFreeLogging() ? 'provider call failed' : message;
-          laneRefusal = sellerLaneRefusalErrorOf(err);
-          if (!laneRefusal) {
-            this._deps.emit('provider:failure', { provider, service: requestedModel, billable: videoRoute?.action !== 'retrieve' });
-          }
+          this._deps.emit('provider:failure', { provider, service: requestedModel, billable: videoRoute?.action !== 'retrieve' });
           debugWarn(`[SellerHandler] Provider exception: provider="${provider.name}" model="${requestedModel}" buyer=${buyerPeerId.slice(0, 12)}... (${Date.now() - startTime}ms) ${message}`);
           if (videoRoute?.action === 'create') this._closeOneOffBestEffort(oneOffChannelId, 'video create failed');
           // The exception can quote the upstream (its account, its answer): the buyer only learns the request failed.
@@ -1409,14 +1343,11 @@ export class SellerRequestHandler {
               done: true,
             });
             if (streamAuthHeaders !== null) {
-              const signedBody = sentStreamChunks.length > 0
-                ? concatBytes([...sentStreamChunks, errorFrame])
-                : errorFrame;
               responseForAuth = {
                 requestId: request.requestId,
                 statusCode: streamAuthStatusCode,
                 headers: streamAuthHeaders,
-                body: signedBody,
+                body: errorFrame,
               };
             }
           } else {
@@ -1457,9 +1388,8 @@ export class SellerRequestHandler {
         // Record metering
         const finishedAt = Date.now();
         const latencyMs = finishedAt - startTime;
-        // Video jobs are polled and downloaded on their own schedule: their timing says nothing about the model,
-        // and a lane refusal never reached it.
-        if (!videoRoute && !laneRefusal && requestedModel !== 'unknown') {
+        // Video jobs are polled and downloaded on their own schedule: their timing says nothing about the model.
+        if (!videoRoute && requestedModel !== 'unknown') {
           streamOutcome.finish(finishedAt);
           const { firstTokenAt } = streamOutcome;
           this._deps.servicePerformance?.record(provider.name, requestedModel, {
@@ -2307,7 +2237,7 @@ export class SellerRequestHandler {
       const whole = mode === 'held' || heldRateLimit ? withoutStreamingMarker(response) : response;
       return withExposedBody(request, withHeaders(whole), sellerCost);
     }
-    const response = withHeaders(await provider.handleRequest(request, streamCallbacks?.signal));
+    const response = withHeaders(await provider.handleRequest(request));
     return isDownload ? response : withExposedBody(request, response, sellerCost);
   }
 

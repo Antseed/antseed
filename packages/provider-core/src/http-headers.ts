@@ -1,5 +1,3 @@
-import { LANE_REFUSAL_HEADER } from './seller-lanes.js';
-
 const HOP_BY_HOP_HEADERS = new Set([
   'connection', 'expect', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
   'te', 'trailers', 'transfer-encoding', 'upgrade',
@@ -41,16 +39,11 @@ export function stripRelayRequestHeaders(
   return out;
 }
 
-// The relay's own lane refusal marker is dropped from an upstream's answer: an upstream (such as another seller's
-// buyer proxy) must not make its own 429 look like this seller's lane refusal.
 export function stripRelayResponseHeaders(response: Response): Record<string, string> {
   const headers: Record<string, string> = {};
   response.headers.forEach((value, key) => {
     const lower = key.toLowerCase();
-    if (
-      !HOP_BY_HOP_HEADERS.has(lower) && lower !== 'content-encoding' && lower !== 'content-length'
-      && lower !== LANE_REFUSAL_HEADER
-    ) {
+    if (!HOP_BY_HOP_HEADERS.has(lower) && lower !== 'content-encoding' && lower !== 'content-length') {
       headers[lower] = value;
     }
   });

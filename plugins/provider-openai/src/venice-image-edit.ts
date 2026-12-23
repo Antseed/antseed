@@ -1,6 +1,5 @@
 import type {
   Provider,
-  ProviderRequestRefusal,
   ProviderStreamCallbacks,
   SerializedHttpRequest,
   SerializedHttpResponse,
@@ -308,14 +307,14 @@ export class VeniceImageEditProvider implements Provider {
     await this.afterInit?.();
   }
 
-  async handleRequest(request: SerializedHttpRequest, signal?: AbortSignal): Promise<SerializedHttpResponse> {
+  async handleRequest(request: SerializedHttpRequest): Promise<SerializedHttpResponse> {
     if (!isImageEditRequest(request)) {
-      return this.delegate.handleRequest(request, signal);
+      return this.delegate.handleRequest(request);
     }
 
     const result = await adaptRequest(request, this.editModelMap);
     if ('response' in result) return result.response;
-    const response = await this.delegate.handleRequest(result.adapted, signal);
+    const response = await this.delegate.handleRequest(result.adapted);
     return adaptResponse(response);
   }
 
@@ -326,16 +325,7 @@ export class VeniceImageEditProvider implements Provider {
     if (!isImageEditRequest(request) && this.delegate.handleRequestStream) {
       return this.delegate.handleRequestStream(request, callbacks);
     }
-    return this.handleRequest(request, callbacks.signal);
-  }
-
-  get queuesRequests(): boolean | undefined {
-    return this.delegate.queuesRequests;
-  }
-
-  /** The delegate's check, so its lanes can refuse a request before payment. */
-  checkRequest(request: SerializedHttpRequest): ProviderRequestRefusal | null {
-    return this.delegate.checkRequest?.(request) ?? null;
+    return this.handleRequest(request);
   }
 
   getCapacity(): { current: number; max: number } {

@@ -5,7 +5,6 @@ import type { SerializedHttpRequest, SerializedHttpResponse } from '../types/htt
 import { isAudioSpeechProtocol, isNativeVideoProtocol, isRoutingProtocol, type ServiceApiProtocol } from '../types/service-api.js';
 import { debugLog, debugWarn, isContentFreeLogging, upstreamErrorCode } from '../utils/debug.js';
 import { isLiveResponseOutOfCredit, isUpstreamOutOfCredit } from './upstream-credit.js';
-import { laneRefusalOf } from './self-health-error.js';
 
 /** Default sweep interval. Each sweep sends one 1-token probe per service without recent buyer traffic. */
 export const DEFAULT_HEALTH_CHECK_INTERVAL_MS = 5 * 60_000;
@@ -466,7 +465,6 @@ export class ModelHealthChecker {
     const state = this._stateFor(provider, service);
     if (state.probeInFlight) return;
     state.probeInFlight = true;
-    const previousProbeAt = state.lastProbeAt;
     const probeStartedAt = Date.now();
     state.lastProbeAt = probeStartedAt;
 
@@ -487,14 +485,6 @@ export class ModelHealthChecker {
         this._probeTimeoutMs,
         `health probe for ${service} timed out after ${this._probeTimeoutMs}ms`,
       );
-      if (laneRefusalOf(response)) {
-        // The provider's own lanes are full: no result either way, and recovery backoff is not restarted.
-        state.lastProbeAt = previousProbeAt;
-        state.lastStatusCode = 429;
-        state.lastDetail = 'Skipped: the provider is at its working limit';
-        debugLog(`[ModelHealth] ${provider.name}/${service}: ${state.lastDetail}`);
-        return;
-      }
       state.lastStatusCode = response.statusCode;
       // Too busy to run it (every slot for the service taken): says nothing about the model.
       outcome = isBusyAnswer(response) ? 'inconclusive' : classifyProbeStatus(response.statusCode);

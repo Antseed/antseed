@@ -184,66 +184,6 @@ export function isVideoDownloadBusy(statusCode: number, text: string): boolean {
   return (error as { code?: unknown }).code === VIDEO_DOWNLOAD_BUSY_CODE;
 }
 
-/**
- * Header on a provider's own 429 when its priority lanes refused the request (`warm_full`, `cold_full`) without
- * calling the upstream. provider-core's `LANE_REFUSAL_HEADER` sets it.
- */
-export const LANE_REFUSAL_HEADER = 'x-antseed-lane-refusal';
-/** Error code of a lane refusal: the seller's slots are busy right now. */
-export const SELLER_BUSY_CODE = 'seller_busy';
-
-/** The lanes a refusal can name. */
-export type LaneRefusal = 'warm_full' | 'cold_full';
-const LANE_REFUSALS: ReadonlySet<string> = new Set<LaneRefusal>(['warm_full', 'cold_full']);
-
-/**
- * The lane a provider's answer names in `x-antseed-lane-refusal` (in any letter case), or null when it names none
- * or a value that is not a lane: such an answer is not a lane refusal.
- */
-function parseLaneRefusalHeader(headers: Record<string, string> | undefined): LaneRefusal | null {
-  for (const [name, value] of Object.entries(headers ?? {})) {
-    if (name.toLowerCase() !== LANE_REFUSAL_HEADER) continue;
-    const lane = value.trim().toLowerCase();
-    return LANE_REFUSALS.has(lane) ? lane as LaneRefusal : null;
-  }
-  return null;
-}
-
-/**
- * The lane a 429 refusal or provider response names, or null when it is not a 429 or names no known lane.
- */
-export function laneRefusalOf(
-  result: { statusCode: number; headers?: Record<string, string> } | null | undefined,
-): LaneRefusal | null {
-  return result?.statusCode === 429 ? parseLaneRefusalHeader(result.headers) : null;
-}
-
-/**
- * The lane named by a `SellerLaneRefusalError`, or null for any other error. A streaming wrapper (an agent's tool
- * loop) throws one when the seller's own lanes refuse a later call after a 200 already started, so the stream is
- * ended without counting against the upstream. It is known by its name: the wrapper has no runtime import of this package.
- */
-export function sellerLaneRefusalErrorOf(err: unknown): LaneRefusal | null {
-  if (!(err instanceof Error) || err.name !== 'SellerLaneRefusalError') return null;
-  const lane = (err as { laneRefusal?: unknown }).laneRefusal;
-  return typeof lane === 'string' && LANE_REFUSALS.has(lane) ? lane as LaneRefusal : null;
-}
-
-/**
- * What a buyer gets for a lane refusal: a 429 that names the lane, with no `retry-after`, since a slot frees in
- * seconds. It is the seller's own answer, never reported as the upstream's rate limit.
- */
-export function buildSellerBusyResponse(requestId: string, laneRefusal: LaneRefusal): SerializedHttpResponse {
-  return {
-    requestId,
-    statusCode: 429,
-    headers: { 'content-type': 'application/json', [LANE_REFUSAL_HEADER]: laneRefusal },
-    body: new TextEncoder().encode(JSON.stringify({
-      error: { type: SELLER_BUSY_CODE, code: SELLER_BUSY_CODE, message: 'Max concurrency reached' },
-    })),
-  };
-}
-
 /** Error code a seller answers with when its upstream rate or usage limits a request. */
 export const UPSTREAM_RATE_LIMITED_CODE = 'upstream_rate_limited';
 

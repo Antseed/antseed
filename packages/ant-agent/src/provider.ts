@@ -1,13 +1,12 @@
 import type {
   Provider,
-  ProviderRequestRefusal,
   SerializedHttpRequest,
   SerializedHttpResponse,
   ProviderStreamCallbacks,
 } from '@antseed/node';
 import type { AntAgentDefinition } from './loader.js';
 import { type AntAgentTool, knowledgeTool } from './tools.js';
-import { prepareAgentRequest, runAgentLoop, runAgentLoopStream, type AgentLoopOptions, type ResolvedAgent } from './agent-loop.js';
+import { runAgentLoop, runAgentLoopStream, type AgentLoopOptions, type ResolvedAgent } from './agent-loop.js';
 
 type AgentResolver = (body: Record<string, unknown>) => ResolvedAgent | undefined;
 
@@ -36,25 +35,10 @@ export class AntAgentProvider implements Provider {
   get serviceUnitBillingModels() { return this._inner.serviceUnitBillingModels; }
   get serviceCapabilities() { return this._inner.serviceCapabilities; }
   getCapacity() { return this._inner.getCapacity(); }
-  get queuesRequests() { return this._inner.queuesRequests; }
   async init() { return this._inner.init?.(); }
 
-  /**
-   * The inner provider's check before payment, judged on the request it gets: with the agent's prompt. It runs on
-   * the buyer's request first, which reads no body while the seller has room; only a refusal is checked again on
-   * the agent's request, so a warm follow-up matches the prompt the inner provider recorded.
-   */
-  checkRequest(req: SerializedHttpRequest): ProviderRequestRefusal | null {
-    const inner = this._inner;
-    if (!inner.checkRequest) return null;
-    const refused = inner.checkRequest(req);
-    if (!refused) return null;
-    const prepared = prepareAgentRequest(req, this._resolve);
-    return prepared ? inner.checkRequest(prepared) : refused;
-  }
-
-  async handleRequest(req: SerializedHttpRequest, signal?: AbortSignal): Promise<SerializedHttpResponse> {
-    return runAgentLoop(this._inner, req, this._resolve, this._options, signal);
+  async handleRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse> {
+    return runAgentLoop(this._inner, req, this._resolve, this._options);
   }
 
   get handleRequestStream():

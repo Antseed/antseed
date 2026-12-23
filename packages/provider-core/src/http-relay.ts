@@ -1,22 +1,11 @@
 import type { TokenProvider } from '@antseed/node';
-import type { ProviderRequestRefusal, SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/node';
+import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/node';
 import { ANTSEED_STREAMING_RESPONSE_HEADER } from '@antseed/node';
 import { swapAuthHeader, validateRequestService } from './auth-swap.js';
 import Bottleneck from 'bottleneck';
 import { stripRelayRequestHeaders, stripRelayResponseHeaders } from './http-headers.js';
 import { pinnedUpstreamModel } from './pinned-upstream-model.js';
 import { serviceAliasKey } from './service-alias.js';
-import {
-  LANE_REFUSAL_HEADER,
-  SELLER_BUSY_CODE,
-  SellerLanes,
-  promptBoundaries,
-  sellerLanesFromEnv,
-  type LaneAdmission,
-  type LaneRefusal,
-  type PromptBoundaries,
-} from './seller-lanes.js';
-import { SseErrorDetector } from './sse-error.js';
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 5 * 60_000;
 
@@ -96,18 +85,6 @@ export interface RelayConfig {
    * relay's headers, body injection and limits.
    */
   fallbackUpstreams?: RelayFallbackUpstream[];
-  /**
-   * Seller-side priority lanes over `maxConcurrency` (see seller-lanes.ts). Omitted: from `ANTSEED_SELLER_LANES`,
-   * off unless it is set; false: the plain concurrency limit.
-   */
-  lanes?: boolean;
-  /**
-   * Optional upstream prompt-cache scope for warm classification, computed from the relayed request.
-   * - `undefined` (or omitted): scope warm entries to the authenticated buyer alone.
-   * - `null`: this request uses no upstream prompt cache, so it neither matches nor seeds the warm index.
-   * - string: combined with the authenticated buyer for the warm index while keeping fairness scoped to the buyer.
-   */
-  laneWarmScope?: (request: SerializedHttpRequest) => string | null | undefined;
 }
 
 export interface RelayFallbackUpstream {
@@ -318,9 +295,6 @@ export class HttpRelay {
   private readonly _cooldownUntil = new Map<string, number>();
   private readonly _loggedOmissions = new Set<string>();
   private _activeCount = 0;
-  private readonly _lanes: SellerLanes | null;
-  private _lanesLoggedAt = -Infinity;
-  private _lanesLoggedStats = '';
 
   constructor(config: RelayConfig, callbacks: RelayCallbacks) {
     this._config = config;
@@ -334,7 +308,6 @@ export class HttpRelay {
           reservoirRefreshAmount: config.throttle.reservoirRefreshAmount,
         })
       : null;
-    this._lanes = (config.lanes ?? sellerLanesFromEnv()) ? new SellerLanes(config.maxConcurrency) : null;
     const rewriteValues = Object.values(config.serviceRewriteMap ?? {});
     this._validationServices = new Set([
       ...config.allowedServices.map((m) => m.trim().toLowerCase()),
@@ -375,63 +348,7 @@ export class HttpRelay {
     });
   }
 
-  /** Whether requests over the limit wait in the lanes instead of getting a 429 at once. */
-  get queuesRequests(): boolean {
-    return this._lanes !== null;
-  }
-
-  /**
-   * Whether the lanes would refuse this request at once, asked before the seller negotiates payment: a cold request
-   * from a buyer is refused when the cold lane is full. A warm request is never refused here.
-   *
-   * `prepareRequest` turns the request into the one `handleRequest` gets (null: none, nothing to refuse). It runs only
-   * when the cold lane would refuse, so a provider that rewrites its requests reads no body while it has room.
-   */
-  checkRequest(
-    request: SerializedHttpRequest,
-    prepareRequest?: (request: SerializedHttpRequest) => SerializedHttpRequest | null,
-  ): ProviderRequestRefusal | null {
-    const lanes = this._lanes;
-    if (!lanes) return null;
-    const buyer = laneBuyerOf(request);
-    // The service matters only while one has its own limit, so an idle relay reads no body.
-    const serviceOf = (r: SerializedHttpRequest, body: JsonBody): string => (lanes.hasServiceCaps ? laneServiceOf(r, body) : '');
-    let prepared = request;
-    let body = new JsonBody(request);
-    const service = serviceOf(request, body);
-    if (!lanes.wouldRefuseCold(buyer, service)) return null;
-    if (prepareRequest) {
-      const rewritten = prepareRequest(request);
-      if (!rewritten) return null;
-      prepared = rewritten;
-      body = new JsonBody(prepared);
-      const preparedService = serviceOf(prepared, body);
-      if (preparedService !== service && !lanes.wouldRefuseCold(buyer, preparedService)) return null;
-    }
-    const warmKey = laneWarmKeyOf(buyer, prepared, this._config.laneWarmScope);
-    if (warmKey && lanes.classify(warmKey, lanePromptOf(prepared, body)).warm) return null;
-    return { statusCode: 429, code: SELLER_BUSY_CODE, message: LANE_BUSY_MESSAGE, headers: { [LANE_REFUSAL_HEADER]: 'cold_full' } };
-  }
-
-  /**
-   * Lane state for the seller's log: on the first request, then at most every 10 s when the limit, a queue or a
-   * refusal count changed. Arrivals alone do not count, so steady traffic that never waits logs nothing more.
-   */
-  private _logLanes(lanes: SellerLanes): void {
-    const now = Date.now();
-    if (now - this._lanesLoggedAt < 10_000) return;
-    const { stats } = lanes;
-    const state = [
-      lanes.cap, lanes.queued, stats.warmQueued, stats.coldQueued, stats.refusedWarmFull,
-      stats.refusedColdFull, stats.queueDropped, stats.ceffDrops, stats.ceffRaises,
-    ].join(',');
-    if (state === this._lanesLoggedStats) return;
-    this._lanesLoggedAt = now;
-    this._lanesLoggedStats = state;
-    console.log(`[seller-lanes] ${lanes.describe()} stats=${JSON.stringify(stats)}`);
-  }
-
-  async handleRequest(request: SerializedHttpRequest, signal?: AbortSignal): Promise<void> {
+  async handleRequest(request: SerializedHttpRequest): Promise<void> {
     // Validate service against pre-computed set (normalized at construction time).
     const jsonBody = new JsonBody(request);
     const validationError = validateRequestService(request, this._validationServices, jsonBody.read);
@@ -440,44 +357,16 @@ export class HttpRelay {
       return;
     }
 
-    // Check concurrency: the seller's lanes, or the plain limit.
-    const lanes = this._lanes;
-    let laneService = '';
-    let laneWarmKey: string | null = null;
-    let lanePrompt: PromptBoundaries | null = null;
-    let laneAdmission: LaneAdmission | undefined;
-    if (lanes) {
-      const laneBuyer = laneBuyerOf(request);
-      laneService = laneServiceOf(request, jsonBody);
-      laneWarmKey = laneWarmKeyOf(laneBuyer, request, this._config.laneWarmScope);
-      lanePrompt = laneWarmKey ? lanePromptOf(request, jsonBody) : null;
-      const { warm, matchedTokens } = laneWarmKey
-        ? lanes.classify(laneWarmKey, lanePrompt)
-        : { warm: false, matchedTokens: 0 };
-      laneAdmission = await lanes.acquire({ buyer: laneBuyer, warm, matchedTokens, service: laneService }, signal);
-      if (!laneAdmission.admitted) {
-        if ('cancelled' in laneAdmission) throw buyerDisconnectedError();
-        this._logLanes(lanes);
-        this._callbacks.onResponse(sellerBusyResponse(request.requestId, laneAdmission.refusal));
-        return;
-      }
-      // The buyer can leave between the slot being granted and this line: its request never starts.
-      if (signal?.aborted) {
-        lanes.release(laneAdmission);
-        throw buyerDisconnectedError();
-      }
-    } else if (this._activeCount >= this._config.maxConcurrency) {
+    // Check concurrency
+    if (this._activeCount >= this._config.maxConcurrency) {
       this._sendError(request.requestId, 429, 'Max concurrency reached');
       return;
     }
 
     // Increment active count
     this._activeCount++;
-    // The status the buyer got, for the lanes' service time (none when the relay answered with its own error).
-    let deliveredStatus: number | undefined;
 
     try {
-      if (lanes) this._logLanes(lanes);
       const service = this._upstreams.length > 1 ? serviceOfRequest(request, jsonBody) : '';
       const candidates = this._candidateUpstreams(service);
       for (const [position, { upstream, index }] of candidates.entries()) {
@@ -513,22 +402,7 @@ export class HttpRelay {
           if (attempt.response.status < 400) {
             this._cooldownUntil.delete(`${index}:${service}`);
           }
-          // Only the answer the buyer gets tells the lanes the upstream is busy: one that failed over did not.
-          // Scope overload shedding and cap reductions to this service on multi-service relays or when any
-          // service-scoped fallback exists; only cut the relay-wide limit when capacity is purely shared.
-          if (lanes && (attempt.response.status === 429 || attempt.response.status === 503)) {
-            const sharedCapacity = this._config.allowedServices.length <= 1
-              && this._upstreams.every((u) => u.services === null);
-            lanes.upstreamStatus(attempt.response.status, { service: laneService, sharedCapacity });
-          }
-          // A stream the upstream cut or ended with an SSE error is neither a completed prompt nor a service time.
-          if (await this._deliver(request, attempt)) {
-            deliveredStatus = attempt.response.status;
-            // A completed answer: the upstream now caches this prompt for this buyer/cache session.
-            if (lanes && laneWarmKey && deliveredStatus >= 200 && deliveredStatus < 300) {
-              lanes.recordCompleted(laneWarmKey, lanePrompt);
-            }
-          }
+          await this._deliver(request, attempt);
           return;
         } finally {
           // fetch() resolves at headers, not at the end of the body. Keep its
@@ -543,7 +417,6 @@ export class HttpRelay {
       this._sendError(request.requestId, 502, `Upstream error: ${sanitized}`);
     } finally {
       this._activeCount--;
-      lanes?.release(laneAdmission, deliveredStatus);
     }
   }
 
@@ -854,11 +727,7 @@ export class HttpRelay {
     }
   }
 
-  /**
-   * Delivers the answer: false when the upstream's stream broke off (sending `event: error`) or when a 2xx SSE
-   * stream emitted an upstream application error (`response.failed`, `event: error`, `{"error":{...}}`).
-   */
-  private async _deliver(request: SerializedHttpRequest, attempt: UpstreamAttempt): Promise<boolean> {
+  private async _deliver(request: SerializedHttpRequest, attempt: UpstreamAttempt): Promise<void> {
     const { response: fetchResponse, url } = attempt;
     const isSSE = isStreamingAttempt(attempt);
 
@@ -880,17 +749,12 @@ export class HttpRelay {
       let totalStreamBytes = 0;
       /** The last two bytes streamed (LF is 10): whether a cut stream left a line or an event open. */
       let tail: number[] = [10, 10];
-      let completed = true;
-      const streamError = this._lanes && fetchResponse.status >= 200 && fetchResponse.status < 300
-        ? new SseErrorDetector()
-        : null;
       try {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
           attempt.refreshTimeout();
           totalStreamBytes += value.byteLength;
-          streamError?.observe(value);
           if (value.byteLength > 0) tail = [...tail, ...value.subarray(-2)].slice(-2);
           // Waiting here leaves the rest of the stream with the upstream instead of in memory.
           const delivered = this._callbacks.onResponseChunk?.({
@@ -906,7 +770,6 @@ export class HttpRelay {
           }
         }
       } catch (err) {
-        completed = false;
         const error = attempt.signal.aborted ? attempt.signal.reason : err;
         await this._deliverClosingChunk({
           requestId: request.requestId,
@@ -917,7 +780,6 @@ export class HttpRelay {
           done: false,
         });
       }
-      streamError?.finish();
       if (totalStreamBytes < 300) {
         // Never the stream itself: a seller's logs hold no part of an answer.
         let model = 'unknown';
@@ -930,7 +792,6 @@ export class HttpRelay {
         data: new Uint8Array(0),
         done: true,
       });
-      return completed && !streamError?.failed;
     } else {
       // Complete response
       const body = attempt.body ?? await readUpstreamBody(attempt);
@@ -940,7 +801,6 @@ export class HttpRelay {
         headers: responseHeaders,
         body,
       });
-      return true;
     }
   }
 }
@@ -992,59 +852,6 @@ function isStreamingAttempt({ response, headers }: UpstreamAttempt): boolean {
   return contentType.includes('text/event-stream') || (acceptedSSE && !contentType && response.status >= 200 && response.status < 300);
 }
 
-const LANE_BUSY_MESSAGE = 'Max concurrency reached';
-
-/** Local lane-busy response matching `@antseed/node`'s `buildSellerBusyResponse` (keeps peer compatibility). */
-function sellerBusyResponse(requestId: string, refusal: LaneRefusal): SerializedHttpResponse {
-  return {
-    requestId,
-    statusCode: 429,
-    headers: { 'content-type': 'application/json', [LANE_REFUSAL_HEADER]: refusal },
-    body: new TextEncoder().encode(JSON.stringify({
-      error: { type: SELLER_BUSY_CODE, code: SELLER_BUSY_CODE, message: LANE_BUSY_MESSAGE },
-    })),
-  };
-}
-
-/** Named cancellation error thrown when a buyer disconnects before upstream work begins. */
-function buyerDisconnectedError(): Error {
-  const err = new Error('Request cancelled: buyer disconnected');
-  err.name = 'AbortError';
-  return err;
-}
-
-/** The buyer the seller stamped on the request, as the lanes key it. */
-function laneBuyerOf(request: SerializedHttpRequest): string {
-  return getHeader(request.headers, 'x-antseed-buyer-peer-id').trim().toLowerCase();
-}
-
-/**
- * The warm-index key for a request: the authenticated buyer alone by default, combined with a provider-supplied
- * cache scope when set, or null when the request has no buyer or no upstream prompt cache.
- */
-function laneWarmKeyOf(
-  buyer: string,
-  request: SerializedHttpRequest,
-  laneWarmScope?: RelayConfig['laneWarmScope'],
-): string | null {
-  if (!buyer) return null;
-  if (!laneWarmScope) return buyer;
-  const scope = laneWarmScope(request);
-  if (scope === null) return null;
-  if (scope === undefined) return buyer;
-  return `${buyer}\u0000${scope}`;
-}
-
-/** The prompt's boundaries for the lanes' warm check, or null when the request has no chat prompt. */
-function lanePromptOf(request: SerializedHttpRequest, jsonBody: JsonBody): PromptBoundaries | null {
-  if (request.method === 'GET' || request.method === 'HEAD') return null;
-  try {
-    return promptBoundaries(jsonBody.read());
-  } catch {
-    return null;
-  }
-}
-
 /**
  * A request's body read as JSON, parsed once for every reader of one relayed request. `release`
  * drops what was parsed; a read after it (an upstream tried after a failover) parses again.
@@ -1090,14 +897,6 @@ function serviceOfRequest(request: SerializedHttpRequest, jsonBody: JsonBody): s
   } catch {
     return '';
   }
-}
-
-/**
- * The service the lanes key a request by: the one the seller stamped, so the check before payment and the request
- * itself use the same one even after a plugin rewrites the model; else the body's.
- */
-function laneServiceOf(request: SerializedHttpRequest, jsonBody: JsonBody): string {
-  return getHeader(request.headers, 'x-antseed-service').trim().toLowerCase() || serviceOfRequest(request, jsonBody);
 }
 
 function cooldownMs(retryAfter: string | null): number {

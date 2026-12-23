@@ -5,7 +5,6 @@ import { resolve } from 'node:path';
 import type {
   AntseedProviderPlugin,
   Provider,
-  ProviderRequestRefusal,
   SerializedHttpRequest,
   SerializedHttpResponse,
   ServiceApiProtocol,
@@ -43,13 +42,6 @@ const CLIENT_STREAM_REQUESTED_HEADER = 'x-antseed-client-stream-requested';
 const SESSION_ID_HEADER = 'session_id';
 // Codex itself now sends the hyphenated form.
 const CLIENT_SESSION_ID_HEADER = 'session-id';
-
-/** The upstream prompt-cache session on a prepared Responses request, or null when sessionless. */
-function effectiveCacheSession(headers: Record<string, string>): string | null {
-  return getHeader(headers, SESSION_ID_HEADER).trim()
-    || getHeader(headers, CLIENT_SESSION_ID_HEADER).trim()
-    || null;
-}
 
 function expandHome(path: string): string {
   if (path === '~') return homedir();
@@ -345,7 +337,8 @@ function prepareRequestBody(
     // key or a header the request goes out with none, as it would to the backend
     // directly.
     const promptCacheKey = typeof parsed.prompt_cache_key === 'string' ? parsed.prompt_cache_key.trim() : '';
-    const clientSessionId = effectiveCacheSession(request.headers) ?? '';
+    const clientSessionId = getHeader(request.headers, SESSION_ID_HEADER).trim()
+      || getHeader(request.headers, CLIENT_SESSION_ID_HEADER).trim();
     const sessionFromCacheKey = promptCacheKey.length > 0 && clientSessionId.length === 0;
     const movedInstructions = normalizeInput(parsed, clientSessionId.length > 0 || promptCacheKey.length > 0);
     // A blank session header the key replaces goes too.
@@ -353,10 +346,6 @@ function prepareRequestBody(
       ? withoutHeaders(request.headers, CLIENT_STREAM_REQUESTED_HEADER, SESSION_ID_HEADER, CLIENT_SESSION_ID_HEADER)
       : withoutHeaders(request.headers, CLIENT_STREAM_REQUESTED_HEADER);
     if (sessionFromCacheKey) headers[SESSION_ID_HEADER] = promptCacheKey;
-    // Preserve the advertised service alias for lane keying when no seller header was stamped (e.g. health probes).
-    if (typeof requestedService === 'string' && requestedService.trim().length > 0 && !getHeader(headers, 'x-antseed-service').trim()) {
-      headers['x-antseed-service'] = requestedService.trim();
-    }
 
     return {
       request: {
@@ -742,8 +731,6 @@ class OpenAIResponsesProvider implements Provider {
         retryStatusCodes: [429],
         // The login is the Codex CLI's: a Codex buyer's own agent (`codex_cli_rs/...`) goes on as before.
         forwardClientUserAgent: /^codex/i,
-        // Scope warm prompt-cache priority to the effective upstream cache session (null skips warm cache for sessionless requests).
-        laneWarmScope: (request) => effectiveCacheSession(request.headers),
       },
     });
 
@@ -773,28 +760,12 @@ class OpenAIResponsesProvider implements Provider {
     return this.inner.getCapacity();
   }
 
-  get queuesRequests(): boolean {
-    return this.inner.queuesRequests;
-  }
-
-  /**
-   * The relay's lanes refuse a cold request before payment while they are busy. They judge the request the relay
-   * gets (model rewritten, instructions moved), so a warm follow-up matches the prompt they recorded; it is prepared
-   * only when the cold lane would refuse.
-   */
-  checkRequest(req: SerializedHttpRequest): ProviderRequestRefusal | null {
-    return this.inner.checkRequest(req, (request) => {
-      const prepared = this.prepareRequest(request);
-      return 'response' in prepared ? null : prepared.request;
-    });
-  }
-
-  async handleRequest(req: SerializedHttpRequest, signal?: AbortSignal): Promise<SerializedHttpResponse> {
+  async handleRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse> {
     const prepared = this.prepareRequest(req);
     if ('response' in prepared) {
       return prepared.response;
     }
-    return finishResponse(await this.inner.handleRequest(prepared.request, signal), prepared);
+    return finishResponse(await this.inner.handleRequest(prepared.request), prepared);
   }
 
   async handleRequestStream(
@@ -812,7 +783,7 @@ class OpenAIResponsesProvider implements Provider {
       return prepared.response;
     }
     if (prepared.forcedStream) {
-      return finishResponse(await this.inner.handleRequest(prepared.request, callbacks.signal), prepared);
+      return finishResponse(await this.inner.handleRequest(prepared.request), prepared);
     }
     const { movedInstructions } = prepared;
     if (movedInstructions === undefined) {

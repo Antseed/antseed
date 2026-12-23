@@ -208,12 +208,6 @@ function prepareBody(
   return { body, agent, reqTag };
 }
 
-/** The request the inner provider gets first: the agent's prompt and tools added. Null when it is sent unchanged. */
-export function prepareAgentRequest(req: SerializedHttpRequest, resolve: AgentResolver): SerializedHttpRequest | null {
-  const prepared = prepareBody(req, resolve);
-  return prepared ? { ...req, body: encoder.encode(JSON.stringify(prepared.body)) } : null;
-}
-
 /**
  * Non-streaming agent loop. Runs tool iterations buffered, returns final response.
  */
@@ -222,10 +216,9 @@ export async function runAgentLoop(
   req: SerializedHttpRequest,
   resolve: AgentResolver,
   options?: AgentLoopOptions,
-  signal?: AbortSignal,
 ): Promise<SerializedHttpResponse> {
   const prepared = prepareBody(req, resolve);
-  if (!prepared) return inner.handleRequest(req, signal);
+  if (!prepared) return inner.handleRequest(req);
 
   const { agent, reqTag } = prepared;
   let { body } = prepared;
@@ -243,8 +236,7 @@ export async function runAgentLoop(
       body: encoder.encode(JSON.stringify(body)),
     };
 
-    // Only the first call can be dropped while it waits: a buyer that leaves after it still owes for the answer.
-    const response = await inner.handleRequest(augReq, i === 0 ? signal : undefined);
+    const response = await inner.handleRequest(augReq);
 
     let responseBody: Record<string, unknown>;
     try {
@@ -271,8 +263,7 @@ export async function runAgentLoop(
     ...req,
     body: encoder.encode(JSON.stringify(body)),
   };
-  // With maxIterations 0 this is the first call, so it can still be dropped while it waits.
-  const response = await inner.handleRequest(finalReq, maxIterations > 0 ? undefined : signal);
+  const response = await inner.handleRequest(finalReq);
   try {
     const responseBody = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
     const cleaned = stripInternalToolCalls(responseBody, format);
@@ -320,8 +311,6 @@ export async function runAgentLoopStream(
     // For all formats: suppress antseed_* tool call events.
     let streamResponse: SerializedHttpResponse;
     let suppressingChunks = false;
-    // Only the first call can be dropped while it waits: a buyer that leaves after it still owes for the answer.
-    const signal = i === 0 ? callbacks.signal : undefined;
     const eventBuffer = createSseEventBuffer();
     const forwardEvent = (event: string): void => {
       if (suppressingChunks) return;
@@ -342,7 +331,6 @@ export async function runAgentLoopStream(
     };
     try {
       streamResponse = await inner.handleRequestStream!(augReq, {
-        signal,
         onResponseStart: (res) => {
           if (!headersSent) {
             callbacks.onResponseStart(res);
@@ -358,15 +346,13 @@ export async function runAgentLoopStream(
         },
       });
     } catch (err) {
-      if (signal?.aborted) throw err;
       // If streaming fails, try non-streaming fallback with tool call stripping
       debugLog(`${reqTag}: stream failed, falling back to non-streaming`);
       const augReqNonStream: SerializedHttpRequest = {
         ...req,
         body: encoder.encode(JSON.stringify({ ...body, stream: false })),
       };
-      const response = await inner.handleRequest(augReqNonStream, signal);
-      if (headersSent) throwIfLaneRefused(response);
+      const response = await inner.handleRequest(augReqNonStream);
       let responseBody: Uint8Array = response.body;
       try {
         const parsed = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
@@ -381,8 +367,6 @@ export async function runAgentLoopStream(
       callbacks.onResponseChunk({ requestId: req.requestId, data: responseBody, done: true });
       return cleanedResponse;
     }
-
-    if (headersSent) throwIfLaneRefused(streamResponse);
 
     // Parse the buffered SSE response to check for tool calls
     let responseBody: Record<string, unknown>;
@@ -429,9 +413,7 @@ export async function runAgentLoopStream(
     if (format === 'openai-responses' && messageStartSent && eventHasResponseCreated(event)) return;
     callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(event), done: false });
   };
-  const finalResponse = await inner.handleRequestStream!(finalReq, {
-    // With maxIterations 0 this is the first call, so it can still be dropped while it waits.
-    signal: maxIterations > 0 ? undefined : callbacks.signal,
+  return inner.handleRequestStream!(finalReq, {
     onResponseStart: (res) => {
       if (!headersSent) {
         callbacks.onResponseStart(res);
@@ -441,19 +423,4 @@ export async function runAgentLoopStream(
       forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { callbacks.onResponseChunk(c); });
     },
   });
-  if (headersSent) throwIfLaneRefused(finalResponse);
-  return finalResponse;
-}
-
-/**
- * After a 200 already started, a follow-up call the seller's own lanes refuse has no answer to send: this error makes
- * the seller end the stream without counting it against the upstream. `@antseed/node` knows it by name
- * (`sellerLaneRefusalErrorOf`), so this package needs no runtime import of it.
- */
-function throwIfLaneRefused(response: SerializedHttpResponse): void {
-  if (response.statusCode !== 429) return;
-  const lane = Object.entries(response.headers ?? {})
-    .find(([name]) => name.toLowerCase() === 'x-antseed-lane-refusal')?.[1].trim().toLowerCase();
-  if (lane !== 'warm_full' && lane !== 'cold_full') return;
-  throw Object.assign(new Error(`Agent follow-up refused by seller lane (${lane})`), { name: 'SellerLaneRefusalError', laneRefusal: lane });
 }

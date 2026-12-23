@@ -14,8 +14,6 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Sellers (`@antseed/node`): a provider whose load passes its `maxConcurrency` (it counts requests it holds in a queue) no longer fails its signed metadata check; the announced load is kept within 0 and `maxConcurrency`.
-- Sellers (`@antseed/node`): the receipt for a stream that fails midway now covers everything the buyer was sent, not only the final error.
 - Gateway console sign-up: a sign-up started from an invite link can only finish with that invite. Once the link is used, replaced or cancelled, a sign-up already under way from it is refused and adds no sign-in method. Single sign-on uses up its sign-up ticket in the same step that activates the member. A member an admin enabled before upgrading to CLI 0.1.287 now counts as joined (a new migration), so they can be enabled again instead of being treated as an invitee.
 - Desktop: a Telegram reply whose code block runs past one message keeps its formatting. The rest of the block was sent as plain text without its first line's indentation, and the text after it as code; each message now shows its part of the block as code. A split also no longer cuts an emoji in half.
 - Gateway (CLI): the console chat's command tool no longer garbles accented, Cyrillic, Chinese, Japanese or emoji text in a command's output when a character falls between two reads or at the output limit.
