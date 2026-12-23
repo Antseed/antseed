@@ -117,7 +117,8 @@ the dependencies of that code. The list below is a minimum, not the full set:
 - For a user-facing change, add one changelog file, as the
   [changelog entry guide](changelog.d/README.md) describes. If there is no user-facing change,
   say so in the PR description. Do not edit `CHANGELOG.md`: the release moves the files into it.
-  A PR that already has a bullet under `## Unreleased` can keep it there.
+  A PR that already has a bullet under `## Unreleased` can keep it there. After merging `main`
+  into it, check that git did not move the bullet into a dated section.
 
 <a id="evidence"></a>
 ## Evidence

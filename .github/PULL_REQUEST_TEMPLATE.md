@@ -49,5 +49,5 @@ Delete lines that do not apply.
 - Not checked:
 
 - [ ] One problem only. No unrelated changes.
-- [ ] A `changelog.d/` file added, or this PR says it has no user-facing change.
+- [ ] A `changelog.d/` file added (or this PR already has a bullet under `## Unreleased`), or this PR says it has no user-facing change.
 - [ ] I have read the whole diff and I am responsible for it, including any AI-written code.
