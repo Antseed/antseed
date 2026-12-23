@@ -171,8 +171,8 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
     const deposit = await depositStatus(ws, address || null)
     return {
       buyerIdentity: ws.buyerIdentity, ...balances, address, deposit,
-      // The watcher's amount: the balance read can lag behind it, and nothing sweeps this wallet.
-      ...(deposit.event?.reason === 'unsupported-wallet' ? { walletUsdc: deposit.event.amount ?? '0.000000' } : {}),
+      // The wallet read failed, and nothing sweeps this wallet: the watcher's amount rather than 0.
+      ...(raw['walletUsdc'] === null && deposit.event?.reason === 'unsupported-wallet' && deposit.event.amount ? { walletUsdc: deposit.event.amount } : {}),
       // Last known values: the chain is unreachable or rate limiting right now.
       ...(raw['stale'] === true ? { stale: true } : {}),
     }
