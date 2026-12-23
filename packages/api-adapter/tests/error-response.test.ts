@@ -179,35 +179,22 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
     });
   }
 
-  // Spelled like a standard name, so that no rule about its form can let it pass.
-  const MARKER = 'org_example_marker';
-  it.each<{ code?: string; type?: string }>([
-    {},
-    { code: 'invalid_prompt' },
-    { code: 'context_length_exceeded', type: 'invalid_request_error' },
-    { type: 'request_too_large' },
-    { code: 'model_not_found' },
-    { code: 'rate_limit_exceeded' },
-    { type: 'rate_limit_error' },
-  ])('passes on only the standard names %j of a failure, and nothing else the seller wrote', (standard) => {
-    for (const other of [MARKER, { [MARKER]: MARKER, toString: null }, [MARKER]]) {
-      const error = { code: other, type: other, message: MARKER, param: other, [MARKER]: other, ...standard };
-      for (const from of ['openai-responses', 'openai-chat-completions', 'anthropic-messages'] as const) {
-        for (const to of ['openai-chat-completions', 'anthropic-messages'] as const) {
-          if (from === to) continue;
-          for (const body of [
-            { error, message: MARKER, [MARKER]: MARKER },
-            { type: 'error', error, request_id: MARKER },
-            ...(from === 'openai-responses' ? [{ ...error, id: MARKER, status: 'failed', error: null, output: OUTPUT, metadata: { [MARKER]: MARKER } }] : []),
-          ]) {
-            const { response: result } = translate(from, to, body);
-            expect([result.statusCode, jsonOf(result)]).toEqual([424, to === 'anthropic-messages'
-              ? { type: 'error', error: { type: 'api_error', message: SELLER_FAILED } }
-              : { error: { type: 'api_error', ...standard, message: SELLER_FAILED } }]);
-            expect(JSON.stringify(jsonOf(result))).not.toContain(MARKER);
-            // The OpenAI SDK's error text holds the message, Anthropic's the whole body.
-            expect(`${result.statusCode} ${to === 'anthropic-messages' ? JSON.stringify(jsonOf(result)) : SELLER_FAILED}`).not.toMatch(PI_RETRIES);
-          }
+  it('passes on no code, type, param or text of the seller\'s', () => {
+    const MARKER = 'org_example_marker';
+    for (const written of [MARKER, 'invalid_prompt', 'rate_limit_exceeded', { [MARKER]: MARKER, toString: null }, [MARKER]]) {
+      const error = { code: written, type: written, message: MARKER, param: written, [MARKER]: written };
+      for (const { from, to } of TRANSLATED_PAIRS) {
+        for (const body of [
+          { error, message: MARKER, [MARKER]: MARKER },
+          { type: 'error', error, request_id: MARKER },
+          ...(from === 'openai-responses' ? [{ ...error, id: MARKER, status: 'failed', error: null, output: OUTPUT, metadata: { [MARKER]: MARKER } }] : []),
+        ]) {
+          const { response: result } = translate(from, to, body);
+          expect([result.statusCode, jsonOf(result)]).toEqual([424, to === 'anthropic-messages'
+            ? { type: 'error', error: { type: 'api_error', message: SELLER_FAILED } }
+            : { error: { type: 'api_error', message: SELLER_FAILED } }]);
+          // The OpenAI SDK's error text holds the message, Anthropic's the whole body.
+          expect(`${result.statusCode} ${to === 'anthropic-messages' ? JSON.stringify(jsonOf(result)) : SELLER_FAILED}`).not.toMatch(PI_RETRIES);
         }
       }
     }
@@ -218,9 +205,9 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
     { type: 'error', code: 'rate_limit_exceeded', message: 'Slow down.', param: null, sequence_number: 0 },
     { code: 'rate_limit_exceeded', message: 'Slow down.' },
     { error: 'rate_limit_exceeded', message: 'Slow down.' },
-  ])('reads the code of the flat error %j', (body) => {
+  ])('answers the flat error %j as an error', (body) => {
     const { response: result } = translate('openai-responses', 'openai-chat-completions', body);
-    expect([result.statusCode, jsonOf(result)]).toEqual([424, { error: { type: 'api_error', code: 'rate_limit_exceeded', message: SELLER_FAILED } }]);
+    expect([result.statusCode, jsonOf(result)]).toEqual([424, { error: { type: 'api_error', message: SELLER_FAILED } }]);
   });
 
   it('leaves an answer that also has a top-level code and message as it was', () => {

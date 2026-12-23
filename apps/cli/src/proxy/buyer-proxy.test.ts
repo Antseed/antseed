@@ -8282,7 +8282,7 @@ test('a buffered Responses reply that failed asks one more seller when it was em
   for (const code of ['server_error', 'rate_limit_exceeded', 'model_not_found', 'invalid_prompt']) {
     const refused = await ask(code, 3)
     assert.equal(refused.status, 424, code)
-    assert.equal(JSON.parse(refused.body).error.code, code === 'server_error' ? undefined : code)
+    assert.equal(JSON.parse(refused.body).error.code, undefined, code)
     assert.equal(refused.attempts, 2, code)
     assert.deepEqual(refused.failures, [0, 0, 0], code)
     assert.equal(refused.cooling, false, code)

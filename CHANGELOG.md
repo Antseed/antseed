@@ -9,7 +9,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - Gateway console sign-up: a sign-up started from an invite link can only finish with that invite. Once the link is used, replaced or cancelled, a sign-up already under way from it is refused and adds no sign-in method. Single sign-on uses up its sign-up ticket in the same step that activates the member. A member an admin enabled before upgrading to CLI 0.1.287 now counts as joined (a new migration), so they can be enabled again instead of being treated as an invitee.
-- API adapter and buyer proxy: when a translated, non-streamed reply says it failed (a Responses `failed` or `cancelled` status, or a 200 whose body is an error with a message, code or type), the client now gets an error (424, which clients do not repeat by themselves) instead of an empty or partial successful answer. The error has a fixed message and at most a standard code and type, never the seller's own text.
+- API adapter and buyer proxy: when a translated, non-streamed reply says it failed (a Responses `failed` or `cancelled` status, or a 200 whose body is an error with a message, code or type), the client now gets an error (424, which clients do not repeat by themselves) instead of an empty or partial successful answer. The error is always the same and holds nothing the seller wrote.
 
 ## 2026-12-23 — CLI 0.1.287, Node 0.2.209, Desktop 0.2.118
 

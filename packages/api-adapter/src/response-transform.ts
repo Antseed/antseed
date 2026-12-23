@@ -98,9 +98,8 @@ export function transformResponseWithOutcome(
   const noAnswer = response.statusCode < 300
     ? canonicalEndedWithoutAnswer(canonical)
     : undefined;
-  const failure = noAnswer !== undefined ? failedAnswerError(parsed, options.from) : null;
-  if (failure) {
-    return { response: transformErrorResponse({ ...response, statusCode: 424 }, failure, options), noAnswer };
+  if (noAnswer !== undefined && saysItFailed(parsed, options.from)) {
+    return { response: transformErrorResponse({ ...response, statusCode: 424 }, FAILED_ANSWER_ERROR, options), noAnswer };
   }
 
   const body = render(canonical);
@@ -120,35 +119,20 @@ export function transformResponseWithOutcome(
   };
 }
 
-/** The error codes and types a client is told: any other could hold the seller's key or name its account. */
-const STANDARD_ERRORS = new Set<unknown>([
-  'invalid_request_error', 'request_too_large', 'context_length_exceeded', 'model_not_found', 'rate_limit_exceeded', 'rate_limit_error',
-  // The codes of a failed Responses answer that are about its prompt or images.
-  'invalid_prompt', 'bio_policy', 'misalignment_policy_violation', 'invalid_image', 'invalid_image_format',
-  'invalid_base64_image', 'invalid_image_url', 'image_too_large', 'image_too_small', 'image_parse_error',
-  'image_content_policy_violation', 'invalid_image_mode', 'image_file_too_large', 'unsupported_image_media_type',
-  'empty_image_file', 'failed_to_download_image', 'image_file_not_found',
-]);
-
 /**
- * The error of a body that says it failed, or null. Nothing in it is the seller's own text.
- * Its status is always 424, "a seller's 2xx failed": the seller may charge for each 2xx, and clients send a
- * 5xx, 408, 409 or 429 again by themselves. Some also do so on words such as "rate limit".
+ * What a client is told, with status 424, when a seller's 2xx says it failed. Nothing of the seller's is in it:
+ * that could hold its key or name its account. Clients repeat a 5xx, 408, 409 or 429 by themselves, some also on
+ * words such as "rate limit", and the seller may charge for each 2xx.
  */
-function failedAnswerError(parsed: Record<string, unknown>, from: ServiceApiProtocol): { error: Record<string, unknown> } | null {
-  const failed = from === 'openai-responses' && (parsed.status === 'failed' || parsed.status === 'cancelled');
+const FAILED_ANSWER_ERROR = { error: { type: 'api_error', message: 'The seller could not complete this request' } };
+
+function saysItFailed(parsed: Record<string, unknown>, from: ServiceApiProtocol): boolean {
+  if (from === 'openai-responses' && (parsed.status === 'failed' || parsed.status === 'cancelled')) return true;
   // A bare `{"code":...,"message":...}` sent in place of an answer.
   const flat = isNonEmptyString(parsed.code) && isNonEmptyString(parsed.message)
     && !['choices', 'output', 'content'].some((field) => field in parsed);
-  const { code, type, message } = frameErrorOf(parsed, null) ?? (failed || flat ? parsed : {});
-  if (!failed && ![code, type, message].some(isNonEmptyString)) return null;
-  return {
-    error: {
-      message: 'The seller could not complete this request',
-      type: STANDARD_ERRORS.has(type) ? type : undefined,
-      code: STANDARD_ERRORS.has(code) ? code : undefined,
-    },
-  };
+  const { code, type, message } = frameErrorOf(parsed, null) ?? (flat ? parsed : {});
+  return [code, type, message].some(isNonEmptyString);
 }
 
 function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {
