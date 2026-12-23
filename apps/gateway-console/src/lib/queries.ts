@@ -167,7 +167,8 @@ export function useWallet(workspaceId: string, enabled = true) {
     queryFn: () => api.wallet.get(workspaceId),
     enabled,
     // While a payment is moving into the credits, check again until it lands, so nobody has to reload.
-    refetchInterval: (query) => (query.state.data && isDepositPending(query.state.data) ? 5_000 : false),
+    // Also for a wallet that refuses automatic deposits: the user adds that USDC, and more can arrive.
+    refetchInterval: (query) => (query.state.data && isDepositPending({ ...query.state.data, deposit: undefined }) ? 5_000 : false),
   })
 }
 
