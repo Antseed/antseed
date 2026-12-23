@@ -3,12 +3,12 @@ title: Privacy Policy
 description: Antseed Privacy Policy
 slug: /privacy-policy
 last_update:
-  date: 2026-11-16
+  date: 2026-12-23
 ---
 
 # Antseed - Privacy Policy
 
-**Last Updated: November 16, 2026**
+**Last Updated: December 23, 2026**
 
 ## We don't store your data
 
@@ -24,6 +24,7 @@ There is no Antseed account to create. No Antseed server holds your prompts, cha
 ## The only data we collect
 
 - **Website analytics.** When you visit antseed.com or download the app, Google Analytics records pages viewed, clicks and downloads, using cookies. Google uses your IP address to estimate your location; our own download records don't include it. You can opt out with the [Google Analytics Opt-out Browser Add-on](https://tools.google.com/dlpage/gaoptout).
+- **Ad links.** Links in our ads carry a code that names the ad, not you, and when our setup guide is opened with that code we count it, storing only the code, the time and the kind of app that opened it.
 - **Product telemetry, only if you turn it on.** It is off by default. If you turn it on, the app sends usage and reliability counts (for example, whether requests succeed and how fast they are), never your prompts or responses. Turn it off anytime in the desktop app under Preferences → Privacy, in the gateway console under Settings → Privacy, or with `antseed telemetry disable`. [Full details](https://github.com/Antseed/antseed/blob/main/docs/telemetry.md).
 
 We don't sell personal information.
