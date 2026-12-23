@@ -5014,6 +5014,45 @@ test('a Responses request to a chat seller returns reasoning only to the model t
   assert.deepEqual(reasoningOf(await bodySentToPeer(peer, 'model-b', REASONING_TURN)), [])
 })
 
+test('a translated request asks for structured output only when the routed service announces it', async () => {
+  const schema = { type: 'object', properties: {}, required: [], additionalProperties: false }
+  const answer = { name: 'answer', schema, strict: true }
+  const run = { name: 'run', parameters: schema, strict: true }
+  const responsesRequest = JSON.stringify({ model: 'model-a', input: 'Answer in JSON.', text: { format: { type: 'json_schema', ...answer } }, tools: [{ type: 'function', ...run }] })
+  const chatRequest = JSON.stringify({
+    model: 'model-a', messages: [{ role: 'user', content: 'Answer in JSON.' }],
+    response_format: { type: 'json_schema', json_schema: answer }, tools: [{ type: 'function', function: run }],
+  })
+  const failing: Partial<PeerInfo> = { providerServiceHealth: { openai: { services: { 'model-a': { status: 'failing', checkedAt: Date.now(), reason: 'upstream_error' } } } } }
+
+  // The last one: another service of the same seller says nothing about this one.
+  const unannounced: Array<Record<string, { structuredOutput?: boolean }>> = [{ 'model-a': { structuredOutput: false } }, { 'model-a': {} }, {}, { 'model-b': { structuredOutput: true } }]
+
+  for (const [protocol, path, request] of [
+    ['openai-chat-completions', '/v1/responses', responsesRequest],
+    ['openai-responses', '/v1/chat/completions', chatRequest],
+    ['anthropic-messages', '/v1/responses', responsesRequest],
+  ] as const) {
+    /** Whether the seller gets the output format and the strict tool. */
+    const asks = async (services: Record<string, { structuredOutput?: boolean }>, health: Partial<PeerInfo> = {}) => {
+      const body = JSON.parse(await bytesSentToPeer({
+        ...makePeer('a', ['openai']), ...health,
+        providerServiceApiProtocols: { openai: { services: { 'model-a': [protocol], 'model-b': [protocol] } } },
+        providerServiceCapabilities: { openai: { services } },
+      }, request, path))
+      assert.equal(body.tools.length, 1)
+      return [Boolean(body.response_format ?? body.text?.format ?? body.output_config?.format), (body.tools[0].function ?? body.tools[0]).strict === true]
+    }
+
+    assert.deepEqual(await asks({ 'model-a': { structuredOutput: true } }), [true, true], protocol)
+    // A pinned service that is failing its health check still announces it.
+    assert.deepEqual(await asks({ 'model-a': { structuredOutput: true } }, failing), [true, true], protocol)
+    for (const services of unannounced) {
+      assert.deepEqual(await asks(services), [false, false], `${protocol} ${JSON.stringify(services)}`)
+    }
+  }
+})
+
 test('a chat model\'s reasoning reaches a Responses client only when it asks for reasoning state', async () => {
   const peer = makePeer('a', ['openai'])
   peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }

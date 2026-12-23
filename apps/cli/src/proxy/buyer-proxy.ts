@@ -6363,6 +6363,7 @@ export class BuyerProxy {
         to: strategy.to,
         streamRequested: clientWantsStreaming,
         chatCacheControl: strategy.chatCacheControl,
+        structuredOutput: findExactAdvertisedServiceOffer(selectedPeer, selectedRoutePlan.provider, latencyServiceId ?? '', true)?.capabilities?.structuredOutput,
         // A text-only seller would reject a tool image now and on every later turn. A cached list can be malformed.
         toolResultImages: Array.isArray(selectedRoutePlan.inputs) && selectedRoutePlan.inputs.includes('image'),
       })

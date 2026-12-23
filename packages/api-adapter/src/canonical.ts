@@ -28,6 +28,8 @@ export interface CanonicalFunctionTool {
   name: string;
   description?: string;
   parameters: Record<string, unknown>;
+  /** Set when the client asked for it, or when a Responses tool omitted `strict` with a schema strict mode accepts. */
+  strict?: true;
 }
 
 export type CanonicalToolChoice =
@@ -168,6 +170,10 @@ export interface CanonicalLlmRequest {
   stop?: string | string[];
   tools?: CanonicalFunctionTool[];
   toolChoice?: CanonicalToolChoice;
+  /** Set only to turn parallel calls off: on is the default of every protocol. */
+  parallelToolCalls?: false;
+  /** A JSON output format, in the shape of a Chat Completions `response_format`. */
+  responseFormat?: Record<string, unknown>;
   metadata?: Record<string, unknown>;
   user?: string;
   promptCacheKey?: string;
@@ -178,10 +184,75 @@ function assignToolsAndToolChoice(
   body: Record<string, unknown>,
   tools: unknown[] | undefined,
   toolChoice: unknown,
+  parallelToolCalls?: false,
 ): void {
   if (!tools || tools.length === 0) return;
   body.tools = tools;
   if (toolChoice !== undefined) body.tool_choice = toolChoice;
+  if (parallelToolCalls === false) body.parallel_tool_calls = false;
+}
+
+/** A client's JSON output format as `CanonicalLlmRequest.responseFormat`. Only Chat Completions wraps the schema's fields in `json_schema`. */
+function jsonOutputFormat(format: unknown): Record<string, unknown> | undefined {
+  const { type, ...fields } = (format ?? {}) as Record<string, unknown>;
+  if (type === 'json_object') return { type };
+  const named = (fields.json_schema ?? fields) as Record<string, unknown>;
+  // Chat Completions allows a format without its schema, Responses does not.
+  return type === 'json_schema' && named.schema ? { type, json_schema: named } : undefined;
+}
+
+const STRICT_KEYWORDS = new Set(['type', 'title', 'description', 'enum', 'anyOf', 'items', 'properties', 'required', 'additionalProperties']);
+const STRICT_TYPES = new Set<unknown>(['string', 'number', 'integer', 'boolean', 'null', 'array', 'object']);
+
+/**
+ * Number of union nodes (`anyOf` or array-valued `type`) in a schema that both OpenAI's strict mode and
+ * Messages enforce (every object closed, every property required, and only keywords both take), or `null`
+ * when the schema does not fit. Kept simple on purpose: a schema it turns down is not enforced, one it
+ * wrongly let through would get the whole request refused.
+ */
+function strictSchemaUnions(schema: unknown): number | null {
+  let unions = 0;
+  const fits = (node: unknown, depth: number): boolean => {
+    if (!node || typeof node !== 'object' || depth > 10 || !Object.keys(node).every((keyword) => STRICT_KEYWORDS.has(keyword))) return false;
+    const { type, title: _title, description: _description, anyOf, ...rest } = node as Record<string, unknown>;
+    // Messages takes only annotations beside `anyOf`.
+    if (anyOf !== undefined) {
+      unions += 1;
+      return type === undefined && Object.keys(rest).length === 0 && Array.isArray(anyOf) && anyOf.length > 0 && anyOf.every((option) => fits(option, depth + 1));
+    }
+    const types = [type].flat();
+    if (types.length === 0 || !types.every((name) => STRICT_TYPES.has(name))) return false;
+    if (Array.isArray(type)) unions += 1;
+    // Anthropic asks for `anyOf` in place of a list of types beside `enum`.
+    if (rest.enum !== undefined && !(Array.isArray(rest.enum) && !Array.isArray(type) && rest.enum.every((value) => value === null || typeof value !== 'object'))) return false;
+    if (types.includes('array') && !fits(rest.items, depth + 1)) return false;
+    if (!types.includes('object')) return true;
+    const { properties, required } = rest;
+    if (!properties || typeof properties !== 'object' || Array.isArray(properties) || !Array.isArray(required)) return false;
+    return rest.additionalProperties === false && required.length === Object.keys(properties).length
+      && Object.entries(properties).every(([name, property]) => required.includes(name) && fits(property, depth + 1));
+  };
+  if ((schema as Record<string, unknown> | undefined)?.type !== 'object') return null;
+  // Use a conservative proxy for OpenAI's enum limits: cap the entire serialized schema at 15,000 characters
+  // and 1,000 comma-separated segments. Property separators and commas inside strings count too; this is not an enum count.
+  const json = JSON.stringify(schema);
+  if (typeof json !== 'string' || json.length > 15_000 || json.split(',').length > 1000 || !fits(schema, 1)) return null;
+  return unions;
+}
+
+function fitsStrict(schema: unknown): boolean {
+  return strictSchemaUnions(schema) !== null;
+}
+
+/** Drops JSON mode (`json_object`) when no rendered message mentions JSON, which OpenAI requires. */
+function openAIResponseFormatForInput(
+  format: CanonicalLlmRequest['responseFormat'],
+  renderedInput: unknown[],
+): CanonicalLlmRequest['responseFormat'] {
+  if (!format || (!format.json_schema && !/json/i.test(JSON.stringify(renderedInput)))) {
+    return undefined;
+  }
+  return format;
 }
 
 export type CanonicalOutputItem =
@@ -210,10 +281,10 @@ function chatFunctionCallId(id: string): string {
   return id.startsWith('fc_') ? id.slice(3) : id;
 }
 
-function toolParameters(parameters: unknown): Record<string, unknown> {
+function toolParameters(parameters: unknown, strict: unknown): Record<string, unknown> {
   return parameters && typeof parameters === 'object' && !Array.isArray(parameters)
     ? parameters as Record<string, unknown>
-    : { type: 'object', properties: {} };
+    : { type: 'object', properties: {}, ...(strict === true && { required: [], additionalProperties: false }) };
 }
 
 /** The request with only the text of its tool results. */
@@ -347,7 +418,9 @@ export function renderCanonicalRequestToOpenAIChatBody(
     markToolsCacheControl(tools, breakpoints.toolIndices, breakpoints.toolTtls);
   }
   const toolChoice = renderCanonicalToolChoiceToOpenAIChat(request.toolChoice);
-  assignToolsAndToolChoice(body, tools, toolChoice);
+  assignToolsAndToolChoice(body, tools, toolChoice, request.parallelToolCalls);
+  const responseFormat = openAIResponseFormatForInput(request.responseFormat, messages);
+  if (responseFormat) body.response_format = responseFormat;
   if (request.metadata) body.metadata = request.metadata;
   if (request.user) body.user = request.user;
   // Routes the request to the cache that holds this conversation's prefix.
@@ -417,7 +490,9 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
   if (request.stop !== undefined) body.stop = request.stop;
   const tools = renderCanonicalToolsToOpenAIResponses(request.tools);
   const toolChoice = renderCanonicalToolChoiceToOpenAIResponses(request.toolChoice);
-  assignToolsAndToolChoice(body, tools, toolChoice);
+  assignToolsAndToolChoice(body, tools, toolChoice, request.parallelToolCalls);
+  const responseFormat = openAIResponseFormatForInput(request.responseFormat, input);
+  if (responseFormat) body.text = { format: { type: responseFormat.type, ...(responseFormat.json_schema as object | undefined) } };
   if (options.includeMetadata !== false && request.metadata) body.metadata = request.metadata;
   if (options.includeUser !== false && request.user) body.user = request.user;
   if (request.promptCacheKey) body.prompt_cache_key = request.promptCacheKey;
@@ -700,14 +775,33 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
     ? request.maxOutputTokens
     : DEFAULT_ANTHROPIC_MAX_TOKENS;
   if (request.reasoningEffort !== undefined) Object.assign(body, anthropicReasoningEffortFields(request.reasoningEffort));
+  const format = request.responseFormat?.json_schema as Record<string, unknown> | undefined;
+  // Messages always enforces its format, which a client that says `strict: false` did not ask for.
+  const schema = format?.strict === false ? undefined : format?.schema;
+  const outputUnions = strictSchemaUnions(schema);
+  const strictToolIndices = new Set<number>();
+  let totalUnions = outputUnions ?? 0;
+  for (const [index, tool] of (request.tools ?? []).entries()) {
+    if (!tool.strict) continue;
+    const toolUnions = strictSchemaUnions(tool.parameters);
+    if (toolUnions === null) continue;
+    strictToolIndices.add(index);
+    totalUnions += toolUnions;
+  }
+  // Messages refuses a request with more than 20 strict tools (its output format is not one), or 16 unions in all its strict schemas.
+  const enforce = strictToolIndices.size <= 20 && totalUnions <= 16;
+  // It has no JSON mode without a schema, and takes no output format after a prefilled answer.
+  if (enforce && outputUnions !== null && messages.at(-1)?.role !== 'assistant') {
+    body.output_config = { ...(body.output_config as object | undefined), format: { type: 'json_schema', schema } };
+  }
   if (typeof request.temperature === 'number') body.temperature = request.temperature;
   if (typeof request.topP === 'number') body.top_p = request.topP;
   if (request.stop !== undefined) body.stop_sequences = Array.isArray(request.stop) ? request.stop : [request.stop];
-  const tools = renderCanonicalToolsToAnthropic(request.tools);
+  const tools = renderCanonicalToolsToAnthropic(request.tools, enforce ? strictToolIndices : undefined);
   if (breakpoints.tools) {
     markLastToolCacheControl(tools, lastMarkerTtl(breakpoints.toolIndices, breakpoints.toolTtls));
   }
-  const toolChoice = renderCanonicalToolChoiceToAnthropic(request.toolChoice);
+  const toolChoice = renderCanonicalToolChoiceToAnthropic(request.toolChoice, request.parallelToolCalls);
   assignToolsAndToolChoice(body, tools, toolChoice);
   if (request.metadata || request.user) {
     body.metadata = {
@@ -777,6 +871,10 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
   if (Array.isArray(body.stop_sequences)) request.stop = body.stop_sequences as string[];
   const toolChoice = normalizeAnthropicToolChoice(body.tool_choice);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
+  if ((body.tool_choice as Record<string, unknown> | null | undefined)?.disable_parallel_tool_use === true) request.parallelToolCalls = false;
+  const schema = (body.output_config as { format?: { schema?: Record<string, unknown> } | null } | null | undefined)?.format?.schema;
+  // OpenAI requires a name and an object at the root.
+  if (schema?.type === 'object') request.responseFormat = { type: 'json_schema', json_schema: { name: 'response', schema, strict: fitsStrict(schema) } };
   if (body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)) {
     const metadata = body.metadata as Record<string, unknown>;
     request.metadata = metadata;
@@ -853,6 +951,9 @@ export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): C
   if (Array.isArray(body.tools)) request.tools = normalizeChatTools(body.tools);
   const toolChoice = normalizeChatToolChoice(body.tool_choice);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
+  if (body.parallel_tool_calls === false) request.parallelToolCalls = false;
+  const format = jsonOutputFormat(body.response_format);
+  if (format) request.responseFormat = format;
   if (body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)) {
     request.metadata = body.metadata as Record<string, unknown>;
   }
@@ -951,6 +1052,9 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
   if (Array.isArray(body.tools)) request.tools = normalizeResponsesTools(body.tools);
   const toolChoice = normalizeResponsesToolChoice(body.tool_choice);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
+  if (body.parallel_tool_calls === false) request.parallelToolCalls = false;
+  const format = jsonOutputFormat((body.text as Record<string, unknown> | null | undefined)?.format);
+  if (format) request.responseFormat = format;
   if (body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)) {
     request.metadata = body.metadata as Record<string, unknown>;
   }
@@ -1683,9 +1787,10 @@ function normalizeAnthropicTools(
     if (typeof tool.name !== 'string' || tool.name.length === 0) continue;
     const entry: CanonicalFunctionTool = {
       name: tool.name,
-      parameters: toolParameters(tool.input_schema),
+      parameters: toolParameters(tool.input_schema, tool.strict),
     };
     if (typeof tool.description === 'string' && tool.description.length > 0) entry.description = tool.description;
+    if (tool.strict === true && fitsStrict(entry.parameters)) entry.strict = true;
     out.push(entry);
     const marker = anthropicCacheControlOf(tool);
     if (!marker) continue;
@@ -1700,17 +1805,30 @@ function normalizeAnthropicTools(
   };
 }
 
+function normalizeOpenAIFunctionTool(
+  fn: Record<string, unknown>,
+  strictByDefault = false,
+): CanonicalFunctionTool | undefined {
+  if (typeof fn.name !== 'string' || fn.name.length === 0) return undefined;
+  const parameters = toolParameters(fn.parameters, fn.strict);
+  const entry: CanonicalFunctionTool = { name: fn.name, parameters };
+  if (typeof fn.description === 'string' && fn.description.length > 0) entry.description = fn.description;
+  // Responses defaults `strict` to on when omitted; keep implicit strictness only for schemas strict mode accepts,
+  // so an open schema that relies on non-strict fallback is not rejected by Chat Completions.
+  if (fn.strict === true || (strictByDefault && (fn.strict === undefined || fn.strict === null) && fitsStrict(parameters))) {
+    entry.strict = true;
+  }
+  return entry;
+}
+
 function normalizeChatTools(tools: unknown[]): CanonicalFunctionTool[] | undefined {
   const out: CanonicalFunctionTool[] = [];
   for (const raw of tools) {
     if (!raw || typeof raw !== 'object') continue;
     const tool = raw as Record<string, unknown>;
     if (tool.type !== 'function' || !tool.function || typeof tool.function !== 'object') continue;
-    const fn = tool.function as Record<string, unknown>;
-    if (typeof fn.name !== 'string' || fn.name.length === 0) continue;
-    const entry: CanonicalFunctionTool = { name: fn.name, parameters: toolParameters(fn.parameters) };
-    if (typeof fn.description === 'string' && fn.description.length > 0) entry.description = fn.description;
-    out.push(entry);
+    const entry = normalizeOpenAIFunctionTool(tool.function as Record<string, unknown>);
+    if (entry) out.push(entry);
   }
   return out.length > 0 ? out : undefined;
 }
@@ -1720,22 +1838,23 @@ function normalizeResponsesTools(tools: unknown[]): CanonicalFunctionTool[] | un
   for (const raw of tools) {
     if (!raw || typeof raw !== 'object') continue;
     const tool = raw as Record<string, unknown>;
-    if (tool.type !== 'function' || typeof tool.name !== 'string' || tool.name.length === 0) continue;
-    const entry: CanonicalFunctionTool = { name: tool.name, parameters: toolParameters(tool.parameters) };
-    if (typeof tool.description === 'string' && tool.description.length > 0) entry.description = tool.description;
-    out.push(entry);
+    if (tool.type !== 'function') continue;
+    const entry = normalizeOpenAIFunctionTool(tool, true);
+    if (entry) out.push(entry);
   }
   return out.length > 0 ? out : undefined;
 }
 
 function renderCanonicalToolsToAnthropic(
   tools: CanonicalFunctionTool[] | undefined,
+  strictToolIndices?: ReadonlySet<number>,
 ): Array<Record<string, unknown>> | undefined {
   if (!tools || tools.length === 0) return undefined;
-  return tools.map((tool) => ({
+  return tools.map((tool, index) => ({
     name: tool.name,
     ...(tool.description ? { description: tool.description } : {}),
     input_schema: tool.parameters,
+    ...(strictToolIndices?.has(index) ? { strict: true } : {}),
   }));
 }
 
@@ -1747,6 +1866,7 @@ function renderCanonicalToolsToOpenAIChat(tools: CanonicalFunctionTool[] | undef
       name: tool.name,
       ...(tool.description ? { description: tool.description } : {}),
       parameters: tool.parameters,
+      ...(tool.strict ? { strict: true } : {}),
     },
   }));
 }
@@ -1758,6 +1878,8 @@ function renderCanonicalToolsToOpenAIResponses(tools: CanonicalFunctionTool[] | 
     name: tool.name,
     ...(tool.description ? { description: tool.description } : {}),
     parameters: tool.parameters,
+    // Always said: left out, Responses tries strict mode by itself.
+    strict: tool.strict === true,
   }));
 }
 
@@ -1804,10 +1926,13 @@ function normalizeResponsesToolChoice(toolChoice: unknown): CanonicalToolChoice 
   return undefined;
 }
 
-function renderCanonicalToolChoiceToAnthropic(toolChoice: CanonicalToolChoice | undefined): unknown {
-  if (toolChoice === 'required') return { type: 'any' };
-  if (toolChoice === 'auto' || toolChoice === 'none') return { type: toolChoice };
-  if (toolChoice?.type === 'function') return { type: 'tool', name: toolChoice.name };
+function renderCanonicalToolChoiceToAnthropic(toolChoice: CanonicalToolChoice | undefined, parallelToolCalls?: false): unknown {
+  if (toolChoice === 'none') return { type: 'none' };
+  // Messages turns parallel calls off inside `tool_choice`, so the default choice is then written out.
+  const oneCall = parallelToolCalls === false ? { disable_parallel_tool_use: true } : undefined;
+  if (toolChoice === 'required') return { type: 'any', ...oneCall };
+  if (toolChoice === 'auto' || (toolChoice === undefined && oneCall)) return { type: 'auto', ...oneCall };
+  if (toolChoice?.type === 'function') return { type: 'tool', name: toolChoice.name, ...oneCall };
   return undefined;
 }
 
