@@ -501,10 +501,10 @@ export class GatewayServer {
     let body = payment ? payment.body : await readBody(req)
     if (!body) return sendBodyTooLarge(res)
     const contentType = req.headers['content-type']
-    let parsed = parseJsonBody(body, contentType)
+    let parsed = payment ? null : parseJsonBody(body, contentType)
     // What the buyer routes by (`service ?? model`), so the allow list and
     // the request log see the model that is actually bought.
-    let model = effectiveRequestModel(parsed, body, contentType)
+    let model = payment ? payment.model : effectiveRequestModel(parsed, body, contentType)
 
     // `model: "@preset/<slug>"` runs the workspace's (or org's) preset.
     const slug = presetSlug(model)
