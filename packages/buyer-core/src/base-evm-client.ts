@@ -615,8 +615,11 @@ export abstract class BaseEvmClient {
       const estimated = await connected.estimateGas(populated);
       populated.gasLimit = bufferedGasLimit(estimated);
       if (populated.maxFeePerGas == null && populated.gasPrice == null) Object.assign(populated, await this._feeFields());
-      beforeSend?.();
-      return connected.sendTransaction(populated);
+      if (!beforeSend) return connected.sendTransaction(populated);
+      // The signer reads what is still missing itself (the fees, when they could not be read above): before the check, not after it.
+      const complete = await connected.populateTransaction(populated);
+      beforeSend();
+      return connected.sendTransaction(complete);
     }, owner);
   }
 

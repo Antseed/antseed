@@ -11,7 +11,7 @@ import type { Identity } from '../src/p2p/identity.js';
 import type { SpendingAuthPayload } from '../src/types/protocol.js';
 import { bytesToHex } from '../src/utils/hex.js';
 import { toPeerId } from '../src/types/peer.js';
-import { AbiCoder, AbstractSigner, keccak256, Wallet, type TransactionReceipt, type TransactionResponse } from 'ethers';
+import { AbiCoder, id, keccak256, Transaction, Wallet, type JsonRpcProvider, type TransactionReceipt } from 'ethers';
 import { AntseedNode } from '../src/node.js';
 import { appendWorkerTail } from '@antseed/protocol/worker-attribution';
 import { signSpendingAuth, signReserveAuth, makeChannelsDomain, computeMetadataHash, encodeMetadata, ZERO_METADATA, ZERO_METADATA_HASH } from '../src/payments/evm/signatures.js';
@@ -308,45 +308,77 @@ describe('SellerPaymentManager', () => {
     expect(store.getChannel(channelId)?.status).toBe(CHANNEL_STATUS.ACTIVE);
   });
 
-  it.each(['session', 'one-off'])('sends no reserve whose gas estimate returns after the stop began, while a stream keeps the seller running (%s)', async (kind) => {
+  it.each([
+    ['session', 'the gas estimate'],
+    ['one-off', 'the gas estimate'],
+    ['session', "the wallet's own fee read, after ours failed"],
+    ['one-off', "the wallet's own fee read, after ours failed"],
+  ])('sends no %s reserve that still waits for %s when the stop begins, while a stream keeps the seller running', async (kind, waitsFor) => {
     const failures: ReserveFailure[] = [];
     (manager as any)._config.onReserveFailed = (failure: ReserveFailure) => failures.push(failure);
     const client = manager.channelsClient;
     vi.mocked(client.reserve).mockRestore();
     vi.mocked(client.close).mockRestore();
-    vi.spyOn(client.provider, 'getTransactionCount').mockResolvedValue(7);
-    vi.spyOn(client.provider, 'getBlock').mockRejectedValue(new Error('no RPC in this test'));
+
+    // The real wallet and chain client; only the RPC is a stub.
+    const block = {
+      number: '0x1', hash: '0x' + '11'.repeat(32), parentHash: '0x' + '22'.repeat(32), timestamp: '0x1', nonce: '0x0000000000000000', difficulty: '0x0',
+      gasLimit: '0x1c9c380', gasUsed: '0x0', miner: '0x' + '00'.repeat(20), extraData: '0x', baseFeePerGas: '0x4c4b40', transactions: [],
+    };
+    const sent: Transaction[] = [];
+    let release: (() => void) | undefined;
+    const held = () => new Promise<void>((resolve) => { release = resolve; });
+    let blockReads = 0;
+    vi.spyOn(client.provider as JsonRpcProvider, 'send').mockImplementation(async (method, params) => {
+      switch (method) {
+        case 'eth_getTransactionCount': return '0x7';
+        case 'eth_estimateGas':
+          if (waitsFor === 'the gas estimate' && !release) await held();
+          return '0x5208';
+        case 'eth_getBlockByNumber':
+          blockReads += 1;
+          if (waitsFor !== 'the gas estimate' && blockReads === 1) {
+            // Longer than ethers keeps an answer, so the wallet reads again.
+            await new Promise((resolve) => setTimeout(resolve, 300));
+            throw new Error('RPC unavailable');
+          }
+          if (waitsFor !== 'the gas estimate' && blockReads === 2) await held();
+          return block;
+        case 'eth_gasPrice': case 'eth_maxPriorityFeePerGas': return '0xf4240';
+        case 'eth_feeHistory': return { reward: [] };
+        case 'eth_blockNumber': return '0x1';
+        case 'eth_sendRawTransaction': {
+          const tx = Transaction.from((params as string[])[0]!);
+          sent.push(tx);
+          return tx.hash;
+        }
+        default: throw new Error(`unexpected ${method}`);
+      }
+    });
     vi.spyOn(client.provider, 'getTransactionReceipt').mockImplementation(async (hash) => ({ hash, status: 1 }) as unknown as TransactionReceipt);
-    let estimated!: (gas: bigint) => void;
-    const estimateGas = vi.spyOn(AbstractSigner.prototype, 'estimateGas').mockImplementationOnce(() => new Promise((resolve) => { estimated = resolve; })).mockResolvedValue(21_000n);
-    const sendTransaction = vi.spyOn(AbstractSigner.prototype, 'sendTransaction').mockImplementation(async (tx) => ({ hash: '0x01', nonce: tx.nonce }) as unknown as TransactionResponse);
-    try {
-      const channelId = makeChannelId(80);
-      const auth = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true, salt: channelId, reserveMaxAmount: '800000' });
-      if (kind === 'one-off') manager.registerOneOffPlan(buyerIdentity.peerId, 'video-1', { openingReserveAmount: '800000', requiredCumulativeAmount: '0', requestCost: '800000' });
-      const outcome = manager.handleSpendingAuth(buyerIdentity.peerId, kind === 'one-off' ? { ...auth, oneOffRequestId: 'video-1' } : auth, mux);
-      await vi.waitFor(() => expect(estimateGas).toHaveBeenCalledOnce());
 
-      let finishStream!: (completed: boolean) => void;
-      const node = new AntseedNode({ role: 'seller' });
-      Object.assign(node, { _started: true, _sellerPaymentManager: manager, _sellerHandler: { drain: () => new Promise((resolve) => { finishStream = resolve; }), clearMetadataRefreshTimer() {} } });
-      const stopping = node.stop();
-      await vi.waitFor(() => expect(finishStream).toBeDefined());
-      estimated(21_000n);
+    const channelId = makeChannelId(80);
+    const auth = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true, salt: channelId, reserveMaxAmount: '800000' });
+    if (kind === 'one-off') manager.registerOneOffPlan(buyerIdentity.peerId, 'video-1', { openingReserveAmount: '800000', requiredCumulativeAmount: '0', requestCost: '800000' });
+    const outcome = manager.handleSpendingAuth(buyerIdentity.peerId, kind === 'one-off' ? { ...auth, oneOffRequestId: 'video-1' } : auth, mux);
+    await vi.waitFor(() => expect(release).toBeDefined());
 
-      expect(await outcome).toBe('rejected');
-      expect(sendTransaction).not.toHaveBeenCalled();
-      expect(store.getChannel(channelId)).toBeNull();
-      expect(failures).toEqual([]);
-      // The wallet is free for the close of another channel, on the nonce the reserve did not use.
-      await client.close(sellerIdentity.wallet, makeChannelId(81), 1n, '0x', '0x');
-      expect(sendTransaction.mock.calls.map(([tx]) => tx.nonce)).toEqual([7]);
-      finishStream(true);
-      await stopping;
-    } finally {
-      estimateGas.mockRestore();
-      sendTransaction.mockRestore();
-    }
+    let finishStream!: (completed: boolean) => void;
+    const node = new AntseedNode({ role: 'seller' });
+    Object.assign(node, { _started: true, _sellerPaymentManager: manager, _sellerHandler: { drain: () => new Promise((resolve) => { finishStream = resolve; }), clearMetadataRefreshTimer() {} } });
+    const stopping = node.stop();
+    await vi.waitFor(() => expect(finishStream).toBeDefined());
+    release!();
+
+    expect(await outcome).toBe('rejected');
+    expect(sent).toEqual([]);
+    expect(store.getChannel(channelId)).toBeNull();
+    expect(failures).toEqual([]);
+    // The wallet is free for the close of another channel, on the nonce the reserve did not use.
+    await client.close(sellerIdentity.wallet, makeChannelId(81), 1n, '0x', '0x');
+    expect(sent.map((tx) => [tx.nonce, tx.data.slice(0, 10)])).toEqual([[7, id('close(bytes32,uint128,bytes,bytes)').slice(0, 10)]]);
+    finishStream(true);
+    await stopping;
   });
 
   it('does not wait during drain for the receipt of a reserve that earned nothing', async () => {
