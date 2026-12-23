@@ -602,6 +602,19 @@ describe('BuyerPaymentManager', () => {
     expect(BigInt(payload.cumulativeAmount)).toBe(5_000n);
   });
 
+  it.each([
+    { name: 'reported counts', counts: { reportedInputTokens: 100n, reportedOutputTokens: 50n } },
+    { name: 'no counts', counts: {} },
+  ])('signPerRequestAuth counts a negative claim as nothing without a price: $name', async ({ counts }) => {
+    const sellerPeerId = fakePeerId('seller-no-price-negative-claim');
+    await manager.authorizeSpending(sellerPeerId, mux, 10_000n);
+    const stats = { inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, ...counts };
+    await manager.signPerRequestAuth(sellerPeerId, { ...stats, sellerClaimedCost: 5_000n });
+    const { payload } = await manager.signPerRequestAuth(sellerPeerId, { ...stats, sellerClaimedCost: -1_000n });
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(5_000n);
+    expect(BigInt(payload.cumulativeAmount)).toBe(5_000n);
+  });
+
   it('signPerRequestAuth trusts seller claimed cost of zero (no byte fallback)', async () => {
     const sellerPeerId = fakePeerId('seller-zero-claim');
     await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);

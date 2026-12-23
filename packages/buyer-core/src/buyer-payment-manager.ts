@@ -2236,8 +2236,9 @@ export class BuyerPaymentManager {
       hasPrice = estimate != null;
       estimatedInputTokens = estimate ? BigInt(estimate.inputTokens) : 0n;
       estimatedOutputTokens = estimate ? BigInt(estimate.outputTokens) : 0n;
-      // No price: the claim counts, as above.
-      buyerEstimatedRequestCost = estimate ? estimate.cost : responseStats.sellerClaimedCost ?? 0n;
+      // No price: a positive claim counts, as above.
+      const claimed = responseStats.sellerClaimedCost ?? 0n;
+      buyerEstimatedRequestCost = estimate ? estimate.cost : claimed > 0n ? claimed : 0n;
       debugLog(
         `[BuyerPayment] Byte-estimated tokens (no reported): in=${estimatedInputTokens} out=${estimatedOutputTokens} cost=${buyerEstimatedRequestCost}`,
       );
