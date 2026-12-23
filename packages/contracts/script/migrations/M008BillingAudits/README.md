@@ -86,6 +86,9 @@ The script checks these before it sends anything:
 
 After the run, slot 2 must hold the billing module; any other module there fails the script.
 
+A later swap of the auditor registry (`setAuditorRegistry`) moves every module in the same Safe batch: while
+KBF V2 and billing name different ones, the CLI refuses to run or submit.
+
 ## Re-runs
 
 A re-run resumes: a contract whose predicted address already has code is not deployed again. Re-run with
