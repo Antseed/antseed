@@ -1127,6 +1127,8 @@ export class SellerRequestHandler {
       // First generated token and in-stream failures of a streamed answer, for the performance this seller announces.
       const streamOutcome = new StreamOutcome();
       let responseForAuth: SerializedHttpResponse | null = null;
+      // What the buyer got of a stream, for the receipt of one that breaks off. A download hashes its bytes instead.
+      const streamedBytes: Uint8Array[] = [];
       let streamAuthStart = null as Pick<SerializedHttpResponse, 'statusCode' | 'headers'> | null;
       let responseUsage: import('./utils/response-usage.js').ResponseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
       let billingUsageReport: UnitBillingUsageReportV1 | null = null;
@@ -1202,6 +1204,7 @@ export class SellerRequestHandler {
               responseStartedAt = Date.now();
               statusCode = streamResponseStart.statusCode;
               streamAuthStart = { statusCode: streamResponseStart.statusCode, headers: { ...streamResponseStart.headers } };
+              if (!isDownload && streamResponseStart.body?.length) streamedBytes.push(streamResponseStart.body);
               mux.sendProxyResponse(streamResponseStart);
             },
             onResponseChunk: (chunk) => {
@@ -1218,6 +1221,7 @@ export class SellerRequestHandler {
                 return isDownload ? mux.drainDownload(request.requestId) : undefined;
               }
               if (chunk.data.byteLength > 0) streamTail = [...streamTail, ...chunk.data.subarray(-2)].slice(-2);
+              streamedBytes.push(chunk.data);
               mux.sendProxyChunk(chunk);
               // A provider that awaits this stops reading its upstream while the buyer is behind.
               return mux.whenWritable();
@@ -1343,7 +1347,7 @@ export class SellerRequestHandler {
               data: new Uint8Array(0),
               done: true,
             });
-            if (streamAuthStart !== null) responseForAuth = { requestId: request.requestId, ...streamAuthStart, body: errorFrame };
+            if (streamAuthStart !== null) responseForAuth = { requestId: request.requestId, ...streamAuthStart, body: concatBytes([...streamedBytes, errorFrame]) };
           } else {
             const health = serviceHealthOf(provider.serviceHealth, requestedModel);
             responseForAuth = isServiceHealthFailing(health)
@@ -1364,7 +1368,8 @@ export class SellerRequestHandler {
             const finalBilling = computeFinalUnitBilling(
               unitBillingModel,
               requestBilling.context,
-              responseForAuth,
+              // The receipt of a broken stream also covers what came before the error, which is not billed.
+              { ...responseForAuth, body: responseBody },
               requestBilling.requestFacts,
             );
             responseUsage = finalBilling.tokenUsage;

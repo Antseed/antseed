@@ -115,6 +115,20 @@ export function injectTools(
   return { ...body, tools: existing };
 }
 
+/**
+ * The request of the last round, which must not lead to a call of an internal tool, as nobody
+ * would run it. If the buyer has tools too, the internal ones are taken out. Otherwise the list
+ * stays and `tool_choice` rules out calls: Anthropic refuses tool results without a tool list.
+ */
+export function disableInternalTools(body: Record<string, unknown>, format: RequestFormat): Record<string, unknown> {
+  if (!Array.isArray(body.tools)) return body;
+  const tools = body.tools as ({ name?: unknown; function?: { name?: unknown } } | null)[];
+  const buyerTools = tools.filter(tool => !isInternalToolName(tool?.name ?? tool?.function?.name));
+  if (buyerTools.length === tools.length) return body;
+  if (buyerTools.length > 0) return { ...body, tools: buyerTools };
+  return { ...body, tool_choice: format === 'anthropic' ? { type: 'none' } : 'none' };
+}
+
 // ─── Response inspection ────────────────────────────────────────
 
 /** Upstream sends the name, so it may be missing or not a string. */
@@ -379,9 +393,9 @@ export function stripInternalToolCalls(
 }
 
 /**
- * Give a Responses API response the buyer's own `instructions` and tools. Upstream echoes those
- * of the request it got, which hold the agent's prompt and its tools. Returns the same object
- * when it echoes nothing of the agent's.
+ * Give a Responses API response the buyer's own `instructions`, tools and `tool_choice`. Upstream
+ * echoes those of the request it got, which hold the agent's prompt, its tools and what
+ * `disableInternalTools` set. Returns the same object when it echoes nothing of the agent's.
  */
 export function restoreBuyerRequest(
   response: Record<string, unknown>,
@@ -393,6 +407,9 @@ export function restoreBuyerRequest(
   if (Array.isArray(response.tools)) {
     const tools = (response.tools as ({ name?: unknown } | null)[]).filter(tool => !isInternalToolName(tool?.name));
     if (tools.length < response.tools.length) changes.tools = tools;
+  }
+  if (response.tool_choice === 'none' && buyerBody.tool_choice !== 'none') {
+    changes.tool_choice = buyerBody.tool_choice ?? 'auto';
   }
   return Object.keys(changes).length > 0 ? { ...response, ...changes } : response;
 }

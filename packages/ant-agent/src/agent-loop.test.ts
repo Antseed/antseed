@@ -116,7 +116,9 @@ function streamFake(
 
 /** Collect the decoded body of every request a fake provider receives. */
 function captureRequests() {
-  const requests: Array<{ messages: Array<{ content: unknown[] }>; input: unknown[]; store?: boolean }> = [];
+  const requests: Array<{
+    messages: Array<{ content: unknown[] }>; input: unknown[]; store?: boolean; tools?: unknown[]; tool_choice?: unknown;
+  }> = [];
   const onRequest = (req: SerializedHttpRequest): void => {
     requests.push(JSON.parse(decoder.decode(req.body)));
   };
@@ -508,11 +510,14 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
     const answerStream = streamAnswer({ tools });
 
     it.each([
-      { name: 'the buyer sent none', body: {}, instructions: null },
-      { name: 'the buyer sent their own', body: { instructions: 'Be brief.' }, instructions: 'Be brief.' },
-    ])('takes the agent\'s prompt and tools out of the echoed request when $name', async ({ body, instructions }) => {
-      const echo = { instructions: `${AGENT.persona} Be brief.`, tools };
-      const own = { instructions, tools: [buyerTool] };
+      { name: 'the buyer sent none', body: {}, instructions: null, tool_choice: 'auto' },
+      {
+        name: 'the buyer sent their own', body: { instructions: 'Be brief.', tool_choice: 'required' },
+        instructions: 'Be brief.', tool_choice: 'required',
+      },
+    ])('takes the agent\'s prompt and tools out of the echoed request when $name', async ({ body, instructions, tool_choice }) => {
+      const echo = { instructions: `${AGENT.persona} Be brief.`, tools, tool_choice: 'none' };
+      const own = { instructions, tools: [buyerTool], tool_choice };
       const options = { path: '/v1/responses', body };
 
       const streamed = await runLoop(streamFake([streamAnswer(echo)], [[]]), options);
@@ -722,6 +727,36 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
           expect.objectContaining({ type: 'function_call_output', call_id: call.call_id }),
         ]);
         expect(payloads.at(-1)!.response.output).toEqual([first, second]);
+      });
+
+      it('replays reasoning that upstream stored when the whole response lists no output', async () => {
+        const { requests } = await runResponses(
+          [round('resp_1', [reasoning, call], { output: [], store: true }), round('resp_2', [second])], { body: {} },
+        );
+
+        expect(requests[1].input).toEqual([
+          { role: 'user', content: 'hi' },
+          reasoning,
+          call,
+          expect.objectContaining({ type: 'function_call_output', call_id: call.call_id }),
+        ]);
+      });
+
+      it.each([
+        { name: 'under the same ID', item: first },
+        { name: 'under another ID in the whole response', item: { ...first, id: 'msg_1b' } },
+      ])('announces a message once when its index comes after its first text, $name', async ({ item }) => {
+        const [added, part, delta, ...ending] = itemEvents(first, 0);
+        const { payloads } = await runResponses([events([
+          { type: 'response.created', response: { id: 'resp_1', output: [] } },
+          { type: 'response.output_text.delta', item_id: first.id, content_index: 0, delta: 'Let me check.' },
+          ...ending,
+          ...itemEvents(call, 1),
+          { type: 'response.completed', response: { id: 'resp_1', output: [item, call] } },
+        ]), round('resp_2', [second])]);
+
+        expect(payloads.slice(1, 7).map(({ type }) => type)).toEqual([added, part, delta, ...ending].map(({ type }) => type));
+        expect(payloads.filter(({ type }) => type === 'response.output_item.done').map(event => event.item)).toEqual([first, second]);
       });
 
       it('goes on counting events when the last response comes flat', async () => {
@@ -1449,6 +1484,30 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
         expect(seen).not.toContain('linkedin');
       }
       expect(doneCount).toBe(1);
+    });
+
+    it.each(formats.flatMap(({ path, round, finished }) => {
+      const functionTool = path === '/v1/chat/completions'
+        ? { type: 'function', function: { name: 'get_weather', parameters: {} } } : { name: 'get_weather' };
+      return [
+        { path, stream: round('{}', finished), whose: 'the agent alone', tools: undefined },
+        { path, stream: round('{}', finished), whose: 'the buyer too', tools: [functionTool] },
+      ];
+    }))('asks for the forced final $path answer without internal tools when $whose has some', async ({ path, stream, tools }) => {
+      const { requests, onRequest } = captureRequests();
+
+      await runLoop(streamFake([stream, stream], [[], []], onRequest), { path, maxIterations: 1, body: { tools } });
+
+      expect(requests).toHaveLength(2);
+      expect(requests[0].tool_choice).toBeUndefined();
+      expect(JSON.stringify(requests[0].tools)).toContain('antseed_load_knowledge');
+      if (tools) {
+        expect(requests[1].tools).toEqual(tools);
+        expect(requests[1].tool_choice).toBeUndefined();
+      } else {
+        expect(requests[1].tools).toEqual(requests[0].tools);
+        expect(requests[1].tool_choice).toEqual(path === '/v1/messages' ? { type: 'none' } : 'none');
+      }
     });
 
     it('leaves the round to the buyer when their Anthropic call was cut off', async () => {

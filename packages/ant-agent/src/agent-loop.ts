@@ -11,6 +11,7 @@ import {
   detectRequestFormat,
   isToolChoiceForced,
   injectTools,
+  disableInternalTools,
   inspectResponse,
   executeTools,
   appendToolLoop,
@@ -141,11 +142,11 @@ export async function runAgentLoop(
     body = appendToolLoop(body, responseBody, results, format);
   }
 
-  // Max iterations — one final call
+  // Max iterations — one final call, which must answer without our tools
   debugLog(`${reqTag}: max iterations (${maxIterations}) reached`);
   const finalReq: SerializedHttpRequest = {
     ...req,
-    body: encoder.encode(JSON.stringify(body)),
+    body: encoder.encode(JSON.stringify(disableInternalTools(body, format))),
   };
   const response = await inner.handleRequest(finalReq);
   try {
@@ -276,8 +277,9 @@ export async function runAgentLoopStream(
     round.join();
   }
 
-  // Max iterations — one final call, whose tool calls are not run
+  // Max iterations — one final call, which must answer without our tools
   debugLog(`${reqTag}: max iterations (${maxIterations}) reached, making final streaming call`);
+  body = disableInternalTools(body, format);
   const finalRound = startRound();
   return finish(finalRound, await streamRound(finalRound));
 }

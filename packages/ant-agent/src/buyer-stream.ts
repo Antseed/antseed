@@ -164,6 +164,8 @@ export function createBuyerStreamForwarder(
     /** Buyer-facing index by upstream index, or by `callKey`; undefined for an internal call. */
     const indexes = new Map<unknown, number | undefined>();
     const upstreamIndexById = new Map<unknown, unknown>();
+    /** The IDs of the items that came without an index at first, by the index they got later. */
+    const lateIndexes = new Map<unknown, unknown>();
     /** The last that was streamed of each Responses item, by upstream index. */
     const streamedItems = new Map<unknown, { item: OutputItem; isDone: boolean }>();
     /** The upstream indexes of the Responses items that the buyer was told of. */
@@ -192,12 +194,14 @@ export function createBuyerStreamForwarder(
     /** Each choice of a Chat Completions chunk numbers its calls from zero. */
     const callKey = (choice: number, call: number): string => `${choice}/${call}`;
 
-    /** The upstream index of the item that a Responses event is about, or its ID if it has none. */
+    /** The upstream index of the item that a Responses event is about, or its ID if that came without one at first. */
     const upstreamItemIndex = (
       { type, output_index: index, item_id: itemId, item }: Record<string, unknown>,
     ): unknown => {
       const id = (item as OutputItem | undefined)?.id ?? itemId;
-      const known = index ?? upstreamIndexById.get(id) ?? id;
+      const early = upstreamIndexById.get(id);
+      if (id && early === id && index !== undefined) lateIndexes.set(index, id);
+      const known = lateIndexes.get(index) ?? index ?? early ?? id;
       if (id) upstreamIndexById.set(id, known);
       if (item) streamedItems.set(known, { item: item as OutputItem, isDone: type === 'response.output_item.done' });
       return known;
@@ -226,11 +230,12 @@ export function createBuyerStreamForwarder(
         if (!item) return [];
         const streamedIndex = upstreamIndexById.get(item.id);
         if (streamedIndex !== undefined) return [[streamedIndex, item]];
-        const streamed = streamedItems.get(position);
-        const isOtherItem = streamedIndexes.has(position) || (streamed !== undefined && (streamed.item.type !== item.type
+        const place = lateIndexes.get(position) ?? position;
+        const streamed = streamedItems.get(place);
+        const isOtherItem = streamedIndexes.has(place) || (streamed !== undefined && (streamed.item.type !== item.type
           || isOtherValue(streamed.item.name, item.name) || isOtherValue(streamed.item.call_id, item.call_id)
           || (streamed.isDone && !!item.id && !!streamed.item.id && !haveSameContent(streamed.item, item))));
-        return [[isOtherItem ? item : position, item]];
+        return [[isOtherItem ? item : place, item]];
       });
     };
 

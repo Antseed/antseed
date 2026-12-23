@@ -172,4 +172,27 @@ describe('Seller response auth compatibility', () => {
     expect(new TextDecoder().decode(received.body)).toBe(new TextDecoder().decode(body));
     expect(readResponseAuth(messages).responseHash).toBe(hashResponse(received));
   });
+
+  it('signs all that the buyer got of a stream that breaks off', async () => {
+    const conn = {
+      send: vi.fn(),
+      hasRemoteCapability: vi.fn((capability: string) => capability === CONNECTION_CAPABILITY_RESPONSE_AUTH_V1),
+    };
+    const headers = { 'content-type': 'text/event-stream', [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' };
+    const provider: Provider = {
+      ...makeProvider(),
+      async handleRequestStream({ requestId }, callbacks) {
+        callbacks.onResponseStart({ requestId, statusCode: 200, headers, body: new TextEncoder().encode(': open\n\n') });
+        callbacks.onResponseChunk({ requestId, data: new TextEncoder().encode('event: ping\ndata: {"type":"ping"}\n\n'), done: false });
+        throw new Error('connection reset');
+      },
+    };
+
+    const messages = await serveRequest(conn, REQUEST, provider);
+
+    const received = await assembleResponse(messages);
+    const text = new TextDecoder().decode(received.body);
+    expect(text).toMatch(/^: open\n\nevent: ping\n.*\n\nevent: error\n/);
+    expect(readResponseAuth(messages).responseHash).toBe(hashResponse(received));
+  });
 });

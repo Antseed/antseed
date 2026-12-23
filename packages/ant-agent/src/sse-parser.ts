@@ -346,6 +346,7 @@ function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>, stream: Stre
   let id = '';
   let model = '';
   let status = '';
+  let endResponse: Record<string, unknown> = {};
   const outputItems: Record<string, unknown>[] = [];
 
   // Track in-progress output items by index
@@ -360,6 +361,7 @@ function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>, stream: Stre
       if (response.id) id = response.id as string;
       if (response.model) model = response.model as string;
       status = (response.status as string | undefined) ?? endStatus ?? status;
+      if (endStatus) endResponse = response;
       // If the end event has output, go by it. Some providers leave
       // it empty after sending the items one by one.
       if (endStatus && Array.isArray(response.output) && response.output.length > 0) {
@@ -415,6 +417,7 @@ function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>, stream: Stre
   }
 
   return {
+    ...endResponse,
     id,
     object: 'response',
     model,
