@@ -12,6 +12,7 @@ import {
   type SerializedHttpRequest,
   type ServiceHealth,
   type TokenPricingUsdPerMillion,
+  requestBodyService,
 } from '@antseed/node'
 import { canonicalModelKey } from '@antseed/node/model-identity'
 import {
@@ -23,7 +24,7 @@ import {
   type TargetProtocolSelection,
 } from './service-api-adapter.js'
 import { comparedPricing, hasTokenPrices, highestTokenPrices, type requestPricer } from './offer-pricing.js'
-import { log, normalizePeerId } from './request-utils.js'
+import { log, normalizePeerId, withProviderHeader } from './request-utils.js'
 
 export type PeerProtocolRoutePlan = {
   provider: string
@@ -265,6 +266,16 @@ export function findExactAdvertisedServiceOffer(
   })
   // Two services can differ only in case: the exact one is sent and billed.
   return offers.find((offer) => offer.serviceId === serviceId) ?? offers[0] ?? null
+}
+
+/**
+ * Names the plan's provider. Not when the proxy read no model (`service`), the body still names one, and
+ * only another provider of the seller has it: the buyer then picks and names that one.
+ */
+export function withPlanProvider(request: SerializedHttpRequest, peer: PeerInfo, provider: string, service: string | null): SerializedHttpRequest {
+  const model = service ? null : requestBodyService(request)
+  const has = (candidate: string): boolean => findExactAdvertisedServiceOffer(peer, candidate, model!, true) !== null
+  return model && !has(provider) && peer.providers.some(has) ? request : withProviderHeader(request, provider)
 }
 
 /**

@@ -19,6 +19,7 @@ import {
   type KbfReferenceV1,
 } from '@antseed/fingerprints'
 import {
+  METADATA_VERSION,
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
   createResponseAuthPayload,
   encodeHttpRequest,
@@ -878,7 +879,7 @@ test('buyer proxy snapshot requires a connected live daemon and parses peers', a
       state: 'connected',
       pid: process.pid,
       port: 8377,
-      discoveredPeers: [peer()],
+      discoveredPeers: [{ ...peer(), metadataVersion: METADATA_VERSION }],
     }))
     const snapshot = await loadBuyerProxySnapshot(directory)
     assert.equal(snapshot.baseUrl, 'http://127.0.0.1:8377')
@@ -889,7 +890,7 @@ test('buyer proxy snapshot requires a connected live daemon and parses peers', a
       state: 'connected',
       pid: process.pid,
       port: 8377,
-      discoveredPeers: [peer()],
+      discoveredPeers: [{ ...peer(), metadataVersion: METADATA_VERSION }],
       settings: {
         minPeerReputation: 5,
         maxPricing: { inputUsdPerMillion: 10, outputUsdPerMillion: 50 },
@@ -900,6 +901,9 @@ test('buyer proxy snapshot requires a connected live daemon and parses peers', a
       maxPricing: { inputUsdPerMillion: 10, outputUsdPerMillion: 50 },
       maxReserveAmountUsdc: null,
     })
+    // A buyer of an older release: its list may lack prices, and the audit can't discover by itself.
+    await writeFile(join(directory, 'buyer.state.json'), JSON.stringify({ state: 'connected', pid: process.pid, port: 8377, discoveredPeers: [peer()] }))
+    await assert.rejects(loadBuyerProxySnapshot(directory), /older version.*restart/)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }

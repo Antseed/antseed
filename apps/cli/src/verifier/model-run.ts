@@ -510,7 +510,7 @@ export async function loadBuyerProxySnapshot(dataDir: string): Promise<BuyerProx
     throw new Error('buyer proxy state has an invalid port')
   }
   const peers = parsePersistedPeers(parsed)
-  if (peers.length === 0) throw new Error('buyer proxy has no live discovered peers')
+  if (peers.length === 0) throw new Error('buyer proxy has no live discovered peers; if it runs an older version, restart it, else try again in a minute')
   return {
     baseUrl: `http://127.0.0.1:${String(parsed.port)}`,
     statePath,

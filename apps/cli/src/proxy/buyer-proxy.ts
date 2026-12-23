@@ -143,6 +143,7 @@ import {
   parseRequiredParametersHeader,
   REQUIRED_PARAMETERS_HEADER,
   resolvePeerRoutePlan,
+  withPlanProvider,
   type RoutePlanOptions,
   selectCandidatePeersForRouting,
   type CandidatePeerRouteSelection,
@@ -1222,7 +1223,8 @@ const PROTOCOL_TRANSFORMS: Record<string, ProtocolTransformStrategy> = {
 /**
  * Parses a buyer.state.json blob into PeerInfo[], dropping entries with
  * missing/invalid peerIds, non-array providers, or lastSeen timestamps older
- * than the carry-forward window. Exported for unit testing.
+ * than the carry-forward window, and entries an older release saved.
+ * Exported for unit testing.
  */
 export function parsePersistedPeers(
   parsed: unknown,
@@ -1237,6 +1239,8 @@ export function parsePersistedPeers(
   for (const raw of discovered) {
     if (!raw || typeof raw !== 'object') continue
     const entry = raw as Record<string, unknown>
+    // An older release saved it without the services that have cache-write or long-context prices.
+    if (!(Number(entry.metadataVersion) >= EXTENDED_TOKEN_PRICING_METADATA_VERSION)) continue
     const peerId = typeof entry.peerId === 'string' ? entry.peerId.toLowerCase() : ''
     if (!/^[0-9a-f]{40}$/.test(peerId)) continue
     if (!Array.isArray(entry.providers)) continue
@@ -2941,9 +2945,7 @@ export class BuyerProxy {
       // escalate until a success re-establishes that the buyer is healthy.
       this._peerHealth = parsePersistedPeerHealth(parsed, this._now())
       this._sellerHealth = SellerHealthBook.parse((parsed as { sellerHealth?: unknown }).sellerHealth, this._now())
-      // An older release saved the list without the services that have cache-write or long-context prices: discover instead.
-      const [first] = (parsed as { discoveredPeers: Array<{ metadataVersion?: number }> }).discoveredPeers
-      const peers = (first?.metadataVersion ?? 0) >= EXTENDED_TOKEN_PRICING_METADATA_VERSION ? parsePersistedPeers(parsed) : []
+      const peers = parsePersistedPeers(parsed)
       if (peers.length === 0) {
         return
       }
@@ -5992,7 +5994,7 @@ export class BuyerProxy {
     }
     const pinnedRequest = pinnedServiceId ? withRoutedModel(serializedReq, pinnedServiceId) : serializedReq
     // Price policy against the provider this route sends through, not the router's own pick.
-    const pinnedPolicyRequest = selectedPlan ? withProviderHeader(pinnedRequest, selectedPlan.provider) : pinnedRequest
+    const pinnedPolicyRequest = selectedPlan ? withPlanProvider(pinnedRequest, selectedPeer, selectedPlan.provider, pinnedServiceId) : pinnedRequest
     // A hard pin cannot escape the gateway's policy: an excluded seller is
     // refused rather than silently swapped for another. Only the gateway
     // policy and the buyer's hard limits judge a pin, never the buyer's
@@ -6294,14 +6296,13 @@ export class BuyerProxy {
       ...headersForPeer
     } = serializedReq.headers
     const latencyServiceId = selectedRoutePlan.serviceId ?? requestedService
-    let requestForPeer: SerializedHttpRequest = {
+    let requestForPeer = withPlanProvider({
       ...serializedReq,
       headers: {
         ...headersForPeer,
-        'x-antseed-provider': selectedRoutePlan.provider,
         ...(latencyServiceId ? { 'x-antseed-service': latencyServiceId } : {}),
       },
-    }
+    }, selectedPeer, selectedRoutePlan.provider, latencyServiceId)
     if (selectedRoutePlan.serviceId) {
       requestForPeer = withRoutedModel(requestForPeer, selectedRoutePlan.serviceId)
     }
@@ -6378,13 +6379,7 @@ export class BuyerProxy {
         res.end(`Failed to transform request for ${transformKey}`)
         return { done: true, outcome: 'completed' }
       }
-      requestForPeer = {
-        ...transformed.request,
-        headers: {
-          ...transformed.request.headers,
-          'x-antseed-provider': selectedRoutePlan.provider,
-        },
-      }
+      requestForPeer = transformed.request
       adaptResponse = (response: SerializedHttpResponse) =>
         transformResponseWithOutcome(response, {
           from: strategy.to,

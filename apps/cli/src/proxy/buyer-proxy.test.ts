@@ -25,6 +25,8 @@ import {
   buyerFault,
   computeTrustScore,
   requestBodyService,
+  METADATA_VERSION,
+  billedTokenPricing,
   type ModelRoutingPreferences,
   type RouteSelectionContext,
   type RouteRecommendation,
@@ -54,7 +56,7 @@ import {
   makeVerifierReach,
   mergeJsonStateFile,
   parsePeerPinnedService,
-  parsePersistedPeers,
+  parsePersistedPeers as parseSavedPeers,
   rewritePeerPinnedServiceInBody,
   sanitizePeerBuyerFaultMarker,
   selectCandidatePeersForRouting,
@@ -71,6 +73,14 @@ import {
 /** The proxy's conversation store, typed, without widening the proxy's API. */
 function conversationStoreForTest(proxy: BuyerProxy): ConversationStore {
   return proxy['_conversations']
+}
+
+/** Reads a saved list as this release writes it: with the mark on every entry. */
+const parsePersistedPeers: typeof parseSavedPeers = (parsed, ...limits) => {
+  const saved = (parsed as { discoveredPeers?: unknown } | null)?.discoveredPeers
+  return parseSavedPeers(Array.isArray(saved)
+    ? { discoveredPeers: saved.map((entry) => ({ ...entry, metadataVersion: METADATA_VERSION })) }
+    : parsed, ...limits)
 }
 
 /** Peer ids in the discovered peer list a buyer saved to `dir`. */
@@ -1752,23 +1762,70 @@ for (const [label, fields] of [
   })
 }
 
-// The proxy, the billing and the seller all read a body as JSON under any content type but multipart/form-data, as it did before it checked for one service.
+// The proxy reads a model only from a body labelled JSON or multipart, so such a request needs a pinned peer.
+// The seller reads a body as JSON under any content type but multipart/form-data, as it did before it checked for one service.
 for (const contentType of ['text/plain;charset=UTF-8', 'application/x-www-form-urlencoded']) {
   test(`a JSON request sent as ${contentType} to a pinned peer reaches the seller naming the routed service`, async () => {
     const peer = makePeer('a', ['openai'])
-    peer.providers = ['other', 'openai']
-    peer.providerServiceApiProtocols = { other: { services: { 'glm-4': ['openai-chat-completions'] } }, openai: { services: { 'glm-5': ['openai-chat-completions'] } } }
+    peer.providerServiceApiProtocols = { openai: { services: { 'glm-5': ['openai-chat-completions'] } } }
     const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
     let sent: SerializedHttpRequest | undefined
     captureProxyRequests(proxy, (request) => { sent = request })
-    // Another spelling of the model, so its name is rewritten too.
-    const response = await invokeProxy(proxy, makeProxyRequest({ headers: { 'content-type': contentType, 'x-antseed-pin-peer': peer.peerId }, body: { model: 'GLM-5', messages: [] } }))
+    const response = await invokeProxy(proxy, makeProxyRequest({ headers: { 'content-type': contentType, 'x-antseed-pin-peer': peer.peerId }, body: { model: 'glm-5', messages: [] } }))
     assert.equal(response.statusCode, 200, response.body)
     assert.equal(sent!.headers['content-type'], contentType)
-    assert.equal(sent!.headers['x-antseed-provider'], 'openai')
     assert.equal(requestBodyService(sent!), 'glm-5')
   })
 }
+
+test('a pinned JSON request sent as text/plain goes through the provider with its model, priced as that one, and stays a stream', async () => {
+  const flat = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
+  const chat = ['openai-chat-completions' as const]
+  const seller: PeerInfo = {
+    ...makePeer('a', ['other', 'openai']),
+    providerPricing: { other: { defaults: flat(1), services: { 'glm-4': flat(1) } }, openai: { defaults: flat(1), services: { 'glm-5': flat(4) } } },
+    providerServiceApiProtocols: { other: { services: { 'glm-4': chat } }, openai: { services: { 'glm-5': chat } } },
+  }
+  const events = 'data: {"choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\ndata: [DONE]\n\n'
+  for (const [cap, stream, named] of [[4, false], [4, true], [3, true], [4, false, 'other']] as Array<[number, boolean, string?]>) {
+    const proxy = makeBuyerProxyWithPeers([seller], [seller], permissiveRouter(), undefined, undefined, undefined, { maxPricing: flat(cap) })
+    const sent: SerializedHttpRequest[] = []
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+      sent.push(request)
+      return stream
+        ? { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(events) }
+        : jsonResponse(request.requestId, 200, { ok: true })
+    }
+    const body = { model: 'glm-5', messages: [], stream }
+    const response = await invokeProxy(proxy, makeProxyRequest({ headers: { 'content-type': 'text/plain;charset=UTF-8', 'x-antseed-pin-peer': seller.peerId, ...(named ? { 'x-antseed-provider': named } : {}) }, body }))
+    if (cap < 4) {
+      assert.equal(response.statusCode, 502, response.body)
+      assert.deepEqual(sent, [])
+      continue
+    }
+    assert.equal(response.statusCode, 200, response.body)
+    if (stream) assert.equal(response.body, events)
+    // The proxy reads no model, so it names no provider of its own: the buyer picks and names the one it bills.
+    assert.equal(sent[0]!.headers['x-antseed-provider'], named)
+    assert.deepEqual(JSON.parse(Buffer.from(sent[0]!.body).toString()), body)
+    if (!named) assert.equal(billedTokenPricing(seller, sent[0]!)?.inputUsdPerMillion, 4)
+  }
+
+  // Two providers have it: the one that speaks the request's protocol is named, not the first.
+  const both: PeerInfo = {
+    ...seller, providers: ['claude', 'openai'],
+    providerPricing: { claude: { defaults: flat(1), services: { 'glm-5': flat(1) } }, openai: seller.providerPricing!['openai']! },
+    providerServiceApiProtocols: { claude: { services: { 'glm-5': ['anthropic-messages'] } }, openai: { services: { 'glm-5': chat } } },
+  }
+  const proxy = makeBuyerProxyWithPeers([both], [both], permissiveRouter())
+  let sent: SerializedHttpRequest | undefined
+  captureProxyRequests(proxy, (request) => { sent = request })
+  // As for a model nobody lists.
+  for (const model of ['glm-5', 'unlisted']) {
+    await invokeProxy(proxy, makeProxyRequest({ headers: { 'content-type': 'text/plain', 'x-antseed-pin-peer': both.peerId }, body: { model, messages: [] } }))
+    assert.equal(sent!.headers['x-antseed-provider'], 'openai', model)
+  }
+})
 
 test('a multipart request reaches the seller naming the routed service', async () => {
   const boundary = 'form-boundary'
