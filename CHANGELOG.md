@@ -8,8 +8,28 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Node: a seller asked to close a channel cooperatively after its in-memory state for that channel was dropped now restores its stored signed SpendingAuth before comparing it with the buyer's, so a lower auth from the buyer can no longer replace the higher signed one in the store and close the channel below what the buyer signed.
-- CLI: a TEE seller (`ANTSEED_VERIFIER_NODE_TEE` set) now runs from its config file and environment alone. Settings saved in its data directory (`config.overrides.json`, `seller-alerts.json`, `secrets/seller-alerts.json`) are neither applied nor written, its dashboard stays off, its startup alert settings are kept without hot-reloading, and a derived display name is kept in memory instead of saved. A running TEE seller records `teeSeller: true` in `daemon.state.json`, so `antseed seller settings`, `antseed seller alerts`, and the gateway console from another process show its settings as read-only, refuse saves, ignore saved alert channels, and note that alert views and test alerts reflect the current config file (applied on restart). Deleting leftover overrides (`antseed seller settings reset`) stays allowed; ignored data-dir files are named at start.
+- Gateway console sign-up: a sign-up started from an invite link can only finish with that invite. Once the link is used, replaced or cancelled, a sign-up already under way from it is refused and adds no sign-in method. Single sign-on uses up its sign-up ticket in the same step that activates the member. A member an admin enabled before upgrading to CLI 0.1.287 now counts as joined (a new migration), so they can be enabled again instead of being treated as an invitee.
+- Desktop: a Telegram reply whose code block runs past one message keeps its formatting. The rest of the block was sent as plain text without its first line's indentation, and the text after it as code; each message now shows its part of the block as code. A split also no longer cuts an emoji in half.
+- Gateway (CLI): the console chat's command tool no longer garbles accented, Cyrillic, Chinese, Japanese or emoji text in a command's output when a character falls between two reads or at the output limit.
+- CLI buyer: an image generation or edit (`/v1/images/*`) is no longer abandoned by the adaptive attempt timeout when another seller is available. It waits for the normal request timeout, as video generation already did, so a slow image is not generated a second time by the next seller while the first seller still pays its upstream for it.
+- Model registry (`@antseed/node`, CLI, gateway, desktop): 281 more public models (for example `kimi-k3.1-pro` and `glm-5.3`) are listed, so opt-in telemetry names them instead of `custom_or_unknown`. The gateway console shows tags for 190 of them; the public catalogs give nothing to tag the other 91 with.
+
+## 2026-12-23 — CLI 0.1.287, Node 0.2.209, Desktop 0.2.118
+
+### Packages
+
+- `@antseed/cli@0.1.287`
+- `@antseed/node@0.2.209`
+- `@antseed/buyer-core@0.1.70`
+- `@antseed/gateway-console@0.1.45`
+- `@antseed/web-sdk@0.1.64`
+- `@antseed/payments@0.1.136`
+- `@antseed/ants@0.1.95`
+
+### Desktop
+
+- `@antseed/desktop@0.2.118`
+
 ### Changed
 
 - Website: the number of models on the homepage and the Antseed Gateway page is read live from AntSeedStats' total of models on sale, instead of a fixed figure. The hero band shows the exact count, and titles and sentences round it down to the hundred.
@@ -17,6 +37,9 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Gateway console and CLI: someone invited who never joined can now be removed or sent a new invite link. Before, they could only be disabled, which kept their email taken, so a new invite to the same address failed with "A member with this email already exists". The member panel shows **Resend invite** and **Remove** for them, next to **Disable member** while their invite is open and instead of Enable once they were disabled (`POST /members/:id/invite`, `DELETE /members/:id`, `antseed gateway member reinvite` and `member remove`). Enabling a disabled member who never joined is refused, since it would mark them active with no way to sign in. Anyone who joined, or whom a key or request names, can still only be disabled. The gateway database now records when each member joined (a new migration fills it in from used invites and the member's own sign-ins in the audit log), so a member who joined and later lost every sign-in method is never treated as an invitee.
+- Node: a seller asked to close a channel cooperatively after its in-memory state for that channel was dropped now restores its stored signed SpendingAuth before comparing it with the buyer's, so a lower auth from the buyer can no longer replace the higher signed one in the store and close the channel below what the buyer signed.
+- CLI: a TEE seller (`ANTSEED_VERIFIER_NODE_TEE` set) now runs from its config file and environment alone. Settings saved in its data directory (`config.overrides.json`, `seller-alerts.json`, `secrets/seller-alerts.json`) are neither applied nor written, its dashboard stays off, its startup alert settings are kept without hot-reloading, and a derived display name is kept in memory instead of saved. A running TEE seller records `teeSeller: true` in `daemon.state.json`, so `antseed seller settings`, `antseed seller alerts`, and the gateway console from another process show its settings as read-only, refuse saves, ignore saved alert channels, and note that alert views and test alerts reflect the current config file (applied on restart). Deleting leftover overrides (`antseed seller settings reset`) stays allowed; ignored data-dir files are named at start.
 - Telemetry: buyers started by Antseed Desktop's local gateway now report `buyer_host: desktop`, not `gateway`.
 - Sellers (`@antseed/node`, CLI): a seller settles and closes idle channels it reloaded after a restart. The idle settle (10 minutes) and idle close (12 hours) timers were kept only for buyers that had sent a request since the seller started, so a channel whose buyer never came back after a restart stayed open on-chain with the buyer's reservation locked, and work delivered shortly before the restart was never settled. The seller now also judges idleness from each stored channel's last payment activity, at startup and every minute, so the timeouts hold across restarts; a channel with nothing left to collect is closed at the amount already settled. On its first start with this version, a seller settles and closes its whole backlog of old idle channels, one transaction per channel, and pays the gas; startup doesn't wait for it. Fixes #1509.
 - Sellers and buyers (`@antseed/buyer-core`, through `@antseed/node`, the CLI and the web SDK): one stale receipt check no longer makes a mined transaction count as dropped or replaced, which could fail a seller's channel reserve or close that had landed on chain. It now takes two such checks in a row, about 4 seconds apart, so a real drop is reported about 12 seconds after sending instead of 8.
