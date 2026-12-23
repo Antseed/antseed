@@ -1,8 +1,5 @@
 import { createHash } from 'node:crypto';
 
-export const LANE_REFUSAL_HEADER = 'x-antseed-lane-refusal';
-/** The error code of a lane refusal. */
-export const SELLER_BUSY_CODE = 'seller_busy';
 export type LaneRefusal = 'warm_full' | 'cold_full';
 
 /**
@@ -19,7 +16,7 @@ export type LaneRefusal = 'warm_full' | 'cold_full';
  *   to the waiters first, then to the arrival.
  * - Every request is admitted at once while `active < C_eff`.
  * - At `C_eff` a warm request waits in the warm queue (at most `max(4, C_eff)` waiters, up to 5 s), else it is
- *   refused (`warm_full`). A buyer that already waits there gets a place only while at least two stay free and it
+ *   refused (`warm_full`); a service at a limit of its own has at most `max(4, that limit)` of them. A buyer that already waits there gets a place only while at least two stay free and it
  *   holds fewer than twice the free places, so one buyer's burst leaves room for other buyers.
  * - At `C_eff` a cold request passes a front door or is refused at once (`cold_full`). In order: the cold queue
  *   holds `max(4, C_eff)` (`hard_full`); its predicted wait is over 3 s with the queue empty, else over 2.4 s
@@ -34,7 +31,7 @@ export type LaneRefusal = 'warm_full' | 'cold_full';
  * - The predicted cold wait comes from `mu`, the mean slot holding time of successful (2xx) requests, and
  *   `wShare`, the warm share of released slots, plus the time for the slots in use over `C_eff` to free.
  *
- * A refusal is a 429 with `x-antseed-lane-refusal` and no `retry-after`: the slot is busy now, not for long.
+ * A request that gives its slot back unused may queue again, for what is left of its first wait.
  *
  * The warm check sees only what a request carries: a Responses request that continues with `previous_response_id`
  * sends only its new items and is cold, and `tools` are not part of a prompt's boundaries.
@@ -85,7 +82,8 @@ export interface UpstreamStatusOptions {
 }
 
 export type LaneAdmission =
-  | { admitted: true; warm: boolean; heldMs: number; slot: number }
+  /** `waitLeftMs`: how much of the time it may wait in all is left, for a request that gives the slot back and queues again. */
+  | { admitted: true; warm: boolean; heldMs: number; waitLeftMs: number; slot: number }
   | { admitted: false; refusal: LaneRefusal; heldMs: number }
   | { admitted: false; cancelled: true; heldMs: number };
 
@@ -158,6 +156,8 @@ export function sellerLanesFromEnv(env: NodeJS.ProcessEnv = process.env): boolea
 interface Waiter {
   request: LaneRequest;
   at: number;
+  /** The most it waits, ms. */
+  holdMs: number;
   /** When it joined the back of the queue: on arrival, and again each time its buyer gets a slot from the queue. */
   turnAt: number;
   resolve: (admission: LaneAdmission) => void;
@@ -203,6 +203,7 @@ export class SellerLanes {
   private readonly _warmQueue: Waiter[] = [];
   private readonly _coldQueue: Waiter[] = [];
   private _consecutiveWarm = 0;
+  private _closed = false;
   /**
    * Counters for the seller's log. `hard_full`, `sojourn_full` and `buyer_fair_cap` count the cold front door's
    * refusals by the check that failed; `refusedColdFull` counts every cold refusal (those plus cold-queue timeouts
@@ -278,22 +279,29 @@ export class SellerLanes {
     }
   }
 
-  /** Admit, hold in a queue, or refuse. An admitted request must be `release`d with its admission. */
-  acquire(request: LaneRequest, signal?: AbortSignal): LaneAdmission | Promise<LaneAdmission> {
+  /**
+   * Admit, hold in a queue, or refuse. An admitted request must be `release`d with its admission. `waitMs` is what an
+   * earlier admission of the same request left it to wait.
+   */
+  acquire(request: LaneRequest, signal?: AbortSignal, waitMs = Infinity): LaneAdmission | Promise<LaneAdmission> {
     if (signal?.aborted) return { admitted: false, cancelled: true, heldMs: 0 };
     const now = this._now();
     const service = normalizeService(request.service);
     const normRequest = { ...request, service };
+    const holdMs = Math.min(normRequest.warm ? WARM_HOLD_MS : COLD_HOLD_MS, waitMs);
+    if (this._closed) return this._refuse(normRequest.warm, 0);
     this._raiseDue(service, now);
     if (normRequest.warm) this.stats.warmArrivals += 1;
     else this.stats.coldArrivals += 1;
-    if (this._canAdmitService(service)) return this._admit(normRequest, now);
+    if (this._canAdmitService(service)) return this._admit(normRequest, now, holdMs);
     if (normRequest.warm) {
-      const free = Math.max(4, this.serviceCap(service)) - this._warmQueue.length;
+      const free = Math.max(4, this._ceff) - this._warmQueue.length;
+      const serviceFull = this._serviceCaps.has(service)
+        && this._warmQueue.filter((w) => w.request.service === service).length >= Math.max(4, this.serviceCap(service));
       const mine = this._warmQueue.filter((w) => w.request.buyer === normRequest.buyer).length;
-      if (free > 0 && passesBuyerFairCap(mine, free)) {
+      if (free > 0 && !serviceFull && passesBuyerFairCap(mine, free)) {
         this.stats.warmQueued += 1;
-        return this._enqueue(this._warmQueue, normRequest, now, WARM_HOLD_MS, signal);
+        return this._enqueue(this._warmQueue, normRequest, now, holdMs, signal);
       }
       return this._refuse(true, 0);
     }
@@ -303,7 +311,7 @@ export class SellerLanes {
       return this._refuse(false, 0);
     }
     this.stats.coldQueued += 1;
-    return this._enqueue(this._coldQueue, normRequest, now, COLD_HOLD_MS, signal);
+    return this._enqueue(this._coldQueue, normRequest, now, holdMs, signal);
   }
 
   /**
@@ -313,15 +321,16 @@ export class SellerLanes {
   wouldRefuseCold(buyer: string, service?: string): boolean {
     const svc = normalizeService(service);
     this._raiseDue(svc, this._now());
-    return !this._canAdmitService(svc) && this._coldRefusal(buyer, svc) !== null;
+    return this._closed || (!this._canAdmitService(svc) && this._coldRefusal(buyer, svc) !== null);
   }
 
   /**
    * A slot frees. `statusCode` is the final HTTP status sent to the buyer (undefined when the request failed
-   * without one); only a 2xx updates `mu`, so fast errors never make the seller look faster than it is. Releasing
-   * the same admission twice frees one slot.
+   * without one); only a 2xx updates `mu`, so fast errors never make the seller look faster than it is. `ran` is
+   * false when the request never reached the upstream: then the slot only frees. Releasing the same admission twice
+   * frees one slot.
    */
-  release(admission: LaneAdmission | undefined, statusCode?: number): void {
+  release(admission: LaneAdmission | undefined, statusCode?: number, ran = true): void {
     if (!admission?.admitted) return;
     const held = this._slots.get(admission.slot);
     if (!held) return;
@@ -330,7 +339,7 @@ export class SellerLanes {
     if (statusCode !== undefined && statusCode >= 200 && statusCode < 300) {
       this._mu = Math.min(MU_MAX_MS, Math.max(MU_MIN_MS, 0.8 * this._mu + 0.2 * since(now, held.at)));
     }
-    this._wShare = 0.9 * this._wShare + 0.1 * (held.warm ? 1 : 0);
+    if (ran) this._wShare = 0.9 * this._wShare + 0.1 * (held.warm ? 1 : 0);
     const left = (this._activeByBuyer.get(held.buyer) ?? 1) - 1;
     if (left > 0) this._activeByBuyer.set(held.buyer, left);
     else this._activeByBuyer.delete(held.buyer);
@@ -400,8 +409,9 @@ export class SellerLanes {
     this._noteEmpty();
   }
 
-  /** Refuses every waiter and clears its timer. */
+  /** Refuses every waiter and clears its timer; from then on no request gets a slot. */
   close(): void {
+    this._closed = true;
     const now = this._now();
     this._drop(this._warmQueue, now);
     this._drop(this._coldQueue, now);
@@ -495,7 +505,7 @@ export class SellerLanes {
     while (this.active < this._ceff) {
       const waiter = this._dequeue();
       if (!waiter) break;
-      this._settle(waiter, this._admit(waiter.request, now, since(now, waiter.at)));
+      this._settle(waiter, this._admit(waiter.request, now, waiter.holdMs, since(now, waiter.at)));
     }
   }
 
@@ -544,7 +554,7 @@ export class SellerLanes {
     const next = since(now, ready[0]!.turnAt) >= TURN_MS ? ready[0]!
       : ready.reduce((best, w) => (slots(w) < slots(best) ? w : best));
     const { buyer } = next.request;
-    const waiter = since(now, next.at) >= AGING_MS ? next
+    const waiter = !next.request.warm || since(now, next.at) >= AGING_MS ? next
       : ready.reduce((best, w) => (w.request.buyer === buyer && w.request.matchedTokens > best.request.matchedTokens ? w : best), next);
     const rest = queue.filter((w) => w !== waiter && w.request.buyer === buyer);
     for (const w of rest) w.turnAt = now;
@@ -556,7 +566,7 @@ export class SellerLanes {
     if (!this._coldQueue.length) this._consecutiveWarm = 0;
   }
 
-  private _admit(request: LaneRequest, now: number, heldMs = 0): LaneAdmission {
+  private _admit(request: LaneRequest, now: number, holdMs: number, heldMs = 0): LaneAdmission {
     const service = normalizeService(request.service);
     this._activeByBuyer.set(request.buyer, (this._activeByBuyer.get(request.buyer) ?? 0) + 1);
     if (service) this._activeByService.set(service, (this._activeByService.get(service) ?? 0) + 1);
@@ -565,7 +575,7 @@ export class SellerLanes {
     const slot = this._nextSlot;
     this._nextSlot += 1;
     this._slots.set(slot, { buyer: request.buyer, service, at: now, warm: request.warm });
-    return { admitted: true, warm: request.warm, heldMs, slot };
+    return { admitted: true, warm: request.warm, heldMs, waitLeftMs: Math.max(0, holdMs - heldMs), slot };
   }
 
   private _refuse(warm: boolean, heldMs: number): LaneAdmission {
@@ -597,25 +607,26 @@ export class SellerLanes {
     signal?: AbortSignal,
   ): Promise<LaneAdmission> {
     return new Promise<LaneAdmission>((resolve) => {
-      const waiter: Waiter = { request, at: now, turnAt: now, resolve, timer: null, cleanup: null };
+      const waiter: Waiter = { request, at: now, holdMs, turnAt: now, resolve, timer: null, cleanup: null };
+      /** Takes the waiter out of its queue; false when it is no longer there. */
+      const leave = (): boolean => {
+        const index = queue.indexOf(waiter);
+        if (index !== -1) queue.splice(index, 1);
+        this._noteEmpty();
+        return index !== -1;
+      };
       waiter.timer = setTimeout(() => {
         waiter.timer = null;
-        const index = queue.indexOf(waiter);
-        if (index === -1) return;
-        queue.splice(index, 1);
+        if (!leave()) return;
         if (request.warm) this.stats.warmQueueTimeouts += 1;
         else this.stats.coldQueueTimeouts += 1;
-        this._noteEmpty();
         this._settle(waiter, this._refuse(request.warm, since(this._now(), waiter.at)));
       }, holdMs);
       // A waiter never keeps the process alive; it is settled on every path.
       waiter.timer.unref?.();
       if (signal) {
         const onAbort = () => {
-          const index = queue.indexOf(waiter);
-          if (index === -1) return;
-          queue.splice(index, 1);
-          this._noteEmpty();
+          if (!leave()) return;
           this._settle(waiter, { admitted: false, cancelled: true, heldMs: since(this._now(), waiter.at) });
         };
         signal.addEventListener('abort', onAbort, { once: true });

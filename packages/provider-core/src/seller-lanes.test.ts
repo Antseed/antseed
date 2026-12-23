@@ -220,6 +220,44 @@ describe('SellerLanes', () => {
       lanes.close();
     });
 
+    it('gives a service at its own limit only its own share of the warm queue, and counts that queue over all services', () => {
+      const lanes = new SellerLanes(8);
+      fill(lanes, 8);
+      // Two of its slots in use, so one 429 cuts this service to 3 and leaves the relay's limit at 8.
+      lanes.upstreamStatus(429, { service: 'capped', sharedCapacity: false });
+      expect(lanes.serviceCap('capped')).toBe(3);
+      // max(4, 8) = 8 places in all, and max(4, 3) = 4 for the capped service.
+      for (let i = 0; i < 4; i += 1) waits(lanes.acquire({ ...warm(`o${i}`), service: 'other' }));
+      // Four waiters of another service take none of its places.
+      for (let i = 0; i < 4; i += 1) waits(lanes.acquire({ ...warm(`c${i}`), service: 'capped' }));
+      expect(now(lanes.acquire({ ...warm('more'), service: 'other' })).admitted).toBe(false);
+      lanes.close();
+
+      const capped = new SellerLanes(8);
+      fill(capped, 8);
+      capped.upstreamStatus(429, { service: 'capped', sharedCapacity: false });
+      for (let i = 0; i < 4; i += 1) waits(capped.acquire({ ...warm(`c${i}`), service: 'capped' }));
+      // Its own places are full, the relay's are not.
+      expect(now(capped.acquire({ ...warm('c4'), service: 'capped' })).admitted).toBe(false);
+      waits(capped.acquire({ ...warm('o'), service: 'other' }));
+      capped.close();
+    });
+
+    it('waits no longer than it is told is left, and says what an admission leaves', async () => {
+      const lanes = new SellerLanes(1);
+      const [slot] = fill(lanes, 1);
+      const short = waits(lanes.acquire(warm('a'), undefined, 400));
+      const longer = waits(lanes.acquire(warm('b')));
+      vi.advanceTimersByTime(400);
+      expect(await short).toMatchObject({ admitted: false, refusal: 'warm_full' });
+      lanes.release(slot, 200);
+      expect(await longer).toMatchObject({ admitted: true, waitLeftMs: 4600 });
+      lanes.close();
+      expect(now(new SellerLanes(1).acquire(cold('c')))).toMatchObject({ waitLeftMs: 3000 });
+      // A request that turned warm since keeps what it had left.
+      expect(now(new SellerLanes(1).acquire(warm('d'), undefined, 1200))).toMatchObject({ waitLeftMs: 1200 });
+    });
+
     it('wakes warm waiters by fewest slots in use, then earliest turn, a served buyer going to the back', async () => {
       const lanes = new SellerLanes(3);
       const slots = [now(lanes.acquire(cold('a'))), now(lanes.acquire(cold('x'))), now(lanes.acquire(cold('y')))];
@@ -597,6 +635,14 @@ describe('SellerLanes', () => {
       expect(lanes.mu).toBe(0.8 * 2000 + 0.2 * 1000);
     });
 
+    it('learns nothing from a slot whose request never ran, and still frees it', () => {
+      const lanes = new SellerLanes(1);
+      const slot = now(lanes.acquire(warm('a')));
+      vi.advanceTimersByTime(9000);
+      lanes.release(slot, undefined, false);
+      expect(lanes).toMatchObject({ mu: 2000, wShare: 0.5, active: 0 });
+    });
+
     it('keeps mu within [400, 10000] ms', () => {
       const lanes = new SellerLanes(1);
       for (let i = 0; i < 30; i += 1) {
@@ -965,6 +1011,30 @@ describe('SellerLanes', () => {
       expect(vi.getTimerCount()).toBe(0);
       expect(lanes.queued).toBe(0);
     });
+  });
+
+  it('gives no slot once closed, also when one frees', async () => {
+    const lanes = new SellerLanes(1);
+    const [slot] = fill(lanes, 1);
+    const waiting = waits(lanes.acquire(warm('w')));
+    lanes.close();
+    expect(await waiting).toMatchObject({ admitted: false });
+    lanes.release(slot, 200);
+    expect(now(lanes.acquire(cold('late')))).toMatchObject({ admitted: false, refusal: 'cold_full' });
+    expect(lanes.wouldRefuseCold('late')).toBe(true);
+    expect(lanes.active).toBe(0);
+  });
+
+  it('keeps arrival order among one buyer\'s cold waiters, whatever part of their prompts matched', async () => {
+    const lanes = fastLanes(1);
+    const [slot] = fill(lanes, 1);
+    const { order, watch } = watcher();
+    watch('first', waits(lanes.acquire(cold('a'))));
+    watch('second', waits(lanes.acquire({ ...cold('a'), matchedTokens: 2100 })));
+    lanes.release(slot, 200);
+    await settle();
+    expect(order).toEqual(['first']);
+    lanes.close();
   });
 
   it('describes its limit and queues for the log line', () => {
