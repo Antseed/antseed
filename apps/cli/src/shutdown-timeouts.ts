@@ -22,6 +22,7 @@ export const GATEWAY_SHUTDOWN_DRAIN_MS = 60_000
 /**
  * On shutdown (and a restart from the seller dashboard), seller requests in
  * flight and their final SpendingAuths get this long before connections close.
- * `antseed seller start --shutdown-drain-timeout-ms` overrides it.
+ * `antseed seller start --shutdown-drain-timeout-ms` or
+ * `ANTSEED_SHUTDOWN_DRAIN_TIMEOUT_MS` overrides it.
  */
 export const SELLER_SHUTDOWN_DRAIN_MS = 60_000

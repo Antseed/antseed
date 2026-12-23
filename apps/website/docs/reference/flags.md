@@ -95,6 +95,7 @@ The CLI also reads `.env.local` and `.env` from the current directory, and the f
 | `ANTSEED_SELLER_OUTPUT_USD_PER_MILLION` | seller | Overrides every provider's default output price, USD per million tokens |
 | `ANTSEED_DEFAULT_DEPOSIT_USDC` | seller | Read by `seller start` but currently has no effect: the node does not use the value |
 | `ANTSEED_SETTLEMENT_IDLE_MS` | seller | Idle time before the seller settles a channel, in milliseconds (default 600000) |
+| `ANTSEED_SHUTDOWN_DRAIN_TIMEOUT_MS` | seller | How long a stopping seller lets requests in flight finish, in milliseconds (default 60000); `0` skips the wait. `--shutdown-drain-timeout-ms` takes precedence |
 | `ANTSEED_MAX_UPLOAD_BODY_BYTES` | seller | Largest accepted request body; overrides `seller.maxUploadBodyBytes` |
 | `ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES` | seller | Largest finished video a video provider plugin streams to a buyer, in bytes (default 536870912, 512 MiB; range 1–4294967295) |
 | `ANTSEED_MAX_IN_FLIGHT_REQUEST_BYTES` | seller | Most request body bytes held at once across all buyers; overrides `seller.maxInFlightRequestBytes` |

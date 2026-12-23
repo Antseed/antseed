@@ -9,15 +9,15 @@ import { after, before, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 const repo = (path) => fileURLToPath(new URL(`../../${path}`, import.meta.url))
-const DRAIN_FLAG = '--shutdown-drain-timeout-ms'
+const DRAIN_ENV = 'ANTSEED_SHUTDOWN_DRAIN_TIMEOUT_MS'
 
 /** Stands in for the CLI: streams an answer until it stops, which takes its drain time (60 s unless told otherwise). */
 const SELLER = `
 import { mkdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
-const arg = (name) => process.argv[process.argv.lastIndexOf(name) + 1] // as in the CLI, the last one counts
-const drainMs = process.argv.includes('${DRAIN_FLAG}') ? Number(arg('${DRAIN_FLAG}')) : 60_000
+const arg = (name) => process.argv[process.argv.indexOf(name) + 1]
+const drainMs = Number(process.env.${DRAIN_ENV} ?? 60_000)
 const Database = createRequire(import.meta.url)('better-sqlite3')
 mkdirSync(join(arg('--data-dir'), 'payments'), { recursive: true })
 const db = new Database(join(arg('--data-dir'), 'payments/sessions.db'))
@@ -52,7 +52,7 @@ async function fakeGoogle() {
 }
 
 /** The launcher as the image runs it on Confidential Space, with its fixed paths and Google moved to this machine. */
-async function launch(dir, args, renewMs) {
+async function launch(dir, env, renewMs) {
   const google = await fakeGoogle()
   const socket = join(dir, 'cs.sock')
   const launcherTokens = createServer((_req, res) => res.end('attestation'))
@@ -83,9 +83,10 @@ async function launch(dir, args, renewMs) {
   writeFileSync(join(dir, 'google.mjs'), `const real = fetch
 globalThis.fetch = (url, init) => real(String(url).replace(/^https:\\/\\/[^/]+/, ${JSON.stringify(google.origin)}), init)\n`)
 
-  const child = spawn(process.execPath, ['--import', join(dir, 'google.mjs'), join(dir, 'launch.mjs'), 'seller', 'start', ...args], {
+  const child = spawn(process.execPath, ['--import', join(dir, 'google.mjs'), join(dir, 'launch.mjs'), 'seller', 'start', '--no-dashboard'], {
     stdio: ['ignore', 'pipe', 'pipe'],
     env: {
+      ...env,
       PATH: process.env.PATH,
       HOME: dir,
       TMPDIR: dir,
@@ -122,16 +123,16 @@ describe('the TEE seller launcher, while a stream is running', () => {
   before(() => { dir = mkdtempSync(join(tmpdir(), 'tee-')) })
   after(() => rmSync(dir, { recursive: true, force: true }))
 
-  const start = async (t, name, args = ['--no-dashboard'], renewMs = 20_000) => {
+  const start = async (t, name, env = {}, renewMs = 20_000) => {
     mkdirSync(join(dir, name))
-    const launcher = await launch(join(dir, name), args, renewMs)
+    const launcher = await launch(join(dir, name), env, renewMs)
     t.after(() => launcher.close())
     await launcher.until('the stream', () => launcher.output().includes('chunk'))
     return launcher
   }
 
   it('cuts the stream off and saves nothing when another instance takes the lease, whatever drain time the operator set', async (t) => {
-    const { put, objects, until, output, child, exited } = await start(t, 'lost', [DRAIN_FLAG, '60000'], 100)
+    const { put, objects, until, output, child, exited } = await start(t, 'lost', { [DRAIN_ENV]: '60000' }, 100)
     put('tee/lease', Buffer.from(JSON.stringify({ holder: 'another instance', expiresAt: Date.now() + 120_000 })))
     await until('the stop', () => child.exitCode !== null)
     assert.equal(await exited, 1)
@@ -149,7 +150,7 @@ describe('the TEE seller launcher, while a stream is running', () => {
     assert.equal(objects.has('tee/lease'), false)
   })
 
-  it('passes a flag the CLI has', () => {
-    assert.ok(readFileSync(repo('apps/cli/src/cli/commands/seller/start.ts'), 'utf8').includes(`'${DRAIN_FLAG} <number>'`))
+  it('sets a variable the CLI reads', () => {
+    assert.ok(readFileSync(repo('apps/cli/src/cli/commands/seller/start.ts'), 'utf8').includes(`process.env['${DRAIN_ENV}']`))
   })
 })

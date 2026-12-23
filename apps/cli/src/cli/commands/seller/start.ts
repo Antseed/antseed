@@ -684,7 +684,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       const timeout = Number(value)
       if (!Number.isSafeInteger(timeout) || timeout < 0 || timeout > 2_147_483_647 || value.trim() === '') throw new Error('Shutdown drain timeout must be an integer between 0 and 2147483647')
       return timeout
-    }, SELLER_SHUTDOWN_DRAIN_MS)
+    }, parseOptionalNonNegativeIntegerEnv(process.env['ANTSEED_SHUTDOWN_DRAIN_TIMEOUT_MS']) ?? SELLER_SHUTDOWN_DRAIN_MS)
     .option('--dht-port <number>', 'UDP port for DHT (default: 6881)', parseInt)
     .option('--signaling-port <number>', 'TCP port for P2P signaling (default: 6882)', parseInt)
     .option('--min-settle-delta <usdc>', 'minimum unsettled delta (USDC decimal, e.g. 0.002) before idle settle submits a tx')

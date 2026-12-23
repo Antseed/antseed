@@ -26,10 +26,6 @@ const { TRUSTED_VERIFIER_PLUGINS } = await import(`./${modules}/@antseed/cli/dis
 const pinned = TRUSTED_VERIFIER_PLUGINS.find((p) => p.name === 'antseed-verifier')?.version
 const installed = JSON.parse(readFileSync(join(verifier, 'package.json'), 'utf8')).version
 if (pinned !== installed) fail(`verifier ${installed} installed, CLI pins ${pinned}`)
-// launch.mjs passes this flag, and a CLI without it would not start.
-if (!readFileSync(join(modules, '@antseed/cli/dist/cli/commands/seller/start.js'), 'utf8').includes('--shutdown-drain-timeout-ms')) {
-  fail('The locked CLI has no --shutdown-drain-timeout-ms; run update-lock.mjs with a CLI release that has it.')
-}
 
 // Every copy of these packages must keep a buyer's request on the measured upstreams and its
 // content out of the seller's logs and databases, which the operator may read:

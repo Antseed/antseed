@@ -344,7 +344,7 @@ On SIGINT or SIGTERM, and on a restart from the seller dashboard, the seller:
 
 1. stops advertising, opens no new payment channel, and answers new requests, and ones still waiting on a payment, with 503 `seller_shutting_down`;
 2. lets running requests finish;
-3. collects the final payment authorizations, for up to 5 seconds: connected buyers sign for what they received, and payments already signed that wait for a top-up to be mined are taken if it lands in time. One that is still waiting then is lost, unless its buyer comes back and signs again;
+3. collects the final payment authorizations, for up to 5 seconds: connected buyers sign for what they received, free answers included, and payments already signed that wait for a top-up to be mined are taken if it lands in time. One that is still waiting then is lost, unless its buyer comes back and signs again;
 4. sends what is still buffered, then closes connections and stops.
 
 Steps 2 to 4 share one time limit, 60 seconds by default:
@@ -353,7 +353,7 @@ Steps 2 to 4 share one time limit, 60 seconds by default:
 antseed seller start --shutdown-drain-timeout-ms 120000
 ```
 
-The SDK equivalent is `new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 120000 })`. `0` skips the wait. Requests still running at the limit are cut off and not billed.
+The SDK equivalent is `new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 120000 })`. `ANTSEED_SHUTDOWN_DRAIN_TIMEOUT_MS` sets it too; the flag wins. `0` skips the wait. Requests still running at the limit are cut off and not billed.
 
 To stop without waiting, press Ctrl-C again, at least a second after the first. Active requests are cut off, a payment still waiting on a top-up can be lost, and the next start reports an unexpected exit. A second SIGTERM is ignored.
 
@@ -645,6 +645,7 @@ Use `base-sepolia` for testing with MockUSDC.
 - `ANTSEED_BUYER_METADATA_FETCH_TIMEOUT_MS=<ms>` — runtime override for buyer peer-discovery metadata fetch timeout
 - `ANTSEED_BUYER_DISABLE_METADATA_V2_SERVICES=true` — suppress buyer per-service metadata v2 attribution while keeping aggregate usage totals
 - `ANTSEED_SETTLEMENT_IDLE_MS=600000` — idle time before settling a session (default: 10 minutes)
+- `ANTSEED_SHUTDOWN_DRAIN_TIMEOUT_MS=60000` — how long a stopping seller lets requests finish; `--shutdown-drain-timeout-ms` takes precedence (default: 60 seconds)
 - `ANTSEED_DEFAULT_DEPOSIT_USDC=1` — default lock amount per session
 - `ANTSEED_IDENTITY_HEX=<hex>` — inject identity via env (supports 0x prefix)
 
