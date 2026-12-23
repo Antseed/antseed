@@ -750,9 +750,9 @@ export class SellerRequestHandler {
 
       const spm = this._deps.sellerPaymentManager;
       // A full provider tells a buyer without a channel so before it asks for one.
-      if (spm && this._deps.channelsClient && !isServedFree && billed.service !== null
+      if (provider.refusesNewBuyer && spm && this._deps.channelsClient && !isServedFree && billed.service !== null
         && !(videoRoute ? spm.getOneOffChannelForRequest(buyerPeerId, request.requestId) : spm.hasSession(buyerPeerId))
-        && provider.refusesNewBuyer?.(buyerPeerId, billed.service)) {
+        && provider.refusesNewBuyer(buyerPeerId, billed.service)) {
         this._sendSellerBusy(mux, conn, verificationMux, { ...request, headers: wireHeaders, body: wireBody }, {
           buyerPeerId, providerName: provider.name, service: billed.service, channelId: spm.getChannelByPeer(buyerPeerId)?.sessionId ?? null, lane: 'cold_full',
         });
