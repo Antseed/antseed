@@ -7,7 +7,7 @@ import { stripRelayRequestHeaders, stripRelayResponseHeaders } from './http-head
 import { pinnedUpstreamModel } from './pinned-upstream-model.js';
 import { serviceAliasKey } from './service-alias.js';
 import { LaneSlot } from './lane-slot.js';
-import { SellerLanes, promptBoundaries, sellerLanesFromEnv } from './seller-lanes.js';
+import { SellerLanes, promptBoundaries, sellerLanesFromEnv, type LaneAdmission } from './seller-lanes.js';
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 5 * 60_000;
 
@@ -373,8 +373,8 @@ export class HttpRelay {
     lanes: SellerLanes,
     request: SerializedHttpRequest,
     options: { signal?: AbortSignal; waitMs?: number } = {},
-    jsonBody = new JsonBody(request),
-  ): Promise<ProviderSlotAnswer & { slot?: LaneSlot }> {
+  ): Promise<ProviderSlotAnswer> {
+    const jsonBody = new JsonBody(request);
     const buyer = laneBuyerOf(request);
     const service = laneServiceOf(request, jsonBody);
     const scope = this._config.laneWarmScope ? this._config.laneWarmScope(request, jsonBody.read) : '';
@@ -417,19 +417,18 @@ export class HttpRelay {
       return;
     }
 
-    // Check concurrency: the slot the seller took for the request, one of its own (a health probe, a node that takes
-    // none), or the plain limit.
+    // Check concurrency: the slot the seller took for the request, a free one for a call that comes without (a health
+    // probe, or a node or an agent too old to take one) and so never queues, or the plain limit.
     const { lanes } = this;
     const laneService = lanes ? laneServiceOf(request, jsonBody) : '';
-    let slot = lanes ? LaneSlot.of(request, lanes, laneBuyerOf(request), laneService) : null;
-    let ownSlot: LaneSlot | null = null;
+    const slot = lanes ? LaneSlot.of(request, lanes, laneBuyerOf(request), laneService) : null;
+    let own: LaneAdmission | undefined;
     if (lanes && !slot) {
-      const answer = await this.acquireSlot(lanes, request, {}, jsonBody);
-      if (!answer.slot) {
+      own = await lanes.acquire({ buyer: laneBuyerOf(request), warm: false, matchedTokens: 0, service: laneService }, undefined, 0);
+      if (!own.admitted) {
         this._sendError(request.requestId, 429, 'Max concurrency reached', { [PROVIDER_BUSY_HEADER]: '1' });
         return;
       }
-      slot = ownSlot = answer.slot;
     } else if (!lanes && this._activeCount >= this._config.maxConcurrency) {
       this._sendError(request.requestId, 429, 'Max concurrency reached');
       return;
@@ -501,7 +500,8 @@ export class HttpRelay {
     } finally {
       this._activeCount--;
       slot?.end(answeredBy);
-      ownSlot?.release();
+      // It teaches the lanes nothing: a probe is no buyer's request.
+      lanes?.release(own, undefined, false);
     }
   }
 

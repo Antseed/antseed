@@ -243,6 +243,44 @@ describe('SellerLanes', () => {
       capped.close();
     });
 
+    it('leaves another buyer a place among those of a service at its own limit', () => {
+      const lanes = new SellerLanes(8);
+      fill(lanes, 8);
+      lanes.upstreamStatus(429, { service: 'capped', sharedCapacity: false });
+      const capped = (buyer: string) => lanes.acquire({ ...warm(buyer), service: 'capped' });
+      // Four places: with one left, a buyer that already waits gets no more, though the relay's queue has room.
+      for (let i = 0; i < 3; i += 1) waits(capped('a'));
+      expect(now(capped('a'))).toEqual({ admitted: false, refusal: 'warm_full', heldMs: 0 });
+      waits(capped('b'));
+      waits(lanes.acquire({ ...warm('a'), service: 'other' }));
+      lanes.close();
+    });
+
+    it('never queues a request that may not wait', () => {
+      const lanes = new SellerLanes(1);
+      const first = now(lanes.acquire(cold('a'), undefined, 0));
+      expect(first.admitted).toBe(true);
+      expect(now(lanes.acquire(cold('b'), undefined, 0))).toEqual({ admitted: false, refusal: 'cold_full', heldMs: 0 });
+      expect(now(lanes.acquire(warm('b'), undefined, 0))).toEqual({ admitted: false, refusal: 'warm_full', heldMs: 0 });
+      expect(lanes.queued).toBe(0);
+    });
+
+    it('gives a running request its slot back over the limit, and starts nothing else until it is under it again', async () => {
+      const lanes = new SellerLanes(1);
+      const holder = now(lanes.acquire(cold('a')));
+      let started = false;
+      const waiting = waits(lanes.acquire(warm('b')));
+      void waiting.then(() => { started = true; });
+      const resumed = lanes.resume(cold('c'));
+      expect(lanes.active).toBe(2);
+      lanes.release(holder);
+      await null;
+      expect({ active: lanes.active, started }).toEqual({ active: 1, started: false });
+      lanes.release(resumed);
+      expect(await waiting).toMatchObject({ admitted: true });
+      expect(lanes.active).toBe(1);
+    });
+
     it('waits no longer than it is told is left, and says what an admission leaves', async () => {
       const lanes = new SellerLanes(1);
       const [slot] = fill(lanes, 1);

@@ -16,7 +16,8 @@ export type LaneRefusal = 'warm_full' | 'cold_full';
  *   to the waiters first, then to the arrival.
  * - Every request is admitted at once while `active < C_eff`.
  * - At `C_eff` a warm request waits in the warm queue (at most `max(4, C_eff)` waiters, up to 5 s), else it is
- *   refused (`warm_full`); a service at a limit of its own has at most `max(4, that limit)` of them. A buyer that already waits there gets a place only while at least two stay free and it
+ *   refused (`warm_full`); a service at a limit of its own has at most `max(4, that limit)` of them. A buyer that
+ *   already waits there gets a place, in the queue and among its service's, only while at least two stay free and it
  *   holds fewer than twice the free places, so one buyer's burst leaves room for other buyers.
  * - At `C_eff` a cold request passes a front door or is refused at once (`cold_full`). In order: the cold queue
  *   holds `max(4, C_eff)` (`hard_full`); its predicted wait is over 3 s with the queue empty, else over 2.4 s
@@ -31,7 +32,9 @@ export type LaneRefusal = 'warm_full' | 'cold_full';
  * - The predicted cold wait comes from `mu`, the mean slot holding time of successful (2xx) requests, and
  *   `wShare`, the warm share of released slots, plus the time for the slots in use over `C_eff` to free.
  *
- * A request that gives its slot back unused may queue again, for what is left of its first wait.
+ * A request that gives its slot back unused may queue again, for what is left of its first wait. One that lost its slot
+ * while it ran (`resume`) gets another at once, over the limit if need be: nothing else starts until the slots in use
+ * are under the limit again.
  *
  * The warm check sees only what a request carries: a Responses request that continues with `previous_response_id`
  * sends only its new items and is cold, and `tools` are not part of a prompt's boundaries.
@@ -227,8 +230,6 @@ export class SellerLanes {
   get queued(): number { return this._warmQueue.length + this._coldQueue.length; }
   /** The effective limit (`C_eff`). */
   get cap(): number { return this._ceff; }
-  /** Whether any individual service currently has a reduced cap below `announced`. */
-  get hasServiceCaps(): boolean { return this._serviceCaps.size > 0; }
   /** The effective limit for `service` (bounded by both global `C_eff` and any per-service cap). */
   serviceCap(service: string): number {
     const key = normalizeService(service);
@@ -281,7 +282,7 @@ export class SellerLanes {
 
   /**
    * Admit, hold in a queue, or refuse. An admitted request must be `release`d with its admission. `waitMs` is what an
-   * earlier admission of the same request left it to wait.
+   * earlier admission of the same request left it to wait; with 0 it never queues.
    */
   acquire(request: LaneRequest, signal?: AbortSignal, waitMs = Infinity): LaneAdmission | Promise<LaneAdmission> {
     if (signal?.aborted) return { admitted: false, cancelled: true, heldMs: 0 };
@@ -294,12 +295,14 @@ export class SellerLanes {
     if (normRequest.warm) this.stats.warmArrivals += 1;
     else this.stats.coldArrivals += 1;
     if (this._canAdmitService(service)) return this._admit(normRequest, now, holdMs);
+    if (holdMs <= 0) return this._refuse(normRequest.warm, 0);
     if (normRequest.warm) {
-      const free = Math.max(4, this._ceff) - this._warmQueue.length;
-      const serviceFull = this._serviceCaps.has(service)
-        && this._warmQueue.filter((w) => w.request.service === service).length >= Math.max(4, this.serviceCap(service));
-      const mine = this._warmQueue.filter((w) => w.request.buyer === normRequest.buyer).length;
-      if (free > 0 && !serviceFull && passesBuyerFairCap(mine, free)) {
+      const hasPlace = (waiting: Waiter[], cap: number): boolean => {
+        const free = Math.max(4, cap) - waiting.length;
+        return free > 0 && passesBuyerFairCap(waiting.filter((w) => w.request.buyer === normRequest.buyer).length, free);
+      };
+      if (hasPlace(this._warmQueue, this._ceff) && (!this._serviceCaps.has(service)
+        || hasPlace(this._warmQueue.filter((w) => w.request.service === service), this.serviceCap(service)))) {
         this.stats.warmQueued += 1;
         return this._enqueue(this._warmQueue, normRequest, now, holdMs, signal);
       }
@@ -312,6 +315,11 @@ export class SellerLanes {
     }
     this.stats.coldQueued += 1;
     return this._enqueue(this._coldQueue, normRequest, now, holdMs, signal);
+  }
+
+  /** A slot for a request that lost its own while it ran: at once, whatever the limit, so it is never refused midway. */
+  resume(request: LaneRequest): Extract<LaneAdmission, { admitted: true }> {
+    return this._admit(request, this._now(), 0);
   }
 
   /**
@@ -566,7 +574,7 @@ export class SellerLanes {
     if (!this._coldQueue.length) this._consecutiveWarm = 0;
   }
 
-  private _admit(request: LaneRequest, now: number, holdMs: number, heldMs = 0): LaneAdmission {
+  private _admit(request: LaneRequest, now: number, holdMs: number, heldMs = 0): Extract<LaneAdmission, { admitted: true }> {
     const service = normalizeService(request.service);
     this._activeByBuyer.set(request.buyer, (this._activeByBuyer.get(request.buyer) ?? 0) + 1);
     if (service) this._activeByService.set(service, (this._activeByService.get(service) ?? 0) + 1);

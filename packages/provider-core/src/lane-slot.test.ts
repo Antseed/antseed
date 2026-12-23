@@ -4,14 +4,15 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { PROVIDER_BUSY_HEADER } from '../../node/src/interfaces/seller-provider.js';
 import { SellerRequestHandler } from '../../node/src/seller-request-handler.js';
-import { decodeHttpResponse, encodeHttpRequest } from '../../node/src/proxy/request-codec.js';
+import { decodeHttpResponse, decodeHttpResponseChunk, encodeHttpRequest } from '../../node/src/proxy/request-codec.js';
 import { decodeFrame } from '../../node/src/p2p/message-protocol.js';
 import { MessageType } from '../../node/src/types/protocol.js';
+import { identityFromPrivateKeyHex } from '../../node/src/p2p/identity.js';
 import { AntAgentProvider } from '../../ant-agent/src/provider.js';
 import { BaseProvider } from './base-provider.js';
 import { SLOT_IDLE_MS } from './lane-slot.js';
 import type { HttpRelay, RelayConfig } from './http-relay.js';
-import type { SellerLanes } from './seller-lanes.js';
+import type { LaneAdmission, SellerLanes } from './seller-lanes.js';
 
 const SERVICE = 'test-model';
 
@@ -123,7 +124,7 @@ describe('a slot held for one request', () => {
     expect(lanes.active).toBe(0);
   });
 
-  it('is lost to a tool that never comes back, and a late call queues again', async () => {
+  it('is free for others while a tool takes too long, and is back at once for its next call', async () => {
     const { provider, lanes, take } = seller();
     const request = chat('r1', 'a');
     const slot = await take(request);
@@ -133,16 +134,26 @@ describe('a slot held for one request', () => {
     expect(lanes.active).toBe(1);
     vi.advanceTimersByTime(1);
     expect(lanes.active).toBe(0);
-    const other = await take(chat('r2', 'b'));
+    const other = lanes.acquire({ buyer: 'b', warm: false, matchedTokens: 0 }) as LaneAdmission;
+    expect(other.admitted).toBe(true);
     // Thirty idle seconds are no service time.
     expect(lanes.mu).toBe(2000);
-    const late = provider.handleRequest({ ...request });
-    await vi.advanceTimersByTimeAsync(5000);
-    expect((await late).statusCode).toBe(429);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    // Over the limit, without a wait: nobody else starts until both are done.
+    expect((await provider.handleRequest({ ...request })).statusCode).toBe(200);
+    expect(provider.getCapacity()).toEqual({ current: 2, max: 1 });
+    // Again idle for too long, and back again.
+    vi.advanceTimersByTime(SLOT_IDLE_MS);
+    expect((await provider.handleRequest({ ...request })).statusCode).toBe(200);
+    const waiting = lanes.acquire({ buyer: 'c', warm: true, matchedTokens: 3000 });
     slot.release();
-    expect(lanes.active).toBe(1);
-    other.release();
+    slot.release();
+    expect({ active: lanes.active, queued: lanes.queued }).toEqual({ active: 1, queued: 1 });
+    // Once the seller is done with the request, its mark is worth nothing.
+    expect((await provider.handleRequest({ ...request })).statusCode).toBe(429);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    lanes.release(other);
+    lanes.release(await waiting);
+    expect(lanes.active).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -235,13 +246,27 @@ describe('a provider with lanes', () => {
     expect((await provider.handleRequest(chat('probe', ''))).statusCode).toBe(200);
     expect(lanes.active).toBe(0);
     const slot = await take(chat('r1', 'a'));
-    const waiting = provider.handleRequest(chat('probe-2', ''));
-    await vi.advanceTimersByTimeAsync(3000);
-    const refused = await waiting;
+    const refused = await provider.handleRequest(chat('probe-2', ''));
     expect(refused.statusCode).toBe(429);
     // A health probe reads this as busy, not as a failing model.
     expect(refused.headers).toEqual({ 'content-type': 'application/json', [PROVIDER_BUSY_HEADER]: '1' });
     slot.release();
+  });
+
+  it('never queues a call without a slot, such as a health probe or one from an older node, also at a service\'s own limit', async () => {
+    const { provider, lanes, take, serve } = seller({ maxConcurrency: 4, allowedServices: ['model-a', 'model-b'] });
+    fetchMock.mockResolvedValueOnce(json(429));
+    await serve(chat('r0', 'a', 1, { model: 'model-a' }));
+    expect(lanes.serviceCap('model-a')).toBe(2);
+    const slots = [await take(chat('r1', 'a', 1, { model: 'model-a' })), await take(chat('r2', 'b', 1, { model: 'model-a' }))];
+    const paying = take(chat('r3', 'c', 1, { model: 'model-a' }));
+    const { mu, wShare } = lanes;
+    expect((await provider.handleRequest(chat('probe-a', '', 1, { model: 'model-a' }))).statusCode).toBe(429);
+    expect((await provider.handleRequest(chat('probe-b', '', 1, { model: 'model-b' }))).statusCode).toBe(200);
+    expect(lanes).toMatchObject({ queued: 1, active: 2, mu, wShare });
+    slots[0]!.release();
+    (await paying).release();
+    slots[1]!.release();
   });
 
   it('refuses a second request under an id still being served, and serves the id again afterwards', async () => {
@@ -402,26 +427,121 @@ describe('an agent on a slot', () => {
     expect(await other).toMatchObject({ admitted: true });
   });
 
-  it('loses it to a tool that stalls, and its late call sends nothing on it', async () => {
-    const { provider, lanes, take } = seller();
+  const sse = (...events: unknown[]) => new Response(
+    [...events.map((event) => `data: ${JSON.stringify(event)}\n\n`), 'data: [DONE]\n\n'].join(''),
+    { status: 200, headers: { 'content-type': 'text/event-stream' } },
+  );
+  const delta = (change: unknown, finish: string | null = null) => ({ choices: [{ index: 0, delta: change, finish_reason: finish }] });
+
+  /** A streamed agent answer through the seller: text, a tool call of `toolMs`, then more text. */
+  async function streamedAnswer(lanesOn: boolean, toolMs: number) {
+    const { provider, lanes } = seller({ lanes: lanesOn });
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValueOnce(sse(
+      delta({ role: 'assistant', content: 'Let me look. ' }),
+      delta({ tool_calls: [{ index: 0, id: 't1', type: 'function', function: { name: 'antseed_lookup', arguments: '{}' } }] }),
+      delta({}, 'tool_calls'),
+    )).mockResolvedValueOnce(sse(
+      delta({ role: 'assistant', content: 'It is 42.' }), delta({}, 'stop'), { choices: [], usage: { prompt_tokens: 500, completion_tokens: 20 } },
+    ));
+    let toolRuns = false;
+    const agent = agentOver(provider, () => new Promise((resolve) => { toolRuns = true; setTimeout(() => resolve('42'), toolMs); }));
+    const node = sellerNode(agent);
+    const body = new TextEncoder().encode(JSON.stringify({ model: SERVICE, stream: true, messages: [{ role: 'user', content: 'What is it?' }] }));
+    const sent = node.send(chat('r1', BUYER, 1, { body }));
+    await vi.waitFor(() => expect(toolRuns).toBe(true));
+    let other: LaneAdmission | undefined;
+    if (lanesOn && toolMs > SLOT_IDLE_MS) {
+      await vi.advanceTimersByTimeAsync(SLOT_IDLE_MS);
+      other = lanes.acquire({ buyer: 'b', warm: false, matchedTokens: 0 }) as LaneAdmission;
+      expect(other.admitted).toBe(true);
+    }
+    await vi.advanceTimersByTimeAsync(toolMs);
+    await sent;
+    if (lanesOn) expect(lanes.active).toBe(other ? 1 : 0);
+    if (other) lanes.release(other);
+    return { frames: node.frames, billed: node.billed, receipts: node.receipts };
+  }
+
+  it('streams one whole answer with one end, the same bill and the same receipt, also when its tool outlasts the slot and the seller is full', async () => {
+    const plain = await streamedAnswer(false, 1000);
+    expect(plain.frames.map((frame) => frame.type)).toEqual(['start', ...plain.frames.slice(1, -1).map(() => 'chunk'), 'end']);
+    const text = plain.frames.map((frame) => frame.text).join('');
+    expect(text).toContain('Let me look. ');
+    expect(text).toContain('It is 42.');
+    expect(text).not.toContain('antseed_lookup');
+    expect(plain.billed).toEqual([520n]);
+    expect(plain.receipts).toHaveLength(1);
+    expect(await streamedAnswer(true, 1000)).toEqual(plain);
+    expect(await streamedAnswer(true, SLOT_IDLE_MS + 5000)).toEqual(plain);
+  });
+
+  it('holds no slot for a tool that never returns', async () => {
+    const { provider, lanes, serve } = seller();
     fetchMock.mockResolvedValueOnce(toolCall());
-    let finishTool!: (result: string) => void;
-    const agent = agentOver(provider, () => new Promise((resolve) => { finishTool = resolve; }));
-    const request = chat('r1', 'a');
-    const slot = await take(request);
-    const running = agent.handleRequest(request);
-    await vi.waitFor(() => expect(finishTool).toBeDefined());
-    await vi.advanceTimersByTimeAsync(SLOT_IDLE_MS);
-    const other = await take(chat('r2', 'b'));
-    await provider.stop!();
-    finishTool('late');
-    expect((await running).statusCode).toBe(429);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    slot.release();
+    const execute = vi.fn(() => new Promise<string>(() => {}));
+    void sellerNode(agentOver(provider, execute)).send(chat('r1', BUYER));
+    await vi.waitFor(() => expect(execute).toHaveBeenCalled());
     expect(lanes.active).toBe(1);
-    other.release();
+    await vi.advanceTimersByTimeAsync(SLOT_IDLE_MS);
+    expect(lanes.active).toBe(0);
+    expect(await serve(chat('r2', 'b'))).toMatchObject({ statusCode: 200 });
   });
 });
+
+it.each([
+  ['event: error\ndata: {"type":"error","error":{"type":"overloaded_error"}}\n\n'],
+  ['event: response.failed\ndata: {"type":"response.failed","response":{"status":"failed"}}\n\n'],
+  ['data: {"error":{"message":"overloaded"}}\n\n'],
+])('learns nothing from a stream that starts with 200, reports an error and ends cleanly (%#)', async (event) => {
+  const { provider, lanes, serve } = seller();
+  const stream = (requestId: string, turns: number) => {
+    const request = chat(requestId, BUYER, turns);
+    return { ...request, body: new TextEncoder().encode(JSON.stringify({ ...JSON.parse(new TextDecoder().decode(request.body)) as object, stream: true })) };
+  };
+  const node = sellerNode(provider);
+  fetchMock.mockResolvedValueOnce(new Response(event, { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+  await node.send(stream('r1', 1));
+  expect(node.frames.at(-1)!.type).toBe('end');
+  expect(lanes).toMatchObject({ mu: 2000, active: 0 });
+  expect(await serve(chat('r2', BUYER, 2))).toMatchObject({ warm: false });
+  expect(await serve(chat('r3', BUYER, 3))).toMatchObject({ warm: true });
+});
+
+const BUYER = 'e'.repeat(40);
+
+/** The node's own request handler in front of a provider, with one buyer whose channel always pays: what it is sent and billed. */
+function sellerNode(provider: unknown) {
+  const billed: bigint[] = [];
+  const total = () => billed.reduce((sum, cost) => sum + cost, 0n);
+  const spm = {
+    connectionsClosed: false, hasSession: () => true, getChannelByPeer: () => ({ sessionId: 'session-1', authMax: '1000000' }),
+    getAcceptedCumulative: total, getCumulativeSpend: total, getEffectiveReserveMax: () => 1_000_000_000n, isChannelBlocked: () => false,
+    hasClosingChannel: () => false, waitForPendingAuths: async () => {}, isTopUpRunning: () => false, isTopUpPendingFor: () => false,
+    beginBillableRequest: () => {}, endBillableRequest: () => {}, recordSpend: (_id: string, cost: bigint) => { billed.push(cost); },
+    getPaymentRequirements: () => ({ minBudgetPerRequest: '1', suggestedAmount: '1' }), isOneOffChannel: () => false,
+  };
+  const handler = new SellerRequestHandler({
+    identity: identityFromPrivateKeyHex('11'.repeat(32)), providers: [provider as never], sellerPaymentManager: spm as never,
+    sessionTracker: null, channelsClient: {} as never, announcer: null, emit: () => false,
+  });
+  const frames: Array<{ type: 'start' | 'chunk' | 'end'; status?: number; text: string }> = [];
+  const receipts: Array<{ responseHash: string; statusCode: number; channelId: string | null }> = [];
+  const conn = { on: () => {}, hasRemoteCapability: () => true, remoteAddress: '203.0.113.7', send: (frame: Uint8Array) => {
+    const { message } = decodeFrame(frame)!;
+    if (message.type === MessageType.HttpResponse) {
+      const { statusCode, body } = decodeHttpResponse(message.payload);
+      frames.push({ type: 'start', status: statusCode, text: new TextDecoder().decode(body) });
+    } else if (message.type === MessageType.HttpResponseChunk || message.type === MessageType.HttpResponseEnd) {
+      const { data } = decodeHttpResponseChunk(message.payload);
+      frames.push({ type: message.type === MessageType.HttpResponseEnd ? 'end' : 'chunk', text: new TextDecoder().decode(data) });
+    }
+  } };
+  const verification = { sendResponseAuth: ({ responseHash, statusCode, channelId }: (typeof receipts)[number]) => { receipts.push({ responseHash, statusCode, channelId }); } };
+  const { mux } = handler.handleConnection(conn as never, BUYER, { sendNeedAuth: () => {}, sendPaymentRequired: () => {} } as never, verification as never);
+  const send = (request: SerializedHttpRequest) => mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest(request) } as never) as Promise<void>;
+  return { send, frames, billed, receipts };
+}
 
 it('gives back every slot, byte and billable hold, whatever ends the requests of several buyers', async () => {
   // A seller with lanes behind the node's own request handler, under more requests than it has slots.
