@@ -31,7 +31,6 @@ import {
   type Provider,
   type Prover,
   type ConfigField,
-  type MeteringRetentionStatus,
   type ReserveFailure,
   type SweepRelayFailure,
   resolveChainConfig,
@@ -64,7 +63,6 @@ import { AntAgentProvider, loadAntAgent, type AntAgentDefinition } from '@antsee
 import { WORKER_E2E_CAPABILITY } from '@antseed/node/worker-e2e'
 import { resolvePluginPackage } from '../../../plugins/registry.js'
 import { startupReachabilityWarning } from './reachability.js'
-import { meteringRetentionLine } from './metering-retention.js'
 import { fillProviders, initializeProvider } from './provider-init.js'
 import { restoreDivergedCapabilities } from './same-name-capabilities.js'
 import { redact, redactUrlsIn, sharedChainProvider } from '../../../proxy/chain-rpc.js'
@@ -1063,6 +1061,9 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       const inboundIdleTimeoutMs = parseOptionalNonNegativeIntegerEnv(process.env['ANTSEED_INBOUND_IDLE_TIMEOUT_MS'])
         ?? effectiveSellerConfig.inboundIdleTimeoutMs
       const meteringRetentionDays = effectiveSellerConfig.meteringRetentionDays
+      if (meteringRetentionDays !== undefined) {
+        console.log(chalk.dim(`  metering retention: set to ${meteringRetentionDays} day(s)`))
+      }
       if (inboundIdleTimeoutMs !== undefined) {
         console.log(chalk.dim(`  idle buyer connections: ${inboundIdleTimeoutMs === 0 ? 'kept' : `closed after ${Math.round(inboundIdleTimeoutMs / 60_000)} min`}`))
       }
@@ -1223,6 +1224,11 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         console.log(chalk.dim(`  Verifier prover embedded: ${prover.name}`))
       }
 
+      // Before start, so a store that cannot be opened is reported too.
+      node.on('metering:retention-warning', ({ message }: { message: string }) => {
+        console.warn(chalk.yellow(`Metering retention: ${message.replace(/\s+/g, ' ').slice(0, 300)}`))
+      })
+
       try {
         await node.start()
         nodeSpinner.succeed(chalk.green('Seeding active'))
@@ -1236,19 +1242,6 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         }
         if (requestedVerifierIds.length > 0) {
           console.log(chalk.dim(`  Verifiers advertised: ${requestedVerifierIds.join(', ')}`))
-        }
-        if (meteringRetentionDays !== undefined) {
-          let working = false
-          // Warn on each failed pass (daily at most); say the first success and any recovery, not the ones after.
-          const report = (status: MeteringRetentionStatus | null) => {
-            if (!status || status.state === 'pending' || (status.state === 'ok' && working)) return
-            working = status.state === 'ok'
-            const line = `  ${meteringRetentionLine(meteringRetentionDays, status.failure)}`
-            if (status.failure) console.warn(chalk.yellow(line))
-            else console.log(chalk.dim(line))
-          }
-          report(node.meteringRetention)
-          node.on('metering:retention', report)
         }
       } catch (err) {
         nodeSpinner.fail(chalk.red(`Failed to start seeding: ${(err as Error).message}`))

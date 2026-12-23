@@ -320,7 +320,7 @@ export interface SellerCLIConfig {
   inboundIdleTimeoutMs?: number;
   /**
    * Keep metering records (requests, receipts and sessions, each naming the buyer) this many days:
-   * finished sessions older than that are deleted whole, on start and once a day. A session the seller
+   * finished sessions older than that are deleted whole, shortly after start and once a day. A session the seller
    * is serving, those of a buyer whose payment channel is not known to have ended, and those from
    * before the local payment channel store are kept whatever their age. Unset: kept forever.
    */

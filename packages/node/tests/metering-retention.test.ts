@@ -2,10 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { MeteringStorage } from '../src/metering/storage.js';
-import { startMeteringRetention, type MeteringRetentionStatus } from '../src/metering/retention.js';
+import { MeteringStorage, type PruneFinishedSessionsOptions } from '../src/metering/storage.js';
+import { METERING_RETENTION_STARTUP_DELAY_MS, MeteringRetention } from '../src/metering/retention.js';
 import { AntseedNode } from '../src/node.js';
 import { ChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from '../src/payments/index.js';
+import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
+import type { Provider } from '../src/interfaces/seller-provider.js';
 import type { MeteringEvent, SessionMetrics, TokenCount, UsageReceipt } from '../src/types/metering.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -60,13 +62,14 @@ describe('MeteringStorage.pruneFinishedSessions', () => {
   beforeEach(() => { storage = new MeteringStorage(':memory:'); });
   afterEach(() => { storage.close(); });
 
-  const prune = (options: { olderThanMs?: number; keep?: string[]; live?: string[]; channelHistoryStartMs?: number; batchSize?: number; signal?: AbortSignal } = {}) =>
+  const prune = (options: { olderThanMs?: number; keep?: string[]; live?: string[]; channelHistoryStartMs?: number; batchSize?: number; batchRows?: number; signal?: AbortSignal } = {}) =>
     storage.pruneFinishedSessions({
       olderThanMs: options.olderThanMs ?? NOW - 30 * DAY_MS,
       keepBuyerPeerIds: () => options.keep ?? [],
       liveSessionIds: () => options.live ?? [],
       channelHistoryStartMs: options.channelHistoryStartMs ?? 0,
       ...(options.batchSize !== undefined ? { batchSize: options.batchSize } : {}),
+      ...(options.batchRows !== undefined ? { batchRows: options.batchRows } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
     });
 
@@ -155,6 +158,16 @@ describe('MeteringStorage.pruneFinishedSessions', () => {
     expect(left(storage, 'unsaved').events).toBe(0);
   });
 
+  it('dates an unsaved session by its first record, event or receipt', async () => {
+    // The channel history starts between the two, so nothing tells whether its channel ended.
+    storage.insertEvent(event('split-event', 'split-session', 'buyer', OLD));
+    storage.insertReceipt(receipt('split-receipt', 'split-session', 'buyer', OLD + 10));
+    expect(await prune({ channelHistoryStartMs: OLD + 5 })).toMatchObject({ eventsDeleted: 0, receiptsDeleted: 0, unknownChannelSessions: true });
+    expect(left(storage, 'split')).toEqual({ session: false, events: 1, receipts: 1 });
+
+    expect(await prune({ channelHistoryStartMs: OLD })).toMatchObject({ eventsDeleted: 1, receiptsDeleted: 1, unknownChannelSessions: false });
+  });
+
   it('works in batches, lets other work run between them, and stops when asked', async () => {
     for (let i = 0; i < 5; i += 1) seed(storage, `s${i}`, 'buyer', OLD + 1_000);
     const abort = new AbortController();
@@ -163,6 +176,65 @@ describe('MeteringStorage.pruneFinishedSessions', () => {
     expect(await running).toMatchObject({ sessionsDeleted: 2 });
     expect(await prune({ batchSize: 0 })).toMatchObject({ sessionsDeleted: 3 });
     expect(storage.getPrunedTotals()).toMatchObject({ requests: 5, sessions: 5 });
+  });
+
+  it('uses the default limits for a batch size that is not a number', async () => {
+    const firstBatch = async (limits: Pick<PruneFinishedSessionsOptions, 'batchSize' | 'batchRows'>) => {
+      const abort = new AbortController();
+      const running = prune({ ...limits, signal: abort.signal });
+      abort.abort();
+      return (await running).sessionsDeleted;
+    };
+    // 100 sessions by default.
+    for (let i = 0; i < 201; i += 1) seed(storage, `s${i}`, 'buyer', OLD + 1_000);
+    expect(await firstBatch({ batchSize: NaN })).toBe(100);
+    expect(await firstBatch({ batchSize: Infinity })).toBe(100);
+    expect(await firstBatch({ batchSize: NaN })).toBe(1);
+
+    // 5,000 rows by default: two of these sessions.
+    for (let i = 0; i < 5; i += 1) {
+      for (let j = 0; j < 2_500; j += 1) storage.insertEvent(event(`large-${i}-${j}`, `large-${i}`, 'buyer', OLD));
+      storage.upsertSession(session(`large-${i}`, 'buyer', OLD, OLD + 1_000));
+    }
+    expect(await firstBatch({ batchRows: NaN })).toBe(2);
+    expect(await firstBatch({ batchRows: Infinity })).toBe(2);
+  });
+
+  it('ends a batch at its row limit, but never splits a session', async () => {
+    // An event and a receipt each: a second session would pass the limit of three rows, and fits one of four.
+    for (let i = 0; i < 5; i += 1) seed(storage, `s${i}`, 'buyer', OLD + 1_000);
+    for (const [batchRows, sessionsDeleted] of [[3, 1], [4, 2]] as const) {
+      const abort = new AbortController();
+      const running = prune({ batchRows, signal: abort.signal });
+      abort.abort();
+      expect(await running).toMatchObject({ sessionsDeleted, eventsDeleted: sessionsDeleted, receiptsDeleted: sessionsDeleted });
+    }
+
+    // Alone over the limit, and first by id: it goes whole, and the batch ends with it.
+    for (let i = 0; i < 5; i += 1) storage.insertEvent(event(`large-${i}`, 'a-large-session', 'buyer', OLD));
+    storage.upsertSession(session('a-large-session', 'buyer', OLD, OLD + 1_000));
+    storage.upsertSession(session('b-empty-session', 'buyer', OLD, OLD + 1_000));
+    const abort = new AbortController();
+    const large = prune({ batchRows: 3, signal: abort.signal });
+    abort.abort();
+    expect(await large).toMatchObject({ sessionsDeleted: 1, eventsDeleted: 5, receiptsDeleted: 0 });
+    expect(storage.getEventsBySession('a-large-session')).toHaveLength(0);
+
+    // The sessions left for later batches are not skipped.
+    expect(await prune({ batchRows: 3 })).toMatchObject({ sessionsDeleted: 3 });
+    expect(storage.getPrunedTotals()).toMatchObject({ requests: 10, sessions: 7 });
+  });
+
+  it('deletes nothing once aborted, and ends quietly when the store closes between batches', async () => {
+    for (let i = 0; i < 3; i += 1) seed(storage, `s${i}`, 'buyer', OLD + 1_000);
+    const abort = new AbortController();
+    abort.abort();
+    expect(await prune({ signal: abort.signal })).toMatchObject({ sessionsDeleted: 0, eventsDeleted: 0 });
+
+    const running = prune({ batchSize: 1 });
+    storage.close();
+    expect(await running).toMatchObject({ sessionsDeleted: 1 });
+    expect(await prune()).toMatchObject({ sessionsDeleted: 0 });
   });
 
   it('reads the kept buyers and live sessions again for every batch', async () => {
@@ -193,6 +265,13 @@ describe('MeteringStorage.pruneFinishedSessions', () => {
     expect(storage.getPrunedTotals().receiptRevenueCents).toBeCloseTo(0.2);
   });
 
+  it('keeps no rowid mark when the first prune ever takes the newest rows', async () => {
+    seed(storage, 'only', 'buyer', OLD + 1_000);
+    await prune();
+    // Their rowids are given out again: a mark left here would make the exporter start over after every later prune.
+    expect(storage.getPrunedTotals()).toMatchObject({ revision: 1, generation: 1, requests: 1, maxEventRowid: 0, maxReceiptRowid: 0 });
+  });
+
   it('counts no revenue for a failed request', async () => {
     storage.upsertSession(session('failed-session', 'buyer', OLD, OLD + 1_000));
     storage.insertEvent({ ...event('failed', 'failed-session', 'buyer', OLD), statusCode: 500 });
@@ -221,32 +300,70 @@ const nothing = { eventsDeleted: 0, receiptsDeleted: 0, verificationsDeleted: 0,
 describe('metering retention schedule', () => {
   afterEach(() => { vi.useRealTimers(); });
 
-  it('prunes on start and once a day until stopped, and reports how each pass went', async () => {
+  it('prunes shortly after start and once a day until stopped, and warns when old records are left', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
     const pruneFinishedSessions = vi.fn()
       .mockRejectedValueOnce(new Error('database is locked'))
       .mockResolvedValueOnce({ ...nothing, unknownChannelSessions: true })
       .mockResolvedValue(nothing);
-    const onPass = vi.fn();
-    const stop = startMeteringRetention({
+    const onWarning = vi.fn();
+    const retention = new MeteringRetention({
       metering: { pruneFinishedSessions }, retentionDays: 30, openChannelBuyers: () => [], liveSessionIds: () => [],
-      channelHistoryStart: () => 5, onPass,
+      channelHistoryStart: () => 5, onWarning,
     });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(pruneFinishedSessions).toHaveBeenLastCalledWith(expect.objectContaining({ olderThanMs: NOW - 30 * DAY_MS, channelHistoryStartMs: 5 }));
-    expect(onPass).toHaveBeenLastCalledWith({ reason: 'prune', error: 'database is locked' });
+    retention.start();
+    await vi.advanceTimersByTimeAsync(METERING_RETENTION_STARTUP_DELAY_MS - 1);
+    expect(pruneFinishedSessions).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1);
+    const firstPassAt = NOW + METERING_RETENTION_STARTUP_DELAY_MS;
+    expect(pruneFinishedSessions).toHaveBeenLastCalledWith(expect.objectContaining({ olderThanMs: firstPassAt - 30 * DAY_MS, channelHistoryStartMs: 5 }));
+    expect(onWarning).toHaveBeenLastCalledWith(expect.stringContaining('database is locked'));
 
     await vi.advanceTimersByTimeAsync(DAY_MS);
-    expect(pruneFinishedSessions).toHaveBeenLastCalledWith(expect.objectContaining({ olderThanMs: NOW - 29 * DAY_MS }));
-    expect(onPass).toHaveBeenLastCalledWith(expect.objectContaining({ reason: 'channel-history' }));
+    expect(pruneFinishedSessions).toHaveBeenLastCalledWith(expect.objectContaining({ olderThanMs: firstPassAt - 29 * DAY_MS }));
+    expect(onWarning).toHaveBeenLastCalledWith(expect.stringContaining('payment channel store'));
 
-    await vi.advanceTimersByTimeAsync(DAY_MS);
-    expect(onPass).toHaveBeenLastCalledWith(null);
-
-    stop();
     await vi.advanceTimersByTimeAsync(DAY_MS);
     expect(pruneFinishedSessions).toHaveBeenCalledTimes(3);
+    expect(onWarning).toHaveBeenCalledTimes(2);
+
+    await retention.stop();
+    await vi.advanceTimersByTimeAsync(DAY_MS);
+    expect(pruneFinishedSessions).toHaveBeenCalledTimes(3);
+  });
+
+  it('aborts a pass in progress on stop, and waits for it', async () => {
+    vi.useFakeTimers();
+    let endPass = (): void => {};
+    const passEnds = new Promise<void>((resolve) => { endPass = resolve; });
+    let aborted = false;
+    const pruneFinishedSessions = vi.fn(async ({ signal }: PruneFinishedSessionsOptions) => {
+      signal!.addEventListener('abort', () => { aborted = true; }, { once: true });
+      await passEnds;
+      return { ...nothing, unknownChannelSessions: true };
+    });
+    const onWarning = vi.fn();
+    const retention = new MeteringRetention({
+      metering: { pruneFinishedSessions }, retentionDays: 30, openChannelBuyers: () => [], liveSessionIds: () => [],
+      channelHistoryStart: () => 0, onWarning,
+    });
+    retention.start();
+    await vi.advanceTimersByTimeAsync(METERING_RETENTION_STARTUP_DELAY_MS);
+    expect(pruneFinishedSessions).toHaveBeenCalledTimes(1);
+    expect(aborted).toBe(false);
+
+    let stopped = false;
+    const stopping = retention.stop().then(() => { stopped = true; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(aborted).toBe(true);
+    expect(stopped).toBe(false);
+    endPass();
+    await stopping;
+    expect(onWarning).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(DAY_MS);
+    expect(pruneFinishedSessions).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -254,20 +371,23 @@ describe('AntseedNode metering retention', () => {
   type RetentionInternals = {
     _metering: MeteringStorage | null;
     _channelStore: ChannelStore | null;
+    _started: boolean;
+    _startSeller: () => Promise<void>;
+    _meteringRetention: MeteringRetention | null;
     _startMeteringRetention(dataDir: string): void;
-    _stopMeteringRetention: (() => void) | null;
+    _stopMeteringRetention(): Promise<void>;
   };
 
   let dataDir: string;
   let storage: MeteringStorage;
-  let stop: (() => void) | null;
+  let stop: (() => Promise<void>) | null;
   beforeEach(() => {
     dataDir = mkdtempSync(join(tmpdir(), 'metering-retention-'));
     storage = new MeteringStorage(':memory:');
     stop = null;
   });
-  afterEach(() => {
-    stop?.();
+  afterEach(async () => {
+    await stop?.();
     storage.close();
     rmSync(dataDir, { recursive: true, force: true });
   });
@@ -278,17 +398,18 @@ describe('AntseedNode metering retention', () => {
     }
   });
 
-  /** Start retention on a node with `storage`, and wait for its first pass. */
-  async function firstPass(channels: ChannelStore | null = null, dir = dataDir, metering: MeteringStorage | null = storage): Promise<MeteringRetentionStatus | null> {
+  /** Start retention on a node with `storage`, run its first pass now, and return the warnings. */
+  async function firstPass(channels: ChannelStore | null = null, dir = dataDir, metering: MeteringStorage | null = storage): Promise<string[]> {
     const node = new AntseedNode({ role: 'seller', meteringRetentionDays: 30 });
     const internals = node as unknown as RetentionInternals;
     internals._metering = metering;
     internals._channelStore = channels;
-    const reported = new Promise<MeteringRetentionStatus>((resolve) => { node.on('metering:retention', resolve); });
+    const warnings: string[] = [];
+    node.on('metering:retention-warning', ({ message }: { message: string }) => { warnings.push(message); });
     internals._startMeteringRetention(dir);
-    stop = internals._stopMeteringRetention;
-    expect(await reported).toEqual(node.meteringRetention);
-    return node.meteringRetention;
+    stop = () => internals._stopMeteringRetention();
+    await internals._meteringRetention?.runOnce();
+    return warnings;
   }
 
   function sellerChannel(sessionByte: string, peerId: string, overrides: Partial<StoredChannel> = {}): StoredChannel {
@@ -328,11 +449,11 @@ describe('AntseedNode metering retention', () => {
       channels.updateChannelStatus('0x' + 'a4'.repeat(32), CHANNEL_STATUS.TIMEOUT, '0');
       channels.upsertChannel(sellerChannel('a5', 'buyer-done', { status: CHANNEL_STATUS.SETTLED, settledAt: Date.now(), settledAmount: '0' }));
 
-      expect(await firstPass(channels)).toEqual({ state: 'ok', failure: null });
+      expect(await firstPass(channels)).toEqual([]);
       const kept = ['done', 'paid', 'video', 'timeout', 'ended'].filter((name) => left(storage, name).session);
       expect(kept).toEqual(['paid', 'video', 'timeout']);
     } finally {
-      stop?.();
+      await stop?.();
       channels.close();
     }
   });
@@ -345,7 +466,7 @@ describe('AntseedNode metering retention', () => {
     seedOld('done', 'buyer-done');
     seedOld('paid', 'buyer-paid');
 
-    expect(await firstPass()).toEqual({ state: 'ok', failure: null });
+    expect(await firstPass()).toEqual([]);
     expect(left(storage, 'done').session).toBe(false);
     expect(left(storage, 'paid').session).toBe(true);
   });
@@ -353,9 +474,87 @@ describe('AntseedNode metering retention', () => {
   it('keeps the sessions when the channel store is missing, also once a new one took its place', async () => {
     seedOld('paid', 'buyer-paid');
     for (const run of ['the store is created', 'the store from the last run is there']) {
-      expect(await firstPass(), run).toMatchObject({ state: 'failed', failure: { reason: 'channel-history' } });
+      expect(await firstPass(), run).toEqual([expect.stringContaining('from before the local payment channel store')]);
       expect(left(storage, 'paid').session).toBe(true);
-      stop?.();
+      await stop?.();
+    }
+  });
+
+  it('starts only once the seller has started, however long that takes', async () => {
+    vi.useFakeTimers();
+    try {
+      const newNode = () => new AntseedNode({
+        role: 'seller', meteringRetentionDays: 30, dataDir, identity: identityFromPrivateKeyHex('11'.repeat(32)), noOfficialBootstrap: true,
+      });
+      const pruneFinishedSessions = vi.spyOn(storage, 'pruneFinishedSessions').mockResolvedValue({
+        eventsDeleted: 0, receiptsDeleted: 0, verificationsDeleted: 0, sessionsDeleted: 0, unknownChannelSessions: false,
+      });
+
+      const failing = newNode();
+      const failingInternals = failing as unknown as RetentionInternals;
+      failingInternals._startSeller = async () => { throw new Error('DHT bind failed'); };
+      const startRetention = vi.spyOn(failingInternals, '_startMeteringRetention');
+      await expect(failing.start()).rejects.toThrow('DHT bind failed');
+      expect(startRetention).not.toHaveBeenCalled();
+
+      const node = newNode();
+      const internals = node as unknown as RetentionInternals;
+      let finishStart = (): void => {};
+      const sellerStarts = new Promise<void>((resolve) => { finishStart = resolve; });
+      internals._startSeller = async () => {
+        internals._metering = storage;
+        await sellerStarts;
+      };
+      const starting = node.start();
+      await vi.advanceTimersByTimeAsync(2 * METERING_RETENTION_STARTUP_DELAY_MS);
+      expect(internals._meteringRetention).toBeNull();
+      finishStart();
+      await starting;
+      stop = () => node.stop();
+      expect(pruneFinishedSessions).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(METERING_RETENTION_STARTUP_DELAY_MS);
+      expect(pruneFinishedSessions).toHaveBeenCalledTimes(1);
+      await node.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('is not disturbed by a warning listener that throws', async () => {
+    seedOld('old', 'buyer-old');
+    for (const metering of [null, storage]) {
+      const node = new AntseedNode({ role: 'seller', meteringRetentionDays: 30 });
+      const internals = node as unknown as RetentionInternals;
+      internals._metering = metering;
+      const listener = vi.fn(() => { throw new Error('listener failed'); });
+      node.on('metering:retention-warning', listener);
+      stop = () => internals._stopMeteringRetention();
+      // Without a metering store it warns at once, otherwise after a pass that kept a session.
+      expect(() => internals._startMeteringRetention(dataDir)).not.toThrow();
+      await internals._meteringRetention?.runOnce();
+      expect(listener).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('starts no pass while the node shuts down', async () => {
+    vi.useFakeTimers();
+    try {
+      const node = new AntseedNode({ role: 'seller', meteringRetentionDays: 30, dataDir });
+      const internals = node as unknown as RetentionInternals;
+      internals._metering = storage;
+      internals._started = true;
+      // A provider that takes longer to stop than the first pass waits.
+      node.registerProvider({
+        name: 'slow', stop: () => new Promise<void>((resolve) => { setTimeout(resolve, 2 * METERING_RETENTION_STARTUP_DELAY_MS); }),
+      } as unknown as Provider);
+      const pruneFinishedSessions = vi.spyOn(storage, 'pruneFinishedSessions');
+      internals._startMeteringRetention(dataDir);
+      const stopping = node.stop();
+      await vi.advanceTimersByTimeAsync(2 * METERING_RETENTION_STARTUP_DELAY_MS);
+      await stopping;
+      expect(pruneFinishedSessions).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
     }
   });
 
@@ -364,12 +563,12 @@ describe('AntseedNode metering retention', () => {
     const unset = new AntseedNode({ role: 'seller' });
     (unset as unknown as RetentionInternals)._metering = storage;
     (unset as unknown as RetentionInternals)._startMeteringRetention(dataDir);
-    expect(unset.meteringRetention).toBeNull();
+    expect((unset as unknown as RetentionInternals)._meteringRetention).toBeNull();
     // A file where the data directory should be: the payments store cannot be created under it.
     const blocked = join(dataDir, 'blocked');
     writeFileSync(blocked, '');
-    expect(await firstPass(null, blocked)).toMatchObject({ state: 'failed', failure: { reason: 'channel-store' } });
-    expect(await firstPass(null, dataDir, null)).toMatchObject({ state: 'failed', failure: { reason: 'metering-store' } });
+    expect(await firstPass(null, blocked)).toEqual([expect.stringContaining('payment channel store could not be opened')]);
+    expect(await firstPass(null, dataDir, null)).toEqual([expect.stringContaining('metering.db could not be opened')]);
     expect(left(storage, 'done').session).toBe(true);
   });
 });

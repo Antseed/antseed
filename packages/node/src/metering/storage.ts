@@ -159,8 +159,10 @@ export interface PruneFinishedSessionsOptions {
   channelHistoryStartMs: number;
   /** Stops between batches. */
   signal?: AbortSignal;
-  /** Sessions looked at per transaction. */
+  /** Sessions looked at per transaction, at most. */
   batchSize?: number;
+  /** Events and receipts per transaction, at most, unless one session alone has more. */
+  batchRows?: number;
 }
 
 export interface PruneFinishedSessionsResult {
@@ -173,6 +175,8 @@ export interface PruneFinishedSessionsResult {
 }
 
 const PRUNE_SESSIONS_PER_BATCH = 100;
+/** Bounds how long a batch holds the event loop. A session is never split, so one larger than this still goes in one batch. */
+const PRUNE_ROWS_PER_BATCH = 5_000;
 
 /** Rows a filtered request-log page walks before handing back a continuation. */
 const DEFAULT_EVENT_SCAN_LIMIT = 5_000;
@@ -886,10 +890,15 @@ export class MeteringStorage {
    * adds what it deletes to `getPrunedTotals`, and lets other work run in between.
    */
   async pruneFinishedSessions(options: PruneFinishedSessionsOptions): Promise<PruneFinishedSessionsResult> {
-    const limit = Math.max(1, Math.trunc(options.batchSize ?? PRUNE_SESSIONS_PER_BATCH));
+    // At least 1, and never NaN: a batch that takes no session would repeat forever.
+    const limit = (value: number | undefined, fallback: number) =>
+      Math.max(1, Math.trunc(value !== undefined && Number.isFinite(value) ? value : fallback));
+    const sessionLimit = limit(options.batchSize, PRUNE_SESSIONS_PER_BATCH);
+    const rowLimit = limit(options.batchRows, PRUNE_ROWS_PER_BATCH);
     const result: PruneFinishedSessionsResult = {
       eventsDeleted: 0, receiptsDeleted: 0, verificationsDeleted: 0, sessionsDeleted: 0, unknownChannelSessions: false,
     };
+    if (!this.db.open || options.signal?.aborted) return result;
     const expired = `s.started_at < @cutoff AND COALESCE(s.ended_at, s.started_at) < @cutoff
       AND lower(s.buyer_peer_id) NOT IN (SELECT value FROM json_each(@keep))
       AND s.session_id NOT IN (SELECT value FROM json_each(@live))
@@ -915,35 +924,48 @@ export class MeteringStorage {
     };
 
     const savedSessions = 'SELECT * FROM sessions WHERE session_id IN (SELECT value FROM json_each(@ids))';
-    const unsavedSessions = (table: string) => `
-      SELECT session_id, buyer_peer_id, MIN(timestamp) AS started_at, NULL AS ended_at FROM ${table}
-      WHERE session_id IN (SELECT value FROM json_each(@ids) WHERE value NOT IN (SELECT session_id FROM sessions WHERE session_id = value))
+    const unsavedIds = '(SELECT value FROM json_each(@ids) WHERE value NOT IN (SELECT session_id FROM sessions WHERE session_id = value))';
+    // Started with its first record of either kind: its event is written before its receipt.
+    const unsavedSessions = `
+      SELECT session_id, buyer_peer_id, MIN(timestamp) AS started_at, NULL AS ended_at FROM (
+        SELECT session_id, buyer_peer_id, timestamp FROM metering_events WHERE session_id IN ${unsavedIds}
+        UNION ALL
+        SELECT session_id, buyer_peer_id, timestamp FROM usage_receipts WHERE session_id IN ${unsavedIds}
+      )
       GROUP BY session_id
     `;
-    const sweeps = [
-      { table: 'sessions', prune: deleteExpired(savedSessions) },
-      { table: 'metering_events', prune: deleteExpired(unsavedSessions('metering_events')) },
-      { table: 'usage_receipts', prune: deleteExpired(unsavedSessions('usage_receipts')) },
-    ];
-    for (const { table, prune } of sweeps) {
+    // Stops counting just past the limit, so a session of any size is cheap to weigh.
+    const countRows = this.db.prepare(`
+      SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM metering_events WHERE session_id = @id LIMIT @max))
+        + (SELECT COUNT(*) FROM (SELECT 1 FROM usage_receipts WHERE session_id = @id LIMIT @max))
+    `).pluck();
+    const sweeps = (['sessions', 'metering_events', 'usage_receipts'] as const).map((table) => {
+      const prune = deleteExpired(table === 'sessions' ? savedSessions : unsavedSessions);
       // Steps through the session index from one id to the next, whatever the number of records in each.
       const nextId = this.db.prepare(`SELECT MIN(session_id) FROM ${table} WHERE session_id > ?`).pluck();
-      const pruneBatch = this.db.transaction((after: string): string | null => {
+      return this.db.transaction((after: string): string | null => {
         const ids: string[] = [];
-        let id = nextId.get(after) as string | null;
-        while (id !== null) {
+        let rows = 0;
+        let last = after;
+        let id = nextId.get(last) as string | null;
+        while (id !== null && ids.length < sessionLimit) {
+          rows += countRows.get({ id, max: rowLimit + 1 }) as number;
+          // The first session always goes in, whatever its size.
+          if (ids.length > 0 && rows > rowLimit) break;
           ids.push(id);
-          if (ids.length === limit) break;
-          id = nextId.get(id) as string | null;
+          last = id;
+          id = nextId.get(last) as string | null;
         }
         if (ids.length > 0) prune(ids);
-        return id;
+        return id === null ? null : last;
       });
+    });
+    for (const pruneBatch of sweeps) {
       for (let last: string | null = ''; last !== null;) {
+        // The pass may have been stopped, or the store closed, since the last batch.
+        if (!this.db.open || options.signal?.aborted) return result;
         last = pruneBatch(last);
         await new Promise((resolve) => setImmediate(resolve));
-        // The store may be closed from here on.
-        if (options.signal?.aborted) return result;
       }
     }
     return result;
@@ -975,7 +997,8 @@ export class MeteringStorage {
         receipt_revenue_cents, sessions, max_event_rowid, max_receipt_rowid
       ) VALUES (
         1, 1, @reused, @requests, @totalTokens, @inputTokens, @outputTokens,
-        @receiptRevenueCents, @sessions, @maxEventRowid, @maxReceiptRowid
+        @receiptRevenueCents, @sessions,
+        CASE WHEN @reused THEN 0 ELSE @maxEventRowid END, CASE WHEN @reused THEN 0 ELSE @maxReceiptRowid END
       )
       ON CONFLICT(id) DO UPDATE SET
         revision = revision + 1,
@@ -995,15 +1018,15 @@ export class MeteringStorage {
       const receiptTotals = sumReceipts.get(ids) as Pick<PrunedTotals, 'receiptRevenueCents' | 'maxReceiptRowid'>;
       const eventTotals = sumEvents.get(ids) as Pick<PrunedTotals, 'requests' | 'totalTokens' | 'inputTokens' | 'outputTokens' | 'maxEventRowid'>;
       result.verificationsDeleted += deleteVerifications.run(ids).changes;
-      result.receiptsDeleted += deleteReceipts.run(ids).changes;
-      result.eventsDeleted += deleteEvents.run(ids).changes;
+      const receipts = deleteReceipts.run(ids).changes;
+      result.receiptsDeleted += receipts;
+      const events = deleteEvents.run(ids).changes;
+      result.eventsDeleted += events;
       const sessions = deleteSessions.run(ids).changes;
       result.sessionsDeleted += sessions;
-      const left = this.getMaxRowids();
-      addTotals.run({
-        ...receiptTotals, ...eventTotals, sessions,
-        reused: left.events < newest.events || left.receipts < newest.receipts ? 1 : 0,
-      });
+      const newestDeleted = (events > 0 && eventTotals.maxEventRowid === newest.events)
+        || (receipts > 0 && receiptTotals.maxReceiptRowid === newest.receipts);
+      addTotals.run({ ...receiptTotals, ...eventTotals, sessions, reused: newestDeleted ? 1 : 0 });
     };
   }
 

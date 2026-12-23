@@ -164,7 +164,7 @@ const yieldToLoop = () => new Promise<void>((resolve) => setImmediate(resolve))
  * Per-UTC-day usage from metering.db. A busy seller's metering DB runs to
  * gigabytes, so only bounded day ranges are queried (indexed on timestamp),
  * finished days are kept until retention prunes the DB, and today is re-read at most every
- * `todayTtlMs`. The loop yields between queries so a host serving other
+ * `todayTtlMs`. The loop yields between days so a host serving other
  * requests (the gateway) keeps answering.
  */
 export class SellerUsageReader {
@@ -208,12 +208,15 @@ export class SellerUsageReader {
         const entry: SellerUsageDay = { day, requests: 0, tokens: 0, sessions: 0, revenueUsd: 0 }
         if (metering) {
           const end = day + DAY_MS
-          const events = metering.getEventTokenSummary(day, end)
-          entry.requests = events.totalRequests
-          entry.tokens = events.totalTokens
-          entry.sessions = metering.getSessionSummary(day, end).channelCount
-          // Not getTotalCost: receipts are floored at a cent each, and failed requests carry one.
-          entry.revenueUsd = metering.getRevenueCents(day, end) / 100
+          // One snapshot, so a prune cannot land between the day's reads.
+          metering.readSnapshot(() => {
+            const events = metering.getEventTokenSummary(day, end)
+            entry.requests = events.totalRequests
+            entry.tokens = events.totalTokens
+            entry.sessions = metering.countSessions(day, end)
+            // Not getTotalCost: receipts are floored at a cent each, and failed requests carry one.
+            entry.revenueUsd = metering.getRevenueCents(day, end) / 100
+          })
           await yieldToLoop()
         }
         this._days.set(key, { entry, readAt: now, prunes })

@@ -18,7 +18,7 @@ import type {
   SerializedHttpResponse,
 } from "./types/http.js";
 import { MeteringStorage } from "./metering/storage.js";
-import { startMeteringRetention, type MeteringRetentionFailure, type MeteringRetentionStatus } from "./metering/retention.js";
+import { MeteringRetention } from "./metering/retention.js";
 import { ResourceOwnershipStore } from "./resources/resource-ownership-store.js";
 import { ReceiptGenerator } from "./metering/receipt-generator.js";
 import {
@@ -494,12 +494,13 @@ export interface NodeConfig {
   /**
    * Seller only: keep metering records (requests, receipts, sessions, each
    * naming a buyer) this many days. Finished sessions older than that are
-   * deleted whole, in the background on start and once a day. Kept whatever
+   * deleted whole, in the background shortly after start and once a day. Kept whatever
    * their age: a session it is serving, those of a buyer whose payment channel
    * is not known to have ended, and those from before the local payment
    * channel store. Needs that store (opened for this even when payments are
-   * off). `meteringRetention` tells how it is doing. An integer of at least 1,
-   * or the constructor throws. Unset keeps everything.
+   * off). A `metering:retention-warning` event tells when old records were left
+   * behind, and why. An integer of at least 1, or the constructor throws.
+   * Unset keeps everything.
    */
   meteringRetentionDays?: number;
   /** Optional per-buyer token limits per provider, tighter for buyers new to this seller. */
@@ -679,8 +680,9 @@ export class AntseedNode extends EventEmitter {
   private _inboundIdleSweep: ReturnType<typeof setInterval> | null = null;
   private _nat: NatTraversal | null = null;
   private _metering: MeteringStorage | null = null;
-  private _stopMeteringRetention: (() => void) | null = null;
-  private _meteringRetention: MeteringRetentionStatus | null = null;
+  private _meteringRetention: MeteringRetention | null = null;
+  /** Opened for metering retention alone, when payments are off. */
+  private _retentionChannelStore: ChannelStore | null = null;
   private _resourceOwnership: ResourceOwnershipStore | null = null;
   private _blockedBuyers = new Set<string>();
   /** How each service served buyers lately, announced in the seller's metadata. */
@@ -976,6 +978,7 @@ export class AntseedNode extends EventEmitter {
     try {
       if (this._config.role === "seller") {
         await this._startSeller(bootstrapNodes);
+        this._startMeteringRetention(dataDir);
       } else {
         await this._startBuyer(bootstrapNodes);
       }
@@ -1007,6 +1010,8 @@ export class AntseedNode extends EventEmitter {
       clearInterval(this._buyerReconcileTimer);
       this._buyerReconcileTimer = null;
     }
+    // First, so no prune pass starts while the rest shuts down.
+    await this._stopMeteringRetention();
 
     const extraIdentities = [...this._buyerIdentities.values()];
     this._buyerIdentities.clear();
@@ -1111,8 +1116,6 @@ export class AntseedNode extends EventEmitter {
       }
     }
 
-    this._stopMeteringRetention?.();
-    this._stopMeteringRetention = null;
     if (this._metering) {
       try {
         this._metering.close();
@@ -1239,15 +1242,14 @@ export class AntseedNode extends EventEmitter {
     return filtered;
   }
 
-  /** How metering retention (`meteringRetentionDays`) is doing, or null when it is not set. A `metering:retention` event follows every pass. */
-  get meteringRetention(): MeteringRetentionStatus | null {
-    return this._meteringRetention;
-  }
-
-  private _reportMeteringRetention(failure: MeteringRetentionFailure | null): void {
-    this._meteringRetention = failure ? { state: 'failed', failure } : { state: 'ok', failure: null };
-    if (failure) debugWarn(`[Node] Metering retention left old records (${failure.reason}): ${failure.error}`);
-    this.emit('metering:retention', this._meteringRetention);
+  private _warnMeteringRetention(message: string): void {
+    debugWarn(`[Node] Metering retention: ${message}`);
+    try {
+      this.emit('metering:retention-warning', { message });
+    } catch {
+      // A listener's own error must not fail the start or a pass.
+      debugWarn('[Node] A metering:retention-warning listener threw');
+    }
   }
 
   /**
@@ -1260,37 +1262,41 @@ export class AntseedNode extends EventEmitter {
     const retentionDays = this._config.meteringRetentionDays;
     if (retentionDays === undefined) return;
     if (!this._metering) {
-      this._reportMeteringRetention({ reason: 'metering-store', error: 'metering.db could not be opened' });
+      this._warnMeteringRetention('not running, metering.db could not be opened');
       return;
     }
-    let ownedStore: ChannelStore | null = null;
-    let store = this._channelStore;
-    if (!store) {
+    if (!this._channelStore) {
       try {
-        store = ownedStore = new ChannelStore(join(dataDir, "payments"));
+        this._retentionChannelStore = new ChannelStore(join(dataDir, "payments"));
       } catch (err) {
-        this._reportMeteringRetention({ reason: 'channel-store', error: err instanceof Error ? err.message : String(err) });
+        this._warnMeteringRetention(
+          `not running, so all records are kept: the local payment channel store could not be opened (${err instanceof Error ? err.message : String(err)})`,
+        );
         return;
       }
     }
-    const channels = store;
-    this._meteringRetention = { state: 'pending', failure: null };
-    const stopPruning = startMeteringRetention({
+    const channels = (this._channelStore ?? this._retentionChannelStore)!;
+    this._meteringRetention = new MeteringRetention({
       metering: this._metering,
       retentionDays,
       openChannelBuyers: () => channels.getUnresolvedPeerIds(CHANNEL_ROLE.SELLER),
       liveSessionIds: () => this._sessionTracker?.getActiveSessionIds() ?? [],
       channelHistoryStart: () => channels.getHistoryStart(),
-      onPass: (failure) => this._reportMeteringRetention(failure),
+      onWarning: (message) => this._warnMeteringRetention(message),
     });
-    this._stopMeteringRetention = () => {
-      stopPruning();
-      try {
-        ownedStore?.close();
-      } catch {
-        // ignore close errors
-      }
-    };
+    this._meteringRetention.start();
+  }
+
+  /** A prune pass in progress is aborted and awaited, so its stores can be closed. */
+  private async _stopMeteringRetention(): Promise<void> {
+    await this._meteringRetention?.stop();
+    this._meteringRetention = null;
+    try {
+      this._retentionChannelStore?.close();
+    } catch {
+      // ignore close errors
+    }
+    this._retentionChannelStore = null;
   }
 
   startBackgroundPeerDiscoverySweep(): void {
@@ -2510,7 +2516,6 @@ export class AntseedNode extends EventEmitter {
     this._sellerFreeTierLimiter?.setPaidServices(offered.paid);
     this._sellerFreeTierLimiter?.setFreeServices(offered.free);
     await this._initializePayments(dataDir);
-    this._startMeteringRetention(dataDir);
     this._warnIfFreeUsageMeteringUnavailable();
     this._initializeFreeTierStakeResolver(identity);
 

@@ -107,6 +107,33 @@ test('a finished day is read again once retention has pruned it', async () => {
   assert.deepEqual(await requests(today + 6_000), [0, 1, 0])
 })
 
+test('a prune while a day is being read does not mix its records from before and after', async () => {
+  const dir = tempDir()
+  const today = 20_000 * DAY
+  writeSellerFixture(dir, { state: { updatedAt: today }, requests: [{ at: today - 2 * DAY + 10, sessionId: 's1', tokens: 100, costCents: 5 }] })
+  const seller = new MeteringStorage(join(dir, 'metering.db'))
+  const countSessions = MeteringStorage.prototype.countSessions
+  let pruning: Promise<unknown> | undefined
+  // The first batch commits here: after the day's requests are read, before its sessions are.
+  MeteringStorage.prototype.countSessions = function (this: MeteringStorage, startMs: number, endMs: number): number {
+    pruning ??= seller.pruneFinishedSessions({ olderThanMs: today - DAY, keepBuyerPeerIds: () => [], liveSessionIds: () => [], channelHistoryStartMs: 0 })
+    return countSessions.call(this, startMs, endMs)
+  }
+  try {
+    const reader = new SellerUsageReader(60_000)
+    const day = async (at: number) => (await reader.usage(dir, 3, at)).days[0]!
+    const before = await day(today + 5_000)
+    assert.deepEqual([before.requests, before.sessions, before.revenueUsd], [1, 1, 0.05])
+    await pruning
+    const after = await day(today + 6_000)
+    assert.deepEqual([after.requests, after.sessions, after.revenueUsd], [0, 0, 0])
+  } finally {
+    MeteringStorage.prototype.countSessions = countSessions
+    await pruning
+    seller.close()
+  }
+})
+
 test('cached days older than the longest series are dropped', async () => {
   const dir = tempDir()
   const today = 20_000 * DAY

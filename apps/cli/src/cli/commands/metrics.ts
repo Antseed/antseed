@@ -447,12 +447,12 @@ export function advanceMeteringTotals(path: string, metering: MeteringStorage, r
   const fileIdentity = `${dev}:${ino}`;
   const pruned = metering.getPrunedTotals();
   let totals = meteringTotalsByPath.get(path);
-  if (!totals || ledgerChanged(totals, fileIdentity, metering) || prunedUnread(totals, pruned)) {
+  const max = metering.getMaxRowids();
+  if (!totals || ledgerChanged(totals, fileIdentity, metering, max) || prunedUnread(totals, pruned)) {
     totals = initialMeteringTotals(fileIdentity, pruned);
     meteringTotalsByPath.set(path, totals);
   }
   totals.pruned = pruned;
-  const max = metering.getMaxRowids();
 
   const events = metering.summarizeEventsAfter(totals.eventsCursor, rowsPerScrape);
   totals.eventsCursor = events.lastRowid;
@@ -494,9 +494,8 @@ export function advanceMeteringTotals(path: string, metering: MeteringStorage, r
  * (pruned) is not a change. Starting over after a prune is safe too: the
  * pruned totals and the records left add up to the same totals.
  */
-function ledgerChanged(totals: MeteringTotals, fileIdentity: string, metering: MeteringStorage): boolean {
+function ledgerChanged(totals: MeteringTotals, fileIdentity: string, metering: MeteringStorage, max: { events: number; receipts: number }): boolean {
   if (totals.fileIdentity !== fileIdentity) return true;
-  const max = metering.getMaxRowids();
   if (max.events < totals.eventsCursor || max.receipts < totals.receiptsCursor) return true;
   const current = metering.getIdsAtRowids(totals.eventsCursor, totals.receiptsCursor);
   return (current.eventId !== null && current.eventId !== totals.eventsCheckpoint)
