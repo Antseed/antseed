@@ -32,7 +32,7 @@ function harness(paymentOverrides: Record<string, unknown> = {}, sessionTracker:
   const sendNeedAuth = vi.fn();
   const payments = {
     hasSession: () => true, getChannelByPeer: () => ({ sessionId: 'channel', authMax: '1000000' }),
-    getAcceptedCumulative: () => 0n, getCumulativeSpend: () => 0n, getEffectiveReserveMax: () => 1_000_000n,
+    getAcceptedCumulative: () => 0n, getCumulativeSpend: () => 0n, getEffectiveReserveMax: () => 1_000_000n, getReserveMax: () => 1_000_000n,
     waitForPendingAuths: async () => {}, isChannelBlocked: () => false, hasClosingChannel: () => false,
     beginBillableRequest: vi.fn(), endBillableRequest: vi.fn(), recordSpend, getOneOffChannelForRequest: () => null,
     ...paymentOverrides,
