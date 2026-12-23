@@ -784,6 +784,31 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     await stopping;
   });
 
+  it.each(['fails', 'accepts'])('gives back the reserve of a cheap video whose create the provider %s only after the stop has closed its connection', async (outcome) => {
+    const h = setup({ holdCreates: true, videoPricing: 'cheap' });
+    void h.send(h.videoRequest('video-1')).catch(() => {});
+    await vi.waitFor(() => expect(h.providerCreates).toHaveLength(1));
+    const { channelId } = onlyOneOff(h);
+    let state = ConnectionState.Open;
+    Object.defineProperty(h.sellerConn, 'state', { get: () => state });
+    // The connection is closed, and the stop still waits for a provider to stop.
+    let providerStopped!: () => void;
+    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 0 });
+    Object.assign(node, {
+      _started: true, _sellerHandler: h.sellerHandler, _sellerPaymentManager: h.seller,
+      _providers: [{ name: 'slow', stop: () => new Promise<void>((resolve) => { providerStopped = resolve; }) }],
+      _connectionManager: { getConnection: () => undefined, connections: new Map(), closeAll: () => { state = ConnectionState.Closed; } },
+    });
+    const stopping = node.stop();
+    await vi.waitFor(() => expect(providerStopped).toBeDefined());
+    if (outcome === 'fails') h.providerCreates[0]!.path = '/fails';
+    h.releaseCreate();
+
+    await vi.waitFor(() => expect(h.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 }));
+    providerStopped();
+    await stopping;
+  });
+
   it('takes no fee for a video create the provider accepts only after its connection was closed, while the stop waits for another close', async () => {
     const h = setup({ holdCreates: true });
     await openChannelWithChat(h);

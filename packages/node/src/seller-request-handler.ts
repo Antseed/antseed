@@ -1323,7 +1323,7 @@ export class SellerRequestHandler {
             },
           }, isDownload);
           providerAnswered = true;
-          if (cutOff()) return;
+          if (cutOff()) return this._closeOneOffBestEffort(oneOffChannelId, 'video create cut off by the shutdown');
           // Before the answer's end reaches the buyer, which may then credit its worker.
           if (colonyPoolRoute && billedChannelId && response.statusCode < 400) {
             const worker = sealedResponseWorker(response.body);
@@ -1411,7 +1411,7 @@ export class SellerRequestHandler {
             }));
           }
         } catch (err) {
-          if (cutOff()) return;
+          if (cutOff()) return this._closeOneOffBestEffort(oneOffChannelId, 'video create cut off by the shutdown');
           const message = err instanceof Error ? err.message : "Internal error";
           // An exception can quote the upstream's answer; content-free mode keeps only that it failed.
           failureMessage = isContentFreeLogging() ? 'provider call failed' : message;
