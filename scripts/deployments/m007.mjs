@@ -99,6 +99,7 @@ export function validateBaseline(canonical) {
       throw new Error(`M007 missing ${name}${hint}`);
     }
   }
+  if (!ADDRESS.test(canonical.contracts.kbfAuditsV2?.address ?? '')) throw new Error('M007 missing kbfAuditsV2; run M006 first');
 }
 
 /** The constructor arguments, in Solidity order, from the checkpoint or record configuration. */
@@ -279,6 +280,11 @@ async function observe(context) {
   // Once recorded, bootstrap is over: a disabled slot, a removed auditor or a new owner is the owner's choice, not
   // a resume, and a later broadcast file is another deployment's.
   const recorded = await recordedInHistory(context, checkpoint);
+  // Until then the module must share the auditors KBF V2 uses now: its owner may have moved it to another registry since the
+  // ledger was written, and the module and its auditors' roles would go to the old one.
+  if (!recorded && !sameAddress(call(rpcUrl, canonical.contracts.kbfAuditsV2.address, 'auditorRegistry()(address)'), checkpoint.auditorRegistry)) {
+    throw new Error('M007 kbfAuditsV2 uses another auditor registry than the planned one; stopped before sending anything');
+  }
   if (!recorded) checkpoint = await collectReceipts(context, checkpoint);
   if (!recorded && process.env.VERIFICATION_OWNER !== undefined && !sameAddress(verificationOwner(), checkpoint.owner)) {
     throw new Error('M007 VERIFICATION_OWNER differs from the original deployment');

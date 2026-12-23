@@ -3930,6 +3930,9 @@ test('M007 registers one deploy phase and rehearses after M006', () => {
   const withoutM006 = m007Canonical();
   delete withoutM006.contracts.auditorRegistry;
   assert.throws(() => m007.validateBaseline(withoutM006), /M007 missing auditorRegistry; run M006 first/);
+  const withoutKbf = m007Canonical();
+  delete withoutKbf.contracts.kbfAuditsV2;
+  assert.throws(() => m007.validateBaseline(withoutKbf), /M007 missing kbfAuditsV2; run M006 first/);
 });
 
 test('M007 activation adds one contract to the M006 ones and renders its optional chain config address', () => {
@@ -4197,6 +4200,39 @@ test('M007 refuses a spent nonce, a checkpoint without receipts and a slot taken
   await assert.rejects(m007.observe(taken), /slot 1 holds another module/);
   state.slot = m007Slot(M007_MODULE, { seller: 5000 });
   await assert.rejects(m007.observe(taken), /slot 1 is not bonus-only/);
+});
+
+test('M007 sends nothing while KBF V2 uses another auditor registry than the planned one', async (t) => {
+  const { makeContext, state } = await m007ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  process.env.TEE_AUDITORS = M007_AUDITORS.join(',');
+  // The fixture answers for both registries alike (same gate, same owner) and fails on any forge command.
+  const moved = { [`${M006_ADDRESSES.kbfAuditsV2Address} auditorRegistry()(address)`]: ADDRESS.registry };
+  const refusal = /kbfAuditsV2 uses another auditor registry than the planned one/;
+  const first = makeContext('two-registries');
+  assert.equal((await m007.observe(first)).state, 'ready');
+  state.replies = moved;
+  for (const mode of ['dry-run', 'broadcast']) {
+    await assert.rejects(executePhases(m007, { mode, signers: {} }, {}, first), refusal, mode);
+  }
+  await assert.rejects(readFile(first.checkpointFile, 'utf8'), { code: 'ENOENT' }, 'no checkpoint was saved');
+
+  // KBF V2 is moved before the module's create is sent, and again once the module stands but its wiring is open.
+  const resumed = makeContext('swapped');
+  const checkpoint = m007Checkpoint({ auditors: M007_AUDITORS });
+  for (const [deployed, contracts] of [[false, {}], [true, checkpoint.contracts]]) {
+    Object.assign(state, { deployed, replies: {} });
+    await writeJsonAtomic(resumed.checkpointFile, { ...checkpoint, contracts });
+    assert.equal((await m007.observe(resumed)).state, 'ready');
+    state.replies = moved;
+    await assert.rejects(executePhases(m007, { mode: 'broadcast', signers: {} }, {}, resumed), refusal);
+  }
+
+  // Recorded, the owner may move KBF V2 freely.
+  Object.assign(state, { slot: m007Slot(), roles: Object.fromEntries(M007_AUDITORS.map((auditor) => [auditor, 2])), replies: {} });
+  assert.equal(await m007.finalize(resumed, await m007.observe(resumed), 'broadcast'), true);
+  state.replies = moved;
+  assert.equal((await m007.observe(resumed)).state, 'active');
 });
 
 test('M007 stays active once recorded, sends nothing on a rerun and still checks what cannot change', async (t) => {

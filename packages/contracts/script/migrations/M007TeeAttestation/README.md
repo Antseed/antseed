@@ -67,6 +67,9 @@ In the same broadcast, from `VERIFICATION_OWNER`:
 A run stops before Forge starts when `packages/contracts/.env` gives one of these settings another value than the run
 uses, since Forge reads that file itself; write the auditor list there on one line.
 
+Until the release is recorded, a run also stops before Forge when `kbfAuditsV2.auditorRegistry()` is not the auditor
+registry the run plans with, on the first run and on every resume. Bring the ledger or KBF V2 up to date first.
+
 ## Re-runs
 
 A re-run resumes with the original N: a module that is already deployed is not deployed again, a slot the
