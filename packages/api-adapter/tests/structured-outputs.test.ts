@@ -92,9 +92,10 @@ describe('JSON output format of a translated request', () => {
 
   it.each(PAIRS)('is left out from %s to %s, as strict on tools is, unless the seller announces structured output', (from, to) => {
     const strictTools = tools(from, schema, { strict: true });
+    const nonStrictTools = tools(from, schema, from === RESPONSES ? { strict: false } : {});
     for (const own of [format(from, schema, { strict: true }), JSON_MODE[from] ?? {}]) {
       for (const announced of [{ structuredOutput: false }, {}]) {
-        expect(translated(from, to, { ...strictTools, ...own }, announced)).toEqual(translated(from, to, tools(from, schema)));
+        expect(translated(from, to, { ...strictTools, ...own }, announced)).toEqual(translated(from, to, nonStrictTools));
       }
     }
   });
@@ -114,7 +115,16 @@ describe('strict tools of a translated request', () => {
   it.each(PAIRS)('stay strict from %s to %s, and no other tool becomes strict', (from, to) => {
     for (const own of Object.values(FITS)) expect(translated(from, to, tools(from, own, { strict: true })).tools).toEqual(tools(to, own, { strict: true }).tools);
     // Responses alone tries strict mode by itself, so there a tool that is not strict has to say so.
-    expect(translated(from, to, tools(from, schema)).tools).toEqual(tools(to, schema, to === RESPONSES ? { strict: false } : {}).tools);
+    const nonStrict = from === RESPONSES ? { strict: false } : {};
+    expect(translated(from, to, tools(from, schema, nonStrict)).tools).toEqual(tools(to, schema, to === RESPONSES ? { strict: false } : {}).tools);
+  });
+
+  it.each([CHAT, MESSAGES] as const)('preserve Responses implicit strictness toward %s when the schema fits, and honor strict: false', (to) => {
+    expect(translated(RESPONSES, to, tools(RESPONSES, schema)).tools).toEqual(tools(to, schema, { strict: true }).tools);
+    expect(translated(RESPONSES, to, tools(RESPONSES, schema, { strict: null })).tools).toEqual(tools(to, schema, { strict: true }).tools);
+    expect(translated(RESPONSES, to, tools(RESPONSES, schema, { strict: false })).tools).toEqual(tools(to, schema).tools);
+    expect(translated(RESPONSES, to, tools(RESPONSES, UNFIT['open object'])).tools).toEqual(tools(to, UNFIT['open object']).tools);
+    expect(translated(RESPONSES, to, tools(RESPONSES, schema), { structuredOutput: false }).tools).toEqual(tools(to, schema).tools);
   });
 
   it('get the closed schema strict mode requires when they have none', () => {
@@ -166,6 +176,8 @@ describe('a request main accepts is not refused for a schema the other API would
     const full = { ...tools(CHAT, schema, { strict: true }, 20), ...format(CHAT, schema) };
     expect(translated(CHAT, MESSAGES, full)).toMatchObject({ ...format(MESSAGES, schema), ...tools(MESSAGES, schema, { strict: true }, 20) });
     expect([strictTools(FITS.nested, 8), strictTools(FITS.nested, 9)]).toEqual([8, 0]);
+    // A property literally named `anyOf` is not a union, while a real `anyOf` node is.
+    expect([strictTools(closed({ anyOf: text }), 17), strictTools(closed({ city: nullable(text) }), 17)]).toEqual([17, 0]);
     const messages = [{ role: 'user', content: 'Where? Answer in JSON.' }, { role: 'assistant', content: '{' }];
     expect(translated(CHAT, MESSAGES, { messages, ...format(CHAT, schema) })).toEqual(translated(CHAT, MESSAGES, { messages }));
   });
