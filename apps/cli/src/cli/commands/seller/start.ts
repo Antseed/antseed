@@ -1066,6 +1066,10 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       }
       const inboundIdleTimeoutMs = parseOptionalNonNegativeIntegerEnv(process.env['ANTSEED_INBOUND_IDLE_TIMEOUT_MS'])
         ?? effectiveSellerConfig.inboundIdleTimeoutMs
+      const meteringRetentionDays = effectiveSellerConfig.meteringRetentionDays
+      if (meteringRetentionDays !== undefined) {
+        console.log(chalk.dim(`  metering retention: set to ${meteringRetentionDays} day(s)`))
+      }
       if (inboundIdleTimeoutMs !== undefined) {
         console.log(chalk.dim(`  idle buyer connections: ${inboundIdleTimeoutMs === 0 ? 'kept' : `closed after ${Math.round(inboundIdleTimeoutMs / 60_000)} min`}`))
       }
@@ -1140,6 +1144,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         ...(metadataRequestsPerIpPerMinute !== undefined ? { metadataRequestsPerIpPerMinute } : {}),
         ...(announceProviderIds ? { announceProviderIds } : {}),
         ...(inboundIdleTimeoutMs !== undefined ? { inboundIdleTimeoutMs } : {}),
+        ...(meteringRetentionDays !== undefined ? { meteringRetentionDays } : {}),
         ...(sellerFreeTier ? { freeTier: sellerFreeTier } : {}),
         ...(effectiveSellerConfig.freeUsage ? { freeUsage: effectiveSellerConfig.freeUsage } : {}),
         ...(effectiveSellerConfig.buyerLimits ? { buyerLimits: effectiveSellerConfig.buyerLimits } : {}),
@@ -1225,6 +1230,11 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         node.registerProver(prover)
         console.log(chalk.dim(`  Verifier prover embedded: ${prover.name}`))
       }
+
+      // Before start, so a store that cannot be opened is reported too.
+      node.on('metering:retention-warning', ({ message }: { message: string }) => {
+        console.warn(chalk.yellow(`Metering retention: ${message.replace(/\s+/g, ' ').slice(0, 300)}`))
+      })
 
       try {
         await node.start()
