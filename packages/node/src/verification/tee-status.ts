@@ -15,6 +15,7 @@ export const MAX_ATTESTED_BODY_INJECT_LENGTH = 8_192
 
 export interface AttestedSellerConfig {
   platform: 'dstack' | 'confidential-space'
+  /** The attested seller config, returned without the seller's alert settings (`seller.alerts`). */
   configJson: string
   bodyInject?: string
   bodyInjectOmitted?: boolean

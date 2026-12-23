@@ -494,6 +494,40 @@ describe('runVerify — attested sellerConfig metadata', () => {
     expect(parseAttestedSellerConfig(csRes.metadata?.['sellerConfig'])).toStrictEqual(csRes.metadata?.['sellerConfig'])
   })
 
+  it.each([
+    { platform: 'dstack', run: runDstackWith },
+    { platform: 'confidential-space', run: runConfidentialSpaceWith },
+  ])("returns the $platform config without the seller's alert settings and changes nothing else", async ({ platform, run }) => {
+    const alerts = {
+      telegram: { botTokenEnv: 'ANTSEED_ALERTS_TELEGRAM_TOKEN', chatId: '-100200300' },
+      webhook: { url: 'https://hooks.example.com/example-path' },
+      idleMinutes: 30,
+    }
+    const { seller } = JSON.parse(sampleConfig)
+    const rest = { identity: { displayName: 'Example Seller' }, seller: { maxConcurrentBuyers: 5, ...seller }, payments: { preferredMethod: 'crypto' } }
+    const withAlerts = { ...rest, seller: { alerts, ...rest.seller } }
+
+    const res = await run(JSON.stringify(withAlerts, null, 2), '{"custom_flag":true}')
+    expect(res.ok).toBe(true)
+    expect(res.metadata).toStrictEqual({
+      sellerConfig: { platform, configJson: JSON.stringify(rest), bodyInject: '{"custom_flag":true}' },
+    })
+    expect(JSON.stringify(res)).not.toMatch(/-100200300|hooks\.example\.com/)
+
+    // A repeated key: the last one counts, and the earlier one is not returned either.
+    const repeated = await run(`{"seller":${JSON.stringify(withAlerts.seller)},${JSON.stringify(rest).slice(1)}`)
+    expect(repeated.ok).toBe(true)
+    expect(JSON.parse((repeated.metadata?.['sellerConfig'] as { configJson: string }).configJson)).toStrictEqual(rest)
+    expect(JSON.stringify(repeated)).not.toMatch(/-100200300|hooks\.example\.com/)
+
+    // The alert settings are still checked: a config that breaks a rule there is refused.
+    const badToken = { ...alerts, telegram: { ...alerts.telegram, botTokenEnv: 'OPENAI_API_KEY' } }
+    const refused = await run(JSON.stringify({ ...rest, seller: { ...rest.seller, alerts: badToken } }))
+    expect(refused.ok).toBe(false)
+    expect(findClaim(refused, NODE)?.detail).toMatch(/seller\.alerts\.telegram\.botTokenEnv must be/)
+    expect(refused.metadata).toBeUndefined()
+  })
+
   it('enforces exact 8,192 / 8,193 bodyInject boundaries (setting bodyInjectOmitted: true above cap while preserving configJson)', async () => {
     const makeInjectOfLength = (totalLength: number): string => {
       const prefix = '{"pad":"'
@@ -530,7 +564,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
 
   it('enforces exact 262,144 / 262,145 configJson boundaries (omitting metadata above cap while keeping attestation passing)', async () => {
     const makeConfigOfLength = (totalLength: number): string => {
-      const padded = `${sampleConfig.slice(0, -1)}${' '.repeat(totalLength - sampleConfig.length)}}`
+      const padded = sampleConfig.replace('vendor/model-a', `vendor/model-a${'x'.repeat(totalLength - sampleConfig.length)}`)
       expect(padded.length).toBe(totalLength)
       return padded
     }

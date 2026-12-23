@@ -382,6 +382,16 @@ function approvedBuild(
   return 'error' in app ? app : { os: os.os, ...app }
 }
 
+/**
+ * A checked seller config without the seller's alert settings (`seller.alerts`). Always written
+ * out again from the parsed config, so a repeated key cannot leave them in the text.
+ */
+function withoutAlerts(configJson: string): string {
+  const config = JSON.parse(configJson) as { seller: Record<string, unknown> }
+  delete config.seller['alerts']
+  return JSON.stringify(config)
+}
+
 /** Record a verified seller node for the caps verified after it; returns its upstream origins. */
 function recordSellerNode(
   input: CapabilityVerifyInput,
@@ -400,7 +410,7 @@ function recordSellerNode(
           : { bodyInject }
       sellerConfig = {
         platform,
-        configJson: checked.configJson,
+        configJson: withoutAlerts(checked.configJson),
         ...bodyInjectFields,
       }
     }
