@@ -165,6 +165,11 @@ export function isCoolingDown(entry: PeerHealthEntry | undefined, now: number): 
   return entry.cooldownUntil - now <= PEER_HEALTH_MAX_COOLDOWN_MS
 }
 
+/** Whether the peer gave no answer at all to the last request, a short while ago. */
+export function leftUnanswered(entry: PeerHealthEntry | undefined, now: number): boolean {
+  return entry?.lastReason === 'request-failed' && entry.lastFailureAt > entry.lastSuccessAt && now - entry.lastFailureAt <= PEER_HEALTH_WINDOW_MS
+}
+
 /** Whether an entry still carries information worth persisting. */
 function isEntryMeaningful(entry: PeerHealthEntry, now: number): boolean {
   if (entry.cooldownUntil > now) return true

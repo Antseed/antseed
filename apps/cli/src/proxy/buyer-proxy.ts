@@ -178,6 +178,7 @@ import {
   markPeerAnswered,
   resetPeerFailureStreak,
   isCoolingDown,
+  leftUnanswered,
   parsePersistedPeerHealth,
   prunePeerHealth,
   serializePeerHealth,
@@ -192,7 +193,7 @@ import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
 import { TEE_VERIFIER_ID } from '@antseed/node/tee-status'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
-import { parseServiceFreeTierProgram } from '@antseed/node/free-tier-program'
+import { isPricedService, parseFreeTierProgram, parseServiceFreeTierProgram } from '@antseed/node/free-tier-program'
 import { TeeVerification } from './tee-verification.js'
 import { TeeControl } from './tee-control.js'
 import { ChainReadCache } from './chain-read-cache.js'
@@ -407,6 +408,8 @@ export interface RoutePreviewCandidate {
   /** The score before a DIFF cut; present only when one applies. */
   trustScoreBeforeCut?: number
   selection: RouteSelection | null
+  /** Why an eligible seller would not answer the preview's buyer identity now, as far as the buyer knows. */
+  unavailable: string | null
   health: ServiceHealth | null
 }
 
@@ -2311,8 +2314,8 @@ export class BuyerProxy {
     // A seller that asked this buyer to come back later, through this
     // provider, for this service goes after the others until then: it draws
     // no traffic and is not probed, but stays eligible, so it is still tried
-    // when they all fail. Previews and listings carry no buyer identity of
-    // their own, so they show the order without these marks.
+    // when they all fail. Previews and listings show the order without these
+    // marks; a preview names the marked sellers (`unavailable`).
     const buyerIdentity = request.headers[BUYER_IDENTITY_HEADER]
     const isRateLimited = (candidate: (typeof ranked)[number]): boolean =>
       !input.deterministic
@@ -2563,8 +2566,23 @@ export class BuyerProxy {
     return turn(ready)
   }
 
+  /**
+   * Why a seller that routing would try can't be expected to answer `buyerIdentity` now, or null. Routing tries it all
+   * the same, after the others: too late for a client who pays before the request is sent.
+   */
+  private _unavailableReason({ peer, offer, serviceId, selection }: ModelRouteVerdict, policy: RoutingPolicy | null, buyerIdentity: string | undefined): string | null {
+    const now = this._now()
+    if (this._isRateLimited(buyerIdentity, peer.peerId, offer.provider, serviceId, now)) return 'asked this wallet to come back later'
+    if (!isPricedService(offer) && parseFreeTierProgram(peer.capabilities, serviceId)?.base.stakersOnly) return 'is free only for its stakers'
+    if ((this._verifier?.require || policy?.requireTee || policy?.requireVerified) && !this._teeVerification.teeProvenScope(peer)) return 'has not passed its TEE attestation'
+    if (leftUnanswered(this._peerHealth.get(peer.peerId), now)) return 'did not answer the last request'
+    if (selection?.failing || selection?.coolingDown) return 'keeps failing'
+    if (selection?.maxConcurrency && selection.inFlight >= selection.maxConcurrency) return 'has no room for another request'
+    return null
+  }
+
   /** `GET /_antseed/route-preview`: what routing would do for a model-only request, ineligible sellers included. */
-  private async _routePreview(model: string, requestPolicy: RoutingPolicy | null, requestProtocol: ServiceApiProtocol | null = null): Promise<RoutePreviewCandidate[]> {
+  private async _routePreview(model: string, requestPolicy: RoutingPolicy | null, requestProtocol: ServiceApiProtocol | null = null, buyerIdentity?: string): Promise<RoutePreviewCandidate[]> {
     const peers = await this._getPeers()
     const plan = this._planChatModelRoutes(peers, model, requestPolicy, requestProtocol)
     const effective = plan.effectivePolicy
@@ -2588,6 +2606,7 @@ export class BuyerProxy {
         cachedInputUsdPerMillion: offer.cachedInputUsdPerMillion ?? null,
         ...(peer ? previewTrust(this._modelTrust(peer, offer.serviceId ?? null)) : { trustScore: null }),
         selection: null,
+        unavailable: null,
         health: offer.health ?? null,
       })
     }
@@ -2603,6 +2622,7 @@ export class BuyerProxy {
         cachedInputUsdPerMillion: verdict.offer.cachedInputUsdPerMillion ?? null,
         ...previewTrust(this._modelTrust(verdict.peer, verdict.serviceId)),
         selection: modelAllowed && verdict.eligible ? verdict.selection ?? null : null,
+        unavailable: modelAllowed && verdict.eligible ? this._unavailableReason(verdict, effective, buyerIdentity) : null,
         health: verdict.offer.health ?? null,
       })), ...failing]
       .sort((a, b) => (a.rank ?? Number.POSITIVE_INFINITY) - (b.rank ?? Number.POSITIVE_INFINITY)
@@ -2678,7 +2698,7 @@ export class BuyerProxy {
     return true
   }
 
-  /** `GET /_antseed/route-preview?model=<id>`, optionally for requests of one `protocol`, and under a policy header. */
+  /** `GET /_antseed/route-preview?model=<id>`, optionally for requests of one `protocol` or buyer `identity`, and under a policy header. */
   private async _handleRoutePreview(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const model = url.searchParams.get('model')?.trim() ?? ''
     if (!model) {
@@ -2701,12 +2721,17 @@ export class BuyerProxy {
       }
       if (Object.keys(meaningfulPolicy(policy)).length === 0) policy = null
     }
+    const identity = await this._resolveBuyerIdentity(url.searchParams.get('identity') ?? undefined)
+    if (identity === undefined) {
+      sendUnknownBuyerIdentity(res)
+      return
+    }
     sendJson(res, 200, {
       model,
       protocol,
       pinnedPeerId: this._pinnedPeer,
       maxReserveAmountUsdc: this._maxReserveAmountUsdc,
-      candidates: await this._routePreview(model, policy, protocol),
+      candidates: await this._routePreview(model, policy, protocol, identity ?? undefined),
       buyer: this._buyerPolicy(),
     } satisfies RoutePreviewResponse)
   }

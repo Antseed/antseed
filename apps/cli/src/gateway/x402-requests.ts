@@ -323,15 +323,17 @@ export class X402Requests {
   /** How many requests for `model` the buyer can pay for at once, whichever seller it picks: each may need a new payment channel. */
   private async _payableRequests(model: string, key: ApiKeyRecord, policy: RoutingPolicy, buyer: BuyerClient): Promise<number> {
     const query = new URLSearchParams({ model, protocol: 'openai-chat-completions' })
-    const { protocol, pinnedPeerId, maxReserveAmountUsdc, candidates } = await buyerJson(buyer, `/_antseed/route-preview?${query}`, { policy }) as Pick<RoutePreviewResponse, 'candidates'> & Partial<RoutePreviewResponse>
+    // Fails if the buyer can't load the key's wallet: it would refuse the request too.
+    const { protocol, pinnedPeerId, maxReserveAmountUsdc, candidates } = await buyerJson(buyer, withIdentity(`/_antseed/route-preview?${query}`, key.buyerIdentity), { policy }) as Pick<RoutePreviewResponse, 'candidates'> & Partial<RoutePreviewResponse>
     const channelUsdc = Number(maxReserveAmountUsdc)
     // An older buyer ignores the protocol: its candidates may only answer requests of other APIs.
     if (protocol !== query.get('protocol') || !channelUsdc) throw new Error('the buyer is too old to say who answers chat completions and what a channel takes: update it')
-    // A buyer with a pinned seller asks no other.
-    const sellers = candidates.filter(({ eligible, peerId }) => eligible && (!pinnedPeerId || peerId.toLowerCase() === pinnedPeerId))
-    if (sellers.length === 0) throw new Error(`the buyer knows no seller for ${model} that the key allows`)
-    // A buyer that can't load the key's wallet refuses every request, also for a free seller.
-    await buyerJson(buyer, withIdentity('/_antseed/channels', key.buyerIdentity))
+    // Pinned, the buyer asks no other seller, and doesn't remember when that one asks it to come back later.
+    if (pinnedPeerId) throw new Error('the buyer is pinned to one seller: remove the pin, and allow only that seller in the policy of the key')
+    const allowed = candidates.filter(({ eligible }) => eligible)
+    if (allowed.length === 0) throw new Error(`the buyer knows no seller for ${model} that the key allows`)
+    const sellers = allowed.filter(({ unavailable }) => !unavailable)
+    if (sellers.length === 0) throw new Error(`no seller would answer ${model} now: each ${[...new Set(allowed.map(({ unavailable }) => unavailable))].join(' or ')}`)
     // After a seller that it can't pay, the buyer goes on to free ones. The total leaves out cached input, which a seller can charge for alone.
     if (sellers.some((seller) => modelRouteTotalPrice(seller) === 0 && !seller.cachedInputUsdPerMillion)) return Infinity
     // Other requests could take the credits while a client pays. Those of the default wallet may not even pass the gateway.

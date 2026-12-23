@@ -83,8 +83,8 @@ async function sell(t: TestContext, daily: number | null = null, shutdownDrainMs
       served.push({ path: req.url!, headers: req.headers, body })
       answers.buyer(res, req, body)
     } else if (req.headers[GATEWAY_CONTROL_HEADER] !== 'secret') json(res, 401, {})
-    else if (req.url!.startsWith('/_antseed/route-preview')) answers.preview(res, req, body)
     else if (!wallet.loaded && req.url!.endsWith('identity=team-a')) json(res, 404, { ok: false, error: 'Unknown buyer identity' })
+    else if (req.url!.startsWith('/_antseed/route-preview')) answers.preview(res, req, body)
     else if (req.url === '/_antseed/balances?fresh=1&identity=team-a') {
       wallet.reads += 1
       json(res, 200, await wallet.balance)
@@ -412,7 +412,7 @@ test('a payment buys five tries at most, also across restarts', async (t) => {
   for (let tries = 0; tries < 4; tries += 1) {
     assert.equal((await ask('tx-1')).status, 503)
     // One that is refused before the buyer gets it does not count.
-    answers.preview = (res) => json(res, 200, { ...PREVIEW, candidates: [] })
+    answers.preview = (res) => json(res, 200, { ...PREVIEW, candidates: [{ ...FREE_SELLER, unavailable: 'did not answer the last request' }] })
     assert.equal((await ask('tx-1')).status, 503)
     answers.preview = preview
     await restart()
@@ -730,12 +730,14 @@ test('nobody pays while requests cannot be served, and only the operator learns 
     asked = [req.url, decodePolicyHeader(String(req.headers['x-antseed-routing-policy']))]
     json(res, 200, { ...PREVIEW, candidates: [{ eligible: false }] })
   }
-  await refused(/no seller/)
-  assert.deepEqual(asked, ['/_antseed/route-preview?model=deepseek-v4-flash&protocol=openai-chat-completions', { allowedPeerIds }])
-  // The buyer has another seller pinned. An older one has no preview, or one that ignores the protocol and says nothing of channels.
+  await refused(/no seller for deepseek-v4-flash that the key allows$/)
+  assert.deepEqual(asked, ['/_antseed/route-preview?model=deepseek-v4-flash&protocol=openai-chat-completions&identity=team-a', { allowedPeerIds }])
+  // Those that it knows would not answer, or it asks no seller but one. An older buyer has no preview, or one that ignores the protocol and says nothing of channels.
   const candidates = [{ peerId: 'a'.repeat(40), eligible: true }]
+  const unavailable = ['asked this wallet to come back later', 'is free only for its stakers', 'asked this wallet to come back later'].map((unavailable) => ({ ...FREE_SELLER, unavailable }))
   for (const [status, preview, reason] of [
-    [200, { ...PREVIEW, pinnedPeerId: 'b'.repeat(40), candidates }, /no seller/],
+    [200, { ...PREVIEW, candidates: unavailable }, /now: each asked this wallet to come back later or is free only for its stakers$/],
+    [200, { ...PREVIEW, pinnedPeerId: 'a'.repeat(40), candidates }, /pinned to one seller/],
     [404, {}, /HTTP 404/],
     [200, { ...PREVIEW, protocol: undefined, candidates }, /too old.*update it$/],
     [200, { ...PREVIEW, maxReserveAmountUsdc: null, candidates }, /too old.*update it$/],
@@ -771,6 +773,8 @@ test('nobody pays while the buyer has too few credits for one of the sellers tha
     [false, '0.000000', [first, seller('b', 0, 0.1)]],
     [false, '0.000000', [first, seller('b', null)]],
     [false, '0.000000', [first, { ...seller('b', 0), eligible: false }]],
+    [false, '0.000000', [first, { ...seller('b', 0), unavailable: 'is free only for its stakers' }]],
+    [true, '0.000000', [{ ...first, unavailable: 'did not answer the last request' }, seller('b', 0)]],
   ] as Array<[boolean, string, object[], string?]>) {
     wallet.balance = { available }
     answers.preview = (res) => json(res, 200, { ...PREVIEW, maxReserveAmountUsdc, candidates })
