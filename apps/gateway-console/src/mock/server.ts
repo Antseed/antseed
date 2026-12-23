@@ -564,10 +564,16 @@ function patchMember(id: string, body: any): Member {
   return target
 }
 
-function setMemberStatus(id: string, status: 'active' | 'disabled'): Member {
+/** The member an org admin manages: only an owner may change an owner. */
+function requireManagedMember(id: string): { caller: Member; target: Member } {
   const caller = requireOrgAdmin()
   const target = findMember(id)
   if (target.orgRole === 'owner' && caller.orgRole !== 'owner') throw forbidden('Only an owner can change an owner')
+  return { caller, target }
+}
+
+function setMemberStatus(id: string, status: 'active' | 'disabled'): Member {
+  const { caller, target } = requireManagedMember(id)
   if (status === 'disabled' && target.id === caller.id) throw new MockError(409, 'cannot_disable_self', 'You cannot disable yourself')
   if (status === 'active' && isNeverJoined(target)) throw new MockError(409, 'invite_pending', 'This member has not accepted their invite yet')
   target.status = status
@@ -576,12 +582,10 @@ function setMemberStatus(id: string, status: 'active' | 'disabled'): Member {
   return target
 }
 
-function requireNeverJoined(id: string): Member {
-  const caller = requireOrgAdmin()
-  const target = findMember(id)
-  if (target.orgRole === 'owner' && caller.orgRole !== 'owner') throw forbidden('Only an owner can change an owner')
-  if (!isNeverJoined(target)) throw new MockError(409, 'member_joined', `${target.label} has joined the console; disable them instead`)
-  return target
+function requireNeverJoined(id: string): { caller: Member; target: Member } {
+  const managed = requireManagedMember(id)
+  if (!isNeverJoined(managed.target)) throw new MockError(409, 'member_joined', `${managed.target.label} has joined the console; disable them instead`)
+  return managed
 }
 
 /**
@@ -595,9 +599,9 @@ function issueInvite(member: Member, createdBy: string, hours: number = 72) {
 }
 
 function resendInvite(id: string) {
-  const target = requireNeverJoined(id)
+  const { caller, target } = requireNeverJoined(id)
   target.status = 'invited'
-  const invite = issueInvite(target, currentMember().id)
+  const invite = issueInvite(target, caller.id)
   audit('invite.resend', { kind: 'member', id: target.id, label: target.label })
   return invite
 }
@@ -610,7 +614,7 @@ function dropMember(id: string): void {
 }
 
 function removeMember(id: string): null {
-  const target = requireNeverJoined(id)
+  const { target } = requireNeverJoined(id)
   if (db.keys.some((k) => k.ownerMemberId === target.id)) throw new MockError(409, 'member_has_history', `Keys or requests belong to ${target.label}; disable them instead`)
   dropMember(target.id)
   audit('member.delete', { kind: 'member', id: target.id, label: target.label })
