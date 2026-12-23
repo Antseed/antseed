@@ -3449,6 +3449,11 @@ export class BuyerPaymentManager {
     this._trimRequestBillingCache();
   }
 
+  /** Track `entry` again if the request's billing was dropped while it ran, and let it expire only from now. */
+  keepRequestBilling(requestId: string, entry: BuyerRequestBillingEntry): void {
+    this.trackRequestBilling(requestId, this._requestBillingEntries.get(requestId) ?? entry);
+  }
+
   /** Record unit usage extracted from the response the buyer received, so
    *  NeedAuth validation can cap seller claims at what was actually delivered. */
   recordObservedUnitUsage(requestId: string, usage: UnitBillingUsage): void {

@@ -436,7 +436,7 @@ describe('buyer requests to colony pools', () => {
         latestSpendingAuth: () => null,
         creditableWorkers: (_seller: string, assigned: string[]) => (slotsFull ? [] : assigned),
         workerSlotsFull: () => slotsFull,
-        trackRequestBilling: (requestId: string, entry: { context: Record<string, unknown> }) => billing.set(requestId, entry),
+        keepRequestBilling: (requestId: string, entry: { context: Record<string, unknown> }) => billing.set(requestId, billing.get(requestId) ?? entry),
         // What NeedAuth validation prices the request's charge by.
         getRequestBilling: (requestId: string) => billing.get(requestId),
       },

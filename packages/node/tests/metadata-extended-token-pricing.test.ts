@@ -38,6 +38,19 @@ describe('metadata v21: cache-write prices and context tiers', () => {
     expect(mergeProviderAnnouncements(decoded.providers).providerPricing['openai']!.services!['long']).toEqual(EXTENDED);
   });
 
+  it('refuses binary entries that no seller writes', () => {
+    const plain = seller();
+    plain.providers[0]!.servicePricing!['long'] = { ...FLAT, cacheWriteUsdPerMillion: 7.25 };
+    const hex = Buffer.from(encodeMetadata(plain)).toString('hex');
+    // "long", flags 1, the f32 of 7.25 and no tiers.
+    const entry = '046c6f6e67' + '01' + '40e80000' + '00';
+    expect(hex.split(entry)).toHaveLength(2);
+    // A cached price beside the one in the service's base prices, and an entry that adds no price.
+    for (const change of ['046c6f6e67' + '02' + '40e80000' + '00', '046c6f6e67' + '00' + '00']) {
+      expect(() => decodeMetadata(Buffer.from(hex.replace(entry, change), 'hex'))).toThrow('Extended token pricing of service "long"');
+    }
+  });
+
   it('signs every one of them', () => {
     const bytes = Buffer.from(encodeMetadataForSigning(seller()));
     const altered: Array<(pricing: any) => void> = [

@@ -429,7 +429,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   const sseBlocks = new SseBlockScanner();
   let responseId = '';
   let responseModel = options.fallbackModel ?? 'unknown';
-  const tally = new UsageTally();
+  const tally = new UsageTally(false, true);
   let usage: ReportedUsage = ZERO_USAGE;
   let responseStarted = false;
   let streamedText = false;
@@ -477,12 +477,12 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
         }
         const data = parsed as Record<string, unknown>;
         const type = typeof data.type === 'string' ? data.type : event.event;
+        tally.add(data);
 
         if (type === 'response.created') {
           const response = objectValue(data.response);
           if (typeof response.id === 'string') responseId = response.id;
           if (typeof response.model === 'string') responseModel = response.model;
-          tally.add(data);
           usage = extractReportedUsage({ usage: response.usage }, 'openai-responses');
           emitStart(emitted);
           continue;
@@ -545,7 +545,6 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           const response = objectValue(data.response);
           if (typeof response.id === 'string') responseId = response.id;
           if (typeof response.model === 'string') responseModel = response.model;
-          tally.add(data);
           usage = withBilledInput(mergeUsage(usage, extractReportedUsage({ usage: response.usage }, 'openai-responses')), tally);
           const terminalOutput = Array.isArray(response.output) && response.output.length > 0
             ? response.output

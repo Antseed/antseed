@@ -1246,7 +1246,7 @@ export class BuyerPaymentNegotiator {
       ?? this._bpm.getSessionPricing(peer.peerId, service)
         ?? this._peerDefaultPricing(peer);
     const usage = unitBilling?.tokenUsage
-      ?? (requestBody ? usageForBilling(requestBody, response, pricing).usage : parseResponseUsage(response.body));
+      ?? (requestBody ? usageForBilling(requestBody, response, pricing).usage : parseResponseUsage(response.body, pricing));
     const tokenCostUsdc = pricing
       ? computeUsageCostUsdc(usage, pricing)
       : 0n;

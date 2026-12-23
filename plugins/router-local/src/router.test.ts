@@ -111,12 +111,16 @@ describe('LocalRouter', () => {
     const reason = (pricing: object) => router.explainPolicyRejection(makeRequest('model-x'), makePeer({
       providerPricing: { anthropic: { defaults: base, services: { 'model-x': { ...base, ...pricing } } } },
     }));
-    expect(reason({ cacheWriteUsdPerMillion: 10, contextTiers: [tier] })).toBeNull();
-    expect(reason({ cacheWriteUsdPerMillion: 10.5 })).toBe('cache-write price $10.5 over buyer cap $10 (2x the input cap)');
-    expect(reason({ contextTiers: [{ ...tier, inputUsdPerMillion: 6 }] })).toBe('input price $6 over buyer cap $5');
-    expect(reason({ contextTiers: [{ ...tier, outputUsdPerMillion: 25 }] })).toBe('output price $25 over buyer cap $20');
-    // The tier names no cached price, so its cache hits cost its input price.
-    expect(reason({ cachedInputUsdPerMillion: 0.3, contextTiers: [tier] })).toBe('cached input price $4 over buyer cap $1');
+    const cached = { cachedInputUsdPerMillion: 0.3 };
+    expect(reason({ ...cached, cacheWriteUsdPerMillion: 10, contextTiers: [{ ...tier, ...cached }] })).toBeNull();
+    expect(reason({ ...cached, cacheWriteUsdPerMillion: 10.5 })).toBe('cache-write price $10.5 over buyer cap $10 (2x the input cap)');
+    expect(reason({ ...cached, contextTiers: [{ ...tier, inputUsdPerMillion: 6 }] })).toBe('input price $6 over buyer cap $5');
+    expect(reason({ ...cached, contextTiers: [{ ...tier, outputUsdPerMillion: 25 }] })).toBe('output price $25 over buyer cap $20');
+    // A level that names no cached price bills cache hits at its input price; flat prices are judged as before.
+    expect(reason({ ...cached, contextTiers: [tier] })).toBe('cached input price $4 over buyer cap $1');
+    expect(reason({ contextTiers: [tier] })).toBe('cached input price $3 over buyer cap $1');
+    expect(reason({ cacheWriteUsdPerMillion: 4 })).toBe('cached input price $3 over buyer cap $1');
+    expect(reason({})).toBeNull();
     expect(reason({ cachedInputUsdPerMillion: 0.3, contextTiers: [{ ...tier, cachedInputUsdPerMillion: 0.6 }] })).toBeNull();
   });
 

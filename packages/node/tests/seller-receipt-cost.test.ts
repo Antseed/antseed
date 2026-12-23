@@ -3,7 +3,7 @@ import { SellerSessionTracker } from '../src/metering/seller-session-tracker.js'
 import { ReceiptGenerator } from '../src/metering/receipt-generator.js';
 import type { MeteringStorage } from '../src/metering/storage.js';
 import type { Identity } from '../src/p2p/identity.js';
-import type { ProviderTokenPricingUsdPerMillion } from '../src/interfaces/seller-provider.js';
+import type { ServiceTokenPricing } from '../src/interfaces/seller-provider.js';
 import type { UsageReceipt } from '../src/types/metering.js';
 
 function track(receipts: UsageReceipt[]): SellerSessionTracker {
@@ -23,8 +23,9 @@ function track(receipts: UsageReceipt[]): SellerSessionTracker {
 }
 
 async function receiptCost(
-  pricing: ProviderTokenPricingUsdPerMillion,
-  providerUsage: { inputTokens: number; outputTokens: number; freshInputTokens?: number; cachedInputTokens?: number },
+  pricing: ServiceTokenPricing,
+  providerUsage?: { inputTokens: number; outputTokens: number; freshInputTokens?: number; cachedInputTokens?: number },
+  responseBody = new Uint8Array(),
 ): Promise<number> {
   const receipts: UsageReceipt[] = [];
   const tracker = track(receipts);
@@ -37,8 +38,8 @@ async function receiptCost(
     latencyMs: 10,
     inputBytes: 0,
     outputBytes: 0,
-    responseBody: new Uint8Array(),
-    providerUsage,
+    responseBody,
+    ...(providerUsage ? { providerUsage } : {}),
   });
   tracker.clearTimers();
   expect(receipts).toHaveLength(1);
@@ -52,6 +53,16 @@ describe('seller receipt cost', () => {
     // 10K fresh × $1/M + 90K cached × $0.1/M + 1K output × $10/M = $0.029.
     const cost = await receiptCost(pricing, { inputTokens: 100_000, outputTokens: 1_000, freshInputTokens: 10_000, cachedInputTokens: 90_000 });
     expect(cost).toBe(3);
+  });
+
+  it('reads a split Messages stream itself as a service with context tiers is billed', async () => {
+    const stream = [
+      { type: 'message_start', message: { usage: { input_tokens: 100_000, cache_read_input_tokens: 50_000, output_tokens: 1 } } },
+      { type: 'message_delta', usage: { cache_creation_input_tokens: 30_000, output_tokens: 1_000 } },
+    ].map((event) => `data: ${JSON.stringify(event)}\n\n`).join('');
+    // Only the whole 180K reach the tier: 180K × $10/M + 1K × $20/M = $1.82.
+    const tiered = { inputUsdPerMillion: 1, outputUsdPerMillion: 10, contextTiers: [{ aboveInputTokens: 160_000, inputUsdPerMillion: 10, outputUsdPerMillion: 20 }] };
+    expect(await receiptCost(tiered, undefined, new TextEncoder().encode(stream))).toBe(182);
   });
 
   it('takes fresh input as input minus cached when the usage leaves it out', async () => {

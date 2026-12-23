@@ -168,7 +168,7 @@ export class SellerSessionTracker {
     const sellerPeerId = this._identity.peerId;
     const isSSE = request.headers['accept']?.includes('text/event-stream') ?? false;
 
-    const providerUsage = input.providerUsage ?? parseResponseUsage(responseBody);
+    const providerUsage = input.providerUsage ?? parseResponseUsage(responseBody, providerPricingUsdPerMillion);
     let tokens: TokenCount;
     if (providerUsage.inputTokens > 0 || providerUsage.outputTokens > 0) {
       const totalTokens = providerUsage.inputTokens + providerUsage.outputTokens;

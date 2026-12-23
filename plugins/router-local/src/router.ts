@@ -354,10 +354,10 @@ export class LocalRouter implements Router {
     const maxCachedInput = max.cachedInputUsdPerMillion ?? max.inputUsdPerMillion;
     const maxCacheWrite = CACHE_WRITE_CAP_INPUT_MULTIPLE * max.inputUsdPerMillion;
     const levels = [offer, ...(offer.contextTiers ?? [])];
-    const advertisesCached = levels.some((level) => level.cachedInputUsdPerMillion != null);
+    const judgesCached = offer.cachedInputUsdPerMillion != null || offer.cacheWriteUsdPerMillion !== undefined || levels.length > 1;
     for (const level of levels) {
-      // A level that names no cached price bills cache hits at its input price, whatever the others discount.
-      const cachedInput = level.cachedInputUsdPerMillion ?? (advertisesCached ? level.inputUsdPerMillion : 0);
+      // A level that names no cached price bills cache hits at its input price: judged so unless the prices are flat.
+      const cachedInput = level.cachedInputUsdPerMillion ?? (judgesCached ? level.inputUsdPerMillion : 0);
       if (level.inputUsdPerMillion > max.inputUsdPerMillion) {
         return `input price ${formatUsd(level.inputUsdPerMillion)} over buyer cap ${formatUsd(max.inputUsdPerMillion)}`;
       }

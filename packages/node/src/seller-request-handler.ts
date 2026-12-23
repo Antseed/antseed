@@ -44,7 +44,6 @@ import type {
 } from './types/http.js';
 import {
   billedServicePricing,
-  computeCostUsd,
   computeMaxCostUsdc,
   computeUsageCostUsdc,
   estimateTokensFromBytesSampled,
@@ -1218,7 +1217,7 @@ export class SellerRequestHandler {
           // served free (a free service or the free allowance) costs the buyer nothing, and says so.
           const sellerCost: SellerCost | undefined = unitBillingModel ? undefined
             : isServedFree ? () => 0 : Object.assign(
-              (usage: TokenUsage) => computeCostUsd(usage.freshInputTokens, usage.outputTokens, requestPricing, usage.cachedInputTokens, usage.cacheWriteInputTokens),
+              (usage: TokenUsage) => Number(computeUsageCostUsdc(usage, requestPricing)) / 1_000_000,
               { mergeSplit: hasExtendedTokenPricing(requestPricing) },
             );
           let response = await this._executeRequest(provider, request, sellerCost, {
@@ -1317,7 +1316,7 @@ export class SellerRequestHandler {
           } else {
             // An answer delivered without a usage figure is still paid for: it is billed by
             // estimate, the same one the buyer makes from the same bytes.
-            const billed = isServedFree ? { usage: parseResponseUsage(response.body), estimated: false } : usageForBilling(request.body, response, requestPricing);
+            const billed = isServedFree ? { usage: parseResponseUsage(response.body, requestPricing), estimated: false } : usageForBilling(request.body, response, requestPricing);
             responseUsage = billed.usage;
             if (billed.estimated) {
               debugWarn(`[SellerHandler] No usage figure from provider="${provider.name}" model="${requestedModel}": billing an estimate (in=${responseUsage.inputTokens} out=${responseUsage.outputTokens})`);
@@ -1953,12 +1952,13 @@ export class SellerRequestHandler {
 
   /**
    * Whether this buyer can read a service's prices. Cache-write prices and context tiers take a buyer that knows
-   * them and a metadata version that carries them, which a seller with too many of them can't serve.
+   * them and a metadata version that carries them, which a seller with too many of them, or one that has signed none yet, can't serve.
    */
   private _readsPrices(conn: PeerConnection, pricing: ServiceTokenPricing | undefined): boolean {
     if (!hasExtendedTokenPricing(pricing)) return true;
-    const served = this._deps.announcer?.getMetadataForVersion(EXTENDED_TOKEN_PRICING_METADATA_VERSION);
-    return conn.hasRemoteCapability(CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1) && (!served || served.version >= EXTENDED_TOKEN_PRICING_METADATA_VERSION);
+    const { announcer } = this._deps;
+    return conn.hasRemoteCapability(CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1)
+      && (!announcer || announcer.getMetadataForVersion(EXTENDED_TOKEN_PRICING_METADATA_VERSION)?.version === EXTENDED_TOKEN_PRICING_METADATA_VERSION);
   }
 
   /** The prices a request is billed at: those the announcer puts in the metadata, by the same helper. */

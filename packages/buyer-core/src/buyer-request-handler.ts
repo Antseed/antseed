@@ -456,8 +456,13 @@ export class BuyerRequestHandler {
     let attemptSent = false;
     // Paid work in flight sizes the buyer's reserve top-ups (see beginPaidRequest) and flags unconfirmed opening reserves.
     const bpm = isFreeService ? undefined : this._deps.negotiator?.bpm;
+    // The answer is billed at the route the request was priced on, not at the session's pricing, which may hold
+    // another rate: also after its channel was replaced for a retry, and however long it runs.
+    const billing = videoRoute ? undefined : bpm?.getRequestBilling(req.requestId);
+    const keepBilling = (): void => { if (billing) bpm?.keepRequestBilling(req.requestId, billing); };
 
     const executeRequest = (): Promise<SerializedHttpResponse> => new Promise<SerializedHttpResponse>((resolve, reject) => {
+      keepBilling();
       const session = sealed;
       const timeoutMs = this._config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
       const configuredMaxBuffer = this._config.maxStreamBufferBytes;
@@ -502,6 +507,8 @@ export class BuyerRequestHandler {
       const beginSettlement = (): boolean => {
         if (settled) return false;
         settled = true;
+        // Before the seller's bill, which follows the answer's last frame.
+        keepBilling();
         if (activeTimeout) clearTimeout(activeTimeout);
         cleanupAbortListener();
         cleanupConnectionListener();
@@ -878,20 +885,7 @@ export class BuyerRequestHandler {
           const channelId = bpm?.getActiveSession(peer.peerId)?.sessionId;
           if (!channelId || !bpm?.workerSlotsFull(peer.peerId)) throw error;
           debugLog(`[BuyerRequest] channel ${channelId.slice(0, 18)}... credits the most workers it can; closing it for a new one`);
-          // Retiring the channel drops its requests' billing, this one's too: the retry is metered at the
-          // route it was priced on, not the new session's pricing, which may hold another provider's rate.
-          const billing = bpm.getRequestBilling(plainReq.requestId);
           await negotiator.requestChannelClose(peer.peerId, conn, { channelId });
-          if (billing && !bpm.getRequestBilling(plainReq.requestId)) {
-            const { context, requestFacts, unitModel, tokenPricing, estimatedCostUsdc } = billing;
-            bpm.trackRequestBilling(plainReq.requestId, {
-              context,
-              ...(requestFacts ? { requestFacts } : {}),
-              ...(unitModel ? { unitModel } : {}),
-              ...(tokenPricing ? { tokenPricing } : {}),
-              ...(estimatedCostUsdc !== undefined ? { estimatedCostUsdc } : {}),
-            });
-          }
           first = await attempt();
         }
         let { answer, session } = first;
@@ -918,7 +912,8 @@ export class BuyerRequestHandler {
           // for it is the next frame, travels on another mux, and is judged
           // against this. A 402 the buyer retries leaves nothing to charge.
           if (negotiator && !isFreeService && !startsPaymentNegotiation(answer)) {
-            this._estimatePaidCost(negotiator, peer, plainReq, answer, requestedService);
+            // A live stream's answer leaves out its opening frame, which the seller bills too. A worker's is priced as opened.
+            this._estimatePaidCost(negotiator, peer, plainReq, session ? answer : wireResponse ?? answer, requestedService);
           }
         } finally {
           // Only after it is priced: a NeedAuth waiting on the verification must find what is owed for it.

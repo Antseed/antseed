@@ -1,6 +1,7 @@
 import {
   CACHE_WRITE_CAP_INPUT_MULTIPLE,
   estimateRequestPromptTokens,
+  hasExtendedTokenPricing,
   pricingLevels,
   selectPricingLevel,
   type PricingLevel,
@@ -14,7 +15,7 @@ import { rewriteRoutedServiceInBody } from './request-utils.js'
 /**
  * The most an offer can charge for each kind of token, over its base prices and every context tier:
  * what a price cap must judge. A level that names no cached price bills cache hits at its input price,
- * so that counts once any level advertises a cached price.
+ * so that counts, but not for flat prices: their input cap alone judges it.
  */
 export function highestTokenPrices(pricing: ServiceTokenPricing): PricingLevel {
   const levels = pricingLevels(pricing)
@@ -22,7 +23,7 @@ export function highestTokenPrices(pricing: ServiceTokenPricing): PricingLevel {
   return {
     inputUsdPerMillion: Math.max(...levels.map((level) => level.inputUsdPerMillion)),
     outputUsdPerMillion: Math.max(...levels.map((level) => level.outputUsdPerMillion)),
-    ...(levels.some((level) => level.cachedInputUsdPerMillion !== undefined)
+    ...(pricing.cachedInputUsdPerMillion !== undefined || hasExtendedTokenPricing(pricing)
       ? { cachedInputUsdPerMillion: Math.max(...levels.map((level) => level.cachedInputUsdPerMillion ?? level.inputUsdPerMillion)) }
       : {}),
     ...(writes.length > 0 ? { cacheWriteUsdPerMillion: Math.max(...writes) } : {}),

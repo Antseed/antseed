@@ -79,6 +79,8 @@ describe('cache-write prices and context tiers', () => {
   });
 
   it('announces every price of a tier the way buyers read it', () => {
+    // A tier can't have tiers of its own: whatever a config names so is not read.
+    expect(() => announcedServicePricing({ ...tiered, contextTiers: [{ ...tiered.contextTiers[0]!, contextTiers: {} } as never] })).not.toThrow();
     expect(announcedServicePricing({ ...tiered, cacheWriteUsdPerMillion: 0.30000001, contextTiers: [{ ...tiered.contextTiers[0]!, inputUsdPerMillion: 0.70000001 }] }))
       .toEqual({ ...tiered, cacheWriteUsdPerMillion: 0.3, contextTiers: [{ ...tiered.contextTiers[0]!, inputUsdPerMillion: 0.7 }] });
   });

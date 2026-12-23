@@ -1,6 +1,5 @@
 import { isEncryptedReasoning, isStreamError, parseJsonObject } from '@antseed/api-adapter';
 import type { ServiceTokenPricing } from '@antseed/protocol/peer-metadata';
-import { hasExtendedTokenPricing } from '@antseed/protocol/token-pricing';
 import { estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
 import { parseResponseUsage, readStreamEvents, type ResponseUsage } from './response-usage.js';
 
@@ -183,16 +182,14 @@ export function estimateChatAnswerUsage(requestBody: Uint8Array, responseBody: U
  * The usage a paid answer is billed by. The buyer and the seller both call it
  * on the same request and answer bytes, so they agree on the charge: the
  * answer's own usage figure, or, for a delivered chat answer whose figure is
- * missing or all zeros, the estimate (`estimated` is then true). A split Messages
- * stream is counted whole only for cache-write or tier `pricing`: older peers,
- * which read each event alone, never trade at those.
+ * missing or all zeros, the estimate (`estimated` is then true).
  */
 export function usageForBilling(
   requestBody: Uint8Array,
   response: { statusCode: number; body: Uint8Array },
   pricing?: ServiceTokenPricing | null,
 ): { usage: ResponseUsage; estimated: boolean } {
-  const usage = parseResponseUsage(response.body, hasExtendedTokenPricing(pricing));
+  const usage = parseResponseUsage(response.body, pricing);
   if (response.statusCode >= 400 || usage.inputTokens + usage.outputTokens > 0) return { usage, estimated: false };
   const estimate = estimateChatAnswerUsage(requestBody, response.body);
   return estimate ? { usage: estimate, estimated: true } : { usage, estimated: false };

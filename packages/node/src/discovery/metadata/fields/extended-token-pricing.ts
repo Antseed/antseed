@@ -40,9 +40,12 @@ export const extendedTokenPricingField: ProviderField = {
       if (!pricing || hasExtendedTokenPricing(pricing)) {
         throw new Error(`Extended token pricing names service "${service}", which has no price it can extend`);
       }
-      const { cacheWriteUsdPerMillion } = readOptionalPrices(reader);
+      const { cacheWriteUsdPerMillion, cachedInputUsdPerMillion } = readOptionalPrices(reader);
       const contextTiers: ContextPricingTier[] = [];
       const tierCount = reader.u8();
+      if (cachedInputUsdPerMillion !== undefined || (cacheWriteUsdPerMillion === undefined && tierCount === 0)) {
+        throw new Error(`Extended token pricing of service "${service}" repeats its cached-input price or adds none`);
+      }
       for (let t = 0; t < tierCount; t += 1) {
         contextTiers.push({
           aboveInputTokens: reader.u32(),

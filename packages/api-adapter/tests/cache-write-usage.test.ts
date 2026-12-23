@@ -141,6 +141,39 @@ describe('cache counts of a translated answer', () => {
     ['Responses whose estimated start is followed by an output count only', RESPONSES, responsesStream({ ...USAGE[RESPONSES], estimated: true }, { output_tokens: 7 }), [0, 0, 0]],
     ['Responses whose last report has more input and no writes', RESPONSES, responsesStream(USAGE[RESPONSES]!, { input_tokens: 210, output_tokens: 7, input_tokens_details: { cached_tokens: 200 } }), [210, 200, 0]],
   ];
+  it('keeps the counts of a Messages stream past an event of placeholder zeros', () => {
+    const tally = new UsageTally(true);
+    tally.add({ message: { usage: start } });
+    tally.add({ usage: { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 5 } });
+    tally.add({ usage: { cache_creation_input_tokens: 40, output_tokens: 10 } });
+    expect(tally.usage).toEqual({ inputTokens: 190, outputTokens: 10, freshInputTokens: 140, cachedInputTokens: 50, cacheWriteInputTokens: 40 });
+  });
+
+  it('keeps cache writes only a Responses event in between names, and the output an input-only Chat report leaves out', () => {
+    const [created, ...rest] = responsesStream({}, { input_tokens: 100, output_tokens: 7 }).split('\n\n');
+    const between = event('response.in_progress', { response: { usage: { input_tokens: 100, input_tokens_details: { cache_write_tokens: 30 } } } });
+    expect(extractUsage({ usage: clientUsage(translateStream(RESPONSES, CHAT, `${created}\n\n${between}${rest.join('\n\n')}`)) }))
+      .toMatchObject({ inputTokens: 100, outputTokens: 7, cacheWriteInputTokens: 30 });
+    const chatOnly = chatStream({ completion_tokens: 40, completion_tokens_details: { reasoning_tokens: 30 } }, { prompt_tokens: 100, prompt_tokens_details: { cache_write_tokens: 30 } });
+    expect(clientUsage(translateStream(CHAT, RESPONSES, chatOnly)))
+      .toMatchObject({ input_tokens: 100, output_tokens: 40, input_tokens_details: { cache_write_tokens: 30 }, output_tokens_details: { reasoning_tokens: 30 } });
+  });
+
+  it('shows a client the cache hits a stream ends with, also when its last prompt count is 0', () => {
+    const stream = chatStream(plain, { prompt_tokens: 0, completion_tokens: 7, prompt_tokens_details: { cached_tokens: 50 } });
+    expect(clientUsage(translateStream(CHAT, MESSAGES, stream))).toMatchObject({ input_tokens: 0, cache_read_input_tokens: 50 });
+  });
+
+  it.each([
+    ['Responses', RESPONSES, responsesStream(USAGE[RESPONSES]!, { input_tokens: 80, output_tokens: 7, input_tokens_details: { cached_tokens: 0 } })],
+    ['Chat', CHAT, chatStream(USAGE[CHAT]!, { prompt_tokens: 80, completion_tokens: 7, prompt_tokens_details: { cached_tokens: 0 } })],
+  ] as const)('shows a client the smaller input a %s stream corrects its count to', (_name, from, stream) => {
+    for (const to of PROTOCOLS.filter((protocol) => protocol !== from)) {
+      expect(extractUsage({ usage: clientUsage(translateStream(from, to, stream)) }))
+        .toMatchObject({ inputTokens: 80, freshInputTokens: 80, cachedInputTokens: 0 });
+    }
+  });
+
   it.each(reports.flatMap(([name, from, stream, counts]) => PROTOCOLS.filter((to) => to !== from).map((to) => ({ name, from, to, stream, counts }))))(
     'names the input a stream is billed by at cache-write and tier prices: $name, to $to', ({ from, to, stream, counts }) => {
       const billed = new UsageTally(true);

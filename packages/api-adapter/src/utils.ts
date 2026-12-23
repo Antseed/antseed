@@ -377,7 +377,8 @@ const emptyUsage = (): TokenUsage => ({ inputTokens: 0, outputTokens: 0, freshIn
  *
  * A Messages stream may split its input over events, each naming some of the counts. With `mergeSplit` the
  * last value named for each count stands, 0 included, unless that leaves no input at all. Without it each
- * event is read alone: how flat prices are billed, since every released buyer checks them that way.
+ * event is read alone: how flat prices are billed, since every released buyer checks them that way. The report with
+ * the most input counts then or, with `lastInput`, the last one: what a client of a translated answer is shown.
  */
 export class UsageTally {
   private readonly final = emptyUsage();
@@ -387,7 +388,7 @@ export class UsageTally {
   private readonly finalFields: Record<string, unknown> = {};
   private readonly estimatedFields: Record<string, unknown> = {};
 
-  constructor(private readonly mergeSplit = false) {}
+  constructor(private readonly mergeSplit = false, private readonly lastInput = false) {}
 
   /** Count one parsed event (or a buffered body): its usage, if it reports any tokens. */
   add(value: unknown): void {
@@ -397,13 +398,16 @@ export class UsageTally {
     const estimated = reported.estimated === true;
     const merge = this.mergeSplit && !isObject(value.response) && !('prompt_tokens' in reported);
     const fields = estimated ? this.estimatedFields : this.finalFields;
-    if (merge) for (const [name, count] of Object.entries(reported)) if (count != null) fields[name] = count;
-    const usage = extractUsage(merge ? { usage: fields } : value);
-    if (usage.inputTokens <= 0 && usage.outputTokens <= 0) return;
+    const named = Object.entries(reported).filter(([, count]) => count != null);
+    const usage = extractUsage(merge ? { usage: { ...fields, ...Object.fromEntries(named) } } : value);
+    // A cache hit can come with a zero prompt count: shown, but never billed.
+    const hasInput = usage.inputTokens > 0 || (this.lastInput && usage.cachedInputTokens > 0);
+    if (!hasInput && usage.outputTokens <= 0) return;
     const total = estimated ? this.estimated : this.final;
+    if (merge && hasInput) for (const [name, count] of named) fields[name] = count;
     this.reportedAny = true;
     if (!estimated) this.finalReported = true;
-    if (usage.inputTokens > 0 && (merge || usage.inputTokens >= total.inputTokens)) {
+    if (hasInput && (merge || this.lastInput || usage.inputTokens >= total.inputTokens)) {
       // A report that repeats the input without naming its cache writes leaves the known count standing.
       const repeated = usage.inputTokens === total.inputTokens && usage.cachedInputTokens === total.cachedInputTokens;
       const cacheWrites = usage.cacheWriteInputTokens ?? (repeated ? total.cacheWriteInputTokens : undefined);
@@ -427,8 +431,8 @@ export class UsageTally {
 }
 
 /**
- * `usage`, as a stream reported it last, with the input counts the tally read, so a translated answer names
- * the input, cache hits and cache writes that cache-write and tier prices are billed by.
+ * `usage`, as a stream reported it last, with the input counts the tally read, so a translated answer keeps
+ * the cache hits and cache writes that a later report leaves out.
  */
 export function withBilledInput(usage: ReportedUsage, tally: UsageTally): ReportedUsage {
   const { outputTokens: _last, ...input } = tally.usage;
@@ -1145,7 +1149,7 @@ export function createChatStreamParser(
   const streamDecoder = new TextDecoder();
   let id = fallbacks?.id ?? '';
   let model = fallbacks?.model ?? 'unknown';
-  const tally = new UsageTally();
+  const tally = new UsageTally(false, true);
   let usage: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
   let finishReason: string | null = null;
   let sawDoneMarker = false;
@@ -1213,7 +1217,10 @@ export function createChatStreamParser(
 
         if (p.usage && typeof p.usage === 'object') {
           tally.add(p);
-          usage = withBilledInput(extractReportedUsage(p, 'openai-chat-completions'), tally);
+          const { outputTokens, reasoningTokens } = usage;
+          const last = extractReportedUsage(p, 'openai-chat-completions');
+          // A report of the input alone leaves the output, and its reasoning, as reported before.
+          usage = withBilledInput(last.outputTokens > 0 ? last : { ...last, outputTokens, ...(reasoningTokens !== undefined ? { reasoningTokens } : {}) }, tally);
         }
 
         // Once the first finish reason arrives, only trailing usage and [DONE] still matter.

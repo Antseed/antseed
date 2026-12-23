@@ -5,7 +5,7 @@ import {
   isFreeUnitBillingModel,
   validateUnitBillingModelV1,
 } from '@antseed/protocol/billing';
-import type { ServiceTokenPricing } from '@antseed/protocol/peer-metadata';
+import type { PricingLevel, ServiceTokenPricing } from '@antseed/protocol/peer-metadata';
 import { hasExtendedTokenPricing, selectPricingLevel } from '@antseed/protocol/token-pricing';
 
 /** Token pricing for a service (USDC per million tokens). A cached-input price that is not set is the input price. */
@@ -40,14 +40,14 @@ export function announcedPrice(price: number): number {
  * cache-write price stays unset, an explicit zero stays zero.
  */
 export function announcedServicePricing<T extends ServicePricing>(pricing: T): T {
-  return {
-    ...pricing,
-    inputUsdPerMillion: announcedPrice(pricing.inputUsdPerMillion),
-    outputUsdPerMillion: announcedPrice(pricing.outputUsdPerMillion),
-    ...(pricing.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: announcedPrice(pricing.cachedInputUsdPerMillion) } : {}),
-    ...(pricing.cacheWriteUsdPerMillion !== undefined ? { cacheWriteUsdPerMillion: announcedPrice(pricing.cacheWriteUsdPerMillion) } : {}),
-    ...(pricing.contextTiers !== undefined ? { contextTiers: pricing.contextTiers.map((tier) => announcedServicePricing(tier)) } : {}),
-  };
+  const level = <L extends PricingLevel>(prices: L): L => ({
+    ...prices,
+    inputUsdPerMillion: announcedPrice(prices.inputUsdPerMillion),
+    outputUsdPerMillion: announcedPrice(prices.outputUsdPerMillion),
+    ...(prices.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: announcedPrice(prices.cachedInputUsdPerMillion) } : {}),
+    ...(prices.cacheWriteUsdPerMillion !== undefined ? { cacheWriteUsdPerMillion: announcedPrice(prices.cacheWriteUsdPerMillion) } : {}),
+  });
+  return { ...level(pricing), ...(pricing.contextTiers !== undefined ? { contextTiers: pricing.contextTiers.map(level) } : {}) };
 }
 
 /**
@@ -115,11 +115,6 @@ function costBaseUnits(
   const cachedCost = cachedInputTokens * (level.cachedInputUsdPerMillion ?? level.inputUsdPerMillion);
   const outputCost = outputTokens * level.outputUsdPerMillion;
   return { baseUnits: freshCost + cachedCost + outputCost, hasWritePrice };
-}
-
-/** What these tokens cost in USD, before rounding: for display. */
-export function computeCostUsd(...tokens: Parameters<typeof costBaseUnits>): number {
-  return costBaseUnits(...tokens).baseUnits / 1_000_000;
 }
 
 /** What a request is billed, in USDC base units (6 decimals). */

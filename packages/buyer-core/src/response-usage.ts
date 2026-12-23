@@ -1,4 +1,6 @@
 import { parseJsonObject, extractUsage, UsageTally, type TokenUsage } from '@antseed/api-adapter';
+import type { ServiceTokenPricing } from '@antseed/protocol/peer-metadata';
+import { hasExtendedTokenPricing } from '@antseed/protocol/token-pricing';
 
 export { UsageTally, type TokenUsage };
 export type ResponseUsage = TokenUsage;
@@ -6,14 +8,16 @@ export type ResponseUsage = TokenUsage;
 /**
  * Parse actual token usage from an LLM provider response body.
  * Handles both JSON and SSE (streaming) responses. Returns zeros
- * if usage data is not found. `mergeSplit` is `UsageTally`'s.
+ * if usage data is not found. A split Messages stream is counted whole only for
+ * cache-write or tier `pricing`: older peers, which read each event alone, never
+ * trade at those.
  */
-export function parseResponseUsage(body: Uint8Array, mergeSplit = false): ResponseUsage {
+export function parseResponseUsage(body: Uint8Array, pricing?: ServiceTokenPricing | null): ResponseUsage {
   const parsed = parseJsonObject(body);
   if (parsed) {
     return extractUsage(parsed);
   }
-  return streamUsage(readStreamEvents(new TextDecoder().decode(body)), mergeSplit);
+  return streamUsage(readStreamEvents(new TextDecoder().decode(body)), hasExtendedTokenPricing(pricing));
 }
 
 /**
