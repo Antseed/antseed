@@ -1183,11 +1183,12 @@ export class BuyerPaymentManager {
    * amount owed. Signing costs nothing extra: the cumulative is unchanged, so
    * this authorizes no more than the seller could already claim. Pass
    * `includeAuth: false` to send a bare request and let the seller close using
-   * whatever auth it already holds.
+   * whatever auth it already holds. `beforeSigning` runs once this has its
+   * turn, and can throw to sign nothing.
    */
   buildCloseChannelRequest(
     sellerPeerId: string,
-    options: { includeAuth?: boolean; maxCumulative?: bigint } = {},
+    options: { includeAuth?: boolean; maxCumulative?: bigint; beforeSigning?: () => void } = {},
   ): Promise<CloseChannelRequestPayload> {
     // Under the seller lock, like every other signing step: a worker credit committed while the
     // close is signed (at the same amount, at the reserve ceiling) would otherwise be overwritten
@@ -1197,8 +1198,9 @@ export class BuyerPaymentManager {
 
   private async _buildCloseChannelRequest(
     sellerPeerId: string,
-    { includeAuth = true, maxCumulative }: { includeAuth?: boolean; maxCumulative?: bigint },
+    { includeAuth = true, maxCumulative, beforeSigning }: { includeAuth?: boolean; maxCumulative?: bigint; beforeSigning?: () => void },
   ): Promise<CloseChannelRequestPayload> {
+    beforeSigning?.();
     const session = this.getActiveSession(sellerPeerId);
     if (!session) {
       throw buyerFault(`[BuyerPayment] No active session for seller ${sellerPeerId.slice(0, 12)}...`, 'buyer-session-state');

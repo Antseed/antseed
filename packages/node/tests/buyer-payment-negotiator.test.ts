@@ -49,6 +49,7 @@ function createMockBpm(): BuyerPaymentManager & Record<string, unknown> {
     isOpeningReservePending: vi.fn().mockReturnValue(false),
     hasPaymentInFlight: vi.fn().mockReturnValue(false),
     reconcileReserveAmount: vi.fn().mockResolvedValue(undefined),
+    getReserveCeiling: vi.fn().mockReturnValue(10_000_000n),
     setChannelDepositReader: vi.fn(),
     extendCurrentSpendingAuth: vi.fn().mockResolvedValue(undefined),
     getCumulativeAmount: vi.fn().mockReturnValue(0n),
@@ -432,6 +433,7 @@ describe('BuyerPaymentNegotiator', () => {
 
       function setSigned(amount: bigint, deposit = 6_000_000n) {
         (bpm.getCumulativeAmount as ReturnType<typeof vi.fn>).mockReturnValue(amount);
+        (bpm.getReserveCeiling as ReturnType<typeof vi.fn>).mockReturnValue(deposit);
         (channelsClient.getSession as ReturnType<typeof vi.fn>).mockResolvedValue({
           buyer: identity.wallet.address,
           seller: '0x' + '22'.repeat(20),
@@ -475,6 +477,20 @@ describe('BuyerPaymentNegotiator', () => {
         expect(bpm.resendCurrentSpendingAuth).toHaveBeenCalledWith(peer.peerId, expect.anything());
         expect(bpm.extendCurrentSpendingAuth).not.toHaveBeenCalled();
         expect(bpm.retireSession).not.toHaveBeenCalled();
+      });
+
+      it('resends an authorization the deposit it just read covers, whatever the ceiling says', async () => {
+        setSigned(2_500_000n, 3_000_000n);
+        // An older top-up replay finishing meanwhile set the ceiling back.
+        (bpm.getReserveCeiling as ReturnType<typeof vi.fn>).mockReturnValue(2_000_000n);
+        const close = closeConfirmed();
+        const result = await negotiator.handle402(make402Response({
+          ...catchUp, requiredCumulativeAmount: '2500000', currentSpent: '2500000', currentAcceptedCumulative: '2400000',
+        }), peer, conn, makeRequest());
+
+        expect(result.action).toBe('retry');
+        expect(bpm.resendCurrentSpendingAuth).toHaveBeenCalledTimes(1);
+        expect(close).not.toHaveBeenCalled();
       });
 
       it('retries parallel requests parked on the same target instead of closing the channel', async () => {
@@ -1490,12 +1506,18 @@ describe('BuyerPaymentNegotiator', () => {
 
     it('does not transmit close when the pre-close authorization is not durable', async () => {
       vi.spyOn(negotiator, 'sendPostResponseAuthTo')
-        .mockRejectedValue(new Error('IndexedDB persistence failed'));
+        .mockRejectedValueOnce(new Error('IndexedDB persistence failed'));
 
       await expect(negotiator.requestChannelClose(SELLER_PEER_ID, conn))
         .rejects.toThrow('IndexedDB persistence failed');
       expect((bpm as Record<string, unknown>).buildCloseChannelRequest).not.toHaveBeenCalled();
       expect(conn.send).not.toHaveBeenCalled();
+
+      // The failure before anything was sent left the seller free to be asked again.
+      const again = negotiator.requestChannelClose(SELLER_PEER_ID, conn);
+      await vi.waitFor(() => expect(conn.send).toHaveBeenCalled());
+      replyWithResult({ version: 1, channelId: CHANNEL_ID, status: 'rejected', code: 'busy' });
+      expect((await again).status).toBe('rejected');
     });
 
     it('sends the request and retires the session once the seller confirms', async () => {
@@ -1577,7 +1599,7 @@ describe('BuyerPaymentNegotiator', () => {
       const promise = negotiator.requestChannelClose(SELLER_PEER_ID, conn, { includeAuth: false });
       await vi.waitFor(() => expect(conn.send).toHaveBeenCalled());
       expect((bpm as Record<string, unknown>).buildCloseChannelRequest)
-        .toHaveBeenCalledWith(SELLER_PEER_ID, { includeAuth: false });
+        .toHaveBeenCalledWith(SELLER_PEER_ID, expect.objectContaining({ includeAuth: false }));
 
       replyWithResult({ version: 1, channelId: CHANNEL_ID, status: 'closed', finalAmount: '0' });
       await promise;
@@ -1597,6 +1619,33 @@ describe('BuyerPaymentNegotiator', () => {
       await vi.waitFor(() => expect(conn.send).toHaveBeenCalled());
       negotiator.onPeerDisconnect(SELLER_PEER_ID);
       await expect(promise).rejects.toThrow(/disconnected/);
+
+      // The failed close no longer holds the seller: it can be asked again.
+      const again = negotiator.requestChannelClose(SELLER_PEER_ID, conn);
+      await vi.waitFor(() => expect(conn.send).toHaveBeenCalledTimes(2));
+      replyWithResult({ version: 1, channelId: CHANNEL_ID, status: 'rejected', code: 'busy' });
+      expect((await again).status).toBe('rejected');
+    });
+
+    it('sends one close request when parallel callers ask for it at once', async () => {
+      const closes = Promise.allSettled([1, 2, 3].map(() => negotiator.requestChannelClose(SELLER_PEER_ID, conn, { timeoutMs: 300 })));
+      await vi.waitFor(() => expect(conn.send).toHaveBeenCalled());
+      replyWithResult({ version: 1, channelId: CHANNEL_ID, status: 'rejected', code: 'busy' });
+
+      const outcomes = (await closes).map((outcome) => outcome.status === 'fulfilled'
+        ? outcome.value.status
+        : (outcome.reason as Error).message);
+      const sentForThem = (conn.send as ReturnType<typeof vi.fn>).mock.calls.length;
+      // Once that close is answered, the seller can be asked again.
+      const again = negotiator.requestChannelClose(SELLER_PEER_ID, conn, { timeoutMs: 300 });
+      await vi.waitFor(() => expect(conn.send).toHaveBeenCalledTimes(sentForThem + 1));
+      replyWithResult({ version: 1, channelId: CHANNEL_ID, status: 'rejected', code: 'busy' });
+
+      expect({ sentForThem, outcomes, again: (await again).status }).toEqual({
+        sentForThem: 1,
+        outcomes: ['rejected', expect.stringMatching(/already in flight/), expect.stringMatching(/already in flight/)],
+        again: 'rejected',
+      });
     });
 
     it('refuses to start a second close while one is in flight', async () => {

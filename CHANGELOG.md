@@ -8,6 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Buyer payments (`@antseed/buyer-core`; CLI, gateway, desktop and web SDK buyers): when a seller asks for an amount the buyer has already signed, the buyer resends its authorization also while a top-up is confirming, when several requests are asked at once, or after the connection dropped, and sends a seller one close request at a time. Before, such requests could ask the seller to close a working channel.
 - Gateway console sign-up: a sign-up started from an invite link can only finish with that invite. Once the link is used, replaced or cancelled, a sign-up already under way from it is refused and adds no sign-in method. Single sign-on uses up its sign-up ticket in the same step that activates the member. A member an admin enabled before upgrading to CLI 0.1.287 now counts as joined (a new migration), so they can be enabled again instead of being treated as an invitee.
 - Desktop: a Telegram reply whose code block runs past one message keeps its formatting. The rest of the block was sent as plain text without its first line's indentation, and the text after it as code; each message now shows its part of the block as code. A split also no longer cuts an emoji in half.
 - Gateway (CLI): the console chat's command tool no longer garbles accented, Cyrillic, Chinese, Japanese or emoji text in a command's output when a character falls between two reads or at the output limit.

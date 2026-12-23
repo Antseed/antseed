@@ -955,6 +955,24 @@ describe('a payment write that awaited while the seller channel moved on', () =>
       expect(result.outcome).toBe('buyer-session-state');
     });
 
+    it.each([{ includeAuth: true }, { includeAuth: false }])('channel close queued behind another signature (%o)', async (options) => {
+      setupNegotiator();
+      const oldChannelId = await oldChannel(pmux);
+      const closeRequests = vi.spyOn(pmux, 'sendCloseChannelRequest');
+      const queued = vi.spyOn(manager, 'buildCloseChannelRequest');
+      const held = heldSignature();
+      const signing = settle(manager.resendCurrentSpendingAuth(SELLER, pmux));
+      await held.arrived;
+      const write = negotiator.requestChannelClose(SELLER, conn, { timeoutMs: 100, ...options });
+      await vi.waitFor(() => expect(queued).toHaveBeenCalled());
+
+      const result = await replaceWhileHeld(held, write, oldChannelId, pmux);
+      await signing;
+
+      expect({ ...await newChannelAfter(result), closeRequests: closeRequests.mock.calls.length }).toEqual({ ...untouched(), closeRequests: 0 });
+      expect(result.outcome).toBe('buyer-session-state');
+    });
+
     it('channel close answered closed after the channel was replaced', async () => {
       setupNegotiator();
       const oldChannelId = await oldChannel(pmux);

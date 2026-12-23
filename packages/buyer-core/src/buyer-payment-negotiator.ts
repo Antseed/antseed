@@ -172,6 +172,11 @@ function sameOneOffPlan(a: OneOffChannelPlan, b: OneOffChannelPlan): boolean {
     && a.requestCost === b.requestCost;
 }
 
+/** Whether `conn` is closing, closed or failed, so nothing can be sent on it again. */
+function isConnectionDown(conn: BuyerConnection): boolean {
+  return conn.state === ConnectionState.Closing || conn.state === ConnectionState.Closed || conn.state === ConnectionState.Failed;
+}
+
 /**
  * Manages all buyer-side payment negotiation state and logic.
  *
@@ -196,9 +201,10 @@ export class BuyerPaymentNegotiator {
 
   /** Tracks which seller peers the buyer has already negotiated payment for. */
   private readonly _lockedPeers = new Set<string>();
-  /** peerId -> catch-up target already answered by resending the current SpendingAuth. */
-  /** Per seller: the cumulative target the buyer last resent its authorization for, and when. */
-  private readonly _resentForTarget = new Map<string, { target: bigint; at: number }>();
+  /** Per seller: the cumulative target the buyer last resent its authorization for, over which mux, and when that was sent. */
+  private readonly _resentForTarget = new Map<string, { target: bigint; pmux: PaymentMux; sentAt: Promise<number> }>();
+  /** Per seller: the cooperative close running, from the call until it settles. */
+  private readonly _closesInFlight = new Map<string, { conn: BuyerConnection; result: Promise<CloseChannelResultPayload> }>();
   /** Pending PaymentRequired payloads from sellers, keyed by peerId. */
   private readonly _pendingPaymentRequired = new Map<string, {
     resolve: (payload: PaymentRequiredPayload) => void;
@@ -277,12 +283,15 @@ export class BuyerPaymentNegotiator {
   }
 
   getOrCreatePaymentMux(peerId: PeerId, conn: BuyerConnection): PaymentMux {
+    // A close waiting on a connection that is gone gets no answer: end it now, not at its timeout.
+    const closing = this._closesInFlight.get(peerId);
+    if (closing && isConnectionDown(closing.conn)) this._failPendingClose(peerId);
+
     const existing = this._muxes.get(peerId);
     // Payment work still finishing on a connection that has since closed can
     // set the mux up on it again: every frame it sends would go into the dead
     // connection. A live connection to the peer replaces it.
-    const connDead = conn.state === ConnectionState.Closing || conn.state === ConnectionState.Closed || conn.state === ConnectionState.Failed;
-    if (existing && (existing.sendsOver(conn) || connDead)) {
+    if (existing && (existing.sendsOver(conn) || isConnectionDown(conn))) {
       return existing;
     }
 
@@ -698,7 +707,25 @@ export class BuyerPaymentNegotiator {
       channelId?: string;
     } = {},
   ): Promise<CloseChannelResultPayload> {
-    return this._withPaymentWork(peerId, () => this._requestChannelClose(peerId, conn, options));
+    // Claimed before the first await, so parallel callers send one request.
+    const running = this._closesInFlight.get(peerId);
+    if (running && !isConnectionDown(running.conn)) {
+      return Promise.reject(new Error(`A channel close request is already in flight for ${peerId.slice(0, 12)}...`));
+    }
+    this._failPendingClose(peerId);
+    const result = this._withPaymentWork(peerId, () => this._requestChannelClose(peerId, conn, options)).finally(() => {
+      if (this._closesInFlight.get(peerId)?.result === result) this._closesInFlight.delete(peerId);
+    });
+    this._closesInFlight.set(peerId, { conn, result });
+    return result;
+  }
+
+  private _failPendingClose(peerId: string): void {
+    const pending = this._pendingCloseRequests.get(peerId);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this._pendingCloseRequests.delete(peerId);
+    pending.reject(new Error(`Peer ${peerId.slice(0, 12)}... disconnected before answering the channel close request`));
   }
 
   private async _requestChannelClose(
@@ -706,10 +733,6 @@ export class BuyerPaymentNegotiator {
     conn: BuyerConnection,
     { includeAuth = true, timeoutMs = CLOSE_REQUEST_TIMEOUT_MS, maxCumulative, channelId }: Parameters<BuyerPaymentNegotiator['requestChannelClose']>[2] = {},
   ): Promise<CloseChannelResultPayload> {
-    if (this._pendingCloseRequests.has(peerId)) {
-      throw new Error(`A channel close request is already in flight for ${peerId.slice(0, 12)}...`);
-    }
-
     const session = this._bpm.getActiveSession(peerId);
     if (!session) {
       throw new Error(`No active payment channel with seller ${peerId.slice(0, 12)}...`);
@@ -721,22 +744,29 @@ export class BuyerPaymentNegotiator {
       );
     }
 
+    // Whatever the seller answers, a resend from before this close is no reason to ask for another.
+    this._resentForTarget.delete(peerId);
+    // The connection or the channel may be replaced during any wait below.
+    const assertCurrent = () => {
+      this._assertConnectionUp(peerId, conn, 'before the channel close request was sent');
+      if (!this._isLiveChannel(peerId, session.sessionId)) {
+        throw buyerFault(
+          `Payment channel ${session.sessionId.slice(0, 18)}... with seller ${peerId.slice(0, 12)}... was retired before it could be closed`,
+          'buyer-session-state',
+        );
+      }
+    };
     // Flush any SpendingAuth the buyer still owes for the last response first —
     // otherwise the seller rejects with 'pending_auth' on the very first try.
     await this.drainPendingNeedAuth();
+    assertCurrent();
     // A close request can carry a claimable SpendingAuth. If persisting the
     // outstanding response authorization fails, abort rather than signing and
     // transmitting another authorization from non-durable in-memory state.
     await this.sendPostResponseAuthTo(peerId, conn);
-    if (!this._isLiveChannel(peerId, session.sessionId)) {
-      throw buyerFault(
-        `Payment channel ${session.sessionId.slice(0, 18)}... with seller ${peerId.slice(0, 12)}... was retired before it could be closed`,
-        'buyer-session-state',
-      );
-    }
-
+    const payload = await this._bpm.buildCloseChannelRequest(peerId, { includeAuth, maxCumulative, beforeSigning: assertCurrent });
+    assertCurrent();
     const pmux = this.getOrCreatePaymentMux(peerId, conn);
-    const payload = await this._bpm.buildCloseChannelRequest(peerId, { includeAuth, maxCumulative });
 
     const result = await new Promise<CloseChannelResultPayload>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -809,7 +839,8 @@ export class BuyerPaymentNegotiator {
     req: SerializedHttpRequest,
     inFlightRequests = 1,
   ): Promise<Handle402Result> {
-    return this._withPaymentWork(peer.peerId, () => this._handle402(response, peer, conn, req, inFlightRequests));
+    const receivedAt = Date.now();
+    return this._withPaymentWork(peer.peerId, () => this._handle402(response, peer, conn, req, inFlightRequests, receivedAt));
   }
 
   private async _handle402(
@@ -817,7 +848,8 @@ export class BuyerPaymentNegotiator {
     peer: BuyerPeerView,
     conn: BuyerConnection,
     req: SerializedHttpRequest,
-    inFlightRequests = 1,
+    inFlightRequests: number,
+    receivedAt: number,
   ): Promise<Handle402Result> {
     const hadLockedSession = this._lockedPeers.has(peer.peerId);
     const directPaymentBody = parsePaymentRequiredBody(response.body);
@@ -1050,6 +1082,7 @@ export class BuyerPaymentNegotiator {
           liveTarget == null,
           req.requestId,
           inFlightRequests,
+          receivedAt,
         );
       } catch (err) {
         if (!(err instanceof SessionReplacedError)) throw err;
@@ -1072,7 +1105,9 @@ export class BuyerPaymentNegotiator {
       await this._retireSessionsClosedOnChain(peer.peerId);
 
       const stale = this._bpm.getActiveSession(peer.peerId);
-      if (stale && await this._canRetireStaleSessionWithoutOnChainProof() && this._isLiveChannel(peer.peerId, stale.sessionId)) {
+      const canRetire = stale != null && await this._canRetireStaleSessionWithoutOnChainProof();
+      this._assertConnectionUp(peer.peerId, conn, `during request ${req.requestId}`);
+      if (canRetire && this._isLiveChannel(peer.peerId, stale.sessionId)) {
         this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
       }
 
@@ -1112,6 +1147,12 @@ export class BuyerPaymentNegotiator {
       try {
         const buyerAddr = this._identity.wallet.address;
         const balance = await this._depositsClient.getBuyerBalance(buyerAddr);
+        // A parallel request opened a channel meanwhile: its reserve is what the balance misses.
+        const opening = this._negotiationLocks.get(peer.peerId);
+        if (opening || this._bpm.getActiveSession(peer.peerId)) {
+          await opening;
+          return { action: 'retry' };
+        }
         if (balance.available <= 0n) {
           return returnPaymentRequired('insufficient_deposits', 'buyer deposits balance is zero');
         }
@@ -1442,16 +1483,8 @@ export class BuyerPaymentNegotiator {
       pendingPR.reject(new Error(`Peer ${peerId.slice(0, 12)}... disconnected during payment negotiation`));
     }
 
-    const pendingClose = this._pendingCloseRequests.get(peerId);
-    if (pendingClose) {
-      clearTimeout(pendingClose.timer);
-      this._pendingCloseRequests.delete(peerId);
-      pendingClose.reject(new Error(`Peer ${peerId.slice(0, 12)}... disconnected before answering the channel close request`));
-    }
-
-    this._lockedPeers.delete(peerId);
-    this._firstRequestSent.delete(peerId);
-    this._lastResponseCost.delete(peerId);
+    this._failPendingClose(peerId);
+    this._forgetSellerSession(peerId);
   }
 
   /**
@@ -1510,6 +1543,11 @@ export class BuyerPaymentNegotiator {
     }
   }
 
+  /** Fail once `conn` dropped: that says nothing about the channel, nor about a connection that took over. */
+  private _assertConnectionUp(peerId: PeerId, conn: BuyerConnection, when: string): void {
+    if (isConnectionDown(conn)) throw new Error(`Connection to ${peerId} ${conn.state.toLowerCase()} ${when}`);
+  }
+
   /** Drop what this negotiator holds for a seller's session once that session is retired. */
   private _forgetSellerSession(peerId: string): void {
     this._lockedPeers.delete(peerId);
@@ -1534,6 +1572,7 @@ export class BuyerPaymentNegotiator {
     this._firstRequestSent.clear();
     this._lastResponseCost.clear();
     this._muxes.clear();
+    this._resentForTarget.clear();
 
     for (const [, pending] of this._pendingPaymentRequired) {
       clearTimeout(pending.timer);
@@ -1804,6 +1843,7 @@ export class BuyerPaymentNegotiator {
     requireFreshAck = false,
     requestId?: string,
     inFlightRequests = 1,
+    receivedAt = Date.now(),
   ): Promise<boolean> {
     if (!session) {
       return false;
@@ -1850,6 +1890,7 @@ export class BuyerPaymentNegotiator {
       return false;
     }
 
+    this._assertConnectionUp(peer.peerId, conn, `during request ${requestId ?? 'recovery'}`);
     const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
     await this._bpm.reconcileReserveAmount(peer.peerId, onChain.channel.deposit);
     this._assertLiveChannel(peer.peerId, session.sessionId);
@@ -1889,15 +1930,30 @@ export class BuyerPaymentNegotiator {
         // with more signed than the deposit (a top-up on its way).
         return true;
       }
-      const resendable = deposit <= 0n || signedCumulative <= deposit;
-      const resent = this._resentForTarget.get(peer.peerId);
-      if (resendable && resent?.target === targetCumulative && Date.now() - resent.at < RESEND_SETTLE_MS) {
-        // Parallel requests parked on the same spend get the same target at
-        // once: the resend for it is already on its way, so retry instead of
-        // reading their 402s as the seller refusing it.
-        return true;
+      // Covered by the deposit just read, or by the reserve ceiling: the
+      // confirmed deposit, or a top-up on its way that the read lags.
+      const resendable = deposit <= 0n || signedCumulative <= deposit
+        || signedCumulative <= this._bpm.getReserveCeiling(peer.peerId);
+      // A resend over a connection that was since replaced says nothing here.
+      const last = this._resentForTarget.get(peer.peerId);
+      const resent = last?.target === targetCumulative && last.pmux === pmux ? last : null;
+      if (resendable && resent) {
+        // Parallel requests parked on the same spend share one resend. Judge
+        // this 402 by when it arrived; if the resend fails, so does this.
+        const sentAt = await resent.sentAt;
+        this._assertLiveChannel(peer.peerId, session.sessionId);
+        if (receivedAt - sentAt < RESEND_SETTLE_MS) return true;
       }
-      if (!resendable || resent?.target === targetCumulative) {
+      const closing = this._closesInFlight.get(peer.peerId);
+      if (closing?.conn === conn) {
+        const declined = await closing.result.then((result) => result.status !== 'closed', () => false);
+        this._assertLiveChannel(peer.peerId, session.sessionId);
+        // The channel goes on: recover it again, sharing one new resend.
+        return declined && resendable && this._recoverExistingSession(
+          peer, conn, session, minBudgetPerRequest, targetCumulative, requireFreshAck, requestId, inFlightRequests, receivedAt,
+        );
+      }
+      if (!resendable || resent) {
         // The resend did not reach the seller either (or could not be
         // accepted). Close the channel cooperatively so its reserve is
         // released before a replacement is funded; never forget a channel
@@ -1916,6 +1972,7 @@ export class BuyerPaymentNegotiator {
             );
           }
         } catch (err) {
+          this._assertConnectionUp(peer.peerId, conn, `during request ${requestId ?? 'recovery'}`);
           debugWarn(
             `[BuyerNegotiator] Could not close stuck channel with ${peer.peerId.slice(0, 12)}...: ` +
             `${err instanceof Error ? err.message : err}`,
@@ -1923,8 +1980,16 @@ export class BuyerPaymentNegotiator {
         }
         return false;
       }
-      this._resentForTarget.set(peer.peerId, { target: targetCumulative, at: Date.now() });
-      await this._bpm.resendCurrentSpendingAuth(peer.peerId, pmux);
+      const sentAt = this._bpm.resendCurrentSpendingAuth(peer.peerId, pmux).then(() => Date.now());
+      const resend = { target: targetCumulative, pmux, sentAt };
+      this._resentForTarget.set(peer.peerId, resend);
+      try {
+        await sentAt;
+      } catch (err) {
+        // Nothing was resent: the seller asking again is not a refusal.
+        if (this._resentForTarget.get(peer.peerId) === resend) this._resentForTarget.delete(peer.peerId);
+        throw err;
+      }
     } else if (
       !requireFreshAck && targetCumulative != null && targetCumulative > 0n
       && minBudgetPerRequest != null && minBudgetPerRequest > 0n
@@ -1957,6 +2022,7 @@ export class BuyerPaymentNegotiator {
         cumulativeAfter = await signedAfterExtend();
       }
       if (cumulativeAfter <= cumulativeBefore) {
+        this._assertConnectionUp(peer.peerId, conn, `during request ${requestId ?? 'recovery'}`);
         // extendCurrentSpendingAuth was a no-op — the overdraft window and reserve ceiling
         // are both wedged. Retire the session so the caller negotiates a fresh channel
         // instead of spinning in an infinite 402 retry loop.
