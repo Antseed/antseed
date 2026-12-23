@@ -1,8 +1,10 @@
 import {useEffect, useRef, useState, type JSX, type ReactNode, type RefObject} from 'react';
+import clsx from 'clsx';
 import Link from '@docusaurus/Link';
-import {AGENT_PROMPT, ASSETS} from '../data';
+import {agentPrompt, ASSETS} from '../data';
 import {UI_ATTR} from '../seed/hand';
 import {track} from '../../../../lib/analytics';
+import {useAdCode} from '../../../../lib/useAdCode';
 import {useCopy} from '../../../../lib/useCopy';
 import {GET_STARTED} from '../../../../lib/getStarted';
 import {useShare, type ShareDestination} from '../../../../lib/useShare';
@@ -40,30 +42,32 @@ function PhoneFace({destination, runsOn, computer}: {
 /** The prompt for the agent with its copy button. `focus`: the copy button takes the focus when it appears, in place of the button
  *  that revealed it, so a keyboard or screen reader keeps its place. Where the browser blocks copying, the whole prompt shows under
  *  the row, selected to copy by hand, since a narrow row cuts it short. Each copy that succeeds, by the button or by hand, is counted
- *  as `copy_prompt`; `section` says which face of the panel it was on. */
+ *  as `copy_prompt`; `section` says which face of the panel it was on, and `ad_code` which ad the visit came from, if any. */
 function PromptRow({section, focus = false}: {section: 'hero-wide' | 'hero-phone'; focus?: boolean}): JSX.Element {
   const {copied, copy} = useCopy();
   const [manual, setManual] = useState(false);
+  const adCode = useAdCode();
+  const text = agentPrompt(adCode);
   const button = useRef<HTMLButtonElement>(null);
   useEffect(() => { if (focus) button.current?.focus(); }, [focus]);
-  const onCopied = () => track('copy_prompt', {link_text: 'Copy', link_section: section, page_path: window.location.pathname});
+  const onCopied = () => track('copy_prompt', {link_text: 'Copy', link_section: section, page_path: window.location.pathname, ...(adCode && {ad_code: adCode})});
   // cleared first, so a second failed try shows the field again, focused and selected
   const onCopy = async () => {
     setManual(false);
-    const ok = await copy(AGENT_PROMPT);
+    const ok = await copy(text);
     setManual(!ok);
     if (ok) onCopied();
   };
   return (
     <>
       <div className={styles.row}>
-        <code className={styles.command}>{AGENT_PROMPT}</code>
+        <code className={clsx(styles.command, adCode && styles.coded)}>{text}</code>
         <button ref={button} className={styles.copyLabel} type="button" onClick={onCopy}>
           <img src={copied ? CHECK_ICON : ASSETS.copy} width={14} height={14} alt="" />
           <span>{copied ? 'Copied' : 'Copy'}</span>
         </button>
       </div>
-      {manual && <CopyField value={AGENT_PROMPT} label="Prompt to copy" onCopy={onCopied} />}
+      {manual && <CopyField value={text} label="Prompt to copy" onCopy={onCopied} />}
     </>
   );
 }

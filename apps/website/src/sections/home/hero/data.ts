@@ -2,8 +2,9 @@ export const PILL = {href: '/blog/funding-the-open-intelligence-network/', lead:
 export const TITLE = {ink: 'The open', muted: 'intelligence network'};
 
 /** What the hero copies for the user's coding agent: the setup skill, which installs a gateway and runs a free model first. */
-export const AGENT_PROMPT = 'Set up Antseed for me: https://antseed.com/skill.md';
-
+const AGENT_PROMPT = 'Set up Antseed for me: https://antseed.com/skill.md';
+/** The prompt for this visit: after a paid ad its link carries the ad's code (src/lib/adCode.ts), which apps/skill-opens counts. */
+export const agentPrompt = (adCode: string | null): string => (adCode ? `${AGENT_PROMPT}?r=${adCode}` : AGENT_PROMPT);
 
 export type Figure = {label: string; value: string};
 
