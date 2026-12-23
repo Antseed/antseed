@@ -48,6 +48,8 @@ export type AntscanResources = {
   totals: NetworkTotals;
   market: MarketView;
   ants: AntsToken;
+  /** Models on sale now, each counted once however many sellers offer it (AntSeedStats' total). */
+  modelCount: number;
 };
 
 export type ResourceKey = keyof AntscanResources;

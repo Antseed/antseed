@@ -142,6 +142,23 @@ export interface MemberRecord {
   routingPolicy: RoutingPolicy | null
   maxKeys: number | null
   createdAt: number
+  /** When they first joined (used an invite, claimed the console or added a sign-in method); null if they never did. */
+  joinedAt: number | null
+}
+
+/** Not active and never joined, by the store's record alone; the console also requires that they have no sign-in method. */
+export function memberHasNotJoined(member: Pick<MemberRecord, 'status' | 'joinedAt'>): boolean {
+  return member.status !== 'active' && member.joinedAt === null
+}
+
+/**
+ * Invited and never joined: not active, never joined by the store's record
+ * and no sign-in method. A disabled member whose invite was revoked or
+ * expired counts too; a member who joined and later lost every sign-in
+ * method does not. The console's `neverJoined` flag comes from here.
+ */
+export function hasNeverJoined(member: Pick<MemberRecord, 'status' | 'joinedAt'>, credentials: readonly unknown[]): boolean {
+  return memberHasNotJoined(member) && credentials.length === 0
 }
 
 export interface InviteRecord {
@@ -528,6 +545,7 @@ type MemberRow = LimitColumns & {
   routing_policy: string | null
   max_keys: number | null
   created_at: number
+  joined_at: number | null
 }
 
 type InviteRow = {
@@ -875,10 +893,12 @@ export class GatewayStore {
     })()
   }
 
+  /** A new member; one created active (the first owner) joins now, an invited one when they use their invite. */
   private _insertMember(input: { label: string; email: string | null; orgRole: OrgRole; status: MemberStatus }): MemberRecord {
     const id = newId('mem')
-    this._stmt('INSERT INTO members (id, label, email, org_role, status, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(id, input.label, input.email?.trim() || null, input.orgRole, input.status, this._now())
+    const now = this._now()
+    this._stmt('INSERT INTO members (id, label, email, org_role, status, created_at, joined_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(id, input.label, input.email?.trim() || null, input.orgRole, input.status, now, input.status === 'active' ? now : null)
     return this.getMember(id)!
   }
 
@@ -928,18 +948,26 @@ export class GatewayStore {
     expiresAt: number
     createdBy: string | null
   }): { invite: InviteRecord; token: string } {
-    const token = randomBytes(32).toString('base64url')
-    const invite = this._db.transaction(() => {
+    return this._db.transaction(() => {
       const member = this._insertMember({ label: input.label, email: input.email, orgRole: input.orgRole, status: 'invited' })
       for (const entry of input.workspaces) this.setWorkspaceMember(entry.workspaceId, member.id, entry.role)
-      const id = newId('inv')
-      this._stmt(`
-        INSERT INTO invites (id, token_hash, member_id, label, email, org_role, workspace_roles, created_by, expires_at, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(id, hashApiKey(token), member.id, input.label, member.email, input.orgRole, JSON.stringify(input.workspaces), input.createdBy, input.expiresAt, this._now())
-      return this.getInvite(id)!
+      return this._insertInvite(member, input.workspaces, input)
     })()
-    return { invite, token }
+  }
+
+  /** An invite row for `member` and its single-use token, of which only the SHA-256 is stored. */
+  private _insertInvite(
+    member: MemberRecord,
+    workspaces: Array<{ workspaceId: string; role: WorkspaceRole }>,
+    input: { expiresAt: number; createdBy: string | null },
+  ): { invite: InviteRecord; token: string } {
+    const token = randomBytes(32).toString('base64url')
+    const id = newId('inv')
+    this._stmt(`
+      INSERT INTO invites (id, token_hash, member_id, label, email, org_role, workspace_roles, created_by, expires_at, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, hashApiKey(token), member.id, member.label, member.email, member.orgRole, JSON.stringify(workspaces), input.createdBy, input.expiresAt, this._now())
+    return { invite: this.getInvite(id)!, token }
   }
 
   getInvite(id: string): InviteRecord | null {
@@ -958,12 +986,72 @@ export class GatewayStore {
       const invite = this.getInvite(id)
       if (!invite || invite.usedAt !== null) return false
       this._stmt('DELETE FROM invites WHERE id = ?').run(id)
+      // The member the invite created goes too, unless they joined or history names them.
       const member = this.getMember(invite.memberId)
-      if (member?.status === 'invited') {
-        this._stmt('DELETE FROM workspace_members WHERE member_id = ?').run(member.id)
-        this._stmt('DELETE FROM members WHERE id = ?').run(member.id)
-      }
+      if (member?.status === 'invited' && member.joinedAt === null && !this.memberHasHistory(member.id)) this._deleteMember(member.id)
       return true
+    })()
+  }
+
+  /** True when the member is not active and never joined (`memberHasNotJoined`); console auth also checks their sign-in methods. */
+  memberNeverJoined(memberId: string): boolean {
+    const member = this.getMember(memberId)
+    return member !== null && memberHasNotJoined(member)
+  }
+
+  /** Records that a member joined at `at` (default now), if not already: they used an invite or added a sign-in method. */
+  markMemberJoined(memberId: string, at = this._now()): void {
+    this._stmt('UPDATE members SET joined_at = ? WHERE id = ? AND joined_at IS NULL').run(at, memberId)
+  }
+
+  /** True when any key, request or ledger entry names the member, so deleting them would orphan history. */
+  memberHasHistory(memberId: string): boolean {
+    return this._stmt(`
+      SELECT 1 WHERE EXISTS (SELECT 1 FROM api_keys WHERE owner_member_id = ?)
+        OR EXISTS (SELECT 1 FROM gateway_requests WHERE member_id = ?)
+        OR EXISTS (SELECT 1 FROM ledger_entries WHERE member_id = ?)
+    `).get(memberId, memberId, memberId) !== undefined
+  }
+
+  /**
+   * Deletes a member who never joined and whom no key, request or ledger
+   * entry names. Their invites and workspace places go with them (cascade).
+   * False when they joined, history names them, or they are unknown.
+   */
+  deleteUnjoinedMember(memberId: string): boolean {
+    return this._db.transaction(() => {
+      if (!this.memberNeverJoined(memberId) || this.memberHasHistory(memberId)) return false
+      this._deleteMember(memberId)
+      return true
+    })()
+  }
+
+  /** Removes a member row; invites and workspace places cascade, recovery tokens and pending sign-ups are cleared. */
+  private _deleteMember(memberId: string): void {
+    this._stmt('DELETE FROM console_recovery_tokens WHERE member_id = ?').run(memberId)
+    this._clearEnrollments(memberId)
+    this._stmt('DELETE FROM members WHERE id = ?').run(memberId)
+  }
+
+  /** Pending sign-ups (console auth's enrollments) of a member, which would otherwise outlive their invite. */
+  private _clearEnrollments(memberId: string): void {
+    const exists = this._stmt("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'auth_enrollments'").get() !== undefined
+    if (exists) this._db.prepare('DELETE FROM auth_enrollments WHERE member_id = ?').run(memberId)
+  }
+
+  /**
+   * A new invite link for a member who never joined: their open invites and
+   * pending sign-ups are replaced and their status goes back to 'invited'.
+   * Null when they joined.
+   */
+  reissueInvite(memberId: string, input: { expiresAt: number; createdBy: string | null }): { invite: InviteRecord; token: string } | null {
+    return this._db.transaction(() => {
+      if (!this.memberNeverJoined(memberId)) return null
+      const workspaces = [...this.memberWorkspaceRoles(memberId)].map(([workspaceId, role]) => ({ workspaceId, role }))
+      this._stmt('DELETE FROM invites WHERE member_id = ? AND used_at IS NULL').run(memberId)
+      this._clearEnrollments(memberId)
+      const member = this.setMemberStatus(memberId, 'invited')
+      return this._insertInvite(member, workspaces, input)
     })()
   }
 
@@ -996,6 +1084,7 @@ export class GatewayStore {
       const found = this.peekInvite(tokenHash, now)
       if (!found) return null
       this._stmt('UPDATE invites SET used_at = ? WHERE id = ?').run(now, found.invite.id)
+      this.markMemberJoined(found.member.id, now)
       return this.setMemberStatus(found.member.id, 'active')
     })()
   }
@@ -2939,6 +3028,7 @@ function toMember(row: MemberRow): MemberRecord {
     routingPolicy: parsePolicy(row.routing_policy),
     maxKeys: row.max_keys,
     createdAt: row.created_at,
+    joinedAt: row.joined_at,
   }
 }
 
