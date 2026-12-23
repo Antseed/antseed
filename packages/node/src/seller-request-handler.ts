@@ -1127,8 +1127,9 @@ export class SellerRequestHandler {
       // First generated token and in-stream failures of a streamed answer, for the performance this seller announces.
       const streamOutcome = new StreamOutcome();
       let responseForAuth: SerializedHttpResponse | null = null;
-      // What the buyer got of a stream, for the receipt of one that breaks off. A download hashes its bytes instead.
+      // What the buyer checks the receipt of a stream against, for one that breaks off. A download hashes its bytes instead.
       const streamedBytes: Uint8Array[] = [];
+      const keepsStreamedBytes = !isDownload && (buyerSupportsResponseAuth || isVideoRetrieve);
       let streamAuthStart = null as Pick<SerializedHttpResponse, 'statusCode' | 'headers'> | null;
       let responseUsage: import('./utils/response-usage.js').ResponseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
       let billingUsageReport: UnitBillingUsageReportV1 | null = null;
@@ -1204,7 +1205,8 @@ export class SellerRequestHandler {
               responseStartedAt = Date.now();
               statusCode = streamResponseStart.statusCode;
               streamAuthStart = { statusCode: streamResponseStart.statusCode, headers: { ...streamResponseStart.headers } };
-              if (!isDownload && streamResponseStart.body?.length) streamedBytes.push(streamResponseStart.body);
+              // Buyers leave the opening bytes of an error stream out of what they check.
+              if (keepsStreamedBytes && streamResponseStart.statusCode < 400) streamedBytes.push(streamResponseStart.body);
               mux.sendProxyResponse(streamResponseStart);
             },
             onResponseChunk: (chunk) => {
@@ -1221,7 +1223,7 @@ export class SellerRequestHandler {
                 return isDownload ? mux.drainDownload(request.requestId) : undefined;
               }
               if (chunk.data.byteLength > 0) streamTail = [...streamTail, ...chunk.data.subarray(-2)].slice(-2);
-              streamedBytes.push(chunk.data);
+              if (keepsStreamedBytes) streamedBytes.push(chunk.data);
               mux.sendProxyChunk(chunk);
               // A provider that awaits this stops reading its upstream while the buyer is behind.
               return mux.whenWritable();

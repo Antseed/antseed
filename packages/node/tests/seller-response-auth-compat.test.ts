@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { BuyerRequestHandler } from '../src/buyer-request-handler.js';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { ProxyMux } from '../src/proxy/proxy-mux.js';
@@ -11,6 +12,7 @@ import {
 } from '../src/types/protocol.js';
 import { ANTSEED_STREAMING_RESPONSE_HEADER, type SerializedHttpResponse } from '../src/types/http.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
+import type { PeerId, PeerInfo } from '../src/types/peer.js';
 import { VerificationMux } from '../src/verification/index.js';
 import { decodeResponseAuth } from '../src/verification/codec.js';
 import { hashRequest, hashResponse } from '../src/verification/response-auth.js';
@@ -37,9 +39,12 @@ function makeProvider(): Provider {
   };
 }
 
+const SELLER = identityFromPrivateKeyHex('11'.repeat(32));
+const BUYER_PEER_ID = '22'.repeat(20) as PeerId;
+
 function makeHandler(provider: Provider): SellerRequestHandler {
   return new SellerRequestHandler({
-    identity: identityFromPrivateKeyHex('11'.repeat(32)),
+    identity: SELLER,
     providers: [provider],
     sellerPaymentManager: null,
     sessionTracker: null,
@@ -64,7 +69,7 @@ async function serveRequest(conn: {
   const handler = makeHandler(provider);
   const paymentMux = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any;
   const verificationMux = new VerificationMux(conn as any);
-  const { mux } = handler.handleConnection(conn as any, '22'.repeat(20), paymentMux, verificationMux);
+  const { mux } = handler.handleConnection(conn as any, BUYER_PEER_ID, paymentMux, verificationMux);
 
   await mux.handleFrame({
     type: MessageType.HttpRequest,
@@ -96,6 +101,39 @@ async function assembleResponse(messages: FramedMessage[]): Promise<SerializedHt
   }
   expect(isDone).toBe(true);
   return response!;
+}
+
+/** What a buyer stores about the receipt after it got the frames of a seller. */
+async function checkReceiptAsBuyer(messages: FramedMessage[]) {
+  const mux = new ProxyMux({
+    send: (frame: Uint8Array) => {
+      if (decodeFrame(frame)!.message.type !== MessageType.HttpRequest) return;
+      queueMicrotask(async () => {
+        for (const message of messages) {
+          if (message.type !== MessageType.VerificationResponseAuth) await mux.handleFrame(message);
+        }
+      });
+    },
+  } as any);
+  const insertResponseAuth = vi.fn();
+  const buyer = new BuyerRequestHandler({}, {
+    localPeerId: BUYER_PEER_ID,
+    negotiator: null,
+    verificationStorage: { insertResponseAuth },
+    verificationSampler: null,
+    getConnection: async () => ({ state: 'open' }),
+    getMux: () => mux,
+    getVerificationMux: () => ({ waitForResponseAuth: async () => readResponseAuth(messages) }),
+    registerPaymentMux: vi.fn(),
+  } as any);
+
+  await buyer.sendRequest(
+    { peerId: SELLER.peerId, capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1] } as PeerInfo,
+    REQUEST,
+    { onResponseStart: vi.fn(), onResponseChunk: vi.fn() },
+  );
+  await vi.waitFor(() => expect(insertResponseAuth).toHaveBeenCalledOnce());
+  return insertResponseAuth.mock.calls[0]![0];
 }
 
 describe('Seller response auth compatibility', () => {
@@ -173,7 +211,7 @@ describe('Seller response auth compatibility', () => {
     expect(readResponseAuth(messages).responseHash).toBe(hashResponse(received));
   });
 
-  it('signs all that the buyer got of a stream that breaks off', async () => {
+  it.each([200, 503])('signs what the buyer checks of a stream that opens with %i and breaks off', async (statusCode) => {
     const conn = {
       send: vi.fn(),
       hasRemoteCapability: vi.fn((capability: string) => capability === CONNECTION_CAPABILITY_RESPONSE_AUTH_V1),
@@ -182,7 +220,7 @@ describe('Seller response auth compatibility', () => {
     const provider: Provider = {
       ...makeProvider(),
       async handleRequestStream({ requestId }, callbacks) {
-        callbacks.onResponseStart({ requestId, statusCode: 200, headers, body: new TextEncoder().encode(': open\n\n') });
+        callbacks.onResponseStart({ requestId, statusCode, headers, body: new TextEncoder().encode(': open\n\n') });
         callbacks.onResponseChunk({ requestId, data: new TextEncoder().encode('event: ping\ndata: {"type":"ping"}\n\n'), done: false });
         throw new Error('connection reset');
       },
@@ -193,6 +231,6 @@ describe('Seller response auth compatibility', () => {
     const received = await assembleResponse(messages);
     const text = new TextDecoder().decode(received.body);
     expect(text).toMatch(/^: open\n\nevent: ping\n.*\n\nevent: error\n/);
-    expect(readResponseAuth(messages).responseHash).toBe(hashResponse(received));
+    expect(await checkReceiptAsBuyer(messages)).toMatchObject({ verified: true, verificationError: null });
   });
 });

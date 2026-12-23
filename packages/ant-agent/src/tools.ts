@@ -218,9 +218,10 @@ export function inspectResponse(
   format: RequestFormat,
   isComplete = true,
 ): LoopAction {
-  const calls = listToolCalls(responseBody, format);
   if (format === 'openai' && Array.isArray(responseBody.choices) && responseBody.choices.length > 1) return { type: 'done' };
-  if (!isComplete || calls.length === 0 || UNFINISHED_REASONS.has(stopReason(responseBody, format))) return { type: 'done' };
+  if (!isComplete || UNFINISHED_REASONS.has(stopReason(responseBody, format))) return { type: 'done' };
+  const calls = listToolCalls(responseBody, format);
+  if (calls.length === 0) return { type: 'done' };
 
   const internalCalls: InternalToolCall[] = [];
   for (const { id, name, arguments: rawArguments } of calls) {

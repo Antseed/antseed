@@ -200,13 +200,18 @@ export async function runAgentLoopStream(
       { ...req, body: encoder.encode(JSON.stringify({ ...body, stream: true })) },
       {
         onResponseStart: (res) => {
-          if (!isEventStream(res)) answersWhole = true;
-          else if (!isStreaming) {
+          if (!isEventStream(res)) {
+            answersWhole = true;
+            return;
+          }
+          if (!isStreaming) {
             isStreaming = true;
-            callbacks.onResponseStart(res);
+            callbacks.onResponseStart({ ...res, body: new Uint8Array(0) });
             for (const chunk of waitingChunks) callbacks.onResponseChunk(chunk);
             waitingChunks.length = 0;
           }
+          // A provider may open its stream with events already, which need the same filter as the rest.
+          round.pushData(res.body);
         },
         onResponseChunk: chunk => round.pushData(chunk.data),
       },

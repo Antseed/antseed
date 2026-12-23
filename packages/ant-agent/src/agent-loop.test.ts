@@ -182,9 +182,10 @@ const ITER2_SSE = [
 function collectBuyerStream() {
   const chunks: Uint8Array[] = [];
   let doneCount = 0;
+  let opening = '';
   return {
     callbacks: {
-      onResponseStart: () => {},
+      onResponseStart: ({ body }) => { opening += decoder.decode(body); },
       onResponseChunk: (chunk: { data: Uint8Array; done: boolean }) => {
         if (chunk.done) doneCount++;
         chunks.push(chunk.data);
@@ -193,6 +194,7 @@ function collectBuyerStream() {
     text: () => chunks.map(c => decoder.decode(c)).join(''),
     payloads: () => chunks.filter(c => c.length > 0).map(c => decoder.decode(c)),
     doneCount: () => doneCount,
+    opening: () => opening,
   };
 }
 
@@ -273,7 +275,7 @@ async function runLoop(
   { maxIterations, path, body, tools = [knowledgeTool(KNOWLEDGE)] }: {
     maxIterations?: number; path?: string; body?: Record<string, unknown>; tools?: AntAgentTool[];
   } = {},
-): Promise<{ text: string; payloads: string[]; doneCount: number; returned: string }> {
+): Promise<{ text: string; payloads: string[]; doneCount: number; opening: string; returned: string }> {
   const buyer = collectBuyerStream();
   const response = await runAgentLoopStream(
     inner,
@@ -283,7 +285,8 @@ async function runLoop(
     { maxIterations },
   );
   return {
-    text: buyer.text(), payloads: buyer.payloads(), doneCount: buyer.doneCount(), returned: decoder.decode(response.body),
+    text: buyer.text(), payloads: buyer.payloads(), doneCount: buyer.doneCount(), opening: buyer.opening(),
+    returned: decoder.decode(response.body),
   };
 }
 
@@ -1484,6 +1487,28 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
         expect(seen).not.toContain('linkedin');
       }
       expect(doneCount).toBe(1);
+    });
+
+    it.each(formats.flatMap(({ path, round, finished }) => [
+      { path, stream: round('{}', finished), opening: 'whole', size: Infinity },
+      { path, stream: round('{}', finished), opening: 'cut inside an event', size: 20 },
+    ]))('filters $path events that open the stream like the rest when the opening is $opening', async ({ path, stream, size }) => {
+      const inner = fakeStreamProvider('opens-with-events', () => '');
+      inner.handleRequestStream = async ({ requestId }, callbacks) => {
+        const bytes = encoder.encode(stream);
+        const start = { requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' } };
+        callbacks.onResponseStart({ ...start, body: bytes.slice(0, size) });
+        callbacks.onResponseChunk({ requestId, data: bytes.slice(size), done: true });
+        return { ...start, body: bytes };
+      };
+
+      const buyer = await runLoop(inner, { path, maxIterations: 1 });
+      const inChunks = await runLoop(streamFake([stream, stream], [[], []]), { path, maxIterations: 1 });
+
+      expect(buyer.opening).toBe('');
+      expect(buyer.text).toBe(inChunks.text);
+      expect(buyer.text).not.toContain('antseed_load_knowledge');
+      expect(buyer.doneCount).toBe(1);
     });
 
     it.each(formats.flatMap(({ path, round, finished }) => {
