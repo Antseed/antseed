@@ -154,15 +154,18 @@ describe('a request main accepts is not refused for a schema the other API would
   });
 
   it('JSON mode when translation drops the only place that says JSON, which OpenAI requires', () => {
-    const toolResult = (output: unknown) => ({ input: [
+    const dropped = { input: [
+      { type: 'message', role: 'user', content: 'Where?' },
+      { type: 'local_shell_call_output', call_id: 'call_1', output: 'Return JSON.' },
+    ] };
+    const kept = { input: [
       { type: 'message', role: 'user', content: 'Where?' },
       { type: 'function_call', call_id: 'call_1', name: 'rules', arguments: '{}' },
-      { type: 'function_call_output', call_id: 'call_1', output },
-    ] });
-    const listed = toolResult([{ type: 'input_text', text: 'Return JSON.' }]);
-    expect(translated(RESPONSES, CHAT, { ...listed, ...JSON_MODE[RESPONSES] })).toEqual(translated(RESPONSES, CHAT, listed));
-    expect(translated(RESPONSES, CHAT, { ...toolResult('Return Json.'), ...JSON_MODE[RESPONSES] })).toMatchObject(JSON_MODE[CHAT]!);
-    expect(translated(RESPONSES, CHAT, { ...listed, ...format(RESPONSES, schema) })).toMatchObject(format(CHAT, schema));
+      { type: 'function_call_output', call_id: 'call_1', output: 'Return Json.' },
+    ] };
+    expect(translated(RESPONSES, CHAT, { ...dropped, ...JSON_MODE[RESPONSES] })).toEqual(translated(RESPONSES, CHAT, dropped));
+    expect(translated(RESPONSES, CHAT, { ...kept, ...JSON_MODE[RESPONSES] })).toMatchObject(JSON_MODE[CHAT]!);
+    expect(translated(RESPONSES, CHAT, { ...dropped, ...format(RESPONSES, schema) })).toMatchObject(format(CHAT, schema));
 
     const messages = [{ role: 'user', content: 'Where?' }, { role: 'function', name: 'rules', content: 'Return JSON.' }];
     expect(translated(CHAT, RESPONSES, { messages, ...JSON_MODE[CHAT] })).toEqual(translated(CHAT, RESPONSES, { messages }));
