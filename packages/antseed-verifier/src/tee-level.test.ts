@@ -115,6 +115,15 @@ describe('teeLevelFromVerify', () => {
       'Failed to fetch QE identity: 429',
       `Failed to fetch PCK certificate from ${PCK_URL}: 503`,
       'Failed to fetch https://certificates.example/root.crl: 500',
+      'Failed to fetch PCK CRL: 408',
+      'Failed to fetch TCB info: 403',
+      'Failed to fetch QE identity: 401',
+      `Failed to fetch PCK certificate from ${PCK_URL}: 408`,
+      `Failed to fetch PCK certificate from ${PCK_URL}: 400`,
+      // Files every platform shares: a 404 there says nothing about this one.
+      'Failed to fetch PCK CRL: 404',
+      'Failed to fetch QE identity: 404',
+      'Failed to fetch https://certificates.example/root.crl: 404',
       'Missing SGX-PCK-CRL-Issuer-Chain',
       'Missing TCB-Info-Issuer-Chain',
       'connect EHOSTUNREACH 10.0.0.1:443',
@@ -131,7 +140,6 @@ describe('teeLevelFromVerify', () => {
     for (const error of [
       // The service's own host name contains ".network", and the seller's bytes are in the query.
       `Failed to fetch PCK certificate from ${PCK_URL}: 404`,
-      `Failed to fetch PCK certificate from ${PCK_URL}: 400`,
       'Failed to fetch TCB info: 404',
     ]) {
       const detail = `quote verification failed: ${error}`
@@ -163,6 +171,7 @@ describe('teeLevelFromVerify', () => {
       expect(unknown.inconclusive).toBe(false)
       for (const outage of [
         (res: ServerResponse) => res.writeHead(503).end(),
+        (res: ServerResponse) => res.writeHead(408).end(),
         (res: ServerResponse) => res.socket!.destroy(),
         // The answer is cut off halfway.
         (res: ServerResponse) => {
@@ -186,6 +195,7 @@ describe('teeLevelFromVerify', () => {
       [provider(true), gpu(false, 'EAR signature verification failed: Expected 200 OK from the JSON Web Key Set HTTP response')],
       [provider(true), gpu(false, 'EAR signature verification failed: request timed out')],
       [provider(false, 'quote verification failed: Failed to fetch PCK CRL: 503'), gpu(true)],
+      [provider(false, 'quote verification failed: Failed to fetch TCB info: 408'), gpu(true)],
       [provider(false, 'quote verification failed: fetch failed')],
     ]) {
       const verdict = teeLevelFromVerify({ ok: true, claims: [node(true), bound(true), ...claims] })

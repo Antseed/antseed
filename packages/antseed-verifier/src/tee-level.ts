@@ -51,8 +51,9 @@ const KEY_SET_ERROR = String.raw`Expected 200 OK from the JSON Web Key Set|Faile
 
 /** A TDX quote or Confidential Space token that could not be checked: its collateral or Google's keys were out of reach. */
 const UNREACHABLE_COLLATERAL: readonly RegExp[] = [
-  // @phala/dcap-qvl's HTTP errors, by status: a 404 is the PCCS's answer about the platform the quote names.
-  /^quote verification failed: Failed to fetch (?:PCK CRL|TCB info|QE identity|PCK certificate from \S+|https?:\/\/\S+): (?:429|5\d\d)$/i,
+  // @phala/dcap-qvl's HTTP errors. Only a 404 for the platform's own certificate or TCB info judges the platform the quote
+  // names; the CRLs and the QE identity are the same for every platform.
+  /^quote verification failed: Failed to fetch (?:(?:PCK CRL|QE identity|https?:\/\/\S+): \d{3}|(?:TCB info|PCK certificate from \S+): (?!404)\d{3})$/i,
   // A 200 from the PCCS without the issuer chain its answer needs.
   /^quote verification failed: Missing (?:SGX-)?[\w-]+-Issuer-Chain$/i,
   new RegExp(`^quote verification failed: (?!Failed to fetch ).*(?:${NETWORK_ERROR})`, 'i'),
