@@ -154,7 +154,7 @@ async function sell(t: TestContext, daily: number | null = null) {
 }
 
 test('a request without an API key is answered once its payment on Canton settles', async (t) => {
-  const { secret, answers, logged, served, settled, ask } = await sell(t)
+  const { store, secret, answers, logged, served, settled, ask } = await sell(t)
   const { verify } = answers
   const asked = await ask(null)
   assert.equal(asked.status, 402)
@@ -184,7 +184,9 @@ test('a request without an API key is answered once its payment on Canton settle
   const paid = await ask('tx-1')
   assert.equal(paid.status, 200)
   assert.deepEqual(paid.receipt, receiptOf('tx-1'))
-  assert.ok(logged.some((message) => message.startsWith(`gateway sold a request: tag=${paid.headers['x-antseed-gateway-tag']} `) && message.endsWith(' tx=update-of-tx-1')))
+  // For the operator, when a client has to ask for its money. A receipt need not say who paid.
+  assert.ok(logged.includes(`gateway sold a request: tag=${paid.headers['x-antseed-gateway-tag']} model=deepseek-v4-flash payer=payer-of-tx-1 tx=update-of-tx-1`))
+  assert.deepEqual(store.listRequests({}).map(({ tag, model, status }) => [tag, model, status]), [[paid.headers['x-antseed-gateway-tag'], 'deepseek-v4-flash', 200]])
   assert.deepEqual(settled[0]!.paymentRequirements, asked.required!.accepts[0])
   assert.equal((await ask('tx-1')).status, 402)
   assert.equal(served.length, 1)

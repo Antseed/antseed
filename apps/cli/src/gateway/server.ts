@@ -1514,7 +1514,7 @@ export class GatewayServer {
       const settlement = await sales.settle(payment)
       res.setHeader(PAYMENT_RESPONSE_HEADER, encodeHeaderJson(settlement))
       if (!settlement.success) return await refuse(settlement.errorReason ?? 'unexpected_settle_error')
-      this._log(`gateway sold a request: tag=${payment.tag} model=${payment.model} payer=${settlement.payer} tx=${settlement.transaction}`)
+      this._log(`gateway sold a request: tag=${payment.tag} model=${payment.model} payer=${payment.payer} tx=${settlement.transaction}`)
       if (res.destroyed) {
         this._finishSale(payment, false)
         return null
