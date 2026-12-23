@@ -992,7 +992,8 @@ export class GatewayServer {
       finish = (status: number, buyerRequestId: string | null, acceptanceStatus: number = status): void => {
         if (finished) return
         finished = true
-        if (request.payment && status >= 400) request.payment.owed = true
+        // A client that left (499) has used its payment if the buyer has its request.
+        if (request.payment && status >= 400 && status !== 499) request.payment.owed = true
         const finishedAt = Date.now()
         const latencyMs = reportedLatency ?? finishedAt - startedAt
         const responseContent = observability.logContent ? truncateContent(Buffer.concat(responseChunks)) : null
@@ -1084,12 +1085,8 @@ export class GatewayServer {
           const upstreamStatus = upstreamRes.statusCode ?? 502
           // A sold request is paid for: a 402 here is about the gateway's credits, not its client's.
           const status = request.payment && upstreamStatus === 402 ? 503 : upstreamStatus
-          if (request.payment && status >= 400) {
-            request.payment.owed = true
-            // An error costs nothing, so one payment must not fill the limits by failing again and again. But a seller
-            // that gave an empty answer before may be paid, so its charge is counted first.
-            void this._options.refreshSpendFeed().then(() => this._options.accounting.release(tag), () => {})
-          }
+          // A client can leave as soon as it has read the error.
+          if (request.payment && status >= 400) request.payment.owed = true
           const buyerRequestId = firstHeader(upstreamRes.headers['x-antseed-request-id']) || null
           sellerPeerId = firstHeader(upstreamRes.headers['x-antseed-peer-id']).slice(0, 200) || null
           servedModel = firstHeader(upstreamRes.headers['x-antseed-service']).slice(0, 200) || null

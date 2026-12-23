@@ -594,9 +594,9 @@ test('room that is being paid for is not sold again, and one payer can only take
   assert.equal(settling.length, paying.length)
 })
 
-test('of five requests at once a payer gets four, and more once they are answered', async (t) => {
+test('of five requests at once a payer gets four, and more once they are answered or cancelled', async (t) => {
   // Room for ten.
-  const { answers, spendFeed, ask } = await sell(t, 3_000_000)
+  const { answers, spendFeed, open, ask, holdBack } = await sell(t, 3_000_000)
   answers.verify = (res) => json(res, 200, { isValid: true, payer: 'a' })
   let waiting = 0
   let refresh = () => {}
@@ -611,7 +611,28 @@ test('of five requests at once a payer gets four, and more once they are answere
   spendFeed.state = 'reporting'
   refresh()
   assert.deepEqual((await Promise.all(asked)).map(({ status }) => status).sort(), [200, 200, 200, 200, 503])
-  assert.equal((await ask('tx-6')).status, 200)
+  for (const payment of ['tx-6', 'tx-7', 'tx-8', 'tx-9']) {
+    const reached = holdBack('buyer')
+    const cancelled = open(payment)
+    await reached
+    cancelled.on('error', () => {}).destroy()
+    await ask(null)
+  }
+  assert.equal((await ask('tx-10')).status, 200)
+})
+
+test('a failed request holds its room for a while too, and a payer can only have four of them', async (t) => {
+  // Room for six.
+  const { answers, served, ask } = await sell(t, 1_800_000)
+  const { buyer } = answers
+  // A seller that was asked before this one, and gave an empty answer, may still ask for its money.
+  answers.buyer = (res) => json(res, 502, { error: { code: 'model_not_found' } })
+  for (let tries = 0; tries < 4; tries += 1) assert.equal((await ask('tx-1')).status, 502)
+  assert.equal((await ask('tx-1')).error.code, 'sold_out')
+  assert.equal(served.length, 4)
+  answers.buyer = buyer
+  for (const payment of ['tx-2', 'tx-3']) assert.equal((await ask(payment)).status, 200)
+  assert.equal((await ask('tx-4')).error.code, 'sold_out')
 })
 
 test('nobody pays while requests cannot be served, and only the operator learns why', async (t) => {
