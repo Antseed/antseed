@@ -1208,11 +1208,15 @@ export class BuyerPaymentNegotiator {
     this._ownPaymentMux(peer.peerId, conn, req.requestId);
     debugLog(`[BuyerNegotiator] Got 402 from ${peer.peerId.slice(0, 12)}... — auto-negotiating payment`);
     try {
-      await this._openOnce(peer.peerId, conn, true, () => this._doNegotiatePayment(peer, conn, paymentRequirements));
+      // Another connection's opening may have stored a channel during the wait for its turn.
+      const opened = await this._openOnce(peer.peerId, conn, true, async () => (
+        isReplaced() ? this._lockedPeers.has(peer.peerId) : this._doNegotiatePayment(peer, conn, paymentRequirements)
+      ));
+      if (!opened) return returnStillActive();
       debugLog(`[BuyerNegotiator] Payment negotiated with ${peer.peerId.slice(0, 12)}...`);
       return { action: 'retry' };
     } catch (err) {
-      this._lockedPeers.delete(peer.peerId);
+      if (!isReplaced()) this._lockedPeers.delete(peer.peerId);
       throw err;
     }
   }

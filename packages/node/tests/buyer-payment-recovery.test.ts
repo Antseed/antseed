@@ -1252,6 +1252,26 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
       });
     });
 
+    it('opens no second channel for a request that was about to open one itself when another connection\'s opening started', async () => {
+      const [before, after] = [sellerConnection(), sellerConnection()];
+      after.idle = true;
+      const opener = outcomeOf(negotiator.handle402(missingSession402(), PEER, before.conn, REQUEST));
+      const late = outcomeOf(negotiator.handle402(missingSession402(), PEER, after.conn, REQUEST));
+      await vi.waitFor(() => expect(before.reserveAuths()).toHaveLength(1));
+      const opened = manager.getActiveSession(SELLER)!.sessionId;
+      deposit = RESERVE;
+      before.drop();
+      await opener;
+
+      const active = () => store.getActiveChannelsByBuyer(CHANNEL_ROLE.BUYER, identity.wallet.address).map((channel) => channel.sessionId);
+      expect({ late: await late, active: active(), sent: after.reserveAuths() }).toEqual({ late: 'return existing_channel_still_active', active: [opened], sent: [] });
+
+      const next = outcomeOf(negotiator.handle402(missingSession402(), PEER, after.conn, REQUEST));
+      await vi.waitFor(() => expect(after.spendingAuths()).toHaveLength(1));
+      await manager.handleAuthAck(SELLER, { channelId: opened });
+      expect({ next: await next, active: active() }).toEqual({ next: 'retry', active: [opened] });
+    });
+
     it('replays an opening reserve once for parallel requests, and keeps it confirmed', async () => {
       const before = sellerConnection();
       channels.getSession.mockResolvedValue({ ...chainInfo(0n), buyer: ZeroAddress, seller: ZeroAddress, status: 0 });
