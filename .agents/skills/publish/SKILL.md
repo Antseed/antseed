@@ -91,7 +91,14 @@ The text of the entries stays unchanged, files with nothing left are deleted, an
 
 Read the diff: `### Packages` must match the PUBLISH rows of step 4. To cut again, first undo it with `git checkout origin/main -- CHANGELOG.md changelog.d`.
 
-A PR that merges while the bump PR is open belongs to the next release: after merging main into the bump branch, don't cut again. Its file stays in `changelog.d/`. If it still used `## Unreleased`, check that its bullet is there: git can put it into the new section, so move it back.
+**Right before merging the bump PR,** if main has moved, bring what merged meanwhile into this release:
+
+1. Run `git fetch origin main && git merge origin/main`.
+2. Undo the cut with the command above, which also settles a conflict in those files, and commit.
+3. Run step 4 again: the late change may need a version bump too.
+4. Cut again (`--desktop` for a desktop release), commit, push and wait for CI.
+
+A PR that merges after the bump PR but before the publish or desktop workflow starts still ships now, but is listed in the next release. So start the workflow right after merging.
 
 ### 6. Open the bump PR
 
@@ -108,7 +115,7 @@ PR body: say the changelog section was cut, list the bumped packages grouped as 
 
 ### 7. Merge and publish through CI
 
-The bump PR needs no review (AGENTS.md, Maintainers only): merge it with a merge commit once CI passes. Then confirm main has the new versions (`git show origin/main:apps/cli/package.json`) and run the `Publish npm packages` workflow on main: `gh workflow run npm-publish.yml --ref main` (with `-f dry_run=true` first to see the plan, if in doubt). Run it only when the user gave the go for this release. The workflow installs, re-validates the plan, bakes `ANTSEED_COMPARABLE_PRICES_URL` into the release artifacts, builds, runs the full test suite, publishes with `pnpm publish`, and creates the `cli-v<version>` GitHub release with notes from `scripts/github-release-notes.mjs` (packages, pull requests, Thanks).
+The bump PR needs no review (AGENTS.md, Maintainers only): if main has moved, cut the changelog again first (step 5), then merge it with a merge commit once CI passes. Then confirm main has the new versions (`git show origin/main:apps/cli/package.json`) and run the `Publish npm packages` workflow on main: `gh workflow run npm-publish.yml --ref main` (with `-f dry_run=true` first to see the plan, if in doubt). Run it only when the user gave the go for this release. The workflow installs, re-validates the plan, bakes `ANTSEED_COMPARABLE_PRICES_URL` into the release artifacts, builds, runs the full test suite, publishes with `pnpm publish`, and creates the `cli-v<version>` GitHub release with notes from `scripts/github-release-notes.mjs` (packages, pull requests, Thanks).
 
 Never run `pnpm publish` or `npm publish` yourself.
 
@@ -165,7 +172,7 @@ The desktop bundles the CLI from the repository and runs it only as a buyer: its
 
 Not sure? Read the diff of each runtime commit and ask whether the desktop calls the changed code; if it does, release. When you skip it, say so in the bump PR ("No desktop release: seller-side changes only"), and the next release that changes the desktop ships these commits with it.
 
-1. Bump `apps/desktop/package.json` (patch) on a `chore/desktop-<version>` branch from the merged main, and cut the changelog as in step 5 (`node scripts/changelog.mjs cut --desktop`). Commit `CHANGELOG.md` and `changelog.d` with it. Open `chore(desktop): Bump to <version>` (body: the CLI it bundles and the main PRs) and merge it once CI passes, like the npm bump PR.
+1. Bump `apps/desktop/package.json` (patch) on a `chore/desktop-<version>` branch from the merged main, and cut the changelog as in step 5 (`node scripts/changelog.mjs cut --desktop`). Commit `CHANGELOG.md` and `changelog.d` with it. Open `chore(desktop): Bump to <version>` (body: the CLI it bundles and the main PRs) and merge it once CI passes, like the npm bump PR: if main has moved, cut the changelog again first (step 5).
 2. Confirm the merge landed: `git show origin/main:apps/desktop/package.json` must show the new version. The workflow builds whatever main says, so a run started before the merge rebuilds and overwrites the previous release's files.
 3. Run `gh workflow run release-desktop.yml --ref main -f platforms=all`. It creates the draft `v<version>` with notes from `scripts/github-release-notes.mjs --desktop` (pull requests since the previous desktop bump, and Thanks for outside authors of desktop changes), builds and signs every platform, and publishes the release as latest once all of them uploaded.
 4. Check the published release: not a draft, marked latest, notes present, and the assets for macOS (dmg, zip, `desktop-mac.yml` and the bridge `latest-mac.yml`), Windows (exe, `latest.yml`) and Linux (AppImage, deb, `latest-linux*.yml`). A failed platform leaves the draft unpublished: rerun the failed job, and the release publishes when it passes.
