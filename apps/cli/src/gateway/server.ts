@@ -531,7 +531,8 @@ export class GatewayServer {
       this._options.accounting.videoCommitmentsReady()
     }
     const committedVideoRetrieve = video?.action === 'retrieve' && videoJob !== undefined && this._options.accounting.hasCommittedVideo(key.id, videoJob)
-    const policy = this._routingPolicy(res, route, key, context, preset, model, requestedPolicy(firstHeader(req.headers[ANTSEED_REQUIRE_TEE_HEADER]) || undefined), committedVideoRetrieve, sold)
+    const requested = requestedPolicy(firstHeader(req.headers[ANTSEED_REQUIRE_TEE_HEADER]) || undefined)
+    const policy = this._routingPolicy(res, route, key, context, preset, model, { requested, committedVideoRetrieve, sold })
     if (!policy.allowed) return
     // Only the key that created a video job may retrieve it: its delivery is charged to the key that downloads it.
     if (video?.action === 'retrieve' && !this._ownsVideoJob(key, videoJob, video.resourceId)) {
@@ -716,9 +717,7 @@ export class GatewayServer {
     context: KeyContext,
     preset: PresetRecord | null,
     model: string | null,
-    requested: RoutingPolicy | null = null,
-    committedVideoRetrieve = false,
-    sold = false,
+    { requested = null, committedVideoRetrieve = false, sold = false }: { requested?: RoutingPolicy | null; committedVideoRetrieve?: boolean; sold?: boolean } = {},
   ): { allowed: false } | { allowed: true; headers: Record<string, string>; policy: RoutingPolicy; explicitFreeOnly: boolean; hasZeroBudget: boolean } {
     const resolved = resolvePolicy(this._options.store, { key, preset, member: context.member, workspace: context.workspace }).policy
     // The request's own requirements only narrow its key's.
@@ -1460,7 +1459,7 @@ export class GatewayServer {
     if (!body) return sendBodyTooLarge(res, maxInputBytes)
     const quote = sales.quote(req.headers, parseJsonBody(body, req.headers['content-type']))
     if ('refused' in quote) return sendError(res, 400, 'invalid_request_error', 'request_not_sold', `Not sold without an API key: ${quote.refused}`)
-    const policy = this._routingPolicy(res, route, key, context, null, quote.model, null, false, true)
+    const policy = this._routingPolicy(res, route, key, context, null, quote.model, { sold: true })
     if (!policy.allowed) return
     let payment: RequestPayment | null = null
     try {
